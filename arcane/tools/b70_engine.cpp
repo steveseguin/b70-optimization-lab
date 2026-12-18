@@ -243,7 +243,8 @@ static std::unique_ptr<b70::pckpt::Session> open_prefix_ckpt(b70::UniversalEngin
 
 // prefix_ckpt (Wave-18N): the PC command session, UniversalEngine only; every other engine answers no_prefix_ckpt.
 template <class Engine>
-static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok, b70::pckpt::Session* prefix_ckpt = nullptr) {
+static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
+                           b70::pckpt::Session* prefix_ckpt = nullptr, const char* ep_p2p = nullptr) {
     // One worker per loaded model. Finish tokenizer validation before @@CAP,
     // outside any TP work, even when the graph supports constrained heads.
     b70::EngineJson json(*eng.graph, eng.cfg, tok);
@@ -274,6 +275,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok, b70::pckp
     if (wide_df2) std::printf(" wide_df2_prefill_window=%d", b70::qdf2::WIN);
     const char* native_chat = tok ? tok->native_text_chat_family() : nullptr;
     if (native_chat) std::printf(" native_text_chat=%s", native_chat);
+    if (ep_p2p) std::printf(" ep_p2p=%s", ep_p2p);
     std::printf(" %s%s\n", eng.quality_desc(" ").c_str(), eng.wire_desc(" ").c_str());
     std::fflush(stdout);
 
@@ -1767,6 +1769,7 @@ int main(int argc, char** argv) {
         }
         return tok;
     };
+    b70::dsv41_ep::EpP2pMode dsv41_ep_mode = b70::dsv41_ep::EpP2pMode::Auto;
     // --serve, --wide-bench or one prompt with a loaded engine (b70::UniversalEngine or NativeInklingEngine).
     auto run_loaded = [&](auto& eng, const b70::GGUFTokenizer* tok) -> int {
         // The CLI owns one graph per process. Stock verify kernels with 5..8 rows
@@ -1792,7 +1795,8 @@ int main(int argc, char** argv) {
                                          "--cache-save / --cache-load files\n", eng.cfg.arch.c_str());
                 }
             }
-            run_serve_loop(eng, tok, prefix_ckpt.get());
+            run_serve_loop(eng, tok, prefix_ckpt.get(),
+                           eng.cfg.arch == "deepseek41" ? b70::dsv41_ep::ep_p2p_mode_name(dsv41_ep_mode) : nullptr);
             return 0;
         }
 
@@ -2282,7 +2286,6 @@ int main(int argc, char** argv) {
 
     // Issue #505: the DeepSeek EP transport uses the graph's resolver (explicit --p2p / --no-p2p, then B70_TP_P2P=0,
     // then B70_DSV41_EP_P2P), so p2p= / ep_p2p= report what the graph will run. A bad value exits 2 before loading.
-    b70::dsv41_ep::EpP2pMode dsv41_ep_mode = b70::dsv41_ep::EpP2pMode::Auto;
     if (detected_arch == "deepseek41") {
         try {
             dsv41_ep_mode = b70::dsv41_ep::resolve_dsv41_ep_p2p_mode(p2p_explicit, p2p_enabled,

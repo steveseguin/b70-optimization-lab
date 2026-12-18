@@ -225,13 +225,15 @@ QWEN4_DFLASH2_DRAFTERS = {
 }
 
 
-def qwen4_dflash_key(raw: str | None) -> str | None:
-    """An existing path takes precedence over a short drafter name."""
+def qwen4_dflash_key(raw: str | None, *, allow_cwd_path: bool = True) -> str | None:
+    """An existing path takes precedence over a short drafter name when allow_cwd_path is True."""
     if isinstance(raw, str):
         stripped = raw.strip()
         key = stripped.lower()
         for name, spec in QWEN4_DFLASH2_DRAFTERS.items():
-            if key in (name, *spec["aliases"]) and not Path(stripped).expanduser().exists():
+            if key in (name, *spec["aliases"]) and (
+                not allow_cwd_path or not Path(stripped).expanduser().exists()
+            ):
                 return name
     return None
 
@@ -1015,8 +1017,10 @@ def qwen4_dflash_config_error(path: str | Path | None) -> str | None:
     return None
 
 
-def find_qwen4_dflash_dirs(model_path: str | Path | None, *, prefer_dblaze: bool = True) -> list[str]:
-    """Search only beside the target and, for nested GGUFs, beside the quant folder."""
+def find_qwen4_dflash_dirs(
+    model_path: str | Path | None, *, prefer_dblaze: bool = True, resolve_paths: bool = True,
+) -> list[str]:
+    """Search beside the target or quant folder, optionally keeping symlink names for selector matching."""
     if not model_path:
         return []
     rp = Path(model_path).expanduser().resolve()
@@ -1040,7 +1044,8 @@ def find_qwen4_dflash_dirs(model_path: str | Path | None, *, prefer_dblaze: bool
                 if qwen4_dflash_config_error(d) is None:
                     resolved = d.resolve()
                     if resolved != rp:
-                        matches.append((("dblaze" in name) != prefer_dblaze, name, str(resolved)))
+                        matches.append((("dblaze" in name) != prefer_dblaze, name,
+                                        str(resolved if resolve_paths else d)))
         except OSError:
             continue
     return list(dict.fromkeys(path for _, _, path in sorted(matches)))

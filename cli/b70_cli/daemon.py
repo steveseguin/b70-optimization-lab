@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from .catalog import discover_models, entry_to_dict, resolve_model
+from .catalog import discover_models, entry_to_dict, qwen4_dflash_key, resolve_model
 from .cli import validate_moe_host_gb, validate_xeh_path
 from .dashboard import DASHBOARD_HTML
 from .downloader import pull_model
@@ -30,6 +30,7 @@ from .planner import (
     WorkerHandle,
     _server_supports_flag,
     build_launch_plan,
+    normalize_dflash_dir,
     normalize_draft,
     normalize_ple,
     parse_ctx_size,
@@ -574,14 +575,28 @@ class DaemonController:
             raise ValueError("lookup must be an integer from 0 to 7")
         raw_draft = normalize_draft(payload.get("draft"))
         raw_dflash = payload.get("dflash")
+        if isinstance(raw_dflash, str):
+            raw_dflash = raw_dflash.strip()
+            if raw_dflash:
+                payload = {**payload, "dflash": raw_dflash}
         depth = payload.get("dflash_spec")
         if lookup_raw and (raw_dflash or depth is not None):
             raise ValueError("lookup (prompt lookup) cannot be combined with dflash or dflash_spec")
+        if isinstance(raw_dflash, str) and qwen4_dflash_key(raw_dflash, allow_cwd_path=False):
+            if (entry.architecture or "").lower() != "qwen4exp":
+                raise ValueError("Named --dflash choices require a Qwen4 (qwen4exp) target model")
+            raw_dflash = normalize_dflash_dir(
+                raw_dflash,
+                model_path=entry.local_path,
+                architecture=entry.architecture,
+                allow_cwd_path=False,
+            )
+            payload = {**payload, "dflash": raw_dflash}
         if raw_draft is not None and raw_dflash and str(raw_dflash).strip():
             dflash_resolved = str(Path(str(raw_dflash)).expanduser().resolve())
             if dflash_resolved != raw_draft:
                 raise ValueError("Cannot specify conflicting 'draft' and 'dflash' paths in the same load request")
-        # CLI callers validate --dflash before posting. The older dashboard API
+        # CLI callers validate explicit --dflash paths before posting. The older dashboard API
         # also accepts Inkling GGUFs and Qwen4 directories without HF metadata.
         dashboard_dflash = False
         if isinstance(raw_dflash, str) and raw_dflash.strip():

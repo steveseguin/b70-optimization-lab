@@ -108,11 +108,13 @@ struct Graph {
     struct { int chunks; } bp_{};
     void print_block_profile() {}
     struct Queue {
+        int drains = 0;
         void memcpy(void* dst, const void* src, size_t n) { std::memcpy(dst, src, n); }
         void wait() {}
-        void wait_and_throw() {}
+        void wait_and_throw() { ++drains; }
     };
     struct { Queue q; } devs[1];
+    struct { Queue* bcs_q = nullptr; } offload_[1];
     struct { int32_t argmax[kVerifyMax]; } ranks[1]{};
     struct Comm { void reset_gpu_route_state() {} } *ep_comm = nullptr;
     struct Block { int il = 0, owner = 0, ratio = 2; bool kv_source = true; } blocks[1];
@@ -395,9 +397,20 @@ static void compare_hybrid() {
     same_state(hybrid, baseline);
     assert(hybrid.dspark->calls > 0 && hybrid.dspark->calls < baseline.dspark->calls);
 }
+
+static void reset_drains_staging_queue() {
+    Graph g(false);
+    Graph::Queue staging;
+    g.clear_all_caches();
+    assert(g.devs[0].q.drains == 1 && staging.drains == 0);
+    g.offload_[0].bcs_q = &staging;
+    g.clear_all_caches();
+    assert(g.devs[0].q.drains == 2 && staging.drains == 1);
+}
 } // namespace b70
 
 int main() {
+    b70::reset_drains_staging_queue();
     b70::exercise(false);
     b70::exercise(true);
     b70::generated_history();

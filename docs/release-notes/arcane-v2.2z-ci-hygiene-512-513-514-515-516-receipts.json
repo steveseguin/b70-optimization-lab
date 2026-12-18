@@ -1,0 +1,40 @@
+{
+  "wave": "Wave-22Z (Z200)",
+  "version": "arcane-v2.2z",
+  "timestamp_utc": "2026-12-18T07:54:29Z",
+  "status": "passed",
+  "total_new_gpu_faults": 0,
+  "issues_closed": [512, 513, 514, 515, 516],
+  "scope": {
+    "issue_512": "Expose requested_ep_p2p in GET /health for deepseek41 via EngineWorker @@READY ep_p2p= parsing in arcane/tools/b70_engine.cpp & arcane/serve/universal_server.py (omitted on non-DeepSeek architectures)",
+    "issue_513": "Add AST-based _deepseek41_server_supports_ep check in cli/b70_cli/planner.py gated on len(cards) != 6 and backed by DEEPSEEK41_EP_RANGE in arcane/serve/universal_server.py",
+    "issue_514": "Repair test_dsv41_w21x_prompt_lookup_cpu.cpp mock staging queue fixture (drains, wait_and_throw, offload_[0].bcs_q, reset_drains_staging_queue)",
+    "issue_515": "Match named Qwen4 DFlash-2 symlinked checkpoints via find_qwen4_dflash_dirs(resolve_paths=False) in cli/b70_cli/{catalog,planner}.py",
+    "issue_516": "Forward canonical dflash_key in b70 switch (cli/b70_cli/main.py) and resolve inside daemon model roots (cli/b70_cli/daemon.py) without CWD shadowing"
+  },
+  "build": {
+    "command": "B70_OBJ_DIR=/tmp/b70-engine-build/obj B70_REUSE_OBJ=1 bash arcane/scripts/build.sh",
+    "b70_engine_bytes": 196789640,
+    "b70_engine_sha256": "ac2397ce0ffb12b6dab2bfb5145578565ee76ae016fd64b7848c2452e49dddb6",
+    "arcane_tokenizer_bytes": 334568,
+    "arcane_tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "ze_info_zebins": 53,
+    "ze_info_total_kernels": 4379,
+    "ze_info_target_bad": 0,
+    "ze_info_mem_spills": 0
+  },
+  "carbon_pro_audit": {
+    "conversation_id": "2500acd2-b6c2-441d-99b6-0329eda11c3f",
+    "p0": 0,
+    "p1": 0,
+    "p2": 3,
+    "resolution": "Fixed all 3 CLI P2 items: relative local model path resolution in cmd_switch with --dflash, CWD shadow bypass + strip in DaemonController.load_model, and removing the ep_cards==6 early shortcut in _deepseek41_server_supports_ep; re-verified with 418 CLI tests + 159 server tests."
+  },
+  "gates": {
+    "dsv41_w21x_prompt_lookup_cpu": "3 tests in 131.808s OK (DSV41_PROMPT_LOOKUP_CPU_OK steps=1299, MLA_MOE_BMG_SYNTAX_OK, MLA_MOE_XELPG_SYNTAX_OK)",
+    "universal_server_unittest": "159 tests in 2.723s OK",
+    "cli_unittest": "418 tests in 21.229s OK (1 skipped absent live 1017 fixture; includes 25 tests in test_w22y_catalog_expansion.py)",
+    "windows_portability_cpu": "17 tests in 3.855s OK",
+    "live_dispatch_and_card5_serve": "--print-dispatch UD-IQ2_XXS verified ep_p2p=auto|1|0|require & --p2p overrides; Card-5 tiny llama --serve verified @@READY omits ep_p2p= (NON_DSV41_READY_OK, TOTAL_NEW_GPU_FAULTS=0)"
+  }
+}

@@ -3550,6 +3550,89 @@ class DeepSeek41HttpTest(unittest.TestCase):
         self.assertEqual(json.loads(jraw)["error"]["type"], "invalid_request_error")
         self.assertFalse(any(c.startswith((b"F", b"G")) for c in self.commands[before:]))
 
+    def test_deepseek41_ep_range_and_requested_ep_p2p_health(self):
+        self.assertEqual(server.DEEPSEEK41_EP_RANGE, (1, server.DEEPSEEK41_MAX_CARDS))
+        self.assertEqual(server.DEEPSEEK41_EP_RANGE, (1, 8))
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        exe_path = Path(tmpdir.name) / "fake_b70_engine.py"
+        exe_path.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "arch = os.environ['FAKE_ARCH']\n"
+            "emit_ep = os.environ['FAKE_EMIT_EP'] == '1'\n"
+            "args = sys.argv[1:]\n"
+            "cli_p2p = args[args.index('--p2p') + 1] if '--p2p' in args else None\n"
+            "if cli_p2p is not None:\n"
+            "    ep_val = '0' if cli_p2p == 'off' else 'auto'\n"
+            "elif os.environ.get('B70_TP_P2P', '1') in ('0', 'off', 'false', 'no'):\n"
+            "    ep_val = '0'\n"
+            "else:\n"
+            "    raw = os.environ.get('B70_DSV41_EP_P2P', 'auto')\n"
+            "    ep_val = '0' if raw == 'off' else raw\n"
+            "extra = f' ep_p2p={ep_val}' if (arch == 'deepseek41' and emit_ep) else ''\n"
+            "print('@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 lookup=1 video=0 json_schema=0 prefix_ckpt=0', flush=True)\n"
+            "print(f'@@READY arch={arch} ctx=8192 kv=f16 vocab=100 eos=1 tp=6 slots=1 mtp=0 mtp_adaptive=0 tok=0 spec=none wide_mtp=0{extra} mode=lossless wire=f32', flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    if line.strip() == 'Q': break\n",
+            encoding="utf-8",
+        )
+        exe_path.chmod(0o755)
+        gguf_path = Path(tmpdir.name) / "dummy.gguf"
+        gguf_path.write_bytes(b"GGUF")
+
+        def run_case(arch: str, *, emit_ep: bool = True, p2p_arg: str | None = None,
+                     env_patch: dict[str, str] | None = None) -> dict:
+            env = {k: v for k, v in os.environ.items() if k not in ("B70_TP_P2P", "B70_DSV41_EP_P2P")}
+            env.update({"FAKE_ARCH": arch, "FAKE_EMIT_EP": "1" if emit_ep else "0"})
+            if env_patch:
+                env.update(env_patch)
+            with patch.dict(os.environ, env, clear=True):
+                worker = server.EngineWorker(
+                    str(exe_path), None, 0, "0,1,2,3,4,5" if arch == "deepseek41" else "0",
+                    str(gguf_path), 8192, "f16", p2p=p2p_arg,
+                )
+                self.addCleanup(worker.close)
+                pool = server.ReplicaPool([server.ReplicaWorker(0, worker.card_spec, worker, None)])
+                handler = server.make_http_handler(pool, self.tok, "native", "mock", [worker.card_spec], 0)
+                httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+                self.addCleanup(httpd.server_close)
+                t = threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True)
+                t.start()
+                self.addCleanup(t.join, 2)
+                self.addCleanup(httpd.shutdown)
+                with contextlib.closing(http.client.HTTPConnection(*httpd.server_address, timeout=5)) as conn:
+                    conn.request("GET", "/health")
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                self.assertEqual(resp.status, 200, raw)
+                return json.loads(raw)
+
+        # 1. Omitted override -> p2p='auto', requested_ep_p2p='auto'
+        h = run_case("deepseek41")
+        self.assertEqual((h["p2p"], h["requested_ep_p2p"]), ("auto", "auto"))
+        # 2. Explicit CLI --p2p off / auto (auto overrides B70_DSV41_EP_P2P=off just like b70_engine)
+        h_off = run_case("deepseek41", p2p_arg="off")
+        self.assertEqual((h_off["p2p"], h_off["requested_ep_p2p"]), ("off", "0"))
+        h_auto = run_case("deepseek41", p2p_arg="auto", env_patch={"B70_DSV41_EP_P2P": "off"})
+        self.assertEqual((h_auto["p2p"], h_auto["requested_ep_p2p"]), ("auto", "auto"))
+        # 3. Generic global B70_TP_P2P=0 -> worker gets B70_TP_P2P=0, health reports p2p='off'
+        h_tp0 = run_case("deepseek41", env_patch={"B70_TP_P2P": "0"})
+        self.assertEqual((h_tp0["p2p"], h_tp0["requested_ep_p2p"]), ("off", "0"))
+        # 4. Inherited B70_DSV41_EP_P2P=auto|1|0|off|require without --p2p (p2p stays auto)
+        for env_val, want in (("auto", "auto"), ("1", "1"), ("0", "0"), ("off", "0"), ("require", "require")):
+            with self.subTest(env_val=env_val):
+                h_env = run_case("deepseek41", env_patch={"B70_DSV41_EP_P2P": env_val})
+                self.assertEqual((h_env["p2p"], h_env["requested_ep_p2p"]), ("auto", want))
+        # 5. Older DeepSeek worker without ep_p2p= in @@READY -> requested_ep_p2p is None
+        h_old = run_case("deepseek41", emit_ep=False)
+        self.assertIn("requested_ep_p2p", h_old)
+        self.assertEqual((h_old["p2p"], h_old["requested_ep_p2p"]), ("auto", None))
+        # 6. Non-DeepSeek architecture -> requested_ep_p2p omitted completely
+        for arch in ("qwen4exp", "llama"):
+            h_other = run_case(arch, emit_ep=False, p2p_arg="off")
+            self.assertNotIn("requested_ep_p2p", h_other)
+
 
 if __name__ == "__main__":
     unittest.main()

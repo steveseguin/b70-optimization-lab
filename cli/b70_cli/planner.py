@@ -187,7 +187,7 @@ def deepseek41_flags(opts: LaunchOptions) -> list[str]:
 
 def _named_dflash_dirs(model_path: str | Path | None, key: str) -> Iterator[Path]:
     """Prefer siblings, then check other installations under the configured model roots."""
-    yield from map(Path, find_qwen4_dflash_dirs(model_path, prefer_dblaze=key == "dblaze"))
+    yield from map(Path, find_qwen4_dflash_dirs(model_path, prefer_dblaze=key == "dblaze", resolve_paths=False))
     for root in get_model_search_dirs():
         yield from (cfg.parent for cfg in sorted(root.rglob("config.json")))
 
@@ -197,6 +197,7 @@ def normalize_dflash_dir(
     model_path: str | Path | None = None,
     *,
     architecture: str | None = None,
+    allow_cwd_path: bool = True,
 ) -> str | None:
     if raw is None:
         return None
@@ -205,7 +206,7 @@ def normalize_dflash_dir(
     if architecture is not None and architecture.strip().lower() not in ("", "unknown", "qwen4exp"):
         raise ValueError("--dflash requires a Qwen4 (qwen4exp) target model")
     raw = raw.strip()
-    key = qwen4_dflash_key(raw)
+    key = qwen4_dflash_key(raw, allow_cwd_path=allow_cwd_path)
     if key:
         for candidate in _named_dflash_dirs(model_path, key):
             name = candidate.name.lower()
@@ -551,6 +552,51 @@ def _deepseek41_server_supports_speed(server_py: Path) -> bool:
                 return "speed" in ast.literal_eval(node.value)
     except (OSError, SyntaxError, ValueError, TypeError):
         return False
+    return True
+
+
+def _deepseek41_server_supports_ep(server_py: Path, ep_cards: int) -> bool:
+    """Read the wrapper's declared EP limits without importing or running it."""
+    try:
+        tree = ast.parse(server_py.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError):
+        return False
+
+    limits: dict[str, int] = {}
+    ep_range = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        value = node.value
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if target.id in ("DEEPSEEK41_MAX_CARDS", "DEEPSEEK41_EP_CARDS"):
+                if isinstance(value, ast.Constant) and type(value.value) is int:
+                    limits[target.id] = value.value
+            elif target.id == "DEEPSEEK41_EP_RANGE" and isinstance(value, ast.Tuple) and len(value.elts) == 2:
+                ep_range = value.elts
+
+    def bound(expr: ast.expr) -> int | None:
+        if isinstance(expr, ast.Name):
+            return limits.get(expr.id)
+        if isinstance(expr, ast.Constant) and type(expr.value) is int:
+            return expr.value
+        return None
+
+    if ep_range is not None:
+        lo, hi = map(bound, ep_range)
+        if lo is not None and hi is not None:
+            return lo <= ep_cards <= hi
+    if "DEEPSEEK41_MAX_CARDS" in limits:
+        return 1 <= ep_cards <= limits["DEEPSEEK41_MAX_CARDS"]
+    # Archived wrappers declared only the exact EP size. Minimal wrappers may declare neither.
+    if "DEEPSEEK41_EP_CARDS" in limits:
+        return ep_cards == limits["DEEPSEEK41_EP_CARDS"]
     return True
 
 
@@ -1934,6 +1980,9 @@ class B70UniversalAdapter:
         if len(cards) != DEEPSEEK41_EP_CARDS and not _deepseek41_engine_supports_multi_ep(engine_bin):
             raise ValueError("The bundled engine predates deepseek41 multi-card (EP != 6) support. "
                              "Use six cards or update to a Wave-22U+ bundle.")
+        if len(cards) != DEEPSEEK41_EP_CARDS and not _deepseek41_server_supports_ep(server_py, len(cards)):
+            raise ValueError(f"The installed universal_server.py does not support deepseek41 EP={len(cards)}. "
+                             "Use six cards or update to a matching Wave-22U+ bundle.")
         if opts.embed_host or opts.moe_host_gb is not None:
             if not _deepseek41_engine_supports_offload_flags(engine_bin):
                 raise ValueError("The bundled engine predates deepseek41 --embed-host / --moe-host-gb support. "

@@ -938,17 +938,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def cmd_switch(args: argparse.Namespace) -> int:
     _refuse_daemon_spec(args)
     url = _daemon_url(args.port)
-    model_arg = args.model
-    _mp = Path(model_arg).expanduser()
-    if _mp.exists():
-        model_arg = str(_mp.resolve())
     dflash = getattr(args, "dflash", None)
-    target = None
-    if dflash is not None:
-        try:
-            target = resolve_model(model_arg, allow_standalone_ple=getattr(args, "ple", None))
-        except KeyError:
-            target = None
+    dflash_key = qwen4_dflash_key(dflash)
+    model_arg = args.model
+    # Named drafters and their targets belong to the daemon's model search roots.
+    model_path = Path(model_arg).expanduser()
+    if model_path.exists() and (not dflash_key or not model_path.is_absolute()):
+        model_arg = str(model_path.resolve())
     payload = {
         "model": model_arg,
         "slot": getattr(args, "alias", None),
@@ -973,11 +969,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "mtp_weights": normalize_mtp_weights(getattr(args, "mtp_weights", None)),
         "ple": normalize_ple(getattr(args, "ple", None)),
         "draft": normalize_draft(getattr(args, "draft", None)),
-        "dflash": normalize_dflash_dir(
-            dflash,
-            model_path=target.local_path if target else None,
-            architecture=target.architecture if target else None,
-        ),
+        "dflash": dflash_key or normalize_dflash_dir(dflash),
         "dflash_spec": getattr(args, "dflash_spec", None),
         "lookup": getattr(args, "lookup", None),
         "mtp_adaptive": args.mtp_adaptive,

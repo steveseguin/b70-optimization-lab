@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from b70_cli import catalog, downloader, main, planner
+from b70_cli import catalog, daemon, downloader, main, planner
 import test_b70
 from test_b70 import _make_synthetic_gguf, _make_tensor_gguf
 from test_w17x_qwen4_dflash_cli import arg, checkpoint
@@ -301,16 +301,72 @@ class LocalTests(unittest.TestCase):
         self.assertEqual([path for _, path in self.calls], [primary])
         self.assertEqual(arg(self.command(e), "--ple"), str(table))
 
-    def test_serve_and_switch_resolve_names_before_sending(self):
+    def test_serve_resolves_names_and_switch_forwards_selector(self):
         target = _make_synthetic_gguf(self.models / "target.gguf", "qwen4exp", "Qwen4")
         blaze = checkpoint(self.models / BLAZE)
-        radix = checkpoint(self.models / RADIX)
         with mock.patch.object(main, "run_daemon", return_value=0) as serve:
             self.assertEqual(main.main(["serve", str(target), "--dflash", "dblaze"]), 0)
             self.assertEqual(serve.call_args.kwargs["initial_load"]["dflash"], str(blaze))
+        with mock.patch.object(main, "_http_json", return_value={}) as post, \
+                mock.patch.object(main, "resolve_model") as resolve, contextlib.redirect_stdout(io.StringIO()):
+            query = str(self.models / ".." / "models" / target.name)
+            self.assertEqual(main.main(["switch", query, "--dflash", "dflash2"]), 0)
+            resolve.assert_not_called()
+            payload = post.call_args.kwargs["payload"]
+            self.assertEqual((payload["model"], payload["dflash"]), (query, "radixark"))
+
+    def test_named_switch_uses_daemon_model_root(self):
+        # Both installations have the same names. Only the daemon's paths should reach the worker.
+        _make_synthetic_gguf(self.models / "target.gguf", "qwen4exp", "Qwen4")
+        checkpoint(self.models / BLAZE)
         with mock.patch.object(main, "_http_json", return_value={}) as post, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(main.main(["switch", str(target), "--dflash", "dflash2"]), 0)
-            self.assertEqual(post.call_args.kwargs["payload"]["dflash"], str(radix))
+            self.assertEqual(main.main(["switch", "target", "--dflash", "dblaze-ft"]), 0)
+            payload = post.call_args.kwargs["payload"]
+
+        root = self.root / "daemon-models"
+        blaze = checkpoint(root / BLAZE)
+        target = _make_synthetic_gguf(root / "target.gguf", "qwen4exp", "Qwen4")
+        ctrl = daemon.DaemonController("127.0.0.1", 8001)
+        with mock.patch.object(catalog, "get_model_search_dirs", return_value=[root]), \
+                mock.patch.object(planner, "get_model_search_dirs", return_value=[root]), \
+                mock.patch.object(daemon, "pick_free_port", return_value=8002), \
+                mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0])), \
+                mock.patch.object(daemon, "build_launch_plan", wraps=planner.build_launch_plan) as build, \
+                mock.patch.object(daemon, "start_worker") as start, mock.patch.object(ctrl, "status", return_value={}):
+            ctrl.load_model(payload)
+        self.assertEqual(payload["dflash"], "dblaze")
+        self.assertEqual(build.call_args.args[1].dflash, str(blaze))
+        plan = start.call_args.args[0]
+        self.addCleanup(plan.cleanup_temp_files)
+        self.assertEqual(arg(plan.command, "--model"), str(target))
+        self.assertEqual(plan.command.count("--dflash"), 1)
+        self.assertEqual(arg(plan.command, "--dflash"), str(blaze))
+
+    def test_daemon_rejects_named_dflash_for_non_qwen4(self):
+        target = _make_synthetic_gguf(self.models / "gemma.gguf", "gemma4", "Gemma")
+        ctrl = daemon.DaemonController("127.0.0.1", 8001)
+        with mock.patch.object(daemon, "pick_free_port", return_value=8002), \
+                mock.patch.object(daemon, "run_doctor") as doctor, \
+                self.assertRaisesRegex(ValueError, "Named --dflash choices require a Qwen4 .*qwen4exp"):
+            ctrl.load_model({"model": str(target), "dflash": "radixark"})
+        doctor.assert_not_called()
+
+    def test_dflash_aliases_match_symlink_names(self):
+        target = _make_synthetic_gguf(self.models / "target.gguf", "qwen4exp", "Qwen4")
+        blaze = checkpoint(self.root / "snapshots" / ("a" * 40))
+        radix = checkpoint(self.root / "snapshots" / ("b" * 40))
+        try:
+            (self.models / BLAZE).symlink_to(blaze, target_is_directory=True)
+            (self.models / RADIX).symlink_to(radix, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Directory symlinks unavailable: {exc}")
+        self.assertEqual(catalog.find_qwen4_dflash_dirs(target), [str(blaze), str(radix)])
+        self.assertEqual(catalog.find_qwen4_dflash_dirs(target, resolve_paths=False),
+                         [str(self.models / BLAZE), str(self.models / RADIX)])
+        entry = catalog.resolve_model(str(target))
+        for key, expected in (("dblaze", blaze), ("dblaze-ft", blaze), ("radixark", radix), ("dflash2", radix)):
+            with self.subTest(key=key):
+                self.assertEqual(arg(self.command(entry, dflash=key), "--dflash"), str(expected))
 
     def test_dflash_aliases_and_missing_choice(self):
         target = _make_synthetic_gguf(self.models / "target.gguf", "qwen4exp", "Qwen4")
@@ -389,6 +445,64 @@ class LocalTests(unittest.TestCase):
             path.write_bytes(b"weights")
             self.assertEqual(catalog.resolve_model(query).local_path, str(path))
 
+    def deepseek_ep_plan(self, wrapper, *, gpus=None, free=8, engine=test_b70._DSV41_ENGINE):
+        target = _make_synthetic_gguf(self.models / "target.gguf", "deepseek41", "DeepSeek")
+        entry = catalog.resolve_model(str(target))
+        (self.root / "serve" / "universal_server.py").write_text(wrapper, encoding="utf-8")
+        binary = self.root / "b70_engine"
+        binary.write_bytes(engine)
+        with mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(binary)}):
+            plan = planner.build_launch_plan(entry, planner.LaunchOptions(gpus=gpus), free_cards=list(range(free)))
+        self.addCleanup(plan.cleanup_temp_files)
+        return plan
+
+    def test_deepseek_six_only_server_rejects_other_ep_sizes(self):
+        archived = "DEEPSEEK41_EP_CARDS = 6\n"
+        for n in (1, 4, 8):
+            with self.subTest(n=n), self.assertRaisesRegex(ValueError, f"universal_server.py.*EP={n}"):
+                self.deepseek_ep_plan(archived, gpus=n)
+        with self.assertRaisesRegex(ValueError, "universal_server.py.*EP=4"):
+            self.deepseek_ep_plan(archived, free=4)
+        self.assertEqual(self.deepseek_ep_plan(archived, gpus=6).cards, list(range(6)))
+
+    def test_deepseek_multi_ep_server_and_minimal_wrapper(self):
+        for wrapper in (
+            "DEEPSEEK41_EP_RANGE = (1, 8)\n",
+            "DEEPSEEK41_EP_CARDS = 6\nDEEPSEEK41_MAX_CARDS = 8\n",
+            "DEEPSEEK41_MAX_CARDS = 8\nDEEPSEEK41_EP_RANGE = (1, DEEPSEEK41_MAX_CARDS)\n",
+            "ap.add_argument('--cards')\n",
+            "def legacy():\n    DEEPSEEK41_EP_CARDS = 6\n",
+        ):
+            with self.subTest(wrapper=wrapper):
+                for n in (1, 4, 8):
+                    plan = self.deepseek_ep_plan(wrapper, gpus=n)
+                    self.assertEqual(arg(plan.command, "--cards"), ",".join(map(str, range(n))))
+                self.assertEqual(self.deepseek_ep_plan(wrapper, free=4).cards, list(range(4)))
+
+    def test_deepseek_server_ep_range_overrides_card_limits(self):
+        limits = "DEEPSEEK41_EP_CARDS = 6\nDEEPSEEK41_MAX_CARDS = 8\n"
+        for bounds in ("(2, 6)", "(2, DEEPSEEK41_EP_CARDS)"):
+            wrapper = limits + f"DEEPSEEK41_EP_RANGE = {bounds}\n"
+            with self.subTest(bounds=bounds):
+                for n in (1, 8):
+                    with self.assertRaisesRegex(ValueError, f"universal_server.py.*EP={n}"):
+                        self.deepseek_ep_plan(wrapper, gpus=n)
+                self.assertEqual(self.deepseek_ep_plan(wrapper, gpus=2).cards, [0, 1])
+                self.assertEqual(self.deepseek_ep_plan(wrapper, free=4).cards, list(range(4)))
+        wrapper = limits + "DEEPSEEK41_EP_RANGE = (DEEPSEEK41_EP_CARDS, DEEPSEEK41_MAX_CARDS)\n"
+        with self.assertRaisesRegex(ValueError, "universal_server.py.*EP=4"):
+            self.deepseek_ep_plan(wrapper, gpus=4)
+        self.assertEqual(self.deepseek_ep_plan(wrapper, gpus=8).cards, list(range(8)))
+        with self.assertRaisesRegex(ValueError, "universal_server.py.*EP=8"):
+            self.deepseek_ep_plan("DEEPSEEK41_MAX_CARDS = 4\n", gpus=8)
+
+    def test_deepseek_multi_ep_server_still_requires_native_support(self):
+        old = test_b70._DSV41_ENGINE + b"ERROR: deepseek41 needs exactly six GPUs"
+        wrapper = "DEEPSEEK41_EP_RANGE = (1, 8)\n"
+        with self.assertRaisesRegex(ValueError, "engine predates deepseek41.*EP != 6"):
+            self.deepseek_ep_plan(wrapper, gpus=4, engine=old)
+        self.assertEqual(self.deepseek_ep_plan(wrapper, gpus=6, engine=old).cards, list(range(6)))
+
     def test_deepseek_planner_accepts_widened_quant_types(self):
         E, FF, V, X = 5120, 2304, 129280, 384
         F32, Q8, Q3K, Q4K, IQ1S, IQ3S, BF16, MXFP4 = 0, 8, 11, 12, 19, 21, 30, 39
@@ -464,6 +578,40 @@ class LocalTests(unittest.TestCase):
             self.assertEqual(planner.normalize_dflash_dir(" dblaze ", architecture="qwen4exp"), str(custom.resolve()))
         finally:
             os.chdir(cwd)
+
+    def test_switch_relative_model_and_daemon_cwd_dflash_shadow(self):
+        target = _make_synthetic_gguf(self.models / "target.gguf", "qwen4exp", "Qwen4")
+        blaze = checkpoint(self.models / BLAZE)
+        # Unrelated ./dblaze folder in client/daemon CWD must not block named daemon resolution.
+        checkpoint(self.root / "dblaze")
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.models)
+            with mock.patch.object(main, "_http_json", return_value={}) as post, \
+                    mock.patch.object(main, "resolve_model") as resolve, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main.main(["switch", "./target.gguf", "--dflash", "dblaze"]), 0)
+                resolve.assert_not_called()
+                payload = post.call_args.kwargs["payload"]
+                self.assertEqual((payload["model"], payload["dflash"]), (str(target.resolve()), "dblaze"))
+            os.chdir(self.root)
+            ctrl = daemon.DaemonController("127.0.0.1", 8001)
+            with mock.patch.object(daemon, "pick_free_port", return_value=8002), \
+                    mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0])), \
+                    mock.patch.object(daemon, "build_launch_plan", wraps=planner.build_launch_plan) as build, \
+                    mock.patch.object(daemon, "start_worker"), mock.patch.object(ctrl, "status", return_value={}):
+                ctrl.load_model({"model": str(target), "dflash": " dblaze "})
+            self.assertEqual(build.call_args.args[1].dflash, str(blaze))
+        finally:
+            os.chdir(cwd)
+
+    def test_deepseek_server_supports_ep_checks_custom_ranges_at_six(self):
+        server_py = self.root / "serve" / "universal_server.py"
+        server_py.write_text("DEEPSEEK41_EP_RANGE = (1, 4)\n", encoding="utf-8")
+        self.assertFalse(planner._deepseek41_server_supports_ep(server_py, 6))
+        server_py.write_text("DEEPSEEK41_EP_CARDS = 6\n", encoding="utf-8")
+        self.assertTrue(planner._deepseek41_server_supports_ep(server_py, 6))
+        server_py.write_text("DEEPSEEK41_MAX_CARDS = 8\nDEEPSEEK41_EP_RANGE = (1, DEEPSEEK41_MAX_CARDS)\n", encoding="utf-8")
+        self.assertTrue(planner._deepseek41_server_supports_ep(server_py, 6))
 
 
 if __name__ == "__main__":

@@ -3205,6 +3205,7 @@ FP16_KV_ONLY_ARCHS = ("deepseek41",)
 # DeepSeek-V4.1-Flash: one engine expert-parallel over 1..8 cards, one sequence, lossless, balanced,
 # or speed (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
 DEEPSEEK41_MAX_CARDS = 8
+DEEPSEEK41_EP_RANGE = (1, DEEPSEEK41_MAX_CARDS)
 DEEPSEEK41_MODES = ("lossless", "balanced", "speed")
 DSPARK_SPEC_MAX = 5
 # Wave-21X: prompt-lookup n-gram drafting (--lookup K, verified by the unchanged target) instead of a DSpark --draft.
@@ -3279,7 +3280,7 @@ def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mt
         raise ValueError("deepseek41 requires at least one card group")
     for group in card_groups:
         ids = [c.strip() for c in group.split(",")]
-        if (not 1 <= len(ids) <= DEEPSEEK41_MAX_CARDS
+        if (not DEEPSEEK41_EP_RANGE[0] <= len(ids) <= DEEPSEEK41_EP_RANGE[1]
                 or not all(c.isascii() and c.isdecimal() for c in ids)
                 or len(set(map(int, ids))) != len(ids)):
             raise ValueError(f"deepseek41 requires 1..{DEEPSEEK41_MAX_CARDS} distinct non-negative card indices "
@@ -4919,6 +4920,7 @@ class EngineWorker:
         # Compatibility fields can fall back to requested settings. Keep native evidence separate.
         self.observed_spec_kind: str | None = None
         self.observed_spec_depth: int | None = None
+        self.ep_p2p: str | None = None
         self.has_native_tok = False
         self.ready = False
         self._startup_cancel = startup_cancel
@@ -5009,6 +5011,8 @@ class EngineWorker:
                         elif k == "spec":
                             self.spec_kind = v
                             self.observed_spec_kind = v or None
+                        elif k == "ep_p2p" and v in ("auto", "1", "0", "require"):
+                            self.ep_p2p = v
                 # Wave-9D advertised the effective Qwen4 MTP depth before it had a
                 # separate WM capability field. An explicit capability takes precedence.
                 if reported_wide_mtp is None:
@@ -8580,6 +8584,8 @@ def make_http_handler(
                     "cards": cards_display,
                     "tp": primary_eng.tp,
                     "p2p": getattr(primary_eng, "p2p", None) or ("auto" if _env_flag_enabled("B70_TP_P2P", True) else "off"),
+                    **({"requested_ep_p2p": getattr(primary_eng, "ep_p2p", None)}
+                       if primary_eng.arch == "deepseek41" else {}),
                     "mtp": primary_eng.mtp,
                     "mtp_adaptive": primary_eng.mtp_adaptive,
                     "mtp_tau": primary_eng.mtp_tau,
