@@ -2915,6 +2915,10 @@ class Inkling2Graph final : public ModelGraph {
     // steps', accepted rows' or a restored state's; a span the drafter skipped restarts the interval after it). A
     // state carries taps only when this interval covers all of them.
     int tap_lo = 0, tap_hi = 0;
+    // #187 (set_keep_tap_ring): false while the engine runs a decode step. Its rows' taps still reach the drafter
+    // (inject), but neither the ring nor [tap_lo, tap_hi) moves, so state_tap_rows() never claims a row the ring does
+    // not hold. Prefix states (--cache-save, snapshots) are prompt states, taken with the ring kept.
+    bool keep_tap_ring_ = true;
     // Picture rows fed in this request: position and the digest of the row it stood for (a state records them).
     std::vector<ink_state::PictureSlot> fed_pictures;
     // Pictures (inkling2_vision.hpp): the image encoder on rank 0's card and the registered rows by id, in host memory
@@ -3481,6 +3485,10 @@ public:
         tap_lo = tap_hi = 0;
     }
     bool keeps_draft_context() const { return ranks[0]->tap_ring != nullptr; }
+    // #187: whether steps and accepted check rows put their taps into the drafter-context ring (default true;
+    // NativeInklingEngine clears it for its decode steps, whose taps no prefix state carries)
+    void set_keep_tap_ring(bool v) noexcept { keep_tap_ring_ = v; }
+    bool keeps_tap_ring() const noexcept { return keep_tap_ring_; }
     // The header of the state capture_state() would take now (positions kept, pictures, taps; next unset).
     ink_state::Header state_header() const {
         using R = Inkling2Rank;
@@ -3731,11 +3739,11 @@ public:
         if (df2) {
             ScopedProfSink sink(&accept_prof, "drafter context");
             df2->inject(r0().taps, pos0, k);
-            ring_put(pos0, k, r0().taps);
+            if (keep_tap_ring_) ring_put(pos0, k, r0().taps);   // #187
         }
         wait_all();
         if (df2) {
-            taps_written(pos0, pos0 + k);
+            if (keep_tap_ring_) taps_written(pos0, pos0 + k);
             if (accept_prof.on) accept_prof.collect(std::chrono::duration<double, std::milli>(Clock::now() - start).count(), k);
         }
         if (k < m) {
@@ -4214,6 +4222,8 @@ private:
         const bool keep = is_check && m > 1;
         bool capture_taps = true;
         int ring_from = m;   // the first row of this step whose taps reach the drafter-context ring
+        // #187: a decode step (keep_tap_ring_ false) leaves the ring and its interval alone
+        const bool keep_ring = keep_tap_ring_;
         std::function<void()> inject;
         if (df2 && !is_check) {
             // Prompt rows more than a window before the end of the prompt are never read by a draft.
@@ -4223,9 +4233,10 @@ private:
             // Keep the callback and continue capturing checks for the subsequent accept().
             capture_taps = skip < m;
             ring_from = std::min(m, std::max(skip, m - ink_df2::WIN));
-            inject = [this, m, skip] {
+            inject = [this, m, skip, keep_ring] {
                 ScopedProfSink inj(r0().profile(m), "drafter context");
                 df2->inject(r0().taps, position, m, skip);
+                if (!keep_ring) return;
                 const int from = std::max(skip, m - ink_df2::WIN);
                 ring_put(position + from, m - from, r0().taps + size_t(from) * ink_df2::FCAT);
             };
@@ -4259,7 +4270,7 @@ private:
         }
         future_tokens = 0;
         if (df2) seen.insert(seen.end(), tokens, tokens + m);
-        if (df2 && !is_check) taps_written(position + ring_from, position + m);
+        if (df2 && !is_check && keep_ring) taps_written(position + ring_from, position + m);
         fed_pictures.insert(fed_pictures.end(), new_pictures.begin(), new_pictures.end());
         position += m;
         valid_logits_rows = rows;

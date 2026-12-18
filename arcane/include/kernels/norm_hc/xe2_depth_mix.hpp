@@ -154,6 +154,10 @@ struct MixArgs {
     // launch; nq may be 0 for a save-only launch
     int save_slot = -1;
     const float *const *qall = nullptr;
+    // selective save (#232): bit qg keeps the scores of queries [8 qg, 8 qg + 8) (SAVE_QG groups); 0 = every group.
+    // The scale is always saved. A caller sets only groups a later table mix reads against this state: the other
+    // groups' tsc entries are left untouched (whatever they held before). Needs (NQA + 7) / 8 <= 16.
+    uint32_t save_qg_mask = 0;
 };
 
 namespace detail {
@@ -338,16 +342,36 @@ struct MixK {
 // read before the first sum when they fit in registers. SAVE false: no saving work-groups, so no role test (the mix
 // alone is 7-9 % faster without the save branch's code).
 inline constexpr int SAVE_QG = 8;
+inline constexpr int SAVE_QG_MAX = 16;  // query groups a save can address (4-bit packed indices in a uint64_t)
+
+// The save role's kept query groups (#232): mask = save_qg_mask & every group (0: every group); their indices in
+// ascending order, 4 bits each (index k at bits [4 k, 4 k + 4)), and their count. ngq_full = (NQA + 7) / 8.
+struct SaveGroups {
+    uint32_t mask = 0;
+    uint64_t packed = 0;
+    int active = 0;
+};
+inline constexpr SaveGroups save_groups(uint32_t save_qg_mask, int ngq_full) {
+    SaveGroups r{};
+    if (ngq_full < 1 || ngq_full > SAVE_QG_MAX) return r;
+    const uint32_t all_mask = ngq_full >= 32 ? ~0u : ((1u << ngq_full) - 1u);
+    r.mask = save_qg_mask ? (save_qg_mask & all_mask) : all_mask;
+    for (int qg = 0; qg < ngq_full; ++qg)
+        if ((r.mask >> qg) & 1u) r.packed |= uint64_t(qg) << (4 * r.active++);
+    return r;
+}
+
 template <int MV, bool FULL, int NS, bool NORM, bool SAVE>
 struct MixLiveK {
     MixArgs a;
     sycl::local_accessor<float, 1> slm;  // 3 sums x NSG, then SAVE_QG x NSG save partials
     size_t sld = 0, qld = 0, old = 0, yld = 0;
-    int nA = 0, ngq = 1;
-    static constexpr bool PRE = MV * (NS + 2) <= 54;  // the blocks' reads go out with the current state's
+    int nA = 0, ngq = 1;     // ngq: the saved (kept) query groups per token
+    uint64_t qg_packed = 0;  // their group indices, ascending, 4 bits each (save_groups)
+    static constexpr bool PRE = (NS > 1) && (MV * (NS + 2) <= 54);  // the blocks' reads go out with the current state's
     // At n = 4096 the wide save+norm variants are register-bound. Read the norm weight at its use instead of keeping
     // a fourth MV-element vector live through the mix; the loaded values and every arithmetic operation are unchanged.
-    static constexpr bool LATE_W = MV == 16 && NS >= 4 && NORM && SAVE;
+    static constexpr bool LATE_W = (MV == 16 || (MV == 12 && NS >= 5)) && NORM && SAVE;
     B70_DMIX_PROPS
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
@@ -392,9 +416,13 @@ struct MixLiveK {
         for (int u = 0; u < MV; ++u) if ((FULL || l + WG * u < n)) acc = mac(acc, xv[u], xv[u]);
         const float cis = 1.0f / sycl::sqrt(wg_sum_at(it, sg, acc, slm, 0) / n + 1e-6f);
         if (SAVE && !role_a) {  // save: the scale and SAVE_QG scores of the current state
-            const int qg = (g - nA) % ngq, nqg = sycl::min(SAVE_QG, a.NQA - qg * SAVE_QG);
+            // the qg_idx-th kept group of the row is query group qg; the row's first kept group writes the scale, so
+            // the scale is saved whichever groups are kept
+            const int qg_idx = (g - nA) % ngq;
+            const int qg = static_cast<int>((qg_packed >> (4 * qg_idx)) & 0xFu);
+            const int nqg = sycl::min(SAVE_QG, a.NQA - qg * SAVE_QG);
             const size_t row = (size_t)a.save_slot * (size_t)a.T + trow;
-            if (l == 0 && qg == 0) a.tinv[row] = cis;
+            if (l == 0 && qg_idx == 0) a.tinv[row] = cis;
             float dd[SAVE_QG];
 #pragma unroll
             for (int k = 0; k < SAVE_QG; ++k) {
@@ -642,7 +670,17 @@ inline void launch_mix(sycl::queue &q, const MixArgs &a) {
         need(!save || a.qall != nullptr, who, "save without qall");
     }
     const bool live = a.ns <= LIVE_MAX && (a.ns == 1 || tab);
-    const int ngq = save ? (a.NQA + SAVE_QG - 1) / SAVE_QG : 0;
+    // the saved query groups (#232): every group of the NQA queries, or the save_qg_mask subset
+    int ngq = 0;
+    uint64_t qg_packed = 0;
+    if (save) {
+        need(a.NQA <= SAVE_QG_MAX * SAVE_QG, who, "save of more than 128 table queries");
+        const int ngq_full = (a.NQA + SAVE_QG - 1) / SAVE_QG;
+        const SaveGroups sg = save_groups(a.save_qg_mask, ngq_full);
+        need(sg.mask != 0 && sg.active >= 1, who, "save_qg_mask keeps no query group");
+        ngq = sg.active;
+        qg_packed = sg.packed;
+    }
     // the table kernel: nA mixing work-groups, then ntok * ngq saving ones
     auto table_launch = [&](const MixArgs &b, int nA, int ng) {
         const size_t groups = (size_t)nA + mul_ck((size_t)b.ntok, (size_t)ng, who);
@@ -658,7 +696,8 @@ inline void launch_mix(sycl::queue &q, const MixArgs &a) {
                             return;
                         }
                     }
-                    h.parallel_for(r, MixLiveK<MV, FULL, NS, NORM, true>{b, slm, sld, qld, old, yld, nA, ng > 0 ? ng : 1});
+                    h.parallel_for(r, MixLiveK<MV, FULL, NS, NORM, true>{b, slm, sld, qld, old, yld, nA, ng > 0 ? ng : 1,
+                                                                         qg_packed});
                 }));
             };
             auto ns_go = [&]<bool NORM>() {

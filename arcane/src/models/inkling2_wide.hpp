@@ -48,6 +48,80 @@
 
 namespace b70 {
 
+// ---- Selective table save (#232) ----------------------------------------------------------------------------------
+// A step saves a block state's table row (its scale and its scores with all 56 table query rows: seven groups of 8) the
+// first time a table mix reads that state. Most groups of most rows are never read. replay() walks the step's schedule
+// (Inkling2WideGraph::forward_blocks: its 48 visits, the bank save / restore of the looped passes and every table mix)
+// once and keeps, per state buffer, the groups of every query row a table mix reads against it; the graph saves only
+// those groups (depth_mix::MixArgs::save_qg_mask) and block_mix_args refuses any table read outside them.
+// The previous pass's messages read no table scores at any step size: rows <= FeedbackMessages::max_rows take bank[0]'s
+// saved scale only (always saved), larger steps mix loop_res_query / loop_kv_res_query rows, which have no table rows.
+namespace ink_wide_save {
+inline constexpr int visits = 24, applications = 48;
+// State buffers: 0 the embedding rows, 1 + k boundary k (k = 0..7), 9 + i rolling row i (never saved).
+inline constexpr int embedding_id = 0, boundary_id = 1, rolling_id = 9, states = 11;
+enum Kind : int { ATTENTION = 0, FFN = 1, FINAL = 2 };
+// The table query rows in order (Inkling2WideGraph::init_mix_tables): visit p's attention-input query (p > 0; three
+// rows when p % 6 == 5), then its FFN query, for p = 0..23; then the final query. f(kind, visit, rows).
+template <class F> constexpr void for_each_query(F &&f) {
+    for (int p = 0; p < visits; ++p) {
+        if (p > 0) f(ATTENTION, p, p % 6 == 5 ? 3 : 1);
+        f(FFN, p, 1);
+    }
+    f(FINAL, 0, 1);
+}
+inline constexpr int group_rows = 8;   // query rows per saved group (depth_mix SAVE_QG)
+// bit q / group_rows of every query row q in [q0, q0 + rows)
+constexpr uint32_t query_groups(int q0, int rows) {
+    uint32_t g = 0;
+    for (int q = q0; q < q0 + rows; ++q) g |= 1u << (q / group_rows);
+    return g;
+}
+struct Reads {
+    std::array<uint32_t, states> groups{};   // per state buffer: the query groups read against its saved row
+    int nqa = 0;                             // table query rows
+    int mixes = 0;                           // table mixes of a step
+    bool ok = true;                          // false: a list overflowed (not Inkling's schedule)
+};
+constexpr Reads replay() {
+    std::array<int, visits> attention{}, ffn{};
+    int final_row = 0, nqa = 0;
+    for_each_query([&](int kind, int p, int rows) {
+        (kind == ATTENTION ? attention[size_t(p)] : kind == FFN ? ffn[size_t(p)] : final_row) = nqa;
+        nqa += rows;
+    });
+    Reads r{};
+    r.nqa = nqa;
+    struct List {
+        std::array<int, 12> id{};
+        int n = 0;
+    };
+    List saved{}, prelude{};
+    int cur = embedding_id, prelude_cur = embedding_id;
+    // a table mix of query rows [q0, q0 + rows): every saved state (none: no table) is read for those rows
+    auto mix = [&](int q0, int rows) {
+        if (saved.n == 0) return;
+        ++r.mixes;
+        for (int i = 0; i < saved.n; ++i) r.groups[size_t(saved.id[size_t(i)])] |= query_groups(q0, rows);
+    };
+    for (int il = 0; il < applications; ++il) {
+        const int p = il < 6 ? il : il < 42 ? 6 + (il - 6) % 12 : il - 24;
+        if (il == 6) { prelude = saved; prelude_cur = cur; }
+        if (il == 18 || il == 30) { saved = prelude; cur = prelude_cur; }   // (the bank: no table scores, above)
+        if (p > 0) mix(attention[size_t(p)], p % 6 == 5 ? 3 : 1);           // attention_inputs (both paths)
+        if (p % 6 == 0) {
+            if (saved.n == int(saved.id.size())) { r.ok = false; return r; }
+            saved.id[size_t(saved.n++)] = cur;
+        }
+        mix(ffn[size_t(p)], 1);
+        cur = il % 6 == 5 ? boundary_id + il / 6 : rolling_id + il % 2;
+    }
+    mix(final_row, 1);
+    return r;
+}
+} // namespace ink_wide_save
+static_assert(ink_wide_save::group_rows == depth_mix::detail::SAVE_QG, "Inkling selective save: query group rows");
+
 class Inkling2WideGraph final : public ModelGraph {
 public:
     static constexpr int width = 2304, expert_width = 1152, experts_per_layer = 128, top_k = 8;
@@ -135,6 +209,11 @@ private:
     int query_count = 0;
     const float **decode_queries = nullptr;
     float *decode_inv = nullptr, *decode_scores = nullptr;
+    // Selective table save (#232; B70_INK_WIDE_SELECTIVE_SAVE=0 saves every group): per state buffer (ink_wide_save
+    // ids) its rows and the query groups its table row keeps, from ink_wide_save::replay() at init.
+    const bool selective_save = env_flag("B70_INK_WIDE_SELECTIVE_SAVE", true);
+    std::array<const float*, ink_wide_save::states> save_states{};
+    std::array<uint32_t, ink_wide_save::states> save_groups{};
 
     // Host side (declared after the context; the destructor drains the queue first).
     PageAlignedBuffer<swa_relpe::WideRow> staged_rows;
@@ -582,11 +661,10 @@ private:
             mix_query_index.emplace(query, int(queries.size()));
             for (int i = 0; i < rows; ++i) queries.push_back(query + size_t(i) * width);
         };
-        for (int p = 0; p < 24; ++p) {
-            add(visit_weights[size_t(p)].query, p % 6 == 5 ? 3 : 1);
-            add(visit_weights[size_t(p)].ffn_query, 1);
-        }
-        add(final_query, 1);
+        ink_wide_save::for_each_query([&](int kind, int p, int rows) {
+            const auto &w = visit_weights[size_t(p)];
+            add(kind == ink_wide_save::ATTENTION ? w.query : kind == ink_wide_save::FFN ? w.ffn_query : final_query, rows);
+        });
         query_count = int(queries.size());
         decode_queries = alloc<const float*>(queries.size());
         decode_inv = alloc<float>(saved_boundaries.size() * size_t(batch));
@@ -611,6 +689,26 @@ private:
         head_lanes = alloc<float>(head_lanes_cap);
         next_ids = alloc<int32_t>(size_t(logit_rows));
         head_part_ids = alloc<int32_t>(size_t(logit_rows) * 64);
+        init_selective_save();
+    }
+
+    // The state buffers' saved query groups (#232), keyed by their rows (never by save slot or visit).
+    void init_selective_save() {
+        namespace ws = ink_wide_save;
+        constexpr ws::Reads reads = ws::replay();
+        static_assert(reads.ok && reads.nqa >= 1 &&
+                      (reads.nqa + depth_mix::detail::SAVE_QG - 1) / depth_mix::detail::SAVE_QG <=
+                          depth_mix::detail::SAVE_QG_MAX);
+        if (reads.nqa != query_count) throw std::logic_error("Inkling selective save: table query rows");
+        save_states[size_t(ws::embedding_id)] = embedding;
+        for (size_t k = 0; k < bs.boundary.size(); ++k) save_states[size_t(ws::boundary_id) + k] = bs.boundary[k];
+        for (size_t i = 0; i < 2; ++i) save_states[size_t(ws::rolling_id) + i] = bs.rolling[i];
+        save_groups = reads.groups;
+    }
+    uint32_t saved_query_groups(const float *state) const {
+        for (size_t i = 0; i < save_states.size(); ++i)
+            if (save_states[i] == state) return save_groups[i];
+        return 0;
     }
 
     // ---- one step ----------------------------------------------------------------------------------------------
@@ -670,8 +768,13 @@ private:
         if (!saved.empty() && mix_query_index.contains(query)) {
             mix.tinv = decode_inv; mix.tsc = decode_scores; mix.T = batch;
             mix.NQA = query_count; mix.qi0 = mix_query_index.at(query);
+            const uint32_t reads = selective_save ? ink_wide_save::query_groups(mix.qi0, queries) : 0u;
             for (size_t i = 0; i < saved.size(); ++i) {
                 const auto* ptr = mix.st[i];
+                // selective save: this state's row keeps the replay's groups, which must cover this mix's rows
+                const uint32_t kept = selective_save ? saved_query_groups(ptr) : 0u;
+                if ((kept & reads) != reads)
+                    throw std::logic_error("Inkling selective save: a table mix reads a query group its state did not save");
                 const auto end = saved_boundaries.begin() + num_saved;
                 auto it = std::find(saved_boundaries.begin(), end, ptr);
                 mix.slot[i] = int(it - saved_boundaries.begin());
@@ -681,6 +784,7 @@ private:
                 save.ntok = m; save.n = width; save.ns = 1; save.nq = 0; save.st[0] = ptr;
                 save.T = batch; save.tinv = decode_inv; save.tsc = decode_scores; save.NQA = query_count;
                 save.qall = decode_queries; save.save_slot = int(num_saved);
+                save.save_qg_mask = kept;   // 0: every group
                 depth_mix::launch_mix(dc.q, save);
                 saved_boundaries[num_saved++] = ptr;
             }

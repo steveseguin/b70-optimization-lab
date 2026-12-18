@@ -53,6 +53,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1161,6 +1162,64 @@ public:
         return std::max(0, pos - swa_window + 1);
     }
     hc_glue::GraphHostCache hc;
+    // Issue #257 (Wave-23C): bounded host-only side cache (0 B GPU VRAM) of the final prompt token's
+    // post-output_norm FP32 hidden row so exact-hit sampled prefills replay LM head + live sampler/schema
+    // with evaluated == 0 and greedy exact hits warm-start mtp_->d_h at step 0 without running the trunk.
+    bool exact_prefix_h_enabled_ = env_flag("B70_GEMMA4_EXACT_PREFIX_H", true);
+    struct ExactPrefixHiddenCache {
+        static constexpr size_t kMaxEntries = 256;
+        struct Entry {
+            HostCacheKey key{};
+            std::vector<int32_t> tokens;
+            std::vector<float> h_norm;
+        };
+        std::list<Entry> lru;
+
+        void clear() noexcept { lru.clear(); }
+        size_t size() const noexcept { return lru.size(); }
+
+        const std::vector<float>* find(const HostCacheKey& key, const int32_t* tokens, size_t n,
+                                       bool touch = false) noexcept {
+            const auto it = find_iter(key, tokens, n);
+            if (it == lru.end()) return nullptr;
+            if (touch && it != lru.begin()) lru.splice(lru.begin(), lru, it);
+            return &it->h_norm;
+        }
+
+        void touch(const HostCacheKey& key, const int32_t* tokens, size_t n) noexcept {
+            (void)find(key, tokens, n, /*touch=*/true);
+        }
+
+        void erase(const HostCacheKey& key, const int32_t* tokens, size_t n) noexcept {
+            const auto it = find_iter(key, tokens, n);
+            if (it != lru.end()) lru.erase(it);
+        }
+
+        void put(const HostCacheKey& key, const std::vector<int32_t>& tokens, std::vector<float> h_norm) {
+            if (tokens.empty() || h_norm.empty()) return;
+            if (const auto it = find_iter(key, tokens.data(), tokens.size()); it != lru.end()) {
+                it->h_norm = std::move(h_norm);
+                if (it != lru.begin()) lru.splice(lru.begin(), lru, it);
+                return;
+            }
+            Entry entry{key, tokens, std::move(h_norm)};
+            while (lru.size() >= kMaxEntries) lru.pop_back();
+            lru.push_front(std::move(entry));
+        }
+
+    private:
+        std::list<Entry>::iterator find_iter(const HostCacheKey& key, const int32_t* tokens, size_t n) noexcept {
+            if (!tokens || n == 0) return lru.end();
+            for (auto it = lru.begin(); it != lru.end(); ++it) {
+                if (it->tokens.size() == n && it->key == key &&
+                    std::equal(it->tokens.begin(), it->tokens.end(), tokens)) {
+                    return it;
+                }
+            }
+            return lru.end();
+        }
+    };
+    ExactPrefixHiddenCache hc_term_h_;
     void set_serve_mode(bool serve) override {
         if (swa_ring_.active && serve) {
             const HostCacheEnvConfig hcfg = parse_host_cache_env(wide_slots, true);
@@ -1169,6 +1228,7 @@ public:
                     "Gemma4 host KV cache (B70_HOST_CACHE=1) is not supported with B70_GEMMA4_SWA_KV_RING=1");
             }
             hc.serve_mode = false;
+            hc_term_h_.clear();
             if (!hc_swa_logged) {
                 hc_swa_logged = true;
                 std::fprintf(stderr,
@@ -1178,6 +1238,9 @@ public:
         }
         hc.serve_mode = serve;
         hc.init("Gemma4", wide_slots);
+        if (!hc.active(wide_slots) || swa_ring_.active || !exact_prefix_h_enabled_) {
+            hc_term_h_.clear();
+        }
         if (hc.active(wide_slots) && !hc_swa_logged) {
             hc_swa_logged = true;
             std::fprintf(stderr, "[Gemma4] Host prefix cache SWA tail mode: %s (B70_GEMMA4_HC_SWA_TAIL)%s\n",
@@ -1194,12 +1257,13 @@ public:
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
 #ifndef B70_XE_LPG
-        // A full prefix hit returns the cached next token without a forward pass: no target h row then, and the
-        // first generation step runs plain (that step captures h). forward_chunk re-validates it otherwise.
+        // A full prefix hit warms mtp_->d_h from hc_term_h_ when cached; otherwise the first generation step
+        // runs plain (that step captures h). forward_chunk re-validates it otherwise.
         mtp_h_valid_ = false;
         mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
 #endif
         hc.last = {};
+        if (!hc.active(wide_slots)) hc_term_h_.clear();
         if (n == 0) return -1;
         if (!tokens) throw std::invalid_argument("Null Gemma4 prompt");
         if (n > static_cast<size_t>(slot_ctx - cur_pos)) throw std::out_of_range("Gemma4 context limit exceeded");
@@ -1214,13 +1278,111 @@ public:
             return next;
         }
 #endif
-        return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+        const bool sampling = sampling_active() || json_active();
+        if (exact_prefix_h_enabled_ && hc.active(wide_slots) && cur_pos == 0 && !swa_ring_.active &&
+            n >= hc.cache.min_tokens() && cfg.n_embd > 0) {
+            const HostCacheKey key = hc_key();
+            if (const std::vector<float>* term_h = hc_term_h_.find(key, tokens, n, /*touch=*/false);
+                term_h && term_h->size() == static_cast<size_t>(cfg.n_embd)) {
+                const HostCacheEntry* hit = hc.cache.find_longest_prefix(
+                    key, tokens, n, /*touch=*/false, /*allow_exact_without_next=*/true);
+                if (hit && hit->tokens.size() == n) {
+                    const double t0 = now_s();
+                    try {
+                        hc_glue::restore_snapshot(*this, *hit);
+                    } catch (...) {
+                        try { reset(); } catch (...) {}
+                        throw;
+                    }
+                    hc.last.restore_ms = (now_s() - t0) * 1e3;
+                    hc.last.restored = n;
+                    hc.last.evaluated = 0;
+                    // Promote LRU entries only after restore succeeds; next_tok=-1 keeps any cached next_tok.
+                    (void)hc.cache.prepare_slot(key, tokens, n, /*needed_bytes=*/1, /*next_tok=*/-1);
+                    hc_term_h_.touch(key, tokens, n);
+                    const size_t h_bytes = static_cast<size_t>(cfg.n_embd) * sizeof(float);
+                    if (!sampling && hit->next_tok >= 0) {
+#ifndef B70_XE_LPG
+                        if (mtp_) {
+                            with_host_cache_copy_batch(dev.q, [&] {
+                                dev.q.memcpy(mtp_->d_h, term_h->data(), h_bytes);
+                            });
+                            mtp_h_valid_ = true;
+                        }
+#endif
+                        return hit->next_tok;
+                    }
+                    try {
+                        dev.q.memcpy(d_norm, term_h->data(), h_bytes);
+                        if (lm_shard && tp > 1) {
+                            for (int r = 1; r < tp; ++r) {
+                                devs[static_cast<size_t>(r)].q.memcpy(peer(r).d_norm, term_h->data(), h_bytes);
+                            }
+                        }
+                        dev.q.wait_and_throw();
+                        if (lm_shard && tp > 1) {
+                            for (int r = 1; r < tp; ++r) devs[static_cast<size_t>(r)].q.wait_and_throw();
+                        }
+                    } catch (...) {
+                        for (auto& d : devs) { try { d.q.wait(); } catch (...) {} }
+                        try { reset(); } catch (...) {}
+                        throw;
+                    }
+#ifndef B70_XE_LPG
+                    if (mtp_) {
+                        dev.q.memcpy(mtp_->d_h, d_norm, h_bytes);
+                        mtp_h_valid_ = true;
+                    }
+#endif
+                    return score_and_sample_from_d_norm();
+                }
+                // Drop stale term_h if the matching KV snapshot was evicted from hc.cache.
+                hc_term_h_.erase(key, tokens, n);
+            }
+        }
+        const int32_t next = hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+        if (exact_prefix_h_enabled_ && hc.active(wide_slots) && hc.hist_ok && !swa_ring_.active &&
+            hc.last.evaluated > 0 && cur_pos == static_cast<int>(n) &&
+            n >= hc.cache.min_tokens() && hc.hist.size() == n && cfg.n_embd > 0) {
+            const HostCacheKey key = hc_key();
+            bool has_exact_kv = false;
+            if (sampling) {
+                const double t_keep = now_s();
+                const bool saved = hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+                if (saved) {
+                    hc.last.keep_ms += (now_s() - t_keep) * 1e3;
+                    has_exact_kv = true;
+                } else {
+                    // Never pair this prompt run's hidden row with a pre-existing (e.g. finish_request) KV snapshot.
+                    hc_term_h_.erase(key, tokens, n);
+                }
+            } else {
+                const HostCacheEntry* exact = hc.cache.find_longest_prefix(
+                    key, tokens, n, /*touch=*/false, /*allow_exact_without_next=*/false);
+                has_exact_kv = (exact && exact->tokens.size() == n);
+            }
+            if (has_exact_kv) {
+                try {
+                    std::vector<float> h_norm(static_cast<size_t>(cfg.n_embd));
+                    with_host_cache_copy_batch(dev.q, [&] {
+                        dev.q.memcpy(h_norm.data(), d_norm, static_cast<size_t>(cfg.n_embd) * sizeof(float));
+                    });
+                    hc_term_h_.put(key, hc.hist, std::move(h_norm));
+                } catch (...) {
+                    try { dev.q.wait(); } catch (...) {}
+                }
+            }
+        }
+        return next;
     }
     void finish_request() override {
         double finish_keep_ms = 0.0;
         if (hc.hist_ok && hc.active(wide_slots)) {
             const auto t0 = std::chrono::steady_clock::now();
-            (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+            if (hc_glue::save_snapshot(*this, /*next_tok=*/-1)) {
+                // Drop any orphaned prompt hidden row before pairing this decode-history KV snapshot with anything.
+                hc_term_h_.erase(hc_key(), hc.hist.data(), hc.hist.size());
+            }
             finish_keep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
         if (hc_stats && hc.active(wide_slots)) {
@@ -1385,6 +1547,47 @@ public:
     }
 
 private:
+    int32_t score_and_sample_from_d_norm() {
+        auto& q = dev.q;
+        const bool sampling = sampling_active() || json_active();
+        const bool greedy_fused = fused_softcap_argmax && !sampling;
+        {
+            Gemma4ProfSpan ps(q, active_prof_, "lm_head");
+            if (lm_shard) {
+                for (int r = 0; r < tp; ++r) shard_lm_head(r, false, 1, !greedy_fused);
+            } else {
+                project(q, lm_head, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
+                if (!greedy_fused && cfg.final_logit_softcap > 0.0f)
+                    launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
+            }
+        }
+        Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
+        if (sampling) {
+            const uint64_t pos = static_cast<uint64_t>(std::max(cur_pos - 1, 0));
+            const std::vector<std::vector<int32_t>> hist{sampling_row_history()};
+            uint32_t tok = 0;
+            const auto ranks = lm_shard
+                ? shard_logits(false)
+                : std::vector<sampler::RankLogits>{{&q, d_logits, static_cast<uint32_t>(cfg.vocab_size), 0}};
+            sample_target_rows_tp(ranks, 1, &pos, hist, &tok);
+            return tok == sampler::kNoToken ? (json_active() ? -1 : 0) : static_cast<int32_t>(tok);
+        }
+        int32_t next_tok = 0;
+        if (lm_shard) {
+            sharded_argmax(false, 1, &next_tok);
+            return next_tok;
+        }
+        if (fused_softcap_argmax) {
+            launch_gemma4_softcap_argmax(q, d_logits, 1, cfg.vocab_size, cfg.final_logit_softcap,
+                                         d_argmax_part_vals, d_argmax_part_ids, d_argmax);
+        } else {
+            launch_argmax(q, d_logits, cfg.vocab_size, d_argmax);
+        }
+        q.memcpy(&next_tok, d_argmax, sizeof(int32_t));
+        q.wait_and_throw();
+        return next_tok;
+    }
+
     int32_t finish_chunk(const int32_t* tokens, int M, int last_row, bool compute_logits) {
         cur_pos += M;
         wide_slot_len[0] = cur_pos;
@@ -1397,6 +1600,15 @@ private:
         auto& q = dev.q;
         const float* last_x = d_x + static_cast<size_t>(last_row) * cfg.n_embd;
         launch_rmsnorm(q, last_x, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
+        if (lm_shard) {
+            // Every rank holds the same post-allreduce d_x; each norms its last row before scoring its vocab shard.
+            for (int r = 1; r < tp; ++r) {
+                auto& pr = peer(r);
+                launch_rmsnorm(devs[static_cast<size_t>(r)].q,
+                               pr.d_x + static_cast<size_t>(last_row) * cfg.n_embd,
+                               pr.output_norm, pr.d_norm, 1, cfg.n_embd, cfg.rms_eps);
+            }
+        }
 #ifndef B70_XE_LPG
         if (mtp_) {
             // gemma4-assistant h input = the target's post-output_norm hidden row (llama.cpp gemma4.cpp h_nextn).
@@ -1404,52 +1616,7 @@ private:
             mtp_h_valid_ = true;
         }
 #endif
-        const bool greedy_fused = fused_softcap_argmax && !sampling_active();
-        if (lm_shard) {
-            // Every rank holds the same post-allreduce d_x; each norms its last row and scores its vocab shard.
-            {
-                Gemma4ProfSpan ps(q, active_prof_, "lm_head");
-                for (int r = 0; r < tp; ++r) {
-                    auto& rq = devs[static_cast<size_t>(r)].q;
-                    if (r > 0) {
-                        auto& pr = peer(r);
-                        launch_rmsnorm(rq, pr.d_x + static_cast<size_t>(last_row) * cfg.n_embd, pr.output_norm, pr.d_norm,
-                                       1, cfg.n_embd, cfg.rms_eps);
-                    }
-                    shard_lm_head(r, false, 1, !greedy_fused);
-                }
-            }
-            Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
-            int32_t next_tok = 0;
-            if (sampling_active()) {
-                const uint64_t pos = static_cast<uint64_t>(std::max(cur_pos - 1, 0));
-                const std::vector<std::vector<int32_t>> hist{sampling_row_history()};
-                uint32_t tok = 0;
-                sampler::sample_rows_tp(shard_logits(false), 1, sampling_, &pos, hist, &tok, &sampler_scratch_);
-                next_tok = tok == sampler::kNoToken ? 0 : static_cast<int32_t>(tok);
-            } else {
-                sharded_argmax(false, 1, &next_tok);
-            }
-            return next_tok;
-        }
-        {
-            Gemma4ProfSpan ps(q, active_prof_, "lm_head");
-            project(q, lm_head, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
-            if (!greedy_fused && cfg.final_logit_softcap > 0.0f)
-                launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
-        }
-        Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
-        if (sampling_active()) return sample_last_row_1rank(q, d_logits, cfg.vocab_size, cur_pos);
-        if (fused_softcap_argmax) {
-            launch_gemma4_softcap_argmax(q, d_logits, 1, cfg.vocab_size, cfg.final_logit_softcap,
-                                         d_argmax_part_vals, d_argmax_part_ids, d_argmax);
-        } else {
-            launch_argmax(q, d_logits, cfg.vocab_size, d_argmax);
-        }
-        int32_t next_tok = 0;
-        q.memcpy(&next_tok, d_argmax, sizeof(int32_t));
-        q.wait_and_throw();
-        return next_tok;
+        return score_and_sample_from_d_norm();
     }
 
 public:

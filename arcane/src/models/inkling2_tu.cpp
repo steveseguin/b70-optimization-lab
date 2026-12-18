@@ -88,6 +88,28 @@ std::string find_inkling_draft_vocab(const std::string& draft_path, std::string&
 
 Inkling2Graph* ink(const std::unique_ptr<ModelGraphBase>& graph) { return dynamic_cast<Inkling2Graph*>(graph.get()); }
 
+// #187 (B70_INK_SKIP_DECODE_TAP_RING, default 1): NativeInklingEngine disables drafter-context ring writes at
+// construction time so decode steps skip the ring (their taps still reach the drafter via inject). Only prefix states
+// read that ring, and they are prompt states: prefill() and feed() re-enable keep_tap_ring for their scope (and restore
+// the previous value on return or throw).
+class PrefillTapRingGuard {
+public:
+    explicit PrefillTapRingGuard(Inkling2Graph* graph) : g_(graph) {
+        if (!g_) return;
+        prev_ = g_->keeps_tap_ring();
+        g_->set_keep_tap_ring(true);
+    }
+    ~PrefillTapRingGuard() {
+        if (g_) g_->set_keep_tap_ring(prev_);
+    }
+    PrefillTapRingGuard(const PrefillTapRingGuard&) = delete;
+    PrefillTapRingGuard& operator=(const PrefillTapRingGuard&) = delete;
+
+private:
+    Inkling2Graph* g_ = nullptr;
+    bool prev_ = true;
+};
+
 } // namespace
 
 struct NativeInklingEngine::Impl {
@@ -175,6 +197,7 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
         // A saved or snapshotted state carries the drafter's context (its taps), kept from position 0. (A restore
         // injects a file's taps whether or not this ring is kept.)
         if (g->supports_mtp() && (impl->snapshots || !cache_save.empty())) g->keep_draft_context();
+        if (env_flag("B70_INK_SKIP_DECODE_TAP_RING", true)) g->set_keep_tap_ring(false);
         if (!cache_load.empty()) {
             if (serve_mode) {   // held apart from the snapshots (INK_SNAP=0 too): a request that starts with it continues from it
                 const auto t = std::chrono::steady_clock::now();
@@ -271,6 +294,7 @@ int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks) {
     last_prefill = {};
     if (toks.empty()) return -1;
     auto* g = ink(graph);
+    const PrefillTapRingGuard ring(g);
     const bool fresh = g && g->current_pos() == 0;
     using clock = std::chrono::steady_clock;
     const auto ms_since = [](clock::time_point t) {
@@ -359,6 +383,7 @@ int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks) {
 }
 
 int32_t NativeInklingEngine::feed(const std::vector<int32_t>& toks, size_t from) {
+    const PrefillTapRingGuard ring(ink(graph));
     const int g_max = graph->max_prefill_chunk();
     const int max_chunk = std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
     struct FutureGuard {

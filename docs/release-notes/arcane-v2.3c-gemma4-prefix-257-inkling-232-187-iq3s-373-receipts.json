@@ -1,0 +1,129 @@
+{
+  "wave": "Wave-23C (Z203)",
+  "version": "arcane-v2.3c",
+  "timestamp_utc": "2026-12-18T11:36:00Z",
+  "status": "passed",
+  "total_new_gpu_faults": 0,
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "bytes": 196917600,
+    "sha256": "030780c7551fca01d4d2bdd21a4df397c116edc8595a3edcf1732b42326c1a66",
+    "toolchain": "IGC 2.43.9 / ocloc 26.44.40734.8",
+    "zeinfo_audit": "depth_mix: found=238 bad=0; MixLiveK: found=140 bad=0; NormK: found=24 bad=0; MixK: found=8 bad=0"
+  },
+  "issue_228_closeout": {
+    "test": "arcane/tests/test_p2p_mailbox_and_host_cache.py",
+    "status": "PASS"
+  },
+  "track_a_gemma4_257": {
+    "issue": 257,
+    "summary": "Gemma-4 exact-prefix sampled & MTP reuse via ExactPrefixHiddenCache + finish_request() decode-history guard",
+    "files": [
+      "arcane/src/models/gemma4_graph.hpp",
+      "arcane/tests/test_gemma4_w23c_exact_prefix_257.py"
+    ],
+    "audit": "Claude Opus high ([P1]+[P2] fixed)",
+    "offline_gate": "test_gemma4_w23c_exact_prefix_257.py OK (o2, o2_xelpg, asan_ubsan); icpx -fsyntax-only other_models_tu.cpp (intel_gpu_bmg_g31 & B70_XE_LPG) SYNTAX_OK; TU coupling 0 violations",
+    "live_model": "Gemma-4-26B-A4B-it-UD-Q8_K_XL + F16-MTP (spec=3, --ctx 4096 --mode lossless --kv f16, prompt_tokens=40)",
+    "live_1x": {
+      "vram_gib": 26.56,
+      "load_s": 12.38,
+      "cold_s42_ms": 203.51,
+      "hit_s42_ms": 4.92,
+      "restored": 40,
+      "eval": 0,
+      "ttft_speedup": 41.36,
+      "hit_s99_ms": 4.64,
+      "hit_greedy_mtp_ms": 4.05,
+      "adv_evals": [1, 1],
+      "parity_100pct": true
+    },
+    "live_2x": {
+      "cold_s42_ms": 110.23,
+      "hit_s42_ms": 3.16,
+      "eval": 0,
+      "ttft_speedup": 34.88,
+      "hit_s99_ms": 1.94,
+      "hit_greedy_mtp_ms": 1.2,
+      "adv_evals": [1, 1],
+      "parity_100pct": true
+    }
+  },
+  "track_b_inkling2_232_187": {
+    "issues": [232, 187],
+    "summary": "Selective depth-mix score save (42->25 query groups), B70_INK_SKIP_DECODE_TAP_RING=1 default tap-ring skip on decode, and MixLiveK<12,true,5,true,true> zero-spill LATE_W fix",
+    "files": [
+      "arcane/include/kernels/norm_hc/xe2_depth_mix.hpp",
+      "arcane/src/models/inkling2_wide.hpp",
+      "arcane/src/models/inkling2_graph.hpp",
+      "arcane/src/models/inkling2_tu.cpp",
+      "arcane/tests/test_inkling2_w23c_232_187.cpp",
+      "arcane/tests/test_inkling2_w23c_232_187.py"
+    ],
+    "audit": "Carbon Pro ce2978dc CLEAN (0 P0/P1, 2 P2 fixed)",
+    "offline_gate": "test_inkling2_w23c_232_187.py --gpu --no-bench OK (9,240 NaN-poisoned cases across n=2304,2560,3072,4096, 2304/53, 2304/128; ZEINFO_AUDIT kernels=40 bad=0); test_inkling_k18_and_vram_cleanup.py PASS",
+    "card4_abba": {
+      "m1": "1.009x",
+      "m2": "1.010x",
+      "m4": "1.013x",
+      "m8": "1.087x",
+      "m16": "1.253x",
+      "m32": "1.566x",
+      "groups": "42->25",
+      "cases": 7440
+    },
+    "live_1x_4x": {
+      "model": "Inkling-2-Mini-UD-IQ4_XS.gguf + dflash2-Inkling-2-Mini-Q8_0.gguf (--ctx 4096 --mode lossless --spec 7)",
+      "1x_gen_ms_skip1_vs_0": [317.01, 312.26],
+      "4x_gen_ms_skip1_vs_0": [197.82, 195.29],
+      "cache_restored": 31,
+      "parity_100pct": true
+    },
+    "live_1x_wide": {
+      "flags": "--slots 32 --wide-bench (B70_WIDE_PARITY_STEPS=32, VRAM=28.69 GiB)",
+      "B16_SEL1": {
+        "prefill_ms": 240.15,
+        "prefill_agg_tok_s": 666.3,
+        "decode_ms": 1118.02,
+        "decode_agg_tok_s": 457.95,
+        "tok_s_per_slot": 28.62,
+        "ms_per_step": 34.94,
+        "parity": "528/528 (100.00%) exact_slots=16/16 [EXACT PASS]"
+      },
+      "B32_SEL1": {
+        "prefill_ms": 374.19,
+        "prefill_agg_tok_s": 855.2,
+        "decode_ms": 1561.0,
+        "decode_agg_tok_s": 655.99,
+        "tok_s_per_slot": 20.5,
+        "ms_per_step": 48.78,
+        "parity": "1056/1056 (100.00%) exact_slots=32/32 [EXACT PASS]"
+      },
+      "B32_SEL0": {
+        "prefill_ms": 374.9,
+        "prefill_agg_tok_s": 853.6,
+        "decode_ms": 1562.77,
+        "decode_agg_tok_s": 655.24,
+        "tok_s_per_slot": 20.48,
+        "ms_per_step": 48.84,
+        "parity": "1056/1056 (100.00%) exact_slots=32/32 [EXACT PASS]"
+      }
+    }
+  },
+  "track_c_qwen4_iq3s_373": {
+    "issue": 373,
+    "summary": "Qwen4 GSQ-RCO-IQ3_S 0-ULP grouped small-M MoE probe (reverted cleanly as empirical NO-GO)",
+    "card5_gate": "ZEINFO_PASS kernels=13 grf=128 simd=16 spill=0 private=0 scratch=0 ptmb=0; W23C_PARITY_PASS cases=168 memcmp=0 max_ulp=0; COLD_POOL experts=256 gate_up_MiB=220.0 down_MiB=110.0 L2_MiB=18; cold_ABBA=48/48 memcmp=0 faults=0",
+    "m4_m8_decisions": {
+      "Down_SMDN_L1": "0.8044x (min 0.7868x)",
+      "Down_SMDN_SLM": "1.0373x (min 0.8341x)",
+      "Down_VDN_RP4_L1": "0.9230x (min 0.8627x)",
+      "Down_VDN_RP4_SLM": "0.9906x (min 0.8756x)",
+      "Down_VDN_RP8_L1": "0.8321x (min 0.6745x)",
+      "Down_VDN_RP8_SLM": "0.8888x (min 0.7130x)",
+      "GateUp_L1": "0.9434x (min 0.8266x)",
+      "GateUp_SLM": "0.9694x (min 0.9230x)"
+    },
+    "disposition": "All 8 candidates missed >= 1.05x target; reverted cleanly from tree"
+  }
+}
