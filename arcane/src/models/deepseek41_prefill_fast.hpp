@@ -32,9 +32,11 @@
 #ifndef B70_DSV41_Q5K_PREFILL_LIGHT
 namespace b70::dsv41_fast {
 
-inline constexpr int kMaxGlobalHits = 256 * 6;
-inline constexpr int kMaxGlobalLocalExperts = 64;
-inline constexpr int kMaxGlobalSlices = 128;  // ceil(1536 / 36) = 43, extra room for bucket transitions
+// Wave-22U: widened for N-rank EP (1..8 cards). One rank may own up to all 384
+// experts (single card) and a 512-row chunk routes 512 * kTopK = 3072 hits.
+inline constexpr int kMaxGlobalHits = 512 * 6;
+inline constexpr int kMaxGlobalLocalExperts = 384;
+inline constexpr int kMaxGlobalSlices = 256;  // ceil(3072 / 36) = 86, extra room for bucket transitions
 inline constexpr int kSliceHitCap = 36;       // matches kDsv41HitPackMax
 
 struct Dsv41GlobalSlice {

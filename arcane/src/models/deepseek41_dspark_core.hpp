@@ -43,6 +43,11 @@
 #else
 #include "../../include/kernels/attention/xe2_dsv41_tree_attn.hpp"
 #endif
+#if __has_include("runtime/dsv41_ep.hpp")
+#include "runtime/dsv41_ep.hpp"
+#else
+#include "../../include/runtime/dsv41_ep.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -127,6 +132,11 @@ constexpr int local_expert_index(int e) { return e - rank_expert_begin(rank_of_e
 static_assert(rank_expert_begin(kRanks) == kExperts, "partition must sum to 128 experts");
 static_assert(rank_of_expert(21) == 0 && rank_of_expert(22) == 1 && rank_of_expert(44) == 2);
 static_assert(rank_of_expert(127) == 5 && local_expert_index(127) == 20 && rank_expert_begin(5) == 107);
+
+// Wave-22U: N-rank EP (1..8 cards). The drafter's expert split comes from
+// Dsv41PlacementPlan::dspark_exp_offset; the six-rank partition above is its EP6 view.
+inline constexpr int kMaxRanks = dsv41_ep::kMaxEpRanks;
+static_assert(kMaxRanks >= kRanks && kMaxRanks == 8);
 
 // ---------------------------------------------------------------------------
 // Minimal GGUF v3 header parser.
@@ -284,12 +294,17 @@ struct DsparkPlan {
     };
     uint32_t expert_type;
     uint64_t expert_bytes;
-    std::array<Slice, kRanks> ranks;
+    std::array<Slice, kRanks> ranks;  // EP6 view (22/22/21/21/21/21), kept for every plan
     uint64_t owner_bytes;  // non-routed weights, stored once on the head owner
+    // Wave-22U: the split actually used by the drafter. Slices 0..n_ranks-1 are
+    // contiguous and cover all 128 experts; the rest are zero.
+    int n_ranks = 0;
+    std::array<Slice, kMaxRanks> slices{};
 };
 
 struct DsparkHeader;
 inline DsparkPlan build_dspark_plan(const DsparkHeader& h);
+inline DsparkPlan build_dspark_plan(const DsparkHeader& h, const dsv41_ep::Dsv41PlacementPlan& ep_plan);
 
 struct DsparkHeader {
     std::filesystem::path path;
@@ -507,7 +522,9 @@ inline DsparkPlan build_dspark_plan(const DsparkHeader& h) {
     for (int r = 0; r < kRanks; ++r) {
         const int count = rank_expert_count(r);
         plan.ranks[size_t(r)] = {count, rank_expert_begin(r) * plan.expert_bytes, count * plan.expert_bytes};
+        plan.slices[size_t(r)] = plan.ranks[size_t(r)];
     }
+    plan.n_ranks = kRanks;
 
     auto expect = [&](const std::string& name, uint32_t type, std::array<uint64_t, 4> ne, uint32_t dims = 0) {
         const TensorInfo& t = h.tensor(name);
@@ -560,6 +577,30 @@ inline DsparkPlan build_dspark_plan(const DsparkHeader& h) {
     dense("fc.weight", kTapWidth, kHidden, kGgmlQ6_K);
     expect("enc.output_norm.weight", kGgmlF32, {kHidden, 1, 1, 1});
     expect("output_norm.weight", kGgmlF32, {kHidden, 1, 1, 1});
+    return plan;
+}
+
+// Wave-22U: the same validated plan with the routed-expert split taken from an N-rank placement plan.
+// Rank r holds DSpark experts [dspark_exp_offset[r], dspark_exp_offset[r + 1]) of every bank; a rank
+// may hold none. `ranks` keeps its EP6 view so six-rank consumers see identical bytes.
+inline DsparkPlan build_dspark_plan(const DsparkHeader& h, const dsv41_ep::Dsv41PlacementPlan& ep_plan) {
+    std::string err;
+    if (!ep_plan.validate(&err)) throw std::invalid_argument("dspark: invalid placement plan: " + err);
+    if (ep_plan.dspark_total_experts != kExperts)
+        throw std::invalid_argument("dspark: placement plan splits " + std::to_string(ep_plan.dspark_total_experts) +
+                                    " DSpark experts, the drafter has " + std::to_string(kExperts));
+    DsparkPlan plan = build_dspark_plan(h);
+    plan.slices = {};
+    plan.n_ranks = ep_plan.n_ranks;
+    uint64_t end = 0;
+    for (int r = 0; r < ep_plan.n_ranks; ++r) {
+        const int count = ep_plan.dspark_experts(r);
+        const uint64_t offset = uint64_t(ep_plan.dspark_exp_offset[size_t(r)]) * plan.expert_bytes;
+        if (count < 0 || offset != end) throw std::logic_error("dspark: placement split is not contiguous");
+        plan.slices[size_t(r)] = {count, offset, uint64_t(count) * plan.expert_bytes};
+        end += plan.slices[size_t(r)].bytes;
+    }
+    if (end != uint64_t(kExperts) * plan.expert_bytes) throw std::logic_error("dspark: placement split misses experts");
     return plan;
 }
 

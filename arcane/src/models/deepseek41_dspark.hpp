@@ -191,9 +191,10 @@ public:
     using Header = dsv41_dspark::DsparkHeader;
     using DTensor = dsv41_dspark::DsparkTensorInfo;   // not b70::TensorInfo
 
-    static constexpr int kRanks = dsv41_graph_detail::kRanks;
-    static constexpr int kOwner = dsv41_ep::kHeadOwnerRank;
-    static constexpr int kEmbdRank = dsv41_ep::kEmbdOwnerRank;
+    static constexpr int kRanks = dsv41_graph_detail::kRanks;   // the measured EP6 layout
+    static constexpr int kMaxRanks = dsv41_ep::kMaxEpRanks;      // Wave-22U: 1..8 cards
+    static constexpr int kOwner = dsv41_ep::kHeadOwnerRank;      // EP6 owner; owner_rank_ at run time
+    static constexpr int kEmbdRank = dsv41_ep::kEmbdOwnerRank;   // EP6 lookup rank; embd_rank_ at run time
     static constexpr int kStages = dsv41_dspark::kStages;
     static constexpr int kBlockMax = dsv41_dspark::kBlockSize;
     using ConfidenceStats = dsv41_dspark::ConfidenceStats<kBlockMax>;
@@ -218,6 +219,7 @@ public:
                   dsv41_dspark::kTargetLayers[2] == 39);
     static_assert(dsv41_ep::block_owner(37) == kOwner && dsv41_ep::block_owner(39) == kOwner,
                   "the target taps must be produced on the drafter's card");
+    static_assert(kMaxRanks >= kRanks && dsv41_dspark::kMaxRanks == kMaxRanks);
     static_assert(GGML_F32 == dsv41_dspark::kGgmlF32 && GGML_Q8_0 == dsv41_dspark::kGgmlQ8_0 &&
                   GGML_Q6_K == dsv41_dspark::kGgmlQ6_K && GGML_IQ2_XXS == dsv41_dspark::kGgmlIQ2_XXS &&
                   GGML_BF16 == dsv41_dspark::kGgmlBF16);
@@ -238,11 +240,12 @@ public:
             throw std::invalid_argument("DSpark: draft file is not a regular file: " + path);
         Header h = Header::parse(std::filesystem::path(path));
         std::unordered_set<std::string> used;
+        const auto weights = dsv41_dspark::build_dspark_plan(h);
         for (int r = 0; r < kRanks; ++r) {
             Arena a;
             a.used = &used;
             Layout lay;
-            plan(r, h, a, lay, kInjectMax);
+            plan(r, h, weights, RankRoles{}, a, lay, kInjectMax);
         }
         for (const DTensor& t : h.tensors)
             if (!used.count(t.name)) throw std::invalid_argument("DSpark: unexpected tensor " + t.name + " in " + path);
@@ -253,11 +256,20 @@ public:
     // plus slack for allocator granularity.
     static size_t estimate_vram_bytes(int rank, const Header& h, int max_inject_rows = kInjectMax) {
         if (rank < 0 || rank >= kRanks) throw std::out_of_range("DSpark: rank outside [0, 6)");
+        return estimate_vram_bytes(rank, h, dsv41_ep::Dsv41PlacementPlan::make_ep6_compat(), false, max_inject_rows);
+    }
+
+    // Wave-22U: the same count for any 1..8-rank placement. embed_host keeps the target's token_embd in host
+    // RAM: the owner then holds a [kBlockMax, row] stage of raw rows instead of receiving a handoff.
+    static size_t estimate_vram_bytes(int rank, const Header& h, const dsv41_ep::Dsv41PlacementPlan& ep_plan,
+                                      bool embed_host = false, int max_inject_rows = kInjectMax) {
+        if (rank < 0 || rank >= ep_plan.n_ranks) throw std::out_of_range("DSpark: rank outside the placement plan");
         if (max_inject_rows < 1 || max_inject_rows > kInjectMax)
             throw std::invalid_argument("DSpark: injected rows must be 1..128");
         Arena a;
         Layout lay;
-        plan(rank, h, a, lay, kInjectMax);
+        plan(rank, h, dsv41_dspark::build_dspark_plan(h, ep_plan), roles_for(ep_plan, embed_host), a, lay,
+             kInjectMax);
         // The raw IQ path shares a per-context LUT with the target. Budget even a cold cache.
         return a.bytes + (h.count_iq2_xxs ? sizeof(iquant_detail::DeviceLut) : 0) + (size_t{4} << 20);
     }
@@ -266,14 +278,51 @@ public:
     DeepSeek41DsparkDrafter(std::vector<DeviceContext>& devs, dsv41_ep::Dsv41Ep6Comm& comm, const Header& header,
                             int block_rows, const DevWeight& tok_embd, const DevWeight& output_w, float rms_eps,
                             float hc_eps, int hc_iters, bool row_invariant)
-        : devs_(devs), comm_(comm), header_(header), B_(block_rows), tok_embd_(tok_embd), output_w_(output_w),
-          rms_eps_(rms_eps), hc_eps_(hc_eps), hc_iters_(hc_iters), row_invariant_(row_invariant),
-          w_scale_(float(header.expert_weights_scale)) {
+        : DeepSeek41DsparkDrafter(devs, &comm, nullptr, dsv41_ep::Dsv41PlacementPlan::make_ep6_compat(), header,
+                                  block_rows, tok_embd, output_w, rms_eps, hc_eps, hc_iters, row_invariant) {}
+
+    // Wave-22U: any 1..8-rank placement. comm6 (non-null) drives the measured six-card layout unchanged;
+    // otherwise commn carries the routed experts and the embedding handoff. The drafter runs on
+    // ep_plan.lm_head_owner, which must own target blocks 37..39 (the taps). tok_embd_host != nullptr is
+    // --embed-host: tok_embd.ptr is null and the owner reads raw rows from the GGUF file instead.
+    DeepSeek41DsparkDrafter(std::vector<DeviceContext>& devs, dsv41_ep::Dsv41Ep6Comm* comm6,
+                            dsv41_ep::Dsv41EpComm* commn, const dsv41_ep::Dsv41PlacementPlan& ep_plan,
+                            const Header& header, int block_rows, const DevWeight& tok_embd,
+                            const DevWeight& output_w, float rms_eps, float hc_eps, int hc_iters,
+                            bool row_invariant, const b70::TensorInfo* tok_embd_host = nullptr)
+        : devs_(devs), comm6_(comm6), commn_(commn), ep_plan_(ep_plan), header_(header), B_(block_rows),
+          tok_embd_(tok_embd), output_w_(output_w), rms_eps_(rms_eps), hc_eps_(hc_eps), hc_iters_(hc_iters),
+          row_invariant_(row_invariant), w_scale_(float(header.expert_weights_scale)) {
         using namespace dsv41_graph_detail;
-        if (devs_.size() != size_t(kRanks)) throw std::invalid_argument("DSpark: needs the six target cards");
+        std::string err;
+        if (!ep_plan_.validate(&err)) throw std::invalid_argument("DSpark: invalid placement plan: " + err);
+        n_ranks_ = ep_plan_.n_ranks;
+        embed_host_ = tok_embd_host != nullptr;
+        roles_ = roles_for(ep_plan_, embed_host_);
+        owner_rank_ = roles_.owner;
+        embd_rank_ = roles_.embd;
+        if (devs_.size() != size_t(n_ranks_))
+            throw std::invalid_argument("DSpark: needs one target card per placement rank");
+        if (comm6_ ? (commn_ || !ep_plan_.matches_ep6() || embed_host_) : !commn_)
+            throw std::invalid_argument("DSpark: EP6 communicator only for the six-card layout, EP-N otherwise");
+        if (commn_ && commn_->n_ranks() != n_ranks_)
+            throw std::invalid_argument("DSpark: communicator rank count differs from the placement plan");
+        for (int il : dsv41_dspark::kTargetLayers)
+            if (ep_plan_.block_owner_of(il) != owner_rank_)
+                throw std::invalid_argument("DSpark: the target taps must be produced on the drafter's card");
         if (B_ < 1 || B_ > kBlockMax) throw std::invalid_argument("DSpark: block rows (--spec) must be 1..5");
-        if (!tok_embd_.ptr || tok_embd_.K != kEmbd || !output_w_.ptr || output_w_.K != kEmbd || output_w_.N != kVocab)
+        if ((!tok_embd_.ptr && !embed_host_) || tok_embd_.K != kEmbd || !output_w_.ptr || output_w_.K != kEmbd ||
+            output_w_.N != kVocab)
             throw std::invalid_argument("DSpark: target token_embd / output.weight not loaded");
+        if (embed_host_) {
+            tok_embd_host_ = *tok_embd_host;
+            embd_row_bytes_ = ggml_row_bytes(tok_embd_.type, kEmbd);
+            if (!tok_embd_host_.file_ptr || !tok_embd_host_.host_ptr || tok_embd_host_.type != tok_embd_.type ||
+                tok_embd_host_.ne[0] != uint64_t(kEmbd) || tok_embd_host_.ne[1] < uint64_t(kVocab) ||
+                embd_row_bytes_ > size_t(kEmbd) * sizeof(float) ||
+                tok_embd_host_.nbytes != embd_row_bytes_ * size_t(tok_embd_host_.ne[1]))
+                throw std::invalid_argument("DSpark: invalid host token_embd for --embed-host");
+        }
         if (!(rms_eps_ > 0.0f) || !(hc_eps_ > 0.0f) || hc_iters_ < 1 || !(w_scale_ > 0.0f))
             throw std::invalid_argument("DSpark: invalid RMS / HC epsilon, Sinkhorn iterations or weight scale");
         min_nd_ = read_min_nd();
@@ -283,13 +332,15 @@ public:
         test_reject_every_ = read_test_reject_every();
         const double t0 = now_s();
         try {
-            std::array<std::vector<Upload>, kRanks> jobs;
-            for (int r = 0; r < kRanks; ++r) {
+            const auto weights = comm6_ ? dsv41_dspark::build_dspark_plan(header_)
+                                        : dsv41_dspark::build_dspark_plan(header_, ep_plan_);
+            std::array<std::vector<Upload>, kMaxRanks> jobs;
+            for (int r = 0; r < n_ranks_; ++r) {
                 Arena a;
                 a.q = &devs_[size_t(r)].q;
                 a.owned = &owned_[size_t(r)];
                 a.jobs = &jobs[size_t(r)];
-                plan(r, header_, a, L_, kInjectMax);
+                plan(r, header_, weights, roles_, a, L_, kInjectMax);
                 bytes_[size_t(r)] = a.bytes;
             }
             // Resolve the LUT before any rank can be waiting for a peer in the GPU route.
@@ -297,8 +348,9 @@ public:
                 for (auto& dev : devs_)
                     if (!iquant_detail::device_lut(dev.q)) throw std::bad_alloc();
             load(jobs);
-            reset(devs_[size_t(kOwner)].q);
-            devs_[size_t(kOwner)].q.wait_and_throw();
+            if (embed_host_) stage_mask_rows();
+            reset(devs_[size_t(owner_rank_)].q);
+            devs_[size_t(owner_rank_)].q.wait_and_throw();
         } catch (...) {
             free();
             throw;
@@ -306,7 +358,7 @@ public:
         host_packet_.resize(dsv41_ep::ep6_router_packet_bytes(size_t(kBlockMax) * kTopK));
         live_ = true;
         size_t peers = 0;
-        for (int r = 0; r < kRanks; ++r) peers = r == kOwner ? peers : std::max(peers, bytes_[size_t(r)]);
+        for (int r = 0; r < n_ranks_; ++r) peers = r == owner_rank_ ? peers : std::max(peers, bytes_[size_t(r)]);
         char conf_options[96]{};
         if (tail_p_min_ > 0.0f || conf_stats_enabled())
             std::snprintf(conf_options, sizeof(conf_options), " tail_from=%d tail_p_min=%.6g conf_stats=%d",
@@ -317,10 +369,10 @@ public:
         }
         // The engine can apply the requested mode after graph construction.
         std::fprintf(stderr, "[DeepSeek41] DSpark %s: k=%d p_min_balanced=%.3f p_min_lossless=%.3f p_min_speed=%.3f min_nd=%d%s | "
-                     "rank 5 %.3f GiB, other ranks <= %.3f GiB | %.1f s | MemAvailable %lld MiB\n",
+                     "rank %d %.3f GiB, other ranks <= %.3f GiB | %.1f s | MemAvailable %lld MiB\n",
                      header_.path.filename().string().c_str(), B_, double(confidence_.cutoff(true)),
                      double(confidence_.cutoff(false)), double(confidence_.cutoff_for_mode(2)),
-                     min_nd_, conf_options, double(bytes_[size_t(kOwner)]) / double(1ull << 30),
+                     min_nd_, conf_options, owner_rank_, double(bytes_[size_t(owner_rank_)]) / double(1ull << 30),
                      double(peers) / double(1ull << 30), now_s() - t0, mem_available_mib());
     }
 
@@ -335,7 +387,7 @@ public:
     void free() noexcept {
         live_ = false;
         release_q8p_shadow();
-        for (int r = 0; r < kRanks && size_t(r) < devs_.size(); ++r) {
+        for (int r = 0; r < kMaxRanks && size_t(r) < devs_.size(); ++r) {
             auto& owned = owned_[size_t(r)];
             if (owned.empty()) continue;
             auto& q = devs_[size_t(r)].q;
@@ -442,7 +494,7 @@ public:
         }
         const double t = now_s();
         VerifyScope scope(row_invariant_);
-        auto& q = devs_[size_t(kOwner)].q;
+        auto& q = devs_[size_t(owner_rank_)].q;
         dsv41_dspark::launch_concat_target_taps(q, t0, t1, t2, L_.taps_cat, n, kEmbd);
         project_dense(q, q8p_shadow_buf_ ? L_.q8p_fc : L_.fc, L_.taps_cat, L_.inp_g_raw, n, dense_xmx_);
         dsv41_attn::rms_norm_f32(q, L_.inp_g_raw, L_.enc_norm, L_.inp_g, n, kEmbd, rms_eps_);
@@ -469,7 +521,7 @@ public:
             throw std::invalid_argument("DSpark: invalid draft request");
         const double t0 = now_s();
         VerifyScope scope(row_invariant_);
-        auto& q = devs_[size_t(kOwner)].q;
+        auto& q = devs_[size_t(owner_rank_)].q;
         embed_block(anchor);
         for (int s = 0; s < kStages; ++s) run_stage(s, pos0);
         dsv41_hc::launch_dsv41_hc_collapse_and_rmsnorm(q, L_.streams, L_.pre_prev, L_.out_norm, L_.hc_out, L_.head_in,
@@ -506,7 +558,7 @@ public:
         dsv41_dspark::launch_markov_head(q, a, fast_markov_);
         q.memcpy(&host_tc_, L_.tok_conf, sizeof(host_tc_));
         q.wait_and_throw();
-        comm_.wait_gpu_route_pending();
+        if (comm6_) comm6_->wait_gpu_route_pending();
         if (test_reject_every_ > 0 && ((stats_.drafts + 1) % test_reject_every_) == 0)
             host_tc_.tok[1] = dsv41_dspark::kInvalidProposal;
         for (int i = 0; i < nd; ++i) {
@@ -580,7 +632,7 @@ private:
         float* embd = nullptr;                                    // [5, 5120]: lookup on rank 4, received on rank 5
     };
     struct Layout {
-        std::array<RankBufs, kRanks> rank{};
+        std::array<RankBufs, kMaxRanks> rank{};
         std::array<Stage, kStages> stage{};
         DevWeight fc;
         DevWeight q8p_fc;
@@ -603,7 +655,23 @@ private:
         std::byte* tok_conf = nullptr;                              // int32 tok[6] | float conf[5]
         float* part_val = nullptr;
         int32_t* part_idx = nullptr;
+        uint8_t* embd_stage = nullptr;  // --embed-host: [kBlockMax, token_embd row] raw rows on the owner
     };
+
+    // Wave-22U: where the drafter runs (owner = the target head / tap rank) and where its anchor embedding is
+    // looked up. The defaults are the EP6 layout.
+    struct RankRoles {
+        int owner = kOwner;
+        int embd = kEmbdRank;
+        bool embed_host = false;
+    };
+    static RankRoles roles_for(const dsv41_ep::Dsv41PlacementPlan& p, bool embed_host) {
+        RankRoles r;
+        r.owner = p.lm_head_owner;
+        r.embd = embed_host ? p.lm_head_owner : p.embd_owner;
+        r.embed_host = embed_host;
+        return r;
+    }
 
     const std::array<Stage, kStages>& active_stages() const noexcept {
         return q8p_shadow_buf_ ? L_.q8p_stage : L_.stage;
@@ -626,11 +694,11 @@ private:
             if (w.type == GGML_BF16) bytes += size_t(w.N) * ggml_row_bytes(GGML_Q8_0_P, w.K);
         });
         if (!bytes) return;
-        auto& d = devs_[size_t(kOwner)];
+        auto& d = devs_[size_t(owner_rank_)];
         const size_t avail = d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
         if (avail < bytes + (size_t{1} << 30)) {
             std::fprintf(stderr, "[DeepSeek41] DSpark Q8P SKIPPED: rank %d free %zu MiB, need %zu MiB + 1 GiB\n",
-                         kOwner, avail >> 20, bytes >> 20);
+                         owner_rank_, avail >> 20, bytes >> 20);
             return;
         }
         // Register once on the owning device so log_rank_vram and total_vram_bytes
@@ -657,14 +725,14 @@ private:
             next += w.nbytes;
         });
         d.q.wait_and_throw();
-        std::fprintf(stderr, "[DeepSeek41] DSpark BF16 -> Q8P shadow: rank %d, %zu MiB\n", kOwner, bytes >> 20);
+        std::fprintf(stderr, "[DeepSeek41] DSpark BF16 -> Q8P shadow: rank %d, %zu MiB\n", owner_rank_, bytes >> 20);
     }
 #endif
 
     void release_q8p_shadow() noexcept {
         if (!q8p_shadow_buf_) return;
-        if (size_t(kOwner) < devs_.size()) {
-            auto& d = devs_[size_t(kOwner)];
+        if (size_t(owner_rank_) < devs_.size()) {
+            auto& d = devs_[size_t(owner_rank_)];
             try {
                 d.q.wait();
                 const auto it = std::find(d.allocs.begin(), d.allocs.end(), q8p_shadow_buf_);
@@ -786,12 +854,13 @@ private:
         return reinterpret_cast<const uint16_t*>(upload(a, t, 0, size_t(t.nbytes)));
     }
 
-    // Experts [rank_expert_begin(r), + rank_expert_count(r)) of stage s: one contiguous range per bank.
+    // Experts [slices[r].offset / expert_bytes, + slices[r].count) of stage s: one contiguous range per bank
+    // (the EP6 partition 22/22/21/21/21/21 on six cards). A rank with no DSpark expert keeps null banks.
     static ExpertSlice load_expert_slices(Arena& a, const Header& h, const dsv41_dspark::DsparkPlan& weights,
                                           int s, int r) {
         using namespace dsv41_graph_detail;
         const std::string p = "blk." + std::to_string(s) + ".";
-        const auto& slice = weights.ranks[size_t(r)];
+        const auto& slice = weights.slices[size_t(r)];
         ExpertSlice e;
         e.type = weights.expert_type;
         e.count = slice.count;
@@ -803,7 +872,7 @@ private:
                                                        : dsv41_mxfp4::row_bytes(K);
             if (eb != row * size_t(N))
                 throw std::invalid_argument("DSpark: expert size mismatch for " + t.name);
-            ptr = upload(a, t, slice.offset, size_t(slice.bytes));
+            ptr = slice.count > 0 ? upload(a, t, slice.offset, size_t(slice.bytes)) : nullptr;
         };
         bank("ffn_gate_exps.weight", kEmbd, kFf, e.gate, e.gate_bytes);
         bank("ffn_up_exps.weight", kEmbd, kFf, e.up, e.up_bytes);
@@ -844,17 +913,20 @@ private:
     }
 
     // Everything rank r holds, in upload order. The same code counts (preflight), validates and allocates.
-    static void plan(int r, const Header& h, Arena& a, Layout& L, int inject_rows) {
+    // EP6 roles and the 22/22/21/21/21/21 split give exactly the six-card arena.
+    static void plan(int r, const Header& h, const dsv41_dspark::DsparkPlan& weights, const RankRoles& roles, Arena& a,
+                     Layout& L, int inject_rows) {
         using namespace dsv41_graph_detail;
+        if (r < 0 || r >= kMaxRanks || (weights.n_ranks && r >= weights.n_ranks))
+            throw std::out_of_range("DSpark: rank outside the expert split");
         RankBufs& rb = L.rank[size_t(r)];
-        const auto weights = dsv41_dspark::build_dspark_plan(h);
         for (int s = 0; s < kStages; ++s) rb.experts[size_t(s)] = load_expert_slices(a, h, weights, s, r);
         rb.ex_g = a.take<float>(kFf);
         rb.ex_u = a.take<float>(kFf);
         rb.ex_a = a.take<float>(kFf);
         rb.ex_a_batch = a.take<float>(size_t(kBlockMax * kTopK) * kFf);
-        if (r == kEmbdRank || r == kOwner) rb.embd = a.take<float>(size_t(kBlockMax) * kEmbd);
-        if (r != kOwner) return;
+        if (r == roles.embd || r == roles.owner) rb.embd = a.take<float>(size_t(kBlockMax) * kEmbd);
+        if (r != roles.owner) return;
 
         L.fc = load_dense(a, h, "fc.weight", dsv41_dspark::kTapWidth, kEmbd);
         L.enc_norm = load_f32(a, h, "enc.output_norm.weight", {kEmbd});
@@ -906,6 +978,8 @@ private:
         const size_t chunks = size_t(dsv41_dspark::markov_argmax_chunks(kVocab));
         L.part_val = F(chunks);
         L.part_idx = a.take<int32_t>(chunks);
+        // Sized for the widest embeddable row (F32), so the estimate does not depend on the target's type.
+        if (roles.embed_host) L.embd_stage = a.take<uint8_t>(B * kEmbd * sizeof(float));
     }
 
     // ---- loading ---------------------------------------------------------------------------------------------------
@@ -969,16 +1043,16 @@ private:
         return true;
     }
 
-    void load(const std::array<std::vector<Upload>, kRanks>& jobs) {
+    void load(const std::array<std::vector<Upload>, kMaxRanks>& jobs) {
         MappedFile file(header_.path.string(), true);
         if (uint64_t(file.size) != header_.file_size)
             throw std::runtime_error("DSpark: " + header_.path.string() + " changed size since it was validated");
         std::atomic<bool> cancel{false};
-        std::array<std::exception_ptr, kRanks> errors{};
-        std::array<std::thread, kRanks> workers;
+        std::array<std::exception_ptr, kMaxRanks> errors{};
+        std::array<std::thread, kMaxRanks> workers;
         std::exception_ptr failure;
         try {
-            for (int r = 0; r < kRanks; ++r) {
+            for (int r = 0; r < n_ranks_; ++r) {
                 workers[size_t(r)] = std::thread([&, r] {
                     // The stage outlives every copy from it: the catch drains the queue first.
                     PageAlignedBuffer<uint8_t> stage;
@@ -1019,13 +1093,50 @@ private:
         InlineTokens8 in{};
         in.ids[0] = anchor;
         for (int i = 1; i < B_; ++i) in.ids[i] = dsv41_dspark::kMaskToken;
-        float* src = L_.rank[size_t(kEmbdRank)].embd;
-        float* dst = L_.rank[size_t(kOwner)].embd;
-        launch_embed_lookup(devs_[size_t(kEmbdRank)].q, tok_embd_.type, tok_embd_.ptr, nullptr, src, B_, kEmbd, 1.0f,
-                            in);
-        comm_.handoff_embedding(kEmbdRank, kOwner, src, dst, B_);
+        float* dst = L_.rank[size_t(owner_rank_)].embd;
+        if (embed_host_) {
+            // --embed-host: stage rows 1..k-1 hold the mask row since construction; refresh row 0 with the
+            // anchor's raw bytes and look up rows 0..k-1 of the stage (the same dequant as the full table).
+            auto& q = devs_[size_t(owner_rank_)].q;
+            read_host_embd_rows(tok_embd_host_, embd_row_bytes_, &anchor, 1, embd_host_rows_.data());
+            q.memcpy(L_.embd_stage, embd_host_rows_.data(), embd_row_bytes_);
+            q.wait_and_throw();  // pageable source
+            InlineTokens8 rows{};
+            for (int i = 0; i < B_; ++i) rows.ids[i] = i;
+            launch_embed_lookup(q, tok_embd_.type, L_.embd_stage, nullptr, dst, B_, kEmbd, 1.0f, rows);
+        } else if (comm6_) {
+            float* src = L_.rank[size_t(kEmbdRank)].embd;
+            launch_embed_lookup(devs_[size_t(kEmbdRank)].q, tok_embd_.type, tok_embd_.ptr, nullptr, src, B_, kEmbd,
+                                1.0f, in);
+            comm6_->handoff_embedding(kEmbdRank, kOwner, src, dst, B_);
+        } else if (embd_rank_ == owner_rank_) {
+            // One card holds both: look up in place (the communicator rejects a same-buffer handoff).
+            launch_embed_lookup(devs_[size_t(owner_rank_)].q, tok_embd_.type, tok_embd_.ptr, nullptr, dst, B_, kEmbd,
+                                1.0f, in);
+        } else {
+            float* src = L_.rank[size_t(embd_rank_)].embd;
+            launch_embed_lookup(devs_[size_t(embd_rank_)].q, tok_embd_.type, tok_embd_.ptr, nullptr, src, B_, kEmbd,
+                                1.0f, in);
+            commn_->handoff_embedding(embd_rank_, owner_rank_, src, dst, B_);
+        }
         // Four replica streams and the identity pre (stage 0 collapses to copy 0, as in llama's hc_init).
-        dsv41_hc::launch_dsv41_hc_init_replicate(devs_[size_t(kOwner)].q, dst, L_.streams, L_.pre_prev, uint32_t(B_));
+        dsv41_hc::launch_dsv41_hc_init_replicate(devs_[size_t(owner_rank_)].q, dst, L_.streams, L_.pre_prev,
+                                                 uint32_t(B_));
+    }
+
+    // --embed-host: rows 1..kBlockMax-1 of the stage hold kMaskToken's raw row for the drafter's lifetime.
+    void stage_mask_rows() {
+        embd_host_rows_.assign(size_t(kBlockMax) * embd_row_bytes_, 0);
+        const int32_t mask = dsv41_dspark::kMaskToken;
+        dsv41_graph_detail::read_host_embd_rows(tok_embd_host_, embd_row_bytes_, &mask, 1,
+                                                embd_host_rows_.data() + embd_row_bytes_);
+        for (int i = 2; i < kBlockMax; ++i)
+            std::memcpy(embd_host_rows_.data() + size_t(i) * embd_row_bytes_,
+                        embd_host_rows_.data() + embd_row_bytes_, embd_row_bytes_);
+        auto& q = devs_[size_t(owner_rank_)].q;
+        q.memcpy(L_.embd_stage + embd_row_bytes_, embd_host_rows_.data() + embd_row_bytes_,
+                 size_t(kBlockMax - 1) * embd_row_bytes_);
+        q.wait_and_throw();  // pageable source
     }
 
     // Both entry points hold VerifyScope(row_invariant_). Leave narrower
@@ -1084,7 +1195,7 @@ private:
 
     void attention(const Stage& st, int pos0) {
         using namespace dsv41_graph_detail;
-        auto& q = devs_[size_t(kOwner)].q;
+        auto& q = devs_[size_t(owner_rank_)].q;
         const bool dual = try_dual_qkv(q, st);
         const bool fused = fast_dense_ && dsv41_attn::detail::valid_qkv_norm_rope_io(
             L_.qa, st.q_a_norm, L_.qr, L_.kv_raw, st.kv_norm, L_.kv, B_, pos0, 0, rms_eps_, nullptr, nullptr);
@@ -1174,7 +1285,7 @@ private:
     void ffn(int s) {
         using namespace dsv41_graph_detail;
         const Stage& st = active_stages()[size_t(s)];
-        auto& q = devs_[size_t(kOwner)].q;
+        auto& q = devs_[size_t(owner_rank_)].q;
         const size_t slots = size_t(B_) * kTopK;
         auto* ids = reinterpret_cast<int32_t*>(L_.route_packet);
         auto* w = reinterpret_cast<float*>(L_.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
@@ -1191,6 +1302,21 @@ private:
             }
             project_dspark(q, st.sh_down, L_.sh_a, L_.sh_out, B_);
         };
+        if (!comm6_) {
+            // EP-N: the shared expert finishes before the combine reads it (same queue, same order of sums).
+            dsv41_ep::read_ep6_router_packet(q, L_.route_packet, host_packet_.data(), host_ids_.data(),
+                                             host_w_.data(), slots);
+            shared();
+            const auto plan = commn_->exchange_dspark(
+                owner_rank_, B_, L_.cur, host_ids_.data(), host_w_.data(),
+                [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
+                    run_local_experts(s, rank, hits, n, x, out);
+                },
+                L_.sh_out, L_.moe_out);
+            stats_.hits += plan.total_hits();
+            return;
+        }
+        auto& comm_ = *comm6_;
         const bool overlap = comm_.overlap_enabled();
         if (comm_.can_gpu_route_dspark_ep6(B_)) {
             comm_.exchange_dspark_ep6_gpu(
@@ -1238,7 +1364,7 @@ private:
     void run_stage(int s, int pos0) {
         using namespace dsv41_graph_detail;
         const Stage& st = active_stages()[size_t(s)];
-        auto& q = devs_[size_t(kOwner)].q;
+        auto& q = devs_[size_t(owner_rank_)].q;
         const uint32_t m = uint32_t(B_);
         const bool hc_single_pass = fast_dense_ && dense_xmx_ && fast_hc_ && hc_dpas_mix_;
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, L_.streams, st.hc_attn_fn, st.hc_attn_scale, st.hc_attn_base,
@@ -1270,11 +1396,20 @@ private:
 
     // ---- state -----------------------------------------------------------------------------------------------------
     std::vector<DeviceContext>& devs_;
-    dsv41_ep::Dsv41Ep6Comm& comm_;
+    dsv41_ep::Dsv41Ep6Comm* comm6_ = nullptr;   // the measured six-card layout
+    dsv41_ep::Dsv41EpComm* commn_ = nullptr;    // Wave-22U: every other placement
+    dsv41_ep::Dsv41PlacementPlan ep_plan_{};
+    int n_ranks_ = kRanks;
+    int owner_rank_ = kOwner, embd_rank_ = kEmbdRank;
+    RankRoles roles_{};
+    bool embed_host_ = false;
+    b70::TensorInfo tok_embd_host_{};        // --embed-host: the target's token_embd in its GGUF file
+    size_t embd_row_bytes_ = 0;
+    std::vector<uint8_t> embd_host_rows_;    // pageable [kBlockMax, row] raw rows
     Header header_;   // Upload::t points into header_.tensors
     int B_ = kBlockMax;
     bool last_has_conf_ = false;   // Wave-22D: host_tc_.conf is valid for the last draft_block
-    DevWeight tok_embd_, output_w_;   // the target's, on ranks 4 and 5
+    DevWeight tok_embd_, output_w_;   // the target's, on ranks 4 and 5 (EP6); ptr null with --embed-host
     float rms_eps_ = 1e-20f, hc_eps_ = 1e-6f;
     int hc_iters_ = 20;
     bool row_invariant_ = true;
@@ -1303,8 +1438,8 @@ private:
     uint64_t test_reject_every_ = 0;
     bool live_ = false;
     Layout L_{};
-    std::array<std::vector<void*>, kRanks> owned_{};
-    std::array<size_t, kRanks> bytes_{};
+    std::array<std::vector<void*>, kMaxRanks> owned_{};
+    std::array<size_t, kMaxRanks> bytes_{};
     std::vector<std::byte> host_packet_;
     std::array<int32_t, size_t(kBlockMax) * kTopK> host_ids_{};
     std::array<float, size_t(kBlockMax) * kTopK> host_w_{};
