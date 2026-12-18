@@ -550,21 +550,26 @@ inline constexpr int kGpuRouteMaxSlots = 36;
 inline constexpr uint16_t kEmptyDirectSlot = 0xFFFFu;
 
 // The low three bits select a rank. The remaining 13 bits address hits 0..8191.
-inline bool ep6_direct_hits_readable(const Ep6RoutePlan& plan, int owner, const bool* peer_ok) noexcept {
-    for (int r = 0; r < kEpRanks; ++r) {
-        const size_t n = plan.rank_hits[r].size();
-        if (n > 8192 || (r != owner && n && !peer_ok[r])) return false;
+// Wave-23G: shared by Dsv41Ep6Comm (Ep6RoutePlan) and Dsv41EpComm (EpNRoutePlan). The direct kernels carry six
+// rank pointers, so any hit on a rank >= kEpRanks is unreadable; peer_ok is the owner's row (peer_ok[r] = the
+// owner reads rank r's export directly).
+template <class Plan>
+inline bool ep6_direct_hits_readable(const Plan& plan, int owner, const bool* peer_ok) noexcept {
+    for (int r = 0; r < static_cast<int>(plan.rank_hits.size()); ++r) {
+        const size_t n = plan.rank_hits[size_t(r)].size();
+        if (!n) continue;
+        if (r >= kEpRanks || n > 8192 || (r != owner && !peer_ok[r])) return false;
     }
     return true;
 }
 
 // Both the inline map and the large pageable map use the same rank-local hit order.
 // ep6_direct_hits_readable bounds the hit index to 13 bits before packing.
-template <int TopK, class Set>
-inline void pack_ep6_direct_slots(const Ep6RoutePlan& plan, Set set) {
+template <int TopK, class Plan, class Set>
+inline void pack_ep6_direct_slots(const Plan& plan, Set set) {
     static_assert(TopK == kTopK || TopK == kDsparkTopK);
-    for (int r = 0; r < kEpRanks; ++r) {
-        const auto& hits = plan.rank_hits[r];
+    for (int r = 0; r < static_cast<int>(plan.rank_hits.size()); ++r) {
+        const auto& hits = plan.rank_hits[size_t(r)];
         for (size_t j = 0; j < hits.size(); ++j) {
             const int slot = hits[j].token_idx * TopK + hits[j].slot_idx;
             set(slot, uint16_t((uint16_t(r) & 7u) | (uint16_t(j) << 3)));
@@ -1157,6 +1162,47 @@ inline EpNRoutePlan build_epn_route_plan(const Dsv41PlacementPlan& place, const 
         }
     }
     return plan;
+}
+
+// Wave-23G: B70_DSV41_EPN_FAST (default 1; "0" restores the Wave-22V fanout + gather path for clean ABBA). Parsed
+// like every other default-on EP flag here: unset or any value other than "0" enables it.
+inline bool epn_fast_from_env() noexcept { return env_flag_on_default_true("B70_DSV41_EPN_FAST"); }
+
+// Wave-23G EP-N direct combine guard: the owner reads every active rank's hit export in place, which needs at most
+// six ranks (the direct kernels carry six rank pointers), a direct owner<-peer edge for every active peer and
+// rank-local hit indices below 8192 (13 bits). owner_peer_ok is the owner's peer_ok row.
+inline bool epn_direct_combine_ok(const EpNRoutePlan& plan, int n_ranks, int owner, const bool* owner_peer_ok) noexcept {
+    return n_ranks >= 1 && n_ranks <= kEpRanks && owner >= 0 && owner < n_ranks && owner_peer_ok &&
+           ep6_direct_hits_readable(plan, owner, owner_peer_ok);
+}
+
+// Wave-23G: the inline (kernel-argument) slot table holds up to kDirectCombineMaxSlots slots; larger exchanges
+// upload the same encoding into the owner's idle gather region.
+inline constexpr bool epn_direct_inline_map(size_t slots) noexcept {
+    return slots <= static_cast<size_t>(kDirectCombineMaxSlots);
+}
+
+// Slot maps for the direct combine, shared by EP6 and EP-N: every slot starts kEmptyDirectSlot, then
+// slot (token * TopK + k) = rank | (rank-local hit index << 3). Callers check ep6_direct_hits_readable first.
+template <int TopK, class Plan>
+inline void build_direct_slot_map(const Plan& plan, size_t slots, uint16_t* map) {
+    if (!map && slots) throw std::invalid_argument("build_direct_slot_map: null map");
+    std::fill_n(map, slots, kEmptyDirectSlot);
+    pack_ep6_direct_slots<TopK>(plan, [&](int slot, uint16_t e) {
+        if (slot < 0 || static_cast<size_t>(slot) >= slots)
+            throw std::invalid_argument("build_direct_slot_map: hit outside the slot range");
+        map[size_t(slot)] = e;
+    });
+}
+
+template <int TopK, class Plan>
+inline EpDirectSlotMap96 build_direct_slot_map96(const Plan& plan, size_t slots) {
+    if (!epn_direct_inline_map(slots)) throw std::invalid_argument("build_direct_slot_map96: more than 96 slots");
+    std::array<uint16_t, kDirectCombineMaxSlots> flat{};
+    build_direct_slot_map<TopK>(plan, slots, flat.data());
+    EpDirectSlotMap96 map{};
+    for (size_t s = 0; s < slots; ++s) map.set(int(s), flat[s]);
+    return map;
 }
 
 // Wave-22V: persistent rank workers for Dsv41EpComm's parallel expert phase (B70_DSV41_EPN_PARALLEL_RANKS,
@@ -3782,6 +3828,8 @@ public:
         }
         if (n_ > 1) log("parallel_ranks=" + std::to_string(int(parallel_ranks_enabled())) + " workers=" +
                         std::to_string(rank_pool_.size()) + " (B70_DSV41_EPN_PARALLEL_RANKS)");
+        if (n_ > 1) log("epn_fast=" + std::to_string(int(epn_fast_)) + " epn_direct=" +
+                        std::to_string(int(epn_direct_enabled())) + " (B70_DSV41_EPN_FAST)");
     }
 
     Dsv41EpComm(const Dsv41EpComm&) = delete;
@@ -3809,6 +3857,20 @@ public:
     size_t per_rank_bytes() const noexcept { return region_bytes_ + recv_bytes_; }
     const EpPrimitiveStats& stats(int primitive) const { return stats_.at(static_cast<size_t>(primitive)); }
     bool parallel_ranks_enabled() const noexcept { return parallel_ranks_ && rank_pool_.size() > 0; }
+    // Wave-23G: B70_DSV41_EPN_FAST (single-chunk non-blocking P2P x pull + direct P2P combine). epn_direct_enabled()
+    // reports that every exchange qualifies for the direct combine on this topology (<= 6 ranks, all edges P2P);
+    // each exchange still re-checks its own owner<-peer edges and the 13-bit hit index bound.
+    bool epn_fast_enabled() const noexcept { return epn_fast_; }
+    bool epn_direct_enabled() const noexcept {
+        return epn_fast_ && n_ > 1 && n_ <= kEpRanks && p2p_edge_count() == edge_count();
+    }
+    // Wave-23G path counters (host only) for multi-rank exchanges with at least one active peer (x) and every
+    // multi-rank combine: single-chunk non-blocking x pulls vs fanout(), direct combines (inline / uploaded map)
+    // vs the gather + combine fallback.
+    struct EpnFastStats {
+        uint64_t fast_x = 0, fanout_x = 0, direct_inline = 0, direct_map = 0, gather = 0;
+    };
+    const EpnFastStats& epn_fast_stats() const noexcept { return epn_stats_; }
 
     void log_edges(FILE* f = stderr) const {
         std::fprintf(f, "[dsv41_epn] n=%d mode=%s same_device=%d p2p_edges=%d/%d %s\n", n_, ep_p2p_mode_name(mode_),
@@ -3938,6 +4000,17 @@ public:
                                           owner_shexp_dev, owner_out_dev, no_owner_work, false);
     }
 
+    // Wave-23G: the DSpark exchange with the exchange_moe overlap contract above. on_owner_after_fanout (the
+    // drafter's shared expert writing owner_shexp_dev on queue(owner)) runs after norm_x left the owner, so it
+    // overlaps the peers' routed experts; the combine on queue(owner) still reads it after it finished.
+    template <class Fn, class SharedFn>
+    EpNRoutePlan exchange_dspark(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
+                                 const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
+                                 float* owner_out_dev, SharedFn&& on_owner_after_fanout, bool allow_parallel = true) {
+        return exchange_impl<kDsparkTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
+                                          owner_shexp_dev, owner_out_dev, on_owner_after_fanout, allow_parallel);
+    }
+
 private:
     struct RankBuf {
         uint8_t* base = nullptr;
@@ -3956,6 +4029,9 @@ private:
     bool verbose_;
     bool same_device_ = false;
     bool parallel_ranks_ = env_flag_on_default_true("B70_DSV41_EPN_PARALLEL_RANKS");
+    bool epn_fast_ = epn_fast_from_env();   // Wave-23G B70_DSV41_EPN_FAST
+    std::vector<uint16_t> host_slot_map_;   // Wave-23G large direct-combine map (host only; no VRAM)
+    EpnFastStats epn_stats_{};
     EpRankWorkerPool rank_pool_;   // n_ - 1 workers when parallel_ranks_; joined first in release()
     std::array<sycl::queue*, kMaxEpRanks> q_{};
 #if defined(B70_DSV41_EP_HAS_L0)
@@ -4368,6 +4444,7 @@ private:
         auto& qo = q(owner);
         uint8_t* gather = own(owner) + off_gather_;  // [M, TopK, 5120] slot-major per token
         const auto active = [&](int r) { return !plan.rank_hits[size_t(r)].empty(); };
+        bool direct = false;  // Wave-23G: the combine already ran from the ranks' hit exports
         try {
             if (n_ == 1) {
                 // A single rank's hits are every slot in (token, slot) order: hit j IS slot j.
@@ -4376,20 +4453,39 @@ private:
                 on_owner_after_fanout();
                 run_local(0, hits.data(), static_cast<int>(hits.size()), x, reinterpret_cast<float*>(gather));
             } else {
-                std::vector<FanDst> xd;
+                std::array<int, kMaxEpRanks> peers{};
+                int n_peers = 0;
                 for (int r = 0; r < n_; ++r)
-                    if (r != owner && active(r)) xd.push_back({r, own(r) + off_x_});
-                fanout(owner, reinterpret_cast<const uint8_t*>(x), xd, nb, off_x_, cap_embd_);
+                    if (r != owner && active(r)) peers[size_t(n_peers++)] = r;
+                // Wave-23G fast fanout: one producer export (owner copy + wait), then every active peer's P2P pull
+                // is enqueued on its in-order q(r) without a wait, before any rank work. Each peer's routed experts
+                // queue behind its own pull, so all pulls run concurrently with the owner's shared/routed work and
+                // the peers' host-side prep. q(r) is touched here before rank_pool_.run hands rank r to its worker
+                // (the pool's mutex orders the two). The export region is reused only after the q(r) drains below.
+                bool fast_x = epn_fast_ && nb <= cap_embd_;
+                for (int i = 0; fast_x && i < n_peers; ++i) fast_x = peer_ok_[peers[size_t(i)]][owner];
+                if (n_peers > 0) ++(fast_x ? epn_stats_.fast_x : epn_stats_.fanout_x);
+                if (fast_x) {
+                    if (n_peers > 0) {
+                        qo.memcpy(own(owner) + off_x_, x, nb);
+                        qo.wait_and_throw();
+                        for (int i = 0; i < n_peers; ++i) {
+                            const int r = peers[size_t(i)];
+                            q(r).memcpy(own(r) + off_x_, peer(r, owner) + off_x_, nb);
+                        }
+                    }
+                } else {
+                    std::vector<FanDst> xd;
+                    for (int r = 0; r < n_; ++r)
+                        if (r != owner && active(r)) xd.push_back({r, own(r) + off_x_});
+                    fanout(owner, reinterpret_cast<const uint8_t*>(x), xd, nb, off_x_, cap_embd_);
+                }
                 const auto run_rank = [&](int r) {
                     const auto& hits = plan.rank_hits[size_t(r)];
                     const float* xr = r == owner ? x : reinterpret_cast<const float*>(own(r) + off_x_);
                     run_local(r, hits.data(), static_cast<int>(hits.size()), xr,
                               reinterpret_cast<float*>(own(r) + off_hit_));
                 };
-                std::array<int, kMaxEpRanks> peers{};
-                int n_peers = 0;
-                for (int r = 0; r < n_; ++r)
-                    if (r != owner && active(r)) peers[size_t(n_peers++)] = r;
                 const auto owner_work = [&] {
                     on_owner_after_fanout();
                     if (active(owner)) run_rank(owner);
@@ -4409,32 +4505,65 @@ private:
                 }
                 for (int r = 0; r < n_; ++r)
                     if (active(r)) q(r).wait_and_throw();
-                if (plan.total_hits() < slots) qo.memset(gather, 0, slots * row);
-                // Direct P2P and local sources are enqueued on the in-order owner queue without intermediate
-                // waits; only a staged source drains qo before the next one reuses buf_[owner].recv.
-                for (int r = 0; r < n_; ++r) {
-                    if (!active(r)) continue;
-                    const auto& hits = plan.rank_hits[size_t(r)];
-                    const uint8_t* src = own(owner) + off_hit_;
-                    const bool staged_src = r != owner && !peer_ok_[owner][r];
-                    if (r != owner && peer_ok_[owner][r]) {
-                        src = peer(owner, r) + off_hit_;
-                    } else if (staged_src) {
-                        uint8_t* recv = buf_[size_t(owner)].recv;
-                        copy_staged(r, owner, own(r) + off_hit_, recv, hits.size() * row);
-                        src = recv;
+                // Wave-23G direct P2P combine: the owner reads each active rank's hit rows in place (own export or
+                // IPC import) in the same left-to-right slot order as the gather + combine below, so the result is
+                // the same bits with no gather copies. The hit regions are immutable until the final qo drain.
+                direct = epn_fast_ && epn_direct_combine_ok(plan, n_, owner, peer_ok_[owner]);
+                if (direct) {
+                    const float* ptrs[kEpRanks]{};
+                    for (int r = 0; r < n_; ++r)
+                        if (active(r))
+                            ptrs[r] = reinterpret_cast<const float*>((r == owner ? own(owner) : peer(owner, r)) +
+                                                                     off_hit_);
+                    ++(epn_direct_inline_map(slots) ? epn_stats_.direct_inline : epn_stats_.direct_map);
+                    if (epn_direct_inline_map(slots)) {
+                        const EpDirectSlotMap96 slot_map = build_direct_slot_map96<TopK>(plan, slots);
+                        launch_direct_combine<TopK, false>(qo, ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5],
+                                                           shexp, out, slot_map, M, kEmbd);
+                    } else {
+                        if (host_slot_map_.size() < slots) host_slot_map_.resize(slots);
+                        build_direct_slot_map<TopK>(plan, slots, host_slot_map_.data());
+                        // NEO 26.44: enter the pageable H2D with qo drained (a hitless owner may still run its shared
+                        // expert) and finish it before host_slot_map_ is reused. The idle gather region holds the map.
+                        if (!active(owner)) qo.wait_and_throw();
+                        auto* d_map = reinterpret_cast<uint16_t*>(gather);
+                        qo.memcpy(d_map, host_slot_map_.data(), slots * sizeof(uint16_t));
+                        qo.wait_and_throw();
+                        launch_direct_combine_ptr<TopK, false>(qo, ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4],
+                                                               ptrs[5], shexp, out, d_map, host_slot_map_.data(), M,
+                                                               kEmbd, max_M_);
                     }
-                    visit_ep6_gather_copies(hits, true, [&](size_t j, size_t slot, size_t count) {
-                        qo.memcpy(gather + slot * row, src + j * row, count * row);
-                    }, TopK);
-                    if (staged_src) qo.wait_and_throw();
+                } else {
+                    ++epn_stats_.gather;
+                    if (plan.total_hits() < slots) qo.memset(gather, 0, slots * row);
+                    // Direct P2P and local sources are enqueued on the in-order owner queue without intermediate
+                    // waits; only a staged source drains qo before the next one reuses buf_[owner].recv.
+                    for (int r = 0; r < n_; ++r) {
+                        if (!active(r)) continue;
+                        const auto& hits = plan.rank_hits[size_t(r)];
+                        const uint8_t* src = own(owner) + off_hit_;
+                        const bool staged_src = r != owner && !peer_ok_[owner][r];
+                        if (r != owner && peer_ok_[owner][r]) {
+                            src = peer(owner, r) + off_hit_;
+                        } else if (staged_src) {
+                            uint8_t* recv = buf_[size_t(owner)].recv;
+                            copy_staged(r, owner, own(r) + off_hit_, recv, hits.size() * row);
+                            src = recv;
+                        }
+                        visit_ep6_gather_copies(hits, true, [&](size_t j, size_t slot, size_t count) {
+                            qo.memcpy(gather + slot * row, src + j * row, count * row);
+                        }, TopK);
+                        if (staged_src) qo.wait_and_throw();
+                    }
                 }
             }
-            const auto* slot_rows = reinterpret_cast<const float*>(gather);
-            if constexpr (TopK == kDsparkTopK)
-                launch_dspark_ep6_combine(qo, slot_rows, shexp, out, M);
-            else
-                launch_ep6_combine(qo, slot_rows, shexp, out, M);
+            if (!direct) {
+                const auto* slot_rows = reinterpret_cast<const float*>(gather);
+                if constexpr (TopK == kDsparkTopK)
+                    launch_dspark_ep6_combine(qo, slot_rows, shexp, out, M);
+                else
+                    launch_ep6_combine(qo, slot_rows, shexp, out, M);
+            }
             qo.wait_and_throw();
         } catch (...) {
             for (int r = 0; r < n_; ++r) {

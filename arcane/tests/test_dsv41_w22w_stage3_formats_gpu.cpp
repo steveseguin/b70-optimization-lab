@@ -15,9 +15,9 @@
 //          output row 0-ULP equal to the same hit run alone (M = 1 decode), and the MXFP4 parts 0-ULP equal to the
 //          scalar GGML-order CPU reference (matmul_mxfp4_cpu). Balanced (XMX layout): the same M = 1 equality
 //          (M-invariance) and cosine >= 0.999 against Lossless.
-//   BF16   the W22W-BF16-DENSE region of deepseek41_graph.hpp, compiled verbatim: Lossless -> Balanced -> Lossless
-//          0-ULP against the M = 1 GPU path on the five projection shapes, a double CPU reference within an FP32
-//          accumulation bound, and the opt-in XMX path (cosine only; inside VerifyScope it falls back to exact).
+//   BF16   the W22W-BF16-DENSE region of deepseek41_graph.hpp, compiled verbatim: Lossless -> Balanced (exact opt-out)
+//          -> Lossless 0-ULP against the M = 1 GPU path on the five projection shapes, a double CPU reference within
+//          an FP32 accumulation bound, and the default-on XMX path (cosine only; inside VerifyScope it falls back).
 #if !defined(TEST_GPU_MODE) && !defined(W22W_SYNTAX_LIGHT)
 #ifndef B70_SHARED_HOST_ONLY
 #define B70_SHARED_HOST_ONLY 1
@@ -912,7 +912,7 @@ float bf16_to_f32(uint16_t h) { return std::bit_cast<float>(uint32_t(h) << 16); 
 void gpu_bf16(DeviceContext& dev) {
     namespace rg = b70::w22w_bf16_region;
     auto& q = dev.q;
-    check(!rg::bf16_dense_xmx_enabled(), "B70_DSV41_BF16_DENSE_XMX defaults off");
+    check(rg::bf16_dense_xmx_enabled(), "B70_DSV41_BF16_DENSE_XMX defaults on");
     check(!verify_mode_on(), "test starts outside VerifyScope");
     struct Shape {
         int N, K;
@@ -983,8 +983,8 @@ void gpu_bf16(DeviceContext& dev) {
                 same("Lossless");
             }
             check(!verify_mode_on(), "outer scope closed");
-            q.memset(y.p, 0xff, elems * 4);   // Balanced, default (exact per row)
-            run(M, y.p, rg::bf16_dense_xmx_enabled());
+            q.memset(y.p, 0xff, elems * 4);   // Balanced exact opt-out path (B70_DSV41_BF16_DENSE_XMX=0)
+            run(M, y.p, false);
             check(!verify_mode_on(), "the region leaves no VerifyScope behind");
             same("Balanced");
             {
@@ -992,16 +992,16 @@ void gpu_bf16(DeviceContext& dev) {
                 q.memset(y.p, 0xff, elems * 4);
                 run(M, y.p, false);
                 same("Lossless again");
-                q.memset(y.p, 0xff, elems * 4);   // opt-in XMX inside verification falls back to the exact path
-                run(M, y.p, true);
-                same("XMX opt-in under VerifyScope");
+                q.memset(y.p, 0xff, elems * 4);   // Default XMX inside verification falls back to the exact path
+                run(M, y.p, rg::bf16_dense_xmx_enabled());
+                same("XMX default under VerifyScope");
             }
-            q.memset(y.p, 0xff, elems * 4);   // opt-in XMX, Balanced pass: close, not exact
-            run(M, y.p, true);
+            q.memset(y.p, 0xff, elems * 4);   // Default-on XMX, Balanced pass: close, not exact
+            run(M, y.p, rg::bf16_dense_xmx_enabled());
             const auto got = read(q, y.p, elems);
             const double cs = cosine(got, std::vector<float>(ref1.begin(), ref1.begin() + std::ptrdiff_t(elems)));
             min_xmx_cos = std::min(min_xmx_cos, cs);
-            check(cs >= 0.999, std::string(s.tag) + " opt-in XMX cosine");
+            check(cs >= 0.999, std::string(s.tag) + " default XMX cosine");
         }
         std::printf("BF16 %-20s N=%-5d K=%-4d M=1,4,6,9,16,64 Lossless->Balanced->Lossless memcmp=0 vs M=1\n", s.tag,
                     s.N, s.K);

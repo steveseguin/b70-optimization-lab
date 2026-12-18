@@ -831,7 +831,7 @@ inline void attend_dspark_block_cpu(const uint16_t* ring_f16_bits, const float* 
     }
 }
 
-// Wave-22D DDTree (opt-in B70_DSV41_DDTREE, default 0): a compact draft tree over the Markov chain. Node 0 is the
+// Wave-22D DDTree (B70_DSV41_DDTREE, default on without offload): a compact draft tree over the Markov chain. Node 0 is the
 // anchor (the target's next input, parent -1). The top-1 Markov rollout is the spine; at draft depths 0 and 1 (tree
 // depths 1 and 2) the second-best token of that row's column logits is a sibling leaf of the spine node. Sibling
 // leaves take priority over the deepest spine extensions; M <= min(kMaxTreeM, cap + 1). tree_branch <= 1 (or no
@@ -919,8 +919,8 @@ inline void markov_top2_probs(const float* col, int V, int32_t top1_id, int32_t*
 // The independent softmax floor applies only with alt_prob and a positive minimum.
 // An invalid minimum disables branching even when its corresponding array is absent.
 inline constexpr float kTreeMinConfDefault = 0.0f;
-inline constexpr float kTreeMaxConfDefault = 0.85f;
-inline constexpr float kTreeMinAltProbDefault = 0.15f;
+inline constexpr float kTreeMaxConfDefault = 0.70f;
+inline constexpr float kTreeMinAltProbDefault = 0.20f;
 
 inline DsparkTreeProposal build_dspark_tree(int32_t anchor, const int32_t* chain, int n_chain, const int32_t* alt,
                                             int n_alt, int cap, int tree_branch, int vocab = kVocab,

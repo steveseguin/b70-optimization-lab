@@ -108,7 +108,8 @@ static void check_walk(const ds::DsparkTreeProposal& t) {
 }
 
 static void test_margin() {
-    static_assert(ds::kTreeMinAltProbDefault == 0.15f);
+    static_assert(ds::kTreeMinAltProbDefault == 0.20f);
+    static_assert(ds::kTreeMaxConfDefault == 0.70f);
     constexpr int32_t chain[] = {1, 2, 3, 4, 5}, alt[] = {7, 8};
     constexpr float conf[] = {0.25f, 0.50f};
     const float bounds[] = {std::nextafter(0.15f, 0.0f), 0.15f};
@@ -161,7 +162,7 @@ static void test_margin() {
     row[2] = 20.0f;
     row[8] = 19.0f;
     ds::markov_top2_probs(row.data(), ds::kVocab, 2, &ids[1], nullptr, &probs[1]);
-    CHECK(ids[0] == 7 && ids[1] == 8 && probs[0] < 0.15f && probs[1] > 0.15f);
+    CHECK(ids[0] == 7 && ids[1] == 8 && probs[0] < ds::kTreeMinAltProbDefault && probs[1] > ds::kTreeMinAltProbDefault);
     const auto tree = ds::build_dspark_tree(0, chain, 5, ids, 2, 7, 2, ds::kVocab, conf, 0.85f, 0.25f, probs);
     CHECK(tree.M == 7 && tree.n_spine == 5 && tree.tok[3] == 8 && tree.parent_idx[3] == 1);
     check_walk(tree);

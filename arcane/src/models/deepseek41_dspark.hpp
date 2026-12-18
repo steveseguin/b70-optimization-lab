@@ -1364,13 +1364,14 @@ private:
             // EP-N: the shared expert finishes before the combine reads it (same queue, same order of sums).
             dsv41_ep::read_ep6_router_packet(q, L_.route_packet, host_packet_.data(), host_ids_.data(),
                                              host_w_.data(), slots);
-            shared();
+            // Wave-23G: shared() runs inside the exchange after norm_x left the owner (on_owner_after_fanout), so
+            // it overlaps the peers' routed experts; it is still enqueued on q before the owner's combine.
             const auto plan = commn_->exchange_dspark(
                 owner_rank_, B_, L_.cur, host_ids_.data(), host_w_.data(),
                 [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
                     run_local_experts(s, rank, hits, n, x, out);
                 },
-                L_.sh_out, L_.moe_out);
+                L_.sh_out, L_.moe_out, shared);
             stats_.hits += plan.total_hits();
             return;
         }

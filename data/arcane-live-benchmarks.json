@@ -1,10 +1,10 @@
 {
-  "version": "v2.3f",
-  "wave": "Wave-23F",
-  "timestamp_utc": "2026-12-18T16:51:30+00:00",
+  "version": "v2.3g",
+  "wave": "Wave-23G",
+  "timestamp_utc": "2026-12-18T18:07:00+00:00",
   "commit": null,
   "date": "2026-12-18",
-  "latest_receipt": "docs/release-notes/arcane-v2.3f-deepseek41-1214-odirect-mxfp4-ddtree-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -1136,6 +1136,14 @@
       "version": "v2.3f",
       "wave": "Wave-23F",
       "timestamp_utc": "2026-12-18T16:51:30+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json",
+      "sha256": "8dd829d6b63c3e019cf8127608c5f3b2ac3a76959b3a5742633c888c8bc13eb1",
+      "version": "v2.3g",
+      "wave": "Wave-23G",
+      "timestamp_utc": "2026-12-18T18:07:00+00:00",
       "commit": null
     }
   ],
@@ -11010,6 +11018,198 @@
       "checks": {
         "exact_parity": true
       }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_a_ddtree_and_bf16_xmx_defaults/live_6x_ud_iq2_xxs_abba/ddtree0_baseline",
+      "model": null,
+      "cards": "6x",
+      "mode": null,
+      "metrics": {
+        "lossless_a1_tok_s": 55.22,
+        "lossless_a2_tok_s": 56.1,
+        "lossless_mean_tok_s": 55.66,
+        "lossless_code_a1_tok_s": 55.35,
+        "lossless_code_a2_tok_s": 56.6,
+        "lossless_math_a1_tok_s": 73.17,
+        "lossless_math_a2_tok_s": 74.24,
+        "lossless_prose_a1_tok_s": 37.14,
+        "lossless_prose_a2_tok_s": 37.46,
+        "lossless_p512_a1_tok_s": 282.55,
+        "lossless_p512_a2_tok_s": 285.09,
+        "balanced_a1_tok_s": 84.52,
+        "balanced_a2_tok_s": 84.26,
+        "balanced_mean_tok_s": 84.39,
+        "balanced_code_a1_tok_s": 94.48,
+        "balanced_code_a2_tok_s": 93.63,
+        "balanced_math_a1_tok_s": 107.19,
+        "balanced_math_a2_tok_s": 107.25,
+        "balanced_prose_a1_tok_s": 51.89,
+        "balanced_prose_a2_tok_s": 51.89,
+        "balanced_p512_a1_tok_s": 1388.36,
+        "balanced_p512_a2_tok_s": 1387.72
+      },
+      "checks": {
+        "offload_active": false,
+        "exact_parity_lossless": true,
+        "exact_parity_balanced": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_a_ddtree_and_bf16_xmx_defaults/live_6x_ud_iq2_xxs_abba/default_ddtree1_auto",
+      "model": null,
+      "cards": "6x",
+      "mode": null,
+      "metrics": {
+        "lossless_b1_tok_s": 58.47,
+        "lossless_b2_tok_s": 58.21,
+        "lossless_mean_tok_s": 58.34,
+        "lossless_code_b1_tok_s": 62.59,
+        "lossless_code_b2_tok_s": 61.95,
+        "lossless_math_b1_tok_s": 76.82,
+        "lossless_math_b2_tok_s": 76.71,
+        "lossless_prose_b1_tok_s": 35.99,
+        "lossless_prose_b2_tok_s": 35.98,
+        "lossless_p512_b1_tok_s": 283.26,
+        "lossless_p512_b2_tok_s": 282.35,
+        "balanced_b1_tok_s": 89.96,
+        "balanced_b2_tok_s": 90.09,
+        "balanced_mean_tok_s": 90.03,
+        "balanced_code_b1_tok_s": 108.41,
+        "balanced_code_b2_tok_s": 108.45,
+        "balanced_math_b1_tok_s": 109.11,
+        "balanced_math_b2_tok_s": 109.16,
+        "balanced_prose_b1_tok_s": 52.37,
+        "balanced_prose_b2_tok_s": 52.66,
+        "balanced_p512_b1_tok_s": 1378.53,
+        "balanced_p512_b2_tok_s": 1342.39
+      },
+      "checks": {
+        "offload_active": false,
+        "exact_parity_lossless": true,
+        "exact_parity_balanced": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_b_epn_p2p_fast_and_bf16_xmx_live/live_6x_ud_q3_k_xl_warm_xeh_abba/off_epn0_bf16xmx0",
+      "model": null,
+      "cards": "6x",
+      "mode": null,
+      "metrics": {
+        "lossless_a1_tok_s": 16.3,
+        "lossless_a2_tok_s": 21.5,
+        "lossless_p512_a1_tok_s": 90.49,
+        "lossless_p512_a2_tok_s": 93.1,
+        "balanced_a1_tok_s": 15.94,
+        "balanced_a2_tok_s": 19.91,
+        "balanced_code_a1_tok_s": 13.36,
+        "balanced_code_a2_tok_s": 15.84,
+        "balanced_p512_a1_tok_s": 144.0,
+        "balanced_p512_a2_tok_s": 201.67,
+        "balanced_p2048_a1_tok_s": 220.24,
+        "balanced_p2048_a2_tok_s": 293.75
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_b_epn_p2p_fast_and_bf16_xmx_live/live_6x_ud_q3_k_xl_warm_xeh_abba/default_epn1_bf16xmx1",
+      "model": null,
+      "cards": "6x",
+      "mode": null,
+      "metrics": {
+        "lossless_b1_tok_s": 19.64,
+        "lossless_b2_tok_s": 21.04,
+        "lossless_p512_b1_tok_s": 96.54,
+        "lossless_p512_b2_tok_s": 96.18,
+        "balanced_b1_tok_s": 19.84,
+        "balanced_b2_tok_s": 21.3,
+        "balanced_code_b1_tok_s": 19.34,
+        "balanced_code_b2_tok_s": 20.71,
+        "balanced_p512_b1_tok_s": 340.49,
+        "balanced_p512_b2_tok_s": 365.37,
+        "balanced_p2048_b1_tok_s": 584.63,
+        "balanced_p2048_b2_tok_s": 614.1
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_b_epn_p2p_fast_and_bf16_xmx_live/live_4x_ud_iq2_xxs_chat/epn0",
+      "model": null,
+      "cards": "4x",
+      "mode": "lossless",
+      "metrics": {
+        "canon_mean_tok_s": 16.42,
+        "code_tok_s": 15.43,
+        "math_tok_s": 20.94,
+        "prose_tok_s": 12.9,
+        "p512_tok_s": 162.76
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "exact_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_b_epn_p2p_fast_and_bf16_xmx_live/live_4x_ud_iq2_xxs_chat/epn1",
+      "model": null,
+      "cards": "4x",
+      "mode": "lossless",
+      "metrics": {
+        "canon_mean_tok_s": 16.73,
+        "code_tok_s": 15.75,
+        "math_tok_s": 21.35,
+        "prose_tok_s": 13.09,
+        "p512_tok_s": 179.39
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "exact_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_b_epn_p2p_fast_and_bf16_xmx_live/live_4x_ud_q3_k_xl_chat/off_epn0_bf16xmx0",
+      "model": null,
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 5.89,
+        "lossless_p512_tok_s": 56.06,
+        "balanced_mean_tok_s": 5.73,
+        "balanced_code_tok_s": 4.28,
+        "balanced_p512_tok_s": 74.03
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_b_epn_p2p_fast_and_bf16_xmx_live/live_4x_ud_q3_k_xl_chat/default_epn1_bf16xmx1",
+      "model": null,
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 5.94,
+        "lossless_p512_tok_s": 57.45,
+        "balanced_mean_tok_s": 5.83,
+        "balanced_code_tok_s": 4.52,
+        "balanced_p512_tok_s": 88.79
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "exact_parity_lossless": true
+      }
     }
   ],
   "multimodal": {
@@ -11567,7 +11767,11 @@
         "docs/release-notes/arcane-v2.3f-deepseek41-1214-odirect-mxfp4-ddtree-receipts.json#/track_b_mxfp4_inline_dec_and_dpas/live_6x_ud_q3_k_xl_warm_abba_chat/fast0_A2",
         "docs/release-notes/arcane-v2.3f-deepseek41-1214-odirect-mxfp4-ddtree-receipts.json#/track_c_ddtree_alt_prob/live_6x_ud_iq2_xxs_chat/ddtree0",
         "docs/release-notes/arcane-v2.3f-deepseek41-1214-odirect-mxfp4-ddtree-receipts.json#/track_c_ddtree_alt_prob/live_6x_ud_iq2_xxs_chat/ddtree1_alt015",
-        "docs/release-notes/arcane-v2.3f-deepseek41-1214-odirect-mxfp4-ddtree-receipts.json#/track_c_ddtree_alt_prob/live_6x_ud_iq2_xxs_chat/ddtree1_alt020"
+        "docs/release-notes/arcane-v2.3f-deepseek41-1214-odirect-mxfp4-ddtree-receipts.json#/track_c_ddtree_alt_prob/live_6x_ud_iq2_xxs_chat/ddtree1_alt020",
+        "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_a_ddtree_and_bf16_xmx_defaults/live_6x_ud_iq2_xxs_abba/ddtree0_baseline",
+        "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_a_ddtree_and_bf16_xmx_defaults/live_6x_ud_iq2_xxs_abba/default_ddtree1_auto",
+        "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_b_epn_p2p_fast_and_bf16_xmx_live/live_6x_ud_q3_k_xl_warm_xeh_abba/off_epn0_bf16xmx0",
+        "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_b_epn_p2p_fast_and_bf16_xmx_live/live_6x_ud_q3_k_xl_warm_xeh_abba/default_epn1_bf16xmx1"
       ]
     },
     "128k": {

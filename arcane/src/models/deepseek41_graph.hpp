@@ -60,6 +60,11 @@
 // Prompt lookup (O lookup 0..5) uses the same verifier. With DSpark attached, B70_DSV41_COPY_FIRST=1
 // tries a history match before running the drafter. Neither proposal source writes the drafter's rings.
 
+#include "platform.hpp"
+#include <cstring>
+#include <stdexcept>
+
+#ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
 #include "prompt_lookup.hpp"
 #include "device.hpp"
@@ -116,22 +121,72 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
+#endif
 
 namespace b70 {
 
+namespace dsv41_graph_detail {
+
+inline int parse_dsv41_ddtree_override(const char* raw_env) {
+    if (!raw_env || !*raw_env) return -1;
+    if (std::strcmp(raw_env, "0") == 0) return 0;
+    if (std::strcmp(raw_env, "1") == 0) return 1;
+    throw std::invalid_argument("DeepSeek41: B70_DSV41_DDTREE must be 0 or 1");
+}
+
+inline bool resolve_dsv41_ddtree_enabled(const char* raw_env, bool offload_active) {
+    const int override_value = parse_dsv41_ddtree_override(raw_env);
+    return override_value < 0 ? !offload_active : override_value == 1;
+}
+
+// W22W-BF16-DENSE-BEGIN (test_dsv41_w22w_stage3_formats_gpu.cpp compiles this region verbatim)
+// Wave-22W Stage 3: raw GGML_BF16 projections (UD-Q3_K_XL blocks 14..26: attn_q_a, attn_q_b, attn_kv,
+// attn_output_a, attn_output_b). They are never repacked and never reach a Q8_0 / Q6_K / Q5_K fused helper.
+// Lossless and verification run launch_gemm's M = 1 kernel family (BF16 ESIMD / multi-row GEMV, K-parallel GEMV
+// for N <= 512) under VerifyScope in verify_chunk_cap row chunks, so a row's bits never depend on M.
+// Wave-23G: B70_DSV41_BF16_DENSE_XMX=1 by default permits BF16 XMX GEMM outside verification with the Balanced
+// dense layout. This can change Balanced output. Set it to 0 to keep the row-invariant path.
+inline bool bf16_dense_xmx_enabled() {
+    static const bool on = env_flag("B70_DSV41_BF16_DENSE_XMX", true);
+    return on;
+}
+
+#ifndef B70_SHARED_HOST_ONLY
+inline void project_dense_bf16(sycl::queue& q, uint32_t type, const uint8_t* w, int N, int K, const float* x,
+                               float* y, int M, bool balanced_xmx) {
+    if (type != GGML_BF16 || !w || !x || !y || N < 1 || K < 1 || M < 1)
+        throw std::logic_error("DeepSeek41: invalid BF16 dense projection");
+    if (balanced_xmx && !verify_mode_on()) {
+        launch_gemm(q, GGML_BF16, w, x, y, N, K, M, nullptr, false, false, false, false);
+        return;
+    }
+    VerifyScope scope(true);
+    for (int off = 0; off < M;) {
+        const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
+        launch_gemm(q, GGML_BF16, w, x + size_t(off) * size_t(K), y + size_t(off) * size_t(N), N, K, n,
+                    nullptr, false, false, false, false);
+        off += n;
+    }
+}
+#endif
+// W22W-BF16-DENSE-END
+
+} // namespace dsv41_graph_detail
+} // namespace b70
+
+#ifndef B70_SHARED_HOST_ONLY
+namespace b70 {
 namespace dsv41_graph_detail {
 
 inline constexpr int kLayers = 40, kVocab = 129280;
@@ -389,36 +444,6 @@ inline void project_rows(sycl::queue& q, const DevWeight& w, const float* x, flo
         off += n;
     }
 }
-
-// W22W-BF16-DENSE-BEGIN (test_dsv41_w22w_stage3_formats_gpu.cpp compiles this region verbatim)
-// Wave-22W Stage 3: raw GGML_BF16 projections (UD-Q3_K_XL blocks 14..26: attn_q_a, attn_q_b, attn_kv,
-// attn_output_a, attn_output_b). They are never repacked and never reach a Q8_0 / Q6_K / Q5_K fused helper. Both
-// modes run launch_gemm's M = 1 kernel family (BF16 ESIMD / multi-row GEMV, K-parallel GEMV for N <= 512) under
-// VerifyScope in verify_chunk_cap row chunks, so a row's bits never depend on M: Lossless stays 0-ULP against
-// sequential decode, and Balanced has the same M-invariance. B70_DSV41_BF16_DENSE_XMX=1 (opt-in, Balanced only,
-// changes Balanced output) lets Balanced passes outside verification use launch_gemm's BF16 XMX GEMM instead.
-inline bool bf16_dense_xmx_enabled() {
-    static const bool on = env_flag("B70_DSV41_BF16_DENSE_XMX", false);
-    return on;
-}
-
-inline void project_dense_bf16(sycl::queue& q, uint32_t type, const uint8_t* w, int N, int K, const float* x,
-                               float* y, int M, bool balanced_xmx) {
-    if (type != GGML_BF16 || !w || !x || !y || N < 1 || K < 1 || M < 1)
-        throw std::logic_error("DeepSeek41: invalid BF16 dense projection");
-    if (balanced_xmx && !verify_mode_on()) {
-        launch_gemm(q, GGML_BF16, w, x, y, N, K, M, nullptr, false, false, false, false);
-        return;
-    }
-    VerifyScope scope(true);
-    for (int off = 0; off < M;) {
-        const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
-        launch_gemm(q, GGML_BF16, w, x + size_t(off) * size_t(K), y + size_t(off) * size_t(N), N, K, n,
-                    nullptr, false, false, false, false);
-        off += n;
-    }
-}
-// W22W-BF16-DENSE-END
 
 inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M,
                           bool xmx_packed, bool q8p_fp16_prefill = false, bool reuse_p = false,
@@ -1193,8 +1218,9 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-22E: B70_DSV41_DSPARK_VERIFY_CAP set explicitly also caps the DDTree drafts (Wave-22D's 6-node trees at 5);
     // unset, a tree carries up to kVerifyMax - 1 = 7 drafts (5 spine + 2 siblings, no spine amputation).
     bool dspark_verify_cap_set_ = false;
-    // Wave-22D DDTree (B70_DSV41_DDTREE, default 0): the drafter proposes a compact tree and verifies non-chain
+    // Wave-22D DDTree (B70_DSV41_DDTREE, default on without offload): the drafter proposes a compact tree and verifies non-chain
     // branches on GPU with 0-ULP tree masks, tree-staged compressed KV, and root-anchored path commit.
+    int ddtree_env_override_ = -1;
     bool ddtree_ = false;
     int ddtree_branch_ = 2;
     float ddtree_max_conf_ = dsv41_dspark::kTreeMaxConfDefault;   // B70_DSV41_DDTREE_MAX_CONF: sibling only below it
@@ -3048,6 +3074,8 @@ class DeepSeek41Graph final : public ModelGraph {
 #else
         if (tier0_cap) std::fprintf(stderr, "[DeepSeek41] WARN: B70_DSV41_TIER0_MAX_MIB ignored: no expert tiers here\n");
 #endif
+        ddtree_ = dsv41_graph_detail::resolve_dsv41_ddtree_enabled(
+            ddtree_env_override_ < 0 ? nullptr : (ddtree_env_override_ ? "1" : "0"), offload_active_);
         if (max_chunk != requested)
             std::fprintf(stderr, "[DeepSeek41] preflight: stepped max_chunk %d -> %d to fit free VRAM\n",
                          requested, max_chunk);
@@ -3181,7 +3209,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d "
                      "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d "
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d "
-                     "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d\n",
+                     "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
+                     "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -3221,7 +3250,9 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(dsv41_lossless_pf_slice::q8pf::detail::env_enabled()),
                      int(lossless_hits_mr_ && lossless_hits_mr_pf_),
                      int(lossless_hits_mr_ && lossless_hits_mr_pf_ && lossless_hits_mr_pf_hybrid_),
-                     dspark ? int(dspark->fast_dense_enabled()) : 0);
+                     dspark ? int(dspark->fast_dense_enabled()) : 0,
+                     int(ddtree_ && dspark), int(ddtree_env_override_ < 0), double(ddtree_max_conf_),
+                     double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()));
         hc.init("DeepSeek41", 1);
     }
 
@@ -3235,6 +3266,7 @@ public:
         // weight or cache exists.
         ep_p2p_mode_ = dsv41_ep::resolve_dsv41_ep_p2p_mode(false, env_flag("B70_TP_P2P", true),
                                                            std::getenv("B70_DSV41_EP_P2P"));
+        ddtree_env_override_ = parse_dsv41_ddtree_override(std::getenv("B70_DSV41_DDTREE"));
         // Wave-22W: B70_DSV41_VRAM_CAP_MIB is validated against the card count before anything is allocated too.
         vram_cap_mib_ = dsv41_ep::parse_dsv41_vram_cap_mib(std::getenv("B70_DSV41_VRAM_CAP_MIB"), int(cards.size()));
         if (balanced_mla_dpas_) {
@@ -3270,10 +3302,6 @@ public:
             dspark_verify_cap_ = dsv41_verify_width::parse_cap(
                 std::getenv("B70_DSV41_DSPARK_VERIFY_CAP"), dspark_k_);
             dspark_verify_cap_set_ = std::getenv("B70_DSV41_DSPARK_VERIFY_CAP") != nullptr;
-            const int ddtree = env_int("B70_DSV41_DDTREE", 0);
-            if (ddtree != 0 && ddtree != 1)
-                throw std::invalid_argument("DeepSeek41: B70_DSV41_DDTREE must be 0 or 1");
-            ddtree_ = ddtree == 1;
             ddtree_branch_ = env_int("B70_DSV41_DDTREE_BRANCH", 2);
             if (ddtree_branch_ < 1 || ddtree_branch_ > 2)
                 throw std::invalid_argument("DeepSeek41: B70_DSV41_DDTREE_BRANCH must be 1 or 2");
@@ -6560,3 +6588,4 @@ public:
 };
 
 } // namespace b70
+#endif // !B70_SHARED_HOST_ONLY

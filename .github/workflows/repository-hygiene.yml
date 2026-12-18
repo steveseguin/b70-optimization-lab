@@ -636,6 +636,12 @@ jobs:
       - name: Test Wave-23F Track C DSV41 DDTree margin on CPU
         timeout-minutes: 10
         run: python3 -B arcane/tests/test_dsv41_w23f_ddtree_margin_cpu.py
+      - name: Test Wave-23G Track A DSV41 DDTree & BF16 XMX defaults on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_w23g_ddtree_default_cpu.py
+      - name: Test Wave-23G Track B DSV41 EP-N P2P fast path on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_w23g_epn_p2p_fast_gpu.py
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py

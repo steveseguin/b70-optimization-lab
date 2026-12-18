@@ -176,7 +176,7 @@ class W22WStage3Formats(unittest.TestCase):
                             r"project_dense_bf16\(q, w\.type, w\.ptr, w\.N, w\.K, x, y, M, "
                             r"xmx_packed && bf16_dense_xmx_enabled\(\)\);\s*return;")
         region = bf16_region(g)
-        has(region, 'env_flag("B70_DSV41_BF16_DENSE_XMX", false)')
+        has(region, 'env_flag("B70_DSV41_BF16_DENSE_XMX", true)')
         # The routed-expert route the C++ model copies (run_local_experts_bank_mode, default flags).
         for line in ("return dsv41_hits_iquant_supported(t) || t == GGML_IQ3_S || t == GGML_MXFP4;",
                      "const bool independent = independent_hits(M) || mxfp4_down;",
