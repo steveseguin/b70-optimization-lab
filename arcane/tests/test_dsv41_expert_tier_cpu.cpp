@@ -26,7 +26,8 @@ static std::atomic<int> allocations{0}, advice{0};
 
 #ifdef B70_TIER_TEST_WRAP
 static std::atomic<bool> reject_direct_open{false};
-static std::atomic<int> rejected_opens{0};
+static std::atomic<bool> replace_between_opens{false};
+static std::atomic<int> rejected_opens{0}, atomic_renames{0}, rename_failures{0};
 // Observe all threads, including the very first batch. Linker wraps leave ASan's allocator intact.
 #define TRACE_ALLOC(fn, args, call) \
     extern "C" void* __real_##fn args; \
@@ -54,19 +55,34 @@ extern "C" int __wrap_posix_fadvise(int fd, off_t off, off_t len, int hint) {
 
 extern "C" int __real_open(const char*, int, ...);
 extern "C" int __wrap_open(const char* path, int flags, ...) {
+    const bool rename_race = replace_between_opens && !std::strcmp(path, "rename.gguf");
     if (reject_direct_open && (flags & O_DIRECT)) {
         ++rejected_opens;
         errno = EINVAL;
         return -1;
     }
+    // Keep the second open deterministic even on a filesystem without O_DIRECT.
+    if (rename_race && (flags & O_DIRECT)) {
+        const int fd = __real_open(path, flags & ~O_DIRECT);
+        replace_between_opens = false;
+        return fd;
+    }
+    int fd;
     if (flags & O_CREAT) {
         va_list args;
         va_start(args, flags);
         mode_t mode = va_arg(args, mode_t);
         va_end(args);
-        return __real_open(path, flags, mode);
+        fd = __real_open(path, flags, mode);
+    } else {
+        fd = __real_open(path, flags);
     }
-    return __real_open(path, flags);
+    // The buffered descriptor now names the old inode; the pathname names the new one.
+    if (fd >= 0 && rename_race) {
+        if (::rename("rename-new.gguf", "rename.gguf") != 0) ++rename_failures;
+        else ++atomic_renames;
+    }
+    return fd;
 }
 #endif
 
@@ -176,7 +192,7 @@ static void partition() {
     rejects<std::invalid_argument>([&] { plan_tiers(mixed, 0, 0, 0); });
 }
 
-static std::atomic<int> direct_reads{0}, buffered_reads{0}, bad_flags{0}, invalid_direct{0};
+static std::atomic<int> direct_reads{0}, buffered_reads{0}, bad_flags{0}, invalid_direct{0}, callbacks{0};
 static std::atomic<bool> interrupt_once{false}, partial_once{false}, einval_once{false};
 
 static ssize_t instrumented_read(int fd, void* dst, size_t len, off_t pos) {
@@ -211,6 +227,7 @@ struct Oracle {
     int result = 0;
 
     static int compare(void* ctx, size_t id, std::span<const uint8_t> data) noexcept {
+        ++callbacks;
         auto& self = *static_cast<Oracle*>(ctx);
         ++self.calls;
         self.thread = std::this_thread::get_id();
@@ -269,6 +286,23 @@ static void streaming() {
     bool supported = fd >= 0 && ::pread(fd, probe, sizeof(probe), 4096) == 4096 &&
                      ::pread(fd, probe + 2048, 2048, 8192) == 2048;
     if (fd >= 0) ::close(fd);
+#ifdef B70_TIER_TEST_WRAP
+    // Replace the pathname atomically after the buffered open but before the direct open.
+    write_file("rename.gguf", files[0]);
+    write_file("rename-new.gguf", files[1]);
+    auto race_expert = expert(0, 4096);
+    race_expert.up.shard_idx = 0;
+    const std::vector<ExpertDesc> race_experts{race_expert};
+    const std::vector<std::string> race_paths{"rename.gguf"};
+    const int reads_before_race = direct_reads + buffered_reads;
+    callbacks = 0;
+    replace_between_opens = true;
+    rejects<std::runtime_error>([&] {
+        Dsv41TieredExpertPool changed(race_experts, race_paths, 0, 0, 0, 1, instrumented_read);
+    });
+    CHECK(!replace_between_opens && atomic_renames == 1 && rename_failures == 0);
+    CHECK(callbacks == 0 && direct_reads + buffered_reads == reads_before_race);
+#endif
     const size_t ram = experts[0].bytes() + experts[1].bytes();
     interrupt_once = partial_once = true;
     Dsv41TieredExpertPool pool(experts, paths, 0, ram, 0, 3, instrumented_read);

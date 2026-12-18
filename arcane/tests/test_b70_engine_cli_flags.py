@@ -34,7 +34,7 @@ def host_source():
     speed_defaults = src[speed_start:speed_end]
     lookup_check = src[src.index("const bool lfm ="):src.index("\n#ifndef B70_XE_LPG\n    if (is_inkling2_arch")]
     dsv41_check = src[src.index("int dsv41_spec_k = 0;"):src.index("#if defined(__linux__)\n        // Live free VRAM")] + "    }\n"
-    dispatch_check = src[src.index("int gemma_mtp_k = 0;"):src.index("#if defined(__linux__)\n    if (p2p_explicit)")]
+    dispatch_check = src[src.index("int gemma_mtp_k = 0;"):src.index("#if defined(__linux__)\n    if (mtp_min_nd_cli > 0)")]
     start = src.index("auto t0 =", src.index("auto run_loaded ="))
     generation = src[start:src.index('std::printf("TOKENS ', start)]
     # Echo the prompt's first token so a prompt of 2 gives immediate EOS. Each timed interval is 10 ms.
@@ -101,12 +101,64 @@ class EngineCliTest(unittest.TestCase):
         self.cli("--cards", "0,1,2,3,4,5", "--lookup", "6", "--print-dispatch", code=2, env=env)
         self.cli("--cards", "0,1,2,3,4,5", "--lookup", "3", "--draft", "/etc/hosts", "--print-dispatch", code=2, env=env)
 
+    def test_deepseek41_ep_p2p_policy(self):
+        """Issue #505: --print-dispatch reports the transport DeepSeek41Graph resolves (dsv41_ep_p2p_policy.hpp).
+
+        The deepseek41 DISPATCH line keeps p2p=auto|off for callers and adds ep_p2p=auto|1|0|require (the canonical
+        B70_DSV41_EP_P2P spelling; 0 and off both print 0). Precedence: explicit --p2p / --no-p2p, then
+        B70_TP_P2P=0, then B70_DSV41_EP_P2P. An invalid value exits 2 before any load.
+        """
+        cards = ("--cards", "0,1,2,3,4,5")
+
+        def dispatch(*args, env=None, code=0):
+            proc = self.cli(*cards, *args, "--print-dispatch", code=code,
+                            env={"TEST_DETECTED_ARCH": "deepseek41", **(env or {})})
+            return proc.stdout.split(), proc.stderr
+
+        cases = [
+            ({}, (), "auto", "auto"),
+            ({"B70_DSV41_EP_P2P": ""}, (), "auto", "auto"),
+            ({"B70_DSV41_EP_P2P": "auto"}, (), "auto", "auto"),
+            ({"B70_DSV41_EP_P2P": "0"}, (), "off", "0"),
+            ({"B70_DSV41_EP_P2P": "off"}, (), "off", "0"),
+            ({"B70_DSV41_EP_P2P": "1"}, (), "auto", "1"),
+            ({"B70_DSV41_EP_P2P": "require"}, (), "auto", "require"),
+            # Explicit CLI wins over both variables, including an invalid B70_DSV41_EP_P2P.
+            ({"B70_DSV41_EP_P2P": "0"}, ("--p2p", "auto"), "auto", "auto"),
+            ({"B70_DSV41_EP_P2P": "of"}, ("--p2p=auto",), "auto", "auto"),
+            ({"B70_DSV41_EP_P2P": "require", "B70_TP_P2P": "0"}, ("--p2p", "auto"), "auto", "auto"),
+            ({"B70_DSV41_EP_P2P": "require"}, ("--p2p", "off"), "off", "0"),
+            ({"B70_DSV41_EP_P2P": "1", "B70_TP_P2P": "1"}, ("--no-p2p",), "off", "0"),
+            ({"B70_DSV41_EP_P2P": "of"}, ("--no-p2p",), "off", "0"),
+            # B70_TP_P2P=0 wins over B70_DSV41_EP_P2P (which is then not parsed).
+            ({"B70_TP_P2P": "0"}, (), "off", "0"),
+            ({"B70_TP_P2P": "0", "B70_DSV41_EP_P2P": "require"}, (), "off", "0"),
+            ({"B70_TP_P2P": "0", "B70_DSV41_EP_P2P": "of"}, (), "off", "0"),
+            ({"B70_TP_P2P": "1", "B70_DSV41_EP_P2P": "0"}, (), "off", "0"),
+        ]
+        for env, args, p2p, ep in cases:
+            with self.subTest(env=env, args=args):
+                out, _ = dispatch(*args, env=env)
+                self.assertIn(f"p2p={p2p}", out)
+                self.assertIn(f"ep_p2p={ep}", out)
+                self.assertEqual(sum(t.startswith("ep_p2p=") for t in out), 1)
+        for bad in ("of", "on", "2", "yes", "required", "AUTO"):
+            with self.subTest(bad=bad):
+                out, err = dispatch(env={"B70_DSV41_EP_P2P": bad}, code=2)
+                self.assertNotIn("DISPATCH", out)
+                self.assertIn(f"B70_DSV41_EP_P2P must be auto, 1, 0, off or require (got '{bad}')", err)
+        # Other architectures never parse B70_DSV41_EP_P2P and print no ep_p2p field.
+        other = self.cli("--cards", "0,1", "--print-dispatch",
+                         env={"TEST_DETECTED_ARCH": "qwen35", "B70_DSV41_EP_P2P": "of"})
+        self.assertIn("p2p=auto", other.stdout.split())
+        self.assertNotIn("ep_p2p=", other.stdout)
+
     def test_caller_flags(self):
         planner = ast.parse((ARCANE.parent / "cli/b70_cli/planner.py").read_text())
         server = ast.parse((ARCANE / "serve/universal_server.py").read_text())
         planned = flags_in(planner, "Inkling2Adapter._plan_universal", "B70UniversalAdapter.plan",
                            "_maybe_native_tokenizer_helper", "serving_flags", "build_launch_plan")
-        worker = flags_in(server, "EngineWorker.__init__")
+        worker = flags_in(server, "EngineWorker.__init__", "_deepseek41_offload_args")
         # The planner invokes the HTTP server. Only EngineWorker builds b70_engine argv.
         self.assertLessEqual(planned, flags_in(server, "build_arg_parser"))
         self.assertTrue({"--replica-cards", "--cards", "--model"} <= planned)
@@ -118,6 +170,8 @@ class EngineCliTest(unittest.TestCase):
             "--mtp-tau-cum": "0.8", "--slots": "2", "--dflash": "draft", "--spec": "3",
             "--draft": "d.gguf", "--vision": "v.gguf",
             "--prefix-cache-dir": "cache", "--prefix-cache-max-bytes": "536870912",
+            "--embed-host": None, "--no-embed-host": None, "--moe-host-gb": "auto",
+            "--xeh": "auto", "--prefill-borrow": None, "--no-prefill-borrow": None,
         }
         self.assertEqual(worker, set(values))
         for flag, value in values.items():

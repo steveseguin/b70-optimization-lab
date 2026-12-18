@@ -13,7 +13,8 @@
 //   1..8 ranks (uniform or per-card VRAM budgets). The six-rank API is unchanged; make_uniform(6) is its layout.
 //   Gate: arcane/tests/test_dsv41_ep_topology_cpu.py.
 //
-// Transport (B70_DSV41_EP_P2P):
+// Transport (B70_DSV41_EP_P2P, resolved with --p2p / B70_TP_P2P by resolve_dsv41_ep_p2p_mode in
+// dsv41_ep_p2p_policy.hpp: explicit --p2p auto|off / --no-p2p first, then B70_TP_P2P=0 -> 0, then this variable):
 //   auto (default) Level Zero IPC peer reads on directed edges between distinct physical devices where
 //                  zeDeviceCanAccessPeer + zeMemOpenIpcHandle + an import tag readback succeed; staged elsewhere.
 //   1              try IPC on every cross-context edge (also same physical device), fall back edge by edge.
@@ -40,6 +41,7 @@
 // (capped at 128 FDs/process) while allocate_and_connect() verifies a per-instance monotonic atomic tag.
 
 #include "platform.hpp"
+#include "dsv41_ep_p2p_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -538,22 +540,8 @@ inline void combine_dspark_ep6_slots_cpu(const float* slot_down_flat, const floa
     detail::combine_slots_cpu<kDsparkTopK>(slot_down_flat, shexp_down, dst, M, D);
 }
 
-// Require behaves like On (IPC tried on every cross-context edge) but construction fails if any edge stays staged.
-enum class EpP2pMode { Auto, On, Off, Require };
-
-inline EpP2pMode parse_ep_p2p_mode(const char* v) {
-    if (!v || !*v || std::strcmp(v, "auto") == 0) return EpP2pMode::Auto;
-    if (std::strcmp(v, "1") == 0) return EpP2pMode::On;
-    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return EpP2pMode::Off;
-    if (std::strcmp(v, "require") == 0) return EpP2pMode::Require;
-    throw std::invalid_argument(std::string("B70_DSV41_EP_P2P must be auto, 1, 0, off or require (got '") + v + "')");
-}
-
-inline EpP2pMode ep_p2p_mode_from_env() { return parse_ep_p2p_mode(std::getenv("B70_DSV41_EP_P2P")); }
-
-inline const char* ep_p2p_mode_name(EpP2pMode m) noexcept {
-    return m == EpP2pMode::Auto ? "auto" : m == EpP2pMode::On ? "1" : m == EpP2pMode::Require ? "require" : "0";
-}
+// EpP2pMode, parse_ep_p2p_mode, ep_p2p_mode_from_env, ep_p2p_mode_name and resolve_dsv41_ep_p2p_mode live in the
+// SYCL-free dsv41_ep_p2p_policy.hpp (Issue #505), shared with the b70_engine host preflight.
 
 // Pure-scalar bit-packed slot table (zero C arrays -> private_size == 0) holding up to 96
 // (rank, hit_idx) entries encoded as (rank & 7u) | (hit_idx << 3).
@@ -1081,6 +1069,43 @@ private:
         if (!validate(&err)) throw std::logic_error("Dsv41PlacementPlan: built an invalid plan: " + err);
     }
 };
+
+// Wave-22W: B70_DSV41_VRAM_CAP_MIB (opt-in, e.g. to plan a 12 GiB card next to 32 GiB ones). One positive MiB
+// count for every rank, or exactly n_ranks comma-separated counts in rank (--cards) order. Unset or empty -> no cap
+// (empty result); a single value is expanded to n_ranks entries. Anything else throws std::invalid_argument: a
+// non-digit, sign, space or empty token, 0, a value above kMaxVramCapMib, or a count other than 1 or n_ranks.
+inline constexpr uint32_t kMaxVramCapMib = uint32_t{1} << 24;   // 16 TiB
+
+inline std::vector<uint32_t> parse_dsv41_vram_cap_mib(const char* v, int n_ranks) {
+    std::vector<uint32_t> caps;
+    if (!v || !*v) return caps;
+    if (n_ranks < 1 || n_ranks > kMaxEpRanks)
+        throw std::invalid_argument("B70_DSV41_VRAM_CAP_MIB: rank count outside [1, 8]");
+    const char* const end = v + std::strlen(v);
+    for (const char* p = v;;) {
+        const char* const comma = std::find(p, end, ',');
+        uint32_t x = 0;
+        const auto [ptr, ec] = std::from_chars(p, comma, x);
+        if (p == comma || ec != std::errc{} || ptr != comma || x == 0 || x > kMaxVramCapMib)
+            throw std::invalid_argument("B70_DSV41_VRAM_CAP_MIB: '" + std::string(p, comma) +
+                                        "' is not a MiB count in [1, " + std::to_string(kMaxVramCapMib) + "]");
+        caps.push_back(x);
+        if (comma == end) break;
+        p = comma + 1;
+    }
+    if (caps.size() != 1 && caps.size() != size_t(n_ranks))
+        throw std::invalid_argument("B70_DSV41_VRAM_CAP_MIB: " + std::to_string(caps.size()) +
+                                    " values for " + std::to_string(n_ranks) + " ranks (give 1 or " +
+                                    std::to_string(n_ranks) + ")");
+    if (caps.size() == 1) caps.assign(size_t(n_ranks), caps[0]);
+    return caps;
+}
+
+// min(actual, cap[r] MiB); the actual value when no cap is set.
+inline uint64_t apply_dsv41_vram_cap(uint64_t actual_bytes, const std::vector<uint32_t>& caps, int r) {
+    if (caps.empty()) return actual_bytes;
+    return std::min<uint64_t>(actual_bytes, uint64_t(caps.at(size_t(r))) << 20);
+}
 
 // N-rank route partition. Hits keep (token, slot) order inside each rank, like build_ep6_route_plan.
 struct EpNRoutePlan {

@@ -1401,6 +1401,7 @@ struct TempDir {
 
 struct Writer {
     std::ofstream f;
+    uint32_t table_type_;
     template<class T> void put(T v) { f.write(reinterpret_cast<const char*>(&v), sizeof(v)); }
     void str(std::string_view s) {
         put<uint64_t>(s.size());
@@ -1418,14 +1419,15 @@ struct Writer {
         put<uint64_t>(a.size());
         f.write(reinterpret_cast<const char*>(a.data()), a.size() * sizeof(T));
     }
-    Writer(const fs::path& path, bool first) : f(path, std::ios::binary) {
+    Writer(const fs::path& path, bool first, uint32_t table_type = 13, uint64_t split_count = 6,
+           uint64_t split_no = 5) : f(path, std::ios::binary), table_type_(table_type) {
         f.exceptions(std::ios::badbit | std::ios::failbit);
         put<uint32_t>(0x46554747);
         put<uint32_t>(3);
         put<uint64_t>(first ? 0 : 1);
         put<uint64_t>(first ? 16 : 4);
-        scalar("split.no", first ? 0 : 5);
-        scalar("split.count", 6);
+        scalar("split.no", first ? 0 : split_no);
+        scalar("split.count", split_count);
         scalar("split.tensors.count", 1043);
     }
     void metadata(const engram::Params& p) {
@@ -1451,11 +1453,137 @@ struct Writer {
         put<uint32_t>(2);
         put<uint64_t>(256);
         put<uint64_t>(768022850);
-        put<uint32_t>(13);
+        put<uint32_t>(table_type_);
         put(offset);
         return (uint64_t(f.tellp()) + 127) / 128 * 128;
     }
 };
+
+using Q8Row = std::array<uint8_t, ds::kRowBytesQ8_0>;
+constexpr std::array<uint16_t, 8> q8_scales{
+    0x3c00, 0xbc00, 0x0000, 0x8000, 0x0001, 0x8001, 0x3555, 0x7bff
+};
+
+Q8Row make_q8_0_row(int32_t row) {
+    Q8Row raw{};
+    for (size_t b = 0; b < 8; ++b) {
+        const uint16_t h = q8_scales[(b + size_t(uint32_t(row))) % q8_scales.size()];
+        raw[34 * b] = uint8_t(h);
+        raw[34 * b + 1] = uint8_t(h >> 8);
+        for (size_t j = 0; j < 32; ++j)
+            raw[34 * b + 2 + j] = uint8_t(uint32_t(row) + uint32_t(b * 32 + j));
+    }
+    return raw;
+}
+
+// Independent GGML Q8_0 reference: arithmetic binary16 conversion and explicit signed-byte recovery.
+std::array<float, 256> dequantize_q8_0(const Q8Row& raw) {
+    std::array<float, 256> out{};
+    for (size_t b = 0; b < 8; ++b) {
+        const uint16_t h = uint16_t(raw[34 * b]) | (uint16_t(raw[34 * b + 1]) << 8);
+        const unsigned e = (h >> 10) & 31, f = h & 1023;
+        if (e == 31) throw std::runtime_error("nonfinite Q8_0 test scale");
+        const float v = std::ldexp(float(f + (e ? 1024 : 0)), e ? int(e) - 25 : -24);
+        const float d = h & 0x8000 ? -v : v;
+        for (size_t j = 0; j < 32; ++j) {
+            const unsigned u = raw[34 * b + 2 + j];
+            const int q = u < 128 ? int(u) : int(u) - 256;
+            out[b * 32 + j] = d * float(q);
+        }
+    }
+    return out;
+}
+
+void test_q8_0() {
+    CHECK(ds::kTypeQ8_0 == 8 && ds::kRowBytesQ8_0 == 272 && ds::engram_row_bytes(8) == 272,
+          "Q8_0 GGUF row layout");
+    const std::array<int32_t, 3> fixture_rows{0, 1, int32_t(ds::kRows - 1)};
+    std::map<int32_t, Q8Row> raw_rows;
+    for (int32_t row : fixture_rows) raw_rows.emplace(row, make_q8_0_row(row));
+    const auto expected = dequantize_q8_0(raw_rows.at(0));
+    std::array<float, 256> direct{}, dispatched{};
+    ds::q8_0_dequant_row(raw_rows.at(0).data(), direct.data());
+    ds::engram_dequant_row(ds::kTypeQ8_0, raw_rows.at(0).data(), dispatched.data());
+    CHECK(std::memcmp(direct.data(), expected.data(), sizeof(direct)) == 0, "Q8_0 direct 0-ULP decode");
+    CHECK(std::memcmp(dispatched.data(), expected.data(), sizeof(dispatched)) == 0, "Q8_0 dispatched 0-ULP decode");
+
+    TempDir tmp;
+    SplitMix64 rng{0x80a3c41};
+    const auto p = engram::synthetic_params(rng, 129280, 99092);
+    const auto first = tmp.dir / "UD-Q3_K_XL-00001-of-00008.gguf";
+    Writer(first, true, 13, 8).metadata(p);
+    const uint64_t extent = ds::kRows * uint64_t(ds::kRowBytesQ8_0);
+    auto write_table = [&](const fs::path& path, uint64_t split_count, uint64_t split_no) {
+        Writer w(path, false, ds::kTypeQ8_0, split_count, split_no);
+        const uint64_t base = w.table(128) + 128;
+        for (int32_t row : fixture_rows) {
+            const auto& raw = raw_rows.at(row);
+            w.f.seekp(base + uint64_t(row) * ds::kRowBytesQ8_0);
+            w.f.write(reinterpret_cast<const char*>(raw.data()), raw.size());
+        }
+        w.f.close();
+        CHECK(fs::file_size(path) == base + extent, "sparse Q8_0 table extent");
+        return base;
+    };
+
+    Rows rows(3 * ds::kCols);
+    for (size_t i = 0; i < rows.size(); ++i) rows[i] = fixture_rows[i % fixture_rows.size()];
+    auto consume_q8 = [&](ds::DeepSeek41EngramReader& reader, uint64_t gen) {
+        std::vector<float> out(rows.size() * ds::kWidth, NAN);
+        reader.consume_or_read(gen, 0, rows.data(), rows.size() / ds::kCols, out.data());
+        const auto counts = reader.read_counts(0);
+        CHECK(std::accumulate(counts.begin(), counts.end(), size_t{0}) == fixture_rows.size(),
+              "Q8_0 deduplicated logical reads");
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto want = dequantize_q8_0(raw_rows.at(rows[i]));
+            CHECK(std::memcmp(out.data() + i * ds::kWidth, want.data(), ds::kWidth * sizeof(float)) == 0,
+                  "Q8_0 gathered row %zu (row %d)", i, rows[i]);
+        }
+        return out;
+    };
+
+    const auto embedded_path = tmp.dir / "UD-Q3_K_XL-00008-of-00008.gguf";
+    const auto embedded_base = write_table(embedded_path, 8, 7);
+    auto embedded = ds::EngramModel::open(first);
+    CHECK(embedded.table.tensor_type == ds::kTypeQ8_0 && embedded.table.row_bytes == ds::kRowBytesQ8_0 &&
+          embedded.table.table_base_off == embedded_base, "8-shard UD-Q3_K_XL Q8_0 descriptor");
+
+    const char* prior_cache = std::getenv("B70_DSV41_ENGRAM_CACHE_MIB");
+    const bool had_cache = prior_cache != nullptr;
+    const std::string prior_cache_value = had_cache ? prior_cache : "";
+    CHECK(::setenv("B70_DSV41_ENGRAM_CACHE_MIB", "1", 1) == 0, "set Q8_0 cache budget");
+    ds::DeepSeek41EngramReader fast(embedded.table, 1, 2);
+    CHECK(fast.cache_stats().capacity_rows >= fixture_rows.size(), "Q8_0 RowCache capacity");
+    const auto fast_first = consume_q8(fast, fast.start_prefetch(0, rows.data(), rows.size() / ds::kCols));
+    const auto miss_stats = fast.cache_stats();
+    CHECK(miss_stats.misses == fixture_rows.size() && miss_stats.hits == 0, "Q8_0 RowCache cold misses");
+    const auto fast_second = consume_q8(fast, 0);
+    const auto hit_stats = fast.cache_stats();
+    CHECK(hit_stats.misses == fixture_rows.size() && hit_stats.hits == fixture_rows.size(),
+          "Q8_0 RowCache warm hits");
+    CHECK(std::memcmp(fast_first.data(), fast_second.data(), fast_first.size() * sizeof(float)) == 0,
+          "Q8_0 RowCache hit/miss memcmp");
+
+    ds::DeepSeek41EngramReader legacy(embedded.table, 0, 2);
+    const auto legacy_out = consume_q8(legacy, legacy.start_prefetch(0, rows.data(), rows.size() / ds::kCols));
+    CHECK(std::memcmp(fast_first.data(), legacy_out.data(), fast_first.size() * sizeof(float)) == 0,
+          "Q8_0 fast/legacy memcmp");
+
+    const auto sidecar_path = tmp.dir / "engram-Q8_0.gguf_file";
+    const auto sidecar_base = write_table(sidecar_path, 1, 0);
+    auto sidecar = ds::EngramModel::open(first, sidecar_path);
+    CHECK(sidecar.table.tensor_type == ds::kTypeQ8_0 && sidecar.table.row_bytes == ds::kRowBytesQ8_0 &&
+          sidecar.table.table_base_off == sidecar_base, "standalone --ple Q8_0 sidecar descriptor");
+    ds::DeepSeek41EngramReader sidecar_reader(sidecar.table, 1, 1);
+    const auto sidecar_out = consume_q8(sidecar_reader,
+                                       sidecar_reader.start_prefetch(0, rows.data(), rows.size() / ds::kCols));
+    CHECK(std::memcmp(fast_first.data(), sidecar_out.data(), fast_first.size() * sizeof(float)) == 0,
+          "Q8_0 sidecar/embedded memcmp");
+    if (had_cache) CHECK(::setenv("B70_DSV41_ENGRAM_CACHE_MIB", prior_cache_value.c_str(), 1) == 0,
+                         "restore cache budget");
+    else CHECK(::unsetenv("B70_DSV41_ENGRAM_CACHE_MIB") == 0, "clear Q8_0 cache budget");
+    std::puts("PASS (d) Q8_0 0-ULP scales/int8, 8-shard embedded table, --ple sidecar, fast/legacy and RowCache");
+}
 
 void test_synthetic() {
     TempDir tmp;
@@ -1615,6 +1743,7 @@ int main() {
         hc::test_hc_layer();
         ondisk::test_split_gguf();
         reader::test_synthetic();
+        reader::test_q8_0();
         reader::test_real();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception: %s\n", e.what());

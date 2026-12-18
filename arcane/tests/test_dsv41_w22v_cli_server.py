@@ -99,7 +99,8 @@ class LaunchTest(unittest.TestCase):
     def test_equals_and_last_override(self):
         args = [*BASE, "--xeh", "off", "--xeh=auto", "--no-prefill-borrow", "--prefill-borrow"]
         self.assertEqual(self.engine(*args, env={}).splitlines(), ["auto", "1"])
-        self.assertEqual(self.engine(*self.worker("--xeh=-profile.xeh")).splitlines(), ["-profile.xeh", "1"])
+        self.assertEqual(self.engine(*self.worker("--xeh=-profile.xeh")).splitlines(),
+                         [os.path.abspath("-profile.xeh"), "1"])
 
     def test_help(self):
         for help_text in (self.engine("--help"), server.build_arg_parser().format_help()):

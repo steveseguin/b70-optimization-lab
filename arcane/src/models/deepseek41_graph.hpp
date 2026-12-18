@@ -78,6 +78,7 @@
 #include "xe2_dsv41_lossless_q6k.hpp"
 #include "xe2_dsv41_lossless_q8_0.hpp"
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
+#include "xe2_dsv41_mxfp4_moe.hpp"   // Wave-22W Stage 3 MXFP4 routed experts
 #include "deepseek41_prefill_fast.hpp"
 #include "xe2_dsv41_q5k_prefill_v6.hpp"
 #include "xe2_dsv41_q6k_prefill_v6.hpp"
@@ -230,14 +231,25 @@ inline const char* type_name(uint32_t t) {
         case GGML_IQ2_XS: return "IQ2_XS";
         case GGML_IQ2_S: return "IQ2_S";
         case GGML_IQ3_XXS: return "IQ3_XXS";
+        case GGML_IQ3_S: return "IQ3_S";
         case GGML_IQ4_NL: return "IQ4_NL";
+        case GGML_MXFP4: return "MXFP4";
         default: return "other";
     }
 }
 
 // Projection types this graph sends to launch_gemm. Anything else fails at load, not mid-forward.
-inline bool dense_type_ok(uint32_t t) { return t == GGML_Q8_0 || t == GGML_Q6_K || t == GGML_Q5_K; }
-inline bool expert_type_ok(uint32_t t) { return dsv41_hits_iquant_supported(t); }
+// Wave-22W Stage 3: UD-Q3_K_XL keeps attn_q_a / attn_q_b / attn_kv / attn_output_a / attn_output_b of blocks 14..26 in
+// GGML_BF16 (raw bytes on the card, never repacked); launch_gemm / launch_gemm_normed_xmx own the BF16 dispatch.
+inline bool dense_type_ok(uint32_t t) {
+    return t == GGML_Q8_0 || t == GGML_Q6_K || t == GGML_Q5_K || t == GGML_BF16;
+}
+// Routed experts: the fused-hit I-quant / K-quant set, plus IQ3_S (per-hit launch_gemm in Lossless, XMX DPAS in
+// Balanced) and MXFP4 (xe2_dsv41_mxfp4_moe.hpp grouped kernels). The six UD-Q3_K_XL (gate, up, down) combinations:
+// Q3_K x3, IQ3_XXS + IQ3_S, IQ3_XXS + MXFP4, IQ3_S + Q3_K, IQ2_S + MXFP4 and MXFP4 x3.
+inline bool expert_type_ok(uint32_t t) {
+    return dsv41_hits_iquant_supported(t) || t == GGML_IQ3_S || t == GGML_MXFP4;
+}
 
 inline std::string shape_str(const TensorInfo& t) {
     std::string s = "[";
@@ -357,9 +369,43 @@ inline void project_rows(sycl::queue& q, const DevWeight& w, const float* x, flo
     }
 }
 
+// W22W-BF16-DENSE-BEGIN (test_dsv41_w22w_stage3_formats_gpu.cpp compiles this region verbatim)
+// Wave-22W Stage 3: raw GGML_BF16 projections (UD-Q3_K_XL blocks 14..26: attn_q_a, attn_q_b, attn_kv,
+// attn_output_a, attn_output_b). They are never repacked and never reach a Q8_0 / Q6_K / Q5_K fused helper. Both
+// modes run launch_gemm's M = 1 kernel family (BF16 ESIMD / multi-row GEMV, K-parallel GEMV for N <= 512) under
+// VerifyScope in verify_chunk_cap row chunks, so a row's bits never depend on M: Lossless stays 0-ULP against
+// sequential decode, and Balanced has the same M-invariance. B70_DSV41_BF16_DENSE_XMX=1 (opt-in, Balanced only,
+// changes Balanced output) lets Balanced passes outside verification use launch_gemm's BF16 XMX GEMM instead.
+inline bool bf16_dense_xmx_enabled() {
+    static const bool on = env_flag("B70_DSV41_BF16_DENSE_XMX", false);
+    return on;
+}
+
+inline void project_dense_bf16(sycl::queue& q, uint32_t type, const uint8_t* w, int N, int K, const float* x,
+                               float* y, int M, bool balanced_xmx) {
+    if (type != GGML_BF16 || !w || !x || !y || N < 1 || K < 1 || M < 1)
+        throw std::logic_error("DeepSeek41: invalid BF16 dense projection");
+    if (balanced_xmx && !verify_mode_on()) {
+        launch_gemm(q, GGML_BF16, w, x, y, N, K, M, nullptr, false, false, false, false);
+        return;
+    }
+    VerifyScope scope(true);
+    for (int off = 0; off < M;) {
+        const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
+        launch_gemm(q, GGML_BF16, w, x + size_t(off) * size_t(K), y + size_t(off) * size_t(N), N, K, n,
+                    nullptr, false, false, false, false);
+        off += n;
+    }
+}
+// W22W-BF16-DENSE-END
+
 inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M,
                           bool xmx_packed, bool q8p_fp16_prefill = false, bool reuse_p = false,
                           bool lossless_m32 = false, bool fast_kquant_prefill = false) {
+    if (w.type == GGML_BF16) {   // Wave-22W: before every quantized branch (xmx_packed = Balanced dense layout)
+        project_dense_bf16(q, w.type, w.ptr, w.N, w.K, x, y, M, xmx_packed && bf16_dense_xmx_enabled());
+        return;
+    }
     if (xmx_packed) {
         if (w.type == GGML_Q5_K || w.type == GGML_Q6_K) {
             if (fast_kquant_prefill && M >= 16 && !verify_mode_on() &&
@@ -947,6 +993,12 @@ class DeepSeek41Graph final : public ModelGraph {
         // Balanced XMX routed MoE: device workspace (counted by alloc_dev) and a small pageable host stage.
         dsv41_moe_dpas::Dsv41MoeDpasWorkspace dpas_ws;
         PageAlignedBuffer<uint8_t> dpas_host_stage;
+        // Wave-22W MXFP4 routed experts (models with MXFP4 banks only): one device plan buffer for max_chunk * 6 hits,
+        // its pageable stage and the reusable host sort. Only this rank's worker touches them.
+        uint8_t* mxfp4_meta = nullptr;
+        size_t mxfp4_meta_bytes = 0;
+        PageAlignedBuffer<uint8_t> mxfp4_stage;
+        dsv41_mxfp4_moe::Mxfp4MoeSortedPlan mxfp4_plan;
     };
 
     // ---- configuration --------------------------------------------------------------------------------------------
@@ -961,6 +1013,8 @@ class DeepSeek41Graph final : public ModelGraph {
     // Balanced XMX routed MoE: the env lever, the current routed-bank layout, and whether that layout is known
     // (false after a failed repack / unpack: chunks and reset() refuse).
     bool balanced_moe_dpas_ = true;
+    // Wave-22W: some block keeps an MXFP4 routed bank (UD-Q3_K_XL); sizes ex_a_batch and the MXFP4 plan buffers.
+    bool has_mxfp4_experts_ = false;
     bool moe_xmx_packed_ = false;
     bool moe_layout_valid_ = true;
     bool fast_lightning_topk_ = env_flag("B70_DSV41_FAST_LIGHTNING_TOPK", true);
@@ -1056,6 +1110,10 @@ class DeepSeek41Graph final : public ModelGraph {
     int balanced_mla_variant_ = env_int("B70_DSV41_BALANCED_MLA_VARIANT",
                                         static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM));
     bool ep_place_active_ = false;
+    // Issue #505: the EP transport, resolved once at construction (dsv41_ep_p2p_policy.hpp).
+    dsv41_ep::EpP2pMode ep_p2p_mode_ = dsv41_ep::EpP2pMode::Auto;
+    // Wave-22W: B70_DSV41_VRAM_CAP_MIB per rank (empty = no cap; one value = every rank).
+    std::vector<uint32_t> vram_cap_mib_;
     std::array<dsv41_ep::Ep6BlockPlacement, dsv41_ep::kNumBlocks> placements_;
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> route_trace_{nullptr, &std::fclose};
     std::mutex route_trace_mutex_;
@@ -1494,10 +1552,15 @@ class DeepSeek41Graph final : public ModelGraph {
             }
         }
 
-        // Offsets and nbytes are in stored bytes. Widen BF16 backwards in
-        // the same buffer so unread halfwords survive each FP32 write.
-        void read_upload_bytes(const TensorInfo& t, size_t src_off, uint8_t* dst, size_t nbytes) {
-            const bool widen = t.type == GGML_BF16;
+        // Offsets and nbytes are in stored bytes. Only f32() (widen_bf16_to_f32 = true, a 2 * nbytes FP32
+        // destination) widens BF16, backwards in the same buffer so unread halfwords survive each FP32 write.
+        // upload / dense / expert_slice copy the stored bytes verbatim: a Stage-3 GGML_BF16 projection's DevWeight
+        // holds exactly t.nbytes BF16 bytes, so widening there would write past the end of the device buffer.
+        void read_upload_bytes(const TensorInfo& t, size_t src_off, uint8_t* dst, size_t nbytes,
+                               bool widen_bf16_to_f32 = false) {
+            if (widen_bf16_to_f32 && t.type != GGML_BF16)
+                throw std::logic_error("DeepSeek41: BF16 widening requested for non-BF16 " + t.name);
+            const bool widen = widen_bf16_to_f32;
             if (widen && (nbytes & 1u)) throw std::invalid_argument("DeepSeek41: odd BF16 size for " + t.name);
             const bool check_q6k = q6k_v6_scales_ok && t.type == GGML_Q6_K && (src_off % 210u) == 0u;
             const size_t step = check_q6k ? std::max<size_t>(210u, (stage->size() / 210u) * 210u)
@@ -1655,7 +1718,7 @@ class DeepSeek41Graph final : public ModelGraph {
             if (!d) return nullptr;
             float* ptr = d->alloc_dev<float>(n);
             if (expand_q8) read_upload_q8_as_f32(t, ptr);
-            else read_upload_bytes(t, 0, reinterpret_cast<uint8_t*>(ptr), t.nbytes);
+            else read_upload_bytes(t, 0, reinterpret_cast<uint8_t*>(ptr), t.nbytes, t.type == GGML_BF16);
             return ptr;
         }
     };
@@ -2003,7 +2066,9 @@ class DeepSeek41Graph final : public ModelGraph {
             if (w.type == GGML_Q8_0) cap = std::max(cap, size_t(N) * w.row_bytes);
         });
         if (r == head_rank_) {
-            if (split_head || output_w.type == GGML_Q8_0) cap = std::max(cap, output_w.nbytes);
+            // A BF16 head is never repacked, so it never needs a separate packed copy (Wave-22W).
+            if ((split_head && output_w.type != GGML_BF16) || output_w.type == GGML_Q8_0)
+                cap = std::max(cap, output_w.nbytes);
             // Max over Q8_0 DSpark dense units only (1214 uses BF16 projections, which never repack).
             if (dspark_header_ && !split_head) {
                 for (const auto& t : dspark_header_->tensors) {
@@ -2033,11 +2098,20 @@ class DeepSeek41Graph final : public ModelGraph {
         if (want_packed == dense_xmx_packed_) return true;
 
         const bool pack_dspark = dspark && (want_packed ? balanced_dspark_dpas_ : dspark_xmx_packed_);
-        const bool split_head = dspark && !pack_dspark;
+        // Wave-22W: a raw BF16 head is shared as is (no packed copy, so nothing to reuse as restore scratch).
+        const bool split_head = dspark && !pack_dspark && output_w.type != GGML_BF16;
         std::array<size_t, kMaxRanks> max_q8_bytes{};
         for (int r = 0; r < n_ranks_; ++r) {
             auto& cap = max_q8_bytes[size_t(r)];
             for_each_dense_unit(r, pack_dspark, [&](const DevWeight& w, const uint8_t* ptr, int N, bool) {
+                // Wave-22W Stage 3: raw BF16 units stay in place in both layouts (no repack, no scratch); they need
+                // the 64-byte aligned, K % 16 == 0 rows project_dense_bf16's GEMV / XMX kernels read.
+                if (w.type == GGML_BF16) {
+                    if (!ptr || (uintptr_t(ptr) & 63u) || w.K % 16 != 0)
+                        throw std::invalid_argument("DeepSeek41: ineligible BF16 dense projection on rank " +
+                                                    std::to_string(r) + "; set B70_DSV41_BALANCED_DENSE_DPAS=0");
+                    return;
+                }
                 const bool q8 = w.type == (want_packed ? GGML_Q8_0 : GGML_Q8_0_P);
                 const bool ok = q8
                     ? ptr && !(uintptr_t(ptr) & 63u) && N >= 16 && N % 16 == 0 && w.K >= 256 && w.K % 256 == 0
@@ -2077,6 +2151,7 @@ class DeepSeek41Graph final : public ModelGraph {
                 : DenseBuffer(cap ? sycl::malloc_device<uint8_t>(cap, dev.dev, dev.ctx) : nullptr, DenseBufferFree{&q});
             if (cap && !tmp) throw std::bad_alloc();
             for_each_dense_unit(r, pack_dspark, [&](DevWeight& w, uint8_t* ptr, int N, bool last) {
+                if (w.type == GGML_BF16) return;   // Wave-22W: raw BF16 in both layouts (split_head excludes it)
                 const bool separate_head = split_head && &w == &output_w;
                 if (separate_head && !want_packed) {
                     w = raw_head_;
@@ -2208,8 +2283,10 @@ class DeepSeek41Graph final : public ModelGraph {
         if (M * kTopK > 32) rk.ex_weights_dev = F(M * kTopK);
         // Balanced XMX MoE: block 0 (I-quant gate / up, Q2_K down) gets every hit's clamped SwiGLU row from the DPAS
         // kernel in ex_a_batch, [M * 6, 2304] (27 MiB per card at the default 512-row chunk).
+        // Wave-22W: an MXFP4 down reads every hit's SwiGLU row from ex_a_batch ([M * 6, 2304]) in one grouped launch.
         const size_t dpas_a_rows =
-            (balanced_moe_dpas_ || (lossless_hits_mr_ && lossless_hits_mr_pf_)) ? M * size_t(kTopK) : 0;
+            (balanced_moe_dpas_ || (lossless_hits_mr_ && lossless_hits_mr_pf_) || has_mxfp4_experts_)
+                ? M * size_t(kTopK) : 0;
         if ((!row_invariant || !balanced_fused_hits) && M > 1) {
             const size_t rows = std::min<size_t>(M * kTopK, kExpertBatch);
             rk.ex_x_batch = F(rows * kEmbd);
@@ -2225,6 +2302,19 @@ class DeepSeek41Graph final : public ModelGraph {
             if (a_rows) {
                 rk.ex_a_batch = F(a_rows * kFf);
                 rk.ex_a_batch_floats = a_rows * kFf;
+            }
+        }
+        if (has_mxfp4_experts_) {
+            const auto l = dsv41_mxfp4_moe::Mxfp4MoeMetaLayout::for_hits(M * size_t(kTopK));
+            rk.mxfp4_meta = take<uint8_t>(d, l.bytes, b);
+            rk.mxfp4_meta_bytes = l.bytes;
+            if (d) {   // pageable stage and sort scratch, sized once (no reallocation per block)
+                rk.mxfp4_stage.resize(l.bytes);
+                auto& pl = rk.mxfp4_plan;
+                for (auto* v : {&pl.tok, &pl.expert, &pl.perm}) v->reserve(M * size_t(kTopK));
+                pl.wt.reserve(M * size_t(kTopK));
+                pl.groups.reserve(M * size_t(kTopK));
+                pl.count.reserve(size_t(kExperts) + 1);
             }
         }
         if (balanced_moe_dpas_) {
@@ -2703,6 +2793,93 @@ class DeepSeek41Graph final : public ModelGraph {
         off.bcs_q.emplace(make_bcs_copy_queue(d, false));
     }
 
+    // Wave-22W Stage 3: routed-bank formats. An MXFP4 gate or up needs MXFP4 gate, up and down (the grouped MXFP4
+    // gate/up kernel feeds only its own down); an MXFP4 down may follow any supported I-quant / K-quant gate / up.
+    void scan_mxfp4_experts(const GGUFFile& g) {
+        using namespace dsv41_graph_detail;
+        has_mxfp4_experts_ = false;
+        for (int il = 0; il < kLayers; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            const uint32_t tg = g.require(p + "ffn_gate_exps.weight").type, tu = g.require(p + "ffn_up_exps.weight").type,
+                           td = g.require(p + "ffn_down_exps.weight").type;
+            if ((tg == GGML_MXFP4 || tu == GGML_MXFP4) && !(tg == GGML_MXFP4 && tu == GGML_MXFP4 && td == GGML_MXFP4))
+                throw std::invalid_argument("DeepSeek41: block " + std::to_string(il) + " routed bank (gate " +
+                                            type_name(tg) + ", up " + type_name(tu) + ", down " + type_name(td) +
+                                            ") mixes MXFP4 gate/up with another format");
+            has_mxfp4_experts_ |= td == GGML_MXFP4;
+        }
+        if (has_mxfp4_experts_)
+            std::fprintf(stderr, "[DeepSeek41] MXFP4 routed experts present: grouped MXFP4 MoE kernels "
+                                 "(Lossless scalar order, Balanced XMX)\n");
+    }
+
+    // Wave-22W: B70_DSV41_VRAM_CAP_MIB (parsed in the constructor) clamps each rank's reported free and total VRAM to
+    // min(actual, cap); placement, the runtime fit and Tier-0 offload sizing all read these values.
+    void apply_vram_cap(CardPreflight& rep) const {
+        if (vram_cap_mib_.empty()) return;
+        if (vram_cap_mib_.size() != devs.size())
+            throw std::logic_error("DeepSeek41: B70_DSV41_VRAM_CAP_MIB rank count differs from the cards");
+        std::string desc;
+        for (size_t r = 0; r < devs.size(); ++r) {
+            const size_t f = rep.free_bytes[r], t = rep.total_bytes[r];
+            rep.free_bytes[r] = size_t(dsv41_ep::apply_dsv41_vram_cap(f, vram_cap_mib_, int(r)));
+            rep.total_bytes[r] = size_t(dsv41_ep::apply_dsv41_vram_cap(t, vram_cap_mib_, int(r)));
+            desc += " rank " + std::to_string(r) + " card " + std::to_string(devs[r].card_idx) + " cap " +
+                    std::to_string(vram_cap_mib_[r]) + " MiB: free " + std::to_string(f >> 20) + " -> " +
+                    std::to_string(rep.free_bytes[r] >> 20) + " MiB, total " + std::to_string(t >> 20) + " -> " +
+                    std::to_string(rep.total_bytes[r] >> 20) + " MiB;";
+        }
+        std::fprintf(stderr, "[DeepSeek41] B70_DSV41_VRAM_CAP_MIB active:%s\n", desc.c_str());
+    }
+
+    // Device bytes the placement search models, counted with the count-mode Loader (FP32-widened tensors included).
+    // block_bytes is the mean owner-weight footprint of the 40 blocks, head_bytes the output norm + head plus, with
+    // a DSpark draft, its owner-card share (estimated as last-rank minus first-rank bytes of a uniform plan), and
+    // expert_bytes one routed expert of all 40 blocks.
+    dsv41_ep::Dsv41PlanCosts measured_plan_costs(const GGUFFile& g, int n) const {
+        using namespace dsv41_graph_detail;
+        dsv41_ep::Dsv41PlanCosts c;
+        uint64_t dense = 0, expert = 0;
+        for (const Block& b0 : blocks) {
+            Block b = b0;
+            Loader L;
+            load_block(g, b, L);
+            dense += L.bytes;
+            const std::string p = "blk." + std::to_string(b.il) + ".";
+            for (const char* t : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
+                expert += g.require(p + t).nbytes / size_t(kExperts);
+        }
+        c.block_bytes = dense / uint64_t(kLayers);
+        c.expert_bytes = expert;
+        if (!embed_host_) {   // --embed-host keeps the table in host RAM
+            Loader L;
+            (void)L.dense(tensor(g, "token_embd.weight", {kEmbd, kVocab}));
+            c.embd_bytes = L.bytes;
+        } else {
+            c.embd_bytes = 0;
+        }
+        {
+            Loader L;
+            (void)L.f32(tensor(g, "output_norm.weight", {kEmbd}));
+            (void)L.dense(tensor(g, "output.weight", {kEmbd, kVocab}));
+            c.head_bytes = L.bytes;
+        }
+        uint64_t dspark_owner = 0;
+        if (dspark_header_ && n >= 2) {
+            const auto u = dsv41_ep::Dsv41PlacementPlan::make_uniform(n, dsv41_ep::kDsparkTotalExperts, {}, true);
+            const uint64_t last = DeepSeek41DsparkDrafter::estimate_vram_bytes(n - 1, *dspark_header_, u, embed_host_);
+            const uint64_t first = DeepSeek41DsparkDrafter::estimate_vram_bytes(0, *dspark_header_, u, embed_host_);
+            dspark_owner = last > first ? last - first : 0;
+            c.head_bytes += dspark_owner;
+        }
+        constexpr double MiB = double(1u << 20);
+        std::fprintf(stderr, "[DeepSeek41] placement costs (measured): block %.1f MiB, embd %.1f MiB, head %.1f MiB "
+                     "(DSpark owner %.1f MiB), expert %.1f MiB (all 40 blocks)\n", double(c.block_bytes) / MiB,
+                     double(c.embd_bytes) / MiB, double(c.head_bytes) / MiB, double(dspark_owner) / MiB,
+                     double(c.expert_bytes) / MiB);
+        return c;
+    }
+
     void construct(const GGUFFile& gguf, const std::vector<int>& cards, std::optional<QualityMode> initial_mode) {
         using namespace dsv41_graph_detail;
         // A file opts in by itself. Explicit EP_PLACE=0 is the identity control
@@ -2745,8 +2922,9 @@ class DeepSeek41Graph final : public ModelGraph {
         }
 
         // ---- Preflight: distinct BDFs and live free VRAM, then the Wave-22U placement from usable VRAM.
-        const auto rep = preflight_cards();
+        auto rep = preflight_cards();
         if (!rep.ok) throw std::runtime_error("DeepSeek41 preflight: " + rep.why);
+        apply_vram_cap(rep);   // Wave-22W: B70_DSV41_VRAM_CAP_MIB caps placement and Tier-0 sizing (opt-in)
         {
             const int n = int(devs.size());
             std::vector<uint64_t> usable(static_cast<size_t>(n));
@@ -2756,16 +2934,27 @@ class DeepSeek41Graph final : public ModelGraph {
                 usable[size_t(r)] = f > keep ? f - keep : 1;
             }
             const auto [lo, hi] = std::minmax_element(usable.begin(), usable.end());
-            dsv41_ep::Dsv41PlanCosts costs{};
-            if (embed_host_) costs.embd_bytes = 0;
+            // Wave-22W: measured device bytes (this checkpoint's dense blocks, head + DSpark owner weights on the
+            // pinned last card, embedding, experts) instead of the blueprint estimates, so an asymmetric plan gives
+            // a small last card fewer blocks and experts for the head it must hold.
+            const dsv41_ep::Dsv41PlanCosts costs = measured_plan_costs(gguf, n);
             // Pin head, taps and drafter to the last card (block 39's owner, which also owns 37 and 38) during
             // placement search so dense_bytes and expert apportionment match the actual runtime card assignment.
             ep_plan_ = (n == kRanks && !embed_host_ && *hi - *lo <= (uint64_t{2} << 30))
                            ? dsv41_ep::Dsv41PlacementPlan::make_ep6_compat()
                            : dsv41_ep::Dsv41PlacementPlan::make_from_vram(
                                  usable, dsv41_ep::kDsparkTotalExperts, costs, true);
+            // Wave-22W: the head (and the DSpark owner share) always sits on the last card; the costs above already
+            // shrink that card's blocks and experts. Say so when another card has over 2 GiB more usable VRAM.
+            if (n >= 2 && *hi - usable.back() > (uint64_t{2} << 30))
+                std::fprintf(stderr, "[DeepSeek41] WARN: the head%s sits on the last card (card %d, %zu MiB usable) "
+                             "while card %d has %zu MiB: list the largest card last in --cards\n",
+                             dspark_header_ ? " and DSpark owner weights" : "", devs.back().card_idx,
+                             size_t(usable.back() >> 20), devs[size_t(hi - usable.begin())].card_idx,
+                             size_t(*hi >> 20));
         }
         apply_placement();
+        scan_mxfp4_experts(gguf);   // before the first allocate_rank dry run sizes ex_a_batch
 
         std::array<size_t, kMaxRanks> need{}, weights{}, expert_w{}, runtime{}, transient_repack{};
         {
@@ -2890,8 +3079,7 @@ class DeepSeek41Graph final : public ModelGraph {
             embd_rows_idx_.resize(size_t(max_chunk));
         }
         init_caches();
-        const dsv41_ep::EpP2pMode mode = env_flag("B70_TP_P2P", true) ? dsv41_ep::ep_p2p_mode_from_env()
-                                                                       : dsv41_ep::EpP2pMode::Off;
+        const dsv41_ep::EpP2pMode mode = ep_p2p_mode_;   // resolved at the top of the constructor (Issue #505)
         if (ep6_fast_) {
             std::array<sycl::queue*, kRanks> queues{};
             for (int r = 0; r < kRanks; ++r) queues[size_t(r)] = &devs[size_t(r)].q;
@@ -2994,6 +3182,13 @@ public:
                     std::optional<QualityMode> initial_mode = std::nullopt)
         : cfg(gguf.cfg) {
         using namespace dsv41_graph_detail;
+        // Issue #505: resolve the EP transport first, with the b70_engine preflight's resolver (b70_engine exports an
+        // explicit --p2p / --no-p2p as B70_TP_P2P + B70_DSV41_EP_P2P), so a typo fails before any rank buffer,
+        // weight or cache exists.
+        ep_p2p_mode_ = dsv41_ep::resolve_dsv41_ep_p2p_mode(false, env_flag("B70_TP_P2P", true),
+                                                           std::getenv("B70_DSV41_EP_P2P"));
+        // Wave-22W: B70_DSV41_VRAM_CAP_MIB is validated against the card count before anything is allocated too.
+        vram_cap_mib_ = dsv41_ep::parse_dsv41_vram_cap_mib(std::getenv("B70_DSV41_VRAM_CAP_MIB"), int(cards.size()));
         if (balanced_mla_dpas_) {
             (void)dsv41_attn::dpas_detail::resolve_variant(
                 static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_), 1);
@@ -4183,7 +4378,17 @@ private:
                                    std::to_string(b.il));
         if (!out && !out_hf)
             throw std::logic_error("DeepSeek41: null routed expert output");
-        const bool independent = independent_hits(M);
+        // Wave-22W Stage 3: an MXFP4 down (grouped xe2_dsv41_mxfp4_moe kernels) scales each hit itself; MXFP4 gate/up
+        // implies MXFP4 down (scan_mxfp4_experts). Balanced (XMX layout) runs its DPAS kernels, Lossless the scalar
+        // GGML order. Both are row-invariant, so such a bank always takes the independent-hit route (never the
+        // grouped launch_gemm batches below, which have no MXFP4 kernel).
+        const bool mxfp4_down = e.down.type == GGML_MXFP4;
+        const bool mxfp4_gate_up = e.gate.type == GGML_MXFP4;
+        if ((mxfp4_gate_up || e.up.type == GGML_MXFP4) && !(mxfp4_gate_up && e.up.type == GGML_MXFP4 && mxfp4_down))
+            throw std::logic_error("DeepSeek41: block " + std::to_string(b.il) +
+                                   " routed bank mixes MXFP4 gate/up with another format");
+        if (mxfp4_down && out_hf) throw std::logic_error("DeepSeek41: FP16 routed MoE output on an MXFP4 down");
+        const bool independent = independent_hits(M) || mxfp4_down;
         auto can_fuse_type = [&](uint32_t t) {
             return dsv41_hits_iquant_supported(t) && (fuse_k23_hits || !dsv41_hits_k23_type(t));
         };
@@ -4204,9 +4409,9 @@ private:
         const bool dpas_down = dpas_bank && dsv41_moe_dpas::is_dsv41_dpas_type(e.down.type);
         if (out_hf && !dpas_down)
             throw std::logic_error("DeepSeek41: FP16 routed MoE output requires DPAS gate/up/down");
-        const bool dpas_fused_fallback = dpas_bank && !dpas_down && independent && fused_routed_hits &&
+        const bool dpas_fused_fallback = dpas_bank && !dpas_down && !mxfp4_down && independent && fused_routed_hits &&
                                          can_fuse_type(e.down.type);
-        const bool needs_scale = dpas_bank ? (!dpas_down && !dpas_fused_fallback) : !fuse_down;
+        const bool needs_scale = !mxfp4_down && (dpas_bank ? (!dpas_down && !dpas_fused_fallback) : !fuse_down);
         ScaleWeights32 small{};
         std::array<float, kMaxChunk * kTopK> host_weights;
         float* weights = n_hits <= 32 ? small.w : host_weights.data();
@@ -4255,6 +4460,19 @@ private:
                 ++hist_for(M).active_rank_calls;
             }
         };
+        if (mxfp4_gate_up) {
+            if (hits_hist) {
+                HitsPhaseHist& hp = hist_for(M);
+                ++hp.slices;
+                ++hp.launches_gate_up;
+                ++hp.launches_down_fused;
+                hp.total_hits += uint64_t(n_hits);
+                cur_rank_hits_[size_t(rank)] += uint64_t(n_hits);
+            }
+            run_mxfp4_experts(b, M, rank, e, hits, n_hits, x, out, true, bank_xmx_packed);
+            record_rank_time();
+            return;
+        }
         if (dpas_bank) {
             if (hits_hist) {
                 HitsPhaseHist& hp = hist_for(M);
@@ -4288,7 +4506,11 @@ private:
             if (down_done != dpas_down)
                 throw std::logic_error("DeepSeek41: XMX routed MoE down contract mismatch at block " +
                                        std::to_string(b.il));
-            if (!down_done) {
+            if (!down_done && mxfp4_down) {
+                // ex_a_batch holds all n_hits clamped SwiGLU rows in hit order: one grouped XMX MXFP4 down.
+                if (hits_hist) ++hist_for(M).launches_down_fused;
+                run_mxfp4_experts(b, M, rank, e, hits, n_hits, x, out, false, true);
+            } else if (!down_done) {
                 // ex_a_batch holds all n_hits clamped SwiGLU rows ([M * 6, 2304] when the lever is on).
                 for (int base = 0; base < n_hits; base += kDsv41HitPackMax) {
                     const int slice = std::min(n_hits - base, kDsv41HitPackMax);
@@ -4360,18 +4582,20 @@ private:
                 };
                 const bool mr_gate_up = use_mr(e.gate.type, mr::Pass::gate_up);
                 const bool mr_down = fuse_down && use_mr(e.down.type, mr::Pass::down);
-                const auto launch_gate_up = [&](const Dsv41HitPack36& pack, int slice) {
+                // act: slice-relative rows (default), or rows at the original hit index for an MXFP4 down.
+                const auto launch_gate_up = [&](const Dsv41HitPack36& pack, int slice, float* act = nullptr) {
+                    if (!act) act = rk.ex_a_batch;
                     record_slice_hist(pack, slice);
                     if (lossless_hits_dec_opt_ && dsv41_lossless_hits_dec::try_launch_gate_up_clamp(
                             q, e.gate.type, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
-                            x, rk.ex_a_batch, pack, slice, M, n_local, kFf, kEmbd, b.clamp_exp,
+                            x, act, pack, slice, M, n_local, kFf, kEmbd, b.clamp_exp,
                             group_routed_hits, uniform_cnt_hits)) return;
                     if (mr_gate_up && mr::try_launch_dsv41_routed_hits_gate_up_clamp(
                             q, e.gate.type, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
-                            x, rk.ex_a_batch, pack, slice, M, n_local, kFf, kEmbd, b.clamp_exp,
+                            x, act, pack, slice, M, n_local, kFf, kEmbd, b.clamp_exp,
                             group_routed_hits, uniform_cnt_hits)) return;
                     launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
-                        e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, slice, M, n_local, kFf, kEmbd,
+                        e.up.ptr, e.up.expert_bytes, x, act, pack, slice, M, n_local, kFf, kEmbd,
                         b.clamp_exp, group_routed_hits, uniform_cnt_hits);
                 };
                 const auto launch_down = [&](const Dsv41HitPack36& pack, int slice, float* dst,
@@ -4437,6 +4661,10 @@ private:
                         pack.local_expert[j] = uint16_t(h.local_expert);
                         pack.weight[j] = h.weight;
                     }
+                    if (mxfp4_down) {   // Wave-22W: keep every hit's row; one grouped MXFP4 down below
+                        launch_gate_up(pack, slice, rk.ex_a_batch + size_t(base) * kFf);
+                        continue;
+                    }
                     launch_gate_up(pack, slice);
                     if (fuse_down) {
                         launch_down(pack, slice, out + size_t(base) * kEmbd);
@@ -4450,10 +4678,32 @@ private:
                         }
                     }
                 }
+                if (mxfp4_down) {
+                    if (hits_hist) ++hist_for(M).launches_down_fused;
+                    run_mxfp4_experts(b, M, rank, e, hits, n_hits, x, out, false, false);
+                    record_rank_time();
+                    return;
+                }
                 if (fuse_down) {
                     record_rank_time();
                     return;
                 }
+            } else if (mxfp4_down) {
+                // Wave-22W: per-hit M = 1 gate / up (an I-quant pair the fused kernels do not take) into ex_a_batch
+                // rows at the hit index, then one grouped MXFP4 down that scales each hit.
+                for (int j = 0; j < n_hits; ++j) {
+                    const size_t le = size_t(hits[j].local_expert);
+                    const float* xt = x + size_t(hits[j].token_idx) * kEmbd;
+                    launch_gemm(q, e.gate.type, e.gate.ptr + le * e.gate.expert_bytes, xt, rk.ex_g, kFf, kEmbd, 1,
+                                nullptr, false, false, false, false);
+                    launch_gemm(q, e.up.type, e.up.ptr + le * e.up.expert_bytes, xt, rk.ex_u, kFf, kEmbd, 1,
+                                nullptr, false, false, false, false);
+                    dsv41::launch_dsv41_swiglu_clamp(q, rk.ex_g, rk.ex_u, rk.ex_a_batch + size_t(j) * kFf, kFf,
+                                                     b.clamp_exp);
+                }
+                run_mxfp4_experts(b, M, rank, e, hits, n_hits, x, out, false, false);
+                record_rank_time();
+                return;
             } else {
                 for (int j = 0; j < n_hits; ++j) direct(j);
             }
@@ -4500,6 +4750,33 @@ private:
         singles.finish(n_hits, flush_singles,
                        [&] { launch_dsv41_scale_rows_f32(q, out, n_hits, small, weights_dev); });
         record_rank_time();
+    }
+
+    // Wave-22W Stage 3: grouped MXFP4 routed experts for one bank and unsorted hits (resident, Tier-0 or a staged
+    // offload batch; out row j belongs to hits[j]). gate_up_mxfp4: MXFP4 gate / up / down. Otherwise ex_a_batch
+    // already holds hit j's clamped SwiGLU row at j * kFf (I-quant gate / up) and only the MXFP4 down runs. The host
+    // sorts the hits by (local expert, hit index) into the rank's reusable plan; one waited pageable copy uploads it.
+    void run_mxfp4_experts(const Block& b, int M, int rank, const ExpertBank& e, const dsv41_ep::EpRankHit* hits,
+                           int n_hits, const float* x, float* out, bool gate_up_mxfp4, bool dpas) {
+        using namespace dsv41_graph_detail;
+        namespace mxm = dsv41_mxfp4_moe;
+        auto& q = devs[size_t(rank)].q;
+        Rank& rk = ranks[size_t(rank)];
+        const size_t cap = size_t(max_chunk) * kTopK;
+        const int n_local = e.down.n_experts;
+        if (e.down.type != GGML_MXFP4 || (gate_up_mxfp4 && (e.gate.type != GGML_MXFP4 || e.up.type != GGML_MXFP4)) ||
+            !rk.mxfp4_meta || size_t(n_hits) > cap || !rk.ex_a_batch || rk.ex_a_batch_floats < size_t(n_hits) * kFf ||
+            !out)
+            throw std::logic_error("DeepSeek41: MXFP4 routed experts at block " + std::to_string(b.il) +
+                                   " without their buffers or formats");
+        mxm::build_mxfp4_moe_sorted_plan_by(
+            n_hits, n_local, M, rk.mxfp4_plan, [&](int j) { return hits[j].token_idx; },
+            [&](int j) { return hits[j].local_expert; }, [&](int j) { return hits[j].weight; });
+        const auto d = mxm::upload_mxfp4_moe_plan(q, rk.mxfp4_plan, cap, rk.mxfp4_meta, rk.mxfp4_meta_bytes,
+                                                  rk.mxfp4_stage.data(), rk.mxfp4_stage.count);
+        mxm::run_mxfp4_moe_bank(q, dpas, gate_up_mxfp4, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
+                                e.down.ptr, e.down.expert_bytes, x, rk.ex_a_batch, out, d, n_local, kFf, kEmbd, M,
+                                b.clamp_exp);
     }
 
     // Wave-22U offload: Tier-0 hits run on the resident compact bank; misses are fetched (Tier 1 host RAM, Tier 2

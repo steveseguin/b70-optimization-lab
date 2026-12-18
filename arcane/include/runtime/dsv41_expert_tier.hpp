@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -221,7 +222,19 @@ struct Shard {
         if (aligned) {
             do { direct = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT); }
             while (direct < 0 && errno == EINTR);
-            use_direct = direct >= 0;
+            if (direct >= 0) {
+                struct stat st_b{}, st_d{};
+                if (::fstat(buffered, &st_b) != 0 || ::fstat(direct, &st_d) != 0 ||
+                    st_b.st_dev != st_d.st_dev || st_b.st_ino != st_d.st_ino) {
+                    ::close(direct);
+                    direct = -1;
+                    ::close(buffered);
+                    buffered = -1;
+                    use_direct = false;
+                    throw std::runtime_error("expert shard changed during open: " + path);
+                }
+                use_direct = true;
+            }
         }
 #else
         (void)aligned;

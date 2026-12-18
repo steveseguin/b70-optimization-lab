@@ -3256,7 +3256,9 @@ def _moe_host_gb(value: str) -> str:
 def _xeh_path(value: str) -> str:
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise argparse.ArgumentTypeError("expected a non-empty value ('auto', 'off', or file path)")
-    return value
+    if value in ("auto", "off"):
+        return value
+    return os.path.abspath(os.path.expanduser(value))
 
 
 def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mtp: int, lookup: int | None,

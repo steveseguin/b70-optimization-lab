@@ -15,6 +15,7 @@
 #include "../src/engine.hpp"
 #undef B70_GGUF_METADATA_ONLY
 #include "../include/runtime/deepseek41_speed_cone.hpp"
+#include "../include/runtime/dsv41_ep_p2p_policy.hpp"   // SYCL-free (Issue #505)
 #include "../src/models/model_factories.hpp"
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "tp_p2p_ink_host.hpp"
@@ -2279,10 +2280,18 @@ int main(int argc, char** argv) {
         gemma_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 4);
     }
 
-    if (detected_arch == "deepseek41" && !p2p_explicit) {
-        if (const char* ep = std::getenv("B70_DSV41_EP_P2P"); ep && std::strcmp(ep, "0") == 0) {
-            p2p_enabled = false;
+    // Issue #505: the DeepSeek EP transport uses the graph's resolver (explicit --p2p / --no-p2p, then B70_TP_P2P=0,
+    // then B70_DSV41_EP_P2P), so p2p= / ep_p2p= report what the graph will run. A bad value exits 2 before loading.
+    b70::dsv41_ep::EpP2pMode dsv41_ep_mode = b70::dsv41_ep::EpP2pMode::Auto;
+    if (detected_arch == "deepseek41") {
+        try {
+            dsv41_ep_mode = b70::dsv41_ep::resolve_dsv41_ep_p2p_mode(p2p_explicit, p2p_enabled,
+                                                                     std::getenv("B70_DSV41_EP_P2P"));
+        } catch (const std::invalid_argument& e) {
+            std::fprintf(stderr, "ERROR: %s\n", e.what());
+            return 2;
         }
+        p2p_enabled = dsv41_ep_mode != b70::dsv41_ep::EpP2pMode::Off;
     }
     const char* p2p_str = p2p_enabled ? "auto" : "off";
     if (print_dispatch) {
@@ -2307,6 +2316,8 @@ int main(int argc, char** argv) {
             if (moe_host_gb_explicit) std::printf(" moe_host_gb=%s", moe_host_gb_cli.c_str());
             if (xeh_explicit) std::printf(" xeh=%s", xeh_cli.c_str());
             if (prefill_borrow_explicit) std::printf(" prefill_borrow=%d", int(prefill_borrow_cli));
+            // auto | 1 | 0 | require: the mode DeepSeek41Graph resolves (p2p= stays auto|off for callers).
+            std::printf(" ep_p2p=%s", b70::dsv41_ep::ep_p2p_mode_name(dsv41_ep_mode));
         }
         if (detected_arch == "deepseek41" && quality == b70::QualityMode::Speed) {
             std::printf(" topk=%d delta=%g", speed_topk_cfg, double(speed_delta_cfg));
@@ -2317,10 +2328,6 @@ int main(int argc, char** argv) {
         return 0;
     }
 #if defined(__linux__)
-    if (p2p_explicit) {
-        setenv("B70_TP_P2P", p2p_enabled ? "1" : "0", 1);
-        if (detected_arch == "deepseek41") setenv("B70_DSV41_EP_P2P", p2p_enabled ? "auto" : "0", 1);
-    }
     if (mtp_min_nd_cli > 0) {
         setenv("B70_MTP_MIN_ND", std::to_string(mtp_min_nd_cli).c_str(), 1);
     }
@@ -2336,7 +2343,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[b70_engine] %s P2P disabled (%s); using %s\n",
                      tag.c_str(),
                      p2p_explicit ? "--p2p off / --no-p2p"
-                                  : (detected_arch == "deepseek41" ? "B70_TP_P2P=0 / B70_DSV41_EP_P2P=0" : "B70_TP_P2P=0"),
+                                  : (detected_arch == "deepseek41" ? "B70_TP_P2P=0 / B70_DSV41_EP_P2P=0|off" : "B70_TP_P2P=0"),
                      detected_arch == "deepseek41" ? "host-staged EP transport" : "host-staging AllReduce");
     }
     // TP-aware lossless adaptive MTP defaults (overridden by any explicit CLI/env setting).
@@ -2372,6 +2379,11 @@ int main(int argc, char** argv) {
         if (!set_handoff_env("B70_DSV41_PREFILL_BORROW", prefill_borrow_cli ? "1" : "0")) return 2;
     }
     unset_env_var("B70_QWEN35_MTP_DRAFT");
+    if (p2p_explicit) {
+        if (!set_handoff_env("B70_TP_P2P", p2p_enabled ? "1" : "0")) return 2;
+        if (detected_arch == "deepseek41" && !set_handoff_env("B70_DSV41_EP_P2P", p2p_enabled ? "auto" : "0"))
+            return 2;
+    }
     unset_env_var("B70_QWEN35_MTP_K");
     unset_env_var("B70_DSV41_DSPARK_DRAFT");
     unset_env_var("B70_DSV41_DSPARK_K");

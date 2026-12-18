@@ -31,8 +31,10 @@ namespace b70::dsv41_engram {
 
 inline constexpr size_t kModules = 2, kCols = 24, kWidth = 256, kRowBytes = 176;
 // Embedded tables and --ple sidecars use the GGUF type. Q4_K and IQ4_NL both occupy 144 bytes.
+inline constexpr uint32_t kTypeQ8_0 = 8;
 inline constexpr uint32_t kTypeQ2K = 10, kTypeQ3K = 11, kTypeQ4K = 12, kTypeQ5K = 13;
 inline constexpr uint32_t kTypeIq4Nl = 20, kTypeBf16 = 30, kTypeMxfp8 = 43;
+inline constexpr size_t kRowBytesQ8_0 = 272;
 inline constexpr size_t kRowBytesQ2K = 84, kRowBytesQ3K = 110, kRowBytesQ4K = 144, kRowBytesQ5K = kRowBytes;
 inline constexpr size_t kRowBytesIq4Nl = 144, kRowBytesBf16 = 512, kRowBytesMxfp8 = 264;
 inline constexpr uint64_t kMaxSplits = 64, kSplitTensors = 1043;
@@ -41,6 +43,7 @@ inline constexpr unsigned kAnySplit = ~0u;
 // Bytes of one 256-element row, or 0 for an unsupported Engram tensor type.
 constexpr size_t engram_row_bytes(uint32_t type) noexcept {
     switch (type) {
+        case kTypeQ8_0:  return kRowBytesQ8_0;
         case kTypeQ2K:   return kRowBytesQ2K;
         case kTypeQ3K:   return kRowBytesQ3K;
         case kTypeQ4K:   return kRowBytesQ4K;
@@ -317,7 +320,7 @@ public:
             }
             if (found) throw std::runtime_error("duplicate Engram tensor");
             if (n_dims != 2 || ne[0] != kWidth || ne[1] != kRows || !engram_row_bytes(type))
-                throw std::runtime_error("wrong Engram tensor descriptor");
+                throw std::runtime_error("wrong Engram tensor descriptor (expected [256,768022850] Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/IQ4_NL/BF16/MXFP8)");
             found = true;
             rel = offset;
             out.tensor_type = type;
@@ -675,6 +678,16 @@ inline float half_value(const uint8_t* p) {
     return std::bit_cast<float>(sign | ((exp == 31 ? 255 : exp + 112) << 23) | (frac << 13));
 }
 
+// GGML ggml-quants.c::dequantize_row_q8_0. Eight independent F16-scale/int8 blocks per 256-element row.
+inline void q8_0_dequant_row(const uint8_t* blk_272, float* dst_256) {
+    for (size_t b = 0; b < kWidth / 32; ++b) {
+        const uint8_t* blk = blk_272 + 34 * b;
+        const float d = half_value(blk);
+        for (size_t j = 0; j < 32; ++j)
+            dst_256[b * 32 + j] = d * float(int8_t(blk[2 + j]));
+    }
+}
+
 // GGML ggml-quants.c (7d7f0287530b), dequantize_row_q2_K through q5_K and get_scale_min_k4.
 // Each row is one 256-element block laid out in little-endian bytes.
 inline void q2_k_dequant_row(const uint8_t* row, float* dst) {
@@ -802,6 +815,9 @@ inline void mxfp8_dequant_row(const uint8_t* blk_264, float* dst_256) {
 }
 
 // Distinct decoder types, so each expansion instantiation inlines its own row decoder.
+struct Q8_0Row {
+    void operator()(const uint8_t* row, float* dst) const { q8_0_dequant_row(row, dst); }
+};
 struct Q2KRow {
     void operator()(const uint8_t* row, float* dst) const { q2_k_dequant_row(row, dst); }
 };
@@ -826,14 +842,15 @@ struct Mxfp8Row {
 };
 
 inline void engram_dequant_row(uint32_t tensor_type, const uint8_t* row, float* dst_256) {
-    if (tensor_type == kTypeQ2K) q2_k_dequant_row(row, dst_256);
+    if (tensor_type == kTypeQ8_0) q8_0_dequant_row(row, dst_256);
+    else if (tensor_type == kTypeQ2K) q2_k_dequant_row(row, dst_256);
     else if (tensor_type == kTypeQ3K) q3_k_dequant_row(row, dst_256);
     else if (tensor_type == kTypeQ4K) q4_k_dequant_row(row, dst_256);
     else if (tensor_type == kTypeQ5K) q5_k_dequant_row(row, dst_256);
     else if (tensor_type == kTypeIq4Nl) iq4_nl_dequant_row(row, dst_256);
     else if (tensor_type == kTypeBf16) bf16_dequant_row(row, dst_256);
     else if (tensor_type == kTypeMxfp8) mxfp8_dequant_row(row, dst_256);
-    else throw std::invalid_argument("unsupported Engram tensor type");
+    else throw std::invalid_argument("unsupported Engram tensor type (expected Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/IQ4_NL/BF16/MXFP8)");
 }
 
 namespace detail {
@@ -888,9 +905,9 @@ public:
     static constexpr size_t kMaxPositions = 4096;
     static constexpr size_t kWorkers = 4;  // legacy readers per module
     static constexpr size_t kDefaultFastWorkers = 32, kMaxWorkers = 32, kMaxRowBytes = 512;
-    static_assert(kRowBytesBf16 == kMaxRowBytes && kRowBytesMxfp8 <= kMaxRowBytes && kRowBytesQ5K <= kMaxRowBytes &&
-                  kRowBytesQ4K <= kMaxRowBytes && kRowBytesIq4Nl <= kMaxRowBytes && kRowBytesQ3K <= kMaxRowBytes &&
-                  kRowBytesQ2K <= kMaxRowBytes);
+    static_assert(kRowBytesBf16 == kMaxRowBytes && kRowBytesMxfp8 <= kMaxRowBytes && kRowBytesQ8_0 <= kMaxRowBytes &&
+                  kRowBytesQ5K <= kMaxRowBytes && kRowBytesQ4K <= kMaxRowBytes && kRowBytesIq4Nl <= kMaxRowBytes &&
+                  kRowBytesQ3K <= kMaxRowBytes && kRowBytesQ2K <= kMaxRowBytes);
     static_assert(kMaxPositions * kCols <= UINT32_MAX);
 
     struct CacheStats {
@@ -1055,6 +1072,7 @@ private:
     template<class F>
     void with_decoder(F&& f) const {
         switch (table_.tensor_type) {
+            case kTypeQ8_0:  f(Q8_0Row{}); break;
             case kTypeIq4Nl: f(Iq4NlRow{}); break;
             case kTypeBf16:  f(Bf16Row{}); break;
             case kTypeMxfp8: f(Mxfp8Row{}); break;

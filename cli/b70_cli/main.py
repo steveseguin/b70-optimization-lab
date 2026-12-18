@@ -377,15 +377,16 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
             if embedded_mtp:
                 # pull has no flag for the embedded MTP runtime check.
                 raise FileNotFoundError(message + "Rerun the original command with --yes to download automatically.")
-            command = f"b70 pull {entry.id}"
+            cmd_parts = ["b70", "pull", entry.id]
             if not include_drafter:
-                command += " --no-drafter"
+                cmd_parts.append("--no-drafter")
             if include_vision:
-                command += " --vision"
+                cmd_parts.append("--vision")
             if ple is not None:
-                command += f" --ple {shlex.quote(ple)}"
+                cmd_parts.extend(["--ple", ple])
+                command = subprocess.list2cmdline(cmd_parts) if WINDOWS else shlex.join(cmd_parts)
             else:
-                command = f"'{command}'"
+                command = f"'{shlex.join(cmd_parts)}'"
             raise FileNotFoundError(message + f"Run {command} or pass --yes to download automatically.")
         ans = input(f"Model '{entry.id}' not found locally ({size_str}). Download now? [Y/n] ").strip().lower()
         if ans and ans not in ("y", "yes"):
