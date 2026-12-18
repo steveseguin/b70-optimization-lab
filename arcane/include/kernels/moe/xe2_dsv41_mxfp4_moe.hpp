@@ -253,10 +253,28 @@ ESIMD_INLINE void load_a(const float* x, const int32_t* tok, const int32_t* act_
         a1.template select<16, 1>(r * 16) = h.template select<16, 1>(16);
     }
 }
-// One 16-column VNNI B tile. q low supplies K 0..15, q high K 16..31.
-ESIMD_INLINE void dequant_b(const uint8_t* rows, size_t rb, int b,
-                            es::simd<hf, 256>& b0, es::simd<hf, 256>& b1) SYCL_ESIMD_FUNCTION {
-    b0 = hf(0); b1 = hf(0);
+
+// One producer per row publishes a 512-byte, two-half A tile. Padding rows are
+// zeroed so every work-item follows the same barrier schedule, including N tails.
+template<int RC, bool Down>
+ESIMD_INLINE void stage_a_slm(const float* x, const int32_t* tok, const int32_t* act_map, int hit0, int valid,
+                              int K, int k0, int tid) SYCL_ESIMD_FUNCTION {
+    es::simd<hf, 16> r0 = hf(0), r1 = hf(0);
+    if (tid < valid) {
+        const size_t in_row = Down ? size_t(act_map ? act_map[hit0 + tid] : hit0 + tid) : size_t(tok[hit0 + tid]);
+        const es::simd<float, 32> f = es::block_load<float, 32>(x + in_row * K + k0);
+        es::simd<hf, 32> h = es::simd<hf, 32>(es::min(es::max(f, -65504.0f), 65504.0f));
+        r0 = h.template select<16, 1>(0);
+        r1 = h.template select<16, 1>(16);
+    }
+    es::slm_block_store<hf, 16>(uint32_t(tid * 32), r0);
+    es::slm_block_store<hf, 16>(uint32_t(RC * 32 + tid * 32), r1);
+}
+
+// Scalar fallback for the final block and strides that do not preserve a
+// uniform dword alignment across rows. q low supplies K 0..15, q high K 16..31.
+ESIMD_INLINE void dequant_b_scalar(const uint8_t* rows, size_t rb, int b,
+                                   es::simd<hf, 256>& b0, es::simd<hf, 256>& b1) SYCL_ESIMD_FUNCTION {
 #pragma unroll
     for (int n = 0; n < 16; ++n) {
         const uint8_t* p = rows + size_t(n) * rb + size_t(b) * 17;
@@ -272,6 +290,70 @@ ESIMD_INLINE void dequant_b(const uint8_t* rows, size_t rb, int b,
         }
     }
 }
+
+// SH is the byte shift from the aligned dword containing p[0] to p itself.
+// Five aligned gathers cover 17 bytes. The caller excludes the final block, so
+// even the fifth dword stays inside the following block of the same row.
+ESIMD_INLINE es::simd<float, 16> e8m0_to_float(es::simd<uint32_t, 16> scale) SYCL_ESIMD_FUNCTION {
+    es::simd<uint32_t, 16> bits = (scale - 1u) << 23;
+    bits.merge(0x00200000u << scale, scale < 2u);
+    return bits.template bit_cast_view<float>();
+}
+
+template<int SH>
+ESIMD_INLINE void dequant_b_fast(const uint32_t* aligned, size_t rb,
+                                 es::simd<hf, 256>& b0, es::simd<hf, 256>& b1) SYCL_ESIMD_FUNCTION {
+    static_assert(SH >= 0 && SH < 4);
+    const es::simd<size_t, 16> offsets(size_t(0), rb);
+    const es::simd<uint32_t, 16> w[5] = {
+        es::gather<uint32_t, 16>(aligned + 0, offsets),
+        es::gather<uint32_t, 16>(aligned + 1, offsets),
+        es::gather<uint32_t, 16>(aligned + 2, offsets),
+        es::gather<uint32_t, 16>(aligned + 3, offsets),
+        es::gather<uint32_t, 16>(aligned + 4, offsets)
+    };
+    const es::simd<uint32_t, 16> scale = (w[0] >> (8 * SH)) & 255u;
+    const es::simd<float, 16> d = e8m0_to_float(scale);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+        for (int v = 0; v < 2; ++v) {
+            const int pos = 1 + 2 * k + v + SH;
+            const es::simd<uint32_t, 16> q = (w[pos / 4] >> (8 * (pos & 3))) & 255u;
+            const es::simd<uint32_t, 16> mag0 = (0xC8643210u >> (4u * (q & 7u))) & 15u;
+            const es::simd<uint32_t, 16> mag1 = (0xC8643210u >> (4u * ((q >> 4) & 7u))) & 15u;
+            es::simd<int32_t, 16> lo = es::simd<int32_t, 16>(mag0);
+            es::simd<int32_t, 16> hi = es::simd<int32_t, 16>(mag1);
+            lo.merge(-lo, (q & 8u) != 0u);
+            hi.merge(-hi, (q & 128u) != 0u);
+            b0.template select<16, 2>(k * 32 + v) =
+                es::simd<hf, 16>(es::simd<float, 16>(lo) * d);
+            b1.template select<16, 2>(k * 32 + v) =
+                es::simd<hf, 16>(es::simd<float, 16>(hi) * d);
+        }
+    }
+}
+
+// One 16-column VNNI B tile. Production row strides are dword multiples, so
+// all rows share SH. Other strides and every final block take the bounded
+// scalar path: no wide access can cross either a row's last byte or the USM end.
+ESIMD_INLINE void dequant_b(const uint8_t* rows, size_t rb, int b, int nb,
+                            es::simd<hf, 256>& b0, es::simd<hf, 256>& b1) SYCL_ESIMD_FUNCTION {
+    if ((rb & 3u) != 0 || b + 1 >= nb) {
+        dequant_b_scalar(rows, rb, b, b0, b1);
+        return;
+    }
+    const uint8_t* p = rows + size_t(b) * 17;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    const auto* aligned = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
+    switch (unsigned(addr & 3u)) {
+    case 0: dequant_b_fast<0>(aligned, rb, b0, b1); break;
+    case 1: dequant_b_fast<1>(aligned, rb, b0, b1); break;
+    case 2: dequant_b_fast<2>(aligned, rb, b0, b1); break;
+    default: dequant_b_fast<3>(aligned, rb, b0, b1); break;
+    }
+}
+
 template<bool Down>
 struct DpasKernel {
     const uint8_t *w0, *w1;
@@ -289,48 +371,70 @@ struct DpasKernel {
     }
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         constexpr int RC = 8;
+        if constexpr (Down) es::slm_init<RC * 32 * sizeof(hf)>();
         const int mt = int(it.get_group(0));
         if (mt >= total_tiles) return;
         const auto gr = find_group(groups, n_groups, mt);
         const int hit0 = gr.start + (mt - gr.tile0) * RC;
         const int valid = (RC < gr.count - (mt - gr.tile0) * RC) ? RC : gr.count - (mt - gr.tile0) * RC;
         const int N = Down ? K : FF, NK = Down ? FF : K;
-        const int n0 = (int(it.get_group(1)) * 8 + int(it.get_local_id(1))) * 16;
-        if (n0 >= N) return;
+        const int tid = int(it.get_local_id(1));
+        const int n0 = (int(it.get_group(1)) * 8 + tid) * 16;
+        const bool active = n0 < N;
+        if constexpr (!Down) if (!active) return;
+        const int nb = NK / 32;
         const size_t rb = mx::row_bytes(NK);
-        const uint8_t* p0 = w0 + size_t(gr.expert) * stride0 + size_t(n0) * rb;
+        const uint8_t* p0 = active ? w0 + size_t(gr.expert) * stride0 + size_t(n0) * rb : w0;
         const uint8_t* p1 = Down ? nullptr : w1 + size_t(gr.expert) * stride1 + size_t(n0) * rb;
         es::simd<float, RC * 16> acc0 = 0.0f, acc1 = 0.0f;
-        for (int b = 0; b < NK / 32; ++b) {
+        for (int b = 0; b < nb; ++b) {
             es::simd<hf, RC * 16> a0, a1;
-            load_a<RC, Down>(x, tok, act_map, hit0, valid, NK, b * 32, a0, a1);
-            es::simd<hf, 256> b00, b01;
-            dequant_b(p0, rb, b, b00, b01);
-            acc0 = xmx::dpas<8, RC, float>(acc0, b00, a0);
-            acc0 = xmx::dpas<8, RC, float>(acc0, b01, a1);
-            if constexpr (!Down) {
-                es::simd<hf, 256> b10, b11;
-                dequant_b(p1, rb, b, b10, b11);
-                acc1 = xmx::dpas<8, RC, float>(acc1, b10, a0);
-                acc1 = xmx::dpas<8, RC, float>(acc1, b11, a1);
+            if constexpr (Down) {
+                if (b > 0) es::barrier();  // all consumers finished the previous tile
+                stage_a_slm<RC, Down>(x, tok, act_map, hit0, valid, NK, b * 32, tid);
+                es::barrier();
+            }
+            if (active) {
+                if constexpr (Down) {
+                    a0 = es::slm_block_load<hf, RC * 16>(0);
+                    a1 = es::slm_block_load<hf, RC * 16>(RC * 32);
+                } else {
+                    load_a<RC, Down>(x, tok, act_map, hit0, valid, NK, b * 32, a0, a1);
+                }
+                es::simd<hf, 256> b00, b01;
+                dequant_b(p0, rb, b, nb, b00, b01);
+                acc0 = xmx::dpas<8, RC, float>(acc0, b00, a0);
+                acc0 = xmx::dpas<8, RC, float>(acc0, b01, a1);
+                if constexpr (!Down) {
+                    es::simd<hf, 256> b10, b11;
+                    dequant_b(p1, rb, b, nb, b10, b11);
+                    acc1 = xmx::dpas<8, RC, float>(acc1, b10, a0);
+                    acc1 = xmx::dpas<8, RC, float>(acc1, b11, a1);
+                }
             }
         }
+        if (!active) return;
         for (int r = 0; r < RC; ++r) if (r < valid) {
             const int h = hit0 + r;
             const size_t orow = out_map ? size_t(out_map[h]) : size_t(h);
-#pragma unroll
-            for (int n = 0; n < 16; ++n) {
-                const float v0 = acc0[r * 16 + n];
-                if constexpr (Down) out[orow * K + n0 + n] = v0 * wt[h];
-                else {
-                    float gg = v0, uu = acc1[r * 16 + n];
-                    if (clamp_limit > 0.0f) {
-                        gg = (gg < clamp_limit) ? gg : clamp_limit;
-                        uu = (uu < clamp_limit) ? uu : clamp_limit;
-                        uu = (uu > -clamp_limit) ? uu : -clamp_limit;
-                    }
-                    out[orow * FF + n0 + n] = (gg / (1.0f + es::exp(-gg))) * uu;
+            es::simd<float, 16> values = acc0.template select<16, 1>(r * 16);
+            if constexpr (Down) {
+                values = values * wt[h];
+            } else {
+                es::simd<float, 16> gg = values;
+                es::simd<float, 16> uu = acc1.template select<16, 1>(r * 16);
+                if (clamp_limit > 0.0f) {
+                    gg = es::min(gg, clamp_limit);
+                    uu = es::max(-clamp_limit, es::min(uu, clamp_limit));
                 }
+                values = (gg / (1.0f + es::exp(-gg))) * uu;
+            }
+            float* dst = out + orow * (Down ? K : FF) + n0;
+            if (n0 + 16 <= N && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
+                es::block_store<float, 16>(dst, values, es::properties{es::alignment<16>});
+            } else {
+#pragma unroll
+                for (int n = 0; n < 16; ++n) if (n0 + n < N) dst[n] = values[n];
             }
         }
     }
