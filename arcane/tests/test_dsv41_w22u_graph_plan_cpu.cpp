@@ -216,6 +216,18 @@ int test_tier_budget() {
             check_budget(m, b, 3 * kGiB);
         }
         {
+            const auto b = plan(m, small, "0.5");  // fractional GiB accepted identically to CLI/server
+            ++cases;
+            CHECK(b.bounce_reserve == 0);
+            check_budget(m, b, kGiB / 2);
+        }
+        {
+            const auto b = plan(m, big, "1.25");
+            ++cases;
+            CHECK(b.bounce_reserve == 0);
+            check_budget(m, b, kGiB + kGiB / 4);
+        }
+        {
             const auto b = plan(m, small, "0");
             ++cases;
             check_budget(m, b, 0);

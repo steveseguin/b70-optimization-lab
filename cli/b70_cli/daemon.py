@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .catalog import discover_models, entry_to_dict, resolve_model
+from .cli import validate_moe_host_gb
 from .dashboard import DASHBOARD_HTML
 from .downloader import pull_model
 from .hardware import WINDOWS, get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
@@ -556,6 +557,13 @@ class DaemonController:
         p2p_val = str(p2p_raw) if p2p_raw is not None else None
         if p2p_val is not None and p2p_val not in ("auto", "off"):
             raise ValueError(f"Invalid --p2p {p2p_val!r}; expected auto or off")
+        embed_host_val = _payload_bool(payload.get("embed_host", False), "embed_host")
+        moe_host_gb_raw = payload.get("moe_host_gb")
+        moe_host_gb_val = None
+        if moe_host_gb_raw is not None:
+            if isinstance(moe_host_gb_raw, bool):
+                raise ValueError("--moe-host-gb expects 'auto' or a non-negative number of GiB (0..4096)")
+            moe_host_gb_val = validate_moe_host_gb(str(moe_host_gb_raw))
         kv = payload.get("kv")
         if kv is not None and kv not in ("f16", "q8_0"):
             raise ValueError("kv must be f16 or q8_0")
@@ -617,6 +625,8 @@ class DaemonController:
             replicas=int(replicas_raw) if replicas_raw is not None else 1,
             replica_cards=str(replica_cards_raw) if replica_cards_raw else None,
             p2p=p2p_val,
+            embed_host=embed_host_val,
+            moe_host_gb=moe_host_gb_val,
             vision_helper=payload.get("vision_helper"),
             vision_helper_card=payload.get("vision_helper_card"),
             vision_helper_mode=str(payload.get("vision_helper_mode") or "auto"),

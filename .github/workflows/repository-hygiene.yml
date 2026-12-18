@@ -609,6 +609,12 @@ jobs:
       - name: Test Wave-22T Track C DSV41 grouped MXFP4 routed-MoE kernels on CPU
         timeout-minutes: 10
         run: python3 -B arcane/tests/test_dsv41_w22t_mxfp4_moe_gpu.py --check
+      - name: Test Wave-22U DSV41 unified EP 1..8, 3-tier offload, and host checks on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_w22u_graph_plan_cpu.py
+      - name: Test Wave-22U DSV41 EP 1..8 CLI, server, and planner on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_dsv41_w22u_cli_server.py
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py

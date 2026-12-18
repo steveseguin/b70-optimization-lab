@@ -551,10 +551,22 @@ inline Dsv41OffloadBudget plan_dsv41_offload(int n, const uint64_t* free_vram, c
     if (!total) return p;
     const char* config = host_gb ? host_gb : std::getenv("B70_MOE_HOST_GB");
     const bool auto_mode = !config || std::string_view(config) == "auto";
-    uint64_t host = dsv41_tier::plan_tier1_host_bytes(total, mem, host_gb);
+    uint64_t host = 0;
     if (auto_mode) {
+        host = dsv41_tier::plan_tier1_host_bytes(total, mem, "auto");
         p.bounce_reserve = uint64_t(n) * 4 * max_single_expert;
         host = host > p.bounce_reserve ? host - p.bounce_reserve : 0;
+    } else {
+        const std::string_view sv(config);
+        char* end = nullptr;
+        const double gib = std::strtod(config, &end);
+        const bool ok_chars = !sv.empty() && config[0] != '-' &&
+                              sv.find_first_not_of("0123456789.eE+-") == std::string_view::npos &&
+                              end == config + sv.size();
+        if (!ok_chars || !std::isfinite(gib) || gib < 0.0 || gib > 4096.0)
+            throw std::invalid_argument("DeepSeek41: --moe-host-gb expects 'auto' or 0..4096 GiB");
+        const uint64_t cap = static_cast<uint64_t>(std::floor(gib * double(dsv41_tier::kGiB)));
+        host = std::min(total, cap);
     }
     p.host_total = host;
     // Largest remainder in proportion to each rank's offload; ties go to the lower rank.
@@ -953,7 +965,8 @@ class DeepSeek41Graph final : public ModelGraph {
     std::array<int, dsv41_graph_detail::kMaxRanks> mirror_slot_of_rank_{};
     bool ep6_fast_ = true;
     bool embed_host_ = env_flag("B70_DSV41_EMBED_HOST", false);
-    TensorInfo tok_embd_host_{};                   // --embed-host: the GGUF table (pread, never uploaded)
+    std::unique_ptr<MappedFile> tok_embd_host_file_;   // --embed-host: graph-owned mmap/fd (outlives ~GGUFFile)
+    TensorInfo tok_embd_host_{};                       // --embed-host: points into tok_embd_host_file_
     uint8_t* tok_embd_stage_ = nullptr;            // --embed-host: [max_chunk, row] raw rows on rank 0
     std::vector<uint8_t> tok_embd_host_rows_;      // pageable [max_chunk, row]
     std::vector<int32_t> embd_rows_idx_;           // stage row of each token (-1: negative token)
@@ -1408,12 +1421,28 @@ class DeepSeek41Graph final : public ModelGraph {
             return tensor(g, name, shape);
         };
         if (embed_host_ && r == 0) {
-            // --embed-host: the table stays in the GGUF file; embed() and DSpark read raw rows from it.
+            // --embed-host: the table stays in an owned MappedFile fd (the GGUFFile loader unmaps when construct()
+            // returns); embed() and DSpark read raw rows via pread without keeping mmap pages resident.
             const TensorInfo& emb = io("token_embd.weight", {kEmbd, kVocab});
             require_embed_lookup_supported("token_embd.weight", emb.type);
-            if (ggml_row_bytes(emb.type, kEmbd) * size_t(kVocab) != emb.nbytes || !emb.file_ptr)
+            if (ggml_row_bytes(emb.type, kEmbd) * size_t(kVocab) != emb.nbytes ||
+                !emb.file_ptr || !emb.host_ptr || !emb.file_ptr->data || emb.host_ptr < emb.file_ptr->data)
                 throw std::invalid_argument("DeepSeek41: --embed-host needs a file-backed token_embd.weight");
-            tok_embd_host_ = emb;
+            const uint64_t base = uint64_t(emb.host_ptr - emb.file_ptr->data);
+            if (L.d) {
+                if (!tok_embd_host_file_) {
+                    auto mf = std::make_unique<MappedFile>(emb.file_ptr->path);
+                    if (base > mf->size || emb.nbytes > mf->size - base)
+                        throw std::invalid_argument("DeepSeek41: --embed-host file shrank before table open");
+                    mf->release_pages(mf->data + base, emb.nbytes);
+                    tok_embd_host_file_ = std::move(mf);
+                }
+                tok_embd_host_ = emb;
+                tok_embd_host_.file_ptr = tok_embd_host_file_.get();
+                tok_embd_host_.host_ptr = tok_embd_host_file_->data + base;
+            } else {
+                tok_embd_host_ = emb;
+            }
             tok_embd = DevWeight{};
             tok_embd.type = emb.type;
             tok_embd.K = kEmbd;
@@ -2063,6 +2092,8 @@ class DeepSeek41Graph final : public ModelGraph {
                 }
         }
         try { engram_reader.reset(); } catch (...) {}
+        tok_embd_host_ = {};
+        tok_embd_host_file_.reset();
         release_sampler_scratch();
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
@@ -2289,12 +2320,14 @@ class DeepSeek41Graph final : public ModelGraph {
                 usable[size_t(r)] = f > keep ? f - keep : 1;
             }
             const auto [lo, hi] = std::minmax_element(usable.begin(), usable.end());
-            ep_plan_ = (n == kRanks && *hi - *lo <= (uint64_t{2} << 30))
+            dsv41_ep::Dsv41PlanCosts costs{};
+            if (embed_host_) costs.embd_bytes = 0;
+            // Pin head, taps and drafter to the last card (block 39's owner, which also owns 37 and 38) during
+            // placement search so dense_bytes and expert apportionment match the actual runtime card assignment.
+            ep_plan_ = (n == kRanks && !embed_host_ && *hi - *lo <= (uint64_t{2} << 30))
                            ? dsv41_ep::Dsv41PlacementPlan::make_ep6_compat()
-                           : dsv41_ep::Dsv41PlacementPlan::make_from_vram(usable);
-            // The head, taps and drafter share the last card (block 39's owner, which also owns 37 and 38), so no
-            // head state or tap moves between cards per token. EP6 already has it there (rank 5).
-            ep_plan_.lm_head_owner = n - 1;
+                           : dsv41_ep::Dsv41PlacementPlan::make_from_vram(
+                                 usable, dsv41_ep::kDsparkTotalExperts, costs, true);
         }
         apply_placement();
 

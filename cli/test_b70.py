@@ -3440,21 +3440,14 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
                 self.plan(**{option: value})
 
     def test_deepseek41_argument_group(self):
-        import argparse
         from b70_cli import cli
 
-        parser = argparse.ArgumentParser(prog="b70")
-        commands = parser.add_subparsers(dest="command", required=True)
-        for command in ("run", "serve", "plan"):
-            sub = commands.add_parser(command)
-            sub.add_argument("model")
-            main._add_launch_args(sub)
-            cli.add_deepseek41_args(sub)
-        for command in ("run", "serve", "plan"):
+        parser = main.build_parser()
+        for command in ("run", "serve", "plan", "switch", "load", "bench"):
             with self.subTest(command=command):
                 self.assertEqual(cli.deepseek41_options(parser.parse_args([command, "m"])), {})
                 args = parser.parse_args([command, "m", "--gpus", "2", "--embed-host", "--moe-host-gb", "0.5"])
-                opts = dataclasses.replace(main._opts_from_args(args), **cli.deepseek41_options(args))
+                opts = main._opts_from_args(args)
                 self.assertEqual((opts.gpus, opts.embed_host, opts.moe_host_gb), (2, True, "0.5"))
         for value in ("", "AUTO", "-1", "NaN", "inf", "1e309", "1.0GiB", "4097"):
             with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

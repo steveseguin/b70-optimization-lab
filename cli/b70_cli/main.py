@@ -18,6 +18,7 @@ from typing import Any
 
 from . import __version__
 from .catalog import DEEPSEEK41_ARCH, ModelEntry, discover_models, entry_to_dict, resolve_model
+from .cli import add_deepseek41_args, deepseek41_options
 from .config import add_model_dir, config_path, load_config, remove_model_dir, save_config
 from .daemon import (
     daemon_api_key, daemon_bind_allowed, daemon_state_path, process_start_ticks, remove_daemon_state, run_daemon,
@@ -202,6 +203,7 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         const="off",
         help="Disable direct GPU P2P on TP>1 (alias for --p2p off).",
     )
+    add_deepseek41_args(p)
     vision = p.add_mutually_exclusive_group()
     vision.add_argument("--vision", action="store_true", default="auto",
                         help="Request native vision (default: auto-attach a local mmproj when compatible).")
@@ -314,6 +316,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         vision_helper_mode=getattr(args, "vision_helper_mode", "auto") or "auto",
         audio_helper=getattr(args, "audio_helper", None),
         video_audio=bool(getattr(args, "video_audio", False)),
+        **deepseek41_options(args),
         **_http_options(args),
     )
 
@@ -704,6 +707,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
         raise ValueError("--dflash-spec requires an initial model for serve")
     if getattr(args, "lookup", None) is not None and not args.model:
         raise ValueError("--lookup requires an initial model for serve")
+    dsv41_opts = deepseek41_options(args)
+    if dsv41_opts and not args.model:
+        raise ValueError("--embed-host and --moe-host-gb require an initial model for serve")
     http_options = _http_options(args)
     if http_options and not args.model:
         flag = next(iter(http_options)).replace("_", "-")
@@ -761,6 +767,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
             "audio_helper": getattr(args, "audio_helper", None),
             "video_audio": bool(getattr(args, "video_audio", False)),
+            **dsv41_opts,
             **http_options,
         }
 
@@ -818,6 +825,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--replica-cards", args.replica_cards])
         if getattr(args, "p2p", None) is not None:
             cmd.extend(["--p2p", args.p2p])
+        if dsv41_opts.get("embed_host"):
+            cmd.append("--embed-host")
+        if "moe_host_gb" in dsv41_opts:
+            cmd.extend(["--moe-host-gb", str(dsv41_opts["moe_host_gb"])])
         if args.vision != "auto":
             cmd.append("--vision" if args.vision else "--no-vision")
         if getattr(args, "vision_helper", None) is not None:
@@ -943,6 +954,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
         "audio_helper": getattr(args, "audio_helper", None),
         "video_audio": bool(getattr(args, "video_audio", False)),
+        **deepseek41_options(args),
         **_http_options(args),
     }
     if args.max_in_flight is not None:

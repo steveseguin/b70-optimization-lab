@@ -1,0 +1,148 @@
+{
+  "wave": "Wave-22U (Z195) — DeepSeek-V4.1-Flash-1214 Unified 1..8-GPU EP + 3-Tier Expert Offload (VRAM / <=2 GiB Process-Wide Host RAM / O_DIRECT NVMe) + --embed-host + --moe-host-gb (6x, 4x & 2x 100% 0-ULP Verified, 0 GPU Faults)",
+  "version": "arcane-v2.2u",
+  "timestamp_utc": "2026-12-18T01:40:00Z",
+  "status": "passed",
+  "git_base_commit": "a4afc2c23c",
+  "total_new_gpu_faults": 0,
+  "build": {
+    "command": "B70_OBJ_DIR=/tmp/b70-engine-build/obj B70_REUSE_OBJ=1 bash arcane/scripts/build.sh arcane/build/b70_engine",
+    "rebuilt_tus": [
+      "mla_moe_tu.o",
+      "b70_engine_main.o"
+    ],
+    "reused_tus": [
+      "inkling2_tu.o",
+      "qwen4_tu.o",
+      "qwen35_tu.o",
+      "other_models_tu.o",
+      "lfm3_tu.o"
+    ],
+    "b70_engine_bytes": 195980832,
+    "b70_engine_sha256": "f8b7ceebbf10f7a4d0f1ab572b6f34d73ce472568971eb3215d43c23ef9e26eb",
+    "arcane_tokenizer_bytes": 334568,
+    "arcane_tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "elf_ze_info": {
+      "total_kernels": 7399,
+      "dsv41_kernels": 1599,
+      "scatter_gather_kernels": 4,
+      "spill": 0,
+      "private": 0,
+      "scratch": 0,
+      "ptmb": 0
+    }
+  },
+  "offline_gates": {
+    "w22u_graph_plan_cpu": "85,295 checks (-O2 + ASan/UBSan, 0 failures) + BMG-G31 & Xe-LPG icpx -fsyntax-only -Werror (W22U_TRACKA_PASS)",
+    "dsv41_expert_tier_cpu": "3,948/3,948 checks (-O2 + ASan/UBSan + tmpfs, hot_allocations=0) + BMG-G31 & Xe-LPG syntax OK",
+    "w22u_cli_server": "6/6 OK (universal_server + b70_engine EP=1..8 & offload flags)",
+    "cli_test_b70": "130 tests OK (1 skipped) against freshly built b70_engine"
+  },
+  "live_verification_ud_iq2_xxs": {
+    "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + engram-MXFP8 + DSpark-Q8_0",
+    "prompts": {
+      "code_sha256_gen64": "c34eb0195d1bdae57e5e6d74e9eb32b1c2604b7dfad36647a9608f0a4f2592da",
+      "math_sha256_gen64": "9290454df4691d00eb765a6e3e948c6047fc342525128a567d2ec6bb4cf01e7f",
+      "prose_sha256_gen64": "b8012d261390c9c6c2d3f3c61689a342be52d3bd7564d86b66f93877b3956795"
+    },
+    "6x_b70_ep6_lossless_spec5": {
+      "load_s": 45.23,
+      "mean_tok_s": 66.28,
+      "code_tok_s": 80.51,
+      "math_tok_s": 58.04,
+      "prose_tok_s": 60.3,
+      "mem_avail_after_load_mib": 5415.7,
+      "new_gpu_faults": 0
+    },
+    "6x_b70_ep6_lossless_spec0": {
+      "load_s": 44.26,
+      "mean_tok_s": 33.21,
+      "code_tok_s": 32.05,
+      "math_tok_s": 33.94,
+      "prose_tok_s": 33.63,
+      "parity": "0-ULP vs 6x spec5 (64/64 code, math, prose)",
+      "mem_avail_after_load_mib": 5781.6,
+      "new_gpu_faults": 0
+    },
+    "6x_b70_embed_host_lossless_spec5": {
+      "load_s": 45.47,
+      "mean_tok_s": 56.29,
+      "code_tok_s": 71.76,
+      "math_tok_s": 47.86,
+      "prose_tok_s": 49.26,
+      "parity": "0-ULP vs 6x spec5 (64/64 code, math, prose)",
+      "mem_avail_after_load_mib": 8240.1,
+      "new_gpu_faults": 0
+    },
+    "6x_b70_ep6_balanced_spec5": {
+      "load_s": 45.07,
+      "mean_tok_s": 107.07,
+      "code_tok_s": 151.75,
+      "math_tok_s": 72.46,
+      "prose_tok_s": 96.99,
+      "mem_avail_after_load_mib": 5234.3,
+      "new_gpu_faults": 0
+    },
+    "4x_b70_offload_embed_host_lossless_spec5": {
+      "load_s": 37.08,
+      "mean_tok_s": 6.04,
+      "code_tok_s": 7.37,
+      "math_tok_s": 5.25,
+      "prose_tok_s": 5.5,
+      "tier1_host_mib": 1489.6,
+      "bounce_reserve_mib": 184.2,
+      "parity": "0-ULP vs 6x spec5 (64/64 code, math, prose)",
+      "mem_avail_after_load_mib": 5849.7,
+      "new_gpu_faults": 0
+    },
+    "4x_b70_offload_gpu_embed_lossless_spec0": {
+      "load_s": 36.74,
+      "mean_tok_s": 4.48,
+      "code_tok_s": 4.51,
+      "math_tok_s": 4.48,
+      "prose_tok_s": 4.44,
+      "parity": "0-ULP vs 6x spec5 (32/32 code, math, prose)",
+      "mem_avail_after_load_mib": 5556.5,
+      "new_gpu_faults": 0
+    },
+    "4x_b70_offload_embed_host_balanced_spec5": {
+      "load_s": 37.38,
+      "mean_tok_s": 5.71,
+      "code_tok_s": 7.36,
+      "math_tok_s": 4.52,
+      "prose_tok_s": 5.24,
+      "mem_avail_after_load_mib": 6201.4,
+      "new_gpu_faults": 0
+    },
+    "2x_b70_offload_embed_host_lossless_spec5": {
+      "load_s": 23.12,
+      "mean_tok_s": 3.32,
+      "code_tok_s": 3.85,
+      "math_tok_s": 3.0,
+      "prose_tok_s": 3.11,
+      "tier1_host_mib": 1746.5,
+      "bounce_reserve_mib": 92.1,
+      "parity": "0-ULP vs 6x spec5 (32/32 code, math, prose)",
+      "mem_avail_after_load_mib": 6543.3,
+      "new_gpu_faults": 0
+    },
+    "2x_b70_offload_embed_host_lossless_spec0": {
+      "load_s": 22.93,
+      "mean_tok_s": 2.32,
+      "code_tok_s": 2.31,
+      "math_tok_s": 2.33,
+      "prose_tok_s": 2.32,
+      "parity": "0-ULP vs 6x spec5 (16/16 code, math, prose)",
+      "mem_avail_after_load_mib": 6735.5,
+      "new_gpu_faults": 0
+    }
+  },
+  "audit": {
+    "auditor": "Gemini 4 Carbon Pro",
+    "conversation_id": "e3505cc8-2cd3-467a-adbd-bea4f8fe2336",
+    "p0_fixed": 1,
+    "p1_fixed": 1,
+    "p2_fixed": 1,
+    "summary": "Fixed P0 (graph-owned MappedFile tok_embd_host_file_ surviving UniversalEngine temporary GGUFFile), P1 (decimal/scientific --moe-host-gb parsing inside plan_dsv41_offload without disturbing test_dsv41_expert_tier_cpu), and P2 (pin_head_last + embd_bytes=0 inside Dsv41PlacementPlan::make_from_vram prior to finish() apportionment); re-ran all offline suites, rebuilt incrementally, and verified live 6x/4x/2x 0-ULP parity with 0 new GPU faults."
+  }
+}

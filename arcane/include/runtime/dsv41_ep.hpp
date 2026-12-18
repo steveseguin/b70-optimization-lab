@@ -828,12 +828,12 @@ struct Dsv41PlacementPlan {
 
     // Balanced experts on n equal ranks. n == 6 is the blueprint split above (6-card continuity).
     static Dsv41PlacementPlan make_uniform(int n, int dspark_total = kDsparkTotalExperts,
-                                           const Dsv41PlanCosts& costs = {}) {
+                                           const Dsv41PlanCosts& costs = {}, bool pin_head_last = false) {
         check_n(n, "make_uniform");
         if (n == kEpRanks) return make_ep6_compat(dspark_total, costs);
         std::array<uint64_t, kMaxEpRanks> ones{};
         std::fill_n(ones.begin(), n, uint64_t{1});
-        Dsv41PlacementPlan p = search_blocks(n, ones.data(), costs);
+        Dsv41PlacementPlan p = search_blocks(n, ones.data(), costs, pin_head_last);
         p.dspark_total_experts = dspark_total;
         p.finish(nullptr, costs);
         return p;
@@ -843,7 +843,7 @@ struct Dsv41PlacementPlan {
     // experts are then split in proportion to what each budget has left. Equal budgets give make_uniform(n).
     static Dsv41PlacementPlan make_from_vram(const std::vector<uint64_t>& usable_vram_bytes,
                                              int dspark_total = kDsparkTotalExperts,
-                                             const Dsv41PlanCosts& costs = {}) {
+                                             const Dsv41PlanCosts& costs = {}, bool pin_head_last = false) {
         const int n = static_cast<int>(std::min<size_t>(usable_vram_bytes.size(), kMaxEpRanks + 1));
         check_n(n, "make_from_vram");
         for (uint64_t b : usable_vram_bytes)
@@ -852,9 +852,9 @@ struct Dsv41PlacementPlan {
         Dsv41PlacementPlan p;
         if (std::all_of(usable_vram_bytes.begin(), usable_vram_bytes.end(),
                         [&](uint64_t b) { return b == usable_vram_bytes[0]; })) {
-            p = make_uniform(n, dspark_total, costs);
+            p = make_uniform(n, dspark_total, costs, pin_head_last);
         } else {
-            p = search_blocks(n, usable_vram_bytes.data(), costs);
+            p = search_blocks(n, usable_vram_bytes.data(), costs, pin_head_last);
             p.dspark_total_experts = dspark_total;
             p.finish(usable_vram_bytes.data(), costs);
         }
@@ -996,11 +996,13 @@ private:
     // Exhaustive search over the C(7, n - 1) legal cut sets and n^2 embedding / head owners. Minimizes the
     // worst dense share max_r(dense_r / budget_r), then the number of embedding / head handoffs, then takes
     // the first candidate in enumeration order (deterministic).
-    static Dsv41PlacementPlan search_blocks(int n, const uint64_t* budget, const Dsv41PlanCosts& c) {
+    static Dsv41PlacementPlan search_blocks(int n, const uint64_t* budget, const Dsv41PlanCosts& c,
+                                            bool pin_head_last = false) {
         Dsv41PlacementPlan best;
         bool have = false;
         unsigned __int128 best_num = 0, best_den = 1;
         int best_handoffs = 0;
+        const int h_lo = pin_head_last ? n - 1 : 0;
         for (uint32_t cuts = 0; cuts < (1u << kLegalBlockCuts.size()); ++cuts) {
             if (std::popcount(cuts) != n - 1) continue;
             Dsv41PlacementPlan p;
@@ -1012,7 +1014,7 @@ private:
             }
             p.kv_mirror_mask = mirror_mask_for(p.block_owner);
             for (int e = 0; e < n; ++e) {
-                for (int h = 0; h < n; ++h) {
+                for (int h = h_lo; h < n; ++h) {
                     p.embd_owner = e;
                     p.lm_head_owner = h;
                     const auto d = p.dense_bytes(c);
