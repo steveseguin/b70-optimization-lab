@@ -1,0 +1,131 @@
+{
+  "wave": "Wave-22T (Z194) — DeepSeek-V4.1-Flash Stage 1 Foundations & Early Stage 3 MXFP4 MoE Kernels: N=1..8 Uniform/Asymmetric EP Placement & Communicator (Track A: Card-4 17 Configs 780 Exchanges 0-ULP + 212,639 Offline Checks) + Exclusive 3-Tier Expert Pool / O_DIRECT Multi-Shard Streamer / XEH1 + Decayed-LFU (Track B: 3,948/3,948 Checks, hot_allocations=0) + GGML_MXFP4 Grouped Routed-MoE Kernels (Track C: Card-5 Lossless 0-ULP & DPAS 0-ULP M-Invariance)",
+  "version": "arcane-v2.2t",
+  "timestamp_utc": "2026-12-18T00:05:30Z",
+  "status": "passed",
+  "git_base_commit": "d54975f9b4",
+  "total_new_gpu_faults": 0,
+  "tracks": {
+    "track_a_dsv41_ep_1to8": {
+      "decision": "GO (Backward-compatible 6-rank Ep6BlockPlacement / Dsv41Ep6Comm preserved; Dsv41PlacementPlan + Dsv41EpComm added for N=1..8 uniform and asymmetric VRAM splits with 0-ULP global slot combine)",
+      "files": [
+        "arcane/include/runtime/dsv41_ep.hpp",
+        "arcane/tests/test_dsv41_ep_topology_cpu.cpp",
+        "arcane/tests/test_dsv41_ep_topology_cpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "offline_cpu_gate": {
+        "compilers": [
+          "g++ -O2",
+          "g++ ASan+UBSan",
+          "icpx bmg-g31 -fsyntax-only -Werror",
+          "icpx mtl-u -DB70_XE_LPG=1 -fsyntax-only -Werror",
+          "mla_moe_tu.cpp unmodified check"
+        ],
+        "plans_tested": 22,
+        "cpu_exchanges": 704,
+        "checks": 212639,
+        "failures": 0,
+        "ep6_continuity_exact": true
+      },
+      "card4_gpu_gate": {
+        "pci_bdf": "0000:a3:00.0",
+        "aot_build_s": 7.2,
+        "ze_info_kernels": 7,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "private_size": 0,
+        "scratch_size": 0,
+        "ptmb": 0,
+        "configs": 17,
+        "ranks_tested": [1, 2, 3, 4, 6, 8],
+        "exchanges": 780,
+        "embd_handoffs": 634,
+        "owner_handoffs": 1268,
+        "mirrors": 89,
+        "cpu_oracle": "12/12",
+        "mismatches": 0,
+        "checks": 217373,
+        "total_new_gpu_faults": 0
+      }
+    },
+    "track_b_dsv41_expert_tier": {
+      "commit": "d54975f9b4",
+      "decision": "GO (Exclusive Tier0Vram / Tier1HostRam <=2GiB low-RAM auto cap / Tier2Nvme O_DIRECT + POSIX_FADV_DONTNEED reader, zero hot-path allocations, XEH1 + DecayedLfuTracker DEC_PROMOTE=4)",
+      "files": [
+        "arcane/include/runtime/dsv41_expert_tier.hpp",
+        "arcane/tests/test_dsv41_expert_tier_cpu.cpp",
+        "arcane/tests/test_dsv41_expert_tier_cpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "offline_cpu_gate": {
+        "compilers": [
+          "g++ -O2",
+          "g++ ASan+UBSan",
+          "g++ tmpfs EINTR/fallback",
+          "icpx bmg-g31 -fsyntax-only -Werror",
+          "icpx spir64 -DB70_XE_LPG=1 -fsyntax-only -Werror"
+        ],
+        "checks_per_config": 3948,
+        "o_direct_supported_on_fast_ai": true,
+        "direct_reads": 481,
+        "buffered_reads": 119,
+        "posix_fadv_dontneed": 126,
+        "hot_allocations": 0
+      }
+    },
+    "track_c_dsv41_mxfp4_moe": {
+      "decision": "GO for Stage 3 prep (Lossless 0-ULP SG16 kernel + DPAS XMX 0-ULP M-invariant kernel verified on Card 5; LosslessKernel wins M=1..256 cold-DRAM ABBA until DpasKernel dequant_b is vectorized)",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_mxfp4_moe.hpp",
+        "arcane/tests/test_dsv41_w22t_mxfp4_moe_gpu.cpp",
+        "arcane/tests/test_dsv41_w22t_mxfp4_moe_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "offline_cpu_gate": {
+        "compilers": [
+          "host-O2",
+          "host-asan-ubsan",
+          "BMG-G31 -fsyntax-only -Werror",
+          "Xe-LPG -DB70_XE_LPG=1 -fsyntax-only -Werror"
+        ],
+        "host_checks": 12,
+        "no_xe2_gemv_include": true
+      },
+      "card5_gpu_gate": {
+        "pci_bdf": "0000:e3:00.0",
+        "ze_info_kernels": 4,
+        "grf": 128,
+        "spill": 0,
+        "private_size": 0,
+        "scratch_size": 0,
+        "ptmb": 0,
+        "slm_max_bytes": 32768,
+        "lossless_0_ulp_m_cases": [1, 2, 6, 8, 64, 256],
+        "dpas_m_invariance_0_ulp_cases": [2, 4, 6, 8, 16],
+        "comparisons": 22,
+        "min_cosine": 0.999997477,
+        "abba_cold_us": {
+          "M1": { "lossless": 2144.335, "balanced_dpas": 9726.138, "balanced_vs_lossless": 0.2205 },
+          "M6": { "lossless": 2250.874, "balanced_dpas": 12001.021, "balanced_vs_lossless": 0.1876 },
+          "M64": { "lossless": 4143.826, "balanced_dpas": 12366.198, "balanced_vs_lossless": 0.3351 },
+          "M256": { "lossless": 11869.033, "balanced_dpas": 18108.989, "balanced_vs_lossless": 0.6554 }
+        },
+        "total_new_gpu_faults": 0
+      }
+    }
+  },
+  "carbon_pro_audit": {
+    "p0": 0,
+    "p1_fixed": [
+      "Fixed 8x empty workgroup over-dispatch in DpasKernel nd_range<2> global dim 1 (((nt + 7) / 8) * 8) in xe2_dsv41_mxfp4_moe.hpp"
+    ],
+    "p2_fixed": [
+      "Replaced linear group scan with O(log n_groups) find_group() in DpasKernel",
+      "Added negative hit_expert rejection, finite non-negative clamp guard, and ranges_disjoint output overlap checks in xe2_dsv41_mxfp4_moe.hpp",
+      "Added explicit ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 in test_dsv41_w22t_mxfp4_moe_gpu.py",
+      "Added monotonic expert offset validation in build_epn_route_plan (dsv41_ep.hpp)"
+    ]
+  }
+}

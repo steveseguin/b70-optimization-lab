@@ -600,6 +600,15 @@ jobs:
       - name: Test Inkling Wave-22R snapshot pre-reservation gates on CPU (#195)
         timeout-minutes: 10
         run: python3 -B arcane/tests/test_inkling2_snap_reserve_195_cpu.py
+      - name: Test Wave-22T Track A DSV41 N-rank (1..8) EP topology on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_ep_topology_cpu.py
+      - name: Test Wave-22T Track B DSV41 exclusive 3-tier expert pool on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_expert_tier_cpu.py
+      - name: Test Wave-22T Track C DSV41 grouped MXFP4 routed-MoE kernels on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_w22t_mxfp4_moe_gpu.py --check
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py

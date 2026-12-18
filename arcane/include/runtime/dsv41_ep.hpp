@@ -9,6 +9,9 @@
 // Part B (SYCL): Dsv41Ep6Comm, four collective primitives. Every primitive moves bytes only (memcpy), so the
 //   staged and P2P transports are 0-ULP identical by construction; the only arithmetic is the owner-side
 //   ordered combine, which folds the same slots in the same order on both transports.
+// Part A2 / B2 (Wave-22T Track A): Dsv41PlacementPlan and Dsv41EpComm, the same placement and primitives for
+//   1..8 ranks (uniform or per-card VRAM budgets). The six-rank API is unchanged; make_uniform(6) is its layout.
+//   Gate: arcane/tests/test_dsv41_ep_topology_cpu.py.
 //
 // Transport (B70_DSV41_EP_P2P):
 //   auto (default) Level Zero IPC peer reads on directed edges between distinct physical devices where
@@ -41,6 +44,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -525,19 +529,21 @@ inline void combine_dspark_ep6_slots_cpu(const float* slot_down_flat, const floa
     detail::combine_slots_cpu<kDsparkTopK>(slot_down_flat, shexp_down, dst, M, D);
 }
 
-enum class EpP2pMode { Auto, On, Off };
+// Require behaves like On (IPC tried on every cross-context edge) but construction fails if any edge stays staged.
+enum class EpP2pMode { Auto, On, Off, Require };
 
 inline EpP2pMode parse_ep_p2p_mode(const char* v) {
     if (!v || !*v || std::strcmp(v, "auto") == 0) return EpP2pMode::Auto;
     if (std::strcmp(v, "1") == 0) return EpP2pMode::On;
     if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return EpP2pMode::Off;
-    throw std::invalid_argument(std::string("B70_DSV41_EP_P2P must be auto, 1, 0 or off (got '") + v + "')");
+    if (std::strcmp(v, "require") == 0) return EpP2pMode::Require;
+    throw std::invalid_argument(std::string("B70_DSV41_EP_P2P must be auto, 1, 0, off or require (got '") + v + "')");
 }
 
 inline EpP2pMode ep_p2p_mode_from_env() { return parse_ep_p2p_mode(std::getenv("B70_DSV41_EP_P2P")); }
 
 inline const char* ep_p2p_mode_name(EpP2pMode m) noexcept {
-    return m == EpP2pMode::Auto ? "auto" : m == EpP2pMode::On ? "1" : "0";
+    return m == EpP2pMode::Auto ? "auto" : m == EpP2pMode::On ? "1" : m == EpP2pMode::Require ? "require" : "0";
 }
 
 // Pure-scalar bit-packed slot table (zero C arrays -> private_size == 0) holding up to 96
@@ -722,6 +728,400 @@ struct alignas(64) Dsv41Ep6GpuOwnerPlan36 {
 };
 static_assert(sizeof(Dsv41Ep6GpuOwnerPlan36) == 256);
 static_assert((sizeof(Dsv41Ep6GpuOwnerPlan36) % 64) == 0);
+
+// =====================================================================================================
+// Part A2 — N-rank (1..8) placement plan and route partition (Wave-22T Track A). Everything above is the
+// unchanged six-rank API; Dsv41PlacementPlan::make_ep6_compat() == make_uniform(6) reproduces it exactly.
+// =====================================================================================================
+inline constexpr int kMaxEpRanks = 8;
+inline constexpr int kBlocks = kNumBlocks;
+inline constexpr int kDsparkMaxExperts = 4096;  // bound for a non-default DSpark expert count
+// attention.kv_source_layers: a compressed block reads the latest KV source at or before it.
+inline constexpr std::array<int, 4> kCompressedKvSources = {2, 8, 14, 20};
+inline constexpr int kKvMirrorSource = 20;
+// A rank's contiguous block range may only start at an indexer source layer >= 8 (indexer sources are
+// 2, 8, 14, 20, 24, 28, 32, 36). Every block then reads its top-k source on its own rank, and KV sources
+// 2 / 8 / 14 serve blocks of a single range, so source 20 is the only KV source that can need mirrors.
+// Seven legal cuts give at most eight ranks.
+inline constexpr std::array<int, 7> kLegalBlockCuts = {8, 14, 20, 24, 28, 32, 36};
+static_assert(int(kLegalBlockCuts.size()) + 1 == kMaxEpRanks);
+static_assert(kEpRanks <= kMaxEpRanks && kCompressedKvSources.back() == kKvMirrorSource);
+
+// Byte model for placing blocks on unequal cards. The routed-expert size is exact (blueprint
+// notes/2026-12-12-deepseek41-6xb70-blueprint.md: 26,146,897,920 B per 64 experts in all 40 blocks); the dense
+// block, embedding and head sizes are estimates fitted to that note's per-card table. Pass measured values to
+// override. kv_mirror_bytes (per source-20 mirror rank) depends on context length and defaults to 0.
+struct Dsv41PlanCosts {
+    uint64_t expert_bytes = 408'545'280;
+    uint64_t block_bytes = uint64_t(0.180 * double(uint64_t{1} << 30));
+    uint64_t embd_bytes = uint64_t(0.467 * double(uint64_t{1} << 30));
+    uint64_t head_bytes = uint64_t(0.129 * double(uint64_t{1} << 30));
+    uint64_t kv_mirror_bytes = 0;
+};
+static_assert(uint64_t{408'545'280} * kExpertsPerRank == uint64_t{26'146'897'920});
+
+struct Dsv41PlacementPlan;
+
+namespace detail {
+// Largest-remainder apportionment of `total` over n weights; ties go to the lower rank, so equal weights
+// give the balanced split with the remainder on the first ranks (128 over six -> 22/22/21/21/21/21).
+inline void apportion(int total, const uint64_t* w, int n, int* out) {
+    if (total < 0 || n < 1 || n > kMaxEpRanks) throw std::invalid_argument("apportion: bad total or rank count");
+    unsigned __int128 sum = 0;
+    for (int r = 0; r < n; ++r) sum += w[r];
+    if (sum == 0) throw std::invalid_argument("apportion: all weights are zero");
+    std::array<unsigned __int128, kMaxEpRanks> rem{};
+    std::array<bool, kMaxEpRanks> bumped{};
+    int given = 0;
+    for (int r = 0; r < n; ++r) {
+        const unsigned __int128 q = static_cast<unsigned __int128>(total) * w[r];
+        out[r] = static_cast<int>(q / sum);
+        rem[r] = q % sum;
+        given += out[r];
+    }
+    for (; given < total; ++given) {
+        int best = -1;
+        for (int r = 0; r < n; ++r)
+            if (!bumped[r] && (best < 0 || rem[r] > rem[best])) best = r;
+        if (best < 0) throw std::logic_error("apportion: remainder exceeds rank count");
+        bumped[best] = true;
+        ++out[best];
+    }
+}
+
+inline int kv_source_of_block(int il) noexcept {
+    int src = -1;
+    for (int s : kCompressedKvSources) src = s <= il ? s : src;
+    return src;
+}
+}  // namespace detail
+
+// Runtime placement for 1..8 ranks. Target experts [target_exp_offset[r], target_exp_offset[r + 1]) and DSpark
+// experts [dspark_exp_offset[r], dspark_exp_offset[r + 1]) live on rank r in every block; each block has one
+// owner for everything else. Ranks own non-empty contiguous block ranges in rank order.
+struct Dsv41PlacementPlan {
+    int n_ranks = 0;
+    int dspark_total_experts = kDsparkTotalExperts;
+    std::array<int, kMaxEpRanks + 1> target_exp_offset{};
+    std::array<int, kMaxEpRanks + 1> dspark_exp_offset{};
+    std::array<int, kNumBlocks> block_owner{};
+    std::array<int, kCompressedKvSources.size()> kv_source_owner{};
+    uint32_t kv_mirror_mask = 0;  // bit r: rank r holds a mirror of KV source 20 (and its candidates)
+    int embd_owner = 0;
+    int lm_head_owner = 0;
+    std::array<uint64_t, kMaxEpRanks> usable_vram_bytes{};  // all 0 for make_uniform / make_ep6_compat
+    std::array<uint64_t, kMaxEpRanks> modeled_bytes{};      // weights the cost model puts on each rank
+
+    // The measured blueprint split: blocks 0-7 | 8-13 | 14-19 | 20-27 | 28-31 | 32-39, experts [64r, 64r + 64),
+    // DSpark 22/22/21/21/21/21, embedding on 4, head on 5, source-20 mirrors on 4 and 5.
+    static Dsv41PlacementPlan make_ep6_compat(int dspark_total = kDsparkTotalExperts,
+                                              const Dsv41PlanCosts& costs = {}) {
+        Dsv41PlacementPlan p;
+        p.n_ranks = kEpRanks;
+        p.dspark_total_experts = dspark_total;
+        for (int il = 0; il < kNumBlocks; ++il) p.block_owner[size_t(il)] = block_owner_or_neg(il);
+        p.embd_owner = kEmbdOwnerRank;
+        p.lm_head_owner = kHeadOwnerRank;
+        p.finish(nullptr, costs);
+        return p;
+    }
+
+    // Balanced experts on n equal ranks. n == 6 is the blueprint split above (6-card continuity).
+    static Dsv41PlacementPlan make_uniform(int n, int dspark_total = kDsparkTotalExperts,
+                                           const Dsv41PlanCosts& costs = {}) {
+        check_n(n, "make_uniform");
+        if (n == kEpRanks) return make_ep6_compat(dspark_total, costs);
+        std::array<uint64_t, kMaxEpRanks> ones{};
+        std::fill_n(ones.begin(), n, uint64_t{1});
+        Dsv41PlacementPlan p = search_blocks(n, ones.data(), costs);
+        p.dspark_total_experts = dspark_total;
+        p.finish(nullptr, costs);
+        return p;
+    }
+
+    // Per-rank usable VRAM. Blocks / embedding / head minimize the worst modeled dense share of a budget;
+    // experts are then split in proportion to what each budget has left. Equal budgets give make_uniform(n).
+    static Dsv41PlacementPlan make_from_vram(const std::vector<uint64_t>& usable_vram_bytes,
+                                             int dspark_total = kDsparkTotalExperts,
+                                             const Dsv41PlanCosts& costs = {}) {
+        const int n = static_cast<int>(std::min<size_t>(usable_vram_bytes.size(), kMaxEpRanks + 1));
+        check_n(n, "make_from_vram");
+        for (uint64_t b : usable_vram_bytes)
+            if (b == 0 || b > (uint64_t{1} << 50))
+                throw std::invalid_argument("Dsv41PlacementPlan::make_from_vram: budget outside (0, 1 PiB]");
+        Dsv41PlacementPlan p;
+        if (std::all_of(usable_vram_bytes.begin(), usable_vram_bytes.end(),
+                        [&](uint64_t b) { return b == usable_vram_bytes[0]; })) {
+            p = make_uniform(n, dspark_total, costs);
+        } else {
+            p = search_blocks(n, usable_vram_bytes.data(), costs);
+            p.dspark_total_experts = dspark_total;
+            p.finish(usable_vram_bytes.data(), costs);
+        }
+        std::copy(usable_vram_bytes.begin(), usable_vram_bytes.end(), p.usable_vram_bytes.begin());
+        return p;
+    }
+
+    int target_experts(int r) const { return target_exp_offset.at(size_t(r) + 1) - target_exp_offset.at(size_t(r)); }
+    int dspark_experts(int r) const { return dspark_exp_offset.at(size_t(r) + 1) - dspark_exp_offset.at(size_t(r)); }
+    int target_rank_of(int e) const { return rank_of(target_exp_offset, kTotalExperts, e, "target_rank_of"); }
+    int dspark_rank_of(int e) const { return rank_of(dspark_exp_offset, dspark_total_experts, e, "dspark_rank_of"); }
+    int block_owner_of(int il) const {
+        if (il < 0 || il >= kNumBlocks) throw std::out_of_range("Dsv41PlacementPlan: block outside [0, 40)");
+        return block_owner[size_t(il)];
+    }
+    int first_block(int r) const {
+        for (int il = 0; il < kNumBlocks; ++il) if (block_owner[size_t(il)] == r) return il;
+        return -1;
+    }
+    int n_blocks(int r) const {
+        return static_cast<int>(std::count(block_owner.begin(), block_owner.end(), r));
+    }
+    int kv_source20_owner() const { return kv_source_owner.back(); }
+    bool is_kv_mirror(int r) const noexcept { return r >= 0 && r < kMaxEpRanks && ((kv_mirror_mask >> r) & 1u); }
+    std::vector<int> kv_mirror_ranks() const {
+        std::vector<int> v;
+        for (int r = 0; r < n_ranks; ++r) if (is_kv_mirror(r)) v.push_back(r);
+        return v;
+    }
+    bool has_budgets() const noexcept { return usable_vram_bytes[0] != 0; }
+    bool fits() const noexcept {
+        if (!has_budgets()) return true;
+        for (int r = 0; r < n_ranks; ++r) if (modeled_bytes[size_t(r)] > usable_vram_bytes[size_t(r)]) return false;
+        return true;
+    }
+
+    bool validate(std::string* err = nullptr) const {
+        const auto fail = [&](const std::string& why) {
+            if (err) *err = why;
+            return false;
+        };
+        if (n_ranks < 1 || n_ranks > kMaxEpRanks) return fail("n_ranks outside [1, 8]");
+        if (dspark_total_experts < 1 || dspark_total_experts > kDsparkMaxExperts)
+            return fail("dspark_total_experts outside [1, 4096]");
+        const auto offsets_ok = [&](const std::array<int, kMaxEpRanks + 1>& off, int total) {
+            if (off[0] != 0 || off[size_t(n_ranks)] != total) return false;
+            for (int r = 0; r < n_ranks; ++r) if (off[size_t(r) + 1] < off[size_t(r)]) return false;
+            return true;
+        };
+        if (!offsets_ok(target_exp_offset, kTotalExperts)) return fail("target expert offsets do not partition 384");
+        if (!offsets_ok(dspark_exp_offset, dspark_total_experts)) return fail("DSpark expert offsets do not partition");
+        if (block_owner[0] != 0 || block_owner[kNumBlocks - 1] != n_ranks - 1) return fail("block ranges miss a rank");
+        for (int il = 1; il < kNumBlocks; ++il) {
+            const int a = block_owner[size_t(il) - 1], b = block_owner[size_t(il)];
+            if (b != a && b != a + 1) return fail("block owners are not contiguous in rank order");
+            if (b != a && std::find(kLegalBlockCuts.begin(), kLegalBlockCuts.end(), il) == kLegalBlockCuts.end())
+                return fail("block range starts at " + std::to_string(il) + ", not at an indexer source >= 8");
+        }
+        if (embd_owner < 0 || embd_owner >= n_ranks || lm_head_owner < 0 || lm_head_owner >= n_ranks)
+            return fail("embedding / head owner outside [0, n_ranks)");
+        for (size_t i = 0; i < kCompressedKvSources.size(); ++i)
+            if (kv_source_owner[i] != block_owner[size_t(kCompressedKvSources[i])])
+                return fail("KV source owner differs from its block owner");
+        if (kv_mirror_mask != mirror_mask_for(block_owner)) return fail("source-20 mirror set is inconsistent");
+        return true;
+    }
+
+    // True when this plan is exactly the six-rank layout used by Dsv41Ep6Comm and deepseek41_graph.hpp.
+    bool matches_ep6() const {
+        if (!validate() || n_ranks != kEpRanks || embd_owner != kEmbdOwnerRank || lm_head_owner != kHeadOwnerRank ||
+            kv_source20_owner() != kSource20OwnerRank)
+            return false;
+        for (int r = 0; r <= kEpRanks; ++r)
+            if (target_exp_offset[size_t(r)] != r * kExpertsPerRank) return false;
+        for (int il = 0; il < kNumBlocks; ++il)
+            if (block_owner[size_t(il)] != block_owner_or_neg(il)) return false;
+        if (kv_mirror_ranks() != std::vector<int>(kSource20MirrorRanks.begin(), kSource20MirrorRanks.end()))
+            return false;
+        if (dspark_total_experts == kDsparkTotalExperts)
+            for (int r = 0; r < kEpRanks; ++r)
+                if (dspark_experts(r) != kDsparkRankExperts[size_t(r)]) return false;
+        return true;
+    }
+
+    // Identity Ep6BlockPlacement (expert e on rank e / 64); only for plans that match the six-rank layout.
+    Ep6BlockPlacement to_ep6_placement() const {
+        if (!matches_ep6()) throw std::invalid_argument("Dsv41PlacementPlan: not the six-rank layout");
+        return make_identity_placement();
+    }
+
+    std::string describe() const {
+        std::string s = "n=" + std::to_string(n_ranks) + " blocks=";
+        for (int r = 0; r < n_ranks; ++r) {
+            const int f = first_block(r);
+            s += (r ? "|" : "") + std::to_string(f) + "-" + std::to_string(f + n_blocks(r) - 1);
+        }
+        s += " experts=";
+        for (int r = 0; r < n_ranks; ++r) s += (r ? "/" : "") + std::to_string(target_experts(r));
+        s += " dspark=";
+        for (int r = 0; r < n_ranks; ++r) s += (r ? "/" : "") + std::to_string(dspark_experts(r));
+        s += " embd=" + std::to_string(embd_owner) + " head=" + std::to_string(lm_head_owner) + " kv20=" +
+             std::to_string(kv_source20_owner()) + " mirrors=";
+        const auto m = kv_mirror_ranks();
+        if (m.empty()) s += "-";
+        for (size_t i = 0; i < m.size(); ++i) s += (i ? "," : "") + std::to_string(m[i]);
+        return s;
+    }
+
+private:
+    static void check_n(int n, const char* who) {
+        if (n < 1 || n > kMaxEpRanks)
+            throw std::invalid_argument(std::string("Dsv41PlacementPlan::") + who + ": n_ranks outside [1, 8]");
+    }
+
+    static int rank_of(const std::array<int, kMaxEpRanks + 1>& off, int total, int e, const char* who) {
+        if (e < 0 || e >= total) throw std::out_of_range(std::string("Dsv41PlacementPlan::") + who + ": expert");
+        int r = 0;
+        while (r + 1 < kMaxEpRanks && e >= off[size_t(r) + 1]) ++r;
+        return r;
+    }
+
+    static uint32_t mirror_mask_for(const std::array<int, kNumBlocks>& owner) noexcept {
+        uint32_t mask = 0;
+        const int src_owner = owner[kKvMirrorSource];
+        for (int il = kKvMirrorSource + 1; il < kNumBlocks; ++il)
+            if (owner[size_t(il)] != src_owner) mask |= 1u << owner[size_t(il)];
+        return mask;
+    }
+
+    std::array<uint64_t, kMaxEpRanks> dense_bytes(const Dsv41PlanCosts& c) const {
+        std::array<uint64_t, kMaxEpRanks> d{};
+        for (int il = 0; il < kNumBlocks; ++il) d[size_t(block_owner[size_t(il)])] += c.block_bytes;
+        d[size_t(embd_owner)] += c.embd_bytes;
+        d[size_t(lm_head_owner)] += c.head_bytes;
+        for (int r = 0; r < n_ranks; ++r) if (is_kv_mirror(r)) d[size_t(r)] += c.kv_mirror_bytes;
+        return d;
+    }
+
+    // Exhaustive search over the C(7, n - 1) legal cut sets and n^2 embedding / head owners. Minimizes the
+    // worst dense share max_r(dense_r / budget_r), then the number of embedding / head handoffs, then takes
+    // the first candidate in enumeration order (deterministic).
+    static Dsv41PlacementPlan search_blocks(int n, const uint64_t* budget, const Dsv41PlanCosts& c) {
+        Dsv41PlacementPlan best;
+        bool have = false;
+        unsigned __int128 best_num = 0, best_den = 1;
+        int best_handoffs = 0;
+        for (uint32_t cuts = 0; cuts < (1u << kLegalBlockCuts.size()); ++cuts) {
+            if (std::popcount(cuts) != n - 1) continue;
+            Dsv41PlacementPlan p;
+            p.n_ranks = n;
+            for (int il = 0, r = 0; il < kNumBlocks; ++il) {
+                for (size_t i = 0; i < kLegalBlockCuts.size(); ++i)
+                    if (((cuts >> i) & 1u) && kLegalBlockCuts[i] == il) ++r;
+                p.block_owner[size_t(il)] = r;
+            }
+            p.kv_mirror_mask = mirror_mask_for(p.block_owner);
+            for (int e = 0; e < n; ++e) {
+                for (int h = 0; h < n; ++h) {
+                    p.embd_owner = e;
+                    p.lm_head_owner = h;
+                    const auto d = p.dense_bytes(c);
+                    unsigned __int128 num = 0, den = 1;  // worst d[r] / budget[r]
+                    for (int r = 0; r < n; ++r) {
+                        if (static_cast<unsigned __int128>(d[size_t(r)]) * den > num * budget[r]) {
+                            num = d[size_t(r)];
+                            den = budget[r];
+                        }
+                    }
+                    const int handoffs = (e != 0 ? 1 : 0) + (h != n - 1 ? 1 : 0);
+                    const unsigned __int128 lhs = num * best_den, rhs = best_num * den;
+                    if (!have || lhs < rhs || (lhs == rhs && handoffs < best_handoffs)) {
+                        best = p;
+                        best_num = num;
+                        best_den = den;
+                        best_handoffs = handoffs;
+                        have = true;
+                    }
+                }
+            }
+        }
+        if (!have) throw std::logic_error("Dsv41PlacementPlan: no legal block split");
+        return best;
+    }
+
+    // Expert offsets, KV owners / mirrors and the modeled bytes. budget == nullptr -> balanced experts.
+    void finish(const uint64_t* budget, const Dsv41PlanCosts& c) {
+        check_n(n_ranks, "finish");
+        if (dspark_total_experts < 1 || dspark_total_experts > kDsparkMaxExperts)
+            throw std::invalid_argument("Dsv41PlacementPlan: dspark_total_experts outside [1, 4096]");
+        for (size_t i = 0; i < kCompressedKvSources.size(); ++i)
+            kv_source_owner[i] = block_owner[size_t(kCompressedKvSources[i])];
+        kv_mirror_mask = mirror_mask_for(block_owner);
+        const auto dense = dense_bytes(c);
+        std::array<uint64_t, kMaxEpRanks> w{};
+        for (int r = 0; r < n_ranks; ++r)
+            w[size_t(r)] = budget ? (budget[r] > dense[size_t(r)] ? budget[r] - dense[size_t(r)] : 0) : 1;
+        if (std::all_of(w.begin(), w.begin() + n_ranks, [](uint64_t v) { return v == 0; }))
+            throw std::invalid_argument("Dsv41PlacementPlan: no VRAM left for routed experts on any rank");
+        std::array<int, kMaxEpRanks> te{}, de{};
+        detail::apportion(kTotalExperts, w.data(), n_ranks, te.data());
+        detail::apportion(dspark_total_experts, w.data(), n_ranks, de.data());
+        target_exp_offset.fill(kTotalExperts);
+        dspark_exp_offset.fill(dspark_total_experts);
+        target_exp_offset[0] = dspark_exp_offset[0] = 0;
+        for (int r = 0; r < n_ranks; ++r) {
+            target_exp_offset[size_t(r) + 1] = target_exp_offset[size_t(r)] + te[size_t(r)];
+            dspark_exp_offset[size_t(r) + 1] = dspark_exp_offset[size_t(r)] + de[size_t(r)];
+        }
+        modeled_bytes.fill(0);
+        for (int r = 0; r < n_ranks; ++r)
+            modeled_bytes[size_t(r)] = dense[size_t(r)] + uint64_t(te[size_t(r)]) * c.expert_bytes;
+        std::string err;
+        if (!validate(&err)) throw std::logic_error("Dsv41PlacementPlan: built an invalid plan: " + err);
+    }
+};
+
+// N-rank route partition. Hits keep (token, slot) order inside each rank, like build_ep6_route_plan.
+struct EpNRoutePlan {
+    int M = 0;
+    int n_ranks = 0;
+    int top_k = 0;
+    std::array<std::vector<EpRankHit>, kMaxEpRanks> rank_hits;
+
+    int n_active_ranks() const noexcept {
+        int n = 0;
+        for (const auto& h : rank_hits) n += h.empty() ? 0 : 1;
+        return n;
+    }
+    size_t total_hits() const noexcept {
+        size_t n = 0;
+        for (const auto& h : rank_hits) n += h.size();
+        return n;
+    }
+};
+
+// expert_ids / weights are [M, kTopK] (target) or [M, kDsparkTopK] (DSpark) row-major global expert IDs.
+inline EpNRoutePlan build_epn_route_plan(const Dsv41PlacementPlan& place, const int32_t* expert_ids,
+                                         const float* weights, int M, bool dspark) {
+    if (M < 1 || !expert_ids || !weights) throw std::invalid_argument("build_epn_route_plan: null input or M < 1");
+    if (place.n_ranks < 1 || place.n_ranks > kMaxEpRanks)
+        throw std::invalid_argument("build_epn_route_plan: n_ranks outside [1, 8]");
+    const int top_k = dspark ? kDsparkTopK : kTopK;
+    const int total = dspark ? place.dspark_total_experts : kTotalExperts;
+    const auto& off = dspark ? place.dspark_exp_offset : place.target_exp_offset;
+    if (off[0] != 0 || off[size_t(place.n_ranks)] != total)
+        throw std::invalid_argument("build_epn_route_plan: plan offsets do not partition the experts");
+    for (int r = 0; r < place.n_ranks; ++r)
+        if (off[size_t(r)] > off[size_t(r) + 1])
+            throw std::invalid_argument("build_epn_route_plan: non-monotonic expert offsets");
+    EpNRoutePlan plan;
+    plan.M = M;
+    plan.n_ranks = place.n_ranks;
+    plan.top_k = top_k;
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < top_k; ++k) {
+            const size_t i = static_cast<size_t>(m) * size_t(top_k) + size_t(k);
+            const int32_t id = expert_ids[i];
+            if (id < 0 || id >= total)
+                throw std::invalid_argument("build_epn_route_plan: expert id " + std::to_string(id) + " outside [0, " +
+                                            std::to_string(total) + ") at token " + std::to_string(m));
+            int r = 0;
+            while (id >= off[size_t(r) + 1]) ++r;
+            plan.rank_hits[size_t(r)].push_back(EpRankHit{m, k, id - off[size_t(r)], weights[i]});
+        }
+    }
+    return plan;
+}
 
 // =====================================================================================================
 // Part B — SYCL + Level Zero transport
@@ -2956,6 +3356,10 @@ private:
         // A failed import or tag check can turn any edge into a staged copy.
         // Defer both local receive phases until all directed edges are known.
         const bool all_p2p = p2p_edge_count() == kEpRanks * (kEpRanks - 1);
+        if (mode_ == EpP2pMode::Require && !all_p2p) {
+            if (verbose_) log_edges();
+            throw std::runtime_error("Dsv41Ep6Comm: B70_DSV41_EP_P2P=require but some edges are staged");
+        }
         if (!all_p2p) {
             recv_bytes_ = 2 * off_recv_[1];
             for (int r = 0; r < kEpRanks; ++r) {
@@ -3147,6 +3551,658 @@ private:
                 }
             }
         }
+    }
+};
+
+// =====================================================================================================
+// Part B2 — Dsv41EpComm: the four collective primitives for 1..8 ranks (Wave-22T Track A)
+// =====================================================================================================
+// Same transport rules as Dsv41Ep6Comm: the pull model through a dedicated exported exchange region per rank
+// (zeMemAllocDevice when it may be exported), Level Zero IPC on directed edges per EpP2pMode, and ordinary
+// 4096-byte aligned pageable host staging (ZERO malloc_host / mlock, every pageable copy waited) on any edge
+// without P2P. Every primitive is synchronous (its queues are drained on return) and moves bytes only; the
+// exchange folds each token's pre-weighted slots in global slot order 0..top_k-1 with the same combine kernels
+// as the six-rank path. So every rank count, P2P or staged, gives the same bits as n_ranks == 1.
+// n_ranks == 1 is the zero-IPC path: no exchange region, loader or host staging; handoffs and mirrors are a
+// no-op for the same pointer and one device copy otherwise; the expert callback writes straight into the slot
+// buffer, because a single rank's (token, slot)-ordered hits are exactly the global slots.
+struct Dsv41KvMirrorDst {
+    int rank = -1;
+    sycl::half* rows_dev = nullptr;  // [rows, 640] FP16 on `rank`
+    int32_t* cand_dev = nullptr;     // [cand_elems] on `rank`; may be null when cand_elems == 0
+};
+
+class Dsv41EpComm {
+public:
+    enum Primitive { kEmbdHandoff = 0, kOwnerState = 1, kMirror = 2, kExchange = 3 };
+    static constexpr int kMaxM = 1 << 16;
+    static constexpr int kMaxCand = 1 << 24;
+    static constexpr int kMaxMirrorRows = 1 << 20;
+
+    // exchange_moe / exchange_dspark callback (the Dsv41Ep6Comm contract):
+    //   void(int rank, const EpRankHit* hits, int n_hits, const float* rank_norm_x_dev /*[M, 5120]*/,
+    //        float* rank_hit_out_dev /*[n_hits, 5120]*/)
+    // hits[j].local_expert is rank-local; the global expert is plan().target_exp_offset[rank] (DSpark:
+    // dspark_exp_offset[rank]) + local_expert. Row j receives hits[j].weight * expert(token), enqueued on
+    // queue(rank) (in-order) or finished before returning.
+    Dsv41EpComm(const std::vector<sycl::queue*>& queues, const Dsv41PlacementPlan& plan, int max_M, int max_cand,
+                int mirror_chunk_rows = 4096, EpP2pMode mode = ep_p2p_mode_from_env(), bool verbose = true)
+        : plan_(plan), n_(plan.n_ranks), mode_(mode), max_M_(max_M), max_cand_(max_cand),
+          mirror_rows_(mirror_chunk_rows), verbose_(verbose) {
+        std::string err;
+        if (!plan.validate(&err)) throw std::invalid_argument("Dsv41EpComm: invalid placement plan: " + err);
+        if (queues.size() != static_cast<size_t>(n_))
+            throw std::invalid_argument("Dsv41EpComm: " + std::to_string(queues.size()) + " queues for a " +
+                                        std::to_string(n_) + "-rank plan");
+        if (max_M < 1 || max_M > kMaxM || max_cand < 0 || max_cand > kMaxCand || mirror_chunk_rows < 1 ||
+            mirror_chunk_rows > kMaxMirrorRows)
+            throw std::invalid_argument("Dsv41EpComm: need 1 <= max_M <= 65536, 0 <= max_cand <= 2^24 and "
+                                        "1 <= mirror_chunk_rows <= 2^20");
+        for (int r = 0; r < n_; ++r) {
+            sycl::queue* qp = queues[static_cast<size_t>(r)];
+            if (!qp) throw std::invalid_argument("Dsv41EpComm: null queue for rank " + std::to_string(r));
+            if (!qp->is_in_order()) throw std::invalid_argument("Dsv41EpComm: rank queue must be in-order");
+            q_[static_cast<size_t>(r)] = qp;
+        }
+        same_device_ = true;
+        for (int r = 1; r < n_; ++r) same_device_ &= q(r).get_device() == q(0).get_device();
+        layout();
+        try {
+            allocate_and_connect();
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    Dsv41EpComm(const Dsv41EpComm&) = delete;
+    Dsv41EpComm& operator=(const Dsv41EpComm&) = delete;
+    ~Dsv41EpComm() { release(); }
+
+    int n_ranks() const noexcept { return n_; }
+    const Dsv41PlacementPlan& plan() const noexcept { return plan_; }
+    sycl::queue& queue(int r) const {
+        check_rank(r, "queue");
+        return q(r);
+    }
+    EpP2pMode mode() const noexcept { return mode_; }
+    bool same_device() const noexcept { return same_device_; }
+    bool edge_p2p(int src, int dst) const noexcept {
+        return src >= 0 && dst >= 0 && src < n_ && dst < n_ && src != dst && peer_ok_[dst][src];
+    }
+    int edge_count() const noexcept { return n_ * (n_ - 1); }
+    int p2p_edge_count() const noexcept {
+        int n = 0;
+        for (int d = 0; d < n_; ++d)
+            for (int s = 0; s < n_; ++s) n += (s != d && peer_ok_[d][s]) ? 1 : 0;
+        return n;
+    }
+    size_t per_rank_bytes() const noexcept { return region_bytes_ + recv_bytes_; }
+    const EpPrimitiveStats& stats(int primitive) const { return stats_.at(static_cast<size_t>(primitive)); }
+
+    void log_edges(FILE* f = stderr) const {
+        std::fprintf(f, "[dsv41_epn] n=%d mode=%s same_device=%d p2p_edges=%d/%d %s\n", n_, ep_p2p_mode_name(mode_),
+                     same_device_ ? 1 : 0, p2p_edge_count(), edge_count(), plan_.describe().c_str());
+        for (int s = 0; s < n_; ++s)
+            for (int d = 0; d < n_; ++d)
+                if (s != d)
+                    std::fprintf(f, "[dsv41_epn]   edge %d->%d %s%s%s\n", s, d, peer_ok_[d][s] ? "p2p" : "staged",
+                                 edge_why_[d][s].empty() ? "" : " (",
+                                 edge_why_[d][s].empty() ? "" : (edge_why_[d][s] + ")").c_str());
+    }
+
+    // 1. Embedding rows [M, 5120] FP32 (e.g. plan().embd_owner -> block_owner[0]).
+    void handoff_embedding(int src_rank, int dst_rank, const float* src_dev, float* dst_dev, int M) {
+        check_rank(src_rank, "handoff_embedding");
+        check_rank(dst_rank, "handoff_embedding");
+        check_M(M, "handoff_embedding");
+        detail::require(src_dev && dst_dev, "handoff_embedding: null pointer");
+        const size_t bytes = static_cast<size_t>(M) * kEmbd * sizeof(float);
+        check_pair(src_rank, src_dev, dst_rank, dst_dev, bytes, "handoff_embedding: overlapping buffers");
+        const double t0 = now_s();
+        copy_edge(src_rank, dst_rank, src_dev, dst_dev, bytes, off_embd_, cap_embd_);
+        account(kEmbdHandoff, t0, bytes);
+    }
+
+    // 2. Owner change: FP32 HC streams [M, 20480] plus optional lagged pre-mix weights [M, 4].
+    void handoff_owner_state(int src_rank, int dst_rank, const float* src_streams_dev, const float* src_pre_dev,
+                             float* dst_streams_dev, float* dst_pre_dev, int M) {
+        check_rank(src_rank, "handoff_owner_state");
+        check_rank(dst_rank, "handoff_owner_state");
+        check_M(M, "handoff_owner_state");
+        detail::require(src_streams_dev && dst_streams_dev, "handoff_owner_state: null stream pointer");
+        detail::require(!src_pre_dev || dst_pre_dev, "handoff_owner_state: null dst_pre_dev with non-null src_pre_dev");
+        const size_t sb = static_cast<size_t>(M) * kStreamFloats * sizeof(float);
+        const size_t pb = static_cast<size_t>(M) * kHcStreams * sizeof(float);
+        const bool with_pre = src_pre_dev != nullptr;
+        check_pair(src_rank, src_streams_dev, dst_rank, dst_streams_dev, sb, "handoff_owner_state: overlapping streams");
+        if (with_pre) {
+            check_pair(src_rank, src_pre_dev, dst_rank, dst_pre_dev, pb, "handoff_owner_state: overlapping pre");
+            detail::require(!ranges_overlap_bytes(dst_streams_dev, sb, dst_pre_dev, pb) &&
+                                !ranges_overlap_bytes(src_streams_dev, sb, src_pre_dev, pb),
+                            "handoff_owner_state: streams and pre overlap");
+            if (same_dev(src_rank, dst_rank))
+                detail::require(!ranges_overlap_bytes(src_streams_dev, sb, dst_pre_dev, pb) &&
+                                    !ranges_overlap_bytes(src_pre_dev, pb, dst_streams_dev, sb),
+                                "handoff_owner_state: source and destination overlap");
+        }
+        const double t0 = now_s();
+        copy_edge(src_rank, dst_rank, src_streams_dev, dst_streams_dev, sb, off_streams_, cap_streams_);
+        if (with_pre) copy_edge(src_rank, dst_rank, src_pre_dev, dst_pre_dev, pb, off_pre_, cap_pre_);
+        account(kOwnerState, t0, sb + (with_pre ? pb : 0));
+    }
+
+    // 3. Compressed-KV mirror: rows [row_offset, row_offset + n_rows) x 640 FP16 plus cand_elems candidate IDs
+    //    from src_rank to every destination (one producer export / one D2H per chunk, shared by all readers).
+    //    For the model: src_rank = plan().kv_source20_owner(), destinations = plan().kv_mirror_ranks().
+    //    A destination on src_rank holding the source pointer itself is a no-op.
+    void mirror_kv_source(int src_rank, const sycl::half* src_rows_dev, const int32_t* src_cand_dev,
+                          const std::vector<Dsv41KvMirrorDst>& dsts, int row_offset, int n_rows, int cand_elems) {
+        check_rank(src_rank, "mirror_kv_source");
+        detail::require(row_offset >= 0 && n_rows >= 0, "mirror_kv_source: negative row range");
+        detail::require(cand_elems >= 0 && cand_elems <= max_cand_, "mirror_kv_source: cand_elems outside [0, max_cand]");
+        detail::require(n_rows == 0 || src_rows_dev, "mirror_kv_source: null source rows");
+        detail::require(cand_elems == 0 || src_cand_dev, "mirror_kv_source: null source candidates");
+        constexpr size_t row_bytes = kCompRowHalfs * sizeof(sycl::half);
+        const size_t byte_off = static_cast<size_t>(row_offset) * row_bytes;
+        const size_t nbytes = static_cast<size_t>(n_rows) * row_bytes;
+        const size_t cb = static_cast<size_t>(cand_elems) * sizeof(int32_t);
+        const auto* src_rows = reinterpret_cast<const uint8_t*>(src_rows_dev) + (n_rows ? byte_off : 0);
+        const auto* src_cand = reinterpret_cast<const uint8_t*>(src_cand_dev);
+        std::vector<FanDst> rows, cands;
+        uint32_t seen = 0;
+        for (const auto& d : dsts) {
+            check_rank(d.rank, "mirror_kv_source");
+            detail::require(!((seen >> d.rank) & 1u), "mirror_kv_source: duplicate destination rank");
+            seen |= 1u << d.rank;
+            detail::require(n_rows == 0 || d.rows_dev, "mirror_kv_source: null destination rows");
+            detail::require(cand_elems == 0 || d.cand_dev, "mirror_kv_source: null destination candidates");
+            if (nbytes) rows.push_back({d.rank, reinterpret_cast<uint8_t*>(d.rows_dev) + byte_off});
+            if (cb) cands.push_back({d.rank, reinterpret_cast<uint8_t*>(d.cand_dev)});
+        }
+        check_fanout(src_rank, src_rows, rows, nbytes, "mirror_kv_source: overlapping row buffers");
+        check_fanout(src_rank, src_cand, cands, cb, "mirror_kv_source: overlapping candidate buffers");
+        const double t0 = now_s();
+        fanout(src_rank, src_rows, rows, nbytes, off_rows_, cap_rows_);
+        fanout(src_rank, src_cand, cands, cb, off_cand_, cap_cand_);
+        size_t moved = 0;
+        for (const auto& d : rows) moved += (d.rank == src_rank && d.ptr == src_rows) ? 0 : nbytes;
+        for (const auto& d : cands) moved += (d.rank == src_rank && d.ptr == src_cand) ? 0 : cb;
+        account(kMirror, t0, moved);
+    }
+
+    // 4. Routed-expert dispatch + ordered combine. host_ids / host_weights are [M, 6] global target experts
+    //    (exchange_moe) or [M, 3] global DSpark experts (exchange_dspark); owner_norm_x_dev and owner_shexp_dev
+    //    (nullable) are [M, 5120] on owner_rank, owner_out_dev [M, 5120] on owner_rank. out[m] =
+    //    ((slot0 + slot1) + ...) + shexp (or + 0.0f), exactly combine_ep6_slots_cpu / combine_dspark_ep6_slots_cpu.
+    template <class Fn>
+    EpNRoutePlan exchange_moe(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
+                              const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
+                              float* owner_out_dev) {
+        return exchange_impl<kTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
+                                    owner_shexp_dev, owner_out_dev);
+    }
+
+    template <class Fn>
+    EpNRoutePlan exchange_dspark(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
+                                 const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
+                                 float* owner_out_dev) {
+        return exchange_impl<kDsparkTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
+                                          owner_shexp_dev, owner_out_dev);
+    }
+
+private:
+    struct RankBuf {
+        uint8_t* base = nullptr;
+        uint8_t* recv = nullptr;  // local only, never exported
+        bool ze_alloc = false;
+    };
+    struct FanDst {
+        int rank;
+        uint8_t* ptr;
+    };
+
+    Dsv41PlacementPlan plan_;
+    int n_;
+    EpP2pMode mode_;
+    int max_M_, max_cand_, mirror_rows_;
+    bool verbose_;
+    bool same_device_ = false;
+    std::array<sycl::queue*, kMaxEpRanks> q_{};
+#if defined(B70_DSV41_EP_HAS_L0)
+    // Declared before the import tables: the loader must outlive every zeMemCloseIpcHandle / zeMemFree call.
+    ZeDynLoader ze_loader_;
+    decltype(&zeDeviceCanAccessPeer) ze_can_peer_ = nullptr;
+    decltype(&zeMemGetIpcHandle) ze_get_ipc_ = nullptr;
+    decltype(&zeMemOpenIpcHandle) ze_open_ipc_ = nullptr;
+    decltype(&zeMemCloseIpcHandle) ze_close_ipc_ = nullptr;
+    decltype(&zeMemAllocDevice) ze_alloc_ = nullptr;
+    decltype(&zeMemFree) ze_free_ = nullptr;
+    std::array<ze_context_handle_t, kMaxEpRanks> zctx_{};
+    std::array<ze_device_handle_t, kMaxEpRanks> zdev_{};
+#endif
+    std::array<RankBuf, kMaxEpRanks> buf_{};
+    // import_[dst][src]: src's exchange region as dst reads it (IPC import, or src's pointer on a shared context).
+    std::array<std::array<uint8_t*, kMaxEpRanks>, kMaxEpRanks> import_{};
+    std::array<std::array<bool, kMaxEpRanks>, kMaxEpRanks> imported_ipc_{};
+    std::array<bool, kMaxEpRanks> exported_ipc_{};
+    bool peer_ok_[kMaxEpRanks][kMaxEpRanks] = {};
+    std::array<std::array<std::string, kMaxEpRanks>, kMaxEpRanks> edge_why_{};
+    std::array<PageAlignedBuffer<uint8_t>, kMaxEpRanks> host_stage_{};
+    size_t stage_bytes_ = 0;
+    size_t region_bytes_ = 0, recv_bytes_ = 0;
+    uint32_t tag_base_ = 0;
+    std::array<EpPrimitiveStats, 4> stats_{};
+    size_t off_embd_ = 0, off_streams_ = 0, off_pre_ = 0, off_x_ = 0, off_hit_ = 0, off_gather_ = 0, off_rows_ = 0,
+           off_cand_ = 0;
+    size_t cap_embd_ = 0, cap_streams_ = 0, cap_pre_ = 0, cap_hit_ = 0, cap_rows_ = 0, cap_cand_ = 0;
+    static constexpr size_t kTagBytes = 256;
+    static constexpr size_t kMaxStageBytes = size_t{16} << 20;
+
+    sycl::queue& q(int r) const { return *q_[static_cast<size_t>(r)]; }
+    uint8_t* own(int r) const { return buf_[static_cast<size_t>(r)].base; }
+    const uint8_t* peer(int dst, int src) const { return import_[static_cast<size_t>(dst)][static_cast<size_t>(src)]; }
+    uint8_t* stage(int r) { return host_stage_[static_cast<size_t>(r)].data(); }
+    bool same_dev(int a, int b) const { return a == b || q(a).get_device() == q(b).get_device(); }
+    uint32_t rank_tag(int r) const noexcept {
+        return 0xE8000000u ^ ((tag_base_ + static_cast<uint32_t>(r)) * 0x9E3779B1u);
+    }
+
+    void check_rank(int r, const char* who) const {
+        if (r < 0 || r >= n_)
+            throw std::invalid_argument(std::string(who) + ": rank outside [0, " + std::to_string(n_) + ")");
+    }
+    void check_M(int M, const char* who) const {
+        if (M < 1 || M > max_M_) throw std::invalid_argument(std::string(who) + ": M outside [1, max_M]");
+    }
+    // Same-pointer self copies are no-ops; anything else on one device must not overlap.
+    void check_pair(int sr, const void* s, int dr, const void* d, size_t bytes, const char* msg) const {
+        if (sr == dr && s == d) return;
+        if (same_dev(sr, dr)) detail::require(!ranges_overlap_bytes(s, bytes, d, bytes), msg);
+    }
+    void check_fanout(int src, const uint8_t* sp, const std::vector<FanDst>& dsts, size_t bytes, const char* msg) const {
+        for (size_t i = 0; i < dsts.size(); ++i) {
+            check_pair(src, sp, dsts[i].rank, dsts[i].ptr, bytes, msg);
+            for (size_t j = 0; j < i; ++j)
+                if (same_dev(dsts[i].rank, dsts[j].rank))
+                    detail::require(!ranges_overlap_bytes(dsts[i].ptr, bytes, dsts[j].ptr, bytes), msg);
+        }
+    }
+    void account(int p, double t0, size_t bytes) {
+        auto& s = stats_[static_cast<size_t>(p)];
+        ++s.calls;
+        s.seconds += now_s() - t0;
+        s.bytes += bytes;
+    }
+    void log(const std::string& msg) const {
+        if (verbose_) std::fprintf(stderr, "[dsv41_epn] %s\n", msg.c_str());
+    }
+
+    void layout() {
+        const size_t M = static_cast<size_t>(max_M_);
+        const auto al = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+        const size_t row = static_cast<size_t>(kEmbd) * sizeof(float);
+        cap_embd_ = M * row;
+        cap_streams_ = M * kStreamFloats * sizeof(float);
+        cap_pre_ = M * kHcStreams * sizeof(float);
+        cap_hit_ = static_cast<size_t>(kTopK) * M * row;
+        cap_rows_ = static_cast<size_t>(mirror_rows_) * kCompRowHalfs * sizeof(sycl::half);
+        cap_cand_ = std::max<size_t>(1, static_cast<size_t>(max_cand_)) * sizeof(int32_t);
+        size_t o = kTagBytes;
+        if (n_ == 1) {  // only the slot buffer the callback writes into
+            off_gather_ = o;
+            region_bytes_ = al(o + cap_hit_);
+            return;
+        }
+        off_embd_ = o; o = al(o + cap_embd_);
+        off_streams_ = o; o = al(o + cap_streams_);
+        off_pre_ = o; o = al(o + cap_pre_);
+        off_x_ = o; o = al(o + cap_embd_);
+        off_hit_ = o; o = al(o + cap_hit_);
+        off_gather_ = o; o = al(o + cap_hit_);
+        off_rows_ = o; o = al(o + cap_rows_);
+        off_cand_ = o; o = al(o + cap_cand_);
+        region_bytes_ = o;
+        stage_bytes_ = std::min(kMaxStageBytes, std::max({cap_embd_, cap_streams_, cap_hit_, cap_rows_, cap_cand_}));
+    }
+
+    void allocate_and_connect() {
+        if (n_ == 1) {
+            buf_[0].base = static_cast<uint8_t*>(sycl::malloc_device(region_bytes_, q(0)));
+            if (!buf_[0].base) throw std::runtime_error("Dsv41EpComm: malloc_device failed on rank 0");
+            if (verbose_) log_edges();
+            return;
+        }
+        for (int r = 0; r < n_; ++r) host_stage_[static_cast<size_t>(r)].resize(stage_bytes_);
+        bool want_ipc = false;
+        for (int d = 0; d < n_; ++d) {
+            for (int s = 0; s < n_; ++s) {
+                if (s == d) continue;
+                if (mode_ == EpP2pMode::Off) { edge_why_[d][s] = "B70_DSV41_EP_P2P=0"; continue; }
+                if (q(s).get_context() == q(d).get_context()) continue;  // shared context below
+                if (mode_ == EpP2pMode::Auto && q(s).get_device() == q(d).get_device()) {
+                    edge_why_[d][s] = "same physical device (auto)";
+                    continue;
+                }
+                want_ipc = true;
+            }
+        }
+#if defined(B70_DSV41_EP_HAS_L0)
+        bool ipc_api = false;
+        if (want_ipc) {
+            ze_can_peer_ = ze_loader_.symbol<decltype(&zeDeviceCanAccessPeer)>("zeDeviceCanAccessPeer");
+            ze_get_ipc_ = ze_loader_.symbol<decltype(&zeMemGetIpcHandle)>("zeMemGetIpcHandle");
+            ze_open_ipc_ = ze_loader_.symbol<decltype(&zeMemOpenIpcHandle)>("zeMemOpenIpcHandle");
+            ze_close_ipc_ = ze_loader_.symbol<decltype(&zeMemCloseIpcHandle)>("zeMemCloseIpcHandle");
+            ze_alloc_ = ze_loader_.symbol<decltype(&zeMemAllocDevice)>("zeMemAllocDevice");
+            ze_free_ = ze_loader_.symbol<decltype(&zeMemFree)>("zeMemFree");
+            ipc_api = ze_loader_ && ze_can_peer_ && ze_get_ipc_ && ze_open_ipc_ && ze_close_ipc_ && ze_alloc_ && ze_free_;
+            for (int r = 0; ipc_api && r < n_; ++r) {
+                if (q(r).get_backend() != sycl::backend::ext_oneapi_level_zero) { ipc_api = false; break; }
+                zctx_[size_t(r)] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q(r).get_context());
+                zdev_[size_t(r)] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q(r).get_device());
+            }
+            if (!ipc_api) log("Level Zero IPC unavailable; all cross-context edges staged");
+        }
+#else
+        if (want_ipc) log("built without Level Zero headers; cross-context edges staged");
+#endif
+        for (int r = 0; r < n_; ++r) {
+            RankBuf& b = buf_[static_cast<size_t>(r)];
+#if defined(B70_DSV41_EP_HAS_L0)
+            if (ipc_api) {
+                ze_device_mem_alloc_desc_t desc{};
+                desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+                void* p = nullptr;
+                if (ze_alloc_(zctx_[size_t(r)], &desc, region_bytes_, 4096, zdev_[size_t(r)], &p) != ZE_RESULT_SUCCESS || !p)
+                    throw std::runtime_error("Dsv41EpComm: zeMemAllocDevice failed on rank " + std::to_string(r));
+                b.base = static_cast<uint8_t*>(p);
+                b.ze_alloc = true;
+                continue;
+            }
+#endif
+            b.base = static_cast<uint8_t*>(sycl::malloc_device(region_bytes_, q(r)));
+            if (!b.base) throw std::runtime_error("Dsv41EpComm: malloc_device failed on rank " + std::to_string(r));
+        }
+        static std::atomic<uint32_t> next_tag{1};
+        tag_base_ = next_tag.fetch_add(kMaxEpRanks, std::memory_order_relaxed);
+        for (int r = 0; r < n_; ++r) {
+            const uint32_t tag = rank_tag(r);
+            q(r).memset(own(r), 0, region_bytes_);
+            q(r).memcpy(own(r), &tag, sizeof(tag));
+            q(r).wait_and_throw();
+        }
+        for (int d = 0; d < n_; ++d) {
+            for (int s = 0; s < n_; ++s) {
+                import_[d][s] = (s == d) ? own(s) : nullptr;
+                if (s == d || mode_ == EpP2pMode::Off) continue;
+                if (q(s).get_context() == q(d).get_context()) {
+                    import_[d][s] = own(s);
+                    peer_ok_[d][s] = true;
+                    edge_why_[d][s] = "shared context";
+                }
+            }
+        }
+#if defined(B70_DSV41_EP_HAS_L0)
+        if (ipc_api) connect_ipc();
+#endif
+        // Verify every non-staged edge by reading the producer's tag through the reader's pointer.
+        for (int d = 0; d < n_; ++d) {
+            for (int s = 0; s < n_; ++s) {
+                if (s == d || !peer_ok_[d][s]) continue;
+                uint32_t got = 0;
+                q(d).memcpy(&got, import_[d][s], sizeof(got));
+                q(d).wait_and_throw();
+                if (got != rank_tag(s)) {
+                    peer_ok_[d][s] = false;
+                    edge_why_[d][s] = "import tag mismatch";
+                }
+            }
+        }
+        if (mode_ == EpP2pMode::Require && p2p_edge_count() != edge_count()) {
+            if (verbose_) log_edges();
+            throw std::runtime_error("Dsv41EpComm: B70_DSV41_EP_P2P=require but " +
+                                     std::to_string(edge_count() - p2p_edge_count()) + " edges are staged");
+        }
+        if (p2p_edge_count() != edge_count()) {
+            recv_bytes_ = cap_hit_;
+            for (int r = 0; r < n_; ++r) {
+                auto& b = buf_[size_t(r)];
+                b.recv = sycl::malloc_device<uint8_t>(recv_bytes_, q(r));
+                if (!b.recv) throw std::runtime_error("Dsv41EpComm: receive allocation failed on rank " + std::to_string(r));
+            }
+        }
+        if (verbose_) log_edges();
+    }
+
+#if defined(B70_DSV41_EP_HAS_L0)
+    void connect_ipc() {
+        for (int s = 0; s < n_; ++s) {
+            bool needed = false;
+            for (int d = 0; d < n_; ++d) needed |= d != s && !peer_ok_[d][s] && edge_why_[d][s].empty();
+            if (!needed) continue;
+            ze_ipc_mem_handle_t h{};
+            if (ze_get_ipc_(zctx_[size_t(s)], own(s), &h) != ZE_RESULT_SUCCESS) {
+                for (int d = 0; d < n_; ++d)
+                    if (d != s && edge_why_[d][s].empty()) edge_why_[d][s] = "zeMemGetIpcHandle failed";
+                continue;
+            }
+            exported_ipc_[static_cast<size_t>(s)] = true;
+            for (int d = 0; d < n_; ++d) {
+                if (d == s || peer_ok_[d][s] || !edge_why_[d][s].empty()) continue;
+                ze_bool_t can = 0;
+                if (ze_can_peer_(zdev_[size_t(d)], zdev_[size_t(s)], &can) != ZE_RESULT_SUCCESS || !can) {
+                    edge_why_[d][s] = "zeDeviceCanAccessPeer=0";
+                    continue;
+                }
+                void* mapped = nullptr;
+                if (ze_open_ipc_(zctx_[size_t(d)], zdev_[size_t(d)], h, 0, &mapped) != ZE_RESULT_SUCCESS || !mapped) {
+                    edge_why_[d][s] = "zeMemOpenIpcHandle failed";
+                    continue;
+                }
+                if (static_cast<uint8_t*>(mapped) == own(d)) {
+                    (void)ze_close_ipc_(zctx_[size_t(d)], mapped);
+                    edge_why_[d][s] = "IPC import aliased local buffer";
+                    continue;
+                }
+                import_[d][s] = static_cast<uint8_t*>(mapped);
+                imported_ipc_[d][s] = true;
+                peer_ok_[d][s] = true;
+                edge_why_[d][s] = "ipc";
+            }
+        }
+    }
+#endif
+
+    void release() noexcept {
+        for (int r = 0; r < n_ && r < kMaxEpRanks; ++r) {
+            if (q_[static_cast<size_t>(r)]) {
+                try { q(r).wait_and_throw(); } catch (...) {}
+            }
+        }
+        for (int d = 0; d < kMaxEpRanks; ++d) {
+            for (int s = 0; s < kMaxEpRanks; ++s) {
+#if defined(B70_DSV41_EP_HAS_L0)
+                if (imported_ipc_[d][s] && import_[d][s] && ze_close_ipc_) (void)ze_close_ipc_(zctx_[size_t(d)], import_[d][s]);
+#endif
+                imported_ipc_[d][s] = false;
+                import_[d][s] = nullptr;
+                peer_ok_[d][s] = false;
+            }
+        }
+        for (int r = 0; r < kMaxEpRanks; ++r) {
+            RankBuf& b = buf_[static_cast<size_t>(r)];
+            if (b.recv) {
+                try { sycl::free(b.recv, q(r)); } catch (...) {}
+                b.recv = nullptr;
+            }
+            if (!b.base) {
+                exported_ipc_[static_cast<size_t>(r)] = false;
+                continue;
+            }
+#if defined(B70_DSV41_EP_HAS_L0)
+            if (b.ze_alloc) {
+                // Clear the tag first so a stale importer-cache mapping can never pass a later tag check.
+                try {
+                    q(r).memset(b.base, 0, sizeof(uint32_t));
+                    q(r).wait_and_throw();
+                } catch (...) {}
+                if (ze_free_) (void)ze_free_(zctx_[size_t(r)], b.base);
+#if defined(__linux__)
+                // As in Dsv41Ep6Comm::release: park the retired dma-buf FD slot (capped at 128 per process).
+                if (exported_ipc_[static_cast<size_t>(r)]) {
+                    static std::atomic<int> parked_ipc_fds{0};
+                    if (parked_ipc_fds.fetch_add(1, std::memory_order_relaxed) < 128)
+                        (void)::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                    else
+                        parked_ipc_fds.fetch_sub(1, std::memory_order_relaxed);
+                }
+#endif
+                exported_ipc_[static_cast<size_t>(r)] = false;
+                b.base = nullptr;
+                b.ze_alloc = false;
+                continue;
+            }
+#endif
+            exported_ipc_[static_cast<size_t>(r)] = false;
+            try { sycl::free(b.base, q(r)); } catch (...) {}
+            b.base = nullptr;
+        }
+        for (auto& h : host_stage_) h.reset();
+    }
+
+    // Pageable host bounce: D2H wait, H2D wait, chunk by chunk.
+    void copy_staged(int src, int dst, const uint8_t* s, uint8_t* d, size_t bytes) {
+        uint8_t* h = stage(src);
+        for (size_t off = 0; off < bytes; off += stage_bytes_) {
+            const size_t n = std::min(stage_bytes_, bytes - off);
+            q(src).memcpy(h, s + off, n);
+            q(src).wait_and_throw();
+            q(dst).memcpy(d + off, h, n);
+            q(dst).wait_and_throw();
+        }
+    }
+
+    // One source to several ranks. Local destinations: same pointer -> nothing, else one device copy. P2P
+    // readers pull each region-sized chunk from the producer's export (producer-ready / reader-done waits);
+    // staged readers share one D2H per staging chunk.
+    void fanout(int src, const uint8_t* sp, const std::vector<FanDst>& dsts, size_t bytes, size_t region_off,
+                size_t region_cap) {
+        if (!bytes || dsts.empty()) return;
+        bool local = false, p2p = false, staged = false;
+        for (const auto& d : dsts) {
+            if (d.rank == src) {
+                if (d.ptr != sp) {
+                    q(src).memcpy(d.ptr, sp, bytes);
+                    local = true;
+                }
+            } else {
+                (peer_ok_[d.rank][src] ? p2p : staged) = true;
+            }
+        }
+        if (local) q(src).wait_and_throw();
+        if (p2p) {
+            for (size_t off = 0; off < bytes; off += region_cap) {
+                const size_t n = std::min(region_cap, bytes - off);
+                q(src).memcpy(own(src) + region_off, sp + off, n);
+                q(src).wait_and_throw();
+                for (const auto& d : dsts) {
+                    if (d.rank == src || !peer_ok_[d.rank][src]) continue;
+                    q(d.rank).memcpy(d.ptr + off, peer(d.rank, src) + region_off, n);
+                    q(d.rank).wait_and_throw();
+                }
+            }
+        }
+        if (staged) {
+            uint8_t* h = stage(src);
+            for (size_t off = 0; off < bytes; off += stage_bytes_) {
+                const size_t n = std::min(stage_bytes_, bytes - off);
+                q(src).memcpy(h, sp + off, n);
+                q(src).wait_and_throw();
+                for (const auto& d : dsts) {
+                    if (d.rank == src || peer_ok_[d.rank][src]) continue;
+                    q(d.rank).memcpy(d.ptr + off, h, n);
+                    q(d.rank).wait_and_throw();
+                }
+            }
+        }
+    }
+
+    void copy_edge(int src, int dst, const void* s, void* d, size_t bytes, size_t region_off, size_t region_cap) {
+        fanout(src, static_cast<const uint8_t*>(s), {FanDst{dst, static_cast<uint8_t*>(d)}}, bytes, region_off,
+               region_cap);
+    }
+
+    template <int TopK, class Fn>
+    EpNRoutePlan exchange_impl(int owner, int M, const float* x, const int32_t* ids, const float* w, Fn& run_local,
+                               const float* shexp, float* out) {
+        static_assert(TopK == kTopK || TopK == kDsparkTopK);
+        const char* name = TopK == kTopK ? "exchange_moe" : "exchange_dspark";
+        check_rank(owner, name);
+        check_M(M, name);
+        detail::require(x && out && ids && w, "Dsv41EpComm exchange: null pointer");
+        const size_t row = static_cast<size_t>(kEmbd) * sizeof(float);
+        const size_t nb = static_cast<size_t>(M) * row;
+        detail::require(!ranges_overlap_bytes(out, nb, x, nb) && !ranges_overlap_bytes(out, nb, shexp, shexp ? nb : 0),
+                        "Dsv41EpComm exchange: output overlaps norm_x or shexp");
+        EpNRoutePlan plan = build_epn_route_plan(plan_, ids, w, M, TopK == kDsparkTopK);
+        const size_t slots = static_cast<size_t>(M) * TopK;
+        const double t0 = now_s();
+        auto& qo = q(owner);
+        uint8_t* gather = own(owner) + off_gather_;  // [M, TopK, 5120] slot-major per token
+        const auto active = [&](int r) { return !plan.rank_hits[size_t(r)].empty(); };
+        try {
+            if (n_ == 1) {
+                // A single rank's hits are every slot in (token, slot) order: hit j IS slot j.
+                const auto& hits = plan.rank_hits[0];
+                detail::require(hits.size() == slots, "Dsv41EpComm exchange: single-rank plan lost a slot");
+                run_local(0, hits.data(), static_cast<int>(hits.size()), x, reinterpret_cast<float*>(gather));
+            } else {
+                std::vector<FanDst> xd;
+                for (int r = 0; r < n_; ++r)
+                    if (r != owner && active(r)) xd.push_back({r, own(r) + off_x_});
+                fanout(owner, reinterpret_cast<const uint8_t*>(x), xd, nb, off_x_, cap_embd_);
+                for (int r = 0; r < n_; ++r) {
+                    if (!active(r)) continue;
+                    const auto& hits = plan.rank_hits[size_t(r)];
+                    const float* xr = r == owner ? x : reinterpret_cast<const float*>(own(r) + off_x_);
+                    run_local(r, hits.data(), static_cast<int>(hits.size()), xr,
+                              reinterpret_cast<float*>(own(r) + off_hit_));
+                }
+                for (int r = 0; r < n_; ++r)
+                    if (active(r)) q(r).wait_and_throw();
+                if (plan.total_hits() < slots) qo.memset(gather, 0, slots * row);
+                for (int r = 0; r < n_; ++r) {
+                    if (!active(r)) continue;
+                    const auto& hits = plan.rank_hits[size_t(r)];
+                    const uint8_t* src = own(owner) + off_hit_;
+                    if (r != owner && peer_ok_[owner][r]) {
+                        src = peer(owner, r) + off_hit_;
+                    } else if (r != owner) {
+                        uint8_t* recv = buf_[size_t(owner)].recv;
+                        copy_staged(r, owner, own(r) + off_hit_, recv, hits.size() * row);
+                        src = recv;
+                    }
+                    visit_ep6_gather_copies(hits, true, [&](size_t j, size_t slot, size_t count) {
+                        qo.memcpy(gather + slot * row, src + j * row, count * row);
+                    }, TopK);
+                    qo.wait_and_throw();
+                }
+            }
+            const auto* slot_rows = reinterpret_cast<const float*>(gather);
+            if constexpr (TopK == kDsparkTopK)
+                launch_dspark_ep6_combine(qo, slot_rows, shexp, out, M);
+            else
+                launch_ep6_combine(qo, slot_rows, shexp, out, M);
+            qo.wait_and_throw();
+        } catch (...) {
+            for (int r = 0; r < n_; ++r) {
+                try { q(r).wait_and_throw(); } catch (...) {}
+            }
+            throw;
+        }
+        account(kExchange, t0, plan.total_hits() * row);
+        return plan;
     }
 };
 
