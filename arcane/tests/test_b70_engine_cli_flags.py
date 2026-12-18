@@ -32,13 +32,16 @@ def host_source():
     speed_start = src.index("int speed_topk_cfg =")
     speed_end = src.index(";", src.index("float speed_delta_cfg =", speed_start)) + 1
     speed_defaults = src[speed_start:speed_end]
+    # Dispatch also uses the EP policy state declared before the omitted serve lambda.
+    ep_start = src.index("b70::dsv41_ep::EpP2pMode dsv41_ep_mode =")
+    ep_default = src[ep_start:src.index(";", ep_start) + 1]
     lookup_check = src[src.index("const bool lfm ="):src.index("\n#ifndef B70_XE_LPG\n    if (is_inkling2_arch")]
     dsv41_check = src[src.index("int dsv41_spec_k = 0;"):src.index("#if defined(__linux__)\n        // Live free VRAM")] + "    }\n"
     dispatch_check = src[src.index("int gemma_mtp_k = 0;"):src.index("#if defined(__linux__)\n    if (mtp_min_nd_cli > 0)")]
     start = src.index("auto t0 =", src.index("auto run_loaded ="))
     generation = src[start:src.index('std::printf("TOKENS ', start)]
     # Echo the prompt's first token so a prompt of 2 gives immediate EOS. Each timed interval is 10 ms.
-    return parser + r"""
+    return parser + "\n    " + ep_default + r"""
     if (const char* ta = std::getenv("TEST_DETECTED_ARCH"); ta && *ta) {
         const std::string detected_arch(ta);
         const std::string cards_joined = "0";

@@ -13,17 +13,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v2.1-universal"
-TAG="arcane-v2.1-universal"
-INK_VER="native-v2.1"
+VERSION="v2.3-universal"
+TAG="arcane-v2.3-universal"
+INK_VER="native-v2.3"
 INK_COMMIT="native-unified"
-UNIV_VER="v2.1"
+UNIV_VER="v2.3"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
 INK_SRC_DIR=""
 UNIV_BIN="$REPO_ROOT/arcane/build/b70_engine"
-OUT_DIR="/tmp/arcane-v2.1-dist"
+OUT_DIR="/tmp/arcane-v2.3-dist"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -342,6 +342,7 @@ manifest = {
             "version": univ_ver,
             "architectures": ["qwen4exp", "inkling2", "inkling2_loop", "qwen35", "qwen35moe", "gemma4", "glm4moelite", "deepseek2", "deepseek41", "lfm3", "lfm2", "lfm2moe", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5"],
             "tensor_parallel": [1, 2, 4, 6],
+            "expert_parallel": [1, 2, 3, 4, 5, 6, 7, 8],
             "wide_batch_max_slots": 64,
             "continuous_wide_batching": True,
             "multi_replica_dp": True,
@@ -355,7 +356,7 @@ manifest = {
             "xmx_dpas_prefill": True,
             "local_tts_audio": (stage / "serve" / "tts_helper_server.py").is_file(),
             "local_asr_audio": (stage / "serve" / "audio_helper_server.py").is_file(),
-            "supported_quants": ["XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "Q2_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "PTQ1_0", "PQ2_0", "NVFP4", "F16", "BF16", "F32"],
+            "supported_quants": ["XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "Q2_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "PTQ1_0", "PQ2_0", "NVFP4", "MXFP4", "MXFP8", "F16", "BF16", "F32"],
             "binary": "bin/arcane",
             "compat_symlinks": ["bin/b70_engine"],
             "server": "serve/universal_server.py",

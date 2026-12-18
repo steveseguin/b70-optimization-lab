@@ -15,6 +15,7 @@
   - icpx -fsyntax-only on all unified TUs + b70_engine.cpp.
 """
 import concurrent.futures
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -170,6 +171,40 @@ class W22YQuantCompat(unittest.TestCase):
         has(gemma4, "case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_MXFP4:")
         has(dense, "case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_MXFP4:")
         print("SOURCE_CONTRACT_OK", flush=True)
+
+    def test_iquant_tables_match_upstream(self):
+        # ggml-common.h at llama.cpp b12588 (184862801a8747ca9fc0a84501419581aa9d37aa).
+        # Hash unsigned entries in source order at their declared width, little-endian.
+        # Keep this independent of the decoder and its shared tables, and offline.
+        expected = {
+            "kmask_iq2xs": (8, 1,
+                "5ac9831b2e30eb285ef34f8501620f878432d5c04331ad1ae47f977a83ba41a5"),
+            "ksigns_iq2xs": (128, 1,
+                "a76742a603f8beca5212ecce0f1f02f11a4887fd2f7c8b15aca0ea3eb3380c31"),
+            "iq2xxs_grid": (256, 8,
+                "05826b5d3e472a3a78f196be62ac78acf81df0f909626e12ab9fa2a5d490dd54"),
+            "iq2xs_grid": (512, 8,
+                "06e47aaca60b4dc1d9b5a3f34540437058a6b142b4d7a59d5ded769b4d1bf1de"),
+            "iq2s_grid": (1024, 8,
+                "e1aa1473412b0552c2174c30ef22ab4073f6a181b85a17056e8249bd2932fd88"),
+            "iq3xxs_grid": (256, 4,
+                "46e35f5a997efdee6c99ce57854c8a0d4f0ff8ca57e5e8a60c0793ea580acf5d"),
+            "iq3s_grid": (512, 4,
+                "bd1af4945a1717c65610b0284e4628b9a1ba3b306fae3a06f6e5f597356e349f"),
+            "iq1s_grid": (2048, 8,
+                "07540ffc1aeaf6ad4d97e96b0fcc765aae39671d4ae4a27bbd0e796fde167c6a"),
+        }
+        source = GGUF.read_text()
+        for name, (count, width, digest) in expected.items():
+            with self.subTest(table=name):
+                match = re.search(rf"\b{name}\s*\[\d+\]\s*=\s*\{{(.*?)\}}\s*;", source, re.S)
+                self.assertIsNotNone(match, f"missing lookup table {name}")
+                initializer = re.sub(r"//[^\n]*|/\*.*?\*/", "", match[1], flags=re.S)
+                values = [int(value.strip().rstrip("uUlL"), 0)
+                          for value in initializer.split(",") if value.strip()]
+                self.assertEqual(len(values), count)
+                actual = sha256(b"".join(value.to_bytes(width, "little") for value in values)).hexdigest()
+                self.assertEqual(actual, digest)
 
     def test_check(self):
         pred = self.root / "w22y_dsv41_pred.inc"
