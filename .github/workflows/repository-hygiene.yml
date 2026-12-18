@@ -703,15 +703,20 @@ jobs:
         working-directory: arcane
         timeout-minutes: 2
         run: python3 -B tests/test_gemma4_w23c_exact_prefix_257.py
+      - name: Test Gemma4 E4B SWA ring and batched VMM reset on CPU
+        working-directory: arcane
+        timeout-minutes: 3
+        run: python3 -B tests/test_gemma4_w23e_e4b_swa_ring_242.py
       - name: Test Inkling snapshot and cache behavior on CPU
         working-directory: arcane
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: |
           python3 -B tests/test_inkling2_short_context_ring.py
           python3 -B tests/test_inkling2_snapshot_capture.py
           python3 -B tests/test_inkling_cache_prefix.py
           python3 -B tests/test_inkling2_w23c_232_187.py
           python3 -B tests/test_inkling2_w23d_swa_tail_191.py
+          python3 -B tests/test_inkling2_w23e_v_waits_184.py
       - name: Test Qwen4 PLE owner and shard behavior on CPU
         working-directory: arcane
         timeout-minutes: 2
@@ -723,8 +728,10 @@ jobs:
           done
       - name: Test LFM3 paged-KV reset on CPU
         working-directory: arcane
-        timeout-minutes: 2
-        run: python3 -B tests/test_lfm3_vmm_reset.py
+        timeout-minutes: 3
+        run: |
+          python3 -B tests/test_lfm3_vmm_reset.py
+          python3 -B tests/test_lfm3_w23e_vmm_231_227.py
       - name: Test Qwen4 host snapshot copy cleanup on CPU
         working-directory: arcane
         timeout-minutes: 2

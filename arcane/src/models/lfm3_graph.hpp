@@ -21,6 +21,7 @@
 #include "lfm3_rope_reuse.hpp"
 #include "lfm3_scale_fold.hpp"
 #include "lfm3_vmm_zero_opt.hpp"
+#include "lfm3_vmm_keep_227.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -755,29 +756,47 @@ public:
         lookup_.clear();
         lookup_hist_.clear();
         hc.on_reset();
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        const bool recovery = !vmm_healthy_;
+        // Invalidate before even submitting the clears: memset itself can throw.
+        vmm_healthy_ = false;
+        if (vmm_kv) vmm_committed_pos = 0;
+#endif
         for (const Layer& lw : layers) {
             if (lw.conv_state)
                 dev->q.memset(lw.conv_state, 0, sizeof(float) * static_cast<size_t>(d_conv()) * cfg.n_embd);
         }
 #if defined(B70_HAS_L0_BCS_INTEROP)
-        // Experimental: the pool retains a copy of dev->q. Both convolution
-        // clears above and all accesses to these mappings are ordered on it.
-        static const bool batch_vmm_reset = [] {
-            const char* flag = std::getenv("B70_LFM3_BATCH_VMM_RESET");
-            return flag && flag[0] == '1' && flag[1] == '\0';
-        }();
-        if (vmm_kv && batch_vmm_reset) {
-            vmm_committed_pos = 0;  // also invalidate the prefix if unmapping throws
-            vmm_kv->release_all_slots();
+        if (!vmm_kv) {
+            dev->q.wait_and_throw();
+            vmm_healthy_ = true;
             return;
         }
-#endif
-        dev->q.wait_and_throw();
-#if defined(B70_HAS_L0_BCS_INTEROP)
-        if (vmm_kv) {
-            vmm_committed_pos = 0;
+        const bool keep1 = !recovery && lfm3_vmm_keep::keep_first_page_enabled();
+        const bool batch = !keep1 && lfm3_vmm_keep::batch_reset_enabled();
+        const bool stats = lfm3_vmm_keep::stats_enabled();
+        const size_t before = stats ? lfm3_vmm_keep::mapped_before_reset(*vmm_kv) : 0;
+        if (keep1) {
+            dev->q.wait_and_throw();
+            const size_t page = vmm_kv->page_size();
+            for (int s = 0; s < vmm_slots; ++s) vmm_kv->release_slot(s, page);
+            size_t min_bytes = std::numeric_limits<size_t>::max();
+            for (int s = 0; s < vmm_slots; ++s)
+                min_bytes = std::min(min_bytes, vmm_kv->committed_bytes(s));
+            vmm_committed_pos = (vmm_slots > 0 && vmm_row_bytes > 0)
+                                    ? int(std::min<size_t>(max_ctx, min_bytes / vmm_row_bytes))
+                                    : 0;
+        } else if (batch) {
+            // The pool drains a copy of dev->q, including the convolution clears.
+            vmm_kv->release_all_slots();
+        } else {
+            dev->q.wait_and_throw();
             for (int s = 0; s < vmm_slots; ++s) vmm_kv->release_slot(s);
         }
+        vmm_healthy_ = true;
+        if (stats) lfm3_vmm_keep::trace(*vmm_kv, "reset", !recovery, keep1, batch, vmm_committed_pos, before);
+#else
+        dev->q.wait_and_throw();
 #endif
     }
 
@@ -809,6 +828,9 @@ public:
     bool supports_host_prefill() const override { return hc.active(1) || vision_; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        lfm3_vmm_keep::HealthGuard health(vmm_healthy_);
+#endif
         const int start = cur_pos;
         if (lookup_draft_k_ > 0 && tokens && n <= size_t(max_ctx - start)) lookup_hist_.reserve(size_t(start) + n);
         struct PrefillGuard {
@@ -845,6 +867,9 @@ public:
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
     void finish_request() override {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        lfm3_vmm_keep::HealthGuard health(vmm_healthy_);
+#endif
         if (!seq_had_picture_ && hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
     }
 
@@ -1036,6 +1061,9 @@ public:
     }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        lfm3_vmm_keep::HealthGuard health(vmm_healthy_);
+#endif
         if (json_engine_ && json_engine_->stopped()) return -1;
         forward_rows(tokens, M, compute_logits ? 1 : 0, false);
         int32_t next = -1;
@@ -1053,6 +1081,9 @@ public:
 
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
                          int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids) override {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        lfm3_vmm_keep::HealthGuard health(vmm_healthy_);
+#endif
         out_tokens.clear();
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
@@ -1241,13 +1272,19 @@ private:
 
     void ensure_vmm_kv(int end_pos) {
 #if defined(B70_HAS_L0_BCS_INTEROP)
+        // This prefix describes backing, never valid tokens. Both clear modes
+        // write K/V from cur_pos before attention reads them on the same queue.
         if (!vmm_kv || end_pos <= vmm_committed_pos) return;
 #if defined(SYCL_LANGUAGE_VERSION) && !defined(B70_SHARED_HOST_ONLY)
+        lfm3_vmm_keep::HealthGuard health(vmm_healthy_);
         const auto cfg = lfm3_vmm_zero::config_from_env();
         lfm3_vmm_zero::grow(*vmm_kv, vmm_slots, vmm_row_bytes, max_ctx, end_pos, vmm_committed_pos, cfg,
             [&](int slot, size_t before, size_t mapped, lfm3_vmm_zero::Poison mode) {
                 lfm3_vmm_zero::poison_new(dev->q, vmm_kv->slot_ptr(slot), before, mapped, mode);
             });
+        if (lfm3_vmm_keep::stats_enabled())
+            lfm3_vmm_keep::trace(*vmm_kv, "grow", true, lfm3_vmm_keep::keep_first_page_enabled(),
+                                 lfm3_vmm_keep::batch_reset_enabled(), vmm_committed_pos);
 #else
         // Non-SYCL host extraction harnesses use a minimal pool without queue
         // or rollback APIs; retain their original default-clear state model.
@@ -1770,6 +1807,7 @@ private:
     size_t vmm_row_bytes = 0;
     int vmm_slots = 0;
     int vmm_committed_pos = 0;
+    bool vmm_healthy_ = true;
 #endif
     DevWeight tok_embd, lm_head;
     float lm_head_scale = 1.0f;

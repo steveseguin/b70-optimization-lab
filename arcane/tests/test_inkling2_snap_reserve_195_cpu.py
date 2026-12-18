@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 
 from arcane_include import ARCANE, include_flags
+from inkling2_prefill_fixture import prefill_ring_guard
 
 MODELS = ARCANE / "src/models"
 FLAGS = ["-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{MODELS}", *include_flags()]
@@ -22,6 +23,8 @@ def harness():
         return source[at:source.index(end, at)]
 
     methods = {
+        "prefill_guard": prefill_ring_guard(engine),
+        "value_kernels": section("struct ValueRows :", "#endif // B70_SHARED_HOST_ONLY", cache),
         "queue_helpers": section("inline void copy_wait(", "struct StateKernel", cache),
         "wait_submitted": section("    static void wait_submitted(", "    // Drain every rank queue ("),
         "conv": section("    void conv_to_canonical(", "    // FP16 halfs of bs.loop_messages"),

@@ -115,6 +115,11 @@
   },
   "track_c_dspark_mre_521": {
     "issue": 521,
+    "model": "DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS + MXFP8 Engram",
+    "cards": "6x",
+    "mode": "lossless",
+    "label": "Installed Arcane v2.3-universal; 8,192-token capacity; 50–76-token code, math and prose prompts",
+    "token_equality_vs_plain": true,
     "summary": "Verified MicaQuant DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf against unsloth dspark-Q8_0 and plain (--spec 0 omitted) on the installed zero-oneAPI arcane-v2.3-universal bundle across 6x B70 lossless FP16 KV (--slots 1 --lookup 0 --xeh off --gen 64): 100% token-ID equality, 0 new GPU faults, 3.58 GiB total VRAM savings (rank 5 drafter 1.144 vs 1.825 GiB), and 95.9% of Q8 8K canonical mean decode speed (52.17 vs 54.40 tok/s).",
     "bundle_bin_sha256": "ac2397ce0ffb12b6dab2bfb5145578565ee76ae016fd64b7848c2452e49dddb6",
     "bundle_bin_bytes": 196789640,

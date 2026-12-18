@@ -44,6 +44,7 @@ struct Draft {
     }
 };
 struct Graph {
+    bool keep_tap_ring_ = true;
     int capacity, position = 0, batch = 31, tap_lo = 0, tap_hi = 0;
     Rank rank;
     std::vector<Rank*> ranks;

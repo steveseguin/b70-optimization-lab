@@ -590,6 +590,23 @@ inline void value_scatter(sycl::queue& q, const uint16_t* rows, int kd, int vld,
     q.parallel_for(rows_range(n, kd), ValueScatter{{}, rows, vt, kd, vld, mask, p0, n});
     q.wait_and_throw();
 }
+
+// In-order queues serialize the two scratch users. Wait once before host access or scratch reuse,
+// without requesting events (rank queues may discard them).
+inline void value_rows_copy_wait(sycl::queue& q, const uint16_t* vt, int kd, int vld, int mask, int p0, int n,
+                                 uint16_t* scratch, uint16_t* dst) {
+    if (!q.is_in_order()) throw std::invalid_argument("Inkling state: value_rows_copy_wait requires an in-order queue");
+    q.parallel_for(rows_range(n, kd), ValueRows{{}, vt, scratch, kd, vld, mask, p0, n});
+    q.memcpy(dst, scratch, size_t(n) * size_t(kd) * sizeof(uint16_t));
+    q.wait_and_throw();
+}
+inline void copy_value_scatter_wait(sycl::queue& q, const uint16_t* src, uint16_t* scratch, int kd, int vld,
+                                    int mask, int p0, int n, uint16_t* vt) {
+    if (!q.is_in_order()) throw std::invalid_argument("Inkling state: copy_value_scatter_wait requires an in-order queue");
+    q.memcpy(scratch, src, size_t(n) * size_t(kd) * sizeof(uint16_t));
+    q.parallel_for(rows_range(n, kd), ValueScatter{{}, scratch, vt, kd, vld, mask, p0, n});
+    q.wait_and_throw();
+}
 #endif // B70_SHARED_HOST_ONLY
 
 // ---- In-memory snapshot ----------------------------------------------------------------------------------------

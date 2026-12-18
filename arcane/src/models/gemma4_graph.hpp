@@ -1066,6 +1066,55 @@ public:
                 std::fprintf(stderr, " %.2f", static_cast<double>(d.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0));
             std::fprintf(stderr, " GiB\n");
         }
+        if (swa_ring_.active || vmm_stats_) report_swa_ring_vmm("startup");
+    }
+
+    // Wave-23E (#242 physical-vs-virtual gate): one line with the ring's static bytes and the VMM pool's reserved VA,
+    // mapped and physical bytes. Printed at startup and on reset() when the ring is on or B70_GEMMA4_VMM_STATS=1.
+    const bool vmm_stats_ = env_flag("B70_GEMMA4_VMM_STATS", false);
+    void report_swa_ring_vmm(const char* when) const {
+        int owners = 0, swa_readers = 0, shared_readers = 0;
+        size_t kv_bytes = 0, sc_bytes = 0, linear_bytes = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const Layer& lw = layers[l];
+            if (!lw.has_kv) {
+                ++shared_readers;
+                if (swa_ring_.active && lw.is_swa) ++swa_readers;
+                continue;
+            }
+            if (!swa_ring_.active || !lw.is_swa || lw.attn_skip) continue;
+            ++owners;
+            const size_t dim = static_cast<size_t>(lw.n_kv_heads) * lw.head_dim;
+            const size_t rows = static_cast<size_t>(swa_ring_.rows());
+            kv_bytes += 2 * rows * dim * (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
+            sc_bytes += q8_kv ? 2 * rows * (dim / 32) * sizeof(sycl::half) : 0;
+            linear_bytes += 2 * static_cast<size_t>(slot_ctx) * wide_slots *
+                            (dim * (q8_kv ? sizeof(int8_t) : sizeof(sycl::half)) +
+                             (q8_kv ? (dim / 32) * sizeof(sycl::half) : 0));
+        }
+        size_t reserved = 0, mapped = 0, physical = 0;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        for (const auto& entry : vmm_groups) {
+            const auto& g = entry.second;
+            try {
+                reserved += g.pool->slot_va_size() * static_cast<size_t>(g.slot_count(wide_slots));
+                mapped += g.pool->total_committed_bytes();
+                physical += g.pool->total_physical_allocated_bytes();
+            } catch (...) {}
+        }
+#endif
+        std::fprintf(stderr, "[Gemma4] #242 %s: swa_ring=%d swa_ring_owners=%d swa_shared_readers=%d "
+                             "shared_kv_readers=%d swa_ring_rows=%d swa_ring_kv_bytes=%zu swa_ring_q8_scale_bytes=%zu "
+                             "swa_ring_static_bytes=%zu swa_linear_equiv_bytes=%zu vmm_groups=%zu "
+                             "vmm_reserved_va_bytes=%zu vmm_mapped_bytes=%zu vmm_physical_bytes=%zu\n",
+                     when, swa_ring_.active ? 1 : 0, owners, swa_readers, shared_readers,
+                     swa_ring_.active ? swa_ring_.rows() : 0, kv_bytes, sc_bytes, kv_bytes + sc_bytes, linear_bytes,
+#if defined(B70_HAS_L0_BCS_INTEROP)
+                     vmm_groups.size(),
+#else
+                     size_t{0},
+#endif
+                     reserved, mapped, physical);
     }
 
     void prepare_kv_append(size_t /*rows*/, int max_new = 0) override {
@@ -1098,14 +1147,24 @@ public:
         }
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!vmm_groups.empty()) {
-            dev.q.wait_and_throw();
-            vmm_committed.fill(0);
-            for (const auto& entry : vmm_groups) {
-                const auto& group = entry.second;
-                for (int i = 0; i < group.slot_count(wide_slots); ++i) group.pool->release_slot(i);
+            // Issue #231: one drain per VmmGroup (release_all_slots waits on its in-order queue, then unmaps every
+            // slot) instead of one drain per mapped slot. Committed markers are cleared FIRST so an unmap that throws
+            // never leaves a stale committed prefix. B70_GEMMA4_BATCH_VMM_RESET=0 keeps the per-slot path for A/B.
+            const bool batch_vmm_reset = env_flag("B70_GEMMA4_BATCH_VMM_RESET", true);
+            if (batch_vmm_reset) {
+                vmm_committed.fill(0);
+                for (const auto& entry : vmm_groups) entry.second.pool->release_all_slots();
+            } else {
+                dev.q.wait_and_throw();
+                vmm_committed.fill(0);
+                for (const auto& entry : vmm_groups) {
+                    const auto& group = entry.second;
+                    for (int i = 0; i < group.slot_count(wide_slots); ++i) group.pool->release_slot(i);
+                }
             }
         }
 #endif
+        if (swa_ring_.active || vmm_stats_) report_swa_ring_vmm("reset");
     }
     bool set_quality_mode(int mode, int speed_topk, float speed_delta) override {
         if (!ModelGraph::set_quality_mode(mode, speed_topk, speed_delta)) return false;
@@ -2835,6 +2894,16 @@ private:
                                                                             kv_pos0, M, swa_ring_.cap, lw.n_kv_heads * lw.head_dim);
                                 else        b70::gemma4_ring::launch_mirror(q, true, kv_src.k_q8, kv_src.v_q8, kv_src.k_sc, kv_src.v_sc,
                                                                             kv_pos0, M, swa_ring_.cap, lw.n_kv_heads * lw.head_dim);
+                                // Wave-23E (#242 gate, test only): poison rows outside the live window [lo, pos0 + M)
+                                // on this writer's ring before any attention (its own and its shared readers') runs.
+                                if (swa_ring_.poison != b70::gemma4_ring::PoisonOld::Off) {
+                                    if (!q8_kv) b70::gemma4_ring::launch_poison(q, swa_ring_.poison, false, kv_src.k_f16, kv_src.v_f16,
+                                                                                nullptr, nullptr, pos0, M, swa_ring_.window,
+                                                                                swa_ring_.cap, lw.n_kv_heads * lw.head_dim);
+                                    else        b70::gemma4_ring::launch_poison(q, swa_ring_.poison, true, kv_src.k_q8, kv_src.v_q8,
+                                                                                kv_src.k_sc, kv_src.v_sc, pos0, M, swa_ring_.window,
+                                                                                swa_ring_.cap, lw.n_kv_heads * lw.head_dim);
+                                }
                             }
                             // No remaining reader needs this layer's query or residual;
                             // the in-order queue still owns completion of the KV write (TP = 1 only).

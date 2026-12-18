@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 from arcane_include import include_flags
+from inkling2_prefill_fixture import prefill_ring_guard
 import subprocess
 import tempfile
 
@@ -35,7 +36,7 @@ static Geometry geometry() {
 }
 struct Graph {
     bool sampling_active() const { return false; } // This harness tests the greedy cache path.
-    bool keep_tap_ring_ = true;
+    bool keep_tap_ring_ = false;
     void set_keep_tap_ring(bool v) noexcept { keep_tap_ring_ = v; }
     bool keeps_tap_ring() const noexcept { return keep_tap_ring_; }
     int pos = 0;
@@ -53,11 +54,8 @@ struct Graph {
     }
     State capture_state(const Ids&) { std::abort(); }
 };
-struct PrefillTapRingGuard {
-    Graph* g; bool prev = true;
-    explicit PrefillTapRingGuard(Graph* p) : g(p) { if (g) { prev = g->keeps_tap_ring(); g->set_keep_tap_ring(true); } }
-    ~PrefillTapRingGuard() { if (g) g->set_keep_tap_ring(prev); }
-};
+using Inkling2Graph = Graph;
+// @prefill_guard
 struct Subject {
     Graph g; Graph* graph = &g;
     std::string cache_load_path, cache_save_path;
@@ -73,6 +71,7 @@ struct Subject {
     Subject* impl = this;
     static Graph* ink(Graph* p) { return p; }
     int32_t feed(const Ids& ids, size_t from) {
+        assert(g.keeps_tap_ring());
         assert(from == static_cast<size_t>(g.pos));
         g.pos = int(ids.size());
         return 5;
@@ -130,6 +129,7 @@ int main(int argc, char** argv) {
         x.cache_load_path = file;
         read_bytes = 0;
         assert(x.prefill(ids) == expected);
+        assert(!x.g.keeps_tap_ring());
         assert(x.last_prefill.restored == s.tokens.size());
         assert(x.last_prefill.evaluated == ids.size() - s.tokens.size());
         assert(x.cur_pos == int(ids.size()) && read_bytes == s.bytes());
@@ -150,6 +150,7 @@ int main(int argc, char** argv) {
         } catch (const std::invalid_argument& e) {
             assert(std::string(e.what()).find("the prompt does not start with its 4096 tokens") != std::string::npos);
         }
+        assert(!x.g.keeps_tap_ring());
         assert(x.g.pos == 0 && x.last_prefill.restored == 0);
         const size_t prefix = sizeof(Header) + s.tokens.size() * sizeof(int32_t) + sizeof(PictureSlot);
         if (read_bytes != prefix) {
@@ -179,14 +180,14 @@ int main(int argc, char** argv) {
     } catch (const std::runtime_error& e) {
         assert(std::string(e.what()).find("payload checksum mismatch") != std::string::npos);
     }
+    assert(!x.g.keeps_tap_ring());
     assert(x.g.pos == 0 && read_bytes == s.bytes());
 }
 """
 
 
-def production_prefill(source):
+def production_prefill(cpp):
     """NativeInklingEngine::prefill (out of line in src/models/inkling2_tu.cpp since Wave-8Z), as an in-class member."""
-    cpp = source.read_text()
     head = "int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks)"
     start = cpp.index("\n" + head) + 1
     end = cpp.index("\nint32_t NativeInklingEngine::feed(", start)
@@ -195,15 +196,16 @@ def production_prefill(source):
 
 def main():
     source = ENGINE / "src/models/inkling2_tu.cpp"
-    snippet = production_prefill(source)
     cpp = source.read_text()
+    snippet = production_prefill(cpp)
     init = cpp.index("        if (!cache_load.empty()) {")
     init_end = cpp.index("        graph = std::move(g);", init)
     assert "load_file_checked_prefix" in snippet
     with tempfile.TemporaryDirectory() as d:
         work = Path(d)
         test, exe = work / "test.cpp", work / "test"
-        test.write_text(HARNESS.replace("PRODUCTION_PREFILL", snippet)
+        test.write_text(HARNESS.replace("// @prefill_guard", prefill_ring_guard(cpp))
+                        .replace("PRODUCTION_PREFILL", snippet)
                         .replace("PRODUCTION_STARTUP", cpp[init:init_end]))
         flags = (["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-no-pie"]
                  if os.getenv("SANITIZE") == "1" else [])

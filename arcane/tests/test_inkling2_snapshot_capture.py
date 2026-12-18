@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 from arcane_include import include_flags
+from inkling2_prefill_fixture import prefill_ring_guard
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ struct Graph {
     int pos = 0;
     int captures = 0;
     bool sampling = false;
-    bool keep_tap_ring_ = true;
+    bool keep_tap_ring_ = false;
     void set_keep_tap_ring(bool v) noexcept { keep_tap_ring_ = v; }
     bool keeps_tap_ring() const noexcept { return keep_tap_ring_; }
     bool sampling_active() const { return sampling; }
@@ -47,11 +48,8 @@ struct Graph {
         return s;
     }
 };
-struct PrefillTapRingGuard {
-    Graph* g; bool prev = true;
-    explicit PrefillTapRingGuard(Graph* p) : g(p) { if (g) { prev = g->keeps_tap_ring(); g->set_keep_tap_ring(true); } }
-    ~PrefillTapRingGuard() { if (g) g->set_keep_tap_ring(prev); }
-};
+using Inkling2Graph = Graph;
+// @prefill_guard
 struct Subject {
     Graph g; Graph* graph = &g;
     std::string cache_load_path, cache_save_path;
@@ -67,6 +65,7 @@ struct Subject {
     Subject* impl = this;
     static Graph* ink(Graph* p) { return p; }
     int32_t feed(const Ids& ids, size_t from) {
+        assert(g.keeps_tap_ring());
         assert(from == static_cast<size_t>(g.pos));
         g.pos = int(ids.size());
         return g.sampling ? 5 : 7;
@@ -89,6 +88,7 @@ int main(int argc, char** argv) {
     Subject both;
     both.cache_save_path = path+"/both";
     assert(both.prefill(ids)==7 && both.snap.st.tokens == ids);
+    assert(!both.g.keeps_tap_ring());
     assert(both.g.captures == 1);
     assert(both.cache_save_path.empty());
     assert(both.last_prefill.restored == 0 && both.last_prefill.evaluated == ids.size());
@@ -99,32 +99,39 @@ int main(int argc, char** argv) {
     only_file.snapshots = false;
     only_file.cache_save_path = path+"/file";
     assert(only_file.prefill(ids)==7 && only_file.g.captures==1 && !only_file.snap.st.held());
+    assert(!only_file.g.keeps_tap_ring());
     assert(bytes(path+"/file") == original);
     Subject only_snap;
     assert(only_snap.prefill(ids)==7 && only_snap.g.captures==1 && only_snap.snap.st.tokens==ids);
+    assert(!only_snap.g.keeps_tap_ring());
     Subject oversized;
     oversized.g.admission=(1u<<20)+1;
     oversized.cache_save_path = path+"/over";
     assert(oversized.prefill(ids)==7 && oversized.g.captures==1 && !oversized.snap.st.held());
+    assert(!oversized.g.keeps_tap_ring());
     assert(bytes(path+"/over")==original);
     Subject small;
     small.cache_save_path=path+"/small";
     assert(small.prefill(Ids(15,3))==7 && small.g.captures==1 && !small.snap.st.held());
+    assert(!small.g.keeps_tap_ring());
     Subject full_hit;
     full_hit.held=std::move(only_snap.snap.st);
     full_hit.cache_save_path=path+"/hit";
     assert(full_hit.prefill(ids)==7 && full_hit.g.captures==1 && !full_hit.snap.st.held());
+    assert(!full_hit.g.keeps_tap_ring());
     assert(full_hit.last_prefill.restored==ids.size() && full_hit.last_prefill.evaluated==0);
     assert(bytes(path+"/hit")==original);
     Subject failed;
     failed.cache_save_path=path+"/does-not-exist/file";
     bool bad=false;
     try { failed.prefill(ids); } catch (const std::exception&) { bad=true; }
+    assert(!failed.g.keeps_tap_ring());
     assert(bad && !failed.snap.st.held() && !failed.cache_save_path.empty());
     both.g.pos=0;
     Ids longer=ids;
     longer.push_back(2);
     assert(both.prefill(longer)==7 && both.g.captures==2 && both.snap.st.tokens==longer);
+    assert(!both.g.keeps_tap_ring());
     assert(both.last_prefill.restored==ids.size() && both.last_prefill.evaluated==1);
     assert(bytes(path+"/both")==original);
 
@@ -134,6 +141,7 @@ int main(int argc, char** argv) {
     both.cache_load_path = path+"/never-load";
     both.cache_save_path = path+"/never-save";
     assert(both.prefill(longer)==5 && both.g.captures==2);
+    assert(!both.g.keeps_tap_ring());
     assert(both.last_prefill.restored==0 && both.last_prefill.evaluated==longer.size());
     assert(both.snap.st.tokens==longer && both.snap.st.h.next==7);
     assert(both.cache_load_path==path+"/never-load" && both.cache_save_path==path+"/never-save");
@@ -143,14 +151,14 @@ int main(int argc, char** argv) {
     both.cache_load_path.clear();
     both.cache_save_path.clear();
     assert(both.prefill(longer)==7 && both.g.captures==2);
+    assert(!both.g.keeps_tap_ring());
     assert(both.last_prefill.restored==longer.size() && both.last_prefill.evaluated==0);
 }
 """
 
 
-def production_prefill(source):
+def production_prefill(cpp):
     """NativeInklingEngine::prefill (out of line in src/models/inkling2_tu.cpp since Wave-8Z), as an in-class member."""
-    cpp = source.read_text()
     head = "int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks)"
     start = cpp.index("\n" + head) + 1
     end = cpp.index("\nint32_t NativeInklingEngine::feed(", start)
@@ -159,7 +167,8 @@ def production_prefill(source):
 
 def main():
     source = Path(sys.argv[1]) if len(sys.argv) > 1 else ENGINE / "src/models/inkling2_tu.cpp"
-    snippet = production_prefill(source)
+    cpp = source.read_text()
+    snippet = production_prefill(cpp)
     assert "last_prefill" in snippet
     prelude = """#include "inkling2_cache.hpp"
 #include <cassert>
@@ -172,7 +181,8 @@ def main():
         work = Path(d)
         test = work / "test.cpp"
         exe = work / "test"
-        test.write_text(prelude + HARNESS.replace("PRODUCTION_PREFILL", snippet))
+        test.write_text(prelude + HARNESS.replace("// @prefill_guard", prefill_ring_guard(cpp))
+                        .replace("PRODUCTION_PREFILL", snippet))
         flags = (["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-no-pie"]
                  if os.getenv("SANITIZE") == "1" else [])
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",

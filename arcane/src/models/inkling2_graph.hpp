@@ -2034,6 +2034,9 @@ class Inkling2Rank {
     static constexpr int state_piece = 4096;
     // #191: readable SWA snapshot tail (1,040 rows) covering WinTileK's 16-aligned jb0 = (pos0 - win + 1) & ~15 (<= 1,038 prior rows).
     static constexpr int swa_snapshot_tail = window + 16;
+    static bool group_v_state_waits_enabled() noexcept {
+        return env_int("B70_INK_GROUP_V_STATE_WAITS", 1) != 0;
+    }
     // Split heads reuse a single piece for K and V. Whole rows go directly to the state.
     size_t kv_part_halfs(int il, int n) const {
         if (!split_layer[size_t(physical_of(il))] || nkv == kv_heads) return 0;
@@ -2071,9 +2074,15 @@ class Inkling2Rank {
                 } else {
                     for (int f = 0; f < pn; f += chunk) {
                         const int c = std::min(chunk, pn - f);
-                        ink_state::value_rows(q, reinterpret_cast<const uint16_t*>(h.value), kd, h.stride, h.mask,
-                                              p0 + f0 + f, c, scratch);
-                        ink_state::copy_wait(q, dst + size_t(f) * size_t(kd), scratch, size_t(c) * size_t(kd) * sizeof(uint16_t));
+                        if (group_v_state_waits_enabled() && q.is_in_order()) {
+                            ink_state::value_rows_copy_wait(q, reinterpret_cast<const uint16_t*>(h.value), kd,
+                                                            h.stride, h.mask, p0 + f0 + f, c, scratch,
+                                                            dst + size_t(f) * size_t(kd));
+                        } else {
+                            ink_state::value_rows(q, reinterpret_cast<const uint16_t*>(h.value), kd, h.stride, h.mask,
+                                                  p0 + f0 + f, c, scratch);
+                            ink_state::copy_wait(q, dst + size_t(f) * size_t(kd), scratch, size_t(c) * size_t(kd) * sizeof(uint16_t));
+                        }
                     }
                 }
                 if (dst != rows)
@@ -2118,9 +2127,15 @@ class Inkling2Rank {
                 } else {
                     for (int f = 0; f < pn; f += chunk) {
                         const int c = std::min(chunk, pn - f);
-                        ink_state::copy_wait(q, scratch, src + size_t(f) * size_t(kd), size_t(c) * size_t(kd) * sizeof(uint16_t));
-                        ink_state::value_scatter(q, scratch, kd, h.stride, h.mask, p0 + f0 + f, c,
-                                                 reinterpret_cast<uint16_t*>(h.value));
+                        if (group_v_state_waits_enabled() && q.is_in_order()) {
+                            ink_state::copy_value_scatter_wait(q, src + size_t(f) * size_t(kd), scratch, kd,
+                                                               h.stride, h.mask, p0 + f0 + f, c,
+                                                               reinterpret_cast<uint16_t*>(h.value));
+                        } else {
+                            ink_state::copy_wait(q, scratch, src + size_t(f) * size_t(kd), size_t(c) * size_t(kd) * sizeof(uint16_t));
+                            ink_state::value_scatter(q, scratch, kd, h.stride, h.mask, p0 + f0 + f, c,
+                                                     reinterpret_cast<uint16_t*>(h.value));
+                        }
                     }
                 }
             }
@@ -3156,10 +3171,11 @@ public:
         // Peer reads: every card's context is the process-owned one of ink_p2p::ExchangePool, so the exchanged
         // buffers come from its bounded pool and their IPC exports are made once per process.
         const bool pooled = world > 1 && ink_p2p::p2p_requested();
+        const bool discard_ev = env_int("B70_INK_DISCARD_EVENTS", 1) != 0;
         for (int r = 0; r < world; ++r) {
             const sycl::device& d = devices[size_t(r)];
-            if (pooled) devs.emplace_back(d, ink_p2p::ExchangePool::get().context(d), r, true);
-            else devs.emplace_back(d, r, true);
+            if (pooled) devs.emplace_back(d, ink_p2p::ExchangePool::get().context(d), r, discard_ev);
+            else devs.emplace_back(d, r, discard_ev);
         }
         try {
             coll.init(devs, gather_bytes);

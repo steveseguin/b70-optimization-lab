@@ -7,13 +7,17 @@ import tempfile
 
 ENGINE = Path(__file__).resolve().parents[1]
 HARNESS = r"""
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
+POLICY
+using namespace b70;
 
 constexpr int ZE_RESULT_SUCCESS = 0;
 namespace vmm_detail {
@@ -56,6 +60,15 @@ struct Pool {
     explicit Pool(Queue& q) : s(q) {}
     State& state() { return s; }
     size_t page_size() { return s.native.page; }
+    size_t committed_bytes(int slot) const { return s.slots.at(slot).size() * s.native.page; }
+    size_t total_committed_bytes() const {
+        size_t total = 0;
+        for (const auto& slot : s.slots) total += slot.size() * s.native.page;
+        return total;
+    }
+    size_t free_pool_bytes() const { return s.free.size() * s.native.page; }
+    size_t total_physical_allocated_bytes() const { return total_committed_bytes() + free_pool_bytes(); }
+    size_t physical_create_count() const { return total_physical_allocated_bytes() / s.native.page; }
 RELEASE
 };
 struct Device { Queue q; };
@@ -68,6 +81,9 @@ struct Graph : Base {
     struct { int n_embd = 2; } cfg;
     Pool* vmm_kv;
     int vmm_slots, cur_pos = 17, vmm_committed_pos = 23;
+    int max_ctx = 32768;
+    size_t vmm_row_bytes = 1;
+    bool vmm_healthy_ = true;
     int d_conv() const noexcept { return 6; }
     struct { void on_reset() {} } hc;
     std::vector<int32_t> lookup_hist_;
@@ -118,12 +134,13 @@ int main(int argc, char**) {
         assert(pool.s.free.size() == drained && pool.s.api.unmapped.size() == drained);
         assert(dev.q.waits == int(batched ? 1 : old_waits));
         assert(dev.q.dirty == (scenario == 3));
-        if (disabled || (scenario == 3 && !batched)) assert(graph.vmm_committed_pos == 23);
-        else assert(graph.vmm_committed_pos == 0);
+        assert(graph.vmm_committed_pos == (disabled ? 23 : 0));
+        assert(graph.vmm_healthy_ == !threw);
         if (scenario == 3 || scenario == 4) {
             dev.q.fail = false;
             pool.s.api.fail_after = -1;
             graph.reset();
+            assert(graph.vmm_healthy_);
             for (auto& slot : pool.s.slots) assert(slot.empty());
             assert(pool.s.free.size() == 22);
         }
@@ -142,6 +159,7 @@ def main():
     vmm = (ENGINE / "include/runtime/xe2_vmm_kv.hpp").read_text()
     graph = (ENGINE / "src/models/lfm3_graph.hpp").read_text()
     cpp = HARNESS.replace("UNMAP", extract(vmm, "        void unmap_to(", "        size_t trim("))
+    cpp = cpp.replace("POLICY", next(line for line in graph.splitlines() if "lfm3_vmm_keep_227.hpp" in line))
     lock = extract(vmm, "        auto lock() const", "        State(sycl::queue")
     if "        void require_available()" in vmm:
         lock = extract(vmm, "        void require_available()", "        State(sycl::queue")
@@ -156,15 +174,17 @@ def main():
             flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-no-pie"]
         subprocess.run(
             [os.getenv("CXX", "c++"), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-             "-DB70_HAS_L0_BCS_INTEROP", *flags, str(src), "-o", str(exe)],
+             "-DB70_HAS_L0_BCS_INTEROP", f"-I{ENGINE / 'src/models'}", *flags, str(src), "-o", str(exe)],
             check=True,
         )
         for toggle in (None, "0", "true", "1"):
             env = dict(os.environ)
             env.pop("B70_LFM3_BATCH_VMM_RESET", None)
+            env["B70_LFM3_KEEP_FIRST_KV_PAGE"] = "0"
+            env["B70_LFM3_VMM_STATS"] = "0"
             if toggle is not None:
                 env["B70_LFM3_BATCH_VMM_RESET"] = toggle
-            subprocess.run([str(exe), *(["batched"] if toggle == "1" else [])], env=env, check=True)
+            subprocess.run([str(exe), *(["batched"] if toggle != "0" else [])], env=env, check=True)
 
 
 if __name__ == "__main__":

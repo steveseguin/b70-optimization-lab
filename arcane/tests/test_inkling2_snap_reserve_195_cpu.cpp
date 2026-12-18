@@ -43,7 +43,16 @@ extern "C" void* __wrap__ZnwmSt11align_val_t(size_t n, std::align_val_t a) {
 
 struct AsyncError {};
 namespace sycl {
+template<int> struct nd_item {
+    size_t i;
+    size_t get_global_linear_id() const { return i; }
+};
+template<int> struct nd_range { size_t global, local; };
 struct queue {
+    bool is_in_order() const { return true; }
+    template<class Kernel> void parallel_for(nd_range<1> r, Kernel kernel) {
+        for (size_t i = 0; i < r.global; ++i) kernel({i});
+    }
     void memcpy(void* dst, const void* src, size_t n) {
         if (probe.track) assert(probe.allocations == taps);
         ++probe.copies;
@@ -59,16 +68,8 @@ struct queue {
 }
 namespace b70::ink_state {
 // @queue_helpers
-inline void value_rows(sycl::queue&, const uint16_t* v, int kd, int stride, int mask,
-                       int start, int count, uint16_t* rows) {
-    for (int p = 0; p < count; ++p)
-        for (int c = 0; c < kd; ++c) rows[p * kd + c] = v[c * stride + ((start + p) & mask)];
-}
-inline void value_scatter(sycl::queue&, const uint16_t* rows, int kd, int stride, int mask,
-                          int start, int count, uint16_t* v) {
-    for (int p = 0; p < count; ++p)
-        for (int c = 0; c < kd; ++c) v[c * stride + ((start + p) & mask)] = rows[p * kd + c];
-}
+struct StateKernel {};
+// @value_kernels
 }
 namespace ink2_tp { constexpr int max_ranks = 4; }
 namespace ink_df2 { constexpr int WIN = 8, FCAT = 2; }
@@ -116,7 +117,7 @@ struct Graph {
     int position = 0, last_row = -1, valid_logits_rows = 0, committed_next = -1, checked_rows = 0;
     int tap_lo = 0, tap_hi = 0, draft_cold_until = 0;
     int32_t checked_ids[1]{};
-    bool usable = true, selection = false, keep_tap_ring_ = true;
+    bool usable = true, selection = false, keep_tap_ring_ = false;
     void set_keep_tap_ring(bool v) noexcept { keep_tap_ring_ = v; }
     bool keeps_tap_ring() const noexcept { return keep_tap_ring_; }
     Ids seen;
@@ -143,11 +144,8 @@ struct Graph {
     // @state
     // @reset
 };
-struct PrefillTapRingGuard {
-    Graph* g; bool prev = true;
-    explicit PrefillTapRingGuard(Graph* p) : g(p) { if (g) { prev = g->keeps_tap_ring(); g->set_keep_tap_ring(true); } }
-    ~PrefillTapRingGuard() { if (g) g->set_keep_tap_ring(prev); }
-};
+using Inkling2Graph = Graph;
+// @prefill_guard
 
 struct Subject {
     Graph g, *graph = &g;
@@ -165,6 +163,7 @@ struct Subject {
     } last_prefill;
     static Graph* ink(Graph* p) { return p; }
     int32_t feed(const Ids& ids, size_t from) {
+        assert(g.keeps_tap_ring());
         assert(!from && ids.size() == positions);
         g.position = g.tap_hi = int(ids.size());
         g.fed_pictures = {{2, 42}};
@@ -202,6 +201,7 @@ int main() {
         s.snap.st.tokens = {1};
         probe = {.fail_at = site, .track = true};
         assert(s.prefill(ids) == 7 && s.cur_pos == positions && s.g.committed_next == 7);
+        assert(!s.g.keeps_tap_ring());
         assert(probe.allocations == site && !probe.copies);
         assert(s.snap.skipped == 1 && !s.snap.accepted && !s.snap.st.held() && s.snap.st.tokens.empty());
 
@@ -209,6 +209,7 @@ int main() {
         s.g.reset();
         probe.track = true;
         assert(s.prefill(ids) == 7 && s.last_prefill.evaluated == ids.size());
+        assert(!s.g.keeps_tap_ring());
         assert(probe.allocations == taps && probe.copies > 5 && s.snap.accepted == 1 && s.snap.skipped == 1);
         probe.track = false;
         assert(s.snap.st.tokens == ids && s.snap.st.pictures == s.g.fed_pictures);
@@ -218,6 +219,7 @@ int main() {
         s.g.reset();
         assert(s.g.position == 0 && s.g.committed_next == -1 && s.g.fed_pictures.empty());
         assert(s.prefill(ids) == 7 && s.last_prefill.restored == ids.size() && !s.last_prefill.evaluated);
+        assert(!s.g.keeps_tap_ring());
         for (auto& rk : s.g.ranks) {
             assert(rk->history[0].key[positions - 1] == 11 + rk->rank);
             assert(rk->history[0].value[positions - 1] == 21 + rk->rank);
@@ -228,6 +230,7 @@ int main() {
         file.cache_save_path = "strict.cache";
         probe = {.fail_at = site, .track = true};
         must_throw<std::bad_alloc>([&] { file.prefill(ids); });
+        assert(!file.g.keeps_tap_ring());
         assert(probe.allocations == site && !probe.copies && !file.snap.st.held());
         assert(!file.snap.accepted && !file.snap.skipped && !file.cache_save_path.empty());
         probe = {};
@@ -242,6 +245,7 @@ int main() {
         if (fault < 2) must_throw<std::bad_alloc>(run);
         if (fault == 2) must_throw<AsyncError>(run);
         if (fault == 3) must_throw<std::logic_error>(run);
+        assert(!s.g.keeps_tap_ring());
         assert(!s.snap.st.held() && !s.snap.skipped && !s.snap.accepted);
         assert(fault == 0 ? !probe.copies : probe.copies > 0 && probe.drains >= 2);
     }
@@ -249,28 +253,38 @@ int main() {
 
     probe = {};
     Subject s;
-    s.feed(ids, 0);
+    {
+        const PrefillTapRingGuard ring(&s.g);
+        s.feed(ids, 0);
+    }
     const auto take = [&] { s.snap.try_take(s.g, ids); };
     s.g.checked_rows = 1;
     must_throw<std::logic_error>(take);
+    assert(!s.g.keeps_tap_ring());
     s.g.checked_rows = 0;
     s.g.selection = true;
     must_throw<std::logic_error>(take);
+    assert(!s.g.keeps_tap_ring());
     s.g.selection = false;
     s.g.usable = false;
     must_throw<std::logic_error>(take);
+    assert(!s.g.keeps_tap_ring());
     s.g.usable = true;
     s.g.last_row = -1;
     must_throw<std::logic_error>(take);
+    assert(!s.g.keeps_tap_ring());
     s.g.last_row = 0;
     s.g.committed_next = -1;
     must_throw<std::logic_error>(take);
+    assert(!s.g.keeps_tap_ring());
     s.g.committed_next = 7;
     --s.g.position;
     must_throw<std::invalid_argument>(take);
+    assert(!s.g.keeps_tap_ring());
     ++s.g.position;
     ids[2] = 3;
     must_throw<std::invalid_argument>(take);
+    assert(!s.g.keeps_tap_ring());
     assert(!probe.copies && !s.snap.skipped && !s.snap.accepted);
     std::puts("PASS 7/7 pre-capture validation errors propagated");
 }

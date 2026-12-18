@@ -1,0 +1,181 @@
+{
+  "wave": "Wave-23E (Z205)",
+  "version": "arcane-v2.3e",
+  "timestamp_utc": "2026-12-18T15:05:00Z",
+  "status": "passed",
+  "journal_readable": true,
+  "total_new_gpu_faults": 0,
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "bytes": 196941664,
+    "sha256": "814b594aa1f5e9e90c9d6729e4829ec3ab0a6a8d1525cff50cb6149a7914de7f",
+    "tokenizer_path": "arcane/build/arcane_tokenizer",
+    "tokenizer_bytes": 334568,
+    "tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "zeinfo_audit": "ValueRows: found=1 bad=0; ValueScatter: found=1 bad=0; Gemma4SwaPoisonKernel: found=1 bad=0; Gemma4SwaMirrorKernel: found=1 bad=0; Lfm3: found=13 bad=0 (0 spills across all zebins)"
+  },
+  "track_a_inkling2_v_waits_184_ci_522": {
+    "issues": [184, 522],
+    "summary": "Grouped V-state D2H capture and H2D restore queue waits behind in-order queue execution via value_rows_copy_wait / copy_value_scatter_wait (B70_INK_GROUP_V_STATE_WAITS=1 default, B70_INK_DISCARD_EVENTS=1 runtime env knob, #184), and consolidated Inkling prefill CI harnesses into shared tests/inkling2_prefill_fixture.py (#522).",
+    "files": [
+      "arcane/src/models/inkling2_cache.hpp",
+      "arcane/src/models/inkling2_graph.hpp",
+      "arcane/tests/inkling2_prefill_fixture.py",
+      "arcane/tests/test_inkling2_short_context_ring.py",
+      "arcane/tests/test_inkling2_snap_reserve_195_cpu.cpp",
+      "arcane/tests/test_inkling2_snap_reserve_195_cpu.py",
+      "arcane/tests/test_inkling2_snapshot_capture.py",
+      "arcane/tests/test_inkling_cache_prefix.py",
+      "arcane/tests/test_inkling2_w23e_v_waits_184.cpp",
+      "arcane/tests/test_inkling2_w23e_v_waits_184.py",
+      ".github/workflows/repository-hygiene.yml"
+    ],
+    "offline_and_card4_gate": "ONEAPI_DEVICE_SELECTOR=level_zero:4 python3 -B arcane/tests/test_inkling2_w23e_v_waits_184.py --gpu: Ran 3 tests in 43.835s OK; WAITS 144->96 / 168->112 / 312->208 / 376->264; CPU_PARITY_PASS seed=184 cases=3000 mismatches=0; UNWIND_PASS; GPU_PARITY_PASS in_order=1 discard_events=1 & 0 cases=32 memcmp=0; ZEINFO ValueRows & ValueScatter grf=128 simd=16 spill=0 private=0 scratch=0 ptmb=0; BMG-G31 & Xe-LPG -Werror syntax OK; TOTAL_NEW_GPU_FAULTS=0",
+    "live_inkling2_mini": {
+      "n_2048": {
+        "ctx": 16384,
+        "bytes": 317605992,
+        "file_sha256": "2168fb6f9ca58d492e3294ba0aa5304e9e3863c8e54a8ac509e6b5e1bffd3938",
+        "byte_identical_waits0_waits1": true,
+        "byte_identical_discard0": true,
+        "save_s_waits0": 0.712,
+        "save_s_waits1": 0.731,
+        "load_s_waits1": 0.22,
+        "load_s_nodiscard": 0.356,
+        "parity_spec0": true,
+        "parity_spec7": true,
+        "parity_discard0": true,
+        "parity_tp1_to_tp2": true
+      },
+      "n_32769_wrapped": {
+        "ctx": 49152,
+        "bytes": 1324394604,
+        "file_sha256": "5274a4385f1a7c1f31270aef012b67c97d26bdad46144b765ff82da159f143f8",
+        "byte_identical_waits0_waits1": true,
+        "byte_identical_discard0": true,
+        "save_s_waits0": 1.933,
+        "save_s_waits1": 1.927,
+        "load_s_waits1": 0.254,
+        "load_s_nodiscard": 0.247,
+        "parity_spec0": true,
+        "parity_spec7": true,
+        "parity_discard0": true,
+        "parity_tp1_to_tp2": true
+      },
+      "abba_8k": {
+        "waits0_capture_p50_ms": 129.0,
+        "waits1_capture_p50_ms": 128.0,
+        "capture_p50_delta_pct": -0.78,
+        "waits0_restore_p50_ms": 91.66,
+        "waits1_restore_p50_ms": 91.45,
+        "restore_p50_delta_pct": -0.23,
+        "exact_parity": true
+      },
+      "abba_32k": {
+        "waits0_capture_p50_ms": 323.0,
+        "waits1_capture_p50_ms": 327.0,
+        "capture_p50_delta_pct": 1.24,
+        "waits0_restore_p50_ms": 149.52,
+        "waits1_restore_p50_ms": 149.84,
+        "restore_p50_delta_pct": 0.21,
+        "exact_parity": true
+      }
+    }
+  },
+  "track_b_gemma4_e4b_swa_ring_242": {
+    "issue": 242,
+    "summary": "Verified Gemma-4 SWA KV ring (B70_GEMMA4_SWA_KV_RING=1) on live 42-layer 18-shared-KV Gemma-4 E4B (Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf, since USB gemma-4-E4B-it-Q4_0.gguf uses unsupported GGML Q4_1 type 3), added B70_GEMMA4_SWA_RING_POISON_OLD=nan|finite stale-row poison verification kernel (Gemma4SwaPoisonKernel), added batched VMM reset default (B70_GEMMA4_BATCH_VMM_RESET=1) + B70_GEMMA4_VMM_STATS=1 physical/ring telemetry (#242/#231).",
+    "files": [
+      "arcane/src/models/gemma4_swa_kv_ring.hpp",
+      "arcane/src/models/gemma4_graph.hpp",
+      "arcane/tests/test_gemma4_w23e_e4b_swa_ring_242.cpp",
+      "arcane/tests/test_gemma4_w23e_e4b_swa_ring_242.py",
+      ".github/workflows/repository-hygiene.yml"
+    ],
+    "offline_and_card5_gate": "ONEAPI_DEVICE_SELECTOR=level_zero:5 python3 -B arcane/tests/test_gemma4_w23e_e4b_swa_ring_242.py --gpu: Ran 5 tests in 151.171s OK; E4B schedules=24 layers=42 swa_ring_owners=20 shared_kv_readers=18 swa_shared_readers=15 W=512 cap=1024 PASS; RESET cases=36 PASS; Gemma4SwaPoisonKernel & Gemma4SwaMirrorKernel grf=128 simd=16 spill=0 private=0 scratch=0 ptmb=0; TOTAL calls=990 compares=1980 mismatches=0 PASS 0-ULP; NEG_LIVE fail control PASS; TOTAL_NEW_GPU_FAULTS=0",
+    "live_nemotron_e4b_q4_k_m": {
+      "swa_ring_owners": 20,
+      "swa_shared_readers": 15,
+      "shared_kv_readers": 18,
+      "f16_ctx8k": {
+        "ring0_prefill_ms": 2864.84,
+        "ring1_prefill_ms": 3078.41,
+        "ring1_nan_prefill_ms": 3070.59,
+        "ring1_finite_prefill_ms": 3072.26,
+        "all_arms_exact_parity": true
+      },
+      "f16_ctx32k": {
+        "ring0_prefill_ms": 26446.81,
+        "ring0_vmm_physical_bytes": 1879048192,
+        "ring1_nan_prefill_ms": 26316.86,
+        "ring1_nan_ring_static_bytes": 83886080,
+        "ring1_nan_vmm_physical_bytes": 536870912,
+        "total_kv_bytes_saved": 1258291200,
+        "total_kv_saved_pct": 66.96,
+        "exact_parity_vs_ring0": true
+      },
+      "q8_0_ctx8k": {
+        "ring0_prefill_ms": 2603.37,
+        "ring1_prefill_ms": 2853.6,
+        "ring1_nan_prefill_ms": 2856.62,
+        "ring1_finite_prefill_ms": 2857.79,
+        "all_arms_exact_parity": true
+      },
+      "q8_0_ctx32k": {
+        "ring0_prefill_ms": 21487.33,
+        "ring0_vmm_physical_bytes": 939524096,
+        "ring1_nan_prefill_ms": 21466.42,
+        "ring1_nan_ring_static_bytes": 44564480,
+        "ring1_nan_vmm_physical_bytes": 268435456,
+        "total_kv_bytes_saved": 626524160,
+        "total_kv_saved_pct": 66.69,
+        "exact_parity_vs_ring0": true
+      }
+    }
+  },
+  "track_c_vmm_reset_and_keep_first_page_231_227": {
+    "issues": [231, 227],
+    "summary": "Enabled batched LFM3 VMM reset by default (B70_LFM3_BATCH_VMM_RESET=1, #231), added opt-in 1-page healthy-reset retention (B70_LFM3_KEEP_FIRST_KV_PAGE=0 default) + HealthGuard unwind/recovery across prefill/decode/chunk (#227) + B70_LFM3_VMM_STATS=1, and closed batched VMM reset across Gemma-4 E4B, LFM2.5-2.6B, and Qwen4.",
+    "files": [
+      "arcane/src/models/lfm3_vmm_keep_227.hpp",
+      "arcane/src/models/lfm3_graph.hpp",
+      "arcane/tests/test_lfm3_vmm_reset.py",
+      "arcane/tests/test_lfm3_w23e_vmm_231_227.cpp",
+      "arcane/tests/test_lfm3_w23e_vmm_231_227.py",
+      ".github/workflows/repository-hygiene.yml"
+    ],
+    "offline_gate": "test_lfm3_vmm_reset.py & test_lfm3_w23e_vmm_231_227.py under -O2 & SANITIZE=1 exit 0 (7 reset cases x2 modes, 2890 reset matrix cases, #227 trace 2200->22/5016->3982/2904->1870, recovery 44/22, cold=0, VMM stats 3/3 exact); lfm3_tu.cpp BMG-G31 -Werror & Xe-LPG syntax OK; 13/13 Lfm3 kernels 0 spills",
+    "live_vmm_231_227": {
+      "lfm25_231": {
+        "f16_batch0_reset_p50_ms": 1.75,
+        "f16_batch1_reset_p50_ms": 1.744,
+        "q8_0_batch0_reset_p50_ms": 1.801,
+        "q8_0_batch1_reset_p50_ms": 1.776,
+        "mapped_bytes_after_reset": 0,
+        "exact_parity": true
+      },
+      "lfm25_227_keep_first_page_opt_in": {
+        "f16_keep0_skip0_warm128_p50_ms": 0.74,
+        "f16_keep1_skip0_warm128_p50_ms": 0.23,
+        "q8_0_keep0_skip0_warm128_p50_ms": 0.68,
+        "q8_0_keep1_skip0_warm128_p50_ms": 0.19,
+        "keep1_warm128_reset_unmapped_bytes": 0,
+        "keep0_warm128_reset_unmapped_bytes": 33554432,
+        "keep1_default": 0,
+        "all_8_matrix_cases_exact_parity": true
+      },
+      "gemma4_e4b_231": {
+        "batch0_reset_p50_ms": 5.337,
+        "batch1_reset_p50_ms": 4.944,
+        "vmm_mapped_after_reset_zero": true,
+        "exact_parity": true
+      },
+      "qwen4_xebit4_231": {
+        "1x_single_reset_p50_ms": 13.008,
+        "1x_wide4_reset_p50_ms": 0.07,
+        "2x_tp_reset_p50_ms": 9.365
+      }
+    }
+  },
+  "cross_track_audit": "Carbon Pro (5ba204ef): 0 [P0] / 0 [P1] / 4 [P2] (all 4 [P2]s + CI icpx/ASAN portability fixed and re-verified); analyze_arcane_tu_coupling.py: 0 boundary violations; Issue #523 scope metadata backfilled on Wave-23D track_c_dspark_mre_521."
+}
