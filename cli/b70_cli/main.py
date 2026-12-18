@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .catalog import DEEPSEEK41_ARCH, ModelEntry, discover_models, entry_to_dict, resolve_model
+from .catalog import DEEPSEEK41_ARCH, ModelEntry, discover_models, entry_to_dict, qwen4_dflash_key, resolve_model
 from .cli import add_deepseek41_args, deepseek41_options
 from .config import add_model_dir, config_path, load_config, remove_model_dir, save_config
 from .daemon import (
@@ -156,8 +156,8 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     )
     p.add_argument("--mtp-weights", type=str, default=None, metavar="PATH", help="Override qwen4exp blk.40 MTP weights with a GGUF file, safetensors file, or HF shard directory.")
     p.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF (.gguf or .gguf_file) for DeepSeek-V4.1 or Qwen4.")
-    p.add_argument("--dflash", metavar="DIR",
-                   help="Qwen4 DFlash-2 safetensors drafter directory (1..8 slots). Overrides local discovery.")
+    p.add_argument("--dflash", metavar="DIR|dblaze|radixark",
+                   help="Choose a Qwen4 DFlash-2 drafter by name or local directory (1..8 slots).")
     p.add_argument("--dflash-spec", type=int, choices=range(1, 8),
                    help="Maximum drafts per step for an explicit or auto-discovered Qwen4 DFlash-2 drafter.")
     p.add_argument(
@@ -278,6 +278,8 @@ def _http_options(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> LaunchOptions:
+    # Resolve short names beside the target once it has been located or pulled.
+    dflash = getattr(args, "dflash", None)
     return LaunchOptions(
         quality=args.quality,
         strict_quality=args.strict_quality,
@@ -301,7 +303,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         mtp_weights=getattr(args, "mtp_weights", None),
         ple=normalize_ple(getattr(args, "ple", None)),
         draft=normalize_draft(getattr(args, "draft", None)),
-        dflash=normalize_dflash_dir(getattr(args, "dflash", None)),
+        dflash=qwen4_dflash_key(dflash) or normalize_dflash_dir(dflash),
         dflash_spec=getattr(args, "dflash_spec", None),
         spec=getattr(args, "spec", None),
         lookup=getattr(args, "lookup", None),
@@ -338,10 +340,11 @@ def _is_local_model_path(query: str) -> bool:
 
 
 def _model_download_size(entry: ModelEntry, *, include_drafter: bool = True,
-                         include_vision: bool = False, ple_override: str | None = None) -> str:
+                         include_vision: bool = False, ple_override: str | None = None,
+                         dflash: str | None = None) -> str:
     # Cold selection only, not remaining bytes: engine archives, cache reuse and staging are separate.
     files = list(selected_model_files(entry, include_drafter=include_drafter,
-                                      include_vision=include_vision, ple_override=ple_override))
+                                      include_vision=include_vision, ple_override=ple_override, dflash=dflash))
     if not files or any(spec.bytes_size <= 0 for spec in files):
         return "unknown size"
     return f"{sum(spec.bytes_size for spec in files) / 1024**3:.1f} GiB"
@@ -361,6 +364,7 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         if opts is not None and entry.engine == "b70-universal":
             require_runtime(entry, find_installed_universal_engine(), embedded_mtp=embedded_mtp)
         return entry
+    dflash = opts.dflash if opts is not None else None
     include_drafter = opts.use_drafter if opts is not None else True
     include_vision = opts is not None and opts.use_vision is True
     if (opts is not None and opts.spec == 0 and entry.engine == "b70-universal"
@@ -370,7 +374,7 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
     if not yes:
         size_str = _model_download_size(
             entry, include_drafter=include_drafter,
-            include_vision=include_vision, ple_override=ple,
+            include_vision=include_vision, ple_override=ple, dflash=dflash,
         ) + " selected model files before cache reuse"
         if not sys.stdin.isatty():
             message = f"Model '{entry.id}' is not installed locally ({size_str}). "
@@ -380,6 +384,8 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
             cmd_parts = ["b70", "pull", entry.id]
             if not include_drafter:
                 cmd_parts.append("--no-drafter")
+            if dflash:
+                cmd_parts.extend(["--dflash", dflash])
             if include_vision:
                 cmd_parts.append("--vision")
             if ple is not None:
@@ -394,6 +400,8 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
     if opts is None:
         return pull_model(entry)
     extra = {"ple_override": ple} if ple is not None else {}
+    if dflash is not None:
+        extra["dflash"] = dflash
     if embedded_mtp:
         extra["embedded_mtp"] = True
     return pull_model(
@@ -582,6 +590,8 @@ def cmd_pull(args: argparse.Namespace) -> int:
         if args.force:
             raise ValueError("Use --engine-only with --force; no files were downloaded.")
     if args.engine_only:
+        if getattr(args, "dflash", None) is not None:
+            raise ValueError("--dflash requires a Qwen4 model, incompatible with --engine-only")
         path = install_inkling2_release(
             force=args.force,
             local_tarball=Path(args.tarball) if args.tarball else None,
@@ -601,6 +611,8 @@ def cmd_pull(args: argparse.Namespace) -> int:
     entry = resolve_model(args.model)
     ple = validate_ple(entry, getattr(args, "ple", None)) if getattr(args, "ple", None) is not None else None
     extra = {"ple_override": ple} if ple is not None else {}
+    if getattr(args, "dflash", None) is not None:
+        extra["dflash"] = args.dflash
     pull_model(
         entry,
         models_dir=Path(args.models_dir) if args.models_dir else None,
@@ -766,7 +778,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "mtp_weights": mtp_weights,
             "ple": ple,
             "draft": draft,
-            "dflash": opts.dflash,
+            "dflash": normalize_dflash_dir(opts.dflash, model_path=entry.local_path) if opts.dflash else None,
             "dflash_spec": opts.dflash_spec,
             "lookup": getattr(args, "lookup", None),
             "mtp_adaptive": args.mtp_adaptive,
@@ -927,6 +939,8 @@ def cmd_switch(args: argparse.Namespace) -> int:
     _mp = Path(model_arg).expanduser()
     if _mp.exists():
         model_arg = str(_mp.resolve())
+    dflash = getattr(args, "dflash", None)
+    target = resolve_model(model_arg, allow_standalone_ple=getattr(args, "ple", None)) if qwen4_dflash_key(dflash) else None
     payload = {
         "model": model_arg,
         "slot": getattr(args, "alias", None),
@@ -951,7 +965,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "mtp_weights": normalize_mtp_weights(getattr(args, "mtp_weights", None)),
         "ple": normalize_ple(getattr(args, "ple", None)),
         "draft": normalize_draft(getattr(args, "draft", None)),
-        "dflash": normalize_dflash_dir(getattr(args, "dflash", None)),
+        "dflash": normalize_dflash_dir(dflash, model_path=target.local_path if target else None),
         "dflash_spec": getattr(args, "dflash_spec", None),
         "lookup": getattr(args, "lookup", None),
         "mtp_adaptive": args.mtp_adaptive,
@@ -1321,8 +1335,8 @@ def cmd_info(args: argparse.Namespace) -> int:
     target = str(Path(args.model).expanduser().absolute()) if _is_local_model_path(args.model) else args.model
     cmd = ["b70", "run", target, "--quality", args.mode, "--ctx", str(info["ctx"])]
     cmd.extend(["--cards", cards] if cards else ["--gpus", str(info["rank_count"])])
-    if ple is not None:
-        cmd.extend(["--ple", ple])
+    if ple is not None or entry.ple_path:
+        cmd.extend(["--ple", ple or entry.ple_path])
     draft = info["drafter"]
     if draft["path"]:
         cmd.extend(["--dflash" if entry.architecture.lower() == "qwen4exp" else "--draft", draft["path"]])
@@ -1461,10 +1475,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("--json", action="store_true", help="Output JSON.")
     p_insp.set_defaults(func=cmd_inspect)
 
-    p_pull = sub.add_parser("pull", help="Download a model (GGUF + drafter) and its matching engine binary release.")
+    p_pull = sub.add_parser("pull", help="Download a GGUF or safetensors checkpoint and its matching engine binary release.")
     p_pull.add_argument("model", nargs="?", help="Model ID (e.g. inkling-2-mini) or hf:org/repo:file.gguf.")
-    p_pull.add_argument("--models-dir", default=None, help="Destination directory for GGUFs.")
+    p_pull.add_argument("--models-dir", default=None, help="Destination directory for models.")
     p_pull.add_argument("--no-drafter", action="store_true", help="Skip speculative drafter download.")
+    p_pull.add_argument("--dflash", metavar="DIR|dblaze|radixark",
+                        help="Use a local Qwen4 drafter or download one by name (XeBit4 defaults to dblaze, GGUF to radixark).")
     p_pull.add_argument("--vision", action="store_true", help="Also download vision projector (mmproj).")
     p_pull.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF (skips downloading default Engram shard).")
     p_pull.add_argument("--no-engine", action="store_true", help="Skip engine plugin release download.")

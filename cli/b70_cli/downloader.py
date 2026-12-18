@@ -18,7 +18,8 @@ from typing import Callable, Iterator
 
 from .catalog import (
     ARCANE_ARCHIVE_CAPS, ARCANE_GATED_ARCHS, B70_UNIVERSAL_RELEASE, INKLING2_RELEASE,
-    QWEN35_EMBEDDED_MTP_ARCHS, ModelEntry, ModelFileSpec,
+    QWEN35_EMBEDDED_MTP_ARCHS, QWEN4_DFLASH2_DRAFTERS, ModelEntry, ModelFileSpec,
+    find_qwen4_ple, qwen4_dflash_config_error, qwen4_dflash_key, qwen4_implicit_embedding, standalone_ple_bytes,
 )
 from .gguf import split_shard_total_bytes
 from .hardware import (
@@ -517,9 +518,25 @@ def ensure_universal_runtime(
     return installed
 
 
+def _directory_checkpoint(entry: ModelEntry) -> bool:
+    return any(f.role == "main" and f.filename == "config.json" for f in entry.files)
+
+
+def _selected_dflash(entry: ModelEntry, include_drafter: bool, dflash: str | None) -> str | None:
+    if dflash is not None:
+        if entry.architecture != "qwen4exp":
+            raise ValueError("--dflash requires a Qwen4 (qwen4exp) target model")
+        if not include_drafter:
+            raise ValueError("--dflash cannot be combined with --no-drafter")
+        return qwen4_dflash_key(dflash)
+    if entry.architecture == "qwen4exp" and include_drafter:
+        return "dblaze" if _directory_checkpoint(entry) else "radixark"
+    return None
+
+
 def selected_model_files(
     entry: ModelEntry, *, include_drafter: bool = True, include_vision: bool = False,
-    ple_override: str | None = None,
+    ple_override: str | None = None, dflash: str | None = None,
 ) -> Iterator[ModelFileSpec]:
     """Select files for a normal pull; a fallback drafter is only tried after an HTTP error."""
     for spec in entry.files:
@@ -529,21 +546,39 @@ def selected_model_files(
             continue
         if spec.role == "drafter" and not include_drafter:
             continue
-        if spec.role == "engram" and ple_override is not None:
+        if spec.is_embedding and ple_override is not None:
             continue
         yield spec
+    key = _selected_dflash(entry, include_drafter, dflash)
+    if key:
+        draft = QWEN4_DFLASH2_DRAFTERS[key]
+        for filename, size in draft["files"]:
+            yield ModelFileSpec(filename, draft["hf_repo"], draft["revision"], size, role="dflash")
 
 
 def pull_model(
     entry: ModelEntry,
     models_dir: Path | None = None,
-    include_drafter: bool = True,
+    include_drafter: bool | None = None,
     include_vision: bool = False,
     include_engine: bool = True,
     ple_override: str | None = None,
     embedded_mtp: bool = False,
+    dflash: str | None = None,
 ) -> ModelEntry:
-    """Download model GGUF(s) from HuggingFace + matching Tier-1 engine release if needed."""
+    """Download a GGUF or directory checkpoint and its selected companions."""
+    # Older Python callers pull only the original two Qwen4 GGUFs when this option is
+    # omitted. The CLI always supplies the user's drafter preference explicitly.
+    if include_drafter is None:
+        include_drafter = entry.id != "qwen4-35b-a3b" or dflash is not None
+    key = _selected_dflash(entry, include_drafter, dflash)
+    draft_dir = None
+    if dflash is not None and not key:
+        draft_dir = Path(dflash).expanduser().resolve()
+        reason = qwen4_dflash_config_error(draft_dir)
+        if reason:
+            raise ValueError(f"--dflash expects a Qwen4 DFlash-2 directory or dblaze|radixark: {reason}: {draft_dir}")
+
     if include_engine and entry.engine == "inkling2":
         if not explicit_inkling2_worker(entry.architecture) and not find_installed_inkling2_engine():
             install_inkling2_release(entry.release)
@@ -557,6 +592,11 @@ def pull_model(
     repo_slug = (entry.hf_repo or entry.id).replace("/", "--")
     dest_dir = base_dir / repo_slug
     dest_dir.mkdir(parents=True, exist_ok=True)
+    directory = _directory_checkpoint(entry)
+    if key:
+        parent = dest_dir.parent if directory else dest_dir
+        draft_dir = parent / QWEN4_DFLASH2_DRAFTERS[key]["dir_name"]
+        draft_dir.mkdir(parents=True, exist_ok=True)
 
     headers: dict[str, str] = {}
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
@@ -564,18 +604,25 @@ def pull_model(
         headers["Authorization"] = f"Bearer {hf_token}"
 
     for spec in selected_model_files(entry, include_drafter=include_drafter,
-                                     include_vision=include_vision, ple_override=ple_override):
-        dest = dest_dir / spec.filename
+                                     include_vision=include_vision, ple_override=ple_override, dflash=dflash):
+        if entry.architecture == "qwen4exp" and spec.is_embedding and not directory:
+            sibling = qwen4_implicit_embedding(Path(entry.local_path), spec)
+            if sibling:
+                print(f"Using existing Qwen4 embedding shard {sibling}", file=sys.stderr)
+                continue
+        dest = (draft_dir if spec.role == "dflash" else dest_dir) / spec.filename
         url = hf_download_url(spec)
         print(f"Pulling {spec.filename} ({spec.role}) from {spec.hf_repo}...", file=sys.stderr)
         try:
             download_file(url, dest, expected_sha256=spec.sha256, headers=headers)
             if spec.role == "main":
-                entry.local_path = str(dest)
+                entry.local_path = str(dest_dir if directory else dest)
             elif spec.role == "drafter":
                 entry.drafter_path = str(dest)
             elif spec.role == "vision":
                 entry.vision_path = str(dest)
+            elif spec.role == "engram" and spec.hf_subdir == "engram":
+                entry.ple_path = str(dest)
         except urllib.error.HTTPError as exc:
             if spec.role == "drafter":
                 print(
@@ -590,18 +637,14 @@ def pull_model(
             else:
                 raise
 
-    if entry.local_path:
+    if entry.architecture == "qwen4exp":
+        entry.drafter_path = str(draft_dir) if draft_dir else None
+        entry.ple_path = None if directory else find_qwen4_ple(Path(entry.local_path))
+    if ple_override is not None:
+        entry.ple_path = str(Path(ple_override).expanduser())
+    if directory:
+        entry.size_bytes = sum(p.stat().st_size for p in dest_dir.glob("*.safetensors") if p.is_file())
+    elif entry.local_path:
         entry.size_bytes = split_shard_total_bytes(entry.local_path)
-        if ple_override is not None:
-            ple_p = Path(ple_override).expanduser()
-            entry.ple_path = str(ple_p)
-            try:
-                is_split_in_dest = (
-                    re.search(r"-(\d+)-of-(\d+)\.gguf$", ple_p.name) is not None
-                    and ple_p.parent.resolve() == dest_dir.resolve()
-                )
-                if not is_split_in_dest and ple_p.is_file():
-                    entry.size_bytes += ple_p.stat().st_size
-            except OSError:
-                pass
+        entry.size_bytes += standalone_ple_bytes(Path(entry.local_path), entry.ple_path)
     return entry

@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from contextlib import closing
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field
@@ -47,8 +48,11 @@ from .catalog import (
     embedded_mtp_layers,
     find_dspark_drafter,
     find_dsv41_engram_ple,
+    find_qwen4_dflash_dirs,
+    get_model_search_dirs,
     gguf_prism_quants,
     qwen4_dflash_config_error,
+    qwen4_dflash_key,
 )
 from .cli import validate_moe_host_gb, validate_xeh_path
 from .downloader import (
@@ -181,11 +185,33 @@ def deepseek41_flags(opts: LaunchOptions) -> list[str]:
     return flags
 
 
-def normalize_dflash_dir(raw: str | None) -> str | None:
+def _named_dflash_dirs(model_path: str | Path | None, key: str) -> Iterator[Path]:
+    """Prefer siblings, then check other installations under the configured model roots."""
+    yield from map(Path, find_qwen4_dflash_dirs(model_path, prefer_dblaze=key == "dblaze"))
+    for root in get_model_search_dirs():
+        yield from (cfg.parent for cfg in sorted(root.rglob("config.json")))
+
+
+def normalize_dflash_dir(raw: str | None, model_path: str | Path | None = None) -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("--dflash requires a non-empty directory path")
+    key = qwen4_dflash_key(raw)
+    if key:
+        for candidate in _named_dflash_dirs(model_path, key):
+            name = candidate.name.lower()
+            if "qwen38" in name or "qwen3.8" in name:
+                continue
+            matches = "dblaze" in name if key == "dblaze" else (
+                "dblaze" not in name and ("radixark" in name or name == "dflash2"
+                                          or ("qwen4" in name and "dflash2" in name))
+            )
+            if matches and qwen4_dflash_config_error(candidate) is None:
+                return str(candidate.resolve())
+        raise FileNotFoundError(
+            f"No compatible Qwen4 --dflash {key} directory found. Run 'b70 pull <model> --dflash {key}'."
+        )
     path = Path(raw).expanduser()
     if not path.exists():
         raise FileNotFoundError(f"--dflash directory not found: {path}")
@@ -1442,6 +1468,8 @@ class B70UniversalAdapter:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         draft_path = _checked_draft(opts)
         arch_low = (entry.architecture or "").lower()
+        if arch_low == "qwen4exp" and ple_path is None and entry.ple_path:
+            ple_path = validate_ple(entry, entry.ple_path, backend=self.name)
         if arch_low == DEEPSEEK41_ARCH:
             return self._plan_deepseek41(entry, opts, free_cards, draft_path, ple_override=ple_path)
         if opts.spec is not None:
@@ -1464,7 +1492,7 @@ class B70UniversalAdapter:
             eff_slots = 1
 
         _validate_lookup_opt(opts.lookup)
-        explicit_dflash = normalize_dflash_dir(opts.dflash)
+        explicit_dflash = normalize_dflash_dir(opts.dflash, model_path=entry.local_path)
         if opts.dflash_spec is not None and (type(opts.dflash_spec) is not int or not 1 <= opts.dflash_spec <= 7):
             raise ValueError("--dflash-spec must be an integer in 1..7")
         if explicit_dflash is not None:
@@ -2329,7 +2357,7 @@ def _weight_bytes(
     total = 0
     shards = _split_shards(path)
     count = len(shards)
-    backbone_names = {s.filename for s in entry.files if s.role in ("main", "shard")}
+    backbone_names = {s.filename for s in entry.files if s.role in ("main", "shard") and not s.is_embedding}
     valid_ple = bool(ple_path and _ple_has_engram_table(Path(ple_path), arch=entry.architecture))
     replaced_by_ple = False
     for i, shard in enumerate(shards, start=1):
@@ -2337,7 +2365,7 @@ def _weight_bytes(
             is_expected_engram_slot = (
                 i > 1
                 and shard.name not in backbone_names
-                and (entry.architecture == "qwen4exp" or i == count or (count == 7 and i == 3))
+                and (i == (8 if count == 9 else count) or (count == 7 and i == 3 and "gsq" in path.name.lower()))
             )
             if (
                 entry.architecture in ("qwen4exp", DEEPSEEK41_ARCH)

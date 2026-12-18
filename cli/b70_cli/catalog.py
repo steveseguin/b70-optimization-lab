@@ -172,8 +172,17 @@ class ModelFileSpec:
     revision: str = "main"
     bytes_size: int = 0
     sha256: str = ""
-    role: str = "main"  # main | drafter | drafter_alt | vision | shard | engram (an NVMe-resident shard, not VRAM)
+    role: str = "main"  # main | metadata | dflash | drafter | drafter_alt | vision | shard | engram (an NVMe-resident shard, not VRAM)
     hf_subdir: str = ""
+    local_filenames: tuple[str, ...] = ()
+
+    @property
+    def is_embedding(self) -> bool:
+        # The original Qwen4 two-part manifest predates the separate Engram role.
+        return self.role == "engram" or (
+            self.role == "shard" and self.filename.startswith("Qwen4-")
+            and self.filename.endswith("-00002-of-00002.gguf")
+        )
 
 
 @dataclass
@@ -197,8 +206,166 @@ class ModelEntry:
     release: dict[str, Any] | None = None
 
 
+# DFlash-2 checkpoints are selectable companions, never standalone catalog targets.
+QWEN4_DFLASH2_DRAFTERS = {
+    "dblaze": {
+        "aliases": ("dblaze-ft",),
+        "hf_repo": "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B",
+        "revision": "e51eddfdceab82247fa024e14487ce8f47d159cf",
+        "dir_name": "DBlaze-FT-Qwen4-35B-A3B",
+        "files": [("config.json", 2109), ("model.safetensors", 790326352)],
+    },
+    "radixark": {
+        "aliases": ("dflash2",),
+        "hf_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+        "dir_name": "Qwen4-35B-A3B-Dflash2",
+        "files": [("config.json", 2072), ("model.safetensors", 790326352)],
+    },
+}
+
+
+def qwen4_dflash_key(raw: str | None) -> str | None:
+    """An existing path takes precedence over a short drafter name."""
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        for name, spec in QWEN4_DFLASH2_DRAFTERS.items():
+            if key in (name, *spec["aliases"]) and not Path(raw).expanduser().exists():
+                return name
+    return None
+
+
+def _native_entry(model_id: str, name: str, arch: str, aliases: list[str], files: list[ModelFileSpec],
+                  summary: str = "") -> ModelEntry:
+    return ModelEntry(
+        id=model_id, name=name, architecture=arch, aliases=aliases, summary=summary,
+        tier=1, engine="b70-universal", release=B70_RUNTIME_RELEASE,
+        hf_repo=files[0].hf_repo, files=files,
+        size_bytes=sum(f.bytes_size for f in files if f.role in ("main", "metadata", "shard", "engram")),
+    )
+
+
+_DSV41_Q8_PREFIX = (5782086, 50536121984, 50536121984, 50536122016, 50536122016, 50536122016, 36097230048)
+
+
+def _unsloth_dsv41_1214_entry(quant: str, aliases: list[str], sizes: tuple[int, ...],
+                              placement: str = "") -> ModelEntry:
+    repo = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"
+    rev = "d84dcdef7b153330554f89c54070152486b12b8f"
+    base = "DeepSeek-V4.1-Flash-1214"
+    # Nine-part releases keep a backbone shard AFTER the Engram table.
+    engram = 8 if len(sizes) == 9 else len(sizes)
+    files = []
+    for i, size in enumerate(sizes, 1):
+        if i == engram and quant == "BF16":
+            files.append(ModelFileSpec(
+                f"{base}-engram-MXFP8.gguf_file", repo, rev, size,
+                sha256="74c016d8a6e0a60c42691bf811750b8de39001e46262bd93334d692270ebbb80",
+                role="engram", hf_subdir="engram",
+            ))
+        else:
+            role = "main" if i == 1 else "engram" if i == engram else "shard"
+            files.append(ModelFileSpec(f"{base}-{quant}-{i:05d}-of-{len(sizes):05d}.gguf",
+                                       repo, rev, size, role=role, hf_subdir=quant))
+    files.append(ModelFileSpec(
+        f"dspark-{base}-Q8_0.gguf", repo, rev, 7976914912,
+        sha256="adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887", role="drafter",
+    ))
+    entry = _native_entry(
+        f"{base}-{quant}".lower().replace("_", "-"), f"{base} ({quant} + DSpark)",
+        DEEPSEEK41_ARCH, aliases, files,
+        f"{quant} with NVMe-mapped Engram, FP16 KV and a Q8_0 DSpark drafter. {placement}".strip(),
+    )
+    entry.min_b70_cards = DEEPSEEK41_MIN_CARDS
+    return entry
+
+
+def _qwen4_variants() -> list[ModelEntry]:
+    unsloth = "unsloth/Qwen4-35B-A3B-GGUF"
+    revision = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+    xe = "SergiioB/Qwen4-35B-A3B-XeBit4"
+    xe_rev = "f44c78a9f754dbbc2dc7d3dc88e6c47fc1a01918"
+    gsq = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+    gsq_rev = "38e9fe264223145a2c0b52e77d569da0a1161e9f"
+    return [
+        _native_entry(
+            "qwen4-35b-a3b-xebit4", "Qwen4-35B-A3B (XeBit4)", "qwen4exp",
+            ["qwen4-xebit4", "qwen4-35b-xebit4"],
+            [
+                ModelFileSpec("config.json", xe, xe_rev, 4760),
+                *[ModelFileSpec(filename, xe, xe_rev, size, role="metadata") for filename, size in (
+                    ("tokenizer.json", 13305274), ("tokenizer_config.json", 7334),
+                    ("chat_template.jinja", 11897), ("generation_config.json", 201),
+                    ("model.safetensors.index.json", 164234), ("tensor_sha256_manifest.json", 412124),
+                )],
+                *[ModelFileSpec(f"model-{i:05d}.safetensors", xe, xe_rev, size, role="shard")
+                  for i, size in enumerate((4080059384, 4198722808, 3949173080, 4196986728, 4198240240, 938754904), 1)],
+                ModelFileSpec("ngram_int8_row128.bin", xe, xe_rev, 20800470016, role="engram"),
+                ModelFileSpec("mmproj-BF16.gguf", unsloth, revision, 902822144, role="vision"),
+            ],
+            "XeBit4 safetensors with streamed n-gram embeddings. Default DFlash-2 drafter is DBlaze-FT.",
+        ),
+        _native_entry(
+            "qwen4-35b-a3b-gsq-rco-iq3-s", "Qwen4-35B-A3B (GSQ-RCO-IQ3_S)", "qwen4exp",
+            ["qwen4-iq3s", "qwen4-gsq-rco-iq3s", "qwen4-35b-iq3s"],
+            [
+                ModelFileSpec("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", gsq, gsq_rev, 16613949728),
+                ModelFileSpec("Qwen4-35B-A3B-ngram-BF16.gguf", gsq, gsq_rev, 40960917696,
+                              role="engram", hf_subdir="ngram"),
+                ModelFileSpec("mmproj-Qwen4-35B-A3B-BF16.gguf", gsq, gsq_rev, 902822048, role="vision"),
+            ],
+            "GSQ-RCO-IQ3_S GGUF with a separate BF16 n-gram table.",
+        ),
+        _native_entry(
+            "qwen4-35b-a3b-bf16", "Qwen4-35B-A3B (BF16)", "qwen4exp",
+            ["qwen4-bf16", "qwen4-35b-bf16", "qwen4-full-bf16"],
+            [
+                *[ModelFileSpec(f"Qwen4-35B-A3B-BF16-{i:05d}-of-00003.gguf", unsloth, revision, size,
+                                role=role, hf_subdir="BF16")
+                  for i, (size, role) in enumerate(((36113704416, "main"), (35736365888, "shard"),
+                                                   (40960917696, "engram")), 1)],
+                ModelFileSpec("mmproj-BF16.gguf", unsloth, revision, 902822144, role="vision"),
+            ],
+            "Three-part BF16 GGUF with streamed n-gram embeddings.",
+        ),
+    ]
+
+
+def _qwen38_files(quant: str, size: int) -> list[ModelFileSpec]:
+    repo = "unsloth/Qwen3.8-27B-GGUF"
+    rev = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
+    local = ("Qwen3.8-27B-Q4_K_M.gguf",) if quant == "UD-Q4_K_M" else ()
+    return [
+        ModelFileSpec(f"Qwen3.8-27B-{quant}.gguf", repo, rev, size, local_filenames=local),
+        ModelFileSpec("mtp-Qwen3.8-27B-Q4_0.gguf", repo, rev, 1369590656, role="drafter", hf_subdir="MTP"),
+        ModelFileSpec("mmproj-BF16.gguf", repo, rev, 931146432, role="vision"),
+    ]
+
+
+def _gemma_e4b_entry(quant: str, size: int, aliases: list[str]) -> ModelEntry:
+    repo = "unsloth/gemma-4-E4B-it-GGUF"
+    rev = "bfc15c382204943c3a8fff0c750b94ae2364d7a3"
+    q8 = quant == "UD-Q8_K_XL"
+    return _native_entry(
+        "gemma-4-e4b" if q8 else "gemma-4-e4b-q4km", f"Gemma 4 E4B-it ({quant})", "gemma4", aliases,
+        [
+            ModelFileSpec(f"gemma-4-E4B-it-{quant}.gguf", repo, rev, size,
+                          local_filenames=("gemma-4-E4B-it-Q8_0.gguf",) if q8 else ()),
+            ModelFileSpec("mtp-gemma-4-E4B-it-Q8_0.gguf", repo, rev, 98653248, role="drafter", hf_subdir="MTP"),
+            ModelFileSpec("mmproj-BF16.gguf", repo, rev, 991552320, role="vision"),
+        ],
+        "Gemma 4 E4B with vision and audio support, optional BF16 projector and Q8_0 MTP drafter.",
+    )
+
+
 def built_in_catalog() -> list[ModelEntry]:
     """Pinned Tier-1 optimized models + curated B70-tested models."""
+    bonsai = "prism-ml/Ternary-Bonsai-2.5-27B-GGUF"
+    bonsai_rev = "28a7093cc25bc151cc2b284c5570f12ce343fdcf"
+    minicpm = "openbmb/MiniCPM5-2B-GGUF"
+    minicpm_rev = "8ad02b786ab81e33d465e1c80562640c55ab2877"
+    lfm3 = "LiquidAI/LFM3-1.7B-GGUF"
+    lfm3_rev = "cd0c74c575b5c416f3011b5b4c298077f26ca8c2"
     return [
         ModelEntry(
             id="inkling-2-mini",
@@ -310,6 +477,7 @@ def built_in_catalog() -> list[ModelEntry]:
             ],
             release=B70_RUNTIME_RELEASE,
         ),
+        *_qwen4_variants(),
         ModelEntry(
             id="glm-4.7-flash-ud-q4-k-xl",
             name="GLM-4.7-Flash (UD-Q4_K_XL)",
@@ -523,6 +691,49 @@ def built_in_catalog() -> list[ModelEntry]:
             size_bytes=5779232 + 455086304 + 110595290592 + 37857465952 + 37282531776 + 36755743168 + 26039645760,
             release=B70_RUNTIME_RELEASE,
         ),
+        _unsloth_dsv41_1214_entry(
+            "UD-IQ1_S", ["dsv41-1214-ud-iq1-s", "dsv41-1214-iq1s", "deepseek41-1214-iq1s"],
+            (5782365, 49120285760, 48899707968, 24358546240, 110595290592),
+            "The backbone fits entirely in VRAM on 4 B70s.",
+        ),
+        _unsloth_dsv41_1214_entry(
+            "UD-IQ1_M", ["dsv41-1214-ud-iq1-m", "dsv41-1214-iq1m", "deepseek41-1214-iq1m"],
+            (5782365, 49707334240, 49292779104, 40803169120, 110595290592),
+            "Use 4 B70s with --embed-host and light Tier-1 offload, or 5 B70s for the full backbone in VRAM.",
+        ),
+        _unsloth_dsv41_1214_entry(
+            "UD-Q2_K_XL", ["dsv41-1214-ud-q2-k-xl", "dsv41-1214-q2kxl"],
+            (5782365, 48556572320, 49676109472, 49739174048, 49896202912, 1747692448, 135172021792),
+        ),
+        _unsloth_dsv41_1214_entry(
+            "UD-IQ3_XXS", ["dsv41-1214-ud-iq3-xxs", "dsv41-1214-iq3xxs"],
+            (5782365, 48879762784, 48980484448, 48920697696, 49790587232, 36874497632, 161284798692),
+        ),
+        _unsloth_dsv41_1214_entry(
+            "UD-IQ3_S", ["dsv41-1214-ud-iq3-s", "dsv41-1214-iq3s"],
+            (5782365, 49598749024, 47674987872, 49079797088, 49992825696, 47598879072, 18395215456, 161284798692),
+        ),
+        _unsloth_dsv41_1214_entry(
+            "UD-Q3_K_XL", ["dsv41-1214-ud-q3-k-xl", "dsv41-1214-q3kxl", "deepseek41-1214-q3kxl"],
+            (5782365, 48856798016, 48089733952, 49795071296, 49964721728, 49332670272, 36265845312, 208902215392),
+        ),
+        _unsloth_dsv41_1214_entry(
+            "UD-Q4_K_XL", ["dsv41-1214-ud-q4-k-xl", "dsv41-1214-q4kxl", "deepseek41-1214-q4kxl"],
+            (5782086, *(48129640000,) * 6, 208902215392, 9165923392),
+        ),
+        _unsloth_dsv41_1214_entry(
+            "UD-Q8_K_XL", ["dsv41-1214-ud-q8-k-xl", "dsv41-1214-q8kxl"],
+            (*_DSV41_Q8_PREFIX, 202758032592, 16835109952),
+        ),
+        _unsloth_dsv41_1214_entry(
+            "Q8_0", ["dsv41-1214-q8-0", "dsv41-1214-q8", "deepseek41-1214-q8"],
+            (*_DSV41_Q8_PREFIX, 208902215392, 16835109952),
+        ),
+        _unsloth_dsv41_1214_entry(
+            "BF16", ["dsv41-1214-bf16", "deepseek41-1214-bf16"],
+            (*_DSV41_Q8_PREFIX, 202758032592, 16835109952),
+            "Native MXFP4 experts and BF16 dense weights with standalone MXFP8 Engram.",
+        ),
         ModelEntry(
             id="ornith-1.5-35b-a3b-q4-k-m",
             name="Ornith-1.5-35B-A3B (Q4_K_M)",
@@ -562,10 +773,8 @@ def built_in_catalog() -> list[ModelEntry]:
             verified_tps="v2.0 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), nextn MTP --spec 3: 53.9 lossless / 67.3 balanced tok/s (1x) | 85.0 / 100.3 (2x TP=2) | no drafter: 16.6 (1x), 23.6 (2x)",
             min_b70_cards=1,
             hf_repo="unsloth/Qwen3.8-27B-GGUF",
-            files=[
-                ModelFileSpec(filename="Qwen3.8-27B-Q4_K_M.gguf", hf_repo="unsloth/Qwen3.8-27B-GGUF", role="main"),
-                ModelFileSpec(filename="mmproj-BF16.gguf", hf_repo="unsloth/Qwen3.8-27B-GGUF", role="vision"),
-            ],
+            files=_qwen38_files("UD-Q4_K_M", 16564259744),
+            size_bytes=16564259744,
             release=B70_RUNTIME_RELEASE,
         ),
         ModelEntry(
@@ -579,11 +788,53 @@ def built_in_catalog() -> list[ModelEntry]:
             verified_tps="14.5 tok/s (1x) | 21.1 tok/s (2x TP=2)",
             min_b70_cards=1,
             hf_repo="unsloth/Qwen3.8-27B-GGUF",
-            files=[
-                ModelFileSpec(filename="Qwen3.8-27B-Q8_0.gguf", hf_repo="unsloth/Qwen3.8-27B-GGUF", role="main"),
-                ModelFileSpec(filename="mmproj-BF16.gguf", hf_repo="unsloth/Qwen3.8-27B-GGUF", role="vision"),
-            ],
+            files=_qwen38_files("Q8_0", 29047086048),
+            size_bytes=29047086048,
             release=B70_RUNTIME_RELEASE,
+        ),
+        _native_entry(
+            "qwen3.8-27b-iq4xs", "Qwen3.8-27B (UD-IQ4_XS)", "qwen35",
+            ["qwen38-27b-iq4xs", "qwen3.8-27b-ud-iq4-xs"], _qwen38_files("UD-IQ4_XS", 14352911264),
+            "Qwen3.8 with an optional Q4_0 MTP drafter and BF16 vision projector.",
+        ),
+        _gemma_e4b_entry("UD-Q8_K_XL", 8711507072, ["gemma4-e4b", "gemma-4-e4b-it", "gemma4-e4b-q8"]),
+        _gemma_e4b_entry("Q4_K_M", 4977171584, ["gemma4-e4b-q4km", "gemma-4-e4b-it-q4km"]),
+        _native_entry(
+            "ternary-bonsai-2.5-27b", "Ternary-Bonsai-2.5-27B (PTQ1_0)", "qwen35",
+            ["bonsai", "bonsai-27b", "ternary-bonsai", "ternary-bonsai-2.5-27b-ptq1-0"],
+            [
+                ModelFileSpec("Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf", bonsai, bonsai_rev, 6232818944),
+                ModelFileSpec("Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf", bonsai, bonsai_rev, 931145856, role="vision"),
+            ],
+            "Ternary PTQ1_0 GGUF with embedded MTP and optional BF16 vision projector.",
+        ),
+        _native_entry(
+            "minicpm5-2b", "MiniCPM5-2B (Q4_K_M)", "minicpm5", ["minicpm5", "minicpm5-2b-q4km"],
+            [ModelFileSpec("MiniCPM5-2B-Q4_K_M.gguf", minicpm, minicpm_rev, 1561318368)],
+        ),
+        _native_entry(
+            "minicpm5-2b-q8", "MiniCPM5-2B (Q8_0)", "minicpm5", ["minicpm5-q8"],
+            [ModelFileSpec("MiniCPM5-2B-Q8_0.gguf", minicpm, minicpm_rev, 2679710688)],
+        ),
+        _native_entry(
+            "lfm3-1.7b", "LFM3-1.7B (NVFP4)", "lfm3", ["lfm3", "lfm3-1.7b-nvfp4"],
+            [ModelFileSpec("LFM3-1.7B-NVFP4.gguf", lfm3, lfm3_rev, 1280019776)],
+        ),
+        _native_entry(
+            "lfm3-1.7b-q8", "LFM3-1.7B (Q8_0)", "lfm3", ["lfm3-q8"],
+            [ModelFileSpec("LFM3-1.7B-Q8_0.gguf", lfm3, lfm3_rev, 1846238496)],
+        ),
+        _native_entry(
+            "lfm2.5-8b-a1b", "LFM2.5-8B-A1B (Q4_K_M)", "lfm2moe",
+            ["lfm2.5", "lfm2.5-8b", "lfm25-8b-a1b"],
+            [ModelFileSpec("LFM2.5-8B-A1B-Q4_K_M.gguf", "LiquidAI/LFM2.5-8B-A1B-GGUF",
+                           "49c14831707011e64d70b2ebd8462ba08d608434", 5155564768)],
+        ),
+        _native_entry(
+            "lfm2.5-24b-a2b", "LFM2.5-24B-A2B (Q4_K_M)", "lfm2moe",
+            ["lfm2.5-24b", "lfm25-24b-a2b"],
+            [ModelFileSpec("LFM2.5-24B-A2B-Q4_K_M.gguf", "LiquidAI/LFM2.5-24B-A2B-GGUF",
+                           "d790f111166905bfb36a81e12a403701ac23a1ca", 14526258464)],
         ),
         ModelEntry(
             id="gemma-4-12b",
@@ -867,19 +1118,66 @@ def find_dsv41_engram_ple(model_path: str | Path | None) -> str | None:
     return str(min(matches)[3]) if matches else None
 
 
-def _dsv41_total_size(primary: Path, ple_path: str | None) -> int:
-    total = split_shard_total_bytes(primary)
+_QWEN4_PLE_NAME = re.compile(r"Qwen4-35B-A3B-(?:ngram|engram)-.+\.gguf(?:_file)?", re.I)
+
+
+def _qwen4_embedding_shard(primary: Path) -> Path | None:
+    """Return the implicit embedding shard name for a two-part Qwen4 GGUF."""
+    split = _SPLIT_SHARD_RE.search(primary.name)
+    if not split or split.groups() != ("00001", "00002"):
+        return None
+    return primary.with_name(primary.name[:split.start()] + "-00002-of-00002.gguf")
+
+
+def qwen4_implicit_embedding(primary: Path, spec: ModelFileSpec) -> Path | None:
+    """Accept a numbered GSQ table or a Q4 symlink to a different n-gram quant."""
+    sibling = _qwen4_embedding_shard(primary)
+    if sibling and sibling.is_file() and sibling.stat().st_size:
+        if spec.role == "engram" or (sibling.is_symlink() and _QWEN4_PLE_NAME.fullmatch(sibling.resolve().name)):
+            return sibling
+    return None
+
+
+def find_qwen4_ple(primary: Path) -> str | None:
+    """Only supply a standalone n-gram table when the numbered sibling is absent."""
+    sibling = _qwen4_embedding_shard(primary)
+    if sibling is None or sibling.is_file():
+        return None
+    base = primary.parent
+    folders = [base, base / "ngram", base / "engram"]
+    if base.name.lower().startswith(_QUANT_DIR_PREFIXES) or "qwen4" in base.parent.name.lower():
+        folders.extend((base.parent / "ngram", base.parent / "engram"))
+    for folder in folders:
+        for candidate in sorted(folder.glob("*.gguf*")):
+            if _QWEN4_PLE_NAME.fullmatch(candidate.name) and candidate.is_file() and candidate.stat().st_size:
+                return str(candidate)
+    return None
+
+
+def _gguf_ple(primary: Path, arch: str) -> str | None:
+    if arch == "qwen4exp":
+        return find_qwen4_ple(primary)
+    if arch == DEEPSEEK41_ARCH:
+        return find_dsv41_engram_ple(primary)
+    return None
+
+
+def standalone_ple_bytes(primary: Path, ple_path: str | None) -> int:
+    """Count a standalone table only when it isn't already part of the split GGUF."""
     if not ple_path:
-        return total
+        return 0
     try:
         ple = Path(ple_path).expanduser()
         if not ple.is_file():
-            return total
+            return 0
+        sibling = _qwen4_embedding_shard(primary)
+        if sibling and sibling.is_file() and sibling.samefile(ple):
+            return 0
         if _SPLIT_SHARD_RE.search(ple.name) and ple.parent.resolve() == primary.parent.resolve():
-            return total
-        return total + ple.stat().st_size
+            return 0
+        return ple.stat().st_size
     except OSError:
-        return total
+        return 0
 
 
 def _gguf_sidecars(p: Path, arch: str, files: list[ModelFileSpec] | None = None) -> tuple[str | None, str | None]:
@@ -914,6 +1212,17 @@ def _scan_local_ggufs(search_dirs: list[Path]) -> list[Path]:
 def _complete_shard_set(primary: Path, files: list[ModelFileSpec]) -> bool:
     try:
         for spec in files:
+            if spec.is_embedding and spec.filename.startswith("Qwen4-") and _qwen4_embedding_shard(primary):
+                if qwen4_implicit_embedding(primary, spec):
+                    continue
+                ple = find_qwen4_ple(primary)
+                if ple:
+                    table = Path(ple)
+                    if table.name == spec.filename and spec.bytes_size and table.stat().st_size != spec.bytes_size:
+                        return False
+                    continue
+                if spec.role == "engram":
+                    return False
             if spec.role == "engram":
                 candidates = [primary.parent / spec.filename]
                 if spec.hf_subdir:
@@ -929,12 +1238,13 @@ def _complete_shard_set(primary: Path, files: list[ModelFileSpec]) -> bool:
                     split = _SPLIT_SHARD_RE.search(primary.name)
                     if split:
                         count = int(split[2])
-                        sib = primary.with_name(f"{primary.name[:split.start()]}-{count:05d}-of-{count:05d}.gguf")
+                        slot = 8 if count == 9 else count
+                        sib = primary.with_name(f"{primary.name[:split.start()]}-{slot:05d}-of-{count:05d}.gguf")
                         ok = sib.is_file() and sib.stat().st_size > 0
                 if not ok:
                     return False
                 continue
-            path = primary.parent / spec.filename
+            path = primary if spec.role == "main" else primary.parent / spec.filename
             if not path.is_file() or (spec.bytes_size and path.stat().st_size != spec.bytes_size):
                 return False
     except OSError:
@@ -942,12 +1252,40 @@ def _complete_shard_set(primary: Path, files: list[ModelFileSpec]) -> bool:
     return True
 
 
+def _discover_safetensors(entry: ModelEntry, roots: list[Path], ple: str | None) -> None:
+    names = {entry.hf_repo.split("/")[-1].lower(), entry.hf_repo.replace("/", "--").lower()}
+    shards = [spec for spec in entry.files if spec.role == "shard"]
+    engram = next(spec for spec in entry.files if spec.role == "engram")
+    for root in roots:
+        for config in root.rglob("config.json"):
+            directory = config.parent
+            if directory.name.lower() not in names:
+                continue
+            try:
+                if not _complete_shard_set(config, shards):
+                    continue
+                alt = directory / "ngram_bf16.gguf"
+                table = directory / engram.filename
+                has_int8 = table.is_file() and table.stat().st_size == engram.bytes_size
+                if not (ple or has_int8 or (alt.is_file() and alt.stat().st_size)):
+                    continue
+                local = _safetensors_dir_entry(directory)
+            except (OSError, ValueError):
+                continue
+            entry.local_path = local.local_path
+            entry.drafter_path = local.drafter_path
+            entry.vision_path = local.vision_path
+            entry.ple_path = ple
+            entry.size_bytes = local.size_bytes
+            return
+
+
 def discover_models(
     extra_dirs: list[str | Path] | None = None,
     *,
     allow_standalone_ple: str | None = None,
 ) -> list[ModelEntry]:
-    """Return all curated models (Tier 1 first) enriched with local install state + any extra local GGUFs."""
+    """Return curated GGUF and safetensors installs (Tier 1 first) and extra local GGUFs."""
     entries = built_in_catalog()
     standalone_ok = bool(
         allow_standalone_ple and isinstance(allow_standalone_ple, str)
@@ -962,15 +1300,20 @@ def discover_models(
     matched_paths: set[str] = set()
     for entry in entries:
         omit_engram = standalone_ok and entry.architecture in ("qwen4exp", DEEPSEEK41_ARCH)
-        shards = [f for f in entry.files if f.role == "shard" or (f.role == "engram" and not omit_engram)]
+        shards = [f for f in entry.files if f.role in ("shard", "engram")
+                  and not (omit_engram and f.is_embedding)]
         for fspec in entry.files:
             if fspec.role != "main":
                 continue
-            candidates = by_name.get(fspec.filename.lower(), [])
+            if fspec.filename == "config.json":
+                _discover_safetensors(entry, search_dirs, allow_standalone_ple if omit_engram else None)
+                continue
+            candidates = [p for name in (*fspec.local_filenames, fspec.filename)
+                          for p in by_name.get(name.lower(), [])]
             if not candidates:
                 continue
             hit = candidates[-1]
-            if shards:
+            if shards or omit_engram:
                 # Incomplete copies should not appear as separate installed models.
                 matched_paths.update(str(p.resolve()) for p in candidates)
                 hit = next(
@@ -985,18 +1328,15 @@ def discover_models(
                 entry.drafter_path, entry.vision_path = _gguf_sidecars(hit, entry.architecture, entry.files)
                 entry.ple_path = (
                     str(Path(allow_standalone_ple).expanduser()) if omit_engram
-                    else (find_dsv41_engram_ple(hit) if entry.architecture == DEEPSEEK41_ARCH else None)
+                    else _gguf_ple(hit, entry.architecture)
                 )
-                entry.size_bytes = (
-                    _dsv41_total_size(hit, entry.ple_path)
-                    if entry.architecture == DEEPSEEK41_ARCH
-                    else split_shard_total_bytes(hit)
-                )
+                entry.size_bytes = split_shard_total_bytes(hit) + standalone_ple_bytes(hit, entry.ple_path)
 
     # Add any other discovered local main GGUFs automatically as Tier 1 (if arch matches) or Tier 2
     for p in local_ggufs:
         rp = str(p.resolve())
-        if rp in matched_paths or is_auxiliary_gguf(p):
+        if (rp in matched_paths or is_auxiliary_gguf(p) or p.name.lower() == "ngram_bf16.gguf"
+                or _QWEN4_PLE_NAME.fullmatch(p.name)):
             continue
         try:
             meta = read_gguf_meta(p)
@@ -1013,7 +1353,7 @@ def discover_models(
             tier, engine, rel = 2, "llama-server", None
         slug = p.stem.lower().replace("_", "-")
         drafter, vision = _gguf_sidecars(p, arch)
-        ple = find_dsv41_engram_ple(p) if arch == DEEPSEEK41_ARCH else None
+        ple = _gguf_ple(p, arch)
         entries.append(
             ModelEntry(
                 id=slug,
@@ -1028,7 +1368,7 @@ def discover_models(
                 drafter_path=drafter,
                 vision_path=vision,
                 ple_path=ple,
-                size_bytes=_dsv41_total_size(p, ple) if arch == DEEPSEEK41_ARCH else split_shard_total_bytes(p),
+                size_bytes=split_shard_total_bytes(p) + standalone_ple_bytes(p, ple),
                 release=rel,
             )
         )
@@ -1059,7 +1399,7 @@ def safetensors_dir_arch(path: Path) -> str:
         if not isinstance(section, dict) or "model_type" not in section:
             continue
         mtype = section.get("model_type")
-        if mtype not in SAFETENSORS_QWEN4_TYPES:
+        if not isinstance(mtype, str) or mtype not in SAFETENSORS_QWEN4_TYPES:
             return str(mtype) if isinstance(mtype, str) and mtype else "unknown"
         recognized = True
     return "qwen4exp" if recognized else "unknown"
@@ -1106,6 +1446,7 @@ def _safetensors_dir_entry(p: Path) -> ModelEntry:
         summary=f"Local safetensors checkpoint ({arch}, {len(shards)} shard(s))",
         local_path=str(rp),
         drafter_path=next(iter(find_qwen4_dflash_dirs(rp, prefer_dblaze=True)), None),
+        vision_path=str(rp / "mmproj-BF16.gguf") if (rp / "mmproj-BF16.gguf").is_file() else None,
         size_bytes=sum(f.stat().st_size for f in shards),
         release=B70_UNIVERSAL_RELEASE,
     )
@@ -1140,7 +1481,7 @@ def resolve_model(
         ple = (
             str(Path(allow_standalone_ple).expanduser())
             if standalone_ok
-            else (find_dsv41_engram_ple(p) if arch == DEEPSEEK41_ARCH else None)
+            else _gguf_ple(p, arch)
         )
         return ModelEntry(
             id=p.stem.lower().replace("_", "-"),
@@ -1154,7 +1495,7 @@ def resolve_model(
             drafter_path=drafter,
             vision_path=vision,
             ple_path=ple,
-            size_bytes=_dsv41_total_size(p, ple) if arch == DEEPSEEK41_ARCH else split_shard_total_bytes(p),
+            size_bytes=split_shard_total_bytes(p) + standalone_ple_bytes(p, ple),
             release=rel,
         )
 
