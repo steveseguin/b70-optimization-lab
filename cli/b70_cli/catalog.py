@@ -20,22 +20,22 @@ from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v2.1-universal",
-    "version": "v2.1-universal",
-    "asset_name": "arcane-v2.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v2.3-universal",
+    "version": "v2.3-universal",
+    "asset_name": "arcane-v2.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.1-universal/arcane-v2.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v2.3-universal/arcane-v2.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "3bf4c07baf10b30ed0c90b2454516db57a15fda74c5c7e892721da2660b38e0e",
-    "asset_bytes": 64014236,
+    "asset_sha256": "0aaca0430a22f5570142ac0f191c47f72e5acb0b5cbb43eb069cf890c54ccc70",
+    "asset_bytes": 70713884,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.1-universal/manifest.json"
+        "arcane-v2.3-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.1-universal/SHA256SUMS.txt"
+        "arcane-v2.3-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -45,6 +45,9 @@ ARCANE_GATED_ARCHS = frozenset({"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "
 ARCANE_ARCHIVE_CAPS = {
     # Wave-21N (79754d2fbb), arcane/src/engine.hpp and tools/b70_engine.cpp.
     ("arcane-v2.1-universal", "3bf4c07baf10b30ed0c90b2454516db57a15fda74c5c7e892721da2660b38e0e"):
+        {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "embedded-nextn"},
+    # Wave-23B (847e6960d8), arcane-v2.3-universal.
+    ("arcane-v2.3-universal", "0aaca0430a22f5570142ac0f191c47f72e5acb0b5cbb43eb069cf890c54ccc70"):
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "embedded-nextn"},
 }
 
@@ -581,17 +584,16 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="b70-universal",
             architecture=DEEPSEEK41_ARCH,
             aliases=["deepseek41-1214", "dsv41-1214", "deepseek-v4.1-flash-1214-unsloth", "dsv41-1214-ud-iq2xxs"],
-            summary="DeepSeek-V4.1-Flash-1214 Unsloth UD-IQ2_XXS (v3.1) on native Xe2 Arcane (1..8 B70s with Wave-22U, one sequence, FP16 KV "
-                    "in every mode). 153.95 GiB GPU backbone (shards 00001..00005) + 188.83 GiB lossless --ple MXFP8 Engram "
-                    "memory-mapped from NVMe. The tagged arcane-v2.1-universal binary supports dspark-Q8_0 (managed default) "
-                    "and BF16 DSpark (--spec 1..5, default 5). Until the next tagged tarball ships, the Wave-21S through Wave-21V "
-                    "speedups and MicaQuant/DSpark-MRE-IQ2_XXS (Q6_K dense weights, IQ2_XXS experts, 3.7 GiB less cluster VRAM) "
-                    "require a Wave-21S+ source build.",
-            verified_tps="Source builds only. v2.1v / Wave-21V (6x B70 EP=6, catalog dspark-Q8_0.gguf --spec 5): 56.67 avg lossless 0-ULP (73.75 math, uncached P4096 +0.93% to 131.86) / "
-                         "94.91 avg balanced (94.97 arm peak) / 96.88 avg speed (top-5/6, 107.90 code / 131.23 math example [0-ULP]) tok/s "
-                         "(qtile 40/40 blocks overall, incl. 27 Q8_0_P + Q6_K wo_a->wo_b FP16 + Ramp256: 1,610.2 uncached P8192 [134.8 avg dec] / "
-                         "1,865.6 uncached P16384 Balanced, 1,699.0 uncached Speed P8192; HostCache P8192 2.53 ms Speed / 6.16 ms Bal). "
-                         "Wave-21U P4096 pf +22.05% (136.4); Wave-21S DSpark-MRE-IQ2_XXS: 51.43 lossless 0-ULP / 87.73 balanced @ 1.144 GiB rank-5 VRAM",
+            summary="DeepSeek-V4.1-Flash-1214 Unsloth UD-IQ2_XXS (v3.1) on native Xe2 Arcane v2.3-universal (1..8 B70s with "
+                    "3-tier VRAM/host-RAM/O_DIRECT NVMe offload, one sequence, FP16 KV in every mode). 153.95 GiB GPU "
+                    "backbone (shards 00001..00005) + 188.83 GiB lossless --ple MXFP8 Engram memory-mapped from NVMe, "
+                    "supporting dspark-Q8_0 (managed default), DSpark-MRE-IQ2_XXS, BF16 DSpark (--spec 1..5, default 5) "
+                    "with DDTree, and --lookup 1..5.",
+            verified_tps="v2.3 / Wave-22M..22W (UD-IQ2_XXS + MXFP8 + dspark-Q8_0 --spec 5): 6x 32K gen=256 "
+                         "62.88 lossless 0-ULP (76.21 code / 70.06 math / 42.36 prose; 320.53 P4096) / 97.58 balanced "
+                         "(124.38 code / 110.42 math / 57.95 prose; 1,658.91 P8192); 8K gen=64 warm .xeh: "
+                         "6x 67.76/107.46, 5x 59.03/83.19, 4x 54.15/66.42 (533.01 P512), 3x 21.94/23.83, "
+                         "2x 9.25/9.36, 1x 3.91 code, asym 14.53/14.88 tok/s",
             min_b70_cards=DEEPSEEK41_MIN_CARDS,
             hf_repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
             files=[

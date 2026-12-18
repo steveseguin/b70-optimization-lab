@@ -1,0 +1,49 @@
+{
+  "wave": "Wave-23B (Z202)",
+  "version": "arcane-v2.3b",
+  "timestamp_utc": "2026-12-18T10:02:00Z",
+  "status": "passed",
+  "total_new_gpu_faults": 0,
+  "release": {
+    "tag": "arcane-v2.3-universal",
+    "version": "v2.3-universal",
+    "git_commit": "847e6960d80196d6994d774b263681a4d3be6b3f",
+    "git_commit_short": "847e6960d8",
+    "url": "https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.3-universal",
+    "asset_name": "arcane-v2.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "asset_bytes": 70713884,
+    "asset_sha256": "0aaca0430a22f5570142ac0f191c47f72e5acb0b5cbb43eb069cf890c54ccc70",
+    "manifest_bytes": 6588,
+    "manifest_sha256": "60db1878ae2e2d0b3650d47568228c5edee926f59af0b8a38719a8f6a7799c87",
+    "bin_arcane_bytes": 196789640,
+    "bin_arcane_sha256": "ac2397ce0ffb12b6dab2bfb5145578565ee76ae016fd64b7848c2452e49dddb6",
+    "bin_arcane_tokenizer_bytes": 334568,
+    "bin_arcane_tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "universal_server_sha256": "4583b8f65d9b510412b9fa2b17cadbbd8ab9b7ee1e417febeedb51ff93b5d0f3"
+  },
+  "ci_and_table_gates": {
+    "issue_518_cli_flags_tests": "8/8 OK (test_b70_engine_cli_flags.py)",
+    "issue_518_qwen4_preflight_tests": "12/12 OK (test_qwen4_mtp_preflight_209_cpu.py)",
+    "issue_517_upstream_iq_table_hashes": "8/8 tables match llama.cpp b12588",
+    "w22y_quant_compat_check": "90 host/ASan+UBSan checks over 10,027,008 values + BMG-G31/Xe-LPG syntax OK"
+  },
+  "isolated_pull_and_490": {
+    "command": "B70_HOME=<iso> python3 -B -m b70_cli.main pull --engine-only",
+    "pull_s": 5.46,
+    "installed_server_sha256_match": true,
+    "b70_serve_exposes_exit_on_replica_exhaustion_flag": false,
+    "supervisor_scope_note": "--exit-on-replica-exhaustion and --drain-timeout apply to standalone serve/universal_server.py (or B70_SERVER_EXIT_ON_REPLICA_EXHAUSTION=1 / B70_SERVER_DRAIN_TIMEOUT); bounded supervisor exit/restart recovery only.",
+    "supervisor_installed_tests": "ReplicaSupervisorExitTest 2/2 OK (incl. 6/6 lifecycle subtests) on installed universal_server.py"
+  },
+  "card5_packaged_smoke": {
+    "card": "5",
+    "model": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+    "flags": "--slots 1 --ctx 4096 --mode lossless --kv f16 --exit-on-replica-exhaustion",
+    "isolated_engine_exe_verified": true,
+    "ready_s": 33.53,
+    "chat_http_status": 200,
+    "chat_ms": 324.63,
+    "sigterm_exit_code": 0,
+    "total_new_gpu_faults": 0
+  }
+}

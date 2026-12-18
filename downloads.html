@@ -21,7 +21,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:title" content="Download &amp; Run — Prebuilt Intel Arc Pro B70 Engines &amp; b70 CLI">
-<meta name="twitter:description" content="Download Arcane v2.1 and the b70 CLI for Intel Arc Pro B70 on Linux. Compare v2.1 DeepSeek-V4.1-Flash-1214 and v2.0 sweep benchmarks and set up image, video and speech input.">
+<meta name="twitter:description" content="Download Arcane v2.3 and the b70 CLI for Intel Arc Pro B70 on Linux. Compare v2.3 DeepSeek-V4.1-Flash-1214 and previous v2.0 sweep benchmarks and set up image, video and speech input.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <script type="application/ld+json">
 {
@@ -30,9 +30,9 @@
   "name": "Arcane and the b70 CLI for Intel Arc Pro B70",
   "operatingSystem": "Linux (Ubuntu 24.04+ x86_64)",
   "applicationCategory": "DeveloperApplication",
-  "softwareVersion": "arcane-v2.1-universal",
+  "softwareVersion": "arcane-v2.3-universal",
   "url": "https://neural.download/downloads.html",
-  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.1-universal/arcane-v2.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.3-universal/arcane-v2.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
   "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
 }
 </script>
@@ -461,8 +461,8 @@
       <span class="s">Pages allocated as the prompt grows · <a href="#context">Context checks</a></span>
     </div>
     <div class="dl-stat">
-      <span class="k">Arcane v2.1 · BMG-G31</span>
-      <span class="v">61.0 MiB</span>
+      <span class="k">Arcane v2.3 · BMG-G31</span>
+      <span class="v">67.4 MiB</span>
       <span class="s">Engine and runtime libraries · <a href="#universal-release">Download &amp; verify</a></span>
     </div>
   </div>
@@ -517,74 +517,84 @@ b70 ps</pre>
   </section>
 
   <section id="inkling-release">
-    <h2 id="universal-release">2. Download Arcane v2.1-universal</h2>
+    <h2 id="universal-release">2. Download Arcane v2.3-universal</h2>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
-          <span class="dl-badge blue">arcane-v2.1-universal</span>
+          <span class="dl-badge blue">arcane-v2.3-universal</span>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
           <h3 style="margin:10px 0 4px;">One binary for Intel Arc Pro B70</h3>
-          <p style="margin:0;color:var(--muted);">Built from <code>79754d2fbb</code> for Ubuntu 24.04+ (glibc ≥ 2.39). The 164 MiB <code>bin/arcane</code> ships with SYCL, Level Zero and UMF libraries, plus <code>serve/universal_server.py</code>, <code>#427</code>/<code>#436</code> client interruption, and 7-format NVMe Engram support. No separate oneAPI compiler or runtime install is needed.</p>
+          <p style="margin:0;color:var(--muted);">Built from <code>847e6960d8</code> for Ubuntu 24.04+ (glibc ≥ 2.39). The 188 MiB <code>bin/arcane</code> ships with SYCL, Level Zero and UMF libraries, plus <code>serve/universal_server.py</code>, <code>1..8</code>-GPU EP 3-tier offload, fast ESIMD <code>MXFP4</code> DPAS MoE, <code>DDTree</code>, 21-format universal quant compatibility, and 7-format NVMe Engram support. No separate oneAPI compiler or runtime install is needed.</p>
         </div>
       </div>
 
       <div class="dl-actions">
-        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.1-universal/arcane-v2.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Arcane v2.1-universal (.tar.gz · 61.0 MiB)</a>
-        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.1-universal">GitHub Release Notes</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.1-universal/SHA256SUMS.txt">SHA256SUMS.txt</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.1-universal/manifest.json">manifest.json</a>
+        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.3-universal/arcane-v2.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Arcane v2.3-universal (.tar.gz · 67.4 MiB)</a>
+        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.3-universal">GitHub Release Notes</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.3-universal/SHA256SUMS.txt">SHA256SUMS.txt</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.3-universal/manifest.json">manifest.json</a>
       </div>
-      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>3bf4c07baf10b30ed0c90b2454516db57a15fda74c5c7e892721da2660b38e0e</code> (64,014,236 bytes)</p>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>0aaca0430a22f5570142ac0f191c47f72e5acb0b5cbb43eb069cf890c54ccc70</code> (70,713,884 bytes)</p>
 
       <h4 style="margin:18px 0 6px;">Verify before unpacking</h4>
       <p>Run this in the download directory. The CLI checks the release hash automatically.</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-runtime">Copy</button>
-        <pre id="cmd-runtime">file=arcane-v2.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
-sha=3bf4c07baf10b30ed0c90b2454516db57a15fda74c5c7e892721da2660b38e0e
+        <pre id="cmd-runtime">file=arcane-v2.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
+sha=0aaca0430a22f5570142ac0f191c47f72e5acb0b5cbb43eb069cf890c54ccc70
 printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</pre>
       </div>
-      <p>For an existing CLI install, <code>b70 pull --engine-only</code> fetches the published bundle without fetching model weights. See the <a href="docs/release-notes/arcane-v2.1-universal.md">v2.1 release notes</a> for file hashes and tested features.</p>
+      <p>For an existing CLI install, <code>b70 pull --engine-only</code> fetches the published bundle without fetching model weights. See the <a href="docs/release-notes/arcane-v2.3-universal.md">v2.3 release notes</a> for file hashes and tested features.</p>
     </div>
 
-    <h3 id="release-v21-results">DeepSeek benchmarks: shipped Arcane v2.1-universal and source build (DeepSeek-V4.1-Flash-1214 · 6× B70 EP=6)</h3>
-    <p>The first two rows were measured on the shipped <code>bin/arcane</code> binary (<code>d1a770d30b</code>, <code>6,658</code> kernels with <code>0</code> spills, <code>TOTAL_NEW_GPU_FAULTS=0</code>) using <code>FP16 KV</code> and <code>DSpark-BF16</code> (<code>--spec 5</code>). The separately labeled <a href="docs/release-notes/arcane-v2.1v-deepseek41-1214-unsloth-q6k-wo-hf-lossless-mla-h8-serve-drain-receipts.json">Wave-21V</a> row (building on <a href="docs/release-notes/arcane-v2.1s-deepseek41-1214-causal-cone-q6k-head-dspark-mre-receipts.json">Wave-21S</a>–<a href="docs/release-notes/arcane-v2.1u-deepseek41-1214-unsloth-q6k-q8p-qtile-dspark-lossless-slice-receipts.json">21U</a>) is from a lab source build, not the downloadable Universal bundle; it uses catalog <code>dspark-Q8_0</code> (<code>--spec 5</code>). The remaining models stay on the unchanged v2.0 sweep table directly below.</p>
+    <h3 id="release-v21-results">DeepSeek benchmarks: shipped Arcane v2.3-universal (DeepSeek-V4.1-Flash-1214 · 1×–6× B70)</h3>
+    <p>Measured on the shipped <code>bin/arcane</code> family (<code>ac2397ce0f</code> / Wave-22M–23A, <code>0</code> `.ze_info` spills across <code>4,379</code> kernels, <code>TOTAL_NEW_GPU_FAULTS=0</code>) using <code>FP16 KV</code> and <code>DSpark --spec 5</code>. The earlier 16-lane models stay on the previous v2.0 sweep table directly below.</p>
     <div class="table-wrap" tabindex="0" role="region" aria-labelledby="release-v21-results">
-      <table class="dl-table" aria-label="Shipped Universal and Wave-21V source DeepSeek-V4.1-Flash-1214 benchmarks on 6x B70 EP=6">
+      <table class="dl-table" aria-label="Shipped Arcane v2.3-universal DeepSeek-V4.1-Flash-1214 benchmarks across 1x-6x B70">
         <thead>
           <tr>
             <th scope="col">Model &amp; Engram</th>
-            <th scope="col">Context</th>
+            <th scope="col">Cards &amp; Ctx</th>
             <th scope="col">Lossless decode<br>(mean · code / math / prose)</th>
             <th scope="col">Balanced decode<br>(FP16 KV · code / math / prose)</th>
-            <th scope="col">Balanced prefill<br>(P2048 / P8192)</th>
-            <th scope="col">HostCache<br>(P2048)</th>
+            <th scope="col">Prefill<br>(Lossless / Balanced)</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <th scope="row">DeepSeek-V4.1-Flash-1214<br><small>GSQ-RCO-IQ2_XXS · IQ4_NL NVMe Engram · DSpark (k=5)</small></th>
-            <td>16,384</td>
+            <th scope="row">DeepSeek-V4.1-Flash-1214 (Unsloth v3.1, Wave-22M)<br><small>UD-IQ2_XXS · --ple MXFP8 Engram · DDTree + R=4 MoE · dspark-Q8_0 (k=5)</small></th>
+            <td>6× · 32K</td>
+            <td><strong>62.88 tok/s</strong><br><small>76.21 / 70.06 / 42.36 · 0-ULP</small></td>
+            <td><strong>97.58 tok/s</strong><br><small>124.38 / 110.42 / 57.95</small></td>
+            <td><strong>320.53</strong> (P4096 Lossless)<br><small><strong>1,658.91</strong> (P8192 Balanced)</small></td>
+          </tr>
+          <tr>
+            <th scope="row">DeepSeek-V4.1-Flash-1214 3-Tier Offload (Waves 22V–22W)<br><small>UD-IQ2_XXS · --ple MXFP8 · --embed-host --moe-host-gb auto · warm .xeh</small></th>
+            <td>1×–6× &amp; asym · 8K</td>
+            <td><strong>67.8</strong> (6×) · <strong>59.0</strong> (5×) · <strong>54.2</strong> (4×)<br><small>21.9 (3×) · 14.5 (asym) · 9.25 (2×) · 3.91 code (1×)</small></td>
+            <td><strong>107.5</strong> (6×) · <strong>83.2</strong> (5×) · <strong>66.4</strong> (4×)<br><small>23.8 (3×) · 14.9 (asym) · 9.36 (2×)</small></td>
+            <td>P512: <strong>282.1 / 1,115.5</strong> (6×)<br><small>203.3 / 533.0 (4×) · 119.7 / 146.4 (3×)</small></td>
+          </tr>
+          <tr>
+            <th scope="row">DeepSeek-V4.1-Flash-1214 (Wave-23A)<br><small>UD-Q3_K_XL (262.92 GiB MXFP4+IQ3_S) · --ple MXFP8 · warm .xeh</small></th>
+            <td>6× · 8K</td>
+            <td><strong>36.62 tok/s</strong> (dec-warm .xeh)<br><small>50.28 / 34.55 / 25.03 · 16.55 combined .xeh</small></td>
+            <td><strong>36.28 tok/s</strong> (dec-warm .xeh)<br><small>62.46 / 30.62 / 15.76 · 21.28 combined .xeh</small></td>
+            <td>Combined P512: <strong>76.58 / 124.61</strong><br><small>Decode-warm P512: 43.49 / 49.85</small></td>
+          </tr>
+          <tr>
+            <th scope="row">DeepSeek-V4.1-Flash-1214 (Wave-23A)<br><small>UD-Q3_K_XL (262.92 GiB) · --ple MXFP8 · --embed-host --moe-host-gb auto</small></th>
+            <td>4× · 8K</td>
+            <td><strong>6.95 tok/s</strong><br><small>7.77 / 6.78 / 6.30 · 0-ULP</small></td>
+            <td><strong>6.91 tok/s</strong><br><small>7.87 / 7.22 / 5.65</small></td>
+            <td>P512: <strong>43.15 / 49.18 tok/s</strong><br><small>84.6% DSpark · 6.5–7.0% misses</small></td>
+          </tr>
+          <tr>
+            <th scope="row">DeepSeek-V4.1-Flash-1214 (earlier Wave-21N)<br><small>GSQ-RCO-IQ2_XXS · IQ4_NL NVMe Engram · DSpark (k=5)</small></th>
+            <td>6× · 16K</td>
             <td><strong>57.2 tok/s</strong><br><small>62.8 / 68.2 / 40.6</small></td>
             <td><strong>99.9 tok/s</strong><br><small>110.4 / 127.6 / 61.5</small></td>
-            <td><strong>1,375.1</strong> / <strong>1,397.1 tok/s</strong><br><small>1,489.4 / 5,863.7 ms</small></td>
-            <td><strong>2.2 ms</strong><br><small>711× (2,048 tok)</small></td>
-          </tr>
-          <tr>
-            <th scope="row">DeepSeek-V4.1-Flash-1214<br><small>GSQ-RCO-IQ2_XXS · --ple lossless MXFP8 Engram · DSpark (k=5)</small></th>
-            <td>32,768</td>
-            <td><strong>55.0 tok/s</strong><br><small>57.6 / 67.8 / 39.6</small></td>
-            <td><strong>96.4 tok/s</strong><br><small>103.8 / 124.0 / 61.4</small></td>
-            <td><strong>1,322.5</strong> / <strong>1,396.2 tok/s</strong><br><small>1,548.6 / 5,867.4 ms</small></td>
-            <td>—</td>
-          </tr>
-          <tr>
-            <th scope="row">DeepSeek-V4.1-Flash-1214 (Unsloth v3.1, Wave-21V source build only)<br><small>UD-IQ2_XXS (shards 1..5) · --ple lossless MXFP8 Engram · qtile (40/40 blocks overall, including 27 Q8_0_P) + Q6_K wo_a->wo_b FP16 + gated H8 MLA + DSpark fast dense (dspark-Q8_0 k=5)</small></th>
-            <td>32,768</td>
-            <td><strong>56.7 tok/s avg</strong><br><small>59.7 / 73.8 / 36.6 · uncached P4096 pf <strong>131.9</strong> (+0.9%, 0-ULP)</small></td>
-            <td><strong>94.9 avg</strong> Bal (95.0 peak) / <strong>96.9 avg</strong> Spd<br><small>Spd: 107.9 / 131.2 on tested math example (0-ULP) / 51.5</small></td>
-            <td><strong>1,610.2</strong> (8K uncached) / <strong>1,865.6</strong> (16K uncached)<br><small>Speed 8K uncached: 1,699.0 (141.3 dec) · Bal 8K dec 134.8 uncached</small></td>
-            <td><strong>2.5 ms</strong> Spd / <strong>6.2 ms</strong> Bal<br><small>HostCache P8192 (mode-isolated)</small></td>
+            <td><strong>1,375.1</strong> (P2048) / <strong>1,397.1</strong> (P8192)<br><small>2.2 ms HostCache (711×)</small></td>
           </tr>
         </tbody>
       </table>
@@ -728,8 +738,8 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
       <div id="lab-update">
         <!-- ARCANE_LIVE_DATA:headline -->
         <p class="lab-check">
-          <strong>Source build · Wave 23A</strong>
-          <a href="docs/release-notes/arcane-v2.3a-deepseek41-1214-ud-q3-k-xl-live-6x-4x-receipts.json">Lab measurements</a>
+          <strong>Source build · Wave 23B</strong>
+          <a href="docs/release-notes/arcane-v2.3b-arcane-v23-universal-release-490-517-518-receipts.json">Lab measurements</a>
         </p>
         <!-- /ARCANE_LIVE_DATA:headline -->
       </div>
@@ -911,7 +921,7 @@ b70 ui</pre>
 
 <footer class="site-footer"><div class="wrap">
   <p><strong>neural.download</strong> · Community Intel Arc Pro B70 Optimization Lab · <a href="https://github.com/steveseguin/b70-optimization-lab/releases">All GitHub Releases</a> · <a href="index.html">Home</a></p>
-  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.3a · Wave-23A · 2026-12-18 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.3b · Wave-23B · 2026-12-18 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 
 <script>

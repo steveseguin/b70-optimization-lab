@@ -4298,15 +4298,15 @@ class TestLfm2VlVision(unittest.TestCase):
 
 
 class TestArcaneV21Catalog(unittest.TestCase):
-    """Wave-21O/21Q: v2.1 runtime release pin and DeepSeek-V4.1-Flash-1214 entries."""
+    """Wave-23B: v2.3 runtime release pin and DeepSeek-V4.1-Flash-1214 entries."""
 
     def test_v21_release_and_dsv41_1214_entries(self):
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.1-universal")
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.3-universal")
         self.assertEqual(
             catalog.B70_RUNTIME_RELEASE["asset_sha256"],
-            "3bf4c07baf10b30ed0c90b2454516db57a15fda74c5c7e892721da2660b38e0e",
+            "0aaca0430a22f5570142ac0f191c47f72e5acb0b5cbb43eb069cf890c54ccc70",
         )
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 64014236)
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 70713884)
         by_id = {e.id: e for e in catalog.built_in_catalog()}
 
         unsloth = by_id["deepseek-v4.1-flash-1214"]

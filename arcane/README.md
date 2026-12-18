@@ -17,7 +17,7 @@ launches and the browser dashboard.
 
 Use Ubuntu 24.04 x86-64, one B70, an Intel GPU driver with Level Zero, Python 3
 and `curl`. The [installer](../scripts/install-b70.sh) puts `b70` in `~/.local/bin`.
-The [v2.1 runtime](../docs/release-notes/arcane-v2.1-universal.md) includes its Intel
+The [v2.3 runtime](../docs/release-notes/arcane-v2.3-universal.md) includes its Intel
 libraries. No oneAPI install is needed. Budget extra time for the initial download.
 
 ```bash
@@ -212,11 +212,11 @@ of the drafter. HF-directory XeBit4 checkpoints require this table at load time.
 
 #### DeepSeek-V4.1-Flash prompt lookup
 
-Use a **Wave-21Y or newer source build** (or set `B70_ENGINE_DIR` to a matching
-Wave-21X+ bundle with both `b70_engine` and `universal_server.py`).
-The prebuilt [v2.1-universal bundle](../docs/release-notes/arcane-v2.1-universal.md)
-is Wave-21N and does not support DeepSeek-V4.1 prompt lookup; `b70` fails closed
-when pointed at an older or mismatched engine/server pair.
+Use the **prebuilt [v2.3-universal bundle](../docs/release-notes/arcane-v2.3-universal.md)**
+or a matching **Wave-21Y or newer source build** (set `B70_ENGINE_DIR` if pointing at
+an unpacked bundle containing both `b70_engine` and `universal_server.py`).
+The earlier `v2.1-universal` bundle (Wave-21N) did not support DeepSeek-V4.1
+prompt lookup; `b70` fails closed when pointed at an older or mismatched engine/server pair.
 
 On DeepSeek-V4.1, `--lookup 1` through `--lookup 5` is an **alternative to
 DSpark**, not an add-on. Use one slot on six B70s with FP16 KV, and omit

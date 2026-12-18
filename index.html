@@ -734,9 +734,9 @@ Style genome (duotone-hixffp):
               <td><strong>293.8 Lossless</strong><br><small>347.5 Balanced · lossy</small></td>
             </tr>
             <tr>
-              <th scope="row"><a href="docs/release-notes/arcane-v2.1-universal.md">DeepSeek-V4.1-Flash-1214</a><br><small>GSQ-RCO-IQ2_XXS + DSpark-BF16 · 6× EP=6 · v2.1-universal</small></th>
-              <td><strong>1,375.1</strong> Balanced @ 16K<br><small><strong>1,397.1</strong> @ 8K &middot; <strong>1,396.2</strong> (--ple MXFP8 32K)<br>2.2 ms HostCache (711&times;)</small></td>
-              <td><strong>57.2 Lossless</strong> (<strong>55.0</strong> @ 32K MXFP8)<br><small>Lossy &middot; <strong>99.9 Balanced</strong> / <strong>96.4</strong> @ 32K (FP16 KV)<br>127.6 math &middot; 110.4 code</small></td>
+              <th scope="row"><a href="docs/release-notes/arcane-v2.3-universal.md">DeepSeek-V4.1-Flash-1214</a><br><small>UD-IQ2_XXS + MXFP8 + dspark-Q8_0 · 1×–6× · v2.3-universal</small></th>
+              <td><strong>1,658.9</strong> Balanced @ 8K<br><small><strong>320.5</strong> Lossless @ 4K &middot; <strong>2.5 ms</strong> HostCache</small></td>
+              <td><strong>62.9 Lossless</strong> (6× 32K) · <strong>54.2</strong> (4×)<br><small>Lossy &middot; <strong>97.6 Balanced</strong> (6× 32K) · <strong>66.4</strong> (4×)<br>UD-Q3_K_XL 6×: <strong>36.6</strong> / <strong>36.3</strong> (50.3 / 62.5 code)</small></td>
             </tr>
             <tr>
               <th scope="row"><a href="docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json">Ornith-1.5-35B-A3B</a><br><small>Q4_K_M + MTP=2 · lab</small></th>
@@ -778,7 +778,7 @@ Style genome (duotone-hixffp):
 export PATH="$HOME/.local/bin:$PATH"
 b70 doctor
 b70 run inkling-2-mini</pre></div>
-        <p class="install-note">The CLI checks the Arcane v2.1 download against its SHA-256 hash. You’ll need the Intel GPU driver. The bundle includes the SYCL runtime.</p>
+        <p class="install-note">The CLI checks the Arcane v2.3 download against its SHA-256 hash. You’ll need the Intel GPU driver. The bundle includes the SYCL runtime.</p>
         <div class="install-links">
           <a href="downloads.html#cli-install">CLI &amp; local API &rarr;</a>
           <a href="downloads.html#universal-release">Get the binary &rarr;</a>
@@ -844,8 +844,8 @@ b70 run inkling-2-mini</pre></div>
     <div id="lab-update">
       <!-- ARCANE_LIVE_DATA:headline -->
       <p class="lab-check">
-        <strong>Source build · Wave 23A</strong>
-        <a href="docs/release-notes/arcane-v2.3a-deepseek41-1214-ud-q3-k-xl-live-6x-4x-receipts.json">Lab measurements</a>
+        <strong>Source build · Wave 23B</strong>
+        <a href="docs/release-notes/arcane-v2.3b-arcane-v23-universal-release-490-517-518-receipts.json">Lab measurements</a>
       </p>
       <!-- /ARCANE_LIVE_DATA:headline -->
     </div>
@@ -884,7 +884,7 @@ b70 run inkling-2-mini</pre></div>
         <h3>Room for more context</h3>
         <ul>
           <li><strong>Qwen4</strong> uses hardware-MMU paged KV in 2 MiB pages. The lab checked 128K on four cards and 262,144 tokens (about 262K) on one. These are configured limits.</li>
-          <li><strong>DeepSeek-V4.1-Flash-1214 (748B, 6&times; B70 EP=6, <a href="docs/release-notes/arcane-v2.1-universal.md">v2.1-universal</a>)</strong> reaches <strong>57.2 tok/s Lossless</strong> and <strong>99.9 tok/s Balanced</strong> (127.6 math / 110.4 code, FP16 KV) on GSQ-RCO-IQ2_XXS with <strong>1,448.1</strong> warm P2048 / <strong>1,402.8</strong> P8192 prefill and 2.3 ms HostCache (797&times;, <a href="docs/release-notes/arcane-v2.1p-deepseek41-1214-q5k-dual-qkv-wqb-rope-v6-norm-rope-fuse-460-receipts.json">Wave-21P</a>), and on <strong>Unsloth UD-IQ2_XXS (v3.1)</strong> + standalone lossless <code>MXFP8</code> NVMe Engram (<code>--ple</code>, <a href="docs/release-notes/arcane-v2.1v-deepseek41-1214-unsloth-q6k-wo-hf-lossless-mla-h8-serve-drain-receipts.json">Wave-21V source build</a>, building on Wave-21U) reaches <strong>56.7 tok/s avg Lossless 0-ULP</strong> (73.8 math, uncached P4096 prefill +0.9% to 131.9; Wave-21U P4096 +22.1% to 136.4), <strong>94.9 avg Balanced</strong> (peak 95.0), and <strong>96.9 avg Speed</strong> (<code>top-5/6</code>, 107.9 code / 131.2 on the tested math example (0-ULP)) on catalog <code>dspark-Q8_0</code> (51.4 / 87.7 on 4.14 GB <code>DSpark-MRE-IQ2_XXS</code> saving 3.7 GiB VRAM), <strong>1,610.2</strong> uncached P8192 (134.8 dec avg) / <strong>1,865.6</strong> uncached P16384 Balanced &amp; <strong>1,699.0</strong> uncached Speed P8192 prefill (141.3 dec), and 2.5 ms Speed / 6.2 ms Balanced P8192 HostCache. Supports Unsloth UD-IQ2_XXS, GSQ-RCO-IQ2_XXS, AD-IQ1_M, 7 Engram formats, DSpark (BF16/Q8_0/MRE-IQ2_XXS) and <code>mmproj-BF16</code> vision.</li>
+          <li><strong>DeepSeek-V4.1-Flash-1214 (748B, 1&times;&ndash;8&times; B70 3-tier offload, <a href="docs/release-notes/arcane-v2.3-universal.md">v2.3-universal</a>)</strong> reaches <strong>62.9 tok/s Lossless 0-ULP</strong> (76.2 code / 70.1 math / 42.4 prose, 320.5 P4096) and <strong>97.6 tok/s Balanced</strong> (124.4 code / 110.4 math, 1,658.9 P8192, FP16 KV) at 32K on 6&times; B70 with <strong>Unsloth UD-IQ2_XXS (v3.1)</strong> + <code>--ple MXFP8</code> + <code>DDTree</code> + <code>dspark-Q8_0</code> (<a href="docs/release-notes/arcane-v2.2m-deepseek41-1214-r4-lean-dec-bal-nogo-282-receipts.json">Wave-22M</a>), and scales across 1&times;&ndash;6&times; &amp; asymmetric B70s via VRAM / host-RAM / <code>O_DIRECT</code> NVMe offload (<a href="docs/release-notes/arcane-v2.2w-deepseek41-stage3-formats-ep135-asym-503-508-receipts.json">Waves 22V&ndash;22W</a>: 6&times; 67.8/107.5, 5&times; 59.0/83.2, 4&times; 54.2/66.4, 3&times; 21.9/23.8, asym 14.5/14.9, 2&times; 9.25/9.36, 1&times; 3.91 code). Also runs 262.9 GiB <strong>UD-Q3_K_XL</strong> on 6&times; (<strong>36.6 Lossless</strong> [50.3 code] / <strong>36.3 Balanced</strong> [62.5 code]; 124.6 P512 on combined <code>.xeh</code>) &amp; 4&times; (6.95/6.91, <a href="docs/release-notes/arcane-v2.3a-deepseek41-1214-ud-q3-k-xl-live-6x-4x-receipts.json">Wave-23A</a>), <code>GSQ-RCO-IQ2_XXS</code> (57.2/99.9), <code>AD-IQ1_M</code>, the 10-quant Unsloth ladder, 7 Engram formats, <code>--lookup 1..5</code>, and <code>mmproj-BF16</code> vision.</li>
           <li><strong>DeepSeek-Coder-V2-Lite</strong> (<code>deepseek2</code>) is also supported on 1&times; B70 via FlashMLA.</li>
           <li><a href="#long-tasks"><strong>ctxkeeper</strong></a> keeps older turns searchable outside the live window.</li>
         </ul>
@@ -1938,7 +1938,7 @@ b70 run inkling-2-mini</pre></div>
       <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a>
       <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a> <small class="mut">(same author)</small>
     </span>
-    <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.3a · Wave-23A · 2026-12-18 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+    <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.3b · Wave-23B · 2026-12-18 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
   </div>
 </footer>
 
