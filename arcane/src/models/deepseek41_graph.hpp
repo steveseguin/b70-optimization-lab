@@ -234,21 +234,42 @@ inline const char* type_name(uint32_t t) {
         case GGML_IQ3_S: return "IQ3_S";
         case GGML_IQ4_NL: return "IQ4_NL";
         case GGML_MXFP4: return "MXFP4";
-        default: return "other";
+        default: return ggml_type_name(t);   // Wave-22Y: every GGML name, never "other"
     }
 }
 
 // Projection types this graph sends to launch_gemm. Anything else fails at load, not mid-forward.
 // Wave-22W Stage 3: UD-Q3_K_XL keeps attn_q_a / attn_q_b / attn_kv / attn_output_a / attn_output_b of blocks 14..26 in
 // GGML_BF16 (raw bytes on the card, never repacked); launch_gemm / launch_gemm_normed_xmx own the BF16 dispatch.
-inline bool dense_type_ok(uint32_t t) {
+// dense_type_native: the types with this graph's fused helpers (Q8_0 / Q6_K / Q5_K, XMX-repacked in Balanced) and BF16.
+inline bool dense_type_native(uint32_t t) {
     return t == GGML_Q8_0 || t == GGML_Q6_K || t == GGML_Q5_K || t == GGML_BF16;
+}
+// Wave-22Y: plus every other format launch_gemm reads raw (other GGUF quant mixes). The fused helpers check the exact
+// type, so these always reach project_rows; in Balanced they stay raw in place (dense_stays_raw_in_xmx).
+inline bool dense_type_ok(uint32_t t) {
+    return dense_type_native(t) || t == GGML_Q4_K || t == GGML_IQ4_XS || t == GGML_IQ4_NL || t == GGML_IQ3_S ||
+           t == GGML_MXFP4 || t == GGML_F16 || t == GGML_F32 || t == GGML_Q4_0 || t == GGML_Q5_0 || t == GGML_Q2_K ||
+           t == GGML_Q3_K;
+}
+// Balanced repacks only Q8_0 (-> Q8_0_P planar) and Q5_K / Q6_K (in-place XMX tiles). Every other dense type, BF16
+// included, keeps its GGUF bytes in both layouts: no repack, no scratch, and the head is never split.
+inline constexpr bool dense_stays_raw_in_xmx(uint32_t t) {
+    return t != GGML_Q8_0 && t != GGML_Q8_0_P && t != GGML_Q5_K && t != GGML_Q6_K;
 }
 // Routed experts: the fused-hit I-quant / K-quant set, plus IQ3_S (per-hit launch_gemm in Lossless, XMX DPAS in
 // Balanced) and MXFP4 (xe2_dsv41_mxfp4_moe.hpp grouped kernels). The six UD-Q3_K_XL (gate, up, down) combinations:
 // Q3_K x3, IQ3_XXS + IQ3_S, IQ3_XXS + MXFP4, IQ3_S + Q3_K, IQ2_S + MXFP4 and MXFP4 x3.
-inline bool expert_type_ok(uint32_t t) {
+inline bool expert_type_native(uint32_t t) {
     return dsv41_hits_iquant_supported(t) || t == GGML_IQ3_S || t == GGML_MXFP4;
+}
+// Wave-22Y: plus the types launch_gemm reads raw. They are not fused-hit or DPAS types, so run_local_experts_bank_mode
+// sends them to the per-hit / per-expert launch_gemm route (a scale pass after the down) in both modes; an MXFP4 down
+// after such a gate / up keeps the grouped MXFP4 down (scan_mxfp4_experts still requires MXFP4 x3 for an MXFP4 gate).
+inline bool expert_type_ok(uint32_t t) {
+    return expert_type_native(t) || t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_Q6_K || t == GGML_Q8_0 ||
+           t == GGML_IQ4_XS || t == GGML_IQ4_NL || t == GGML_BF16 || t == GGML_F16 || t == GGML_F32 ||
+           t == GGML_Q4_0 || t == GGML_Q5_0;
 }
 
 inline std::string shape_str(const TensorInfo& t) {
@@ -404,6 +425,10 @@ inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, fl
                           bool lossless_m32 = false, bool fast_kquant_prefill = false) {
     if (w.type == GGML_BF16) {   // Wave-22W: before every quantized branch (xmx_packed = Balanced dense layout)
         project_dense_bf16(q, w.type, w.ptr, w.N, w.K, x, y, M, xmx_packed && bf16_dense_xmx_enabled());
+        return;
+    }
+    if (dense_stays_raw_in_xmx(w.type)) {   // Wave-22Y: raw GGUF bytes in both layouts, never a packed reader
+        project_rows(q, w, x, y, M);
         return;
     }
     if (xmx_packed) {
@@ -1646,6 +1671,19 @@ class DeepSeek41Graph final : public ModelGraph {
             if (reinterpret_cast<uintptr_t>(w.ptr) & 63u) throw std::runtime_error("DeepSeek41: unaligned " + t.name);
             return w;
         }
+        // Wave-22Y: GPU-resident token_embd.weight supports all 21 embed-lookup types (matching --embed-host).
+        DevWeight embed_table(const TensorInfo& t) {
+            if (!is_embed_lookup_supported(t.type))
+                throw std::invalid_argument("DeepSeek41: unsupported embedding type " +
+                                            dsv41_graph_detail::shape_str(t) + " for " + t.name);
+            if (ggml_row_bytes(t.type, t.ne[0]) * size_t(t.ne[1]) != t.nbytes)
+                throw std::invalid_argument("DeepSeek41: embedding size mismatch for " + t.name);
+            bytes += t.nbytes;
+            if (!d) return allocate_weight(t, 1);
+            DevWeight w = upload(t, 0, 1);
+            if (reinterpret_cast<uintptr_t>(w.ptr) & 63u) throw std::runtime_error("DeepSeek41: unaligned " + t.name);
+            return w;
+        }
         // Experts [first, first + count) of the bank, or with globals the listed global experts in local slot order
         // (EP_PLACE remaps, Wave-22U Tier-0 subsets). count == 0 leaves a descriptor without device memory.
         // Wave-22V: extra_slots more (uninitialized) expert slots follow the loaded ones: the offload's probation
@@ -1835,7 +1873,7 @@ class DeepSeek41Graph final : public ModelGraph {
             // Both the target and DSpark look up raw GGUF rows. Keep this
             // table outside the dense XMX visitor and its scratch plan.
             require_embed_lookup_supported("token_embd.weight", emb.type);
-            const DevWeight w = L.dense(emb);
+            const DevWeight w = L.embed_table(emb);
             if (L.d) tok_embd = w;
         }
         if (r == head_rank_) {
@@ -2066,8 +2104,8 @@ class DeepSeek41Graph final : public ModelGraph {
             if (w.type == GGML_Q8_0) cap = std::max(cap, size_t(N) * w.row_bytes);
         });
         if (r == head_rank_) {
-            // A BF16 head is never repacked, so it never needs a separate packed copy (Wave-22W).
-            if ((split_head && output_w.type != GGML_BF16) || output_w.type == GGML_Q8_0)
+            // A BF16 (Wave-22W) or other raw-in-XMX (Wave-22Y) head is never repacked, so it never needs a packed copy.
+            if ((split_head && !dsv41_graph_detail::dense_stays_raw_in_xmx(output_w.type)) || output_w.type == GGML_Q8_0)
                 cap = std::max(cap, output_w.nbytes);
             // Max over Q8_0 DSpark dense units only (1214 uses BF16 projections, which never repack).
             if (dspark_header_ && !split_head) {
@@ -2099,7 +2137,8 @@ class DeepSeek41Graph final : public ModelGraph {
 
         const bool pack_dspark = dspark && (want_packed ? balanced_dspark_dpas_ : dspark_xmx_packed_);
         // Wave-22W: a raw BF16 head is shared as is (no packed copy, so nothing to reuse as restore scratch).
-        const bool split_head = dspark && !pack_dspark && output_w.type != GGML_BF16;
+        // Wave-22Y: so is every other head type that stays raw in the XMX layout.
+        const bool split_head = dspark && !pack_dspark && !dense_stays_raw_in_xmx(output_w.type);
         std::array<size_t, kMaxRanks> max_q8_bytes{};
         for (int r = 0; r < n_ranks_; ++r) {
             auto& cap = max_q8_bytes[size_t(r)];
@@ -2110,6 +2149,13 @@ class DeepSeek41Graph final : public ModelGraph {
                     if (!ptr || (uintptr_t(ptr) & 63u) || w.K % 16 != 0)
                         throw std::invalid_argument("DeepSeek41: ineligible BF16 dense projection on rank " +
                                                     std::to_string(r) + "; set B70_DSV41_BALANCED_DENSE_DPAS=0");
+                    return;
+                }
+                // Wave-22Y: the other raw-in-XMX types also stay in place; project_dense sends them to project_rows.
+                if (dense_stays_raw_in_xmx(w.type)) {
+                    if (!ptr || (uintptr_t(ptr) & 63u))
+                        throw std::invalid_argument("DeepSeek41: unaligned raw " + std::string(type_name(w.type)) +
+                                                    " dense projection on rank " + std::to_string(r));
                     return;
                 }
                 const bool q8 = w.type == (want_packed ? GGML_Q8_0 : GGML_Q8_0_P);
@@ -2151,7 +2197,8 @@ class DeepSeek41Graph final : public ModelGraph {
                 : DenseBuffer(cap ? sycl::malloc_device<uint8_t>(cap, dev.dev, dev.ctx) : nullptr, DenseBufferFree{&q});
             if (cap && !tmp) throw std::bad_alloc();
             for_each_dense_unit(r, pack_dspark, [&](DevWeight& w, uint8_t* ptr, int N, bool last) {
-                if (w.type == GGML_BF16) return;   // Wave-22W: raw BF16 in both layouts (split_head excludes it)
+                // Wave-22W: raw BF16 in both layouts (split_head excludes it). Wave-22Y: every raw-in-XMX type.
+                if (dense_stays_raw_in_xmx(w.type)) return;
                 const bool separate_head = split_head && &w == &output_w;
                 if (separate_head && !want_packed) {
                     w = raw_head_;
@@ -2853,7 +2900,7 @@ class DeepSeek41Graph final : public ModelGraph {
         c.expert_bytes = expert;
         if (!embed_host_) {   // --embed-host keeps the table in host RAM
             Loader L;
-            (void)L.dense(tensor(g, "token_embd.weight", {kEmbd, kVocab}));
+            (void)L.embed_table(tensor(g, "token_embd.weight", {kEmbd, kVocab}));
             c.embd_bytes = L.bytes;
         } else {
             c.embd_bytes = 0;

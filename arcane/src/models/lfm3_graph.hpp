@@ -562,6 +562,7 @@ public:
                 case GGML_Q2_K: case GGML_Q3_K: case GGML_IQ1_S:
                 case GGML_NVFP4: case GGML_Q5_0: case GGML_IQ1_M: case GGML_IQ2_XXS: case GGML_IQ2_XS:
                 case GGML_IQ2_S: case GGML_IQ3_XXS: case GGML_IQ3_S:
+                case GGML_MXFP4:   // Wave-22Y: launch_gemm MXFP4 (M=1 r4 + typed SIMT, row-invariant)
                     break;
                 default: throw std::runtime_error("Unsupported LFM3 weight type: " + name);
             }
@@ -589,6 +590,11 @@ public:
             switch (ti.type) {
                 case GGML_Q8_0: case GGML_Q4_0: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
                 case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_F16: case GGML_BF16: case GGML_F32:
+                // Wave-22Y: every type launch_moe_ffn routes (scalar Q5_0 / MXFP4 / K-quant kernels, the
+                // iquant_detail I-quant MoE kernels below M=64 and the I-quant XMX path above).
+                case GGML_Q5_0: case GGML_Q2_K: case GGML_Q3_K: case GGML_IQ1_S: case GGML_IQ1_M:
+                case GGML_IQ2_XXS: case GGML_IQ2_XS: case GGML_IQ2_S: case GGML_IQ3_XXS: case GGML_IQ3_S:
+                case GGML_MXFP4:
                     break;
                 default: throw std::runtime_error("Unsupported LFM2 expert weight type: " + name);
             }
@@ -1689,12 +1695,14 @@ private:
 #ifdef B70_XE_LPG
     // Issue #417: every matrix Lfm3Graph hands to launch_gemm (and the token embedding, which is also the tied
     // lm_head) must be a type the Xe-LPG SIMD16 launch_gemm fallback implements. Checked over the GGUF's tensor
-    // table before the device is opened, so an NVFP4 / Q4_1 / Q5_1 / IQ* / low-bit K-quant release fails at once.
+    // table before the device is opened, so an NVFP4 / Q4_1 / Q5_1 / IQ1-IQ3 release fails at once.
+    // Wave-22Y: the Xe-LPG launch_gemm switch also runs Q2_K, Q3_K, IQ4_NL, IQ4_XS and MXFP4.
     static void xe_lpg_check_weight_types(const GGUFFile& gguf) {
         auto lpg_gemm_type = [](uint32_t t) {
             switch (t) {
                 case GGML_F32: case GGML_F16: case GGML_BF16: case GGML_Q8_0: case GGML_Q4_0: case GGML_Q5_0:
-                case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+                case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+                case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_MXFP4:
                     return true;
                 default:
                     return false;
@@ -1708,7 +1716,8 @@ private:
         auto check = [&](const TensorInfo& ti) {
             if (!lpg_gemm_type(ti.type))
                 throw std::invalid_argument(
-                    "Xe-LPG lfm2 supports F32, F16, BF16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K and Q6_K weights only; " +
+                    "Xe-LPG lfm2 supports F32, F16, BF16, Q8_0, Q4_0, Q5_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, "
+                    "IQ4_XS and MXFP4 weights only; " +
                     ti.name + " is " + std::string(ggml_type_name(ti.type)) + " (" + std::to_string(ti.type) +
                     "). Use a Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 or F16/BF16 GGUF of this model");
         };

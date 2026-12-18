@@ -192,11 +192,19 @@ def _named_dflash_dirs(model_path: str | Path | None, key: str) -> Iterator[Path
         yield from (cfg.parent for cfg in sorted(root.rglob("config.json")))
 
 
-def normalize_dflash_dir(raw: str | None, model_path: str | Path | None = None) -> str | None:
+def normalize_dflash_dir(
+    raw: str | None,
+    model_path: str | Path | None = None,
+    *,
+    architecture: str | None = None,
+) -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("--dflash requires a non-empty directory path")
+    if architecture is not None and architecture.strip().lower() not in ("", "unknown", "qwen4exp"):
+        raise ValueError("--dflash requires a Qwen4 (qwen4exp) target model")
+    raw = raw.strip()
     key = qwen4_dflash_key(raw)
     if key:
         for candidate in _named_dflash_dirs(model_path, key):
@@ -1492,7 +1500,7 @@ class B70UniversalAdapter:
             eff_slots = 1
 
         _validate_lookup_opt(opts.lookup)
-        explicit_dflash = normalize_dflash_dir(opts.dflash, model_path=entry.local_path)
+        explicit_dflash = normalize_dflash_dir(opts.dflash, model_path=entry.local_path, architecture=arch_low)
         if opts.dflash_spec is not None and (type(opts.dflash_spec) is not int or not 1 <= opts.dflash_spec <= 7):
             raise ValueError("--dflash-spec must be an integer in 1..7")
         if explicit_dflash is not None:
@@ -2419,8 +2427,9 @@ _GGML_BLOCKS = {  # type: (elements, bytes) per block, arcane/include/loaders/gg
     23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8),
     29: (256, 56), 30: (1, 2), 39: (32, 17), 40: (64, 36), 42: (64, 18), 43: (32, 33),
 }
-_DSV41_DENSE_TYPES = frozenset({8, 13, 14})                    # dense_type_ok: Q8_0, Q5_K, Q6_K
-_DSV41_EXPERT_TYPES = frozenset({10, 11, 16, 17, 18, 19, 22})  # dsv41_hits_iquant_supported
+_DSV41_DENSE_TYPES = frozenset({0, 1, 2, 6, 8, 10, 11, 12, 13, 14, 20, 21, 23, 30, 39})
+_DSV41_EXPERT_TYPES = frozenset({0, 1, 2, 6, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39})
+_DSV41_EMBED_TYPES = _DSV41_EXPERT_TYPES
 _DSV41_BLOCK_OWNER = (0,) * 8 + (1,) * 6 + (2,) * 6 + (3,) * 8 + (4,) * 4 + (5,) * 8  # dsv41_ep::block_owner
 _DSV41_EMBD_RANK, _DSV41_HEAD_RANK = 4, 5   # dsv41_ep::kEmbdOwnerRank / kHeadOwnerRank
 _DSV41_KV_SOURCES = (2, 8, 14, 20)
@@ -2504,14 +2513,14 @@ def _dsv41_target_rank_bytes(paths: list[Path]) -> list[int]:
 
     def f32(name: str, *shape: int, types: tuple[int, ...] = (_GGML_F32, _GGML_BF16)) -> int:
         tensor(name, shape, types)
-        return 4 * math.prod(shape)  # Loader::f32 widens BF16 to F32
+        return 4 * math.prod(shape)  # Loader::f32 widens BF16 / Q8_0 to F32
 
     def dense(name: str, *shape: int, types: frozenset[int] | tuple[int, ...] = _DSV41_DENSE_TYPES) -> int:
         return tensor(name, shape, types)
 
     E, FF, V, X = 5120, 2304, 129280, 384
     ranks = [0] * DEEPSEEK41_EP_CARDS
-    ranks[_DSV41_EMBD_RANK] += dense("token_embd.weight", E, V, types=(_GGML_Q8_0,))
+    ranks[_DSV41_EMBD_RANK] += dense("token_embd.weight", E, V, types=_DSV41_EMBED_TYPES)
     ranks[_DSV41_HEAD_RANK] += f32("output_norm.weight", E) + dense("output.weight", E, V)
     for il, owner in enumerate(_DSV41_BLOCK_OWNER):
         b = f"blk.{il}."
@@ -2520,23 +2529,28 @@ def _dsv41_target_rank_bytes(paths: list[Path]) -> list[int]:
             if each % 4:
                 raise ValueError(f"misaligned routed bank {b}{bank}.weight")
             ranks = [r + 64 * each for r in ranks]  # Loader::expert_slice: kLocalExperts on every rank
+        q8_f32 = (_GGML_F32, _GGML_BF16, _GGML_Q8_0)
         own = (f32(b + "attn_norm.weight", E) + f32(b + "attn_sinks.weight", 64)
                + dense(b + "attn_q_a.weight", E, 1280) + f32(b + "attn_q_a_norm.weight", 1280)
                + dense(b + "attn_q_b.weight", 1280, 32768) + dense(b + "attn_kv.weight", E, 512)
                + f32(b + "attn_kv_a_norm.weight", 512) + dense(b + "attn_output_a.weight", 4096, 8192)
                + dense(b + "attn_output_b.weight", 8192, E)
-               + f32(b + "hc_attn_fn.weight", 20480, 24) + f32(b + "hc_attn_base.weight", 24)
-               + f32(b + "hc_attn_scale.weight", 3) + f32(b + "hc_ffn_fn.weight", 20480, 24)
+               + f32(b + "hc_attn_fn.weight", 20480, 24, types=q8_f32) + f32(b + "hc_attn_base.weight", 24)
+               + f32(b + "hc_attn_scale.weight", 3)
+               + f32(b + "hc_ffn_fn.weight", 20480, 24, types=q8_f32)
                + f32(b + "hc_ffn_base.weight", 24) + f32(b + "hc_ffn_scale.weight", 3) + f32(b + "ffn_norm.weight", E)
                + f32(b + "ffn_gate_inp.weight", E, X, types=(_GGML_F32,)) + f32(b + "exp_probs_b.bias", X)
                + dense(b + "ffn_gate_shexp.weight", E, FF) + dense(b + "ffn_up_shexp.weight", E, FF)
                + dense(b + "ffn_down_shexp.weight", FF, E))
         if il in _DSV41_KV_SOURCES:
-            own += (f32(b + "attn_compressor_kv.weight", E, 512) + f32(b + "attn_compressor_norm.weight", 512)
-                    + (f32(b + "attn_compressor_gate.weight", E, 512) if ratios[il] > 1 else 0)
-                    + f32(b + "indexer.attn_k.weight", 512, 128) + f32(b + "indexer.k_norm.weight", 128))
+            own += (f32(b + "attn_compressor_kv.weight", E, 512, types=q8_f32)
+                    + f32(b + "attn_compressor_norm.weight", 512)
+                    + (f32(b + "attn_compressor_gate.weight", E, 512, types=q8_f32) if ratios[il] > 1 else 0)
+                    + f32(b + "indexer.attn_k.weight", 512, 128, types=q8_f32)
+                    + f32(b + "indexer.k_norm.weight", 128))
         if il in _DSV41_INDEXER_SOURCES:
-            own += f32(b + "indexer.attn_q_b.weight", 1280, 4096) + f32(b + "indexer.proj.weight", E, 32)
+            own += (f32(b + "indexer.attn_q_b.weight", 1280, 4096, types=q8_f32)
+                    + f32(b + "indexer.proj.weight", E, 32, types=q8_f32))
         if il in _DSV41_ENGRAM_BLOCKS:
             own += dense(b + "engram_kv.weight", 6144, 25600) + f32(b + "engram_gate.weight", E, 4, types=(_GGML_F32,))
         ranks[owner] += own

@@ -838,6 +838,33 @@ private:
         check(gguf.require("token_embd.weight"), E, cfg.vocab_size);
         check(gguf.require("output_norm.weight"), E);
         if (const auto* w = gguf.find("output.weight")) check(*w, E, cfg.vocab_size);
+#ifdef B70_XE_LPG
+        // Wave-22Y: every matrix DenseGraph hands to launch_gemm (the head, or the tied token_embd) must be a type
+        // the Xe-LPG SIMT launch_gemm switch implements, so an IQ1-IQ3 / NVFP4 / Q4_1 release fails at load rather
+        // than at its first prefill.
+        auto lpg = [](const TensorInfo* ti) {
+            if (!ti) return;
+            switch (ti->type) {
+                case GGML_F32: case GGML_F16: case GGML_BF16: case GGML_Q8_0: case GGML_Q4_0: case GGML_Q5_0:
+                case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+                case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_MXFP4:
+                    return;
+                default:
+                    throw std::invalid_argument(
+                        "Xe-LPG dense supports F32, F16, BF16, Q8_0, Q4_0, Q5_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, "
+                        "IQ4_XS and MXFP4 weights only; " + ti->name + " is " + std::string(ggml_type_name(ti->type)) +
+                        " (" + std::to_string(ti->type) + ")");
+            }
+        };
+        const auto* head = gguf.find("output.weight");
+        lpg(head ? head : &gguf.require("token_embd.weight"));
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const std::string pre = "blk." + std::to_string(l) + ".";
+            for (const char* suf : {"attn_qkv.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
+                                    "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"})
+                lpg(gguf.find(pre + suf));
+        }
+#endif
         for (int l = 0; l < cfg.n_layers; ++l) {
             const std::string pre = "blk." + std::to_string(l) + ".";
             check(gguf.require(pre + "attn_norm.weight"), E);

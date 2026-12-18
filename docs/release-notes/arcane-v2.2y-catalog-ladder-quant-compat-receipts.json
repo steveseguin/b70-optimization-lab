@@ -1,0 +1,53 @@
+{
+  "wave": "Wave-22Y (Z199)",
+  "version": "arcane-v2.2y",
+  "timestamp_utc": "2026-12-18T07:26:00Z",
+  "status": "passed",
+  "total_new_gpu_faults": 0,
+  "scope": {
+    "track_a_commit": "ece3e06ff8",
+    "track_a_followup": "planner _dsv41_target_rank_bytes quant alignment + Carbon Pro --dflash P1/P2 fixes",
+    "track_b": "Universal dequant_row (MXFP4/MXFP8/Q5_0/Q2_K/Q3_K/IQ1_S..IQ3_S), 21-format launch_embed_lookup, launch_gemm/launch_moe_ffn GGML_MXFP4+Q5_0 fallbacks (incl. Xe-LPG), DeepSeek41 dense_type_ok/expert_type_ok/dense_stays_raw_in_xmx/embed_table, and lfm3/gemma4/dense widening"
+  },
+  "build": {
+    "command": "B70_OBJ_DIR=/tmp/b70-engine-build/obj B70_REUSE_OBJ=1 bash arcane/scripts/build.sh",
+    "b70_engine_bytes": 196789632,
+    "b70_engine_sha256": "ba949a4a403acba0abfd0ddaa25671c174c07d19376c3204a5453e4aafa33394",
+    "arcane_tokenizer_bytes": 334568,
+    "arcane_tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "ze_info_zebins": 53,
+    "ze_info_total_kernels": 4379,
+    "ze_info_mxfp4_kernels": 10,
+    "ze_info_mxfp4_bad": 0,
+    "ze_info_embed_lookup_grf": 128,
+    "ze_info_embed_lookup_simd": 32,
+    "ze_info_mem_spills": 0,
+    "ze_info_private_bytes": 0,
+    "ze_info_scratch_bytes": 0
+  },
+  "carbon_pro_audit": {
+    "conversation_id": "a883fee4-2ede-4cd2-aae6-84ae571116c2",
+    "p0": 0,
+    "p1": 1,
+    "p2": 1,
+    "resolution": "Fixed --dflash architecture check ordering in B70UniversalAdapter.plan / cmd_serve / cmd_switch and raw.strip() in qwen4_dflash_key / normalize_dflash_dir; Track B, HF catalog metadata (13 repos), role=engram, and planner alignment verified CLEAN."
+  },
+  "gates": {
+    "cli_unittest": "409 tests in 21.164s OK (1 skipped absent live 1017 fixture; includes 16 tests in test_w22y_catalog_expansion.py)",
+    "universal_server_unittest": "158 tests in 2.762s OK",
+    "windows_portability_cpu": "17 tests in 3.838s OK",
+    "dsv41_w22w_stage3_check": "143934 host checks, SOURCE_CONTRACT_OK, 5.0s OK",
+    "w22y_quant_compat_check": "SOURCE_CONTRACT_OK, host-O2 & host-asan-ubsan (90 checks / 10027008 values / 0 failures), BMG-G31 & Xe-LPG -Werror syntax OK (35.1s)",
+    "w22y_quant_compat_gpu_card5": "EMBED_PASS types=21 (memcmp=0), GEMM_PASS types=10 (M=1,4,8,64 VerifyScope M=6 vs M=1 memcmp=0), MOE_PASS types=10 (SwiGLU+GeGLU exact+fast M=1,6,64 min_cos>=0.9999999), GPU_PASS checks=481, 119 JIT kernels 0 spills/PTMB, TOTAL_NEW_GPU_FAULTS=0 (164.494s)",
+    "w22y_tu_syntax": "9/9 OK (mla_moe_tu/other_models_tu/lfm3_tu BMG-G31+Xe-LPG, qwen4_tu/qwen35_tu/b70_engine BMG-G31)"
+  },
+  "card5_synthetic_gguf_smoke": {
+    "runs": 23,
+    "architectures": ["llama", "qwen3moe", "lfm2moe"],
+    "quants_verified": ["Q4_K", "Q5_K", "Q6_K", "Q8_0", "IQ4_XS", "IQ4_NL", "IQ3_S", "MXFP4", "BF16"],
+    "all_runs_passed": true,
+    "min_wall_ms": 89.2,
+    "max_wall_ms": 161.9,
+    "total_new_gpu_faults": 0
+  }
+}

@@ -263,12 +263,13 @@ int main(int argc, char** argv) {
     }
     g.tensors.erase("output.weight");  // tied head
     g.tensors.erase("blk.0.attn_v.weight");  // K also supplies V
-    g.tensors.at("token_embd.weight").type = GGML_IQ4_XS;
-    reject({0}, 1, "IQ4_XS");  // legal embedding lookup, unsupported as a projection
+    g.tensors.at("token_embd.weight").type = GGML_IQ3_S;
+    reject({0}, 1, "IQ3_S");  // legal embedding lookup, unsupported as an Xe-LPG projection
     uint8_t row[256 * sizeof(float)]{};
     float out[256]{};
     for (auto type : {GGML_F32, GGML_F16, GGML_BF16, GGML_Q8_0, GGML_Q4_0, GGML_Q5_0,
-                      GGML_Q4_K, GGML_Q5_K, GGML_Q6_K}) {
+                      GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K,
+                      GGML_IQ4_NL, GGML_IQ4_XS, GGML_MXFP4}) {
         g.tensors.at("token_embd.weight").type = type;
         checked_xe_lpg_config(g, {0}, 1);
         assert(is_embed_lookup_supported(type));

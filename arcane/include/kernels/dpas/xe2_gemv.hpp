@@ -2260,6 +2260,21 @@ inline void launch_gemv_m1_r4(
                         acc[r] = mac(acc[r], d1, nvfp4_val(q1 & 0x0F) * xa1 + nvfp4_val(q1 >> 4) * xb1);
                     }
                 }
+            } else if constexpr (WType == GGML_MXFP4) {
+                // Wave-22Y: 17-byte blocks (odd blocks unaligned), byte loads only. Lane l owns elements l and l + 16
+                // (the Q4_0 lane map); launch_gemm_typed<MXFP4, 8> and dot_row_sg use the same per-row arithmetic.
+                for (int b = 0; b < n_blocks; ++b) {
+                    int k0 = b * 32 + lane;
+                    float x0 = X[k0], x1 = X[k0 + 16];
+                    size_t boff = static_cast<size_t>(b) * 17;
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint8_t* blk = wr[r] + boff;
+                        const float d = ggml_elem::e8m0_half(blk[0]);
+                        const uint32_t v = blk[1 + lane];
+                        acc[r] = mac(acc[r], d, ggml_elem::mxfp4_code(v & 15u) * x0 + ggml_elem::mxfp4_code(v >> 4) * x1);
+                    }
+                }
             } else if constexpr (WType == GGML_F16) {
                 for (int k = lane; k < K; k += B70_SG) {
                     float xv = X[k];
@@ -5947,6 +5962,20 @@ inline void launch_gemm_typed(
                         acc[m] = mac(acc[m], d1, wa1 * xm[(s0 + 2) * 16 + j] + wb1 * xm[(s0 + 2) * 16 + 8 + j]);
                     }
                 }
+            } else if constexpr (WType == GGML_MXFP4) {
+                // Wave-22Y: launch_gemv_m1_r4<MXFP4>'s lane map and per-row FP32 order (one mac per block, then the
+                // sub-group reduce), so a row's bits do not depend on the M of this chunk.
+                for (int b = 0; b < n_blocks; ++b) {
+                    const uint8_t* blk = wrow + static_cast<size_t>(b) * 17;
+                    const float d = ggml_elem::e8m0_half(blk[0]);
+                    const uint32_t v = blk[1 + lane];
+                    const float w0 = ggml_elem::mxfp4_code(v & 15u), w1 = ggml_elem::mxfp4_code(v >> 4);
+                    int k0 = b * 32 + lane;
+                    for (int m = 0; m < M; ++m) {
+                        const float* xm = X + static_cast<size_t>(m) * K + k0;
+                        acc[m] = mac(acc[m], d, w0 * xm[0] + w1 * xm[16]);
+                    }
+                }
             } else if constexpr (WType == GGML_Q4_K) {
                 for (int b = 0; b < n_blocks; ++b) {
                     const uint32_t* hdr = reinterpret_cast<const uint32_t*>(wrow + static_cast<size_t>(b) * 144);
@@ -9622,6 +9651,7 @@ inline void launch_gemm(
     std::optional<bool> fp16_policy = std::nullopt
 ) {
 #ifdef B70_XE_LPG
+    (void)reuse_p; (void)wide_fp32; (void)fp16_policy;
     // A SPIR-V module containing even unused DPAS kernels can fail JIT on Xe-LPG.
     // Reuse the SIMD16 FP32 fallback for every row, including the prefill tail.
     auto run = [&]<uint32_t T>() {
@@ -9636,6 +9666,12 @@ inline void launch_gemm(
         case GGML_Q4_K: return run.template operator()<GGML_Q4_K>();
         case GGML_Q5_K: return run.template operator()<GGML_Q5_K>();
         case GGML_Q6_K: return run.template operator()<GGML_Q6_K>();
+        // Wave-22Y: the SIMT K-quant / IQ4 / MXFP4 kernels (Q2_K / Q3_K run the M-invariant GemvMRKernel, GRF 128).
+        case GGML_Q2_K:   return run.template operator()<GGML_Q2_K>();
+        case GGML_Q3_K:   return run.template operator()<GGML_Q3_K>();
+        case GGML_IQ4_NL: return run.template operator()<GGML_IQ4_NL>();
+        case GGML_IQ4_XS: return run.template operator()<GGML_IQ4_XS>();
+        case GGML_MXFP4:  return run.template operator()<GGML_MXFP4>();
         case GGML_F16:  return run.template operator()<GGML_F16>();
         case GGML_BF16: return run.template operator()<GGML_BF16>();
         case GGML_F32:  return run.template operator()<GGML_F32>();
@@ -9982,6 +10018,9 @@ inline void launch_gemm(
         case GGML_IQ4_NL: dispatch_m(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
         case GGML_IQ4_XS: dispatch_m(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
         case GGML_NVFP4:  dispatch_m(std::integral_constant<uint32_t, GGML_NVFP4>{});  break;
+        // Wave-22Y: gemv_mr_supported<MXFP4> is false, so dispatch_m runs launch_gemm_typed<MXFP4, 1> per row in
+        // verify mode and chunks of <= 8 rows otherwise, both on the M = 1 lane map and FP32 order.
+        case GGML_MXFP4:  dispatch_m(std::integral_constant<uint32_t, GGML_MXFP4>{});  break;
         case GGML_F16:    dispatch_m(std::integral_constant<uint32_t, GGML_F16>{});    break;
         case GGML_BF16:   dispatch_m(std::integral_constant<uint32_t, GGML_BF16>{});   break;
         case GGML_F32:    dispatch_m(std::integral_constant<uint32_t, GGML_F32>{});    break;
@@ -10181,6 +10220,21 @@ inline void dot_row_sg_multi(
                 if constexpr (CNT > 3) accum(a3, x3);
             }
         }
+    } else if constexpr (WType == GGML_MXFP4) {
+        // Wave-22Y: byte loads only (17-byte blocks leave odd blocks unaligned); the launch_gemv_m1_r4<MXFP4> lane map
+        // (lane l owns elements l and l + 16) and per-row order, so an expert row matches the dense GEMV bit for bit.
+        const int nb = K / 32;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = wrow + static_cast<size_t>(b) * 17;
+            const float d = ggml_elem::e8m0_half(blk[0]);
+            const uint32_t v = blk[1 + lane];
+            const float w0 = ggml_elem::mxfp4_code(v & 15u), w1 = ggml_elem::mxfp4_code(v >> 4);
+            const int k0 = b * 32 + lane;
+            a0 = mac(a0, d, w0 * x0[k0] + w1 * x0[k0 + 16]);
+            if constexpr (CNT > 1) a1 = mac(a1, d, w0 * x1[k0] + w1 * x1[k0 + 16]);
+            if constexpr (CNT > 2) a2 = mac(a2, d, w0 * x2[k0] + w1 * x2[k0 + 16]);
+            if constexpr (CNT > 3) a3 = mac(a3, d, w0 * x3[k0] + w1 * x3[k0 + 16]);
+        }
     } else if constexpr (WType == GGML_Q6_K) {
         const int nb = K / 256;
         const int q_sel     = lane >> 3;
@@ -10276,7 +10330,8 @@ inline void dot_row_sg_multi(
 
 template <uint32_t WType>
 inline float dot_row_sg(sycl::sub_group sg, int lane, const uint8_t* wrow, const float* x, int K) {
-    if constexpr (WType == GGML_Q2_K || WType == GGML_Q3_K || WType == GGML_Q8_0 || WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_Q6_K || WType == GGML_BF16) {
+    if constexpr (WType == GGML_Q2_K || WType == GGML_Q3_K || WType == GGML_Q8_0 || WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_Q6_K || WType == GGML_BF16 ||
+                  WType == GGML_MXFP4) {
         float o0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         dot_row_sg_multi<WType, 1>(sg, lane, wrow, x, x, x, x, K, o0, d1, d2, d3);
         return o0;
@@ -10291,6 +10346,20 @@ inline float dot_row_sg(sycl::sub_group sg, int lane, const uint8_t* wrow, const
             int k0 = b * 32 + lane;
             acc = mac(acc, d, static_cast<float>(static_cast<int>(v & 0x0F) - 8) * x[k0]
                             + static_cast<float>(static_cast<int>(v >> 4)   - 8) * x[k0 + 16]);
+        }
+    } else if constexpr (WType == GGML_Q5_0) {
+        // Wave-22Y: launch_gemm_typed<Q5_0>'s per-row arithmetic; qh assembled bytewise (22-byte blocks).
+        const int nb = K / 32;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = wrow + static_cast<size_t>(b) * 22;
+            const float d = f16_bits_to_f32(rd_u16(blk));
+            const uint32_t qh = static_cast<uint32_t>(blk[2]) | (static_cast<uint32_t>(blk[3]) << 8)
+                              | (static_cast<uint32_t>(blk[4]) << 16) | (static_cast<uint32_t>(blk[5]) << 24);
+            const uint8_t v = blk[6 + lane];
+            const float w0 = static_cast<float>(((v & 0x0F) | static_cast<int>(((qh >> lane) << 4) & 0x10u)) - 16);
+            const float w1 = static_cast<float>(((v >> 4)   | static_cast<int>((qh >> (lane + 12)) & 0x10u)) - 16);
+            const int k0 = b * 32 + lane;
+            acc = mac(acc, d, w0 * x[k0] + w1 * x[k0 + 16]);
         }
     } else if constexpr (WType == GGML_IQ4_NL) {
         const int nb = K / 32;
@@ -10770,6 +10839,8 @@ inline void launch_moe_gate_up_act_scalar(
     switch (wtype) {
         case GGML_Q8_0:   run(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
         case GGML_Q4_0:   run(std::integral_constant<uint32_t, GGML_Q4_0>{});   break;
+        case GGML_Q5_0:   run(std::integral_constant<uint32_t, GGML_Q5_0>{});   break;   // Wave-22Y
+        case GGML_MXFP4:  run(std::integral_constant<uint32_t, GGML_MXFP4>{});  break;   // Wave-22Y
         case GGML_Q2_K:   run(std::integral_constant<uint32_t, GGML_Q2_K>{});   break;
         case GGML_Q3_K:   run(std::integral_constant<uint32_t, GGML_Q3_K>{});   break;
         case GGML_Q4_K:   run(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
@@ -11129,6 +11200,8 @@ inline void launch_moe_down_reduce_scalar(
     switch (wtype) {
         case GGML_Q8_0:   run(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
         case GGML_Q4_0:   run(std::integral_constant<uint32_t, GGML_Q4_0>{});   break;
+        case GGML_Q5_0:   run(std::integral_constant<uint32_t, GGML_Q5_0>{});   break;   // Wave-22Y
+        case GGML_MXFP4:  run(std::integral_constant<uint32_t, GGML_MXFP4>{});  break;   // Wave-22Y
         case GGML_Q2_K:   run(std::integral_constant<uint32_t, GGML_Q2_K>{});   break;
         case GGML_Q3_K:   run(std::integral_constant<uint32_t, GGML_Q3_K>{});   break;
         case GGML_Q4_K:   run(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
@@ -15585,28 +15658,30 @@ inline void launch_gather_draft_logits(
 #endif // B70_SHARED_HOST_ONLY
 
 // Shared scalar decode for host checks and the device lookup. A 22-byte stride
-// leaves alternate qh words unaligned, so assemble them bytewise.
+// leaves alternate qh words unaligned, so ggml_elem::q5_0 assembles them bytewise.
 inline float dequant_q5_0_elem_cpu(const uint8_t* row, int k) {
-    int b = k / 32, i = k & 31;
-    const uint8_t* blk = row + static_cast<size_t>(b) * 22;
-    uint32_t qh = static_cast<uint32_t>(blk[2]) | (static_cast<uint32_t>(blk[3]) << 8)
-                | (static_cast<uint32_t>(blk[4]) << 16) | (static_cast<uint32_t>(blk[5]) << 24);
-    uint8_t byte = blk[6 + (i & 15)];
-    uint32_t lo4 = (i < 16) ? (byte & 0x0Fu) : (byte >> 4);
-    uint32_t hi  = ((qh >> i) & 1u) << 4;
-    int qv = static_cast<int>(lo4 | hi) - 16;
-    return f16_bits_to_f32(rd_u16(blk)) * static_cast<float>(qv);
+    return ggml_elem::q5_0(row + static_cast<size_t>(k / 32) * 22, k & 31);
 }
 
+// Wave-22Y: every GGML block format the engine reads, so a GGUF's token_embd type is never the reason it fails to
+// load. The I-quants decode with the iquant_detail DeviceLut (launch_embed_lookup passes it); each element equals
+// gguf.hpp dequant_row's bit for bit.
 inline constexpr bool is_embed_lookup_supported(uint32_t wtype) noexcept {
     switch (wtype) {
-        case GGML_Q2_K: case GGML_Q3_K: case GGML_IQ1_S:
-        case GGML_Q8_0: case GGML_Q4_0: case GGML_Q5_0: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
-        case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_F16: case GGML_BF16: case GGML_F32:
+        case GGML_Q4_0: case GGML_Q5_0: case GGML_Q8_0:
+        case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+        case GGML_IQ1_S: case GGML_IQ1_M: case GGML_IQ2_XXS: case GGML_IQ2_XS: case GGML_IQ2_S:
+        case GGML_IQ3_XXS: case GGML_IQ3_S: case GGML_IQ4_NL: case GGML_IQ4_XS:
+        case GGML_MXFP4: case GGML_F16: case GGML_BF16: case GGML_F32:
             return true;
         default:
             return false;
     }
+}
+
+inline constexpr bool embed_lookup_needs_lut(uint32_t wtype) noexcept {
+    return wtype == GGML_IQ1_S || wtype == GGML_IQ1_M || wtype == GGML_IQ2_XXS || wtype == GGML_IQ2_XS ||
+           wtype == GGML_IQ2_S || wtype == GGML_IQ3_XXS || wtype == GGML_IQ3_S;
 }
 
 inline void require_embed_lookup_supported(std::string_view tensor_name, uint32_t wtype) {
@@ -15618,113 +15693,147 @@ inline void require_embed_lookup_supported(std::string_view tensor_name, uint32_
 }
 
 #ifndef B70_SHARED_HOST_ONLY
+// One work-item per output element, GRF 128 (0 B spill / private on bmg-g31, audited by test_w22y_quant_compat.py).
+// wtype is uniform across the launch, so the type chain never diverges.
+struct EmbedLookupKernel {
+    const uint8_t* W;
+    const int32_t* token_ids;
+    float* out;
+    const iquant_detail::DeviceLut* lut;
+    size_t row_bytes;
+    uint32_t wtype;
+    int M, embd;
+    float scale;
+    InlineTokens8 inline_toks;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+        int m = static_cast<int>(it.get_global_id(0));
+        int k = static_cast<int>(it.get_global_id(1));
+        if (m >= M || k >= embd) return;
+        int tok = token_ids ? token_ids[m]
+                            : (m == 0 ? inline_toks.ids[0]
+                             : m == 1 ? inline_toks.ids[1]
+                             : m == 2 ? inline_toks.ids[2]
+                             : m == 3 ? inline_toks.ids[3]
+                             : m == 4 ? inline_toks.ids[4]
+                             : m == 5 ? inline_toks.ids[5]
+                             : m == 6 ? inline_toks.ids[6]
+                                      : inline_toks.ids[7]);
+        if (tok < 0) {
+            out[static_cast<size_t>(m) * embd + k] = 0.0f;
+            return;
+        }
+        const uint8_t* row = W + static_cast<size_t>(tok) * row_bytes;
+        float val = 0.0f;
+        if (wtype == GGML_Q8_0) {
+            int b = k / 32, i = k & 31;
+            const uint8_t* blk = row + static_cast<size_t>(b) * 34;
+            val = f16_bits_to_f32(rd_u16(blk)) * static_cast<float>(reinterpret_cast<const int8_t*>(blk + 2)[i]);
+        } else if (wtype == GGML_Q4_0) {
+            int b = k / 32, i = k & 31;
+            const uint8_t* blk = row + static_cast<size_t>(b) * 18;
+            uint8_t byte = blk[2 + (i & 15)];
+            int qv = (i < 16) ? (byte & 0x0F) - 8 : (byte >> 4) - 8;
+            val = f16_bits_to_f32(rd_u16(blk)) * static_cast<float>(qv);
+        } else if (wtype == GGML_Q5_0) {
+            val = dequant_q5_0_elem_cpu(row, k);
+        } else if (wtype == GGML_Q2_K) {
+            val = dequant_k23_value<GGML_Q2_K>(row + static_cast<size_t>(k / 256) * 84, k & 255);
+        } else if (wtype == GGML_Q3_K) {
+            val = dequant_k23_value<GGML_Q3_K>(row + static_cast<size_t>(k / 256) * 110, k & 255);
+        } else if (wtype == GGML_IQ1_S) {
+            val = iquant_detail::iq1s_weight(row + static_cast<size_t>(k / 256) * 50, lut, k & 255);
+        } else if (wtype == GGML_IQ1_M) {
+            val = iquant_detail::iq1m_weight(row + static_cast<size_t>(k / 256) * 56, lut, k & 255);
+        } else if (wtype == GGML_IQ2_XXS) {
+            val = iquant_detail::iq2xxs_weight(row + static_cast<size_t>(k / 256) * 66, lut, k & 255);
+        } else if (wtype == GGML_IQ2_XS) {
+            val = iquant_detail::iq2xs_weight(row + static_cast<size_t>(k / 256) * 74, lut, k & 255);
+        } else if (wtype == GGML_IQ2_S) {
+            val = iquant_detail::iq2s_weight(row + static_cast<size_t>(k / 256) * 82, lut, k & 255);
+        } else if (wtype == GGML_IQ3_XXS) {
+            val = iquant_detail::iq3xxs_weight(row + static_cast<size_t>(k / 256) * 98, lut, k & 255);
+        } else if (wtype == GGML_IQ3_S) {
+            val = iquant_detail::iq3s_weight(row + static_cast<size_t>(k / 256) * 110, lut, k & 255);
+        } else if (wtype == GGML_MXFP4) {
+            val = iquant_detail::mxfp4_weight(row + static_cast<size_t>(k / 32) * 17, k & 31);
+        } else if (wtype == GGML_Q4_K) {
+            int b = k / 256, r = k & 255;
+            const uint8_t* blk = row + static_cast<size_t>(b) * 144;
+            float d = f16_bits_to_f32(rd_u16(blk)), dmin = f16_bits_to_f32(rd_u16(blk + 2));
+            int grp = r / 64, sub = (r % 64) / 32, l = r & 31;
+            uint8_t sc, mn; get_scale_min_k4(grp * 2 + sub, blk + 4, sc, mn);
+            uint8_t byte = blk[16 + grp * 32 + l];
+            int qv = (sub == 0) ? (byte & 0x0F) : (byte >> 4);
+            val = d * static_cast<float>(sc) * static_cast<float>(qv) - dmin * static_cast<float>(mn);
+        } else if (wtype == GGML_Q5_K) {
+            int b = k / 256, r = k & 255;
+            const uint8_t* blk = row + static_cast<size_t>(b) * 176;
+            float d = f16_bits_to_f32(rd_u16(blk)), dmin = f16_bits_to_f32(rd_u16(blk + 2));
+            int grp = r / 64, sub = (r % 64) / 32, l = r & 31;
+            uint8_t sc, mn; get_scale_min_k4(grp * 2 + sub, blk + 4, sc, mn);
+            uint8_t byte = blk[48 + grp * 32 + l], hb = blk[16 + l];
+            uint8_t bit = static_cast<uint8_t>(1u << (grp * 2 + sub));
+            int qv = ((sub == 0) ? (byte & 0x0F) : (byte >> 4)) + ((hb & bit) ? 16 : 0);
+            val = d * static_cast<float>(sc) * static_cast<float>(qv) - dmin * static_cast<float>(mn);
+        } else if (wtype == GGML_Q6_K) {
+            int b = k / 256, r = k & 255;
+            const uint8_t* blk = row + static_cast<size_t>(b) * 210;
+            int half_idx = r / 128, hr = r & 127, qpart = hr / 32, l = hr & 31;
+            const uint8_t* ql = blk + half_idx * 64, *qh = blk + 128 + half_idx * 32;
+            const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192) + half_idx * 8;
+            float d = f16_bits_to_f32(rd_u16(blk + 208));
+            int is = l / 16, qv = 0, sci = 0;
+            if (qpart == 0)      { qv = (ql[l]      & 0xF) | (((qh[l] >> 0) & 3) << 4); sci = is + 0; }
+            else if (qpart == 1) { qv = (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4); sci = is + 2; }
+            else if (qpart == 2) { qv = (ql[l]      >>  4) | (((qh[l] >> 4) & 3) << 4); sci = is + 4; }
+            else                 { qv = (ql[l + 32] >>  4) | (((qh[l] >> 6) & 3) << 4); sci = is + 6; }
+            val = d * static_cast<float>(sc[sci]) * static_cast<float>(qv - 32);
+        } else if (wtype == GGML_IQ4_NL) {
+            int b = k / 32, i = k & 31;
+            const uint8_t* blk = row + static_cast<size_t>(b) * 18;
+            uint8_t byte = blk[2 + (i & 15)];
+            val = f16_bits_to_f32(rd_u16(blk)) * iq4nl_val((i < 16) ? (byte & 0x0F) : (byte >> 4));
+        } else if (wtype == GGML_IQ4_XS) {
+            int b = k / 256, r = k & 255;
+            const uint8_t* blk = row + static_cast<size_t>(b) * 136;
+            float d = f16_bits_to_f32(rd_u16(blk));
+            uint16_t scales_h = rd_u16(blk + 2);
+            const uint8_t* scales_l = blk + 4;
+            int ib = r / 32, j = r & 31;
+            int ls = ((scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4);
+            uint8_t byte = blk[8 + ib * 16 + (j & 15)];
+            val = d * static_cast<float>(ls - 32) * iq4nl_val((j < 16) ? (byte & 0x0F) : (byte >> 4));
+        } else if (wtype == GGML_F16) {
+            val = f16_bits_to_f32(rd_u16(row + k * 2));
+        } else if (wtype == GGML_BF16) {
+            val = bf16_bits_to_f32(rd_u16(row + k * 2));
+        } else if (wtype == GGML_F32) {
+            val = rd_f32(row + k * 4);
+        }
+        out[static_cast<size_t>(m) * embd + k] = val * scale;
+    }
+};
+
 inline void launch_embed_lookup(
     sycl::queue& q, uint32_t wtype, const uint8_t* W, const int32_t* token_ids,
     float* out, int M, int embd, float scale = 1.0f, InlineTokens8 inline_toks = {}
 ) {
     if (!is_embed_lookup_supported(wtype))
         throw std::runtime_error("launch_embed_lookup unsupported type: " + std::to_string(wtype));
-    const auto* lut = wtype == GGML_IQ1_S ? iquant_detail::device_lut(q) : nullptr;
-    if (wtype == GGML_IQ1_S && !lut) throw std::runtime_error("IQ1_S embedding LUT allocation failed");
+    const auto* lut = embed_lookup_needs_lut(wtype) ? iquant_detail::device_lut(q) : nullptr;
+    if (embed_lookup_needs_lut(wtype) && !lut)
+        throw std::runtime_error(std::string(ggml_type_name(wtype)) + " embedding LUT allocation failed");
     const size_t row_bytes = ggml_row_bytes(wtype, embd);
     const int wg = 256;
     const int blocks_per_row = (embd + wg - 1) / wg;
     prof_emit(q.parallel_for(
         sycl::nd_range<2>(sycl::range<2>(M, blocks_per_row * wg), sycl::range<2>(1, wg)),
-        [=](sycl::nd_item<2> it) {
-            int m = static_cast<int>(it.get_global_id(0));
-            int k = static_cast<int>(it.get_global_id(1));
-            if (m >= M || k >= embd) return;
-            int tok = token_ids ? token_ids[m]
-                                : (m == 0 ? inline_toks.ids[0]
-                                 : m == 1 ? inline_toks.ids[1]
-                                 : m == 2 ? inline_toks.ids[2]
-                                 : m == 3 ? inline_toks.ids[3]
-                                 : m == 4 ? inline_toks.ids[4]
-                                 : m == 5 ? inline_toks.ids[5]
-                                 : m == 6 ? inline_toks.ids[6]
-                                          : inline_toks.ids[7]);
-            if (tok < 0) {
-                out[static_cast<size_t>(m) * embd + k] = 0.0f;
-                return;
-            }
-            const uint8_t* row = W + static_cast<size_t>(tok) * row_bytes;
-            float val = 0.0f;
-            if (wtype == GGML_Q8_0) {
-                int b = k / 32, i = k & 31;
-                const uint8_t* blk = row + static_cast<size_t>(b) * 34;
-                val = f16_bits_to_f32(rd_u16(blk)) * static_cast<float>(reinterpret_cast<const int8_t*>(blk + 2)[i]);
-            } else if (wtype == GGML_Q4_0) {
-                int b = k / 32, i = k & 31;
-                const uint8_t* blk = row + static_cast<size_t>(b) * 18;
-                uint8_t byte = blk[2 + (i & 15)];
-                int qv = (i < 16) ? (byte & 0x0F) - 8 : (byte >> 4) - 8;
-                val = f16_bits_to_f32(rd_u16(blk)) * static_cast<float>(qv);
-            } else if (wtype == GGML_Q5_0) {
-                val = dequant_q5_0_elem_cpu(row, k);
-            } else if (wtype == GGML_Q2_K) {
-                val = dequant_k23_value<GGML_Q2_K>(row + static_cast<size_t>(k / 256) * 84, k & 255);
-            } else if (wtype == GGML_Q3_K) {
-                val = dequant_k23_value<GGML_Q3_K>(row + static_cast<size_t>(k / 256) * 110, k & 255);
-            } else if (wtype == GGML_IQ1_S) {
-                val = iquant_detail::iq1s_weight(row + static_cast<size_t>(k / 256) * 50, lut, k & 255);
-            } else if (wtype == GGML_Q4_K) {
-                int b = k / 256, r = k & 255;
-                const uint8_t* blk = row + static_cast<size_t>(b) * 144;
-                float d = f16_bits_to_f32(rd_u16(blk)), dmin = f16_bits_to_f32(rd_u16(blk + 2));
-                int grp = r / 64, sub = (r % 64) / 32, l = r & 31;
-                uint8_t sc, mn; get_scale_min_k4(grp * 2 + sub, blk + 4, sc, mn);
-                uint8_t byte = blk[16 + grp * 32 + l];
-                int qv = (sub == 0) ? (byte & 0x0F) : (byte >> 4);
-                val = d * static_cast<float>(sc) * static_cast<float>(qv) - dmin * static_cast<float>(mn);
-            } else if (wtype == GGML_Q5_K) {
-                int b = k / 256, r = k & 255;
-                const uint8_t* blk = row + static_cast<size_t>(b) * 176;
-                float d = f16_bits_to_f32(rd_u16(blk)), dmin = f16_bits_to_f32(rd_u16(blk + 2));
-                int grp = r / 64, sub = (r % 64) / 32, l = r & 31;
-                uint8_t sc, mn; get_scale_min_k4(grp * 2 + sub, blk + 4, sc, mn);
-                uint8_t byte = blk[48 + grp * 32 + l], hb = blk[16 + l];
-                uint8_t bit = static_cast<uint8_t>(1u << (grp * 2 + sub));
-                int qv = ((sub == 0) ? (byte & 0x0F) : (byte >> 4)) + ((hb & bit) ? 16 : 0);
-                val = d * static_cast<float>(sc) * static_cast<float>(qv) - dmin * static_cast<float>(mn);
-            } else if (wtype == GGML_Q6_K) {
-                int b = k / 256, r = k & 255;
-                const uint8_t* blk = row + static_cast<size_t>(b) * 210;
-                int half_idx = r / 128, hr = r & 127, qpart = hr / 32, l = hr & 31;
-                const uint8_t* ql = blk + half_idx * 64, *qh = blk + 128 + half_idx * 32;
-                const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192) + half_idx * 8;
-                float d = f16_bits_to_f32(rd_u16(blk + 208));
-                int is = l / 16, qv = 0, sci = 0;
-                if (qpart == 0)      { qv = (ql[l]      & 0xF) | (((qh[l] >> 0) & 3) << 4); sci = is + 0; }
-                else if (qpart == 1) { qv = (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4); sci = is + 2; }
-                else if (qpart == 2) { qv = (ql[l]      >>  4) | (((qh[l] >> 4) & 3) << 4); sci = is + 4; }
-                else                 { qv = (ql[l + 32] >>  4) | (((qh[l] >> 6) & 3) << 4); sci = is + 6; }
-                val = d * static_cast<float>(sc[sci]) * static_cast<float>(qv - 32);
-            } else if (wtype == GGML_IQ4_NL) {
-                int b = k / 32, i = k & 31;
-                const uint8_t* blk = row + static_cast<size_t>(b) * 18;
-                uint8_t byte = blk[2 + (i & 15)];
-                val = f16_bits_to_f32(rd_u16(blk)) * iq4nl_val((i < 16) ? (byte & 0x0F) : (byte >> 4));
-            } else if (wtype == GGML_IQ4_XS) {
-                int b = k / 256, r = k & 255;
-                const uint8_t* blk = row + static_cast<size_t>(b) * 136;
-                float d = f16_bits_to_f32(rd_u16(blk));
-                uint16_t scales_h = rd_u16(blk + 2);
-                const uint8_t* scales_l = blk + 4;
-                int ib = r / 32, j = r & 31;
-                int ls = ((scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4);
-                uint8_t byte = blk[8 + ib * 16 + (j & 15)];
-                val = d * static_cast<float>(ls - 32) * iq4nl_val((j < 16) ? (byte & 0x0F) : (byte >> 4));
-            } else if (wtype == GGML_F16) {
-                val = f16_bits_to_f32(rd_u16(row + k * 2));
-            } else if (wtype == GGML_BF16) {
-                val = bf16_bits_to_f32(rd_u16(row + k * 2));
-            } else if (wtype == GGML_F32) {
-                val = rd_f32(row + k * 4);
-            }
-            out[static_cast<size_t>(m) * embd + k] = val * scale;
-        }
-    ));
+        EmbedLookupKernel{W, token_ids, out, lut, row_bytes, wtype, M, embd, scale, inline_toks}));
 }
 
 // Batched Deterministic Argmax (handles B=1 single decode OR B<=32 wide batching!)

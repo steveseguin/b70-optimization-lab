@@ -228,9 +228,10 @@ QWEN4_DFLASH2_DRAFTERS = {
 def qwen4_dflash_key(raw: str | None) -> str | None:
     """An existing path takes precedence over a short drafter name."""
     if isinstance(raw, str):
-        key = raw.strip().lower()
+        stripped = raw.strip()
+        key = stripped.lower()
         for name, spec in QWEN4_DFLASH2_DRAFTERS.items():
-            if key in (name, *spec["aliases"]) and not Path(raw).expanduser().exists():
+            if key in (name, *spec["aliases"]) and not Path(stripped).expanduser().exists():
                 return name
     return None
 

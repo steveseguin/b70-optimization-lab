@@ -272,11 +272,13 @@ class Gemma4Graph final : public ModelGraph {
     };
 
     static void check_xe_lpg_weight_type(const TensorInfo& ti) {
-        // Raw types supported by both launch_gemm and launch_embed_lookup on Xe-LPG.
+        // Raw types supported by launch_gemm, launch_embed_lookup and dequant_row (PLE table) on Xe-LPG.
+        // Wave-22Y: Q2_K / Q3_K / IQ4_NL / IQ4_XS / MXFP4 joined the Xe-LPG launch_gemm SIMT switch.
         switch (ti.type) {
             case GGML_F32: case GGML_F16: case GGML_BF16:
             case GGML_Q8_0: case GGML_Q4_0: case GGML_Q5_0:
-            case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+            case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+            case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_MXFP4:
                 return;
             default:
                 throw std::invalid_argument("Unsupported Xe-LPG Gemma 4 weight " + ti.name + ": " +
@@ -2382,13 +2384,8 @@ private:
 #endif
 
     static void decode_ple_row(uint32_t type, const uint8_t* src, float* dst, int width) {
-#ifdef B70_XE_LPG
-        // dequant_row lacks Q5_0. Use the same bytewise decoder as launch_embed_lookup.
-        if (type == GGML_Q5_0) {
-            for (int i = 0; i < width; ++i) dst[i] = dequant_q5_0_elem_cpu(src, i);
-            return;
-        }
-#endif
+        // Wave-22Y: dequant_row decodes Q5_0 (and MXFP4 / Q2_K / Q3_K / I-quants) with the same ggml_elem
+        // expressions as launch_embed_lookup, so both archs share one host decoder.
         dequant_row(type, src, dst, width);
     }
 

@@ -389,6 +389,82 @@ class LocalTests(unittest.TestCase):
             path.write_bytes(b"weights")
             self.assertEqual(catalog.resolve_model(query).local_path, str(path))
 
+    def test_deepseek_planner_accepts_widened_quant_types(self):
+        E, FF, V, X = 5120, 2304, 129280, 384
+        F32, Q8, Q3K, Q4K, IQ1S, IQ3S, BF16, MXFP4 = 0, 8, 11, 12, 19, 21, 30, 39
+        ratios = [1 if i in (2, 8, 14) else (2 if i == 20 else 0) for i in range(40)]
+        kvs = [
+            ("general.architecture", 8, "deepseek41"),
+            ("deepseek41.block_count", 4, 40),
+            ("deepseek41.attention.compress_ratios", 9, ratios),
+            ("deepseek41.attention.kv_source_layers", 9, [2, 8, 14, 20]),
+            ("deepseek41.attention.indexer.source_layers", 9, [2, 8, 14, 20, 24, 28, 32, 36]),
+            ("deepseek41.ple.layers", 9, [1, 14]),
+        ]
+        tensors = [
+            ("token_embd.weight", (E, V), IQ1S),
+            ("output_norm.weight", (E,), F32),
+            ("output.weight", (E, V), Q4K),
+        ]
+        for il in range(40):
+            b = f"blk.{il}."
+            d_t = BF16 if 14 <= il <= 26 else Q4K
+            ex_t = MXFP4 if il % 3 == 0 else (IQ3S if il % 3 == 1 else Q3K)
+            tensors.extend([
+                (b + "ffn_gate_exps.weight", (E, FF, X), ex_t),
+                (b + "ffn_up_exps.weight", (E, FF, X), ex_t),
+                (b + "ffn_down_exps.weight", (FF, E, X), IQ3S),
+                (b + "attn_norm.weight", (E,), BF16), (b + "attn_sinks.weight", (64,), F32),
+                (b + "attn_q_a.weight", (E, 1280), d_t), (b + "attn_q_a_norm.weight", (1280,), F32),
+                (b + "attn_q_b.weight", (1280, 32768), d_t), (b + "attn_kv.weight", (E, 512), d_t),
+                (b + "attn_kv_a_norm.weight", (512,), F32), (b + "attn_output_a.weight", (4096, 8192), d_t),
+                (b + "attn_output_b.weight", (8192, E), d_t),
+                (b + "hc_attn_fn.weight", (20480, 24), Q8), (b + "hc_attn_base.weight", (24,), F32),
+                (b + "hc_attn_scale.weight", (3,), F32), (b + "hc_ffn_fn.weight", (20480, 24), Q8),
+                (b + "hc_ffn_base.weight", (24,), F32), (b + "hc_ffn_scale.weight", (3,), F32),
+                (b + "ffn_norm.weight", (E,), F32), (b + "ffn_gate_inp.weight", (E, X), F32),
+                (b + "exp_probs_b.bias", (X,), F32),
+                (b + "ffn_gate_shexp.weight", (E, FF), Q4K),
+                (b + "ffn_up_shexp.weight", (E, FF), Q4K),
+                (b + "ffn_down_shexp.weight", (FF, E), Q4K),
+            ])
+            if il in (2, 8, 14, 20):
+                tensors.extend([(b + "attn_compressor_kv.weight", (E, 512), Q8),
+                                (b + "attn_compressor_norm.weight", (512,), F32),
+                                (b + "indexer.attn_k.weight", (512, 128), Q8),
+                                (b + "indexer.k_norm.weight", (128,), F32)])
+                if ratios[il] > 1:
+                    tensors.append((b + "attn_compressor_gate.weight", (E, 512), Q8))
+            if il in (2, 8, 14, 20, 24, 28, 32, 36):
+                tensors.extend([(b + "indexer.attn_q_b.weight", (1280, 4096), Q8),
+                                (b + "indexer.proj.weight", (E, 32), Q8)])
+            if il in (1, 14):
+                tensors.extend([(b + "engram_kv.weight", (6144, 25600), Q4K),
+                                (b + "engram_gate.weight", (E, 4), F32)])
+        with tempfile.TemporaryDirectory() as tmp:
+            p = test_b70.TestDeepSeek41Wave18H._write_sparse_gguf(Path(tmp) / "widened.gguf", kvs, tensors)
+            ranks = planner._dsv41_target_rank_bytes([p])
+            self.assertEqual(len(ranks), 6)
+            self.assertTrue(all(r > 0 for r in ranks))
+
+    def test_dflash_arch_rejection_before_lookup_and_whitespace(self):
+        # P1: non-qwen4exp rejects --dflash before scanning for local drafter directories.
+        gemma = _make_synthetic_gguf(self.models / "gemma-4-E4B-it-UD-Q8_K_XL.gguf", "gemma4", "Gemma-4-E4B")
+        entry = catalog.resolve_model(str(gemma))
+        with self.assertRaisesRegex(ValueError, "qwen4exp"):
+            planner.build_launch_plan(entry, planner.LaunchOptions(dflash="radixark"), free_cards=[0])
+        with self.assertRaisesRegex(ValueError, "qwen4exp"):
+            planner.normalize_dflash_dir("radixark", architecture="deepseek41")
+        # P2: stripped local path takes precedence over short drafter name.
+        custom = checkpoint(self.root / "dblaze")
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.root)
+            self.assertIsNone(catalog.qwen4_dflash_key(" dblaze "))
+            self.assertEqual(planner.normalize_dflash_dir(" dblaze ", architecture="qwen4exp"), str(custom.resolve()))
+        finally:
+            os.chdir(cwd)
+
 
 if __name__ == "__main__":
     unittest.main()
