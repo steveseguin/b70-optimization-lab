@@ -21,11 +21,14 @@ sha256sum -c SHA256SUMS.txt   # from the release page
 tar xzf arcane-v2.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
 ```
 
-Or update an existing CLI installation directly:
+Or update an existing CLI installation (`b70 pull --engine-only` and `b70 update` install the release pinned by the running CLI without updating `b70` itself). From a current checkout containing the v2.3 catalog, refresh the CLI first (skip if already current), then install the engine — this does not pull models:
 
 ```bash
+bash scripts/install-b70.sh
 b70 pull --engine-only
 ```
+
+Without a checkout, follow the [CLI installation guide](../../cli/README.md#install) or unpack the release archive directly above.
 
 ## DeepSeek-V4.1-Flash-1214 benchmarks (`1×`–`6×` & asymmetric Arc Pro B70, `FP16 KV`, `DSpark --spec 5`)
 

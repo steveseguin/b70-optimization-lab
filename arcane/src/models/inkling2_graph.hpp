@@ -1375,6 +1375,7 @@ class Inkling2Rank {
     static constexpr int block_width = 2304, query_heads = 24, kv_heads = 8, head_width = 128;
     static constexpr int kv_width = kv_heads * head_width, query_width = query_heads * head_width;
     static constexpr int rel_width = 16, window = 1024, applications = 48;
+    static_assert(rel_width == swa_relpe::SG);
     static constexpr size_t conv_stride = 3 * (2 * kv_width + 2 * block_width);
     static constexpr float norm_epsilon = 1.0e-6f;
 
@@ -2031,6 +2032,8 @@ class Inkling2Rank {
     size_t state_scratch_halfs() const { return size_t(4) * size_t(batch) * block_width * 2; }
     // Positions per host transfer piece of kv_rows / kv_load: the host scratch `part` is at most this many rows.
     static constexpr int state_piece = 4096;
+    // #191: readable SWA snapshot tail (1,040 rows) covering WinTileK's 16-aligned jb0 = (pos0 - win + 1) & ~15 (<= 1,038 prior rows).
+    static constexpr int swa_snapshot_tail = window + 16;
     // Split heads reuse a single piece for K and V. Whole rows go directly to the state.
     size_t kv_part_halfs(int il, int n) const {
         if (!split_layer[size_t(physical_of(il))] || nkv == kv_heads) return 0;
@@ -2919,6 +2922,12 @@ class Inkling2Graph final : public ModelGraph {
     // (inject), but neither the ring nor [tap_lo, tap_hi) moves, so state_tap_rows() never claims a row the ring does
     // not hold. Prefix states (--cache-save, snapshots) are prompt states, taken with the ring kept.
     bool keep_tap_ring_ = true;
+public:
+    // #187: whether steps and accepted check rows put their taps into the drafter-context ring (default true;
+    // NativeInklingEngine clears it for its decode steps, whose taps no prefix state carries)
+    void set_keep_tap_ring(bool v) noexcept { keep_tap_ring_ = v; }
+    bool keeps_tap_ring() const noexcept { return keep_tap_ring_; }
+private:
     // Picture rows fed in this request: position and the digest of the row it stood for (a state records them).
     std::vector<ink_state::PictureSlot> fed_pictures;
     // Pictures (inkling2_vision.hpp): the image encoder on rank 0's card and the registered rows by id, in host memory
@@ -3485,10 +3494,6 @@ public:
         tap_lo = tap_hi = 0;
     }
     bool keeps_draft_context() const { return ranks[0]->tap_ring != nullptr; }
-    // #187: whether steps and accepted check rows put their taps into the drafter-context ring (default true;
-    // NativeInklingEngine clears it for its decode steps, whose taps no prefix state carries)
-    void set_keep_tap_ring(bool v) noexcept { keep_tap_ring_ = v; }
-    bool keeps_tap_ring() const noexcept { return keep_tap_ring_; }
     // The header of the state capture_state() would take now (positions kept, pictures, taps; next unset).
     ink_state::Header state_header() const {
         using R = Inkling2Rank;
@@ -3503,10 +3508,14 @@ public:
         h.vocab = vocab;
         h.next = -1;
         h.picture_count = fed_pictures.size();
+        const bool compact_swa = env_int("B70_INK_SWA_SNAPSHOT_TAIL", 1) != 0;
         for (int il = 0; il < R::applications; ++il) {
             const auto& hist = ranks[0]->history[size_t(il)];
+            const bool full = (il % 6 == 5);
             const bool linear = hist.mask == std::numeric_limits<int>::max();
-            h.count[il] = uint64_t(linear ? position : std::min(position, hist.stride));
+            int keep = linear ? position : std::min(position, hist.stride);
+            if (!full && compact_swa) keep = std::min(keep, R::swa_snapshot_tail);
+            h.count[il] = uint64_t(keep);
         }
         if (const int tc = state_tap_rows()) {
             h.fcat = uint64_t(ink_df2::FCAT);

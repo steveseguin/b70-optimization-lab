@@ -35,6 +35,9 @@ static Geometry geometry() {
 }
 struct Graph {
     bool sampling_active() const { return false; } // This harness tests the greedy cache path.
+    bool keep_tap_ring_ = true;
+    void set_keep_tap_ring(bool v) noexcept { keep_tap_ring_ = v; }
+    bool keeps_tap_ring() const noexcept { return keep_tap_ring_; }
     int pos = 0;
     uint64_t picture = 42;
     int current_pos() const { return pos; }
@@ -49,6 +52,11 @@ struct Graph {
         return int32_t(s.h.next);
     }
     State capture_state(const Ids&) { std::abort(); }
+};
+struct PrefillTapRingGuard {
+    Graph* g; bool prev = true;
+    explicit PrefillTapRingGuard(Graph* p) : g(p) { if (g) { prev = g->keeps_tap_ring(); g->set_keep_tap_ring(true); } }
+    ~PrefillTapRingGuard() { if (g) g->set_keep_tap_ring(prev); }
 };
 struct Subject {
     Graph g; Graph* graph = &g;

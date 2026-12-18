@@ -16,6 +16,9 @@ struct Graph {
     int pos = 0;
     int captures = 0;
     bool sampling = false;
+    bool keep_tap_ring_ = true;
+    void set_keep_tap_ring(bool v) noexcept { keep_tap_ring_ = v; }
+    bool keeps_tap_ring() const noexcept { return keep_tap_ring_; }
     bool sampling_active() const { return sampling; }
     size_t admission = 1000;
     int current_pos() const { return pos; }
@@ -43,6 +46,11 @@ struct Graph {
         for (int i = 0; i < 8; ++i) s.logits.data()[i] = float(i);
         return s;
     }
+};
+struct PrefillTapRingGuard {
+    Graph* g; bool prev = true;
+    explicit PrefillTapRingGuard(Graph* p) : g(p) { if (g) { prev = g->keeps_tap_ring(); g->set_keep_tap_ring(true); } }
+    ~PrefillTapRingGuard() { if (g) g->set_keep_tap_ring(prev); }
 };
 struct Subject {
     Graph g; Graph* graph = &g;

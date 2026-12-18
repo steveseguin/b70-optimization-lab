@@ -544,7 +544,7 @@ b70 ps</pre>
 sha=0aaca0430a22f5570142ac0f191c47f72e5acb0b5cbb43eb069cf890c54ccc70
 printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</pre>
       </div>
-      <p>For an existing CLI install, <code>b70 pull --engine-only</code> fetches the published bundle without fetching model weights. See the <a href="docs/release-notes/arcane-v2.3-universal.md">v2.3 release notes</a> for file hashes and tested features.</p>
+      <p>For an existing CLI install, <code>b70 pull --engine-only</code> installs the bundle pinned by the running CLI without fetching model weights; refresh the CLI first (<code>bash scripts/install-b70.sh</code>, see the <a href="cli/README.md#install">CLI installation guide</a>) so pre-v2.3 installs pick up the v2.3 release. See the <a href="docs/release-notes/arcane-v2.3-universal.md">v2.3 release notes</a> for file hashes and tested features.</p>
     </div>
 
     <h3 id="release-v21-results">DeepSeek benchmarks: shipped Arcane v2.3-universal (DeepSeek-V4.1-Flash-1214 · 1×–6× B70)</h3>
@@ -738,8 +738,8 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
       <div id="lab-update">
         <!-- ARCANE_LIVE_DATA:headline -->
         <p class="lab-check">
-          <strong>Source build · Wave 23C</strong>
-          <a href="docs/release-notes/arcane-v2.3c-gemma4-prefix-257-inkling-232-187-iq3s-373-receipts.json">Lab measurements</a>
+          <strong>Source build · Wave 23D</strong>
+          <a href="docs/release-notes/arcane-v2.3d-engram-520-cli-519-dspark-mre-521-ink-swa-191-receipts.json">Lab measurements</a>
         </p>
         <!-- /ARCANE_LIVE_DATA:headline -->
       </div>
@@ -921,7 +921,7 @@ b70 ui</pre>
 
 <footer class="site-footer"><div class="wrap">
   <p><strong>neural.download</strong> · Community Intel Arc Pro B70 Optimization Lab · <a href="https://github.com/steveseguin/b70-optimization-lab/releases">All GitHub Releases</a> · <a href="index.html">Home</a></p>
-  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.3c · Wave-23C · 2026-12-18 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.3d · Wave-23D · 2026-12-18 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 
 <script>

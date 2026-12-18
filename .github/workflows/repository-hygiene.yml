@@ -711,6 +711,7 @@ jobs:
           python3 -B tests/test_inkling2_snapshot_capture.py
           python3 -B tests/test_inkling_cache_prefix.py
           python3 -B tests/test_inkling2_w23c_232_187.py
+          python3 -B tests/test_inkling2_w23d_swa_tail_191.py
       - name: Test Qwen4 PLE owner and shard behavior on CPU
         working-directory: arcane
         timeout-minutes: 2

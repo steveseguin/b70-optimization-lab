@@ -1,10 +1,10 @@
 {
-  "version": "v2.3c",
-  "wave": "Wave-23C",
-  "timestamp_utc": "2026-12-18T11:36:00+00:00",
+  "version": "v2.3d",
+  "wave": "Wave-23D",
+  "timestamp_utc": "2026-12-18T13:10:00+00:00",
   "commit": null,
   "date": "2026-12-18",
-  "latest_receipt": "docs/release-notes/arcane-v2.3c-gemma4-prefix-257-inkling-232-187-iq3s-373-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.3d-engram-520-cli-519-dspark-mre-521-ink-swa-191-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -1112,6 +1112,14 @@
       "version": "v2.3c",
       "wave": "Wave-23C",
       "timestamp_utc": "2026-12-18T11:36:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.3d-engram-520-cli-519-dspark-mre-521-ink-swa-191-receipts.json",
+      "sha256": "f41650f69fbc18c79f26ad9d2d34e876c9764a4da1c4119808fe47071aa06b5e",
+      "version": "v2.3d",
+      "wave": "Wave-23D",
+      "timestamp_utc": "2026-12-18T13:10:00+00:00",
       "commit": null
     }
   ],
@@ -10523,6 +10531,71 @@
         "prefill_agg_tok_s": 853.6,
         "decode_ms": 1562.77,
         "decode_agg_tok_s": 655.24
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3d-engram-520-cli-519-dspark-mre-521-ink-swa-191-receipts.json#/track_b_inkling2_swa_tail_191/live_inkling2_mini/live_24k_cache_save_load/tail0",
+      "model": "Inkling-2",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "restore_ms": 219.43,
+        "turn2_ms": 267.66
+      },
+      "checks": {
+        "spec0_and_7_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3d-engram-520-cli-519-dspark-mre-521-ink-swa-191-receipts.json#/track_b_inkling2_swa_tail_191/live_inkling2_mini/live_24k_cache_save_load/tail1",
+      "model": "Inkling-2",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "restore_ms": 211.12,
+        "turn2_ms": 258.95
+      },
+      "checks": {
+        "spec0_and_7_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3d-engram-520-cli-519-dspark-mre-521-ink-swa-191-receipts.json#/track_b_inkling2_swa_tail_191/live_inkling2_mini/live_24k_auto_snapshot_1024_mib_cap/tail0",
+      "model": "Inkling-2",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "turn2_ms": 18601.97
+      },
+      "checks": {
+        "exceeds_1024_mib": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3d-engram-520-cli-519-dspark-mre-521-ink-swa-191-receipts.json#/track_b_inkling2_swa_tail_191/live_inkling2_mini/live_24k_auto_snapshot_1024_mib_cap/tail1",
+      "model": "Inkling-2",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "turn2_ms": 446.93,
+        "restore_ms": 135.79
+      },
+      "checks": {
+        "parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3d-engram-520-cli-519-dspark-mre-521-ink-swa-191-receipts.json#/track_c_dspark_mre_521",
+      "model": null,
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "canon_8k_mean_decode_tok_s": {
+          "plain": 30.25,
+          "q8": 54.4,
+          "mre": 52.17
+        }
       },
       "checks": {}
     }

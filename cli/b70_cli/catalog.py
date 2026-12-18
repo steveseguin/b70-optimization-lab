@@ -1127,8 +1127,21 @@ def find_dsv41_engram_ple(model_path: str | Path | None) -> str | None:
             if _SPLIT_SHARD_RE.search(cand.name) or cand == raw or not cand.is_file():
                 continue
             tokens = _model_tokens(cand)
-            if tokens and tokens == target:
-                matches.append(("mxfp8" not in low, depth, low, cand))
+            if tokens != target:
+                continue
+            # Don't let a nearer placeholder hide a usable table. Read only
+            # the fixed GGUF header; the runtime still validates tensor data.
+            try:
+                with cand.open("rb") as fh:
+                    header = fh.read(24)
+            except OSError:
+                continue
+            if len(header) != 24 or not header.startswith(_gguf.GGUF_MAGIC):
+                continue
+            version, tensor_count = struct.unpack("<IQ", header[4:16])
+            if version not in (1, 2, 3) or tensor_count == 0:
+                continue
+            matches.append(("mxfp8" not in low, depth, low, cand))
     return str(min(matches)[3]) if matches else None
 
 

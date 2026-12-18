@@ -1,0 +1,179 @@
+{
+  "wave": "Wave-23D (Z204)",
+  "version": "arcane-v2.3d",
+  "timestamp_utc": "2026-12-18T13:10:00Z",
+  "status": "passed",
+  "journal_readable": true,
+  "total_new_gpu_faults": 0,
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "bytes": 196917600,
+    "sha256": "de1caeea106ef9663274b30ccf9726dc55e0aa2d272a2ffd9973b6282de20500",
+    "tokenizer_path": "arcane/build/arcane_tokenizer",
+    "tokenizer_bytes": 334568,
+    "tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "zeinfo_audit": "WinDecK: found=8 bad=0; WinTileK: found=2 bad=0; ValueRows: found=1 bad=0; MixLiveK: found=140 bad=0"
+  },
+  "track_a_cli_docs_520_519": {
+    "issues": [520, 519],
+    "summary": "Screened DeepSeek-V4.1 standalone Engram sidecars by 24-byte GGUF magic/version/tensor_count header in find_dsv41_engram_ple (#520), fixed stale fixture in test_w22y_catalog_expansion.py, and documented refreshing the b70 CLI before b70 pull --engine-only / b70 update (#519).",
+    "files": [
+      "cli/b70_cli/catalog.py",
+      "cli/test_b70.py",
+      "cli/test_w22y_catalog_expansion.py",
+      "docs/release-notes/arcane-v2.3-universal.md",
+      "downloads.html"
+    ],
+    "audit": "Carbon Pro (5dea6771) [P2] tightened to GGUF version in (1,2,3) and tensor_count >= 1; TestWave21QUnslothDsv41 ran 17 tests in 0.116s OK"
+  },
+  "track_b_inkling2_swa_tail_191": {
+    "issue": 191,
+    "summary": "Bounded Inkling-2 SWA snapshot capture/restore tail to window + 16 = 1,040 rows (B70_INK_SWA_SNAPSHOT_TAIL=1 default), fixed 4 existing Inkling CPU CI tests broken by Wave-23C keep_tap_ring_ / PrefillTapRingGuard, and cut 24K snapshot size under the 1024 MiB auto-snapshot cap (-165,150,720 B, 41.6x Turn-2 TTFT speedup).",
+    "files": [
+      "arcane/src/models/inkling2_graph.hpp",
+      "arcane/tests/test_inkling2_snapshot_capture.py",
+      "arcane/tests/test_inkling_cache_prefix.py",
+      "arcane/tests/test_inkling2_snap_reserve_195_cpu.cpp",
+      "arcane/tests/test_inkling2_w23d_swa_tail_191.cpp",
+      "arcane/tests/test_inkling2_w23d_swa_tail_191.py",
+      ".github/workflows/repository-hygiene.yml"
+    ],
+    "audit": "Carbon Pro (5dea6771): CLEAN (0 P0/P1, both P2s fixed)",
+    "offline_and_card4_gate": "test_inkling2_w23d_swa_tail_191.py --gpu: Ran 3 tests in 31.693s OK; HOST_191_PASS max_prior=1038 value_cases=1512 neg_nan=1 delta=165150720 saved=304949944; Boundary violations (0); SYNTAX_OK src/models/inkling2_tu.cpp (intel_gpu_bmg_g31); GPU_SWA_TAIL191 PASS tail=1040 cases=160 memcmp=0 neg_tail1024_nan=1; ZEINFO_AUDIT kernels=3 bad=0 (grf=128 simd=16 spill=0 private=0 scratch=0 ptmb=0); TOTAL_NEW_GPU_FAULTS=0",
+    "live_inkling2_mini": {
+      "boundary_bytes": {
+        "tok_2047": {
+          "tail0_bytes": 482560100,
+          "tail1_bytes": 317573220,
+          "delta_bytes": -164986880,
+          "spec0_and_7_parity": true
+        },
+        "tok_2048": {
+          "tail0_bytes": 482756712,
+          "tail1_bytes": 317605992,
+          "delta_bytes": -165150720,
+          "parity": true
+        },
+        "tok_2049": {
+          "tail0_bytes": 482789484,
+          "tail1_bytes": 317638764,
+          "delta_bytes": -165150720,
+          "parity": true
+        },
+        "tok_2062": {
+          "tail0_bytes": 483215520,
+          "tail1_bytes": 318064800,
+          "delta_bytes": -165150720,
+          "parity": true,
+          "cross_version_old_under_new": true,
+          "cross_version_new_under_old": true,
+          "tp1_to_tp2_exact_parity": true
+        }
+      },
+      "live_24k_cache_save_load": {
+        "tail0": {
+          "bytes": 1221044328,
+          "save_s": 1.866,
+          "restore_ms": 219.43,
+          "turn2_ms": 267.66,
+          "save_vmhwm_kib": 1585828,
+          "load_vmhwm_kib": 1576748,
+          "spec0_and_7_parity": true
+        },
+        "tail1": {
+          "bytes": 1055893608,
+          "delta_bytes": -165150720,
+          "save_s": 1.732,
+          "restore_ms": 211.12,
+          "turn2_ms": 258.95,
+          "save_vmhwm_kib": 1424252,
+          "load_vmhwm_kib": 1415492,
+          "spec0_and_7_parity": true
+        }
+      },
+      "live_24k_auto_snapshot_1024_mib_cap": {
+        "tail0": {
+          "exceeds_1024_mib": true,
+          "restored": 0,
+          "eval": 24592,
+          "turn2_ms": 18601.97,
+          "vmhwm_kib": 782672
+        },
+        "tail1": {
+          "kept_mib": 1007.0,
+          "keep_s": 0.24,
+          "restored": 24576,
+          "eval": 16,
+          "turn2_ms": 446.93,
+          "restore_ms": 135.79,
+          "vmhwm_kib": 1435996,
+          "parity": true
+        },
+        "turn2_ttft_speedup": 41.62
+      }
+    }
+  },
+  "track_c_dspark_mre_521": {
+    "issue": 521,
+    "summary": "Verified MicaQuant DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf against unsloth dspark-Q8_0 and plain (--spec 0 omitted) on the installed zero-oneAPI arcane-v2.3-universal bundle across 6x B70 lossless FP16 KV (--slots 1 --lookup 0 --xeh off --gen 64): 100% token-ID equality, 0 new GPU faults, 3.58 GiB total VRAM savings (rank 5 drafter 1.144 vs 1.825 GiB), and 95.9% of Q8 8K canonical mean decode speed (52.17 vs 54.40 tok/s).",
+    "bundle_bin_sha256": "ac2397ce0ffb12b6dab2bfb5145578565ee76ae016fd64b7848c2452e49dddb6",
+    "bundle_bin_bytes": 196789640,
+    "q8_bytes": 7976914912,
+    "q8_sha256": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887",
+    "mre_bytes": 4139505728,
+    "mre_sha256": "7e530a859c04fc5bbfd2854034a78b083ff289bc47fad6045c04cd7323318942",
+    "ple_bytes": 202758032592,
+    "canon_8k_mean_decode_tok_s": {
+      "plain": 30.25,
+      "q8": 54.4,
+      "mre": 52.17
+    },
+    "prompts": {
+      "smoke_8k": {
+        "ctx": 8192,
+        "prompt_tokens": 64,
+        "token_equality_vs_plain": true,
+        "tokens_sha256": "0dafbbdb5789fc71c2ddf402a69846d74d08616c19539d73ebb4112a12f7d2b9",
+        "plain": {"load_s": 41.2, "prefill_tok_s": 67.2, "decode_tok_s": 29.44, "vram_gib": 158.48, "min_free_gib": 5.038, "wall_s": 43.986, "new_gpu_faults": 0},
+        "q8": {"load_s": 44.0, "prefill_tok_s": 78.1, "decode_tok_s": 48.89, "accept": "80.8%", "vram_gib": 165.94, "rank5_drafter_gib": 1.825, "min_free_gib": 3.263, "wall_s": 46.117, "new_gpu_faults": 0},
+        "mre": {"load_s": 44.2, "prefill_tok_s": 72.8, "decode_tok_s": 49.18, "accept": "80.8%", "vram_gib": 162.36, "rank5_drafter_gib": 1.144, "min_free_gib": 3.940, "wall_s": 46.379, "new_gpu_faults": 0}
+      },
+      "code_8k": {
+        "ctx": 8192,
+        "prompt_tokens": 50,
+        "token_equality_vs_plain": true,
+        "tokens_sha256": "beef7f09403266bfc592c74a8737aae9f2da281f869a7326b715707a507a6e79",
+        "plain": {"load_s": 41.2, "prefill_tok_s": 76.2, "decode_tok_s": 29.95, "vram_gib": 158.48, "min_free_gib": 5.038, "wall_s": 44.946, "new_gpu_faults": 0},
+        "q8": {"load_s": 44.8, "prefill_tok_s": 81.8, "decode_tok_s": 68.35, "accept": "80.3%", "vram_gib": 165.94, "rank5_drafter_gib": 1.825, "min_free_gib": 3.263, "wall_s": 47.394, "new_gpu_faults": 0},
+        "mre": {"load_s": 45.2, "prefill_tok_s": 86.1, "decode_tok_s": 65.77, "accept": "80.0%", "vram_gib": 162.36, "rank5_drafter_gib": 1.144, "min_free_gib": 3.940, "wall_s": 47.705, "new_gpu_faults": 0}
+      },
+      "math_8k": {
+        "ctx": 8192,
+        "prompt_tokens": 76,
+        "token_equality_vs_plain": true,
+        "tokens_sha256": "6f12a0debba11f5db7cd88eeeaf4b8b4d35e8a00371892caa3d355c66b193124",
+        "plain": {"load_s": 42.3, "prefill_tok_s": 85.9, "decode_tok_s": 30.02, "vram_gib": 158.48, "min_free_gib": 5.038, "wall_s": 45.832, "new_gpu_faults": 0},
+        "q8": {"load_s": 44.5, "prefill_tok_s": 88.5, "decode_tok_s": 55.11, "accept": "70.0%", "vram_gib": 165.94, "rank5_drafter_gib": 1.825, "min_free_gib": 3.263, "wall_s": 47.073, "new_gpu_faults": 0},
+        "mre": {"load_s": 44.6, "prefill_tok_s": 89.8, "decode_tok_s": 51.71, "accept": "67.8%", "vram_gib": 162.36, "rank5_drafter_gib": 1.144, "min_free_gib": 3.940, "wall_s": 47.219, "new_gpu_faults": 0}
+      },
+      "prose_8k": {
+        "ctx": 8192,
+        "prompt_tokens": 69,
+        "token_equality_vs_plain": true,
+        "tokens_sha256": "fb0b6ee94bd0c3059fd87e9e33a98887c1f2a67d57020d7726da18676136c544",
+        "plain": {"load_s": 42.2, "prefill_tok_s": 79.4, "decode_tok_s": 30.79, "vram_gib": 158.48, "min_free_gib": 5.038, "wall_s": 45.704, "new_gpu_faults": 0},
+        "q8": {"load_s": 45.5, "prefill_tok_s": 82.3, "decode_tok_s": 39.74, "accept": "57.1%", "vram_gib": 165.94, "rank5_drafter_gib": 1.825, "min_free_gib": 3.263, "wall_s": 48.545, "new_gpu_faults": 0},
+        "mre": {"load_s": 43.9, "prefill_tok_s": 87.7, "decode_tok_s": 39.03, "accept": "56.0%", "vram_gib": 162.36, "rank5_drafter_gib": 1.144, "min_free_gib": 3.940, "wall_s": 46.887, "new_gpu_faults": 0}
+      },
+      "smoke_32k": {
+        "ctx": 32768,
+        "prompt_tokens": 74,
+        "token_equality_vs_plain": true,
+        "tokens_sha256": "fbdd01b1b1f2de63d7d2b6b181bc80a162f7e021cf737a350b6defea93a60a89",
+        "plain": {"load_s": 42.8, "prefill_tok_s": 87.3, "decode_tok_s": 30.24, "vram_gib": 158.62, "min_free_gib": 5.023, "wall_s": 46.284, "new_gpu_faults": 0},
+        "q8": {"load_s": 45.0, "prefill_tok_s": 90.8, "decode_tok_s": 52.46, "accept": "68.3%", "vram_gib": 166.07, "rank5_drafter_gib": 1.825, "min_free_gib": 3.234, "wall_s": 47.592, "new_gpu_faults": 0},
+        "mre": {"load_s": 44.2, "prefill_tok_s": 91.8, "decode_tok_s": 54.0, "accept": "75.9%", "vram_gib": 162.50, "rank5_drafter_gib": 1.144, "min_free_gib": 3.911, "wall_s": 46.728, "new_gpu_faults": 0}
+      }
+    }
+  }
+}

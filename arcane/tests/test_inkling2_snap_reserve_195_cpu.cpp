@@ -116,7 +116,9 @@ struct Graph {
     int position = 0, last_row = -1, valid_logits_rows = 0, committed_next = -1, checked_rows = 0;
     int tap_lo = 0, tap_hi = 0, draft_cold_until = 0;
     int32_t checked_ids[1]{};
-    bool usable = true, selection = false;
+    bool usable = true, selection = false, keep_tap_ring_ = true;
+    void set_keep_tap_ring(bool v) noexcept { keep_tap_ring_ = v; }
+    bool keeps_tap_ring() const noexcept { return keep_tap_ring_; }
     Ids seen;
     std::vector<ink_state::PictureSlot> fed_pictures;
     struct Draft {
@@ -140,6 +142,11 @@ struct Graph {
     // @geometry
     // @state
     // @reset
+};
+struct PrefillTapRingGuard {
+    Graph* g; bool prev = true;
+    explicit PrefillTapRingGuard(Graph* p) : g(p) { if (g) { prev = g->keeps_tap_ring(); g->set_keep_tap_ring(true); } }
+    ~PrefillTapRingGuard() { if (g) g->set_keep_tap_ring(prev); }
 };
 
 struct Subject {

@@ -4562,6 +4562,30 @@ class TestWave21QUnslothDsv41(unittest.TestCase):
             self.assertGreater(entry.size_bytes, tree["ple"].stat().st_size)
             self.assertEqual(catalog.entry_to_dict(entry)["ple_path"], str(tree["ple"]))
 
+    def test_discovery_skips_nearer_engram_without_gguf_header(self):
+        zero_tensor_stub = b"GGUF" + struct.pack("<IQQ", 3, 0, 0)
+        for payload in (b"", b"GGUF", b"not a GGUF model or tensor table", zero_tensor_stub):
+            with self.subTest(payload=payload):
+                tree = self._make_unsloth_1214(
+                    self.root / f"model_{len(payload)}", nested=True, with_ple=True,
+                )
+                nearer = tree["main"].with_name(tree["ple"].name)
+                nearer.write_bytes(payload)
+                entry = catalog.resolve_model(str(tree["main"]))
+                self.assertEqual(entry.ple_path, str(tree["ple"]))
+                plan = planner.build_launch_plan(entry, planner.LaunchOptions(quality="balanced"),
+                                                 free_cards=self.SIX)
+                self.assertEqual(plan.command[plan.command.index("--ple") + 1], str(tree["ple"]))
+
+                # No fallback: the bad file isn't implicitly selected.
+                tree["ple"].unlink()
+                self.assertIsNone(catalog.find_dsv41_engram_ple(tree["main"]))
+
+    def test_discovery_still_prefers_nearer_usable_engram(self):
+        tree = self._make_unsloth_1214(self.root / "model_valid", nested=True, with_ple=True)
+        nearer = self._make_valid_ple_gguf(tree["main"].with_name(tree["ple"].name))
+        self.assertEqual(catalog.resolve_model(str(tree["main"])).ple_path, str(nearer))
+
     def test_complete_shard_set_nested_and_flat(self):
         by_id = {e.id: e for e in catalog.built_in_catalog()}["deepseek-v4.1-flash-1214"]
         shards = [s for s in by_id.files if s.role in ("main", "shard", "engram")]

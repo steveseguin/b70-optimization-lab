@@ -627,7 +627,7 @@ class LocalTests(unittest.TestCase):
         ple_dir = repo_dir / "engram"
         ple_dir.mkdir()
         ple = ple_dir / "DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file"
-        ple.write_bytes(b"engram")
+        make_ple(ple)
 
         original = catalog.built_in_catalog
 
