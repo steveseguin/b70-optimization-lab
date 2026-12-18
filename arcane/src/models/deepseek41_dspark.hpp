@@ -44,29 +44,72 @@
 
 namespace b70::dsv41_dspark {
 
-// Wave-22V offload-aware draft confidence. With routed experts partly outside VRAM every verified draft row costs
-// Tier-1 / Tier-2 expert traffic, so the drafter proposes only surer tokens: below 99% of the routed-expert bytes in
-// Tier 0, the lossless / balanced cutoffs rise to 0.55 / 0.40, and below 55% (two cards or one) to 0.62 / 0.50.
-// B70_DSV41_OFFLOAD_LOSSLESS_PMIN / B70_DSV41_OFFLOAD_BALANCED_PMIN replace those values. Inactive when
-// B70_DSV41_OFFLOAD_AUTO_PMIN=0 or when the user set B70_DSV41_DSPARK_PMIN or B70_DSV41_DSPARK_LOSSLESS_PMIN.
-// The target still verifies every proposed token, so only the speed changes, never the output.
+// Offload-aware draft width (Wave-22V, regimes Wave-23I). With routed experts partly outside VRAM every verified
+// draft row costs Tier-1 / Tier-2 expert traffic, so the drafter proposes only surer tokens. vram_frac is the share
+// of the routed-expert bytes in Tier 0:
+//   [0.99, 1] or NaN or < 0   unchanged (offload off: 0.50 / 0.30, cum_p_min 0, min_nd 1)
+//   [0.62, 0.99)  moderate    lossless 0.55 balanced 0.55 cum_p_min 0    min_nd 1   (4x UD-IQ2_XXS, 0.667)
+//   [0.50, 0.62)  heavy-mid   lossless 0.55 balanced 0.55 cum_p_min 0.55 min_nd 0   (6x UD-Q3_K_XL, 0.585)
+//   [0, 0.50)     tight       lossless 0.75 balanced 0.75 cum_p_min 0    min_nd 0   (4x UD-Q3_K_XL, 0.369)
+// From the Wave-23I Phase-0 solo-GPU ABBA (ctx 8192, DSpark Q8_0, 0-ULP lossless) on the three named splits; the
+// band edges between them are policy, not measurements. min_nd 0 lets a block propose nothing, so the target runs
+// the anchor alone (M = 1) instead of verifying a draft it would likely reject.
+// B70_DSV41_OFFLOAD_{LOSSLESS,BALANCED,CUM}_PMIN and B70_DSV41_OFFLOAD_MIN_ND (0..5) replace a band's values. Each
+// knob yields independently to its explicit drafter setting: B70_DSV41_DSPARK_PMIN / _LOSSLESS_PMIN keep the
+// lossless / balanced cutoffs, B70_DSV41_DSPARK_CUM_PMIN keeps cum_p_min, B70_DSV41_DSPARK_MIN_ND (or
+// B70_MTP_MIN_ND) keeps min_nd; a kept knob's offload variable is not read. B70_DSV41_OFFLOAD_AUTO_PMIN=0 turns all
+// of it off. The speed cutoff is never changed; cum_p_min and min_nd are drafter-wide, as their DSPARK variables
+// are. The target still verifies every proposed token, so only the speed changes, never the output.
+inline constexpr int kOffloadMaxMinNd = 5;   // == kBlockSize; checked in DeepSeek41DsparkDrafter
+
+struct OffloadRegime {
+    float lossless, balanced, cum_p_min;
+    int min_nd;
+};
+
+// The band for a vram_frac in [0, 0.99); see resolve_offload_pmin for the rest.
+inline OffloadRegime offload_regime(float vram_frac) noexcept {
+    if (vram_frac < 0.50f) return {0.75f, 0.75f, 0.0f, 0};
+    if (vram_frac < 0.62f) return {0.55f, 0.55f, 0.55f, 0};
+    return {0.55f, 0.55f, 0.0f, 1};
+}
+
 struct OffloadPMin {
-    bool active = false;
-    float lossless = 0.0f, balanced = 0.0f;
+    bool active = false;                       // some knob below is applied
+    bool set_cutoffs = false, set_cum_p_min = false, set_min_nd = false;
+    float lossless = 0.0f, balanced = 0.0f;    // valid when set_cutoffs
+    float cum_p_min = 0.0f;                    // valid when set_cum_p_min
+    int min_nd = 1;                            // valid when set_min_nd
 };
 
 inline OffloadPMin resolve_offload_pmin(float vram_frac, bool auto_on, bool user_cutoffs,
-                                        const char* lossless_env = nullptr, const char* balanced_env = nullptr) {
+                                        const char* lossless_env = nullptr, const char* balanced_env = nullptr,
+                                        const char* cum_env = nullptr, const char* min_nd_env = nullptr,
+                                        bool user_cum_p_min = false, bool user_min_nd = false) {
     OffloadPMin r;
-    if (!auto_on || user_cutoffs || !(vram_frac < 0.99f)) return r;   // NaN or a full Tier 0: unchanged
-    const bool tight = vram_frac < 0.55f;
-    r.lossless = dsv41_verify_width::parse_confidence_cutoff(
-        (lossless_env && *lossless_env) ? lossless_env : nullptr, tight ? 0.62f : 0.55f,
-        "DeepSeek41: B70_DSV41_OFFLOAD_LOSSLESS_PMIN must be in [0, 1]");
-    r.balanced = dsv41_verify_width::parse_confidence_cutoff(
-        (balanced_env && *balanced_env) ? balanced_env : nullptr, tight ? 0.50f : 0.40f,
-        "DeepSeek41: B70_DSV41_OFFLOAD_BALANCED_PMIN must be in [0, 1]");
-    r.active = true;
+    // NaN, negative (not a share) or a full Tier 0: unchanged, and no offload variable is read.
+    if (!auto_on || !(vram_frac >= 0.0f && vram_frac < 0.99f)) return r;
+    const auto set = [](const char* s) { return (s && *s) ? s : nullptr; };   // empty = unset
+    const OffloadRegime band = offload_regime(vram_frac);
+    if (!user_cutoffs) {
+        r.lossless = dsv41_verify_width::parse_confidence_cutoff(
+            set(lossless_env), band.lossless, "DeepSeek41: B70_DSV41_OFFLOAD_LOSSLESS_PMIN must be in [0, 1]");
+        r.balanced = dsv41_verify_width::parse_confidence_cutoff(
+            set(balanced_env), band.balanced, "DeepSeek41: B70_DSV41_OFFLOAD_BALANCED_PMIN must be in [0, 1]");
+        r.set_cutoffs = true;
+    }
+    if (!user_cum_p_min) {
+        r.cum_p_min = dsv41_verify_width::parse_cum_p_min(
+            set(cum_env), band.cum_p_min, "DeepSeek41: B70_DSV41_OFFLOAD_CUM_PMIN must be in [0, 1]");
+        r.set_cum_p_min = true;
+    }
+    if (!user_min_nd) {
+        r.min_nd = dsv41_verify_width::parse_min_nd(
+            set(min_nd_env), band.min_nd, kOffloadMaxMinNd,
+            "DeepSeek41: B70_DSV41_OFFLOAD_MIN_ND must be an integer in [0, 5]");
+        r.set_min_nd = true;
+    }
+    r.active = r.set_cutoffs || r.set_cum_p_min || r.set_min_nd;
     return r;
 }
 
@@ -256,6 +299,7 @@ public:
     static_assert(dsv41_ep::block_owner(37) == kOwner && dsv41_ep::block_owner(39) == kOwner,
                   "the target taps must be produced on the drafter's card");
     static_assert(kMaxRanks >= kRanks && dsv41_dspark::kMaxRanks == kMaxRanks);
+    static_assert(dsv41_dspark::kOffloadMaxMinNd == kBlockMax, "B70_DSV41_OFFLOAD_MIN_ND range is the block size");
     static_assert(GGML_F32 == dsv41_dspark::kGgmlF32 && GGML_Q8_0 == dsv41_dspark::kGgmlQ8_0 &&
                   GGML_Q6_K == dsv41_dspark::kGgmlQ6_K && GGML_IQ2_XXS == dsv41_dspark::kGgmlIQ2_XXS &&
                   GGML_BF16 == dsv41_dspark::kGgmlBF16);
@@ -362,9 +406,13 @@ public:
         if (!(rms_eps_ > 0.0f) || !(hc_eps_ > 0.0f) || hc_iters_ < 1 || !(w_scale_ > 0.0f))
             throw std::invalid_argument("DSpark: invalid RMS / HC epsilon, Sinkhorn iterations or weight scale");
         min_nd_ = read_min_nd();
+        user_min_nd_ = dsv41_verify_width::min_nd_user_set(std::getenv("B70_DSV41_DSPARK_MIN_ND"),
+                                                           std::getenv("B70_MTP_MIN_ND"));
         tail_from_ = dsv41_verify_width::parse_tail_from(std::getenv("B70_DSV41_DSPARK_TAIL_FROM"), B_);
         tail_p_min_ = dsv41_verify_width::parse_tail_p_min(std::getenv("B70_DSV41_DSPARK_TAIL_PMIN"));
-        cum_p_min_ = dsv41_verify_width::parse_cum_p_min(std::getenv("B70_DSV41_DSPARK_CUM_PMIN"));
+        const char* cum_env = std::getenv("B70_DSV41_DSPARK_CUM_PMIN");
+        cum_p_min_ = dsv41_verify_width::parse_cum_p_min(cum_env);
+        user_cum_p_min_ = cum_env != nullptr;   // an empty value was rejected just above
         test_reject_every_ = read_test_reject_every();
         const double t0 = now_s();
         try {
@@ -447,17 +495,23 @@ public:
     int block_rows() const noexcept { return B_; }
     void set_quality_mode(int mode) noexcept { confidence_.set_quality_mode(mode); }
     // Wave-22V: vram_frac is the share of the target's routed-expert bytes kept in VRAM (Tier 0; 1 = no offload).
-    // See dsv41_dspark::resolve_offload_pmin. Call at attach, before the first draft. Returns whether it applied.
+    // Wave-23I: also sets cum_p_min and min_nd per offload band. See dsv41_dspark::resolve_offload_pmin. Call at
+    // attach, before the first draft. Returns whether any knob changed hands to the offload policy.
     bool set_offload_vram_fraction(float vram_frac) {
         const auto r = dsv41_dspark::resolve_offload_pmin(
             vram_frac, b70::env_flag("B70_DSV41_OFFLOAD_AUTO_PMIN", true), confidence_.user_cutoffs(),
-            std::getenv("B70_DSV41_OFFLOAD_LOSSLESS_PMIN"), std::getenv("B70_DSV41_OFFLOAD_BALANCED_PMIN"));
+            std::getenv("B70_DSV41_OFFLOAD_LOSSLESS_PMIN"), std::getenv("B70_DSV41_OFFLOAD_BALANCED_PMIN"),
+            std::getenv("B70_DSV41_OFFLOAD_CUM_PMIN"), std::getenv("B70_DSV41_OFFLOAD_MIN_ND"), user_cum_p_min_,
+            user_min_nd_);
         if (!r.active) return false;
-        confidence_.set_base_cutoffs(r.lossless, r.balanced);
-        std::fprintf(stderr, "[DeepSeek41] DSpark offload-aware p_min: Tier-0 share %.3f -> lossless %.2f balanced %.2f "
-                     "(B70_DSV41_OFFLOAD_AUTO_PMIN=0 keeps %.2f / %.2f)\n", double(vram_frac), double(r.lossless),
-                     double(r.balanced), double(dsv41_verify_width::kDefaultLosslessPMin),
-                     double(dsv41_verify_width::kDefaultBalancedPMin));
+        if (r.set_cutoffs) confidence_.set_base_cutoffs(r.lossless, r.balanced);
+        if (r.set_cum_p_min) cum_p_min_ = r.cum_p_min;
+        if (r.set_min_nd) min_nd_ = r.min_nd;
+        std::fprintf(stderr, "[DeepSeek41] DSpark offload-aware p_min: Tier-0 share %.3f -> lossless %.9g balanced %.9g "
+                     "cum_p_min %.9g min_nd %d%s%s%s (B70_DSV41_OFFLOAD_AUTO_PMIN=0 disables)\n", double(vram_frac),
+                     double(confidence_.cutoff(false)), double(confidence_.cutoff(true)), double(cum_p_min_), min_nd_,
+                     r.set_cutoffs ? "" : " [user p_min]", r.set_cum_p_min ? "" : " [user cum_p_min]",
+                     r.set_min_nd ? "" : " [user min_nd]");
         return true;
     }
     void set_balanced_mode(bool balanced) noexcept { confidence_.set_balanced_mode(balanced); }
@@ -561,7 +615,8 @@ public:
 
     // Up to nd (1..k) proposals for the tokens after `anchor`, the target's next input at position pos0. Waits for
     // its readback; never writes a ring. After min_nd_ proposals, stop at the first row that fails
-    // the base, tail or cumulative confidence cutoff.
+    // the base, tail or cumulative confidence cutoff. Returns 0..nd: with min_nd_ 0 (Wave-23I offload bands) a weak
+    // row 0 gives an empty draft and the graph verifies the anchor alone (spec_empty), as for a rejected block.
     // want_alt (Wave-22D DDTree): also reduce the second-best token of Markov rows 0..1 on the card
     // (ArgmaxExcluding*) into host_tc_.alt, optionally with its full-row softmax probability.
     int draft_block(int32_t anchor, int nd, int pos0, int32_t* out, bool want_alt = false,
@@ -1494,6 +1549,7 @@ private:
     int tail_from_ = 3;
     float tail_p_min_ = 0.0f;
     float cum_p_min_ = 0.0f;
+    bool user_min_nd_ = false, user_cum_p_min_ = false;   // Wave-23I: the offload policy leaves these alone
     uint64_t test_reject_every_ = 0;
     bool live_ = false;
     Layout L_{};

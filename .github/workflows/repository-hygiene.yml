@@ -648,6 +648,9 @@ jobs:
       - name: Test Wave-23H Track B DSV41 post-probation Tier-1 planner and slice-parallel O_DIRECT on CPU
         timeout-minutes: 10
         run: python3 -B arcane/tests/test_dsv41_w23h_tier_planner_slice_par_cpu.py
+      - name: Test Wave-23I Track A DSV41 offload-aware DSpark p_min / cum_p_min / min_nd bands on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_w23i_offload_pmin_cpu.py
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py

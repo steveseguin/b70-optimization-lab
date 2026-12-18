@@ -1,10 +1,10 @@
 {
-  "version": "v2.3h",
-  "wave": "Wave-23H",
-  "timestamp_utc": "2026-12-18T20:12:00+00:00",
+  "version": "v2.3i",
+  "wave": "Wave-23I",
+  "timestamp_utc": "2026-12-18T21:42:00+00:00",
   "commit": null,
   "date": "2026-12-18",
-  "latest_receipt": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -1152,6 +1152,14 @@
       "version": "v2.3h",
       "wave": "Wave-23H",
       "timestamp_utc": "2026-12-18T20:12:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json",
+      "sha256": "57ec20d551358b220abfec950c28a5b635b8352436454fdd442b0fe3ec245b10",
+      "version": "v2.3i",
+      "wave": "Wave-23I",
+      "timestamp_utc": "2026-12-18T21:42:00+00:00",
       "commit": null
     }
   ],
@@ -11408,6 +11416,168 @@
         "offload_active": false,
         "exact_parity_vs_4x_lossless": true
       }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_6x_ud_q3_k_xl_ro_xeh_abba/w23h_baseline",
+      "model": null,
+      "cards": "6x",
+      "mode": null,
+      "metrics": {
+        "lossless_a1_tok_s": 23.96,
+        "lossless_a2_tok_s": 24.09,
+        "lossless_mean_tok_s": 24.03,
+        "lossless_p512_a1_tok_s": 114.27,
+        "lossless_p512_a2_tok_s": 113.65,
+        "balanced_a1_tok_s": 23.7,
+        "balanced_a2_tok_s": 24.14,
+        "balanced_mean_tok_s": 23.92,
+        "balanced_p512_a1_tok_s": 344.7,
+        "balanced_p512_a2_tok_s": 358.3
+      },
+      "checks": {
+        "offload_active": true,
+        "xeh_immutable_verified": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_6x_ud_q3_k_xl_ro_xeh_abba/w23i_default",
+      "model": null,
+      "cards": "6x",
+      "mode": null,
+      "metrics": {
+        "lossless_b1_tok_s": 25.59,
+        "lossless_b2_tok_s": 25.56,
+        "lossless_mean_tok_s": 25.58,
+        "lossless_code_tok_s": 27.21,
+        "lossless_math_tok_s": 28.6,
+        "lossless_prose_tok_s": 20.93,
+        "lossless_p512_b1_tok_s": 114.43,
+        "lossless_p512_b2_tok_s": 114.98,
+        "balanced_b1_tok_s": 25.59,
+        "balanced_b2_tok_s": 26.01,
+        "balanced_mean_tok_s": 25.8,
+        "balanced_code_tok_s": 27.55,
+        "balanced_math_tok_s": 28.9,
+        "balanced_prose_tok_s": 20.95,
+        "balanced_p512_b1_tok_s": 349.41,
+        "balanced_p512_b2_tok_s": 354.77
+      },
+      "checks": {
+        "offload_active": true,
+        "xeh_immutable_verified": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_4x_ud_iq2_xxs/w23h_baseline",
+      "model": null,
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 21.86,
+        "lossless_p512_tok_s": 202.57,
+        "balanced_mean_tok_s": 22.16,
+        "balanced_p512_tok_s": 285.31
+      },
+      "checks": {
+        "offload_active": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_4x_ud_iq2_xxs/w23i_default",
+      "model": null,
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 21.91,
+        "lossless_p512_tok_s": 200.03,
+        "balanced_mean_tok_s": 22.75,
+        "balanced_p512_tok_s": 275.68
+      },
+      "checks": {
+        "offload_active": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_4x_ud_q3_k_xl/w23h_baseline",
+      "model": null,
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 6.33,
+        "balanced_mean_tok_s": 6.61
+      },
+      "checks": {
+        "offload_active": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_4x_ud_q3_k_xl/w23i_default",
+      "model": null,
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 7.16,
+        "balanced_mean_tok_s": 7.07
+      },
+      "checks": {
+        "offload_active": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_2x_ud_iq2_xxs/w23h_baseline",
+      "model": null,
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 8.32,
+        "balanced_mean_tok_s": 7.93
+      },
+      "checks": {
+        "offload_active": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_2x_ud_iq2_xxs/w23i_default",
+      "model": null,
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 8.9,
+        "balanced_mean_tok_s": 8.33
+      },
+      "checks": {
+        "offload_active": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_6x_ud_iq2_xxs_default_sanity",
+      "model": null,
+      "cards": "6x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 56.17,
+        "lossless_code_tok_s": 49.42,
+        "lossless_math_tok_s": 83.06,
+        "lossless_prose_tok_s": 36.03,
+        "lossless_p512_tok_s": 335.1,
+        "balanced_mean_tok_s": 89.98,
+        "balanced_code_tok_s": 99.62,
+        "balanced_math_tok_s": 117.97,
+        "balanced_prose_tok_s": 52.34,
+        "balanced_p512_tok_s": 1179.1
+      },
+      "checks": {
+        "offload_active": false,
+        "exact_parity_vs_4x_lossless": true
+      }
     }
   ],
   "multimodal": {
@@ -11973,7 +12143,10 @@
         "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_a_joyai_tokenizer_and_ci_527/live_6x_ud_iq2_xxs_10k_order_log",
         "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_6x_ud_q3_k_xl_ro_xeh_abba/sp0_baseline",
         "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_6x_ud_q3_k_xl_ro_xeh_abba/default_sp1",
-        "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_6x_ud_iq2_xxs_default_sanity"
+        "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_6x_ud_iq2_xxs_default_sanity",
+        "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_6x_ud_q3_k_xl_ro_xeh_abba/w23h_baseline",
+        "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_6x_ud_q3_k_xl_ro_xeh_abba/w23i_default",
+        "docs/release-notes/arcane-v2.3i-deepseek41-1214-offload-pmin-bands-receipts.json#/track_a_offload_pmin_bands/live_6x_ud_iq2_xxs_default_sanity"
       ]
     },
     "128k": {

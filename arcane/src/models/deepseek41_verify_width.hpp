@@ -68,8 +68,31 @@ inline float parse_tail_p_min(const char* value) {
     return parse_confidence_cutoff(value, 0.0f, "DeepSeek41: B70_DSV41_DSPARK_TAIL_PMIN must be in [0, 1]");
 }
 
-inline float parse_cum_p_min(const char* value) {
-    return parse_confidence_cutoff(value, 0.0f, "DeepSeek41: B70_DSV41_DSPARK_CUM_PMIN must be in [0, 1]");
+// Wave-23I: the offload regime reuses this parser with its own default and variable name in the error.
+inline float parse_cum_p_min(const char* value, float fallback = 0.0f,
+                             const char* error = "DeepSeek41: B70_DSV41_DSPARK_CUM_PMIN must be in [0, 1]") {
+    return parse_confidence_cutoff(value, fallback, error);
+}
+
+// Wave-23I: a guaranteed-proposal count in [0, max_nd]. Only plain decimal digits (no sign, whitespace, exponent or
+// trailing text); nullptr keeps fallback. Unlike B70_DSV41_DSPARK_MIN_ND (clamped to the block), out of range throws.
+inline int parse_min_nd(const char* value, int fallback, int max_nd, const char* error) {
+    if (!value) return fallback;
+    if (max_nd < 0 || *value < '0' || *value > '9') throw std::invalid_argument(error);
+    int n = 0;
+    for (const char* p = value; *p; ++p) {
+        if (*p < '0' || *p > '9') throw std::invalid_argument(error);
+        const int digit = *p - '0';
+        if (n > max_nd / 10 || digit > max_nd - n * 10) throw std::invalid_argument(error);
+        n = n * 10 + digit;
+    }
+    return n;
+}
+
+// Wave-23I: the drafter's min_nd was set by the user (read_min_nd: B70_DSV41_DSPARK_MIN_ND, else B70_MTP_MIN_ND;
+// an empty value counts as unset there too).
+inline bool min_nd_user_set(const char* dspark_min_nd, const char* mtp_min_nd) noexcept {
+    return (dspark_min_nd && *dspark_min_nd) || (mtp_min_nd && *mtp_min_nd);
 }
 
 inline float parse_lossless_p_min(const char* value, float fallback = kDefaultLosslessPMin) {

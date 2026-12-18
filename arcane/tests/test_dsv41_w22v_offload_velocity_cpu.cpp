@@ -679,17 +679,20 @@ int test_pmin() {
     ++cases;
     CHECK(!resolve_offload_pmin(1.0f, true, false).active && !resolve_offload_pmin(0.99f, true, false).active);
     CHECK(!resolve_offload_pmin(std::nanf(""), true, false).active);
+    // Wave-23I bands (the full table and override matrix: test_dsv41_w23i_offload_pmin_cpu.cpp).
     auto r = resolve_offload_pmin(0.989f, true, false);
-    CHECK(r.active && r.lossless == 0.55f && r.balanced == 0.40f);
+    CHECK(r.active && r.lossless == 0.55f && r.balanced == 0.55f);
     r = resolve_offload_pmin(0.55f, true, false);
-    CHECK(r.active && r.lossless == 0.55f && r.balanced == 0.40f);
+    CHECK(r.active && r.lossless == 0.55f && r.balanced == 0.55f);
     r = resolve_offload_pmin(0.549f, true, false);
-    CHECK(r.active && r.lossless == 0.62f && r.balanced == 0.50f);
+    CHECK(r.active && r.lossless == 0.55f && r.balanced == 0.55f);
     r = resolve_offload_pmin(0.0f, true, false);
-    CHECK(r.active && r.lossless == 0.62f && r.balanced == 0.50f);
-    CHECK(!resolve_offload_pmin(0.3f, false, false).active && !resolve_offload_pmin(0.3f, true, true).active);
+    CHECK(r.active && r.lossless == 0.75f && r.balanced == 0.75f);
+    CHECK(!resolve_offload_pmin(0.3f, false, false).active);
+    r = resolve_offload_pmin(0.3f, true, true);   // user cutoffs keep lossless / balanced; cum_p_min / min_nd apply
+    CHECK(r.active && !r.set_cutoffs && r.set_cum_p_min && r.set_min_nd);
     r = resolve_offload_pmin(0.3f, true, false, "0.7", "");
-    CHECK(r.active && r.lossless == 0.7f && r.balanced == 0.50f);
+    CHECK(r.active && r.lossless == 0.7f && r.balanced == 0.75f);
     r = resolve_offload_pmin(0.7f, true, false, nullptr, "0.25");
     CHECK(r.active && r.lossless == 0.55f && r.balanced == 0.25f);
     CHECK(throws([] { (void)resolve_offload_pmin(0.3f, true, false, "1.5", nullptr); }));
