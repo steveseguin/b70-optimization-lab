@@ -122,6 +122,8 @@ def stream_events(response):
             continue
         data = line[5:].strip()
         if data == b"[DONE]":
+            if not line.endswith(b"\n"):
+                raise ValueError("incomplete SSE response (unterminated [DONE])")
             return
         yield json.loads(data)
     raise ValueError("incomplete SSE response (missing [DONE])")
@@ -148,6 +150,7 @@ def complete(args: argparse.Namespace, item: dict[str, Any], cap: int, seed: int
     )
     usage = {}
     parts = []
+    finish_reasons = []
     first = None
     start = time.perf_counter()
     with urllib.request.urlopen(request, timeout=args.timeout) as response:
@@ -158,6 +161,9 @@ def complete(args: argparse.Namespace, item: dict[str, Any], cap: int, seed: int
             if isinstance(event.get("usage"), dict):
                 usage = event["usage"]
             for choice in event.get("choices") or []:
+                reason = choice.get("finish_reason")
+                if reason is not None:
+                    finish_reasons.append(reason)
                 if args.api_mode == "chat":
                     message = choice.get("delta" if args.stream else "message") or {}
                     text = message.get("content")
@@ -180,6 +186,10 @@ def complete(args: argparse.Namespace, item: dict[str, Any], cap: int, seed: int
         or total != prompt + completion
     ):
         raise ValueError(f"{item['prompt_id']} returned missing or inconsistent token usage")
+    # The request asks for one plain-text choice. A usage report or transport
+    # sentinel alone does not prove it completed successfully.
+    if finish_reasons not in (["length"], ["stop"]):
+        raise ValueError(f"{item['prompt_id']} returned missing or unexpected finish reason")
     if not parts:
         raise ValueError(f"{item['prompt_id']} returned no generated text")
     text = "".join(parts)
