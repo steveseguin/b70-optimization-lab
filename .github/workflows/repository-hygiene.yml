@@ -615,6 +615,12 @@ jobs:
       - name: Test Wave-22U DSV41 EP 1..8 CLI, server, and planner on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dsv41_w22u_cli_server.py
+      - name: Test Wave-22V DSV41 offload velocity, xeh, probation, bcs_q, and prefill-borrow on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_w22v_offload_velocity_cpu.py
+      - name: Test Wave-22V DSV41 xeh and prefill-borrow CLI, server, and planner on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_dsv41_w22v_cli_server.py
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py

@@ -3168,6 +3168,8 @@ _DSV41_LEGACY_STUB_SERVER = (
 _DSV41_STUB_SERVER = _DSV41_LEGACY_STUB_SERVER + (
     "ap.add_argument('--embed-host')\n"
     "ap.add_argument('--moe-host-gb')\n"
+    "ap.add_argument('--xeh')\n"
+    "ap.add_argument('--prefill-borrow')\n"
     "DEEPSEEK41_LOOKUP_MAX = 5\n"
     "ap.add_argument('--lookup', '--prompt-lookup')\n"
 )
@@ -3509,6 +3511,11 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "deepseek41 only"):
                 self.plan(entry=dataclasses.replace(self.entry, architecture="llama"), **options)
         (self.eng / "bin" / "b70_engine").write_bytes(_DSV41_W22V_ENGINE)
+        (self.eng / "serve" / "universal_server.py").write_text(_DSV41_LEGACY_STUB_SERVER, encoding="utf-8")
+        for options in ({"xeh": "off"}, {"prefill_borrow": False}):
+            with self.subTest(server="legacy", options=options), self.assertRaisesRegex(ValueError, "universal_server.py does not support"):
+                self.plan(**options)
+        (self.eng / "serve" / "universal_server.py").write_text(_DSV41_STUB_SERVER, encoding="utf-8")
         for value in ("auto", "off", "/tmp/heat map.xeh"):
             with self.subTest(xeh=value):
                 cmd = self.plan(xeh=value).command

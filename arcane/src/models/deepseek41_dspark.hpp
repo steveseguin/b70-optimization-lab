@@ -44,6 +44,32 @@
 
 namespace b70::dsv41_dspark {
 
+// Wave-22V offload-aware draft confidence. With routed experts partly outside VRAM every verified draft row costs
+// Tier-1 / Tier-2 expert traffic, so the drafter proposes only surer tokens: below 99% of the routed-expert bytes in
+// Tier 0, the lossless / balanced cutoffs rise to 0.55 / 0.40, and below 55% (two cards or one) to 0.62 / 0.50.
+// B70_DSV41_OFFLOAD_LOSSLESS_PMIN / B70_DSV41_OFFLOAD_BALANCED_PMIN replace those values. Inactive when
+// B70_DSV41_OFFLOAD_AUTO_PMIN=0 or when the user set B70_DSV41_DSPARK_PMIN or B70_DSV41_DSPARK_LOSSLESS_PMIN.
+// The target still verifies every proposed token, so only the speed changes, never the output.
+struct OffloadPMin {
+    bool active = false;
+    float lossless = 0.0f, balanced = 0.0f;
+};
+
+inline OffloadPMin resolve_offload_pmin(float vram_frac, bool auto_on, bool user_cutoffs,
+                                        const char* lossless_env = nullptr, const char* balanced_env = nullptr) {
+    OffloadPMin r;
+    if (!auto_on || user_cutoffs || !(vram_frac < 0.99f)) return r;   // NaN or a full Tier 0: unchanged
+    const bool tight = vram_frac < 0.55f;
+    r.lossless = dsv41_verify_width::parse_confidence_cutoff(
+        (lossless_env && *lossless_env) ? lossless_env : nullptr, tight ? 0.62f : 0.55f,
+        "DeepSeek41: B70_DSV41_OFFLOAD_LOSSLESS_PMIN must be in [0, 1]");
+    r.balanced = dsv41_verify_width::parse_confidence_cutoff(
+        (balanced_env && *balanced_env) ? balanced_env : nullptr, tight ? 0.50f : 0.40f,
+        "DeepSeek41: B70_DSV41_OFFLOAD_BALANCED_PMIN must be in [0, 1]");
+    r.active = true;
+    return r;
+}
+
 // Host-only accounting, shared by the drafter and its standalone CPU tests.
 // Cutoffs are resolved once at attach. Even equal cutoffs have distinct mode buckets.
 template<int MaxDepth>
@@ -62,6 +88,7 @@ public:
                     const char* lossless_p_min = std::getenv("B70_DSV41_DSPARK_LOSSLESS_PMIN"),
                     const char* speed_p_min = std::getenv("B70_DSV41_DSPARK_SPEED_PMIN"))
         : depth_(depth), enabled_(enabled),
+          user_cutoffs_((p_min && *p_min) || lossless_p_min != nullptr),
           balanced_cutoff_(dsv41_verify_width::resolve_p_min_for_mode(true, p_min, lossless_p_min)),
           lossless_cutoff_(dsv41_verify_width::resolve_p_min_for_mode(false, p_min, lossless_p_min)),
           speed_cutoff_(
@@ -76,6 +103,13 @@ public:
 
     // The graph calls this only on attach or after a successful layout transition.
     void set_quality_mode(int mode) noexcept { mode_ = (mode == 2) ? 2 : (mode == 1 ? 1 : 0); }
+    // Wave-22V: B70_DSV41_DSPARK_PMIN or B70_DSV41_DSPARK_LOSSLESS_PMIN was set (offload-aware cutoffs stay off).
+    bool user_cutoffs() const noexcept { return user_cutoffs_; }
+    // Wave-22V: replaces the lossless and balanced cutoffs at attach (offload-aware); the speed cutoff is kept.
+    void set_base_cutoffs(float lossless, float balanced) noexcept {
+        lossless_cutoff_ = lossless;
+        balanced_cutoff_ = balanced;
+    }
     void set_balanced_mode(bool balanced) noexcept { set_quality_mode(balanced ? 1 : 0); }
     bool enabled() const noexcept { return enabled_; }
     float cutoff_for_mode(int mode) const noexcept {
@@ -163,7 +197,9 @@ private:
 
     const int depth_;
     const bool enabled_;
-    const float balanced_cutoff_, lossless_cutoff_, speed_cutoff_;
+    const bool user_cutoffs_;
+    float balanced_cutoff_, lossless_cutoff_;
+    const float speed_cutoff_;
     int mode_ = 0;
     Counts lifetime_{};
     std::array<Counts, 3> modes_{};
@@ -410,6 +446,20 @@ public:
     }
     int block_rows() const noexcept { return B_; }
     void set_quality_mode(int mode) noexcept { confidence_.set_quality_mode(mode); }
+    // Wave-22V: vram_frac is the share of the target's routed-expert bytes kept in VRAM (Tier 0; 1 = no offload).
+    // See dsv41_dspark::resolve_offload_pmin. Call at attach, before the first draft. Returns whether it applied.
+    bool set_offload_vram_fraction(float vram_frac) {
+        const auto r = dsv41_dspark::resolve_offload_pmin(
+            vram_frac, b70::env_flag("B70_DSV41_OFFLOAD_AUTO_PMIN", true), confidence_.user_cutoffs(),
+            std::getenv("B70_DSV41_OFFLOAD_LOSSLESS_PMIN"), std::getenv("B70_DSV41_OFFLOAD_BALANCED_PMIN"));
+        if (!r.active) return false;
+        confidence_.set_base_cutoffs(r.lossless, r.balanced);
+        std::fprintf(stderr, "[DeepSeek41] DSpark offload-aware p_min: Tier-0 share %.3f -> lossless %.2f balanced %.2f "
+                     "(B70_DSV41_OFFLOAD_AUTO_PMIN=0 keeps %.2f / %.2f)\n", double(vram_frac), double(r.lossless),
+                     double(r.balanced), double(dsv41_verify_width::kDefaultLosslessPMin),
+                     double(dsv41_verify_width::kDefaultBalancedPMin));
+        return true;
+    }
     void set_balanced_mode(bool balanced) noexcept { confidence_.set_balanced_mode(balanced); }
     float effective_p_min() const noexcept { return confidence_.effective_p_min(); }
     float p_min() const noexcept { return effective_p_min(); }

@@ -51,11 +51,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <condition_variable>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -74,6 +78,11 @@
   #if __has_include("gguf.hpp") && __has_include("safetensors.hpp")
     #include "device.hpp"
     #define B70_DSV41_EP_HAS_DEVICE_CONTEXT 1
+  #endif
+  // Wave-22V: rank workers mirror the caller's thread-local VerifyScope / DrafterScope (kernel-family selection).
+  #if __has_include("dispatch_m.hpp")
+    #include "dispatch_m.hpp"
+    #define B70_DSV41_EP_HAS_DISPATCH_M 1
   #endif
   #if __has_include(<level_zero/ze_api.h>) && __has_include(<sycl/ext/oneapi/backend/level_zero.hpp>)
     #include <level_zero/ze_api.h>
@@ -1124,6 +1133,128 @@ inline EpNRoutePlan build_epn_route_plan(const Dsv41PlacementPlan& place, const 
     }
     return plan;
 }
+
+// Wave-22V: persistent rank workers for Dsv41EpComm's parallel expert phase (B70_DSV41_EPN_PARALLEL_RANKS,
+// default 1). run() hands rank ranks[i] to worker i, runs `caller` on the calling thread meanwhile, waits for every
+// dispatched worker and then rethrows the caller's exception, else the lowest dispatch index's. Each rank's work
+// touches only its own queue, so a rank queue is used by exactly one thread during the phase. Host only: no SYCL.
+class EpRankWorkerPool {
+public:
+    EpRankWorkerPool() = default;
+    EpRankWorkerPool(const EpRankWorkerPool&) = delete;
+    EpRankWorkerPool& operator=(const EpRankWorkerPool&) = delete;
+    ~EpRankWorkerPool() { stop(); }
+
+    // Spawns n workers (0 <= n < kMaxEpRanks). On a thread-creation failure the started workers are joined
+    // and the exception propagates, leaving an empty pool.
+    void start(int n) {
+        if (n < 0 || n >= kMaxEpRanks) throw std::invalid_argument("EpRankWorkerPool: worker count outside [0, 7]");
+        stop();
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = false;
+        }
+        try {
+            for (int i = 0; i < n; ++i) workers_.emplace_back([this, i] { worker(i); });
+        } catch (...) {
+            stop();
+            throw;
+        }
+    }
+
+    // Joins every worker. Idempotent; never called while run() is in progress (run() returns only after its
+    // dispatched workers finished).
+    void stop() noexcept {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        start_cv_.notify_all();
+        for (auto& t : workers_)
+            if (t.joinable()) t.join();
+        workers_.clear();
+    }
+
+    int size() const noexcept { return static_cast<int>(workers_.size()); }
+
+    template <class RankFn, class CallerFn>
+    void run(const int* ranks, int count, RankFn& fn, CallerFn&& caller) {
+        if (count < 0 || count > size() || (count && !ranks))
+            throw std::invalid_argument("EpRankWorkerPool: more ranks than workers");
+        if (!count) {
+            caller();
+            return;
+        }
+        {
+            std::lock_guard lock(mutex_);
+            task_ctx_ = static_cast<void*>(&fn);
+            task_fn_ = +[](void* ctx, int rank) { (*static_cast<RankFn*>(ctx))(rank); };
+            task_count_ = count;
+            for (int i = 0; i < count; ++i) {
+                task_rank_[static_cast<size_t>(i)] = ranks[i];
+                errors_[static_cast<size_t>(i)] = nullptr;
+            }
+            pending_ = count;
+            ++generation_;
+        }
+        start_cv_.notify_all();
+        std::exception_ptr caller_error;
+        try {
+            caller();
+        } catch (...) {
+            caller_error = std::current_exception();
+        }
+        std::array<std::exception_ptr, kMaxEpRanks> errors{};
+        {
+            std::unique_lock lock(mutex_);
+            done_cv_.wait(lock, [&] { return pending_ == 0; });
+            task_fn_ = nullptr;
+            task_ctx_ = nullptr;
+            task_count_ = 0;
+            for (int i = 0; i < count; ++i) errors[static_cast<size_t>(i)].swap(errors_[static_cast<size_t>(i)]);
+        }
+        if (caller_error) std::rethrow_exception(caller_error);
+        for (int i = 0; i < count; ++i)
+            if (errors[static_cast<size_t>(i)]) std::rethrow_exception(errors[static_cast<size_t>(i)]);
+    }
+
+private:
+    std::vector<std::thread> workers_;
+    std::mutex mutex_;
+    std::condition_variable start_cv_, done_cv_;
+    uint64_t generation_ = 0;
+    int pending_ = 0;
+    bool stopping_ = false;
+    void* task_ctx_ = nullptr;
+    void (*task_fn_)(void*, int) = nullptr;
+    int task_count_ = 0;
+    std::array<int, kMaxEpRanks> task_rank_{};
+    std::array<std::exception_ptr, kMaxEpRanks> errors_{};
+
+    void worker(int id) {
+        uint64_t seen = 0;
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            start_cv_.wait(lock, [&] { return stopping_ || generation_ != seen; });
+            if (stopping_) return;
+            seen = generation_;
+            if (id >= task_count_) continue;  // not dispatched in this generation
+            const int rank = task_rank_[static_cast<size_t>(id)];
+            void (*fn)(void*, int) = task_fn_;
+            void* ctx = task_ctx_;
+            lock.unlock();
+            std::exception_ptr error;
+            try {
+                fn(ctx, rank);
+            } catch (...) {
+                error = std::current_exception();
+            }
+            lock.lock();
+            errors_[static_cast<size_t>(id)] = std::move(error);
+            if (--pending_ == 0) done_cv_.notify_all();
+        }
+    }
+};
 
 // =====================================================================================================
 // Part B — SYCL + Level Zero transport
@@ -3615,6 +3746,17 @@ public:
             release();
             throw;
         }
+        // Wave-22V: one persistent worker per non-owner rank. Without threads the exchange stays sequential.
+        if (n_ > 1 && parallel_ranks_) {
+            try {
+                rank_pool_.start(n_ - 1);
+            } catch (const std::exception& e) {
+                parallel_ranks_ = false;
+                log(std::string("parallel rank workers unavailable (") + e.what() + "); ranks run sequentially");
+            }
+        }
+        if (n_ > 1) log("parallel_ranks=" + std::to_string(int(parallel_ranks_enabled())) + " workers=" +
+                        std::to_string(rank_pool_.size()) + " (B70_DSV41_EPN_PARALLEL_RANKS)");
     }
 
     Dsv41EpComm(const Dsv41EpComm&) = delete;
@@ -3641,6 +3783,7 @@ public:
     }
     size_t per_rank_bytes() const noexcept { return region_bytes_ + recv_bytes_; }
     const EpPrimitiveStats& stats(int primitive) const { return stats_.at(static_cast<size_t>(primitive)); }
+    bool parallel_ranks_enabled() const noexcept { return parallel_ranks_ && rank_pool_.size() > 0; }
 
     void log_edges(FILE* f = stderr) const {
         std::fprintf(f, "[dsv41_epn] n=%d mode=%s same_device=%d p2p_edges=%d/%d %s\n", n_, ep_p2p_mode_name(mode_),
@@ -3741,16 +3884,33 @@ public:
     EpNRoutePlan exchange_moe(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                               const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
                               float* owner_out_dev) {
+        const auto no_owner_work = [] {};
         return exchange_impl<kTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
-                                    owner_shexp_dev, owner_out_dev);
+                                    owner_shexp_dev, owner_out_dev, no_owner_work, true);
     }
 
+    // Wave-22V: on_owner_after_fanout (e.g. the shared expert writing owner_shexp_dev) runs on the calling thread
+    // after norm_x left the owner and before the owner's own routed experts, so it overlaps the peers' experts.
+    // With allow_parallel (and B70_DSV41_EPN_PARALLEL_RANKS=1) every active peer rank's callback runs on a persistent
+    // worker thread while the caller runs the owner's work; queue(owner) is touched only by the calling thread and
+    // queue(r) only by rank r's worker. The callback must then be safe to run for different ranks concurrently;
+    // the caller's VerifyScope / DrafterScope is mirrored onto the worker. Results are the same bits either way.
+    template <class Fn, class SharedFn>
+    EpNRoutePlan exchange_moe(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
+                              const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
+                              float* owner_out_dev, SharedFn&& on_owner_after_fanout, bool allow_parallel = true) {
+        return exchange_impl<kTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
+                                    owner_shexp_dev, owner_out_dev, on_owner_after_fanout, allow_parallel);
+    }
+
+    // The DSpark exchange keeps the sequential rank loop (its shared expert runs before the call).
     template <class Fn>
     EpNRoutePlan exchange_dspark(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                  const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
                                  float* owner_out_dev) {
+        const auto no_owner_work = [] {};
         return exchange_impl<kDsparkTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
-                                          owner_shexp_dev, owner_out_dev);
+                                          owner_shexp_dev, owner_out_dev, no_owner_work, false);
     }
 
 private:
@@ -3770,6 +3930,8 @@ private:
     int max_M_, max_cand_, mirror_rows_;
     bool verbose_;
     bool same_device_ = false;
+    bool parallel_ranks_ = env_flag_on_default_true("B70_DSV41_EPN_PARALLEL_RANKS");
+    EpRankWorkerPool rank_pool_;   // n_ - 1 workers when parallel_ranks_; joined first in release()
     std::array<sycl::queue*, kMaxEpRanks> q_{};
 #if defined(B70_DSV41_EP_HAS_L0)
     // Declared before the import tables: the loader must outlive every zeMemCloseIpcHandle / zeMemFree call.
@@ -4017,6 +4179,7 @@ private:
 #endif
 
     void release() noexcept {
+        rank_pool_.stop();   // Wave-22V: no worker may hold a queue while queues and IPC handles are released
         for (int r = 0; r < n_ && r < kMaxEpRanks; ++r) {
             if (q_[static_cast<size_t>(r)]) {
                 try { q(r).wait_and_throw(); } catch (...) {}
@@ -4103,16 +4266,18 @@ private:
             }
         }
         if (local) q(src).wait_and_throw();
+        // Wave-22V: every reader's pull (or H2D) of a chunk is enqueued first and all of them are waited after,
+        // so the readers' copies run concurrently. The export region / host stage is reused only after all waits.
         if (p2p) {
             for (size_t off = 0; off < bytes; off += region_cap) {
                 const size_t n = std::min(region_cap, bytes - off);
                 q(src).memcpy(own(src) + region_off, sp + off, n);
                 q(src).wait_and_throw();
-                for (const auto& d : dsts) {
-                    if (d.rank == src || !peer_ok_[d.rank][src]) continue;
-                    q(d.rank).memcpy(d.ptr + off, peer(d.rank, src) + region_off, n);
-                    q(d.rank).wait_and_throw();
-                }
+                for (const auto& d : dsts)
+                    if (d.rank != src && peer_ok_[d.rank][src])
+                        q(d.rank).memcpy(d.ptr + off, peer(d.rank, src) + region_off, n);
+                for (const auto& d : dsts)
+                    if (d.rank != src && peer_ok_[d.rank][src]) q(d.rank).wait_and_throw();
             }
         }
         if (staged) {
@@ -4121,11 +4286,10 @@ private:
                 const size_t n = std::min(stage_bytes_, bytes - off);
                 q(src).memcpy(h, sp + off, n);
                 q(src).wait_and_throw();
-                for (const auto& d : dsts) {
-                    if (d.rank == src || peer_ok_[d.rank][src]) continue;
-                    q(d.rank).memcpy(d.ptr + off, h, n);
-                    q(d.rank).wait_and_throw();
-                }
+                for (const auto& d : dsts)
+                    if (d.rank != src && !peer_ok_[d.rank][src]) q(d.rank).memcpy(d.ptr + off, h, n);
+                for (const auto& d : dsts)
+                    if (d.rank != src && !peer_ok_[d.rank][src]) q(d.rank).wait_and_throw();
             }
         }
     }
@@ -4135,9 +4299,35 @@ private:
                region_cap);
     }
 
-    template <int TopK, class Fn>
+    // Worker threads start with default thread-local dispatch state: mirror the caller's.
+    struct ThreadModes {
+#if defined(B70_DSV41_EP_HAS_DISPATCH_M)
+        bool verify = ::b70::detail::verify_mode_flag();
+        bool drafter = ::b70::detail::drafter_mode_flag();
+#endif
+    };
+    struct ThreadModeScope {
+#if defined(B70_DSV41_EP_HAS_DISPATCH_M)
+        bool verify, drafter;
+        explicit ThreadModeScope(const ThreadModes& m) noexcept
+            : verify(::b70::detail::verify_mode_flag()), drafter(::b70::detail::drafter_mode_flag()) {
+            ::b70::detail::verify_mode_flag() = m.verify;
+            ::b70::detail::drafter_mode_flag() = m.drafter;
+        }
+        ~ThreadModeScope() {
+            ::b70::detail::verify_mode_flag() = verify;
+            ::b70::detail::drafter_mode_flag() = drafter;
+        }
+#else
+        explicit ThreadModeScope(const ThreadModes&) noexcept {}
+#endif
+        ThreadModeScope(const ThreadModeScope&) = delete;
+        ThreadModeScope& operator=(const ThreadModeScope&) = delete;
+    };
+
+    template <int TopK, class Fn, class OwnerFn>
     EpNRoutePlan exchange_impl(int owner, int M, const float* x, const int32_t* ids, const float* w, Fn& run_local,
-                               const float* shexp, float* out) {
+                               const float* shexp, float* out, OwnerFn& on_owner_after_fanout, bool allow_parallel) {
         static_assert(TopK == kTopK || TopK == kDsparkTopK);
         const char* name = TopK == kTopK ? "exchange_moe" : "exchange_dspark";
         check_rank(owner, name);
@@ -4158,29 +4348,53 @@ private:
                 // A single rank's hits are every slot in (token, slot) order: hit j IS slot j.
                 const auto& hits = plan.rank_hits[0];
                 detail::require(hits.size() == slots, "Dsv41EpComm exchange: single-rank plan lost a slot");
+                on_owner_after_fanout();
                 run_local(0, hits.data(), static_cast<int>(hits.size()), x, reinterpret_cast<float*>(gather));
             } else {
                 std::vector<FanDst> xd;
                 for (int r = 0; r < n_; ++r)
                     if (r != owner && active(r)) xd.push_back({r, own(r) + off_x_});
                 fanout(owner, reinterpret_cast<const uint8_t*>(x), xd, nb, off_x_, cap_embd_);
-                for (int r = 0; r < n_; ++r) {
-                    if (!active(r)) continue;
+                const auto run_rank = [&](int r) {
                     const auto& hits = plan.rank_hits[size_t(r)];
                     const float* xr = r == owner ? x : reinterpret_cast<const float*>(own(r) + off_x_);
                     run_local(r, hits.data(), static_cast<int>(hits.size()), xr,
                               reinterpret_cast<float*>(own(r) + off_hit_));
+                };
+                std::array<int, kMaxEpRanks> peers{};
+                int n_peers = 0;
+                for (int r = 0; r < n_; ++r)
+                    if (r != owner && active(r)) peers[size_t(n_peers++)] = r;
+                const auto owner_work = [&] {
+                    on_owner_after_fanout();
+                    if (active(owner)) run_rank(owner);
+                };
+                if (allow_parallel && n_peers > 0 && parallel_ranks_enabled() && n_peers <= rank_pool_.size()) {
+                    // Peers on the persistent workers, the owner's shared + routed work here: q(owner) stays on
+                    // this thread, q(r) on rank r's worker. The pool rethrows after every rank returned.
+                    const ThreadModes modes{};
+                    auto peer_work = [&](int r) {
+                        const ThreadModeScope scope(modes);
+                        run_rank(r);
+                    };
+                    rank_pool_.run(peers.data(), n_peers, peer_work, owner_work);
+                } else {
+                    owner_work();
+                    for (int i = 0; i < n_peers; ++i) run_rank(peers[size_t(i)]);
                 }
                 for (int r = 0; r < n_; ++r)
                     if (active(r)) q(r).wait_and_throw();
                 if (plan.total_hits() < slots) qo.memset(gather, 0, slots * row);
+                // Direct P2P and local sources are enqueued on the in-order owner queue without intermediate
+                // waits; only a staged source drains qo before the next one reuses buf_[owner].recv.
                 for (int r = 0; r < n_; ++r) {
                     if (!active(r)) continue;
                     const auto& hits = plan.rank_hits[size_t(r)];
                     const uint8_t* src = own(owner) + off_hit_;
+                    const bool staged_src = r != owner && !peer_ok_[owner][r];
                     if (r != owner && peer_ok_[owner][r]) {
                         src = peer(owner, r) + off_hit_;
-                    } else if (r != owner) {
+                    } else if (staged_src) {
                         uint8_t* recv = buf_[size_t(owner)].recv;
                         copy_staged(r, owner, own(r) + off_hit_, recv, hits.size() * row);
                         src = recv;
@@ -4188,7 +4402,7 @@ private:
                     visit_ep6_gather_copies(hits, true, [&](size_t j, size_t slot, size_t count) {
                         qo.memcpy(gather + slot * row, src + j * row, count * row);
                     }, TopK);
-                    qo.wait_and_throw();
+                    if (staged_src) qo.wait_and_throw();
                 }
             }
             const auto* slot_rows = reinterpret_cast<const float*>(gather);

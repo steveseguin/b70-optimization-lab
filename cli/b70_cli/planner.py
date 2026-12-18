@@ -1899,10 +1899,13 @@ class B70UniversalAdapter:
                     raise ValueError(f"The installed universal_server.py does not support {flag}. "
                                      "Update to a Wave-22U+ bundle.")
         for flag, value in (("--xeh", opts.xeh), ("--prefill-borrow", opts.prefill_borrow)):
-            if value is not None and not _deepseek41_engine_supports(
-                    engine_bin, required=flag.encode(), allow_standin=False):
-                raise ValueError(f"The bundled engine predates deepseek41 {flag} support. "
-                                 "Update to a Wave-22V+ bundle.")
+            if value is not None:
+                if not _deepseek41_engine_supports(engine_bin, required=flag.encode(), allow_standin=False):
+                    raise ValueError(f"The bundled engine predates deepseek41 {flag} support. "
+                                     "Update to a Wave-22V+ bundle.")
+                if not _server_supports_flag(server_py, flag):
+                    raise ValueError(f"The installed universal_server.py does not support {flag}. "
+                                     "Update to a Wave-22V+ bundle.")
 
         if use_lookup and not _server_supports_flag(server_py, "--lookup"):
             raise ValueError("Installed Arcane bundle does not support --lookup; update the B70 runtime release.")

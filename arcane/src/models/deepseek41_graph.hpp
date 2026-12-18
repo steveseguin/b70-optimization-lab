@@ -590,6 +590,287 @@ inline Dsv41OffloadBudget plan_dsv41_offload(int n, const uint64_t* free_vram, c
     return p;
 }
 // W22U-TIER-END
+
+// W22V-OFFLOAD-BEGIN (test_dsv41_w22v_offload_velocity_cpu.py compiles this region verbatim)
+// Wave-22V offload velocity: host policy of the 3-tier routed-expert offload, free of SYCL and graph state.
+
+// .xeh identity: the GGUF file name without its directory, shard suffix (-00001-of-00006) and extension (.gguf_file,
+// .gguf), so every shard of one release maps to the same profile.
+inline std::string dsv41_xeh_canonical_stem(std::string_view path) {
+    const size_t slash = path.find_last_of('/');
+    std::string_view s = slash == std::string_view::npos ? path : path.substr(slash + 1);
+    for (const std::string_view ext : {std::string_view(".gguf_file"), std::string_view(".gguf")})
+        if (s.size() > ext.size() && s.substr(s.size() - ext.size()) == ext) {
+            s.remove_suffix(ext.size());
+            break;
+        }
+    const auto digits = [](std::string_view d) {
+        return !d.empty() && d.find_first_not_of("0123456789") == std::string_view::npos;
+    };
+    const size_t of = s.rfind("-of-");
+    if (of != std::string_view::npos && of > 0 && digits(s.substr(of + 4))) {
+        const size_t dash = s.rfind('-', of - 1);
+        if (dash != std::string_view::npos && dash > 0 && digits(s.substr(dash + 1, of - dash - 1)))
+            s = s.substr(0, dash);
+    }
+    return std::string(s);
+}
+
+struct Dsv41XehTensorSig {
+    uint32_t type = 0;
+    uint64_t nbytes = 0;
+};
+
+// FNV-1a (64-bit) over the architecture, the routed-bank geometry, every block's gate / up / down {type, bytes}
+// and the canonical stem. Little-endian fixed-width fields; strings carry their length.
+inline uint64_t dsv41_xeh_model_hash(std::string_view arch, int layers, int experts, int embd, int ff,
+                                     const std::array<Dsv41XehTensorSig, 3>* routed, size_t n_routed,
+                                     std::string_view stem) {
+    uint64_t h = 14695981039346656037ULL;
+    const auto byte = [&](uint8_t b) { h = (h ^ b) * 1099511628211ULL; };
+    const auto u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) byte(uint8_t(v >> (8 * i)));
+    };
+    const auto str = [&](std::string_view v) {
+        u64(v.size());
+        for (const char c : v) byte(uint8_t(c));
+    };
+    str(arch);
+    for (const int v : {layers, experts, embd, ff}) u64(uint64_t(uint32_t(v)));
+    u64(n_routed);
+    for (size_t i = 0; i < n_routed; ++i)
+        for (const auto& t : routed[i]) {
+            u64(t.type);
+            u64(t.nbytes);
+        }
+    str(stem);
+    return h;
+}
+
+inline std::string dsv41_xeh_hex(uint64_t v) {
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+    return buf;
+}
+
+// Where the .xeh profile is read and written. xeh_path: B70_DSV41_XEH_PATH (b70 --xeh): "off", "auto" or a file;
+// unset means auto. auto_enabled: B70_DSV41_AUTO_XEH (default 1) turns auto off. The legacy B70_DSV41_XEH_LOAD
+// (must exist and load cleanly) and B70_DSV41_XEH_SAVE take precedence over the path they replace, even with "off".
+// Auto lives at $XDG_CACHE_HOME/arcane (absolute) or $HOME/.cache/arcane as dsv41-<model hash>.xeh, and any
+// problem with it only warns. An explicit file is loaded when it exists (a bad or foreign file is an error).
+struct Dsv41XehPlan {
+    std::string load_path, save_path;
+    bool load_required = false;   // a missing file is an error
+    bool load_lenient = false;    // a missing, corrupt or foreign file only warns
+    bool save_lenient = false;    // the auto profile: a failed save is a warning, not an error
+    bool auto_mode = false;
+};
+
+inline Dsv41XehPlan resolve_dsv41_xeh(const char* xeh_path, bool auto_enabled, const char* legacy_load,
+                                      const char* legacy_save, const char* xdg_cache_home, const char* home,
+                                      uint64_t model_hash) {
+    Dsv41XehPlan p;
+    const std::string_view mode = xeh_path ? std::string_view(xeh_path) : std::string_view("auto");
+    std::string path;
+    bool lenient = false;
+    if (mode == "auto" || mode.empty()) {
+        std::string dir;
+        if (xdg_cache_home && xdg_cache_home[0] == '/') dir = xdg_cache_home;
+        else if (home && home[0] == '/') dir = std::string(home) + "/.cache";
+        if (auto_enabled && !dir.empty()) {
+            while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+            path = dir + "/arcane/dsv41-" + dsv41_xeh_hex(model_hash) + ".xeh";
+            lenient = p.auto_mode = true;
+        }
+    } else if (mode != "off") {
+        path = std::string(mode);
+    }
+    if (legacy_load && *legacy_load) {
+        p.load_path = legacy_load;
+        p.load_required = true;
+    } else if (!path.empty()) {
+        p.load_path = path;
+        p.load_lenient = lenient;
+    }
+    if (legacy_save && *legacy_save) {
+        p.save_path = legacy_save;
+    } else {
+        p.save_path = path;
+        p.save_lenient = lenient;
+    }
+    return p;
+}
+
+// The next launch's profile: the previous profile halved plus this run's hits (saturating), so old traffic fades.
+// A loaded profile of other dimensions is ignored.
+inline dsv41_tier::XehProfile dsv41_xeh_blend(const dsv41_tier::XehProfile* loaded,
+                                              const dsv41_tier::XehProfile& observed) {
+    dsv41_tier::XehProfile out(observed.n_layers, observed.n_experts, observed.model_id_hash);
+    const bool same = loaded && loaded->n_layers == observed.n_layers && loaded->n_experts == observed.n_experts &&
+                      loaded->scores.size() == observed.scores.size();
+    for (size_t i = 0; i < out.scores.size(); ++i) {
+        const uint32_t old = same ? loaded->scores[i] / 2 : 0u;
+        const uint32_t now = observed.scores[i];
+        out.scores[i] = now > UINT32_MAX - old ? UINT32_MAX : old + now;
+    }
+    return out;
+}
+
+// Tier-0 order key (plan_tiers keeps the hottest): the .xeh score in the high bits, then n_local - le, so equal
+// scores (every expert of a cold run) give local expert 0 of all 40 blocks, then expert 1 of all blocks, and so on:
+// Tier 0 is striped across every block instead of filling blocks 0, 1, ... and starving the last ones.
+inline uint32_t dsv41_offload_hotness(uint32_t raw_score, int n_local, int le) {
+    const uint32_t tie = uint32_t(std::clamp(n_local - le, 1, 511));
+    return uint32_t((std::min<uint64_t>(raw_score, (uint64_t{UINT32_MAX} >> 9) - 1) << 9) | tie);
+}
+
+inline uint32_t dsv41_xeh_raw_score(const dsv41_tier::XehProfile* xeh, int il, uint32_t ge) {
+    return (xeh && il >= 0 && uint32_t(il) < xeh->n_layers && ge < xeh->n_experts) ? xeh->score(uint32_t(il), ge)
+                                                                                   : 0u;
+}
+
+// Probation slots per block (B70_DSV41_PROBATION_PER_LAYER: -1 auto, else 0..16). Auto: the largest of 4, 3, 2, 1
+// whose slots in every block take at most 1/12 of the rank's Tier-0 budget. An explicit count is lowered until the
+// slots fit the budget at all (plan_tiers rejects more).
+inline int dsv41_probation_per_layer(int requested, int layers, uint64_t max_single, uint64_t vram_budget) {
+    if (layers <= 0 || !max_single) return 0;
+    const auto fits = [&](int n, uint64_t cap) { return uint64_t(layers) * uint64_t(n) * max_single <= cap; };
+    if (requested >= 0) {
+        int n = std::min(requested, 16);
+        while (n > 0 && !fits(n, vram_budget)) --n;
+        return n;
+    }
+    for (const int n : {4, 3, 2, 1})
+        if (fits(n, vram_budget / 12)) return n;
+    return 0;
+}
+
+// Double-buffered staging: two banks when they fit next to the non-expert bytes, the compact-output buffer and one
+// Tier-0 expert; otherwise the single Wave-22U bank. max_banks: B70_DSV41_OFFLOAD_STAGE_BANKS (1 or 2).
+inline int dsv41_offload_stage_banks(uint64_t free_vram, uint64_t non_expert, uint64_t bank_bytes,
+                                     uint64_t sub_out_bytes, uint64_t max_single, int max_banks = 2) {
+    if (max_banks < 2) return 1;
+    const uint64_t need = non_expert + 2 * bank_bytes + sub_out_bytes + max_single;
+    return free_vram >= need ? 2 : 1;
+}
+
+// Prefill borrow bank: gate rows from the start of a free [max_chunk, 32768] FP32 attention buffer (q), up rows from
+// the next 256-byte boundary, down rows in a second one (attn). 0 unless at least 4 experts fit.
+inline int dsv41_borrow_slots(size_t q_bytes, size_t attn_bytes, size_t gb, size_t ub, size_t db, int max_slots) {
+    if (!gb || !ub || !db) return 0;
+    for (int c = max_slots; c >= 4; --c) {
+        const size_t up_off = (size_t(c) * gb + 255u) & ~size_t(255u);
+        if (up_off + size_t(c) * ub <= q_bytes && size_t(c) * db <= attn_bytes) return c;
+    }
+    return 0;
+}
+
+// Decay every 256 calls of a block (per rank), so the probation cache follows the recent traffic.
+inline void step_dsv41_lfu(dsv41_tier::DecayedLfuTracker& lfu, uint32_t& steps) {
+    if (((++steps) & 255u) == 0u) lfu.decay_half();
+}
+
+struct Dsv41OffloadSplit {
+    std::vector<dsv41_ep::EpRankHit> t0;   // resident hits, local_expert = slot in the block's bank
+    std::vector<uint16_t> t0_rows;         // their hit rows
+    std::vector<int> misses;               // hit rows to stage, stable-sorted by rank-local expert
+    uint64_t used_prob_mask = 0;           // probation slots the resident hits read (never evicted this call)
+    int prob_hits = 0;
+};
+
+// tier0_slot: the block's [n_local] map to the compact Tier-0 bank (-1: not resident); probation slot s is bank slot
+// n_tier0 + s. lfu (nullable) observes each distinct expert's hit count once per call.
+inline void split_dsv41_offload_hits(const dsv41_ep::EpRankHit* hits, int n_hits, int n_local,
+                                     const int16_t* tier0_slot, int n_tier0, dsv41_tier::DecayedLfuTracker* lfu,
+                                     Dsv41OffloadSplit& out) {
+    out.t0.clear();
+    out.t0_rows.clear();
+    out.misses.clear();
+    out.used_prob_mask = 0;
+    out.prob_hits = 0;
+    if (n_local < 1 || n_local > 512 || n_hits < 0 || n_hits > 65535)
+        throw std::invalid_argument("DeepSeek41 offload: bad hit split shape");
+    std::array<uint32_t, 512> count{};
+    for (int j = 0; j < n_hits; ++j) {
+        const int le = hits[j].local_expert;
+        if (le < 0 || le >= n_local) throw std::runtime_error("DeepSeek41: invalid routed hit in the offload split");
+        ++count[size_t(le)];
+    }
+    if (lfu)
+        for (int j = 0; j < n_hits; ++j) {
+            uint32_t& c = count[size_t(hits[j].local_expert)];
+            if (!c) continue;
+            lfu->observe_hits(0, uint32_t(hits[j].local_expert), c);
+            c = 0;
+        }
+    out.t0.reserve(size_t(n_hits));
+    out.t0_rows.reserve(size_t(n_hits));
+    for (int j = 0; j < n_hits; ++j) {
+        const int le = hits[j].local_expert;
+        int slot = tier0_slot[le];
+        if (slot < 0 && lfu) {
+            const size_t ps = lfu->slot_for(0, uint32_t(le));
+            if (ps != dsv41_tier::DecayedLfuTracker::no_slot && ps < 64) {
+                slot = n_tier0 + int(ps);
+                out.used_prob_mask |= uint64_t{1} << ps;
+                ++out.prob_hits;
+            }
+        }
+        if (slot < 0) {
+            out.misses.push_back(j);
+            continue;
+        }
+        auto h = hits[j];
+        h.local_expert = slot;
+        out.t0.push_back(h);
+        out.t0_rows.push_back(uint16_t(j));
+    }
+    std::stable_sort(out.misses.begin(), out.misses.end(),
+                     [&](int a, int c) { return hits[a].local_expert < hits[c].local_expert; });
+}
+
+// The next staging batch from misses[i..): up to cap distinct experts. batch: their rank-local ids; bh: the hits
+// re-indexed to batch slots; brows: the hit rows. Returns the next i.
+inline size_t next_dsv41_offload_batch(const dsv41_ep::EpRankHit* hits, const std::vector<int>& misses, size_t i,
+                                       int cap, std::vector<int>& batch, std::vector<dsv41_ep::EpRankHit>& bh,
+                                       std::vector<uint16_t>& brows) {
+    if (cap < 1) throw std::invalid_argument("DeepSeek41 offload: empty staging bank");
+    batch.clear();
+    bh.clear();
+    brows.clear();
+    while (i < misses.size()) {
+        const int le = hits[misses[i]].local_expert;
+        if (batch.empty() || batch.back() != le) {
+            if (int(batch.size()) == cap) break;
+            batch.push_back(le);
+        }
+        auto h = hits[misses[i]];
+        h.local_expert = int(batch.size()) - 1;
+        bh.push_back(h);
+        brows.push_back(uint16_t(misses[i]));
+        ++i;
+    }
+    return i;
+}
+
+// Promote a just-staged expert into the LRU probation slot when its decayed hit count reached the threshold
+// (B70_MOE_DEC_PROMOTE, default 4). A slot in used_mask (read by this call's resident hits, or filled earlier in
+// this call) is never evicted. Returns the assigned slot or no_slot; the caller copies the expert and adds the slot
+// to used_mask (and invalidates it if the copy fails).
+inline size_t pick_dsv41_promotion(dsv41_tier::DecayedLfuTracker& lfu, uint32_t le, dsv41_tier::TierKind tier,
+                                   uint64_t used_mask) {
+    constexpr size_t none = dsv41_tier::DecayedLfuTracker::no_slot;
+    if (!lfu.should_promote(0, le, tier)) return none;
+    const size_t victim = lfu.victim_slot();
+    if (victim == none || victim >= 64 || ((used_mask >> victim) & 1u)) return none;
+    const size_t slot = lfu.assign_slot(0, le);
+    if (slot != victim) {
+        if (slot != none) lfu.invalidate(slot);
+        return none;
+    }
+    return slot;
+}
+// W22V-OFFLOAD-END
 #endif
 
 } // namespace dsv41_graph_detail
@@ -787,7 +1068,8 @@ class DeepSeek41Graph final : public ModelGraph {
     std::vector<std::array<ExpertBank, dsv41_graph_detail::kMaxRanks>> experts;
     std::array<std::optional<dsv41_moe_dpas::Dsv41MoEDpasPreparedPlan>, dsv41_graph_detail::kMaxRanks>
         dpas_prepared_plans_;
-    dsv41_fast::Dsv41GlobalGroupedPlan global_moe_plan_;
+    // Wave-22V: one grouped-plan scratch per rank (rank workers build plans concurrently).
+    std::array<dsv41_fast::Dsv41GlobalGroupedPlan, dsv41_graph_detail::kMaxRanks> global_moe_plans_{};
 
     // ---- Engram (host) --------------------------------------------------------------------------------------------
     std::unique_ptr<dsv41_engram::EngramHistoryState> engram_hist;
@@ -981,14 +1263,38 @@ class DeepSeek41Graph final : public ModelGraph {
 #if defined(B70_DSV41_HAS_EXPERT_TIER)
         std::unique_ptr<dsv41_tier::Dsv41TieredExpertPool> pool;
 #endif
-        uint8_t *stage_gate = nullptr, *stage_up = nullptr, *stage_down = nullptr;   // kStageSlots experts each
+        // stage_banks banks of kOffloadStageSlots experts each; bank k starts at k * kOffloadStageSlots slots.
+        uint8_t *stage_gate = nullptr, *stage_up = nullptr, *stage_down = nullptr;
         size_t gate_slot_bytes = 0, up_slot_bytes = 0, down_slot_bytes = 0;
         float* ex_sub_out = nullptr;               // [max_chunk * 6, 5120] compact hit rows
         uint64_t vram_budget = 0, host_budget = 0;
         std::mutex copy_mutex;                     // pool callbacks run on its worker threads
+        // Wave-22V: double-buffered staging on the hardware copy engine, and a per-block probation cache: up to
+        // prob_per_layer VRAM slots after the block's Tier-0 experts (prob_slots[il] of them in block il), filled
+        // from staged misses by a decayed-LFU tracker (local layer 0 of a 1 x n_local tracker per block).
+        int prob_per_layer = 0, stage_banks = 1;
+        std::array<int, dsv41_graph_detail::kLayers> prob_slots{};
+        std::optional<sycl::queue> bcs_q;
+#if defined(B70_DSV41_HAS_EXPERT_TIER)
+        std::array<std::optional<dsv41_tier::DecayedLfuTracker>, dsv41_graph_detail::kLayers> lfu{};
+#endif
+        std::array<uint32_t, dsv41_graph_detail::kLayers> lfu_steps{};
+        uint64_t t0_hits = 0, prob_hits = 0, miss_hits = 0, staged_experts = 0, promotions = 0, batches = 0,
+                 borrow_batches = 0;
     };
     static constexpr int kOffloadStageSlots = 16;
     std::array<OffloadRank, dsv41_graph_detail::kMaxRanks> offload_{};
+    // Wave-22V: --prefill-borrow (prefill misses may also stage into a free attention buffer, a third bank),
+    // the opt-in raw-GGUF Balanced decode misses (output differs from the repacked path: off by default), and the
+    // .xeh profile (model hash, the profile that ordered Tier 0, this run's routed hits, where to save them).
+    bool prefill_borrow_ = env_flag("B70_DSV41_PREFILL_BORROW", true);
+    bool offload_raw_miss_ = env_flag("B70_DSV41_OFFLOAD_RAW_MISS", false);
+    uint64_t xeh_model_hash_ = 0;
+    std::string xeh_save_path_;
+    bool xeh_save_lenient_ = false;
+#if defined(B70_DSV41_HAS_EXPERT_TIER)
+    std::optional<dsv41_tier::XehProfile> xeh_loaded_, xeh_observed_;
+#endif
 
     std::unique_ptr<dsv41_ep::Dsv41Ep6Comm> ep_comm;
     std::unique_ptr<dsv41_ep::Dsv41EpComm> epn_comm_;
@@ -1279,7 +1585,10 @@ class DeepSeek41Graph final : public ModelGraph {
         }
         // Experts [first, first + count) of the bank, or with globals the listed global experts in local slot order
         // (EP_PLACE remaps, Wave-22U Tier-0 subsets). count == 0 leaves a descriptor without device memory.
-        DevWeight expert_slice(const TensorInfo& t, int first, int count, const uint16_t* globals = nullptr) {
+        // Wave-22V: extra_slots more (uninitialized) expert slots follow the loaded ones: the offload's probation
+        // cache. Nothing is read for them, and count == 0 with extra slots allocates just those.
+        DevWeight expert_slice(const TensorInfo& t, int first, int count, const uint16_t* globals = nullptr,
+                               int extra_slots = 0) {
             using namespace dsv41_graph_detail;
             if (!expert_type_ok(t.type))
                 throw std::invalid_argument("DeepSeek41: unsupported routed-expert type " + shape_str(t) + " for " +
@@ -1289,10 +1598,12 @@ class DeepSeek41Graph final : public ModelGraph {
                 throw std::invalid_argument("DeepSeek41: routed bank size or alignment mismatch for " + t.name);
             if (count < 0 || count > kExperts || (!globals && (first < 0 || first > kExperts - count)))
                 throw std::invalid_argument("DeepSeek41: routed expert range outside the bank for " + t.name);
-            bytes += expert_bytes * size_t(count);
-            ex_bytes += expert_bytes * size_t(count);
+            if (extra_slots < 0 || extra_slots > kExperts - count)
+                throw std::invalid_argument("DeepSeek41: probation slots outside the bank for " + t.name);
+            bytes += expert_bytes * size_t(count + extra_slots);
+            ex_bytes += expert_bytes * size_t(count + extra_slots);
             if (!d) return {};
-            if (!count) return allocate_weight(t, 0);
+            if (!count) return allocate_weight(t, extra_slots);
             bool contiguous = true;
             if (globals)
                 for (int i = 0; i < count; ++i) {
@@ -1300,13 +1611,19 @@ class DeepSeek41Graph final : public ModelGraph {
                         throw std::invalid_argument("DeepSeek41: routed expert id outside the bank for " + t.name);
                     contiguous &= globals[i] == globals[0] + i;
                 }
-            if (contiguous) return upload(t, globals ? globals[0] : first, count);
+            if (contiguous && !extra_slots) return upload(t, globals ? globals[0] : first, count);
+            if (contiguous) {
+                DevWeight w = allocate_weight(t, count + extra_slots);
+                read_upload_bytes(t, size_t(globals ? globals[0] : first) * w.expert_bytes, w.ptr,
+                                  size_t(count) * w.expert_bytes);
+                return w;
+            }
 
             // Pack whole experts into the existing pageable stage in local slot order.
             // A consecutive run needs one file read, even when it crosses a former rank boundary.
             const size_t capacity = stage->size() / expert_bytes;
             if (!capacity) throw std::invalid_argument("DeepSeek41: expert exceeds staging buffer for " + t.name);
-            DevWeight w = allocate_weight(t, count);
+            DevWeight w = allocate_weight(t, count + extra_slots);
             for (size_t base = 0; base < size_t(count); base += capacity) {
                 const size_t end = std::min(base + capacity, size_t(count));
                 for (size_t i = base; i < end;) {
@@ -1480,16 +1797,19 @@ class DeepSeek41Graph final : public ModelGraph {
             // experts of an offloading rank (compact, in local order).
             int first = ep_plan_.target_exp_offset[size_t(r)], count = ep_plan_.target_experts(r);
             const uint16_t* globals = place ? place->global_of[r].data() : nullptr;
+            int extra = 0;   // Wave-22V probation slots after the Tier-0 experts
             if (off.active) {
                 count = int(off.tier0_globals[size_t(il)].size());
                 globals = count ? off.tier0_globals[size_t(il)].data() : nullptr;
                 first = count ? globals[0] : first;
+                extra = off.prob_slots[size_t(il)];
             }
             e.gate = L.expert_slice(tensor(g, p + "ffn_gate_exps.weight", {kEmbd, kFf, kExperts}), first, count,
-                                    globals);
-            e.up = L.expert_slice(tensor(g, p + "ffn_up_exps.weight", {kEmbd, kFf, kExperts}), first, count, globals);
+                                    globals, extra);
+            e.up = L.expert_slice(tensor(g, p + "ffn_up_exps.weight", {kEmbd, kFf, kExperts}), first, count, globals,
+                                  extra);
             e.down = L.expert_slice(tensor(g, p + "ffn_down_exps.weight", {kFf, kEmbd, kExperts}), first, count,
-                                    globals);
+                                    globals, extra);
             if (bl[il].owner == r) load_block(g, bl[il], L);
             if (!L.d) continue;
             if (L.barrier) {
@@ -1621,19 +1941,31 @@ class DeepSeek41Graph final : public ModelGraph {
             }
         const double t0 = now_s();
         convert_xmx_ranks(moe_layout_valid_, [&](int r, DeviceContext& dev) {
-            // Worker r touches only devs[r] and experts[*][r].
+            // Worker r touches only devs[r], experts[*][r] and offload_[r].
             auto& q = dev.q;
+            OffloadRank& off = offload_[size_t(r)];
             for (int il = 0; il < kLayers; ++il) {
                 ExpertBank& e = experts[size_t(il)][size_t(r)];
+                // Wave-22V: an offloading rank converts only its Tier-0 experts [0, n_tier0); its probation slots
+                // (after them, still counted in n_experts) hold the old layout and are dropped first.
+                int n_convert = e.gate.n_experts;
+                if (off.active) {
+                    n_convert = int(off.tier0_globals[size_t(il)].size());
+#if defined(B70_DSV41_HAS_EXPERT_TIER)
+                    if (auto& lfu = off.lfu[size_t(il)])
+                        for (int s = 0; s < off.prob_slots[size_t(il)]; ++s) lfu->invalidate(size_t(s));
+#endif
+                }
                 for (DevWeight* wp : {&e.gate, &e.up, &e.down}) {
                     // Wave-22U: an offloading rank may keep no Tier-0 expert of a block (staged banks are
                     // repacked per batch).
-                    if (!dsv41_moe_dpas::is_dsv41_dpas_type(wp->type) || wp->n_experts == 0) continue;
+                    if (!dsv41_moe_dpas::is_dsv41_dpas_type(wp->type) || wp->n_experts == 0 || n_convert == 0)
+                        continue;
                     const bool ok = want_packed
                         ? dsv41_moe_dpas::repack_dsv41_moe_to_xmx_gpu_inplace(
-                              q, wp->type, wp->ptr, wp->n_experts, wp->N, wp->K)
+                              q, wp->type, wp->ptr, n_convert, wp->N, wp->K)
                         : dsv41_moe_dpas::unrepack_dsv41_moe_from_xmx_gpu_inplace(
-                              q, wp->type, wp->ptr, wp->n_experts, wp->N, wp->K);
+                              q, wp->type, wp->ptr, n_convert, wp->N, wp->K);
                     if (!ok)
                         throw std::runtime_error(std::string("DeepSeek41: XMX routed-expert ") +
                                                  (want_packed ? "repack" : "unpack") + " failed at block " +
@@ -2069,6 +2401,12 @@ class DeepSeek41Graph final : public ModelGraph {
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
         }
+        // Wave-22V: no staging copy may still be writing into a bank, and each copy queue goes before its device.
+        for (auto& off : offload_) {
+            if (!off.bcs_q) continue;
+            try { off.bcs_q->wait(); } catch (...) {}
+            off.bcs_q.reset();
+        }
         if (dspark) dspark->free();   // its exchanges use ep_comm; its buffers live on devs
         dspark.reset();
         ep_comm.reset();
@@ -2172,17 +2510,22 @@ class DeepSeek41Graph final : public ModelGraph {
             max_d = std::max(max_d, ed);
             max_single = std::max(max_single, eg + eu + ed);
         }
-        const size_t stage = size_t(kOffloadStageSlots) * (round_up(max_g, 256) + round_up(max_u, 256) +
-                                                           round_up(max_d, 256)) +
-                             round_up(size_t(max_chunk) * kTopK * kEmbd * sizeof(float), 256);
+        // Wave-22V: each offloading rank stages into two banks (double buffering) when they fit, else one. The
+        // compact-output buffer is shared by the banks.
+        const size_t bank = size_t(kOffloadStageSlots) * (round_up(max_g, 256) + round_up(max_u, 256) +
+                                                          round_up(max_d, 256));
+        const size_t sub_out = round_up(size_t(max_chunk) * kTopK * kEmbd * sizeof(float), 256);
+        const int max_banks = std::clamp(env_int("B70_DSV41_OFFLOAD_STAGE_BANKS", 2), 1, 2);
         std::array<uint64_t, kMaxRanks> fv{}, ne{}, fe{}, st{};
+        std::array<int, kMaxRanks> stage_banks{};
         for (int r = 0; r < n_ranks_; ++r) {
             const size_t i = size_t(r);
             fv[i] = free[i];
             ne[i] = (weights[i] - expert_w[i]) + runtime[i] + std::max(reserve_bytes(devs[i]), size_t{512} << 20) +
                     transient[i];
             fe[i] = expert_w[i];
-            st[i] = stage;
+            stage_banks[i] = dsv41_offload_stage_banks(fv[i], ne[i], bank, sub_out, max_single, max_banks);
+            st[i] = uint64_t(stage_banks[i]) * bank + sub_out;
         }
         // One process-wide host budget (never per rank); auto mode keeps the pools' bounce buffers out of it.
         const auto budget = plan_dsv41_offload(n_ranks_, fv.data(), ne.data(), fe.data(), st.data(), max_single,
@@ -2190,8 +2533,48 @@ class DeepSeek41Graph final : public ModelGraph {
                                                std::getenv("B70_DSV41_MOE_HOST_GB"));
         if (!budget.active) return;
         offload_active_ = true;
-        std::optional<dsv41_tier::XehProfile> xeh;
-        if (const char* path = std::getenv("B70_DSV41_XEH_LOAD"); path && *path) xeh = dsv41_tier::XehProfile::load(path);
+        // Wave-22V .xeh: the model identity, where the profile lives, and the profile that orders Tier 0.
+        {
+            std::vector<std::array<Dsv41XehTensorSig, 3>> sig(static_cast<size_t>(kLayers));
+            for (int il = 0; il < kLayers; ++il) {
+                const auto t = [&](const TensorInfo* ti) { return Dsv41XehTensorSig{ti->type, uint64_t(ti->nbytes)}; };
+                sig[size_t(il)] = {t(tg[size_t(il)]), t(tu[size_t(il)]), t(td[size_t(il)])};
+            }
+            xeh_model_hash_ = dsv41_xeh_model_hash(cfg.arch, kLayers, kExperts, kEmbd, kFf, sig.data(), sig.size(),
+                                                   dsv41_xeh_canonical_stem(g.file.path));
+        }
+        const Dsv41XehPlan xp =
+            resolve_dsv41_xeh(std::getenv("B70_DSV41_XEH_PATH"), env_flag("B70_DSV41_AUTO_XEH", true),
+                              std::getenv("B70_DSV41_XEH_LOAD"), std::getenv("B70_DSV41_XEH_SAVE"),
+                              std::getenv("XDG_CACHE_HOME"), std::getenv("HOME"), xeh_model_hash_);
+        if (!xp.load_path.empty()) {
+            std::error_code ec;
+            const bool exists = std::filesystem::exists(xp.load_path, ec);
+            if (!exists && xp.load_required)
+                throw std::invalid_argument("DeepSeek41: B70_DSV41_XEH_LOAD " + xp.load_path + " does not exist");
+            if (exists) {
+                try {
+                    xeh_loaded_ = dsv41_tier::XehProfile::load(xp.load_path, xeh_model_hash_);
+                } catch (const std::exception& e) {
+                    if (!xp.load_lenient)
+                        throw std::runtime_error("DeepSeek41: expert profile " + xp.load_path + ": " + e.what());
+                    std::fprintf(stderr, "[DeepSeek41] WARN: ignoring expert profile %s (%s); cold Tier-0 order\n",
+                                 xp.load_path.c_str(), e.what());
+                }
+            }
+        }
+        xeh_save_path_ = xp.save_path;
+        xeh_save_lenient_ = xp.save_lenient;
+        if (!xeh_save_path_.empty()) xeh_observed_.emplace(uint32_t(kLayers), uint32_t(kExperts), xeh_model_hash_);
+        const std::string xeh_state = xeh_loaded_          ? "loaded " + xp.load_path
+                                      : xp.load_path.empty() ? std::string("none (cold order)")
+                                                             : "no profile at " + xp.load_path;
+        std::fprintf(stderr, "[DeepSeek41] expert profile (.xeh, model %s): %s %s | save %s\n",
+                     dsv41_xeh_hex(xeh_model_hash_).c_str(), xp.auto_mode ? "auto" : "explicit", xeh_state.c_str(),
+                     xeh_save_path_.empty() ? "off" : xeh_save_path_.c_str());
+        const int prob_req = env_int("B70_DSV41_PROBATION_PER_LAYER", -1);
+        if (prob_req < -1 || prob_req > 16)
+            throw std::invalid_argument("DeepSeek41: B70_DSV41_PROBATION_PER_LAYER must be -1 or 0..16");
         std::vector<std::string> paths;
         const auto shard_of = [&](const MappedFile* f) {
             const auto it = std::find(paths.begin(), paths.end(), f->path);
@@ -2207,6 +2590,11 @@ class DeepSeek41Graph final : public ModelGraph {
             off.n_local = ep_plan_.target_experts(r);
             off.vram_budget = budget.vram_expert[size_t(r)];
             off.host_budget = budget.host[size_t(r)];
+            off.stage_banks = stage_banks[size_t(r)];
+            off.prob_per_layer = dsv41_probation_per_layer(prob_req, kLayers, max_single, off.vram_budget);
+            if (prob_req > off.prob_per_layer)
+                std::fprintf(stderr, "[DeepSeek41] WARN: rank %d probation lowered to %d slots per block (Tier-0 "
+                             "budget %.1f MiB)\n", r, off.prob_per_layer, double(off.vram_budget) / double(1u << 20));
             off.gate_slot_bytes = round_up(max_g, 256);
             off.up_slot_bytes = round_up(max_u, 256);
             off.down_slot_bytes = round_up(max_d, 256);
@@ -2222,15 +2610,17 @@ class DeepSeek41Graph final : public ModelGraph {
                                                        uint64_t(t->host_ptr - t->file_ptr->data) + uint64_t(ge) * eb,
                                                        eb};
                     };
+                    // Wave-22V: .xeh score first, then striped across blocks (cold runs no longer starve 31..39).
+                    const uint32_t raw = dsv41_xeh_raw_score(xeh_loaded_ ? &*xeh_loaded_ : nullptr, il, ge);
                     dsv41_tier::ExpertDesc e{uint32_t(il), ge, slice(tg[size_t(il)]), slice(tu[size_t(il)]),
-                                             slice(td[size_t(il)]), 0};
-                    if (xeh && uint32_t(il) < xeh->n_layers && ge < xeh->n_experts) e.hotness = xeh->score(uint32_t(il), ge);
+                                             slice(td[size_t(il)]), dsv41_offload_hotness(raw, off.n_local, le)};
                     descs.push_back(e);
                 }
             off.pool = std::make_unique<dsv41_tier::Dsv41TieredExpertPool>(
                 std::span<const dsv41_tier::ExpertDesc>(descs), std::span<const std::string>(paths),
-                size_t(off.vram_budget), size_t(off.host_budget), 0, 4);
+                size_t(off.vram_budget), size_t(off.host_budget), size_t(kLayers) * size_t(off.prob_per_layer), 4);
             const auto& pl = off.pool->plan();
+            off.prob_per_layer = int(pl.probation_slots / size_t(kLayers));   // 0 when nothing was offloaded
             off.tier0_slot.assign(descs.size(), int16_t(-1));
             int n0 = 0, n1 = 0, n2 = 0;
             for (int il = 0; il < kLayers; ++il)
@@ -2246,10 +2636,28 @@ class DeepSeek41Graph final : public ModelGraph {
                         case dsv41_tier::TierKind::Tier2Nvme: ++n2; break;
                     }
                 }
-            std::fprintf(stderr, "[DeepSeek41] offload rank %d: tier0 %d experts %.1f MiB (budget %.1f) | tier1 %d "
-                         "experts %.1f MiB host | tier2 %d experts streamed | stage %d x %.1f MiB\n", r, n0,
-                         double(pl.tier0_bytes) / MiB, double(off.vram_budget) / MiB, n1, double(pl.tier1_bytes) / MiB,
-                         n2, kOffloadStageSlots, double(off.gate_slot_bytes + off.up_slot_bytes + off.down_slot_bytes) / MiB);
+            // Probation slots per block: never more than the block's non-resident experts (keeps every bank within
+            // the rank's n_local experts); one 1 x n_local decayed-LFU tracker per block that has slots.
+            int prob_total = 0, min_t0 = off.n_local, max_t0 = 0;
+            for (int il = 0; il < kLayers; ++il) {
+                const int n_t0 = int(off.tier0_globals[size_t(il)].size());
+                min_t0 = std::min(min_t0, n_t0);
+                max_t0 = std::max(max_t0, n_t0);
+                const int slots = std::max(0, std::min(off.prob_per_layer, off.n_local - n_t0));
+                off.prob_slots[size_t(il)] = slots;
+                off.lfu_steps[size_t(il)] = 0;
+                off.lfu[size_t(il)].reset();
+                if (slots > 0 && off.n_local > 0)
+                    off.lfu[size_t(il)].emplace(1u, uint32_t(off.n_local), size_t(slots));
+                prob_total += slots;
+            }
+            std::fprintf(stderr, "[DeepSeek41] offload rank %d: tier0 %d experts %.1f MiB (budget %.1f, %d..%d per "
+                         "block) | tier1 %d experts %.1f MiB host | tier2 %d experts streamed | stage %d bank(s) x %d x "
+                         "%.1f MiB | probation %d per block (%d slots)\n", r, n0,
+                         double(pl.tier0_bytes) / MiB, double(off.vram_budget) / MiB, min_t0, max_t0, n1,
+                         double(pl.tier1_bytes) / MiB, n2, off.stage_banks, kOffloadStageSlots,
+                         double(off.gate_slot_bytes + off.up_slot_bytes + off.down_slot_bytes) / MiB,
+                         off.prob_per_layer, prob_total);
         }
         std::fprintf(stderr, "[DeepSeek41] offload host RAM: tier1 %.1f MiB process-wide (bounce reserve %.1f MiB) | "
                      "MemAvailable %lld MiB\n", double(budget.host_total) / MiB, double(budget.bounce_reserve) / MiB,
@@ -2257,14 +2665,42 @@ class DeepSeek41Graph final : public ModelGraph {
     }
 #endif
 
+    // Wave-22V: Tier-0 share of the routed-expert bytes over the offloading ranks (byte-weighted); 1 without offload.
+    float offload_vram_fraction() const {
+#if defined(B70_DSV41_HAS_EXPERT_TIER)
+        if (!offload_active_) return 1.0f;
+        uint64_t t0 = 0, all = 0;
+        float worst = 1.0f;
+        for (int r = 0; r < n_ranks_; ++r) {
+            const OffloadRank& off = offload_[size_t(r)];
+            if (!off.active || !off.pool) continue;
+            const auto& pl = off.pool->plan();
+            t0 += pl.tier0_bytes;
+            all += pl.total_expert_bytes;
+            if (pl.total_expert_bytes)
+                worst = std::min(worst, float(double(pl.tier0_bytes) / double(pl.total_expert_bytes)));
+        }
+        const float frac = all ? float(double(t0) / double(all)) : 1.0f;
+        std::fprintf(stderr, "[DeepSeek41] offload Tier-0 share of routed experts: %.3f (lowest rank %.3f)\n",
+                     double(frac), double(worst));
+        return frac;
+#else
+        return 1.0f;
+#endif
+    }
+
     void allocate_offload_stage(int r) {
         OffloadRank& off = offload_[size_t(r)];
         if (!off.active) return;
         auto& d = devs[size_t(r)];
-        off.stage_gate = d.alloc_dev<uint8_t>(size_t(kOffloadStageSlots) * off.gate_slot_bytes);
-        off.stage_up = d.alloc_dev<uint8_t>(size_t(kOffloadStageSlots) * off.up_slot_bytes);
-        off.stage_down = d.alloc_dev<uint8_t>(size_t(kOffloadStageSlots) * off.down_slot_bytes);
+        const size_t slots = size_t(std::max(1, off.stage_banks)) * size_t(kOffloadStageSlots);
+        off.stage_gate = d.alloc_dev<uint8_t>(slots * off.gate_slot_bytes);
+        off.stage_up = d.alloc_dev<uint8_t>(slots * off.up_slot_bytes);
+        off.stage_down = d.alloc_dev<uint8_t>(slots * off.down_slot_bytes);
         off.ex_sub_out = d.alloc_dev<float>(size_t(max_chunk) * dsv41_graph_detail::kTopK * dsv41_graph_detail::kEmbd);
+        // Wave-22V: misses stream on the hardware copy engine (in-order, same context; a plain in-order queue
+        // where the BCS interop is unavailable) while the compute queue runs the previous batch.
+        off.bcs_q.emplace(make_bcs_copy_queue(d, false));
     }
 
     void construct(const GGUFFile& gguf, const std::vector<int>& cards, std::optional<QualityMode> initial_mode) {
@@ -2475,6 +2911,7 @@ class DeepSeek41Graph final : public ModelGraph {
                 *dspark_header_, dspark_k_, tok_embd, output_w, rms_eps, hc_eps, hc_iters, row_invariant,
                 embed_host_ ? &tok_embd_host_ : nullptr);
             dspark->set_quality_mode(speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0));
+            dspark->set_offload_vram_fraction(offload_vram_fraction());
         }
         for (auto& d : devs) check_reserve(d, "after the runtime buffers");
 
@@ -2709,6 +3146,8 @@ public:
             emit("verify", hist_verify_);
             emit("decode", hist_decode_);
         }
+        print_offload_stats();
+        save_xeh_profile();
         release_device_state();
     }
 
@@ -2716,6 +3155,47 @@ public:
     DeepSeek41Graph& operator=(const DeepSeek41Graph&) = delete;
 
 private:
+    // Wave-22V offload telemetry (per offloading rank, summed over the run).
+    void print_offload_stats() const noexcept {
+        if (!offload_active_ || !n_chunks) return;
+        for (int r = 0; r < n_ranks_; ++r) {
+            const OffloadRank& off = offload_[size_t(r)];
+            if (!off.active) continue;
+            const uint64_t all = off.t0_hits + off.miss_hits;
+            std::fprintf(stderr, "[DeepSeek41] offload rank %d: hits %llu resident (%llu probation) %llu staged "
+                         "(%.1f%% miss) | %llu experts staged in %llu batches (%llu borrowed) | %llu promotions | "
+                         "stage banks %d, probation %d per block\n", r, (unsigned long long)off.t0_hits,
+                         (unsigned long long)off.prob_hits, (unsigned long long)off.miss_hits,
+                         all ? 100.0 * double(off.miss_hits) / double(all) : 0.0,
+                         (unsigned long long)off.staged_experts, (unsigned long long)off.batches,
+                         (unsigned long long)off.borrow_batches, (unsigned long long)off.promotions, off.stage_banks,
+                         off.prob_per_layer);
+        }
+    }
+
+    // Wave-22V: next launch's Tier-0 order = the loaded profile halved + this run's routed hits, written atomically
+    // (XehProfile::save: temporary file + rename). Only after real tokens on a consistent state; never throws.
+    void save_xeh_profile() noexcept {
+#if defined(B70_DSV41_HAS_EXPERT_TIER)
+        if (!xeh_observed_ || xeh_save_path_.empty() || !n_tokens || !state_valid) return;
+        try {
+            const auto out =
+                dsv41_graph_detail::dsv41_xeh_blend(xeh_loaded_ ? &*xeh_loaded_ : nullptr, *xeh_observed_);
+            const std::filesystem::path path(xeh_save_path_);
+            if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+            out.save(xeh_save_path_);
+            std::fprintf(stderr, "[DeepSeek41] expert profile saved to %s (%llu tokens)\n", xeh_save_path_.c_str(),
+                         (unsigned long long)n_tokens);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[DeepSeek41] %s: could not save expert profile %s: %s\n",
+                         xeh_save_lenient_ ? "WARN" : "ERROR", xeh_save_path_.c_str(), e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[DeepSeek41] %s: could not save expert profile %s\n",
+                         xeh_save_lenient_ ? "WARN" : "ERROR", xeh_save_path_.c_str());
+        }
+#endif
+    }
+
     // =================================================================================================================
     // Forward
     // =================================================================================================================
@@ -3682,6 +4162,15 @@ private:
     void run_local_experts_bank(const Block& b, int M, int rank, const ExpertBank& e,
                                 const dsv41_ep::EpRankHit* hits, int n_hits, const float* x, float* out,
                                 const sycl::half* prepacked_x_hf = nullptr, sycl::half* out_hf = nullptr) {
+        run_local_experts_bank_mode(b, M, rank, e, hits, n_hits, x, out, moe_xmx_packed_, prepacked_x_hf, out_hf);
+    }
+
+    // Wave-22V: bank_xmx_packed is the layout of this bank (the resident banks follow moe_xmx_packed_; a staged
+    // offload batch may stay in the GGUF layout, see run_offloaded_experts).
+    void run_local_experts_bank_mode(const Block& b, int M, int rank, const ExpertBank& e,
+                                     const dsv41_ep::EpRankHit* hits, int n_hits, const float* x, float* out,
+                                     bool bank_xmx_packed, const sycl::half* prepacked_x_hf = nullptr,
+                                     sycl::half* out_hf = nullptr) {
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(rank)].q;
         Rank& rk = ranks[size_t(rank)];
@@ -3704,10 +4193,10 @@ private:
         // Balanced XMX MoE: a bank with I-quant gate / up was repacked by sync_moe_xmx_layout and only the DPAS
         // kernels may read it. Its down is DPAS too (scaled by the kernel), or block 0's Q2_K: the fused per-hit down
         // (scales each hit) when K2/K3 fusion is on, else one GEMM per hit plus one scale pass.
-        const bool dpas_bank = moe_xmx_packed_ && dsv41_moe_dpas::is_dsv41_dpas_type(e.gate.type);
+        const bool dpas_bank = bank_xmx_packed && dsv41_moe_dpas::is_dsv41_dpas_type(e.gate.type);
         if (prepacked_x_hf && !dpas_bank)
             throw std::logic_error("DeepSeek41: prepacked fp16 activation passed to non-DPAS expert bank");
-        if (moe_xmx_packed_ && (dpas_bank ? e.up.type != e.gate.type
+        if (bank_xmx_packed && (dpas_bank ? e.up.type != e.gate.type
                                           : (dsv41_moe_dpas::is_dsv41_dpas_type(e.up.type) ||
                                              dsv41_moe_dpas::is_dsv41_dpas_type(e.down.type))))
             throw std::logic_error("DeepSeek41: block " + std::to_string(b.il) +
@@ -3926,9 +4415,11 @@ private:
                     return;
                 }
                 if (global_group_hits_ && group_routed_hits && fuse_down && n_hits > kDsv41HitPackMax &&
-                    dsv41_fast::build_global_grouped_moe_plan(hits, n_hits, M, n_local, global_moe_plan_)) {
-                    for (int si = 0; si < global_moe_plan_.n_slices; ++si) {
-                        const auto& sl = global_moe_plan_.slices[size_t(si)];
+                    dsv41_fast::build_global_grouped_moe_plan(hits, n_hits, M, n_local,
+                                                              global_moe_plans_[size_t(rank)])) {
+                    const auto& gplan = global_moe_plans_[size_t(rank)];
+                    for (int si = 0; si < gplan.n_slices; ++si) {
+                        const auto& sl = gplan.slices[size_t(si)];
                         const Dsv41HitPack36 pack = sl.to_hit_pack();
                         launch_gate_up(pack, sl.n_hits);
                         launch_down(pack, sl.n_hits, out, sl.out_slots, n_hits);
@@ -4012,8 +4503,13 @@ private:
     }
 
     // Wave-22U offload: Tier-0 hits run on the resident compact bank; misses are fetched (Tier 1 host RAM, Tier 2
-    // GGUF) into the staging bank, up to kOffloadStageSlots experts per batch. Each hit row is independent of the
+    // GGUF) into a staging bank, up to kOffloadStageSlots experts per batch. Each hit row is independent of the
     // others, so compact outputs scattered back to their slot rows equal the all-resident run bit for bit.
+    // Wave-22V: the resident hits (Tier 0 and probation slots) are queued first without a wait; each staging batch
+    // streams on the copy engine (Tier 1 straight from the pool's host copy, Tier 2 through its readers) into the
+    // bank the compute queue released last (double buffering, plus a borrowed attention buffer during prefill), so
+    // the GPU computes batch i while batch i + 1 is read and copied. Staged experts whose decayed hit count reaches
+    // the threshold are copied VRAM -> VRAM into the block's probation slots and hit as residents afterwards.
     void run_offloaded_experts(const Block& b, int M, int rank, const dsv41_ep::EpRankHit* hits, int n_hits,
                                const float* x, float* out) {
         using namespace dsv41_graph_detail;
@@ -4022,30 +4518,25 @@ private:
         auto& q = devs[size_t(rank)].q;
         if (n_hits < 1 || n_hits > M * kTopK || M > max_chunk)
             throw std::runtime_error("DeepSeek41: invalid routed hit count");
-        const size_t slot0 = size_t(b.il) * size_t(off.n_local);
-        std::vector<dsv41_ep::EpRankHit> t0;
-        std::vector<uint16_t> t0_rows;
-        std::vector<int> misses;
-        t0.reserve(size_t(n_hits));
-        for (int j = 0; j < n_hits; ++j) {
-            const int le = hits[j].local_expert;
-            if (le < 0 || le >= off.n_local)
-                throw std::runtime_error("DeepSeek41: invalid routed hit at block " + std::to_string(b.il));
-            const int slot = off.tier0_slot[slot0 + size_t(le)];
-            if (slot < 0) {
-                misses.push_back(j);
-                continue;
-            }
-            auto h = hits[j];
-            h.local_expert = slot;
-            t0.push_back(h);
-            t0_rows.push_back(uint16_t(j));
-        }
-        const ExpertBank& resident = experts[size_t(b.il)][size_t(rank)];
-        if (misses.empty()) {
-            run_local_experts_bank(b, M, rank, resident, t0.data(), n_hits, x, out);
+        if (!off.bcs_q) throw std::logic_error("DeepSeek41: offload staging queue missing");
+        const size_t il = size_t(b.il);
+        const size_t slot0 = il * size_t(off.n_local);
+        const int n_tier0 = int(off.tier0_globals[il].size());
+        dsv41_tier::DecayedLfuTracker* lfu = off.lfu[il] ? &*off.lfu[il] : nullptr;
+        if (lfu) step_dsv41_lfu(*lfu, off.lfu_steps[il]);
+        Dsv41OffloadSplit split;
+        split_dsv41_offload_hits(hits, n_hits, off.n_local, off.tier0_slot.data() + slot0, n_tier0, lfu, split);
+        off.t0_hits += split.t0.size();
+        off.prob_hits += uint64_t(split.prob_hits);
+        off.miss_hits += split.misses.size();
+        const ExpertBank& resident = experts[il][size_t(rank)];
+        if (split.misses.empty()) {
+            run_local_experts_bank_mode(b, M, rank, resident, split.t0.data(), n_hits, x, out, moe_xmx_packed_);
             return;
         }
+        const size_t gb = resident.gate.expert_bytes, ub = resident.up.expert_bytes, db = resident.down.expert_bytes;
+        if (gb > off.gate_slot_bytes || ub > off.up_slot_bytes || db > off.down_slot_bytes)
+            throw std::logic_error("DeepSeek41: staging slot smaller than an expert");
         const auto scatter = [&](const uint16_t* rows, int n) {
             for (int base = 0; base < n; base += kExpertBatch) {
                 const int count = std::min(kExpertBatch, n - base);
@@ -4055,85 +4546,175 @@ private:
                                Dsv41ScatterHitRowsKernel{{}, off.ex_sub_out + size_t(base) * kEmbd, out, br});
             }
         };
-        if (!t0.empty()) {
-            run_local_experts_bank(b, M, rank, resident, t0.data(), int(t0.size()), x, off.ex_sub_out);
-            scatter(t0_rows.data(), int(t0.size()));
+        // Banks 0 .. stage_banks - 1 are the staging buffers; bank 2 borrows this rank's attention buffers (q for
+        // gate + up, attn for down) during prefill. bank_busy_ev[k]: the compute queue's last reader of bank k. The
+        // borrowed bank's first event is a barrier before anything this call queues, so the copy engine writes it
+        // only after this card's attention (and, on the owner, the shared expert) finished reading those buffers.
+        struct StageBank {
+            uint8_t *g = nullptr, *u = nullptr, *d = nullptr;
+            int cap = 0;
+        };
+        std::array<StageBank, 3> banks{};
+        std::array<int, 3> order{};
+        int n_order = 0;
+        const int n_stage = std::clamp(off.stage_banks, 1, 2);
+        for (int k = 0; k < n_stage; ++k) {
+            const size_t first = size_t(k) * size_t(kOffloadStageSlots);
+            banks[size_t(k)] = {off.stage_gate + first * off.gate_slot_bytes, off.stage_up + first * off.up_slot_bytes,
+                                off.stage_down + first * off.down_slot_bytes, kOffloadStageSlots};
+            order[size_t(n_order++)] = k;
         }
-        std::stable_sort(misses.begin(), misses.end(),
-                         [&](int a, int c) { return hits[a].local_expert < hits[c].local_expert; });
+        std::array<std::optional<sycl::event>, 3> bank_busy_ev{};
+        Rank& rk = ranks[size_t(rank)];
+        if (prefill_borrow_ && M >= 16 && verify_rows_ == 0 && rk.q && rk.attn) {
+            const size_t buf = size_t(max_chunk) * kQDim * sizeof(float);
+            const int cap = dsv41_borrow_slots(buf, buf, gb, ub, db, kOffloadStageSlots);
+            if (cap) {
+                auto* qb = reinterpret_cast<uint8_t*>(rk.q);
+                banks[2] = {qb, qb + ((size_t(cap) * gb + 255u) & ~size_t(255u)), reinterpret_cast<uint8_t*>(rk.attn),
+                            cap};
+                order[size_t(n_order++)] = 2;
+                bank_busy_ev[2] = q.ext_oneapi_submit_barrier();
+            }
+        }
+        if (!split.t0.empty()) {
+            run_local_experts_bank_mode(b, M, rank, resident, split.t0.data(), int(split.t0.size()), x, off.ex_sub_out,
+                                        moe_xmx_packed_);
+            scatter(split.t0_rows.data(), int(split.t0.size()));
+        }
+        // Balanced XMX layout: staged raw GGUF experts take the same in-place repack as the resident banks, so every
+        // hit runs the same arithmetic. B70_DSV41_OFFLOAD_RAW_MISS=1 (opt-in, output differs) keeps decode misses
+        // (M < 16) raw on the fused per-hit kernels; a promoted expert is repacked in its probation slot.
+        const bool staged_packed = moe_xmx_packed_ && !(offload_raw_miss_ && M < 16);
         struct StageCopy {
             sycl::queue* q;
             std::mutex* mu;
             uint8_t *g, *u, *d;
             size_t gb, ub, db;
         };
-        const auto consume = [](void* ctx, size_t, std::span<const uint8_t> data) noexcept -> int {
+        // Tier 1: the pool's host copy lives as long as the pool, so the copies are only queued here; one wait per
+        // batch covers them.
+        const auto consume_host = [](void* ctx, size_t, std::span<const uint8_t> data) noexcept -> int {
             auto* c = static_cast<StageCopy*>(ctx);
             if (data.size() != c->gb + c->ub + c->db) return EINVAL;
             try {
-                std::lock_guard lock(*c->mu);   // callbacks run on the pool's workers
+                std::lock_guard lock(*c->mu);
                 c->q->memcpy(c->g, data.data(), c->gb);
                 c->q->memcpy(c->u, data.data() + c->gb, c->ub);
                 c->q->memcpy(c->d, data.data() + c->gb + c->ub, c->db);
-                c->q->wait_and_throw();   // pageable source: finish before the pool reuses it
                 return 0;
             } catch (...) {
                 return EIO;
             }
         };
+        // Tier 2: the reader's pageable bounce buffer is reused when this returns. Submit under the lock (readers run
+        // concurrently), then wait outside it on a barrier that covers these three copies.
+        const auto consume_bounce = [](void* ctx, size_t, std::span<const uint8_t> data) noexcept -> int {
+            auto* c = static_cast<StageCopy*>(ctx);
+            if (data.size() != c->gb + c->ub + c->db) return EINVAL;
+            try {
+                sycl::event done;
+                {
+                    std::lock_guard lock(*c->mu);
+                    bool submitted = false;
+                    try {
+                        c->q->memcpy(c->g, data.data(), c->gb);
+                        submitted = true;
+                        c->q->memcpy(c->u, data.data() + c->gb, c->ub);
+                        c->q->memcpy(c->d, data.data() + c->gb + c->ub, c->db);
+                        done = c->q->ext_oneapi_submit_barrier();
+                    } catch (...) {
+                        if (submitted) {
+                            try { c->q->wait(); } catch (...) {}
+                        }
+                        throw;
+                    }
+                }
+                done.wait_and_throw();
+                return 0;
+            } catch (...) {
+                return EIO;
+            }
+        };
+        sycl::queue& bcs = *off.bcs_q;
         ExpertBank staged = resident;
-        const size_t gb = resident.gate.expert_bytes, ub = resident.up.expert_bytes, db = resident.down.expert_bytes;
-        if (gb > off.gate_slot_bytes || ub > off.up_slot_bytes || db > off.down_slot_bytes)
-            throw std::logic_error("DeepSeek41: staging slot smaller than an expert");
         std::vector<dsv41_ep::EpRankHit> bh;
         std::vector<uint16_t> brows;
         std::vector<int> batch;
         std::array<StageCopy, kOffloadStageSlots> copies{};
         std::vector<dsv41_tier::FetchRequest> tier2;
-        for (size_t i = 0; i < misses.size();) {
-            batch.clear();
-            bh.clear();
-            brows.clear();
-            while (i < misses.size()) {
-                const int le = hits[misses[i]].local_expert;
-                if (batch.empty() || batch.back() != le) {
-                    if (int(batch.size()) == kOffloadStageSlots) break;
-                    batch.push_back(le);
+        std::array<size_t, 64> promoted{};
+        int n_promoted = 0;
+        try {
+            size_t i = 0;
+            for (int bi = 0; i < split.misses.size(); ++bi) {
+                const int bank_id = order[size_t(bi % n_order)];
+                const StageBank& bk = banks[size_t(bank_id)];
+                i = next_dsv41_offload_batch(hits, split.misses, i, bk.cap, batch, bh, brows);
+                const int nb = int(batch.size());
+                if (auto& ev = bank_busy_ev[size_t(bank_id)]) {
+                    ev->wait_and_throw();
+                    ev.reset();
                 }
-                auto h = hits[misses[i]];
-                h.local_expert = int(batch.size()) - 1;
-                bh.push_back(h);
-                brows.push_back(uint16_t(misses[i]));
-                ++i;
-            }
-            tier2.clear();
-            for (size_t k = 0; k < batch.size(); ++k) {
-                copies[k] = StageCopy{&q, &off.copy_mutex, off.stage_gate + k * gb, off.stage_up + k * ub,
-                                      off.stage_down + k * db, gb, ub, db};
-                const dsv41_tier::FetchRequest req{slot0 + size_t(batch[k]), &copies[k], +consume};
-                if (off.pool->plan().placement[req.expert_index].tier == dsv41_tier::TierKind::Tier2Nvme) {
-                    tier2.push_back(req);
-                } else if (const int rc = off.pool->fetch_expert_sync(req)) {
-                    throw std::runtime_error("DeepSeek41: Tier-1 expert fetch failed (errno " + std::to_string(rc) + ")");
+                tier2.clear();
+                for (int k = 0; k < nb; ++k) {
+                    copies[size_t(k)] = StageCopy{&bcs, &off.copy_mutex, bk.g + size_t(k) * gb, bk.u + size_t(k) * ub,
+                                                  bk.d + size_t(k) * db, gb, ub, db};
+                    const size_t index = slot0 + size_t(batch[size_t(k)]);
+                    if (off.pool->plan().placement[index].tier == dsv41_tier::TierKind::Tier2Nvme) {
+                        tier2.push_back({index, &copies[size_t(k)], +consume_bounce});
+                    } else if (const int rc = off.pool->fetch_expert_sync({index, &copies[size_t(k)], +consume_host})) {
+                        throw std::runtime_error("DeepSeek41: Tier-1 expert fetch failed (errno " + std::to_string(rc) +
+                                                 ")");
+                    }
                 }
+                if (const int rc = off.pool->fetch_tier2_batch(tier2))
+                    throw std::runtime_error("DeepSeek41: Tier-2 expert read failed (errno " + std::to_string(rc) + ")");
+                bcs.wait_and_throw();   // the batch is in VRAM before the compute queue reads it
+                for (auto [w, base] : {std::pair{&staged.gate, bk.g}, std::pair{&staged.up, bk.u},
+                                       std::pair{&staged.down, bk.d}}) {
+                    w->ptr = base;
+                    w->n_experts = nb;
+                    w->nbytes = size_t(nb) * w->expert_bytes;
+                    if (staged_packed && dsv41_moe_dpas::is_dsv41_dpas_type(w->type) &&
+                        !dsv41_moe_dpas::repack_dsv41_moe_to_xmx_gpu_inplace(q, w->type, w->ptr, nb, w->N, w->K))
+                        throw std::runtime_error("DeepSeek41: XMX repack of staged experts failed at block " +
+                                                 std::to_string(b.il));
+                }
+                run_local_experts_bank_mode(b, M, rank, staged, bh.data(), int(bh.size()), x, off.ex_sub_out,
+                                            staged_packed);
+                scatter(brows.data(), int(brows.size()));
+                ++off.batches;
+                off.borrow_batches += bank_id == 2 ? 1 : 0;
+                off.staged_experts += uint64_t(nb);
+                // Probation: queued after the batch's compute on the same in-order queue (the copy reads the bank,
+                // the probation slot is not read by anything queued in this call: used_prob_mask).
+                for (int k = 0; lfu && k < nb; ++k) {
+                    const uint32_t le = uint32_t(batch[size_t(k)]);
+                    const auto tier = off.pool->plan().placement[slot0 + le].tier;
+                    const size_t ps = pick_dsv41_promotion(*lfu, le, tier, split.used_prob_mask);
+                    if (ps == dsv41_tier::DecayedLfuTracker::no_slot) continue;
+                    split.used_prob_mask |= uint64_t{1} << ps;
+                    promoted[size_t(n_promoted++)] = ps;
+                    const size_t dst_slot = size_t(n_tier0) + ps;
+                    for (auto [w, src] : {std::pair{&resident.gate, bk.g}, std::pair{&resident.up, bk.u},
+                                          std::pair{&resident.down, bk.d}}) {
+                        uint8_t* dst = w->ptr + dst_slot * w->expert_bytes;
+                        q.memcpy(dst, src + size_t(k) * w->expert_bytes, w->expert_bytes);
+                        if (moe_xmx_packed_ && !staged_packed && dsv41_moe_dpas::is_dsv41_dpas_type(w->type) &&
+                            !dsv41_moe_dpas::repack_dsv41_moe_to_xmx_gpu_inplace(q, w->type, dst, 1, w->N, w->K))
+                            throw std::runtime_error("DeepSeek41: XMX repack of a probation expert failed at block " +
+                                                     std::to_string(b.il));
+                    }
+                    ++off.promotions;
+                }
+                bank_busy_ev[size_t(bank_id)] = q.ext_oneapi_submit_barrier();
             }
-            if (const int rc = off.pool->fetch_tier2_batch(tier2))
-                throw std::runtime_error("DeepSeek41: Tier-2 expert read failed (errno " + std::to_string(rc) + ")");
-            const int nb = int(batch.size());
-            for (auto [w, base] : {std::pair{&staged.gate, off.stage_gate}, std::pair{&staged.up, off.stage_up},
-                                   std::pair{&staged.down, off.stage_down}}) {
-                w->ptr = base;
-                w->n_experts = nb;
-                w->nbytes = size_t(nb) * w->expert_bytes;
-                // Balanced XMX layout: staged raw GGUF experts take the same in-place repack as the resident banks.
-                if (moe_xmx_packed_ && dsv41_moe_dpas::is_dsv41_dpas_type(w->type) &&
-                    !dsv41_moe_dpas::repack_dsv41_moe_to_xmx_gpu_inplace(q, w->type, w->ptr, nb, w->N, w->K))
-                    throw std::runtime_error("DeepSeek41: XMX repack of staged experts failed at block " +
-                                             std::to_string(b.il));
-            }
-            run_local_experts_bank(b, M, rank, staged, bh.data(), int(bh.size()), x, off.ex_sub_out);
-            scatter(brows.data(), int(brows.size()));
-            q.wait_and_throw();   // the next batch reuses the staging bank and ex_sub_out
+        } catch (...) {
+            // A failed copy leaves a probation slot undefined: drop this call's promotions, let staging finish.
+            for (int k = 0; lfu && k < n_promoted; ++k) lfu->invalidate(promoted[size_t(k)]);
+            try { bcs.wait(); } catch (...) {}
+            throw;
         }
 #else
         (void)b; (void)M; (void)rank; (void)hits; (void)n_hits; (void)x; (void)out;
@@ -4434,6 +5015,10 @@ private:
 
     // Wave-22U EP-N (1..8 cards, --embed-host, offload): host routes, the shared expert on the owner queue, then the
     // synchronous Dsv41EpComm exchange and its ordered combine ((slot0 + slot1) + ...) + shexp, as on EP6.
+    // Wave-22V: the exchange runs the shared expert on this thread right after norm_x left the owner, then the
+    // owner's routed experts, while every other active rank runs its experts on a rank worker (no hits histogram or
+    // block profile: those keep the sequential loop). Every rank touches only its own queue and Rank / OffloadRank /
+    // grouped-plan scratch; the sums and their order are unchanged.
     template <class Shared>
     void ffn_epn(const Block& b, int M, sycl::queue& q, Rank& rk, size_t slots, int32_t* route_ids, float* route_w,
                  double t_rt0, Shared& shared) {
@@ -4465,13 +5050,22 @@ private:
             cur_rank_sched_.fill(0);
             cur_rank_padded_.fill(0);
         }
-        shared();
+#if defined(B70_DSV41_HAS_EXPERT_TIER)
+        // Wave-22V .xeh: this run's routed hits per (block, global expert), saved for the next launch's Tier-0 order.
+        if (xeh_observed_) {
+            uint32_t* sc = xeh_observed_->scores.data() + size_t(b.il) * size_t(kExperts);
+            for (size_t s = 0; s < slots; ++s) {
+                const int32_t ge = host_ids[s];
+                if (ge >= 0 && ge < kExperts && sc[ge] != UINT32_MAX) ++sc[ge];
+            }
+        }
+#endif
         const auto plan = epn_comm_->exchange_moe(
             b.owner, M, rk.cur, host_ids.data(), host_w.data(),
             [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
                 run_local_experts(b, M, rank, hits, n, x, out);
             },
-            rk.sh_out, rk.moe_out);
+            rk.sh_out, rk.moe_out, shared, !(hits_hist || block_profile_));
         if (hits_hist) ++hist_for(M).moe_layers;
         n_hits += plan.total_hits();
     }
@@ -4663,6 +5257,19 @@ private:
         hc.invalidate();   // no snapshot of a partly written state
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
+        }
+        for (auto& off : offload_) {
+            if (off.bcs_q) {
+                try { off.bcs_q->wait(); } catch (...) {}
+            }
+#if defined(B70_DSV41_HAS_EXPERT_TIER)
+            if (off.active) {
+                for (size_t il = 0; il < dsv41_graph_detail::kLayers; ++il) {
+                    if (!off.lfu[il]) continue;
+                    for (int s = 0; s < off.prob_slots[il]; ++s) off.lfu[il]->invalidate(size_t(s));
+                }
+            }
+#endif
         }
         try {
             engram_reader->invalidate_pending();
@@ -5096,6 +5703,16 @@ private:
         state_valid = false;
         hc.invalidate();
         for (auto& d : devs) d.q.wait_and_throw();
+        // Wave-22V: drain the staging copies. Probation slots stay resident across sequences; their hit counts
+        // halve, so the next prompt's traffic takes over quickly.
+        for (auto& off : offload_) {
+            if (off.bcs_q) off.bcs_q->wait_and_throw();
+#if defined(B70_DSV41_HAS_EXPERT_TIER)
+            if (off.active)
+                for (auto& lfu : off.lfu)
+                    if (lfu) lfu->decay_half();
+#endif
+        }
         engram_reader->invalidate_pending();
         engram_hist->reset();
         lookup_.clear();
@@ -5418,6 +6035,7 @@ public:
             mix(uint32_t(head_rank_));
             for (const Block& b : blocks) mix(uint32_t(b.owner));
             for (int r = 0; r < n_ranks_; ++r) mix(uint32_t(ep_plan_.target_exp_offset[size_t(r)]));
+            if (offload_active_ && balanced_mode_ && offload_raw_miss_) mix(0x5241574du);
             k.decode_wire_req ^= h | 1u;
         }
         return k;
