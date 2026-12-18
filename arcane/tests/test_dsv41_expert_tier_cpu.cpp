@@ -434,9 +434,17 @@ static void profile() {
 static void promotion() {
     using enum TierKind;
     ::unsetenv("B70_MOE_DEC_PROMOTE");
-    CHECK(dec_promote_threshold() == 4);
-    ::setenv("B70_MOE_DEC_PROMOTE", "4", 1);
-    DecayedLfuTracker lfu(2, 384, 2);
+    CHECK(dec_promote_threshold() == 1);   // Wave-23J default: the first staged hit promotes
+    {
+        DecayedLfuTracker instant(1, 8, 1);
+        CHECK(!instant.should_promote(0, 3, Tier1HostRam));
+        instant.observe_hits(0, 3);
+        CHECK(instant.should_promote(0, 3, Tier1HostRam) && instant.should_promote(0, 3, Tier2Nvme) &&
+              !instant.should_promote(0, 3, Tier0Vram));
+        CHECK(instant.assign_slot(0, 3) == 0 && !instant.should_promote(0, 3, Tier1HostRam));
+    }
+    // Multi-hit decay and promotion with an explicit threshold of 4 (independent of the environment).
+    DecayedLfuTracker lfu(2, 384, 2, 4u);
     lfu.observe_hits(0, 7, 3);
     CHECK(!lfu.should_promote(0, 7, Tier1HostRam));
     lfu.observe_hits(0, 7);
@@ -465,6 +473,14 @@ static void promotion() {
     DecayedLfuTracker none(1, 1, 0);
     none.observe_hits(0, 0, 10);
     CHECK(!none.should_promote(0, 0, Tier1HostRam) && none.assign_slot(0, 0) == DecayedLfuTracker::no_slot);
+    ::setenv("B70_MOE_DEC_PROMOTE", "4", 1);
+    {
+        DecayedLfuTracker env4(1, 8, 1);   // the default argument reads the override
+        env4.observe_hits(0, 2, 3);
+        CHECK(!env4.should_promote(0, 2, Tier1HostRam));
+        env4.observe_hits(0, 2);
+        CHECK(env4.should_promote(0, 2, Tier1HostRam));
+    }
     ::setenv("B70_MOE_DEC_PROMOTE", "8", 1);
     CHECK(dec_promote_threshold() == 8);
     ::setenv("B70_MOE_DEC_PROMOTE", "-4", 1);

@@ -4,9 +4,10 @@
 Writes the W22U-TIER and W22V-OFFLOAD regions of deepseek41_graph.hpp verbatim to include files, then builds
 test_dsv41_w22v_offload_velocity_cpu.cpp host-only with g++ -O2 and with ASan/UBSan and runs both: layer-striped cold
 Tier 0 and .xeh ranking over blocks 0..39 for 1..8-card splits, the .xeh model hash / path resolution / atomic
-save-load / blend, the decayed-LFU probation cache through a CPU replica of run_offloaded_experts (promotion at 4,
-LRU, used-slot guard, decay, mode-switch invalidation), staging / probation / borrow budgets, the offload-aware DSpark
-cutoffs, and Dsv41EpComm's rank worker pool plus a fanout + parallel exchange replica (bit-identical to sequential
+save-load / blend, the decayed-LFU probation cache through a CPU replica of run_offloaded_experts (promotion at the
+Wave-23J default 1 and at an explicit 4, LRU, used-slot guard, decay, mode-switch invalidation), staging / probation /
+borrow budgets (the graph's kOffloadStageSlots, read from the header and pinned to 8; .xeh-aware warm / cold
+probation sizing), the offload-aware DSpark cutoffs (heavy-mid / moderate edge 0.65), and Dsv41EpComm's rank worker pool plus a fanout + parallel exchange replica (bit-identical to sequential
 and single-rank). Then icpx -fsyntax-only -Werror on mla_moe_tu.cpp for BMG-G31 and Xe-LPG (-DB70_XE_LPG=1), or an
 explicit SKIPPED line without oneAPI. No AOT, no ocloc, no GPU. Prints W22V_TRACKA_PASS when everything passes.
 """
@@ -27,6 +28,7 @@ SOURCE = Path(__file__).resolve().with_suffix(".cpp")
 MODELS = ARCANE / "src" / "models"
 GRAPH = MODELS / "deepseek41_graph.hpp"
 SETVARS = Path("/opt/intel/oneapi/setvars.sh")
+STAGE_SLOTS = re.compile(r"^\s*static constexpr int kOffloadStageSlots = (\d+);$", re.M)
 CPU_LINE = re.compile(r"^W22V_OFFLOAD_VELOCITY_CPU striping_cases=(\d+) xeh_cases=(\d+) probation_cases=(\d+) "
                       r"budget_cases=(\d+) pmin_cases=(\d+) pool_cases=(\d+) exchange_cases=(\d+) checks=(\d+) "
                       r"failures=0$", re.M)
@@ -48,6 +50,13 @@ def region(text, name):
     if text.count(begin) != 1 or text.count(end) != 1:
         raise AssertionError(f"deepseek41_graph.hpp must contain exactly one {begin} / {end}")
     return text[text.index(begin):text.index(end) + len(end)] + "\n"
+
+
+def stage_slots(text):
+    found = STAGE_SLOTS.findall(text)
+    if len(found) != 1:
+        raise AssertionError(f"deepseek41_graph.hpp must define kOffloadStageSlots exactly once, found {len(found)}")
+    return int(found[0])
 
 
 def run(cmd, env=None):
@@ -72,7 +81,8 @@ class W22vOffloadVelocity(unittest.TestCase):
             (Path(tmp) / "w22v_offload.inc").write_text(region(graph, "W22V-OFFLOAD"))
             exe = Path(tmp) / f"w22v_{label}"
             run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off", "-DB70_SHARED_HOST_ONLY",
-                 *flags, *include_flags(), f"-I{MODELS}", f"-I{tmp}", SOURCE, "-o", exe])
+                 f"-DW22V_OFFLOAD_STAGE_SLOTS={stage_slots(graph)}", *flags, *include_flags(), f"-I{MODELS}",
+                 f"-I{tmp}", SOURCE, "-o", exe])
             out = run([exe], env=clean_env(TMPDIR=tmp, **(env or {})))
         self.assertRegex(out, CPU_LINE)
         print(f"W22V_CPU_{label.upper()}_OK", flush=True)

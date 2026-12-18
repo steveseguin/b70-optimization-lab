@@ -1,9 +1,10 @@
 // test_dsv41_w22v_offload_velocity_cpu.cpp — Wave-22V Track A gate for the DeepSeek-V4.1-Flash-1214 Stage-2
 // offload velocity: layer-striped cold Tier-0 order and .xeh ranking (1..8-card splits, blocks 0..39), the .xeh
 // model hash / path resolution / atomic save-load / blend, the per-block decayed-LFU probation cache (promotion at
-// B70_MOE_DEC_PROMOTE = 4, LRU eviction, the used-slot hazard guard, decay, mode-switch invalidation) driven through
-// a CPU replica of run_offloaded_experts, double-buffered staging and borrow budgets, the offload-aware DSpark
-// cutoffs, and Dsv41EpComm's rank worker pool (exceptions, one thread per rank queue, fanout + parallel exchange
+// an explicit threshold of 4 and at the Wave-23J default of 1, LRU eviction, the used-slot hazard guard, decay,
+// mode-switch invalidation) driven through a CPU replica of run_offloaded_experts, double-buffered staging (the
+// graph's kOffloadStageSlots, 8 since Wave-23J) and borrow budgets, the .xeh-aware probation sizing, the offload-aware
+// DSpark cutoffs, and Dsv41EpComm's rank worker pool (exceptions, one thread per rank queue, fanout + parallel exchange
 // replica bit-identical to the sequential and single-rank exchanges).
 //
 // Host-only (-DB70_SHARED_HOST_ONLY), g++ -O2 and ASan/UBSan. test_dsv41_w22v_offload_velocity_cpu.py writes the
@@ -42,6 +43,11 @@ namespace b70::dsv41_graph_detail {
 #include "w22v_offload.inc"
 }  // namespace b70::dsv41_graph_detail
 
+// DeepSeek41Graph::kOffloadStageSlots lives in the graph class (SYCL), so the .py reads it from the header text.
+#ifndef W22V_OFFLOAD_STAGE_SLOTS
+#error "test_dsv41_w22v_offload_velocity_cpu.py passes -DW22V_OFFLOAD_STAGE_SLOTS from deepseek41_graph.hpp"
+#endif
+
 namespace {
 namespace ep = b70::dsv41_ep;
 namespace gd = b70::dsv41_graph_detail;
@@ -51,6 +57,8 @@ namespace ds = b70::dsv41_dspark;
 constexpr int kLayers = 40, kExperts = 384, kEmbd = 5120, kFf = 2304;   // == deepseek41_graph.hpp
 constexpr uint64_t kMiB = uint64_t{1} << 20, kGiB = uint64_t{1} << 30;
 constexpr size_t kNoSlot = tier::DecayedLfuTracker::no_slot;
+constexpr int kStage = W22V_OFFLOAD_STAGE_SLOTS;   // experts per staging bank
+static_assert(kStage == 8, "Wave-23J: 8 experts per staging bank");
 
 int g_fail = 0;
 long g_checks = 0;
@@ -369,7 +377,8 @@ struct BlockReplica {
     uint64_t promotions = 0, prob_hits = 0, hazard_violations = 0;
 };
 
-BlockReplica make_block(int n_local, const std::vector<int>& resident, int n_prob) {
+BlockReplica make_block(int n_local, const std::vector<int>& resident, int n_prob,
+                        uint32_t threshold = tier::dec_promote_threshold()) {
     BlockReplica b;
     b.n_local = n_local;
     b.n_tier0 = int(resident.size());
@@ -384,7 +393,7 @@ BlockReplica make_block(int n_local, const std::vector<int>& resident, int n_pro
     for (int le = 0; le < n_local; ++le)
         if (le % 3 == 2 && b.tier0_slot[size_t(le)] < 0) b.placement[size_t(le)] = tier::TierKind::Tier2Nvme;
     b.bank.resize(size_t(b.n_tier0 + n_prob), -1);
-    if (n_prob > 0) b.lfu.emplace(1u, uint32_t(n_local), size_t(n_prob));
+    if (n_prob > 0) b.lfu.emplace(1u, uint32_t(n_local), size_t(n_prob), threshold);
     return b;
 }
 
@@ -394,7 +403,8 @@ float expert_value(int le, int token, int slot) { return float(le * 1000 + token
 std::vector<float> run_block(BlockReplica& b, const std::vector<ep::EpRankHit>& hits, const std::vector<int>& caps) {
     std::vector<float> out(hits.size(), -1.0f);
     std::vector<std::function<void()>> queue;   // in-order compute queue, drained at the end
-    std::vector<int> stage(caps.size() * 16, -1);
+    const size_t stride = size_t(*std::max_element(caps.begin(), caps.end()));
+    std::vector<int> stage(caps.size() * stride, -1);
     std::vector<bool> bank_busy(caps.size(), false);
     if (b.lfu) gd::step_dsv41_lfu(*b.lfu, b.steps);
     gd::Dsv41OffloadSplit split;
@@ -424,13 +434,13 @@ std::vector<float> run_block(BlockReplica& b, const std::vector<ep::EpRankHit>& 
             queue.clear();
             std::fill(bank_busy.begin(), bank_busy.end(), false);
         }
-        for (size_t k = 0; k < batch.size(); ++k) stage[size_t(bank_id) * 16 + k] = batch[k];   // copy engine
+        for (size_t k = 0; k < batch.size(); ++k) stage[size_t(bank_id) * stride + k] = batch[k];   // copy engine
         for (size_t k = 0; k < bh.size(); ++k) {
             const auto h = bh[k];
             const int row = brows[k];
             CHECK(batch[size_t(h.local_expert)] == hits[size_t(row)].local_expert);
             queue.push_back([&, h, row, bank_id] {
-                const int le = stage[size_t(bank_id) * 16 + size_t(h.local_expert)];
+                const int le = stage[size_t(bank_id) * stride + size_t(h.local_expert)];
                 out[size_t(row)] = expert_value(le, h.token_idx, hits[size_t(row)].slot_idx);
             });
         }
@@ -441,7 +451,7 @@ std::vector<float> run_block(BlockReplica& b, const std::vector<ep::EpRankHit>& 
             if ((split.used_prob_mask >> ps) & 1u) ++b.hazard_violations;
             split.used_prob_mask |= uint64_t{1} << ps;
             ++b.promotions;
-            const size_t dst = size_t(b.n_tier0) + ps, src = size_t(bank_id) * 16 + k;
+            const size_t dst = size_t(b.n_tier0) + ps, src = size_t(bank_id) * stride + k;
             queue.push_back([&, dst, src] { b.bank[dst] = stage[src]; });   // VRAM -> VRAM on the compute queue
             CHECK(b.lfu->slot_for(0, le) == ps);
         }
@@ -453,44 +463,68 @@ std::vector<float> run_block(BlockReplica& b, const std::vector<ep::EpRankHit>& 
 
 int test_probation() {
     int cases = 0;
-    CHECK(tier::dec_promote_threshold() == 4u);   // the .py unsets B70_MOE_DEC_PROMOTE
-    // Scenario: 8 local experts, 0 and 1 resident, 2 probation slots.
+    CHECK(tier::dec_promote_threshold() == 1u);   // Wave-23J default; the .py unsets B70_MOE_DEC_PROMOTE
+    const std::vector<int> two{kStage, kStage}, one{kStage};
+    // Wave-23J default threshold 1: the first staged hit promotes into the LRU slot, the next call hits it.
     {
         ++cases;
         BlockReplica b = make_block(8, {0, 1}, 2);
         const auto hit = [](int token, int slot, int le) { return ep::EpRankHit{token, slot, le, 0.25f}; };
         auto& lfu = *b.lfu;
-        (void)run_block(b, {hit(0, 0, 5), hit(1, 0, 5), hit(2, 0, 5)}, {16, 16});
+        auto out = run_block(b, {hit(0, 0, 5)}, two);
+        CHECK(lfu.score(0, 5) == 1 && lfu.slot_for(0, 5) == 0 && b.promotions == 1 && b.prob_hits == 0);
+        CHECK(out[0] == expert_value(5, 0, 0));
+        out = run_block(b, {hit(0, 1, 5), hit(1, 0, 6)}, two);   // 5 hits probation, 6 takes the free slot 1
+        CHECK(b.prob_hits == 1 && lfu.slot_for(0, 6) == 1 && b.promotions == 2);
+        CHECK(out[0] == expert_value(5, 0, 1) && out[1] == expert_value(6, 1, 0));
+        out = run_block(b, {hit(0, 0, 7)}, two);   // LRU (5's slot 0) is evicted for 7
+        CHECK(lfu.slot_for(0, 7) == 0 && lfu.slot_for(0, 5) == kNoSlot && lfu.slot_for(0, 6) == 1);
+        CHECK(out[0] == expert_value(7, 0, 0) && b.promotions == 3);
+        // Both slots read by this call: the miss 4 is not promoted (hazard guard), even at threshold 1.
+        out = run_block(b, {hit(0, 0, 7), hit(0, 1, 6), hit(1, 0, 4)}, two);
+        CHECK(b.promotions == 3 && lfu.slot_for(0, 4) == kNoSlot && b.hazard_violations == 0);
+        CHECK(out[0] == expert_value(7, 0, 0) && out[1] == expert_value(6, 0, 1) && out[2] == expert_value(4, 1, 0));
+        // Tier-0 experts are never promoted.
+        (void)run_block(b, {hit(0, 0, 0)}, two);
+        CHECK(lfu.slot_for(0, 0) == kNoSlot && !lfu.should_promote(0, 0, tier::TierKind::Tier0Vram));
+    }
+    // Scenario: 8 local experts, 0 and 1 resident, 2 probation slots, explicit threshold 4 (multi-hit promotion).
+    {
+        ++cases;
+        BlockReplica b = make_block(8, {0, 1}, 2, 4u);
+        const auto hit = [](int token, int slot, int le) { return ep::EpRankHit{token, slot, le, 0.25f}; };
+        auto& lfu = *b.lfu;
+        (void)run_block(b, {hit(0, 0, 5), hit(1, 0, 5), hit(2, 0, 5)}, two);
         CHECK(lfu.score(0, 5) == 3 && lfu.slot_for(0, 5) == kNoSlot && b.promotions == 0);
-        (void)run_block(b, {hit(0, 0, 5)}, {16, 16});   // score 4 == DEC_PROMOTE: promoted into the empty slot 0
+        (void)run_block(b, {hit(0, 0, 5)}, two);   // score 4 == threshold: promoted into the empty slot 0
         CHECK(lfu.slot_for(0, 5) == 0 && b.promotions == 1);
-        auto out = run_block(b, {hit(0, 1, 5), hit(0, 2, 0)}, {16, 16});
+        auto out = run_block(b, {hit(0, 1, 5), hit(0, 2, 0)}, two);
         CHECK(out[0] == expert_value(5, 0, 1) && out[1] == expert_value(0, 0, 2) && b.prob_hits == 1);
-        for (int k = 0; k < 4; ++k) (void)run_block(b, {hit(k, 0, 6)}, {16, 16});
+        for (int k = 0; k < 4; ++k) (void)run_block(b, {hit(k, 0, 6)}, two);
         CHECK(lfu.slot_for(0, 6) == 1 && b.promotions == 2);
         // 7 reaches the threshold while 5 is read: the LRU slot (6's) is evicted, 5's slot is untouched.
-        out = run_block(b, {hit(0, 0, 5), hit(0, 1, 7), hit(1, 1, 7), hit(2, 1, 7), hit(3, 1, 7)}, {16, 16});
+        out = run_block(b, {hit(0, 0, 5), hit(0, 1, 7), hit(1, 1, 7), hit(2, 1, 7), hit(3, 1, 7)}, two);
         CHECK(lfu.slot_for(0, 7) == 1 && lfu.slot_for(0, 6) == kNoSlot && lfu.slot_for(0, 5) == 0);
         CHECK(out[0] == expert_value(5, 0, 0) && out[1] == expert_value(7, 0, 1) && out[4] == expert_value(7, 3, 1));
         // Hazard guard: both slots read by this call -> the hot miss 4 is not promoted (no eviction of a read slot).
         const uint64_t before = b.promotions;
         out = run_block(b, {hit(0, 0, 5), hit(0, 1, 7), hit(1, 0, 4), hit(2, 0, 4), hit(3, 0, 4), hit(4, 0, 4)},
-                        {16, 16});
+                        two);
         CHECK(b.promotions == before && lfu.slot_for(0, 4) == kNoSlot && lfu.slot_for(0, 5) == 0 &&
               lfu.slot_for(0, 7) == 1);
         CHECK(out[0] == expert_value(5, 0, 0) && out[1] == expert_value(7, 0, 1) && out[5] == expert_value(4, 4, 0));
         // Next call without 5 and 7: 4 is promoted into the LRU slot.
-        (void)run_block(b, {hit(0, 0, 4)}, {16, 16});
+        (void)run_block(b, {hit(0, 0, 4)}, two);
         CHECK(lfu.slot_for(0, 4) != kNoSlot && b.promotions == before + 1);
         // Tier-0 experts are never promoted, however hot.
-        for (int k = 0; k < 8; ++k) (void)run_block(b, {hit(0, 0, 1)}, {16, 16});
+        for (int k = 0; k < 8; ++k) (void)run_block(b, {hit(0, 0, 1)}, two);
         CHECK(lfu.slot_for(0, 1) == kNoSlot && !lfu.should_promote(0, 1, tier::TierKind::Tier0Vram));
         // decay_half: 3 -> 1 keeps a cold expert out; step_dsv41_lfu halves exactly on the 256th call.
-        BlockReplica c = make_block(8, {}, 1);
-        (void)run_block(c, {hit(0, 0, 3), hit(1, 0, 3), hit(2, 0, 3)}, {16});
+        BlockReplica c = make_block(8, {}, 1, 4u);
+        (void)run_block(c, {hit(0, 0, 3), hit(1, 0, 3), hit(2, 0, 3)}, one);
         c.lfu->decay_half();
         CHECK(c.lfu->score(0, 3) == 1);
-        (void)run_block(c, {hit(0, 0, 3), hit(1, 0, 3)}, {16});
+        (void)run_block(c, {hit(0, 0, 3), hit(1, 0, 3)}, one);
         CHECK(c.lfu->score(0, 3) == 3 && c.lfu->slot_for(0, 3) == kNoSlot);
         tier::DecayedLfuTracker t(1, 4, 1);
         uint32_t steps = 0;
@@ -531,7 +565,7 @@ int test_probation() {
         std::vector<uint16_t> brows;
         size_t i = 0;
         std::vector<int> sizes;
-        const std::array<int, 3> caps{16, 16, 5};
+        const std::array<int, 3> caps{kStage, kStage, 5};
         size_t rows = 0;
         for (int bi = 0; i < sp.misses.size(); ++bi) {
             i = gd::next_dsv41_offload_batch(hits.data(), sp.misses, i, caps[size_t(bi % 3)], batch, bh, brows);
@@ -542,41 +576,58 @@ int test_probation() {
                 CHECK(bh[k].token_idx == hits[brows[k]].token_idx && bh[k].weight == hits[brows[k]].weight);
             }
         }
-        CHECK(sizes == std::vector<int>({16, 4}) && rows == hits.size());
+        CHECK(sizes == std::vector<int>({8, 8, 4}) && rows == hits.size());
         CHECK(throws([&] { (void)gd::next_dsv41_offload_batch(hits.data(), sp.misses, 0, 0, batch, bh, brows); }));
         const std::vector<ep::EpRankHit> bad{{0, 0, 32, 1.0f}};
         CHECK(throws([&] { gd::split_dsv41_offload_hits(bad.data(), 1, 32, no_t0.data(), 0, nullptr, sp); }));
     }
     // Random replica: every hit's output equals the all-resident value through promotions, evictions, decay and
-    // 1 / 2 / 3 staging banks, for the shapes of 1..8-card splits.
+    // 1 / 2 / 3 staging banks (kStage, plus a 5-expert borrow bank), for the shapes of 1..8-card splits, at the
+    // default threshold (1) and at 4.
     {
         std::mt19937 rng(22);
-        for (const int n_local : {384, 192, 128, 96, 77, 64, 55, 48}) {
-            for (const auto& caps : std::vector<std::vector<int>>{{16}, {16, 16}, {16, 16, 5}}) {
-                ++cases;
-                std::vector<int> resident;
-                for (int le = 0; le < n_local; ++le)
-                    if (rng() % 3 == 0) resident.push_back(le);
-                BlockReplica b = make_block(n_local, resident, 4);
-                std::vector<double> zipf(static_cast<size_t>(n_local));
-                for (int le = 0; le < n_local; ++le) zipf[size_t(le)] = 1.0 / double(1 + (le * 7919) % n_local);
-                std::discrete_distribution<int> pick(zipf.begin(), zipf.end());
-                for (int step = 0; step < 300; ++step) {
-                    const int M = (step % 10 == 0) ? 64 : 1 + int(rng() % 6);
-                    std::vector<ep::EpRankHit> hits;
-                    for (int m = 0; m < M; ++m)
-                        for (int k = 0; k < 6; ++k)
-                            if (rng() % 3 == 0) hits.push_back({m, k, pick(rng), 0.5f});
-                    if (hits.empty()) continue;
-                    const auto out = run_block(b, hits, caps);
-                    for (size_t j = 0; j < hits.size(); ++j)
-                        CHECK(out[j] == expert_value(hits[j].local_expert, hits[j].token_idx, hits[j].slot_idx));
-                    if (step == 150)
-                        for (int s = 0; s < b.n_prob; ++s) b.lfu->invalidate(size_t(s));
+        const std::vector<std::vector<int>> bank_sets{{kStage}, {kStage, kStage}, {kStage, kStage, 5}};
+        for (const uint32_t threshold : {tier::dec_promote_threshold(), 4u}) {
+            for (const int n_local : {384, 192, 128, 96, 77, 64, 55, 48}) {
+                for (const auto& caps : bank_sets) {
+                    ++cases;
+                    std::vector<int> resident;
+                    for (int le = 0; le < n_local; ++le)
+                        if (rng() % 3 == 0) resident.push_back(le);
+                    BlockReplica b = make_block(n_local, resident, 4, threshold);
+                    std::vector<double> zipf(static_cast<size_t>(n_local));
+                    for (int le = 0; le < n_local; ++le) zipf[size_t(le)] = 1.0 / double(1 + (le * 7919) % n_local);
+                    std::discrete_distribution<int> pick(zipf.begin(), zipf.end());
+                    for (int step = 0; step < 300; ++step) {
+                        const int M = (step % 10 == 0) ? 64 : 1 + int(rng() % 6);
+                        std::vector<ep::EpRankHit> hits;
+                        for (int m = 0; m < M; ++m)
+                            for (int k = 0; k < 6; ++k)
+                                if (rng() % 3 == 0) hits.push_back({m, k, pick(rng), 0.5f});
+                        if (hits.empty()) continue;
+                        const auto out = run_block(b, hits, caps);
+                        for (size_t j = 0; j < hits.size(); ++j)
+                            CHECK(out[j] == expert_value(hits[j].local_expert, hits[j].token_idx, hits[j].slot_idx));
+                        if (step == 150)
+                            for (int s = 0; s < b.n_prob; ++s) b.lfu->invalidate(size_t(s));
+                    }
+                    CHECK(b.promotions > 0 && b.prob_hits > 0 && b.hazard_violations == 0);
                 }
-                CHECK(b.promotions > 0 && b.prob_hits > 0 && b.hazard_violations == 0);
             }
         }
+    }
+    // Wave-23J: 20 distinct misses across 8/8/4 batches with 16 probation slots at default threshold 1 preserves
+    // all 16 earlier promotions across the third batch.
+    {
+        ++cases;
+        BlockReplica b = make_block(32, {}, 16, 1u);
+        std::vector<ep::EpRankHit> hits;
+        for (int m = 0; m < 20; ++m) hits.push_back({m, 0, m, 0.5f});
+        const auto out = run_block(b, hits, {kStage, kStage});
+        for (size_t j = 0; j < hits.size(); ++j) CHECK(out[j] == expert_value(hits[j].local_expert, int(j), 0));
+        CHECK(b.promotions == 16 && b.hazard_violations == 0);
+        for (int le = 0; le < 16; ++le)
+            CHECK(b.lfu->slot_for(0, uint32_t(le)) != kNoSlot);
     }
     return cases;
 }
@@ -585,7 +636,9 @@ int test_probation() {
 int test_budgets() {
     int cases = 0;
     const uint64_t slice = 3'153'920, max_single = 3 * slice;                       // ~9 MiB IQ2-class expert
-    const uint64_t bank = 16 * 3 * ((slice + 255) / 256 * 256), sub_out = 512ull * 6 * 5120 * 4;
+    const uint64_t bank = uint64_t(kStage) * 3 * ((slice + 255) / 256 * 256), sub_out = 512ull * 6 * 5120 * 4;
+    // Wave-23J: an 8-expert bank is half the pre-23J 16-expert bank.
+    CHECK(bank == 8 * 3 * ((slice + 255) / 256 * 256) && 2 * bank == 16 * 3 * ((slice + 255) / 256 * 256));
     const uint64_t ne = 6 * kGiB;
     // Two banks when they fit next to the non-expert bytes, the output buffer and one expert; else one.
     CHECK(gd::dsv41_offload_stage_banks(ne + 2 * bank + sub_out + max_single, ne, bank, sub_out, max_single) == 2);
@@ -614,39 +667,52 @@ int test_budgets() {
         CHECK(throws([&] { (void)gd::plan_dsv41_offload(1, f1.data(), n1.data(), e1.data(), s1.data(), max_single, 0,
                                                         mem, "0"); }));
     }
-    // Probation per block: auto picks 4 on real 2x / 4x budgets and scales down on tight caps; explicit is clamped.
+    // Probation per block (Wave-23J): auto keeps 1 slot per block when a .xeh profile ordered Tier 0 (if that fits
+    // 1/12 of the budget), and takes the largest n <= 16 within half the budget on a cold run; explicit counts are
+    // clamped to 16 and to the budget, whatever has_xeh says.
     {
         ++cases;
-        for (const uint64_t budget : {19 * kGiB, 23 * kGiB, 25 * kGiB, 30 * kGiB})
-            CHECK(gd::dsv41_probation_per_layer(-1, kLayers, max_single, budget) == 4);
+        const auto pp = [&](int req, uint64_t budget, bool xeh) {
+            return gd::dsv41_probation_per_layer(req, kLayers, max_single, budget, xeh);
+        };
         const uint64_t per = uint64_t(kLayers) * max_single;   // one slot in every block
-        CHECK(gd::dsv41_probation_per_layer(-1, kLayers, max_single, 12 * 4 * per) == 4);
-        CHECK(gd::dsv41_probation_per_layer(-1, kLayers, max_single, 12 * 4 * per - 1) == 3);
-        CHECK(gd::dsv41_probation_per_layer(-1, kLayers, max_single, 12 * 2 * per) == 2);
-        CHECK(gd::dsv41_probation_per_layer(-1, kLayers, max_single, 12 * per) == 1);
-        CHECK(gd::dsv41_probation_per_layer(-1, kLayers, max_single, 12 * per - 1) == 0);
-        CHECK(gd::dsv41_probation_per_layer(0, kLayers, max_single, 30 * kGiB) == 0);
-        CHECK(gd::dsv41_probation_per_layer(16, kLayers, max_single, 30 * kGiB) == 16);
-        CHECK(gd::dsv41_probation_per_layer(40, kLayers, max_single, 30 * kGiB) == 16);
-        CHECK(gd::dsv41_probation_per_layer(16, kLayers, max_single, 5 * per) == 5);
-        CHECK(gd::dsv41_probation_per_layer(3, kLayers, 0, 30 * kGiB) == 0);
-        CHECK(gd::dsv41_probation_per_layer(-1, 0, max_single, 30 * kGiB) == 0);
-        // plan_tiers accepts every count the helper returns.
-        for (const int req : {-1, 2, 16}) {
-            const uint64_t budget = 7 * per;
-            const int n = gd::dsv41_probation_per_layer(req, kLayers, max_single, budget);
-            std::vector<tier::ExpertDesc> d;
-            for (int il = 0; il < kLayers; ++il)
-                for (int le = 0; le < 20; ++le) {
-                    const uint64_t o = (uint64_t(il) * 20 + uint64_t(le)) * max_single;
-                    d.push_back({uint32_t(il), uint32_t(le), {0, o, slice}, {0, o + slice, slice},
-                                 {0, o + 2 * slice, slice}, gd::dsv41_offload_hotness(0, 20, le)});
-                }
-            CHECK(!throws([&] { (void)tier::plan_tiers(d, budget, 0, size_t(kLayers) * size_t(n)); }));
+        for (const uint64_t budget : {19 * kGiB, 23 * kGiB, 25 * kGiB, 30 * kGiB}) {
+            CHECK(pp(-1, budget, true) == 1);
+            CHECK(pp(-1, budget, false) == 16);
+            CHECK(gd::dsv41_probation_per_layer(-1, kLayers, max_single, budget) == 16);   // default: cold
         }
+        CHECK(pp(-1, 12 * per, true) == 1 && pp(-1, 12 * per - 1, true) == 0 && pp(-1, 0, true) == 0);
+        for (int k = 0; k <= 16; ++k) {
+            CHECK(pp(-1, 2 * uint64_t(k) * per, false) == k);
+            if (k) CHECK(pp(-1, 2 * uint64_t(k) * per - 1, false) == k - 1);
+        }
+        CHECK(pp(-1, 34 * per, false) == 16 && pp(-1, UINT64_MAX, false) == 16 && pp(-1, UINT64_MAX, true) == 1);
+        for (const bool xeh : {false, true}) {
+            CHECK(pp(0, 30 * kGiB, xeh) == 0);
+            CHECK(pp(16, 30 * kGiB, xeh) == 16);
+            CHECK(pp(40, 30 * kGiB, xeh) == 16);
+            CHECK(pp(16, 5 * per, xeh) == 5);
+            CHECK(gd::dsv41_probation_per_layer(3, kLayers, 0, 30 * kGiB, xeh) == 0);
+            CHECK(gd::dsv41_probation_per_layer(-1, 0, max_single, 30 * kGiB, xeh) == 0);
+        }
+        // plan_tiers accepts every count the helper returns.
+        for (const bool xeh : {false, true})
+            for (const uint64_t budget : {7 * per, 12 * per, 19 * per})
+                for (const int req : {-1, 2, 16}) {
+                    const int n = pp(req, budget, xeh);
+                    std::vector<tier::ExpertDesc> d;
+                    for (int il = 0; il < kLayers; ++il)
+                        for (int le = 0; le < 20; ++le) {
+                            const uint64_t o = (uint64_t(il) * 20 + uint64_t(le)) * max_single;
+                            d.push_back({uint32_t(il), uint32_t(le), {0, o, slice}, {0, o + slice, slice},
+                                         {0, o + 2 * slice, slice}, gd::dsv41_offload_hotness(0, 20, le)});
+                        }
+                    CHECK(!throws([&] { (void)tier::plan_tiers(d, budget, 0, size_t(kLayers) * size_t(n)); }));
+                }
     }
     // Borrow bank: as many experts as the two [chunk, 32768] FP32 buffers hold (gate + up in q, down in attn), at
-    // least 4, at most 16. A 512-row chunk holds 10 IQ2-class experts; a 64-row chunk none.
+    // least 4, at most max_slots (the graph passes kOffloadStageSlots). A 512-row chunk holds 10 IQ2-class experts; a
+    // 64-row chunk none.
     {
         ++cases;
         const auto ref = [](size_t q, size_t a, size_t gb, size_t ub, size_t db, int mx) {
@@ -668,6 +734,16 @@ int test_budgets() {
         const size_t exact4 = ((4 * slice + 255) & ~size_t(255)) + 4 * slice;
         CHECK(gd::dsv41_borrow_slots(exact4, 4 * slice, slice, slice, slice, 16) == 4);
         CHECK(gd::dsv41_borrow_slots(exact4 - 1, 4 * slice, slice, slice, slice, 16) == 0);
+        // The graph's cap (kStage = 8): a 512-row chunk borrows 8 IQ2-class experts, 4 is still the minimum.
+        CHECK(gd::dsv41_borrow_slots(buf512, buf512, slice, slice, slice, kStage) == kStage);
+        CHECK(gd::dsv41_borrow_slots(buf64, buf64, slice / 8, slice / 8, slice / 8, kStage) == kStage);
+        CHECK(gd::dsv41_borrow_slots(exact4, 4 * slice, slice, slice, slice, kStage) == 4);
+        CHECK(gd::dsv41_borrow_slots(exact4 - 1, 4 * slice, slice, slice, slice, kStage) == 0);
+        for (const size_t q : {buf64, buf512 / 3, buf512})
+            for (const size_t sl : {slice / 8, slice / 4, slice / 2, slice, slice + 77}) {
+                const int c = gd::dsv41_borrow_slots(q, q / 2, sl, sl + 13, sl, kStage);
+                CHECK(c == ref(q, q / 2, sl, sl + 13, sl, kStage) && c <= kStage && (c == 0 || c >= 4));
+            }
     }
     return cases;
 }
@@ -688,6 +764,15 @@ int test_pmin() {
     CHECK(r.active && r.lossless == 0.55f && r.balanced == 0.55f);
     r = resolve_offload_pmin(0.0f, true, false);
     CHECK(r.active && r.lossless == 0.75f && r.balanced == 0.75f);
+    // Wave-23J heavy-mid / moderate edge at 0.65 (was 0.62): 6x UD-Q3_K_XL near 0.625 stays heavy-mid.
+    for (const float f : {0.62f, 0.625f, 0.649f, std::nextafter(0.65f, 0.0f)}) {
+        r = resolve_offload_pmin(f, true, false);
+        CHECK(r.active && r.lossless == 0.55f && r.balanced == 0.55f && r.cum_p_min == 0.55f && r.min_nd == 0);
+    }
+    for (const float f : {0.65f, std::nextafter(0.65f, 1.0f), 0.667f}) {
+        r = resolve_offload_pmin(f, true, false);
+        CHECK(r.active && r.lossless == 0.55f && r.balanced == 0.55f && r.cum_p_min == 0.0f && r.min_nd == 1);
+    }
     CHECK(!resolve_offload_pmin(0.3f, false, false).active);
     r = resolve_offload_pmin(0.3f, true, true);   // user cutoffs keep lossless / balanced; cum_p_min / min_nd apply
     CHECK(r.active && !r.set_cutoffs && r.set_cum_p_min && r.set_min_nd);

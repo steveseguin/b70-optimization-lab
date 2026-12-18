@@ -48,12 +48,15 @@ namespace b70::dsv41_dspark {
 // draft row costs Tier-1 / Tier-2 expert traffic, so the drafter proposes only surer tokens. vram_frac is the share
 // of the routed-expert bytes in Tier 0:
 //   [0.99, 1] or NaN or < 0   unchanged (offload off: 0.50 / 0.30, cum_p_min 0, min_nd 1)
-//   [0.62, 0.99)  moderate    lossless 0.55 balanced 0.55 cum_p_min 0    min_nd 1   (4x UD-IQ2_XXS, 0.667)
-//   [0.50, 0.62)  heavy-mid   lossless 0.55 balanced 0.55 cum_p_min 0.55 min_nd 0   (6x UD-Q3_K_XL, 0.585)
+//   [0.65, 0.99)  moderate    lossless 0.55 balanced 0.55 cum_p_min 0    min_nd 1   (4x UD-IQ2_XXS, 0.667)
+//   [0.50, 0.65)  heavy-mid   lossless 0.55 balanced 0.55 cum_p_min 0.55 min_nd 0   (6x UD-Q3_K_XL, 0.585)
 //   [0, 0.50)     tight       lossless 0.75 balanced 0.75 cum_p_min 0    min_nd 0   (4x UD-Q3_K_XL, 0.369)
 // From the Wave-23I Phase-0 solo-GPU ABBA (ctx 8192, DSpark Q8_0, 0-ULP lossless) on the three named splits; the
-// band edges between them are policy, not measurements. min_nd 0 lets a block propose nothing, so the target runs
-// the anchor alone (M = 1) instead of verifying a draft it would likely reject.
+// band edges between them are policy, not measurements. Wave-23J moved the heavy-mid / moderate edge from 0.62 to
+// 0.65: the smaller staging banks and the .xeh-aware probation return VRAM to Tier 0, which is expected to lift
+// 6x UD-Q3_K_XL to a share of about 0.625 (a planning estimate, not a live measurement); that split stays in the
+// heavy-mid band it was measured in. min_nd 0 lets a block propose nothing, so the target runs the anchor alone
+// (M = 1) instead of verifying a draft it would likely reject.
 // B70_DSV41_OFFLOAD_{LOSSLESS,BALANCED,CUM}_PMIN and B70_DSV41_OFFLOAD_MIN_ND (0..5) replace a band's values. Each
 // knob yields independently to its explicit drafter setting: B70_DSV41_DSPARK_PMIN / _LOSSLESS_PMIN keep the
 // lossless / balanced cutoffs, B70_DSV41_DSPARK_CUM_PMIN keeps cum_p_min, B70_DSV41_DSPARK_MIN_ND (or
@@ -70,7 +73,7 @@ struct OffloadRegime {
 // The band for a vram_frac in [0, 0.99); see resolve_offload_pmin for the rest.
 inline OffloadRegime offload_regime(float vram_frac) noexcept {
     if (vram_frac < 0.50f) return {0.75f, 0.75f, 0.0f, 0};
-    if (vram_frac < 0.62f) return {0.55f, 0.55f, 0.55f, 0};
+    if (vram_frac < 0.65f) return {0.55f, 0.55f, 0.55f, 0};
     return {0.55f, 0.55f, 0.0f, 1};
 }
 

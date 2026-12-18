@@ -2,8 +2,9 @@
 """Wave-23I Track A gate: DeepSeek-V4.1-Flash-1214 offload-aware DSpark draft width, CPU only.
 
 Builds test_dsv41_w23i_offload_pmin_cpu.cpp host-only with g++ -O2 and with ASan/UBSan and runs both: the four
-Tier-0-share bands of resolve_offload_pmin (off >= 0.99 or NaN / negative; moderate [0.62, 0.99) 0.55/0.55 cum 0
-min_nd 1; heavy-mid [0.50, 0.62) 0.55/0.55 cum 0.55 min_nd 0; tight < 0.50 0.75/0.75 cum 0 min_nd 0) at every edge,
+Tier-0-share bands of resolve_offload_pmin (off >= 0.99 or NaN / negative; moderate [0.65, 0.99) 0.55/0.55 cum 0
+min_nd 1; heavy-mid [0.50, 0.65) 0.55/0.55 cum 0.55 min_nd 0 (edge 0.62 before Wave-23J); tight < 0.50 0.75/0.75
+cum 0 min_nd 0) at every edge,
 B70_DSV41_OFFLOAD_AUTO_PMIN=0, the per-knob user-override matrix, the B70_DSV41_OFFLOAD_* variables and their
 rejection of junk, and select_verify_proposals under each band (min_nd 0 empty drafts included) against an
 independent reference. Then one icpx -fsyntax-only -Werror pass of mla_moe_tu.cpp for BMG-G31, or an explicit

@@ -61,7 +61,8 @@ std::string thrown(F&& f) {
 
 bool same(float a, float b) { return std::memcmp(&a, &b, sizeof(float)) == 0; }
 
-// Independent band table, written from the Wave-23I brief (not from offload_regime).
+// Independent band table, written from the Wave-23I brief (not from offload_regime); Wave-23J moved the heavy-mid /
+// moderate edge from 0.62 to 0.65.
 struct Want {
     bool active;
     float lossless, balanced, cum;
@@ -69,7 +70,7 @@ struct Want {
 };
 Want expected_band(float f) {
     if (!(f >= 0.0f) || f >= 0.990f) return {false, 0.0f, 0.0f, 0.0f, 1};
-    if (f >= 0.620f) return {true, 0.55f, 0.55f, 0.0f, 1};
+    if (f >= 0.650f) return {true, 0.55f, 0.55f, 0.0f, 1};
     if (f >= 0.500f) return {true, 0.55f, 0.55f, 0.55f, 0};
     return {true, 0.75f, 0.75f, 0.0f, 0};
 }
@@ -77,7 +78,8 @@ Want expected_band(float f) {
 const float kFracs[] = {
     -kInf, -1.0f, -0.1f, -0.0f, 0.0f, std::nextafter(0.0f, 1.0f), 0.1f, 0.282f, 0.369f, 0.499f,
     std::nextafter(0.50f, 0.0f), 0.500f, std::nextafter(0.50f, 1.0f), 0.55f, 0.585f, 0.619f,
-    std::nextafter(0.62f, 0.0f), 0.620f, std::nextafter(0.62f, 1.0f), 0.667f, 0.9f, 0.989f,
+    std::nextafter(0.62f, 0.0f), 0.620f, std::nextafter(0.62f, 1.0f), 0.625f, 0.649f,
+    std::nextafter(0.65f, 0.0f), 0.650f, std::nextafter(0.65f, 1.0f), 0.667f, 0.9f, 0.989f,
     std::nextafter(0.99f, 0.0f), 0.990f, std::nextafter(0.99f, 1.0f), 0.999f, 1.0f, 1.5f, kInf, kNan,
 };
 
@@ -113,8 +115,15 @@ int test_bands() {
     CHECK(!ds::resolve_offload_pmin(1.0f, true, false).active);               // 6x UD-IQ2_XXS, offload off
     auto r = ds::resolve_offload_pmin(0.667f, true, false);                    // 4x UD-IQ2_XXS
     CHECK(r.lossless == 0.55f && r.balanced == 0.55f && r.cum_p_min == 0.0f && r.min_nd == 1);
-    r = ds::resolve_offload_pmin(0.585f, true, false);                         // 6x UD-Q3_K_XL
-    CHECK(r.lossless == 0.55f && r.balanced == 0.55f && r.cum_p_min == 0.55f && r.min_nd == 0);
+    for (float f : {0.585f, 0.625f}) {                                          // 6x UD-Q3_K_XL (23I, 23J est.)
+        r = ds::resolve_offload_pmin(f, true, false);
+        CHECK(r.lossless == 0.55f && r.balanced == 0.55f && r.cum_p_min == 0.55f && r.min_nd == 0);
+    }
+    // Wave-23J edge: 0.649 is heavy-mid, 0.65 is moderate.
+    r = ds::resolve_offload_pmin(0.649f, true, false);
+    CHECK(r.cum_p_min == 0.55f && r.min_nd == 0);
+    r = ds::resolve_offload_pmin(0.65f, true, false);
+    CHECK(r.lossless == 0.55f && r.balanced == 0.55f && r.cum_p_min == 0.0f && r.min_nd == 1);
     for (float f : {0.369f, 0.282f}) {                                          // 4x UD-Q3_K_XL, 2x UD-IQ2_XXS
         r = ds::resolve_offload_pmin(f, true, false);
         CHECK(r.lossless == 0.75f && r.balanced == 0.75f && r.cum_p_min == 0.0f && r.min_nd == 0);
@@ -129,7 +138,7 @@ int test_bands() {
 // ---- 2. Per-knob user overrides x offload variables -----------------------------------------------------------------
 int test_overrides() {
     int cases = 0;
-    const float fracs[] = {0.0f, 0.369f, 0.499f, 0.5f, 0.585f, 0.619f, 0.62f, 0.667f, 0.989f};
+    const float fracs[] = {0.0f, 0.369f, 0.499f, 0.5f, 0.585f, 0.619f, 0.62f, 0.625f, 0.649f, 0.65f, 0.667f, 0.989f};
     const char* const ll_vals[] = {nullptr, "", "0.6", "1"};
     const char* const bl_vals[] = {nullptr, "", "0.35", "0"};
     const char* const cum_vals[] = {nullptr, "", "0.4", "0"};

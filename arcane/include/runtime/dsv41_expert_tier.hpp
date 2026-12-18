@@ -822,9 +822,11 @@ private:
     }
 };
 
+// Decayed hits a staged expert needs before it takes a probation slot. Default 1 (Wave-23J, was 4): the first
+// staged hit promotes into the LRU slot; B70_MOE_DEC_PROMOTE overrides.
 inline uint32_t dec_promote_threshold() {
     const char* v = std::getenv("B70_MOE_DEC_PROMOTE");
-    return v ? uint32_t(detail::parse_uint(v, UINT32_MAX, "invalid B70_MOE_DEC_PROMOTE")) : 4u;
+    return v ? uint32_t(detail::parse_uint(v, UINT32_MAX, "invalid B70_MOE_DEC_PROMOTE")) : 1u;
 }
 
 // Owned by the decode scheduler. Call decay_half() at its chosen epoch boundary.

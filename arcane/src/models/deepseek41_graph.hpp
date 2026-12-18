@@ -616,6 +616,7 @@ struct Dsv41OffloadBudget {
 // the per-rank Tier-0 cap. host_gb: --moe-host-gb text (nullptr: B70_MOE_HOST_GB, else auto). In auto mode the
 // pools' bounce buffers (4 per rank, worker_bounce_bytes or at least max_single_expert each) come out of the Tier-1 budget
 // unless exact_needed is given and auto host RAM already covers 100% of total demand (0 Tier-2 bounce allocated).
+// Wave-23J (#530): with exact_needed only the ranks whose needed > 0 reserve bounce buffers; without it, all n do.
 // Wave-23H (#525): vram_expert stays the budget the pool receives; needed is what Tier 0 really leaves over after
 // the pool takes its probation slots out of that budget. exact_needed (per rank, optional): the bytes a dry
 // plan_tiers run left outside Tier 0 (includes packing slack); probation_bytes (optional): the probation slot bytes
@@ -670,17 +671,23 @@ inline Dsv41OffloadBudget plan_dsv41_offload(int n, const uint64_t* free_vram, c
     const bool auto_mode = !config || std::string_view(config) == "auto";
     uint64_t host = 0;
     if (auto_mode) {
-        const uint64_t per_worker = std::max(max_single_expert, worker_bounce_bytes);
-        const unsigned __int128 br128 = static_cast<unsigned __int128>(uint64_t(n) * 4u) * per_worker;
-        if (br128 > UINT64_MAX) throw std::overflow_error("DeepSeek41 offload: bounce reserve overflow");
-        const uint64_t br = uint64_t(br128);
         const uint64_t raw_cap = dsv41_tier::plan_tier1_host_bytes(UINT64_MAX, mem, "auto");
         if (exact_needed && raw_cap >= total) {
             p.bounce_reserve = 0;
             host = total;
         } else {
+            // Wave-23J (#530): a pool allocates its 4 worker bounce buffers only when its rank streams from Tier 2,
+            // which needs Tier-0 leftovers. With exact_needed, only ranks left with demand reserve bounce (a fully
+            // resident rank builds no pool); without it, every rank reserves (pre-#530 behaviour).
+            int demand_ranks = 0;
+            if (exact_needed)
+                for (int r = 0; r < n; ++r) demand_ranks += p.needed[size_t(r)] > 0 ? 1 : 0;
+            const uint64_t reserve_ranks = exact_needed ? uint64_t(demand_ranks) : uint64_t(n);
+            const uint64_t per_worker = std::max(max_single_expert, worker_bounce_bytes);
+            const unsigned __int128 br128 = static_cast<unsigned __int128>(reserve_ranks * 4u) * per_worker;
+            if (br128 > UINT64_MAX) throw std::overflow_error("DeepSeek41 offload: bounce reserve overflow");
             host = std::min(total, raw_cap);
-            p.bounce_reserve = br;
+            p.bounce_reserve = uint64_t(br128);
             host = host > p.bounce_reserve ? host - p.bounce_reserve : 0;
         }
     } else {
@@ -856,20 +863,29 @@ inline uint32_t dsv41_xeh_raw_score(const dsv41_tier::XehProfile* xeh, int il, u
                                                                                    : 0u;
 }
 
-// Probation slots per block (B70_DSV41_PROBATION_PER_LAYER: -1 auto, else 0..16). Auto: the largest of 4, 3, 2, 1
-// whose slots in every block take at most 1/12 of the rank's Tier-0 budget. An explicit count is lowered until the
-// slots fit the budget at all (plan_tiers rejects more).
-inline int dsv41_probation_per_layer(int requested, int layers, uint64_t max_single, uint64_t vram_budget) {
+// Probation slots per block (B70_DSV41_PROBATION_PER_LAYER: -1 auto, else 0..16). An explicit count is lowered until
+// the slots fit the budget at all (plan_tiers rejects more). Auto (Wave-23J) depends on whether a .xeh profile
+// ordered Tier 0 (has_xeh):
+//   warm (.xeh loaded): 1 slot per block if those slots take at most 1/12 of the rank's Tier-0 budget, else 0. The
+//     profile already put the hot experts in permanent Tier 0, so the VRAM goes back there; one LRU slot per block
+//     still absorbs bursts.
+//   cold (no profile): the largest n in [0, 16] whose slots take at most half the budget, so the probation cache
+//     can learn the traffic the cold striped order does not know.
+// fits(n, cap) is layers * n * max_single <= cap, evaluated without overflow.
+inline int dsv41_probation_per_layer(int requested, int layers, uint64_t max_single, uint64_t vram_budget,
+                                     bool has_xeh = false) {
     if (layers <= 0 || !max_single) return 0;
-    const auto fits = [&](int n, uint64_t cap) { return uint64_t(layers) * uint64_t(n) * max_single <= cap; };
+    const auto fits = [&](int n, uint64_t cap) {
+        return n <= 0 || max_single <= cap / (uint64_t(layers) * uint64_t(n));
+    };
     if (requested >= 0) {
         int n = std::min(requested, 16);
         while (n > 0 && !fits(n, vram_budget)) --n;
         return n;
     }
-    for (const int n : {4, 3, 2, 1})
-        if (fits(n, vram_budget / 12)) return n;
-    return 0;
+    if (has_xeh) return fits(1, vram_budget / 12) ? 1 : 0;
+    const uint64_t slots_half = (vram_budget / 2) / max_single / uint64_t(layers);
+    return int(std::min<uint64_t>(16u, slots_half));
 }
 
 // Double-buffered staging: two banks when they fit next to the non-expert bytes, the compact-output buffer and one
@@ -981,9 +997,9 @@ inline size_t next_dsv41_offload_batch(const dsv41_ep::EpRankHit* hits, const st
 }
 
 // Promote a just-staged expert into the LRU probation slot when its decayed hit count reached the threshold
-// (B70_MOE_DEC_PROMOTE, default 4). A slot in used_mask (read by this call's resident hits, or filled earlier in
-// this call) is never evicted. Returns the assigned slot or no_slot; the caller copies the expert and adds the slot
-// to used_mask (and invalidates it if the copy fails).
+// (B70_MOE_DEC_PROMOTE, default 1 since Wave-23J: the first staged hit promotes). A slot in used_mask (read by this
+// call's resident hits, or filled earlier in this call) is never evicted. Returns the assigned slot or no_slot; the
+// caller copies the expert and adds the slot to used_mask (and invalidates it if the copy fails).
 inline size_t pick_dsv41_promotion(dsv41_tier::DecayedLfuTracker& lfu, uint32_t le, dsv41_tier::TierKind tier,
                                    uint64_t used_mask) {
     constexpr size_t none = dsv41_tier::DecayedLfuTracker::no_slot;
@@ -1423,7 +1439,10 @@ class DeepSeek41Graph final : public ModelGraph {
         uint64_t t0_hits = 0, prob_hits = 0, miss_hits = 0, staged_experts = 0, promotions = 0, batches = 0,
                  borrow_batches = 0;
     };
-    static constexpr int kOffloadStageSlots = 16;
+    // Wave-23J: 8 experts per staging bank (was 16), half the staging VRAM per rank for Tier 0; the two banks still
+    // double-buffer, and the prefill borrow bank (dsv41_borrow_slots, at least 4) is capped at the same count.
+    static constexpr int kOffloadStageSlots = 8;
+    static_assert(kOffloadStageSlots >= 4, "dsv41_borrow_slots needs at least 4 experts per bank");
     std::array<OffloadRank, dsv41_graph_detail::kMaxRanks> offload_{};
     // Wave-22V: --prefill-borrow (prefill misses may also stage into a free attention buffer, a third bank),
     // the opt-in raw-GGUF Balanced decode misses (output differs from the repacked path: off by default), and the
@@ -2817,7 +2836,8 @@ class DeepSeek41Graph final : public ModelGraph {
                     descs[i].push_back({uint32_t(il), ge, slice(tg[size_t(il)]), slice(tu[size_t(il)]),
                                         slice(td[size_t(il)]), dsv41_offload_hotness(raw, n_local, le)});
                 }
-            prob_pl[i] = dsv41_probation_per_layer(prob_req, kLayers, max_single, vram.vram_expert[i]);
+            prob_pl[i] = dsv41_probation_per_layer(prob_req, kLayers, max_single, vram.vram_expert[i],
+                                                   xeh_loaded_.has_value());
             prob_bytes[i] = uint64_t(kLayers) * uint64_t(prob_pl[i]) * uint64_t(max_single);
             const auto dry = dsv41_tier::plan_tiers(descs[i], size_t(vram.vram_expert[i]), 0,
                                                     size_t(kLayers) * size_t(prob_pl[i]));

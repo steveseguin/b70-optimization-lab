@@ -107,9 +107,10 @@ struct Sim {
 
 enum class Mode { Legacy, ProbationOnly, Exact };
 
-// Mirrors DeepSeek41Graph::plan_offload (Wave-23H) on metadata only.
+// Mirrors DeepSeek41Graph::plan_offload (Wave-23H) on metadata only. has_xeh: a .xeh profile was loaded (Wave-23J
+// auto probation: 1 slot per block warm, up to 16 within half the budget cold).
 Sim simulate(const std::vector<Rank>& ranks, const tier::MemInfoSnapshot& mem, const char* host_gb, int prob_req,
-             Mode mode, uint64_t tier0_cap = 0) {
+             Mode mode, uint64_t tier0_cap = 0, bool has_xeh = false) {
     const int n = int(ranks.size());
     std::array<uint64_t, 8> fv{}, ne{}, fe{}, st{};
     uint64_t max_single = 0;
@@ -125,7 +126,7 @@ Sim simulate(const std::vector<Rank>& ranks, const tier::MemInfoSnapshot& mem, c
     for (int r = 0; r < n; ++r) {
         const size_t i = size_t(r);
         if (!s.vram.offloads[i]) continue;
-        s.prob_pl[i] = gd::dsv41_probation_per_layer(prob_req, kLayers, max_single, s.vram.vram_expert[i]);
+        s.prob_pl[i] = gd::dsv41_probation_per_layer(prob_req, kLayers, max_single, s.vram.vram_expert[i], has_xeh);
         s.prob_bytes[i] = uint64_t(kLayers) * uint64_t(s.prob_pl[i]) * max_single;
         const auto dry = tier::plan_tiers(ranks[i].descs, size_t(s.vram.vram_expert[i]), 0,
                                           size_t(kLayers) * size_t(s.prob_pl[i]));
@@ -174,10 +175,11 @@ int test_planner() {
     for (int r = 0; r < 4; ++r) r4.push_back(make_rank(64, uniform, 33 * kGiB, 2 * kGiB, 1 * kGiB));
     for (const auto& r : r4) CHECK(r.full() == 40 * kGiB);
     {
-        // Auto probation: 4 per block (40 * 4 * 16 MiB = 2.5 GiB = 30 GiB / 12). Legacy asks 40 GiB, Tier 0 leaves 50.
-        const Sim legacy = simulate(r4, big, "64", -1, Mode::Legacy);
-        const Sim exact = simulate(r4, big, "64", -1, Mode::Exact);
-        const Sim prob = simulate(r4, big, "64", -1, Mode::ProbationOnly);
+        // 4 probation slots per block (40 * 4 * 16 MiB = 2.5 GiB = 30 GiB / 12; the pre-Wave-23J auto count, now
+        // explicit). Legacy asks 40 GiB, Tier 0 leaves 50. Warm / cold auto sizing: the next block.
+        const Sim legacy = simulate(r4, big, "64", 4, Mode::Legacy);
+        const Sim exact = simulate(r4, big, "64", 4, Mode::Exact);
+        const Sim prob = simulate(r4, big, "64", 4, Mode::ProbationOnly);
         cases += 3;
         for (const Sim* s : {&legacy, &exact, &prob}) check_common(r4, *s);
         for (size_t i = 0; i < 4; ++i) {
@@ -198,8 +200,34 @@ int test_planner() {
                     (unsigned long long)(exact.needed_total / kGiB), exact.tier1_experts, exact.tier2_experts);
     }
     {
+        // Wave-23J auto probation on the same 30 GiB Tier-0 budgets. Warm (.xeh loaded): 1 slot per block
+        // (640 MiB), 10.625 GiB exact need per rank, all of it in Tier 1. Cold: 16 per block (24 fit in half the
+        // budget, capped at 16) = 10 GiB of probation, 20 GiB exact need per rank; a 64 GiB cap spills 16 GiB.
+        const Sim warm = simulate(r4, big, "64", -1, Mode::Exact, 0, true);
+        const Sim cold = simulate(r4, big, "64", -1, Mode::Exact, 0, false);
+        const Sim dflt = simulate(r4, big, "64", -1, Mode::Exact);
+        cases += 3;
+        for (const Sim* s : {&warm, &cold, &dflt}) check_common(r4, *s);
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK(warm.prob_pl[i] == 1 && warm.prob_bytes[i] == 640 * kMiB);
+            CHECK(warm.budget.needed[i] == 10 * kGiB + 640 * kMiB && warm.plans[i].tier2_experts == 0);
+            CHECK(warm.plans[i].tier0_bytes == 30 * kGiB - 640 * kMiB);
+            CHECK(cold.prob_pl[i] == 16 && cold.prob_bytes[i] == 10 * kGiB);
+            CHECK(cold.budget.needed[i] == 20 * kGiB && cold.plans[i].tier0_bytes == 20 * kGiB);
+            CHECK(cold.budget.host[i] == 16 * kGiB && cold.plans[i].tier2_experts == 256);
+            CHECK(dflt.prob_pl[i] == cold.prob_pl[i] && dflt.budget.needed[i] == cold.budget.needed[i]);
+        }
+        CHECK(warm.needed_total == 42 * kGiB + 512 * kMiB && warm.tier2_experts == 0);
+        CHECK(cold.needed_total == 80 * kGiB && cold.budget.host_total == 64 * kGiB && cold.tier2_experts == 1024);
+        // Warm vs cold: the warm run keeps 9 GiB more per rank in permanent Tier 0.
+        CHECK(warm.plans[0].tier0_bytes - cold.plans[0].tier0_bytes == 9 * kGiB + 384 * kMiB);
+        std::printf("W23J auto probation 64 GiB: warm 1/block need %llu MiB tier2 %zu | cold 16/block need %llu MiB "
+                    "tier2 %zu\n", (unsigned long long)(warm.needed_total / kMiB), warm.tier2_experts,
+                    (unsigned long long)(cold.needed_total / kMiB), cold.tier2_experts);
+    }
+    {
         // A 40 GiB cap still spills: 10 GiB per rank, 160 experts per rank stream from Tier 2.
-        const Sim s = simulate(r4, big, "40", -1, Mode::Exact);
+        const Sim s = simulate(r4, big, "40", 4, Mode::Exact);
         ++cases;
         check_common(r4, s);
         CHECK(s.needed_total == 50 * kGiB && s.budget.host_total == 40 * kGiB);
@@ -207,9 +235,9 @@ int test_planner() {
         CHECK(s.tier2_experts == 640);
     }
     {
-        // prob = 0: exact == legacy (10 GiB per rank), everything fits Tier 1.
+        // prob = 0: exact == legacy (10 GiB per rank), everything fits Tier 1. (warm / cold: same with explicit 0)
         const Sim legacy = simulate(r4, big, "64", 0, Mode::Legacy);
-        const Sim exact = simulate(r4, big, "64", 0, Mode::Exact);
+        const Sim exact = simulate(r4, big, "64", 0, Mode::Exact, 0, true);
         cases += 2;
         check_common(r4, exact);
         for (size_t i = 0; i < 4; ++i) {
@@ -222,14 +250,14 @@ int test_planner() {
     {
         // 16 GiB host, auto: Tier 1 + the pools' bounce reserve stay within 2 GiB.
         const tier::MemInfoSnapshot small{16 * kGiB, 12 * kGiB};
-        const Sim s = simulate(r4, small, "auto", -1, Mode::Exact);
+        const Sim s = simulate(r4, small, "auto", 4, Mode::Exact);
         ++cases;
         check_common(r4, s);
         CHECK(s.budget.bounce_reserve == 4 * 4 * 16 * kMiB);
         CHECK(s.budget.host_total + s.budget.bounce_reserve <= 2 * kGiB);
         CHECK(s.budget.host_total == 2 * kGiB - s.budget.bounce_reserve);
         CHECK(s.needed_total == 50 * kGiB && s.tier2_experts > 0);
-        const Sim n = simulate(r4, small, nullptr, -1, Mode::Exact);  // B70_MOE_HOST_GB scrubbed by the runner
+        const Sim n = simulate(r4, small, nullptr, 4, Mode::Exact);  // B70_MOE_HOST_GB scrubbed by the runner
         ++cases;
         CHECK(n.budget.host_total == s.budget.host_total);
     }
@@ -240,14 +268,14 @@ int test_planner() {
         std::vector<Rank> rh;
         rh.push_back(make_rank(64, mixed, 33 * kGiB + 7 * kMiB, 2 * kGiB, 1 * kGiB));
         rh.push_back(make_rank(64, mixed, 31 * kGiB + 13 * kMiB, 2 * kGiB, 1 * kGiB));
-        const Sim exact = simulate(rh, big, "1000", -1, Mode::Exact);
-        const Sim prob = simulate(rh, big, "1000", -1, Mode::ProbationOnly);
+        const Sim exact = simulate(rh, big, "1000", 2, Mode::Exact);
+        const Sim prob = simulate(rh, big, "1000", 2, Mode::ProbationOnly);
         cases += 2;
         check_common(rh, exact);
         check_common(rh, prob);
         for (size_t i = 0; i < 2; ++i) {
             const uint64_t perm = exact.budget.vram_expert[i] - exact.prob_bytes[i];
-            CHECK(exact.prob_pl[i] == 2);  // 40 * 2 * 24 MiB <= budget / 12 < 40 * 3 * 24 MiB
+            CHECK(exact.prob_pl[i] == 2);  // explicit (the pre-23J auto: 40 * 2 * 24 MiB <= budget / 12)
             CHECK(exact.plans[i].tier0_bytes < perm);   // slack
             CHECK(exact.budget.needed[i] == rh[i].full() - exact.plans[i].tier0_bytes);
             CHECK(prob.budget.needed[i] == rh[i].full() - perm);
@@ -266,8 +294,11 @@ int test_planner() {
         rf.push_back(make_rank(64, uniform, 48 * kGiB, 2 * kGiB, 1 * kGiB));
         rf.push_back(make_rank(64, uniform, 33 * kGiB, 2 * kGiB, 1 * kGiB));
         const Sim s = simulate(rf, big, "64", -1, Mode::Exact);
-        ++cases;
+        const Sim w = simulate(rf, big, "64", -1, Mode::Exact, 0, true);
+        cases += 2;
         check_common(rf, s);
+        check_common(rf, w);
+        CHECK(!w.budget.offloads[0] && w.prob_pl[0] == 0 && w.prob_pl[1] == 1 && s.prob_pl[1] == 16);
         CHECK(!s.budget.offloads[0] && s.budget.offloads[1] && s.budget.active);
         std::array<uint64_t, 2> fv{48 * kGiB, 33 * kGiB}, ne{2 * kGiB, 2 * kGiB}, fe{40 * kGiB, 40 * kGiB},
             st{kGiB, kGiB}, pb{7 * kGiB, 2560 * kMiB}, ex{123 * kGiB, 12 * kGiB + 512 * kMiB};
@@ -309,7 +340,7 @@ int test_planner() {
     {
         // Auto mode with plenty of host RAM covers all exact demand -> 0 bounce reserve, 0 Tier-2 spill.
         const tier::MemInfoSnapshot huge{256 * kGiB, 240 * kGiB};
-        const Sim s = simulate(r4, huge, "auto", -1, Mode::Exact);
+        const Sim s = simulate(r4, huge, "auto", 4, Mode::Exact);
         ++cases;
         check_common(r4, s);
         CHECK(s.needed_total == 50 * kGiB && s.budget.bounce_reserve == 0);
