@@ -17,7 +17,8 @@ constexpr int kEngramCols = int(dsv41_engram::kCols);
 namespace dsv41_ep { constexpr int kHeadOwnerRank = 0; }
 namespace dsv41_dspark {
 inline constexpr float kTreeMinConfDefault = 0.0f;
-inline constexpr float kTreeMaxConfDefault = 0.85f;
+inline constexpr float kTreeMaxConfDefault = 0.70f;
+inline constexpr float kTreeMinAltProbDefault = 0.20f;
 struct DsparkTreeProposal {
     int M = 0, n_spine = 0;
     int32_t tok[dsv41_attn::kMaxTreeM]{};
@@ -72,7 +73,8 @@ struct Drafter {
         return cap;
     }
     int draft_tree(int32_t, int, int, int, int, dsv41_dspark::DsparkTreeProposal&, int32_t* = nullptr, int* = nullptr,
-                   float = dsv41_dspark::kTreeMaxConfDefault, float = dsv41_dspark::kTreeMinConfDefault) {
+                   float = dsv41_dspark::kTreeMaxConfDefault, float = dsv41_dspark::kTreeMinConfDefault,
+                   float = dsv41_dspark::kTreeMinAltProbDefault) {
         assert(false);
         return 0;
     }
@@ -88,6 +90,7 @@ struct Graph {
     int ddtree_branch_ = 2;
     float ddtree_max_conf_ = dsv41_dspark::kTreeMaxConfDefault;
     float ddtree_min_conf_ = dsv41_dspark::kTreeMinConfDefault;
+    float ddtree_min_alt_prob_ = dsv41_dspark::kTreeMinAltProbDefault;
     uint64_t ddtree_trees_ = 0, ddtree_branched_ = 0, ddtree_branch_wins_ = 0;
     bool verify_tree_active_ = false;
     dsv41_dspark::DsparkTreeProposal verify_tree_proposal_{};

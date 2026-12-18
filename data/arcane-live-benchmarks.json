@@ -1,10 +1,10 @@
 {
-  "version": "v2.3g",
-  "wave": "Wave-23G",
-  "timestamp_utc": "2026-12-18T18:07:00+00:00",
+  "version": "v2.3h",
+  "wave": "Wave-23H",
+  "timestamp_utc": "2026-12-18T20:12:00+00:00",
   "commit": null,
   "date": "2026-12-18",
-  "latest_receipt": "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -1144,6 +1144,14 @@
       "version": "v2.3g",
       "wave": "Wave-23G",
       "timestamp_utc": "2026-12-18T18:07:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json",
+      "sha256": "8867c400496f2ff040452aa0c82fae826b37a3f44bc522b18e168f8bb1e538f8",
+      "version": "v2.3h",
+      "wave": "Wave-23H",
+      "timestamp_utc": "2026-12-18T20:12:00+00:00",
       "commit": null
     }
   ],
@@ -11210,6 +11218,196 @@
         "ddtree_auto_disabled": true,
         "exact_parity_lossless": true
       }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_a_joyai_tokenizer_and_ci_527/live_6x_ud_iq2_xxs_10k_order_log",
+      "model": null,
+      "cards": "6x",
+      "mode": "lossless",
+      "metrics": {
+        "default_pf_tok_s": 377.26,
+        "ref_pf_tok_s": 264.01,
+        "default_dec_tok_s": 24.59,
+        "ref_dec_tok_s": 24.47
+      },
+      "checks": {
+        "offload_active": false,
+        "exact_parity_vs_no_cone_no_topk_no_cache": true,
+        "zero_split_digits": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_6x_ud_q3_k_xl_ro_xeh_abba/sp0_baseline",
+      "model": null,
+      "cards": "6x",
+      "mode": null,
+      "metrics": {
+        "lossless_a1_tok_s": 22.31,
+        "lossless_a2_tok_s": 22.3,
+        "lossless_mean_tok_s": 22.31,
+        "lossless_p512_a1_tok_s": 95.6,
+        "lossless_p512_a2_tok_s": 96.22,
+        "balanced_a1_tok_s": 22.04,
+        "balanced_a2_tok_s": 22.16,
+        "balanced_mean_tok_s": 22.1,
+        "balanced_p512_a1_tok_s": 394.56,
+        "balanced_p512_a2_tok_s": 394.61,
+        "balanced_p2048_a1_tok_s": 641.86,
+        "balanced_p2048_a2_tok_s": 645.79
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "xeh_immutable_verified": true,
+        "exact_parity_lossless": true,
+        "exact_parity_balanced": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_6x_ud_q3_k_xl_ro_xeh_abba/default_sp1",
+      "model": null,
+      "cards": "6x",
+      "mode": null,
+      "metrics": {
+        "lossless_b1_tok_s": 24.13,
+        "lossless_b2_tok_s": 24.19,
+        "lossless_mean_tok_s": 24.16,
+        "lossless_p512_b1_tok_s": 96.51,
+        "lossless_p512_b2_tok_s": 95.55,
+        "balanced_b1_tok_s": 24.0,
+        "balanced_b2_tok_s": 23.88,
+        "balanced_mean_tok_s": 23.94,
+        "balanced_p512_b1_tok_s": 411.57,
+        "balanced_p512_b2_tok_s": 402.4,
+        "balanced_p2048_b1_tok_s": 658.39,
+        "balanced_p2048_b2_tok_s": 647.53
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "xeh_immutable_verified": true,
+        "exact_parity_lossless": true,
+        "exact_parity_balanced": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_4x_ud_iq2_xxs_chat/sp0",
+      "model": null,
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 19.99,
+        "lossless_code_tok_s": 18.35,
+        "lossless_math_tok_s": 26.91,
+        "lossless_prose_tok_s": 14.72,
+        "lossless_p512_tok_s": 180.07,
+        "balanced_mean_tok_s": 20.51,
+        "balanced_code_tok_s": 19.39,
+        "balanced_math_tok_s": 26.9,
+        "balanced_prose_tok_s": 15.23,
+        "balanced_p512_tok_s": 286.58
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_4x_ud_iq2_xxs_chat/sp1_default",
+      "model": null,
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 21.87,
+        "lossless_code_tok_s": 19.87,
+        "lossless_math_tok_s": 29.45,
+        "lossless_prose_tok_s": 16.3,
+        "lossless_p512_tok_s": 184.13,
+        "balanced_mean_tok_s": 22.29,
+        "balanced_code_tok_s": 20.85,
+        "balanced_math_tok_s": 29.12,
+        "balanced_prose_tok_s": 16.9,
+        "balanced_p512_tok_s": 284.07
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_4x_ud_iq2_xxs_chat/stress_3x_repeat_lossless_sp1",
+      "model": null,
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "run0_tok_s": 21.84,
+        "run1_tok_s": 21.68,
+        "run2_tok_s": 21.85
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "exact_parity_lossless": true,
+        "exact_parity_all": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_4x_ud_q3_k_xl_chat/sp0",
+      "model": null,
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 5.84,
+        "lossless_p512_tok_s": 57.11,
+        "balanced_mean_tok_s": 6.1,
+        "balanced_p512_tok_s": 88.52
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_4x_ud_q3_k_xl_chat/sp1_default",
+      "model": null,
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 6.33,
+        "lossless_p512_tok_s": 58.43,
+        "balanced_mean_tok_s": 6.59,
+        "balanced_p512_tok_s": 90.27
+      },
+      "checks": {
+        "offload_active": true,
+        "ddtree_auto_disabled": true,
+        "exact_parity_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_6x_ud_iq2_xxs_default_sanity",
+      "model": null,
+      "cards": "6x",
+      "mode": null,
+      "metrics": {
+        "lossless_mean_tok_s": 56.05,
+        "lossless_code_tok_s": 48.95,
+        "lossless_math_tok_s": 83.22,
+        "lossless_prose_tok_s": 35.99,
+        "lossless_p512_tok_s": 283.66,
+        "balanced_mean_tok_s": 89.57,
+        "balanced_code_tok_s": 99.74,
+        "balanced_math_tok_s": 117.01,
+        "balanced_prose_tok_s": 51.94,
+        "balanced_p512_tok_s": 1391.3
+      },
+      "checks": {
+        "offload_active": false,
+        "exact_parity_vs_4x_lossless": true
+      }
     }
   ],
   "multimodal": {
@@ -11771,7 +11969,11 @@
         "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_a_ddtree_and_bf16_xmx_defaults/live_6x_ud_iq2_xxs_abba/ddtree0_baseline",
         "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_a_ddtree_and_bf16_xmx_defaults/live_6x_ud_iq2_xxs_abba/default_ddtree1_auto",
         "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_b_epn_p2p_fast_and_bf16_xmx_live/live_6x_ud_q3_k_xl_warm_xeh_abba/off_epn0_bf16xmx0",
-        "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_b_epn_p2p_fast_and_bf16_xmx_live/live_6x_ud_q3_k_xl_warm_xeh_abba/default_epn1_bf16xmx1"
+        "docs/release-notes/arcane-v2.3g-deepseek41-1214-ddtree-epn-p2p-bf16-xmx-receipts.json#/track_b_epn_p2p_fast_and_bf16_xmx_live/live_6x_ud_q3_k_xl_warm_xeh_abba/default_epn1_bf16xmx1",
+        "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_a_joyai_tokenizer_and_ci_527/live_6x_ud_iq2_xxs_10k_order_log",
+        "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_6x_ud_q3_k_xl_ro_xeh_abba/sp0_baseline",
+        "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_6x_ud_q3_k_xl_ro_xeh_abba/default_sp1",
+        "docs/release-notes/arcane-v2.3h-deepseek41-1214-joyai-tok-tier-planner-slice-par-receipts.json#/track_b_tier_planner_and_slice_par/live_6x_ud_iq2_xxs_default_sanity"
       ]
     },
     "128k": {

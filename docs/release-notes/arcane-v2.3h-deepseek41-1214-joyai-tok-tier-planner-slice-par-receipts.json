@@ -1,0 +1,199 @@
+{
+  "wave": "Wave-23H (Z208)",
+  "version": "arcane-v2.3h",
+  "timestamp_utc": "2026-12-18T20:12:00Z",
+  "status": "passed",
+  "journal_readable": true,
+  "total_new_gpu_faults": 0,
+  "benchmark_scope": "100% DeepSeek-V4.1-Flash-1214 (UD-IQ2_XXS 6x/4x & UD-Q3_K_XL 6x/4x + engram-MXFP8 + DSpark-Q8_0, plus #527 CI fix & #525 10K order-log test), isolated single-process GPU runs (! pgrep -x b70_engine && ! pgrep -x arcane), mode=lossless & mode=balanced, kv=f16, ctx=8192 (12288 for 10K).",
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "bytes": 197824880,
+    "sha256": "dec412f376bcb2674cca3a1766b8e06b9663a5ec0aed351b7d063ea065f5910c",
+    "tokenizer_path": "arcane/build/arcane_tokenizer",
+    "tokenizer_bytes": 338888,
+    "tokenizer_sha256": "4a0da0ad4981a619dc9e18ac4f6de066f009cf02931a3882d634b46cebf8a5f8",
+    "zeinfo_audit": "ZE_AUDIT: file=arcane/build/b70_engine zebins=53 total_kernels=4390 target_matched=0 target_bad=0 total_mem_spills=0"
+  },
+  "track_a_joyai_tokenizer_and_ci_527": {
+    "summary": "Fixed RED Linux CI (#527: added trailing ddtree_min_alt_prob_ arg in test_dsv41_w21x_prompt_lookup_cpu.cpp) and #525 Part 2 (mapped joyai-llm/deepseek-v3/hunyuan-dense/hy-v4/pre_max_digits()==3 in tokenizer.hpp to llama.cpp 3-stage pretokenizer splitting numbers into 1..3 digits and re-running Stage 3 inside both CJK/Kana matches and gaps).",
+    "files": [
+      "arcane/include/loaders/tokenizer.hpp",
+      "arcane/tests/test_dsv41_w21x_prompt_lookup_cpu.cpp",
+      "arcane/tests/test_dsv41_w23h_joyai_tokenizer_cpu.cpp",
+      "arcane/tests/test_dsv41_w23h_joyai_tokenizer_cpu.py",
+      ".github/workflows/repository-hygiene.yml"
+    ],
+    "audit_and_cpu_gates": "Claude Opus 5.5 read-only audit + Stage 3 gap/match refine fix verified: test_dsv41_w23h_joyai_tokenizer_cpu.py (Ran 4 tests in 4.924s OK, -O2 & ASan+UBSan, 582 cases x 4 profiles + real UD-IQ2_XXS GGUF tokens), test_shared_cpu (-O2 -Wall -Wextra PASS, 0 warnings), test_dsv41_w21x_prompt_lookup_cpu.py (Ran 3 tests in 130.345s OK, steps=1299, MLA_MOE_BMG_SYNTAX_OK, MLA_MOE_XELPG_SYNTAX_OK), test_tokenizer_pipe.py (Ran 4 tests OK), test_tok_segment_memo_405.py OK.",
+    "live_6x_ud_iq2_xxs_10k_order_log": {
+      "cards": "6x",
+      "offload_active": false,
+      "mode": "lossless",
+      "ctx": 12288,
+      "prompt_tokens_before": 10099,
+      "prompt_tokens_after": 8791,
+      "gen_n": 95,
+      "output_sha256": "ac0130400999d900",
+      "exact_parity_vs_no_cone_no_topk_no_cache": true,
+      "zero_split_digits": true,
+      "default_pf_tok_s": 377.26,
+      "ref_pf_tok_s": 264.01,
+      "pf_speedup_pct": 42.9,
+      "default_dec_tok_s": 24.59,
+      "ref_dec_tok_s": 24.47
+    }
+  },
+  "track_b_tier_planner_and_slice_par": {
+    "summary": "Fixed #525 Part 1 exact post-probation Tier-1 host-RAM sizing in plan_dsv41_offload (dry-run plan_tiers subtraction + worst_framed worker bounce budget + zero-bounce when host RAM covers full non-Tier0 offload) and added B70_DSV41_TIER2_SLICE_PAR=1 default 3-slice parallel O_DIRECT pread + synchronous NEO 26.44 per-slice pageable H2D bcs.memcpy+wait_and_throw.",
+    "files": [
+      "arcane/include/runtime/dsv41_expert_tier.hpp",
+      "arcane/src/models/deepseek41_graph.hpp",
+      "arcane/tests/test_dsv41_w23h_tier_planner_slice_par_cpu.cpp",
+      "arcane/tests/test_dsv41_w23h_tier_planner_slice_par_cpu.py",
+      ".github/workflows/repository-hygiene.yml"
+    ],
+    "audit_and_cpu_gates": "Codex Astra 6.3 read-only audit + 5 findings resolved; NEO 26.44 chained-pageable-H2D barrier race hardened via synchronous per-copy wait_and_throw under copy_mutex. Post-fix gates: test_dsv41_w23h_tier_planner_slice_par_cpu.py (583/583 checks 0 failures, -O2 & ASan+UBSan, #525 64 GiB legacy need 40 GiB tier2 640 -> exact need 50 GiB tier1 3200 tier2 0, real O_DIRECT /tmp & /mnt/fast-ai/tmp buffered_reads=0 fallback_events=0), test_dsv41_w22u_graph_plan_cpu.py (85295/85295, -O2 & ASan+UBSan, BMG & Xe-LPG syntax OK), test_dsv41_w22v_offload_velocity_cpu.py (788911/788911), test_dsv41_expert_tier_cpu.py (3953/3953), test_dsv41_w23f_odirect_tier2_cpu.py (335/335), analyze_arcane_tu_coupling.py --check (0 violations).",
+    "live_6x_ud_q3_k_xl_ro_xeh_abba": {
+      "cards": "6x",
+      "offload_active": true,
+      "ddtree_auto_disabled": true,
+      "xeh_path": "/tmp/w23h_q3_ro.xeh",
+      "xeh_immutable_verified": true,
+      "exact_parity_lossless": true,
+      "exact_parity_balanced": true,
+      "buffered_reads": 0,
+      "fallbacks": 0,
+      "sp0_baseline": {
+        "cards": "6x",
+        "direct_reads_a1": 25419,
+        "direct_reads_a2": 25386,
+        "lossless_a1_tok_s": 22.31,
+        "lossless_a2_tok_s": 22.30,
+        "lossless_mean_tok_s": 22.31,
+        "lossless_p512_a1_tok_s": 95.60,
+        "lossless_p512_a2_tok_s": 96.22,
+        "balanced_a1_tok_s": 22.04,
+        "balanced_a2_tok_s": 22.16,
+        "balanced_mean_tok_s": 22.10,
+        "balanced_p512_a1_tok_s": 394.56,
+        "balanced_p512_a2_tok_s": 394.61,
+        "balanced_p2048_a1_tok_s": 641.86,
+        "balanced_p2048_a2_tok_s": 645.79
+      },
+      "default_sp1": {
+        "cards": "6x",
+        "direct_reads_b1": 25449,
+        "direct_reads_b2": 25386,
+        "lossless_b1_tok_s": 24.13,
+        "lossless_b2_tok_s": 24.19,
+        "lossless_mean_tok_s": 24.16,
+        "lossless_delta_pct": 8.32,
+        "lossless_p512_b1_tok_s": 96.51,
+        "lossless_p512_b2_tok_s": 95.55,
+        "balanced_b1_tok_s": 24.00,
+        "balanced_b2_tok_s": 23.88,
+        "balanced_mean_tok_s": 23.94,
+        "balanced_delta_pct": 8.33,
+        "balanced_p512_b1_tok_s": 411.57,
+        "balanced_p512_b2_tok_s": 402.40,
+        "balanced_p2048_b1_tok_s": 658.39,
+        "balanced_p2048_b2_tok_s": 647.53
+      }
+    },
+    "live_4x_ud_iq2_xxs_chat": {
+      "cards": "4x",
+      "offload_active": true,
+      "ddtree_auto_disabled": true,
+      "exact_parity_lossless": true,
+      "direct_reads": 65244,
+      "buffered_reads": 0,
+      "fallbacks": 0,
+      "sp0": {
+        "cards": "4x",
+        "lossless_mean_tok_s": 19.99,
+        "lossless_code_tok_s": 18.35,
+        "lossless_math_tok_s": 26.91,
+        "lossless_prose_tok_s": 14.72,
+        "lossless_p512_tok_s": 180.07,
+        "balanced_mean_tok_s": 20.51,
+        "balanced_code_tok_s": 19.39,
+        "balanced_math_tok_s": 26.90,
+        "balanced_prose_tok_s": 15.23,
+        "balanced_p512_tok_s": 286.58
+      },
+      "sp1_default": {
+        "cards": "4x",
+        "lossless_mean_tok_s": 21.87,
+        "lossless_delta_pct": 9.40,
+        "lossless_code_tok_s": 19.87,
+        "lossless_math_tok_s": 29.45,
+        "lossless_prose_tok_s": 16.30,
+        "lossless_p512_tok_s": 184.13,
+        "balanced_mean_tok_s": 22.29,
+        "balanced_delta_pct": 8.68,
+        "balanced_code_tok_s": 20.85,
+        "balanced_math_tok_s": 29.12,
+        "balanced_prose_tok_s": 16.90,
+        "balanced_p512_tok_s": 284.07
+      },
+      "stress_3x_repeat_lossless_sp1": {
+        "cards": "4x",
+        "repeats": 3,
+        "exact_parity_all": true,
+        "run0_tok_s": 21.84,
+        "run1_tok_s": 21.68,
+        "run2_tok_s": 21.85,
+        "buffered_reads": 0,
+        "fallbacks": 0
+      }
+    },
+    "live_4x_ud_q3_k_xl_chat": {
+      "cards": "4x",
+      "offload_active": true,
+      "ddtree_auto_disabled": true,
+      "exact_parity_lossless": true,
+      "direct_reads": 116244,
+      "buffered_reads": 0,
+      "fallbacks": 0,
+      "sp0": {
+        "cards": "4x",
+        "lossless_mean_tok_s": 5.84,
+        "lossless_p512_tok_s": 57.11,
+        "balanced_mean_tok_s": 6.10,
+        "balanced_p512_tok_s": 88.52
+      },
+      "sp1_default": {
+        "cards": "4x",
+        "lossless_mean_tok_s": 6.33,
+        "lossless_delta_pct": 8.39,
+        "lossless_p512_tok_s": 58.43,
+        "balanced_mean_tok_s": 6.59,
+        "balanced_delta_pct": 8.03,
+        "balanced_p512_tok_s": 90.27
+      }
+    },
+    "live_6x_ud_iq2_xxs_default_sanity": {
+      "cards": "6x",
+      "offload_active": false,
+      "ddtree": 1,
+      "trees": 138,
+      "branched": 36,
+      "branch_wins": 5,
+      "exact_parity_vs_4x_lossless": true,
+      "lossless_mean_tok_s": 56.05,
+      "lossless_code_tok_s": 48.95,
+      "lossless_math_tok_s": 83.22,
+      "lossless_prose_tok_s": 35.99,
+      "lossless_p512_tok_s": 283.66,
+      "balanced_mean_tok_s": 89.57,
+      "balanced_code_tok_s": 99.74,
+      "balanced_math_tok_s": 117.01,
+      "balanced_prose_tok_s": 51.94,
+      "balanced_p512_tok_s": 1391.30
+    }
+  },
+  "track_c_status": {
+    "outcome": "deferred_to_wave23i",
+    "summary": "Deferred Kimi K3.1 Pro Card-5 probe to Wave-23I to close #525/#527 and ship Tier-1 planner + 3-slice parallel O_DIRECT cleanly."
+  }
+}

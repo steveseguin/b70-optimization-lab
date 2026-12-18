@@ -153,6 +153,14 @@ inline bool tier2_direct_enabled() {
     return !v || detail::parse_uint(v, 1, "B70_DSV41_TIER2_DIRECT expects 0 or 1") == 1;
 }
 
+// Wave-23H. B70_DSV41_TIER2_SLICE_PAR=1 (default) lets the caller stream Tier 2 per gate/up/down slice
+// (fetch_tier2_batch_slices: three work items per expert, double-buffered slots per worker). 0 keeps the
+// whole-expert span path. The pool honours both; the flag only tells the caller which one to use.
+inline bool tier2_slice_par_enabled() {
+    const char* v = std::getenv("B70_DSV41_TIER2_SLICE_PAR");
+    return !v || detail::parse_uint(v, 1, "B70_DSV41_TIER2_SLICE_PAR expects 0 or 1") == 1;
+}
+
 // Pool-wide read counters, one per pread that returned data. *_bytes count bytes transferred,
 // so direct_bytes includes frame padding. fallback_events counts direct reads finished buffered:
 // an EINVAL/EOPNOTSUPP rejection (which also disables direct reads on that shard) or a short
@@ -308,6 +316,18 @@ struct FetchRequest3 {
     int (*consume)(void* context, size_t expert_index, ExpertSpans data) noexcept = nullptr;
 };
 
+// Wave-23H per-slice form. part: 0 gate, 1 up, 2 down. data points into slot `slot` (0 or 1) of worker
+// `worker_id`'s bounce buffer (data() % 4096 == file_offset % 4096 for a streamed slice). Without a
+// wait_slot callback consume_slice must finish with the bytes before returning. With one, it may only
+// queue an asynchronous copy: the pool calls wait_slot(worker_id, slot) before it overwrites that slot
+// and before the worker leaves the batch, on success and on error alike.
+struct FetchSliceRequest {
+    size_t expert_index = 0;
+    void* context = nullptr;
+    int (*consume_slice)(void* context, size_t expert_index, int part, size_t worker_id, size_t slot,
+                         std::span<const uint8_t> data) noexcept = nullptr;
+};
+
 class Dsv41TieredExpertPool {
 public:
     // Injected readers follow pread's contract (no exceptions, errors via -1 and errno).
@@ -339,8 +359,15 @@ public:
                 frames = detail::checked_add(frames, framed_len(s));
             }
             // Spans need sum(frames). The contiguous layout never needs more (see stream()).
-            if (tier == TierKind::Tier2Nvme) bounce_bytes_ = std::max(bounce_bytes_, frames);
+            if (tier == TierKind::Tier2Nvme) {
+                bounce_bytes_ = std::max(bounce_bytes_, frames);
+                for (auto s : {e.gate, e.up, e.down}) max_slice_frame_ = std::max(max_slice_frame_, framed_len(s));
+            }
         }
+        // Wave-23H: each worker buffer also holds two per-slice slots. On DeepSeek sum(frames) ~ 3 * max slice
+        // frame, so the allocation equals bounce_bytes_ (no extra RAM). bounce_bytes() keeps reporting the
+        // whole-expert frame bound; bounce_alloc_bytes() is what each worker buffer really holds.
+        bounce_alloc_bytes_ = std::max(bounce_bytes_, detail::checked_add(max_slice_frame_, max_slice_frame_));
         for (size_t i = 0; i < paths.size(); ++i)
             if (used[i]) shards_[i].open(paths[i], direct[i]);
 
@@ -350,7 +377,7 @@ public:
             return;
         }
         for (size_t i = 0; i < workers; ++i)
-            bounce_.push_back(detail::allocate(kDirectAlign, bounce_bytes_));
+            bounce_.push_back(detail::allocate(kDirectAlign, bounce_alloc_bytes_));
         // The submitting thread is worker 0. All other workers live for the lifetime of the pool.
         try {
             for (size_t i = 1; i < workers; ++i) threads_.emplace_back([this, i] { worker(i); });
@@ -364,6 +391,8 @@ public:
     const TierPlan& plan() const noexcept { return plan_; }
     size_t buffer_count() const noexcept { return bounce_.size(); }
     size_t bounce_bytes() const noexcept { return bounce_bytes_; }
+    size_t bounce_alloc_bytes() const noexcept { return bounce_alloc_bytes_; }
+    size_t max_slice_frame() const noexcept { return max_slice_frame_; }
 
     Tier2Stats tier2_stats() const noexcept {
         constexpr auto relaxed = std::memory_order_relaxed;
@@ -408,6 +437,15 @@ public:
     // Same workers and lock. No payload byte is copied or moved inside the pool.
     int fetch_tier2_batch_spans(std::span<const FetchRequest3> batch) { return submit_batch(batch); }
 
+    // Wave-23H: 3 * batch.size() slice items (expert-major, gate/up/down) taken dynamically by every
+    // worker (the caller is worker 0). Each worker alternates two slots of its bounce buffer when
+    // wait_slot is given, so slice i + 1 is read while the caller's copy of slice i is in flight.
+    // The first error stops new items; every worker still waits its busy slots before the call returns.
+    int fetch_tier2_batch_slices(std::span<const FetchSliceRequest> batch, void* wait_ctx = nullptr,
+                                 int (*wait_slot)(void* wait_ctx, size_t worker_id, size_t slot) noexcept = nullptr) {
+        return submit_batch(batch, wait_ctx, wait_slot);
+    }
+
 private:
     static constexpr size_t kMaxRead = size_t{1} << 30;  // a multiple of kDirectAlign
 
@@ -428,6 +466,11 @@ private:
     std::condition_variable ready_, done_;
     std::span<const FetchRequest> batch_;
     std::span<const FetchRequest3> spans_batch_;
+    std::span<const FetchSliceRequest> slices_batch_;
+    void* wait_ctx_ = nullptr;
+    int (*wait_slot_)(void*, size_t, size_t) noexcept = nullptr;
+    std::atomic<size_t> next_item_{0};
+    size_t max_slice_frame_ = 0, bounce_alloc_bytes_ = 0;
     std::atomic<int> error_{0};
     size_t generation_ = 0, pending_ = 0;
     bool stopping_ = false;
@@ -587,16 +630,25 @@ private:
     }
 
     template <class Request>
-    int submit_batch(std::span<const Request> batch) {
+    int submit_batch(std::span<const Request> batch, void* wait_ctx = nullptr,
+                     int (*wait_slot)(void*, size_t, size_t) noexcept = nullptr) {
         if (batch.empty()) return 0;
-        for (const auto& req : batch)
-            if (!req.consume || req.expert_index >= plan_.placement.size() ||
+        for (const auto& req : batch) {
+            bool has_consumer;
+            if constexpr (std::is_same_v<Request, FetchSliceRequest>) has_consumer = req.consume_slice != nullptr;
+            else has_consumer = req.consume != nullptr;
+            if (!has_consumer || req.expert_index >= plan_.placement.size() ||
                 plan_.placement[req.expert_index].tier != TierKind::Tier2Nvme) return EINVAL;
+        }
         std::lock_guard submit(submit_);
         {
             std::lock_guard lock(mutex_);
             if constexpr (std::is_same_v<Request, FetchRequest3>) spans_batch_ = batch;
+            else if constexpr (std::is_same_v<Request, FetchSliceRequest>) slices_batch_ = batch;
             else batch_ = batch;
+            wait_ctx_ = wait_ctx;
+            wait_slot_ = wait_slot;
+            next_item_.store(0, std::memory_order_relaxed);
             error_ = 0;
             pending_ = threads_.size();
             ++generation_;
@@ -607,17 +659,63 @@ private:
         done_.wait(lock, [&] { return pending_ == 0; });
         batch_ = {};
         spans_batch_ = {};
+        slices_batch_ = {};
+        wait_ctx_ = nullptr;
+        wait_slot_ = nullptr;
         return error_;
     }
 
+    void record_error(int rc) noexcept {
+        int expected = 0;
+        error_.compare_exchange_strong(expected, rc);
+    }
+
+    void run_slices(size_t id) noexcept {
+        const size_t total = 3 * slices_batch_.size();
+        uint8_t* const base = bounce_[id].get();
+        size_t slot = 0;
+        bool slot_busy[2]{};
+        for (;;) {
+            if (error_.load(std::memory_order_relaxed)) break;
+            const size_t item = next_item_.fetch_add(1, std::memory_order_relaxed);
+            if (item >= total) break;
+            if (slot_busy[slot]) {
+                slot_busy[slot] = false;
+                if (const int rc = wait_slot_(wait_ctx_, id, slot)) {
+                    record_error(rc);
+                    break;
+                }
+            }
+            const FetchSliceRequest& req = slices_batch_[item / 3];
+            const int part = int(item % 3);
+            const auto& e = experts_[req.expert_index];
+            const WeightSlice s = part == 0 ? e.gate : part == 1 ? e.up : e.down;
+            uint8_t* const frame = base + slot * max_slice_frame_;
+            if (const int rc = read_framed(s, frame)) {
+                record_error(rc);
+                break;
+            }
+            if (wait_slot_) slot_busy[slot] = true;
+            if (const int rc = req.consume_slice(req.context, req.expert_index, part, id, slot,
+                                                 {frame + frame_head(s), s.byte_len})) {
+                record_error(rc);
+                break;
+            }
+            if (wait_slot_) slot ^= 1;
+        }
+        for (size_t k = 0; k < 2; ++k)
+            if (slot_busy[k]) {
+                slot_busy[k] = false;
+                if (const int rc = wait_slot_(wait_ctx_, id, k)) record_error(rc);
+            }
+    }
+
     void run_batch(size_t id) noexcept {
+        if (!slices_batch_.empty()) return run_slices(id);
         const size_t n = batch_.size() + spans_batch_.size();  // one of the two is empty
         for (size_t i = id; i < n; i += bounce_.size()) {
             const int rc = batch_.empty() ? stream_spans(spans_batch_[i], id) : stream(batch_[i], id);
-            if (rc) {
-                int expected = 0;
-                error_.compare_exchange_strong(expected, rc);
-            }
+            if (rc) record_error(rc);
         }
     }
 

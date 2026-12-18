@@ -1120,9 +1120,14 @@ private:
         return segs;
     }
 
+    bool uses_joyai_pre() const {
+        return pre_type == "joyai-llm" || pre_type == "deepseek-v3" ||
+               pre_type == "hunyuan-dense" || pre_type == "hy-v4";
+    }
+
     int pre_max_digits() const {
         if (pre_type == "llama-bpe" || pre_type == "llama3" || pre_type == "deepseek-llm" ||
-            pre_type == "deepseek-v3" || pre_type == "gpt-4o" || pre_type == "smaug-bpe" ||
+            uses_joyai_pre() || pre_type == "gpt-4o" || pre_type == "smaug-bpe" ||
             pre_type == "minicpm5" || pre_type == "lfm2") {
             return 3;
         }
@@ -1312,7 +1317,96 @@ private:
         return out;
     }
 
+    // llama.cpp src/llama-vocab.cpp, JOYAI_LLM / DEEPSEEK3_LLM / HUNYUAN_DENSE / HY_V4.
+    // All three stages refine pieces sequentially (llama.cpp bpe_offsets / HF isolated splits):
+    // Stage 1 splits \p{N}{1,3}, Stage 2 isolates CJK/Kana runs, and Stage 3 runs inside every
+    // non-number segment (including CJK/Kana runs containing katakana middle dots/marks).
+    void pretokenize_joyai(std::string_view text, std::vector<std::pair<size_t, size_t>>& spans) const {
+        enum Kind : uint8_t { number, ascii_letter, letter, mark, ascii_punct, punct_symbol,
+                              space, newline, whitespace, other };
+        auto classify = [](uint32_t cp) {
+            if (cp < 0x80) {
+                if (cp >= '0' && cp <= '9') return number;
+                if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) return ascii_letter;
+                if (cp >= '!' && cp <= '~') return ascii_punct;
+                if (cp == ' ') return space;
+                if (cp == '\r' || cp == '\n') return newline;
+                return is_unicode_ws(cp) ? whitespace : other;
+            }
+            switch (gpt4o::code_point_class(cp)) {
+                case 0xD1: return number;
+                case 0xD2: return letter;
+                case 0xD4: return mark;
+                case 0xD3: case 0xD5: return punct_symbol;
+                case 0x0B: return whitespace;
+                default: return other;
+            }
+        };
+        std::vector<Kind> kind;
+        std::vector<uint8_t> cjk;
+        std::vector<size_t> offs;
+        kind.reserve(text.size());
+        cjk.reserve(text.size());
+        offs.reserve(text.size() + 1);
+        for (size_t pos = 0; pos < text.size();) {
+            offs.push_back(pos);
+            const uint32_t cp = decode_utf8_cp(text.data(), text.size(), pos);
+            kind.push_back(classify(cp));
+            cjk.push_back((cp >= 0x4E00 && cp <= 0x9FA5) || (cp >= 0x3040 && cp <= 0x30FF) ? 1 : 0);
+        }
+        offs.push_back(text.size());
+
+        auto word = [](Kind k) { return k == ascii_letter || k == letter || k == mark; };
+        auto symbol = [](Kind k) { return k == ascii_punct || k == punct_symbol; };
+        auto ws = [](Kind k) { return k == space || k == newline || k == whitespace; };
+        auto emit = [&](size_t begin, size_t end) { spans.emplace_back(offs[begin], offs[end]); };
+        const size_t max_digits = pre_max_digits();
+        const size_t n = kind.size();
+        for (size_t i = 0; i < n;) {
+            if (kind[i] == number) {
+                const size_t start = i++;
+                while (i < n && kind[i] == number && i - start < max_digits) ++i;
+                emit(start, i);
+                continue;
+            }
+            const uint8_t seg_cjk = cjk[i];
+            size_t end = i + 1;
+            while (end < n && kind[end] != number && cjk[end] == seg_cjk) ++end;
+            size_t pending = i;
+            while (i < end) {
+                const Kind k = kind[i];
+                size_t j = i + 1;
+                if (k == ascii_punct && j < end && kind[j] == ascii_letter) {
+                    while (j < end && kind[j] == ascii_letter) ++j;
+                } else if (word(k) || (k != newline && !symbol(k) && j < end && word(kind[j]))) {
+                    // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+                    while (j < end && word(kind[j])) ++j;
+                } else if (symbol(k) || (k == space && j < end && symbol(kind[j]))) {
+                    while (j < end && symbol(kind[j])) ++j;
+                    while (j < end && kind[j] == newline) ++j;
+                } else if (ws(k)) {
+                    // \s*[\r\n]+ | \s+(?!\S) | \s+
+                    size_t after_nl = k == newline ? j : i;
+                    while (j < end && ws(kind[j])) {
+                        if (kind[j] == newline) after_nl = j + 1;
+                        ++j;
+                    }
+                    if (after_nl > i) j = after_nl;
+                    else if (j < end && j - i > 1) --j;
+                } else {
+                    ++i;  // Preserve a run of unmatched controls as one gap.
+                    continue;
+                }
+                if (pending < i) emit(pending, i);
+                emit(i, j);
+                pending = i = j;
+            }
+            if (pending < end) emit(pending, end);
+        }
+    }
+
     void pretokenize_qwen(std::string_view text, std::vector<std::pair<size_t, size_t>>& spans) const {
+        if (uses_joyai_pre()) return pretokenize_joyai(text, spans);
         // Decode UTF-8 into codepoints + byte offsets
         std::vector<uint32_t> cps;
         std::vector<size_t> offs;
