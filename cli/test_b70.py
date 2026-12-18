@@ -8,6 +8,7 @@ import io
 import dataclasses
 import json
 import os
+import shlex
 import struct
 import sys
 import tarfile
@@ -3169,7 +3170,7 @@ _DSV41_STUB_SERVER = _DSV41_LEGACY_STUB_SERVER + (
     "ap.add_argument('--embed-host')\n"
     "ap.add_argument('--moe-host-gb')\n"
     "ap.add_argument('--xeh')\n"
-    "ap.add_argument('--prefill-borrow')\n"
+    "ap.add_argument('--prefill-borrow', action=argparse.BooleanOptionalAction)\n"
     "DEEPSEEK41_LOOKUP_MAX = 5\n"
     "ap.add_argument('--lookup', '--prompt-lookup')\n"
 )
@@ -3474,18 +3475,31 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
             import universal_server as server
         (self.eng / "serve" / "universal_server.py").write_bytes((srv_dir / "universal_server.py").read_bytes())
         (self.eng / "bin" / "b70_engine").write_bytes(_DSV41_W22V_ENGINE)
-        plan = self.plan(cards=[7, 4, 1], embed_host=True, moe_host_gb="1.25", xeh="my profile.xeh", prefill_borrow=False)
-        with (mock.patch.object(server.subprocess, "Popen", side_effect=RuntimeError("captured")) as popen,
-              self.assertRaisesRegex(RuntimeError, "captured")):
-            server.main(plan.command[2:])
-        worker = popen.call_args.args[0]
-        self.assertIn("--embed-host", worker)
-        self.assertEqual(self.flag(worker, "--moe-host-gb"), "1.25")
-        self.assertEqual(self.flag(worker, "--xeh"), "my profile.xeh")
-        self.assertIn("--no-prefill-borrow", worker)
-        self.assertNotIn("--prefill-borrow", worker)
-        self.assertEqual(self.flag(worker, "--kv"), "f16")
-        self.assertEqual(self.flag(worker, "--cards"), "7,4,1" if planner.WINDOWS else "0,1,2")
+        project = self.root / "project"
+        project.mkdir()
+        (project / "my profile.xeh").write_text("caller")
+        (self.eng / "my profile.xeh").write_text("bundle")
+        parser = main.build_parser()
+        self.addCleanup(os.chdir, os.getcwd())
+        for name in ("my profile.xeh", "-profile.xeh", "cold.xeh"):
+            with self.subTest(name=name):
+                os.chdir(project)
+                args = parser.parse_args(["run", self.entry.id, "--cards", "7,4,1", "--embed-host",
+                                          "--moe-host-gb", "1.25", f"--xeh={name}", "--no-prefill-borrow"])
+                plan = planner.build_launch_plan(self.entry, main._opts_from_args(args), free_cards=[7, 4, 1])
+                self.assertEqual(Path(plan.cwd), self.eng)
+                os.chdir(plan.cwd)
+                with (mock.patch.object(server.subprocess, "Popen", side_effect=RuntimeError("captured")) as popen,
+                      self.assertRaisesRegex(RuntimeError, "captured")):
+                    server.main(plan.command[2:])
+                worker = popen.call_args.args[0]
+                self.assertEqual(self.flag(worker, "--xeh"), str(project.resolve() / name))
+                self.assertIn("--embed-host", worker)
+                self.assertEqual(self.flag(worker, "--moe-host-gb"), "1.25")
+                self.assertIn("--no-prefill-borrow", worker)
+                self.assertNotIn("--prefill-borrow", worker)
+                self.assertEqual(self.flag(worker, "--kv"), "f16")
+                self.assertEqual(self.flag(worker, "--cards"), "7,4,1" if planner.WINDOWS else "0,1,2")
 
     def test_deepseek41_offload_plan(self):
         for value in ("0", "auto", "0.25", "1e2", "4096"):
@@ -3511,25 +3525,52 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "deepseek41 only"):
                 self.plan(entry=dataclasses.replace(self.entry, architecture="llama"), **options)
         (self.eng / "bin" / "b70_engine").write_bytes(_DSV41_W22V_ENGINE)
-        (self.eng / "serve" / "universal_server.py").write_text(_DSV41_LEGACY_STUB_SERVER, encoding="utf-8")
-        for options in ({"xeh": "off"}, {"prefill_borrow": False}):
-            with self.subTest(server="legacy", options=options), self.assertRaisesRegex(ValueError, "universal_server.py does not support"):
-                self.plan(**options)
-        (self.eng / "serve" / "universal_server.py").write_text(_DSV41_STUB_SERVER, encoding="utf-8")
-        for value in ("auto", "off", "/tmp/heat map.xeh"):
+        for value in ("auto", "off", os.path.abspath("heat map.xeh")):
             with self.subTest(xeh=value):
                 cmd = self.plan(xeh=value).command
                 self.assertEqual(flags.intersection(cmd), {"--xeh"})
                 self.assertEqual(self.flag(cmd, "--xeh"), value)
-        self.assertIn("--xeh=-profile", self.plan(xeh="-profile").command)
+        for value in ("-profile.xeh", "~/my profile.xeh"):
+            self.assertEqual(self.flag(self.plan(xeh=value).command, "--xeh"),
+                             os.path.abspath(os.path.expanduser(value)))
         for enabled, flag in ((False, "--no-prefill-borrow"), (True, "--prefill-borrow")):
             self.assertEqual(flags.intersection(self.plan(prefill_borrow=enabled).command), {flag})
         for options in ({"xeh": " "}, {"xeh": 2}, {"prefill_borrow": "false"}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.plan(**options)
 
+    def test_deepseek41_mixed_bundle_requires_exact_flag(self):
+        engine = self.eng / "bin" / "b70_engine"
+        server = self.eng / "serve" / "universal_server.py"
+        engine.write_bytes(_DSV41_W22V_ENGINE)
+        server.write_text(_DSV41_LEGACY_STUB_SERVER, encoding="utf-8")
+        self.assertEqual(self.plan().cards, self.SIX)
+        for flag, options in (("--xeh", {"xeh": "off"}),
+                              ("--prefill-borrow", {"prefill_borrow": True}),
+                              ("--no-prefill-borrow", {"prefill_borrow": False})):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, f"universal_server.py does not support {flag}"):
+                self.plan(**options)
+
+        for action in ("", ", action='store_true'"):
+            with self.subTest(action=action):
+                server.write_text(_DSV41_STUB_SERVER.replace(", action=argparse.BooleanOptionalAction", action),
+                                  encoding="utf-8")
+                self.assertIn("--prefill-borrow", self.plan(prefill_borrow=True).command)
+                with self.assertRaisesRegex(ValueError, "universal_server.py does not support --no-prefill-borrow"):
+                    self.plan(prefill_borrow=False)
+        server.write_text("from argparse import BooleanOptionalAction\n" +
+                          _DSV41_STUB_SERVER.replace("argparse.BooleanOptionalAction", "BooleanOptionalAction"),
+                          encoding="utf-8")
+        self.assertIn("--no-prefill-borrow", self.plan(prefill_borrow=False).command)
+        engine.write_bytes(_DSV41_W22V_ENGINE.replace(b"--no-prefill-borrow", b""))
+        with self.assertRaisesRegex(ValueError, "engine predates.*--no-prefill-borrow"):
+            self.plan(prefill_borrow=False)
+
     def test_deepseek41_serve_and_switch_overrides(self):
-        flags = ["--xeh", "my profile.xeh", "--no-prefill-borrow"]
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        expected = str(Path.cwd() / "-my profile.xeh")
+        flags = ["--xeh=-my profile.xeh", "--no-prefill-borrow"]
         active = dict(model="fixture", backend="b70-universal", topology="1", fidelity_badge="lossless")
         with (mock.patch.object(main, "get_b70_home", return_value=self.root),
               mock.patch.object(main, "_ensure_model_present", return_value=self.entry),
@@ -3540,17 +3581,17 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
             argv = ["serve", self.entry.id, "--port", "8001", *flags]
             self.assertEqual(main.main(argv), 0)
             initial = run.call_args.kwargs["initial_load"]
-            self.assertEqual(initial["xeh"], "my profile.xeh")
+            self.assertEqual(initial["xeh"], expected)
             self.assertIs(initial["prefill_borrow"], False)
             self.assertEqual(main.main([*argv, "--daemon"]), 0)
             child = spawn.call_args.args[0]
-            self.assertEqual(self.flag(child, "--xeh"), "my profile.xeh")
+            self.assertEqual(self.flag(child, "--xeh"), expected)
             self.assertIn("--no-prefill-borrow", child)
             self.assertNotIn("--prefill-borrow", child)
             for command in ("load", "switch"):
                 self.assertEqual(main.main([command, self.entry.id, "--port", "8001", *flags]), 0)
                 payload = http.call_args.kwargs["payload"]
-                self.assertEqual(payload["xeh"], "my profile.xeh")
+                self.assertEqual(payload["xeh"], expected)
                 self.assertIs(payload["prefill_borrow"], False)
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(main.main(["serve", "--no-prefill-borrow"]), 1)
@@ -4363,8 +4404,44 @@ class TestWave21QUnslothDsv41(unittest.TestCase):
              contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(main.main(["run", model, "--spec", "0"]), 1)
             self.assertIn("342.8 GiB selected model files", err.getvalue())
-            self.assertIn(f"b70 pull {model} --no-drafter", err.getvalue())
+            self.assertIn(f"Run 'b70 pull {model} --no-drafter' or pass --yes", err.getvalue())
             pull.assert_not_called()
+
+    def test_noninteractive_spec_zero_pull_hint_replays_standalone_engram_selection(self):
+        model = "deepseek-v4.1-flash-1214"
+        ple = self._make_valid_ple_gguf(self.root / "your Engram.gguf_file").resolve()
+        with (mock.patch.object(catalog, "get_model_search_dirs", return_value=[]),
+              mock.patch.object(main, "pull_model") as pull,
+              mock.patch.object(sys, "stdin", io.StringIO()),
+              contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(main.main(["run", model, "--spec", "0", "--ple", str(ple)]), 1)
+            pull.assert_not_called()
+            self.assertIn("154.0 GiB selected model files before cache reuse", err.getvalue())
+            command = err.getvalue().split("Run ", 1)[1].split(" or pass --yes", 1)[0]
+            self.assertEqual(command, f"b70 pull {model} --no-drafter --ple {shlex.quote(str(ple))}")
+            self.assertEqual(main.main(shlex.split(command)[1:]), 0, err.getvalue())
+        pull.assert_called_once()
+        entry = pull.call_args.args[0]
+        kwargs = pull.call_args.kwargs
+        self.assertEqual(kwargs["ple_override"], str(ple))
+        files = list(downloader.selected_model_files(
+            entry, include_drafter=kwargs["include_drafter"], include_vision=kwargs["include_vision"],
+            ple_override=kwargs["ple_override"],
+        ))
+        self.assertEqual(files, [f for f in entry.files if f.role in ("main", "shard")])
+        self.assertEqual((len(files), sum(f.bytes_size for f in files)), (5, 165_303_453_917))
+
+    def test_noninteractive_pull_hint_vision_and_embedded_mtp(self):
+        with (mock.patch.object(catalog, "get_model_search_dirs", return_value=[]),
+              mock.patch.object(sys, "stdin", io.StringIO())):
+            with self.assertRaisesRegex(FileNotFoundError, "b70 pull lfm2-vl-1.6b --vision"):
+                main._ensure_model_present("lfm2-vl-1.6b", opts=planner.LaunchOptions(use_vision=True))
+            with self.assertRaisesRegex(FileNotFoundError, "original command with --yes") as err:
+                main._ensure_model_present("qwen4-35b-a3b", opts=planner.LaunchOptions(mtp=2))
+            self.assertNotIn("b70 pull", str(err.exception))
+            for opts in (planner.LaunchOptions(mtp=0), planner.LaunchOptions(mtp=2, draft="draft.gguf")):
+                with self.assertRaisesRegex(FileNotFoundError, "b70 pull qwen4-35b-a3b"):
+                    main._ensure_model_present("qwen4-35b-a3b", opts=opts)
 
     def test_managed_1214_pull_pins_seven_exact_objects(self):
         entry = next(e for e in catalog.built_in_catalog() if e.id == "deepseek-v4.1-flash-1214")

@@ -351,16 +351,18 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
     ple = opts.ple if opts is not None else None
     entry = resolve_model(model_query, allow_standalone_ple=ple) if ple is not None else resolve_model(model_query)
     if ple is not None:
-        validate_ple(entry, ple)
+        ple = validate_ple(entry, ple)
+    embedded_mtp = bool(opts is not None and opts.mtp and not opts.draft)
     if entry.engine == "inkling2":
         # Reject an incompatible override before a download prompt or detached daemon spawn.
         explicit_inkling2_worker(entry.architecture)
     if entry.local_path:
         # Surface errors here even for a detached serve, before spawning it.
         if opts is not None and entry.engine == "b70-universal":
-            require_runtime(entry, find_installed_universal_engine(), embedded_mtp=bool(opts.mtp and not opts.draft))
+            require_runtime(entry, find_installed_universal_engine(), embedded_mtp=embedded_mtp)
         return entry
     include_drafter = opts.use_drafter if opts is not None else True
+    include_vision = opts is not None and opts.use_vision is True
     if (opts is not None and opts.spec == 0 and entry.engine == "b70-universal"
             and entry.architecture.lower() == DEEPSEEK41_ARCH):
         # The DeepSeek launch planner won't use the catalog draft when speculation is off.
@@ -368,26 +370,35 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
     if not yes:
         size_str = _model_download_size(
             entry, include_drafter=include_drafter,
-            include_vision=bool(opts is not None and opts.use_vision is True), ple_override=ple,
+            include_vision=include_vision, ple_override=ple,
         ) + " selected model files before cache reuse"
         if not sys.stdin.isatty():
-            raise FileNotFoundError(
-                f"Model '{entry.id}' is not installed locally ({size_str}). "
-                f"Run 'b70 pull {entry.id}{'' if include_drafter else ' --no-drafter'}' "
-                "or pass --yes to download automatically."
-            )
+            message = f"Model '{entry.id}' is not installed locally ({size_str}). "
+            if embedded_mtp:
+                # pull has no flag for the embedded MTP runtime check.
+                raise FileNotFoundError(message + "Rerun the original command with --yes to download automatically.")
+            command = f"b70 pull {entry.id}"
+            if not include_drafter:
+                command += " --no-drafter"
+            if include_vision:
+                command += " --vision"
+            if ple is not None:
+                command += f" --ple {shlex.quote(ple)}"
+            else:
+                command = f"'{command}'"
+            raise FileNotFoundError(message + f"Run {command} or pass --yes to download automatically.")
         ans = input(f"Model '{entry.id}' not found locally ({size_str}). Download now? [Y/n] ").strip().lower()
         if ans and ans not in ("y", "yes"):
             raise SystemExit(1)
     if opts is None:
         return pull_model(entry)
     extra = {"ple_override": ple} if ple is not None else {}
-    if opts.mtp and not opts.draft:
+    if embedded_mtp:
         extra["embedded_mtp"] = True
     return pull_model(
         entry,
         include_drafter=include_drafter,
-        include_vision=bool(opts.use_vision is True),
+        include_vision=include_vision,
         **extra,
     )
 

@@ -175,8 +175,7 @@ def deepseek41_flags(opts: LaunchOptions) -> list[str]:
     if opts.moe_host_gb is not None:
         flags.extend(["--moe-host-gb", opts.moe_host_gb])
     if opts.xeh is not None:
-        # Keep a leading dash in the path from being parsed as another option.
-        flags.extend([f"--xeh={opts.xeh}"] if opts.xeh.startswith("-") else ["--xeh", opts.xeh])
+        flags.extend(["--xeh", validate_xeh_path(opts.xeh)])
     if opts.prefill_borrow is not None:
         flags.append("--prefill-borrow" if opts.prefill_borrow else "--no-prefill-borrow")
     return flags
@@ -361,7 +360,17 @@ def _server_supports_flag(server_py: Path, flag: str) -> bool:
     # A worker command can mention the flag even when the server parser rejects it.
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
-            if any(isinstance(arg, ast.Constant) and arg.value == flag for arg in node.args):
+            options = {arg.value for arg in node.args
+                       if isinstance(arg, ast.Constant) and isinstance(arg.value, str)}
+            if flag in options:
+                return True
+            # argparse generates the negative spelling only for BooleanOptionalAction.
+            if flag.startswith("--no-") and "--" + flag[5:] in options and any(
+                kw.arg == "action" and (
+                    isinstance(kw.value, ast.Attribute) and kw.value.attr == "BooleanOptionalAction"
+                    or isinstance(kw.value, ast.Name) and kw.value.id == "BooleanOptionalAction"
+                ) for kw in node.keywords
+            ):
                 return True
     return False
 
@@ -1866,10 +1875,9 @@ class B70UniversalAdapter:
         cards = self._deepseek41_cards(opts, free_cards)
         if opts.moe_host_gb is not None:
             validate_moe_host_gb(opts.moe_host_gb)
-        if opts.xeh is not None:
-            validate_xeh_path(opts.xeh)
         if opts.prefill_borrow is not None and type(opts.prefill_borrow) is not bool:
             raise ValueError("--prefill-borrow must be a boolean")
+        offload_flags = deepseek41_flags(opts)
         if not entry.local_path:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         model_path = str(Path(entry.local_path).resolve())
@@ -1898,8 +1906,11 @@ class B70UniversalAdapter:
                 if requested and not _server_supports_flag(server_py, flag):
                     raise ValueError(f"The installed universal_server.py does not support {flag}. "
                                      "Update to a Wave-22U+ bundle.")
-        for flag, value in (("--xeh", opts.xeh), ("--prefill-borrow", opts.prefill_borrow)):
-            if value is not None:
+        for flag, requested in (
+            ("--xeh", opts.xeh is not None),
+            ("--prefill-borrow" if opts.prefill_borrow else "--no-prefill-borrow", opts.prefill_borrow is not None),
+        ):
+            if requested:
                 if not _deepseek41_engine_supports(engine_bin, required=flag.encode(), allow_standin=False):
                     raise ValueError(f"The bundled engine predates deepseek41 {flag} support. "
                                      "Update to a Wave-22V+ bundle.")
@@ -2004,7 +2015,7 @@ class B70UniversalAdapter:
         ]
         if has_mode:
             cmd.extend(["--mode", effective_quality])
-        cmd.extend(deepseek41_flags(opts))
+        cmd.extend(offload_flags)
         if ple_path is not None:
             if not _server_supports_flag(server_py, "--ple"):
                 raise ValueError("Installed Arcane bundle does not support --ple; update the B70 runtime release.")

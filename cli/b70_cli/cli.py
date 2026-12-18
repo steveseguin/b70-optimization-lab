@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import re
 
 
@@ -26,7 +27,10 @@ def _moe_host_gb(value: str) -> str:
 def validate_xeh_path(value: str) -> str:
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise ValueError("--xeh requires a non-empty value ('auto', 'off', or file path)")
-    return value
+    if value in ("auto", "off"):
+        return value
+    # Resolve before daemon handoff or a worker cwd change. Cold profiles need not exist yet.
+    return os.path.abspath(os.path.expanduser(value))
 
 
 def _xeh_path(value: str) -> str:

@@ -27,7 +27,7 @@ trap cleanup EXIT
 
 PKG_DIR="$GEN_DIR/b70_cli"
 mkdir -- "$PKG_DIR"
-modules=(__init__.py config.py dashboard.py gguf.py gpu_profiles.py hardware.py catalog.py downloader.py planner.py daemon.py tokenizer.py main.py)
+modules=(__init__.py config.py dashboard.py gguf.py gpu_profiles.py hardware.py catalog.py downloader.py planner.py daemon.py tokenizer.py cli.py main.py)
 
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
