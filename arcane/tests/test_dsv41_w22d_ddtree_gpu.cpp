@@ -5,12 +5,15 @@
 //      commit_compressed_tree_path vs the linear per-branch rollout of every node (commit_compressed_source,
 //      select_lightning_topk, attend_and_update_window): ratio {1, 2}, pos0 {0, 1, 127, 128, 2047, 2048}.
 //      Every comparison is a byte memcmp (0 ULP).
+// Wave-23F: --gpu includes the sibling probability gate on the selected device.
 #include "xe2_dsv41_tree_attn.hpp"
 #include "../src/models/deepseek41_dspark_core.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <numbers>
 #include <random>
 #include <vector>
 
@@ -131,6 +134,68 @@ static int test_markov_alt(sycl::queue& q) {
         CHECK(ha[0] == 0x5a5a5a5a && ha[1] == 0x5a5a5a5a);
     }
     return checks;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+static void test_markov_alt_prob(sycl::queue& q) {
+    namespace md = ds::detail;
+    // A partial last chunk and more chunks than lanes exercise both reductions.
+    constexpr int V = ds::kSubGroup * md::kArgmaxChunk + 37;
+    const int chunks = ds::markov_argmax_chunks(V);
+    const size_t groups = (chunks + md::kRowsPerWg - 1) / md::kRowsPerWg;
+    Dev<float> col(q, V), pv(q, chunks), part_sum(q, chunks), d_alt_prob(q, 1);
+    Dev<int32_t> tok(q, 2), pi(q, chunks), best_id(q, 1);
+    std::vector<float> row(V);
+    int checks = 0;
+    auto check = [&](const char* label, int32_t top) {
+        int32_t want_id;
+        float want_prob;
+        ds::markov_top2_probs(row.data(), V, top, &want_id, nullptr, &want_prob);
+        col.put(row);
+        tok.put({ds::kInvalidProposal, top});
+        best_id.put({-99});
+        d_alt_prob.put({-1.0f});
+        q.parallel_for(sycl::nd_range<1>{groups * md::kWg, size_t(md::kWg)},
+                       md::ArgmaxExcludingPartial{{}, col.p, tok.p, pv.p, pi.p, part_sum.p, V, 0, chunks});
+        q.parallel_for(sycl::nd_range<1>{size_t(ds::kSubGroup), size_t(ds::kSubGroup)},
+                       md::ArgmaxExcludingFinal{{}, pv.p, pi.p, best_id.p, part_sum.p, col.p, tok.p,
+                                                d_alt_prob.p, chunks, 0, V}).wait_and_throw();
+        const int32_t got_id = best_id.get()[0];
+        const float got_prob = d_alt_prob.get()[0];
+        const bool exact = got_id == want_id && std::memcmp(&got_prob, &want_prob, sizeof(float)) == 0;
+        if (!exact)
+            std::fprintf(stderr, "alt_prob %s got=(%d,%a) expected=(%d,%a)\n",
+                         label, got_id, got_prob, want_id, want_prob);
+        CHECK(exact);
+        ++checks;
+    };
+
+    // Logit gaps near multiples of ln(2) give simple binary softmax weights.
+    constexpr float ln2 = std::numbers::ln2_v<float>;
+    std::fill(row.begin(), row.end(), -85.0f);
+    row[0] = 0.0f;
+    row[1] = -ln2;
+    row[1024] = -2 * ln2;
+    row.back() = -3 * ln2;
+    check("normal", 0);
+    row[1023] = row[1024] = row.back() = 0.0f;
+    check("tie", V - 1);
+    std::fill(row.begin(), row.end(), -85.0f);
+    row[1023] = 0.0f;
+    row[1024] = -8 * ln2;
+    check("sharp", 1023);
+    std::fill(row.begin(), row.end(), 0.0f);
+    check("flat", V - 1);
+    std::fill(row.begin(), row.end(), -85.0f);
+    row[0] = 85.0f;
+    check("large_magnitude", 0);
+    // Supply a valid exclusion so the sibling scan itself has to detect poison.
+    row.back() = std::numeric_limits<float>::quiet_NaN();
+    check("nan_tail", 0);
+    row.back() = -85.0f;
+    row[0] = std::numeric_limits<float>::infinity();
+    check("inf_excluded", 0);
+    std::printf("GPU markov_alt_prob checks=%d failures=%d\n", checks, g_fail);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -366,6 +431,7 @@ int main(int argc, char** argv) {
     std::printf("device %s\n", dev.get_info<sycl::info::device::name>().c_str());
     if (dev.has(sycl::aspect::ext_intel_pci_address))
         std::printf("Card PCI %s\n", dev.get_info<sycl::ext::intel::info::device::pci_address>().c_str());
+    test_markov_alt_prob(q);
     const int alt_checks = test_markov_alt(q);
     std::printf("GPU markov_alt checks=%d failures=%d\n", alt_checks, g_fail);
     Counts c;

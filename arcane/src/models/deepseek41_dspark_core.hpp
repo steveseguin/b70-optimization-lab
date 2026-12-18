@@ -873,26 +873,72 @@ inline int32_t markov_best_excluding(const float* col, int V, int32_t exclude) {
     return bi;
 }
 
+namespace detail {
+inline constexpr int kArgmaxChunk = 1024;
+}  // namespace detail
+
+// Include the selected token in the denominator, even on a tie. Any non-finite
+// logit invalidates this reference row (no sibling, both probabilities zero).
+// ArgmaxExcluding* also poisons NaN/+inf, but accepts -inf as a mask.
+// With -ffp-contract=off the FP32 sums follow the two GPU SG16 reductions.
+// std::exp and sycl::exp can still round differently for arbitrary inputs.
+inline void markov_top2_probs(const float* col, int V, int32_t top1_id, int32_t* alt_id_out,
+                              float* p1_out = nullptr, float* p2_out = nullptr) {
+    if (alt_id_out) *alt_id_out = kInvalidProposal;
+    if (p1_out) *p1_out = 0.0f;
+    if (p2_out) *p2_out = 0.0f;
+    if (!col || V <= 1 || top1_id < 0 || top1_id >= V) return;
+    for (int v = 0; v < V; ++v)
+        if (!std::isfinite(col[v])) return;
+    const int32_t alt = markov_best_excluding(col, V, top1_id);
+    if (alt == kInvalidProposal) return;
+    if (p1_out || p2_out) {
+        const float top = col[top1_id];
+        const float mx = std::max(top, col[alt]);
+        // Match the two SG16 reductions of the sibling scan. Short partial
+        // sums keep a long, flat tail from disappearing into the maximum.
+        float sums[kSubGroup]{};
+        for (int start = 0, c = 0; start < V; ++c) {
+            const int end = start + std::min(detail::kArgmaxChunk, V - start);
+            float lanes[kSubGroup]{};
+            for (int v = start; v < end; ++v) lanes[v % kSubGroup] += std::exp(col[v] - mx);
+            sums[c % kSubGroup] += dsv41_mxfp4::butterfly16(lanes);
+            start = end;
+        }
+        const float sum = dsv41_mxfp4::butterfly16(sums);
+        if (!(sum > 0.0f) || !std::isfinite(sum)) return;
+        if (p1_out) *p1_out = std::exp(top - mx) / sum;
+        if (p2_out) *p2_out = std::exp(col[alt] - mx) / sum;
+    }
+    if (alt_id_out) *alt_id_out = alt;
+}
+
 // chain[0..n_chain): the spine drafts (draft_block's output). alt[i] (i < n_alt): the second-best token of Markov row
 // i, a sibling of chain[i]. cap: the most drafts the verify may carry.
 // With Markov confidences, only steps in [min_conf, max_conf) spend a node on a sibling.
-// Without a confidence head the band is unused. An invalid minimum disables branching in either case.
+// The independent softmax floor applies only with alt_prob and a positive minimum.
+// An invalid minimum disables branching even when its corresponding array is absent.
 inline constexpr float kTreeMinConfDefault = 0.0f;
 inline constexpr float kTreeMaxConfDefault = 0.85f;
+inline constexpr float kTreeMinAltProbDefault = 0.15f;
 
 inline DsparkTreeProposal build_dspark_tree(int32_t anchor, const int32_t* chain, int n_chain, const int32_t* alt,
                                             int n_alt, int cap, int tree_branch, int vocab = kVocab,
                                             const float* conf = nullptr, float max_conf = kTreeMaxConfDefault,
-                                            float min_conf = kTreeMinConfDefault) {
+                                            float min_conf = kTreeMinConfDefault, const float* alt_prob = nullptr,
+                                            float min_alt_prob = kTreeMinAltProbDefault) {
     if (n_chain < 0 || n_alt < 0 || cap < 0 || (n_chain && !chain) || (n_alt && !alt) || anchor < 0 || anchor >= vocab)
         throw std::invalid_argument("dspark tree: invalid proposal");
     const int budget = std::min(dsv41_attn::kMaxTreeM, cap + 1);
     int spine = std::min(n_chain, budget - 1), used = 0;
     bool use[kTreeBranchDepths] = {};
-    const bool branch = tree_branch >= 2 && std::isfinite(min_conf) && min_conf >= 0.0f;
+    const bool branch = tree_branch >= 2 && std::isfinite(min_conf) && min_conf >= 0.0f &&
+                        std::isfinite(min_alt_prob) && min_alt_prob <= 1.0f;
     for (int i = 0; branch && i < kTreeBranchDepths && i < n_alt; ++i) {
         if (alt[i] < 0 || alt[i] >= vocab || i >= spine || alt[i] == chain[i]) continue;
         if (conf && !(conf[i] >= min_conf && conf[i] < max_conf)) continue;
+        if (alt_prob && min_alt_prob > 0.0f &&
+            (!std::isfinite(alt_prob[i]) || alt_prob[i] < min_alt_prob)) continue;
         if (1 + spine + used + 1 > budget) {
             if (spine - 1 < i + 1) continue;
             --spine;
@@ -1052,7 +1098,6 @@ namespace detail {
 using b70::dsv41_mxfp4::detail::Properties;
 inline constexpr int kRowsPerWg = 8;
 inline constexpr int kWg = kRowsPerWg * kSubGroup;
-inline constexpr int kArgmaxChunk = 1024;
 inline constexpr int32_t kPoisonIdx = -2;
 
 inline float bf16_dev(uint16_t h) { return std::bit_cast<float>(uint32_t(h) << 16); }
@@ -1309,6 +1354,7 @@ struct ArgmaxExcludingPartial : Properties {
     const int32_t* tok;
     float* pv;
     int32_t* pi;
+    float* part_sum;
     int V, step, chunks;
     void operator()(sycl::nd_item<1> it) const {
         const sycl::sub_group sg = it.get_sub_group();
@@ -1317,6 +1363,11 @@ struct ArgmaxExcludingPartial : Properties {
         if (c >= chunks) return;
         const float* row = col + size_t(step) * V;
         const int32_t ex = tok[step + 1];
+        // ArgmaxFinal already found the row maximum. Include it in the
+        // softmax sum while excluding it from the sibling competition.
+        const bool normalize = part_sum && ex >= 0 && ex < V;
+        const float mx = normalize ? row[ex] : 0.0f;
+        float sum = 0.0f;
         float bv = -std::numeric_limits<float>::infinity();
         int32_t bi = kInvalidProposal;
         bool poison = false;
@@ -1325,6 +1376,7 @@ struct ArgmaxExcludingPartial : Properties {
             if (k < V) {
                 const float x = row[k];
                 poison = poison || !(x < std::numeric_limits<float>::infinity());
+                if (normalize) sum += sycl::exp(x - mx);  // -inf masks contribute zero
                 if (k != ex && x > -std::numeric_limits<float>::infinity() && (bi < 0 || x >= bv)) {
                     bv = x;
                     bi = k;
@@ -1336,9 +1388,11 @@ struct ArgmaxExcludingPartial : Properties {
             bi = kPoisonIdx;
         }
         sg_argmax(sg, bv, bi);
+        if (part_sum) sum = sg_sum(sg, sum);
         if (lane == 0) {
             pv[c] = bv;
             pi[c] = bi;
+            if (part_sum) part_sum[c] = sum;
         }
     }
 };
@@ -1347,16 +1401,22 @@ struct ArgmaxExcludingFinal : Properties {
     const float* pv;
     const int32_t* pi;
     int32_t* alt;
-    int chunks, step;
+    const float* part_sum;
+    const float* row;
+    const int32_t* tok;
+    float* alt_prob;
+    int chunks, step, V;
     void operator()(sycl::nd_item<1> it) const {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = int(sg.get_local_linear_id());
+        float sum = 0.0f;
         float bv = -std::numeric_limits<float>::infinity();
         int32_t bi = kInvalidProposal;
         bool poison = false;
         for (int c = lane; c < chunks; c += kSubGroup) {
             const float x = pv[c];
             const int32_t xi = pi[c];
+            if (part_sum) sum += part_sum[c];
             poison = poison || (xi == kPoisonIdx) || !(x < std::numeric_limits<float>::infinity());
             if (xi >= 0 && x > -std::numeric_limits<float>::infinity() &&
                 (bi < 0 || x > bv || (x == bv && xi > bi))) {
@@ -1369,7 +1429,15 @@ struct ArgmaxExcludingFinal : Properties {
             bi = kPoisonIdx;
         }
         sg_argmax(sg, bv, bi);
-        if (lane == 0) alt[step] = bi >= 0 ? bi : kInvalidProposal;
+        if (part_sum) sum = sg_sum(sg, sum);
+        if (lane == 0) {
+            alt[step] = bi >= 0 ? bi : kInvalidProposal;
+            if (alt_prob) {
+                const int32_t ex = tok[step + 1];
+                alt_prob[step] = bi >= 0 && ex >= 0 && ex < V && sum > 0.0f && sycl::isfinite(sum)
+                    ? sycl::exp(bv - row[ex]) / sum : 0.0f;
+            }
+        }
     }
 };
 
@@ -1421,6 +1489,9 @@ struct MarkovDeviceArgs {
     // Wave-22D DDTree (optional): alt_tok[i] (i < min(M, kTreeBranchDepths)) = the best token of Markov row i other
     // than tok[i + 1], on the card; nullptr (the default) launches nothing extra.
     int32_t* alt_tok = nullptr;
+    // Optional pair for DDTree softmax: one sum per chunk, one probability per sibling.
+    float* part_sum = nullptr;
+    float* alt_prob = nullptr;
 };
 
 inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
@@ -1431,6 +1502,8 @@ inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
     if (!q.is_in_order()) throw std::invalid_argument("dspark markov: requires an in-order queue");
     if (!a.base || !a.w1 || !a.w2 || !a.col || !a.tok || !a.part_val || !a.part_idx || (a.conf_proj && !a.conf))
         throw std::invalid_argument("dspark markov: null device pointer");
+    if ((a.alt_prob && (!a.alt_tok || !a.part_sum)) || (a.part_sum && !a.alt_prob))
+        throw std::invalid_argument("dspark markov: incomplete sibling probability buffers");
     if (size_t(a.M) > SIZE_MAX / sizeof(float) / size_t(a.V) ||
         size_t(a.M) > SIZE_MAX / sizeof(float) / size_t(a.H) ||
         size_t(a.V) > SIZE_MAX / sizeof(uint16_t) / size_t(kMarkovRank))
@@ -1445,9 +1518,11 @@ inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
     const size_t pv_bytes = size_t(chunks) * sizeof(float);
     const size_t pi_bytes = size_t(chunks) * sizeof(int32_t);
     struct BufSpan { const void* p; size_t n; };
-    const size_t alt_bytes = a.alt_tok ? size_t(std::min(a.M, kTreeBranchDepths)) * sizeof(int32_t) : 0;
+    const size_t n_alt = size_t(std::min(a.M, kTreeBranchDepths));
+    const size_t alt_bytes = a.alt_tok ? n_alt * sizeof(int32_t) : 0;
     const BufSpan outs[] = {{a.col, mv_bytes},       {a.conf, conf_bytes},     {a.tok, tok_bytes},
-                            {a.part_val, pv_bytes},  {a.part_idx, pi_bytes},   {a.alt_tok, alt_bytes}};
+                            {a.part_val, pv_bytes},  {a.part_idx, pi_bytes},   {a.alt_tok, alt_bytes},
+                            {a.part_sum, a.part_sum ? pv_bytes : 0}, {a.alt_prob, a.alt_prob ? n_alt * sizeof(float) : 0}};
     const BufSpan ins[] = {
         {a.base, mv_bytes}, {a.hc_out, hc_bytes}, {a.w1, w_bytes}, {a.w2, w_bytes}, {a.conf_proj, cp_bytes}};
     for (size_t i = 0; i < std::size(outs); ++i) {
@@ -1493,9 +1568,10 @@ inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
                             ArgmaxFinal{{}, a.part_val, a.part_idx, a.tok, chunks, i});
         if (a.alt_tok && i < kTreeBranchDepths) {
             q.parallel_for(sycl::nd_range<1>{arg_groups * kWg, size_t(kWg)},
-                           ArgmaxExcludingPartial{{}, a.col, a.tok, a.part_val, a.part_idx, a.V, i, chunks});
+                           ArgmaxExcludingPartial{{}, a.col, a.tok, a.part_val, a.part_idx, a.part_sum, a.V, i, chunks});
             ev = q.parallel_for(sycl::nd_range<1>{size_t(kSubGroup), size_t(kSubGroup)},
-                                ArgmaxExcludingFinal{{}, a.part_val, a.part_idx, a.alt_tok, chunks, i});
+                                ArgmaxExcludingFinal{{}, a.part_val, a.part_idx, a.alt_tok, a.part_sum,
+                                                     a.col + size_t(i) * a.V, a.tok, a.alt_prob, chunks, i, a.V});
         }
     }
     return ev;

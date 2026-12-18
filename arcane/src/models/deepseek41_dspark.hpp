@@ -563,8 +563,9 @@ public:
     // its readback; never writes a ring. After min_nd_ proposals, stop at the first row that fails
     // the base, tail or cumulative confidence cutoff.
     // want_alt (Wave-22D DDTree): also reduce the second-best token of Markov rows 0..1 on the card
-    // (ArgmaxExcluding*) into host_tc_.alt; the readback stays one small TokConf copy.
-    int draft_block(int32_t anchor, int nd, int pos0, int32_t* out, bool want_alt = false) {
+    // (ArgmaxExcluding*) into host_tc_.alt, optionally with its full-row softmax probability.
+    int draft_block(int32_t anchor, int nd, int pos0, int32_t* out, bool want_alt = false,
+                    bool want_alt_prob = false) {
         using namespace dsv41_graph_detail;
         if (!live_) throw std::logic_error("DSpark: drafter released");
         if (!out || nd < 1 || nd > B_ || anchor < 0 || anchor >= kVocab || pos0 < 0)
@@ -604,9 +605,13 @@ public:
         a.part_val = L_.part_val;
         a.part_idx = L_.part_idx;
         a.alt_tok = want_alt ? tok_conf_alt() : nullptr;
+        if (want_alt && want_alt_prob) {
+            a.part_sum = L_.part_sum;
+            a.alt_prob = tok_conf_alt_prob();
+        }
         last_has_conf_ = need_conf;
         dsv41_dspark::launch_markov_head(q, a, fast_markov_);
-        q.memcpy(&host_tc_, L_.tok_conf, sizeof(host_tc_));
+        q.memcpy(&host_tc_, L_.tok_conf, a.alt_prob ? sizeof(host_tc_) : offsetof(TokConf, alt_prob));
         q.wait_and_throw();
         if (comm6_) comm6_->wait_gpu_route_pending();
         if (test_reject_every_ > 0 && ((stats_.drafts + 1) % test_reject_every_) == 0)
@@ -634,27 +639,27 @@ public:
     }
 
     // Wave-22D DDTree (opt-in): draft_block's spine plus up to kTreeBranchDepths second-best siblings, reduced on the
-    // card by ArgmaxExcluding* over the same Markov rows 0..1 (no column-logit readback). With the confidence head
-    // live, a sibling is added only where min_conf <= conf[i] < max_conf. tree_branch <= 1
+    // card by ArgmaxExcluding* over the same Markov rows 0..1 (no column-logit readback). The sigmoid confidence
+    // band [min_conf, max_conf) and the runner-up softmax floor are independent. tree_branch <= 1
     // is exactly draft_block's chain. node_cap bounds the drafts the tree carries. Returns tree.M - 1.
     int draft_tree(int32_t anchor, int nd, int pos0, int node_cap, int tree_branch,
                    dsv41_dspark::DsparkTreeProposal& tree, int32_t* chain_out = nullptr, int* n_chain_out = nullptr,
                    float max_conf = dsv41_dspark::kTreeMaxConfDefault,
-                   float min_conf = dsv41_dspark::kTreeMinConfDefault) {
+                   float min_conf = dsv41_dspark::kTreeMinConfDefault,
+                   float min_alt_prob = dsv41_dspark::kTreeMinAltProbDefault) {
         using namespace dsv41_graph_detail;
         std::array<int32_t, kBlockMax> chain{};
         if (nd < 1 || nd > B_ || nd > kBlockMax) throw std::invalid_argument("DSpark: invalid tree request");
-        const bool want_alt = tree_branch >= 2;
-        const int n_block = draft_block(anchor, nd, pos0, chain.data(), want_alt);
+        const bool want_alt = tree_branch >= 2 && node_cap > 0 && std::isfinite(min_alt_prob) && min_alt_prob <= 1.0f;
+        const bool want_alt_prob = want_alt && min_alt_prob > 0.0f;
+        const int n_block = draft_block(anchor, nd, pos0, chain.data(), want_alt, want_alt_prob);
         if (chain_out) std::copy_n(chain.data(), n_block, chain_out);
         if (n_chain_out) *n_chain_out = n_block;
         const int n = std::min(n_block, std::max(0, node_cap));
-        int32_t alt[dsv41_dspark::kTreeBranchDepths] = {dsv41_dspark::kInvalidProposal, dsv41_dspark::kInvalidProposal};
-        const int n_alt = want_alt && n > 0 ? std::min({n, nd, dsv41_dspark::kTreeBranchDepths}) : 0;
-        for (int i = 0; i < n_alt; ++i) alt[i] = host_tc_.alt[i];
-        tree = dsv41_dspark::build_dspark_tree(anchor, chain.data(), n, alt, n_alt, std::max(0, node_cap),
+        const int n_alt = want_alt ? std::min(n, dsv41_dspark::kTreeBranchDepths) : 0;
+        tree = dsv41_dspark::build_dspark_tree(anchor, chain.data(), n, host_tc_.alt, n_alt, std::max(0, node_cap),
                                                tree_branch, kVocab, last_has_conf_ ? host_tc_.conf : nullptr,
-                                               max_conf, min_conf);
+                                               max_conf, min_conf, want_alt_prob ? host_tc_.alt_prob : nullptr, min_alt_prob);
         return tree.M - 1;
     }
 
@@ -702,8 +707,8 @@ private:
         std::byte* route_packet = nullptr;                          // [int32 ids | float weights], 5 x 3 slots
         float *sh_g = nullptr, *sh_u = nullptr, *sh_a = nullptr, *sh_out = nullptr, *moe_out = nullptr;
         float *hc_out = nullptr, *head_in = nullptr, *base_logits = nullptr, *col_logits = nullptr;
-        std::byte* tok_conf = nullptr;                              // int32 tok[6] | float conf[5]
-        float* part_val = nullptr;
+        std::byte* tok_conf = nullptr;                              // device mirror of TokConf
+        float *part_val = nullptr, *part_sum = nullptr;
         int32_t* part_idx = nullptr;
         uint8_t* embd_stage = nullptr;  // --embed-host: [kBlockMax, token_embd row] raw rows on the owner
     };
@@ -835,17 +840,19 @@ private:
         }
     };
 
-    // Pageable readback of the Markov chain: one small copy (tok, conf, and the Wave-22D DDTree siblings).
+    // One pageable copy. Only a positive DDTree floor needs the trailing probabilities.
     struct TokConf {
         int32_t tok[kBlockMax + 1];
         float conf[kBlockMax];
         int32_t alt[dsv41_dspark::kTreeBranchDepths];
+        float alt_prob[dsv41_dspark::kTreeBranchDepths];
     };
     static_assert(sizeof(TokConf) == (kBlockMax + 1) * sizeof(int32_t) + kBlockMax * sizeof(float) +
-                                         dsv41_dspark::kTreeBranchDepths * sizeof(int32_t));
+                                         dsv41_dspark::kTreeBranchDepths * (sizeof(int32_t) + sizeof(float)));
     int32_t* tok_conf_tok() const { return reinterpret_cast<int32_t*>(L_.tok_conf); }
     float* tok_conf_conf() const { return reinterpret_cast<float*>(L_.tok_conf + offsetof(TokConf, conf)); }
     int32_t* tok_conf_alt() const { return reinterpret_cast<int32_t*>(L_.tok_conf + offsetof(TokConf, alt)); }
+    float* tok_conf_alt_prob() const { return reinterpret_cast<float*>(L_.tok_conf + offsetof(TokConf, alt_prob)); }
 
     // ---- planner (count, validate, allocate) -----------------------------------------------------------------------
     static const DTensor& need(const Header& h, Arena& a, const std::string& name, uint32_t type,
@@ -1026,7 +1033,8 @@ private:
         L.col_logits = F(B * kVocab);
         L.tok_conf = a.take<std::byte>(sizeof(TokConf));
         const size_t chunks = size_t(dsv41_dspark::markov_argmax_chunks(kVocab));
-        L.part_val = F(chunks);
+        L.part_val = F(2 * chunks);
+        L.part_sum = L.part_val ? L.part_val + chunks : nullptr;
         L.part_idx = a.take<int32_t>(chunks);
         // Sized for the widest embeddable row (F32), so the estimate does not depend on the target's type.
         if (roles.embed_host) L.embd_stage = a.take<uint8_t>(B * kEmbd * sizeof(float));

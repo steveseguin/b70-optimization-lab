@@ -627,6 +627,15 @@ jobs:
       - name: Test Wave-22W DSV41 Stage 3 formats, P2P policy, and asymmetric VRAM cap on CPU
         timeout-minutes: 10
         run: python3 -B arcane/tests/test_dsv41_w22w_stage3_formats_gpu.py --check
+      - name: Test Wave-23F Track A DSV41 Tier-2 direct I/O on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_w23f_odirect_tier2_cpu.py
+      - name: Test Wave-23F Track B DSV41 MXFP4 fast decode on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_w23f_mxfp4_fast_dec_gpu.py
+      - name: Test Wave-23F Track C DSV41 DDTree margin on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_w23f_ddtree_margin_cpu.py
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py

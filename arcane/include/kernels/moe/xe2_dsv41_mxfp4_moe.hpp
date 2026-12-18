@@ -15,6 +15,7 @@
 #endif
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -95,6 +96,98 @@ inline void build_mxfp4_moe_sorted_plan(const int32_t* hit_tok, const int32_t* h
     if (!hit_tok || !hit_expert || !hit_weight) throw std::invalid_argument("mxfp4_moe: null hit arrays");
     build_mxfp4_moe_sorted_plan_by(n_hits, n_local, M, p, [&](int j) { return hit_tok[j]; },
                                    [&](int j) { return hit_expert[j]; }, [&](int j) { return hit_weight[j]; });
+}
+
+// Wave-23F: small-decode hits travel in the kernel object, not device metadata.
+// tok_or_act is an x token for gate/up and an act row for down. out_row is the
+// destination row in act (gate/up) or out (down). The sorted plan supplies both
+// mappings: MXFP4 down reads act[h], while down-only reads act[perm[h]]; both
+// write out[perm[h]]. No queue operation is needed to publish this plan.
+struct Mxfp4MoeInlineHit36 {
+    int32_t tok_or_act;
+    int32_t expert;
+    int32_t out_row;
+    float wt;
+};
+struct Mxfp4MoeInlinePlan36 {
+    int32_t n_hits = 0, reserved0 = 0, reserved1 = 0, reserved2 = 0;
+    uint64_t w0=0,w1=0,w2=0,w3=0,w4=0,w5=0,w6=0,w7=0,w8=0,w9=0,w10=0,w11=0;
+    uint64_t w12=0,w13=0,w14=0,w15=0,w16=0,w17=0,w18=0,w19=0,w20=0,w21=0,w22=0,w23=0;
+    uint64_t w24=0,w25=0,w26=0,w27=0,w28=0,w29=0,w30=0,w31=0,w32=0,w33=0,w34=0,w35=0;
+
+    void set(int i, uint64_t v) {
+        switch (i) {
+        case 0:w0=v;break; case 1:w1=v;break; case 2:w2=v;break; case 3:w3=v;break;
+        case 4:w4=v;break; case 5:w5=v;break; case 6:w6=v;break; case 7:w7=v;break;
+        case 8:w8=v;break; case 9:w9=v;break; case 10:w10=v;break; case 11:w11=v;break;
+        case 12:w12=v;break; case 13:w13=v;break; case 14:w14=v;break; case 15:w15=v;break;
+        case 16:w16=v;break; case 17:w17=v;break; case 18:w18=v;break; case 19:w19=v;break;
+        case 20:w20=v;break; case 21:w21=v;break; case 22:w22=v;break; case 23:w23=v;break;
+        case 24:w24=v;break; case 25:w25=v;break; case 26:w26=v;break; case 27:w27=v;break;
+        case 28:w28=v;break; case 29:w29=v;break; case 30:w30=v;break; case 31:w31=v;break;
+        case 32:w32=v;break; case 33:w33=v;break; case 34:w34=v;break; case 35:w35=v;break;
+        default:break;
+        }
+    }
+    [[gnu::always_inline]] uint64_t word(int i) const {
+        switch (i) {
+        case 0:return w0; case 1:return w1; case 2:return w2; case 3:return w3;
+        case 4:return w4; case 5:return w5; case 6:return w6; case 7:return w7;
+        case 8:return w8; case 9:return w9; case 10:return w10; case 11:return w11;
+        case 12:return w12; case 13:return w13; case 14:return w14; case 15:return w15;
+        case 16:return w16; case 17:return w17; case 18:return w18; case 19:return w19;
+        case 20:return w20; case 21:return w21; case 22:return w22; case 23:return w23;
+        case 24:return w24; case 25:return w25; case 26:return w26; case 27:return w27;
+        case 28:return w28; case 29:return w29; case 30:return w30; case 31:return w31;
+        case 32:return w32; case 33:return w33; case 34:return w34; case 35:return w35;
+        default:return 0;
+        }
+    }
+    Mxfp4MoeInlineHit36 hit(int i) const {
+        const uint64_t v = word(i);
+        return {int32_t(v & 63u), int32_t((v >> 6) & 4095u), int32_t((v >> 18) & 63u),
+                std::bit_cast<float>(uint32_t(v >> 24))};
+    }
+};
+static_assert(sizeof(Mxfp4MoeInlineHit36) == 16);
+static_assert(sizeof(Mxfp4MoeInlinePlan36) == 304);
+static_assert(offsetof(Mxfp4MoeInlinePlan36, w0) == 16);
+
+inline Mxfp4MoeInlinePlan36 build_mxfp4_moe_inline_plan36(const Mxfp4MoeSortedPlan& p, bool gate_up_mxfp4,
+                                                           bool down) {
+    if (p.n_hits < 1 || p.n_hits > 36 || p.tok.size() < size_t(p.n_hits) ||
+        p.expert.size() < size_t(p.n_hits) || p.perm.size() < size_t(p.n_hits) || p.wt.size() < size_t(p.n_hits))
+        throw std::invalid_argument("mxfp4_moe: inline decode needs 1..36 complete sorted hits");
+    Mxfp4MoeInlinePlan36 d;
+    d.n_hits = p.n_hits;
+    for (int h = 0; h < p.n_hits; ++h) {
+        const int32_t orig = p.perm[size_t(h)];
+        if (p.tok[size_t(h)] < 0 || p.tok[size_t(h)] >= 64 || p.expert[size_t(h)] < 0 ||
+            p.expert[size_t(h)] >= 4096 || orig < 0 || orig >= p.n_hits || !std::isfinite(p.wt[size_t(h)]))
+            throw std::invalid_argument("mxfp4_moe: invalid inline hit");
+        const int32_t in = down ? (gate_up_mxfp4 ? h : orig) : p.tok[size_t(h)];
+        const int32_t out = down ? orig : h;
+        const uint64_t packed = uint64_t(uint32_t(in)) | (uint64_t(uint32_t(p.expert[size_t(h)])) << 6) |
+                                (uint64_t(uint32_t(out)) << 18) |
+                                (uint64_t(std::bit_cast<uint32_t>(p.wt[size_t(h)])) << 24);
+        d.set(h, packed);
+    }
+    for (const auto& g : p.groups) {
+        for (int off = 0; off < g.count; off += 8) {
+            const int h = g.start + off;
+            const int len = std::min(8, g.count - off);
+            d.set(h, d.word(h) | (uint64_t(uint32_t(len)) << 56));
+            d.reserved0 = std::max(d.reserved0, len);
+            d.reserved1 |= int32_t(1u << unsigned(len - 1));
+        }
+    }
+    if (d.reserved0 < 1) throw std::invalid_argument("mxfp4_moe: inline groups missing");
+    return d;
+}
+
+inline bool fast_mxfp4_dec_enabled() {
+    const char* v = std::getenv("B70_DSV41_MXFP4_FAST_DEC");
+    return !v || std::strcmp(v, "0") != 0;
 }
 
 // One device buffer holds a plan: [groups | tok | expert | perm | wt], each array 64-byte aligned.
@@ -236,17 +329,120 @@ struct LosslessKernel : Properties {
     }
 };
 
+// Every subgroup owns one output row and one contiguous same-expert tile.
+// RC=1 removes all padded-hit work; RC=2/4/8 reuse each dequantized weight for
+// duplicate experts without changing any hit's block or butterfly order.
+template<bool Down, int RC>
+struct Mxfp4MoeInlineDecKernel : Properties {
+    const uint8_t *w0, *w1;
+    size_t stride0, stride1;
+    const float* x;
+    float* out;
+    Mxfp4MoeInlinePlan36 plan;
+    int FF, K, row_groups;
+    float clamp_limit;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t wg = it.get_group(0);
+        const int hit = int(wg / size_t(row_groups));
+        if (hit >= plan.n_hits) return;
+        const int valid = int(plan.word(hit) >> 56);
+        constexpr int min_valid = RC == 1 ? 1 : RC / 2 + 1;
+        if (valid < min_valid || valid > RC) return;  // another tile-size launch owns these hits
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const int n = int(wg % size_t(row_groups)) * 8 + int(sg.get_group_linear_id());
+        const int N = Down ? K : FF;
+        const int NK = Down ? FF : K;
+        if (n >= N) return;
+        const int expert = int((plan.word(hit) >> 6) & 4095u);
+        const size_t rb = mx::row_bytes(NK);
+        const uint8_t* wr0 = w0 + size_t(expert) * stride0 + size_t(n) * rb;
+        const uint8_t* wr1 = Down ? nullptr : w1 + size_t(expert) * stride1 + size_t(n) * rb;
+        const float* xr[RC];
+        int orow[RC];
+        float weights[RC];
+        float a0[RC] = {}, a1[RC] = {};
+#pragma unroll
+        for (int r = 0; r < RC; ++r) {
+            if (r < valid) {
+                const uint64_t packed = plan.word(hit + r);
+                xr[r] = x + size_t(int(packed & 63u)) * NK + lane;
+                orow[r] = int((packed >> 18) & 63u);
+                weights[r] = std::bit_cast<float>(uint32_t(packed >> 24));
+            } else {
+                xr[r] = x; orow[r] = 0; weights[r] = 0.0f;
+            }
+        }
+        for (int b = 0; b < NK / 32; ++b) {
+            const uint8_t* p0 = wr0 + size_t(b) * 17;
+            const float d0 = mx::e8m0_to_fp32_half(p0[0]);
+            const uint32_t q0 = p0[1 + lane];
+            const float lo0 = float(mx::mxfp4_value(q0 & 15u)) * d0;
+            const float hi0 = float(mx::mxfp4_value(q0 >> 4)) * d0;
+            float lo1 = 0.0f, hi1 = 0.0f;
+            if constexpr (!Down) {
+                const uint8_t* p1 = wr1 + size_t(b) * 17;
+                const float d1 = mx::e8m0_to_fp32_half(p1[0]);
+                const uint32_t q1 = p1[1 + lane];
+                lo1 = float(mx::mxfp4_value(q1 & 15u)) * d1;
+                hi1 = float(mx::mxfp4_value(q1 >> 4)) * d1;
+            }
+#pragma unroll
+            for (int r = 0; r < RC; ++r) {
+                if (r < valid) {
+                    const float xlo = xr[r][size_t(b) * 32];
+                    const float xhi = xr[r][size_t(b) * 32 + 16];
+                    a0[r] = a0[r] + lo0 * xlo;
+                    a0[r] = a0[r] + hi0 * xhi;
+                    if constexpr (!Down) {
+                        a1[r] = a1[r] + lo1 * xlo;
+                        a1[r] = a1[r] + hi1 * xhi;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RC; ++r) {
+            float v0 = a0[r], v1 = Down ? 0.0f : a1[r];
+            v0 = v0 + sycl::permute_group_by_xor(sg, v0, 8u);
+            v0 = v0 + sycl::permute_group_by_xor(sg, v0, 4u);
+            v0 = v0 + sycl::permute_group_by_xor(sg, v0, 2u);
+            v0 = v0 + sycl::permute_group_by_xor(sg, v0, 1u);
+            if constexpr (!Down) {
+                v1 = v1 + sycl::permute_group_by_xor(sg, v1, 8u);
+                v1 = v1 + sycl::permute_group_by_xor(sg, v1, 4u);
+                v1 = v1 + sycl::permute_group_by_xor(sg, v1, 2u);
+                v1 = v1 + sycl::permute_group_by_xor(sg, v1, 1u);
+            }
+            if (lane == 0 && r < valid) {
+                float* dst = out + size_t(orow[r]) * N + n;
+                if constexpr (Down) {
+                    *dst = v0 * weights[r];
+                } else {
+                    float gg = v0, uu = v1;
+                    if (clamp_limit > 0.0f) {
+                        gg = sycl::fmin(gg, clamp_limit);
+                        uu = sycl::fmax(-clamp_limit, sycl::fmin(uu, clamp_limit));
+                    }
+                    *dst = (gg / (1.0f + sycl::exp(-gg))) * uu;
+                }
+            }
+        }
+    }
+};
+
 #ifndef B70_XE_LPG
 namespace es = sycl::ext::intel::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
 using hf = sycl::half;
-template<int RC, bool Down>
-ESIMD_INLINE void load_a(const float* x, const int32_t* tok, const int32_t* act_map, int hit0, int valid, int K,
+template<int RC>
+ESIMD_INLINE void load_a(const float* x, const int32_t* in_rows, int valid, int K,
                          int k0, es::simd<hf, RC * 16>& a0, es::simd<hf, RC * 16>& a1) SYCL_ESIMD_FUNCTION {
     a0 = hf(0); a1 = hf(0);
 #pragma unroll
     for (int r = 0; r < RC; ++r) if (r < valid) {
-        const size_t in_row = Down ? size_t(act_map ? act_map[hit0 + r] : hit0 + r) : size_t(tok[hit0 + r]);
+        const size_t in_row = size_t(in_rows[r]);
         es::simd<float, 32> f = es::block_load<float, 32>(x + in_row * K + k0);
         es::simd<hf, 32> h = es::simd<hf, 32>(es::min(es::max(f, -65504.0f), 65504.0f));
         a0.template select<16, 1>(r * 16) = h.template select<16, 1>(0);
@@ -256,13 +452,12 @@ ESIMD_INLINE void load_a(const float* x, const int32_t* tok, const int32_t* act_
 
 // One producer per row publishes a 512-byte, two-half A tile. Padding rows are
 // zeroed so every work-item follows the same barrier schedule, including N tails.
-template<int RC, bool Down>
-ESIMD_INLINE void stage_a_slm(const float* x, const int32_t* tok, const int32_t* act_map, int hit0, int valid,
-                              int K, int k0, int tid) SYCL_ESIMD_FUNCTION {
+template<int RC>
+ESIMD_INLINE void stage_a_slm_row(const float* x, int32_t my_in_row, int valid, int NK, int k0, int tid)
+    SYCL_ESIMD_FUNCTION {
     es::simd<hf, 16> r0 = hf(0), r1 = hf(0);
     if (tid < valid) {
-        const size_t in_row = Down ? size_t(act_map ? act_map[hit0 + tid] : hit0 + tid) : size_t(tok[hit0 + tid]);
-        const es::simd<float, 32> f = es::block_load<float, 32>(x + in_row * K + k0);
+        const es::simd<float, 32> f = es::block_load<float, 32>(x + size_t(my_in_row) * NK + k0);
         es::simd<hf, 32> h = es::simd<hf, 32>(es::min(es::max(f, -65504.0f), 65504.0f));
         r0 = h.template select<16, 1>(0);
         r1 = h.template select<16, 1>(16);
@@ -354,6 +549,75 @@ ESIMD_INLINE void dequant_b(const uint8_t* rows, size_t rb, int b, int nb,
     }
 }
 
+struct DpasDestination {
+    size_t row;
+    float wt;
+};
+
+// Both plan formats use the same K-block order, SLM barriers and epilogue.
+// Down stages one row per work-item. Gate/up loads all valid rows per work-item.
+template<bool Down, int RC, class Kernel>
+ESIMD_INLINE void dpas_tile(const Kernel& k, int hit0, int valid, int expert, int tid, int n0,
+                            const int32_t* in_rows, int32_t my_in_row) SYCL_ESIMD_FUNCTION {
+    const int N = Down ? k.K : k.FF, NK = Down ? k.FF : k.K;
+    const bool active = n0 < N;
+    const float clamp_limit = k.clamp_limit;
+    const int nb = NK / 32;
+    const size_t rb = mx::row_bytes(NK);
+    const uint8_t* p0 = active ? k.w0 + size_t(expert) * k.stride0 + size_t(n0) * rb : k.w0;
+    const uint8_t* p1 = Down ? nullptr : k.w1 + size_t(expert) * k.stride1 + size_t(n0) * rb;
+    es::simd<float, RC * 16> acc0 = 0.0f, acc1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        es::simd<hf, RC * 16> a0, a1;
+        if constexpr (Down) {
+            if (b > 0) es::barrier();  // all consumers finished the previous tile
+            stage_a_slm_row<RC>(k.x, my_in_row, valid, NK, b * 32, tid);
+            es::barrier();
+        }
+        if (active) {
+            if constexpr (Down) {
+                a0 = es::slm_block_load<hf, RC * 16>(0);
+                a1 = es::slm_block_load<hf, RC * 16>(RC * 32);
+            } else {
+                load_a<RC>(k.x, in_rows, valid, NK, b * 32, a0, a1);
+            }
+            es::simd<hf, 256> b00, b01;
+            dequant_b(p0, rb, b, nb, b00, b01);
+            acc0 = xmx::dpas<8, RC, float>(acc0, b00, a0);
+            acc0 = xmx::dpas<8, RC, float>(acc0, b01, a1);
+            if constexpr (!Down) {
+                es::simd<hf, 256> b10, b11;
+                dequant_b(p1, rb, b, nb, b10, b11);
+                acc1 = xmx::dpas<8, RC, float>(acc1, b10, a0);
+                acc1 = xmx::dpas<8, RC, float>(acc1, b11, a1);
+            }
+        }
+    }
+    if (!active) return;
+    for (int r = 0; r < RC; ++r) if (r < valid) {
+        const auto dst_row = k.destination(hit0 + r);
+        es::simd<float, 16> values = acc0.template select<16, 1>(r * 16);
+        if constexpr (Down) {
+            values = values * dst_row.wt;
+        } else {
+            es::simd<float, 16> gg = values;
+            es::simd<float, 16> uu = acc1.template select<16, 1>(r * 16);
+            if (clamp_limit > 0.0f) {
+                gg = es::min(gg, clamp_limit);
+                uu = es::max(-clamp_limit, es::min(uu, clamp_limit));
+            }
+            values = (gg / (1.0f + es::exp(-gg))) * uu;
+        }
+        float* dst = k.out + dst_row.row * N + n0;
+        if (n0 + 16 <= N && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
+            es::block_store<float, 16>(dst, values, es::properties{es::alignment<16>});
+        } else {
+#pragma unroll
+            for (int n = 0; n < 16; ++n) if (n0 + n < N) dst[n] = values[n];
+        }
+    }
+}
+
 template<bool Down>
 struct DpasKernel {
     const uint8_t *w0, *w1;
@@ -366,6 +630,9 @@ struct DpasKernel {
     int n_hits, n_groups, FF, K, total_tiles;
     float clamp_limit;
     const int32_t *act_map, *out_map;   // Wave-22W: null = identity
+    ESIMD_INLINE DpasDestination destination(int h) const SYCL_ESIMD_FUNCTION {
+        return {out_map ? size_t(out_map[h]) : size_t(h), Down ? wt[h] : 0.0f};
+    }
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
     }
@@ -377,65 +644,57 @@ struct DpasKernel {
         const auto gr = find_group(groups, n_groups, mt);
         const int hit0 = gr.start + (mt - gr.tile0) * RC;
         const int valid = (RC < gr.count - (mt - gr.tile0) * RC) ? RC : gr.count - (mt - gr.tile0) * RC;
-        const int N = Down ? K : FF, NK = Down ? FF : K;
         const int tid = int(it.get_local_id(1));
         const int n0 = (int(it.get_group(1)) * 8 + tid) * 16;
-        const bool active = n0 < N;
-        if constexpr (!Down) if (!active) return;
-        const int nb = NK / 32;
-        const size_t rb = mx::row_bytes(NK);
-        const uint8_t* p0 = active ? w0 + size_t(gr.expert) * stride0 + size_t(n0) * rb : w0;
-        const uint8_t* p1 = Down ? nullptr : w1 + size_t(gr.expert) * stride1 + size_t(n0) * rb;
-        es::simd<float, RC * 16> acc0 = 0.0f, acc1 = 0.0f;
-        for (int b = 0; b < nb; ++b) {
-            es::simd<hf, RC * 16> a0, a1;
-            if constexpr (Down) {
-                if (b > 0) es::barrier();  // all consumers finished the previous tile
-                stage_a_slm<RC, Down>(x, tok, act_map, hit0, valid, NK, b * 32, tid);
-                es::barrier();
-            }
-            if (active) {
-                if constexpr (Down) {
-                    a0 = es::slm_block_load<hf, RC * 16>(0);
-                    a1 = es::slm_block_load<hf, RC * 16>(RC * 32);
-                } else {
-                    load_a<RC, Down>(x, tok, act_map, hit0, valid, NK, b * 32, a0, a1);
-                }
-                es::simd<hf, 256> b00, b01;
-                dequant_b(p0, rb, b, nb, b00, b01);
-                acc0 = xmx::dpas<8, RC, float>(acc0, b00, a0);
-                acc0 = xmx::dpas<8, RC, float>(acc0, b01, a1);
-                if constexpr (!Down) {
-                    es::simd<hf, 256> b10, b11;
-                    dequant_b(p1, rb, b, nb, b10, b11);
-                    acc1 = xmx::dpas<8, RC, float>(acc1, b10, a0);
-                    acc1 = xmx::dpas<8, RC, float>(acc1, b11, a1);
-                }
-            }
+        if constexpr (Down) {
+            const int h = hit0 + tid;
+            const int32_t my_in_row = tid < valid ? (act_map ? act_map[h] : h) : 0;
+            dpas_tile<Down, RC>(*this, hit0, valid, gr.expert, tid, n0, nullptr, my_in_row);
+        } else {
+            if (n0 >= FF) return;
+            dpas_tile<Down, RC>(*this, hit0, valid, gr.expert, tid, n0, tok + hit0, 0);
         }
-        if (!active) return;
-        for (int r = 0; r < RC; ++r) if (r < valid) {
-            const int h = hit0 + r;
-            const size_t orow = out_map ? size_t(out_map[h]) : size_t(h);
-            es::simd<float, 16> values = acc0.template select<16, 1>(r * 16);
-            if constexpr (Down) {
-                values = values * wt[h];
-            } else {
-                es::simd<float, 16> gg = values;
-                es::simd<float, 16> uu = acc1.template select<16, 1>(r * 16);
-                if (clamp_limit > 0.0f) {
-                    gg = es::min(gg, clamp_limit);
-                    uu = es::max(-clamp_limit, es::min(uu, clamp_limit));
-                }
-                values = (gg / (1.0f + es::exp(-gg))) * uu;
-            }
-            float* dst = out + orow * (Down ? K : FF) + n0;
-            if (n0 + 16 <= N && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
-                es::block_store<float, 16>(dst, values, es::properties{es::alignment<16>});
-            } else {
+    }
+};
+
+template<bool Down>
+struct Mxfp4MoeInlineDpasKernel {
+    const uint8_t *w0, *w1;
+    size_t stride0, stride1;
+    const float* x;
+    float* out;
+    Mxfp4MoeInlinePlan36 plan;
+    int FF, K;
+    float clamp_limit;
+
+    ESIMD_INLINE DpasDestination destination(int h) const SYCL_ESIMD_FUNCTION {
+        const auto hit = plan.hit(h);
+        return {size_t(hit.out_row), Down ? hit.wt : 0.0f};
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr int RC = 8;
+        if constexpr (Down) es::slm_init<RC * 32 * sizeof(hf)>();
+        // Only tile starts carry a length. Both early exits are work-group uniform.
+        const int hit0 = int(it.get_group(0));
+        if (hit0 >= plan.n_hits) return;
+        const int valid = int(plan.word(hit0) >> 56);
+        if (valid == 0) return;
+        const int expert = plan.hit(hit0).expert;
+        const int tid = int(it.get_local_id(1));
+        const int n0 = (int(it.get_group(1)) * 8 + tid) * 16;
+        if constexpr (Down) {
+            const int32_t my_in_row = tid < valid ? plan.hit(hit0 + tid).tok_or_act : 0;
+            dpas_tile<Down, RC>(*this, hit0, valid, expert, tid, n0, nullptr, my_in_row);
+        } else {
+            if (n0 >= FF) return;
+            int32_t in_rows[RC]{};
 #pragma unroll
-                for (int n = 0; n < 16; ++n) if (n0 + n < N) dst[n] = values[n];
-            }
+            for (int r = 0; r < RC; ++r)
+                if (r < valid) in_rows[r] = plan.hit(hit0 + r).tok_or_act;
+            dpas_tile<Down, RC>(*this, hit0, valid, expert, tid, n0, in_rows, 0);
         }
     }
 };
@@ -478,6 +737,53 @@ sycl::event launch(sycl::queue& q, const uint8_t* w0, size_t s0, const uint8_t* 
             LosslessKernel<RC, Down>{{},w0,w1,s0,s1,x,out,tok,expert,wt,groups,
                                      n_hits,n_groups,FF,K,rgs,total_tiles,clamp,act_map,out_map});
     }
+}
+
+template<bool Down, bool Dpas>
+sycl::event launch_inline(sycl::queue& q, const uint8_t* w0, size_t s0, const uint8_t* w1, size_t s1,
+                          const float* x, float* out, const Mxfp4MoeInlinePlan36& plan, int E, int FF, int K,
+                          int M, float clamp) {
+    mx::validate_shape(FF, K, M);
+    const int n_hits = plan.n_hits;
+    if (FF % 32 || n_hits < 1 || n_hits > 36 || n_hits > M * 64 || E < 1 || !(clamp >= 0.0f) || !std::isfinite(clamp) ||
+        !q.is_in_order() || !w0 || !x || !out || (!Down && !w1))
+        throw std::invalid_argument("mxfp4_moe: invalid inline decode shape, queue, pointers, or clamp");
+    const int N = Down ? K : FF;
+    const int NK = Down ? FF : K;
+    const size_t rb = mx::row_bytes(NK);
+    if (s0 < size_t(N) * rb || (!Down && s1 < size_t(FF) * rb))
+        throw std::invalid_argument("mxfp4_moe: invalid inline expert stride");
+    for (int h = 0; h < n_hits; ++h) {
+        const auto hp = plan.hit(h);
+        const int in_limit = Down ? n_hits : M;
+        if (hp.tok_or_act < 0 || hp.tok_or_act >= in_limit || hp.expert < 0 || hp.expert >= E ||
+            hp.out_row < 0 || hp.out_row >= n_hits || !std::isfinite(hp.wt))
+            throw std::invalid_argument("mxfp4_moe: inline hit outside its input, output, or expert bank");
+    }
+    const size_t out_bytes = size_t(n_hits) * size_t(N) * sizeof(float);
+    const size_t in_bytes = size_t(Down ? n_hits : M) * size_t(NK) * sizeof(float);
+    if (!mx::detail::ranges_disjoint(out, out_bytes, x, in_bytes) ||
+        !mx::detail::ranges_disjoint(out, out_bytes, w0, size_t(E) * s0) ||
+        (!Down && !mx::detail::ranges_disjoint(out, out_bytes, w1, size_t(E) * s1)))
+        throw std::invalid_argument("mxfp4_moe: inline output overlaps input or weights");
+#ifndef B70_XE_LPG
+    if constexpr (Dpas) {
+        const int nt = (N + 15) / 16;
+        return q.parallel_for(sycl::nd_range<2>{{size_t(n_hits), size_t(((nt + 7) / 8) * 8)}, {1, 8}},
+            Mxfp4MoeInlineDpasKernel<Down>{w0,w1,s0,s1,x,out,plan,FF,K,clamp});
+    }
+#endif
+    const int rgs = (N + 7) / 8;
+    const auto range = sycl::nd_range<1>{size_t(n_hits) * size_t(rgs) * 128, 128};
+    const auto launch_rc = [&]<int RC>() {
+        return q.parallel_for(range, Mxfp4MoeInlineDecKernel<Down,RC>{{},w0,w1,s0,s1,x,out,plan,FF,K,rgs,clamp});
+    };
+    sycl::event last;
+    if (plan.reserved1 & 0x01) last = launch_rc.template operator()<1>();
+    if (plan.reserved1 & 0x02) last = launch_rc.template operator()<2>();
+    if (plan.reserved1 & 0x0c) last = launch_rc.template operator()<4>();
+    if (plan.reserved1 & 0xf0) last = launch_rc.template operator()<8>();
+    return last;
 }
 } // namespace detail
 
@@ -567,6 +873,26 @@ inline void run_mxfp4_moe_bank(sycl::queue& q, bool dpas, bool gate_up_mxfp4, co
     (dpas ? launch_mxfp4_moe_down_dpas : launch_mxfp4_moe_down_lossless)(
         q, wd, sd, act, out, d.tok, d.expert, d.wt, d.n_hits, d.groups, d.n_groups, d.total_tiles, n_local, K, FF,
         M, gate_up_mxfp4 ? nullptr : d.perm, d.perm);
+}
+
+// Zero-copy small-decode entry. The caller uses fast_mxfp4_dec_enabled() and
+// falls back to run_mxfp4_moe_bank for disabled, M>=8, or >36-hit launches.
+// dpas=true uses Mxfp4MoeInlineDpasKernel (0-ULP vs DpasKernel).
+// dpas=false and Xe-LPG use Mxfp4MoeInlineDecKernel (0-ULP vs LosslessKernel).
+inline void run_mxfp4_moe_bank_inline(sycl::queue& q, bool dpas, bool gate_up_mxfp4, const uint8_t* wg, size_t sg,
+                                      const uint8_t* wu, size_t su, const uint8_t* wd, size_t sd, const float* x,
+                                      float* act, float* out, const Mxfp4MoeSortedPlan& p, int n_local, int FF, int K,
+                                      int M, float clamp_limit) {
+    if (!fast_mxfp4_dec_enabled() || M < 1 || M >= 8 || p.n_hits < 1 || p.n_hits > 36)
+        throw std::invalid_argument("mxfp4_moe: inline decode requires the fast switch, M=1..7, and 1..36 hits");
+    if (gate_up_mxfp4) {
+        const auto gu = build_mxfp4_moe_inline_plan36(p, true, false);
+        (dpas ? detail::launch_inline<false, true> : detail::launch_inline<false, false>)(
+            q, wg, sg, wu, su, x, act, gu, n_local, FF, K, M, clamp_limit);
+    }
+    const auto down = build_mxfp4_moe_inline_plan36(p, gate_up_mxfp4, true);
+    (dpas ? detail::launch_inline<true, true> : detail::launch_inline<true, false>)(
+        q, wd, sd, nullptr, 0, act, out, down, n_local, FF, K, M, 0.0f);
 }
 #endif
 } // namespace b70::dsv41_mxfp4_moe

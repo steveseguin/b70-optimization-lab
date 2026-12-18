@@ -1199,6 +1199,7 @@ class DeepSeek41Graph final : public ModelGraph {
     int ddtree_branch_ = 2;
     float ddtree_max_conf_ = dsv41_dspark::kTreeMaxConfDefault;   // B70_DSV41_DDTREE_MAX_CONF: sibling only below it
     float ddtree_min_conf_ = dsv41_dspark::kTreeMinConfDefault;   // B70_DSV41_DDTREE_MIN_CONF: sibling only at/above it
+    float ddtree_min_alt_prob_ = dsv41_dspark::kTreeMinAltProbDefault;
     uint64_t ddtree_trees_ = 0, ddtree_branched_ = 0, ddtree_branch_wins_ = 0;
     bool verify_tree_active_ = false;
     // Wave-22E (B70_DSV41_DDTREE_DPAS, default 1): Balanced tree verify runs the XMX MLA (attend_window_tree_dpas, fused
@@ -3287,6 +3288,7 @@ public:
             };
             parse_conf_env("B70_DSV41_DDTREE_MAX_CONF", ddtree_max_conf_);
             parse_conf_env("B70_DSV41_DDTREE_MIN_CONF", ddtree_min_conf_);
+            parse_conf_env("B70_DSV41_DDTREE_MIN_ALT_PROB", ddtree_min_alt_prob_);
             if (dspark_verify_cap_ < dspark_k_)
                 std::fprintf(stderr, "[DeepSeek41] DSpark verifier cap %d, attached draft depth %d\n",
                              dspark_verify_cap_, dspark_k_);
@@ -3349,9 +3351,9 @@ public:
                          (unsigned long long)spec_drafted);
         }
         if (dspark && ddtree_ && ddtree_trees_) {
-            std::fprintf(stderr, "[DeepSeek41] ddtree(branch=%d min_conf=%.2f max_conf=%.2f max_nodes=%d dpas=%d): %llu trees "
-                         "(%llu branched, %llu branch_wins)\n",
-                         ddtree_branch_, double(ddtree_min_conf_), double(ddtree_max_conf_),
+            std::fprintf(stderr, "[DeepSeek41] ddtree(branch=%d min_conf=%.2f max_conf=%.2f min_alt=%.2f "
+                         "max_nodes=%d dpas=%d): %llu trees (%llu branched, %llu branch_wins)\n",
+                         ddtree_branch_, double(ddtree_min_conf_), double(ddtree_max_conf_), double(ddtree_min_alt_prob_),
                          dspark_verify_cap_set_ ? dspark_verify_cap_ + 1 : dsv41_graph_detail::kVerifyMax,
                          int(balanced_mode_ && balanced_mla_dpas_ && ddtree_dpas_), (unsigned long long)ddtree_trees_,
                          (unsigned long long)ddtree_branched_, (unsigned long long)ddtree_branch_wins_);
@@ -3406,12 +3408,21 @@ private:
             const uint64_t all = off.t0_hits + off.miss_hits;
             std::fprintf(stderr, "[DeepSeek41] offload rank %d: hits %llu resident (%llu probation) %llu staged "
                          "(%.1f%% miss) | %llu experts staged in %llu batches (%llu borrowed) | %llu promotions | "
-                         "stage banks %d, probation %d per block\n", r, (unsigned long long)off.t0_hits,
+                         "stage banks %d, probation %d per block", r, (unsigned long long)off.t0_hits,
                          (unsigned long long)off.prob_hits, (unsigned long long)off.miss_hits,
                          all ? 100.0 * double(off.miss_hits) / double(all) : 0.0,
                          (unsigned long long)off.staged_experts, (unsigned long long)off.batches,
                          (unsigned long long)off.borrow_batches, (unsigned long long)off.promotions, off.stage_banks,
                          off.prob_per_layer);
+#if defined(B70_DSV41_HAS_EXPERT_TIER)
+            if (off.pool) {
+                const auto t2 = off.pool->tier2_stats();
+                std::fprintf(stderr, " | tier2 direct %llu (%.1f MiB) buffered %llu fallbacks %llu",
+                             (unsigned long long)t2.direct_reads, double(t2.direct_bytes) / double(1u << 20),
+                             (unsigned long long)t2.buffered_reads, (unsigned long long)t2.fallback_events);
+            }
+#endif
+            std::fputc('\n', stderr);
         }
     }
 
@@ -4802,7 +4813,7 @@ private:
     // Wave-22W Stage 3: grouped MXFP4 routed experts for one bank and unsorted hits (resident, Tier-0 or a staged
     // offload batch; out row j belongs to hits[j]). gate_up_mxfp4: MXFP4 gate / up / down. Otherwise ex_a_batch
     // already holds hit j's clamped SwiGLU row at j * kFf (I-quant gate / up) and only the MXFP4 down runs. The host
-    // sorts the hits by (local expert, hit index) into the rank's reusable plan; one waited pageable copy uploads it.
+    // sorts hits by (local expert, hit index). Small decode plans can run inline and skip the waited upload.
     void run_mxfp4_experts(const Block& b, int M, int rank, const ExpertBank& e, const dsv41_ep::EpRankHit* hits,
                            int n_hits, const float* x, float* out, bool gate_up_mxfp4, bool dpas) {
         using namespace dsv41_graph_detail;
@@ -4812,13 +4823,22 @@ private:
         const size_t cap = size_t(max_chunk) * kTopK;
         const int n_local = e.down.n_experts;
         if (e.down.type != GGML_MXFP4 || (gate_up_mxfp4 && (e.gate.type != GGML_MXFP4 || e.up.type != GGML_MXFP4)) ||
-            !rk.mxfp4_meta || size_t(n_hits) > cap || !rk.ex_a_batch || rk.ex_a_batch_floats < size_t(n_hits) * kFf ||
+            size_t(n_hits) > cap || !rk.ex_a_batch || rk.ex_a_batch_floats < size_t(n_hits) * kFf ||
             !out)
             throw std::logic_error("DeepSeek41: MXFP4 routed experts at block " + std::to_string(b.il) +
                                    " without their buffers or formats");
         mxm::build_mxfp4_moe_sorted_plan_by(
             n_hits, n_local, M, rk.mxfp4_plan, [&](int j) { return hits[j].token_idx; },
             [&](int j) { return hits[j].local_expert; }, [&](int j) { return hits[j].weight; });
+        // Both inline paths are 0-ULP identical to their uploaded counterparts; dpas caps at 6 hits (Card-5 ABBA).
+        const int inline_hit_cap = dpas ? 6 : 36;
+        if (mxm::fast_mxfp4_dec_enabled() && M >= 1 && M < 8 && n_hits >= 1 && n_hits <= inline_hit_cap) {
+            mxm::run_mxfp4_moe_bank_inline(q, dpas, gate_up_mxfp4, e.gate.ptr, e.gate.expert_bytes,
+                                           e.up.ptr, e.up.expert_bytes, e.down.ptr, e.down.expert_bytes,
+                                           x, rk.ex_a_batch, out, rk.mxfp4_plan, n_local, kFf, kEmbd, M,
+                                           b.clamp_exp);
+            return;
+        }
         const auto d = mxm::upload_mxfp4_moe_plan(q, rk.mxfp4_plan, cap, rk.mxfp4_meta, rk.mxfp4_meta_bytes,
                                                   rk.mxfp4_stage.data(), rk.mxfp4_stage.count);
         mxm::run_mxfp4_moe_bank(q, dpas, gate_up_mxfp4, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
@@ -4931,21 +4951,21 @@ private:
                 return EIO;
             }
         };
-        // Tier 2: the reader's pageable bounce buffer is reused when this returns. Submit under the lock (readers run
+        // Tier 2: the reader can reuse the three spans when this returns. Submit under the lock (readers run
         // concurrently), then wait outside it on a barrier that covers these three copies.
-        const auto consume_bounce = [](void* ctx, size_t, std::span<const uint8_t> data) noexcept -> int {
+        const auto consume_bounce_spans = [](void* ctx, size_t, dsv41_tier::ExpertSpans data) noexcept -> int {
             auto* c = static_cast<StageCopy*>(ctx);
-            if (data.size() != c->gb + c->ub + c->db) return EINVAL;
+            if (data.gate.size() != c->gb || data.up.size() != c->ub || data.down.size() != c->db) return EINVAL;
             try {
                 sycl::event done;
                 {
                     std::lock_guard lock(*c->mu);
                     bool submitted = false;
                     try {
-                        c->q->memcpy(c->g, data.data(), c->gb);
+                        c->q->memcpy(c->g, data.gate.data(), c->gb);
                         submitted = true;
-                        c->q->memcpy(c->u, data.data() + c->gb, c->ub);
-                        c->q->memcpy(c->d, data.data() + c->gb + c->ub, c->db);
+                        c->q->memcpy(c->u, data.up.data(), c->ub);
+                        c->q->memcpy(c->d, data.down.data(), c->db);
                         done = c->q->ext_oneapi_submit_barrier();
                     } catch (...) {
                         if (submitted) {
@@ -4966,7 +4986,7 @@ private:
         std::vector<uint16_t> brows;
         std::vector<int> batch;
         std::array<StageCopy, kOffloadStageSlots> copies{};
-        std::vector<dsv41_tier::FetchRequest> tier2;
+        std::vector<dsv41_tier::FetchRequest3> tier2;
         std::array<size_t, 64> promoted{};
         int n_promoted = 0;
         try {
@@ -4986,13 +5006,13 @@ private:
                                                   bk.d + size_t(k) * db, gb, ub, db};
                     const size_t index = slot0 + size_t(batch[size_t(k)]);
                     if (off.pool->plan().placement[index].tier == dsv41_tier::TierKind::Tier2Nvme) {
-                        tier2.push_back({index, &copies[size_t(k)], +consume_bounce});
+                        tier2.push_back({index, &copies[size_t(k)], +consume_bounce_spans});
                     } else if (const int rc = off.pool->fetch_expert_sync({index, &copies[size_t(k)], +consume_host})) {
                         throw std::runtime_error("DeepSeek41: Tier-1 expert fetch failed (errno " + std::to_string(rc) +
                                                  ")");
                     }
                 }
-                if (const int rc = off.pool->fetch_tier2_batch(tier2))
+                if (const int rc = off.pool->fetch_tier2_batch_spans(tier2))
                     throw std::runtime_error("DeepSeek41: Tier-2 expert read failed (errno " + std::to_string(rc) + ")");
                 bcs.wait_and_throw();   // the batch is in VRAM before the compute queue reads it
                 for (auto [w, base] : {std::pair{&staged.gate, bk.g}, std::pair{&staged.up, bk.u},
@@ -5830,7 +5850,7 @@ public:
                     ? dsv41_verify_width::limit_proposals(cap, dspark_verify_cap_)
                     : std::min({kVerifyMax - 1, max_ctx - cur_pos - 1, max_chunk - 1});
                 dspark->draft_tree(cur_tok, cap, cur_pos, node_cap, ddtree_branch_, tree, batch.data() + 1, &nd,
-                                   ddtree_max_conf_, ddtree_min_conf_);
+                                   ddtree_max_conf_, ddtree_min_conf_, ddtree_min_alt_prob_);
                 nd = tree.M - 1;
                 ++ddtree_trees_;
                 if (!tree.is_chain()) {

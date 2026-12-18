@@ -1,0 +1,246 @@
+{
+  "wave": "Wave-23F (Z206)",
+  "version": "arcane-v2.3f",
+  "timestamp_utc": "2026-12-18T16:51:30Z",
+  "status": "passed",
+  "journal_readable": true,
+  "total_new_gpu_faults": 0,
+  "benchmark_scope": "100% DeepSeek-V4.1-Flash-1214 (UD-Q3_K_XL 6x/4x & UD-IQ2_XXS 6x/4x/2x + engram-MXFP8 + DSpark-Q8_0), isolated single-process GPU runs (! pgrep -x b70_engine && ! pgrep -x arcane), mode=lossless & mode=balanced, kv=f16, ctx=8192.",
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "bytes": 197801856,
+    "sha256": "46ca27be59682f8b1ff5322dc4e13ce867589f2eeac2764a0756c9f8b14909ab",
+    "tokenizer_path": "arcane/build/arcane_tokenizer",
+    "tokenizer_bytes": 334568,
+    "tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "zeinfo_audit": "WAVE23F_ELF_ZEINFO_CLEAN: Mxfp4MoeInlineDecKernel=8, Mxfp4MoeInlineDpasKernel=2, DpasKernel=2, LosslessKernel=2, ArgmaxExcluding=2, Dsv41Tree=14 (all grf=128, 0 spill/private/scratch/ptmb)"
+  },
+  "track_a_odirect_tier2_zero_copy": {
+    "summary": "Enabled 4 KiB sector-framed O_DIRECT Tier-2 expert reads by default (B70_DSV41_TIER2_DIRECT=1), eliminating buffered pread fallback across 46,080/46,080 unaligned 32B-GGUF slices; added ExpertSpans/FetchRequest3/fetch_tier2_batch_spans zero-copy path into consume_bounce_spans and Tier2Stats/tier2_stats() telemetry.",
+    "files": [
+      "arcane/include/runtime/dsv41_expert_tier.hpp",
+      "arcane/src/models/deepseek41_graph.hpp",
+      "arcane/tests/test_dsv41_w23f_odirect_tier2_cpu.cpp",
+      "arcane/tests/test_dsv41_w23f_odirect_tier2_cpu.py",
+      ".github/workflows/repository-hygiene.yml"
+    ],
+    "offline_gate": "test_dsv41_expert_tier_cpu.py (3953/3953 -O2 & ASan+UBSan, direct_reads=519, hot_allocations=0, BMG-G31/Xe-LPG -Werror syntax) & test_dsv41_w23f_odirect_tier2_cpu.py (335/335 -O2 & ASan+UBSan, real O_DIRECT on /tmp & /mnt/fast-ai/tmp direct_reads=48 buffered_reads=0 fallback_events=0, BMG-G31/Xe-LPG -Werror syntax) PASS",
+    "live_6x_ud_q3_k_xl_cold": {
+      "cards": "6x",
+      "buffered_reads_direct0": 38874,
+      "direct_reads_direct1": 38886,
+      "fallbacks": 0,
+      "exact_parity": true,
+      "direct0": {
+        "cards": "6x",
+        "lossless_math_tok_s": 4.77,
+        "lossless_prose_tok_s": 1.7,
+        "lossless_p512_tok_s": 48.28,
+        "balanced_math_tok_s": 4.69,
+        "balanced_prose_tok_s": 1.34,
+        "balanced_p512_tok_s": 58.48
+      },
+      "direct1": {
+        "cards": "6x",
+        "lossless_math_tok_s": 10.96,
+        "lossless_prose_tok_s": 4.03,
+        "lossless_p512_tok_s": 78.54,
+        "balanced_math_tok_s": 10.69,
+        "balanced_prose_tok_s": 3.06,
+        "balanced_p512_tok_s": 119.71
+      }
+    },
+    "live_4x_ud_q3_k_xl_chat": {
+      "cards": "4x",
+      "mode": "lossless",
+      "buffered_reads_direct0": 58674,
+      "direct_reads_direct1": 58704,
+      "fallbacks": 0,
+      "exact_parity": true,
+      "direct0": {
+        "cards": "4x",
+        "mode": "lossless",
+        "canon_mean_tok_s": 2.66,
+        "code_tok_s": 2.32,
+        "math_tok_s": 3.23,
+        "prose_tok_s": 2.43,
+        "p512_tok_s": 30.48
+      },
+      "direct1": {
+        "cards": "4x",
+        "mode": "lossless",
+        "canon_mean_tok_s": 5.89,
+        "code_tok_s": 5.2,
+        "math_tok_s": 7.11,
+        "prose_tok_s": 5.34,
+        "p512_tok_s": 56.16
+      }
+    },
+    "live_4x_ud_iq2_xxs_chat": {
+      "cards": "4x",
+      "mode": "lossless",
+      "buffered_reads_direct0": 26694,
+      "direct_reads_direct1": 26691,
+      "fallbacks": 0,
+      "exact_parity": true,
+      "direct0": {
+        "cards": "4x",
+        "mode": "lossless",
+        "canon_mean_tok_s": 9.01,
+        "code_tok_s": 8.45,
+        "math_tok_s": 11.47,
+        "prose_tok_s": 7.09,
+        "p512_tok_s": 98.55
+      },
+      "direct1": {
+        "cards": "4x",
+        "mode": "lossless",
+        "canon_mean_tok_s": 16.51,
+        "code_tok_s": 15.58,
+        "math_tok_s": 21.06,
+        "prose_tok_s": 12.89,
+        "p512_tok_s": 163.85
+      }
+    },
+    "live_2x_ud_iq2_xxs_chat": {
+      "cards": "2x",
+      "mode": "lossless",
+      "buffered_reads_direct0": 47199,
+      "direct_reads_direct1": 47076,
+      "fallbacks": 0,
+      "exact_parity": true,
+      "direct0": {
+        "cards": "2x",
+        "mode": "lossless",
+        "canon_mean_tok_s": 3.64,
+        "code_tok_s": 3.16,
+        "math_tok_s": 5.06,
+        "prose_tok_s": 2.71
+      },
+      "direct1": {
+        "cards": "2x",
+        "mode": "lossless",
+        "canon_mean_tok_s": 7.16,
+        "code_tok_s": 6.14,
+        "math_tok_s": 10.1,
+        "prose_tok_s": 5.24
+      }
+    }
+  },
+  "track_b_mxfp4_inline_dec_and_dpas": {
+    "summary": "Added Mxfp4MoeInlineDecKernel<Down, RC> (RC=1,2,4,8) and Mxfp4MoeInlineDpasKernel<Down> sharing dpas_tile() with 304 B by-value Mxfp4MoeInlinePlan36 (0 queue drains, 0 USM meta buffer), wired into run_mxfp4_experts via inline_hit_cap = dpas ? 6 : 36.",
+    "files": [
+      "arcane/include/kernels/moe/xe2_dsv41_mxfp4_moe.hpp",
+      "arcane/src/models/deepseek41_graph.hpp",
+      "arcane/tests/test_dsv41_w23f_mxfp4_fast_dec_gpu.cpp",
+      "arcane/tests/test_dsv41_w23f_mxfp4_fast_dec_gpu.py",
+      ".github/workflows/repository-hygiene.yml"
+    ],
+    "card5_gate": "ONEAPI_DEVICE_SELECTOR=level_zero:5 python3 -B arcane/tests/test_dsv41_w23f_mxfp4_fast_dec_gpu.py --gpu: 49 host checks (-O2 & ASan+UBSan), BMG-G31 & Xe-LPG -Werror syntax; Mxfp4MoeInlineDecKernel (8 kernels) & Mxfp4MoeInlineDpasKernel (2 kernels) grf=128 spill=0 private=0 scratch=0 ptmb=0; ZERO_ULP_PASS comparisons=60 values=2246656 memcmp=0 (dpas=0/1, M=1..7, M_INVARIANCE memcmp=0); COLD_ABBA inline_lossless M=1 1.8649x (490.9 vs 915.4 us), M=2 1.9361x (768.6 vs 1488.0 us), M=4 1.4333x (1419.0 vs 2033.8 us), M=6 1.3336x (1796.6 vs 2396.0 us); inline_dpas M=1 1.0700x (660.3 vs 706.6 us), M=2 0.9847x, M=4 0.9325x, M=6 0.8497x; TOTAL_NEW_GPU_FAULTS=0",
+    "live_6x_ud_q3_k_xl_warm_abba_chat": {
+      "cards": "6x",
+      "lossless_delta_pct": 3.56,
+      "balanced_delta_pct": 0.47,
+      "direct_reads_min": 45711,
+      "direct_reads_max": 46110,
+      "buffered_reads": 0,
+      "fallbacks": 0,
+      "exact_parity": true,
+      "fast0_A1": {
+        "cards": "6x",
+        "lossless_mean_tok_s": 15.83,
+        "lossless_p512_tok_s": 91.89,
+        "balanced_mean_tok_s": 15.99,
+        "balanced_p512_tok_s": 151.59
+      },
+      "fast1_B1": {
+        "cards": "6x",
+        "lossless_mean_tok_s": 16.39,
+        "lossless_p512_tok_s": 91.98,
+        "balanced_mean_tok_s": 16.08,
+        "balanced_p512_tok_s": 155.96
+      },
+      "fast1_B2": {
+        "cards": "6x",
+        "lossless_mean_tok_s": 16.47,
+        "lossless_code_tok_s": 16.63,
+        "lossless_math_tok_s": 20.28,
+        "lossless_prose_tok_s": 12.5,
+        "lossless_p512_tok_s": 91.42,
+        "balanced_mean_tok_s": 16.14,
+        "balanced_code_tok_s": 13.76,
+        "balanced_math_tok_s": 21.63,
+        "balanced_prose_tok_s": 13.04,
+        "balanced_p512_tok_s": 155.33
+      },
+      "fast0_A2": {
+        "cards": "6x",
+        "lossless_mean_tok_s": 15.9,
+        "lossless_p512_tok_s": 91.16,
+        "balanced_mean_tok_s": 16.08,
+        "balanced_p512_tok_s": 155.98
+      }
+    }
+  },
+  "track_c_ddtree_alt_prob": {
+    "summary": "Added softmax alt_prob output to ArgmaxExcludingPartial/ArgmaxExcludingFinal, markov_top2_probs branching with B70_DSV41_DDTREE_MIN_ALT_PROB (default 0.15) in DSpark DDTree, while keeping B70_DSV41_DDTREE=0 default in Wave-23F (promoting DDTREE=1 MAX_CONF=0.70 MIN_ALT_PROB=0.20 offload=0 default to Wave-23G).",
+    "files": [
+      "arcane/src/models/deepseek41_dspark_core.hpp",
+      "arcane/src/models/deepseek41_dspark.hpp",
+      "arcane/src/models/deepseek41_graph.hpp",
+      "arcane/tests/test_dsv41_w22d_ddtree_gpu.cpp",
+      "arcane/tests/test_dsv41_w23f_ddtree_margin_cpu.cpp",
+      "arcane/tests/test_dsv41_w23f_ddtree_margin_cpu.py",
+      ".github/workflows/repository-hygiene.yml"
+    ],
+    "offline_and_card5_gate": "test_dsv41_w23f_ddtree_margin_cpu.py (Ran 2 tests OK -O2 & ASan+UBSan) & test_dsv41_w22d_ddtree_gpu.py --gpu (AOT_ZEINFO_PASS 9 kernels / 11 entries grf=128 simd=16 spill=0 priv=0 scratch=0 ptmb=0; GPU markov_alt_prob checks=7 failures=0; GPU markov_alt checks=96; tree_comp cases=84 nodes=468; PARITY_PASS memcmp=0; TOTAL_NEW_GPU_FAULTS=0) PASS",
+    "live_6x_ud_iq2_xxs_chat": {
+      "cards": "6x",
+      "exact_parity": true,
+      "ddtree0": {
+        "cards": "6x",
+        "lossless_mean_tok_s": 56.38,
+        "lossless_code_tok_s": 57.31,
+        "lossless_math_tok_s": 74.32,
+        "lossless_prose_tok_s": 37.5,
+        "balanced_mean_tok_s": 84.25,
+        "balanced_code_tok_s": 93.64,
+        "balanced_math_tok_s": 107.21,
+        "balanced_prose_tok_s": 51.91
+      },
+      "ddtree1_alt015": {
+        "cards": "6x",
+        "trees": 133,
+        "branched": 42,
+        "branch_wins": 8,
+        "lossless_mean_tok_s": 58.62,
+        "lossless_delta_pct": 3.97,
+        "lossless_code_tok_s": 62.81,
+        "lossless_math_tok_s": 76.89,
+        "lossless_prose_tok_s": 36.16,
+        "balanced_mean_tok_s": 87.43,
+        "balanced_delta_pct": 3.77,
+        "balanced_code_tok_s": 104.52,
+        "balanced_math_tok_s": 106.25,
+        "balanced_prose_tok_s": 51.53
+      },
+      "ddtree1_alt020": {
+        "cards": "6x",
+        "trees": 134,
+        "branched": 33,
+        "branch_wins": 7,
+        "lossless_mean_tok_s": 58.42,
+        "lossless_delta_pct": 3.62,
+        "lossless_code_tok_s": 62.71,
+        "lossless_math_tok_s": 76.58,
+        "lossless_prose_tok_s": 35.97,
+        "balanced_mean_tok_s": 88.49,
+        "balanced_delta_pct": 5.03,
+        "balanced_code_tok_s": 106.91,
+        "balanced_math_tok_s": 106.27,
+        "balanced_prose_tok_s": 52.3
+      }
+    }
+  },
+  "cross_track_audit": "Claude Opus 5.5 audit (task-85340 & task-85426): 0 [P0] / 0 [P1] ([P2] unused-flag & comment nits resolved); analyze_arcane_tu_coupling.py --check: 0 boundary violations."
+}

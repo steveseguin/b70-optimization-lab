@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
@@ -27,6 +28,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -123,6 +125,42 @@ inline constexpr bool is_sector_aligned(const WeightSlice& s) noexcept {
     return s.byte_len && (s.file_offset | s.byte_len) % 512 == 0;
 }
 
+// Wave-23F. GGUF expert slices are 32-byte aligned, almost never 512-byte aligned. A framed read
+// covers [file_offset - head, round_up(file_offset + byte_len)) at 4 KiB granularity, which also
+// satisfies 512-byte sector devices. The payload starts at frame + head. Bytes past EOF are not read.
+inline constexpr size_t kDirectAlign = 4096;
+
+inline constexpr size_t frame_head(const WeightSlice& s) noexcept {
+    return static_cast<size_t>(s.file_offset % kDirectAlign);
+}
+
+// Callers validate the extent first (ExpertDesc::bytes bounds it below off_t's maximum).
+inline constexpr size_t framed_len(const WeightSlice& s) noexcept {
+    return (frame_head(s) + s.byte_len + kDirectAlign - 1) / kDirectAlign * kDirectAlign;
+}
+
+// Sector-aligned slices keep their exact-offset direct path. Any other slice of at least one page
+// is framed. A misaligned sub-page slice stays buffered: its framed read costs a whole page or two
+// for less than one page of payload, which the page cache serves at least as well.
+inline constexpr bool prefers_direct(const WeightSlice& s) noexcept {
+    return is_sector_aligned(s) || s.byte_len >= kDirectAlign;
+}
+
+// B70_DSV41_TIER2_DIRECT=1 (default) allows O_DIRECT. 0 opens no direct descriptor anywhere in the
+// pool (Tier 1 load and Tier 2 streaming), so every read is buffered + POSIX_FADV_DONTNEED for A/B.
+inline bool tier2_direct_enabled() {
+    const char* v = std::getenv("B70_DSV41_TIER2_DIRECT");
+    return !v || detail::parse_uint(v, 1, "B70_DSV41_TIER2_DIRECT expects 0 or 1") == 1;
+}
+
+// Pool-wide read counters, one per pread that returned data. *_bytes count bytes transferred,
+// so direct_bytes includes frame padding. fallback_events counts direct reads finished buffered:
+// an EINVAL/EOPNOTSUPP rejection (which also disables direct reads on that shard) or a short
+// direct read that made no progress past the bytes already held.
+struct Tier2Stats {
+    uint64_t direct_reads = 0, buffered_reads = 0, direct_bytes = 0, buffered_bytes = 0, fallback_events = 0;
+};
+
 struct ExpertDesc {
     uint32_t layer, global_expert_id;
     WeightSlice gate, up, down;
@@ -214,12 +252,12 @@ struct Shard {
 
     // Keep both descriptors alive through worker shutdown. A filesystem may accept O_DIRECT
     // but reject sector-aligned requests at pread time, including after a short read.
-    void open(const std::string& path, bool aligned) {
+    void open(const std::string& path, bool want_direct) {
         do { buffered = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); } while (buffered < 0 && errno == EINTR);
         if (buffered < 0) throw std::runtime_error("cannot open expert shard " + path);
         (void)::posix_fadvise(buffered, 0, 0, POSIX_FADV_RANDOM);
 #ifdef O_DIRECT
-        if (aligned) {
+        if (want_direct) {
             do { direct = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT); }
             while (direct < 0 && errno == EINTR);
             if (direct >= 0) {
@@ -237,19 +275,37 @@ struct Shard {
             }
         }
 #else
-        (void)aligned;
+        (void)want_direct;
 #endif
     }
 };
+
+inline size_t checked_add(size_t a, size_t b) {
+    if (b > SIZE_MAX - a) throw std::invalid_argument("expert frame size overflow");
+    return a + b;
+}
 }  // namespace detail
 
 // consume must finish using the bytes before returning. It can copy to a caller-owned buffer or
 // perform a waited device transfer. Batch callbacks can run concurrently and in any order.
 // Return zero for success, otherwise an errno value. A permanent VRAM hit needs no callback.
+// The legacy request receives gate|up|down contiguously from a 4 KiB-aligned address.
 struct FetchRequest {
     size_t expert_index;
     void* context;
     int (*consume)(void*, size_t, std::span<const uint8_t>) noexcept;
+};
+
+// Zero-copy form: each span points into the worker's read frame, so the three spans are neither
+// contiguous nor aligned (data() % 4096 == file_offset % 4096 for a streamed slice).
+struct ExpertSpans {
+    std::span<const uint8_t> gate, up, down;
+};
+
+struct FetchRequest3 {
+    size_t expert_index = 0;
+    void* context = nullptr;
+    int (*consume)(void* context, size_t expert_index, ExpertSpans data) noexcept = nullptr;
 };
 
 class Dsv41TieredExpertPool {
@@ -263,38 +319,38 @@ public:
         : plan_(plan_tiers(experts, vram_budget, host_budget, probation_slots)), read_(read_fn) {
         if (!plan_.tier1_bytes && !plan_.tier2_experts) return;
         if (!read_ || (plan_.tier2_experts && !workers)) throw std::invalid_argument("invalid expert reader");
+        const bool allow_direct = tier2_direct_enabled();
         experts_.assign(experts.begin(), experts.end());
         shards_ = std::make_unique<detail::Shard[]>(paths.size());
-        std::vector<bool> used(paths.size()), aligned(paths.size(), true);
+        std::vector<bool> used(paths.size()), direct(paths.size());
+        size_t tier1_frame = 0;
         for (size_t i = 0; i < experts.size(); ++i) {
-            if (plan_.placement[i].tier == TierKind::Tier0Vram) continue;
+            const TierKind tier = plan_.placement[i].tier;
+            if (tier == TierKind::Tier0Vram) continue;
             const auto& e = experts[i];
+            size_t frames = 0;
             for (auto s : {e.gate, e.up, e.down}) {
                 if (s.shard_idx >= paths.size()) throw std::invalid_argument("unknown expert shard");
                 used[s.shard_idx] = true;
-                if (!is_sector_aligned(s)) aligned[s.shard_idx] = false;
+                const bool want = allow_direct && prefers_direct(s);
+                if (want) direct[s.shard_idx] = true;
+                if (want && tier == TierKind::Tier1HostRam && !is_sector_aligned(s))
+                    tier1_frame = std::max(tier1_frame, framed_len(s));
+                frames = detail::checked_add(frames, framed_len(s));
             }
+            // Spans need sum(frames). The contiguous layout never needs more (see stream()).
+            if (tier == TierKind::Tier2Nvme) bounce_bytes_ = std::max(bounce_bytes_, frames);
         }
         for (size_t i = 0; i < paths.size(); ++i)
-            if (used[i]) shards_[i].open(paths[i], aligned[i]);
+            if (used[i]) shards_[i].open(paths[i], direct[i]);
 
-        if (plan_.tier1_bytes) {
-            host_ = detail::allocate(2u << 20, plan_.tier1_bytes);
-#ifdef MADV_HUGEPAGE
-            (void)::madvise(host_.get(), plan_.tier1_bytes, MADV_HUGEPAGE);
-#endif
-            for (size_t i = 0; i < experts.size(); ++i) {
-                const auto& p = plan_.placement[i];
-                if (p.tier == TierKind::Tier1HostRam && read_expert(i, host_.get() + p.byte_offset))
-                    throw std::runtime_error("cannot load Tier 1 expert " + std::to_string(i));
-            }
-        }
+        if (plan_.tier1_bytes) load_tier1(tier1_frame);
         if (!plan_.tier2_experts) {
             shards_.reset();  // RAM covers the entire offload. No more file I/O for this rank.
             return;
         }
         for (size_t i = 0; i < workers; ++i)
-            bounce_.push_back(detail::allocate(4096, plan_.max_expert_bytes));
+            bounce_.push_back(detail::allocate(kDirectAlign, bounce_bytes_));
         // The submitting thread is worker 0. All other workers live for the lifetime of the pool.
         try {
             for (size_t i = 1; i < workers; ++i) threads_.emplace_back([this, i] { worker(i); });
@@ -307,6 +363,14 @@ public:
     ~Dsv41TieredExpertPool() { shutdown(); }
     const TierPlan& plan() const noexcept { return plan_; }
     size_t buffer_count() const noexcept { return bounce_.size(); }
+    size_t bounce_bytes() const noexcept { return bounce_bytes_; }
+
+    Tier2Stats tier2_stats() const noexcept {
+        constexpr auto relaxed = std::memory_order_relaxed;
+        return {stats_.direct_reads.load(relaxed), stats_.buffered_reads.load(relaxed),
+                stats_.direct_bytes.load(relaxed), stats_.buffered_bytes.load(relaxed),
+                stats_.fallback_events.load(relaxed)};
+    }
 
     int fetch_expert_sync(const FetchRequest& req) {
         if (req.expert_index >= plan_.placement.size()) return EINVAL;
@@ -319,69 +383,113 @@ public:
         return stream(req, 0);
     }
 
-    // Serialized submissions, parallel reads. Callbacks must not re-enter the pool.
-    // On error, drain all workers before returning the first error. Discard that batch's output.
-    int fetch_tier2_batch(std::span<const FetchRequest> batch) {
-        if (batch.empty()) return 0;
-        for (const auto& req : batch)
-            if (!req.consume || req.expert_index >= plan_.placement.size() ||
-                plan_.placement[req.expert_index].tier != TierKind::Tier2Nvme) return EINVAL;
-        std::lock_guard submit(submit_);
-        {
-            std::lock_guard lock(mutex_);
-            batch_ = batch;
-            error_ = 0;
-            pending_ = threads_.size();
-            ++generation_;
+    // Tier 1 hits are packed: the spans are contiguous in host RAM.
+    int fetch_expert_sync_spans(const FetchRequest3& req) {
+        if (req.expert_index >= plan_.placement.size()) return EINVAL;
+        const auto& p = plan_.placement[req.expert_index];
+        if (p.tier == TierKind::Tier0Vram) return 0;
+        if (!req.consume) return EINVAL;
+        if (p.tier == TierKind::Tier1HostRam) {
+            const auto& e = experts_[req.expert_index];
+            const uint8_t* g = host_.get() + p.byte_offset;
+            const uint8_t* u = g + e.gate.byte_len;
+            const uint8_t* d = u + e.up.byte_len;
+            return req.consume(req.context, req.expert_index,
+                               {{g, e.gate.byte_len}, {u, e.up.byte_len}, {d, e.down.byte_len}});
         }
-        ready_.notify_all();
-        run_batch(0);
-        std::unique_lock lock(mutex_);
-        done_.wait(lock, [&] { return pending_ == 0; });
-        batch_ = {};
-        return error_;
+        std::lock_guard lock(submit_);
+        return stream_spans(req, 0);
     }
 
+    // Serialized submissions, parallel reads. Callbacks must not re-enter the pool.
+    // On error, drain all workers before returning the first error. Discard that batch's output.
+    int fetch_tier2_batch(std::span<const FetchRequest> batch) { return submit_batch(batch); }
+
+    // Same workers and lock. No payload byte is copied or moved inside the pool.
+    int fetch_tier2_batch_spans(std::span<const FetchRequest3> batch) { return submit_batch(batch); }
+
 private:
+    static constexpr size_t kMaxRead = size_t{1} << 30;  // a multiple of kDirectAlign
+
+    struct Counters {
+        std::atomic<uint64_t> direct_reads{0}, buffered_reads{0}, direct_bytes{0}, buffered_bytes{0},
+            fallback_events{0};
+    };
+
     TierPlan plan_;
     ReadFn read_;
     std::vector<ExpertDesc> experts_;
     std::unique_ptr<detail::Shard[]> shards_;
     detail::Buffer host_{nullptr, &std::free};
     std::vector<detail::Buffer> bounce_;
+    size_t bounce_bytes_ = 0;
     std::vector<std::thread> threads_;
     std::mutex submit_, mutex_;
     std::condition_variable ready_, done_;
     std::span<const FetchRequest> batch_;
+    std::span<const FetchRequest3> spans_batch_;
     std::atomic<int> error_{0};
     size_t generation_ = 0, pending_ = 0;
     bool stopping_ = false;
+    mutable Counters stats_;
 
-    int read_slice(WeightSlice s, uint8_t* dst) const noexcept {
+    void load_tier1(size_t frame_bytes) {
+        host_ = detail::allocate(2u << 20, plan_.tier1_bytes);
+#ifdef MADV_HUGEPAGE
+        (void)::madvise(host_.get(), plan_.tier1_bytes, MADV_HUGEPAGE);
+#endif
+        // One transient frame serves every misaligned Tier 1 slice. Freed before streaming starts.
+        detail::Buffer frame{nullptr, &std::free};
+        if (frame_bytes) frame = detail::allocate(kDirectAlign, frame_bytes);
+        for (size_t i = 0; i < plan_.placement.size(); ++i) {
+            const auto& p = plan_.placement[i];
+            if (p.tier == TierKind::Tier1HostRam && load_expert(i, host_.get() + p.byte_offset, frame.get()))
+                throw std::runtime_error("cannot load Tier 1 expert " + std::to_string(i));
+        }
+    }
+
+    void disable_direct(detail::Shard& shard) const noexcept {
+        shard.use_direct = false;
+        stats_.fallback_events.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void account(detail::Shard& shard, bool direct, off_t off, size_t got) const noexcept {
+        constexpr auto relaxed = std::memory_order_relaxed;
+        if (direct) {
+            stats_.direct_reads.fetch_add(1, relaxed);
+            stats_.direct_bytes.fetch_add(got, relaxed);
+            return;
+        }
+        stats_.buffered_reads.fetch_add(1, relaxed);
+        stats_.buffered_bytes.fetch_add(got, relaxed);
+        // Linux ignores partial pages for DONTNEED. Cover both edges even for
+        // sub-page weights or a short read. Xe hosts use 4 KiB base pages.
+        constexpr off_t page = 4096;
+        const off_t start = off - off % page;
+        const off_t span = (off - start + static_cast<off_t>(got) + page - 1) / page * page;
+        (void)::posix_fadvise(shard.buffered, start, span, POSIX_FADV_DONTNEED);
+    }
+
+    // Exact-offset read into dst: direct only while (offset, length, dst) stay sector aligned.
+    int read_exact(WeightSlice s, uint8_t* dst) const noexcept {
         auto& shard = shards_[s.shard_idx];
         while (s.byte_len) {
             const bool direct = shard.use_direct && is_sector_aligned(s) &&
                                 reinterpret_cast<uintptr_t>(dst) % 512 == 0;
-            const size_t n = std::min(s.byte_len, size_t{1} << 30);
+            const size_t n = std::min(s.byte_len, kMaxRead);
             const auto off = static_cast<off_t>(s.file_offset);
-            ssize_t got = read_(direct ? shard.direct : shard.buffered, dst, n, off);
+            const ssize_t got = read_(direct ? shard.direct : shard.buffered, dst, n, off);
             if (got < 0) {
-                if (errno == EINTR) continue;
-                if (direct && (errno == EINVAL || errno == EOPNOTSUPP)) {
-                    shard.use_direct = false;
+                const int err = errno;
+                if (err == EINTR) continue;
+                if (direct && (err == EINVAL || err == EOPNOTSUPP)) {
+                    disable_direct(shard);
                     continue;
                 }
-                return errno ? errno : EIO;
+                return err ? err : EIO;
             }
             if (!got || static_cast<size_t>(got) > n) return EIO;
-            if (!direct) {
-                // Linux ignores partial pages for DONTNEED. Cover both edges even for
-                // sub-page weights or a short read. Xe hosts use 4 KiB base pages.
-                constexpr off_t page = 4096;
-                const off_t start = off - off % page;
-                const off_t span = (off - start + got + page - 1) / page * page;
-                (void)::posix_fadvise(shard.buffered, start, span, POSIX_FADV_DONTNEED);
-            }
+            account(shard, direct, off, static_cast<size_t>(got));
             s.file_offset += got;
             s.byte_len -= got;
             dst += got;
@@ -389,10 +497,53 @@ private:
         return 0;
     }
 
-    int read_expert(size_t i, uint8_t* dst) const noexcept {
+    // Reads s into frame; the payload lands at frame + frame_head(s). Direct reads always start on
+    // a 4 KiB boundary: after a short read they restart at the last whole page held, and if that
+    // makes no progress the rest is read buffered. A read ending at EOF past the payload is complete.
+    int read_framed(WeightSlice s, uint8_t* frame) const noexcept {
+        auto& shard = shards_[s.shard_idx];
+        const size_t head = frame_head(s), want = head + s.byte_len, frame_len = framed_len(s);
+        const uint64_t base = s.file_offset - head;
+        bool direct = shard.use_direct && prefers_direct(s) &&
+                      reinterpret_cast<uintptr_t>(frame) % kDirectAlign == 0;
+        size_t have = direct ? 0 : head;
+        while (have < want) {
+            const size_t pos = direct ? have / kDirectAlign * kDirectAlign : have;
+            const size_t n = std::min((direct ? frame_len : want) - pos, kMaxRead);
+            const auto off = static_cast<off_t>(base + pos);
+            const ssize_t got = read_(direct ? shard.direct : shard.buffered, frame + pos, n, off);
+            if (got < 0) {
+                const int err = errno;
+                if (err == EINTR) continue;
+                if (direct && (err == EINVAL || err == EOPNOTSUPP)) {
+                    disable_direct(shard);
+                    direct = false;
+                    have = std::max(have, head);
+                    continue;
+                }
+                return err ? err : EIO;
+            }
+            if (!got || static_cast<size_t>(got) > n) return EIO;
+            account(shard, direct, off, static_cast<size_t>(got));
+            if (pos + static_cast<size_t>(got) <= have) {  // short direct read inside held bytes
+                stats_.fallback_events.fetch_add(1, std::memory_order_relaxed);
+                direct = false;
+                have = std::max(have, head);
+                continue;
+            }
+            have = pos + static_cast<size_t>(got);
+        }
+        return 0;
+    }
+
+    int load_expert(size_t i, uint8_t* dst, uint8_t* frame) const noexcept {
         const auto& e = experts_[i];
         for (auto s : {e.gate, e.up, e.down}) {
-            if (int rc = read_slice(s, dst)) return rc;
+            const bool framed = frame && !is_sector_aligned(s) && prefers_direct(s) &&
+                                shards_[s.shard_idx].use_direct;
+            const int rc = framed ? read_framed(s, frame) : read_exact(s, dst);
+            if (rc) return rc;
+            if (framed) std::memcpy(dst, frame + frame_head(s), s.byte_len);
             dst += s.byte_len;
         }
         return 0;
@@ -402,15 +553,68 @@ private:
         return req.consume(req.context, req.expert_index, {data, experts_[req.expert_index].bytes()});
     }
 
+    // Contiguous gate|up|down at the bounce base. Slice k is framed at the first page boundary past
+    // the compacted prefix, then slid down; frames never overlap bytes already placed, and
+    // round_up(sum of earlier lengths) + framed_len(k) <= sum of framed lengths up to k.
     int stream(const FetchRequest& req, size_t worker_id) const noexcept {
-        auto* dst = bounce_[worker_id].get();
-        if (int rc = read_expert(req.expert_index, dst)) return rc;
-        return deliver(req, dst);
+        uint8_t* const base = bounce_[worker_id].get();
+        const auto& e = experts_[req.expert_index];
+        size_t cursor = 0;
+        for (auto s : {e.gate, e.up, e.down}) {
+            const bool framed = shards_[s.shard_idx].use_direct && prefers_direct(s);
+            const size_t at = (cursor + kDirectAlign - 1) / kDirectAlign * kDirectAlign;
+            const int rc = framed ? read_framed(s, base + at) : read_exact(s, base + cursor);
+            if (rc) return rc;
+            if (framed && at + frame_head(s) != cursor)
+                std::memmove(base + cursor, base + at + frame_head(s), s.byte_len);
+            cursor += s.byte_len;
+        }
+        return deliver(req, base);
+    }
+
+    // Frames are packed back to back; each span points at its payload inside its frame.
+    int stream_spans(const FetchRequest3& req, size_t worker_id) const noexcept {
+        uint8_t* const base = bounce_[worker_id].get();
+        const auto& e = experts_[req.expert_index];
+        std::array<std::span<const uint8_t>, 3> out{};
+        size_t at = 0, k = 0;
+        for (auto s : {e.gate, e.up, e.down}) {
+            if (int rc = read_framed(s, base + at)) return rc;
+            out[k++] = {base + at + frame_head(s), s.byte_len};
+            at += framed_len(s);
+        }
+        return req.consume(req.context, req.expert_index, {out[0], out[1], out[2]});
+    }
+
+    template <class Request>
+    int submit_batch(std::span<const Request> batch) {
+        if (batch.empty()) return 0;
+        for (const auto& req : batch)
+            if (!req.consume || req.expert_index >= plan_.placement.size() ||
+                plan_.placement[req.expert_index].tier != TierKind::Tier2Nvme) return EINVAL;
+        std::lock_guard submit(submit_);
+        {
+            std::lock_guard lock(mutex_);
+            if constexpr (std::is_same_v<Request, FetchRequest3>) spans_batch_ = batch;
+            else batch_ = batch;
+            error_ = 0;
+            pending_ = threads_.size();
+            ++generation_;
+        }
+        ready_.notify_all();
+        run_batch(0);
+        std::unique_lock lock(mutex_);
+        done_.wait(lock, [&] { return pending_ == 0; });
+        batch_ = {};
+        spans_batch_ = {};
+        return error_;
     }
 
     void run_batch(size_t id) noexcept {
-        for (size_t i = id; i < batch_.size(); i += bounce_.size()) {
-            if (int rc = stream(batch_[i], id)) {
+        const size_t n = batch_.size() + spans_batch_.size();  // one of the two is empty
+        for (size_t i = id; i < n; i += bounce_.size()) {
+            const int rc = batch_.empty() ? stream_spans(spans_batch_[i], id) : stream(batch_[i], id);
+            if (rc) {
                 int expected = 0;
                 error_.compare_exchange_strong(expected, rc);
             }
