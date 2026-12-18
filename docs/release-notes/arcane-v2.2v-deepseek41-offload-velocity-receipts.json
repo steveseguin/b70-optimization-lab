@@ -43,7 +43,8 @@
   },
   "live_verification_4x_cold_lossless": {
     "cards": "0,1,2,3",
-    "flags": "--embed-host --moe-host-gb auto --xeh /tmp/w22v_dsv41.xeh --unlink-xeh --spec 5 --ctx 8192 --kv f16 --gen 64",
+    "flags": "--embed-host --moe-host-gb auto --xeh /tmp/w22v_dsv41.xeh --spec 5 --ctx 8192 --kv f16 --gen 64",
+    "profile_preparation": "For a cold reproduction, use a new nonexistent .xeh path in a writable directory, not --unlink-xeh. Unset B70_DSV41_XEH_LOAD and B70_DSV41_XEH_SAVE so they cannot override it. Generate tokens and exit normally so Arcane can save the profile.",
     "load_s": 32.78,
     "ready_s": 31.5,
     "lossless_canon_mean_tok_s": 11.68,
@@ -60,6 +61,7 @@
   "live_verification_4x_warm_roundtrip": {
     "cards": "0,1,2,3",
     "flags": "--embed-host --moe-host-gb auto --xeh /tmp/w22v_dsv41.xeh --spec 5 --ctx 8192 --kv f16 --gen 64",
+    "profile_preparation": "Start a fresh worker using the .xeh saved by the cold run; record the loaded profile before timing. Save a copy if repeating comparisons from the same warm input.",
     "lossless_canon_mean_tok_s": 54.15,
     "lossless_code_tok_s": 67.86,
     "lossless_math_tok_s": 47.66,

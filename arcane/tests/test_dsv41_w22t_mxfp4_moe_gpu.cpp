@@ -90,6 +90,7 @@ struct GpuCase {
     void run(int M,bool dpas,std::vector<float>& a,std::vector<float>& o){
         std::vector<int32_t> t,e;std::vector<float>w;make_hits(M,t,e,w);auto g=moe::build_mxfp4_moe_groups(e.data(),int(e.size()));upload(t,e,w,g);
         int nh=int(t.size()),ng=int(g.size()),nt=moe::mxfp4_moe_group_tiles(g);size_t gs=size_t(FF)*mx::row_bytes(K),ds=size_t(K)*mx::row_bytes(FF);
+        q.memset(da,0xff,size_t(nh)*FF*4);q.memset(do_,0xff,size_t(nh)*K*4);
         if(dpas){moe::launch_mxfp4_moe_gate_up_dpas(q,dwg,gs,dwu,gs,dx,da,dt,de,dwt,nh,dg,ng,nt,E,FF,K,M,7.0f);
                  moe::launch_mxfp4_moe_down_dpas(q,dwd,ds,da,do_,dt,de,dwt,nh,dg,ng,nt,E,K,FF,M);}
         else{moe::launch_mxfp4_moe_gate_up_lossless(q,dwg,gs,dwu,gs,dx,da,dt,de,dwt,nh,dg,ng,nt,E,FF,K,M,7.0f);
@@ -136,15 +137,18 @@ static void small_down_tests(){
         auto* dg=sycl::malloc_device<moe::Mxfp4MoeGroup>(1,q);
         q.memcpy(dw,w.data(),w.size());q.memcpy(da,act.data(),act.size()*4);q.memcpy(dt,tok.data(),nh*4);
         q.memcpy(de,expert.data(),nh*4);q.memcpy(dwt,wt.data(),nh*4);q.memcpy(dg,groups.data(),sizeof(groups[0]));q.wait();
+        q.memset(dout,0xff,size_t(nh)*K*4);
         moe::launch_mxfp4_moe_down_lossless(q,dw,ws,da,dout,dt,de,dwt,nh,dg,1,1,1,K,NK,nh);
         std::vector<float> loss(size_t(nh)*K),ref(size_t(nh)*K),balanced=loss,single=loss;
         q.memcpy(loss.data(),dout,loss.size()*4);q.wait_and_throw();
         for(int h=0;h<nh;++h){mx::matmul_mxfp4_cpu(w.data(),act.data()+size_t(h)*NK,ref.data()+size_t(h)*K,K,NK,1);
             for(int n=0;n<K;++n)ref[size_t(h)*K+n]*=wt[h];}
         if(std::memcmp(loss.data(),ref.data(),loss.size()*4))throw std::runtime_error("small Lossless parity");
+        q.memset(dout,0xff,size_t(nh)*K*4);
         moe::launch_mxfp4_moe_down_dpas(q,dw,ws,da,dout,dt,de,dwt,nh,dg,1,1,1,K,NK,nh);
         q.memcpy(balanced.data(),dout,balanced.size()*4);q.wait_and_throw();
         groups[0].count=1;q.memcpy(dg,groups.data(),sizeof(groups[0]));q.wait();
+        q.memset(dout,0xff,size_t(nh)*K*4);
         moe::launch_mxfp4_moe_down_dpas(q,dw,ws,da,dout,dt,de,dwt,1,dg,1,1,1,K,NK,1);
         q.memcpy(single.data(),dout,K*4);q.wait_and_throw();
         if(std::memcmp(balanced.data(),single.data(),K*4))throw std::runtime_error("small DPAS M invariance");

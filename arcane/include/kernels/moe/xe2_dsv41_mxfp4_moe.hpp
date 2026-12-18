@@ -296,7 +296,7 @@ ESIMD_INLINE void dequant_b_scalar(const uint8_t* rows, size_t rb, int b,
 // even the fifth dword stays inside the following block of the same row.
 ESIMD_INLINE es::simd<float, 16> e8m0_to_float(es::simd<uint32_t, 16> scale) SYCL_ESIMD_FUNCTION {
     es::simd<uint32_t, 16> bits = (scale - 1u) << 23;
-    bits.merge(0x00200000u << scale, scale < 2u);
+    bits.merge(0x00200000u << (scale & 1u), scale < 2u);
     return bits.template bit_cast_view<float>();
 }
 
@@ -339,7 +339,7 @@ ESIMD_INLINE void dequant_b_fast(const uint32_t* aligned, size_t rb,
 // scalar path: no wide access can cross either a row's last byte or the USM end.
 ESIMD_INLINE void dequant_b(const uint8_t* rows, size_t rb, int b, int nb,
                             es::simd<hf, 256>& b0, es::simd<hf, 256>& b1) SYCL_ESIMD_FUNCTION {
-    if ((rb & 3u) != 0 || b + 1 >= nb) {
+    if ((rb & 3u) != 0 || b + 1 >= nb || (b == 0 && (reinterpret_cast<uintptr_t>(rows) & 3u) != 0)) {
         dequant_b_scalar(rows, rb, b, b0, b1);
         return;
     }

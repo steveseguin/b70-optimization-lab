@@ -2847,7 +2847,7 @@ def _write_arch_gguf(path: Path, arch: str, chat_template: str | None = None) ->
 
 
 class DeepSeek41ServingTest(unittest.TestCase):
-    """Wave-18H Track B: deepseek41 keeps FP16 KV in lossless and balanced, EP=6 rules fail before any worker starts."""
+    """DeepSeek 4.1 keeps FP16 KV and validates 1..8 cards per replica before any worker starts."""
 
     SIX = ["--cards", "0,1,2,3,4,5"]
 
@@ -2926,15 +2926,28 @@ class DeepSeek41ServingTest(unittest.TestCase):
         kwargs, _ = self._spawn_kwargs(*self.SIX, "--draft", str(self.draft))
         self.assertIsNone(kwargs["dflash_spec"])  # b70_engine applies the DSpark default depth (5)
 
+    def test_wave22u_topologies_reach_spawn_with_fp16(self):
+        for args, expected_groups in (
+            (("--card", "0"), ["0"]),
+            (("--cards", "0,1,2,3"), ["0,1,2,3"]),
+            (("--cards", "0,1,2,3,4,5,6,7"), ["0,1,2,3,4,5,6,7"]),
+            (("--replica-cards", "0,1,2;3,4,5"), ["0,1,2", "3,4,5"]),
+        ):
+            with self.subTest(args=args):
+                kwargs, _ = self._spawn_kwargs(*args)
+                self.assertEqual(kwargs["card_groups"], expected_groups)
+                self.assertEqual(kwargs["kv"], "f16")
+
     def test_q8_kv_speed_and_wrong_topology_fail_before_spawn(self):
         draft = str(self.draft)
         for bad, message in (
             ([*self.SIX, "--mode", "balanced", "--kv", "q8_0"], "refuses --kv q8_0"),
             ([*self.SIX, "--kv", "q8"], "refuses --kv q8"),
             ([*self.SIX, "--mode", "speed", "--kv", "q8"], "refuses --kv q8"),
-            (["--card", "0"], "exactly 6 cards"),
-            (["--cards", "0,1,2,3"], "EP=6"),
-            (["--replica-cards", "0,1,2;3,4,5"], "exactly 6 cards"),
+            (["--cards", "0,1,2,3,4,5,6,7,8"], "requires 1..8 distinct"),
+            (["--cards", "0,01,1"], "Duplicate card"),
+            (["--replica-cards", "0,1,2;2,3,4"], "must use disjoint cards"),
+            (["--card", "-1"], "nonnegative card index"),
             ([*self.SIX, "--slots", "2"], "one sequence"),
             ([*self.SIX, "--mtp", "2"], "no --dflash or --mtp"),
             ([*self.SIX, "--lookup", "6"], "--lookup 1..5"),
@@ -2999,22 +3012,24 @@ class DeepSeek41ServingTest(unittest.TestCase):
 
     def test_lookup_one_to_five_without_draft(self):
         # Wave-21X: prompt lookup is the alternative to a DSpark --draft; 0 or omitted leaves it off.
+        for count in range(1, 9):
+            groups = [",".join(map(str, range(count)))]
+            for lookup in (None, 0, 1, 2, 3, 4, 5):
+                with self.subTest(count=count, lookup=lookup):
+                    server.validate_deepseek41_args(groups, 1, "", 0, lookup, "", None)
+                    server.validate_deepseek41_args(groups, 1, "", -1, lookup, "", None)
         six = ["0,1,2,3,4,5"]
-        for lookup in (None, 0, 1, 2, 3, 4, 5):
-            with self.subTest(lookup=lookup):
-                server.validate_deepseek41_args(six, 1, "", 0, lookup, "", None)
-                server.validate_deepseek41_args(six, 1, "", -1, lookup, "", None)
         for lookup in (6, 7, -1, True, "3"):
             with self.subTest(lookup=lookup), self.assertRaisesRegex(ValueError, r"--lookup 1\.\.5"):
                 server.validate_deepseek41_args(six, 1, "", 0, lookup, "", None)
         for args, message in (((six, 1, "", 0, 3, str(self.draft), None), "not both"),
                               ((six, 1, "", 0, 3, "", 3), "--spec needs --draft"),
                               ((six, 1, "", 2, 3, "", None), "no --dflash or --mtp"),
-                              ((["0,1,2"], 1, "", 0, 3, "", None), "EP=6"),
+                              ((["0,1,2,3,4,5,6,7,8"], 1, "", 0, 3, "", None), r"requires 1\.\.8 distinct"),
                               ((six, 2, "", 0, 3, "", None), "one sequence")):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
                 server.validate_deepseek41_args(*args)
-        for lookup in ("1", "5"):
+        for lookup in ("1", "2", "3", "4", "5"):
             with self.subTest(main_lookup=lookup):
                 kwargs, _ = self._spawn_kwargs(*self.SIX, "--lookup", lookup)
                 self.assertEqual((kwargs["lookup"], kwargs["draft"], kwargs["dflash_spec"], kwargs["kv"]),
