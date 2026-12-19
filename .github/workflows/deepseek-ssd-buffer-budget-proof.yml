@@ -1,0 +1,31 @@
+name: DeepSeek SSD buffer budget CPU proof
+on:
+  push:
+    branches: [dot/proof-deepseek-ssd-buffer-budget-1219]
+    paths: [.github/workflows/deepseek-ssd-buffer-budget-proof.yml]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/include/
+            arcane/src/models/
+            arcane/tests/arcane_include.py
+            arcane/tests/test_dsv41_w22u_graph_plan_cpu.cpp
+            arcane/tests/test_dsv41_w22u_graph_plan_cpu.py
+            arcane/tests/test_dsv41_expert_tier_cpu.cpp
+            arcane/tests/test_dsv41_expert_tier_cpu.py
+      - run: |
+          test "$(git hash-object arcane/include/runtime/dsv41_expert_tier.hpp)" = '8f0b0f7367623d5f1c4dde70573d36d55e84d2c8'
+          test "$(git hash-object arcane/src/models/deepseek41_graph.hpp)" = '629cf7dd6a6e8bb4a5c488d1cc30a9f4ebf5eef0'
+          test "$(git hash-object arcane/tests/test_dsv41_w22u_graph_plan_cpu.cpp)" = 'bc9c32a2e76923f10aef319f52fdec97bf8d3a06'
+          g++ --version
+          env -u B70_MOE_HOST_GB python3 arcane/tests/test_dsv41_w22u_graph_plan_cpu.py
+      - run: env -u B70_MOE_HOST_GB python3 arcane/tests/test_dsv41_expert_tier_cpu.py
