@@ -49,6 +49,6 @@ The kernels are in [the Q4_K verification header](../arcane/include/kernels/dpas
 
 Rerun the twelve-task suite on the current engine before quoting new headline speeds. The next levers in the four-card breakdown:
 
-- Split the output head across cards. Each card would score its share of the vocabulary, and the host would combine the per-card maxima under the existing tie rule.
+- Split the output head across cards ([done](2026-12-19-muse-glimmer-15-head-split.md): +1.5% to +2.2% assisted, +2.8% to +6.4% target-only).
 - Merge the exchanges between cards with the kernels that consume them.
 - Shorten the draft, which still runs on card 0 alone.

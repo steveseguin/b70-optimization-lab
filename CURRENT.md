@@ -1,5 +1,7 @@
 # Current Workspace State
 
+- Dec 19 (UTC) **[Glimmer 1.5 output head split across cards](notes/2026-12-19-muse-glimmer-15-head-split.md)** is the new greedy default on two and four B70s: each card scores its share of the vocabulary and the host folds the partial maxima with the kernel's tie rule. Assisted +1.5% and +2.2% (82.99 and 113.72 tokens/s on short A/B prompts), target-only +2.8% and +6.4%, every output ID and draft counter identical. Shared drafter launches and SLM-staged activations were tested and dropped.
+
 - Dec 19 (UTC) **[Glimmer 1.5 shared launches for the input projections](notes/2026-12-19-muse-glimmer-15-shared-launches.md)** are the new default. Q, K, V and the attention gate now share one launch, and so do the feed-forward gate, up and SwiGLU. Assisted generation rose 1.0%, 4.5% and 8.5% on one, two and four B70s (59.33, 81.71 and 111.19 tokens/s on short A/B prompts), and target-only by 4.2% on one card and 10.2% on four. Every output ID and draft counter matched. The twelve-task suite has not been rerun on it.
 
 - Dec 19 (UTC) **[Glimmer 1.5 with fewer launches per layer](notes/2026-12-19-muse-glimmer-15-fused-launches.md)** is the new default. Fused small kernels and one attention launch for all checked rows made assisted generation 11.6%, 18.4% and 23.8% faster on one, two and four B70s (58.65, 78.20 and 102.66 tokens/s on short A/B prompts). Every output ID and draft counter matched the previous engine. The twelve-task suite has not been rerun on it yet. `B70_MUSE_FUSED=0` turns it off.

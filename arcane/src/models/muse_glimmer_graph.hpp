@@ -195,6 +195,21 @@ class MuseGlimmerGraph final : public ModelGraph {
     std::unique_ptr<TpRowGather> gather_;
     std::optional<TpColumnPlan> q_columns_, ff_columns_, out_columns_;
     DevWeight head_;
+    // Greedy head split across TP ranks: rank r scores vocabulary rows
+    // [start, start + w.N) with the same projection and softcap scan; the host
+    // folds the per-part maxima with the kernel's rule (larger value, then the
+    // lower ID), which gives the single-card pick.
+    struct HeadSlice {
+        DevWeight w;
+        const float* norm = nullptr;
+        float *logits = nullptr, *part_vals = nullptr;
+        int32_t* part_ids = nullptr;
+        int start = 0;
+        std::array<float, kVerifyChunkMax * kGemma4ArgmaxParts> host_vals{};
+        std::array<int32_t, kVerifyChunkMax * kGemma4ArgmaxParts> host_ids{};
+    };
+    std::array<HeadSlice, 4> head_slices_{};
+    bool head_split_ = false;
     float *output_norm_, *logits_, *part_vals_;
     int32_t *part_ids_, *picks_;
     RuntimePromptLookup lookup_;
@@ -223,7 +238,11 @@ class MuseGlimmerGraph final : public ModelGraph {
         // float sum per 32 columns. The assistant's FC reads all five taps.
         const size_t widest = assistant_bytes ? std::max(c.n_ff, muse::df2::features) : c.n_ff;
         const size_t workspace = detail::kGqaSplitkRowCapFloats + muse::kPrefill * (widest + widest / 32);
-        const size_t need = muse::shard_bytes(c, shard, tp_, r) + muse::kv_bytes(c, shard, ctx_) +
+        const size_t slice = !head_split_ ? 0
+            : (r > 0 ? ggml_row_bytes(GGML_Q4_K, c.n_embd) * size_t(c.vocab_size / tp_) +
+                           size_t(c.n_embd) * sizeof(float) : 0) +
+                  size_t(kVerifyChunkMax) * (c.vocab_size / tp_ + 2 * kGemma4ArgmaxParts) * sizeof(float);
+        const size_t need = slice + muse::shard_bytes(c, shard, tp_, r) + muse::kv_bytes(c, shard, ctx_) +
                             (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes;
         if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Muse requires in-order queues and free VRAM reporting "
@@ -261,6 +280,23 @@ class MuseGlimmerGraph final : public ModelGraph {
         if (r == 0) {
             head_ = matrix("output", 0, cfg_.vocab_size);
             output_norm_ = norm("output_norm");
+        }
+        if (head_split_) {
+            auto& hs = head_slices_[size_t(r)];
+            const int count = cfg_.vocab_size / tp_;
+            hs.start = r * count;
+            if (r == 0) {
+                hs.w = head_;
+                hs.w.N = count;
+                hs.w.nbytes = hs.w.row_bytes * size_t(count);
+                hs.norm = output_norm_;
+            } else {
+                hs.w = matrix("output", hs.start, count);
+                hs.norm = norm("output_norm");
+            }
+            hs.logits = d.alloc_dev<float>(size_t(kVerifyChunkMax) * count);
+            hs.part_vals = d.alloc_dev<float>(kVerifyChunkMax * kGemma4ArgmaxParts);
+            hs.part_ids = d.alloc_dev<int32_t>(kVerifyChunkMax * kGemma4ArgmaxParts);
         }
         a.layers.resize(cfg_.n_layers);
         for (int l = 0; l < cfg_.n_layers; ++l) {
@@ -342,6 +378,7 @@ public:
         }
         if (tp_ > 1) {
             gather_ = std::make_unique<TpRowGather>();
+            head_split_ = env_flag("B70_MUSE_HEAD_SPLIT", true) && cfg_.vocab_size % tp_ == 0;
             q_columns_.emplace(tp_, qs);
             ff_columns_.emplace(tp_, ffs);
             out_columns_.emplace(tp_, outs);
@@ -603,6 +640,10 @@ private:
 
         const int ring_pos = gemma4_ring::translate(ring_, pos_, M);
         const int E = cfg_.n_embd;
+        // Only where every rank's head projection takes the uniform verification
+        // kernel, whose rows do not depend on how many rows share a launch.
+        const bool split = gather_ && head_split_ && uniform_q4k_ && scores > 0 && !sampling_active() &&
+                           (M == 1 || scores > 1) && verify_chunk_cap(scores) == scores;
         auto submit = [&](int r) {
             // VerifyScope is thread-local. Every rank must select serial arithmetic.
             VerifyScope verify(M == 1 || scores > 1);
@@ -626,12 +667,42 @@ private:
                 if (r == 0 && observe_) observe_(queue, a.x, pos_, M, il + 1);
 #endif
             }
+            if (split) {
+                auto& hs = head_slices_[size_t(r)];
+                launch_rmsnorm(queue, a.x + size_t(M - scores) * E, hs.norm, a.norm, scores, E, cfg_.rms_eps);
+                project(queue, hs.w, a.norm, hs.logits, scores);
+                launch_gemma4_softcap_argmax_parts(queue, hs.logits, scores, hs.w.N, cfg_.final_logit_softcap,
+                                                   hs.part_vals, hs.part_ids, cfg_.logit_scale);
+                const size_t parts = size_t(scores) * kGemma4ArgmaxParts;
+                queue.memcpy(hs.host_vals.data(), hs.part_vals, parts * sizeof(float)).wait_and_throw();
+                queue.memcpy(hs.host_ids.data(), hs.part_ids, parts * sizeof(int32_t)).wait_and_throw();
+            }
         };
         if (gather_) gather_->run(devs_, submit);
         else submit(0);
         auto& queue = devs_[0].q;
         if (!scores) {
             if (!gather_) queue.wait_and_throw();
+            return;
+        }
+        if (split) {
+            for (int m = 0; m < scores; ++m) {
+                float best_v = 0.0f;
+                int32_t best_i = -1;
+                for (int r = 0; r < tp_; ++r) {
+                    const auto& hs = head_slices_[size_t(r)];
+                    for (int p = 0; p < kGemma4ArgmaxParts; ++p) {
+                        const size_t at = size_t(m) * kGemma4ArgmaxParts + size_t(p);
+                        const float v = hs.host_vals[at];
+                        const int32_t i = hs.host_ids[at] + hs.start;
+                        if (best_i < 0 || v > best_v || (v == best_v && i < best_i)) {
+                            best_v = v;
+                            best_i = i;
+                        }
+                    }
+                }
+                out[m] = best_i;
+            }
             return;
         }
         VerifyScope verify(M == 1 || scores > 1);

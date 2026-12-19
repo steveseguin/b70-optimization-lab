@@ -179,6 +179,22 @@ inline void launch_gemma4_softcap_argmax(
     }));
 }
 
+// First stage only: kGemma4ArgmaxParts (value, ID) maxima per row, IDs local
+// to these logits. Folding them with the same rule gives the two-stage pick.
+inline void launch_gemma4_softcap_argmax_parts(
+    sycl::queue& q, const float* logits, int B, int V, float cap,
+    float* part_vals, int32_t* part_ids, float pre_scale = 1.0f
+) {
+    if (B <= 0 || V <= 0) return;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smax(kGemma4ArgmaxWg, h);
+        sycl::local_accessor<int32_t, 1> sidx(kGemma4ArgmaxWg, h);
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(B) * kGemma4ArgmaxParts * kGemma4ArgmaxWg, kGemma4ArgmaxWg),
+            Gemma4SoftcapArgmaxPartKernel{logits, V, cap, pre_scale, part_vals, part_ids, smax, sidx});
+    }));
+}
+
 #endif // B70_SHARED_HOST_ONLY
 
 } // namespace b70
