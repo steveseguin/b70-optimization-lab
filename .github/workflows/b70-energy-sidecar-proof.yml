@@ -1,0 +1,24 @@
+name: B70 auxiliary energy sidecar CPU proof
+on:
+  push:
+    branches: [dot/proof-b70-energy-sidecar-1219]
+    paths: [.github/workflows/b70-energy-sidecar-proof.yml]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            experiments/muse-glimmer-30b-b70/scripts/validate-b70-energy.py
+            experiments/muse-glimmer-30b-b70/scripts/test_validate_b70_energy.py
+      - run: |
+          test "$(git hash-object experiments/muse-glimmer-30b-b70/scripts/validate-b70-energy.py)" = '325a9806f73fc516013b00b8f9fef4b11d1832b2'
+          test "$(git hash-object experiments/muse-glimmer-30b-b70/scripts/test_validate_b70_energy.py)" = 'bfcef311a506dc1214c7480723bc21304922df6a'
+          python3 --version
+          python3 -B experiments/muse-glimmer-30b-b70/scripts/test_validate_b70_energy.py
