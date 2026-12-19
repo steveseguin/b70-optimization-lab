@@ -57,8 +57,14 @@ class DeepSeek41Wave21SCausalConeTests(unittest.TestCase):
         self.assertIn('env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true)', g)
         self.assertIn("if (verify || head_rows || tap_rows_ || !causal_cone_prefill_ || cone_width_ <= 0 || "
                       "M != cone_width_)", g)
-        self.assertRegex(g, r"for \(int il = 0; il < n_blocks; \+\+il\)\s+"
-                            r"attn_collapsed = run_block\(blocks\[size_t\(il\)\]")
+        self.assertRegex(g, r"for \(int il = 0; il < n_blocks; \+\+il\) \{\s*"
+                            r"//[^\n]*\n\s*const bool allow_next_attn_fusion = !post_only_at_cut \|\| "
+                            r"il \+ 1 < n_blocks;\s*attn_collapsed = run_block\(blocks\[size_t\(il\)\], "
+                            r"M, pos0, attn_collapsed, allow_next_attn_fusion\);")
+        self.assertIn('env_flag("B70_DSV41_ROW_CONE_POST_ONLY", false)', g)
+        self.assertIn("row_cone_post_only_, ep6_fast_ && !speed_mode_ && use_row_cone(),", g)
+        self.assertIn("M, n_blocks, head_rows, tap_rows_, verify);", g)
+        self.assertIn("const bool fuse_next_attn = allow_next_attn_fusion && hc_fuse_post_collapse_", g)
         self.assertEqual(g.count("cone_width_ = int(width);"), 1)
         self.assertIn("g.cone_width_ = 0;", g)
         self.assertIn("causal_cone_pf=%d", g)
@@ -95,6 +101,7 @@ class DeepSeek41Wave21SCausalConeTests(unittest.TestCase):
             out = subprocess.run([str(binary)], check=True, capture_output=True, text=True, timeout=1800).stdout
         print(out, end="", flush=True)
         self.assertRegex(out, r"CPU checks=\d+ failures=0")
+        self.assertIn("ROW_CONE_POST_ONLY_GATE checks=640", out)
         self.assertIn("ALL PASS", out)
         return out
 

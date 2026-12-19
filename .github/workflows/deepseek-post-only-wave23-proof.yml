@@ -1,0 +1,27 @@
+name: DeepSeek resident cut epilogue on Wave 23
+on:
+  push:
+    branches: [dot/proof-deepseek-post-only-wave23-1219]
+    paths: [.github/workflows/deepseek-post-only-wave23-proof.yml]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/include/
+            arcane/tests/arcane_include.py
+            arcane/src/models/deepseek41_graph.hpp
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.cpp
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.py
+      - run: |
+          test "$(git hash-object arcane/src/models/deepseek41_graph.hpp)" = 'd572900dcd27e753db20737430c6d44cb0df39d8'
+          test "$(git hash-object arcane/tests/test_dsv41_w21s_causal_cone_cpu.cpp)" = 'ffe334a81fff6951a94bf91ee1e9f50c48213e80'
+          test "$(git hash-object arcane/tests/test_dsv41_w21s_causal_cone_cpu.py)" = 'a71059af89be2cd14c47542ad6506ce0374791d0'
+          python3 -B arcane/tests/test_dsv41_w21s_causal_cone_cpu.py
