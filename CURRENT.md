@@ -1,5 +1,7 @@
 # Current Workspace State
 
+- Dec 19 (UTC) **[Where a Glimmer 1.5 step spends its time](notes/2026-12-19-muse-glimmer-15-step-budget.md)**: an assisted step at depth three takes 57.1 ms on one B70, and the target model's Q4_K projections take 41.6 ms of it. Seven exact kernel variants did not speed up the four-row check by more than 0.8%; two output rows per subgroup helps only deeper drafts (five to eight rows, 3.0–16.5%). Next: fewer kernel launches per layer. One two-card task changed one token once and never again in 182 task runs and 9,000 repeat passes.
+
 - Dec 19 (UTC) **[DeepSeek 1214 prompt batches of 1,024 rows](notes/2026-12-19-dsv41-offload-wide.md)** did not help with streamed experts. On four-card IQ2 prompts read 0.79% faster but generation ran 4.9% slower, because the wider buffers left room for 21% fewer cached experts. The default stays at 512 rows.
 
 - Dec 19 (UTC) **[DeepSeek 1214 with streamed experts](notes/2026-12-19-dsv41-offload-stage-visibility.md)** no longer changes scores at random. The six-card Q3 suite had failed on one token: a worker sometimes read a streamed expert before the copy engine's write was visible to the compute side, and kept the stale copy. A queued barrier fixed it. 12 of 12 test workers wrote identical score traces, against 5 of 9 before, at no measurable cost. The fix is on by default, and every published layout is being rerun with it.
