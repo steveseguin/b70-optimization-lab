@@ -6499,6 +6499,7 @@ def _spawn_replicas(
     moe_host_gb: str | None = None,
     xeh: str | None = None,
     prefill_borrow: bool | None = None,
+    expected_arch: str = "",
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -6537,6 +6538,11 @@ def _spawn_replicas(
             drain_timeout=drain_timeout,
         )
         try:
+            # The GGUF determined the FP16 KV and draft options before
+            # launch. Check each worker, including non-primary replicas.
+            if expected_arch in FP16_KV_ONLY_ARCHS and eng.arch != expected_arch:
+                raise RuntimeError(f"Replica {idx} on cards {cspec} did not confirm arch={expected_arch} "
+                                   f"(@@READY reported {eng.arch!r}). Rebuild the worker.")
             sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
         except BaseException:
             # A worker that never returned cannot be recovered from its future.
@@ -7672,7 +7678,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--prefix-cache-dir", help="Enable Dense exact-prefix checkpoints in this directory")
     ap.add_argument("--prefix-cache-max-bytes", type=int, help="Checkpoint directory budget (default 536870912)")
     ap.add_argument("--kv", choices=("f16", "q8", "q8_0"), default=None, help="KV cache precision (default: f16 for lossless, q8_0 for balanced/speed; "
-                    "f16 in every mode for deepseek41, which refuses q8_0)")
+                    "f16 in every mode for deepseek41 and muse-glimmer, which refuse q8_0)")
     ap.add_argument("--mode", "--quality", dest="mode", choices=("lossless", "balanced", "speed"), default=None,
                     help="Quality/speed mode: lossless (FP16 KV, bit-exact), balanced (Q8_0 KV, near-lossless), speed (Q8_0 KV + MoE top-k + relaxed spec)")
     ap.add_argument("--speed-topk", type=int, default=None, help="Active MoE experts in speed mode (e.g. 6)")
@@ -9774,6 +9780,7 @@ def main(argv: list[str] | None = None) -> int:
             on_card=args.on_card or None,
             card_groups=card_groups,
             gguf=args.model,
+            expected_arch=model_arch,
             ctx=args.ctx,
             kv=eff_kv,
             mtp=args.mtp,

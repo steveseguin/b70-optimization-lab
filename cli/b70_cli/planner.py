@@ -1726,6 +1726,8 @@ class B70UniversalAdapter:
 
         muse_tp = False
         if arch_low == "muse-glimmer":
+            if opts.replica_cards and opts.cards and list(opts.cards) != cards:
+                raise ValueError(f"--cards {opts.cards} conflicts with --replica-cards '{opts.replica_cards}'")
             widths = [len(g.split(",")) for g in replica_groups] or [len(cards)]
             if (any(n not in (1, 2, 4) for n in widths) or len(set(cards)) != len(cards)
                     or any(type(c) is not int or c < 0 for c in cards)):

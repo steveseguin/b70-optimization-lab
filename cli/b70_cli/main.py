@@ -191,7 +191,8 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         "--replica-cards",
         type=str,
         default=None,
-        help="Semicolon-separated disjoint card groups per replica (e.g. '0;1;2;3;4;5' or '0,1;2,3;4,5').",
+        help="Semicolon-separated disjoint card groups per replica (e.g. '0;1;2;3;4;5' or '0,1;2,3;4,5'). "
+        "For Muse Glimmer, omit --cards or give the same cards in the same order.",
     )
     p.add_argument(
         "--p2p",

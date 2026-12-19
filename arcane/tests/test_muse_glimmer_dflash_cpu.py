@@ -137,6 +137,22 @@ class MuseDFlash(unittest.TestCase):
             with self.subTest(kind=kind, depth=depth), self.assertRaisesRegex(RuntimeError, "Muse DFlash-2"):
                 server.EngineWorker._require_muse_support(pipe)
 
+    def test_architecture_confirmed_by_every_replica(self):
+        with mock.patch.object(sys, "path", [str(ARCANE / "serve"), *sys.path]):
+            import universal_server as server
+        for target, stale in (("muse-glimmer", "llama"), ("muse-glimmer", "deepseek41"),
+                              ("deepseek41", "muse-glimmer")):
+            # "llama" is the worker's initial value when @@READY has no arch.
+            engines = [SimpleNamespace(arch=arch, slots=1, close=mock.Mock()) for arch in (target, stale)]
+            with self.subTest(target=target, stale=stale), mock.patch.object(
+                server, "EngineWorker", side_effect=lambda binary, wrapper, card, *a, **kw: engines[card]
+            ), self.assertRaisesRegex(RuntimeError, f"Replica 1 .* arch={target}"):
+                server._spawn_replicas(engine_bin="worker", on_card=None, card_groups=["0", "1"],
+                                       gguf="model.gguf", ctx=8192, kv="f16", mtp=0, slots=1, ple="",
+                                       mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None, expected_arch=target)
+            for engine in engines:
+                engine.close.assert_called_once_with()
+
     def test_drafter_download_is_separate_from_launch(self):
         with mock.patch.object(sys, "path", [str(ARCANE.parent / "cli"), *sys.path]):
             from b70_cli import catalog, downloader, main, planner
@@ -240,6 +256,10 @@ class MuseDFlash(unittest.TestCase):
                     plan(cards=cards)
             with self.assertRaises(ValueError):
                 plan(replica_cards="1,2,3;4")
+            self.assertEqual(plan(cards=[1, 2, 4], replica_cards="1,2;4").cards, [1, 2, 4])
+            for selection in ([2, 1, 4], [1, 2], [1, 2, 5]):
+                with self.subTest(selection=selection), self.assertRaisesRegex(ValueError, "conflicts"):
+                    plan(cards=selection, replica_cards="1,2;4")
             for opts in (dict(cards=[1, 2], gpus=1), dict(replica_cards="1,2;3", gpus=2),
                          dict(cards=[0, 1, 4, 5], replicas=2, gpus=4)):
                 with self.subTest(opts=opts), self.assertRaisesRegex(ValueError, "must match"):
