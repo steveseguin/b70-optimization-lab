@@ -654,6 +654,9 @@ jobs:
       - name: Test Wave-23J Track A DSV41 bounce reserve (#530), .xeh-aware probation, and instant promotion on CPU
         timeout-minutes: 10
         run: python3 -B arcane/tests/test_dsv41_w23j_offload_probation_530_cpu.py
+      - name: Test Wave-23K DSV41 cold probation up to 64 with the #525 host-RAM guard on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_dsv41_w23k_prob64_cpu.py
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py

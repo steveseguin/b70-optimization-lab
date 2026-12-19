@@ -1,0 +1,398 @@
+{
+ "wave": "Wave-23K (Z211)",
+ "version": "arcane-v2.3k",
+ "timestamp_utc": "2026-12-19T01:35:00Z",
+ "status": "passed",
+ "journal_readable": true,
+ "total_new_gpu_faults": 0,
+ "benchmark_scope": "100% DeepSeek-V4.1-Flash-1214 (UD-IQ2_XXS 6x/4x/2x and UD-Q3_K_XL 6x/4x + engram-MXFP8 + DSpark-Q8_0), isolated single-process GPU runs, mode=lossless and balanced, kv=f16, ctx=8192, 0-ULP Lossless parity asserted inside every ABBA group.",
+ "binary": {
+  "path": "arcane/build/b70_engine",
+  "bytes": 197836992,
+  "sha256": "a8f6eebce4921865b2f71b6f7fac575a35c8c07b5078edb73e48f2dbd4094e0b",
+  "tokenizer_sha256": "4a0da0ad4981a619dc9e18ac4f6de066f009cf02931a3882d634b46cebf8a5f8",
+  "zeinfo_audit": "ZE_AUDIT: file=arcane/build/b70_engine zebins=53 total_kernels=4390 target_matched=0 target_bad=0 total_mem_spills=0",
+  "note": "Measured binary predates the cold-LRU band floor (dsv41_band_share); its effect was measured on this binary through the equivalent B70_DSV41_OFFLOAD_CUM_PMIN=0 / B70_DSV41_OFFLOAD_MIN_ND=1 override (arm iq2_4x_auto_moderate). The committed source sets that band automatically; a confirmation session follows on the next unified build."
+ },
+ "changes": {
+  "summary": "(1) Auto DDTree only in Balanced/Speed (re-resolved on every quality-mode commit); Lossless runs the plain DSpark chain. (2) B70_DSV41_PROBATION_PER_LAYER 0..64; cold auto probation up to 64 slots per block within 3/4 of the Tier-0 budget (was 16 within 1/2). (3) #525 guard: auto probation is water-filled within spare host RAM and trimmed against exact dry-run demand so a host whose RAM covers the no-probation offload never streams from NVMe; dsv41_host_ram_cap_bytes shared with plan_dsv41_offload. (4) DSpark offload bands key on the VRAM-resident share (Tier 0 + per-block probation bytes); a cold LRU-dominated run inside heavy-mid takes the moderate floor 0.65.",
+  "files": [
+   "arcane/src/models/deepseek41_graph.hpp",
+   "arcane/tests/test_dsv41_w23k_prob64_cpu.cpp",
+   "arcane/tests/test_dsv41_w23k_prob64_cpu.py",
+   "arcane/tests/test_dsv41_w23g_ddtree_default_cpu.cpp",
+   "arcane/tests/test_dsv41_w23j_offload_probation_530_cpu.cpp",
+   "arcane/tests/test_dsv41_w23h_tier_planner_slice_par_cpu.cpp",
+   "arcane/tests/test_dsv41_w22v_offload_velocity_cpu.cpp",
+   ".github/workflows/repository-hygiene.yml"
+  ],
+  "deferred": "LFU admission / used_mask-aware eviction from the plan were not implemented (no measured need); env_int strict parsing and per-dispatch DDTree DPAS stats (Codex P2s) deferred.",
+  "audit_and_cpu_gates": "Codex Astra 6.3 xhigh read-only audit: 0 P0, 1 P1 (w23h test expectations, fixed), P2s fixed: guard applies to warm auto probation too, band share uses per-block real expert bytes, trim/heterogeneous coverage added. Gates: w23k 3/3 (2083 checks -O2 and ASan/UBSan, 221 mirror plans incl. heterogeneous fine cap sweep, tier2==0 wherever host RAM covers the no-probation offload), w23j 4/4 (8492698 checks, BMG syntax), w23h 2/2, w23i 3/3, w22v 4/4, w22u, expert_tier 3958/3958, w21x, w23g."
+ },
+ "live_6x_ud_iq2_xxs_ddtree_abba": {
+  "cards": "6x",
+  "note": "A = Wave-23K default (Lossless chain, Balanced DDTree); B = forced B70_DSV41_DDTREE=1 (Wave-23J behaviour). gen 128 + P512.",
+  "A1": {
+   "cards": "6x",
+   "load_s": 47.13,
+   "lossless_tok_s": 60.13,
+   "balanced_tok_s": 93.55,
+   "lossless_code_math_prose": {
+    "code_tok_s": 56.41,
+    "math_tok_s": 80.33,
+    "prose_tok_s": 43.64
+   },
+   "balanced_code_math_prose": {
+    "code_tok_s": 98.58,
+    "math_tok_s": 123.29,
+    "prose_tok_s": 58.78
+   },
+   "tier2_direct_reads": 0,
+   "gpu_faults": 0,
+   "p512_lossless_tok_s": 333.96,
+   "p512_balanced_tok_s": 1179.72,
+   "ddtree_trees": 118
+  },
+  "B1": {
+   "cards": "6x",
+   "load_s": 47.65,
+   "lossless_tok_s": 58.37,
+   "balanced_tok_s": 94.65,
+   "lossless_code_math_prose": {
+    "code_tok_s": 54.98,
+    "math_tok_s": 77.15,
+    "prose_tok_s": 42.97
+   },
+   "balanced_code_math_prose": {
+    "code_tok_s": 98.96,
+    "math_tok_s": 125.98,
+    "prose_tok_s": 59.01
+   },
+   "tier2_direct_reads": 0,
+   "gpu_faults": 0,
+   "p512_lossless_tok_s": 332.11,
+   "p512_balanced_tok_s": 1185.6,
+   "ddtree_trees": 249
+  },
+  "B2": {
+   "cards": "6x",
+   "load_s": 47.28,
+   "lossless_tok_s": 58.07,
+   "balanced_tok_s": 95.28,
+   "lossless_code_math_prose": {
+    "code_tok_s": 54.66,
+    "math_tok_s": 76.68,
+    "prose_tok_s": 42.88
+   },
+   "balanced_code_math_prose": {
+    "code_tok_s": 99.67,
+    "math_tok_s": 126.91,
+    "prose_tok_s": 59.27
+   },
+   "tier2_direct_reads": 0,
+   "gpu_faults": 0,
+   "p512_lossless_tok_s": 331.56,
+   "p512_balanced_tok_s": 1184.77,
+   "ddtree_trees": 249
+  },
+  "A2": {
+   "cards": "6x",
+   "load_s": 46.06,
+   "lossless_tok_s": 59.11,
+   "balanced_tok_s": 93.78,
+   "lossless_code_math_prose": {
+    "code_tok_s": 56.42,
+    "math_tok_s": 77.13,
+    "prose_tok_s": 43.79
+   },
+   "balanced_code_math_prose": {
+    "code_tok_s": 99.23,
+    "math_tok_s": 123.27,
+    "prose_tok_s": 58.84
+   },
+   "tier2_direct_reads": 0,
+   "gpu_faults": 0,
+   "p512_lossless_tok_s": 335.05,
+   "p512_balanced_tok_s": 1185.1,
+   "ddtree_trees": 118
+  },
+  "lossless_mean_a_tok_s": 59.62,
+  "lossless_mean_b_tok_s": 58.22,
+  "lossless_delta_pct": 2.4,
+  "balanced_mean_a_tok_s": 93.66,
+  "balanced_mean_b_tok_s": 94.97,
+  "balanced_delta_pct": -1.37,
+  "balanced_note": "Balanced runs the identical DDTree path in A and B; the -1.4% only appears after an in-session Lossless->Balanced switch (tree kernels first dispatched cold in A). A server started in Balanced takes the same path as before.",
+  "exact_parity_lossless": true
+ },
+ "live_cold_offload": {
+  "4x_ud_iq2_xxs": {
+   "cards": "4x",
+   "p16": {
+    "cards": "4x",
+    "load_s": 29.37,
+    "lossless_tok_s": 29.54,
+    "balanced_tok_s": 32.63,
+    "lossless_code_math_prose": {
+     "code_tok_s": 27.47,
+     "math_tok_s": 39.56,
+     "prose_tok_s": 21.61
+    },
+    "balanced_code_math_prose": {
+     "code_tok_s": 32.94,
+     "math_tok_s": 41.38,
+     "prose_tok_s": 23.59
+    },
+    "tier2_direct_reads": 50235,
+    "gpu_faults": 0,
+    "p512_lossless_tok_s": 199.6,
+    "p512_balanced_tok_s": 302.48,
+    "probation_per_layer": "16/16/16/16",
+    "vram_resident_share": 0.691,
+    "tier0_share": 0.524,
+    "dspark_band": "lossless 0.550000012 balanced 0.550000012 cum_p_min 0 min_nd 1"
+   },
+   "p32": {
+    "cards": "4x",
+    "load_s": 21.19,
+    "lossless_tok_s": 30.61,
+    "balanced_tok_s": 33.32,
+    "lossless_code_math_prose": {
+     "code_tok_s": 26.81,
+     "math_tok_s": 42.26,
+     "prose_tok_s": 22.77
+    },
+    "balanced_code_math_prose": {
+     "code_tok_s": 30.74,
+     "math_tok_s": 45.01,
+     "prose_tok_s": 24.22
+    },
+    "tier2_direct_reads": 53391,
+    "gpu_faults": 0,
+    "p512_lossless_tok_s": 252.68,
+    "p512_balanced_tok_s": 379.3,
+    "probation_per_layer": "32/32/32/32",
+    "vram_resident_share": 0.661,
+    "tier0_share": 0.327,
+    "dspark_band": "lossless 0.550000012 balanced 0.550000012 cum_p_min 0 min_nd 1"
+   },
+   "auto_heavy_mid_band": {
+    "cards": "4x",
+    "load_s": 15.48,
+    "lossless_tok_s": 28.62,
+    "balanced_tok_s": 30.26,
+    "lossless_code_math_prose": {
+     "code_tok_s": 24.56,
+     "math_tok_s": 38.95,
+     "prose_tok_s": 22.34
+    },
+    "balanced_code_math_prose": {
+     "code_tok_s": 29.14,
+     "math_tok_s": 37.41,
+     "prose_tok_s": 24.24
+    },
+    "tier2_direct_reads": 58539,
+    "gpu_faults": 0,
+    "p512_lossless_tok_s": 230.51,
+    "p512_balanced_tok_s": 397.88,
+    "probation_per_layer": "42/44/44/44",
+    "vram_resident_share": 0.639,
+    "tier0_share": 0.186,
+    "dspark_band": "lossless 0.550000012 balanced 0.550000012 cum_p_min 0.550000012 min_nd 0"
+   },
+   "auto_moderate_band": {
+    "cards": "4x",
+    "load_s": 13.99,
+    "lossless_tok_s": 29.96,
+    "balanced_tok_s": 32.52,
+    "lossless_code_math_prose": {
+     "code_tok_s": 24.91,
+     "math_tok_s": 42.05,
+     "prose_tok_s": 22.93
+    },
+    "balanced_code_math_prose": {
+     "code_tok_s": 27.89,
+     "math_tok_s": 44.81,
+     "prose_tok_s": 24.86
+    },
+    "tier2_direct_reads": 59832,
+    "gpu_faults": 0,
+    "p512_lossless_tok_s": 243.57,
+    "p512_balanced_tok_s": 384.14,
+    "probation_per_layer": "42/44/44/44",
+    "vram_resident_share": 0.639,
+    "tier0_share": 0.186,
+    "dspark_band": "lossless 0.550000012 balanced 0.550000012 cum_p_min 0 min_nd 1"
+   },
+   "p32_heavy_mid_band": {
+    "cards": "4x",
+    "load_s": 20.49,
+    "lossless_tok_s": 29.34,
+    "balanced_tok_s": 32.42,
+    "lossless_code_math_prose": {
+     "code_tok_s": 26.38,
+     "math_tok_s": 39.17,
+     "prose_tok_s": 22.47
+    },
+    "balanced_code_math_prose": {
+     "code_tok_s": 32.22,
+     "math_tok_s": 40.87,
+     "prose_tok_s": 24.16
+    },
+    "tier2_direct_reads": 52080,
+    "gpu_faults": 0,
+    "p512_lossless_tok_s": 253.38,
+    "p512_balanced_tok_s": 377.2,
+    "probation_per_layer": "32/32/32/32",
+    "vram_resident_share": 0.661,
+    "tier0_share": 0.327,
+    "dspark_band": "lossless 0.550000012 balanced 0.550000012 cum_p_min 0.550000012 min_nd 0"
+   },
+   "w23j_reference_tok_s": {
+    "cards": "4x",
+    "lossless_tok_s": 28.57,
+    "balanced_tok_s": 32.34
+   }
+  },
+  "4x_ud_q3_k_xl": {
+   "cards": "4x",
+   "p16": {
+    "cards": "4x",
+    "load_s": 24.48,
+    "lossless_tok_s": 10.48,
+    "balanced_tok_s": 10.25,
+    "lossless_code_math_prose": {
+     "code_tok_s": 10.51,
+     "math_tok_s": 11.62,
+     "prose_tok_s": 9.3
+    },
+    "balanced_code_math_prose": {
+     "code_tok_s": 9.95,
+     "math_tok_s": 11.64,
+     "prose_tok_s": 9.17
+    },
+    "tier2_direct_reads": 74046,
+    "gpu_faults": 0,
+    "probation_per_layer": "16/16/16/16",
+    "vram_resident_share": 0.394,
+    "tier0_share": 0.227,
+    "dspark_band": "lossless 0.75 balanced 0.75 cum_p_min 0 min_nd 0"
+   },
+   "auto": {
+    "cards": "4x",
+    "load_s": 16.14,
+    "lossless_tok_s": 12.53,
+    "balanced_tok_s": 12.35,
+    "lossless_code_math_prose": {
+     "code_tok_s": 12.46,
+     "math_tok_s": 14.28,
+     "prose_tok_s": 10.84
+    },
+    "balanced_code_math_prose": {
+     "code_tok_s": 12.22,
+     "math_tok_s": 14.23,
+     "prose_tok_s": 10.59
+    },
+    "tier2_direct_reads": 68367,
+    "gpu_faults": 0,
+    "probation_per_layer": "27/27/27/27",
+    "vram_resident_share": 0.387,
+    "tier0_share": 0.105,
+    "dspark_band": "lossless 0.75 balanced 0.75 cum_p_min 0 min_nd 0"
+   },
+   "lossless_delta_pct": 19.56,
+   "balanced_delta_pct": 20.49,
+   "w23j_reference_tok_s": {
+    "cards": "4x",
+    "lossless_tok_s": 10.56,
+    "balanced_tok_s": 10.35
+   }
+  },
+  "2x_ud_iq2_xxs": {
+   "cards": "2x",
+   "p16": {
+    "cards": "2x",
+    "load_s": 18.57,
+    "lossless_tok_s": 11.29,
+    "balanced_tok_s": 10.68,
+    "lossless_code_math_prose": {
+     "code_tok_s": 11.7,
+     "math_tok_s": 12.85,
+     "prose_tok_s": 9.31
+    },
+    "balanced_code_math_prose": {
+     "code_tok_s": 10.33,
+     "math_tok_s": 12.49,
+     "prose_tok_s": 9.22
+    },
+    "tier2_direct_reads": 97278,
+    "gpu_faults": 0,
+    "probation_per_layer": "16/16",
+    "vram_resident_share": 0.294,
+    "tier0_share": 0.211,
+    "dspark_band": "lossless 0.75 balanced 0.75 cum_p_min 0 min_nd 0"
+   },
+   "auto": {
+    "cards": "2x",
+    "load_s": 11.63,
+    "lossless_tok_s": 13.52,
+    "balanced_tok_s": 12.97,
+    "lossless_code_math_prose": {
+     "code_tok_s": 13.55,
+     "math_tok_s": 15.59,
+     "prose_tok_s": 11.4
+    },
+    "balanced_code_math_prose": {
+     "code_tok_s": 12.75,
+     "math_tok_s": 14.85,
+     "prose_tok_s": 11.3
+    },
+    "tier2_direct_reads": 89469,
+    "gpu_faults": 0,
+    "probation_per_layer": "36/38",
+    "vram_resident_share": 0.275,
+    "tier0_share": 0.082,
+    "dspark_band": "lossless 0.75 balanced 0.75 cum_p_min 0 min_nd 0"
+   },
+   "lossless_delta_pct": 19.75,
+   "balanced_delta_pct": 21.44,
+   "w23j_reference_tok_s": {
+    "cards": "2x",
+    "lossless_tok_s": 11.29,
+    "balanced_tok_s": 10.72
+   }
+  }
+ },
+ "live_6x_ud_q3_k_xl_warm_xeh": {
+  "cards": "6x",
+  "run": {
+   "cards": "6x",
+   "load_s": 49.92,
+   "lossless_tok_s": 29.91,
+   "balanced_tok_s": 31.72,
+   "lossless_code_math_prose": {
+    "code_tok_s": 31.86,
+    "math_tok_s": 33.64,
+    "prose_tok_s": 24.23
+   },
+   "balanced_code_math_prose": {
+    "code_tok_s": 34.55,
+    "math_tok_s": 35.93,
+    "prose_tok_s": 24.68
+   },
+   "tier2_direct_reads": 14100,
+   "gpu_faults": 0,
+   "p512_lossless_tok_s": 113.68,
+   "p512_balanced_tok_s": 406.6,
+   "probation_per_layer": "1/1/1/1/1/1",
+   "vram_resident_share": 0.641,
+   "tier0_share": 0.625,
+   "dspark_band": "lossless 0.550000012 balanced 0.550000012 cum_p_min 0.550000012 min_nd 0"
+  },
+  "w23j_reference_tok_s": {
+   "cards": "6x",
+   "lossless_tok_s": 29.63,
+   "balanced_tok_s": 31.12
+  }
+ }
+}

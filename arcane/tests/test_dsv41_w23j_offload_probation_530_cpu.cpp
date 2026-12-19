@@ -388,14 +388,14 @@ int ref_probation(int req, int layers, uint64_t ms, uint64_t budget, bool xeh) {
     if (layers <= 0 || !ms) return 0;
     const auto fits = [&](int n, uint64_t cap) { return u128(uint64_t(layers)) * u128(uint64_t(n)) * u128(ms) <= cap; };
     if (req >= 0) {
-        int n = std::min(req, 16);
+        int n = std::min(req, 64);   // Wave-23K: explicit 0..64
         while (n > 0 && !fits(n, budget)) --n;
         return n;
     }
     if (xeh) return fits(1, budget / 12) ? 1 : 0;
-    int best = 0;
-    for (int n = 0; n <= 16; ++n)
-        if (fits(n, budget / 2)) best = n;
+    int best = 0;   // Wave-23K: cold takes up to 64 slots within 3/4 of the budget (128-bit closed form)
+    const u128 one = u128(uint64_t(layers)) * u128(ms), cap = u128(budget / 4 * 3);
+    best = int(std::min<u128>(u128(64), cap / one));
     return best;
 }
 
@@ -408,21 +408,31 @@ int test_probation() {
                                            (uint64_t{1} << 32) - 1, uint64_t{1} << 32, (uint64_t{1} << 40) + 3,
                                            UINT64_MAX / 41, UINT64_MAX / 40, UINT64_MAX / 16, UINT64_MAX / 2,
                                            UINT64_MAX - 1, UINT64_MAX};
-    const std::vector<int> req_set{-7, -1, 0, 1, 2, 3, 4, 5, 8, 15, 16, 17, 40, INT_MAX};
+    const std::vector<int> req_set{-7, -1, 0, 1, 2, 3, 4, 5, 8, 15, 16, 17, 40, 63, 64, 65, INT_MAX};
     long mismatches = 0;
     for (const int layers : layer_set)
         for (const uint64_t ms : single_set) {
-            // Budgets at, just below and just above every k-slot boundary of the explicit (x1), cold (x2) and warm
+            // Budgets at, just below and just above every k-slot boundary of the explicit (x1), cold (x4/3) and warm
             // (x12) rules, plus the extremes.
             std::vector<uint64_t> budgets{0, 1, 2, 11, 12, 13, 30 * kGiB, UINT64_MAX - 1, UINT64_MAX};
             const u128 one = u128(uint64_t(std::max(layers, 0))) * u128(ms);
-            for (int k = 0; k <= 18; ++k)
+            std::vector<int> ks;
+            for (int k = 0; k <= 18; ++k) ks.push_back(k);
+            for (int k = 30; k <= 36; ++k) ks.push_back(k);
+            for (int k = 60; k <= 66; ++k) ks.push_back(k);
+            for (const int k : ks)
                 for (const uint64_t mult : {uint64_t{1}, uint64_t{2}, uint64_t{12}}) {
                     const u128 edge = one * u128(uint64_t(k)) * u128(mult);
                     const uint64_t e = clamp64(edge);
                     budgets.push_back(e);
                     if (e) budgets.push_back(e - 1);
                     if (e != UINT64_MAX) budgets.push_back(e + 1);
+                    if (mult != 1) continue;
+                    const uint64_t c = clamp64(one * u128(uint64_t(k)) * 4 / 3);   // cold: budget / 4 * 3 edge
+                    for (const uint64_t d : {uint64_t{0}, uint64_t{1}, uint64_t{2}, uint64_t{3}, uint64_t{4}}) {
+                        if (c <= UINT64_MAX - d) budgets.push_back(c + d);
+                        if (c >= d) budgets.push_back(c - d);
+                    }
                 }
             for (const uint64_t budget : budgets)
                 for (const bool xeh : {false, true})
@@ -437,12 +447,12 @@ int test_probation() {
                                              (unsigned long long)budget, int(xeh), got, want);
                         }
                         CHECK(got == want);
-                        CHECK(got >= 0 && got <= 16);
+                        CHECK(got >= 0 && got <= 64);
                         if (req < 0 && xeh) CHECK(got == 0 || got == 1);
                         if (got > 0)   // whatever the rule, the slots fit the budget (plan_tiers accepts them)
                             CHECK(u128(uint64_t(layers)) * u128(uint64_t(got)) * u128(ms) <= u128(budget));
-                        if (req < 0 && !xeh && layers > 0 && ms && got < 16)   // cold: the largest that fits half
-                            CHECK(u128(uint64_t(layers)) * u128(uint64_t(got + 1)) * u128(ms) > u128(budget / 2));
+                        if (req < 0 && !xeh && layers > 0 && ms && got < 64)   // cold: the largest that fits 3/4
+                            CHECK(u128(uint64_t(layers)) * u128(uint64_t(got + 1)) * u128(ms) > u128(budget / 4 * 3));
                     }
             // The default argument is the cold rule.
             CHECK(gd::dsv41_probation_per_layer(-1, layers, ms, 30 * kGiB) ==
@@ -452,13 +462,16 @@ int test_probation() {
     ++cases;
     const uint64_t per = uint64_t(kLayers) * kExpert;
     CHECK(gd::dsv41_probation_per_layer(-1, kLayers, kExpert, 30 * kGiB, true) == 1);
-    CHECK(gd::dsv41_probation_per_layer(-1, kLayers, kExpert, 30 * kGiB, false) == 16);
+    CHECK(gd::dsv41_probation_per_layer(-1, kLayers, kExpert, 30 * kGiB, false) == 36);   // 22.5 GiB / 640 MiB
     CHECK(gd::dsv41_probation_per_layer(-1, kLayers, kExpert, 12 * per, true) == 1);
     CHECK(gd::dsv41_probation_per_layer(-1, kLayers, kExpert, 12 * per - 1, true) == 0);
-    CHECK(gd::dsv41_probation_per_layer(-1, kLayers, kExpert, 2 * 5 * per, false) == 5);
-    CHECK(gd::dsv41_probation_per_layer(-1, kLayers, kExpert, 2 * 5 * per - 1, false) == 4);
+    CHECK(gd::dsv41_probation_per_layer(-1, kLayers, kExpert, 20 * per, false) == 15);
+    CHECK(gd::dsv41_probation_per_layer(-1, kLayers, kExpert, 20 * per - 1, false) == 14);
+    CHECK(gd::dsv41_probation_per_layer(-1, kLayers, kExpert, 200 * per, false) == 64);
     CHECK(gd::dsv41_probation_per_layer(4, kLayers, kExpert, 30 * kGiB, true) == 4);
     CHECK(gd::dsv41_probation_per_layer(16, kLayers, kExpert, 5 * per, true) == 5);
+    CHECK(gd::dsv41_probation_per_layer(48, kLayers, kExpert, 64 * per, false) == 48);
+    CHECK(gd::dsv41_probation_per_layer(90, kLayers, kExpert, 100 * per, false) == 64);
     // Former wrap: 40 x 2^62 is 0 mod 2^64, so a 64-bit product said one 2^62-byte slot per block fits anything.
     CHECK(gd::dsv41_probation_per_layer(-1, 40, uint64_t{1} << 62, 12, true) == 0);
     CHECK(gd::dsv41_probation_per_layer(1, 40, uint64_t{1} << 62, 1, false) == 0);

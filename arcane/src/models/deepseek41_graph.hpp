@@ -145,9 +145,12 @@ inline int parse_dsv41_ddtree_override(const char* raw_env) {
     throw std::invalid_argument("DeepSeek41: B70_DSV41_DDTREE must be 0 or 1");
 }
 
-inline bool resolve_dsv41_ddtree_enabled(const char* raw_env, bool offload_active) {
+// Wave-23K: auto DDTree runs only in Balanced / Speed without offload. The 6x UD-IQ2_XXS solo-GPU sweep (gen 128,
+// 0-ULP) measured Lossless 58.16 tok/s with the tree vs 60.41 without (sibling rows widen the scalar Lossless verify),
+// while Balanced keeps 94.85 vs 93.71 (an M = 6 -> 8 XMX tile is almost free). B70_DSV41_DDTREE=0/1 still forces it.
+inline bool resolve_dsv41_ddtree_enabled(const char* raw_env, bool offload_active, bool balanced_mode = true) {
     const int override_value = parse_dsv41_ddtree_override(raw_env);
-    return override_value < 0 ? !offload_active : override_value == 1;
+    return override_value < 0 ? (!offload_active && balanced_mode) : override_value == 1;
 }
 
 // W22W-BF16-DENSE-BEGIN (test_dsv41_w22w_stage3_formats_gpu.cpp compiles this region verbatim)
@@ -612,6 +615,21 @@ struct Dsv41OffloadBudget {
     uint64_t host_total = 0, bounce_reserve = 0;
 };
 
+// Wave-23K: the host-wide Tier-1 RAM ceiling before any bounce reserve. config: --moe-host-gb text, or nullptr /
+// "auto" for the MemAvailable-based auto budget (B70_MOE_HOST_GB is resolved by the caller). Explicit GiB: 0..4096.
+inline uint64_t dsv41_host_ram_cap_bytes(const dsv41_tier::MemInfoSnapshot& mem, const char* config) {
+    if (!config || std::string_view(config) == "auto") return dsv41_tier::plan_tier1_host_bytes(UINT64_MAX, mem, "auto");
+    const std::string_view sv(config);
+    char* end = nullptr;
+    const double gib = std::strtod(config, &end);
+    const bool ok_chars = !sv.empty() && config[0] != '-' &&
+                          sv.find_first_not_of("0123456789.eE+-") == std::string_view::npos &&
+                          end == config + sv.size();
+    if (!ok_chars || !std::isfinite(gib) || gib < 0.0 || gib > 4096.0)
+        throw std::invalid_argument("DeepSeek41: --moe-host-gb expects 'auto' or 0..4096 GiB");
+    return static_cast<uint64_t>(std::floor(gib * double(dsv41_tier::kGiB)));
+}
+
 // free_vram / non_expert / full_expert / stage: per-rank bytes (non_expert includes the reserve). tier0_cap: 0 or
 // the per-rank Tier-0 cap. host_gb: --moe-host-gb text (nullptr: B70_MOE_HOST_GB, else auto). In auto mode the
 // pools' bounce buffers (4 per rank, worker_bounce_bytes or at least max_single_expert each) come out of the Tier-1 budget
@@ -671,7 +689,7 @@ inline Dsv41OffloadBudget plan_dsv41_offload(int n, const uint64_t* free_vram, c
     const bool auto_mode = !config || std::string_view(config) == "auto";
     uint64_t host = 0;
     if (auto_mode) {
-        const uint64_t raw_cap = dsv41_tier::plan_tier1_host_bytes(UINT64_MAX, mem, "auto");
+        const uint64_t raw_cap = dsv41_host_ram_cap_bytes(mem, config);
         if (exact_needed && raw_cap >= total) {
             p.bounce_reserve = 0;
             host = total;
@@ -691,16 +709,7 @@ inline Dsv41OffloadBudget plan_dsv41_offload(int n, const uint64_t* free_vram, c
             host = host > p.bounce_reserve ? host - p.bounce_reserve : 0;
         }
     } else {
-        const std::string_view sv(config);
-        char* end = nullptr;
-        const double gib = std::strtod(config, &end);
-        const bool ok_chars = !sv.empty() && config[0] != '-' &&
-                              sv.find_first_not_of("0123456789.eE+-") == std::string_view::npos &&
-                              end == config + sv.size();
-        if (!ok_chars || !std::isfinite(gib) || gib < 0.0 || gib > 4096.0)
-            throw std::invalid_argument("DeepSeek41: --moe-host-gb expects 'auto' or 0..4096 GiB");
-        const uint64_t cap = static_cast<uint64_t>(std::floor(gib * double(dsv41_tier::kGiB)));
-        host = std::min(total, cap);
+        host = std::min(total, dsv41_host_ram_cap_bytes(mem, config));
     }
     p.host_total = host;
     // Largest remainder in proportion to each rank's offload; ties go to the lower rank.
@@ -863,15 +872,20 @@ inline uint32_t dsv41_xeh_raw_score(const dsv41_tier::XehProfile* xeh, int il, u
                                                                                    : 0u;
 }
 
-// Probation slots per block (B70_DSV41_PROBATION_PER_LAYER: -1 auto, else 0..16). An explicit count is lowered until
-// the slots fit the budget at all (plan_tiers rejects more). Auto (Wave-23J) depends on whether a .xeh profile
-// ordered Tier 0 (has_xeh):
+// Probation slots per block (B70_DSV41_PROBATION_PER_LAYER: -1 auto, else 0..64; 64 = the width of used_prob_mask and
+// of run_offloaded_experts' promoted[]). An explicit count is lowered until the slots fit the budget at all
+// (plan_tiers rejects more). Auto depends on whether a .xeh profile ordered Tier 0 (has_xeh):
 //   warm (.xeh loaded): 1 slot per block if those slots take at most 1/12 of the rank's Tier-0 budget, else 0. The
 //     profile already put the hot experts in permanent Tier 0, so the VRAM goes back there; one LRU slot per block
 //     still absorbs bursts.
-//   cold (no profile): the largest n in [0, 16] whose slots take at most half the budget, so the probation cache
-//     can learn the traffic the cold striped order does not know.
+//   cold (no profile): Wave-23K: the largest n <= 64 whose slots take at most kDsv41ColdProbationNum /
+//     kDsv41ColdProbationDen of the budget (Wave-23J: n <= 16 within half). The cold striped Tier-0 order knows
+//     nothing about the traffic; every live sweep 3 -> 16 kept climbing, so the LRU slots take most of the VRAM.
+//     plan_offload then lowers it where host RAM would otherwise stop covering the offload (#525,
+//     cap_dsv41_cold_probation_for_host_ram).
 // fits(n, cap) is layers * n * max_single <= cap, evaluated without overflow.
+inline constexpr int kDsv41MaxProbationPerLayer = 64;
+inline constexpr uint64_t kDsv41ColdProbationNum = 3, kDsv41ColdProbationDen = 4;
 inline int dsv41_probation_per_layer(int requested, int layers, uint64_t max_single, uint64_t vram_budget,
                                      bool has_xeh = false) {
     if (layers <= 0 || !max_single) return 0;
@@ -879,13 +893,68 @@ inline int dsv41_probation_per_layer(int requested, int layers, uint64_t max_sin
         return n <= 0 || max_single <= cap / (uint64_t(layers) * uint64_t(n));
     };
     if (requested >= 0) {
-        int n = std::min(requested, 16);
+        int n = std::min(requested, kDsv41MaxProbationPerLayer);
         while (n > 0 && !fits(n, vram_budget)) --n;
         return n;
     }
     if (has_xeh) return fits(1, vram_budget / 12) ? 1 : 0;
-    const uint64_t slots_half = (vram_budget / 2) / max_single / uint64_t(layers);
-    return int(std::min<uint64_t>(16u, slots_half));
+    const uint64_t cold_cap = vram_budget / kDsv41ColdProbationDen * kDsv41ColdProbationNum;
+    const uint64_t slots = cold_cap / max_single / uint64_t(layers);
+    return int(std::min<uint64_t>(uint64_t(kDsv41MaxProbationPerLayer), slots));
+}
+
+// Wave-23K (#525): cold auto probation takes VRAM from permanent Tier 0, so it adds up to layers * max_single host
+// bytes per slot. Where host RAM covers the whole offload without probation (host_cap >= sum of base_needed), the
+// slots are water-filled round-robin over the offloading ranks within the spare RAM, so probation never makes a
+// fully RAM-backed host stream from NVMe. Where Tier 2 is needed anyway, want is kept (the LRU slots then cut NVMe
+// traffic). out[r] = want[r] for ranks that do not offload. plan_offload re-checks the exact (packing-slack) demand.
+inline void cap_dsv41_cold_probation_for_host_ram(int n, const bool* offloads, int layers, uint64_t max_single,
+                                                  const uint64_t* base_needed, const int* want, uint64_t host_cap,
+                                                  int* out) {
+    unsigned __int128 base_total = 0;
+    for (int r = 0; r < n; ++r) {
+        out[r] = want[r];
+        if (offloads[r]) base_total += base_needed[r];
+    }
+    if (layers <= 0 || !max_single || static_cast<unsigned __int128>(host_cap) < base_total) return;
+    const unsigned __int128 slot_bytes = static_cast<unsigned __int128>(layers) * max_single;
+    unsigned __int128 budget = (static_cast<unsigned __int128>(host_cap) - base_total) / slot_bytes;
+    for (int r = 0; r < n; ++r)
+        if (offloads[r]) out[r] = 0;
+    for (bool grew = true; grew && budget > 0;) {
+        grew = false;
+        for (int r = 0; r < n && budget > 0; ++r) {
+            if (!offloads[r] || out[r] >= want[r]) continue;
+            ++out[r];
+            --budget;
+            grew = true;
+        }
+    }
+}
+
+// Wave-23K: VRAM-resident share of the routed-expert bytes over the offloading ranks: permanent Tier 0 plus the
+// probation slot bytes (each block's slot count x that block's gate + up + down expert bytes), clamped per rank to
+// its total. The DSpark offload bands key on this, so a cold run whose VRAM is mostly LRU slots is not mistaken for
+// a tight split.
+inline float dsv41_offload_vram_fraction(int n, const uint64_t* tier0, const uint64_t* probation_bytes,
+                                         const uint64_t* total) {
+    unsigned __int128 res = 0, all = 0;
+    for (int r = 0; r < n; ++r) {
+        if (!total[r]) continue;
+        const unsigned __int128 v = static_cast<unsigned __int128>(tier0[r]) + probation_bytes[r];
+        res += v < total[r] ? v : static_cast<unsigned __int128>(total[r]);
+        all += total[r];
+    }
+    return all ? float(double(res) / double(all)) : 1.0f;
+}
+
+// Wave-23K: the share the DSpark bands see. A cold run (no .xeh) whose VRAM is mostly LRU probation slots
+// (probation bytes > permanent Tier-0 bytes) adapts to the traffic, so its hit rate beats a static split of the same
+// share: inside the heavy-mid band [0.50, 0.65) it takes the moderate floor 0.65. Measured on 4x UD-IQ2_XXS cold
+// (share 0.639, 42-44 slots): moderate 29.96 / 32.52 tok/s vs heavy-mid 28.62 / 30.26 (Lossless / Balanced), while
+// warm 6x UD-Q3_K_XL (.xeh, share 0.641, 1 slot) keeps heavy-mid, where Wave-23I measured it best.
+inline float dsv41_band_share(float share, bool cold, uint64_t probation_bytes, uint64_t tier0_bytes) {
+    return (cold && probation_bytes > tier0_bytes && share >= 0.50f && share < 0.65f) ? 0.65f : share;
 }
 
 // Double-buffered staging: two banks when they fit next to the non-expert bytes, the compact-output buffer and one
@@ -2758,8 +2827,8 @@ class DeepSeek41Graph final : public ModelGraph {
         }
         if (!any_offload) return;
         const int prob_req = env_int("B70_DSV41_PROBATION_PER_LAYER", -1);
-        if (prob_req < -1 || prob_req > 16)
-            throw std::invalid_argument("DeepSeek41: B70_DSV41_PROBATION_PER_LAYER must be -1 or 0..16");
+        if (prob_req < -1 || prob_req > kDsv41MaxProbationPerLayer)
+            throw std::invalid_argument("DeepSeek41: B70_DSV41_PROBATION_PER_LAYER must be -1 or 0..64");
         // Wave-22V .xeh: the model identity, where the profile lives, and the profile that orders Tier 0.
         {
             std::vector<std::array<Dsv41XehTensorSig, 3>> sig(static_cast<size_t>(kLayers));
@@ -2838,10 +2907,61 @@ class DeepSeek41Graph final : public ModelGraph {
                 }
             prob_pl[i] = dsv41_probation_per_layer(prob_req, kLayers, max_single, vram.vram_expert[i],
                                                    xeh_loaded_.has_value());
-            prob_bytes[i] = uint64_t(kLayers) * uint64_t(prob_pl[i]) * uint64_t(max_single);
+        }
+        const auto dry_needed = [&](size_t i) {
             const auto dry = dsv41_tier::plan_tiers(descs[i], size_t(vram.vram_expert[i]), 0,
                                                     size_t(kLayers) * size_t(prob_pl[i]));
-            exact_needed[i] = uint64_t(dry.total_expert_bytes - dry.tier0_bytes);
+            return uint64_t(dry.total_expert_bytes - dry.tier0_bytes);
+        };
+        // Wave-23K (#525): auto probation (cold: up to 64 slots per block; warm: 1) must not push a host whose RAM
+        // covers the whole no-probation offload onto NVMe. Water-fill within the spare RAM, then trim against the
+        // exact (packing-slack) demand of real dry runs until it fits again. An explicit count is honoured as given.
+        if (prob_req < 0) {
+            const char* cfg = host_gb ? host_gb : std::getenv("B70_MOE_HOST_GB");
+            const uint64_t host_cap = dsv41_host_ram_cap_bytes(mem, cfg);
+            std::array<bool, kMaxRanks> offl{};
+            std::array<int, kMaxRanks> want{}, capped{};
+            std::array<uint64_t, kMaxRanks> base{};
+            unsigned __int128 base_total = 0;
+            for (int r = 0; r < n_ranks_; ++r) {
+                const size_t i = size_t(r);
+                offl[i] = vram.offloads[i];
+                want[i] = prob_pl[i];
+                if (!offl[i]) continue;
+                const auto d0 = dsv41_tier::plan_tiers(descs[i], size_t(vram.vram_expert[i]), 0, 0);
+                base[i] = uint64_t(d0.total_expert_bytes - d0.tier0_bytes);
+                base_total += base[i];
+            }
+            cap_dsv41_cold_probation_for_host_ram(n_ranks_, offl.data(), kLayers, max_single, base.data(), want.data(),
+                                                  host_cap, capped.data());
+            for (int r = 0; r < n_ranks_; ++r) prob_pl[size_t(r)] = capped[size_t(r)];
+            if (static_cast<unsigned __int128>(host_cap) >= base_total) {
+                std::array<uint64_t, kMaxRanks> need{};
+                unsigned __int128 sum = 0;
+                for (int r = 0; r < n_ranks_; ++r)
+                    if (offl[size_t(r)]) sum += need[size_t(r)] = dry_needed(size_t(r));
+                while (sum > host_cap) {
+                    int top = -1;
+                    for (int r = 0; r < n_ranks_; ++r)
+                        if (offl[size_t(r)] && prob_pl[size_t(r)] > 0 && (top < 0 || prob_pl[size_t(r)] > prob_pl[size_t(top)]))
+                            top = r;
+                    if (top < 0) break;
+                    --prob_pl[size_t(top)];
+                    sum -= need[size_t(top)];
+                    sum += need[size_t(top)] = dry_needed(size_t(top));
+                }
+            }
+            for (int r = 0; r < n_ranks_; ++r)
+                if (offl[size_t(r)] && prob_pl[size_t(r)] < want[size_t(r)])
+                    std::fprintf(stderr, "[DeepSeek41] offload rank %d: auto probation %d -> %d per block so host RAM "
+                                 "(%.1f GiB) keeps covering the offload (#525)\n", r, want[size_t(r)],
+                                 prob_pl[size_t(r)], double(host_cap) / double(dsv41_tier::kGiB));
+        }
+        for (int r = 0; r < n_ranks_; ++r) {
+            const size_t i = size_t(r);
+            if (!vram.offloads[i]) continue;
+            prob_bytes[i] = uint64_t(kLayers) * uint64_t(prob_pl[i]) * uint64_t(max_single);
+            exact_needed[i] = dry_needed(i);
         }
         // Bound Dsv41TieredExpertPool's per-worker allocation (max(sum(frames), 2 * max_slice_frame)), accounting for
         // worst-case 4 KiB O_DIRECT slice framing padding.
@@ -2932,21 +3052,32 @@ class DeepSeek41Graph final : public ModelGraph {
     float offload_vram_fraction() const {
 #if defined(B70_DSV41_HAS_EXPERT_TIER)
         if (!offload_active_) return 1.0f;
-        uint64_t t0 = 0, all = 0;
-        float worst = 1.0f;
+        // Wave-23K: the DSpark bands key on the VRAM-resident share (permanent Tier 0 + probation slots).
+        std::array<uint64_t, dsv41_graph_detail::kMaxRanks> t0{}, pbytes{}, tot{};
+        uint64_t t0_all = 0, all = 0;
         for (int r = 0; r < n_ranks_; ++r) {
             const OffloadRank& off = offload_[size_t(r)];
             if (!off.active || !off.pool) continue;
             const auto& pl = off.pool->plan();
-            t0 += pl.tier0_bytes;
+            const size_t i = size_t(r);
+            t0[i] = pl.tier0_bytes;
+            tot[i] = pl.total_expert_bytes;
+            for (int il = 0; il < dsv41_graph_detail::kLayers; ++il) {
+                const ExpertBank& e = experts[size_t(il)][i];
+                pbytes[i] += uint64_t(off.prob_slots[size_t(il)]) *
+                             uint64_t(e.gate.expert_bytes + e.up.expert_bytes + e.down.expert_bytes);
+            }
+            t0_all += pl.tier0_bytes;
             all += pl.total_expert_bytes;
-            if (pl.total_expert_bytes)
-                worst = std::min(worst, float(double(pl.tier0_bytes) / double(pl.total_expert_bytes)));
         }
-        const float frac = all ? float(double(t0) / double(all)) : 1.0f;
-        std::fprintf(stderr, "[DeepSeek41] offload Tier-0 share of routed experts: %.3f (lowest rank %.3f)\n",
-                     double(frac), double(worst));
-        return frac;
+        const float frac = dsv41_graph_detail::dsv41_offload_vram_fraction(n_ranks_, t0.data(), pbytes.data(), tot.data());
+        uint64_t pb_all = 0;
+        for (int r = 0; r < n_ranks_; ++r) pb_all += pbytes[size_t(r)];
+        const float band = dsv41_graph_detail::dsv41_band_share(frac, !xeh_loaded_.has_value(), pb_all, t0_all);
+        std::fprintf(stderr, "[DeepSeek41] offload VRAM-resident share of routed experts: %.3f (Tier 0 %.3f + "
+                     "probation) band share %.3f\n", double(frac), all ? double(t0_all) / double(all) : 1.0,
+                     double(band));
+        return band;
 #else
         return 1.0f;
 #endif
@@ -3173,8 +3304,9 @@ class DeepSeek41Graph final : public ModelGraph {
 #else
         if (tier0_cap) std::fprintf(stderr, "[DeepSeek41] WARN: B70_DSV41_TIER0_MAX_MIB ignored: no expert tiers here\n");
 #endif
+        // set_quality_mode re-resolves it for the committed mode (balanced_mode_ is still false here).
         ddtree_ = dsv41_graph_detail::resolve_dsv41_ddtree_enabled(
-            ddtree_env_override_ < 0 ? nullptr : (ddtree_env_override_ ? "1" : "0"), offload_active_);
+            ddtree_env_override_ < 0 ? nullptr : (ddtree_env_override_ ? "1" : "0"), offload_active_, balanced_mode_);
         if (max_chunk != requested)
             std::fprintf(stderr, "[DeepSeek41] preflight: stepped max_chunk %d -> %d to fit free VRAM\n",
                          requested, max_chunk);
@@ -3477,7 +3609,7 @@ public:
                          dspark_verify_cap_, (unsigned long long)dspark->stats().proposed,
                          (unsigned long long)spec_drafted);
         }
-        if (dspark && ddtree_ && ddtree_trees_) {
+        if (dspark && ddtree_trees_) {   // Wave-23K: also after a Balanced session switched back to Lossless
             std::fprintf(stderr, "[DeepSeek41] ddtree(branch=%d min_conf=%.2f max_conf=%.2f min_alt=%.2f "
                          "max_nodes=%d dpas=%d): %llu trees (%llu branched, %llu branch_wins)\n",
                          ddtree_branch_, double(ddtree_min_conf_), double(ddtree_max_conf_), double(ddtree_min_alt_prob_),
@@ -6347,6 +6479,10 @@ public:
         speed_mode_ = want_speed;
         speed_topk_ = next_topk;
         speed_delta_ = next_delta;
+        // Wave-23K: auto DDTree follows the committed mode (Balanced / Speed only); cur_pos == 0 here, so no tree
+        // verify is in flight.
+        ddtree_ = dsv41_graph_detail::resolve_dsv41_ddtree_enabled(
+            ddtree_env_override_ < 0 ? nullptr : (ddtree_env_override_ ? "1" : "0"), offload_active_, balanced_mode_);
         // Confidence follows the committed quality mode even when dense packing is disabled or skipped.
         if (dspark) {
             dspark->set_quality_mode(next_mode);

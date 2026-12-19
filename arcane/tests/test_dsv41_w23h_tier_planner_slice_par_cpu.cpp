@@ -127,10 +127,54 @@ Sim simulate(const std::vector<Rank>& ranks, const tier::MemInfoSnapshot& mem, c
         const size_t i = size_t(r);
         if (!s.vram.offloads[i]) continue;
         s.prob_pl[i] = gd::dsv41_probation_per_layer(prob_req, kLayers, max_single, s.vram.vram_expert[i], has_xeh);
+    }
+    const auto dry = [&](size_t i) {
+        const auto d = tier::plan_tiers(ranks[i].descs, size_t(s.vram.vram_expert[i]), 0,
+                                        size_t(kLayers) * size_t(s.prob_pl[i]));
+        return uint64_t(d.total_expert_bytes - d.tier0_bytes);
+    };
+    // Wave-23K (#525): auto probation keeps a fully RAM-backed offload off NVMe (as plan_offload does).
+    if (prob_req < 0 && mode == Mode::Exact) {
+        std::array<bool, 8> offl{};
+        std::array<int, 8> want{}, capped{};
+        std::array<uint64_t, 8> base{};
+        unsigned __int128 base_total = 0;
+        for (int r = 0; r < n; ++r) {
+            const size_t i = size_t(r);
+            offl[i] = s.vram.offloads[i];
+            want[i] = s.prob_pl[i];
+            if (!offl[i]) continue;
+            const auto d0 = tier::plan_tiers(ranks[i].descs, size_t(s.vram.vram_expert[i]), 0, 0);
+            base[i] = d0.total_expert_bytes - d0.tier0_bytes;
+            base_total += base[i];
+        }
+        const uint64_t host_cap = gd::dsv41_host_ram_cap_bytes(mem, host_gb ? host_gb : std::getenv("B70_MOE_HOST_GB"));
+        gd::cap_dsv41_cold_probation_for_host_ram(n, offl.data(), kLayers, max_single, base.data(), want.data(), host_cap,
+                                                  capped.data());
+        for (int r = 0; r < n; ++r) s.prob_pl[size_t(r)] = capped[size_t(r)];
+        if (static_cast<unsigned __int128>(host_cap) >= base_total) {
+            std::array<uint64_t, 8> need{};
+            unsigned __int128 sum = 0;
+            for (int r = 0; r < n; ++r)
+                if (offl[size_t(r)]) sum += need[size_t(r)] = dry(size_t(r));
+            while (sum > host_cap) {
+                int top = -1;
+                for (int r = 0; r < n; ++r)
+                    if (offl[size_t(r)] && s.prob_pl[size_t(r)] > 0 &&
+                        (top < 0 || s.prob_pl[size_t(r)] > s.prob_pl[size_t(top)]))
+                        top = r;
+                if (top < 0) break;
+                --s.prob_pl[size_t(top)];
+                sum -= need[size_t(top)];
+                sum += need[size_t(top)] = dry(size_t(top));
+            }
+        }
+    }
+    for (int r = 0; r < n; ++r) {
+        const size_t i = size_t(r);
+        if (!s.vram.offloads[i]) continue;
         s.prob_bytes[i] = uint64_t(kLayers) * uint64_t(s.prob_pl[i]) * max_single;
-        const auto dry = tier::plan_tiers(ranks[i].descs, size_t(s.vram.vram_expert[i]), 0,
-                                          size_t(kLayers) * size_t(s.prob_pl[i]));
-        s.exact[i] = dry.total_expert_bytes - dry.tier0_bytes;
+        s.exact[i] = dry(i);
     }
     s.budget = gd::plan_dsv41_offload(n, fv.data(), ne.data(), fe.data(), st.data(), max_single, tier0_cap, mem,
                                       host_gb, mode == Mode::Legacy ? nullptr : s.prob_bytes.data(),
@@ -200,29 +244,34 @@ int test_planner() {
                     (unsigned long long)(exact.needed_total / kGiB), exact.tier1_experts, exact.tier2_experts);
     }
     {
-        // Wave-23J auto probation on the same 30 GiB Tier-0 budgets. Warm (.xeh loaded): 1 slot per block
-        // (640 MiB), 10.625 GiB exact need per rank, all of it in Tier 1. Cold: 16 per block (24 fit in half the
-        // budget, capped at 16) = 10 GiB of probation, 20 GiB exact need per rank; a 64 GiB cap spills 16 GiB.
+        // Auto probation on the same 30 GiB Tier-0 budgets. Warm (.xeh loaded): 1 slot per block (640 MiB),
+        // 10.625 GiB exact need per rank, all of it in Tier 1. Cold (Wave-23K): up to 36 per block within 3/4 of the
+        // budget, but the 64 GiB cap covers the 40 GiB no-probation offload, so #525's guard water-fills only the
+        // 24 GiB spare: 38 slots -> 10 / 10 / 9 / 9 per block, 63.75 GiB exact need, 0 Tier 2 (Wave-23J spilled 16 GiB).
         const Sim warm = simulate(r4, big, "64", -1, Mode::Exact, 0, true);
         const Sim cold = simulate(r4, big, "64", -1, Mode::Exact, 0, false);
         const Sim dflt = simulate(r4, big, "64", -1, Mode::Exact);
         cases += 3;
         for (const Sim* s : {&warm, &cold, &dflt}) check_common(r4, *s);
+        const int want_cold[4]{10, 10, 9, 9};
         for (size_t i = 0; i < 4; ++i) {
             CHECK(warm.prob_pl[i] == 1 && warm.prob_bytes[i] == 640 * kMiB);
             CHECK(warm.budget.needed[i] == 10 * kGiB + 640 * kMiB && warm.plans[i].tier2_experts == 0);
             CHECK(warm.plans[i].tier0_bytes == 30 * kGiB - 640 * kMiB);
-            CHECK(cold.prob_pl[i] == 16 && cold.prob_bytes[i] == 10 * kGiB);
-            CHECK(cold.budget.needed[i] == 20 * kGiB && cold.plans[i].tier0_bytes == 20 * kGiB);
-            CHECK(cold.budget.host[i] == 16 * kGiB && cold.plans[i].tier2_experts == 256);
+            CHECK(gd::dsv41_probation_per_layer(-1, kLayers, 16 * kMiB, cold.vram.vram_expert[i], false) == 36);
+            CHECK(cold.prob_pl[i] == want_cold[i] && cold.prob_bytes[i] == uint64_t(want_cold[i]) * 640 * kMiB);
+            CHECK(cold.budget.needed[i] == 10 * kGiB + uint64_t(want_cold[i]) * 640 * kMiB);
+            CHECK(cold.plans[i].tier0_bytes == 30 * kGiB - uint64_t(want_cold[i]) * 640 * kMiB);
+            CHECK(cold.budget.host[i] == cold.budget.needed[i] && cold.plans[i].tier2_experts == 0);
             CHECK(dflt.prob_pl[i] == cold.prob_pl[i] && dflt.budget.needed[i] == cold.budget.needed[i]);
         }
         CHECK(warm.needed_total == 42 * kGiB + 512 * kMiB && warm.tier2_experts == 0);
-        CHECK(cold.needed_total == 80 * kGiB && cold.budget.host_total == 64 * kGiB && cold.tier2_experts == 1024);
-        // Warm vs cold: the warm run keeps 9 GiB more per rank in permanent Tier 0.
-        CHECK(warm.plans[0].tier0_bytes - cold.plans[0].tier0_bytes == 9 * kGiB + 384 * kMiB);
-        std::printf("W23J auto probation 64 GiB: warm 1/block need %llu MiB tier2 %zu | cold 16/block need %llu MiB "
-                    "tier2 %zu\n", (unsigned long long)(warm.needed_total / kMiB), warm.tier2_experts,
+        CHECK(cold.needed_total == 63 * kGiB + 768 * kMiB && cold.budget.host_total == cold.needed_total &&
+              cold.tier2_experts == 0);
+        // Warm vs cold: the warm run keeps 9 x 640 MiB more per rank in permanent Tier 0.
+        CHECK(warm.plans[0].tier0_bytes - cold.plans[0].tier0_bytes == 9 * 640 * kMiB);
+        std::printf("W23K auto probation 64 GiB: warm 1/block need %llu MiB tier2 %zu | cold %d/block need %llu MiB "
+                    "tier2 %zu\n", (unsigned long long)(warm.needed_total / kMiB), warm.tier2_experts, cold.prob_pl[0],
                     (unsigned long long)(cold.needed_total / kMiB), cold.tier2_experts);
     }
     {
@@ -298,7 +347,7 @@ int test_planner() {
         cases += 2;
         check_common(rf, s);
         check_common(rf, w);
-        CHECK(!w.budget.offloads[0] && w.prob_pl[0] == 0 && w.prob_pl[1] == 1 && s.prob_pl[1] == 16);
+        CHECK(!w.budget.offloads[0] && w.prob_pl[0] == 0 && w.prob_pl[1] == 1 && s.prob_pl[1] == 36);
         CHECK(!s.budget.offloads[0] && s.budget.offloads[1] && s.budget.active);
         std::array<uint64_t, 2> fv{48 * kGiB, 33 * kGiB}, ne{2 * kGiB, 2 * kGiB}, fe{40 * kGiB, 40 * kGiB},
             st{kGiB, kGiB}, pb{7 * kGiB, 2560 * kMiB}, ex{123 * kGiB, 12 * kGiB + 512 * kMiB};

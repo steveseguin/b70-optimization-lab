@@ -676,21 +676,27 @@ int test_budgets() {
             return gd::dsv41_probation_per_layer(req, kLayers, max_single, budget, xeh);
         };
         const uint64_t per = uint64_t(kLayers) * max_single;   // one slot in every block
+        // Wave-23K cold rule: the largest n <= 64 within 3/4 of the budget.
+        const auto cold = [&](uint64_t budget) {
+            return int(std::min<uint64_t>(64u, (budget / 4 * 3) / max_single / uint64_t(kLayers)));
+        };
         for (const uint64_t budget : {19 * kGiB, 23 * kGiB, 25 * kGiB, 30 * kGiB}) {
             CHECK(pp(-1, budget, true) == 1);
-            CHECK(pp(-1, budget, false) == 16);
-            CHECK(gd::dsv41_probation_per_layer(-1, kLayers, max_single, budget) == 16);   // default: cold
+            CHECK(pp(-1, budget, false) == cold(budget) && cold(budget) > 16);
+            CHECK(gd::dsv41_probation_per_layer(-1, kLayers, max_single, budget) == cold(budget));   // default: cold
         }
         CHECK(pp(-1, 12 * per, true) == 1 && pp(-1, 12 * per - 1, true) == 0 && pp(-1, 0, true) == 0);
-        for (int k = 0; k <= 16; ++k) {
-            CHECK(pp(-1, 2 * uint64_t(k) * per, false) == k);
-            if (k) CHECK(pp(-1, 2 * uint64_t(k) * per - 1, false) == k - 1);
+        for (int k = 0; k <= 64; ++k) {
+            CHECK(pp(-1, 4 * uint64_t(k) * per, false) == std::min(64, 3 * k));
+            if (k) CHECK(pp(-1, 4 * uint64_t(k) * per - 1, false) == std::min(64, 3 * k - 1));
         }
-        CHECK(pp(-1, 34 * per, false) == 16 && pp(-1, UINT64_MAX, false) == 16 && pp(-1, UINT64_MAX, true) == 1);
+        CHECK(pp(-1, 34 * per, false) == cold(34 * per) && pp(-1, UINT64_MAX, false) == 64 &&
+              pp(-1, UINT64_MAX, true) == 1);
         for (const bool xeh : {false, true}) {
             CHECK(pp(0, 30 * kGiB, xeh) == 0);
             CHECK(pp(16, 30 * kGiB, xeh) == 16);
-            CHECK(pp(40, 30 * kGiB, xeh) == 16);
+            CHECK(pp(40, 30 * kGiB, xeh) == 40);
+            CHECK(pp(90, 300 * kGiB, xeh) == 64);
             CHECK(pp(16, 5 * per, xeh) == 5);
             CHECK(gd::dsv41_probation_per_layer(3, kLayers, 0, 30 * kGiB, xeh) == 0);
             CHECK(gd::dsv41_probation_per_layer(-1, 0, max_single, 30 * kGiB, xeh) == 0);

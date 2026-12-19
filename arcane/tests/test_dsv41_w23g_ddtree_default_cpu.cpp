@@ -23,6 +23,13 @@ int main() {
         assert(graph::resolve_dsv41_ddtree_enabled("", offload) == !offload);
         assert(!graph::resolve_dsv41_ddtree_enabled("0", offload));
         assert(graph::resolve_dsv41_ddtree_enabled("1", offload));
+        // Wave-23K: auto DDTree is Balanced / Speed only; Lossless runs the plain chain unless forced.
+        for (bool bal : {false, true}) {
+            assert(graph::resolve_dsv41_ddtree_enabled(nullptr, offload, bal) == (!offload && bal));
+            assert(graph::resolve_dsv41_ddtree_enabled("", offload, bal) == (!offload && bal));
+            assert(!graph::resolve_dsv41_ddtree_enabled("0", offload, bal));
+            assert(graph::resolve_dsv41_ddtree_enabled("1", offload, bal));
+        }
         for (const char* raw : {"2", "-1", "true", " 1", "01"}) {
             try {
                 (void)graph::resolve_dsv41_ddtree_enabled(raw, offload);
