@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Offline B70 auxiliary counter receipts. No /sys reads, model or GPU."""
+import argparse
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name("validate-b70-energy.py")
 spec = importlib.util.spec_from_file_location("b70_energy", SCRIPT)
@@ -125,6 +130,84 @@ class Validation(unittest.TestCase):
                 self.assertEqual(completed.returncode, 2)
                 self.assertIn("line 2", completed.stderr)
                 self.assertEqual(completed.stdout, "")
+
+
+class SamplerSelection(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.drm = self.root / "drm"
+        self.drm.mkdir()
+        sampler_path = SCRIPT.with_name("sample-b70-telemetry.py")
+        spec = importlib.util.spec_from_file_location("sampler", sampler_path)
+        self.sampler = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.sampler)
+        self.bdfs = sorted(self.sampler.MUSE_BDFS) + ["0000:5a:00.0", "0000:5b:00.0"]
+        self.power = {}
+        for index, bdf in enumerate(self.bdfs):
+            power = self.root / "pci" / bdf / "hwmon" / "hwmon2"
+            power.mkdir(parents=True)
+            for file in ("energy1_input", "energy2_input"):
+                (power / file).write_text("1000\n")
+            self.power[bdf] = power
+            self.link("card" + str(index), bdf)
+
+    def link(self, name, bdf):
+        device = self.drm / name
+        device.mkdir()
+        (device / "device").symlink_to(self.root / "pci" / bdf, target_is_directory=True)
+
+    def test_default_four_cards_and_explicit_six_ignore_connector_cards(self):
+        self.link("card0-DP-1", self.bdfs[0])
+        default = self.sampler.discover_cards(drm_root=self.drm)
+        self.assertEqual({x["bdf"] for x in default}, self.sampler.MUSE_BDFS)
+        custom = self.sampler.discover_cards(set(self.bdfs), self.drm)
+        self.assertEqual({x["bdf"] for x in custom}, set(self.bdfs))
+        self.assertEqual(len(custom), 6)
+        self.assertEqual(self.sampler.explicit_bdf("0000:5A:00.0"), "0000:5a:00.0")
+        with self.assertRaises(argparse.ArgumentTypeError):
+            self.sampler.explicit_bdf("not-a-pci-address")
+
+    def test_missing_and_duplicate_card_addresses_stop_discovery(self):
+        with self.assertRaisesRegex(RuntimeError, "expected BDFs.*0000:ff:00.0"):
+            self.sampler.discover_cards({"0000:ff:00.0"}, self.drm)
+        self.link("card8", self.bdfs[0])
+        with self.assertRaisesRegex(RuntimeError, "multiple DRM cards"):
+            self.sampler.discover_cards(set(self.bdfs), self.drm)
+
+    def test_sampler_cli_metadata_and_validator_agree_for_six_cards(self):
+        output = self.root / "six.jsonl"
+        now = iter([0, 0, 0, 0, 100000000, 100000000, 100000000, 200000000])
+        def sleep(_seconds):
+            for power in self.power.values():
+                for file in ("energy1_input", "energy2_input"):
+                    counter = power / file
+                    counter.write_text(str(int(counter.read_text()) + 1000) + "\n")
+
+        args = ["sample-b70-telemetry.py", "--output", str(output), "--duration-s", "0.2"]
+        args += [arg for bdf in self.bdfs for arg in ("--bdf", bdf)]
+        discover = self.sampler.discover_cards
+        with (mock.patch.object(sys, "argv", args),
+              mock.patch.object(self.sampler, "time", SimpleNamespace(monotonic_ns=lambda: next(now), sleep=sleep)),
+              mock.patch.object(self.sampler.signal, "signal"),
+              mock.patch.object(self.sampler, "discover_cards", side_effect=lambda expected: discover(expected, self.drm))):
+            self.sampler.main()
+        receipt = energy.validate(energy.read_records(output), self.bdfs)
+        self.assertEqual(receipt["samples"], 2)
+        self.assertEqual(receipt["summary"][CARD]["total_uj"], 6000)
+        self.assertEqual(receipt["summary"][PACKAGE]["total_uj"], 6000)
+        self.assertEqual(receipt["bdfs"], sorted(self.bdfs))
+
+    def test_cli_rejects_invalid_or_duplicate_argument_before_capture(self):
+        output = self.root / "must-not-exist.jsonl"
+        for bdf_args in (["--bdf", "garbage"], ["--bdf", "0000:5A:00.0", "--bdf", "0000:5a:00.0"]):
+            with self.subTest(args=bdf_args), mock.patch.object(
+                    sys, "argv", ["sample-b70-telemetry.py", "--output", str(output), *bdf_args]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
+                    self.sampler.main()
+                self.assertEqual(result.exception.code, 2)
+                self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":
