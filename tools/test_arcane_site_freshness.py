@@ -165,6 +165,112 @@ class RepositoryTests(unittest.TestCase):
         self.assertNotIn("warm_cached_e2e_ms", media["audio"][0])
 
 
+class NativeWorkerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.native = sync.native
+        cls.report = load(ROOT / sync.MANIFEST)["native"]
+        cls.identity = load(ROOT / cls.report["identity"])
+        cls.tasks = load(ROOT / cls.native.SUITE)["prompts"]
+
+    def test_table_matches_all_independent_pairs(self):
+        section = self.native.build(ROOT)
+        self.assertEqual(section, self.report)
+        self.assertEqual([row["id"] for row in section["rows"]], list(self.native.LAYOUTS))
+        self.assertEqual(len(set(self.identity["classes"].values())), 6)
+        self.assertEqual(len(self.identity["weights"]), 16)
+        self.assertEqual(sum(w["bytes"] for w in self.identity["weights"].values()), self.identity["unique_bytes"])
+        for filename in ("README.md", "index.html"):
+            text = (ROOT / filename).read_text()
+            with self.subTest(filename=filename):
+                for row in section["rows"]:
+                    for name in ("suite", "quality"):
+                        self.assertIn(row[name], text)
+                        self.assertEqual(hashlib.sha256((ROOT / row[name]).read_bytes()).hexdigest(),
+                                         row[name + "_sha256"])
+                    if row["gain_pct"] is not None:
+                        self.assertTrue(row["answers_pass"] and row["full_window"])
+                        self.assertAlmostEqual(row["gain_pct"], 100 * (row["assisted_tok_s"] / row["serial_tok_s"] - 1))
+                        self.assertIn(f'{row["assisted_tok_s"]:.2f}', text)
+                    else:
+                        self.assertFalse(row["answers_pass"] and row["full_window"])
+
+    def test_reject_cached_missing_and_relabelled_responses(self):
+        key = self.report["rows"][0]["id"]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths = [self.native.FOLDER / f"{key}_{name}.json" for name in ("suite", "quality")]
+            (root / self.native.FOLDER).mkdir(parents=True)
+            for kind in ("cache", "draft", "quant", "sample", "stop", "order", "assignment", "input", "quality",
+                         "answer", "schema", "latency"):
+                suite, quality = [load(ROOT / p) for p in paths]
+                run = suite["runs"][1]
+                row = run["rows"][0]
+                if kind == "cache":
+                    row["cached_tokens"] = 1
+                elif kind == "draft":
+                    run["ready"] = run["ready"].replace("spec=dflash2", "spec=none")
+                elif kind == "quant":
+                    for r in (suite, quality):
+                        r["weights"][suite["model"]]["sha256"] = "0" * 64
+                elif kind == "sample":
+                    row["token_arrival_ns"].pop()
+                elif kind == "stop":
+                    row["output_ids"][-1] += 1
+                    row["output_sha256"] = self.native.ids_digest(row["output_ids"])
+                elif kind == "order":
+                    run["rows"].reverse()
+                elif kind == "assignment":
+                    row["prompt_class"] = "other"
+                elif kind == "input":
+                    suite["input_ids"][row["prompt_id"]][0] += 1
+                elif kind == "quality":
+                    quality["runs"][0]["rows"].pop()
+                elif kind == "answer":
+                    response = next(r for r in quality["runs"][0]["rows"] if r["test"] == "arithmetic")
+                    response.update(passed=True, answer="392", answer_sha256=hashlib.sha256(b"392").hexdigest())
+                elif kind == "schema":
+                    response = next(r for r in quality["runs"][0]["rows"] if r["test"] == "json")
+                    response.update(json_complete=True)
+                elif kind == "latency":
+                    quality["runs"][1]["rows"][0]["prefill_ms"] *= 0.5
+                for p, obj in zip(paths, (suite, quality)):
+                    (root / p).write_text(json.dumps(obj, ensure_ascii=False))
+                with self.subTest(kind=kind), self.assertRaises(ValueError):
+                    self.native.layout(root, key, self.identity, self.tasks, {}, {})
+
+    def test_changed_draft_counters_require_new_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data = self.native.FOLDER
+            (root / data).mkdir(parents=True)
+            target = self.native.SUITE
+            (root / target).parent.mkdir(parents=True)
+            (root / target).write_bytes((ROOT / target).read_bytes())
+            for name in ("identity.json", *self.identity["reports_sha256"]):
+                (root / data / name).write_bytes((ROOT / data / name).read_bytes())
+            self.assertEqual(self.native.build(root), self.report)
+            path = root / data / "muse_4_suite.json"
+            modified = load(path)
+            modified["runs"][1]["draft_stats"] = []
+            path.write_text(json.dumps(modified))
+            with self.assertRaisesRegex(ValueError, "Changed native report muse_4_suite"):
+                self.native.build(root)
+
+    def test_hold_never_interpolates(self):
+        row = dict(self.report["rows"][0], assisted_tok_s=None, serial_tok_s=None, gain_pct=None, answers_pass=True,
+                   full_window=False)
+        for is_html in (False, True):
+            rendered = self.native.table({"rows": [row]}, is_html)
+            self.assertEqual(rendered.count("—"), 3)
+            self.assertNotIn("None", rendered)
+            self.assertIn("before 100 tokens", rendered)
+            held = self.native.table({"rows": [dict(row, answers_pass=False)]}, is_html)
+            self.assertIn("Held", held)
+            self.assertIn("answer check", held)
+            self.assertNotIn(f'{row["prefill_tok_s"]:,.1f}', held)
+
+
 class FixtureTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

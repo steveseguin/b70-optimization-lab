@@ -1108,6 +1108,254 @@
     }
    ],
    "workers_differing_from_clean": 0
+  },
+  {
+   "label": "final",
+   "description": "Final engine, barrier on by default (notes/deepseek41-1214/probes/stage_trace.py)",
+   "engine_sha256": "c6b89c1f8319c1ec337f216aa0c55a53e122436eb2ac0e897aa70642c3c90dc9",
+   "engine_source": "f3bfd3197dee",
+   "env": [],
+   "workers": [
+    {
+     "worker": 0,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 175,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 1,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 176,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 2,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 175,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 3,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 175,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    }
+   ],
+   "workers_differing_from_clean": 0
+  }
+ ],
+ "final_engine_assisted_events": [
+  {
+   "layout": "UD-Q3_K_XL, six cards, streamed experts",
+   "task": "benchmark-analysis",
+   "token": 328,
+   "target_only": [
+    477,
+    2915
+   ],
+   "assisted1": [
+    1142,
+    366
+   ],
+   "note": "suite stopped after 6 assisted tasks"
+  },
+  {
+   "layout": "UD-IQ2_XXS, two cards, streamed experts",
+   "task": "customer-email",
+   "token": 35,
+   "target_only": [
+    15568,
+    55102
+   ],
+   "assisted1": [
+    9479,
+    8900
+   ],
+   "note": "suite stopped after 3 assisted tasks"
+  },
+  {
+   "layout": "UD-IQ2_XXS, four cards, streamed experts",
+   "task": null,
+   "token": null,
+   "note": "all 12 tasks matched in all four workers"
+  },
+  {
+   "layout": "UD-IQ2_XXS, six cards, all experts resident",
+   "task": null,
+   "token": null,
+   "note": "all 12 tasks matched in all four workers; no staging buffer"
   }
  ]
 }

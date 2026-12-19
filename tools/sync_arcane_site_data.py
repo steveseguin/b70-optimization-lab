@@ -3,7 +3,7 @@
 
 Run with --check in CI or --write to refresh. --manifest-only leaves pages alone.
 Use <!-- ARCANE_LIVE_DATA:START -->...<!-- ARCANE_LIVE_DATA:END --> for
-the latest lab stamp. After START, optionally put version, wave, date, release
+the latest versioned lab stamp. After START, optionally put version, wave, date, native, release
 (the lossless sweep table), json, or a JSON Pointer such as /release/version.
 The site's <!-- ARCANE_LIVE_DATA:headline -->...<!-- /ARCANE_LIVE_DATA:headline -->
 uses the latest receipt and only displays a rate with a matching parity check.
@@ -11,8 +11,8 @@ A JSON script with id="arcane-live-benchmarks" or a literal JSON assignment to
 window.ARCANE_LIVE_BENCHMARKS can also stand alone. No markers are inserted.
 
 All benchmark sources are repository-relative filenames plus JSON Pointers.
-Keep field names and precision from the receipts. Only the displayed release
-table averages prefill rates and rounds to one decimal place.
+The native worker comparison derives its numbers independently of the release
+sweep. The generated tables round only for display.
 """
 from __future__ import annotations
 
@@ -26,6 +26,11 @@ from pathlib import Path
 import re
 from statistics import mean
 import sys
+
+if __package__:
+    from . import arcane_source_results as native
+else:
+    import arcane_source_results as native
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "data/arcane-live-benchmarks.json"
@@ -292,6 +297,7 @@ def build_manifest(root):
                                         if s["commit"]), None),
         "sources": sources,
         "architectures": inventory(root),
+        **({"native": native.build(root)} if (root / native.FOLDER).is_dir() else {}),
         "release": release,
         "lab_scope": "Separate development tests. Only explicit modes and card counts are shown. "
                      "Cache and wide-batch diagnostics are excluded from release headlines.",
@@ -333,7 +339,7 @@ def headline(manifest, is_html):
     """
     path = manifest["latest_receipt"]
     stamp = (manifest["wave"] or manifest["version"]).replace("Wave-", "Wave ")
-    title = f"Source build · {stamp}"
+    title = f"Versioned lab test · {stamp}"
     lines = []
     for row in manifest["lab"]:
         if (row["source"].split("#")[0] != path or row["model"] != "Inkling-2"
@@ -363,6 +369,8 @@ def fragment(selector, manifest, is_html):
     if selector in ("", "summary"):
         return (f"Arcane {manifest['version']} · {manifest['wave'] or 'release'} · "
                 f"{manifest['date']} UTC")
+    if selector == "native":
+        return native.table(manifest["native"], is_html)
     if selector == "release":
         return release_table(manifest["release"], is_html)
     if selector == "json":

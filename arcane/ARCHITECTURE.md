@@ -17,9 +17,9 @@ owns the host CLI. The CPU tokenizer builds separately.
 | [`src/models/qwen4_tu.cpp`](src/models/qwen4_tu.cpp) | Builds `Qwen4Graph` from GGUF or safetensors, validates block 40 weights and configures Qwen4's XeBit4 switches. |
 | [`src/models/inkling2_tu.cpp`](src/models/inkling2_tu.cpp) | Implements `NativeInklingEngine`, selects the single or wide graph, manages prefix state and validates wide slot reuse. |
 | [`src/models/qwen35_tu.cpp`](src/models/qwen35_tu.cpp) | Builds `Qwen35Graph` for Qwen3.5/3.6/3.8, Ornith-1.5 and Ternary-Bonsai-2.5. |
-| [`src/models/muse_tu.cpp`](src/models/muse_tu.cpp) | Builds [`MuseGlimmerGraph`](src/models/muse_glimmer_graph.hpp) for Muse Glimmer 1.5 with local and global attention, FP16 KV and optional prompt lookup. |
+| [`src/models/muse_tu.cpp`](src/models/muse_tu.cpp) | Builds [`MuseGlimmerGraph`](src/models/muse_glimmer_graph.hpp) for Muse Glimmer 1.5 with local and global attention, FP16 KV, tensor parallelism, prompt lookup and optional DFlash-2. |
 | [`src/models/lfm3_tu.cpp`](src/models/lfm3_tu.cpp) | Builds `Lfm3Graph` for LFM3 and LFM2/LFM2-VL hybrid short-conv + attention models. |
-| [`src/models/mla_moe_tu.cpp`](src/models/mla_moe_tu.cpp) | Implements `make_mla_moe_graph` and `make_deepseek41_graph` for absorbed-latent MLA, sparse MoE and DeepSeek-V4.1-Flash (`EP=6` over PCIe P2P). |
+| [`src/models/mla_moe_tu.cpp`](src/models/mla_moe_tu.cpp) | Implements `make_mla_moe_graph` and `make_deepseek41_graph` for absorbed-latent MLA, sparse MoE and DeepSeek-V4.1-Flash (one to eight cards with optional expert offload). |
 | [`src/models/other_models_tu.cpp`](src/models/other_models_tu.cpp) | Builds `Gemma4Graph` and `DenseGraph` (routing LFM architectures to `make_lfm3_graph`). Owns the shared XeBit4 multi-GPU and INT8 prefill switches. |
 
 The CLI routes `inkling2` and `inkling2_loop` to `NativeInklingEngine`. For other
@@ -59,11 +59,22 @@ operations to the worker. The graph advertises which optional operations it impl
   and DeepSeek-Coder-V2-Lite (`deepseek2`) on 1, 2 or 4 cards with one slot.
   [Multi-head latent attention](include/kernels/attention/xe2_mla_attn.hpp) caches a
   512-element latent vector and 64 rotary features per position and layer.
-- [**DeepSeek41Graph**](src/models/deepseek41_graph.hpp) (`deepseek41`) runs
-  DeepSeek-V4.1-Flash across 6 cards (`EP=6`, `--cards 0,1,2,3,4,5`) over Level Zero
-  IPC P2P ([`dsv41_ep.hpp`](include/runtime/dsv41_ep.hpp)) with [DSpark-MXFP4](src/models/deepseek41_dspark.hpp)
-  speculative drafting, CSA/HCA/SWA/Lightning attention, F=4 HyperConnections, and
-  [NVMe-streamed Q5_K Engram](src/models/deepseek41_engram.hpp) tables.
+- [**MuseGlimmerGraph**](src/models/muse_glimmer_graph.hpp) (`muse-glimmer`) serves
+  one text sequence on one, two or four cards. It partitions output channels
+  and [gathers FP32 columns](include/runtime/tp_row_gather.hpp) in their original
+  order so each dot product stays on one device. The first card runs the output
+  head, sampler and optional [DFlash-2 draft](src/models/muse_glimmer_dflash.hpp).
+  The target checks every proposal. The graph verifies the Q4_K weight layout
+  before using the [specialized kernels](include/kernels/dpas/xe2_q4k_uniform.hpp).
+- [**DeepSeek41Graph**](src/models/deepseek41_graph.hpp) (`deepseek41`) supports
+  one to eight cards. Six B70s can keep the 1214 IQ2 backbone resident. With
+  [expert offload](include/runtime/dsv41_expert_tier.hpp), routed weights can
+  occupy GPU memory, host RAM and NVMe. Multiple cards exchange expert work
+  via [Level Zero IPC](include/runtime/dsv41_ep.hpp). The graph combines
+  CSA/HCA/SWA/Lightning attention and F=4 HyperConnections with
+  [Engram](src/models/deepseek41_engram.hpp) tables, including Q5_K and MXFP8.
+  The [DSpark assistant](src/models/deepseek41_dspark.hpp) is optional. See
+  the [tested 1214 layouts](../results/2026-12-19-glimmer-deepseek.md).
 - **`make_dense_graph` has two routes.** [`Lfm3Graph`](src/models/lfm3_graph.hpp)
   handles `lfm3`, `lfm2` and `lfm2moe` on one card and one slot. LFM3 and LFM2.5
   combine attention with short convolutions. [LFM2-VL](src/models/lfm3_vision.hpp)

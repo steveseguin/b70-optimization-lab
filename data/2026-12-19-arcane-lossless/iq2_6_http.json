@@ -1,0 +1,116 @@
+{
+  "engine_sha256": "c6b89c1f8319c1ec337f216aa0c55a53e122436eb2ac0e897aa70642c3c90dc9",
+  "arch": "deepseek41",
+  "model": "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+  "draft": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+  "ple": "DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+  "cards": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "ctx": 8192,
+  "depth": 5,
+  "offload": false,
+  "started_utc": "2026-12-19T17:25:38Z",
+  "environment": {
+    "ZE_ENABLE_PCI_ID_DEVICE_ORDER": "1",
+    "ZES_ENABLE_SYSMAN": "1",
+    "B70_HOST_CACHE": "0",
+    "B70_PROF": "0"
+  },
+  "effort": "none",
+  "script_sha256": {
+    "verify_arcane_lossless_suite.py": "3271854bcc9e2ffb954291fe6d0b3659ab0cde3051e223e3aa75f8e7c3270460",
+    "arcane_probe.py": "4470c4a257e7a9551f7b31c1f4ec272210596a56ff9fcf66d8060ec194b4f3e4",
+    "verify_dsv41_cold_cache.py": "fdba748998e3bed043717eb5fe9517ae6416c78de79df32cb0db078d316557b1",
+    "verify_muse_glimmer_dflash.py": "d777e5e547147cd9ebc0ce7f8a5d8f3ea9ca625fcc3767f435b4120227fc8eae",
+    "universal_server.py": "1b6947cceb7e0cc4ede894ce50fbc09d18ac39adac9e6ca5662245225365f00e"
+  },
+  "source_head": "f3bfd3197dee8c7f7747c24952c52cf449065825",
+  "weights": {
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf": {
+      "bytes": 5782365,
+      "sha256": "a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf": {
+      "bytes": 49955898528,
+      "sha256": "65de4f0f898ee8068f0817e8114f999dea63f4e06d51438632f0251a0f5627b0"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf": {
+      "bytes": 49950677152,
+      "sha256": "bc677326ac1815424a424648bba16b00c9af13b1282c3ba9f45067f1265dd993"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf": {
+      "bytes": 48971472032,
+      "sha256": "0ecbbb359fd4a513054055601ecd1b10b45d4fd8919960495f9aadeb7aafedb0"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf": {
+      "bytes": 16419623840,
+      "sha256": "0ad37bcc349a6b025b689431a88cf6c90e60b2e7aa1649ba186225444c588773"
+    },
+    "DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file": {
+      "bytes": 202758032592,
+      "sha256": "74c016d8a6e0a60c42691bf811750b8de39001e46262bd93334d692270ebbb80"
+    },
+    "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf": {
+      "bytes": 7976914912,
+      "sha256": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887"
+    }
+  },
+  "prompt": "What is six times seven? Reply only with the two digits.",
+  "answers": [
+    {
+      "stream": false,
+      "text": "42",
+      "finish_reason": "stop"
+    },
+    {
+      "stream": true,
+      "text": "42",
+      "finish_reason": "stop"
+    }
+  ],
+  "verifier_sha256": "45aba1b1a6999bc5052fddf7ef94d6356cdadb7643bc2c72958dc322d44733d1",
+  "model_name": "deepseek-v4.1-flash-1214-ud-iq2-xxs-00001-of-00006",
+  "tokenizer_sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24",
+  "health": {
+    "status": "ready",
+    "model": "deepseek-v4.1-flash-1214-ud-iq2-xxs-00001-of-00006",
+    "arch": "deepseek41",
+    "mode": "lossless",
+    "kv": "f16",
+    "tp": 6,
+    "max_context": 8192,
+    "cards": "0,1,2,3,4,5",
+    "slots": 1,
+    "draft": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "spec": "dspark",
+    "mtp": 5,
+    "observed_spec_kind": "dspark",
+    "observed_spec_depth": 5,
+    "tokenizer": "native-cpu"
+  },
+  "after_chat": {
+    "status": "ready",
+    "model": "deepseek-v4.1-flash-1214-ud-iq2-xxs-00001-of-00006",
+    "arch": "deepseek41",
+    "mode": "lossless",
+    "kv": "f16",
+    "tp": 6,
+    "max_context": 8192,
+    "cards": "0,1,2,3,4,5",
+    "slots": 1,
+    "draft": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "spec": "dspark",
+    "mtp": 5,
+    "observed_spec_kind": "dspark",
+    "observed_spec_depth": 5,
+    "tokenizer": "native-cpu"
+  },
+  "new_gpu_faults": 0,
+  "log_sha256": "babf080be263eaad42ac900fdccb27745facf05cb371d421ccb5141d7130e7e4"
+}

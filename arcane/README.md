@@ -93,8 +93,8 @@ below are engine limits for compatible shapes with enough VRAM.
 | [Ternary-Bonsai](src/models/ptq10_ops.hpp) · `qwen35` | 2.5-27B with Prism rotations and PTQ1_0 | One card, one slot | Embedded MTP. Reduced-precision [XMX prefill](include/kernels/quant/xe2_ptq1.hpp) is limited to eligible lossy work. |
 | [Gemma-4](src/models/gemma4_graph.hpp) · `gemma4` | 26B-A4B MoE (UD-Q8_K_XL), 12B dense, E4B with per-layer embeddings | TP 1/2/4 for compatible 26B and 12B models on one slot. E4B and wide batches use one card. | Assistant MTP and 12B `gemma4uv` images each need one slot. |
 | [MLA MoE](src/models/mla_moe_graph.hpp) · `glm4moelite`, `deepseek2` | GLM-4.7-Flash UD-Q4_K_XL, DeepSeek-Coder-V2-Lite Q4_K_M | TP 1/2/4, one slot | Absorbed-latent FlashMLA and PromptLookup. |
-| [DeepSeek-V4.1-Flash](src/models/deepseek41_graph.hpp) · `deepseek41` | 748B-A16B `UD-IQ2_XXS` (shards `1..5`, `153.95 GiB`) + `--ple` lossless `MXFP8` Engram (`188.83 GiB`), `GSQ-RCO`, `AD-IQ1_M` | EP 6 (`--cards 0,1,2,3,4,5`), one slot, lossless FP16 KV (`32K`–`64K`) | CSA/HCA/SWA/Lightning attention, F=4 HyperConnection, NVMe Engram (`--ple`), and DSpark (`--spec 5`). |
-| [Muse](src/models/muse_glimmer_graph.hpp) · `muse-glimmer` | [Muse Glimmer 1.5 30B INT4 Q4_K](../notes/2026-12-19-muse-glimmer-15-stage1.md) | One card, one slot, FP16 KV | Text only. Optional prompt lookup or [DFlash-2](../notes/2026-12-19-muse-glimmer-15-dflash.md) with `--draft` and `--spec 1` through `7` (default 3). |
+| [DeepSeek-V4.1-Flash](src/models/deepseek41_graph.hpp) · `deepseek41` | 748B-A16B, including 1214 `UD-IQ2_XXS` (153.95 GiB) and `UD-Q3_K_XL` (262.92 GiB) with a separate 188.83 GiB MXFP8 Engram file. Also GSQ-RCO and AD-IQ1_M. | One slot and FP16 KV. Six B70s fit the IQ2 backbone (`--cards 0,1,2,3,4,5`). Results that stream experts are [held](../results/2026-12-19-glimmer-deepseek.md#checks) while an assisted fault is investigated. | CSA/HCA/SWA/Lightning attention, F=4 HyperConnection, NVMe Engram (`--ple`) and optional DSpark (`--spec 5`). |
+| [Muse](src/models/muse_glimmer_graph.hpp) · `muse-glimmer` | [Muse Glimmer 1.5 30B INT4 Q4_K](../notes/2026-12-19-muse-glimmer-15-tp.md) | One, two or four B70s, one slot and FP16 KV | Text only. Choose [prompt lookup](../notes/2026-12-19-muse-glimmer-15-stage1.md) or [DFlash-2](../notes/2026-12-19-muse-glimmer-15-dflash.md) with `--draft` and `--spec` 1–7 (default 3). |
 | [LFM](src/models/lfm3_graph.hpp) · `lfm3`, `lfm2`, `lfm2moe` | LFM3 NVFP4, LFM2/2.5 dense or MoE, LFM2-VL Q8_0 or Q2_K | One card, one slot | PromptLookup. LFM2-VL uses an `lfm2` or `lfm2v` image projector. |
 | [DenseGraph](src/models/dense_graph.hpp) · `llama`, `qwen2`, `qwen3`, `qwen3moe`, `phi3`, `minicpm5` | Llama, Qwen2/3, Qwen3 MoE, Phi3 and MiniCPM5-2B Q4_K_M | TP 1/2/4, up to 64 slots | PromptLookup on one slot. |
 
@@ -203,6 +203,8 @@ see the [CLI guide](../cli/README.md) and [argument parser](../cli/b70_cli/main.
 | [Qwen3.5-family MTP](src/models/qwen35_mtp.hpp) | `--mtp 2` uses an embedded `nextn` block. For an external head use `--draft head.gguf --spec 2`. Depth 1–4, one slot. |
 | [Gemma-4 MTP](src/models/gemma4_mtp.hpp) | `--draft assistant.gguf --spec 2` requires a matching assistant. Depth 1–4, one slot. |
 | [Qwen4 DFlash-2](src/models/qwen4_dflash2.hpp) | `--dflash DIR --dflash-spec 7` (`--spec 7` in `b70_engine`) takes a Qwen4 DFlash-2 drafter directory (depth `1–7`, `1–8` slots; omit `--mtp-weights` and positive `--mtp`). `b70` auto-discovers sibling DFlash-2 directories beside the checkpoint, preferring `nxtlvltech/DBlaze-FT-Qwen4-35B-A3B` (`+13.1%` 1× / `+24.4%` 4× on `XeBit4`, `+38.7–96.2%` on tool-calling/agent turns, `100%` `0-ULP` parity) for `XeBit4` safetensors and `RadixArk/Qwen4-35B-A3B-Dflash2` for non-agentic GGUFs; pass `--dflash DIR` explicitly to override or when targeting nested quant subfolders. |
+| [Glimmer 1.5 DFlash-2](src/models/muse_glimmer_dflash.hpp) | Use `--draft` with the matching Q4_K GGUF and `--spec 3`. Depth 1–7. The first card runs the draft. Prompt lookup is a separate alternative. |
+| [DeepSeek 1214 DSpark](src/models/deepseek41_dspark.hpp) | Use `--draft` with the matching DSpark GGUF and `--spec 5`. Depth 1–5. See the [tested files and launch settings](../results/2026-12-19-glimmer-deepseek.md#deepseek-v41-flash-1214). |
 | [Inkling DFlash-2](src/models/inkling2_dflash2.hpp) | `--draft dflash2.gguf --spec 7` takes a matching GGUF. Depth 1–7, one slot. |
 
 On eligible single-slot Qwen4 text requests with DC-GDN enabled, DFlash-2 uses
@@ -282,11 +284,12 @@ Pass `--quality lossless` to `b70` or `--mode lossless` to the engine. Check
 | Preset | KV cache | What changes |
 | --- | --- | --- |
 | **Lossless** (default) | FP16 | Strict arithmetic and target verification. Compare greedy token IDs with plain decoding at the same quantization. |
-| **Balanced** (lossy) | Usually Q8_0 | Uses less cache memory and can change tokens. Inkling retains FP16 KV but may use FP16 NVFP4 arithmetic and partial sums across cards. |
-| **Speed** (lossy) | As in Balanced | Qwen4 can relax draft acceptance or prune experts. With DFlash-2 all experts remain eligible by default. |
+| **Balanced** (lossy) | Usually Q8_0 | May reduce cache memory and change tokens. Glimmer 1.5, DeepSeek 1214 and Inkling keep FP16 KV. Inkling can use FP16 NVFP4 arithmetic and partial sums across cards. |
+| **Speed** (lossy) | As in Balanced | Qwen4 can relax draft acceptance or prune experts. With Qwen4 DFlash-2 all experts remain eligible by default. DeepSeek 1214 keeps FP16 KV and by default uses five of the six routed experts. |
 
-The universal CLI falls back from Speed to Balanced outside Qwen4. Inkling
-negotiates its own modes. Add `--strict-quality` to reject CLI fallback.
+The CLI falls back from Speed to Balanced on Glimmer 1.5. DeepSeek 1214
+supports Speed on matching builds. Inkling negotiates its own modes.
+Add `--strict-quality` to reject CLI fallback.
 
 ## HTTP and multimodal inputs
 
@@ -636,8 +639,8 @@ async function speak() {
 ## From this checkout
 
 Work from the repository root in Bash. The [eight translation units](ARCHITECTURE.md#dispatch-and-translation-units)
-link into **one engine**. Five model files cover Qwen4, Inkling, Qwen3.5, LFM
-and MLA. The sixth (`other_models_tu.cpp`) covers Gemma and DenseGraph.
+link into **one engine**. Six model files cover Qwen4, Inkling, Qwen3.5, Glimmer,
+LFM and MLA. The seventh (`other_models_tu.cpp`) covers Gemma and DenseGraph.
 [`tools/b70_engine.cpp`](tools/b70_engine.cpp) owns the host CLI and worker loop.
 The CPU tokenizer builds separately.
 

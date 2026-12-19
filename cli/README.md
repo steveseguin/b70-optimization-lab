@@ -68,6 +68,20 @@ To discover existing files, use `b70 config add-dir /path/to/models` and
 `b70 list`. You can also pass a GGUF path directly. Use the first shard for a
 split GGUF, or the checkpoint directory for Qwen4 XeBit4 or BF16 safetensors.
 
+### Muse Glimmer 1.5 with an optional draft
+
+Use a [source build](../arcane/README.md#from-this-checkout) and the CLI in the same checkout. The pinned v2.3 bundle predates Glimmer 1.5. From the repository root, this example downloads the 14.61 GiB INT4 Q4_K text model and its 1.75 GiB DFlash-2 file. It uses two cards for a single chat.
+
+```bash
+./cli/b70 pull muse15 --no-engine
+root="${B70_HOME:-$HOME/.local/share/b70}/models/meta-models--Muse-Glimmer-1.5-30B-GGUF"
+draft="$root/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+./cli/b70 run muse15 --engine "$PWD/arcane/build/b70_engine" --cards 0,1 \
+  --ctx 12288 --quality lossless --lookup 0 --draft "$draft" --reasoning-effort low --prompt "Why are sunsets red?"
+```
+
+`pull` prints the local `--draft` argument when it downloads the companion. Add `--no-drafter` to fetch just the target. The model runs on one card by default. Use `--cards 0,1` or `--cards 0,1,2,3` to split it. Each configuration uses one slot and FP16 KV. Only an explicit `--draft` turns on DFlash-2. The default depth with a draft is 3. Use `--reasoning-effort low` for the benchmark setting. Glimmer defaults to `xhigh`. The DeepSeek 1214 benchmark uses `--reasoning-effort none` for chat without thinking. See the [card comparisons and exactness tests](../notes/2026-12-19-muse-glimmer-15-tp.md).
+
 ## Chat in the terminal
 
 For one answer, supply a prompt. The temporary worker exits when the command ends.

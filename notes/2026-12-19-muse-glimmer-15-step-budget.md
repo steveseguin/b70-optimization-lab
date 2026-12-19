@@ -4,7 +4,7 @@
 
 ## Question and identity
 
-Muse Glimmer 1.5 30B Q4_K with DFlash-2 at depth three generates about 55 tokens/s on one Arc Pro B70 in the final suite runs of December 19. Which parts of a step are worth optimizing next, and which ideas can we rule out?
+Muse Glimmer 1.5 30B Q4_K with DFlash-2 at depth three generates 55.34 tokens/s on one Arc Pro B70 in the [final suite](../results/2026-12-19-glimmer-deepseek.md). Which parts of a step are worth optimizing next, and which ideas can we rule out?
 
 The model is the INT4 Q4_K Glimmer 1.5 GGUF with its DFlash-2 companion, on 32 GiB Arc Pro B70s with FP16 KV.
 

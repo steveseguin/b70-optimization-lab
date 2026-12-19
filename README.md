@@ -9,7 +9,7 @@ one port. This lab also keeps the source code, test inputs and results behind ea
 | Try a model | [Quickstart](#60-second-quickstart) · [CLI guide](cli/README.md) · [FAQ](docs/faq.md) |
 | Check my hardware | [Intel GPU support matrix](docs/intel-gpu-support-matrix.md) · [Windows port and validation plan](docs/windows-port-and-validation-plan.md) · [Multiple GPUs](cli/README.md#multiple-gpus) |
 | Connect an app | [API examples](#try-the-apis) · [Open WebUI](#connect-open-webui) · [Constrained JSON](docs/faq.md#constrained-json) · [Images, video and audio](#multimodal-inputs) |
-| Compare models | [Supported architectures](#supported-architectures) · [Quality modes](#choose-a-quality-mode) · [Measured performance](#intel-arc-pro-b70-benchmarks) |
+| Compare models | [Supported architectures](#supported-architectures) · [Quality modes](#choose-a-quality-mode) · [Glimmer and DeepSeek](#glimmer-15-and-deepseek-flash-1214) · [Release results](#earlier-release-measurements) |
 | Work on the engine | [Directory map](DIRECTORY_MAP.md) · [Architecture](#how-arcane-uses-xe2) · [Build](arcane/README.md#from-this-checkout) · [Contribute](CONTRIBUTING.md) |
 
 ## 60-second quickstart
@@ -110,12 +110,31 @@ Use `--quality` with `b70 run` or `b70 serve`. Lossless compares against plain d
 | Mode | KV cache | Effect on output |
 | --- | --- | --- |
 | **Lossless** · `--quality lossless` | Full FP16 | Default. The unchanged target verifies draft tokens using strict arithmetic. Use this mode for exact-token comparisons. |
-| **Balanced** · `--quality balanced` | Usually Q8_0 | Lossy. Reduces cache memory. Inkling keeps FP16 KV but can change expert arithmetic and multi-card sums. |
-| **Speed** · `--quality speed` | As in Balanced | Lossy. Qwen4 can relax draft acceptance or prune experts; `deepseek41` keeps FP16 KV, uses `top-5/6` routed expert pruning and `DSpark p_min=0.30`. Throughput depends on the prompt. |
+| **Balanced** · `--quality balanced` | Usually Q8_0 | Lossy. Many models reduce cache memory. Glimmer 1.5, DeepSeek 1214 and Inkling retain FP16 KV. Other changes to arithmetic can affect output. |
+| **Speed** · `--quality speed` | As in Balanced | Lossy. Qwen4 can relax draft acceptance or prune experts. DeepSeek 1214 defaults to keeping five of six routed experts with `DSpark p_min=0.30`. The Glimmer CLI falls back to Balanced. |
 
 Use `--strict-quality` to reject a fallback. Check `mode` and `kv` at `/health` for the effective settings.
 
 ## Intel Arc Pro B70 benchmarks
+
+### Glimmer 1.5 and DeepSeek Flash 1214
+
+**Source build · <!-- ARCANE_LIVE_DATA:START /native/date_utc -->2026-12-19<!-- ARCANE_LIVE_DATA:END --> UTC.** One chat at a time on 32 GiB B70s, greedy Lossless decoding, FP16 KV and no prompt reuse. We ran the same [12 tasks](repro/gemma4-26b-a4b-q8-b70/realistic-suite-v1.json) twice with the target alone and twice with a draft. Glimmer used low reasoning effort and DFlash-2 at depth 3. DeepSeek used chat mode without thinking, DSpark at depth 5 and MXFP8 Engram. DeepSeek layouts that stream experts from host memory or NVMe are [held](results/2026-12-19-glimmer-deepseek.md#checks) while an assisted fault is investigated.
+
+<!-- ARCANE_LIVE_DATA:START native -->
+| Model and weights | B70s | Read 512 | First token | Target only | With draft | Gain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-19-arcane-lossless/muse_1_suite.json) | 1 | [486.0](data/2026-12-19-arcane-lossless/muse_1_quality.json) | 1,054 ms | 29.41 | 55.34 | +88.2% |
+| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-19-arcane-lossless/muse_2_suite.json) | 2 | [723.6](data/2026-12-19-arcane-lossless/muse_2_quality.json) | 708 ms | 42.22 | 69.24 | +64.0% |
+| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-19-arcane-lossless/muse_4_suite.json) | 4 | [906.5](data/2026-12-19-arcane-lossless/muse_4_quality.json) | 565 ms | 53.93 | 87.95 | +63.1% |
+| [DeepSeek V4.1 Flash 1214 · UD-IQ2_XXS](data/2026-12-19-arcane-lossless/iq2_6_suite.json) | 6 | [234.9](data/2026-12-19-arcane-lossless/iq2_6_quality.json) | 2,180 ms | 32.26 | 48.55 | +50.5% |
+<!-- ARCANE_LIVE_DATA:END -->
+
+Rates are in tokens/s. **Read 512** and **First token** cover a separate 512-token prompt with the draft loaded. Reply speeds count generated reasoning and control tokens. They use the 99 intervals between tokens 1 and 100, taking the median of six task-class medians per run and averaging the two runs. The timer excludes model loading, tokenization and HTTP. Model names link to raw response records. Prompt rates link to the separate checks.
+
+[Commands and full results](results/2026-12-19-glimmer-deepseek.md) · [What the optimizations changed](results/2026-12-19-glimmer-deepseek.md#what-the-optimizations-changed) · [Build from source](arcane/README.md#from-this-checkout)
+
+### Earlier release measurements
 
 **Arcane v2.0-universal · Lossless · single-user decode in tokens/s**
 
@@ -165,7 +184,10 @@ Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed o
 
 </details>
 
-**Arcane v2.3-universal DeepSeek-V4.1-Flash-1214 benchmarks (`1×`–`6×` B70, through Wave-23K)**
+<details>
+<summary>Earlier DeepSeek V4.1 Flash 1214 tests on one to six cards, through Wave-23K</summary>
+
+These use several prompt sets, contexts, expert profiles and builds. The packaged v2.3 release predates some of these trials. For the same twelve requests on every layout, see [Glimmer and DeepSeek](#glimmer-15-and-deepseek-flash-1214).
 
 | Model release | Weights &amp; Engram | Context | Lossless (tok/s) | Balanced FP16 KV (tok/s) | Prefill &amp; HostCache |
 | --- | --- | ---: | --- | --- | --- |
@@ -176,6 +198,8 @@ Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed o
 | [DeepSeek-V4.1-Flash-1214 (earlier Wave-21N)](docs/release-notes/arcane-v2.1n-deepseek41-1214-q5k-dual-shexp-v6-video-nostdin-receipts.json) | `GSQ-RCO-IQ2_XXS` (`IQ4_NL` NVMe Engram) + `DSpark-BF16` (`k=5`) | `16K` | **57.2** mean (`62.8` code / `68.2` math / `40.6` prose) | **99.9** mean (`110.4` code / `127.6` math / `61.5` prose) | Balanced uncached `1,375.1` (`P2048`) / `1,397.1` (`P8192`); `HostCache` `2.2 ms` (`711×`) |
 
 > See [`arcane-v2.3-universal.md`](docs/release-notes/arcane-v2.3-universal.md) for tarball digests, `#490` packaged verification, and `b70 pull --engine-only` receipts. `b70` defaults `deepseek-v4.1-flash-1214` to `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` `UD-IQ2_XXS` (`00001..00005`) with auto-attached `--ple` `engram-MXFP8.gguf_file`, and the catalog now covers the full Unsloth quant ladder (`UD-IQ1_S` through `UD-Q3_K_XL` / `BF16`), `GSQ-RCO-IQ2_XXS`, and `AD-IQ1_M` ([#429](https://github.com/steveseguin/b70-optimization-lab/issues/429)).
+
+</details>
 
 <details>
 <summary>Explore filled context and image inputs in separate development tests</summary>
@@ -208,8 +232,8 @@ The [current engine](arcane/README.md#supported-models) recognizes **19 GGUF arc
 | Ternary-Bonsai-2.5-27B | `qwen35` | Prism PTQ1_0 and PQ2_0 | Embedded MTP on one card. |
 | Gemma-4 26B-A4B, 12B, E4B | `gemma4` | Mixed GGUF including UD-Q8_K_XL | Matching assistant MTP. 12B supports images. |
 | GLM-4.7-Flash, DeepSeek-Coder-V2-Lite | `glm4moelite`, `deepseek2` | UD-Q4_K_XL, Q4_K_M | [Absorbed-latent FlashMLA](arcane/include/kernels/attention/xe2_mla_attn.hpp) and PromptLookup (`1×` B70). |
-| DeepSeek-V4.1-Flash-1214 | `deepseek41` | 21-format GGUF ladder (`UD-IQ1_S..UD-Q3_K_XL`, `GSQ-RCO-IQ2_XXS`, `AD-IQ1_M`) + 7-format NVMe Engram (`MXFP8` `--ple`, `Q8_0`, `IQ4_NL`, `Q4_K`, `Q5_K`) | `1×..8×` B70 3-tier offload (VRAM / host RAM / `O_DIRECT` NVMe), `30/30` L0 P2P, `DSpark` (`Q8_0`/`MRE-IQ2_XXS`/`BF16`) + `DDTree`, `--lookup 1..5`, `mmproj-BF16` vision. |
-| [Muse Glimmer 1.5 30B](notes/2026-12-19-muse-glimmer-15-stage1.md) (source build) | `muse-glimmer` | INT4 Q4_K | Text on one B70 with FP16 KV. Optional prompt lookup or a local [DFlash-2 companion](notes/2026-12-19-muse-glimmer-15-dflash.md). |
+| [DeepSeek-V4.1-Flash-1214](results/2026-12-19-glimmer-deepseek.md#deepseek-v41-flash-1214) | `deepseek41` | 21-format GGUF ladder (`UD-IQ1_S..UD-Q3_K_XL`, `GSQ-RCO-IQ2_XXS`, `AD-IQ1_M`) + 7-format NVMe Engram (`MXFP8` `--ple`, `Q8_0`, `IQ4_NL`, `Q4_K`, `Q5_K`) | `1×..8×` B70 3-tier offload (VRAM / host RAM / `O_DIRECT` NVMe), `30/30` L0 P2P, `DSpark` (`Q8_0`/`MRE-IQ2_XXS`/`BF16`) + `DDTree`, `--lookup 1..5`, `mmproj-BF16` vision. |
+| [Muse Glimmer 1.5 30B](notes/2026-12-19-muse-glimmer-15-tp.md) (source build) | `muse-glimmer` | INT4 Q4_K | Text on one, two or four B70s with FP16 KV and one slot. Optional prompt lookup or a local [DFlash-2 companion](notes/2026-12-19-muse-glimmer-15-dflash.md). |
 | LFM3, LFM2 / 2.5, LFM2-VL | `lfm3`, `lfm2`, `lfm2moe` | NVFP4, Q8_0, Q2_K | PromptLookup. LFM2-VL supports images. |
 | Llama, Qwen2, Qwen3, Qwen3 MoE, Phi3, MiniCPM5 | `llama`, `qwen2`, `qwen3`, `qwen3moe`, `phi3`, `minicpm5` | Dense and MoE GGUF, including Q4_K_M | PromptLookup on one slot. |
 

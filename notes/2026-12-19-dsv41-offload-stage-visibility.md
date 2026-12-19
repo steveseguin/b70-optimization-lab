@@ -10,9 +10,11 @@ We used the [Unsloth 1214 release](https://huggingface.co/unsloth/DeepSeek-V4.1-
 
 ## Outcome
 
-Fixed. The compute queue now waits on an event from the copy queue before it reads streamed experts. Without it, 5 of 9 fresh workers wrote a score trace that differed from the others. With it, 12 of 12 wrote the same trace bit for bit, across two ways of applying the fix. The barrier costs nothing measurable: the eight tasks took 174–177 seconds per worker either way.
+One cause is fixed; a second, rarer one remains in assisted runs, so every DeepSeek result that streams experts is held.
 
-The fix is on by default. Layouts that keep every expert on the cards, such as six-card IQ2, never use the staging buffer and were not affected.
+The compute queue now waits on an event from the copy queue before it reads streamed experts. Without it, 5 of 9 fresh target-only workers wrote a score trace that differed from the others. With it, 16 of 16 wrote the same trace bit for bit: 12 in two test builds and 4 on the final engine. The barrier costs nothing measurable: the eight tasks took 174–177 seconds per worker either way. It is on by default. Layouts that keep every expert on the cards, such as six-card IQ2, never use the staging buffer.
+
+On the final engine, the six-card Q3 suite still stopped. Its first assisted worker chose tokens 1142, 366 at output 328 of benchmark-analysis, where every target-only worker chose 477, 2915. The two-card IQ2 suite stopped the same way: its first assisted worker chose 9479, 8900 at output 35 of customer-email, where the target-only worker chose 15568, 55102. Four-card IQ2 matched in all four workers. Before the fix, one assisted Q3 repeat had also changed a different task once. The assisted Q3 worker that changed and an earlier one that did not had identical expert placement on every card, so the difference depends on timing, not on the cache plan. The score trace covers target-only workers only, so we cannot yet count these events or tell whether they share the first cause.
 
 ## What happened
 
@@ -30,6 +32,7 @@ These were one-time events. Token comparisons catch an event only when it change
 | Suite build, card-to-card transfers off (`B70_DSV41_EP_P2P=0`) | 6 | 4 | Each started to differ at its own step. |
 | Test build, compute queue waits on a copy-queue event | 6 | 0 | All six equal the clean default file bit for bit. |
 | Test build, staging copies on the compute queue | 6 | 0 | Same as above. |
+| Final engine, barrier on by default | 4 | 0 | Same as above. Run with the trace probe below. |
 
 Every difference lasted to the end of the file, across later requests and their resets. The worker had changed state that outlives a request. A probation slot fits: the worker copies a streamed expert from the staging buffer into a card-resident slot and reuses it from then on. Output tokens changed only when the change hit a near-tie, which is why the suite saw it so rarely.
 
@@ -43,7 +46,9 @@ Two- and four-card IQ2 and both Q3 layouts stream experts. The four-card Q3 chan
 
 ## What failed or remains uncertain
 
-We did not catch the stale bytes themselves. The evidence is that a queued dependency removed every event, in 12 workers, while 5 of 9 workers without it changed.
+The assisted change on the final engine is unexplained. Its candidates include a copy-engine write that overwrites a staging bank the compute queue last wrote (ordered only by host waits), and paths used only when the target checks several rows at once. Testing them needs a score trace for assisted workers.
+
+We did not catch the stale bytes themselves. The evidence is that a queued dependency removed every event, in 16 workers, while 5 of 9 workers without it changed.
 
 Turning off card-to-card transfers did not help: 4 of 6 workers still changed. Turning off promotions, multirow kernels or decode kernels left the usual answer in place, but those runs compared output tokens only, so they could not show whether the events stopped.
 
@@ -53,8 +58,8 @@ A code review found no missing host wait. It ranked this hand-off first of three
 
 ## Evidence and patches
 
-The [record](../data/2026-12-19-dsv41-offload-stage-visibility.json) holds, for every worker in the four arms, the trace digest, the first differing byte, the run time and the token check of each task against the suite. The [trace probe](deepseek41-1214/probes/stage_trace.py) repeats the test: fresh target-only workers with the suite's flags, one score trace each, then a bit-for-bit comparison. The barrier is in [the DeepSeek graph](../arcane/src/models/deepseek41_graph.hpp).
+The [record](../data/2026-12-19-dsv41-offload-stage-visibility.json) holds, for every worker in the five arms, the trace digest, the first differing byte, the run time and the token check of each task against the suite. The [trace probe](deepseek41-1214/probes/stage_trace.py) repeats the test: fresh target-only workers with the suite's flags, one score trace each, then a bit-for-bit comparison. The barrier is in [the DeepSeek graph](../arcane/src/models/deepseek41_graph.hpp).
 
 ## When to revisit
 
-Check other copy-engine queues the same way, starting with Qwen4's tensor-parallel copies. Run the score trace on any new streaming path before its first suite.
+Next: extend the score trace to assisted workers, count the remaining events, and test a GPU-visible dependency for the reverse hand-off (copy engine after compute). Rerun every streamed layout after any fix. Check other copy-engine queues the same way, starting with Qwen4's tensor-parallel copies. Run the score trace on any new streaming path before its first suite.

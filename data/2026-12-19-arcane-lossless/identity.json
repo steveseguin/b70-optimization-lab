@@ -1,0 +1,182 @@
+{
+  "engine_sha256": "c6b89c1f8319c1ec337f216aa0c55a53e122436eb2ac0e897aa70642c3c90dc9",
+  "source_head": "f3bfd3197dee8c7f7747c24952c52cf449065825",
+  "suite_sha256": "cdf65eae1b63d39fdca0ae320a91535c3108a6c0bb60c337bf7a060d83f3990c",
+  "harness_sha256": "21c498c30065c2bbf81e21a0e9eb0eaf909ed031f8d65ee55383ab802b17e4b1",
+  "tokenizer_sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24",
+  "http_sha256": "45aba1b1a6999bc5052fddf7ef94d6356cdadb7643bc2c72958dc322d44733d1",
+  "classes": {
+    "incident-retrospective": "operations",
+    "code-review": "code",
+    "customer-email": "prose",
+    "sql-debugging": "code",
+    "release-plan": "operations",
+    "benchmark-analysis": "analysis",
+    "architecture-tradeoff": "analysis",
+    "bug-report-synthesis": "operations",
+    "technical-guide": "documentation",
+    "risk-register": "structured-writing",
+    "performance-hypotheses": "analysis",
+    "decision-memo": "prose"
+  },
+  "script_sha256": {
+    "verify_arcane_lossless_suite.py": "3271854bcc9e2ffb954291fe6d0b3659ab0cde3051e223e3aa75f8e7c3270460",
+    "arcane_probe.py": "4470c4a257e7a9551f7b31c1f4ec272210596a56ff9fcf66d8060ec194b4f3e4",
+    "verify_dsv41_cold_cache.py": "fdba748998e3bed043717eb5fe9517ae6416c78de79df32cb0db078d316557b1",
+    "verify_muse_glimmer_dflash.py": "d777e5e547147cd9ebc0ce7f8a5d8f3ea9ca625fcc3767f435b4120227fc8eae",
+    "universal_server.py": "1b6947cceb7e0cc4ede894ce50fbc09d18ac39adac9e6ca5662245225365f00e"
+  },
+  "quality_sha256": "acf070f5ab02a159b3cd707bc21f12d31bafa5804cc7626c08ac6e0f5539e19c",
+  "models": {
+    "muse": {
+      "alias": "muse15",
+      "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+      "files": [
+        "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+      ]
+    },
+    "iq2": {
+      "alias": "dsv41-1214",
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "files": [
+        "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+        "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
+        "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
+        "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
+        "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
+        "DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+        "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+      ]
+    },
+    "q3": {
+      "alias": "dsv41-1214-q3kxl",
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "files": [
+        "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00001-of-00008.gguf",
+        "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00002-of-00008.gguf",
+        "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00003-of-00008.gguf",
+        "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00004-of-00008.gguf",
+        "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00005-of-00008.gguf",
+        "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00006-of-00008.gguf",
+        "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00007-of-00008.gguf",
+        "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+        "DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file"
+      ]
+    }
+  },
+  "weights": {
+    "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": {
+      "bytes": 15686273440,
+      "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+      "path": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "role": "main"
+    },
+    "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": {
+      "bytes": 1883980192,
+      "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+      "path": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "role": "drafter"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf": {
+      "bytes": 5782365,
+      "sha256": "a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0",
+      "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+      "role": "main"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf": {
+      "bytes": 49955898528,
+      "sha256": "65de4f0f898ee8068f0817e8114f999dea63f4e06d51438632f0251a0f5627b0",
+      "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
+      "role": "shard"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf": {
+      "bytes": 49950677152,
+      "sha256": "bc677326ac1815424a424648bba16b00c9af13b1282c3ba9f45067f1265dd993",
+      "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
+      "role": "shard"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf": {
+      "bytes": 48971472032,
+      "sha256": "0ecbbb359fd4a513054055601ecd1b10b45d4fd8919960495f9aadeb7aafedb0",
+      "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
+      "role": "shard"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf": {
+      "bytes": 16419623840,
+      "sha256": "0ad37bcc349a6b025b689431a88cf6c90e60b2e7aa1649ba186225444c588773",
+      "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
+      "role": "shard"
+    },
+    "DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file": {
+      "bytes": 202758032592,
+      "sha256": "74c016d8a6e0a60c42691bf811750b8de39001e46262bd93334d692270ebbb80",
+      "path": "engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+      "role": "engram"
+    },
+    "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf": {
+      "bytes": 7976914912,
+      "sha256": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887",
+      "path": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+      "role": "drafter"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00001-of-00008.gguf": {
+      "bytes": 5782365,
+      "sha256": "2592bc1df9513b5ad819e3e547e417d92217955001ac380cc2835c4517eb7be4",
+      "path": "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00001-of-00008.gguf",
+      "role": "main"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00002-of-00008.gguf": {
+      "bytes": 48856798016,
+      "sha256": "11b85bdcd8a186e6d0e51c44fea30e36a74840b897aa7c7c4a9c9ca3c1e1c140",
+      "path": "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00002-of-00008.gguf",
+      "role": "shard"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00003-of-00008.gguf": {
+      "bytes": 48089733952,
+      "sha256": "6796b8f563d71ec1f7f1caf4d1fe75301fd147d4686796210eec52b87105a1f6",
+      "path": "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00003-of-00008.gguf",
+      "role": "shard"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00004-of-00008.gguf": {
+      "bytes": 49795071296,
+      "sha256": "c7ba1d06fadec516e89ffe81a7345b7adb62b8f2c199f4d8b3412033c5f28a1f",
+      "path": "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00004-of-00008.gguf",
+      "role": "shard"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00005-of-00008.gguf": {
+      "bytes": 49964721728,
+      "sha256": "e8443f796cde5bf626ed236d8aaff99324583dc1c074c30cef2479450b32ddaa",
+      "path": "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00005-of-00008.gguf",
+      "role": "shard"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00006-of-00008.gguf": {
+      "bytes": 49332670272,
+      "sha256": "4bf4b07ec6e4b95baa3c5aa2e6dd90bddd0ea41057aa73bfd4e6f038d4a39b74",
+      "path": "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00006-of-00008.gguf",
+      "role": "shard"
+    },
+    "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00007-of-00008.gguf": {
+      "bytes": 36265845312,
+      "sha256": "ad89b5e31196af97bf07ce89562c4b688dafd878bf11de9ac8ca60c6ac2dc51a",
+      "path": "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00007-of-00008.gguf",
+      "role": "shard"
+    }
+  },
+  "unique_bytes": 675919277994,
+  "reports_sha256": {
+    "iq2_6_http.json": "1cab9ba00e260407bde2449dcc3d2ce1bbe75b4dabda17dc8ed8c435d5628a00",
+    "iq2_6_quality.json": "d4d37256139ea65ceab136abb3e399dc66ef6f347fdd842d8405cf866554ec8b",
+    "iq2_6_suite.json": "23afb8b0f0b95b1e7b76c5efcc5d8ff8386b278bf05ef52adbae8d451e544e15",
+    "muse_1_quality.json": "83c9f1a8d03026bb3f783b6ab5d6301f140222cfb55079a749bea7ce5e7c8959",
+    "muse_1_suite.json": "243e671d55b553cc5d55f092101861e5e106b71b792ae19ce07f80a3af34941b",
+    "muse_2_quality.json": "bca63862057deb71ec54ef811b5dbc1bd0c4c237c9146f7766f38833a826612d",
+    "muse_2_suite.json": "6f34828c536265f68d844939e31d15bf61bd4aa5b07c2f414fbc215f253c5833",
+    "muse_4_http.json": "b34b5f197b1308db8a90eb9d7ea75de6c0b0cf1d71e624f615cf30024988c4ed",
+    "muse_4_quality.json": "ac5c6ff697cb1aedeb60cc25c03fe37a7d04180c359237647ad9ebde057394a2",
+    "muse_4_suite.json": "e0c73fc55a973c5d758d4ffe632a13609ea5bc6f07aae7c459d25a0a3d7f705a"
+  }
+}
