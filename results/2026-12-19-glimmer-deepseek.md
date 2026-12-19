@@ -78,7 +78,7 @@ The twelve-task results above compare two ways of running the same build. The fo
 | [DeepSeek single missing expert](../notes/2026-12-19-dsv41-single-miss.md) | Four-card Q3 generation rose from 15.16 to 16.08 tokens/s. Both IQ2 gains were smaller than 5%. | Splitting large reads is optional. The main suite leaves it off. This test used the corrected chat format with high reasoning effort. |
 | [DeepSeek 1,024-row prompt batches](../notes/2026-12-19-dsv41-offload-wide.md) | Four-card IQ2 read prompts 0.79% faster and generated 4.9% slower. Outputs matched. | Not adopted. The larger buffers leave room for fewer cached experts. It stays behind `B70_DSV41_OFFLOAD_WIDE=1`. Q3 was not compared. |
 
-Two Glimmer kernel studies left the defaults unchanged. [Other verification schedules](../notes/2026-12-19-muse-glimmer-15-verify.md) changed two-card generation by −0.32%. A [step budget](../notes/2026-12-19-muse-glimmer-15-step-budget.md) found that checking four rows takes 50.4 of the 57.1 ms in a one-card step at depth three, 41.6 ms of it in Q4_K projections. Seven exact variants of the projection kernel did not make four rows faster.
+Two Glimmer kernel studies left the defaults unchanged. [Other verification schedules](../notes/2026-12-19-muse-glimmer-15-verify.md) changed two-card generation by −0.32%. A [step budget](../notes/2026-12-19-muse-glimmer-15-step-budget.md) found that checking four rows takes 50.4 of the 57.1 ms in a one-card step at depth three, 41.6 ms of it in Q4_K projections. Seven exact variants of the projection kernel did not make four rows faster. After these measurements, [fewer launches per layer](../notes/2026-12-19-muse-glimmer-15-fused-launches.md) became the Glimmer default. On three short prompts it made assisted generation 11.6%, 18.4% and 23.8% faster on one, two and four cards, with every output ID and draft counter unchanged. The twelve-task tables above still use the earlier engine.
 
 ## Run a model
 
@@ -211,3 +211,4 @@ The packaged v2.3 release came out on 18 December. Later that day, Waves 23C–2
 | `5a26fee08e` | Glimmer | [Card exchanges copy typed FP32 values](../notes/2026-12-19-muse-glimmer-15-tp.md#follow-up-on-the-fp32-copies) | On |
 | `5a60566218` | Both | The quality check can fit exact-length DeepSeek prompts | Test only |
 | `8631b434cd` | DeepSeek | [Streamed experts wait for the copy engine](../notes/2026-12-19-dsv41-offload-stage-visibility.md) before the compute side reads them. This is the measured engine. | On |
+| `cada8ed435` | Glimmer | [Fewer launches per layer](../notes/2026-12-19-muse-glimmer-15-fused-launches.md) and one attention launch for all checked rows, after this page was measured | On |
