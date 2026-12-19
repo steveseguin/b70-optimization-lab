@@ -1,0 +1,22 @@
+name: Qwen4 MTP startup warning CPU proof
+on:
+  push:
+    branches: [dot/proof-qwen4-wide-mtp-warning-1219]
+    paths: ['.github/workflows/dot-qwen4-mtp-warning-proof.yml']
+permissions:
+  contents: read
+jobs:
+  cpu-warning:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Compile and test the exact startup helper
+        run: |
+          git show 2fbf97f2eec786432dd99679b8ac0a3a3159cbdc:arcane/src/models/qwen4_graph.hpp | cmp - arcane/src/models/qwen4_graph.hpp
+          git show 2fbf97f2eec786432dd99679b8ac0a3a3159cbdc:arcane/tests/test_qwen4_wide_mtp_warning_cpu.py | cmp - arcane/tests/test_qwen4_wide_mtp_warning_cpu.py
+          g++ --version
+          python3 arcane/tests/test_qwen4_wide_mtp_warning_cpu.py -v
