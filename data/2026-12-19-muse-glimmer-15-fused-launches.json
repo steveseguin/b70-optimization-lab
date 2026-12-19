@@ -1,0 +1,807 @@
+{
+ "question": "Do fused small kernels and one batched attention launch per verify pass speed up Glimmer 1.5 without changing any output?",
+ "model": {
+  "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+  "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+  "target": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+ },
+ "control_engine_sha256": "c6b89c1f8319c1ec337f216aa0c55a53e122436eb2ac0e897aa70642c3c90dc9",
+ "candidate_engine_sha256": "d8c2b0688a8633b92ed0ed8f6878cf9ece00aeb6bc5537d9a859c526dd943c54",
+ "probe": {
+  "lines": [
+   "QK_PREP_EXACT cases=384 bytes=3374579712",
+   "FUSED_EXACT cases=416 bytes=3441033216",
+   "ATTENTION_BATCH_EXACT cases=630",
+   "ATTN M=4 ctx=3000 per_row=9.532ms batched=4.155ms per pass",
+   "CHAIN M=1 unfused=1.953ms fused=1.329ms saved=0.623ms per pass",
+   "CHAIN M=4 unfused=1.984ms fused=1.365ms saved=0.619ms per pass",
+   "FUSED_PROBE_PASS"
+  ]
+ },
+ "steps": {
+  "lines": [
+   "PROJ M=1 all_ms=28.012 head_ms=1.275",
+   "PROJ M=2 all_ms=29.844 head_ms=1.314",
+   "PROJ M=3 all_ms=33.523 head_ms=1.458",
+   "PROJ M=4 all_ms=41.618 head_ms=1.728",
+   "PROJ M=5 all_ms=60.214 head_ms=2.457",
+   "PROJ M=6 all_ms=66.545 head_ms=2.795",
+   "PROJ M=7 all_ms=80.501 head_ms=3.276",
+   "PROJ M=8 all_ms=87.816 head_ms=3.622",
+   "TARGET M=1 ms=33.889",
+   "TARGET M=2 ms=35.348",
+   "TARGET M=3 ms=38.466",
+   "TARGET M=4 ms=45.601",
+   "TARGET M=5 ms=63.969",
+   "TARGET M=6 ms=70.985",
+   "TARGET M=7 ms=83.916",
+   "TARGET M=8 ms=91.685",
+   "PROPOSE k=1 ms=4.714",
+   "PROPOSE k=2 ms=4.926",
+   "PROPOSE k=3 ms=5.697",
+   "PROPOSE k=4 ms=7.675",
+   "PROPOSE k=5 ms=9.127",
+   "PROPOSE k=6 ms=10.972",
+   "PROPOSE k=7 ms=12.327",
+   "STEP k=1 steps=81 tokens=160 guessed=80 kept=79 ms_per_step=40.661 tok_s=48.58",
+   "STEP k=2 steps=55 tokens=160 guessed=108 kept=105 ms_per_step=43.968 tok_s=66.16",
+   "STEP k=3 steps=41 tokens=160 guessed=122 kept=119 ms_per_step=51.804 tok_s=75.33",
+   "STEP k=4 steps=34 tokens=160 guessed=132 kept=126 ms_per_step=71.721 tok_s=65.61",
+   "STEP k=5 steps=29 tokens=160 guessed=140 kept=131 ms_per_step=79.643 tok_s=69.27",
+   "STEP k=6 steps=25 tokens=160 guessed=147 kept=135 ms_per_step=94.487 tok_s=67.73",
+   "STEP k=7 steps=23 tokens=160 guessed=161 kept=137 ms_per_step=105.496 tok_s=65.94",
+   "MUSE_STEPS_DONE"
+  ]
+ },
+ "abba": [
+  {
+   "tp": 1,
+   "depth": 0,
+   "cards": "0",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": null,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     6.816,
+     6.782,
+     -0.51
+    ],
+    "prefill_tok_s": {
+     "code": [
+      468.305,
+      467.349,
+      -0.2
+     ],
+     "math": [
+      488.531,
+      485.925,
+      -0.53
+     ],
+     "prose": [
+      459.656,
+      460.408,
+      0.16
+     ],
+     "mean": [
+      472.164,
+      471.227,
+      -0.2
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      29.513,
+      30.261,
+      2.54
+     ],
+     "math": [
+      29.53,
+      30.276,
+      2.52
+     ],
+     "prose": [
+      29.515,
+      30.265,
+      2.54
+     ],
+     "mean": [
+      29.519,
+      30.267,
+      2.53
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 6.826,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 470.353,
+       "decode_tok_s": 29.513,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 492.041,
+       "decode_tok_s": 29.532,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 461.692,
+       "decode_tok_s": 29.516,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 6.738,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 466.849,
+       "decode_tok_s": 30.265,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 486.955,
+       "decode_tok_s": 30.279,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 461.432,
+       "decode_tok_s": 30.268,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 6.825,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 467.848,
+       "decode_tok_s": 30.257,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 484.895,
+       "decode_tok_s": 30.272,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 459.383,
+       "decode_tok_s": 30.262,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 6.806,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 466.258,
+       "decode_tok_s": 29.512,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 485.021,
+       "decode_tok_s": 29.529,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 457.619,
+       "decode_tok_s": 29.514,
+       "match": true
+      }
+     }
+    }
+   ]
+  },
+  {
+   "tp": 1,
+   "depth": 3,
+   "cards": "0",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": true,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     7.672,
+     7.691,
+     0.23
+    ],
+    "prefill_tok_s": {
+     "code": [
+      426.531,
+      433.475,
+      1.63
+     ],
+     "math": [
+      473.093,
+      469.999,
+      -0.65
+     ],
+     "prose": [
+      444.081,
+      441.989,
+      -0.47
+     ],
+     "mean": [
+      447.902,
+      448.487,
+      0.13
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      54.557,
+      60.816,
+      11.47
+     ],
+     "math": [
+      61.421,
+      68.656,
+      11.78
+     ],
+     "prose": [
+      41.69,
+      46.481,
+      11.49
+     ],
+     "mean": [
+      52.556,
+      58.651,
+      11.6
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 7.643,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 426.768,
+       "decode_tok_s": 54.555,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 473.549,
+       "decode_tok_s": 61.43,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 446.672,
+       "decode_tok_s": 41.679,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 7.683,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 434.03,
+       "decode_tok_s": 60.834,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 470.697,
+       "decode_tok_s": 68.673,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 441.783,
+       "decode_tok_s": 46.46,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 7.698,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 432.92,
+       "decode_tok_s": 60.798,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 469.3,
+       "decode_tok_s": 68.639,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 442.195,
+       "decode_tok_s": 46.502,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 7.702,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 426.294,
+       "decode_tok_s": 54.559,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 472.638,
+       "decode_tok_s": 61.412,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 441.49,
+       "decode_tok_s": 41.701,
+       "match": true
+      }
+     }
+    }
+   ]
+  },
+  {
+   "tp": 2,
+   "depth": 3,
+   "cards": "0,1",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": true,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     9.035,
+     8.988,
+     -0.52
+    ],
+    "prefill_tok_s": {
+     "code": [
+      556.024,
+      559.083,
+      0.55
+     ],
+     "math": [
+      684.635,
+      684.322,
+      -0.05
+     ],
+     "prose": [
+      668.959,
+      668.784,
+      -0.03
+     ],
+     "mean": [
+      636.539,
+      637.397,
+      0.13
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      68.064,
+      80.305,
+      17.99
+     ],
+     "math": [
+      77.488,
+      91.85,
+      18.54
+     ],
+     "prose": [
+      52.527,
+      62.442,
+      18.88
+     ],
+     "mean": [
+      66.026,
+      78.199,
+      18.44
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 9.047,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 556.345,
+       "decode_tok_s": 68.083,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 685.76,
+       "decode_tok_s": 77.504,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 669.568,
+       "decode_tok_s": 52.499,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 9.028,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 559.357,
+       "decode_tok_s": 80.345,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 684.403,
+       "decode_tok_s": 91.876,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 669.269,
+       "decode_tok_s": 62.49,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 8.947,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 558.809,
+       "decode_tok_s": 80.266,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 684.242,
+       "decode_tok_s": 91.824,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 668.3,
+       "decode_tok_s": 62.394,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 9.022,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 555.703,
+       "decode_tok_s": 68.045,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 683.509,
+       "decode_tok_s": 77.471,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 668.35,
+       "decode_tok_s": 52.555,
+       "match": true
+      }
+     }
+    }
+   ]
+  },
+  {
+   "tp": 4,
+   "depth": 3,
+   "cards": "0,1,2,3",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": true,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     10.671,
+     10.622,
+     -0.46
+    ],
+    "prefill_tok_s": {
+     "code": [
+      717.445,
+      716.929,
+      -0.07
+     ],
+     "math": [
+      927.799,
+      930.635,
+      0.31
+     ],
+     "prose": [
+      948.342,
+      952.611,
+      0.45
+     ],
+     "mean": [
+      864.529,
+      866.725,
+      0.25
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      84.663,
+      104.087,
+      22.94
+     ],
+     "math": [
+      97.713,
+      121.316,
+      24.16
+     ],
+     "prose": [
+      66.403,
+      82.566,
+      24.34
+     ],
+     "mean": [
+      82.926,
+      102.656,
+      23.79
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 10.687,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 721.634,
+       "decode_tok_s": 84.696,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 927.694,
+       "decode_tok_s": 97.72,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 949.067,
+       "decode_tok_s": 66.375,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 10.64,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 713.689,
+       "decode_tok_s": 104.249,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 930.954,
+       "decode_tok_s": 121.274,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 954.401,
+       "decode_tok_s": 82.532,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 10.604,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 720.169,
+       "decode_tok_s": 103.925,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 930.317,
+       "decode_tok_s": 121.357,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 950.821,
+       "decode_tok_s": 82.6,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 10.656,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 713.256,
+       "decode_tok_s": 84.63,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 927.905,
+       "decode_tok_s": 97.705,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 947.618,
+       "decode_tok_s": 66.431,
+       "match": true
+      }
+     }
+    }
+   ]
+  }
+ ]
+}

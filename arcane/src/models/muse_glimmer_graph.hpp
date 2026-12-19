@@ -15,6 +15,7 @@
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "gemma4_ple_ops.hpp"
+#include "muse_glimmer_fused.hpp"
 #endif
 #include "gemma4_swa_kv_ring.hpp"
 #include "gemma4_softcap_argmax.hpp"
@@ -474,7 +475,18 @@ private:
         launch_gemm(queue, w.type, w.ptr, src, dst, w.N, w.K, M);
     }
 
-    void layer(int r, const Layer& w, int M, int ring_pos) {
+    // The fused small kernels repeat each replaced kernel's arithmetic and
+    // reduction order, so outputs and caches stay bitwise identical. They are
+    // skipped under the test-only ring poison. B70_MUSE_FUSED=0 restores the
+    // separate launches.
+    bool fused_small() const {
+        static const bool on = env_flag("B70_MUSE_FUSED", true);
+        return on && ring_.poison == gemma4_ring::PoisonOld::Off;
+    }
+
+    // normed: the previous layer already wrote this layer's attention norm.
+    // next: the following layer, whose attention norm this layer may write.
+    void layer(int r, const Layer& w, int M, int ring_pos, bool normed, const Layer* next) {
         auto& queue = devs_[r].q;
         auto& a = ranks_[r];
         const auto& h = a.layout.heads;
@@ -482,13 +494,21 @@ private:
         // phase. The second phase is available for this rank's output rows.
         float* attn = gather_ ? gather_->partial(r) : a.attn;
         const int E = cfg_.n_embd, D = cfg_.head_dim;
-        launch_rmsnorm(queue, a.x, w.attn_norm, a.norm, M, E, cfg_.rms_eps);
+        const bool fused = fused_small();
+        if (!normed) launch_rmsnorm(queue, a.x, w.attn_norm, a.norm, M, E, cfg_.rms_eps);
         // These four projections have identical M, K, source and tiling. On
         // the uniform prefill path they reuse one in-order activation split.
         project(queue, w.wq, a.norm, a.q, M);
         project(queue, w.wk, a.norm, a.k, M, true);
         project(queue, w.wv, a.norm, a.v, M, true);
         project(queue, w.gate, a.norm, a.gate, M, true);
+        const int kv_pos = w.plan.window ? ring_pos : pos_;
+        // The fused kernel rotates whole 128-value heads, as Glimmer does.
+        if (fused && (!w.plan.uses_rope() || cfg_.rope_dim_swa == D)) {
+            prof_emit(muse::launch_qk_prep(queue, a.q, a.k, a.v, w.q_norm, w.k_norm, w.keys, w.values, M, h.h_local,
+                                           h.kv_local, D, cfg_.rms_eps, w.plan.uses_rope(), pos_,
+                                           cfg_.rope_theta_swa, kv_pos, w.plan.window ? ring_.cap : 0));
+        } else {
         launch_head_rmsnorm(queue, a.q, w.q_norm, M, h.h_local, D, cfg_.rms_eps);
         launch_head_rmsnorm(queue, a.k, w.k_norm, M, h.kv_local, D, cfg_.rms_eps);
         // RoPE always sees the logical position, never the physical ring offset.
@@ -496,7 +516,6 @@ private:
             launch_rope(queue, a.q, M, h.h_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
             launch_rope(queue, a.k, M, h.kv_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
         }
-        const int kv_pos = w.plan.window ? ring_pos : pos_;
         launch_kv_write_f16(queue, a.k, a.v, w.keys, w.values, M, kv_pos, h.kv_local, D);
         if (w.plan.window) {
             gemma4_ring::launch_mirror(queue, false, w.keys, w.values, nullptr, nullptr,
@@ -505,14 +524,23 @@ private:
                 gemma4_ring::launch_poison(queue, ring_.poison, false, w.keys, w.values, nullptr, nullptr,
                                            pos_, M, ring_.window, ring_.cap, h.kv_dim_loc);
         }
+        }
         // As in DenseGraph, pin every verify query to the serial reduction tree,
         // including at the split-K threshold. Prefill keeps the normal FA dispatch.
+        // Split-K attention takes each row's split count and boundaries from
+        // that row's history length alone. Verify rows that all see at least
+        // 128 keys can therefore share one launch with the serial result.
         const int rows = verify_chunk_cap(M, 1);
-        for (int m = 0; m < M; m += rows) {
+        const float scale = 1.0f / std::sqrt(float(D));
+        const bool batched = fused && rows < M && M <= kVerifyChunkMax && kv_pos + 1 >= 128 &&
+                             launch_gqa_splitk_if_applicable<false>(queue, a.q, w.keys, w.values, nullptr, nullptr,
+                                                                    nullptr, nullptr, attn, M, kv_pos, h.h_local,
+                                                                    h.kv_local, D, scale, w.plan.window);
+        for (int m = 0; !batched && m < M; m += rows) {
             const size_t off = size_t(m) * h.q_dim_loc;
             launch_gqa_attn_impl<false>(queue, a.q + off, w.keys, w.values, nullptr, nullptr, nullptr, nullptr,
-                                        attn + off, rows, kv_pos + m, h.h_local, h.kv_local, D,
-                                        1.0f / std::sqrt(float(D)), w.plan.window);
+                                        attn + off, rows, kv_pos + m, h.h_local, h.kv_local, D, scale,
+                                        w.plan.window);
         }
         launch_mul_sigmoid_gate(queue, attn, a.gate, size_t(M) * h.q_dim_loc);
         if (gather_) {
@@ -522,9 +550,14 @@ private:
         } else {
             project(queue, w.wo, attn, a.norm, M);
         }
-        prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_attn_norm, nullptr,
-                                                        M, E, muse::kPostNormEps));
-        launch_rmsnorm(queue, a.x, w.ffn_norm, a.norm, M, E, cfg_.rms_eps);
+        if (fused) {
+            prof_emit(muse::launch_post_add_rmsnorm(queue, a.x, a.norm, w.post_attn_norm, muse::kPostNormEps,
+                                                    w.ffn_norm, a.norm, M, E, cfg_.rms_eps));
+        } else {
+            prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_attn_norm, nullptr,
+                                                            M, E, muse::kPostNormEps));
+            launch_rmsnorm(queue, a.x, w.ffn_norm, a.norm, M, E, cfg_.rms_eps);
+        }
         float* ff_gate = gather_ ? gather_->partial(r) : a.ff_gate;
         project(queue, w.ff_gate, a.norm, ff_gate, M);
         project(queue, w.up, a.norm, a.up, M, true);
@@ -536,8 +569,13 @@ private:
         } else {
             project(queue, w.down, ff_gate, a.norm, M);
         }
-        prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_ffw_norm, nullptr,
-                                                        M, E, muse::kPostNormEps));
+        if (fused && next) {
+            prof_emit(muse::launch_post_add_rmsnorm(queue, a.x, a.norm, w.post_ffw_norm, muse::kPostNormEps,
+                                                    next->attn_norm, a.norm, M, E, cfg_.rms_eps));
+        } else {
+            prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_ffw_norm, nullptr,
+                                                            M, E, muse::kPostNormEps));
+        }
     }
 
     void forward(const int32_t* tokens, int M, int scores, int32_t* out) {
@@ -566,7 +604,9 @@ private:
 #endif
             for (int il = 0; il < cfg_.n_layers; ++il) {
                 if (r == 0 && assistant_) assistant_->capture(il, M);
-                layer(r, a.layers[il], M, ring_pos);
+                const bool chain = fused_small();
+                layer(r, a.layers[il], M, ring_pos, chain && il > 0,
+                      chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr);
 #ifdef ARCANE_MUSE_TEST_PROBE
                 if (r == 0 && observe_) observe_(queue, a.x, pos_, M, il + 1);
 #endif
