@@ -1275,7 +1275,7 @@ class DeepSeek41Graph final : public ModelGraph {
     int speed_topk_ = dsv41_speed_cone::speed_topk(-1, dsv41_graph_detail::kTopK);
     float speed_delta_ = 0.0f;
     std::optional<float> cached_speed_delta_;
-    bool causal_cone_ramp256_ = dsv41_speed_cone::cone_ramp256_enabled();
+    int cone_ramp256_setting_ = dsv41_speed_cone::cone_ramp256_setting();
     int cone_planned_blocks_ = 0;
     bool hc_dpas_mix_ = env_flag("B70_DSV41_HC_DPAS_MIX", true);
     bool fast_q5k_decode_ = env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
@@ -1390,6 +1390,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // it runs and 0 otherwise, so a forward_chunk from any other caller runs all 40 blocks.
     bool causal_cone_prefill_ = env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true);
     bool row_cone_prefill_ = env_flag("B70_DSV41_ROW_CONE_PREFILL", true);
+    bool offload_row_cone_ = env_flag("B70_DSV41_OFFLOAD_ROW_CONE", true);
     int cone_width_ = 0;
     uint64_t cone_skipped_blocks_ = 0, cone_skipped_rows_ = 0;
     int tap_first_ = 0, tap_rows_ = 0;   // this pass: chunk rows [tap_first_, tap_first_ + tap_rows_) feed the taps
@@ -3490,7 +3491,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d q5k_v6=%d q5k_dual_sh_v6=%d lossless_hits_mr=%d "
                      "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d "
                      "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d "
-                     "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d "
+                     "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
@@ -3526,7 +3527,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(q5k_dual_qkv_v6_), int(q5k_wqb_rope_v6_), int(qkv_norm_rope_fuse_),
                      int(q6k_prefill_v6_), int(q6k_dual_qkv_v6_), int(q6k_wqb_rope_v6_), int(lossless_q6k_mr_),
                      int(unsloth_bal_decode_), int(lossless_q8_mr_),
-                     int(causal_cone_ramp256_), int(causal_cone_prefill_),
+                     int(use_cone_ramp256()), int(causal_cone_prefill_), int(use_row_cone()),
                      int(unsloth_bal_dec_v2_), int(q8p_pf_fast_), int(q8p_mla_pack_), int(q6k_wo_hf_),
                      int(lossless_mla_hgroup_), int(lossless_pf_slice_),
                      int(dsv41_lossless_pf_slice::q8pf::detail::env_enabled()),
@@ -5965,13 +5966,31 @@ private:
         next_prefill_ready_ = false;
     }
 
+    // Skipping visits changes replacement counters. Keep both reading and
+    // recording expert profiles on the previous schedule.
+    bool cold_offload() const noexcept {
+#if defined(B70_DSV41_HAS_EXPERT_TIER)
+        return offload_active_ && !xeh_loaded_ && !xeh_observed_ && (n_ranks_ == 2 || n_ranks_ == 4);
+#else
+        return false;
+#endif
+    }
+
+    bool use_row_cone() const noexcept {
+        if (!causal_cone_prefill_ || !row_cone_prefill_ || balanced_mode_ || !row_invariant) return false;
+        return ep6_fast_ || (offload_row_cone_ && cold_offload());
+    }
+
+    bool use_cone_ramp256() const noexcept {
+        return dsv41_speed_cone::cone_ramp256_enabled(cone_ramp256_setting_, !ep6_fast_ && use_row_cone());
+    }
+
     // Blocks this pass runs: all 40, except a full-width non-final dsv41_prefill chunk with no head and no tap rows.
     int cone_blocks(int M, int head_rows, bool verify) const noexcept {
         using namespace dsv41_graph_detail;
         if (verify || head_rows || tap_rows_ || !causal_cone_prefill_ || cone_width_ <= 0 || M != cone_width_)
             return kLayers;
-        if (row_cone_prefill_ && !balanced_mode_ && row_invariant && ep6_fast_)
-            return row_cone_blocks(prefill_future_tokens_);
+        if (use_row_cone()) return row_cone_blocks(prefill_future_tokens_);
         if (cone_planned_blocks_ > 0) return std::clamp(cone_planned_blocks_, kCandSource + 1, kLayers);
         return causal_cone_blocks(prefill_future_tokens_, cone_width_);
     }
@@ -6622,7 +6641,7 @@ public:
             } guard{*this};
             cone_width_ = int(width);  // Ramp256 steps 512 -> 256 per chunk while preserving contract
             const auto chunks = dsv41_speed_cone::build_causal_cone_chunks(
-                int(n - restored), int(width), causal_cone_prefill_ && causal_cone_ramp256_);
+                int(n - restored), int(width), causal_cone_prefill_ && use_cone_ramp256());
             for (size_t idx = 0; idx < chunks.size(); ++idx) {
                 const auto& c = chunks[idx];
                 const size_t off = restored + size_t(c.start);

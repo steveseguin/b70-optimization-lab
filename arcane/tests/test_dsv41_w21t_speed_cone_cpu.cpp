@@ -145,12 +145,16 @@ void test_cone() {
                     static_cast<long long>(ramp));
     }
     setenv("B70_DSV41_CONE_RAMP256", "0", 1);
+    CHECK(!cone_ramp256_enabled(cone_ramp256_setting(), true));
     CHECK(build_causal_cone_chunks(8192).size() == 16);
     setenv("B70_DSV41_CONE_RAMP256", "1", 1);
+    CHECK(cone_ramp256_enabled(cone_ramp256_setting(), true));
     const auto chunks = build_causal_cone_chunks(8192);
     CHECK(chunks.size() == 21 && chunks.front().end == 512 && chunks.back().start == 8192 - 256);
     CHECK(chunks.front().blocks == 21 && chunks.back().blocks == 40);
     unsetenv("B70_DSV41_CONE_RAMP256");
+    CHECK(!cone_ramp256_enabled(cone_ramp256_setting(), true));
+    CHECK(cone_ramp256_enabled());
 }
 }  // namespace
 

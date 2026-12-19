@@ -129,15 +129,21 @@ class Worker:
             raise RuntimeError(f"Command {cmd[:18]} failed: {reply[:250]}")
         return reply
 
-    def generate(self, ids, count):
+    def generate(self, ids, count, *, prefill_timeout=300):
         self.command("R")
-        fed = self.command("F " + " ".join(map(str, ids)), "@@FED ", timeout=300)
+        fed = self.command("F " + " ".join(map(str, ids)), "@@FED ", timeout=prefill_timeout)
         words = fed.split()
         elapsed = float(words[3])
         fields = dict(s.split("=", 1) for s in words[4:] if "=" in s)
         if (int(words[1]) != len(ids) or int(fields.get("restored", -1)) != 0
                 or int(fields.get("eval", -1)) != len(ids) or not math.isfinite(elapsed) or elapsed <= 0):
             raise RuntimeError(f"Cached or invalid prefill: {fed}")
+        reply = self.generate_after_feed(int(words[2]), count)
+        return dict(prompt_tokens=len(ids), prefill_ms=elapsed, prefill_tok_s=round(1000 * len(ids) / elapsed, 3),
+                    **reply)
+
+    def generate_after_feed(self, first, count):
+        """Read all output IDs following a separately validated F command."""
         self.send(f"G {count}")
         generated = []
         eos = False
@@ -152,12 +158,10 @@ class Worker:
             eos = msg.startswith("@@EOS ")
         n, ms = int(msg.split()[1]), float(msg.split()[2])
         if not (0 < n <= count and n + int(eos) == len(generated) and (n == count or eos)
-                and len(generated) <= count and generated[0] == int(words[2]) and min(generated) >= 0
+                and len(generated) <= count and generated[0] == first and min(generated) >= 0
                 and ms > 0 and math.isfinite(ms)):
             raise RuntimeError(f"Invalid generation count or timing: {msg}")
-        return dict(prompt_tokens=len(ids), prefill_ms=elapsed, decode_ms=ms, n=n, eos=eos,
-                    prefill_tok_s=round(1000 * len(ids) / elapsed, 3), decode_tok_s=round(1000 * n / ms, 3),
-                    sha256=sha_ids(generated))
+        return dict(decode_ms=ms, n=n, eos=eos, decode_tok_s=round(1000 * n / ms, 3), sha256=sha_ids(generated))
 
     def close(self):
         try:

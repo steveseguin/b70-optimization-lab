@@ -63,7 +63,14 @@ class DeepSeek41Wave21SCausalConeTests(unittest.TestCase):
         self.assertIn("g.cone_width_ = 0;", g)
         self.assertIn("causal_cone_pf=%d", g)
         self.assertIn('env_flag("B70_DSV41_ROW_CONE_PREFILL", true)', g)
-        self.assertIn("if (row_cone_prefill_ && !balanced_mode_ && row_invariant && ep6_fast_)", g)
+        self.assertIn("!causal_cone_prefill_ || !row_cone_prefill_ || balanced_mode_ || !row_invariant", g)
+        self.assertIn("return ep6_fast_ || (offload_row_cone_ && cold_offload());", g)
+        self.assertIn("cone_ramp256_enabled(cone_ramp256_setting_, !ep6_fast_ && use_row_cone())", g)
+        self.assertIn('env_flag("B70_DSV41_OFFLOAD_ROW_CONE", true)', g)
+        self.assertIn("offload_active_ && !xeh_loaded_ && !xeh_observed_", g)
+        self.assertRegex(g, r"bool cold_offload\(\) const noexcept \{\s+#if defined\(B70_DSV41_HAS_EXPERT_TIER\)"
+                            r"\s+return [^;]+;\s*#else\s*return false;\s*#endif")
+        self.assertIn("(n_ranks_ == 2 || n_ranks_ == 4)", g)
         self.assertIn("return row_cone_blocks(prefill_future_tokens_);", g)
         # Per-pass state the cone relies on being rebuilt every run_forward.
         self.assertRegex(g, r"k_sel\.fill\(0\);\s*last_k_blk = 0;\s*last_commit20 = \{\};")
@@ -90,6 +97,49 @@ class DeepSeek41Wave21SCausalConeTests(unittest.TestCase):
         self.assertRegex(out, r"CPU checks=\d+ failures=0")
         self.assertIn("ALL PASS", out)
         return out
+
+    def test_cold_row_policy(self):
+        """Run the graph's three selectors with and without the Linux offload backend."""
+        start = self.graph.index("    bool cold_offload() const noexcept")
+        end = self.graph.index("    // Blocks this pass runs:", start)
+        code = """
+#include "deepseek41_speed_cone.hpp"
+#include <cassert>
+using namespace b70;
+struct Policy {
+    bool offload_active_, xeh_loaded_, xeh_observed_, ep6_fast_, causal_cone_prefill_,
+         row_cone_prefill_, balanced_mode_, row_invariant, offload_row_cone_;
+    int n_ranks_, cone_ramp256_setting_;
+""" + self.graph[start:end] + """
+};
+int main() {
+    for (int n = 1; n <= 8; ++n) {
+        for (int i = 0; i < 512; ++i) {
+            auto bit = [i](int b) { return (i & (1 << b)) != 0; };
+            Policy p{bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6), bit(7), bit(8), n, -1};
+            bool cold = false;
+#ifdef B70_DSV41_HAS_EXPERT_TIER
+            cold = (n == 2 || n == 4) && p.offload_active_ && !p.xeh_loaded_ && !p.xeh_observed_;
+#endif
+            const bool allowed = p.row_invariant && !p.balanced_mode_ && p.causal_cone_prefill_ && p.row_cone_prefill_;
+            const bool row = allowed && (p.ep6_fast_ || (cold && p.offload_row_cone_));
+            assert(p.cold_offload() == cold && p.use_row_cone() == row);
+            assert(p.use_cone_ramp256() == (!row || p.ep6_fast_));
+            for (int override_value : {0, 1}) {
+                p.cone_ramp256_setting_ = override_value;
+                assert(p.use_cone_ramp256() == (override_value != 0));
+            }
+        }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "policy"
+            for flags in ([], ["-DB70_DSV41_HAS_EXPERT_TIER=1"]):
+                subprocess.run(["g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", *flags,
+                                "-I", ARCANE / "include/runtime", "-x", "c++", "-", "-o", binary],
+                               input=code, text=True, check=True, timeout=60)
+                subprocess.run([binary], check=True, timeout=30)
 
     def test_optimized(self):
         out = self.build_and_run(["-O2"])

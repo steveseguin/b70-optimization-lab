@@ -71,9 +71,15 @@ struct CausalConeChunk {
     int blocks;      // run [0, blocks)
 };
 
-inline bool cone_ramp256_enabled() noexcept {
+inline int cone_ramp256_setting() noexcept {
     const char* s = std::getenv("B70_DSV41_CONE_RAMP256");
-    return !s || !*s || std::string_view(s) == "1";
+    return !s || !*s ? -1 : int(std::string_view(s) == "1");
+}
+
+// On cold offload the extra 256-row visits stream many of the same experts twice.
+// Keep the resident schedule and honor explicit settings.
+inline bool cone_ramp256_enabled(int setting = cone_ramp256_setting(), bool cold_row_cone = false) noexcept {
+    return setting < 0 ? !cold_row_cone : setting != 0;
 }
 
 inline std::vector<CausalConeChunk> build_causal_cone_chunks(

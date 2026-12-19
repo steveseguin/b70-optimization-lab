@@ -25,7 +25,7 @@ READS = re.compile(r"offload rank (\d+): hits (\d+) resident .*? (\d+) staged .*
                    r"tier2 direct (\d+) \(([\d.]+) MiB\) buffered (\d+) fallbacks (\d+)")
 
 
-def inspect_log(path, nr):
+def inspect_log(path, nr, *, dspark=True):
     text = path.read_text(errors="replace")
     placement = {int(m[1]): dict(zip(("permanent", "host", "streamed", "cache_per_layer"),
                                      map(int, m.groups()[1:]))) for m in PLACEMENT.finditer(text)}
@@ -39,7 +39,8 @@ def inspect_log(path, nr):
         raise RuntimeError(f"Direct IO fallback in {path}")
     if not any(r["direct_reads"] and r["direct_mib"] > 0 for r in reads.values()):
         raise RuntimeError(f"Missing direct reads in {path}")
-    if "kv=f16 row_invariant=1" not in text or "spec=dspark(k=5)" not in text:
+    expected = "spec=dspark(k=5)" if dspark else "spec=none"
+    if "kv=f16 row_invariant=1" not in text or expected not in text:
         raise RuntimeError(f"Unexpected inference configuration in {path}")
     return dict(placement=[placement[i] for i in range(nr)], reads=[reads[i] for i in range(nr)],
                 direct_mib=round(sum(r["direct_mib"] for r in reads.values()), 1))

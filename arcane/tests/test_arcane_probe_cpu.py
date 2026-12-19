@@ -4,11 +4,13 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from arcane_probe import Worker, check_health, sha_ids
 from verify_dsv41_cold_cache import inspect_log
+from verify_dsv41_offload_row_cone import restore_check
 
 WORKER = """
 import sys
@@ -61,6 +63,40 @@ class ProbeTests(unittest.TestCase):
             with self.subTest(before=before), self.assertRaises(RuntimeError):
                 self.probe(WORKER.replace(before, after))
 
+    def test_unscored_partial_restore(self):
+        program = """
+import sys
+print('@@READY arch=test tp=1 spec=dspark mtp=5 kv=f16 slots=1 mode=lossless')
+for line in sys.stdin:
+    if line.strip() == "Q":
+        break
+    if line.strip() == "R":
+        print('@@OK')
+    elif line.startswith("F "):
+        n = len(line.split()) - 1
+        restored = 641 if n == 2048 else 0
+        print(f"@@FED {n} 11 6.0 restored={restored} eval={n-restored}")
+    elif line.strip() == "G 128":
+        print('@@TOK 11', '@@TOK 7', '@@EOS 4', '@@DONE 2 10.0', sep=chr(10))
+print('hc_restore pos=641 fast_reset=1 5632 block rows', file=sys.stderr)
+""" + f"print({LOG!r}, file=sys.stderr)"
+        baseline = (2, True, sha_ids([11, 7, 4]))
+        for before, after in (("", ""), ("641 if n", "640 if n"), ("5632", "5120"), ("@@EOS 4", "@@EOS 8")):
+            with (self.subTest(change=after), tempfile.TemporaryDirectory() as tmp,
+                  patch("arcane_probe.check_idle"), patch("arcane_probe.check_health")):
+                args = SimpleNamespace(config="test", candidate="fixed", output=Path(tmp))
+                cmd = [sys.executable, "-B", "-u", "-c", program.replace(before, after)]
+                params = (args, cmd, "assistant.gguf", os.environ.copy(), [7] * 2048, baseline, "test", 1)
+                if before:
+                    with self.assertRaises(RuntimeError):
+                        restore_check(*params)
+                else:
+                    result = restore_check(*params)
+                    self.assertEqual(result["restored"], 641)
+                    self.assertEqual(result["evaluated"], 1407)
+                    self.assertNotIn("prefill_tok_s", result)
+                    self.assertNotIn("decode_tok_s", result)
+
     def test_health(self):
         with patch("arcane_probe.journal", return_value="xe: Fault response"):
             with self.assertRaises(RuntimeError):
@@ -71,6 +107,10 @@ class ProbeTests(unittest.TestCase):
             log = Path(tmp) / "arm.log"
             log.write_text(LOG)
             self.assertEqual(inspect_log(log, 1)["direct_mib"], 20.5)
+            with self.assertRaises(RuntimeError):
+                inspect_log(log, 1, dspark=False)
+            log.write_text(LOG.replace("dspark(k=5)", "none"))
+            self.assertEqual(inspect_log(log, 1, dspark=False)["direct_mib"], 20.5)
             with self.assertRaises(RuntimeError):
                 inspect_log(log, 2)
             for field in ("none (cold order)", "buffered 0", "fallbacks 0", "spec=dspark(k=5)"):
