@@ -1,0 +1,193 @@
+{
+  "sha256": "9e181bf11e1866ace5a088301812f66834580bdd8d3d10f5e0ebbed10d3309c2",
+  "images": 56,
+  "kernels": 4411,
+  "spills": 19,
+  "spill_kernels": [
+    {
+      "name": "_ZTSN3b7024GqaFlashAttn256Fa2KernelILb0EEE",
+      "spill_bytes": 20288,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7024GqaFlashAttn256Fa2KernelILb1EEE",
+      "spill_bytes": 20480,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7012GemvMRKernelILj1014ELi8ELi2EEE",
+      "spill_bytes": 2880,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7012GemvMRKernelILj1014ELi7ELi2EEE",
+      "spill_bytes": 896,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj10ELi4EEE",
+      "spill_bytes": 2560,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj11ELi2EEE",
+      "spill_bytes": 3904,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj11ELi3EEE",
+      "spill_bytes": 10496,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj11ELi4EEE",
+      "spill_bytes": 6528,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7024Dsv41DownScaleHitsKernelILj10ELi4EEE",
+      "spill_bytes": 1536,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7024Dsv41DownScaleHitsKernelILj11ELi3EEE",
+      "spill_bytes": 2240,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7024Dsv41DownScaleHitsKernelILj11ELi4EEE",
+      "spill_bytes": 3392,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7029Dsv41GateUpClampGpuPlanKernelILj10EEE",
+      "spill_bytes": 2688,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7029Dsv41GateUpClampGpuPlanKernelILj11EEE",
+      "spill_bytes": 7040,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7027Dsv41DownScaleGpuPlanKernelILj11EEE",
+      "spill_bytes": 8256,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7016dsv41_q6k_decode6detail20Dsv41Q6KDecodeKernelILi8ELi4EEE",
+      "spill_bytes": 1984,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7016dsv41_q6k_decode6detail18Dsv41Q6KPairKernelILi7ELi4EEE",
+      "spill_bytes": 448,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7016dsv41_q6k_decode6detail18Dsv41Q6KPairKernelILi8ELi4EEE",
+      "spill_bytes": 2240,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7010dsv41_attn6detail27Dsv41LosslessMlaH16V2KernelILi24EEE",
+      "spill_bytes": 2560,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b709swa_relpe6detail10FlashTileKILi8ELi3EEE",
+      "spill_bytes": 2944,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    }
+  ],
+  "private_kernels": 21,
+  "thread_buffer_kernels": 46,
+  "method": "Re-read the execution environments of uncompressed .ze_info sections. Count each kernel with nonzero spill_size, spill_mem_size, spill_memory_size or a spill_fill allocation once. Private or scratch buffers alone do not establish a spill. This image precedes Glimmer multi-card and DeepSeek 1024-row prefill.",
+  "tool": "arcane/tests/arcane_zeinfo.py",
+  "same_spill_entries": [
+    {
+      "label": "muse-stage1",
+      "sha256": "97775827eee122ecedfc2957ee79df4e673b6fb0c8db87eb1ce9088c3024a519",
+      "images": 54,
+      "kernels": 4391,
+      "spills": 19,
+      "private_kernels": 21,
+      "thread_buffer_kernels": 46
+    },
+    {
+      "label": "w23l",
+      "sha256": "8d57a42685fe9aa26c87670883555b39513ac3083aec47fc34f0c81b54f7f32f",
+      "images": 54,
+      "kernels": 4391,
+      "spills": 19,
+      "private_kernels": 21,
+      "thread_buffer_kernels": 46
+    },
+    {
+      "label": "w23m",
+      "sha256": "b60aa377167c4c23b3f3e8abd3d93144f7a9730a34e9f45867ed9b3cf92351bd",
+      "images": 56,
+      "kernels": 4404,
+      "spills": 19,
+      "private_kernels": 21,
+      "thread_buffer_kernels": 46
+    }
+  ]
+}

@@ -3,7 +3,7 @@
   "architecture": "DeepSeek-V4.1-Flash-1214",
   "engine_sha256": "b60aa377167c4c23b3f3e8abd3d93144f7a9730a34e9f45867ed9b3cf92351bd",
   "source_base": "e12bca9d1450ed66f594ac04bfcbfa26f43e8971",
-  "build": "oneAPI 2026.1 BMG G31, ocloc 26.44.40734.8 IGC 2.43.9, 56 device images, 4404 kernels, no memory spills",
+  "build": "oneAPI 2026.1 BMG G31, ocloc 26.44.40734.8 IGC 2.43.9, 56 device images, 4404 kernels, 19 kernels with spills (see data/2026-12-19-arcane-compiler-baseline.json)",
   "checksum": "SHA-256 of the comma-separated decimal token IDs including any stop. Every worker begins from empty context with host cache and expert profiles disabled.",
   "strategy": "All reported comparisons use fresh workers A1 B1 B2 A2, FP16 KV, Lossless, DSpark k=5, 12288 context, regular uncached prompts. The first worker is an untimed identity reference with all 40 layers and no draft.",
   "command": "python3 -B arcane/tests/verify_dsv41_row_cone.py --models \"$DSF1214\" --engine \"$ARCANE\" --output \"$OUT\" [--fixed]",

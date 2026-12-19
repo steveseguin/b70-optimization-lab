@@ -58,7 +58,7 @@ python3 -B arcane/tests/verify_muse_glimmer_holdout.py "${args[@]}" --edges --sp
   --scalar-verify --output "$OUT/scalar"
 ```
 
-The [benchmark](../arcane/tests/verify_muse_glimmer_dflash.py) enforces a mean decode improvement above 10%, no prompt with slower decoding and a maximum mean prompt-rate loss of 15%. The [extra output checks](../arcane/tests/verify_muse_glimmer_holdout.py) cover SQL, French, reasoning, seeded sampling, penalties, stops, poisoned stale window entries, rollback near the window shift and the last two available context slots. The linked binary contains 4,411 kernels in 56 images, zero spills and no new compiler warnings. The independent DeepSeek offload experiment in this binary was disabled.
+The [benchmark](../arcane/tests/verify_muse_glimmer_dflash.py) enforces a mean decode improvement above 10%, no prompt with slower decoding and a maximum mean prompt-rate loss of 15%. The [extra output checks](../arcane/tests/verify_muse_glimmer_holdout.py) cover SQL, French, reasoning, seeded sampling, penalties, stops, poisoned stale window entries, rollback near the window shift and the last two available context slots. The linked binary contains 4,411 kernels in 56 images. The [corrected compiler audit](../data/2026-12-19-arcane-compiler-baseline.json) flags the same 19 kernels as before. The seven new DFlash-2 kernels have no reported spills and the build added no compiler warnings. The independent DeepSeek offload experiment in this binary was disabled.
 
 ## When to revisit
 

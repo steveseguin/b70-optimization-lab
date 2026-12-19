@@ -433,7 +433,8 @@
     "total_kernels": 4404,
     "target_matched": 12,
     "target_bad": 0,
-    "total_mem_spills": 0,
+    "kernels_with_spills": 19,
+    "compiler_audit": "data/2026-12-19-arcane-compiler-baseline.json",
     "source": "Combined AOT image with this Glimmer change and the independent Wave-23M DeepSeek row prefill schedule. Both Glimmer arms use the identical image.",
     "warnings": "36 existing warnings including 12 decomposition messages, identical to the prior build after normalizing temporary paths.",
     "tokenizer_sha256": "6e3e979c41ca24fe77e15cefdd4c9548dbdbbcf8d8ab018d28d7eea5c6703467"

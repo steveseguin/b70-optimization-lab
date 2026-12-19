@@ -2,7 +2,7 @@
   "model_family": "DeepSeek-V4.1-Flash-1214",
   "engine_sha256": "9e181bf11e1866ace5a088301812f66834580bdd8d3d10f5e0ebbed10d3309c2",
   "source_base": "17ec13b83ddec118e28ab3feb4780e985f228456",
-  "build": "Arcane BMG G31, oneAPI 2026.1, ocloc 26.44.40734.8, IGC 2.43.9. 56 accelerator images, 4411 kernels, zero memory spills.",
+  "build": "Arcane BMG G31, oneAPI 2026.1, ocloc 26.44.40734.8, IGC 2.43.9. 56 accelerator images, 4411 kernels, 19 kernels with spills (see data/2026-12-19-arcane-compiler-baseline.json).",
   "hardware": "Intel Arc Pro B70 32 GiB per card on EPYC host, 15.5 GiB RAM, same cards in PCI order for all arms of a comparison.",
   "inputs": "Fixed IDs from the pre-correction standalone --chat formatter. These are source excerpts for schedule comparisons, not the native chat benchmark. The SHA-256 digests cover decimal token IDs joined by commas, including stops.",
   "controls": "A uses the previous chunk bound with a 256-row tail. B uses the per-row bound with a fixed width of 512. Full runs all layers. The seven workers start from scratch, requests always run in the listed order. Streamed expert state survives within each worker. Restoration is separate and untimed.",

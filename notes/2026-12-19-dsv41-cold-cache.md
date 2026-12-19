@@ -32,7 +32,7 @@ When host RAM cannot hold the remaining weights even with an empty cache and les
 
 The first code prompt processed 7.14% more slowly on two-card IQ2 and 8.65% more slowly on four-card Q3. These splits start with very few fixed experts. Startup plus that first prefill fell from 15.750 to 12.004 seconds and 22.291 to 16.524 seconds respectively. This sum excludes tokenization and transport. On four-card IQ2 the 1.4% difference in that sum is within normal run variation.
 
-These generation speeds apply to this three-prompt comparison. The change leaves the no-offload path alone. There is no claim here for a different host, saved profile, longer outputs or other quantizations. The small source change did not eliminate inherited compiler diagnostics. Both the previous and current build logs have 36 warning lines. The final device metadata reports zero spills across 4,391 kernels.
+These generation speeds apply to this three-prompt comparison. The change leaves the no-offload path alone. There is no claim here for a different host, saved profile, longer outputs or other quantizations. The small source change did not eliminate inherited compiler diagnostics. Both the previous and current build logs have 36 warning lines. The [corrected compiler audit](../data/2026-12-19-arcane-compiler-baseline.json) flags the same 19 of 4,391 kernels as in the previous build.
 
 ## Evidence and patches
 

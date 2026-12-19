@@ -67,7 +67,8 @@
   "build": {
     "target": "bmg-g31",
     "kernels": 4391,
-    "spills": 0
+    "kernels_with_spills": 19,
+    "compiler_audit": "data/2026-12-19-arcane-compiler-baseline.json"
   },
   "endpoints": [
     "non-streaming chat",

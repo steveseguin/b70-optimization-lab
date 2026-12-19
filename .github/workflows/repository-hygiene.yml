@@ -679,6 +679,9 @@ jobs:
         working-directory: cli
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_w16n_vision_cli
+      - name: Check Intel GPU compiler spill metadata on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_arcane_zeinfo_cpu.py
       - name: Test Arcane vision pipe timing on CPU
         timeout-minutes: 2
         run: |

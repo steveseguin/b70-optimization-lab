@@ -2083,7 +2083,7 @@
   "architecture": "DeepSeek-V4.1-Flash-1214",
   "hardware": "6 Intel Arc Pro B70 32 GiB on EPYC, 15.5 GiB host RAM, 2 or 4 GPUs per cold arm",
   "source_base": "1ce62400d979126911583f37f19c3193d5d77438",
-  "build": "oneAPI 2026.1 BMG G31, ocloc 26.44.40734.8 IGC 2.43.9, 54 device images, 4391 kernels, 0 spills, 36 baseline warning lines including 12 decomposition warnings.",
+  "build": "oneAPI 2026.1 BMG G31, ocloc 26.44.40734.8 IGC 2.43.9, 54 device images, 4391 kernels, 19 kernels with spills (see data/2026-12-19-arcane-compiler-baseline.json), 36 baseline warning lines including 12 decomposition warnings.",
   "command": "python3 -B arcane/tests/verify_dsv41_cold_cache.py --models \"$DSF1214\" --output \"$OUT\" --engine \"$ARCANE\"",
   "decision": "ABBA. Require identical Lossless IDs, no fallback reads or faults, over 5% mean Lossless decode improvement on at least two configurations, and no mean stage slowdown over 3%. Report individual prompt regressions separately.",
   "timing": "G128 in Lossless, then G64 in Balanced after a reset and mode switch. First-request diagnostic adds worker startup and the first code prefill. The worker returns the first token in the prefill reply. These times exclude tokenization and transport.",

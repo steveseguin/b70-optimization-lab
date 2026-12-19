@@ -34,7 +34,7 @@ The throughput benefit came from reading the prompt. The experts left in memory 
 
 ## Evidence and patches
 
-- The [structured record](../data/2026-12-19-dsv41-offload-row-cone.json) includes worker and prompt hashes, outputs, cache placement, per-rank totals, timings and the separate restore checks. The BMG image contained 4,411 kernels with no reported memory spills.
+- The [structured record](../data/2026-12-19-dsv41-offload-row-cone.json) includes worker and prompt hashes, outputs, cache placement, per-rank totals, timings and the separate restore checks. The [corrected compiler audit](../data/2026-12-19-arcane-compiler-baseline.json) flags the same 19 of 4,411 kernels as before.
 - The [runner](../arcane/tests/verify_dsv41_offload_row_cone.py) uses the command recorded there. Set `CONFIG` to `iq2_4`, `q3_4` or `iq2_2`. Use a fresh output directory for each. For the original inputs, use the checkout that first added this record, before the standalone chat template correction.
 - The [graph](../arcane/src/models/deepseek41_graph.hpp) and [chunk planner](../arcane/include/runtime/deepseek41_speed_cone.hpp) expose `B70_DSV41_OFFLOAD_ROW_CONE=0` for the old policy. `B70_DSV41_CONE_RAMP256=1` explicitly enables the smaller tail. [CPU tests](../arcane/tests/test_dsv41_w21s_causal_cone_cpu.py) exercise profile loading, recording, rank count, explicit overrides, mode and row independence.
 

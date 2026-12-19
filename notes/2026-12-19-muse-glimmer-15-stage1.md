@@ -52,7 +52,7 @@ The GPU gate compares generated token IDs for serial and prompt-lookup decoding.
 
 The [GPU test](../arcane/tests/verify_muse_glimmer_stage1.py) matched 256 greedy code tokens at depth 7 and 64 sampled tokens at depth 4 with seed 531. For the 8,702-token prompt, both the clean and NaN-poisoned runs returned record 949 and matched all 37 generated IDs. Regular and streaming chat both answered `42` for six times seven over the local HTTP server. Neither ran a vision or DFlash request.
 
-The [AOT build](../arcane/scripts/build.sh) used all eight translation units with one compile job and two link jobs on BMG G31. The compiler emitted 12 undefined-value warnings, the same count as the previous build. The spill audit found zero memory spills across 4,391 kernels in 54 device binaries, including the new sampling kernel. There were no new GPU faults.
+The [AOT build](../arcane/scripts/build.sh) used all eight translation units with one compile job and two link jobs on BMG G31. The compiler emitted 12 undefined-value warnings, the same count as the previous build. The [corrected compiler audit](../data/2026-12-19-arcane-compiler-baseline.json) flags 19 of 4,391 kernels in 54 device binaries. The new sampling kernel has no recorded spills. There were no new GPU faults.
 
 ### Reproduce the teacher-forced comparison
 
