@@ -5,6 +5,7 @@
 #include "dense_tp_layout.hpp"
 #include "dispatch_m.hpp"
 #include "prompt_lookup.hpp"
+#include "xe2_q4k_uniform.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
 #include "device.hpp"
@@ -147,6 +148,11 @@ struct MuseSampleLogits {
 };
 
 class MuseGlimmerGraph final : public ModelGraph {
+#ifdef ARCANE_MUSE_TEST_PROBE
+    friend struct MuseGlimmerProbe;
+    // Standalone diagnostic TU only. Snapshot after embedding and each residual block.
+    void (*observe_)(sycl::queue&, const float*, int, int, int) = nullptr;
+#endif
     struct Layer {
         muse::LayerPlan plan;
         DevWeight wq, wk, wv, gate, wo, ff_gate, up, down;
@@ -166,6 +172,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     int32_t *token_ids_, *part_ids_, *picks_;
     RuntimePromptLookup lookup_;
     int lookup_k_ = 0;
+    bool uniform_q4k_ = false;
     std::vector<int32_t> history_;
 
     static DeviceContext open(const GGUFFile& file, const std::vector<int>& cards, int ctx,
@@ -209,9 +216,16 @@ public:
         ring_.poison = gemma4_ring::parse_poison_old(std::getenv("B70_GEMMA4_SWA_RING_POISON_OLD"));
         set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
         std::vector<uint8_t> stage(16u << 20);
+        uint32_t* invalid = nullptr;
+        if (env_flag("B70_MUSE_UNIFORM_Q4K", true)) {
+            invalid = dev_.alloc_dev<uint32_t>(1);
+            dev_.q.memset(invalid, 0, sizeof(*invalid));
+        }
         auto matrix = [&](const std::string& name) {
             const auto& t = file.require(name + ".weight");
-            return dev_.upload_weight(t, stage, t.file_ptr ? t.file_ptr : &file.file);
+            DevWeight w = dev_.upload_weight(t, stage, t.file_ptr ? t.file_ptr : &file.file);
+            if (invalid) q4k_uniform::check(dev_.q, w, invalid);
+            return w;
         };
         auto norm = [&](const std::string& name) { return dev_.upload_f32(file.require(name + ".weight")); };
         // Leave Q4_K in its original GGUF layout throughout, including the lookup table.
@@ -242,6 +256,12 @@ public:
             w.keys = dev_.alloc_dev<sycl::half>(elems);
             w.values = dev_.alloc_dev<sycl::half>(elems);
         }
+        if (invalid) {
+            uint32_t bad = 1;
+            dev_.q.memcpy(&bad, invalid, sizeof(bad)).wait_and_throw();
+            uniform_q4k_ = bad == 0;
+        }
+        std::fprintf(stderr, "[Muse] Q4_K decode: %s\n", uniform_q4k_ ? "uniform (verified)" : "generic");
         auto scratch = [&](int width) { return dev_.alloc_dev<float>(size_t(muse::kPrefill) * width); };
         x_ = scratch(cfg_.n_embd);
         norm_ = scratch(cfg_.n_embd);
@@ -318,6 +338,8 @@ private:
     }
 
     void project(const DevWeight& w, const float* src, float* dst, int M) {
+        if (uniform_q4k_ && verify_mode_on() && M <= 8 && verify_chunk_cap(M) == M)
+            return q4k_uniform::project(dev_.q, w, src, dst, M);
         launch_gemm(dev_.q, w.type, w.ptr, src, dst, w.N, w.K, M);
     }
 
@@ -389,7 +411,15 @@ private:
         const int E = cfg_.n_embd;
         launch_embed_lookup(queue, embedding_.type, embedding_.ptr, small ? nullptr : token_ids_, x_, M, E, 1.0f, ids);
         launch_rmsnorm(queue, x_, nullptr, x_, M, E, cfg_.rms_eps);
-        for (const Layer& w : layers_) layer(w, M, ring_pos);
+#ifdef ARCANE_MUSE_TEST_PROBE
+        if (observe_) observe_(queue, x_, pos_, M, 0);
+#endif
+        for (const Layer& w : layers_) {
+            layer(w, M, ring_pos);
+#ifdef ARCANE_MUSE_TEST_PROBE
+            if (observe_) observe_(queue, x_, pos_, M, int(&w - layers_.data()) + 1);
+#endif
+        }
         if (!scores) {
             queue.wait_and_throw();
             return;

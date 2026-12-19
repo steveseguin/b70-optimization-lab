@@ -12,6 +12,28 @@ using namespace b70;
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(std::string("line ") + \
     std::to_string(__LINE__) + " failed: " #expr); } while (0)
 
+static void check_q4k_headers() {
+    // Encode the eight 6-bit scales/minima independently of the device predicate.
+    for (uint32_t m = 0; m < 64; ++m) {
+        uint8_t bytes[12]{};
+        for (int j = 0; j < 4; ++j) {
+            bytes[j] = 1;
+            bytes[j + 4] = uint8_t(m | ((m >> 4) << 6));
+            bytes[j + 8] = uint8_t((m << 4) | 1);
+        }
+        uint32_t header[3];
+        std::memcpy(header, bytes, sizeof(header));
+        auto uniform = [&] { return q4k_uniform::uniform(header[0], header[1], header[2]); };
+        CHECK(uniform());
+        for (int i = 0; i < 96; ++i) {
+            const uint32_t bit = 1u << (i % 32);
+            header[i / 32] ^= bit;
+            CHECK(!uniform());
+            header[i / 32] ^= bit;
+        }
+    }
+}
+
 static void check_layout(const ModelConfig& cfg) {
     using namespace gemma4_ring;
     muse::validate_config(cfg);
@@ -171,6 +193,7 @@ int main(int argc, char** argv) try {
         // The tiny CI tokenizer fixture has no embedding tensor to supply this dimension.
         file.cfg.vocab_size = static_cast<int>(file.meta_i.at("muse-glimmer.vocab_size"));
     }
+    check_q4k_headers();
     check_layout(file.cfg);
     check_logits(file.cfg.logit_scale);
     check_lookup();
