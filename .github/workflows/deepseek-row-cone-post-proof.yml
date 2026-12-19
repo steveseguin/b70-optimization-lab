@@ -1,0 +1,28 @@
+name: DeepSeek row-cone post-only CPU proof
+on:
+  push:
+    branches: [dot/proof-deepseek-row-cone-post-1219]
+    paths: [.github/workflows/deepseek-row-cone-post-proof.yml]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/include/
+            arcane/tests/arcane_include.py
+            arcane/src/models/deepseek41_graph.hpp
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.py
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.cpp
+      - run: |
+          test "$(git hash-object arcane/src/models/deepseek41_graph.hpp)" = '52b1e0e1544bc312a12e969284d310ccacbfea56'
+          test "$(git hash-object arcane/tests/test_dsv41_w21s_causal_cone_cpu.py)" = '995cd0b4d4bbef0d87145d8e0e5125f8733ac0b0'
+          test "$(git hash-object arcane/tests/test_dsv41_w21s_causal_cone_cpu.cpp)" = '10cfbc7b78d4b85caa7ba02ef6b42b35e3922dd4'
+          g++ --version
+          python3 -B arcane/tests/test_dsv41_w21s_causal_cone_cpu.py
