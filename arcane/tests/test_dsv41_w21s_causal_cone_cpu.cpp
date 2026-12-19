@@ -52,7 +52,7 @@ namespace {
 using u64 = uint64_t;
 using b70::dsv41_graph_detail::causal_cone_blocks;
 using b70::dsv41_graph_detail::row_cone_blocks;
-constexpr int kL = 40, kSwa = 128, kCand = 20, kTap0 = 37, kMaxW = 512;
+constexpr int kL = 40, kSwa = 128, kCand = 20, kTap0 = 37, kMaxW = 1024;
 
 int g_checks = 0, g_failures = 0;
 void check(bool ok, const std::string& what) {
@@ -400,8 +400,8 @@ void test_mixed_row_schedule() {
 }
 
 void test_oracle() {
-    const std::vector<int> lengths = {100, 129, 640, 2540, 2541, 2542, 3000, 8192, 10241, 12000};
-    const std::vector<int> widths = {512, 257, 128, 127, 64, 17};
+    const std::vector<int> lengths = {100, 129, 640, 1023, 1024, 1025, 2540, 2541, 2542, 3000, 8192, 10241, 12000};
+    const std::vector<int> widths = {1024, 1023, 513, 512, 257, 128, 127, 64, 17};
     const Policy policies[] = {Policy::cone, Policy::overrun, Policy::row_cone, Policy::row_cone_tight,
                                Policy::cone_minus};
     std::array<std::array<Outcome, 2>, 6> out{};

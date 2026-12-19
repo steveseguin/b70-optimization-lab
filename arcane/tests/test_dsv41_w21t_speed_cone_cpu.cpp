@@ -131,7 +131,7 @@ std::int64_t check_plan(int n, int base, bool ramp) {
 void test_cone() {
     CHECK(build_causal_cone_chunks(0).empty() && build_causal_cone_chunks(-1).empty());
     CHECK(build_causal_cone_chunks(100, 0).empty() && build_causal_cone_chunks(100, -1).empty());
-    for (int width : {1, 17, 64, 126, 127, 128, 256, 511, 512, 600}) {
+    for (int width : {1, 17, 64, 126, 127, 128, 256, 511, 512, 513, 600, 1023, 1024}) {
         for (int n : {1, 127, 128, 255, 256, 257, 511, 512, 513, 2540, 2541, 2542, 3052, 3053, 8193})
             check_plan(n, width, false);
     }

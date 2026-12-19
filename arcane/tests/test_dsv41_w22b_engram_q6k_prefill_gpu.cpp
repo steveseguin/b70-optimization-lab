@@ -35,9 +35,14 @@ namespace kpf = b70::dsv41_lossless_pf_slice::kpf;
 constexpr int kN = q6d::n_engram;  // 25600
 constexpr int kK = q6d::k_engram;  // 6144
 #ifndef B70_SHARED_HOST_ONLY
-constexpr int kMaxM = 512;
 constexpr size_t kRingBytes = size_t(256) << 20;
+#ifdef B70_DSV41_WIDE_TEST
+constexpr int kMaxM = 1024;
+constexpr std::array kParityM{513, 641, 1023, 1024};
+#else
+constexpr int kMaxM = 512;
 constexpr std::array kParityM{9, 16, 32, 37, 64, 255, 256, 511, 512};
+#endif
 constexpr std::array kAbbaM{16, 32, 64, 256, 512};
 #endif
 

@@ -151,7 +151,7 @@ class Wave23GEpnFast(unittest.TestCase):
         self.assertIn("ENV B70_DSV41_EPN_FAST unset=1 0=0 1=1 yes=1 empty=1 00=1", out)
         self.assertRegex(out, re.compile(r"^SLOTMAP cases=\d+ replica_cases=\d+ boundary=96/97 missing_slots=PASS$",
                                          re.M))
-        self.assertIn("GUARDS cases=19 hit8192=PASS staged_peer=PASS ranks_le6=PASS ep6_continuity=PASS", out)
+        self.assertIn("GUARDS cases=22 hit8192=PASS staged_peer=PASS ranks_le6=PASS ep6_continuity=PASS", out)
 
     def test_cpu_o2(self):
         self.check_cpu("w23g_o2", "-O2")
@@ -213,13 +213,14 @@ class Wave23GEpnFast(unittest.TestCase):
         topo = re.findall(r"^TOPO n=(\d) mode=(\w+) ctx_split=(\d) parallel=(\d) .* exchanges=(\d+) mismatches=0 ",
                           out, re.M)
         self.assertEqual(len(topo), 8, topo)
-        self.assertRegex(out, re.compile(r"^HIT_BOUND M=1365,1366 hits=8190,8196 mismatches=0 "
-                                         r"fast\[direct_map=1 gather=1 fast_x=2\]$", re.M))
+        self.assertRegex(out, re.compile(r"^HIT_BOUND M=513,1023,1024,1365,1366 hits=3078,6138,6144,8190,8196 mismatches=0 "
+                                         r"fast\[direct_map=4 gather=1 fast_x=5\]$", re.M))
         total = re.search(r"^GPU exchanges=(\d+) memcmp_cpu=(\d+) memcmp_fast_slow=(\d+) cb_calls=(\d+) "
                           r"cb_order=(\d+) mismatches=0$", out, re.M)
         assert total is not None, "missing GPU totals line"
         ex, cpu, fs, cb, order = map(int, total.groups())
-        self.assertEqual(ex, 2 * (8 * 192 + 2))
+        self.assertIn("WIDE_STAGED n=4 M=513,1023,1024 patterns=2 mismatches=0", out)
+        self.assertEqual(ex, 2 * (8 * 192 + 5 + 6))
         self.assertEqual(cpu, ex)
         self.assertEqual(fs, ex // 2)
         self.assertEqual(cb, order)

@@ -1,0 +1,109 @@
+{
+  "sha256": "4dfdde47f6deaaff47e6cf0dcc95b4706f0131fcd0fe980ed372483f666275a7",
+  "images": 15,
+  "kernels": 2024,
+  "spills": 12,
+  "spill_kernels": [
+    {
+      "name": "_ZTSN3b7012GemvMRKernelILj1014ELi8ELi2EEE",
+      "spill_bytes": 2880,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7012GemvMRKernelILj1014ELi7ELi2EEE",
+      "spill_bytes": 896,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj10ELi4EEE",
+      "spill_bytes": 2560,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj11ELi2EEE",
+      "spill_bytes": 3904,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj11ELi3EEE",
+      "spill_bytes": 10496,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj11ELi4EEE",
+      "spill_bytes": 6528,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7024Dsv41DownScaleHitsKernelILj10ELi4EEE",
+      "spill_bytes": 1024,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7024Dsv41DownScaleHitsKernelILj11ELi3EEE",
+      "spill_bytes": 1984,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7024Dsv41DownScaleHitsKernelILj11ELi4EEE",
+      "spill_bytes": 3200,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7029Dsv41GateUpClampGpuPlanKernelILj10EEE",
+      "spill_bytes": 2688,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7029Dsv41GateUpClampGpuPlanKernelILj11EEE",
+      "spill_bytes": 7040,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    },
+    {
+      "name": "_ZTSN3b7027Dsv41DownScaleGpuPlanKernelILj11EEE",
+      "spill_bytes": 8256,
+      "spill_fill_bytes": 0,
+      "private_bytes": 0,
+      "scratch_bytes": 0,
+      "thread_buffer": true
+    }
+  ],
+  "private_kernels": 1,
+  "thread_buffer_kernels": 13,
+  "source_head": "688f52aa7b9f9b472d91326df0d59ae1ba4f5d65",
+  "source": "arcane/tests/test_dsv41_w22w_stage3_formats_gpu.cpp",
+  "method": "Isolated expert test built from this revision with the same options as verify_dsv41_wide_operators.py --build --case experts, including the extracted BF16 fragment. Compare the same program across revisions. Three existing hit kernels report fewer spill bytes in both test programs than in the separately linked engine."
+}

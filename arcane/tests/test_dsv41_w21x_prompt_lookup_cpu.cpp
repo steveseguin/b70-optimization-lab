@@ -83,6 +83,7 @@ struct Drafter {
 
 struct Graph {
     std::string dspark_path_;
+    bool serial_trace_ = false;
     int dspark_k_ = 5, dspark_verify_cap_ = 5, lookup_draft_k_ = 0;
     bool dspark_verify_cap_set_ = false;
     bool copy_first_ = false;
@@ -103,6 +104,7 @@ struct Graph {
     Tokens lookup_hist_, sampling_history;
     sampler::SamplingParams sampling_;
     int max_ctx = 384, max_chunk = 6, cur_pos = 0, mismatch = -1, dead_end = -1;
+    int forward_capacity() const noexcept { return max_chunk; }
     bool dense_layout_valid_ = true, moe_layout_valid_ = true, state_valid = true;
     bool trace = false, block_profile_ = false, hc_profile_ = false;
     int n_chunks = 0, n_tokens = 0, spec_empty = 0, spec_steps = 0, spec_drafted = 0;
@@ -282,6 +284,10 @@ static void exercise(bool hybrid) {
     assert(g.copy_first_ == hybrid && g.supports_prompt_lookup() == !hybrid);
     assert(!g.set_runtime_option("lookup", -1) && !g.set_runtime_option("prompt_lookup", 6));
     assert(!g.set_runtime_option("other", 3));
+    g.serial_trace_ = true;
+    assert(!g.supports_prompt_lookup() && !g.set_runtime_option("lookup", 5));
+    assert(g.set_runtime_option("prompt_lookup", 0));
+    g.serial_trace_ = false;
     assert(g.set_runtime_option("lookup", 5) == !hybrid);
     assert(std::string(g.spec_kind()) == (hybrid ? "dspark" : "lookup"));
 

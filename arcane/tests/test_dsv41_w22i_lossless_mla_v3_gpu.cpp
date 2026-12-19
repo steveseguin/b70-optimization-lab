@@ -88,11 +88,11 @@ sycl::device card4() {
     return dev;
 }
 
-int parity() {
+int parity(bool wide) {
     require_ok(lossless_mla_w22b_enabled() && lossless_mla_w22e_enabled() && lossless_mla_w22i_enabled(),
                "parity requires B70_DSV41_LOSSLESS_MLA_W22B/W22E/W22I enabled");
     sycl::queue q(card4(), sycl::property::queue::in_order{});
-    constexpr int kMaxM = 512, kMaxPos = 8192;
+    const int kMaxM = wide ? 1024 : 512, kMaxPos = wide ? 16385 : 8192;
     const size_t max_out = size_t(kMaxM) * kHeads * kHeadDim;
     const size_t max_comp = size_t(kMaxPos + kMaxM) * kCompRowHalfs;
     DevBuf<float> query(q, max_out), kv(q, size_t(kMaxM) * kHeadDim), sinks(q, kHeads);
@@ -130,6 +130,14 @@ int parity() {
                 for (int ratio : {1, 2}) cases.push_back({pos0, M, ratio, k, (pos0 + M + k) % 3});
     for (int M : {16, 512}) cases.push_back({4096, M, 1, 512, 3});
 
+    if (wide) {
+        cases.clear();
+        for (int pos : {0, 127, 641, 2047, 16385})
+            for (int rows : {513, 641, 1023, 1024})
+                for (int ratio : {0, 1, 2})
+                    cases.push_back({pos, rows, ratio, ratio ? 512 : 0, (pos + rows + ratio) % 3});
+        for (int ks : {0, 1, 129, 511}) cases.push_back({8191, 1023, 2, ks, 2});
+    }
     size_t n_exact = 0, out_vals = 0;
     for (const auto& c : cases) {
         const int selected = c.ratio ? c.k_sel : 0;
@@ -169,9 +177,15 @@ int parity() {
         RawWindowCache ca{ring_a.p, kRingHalfs * sizeof(sycl::half)}, cb{ring_b.p, kRingHalfs * sizeof(sycl::half)};
         detail::launch_lossless_mla_fast_h16_v2<24>(q, ca, query.p, kv.p, sinks.p, comp_p, topk_p, c.k_sel,
                                                     c.pos0, c.M, c.ratio, scr_a.p, out_a.p);
-        require_ok(try_launch_attend_and_update_window_lossless_fast(q, cb, query.p, kv.p, sinks.p, comp_p, topk_p,
-                                                                     c.k_sel, c.pos0, c.M, c.ratio, scr_b.p, out_b.p),
-                   "public dispatch");
+        if (wide) {
+            // The V2 oracle commits the entire input at once. The V3 graph uses two ordered updates.
+            attend_and_update_window_tiled(q, cb, query.p, kv.p, sinks.p, comp_p, topk_p, c.k_sel, c.pos0,
+                                           c.M, c.ratio, scr_b.p, out_b.p, true, true, true);
+        } else {
+            require_ok(try_launch_attend_and_update_window_lossless_fast(q, cb, query.p, kv.p, sinks.p, comp_p, topk_p,
+                                                                         c.k_sel, c.pos0, c.M, c.ratio, scr_b.p, out_b.p),
+                       "public dispatch");
+        }
         const auto oa = out_a.read(out_n), ob = out_b.read(out_n);
         const auto ra = ring_a.read(kRingHalfs), rb = ring_b.read(kRingHalfs);
         if (std::memcmp(oa.data(), ob.data(), out_n * sizeof(float)) == 0 &&
@@ -315,7 +329,7 @@ int main(int argc, char** argv) try {
     std::printf("SKIPPED GPU stages (host/xe_lpg build)\n");
     return 0;
 #else
-    if (mode == "--parity") return parity();
+    if (mode == "--parity" || mode == "--wide") return parity(mode == "--wide");
     if (mode == "--bench" && argc >= 3) {
         const std::string arm = argv[2];
         require_ok(arm == "base" || arm == "cand", "arm must be base|cand");

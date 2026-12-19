@@ -10,6 +10,7 @@
 //   MXFP4 gate/up/down: gate_up -> act[h] (no maps), down(act[h]) -> out[perm[h]] (out_row_map = perm).
 //   I-quant / IQ2_S gate/up + MXFP4 down: gate_up writes act[orig_j]; down(act[perm[h]]) -> out[perm[h]].
 #include "../quant/xe2_dsv41_mxfp4.hpp"
+#include "dsv41_prompt_tiles.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include <sycl/ext/intel/esimd.hpp>
 #endif
@@ -21,6 +22,9 @@
 
 namespace b70::dsv41_mxfp4_moe {
 
+// Preserve the existing plan limit even with more token rows.
+inline constexpr int kMaxSortedHits = 32768;
+
 struct Mxfp4MoeGroup {
     int32_t expert;
     int32_t start;
@@ -31,7 +35,7 @@ struct Mxfp4MoeGroup {
 // Hits must be expert-sorted and each expert contiguous. Hit indices themselves
 // remain arbitrary, so this is independent of EP=6 and its fixed plan size.
 inline std::vector<Mxfp4MoeGroup> build_mxfp4_moe_groups(const int32_t* hit_expert, int n_hits) {
-    if (n_hits < 1 || n_hits > 512 * 64 || !hit_expert)
+    if (n_hits < 1 || n_hits > kMaxSortedHits || !hit_expert)
         throw std::invalid_argument("mxfp4_moe: invalid hits");
     std::vector<Mxfp4MoeGroup> g;
     int tiles = 0;
@@ -64,7 +68,8 @@ struct Mxfp4MoeSortedPlan {
 template <class TokOf, class ExpertOf, class WeightOf>
 inline void build_mxfp4_moe_sorted_plan_by(int n_hits, int n_local, int M, Mxfp4MoeSortedPlan& p, TokOf tok_of,
                                            ExpertOf expert_of, WeightOf weight_of) {
-    if (n_hits < 1 || M < 1 || M > 512 || n_hits > M * 64 || n_local < 1 || n_local > 4096)
+    if (M < 1 || M > dsv41_prompt_tiles::kMaxRows || n_hits < 1 || n_hits > kMaxSortedHits ||
+        n_hits > M * 64 || n_local < 1 || n_local > 4096)
         throw std::invalid_argument("mxfp4_moe: invalid unsorted hits");
     p.count.assign(size_t(n_local) + 1, 0);
     for (int j = 0; j < n_hits; ++j) {
@@ -234,7 +239,8 @@ struct Properties {
 inline void validate(int n_hits, int n_groups, int total_tiles, int E, int FF, int K, int M,
                      const void* groups, const int32_t* tok, const int32_t* expert, const float* weight) {
     mx::validate_shape(FF, K, M);
-    if (M > 512 || FF % 32 || K % 32 || n_hits < 1 || n_hits > M * 64 || n_groups < 1 ||
+    if (M > dsv41_prompt_tiles::kMaxRows || FF % 32 || K % 32 || n_hits < 1 || n_hits > kMaxSortedHits ||
+        n_hits > M * 64 || n_groups < 1 ||
         total_tiles < n_groups || E < 1 || !groups || !tok || !expert || !weight)
         throw std::invalid_argument("mxfp4_moe: invalid shape, hits, or null pointer");
 }

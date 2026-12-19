@@ -318,6 +318,13 @@ void test_mxfp4_plan() {
                          "plan above capacity");
         ++cases;
     }
+    for (int n : {3073, 4097, 6144}) {
+        mxm::build_mxfp4_moe_sorted_plan_by(
+            n, 64, 1024, p, [](int j) { return j / 6; }, [](int j) { return j % 64; }, [](int) { return 1.f; });
+        check(p.n_hits == n && p.tok[p.count[size_t((n - 1) % 64)] - 1] == (n - 1) / 6, "wide last token");
+        for (int j = 0; j < n; ++j)
+            check(p.tok[j] == p.perm[j] / 6 && p.expert[j] == p.perm[j] % 64, "wide stable grouping");
+    }
     // A fixed unsorted example: experts {5, 2, 7, 2, 0} -> perm {4, 1, 3, 0, 2}.
     const std::vector<Hit> fixed = {{0, 0, 5, 0.5f}, {0, 1, 2, 0.25f}, {1, 0, 7, 0.125f}, {1, 1, 2, 1.0f}, {2, 0, 0, 2.0f}};
     mxm::build_mxfp4_moe_sorted_plan_by(
@@ -330,7 +337,8 @@ void test_mxfp4_plan() {
                 n, n_local, M, p, [&](int) { return t; }, [&](int) { return e; }, [&](int) { return w; });
         });
     };
-    check(bad(0, 8, 1, 0, 0, 1.0f) && bad(1, 8, 0, 0, 0, 1.0f) && bad(1, 8, 513, 0, 0, 1.0f) &&
+    check(bad(0, 8, 1, 0, 0, 1.0f) && bad(1, 8, 0, 0, 0, 1.0f) && bad(1, 8, 1025, 0, 0, 1.0f) &&
+              bad(32769, 8, 1024, 0, 0, 1.0f) && bad(1, 8, 1024, 1024, 0, 1.0f) &&
               bad(65, 8, 1, 0, 0, 1.0f) && bad(1, 0, 1, 0, 0, 1.0f) && bad(1, 4097, 1, 0, 0, 1.0f) &&
               bad(1, 8, 1, 0, -1, 1.0f) && bad(1, 8, 1, 0, 8, 1.0f) && bad(1, 8, 1, 1, 0, 1.0f) &&
               bad(1, 8, 1, -1, 0, 1.0f) && bad(1, 8, 1, 0, 0, NAN) && bad(1, 8, 1, 0, 0, INFINITY),
@@ -472,7 +480,12 @@ namespace mx = b70::dsv41_mxfp4;
 using b70::dsv41_graph_detail::ScaleWeights32;
 using b70::dsv41_graph_detail::launch_dsv41_scale_rows_f32;
 
-constexpr int E = 5120, FF = 2304, NL = 8, MAXM = 64, CAP = MAXM * 6;
+#ifdef B70_DSV41_WIDE_TEST
+constexpr int MAXM = 1024;
+#else
+constexpr int MAXM = 64;
+#endif
+constexpr int E = 5120, FF = 2304, NL = 8, CAP = MAXM * 6;
 constexpr float kClamp = 10.0f;   // Block::clamp_exp default
 constexpr int kMs[] = {1, 4, 6, 16, 64};
 
@@ -803,7 +816,7 @@ void check_mxfp4_cpu(Gpu& c, const Bank& g, const Bank& u, const Bank& d, const 
     g_exact += int(nc);
 }
 
-void gpu_moe(DeviceContext& dev) {
+[[maybe_unused]] void gpu_moe(DeviceContext& dev) {
     Gpu c(dev);
     auto& q = c.q;
     const std::vector<Hit> all_hits[5] = {make_hits(1), make_hits(4), make_hits(6), make_hits(16), make_hits(64)};
@@ -909,7 +922,7 @@ uint16_t f32_to_bf16(float f) {
 }
 float bf16_to_f32(uint16_t h) { return std::bit_cast<float>(uint32_t(h) << 16); }
 
-void gpu_bf16(DeviceContext& dev) {
+[[maybe_unused]] void gpu_bf16(DeviceContext& dev) {
     namespace rg = b70::w22w_bf16_region;
     auto& q = dev.q;
     check(rg::bf16_dense_xmx_enabled(), "B70_DSV41_BF16_DENSE_XMX defaults on");
@@ -1017,6 +1030,42 @@ void gpu_bf16(DeviceContext& dev) {
                 min_xmx_cos);
 }
 
+#ifdef B70_DSV41_WIDE_TEST
+void wide_banks(DeviceContext& dev) {
+    Gpu c(dev);
+    auto& q = c.q;
+    for (const Combo& k : kCombos) {
+        if (k.d != GGML_MXFP4) continue;
+        const Bank g(q, k.g, FF, E), u(q, k.u, FF, E), d(q, k.d, E, FF);
+        for (const int m : {513, 1023, 1024}) {
+            auto hits = make_hits(m);
+            if (m == 1024) {
+                hits.clear();
+                for (int t = 0; t < m; ++t)
+                    for (int route = 0; route < 6; ++route)
+                        hits.push_back({t, route, (t * 3 + route * 5) % NL, 0.125f * (1 + route)});
+            }
+            const int n = int(hits.size());
+            q.memset(c.out.p, 0xff, size_t(n) * E * 4);
+            run_bank(c, g, u, d, false, hits.data(), n, m, c.x.p, c.out.p);
+            const auto got = read(q, c.out.p, size_t(n) * E);
+            // Reference two ordinary 512-token banks, splitting even an odd-length batch at row 512.
+            const int first = 512 * (n / m);
+            for (int j = first; j < n; ++j) hits[size_t(j)].token_idx -= 512;
+            q.memset(c.out.p, 0x5a, size_t(n) * E * 4);
+            run_bank(c, g, u, d, false, hits.data(), first, 512, c.x.p, c.out.p);
+            q.wait_and_throw();
+            run_bank(c, g, u, d, false, hits.data() + first, n - first, m - 512,
+                     c.x.p + size_t(512) * E, c.out.p + size_t(first) * E);
+            const auto ref = read(q, c.out.p, size_t(n) * E);
+            check(first_diff(got.data(), ref.data(), got.size()) == got.size(), "wide routed output");
+            check(std::all_of(got.begin(), got.end(), [](float x) { return std::isfinite(x); }), "finite wide output");
+            std::printf("WIDE_MOE %s M=%d hits=%d floats=%zu memcmp=0\n", k.tag, m, n, got.size());
+        }
+    }
+}
+#endif
+
 void gpu_main() {
     const char* mask = std::getenv("ZE_AFFINITY_MASK");
     const char* sel = std::getenv("ONEAPI_DEVICE_SELECTOR");
@@ -1031,8 +1080,12 @@ void gpu_main() {
     std::printf("GPU Card %s PCI %s %s\n", card.c_str(), pci.c_str(),
                 device.get_info<sycl::info::device::name>().c_str());
     DeviceContext dev(device, std::stoi(card));
+#ifdef B70_DSV41_WIDE_TEST
+    wide_banks(dev);
+#else
     gpu_moe(dev);
     gpu_bf16(dev);
+#endif
     dev.q.wait_and_throw();
     std::printf("GPU_PASS checks=%d exact=%d\n", g_checks, g_exact);
 }

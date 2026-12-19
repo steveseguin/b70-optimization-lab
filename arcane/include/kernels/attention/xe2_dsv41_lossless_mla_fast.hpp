@@ -87,6 +87,7 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
 }
 } // namespace b70::dsv41_attn
 #else
+#include "dsv41_prompt_tiles.hpp"
 
 namespace b70::dsv41_attn {
 static_assert(kHeads == 64 && kTopK == 512, "DSV41 MLA host-only selector constants must match xe2_dsv41_attn.hpp");
@@ -1246,6 +1247,37 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
 #endif
     return true;
 #endif
+}
+
+// Keep the compressor and Lightning selection at full width. Tile just
+// the ordered ring updates. Later tiles retain the same compressed base.
+inline void attend_and_update_window_tiled(
+    sycl::queue& q, RawWindowCache& cache, const float* queries, const float* kv, const float* sinks,
+    const sycl::half* comp, const int32_t* selected, int ks, int pos0, int M, int ratio,
+    sycl::half* scratch, float* output, bool prefer_fast, bool fast_rope, bool fuse_derope) {
+    if (M > dsv41_prompt_tiles::kTileRows) {
+        const auto end = detail::end_pos(pos0, M);
+        detail::require(ks >= 0 && ks <= kTopK && ratio >= 0 && ratio <= 2, "Invalid tiled MLA");
+        const size_t n = size_t(M) * kHeads * kHeadDim;
+        const int span = ratio && ks ? end / ratio : 0;
+        detail::check_buffers({{cache.ring_f16, kSwa * kHeadDim}, {scratch, (size_t(M) + kSwa) * kHeadDim},
+                               {output, n}},
+                              {{queries, n}, {kv, size_t(M) * kHeadDim}, {sinks, kHeads},
+                               {comp, size_t(span) * kCompRowHalfs}, {selected, ratio ? size_t(M) * ks : 0}});
+    }
+    const bool ok = dsv41_prompt_tiles::submit(M, [&](int off, int rows) {
+        const size_t start = size_t(off) * kHeads * kHeadDim;
+        auto* topk = ratio && ks && selected ? selected + size_t(off) * ks : nullptr;
+        const auto* latent = kv + size_t(off) * kHeadDim;
+        if (!(prefer_fast && try_launch_attend_and_update_window_lossless_fast(
+                q, cache, queries + start, latent, sinks, comp, topk, ks, pos0 + off, rows, ratio,
+                scratch, output + start, fast_rope))) {
+            attend_and_update_window(q, cache, queries + start, latent, sinks, comp, topk, ks, pos0 + off, rows,
+                                     ratio, scratch, output + start, fast_rope, fuse_derope);
+        }
+        return true;
+    });
+    detail::require(ok, "Invalid DeepSeek attention width");
 }
 
 } // namespace b70::dsv41_attn

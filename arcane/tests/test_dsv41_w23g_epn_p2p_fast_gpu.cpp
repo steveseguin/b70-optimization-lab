@@ -348,18 +348,18 @@ void test_guards() {
         CHECK(ep::ep6_direct_hits_readable(ok, 0, all) && !ep::ep6_direct_hits_readable(bad, 0, all));
         // The real route plan reaches the bound through one hot rank: 1365 x 6 = 8190 hits vs 1366 x 6 = 8196.
         const auto place = Dsv41PlacementPlan::make_uniform(2);
-        for (int M : {1365, 1366}) {
+        for (int M : {513, 1023, 1024, 1365, 1366}) {
             std::vector<int32_t> ids(size_t(M) * ep::kTopK, place.target_exp_offset[1]);
             std::vector<float> w(ids.size(), 1.0f);
             const auto plan = ep::build_epn_route_plan(place, ids.data(), w.data(), M, false);
-            CHECK(ep::epn_direct_combine_ok(plan, 2, 0, all) == (M == 1365));
-            if (M == 1365) {
+            CHECK(ep::epn_direct_combine_ok(plan, 2, 0, all) == (M <= 1365));
+            if (M <= 1365) {
                 std::vector<uint16_t> map(size_t(M) * ep::kTopK);
                 ep::build_direct_slot_map<ep::kTopK>(plan, map.size(), map.data());
-                CHECK(map.back() == uint16_t(1u | (8189u << 3)));
+                CHECK(map.back() == uint16_t(1u | ((map.size() - 1) << 3)));
             }
         }
-        g_guard_cases += 7;
+        g_guard_cases += 10;
     }
     // Staged owner<-peer edges: an active staged peer blocks the direct combine, an inactive one does not.
     {
@@ -568,14 +568,19 @@ public:
     }
 
     // Hit boundary on one hot peer: 8190 hits (direct, uploaded map) vs 8196 (13-bit guard -> gather).
-    void hit_bound() {
-        const int n = 2, maxM = 1366;
-        std::vector<sycl::queue*> qs{shared_q_[0].get(), shared_q_[1].get()};
+    // The four-rank run forces host staging. A 1024 x 5120 FP32 input
+    // spans 20 MiB, exceeding the 16 MiB host transfer tile.
+    void hit_bound(bool staged) {
+        const int n = staged ? 4 : 2, maxM = staged ? 1024 : 1366;
+        const auto mode = staged ? EpP2pMode::Off : EpP2pMode::Auto;
+        std::vector<sycl::queue*> qs;
+        for (int r = 0; r < n; ++r)
+            qs.push_back(staged ? own_q_[size_t(r)].get() : shared_q_[size_t(r)].get());
         const auto place = Dsv41PlacementPlan::make_uniform(n);
         setenv("B70_DSV41_EPN_FAST", "1", 1);
-        Dsv41EpComm fast(qs, place, maxM, 16, 64, EpP2pMode::Auto, false);
+        Dsv41EpComm fast(qs, place, maxM, 16, 64, mode, false);
         setenv("B70_DSV41_EPN_FAST", "0", 1);
-        Dsv41EpComm slow(qs, place, maxM, 16, 64, EpP2pMode::Auto, false);
+        Dsv41EpComm slow(qs, place, maxM, 16, 64, mode, false);
         unsetenv("B70_DSV41_EPN_FAST");
         std::vector<RankDev> rd(static_cast<size_t>(n));
         const size_t f = size_t(maxM) * D, hits = size_t(maxM) * ep::kTopK;
@@ -592,13 +597,24 @@ public:
         }
         SplitMix64 rng{0x8192u};
         long bad = 0;
-        for (int M : {1365, 1366})
-            bad += run_case<ep::kTopK>(fast, slow, place, rd, M, true, 1, true, 0, rng);
-        const auto& a = fast.epn_fast_stats();
-        std::printf("HIT_BOUND M=1365,1366 hits=8190,8196 mismatches=%ld fast[direct_map=%llu gather=%llu fast_x=%llu]\n",
-                    bad, (unsigned long long)a.direct_map, (unsigned long long)a.gather,
-                    (unsigned long long)a.fast_x);
-        CHECK(a.direct_map == 1 && a.gather == 1 && a.fast_x == 2 && a.direct_inline == 0);
+        if (staged) {
+            CHECK(fast.p2p_edge_count() == 0 && slow.p2p_edge_count() == 0);
+            CHECK(!fast.epn_direct_enabled() && !slow.epn_direct_enabled());
+            for (int M : {513, 1023, 1024})
+                for (int pattern : {0, 1})
+                    bad += run_case<ep::kTopK>(fast, slow, place, rd, M, true, pattern, true, 0, rng);
+            std::printf("WIDE_STAGED n=4 M=513,1023,1024 patterns=2 mismatches=%ld\n", bad);
+            const auto& a = fast.epn_fast_stats();
+            CHECK(a.fast_x == 0 && a.direct_inline == 0 && a.direct_map == 0);
+        } else {
+            for (int M : {513, 1023, 1024, 1365, 1366})
+                bad += run_case<ep::kTopK>(fast, slow, place, rd, M, true, 1, true, 0, rng);
+            const auto& a = fast.epn_fast_stats();
+            std::printf("HIT_BOUND M=513,1023,1024,1365,1366 hits=3078,6138,6144,8190,8196 mismatches=%ld fast[direct_map=%llu gather=%llu fast_x=%llu]\n",
+                        bad, (unsigned long long)a.direct_map, (unsigned long long)a.gather,
+                        (unsigned long long)a.fast_x);
+            CHECK(a.direct_map == 4 && a.gather == 1 && a.fast_x == 5 && a.direct_inline == 0);
+        }
         for (auto& b : rd) {
             sycl::free(b.x, *b.q);
             sycl::free(b.shexp, *b.q);
@@ -753,7 +769,8 @@ void run_gpu() {
         for (EpP2pMode mode : {EpP2pMode::Auto, EpP2pMode::Off}) gate.topology(n, mode, n, true);
     gate.topology(4, EpP2pMode::Auto, 2, true);   // mixed: 0<->1 P2P, every edge touching 2 or 3 staged
     gate.topology(6, EpP2pMode::Auto, 6, false);  // sequential ranks (B70_DSV41_EPN_PARALLEL_RANKS=0)
-    gate.hit_bound();
+    gate.hit_bound(false);
+    gate.hit_bound(true);
     gate.abba();
     std::printf("GPU exchanges=%ld memcmp_cpu=%ld memcmp_fast_slow=%ld cb_calls=%ld cb_order=%ld mismatches=%ld\n",
                 g_tot.exchanges, g_tot.memcmp_cpu, g_tot.memcmp_fast_slow, g_tot.cb_calls, g_tot.cb_order,

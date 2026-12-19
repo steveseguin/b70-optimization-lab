@@ -52,6 +52,34 @@ bool env_on(const char* name) {
 }
 
 void host_checks() {
+    std::array<float, 1024 * 7> src{};
+    std::array<float, 1024 * 11> dst{};
+    std::array<float, 1024 * 3> aux{};
+    for (int n = 1; n <= 1024; ++n) {
+        pfs::SlicePlan plan{n, 8, src.data(), dst.data(), 7, 11, aux.data(), 3};
+        int off = 0, calls = 0;
+        require(plan.run_prefill([&](const float* x, float* y, float* kv, int m) {
+            require(x == src.data() + off * 7 && y == dst.data() + off * 11 && kv == aux.data() + off * 3,
+                    "tile pitches");
+            require(m <= 512 && m >= (n > 512 ? 256 : 1), "tile size");
+            ++calls;
+            off += m;
+            return true;
+        }), "valid tiles");
+        require(off == n && calls == 1 + (n > 512), "tile coverage");
+    }
+    pfs::SlicePlan plan{513, 8, src.data(), dst.data(), 7, 11};
+    auto decline = [](const float*, float*, float*, int) { return false; };
+    require(!plan.run_prefill(decline), "early decline");
+    bool partial = false;
+    try {
+        plan.run_prefill([&](const float* x, float*, float* kv, int) { return !kv && x == src.data(); });
+    } catch (const std::logic_error&) { partial = true; }
+    require(partial, "partial dispatch cannot fall back");
+    for (int n : {-1, 0, 1025}) {
+        plan.total_rows = n;
+        require(!plan.run_prefill([](const float*, float*, float*, int) { return true; }), "reject bad width");
+    }
     constexpr uintptr_t T = uintptr_t(1) << 40;
     constexpr uintptr_t W = T, W2 = 2 * T, X = 3 * T, Y = 4 * T, Y2 = 5 * T;
     for (int M : {9, 16, 17, 255, 512}) {
@@ -217,9 +245,14 @@ constexpr FamInfo kFam[NFAM] = {
     {"q5k_wq_b", GGML_Q5_K, 32768, 0, 1280, 1280, 32768, 0, 0},
     {"q5k_shexp", GGML_Q5_K, 2304, 2304, 5120, 5120, 2304, 0, 3},
 };
-constexpr int MAXM = 512;
 constexpr float LIMIT = 10.0f;
+#ifdef B70_DSV41_WIDE_TEST
+constexpr int MAXM = 1024;
+constexpr std::array PARITY_M{513, 641, 1023, 1024};
+#else
+constexpr int MAXM = 512;
 constexpr std::array PARITY_M{9, 16, 17, 32, 37, 64, 255, 256, 511, 512};
+#endif
 constexpr std::array ABBA_M{9, 16, 32, 64, 128, 256, 512};
 constexpr size_t RING_BYTES = size_t(256) << 20;
 

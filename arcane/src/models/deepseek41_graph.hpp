@@ -201,7 +201,7 @@ inline constexpr int kHc = 4, kStream = kHc * kEmbd, kMix = (2 + kHc) * kHc;
 inline constexpr int kEngramCols = 24, kEngramWidth = 256, kEngramIn = kEngramCols * kEngramWidth;
 inline constexpr int kEngramOut = (kHc + 1) * kEmbd;
 inline constexpr int kSwa = 128, kTopKRows = 512, kCandBlock = 8, kCandTopKBlocks = 2048, kCandSource = 20;
-inline constexpr int kDefaultChunk = 512, kMaxChunk = 512;
+inline constexpr int kDefaultChunk = 512, kMaxChunk = dsv41_prompt_tiles::kMaxRows;
 // Wave-22U: kRanks / kLocalExperts describe the measured EP6 layout; a run uses 1..kMaxRanks cards and each rank
 // owns Dsv41PlacementPlan::target_experts(r) <= kExperts routed experts.
 inline constexpr int kMaxRanks = dsv41_ep::kMaxEpRanks;
@@ -1318,6 +1318,7 @@ class DeepSeek41Graph final : public ModelGraph {
     std::array<dsv41_ep::Ep6BlockPlacement, dsv41_ep::kNumBlocks> placements_;
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> route_trace_{nullptr, &std::fclose};
     std::mutex route_trace_mutex_;
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> serial_trace_{nullptr, &std::fclose};
     bool fused_routed_hits = true, group_routed_hits = true, uniform_cnt_hits = true, fuse_k23_hits = true,
          hits_hist = false, ep_profile = false;
     int gpu_plan_groups = 0;
@@ -3251,6 +3252,12 @@ class DeepSeek41Graph final : public ModelGraph {
         } else {
             placements_.fill(dsv41_ep::make_identity_placement());
         }
+        if (const char* path = std::getenv("B70_DSV41_SERIAL_TRACE"); path && *path) {
+            if (dspark_header_ || lookup_draft_k_)
+                throw std::invalid_argument("DeepSeek41: serial tracing requires target-only decoding");
+            serial_trace_.reset(std::fopen(path, "wbx"));
+            if (!serial_trace_) throw std::runtime_error("DeepSeek41: cannot create serial trace");
+        }
         const char* rtrace = std::getenv("B70_DSV41_ROUTE_TRACE");
         if (rtrace && *rtrace) {
             // Exclusive creation prevents truncating a mapped shard or a previous capture.
@@ -3562,9 +3569,17 @@ public:
         if (max_ctx <= 0) throw std::invalid_argument("DeepSeek41: invalid context limit");
         const char* mc_env = std::getenv("B70_DSV41_MAX_CHUNK");
         explicit_max_chunk_ = mc_env && *mc_env != '\0';
-        max_chunk = std::clamp(env_int("B70_DSV41_MAX_CHUNK", kDefaultChunk), 1, kMaxChunk);
-        max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
+        // Preserve the 512-row cap everywhere except an explicit EP2/4 cold-offload trial.
+        const char* xeh = std::getenv("B70_DSV41_XEH_PATH");
         row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
+        const char* load = std::getenv("B70_DSV41_XEH_LOAD");
+        const char* save = std::getenv("B70_DSV41_XEH_SAVE");
+        const bool wide = (cards.size() == 2 || cards.size() == 4) && xeh && std::string_view(xeh) == "off" &&
+                          !(load && *load) && !(save && *save) &&
+                          initial_mode.value_or(QualityMode::Lossless) == QualityMode::Lossless &&
+                          row_invariant && env_flag("B70_DSV41_OFFLOAD_WIDE", false);
+        max_chunk = std::clamp(env_int("B70_DSV41_MAX_CHUNK", kDefaultChunk), 1, wide ? kMaxChunk : kDefaultChunk);
+        max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
         lossless_dual_shexp_ = env_flag("B70_DSV41_LOSSLESS_DUAL_SHEXP", true);
         balanced_fused_hits = env_flag("B70_DSV41_BALANCED_FUSED_HITS", true);
         balanced_moe_dpas_ = env_flag("B70_DSV41_BALANCED_MOE_DPAS", true);
@@ -3621,6 +3636,8 @@ public:
 
     ~DeepSeek41Graph() override {
         print_block_profile();
+        if (serial_trace_ && std::fclose(serial_trace_.release()) != 0)
+            std::fprintf(stderr, "[DeepSeek41] ERROR: failed to flush serial trace\n");
         if (route_trace_ && std::fclose(route_trace_.release()) != 0)
             std::fprintf(stderr, "[DeepSeek41] ERROR: failed to flush route trace\n");
         if (n_chunks && (ep_comm || epn_comm_)) {
@@ -4673,14 +4690,10 @@ private:
                     &rk.mla_splitk_ws, use_splitk);
             }
         } else {
-            if (!(lossless_mla_hgroup_ && !dense_xmx_packed_ && row_invariant && verify_rows_ == 0 &&
-                  dsv41_attn::try_launch_attend_and_update_window_lossless_fast(
-                      q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
-                      rk.win_scratch, rk.attn, fast_rope_))) {
-                dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk,
-                                                     ks, pos0, M, b.ratio, rk.win_scratch, rk.attn, fast_rope_,
-                                                     lossless_fuse_derope_);
-            }
+            dsv41_attn::attend_and_update_window_tiled(
+                q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
+                rk.win_scratch, rk.attn, lossless_mla_hgroup_ && !dense_xmx_packed_ && row_invariant && verify_rows_ == 0,
+                fast_rope_, lossless_fuse_derope_);
         }
         profile_end(q, bp_.mla_attn_s);
         project_attn_out(q, b.wo_a, b.wo_b, rk, M, mla_packed);
@@ -4984,7 +4997,7 @@ private:
                         rk.ex_a_batch, dst, pack, slice, n_local, kEmbd, kFf,
                         group_routed_hits, uniform_cnt_hits, out_slots, out_rows);
                 };
-                if (lossless_hits_mr_ && lossless_hits_mr_pf_ && group_routed_hits && fuse_down &&
+                if (M <= kDefaultChunk && lossless_hits_mr_ && lossless_hits_mr_pf_ && group_routed_hits && fuse_down &&
                     row_invariant && (verify_rows_ == 0) && n_hits > kDsv41HitPackMax &&
                     n_hits <= mr::kMaxPrefillHits && rk.ex_a_batch &&
                     rk.ex_a_batch_floats >= size_t(n_hits) * kFf &&
@@ -5954,9 +5967,9 @@ private:
                                      "restart the engine");
         if (!state_valid)
             throw std::runtime_error("DeepSeek41: the sequence state is invalid after a failed chunk; reset() first");
-        if (!tokens || M <= 0 || M > max_chunk || M > max_ctx - cur_pos)
+        if (!tokens || M <= 0 || M > forward_capacity() || M > max_ctx - cur_pos)
             throw std::invalid_argument("DeepSeek41: invalid chunk (M=" + std::to_string(M) + ", max " +
-                                        std::to_string(max_chunk) + ") or context limit exceeded (pos " +
+                                        std::to_string(forward_capacity()) + ") or context limit exceeded (pos " +
                                         std::to_string(cur_pos) + " of " + std::to_string(max_ctx) + ")");
         for (int m = 0; m < M; ++m)
             if (tokens[m] < 0 || tokens[m] >= kVocab) throw std::out_of_range("DeepSeek41: token outside vocabulary");
@@ -6021,6 +6034,29 @@ private:
         return causal_cone_blocks(prefill_future_tokens_, cone_width_);
     }
 
+    // Serial parity probe. The bytes are independent of prompt chunk boundaries:
+    // newly committed source-20 rows (including the index keys), followed by
+    // the complete next-token scores only where a prediction was requested.
+    // A draft can revisit positions, so it cannot produce this trace.
+    void record_serial_rows(int pos0, int M, int head_rows, bool verify) {
+        using namespace dsv41_graph_detail;
+        if (verify || dspark || head_rows < 0 || head_rows > 1 ||
+            last_commit20.first_row != pos0 || last_commit20.num_rows != M)
+            throw std::logic_error("DeepSeek41: serial trace requires contiguous rows and no draft");
+        auto append = [&](int rank, const void* src, size_t bytes) {
+            std::vector<unsigned char> host(bytes);
+            auto& q = devs[size_t(rank)].q;
+            q.memcpy(host.data(), src, bytes);
+            q.wait_and_throw();
+            if (std::fwrite(host.data(), 1, bytes, serial_trace_.get()) != bytes)
+                throw std::runtime_error("DeepSeek41: serial trace write failed");
+        };
+        constexpr size_t row = dsv41_attn::kCompRowHalfs;
+        append(blocks[kCandSource].owner, sources[kCandSource].rows_f16 + size_t(pos0) * row,
+               size_t(M) * row * sizeof(sycl::half));
+        if (head_rows) append(head_rank_, ranks[size_t(head_rank_)].logits, size_t(kVocab) * sizeof(float));
+    }
+
     // One target pass over tokens[0, M) at positions cur_pos .. cur_pos + M - 1; cur_pos is advanced by the caller.
     // head_rows: 0, 1 (last row) or M (verify). A verify pass forces exact rows, saves its rollback state and leaves the
     // DSpark rings to the caller (only the accepted prefix is injected). Fails closed.
@@ -6077,6 +6113,7 @@ private:
                 dspark->inject_taps(taps[0], taps[1], taps[2], pos0 + tap_first_, tap_rows_);
             for (auto& d : devs) d.q.wait_and_throw();
             if (ep_comm) ep_comm->on_all_queues_synced_check_health();
+            if (serial_trace_) record_serial_rows(pos0, M, head_rows, verify);
             if (block_profile_) {
                 ++bp_.forward_calls;
                 bp_.tokens += M; // processed rows, including rejected verification rows
@@ -6516,11 +6553,11 @@ public:
     void set_prefill_future_tokens(int n_future_tokens) override { prefill_future_tokens_ = std::max(0, n_future_tokens); }
     int mtp_draft_count() const override { return dspark ? dspark_k_ : lookup_draft_k_; }
     const char* spec_kind() const override { return dspark ? "dspark" : (lookup_draft_k_ ? "lookup" : "none"); }
-    bool supports_prompt_lookup() const override { return !dspark; }
+    bool supports_prompt_lookup() const override { return !dspark && !serial_trace_; }
     bool set_runtime_option(const std::string& key, int val) override {
         if ((key != "lookup" && key != "prompt_lookup") || val < 0 || val >= dsv41_graph_detail::kLinearVerifyMax)
             return false;
-        if (dspark) return val == 0;  // the independent copy-first policy stays attached to DSpark
+        if (dspark || serial_trace_) return val == 0;  // copy-first stays attached to DSpark
         if (val != lookup_draft_k_) {
             lookup_.configure(val, 3, max_ctx);  // rebuild lazily from the committed prefix
             lookup_draft_k_ = val;
@@ -6531,8 +6568,14 @@ public:
     bool supports_json_schema() const override { return true; }
     int current_pos() const override { return cur_pos; }
     int slot_ctx_limit() const override { return max_ctx; }
+    // Balanced encodes the width in 10 cache-key bits. A running session can
+    // switch mode on reset, so cap direct forward calls and prefill together.
+    int forward_capacity() const noexcept {
+        if (row_invariant && !balanced_mode_ && cold_offload()) return max_chunk;
+        return std::min(max_chunk, dsv41_graph_detail::kDefaultChunk);
+    }
     int effective_prefill_chunk() const noexcept {
-        return dsv41_graph_detail::prefill_width(prefill_chunk_env_, max_chunk);
+        return dsv41_graph_detail::prefill_width(prefill_chunk_env_, forward_capacity());
     }
     int max_prefill_chunk() const override { return effective_prefill_chunk(); }
     int active_moe_top_k() const override { return speed_mode_ ? speed_topk_ : cfg.expert_used_count; }
@@ -6634,6 +6677,8 @@ public:
         const size_t width = size_t(std::clamp(max_chunk_in, 1, chunk_cap));
         const bool sampling = sampling_active() || json_active();
         const size_t lookup_n = sampling ? n - 1 : n;  // recompute the last row with the current sampler/schema
+        if (serial_trace_ && hc.active(1))
+            throw std::invalid_argument("DeepSeek41: disable prefix caching for complete serial traces");
         if (speed_mode_) {
             if (cached_speed_delta_ && *cached_speed_delta_ != speed_delta_) hc.invalidate();
             cached_speed_delta_ = speed_delta_;

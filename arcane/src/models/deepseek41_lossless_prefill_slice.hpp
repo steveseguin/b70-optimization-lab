@@ -19,6 +19,7 @@
 // B70_DSV41_KQUANT_PF_STANDALONE (standalone kernel tests only) also drops
 // xe2_dsv41_woa_strided.hpp (Q5_K wo_a is then rejected) and xe2_gemv.hpp.
 #include "dispatch_m.hpp"
+#include "dsv41_prompt_tiles.hpp"
 #include "gguf.hpp"
 #include "xe2_dsv41_lossless_q8_0.hpp"
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY
@@ -217,6 +218,14 @@ struct SlicePlan {
     float* kv = nullptr;
     int kv_pitch = 0;
 
+    // valid_buffers checked the complete span before the first tile.
+    template<class Fn>
+    bool run_prefill(Fn&& launch) const {
+        return dsv41_prompt_tiles::submit(total_rows, [&](size_t off, int rows) {
+            return launch(x + off * x_pitch, y + off * y_pitch, kv ? kv + off * kv_pitch : nullptr, rows);
+        });
+    }
+
     // Only a rejected plan returns false. Never ask the caller to fall back
     // over already submitted rows if a kernel's contract changes.
     template<class Fn>
@@ -370,7 +379,9 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
         return true;
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY
     if (type == GGML_Q6_K && plan.total_rows && kpf::selected(kpf::Family::q6k_wo_a, M) &&
-        dsv41_lossless_q6k::try_launch_dsv41_lossless_prefill_strided_woa_q6k(q, w, attn, cat, M))
+        plan.run_prefill([&](const float* a, float* c, float*, int rows) {
+            return dsv41_lossless_q6k::try_launch_dsv41_lossless_prefill_strided_woa_q6k(q, w, a, c, rows);
+        }))
         return true;
 #endif
     return plan.run([&](const float* a, float* c, float*, int s) {
@@ -401,7 +412,10 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
         return true;
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY
     if (gate_type == GGML_Q5_K && plan.total_rows && kpf::selected(kpf::Family::q5k_shexp, M) &&
-        dsv41_lossless_shexp::try_launch_dsv41_lossless_prefill_dual_shexp_q5k(q, gate, up, x, sh_a, limit, M, FF, K))
+        plan.run_prefill([&](const float* in, float* out, float*, int rows) {
+            return dsv41_lossless_shexp::try_launch_dsv41_lossless_prefill_dual_shexp_q5k(
+                q, gate, up, in, out, limit, rows, FF, K);
+        }))
         return true;
 #endif
     return plan.run([&](const float* in, float* out, float*, int s) {
@@ -429,7 +443,9 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
         return true;
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY
     if (q_type == GGML_Q6_K && plan.total_rows && kpf::selected(kpf::Family::q6k_dual_qkv, M) &&
-        dsv41_lossless_q6k::try_launch_dsv41_lossless_prefill_dual_qkv_q6k(q, wq, wkv, x, qa, kv_raw, M))
+        plan.run_prefill([&](const float* in, float* a, float* kv, int rows) {
+            return dsv41_lossless_q6k::try_launch_dsv41_lossless_prefill_dual_qkv_q6k(q, wq, wkv, in, a, kv, rows);
+        }))
         return true;
 #endif
     return plan.run([&](const float* in, float* a, float* kv, int s) {
@@ -453,8 +469,12 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
         return kpf::detail::env_enabled() && q8pf::selected(q8pf::Family::wq_a, M) &&
                dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_wq_a_q8_0(q, w, x, y, M);
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY
+    const SlicePlan plan{M, 8, x, y, wq_a_k, wq_a_n};
     return kpf::selected(kpf::Family::q6k_wq_a, M) &&
-           dsv41_lossless_q6k::try_launch_dsv41_lossless_prefill_multirow_q6k(q, w, x, y, M, wq_a_n, wq_a_k);
+           plan.run_prefill([&](const float* in, float* out, float*, int rows) {
+               return dsv41_lossless_q6k::try_launch_dsv41_lossless_prefill_multirow_q6k(
+                   q, w, in, out, rows, wq_a_n, wq_a_k);
+           });
 #else
     return false;
 #endif
@@ -470,10 +490,12 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
         return true;
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY
     if (plan.total_rows && kpf::selected(kpf::multi_family(type, N, K), M) &&
-        (type == GGML_Q6_K
-             ? dsv41_lossless_q6k::try_launch_dsv41_lossless_prefill_multirow_q6k(q, w, x, y, M, N, K)
-             : type == GGML_Q5_K &&
-                   dsv41_lossless_q5k::try_launch_dsv41_lossless_prefill_multirow_q5k(q, w, x, y, M, N, K)))
+        plan.run_prefill([&](const float* in, float* out, float*, int rows) {
+            if (type == GGML_Q6_K)
+                return dsv41_lossless_q6k::try_launch_dsv41_lossless_prefill_multirow_q6k(q, w, in, out, rows, N, K);
+            return type == GGML_Q5_K &&
+                   dsv41_lossless_q5k::try_launch_dsv41_lossless_prefill_multirow_q5k(q, w, in, out, rows, N, K);
+        }))
         return true;
 #endif
     return plan.run([&](const float* in, float* out, float*, int s) {
