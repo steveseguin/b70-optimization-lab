@@ -26,12 +26,12 @@ struct MuseGlimmerProbe {
         // Verify that even one flipped high bit in that block disables the path.
         std::vector<uint32_t> h(36 * 257);
         for (size_t i = 0; i < h.size(); i += 36) h[i + 1] = h[i + 3] = 0x01010101u;
-        auto& q = g.dev_.q;
+        auto& q = g.devs_[0].q;
         DevWeight tiny;
         tiny.nbytes = h.size() * sizeof(uint32_t);
-        tiny.ptr = g.dev_.alloc_dev<uint8_t>(tiny.nbytes);
+        tiny.ptr = g.devs_[0].alloc_dev<uint8_t>(tiny.nbytes);
         tiny.type = GGML_Q4_K;
-        auto* bad = g.dev_.alloc_dev<uint32_t>(1);
+        auto* bad = g.devs_[0].alloc_dev<uint32_t>(1);
         q.memset(bad, 0, sizeof(*bad));
         for (uint32_t expected : {0u, 1u, 1u}) {
             q.memcpy(tiny.ptr, h.data(), tiny.nbytes).wait_and_throw();
@@ -43,20 +43,20 @@ struct MuseGlimmerProbe {
         }
         // All distinct matrix dimensions from the target. Use the normal
         // single-row launcher from this very image as the arithmetic oracle.
-        const auto& l = g.layers_.front();
+        const auto& l = g.ranks_[0].layers.front();
         std::mt19937 rng(551);
         std::vector<float> input(8 * 19968), result(8 * V), gold(8 * V);
         for (float& v : input) v = float(int32_t(rng())) / 1000000000.f;
-        q.memcpy(g.up_, input.data(), input.size() * sizeof(float)).wait_and_throw();
+        q.memcpy(g.ranks_[0].up, input.data(), input.size() * sizeof(float)).wait_and_throw();
         VerifyScope scope(true);
         size_t compared = 0;
         for (const DevWeight* w : {&l.wq, &l.wk, &l.wo, &l.ff_gate, &l.down,
                                    static_cast<const DevWeight*>(&g.head_)}) {
             for (int i = 0; i < 8; ++i)
-                launch_gemm(q, w->type, w->ptr, g.up_ + i * w->K, g.logits_ + i * w->N, w->N, w->K, 1);
+                launch_gemm(q, w->type, w->ptr, g.ranks_[0].up + i * w->K, g.logits_ + i * w->N, w->N, w->K, 1);
             q.memcpy(gold.data(), g.logits_, 8 * w->N * sizeof(float)).wait_and_throw();
             for (int m = 1; m <= 8; ++m) {
-                g.project(*w, g.up_, g.logits_, m);
+                g.project(q, *w, g.ranks_[0].up, g.logits_, m);
                 const int n = w->N * m;
                 q.memcpy(result.data(), g.logits_, n * sizeof(float)).wait_and_throw();
                 if (std::memcmp(result.data(), gold.data(), n * sizeof(float)) != 0)
@@ -79,7 +79,7 @@ struct MuseGlimmerProbe {
     }
 
     static void copy(MuseGlimmerGraph& g, float* out, int rows) {
-        g.dev_.q.memcpy(out, g.logits_, size_t(rows) * V * sizeof(float)).wait_and_throw();
+        g.devs_[0].q.memcpy(out, g.logits_, size_t(rows) * V * sizeof(float)).wait_and_throw();
         for (int j = 0; j < rows * V; ++j)
             if (!std::isfinite(out[j])) throw std::runtime_error("Non-finite logit");
     }

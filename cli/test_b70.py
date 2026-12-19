@@ -26,6 +26,44 @@ sys.path.insert(0, str(CLI_ROOT))
 from b70_cli import catalog, daemon, downloader, gguf, hardware, main, planner, tokenizer  # noqa: E402
 
 
+class TestRunEffort(unittest.TestCase):
+    def test_request_effort(self):
+        for level, interactive in ((None, False), ("none", False), ("low", True)):
+            flags = ["run", "fixture", "--port", "8901"]
+            if level is not None:
+                flags += ["--reasoning-effort", level]
+            if not interactive:
+                flags += ["--prompt", "one"]
+            args = main.build_parser().parse_args(flags)
+            plan = mock.Mock(model_id="fixture", backend="b70-universal", quality_warning=None)
+            worker = mock.Mock()
+            worker.ctxkeeper_url.return_value = "http://127.0.0.1:8901"
+            with (self.subTest(level=level), mock.patch.object(main, "_ensure_model_present"),
+                  mock.patch.object(main, "build_launch_plan", return_value=plan),
+                  mock.patch.object(main, "start_worker", return_value=worker),
+                  mock.patch.object(main, "stop_worker") as stop,
+                  mock.patch("builtins.input", side_effect=["one", "two", "/exit"]),
+                  mock.patch.object(urllib.request, "urlopen") as send,
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+                send.return_value.__enter__.return_value = [
+                    b'data: {"choices":[{"delta":{"content":"ok"}}]}\n', b'data: [DONE]\n',
+                ]
+                self.assertEqual(args.func(args), 0)
+                stop.assert_called_once_with(worker)
+                self.assertEqual(send.call_count, 2 if interactive else 1)
+                for i, call in enumerate(send.call_args_list):
+                    request = json.loads(call.args[0].data)
+                    self.assertEqual(request["messages"][-1]["content"], ("one", "two")[i])
+                    if level is None:
+                        self.assertNotIn("reasoning_effort", request)
+                    else:
+                        self.assertEqual(request["reasoning_effort"], level)
+
+    def test_no_conflicting_flags(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main.build_parser().parse_args(["run", "fixture", "--reasoning-effort", "low", "--no-thinking"])
+
+
 class TestSpeechAndSessionFlags(unittest.TestCase):
     def test_managed_tts_requires_script_and_forwards_session_options(self):
         flags = ["--tts-helper", "tts:kokoro@xpu:5", "--tts-helper-idle-ttl", "2.5",

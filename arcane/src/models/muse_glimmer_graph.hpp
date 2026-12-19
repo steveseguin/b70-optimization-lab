@@ -3,6 +3,7 @@
 // offsets and QK scale into its F32 weights. See the Dec 18 integration design.
 #include "gguf.hpp"
 #include "dense_tp_layout.hpp"
+#include "tp_row_gather.hpp"
 #include "dispatch_m.hpp"
 #include "prompt_lookup.hpp"
 #include "xe2_q4k_uniform.hpp"
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -36,8 +38,8 @@ struct Layout {
     int ff_start, ff_local;
 };
 
-// The down projection's K slices must end on Q4_K superblocks. At TP4 the
-// 78 blocks split 20/20/19/19, while each KV head is read by two ranks.
+// Preserve 256-column FF groups. At TP4 the 78 groups split 20/20/19/19,
+// and each KV head is read by two ranks. Every projection uses the full K.
 inline Layout layout(const ModelConfig& cfg, int tp, int rank) {
     const auto heads = compute_tp_layout(cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, tp);
     if (!heads || (tp != 1 && tp != 2 && tp != 4) || rank < 0 || rank >= tp ||
@@ -110,6 +112,19 @@ inline size_t validate_weights(const GGUFFile& file) {
     return bytes;
 }
 
+// The input embedding is replicated. Only rank zero owns the head and the
+// assistant. Each shard keeps full residual vectors and the associated norms.
+inline size_t shard_bytes(const ModelConfig& c, const Layout& shard, int tp, int rank) {
+    const auto& h = shard.heads;
+    const int E = c.n_embd;
+    auto matrix = [](int k, int n) { return ggml_row_bytes(GGML_Q4_K, k) * size_t(n); };
+    const size_t tables = matrix(E, c.vocab_size) * (rank == 0 ? 2 : 1) + (rank == 0 ? E * sizeof(float) : 0);
+    const size_t block = (4 * E + 2 * c.head_dim) * sizeof(float) +
+        2 * matrix(E, h.q_dim_loc) + 2 * matrix(E, h.kv_dim_loc) + matrix(h.q_dim_full, E / tp) +
+        2 * matrix(E, shard.ff_local) + matrix(c.n_ff, E / tp);
+    return tables + c.n_layers * block;
+}
+
 inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx) {
     size_t rows = 0;
     for (int l = 0; l < cfg.n_layers; ++l) rows += layer_plan(cfg, l, ctx).kv_rows;
@@ -162,19 +177,28 @@ class MuseGlimmerGraph final : public ModelGraph {
         sycl::half *keys, *values;
     };
 
+    struct Rank {
+        muse::Layout layout;
+        DevWeight embedding;
+        std::vector<Layer> layers;
+        float *x, *norm, *q, *k, *v, *gate, *attn, *ff_gate, *up, *full;
+        int32_t* tokens;
+    };
+
     ModelConfig cfg_;
-    int ctx_, pos_ = 0;
-    muse::Layout layout_;
+    int ctx_, pos_ = 0, tp_;
     gemma4_ring::Config ring_;
-    DeviceContext dev_;
-    DevWeight embedding_, head_;
-    float* output_norm_;
-    std::vector<Layer> layers_;
-    float *x_, *norm_, *q_, *k_, *v_, *gate_, *attn_, *ff_gate_, *up_, *logits_, *part_vals_;
-    int32_t *token_ids_, *part_ids_, *picks_;
+    std::vector<DeviceContext> devs_;
+    std::vector<Rank> ranks_;
+    // Release peer imports before DeviceContext frees the exported buffers.
+    std::unique_ptr<TpRowGather> gather_;
+    std::optional<TpColumnPlan> q_columns_, ff_columns_, out_columns_;
+    DevWeight head_;
+    float *output_norm_, *logits_, *part_vals_;
+    int32_t *part_ids_, *picks_;
     RuntimePromptLookup lookup_;
     int lookup_k_ = 0;
-    bool uniform_q4k_ = false;
+    bool uniform_q4k_ = false, uniform_prefill_ = false;
     std::unique_ptr<muse::df2::Assistant> assistant_;
     int spec_k_ = 0;
     bool spec_stats_ = false;
@@ -184,28 +208,22 @@ class MuseGlimmerGraph final : public ModelGraph {
     } stats_;
     std::vector<int32_t> history_;
 
-    static DeviceContext open(const GGUFFile& file, const std::vector<int>& cards, int ctx,
-                              bool q8, int slots, const muse::Layout& layout, const GGUFFile* draft, int spec_k) {
-        if (cards.size() != 1 || slots != 1 || q8)
-            throw std::invalid_argument("Muse: one card, one slot and FP16 KV required");
-        if (draft ? (spec_k < 1 || spec_k >= kVerifyChunkMax) : spec_k != 0)
-            throw std::invalid_argument("Muse: --spec 1..7 requires the DFlash-2 companion");
-        const size_t weights = muse::validate_weights(file) +
-            (draft ? muse::df2::validate(*draft) + muse::df2::extra_bytes(muse::kPrefill) : 0);
-#if defined(__linux__)
-        setenv("ZES_ENABLE_SYSMAN", "1", 0);
-#endif
-        const auto gpus = enumerate_intel_gpus();
-        const int card = cards.front();
-        if (card < 0 || size_t(card) >= gpus.size()) throw std::invalid_argument("Muse: invalid card");
-        DeviceContext d(gpus[card], card);
-        const auto& c = file.cfg;
-        const auto& h = layout.heads;
+    void preflight(int r, size_t assistant_bytes) {
+        auto& d = devs_[r];
+        const auto& c = cfg_;
+        const auto& shard = ranks_[r].layout;
+        const auto& h = shard.heads;
         const size_t activations = size_t(muse::kPrefill) * (2 * c.n_embd + 3 * h.q_dim_loc +
-                                                           2 * h.kv_dim_loc + 2 * layout.ff_local);
-        const size_t head = size_t(kVerifyChunkMax) * (c.vocab_size + 2 * kGemma4ArgmaxParts + 1);
-        const size_t need = weights + muse::kv_bytes(c, layout, ctx) +
-                            (activations + head + muse::kPrefill) * sizeof(float);
+                                                            2 * h.kv_dim_loc + 2 * shard.ff_local);
+        const size_t head = r == 0 ? size_t(kVerifyChunkMax) * (c.vocab_size + 2 * kGemma4ArgmaxParts + 1) : 0;
+        const size_t tp = gather_ ? size_t(muse::kPrefill) * (c.n_ff + 2 * ff_columns_->peak) : 0;
+        // Lazy per-device workspaces also count against the same limit.
+        // Split-K attention is capped. XMX uses two BF16 input planes and a
+        // float sum per 32 columns. The assistant's FC reads all five taps.
+        const size_t widest = assistant_bytes ? std::max(c.n_ff, muse::df2::features) : c.n_ff;
+        const size_t workspace = detail::kGqaSplitkRowCapFloats + muse::kPrefill * (widest + widest / 32);
+        const size_t need = muse::shard_bytes(c, shard, tp_, r) + muse::kv_bytes(c, shard, ctx_) +
+                            (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes;
         if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Muse requires in-order queues and free VRAM reporting "
                                      "(set ZES_ENABLE_SYSMAN=1 before SYCL initialization)");
@@ -213,44 +231,40 @@ class MuseGlimmerGraph final : public ModelGraph {
         const size_t reserve = d.total_mem() - d.vram_limit();
         const size_t available = std::min(d.vram_limit(), free > reserve ? free - reserve : size_t{0});
         if (need > available)
-            throw std::runtime_error("Muse: need " + std::to_string(need >> 20) + " MiB on card " +
-                                     std::to_string(card) + ", available " + std::to_string(available >> 20) +
+            throw std::runtime_error("Muse: need " + std::to_string(need >> 20) + " MiB on rank " +
+                                     std::to_string(r) + ", available " + std::to_string(available >> 20) +
                                      " MiB after reserve. Reduce --ctx.");
-        return d;
     }
 
-public:
-    MuseGlimmerGraph(const GGUFFile& file, const std::vector<int>& cards, int ctx, bool q8, int slots,
-                     const GGUFFile* draft = nullptr, int spec_k = 0)
-        : cfg_(file.cfg), ctx_(std::min(ctx > 0 ? ctx : 8192, cfg_.max_ctx_train)),
-          layout_(muse::layout(cfg_, static_cast<int>(cards.size()), 0)),
-          ring_{true, cfg_.swa_window, gemma4_ring::ring_cap(cfg_.swa_window)},
-          dev_(open(file, cards, ctx_, q8, slots, layout_, draft, spec_k)), spec_k_(spec_k) {
-        ring_.poison = gemma4_ring::parse_poison_old(std::getenv("B70_GEMMA4_SWA_RING_POISON_OLD"));
-        if (!draft)
-            set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
-        std::vector<uint8_t> stage(16u << 20);
+    bool load_rank(const GGUFFile& file, int r, std::vector<uint8_t>& stage) {
+        auto& d = devs_[r];
+        auto& a = ranks_[r];
+        const auto& h = a.layout.heads;
+        const auto rows = h.rows(r, false);
+        const int out = cfg_.n_embd / tp_;
         uint32_t* invalid = nullptr;
         if (env_flag("B70_MUSE_UNIFORM_Q4K", true)) {
-            invalid = dev_.alloc_dev<uint32_t>(1);
-            dev_.q.memset(invalid, 0, sizeof(*invalid));
+            invalid = d.alloc_dev<uint32_t>(1);
+            d.q.memset(invalid, 0, sizeof(*invalid));
         }
-        auto matrix = [&](const std::string& name) {
+        auto matrix = [&](const std::string& name, int start, int count) {
             const auto& t = file.require(name + ".weight");
-            DevWeight w = dev_.upload_weight(t, stage, t.file_ptr ? t.file_ptr : &file.file);
-            if (invalid) q4k_uniform::check(dev_.q, w, invalid);
+            if (start < 0 || count < 1 || size_t(start) + count > t.ne[1])
+                throw std::logic_error("Muse: invalid matrix shard for " + t.name);
+            DevWeight w = d.upload_weight_row_slice(t, start, count, stage, t.file_ptr ? t.file_ptr : &file.file);
+            if (invalid) q4k_uniform::check(d.q, w, invalid);
             return w;
         };
-        auto norm = [&](const std::string& name) { return dev_.upload_f32(file.require(name + ".weight")); };
-        // Leave Q4_K in its original GGUF layout throughout, including the lookup table.
-        embedding_ = matrix("token_embd");
-        head_ = matrix("output");
-        output_norm_ = norm("output_norm");
-        const auto& h = layout_.heads;
-        layers_.resize(cfg_.n_layers);
+        auto norm = [&](const std::string& name) { return d.upload_f32(file.require(name + ".weight")); };
+        a.embedding = matrix("token_embd", 0, cfg_.vocab_size);
+        if (r == 0) {
+            head_ = matrix("output", 0, cfg_.vocab_size);
+            output_norm_ = norm("output_norm");
+        }
+        a.layers.resize(cfg_.n_layers);
         for (int l = 0; l < cfg_.n_layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
-            Layer& w = layers_[l];
+            Layer& w = a.layers[l];
             w.plan = muse::layer_plan(cfg_, l, ctx_);
             w.attn_norm = norm(p + "attn_norm");
             w.q_norm = norm(p + "attn_q_norm");
@@ -258,51 +272,115 @@ public:
             w.post_attn_norm = norm(p + "post_attention_norm");
             w.ffn_norm = norm(p + "ffn_norm");
             w.post_ffw_norm = norm(p + "post_ffw_norm");
-            w.wq = matrix(p + "attn_q");
-            w.wk = matrix(p + "attn_k");
-            w.wv = matrix(p + "attn_v");
-            w.gate = matrix(p + "attn_gate");
-            w.wo = matrix(p + "attn_output");
-            w.ff_gate = matrix(p + "ffn_gate");
-            w.up = matrix(p + "ffn_up");
-            w.down = matrix(p + "ffn_down");
+            w.wq = matrix(p + "attn_q", rows.q, h.q_dim_loc);
+            w.wk = matrix(p + "attn_k", rows.k, h.kv_dim_loc);
+            w.wv = matrix(p + "attn_v", rows.v, h.kv_dim_loc);
+            w.gate = matrix(p + "attn_gate", rows.q, h.q_dim_loc);
+            w.wo = matrix(p + "attn_output", r * out, out);
+            w.ff_gate = matrix(p + "ffn_gate", a.layout.ff_start, a.layout.ff_local);
+            w.up = matrix(p + "ffn_up", a.layout.ff_start, a.layout.ff_local);
+            w.down = matrix(p + "ffn_down", r * out, out);
             const size_t elems = size_t(w.plan.kv_rows) * h.kv_dim_loc;
-            w.keys = dev_.alloc_dev<sycl::half>(elems);
-            w.values = dev_.alloc_dev<sycl::half>(elems);
+            w.keys = d.alloc_dev<sycl::half>(elems);
+            w.values = d.alloc_dev<sycl::half>(elems);
         }
-        if (invalid) {
-            uint32_t bad = 1;
-            dev_.q.memcpy(&bad, invalid, sizeof(bad)).wait_and_throw();
-            uniform_q4k_ = bad == 0;
+        uint32_t bad = 1;
+        if (invalid) d.q.memcpy(&bad, invalid, sizeof(bad)).wait_and_throw();
+        auto scratch = [&](int width) { return d.alloc_dev<float>(size_t(muse::kPrefill) * width); };
+        a.x = scratch(cfg_.n_embd);
+        a.norm = scratch(cfg_.n_embd);
+        a.q = scratch(h.q_dim_loc);
+        a.k = scratch(h.kv_dim_loc);
+        a.v = scratch(h.kv_dim_loc);
+        a.gate = scratch(h.q_dim_loc);
+        a.attn = scratch(h.q_dim_loc);
+        a.ff_gate = scratch(a.layout.ff_local);
+        a.up = scratch(a.layout.ff_local);
+        a.full = gather_ ? scratch(cfg_.n_ff) : nullptr;
+        a.tokens = d.alloc_dev<int32_t>(muse::kPrefill);
+        if (r == 0) {
+            logits_ = d.alloc_dev<float>(size_t(kVerifyChunkMax) * cfg_.vocab_size);
+            part_vals_ = d.alloc_dev<float>(kVerifyChunkMax * kGemma4ArgmaxParts);
+            part_ids_ = d.alloc_dev<int32_t>(kVerifyChunkMax * kGemma4ArgmaxParts);
+            picks_ = d.alloc_dev<int32_t>(kVerifyChunkMax);
         }
+        d.q.wait_and_throw();
+        return bad == 0;
+    }
+
+public:
+    MuseGlimmerGraph(const GGUFFile& file, const std::vector<int>& cards, int ctx, bool q8, int slots,
+                     const GGUFFile* draft = nullptr, int spec_k = 0)
+        : cfg_(file.cfg), ctx_(std::min(ctx > 0 ? ctx : 8192, cfg_.max_ctx_train)), tp_(int(cards.size())),
+          ring_{true, cfg_.swa_window, gemma4_ring::ring_cap(cfg_.swa_window)}, spec_k_(spec_k) {
+        if ((tp_ != 1 && tp_ != 2 && tp_ != 4) || slots != 1 || q8)
+            throw std::invalid_argument("Muse: one, two or four cards, one slot and FP16 KV required");
+        if (draft ? (spec_k < 1 || spec_k >= kVerifyChunkMax) : spec_k != 0)
+            throw std::invalid_argument("Muse: --spec 1..7 requires the DFlash-2 companion");
+        muse::validate_weights(file);
+        const size_t extra = draft ? muse::df2::validate(*draft) + muse::df2::extra_bytes(muse::kPrefill) : 0;
+        ring_.poison = gemma4_ring::parse_poison_old(std::getenv("B70_GEMMA4_SWA_RING_POISON_OLD"));
+        if (!draft)
+            set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
+#if defined(__linux__)
+        setenv("ZES_ENABLE_SYSMAN", "1", 0);
+#endif
+        const auto gpus = enumerate_intel_gpus();
+        std::array<int, 4> qs{}, ffs{}, outs{};
+        devs_.reserve(tp_);
+        ranks_.resize(tp_);
+        for (int r = 0; r < tp_; ++r) {
+            const int card = cards[r];
+            if (card < 0 || size_t(card) >= gpus.size() || std::count(cards.begin(), cards.end(), card) != 1)
+                throw std::invalid_argument("Muse: invalid or duplicate card");
+            const auto shard = ranks_[r].layout = muse::layout(cfg_, tp_, r);
+            qs[r] = shard.heads.q_dim_loc;
+            ffs[r] = shard.ff_local;
+            outs[r] = cfg_.n_embd / tp_;
+            devs_.emplace_back(gpus[card], card);
+        }
+        if (tp_ > 1) {
+            gather_ = std::make_unique<TpRowGather>();
+            q_columns_.emplace(tp_, qs);
+            ff_columns_.emplace(tp_, ffs);
+            out_columns_.emplace(tp_, outs);
+        }
+        for (int r = 0; r < tp_; ++r) preflight(r, r == 0 ? extra : 0);
+        std::vector<uint8_t> stage(16u << 20);
+        uniform_q4k_ = true;
+        for (int r = 0; r < tp_; ++r) uniform_q4k_ &= load_rank(file, r, stage);
+#ifndef B70_XE_LPG
+        uniform_prefill_ = uniform_q4k_ && env_flag("B70_XMX_PREFILL", true) &&
+                           env_flag("B70_MUSE_UNIFORM_PREFILL", true);
+#endif
+        std::fprintf(stderr, "[Muse] Q4_K prefill: %s\n", uniform_prefill_ ? "uniform (verified)" : "generic");
         std::fprintf(stderr, "[Muse] Q4_K decode: %s\n", uniform_q4k_ ? "uniform (verified)" : "generic");
-        auto scratch = [&](int width) { return dev_.alloc_dev<float>(size_t(muse::kPrefill) * width); };
-        x_ = scratch(cfg_.n_embd);
-        norm_ = scratch(cfg_.n_embd);
-        q_ = scratch(h.q_dim_loc);
-        k_ = scratch(h.kv_dim_loc);
-        v_ = scratch(h.kv_dim_loc);
-        gate_ = scratch(h.q_dim_loc);
-        attn_ = scratch(h.q_dim_loc);
-        ff_gate_ = scratch(layout_.ff_local);
-        up_ = scratch(layout_.ff_local);
-        token_ids_ = dev_.alloc_dev<int32_t>(muse::kPrefill);
-        logits_ = dev_.alloc_dev<float>(size_t(kVerifyChunkMax) * cfg_.vocab_size);
-        part_vals_ = dev_.alloc_dev<float>(kVerifyChunkMax * kGemma4ArgmaxParts);
-        part_ids_ = dev_.alloc_dev<int32_t>(kVerifyChunkMax * kGemma4ArgmaxParts);
-        picks_ = dev_.alloc_dev<int32_t>(kVerifyChunkMax);
         if (draft) {
-            muse::df2::Scratch scratch{x_, norm_, q_, k_, v_, gate_, attn_, ff_gate_, up_, logits_};
+            auto& a = ranks_[0];
+            // The assistant reuses rank zero's projection scratch. Its longest
+            // injection has kPrefill rows. Self-attention uses at most max_rows.
+            const auto& h = a.layout.heads;
+            if (h.q_dim_loc < muse::df2::kv_dim ||
+                h.q_dim_loc * muse::kPrefill < muse::df2::max_rows * muse::df2::q_dim ||
+                h.kv_dim_loc * muse::kPrefill < muse::df2::max_rows * muse::df2::kv_dim ||
+                a.layout.ff_local * muse::kPrefill < muse::df2::max_rows * muse::df2::ff)
+                throw std::logic_error("Muse: insufficient rank-zero workspace for DFlash-2");
+            muse::df2::Scratch scratch{a.x, a.norm, a.q, a.k, a.v, a.gate, a.attn, a.ff_gate, a.up, logits_};
             assistant_ = std::make_unique<muse::df2::Assistant>(
-                dev_, *draft, stage, scratch, embedding_, head_, uniform_q4k_, muse::kPrefill);
+                devs_[0], *draft, stage, scratch, a.embedding, head_, uniform_q4k_, muse::kPrefill);
+            devs_[0].q.wait_and_throw();
         }
-        dev_.q.wait_and_throw();
+        if (gather_) gather_->init(devs_, muse::kPrefill, ff_columns_->peak, cfg_.n_ff);
     }
 
     int current_pos() const override { return pos_; }
     int slot_ctx_limit() const override { return ctx_; }
     int max_prefill_chunk() const override { return muse::kPrefill; }
-    size_t total_vram_bytes() const override { return dev_.total_vram_bytes; }
+    size_t total_vram_bytes() const override {
+        size_t bytes = 0;
+        for (const auto& d : devs_) bytes += d.total_vram_bytes;
+        return bytes;
+    }
     bool supports_sampling() const override { return true; }
     bool supports_mtp() const override { return assistant_ != nullptr; }
     bool supports_prompt_lookup() const override { return !assistant_; }
@@ -325,6 +403,7 @@ public:
     }
     void reset() override {
         finish_request();
+        if (gather_) gather_->reset(devs_);
         if (assistant_) assistant_->reset();
         pos_ = ring_.hw = ring_.last_lo = 0;
         history_.clear();
@@ -377,36 +456,48 @@ private:
     void commit(const int32_t* tokens, int n) {
         if (assistant_) {
             assistant_->commit(pos_, n);
-            dev_.q.wait_and_throw();
+            devs_[0].q.wait_and_throw();
         }
         if (lookup_k_) history_.insert(history_.end(), tokens, tokens + n);
         pos_ += n;
     }
 
-    void project(const DevWeight& w, const float* src, float* dst, int M) {
+    void project(sycl::queue& queue, const DevWeight& w, const float* src, float* dst, int M,
+                 [[maybe_unused]] bool same_input = false) {
         if (uniform_q4k_ && verify_mode_on() && M <= 8 && verify_chunk_cap(M) == M)
-            return q4k_uniform::project(dev_.q, w, src, dst, M);
-        launch_gemm(dev_.q, w.type, w.ptr, src, dst, w.N, w.K, M);
+            return q4k_uniform::project(queue, w, src, dst, M);
+#ifndef B70_XE_LPG
+        if (uniform_prefill_ && !verify_mode_on() && M > 32)
+            return launch_gemm_xmx_dpas<GGML_Q4_K, 4, 8, false, true>(
+                queue, w.ptr, src, dst, w.N, w.K, M, nullptr, false, same_input);
+#endif
+        launch_gemm(queue, w.type, w.ptr, src, dst, w.N, w.K, M);
     }
 
-    void layer(const Layer& w, int M, int ring_pos) {
-        auto& queue = dev_.q;
-        const auto& h = layout_.heads;
+    void layer(int r, const Layer& w, int M, int ring_pos) {
+        auto& queue = devs_[r].q;
+        auto& a = ranks_[r];
+        const auto& h = a.layout.heads;
+        // In TP, write the local gated features directly into an exported
+        // phase. The second phase is available for this rank's output rows.
+        float* attn = gather_ ? gather_->partial(r) : a.attn;
         const int E = cfg_.n_embd, D = cfg_.head_dim;
-        launch_rmsnorm(queue, x_, w.attn_norm, norm_, M, E, cfg_.rms_eps);
-        project(w.wq, norm_, q_, M);
-        project(w.wk, norm_, k_, M);
-        project(w.wv, norm_, v_, M);
-        project(w.gate, norm_, gate_, M);
-        launch_head_rmsnorm(queue, q_, w.q_norm, M, h.h_local, D, cfg_.rms_eps);
-        launch_head_rmsnorm(queue, k_, w.k_norm, M, h.kv_local, D, cfg_.rms_eps);
+        launch_rmsnorm(queue, a.x, w.attn_norm, a.norm, M, E, cfg_.rms_eps);
+        // These four projections have identical M, K, source and tiling. On
+        // the uniform prefill path they reuse one in-order activation split.
+        project(queue, w.wq, a.norm, a.q, M);
+        project(queue, w.wk, a.norm, a.k, M, true);
+        project(queue, w.wv, a.norm, a.v, M, true);
+        project(queue, w.gate, a.norm, a.gate, M, true);
+        launch_head_rmsnorm(queue, a.q, w.q_norm, M, h.h_local, D, cfg_.rms_eps);
+        launch_head_rmsnorm(queue, a.k, w.k_norm, M, h.kv_local, D, cfg_.rms_eps);
         // RoPE always sees the logical position, never the physical ring offset.
         if (w.plan.uses_rope()) {
-            launch_rope(queue, q_, M, h.h_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
-            launch_rope(queue, k_, M, h.kv_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
+            launch_rope(queue, a.q, M, h.h_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
+            launch_rope(queue, a.k, M, h.kv_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
         }
         const int kv_pos = w.plan.window ? ring_pos : pos_;
-        launch_kv_write_f16(queue, k_, v_, w.keys, w.values, M, kv_pos, h.kv_local, D);
+        launch_kv_write_f16(queue, a.k, a.v, w.keys, w.values, M, kv_pos, h.kv_local, D);
         if (w.plan.window) {
             gemma4_ring::launch_mirror(queue, false, w.keys, w.values, nullptr, nullptr,
                                        kv_pos, M, ring_.cap, h.kv_dim_loc);
@@ -419,20 +510,33 @@ private:
         const int rows = verify_chunk_cap(M, 1);
         for (int m = 0; m < M; m += rows) {
             const size_t off = size_t(m) * h.q_dim_loc;
-            launch_gqa_attn_impl<false>(queue, q_ + off, w.keys, w.values, nullptr, nullptr, nullptr, nullptr,
-                                        attn_ + off, rows, kv_pos + m, h.h_local, h.kv_local, D,
+            launch_gqa_attn_impl<false>(queue, a.q + off, w.keys, w.values, nullptr, nullptr, nullptr, nullptr,
+                                        attn + off, rows, kv_pos + m, h.h_local, h.kv_local, D,
                                         1.0f / std::sqrt(float(D)), w.plan.window);
         }
-        launch_mul_sigmoid_gate(queue, attn_, gate_, size_t(M) * h.q_dim_loc);
-        project(w.wo, attn_, norm_, M);
-        prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, x_, norm_, w.post_attn_norm, nullptr,
+        launch_mul_sigmoid_gate(queue, attn, a.gate, size_t(M) * h.q_dim_loc);
+        if (gather_) {
+            gather_->gather(r, queue, *q_columns_, a.full, M);
+            project(queue, w.wo, a.full, gather_->partial(r), M);
+            gather_->gather(r, queue, *out_columns_, a.norm, M);
+        } else {
+            project(queue, w.wo, attn, a.norm, M);
+        }
+        prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_attn_norm, nullptr,
                                                         M, E, muse::kPostNormEps));
-        launch_rmsnorm(queue, x_, w.ffn_norm, norm_, M, E, cfg_.rms_eps);
-        project(w.ff_gate, norm_, ff_gate_, M);
-        project(w.up, norm_, up_, M);
-        launch_swiglu(queue, ff_gate_, up_, ff_gate_, M, layout_.ff_local);
-        project(w.down, ff_gate_, norm_, M);
-        prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, x_, norm_, w.post_ffw_norm, nullptr,
+        launch_rmsnorm(queue, a.x, w.ffn_norm, a.norm, M, E, cfg_.rms_eps);
+        float* ff_gate = gather_ ? gather_->partial(r) : a.ff_gate;
+        project(queue, w.ff_gate, a.norm, ff_gate, M);
+        project(queue, w.up, a.norm, a.up, M, true);
+        launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
+        if (gather_) {
+            gather_->gather(r, queue, *ff_columns_, a.full, M);
+            project(queue, w.down, a.full, gather_->partial(r), M);
+            gather_->gather(r, queue, *out_columns_, a.norm, M);
+        } else {
+            project(queue, w.down, ff_gate, a.norm, M);
+        }
+        prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_ffw_norm, nullptr,
                                                         M, E, muse::kPostNormEps));
     }
 
@@ -444,35 +548,41 @@ private:
             if (tokens[m] < 0 || tokens[m] >= cfg_.vocab_size)
                 throw std::invalid_argument("Muse: token outside vocabulary");
 
-        // As in DenseGraph, regular prefill scores only its last row. A speculative
-        // verification scores all rows under M=1 dispatch, through the head.
-        VerifyScope verify(M == 1 || scores > 1);
-        auto& queue = dev_.q;
         const int ring_pos = gemma4_ring::translate(ring_, pos_, M);
-        InlineTokens8 ids{};
-        const bool small = M <= 8;
-        if (small) std::copy_n(tokens, M, ids.ids);
-        // The caller owns the prompt. Finish the small upload before a later submission can throw.
-        else queue.memcpy(token_ids_, tokens, size_t(M) * sizeof(*tokens)).wait_and_throw();
         const int E = cfg_.n_embd;
-        launch_embed_lookup(queue, embedding_.type, embedding_.ptr, small ? nullptr : token_ids_, x_, M, E, 1.0f, ids);
-        launch_rmsnorm(queue, x_, nullptr, x_, M, E, cfg_.rms_eps);
+        auto submit = [&](int r) {
+            // VerifyScope is thread-local. Every rank must select serial arithmetic.
+            VerifyScope verify(M == 1 || scores > 1);
+            auto& a = ranks_[r];
+            auto& queue = devs_[r].q;
+            InlineTokens8 ids{};
+            const bool small = M <= 8;
+            if (small) std::copy_n(tokens, M, ids.ids);
+            else queue.memcpy(a.tokens, tokens, size_t(M) * sizeof(*tokens)).wait_and_throw();
+            launch_embed_lookup(queue, a.embedding.type, a.embedding.ptr, small ? nullptr : a.tokens, a.x, M, E, 1.0f, ids);
+            launch_rmsnorm(queue, a.x, nullptr, a.x, M, E, cfg_.rms_eps);
 #ifdef ARCANE_MUSE_TEST_PROBE
-        if (observe_) observe_(queue, x_, pos_, M, 0);
+            if (r == 0 && observe_) observe_(queue, a.x, pos_, M, 0);
 #endif
-        for (const Layer& w : layers_) {
-            if (assistant_) assistant_->capture(int(&w - layers_.data()), M);
-            layer(w, M, ring_pos);
+            for (int il = 0; il < cfg_.n_layers; ++il) {
+                if (r == 0 && assistant_) assistant_->capture(il, M);
+                layer(r, a.layers[il], M, ring_pos);
 #ifdef ARCANE_MUSE_TEST_PROBE
-            if (observe_) observe_(queue, x_, pos_, M, int(&w - layers_.data()) + 1);
+                if (r == 0 && observe_) observe_(queue, a.x, pos_, M, il + 1);
 #endif
-        }
+            }
+        };
+        if (gather_) gather_->run(devs_, submit);
+        else submit(0);
+        auto& queue = devs_[0].q;
         if (!scores) {
-            queue.wait_and_throw();
+            if (!gather_) queue.wait_and_throw();
             return;
         }
-        launch_rmsnorm(queue, x_ + size_t(M - scores) * E, output_norm_, norm_, scores, E, cfg_.rms_eps);
-        project(head_, norm_, logits_, scores);
+        VerifyScope verify(M == 1 || scores > 1);
+        auto& a = ranks_[0];
+        launch_rmsnorm(queue, a.x + size_t(M - scores) * E, output_norm_, a.norm, scores, E, cfg_.rms_eps);
+        project(queue, head_, a.norm, logits_, scores);
         const int V = cfg_.vocab_size;
         if (!sampling_active()) {
             launch_gemma4_softcap_argmax(queue, logits_, scores, V, cfg_.final_logit_softcap,

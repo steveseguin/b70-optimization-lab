@@ -1,0 +1,29 @@
+--- xe2_gemv.hpp
++++ xe2_gemv.hpp
+@@ -2834 +2834 @@
+-template <uint32_t WType, int MT, int NSG = 8, bool USE_KSPLIT = false, bool FORCE_FP16 = false>
++template <uint32_t WType, int MT, int NSG = 8, bool USE_KSPLIT = false, bool FORCE_FP16 = false, int UNIFORM = 0>
+@@ -2835,0 +2836 @@
++    static_assert(!UNIFORM || (WType == GGML_Q4_K && !USE_KSPLIT && !FORCE_FP16));
+@@ -3296 +3297,4 @@
+-                    if (grp < 2) {
++                    if constexpr (UNIFORM) {
++                        sc0 = sc1 = 1u;
++                        mn0 = mn1 = s1 & 63u;
++                    } else if (grp < 2) {
+@@ -3315 +3319 @@
+-                    for (int sub = 0; sub < 2; ++sub) {
++                    auto part = [&](int sub) {
+@@ -3352,0 +3357,6 @@
++                    };
++                    if constexpr (UNIFORM == 2) {
++                        part(0);
++                        part(1);
++                    } else {
++                        for (int sub = 0; sub < 2; ++sub) part(sub);
+@@ -5239 +5249 @@
+-template <uint32_t WType, int MT, int NSG = 8, bool FORCE_FP16 = false>
++template <uint32_t WType, int MT, int NSG = 8, bool FORCE_FP16 = false, int UNIFORM = 0>
+@@ -5248 +5258 @@
+-    using KType = XmxExactGemmKernel<WType, MT, NSG, false, FORCE_FP16>;
++    using KType = XmxExactGemmKernel<WType, MT, NSG, false, FORCE_FP16, UNIFORM>;

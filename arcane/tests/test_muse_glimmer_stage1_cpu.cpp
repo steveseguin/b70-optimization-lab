@@ -63,6 +63,8 @@ static void check_layout(const ModelConfig& cfg) {
         CHECK(h && h->h_local == 32 / tp && h->kv_local == (tp == 1 ? 2 : 1));
         CHECK(h->kv_rep == (tp == 4 ? 2 : 1));
         int first = 0;
+        std::array<int, 4> widths{};
+        size_t bytes = 0;
         for (int r = 0; r < tp; ++r) {
             const auto shard = muse::layout(cfg, tp, r);
             const auto rows = shard.heads.rows(r, false);
@@ -70,9 +72,34 @@ static void check_layout(const ModelConfig& cfg) {
             CHECK(shard.ff_start == first && shard.ff_local % 256 == 0);
             CHECK(shard.ff_local == (tp == 4 ? (r < 2 ? 5120 : 4864) : 19968 / tp));
             first += shard.ff_local;
+            widths[r] = shard.ff_local;
+            bytes += muse::shard_bytes(cfg, shard, tp, r);
             CHECK(muse::kv_bytes(cfg, shard, 262144) == (39ull * 8192 + 13ull * 262144) * 512 * h->kv_local);
         }
         CHECK(first == cfg.n_ff);
+        const size_t full = muse::shard_bytes(cfg, muse::layout(cfg, 1, 0), 1, 0);
+        const size_t extra_table = ggml_row_bytes(GGML_Q4_K, cfg.n_embd) * cfg.vocab_size;
+        const size_t norms = size_t(cfg.n_layers) * (4 * cfg.n_embd + 2 * cfg.head_dim) * sizeof(float);
+        const size_t extra_kv = tp == 4 ? 2 * ggml_row_bytes(GGML_Q4_K, cfg.n_embd) * 256 * cfg.n_layers : 0;
+        CHECK(bytes == full + (tp - 1) * (extra_table + norms) + extra_kv);
+        if (tp == 1) continue;
+        const TpColumnPlan plan(tp, widths);
+        CHECK(plan.total == cfg.n_ff && plan.peak == widths[0]);
+        std::vector<float> output(size_t(33) * cfg.n_ff, NAN);
+        for (int r = tp - 1; r >= 0; --r) {
+            CHECK(plan.offset[r] == muse::layout(cfg, tp, r).ff_start);
+            std::vector<float> local(size_t(33) * widths[r]);
+            for (int row = 0; row < 33; ++row)
+                for (int col = 0; col < widths[r]; ++col)
+                    local[row * widths[r] + col] = float(row * cfg.n_ff + plan.offset[r] + col);
+            plan.copy_host(output.data(), local.data(), r, 33);
+        }
+        for (size_t i = 0; i < output.size(); ++i) CHECK(output[i] == float(i));
+    }
+    for (auto bad : {0, -1, 3, 7, std::numeric_limits<int>::max() - 3}) {
+        bool rejected = false;
+        try { (void)TpColumnPlan(2, {4, bad}); } catch (const std::invalid_argument&) { rejected = true; }
+        CHECK(rejected);
     }
     CHECK(!compute_tp_layout(32, 2, 128, 3));
     Config ring{true, cfg.swa_window, ring_cap(cfg.swa_window)};
@@ -182,6 +209,7 @@ int main(int argc, char** argv) try {
     if (real) {
         CHECK(file.tensors.size() == 731);
         CHECK(muse::validate_weights(file) == file.file.size - file.data_offset);
+        CHECK(muse::validate_weights(file) == muse::shard_bytes(file.cfg, muse::layout(file.cfg, 1, 0), 1, 0));
         CHECK(file.cfg.bos_id == 200000 && file.cfg.eot_id == 200008 && file.cfg.eos_id == 200001);
         // Simulate a damaged final layer descriptor, without touching any mapped bytes.
         auto& gate = file.tensors.at("blk.51.attn_gate.weight");

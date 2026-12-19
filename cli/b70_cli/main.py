@@ -369,9 +369,11 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
     dflash = opts.dflash if opts is not None else None
     include_drafter = opts.use_drafter if opts is not None else True
     include_vision = opts is not None and opts.use_vision is True
-    if (opts is not None and opts.spec == 0 and entry.engine == "b70-universal"
-            and entry.architecture.lower() == DEEPSEEK41_ARCH):
-        # The DeepSeek launch planner won't use the catalog draft when speculation is off.
+    if (opts is not None and entry.engine == "b70-universal"
+            and (entry.architecture.lower() == "muse-glimmer"
+                 or (entry.architecture.lower() == DEEPSEEK41_ARCH and opts.spec == 0))):
+        # An implicit download should only fetch the files used by this launch.
+        # Muse requires a local --draft path. Explicit pulls can fetch the pinned file.
         include_drafter = False
     if not yes:
         size_str = _model_download_size(
@@ -414,15 +416,19 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
     )
 
 
-def _stream_chat(base_url: str, model: str, messages: list[dict[str, str]], max_tokens: int = 512) -> tuple[str, dict[str, Any]]:
-    """Send streaming chat completion request and print tokens live; return (reply_text, stats)."""
-    body = json.dumps({
+def _stream_chat(base_url: str, model: str, messages: list[dict[str, str]], max_tokens: int = 512,
+                 *, reasoning_effort: str | None = None) -> tuple[str, dict[str, Any]]:
+    """Stream a chat request and return the visible reply and timing statistics."""
+    request = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,
-    }).encode("utf-8")
+    }
+    if reasoning_effort is not None:
+        request["reasoning_effort"] = reasoning_effort
+    body = json.dumps(request).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url}/v1/chat/completions",
         data=body,
@@ -624,6 +630,9 @@ def cmd_pull(args: argparse.Namespace) -> int:
         **extra,
     )
     print(f"Ready: {entry.id} -> {entry.local_path}")
+    if entry.architecture == "muse-glimmer" and not args.no_drafter and entry.drafter_path:
+        flag = ["--draft", str(entry.drafter_path)]
+        print("To enable DFlash-2, add " + (subprocess.list2cmdline(flag) if WINDOWS else shlex.join(flag)))
     return 0
 
 
@@ -672,6 +681,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 chat_model,
                 [{"role": "user", "content": args.prompt}],
                 max_tokens=args.max_tokens,
+                reasoning_effort=args.reasoning_effort,
             )
             print(
                 f"\n[stats: ttft={stats['ttft_ms']} ms | total={stats['total_s']} s | chunks={stats['chunks']}]",
@@ -697,7 +707,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 continue
             history.append({"role": "user", "content": user_in})
             print("ai> ", end="", flush=True)
-            reply, stats = _stream_chat(target_url, chat_model, history, max_tokens=args.max_tokens)
+            reply, stats = _stream_chat(target_url, chat_model, history, max_tokens=args.max_tokens,
+                                        reasoning_effort=args.reasoning_effort)
             history.append({"role": "assistant", "content": reply})
             print(f"  [ttft {stats['ttft_ms']} ms | {stats['total_s']} s]", file=sys.stderr)
         return 0
@@ -1530,7 +1541,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_launch_args(p_run)
     p_run.add_argument("--prompt", default=None, help="Run a single non-interactive prompt and exit.")
     p_run.add_argument("--max-tokens", type=int, default=512, help="Max output tokens per turn.")
-    p_run.add_argument("--no-thinking", action="store_true", help="Use -chat model alias (reasoning_effort=none).")
+    effort = p_run.add_mutually_exclusive_group()
+    effort.add_argument("--no-thinking", action="store_true", help="Use the Inkling-2 -chat model alias.")
+    effort.add_argument("--reasoning-effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"),
+                        help="Request a reasoning level for every turn. Defaults and levels depend on the model. "
+                             "Glimmer's lowest level is low. DeepSeek 1214 supports none for chat without thinking.")
     p_run.add_argument("-y", "--yes", action="store_true", help="Auto-confirm missing model download.")
     p_run.set_defaults(func=cmd_run)
 

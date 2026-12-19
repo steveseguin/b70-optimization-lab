@@ -76,6 +76,7 @@ B70_UNIVERSAL_ARCHS = B70_UNIVERSAL_MOE_ARCHS | B70_UNIVERSAL_LFM_ARCHS | {
     "llama", "qwen2", "qwen3", "phi3", "qwen35", "minicpm5", "muse-glimmer",
 }
 B70_UNIVERSAL_TP_ARCHS = frozenset({
+    "muse-glimmer",
     "llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp", "qwen35moe", "deepseek2", "glm4moelite", "minicpm5",
 })
 B70_UNIVERSAL_RELEASE = B70_RUNTIME_RELEASE
@@ -440,12 +441,12 @@ def built_in_catalog() -> list[ModelEntry]:
                               sha256="ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"),
                 ModelFileSpec("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", muse, muse_rev, 1883980192,
                               sha256="f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
-                              role="drafter", supported=False),
+                              role="drafter"),
                 ModelFileSpec("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", muse, muse_rev, 1664293760,
                               sha256="7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
                               role="vision", supported=False),
             ],
-            "Arcane source build, text only on one B70 with FP16 KV. "
+            "Arcane source build, text only on 1, 2 or 4 B70s with FP16 KV. "
             "Pass the local DFlash-2 GGUF with --draft for speculative decoding. Vision is pending.",
         ),
         ModelEntry(

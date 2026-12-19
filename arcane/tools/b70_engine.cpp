@@ -1497,7 +1497,7 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
-                "                 qwen2, llama, phi3, muse-glimmer (text, one card, --slots 1, FP16 KV),\n"
+                "                 qwen2, llama, phi3, muse-glimmer (text, muse-glimmer-tp 1/2/4, --slots 1, FP16 KV),\n"
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1,\n"
                 "                 lossless, balanced or speed, FP16 KV only)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
@@ -2204,8 +2204,8 @@ int main(int argc, char** argv) {
 #endif
 
     if (detected_arch == "muse-glimmer") {
-        if (cards.size() != 1 || slots != 1 || force_wide || wide_bench > 0) {
-            std::fprintf(stderr, "ERROR: muse-glimmer runs on one card with --slots 1\n");
+        if ((cards.size() != 1 && cards.size() != 2 && cards.size() != 4) || slots != 1 || force_wide || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: muse-glimmer needs 1, 2 or 4 cards with --slots 1\n");
             return 2;
         }
         if ((kv_explicit && q8_kv) || !dflash_dir.empty() || mtp_draft < -1 || mtp_draft > 0 ||

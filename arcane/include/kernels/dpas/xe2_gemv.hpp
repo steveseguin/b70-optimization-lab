@@ -2831,8 +2831,9 @@ inline void launch_xmx_split_x(
     ));
 }
 
-template <uint32_t WType, int MT, int NSG = 8, bool USE_KSPLIT = false, bool FORCE_FP16 = false>
+template <uint32_t WType, int MT, int NSG = 8, bool USE_KSPLIT = false, bool FORCE_FP16 = false, bool UNIFORM_Q4K = false>
 struct XmxExactGemmKernel {
+    static_assert(!UNIFORM_Q4K || (WType == GGML_Q4_K && !USE_KSPLIT && !FORCE_FP16));
     static constexpr int SG = 16;
     static constexpr int M_TILE = MT * 8;  // 8, 16, or 32 tokens per WG
     static constexpr bool HAS_DMIN = (WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_Q4_K_P || WType == GGML_Q5_K_P);
@@ -3293,7 +3294,13 @@ struct XmxExactGemmKernel {
                 // Compact non-unrolled grp/sub loops -> fits cleanly in Xe2 I-cache, 0 spills!
                 for (int grp = 0; grp < 4; ++grp) {
                     uint32_t sc0, mn0, sc1, mn1;
-                    if (grp < 2) {
+                    if constexpr (UNIFORM_Q4K) {
+                        // The load-time scan proved the scale is one in every subblock and
+                        // all minimum codes are identical. Keep the two BF16 activation
+                        // parts and both ordered FP32 updates for each 32 values.
+                        sc0 = sc1 = 1u;
+                        mn0 = mn1 = s1 & 63u;
+                    } else if (grp < 2) {
                         int sh = grp * 16;
                         sc0 = (s0 >> (sh + 0)) & 63u; mn0 = (s1 >> (sh + 0)) & 63u;
                         sc1 = (s0 >> (sh + 8)) & 63u; mn1 = (s1 >> (sh + 8)) & 63u;
@@ -3312,7 +3319,7 @@ struct XmxExactGemmKernel {
                         : reinterpret_cast<const sycl::uint4*>(blk + QOFF + grp * 32);
                     const sycl::uint4 qa = qp[0], qb = qp[1];
 
-                    for (int sub = 0; sub < 2; ++sub) {
+                    auto part = [&](int sub) {
                         const int sh = sub * 4;
                         const int sb = grp * 2 + sub;
                         const int blk32 = b * 8 + sb;
@@ -3350,6 +3357,12 @@ struct XmxExactGemmKernel {
                                 x = __builtin_fmaf(d_sub, y, __builtin_fmaf(-dm_sub, sp[e++], x));
                             });
                         });
+                    };
+                    if constexpr (UNIFORM_Q4K) {
+                        part(0);
+                        part(1);
+                    } else {
+                        for (int sub = 0; sub < 2; ++sub) part(sub);
                     }
                 }
             }
@@ -5236,7 +5249,7 @@ inline bool try_launch_gdn_beta_alpha_xmx_esimd(
     return true;
 }
 
-template <uint32_t WType, int MT, int NSG = 8, bool FORCE_FP16 = false>
+template <uint32_t WType, int MT, int NSG = 8, bool FORCE_FP16 = false, bool UNIFORM_Q4K = false>
 inline void launch_gemm_xmx_dpas(
     sycl::queue& q,
     const uint8_t* W, const float* X, float* Y,
@@ -5245,7 +5258,7 @@ inline void launch_gemm_xmx_dpas(
     bool add_to_y = false,
     bool reuse_p = false
 ) {
-    using KType = XmxExactGemmKernel<WType, MT, NSG, false, FORCE_FP16>;
+    using KType = XmxExactGemmKernel<WType, MT, NSG, false, FORCE_FP16, UNIFORM_Q4K>;
     constexpr int SG          = KType::SG;
     constexpr int M_TILE      = KType::M_TILE;
     constexpr bool HAS_DMIN   = KType::HAS_DMIN;

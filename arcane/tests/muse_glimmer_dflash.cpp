@@ -125,7 +125,7 @@ struct MuseGlimmerProbe {
     static void run(MuseGlimmerGraph& g, const std::vector<int32_t>& ids, int n, const char* file, bool deep) {
         using Clock = std::chrono::steady_clock;
         CHECK(g.assistant_ && !g.supports_prompt_lookup() && !g.set_runtime_option("prompt_lookup", 2));
-        if (deep) muse::df2::Probe::operators(g.dev_);
+        if (deep) muse::df2::Probe::operators(g.devs_[0]);
         for (int depth : {7, 3, 1, 5, 2, 4, 6}) {
             g.spec_k_ = depth;
             g.reset();

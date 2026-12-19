@@ -3395,8 +3395,8 @@ def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int
                        draft: str, spec: int | None, *, mtp_tau: float | None = None,
                        mtp_tau_cum: float | None = None, mtp_weights: str | None = None) -> None:
     """Admit one Muse target per replica and only the GGUF form of DFlash-2."""
-    if slots != 1 or not card_groups or any("," in group for group in card_groups):
-        raise ValueError("Muse Glimmer needs one card per replica and --slots 1")
+    if slots != 1 or not card_groups or any(len(group.split(",")) not in (1, 2, 4) for group in card_groups):
+        raise ValueError("Muse Glimmer needs 1, 2 or 4 cards per replica and --slots 1")
     if dflash or mtp not in (-1, 0) or mtp_adaptive or mtp_tau is not None or mtp_tau_cum is not None or mtp_weights:
         raise ValueError("Muse Glimmer uses --draft <DFlash-2.gguf>. Omit --dflash and MTP options.")
     if spec is not None and (not draft or type(spec) is not int or not 1 <= spec <= 7):
@@ -4950,7 +4950,9 @@ class EngineWorker:
         self.mtp_tau = mtp_tau
         self.mtp_tau_cum = mtp_tau_cum
         self.slots = max(1, slots)
-        self.tp = len(card_list) or 1
+        self.requested_tp = len(card_list) or 1
+        self.observed_tp: int | None = None
+        self.tp = self.requested_tp
         self.dflash = dflash
         self.draft = draft
         self.vision = vision
@@ -5046,7 +5048,7 @@ class EngineWorker:
                         elif k == "slots":
                             self.slots = int(v)
                         elif k == "tp":
-                            self.tp = int(v)
+                            self.observed_tp = self.tp = int(v)
                         elif k == "tok":
                             self.has_native_tok = (v == "1")
                         elif k == "spec":
@@ -5072,7 +5074,12 @@ class EngineWorker:
 
     def _require_muse_support(self) -> None:
         """A stale worker can accept --draft but still decode the plain target."""
-        if getattr(self, "arch", "") != "muse-glimmer" or not getattr(self, "draft", ""):
+        if getattr(self, "arch", "") != "muse-glimmer":
+            return
+        if self.observed_tp != self.requested_tp:
+            raise RuntimeError(f"b70_engine did not confirm Muse card count "
+                               f"(@@READY reported tp={self.observed_tp!r}, requested {self.requested_tp}).")
+        if not getattr(self, "draft", ""):
             return
         depth = self.observed_spec_depth
         if self.observed_spec_kind == "dflash2" and depth and 1 <= depth <= 7 and depth == self.dflash_spec:

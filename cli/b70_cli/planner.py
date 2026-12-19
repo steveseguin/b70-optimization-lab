@@ -412,6 +412,7 @@ def _server_supports_flag(server_py: Path, flag: str) -> bool:
 
 def _preflight_universal_bundle(
     entry: ModelEntry, engine_bin: Path, server_py: Path, *, vision: bool, video_audio: bool, draft: bool = False,
+    muse_tp: bool = False,
 ) -> None:
     """Probe the selected bundle, which can be older than the catalog or a local build."""
     arch = entry.architecture.lower()
@@ -440,13 +441,16 @@ def _preflight_universal_bundle(
         if video_audio and arch in ("qwen35", "qwen35moe", "qwen4exp"):
             engine["native video"] = (b"video=%d", b"video=1")
             server["native video"] = "_native_video_enabled"
+    if muse_tp and arch == "muse-glimmer":
+        engine["Muse tensor parallel"] = (b"muse-glimmer-tp",)
+        server["Muse tensor parallel"] = "Muse Glimmer needs 1, 2 or 4 cards per replica"
     if not engine and not server:
         return
 
     try:
         # Existing wrappers declare their own capabilities. Muse DFlash-2 also
         # needs a matching server because Stage 1 already accepts --draft.
-        check_server = arch == "muse-glimmer" and draft
+        check_server = arch == "muse-glimmer" and (draft or muse_tp)
         if engine_bin.is_file() and engine_bin.stat().st_size:
             with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
                 if image[:4] == b"\x7fELF":
@@ -1531,6 +1535,7 @@ class B70UniversalAdapter:
             return self._plan_deepseek41(entry, opts, free_cards, draft_path, ple_override=ple_path)
         muse_depth = None
         if arch_low == "muse-glimmer":
+            self._validate_muse_gpus(opts.gpus)
             if (opts.mtp not in (None, 0) or opts.mtp_adaptive or opts.mtp_tau is not None
                     or opts.mtp_tau_cum is not None):
                 raise ValueError("Muse Glimmer has no MTP head. Use --draft with the DFlash-2 GGUF.")
@@ -1715,7 +1720,19 @@ class B70UniversalAdapter:
             ]
         else:
             cards = select_cards(opts, free_cards, "single", opts.ctx)
+            if arch_low == "muse-glimmer" and len(cards) not in (1, 2, 4):
+                raise ValueError("Muse Glimmer needs 1, 2 or 4 cards")
             cards = self.single_cards(arch_low, cards)
+
+        muse_tp = False
+        if arch_low == "muse-glimmer":
+            widths = [len(g.split(",")) for g in replica_groups] or [len(cards)]
+            if (any(n not in (1, 2, 4) for n in widths) or len(set(cards)) != len(cards)
+                    or any(type(c) is not int or c < 0 for c in cards)):
+                raise ValueError("Muse Glimmer needs 1, 2 or 4 distinct non-negative cards per replica")
+            if opts.gpus is not None and any(n != opts.gpus for n in widths):
+                raise ValueError("Muse Glimmer --gpus must match the number of cards per replica")
+            muse_tp = max(widths) > 1
 
         # The universal worker takes --ctx per slot, including on each replica.
         default_ctx = {"single": 8192, "concurrent": opts.ctx_per_session, "long-ctx": 32768}[opts.profile]
@@ -1851,7 +1868,7 @@ class B70UniversalAdapter:
                 raise ValueError(f"Installed Arcane bundle does not support --vision. {BUNDLE_UPGRADE}")
         _preflight_universal_bundle(
             entry, engine_bin, server_py, vision="--vision" in cmd, video_audio=opts.video_audio,
-            draft=draft_path is not None,
+            draft=draft_path is not None, muse_tp=muse_tp,
         )
         p2p_opt = _validate_p2p_opt(opts.p2p)
         if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
@@ -1924,6 +1941,11 @@ class B70UniversalAdapter:
             ctxkeeper_command=ctxk_cmd,
             ctxkeeper_port=ctxk_port,
         )
+
+    @staticmethod
+    def _validate_muse_gpus(n: int | None) -> None:
+        if n is not None and (type(n) is not int or n not in (1, 2, 4)):
+            raise ValueError("Muse Glimmer needs 1, 2 or 4 cards")
 
     @staticmethod
     def _validate_deepseek41_selection(opts: LaunchOptions) -> None:
@@ -2714,6 +2736,23 @@ def _dspark_rank_bytes(path: Path) -> list[int]:
     return ranks
 
 
+def _muse_peak_weight_bytes(tp: int) -> int:
+    """Rank zero owns the target head, the input table and the widest FF shard."""
+    if tp not in (1, 2, 4):
+        raise ValueError("Muse Glimmer needs 1, 2 or 4 cards")
+
+    def q4(k: int, n: int) -> int:
+        return k // 256 * 144 * n
+
+    embd, ff, vocab = 6656, 19968, 202048
+    kv_dim = 128 * max(1, 2 // tp)
+    local_ff = 256 * ((ff // 256 + tp - 1) // tp)
+    tables = 2 * q4(embd, vocab) + embd * 4
+    block = (4 * embd + 2 * 128) * 4 + 2 * q4(embd, 4096 // tp) + 2 * q4(embd, kv_dim)
+    block += q4(4096, embd // tp) + 2 * q4(embd, local_ff) + q4(ff, embd // tp)
+    return tables + 52 * block
+
+
 def _kv_rank_bytes(dims: dict[str, Any], ctx: int, ranks: int, dtype: str) -> int | None:
     """Full-context KV payload on the busiest rank. Q8_0/Q4_0 include the half scale per block."""
     def layer(key: str, index: int, default: Any = None) -> Any:
@@ -2841,6 +2880,13 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     model = Path(entry.local_path) if entry.local_path else None
     dims = _info_metadata(model) if model else _catalog_dimensions(entry.id)
     if backend == "b70-universal" and arch == "muse-glimmer":
+        requested = len(opts.cards) if opts.cards else opts.gpus
+        B70UniversalAdapter._validate_muse_gpus(opts.gpus)
+        B70UniversalAdapter._validate_muse_gpus(requested)
+        if opts.gpus is not None and requested != opts.gpus:
+            raise ValueError("Muse Glimmer --gpus must match the number of --cards")
+        if opts.cards and any(type(c) is not int for c in opts.cards):
+            raise ValueError("Muse Glimmer --cards must be integer card indices")
         # Muse's mirrored SWA ring always stores two copies of next_pow2(2048 + 256).
         dims["swa_cache_rows"] = 8192
     eff_ple = (
@@ -2999,6 +3045,8 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             used = max(per_rank_used) if per_rank_used is not None else peak_target + peak_dspark
         else:
             weight = (weights + n - 1) // n if weights else None
+            if backend == "b70-universal" and arch == "muse-glimmer":
+                weight = _muse_peak_weight_bytes(n)
             kv = _kv_rank_bytes(dims, ctx, n, dtype)
             used = (weight or 0) + (kv or 0) + extras
         estimates[n] = (weight, kv, used)
@@ -3024,6 +3072,10 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             notes.append("Some selected cards are busy or were not detected.")
     else:
         ranks = recommended or (max(estimates) if budget or dsv41 else 1)
+        if backend == "b70-universal" and arch == "muse-glimmer":
+            ranks = opts.gpus or recommended or 1
+            if ranks not in estimates:
+                raise ValueError("A shared-memory GPU cannot supply multiple independent VRAM ranks")
         cards = free[:ranks] if budget and len(free) >= ranks else []
         if not cards:
             notes.append(f"Detected {len(free)} free {profile.key} cards. The estimate assumes {ranks}.")
@@ -3065,6 +3117,9 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
                    if busiest_rank is None else
                    "Weights and Companions show six-rank averages; busiest_rank_* tracks limiting logical rank "
                    "weights + DSpark arena (target sparse KV and runtime workspace excluded).")
+    if backend == "b70-universal" and arch == "muse-glimmer":
+        assumptions = ("Rank zero holds both embedding and output tables, the widest FF shard and any "
+                       "requested assistant. TP4 replicates each KV head twice. Excludes workspace.")
     return {
         "backend": backend, "ctx": ctx, "context_length": limit, "mode": opts.quality,
         "cards": cards, "rank_count": ranks, "recommended_cards": recommended,

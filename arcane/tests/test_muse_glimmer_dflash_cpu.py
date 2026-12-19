@@ -74,6 +74,30 @@ def fixture(path):
 
 
 class MuseDFlash(unittest.TestCase):
+    def test_prefill_reference(self):
+        from copy import deepcopy
+        from verify_muse_glimmer_prefill import FILES, serial_reference
+        report = dict(input_sha256={str(n): "a" * 64 for n in FILES}, engine_sha256="b" * 64, model="target.gguf")
+        reference = dict(**report, cards="0", depth=0, draft=None, new_gpu_faults=0, runs=[])
+        for arm in ("A1", "B1", "B2", "A2"):
+            prompts = {str(n): dict(n=128, prompt_tokens=n, match=True, eos=False, sha256="c" * 64) for n in FILES}
+            reference["runs"].append(dict(arm=arm, uniform=arm.startswith("B"), prompts=prompts))
+        self.assertEqual(serial_reference(reference, report), {str(n): "c" * 64 for n in FILES})
+        for edit in [dict(cards="0,1"), dict(depth=3), dict(draft="draft"), dict(model="other.gguf"),
+                     dict(engine_sha256="d" * 64), dict(new_gpu_faults=1), dict(runs=reference["runs"][:2])]:
+            with self.subTest(change=list(edit)), self.assertRaises(ValueError):
+                serial_reference(reference | edit, report)
+        for idx in range(4):
+            broken = deepcopy(reference)
+            del broken["runs"][idx]["prompts"]["2048"]
+            with self.assertRaises(ValueError):
+                serial_reference(broken, report)
+        for edit in [dict(n=127), dict(prompt_tokens=513), dict(match=False), dict(eos=True), dict(sha256="f" * 64)]:
+            broken = deepcopy(reference)
+            broken["runs"][2]["prompts"]["512"].update(edit)
+            with self.assertRaises(ValueError):
+                serial_reference(broken, report)
+
     def test_ready_fields(self):
         from muse_glimmer_probe import require_ready
         report = "@@READY arch=muse-glimmer ctx=12288 kv=f16 tp=1 slots=1 mtp=3 spec=dflash2 mode=lossless"
@@ -91,20 +115,60 @@ class MuseDFlash(unittest.TestCase):
         server.validate_draft_arch("draft.gguf", "muse-glimmer")
         args = dict(card_groups=["2", "3"], slots=1, dflash="", mtp=-1, mtp_adaptive=False,
                     draft="draft.gguf", spec=3)
-        for change in ({}, {"spec": 7}, {"spec": None}, {"draft": "", "spec": None}):
+        for change in ({}, {"spec": 7}, {"spec": None}, {"draft": "", "spec": None},
+                       {"card_groups": ["2,3", "4,5"]}, {"card_groups": ["0,1,2,3"]}):
             server.validate_muse_args(**(args | change))
         for change in ({"spec": 0}, {"spec": 8}, {"spec": True}, {"draft": ""}, {"dflash": "dir"},
                        {"slots": 2}, {"mtp": 1}, {"mtp": -2}, {"mtp_adaptive": True}, {"mtp_tau": 0.6},
-                       {"mtp_weights": "file"}, {"card_groups": ["2,3"]}, {"card_groups": []}):
+                       {"mtp_weights": "file"}, {"card_groups": ["2,3,4"]}, {"card_groups": []}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 server.validate_muse_args(**(args | change))
         pipe = SimpleNamespace(arch="muse-glimmer", draft="draft.gguf", dflash_spec=3,
                                observed_spec_kind="dflash2", observed_spec_depth=3)
+        pipe.requested_tp = pipe.observed_tp = 2
         server.EngineWorker._require_muse_support(pipe)
+        for width in (1, 4, None):
+            pipe.observed_tp = width
+            with self.subTest(width=width), self.assertRaisesRegex(RuntimeError, "Muse card count"):
+                server.EngineWorker._require_muse_support(pipe)
+        pipe.observed_tp = 2
         for kind, depth in [("lookup", 3), ("dflash2", 4), ("dflash2", None), ("none", 0), (None, None)]:
             pipe.observed_spec_kind, pipe.observed_spec_depth = kind, depth
             with self.subTest(kind=kind, depth=depth), self.assertRaisesRegex(RuntimeError, "Muse DFlash-2"):
                 server.EngineWorker._require_muse_support(pipe)
+
+    def test_drafter_download_is_separate_from_launch(self):
+        with mock.patch.object(sys, "path", [str(ARCANE.parent / "cli"), *sys.path]):
+            from b70_cli import catalog, downloader, main, planner
+
+        def entry():
+            return next(e for e in catalog.built_in_catalog() if e.architecture == "muse-glimmer")
+
+        for skip in (False, True):
+            model = entry()
+            target, draft, _ = model.files
+            downloads = []
+
+            def fetch(url, dest, *, expected_sha256, headers):
+                downloads.append((url, expected_sha256))
+                dest.write_bytes(b"fixture")
+
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(main, "resolve_model", return_value=model), \
+                    mock.patch.object(downloader, "download_file", side_effect=fetch), mock.patch("builtins.print") as log:
+                args = ["pull", "muse15", "--no-engine", "--models-dir", tmp]
+                if skip:
+                    args.append("--no-drafter")
+                self.assertEqual(main.cmd_pull(main.build_parser().parse_args(args)), 0)
+                expected = [target] if skip else [target, draft]
+                self.assertEqual(downloads, [(downloader.hf_download_url(f), f.sha256) for f in expected])
+                self.assertTrue(all(f.sha256 and len(f.sha256) == 64 for f in expected))
+                self.assertEqual(any("--draft " in str(call) for call in log.call_args_list), not skip)
+                sidecars = catalog._gguf_sidecars(Path(model.local_path), model.architecture, model.files)
+                self.assertEqual(sidecars, (None, None))
+
+        with mock.patch.object(main, "resolve_model", return_value=entry()), mock.patch.object(main, "pull_model") as pull:
+            main._ensure_model_present("muse15", yes=True, opts=planner.LaunchOptions())
+            self.assertIs(pull.call_args.kwargs["include_drafter"], False)
 
     def test_planner(self):
         with mock.patch.object(sys, "path", [str(ARCANE.parent / "cli"), *sys.path]):
@@ -155,6 +219,44 @@ class MuseDFlash(unittest.TestCase):
                            {"lookup": 1}, {"dflash_spec": 3}, {"use_drafter": False}):
                 with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                     plan(**kwargs)
+            with self.assertRaisesRegex(ValueError, "engine .* lacks Muse tensor parallel"):
+                plan(gpus=2)
+            engine.write_bytes(engine.read_bytes() + b" muse-glimmer-tp")
+            with self.assertRaisesRegex(ValueError, "server .* lacks Muse tensor parallel"):
+                plan(cards=[5, 3])
+            server.write_text(server.read_text() + "# Muse Glimmer needs 1, 2 or 4 cards per replica\n")
+            for kwargs, expected in (({"gpus": 2}, [3, 5]), ({"cards": [5, 3]}, [5, 3]),
+                                     ({"cards": [0, 1, 4, 5]}, [0, 1, 4, 5]),
+                                     ({"replica_cards": "0,1;4,5"}, [0, 1, 4, 5])):
+                with self.subTest(kwargs=kwargs):
+                    self.assertEqual(plan(**kwargs).cards, expected)
+            for n in (-1, 0, 3, 5, False, True):
+                with self.subTest(gpus=n), self.assertRaises(ValueError):
+                    plan(gpus=n)
+                with self.subTest(info_gpus=n), self.assertRaises(ValueError):
+                    planner.estimate_model_info(entry, planner.LaunchOptions(gpus=n))
+            for cards in ([1, 2, 3], [0, 0], [0, 1, 2, 3, 4], [-1, 1]):
+                with self.subTest(cards=cards), self.assertRaises(ValueError):
+                    plan(cards=cards)
+            with self.assertRaises(ValueError):
+                plan(replica_cards="1,2,3;4")
+            for opts in (dict(cards=[1, 2], gpus=1), dict(replica_cards="1,2;3", gpus=2),
+                         dict(cards=[0, 1, 4, 5], replicas=2, gpus=4)):
+                with self.subTest(opts=opts), self.assertRaisesRegex(ValueError, "must match"):
+                    plan(**opts)
+            self.assertEqual(plan(cards=[0, 1, 4, 5], replicas=2, gpus=2).cards, [0, 1, 4, 5])
+            with self.assertRaisesRegex(ValueError, "must match"):
+                planner.estimate_model_info(entry, planner.LaunchOptions(cards=[1, 2], gpus=1))
+            with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
+                estimates = [planner.estimate_model_info(entry, planner.LaunchOptions(cards=list(range(n))))
+                             for n in (1, 2, 4)]
+                self.assertEqual([e["rank_count"] for e in estimates], [1, 2, 4])
+                self.assertEqual([int(e["weights_per_rank_gib"] * (1 << 30)) for e in estimates],
+                                 [15673149440, 8595851264, 5131962368])
+                self.assertGreater(estimates[0]["kv_per_rank_gib"], estimates[1]["kv_per_rank_gib"])
+                self.assertEqual(estimates[1]["kv_per_rank_gib"], estimates[2]["kv_per_rank_gib"])
+                with self.assertRaises(ValueError):
+                    planner.estimate_model_info(entry, planner.LaunchOptions(cards=[1, 2, 3]))
             plain = planner.estimate_model_info(entry, planner.LaunchOptions())
             with_draft = planner.estimate_model_info(entry, planner.LaunchOptions(draft=str(draft)))
             self.assertEqual(with_draft["drafter"], {"kind": "DFlash-2", "source": "external", "path": str(draft)})

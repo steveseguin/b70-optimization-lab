@@ -38,7 +38,9 @@ def main():
     p.add_argument("--engine", type=Path, default=Path(__file__).resolve().parents[1] / "build/b70_engine")
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--card", type=int, default=0)
+    p.add_argument("--card", type=int, default=0, help="Index of first card in a contiguous group")
+    p.add_argument("--tp", type=int, choices=(1, 2, 4), default=1, help="Candidate card count")
+    p.add_argument("--host", action="store_true", help="Require host staging for every multi-card arm")
     p.add_argument("--draft", type=Path, help="Test this DFlash-2 companion instead of prompt lookup")
     p.add_argument("--spec", type=int, choices=range(1, 8))
     p.add_argument("--scalar-verify", action="store_true", help="Force one-row dispatch in the candidate")
@@ -52,7 +54,7 @@ def main():
     out = args.output / "report.json"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("B70_", "ONEAPI_DEVICE_SELECTOR"))}
     env.update(ZE_ENABLE_PCI_ID_DEVICE_ORDER="1", ZES_ENABLE_SYSMAN="1", B70_HOST_CACHE="0", B70_PROF="0")
-    cmd = [args.engine, "--model", args.model, "--card", str(args.card), "--ctx", "12288",
+    cmd = [args.engine, "--model", args.model, "--ctx", "12288",
            "--kv", "f16", "--mode", "lossless", "--lookup", "0", "--reasoning-effort", "low"]
     prompts = {k: tokenize(args.engine, args.model, c[0], env, effort="low") for k, c in CASES.items()}
     if len(prompts["ring"]) <= 8192:
@@ -86,15 +88,23 @@ def main():
         flags = dict(B70_MUSE_UNIFORM_Q4K=str(int(opt)), B70_GEMMA4_SWA_RING_POISON_OLD="nan" if opt else "off")
         if opt and args.scalar_verify:
             flags["B70_VERIFY_CHUNK"] = "1"
+        tp = args.tp if opt else 1
+        cards = ",".join(str(i) for i in range(args.card, args.card + tp))
+        flags["B70_TP_P2P"] = "0" if args.host else "1"
         log = args.output / f"{arm}.log"
         print(time.strftime("%H:%M:%S"), arm, "start", flush=True)
-        with Worker(cmd + extra, dict(env, **flags), log, cursor) as w:
+        with Worker(cmd + ["--cards", cards] + extra, dict(env, **flags), log, cursor) as w:
             depth = (args.spec or 3) if learned else 0
-            require_ready(w.ready, 1, depth)
+            require_ready(w.ready, tp, depth)
             path = "uniform (verified)" if opt else "generic"
             if "[Muse] Q4_K decode: " + path not in log.read_text():
                 raise RuntimeError(f"Missing {path} dispatch in {log}")
-            run = dict(arm=arm, flags=flags, cases={})
+            if "[Muse] Q4_K prefill: " + path not in log.read_text():
+                raise RuntimeError(f"Missing {path} prompt dispatch in {log}")
+            transport = "host" if args.host else "P2P"
+            if tp > 1 and f"[TP] FP32 gather ranks={tp} via {transport} " not in log.read_text():
+                raise RuntimeError(f"Unexpected TP transport in {log}")
+            run = dict(arm=arm, flags=flags, cards=cards, cases={})
             if learned:
                 run.update(draft=args.draft.name, spec=depth)
             report["runs"].append(run)
