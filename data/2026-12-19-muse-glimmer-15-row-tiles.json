@@ -1,0 +1,2628 @@
+{
+ "question": "Does choosing rows per subgroup of the Glimmer uniform Q4_K verification kernel by launch size (fit one wave of 2,048 subgroups) keep every bit and speed up assisted and target-only decoding?",
+ "model": {
+  "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+  "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+  "target": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+ },
+ "rule": "R=1 if rows <= 2048; else R=2 if rows/2 <= 2048; else R=4 if M*K <= 40000 and rows/4 <= 2048 (all matrices of the launch divisible by 4); else R=2. Applies to project() and the shared Q/K/V/gate launch; gate/up/SwiGLU unchanged.",
+ "abba": {
+  "tp1d0": {
+   "control_sha256": "b96e0ddb96db010a7d4f7f29fb6a798211994808c28354f2c0244d313f79ed7c",
+   "candidate_sha256": "0ae251a9fff175c2f0b23b35f5bb3aa858bbf5b3c025735b9b20a0e28fb796aa",
+   "tp": 1,
+   "depth": 0,
+   "cards": "0",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": null,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     6.816,
+     6.844,
+     0.41
+    ],
+    "prefill_tok_s": {
+     "code": [
+      466.132,
+      466.391,
+      0.06
+     ],
+     "math": [
+      484.653,
+      484.647,
+      -0.0
+     ],
+     "prose": [
+      457.812,
+      457.294,
+      -0.11
+     ],
+     "mean": [
+      469.532,
+      469.444,
+      -0.02
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      31.527,
+      31.68,
+      0.48
+     ],
+     "math": [
+      31.543,
+      31.697,
+      0.49
+     ],
+     "prose": [
+      31.53,
+      31.684,
+      0.49
+     ],
+     "mean": [
+      31.534,
+      31.687,
+      0.49
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 6.838,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 404.1,
+       "prefill_tok_s": 465.231,
+       "decode_tok_s": 31.531,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 420.76,
+       "prefill_tok_s": 484.837,
+       "decode_tok_s": 31.548,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 392.86,
+       "prefill_tok_s": 458.178,
+       "decode_tok_s": 31.534,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 6.801,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 402.91,
+       "prefill_tok_s": 466.605,
+       "decode_tok_s": 31.672,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 420.88,
+       "prefill_tok_s": 484.699,
+       "decode_tok_s": 31.69,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 393.59,
+       "prefill_tok_s": 457.329,
+       "decode_tok_s": 31.677,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 6.886,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 403.28,
+       "prefill_tok_s": 466.177,
+       "decode_tok_s": 31.688,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 420.97,
+       "prefill_tok_s": 484.595,
+       "decode_tok_s": 31.705,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 393.65,
+       "prefill_tok_s": 457.259,
+       "decode_tok_s": 31.691,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 6.793,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 402.54,
+       "prefill_tok_s": 467.034,
+       "decode_tok_s": 31.524,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 421.08,
+       "prefill_tok_s": 484.469,
+       "decode_tok_s": 31.538,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 393.49,
+       "prefill_tok_s": 457.445,
+       "decode_tok_s": 31.526,
+       "match": true
+      }
+     }
+    }
+   ]
+  },
+  "tp1d3": {
+   "control_sha256": "b96e0ddb96db010a7d4f7f29fb6a798211994808c28354f2c0244d313f79ed7c",
+   "candidate_sha256": "0ae251a9fff175c2f0b23b35f5bb3aa858bbf5b3c025735b9b20a0e28fb796aa",
+   "tp": 1,
+   "depth": 3,
+   "cards": "0",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": true,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     7.68,
+     7.638,
+     -0.55
+    ],
+    "prefill_tok_s": {
+     "code": [
+      431.712,
+      431.952,
+      0.06
+     ],
+     "math": [
+      469.339,
+      470.596,
+      0.27
+     ],
+     "prose": [
+      439.157,
+      437.983,
+      -0.27
+     ],
+     "mean": [
+      446.736,
+      446.844,
+      0.02
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      61.745,
+      62.23,
+      0.79
+     ],
+     "math": [
+      69.765,
+      70.244,
+      0.69
+     ],
+     "prose": [
+      47.346,
+      47.762,
+      0.88
+     ],
+     "mean": [
+      59.619,
+      60.079,
+      0.77
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 7.643,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 435.26,
+       "prefill_tok_s": 431.926,
+       "decode_tok_s": 61.848,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 433.86,
+       "prefill_tok_s": 470.198,
+       "decode_tok_s": 69.942,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 407.98,
+       "prefill_tok_s": 441.198,
+       "decode_tok_s": 47.458,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 7.631,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 434.62,
+       "prefill_tok_s": 432.562,
+       "decode_tok_s": 62.292,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 432.49,
+       "prefill_tok_s": 471.687,
+       "decode_tok_s": 70.334,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 410.65,
+       "prefill_tok_s": 438.329,
+       "decode_tok_s": 47.826,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 7.645,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 435.85,
+       "prefill_tok_s": 431.341,
+       "decode_tok_s": 62.168,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 434.5,
+       "prefill_tok_s": 469.505,
+       "decode_tok_s": 70.154,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 411.3,
+       "prefill_tok_s": 437.637,
+       "decode_tok_s": 47.698,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 7.717,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 435.69,
+       "prefill_tok_s": 431.499,
+       "decode_tok_s": 61.642,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 435.45,
+       "prefill_tok_s": 468.481,
+       "decode_tok_s": 69.588,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 411.79,
+       "prefill_tok_s": 437.116,
+       "decode_tok_s": 47.234,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  "tp1d4": {
+   "control_sha256": "b96e0ddb96db010a7d4f7f29fb6a798211994808c28354f2c0244d313f79ed7c",
+   "candidate_sha256": "0ae251a9fff175c2f0b23b35f5bb3aa858bbf5b3c025735b9b20a0e28fb796aa",
+   "tp": 1,
+   "depth": 4,
+   "cards": "0",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": true,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     7.675,
+     7.682,
+     0.09
+    ],
+    "prefill_tok_s": {
+     "code": [
+      432.976,
+      430.56,
+      -0.56
+     ],
+     "math": [
+      462.23,
+      463.558,
+      0.29
+     ],
+     "prose": [
+      438.51,
+      433.057,
+      -1.24
+     ],
+     "mean": [
+      444.572,
+      442.392,
+      -0.49
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      53.407,
+      63.01,
+      17.98
+     ],
+     "math": [
+      65.172,
+      76.899,
+      17.99
+     ],
+     "prose": [
+      35.587,
+      42.045,
+      18.15
+     ],
+     "mean": [
+      51.389,
+      60.652,
+      18.03
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 7.634,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 434.06,
+       "prefill_tok_s": 433.12,
+       "decode_tok_s": 53.485,
+       "match": true,
+       "spec": {
+        "steps": 76,
+        "drafted": 304,
+        "accepted": 179,
+        "through": [
+         61,
+         47,
+         38,
+         33,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 440.62,
+       "prefill_tok_s": 462.984,
+       "decode_tok_s": 65.334,
+       "match": true,
+       "spec": {
+        "steps": 63,
+        "drafted": 251,
+        "accepted": 192,
+        "through": [
+         57,
+         51,
+         45,
+         39,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 409.26,
+       "prefill_tok_s": 439.818,
+       "decode_tok_s": 35.692,
+       "match": true,
+       "spec": {
+        "steps": 115,
+        "drafted": 459,
+        "accepted": 140,
+        "through": [
+         66,
+         41,
+         19,
+         14,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 7.654,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 436.58,
+       "prefill_tok_s": 430.62,
+       "decode_tok_s": 63.041,
+       "match": true,
+       "spec": {
+        "steps": 76,
+        "drafted": 304,
+        "accepted": 179,
+        "through": [
+         61,
+         47,
+         38,
+         33,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 440.23,
+       "prefill_tok_s": 463.394,
+       "decode_tok_s": 76.919,
+       "match": true,
+       "spec": {
+        "steps": 63,
+        "drafted": 251,
+        "accepted": 192,
+        "through": [
+         57,
+         51,
+         45,
+         39,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 415.31,
+       "prefill_tok_s": 433.411,
+       "decode_tok_s": 42.102,
+       "match": true,
+       "spec": {
+        "steps": 115,
+        "drafted": 459,
+        "accepted": 140,
+        "through": [
+         66,
+         41,
+         19,
+         14,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 7.71,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 436.7,
+       "prefill_tok_s": 430.501,
+       "decode_tok_s": 62.98,
+       "match": true,
+       "spec": {
+        "steps": 76,
+        "drafted": 304,
+        "accepted": 179,
+        "through": [
+         61,
+         47,
+         38,
+         33,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 439.92,
+       "prefill_tok_s": 463.721,
+       "decode_tok_s": 76.879,
+       "match": true,
+       "spec": {
+        "steps": 63,
+        "drafted": 251,
+        "accepted": 192,
+        "through": [
+         57,
+         51,
+         45,
+         39,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 415.99,
+       "prefill_tok_s": 432.703,
+       "decode_tok_s": 41.989,
+       "match": true,
+       "spec": {
+        "steps": 115,
+        "drafted": 459,
+        "accepted": 140,
+        "through": [
+         66,
+         41,
+         19,
+         14,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 7.716,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 434.35,
+       "prefill_tok_s": 432.831,
+       "decode_tok_s": 53.329,
+       "match": true,
+       "spec": {
+        "steps": 76,
+        "drafted": 304,
+        "accepted": 179,
+        "through": [
+         61,
+         47,
+         38,
+         33,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 442.06,
+       "prefill_tok_s": 461.476,
+       "decode_tok_s": 65.009,
+       "match": true,
+       "spec": {
+        "steps": 63,
+        "drafted": 251,
+        "accepted": 192,
+        "through": [
+         57,
+         51,
+         45,
+         39,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 411.71,
+       "prefill_tok_s": 437.201,
+       "decode_tok_s": 35.483,
+       "match": true,
+       "spec": {
+        "steps": 115,
+        "drafted": 459,
+        "accepted": 140,
+        "through": [
+         66,
+         41,
+         19,
+         14,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  "tp2d0": {
+   "control_sha256": "b96e0ddb96db010a7d4f7f29fb6a798211994808c28354f2c0244d313f79ed7c",
+   "candidate_sha256": "0ae251a9fff175c2f0b23b35f5bb3aa858bbf5b3c025735b9b20a0e28fb796aa",
+   "tp": 2,
+   "depth": 0,
+   "cards": "0,1",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": null,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     8.352,
+     8.294,
+     -0.69
+    ],
+    "prefill_tok_s": {
+     "code": [
+      578.125,
+      575.813,
+      -0.4
+     ],
+     "math": [
+      701.626,
+      701.018,
+      -0.09
+     ],
+     "prose": [
+      690.796,
+      691.231,
+      0.06
+     ],
+     "mean": [
+      656.849,
+      656.021,
+      -0.13
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      46.852,
+      48.352,
+      3.2
+     ],
+     "math": [
+      47.383,
+      48.804,
+      3.0
+     ],
+     "prose": [
+      47.27,
+      48.745,
+      3.12
+     ],
+     "mean": [
+      47.168,
+      48.634,
+      3.11
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 8.409,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 323.87,
+       "prefill_tok_s": 580.48,
+       "decode_tok_s": 46.818,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 290.03,
+       "prefill_tok_s": 703.376,
+       "decode_tok_s": 47.298,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 260.02,
+       "prefill_tok_s": 692.254,
+       "decode_tok_s": 47.141,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 8.309,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 326.19,
+       "prefill_tok_s": 576.351,
+       "decode_tok_s": 48.373,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 290.96,
+       "prefill_tok_s": 701.127,
+       "decode_tok_s": 48.815,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 260.61,
+       "prefill_tok_s": 690.687,
+       "decode_tok_s": 48.758,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 8.28,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 326.8,
+       "prefill_tok_s": 575.275,
+       "decode_tok_s": 48.332,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 291.05,
+       "prefill_tok_s": 700.91,
+       "decode_tok_s": 48.794,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 260.2,
+       "prefill_tok_s": 691.776,
+       "decode_tok_s": 48.732,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 8.295,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 326.52,
+       "prefill_tok_s": 575.769,
+       "decode_tok_s": 46.885,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 291.48,
+       "prefill_tok_s": 699.876,
+       "decode_tok_s": 47.468,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 261.12,
+       "prefill_tok_s": 689.338,
+       "decode_tok_s": 47.4,
+       "match": true
+      }
+     }
+    }
+   ]
+  },
+  "tp2d3": {
+   "control_sha256": "b96e0ddb96db010a7d4f7f29fb6a798211994808c28354f2c0244d313f79ed7c",
+   "candidate_sha256": "0ae251a9fff175c2f0b23b35f5bb3aa858bbf5b3c025735b9b20a0e28fb796aa",
+   "tp": 2,
+   "depth": 3,
+   "cards": "0,1",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": true,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     9.405,
+     9.454,
+     0.53
+    ],
+    "prefill_tok_s": {
+     "code": [
+      548.579,
+      550.707,
+      0.39
+     ],
+     "math": [
+      658.553,
+      667.691,
+      1.39
+     ],
+     "prose": [
+      639.504,
+      643.205,
+      0.58
+     ],
+     "mean": [
+      615.545,
+      620.534,
+      0.81
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      89.439,
+      96.528,
+      7.93
+     ],
+     "math": [
+      102.95,
+      111.537,
+      8.34
+     ],
+     "prose": [
+      69.953,
+      75.88,
+      8.47
+     ],
+     "mean": [
+      87.447,
+      94.648,
+      8.23
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 9.355,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 345.09,
+       "prefill_tok_s": 544.785,
+       "decode_tok_s": 89.492,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 309.8,
+       "prefill_tok_s": 658.489,
+       "decode_tok_s": 103.154,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 280.76,
+       "prefill_tok_s": 641.117,
+       "decode_tok_s": 70.14,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 9.393,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 340.92,
+       "prefill_tok_s": 551.449,
+       "decode_tok_s": 96.509,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 303.12,
+       "prefill_tok_s": 673.001,
+       "decode_tok_s": 111.646,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 279.27,
+       "prefill_tok_s": 644.538,
+       "decode_tok_s": 76.029,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 9.515,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 341.84,
+       "prefill_tok_s": 549.965,
+       "decode_tok_s": 96.546,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 307.98,
+       "prefill_tok_s": 662.381,
+       "decode_tok_s": 111.429,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 280.43,
+       "prefill_tok_s": 641.871,
+       "decode_tok_s": 75.731,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 9.454,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 340.35,
+       "prefill_tok_s": 552.373,
+       "decode_tok_s": 89.385,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 309.74,
+       "prefill_tok_s": 658.617,
+       "decode_tok_s": 102.746,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 282.18,
+       "prefill_tok_s": 637.891,
+       "decode_tok_s": 69.767,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  "tp2d4": {
+   "control_sha256": "b96e0ddb96db010a7d4f7f29fb6a798211994808c28354f2c0244d313f79ed7c",
+   "candidate_sha256": "0ae251a9fff175c2f0b23b35f5bb3aa858bbf5b3c025735b9b20a0e28fb796aa",
+   "tp": 2,
+   "depth": 4,
+   "cards": "0,1",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": true,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     9.47,
+     9.415,
+     -0.57
+    ],
+    "prefill_tok_s": {
+     "code": [
+      551.005,
+      554.823,
+      0.69
+     ],
+     "math": [
+      650.467,
+      652.007,
+      0.24
+     ],
+     "prose": [
+      636.043,
+      638.933,
+      0.45
+     ],
+     "mean": [
+      612.505,
+      615.255,
+      0.45
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      85.684,
+      99.431,
+      16.04
+     ],
+     "math": [
+      106.255,
+      123.864,
+      16.57
+     ],
+     "prose": [
+      58.157,
+      67.77,
+      16.53
+     ],
+     "mean": [
+      83.365,
+      97.022,
+      16.38
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 9.445,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 341.51,
+       "prefill_tok_s": 550.496,
+       "decode_tok_s": 86.055,
+       "match": true,
+       "spec": {
+        "steps": 76,
+        "drafted": 304,
+        "accepted": 179,
+        "through": [
+         61,
+         47,
+         38,
+         33,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 312.46,
+       "prefill_tok_s": 652.884,
+       "decode_tok_s": 106.533,
+       "match": true,
+       "spec": {
+        "steps": 63,
+        "drafted": 251,
+        "accepted": 192,
+        "through": [
+         57,
+         51,
+         45,
+         39,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 282.61,
+       "prefill_tok_s": 636.92,
+       "decode_tok_s": 58.294,
+       "match": true,
+       "spec": {
+        "steps": 115,
+        "drafted": 459,
+        "accepted": 140,
+        "through": [
+         66,
+         41,
+         19,
+         14,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 9.423,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 337.15,
+       "prefill_tok_s": 557.615,
+       "decode_tok_s": 99.569,
+       "match": true,
+       "spec": {
+        "steps": 76,
+        "drafted": 304,
+        "accepted": 179,
+        "through": [
+         61,
+         47,
+         38,
+         33,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 312.62,
+       "prefill_tok_s": 652.549,
+       "decode_tok_s": 123.922,
+       "match": true,
+       "spec": {
+        "steps": 63,
+        "drafted": 251,
+        "accepted": 192,
+        "through": [
+         57,
+         51,
+         45,
+         39,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 281.52,
+       "prefill_tok_s": 639.386,
+       "decode_tok_s": 67.811,
+       "match": true,
+       "spec": {
+        "steps": 115,
+        "drafted": 459,
+        "accepted": 140,
+        "through": [
+         66,
+         41,
+         19,
+         14,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 9.408,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 340.56,
+       "prefill_tok_s": 552.032,
+       "decode_tok_s": 99.293,
+       "match": true,
+       "spec": {
+        "steps": 76,
+        "drafted": 304,
+        "accepted": 179,
+        "through": [
+         61,
+         47,
+         38,
+         33,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 313.14,
+       "prefill_tok_s": 651.466,
+       "decode_tok_s": 123.807,
+       "match": true,
+       "spec": {
+        "steps": 63,
+        "drafted": 251,
+        "accepted": 192,
+        "through": [
+         57,
+         51,
+         45,
+         39,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 281.92,
+       "prefill_tok_s": 638.479,
+       "decode_tok_s": 67.73,
+       "match": true,
+       "spec": {
+        "steps": 115,
+        "drafted": 459,
+        "accepted": 140,
+        "through": [
+         66,
+         41,
+         19,
+         14,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 9.494,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 340.88,
+       "prefill_tok_s": 551.514,
+       "decode_tok_s": 85.313,
+       "match": true,
+       "spec": {
+        "steps": 76,
+        "drafted": 304,
+        "accepted": 179,
+        "through": [
+         61,
+         47,
+         38,
+         33,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 314.79,
+       "prefill_tok_s": 648.051,
+       "decode_tok_s": 105.977,
+       "match": true,
+       "spec": {
+        "steps": 63,
+        "drafted": 251,
+        "accepted": 192,
+        "through": [
+         57,
+         51,
+         45,
+         39,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 283.39,
+       "prefill_tok_s": 635.167,
+       "decode_tok_s": 58.021,
+       "match": true,
+       "spec": {
+        "steps": 115,
+        "drafted": 459,
+        "accepted": 140,
+        "through": [
+         66,
+         41,
+         19,
+         14,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  "tp4d3": {
+   "control_sha256": "b96e0ddb96db010a7d4f7f29fb6a798211994808c28354f2c0244d313f79ed7c",
+   "candidate_sha256": "0ae251a9fff175c2f0b23b35f5bb3aa858bbf5b3c025735b9b20a0e28fb796aa",
+   "tp": 4,
+   "depth": 3,
+   "cards": "0,1,2,3",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": true,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     11.687,
+     11.681,
+     -0.06
+    ],
+    "prefill_tok_s": {
+     "code": [
+      702.659,
+      701.258,
+      -0.2
+     ],
+     "math": [
+      927.168,
+      927.42,
+      0.03
+     ],
+     "prose": [
+      939.85,
+      948.571,
+      0.93
+     ],
+     "mean": [
+      856.559,
+      859.083,
+      0.29
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      124.135,
+      124.493,
+      0.29
+     ],
+     "math": [
+      146.552,
+      147.094,
+      0.37
+     ],
+     "prose": [
+      99.664,
+      100.254,
+      0.59
+     ],
+     "mean": [
+      123.45,
+      123.947,
+      0.4
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 11.697,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 267.63,
+       "prefill_tok_s": 702.462,
+       "decode_tok_s": 124.296,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 219.81,
+       "prefill_tok_s": 928.074,
+       "decode_tok_s": 146.663,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 191.63,
+       "prefill_tok_s": 939.31,
+       "decode_tok_s": 99.824,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 11.683,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 267.74,
+       "prefill_tok_s": 702.174,
+       "decode_tok_s": 124.574,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 220.05,
+       "prefill_tok_s": 927.062,
+       "decode_tok_s": 146.993,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 190.16,
+       "prefill_tok_s": 946.571,
+       "decode_tok_s": 100.196,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 11.678,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 268.44,
+       "prefill_tok_s": 700.343,
+       "decode_tok_s": 124.413,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 219.88,
+       "prefill_tok_s": 927.779,
+       "decode_tok_s": 147.195,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 189.36,
+       "prefill_tok_s": 950.57,
+       "decode_tok_s": 100.312,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 11.677,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prompt_tokens": 188,
+       "prefill_ms": 267.48,
+       "prefill_tok_s": 702.856,
+       "decode_tok_s": 123.974,
+       "match": true,
+       "spec": {
+        "steps": 86,
+        "drafted": 255,
+        "accepted": 169,
+        "through": [
+         69,
+         55,
+         45,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prompt_tokens": 204,
+       "prefill_ms": 220.24,
+       "prefill_tok_s": 926.262,
+       "decode_tok_s": 146.441,
+       "match": true,
+       "spec": {
+        "steps": 77,
+        "drafted": 230,
+        "accepted": 178,
+        "through": [
+         68,
+         60,
+         50,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prompt_tokens": 180,
+       "prefill_ms": 191.41,
+       "prefill_tok_s": 940.39,
+       "decode_tok_s": 99.504,
+       "match": true,
+       "spec": {
+        "steps": 113,
+        "drafted": 339,
+        "accepted": 142,
+        "through": [
+         72,
+         45,
+         25,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ "screens": {
+  "single_matrix_rows_1_to_8": [
+   "SHAPE attn_q tp1 4096 6656 M=1 production=31.08us r4=32.28us r2all=31.66us r1=31.84us wg16=31.23us",
+   "SHAPE attn_q tp1 4096 6656 M=2 production=29.57us r4=30.81us r2all=29.58us r1=30.02us wg16=29.69us",
+   "SHAPE attn_q tp1 4096 6656 M=3 production=30.91us r4=33.90us r2all=30.97us r1=32.84us wg16=31.08us",
+   "SHAPE attn_q tp1 4096 6656 M=4 production=35.14us r4=43.18us r2all=35.14us r1=40.83us wg16=34.70us",
+   "SHAPE attn_q tp1 4096 6656 M=5 production=46.61us r4=50.37us r2all=38.06us r1=47.33us wg16=47.47us",
+   "SHAPE attn_q tp1 4096 6656 M=8 production=67.95us r4=90.47us r2all=57.17us r1=67.88us wg16=67.91us",
+   "SHAPE attn_k tp1 256 6656 M=1 production=9.64us r4=9.66us r2all=9.76us r1=9.72us wg16=9.77us",
+   "SHAPE attn_k tp1 256 6656 M=2 production=9.48us r4=9.58us r2all=9.44us r1=9.55us wg16=9.61us",
+   "SHAPE attn_k tp1 256 6656 M=3 production=9.61us r4=9.62us r2all=9.62us r1=9.62us wg16=9.72us",
+   "SHAPE attn_k tp1 256 6656 M=4 production=11.46us r4=11.46us r2all=11.45us r1=11.46us wg16=11.98us",
+   "SHAPE attn_k tp1 256 6656 M=5 production=12.82us r4=12.81us r2all=12.81us r1=12.82us wg16=13.04us",
+   "SHAPE attn_k tp1 256 6656 M=8 production=17.52us r4=17.52us r2all=17.51us r1=17.51us wg16=20.23us",
+   "SHAPE attn_output tp1 6656 4096 M=1 production=27.98us r4=28.56us r2all=27.98us r1=29.51us wg16=28.11us",
+   "SHAPE attn_output tp1 6656 4096 M=2 production=29.37us r4=29.70us r2all=29.30us r1=31.13us wg16=29.60us",
+   "SHAPE attn_output tp1 6656 4096 M=3 production=32.98us r4=31.46us r2all=32.96us r1=35.95us wg16=33.36us",
+   "SHAPE attn_output tp1 6656 4096 M=4 production=37.35us r4=33.40us r2all=37.85us r1=44.65us wg16=38.13us",
+   "SHAPE attn_output tp1 6656 4096 M=5 production=54.07us r4=39.40us r2all=44.30us r1=54.37us wg16=54.58us",
+   "SHAPE attn_output tp1 6656 4096 M=8 production=81.82us r4=64.00us r2all=68.47us r1=81.45us wg16=83.08us",
+   "SHAPE ffn_gate tp1 19968 6656 M=1 production=136.69us r4=150.17us r2all=138.41us r1=141.65us wg16=140.06us",
+   "SHAPE ffn_gate tp1 19968 6656 M=2 production=139.42us r4=150.54us r2all=139.08us r1=138.89us wg16=137.86us",
+   "SHAPE ffn_gate tp1 19968 6656 M=3 production=141.56us r4=162.87us r2all=141.40us r1=152.32us wg16=143.31us",
+   "SHAPE ffn_gate tp1 19968 6656 M=4 production=159.53us r4=216.06us r2all=159.82us r1=189.15us wg16=160.48us",
+   "SHAPE ffn_gate tp1 19968 6656 M=5 production=227.56us r4=264.59us r2all=186.07us r1=226.54us wg16=228.88us",
+   "SHAPE ffn_gate tp1 19968 6656 M=8 production=346.08us r4=535.59us r2all=283.66us r1=343.70us wg16=344.92us",
+   "SHAPE ffn_down tp1 6656 19968 M=1 production=135.79us r4=133.95us r2all=135.95us r1=148.86us wg16=135.79us",
+   "SHAPE ffn_down tp1 6656 19968 M=2 production=147.06us r4=143.65us r2all=147.64us r1=160.30us wg16=146.50us",
+   "SHAPE ffn_down tp1 6656 19968 M=3 production=172.71us r4=143.83us r2all=172.71us r1=194.01us wg16=172.38us",
+   "SHAPE ffn_down tp1 6656 19968 M=4 production=222.34us r4=228.87us r2all=220.85us r1=245.19us wg16=216.63us",
+   "SHAPE ffn_down tp1 6656 19968 M=5 production=321.13us r4=277.03us r2all=237.96us r1=327.45us wg16=317.25us",
+   "SHAPE ffn_down tp1 6656 19968 M=8 production=484.53us r4=579.72us r2all=379.39us r1=493.44us wg16=477.98us",
+   "SHAPE output tp1 202048 6656 M=1 production=1278.49us r4=1334.50us r2all=1278.64us r1=1288.37us wg16=1281.65us",
+   "SHAPE output tp1 202048 6656 M=2 production=1299.56us r4=1391.05us r2all=1300.13us r1=1322.67us wg16=1306.33us",
+   "SHAPE output tp1 202048 6656 M=3 production=1513.29us r4=1435.90us r2all=1505.22us r1=1695.24us wg16=1507.84us",
+   "SHAPE output tp1 202048 6656 M=4 production=1836.41us r4=2307.24us r2all=1843.60us r1=2201.36us wg16=1849.92us",
+   "SHAPE output tp1 202048 6656 M=5 production=2613.98us r4=2718.95us r2all=2129.36us r1=2595.05us wg16=2638.16us",
+   "SHAPE output tp1 202048 6656 M=8 production=3608.82us r4=5345.81us r2all=3025.75us r1=3634.00us wg16=3636.70us",
+   "SHAPE attn_q tp2 2048 6656 M=1 production=16.47us r4=20.85us r2all=17.40us r1=16.19us wg16=16.17us",
+   "SHAPE attn_q tp2 2048 6656 M=2 production=16.62us r4=24.37us r2all=18.95us r1=16.58us wg16=16.63us",
+   "SHAPE attn_q tp2 2048 6656 M=3 production=18.21us r4=28.87us r2all=21.68us r1=18.59us wg16=18.16us",
+   "SHAPE attn_q tp2 2048 6656 M=4 production=22.53us r4=39.45us r2all=24.38us r1=22.58us wg16=22.22us",
+   "SHAPE attn_q tp2 2048 6656 M=5 production=26.07us r4=46.12us r2all=26.03us r1=26.29us wg16=25.93us",
+   "SHAPE attn_q tp2 2048 6656 M=8 production=36.77us r4=85.89us r2all=36.73us r1=36.47us wg16=36.48us",
+   "SHAPE attn_k tp2 128 6656 M=1 production=9.62us r4=9.71us r2all=9.58us r1=9.69us wg16=9.79us",
+   "SHAPE attn_k tp2 128 6656 M=2 production=9.25us r4=9.28us r2all=9.37us r1=9.31us wg16=9.44us",
+   "SHAPE attn_k tp2 128 6656 M=3 production=9.49us r4=9.49us r2all=9.49us r1=9.49us wg16=9.72us",
+   "SHAPE attn_k tp2 128 6656 M=4 production=10.99us r4=10.99us r2all=10.98us r1=10.99us wg16=11.86us",
+   "SHAPE attn_k tp2 128 6656 M=5 production=12.31us r4=12.32us r2all=12.32us r1=12.32us wg16=12.99us",
+   "SHAPE attn_k tp2 128 6656 M=8 production=17.15us r4=17.15us r2all=17.15us r1=17.16us wg16=19.74us",
+   "SHAPE attn_output tp2 3328 4096 M=1 production=14.84us r4=15.33us r2all=14.83us r1=14.82us wg16=14.95us",
+   "SHAPE attn_output tp2 3328 4096 M=2 production=16.06us r4=16.42us r2all=15.24us r1=15.84us wg16=15.98us",
+   "SHAPE attn_output tp2 3328 4096 M=3 production=18.47us r4=18.26us r2all=16.37us r1=18.45us wg16=18.69us",
+   "SHAPE attn_output tp2 3328 4096 M=4 production=22.83us r4=22.18us r2all=18.32us r1=22.82us wg16=23.12us",
+   "SHAPE attn_output tp2 3328 4096 M=5 production=27.84us r4=28.17us r2all=21.21us r1=27.85us wg16=28.33us",
+   "SHAPE attn_output tp2 3328 4096 M=8 production=41.59us r4=50.98us r2all=31.34us r1=41.47us wg16=41.66us",
+   "SHAPE ffn_gate tp2 9984 6656 M=1 production=70.13us r4=81.81us r2all=70.06us r1=69.02us wg16=70.62us",
+   "SHAPE ffn_gate tp2 9984 6656 M=2 production=73.59us r4=89.59us r2all=73.56us r1=70.24us wg16=74.29us",
+   "SHAPE ffn_gate tp2 9984 6656 M=3 production=82.90us r4=99.12us r2all=83.05us r1=77.26us wg16=84.03us",
+   "SHAPE ffn_gate tp2 9984 6656 M=4 production=97.71us r4=122.22us r2all=99.32us r1=98.14us wg16=97.66us",
+   "SHAPE ffn_gate tp2 9984 6656 M=5 production=119.75us r4=150.68us r2all=116.16us r1=118.73us wg16=121.19us",
+   "SHAPE ffn_gate tp2 9984 6656 M=8 production=177.54us r4=279.92us r2all=175.51us r1=176.95us wg16=177.95us",
+   "SHAPE ffn_down tp2 3328 19968 M=1 production=73.26us r4=71.67us r2all=68.75us r1=73.39us wg16=72.56us",
+   "SHAPE ffn_down tp2 3328 19968 M=2 production=80.57us r4=111.70us r2all=71.40us r1=80.87us wg16=79.29us",
+   "SHAPE ffn_down tp2 3328 19968 M=3 production=96.96us r4=115.54us r2all=81.63us r1=97.07us wg16=94.66us",
+   "SHAPE ffn_down tp2 3328 19968 M=4 production=122.92us r4=195.64us r2all=113.19us r1=123.33us wg16=120.12us",
+   "SHAPE ffn_down tp2 3328 19968 M=5 production=161.00us r4=247.41us r2all=117.31us r1=162.56us wg16=153.79us",
+   "SHAPE ffn_down tp2 3328 19968 M=8 production=248.97us r4=549.12us r2all=199.86us r1=245.86us wg16=241.71us",
+   "SHAPE output tp2 101024 6656 M=1 production=644.35us r4=670.76us r2all=645.24us r1=647.14us wg16=644.60us",
+   "SHAPE output tp2 101024 6656 M=2 production=654.25us r4=708.70us r2all=655.49us r1=661.37us wg16=656.11us",
+   "SHAPE output tp2 101024 6656 M=3 production=703.46us r4=720.48us r2all=700.45us r1=782.47us wg16=706.79us",
+   "SHAPE output tp2 101024 6656 M=4 production=883.98us r4=1142.16us r2all=877.14us r1=1054.60us wg16=882.91us",
+   "SHAPE output tp2 101024 6656 M=5 production=1290.22us r4=1366.34us r2all=1054.37us r1=1283.75us wg16=1307.80us",
+   "SHAPE output tp2 101024 6656 M=8 production=1839.20us r4=2707.47us r2all=1520.58us r1=1822.06us wg16=1855.10us",
+   "SHAPE attn_q tp4 1024 6656 M=1 production=11.68us r4=19.04us r2all=14.86us r1=11.76us wg16=11.61us",
+   "SHAPE attn_q tp4 1024 6656 M=2 production=12.29us r4=21.73us r2all=15.59us r1=12.36us wg16=12.23us",
+   "SHAPE attn_q tp4 1024 6656 M=3 production=12.99us r4=25.09us r2all=16.84us r1=13.08us wg16=12.97us",
+   "SHAPE attn_q tp4 1024 6656 M=4 production=15.57us r4=33.46us r2all=19.00us r1=15.41us wg16=15.58us",
+   "SHAPE attn_q tp4 1024 6656 M=5 production=16.81us r4=37.94us r2all=19.24us r1=16.74us wg16=16.75us",
+   "SHAPE attn_q tp4 1024 6656 M=8 production=22.18us r4=72.18us r2all=27.52us r1=22.13us wg16=22.17us",
+   "SHAPE attn_k tp4 64 6656 M=1 production=8.57us r4=8.57us r2all=8.73us r1=8.66us wg16=8.68us",
+   "SHAPE attn_k tp4 64 6656 M=2 production=9.14us r4=9.14us r2all=9.15us r1=9.14us wg16=9.27us",
+   "SHAPE attn_k tp4 64 6656 M=3 production=9.54us r4=9.54us r2all=9.55us r1=9.54us wg16=9.79us",
+   "SHAPE attn_k tp4 64 6656 M=4 production=10.92us r4=10.91us r2all=10.92us r1=10.92us wg16=11.67us",
+   "SHAPE attn_k tp4 64 6656 M=5 production=12.26us r4=12.26us r2all=12.26us r1=12.26us wg16=12.93us",
+   "SHAPE attn_k tp4 64 6656 M=8 production=16.98us r4=16.97us r2all=16.97us r1=16.97us wg16=19.00us",
+   "SHAPE attn_output tp4 1664 4096 M=1 production=8.12us r4=9.63us r2all=8.41us r1=8.11us wg16=8.16us",
+   "SHAPE attn_output tp4 1664 4096 M=2 production=8.58us r4=13.05us r2all=9.22us r1=8.41us wg16=8.55us",
+   "SHAPE attn_output tp4 1664 4096 M=3 production=9.58us r4=14.19us r2all=11.33us r1=9.55us wg16=9.99us",
+   "SHAPE attn_output tp4 1664 4096 M=4 production=11.60us r4=19.40us r2all=13.00us r1=11.53us wg16=12.16us",
+   "SHAPE attn_output tp4 1664 4096 M=5 production=13.53us r4=24.48us r2all=13.77us r1=13.35us wg16=14.51us",
+   "SHAPE attn_output tp4 1664 4096 M=8 production=18.83us r4=46.95us r2all=20.57us r1=18.76us wg16=20.49us",
+   "SHAPE ffn_gate tp4 4992 6656 M=1 production=39.93us r4=35.32us r2all=39.90us r1=36.45us wg16=41.03us",
+   "SHAPE ffn_gate tp4 4992 6656 M=2 production=42.89us r4=36.93us r2all=42.90us r1=39.16us wg16=44.33us",
+   "SHAPE ffn_gate tp4 4992 6656 M=3 production=48.78us r4=39.41us r2all=48.36us r1=43.85us wg16=50.76us",
+   "SHAPE ffn_gate tp4 4992 6656 M=4 production=60.89us r4=49.46us r2all=60.60us r1=55.22us wg16=62.42us",
+   "SHAPE ffn_gate tp4 4992 6656 M=5 production=67.73us r4=61.11us r2all=74.01us r1=67.94us wg16=67.61us",
+   "SHAPE ffn_gate tp4 4992 6656 M=8 production=100.60us r4=112.24us r2all=102.85us r1=100.77us wg16=100.88us",
+   "SHAPE ffn_down tp4 1664 19968 M=1 production=35.67us r4=52.05us r2all=39.03us r1=36.40us wg16=35.74us",
+   "SHAPE ffn_down tp4 1664 19968 M=2 production=38.48us r4=63.78us r2all=43.81us r1=37.74us wg16=38.51us",
+   "SHAPE ffn_down tp4 1664 19968 M=3 production=43.81us r4=72.99us r2all=52.92us r1=43.76us wg16=45.28us",
+   "SHAPE ffn_down tp4 1664 19968 M=4 production=54.19us r4=103.57us r2all=66.41us r1=53.62us wg16=57.26us",
+   "SHAPE ffn_down tp4 1664 19968 M=5 production=69.21us r4=129.21us r2all=72.02us r1=68.28us wg16=70.38us",
+   "SHAPE ffn_down tp4 1664 19968 M=8 production=117.57us r4=301.59us r2all=139.54us r1=116.87us wg16=117.70us",
+   "SHAPE output tp4 50512 6656 M=1 production=327.46us r4=342.32us r2all=327.79us r1=324.96us wg16=328.65us",
+   "SHAPE output tp4 50512 6656 M=2 production=329.57us r4=363.73us r2all=333.17us r1=335.95us wg16=329.97us",
+   "SHAPE output tp4 50512 6656 M=3 production=350.30us r4=379.52us r2all=349.90us r1=373.93us wg16=355.30us",
+   "SHAPE output tp4 50512 6656 M=4 production=426.28us r4=564.42us r2all=425.72us r1=485.74us wg16=422.84us",
+   "SHAPE output tp4 50512 6656 M=5 production=606.98us r4=684.69us r2all=507.25us r1=607.24us wg16=613.36us",
+   "SHAPE output tp4 50512 6656 M=8 production=901.34us r4=1370.45us r2all=773.44us r1=901.44us wg16=910.75us",
+   "PASS_TOTAL tp1 M=1 production=28.245ms(+0.0%) r4=29.766ms(+5.4%) r2all=28.505ms(+0.9%) r1=29.617ms(+4.9%) wg16=28.635ms(+1.4%)",
+   "PASS_TOTAL tp1 M=2 production=29.035ms(+0.0%) r4=30.262ms(+4.2%) r2all=29.024ms(-0.0%) r1=29.837ms(+2.8%) wg16=28.889ms(-0.5%)",
+   "PASS_TOTAL tp1 M=3 production=31.145ms(+0.0%) r4=32.016ms(+2.8%) r2all=31.128ms(-0.1%) r1=33.911ms(+8.9%) wg16=31.355ms(+0.7%)",
+   "PASS_TOTAL tp1 M=4 production=36.778ms(+0.0%) r4=44.098ms(+19.9%) r2all=36.762ms(-0.0%) r1=42.382ms(+15.2%) wg16=36.642ms(-0.4%)",
+   "PASS_TOTAL tp1 M=5 production=51.972ms(+0.0%) r4=53.262ms(+2.5%) r2all=41.449ms(-20.2%) r1=52.266ms(+0.6%) wg16=52.071ms(+0.2%)",
+   "PASS_TOTAL tp1 M=8 production=77.940ms(+0.0%) r4=105.752ms(+35.7%) r2all=63.582ms(-18.4%) r1=78.154ms(+0.3%) wg16=77.851ms(-0.1%)",
+   "PASS_TOTAL tp2 M=1 production=15.232ms(+0.0%) r4=16.882ms(+10.8%) r2all=15.085ms(-1.0%) r1=15.105ms(-0.8%) wg16=15.239ms(+0.0%)",
+   "PASS_TOTAL tp2 M=2 production=16.022ms(+0.0%) r4=20.187ms(+26.0%) r2all=15.756ms(-1.7%) r1=15.688ms(-2.1%) wg16=16.049ms(+0.2%)",
+   "PASS_TOTAL tp2 M=3 production=18.209ms(+0.0%) r4=21.976ms(+20.7%) r2all=17.676ms(-2.9%) r1=17.745ms(-2.5%) wg16=18.240ms(+0.2%)",
+   "PASS_TOTAL tp2 M=4 production=22.110ms(+0.0%) r4=30.425ms(+37.6%) r2all=21.723ms(-1.8%) r1=22.352ms(+1.1%) wg16=22.032ms(-0.3%)",
+   "PASS_TOTAL tp2 M=5 production=27.555ms(+0.0%) r4=37.445ms(+35.9%) r2all=24.327ms(-11.7%) r1=27.549ms(-0.0%) wg16=27.430ms(-0.5%)",
+   "PASS_TOTAL tp2 M=8 production=41.021ms(+0.0%) r4=73.740ms(+79.8%) r2all=37.400ms(-8.8%) r1=40.743ms(-0.7%) wg16=40.944ms(-0.2%)",
+   "PASS_TOTAL tp4 M=1 production=8.863ms(+0.0%) r4=10.094ms(+13.9%) r2all=9.398ms(+6.0%) r1=8.555ms(-3.5%) wg16=8.989ms(+1.4%)",
+   "PASS_TOTAL tp4 M=2 production=9.466ms(+0.0%) r4=11.410ms(+20.5%) r2all=10.125ms(+7.0%) r1=9.045ms(-4.5%) wg16=9.623ms(+1.7%)",
+   "PASS_TOTAL tp4 M=3 production=10.543ms(+0.0%) r4=12.613ms(+19.6%) r2all=11.464ms(+8.7%) r1=10.059ms(-4.6%) wg16=10.876ms(+3.2%)",
+   "PASS_TOTAL tp4 M=4 production=12.934ms(+0.0%) r4=16.718ms(+29.3%) r2all=13.970ms(+8.0%) r1=12.354ms(-4.5%) wg16=13.359ms(+3.3%)",
+   "PASS_TOTAL tp4 M=5 production=14.976ms(+0.0%) r4=20.253ms(+35.2%) r2all=15.941ms(+6.4%) r1=14.934ms(-0.3%) wg16=15.146ms(+1.1%)",
+   "PASS_TOTAL tp4 M=8 production=22.529ms(+0.0%) r4=40.440ms(+79.5%) r2all=24.422ms(+8.4%) r1=22.500ms(-0.1%) wg16=22.869ms(+1.5%)"
+  ],
+  "per_layer_launches_rows_1_to_5": [
+   "KERNEL qkvg   tp1 M=1 prodR=2 R1=60.71us R2=63.27us R4=71.68us",
+   "KERNEL qkvg   tp1 M=2 prodR=2 R1=63.65us R2=66.65us R4=82.14us",
+   "KERNEL qkvg   tp1 M=3 prodR=2 R1=75.96us R2=75.41us R4=89.98us",
+   "KERNEL qkvg   tp1 M=4 prodR=2 R1=93.76us R2=85.36us R4=113.01us",
+   "KERNEL qkvg   tp1 M=5 prodR=1 R1=115.42us R2=108.74us R4=151.72us",
+   "KERNEL wo     tp1 M=1 prodR=2 R1=30.70us R2=28.71us R4=29.29us",
+   "KERNEL wo     tp1 M=2 prodR=2 R1=30.91us R2=29.23us R4=29.62us",
+   "KERNEL wo     tp1 M=3 prodR=2 R1=35.86us R2=33.00us R4=31.30us",
+   "KERNEL wo     tp1 M=4 prodR=2 R1=43.83us R2=37.53us R4=33.33us",
+   "KERNEL wo     tp1 M=5 prodR=1 R1=53.28us R2=43.76us R4=38.64us",
+   "KERNEL down   tp1 M=1 prodR=2 R1=144.87us R2=136.33us R4=132.52us",
+   "KERNEL down   tp1 M=2 prodR=2 R1=157.37us R2=145.33us R4=142.46us",
+   "KERNEL down   tp1 M=3 prodR=2 R1=189.82us R2=169.97us R4=142.35us",
+   "KERNEL down   tp1 M=4 prodR=2 R1=240.17us R2=217.10us R4=228.62us",
+   "KERNEL down   tp1 M=5 prodR=1 R1=320.48us R2=234.13us R4=278.58us",
+   "KERNEL head   tp1 M=1 prodR=2 R1=1292.12us R2=1280.39us R4=1328.43us",
+   "KERNEL head   tp1 M=2 prodR=2 R1=1342.55us R2=1303.52us R4=1392.09us",
+   "KERNEL head   tp1 M=3 prodR=2 R1=1754.68us R2=1536.23us R4=1443.27us",
+   "KERNEL head   tp1 M=4 prodR=2 R1=2178.07us R2=1827.13us R4=2308.10us",
+   "KERNEL head   tp1 M=5 prodR=1 R1=2507.36us R2=2069.67us R4=2673.62us",
+   "SUM tp1 M=1 production=13.152ms best=12.821ms(-2.5%) r1=13.579ms(+3.2%)",
+   "SUM tp1 M=3 production=16.012ms best=14.394ms(-10.1%) r1=17.440ms(+8.9%)",
+   "SUM tp1 M=4 production=19.507ms best=19.288ms(-1.1%) r1=21.822ms(+11.9%)",
+   "SUM tp1 M=5 production=27.945ms best=21.908ms(-21.6%) r1=27.945ms(+0.0%)",
+   "KERNEL qkvg   tp2 M=1 prodR=2 R1=35.66us R2=39.67us R4=32.57us",
+   "KERNEL qkvg   tp2 M=2 prodR=2 R1=37.76us R2=42.43us R4=35.66us",
+   "KERNEL qkvg   tp2 M=3 prodR=2 R1=43.03us R2=45.75us R4=37.15us",
+   "KERNEL qkvg   tp2 M=4 prodR=2 R1=55.92us R2=51.47us R4=44.39us",
+   "KERNEL qkvg   tp2 M=5 prodR=1 R1=66.38us R2=65.40us R4=56.93us",
+   "KERNEL wo     tp2 M=1 prodR=1 R1=15.60us R2=15.20us R4=15.76us",
+   "KERNEL wo     tp2 M=2 prodR=1 R1=16.75us R2=15.69us R4=17.48us",
+   "KERNEL wo     tp2 M=3 prodR=1 R1=19.33us R2=16.90us R4=19.10us",
+   "KERNEL wo     tp2 M=4 prodR=1 R1=24.43us R2=19.11us R4=23.21us",
+   "KERNEL wo     tp2 M=5 prodR=1 R1=28.99us R2=21.44us R4=28.62us",
+   "KERNEL down   tp2 M=1 prodR=1 R1=71.76us R2=68.41us R4=71.19us",
+   "KERNEL down   tp2 M=2 prodR=1 R1=79.12us R2=71.47us R4=109.55us",
+   "KERNEL down   tp2 M=3 prodR=1 R1=94.69us R2=79.96us R4=112.97us",
+   "KERNEL down   tp2 M=4 prodR=1 R1=119.48us R2=109.87us R4=193.98us",
+   "KERNEL down   tp2 M=5 prodR=1 R1=159.01us R2=113.91us R4=246.10us",
+   "KERNEL head   tp2 M=1 prodR=2 R1=649.02us R2=645.48us R4=669.76us",
+   "KERNEL head   tp2 M=2 prodR=2 R1=666.23us R2=657.92us R4=717.66us",
+   "KERNEL head   tp2 M=3 prodR=2 R1=824.27us R2=731.75us R4=731.58us",
+   "KERNEL head   tp2 M=4 prodR=2 R1=1073.34us R2=896.49us R4=1161.41us",
+   "KERNEL head   tp2 M=5 prodR=1 R1=1259.48us R2=1036.08us R4=1365.13us",
+   "SUM tp2 M=1 production=7.251ms best=6.687ms(-7.8%) r1=7.046ms(-2.8%)",
+   "SUM tp2 M=3 production=9.040ms best=7.700ms(-14.8%) r1=8.991ms(-0.5%)",
+   "SUM tp2 M=4 production=11.056ms best=9.912ms(-10.3%) r1=11.464ms(+3.7%)",
+   "SUM tp2 M=5 production=14.488ms best=11.035ms(-23.8%) r1=14.488ms(+0.0%)",
+   "KERNEL qkvg   tp4 M=1 prodR=2 R1=23.19us R2=19.09us R4=20.64us",
+   "KERNEL qkvg   tp4 M=2 prodR=2 R1=25.49us R2=19.44us R4=26.38us",
+   "KERNEL qkvg   tp4 M=3 prodR=2 R1=30.09us R2=21.49us R4=29.74us",
+   "KERNEL qkvg   tp4 M=4 prodR=2 R1=39.15us R2=23.68us R4=36.17us",
+   "KERNEL qkvg   tp4 M=5 prodR=1 R1=44.84us R2=26.18us R4=45.55us",
+   "KERNEL wo     tp4 M=1 prodR=1 R1=8.41us R2=9.29us R4=10.66us",
+   "KERNEL wo     tp4 M=2 prodR=1 R1=8.96us R2=10.01us R4=14.65us",
+   "KERNEL wo     tp4 M=3 prodR=1 R1=9.98us R2=11.90us R4=14.83us",
+   "KERNEL wo     tp4 M=4 prodR=1 R1=12.08us R2=13.37us R4=20.28us",
+   "KERNEL wo     tp4 M=5 prodR=1 R1=13.75us R2=14.00us R4=24.96us",
+   "KERNEL down   tp4 M=1 prodR=1 R1=35.68us R2=38.00us R4=48.90us",
+   "KERNEL down   tp4 M=2 prodR=1 R1=37.35us R2=41.98us R4=61.29us",
+   "KERNEL down   tp4 M=3 prodR=1 R1=41.55us R2=51.17us R4=69.58us",
+   "KERNEL down   tp4 M=4 prodR=1 R1=52.62us R2=65.60us R4=101.26us",
+   "KERNEL down   tp4 M=5 prodR=1 R1=68.60us R2=71.91us R4=127.46us",
+   "KERNEL head   tp4 M=1 prodR=2 R1=327.87us R2=326.93us R4=345.20us",
+   "KERNEL head   tp4 M=2 prodR=2 R1=333.82us R2=335.55us R4=371.07us",
+   "KERNEL head   tp4 M=3 prodR=2 R1=385.23us R2=352.87us R4=384.58us",
+   "KERNEL head   tp4 M=4 prodR=2 R1=507.18us R2=438.33us R4=574.77us",
+   "KERNEL head   tp4 M=5 prodR=1 R1=617.05us R2=514.51us R4=690.31us",
+   "SUM tp4 M=1 production=3.612ms best=3.612ms(+0.0%) r1=3.826ms(+5.9%)",
+   "SUM tp4 M=3 production=4.149ms best=4.149ms(+0.0%) r1=4.629ms(+11.6%)",
+   "SUM tp4 M=4 production=5.035ms best=5.035ms(+0.0%) r1=5.908ms(+17.3%)",
+   "SUM tp4 M=5 production=7.231ms best=6.158ms(-14.8%) r1=7.231ms(+0.0%)"
+  ],
+  "per_layer_launches_rows_5_to_8": [
+   "KERNEL qkvg   tp1 M=5 prodR=1 R1=113.55us R2=106.39us R4=150.54us",
+   "KERNEL qkvg   tp1 M=6 prodR=1 R1=130.84us R2=119.31us R4=173.86us",
+   "KERNEL qkvg   tp1 M=7 prodR=1 R1=150.11us R2=139.46us R4=227.83us",
+   "KERNEL qkvg   tp1 M=8 prodR=1 R1=165.50us R2=153.91us R4=264.49us",
+   "KERNEL wo     tp1 M=5 prodR=1 R1=56.29us R2=46.36us R4=40.84us",
+   "KERNEL wo     tp1 M=6 prodR=1 R1=59.21us R2=49.20us R4=43.62us",
+   "KERNEL wo     tp1 M=7 prodR=1 R1=70.83us R2=57.68us R4=52.59us",
+   "KERNEL wo     tp1 M=8 prodR=1 R1=78.89us R2=66.04us R4=60.62us",
+   "KERNEL down   tp1 M=5 prodR=1 R1=327.49us R2=234.45us R4=278.69us",
+   "KERNEL down   tp1 M=6 prodR=1 R1=341.47us R2=282.61us R4=370.39us",
+   "KERNEL down   tp1 M=7 prodR=1 R1=430.21us R2=346.12us R4=491.76us",
+   "KERNEL down   tp1 M=8 prodR=1 R1=463.44us R2=364.67us R4=581.18us",
+   "KERNEL head   tp1 M=5 prodR=1 R1=2208.25us R2=1827.83us R4=2502.97us",
+   "KERNEL head   tp1 M=6 prodR=1 R1=2684.41us R2=2256.90us R4=3490.56us",
+   "KERNEL head   tp1 M=7 prodR=1 R1=3143.06us R2=2594.03us R4=4486.65us",
+   "KERNEL head   tp1 M=8 prodR=1 R1=3386.72us R2=2852.99us R4=5186.30us",
+   "KERNEL qkvg   tp2 M=5 prodR=1 R1=63.61us R2=62.48us R4=53.58us",
+   "KERNEL qkvg   tp2 M=6 prodR=1 R1=71.95us R2=70.94us R4=61.97us",
+   "KERNEL qkvg   tp2 M=7 prodR=1 R1=84.55us R2=84.52us R4=82.73us",
+   "KERNEL qkvg   tp2 M=8 prodR=1 R1=91.80us R2=92.85us R4=95.97us",
+   "KERNEL wo     tp2 M=5 prodR=1 R1=26.43us R2=20.00us R4=27.00us",
+   "KERNEL wo     tp2 M=6 prodR=1 R1=30.09us R2=23.55us R4=32.36us",
+   "KERNEL wo     tp2 M=7 prodR=1 R1=36.19us R2=26.37us R4=41.83us",
+   "KERNEL wo     tp2 M=8 prodR=1 R1=39.87us R2=29.50us R4=48.61us",
+   "KERNEL down   tp2 M=5 prodR=1 R1=154.29us R2=110.98us R4=241.88us",
+   "KERNEL down   tp2 M=6 prodR=1 R1=170.04us R2=146.92us R4=330.35us",
+   "KERNEL down   tp2 M=7 prodR=1 R1=211.55us R2=180.50us R4=451.32us",
+   "KERNEL down   tp2 M=8 prodR=1 R1=237.31us R2=190.18us R4=535.87us",
+   "KERNEL head   tp2 M=5 prodR=1 R1=1105.91us R2=894.88us R4=1244.69us",
+   "KERNEL head   tp2 M=6 prodR=1 R1=1288.66us R2=1077.52us R4=1733.08us",
+   "KERNEL head   tp2 M=7 prodR=1 R1=1560.62us R2=1268.89us R4=2263.55us",
+   "KERNEL head   tp2 M=8 prodR=1 R1=1682.25us R2=1414.59us R4=2627.29us",
+   "KERNEL qkvg   tp4 M=5 prodR=1 R1=43.75us R2=25.61us R4=45.37us",
+   "KERNEL qkvg   tp4 M=6 prodR=1 R1=48.72us R2=30.56us R4=50.41us",
+   "KERNEL qkvg   tp4 M=7 prodR=1 R1=55.33us R2=33.14us R4=69.03us",
+   "KERNEL qkvg   tp4 M=8 prodR=1 R1=59.25us R2=37.18us R4=80.19us",
+   "KERNEL wo     tp4 M=5 prodR=1 R1=13.60us R2=13.65us R4=24.49us",
+   "KERNEL wo     tp4 M=6 prodR=1 R1=14.89us R2=16.81us R4=30.05us",
+   "KERNEL wo     tp4 M=7 prodR=1 R1=17.01us R2=18.53us R4=39.40us",
+   "KERNEL wo     tp4 M=8 prodR=1 R1=18.85us R2=20.65us R4=46.63us",
+   "KERNEL down   tp4 M=5 prodR=1 R1=69.51us R2=71.70us R4=126.77us",
+   "KERNEL down   tp4 M=6 prodR=1 R1=73.98us R2=84.74us R4=155.47us",
+   "KERNEL down   tp4 M=7 prodR=1 R1=96.71us R2=106.53us R4=213.07us",
+   "KERNEL down   tp4 M=8 prodR=1 R1=113.67us R2=133.50us R4=284.94us",
+   "KERNEL head   tp4 M=5 prodR=1 R1=545.57us R2=456.59us R4=623.13us",
+   "KERNEL head   tp4 M=6 prodR=1 R1=628.27us R2=531.07us R4=843.10us",
+   "KERNEL head   tp4 M=7 prodR=1 R1=732.22us R2=602.71us R4=1105.83us",
+   "KERNEL head   tp4 M=8 prodR=1 R1=822.11us R2=701.10us R4=1311.18us"
+  ],
+  "gate_up_outputs_per_subgroup": [
+   "GATEUP tp4 N=5120 M=1 prod=67.57us O1=67.63us O2=94.06us O4=124.23us",
+   "GATEUP tp4 N=5120 M=2 prod=69.73us O1=69.79us O2=82.79us O4=113.96us",
+   "GATEUP tp4 N=5120 M=3 prod=77.36us O1=77.77us O2=95.55us O4=82.74us",
+   "GATEUP tp4 N=5120 M=4 prod=89.38us O1=88.90us O2=116.16us O4=149.61us",
+   "GATEUP tp4 N=5120 M=5 prod=105.00us O1=104.68us O2=137.01us O4=152.54us",
+   "GATEUP tp4 N=5120 M=6 prod=122.02us O1=122.25us O2=170.27us O4=257.70us",
+   "GATEUP tp4 N=5120 M=8 prod=160.57us O1=160.06us O2=248.52us O4=342.01us",
+   "GATEUP tp2 N=9984 M=1 prod=132.11us O1=132.21us O2=138.36us O4=143.36us",
+   "GATEUP tp2 N=9984 M=2 prod=135.89us O1=134.25us O2=147.60us O4=212.48us",
+   "GATEUP tp2 N=9984 M=3 prod=138.43us O1=138.41us O2=156.59us O4=179.34us",
+   "GATEUP tp2 N=9984 M=4 prod=153.73us O1=155.32us O2=218.17us O4=305.73us",
+   "GATEUP tp2 N=9984 M=5 prod=180.72us O1=176.67us O2=270.34us O4=308.10us",
+   "GATEUP tp2 N=9984 M=6 prod=208.02us O1=208.04us O2=339.08us O4=516.35us",
+   "GATEUP tp2 N=9984 M=8 prod=261.50us O1=266.35us O2=488.78us O4=694.64us",
+   "GATEUP tp1 N=19968 M=1 prod=260.06us O1=259.84us O2=273.71us O4=272.51us",
+   "GATEUP tp1 N=19968 M=2 prod=263.79us O1=263.92us O2=283.06us O4=385.11us",
+   "GATEUP tp1 N=19968 M=3 prod=269.99us O1=271.41us O2=289.76us O4=304.62us",
+   "GATEUP tp1 N=19968 M=4 prod=307.73us O1=308.04us O2=438.85us O4=488.97us",
+   "GATEUP tp1 N=19968 M=5 prod=376.07us O1=374.58us O2=553.77us O4=510.05us",
+   "GATEUP tp1 N=19968 M=6 prod=431.81us O1=437.16us O2=698.51us O4=876.44us",
+   "GATEUP tp1 N=19968 M=8 prod=555.99us O1=560.02us O2=976.29us O4=1168.60us",
+   "GATEUP_SCREEN_PASS"
+  ],
+  "note": "Diagnostic kernel screens on card 5, real layer-0 and head weights, every tile bit-identical to one row per subgroup. Medians of interleaved rounds; weights rotate through copies so no timing reads from cache. The single-matrix screen (run1) times each matrix alone, not the shared production launches; the per-layer screens (run4, run5) time the production launch kinds."
+ },
+ "build": {
+  "uniform_kernels": 56,
+  "spills": 0,
+  "private_bytes": 0,
+  "strict_kernels": 4465
+ }
+}

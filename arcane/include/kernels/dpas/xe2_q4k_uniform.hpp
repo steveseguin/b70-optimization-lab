@@ -2,6 +2,7 @@
 // Uniform-scale Q4_K verification. Original GGUF bytes, the same lane to
 // element mapping, 4-term dot products and accumulator order as GemvMR.
 // Valid only after checking *every* block of the actual device weights.
+#include <numeric>
 #include "gguf.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include "device.hpp"
@@ -245,14 +246,29 @@ struct UniformQ4KGateUp {
     }
 };
 
+// Output rows per subgroup. Every choice gives the same bits, because each
+// output keeps the UniformQ4K arithmetic and only the subgroup it shares
+// changes. Take the fewest rows that fit a launch in one wave of subgroups:
+// 32 Xe-cores x 8 vector engines x 8 threads = 2,048 at 128 GRF. Four rows
+// only while M x K <= 40,000 (measured); larger launches take two rows.
+// Every chosen R must divide "divides".
+inline constexpr int kWaveSubgroups = 2048;
+inline int tile_rows(int rows, int k, int m, int divides) {
+    if (rows <= kWaveSubgroups || divides % 2) return 1;
+    if (rows / 2 <= kWaveSubgroups) return 2;
+    if (m * k <= 40000 && divides % 4 == 0 && rows / 4 <= kWaveSubgroups) return 4;
+    return 2;
+}
+
 template<int M>
 inline void launch4(sycl::queue& q, const DevWeight* const (&w)[4], const float* x, float* const (&y)[4]) {
     constexpr int WG = 8;
     const int K = w[0]->K;
-    bool even = true;
+    int rows = 0, divides = 0;
     for (const DevWeight* p : w) {
         if (p->type != GGML_Q4_K || p->K != K || K % 256 || p->N < 1) throw std::invalid_argument("Uniform Q4_K x4: shape");
-        even &= p->N % 2 == 0;
+        rows += p->N;
+        divides = std::gcd(divides, p->N);
     }
     auto go = [&]<int R>() {
         int g[5] = {0};
@@ -262,8 +278,11 @@ inline void launch4(sycl::queue& q, const DevWeight* const (&w)[4], const float*
                                                        y[3], w[0]->N, w[1]->N, w[2]->N, w[3]->N, g[1], g[2], g[3],
                                                        x, K}));
     };
-    if (M <= 4 && even) go.template operator()<2>();
-    else go.template operator()<1>();
+    switch (tile_rows(rows, K, M, divides)) {
+        case 4: return go.template operator()<4>();
+        case 2: return go.template operator()<2>();
+        default: return go.template operator()<1>();
+    }
 }
 
 template<int M>
@@ -305,14 +324,14 @@ inline void gate_up_swiglu(sycl::queue& q, const DevWeight& gate, const DevWeigh
     }
 }
 
-// Use two output rows per subgroup through M=4. The narrow K/V projections
-// and larger batches need more independent subgroups or fewer live registers.
+// Rows per subgroup from tile_rows (above).
 inline void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int m) {
     auto run = [&]<int M>() {
-        if constexpr (M <= 4) {
-            if (w.N >= 4096 && w.N % 2 == 0) return launch<M, 2>(q, w.ptr, x, y, w.N, w.K);
+        switch (tile_rows(w.N, w.K, M, w.N)) {
+            case 4: return launch<M, 4>(q, w.ptr, x, y, w.N, w.K);
+            case 2: return launch<M, 2>(q, w.ptr, x, y, w.N, w.K);
+            default: return launch<M, 1>(q, w.ptr, x, y, w.N, w.K);
         }
-        launch<M, 1>(q, w.ptr, x, y, w.N, w.K);
     };
     switch (m) {
         case 1: return run.template operator()<1>();
