@@ -14,6 +14,10 @@ jobs:
         with:
           fetch-depth: 3
           persist-credentials: false
+          sparse-checkout: |
+            arcane/src/models/qwen4_graph.hpp
+            arcane/tests/test_qwen4_wide_mtp_warning_cpu.py
+          sparse-checkout-cone-mode: false
       - name: Compile and test the exact startup helper
         run: |
           git show 2fbf97f2eec786432dd99679b8ac0a3a3159cbdc:arcane/src/models/qwen4_graph.hpp | cmp - arcane/src/models/qwen4_graph.hpp
