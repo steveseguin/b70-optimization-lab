@@ -506,6 +506,8 @@ class DaemonController:
         model_query = str(payload.get("model") or "").strip()
         if not model_query:
             raise ValueError("Missing 'model' field")
+        if payload.get("spec") is not None:
+            raise ValueError("Explicit spec is not forwarded through the b70 daemon. Use 'b70 run' to set --spec.")
         max_in_flight = payload.get("max_in_flight", self.max_in_flight)
         if type(max_in_flight) is not int or max_in_flight < 0:
             raise ValueError("max_in_flight must be a nonnegative integer")

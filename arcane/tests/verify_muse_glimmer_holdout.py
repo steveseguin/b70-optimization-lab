@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 
 from arcane_probe import PROMPTS, Worker, check_health, check_idle, journal_cursor, sha_ids, tokenize
+from muse_glimmer_probe import require_ready
 
 EXTRA = {
     "sql": ("A table tracks flight legs using airport, origin, destination, arrival_utc, departure_utc, and trip_id. "
@@ -38,7 +39,13 @@ def main():
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--card", type=int, default=0)
+    p.add_argument("--draft", type=Path, help="Test this DFlash-2 companion instead of prompt lookup")
+    p.add_argument("--spec", type=int, choices=range(1, 8))
+    p.add_argument("--scalar-verify", action="store_true", help="Force one-row dispatch in the candidate")
+    p.add_argument("--edges", action="store_true", help="Also cross the 6143 ring shift and fill the final KV slots")
     args = p.parse_args()
+    if args.spec and not args.draft:
+        p.error("--spec needs --draft")
     check_idle()
     cursor = journal_cursor()
     args.output.mkdir(parents=True)
@@ -50,6 +57,18 @@ def main():
     prompts = {k: tokenize(args.engine, args.model, c[0], env, effort="low") for k, c in CASES.items()}
     if len(prompts["ring"]) <= 8192:
         raise RuntimeError("Expected two wraps of the sliding ring")
+    cases = dict(CASES)
+    if args.edges:
+        # These are deliberately constructed correctness inputs. Never include their timings in a benchmark.
+        prefix, suffix = prompts["ring"] * 2, prompts["code"][1:]
+        for key, pos, count, params in (
+                ("shift", 6143, 64, "S temp=1.2 top_k=128 top_p=0.99 rep=1.15 rep_n=2 seed=1943"),
+                ("last2", 12286, 3, SAMPLE + " rep=1.1 rep_n=1"),
+                ("last1", 12287, 2, "S reset")):
+            prompts[key] = prefix[:pos - len(suffix)] + suffix
+            if len(prompts[key]) != pos:
+                raise RuntimeError("Unexpected edge fixture geometry")
+            cases[key] = (None, count, 7, params)
     with args.engine.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     report = dict(engine_sha256=digest, model=args.model.name, card=args.card, holdout=EXTRA,
@@ -58,32 +77,43 @@ def main():
                   protocol="Two fresh processes. Lossless, FP16 KV, ctx 12288, low effort. "
                            "All IDs include EOS if emitted. SHA-256 of comma-separated IDs. Identity only.")
     baseline = {}
-    for arm in ("generic-serial", "uniform-lookup"):
+    for arm in ("generic-serial", "uniform-dflash" if args.draft else "uniform-lookup"):
         opt = arm != "generic-serial"
+        learned = opt and args.draft is not None
+        extra = ["--draft", args.draft] if learned else []
+        if learned and args.spec:
+            extra += ["--spec", str(args.spec)]
         flags = dict(B70_MUSE_UNIFORM_Q4K=str(int(opt)), B70_GEMMA4_SWA_RING_POISON_OLD="nan" if opt else "off")
+        if opt and args.scalar_verify:
+            flags["B70_VERIFY_CHUNK"] = "1"
         log = args.output / f"{arm}.log"
         print(time.strftime("%H:%M:%S"), arm, "start", flush=True)
-        with Worker(cmd, dict(env, **flags), log, cursor) as w:
-            if not all(f in w.ready for f in ("arch=muse-glimmer ", "tp=1 ", "spec=none ", "mode=lossless")):
-                raise RuntimeError(w.ready)
+        with Worker(cmd + extra, dict(env, **flags), log, cursor) as w:
+            depth = (args.spec or 3) if learned else 0
+            require_ready(w.ready, 1, depth)
             path = "uniform (verified)" if opt else "generic"
             if "[Muse] Q4_K decode: " + path not in log.read_text():
                 raise RuntimeError(f"Missing {path} dispatch in {log}")
             run = dict(arm=arm, flags=flags, cases={})
+            if learned:
+                run.update(draft=args.draft.name, spec=depth)
             report["runs"].append(run)
-            for tag, (_, cap, lookup, params) in CASES.items():
+            for tag, (_, cap, lookup, params) in cases.items():
                 w.command("R")
-                if opt:
+                if opt and not learned:
                     w.command(f"O lookup {lookup}")
                 if params:
                     w.command(params)
                 result = run["cases"][tag] = w.generate(prompts[tag], cap)
-                result.update(sample=params, lookup=lookup if opt else 0,
-                              match=result["sha256"] == baseline.setdefault(tag, result["sha256"]))
+                signature = (result["sha256"], result["n"], result["eos"])
+                result.update(sample=params, lookup=lookup if opt and not learned else 0,
+                              match=signature == baseline.setdefault(tag, signature))
                 out.write_text(json.dumps(report, indent=2) + "\n")
                 print(time.strftime("%H:%M:%S"), arm, tag, result["n"], result["eos"], result["match"], flush=True)
                 if not result["match"] or (tag in ("chat", "ring") and not result["eos"]):
                     raise RuntimeError(f"Output mismatch or missing EOS on {arm} {tag}")
+                if tag in ("last1", "last2", "shift") and result["n"] != cap:
+                    raise RuntimeError(f"Incomplete boundary coverage on {arm} {tag}")
     check_health(cursor)
     check_idle()
     report["new_gpu_faults"] = 0

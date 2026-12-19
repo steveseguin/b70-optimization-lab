@@ -168,17 +168,18 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         metavar="PATH",
         help="External drafter GGUF for speculative decoding on native Arcane: Gemma-4 / Qwen3.5-3.8 MTP drafters "
              "(e.g. mtp-gemma-4-26B-A4B-Q4_0.gguf, mtp-Qwen3.8-27B-Q4_0.gguf; --mtp N sets depth 0..4), the "
-             "Inkling-2 DFlash-2 drafter (dflash2-Inkling-2-Mini-Q8_0.gguf) or the DeepSeek-V4.1 DSpark drafter "
+             "Inkling-2 or Muse Glimmer 1.5 DFlash-2 GGUF, or the DeepSeek-V4.1 DSpark drafter "
              "(dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf, auto-attached when found; --spec sets its depth). "
              "One sequence (--slots 1).",
     )
     p.add_argument(
         "--spec",
         type=int,
-        choices=range(0, 6),
+        choices=range(0, 8),
         default=None,
-        metavar="0..5",
-        help="DeepSeek-V4.1 DSpark draft depth 1..5 (default 5); 0 runs the plain target without --draft. "
+        metavar="0..7",
+        help="Muse Glimmer DFlash-2 with --draft accepts 1..7 (default 3). "
+             "DeepSeek-V4.1 DSpark accepts 1..5 (default 5) or 0 for the plain target without --draft. "
              "Applied by run/plan/bench; the daemon (serve/switch/load) uses the default depth.",
     )
     p.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A).")
@@ -326,11 +327,11 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
 
 
 def _refuse_daemon_spec(args: argparse.Namespace) -> None:
-    """The daemon's load payload has no DSpark depth; never drop an explicit --spec silently."""
+    """The daemon load payload has no draft depth. Never drop an explicit --spec silently."""
     if getattr(args, "spec", None) is not None:
         raise ValueError(
-            "--spec (DeepSeek-V4.1 DSpark depth) is not forwarded through the b70 daemon; it serves DSpark at the "
-            "default depth 5. Use --no-drafter for the plain target, or 'b70 run' / 'b70 plan' for another depth."
+            "--spec is not forwarded through the b70 daemon. It uses depth 5 for DSpark and 3 for Muse DFlash-2. "
+            "Use --no-drafter for the plain target, or 'b70 run' / 'b70 plan' for another depth."
         )
 
 
@@ -1330,8 +1331,11 @@ def cmd_info(args: argparse.Namespace) -> int:
     except (ValueError, OverflowError):
         raise ValueError("--ctx expects a positive token count, e.g. 8192 or 64k") from None
     ple = normalize_ple(getattr(args, "ple", None))
-    opts = LaunchOptions(cards=_parse_cards(args.cards), ctx=ctx, quality=args.mode, use_vision="auto", ple=ple)
+    opts = LaunchOptions(cards=_parse_cards(args.cards), ctx=ctx, quality=args.mode, use_vision="auto", ple=ple,
+                         draft=normalize_draft(getattr(args, "draft", None)))
     entry = resolve_model(args.model, allow_standalone_ple=ple) if ple is not None else resolve_model(args.model)
+    if opts.draft and entry.architecture.lower() != "muse-glimmer":
+        raise ValueError("An explicit --draft estimate in 'b70 info' currently requires a Muse Glimmer target.")
     if ple is not None:
         validate_ple(entry, ple)
     info = estimate_model_info(entry, opts)
@@ -1346,7 +1350,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     if draft["path"]:
         cmd.extend(["--dflash" if entry.architecture.lower() == "qwen4exp" else "--draft", draft["path"]])
     elif draft["kind"] == "PromptLookup":
-        cmd.extend(["--lookup", "4"])
+        cmd.extend(["--lookup", "2" if entry.architecture.lower() == "muse-glimmer" else "4"])
     info["launch_command"] = subprocess.list2cmdline(cmd) if WINDOWS else shlex.join(cmd)
     if warning := gpu_filter_warning():
         info["warnings"].append(
@@ -1487,6 +1491,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_info.add_argument("--ctx", help="Context tokens (e.g. 8192, 64k, 1m). Defaults to the single-sequence preset.")
     p_info.add_argument("--mode", choices=VALID_QUALITIES, default="lossless", help="Requested quality (default lossless).")
     p_info.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF.")
+    p_info.add_argument("--draft", metavar="PATH", help="Include a local Muse Glimmer DFlash-2 GGUF in the estimate.")
     p_info.add_argument("--json", action="store_true", help="Output JSON.")
     p_info.set_defaults(func=cmd_info)
 

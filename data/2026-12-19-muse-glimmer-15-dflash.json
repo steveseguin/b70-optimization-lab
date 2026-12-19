@@ -1,0 +1,1739 @@
+{
+  "engine_sha256": "9e181bf11e1866ace5a088301812f66834580bdd8d3d10f5e0ebbed10d3309c2",
+  "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "card": 5,
+  "prompts": {
+    "code": "Write a Python function that parses an ISO-8601 date string without using the datetime module, validates month and day ranges including leap years, and returns a (year, month, day) tuple. Include docstrings and unit tests.",
+    "math": "A tank holds 1200 litres. Pipe A fills it in 6 hours, pipe B fills it in 4 hours, and a drain empties it in 12 hours. If all three are opened at once on an empty tank, how long until it is full? Show every step of the working.",
+    "prose": "Write a short essay explaining to a general reader why a city might choose to replace street parking with protected bike lanes, covering the costs, the benefits, and the objections local shop owners usually raise."
+  },
+  "started_utc": "2026-12-19T04:25:34Z",
+  "tokens": 256,
+  "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+  },
+  "protocol": "A B B A, fresh worker per arm. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs. Summary triples give control, candidate, change (%).",
+  "runs": [
+    {
+      "arm": "A1",
+      "depth": 0,
+      "load_s": 6.791,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 500.82,
+          "prefill_tok_s": 375.384,
+          "decode_ms": 8803.67,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 29.079,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+          "match": true
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 544.72,
+          "prefill_tok_s": 374.504,
+          "decode_ms": 8799.65,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 29.092,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+          "match": true
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 498.97,
+          "prefill_tok_s": 360.743,
+          "decode_ms": 8807.65,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 29.066,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+          "match": true
+        }
+      }
+    },
+    {
+      "arm": "B1",
+      "depth": 3,
+      "load_s": 7.601,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 531.54,
+          "prefill_tok_s": 353.689,
+          "decode_ms": 4985.06,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 51.353,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+          "match": true,
+          "spec": {
+            "steps": 86,
+            "drafted": 255,
+            "accepted": 169,
+            "through": [
+              69,
+              55,
+              45,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 560.98,
+          "prefill_tok_s": 363.649,
+          "decode_ms": 4434.12,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 57.734,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+          "match": true,
+          "spec": {
+            "steps": 77,
+            "drafted": 230,
+            "accepted": 178,
+            "through": [
+              68,
+              60,
+              50,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 519.51,
+          "prefill_tok_s": 346.48,
+          "decode_ms": 6532.22,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 39.19,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+          "match": true,
+          "spec": {
+            "steps": 113,
+            "drafted": 339,
+            "accepted": 142,
+            "through": [
+              72,
+              45,
+              25,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        }
+      }
+    },
+    {
+      "arm": "B2",
+      "depth": 3,
+      "load_s": 7.666,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 532.69,
+          "prefill_tok_s": 352.926,
+          "decode_ms": 5013.41,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 51.063,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+          "match": true,
+          "spec": {
+            "steps": 86,
+            "drafted": 255,
+            "accepted": 169,
+            "through": [
+              69,
+              55,
+              45,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 562.96,
+          "prefill_tok_s": 362.37,
+          "decode_ms": 4453.55,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 57.482,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+          "match": true,
+          "spec": {
+            "steps": 77,
+            "drafted": 230,
+            "accepted": 178,
+            "through": [
+              68,
+              60,
+              50,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 519.71,
+          "prefill_tok_s": 346.347,
+          "decode_ms": 6572.6,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 38.95,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+          "match": true,
+          "spec": {
+            "steps": 113,
+            "drafted": 339,
+            "accepted": 142,
+            "through": [
+              72,
+              45,
+              25,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        }
+      }
+    },
+    {
+      "arm": "A2",
+      "depth": 0,
+      "load_s": 6.828,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 506.25,
+          "prefill_tok_s": 371.358,
+          "decode_ms": 8855.36,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 28.909,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+          "match": true
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 555.13,
+          "prefill_tok_s": 367.481,
+          "decode_ms": 8866.41,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 28.873,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+          "match": true
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 510.18,
+          "prefill_tok_s": 352.817,
+          "decode_ms": 8871.39,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 28.857,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+          "match": true
+        }
+      }
+    }
+  ],
+  "new_gpu_faults": 0,
+  "summary": {
+    "load_s": [
+      6.809,
+      7.633,
+      12.1
+    ],
+    "prefill_tok_s": {
+      "code": [
+        373.371,
+        353.308,
+        -5.37
+      ],
+      "math": [
+        370.993,
+        363.01,
+        -2.15
+      ],
+      "prose": [
+        356.78,
+        346.413,
+        -2.91
+      ],
+      "mean": [
+        367.048,
+        354.243,
+        -3.49
+      ]
+    },
+    "decode_tok_s": {
+      "code": [
+        28.994,
+        51.208,
+        76.62
+      ],
+      "math": [
+        28.983,
+        57.608,
+        98.77
+      ],
+      "prose": [
+        28.962,
+        39.07,
+        34.9
+      ],
+      "mean": [
+        28.979,
+        49.295,
+        70.11
+      ]
+    }
+  },
+  "speed_gate": true,
+  "hardware": "One Intel Arc Pro B70 32 GiB on the six-card EPYC host with 15.5 GiB host RAM.",
+  "toolchain": "oneAPI 2026.1, ocloc 26.44.40734.8, IGC 2.43.9, intel_gpu_bmg_g31, -O2 -fp-model=precise -ffp-contract=off",
+  "model_sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+  "draft_sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+  "publisher": "meta-models/Muse-Glimmer-1.5-30B-GGUF@916bf4e6737f6e99751310a7d4c569f21da516aa",
+  "source_base": "90b8112e985daff7fee9be48911f2b2bad6fd8d8",
+  "build": {
+    "zebins": 56,
+    "total_kernels": 4411,
+    "dflash_kernels": 7,
+    "uniform_q4k_kernels": 12,
+    "total_mem_spills": 0,
+    "warnings": 36,
+    "new_warnings": 0,
+    "tokenizer_sha256": "6e3e979c41ca24fe77e15cefdd4c9548dbdbbcf8d8ab018d28d7eea5c6703467",
+    "source": "Unified image with this change plus the independent, default-off streamed DeepSeek row scheduling experiment. All Glimmer endpoints use this one binary."
+  },
+  "decision": "Opt-in only. Mean decode gain >10%, no individual prompt regression in decode, mean prefill regression <=15%, all output IDs match full serial and previous Q4_K. Include IDs for stop tokens.",
+  "abba_ids": 3072,
+  "reported_vram_gib_by_depth": {
+    "0": 15.12,
+    "3": 16.98
+  },
+  "screen": {
+    "internal_probe": "Diagnostic only. One fresh process per prompt. Each depth starts with an empty KV cache. Rate excludes prompt and first ID. Use 255/elapsed only for choosing a depth for ABBA.",
+    "oracle_ids": {
+      "code": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+      "math": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+      "prose": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+    },
+    "probes": {
+      "code": {
+        "7": {
+          "seconds": 7.06536,
+          "steps": 61,
+          "accepted": 194,
+          "drafted": 424,
+          "prefix": [
+            49,
+            38,
+            31,
+            25,
+            20,
+            18,
+            13
+          ],
+          "per_step": 4.18033,
+          "observed_rate": 36.0916
+        },
+        "3": {
+          "seconds": 4.9398,
+          "steps": 86,
+          "accepted": 169,
+          "drafted": 255,
+          "prefix": [
+            69,
+            55,
+            45
+          ],
+          "per_step": 2.96512,
+          "observed_rate": 51.6215
+        },
+        "1": {
+          "seconds": 5.95458,
+          "steps": 137,
+          "accepted": 118,
+          "drafted": 136,
+          "prefix": [
+            118
+          ],
+          "per_step": 1.86131,
+          "observed_rate": 42.8242
+        },
+        "5": {
+          "seconds": 6.46455,
+          "steps": 72,
+          "accepted": 183,
+          "drafted": 359,
+          "prefix": [
+            55,
+            43,
+            34,
+            29,
+            22
+          ],
+          "per_step": 3.54167,
+          "observed_rate": 39.4459
+        },
+        "2": {
+          "seconds": 5.02538,
+          "steps": 103,
+          "accepted": 152,
+          "drafted": 203,
+          "prefix": [
+            85,
+            67
+          ],
+          "per_step": 2.47573,
+          "observed_rate": 50.7424
+        },
+        "4": {
+          "seconds": 6.12931,
+          "steps": 76,
+          "accepted": 179,
+          "drafted": 304,
+          "prefix": [
+            61,
+            47,
+            38,
+            33
+          ],
+          "per_step": 3.35526,
+          "observed_rate": 41.6034
+        },
+        "6": {
+          "seconds": 7.01565,
+          "steps": 66,
+          "accepted": 189,
+          "drafted": 394,
+          "prefix": [
+            52,
+            39,
+            31,
+            28,
+            22,
+            17
+          ],
+          "per_step": 3.86364,
+          "observed_rate": 36.3473
+        }
+      },
+      "math": {
+        "7": {
+          "seconds": 5.66894,
+          "steps": 49,
+          "accepted": 206,
+          "drafted": 336,
+          "prefix": [
+            42,
+            36,
+            30,
+            28,
+            27,
+            22,
+            21
+          ],
+          "per_step": 5.20408,
+          "observed_rate": 44.982
+        },
+        "3": {
+          "seconds": 4.46644,
+          "steps": 77,
+          "accepted": 178,
+          "drafted": 230,
+          "prefix": [
+            68,
+            60,
+            50
+          ],
+          "per_step": 3.31169,
+          "observed_rate": 57.0924
+        },
+        "1": {
+          "seconds": 5.8802,
+          "steps": 135,
+          "accepted": 120,
+          "drafted": 135,
+          "prefix": [
+            120
+          ],
+          "per_step": 1.88889,
+          "observed_rate": 43.3659
+        },
+        "5": {
+          "seconds": 5.03428,
+          "steps": 56,
+          "accepted": 199,
+          "drafted": 278,
+          "prefix": [
+            53,
+            45,
+            38,
+            34,
+            29
+          ],
+          "per_step": 4.55357,
+          "observed_rate": 50.6527
+        },
+        "2": {
+          "seconds": 4.59346,
+          "steps": 94,
+          "accepted": 161,
+          "drafted": 186,
+          "prefix": [
+            87,
+            74
+          ],
+          "per_step": 2.71277,
+          "observed_rate": 55.5137
+        },
+        "4": {
+          "seconds": 5.06438,
+          "steps": 63,
+          "accepted": 192,
+          "drafted": 251,
+          "prefix": [
+            57,
+            51,
+            45,
+            39
+          ],
+          "per_step": 4.04762,
+          "observed_rate": 50.3517
+        },
+        "6": {
+          "seconds": 5.63909,
+          "steps": 53,
+          "accepted": 202,
+          "drafted": 316,
+          "prefix": [
+            48,
+            39,
+            35,
+            30,
+            26,
+            24
+          ],
+          "per_step": 4.81132,
+          "observed_rate": 45.2201
+        }
+      },
+      "prose": {
+        "7": {
+          "seconds": 12.454,
+          "steps": 107,
+          "accepted": 148,
+          "drafted": 740,
+          "prefix": [
+            63,
+            36,
+            18,
+            13,
+            9,
+            6,
+            3
+          ],
+          "per_step": 2.38318,
+          "observed_rate": 20.4753
+        },
+        "3": {
+          "seconds": 6.57038,
+          "steps": 113,
+          "accepted": 142,
+          "drafted": 339,
+          "prefix": [
+            72,
+            45,
+            25
+          ],
+          "per_step": 2.25664,
+          "observed_rate": 38.8105
+        },
+        "1": {
+          "seconds": 6.84742,
+          "steps": 157,
+          "accepted": 98,
+          "drafted": 156,
+          "prefix": [
+            98
+          ],
+          "per_step": 1.6242,
+          "observed_rate": 37.2403
+        },
+        "5": {
+          "seconds": 9.92547,
+          "steps": 110,
+          "accepted": 145,
+          "drafted": 547,
+          "prefix": [
+            63,
+            40,
+            20,
+            13,
+            9
+          ],
+          "per_step": 2.31818,
+          "observed_rate": 25.6915
+        },
+        "2": {
+          "seconds": 6.4725,
+          "steps": 132,
+          "accepted": 123,
+          "drafted": 262,
+          "prefix": [
+            78,
+            45
+          ],
+          "per_step": 1.93182,
+          "observed_rate": 39.3975
+        },
+        "4": {
+          "seconds": 9.2556,
+          "steps": 115,
+          "accepted": 140,
+          "drafted": 459,
+          "prefix": [
+            66,
+            41,
+            19,
+            14
+          ],
+          "per_step": 2.21739,
+          "observed_rate": 27.5509
+        },
+        "6": {
+          "seconds": 11.3413,
+          "steps": 107,
+          "accepted": 148,
+          "drafted": 636,
+          "prefix": [
+            61,
+            38,
+            19,
+            14,
+            9,
+            7
+          ],
+          "per_step": 2.38318,
+          "observed_rate": 22.4842
+        }
+      }
+    },
+    "means": {
+      "1": 41.14347,
+      "2": 48.5512,
+      "3": 49.1748,
+      "4": 39.83533,
+      "5": 38.5967,
+      "6": 34.68387,
+      "7": 33.84963
+    },
+    "choice": 3,
+    "new_gpu_faults": 0
+  },
+  "lab_cli": {
+    "depth": 3,
+    "reply": "42",
+    "new_gpu_faults": 0
+  },
+  "assistant_weights": {
+    "tensors": 81,
+    "bytes": 1870902272,
+    "q4k_matrices": 36,
+    "blocks_checked": 9984000,
+    "exceptions": 0
+  },
+  "operators": {
+    "convolution_values": 106496,
+    "selector_widths": 7,
+    "probe_sha256": "b2c658f18444087a7ef5add11d69513fc02709bb11fa2ca2b402f621a43d83c9"
+  },
+  "assistant_reference": {
+    "code": {
+      "n": 188,
+      "relative_l2_hidden": 4.3328662286512554e-05,
+      "relative_l2_gate": 4.104092295165174e-05,
+      "top16_common": [
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16
+      ],
+      "choices_match": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "positions": 7
+    },
+    "math": {
+      "n": 204,
+      "relative_l2_hidden": 2.4026065148063935e-05,
+      "relative_l2_gate": 2.4237582692876458e-05,
+      "top16_common": [
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16
+      ],
+      "choices_match": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "positions": 7
+    },
+    "prose": {
+      "n": 180,
+      "relative_l2_hidden": 5.191456511965953e-05,
+      "relative_l2_gate": 5.262168633635156e-05,
+      "top16_common": [
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16
+      ],
+      "choices_match": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "positions": 7
+    }
+  },
+  "holdout": {
+    "engine_sha256": "9e181bf11e1866ace5a088301812f66834580bdd8d3d10f5e0ebbed10d3309c2",
+    "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "card": 5,
+    "holdout": {
+      "sql": "A table tracks flight legs using airport, origin, destination, arrival_utc, departure_utc, and trip_id. Write a PostgreSQL query that flags missed connections within an itinerary. Include sample data and discuss ties.",
+      "french": "Expliquez en fran\u00e7ais comment une \u00e9quipe de b\u00e9n\u00e9voles pourrait organiser une biblioth\u00e8que itin\u00e9rante en milieu rural. Donnez un exemple d\u2019itin\u00e9raire et proposez un moyen de mesurer son impact apr\u00e8s six mois.",
+      "reasoning": "A museum has 11 rooms, each connected by doors to exactly four other rooms. Two rooms share at most one door. Must there be a pair of rooms linked by two different paths of length two? Give a proof or a counterexample."
+    },
+    "started_utc": "2026-12-19T04:28:37Z",
+    "runs": [
+      {
+        "arm": "generic-serial",
+        "flags": {
+          "B70_MUSE_UNIFORM_Q4K": "0",
+          "B70_GEMMA4_SWA_RING_POISON_OLD": "off"
+        },
+        "cases": {
+          "chat": {
+            "prompt_tokens": 154,
+            "prefill_ms": 483.99,
+            "prefill_tok_s": 318.188,
+            "decode_ms": 1419.7,
+            "n": 39,
+            "eos": true,
+            "decode_tok_s": 27.471,
+            "sha256": "a69e85bb370b506eea5cdf67ca65dba7fa622f1fdc4ddaa1bd9f161ec2adb18a",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "code": {
+            "prompt_tokens": 188,
+            "prefill_ms": 513.18,
+            "prefill_tok_s": 366.343,
+            "decode_ms": 9187.03,
+            "n": 256,
+            "eos": false,
+            "decode_tok_s": 27.865,
+            "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "ring": {
+            "prompt_tokens": 8702,
+            "prefill_ms": 24165.85,
+            "prefill_tok_s": 360.095,
+            "decode_ms": 1387.43,
+            "n": 36,
+            "eos": true,
+            "decode_tok_s": 25.947,
+            "sha256": "9bc20b73e1d3050f3ce0416eda8cc1e4ca8e73d1b9438f8d2d7daffecf614175",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "sql": {
+            "prompt_tokens": 185,
+            "prefill_ms": 517.05,
+            "prefill_tok_s": 357.799,
+            "decode_ms": 18483.88,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 27.7,
+            "sha256": "b50acca3dc17afa3e94237f75ca3cce180ecd801acaa2a2925c5ac068326b503",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "french": {
+            "prompt_tokens": 185,
+            "prefill_ms": 516.83,
+            "prefill_tok_s": 357.951,
+            "decode_ms": 18485.54,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 27.697,
+            "sha256": "a516b4df9726a1d97d71f40d3a87ca291e4ddf7d9027ec9c1b6e23b4db4d2e8c",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "reasoning": {
+            "prompt_tokens": 189,
+            "prefill_ms": 518.06,
+            "prefill_tok_s": 364.823,
+            "decode_ms": 18479.03,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 27.707,
+            "sha256": "1d8e20c741dee96c332e7f9bf8881d419080baaa37b9cbe8946ae17e423d5ce1",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "sample": {
+            "prompt_tokens": 188,
+            "prefill_ms": 518.59,
+            "prefill_tok_s": 362.521,
+            "decode_ms": 2317.1,
+            "n": 64,
+            "eos": false,
+            "decode_tok_s": 27.621,
+            "sha256": "f6f43e023ac4a4bfc2ec96998af884cb67519eefe36abb3652cf201ab75ae2a6",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531",
+            "lookup": 0,
+            "match": true
+          },
+          "penalty": {
+            "prompt_tokens": 185,
+            "prefill_ms": 518.79,
+            "prefill_tok_s": 356.599,
+            "decode_ms": 3490.93,
+            "n": 96,
+            "eos": false,
+            "decode_tok_s": 27.5,
+            "sha256": "16051f4ebfe792ece68e2a14667e2c5a12413d9bf8fdbd373bf008d84f9a85bf",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531 rep=1.08 rep_n=64",
+            "lookup": 0,
+            "match": true
+          },
+          "shift": {
+            "prompt_tokens": 6143,
+            "prefill_ms": 16800.68,
+            "prefill_tok_s": 365.64,
+            "decode_ms": 2425.95,
+            "n": 64,
+            "eos": false,
+            "decode_tok_s": 26.381,
+            "sha256": "abcc0abdeb1179e378ce207716823191ec59b7cf2ad3db989b9b7c04080ff2fb",
+            "sample": "S temp=1.2 top_k=128 top_p=0.99 rep=1.15 rep_n=2 seed=1943",
+            "lookup": 0,
+            "match": true
+          },
+          "last2": {
+            "prompt_tokens": 12286,
+            "prefill_ms": 35030.12,
+            "prefill_tok_s": 350.727,
+            "decode_ms": 79.55,
+            "n": 3,
+            "eos": false,
+            "decode_tok_s": 37.712,
+            "sha256": "53fe21a307d065134f1c317da3d56c17597fc3b5e2bbbc36e5061c258f30643a",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531 rep=1.1 rep_n=1",
+            "lookup": 0,
+            "match": true
+          },
+          "last1": {
+            "prompt_tokens": 12287,
+            "prefill_ms": 35016.86,
+            "prefill_tok_s": 350.888,
+            "decode_ms": 39.18,
+            "n": 2,
+            "eos": false,
+            "decode_tok_s": 51.046,
+            "sha256": "960ab0dc0e3e7a1bbb194627dec549951952eade388e53ec1562c80253d93d62",
+            "sample": "S reset",
+            "lookup": 0,
+            "match": true
+          }
+        }
+      },
+      {
+        "arm": "uniform-dflash",
+        "flags": {
+          "B70_MUSE_UNIFORM_Q4K": "1",
+          "B70_GEMMA4_SWA_RING_POISON_OLD": "nan"
+        },
+        "cases": {
+          "chat": {
+            "prompt_tokens": 154,
+            "prefill_ms": 508.94,
+            "prefill_tok_s": 302.59,
+            "decode_ms": 678.3,
+            "n": 39,
+            "eos": true,
+            "decode_tok_s": 57.497,
+            "sha256": "a69e85bb370b506eea5cdf67ca65dba7fa622f1fdc4ddaa1bd9f161ec2adb18a",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "code": {
+            "prompt_tokens": 188,
+            "prefill_ms": 521.81,
+            "prefill_tok_s": 360.284,
+            "decode_ms": 5227.7,
+            "n": 256,
+            "eos": false,
+            "decode_tok_s": 48.97,
+            "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "ring": {
+            "prompt_tokens": 8702,
+            "prefill_ms": 24619.49,
+            "prefill_tok_s": 353.46,
+            "decode_ms": 739.1,
+            "n": 36,
+            "eos": true,
+            "decode_tok_s": 48.708,
+            "sha256": "9bc20b73e1d3050f3ce0416eda8cc1e4ca8e73d1b9438f8d2d7daffecf614175",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "sql": {
+            "prompt_tokens": 185,
+            "prefill_ms": 526.57,
+            "prefill_tok_s": 351.33,
+            "decode_ms": 11246.94,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 45.523,
+            "sha256": "b50acca3dc17afa3e94237f75ca3cce180ecd801acaa2a2925c5ac068326b503",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "french": {
+            "prompt_tokens": 185,
+            "prefill_ms": 529.9,
+            "prefill_tok_s": 349.122,
+            "decode_ms": 15033.27,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 34.058,
+            "sha256": "a516b4df9726a1d97d71f40d3a87ca291e4ddf7d9027ec9c1b6e23b4db4d2e8c",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "reasoning": {
+            "prompt_tokens": 189,
+            "prefill_ms": 531.14,
+            "prefill_tok_s": 355.838,
+            "decode_ms": 10502.35,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 48.751,
+            "sha256": "1d8e20c741dee96c332e7f9bf8881d419080baaa37b9cbe8946ae17e423d5ce1",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "sample": {
+            "prompt_tokens": 188,
+            "prefill_ms": 529.51,
+            "prefill_tok_s": 355.045,
+            "decode_ms": 1076.78,
+            "n": 64,
+            "eos": false,
+            "decode_tok_s": 59.436,
+            "sha256": "f6f43e023ac4a4bfc2ec96998af884cb67519eefe36abb3652cf201ab75ae2a6",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531",
+            "lookup": 0,
+            "match": true
+          },
+          "penalty": {
+            "prompt_tokens": 185,
+            "prefill_ms": 527.38,
+            "prefill_tok_s": 350.791,
+            "decode_ms": 2217.23,
+            "n": 96,
+            "eos": false,
+            "decode_tok_s": 43.297,
+            "sha256": "16051f4ebfe792ece68e2a14667e2c5a12413d9bf8fdbd373bf008d84f9a85bf",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531 rep=1.08 rep_n=64",
+            "lookup": 0,
+            "match": true
+          },
+          "shift": {
+            "prompt_tokens": 6143,
+            "prefill_ms": 17101.44,
+            "prefill_tok_s": 359.21,
+            "decode_ms": 1490.93,
+            "n": 64,
+            "eos": false,
+            "decode_tok_s": 42.926,
+            "sha256": "abcc0abdeb1179e378ce207716823191ec59b7cf2ad3db989b9b7c04080ff2fb",
+            "sample": "S temp=1.2 top_k=128 top_p=0.99 rep=1.15 rep_n=2 seed=1943",
+            "lookup": 0,
+            "match": true
+          },
+          "last2": {
+            "prompt_tokens": 12286,
+            "prefill_ms": 35607.11,
+            "prefill_tok_s": 345.043,
+            "decode_ms": 51.7,
+            "n": 3,
+            "eos": false,
+            "decode_tok_s": 58.027,
+            "sha256": "53fe21a307d065134f1c317da3d56c17597fc3b5e2bbbc36e5061c258f30643a",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531 rep=1.1 rep_n=1",
+            "lookup": 0,
+            "match": true
+          },
+          "last1": {
+            "prompt_tokens": 12287,
+            "prefill_ms": 35587.69,
+            "prefill_tok_s": 345.26,
+            "decode_ms": 40.38,
+            "n": 2,
+            "eos": false,
+            "decode_tok_s": 49.529,
+            "sha256": "960ab0dc0e3e7a1bbb194627dec549951952eade388e53ec1562c80253d93d62",
+            "sample": "S reset",
+            "lookup": 0,
+            "match": true
+          }
+        },
+        "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "spec": 3
+      }
+    ],
+    "input_sha256": {
+      "chat": "1cabddaacdb675609c84f8d27364ebd92a840522dd6e60353c1e7ffb0d887c68",
+      "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+      "ring": "c9dae9386c7e8b539772c87d2e6f85c35675692e074e76af94a6554e4fafb208",
+      "sql": "f6feb6937e4a44224df667c5fefe731c05aae52e292fbbc5c41b6cc925413c39",
+      "french": "96cd23dd55ab26be2da15a36ec8eebd8cdc48e70de78ff45169476a63c8b153e",
+      "reasoning": "e466db76ad7d78b1eb7e736b4e3b19e17b49dea5464c3f00312ccefffb0a51cf",
+      "sample": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+      "penalty": "96cd23dd55ab26be2da15a36ec8eebd8cdc48e70de78ff45169476a63c8b153e",
+      "shift": "cf47e232b0f990a3a2a39b93ae18aa4a1e389b76138c3cc5ff47679c43da2654",
+      "last2": "78e484dee547a1a2a0c7d5083bf75a1bb5cc9db23d1902a0f4226ad264221cda",
+      "last1": "c7ed979c47c5f38125e020e09eca92484882339816659ded8b403da4eb38f596"
+    },
+    "protocol": "Two fresh processes. Lossless, FP16 KV, ctx 12288, low effort. All IDs include EOS if emitted. SHA-256 of comma-separated IDs. Identity only.",
+    "new_gpu_faults": 0
+  },
+  "scalar_verify": {
+    "engine_sha256": "9e181bf11e1866ace5a088301812f66834580bdd8d3d10f5e0ebbed10d3309c2",
+    "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "card": 5,
+    "holdout": {
+      "sql": "A table tracks flight legs using airport, origin, destination, arrival_utc, departure_utc, and trip_id. Write a PostgreSQL query that flags missed connections within an itinerary. Include sample data and discuss ties.",
+      "french": "Expliquez en fran\u00e7ais comment une \u00e9quipe de b\u00e9n\u00e9voles pourrait organiser une biblioth\u00e8que itin\u00e9rante en milieu rural. Donnez un exemple d\u2019itin\u00e9raire et proposez un moyen de mesurer son impact apr\u00e8s six mois.",
+      "reasoning": "A museum has 11 rooms, each connected by doors to exactly four other rooms. Two rooms share at most one door. Must there be a pair of rooms linked by two different paths of length two? Give a proof or a counterexample."
+    },
+    "started_utc": "2026-12-19T04:34:52Z",
+    "runs": [
+      {
+        "arm": "generic-serial",
+        "flags": {
+          "B70_MUSE_UNIFORM_Q4K": "0",
+          "B70_GEMMA4_SWA_RING_POISON_OLD": "off"
+        },
+        "cases": {
+          "chat": {
+            "prompt_tokens": 154,
+            "prefill_ms": 484.98,
+            "prefill_tok_s": 317.539,
+            "decode_ms": 1425.86,
+            "n": 39,
+            "eos": true,
+            "decode_tok_s": 27.352,
+            "sha256": "a69e85bb370b506eea5cdf67ca65dba7fa622f1fdc4ddaa1bd9f161ec2adb18a",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "code": {
+            "prompt_tokens": 188,
+            "prefill_ms": 515.51,
+            "prefill_tok_s": 364.687,
+            "decode_ms": 9220.12,
+            "n": 256,
+            "eos": false,
+            "decode_tok_s": 27.765,
+            "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "ring": {
+            "prompt_tokens": 8702,
+            "prefill_ms": 24228.41,
+            "prefill_tok_s": 359.165,
+            "decode_ms": 1390.59,
+            "n": 36,
+            "eos": true,
+            "decode_tok_s": 25.888,
+            "sha256": "9bc20b73e1d3050f3ce0416eda8cc1e4ca8e73d1b9438f8d2d7daffecf614175",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "sql": {
+            "prompt_tokens": 185,
+            "prefill_ms": 518.02,
+            "prefill_tok_s": 357.129,
+            "decode_ms": 18496.61,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 27.681,
+            "sha256": "b50acca3dc17afa3e94237f75ca3cce180ecd801acaa2a2925c5ac068326b503",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "french": {
+            "prompt_tokens": 185,
+            "prefill_ms": 518.74,
+            "prefill_tok_s": 356.633,
+            "decode_ms": 18483.72,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 27.7,
+            "sha256": "a516b4df9726a1d97d71f40d3a87ca291e4ddf7d9027ec9c1b6e23b4db4d2e8c",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "reasoning": {
+            "prompt_tokens": 189,
+            "prefill_ms": 518.32,
+            "prefill_tok_s": 364.64,
+            "decode_ms": 18509.74,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 27.661,
+            "sha256": "1d8e20c741dee96c332e7f9bf8881d419080baaa37b9cbe8946ae17e423d5ce1",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "sample": {
+            "prompt_tokens": 188,
+            "prefill_ms": 518.71,
+            "prefill_tok_s": 362.438,
+            "decode_ms": 2321.24,
+            "n": 64,
+            "eos": false,
+            "decode_tok_s": 27.571,
+            "sha256": "f6f43e023ac4a4bfc2ec96998af884cb67519eefe36abb3652cf201ab75ae2a6",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531",
+            "lookup": 0,
+            "match": true
+          },
+          "penalty": {
+            "prompt_tokens": 185,
+            "prefill_ms": 517.16,
+            "prefill_tok_s": 357.723,
+            "decode_ms": 3501.54,
+            "n": 96,
+            "eos": false,
+            "decode_tok_s": 27.417,
+            "sha256": "16051f4ebfe792ece68e2a14667e2c5a12413d9bf8fdbd373bf008d84f9a85bf",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531 rep=1.08 rep_n=64",
+            "lookup": 0,
+            "match": true
+          },
+          "shift": {
+            "prompt_tokens": 6143,
+            "prefill_ms": 16810.53,
+            "prefill_tok_s": 365.426,
+            "decode_ms": 2427.04,
+            "n": 64,
+            "eos": false,
+            "decode_tok_s": 26.37,
+            "sha256": "abcc0abdeb1179e378ce207716823191ec59b7cf2ad3db989b9b7c04080ff2fb",
+            "sample": "S temp=1.2 top_k=128 top_p=0.99 rep=1.15 rep_n=2 seed=1943",
+            "lookup": 0,
+            "match": true
+          },
+          "last2": {
+            "prompt_tokens": 12286,
+            "prefill_ms": 35039.11,
+            "prefill_tok_s": 350.637,
+            "decode_ms": 79.55,
+            "n": 3,
+            "eos": false,
+            "decode_tok_s": 37.712,
+            "sha256": "53fe21a307d065134f1c317da3d56c17597fc3b5e2bbbc36e5061c258f30643a",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531 rep=1.1 rep_n=1",
+            "lookup": 0,
+            "match": true
+          },
+          "last1": {
+            "prompt_tokens": 12287,
+            "prefill_ms": 35026.66,
+            "prefill_tok_s": 350.79,
+            "decode_ms": 39.26,
+            "n": 2,
+            "eos": false,
+            "decode_tok_s": 50.942,
+            "sha256": "960ab0dc0e3e7a1bbb194627dec549951952eade388e53ec1562c80253d93d62",
+            "sample": "S reset",
+            "lookup": 0,
+            "match": true
+          }
+        }
+      },
+      {
+        "arm": "uniform-dflash",
+        "flags": {
+          "B70_MUSE_UNIFORM_Q4K": "1",
+          "B70_GEMMA4_SWA_RING_POISON_OLD": "nan",
+          "B70_VERIFY_CHUNK": "1"
+        },
+        "cases": {
+          "chat": {
+            "prompt_tokens": 154,
+            "prefill_ms": 510.67,
+            "prefill_tok_s": 301.565,
+            "decode_ms": 2192.86,
+            "n": 39,
+            "eos": true,
+            "decode_tok_s": 17.785,
+            "sha256": "a69e85bb370b506eea5cdf67ca65dba7fa622f1fdc4ddaa1bd9f161ec2adb18a",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "code": {
+            "prompt_tokens": 188,
+            "prefill_ms": 533.07,
+            "prefill_tok_s": 352.674,
+            "decode_ms": 16153.79,
+            "n": 256,
+            "eos": false,
+            "decode_tok_s": 15.848,
+            "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "ring": {
+            "prompt_tokens": 8702,
+            "prefill_ms": 24637.91,
+            "prefill_tok_s": 353.196,
+            "decode_ms": 2247.67,
+            "n": 36,
+            "eos": true,
+            "decode_tok_s": 16.017,
+            "sha256": "9bc20b73e1d3050f3ce0416eda8cc1e4ca8e73d1b9438f8d2d7daffecf614175",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "sql": {
+            "prompt_tokens": 185,
+            "prefill_ms": 531.34,
+            "prefill_tok_s": 348.176,
+            "decode_ms": 38494.29,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 13.301,
+            "sha256": "b50acca3dc17afa3e94237f75ca3cce180ecd801acaa2a2925c5ac068326b503",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "french": {
+            "prompt_tokens": 185,
+            "prefill_ms": 533.19,
+            "prefill_tok_s": 346.968,
+            "decode_ms": 59301.06,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 8.634,
+            "sha256": "a516b4df9726a1d97d71f40d3a87ca291e4ddf7d9027ec9c1b6e23b4db4d2e8c",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "reasoning": {
+            "prompt_tokens": 189,
+            "prefill_ms": 535.23,
+            "prefill_tok_s": 353.119,
+            "decode_ms": 34497.52,
+            "n": 512,
+            "eos": false,
+            "decode_tok_s": 14.842,
+            "sha256": "1d8e20c741dee96c332e7f9bf8881d419080baaa37b9cbe8946ae17e423d5ce1",
+            "sample": null,
+            "lookup": 0,
+            "match": true
+          },
+          "sample": {
+            "prompt_tokens": 188,
+            "prefill_ms": 535.26,
+            "prefill_tok_s": 351.231,
+            "decode_ms": 2792.54,
+            "n": 64,
+            "eos": false,
+            "decode_tok_s": 22.918,
+            "sha256": "f6f43e023ac4a4bfc2ec96998af884cb67519eefe36abb3652cf201ab75ae2a6",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531",
+            "lookup": 0,
+            "match": true
+          },
+          "penalty": {
+            "prompt_tokens": 185,
+            "prefill_ms": 532.09,
+            "prefill_tok_s": 347.686,
+            "decode_ms": 7487.06,
+            "n": 96,
+            "eos": false,
+            "decode_tok_s": 12.822,
+            "sha256": "16051f4ebfe792ece68e2a14667e2c5a12413d9bf8fdbd373bf008d84f9a85bf",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531 rep=1.08 rep_n=64",
+            "lookup": 0,
+            "match": true
+          },
+          "shift": {
+            "prompt_tokens": 6143,
+            "prefill_ms": 17105.11,
+            "prefill_tok_s": 359.132,
+            "decode_ms": 4867.84,
+            "n": 64,
+            "eos": false,
+            "decode_tok_s": 13.148,
+            "sha256": "abcc0abdeb1179e378ce207716823191ec59b7cf2ad3db989b9b7c04080ff2fb",
+            "sample": "S temp=1.2 top_k=128 top_p=0.99 rep=1.15 rep_n=2 seed=1943",
+            "lookup": 0,
+            "match": true
+          },
+          "last2": {
+            "prompt_tokens": 12286,
+            "prefill_ms": 35620.19,
+            "prefill_tok_s": 344.917,
+            "decode_ms": 79.23,
+            "n": 3,
+            "eos": false,
+            "decode_tok_s": 37.864,
+            "sha256": "53fe21a307d065134f1c317da3d56c17597fc3b5e2bbbc36e5061c258f30643a",
+            "sample": "S temp=0.7 top_k=32 top_p=0.92 seed=531 rep=1.1 rep_n=1",
+            "lookup": 0,
+            "match": true
+          },
+          "last1": {
+            "prompt_tokens": 12287,
+            "prefill_ms": 35607.16,
+            "prefill_tok_s": 345.071,
+            "decode_ms": 40.23,
+            "n": 2,
+            "eos": false,
+            "decode_tok_s": 49.714,
+            "sha256": "960ab0dc0e3e7a1bbb194627dec549951952eade388e53ec1562c80253d93d62",
+            "sample": "S reset",
+            "lookup": 0,
+            "match": true
+          }
+        },
+        "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "spec": 7
+      }
+    ],
+    "input_sha256": {
+      "chat": "1cabddaacdb675609c84f8d27364ebd92a840522dd6e60353c1e7ffb0d887c68",
+      "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+      "ring": "c9dae9386c7e8b539772c87d2e6f85c35675692e074e76af94a6554e4fafb208",
+      "sql": "f6feb6937e4a44224df667c5fefe731c05aae52e292fbbc5c41b6cc925413c39",
+      "french": "96cd23dd55ab26be2da15a36ec8eebd8cdc48e70de78ff45169476a63c8b153e",
+      "reasoning": "e466db76ad7d78b1eb7e736b4e3b19e17b49dea5464c3f00312ccefffb0a51cf",
+      "sample": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+      "penalty": "96cd23dd55ab26be2da15a36ec8eebd8cdc48e70de78ff45169476a63c8b153e",
+      "shift": "cf47e232b0f990a3a2a39b93ae18aa4a1e389b76138c3cc5ff47679c43da2654",
+      "last2": "78e484dee547a1a2a0c7d5083bf75a1bb5cc9db23d1902a0f4226ad264221cda",
+      "last1": "c7ed979c47c5f38125e020e09eca92484882339816659ded8b403da4eb38f596"
+    },
+    "protocol": "Two fresh processes. Lossless, FP16 KV, ctx 12288, low effort. All IDs include EOS if emitted. SHA-256 of comma-separated IDs. Identity only.",
+    "new_gpu_faults": 0
+  },
+  "server": [
+    {
+      "depth": 3,
+      "auto": true,
+      "cli": "LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2) | DFlash-2 k=3",
+      "answers": [
+        {
+          "stream": false,
+          "text": "42"
+        },
+        {
+          "stream": true,
+          "text": "42"
+        }
+      ],
+      "health": {
+        "status": "ready",
+        "arch": "muse-glimmer",
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 1,
+        "spec": "dflash2",
+        "mtp": 3,
+        "dflash_spec": 3,
+        "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "slots": 1,
+        "observed_spec_kind": "dflash2",
+        "observed_spec_depth": 3
+      },
+      "new_gpu_faults": 0
+    },
+    {
+      "depth": 7,
+      "auto": false,
+      "cli": "LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2) | DFlash-2 k=7",
+      "answers": [
+        {
+          "stream": false,
+          "text": "42"
+        },
+        {
+          "stream": true,
+          "text": "42"
+        }
+      ],
+      "health": {
+        "status": "ready",
+        "arch": "muse-glimmer",
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 1,
+        "spec": "dflash2",
+        "mtp": 7,
+        "dflash_spec": 7,
+        "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "slots": 1,
+        "observed_spec_kind": "dflash2",
+        "observed_spec_depth": 7
+      },
+      "new_gpu_faults": 0
+    }
+  ],
+  "dispatch_checks": [
+    {
+      "args": [],
+      "success": true,
+      "marker": "dflash=none spec=0"
+    },
+    {
+      "args": [
+        "--lookup",
+        "2"
+      ],
+      "success": true,
+      "marker": "lookup=2"
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+      ],
+      "success": true,
+      "marker": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf spec=3"
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec",
+        "1"
+      ],
+      "success": true,
+      "marker": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf spec=1"
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec",
+        "2"
+      ],
+      "success": true,
+      "marker": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf spec=2"
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec",
+        "3"
+      ],
+      "success": true,
+      "marker": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf spec=3"
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec",
+        "4"
+      ],
+      "success": true,
+      "marker": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf spec=4"
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec",
+        "5"
+      ],
+      "success": true,
+      "marker": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf spec=5"
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec",
+        "6"
+      ],
+      "success": true,
+      "marker": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf spec=6"
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec",
+        "7"
+      ],
+      "success": true,
+      "marker": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf spec=7"
+    },
+    {
+      "args": [
+        "--spec",
+        "2"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--spec",
+        "0"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec",
+        "0"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec",
+        "8"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--spec",
+        "-1"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--mtp",
+        "1"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--mtp",
+        "-2"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--lookup",
+        "1"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--mtp-adaptive"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--mtp-tau",
+        "0.3"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--mtp-tau-cum",
+        "0.3"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--kv",
+        "q8_0"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "--slots",
+        "2"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+      ],
+      "success": false,
+      "marker": ""
+    },
+    {
+      "args": [
+        "--draft",
+        "no-such-companion.gguf"
+      ],
+      "success": false,
+      "marker": ""
+    }
+  ],
+  "cpu_checks": {
+    "optimized": 77,
+    "sanitized": 77,
+    "cli": 138,
+    "cli_skipped": 10,
+    "server": 188
+  },
+  "sources": [
+    "arcane/tests/verify_muse_glimmer_dflash.py",
+    "arcane/tests/verify_muse_glimmer_holdout.py",
+    "arcane/tests/verify_muse_glimmer_dflash_probe.py",
+    "arcane/tests/muse_glimmer_dflash_reference.py"
+  ]
+}

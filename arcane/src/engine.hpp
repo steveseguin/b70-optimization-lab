@@ -163,8 +163,8 @@ public:
     std::array<uint8_t, 32> weights_full_digest{};
     std::string weights_digest_err;
 
-    // dflash_dir (Wave-8B): native Qwen4 DFlash-2 drafter directory; spec_k = max drafts 1..7 (-1 -> 7).
-    // Only qwen4exp supports it; any other architecture throws.
+    // DFlash-2 accepts a Qwen4 directory or the Muse assistant GGUF.
+    // spec_k is the maximum number of drafts, 1..7 (-1 selects the model default).
     UniversalEngine(const std::string& gguf_path, const std::vector<int>& card_list,
                     int ctx_limit, bool use_q8_kv, int num_slots = 1,
                     const std::string& ple_path = "", int mtp_draft = -1,
@@ -246,7 +246,7 @@ public:
             // The other graphs share the BF16 decode launchers as well.
             if (cfg.arch != "qwen4exp") engine_set_shared_multi_gpu(cards);   // other_models_tu.cpp
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
-            if (cfg.arch != "qwen4exp") reject_dflash(cfg.arch);
+            if (cfg.arch != "qwen4exp" && cfg.arch != "muse-glimmer") reject_dflash(cfg.arch);
 
             if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
                 cfg.arch == "phi3"  || cfg.arch == "qwen3moe" || cfg.arch == "minicpm5" ||
@@ -256,7 +256,9 @@ public:
                 // Wave-13B: TP over cards.size() ranks; Gemma4Graph validates slots / head / FFN / expert divisibility.
                 graph = make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "muse-glimmer") {
-                graph = make_muse_glimmer_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+                if (mtp_draft < -1 || mtp_draft > 0 || mtp_adaptive.enabled || !mtp_weights.empty())
+                    throw std::invalid_argument("Muse Glimmer has no MTP head. Use a DFlash-2 GGUF and --spec.");
+                graph = make_muse_glimmer_graph(gguf, cards, max_ctx, q8_kv, wide_slots, dflash_dir, spec_k);
             } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
                 graph = make_qwen35_graph(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "deepseek2" || cfg.arch == "glm4moelite") {

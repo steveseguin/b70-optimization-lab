@@ -669,6 +669,9 @@ jobs:
       - name: Test Arcane Muse Glimmer 1.5 text graph and ATEM tokenizer on CPU
         timeout-minutes: 10
         run: python3 -B arcane/tests/test_muse_glimmer_stage1_cpu.py
+      - name: Test Muse Glimmer 1.5 DFlash-2 GGUF and launch settings on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_glimmer_dflash_cpu.py
       - name: Test native vision and managed helper planning
         working-directory: cli
         timeout-minutes: 2

@@ -420,6 +420,9 @@ def _preflight_universal_bundle(
     # Base architecture checks are shared with pull in ensure_universal_runtime.
     if arch == DEEPSEEK41_ARCH and draft:
         server["DeepSeek-V4.1 DSpark --draft"] = arch  # Wave-17J: universal_server.py DRAFT_ARCHS
+    elif arch == "muse-glimmer" and draft:
+        engine["Muse DFlash-2"] = (b"muse-glimmer-dflash2",)
+        server["Muse DFlash-2"] = "validate_muse_args"
     elif arch == "lfm3":
         engine[arch] = (arch.encode(),)
         server[arch] = arch  # Native text-chat dispatch in universal_server.py
@@ -440,18 +443,18 @@ def _preflight_universal_bundle(
     if not engine and not server:
         return
 
-    # Only a native ELF image can be probed this way. Avoid copying a large AOT
-    # binary into Python, or treating a launcher script as the executable image.
-    if not engine_bin.is_file() or not engine_bin.stat().st_size:
-        return
     try:
-        with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
-            if image[:4] != b"\x7fELF":
-                return
-            for name, markers in engine.items():
-                if not any(image.find(marker) >= 0 for marker in markers):
-                    raise ValueError(f"Installed Arcane engine {engine_bin} lacks {name} support. {BUNDLE_UPGRADE}")
-        if server:
+        # Existing wrappers declare their own capabilities. Muse DFlash-2 also
+        # needs a matching server because Stage 1 already accepts --draft.
+        check_server = arch == "muse-glimmer" and draft
+        if engine_bin.is_file() and engine_bin.stat().st_size:
+            with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
+                if image[:4] == b"\x7fELF":
+                    check_server = True
+                    for name, markers in engine.items():
+                        if not any(image.find(marker) >= 0 for marker in markers):
+                            raise ValueError(f"Installed Arcane engine {engine_bin} lacks {name} support. {BUNDLE_UPGRADE}")
+        if server and check_server:
             source = server_py.read_text(encoding="utf-8")
             for name, marker in server.items():
                 if marker not in source:
@@ -1526,7 +1529,18 @@ class B70UniversalAdapter:
             ple_path = validate_ple(entry, entry.ple_path, backend=self.name)
         if arch_low == DEEPSEEK41_ARCH:
             return self._plan_deepseek41(entry, opts, free_cards, draft_path, ple_override=ple_path)
-        if opts.spec is not None:
+        muse_depth = None
+        if arch_low == "muse-glimmer":
+            if (opts.mtp not in (None, 0) or opts.mtp_adaptive or opts.mtp_tau is not None
+                    or opts.mtp_tau_cum is not None):
+                raise ValueError("Muse Glimmer has no MTP head. Use --draft with the DFlash-2 GGUF.")
+            if opts.spec is not None and draft_path is None:
+                raise ValueError("Muse Glimmer --spec requires --draft <DFlash-2.gguf>")
+            if draft_path:
+                muse_depth = 3 if opts.spec is None else opts.spec
+                if type(muse_depth) is not int or not 1 <= muse_depth <= 7:
+                    raise ValueError("Muse Glimmer --spec must be an integer in 1..7")
+        elif opts.spec is not None:
             raise ValueError(
                 f"--spec sets the DeepSeek-V4.1 DSpark depth; arch='{arch_low}' uses --mtp (MTP drafters) or "
                 "--dflash-spec (Qwen4 DFlash-2)"
@@ -1562,10 +1576,10 @@ class B70UniversalAdapter:
                 raise ValueError("--dflash cannot be combined with --mtp > 0, --mtp-adaptive or --mtp-weights")
             if eff_slots > 8:
                 raise ValueError(f"--dflash requires --slots 1..8 (got {eff_slots})")
-        if draft_path is not None:
+        if draft_path is not None and arch_low != "muse-glimmer":
             if arch_low not in DRAFT_UNIVERSAL_ARCHS:
                 raise ValueError(
-                    f"--draft takes an external MTP drafter GGUF for Gemma-4 or Qwen3.5–3.8 (or the Inkling-2 "
+                    f"--draft takes an external MTP drafter GGUF for Gemma-4 or Qwen3.5–3.8 (or an Inkling-2 or Muse "
                     f"DFlash-2 drafter); got arch={entry.architecture!r}. Qwen4 uses --mtp / --mtp-weights "
                     "(or --dflash <dir> for a Qwen4 DFlash-2 drafter directory)."
                 )
@@ -1814,6 +1828,10 @@ class B70UniversalAdapter:
             if not _server_supports_flag(server_py, "--draft"):
                 raise ValueError("Installed Arcane bundle does not support --draft; update the B70 runtime release.")
             cmd.extend(["--draft", draft_path])
+            if muse_depth is not None:
+                if not _server_supports_flag(server_py, "--spec"):
+                    raise ValueError("Installed Arcane bundle does not support --spec. Update the B70 runtime.")
+                cmd.extend(["--spec", str(muse_depth)])
         native_vision = arch_low in NATIVE_VISION_UNIVERSAL_ARCHS
         if opts.use_vision is True and not native_vision:
             raise ValueError(
@@ -1833,6 +1851,7 @@ class B70UniversalAdapter:
                 raise ValueError(f"Installed Arcane bundle does not support --vision. {BUNDLE_UPGRADE}")
         _preflight_universal_bundle(
             entry, engine_bin, server_py, vision="--vision" in cmd, video_audio=opts.video_audio,
+            draft=draft_path is not None,
         )
         p2p_opt = _validate_p2p_opt(opts.p2p)
         if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
@@ -1865,6 +1884,9 @@ class B70UniversalAdapter:
             extra_lbl.append(f"slots={eff_slots}")
         if draft_path is not None:
             extra_lbl.append(f"draft={Path(draft_path).name}")
+        if muse_depth is not None:
+            extra_lbl.append(f"spec={muse_depth}")
+            fidelity_badge += f" | DFlash-2 k={muse_depth}"
         if ple_path is not None:
             extra_lbl.append(f"ple={Path(ple_path).name}")
         if opts.lookup is not None and opts.lookup > 0:
@@ -2860,6 +2882,11 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         notes.append("Single-card equivalent only. The llama-server fallback may run on CPU.")
 
     draft = _info_drafter(entry, backend, dims)
+    if backend == "b70-universal" and arch == "muse-glimmer":
+        if (muse_path := _checked_draft(opts)):
+            draft = {"kind": "DFlash-2", "source": "external", "path": muse_path}
+        else:
+            notes.append("Muse DFlash-2 is optional. Pass --draft <GGUF> to include it in the estimate.")
     vision = _vision_projector(entry, opts, eligible=ink or (
         backend == "b70-universal" and arch in NATIVE_VISION_UNIVERSAL_ARCHS))
     if not vision and model and model.is_dir():
@@ -2886,6 +2913,9 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
                 dspark_total = sum(dspark_ranks)
         else:
             extras += drafter.stat().st_size
+            if arch == "muse-glimmer":
+                # Five layers of FP16 K/V, five FP32 target taps and 8 MiB for attention and selection.
+                extras += 5 * 2 * 4096 * 1024 * 2 + 5 * 256 * 6656 * 4 + (8 << 20)
 
     def selected(cards: list[int]) -> list[int]:
         if ink:

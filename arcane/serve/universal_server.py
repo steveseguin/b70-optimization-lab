@@ -3391,10 +3391,22 @@ def validate_lookup_args(lookup: Any, slots: int, dflash: str, draft: str, mtp: 
 DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP --draft depth (b70_engine: --mtp 0..4 or --spec 1..4)
 
 
+def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int, mtp_adaptive: bool,
+                       draft: str, spec: int | None, *, mtp_tau: float | None = None,
+                       mtp_tau_cum: float | None = None, mtp_weights: str | None = None) -> None:
+    """Admit one Muse target per replica and only the GGUF form of DFlash-2."""
+    if slots != 1 or not card_groups or any("," in group for group in card_groups):
+        raise ValueError("Muse Glimmer needs one card per replica and --slots 1")
+    if dflash or mtp not in (-1, 0) or mtp_adaptive or mtp_tau is not None or mtp_tau_cum is not None or mtp_weights:
+        raise ValueError("Muse Glimmer uses --draft <DFlash-2.gguf>. Omit --dflash and MTP options.")
+    if spec is not None and (not draft or type(spec) is not int or not 1 <= spec <= 7):
+        raise ValueError("Muse Glimmer --spec needs --draft and a depth in 1..7")
+
+
 def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None, mtp: int, slots: int) -> None:
     """--draft <drafter.gguf> [--spec N | --mtp N] and --vision <mmproj.gguf>, one sequence only.
 
-    --draft is the Inkling-2 DFlash-2 drafter (--spec 1..7), the Gemma-4 gemma4-assistant MTP drafter, the
+    --draft is the Inkling-2 or Muse DFlash-2 drafter (--spec 1..7), the Gemma-4 gemma4-assistant MTP drafter, the
     Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4) or the DeepSeek-V4.1 DSpark drafter (--spec 1..5,
     no --mtp). The depth is given once; b70_engine applies the arch-specific range (and ignores --mtp for Inkling-2,
     which has no MTP head)."""
@@ -4639,16 +4651,16 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
-DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41")
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer")
 
 
 def validate_draft_arch(draft: str, arch: str) -> None:
-    """--draft is the Inkling-2 DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8
+    """--draft is the Inkling-2 or Muse DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8
     nextn MTP GGUF (--spec 1..4) or the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot)."""
     if draft and arch not in DRAFT_ARCHS:
         raise ValueError(
-            f"--draft (Inkling-2 DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 DSpark drafter) requires an"
-            f" Inkling-2, Gemma-4, Qwen3.5/3.8 or DeepSeek-V4.1 model, but the engine loaded arch={arch!r}"
+            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 DSpark drafter) requires an"
+            f" Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8 or DeepSeek-V4.1 model, but the engine loaded arch={arch!r}"
             f" (use --dflash for Qwen4)"
         )
 
@@ -5051,11 +5063,23 @@ class EngineWorker:
                 self.wide_mtp = self.slots > 1 and (self.mtp > 0 or bool(self.dflash)) and reported_wide_mtp
                 # Called via the class: duck-typed test pipes reuse this loop without the helper.
                 EngineWorker._require_lookup_support(self)
+                EngineWorker._require_muse_support(self)
                 if bdfs := self.capabilities.get("pci_bdfs"):
                     print(f"[universal_server] cards={self.card_spec} pci_bdfs={bdfs}",
                           file=sys.stderr, flush=True)
                 self.ready = True
                 break
+
+    def _require_muse_support(self) -> None:
+        """A stale worker can accept --draft but still decode the plain target."""
+        if getattr(self, "arch", "") != "muse-glimmer" or not getattr(self, "draft", ""):
+            return
+        depth = self.observed_spec_depth
+        if self.observed_spec_kind == "dflash2" and depth and 1 <= depth <= 7 and depth == self.dflash_spec:
+            return
+        raise RuntimeError(
+            f"b70_engine did not confirm Muse DFlash-2 (@@READY reported "
+            f"spec={self.observed_spec_kind!r} mtp={depth!r}, requested {self.dflash_spec}). Rebuild the worker.")
 
     def _require_lookup_support(self) -> None:
         """Fail closed when --lookup K>0 was asked for but the engine never confirmed it.
@@ -7674,9 +7698,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Limit running plus queued generation requests across all replicas (default 0: unlimited)")
     ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1..8, no --mtp > 0)")
     ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=None,
-                    help="Maximum drafts per step (1..7 for Qwen4 or Inkling-2 DFlash-2, 1..4 for Gemma-4 or Qwen3.5-family MTP, "
+                    help="Maximum drafts per step (1..7 for Qwen4, Inkling-2 or Muse Glimmer DFlash-2 [Muse default 3], "
+                    "1..4 for Gemma-4 or Qwen3.5-family MTP, "
                     "1..5 for DeepSeek-V4.1 DSpark; default 5)")
-    ap.add_argument("--draft", default="", help="Single-slot Inkling-2-Mini DFlash-2 drafter, Gemma-4 assistant, "
+    ap.add_argument("--draft", default="", help="Single-slot Inkling-2-Mini or Muse Glimmer DFlash-2 drafter, Gemma-4 assistant, "
                     "compatible Qwen3.5-family dense nextn drafter, or DeepSeek-V4.1 DSpark drafter GGUF")
     ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
@@ -9689,6 +9714,12 @@ def main(argv: list[str] | None = None) -> int:
     model_arch = gguf_architecture(args.model)
     try:
         eff_mode, eff_kv = resolve_mode_kv(args.mode, args.kv, model_arch)
+        if model_arch == "muse-glimmer":
+            validate_muse_args(card_groups, args.slots, args.dflash, args.mtp, args.mtp_adaptive,
+                               args.draft, args.dflash_spec, mtp_tau=args.mtp_tau, mtp_tau_cum=args.mtp_tau_cum,
+                               mtp_weights=args.mtp_weights)
+            if args.draft and args.dflash_spec is None:
+                args.dflash_spec = 3
         if model_arch == "deepseek41":
             validate_deepseek41_args(card_groups, args.slots, args.dflash, args.mtp, args.lookup, args.draft,
                                      args.dflash_spec, xeh=args.xeh, prefill_borrow=args.prefill_borrow)

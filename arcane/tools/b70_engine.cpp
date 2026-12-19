@@ -66,7 +66,7 @@ static void unset_env_var(const char* key) {
 #endif
 }
 
-// --draft for deepseek41 (DSpark): an existing, readable, non-empty regular file, checked before any weight loads.
+// --draft for deepseek41 (DSpark) and muse-glimmer (DFlash-2): an existing, readable, non-empty regular file, checked before any weight loads.
 static bool readable_nonempty_file(const std::string& path) {
     std::error_code ec;
     const std::filesystem::path p(path);
@@ -1488,6 +1488,7 @@ int main(int argc, char** argv) {
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1,\n"
                 "                 lossless, balanced or speed, FP16 KV only)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
+                "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..7]]   (muse-glimmer-dflash2, default k=3)\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--embed-host | --no-embed-host] (deepseek41: enable or disable host embeddings)\n"
@@ -2192,9 +2193,34 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: muse-glimmer runs on one card with --slots 1\n");
             return 2;
         }
-        if ((kv_explicit && q8_kv) || !draft_path.empty() || !dflash_dir.empty() || spec_explicit || mtp_draft > 0) {
-            std::fprintf(stderr, "ERROR: muse-glimmer requires FP16 KV and has no drafter (optional --lookup 0..7)\n");
+        if ((kv_explicit && q8_kv) || !dflash_dir.empty() || mtp_draft < -1 || mtp_draft > 0 ||
+            mtp_adaptive.enabled || mtp_tau_explicit || mtp_tau_cum_explicit) {
+            std::fprintf(stderr, "ERROR: muse-glimmer requires FP16 KV, use --draft <DFlash-2.gguf> or --lookup 0..7\n");
             return 2;
+        }
+        if (spec_explicit && (draft_path.empty() || spec_k < 1 || spec_k > 7)) {
+            std::fprintf(stderr, "ERROR: muse-glimmer --spec requires --draft and depth 1..7\n");
+            return 2;
+        }
+        if (!draft_path.empty()) {
+            if (!readable_nonempty_file(draft_path)) {
+                std::fprintf(stderr, "ERROR: --draft %s is not a readable, non-empty regular file\n", draft_path.c_str());
+                return 2;
+            }
+#ifndef B70_XE_LPG
+            if (print_dispatch) {
+                try {
+                    b70::check_muse_dflash_file(draft_path);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "ERROR: muse-glimmer --draft: %s\n", e.what());
+                    return 2;
+                }
+            }
+#endif
+            // Resolve the companion once, before dispatch printing and generic MTP handling.
+            dflash_dir = std::move(draft_path);
+            draft_path.clear();
+            if (!spec_explicit) spec_k = 3;
         }
         q8_kv = false;
     }
@@ -2284,7 +2310,7 @@ int main(int argc, char** argv) {
         mtp_draft = 0;   // the depth travels via B70_QWEN35_MTP_K; UniversalEngine's --mtp is the Qwen4 blk.40 knob
     } else if (!draft_path.empty() && detected_arch != "deepseek41") {
         if (detected_arch != "gemma4") {
-            std::fprintf(stderr, "ERROR: --draft needs a Gemma-4, Qwen3.5/3.8, Inkling-2, or DeepSeek-V4.1 (DSpark) "
+            std::fprintf(stderr, "ERROR: --draft needs a Gemma-4, Qwen3.5/3.8, Inkling-2, Muse Glimmer, or DeepSeek-V4.1 (DSpark) "
                                  "target (got %s)\n",
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;

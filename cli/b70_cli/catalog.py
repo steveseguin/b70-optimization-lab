@@ -443,7 +443,7 @@ def built_in_catalog() -> list[ModelEntry]:
                               role="vision", supported=False),
             ],
             "Arcane source build, text only on one B70 with FP16 KV. "
-            "The DFlash-2 drafter and vision projector are not yet supported.",
+            "Pass the local DFlash-2 GGUF with --draft for speculative decoding. Vision is pending.",
         ),
         ModelEntry(
             id="gemma-4-26b-a4b",
@@ -1232,7 +1232,7 @@ def standalone_ple_bytes(primary: Path, ple_path: str | None) -> int:
 
 def _gguf_sidecars(p: Path, arch: str, files: list[ModelFileSpec] | None = None) -> tuple[str | None, str | None]:
     if arch == "muse-glimmer":
-        # The publisher includes both files alongside the target. Keep local discovery text-only too.
+        # Keep DFlash-2 opt-in via --draft. The projector needs a separate vision graph.
         return None, None
     drafter, vision = _find_sidecars(p, files)
     if arch == "qwen4exp" and drafter is None:

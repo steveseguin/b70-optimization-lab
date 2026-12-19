@@ -3134,6 +3134,8 @@ class TestPromptLookupRouting(unittest.TestCase):
                     ctrl.load_model({"model": entry.id, "lookup": bad})
             with self.assertRaisesRegex(ValueError, "dflash"):
                 ctrl.load_model({"model": entry.id, "lookup": 3, "dflash_spec": 2})
+            with self.assertRaisesRegex(ValueError, "not forwarded through the b70 daemon"):
+                ctrl.load_model({"model": entry.id, "spec": 3})
             stop.assert_not_called()
         plan = mock.Mock(command=[sys.executable, str(self.server), "--lookup", "3"], env={}, backend="b70-universal")
         with self.assertRaisesRegex(ValueError, "prompt lookup"):
@@ -3631,9 +3633,10 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         plan = self.plan(use_drafter=False)
         self.assertNotIn("--draft", plan.command)
         self.assertNotIn("--spec", plan.command)
-        plan = self.plan(spec=9)
-        self.assertEqual(self.flag(plan.command, "--spec"), "5")
-        self.assertIn("clamped to 5", plan.quality_warning)
+        for spec in (6, 7, 9):
+            plan = self.plan(spec=spec)
+            self.assertEqual(self.flag(plan.command, "--spec"), "5")
+            self.assertIn("clamped to 5", plan.quality_warning)
         other = _make_synthetic_gguf(self.root / "dspark-DeepSeek-V4.1-Flash-1017-MXFP4.gguf", "dflash", "x")
         plan = self.plan(draft=str(other))
         self.assertEqual((self.flag(plan.command, "--draft"), self.flag(plan.command, "--spec")), (str(other), "5"))
@@ -4266,7 +4269,8 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         self.assertEqual((opts.spec, opts.quality), (3, "balanced"))
         self.assertIsNone(main._opts_from_args(main.build_parser().parse_args(["plan", "m"])).spec)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            main.build_parser().parse_args(["plan", "m", "--spec", "6"])
+            main.build_parser().parse_args(["plan", "m", "--spec", "8"])
+        self.assertEqual(main.build_parser().parse_args(["plan", "muse15", "--spec", "7"]).spec, 7)
         # The daemon payload has no DSpark depth: refuse rather than drop it.
         for argv in (["serve", "--spec", "3"], ["switch", "m", "--spec", "0"], ["load", "m", "--spec", "2"]):
             err = io.StringIO()

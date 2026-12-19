@@ -53,8 +53,10 @@ std::unique_ptr<ModelGraphBase> make_lfm3_graph(const GGUFFile& gguf, const std:
                                             bool use_q8_kv, int num_slots);
 
 // ---- muse_tu.cpp --------------------------------------------------------------------------------------------------
+void check_muse_dflash_file(const std::string& draft_path);
 std::unique_ptr<ModelGraphBase> make_muse_glimmer_graph(const GGUFFile& gguf, const std::vector<int>& cards,
-                                                       int ctx_limit, bool use_q8_kv, int num_slots);
+                                                       int ctx_limit, bool use_q8_kv, int num_slots,
+                                                       const std::string& draft_path = {}, int spec_k = -1);
 
 // ---- other_models_tu.cpp ------------------------------------------------------------------------------------------
 std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,

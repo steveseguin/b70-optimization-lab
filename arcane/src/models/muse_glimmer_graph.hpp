@@ -8,6 +8,8 @@
 #include "xe2_q4k_uniform.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
+#include "muse_glimmer_dflash.hpp"
+#include <memory>
 #include "device.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
@@ -173,13 +175,23 @@ class MuseGlimmerGraph final : public ModelGraph {
     RuntimePromptLookup lookup_;
     int lookup_k_ = 0;
     bool uniform_q4k_ = false;
+    std::unique_ptr<muse::df2::Assistant> assistant_;
+    int spec_k_ = 0;
+    bool spec_stats_ = false;
+    struct SpecStats {
+        int steps = 0, guessed = 0, kept = 0;
+        int through[kVerifyChunkMax] = {};
+    } stats_;
     std::vector<int32_t> history_;
 
     static DeviceContext open(const GGUFFile& file, const std::vector<int>& cards, int ctx,
-                              bool q8, int slots, const muse::Layout& layout) {
+                              bool q8, int slots, const muse::Layout& layout, const GGUFFile* draft, int spec_k) {
         if (cards.size() != 1 || slots != 1 || q8)
             throw std::invalid_argument("Muse: one card, one slot and FP16 KV required");
-        const size_t weights = muse::validate_weights(file);
+        if (draft ? (spec_k < 1 || spec_k >= kVerifyChunkMax) : spec_k != 0)
+            throw std::invalid_argument("Muse: --spec 1..7 requires the DFlash-2 companion");
+        const size_t weights = muse::validate_weights(file) +
+            (draft ? muse::df2::validate(*draft) + muse::df2::extra_bytes(muse::kPrefill) : 0);
 #if defined(__linux__)
         setenv("ZES_ENABLE_SYSMAN", "1", 0);
 #endif
@@ -208,13 +220,15 @@ class MuseGlimmerGraph final : public ModelGraph {
     }
 
 public:
-    MuseGlimmerGraph(const GGUFFile& file, const std::vector<int>& cards, int ctx, bool q8, int slots)
+    MuseGlimmerGraph(const GGUFFile& file, const std::vector<int>& cards, int ctx, bool q8, int slots,
+                     const GGUFFile* draft = nullptr, int spec_k = 0)
         : cfg_(file.cfg), ctx_(std::min(ctx > 0 ? ctx : 8192, cfg_.max_ctx_train)),
           layout_(muse::layout(cfg_, static_cast<int>(cards.size()), 0)),
           ring_{true, cfg_.swa_window, gemma4_ring::ring_cap(cfg_.swa_window)},
-          dev_(open(file, cards, ctx_, q8, slots, layout_)) {
+          dev_(open(file, cards, ctx_, q8, slots, layout_, draft, spec_k)), spec_k_(spec_k) {
         ring_.poison = gemma4_ring::parse_poison_old(std::getenv("B70_GEMMA4_SWA_RING_POISON_OLD"));
-        set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
+        if (!draft)
+            set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
         std::vector<uint8_t> stage(16u << 20);
         uint32_t* invalid = nullptr;
         if (env_flag("B70_MUSE_UNIFORM_Q4K", true)) {
@@ -277,6 +291,11 @@ public:
         part_vals_ = dev_.alloc_dev<float>(kVerifyChunkMax * kGemma4ArgmaxParts);
         part_ids_ = dev_.alloc_dev<int32_t>(kVerifyChunkMax * kGemma4ArgmaxParts);
         picks_ = dev_.alloc_dev<int32_t>(kVerifyChunkMax);
+        if (draft) {
+            muse::df2::Scratch scratch{x_, norm_, q_, k_, v_, gate_, attn_, ff_gate_, up_, logits_};
+            assistant_ = std::make_unique<muse::df2::Assistant>(
+                dev_, *draft, stage, scratch, embedding_, head_, uniform_q4k_, muse::kPrefill);
+        }
         dev_.q.wait_and_throw();
     }
 
@@ -285,17 +304,28 @@ public:
     int max_prefill_chunk() const override { return muse::kPrefill; }
     size_t total_vram_bytes() const override { return dev_.total_vram_bytes; }
     bool supports_sampling() const override { return true; }
-    bool supports_prompt_lookup() const override { return true; }
-    int mtp_draft_count() const override { return lookup_k_; }
-    const char* spec_kind() const override { return lookup_k_ ? "lookup" : "none"; }
+    bool supports_mtp() const override { return assistant_ != nullptr; }
+    bool supports_prompt_lookup() const override { return !assistant_; }
+    int mtp_draft_count() const override { return assistant_ ? spec_k_ : lookup_k_; }
+    const char* spec_kind() const override { return assistant_ ? "dflash2" : (lookup_k_ ? "lookup" : "none"); }
+    void set_spec_stats(bool on) override { spec_stats_ = on; }
+    void finish_request() override {
+        if (spec_stats_ && assistant_ && stats_.steps)
+            std::fprintf(stderr, "[Muse] DFlash-2 steps=%d guessed=%d kept=%d prefix=%d,%d,%d,%d,%d,%d,%d\n",
+                         stats_.steps, stats_.guessed, stats_.kept, stats_.through[1], stats_.through[2],
+                         stats_.through[3], stats_.through[4], stats_.through[5], stats_.through[6], stats_.through[7]);
+        stats_ = {};
+    }
 
     bool set_runtime_option(const std::string& key, int val) override {
-        if (key != "prompt_lookup" || pos_ != 0 || val < 0 || val >= kVerifyChunkMax) return false;
+        if (assistant_ || key != "prompt_lookup" || pos_ != 0 || val < 0 || val >= kVerifyChunkMax) return false;
         lookup_.configure(val, 3, ctx_);
         lookup_k_ = val;
         return true;
     }
     void reset() override {
+        finish_request();
+        if (assistant_) assistant_->reset();
         pos_ = ring_.hw = ring_.last_lo = 0;
         history_.clear();
         lookup_.clear();
@@ -312,8 +342,8 @@ public:
         return next;
     }
 
-    // Prompt lookup has no learned drafter. Keep only the matching prefix and
-    // the target correction. Future writes replace any rejected tail in both KV copies.
+    // Both sources propose only. Score the anchor and every proposal in one
+    // target pass. Any rejected tail is overwritten by subsequent target writes.
     void decode_step_mtp(int32_t cur, int max_new, std::vector<int32_t>& out, int* drafted, int* accepted,
                          const std::vector<int32_t>* stops) override {
         out.clear();
@@ -321,18 +351,34 @@ public:
         if (accepted) *accepted = 0;
         if (max_new <= 0) return;
         int32_t inputs[kVerifyChunkMax] = {cur}, predictions[kVerifyChunkMax];
-        const int cap = std::min({lookup_k_, max_new - 1, ctx_ - pos_ - 1});
-        const int n = cap > 0 ? lookup_.propose(history_.data(), pos_, cur, cap, inputs + 1) : 0;
+        const int cap = std::min({mtp_draft_count(), max_new - 1, ctx_ - pos_ - 1});
+        int n = 0;
+        if (cap > 0 && assistant_) {
+            assistant_->propose(pos_, cur, cap, inputs + 1);
+            n = cap;
+        } else if (cap > 0) {
+            n = lookup_.propose(history_.data(), pos_, cur, cap, inputs + 1);
+        }
         forward(inputs, n + 1, n + 1, predictions);
         const int keep = muse::accepted_prefix(inputs, predictions, n, stops);
         out.assign(predictions, predictions + keep + 1);
         commit(inputs, keep + 1);
+        if (spec_stats_ && assistant_) {
+            ++stats_.steps;
+            stats_.guessed += n;
+            stats_.kept += keep;
+            for (int j = 1; j <= keep; ++j) ++stats_.through[j];
+        }
         if (drafted) *drafted = n;
         if (accepted) *accepted = keep;
     }
 
 private:
     void commit(const int32_t* tokens, int n) {
+        if (assistant_) {
+            assistant_->commit(pos_, n);
+            dev_.q.wait_and_throw();
+        }
         if (lookup_k_) history_.insert(history_.end(), tokens, tokens + n);
         pos_ += n;
     }
@@ -398,7 +444,7 @@ private:
             if (tokens[m] < 0 || tokens[m] >= cfg_.vocab_size)
                 throw std::invalid_argument("Muse: token outside vocabulary");
 
-        // As in DenseGraph, regular prefill scores only its last row. A lookup
+        // As in DenseGraph, regular prefill scores only its last row. A speculative
         // verification scores all rows under M=1 dispatch, through the head.
         VerifyScope verify(M == 1 || scores > 1);
         auto& queue = dev_.q;
@@ -415,6 +461,7 @@ private:
         if (observe_) observe_(queue, x_, pos_, M, 0);
 #endif
         for (const Layer& w : layers_) {
+            if (assistant_) assistant_->capture(int(&w - layers_.data()), M);
             layer(w, M, ring_pos);
 #ifdef ARCANE_MUSE_TEST_PROBE
             if (observe_) observe_(queue, x_, pos_, M, int(&w - layers_.data()) + 1);

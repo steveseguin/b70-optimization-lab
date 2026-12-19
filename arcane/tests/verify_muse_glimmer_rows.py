@@ -6,16 +6,14 @@ to rescore an existing local run without opening a GPU or reading weights.
 """
 import argparse
 import json
-import os
 from pathlib import Path
 import re
-import signal
 import subprocess
-import time
 
 import numpy as np
 
-from arcane_probe import PROMPTS, check_health, check_idle, journal_cursor, sha_ids, tokenize
+from arcane_probe import PROMPTS, journal_cursor, sha_ids, tokenize
+from muse_glimmer_probe import probe_env, run_probe
 
 POSITIONS = [0, 69, 122, 123, 129, 162, 166, 218, 255]
 BOUNDARIES = [0, 61, 125, 189, 253, 509, 1021, 2045, 4093, 6140, 8189]
@@ -61,11 +59,8 @@ def score(prefix, boundaries):
 
 
 def run(args):
-    check_idle()
     cursor = journal_cursor()
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("B70_", "ONEAPI_DEVICE_SELECTOR"))}
-    env.update(ZE_ENABLE_PCI_ID_DEVICE_ORDER="1", ZES_ENABLE_SYSMAN="1", B70_HOST_CACHE="0",
-               B70_MUSE_UNIFORM_Q4K="1", B70_VERIFY_CHUNK="8")
+    env = probe_env()
     args.output.mkdir(parents=True)
     for tag, text in PROMPTS.items():
         prefix = args.output / tag
@@ -75,29 +70,8 @@ def run(args):
         cmd = [args.probe, args.model, str(args.card), prefix]
         if tag == "code":
             cmd.append("--boundaries")
-        check_idle()
-        check_health(cursor)
         print("Probe", tag, flush=True)
-        with prompt.open("rb") as src, prefix.with_suffix(".log").open("xb") as log:
-            p = subprocess.Popen(cmd, stdin=src, stdout=log, stderr=subprocess.STDOUT, env=env)
-            deadline = time.monotonic() + 900
-            try:
-                while p.poll() is None:
-                    try:
-                        p.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        check_health(cursor)
-                        if time.monotonic() > deadline:
-                            raise TimeoutError(f"Probe timed out for {tag}")
-            finally:
-                if p.poll() is None:
-                    p.send_signal(signal.SIGINT)
-                    p.wait(timeout=60)
-            check_health(cursor)
-            check_idle()
-            if p.returncode:
-                raise RuntimeError(f"GPU probe exited {p.returncode}, see {log.name}")
-            log.write(b"MUSE_GPU_OK faults=0\n")
+        run_probe(cmd, env, prompt, prefix.with_suffix(".log"), cursor)
     for tag in PROMPTS:
         prefix = args.output / tag
         print("CPU", tag, flush=True)

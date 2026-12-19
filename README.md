@@ -209,7 +209,7 @@ The [current engine](arcane/README.md#supported-models) recognizes **19 GGUF arc
 | Gemma-4 26B-A4B, 12B, E4B | `gemma4` | Mixed GGUF including UD-Q8_K_XL | Matching assistant MTP. 12B supports images. |
 | GLM-4.7-Flash, DeepSeek-Coder-V2-Lite | `glm4moelite`, `deepseek2` | UD-Q4_K_XL, Q4_K_M | [Absorbed-latent FlashMLA](arcane/include/kernels/attention/xe2_mla_attn.hpp) and PromptLookup (`1×` B70). |
 | DeepSeek-V4.1-Flash-1214 | `deepseek41` | 21-format GGUF ladder (`UD-IQ1_S..UD-Q3_K_XL`, `GSQ-RCO-IQ2_XXS`, `AD-IQ1_M`) + 7-format NVMe Engram (`MXFP8` `--ple`, `Q8_0`, `IQ4_NL`, `Q4_K`, `Q5_K`) | `1×..8×` B70 3-tier offload (VRAM / host RAM / `O_DIRECT` NVMe), `30/30` L0 P2P, `DSpark` (`Q8_0`/`MRE-IQ2_XXS`/`BF16`) + `DDTree`, `--lookup 1..5`, `mmproj-BF16` vision. |
-| [Muse Glimmer 1.5 30B](notes/2026-12-19-muse-glimmer-15-stage1.md) (source build) | `muse-glimmer` | INT4 Q4_K | Text on one B70 with FP16 KV and optional prompt lookup. |
+| [Muse Glimmer 1.5 30B](notes/2026-12-19-muse-glimmer-15-stage1.md) (source build) | `muse-glimmer` | INT4 Q4_K | Text on one B70 with FP16 KV. Optional prompt lookup or a local [DFlash-2 companion](notes/2026-12-19-muse-glimmer-15-dflash.md). |
 | LFM3, LFM2 / 2.5, LFM2-VL | `lfm3`, `lfm2`, `lfm2moe` | NVFP4, Q8_0, Q2_K | PromptLookup. LFM2-VL supports images. |
 | Llama, Qwen2, Qwen3, Qwen3 MoE, Phi3, MiniCPM5 | `llama`, `qwen2`, `qwen3`, `qwen3moe`, `phi3`, `minicpm5` | Dense and MoE GGUF, including Q4_K_M | PromptLookup on one slot. |
 
