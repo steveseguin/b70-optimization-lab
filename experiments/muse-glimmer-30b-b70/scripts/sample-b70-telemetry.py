@@ -5,11 +5,13 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import time
 
 
 MUSE_BDFS = {"0000:23:00.0", "0000:27:00.0", "0000:43:00.0", "0000:47:00.0"}
+BDF = re.compile(r"[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]\Z")
 running = True
 
 
@@ -25,19 +27,31 @@ def read_int(path):
         return None
 
 
-def discover_cards():
+def explicit_bdf(value):
+    if not BDF.fullmatch(value):
+        raise argparse.ArgumentTypeError("expected a PCI address such as 0000:23:00.0")
+    return value.lower()
+
+
+def discover_cards(expected_bdfs=MUSE_BDFS, drm_root=Path("/sys/class/drm")):
     cards = []
-    for card in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
+    found = set()
+    for card in sorted(drm_root.glob("card[0-9]*")):
+        if not re.fullmatch(r"card[0-9]+", card.name):
+            continue
         try:
-            bdf = card.joinpath("device").resolve().name
-        except OSError:
+            bdf = card.joinpath("device").resolve(strict=True).name.lower()
+        except (OSError, RuntimeError):
             continue
-        if bdf not in MUSE_BDFS:
+        if bdf not in expected_bdfs:
             continue
+        if bdf in found:
+            raise RuntimeError(f"PCI address {bdf} appears under multiple DRM cards")
+        found.add(bdf)
         hwmons = list(card.glob("device/hwmon/hwmon*"))
         cards.append({"card": card.name, "bdf": bdf, "root": card, "hwmon": hwmons[0] if hwmons else None})
-    if {card["bdf"] for card in cards} != MUSE_BDFS:
-        raise RuntimeError(f"expected BDFs {sorted(MUSE_BDFS)}, found {[card['bdf'] for card in cards]}")
+    if found != set(expected_bdfs):
+        raise RuntimeError(f"expected BDFs {sorted(expected_bdfs)}, found {sorted(found)} in {drm_root}")
     return cards
 
 
@@ -76,11 +90,18 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--interval-ms", type=float, default=100.0)
     parser.add_argument("--duration-s", type=float, default=0.0, help="zero samples until SIGTERM/SIGINT")
+    parser.add_argument("--bdf", action="append", type=explicit_bdf,
+                        help="sample this PCI address; repeat per card (default: original four-card Muse rig)")
     args = parser.parse_args()
+    if args.bdf and len(args.bdf) != len(set(args.bdf)):
+        parser.error("duplicate --bdf PCI address")
     if args.interval_ms < 20:
         parser.error("--interval-ms must be at least 20")
 
-    cards = discover_cards()
+    try:
+        cards = discover_cards(set(args.bdf) if args.bdf else MUSE_BDFS)
+    except RuntimeError as error:
+        parser.error(str(error))
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     output = Path(args.output)
