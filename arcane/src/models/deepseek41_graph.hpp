@@ -619,11 +619,13 @@ struct Dsv41ScatterHitRowsKernel : HitKernelProperties {
 // (or that the B70_DSV41_TIER0_MAX_MIB test cap limits) offloads: Tier 0 (VRAM) keeps what is left after its
 // non-expert bytes and its staging bank. Tier 1 (host RAM) is planned once for the whole process and split in
 // proportion to what each rank could not keep in VRAM; the remainder streams from the GGUF shards (Tier 2).
+inline constexpr size_t kDsv41Tier2Workers = 4;
+
 struct Dsv41OffloadBudget {
-    bool active = false;
+    bool active = false, host_auto = false;
     std::array<bool, dsv41_ep::kMaxEpRanks> offloads{};
     std::array<uint64_t, dsv41_ep::kMaxEpRanks> vram_expert{}, needed{}, host{};
-    uint64_t host_total = 0, bounce_reserve = 0;
+    uint64_t host_total = 0, bounce_reserve = 0, host_cap = 0;
 };
 
 // Wave-23K: the host-wide Tier-1 RAM ceiling before any bounce reserve. config: --moe-host-gb text, or nullptr /
@@ -697,10 +699,11 @@ inline Dsv41OffloadBudget plan_dsv41_offload(int n, const uint64_t* free_vram, c
     }
     if (!total) return p;
     const char* config = host_gb ? host_gb : std::getenv("B70_MOE_HOST_GB");
-    const bool auto_mode = !config || std::string_view(config) == "auto";
+    p.host_auto = !config || std::string_view(config) == "auto";
+    p.host_cap = dsv41_host_ram_cap_bytes(mem, config);
     uint64_t host = 0;
-    if (auto_mode) {
-        const uint64_t raw_cap = dsv41_host_ram_cap_bytes(mem, config);
+    if (p.host_auto) {
+        const uint64_t raw_cap = p.host_cap;
         if (exact_needed && raw_cap >= total) {
             p.bounce_reserve = 0;
             host = total;
@@ -713,14 +716,14 @@ inline Dsv41OffloadBudget plan_dsv41_offload(int n, const uint64_t* free_vram, c
                 for (int r = 0; r < n; ++r) demand_ranks += p.needed[size_t(r)] > 0 ? 1 : 0;
             const uint64_t reserve_ranks = exact_needed ? uint64_t(demand_ranks) : uint64_t(n);
             const uint64_t per_worker = std::max(max_single_expert, worker_bounce_bytes);
-            const unsigned __int128 br128 = static_cast<unsigned __int128>(reserve_ranks * 4u) * per_worker;
+            const unsigned __int128 br128 = static_cast<unsigned __int128>(reserve_ranks * kDsv41Tier2Workers) * per_worker;
             if (br128 > UINT64_MAX) throw std::overflow_error("DeepSeek41 offload: bounce reserve overflow");
             host = std::min(total, raw_cap);
             p.bounce_reserve = uint64_t(br128);
             host = host > p.bounce_reserve ? host - p.bounce_reserve : 0;
         }
     } else {
-        host = std::min(total, dsv41_host_ram_cap_bytes(mem, config));
+        host = std::min(total, p.host_cap);
     }
     p.host_total = host;
     // Largest remainder in proportion to each rank's offload; ties go to the lower rank.
@@ -742,6 +745,27 @@ inline Dsv41OffloadBudget plan_dsv41_offload(int n, const uint64_t* free_vram, c
         ++given;
     }
     return p;
+}
+// Only preflight when even zero Tier-1 residency would not cover the conservative reserve.
+inline bool warn_dsv41_auto_bounce_budget(const Dsv41OffloadBudget& budget, int ranks,
+                                       const std::vector<dsv41_tier::ExpertDesc>* descs, const int* prob_per_layer,
+                                       size_t layers, std::FILE* report = stderr) {
+    if (!budget.host_auto || budget.bounce_reserve <= budget.host_cap) return false;
+    unsigned __int128 worker_bytes = 0;
+    for (int r = 0; r < ranks; ++r) {
+        const size_t i = size_t(r);
+        if (!budget.offloads[i] || !budget.needed[i]) continue;
+        const auto plan = dsv41_tier::plan_tiers(descs[i], size_t(budget.vram_expert[i]), size_t(budget.host[i]),
+                                                 layers * size_t(prob_per_layer[i]));
+        worker_bytes += static_cast<unsigned __int128>(dsv41_tier::planned_tier2_worker_bytes(descs[i], plan)) *
+                        kDsv41Tier2Workers;
+    }
+    if (worker_bytes <= budget.host_cap) return false;
+    constexpr double MiB = double(1u << 20);
+    std::fprintf(report, "[DeepSeek41] WARN: SSD expert read buffers need %.2f MiB but the automatic host RAM "
+                         "allowance is %.2f MiB. Startup may need more RAM; no offload settings were changed.\n",
+                         double(worker_bytes) / MiB, double(budget.host_cap) / MiB);
+    return true;
 }
 // W22U-TIER-END
 
@@ -3021,6 +3045,7 @@ class DeepSeek41Graph final : public ModelGraph {
                                                tier0_cap, mem, host_gb, prob_bytes.data(), exact_needed.data(),
                                                worker_bounce);
         if (!budget.active) return;
+        warn_dsv41_auto_bounce_budget(budget, n_ranks_, descs.data(), prob_pl.data(), kLayers);
         tier2_slice_par_ = dsv41_tier::tier2_slice_par_enabled();
         offload_active_ = true;
         constexpr double MiB = double(1u << 20);
@@ -3043,7 +3068,8 @@ class DeepSeek41Graph final : public ModelGraph {
             const auto& rank_descs = descs[size_t(r)];
             off.pool = std::make_unique<dsv41_tier::Dsv41TieredExpertPool>(
                 std::span<const dsv41_tier::ExpertDesc>(rank_descs), std::span<const std::string>(paths),
-                size_t(off.vram_budget), size_t(off.host_budget), size_t(kLayers) * size_t(off.prob_per_layer), 4);
+                size_t(off.vram_budget), size_t(off.host_budget), size_t(kLayers) * size_t(off.prob_per_layer),
+                kDsv41Tier2Workers);
             const auto& pl = off.pool->plan();
             off.prob_per_layer = int(pl.probation_slots / size_t(kLayers));   // 0 when nothing was offloaded
             if (prob_req < 0 && !xeh_loaded_ && pl.tier2_experts && env_flag("B70_DSV41_PROBATION_SLACK", true)) {
