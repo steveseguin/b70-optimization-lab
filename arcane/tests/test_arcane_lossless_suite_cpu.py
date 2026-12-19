@@ -344,6 +344,20 @@ class SuiteTests(TestCase):
             text, ids = quality.fit(["word"] * n, n, str.split, n != 512)
             self.assertEqual(len(ids), n)
             self.assertEqual(text.count("Cedar-7159"), int(n != 512))
+        # One word worth many tokens can skip the target for every introduction.
+        # The excerpt then starts later; it still keeps whole words.
+        words = [f"w{i}" for i in range(480)] + ["URL"] + [f"v{i}" for i in range(600)]
+        def encode(text):
+            return [t for word in text.split() for t in ([word] * 24 if word == "URL" else [word])]
+        text, ids = quality.fit(words, 512, encode)
+        self.assertEqual(len(ids), 512)
+        body = text.split("\n\n")[1].split()
+        self.assertIn("URL", body)
+        self.assertNotEqual(body[0], "w0")
+        # Without a jump, the first introduction and the first word still win.
+        plain, _ = quality.fit([f"w{i}" for i in range(600)], 512, str.split)
+        self.assertEqual(plain.split("\n\n")[0], "Read the following notes.")
+        self.assertEqual(plain.split("\n\n")[1].split()[0], "w0")
 
     def test_weight_members(self):
         self.assertEqual(suite.weights_for("IQ-00001-of-00004.gguf", "draft", "mx"),

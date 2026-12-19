@@ -43,31 +43,38 @@ def source_words():
 
 
 def fit(words, length, encode, needle=False):
-    """Keep whole words, varying the introduction and excerpt boundary to match each tokenizer."""
-    def render(n, intro):
+    """Keep whole words, varying the introduction and excerpt boundary to match each tokenizer.
+
+    A single word can cost many tokens (a URL is 24 in DeepSeek's tokenizer), so
+    the count can jump past the target for every introduction. Only then does the
+    excerpt start a few words later. Earlier matches are unchanged.
+    """
+    def render(start, n, intro):
+        part = words[start:start + n]
         if needle:
             k = n // 3
-            body = " ".join(words[:k]) + "\n\nShipping record 81271. Delivery code Cedar-7159.\n\n"
-            body += " ".join(words[k:n])
+            body = " ".join(part[:k]) + "\n\nShipping record 81271. Delivery code Cedar-7159.\n\n"
+            body += " ".join(part[k:])
             task = "Which delivery code belongs to shipping record 81271? Reply with only the exact code."
         else:
-            body = " ".join(words[:n])
+            body = " ".join(part)
             task = "Summarize the key ideas of this excerpt in plain language in two paragraphs."
         return intro + "\n\n" + body + "\n\n" + task
 
-    for intro in ("Read the following notes.", "Notes", "Here is an excerpt.", "Read this excerpt carefully.",
-                  "Please consider the following notes.", "An excerpt from the lab documentation follows."):
-        lo, hi = 1, min(len(words), length)
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            text = render(mid, intro)
-            ids = encode(text)
-            if len(ids) == length:
-                return text, ids
-            if len(ids) > length:
-                hi = mid - 1
-            else:
-                lo = mid + 1
+    for start in range(0, min(64, len(words) - 1)):
+        for intro in ("Read the following notes.", "Notes", "Here is an excerpt.", "Read this excerpt carefully.",
+                      "Please consider the following notes.", "An excerpt from the lab documentation follows."):
+            lo, hi = 1, min(len(words) - start, length)
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                text = render(start, mid, intro)
+                ids = encode(text)
+                if len(ids) == length:
+                    return text, ids
+                if len(ids) > length:
+                    hi = mid - 1
+                else:
+                    lo = mid + 1
     raise ValueError(f"Could not form a natural {length}-token chat")
 
 
