@@ -4343,6 +4343,17 @@ class TestArcaneV21Catalog(unittest.TestCase):
             for query in ("deepseek-v4.1-flash-1214-gsq", "deepseek41-1214-gsq", "dsv41-1214-gsq"):
                 self.assertEqual(catalog.resolve_model(query).id, "deepseek-v4.1-flash-1214-gsq")
 
+    def test_1214_q3_hashes_include_separate_engram_and_draft(self):
+        entry = next(e for e in catalog.built_in_catalog() if "dsv41-1214-q3kxl" in e.aliases)
+        self.assertEqual([f.role for f in entry.files], ["main"] + ["shard"] * 6 + ["engram", "drafter"])
+        self.assertEqual(len({f.sha256 for f in entry.files}), 9)
+        for i, spec in enumerate(entry.files, 1):
+            self.assertRegex(spec.sha256, r"^[0-9a-f]{64}$")
+            if i <= 8:
+                self.assertTrue(spec.filename.endswith(f"-{i:05d}-of-00008.gguf"))
+        self.assertTrue(entry.files[0].sha256.startswith("2592bc1df9"))
+        self.assertTrue(entry.files[7].sha256.startswith("49f4e08b1e"))
+
 
 class TestWave21QUnslothDsv41(unittest.TestCase):
     """Wave-21Q: Unsloth UD-IQ2_XXS (shards 1..5 + engram-MXFP8.gguf_file sidecar) discovery, info, and --ple plan."""

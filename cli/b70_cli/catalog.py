@@ -260,7 +260,9 @@ _DSV41_Q8_PREFIX = (5782086, 50536121984, 50536121984, 50536122016, 50536122016,
 
 
 def _unsloth_dsv41_1214_entry(quant: str, aliases: list[str], sizes: tuple[int, ...],
-                              placement: str = "", *, verified_tps: str = "") -> ModelEntry:
+                              placement: str = "", *, verified_tps: str = "", sha256s: tuple[str, ...] = ()) -> ModelEntry:
+    if sha256s and len(sha256s) != len(sizes):
+        raise ValueError("Expected one SHA-256 per DeepSeek shard")
     repo = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"
     rev = "d84dcdef7b153330554f89c54070152486b12b8f"
     base = "DeepSeek-V4.1-Flash-1214"
@@ -277,7 +279,8 @@ def _unsloth_dsv41_1214_entry(quant: str, aliases: list[str], sizes: tuple[int, 
         else:
             role = "main" if i == 1 else "engram" if i == engram else "shard"
             files.append(ModelFileSpec(f"{base}-{quant}-{i:05d}-of-{len(sizes):05d}.gguf",
-                                       repo, rev, size, role=role, hf_subdir=quant))
+                                       repo, rev, size, sha256=sha256s[i - 1] if sha256s else "",
+                                       role=role, hf_subdir=quant))
     files.append(ModelFileSpec(
         f"dspark-{base}-Q8_0.gguf", repo, rev, 7976914912,
         sha256="adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887", role="drafter",
@@ -746,6 +749,16 @@ def built_in_catalog() -> list[ModelEntry]:
             "UD-Q3_K_XL", ["dsv41-1214-ud-q3-k-xl", "dsv41-1214-q3kxl", "deepseek41-1214-q3kxl"],
             (5782365, 48856798016, 48089733952, 49795071296, 49964721728, 49332670272, 36265845312, 208902215392),
             "262.9 GiB backbone runs via 3-tier offload on 4x-6x B70 with standalone MXFP8 Engram and --xeh.",
+            sha256s=(
+                "2592bc1df9513b5ad819e3e547e417d92217955001ac380cc2835c4517eb7be4",
+                "11b85bdcd8a186e6d0e51c44fea30e36a74840b897aa7c7c4a9c9ca3c1e1c140",
+                "6796b8f563d71ec1f7f1caf4d1fe75301fd147d4686796210eec52b87105a1f6",
+                "c7ba1d06fadec516e89ffe81a7345b7adb62b8f2c199f4d8b3412033c5f28a1f",
+                "e8443f796cde5bf626ed236d8aaff99324583dc1c074c30cef2479450b32ddaa",
+                "4bf4b07ec6e4b95baa3c5aa2e6dd90bddd0ea41057aa73bfd4e6f038d4a39b74",
+                "ad89b5e31196af97bf07ce89562c4b688dafd878bf11de9ac8ca60c6ac2dc51a",
+                "49f4e08b1ec663f37c2f24bd96e6eba19c6d5da2c4c6821c5a7e87121df301cc",
+            ),
             verified_tps="Wave-23A (Gen5 NVMe, engram-MXFP8 + DSpark Q8_0 --spec 5, warm .xeh, 0-ULP): "
                          "6x B70 decode-warm: 36.62 lossless (50.28 code, 51.40 restored) / 36.28 balanced (62.46 code) tok/s; "
                          "combined warm (0.5%-0.9% miss, P512): 16.55 lossless (76.58 P512) / 21.28 balanced (124.61 P512) tok/s | "
