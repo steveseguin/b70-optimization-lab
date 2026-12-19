@@ -1,0 +1,106 @@
+--- a/arcane/include/runtime/tp_allreduce.hpp
++++ b/arcane/include/runtime/tp_allreduce.hpp
+@@ -2021,6 +2021,12 @@
+             const uint32_t seq = ++p2p_gpu_seq[r];
+             p2p_gpu_pending[r] = true;
+             const TpP2pGpuBarrier mailbox{p2p_inbox[r], p2p_inbox[r][r], r, tp, seq};
++            // A collective whose reduce takes the mailbox launches it itself (for example fused with its copy).
++            if constexpr (std::is_invocable_v<ReduceFn&, const TpP2pGpuBarrier&, const float* const*, float*>) {
++                sycl::event ev_red = reduce_fn(mailbox, srcs, dst);
++                if (out_reduce) *out_reduce = std::move(ev_red);
++                return dst;
++            }
+             if constexpr (std::is_invocable_v<ReduceFn&, const uint16_t* const*, float*>) {
+                 if (allow_bf16 && p2p_bf16_storage) {
+                     const uint16_t* peers[TP_MAX_RANKS]{};
+--- a/arcane/include/runtime/tp_row_gather.hpp
++++ b/arcane/include/runtime/tp_row_gather.hpp
+@@ -81,6 +81,30 @@
+     }
+ };
+ 
++// The mailbox barrier and the column copy in one launch, for a few rows. The
++// first item of each work-group publishes this rank's signal (the same value
++// from every group) and waits for every peer's, then its group copies. No
++// group waits for another group of the same launch, so any number of groups
++// may be resident. After a peer timeout every group copies unchecked rows, as
++// the two-launch path does; the host reports the sticky timeout.
++template<int TP>
++struct TpGatherColumnsMailbox {
++    TpP2pGpuBarrier mailbox;
++    TpGatherColumns<TP> copy;
++
++    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
++        return sycl::ext::oneapi::experimental::properties{
++            sycl::ext::intel::experimental::grf_size<128>,
++            sycl::ext::oneapi::experimental::sub_group_size<16>};
++    }
++    void operator()(sycl::nd_item<2> it) const {
++        if (it.get_local_linear_id() == 0) mailbox();
++        sycl::group_barrier(it.get_group());
++        sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
++        copy(it);
++    }
++};
++
+ // A rank writes the current IPC phase, then all ranks consume that phase and
+ // move on to the other one. No rank can overwrite a peer's outstanding reads.
+ // On a host-only link the two barriers bound the lifetime of the assembled rows.
+@@ -101,6 +125,18 @@
+         const size_t span = ((size_t(plan.total) / 4 + group - 1) / group) * group;
+         return q.parallel_for(sycl::nd_range<2>({size_t(rows), span}, {1, group}), kernel);
+     }
++    template<int TP>
++    static sycl::event enqueue_fused(sycl::queue& q, const TpP2pGpuBarrier& mailbox, const float* const* src,
++                                     float* dst, const TpColumnPlan& plan, int rows) {
++        TpGatherColumnsMailbox<TP> kernel{mailbox, {{}, dst, plan}};
++        for (int r = 0; r < TP; ++r) kernel.copy.in[r] = src[r];
++        constexpr size_t group = 64;
++        const size_t span = ((size_t(plan.total) / 4 + group - 1) / group) * group;
++        return q.parallel_for(sycl::nd_range<2>({size_t(rows), span}, {1, group}), kernel);
++    }
++    // B70_TP_GATHER_FUSED=0 keeps two launches (mailbox, then copy) for every row count.
++    static constexpr int kFusedRows = 8;
++    bool fused_ = true;
+ 
+ public:
+     // All DeviceContexts must outlive the transport, including on a failed load.
+@@ -113,6 +149,7 @@
+         max_shard_ = max_shard;
+         max_full_ = max_full;
+         transport_.init(tp, capacity_);
++        fused_ = env_flag("B70_TP_GATHER_FUSED", true);
+         std::array<float*, TP_MAX_RANKS> ptrs{};
+         const bool requested = tp_p2p_env_enabled();
+         for (int r = 0; r < tp; ++r) {
+@@ -142,11 +179,26 @@
+             !dst || reinterpret_cast<uintptr_t>(dst) % alignof(sycl::uint4))
+             throw std::invalid_argument("FP32 gather outside its plan");
+         if (t.has_p2p()) {
++            struct Copy {
++                sycl::queue& q;
++                const TpColumnPlan& plan;
++                float* dst;
++                int rows;
++                bool fused;
++                sycl::event operator()(const float* const* src, float*) const {
++                    return plan.ranks == 2 ? enqueue<2>(q, src, dst, plan, rows) : enqueue<4>(q, src, dst, plan, rows);
++                }
++                sycl::event operator()(const TpP2pGpuBarrier& mailbox, const float* const* src, float* out) const {
++                    if (!fused) {
++                        q.single_task(mailbox);
++                        return (*this)(src, out);
++                    }
++                    return plan.ranks == 2 ? enqueue_fused<2>(q, mailbox, src, dst, plan, rows)
++                                           : enqueue_fused<4>(q, mailbox, src, dst, plan, rows);
++                }
++            };
+             t.allreduce_p2p_rank_custom(r, q, buffers_[r].phase, count, []() noexcept {},
+-                [&](const float* const* src, float*) {
+-                    return plan.ranks == 2 ? enqueue<2>(q, src, dst, plan, rows)
+-                                           : enqueue<4>(q, src, dst, plan, rows);
+-                });
++                                        Copy{q, plan, dst, rows, fused_ && rows <= kFusedRows});
+             buffers_[r].flip();
+             // No rank may wait on a not-yet-published peer inside a shared allocator.
+             if (t.p2p_gpu_barrier_would_run(count, q))
