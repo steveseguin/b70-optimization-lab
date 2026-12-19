@@ -460,10 +460,32 @@ void report_work() {
     }
 }
 
+void test_post_only_gate() {
+    using b70::dsv41_graph_detail::cone_post_only_candidate;
+    int cases = 0;
+    for (bool enabled : {false, true})
+        for (bool resident_lossless_row_cone : {false, true})
+            for (int M : {1, 255, 256, 512})
+                for (int blocks : {0, 21, 28, 39, 40})
+                    for (int heads : {0, 1})
+                        for (int taps : {0, 1})
+                            for (bool verify : {false, true}) {
+                                const bool expected = enabled && resident_lossless_row_cone &&
+                                    (M == 256 || M == 512) && (blocks == 21 || blocks == 28 || blocks == 39) &&
+                                    !heads && !taps && !verify;
+                                check(cone_post_only_candidate(enabled, resident_lossless_row_cone, M, blocks,
+                                                               heads, taps, verify) == expected,
+                                      "post-only dispatch gate");
+                                ++cases;
+                            }
+    std::printf("ROW_CONE_POST_ONLY_GATE checks=%d\n", cases);
+}
+
 }  // namespace
 
 int main() {
     test_schedule();
+    test_post_only_gate();
     test_oracle();
     test_mixed_row_schedule();
     report_work();
