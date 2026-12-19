@@ -1543,7 +1543,7 @@ class DeepSeek41Graph final : public ModelGraph {
 #endif
         std::array<uint32_t, dsv41_graph_detail::kLayers> lfu_steps{};
         uint64_t t0_hits = 0, prob_hits = 0, miss_hits = 0, staged_experts = 0, promotions = 0, batches = 0,
-                 borrow_batches = 0;
+                 borrow_batches = 0, quarter_reads = 0;
     };
     // Wave-23J: 8 experts per staging bank (was 16), half the staging VRAM per rank for Tier 0; the two banks still
     // double-buffer, and the prefill borrow bank (dsv41_borrow_slots, at least 4) is capped at the same count.
@@ -1555,10 +1555,11 @@ class DeepSeek41Graph final : public ModelGraph {
     // .xeh profile (model hash, the profile that ordered Tier 0, this run's routed hits, where to save them).
     bool prefill_borrow_ = env_flag("B70_DSV41_PREFILL_BORROW", true);
     bool offload_raw_miss_ = env_flag("B70_DSV41_OFFLOAD_RAW_MISS", false);
-    // Wave-23H: Tier-2 misses stream per gate/up/down slice across all pool readers, each slice's H2D copy queued
-    // without a wait and waited only before its bounce slot is reused (B70_DSV41_TIER2_SLICE_PAR, default 1).
+    // Gate, up and down read in parallel. All pageable H2D copies use a
+    // per-rank lock and wait before the corresponding bounce span is reused.
 #if defined(B70_DSV41_HAS_EXPERT_TIER)
     bool tier2_slice_par_ = true;
+    bool tier2_split_single_ = env_flag("B70_DSV41_TIER2_SPLIT_SINGLE", false);
 #else
     bool tier2_slice_par_ = false;
 #endif
@@ -3731,6 +3732,8 @@ private:
                 std::fprintf(stderr, " | tier2 direct %llu (%.1f MiB) buffered %llu fallbacks %llu",
                              (unsigned long long)t2.direct_reads, double(t2.direct_bytes) / double(1u << 20),
                              (unsigned long long)t2.buffered_reads, (unsigned long long)t2.fallback_events);
+                std::fprintf(stderr, " | direct_bytes=%llu quartered=%llu",
+                             (unsigned long long)t2.direct_bytes, (unsigned long long)off.quarter_reads);
             }
 #endif
             std::fputc('\n', stderr);
@@ -5288,24 +5291,40 @@ private:
         struct SliceShared {
             sycl::queue* q;
             std::mutex* mu;
+            bool failed = false;  // guarded by mu
         };
         struct SliceDst {
             SliceShared* sh;
             std::array<uint8_t*, 3> ptrs;
             std::array<size_t, 3> sz;
+            int copy(int part, size_t offset, std::span<const uint8_t> data) const noexcept {
+                if (part < 0 || part > 2 || data.empty() || offset > sz[size_t(part)] ||
+                    data.size() > sz[size_t(part)] - offset) return EINVAL;
+                try {
+                    std::lock_guard lock(*sh->mu);
+                    if (sh->failed) return EIO;
+                    try {
+                        sh->q->memcpy(ptrs[size_t(part)] + offset, data.data(), data.size());
+                        sh->q->wait_and_throw();
+                    } catch (...) {
+                        sh->failed = true;
+                        try { sh->q->wait(); } catch (...) {}
+                        return EIO;
+                    }
+                    return 0;
+                } catch (...) {
+                    return EIO;
+                }
+            }
+        };
+        const auto consume_piece = [](void* ctx, int part, size_t offset, std::span<const uint8_t> data) noexcept {
+            return static_cast<SliceDst*>(ctx)->copy(part, offset, data);
         };
         const auto consume_slice = [](void* ctx, size_t, int part, size_t, size_t slot,
                                       std::span<const uint8_t> data) noexcept -> int {
             auto* d = static_cast<SliceDst*>(ctx);
             if (part < 0 || part > 2 || slot > 1 || data.size() != d->sz[size_t(part)]) return EINVAL;
-            try {
-                std::lock_guard lock(*d->sh->mu);
-                d->sh->q->memcpy(d->ptrs[size_t(part)], data.data(), data.size());
-                d->sh->q->wait_and_throw();
-                return 0;
-            } catch (...) {
-                return EIO;
-            }
+            return d->copy(part, 0, data);
         };
         sycl::queue& bcs = *off.bcs_q;
         SliceShared slice_shared{&bcs, &off.copy_mutex};
@@ -5354,9 +5373,16 @@ private:
                 }
                 if (const int rc = off.pool->fetch_tier2_batch_spans(tier2))
                     throw std::runtime_error("DeepSeek41: Tier-2 expert read failed (errno " + std::to_string(rc) + ")");
-                if (const int rc = off.pool->fetch_tier2_batch_slices(slice_reqs))
+                if (tier2_split_single_ && !balanced_mode_ && M <= 8 && bi == 0 && nb == 1 &&
+                    slice_reqs.size() == 1 && std::min({gb, ub, db}) >= (1u << 20)) {
+                    const auto& req = slice_reqs.front();
+                    if (const int rc = off.pool->fetch_tier2_quarters({req.expert_index, req.context, +consume_piece, {gb, ub, db}}))
+                        throw std::runtime_error("DeepSeek41: Tier-2 quarter read failed (errno " + std::to_string(rc) + ")");
+                    ++off.quarter_reads;
+                } else if (const int rc = off.pool->fetch_tier2_batch_slices(slice_reqs)) {
                     throw std::runtime_error("DeepSeek41: Tier-2 expert slice read failed (errno " +
                                              std::to_string(rc) + ")");
+                }
                 bcs.wait_and_throw();   // Tier 1 and every slice copy are in VRAM before the compute queue reads them
                 for (auto [w, base] : {std::pair{&staged.gate, bk.g}, std::pair{&staged.up, bk.u},
                                        std::pair{&staged.down, bk.d}}) {

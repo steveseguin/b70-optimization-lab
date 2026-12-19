@@ -1,0 +1,81 @@
+--- first.cpp
++++ native.cpp
+@@ -60,0 +61,6 @@
++        return piece(ctx, p, 0, bytes);
++    }
++    static int piece(void* ctx, int p, size_t off, std::span<const uint8_t> bytes) noexcept {
++        const auto& d = *static_cast<Destination*>(ctx);
++        if (p < 0 || p > 2 || bytes.empty() || off > d.sizes[p] || bytes.size() > d.sizes[p] - off)
++            return EINVAL;
+@@ -68 +74 @@
+-            w.q.memcpy(d.dst[p], bytes.data(), bytes.size());
++            w.q.memcpy(d.dst[p] + off, bytes.data(), bytes.size());
+@@ -93 +99 @@
+-        consumers.reserve(batches.size() * 8 * pieces);
++        consumers.reserve(batches.size() * 8);
+@@ -95,27 +101,15 @@
+-            for (int i = 0; i < 8; ++i)
+-                for (int c = 0; c < pieces; ++c) {
+-                    Destination d{&work, {}, {}};
+-                    auto sub = [&](int part) {
+-                        auto s = batches[b].rows[i][part].slice;
+-                        auto boundary = [&](int k) -> size_t {
+-                            if (!k)
+-                                return 0;
+-                            if (k == pieces)
+-                                return s.byte_len;
+-                            return (s.byte_len * k / pieces + tier::frame_head(s)) / 4096 * 4096 -
+-                                   tier::frame_head(s);
+-                        };
+-                        size_t first = boundary(c), end = boundary(c + 1);
+-                        if (end < first + 4096 || end > s.byte_len || s.byte_len > Work::slot)
+-                            throw std::runtime_error("bad extent");
+-                        s.byte_len = end - first;
+-                        s.file_offset += first;
+-                        d.dst[part] = work.base[part] + i * Work::slot + first;
+-                        d.sizes[part] = s.byte_len;
+-                        return s;
+-                    };
+-                    size_t index = descs.size();
+-                    descs.push_back({uint32_t(b), uint32_t(i * pieces + c), sub(0), sub(1), sub(2)});
+-                    consumers.push_back(d);
+-                    requests.push_back({index, &consumers.back(), &Destination::consume});
+-                }
++            for (int i = 0; i < 8; ++i) {
++                Destination d{&work, {}, {}};
++                auto sub = [&](int part) {
++                    auto s = batches[b].rows[i][part].slice;
++                    if (s.byte_len > Work::slot)
++                        throw std::runtime_error("bad extent");
++                    d.dst[part] = work.base[part] + i * Work::slot;
++                    d.sizes[part] = s.byte_len;
++                    return s;
++                };
++                size_t index = descs.size();
++                descs.push_back({uint32_t(b), uint32_t(i), sub(0), sub(1), sub(2)});
++                consumers.push_back(d);
++                requests.push_back({index, &consumers.back(), &Destination::consume});
++            }
+@@ -128 +122 @@
+-        auto jobs = std::span<const tier::FetchSliceRequest>(requests).subspan(at * 8 * pieces, count * pieces);
++        auto jobs = std::span<const tier::FetchSliceRequest>(requests).subspan(at * 8, count);
+@@ -134 +128,4 @@
+-        int rc = pool->fetch_tier2_batch_slices(jobs);
++        int rc = pieces == 1
++                     ? pool->fetch_tier2_batch_slices(jobs)
++                     : pool->fetch_tier2_quarters({jobs[0].expert_index, jobs[0].context, &Destination::piece,
++                                                   static_cast<Destination*>(jobs[0].context)->sizes});
+@@ -198 +195 @@
+-    for (int cuts : {1, 2, 4, 8})
++    for (int cuts : {1, 4})
+@@ -200 +197 @@
+-    for (int count : {1, 2, 8}) {
++    for (int count : {1}) {
+@@ -209,2 +206,2 @@
+-                for (int j = 0; j < 4; ++j) {
+-                    int arm = (b + r) % 2 ? 3 - j : j;
++                for (int j = 0; j < 2; ++j) {
++                    int arm = (b + r) % 2 ? 1 - j : j;
+@@ -218,0 +216,2 @@
++    if (experiments[0].pool->tier2_stats().direct_bytes != experiments[1].pool->tier2_stats().direct_bytes)
++        throw std::runtime_error("extra disk traffic");

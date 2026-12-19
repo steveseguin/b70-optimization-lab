@@ -328,6 +328,16 @@ struct FetchSliceRequest {
                          std::span<const uint8_t> data) noexcept = nullptr;
 };
 
+// One missing expert. Each callback receives a non-overlapping part of gate,
+// up or down at the original byte offset within that matrix. It must finish
+// using the bytes before it returns, including on failure.
+struct FetchQuarterRequest {
+    size_t expert_index;
+    void* context;
+    int (*consume)(void* context, int part, size_t offset, std::span<const uint8_t> data) noexcept;
+    std::array<size_t, 3> lengths;
+};
+
 class Dsv41TieredExpertPool {
 public:
     // Injected readers follow pread's contract (no exceptions, errors via -1 and errno).
@@ -446,6 +456,18 @@ public:
         return submit_batch(batch, wait_ctx, wait_slot);
     }
 
+    // A single full gate/up/down read leaves one of four workers idle and
+    // delays the first copy. Four page-aligned pieces per matrix give all
+    // workers work without rereading any page. Keep the original bounce buffers.
+    int fetch_tier2_quarters(const FetchQuarterRequest& request) {
+        if (request.expert_index >= experts_.size()) return EINVAL;
+        const auto& e = experts_[request.expert_index];
+        const std::array<size_t, 3> lengths{e.gate.byte_len, e.up.byte_len, e.down.byte_len};
+        if (request.lengths != lengths || *std::min_element(lengths.begin(), lengths.end()) < 8 * kDirectAlign)
+            return EINVAL;
+        return submit_batch(std::span<const FetchQuarterRequest>(&request, 1));
+    }
+
 private:
     static constexpr size_t kMaxRead = size_t{1} << 30;  // a multiple of kDirectAlign
 
@@ -467,6 +489,7 @@ private:
     std::span<const FetchRequest> batch_;
     std::span<const FetchRequest3> spans_batch_;
     std::span<const FetchSliceRequest> slices_batch_;
+    const FetchQuarterRequest* quarters_ = nullptr;
     void* wait_ctx_ = nullptr;
     int (*wait_slot_)(void*, size_t, size_t) noexcept = nullptr;
     std::atomic<size_t> next_item_{0};
@@ -645,6 +668,7 @@ private:
             std::lock_guard lock(mutex_);
             if constexpr (std::is_same_v<Request, FetchRequest3>) spans_batch_ = batch;
             else if constexpr (std::is_same_v<Request, FetchSliceRequest>) slices_batch_ = batch;
+            else if constexpr (std::is_same_v<Request, FetchQuarterRequest>) quarters_ = &batch.front();
             else batch_ = batch;
             wait_ctx_ = wait_ctx;
             wait_slot_ = wait_slot;
@@ -660,6 +684,7 @@ private:
         batch_ = {};
         spans_batch_ = {};
         slices_batch_ = {};
+        quarters_ = nullptr;
         wait_ctx_ = nullptr;
         wait_slot_ = nullptr;
         return error_;
@@ -710,7 +735,34 @@ private:
             }
     }
 
+    void run_quarters(size_t id) noexcept {
+        const auto& request = *quarters_;
+        const auto& e = experts_[request.expert_index];
+        uint8_t* const frame = bounce_[id].get();
+        while (!error_.load(std::memory_order_relaxed)) {
+            const size_t item = next_item_.fetch_add(1, std::memory_order_relaxed);
+            if (item >= 12) break;
+            const size_t quarter = item / 3;
+            const int part = int(item % 3);
+            WeightSlice s = part == 0 ? e.gate : part == 1 ? e.up : e.down;
+            const auto cut = [&](size_t i) -> size_t {
+                if (!i) return 0;
+                if (i == 4) return s.byte_len;
+                const size_t head = frame_head(s);
+                const size_t split = (s.byte_len / 4) * i + (s.byte_len % 4) * i / 4;
+                return (head + split) / kDirectAlign * kDirectAlign - head;
+            };
+            const size_t offset = cut(quarter);
+            s.byte_len = cut(quarter + 1) - offset;
+            s.file_offset += offset;
+            int rc = read_framed(s, frame);
+            if (!rc) rc = request.consume(request.context, part, offset, {frame + frame_head(s), s.byte_len});
+            if (rc) record_error(rc);
+        }
+    }
+
     void run_batch(size_t id) noexcept {
+        if (quarters_) return run_quarters(id);
         if (!slices_batch_.empty()) return run_slices(id);
         const size_t n = batch_.size() + spans_batch_.size();  // one of the two is empty
         for (size_t i = id; i < n; i += bounce_.size()) {

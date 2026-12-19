@@ -97,14 +97,17 @@ class Worker:
             self.close()
             raise
 
+    def poll_health(self, now):
+        if now - self.last_check >= 3:
+            check_health(self.cursor)
+            self.last_check = now
+
     def receive(self, deadline):
         while True:
             now = time.monotonic()
             if now >= deadline:
                 raise TimeoutError(f"Worker timed out, see {self.log}")
-            if now - self.last_check >= 3:
-                check_health(self.cursor)
-                self.last_check = now
+            self.poll_health(now)
             if b"\n" in self.buffer:
                 line, _, self.buffer = self.buffer.partition(b"\n")
                 text = line.decode().strip()
@@ -114,6 +117,7 @@ class Worker:
             fd = self.proc.stdout.fileno()
             if select.select([fd], [], [], min(3., deadline - now))[0]:
                 raw = os.read(fd, 8192)
+                self.arrival_ns = time.monotonic_ns()  # Every complete line in the same read arrived together.
                 if not raw:
                     raise RuntimeError(f"Worker exited unexpectedly, see {self.log}")
                 self.buffer.extend(raw)

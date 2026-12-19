@@ -1,5 +1,7 @@
 # Current Workspace State
 
+- Dec 19 (UTC) **[Smaller reads for DeepSeek 1214](notes/2026-12-19-dsv41-single-miss.md)** helped four-card Q3. When just one expert is missing, Arcane can start copying it to the card sooner. Lossless generation changed by +6.07% on four-card Q3, +3.12% on two-card IQ2 and +2.81% on four-card IQ2. Outputs and bytes read matched. Try `B70_DSV41_TIER2_SPLIT_SINGLE=1` on fast NVMe. It is off by default.
+
 - Dec 19 (UTC) **[Glimmer 1.5 on one, two and four B70s](notes/2026-12-19-muse-glimmer-15-tp.md)** generated 52.53, 65.95 and 82.98 tokens/s with DFlash-2 on the same three tasks. All the outputs matched the target. It reads longer prompts 11.6–17.8% faster. Choose two or four cards to share one chat. One card and target-only decoding remain the defaults.
 
 - Dec 19 (UTC) **[DeepSeek 1214 with experts on NVMe](notes/2026-12-19-dsv41-offload-row-cone.md)** read the 4,096-token prompt 28.9–48.1% faster on two and four B70s. Total throughput rose 12.2–22.3% across five fixed inputs, with matching output IDs. These measurements used the earlier standalone chat framing. Use `--xeh off` for the cold policy. Profile-guided and resident runs keep their previous schedules.

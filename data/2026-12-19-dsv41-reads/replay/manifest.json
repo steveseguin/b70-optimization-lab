@@ -1,0 +1,71 @@
+{
+  "iq2_4": {
+    "cards": "0,1,2,3",
+    "ready": "@@READY arch=deepseek41 ctx=8192 kv=f16 vocab=129280 eos=1 tp=4 slots=1 mtp=5 mtp_adaptive=0 tok=1 spec=dspark wide_mtp=0 ep_p2p=auto mode=lossless wire=f32",
+    "raw_sha256": "f31123c89a22b63b731b7785a3f24896b4018a84fd472753a68266ca526ea333",
+    "raw_bytes": 1078560,
+    "prompts": {
+      "code": {
+        "n_prompt": 95,
+        "output_ids_sha256": "d89ba552fc94fa141f1896b3c26dffb31d44f7169aafc83e7a85be8a820f0df2",
+        "n_ids": 192
+      },
+      "math": {
+        "n_prompt": 110,
+        "output_ids_sha256": "382fc58604006f006bc0e2660dd46c376505c5e00210ddb70ccf09a11d18349e",
+        "n_ids": 192
+      },
+      "prose": {
+        "n_prompt": 86,
+        "output_ids_sha256": "5eabc856a7f4183bb5753a70ada7cb8b0b16243ae8462c4dbdfdb79d9bc985dc",
+        "n_ids": 192
+      }
+    }
+  },
+  "q3_4": {
+    "cards": "0,1,2,3",
+    "ready": "@@READY arch=deepseek41 ctx=8192 kv=f16 vocab=129280 eos=1 tp=4 slots=1 mtp=5 mtp_adaptive=0 tok=1 spec=dspark wide_mtp=0 ep_p2p=auto mode=lossless wire=f32",
+    "raw_sha256": "ff2cfcf0e022f6db8663c2ee2d733457cf55c31521db0d2627832db45812db69",
+    "raw_bytes": 751200,
+    "prompts": {
+      "code": {
+        "n_prompt": 95,
+        "output_ids_sha256": "f26fead417a9d3d2ad129ebd6e8fd3d084fcc31eccbcdcacb18f0971181ee5ab",
+        "n_ids": 128
+      },
+      "math": {
+        "n_prompt": 110,
+        "output_ids_sha256": "9c37b68480e03d700e4e9092e1ea7984f5e909c2ace2e7424910490cabce2871",
+        "n_ids": 128
+      },
+      "prose": {
+        "n_prompt": 86,
+        "output_ids_sha256": "4a603692bffc1fa2e7fbc09496c1fb17d129ea4a50289c8aa6da26e9b3f76235",
+        "n_ids": 128
+      }
+    }
+  },
+  "iq2_2": {
+    "cards": "0,1",
+    "ready": "@@READY arch=deepseek41 ctx=8192 kv=f16 vocab=129280 eos=1 tp=2 slots=1 mtp=5 mtp_adaptive=0 tok=1 spec=dspark wide_mtp=0 ep_p2p=auto mode=lossless wire=f32",
+    "raw_sha256": "8bdd61c759dc964ad1b750ea375f74c547e7c835cb23d4210741a01051f3c8cb",
+    "raw_bytes": 762240,
+    "prompts": {
+      "code": {
+        "n_prompt": 95,
+        "output_ids_sha256": "1d0673cd6ad5c89007c082d2314e3ce34d73563e1a8dfbb4ebbacfb1967ab681",
+        "n_ids": 128
+      },
+      "math": {
+        "n_prompt": 110,
+        "output_ids_sha256": "c6c61c97f37b2a1030f2411eeef52bd37cf524eefcca627ce304eb3a31fdd6d6",
+        "n_ids": 128
+      },
+      "prose": {
+        "n_prompt": 86,
+        "output_ids_sha256": "dbbe0d7a2766623dc1fdac585d7eaba54c4bbe796e0140e1538b2d17f3952e5d",
+        "n_ids": 128
+      }
+    }
+  }
+}

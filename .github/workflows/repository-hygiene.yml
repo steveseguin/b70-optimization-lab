@@ -666,6 +666,9 @@ jobs:
       - name: Test Arcane measurement protocol, cache and I/O checks on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_arcane_probe_cpu.py
+      - name: Test direct reads for single streamed expert misses
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_dsv41_offload_quarters_cpu.py
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py
