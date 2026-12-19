@@ -211,6 +211,33 @@ paths. `B70_DDTREE=0` selects a single chain. Picture prompts use the chain.
 Qwen4's `--ple <path>` selects the n-gram embedding table independently
 of the drafter. HF-directory XeBit4 checkpoints require this table at load time.
 
+#### DeepSeek 4.1 text prompts
+
+The source build uses DeepSeek's own chat template for `--chat` and
+`--tokenize-only --chat`. Text inside messages stays separate from the
+template's control tokens. The text command defaults to high reasoning
+effort (75). Use `--no-think` for direct answers, or pass
+`--reasoning-effort` with an integer from 1 to 100. The named settings
+`minimal` and `low` use 50, `medium`, `high` and `xhigh` use 75, and `max`
+uses 100. The HTTP server continues to handle tools and reasoning history.
+
+To inspect the IDs without loading weights onto a GPU, set `MODEL` to the
+first GGUF shard and run the command from the repository root.
+
+```bash
+arcane/build/b70_engine --model "$MODEL" --tokenize-only --chat "What is 17 times 23?" --no-think
+```
+
+The [CPU check](tests/test_dsv41_text_chat_cpu.py) compares text and IDs
+with independently formatted server segments. Older source measurements
+used fallback chat markers. Include the compiled worker and local vocabulary
+in the check with the following command.
+
+```bash
+B70_DSV41_CHAT_GGUF="$MODEL" B70_DSV41_CHAT_ENGINE=arcane/build/b70_engine \
+  python3 -B arcane/tests/test_dsv41_text_chat_cpu.py
+```
+
 #### DeepSeek-V4.1-Flash prompt lookup
 
 Use the **prebuilt [v2.3-universal bundle](../docs/release-notes/arcane-v2.3-universal.md)**

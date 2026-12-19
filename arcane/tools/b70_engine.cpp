@@ -1211,9 +1211,26 @@ int main(int argc, char** argv) {
     float speed_delta_cli = 0.0f;
     bool serve = false;
     bool tokenize_only = false;
-    std::string chat_effort = "off";  // Wave-8G: qwen4exp official effort off|low|high|xhigh (--think = high)
-    // Inkling and Muse distinguish medium from high. Empty selects the checkpoint's default.
-    std::string inkling_effort;
+    // Retain the original value until the architecture is known. For example,
+    // DeepSeek uses "1" as a numeric budget and "max" differs from "xhigh".
+    std::string requested_effort;
+    auto check_effort = [&](std::string_view arch) {
+        if (arch == "deepseek41") {
+            if (b70::deepseek41_effort_budget(requested_effort) < 0)
+                throw std::invalid_argument("DeepSeek 4.1 expects none, minimal, low, medium, high, xhigh, max or 1..100");
+        } else if (!requested_effort.empty() && !b70::normalize_reasoning_effort(requested_effort)) {
+            throw std::invalid_argument("Numeric reasoning budgets require DeepSeek 4.1");
+        }
+    };
+    auto chat_effort = [&](const b70::GGUFTokenizer& tok) -> std::string_view {
+        if (tok.arch == "deepseek41") return requested_effort;
+        const char* normalized = b70::normalize_reasoning_effort(requested_effort);
+        if (tok.is_inkling_arch() || tok.is_muse_arch()) {
+            if (b70::inkling_effort_level(requested_effort)) return requested_effort;
+            if (normalized && std::string_view(normalized) == "off") return "none";
+        }
+        return normalized ? normalized : "off";
+    };
     bool has_prompt = false;
     bool has_chat = false;
     std::string prompt_text;
@@ -1443,21 +1460,17 @@ int main(int argc, char** argv) {
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) { prompt_text = argv[++i]; has_prompt = true; }
         else if (a == "--chat" && i + 1 < argc) { chat_text = argv[++i]; has_chat = true; }
         else if (a == "--system" && i + 1 < argc) system_text = argv[++i];
-        else if (a == "--think") { chat_effort = "high"; inkling_effort = "high"; }
-        else if (a == "--no-think") { chat_effort = "off"; inkling_effort = "none"; }
+        else if (a == "--think") requested_effort = "high";
+        else if (a == "--no-think") requested_effort = "none";
         else if ((a == "--reasoning-effort" || a == "--effort") && i + 1 < argc) {
-            const char* ev = argv[++i];
-            const char* eff = b70::normalize_reasoning_effort(ev);
-            if (!eff) {
+            requested_effort = argv[++i];
+            if (!b70::normalize_reasoning_effort(requested_effort) &&
+                b70::deepseek41_effort_budget(requested_effort) < 0) {
                 std::fprintf(stderr, "ERROR: %s %s: expected off, low, high or xhigh "
-                                     "(aliases none/disabled, minimal, medium, max/ultra)\n", a.c_str(), ev);
+                                     "(aliases none/disabled, minimal, medium, max/ultra) or DeepSeek 1..100\n",
+                             a.c_str(), requested_effort.c_str());
                 return 2;
             }
-            chat_effort = eff;
-            // Inkling-2 keeps the template's distinct levels (minimal 0.1, medium 0.7); other aliases map through
-            // the normalized name.
-            inkling_effort = b70::inkling_effort_level(ev) ? std::string(ev)
-                             : (std::string_view(eff) == "off" ? std::string("none") : std::string(eff));
         }
         else if ((a == "--tokens" || a == "--prompt-ids") && i + 1 < argc) tokens_csv = argv[++i];
         else if (a == "--decode" && i + 1 < argc) decode_csv = argv[++i];
@@ -1539,6 +1552,7 @@ int main(int argc, char** argv) {
                 "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think]\n"
                 "                     [--reasoning-effort off|low|high|xhigh] (qwen4exp: official chat_template.jinja\n"
                 "                     effort system turn; --think = high, default off)\n"
+                "                     DeepSeek 4.1 accepts none|minimal|low|medium|high|xhigh|max or 1..100 (default 75)\n"
                 "                     Muse ATEM accepts low|medium|high|xhigh, defaults to xhigh and maps off to low |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
@@ -1707,6 +1721,7 @@ int main(int argc, char** argv) {
                     "Xe-LPG worker does not support --draft, --dflash, --mtp, or --spec speculative drafters");
         }
 #endif
+        if (!tokenize_only) check_effort(detected_arch);
         if (check_mtp_weights && !print_dispatch) b70::check_qwen4_mtp_arch(detected_arch);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());
@@ -1724,6 +1739,7 @@ int main(int argc, char** argv) {
     if (tokenize_only) {
         try {
             auto tok = b70::GGUFTokenizer::from_gguf(model_path);
+            check_effort(tok.arch);
             if (!decode_csv.empty()) {
                 const auto& ids = cli_decode;
                 std::string text = tok.decode(ids, false);
@@ -1735,7 +1751,7 @@ int main(int argc, char** argv) {
                 std::vector<b70::ChatMessage> msgs;
                 if (!system_text.empty()) msgs.push_back({"system", system_text});
                 msgs.push_back({"user", chat_text});
-                ids = tok.encode_chat_effort(msgs, tok.is_inkling_arch() || tok.is_muse_arch() ? inkling_effort : chat_effort);
+                ids = tok.encode_chat_effort(msgs, chat_effort(tok));
             } else {
                 ids = tok.encode(prompt_text, tok.is_muse_arch(), true);
             }
@@ -1810,8 +1826,7 @@ int main(int argc, char** argv) {
             std::vector<b70::ChatMessage> msgs;
             if (!system_text.empty()) msgs.push_back({"system", system_text});
             msgs.push_back({"user", chat_text});
-            const auto& effort = tok->is_inkling_arch() || tok->is_muse_arch() ? inkling_effort : chat_effort;
-            prompt = tok->encode_chat_effort(msgs, effort, &chat_stops);
+            prompt = tok->encode_chat_effort(msgs, chat_effort(*tok), &chat_stops);
         } else if (has_prompt && tok) {
             prompt = tok->encode(prompt_text, tok->is_muse_arch(), true);
             chat_stops = tok->default_stop_ids();

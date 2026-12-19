@@ -645,6 +645,9 @@ jobs:
       - name: Test Wave-23H Track A DSV41 joyai-llm 3-stage pre-tokenizer on CPU
         timeout-minutes: 10
         run: python3 -B arcane/tests/test_dsv41_w23h_joyai_tokenizer_cpu.py
+      - name: Check DeepSeek 1214 native chat templates and special-token boundaries against the server
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_dsv41_text_chat_cpu.py
       - name: Test Wave-23H Track B DSV41 post-probation Tier-1 planner and slice-parallel O_DIRECT on CPU
         timeout-minutes: 10
         run: python3 -B arcane/tests/test_dsv41_w23h_tier_planner_slice_par_cpu.py

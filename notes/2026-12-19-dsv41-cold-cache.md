@@ -6,6 +6,8 @@
 
 Can Arcane keep more recently used experts on the GPU when DeepSeek needs to read experts from NVMe? This comparison used the Unsloth DeepSeek-V4.1-Flash-1214 GGUF, MXFP8 Engram, Q8_0 DSpark at depth 5, FP16 KV and an 8,192-token context. The six-card host has Intel Arc Pro B70 32 GiB cards and 15.5 GiB of system RAM. Each run used the first two or four cards. [Measurements and model identities](../data/2026-12-19-dsv41-cold-cache.json) include the worker SHA-256, all process timings, per-rank expert counts, direct read volume and output digests.
 
+**Replaying these inputs.** The standalone `--chat` command still used fallback markers when we recorded these fixed-input tests. Both sides received identical prompts. Use [the measured revision](https://github.com/steveseguin/b70-optimization-lab/tree/2e6acae85d0f4a2dc2e65077548549afabedc456) to reproduce their token IDs. The [corrected text command](../arcane/README.md#deepseek-41-text-prompts) follows the server template. Keep these measurements separate from native chat speeds.
+
 ## Outcome
 
 Each row combines two fresh processes per policy in control, candidate, candidate, control order. The Lossless averages give equal weight to code, math and prose. Each output was 128 tokens. All 36 Lossless generations matched the first control for the same model, layout and prompt.

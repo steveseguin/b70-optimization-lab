@@ -1,6 +1,6 @@
 #pragma once
 // shared/tokenizer.hpp — Native Zero-Dependency GGUF BPE / SentencePiece Tokenizer
-// Supports Qwen4 (qwen4exp), Qwen3.5/3.6/3.8, Qwen2/3, Llama-3, Gemma-4, Llama-2, Phi-3, Inkling-2 and Muse Glimmer.
+// Supports Qwen4 (qwen4exp), Qwen3.5/3.6/3.8, Qwen2/3, Llama-3, Gemma-4, Llama-2, Phi-3, Inkling-2, DeepSeek 4.1 and Muse Glimmer.
 //
 // Host-only safe (pure C++20 STL + shared/platform.hpp; zero SYCL, zero llama.cpp, zero external deps).
 // Reads only GGUF header metadata (stops before tensor table; never touches shard 2 or GPU).
@@ -142,6 +142,28 @@ inline const char* normalize_reasoning_effort(std::string_view v) noexcept {
     for (auto a : kHigh)  if (s == a) return "high";
     for (auto a : kXhigh) if (s == a) return "xhigh";
     return nullptr;
+}
+
+// DeepSeek 4.1 uses whole-number reasoning budgets. Zero here denotes the
+// named chat-only setting. A literal "0" is not a valid budget.
+inline int deepseek41_effort_budget(std::string_view v) noexcept {
+    const auto first = v.find_first_not_of(" \t\r\n");
+    if (first == v.npos) return 75;
+    v = v.substr(first, v.find_last_not_of(" \t\r\n") - first + 1);
+    if (v.size() <= 3 && v.find_first_not_of("0123456789") == v.npos) {
+        int budget = 0;
+        for (const char c : v) budget = 10 * budget + c - '0';
+        return budget >= 1 && budget <= 100 ? budget : -1;
+    }
+    auto is = [&](std::string_view key) {
+        return v.size() == key.size() && std::equal(v.begin(), v.end(), key.begin(),
+            [](unsigned char c, char lower) { return (c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c) == lower; });
+    };
+    if (is("none") || is("off") || is("disabled")) return 0;
+    if (is("low") || is("minimal")) return 50;
+    if (is("medium") || is("high") || is("xhigh")) return 75;
+    if (is("max")) return 100;
+    return -1;
 }
 
 // -----------------------------------------------------------------------------
@@ -556,6 +578,8 @@ public:
             // The reference's end-of-generation set: EOS = EOT, <|content_model_end_sampling|>, <|endoftext|>.
             add_id(token_id("<|content_model_end_sampling|>"));
             add_id(token_id("<|endoftext|>"));
+        } else if (arch == "deepseek41") {
+            add_id(token_id("<｜end▁of▁sentence｜>"));
         } else if (is_muse_arch()) {
             add_id(token_id("<|eot|>"));
             // ATEM uses EOM between messages within one generated turn.
@@ -645,10 +669,12 @@ public:
     std::string format_chat_effort(const std::vector<ChatMessage>& msgs, std::string_view effort,
                                    std::vector<int32_t>* out_stop_ids = nullptr) const {
         if (is_inkling_arch()) return format_inkling_chat(msgs, effort, out_stop_ids);
-        if (is_muse_arch()) {
+        if (is_muse_arch() || arch == "deepseek41") {
             if (out_stop_ids) *out_stop_ids = default_stop_ids();
             std::string s;
-            muse_chat_segments(msgs, effort, [&](std::string_view piece, bool) { s += piece; });
+            auto append = [&](std::string_view piece, bool) { s += piece; };
+            if (is_muse_arch()) muse_chat_segments(msgs, effort, append);
+            else deepseek41_chat_segments(msgs, effort, append);
             return s;
         }
         const char* eff = require_effort(effort);
@@ -662,13 +688,16 @@ public:
     std::vector<int32_t> encode_chat_effort(const std::vector<ChatMessage>& msgs, std::string_view effort,
                                             std::vector<int32_t>* out_stop_ids = nullptr) const {
         if (is_inkling_arch()) return encode_inkling_chat(msgs, effort, out_stop_ids);
-        if (is_muse_arch()) {
+        if (is_muse_arch() || arch == "deepseek41") {
             if (out_stop_ids) *out_stop_ids = default_stop_ids();
             std::vector<int32_t> out;
-            muse_chat_segments(msgs, effort, [&](std::string_view piece, bool framing) {
-                auto ids = encode(piece, false, framing);  // ATEM emits the BOS itself.
+            auto append = [&](std::string_view piece, bool framing) {
+                if (piece.empty()) return;
+                auto ids = encode(piece, false, framing);  // Both templates supply their own BOS.
                 out.insert(out.end(), ids.begin(), ids.end());
-            });
+            };
+            if (is_muse_arch()) muse_chat_segments(msgs, effort, append);
+            else deepseek41_chat_segments(msgs, effort, append);
             return out;
         }
         const char* eff = require_effort(effort);
@@ -688,7 +717,8 @@ public:
     std::string format_chat(const std::vector<ChatMessage>& msgs,
                             bool enable_thinking = false,
                             std::vector<int32_t>* out_stop_ids = nullptr) const {
-        if (arch == "qwen4exp") return format_chat_effort(msgs, enable_thinking ? "high" : "off", out_stop_ids);
+        if (arch == "qwen4exp" || arch == "deepseek41")
+            return format_chat_effort(msgs, enable_thinking ? "high" : "off", out_stop_ids);
         if (is_inkling_arch()) return format_inkling_chat(msgs, enable_thinking ? "high" : "none", out_stop_ids);
         if (is_muse_arch()) return format_chat_effort(msgs, enable_thinking ? "high" : "", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
@@ -772,7 +802,8 @@ public:
     std::vector<int32_t> encode_chat(const std::vector<ChatMessage>& msgs,
                                      bool enable_thinking = false,
                                      std::vector<int32_t>* out_stop_ids = nullptr) const {
-        if (arch == "qwen4exp") return encode_chat_effort(msgs, enable_thinking ? "high" : "off", out_stop_ids);
+        if (arch == "qwen4exp" || arch == "deepseek41")
+            return encode_chat_effort(msgs, enable_thinking ? "high" : "off", out_stop_ids);
         if (is_inkling_arch()) return encode_inkling_chat(msgs, enable_thinking ? "high" : "none", out_stop_ids);
         if (is_muse_arch()) return encode_chat_effort(msgs, enable_thinking ? "high" : "", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
@@ -1120,6 +1151,45 @@ private:
         segs.emplace_back("<think>", true);
         if (std::string_view(eff) == "off") segs.emplace_back("</think>", true);
         return segs;
+    }
+
+    // Text-only ChatMessage subset of universal_server._format_deepseek41_segments.
+    // Serve still uses the full template (including DSML tools and reasoning history).
+    // Keep the same segment boundaries so message text cannot inject special tokens.
+    template<class Append>
+    static void deepseek41_chat_segments(const std::vector<ChatMessage>& msgs, std::string_view effort, Append append) {
+        const int budget = deepseek41_effort_budget(effort);
+        if (budget < 0) throw std::invalid_argument("invalid DeepSeek 4.1 reasoning effort");
+        const bool think = budget > 0;
+        auto role = [&](size_t i) -> std::string_view {
+            if (i == msgs.size()) return {};
+            return msgs[i].role == "developer" ? std::string_view("system") : std::string_view(msgs[i].role);
+        };
+        // Earlier assistant turns contain no reasoning field. The server drops
+        // their thinking markers whenever a later user turn is present.
+        size_t after_last_user = 0;
+        for (size_t i = 0; i < msgs.size(); ++i)
+            if (role(i) == "user" || (i && role(i) == "system")) after_last_user = i + 1;
+        append("<｜begin▁of▁sentence｜>", true);
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            const auto r = role(i);
+            if (r == "system" || (i == 0 && think)) append("<｜System｜>", true);
+            if (i == 0 && think)
+                append("Reasoning Effort: " + std::to_string(budget) +
+                       " (range 1-100, the higher the value, the more thorough the reasoning)\n\n", true);
+            if (r == "user") {
+                if (i && role(i - 1) == "user") append("\n\n", false);
+                else append("<｜User｜>", true);
+            } else if (r == "assistant") {
+                if (think && i >= after_last_user) append("</think>", true);
+            } else if (r != "system") {
+                throw std::invalid_argument("unsupported DeepSeek 4.1 text role '" + msgs[i].role + "'");
+            }
+            append(msgs[i].content, false);
+            if (r == "assistant") append("<｜end▁of▁sentence｜>", true);
+            if ((r == "user" || (i && r == "system")) && (i + 1 == msgs.size() || role(i + 1) == "assistant"))
+                append(think && i + 1 >= after_last_user ? "<｜Assistant｜><think>" : "<｜Assistant｜></think>", true);
+        }
     }
 
     static const char* muse_strength(std::string_view effort) {
