@@ -1,0 +1,23 @@
+name: Wide prefill snapshot CPU proof
+on:
+  push:
+    branches: [dot/proof-wide-prefill-snapshot-1219]
+    paths: [.github/workflows/wide-prefill-snapshot-proof.yml]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/serve/
+      - run: |
+          test "$(git hash-object arcane/serve/universal_server.py)" = 'fc9dcaaf80ea93ea79816ed61d94229a53653b5c'
+          test "$(git hash-object arcane/serve/test_wide_prefill_progress.py)" = '7097eec6c5d2236c689e13864ebed73fffbc7ce6'
+          cd arcane/serve
+          python3 -B -m unittest -v test_wide_prefill_progress
