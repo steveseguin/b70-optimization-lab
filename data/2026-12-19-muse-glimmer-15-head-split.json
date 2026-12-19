@@ -1544,5 +1544,20 @@
   "PASS_TOTAL tp4 M=5 production=14.474ms(+0.0%) slm wg8=23.149ms(+59.9%) slm wg16=21.211ms(+46.5%)",
   "PASS_TOTAL tp4 M=8 production=22.024ms(+0.0%) slm wg8=33.781ms(+53.4%) slm wg16=30.380ms(+37.9%)"
  ],
- "closed_probe_note": "SLM-staged activations in the uniform Q4_K verification kernel (scratch screen): bit-exact, slower everywhere."
+ "closed_probe_note": "SLM-staged activations in the uniform Q4_K verification kernel (scratch screen): bit-exact, slower everywhere.",
+ "closed_probe2_lines": [
+  "PASS_TOTAL tp1 M=1 production=27.517ms(+0.0%) grf256=30.264ms(+10.0%) sums=27.738ms(+0.8%)",
+  "PASS_TOTAL tp1 M=2 production=28.528ms(+0.0%) grf256=31.609ms(+10.8%) sums=28.809ms(+1.0%)",
+  "PASS_TOTAL tp1 M=3 production=30.310ms(+0.0%) grf256=36.383ms(+20.0%) sums=33.205ms(+9.5%)",
+  "PASS_TOTAL tp1 M=4 production=36.296ms(+0.0%) grf256=42.355ms(+16.7%) sums=36.189ms(-0.3%)",
+  "PASS_TOTAL tp1 M=5 production=52.617ms(+0.0%) grf256=57.688ms(+9.6%) sums=63.578ms(+20.8%)",
+  "PASS_TOTAL tp1 M=8 production=76.456ms(+0.0%) grf256=83.774ms(+9.6%) sums=91.841ms(+20.1%)",
+  "PASS_TOTAL tp4 M=1 production=9.206ms(+0.0%) grf256=10.566ms(+14.8%) sums=9.205ms(-0.0%)",
+  "PASS_TOTAL tp4 M=2 production=9.671ms(+0.0%) grf256=11.232ms(+16.1%) sums=10.029ms(+3.7%)",
+  "PASS_TOTAL tp4 M=3 production=10.792ms(+0.0%) grf256=12.612ms(+16.9%) sums=11.914ms(+10.4%)",
+  "PASS_TOTAL tp4 M=4 production=13.332ms(+0.0%) grf256=13.897ms(+4.2%) sums=15.007ms(+12.6%)",
+  "PASS_TOTAL tp4 M=5 production=15.553ms(+0.0%) grf256=16.271ms(+4.6%) sums=19.477ms(+25.2%)",
+  "PASS_TOTAL tp4 M=8 production=23.162ms(+0.0%) grf256=24.128ms(+4.2%) sums=27.835ms(+20.2%)"
+ ],
+ "closed_probe2_note": "GRF-256 copy of the production kernel and a variant reading producer-written 4-term activation sums (prep not timed): bit-exact, not faster."
 }

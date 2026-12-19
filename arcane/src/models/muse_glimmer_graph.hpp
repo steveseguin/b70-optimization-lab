@@ -383,7 +383,9 @@ public:
             ff_columns_.emplace(tp_, ffs);
             out_columns_.emplace(tp_, outs);
         }
-        for (int r = 0; r < tp_; ++r) preflight(r, r == 0 ? extra : 0);
+        // B70_MUSE_DRAFT_SPLIT=0 keeps the whole DFlash-2 assistant on card 0.
+        const bool draft_split = draft && gather_ && head_split_ && env_flag("B70_MUSE_DRAFT_SPLIT", true);
+        for (int r = 0; r < tp_; ++r) preflight(r, r == 0 || draft_split ? extra : 0);
         std::vector<uint8_t> stage(16u << 20);
         uniform_q4k_ = true;
         for (int r = 0; r < tp_; ++r) uniform_q4k_ &= load_rank(file, r, stage);
@@ -394,19 +396,32 @@ public:
         std::fprintf(stderr, "[Muse] Q4_K prefill: %s\n", uniform_prefill_ ? "uniform (verified)" : "generic");
         std::fprintf(stderr, "[Muse] Q4_K decode: %s\n", uniform_q4k_ ? "uniform (verified)" : "generic");
         if (draft) {
-            auto& a = ranks_[0];
-            // The assistant reuses rank zero's projection scratch. Its longest
+            // The assistant reuses each card's projection scratch. Its longest
             // injection has kPrefill rows. Self-attention uses at most max_rows.
-            const auto& h = a.layout.heads;
-            if (h.q_dim_loc < muse::df2::kv_dim ||
-                h.q_dim_loc * muse::kPrefill < muse::df2::max_rows * muse::df2::q_dim ||
-                h.kv_dim_loc * muse::kPrefill < muse::df2::max_rows * muse::df2::kv_dim ||
-                a.layout.ff_local * muse::kPrefill < muse::df2::max_rows * muse::df2::ff)
-                throw std::logic_error("Muse: insufficient rank-zero workspace for DFlash-2");
-            muse::df2::Scratch scratch{a.x, a.norm, a.q, a.k, a.v, a.gate, a.attn, a.ff_gate, a.up, logits_};
-            assistant_ = std::make_unique<muse::df2::Assistant>(
-                devs_[0], *draft, stage, scratch, a.embedding, head_, uniform_q4k_, muse::kPrefill);
-            devs_[0].q.wait_and_throw();
+            const bool split = draft_split && uniform_q4k_;
+            std::vector<muse::df2::Shard> shards;
+            for (int r = 0; r < (split ? tp_ : 1); ++r) {
+                auto& a = ranks_[r];
+                const auto& h = a.layout.heads;
+                if (h.q_dim_loc < muse::df2::kv_dim ||
+                    h.q_dim_loc * muse::kPrefill < muse::df2::max_rows * muse::df2::q_dim ||
+                    h.kv_dim_loc * muse::kPrefill < muse::df2::max_rows * muse::df2::kv_dim ||
+                    a.layout.ff_local * muse::kPrefill < muse::df2::max_rows * muse::df2::ff)
+                    throw std::logic_error("Muse: insufficient workspace for DFlash-2 on rank " + std::to_string(r));
+                const auto& hs = head_slices_[size_t(r)];
+                shards.push_back({muse::df2::Scratch{a.x, a.norm, a.q, a.k, a.v, a.gate, a.attn, a.ff_gate, a.up,
+                                                     r == 0 ? logits_ : nullptr},
+                                  a.full, a.embedding, hs.w, hs.start, hs.logits});
+            }
+            if (split) {
+                assistant_ = std::make_unique<muse::df2::Assistant>(devs_, *draft, stage, shards, *gather_,
+                                                                    muse::kPrefill);
+            } else {
+                assistant_ = std::make_unique<muse::df2::Assistant>(
+                    devs_[0], *draft, stage, shards[0].scratch, ranks_[0].embedding, head_, uniform_q4k_,
+                    muse::kPrefill);
+            }
+            for (auto& d : devs_) d.q.wait_and_throw();
         }
         if (gather_) gather_->init(devs_, muse::kPrefill, ff_columns_->peak, cfg_.n_ff);
     }
@@ -659,7 +674,7 @@ private:
             if (r == 0 && observe_) observe_(queue, a.x, pos_, M, 0);
 #endif
             for (int il = 0; il < cfg_.n_layers; ++il) {
-                if (r == 0 && assistant_) assistant_->capture(il, M);
+                if (assistant_ && (r == 0 || assistant_->split())) assistant_->capture(r, il, M);
                 const bool chain = fused_small();
                 layer(r, a.layers[il], M, ring_pos, chain && il > 0,
                       chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr);

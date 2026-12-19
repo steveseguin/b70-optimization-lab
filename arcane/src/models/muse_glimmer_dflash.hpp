@@ -9,6 +9,9 @@
 #include "xe2_ops.hpp"
 #include "xe2_q4k_uniform.hpp"
 #include "xe2_sampler.hpp"
+#include "tp_row_gather.hpp"
+#include <optional>
+#include <vector>
 
 namespace b70::muse::df2 {
 
@@ -109,6 +112,66 @@ inline void select(sycl::queue& q, const float* logits, sampler::Cand* cand, uin
                              Select{cand, counts, pred, succ, gates, picks, anchor, n}));
 }
 
+// One card's share when the assistant is split across two or four cards.
+// Query, output, feed-forward and head rows are split; K/V projections, their
+// cache and the small mixing projections are repeated on every card.
+struct Shard {
+    Scratch scratch;               // that card's target scratch
+    float* full = nullptr;         // gather destination, at least max_rows x ff floats
+    DevWeight embed, head;         // head: this card's vocabulary rows
+    int head_start = 0;
+    float* head_logits = nullptr;  // at least proposals x head.N floats
+};
+
+// Floats per card in the candidate gather: n rows of topk candidates, then n counts.
+inline int candidate_width(int n) { return (n * topk * 2 + n + 3) / 4 * 4; }
+
+// Merge each card's sorted top-k (logit desc, global id asc) into the
+// single-card list. Every global top-k entry is in its card's top k, and the
+// keys are unique, so the merged list and its order match one card's.
+struct MergeTopK {
+    const float* all;
+    sampler::Cand* out;
+    uint32_t* counts;
+    int tp, width, n;
+    void operator()(sycl::id<1> id) const {
+        const int s = int(id[0]);
+        const sampler::Cand* list[4];
+        uint32_t have[4], at[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float* base = all + size_t(r < tp ? r : 0) * width;
+            list[r] = reinterpret_cast<const sampler::Cand*>(base) + size_t(s) * topk;
+            const uint32_t c = reinterpret_cast<const uint32_t*>(base + n * topk * 2)[s];
+            have[r] = r < tp ? sycl::min(c, uint32_t(topk)) : 0u;
+        }
+        uint32_t taken = 0;
+        for (int j = 0; j < topk; ++j) {
+            uint64_t best = 0;
+            int from = -1;
+            sampler::Cand pick{0.f, 0u};
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (at[r] < have[r]) {
+                    const sampler::Cand c = list[r][at[r]];
+                    const uint64_t key = sampler::order_key(c.logit, c.id);
+                    if (from < 0 || key < best) {
+                        best = key;
+                        from = r;
+                        pick = c;
+                    }
+                }
+            }
+            if (from < 0) break;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) at[r] += r == from ? 1u : 0u;
+            out[s * topk + j] = pick;
+            ++taken;
+        }
+        counts[s] = taken;
+    }
+};
+
 class Assistant {
 #ifdef ARCANE_MUSE_TEST_PROBE
     friend struct Probe;
@@ -123,74 +186,233 @@ class Assistant {
         DevWeight wq, wk, wv, wo, gate, up, down;
         sycl::half *keys, *values;
     };
-    sycl::queue& queue_;
-    Scratch s_;
-    std::array<Layer, layers> blocks_;
-    DevWeight embed_, head_, fc_, selector_;
-    const uint16_t *pred_, *succ_;
-    const float *encoder_norm_, *out_norm_;
-    float *tapped_, *conv_, *dyn_, *pO_, *pM_, *pL_;
-    sampler::Cand* cand_;
-    uint32_t* counts_;
-    int32_t* picks_;
+    // One card's copy. On one card it holds every weight.
+    struct Part {
+        sycl::queue* q = nullptr;
+        Scratch s{};
+        float* full = nullptr;
+        std::array<Layer, layers> blocks{};
+        DevWeight embed, head, fc;
+        int head_start = 0;
+        float* head_logits = nullptr;
+        const float *encoder_norm = nullptr, *out_norm = nullptr;
+        float *tapped = nullptr, *conv = nullptr, *dyn = nullptr, *pO = nullptr, *pM = nullptr, *pL = nullptr;
+    };
+    const int tp_;
+    std::vector<Part> parts_;
+    TpRowGather* gather_ = nullptr;
+    std::vector<DeviceContext>* devs_ = nullptr;
+    std::optional<TpColumnPlan> q_cols_, ff_cols_, out_cols_;
+    sycl::queue& queue_;  // card 0
+    Scratch s_;           // card 0
+    float* tapped_ = nullptr;
+    DevWeight selector_;
+    const uint16_t *pred_ = nullptr, *succ_ = nullptr;
+    sampler::Cand* cand_ = nullptr;
+    uint32_t* counts_ = nullptr;
+    int32_t* picks_ = nullptr;
     bool uniform_ = false;
     const int prefill_;
     int committed_ = 0;
 
-    void mm(const DevWeight& w, const float* src, float* dst, int n) {
+    int q_loc() const { return q_dim / tp_; }
+    int out_loc() const { return embd / tp_; }
+    int ff_loc() const { return ff / tp_; }
+    int heads_loc() const { return heads / tp_; }
+    int kv_heads_loc() const { return kv_heads / tp_; }
+
+    void mm(Part& p, const DevWeight& w, const float* src, float* dst, int n) {
         if (uniform_ && n <= max_rows && w.type == GGML_Q4_K)
-            return q4k_uniform::project(queue_, w, src, dst, n);
-        launch_gemm(queue_, w.type, w.ptr, src, dst, w.N, w.K, n);
+            return q4k_uniform::project(*p.q, w, src, dst, n);
+        launch_gemm(*p.q, w.type, w.ptr, src, dst, w.N, w.K, n);
     }
-    void before(const Sublayer& w, int n) {
-        launch_rmsnorm(queue_, s_.x, w.norm, s_.norm, n, embd, eps);
-        mm(w.proj, s_.norm, dyn_, n);
-        prof_emit(queue_.parallel_for(sycl::range<1>(n * embd), Conv<false>{s_.norm, w.base, dyn_, conv_}));
+    void before(Part& p, const Sublayer& w, int n) {
+        launch_rmsnorm(*p.q, p.s.x, w.norm, p.s.norm, n, embd, eps);
+        mm(p, w.proj, p.s.norm, p.dyn, n);
+        prof_emit(p.q->parallel_for(sycl::range<1>(n * embd), Conv<false>{p.s.norm, w.base, p.dyn, p.conv}));
     }
-    void after(const Sublayer& w, int n) {
-        prof_emit(queue_.parallel_for(sycl::range<1>(n * embd), Conv<true>{s_.norm, w.base, dyn_, s_.x}));
+    void after(Part& p, const Sublayer& w, int n) {
+        prof_emit(p.q->parallel_for(sycl::range<1>(n * embd), Conv<true>{p.s.norm, w.base, p.dyn, p.s.x}));
     }
-    void normalize(float* dst, const float* weight, int n, int h, int pos) {
-        launch_head_rmsnorm(queue_, dst, weight, n, h, head_dim, eps);
+    void normalize(Part& p, float* dst, const float* weight, int n, int h, int pos) {
+        launch_head_rmsnorm(*p.q, dst, weight, n, h, head_dim, eps);
         // The assistant uses split-half RoPE, independently of the target's adjacent pairs.
-        launch_rope(queue_, dst, n, h, head_dim, head_dim, pos, theta, true);
+        launch_rope(*p.q, dst, n, h, head_dim, head_dim, pos, theta, true);
     }
-    void layer(const Layer& w, int pos, int n) {
-        before(w.attn, n);
-        mm(w.wq, conv_, s_.q, n);
-        mm(w.wk, conv_, s_.k, n);
-        mm(w.wv, conv_, s_.v, n);
-        normalize(s_.q, w.q_norm, n, heads, pos);
-        normalize(s_.k, w.k_norm, n, kv_heads, pos);
+    // Split: card r computes query heads [r * count, (r + 1) * count) and reads the
+    // matching K/V heads of its full K/V copy.
+    // Each projection output is gathered in column order before the next use.
+    void layer(Part& p, int r, const Layer& w, int pos, int n) {
+        const bool split = tp_ > 1;
+        before(p, w.attn, n);
+        mm(p, w.wq, p.conv, p.s.q, n);
+        mm(p, w.wk, p.conv, p.s.k, n);
+        mm(p, w.wv, p.conv, p.s.v, n);
+        normalize(p, p.s.q, w.q_norm, n, heads_loc(), pos);
+        normalize(p, p.s.k, w.k_norm, n, kv_heads, pos);
+        const size_t kv_off = size_t(r) * kv_heads_loc() * head_dim;
         df2_attn::Geom g{};
-        g.q = s_.q; g.q_ld = q_dim;
-        g.kb = s_.k; g.vb = s_.v; g.kv_ld = kv_dim;
-        g.K = w.keys; g.V = w.values; g.kd = kv_dim; g.km = ring - 1;
+        g.q = p.s.q; g.q_ld = q_loc();
+        g.kb = p.s.k + kv_off; g.vb = p.s.v + kv_off; g.kv_ld = kv_dim;
+        g.K = w.keys + kv_off; g.V = w.values + kv_off; g.kd = kv_dim; g.km = ring - 1;
         g.P0 = pos; g.win = window; g.lo = std::max(0, pos - window + 1);
         g.nctx = pos - g.lo; g.nk = g.nctx + n;
         g.nr = max_rows * ratio; g.nch_ld = chunks; g.scale = 1.f / std::sqrt(float(head_dim));
-        g.pO = pO_; g.pM = pM_; g.pL = pL_;
-        g.out = s_.attn; g.out_ld = q_dim;
+        g.pO = p.pO; g.pM = p.pM; g.pL = p.pL;
+        g.out = split ? gather_->partial(r) : p.s.attn; g.out_ld = q_loc();
         sycl::event span, combine;
-        const int stages = df2_attn::launch<ratio, false>(queue_, g, df2_attn::plan_for(g.nk, chunks),
-                                                          kv_heads, n * ratio, &span, &combine);
+        const int stages = df2_attn::launch<ratio, false>(*p.q, g, df2_attn::plan_for(g.nk, chunks),
+                                                          kv_heads_loc(), n * ratio, &span, &combine);
         prof_emit(span);
         if (stages > 1) prof_emit(combine);
-        mm(w.wo, s_.attn, s_.norm, n);
-        after(w.attn, n);
+        if (split) {
+            gather_->gather(r, *p.q, *q_cols_, p.full, n);
+            mm(p, w.wo, p.full, gather_->partial(r), n);
+            gather_->gather(r, *p.q, *out_cols_, p.s.norm, n);
+        } else {
+            mm(p, w.wo, p.s.attn, p.s.norm, n);
+        }
+        after(p, w.attn, n);
 
-        before(w.ffn, n);
-        mm(w.gate, conv_, s_.ff_gate, n);
-        mm(w.up, conv_, s_.up, n);
-        launch_swiglu(queue_, s_.ff_gate, s_.up, s_.ff_gate, n, ff);
-        mm(w.down, s_.ff_gate, s_.norm, n);
-        after(w.ffn, n);
+        before(p, w.ffn, n);
+        mm(p, w.gate, p.conv, p.s.ff_gate, n);
+        mm(p, w.up, p.conv, p.s.up, n);
+        if (split) {
+            launch_swiglu(*p.q, p.s.ff_gate, p.s.up, gather_->partial(r), n, ff_loc());
+            gather_->gather(r, *p.q, *ff_cols_, p.full, n);
+            mm(p, w.down, p.full, gather_->partial(r), n);
+            gather_->gather(r, *p.q, *out_cols_, p.s.norm, n);
+        } else {
+            launch_swiglu(*p.q, p.s.ff_gate, p.s.up, p.s.ff_gate, n, ff);
+            mm(p, w.down, p.s.ff_gate, p.s.norm, n);
+        }
+        after(p, w.ffn, n);
+    }
+
+    // Loads card r's copy. Split rows go through the uniform kernel only, whose
+    // rows do not depend on how many rows a matrix has.
+    void load(DeviceContext& dev, Part& p, const GGUFFile& model, std::vector<uint8_t>& stage, int r,
+              uint32_t* invalid) {
+        p.q = &dev.q;
+        auto matrix = [&](const std::string& name) {
+            const auto& t = model.require(name + ".weight");
+            auto weight = dev.upload_weight(t, stage, t.file_ptr ? t.file_ptr : &model.file);
+            if (invalid && t.type == GGML_Q4_K) q4k_uniform::check(dev.q, weight, invalid);
+            return weight;
+        };
+        auto rows = [&](const std::string& name, int count) {
+            if (tp_ == 1) return matrix(name);
+            const auto& t = model.require(name + ".weight");
+            if (size_t(count) * size_t(tp_) != size_t(t.ne[1]))
+                throw std::logic_error("Muse DFlash-2: uneven split of " + t.name);
+            auto weight = dev.upload_weight_row_slice(t, r * count, count, stage,
+                                                      t.file_ptr ? t.file_ptr : &model.file);
+            if (invalid && t.type == GGML_Q4_K) q4k_uniform::check(dev.q, weight, invalid);
+            return weight;
+        };
+        auto norm = [&](const std::string& name) { return dev.upload_f32(model.require(name + ".weight")); };
+        auto sublayer = [&](const std::string& pre) {
+            return Sublayer{norm(pre + "_norm"), dev.upload_f32(model.require(pre + "_conv_base")),
+                            matrix(pre + "_conv_proj")};
+        };
+        p.fc = matrix("fc");
+        p.encoder_norm = norm("enc.output_norm");
+        p.out_norm = norm("output_norm");
+        if (r == 0) {
+            selector_ = matrix("selector_hidden");
+            pred_ = reinterpret_cast<const uint16_t*>(matrix("selector_predecessor").ptr);
+            succ_ = reinterpret_cast<const uint16_t*>(matrix("selector_successor").ptr);
+        }
+        for (int i = 0; i < layers; ++i) {
+            Layer& w = p.blocks[i];
+            const std::string pre = "blk." + std::to_string(i) + ".";
+            w.attn = sublayer(pre + "attn");
+            w.ffn = sublayer(pre + "ffn");
+            w.q_norm = norm(pre + "attn_q_norm");
+            w.k_norm = norm(pre + "attn_k_norm");
+            w.wq = rows(pre + "attn_q", q_loc()); w.wk = matrix(pre + "attn_k");
+            w.wv = matrix(pre + "attn_v"); w.wo = rows(pre + "attn_output", out_loc());
+            w.gate = rows(pre + "ffn_gate", ff_loc()); w.up = rows(pre + "ffn_up", ff_loc());
+            w.down = rows(pre + "ffn_down", out_loc());
+            w.keys = dev.alloc_dev<sycl::half>(ring * kv_dim);
+            w.values = dev.alloc_dev<sycl::half>(ring * kv_dim);
+        }
+        p.tapped = dev.alloc_dev<float>(size_t(prefill_) * features);
+        p.conv = dev.alloc_dev<float>(max_rows * embd);
+        p.dyn = dev.alloc_dev<float>(max_rows * dynamic);
+        p.pO = dev.alloc_dev<float>(partials * head_dim);
+        p.pM = dev.alloc_dev<float>(partials);
+        p.pL = dev.alloc_dev<float>(partials);
+        if (r == 0) {
+            cand_ = dev.alloc_dev<sampler::Cand>(proposals * topk);
+            counts_ = dev.alloc_dev<uint32_t>(proposals);
+            picks_ = dev.alloc_dev<int32_t>(proposals);
+        }
+    }
+
+    void commit_part(Part& p, int pos, int n) {
+        DrafterScope scope;
+        mm(p, p.fc, p.tapped, p.s.x, n);
+        launch_rmsnorm(*p.q, p.s.x, p.encoder_norm, p.s.norm, n, embd, eps);
+        const int slot = pos & (ring - 1), first = std::min(n, ring - slot);
+        for (const Layer& w : p.blocks) {
+            // q and gate each have at least [prefill, kv_dim] space.
+            mm(p, w.wk, p.s.norm, p.s.q, n);
+            mm(p, w.wv, p.s.norm, p.s.gate, n);
+            normalize(p, p.s.q, w.k_norm, n, kv_heads, pos);
+            launch_kv_write_f16(*p.q, p.s.q, p.s.gate, w.keys, w.values, first, slot, kv_heads, head_dim);
+            if (first < n)
+                launch_kv_write_f16(*p.q, p.s.q + first * kv_dim, p.s.gate + first * kv_dim,
+                                    w.keys, w.values, n - first, 0, kv_heads, head_dim);
+        }
+    }
+
+    void propose_part(int r, int pos, int32_t anchor, int n, int32_t* out) {
+        DrafterScope scope;
+        Part& p = parts_[size_t(r)];
+        InlineTokens8 ids{};
+        ids.ids[0] = anchor;
+        std::fill_n(ids.ids + 1, n, mask);
+        launch_embed_lookup(*p.q, p.embed.type, p.embed.ptr, nullptr, p.s.x, n + 1, embd, 1.f, ids);
+        for (const Layer& w : p.blocks) layer(p, r, w, pos, n + 1);
+        launch_rmsnorm(*p.q, p.s.x + embd, p.out_norm, p.s.norm, n, embd, eps);
+        if (tp_ == 1) {
+            mm(p, p.head, p.s.norm, p.s.logits, n);
+            mm(p, selector_, p.s.norm, p.s.gate, n);
+            select(*p.q, p.s.logits, cand_, counts_, pred_, succ_, p.s.gate, picks_, anchor, n);
+        } else {
+            mm(p, p.head, p.s.norm, p.head_logits, n);
+            float* part = gather_->partial(r);
+            const int width = candidate_width(n);
+            prof_emit(sampler::launch_local_topk(*p.q, p.head_logits, n, p.head.N, p.head_start, topk,
+                                                 reinterpret_cast<sampler::Cand*>(part),
+                                                 reinterpret_cast<uint32_t*>(part + n * topk * 2)));
+            const TpColumnPlan plan(tp_, {width, width, width, width});
+            gather_->gather(r, *p.q, plan, p.full, 1);
+            if (r != 0) return;
+            prof_emit(p.q->parallel_for(sycl::range<1>(n), MergeTopK{p.full, cand_, counts_, tp_, width, n}));
+            mm(p, selector_, p.s.norm, p.s.gate, n);
+            prof_emit(p.q->parallel_for(sycl::nd_range<1>(topk * 16, topk * 16),
+                                        Select{cand_, counts_, pred_, succ_, p.s.gate, picks_, anchor, n}));
+        }
+        p.q->memcpy(out, picks_, n * sizeof(*out));
+    }
+
+    void finish_load(uint32_t* const* invalid, int count) {
+        if (!invalid[0]) return;
+        uint32_t bad = 0;
+        for (int r = 0; r < count; ++r) {
+            uint32_t v = 1;
+            parts_[size_t(r)].q->memcpy(&v, invalid[r], sizeof(v)).wait_and_throw();
+            bad |= v;
+        }
+        uniform_ = bad == 0;
     }
 
 public:
     Assistant(DeviceContext& dev, const GGUFFile& model, std::vector<uint8_t>& stage, Scratch scratch,
               DevWeight embed, DevWeight head, bool uniform_target, int prefill)
-        : queue_(dev.q), s_(scratch), embed_(embed), head_(head), prefill_(prefill) {
+        : tp_(1), parts_(1), queue_(dev.q), s_(scratch), prefill_(prefill) {
         validate(model);
         if (!queue_.is_in_order() || prefill < max_rows * kv_dim / 256 || prefill > ring)
             throw std::invalid_argument("Muse DFlash-2: insufficient target scratch or unordered queue");
@@ -199,104 +421,96 @@ public:
             invalid = dev.alloc_dev<uint32_t>(1);
             queue_.memset(invalid, 0, sizeof(*invalid));
         }
-        auto matrix = [&](const std::string& name) {
-            const auto& t = model.require(name + ".weight");
-            auto weight = dev.upload_weight(t, stage, t.file_ptr ? t.file_ptr : &model.file);
-            if (invalid && t.type == GGML_Q4_K) q4k_uniform::check(queue_, weight, invalid);
-            return weight;
-        };
-        auto norm = [&](const std::string& name) { return dev.upload_f32(model.require(name + ".weight")); };
-        auto sublayer = [&](const std::string& p) {
-            return Sublayer{norm(p + "_norm"), dev.upload_f32(model.require(p + "_conv_base")),
-                            matrix(p + "_conv_proj")};
-        };
-        fc_ = matrix("fc");
-        encoder_norm_ = norm("enc.output_norm");
-        out_norm_ = norm("output_norm");
-        selector_ = matrix("selector_hidden");
-        pred_ = reinterpret_cast<const uint16_t*>(matrix("selector_predecessor").ptr);
-        succ_ = reinterpret_cast<const uint16_t*>(matrix("selector_successor").ptr);
-        for (int i = 0; i < layers; ++i) {
-            Layer& w = blocks_[i];
-            const std::string p = "blk." + std::to_string(i) + ".";
-            w.attn = sublayer(p + "attn");
-            w.ffn = sublayer(p + "ffn");
-            w.q_norm = norm(p + "attn_q_norm");
-            w.k_norm = norm(p + "attn_k_norm");
-            w.wq = matrix(p + "attn_q"); w.wk = matrix(p + "attn_k");
-            w.wv = matrix(p + "attn_v"); w.wo = matrix(p + "attn_output");
-            w.gate = matrix(p + "ffn_gate"); w.up = matrix(p + "ffn_up"); w.down = matrix(p + "ffn_down");
-            w.keys = dev.alloc_dev<sycl::half>(ring * kv_dim);
-            w.values = dev.alloc_dev<sycl::half>(ring * kv_dim);
-        }
-        tapped_ = dev.alloc_dev<float>(size_t(prefill) * features);
-        conv_ = dev.alloc_dev<float>(max_rows * embd);
-        dyn_ = dev.alloc_dev<float>(max_rows * dynamic);
-        pO_ = dev.alloc_dev<float>(partials * head_dim);
-        pM_ = dev.alloc_dev<float>(partials);
-        pL_ = dev.alloc_dev<float>(partials);
-        cand_ = dev.alloc_dev<sampler::Cand>(proposals * topk);
-        counts_ = dev.alloc_dev<uint32_t>(proposals);
-        picks_ = dev.alloc_dev<int32_t>(proposals);
-        if (invalid) {
-            uint32_t bad = 1;
-            queue_.memcpy(&bad, invalid, sizeof(bad)).wait_and_throw();
-            uniform_ = bad == 0;
-        }
+        Part& p = parts_[0];
+        p.s = scratch;
+        p.embed = embed;
+        p.head = head;
+        load(dev, p, model, stage, 0, invalid);
+        tapped_ = p.tapped;
+        finish_load(&invalid, 1);
         std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=%s\n", layers, window,
                      uniform_ ? "uniform (verified)" : "generic");
     }
 
+    // Split across devs.size() cards. Requires the uniform kernel for every Q4_K weight.
+    Assistant(std::vector<DeviceContext>& devs, const GGUFFile& model, std::vector<uint8_t>& stage,
+              const std::vector<Shard>& shards, TpRowGather& gather, int prefill)
+        : tp_(int(devs.size())), parts_(devs.size()), gather_(&gather), devs_(&devs), queue_(devs[0].q),
+          s_(shards.at(0).scratch), prefill_(prefill) {
+        validate(model);
+        if ((tp_ != 2 && tp_ != 4) || shards.size() != devs.size() || prefill < max_rows * kv_dim / 256 ||
+            prefill > ring || heads % tp_ || kv_heads % tp_ || ff % tp_ || embd % tp_)
+            throw std::invalid_argument("Muse DFlash-2: invalid split");
+        std::array<int, 4> qs{}, ffs{}, outs{};
+        std::array<uint32_t*, 4> invalid{};
+        for (int r = 0; r < tp_; ++r) {
+            qs[r] = q_loc();
+            ffs[r] = ff_loc();
+            outs[r] = out_loc();
+            auto& dev = devs[size_t(r)];
+            const Shard& sh = shards[size_t(r)];
+            if (!dev.q.is_in_order() || !sh.full || !sh.head_logits || sh.head.type != GGML_Q4_K)
+                throw std::invalid_argument("Muse DFlash-2: invalid split shard");
+            invalid[r] = dev.alloc_dev<uint32_t>(1);
+            dev.q.memset(invalid[r], 0, sizeof(uint32_t));
+            Part& p = parts_[size_t(r)];
+            p.s = sh.scratch;
+            p.full = sh.full;
+            p.embed = sh.embed;
+            p.head = sh.head;
+            p.head_start = sh.head_start;
+            p.head_logits = sh.head_logits;
+            load(dev, p, model, stage, r, invalid[r]);
+            if (invalid[r]) q4k_uniform::check(dev.q, p.head, invalid[r]);
+        }
+        q_cols_.emplace(tp_, qs);
+        ff_cols_.emplace(tp_, ffs);
+        out_cols_.emplace(tp_, outs);
+        tapped_ = parts_[0].tapped;
+        finish_load(invalid.data(), tp_);
+        if (!uniform_)
+            throw std::runtime_error("Muse DFlash-2: the split assistant needs verified Q4_K weights "
+                                     "(B70_MUSE_DRAFT_SPLIT=0 keeps it on card 0)");
+        std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=uniform (verified), split over %d cards\n",
+                     layers, window, tp_);
+    }
+
+    bool split() const { return tp_ > 1; }
     void reset() { committed_ = 0; }
 
-    void capture(int il, int n) {
+    void capture(int r, int il, int n) {
         if (n < 1 || n > prefill_) throw std::invalid_argument("Muse DFlash-2: invalid target row count");
+        Part& p = parts_.at(size_t(r));
         for (int i = 0; i < int(taps.size()); ++i) {
             if (il != taps[i]) continue;
-            prof_emit(queue_.parallel_for(sycl::range<1>(n * embd), Capture{s_.x, tapped_, i}));
+            prof_emit(p.q->parallel_for(sycl::range<1>(n * embd), Capture{p.s.x, p.tapped, i}));
             break;
         }
     }
 
     // Only target-committed input rows enter this private history. Scratch
     // from speculative rows is discarded, including all self-attention K/V.
+    // Every card repeats the full K/V history, so no row needs an exchange.
     void commit(int pos, int n) {
         if (pos != committed_ || n < 1 || n > prefill_)
             throw std::logic_error("Muse DFlash-2: out-of-order history");
-        DrafterScope scope;
-        mm(fc_, tapped_, s_.x, n);
-        launch_rmsnorm(queue_, s_.x, encoder_norm_, s_.norm, n, embd, eps);
-        const int slot = pos & (ring - 1), first = std::min(n, ring - slot);
-        for (const Layer& w : blocks_) {
-            // q and gate each have at least [prefill, kv_dim] space.
-            mm(w.wk, s_.norm, s_.q, n);
-            mm(w.wv, s_.norm, s_.gate, n);
-            normalize(s_.q, w.k_norm, n, kv_heads, pos);
-            launch_kv_write_f16(queue_, s_.q, s_.gate, w.keys, w.values, first, slot, kv_heads, head_dim);
-            if (first < n)
-                launch_kv_write_f16(queue_, s_.q + first * kv_dim, s_.gate + first * kv_dim,
-                                    w.keys, w.values, n - first, 0, kv_heads, head_dim);
-        }
+        if (tp_ == 1) commit_part(parts_[0], pos, n);
+        else gather_->run(*devs_, [&](int r) { commit_part(parts_[size_t(r)], pos, n); });
         committed_ += n;
     }
 
     void propose(int pos, int32_t anchor, int n, int32_t* out) {
         if (pos != committed_ || n < 1 || n > proposals || anchor < 0 || anchor >= vocab)
             throw std::invalid_argument("Muse DFlash-2: invalid draft request");
-        DrafterScope scope;
-        InlineTokens8 ids{};
-        ids.ids[0] = anchor;
-        std::fill_n(ids.ids + 1, n, mask);
-        launch_embed_lookup(queue_, embed_.type, embed_.ptr, nullptr, s_.x, n + 1, embd, 1.f, ids);
-        for (const Layer& w : blocks_) layer(w, pos, n + 1);
-        launch_rmsnorm(queue_, s_.x + embd, out_norm_, s_.norm, n, embd, eps);
-        mm(head_, s_.norm, s_.logits, n);
-        mm(selector_, s_.norm, s_.gate, n);
-        select(queue_, s_.logits, cand_, counts_, pred_, succ_, s_.gate, picks_, anchor, n);
-        queue_.memcpy(out, picks_, n * sizeof(*out)).wait_and_throw();
+        if (tp_ == 1) {
+            propose_part(0, pos, anchor, n, out);
+            queue_.wait_and_throw();
+        } else {
+            gather_->run(*devs_, [&](int r) { propose_part(r, pos, anchor, n, out); });
+        }
         for (int i = 0; i < n; ++i)
             if (out[i] < 0 || out[i] >= vocab) throw std::runtime_error("Muse DFlash-2: invalid candidate");
     }
 };
 
-} // namespace b70::muse::df2
+}  // namespace b70::muse::df2

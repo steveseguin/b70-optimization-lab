@@ -32,10 +32,12 @@ The split applies only when every card's head projection takes the uniform verif
 
 With the draft on, the gain is smaller: the draft still scores its own proposals with the full head on card 0, and this change does not split that.
 
-Two other ideas were tested and not adopted:
+Four other ideas were tested and not adopted:
 
 - **Shared launches in the DFlash-2 drafter.** Its Q, K and V projections, its gate/up/SwiGLU and its K and V cache projections were each put in one launch. Every output and draft counter matched, but generation changed by −0.06%, +0.01% and +0.08% on one, two and four cards. The code was removed.
 - **Activations staged once per work-group in shared local memory** in the verification kernel. Every output matched, but the summed projections slowed by 17% to 60% across one and four cards and one to eight rows. The barrier per block costs more than the cache reads it saves.
+- **256 registers per thread** for the verification kernel: every output matched, but summed projection time rose 4% to 20% on one and four cards.
+- **Precomputed 4-term activation sums**, written by the producer and read as one pair per lane: every output matched, but the time changed by −0.3% at four rows on one card and rose by up to 25% elsewhere.
 
 ## Evidence and patches
 
