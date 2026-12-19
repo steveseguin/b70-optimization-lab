@@ -525,11 +525,73 @@ int test_singles() {
     return cases;
 }
 
+void test_auto_bounce_warning() {
+    constexpr uint64_t expert = 16 * kMiB;
+    constexpr uint64_t worker_bound = expert + 3 * tier::kDirectAlign;
+    std::array<std::vector<tier::ExpertDesc>, 2> descs;
+    for (auto& rank : descs) {
+        for (uint32_t id = 0; id < 129; ++id)
+            rank.push_back({0, id, {0, 0, size_t(4 * kMiB)}, {0, 4 * kMiB, size_t(4 * kMiB)},
+                            {0, 8 * kMiB, size_t(8 * kMiB)}});
+    }
+    const uint64_t free[] = {expert, 129 * expert};
+    const uint64_t both_offload[] = {expert, expert};
+    const uint64_t none[] = {0, 0};
+    const uint64_t full[] = {129 * expert, 129 * expert};
+    const uint64_t one_need[] = {128 * expert, 0};
+    const uint64_t both_need[] = {128 * expert, 128 * expert};
+    const int probation[] = {0, 0};
+    auto report = [&](uint64_t cap, bool should_warn, const char* mode = "auto",
+                      const uint64_t* available = nullptr, const uint64_t* need = nullptr) {
+        const tier::MemInfoSnapshot mem{32 * kGiB, 16 * kGiB + cap};
+        const auto b = gd::plan_dsv41_offload(2, available ? available : free, none, full, none, expert, 0,
+                                             mem, mode, none, need ? need : one_need, worker_bound);
+        std::FILE* log = std::tmpfile();
+        CHECK(log != nullptr);
+        if (!log) return;
+        CHECK(gd::warn_dsv41_auto_bounce_budget(b, 2, descs.data(), probation, 1, log) == should_warn);
+        std::rewind(log);
+        char line[256] = {};
+        CHECK((std::fgets(line, sizeof(line), log) != nullptr) == should_warn);
+        if (should_warn) {
+            CHECK(std::strstr(line, "WARN: SSD expert read buffers") != nullptr);
+            CHECK(std::strstr(line, "automatic host RAM allowance") != nullptr);
+            CHECK(std::fgets(line, sizeof(line), log) == nullptr);
+        }
+        std::fclose(log);
+        if (should_warn && cap == 32 * kMiB && !available) {
+            CHECK(b.host_cap == 32 * kMiB && b.host_total == 0 && b.bounce_reserve == 4 * worker_bound);
+            const std::array<std::string, 1> paths{"/dev/null"}; // buffers only, no expert reads
+            const tier::Dsv41TieredExpertPool pool(descs[0], paths, size_t(b.vram_expert[0]), size_t(b.host[0]),
+                                                  0, gd::kDsv41Tier2Workers);
+            CHECK(pool.plan().tier2_experts == 128 && pool.buffer_count() == 4);
+            CHECK(pool.bounce_alloc_bytes() == expert);
+            CHECK(tier::planned_tier2_worker_bytes(descs[0], pool.plan()) == pool.bounce_alloc_bytes());
+        }
+    };
+    report(0, true);
+    report(32 * kMiB, true);
+    report(64 * kMiB - 1, true);
+    report(64 * kMiB, false); // actual fits although conservative reserve is larger
+    report(4 * worker_bound, false);
+    report(128 * expert, false); // all nonresident experts fit in Tier 1
+    report(0, false, "0"); // explicit host budget
+    report(0, false, "auto", full, none); // no offload
+    report(96 * kMiB, true, "auto", both_offload, both_need); // aggregate, not per rank
+    report(128 * kMiB, false, "auto", both_offload, both_need);
+    // Largest slice, not whole expert, dominates with two slots and unaligned offsets.
+    const std::vector<tier::ExpertDesc> uneven{{0, 0, {0, 0, 128}, {0, 4096, 128}, {0, 8256, 8192}}};
+    const auto plan = tier::plan_tiers(uneven, 0, 0, 0);
+    CHECK(tier::planned_tier2_worker_bytes(uneven, plan) == 2 * tier::framed_len(uneven[0].down));
+    std::printf("W22U_AUTO_BOUNCE_CPU cases=11\n");
+}
+
 }  // namespace
 
 int main() {
     const int plans = test_placement();
     const int tiers = test_tier_budget();
+    test_auto_bounce_warning();
     const int dspark = test_dspark_plans();
     const int grouped = test_grouped_plan();
     const int singles = test_singles();
