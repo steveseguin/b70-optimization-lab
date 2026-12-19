@@ -1,5 +1,7 @@
 # Current Workspace State
 
+- Dec 19 (UTC) **[DeepSeek 1214 prompt batches of 1,024 rows](notes/2026-12-19-dsv41-offload-wide.md)** did not help with streamed experts. On four-card IQ2 prompts read 0.79% faster but generation ran 4.9% slower, because the wider buffers left room for 21% fewer cached experts. The default stays at 512 rows.
+
 - Dec 19 (UTC) **[DeepSeek 1214 with streamed experts](notes/2026-12-19-dsv41-offload-stage-visibility.md)** no longer changes scores at random. The six-card Q3 suite had failed on one token: a worker sometimes read a streamed expert before the copy engine's write was visible to the compute side, and kept the stale copy. A queued barrier fixed it. 12 of 12 test workers wrote identical score traces, against 5 of 9 before, at no measurable cost. The fix is on by default, and every published layout is being rerun with it.
 
 - Dec 19 (UTC) **[Glimmer 1.5 on two cards](notes/2026-12-19-muse-glimmer-15-verify.md)** kept the same answers for all 3,072 output IDs in a test with two proposed tokens at a time. Changing how the cards check them moved generation from 64.68 to 64.48 tokens/s (-0.32%). The change missed the speed target. The default still uses three proposals.
