@@ -38,13 +38,17 @@ static size_t compare(sycl::queue& q, const std::array<int, 4>& widths, int m, s
         x = rng();
     auto* in = sycl::malloc_device<sycl::uint4>(count / 4, q);
     auto* out = sycl::malloc_device<sycl::uint4>(count / 4, q);
-    if (!in || !out)
+    auto* src = sycl::malloc_device<float>(count, q);
+    auto* dst = sycl::malloc_device<float>(count, q);
+    if (!in || !out || !src || !dst)
         throw std::bad_alloc();
     q.memcpy(in, host.data(), count * 4).wait_and_throw();
+    q.memcpy(src, host.data(), count * 4).wait_and_throw();
     IndexedColumns<4> old{{}, out, plan};
-    TpGatherColumns<4> now{{}, out, plan};
+    TpGatherColumns<4> now{{}, dst, plan};
     for (int r = 0; r < 4; ++r) {
-        old.in[r] = now.in[r] = in + size_t(m) * plan.offset[r] / 4;
+        old.in[r] = in + size_t(m) * plan.offset[r] / 4;
+        now.in[r] = src + size_t(m) * plan.offset[r];
         for (int row = 0; row < m; ++row)
             std::copy_n(host.data() + size_t(m) * plan.offset[r] + size_t(row) * widths[r], widths[r],
                         gold.data() + size_t(row) * plan.total + plan.offset[r]);
@@ -64,9 +68,10 @@ static size_t compare(sycl::queue& q, const std::array<int, 4>& widths, int m, s
     };
     double trials[2][8];
     for (int k = 0; k < 2; ++k) {
-        q.memset(out, 0, count * 4).wait_and_throw();
+        void* result = k ? static_cast<void*>(dst) : static_cast<void*>(out);
+        q.memset(result, 0, count * 4).wait_and_throw();
         run(k, 4);
-        q.memcpy(raw.data(), out, count * 4).wait_and_throw();
+        q.memcpy(raw.data(), result, count * 4).wait_and_throw();
         if (gold != raw)
             throw std::runtime_error("gather mismatch");
     }
@@ -79,6 +84,8 @@ static size_t compare(sycl::queue& q, const std::array<int, 4>& widths, int m, s
         std::sort(t, t + 8);
     std::printf("COLS width=%d m=%d exact=%zu indexed_us=%.4f constant_us=%.4f\n", plan.total, m, count,
                 (trials[0][3] + trials[0][4]) / 2, (trials[1][3] + trials[1][4]) / 2);
+    sycl::free(dst, q);
+    sycl::free(src, q);
     sycl::free(out, q);
     sycl::free(in, q);
     return count;

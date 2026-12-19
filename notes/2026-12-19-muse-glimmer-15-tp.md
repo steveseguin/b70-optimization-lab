@@ -59,7 +59,7 @@ The test covers one chat and text weights. It does not establish vision support,
 
 ## Evidence and patches
 
-The measured worker includes the DeepSeek trials from the same development session. The receipt binds the executable by hash and records the Glimmer source files. The compiler scan compared the full build with the existing spill list. The CLI also passed 47 dispatch checks, including unsupported group sizes and conflicting settings.
+The first set of measurements uses the Glimmer files from `a9c7400d7d`. See the [copy follow-up](#follow-up-on-the-fp32-copies) for the subsequent change and repeat measurements. The measured worker includes the DeepSeek trials from the same development session. The receipt binds the executable by hash and records the Glimmer source files. The compiler scan compared the full build with the existing spill list. The CLI also passed 47 dispatch checks, including unsupported group sizes and conflicting settings.
 
 The [CPU layout test](../arcane/tests/test_muse_glimmer_stage1_cpu.cpp), [probe driver](../arcane/tests/verify_muse_glimmer_tp_probe.py), [prompt benchmark](../arcane/tests/verify_muse_glimmer_prefill.py), [scaling check](../arcane/tests/verify_muse_glimmer_dflash.py) and [extra cases](../arcane/tests/verify_muse_glimmer_holdout.py) are in this tree. The [weight check and one-card reference](2026-12-19-muse-glimmer-15-q4k.md) explain how to produce the forced token files under `$OUT/rows`. Set `MODEL` and `DRAFT` to the GGUF files listed in the receipt. Use a fresh output directory in a monitored user unit and run one GPU job at a time.
 
@@ -71,7 +71,8 @@ flags=(-fsycl -std=c++20 -O2 -fsycl-targets=intel_gpu_bmg_g31 -fsycl-device-code
 icpx "${flags[@]}" "${inc[@]}" arcane/tests/muse_glimmer_tp.cpp -o "$OUT/tp"
 python3 -B arcane/tests/verify_muse_glimmer_tp_probe.py --model "$MODEL" \
   --probe "$OUT/tp" --rows "$OUT/rows" --output "$OUT/check"
-args=(--model "$MODEL" --card 0)
+bash arcane/scripts/build.sh "$OUT/b70_engine"
+args=(--engine "$OUT/b70_engine" --model "$MODEL" --card 0)
 pf=arcane/tests/verify_muse_glimmer_prefill.py
 python3 -B "$pf" "${args[@]}" --output "$OUT/serial"
 args+=(--draft "$DRAFT")
@@ -98,11 +99,51 @@ tests=notes/muse-glimmer-15/probes
 git show d6af73dff9:arcane/include/kernels/dpas/xe2_gemv.hpp >"$OUT/xe2_gemv.hpp"
 patch -s "$OUT/xe2_gemv.hpp" <"$tests/q4k-variants.patch"
 icpx "${flags[@]}" -I"$OUT" "${inc[@]}" "$tests/prefill.cpp" -o "$OUT/projection"
-icpx "${flags[@]}" "${inc[@]}" "$tests/gather.cpp" -o "$OUT/columns"
+mkdir "$OUT/historical"
+git show a9c7400d7d:arcane/include/runtime/tp_row_gather.hpp >"$OUT/historical/tp_row_gather.hpp"
+git show "a9c7400d7d:$tests/gather.cpp" >"$OUT/historical/gather.cpp"
+icpx "${flags[@]}" "${inc[@]}" "$OUT/historical/gather.cpp" -o "$OUT/columns"
 "$OUT/projection" "$MODEL" 5 measure
 "$OUT/columns" 5
 ```
 
+## Follow-up on the FP32 copies
+
+We replaced a cast from an FP32 pointer to a vector of unsigned integers with a fixed 16-byte copy. Keeping the pointers typed as floats avoids relying on the compiler to treat two unrelated types as aliases. The source rank stays fixed at each read.
+
+The [follow-up record](../data/2026-12-19-muse-glimmer-15-copy.json) covers three runs of a [local copy test](muse-glimmer-15/probes/compare.cpp) on card 5. We copied identical input bytes to separate typed allocations. Each run checked both kernels against an independent CPU layout for 13,268,080 arbitrary words. Every bit matched. The 13 kernels in the test used no private storage or spills.
+
+This table shows **changes in summed copy time**. A negative number means less time. We used medians over eight paired rounds at each width, then added the times at 4,096, 19,968 and twice at 6,656 columns. We checked a deliberately uneven 136-column case separately. The one-row timings varied across runs. The measurement excludes all peer traffic and barriers.
+
+| Rows | First run | Second run | Third run |
+| ---: | ---: | ---: | ---: |
+| 1 | -1.36% | +0.09% | +0.15% |
+| 4 | +0.10% | -0.16% | -0.02% |
+| 8 | -0.24% | -0.21% | -0.50% |
+| 33 | +1.30% | +1.66% | +2.14% |
+| 128 | -10.80% | -10.82% | -10.84% |
+| 256 | -0.06% | -0.16% | -0.12% |
+
+After the change the full GPU probe again matched each of 1,654,694,080 reference values. The integrated compiler scan found the same 19 existing spills. We repeated the prompt, scaling and extra cases. All 35,216 token observations, including stops, agreed with the earlier runs. Prompt processing with the draft loaded improved 17.74%, 15.49% and 12.05% over the generic prompt kernel on one, two and four cards respectively.
+
+These are the fresh scaling pairs on the three 256-token tasks. Each pair used the same build and the same number of proposals. They measure the effect of card count. We made the copy change for correctness and portability.
+
+| Compared cards | Proposals | Fewer cards, tokens/s | More cards, tokens/s | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 1 → 2 | 0 | 29.52 | 42.22 | +43.01% |
+| 2 → 4 | 0 | 42.11 | 54.15 | +28.58% |
+| 1 → 2 | 3 | 52.45 | 66.05 | +25.92% |
+| 2 → 4 | 3 | 66.07 | 82.79 | +25.30% |
+
+To repeat the follow-up, run the same probe and worker commands above on the updated source. Use the same compiler flags and include directories for the separate local copy comparison.
+
+```bash
+icpx "${flags[@]}" "${inc[@]}" notes/muse-glimmer-15/probes/compare.cpp -o "$OUT/copy"
+for pass in 1 2 3; do
+  "$OUT/copy" 5
+done
+```
+
 ## When to revisit
 
-Check the three-proposal target pass at its actual per-card matrix widths. A split across whole output channels can preserve each reduction. Changing the sequence of terms inside a dot product needs its own full reference comparison. Repeat the weight scan, residual and logit checks for any new checkpoint.
+The [verification experiment](2026-12-19-muse-glimmer-15-verify.md) tested the three-proposal target pass at its per-card matrix widths. A split across whole output channels can preserve each reduction. Changing the sequence of terms inside a dot product needs its own full reference comparison. Repeat the weight scan, residual and logit checks for any new checkpoint.

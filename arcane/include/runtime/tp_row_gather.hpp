@@ -45,8 +45,8 @@ namespace b70 {
 // custom collective is temporary host storage.
 template<int TP>
 struct TpGatherColumns {
-    const sycl::uint4* in[4];
-    sycl::uint4* out;
+    const float* in[4];
+    float* out;
     TpColumnPlan plan;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -58,21 +58,26 @@ struct TpGatherColumns {
     // copy per lane in memory on Xe2 at TP4. Keep the rank constant at
     // each load, including on the uneven four-way feed-forward split.
     template<int R>
-    sycl::uint4 column(size_t m, int i) const {
-        return in[R][m * (plan.width[R] / 4) + (i - plan.offset[R] / 4)];
+    void copy_column(float* dst, size_t m, int i) const {
+        // Copy the four channels as bytes. The source and destination
+        // contain floats and may carry arbitrary bit patterns.
+        const float* src = in[R] + m * plan.width[R] + (i - plan.offset[R]);
+        std::memcpy(dst, src, 4 * sizeof(float));
     }
     void operator()(sycl::nd_item<2> it) const {
         const size_t m = it.get_global_id(0);
-        const int i = int(it.get_global_id(1));
-        if (i >= plan.total / 4) return;
-        auto& dst = out[m * (plan.total / 4) + i];
+        const size_t start = it.get_global_id(1) * 4;
+        if (start >= size_t(plan.total)) return;
+        const int i = int(start);
+        float* dst = out + m * plan.total + i;
         if constexpr (TP == 4) {
-            if (i >= plan.offset[2] / 4) {
-                dst = i < plan.offset[3] / 4 ? column<2>(m, i) : column<3>(m, i);
-                return;
+            if (i >= plan.offset[2]) {
+                if (i < plan.offset[3]) return copy_column<2>(dst, m, i);
+                return copy_column<3>(dst, m, i);
             }
         }
-        dst = i < plan.offset[1] / 4 ? column<0>(m, i) : column<1>(m, i);
+        if (i < plan.offset[1]) return copy_column<0>(dst, m, i);
+        copy_column<1>(dst, m, i);
     }
 };
 
@@ -90,8 +95,8 @@ class TpRowGather {
     template<int TP>
     static sycl::event enqueue(sycl::queue& q, const float* const* src, float* dst,
                                const TpColumnPlan& plan, int rows) {
-        TpGatherColumns<TP> kernel{{}, reinterpret_cast<sycl::uint4*>(dst), plan};
-        for (int r = 0; r < TP; ++r) kernel.in[r] = reinterpret_cast<const sycl::uint4*>(src[r]);
+        TpGatherColumns<TP> kernel{{}, dst, plan};
+        for (int r = 0; r < TP; ++r) kernel.in[r] = src[r];
         constexpr size_t group = 64;
         const size_t span = ((size_t(plan.total) / 4 + group - 1) / group) * group;
         return q.parallel_for(sycl::nd_range<2>({size_t(rows), span}, {1, group}), kernel);
