@@ -8,6 +8,7 @@
 //   - qwen35_tu.cpp       : Qwen35Graph (Qwen3.5 / Qwen3.8 / Ornith / Bonsai)
 //   - lfm3_tu.cpp         : Lfm3Graph (LFM3 / LFM2 / LFM2-VL)
 //   - other_models_tu.cpp : DenseGraph, Gemma4Graph + the shared XeBit4 runtime switches
+//   - muse_tu.cpp         : MuseGlimmerGraph (Muse Glimmer 1.5 text)
 //   - mla_moe_tu.cpp      : MlaMoeGraph (deepseek2 / glm4moelite absorbed-latent MLA + sparse MoE, Wave-16B) and
 //                           DeepSeek41Graph (deepseek41, six-card EP, Wave-17H)
 // Editing one family's graph header recompiles only that family's object (scripts/build.sh B70_REUSE_OBJ=1).
@@ -50,6 +51,10 @@ std::unique_ptr<ModelGraphBase> make_qwen35_graph(const GGUFFile& gguf, const st
 // ---- lfm3_tu.cpp --------------------------------------------------------------------------------------------------
 std::unique_ptr<ModelGraphBase> make_lfm3_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                             bool use_q8_kv, int num_slots);
+
+// ---- muse_tu.cpp --------------------------------------------------------------------------------------------------
+std::unique_ptr<ModelGraphBase> make_muse_glimmer_graph(const GGUFFile& gguf, const std::vector<int>& cards,
+                                                       int ctx_limit, bool use_q8_kv, int num_slots);
 
 // ---- other_models_tu.cpp ------------------------------------------------------------------------------------------
 std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,

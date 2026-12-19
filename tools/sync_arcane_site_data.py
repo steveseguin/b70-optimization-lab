@@ -99,7 +99,7 @@ def inventory(root):
     section = text.split("## Supported models\n", 1)[1].split("\n## ", 1)[0]
     models = {}
     for graph, keys in re.findall(r"^\| \[([^]]+)\]\([^)]+\) · ([^|]+)\|", section, re.M):
-        for key in re.findall(r"`([a-z0-9_]+)`", keys):
+        for key in re.findall(r"`([a-z0-9_]+(?:-[a-z0-9_]+)*)`", keys):
             models.setdefault(key, []).append(graph)
     declared = re.search(r"(\d+)\s+GGUF architecture keys", section)
     if not declared or len(models) != int(declared[1]):

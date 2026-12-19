@@ -32,6 +32,7 @@ $engineSources = @(
     'src/models/other_models_tu.cpp'
     'src/models/mla_moe_tu.cpp'
     'src/models/lfm3_tu.cpp'
+    'src/models/muse_tu.cpp'
     'tools/b70_engine.cpp'  # b70_engine_main
 )
 $tokenizerSource = 'tools/arcane_tokenizer.cpp'

@@ -41,7 +41,9 @@ B70_RUNTIME_RELEASE = {
 
 # Only gate additions to the v1.6 dispatch (ac6d3d9e0e). Base Qwen3.5 MoE and
 # external --draft already worked there. Never derive archive support from main.
-ARCANE_GATED_ARCHS = frozenset({"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41"})
+ARCANE_GATED_ARCHS = frozenset({
+    "deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer",
+})
 ARCANE_ARCHIVE_CAPS = {
     # Wave-21N (79754d2fbb), arcane/src/engine.hpp and tools/b70_engine.cpp.
     ("arcane-v2.1-universal", "3bf4c07baf10b30ed0c90b2454516db57a15fda74c5c7e892721da2660b38e0e"):
@@ -70,7 +72,9 @@ DSPARK_SPEC_MAX = 5
 DSPARK_SPEC_DEFAULT = 5
 # Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) run on the native LFM3 graph: one card, one slot.
 B70_UNIVERSAL_LFM_ARCHS = frozenset({"lfm3", "lfm2", "lfm2moe"})
-B70_UNIVERSAL_ARCHS = B70_UNIVERSAL_MOE_ARCHS | B70_UNIVERSAL_LFM_ARCHS | {"llama", "qwen2", "qwen3", "phi3", "qwen35", "minicpm5"}
+B70_UNIVERSAL_ARCHS = B70_UNIVERSAL_MOE_ARCHS | B70_UNIVERSAL_LFM_ARCHS | {
+    "llama", "qwen2", "qwen3", "phi3", "qwen35", "minicpm5", "muse-glimmer",
+}
 B70_UNIVERSAL_TP_ARCHS = frozenset({
     "llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp", "qwen35moe", "deepseek2", "glm4moelite", "minicpm5",
 })
@@ -178,6 +182,7 @@ class ModelFileSpec:
     role: str = "main"  # main | metadata | dflash | drafter | drafter_alt | vision | shard | engram (an NVMe-resident shard, not VRAM)
     hf_subdir: str = ""
     local_filenames: tuple[str, ...] = ()
+    supported: bool = True  # False lists a future companion without pulling it.
 
     @property
     def is_embedding(self) -> bool:
@@ -373,6 +378,8 @@ def built_in_catalog() -> list[ModelEntry]:
     minicpm_rev = "8ad02b786ab81e33d465e1c80562640c55ab2877"
     lfm3 = "LiquidAI/LFM3-1.7B-GGUF"
     lfm3_rev = "cd0c74c575b5c416f3011b5b4c298077f26ca8c2"
+    muse = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+    muse_rev = "916bf4e6737f6e99751310a7d4c569f21da516aa"
     return [
         ModelEntry(
             id="inkling-2-mini",
@@ -421,6 +428,22 @@ def built_in_catalog() -> list[ModelEntry]:
             ],
             size_bytes=15733755232,
             release=INKLING2_RELEASE,
+        ),
+        _native_entry(
+            "muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B (INT4-Q4_K)", "muse-glimmer",
+            ["muse15", "muse-glimmer", "muse-glimmer-1.5", "muse-glimmer-1.5-30b-int4-q4-k"],
+            [
+                ModelFileSpec("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", muse, muse_rev, 15686273440,
+                              sha256="ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"),
+                ModelFileSpec("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", muse, muse_rev, 1883980192,
+                              sha256="f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+                              role="drafter", supported=False),
+                ModelFileSpec("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", muse, muse_rev, 1664293760,
+                              sha256="7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
+                              role="vision", supported=False),
+            ],
+            "Arcane source build, text only on one B70 with FP16 KV. "
+            "The DFlash-2 drafter and vision projector are not yet supported.",
         ),
         ModelEntry(
             id="gemma-4-26b-a4b",
@@ -1208,6 +1231,9 @@ def standalone_ple_bytes(primary: Path, ple_path: str | None) -> int:
 
 
 def _gguf_sidecars(p: Path, arch: str, files: list[ModelFileSpec] | None = None) -> tuple[str | None, str | None]:
+    if arch == "muse-glimmer":
+        # The publisher includes both files alongside the target. Keep local discovery text-only too.
+        return None, None
     drafter, vision = _find_sidecars(p, files)
     if arch == "qwen4exp" and drafter is None:
         drafter = next(iter(find_qwen4_dflash_dirs(p, prefer_dblaze=False)), None)

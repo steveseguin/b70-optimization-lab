@@ -236,10 +236,10 @@ public:
             apply_mtp(gguf);
             cfg = gguf.cfg;
 #if defined(__linux__)
-            // Qwen35 VMM and DeepSeek41 preflight check free memory before committing pages.
+            // Qwen35 VMM, DeepSeek41 and Muse preflight free memory before committing pages.
             // Request Sysman before TP discovery, honoring an explicit caller setting.
             if ((cfg.arch == "qwen35" && !q8_kv && cards.size() <= 2 && cfg.n_embd == 5120) ||
-                cfg.arch == "deepseek41")
+                cfg.arch == "deepseek41" || cfg.arch == "muse-glimmer")
                 setenv("ZES_ENABLE_SYSMAN", "1", 0);
 #endif
             // Qwen4 configures its own TP kernels in both standalone loaders.
@@ -255,6 +255,8 @@ public:
             } else if (cfg.arch == "gemma4") {
                 // Wave-13B: TP over cards.size() ranks; Gemma4Graph validates slots / head / FFN / expert divisibility.
                 graph = make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+            } else if (cfg.arch == "muse-glimmer") {
+                graph = make_muse_glimmer_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
                 graph = make_qwen35_graph(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "deepseek2" || cfg.arch == "glm4moelite") {

@@ -8,7 +8,7 @@ scheduling and worker lifetimes. See the [README](README.md) for launch commands
 ## Dispatch and translation units
 
 The [AOT build](scripts/build.sh) and [development build](scripts/build_dev.sh) link
-**seven translation units (TUs)** into `b70_engine`. Six compile model code. The seventh
+**eight translation units (TUs)** into `b70_engine`. Seven compile model code. The eighth
 owns the host CLI. The CPU tokenizer builds separately.
 
 | Translation unit | Responsibility |
@@ -17,6 +17,7 @@ owns the host CLI. The CPU tokenizer builds separately.
 | [`src/models/qwen4_tu.cpp`](src/models/qwen4_tu.cpp) | Builds `Qwen4Graph` from GGUF or safetensors, validates block 40 weights and configures Qwen4's XeBit4 switches. |
 | [`src/models/inkling2_tu.cpp`](src/models/inkling2_tu.cpp) | Implements `NativeInklingEngine`, selects the single or wide graph, manages prefix state and validates wide slot reuse. |
 | [`src/models/qwen35_tu.cpp`](src/models/qwen35_tu.cpp) | Builds `Qwen35Graph` for Qwen3.5/3.6/3.8, Ornith-1.5 and Ternary-Bonsai-2.5. |
+| [`src/models/muse_tu.cpp`](src/models/muse_tu.cpp) | Builds [`MuseGlimmerGraph`](src/models/muse_glimmer_graph.hpp) for Muse Glimmer 1.5 with local and global attention, FP16 KV and optional prompt lookup. |
 | [`src/models/lfm3_tu.cpp`](src/models/lfm3_tu.cpp) | Builds `Lfm3Graph` for LFM3 and LFM2/LFM2-VL hybrid short-conv + attention models. |
 | [`src/models/mla_moe_tu.cpp`](src/models/mla_moe_tu.cpp) | Implements `make_mla_moe_graph` and `make_deepseek41_graph` for absorbed-latent MLA, sparse MoE and DeepSeek-V4.1-Flash (`EP=6` over PCIe P2P). |
 | [`src/models/other_models_tu.cpp`](src/models/other_models_tu.cpp) | Builds `Gemma4Graph` and `DenseGraph` (routing LFM architectures to `make_lfm3_graph`). Owns the shared XeBit4 multi-GPU and INT8 prefill switches. |

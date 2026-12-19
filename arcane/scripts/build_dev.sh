@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# build_dev.sh [out_path] — Fast JIT (spir64) dev build of Arcane (no AOT ocloc): the same seven TUs as build.sh
-# (src/models/{inkling2,qwen4,qwen35,lfm3,other_models,mla_moe}_tu.cpp + tools/b70_engine.cpp), compiled in parallel
+# build_dev.sh [out_path] — Fast JIT (spir64) dev build of Arcane (no AOT ocloc): the same eight TUs as build.sh
+# (src/models/{inkling2,qwen4,qwen35,lfm3,other_models,mla_moe,muse}_tu.cpp + tools/b70_engine.cpp), compiled in parallel
 # (B70_COMPILE_JOBS, default 2) into <out_path>.obj/ and linked.
 # Use SYCL_CACHE_PERSISTENT=1 at runtime so Level Zero caches only the kernels launched.
 # Always run scripts/build.sh (full AOT intel_gpu_bmg_g31 + .ze_info/spill audit) as the merge gate!
@@ -46,7 +46,7 @@ INCLUDE_FLAGS=(
 )
 for sub in dpas moe attention ssm norm_hc quant sampling; do INCLUDE_FLAGS+=("-I$HERE/include/kernels/$sub"); done
 
-echo "==> [dev JIT] Building $OUT from 7 TUs (-fsycl-targets=spir64 -Wall -Wextra, jobs=$COMPILE_JOBS)..."
+echo "==> [dev JIT] Building $OUT from 8 TUs (-fsycl-targets=spir64 -Wall -Wextra, jobs=$COMPILE_JOBS)..."
 t0=$(date +%s)
 SRCS=(
   "$HERE/src/models/inkling2_tu.cpp"
@@ -55,6 +55,7 @@ SRCS=(
   "$HERE/src/models/lfm3_tu.cpp"
   "$HERE/src/models/other_models_tu.cpp"
   "$HERE/src/models/mla_moe_tu.cpp"
+  "$HERE/src/models/muse_tu.cpp"
   "$HERE/tools/b70_engine.cpp"
 )
 OBJS=()

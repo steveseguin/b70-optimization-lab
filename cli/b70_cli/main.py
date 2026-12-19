@@ -34,9 +34,10 @@ from .downloader import (
     pull_model,
     require_runtime,
     selected_model_files,
+    universal_engine_binary,
 )
 from .hardware import (
-    PATH_SEPARATOR, WINDOWS, check_asr_helper, check_tts_helper, get_b70_home, gpu_filter_warning, process_group_options,
+    PATH_SEPARATOR, WINDOWS, check_asr_helper, check_tts_helper, executable, get_b70_home, gpu_filter_warning, process_group_options,
     report_to_dict, run_doctor, sample_gpus_with_telemetry,
 )
 from .planner import (
@@ -1385,6 +1386,26 @@ def cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inspect_muse_tokens(path: str, tok: GGUFTokenizer, text: str, *, chat: bool, think: bool) -> tuple[list[int], list[int]]:
+    """Use the same ATEM template and GPT-4o pre-tokenizer as the native worker."""
+    root = find_installed_universal_engine() or Path(__file__).resolve().parents[2] / "arcane"
+    helper = executable(universal_engine_binary(root).parent / "arcane_tokenizer")
+    if not helper.is_file():
+        raise RuntimeError("Muse inspection requires arcane_tokenizer from a Muse-capable Arcane build.")
+    command = f"TC {int(think)} user:" if chat else "E "
+    result = subprocess.run([str(helper), path], input=command + text.encode().hex() + "\nQ\n",
+                            capture_output=True, text=True, timeout=60, check=True)
+    lines = result.stdout.splitlines()
+    if len(lines) != 3 or lines[0] != "@@READY tokenizer" or lines[2] != "@@BYE":
+        raise RuntimeError("Unexpected Arcane tokenizer reply.")
+    fields = lines[1].split()
+    if chat and len(fields) >= 2 and fields[0] == "@@CHAT":
+        return list(map(int, fields[2:])), list(map(int, fields[1].split(",")))
+    if not chat and fields and fields[0] == "@@IDS":
+        return [tok.bos_id, *map(int, fields[1:])], []
+    raise RuntimeError(f"Muse requires a matching arcane_tokenizer helper ({lines[1][:120]}).")
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     """CPU-only GGUF metadata, engine routing, and native tokenizer inspector."""
     entry = resolve_model(args.model)
@@ -1401,25 +1422,23 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
     if args.tokenize is not None or args.chat is not None:
         tok = GGUFTokenizer.from_gguf(entry.local_path)
-        if args.chat is not None:
+        chat = args.chat is not None
+        if tok.arch == "muse-glimmer":
+            ids, stops = _inspect_muse_tokens(entry.local_path, tok, args.chat if chat else args.tokenize,
+                                              chat=chat, think=bool(args.think))
+        elif chat:
             msgs = [{"role": "user", "content": args.chat}]
             ids, stops = tok.encode_chat(msgs, enable_thinking=bool(args.think))
-            info["tokenization"] = {
-                "mode": "chat",
-                "enable_thinking": bool(args.think),
-                "token_count": len(ids),
-                "token_ids": ids,
-                "stop_ids": stops,
-                "roundtrip": tok.decode(ids, skip_special=False),
-            }
         else:
             ids = tok.encode(args.tokenize, add_special=False, parse_special=True)
-            info["tokenization"] = {
-                "mode": "raw",
-                "token_count": len(ids),
-                "token_ids": ids,
-                "roundtrip": tok.decode(ids, skip_special=False),
-            }
+        info["tokenization"] = {
+            "mode": "chat" if chat else "raw",
+            "token_count": len(ids),
+            "token_ids": ids,
+            "roundtrip": tok.decode(ids, skip_special=False),
+        }
+        if chat:
+            info["tokenization"].update(enable_thinking=bool(args.think), stop_ids=stops)
 
     if args.json:
         print(json.dumps(info, indent=2))

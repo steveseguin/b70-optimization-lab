@@ -685,6 +685,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                     continue;  // keep the pending prediction for a corrected request
                 }
             } else {
+                if (tok && tok->is_muse_arch() && stops.empty()) stops = tok->default_stop_ids();
                 if (stops.empty() && eng.cfg.eos_id >= 0) stops.push_back(eng.cfg.eos_id);
                 if (eng.cfg.eot_id >= 0) stops.push_back(eng.cfg.eot_id);
             }
@@ -1211,7 +1212,7 @@ int main(int argc, char** argv) {
     bool serve = false;
     bool tokenize_only = false;
     std::string chat_effort = "off";  // Wave-8G: qwen4exp official effort off|low|high|xhigh (--think = high)
-    // Inkling-2: the template's own effort names (none, minimal, low, medium, high, xhigh, max); "" = its default 0.9.
+    // Inkling and Muse distinguish medium from high. Empty selects the checkpoint's default.
     std::string inkling_effort;
     bool has_prompt = false;
     bool has_chat = false;
@@ -1483,7 +1484,8 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
-                "                 qwen2, llama, phi3, deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1,\n"
+                "                 qwen2, llama, phi3, muse-glimmer (text, one card, --slots 1, FP16 KV),\n"
+                "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1,\n"
                 "                 lossless, balanced or speed, FP16 KV only)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
@@ -1496,7 +1498,7 @@ int main(int argc, char** argv) {
                 "                    lossless: the target verifies every draft; B70_DSV41_DSPARK_PMIN=0..1 confidence cut)\n"
                 "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (--slots 1; 0..5 on deepseek41)\n"
                 "                    Supported GGUF architectures: deepseek2, deepseek41, glm4moelite, llama, qwen2, qwen3,\n"
-                "                    qwen3moe, phi3, minicpm5, lfm3, lfm2 and lfm2moe.\n"
+                "                    qwen3moe, phi3, minicpm5, muse-glimmer, lfm3, lfm2 and lfm2moe.\n"
                 "                    B70_PROMPT_LOOKUP sets the default depth (0 disables). With --serve, use\n"
                 "                    O prompt_lookup <k> or O lookup <k> on an empty sequence (0..5 on deepseek41).\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
@@ -1535,7 +1537,8 @@ int main(int argc, char** argv) {
                 "                  [--serve | --wide-bench 1..64 --gen 64 | --print-dispatch |\n"
                 "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think]\n"
                 "                     [--reasoning-effort off|low|high|xhigh] (qwen4exp: official chat_template.jinja\n"
-                "                     effort system turn; --think = high, default off) |\n"
+                "                     effort system turn; --think = high, default off)\n"
+                "                     Muse ATEM accepts low|medium|high|xhigh, defaults to xhigh and maps off to low |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
                 "                  (--inkling2-legacy and INK_SPLIT_PIPE: the Mega-Win #62 backend was retired in M9; exit 2)\n"
@@ -1731,9 +1734,9 @@ int main(int argc, char** argv) {
                 std::vector<b70::ChatMessage> msgs;
                 if (!system_text.empty()) msgs.push_back({"system", system_text});
                 msgs.push_back({"user", chat_text});
-                ids = tok.encode_chat_effort(msgs, tok.is_inkling_arch() ? inkling_effort : chat_effort);
+                ids = tok.encode_chat_effort(msgs, tok.is_inkling_arch() || tok.is_muse_arch() ? inkling_effort : chat_effort);
             } else {
-                ids = tok.encode(prompt_text, false, true);
+                ids = tok.encode(prompt_text, tok.is_muse_arch(), true);
             }
             std::printf("TOKENS ");
             for (size_t i = 0; i < ids.size(); ++i) std::printf("%s%d", i ? "," : "", ids[i]);
@@ -1759,11 +1762,11 @@ int main(int argc, char** argv) {
     // The native tokenizer for --serve / --prompt / --chat (required for the latter two).
     auto load_tokenizer = [&]() {
         std::unique_ptr<b70::GGUFTokenizer> tok;
-        if (serve || has_prompt || has_chat) {
+        if (serve || has_prompt || has_chat || detected_arch == "muse-glimmer") {
             try {
                 tok = std::make_unique<b70::GGUFTokenizer>(b70::GGUFTokenizer::from_gguf(model_path));
             } catch (const std::exception& e) {
-                if (has_prompt || has_chat) throw;
+                if (has_prompt || has_chat || detected_arch == "muse-glimmer") throw;
                 std::fprintf(stderr, "[b70_engine] WARN: native tokenizer unavailable (%s)\n", e.what());
             }
         }
@@ -1806,12 +1809,14 @@ int main(int argc, char** argv) {
             std::vector<b70::ChatMessage> msgs;
             if (!system_text.empty()) msgs.push_back({"system", system_text});
             msgs.push_back({"user", chat_text});
-            prompt = tok->encode_chat_effort(msgs, tok->is_inkling_arch() ? inkling_effort : chat_effort, &chat_stops);
+            const auto& effort = tok->is_inkling_arch() || tok->is_muse_arch() ? inkling_effort : chat_effort;
+            prompt = tok->encode_chat_effort(msgs, effort, &chat_stops);
         } else if (has_prompt && tok) {
-            prompt = tok->encode(prompt_text, false, true);
+            prompt = tok->encode(prompt_text, tok->is_muse_arch(), true);
             chat_stops = tok->default_stop_ids();
         } else if (!tokens_csv.empty()) {
             prompt = cli_tokens;
+            if (tok && tok->is_muse_arch()) chat_stops = tok->default_stop_ids();
         }
 
         if (wide_bench > 0) {
@@ -1929,7 +1934,9 @@ int main(int argc, char** argv) {
         if (tok && (has_prompt || has_chat)) {
             std::vector<int32_t> clean_gen = gen;
             if (!clean_gen.empty() && is_stop(clean_gen.back())) clean_gen.pop_back();
-            std::string decoded = tok->decode(clean_gen, true);
+            std::string decoded = has_chat && tok->is_muse_arch()
+                ? b70::GGUFTokenizer::muse_reply_text(tok->decode(clean_gen, false))
+                : tok->decode(clean_gen, true);
             std::printf("TEXT %s\n", decoded.c_str());
         }
         return 0;
@@ -1938,7 +1945,8 @@ int main(int argc, char** argv) {
     const bool lfm = detected_arch == "lfm3" || detected_arch == "lfm2" || detected_arch == "lfm2moe";
     const bool arch_supports_prompt_lookup = lfm || detected_arch == "deepseek2" || detected_arch == "deepseek41" ||
         detected_arch == "glm4moelite" || detected_arch == "llama" || detected_arch == "qwen2" ||
-        detected_arch == "qwen3" || detected_arch == "qwen3moe" || detected_arch == "phi3" || detected_arch == "minicpm5";
+        detected_arch == "qwen3" || detected_arch == "qwen3moe" || detected_arch == "phi3" ||
+        detected_arch == "minicpm5" || detected_arch == "muse-glimmer";
     const int max_lookup_k = detected_arch == "deepseek41" ? 5 : 7;
     if (lookup_explicit && lookup_k > 0 && arch_supports_prompt_lookup && slots > 1) {
         std::fprintf(stderr, "ERROR: --lookup requires --slots 1 for architecture '%s'\n", detected_arch.c_str());
@@ -2178,6 +2186,18 @@ int main(int argc, char** argv) {
         return 2;
     }
 #endif
+
+    if (detected_arch == "muse-glimmer") {
+        if (cards.size() != 1 || slots != 1 || force_wide || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: muse-glimmer runs on one card with --slots 1\n");
+            return 2;
+        }
+        if ((kv_explicit && q8_kv) || !draft_path.empty() || !dflash_dir.empty() || spec_explicit || mtp_draft > 0) {
+            std::fprintf(stderr, "ERROR: muse-glimmer requires FP16 KV and has no drafter (optional --lookup 0..7)\n");
+            return 2;
+        }
+        q8_kv = false;
+    }
 
     // Wave-13B: Gemma-4 tensor parallel (--cards a,b[,c,d]) runs one sequence on 2 or 4 cards. Model dimensions
     // (heads, per-layer K/V heads, FFN, experts divisible by TP; no per-layer embeddings) are checked at load.

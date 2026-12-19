@@ -1984,12 +1984,13 @@ struct ModelConfig {
     int eot_id = -1;
     std::vector<int32_t> control_token_ids;
 
-    // Gemma 4 extensions
+    // Sliding attention and output transforms (Gemma 4 / Muse Glimmer).
     int swa_window = 0;
     int head_dim_swa = 0;
     int rope_dim_swa = 0;
     float rope_theta_swa = 10000.0f;
     float final_logit_softcap = 0.0f;
+    float logit_scale = 1.0f;
     int shared_kv_layers = 0;
     int n_embd_per_layer = 0;
     std::vector<int> layer_kv_heads;
@@ -2553,12 +2554,13 @@ private:
                          cfg.arch == "qwen35" || cfg.arch == "qwen35moe" ||
                          cfg.arch == "qwen4exp");
 
-        // Gemma 4 per-layer arrays & parameters
+        // Gemma 4 and Muse Glimmer per-layer arrays & parameters
         cfg.swa_window = gi("attention.sliding_window", 0);
         cfg.head_dim_swa = gi("attention.key_length_swa", cfg.head_dim);
         cfg.rope_dim_swa = gi("rope.dimension_count_swa", cfg.head_dim_swa);
-        cfg.rope_theta_swa = gf("rope.freq_base_swa", 10000.0f);
+        cfg.rope_theta_swa = gf("rope.freq_base_swa", cfg.arch == "muse-glimmer" ? cfg.rope_theta : 10000.0f);
         cfg.final_logit_softcap = gf("final_logit_softcapping", 0.0f);
+        if (cfg.arch == "muse-glimmer") cfg.logit_scale = gf("logit_scale", 1.0f);
         cfg.shared_kv_layers = gi("attention.shared_kv_layers", 0);
         cfg.n_embd_per_layer = gi("embedding_length_per_layer_input", 0);
 

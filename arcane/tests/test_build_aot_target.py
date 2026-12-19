@@ -10,8 +10,8 @@ import unittest
 ENGINE = Path(__file__).resolve().parents[1]
 G31 = "intel_gpu_bmg_g31"
 G21 = "intel_gpu_bmg_g21"
-# inkling2, qwen4, qwen35, lfm3, other_models, mla_moe and the host-only CLI main.
-N_TUS = 7
+# inkling2, qwen4, qwen35, lfm3, other_models, mla_moe, muse and the host-only CLI main.
+N_TUS = 8
 
 MOCK = """#!/usr/bin/env python3
 import json, os, pathlib, shutil, sys
@@ -41,7 +41,7 @@ class BuildAotTests(unittest.TestCase):
         for path in (
             "scripts/build.sh", "src/models/inkling2_tu.cpp", "src/models/qwen4_tu.cpp",
             "src/models/qwen35_tu.cpp", "src/models/lfm3_tu.cpp",
-            "src/models/other_models_tu.cpp", "src/models/mla_moe_tu.cpp", "tools/b70_engine.cpp",
+            "src/models/other_models_tu.cpp", "src/models/mla_moe_tu.cpp", "src/models/muse_tu.cpp", "tools/b70_engine.cpp",
             "bin/icpx", "neo/bin/ocloc",
         ):
             dst = self.root / path

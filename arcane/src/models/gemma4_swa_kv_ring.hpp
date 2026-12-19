@@ -26,7 +26,7 @@
 // Q8_0, k_sc / v_sc). NaN = FP16 0x7e00 / int8 127 + scale 0x7e00; finite = FP16 123.0 / int8 99 + scale 16.0.
 // A parity gate under either mode proves no reader touches a row outside the live mirrored window. Poisoned rows
 // of positions below lo are gone, so a rewind whose window starts below the previous call's lo is refused loudly.
-#ifndef B70_GEMMA4_RING_HOST_ONLY   // host-only mode: the address model / sanitizer check
+#if !defined(B70_GEMMA4_RING_HOST_ONLY) && !defined(B70_SHARED_HOST_ONLY)
 #include <sycl/sycl.hpp>
 #endif
 #include <climits>
@@ -199,7 +199,7 @@ inline int translate(Config& c, int pos0, int M) {
     return pos0 - ring_shift(pos0, c.window, c.cap);
 }
 
-#ifndef B70_GEMMA4_RING_HOST_ONLY
+#if !defined(B70_GEMMA4_RING_HOST_ONLY) && !defined(B70_SHARED_HOST_ONLY)
 struct Gemma4SwaMirrorKernel {
     // Up to four planes, copied as 16-bit units. units[i] = 16-bit units per row of plane i (0 = absent).
     uint16_t* p0; uint16_t* p1; uint16_t* p2; uint16_t* p3;
@@ -301,6 +301,6 @@ inline sycl::event launch_poison(sycl::queue& q, PoisonOld mode, bool q8, void* 
     return q.parallel_for(sycl::nd_range<1>(g, wg), kr);
 }
 
-#endif  // B70_GEMMA4_RING_HOST_ONLY
+#endif  // device kernels
 
 }  // namespace b70::gemma4_ring

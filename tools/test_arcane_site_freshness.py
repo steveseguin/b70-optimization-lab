@@ -79,8 +79,9 @@ class RepositoryTests(unittest.TestCase):
     def test_inventory_matches_dispatch(self):
         engine = (ROOT / "arcane/src/engine.hpp").read_text()
         host = (ROOT / "arcane/tools/b70_engine.cpp").read_text()
-        keys = set(re.findall(r'cfg\.arch == "([a-z0-9_]+)"', engine))
+        keys = set(re.findall(r'cfg\.arch == "([^"]+)"', engine))
         keys.update(re.findall(r'\barch == "(inkling2\w*)"', host))
+        self.assertIn("muse-glimmer", keys)
         self.assertEqual(set(self.manifest["architectures"]["gguf"]), keys)
 
     def test_every_sweep_metric_resolves(self):

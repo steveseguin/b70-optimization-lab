@@ -43,8 +43,8 @@ class BuildTests(unittest.TestCase):
         tus = script.split("\nTUS=(\n")[1].split("\n)")[0]
         rows = re.findall(r'\|\$HERE/([^|]+)\|\$OBJ_DIR/([^|]+)\.o\|', tus)
         sources = [src for src, obj in rows]
-        self.assertEqual(len(set(sources)), 7)
-        self.assertEqual(len(rows), 7)
+        self.assertEqual(len(set(sources)), 8)
+        self.assertEqual(len(rows), 8)
         self.assertIn(("tools/b70_engine.cpp", "b70_engine_main"), rows)
         cm_sources = cmake.split("set(engine_sources")[1].split(")")[0]
         ps_sources = ps.split("$engineSources = @(")[1].split(")")[0]

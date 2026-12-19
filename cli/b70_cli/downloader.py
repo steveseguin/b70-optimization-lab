@@ -303,7 +303,7 @@ def _advertises_arch(binary: Path, arch: str) -> bool:
     if arch == "minicpm5":
         # BMG lists MiniCPM5 only in the prompt-lookup architecture list.
         names += b" " + help_text.partition(b"Supported GGUF architectures:")[2].split(b".", 1)[0]
-    return arch.encode() in re.findall(rb"\w+", names)
+    return arch.encode() in re.findall(rb"[\w-]+", names)
 
 
 def supports_embedded_mtp(binary: Path) -> bool:
@@ -351,7 +351,7 @@ def require_runtime(entry: ModelEntry, root: Path | None, *, embedded_mtp: bool 
                                  f"Use --mtp 0 for plain inference. {BUNDLE_UPGRADE}")
         elif not _advertises_arch(binary, arch):
             raise ValueError(f"Installed Arcane engine {binary} does not advertise {name} support. {BUNDLE_UPGRADE}")
-        if arch in ("lfm2", "lfm2moe", "minicpm5"):
+        if arch in ("lfm2", "lfm2moe", "minicpm5", "muse-glimmer"):
             server = root / "serve" / "universal_server.py"
             if not re.search(rf"\b{arch}\b", server.read_text(encoding="utf-8")):
                 raise ValueError(f"Installed Arcane server {server} lacks {name} support. {BUNDLE_UPGRADE}")
@@ -540,7 +540,7 @@ def selected_model_files(
 ) -> Iterator[ModelFileSpec]:
     """Select files for a normal pull; a fallback drafter is only tried after an HTTP error."""
     for spec in entry.files:
-        if not spec.hf_repo or spec.role == "drafter_alt":
+        if not spec.supported or not spec.hf_repo or spec.role == "drafter_alt":
             continue
         if spec.role == "vision" and not include_vision:
             continue

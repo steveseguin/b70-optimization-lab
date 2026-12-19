@@ -1,6 +1,6 @@
 #pragma once
 // shared/tokenizer.hpp — Native Zero-Dependency GGUF BPE / SentencePiece Tokenizer
-// Supports Qwen4 (qwen4exp), Qwen3.5/3.6/3.8, Qwen2/3, Llama-3, Gemma-4, Llama-2, Phi-3, Inkling-2 (GPT-4o pre-tokenizer).
+// Supports Qwen4 (qwen4exp), Qwen3.5/3.6/3.8, Qwen2/3, Llama-3, Gemma-4, Llama-2, Phi-3, Inkling-2 and Muse Glimmer.
 //
 // Host-only safe (pure C++20 STL + shared/platform.hpp; zero SYCL, zero llama.cpp, zero external deps).
 // Reads only GGUF header metadata (stops before tensor table; never touches shard 2 or GPU).
@@ -556,6 +556,10 @@ public:
             // The reference's end-of-generation set: EOS = EOT, <|content_model_end_sampling|>, <|endoftext|>.
             add_id(token_id("<|content_model_end_sampling|>"));
             add_id(token_id("<|endoftext|>"));
+        } else if (is_muse_arch()) {
+            add_id(token_id("<|eot|>"));
+            // ATEM uses EOM between messages within one generated turn.
+            add_id(token_id("<|end_of_text|>"));
         } else {
             add_id(token_id("<|eot_id|>"));
             add_id(token_id("<|end_of_text|>"));
@@ -565,6 +569,27 @@ public:
 
     // Inkling-2 (inkling2 / inkling2_loop GGUFs): the official chat_template.jinja (the GGUF's tokenizer.chat_template).
     bool is_inkling_arch() const { return arch == "inkling2" || arch == "inkling2_loop"; }
+    bool is_muse_arch() const { return arch == "muse-glimmer"; }
+    // The generation prompt already ends with "assistant". Only text for
+    // the user and commentary belong in the CLI's TEXT line.
+    static std::string muse_reply_text(std::string_view turn) {
+        std::string result;
+        constexpr std::string_view start = "<|start|>assistant", message = "<|message|>", end = "<|eom|>";
+        while (!turn.empty()) {
+            if (turn.starts_with(start)) turn.remove_prefix(start.size());
+            const auto boundary = turn.find(end);
+            const auto part = turn.substr(0, boundary);
+            const auto body = part.find(message);
+            if (body != part.npos) {
+                const auto header = part.substr(0, body);
+                if (header.empty() || header == " to=user" || header == " to=commentary")
+                    result += part.substr(body + message.size());
+            }
+            if (boundary == turn.npos) break;
+            turn.remove_prefix(boundary + end.size());
+        }
+        return result;
+    }
     bool is_lfm3_chat() const { return arch == "lfm3"; }
     // Wave-16C: LFM2 / LFM2.5 dense (lfm2) and MoE (lfm2moe) GGUF chat template.
     bool is_lfm2_chat() const { return arch == "lfm2" || arch == "lfm2moe"; }
@@ -580,6 +605,7 @@ public:
                 (chat_template.empty() && token_id("<|im_start|>") >= 0 && token_id("<|im_end|>") >= 0));
     }
     const char* native_text_chat_family() const {
+        if (is_muse_arch()) return "muse-glimmer";
         if (is_smollm_chat()) return "smollm";
         return is_lfm3_chat() ? "lfm3" : is_lfm2_chat() ? "lfm2" : is_minicpm5_chat() ? "minicpm5" : nullptr;
     }
@@ -615,13 +641,16 @@ public:
         return s;
     }
 
-    // Wave-8G: chat prompt at an explicit reasoning effort (off | low | high | xhigh or an alias, see
-    // normalize_reasoning_effort). qwen4exp renders the official Qwen4 chat_template.jinja; every other
-    // architecture maps effort != off to enable_thinking = true. Throws std::invalid_argument on an
-    // unknown effort or (qwen4exp) an unknown message role.
+    // Preserve model-specific effort levels before applying Qwen4 aliases (medium maps to high there).
     std::string format_chat_effort(const std::vector<ChatMessage>& msgs, std::string_view effort,
                                    std::vector<int32_t>* out_stop_ids = nullptr) const {
         if (is_inkling_arch()) return format_inkling_chat(msgs, effort, out_stop_ids);
+        if (is_muse_arch()) {
+            if (out_stop_ids) *out_stop_ids = default_stop_ids();
+            std::string s;
+            muse_chat_segments(msgs, effort, [&](std::string_view piece, bool) { s += piece; });
+            return s;
+        }
         const char* eff = require_effort(effort);
         if (arch != "qwen4exp") return format_chat(msgs, std::string_view(eff) != "off", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
@@ -633,6 +662,15 @@ public:
     std::vector<int32_t> encode_chat_effort(const std::vector<ChatMessage>& msgs, std::string_view effort,
                                             std::vector<int32_t>* out_stop_ids = nullptr) const {
         if (is_inkling_arch()) return encode_inkling_chat(msgs, effort, out_stop_ids);
+        if (is_muse_arch()) {
+            if (out_stop_ids) *out_stop_ids = default_stop_ids();
+            std::vector<int32_t> out;
+            muse_chat_segments(msgs, effort, [&](std::string_view piece, bool framing) {
+                auto ids = encode(piece, false, framing);  // ATEM emits the BOS itself.
+                out.insert(out.end(), ids.begin(), ids.end());
+            });
+            return out;
+        }
         const char* eff = require_effort(effort);
         if (arch != "qwen4exp") return encode_chat(msgs, std::string_view(eff) != "off", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
@@ -652,6 +690,7 @@ public:
                             std::vector<int32_t>* out_stop_ids = nullptr) const {
         if (arch == "qwen4exp") return format_chat_effort(msgs, enable_thinking ? "high" : "off", out_stop_ids);
         if (is_inkling_arch()) return format_inkling_chat(msgs, enable_thinking ? "high" : "none", out_stop_ids);
+        if (is_muse_arch()) return format_chat_effort(msgs, enable_thinking ? "high" : "", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
         std::string s;
         if (is_smollm_chat()) {
@@ -735,6 +774,7 @@ public:
                                      std::vector<int32_t>* out_stop_ids = nullptr) const {
         if (arch == "qwen4exp") return encode_chat_effort(msgs, enable_thinking ? "high" : "off", out_stop_ids);
         if (is_inkling_arch()) return encode_inkling_chat(msgs, enable_thinking ? "high" : "none", out_stop_ids);
+        if (is_muse_arch()) return encode_chat_effort(msgs, enable_thinking ? "high" : "", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
         std::vector<int32_t> out;
         auto append = [&](std::string_view piece, bool allow_special) {
@@ -1080,6 +1120,98 @@ private:
         segs.emplace_back("<think>", true);
         if (std::string_view(eff) == "off") segs.emplace_back("</think>", true);
         return segs;
+    }
+
+    static const char* muse_strength(std::string_view effort) {
+        const auto start = effort.find_first_not_of(" \t\r\n");
+        if (start == effort.npos) return "512";  // Template default: xhigh.
+        effort = effort.substr(start, effort.find_last_not_of(" \t\r\n") - start + 1);
+        // Preserve medium, then apply the CLI aliases. ATEM has no "off", so use its lowest strength.
+        if (effort.size() == 6 && std::equal(effort.begin(), effort.end(), "medium",
+                [](unsigned char c, char lower) { return ascii_lower(c) == lower; })) return "32";
+        const char* normalized = normalize_reasoning_effort(effort);
+        if (!normalized)
+            throw std::invalid_argument("unsupported Muse reasoning effort '" + std::string(effort) +
+                                        "' (expected low, medium, high or xhigh)");
+        const std::string_view level = normalized;
+        if (level == "xhigh") return "512";
+        if (level == "high") return "256";
+        return "8";
+    }
+
+    // GGUF tokenizer.chat_template (ATEM), text ChatMessage fields, add_generation_prompt=true.
+    // As in Jinja without strftime_now, omit the optional clock-dependent current date.
+    template<class Append>
+    void muse_chat_segments(const std::vector<ChatMessage>& msgs, std::string_view effort, Append append) const {
+        const char* strength = muse_strength(effort);
+        auto escape = [](std::string_view text, bool instructions = false) {
+            std::string out;
+            out.reserve(text.size());
+            while (!text.empty()) {
+                // Only the initial instructions get these four case-sensitive substitutions.
+                if (instructions && (text.front() == 'R' || text.front() == 'r')) {
+                    const char* rewrite = text.starts_with("Reasoning effort") ? "Reasoning strength" :
+                                          text.starts_with("Reasoning Effort") ? "Reasoning Strength" :
+                                          text.starts_with("reasoning effort") ? "reasoning strength" :
+                                          text.starts_with("REASONING EFFORT") ? "REASONING STRENGTH" : nullptr;
+                    if (rewrite) {
+                        out += rewrite;
+                        text.remove_prefix(std::string_view("Reasoning effort").size());
+                        continue;
+                    }
+                }
+                const char c = text.front();
+                text.remove_prefix(1);
+                out += c;
+                if (c == '<' && (text.starts_with('|') || text.starts_with("image>") || text.starts_with("video>")))
+                    out += ' ';
+            }
+            return out;
+        };
+        auto turn = [&](std::string_view header, std::string_view body) {
+            append("<|start|>", true);
+            append(header, false);
+            append("<|message|>", true);
+            append(body, false);
+            append("<|eot|>", true);
+        };
+        std::string system = "You are an open source large language model trained by Meta Superintelligence Labs"
+                             "\n\nKnowledge cutoff: 2026-02-28.";
+        size_t first = 0;
+        bool has_strength = false;
+        if (!msgs.empty() && (msgs.front().role == "system" || msgs.front().role == "developer")) {
+            ++first;
+            const auto instructions = escape(msgs.front().content, true);
+            if (!instructions.empty()) system += "\n\n" + instructions;
+            constexpr std::string_view key = "reasoning strength:";
+            has_strength = std::search(instructions.begin(), instructions.end(), key.begin(), key.end(),
+                [](unsigned char c, char lower) { return ascii_lower(c) == lower; }) != instructions.end();
+        }
+        if (!has_strength) {
+            system += "\n\nReasoning strength: ";
+            system += strength;
+            system += '.';
+        }
+        system += "\n\nUse the appropriate recipient for each message:\n\n"
+                  "- \"self\": private reasoning and tool planning.\n"
+                  "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+                  "including messages sent to the user before or between tool calls.\n"
+                  "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+                  "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n"
+                  "\n# Valid recipients: \"self\", \"commentary\", \"user\".";
+
+        if (bos_id < 0 || bos_id >= vocab_size()) throw std::runtime_error("Muse BOS outside vocabulary");
+        append(tokens[static_cast<size_t>(bos_id)], true);
+        turn("system", system);
+        for (size_t i = first; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            if (m.role == "assistant") turn("assistant to=user", escape(m.content));
+            else if (m.role == "system" || m.role == "developer" || m.role == "user") turn(m.role, escape(m.content));
+            else throw std::invalid_argument("unsupported Muse text chat role '" + m.role +
+                                             "' (expected system, developer, user or assistant)");
+        }
+        append("<|start|>", true);
+        append("assistant", false);
     }
 
     // The official Inkling-2 chat_template.jinja for text messages as (text, allow_special) segments.

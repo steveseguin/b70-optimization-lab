@@ -223,7 +223,7 @@ class ArcaneTree(unittest.TestCase):
         cls.report = analyzer.analyze()
 
     def test_sources_and_search_order_match_both_builds(self):
-        self.assertEqual(len(analyzer.TUS), 7)
+        self.assertEqual(len(analyzer.TUS), 8)
         for script in ("build.sh", "build_dev.sh"):
             with self.subTest(script=script):
                 source = (analyzer.DEFAULT_ROOT / "scripts" / script).read_text(encoding="utf-8")
@@ -238,8 +238,11 @@ class ArcaneTree(unittest.TestCase):
         report = self.report
         self.assertFalse(report["unresolved"])
         self.assertFalse(report["violations"])
-        self.assertEqual(report["headers"]["src/models/model_factories.hpp"]["fanout"], 7)
+        self.assertEqual(report["headers"]["src/models/model_factories.hpp"]["fanout"], len(analyzer.TUS))
         self.assertEqual(report["headers"]["src/models/qwen4_graph.hpp"]["tus"], [Q4])
+        muse = "src/models/muse_tu.cpp"
+        self.assertEqual(report["headers"]["src/models/muse_glimmer_graph.hpp"]["tus"], [muse])
+        self.assertNotIn("src/models/dense_graph.hpp", report["tus"][muse]["headers"])
         self.assertNotIn("include/runtime/device.hpp", report["tus"][MAIN]["headers"])
         self.assertNotIn("src/models/dense_graph.hpp", report["tus"]["src/models/mla_moe_tu.cpp"]["headers"])
         for path in ("include/kernels/dpas/xe2_gemv.hpp", "include/kernels/norm_hc/xe2_ops.hpp"):
@@ -248,7 +251,7 @@ class ArcaneTree(unittest.TestCase):
 
     def test_host_sampler_and_qwen_repack_boundaries(self):
         headers = self.report["headers"]
-        self.assertEqual(headers["include/kernels/sampling/sampler_params.hpp"]["fanout"], 7)
+        self.assertEqual(headers["include/kernels/sampling/sampler_params.hpp"]["fanout"], len(analyzer.TUS))
         self.assertNotIn(MAIN, headers["include/kernels/sampling/xe2_sampler.hpp"]["tus"])
         self.assertIn(Q35, headers["include/kernels/quant/q4_0_p_repack.hpp"]["tus"])
         self.assertEqual(headers["src/models/gemma4_mtp.hpp"]["tus"], ["src/models/other_models_tu.cpp"])

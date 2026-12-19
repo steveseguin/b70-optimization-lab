@@ -90,9 +90,11 @@ bool handle(const std::vector<std::string_view>& fields, const GGUFTokenizer* to
         }
     } else if (cmd == "TC") {
         const char* native_chat = tok ? tok->native_text_chat_family() : nullptr;
+        const bool muse_effort = tok && tok->is_muse_arch() && fields.size() >= 2 &&
+            (fields[1] == "low" || fields[1] == "medium" || fields[1] == "high" || fields[1] == "xhigh");
         if (!native_chat) {
             reply("@@ERR no_native_text_chat");
-        } else if (fields.size() < 2 || (fields[1] != "0" && fields[1] != "1")) {
+        } else if (fields.size() < 2 || (!muse_effort && fields[1] != "0" && fields[1] != "1")) {
             reply("@@ERR bad_native_text_chat");
         } else {
             try {
@@ -105,7 +107,7 @@ bool handle(const std::vector<std::string_view>& fields, const GGUFTokenizer* to
                     const auto role = field.substr(0, colon);
                     std::string body;
                     if (colon == field.npos || (role != "system" && role != "user" && role != "assistant"
-                            && !(role == "developer" && std::string_view(native_chat) == "minicpm5"))
+                            && !(role == "developer" && (tok->is_muse_arch() || std::string_view(native_chat) == "minicpm5")))
                             || !hex_decode(field.substr(colon + 1), body)) {
                         valid = false;
                         break;
@@ -116,7 +118,8 @@ bool handle(const std::vector<std::string_view>& fields, const GGUFTokenizer* to
                     reply("@@ERR bad_native_text_chat");
                 } else {
                     std::vector<int32_t> stops;
-                    const auto ids = tok->encode_chat(messages, fields[1] == "1", &stops);
+                    const auto ids = muse_effort ? tok->encode_chat_effort(messages, fields[1], &stops)
+                                                 : tok->encode_chat(messages, fields[1] == "1", &stops);
                     std::string out = "@@CHAT ";
                     if (stops.empty()) out += "-";
                     for (size_t i = 0; i < stops.size(); ++i) {

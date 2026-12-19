@@ -360,7 +360,7 @@ def _validate_p2p_opt(p2p: str | None) -> str | None:
 # Wave-16F/16H: b70_engine prompt-lookup n-gram drafting (--lookup K, verified by the unchanged target model) runs on
 # the dense/MoE graph families below, one sequence per replica, with no other drafter.
 PROMPT_LOOKUP_ARCHS = B70_UNIVERSAL_LFM_ARCHS | frozenset({
-    "deepseek2", "glm4moelite", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5",
+    "deepseek2", "glm4moelite", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5", "muse-glimmer",
 })
 PROMPT_LOOKUP_MAX = 7
 DEEPSEEK41_LOOKUP_MAX = 5
@@ -1533,16 +1533,16 @@ class B70UniversalAdapter:
             )
         if opts.slots is not None and (opts.slots < 1 or opts.slots > 32):
             raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
-        if arch_low in B70_UNIVERSAL_LFM_ARCHS and opts.slots not in (None, 1):
+        single_slot = arch_low in B70_UNIVERSAL_LFM_ARCHS or arch_low == "muse-glimmer"
+        if single_slot and opts.slots not in (None, 1):
             raise ValueError(
                 f"Architecture '{arch_low}' requires --slots 1; use --replicas for concurrent requests."
             )
         if opts.slots is not None:
             eff_slots = opts.slots
-        elif opts.profile == "concurrent" and arch_low not in B70_UNIVERSAL_LFM_ARCHS:
+        elif opts.profile == "concurrent" and not single_slot:
             eff_slots = max(1, min(32, int(opts.concurrency)))
         else:
-            # LFM3 / LFM2.5 support parallel requests via replicas, not wide slots.
             eff_slots = 1
 
         _validate_lookup_opt(opts.lookup)
@@ -1607,6 +1607,14 @@ class B70UniversalAdapter:
             mode_arg = "lossless"
             effective_quality = "lossless"
             fidelity_badge = "LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2)"
+        elif arch_low == "muse-glimmer":
+            if opts.quality == "speed":
+                if opts.strict_quality:
+                    raise ValueError("Muse Glimmer supports lossless and balanced with FP16 KV.")
+                quality_warning = "Muse Glimmer uses balanced with FP16 KV for --quality speed."
+            kv_arg = "f16"
+            mode_arg = effective_quality = "balanced"
+            fidelity_badge = "BALANCED | FP16 KV | Arcane Xe2"
         elif opts.quality == "balanced":
             kv_arg = "q8"
             mode_arg = "balanced"
@@ -1707,7 +1715,7 @@ class B70UniversalAdapter:
             eff_mtp = QWEN35_EMBEDDED_MTP_DEFAULT
         tok_bin = executable(engine_dir / "bin" / "tokhelper")
         on_card = engine_dir / "scripts" / "on-card.sh"
-        tok_arg = "native" if (arch_low == "qwen4exp" or not tok_bin.is_file()) else str(tok_bin)
+        tok_arg = "native" if (arch_low in ("qwen4exp", "muse-glimmer") or not tok_bin.is_file()) else str(tok_bin)
         if opts.lookup is not None and opts.lookup > 0:
             if arch_low not in PROMPT_LOOKUP_ARCHS:
                 raise ValueError(
@@ -2367,6 +2375,9 @@ def _info_metadata(path: Path) -> dict[str, Any]:
 
 def _catalog_dimensions(model_id: str) -> dict[str, Any]:
     """Known text layouts when only a catalog ID is available. Local headers take priority."""
+    if model_id == "muse-glimmer-1.5-30b":
+        return dict(num_hidden_layers=52, num_key_value_heads=2, head_dim=128, max_position_embeddings=1048576,
+                    sliding_window=2048, sliding_pattern=([True] * 3 + [False]) * 13)
     if model_id == "inkling-2-mini":
         return dict(num_hidden_layers=48, num_key_value_heads=8, head_dim=128,
                     sliding_window=1024, sliding_pattern=([True] * 5 + [False]) * 8)
@@ -2728,7 +2739,7 @@ def _kv_rank_bytes(dims: dict[str, Any], ctx: int, ranks: int, dtype: str) -> in
         value = layer("value_dim", i, key)
         tokens = ctx
         if layer("sliding_pattern", i) or (i < trunk and layer("layer_types", i) == "sliding_attention"):
-            tokens = min(ctx, dims.get("sliding_window") or ctx)
+            tokens = dims.get("swa_cache_rows") or min(ctx, dims.get("sliding_window") or ctx)
             key = dims.get("key_swa") or key
             value = dims.get("value_swa") or dims.get("key_swa") or value
         if not all(type(v) is int and v > 0 for v in (kv_heads, key, value)):
@@ -2807,6 +2818,9 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
 
     model = Path(entry.local_path) if entry.local_path else None
     dims = _info_metadata(model) if model else _catalog_dimensions(entry.id)
+    if backend == "b70-universal" and arch == "muse-glimmer":
+        # Muse's mirrored SWA ring always stores two copies of next_pow2(2048 + 256).
+        dims["swa_cache_rows"] = 8192
     eff_ple = (
         validate_ple(entry, opts.ple, backend=backend)
         if opts.ple is not None
@@ -2836,7 +2850,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     dtype = "FP16"
     if opts.quality != "lossless":
         notes.append("This opt-in quality mode can change output tokens.")
-        if not ink and not dsv41:  # DeepSeek-V4.1 keeps FP16 KV in every mode
+        if not ink and not dsv41 and arch != "muse-glimmer":
             dtype = "Q4_0" if backend == "llama-server" and opts.quality == "speed" else "Q8_0"
         if backend == "b70-universal" and opts.quality == "speed" and arch != "qwen4exp" and not dsv41:
             notes.append(f"The planner falls back to balanced for {arch}.")

@@ -1,0 +1,636 @@
+{
+  "card": 5,
+  "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "cases": {
+    "chat": {
+      "prompt_tokens": 154,
+      "prefill": "PREFILL 154 tok in 479.90 ms (320.9 tok/s)",
+      "decode": "DECODE  40 tok in 1412.14 ms (27.62 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+      "sha256": "a69e85bb370b506eea5cdf67ca65dba7fa622f1fdc4ddaa1bd9f161ec2adb18a",
+      "generated": 40
+    },
+    "code": {
+      "prompt_tokens": 188,
+      "prefill": "PREFILL 188 tok in 506.49 ms (371.2 tok/s)",
+      "decode": "DECODE  256 tok in 9159.52 ms (27.84 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+      "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+      "generated": 256
+    },
+    "code_lookup": {
+      "prompt_tokens": 188,
+      "prefill": "PREFILL 188 tok in 508.13 ms (370.0 tok/s)",
+      "decode": "DECODE  256 tok in 9640.85 ms (26.45 tok/s) [kv=f16, tp=1, slots=1, lookup=7, steps=195, tok/step=1.31, accept=60/241 (24.9%), mode=lossless]",
+      "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+      "generated": 256
+    },
+    "sample": {
+      "prompt_tokens": 188,
+      "prefill": "PREFILL 188 tok in 515.33 ms (364.8 tok/s)",
+      "decode": "DECODE  64 tok in 2299.90 ms (27.39 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+      "sha256": "f6f43e023ac4a4bfc2ec96998af884cb67519eefe36abb3652cf201ab75ae2a6",
+      "generated": 64
+    },
+    "sample_lookup": {
+      "prompt_tokens": 188,
+      "prefill": "PREFILL 188 tok in 510.30 ms (368.4 tok/s)",
+      "decode": "DECODE  64 tok in 1835.33 ms (34.33 tok/s) [kv=f16, tp=1, slots=1, lookup=4, steps=38, tok/step=1.66, accept=25/44 (56.8%), mode=lossless]",
+      "sha256": "f6f43e023ac4a4bfc2ec96998af884cb67519eefe36abb3652cf201ab75ae2a6",
+      "generated": 64
+    },
+    "ring": {
+      "prompt_tokens": 8702,
+      "prefill": "PREFILL 8702 tok in 24016.18 ms (362.3 tok/s)",
+      "decode": "DECODE  37 tok in 1389.27 ms (25.91 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+      "sha256": "9bc20b73e1d3050f3ce0416eda8cc1e4ca8e73d1b9438f8d2d7daffecf614175",
+      "generated": 37
+    },
+    "ring_poison": {
+      "prompt_tokens": 8702,
+      "prefill": "PREFILL 8702 tok in 24147.67 ms (360.4 tok/s)",
+      "decode": "DECODE  37 tok in 1451.51 ms (24.80 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+      "sha256": "9bc20b73e1d3050f3ce0416eda8cc1e4ca8e73d1b9438f8d2d7daffecf614175",
+      "generated": 37
+    }
+  },
+  "engine_sha256": "97775827eee122ecedfc2957ee79df4e673b6fb0c8db87eb1ce9088c3024a519",
+  "date_utc": "2026-12-19",
+  "hardware": "Intel Arc Pro B70, one card",
+  "ctx": 12288,
+  "mode": "lossless",
+  "kv": "f16",
+  "effort": "low",
+  "model_sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+  "tokenizer_sha256": "6e3e979c41ca24fe77e15cefdd4c9548dbdbbcf8d8ab018d28d7eea5c6703467",
+  "digest": "SHA-256 of comma-separated decimal generated IDs without whitespace",
+  "source": "arcane/tests/verify_muse_glimmer_stage1.py",
+  "new_gpu_faults": 0,
+  "build": {
+    "target": "bmg-g31",
+    "kernels": 4391,
+    "spills": 0
+  },
+  "endpoints": [
+    "non-streaming chat",
+    "streaming chat"
+  ],
+  "reference": {
+    "llama_cpp": "7d7f0287530bc8981690f361d8c1627dbae1c99a",
+    "method": "CPU, same GGUF and input IDs. Teacher-forced with the Arcane code continuation, one batch. Indices start at zero. Gaps are reference logit differences between the winning token and the Arcane choice.",
+    "sycl": "Standalone reference exited 139 before comparison. Bounded XPU health check passed.",
+    "flash_on": {
+      "n": 256,
+      "agreed": 251,
+      "mismatches": [
+        {
+          "index": 69,
+          "rank": 2,
+          "gap": 0.00836
+        },
+        {
+          "index": 123,
+          "rank": 2,
+          "gap": 0.0771
+        },
+        {
+          "index": 129,
+          "rank": 2,
+          "gap": 0.03088
+        },
+        {
+          "index": 162,
+          "rank": 2,
+          "gap": 0.1202
+        },
+        {
+          "index": 166,
+          "rank": 2,
+          "gap": 0.19824
+        }
+      ]
+    },
+    "flash_off": {
+      "n": 256,
+      "agreed": 251,
+      "mismatches": [
+        {
+          "index": 122,
+          "rank": 2,
+          "gap": 0.20634
+        },
+        {
+          "index": 123,
+          "rank": 2,
+          "gap": 0.02826
+        },
+        {
+          "index": 129,
+          "rank": 2,
+          "gap": 0.39592
+        },
+        {
+          "index": 166,
+          "rank": 2,
+          "gap": 0.09706
+        },
+        {
+          "index": 218,
+          "rank": 3,
+          "gap": 0.07549
+        }
+      ]
+    },
+    "cpu_top1_changed_indices": [
+      69,
+      122,
+      162,
+      218
+    ]
+  },
+  "prompts": {
+    "code": "Write a Python function that parses an ISO-8601 date string without using the datetime module, validates month and day ranges including leap years, and returns a (year, month, day) tuple. Include docstrings and unit tests.",
+    "math": "A tank holds 1200 litres. Pipe A fills it in 6 hours, pipe B fills it in 4 hours, and a drain empties it in 12 hours. If all three are opened at once on an empty tank, how long until it is full? Show every step of the working.",
+    "prose": "Write a short essay explaining to a general reader why a city might choose to replace street parking with protected bike lanes, covering the costs, the benefits, and the objections local shop owners usually raise."
+  },
+  "lookup_comparisons": [
+    {
+      "depth": 4,
+      "token_limit": 128,
+      "means_tok_s": {
+        "code": {
+          "serial": 27.76,
+          "lookup": 30.565,
+          "change_pct": 10.1
+        },
+        "math": {
+          "serial": 27.725,
+          "lookup": 30.265,
+          "change_pct": 9.16
+        },
+        "prose": {
+          "serial": 27.71,
+          "lookup": 26.175,
+          "change_pct": -5.54
+        },
+        "all": {
+          "serial": 27.7317,
+          "lookup": 29.0017,
+          "change_pct": 4.58
+        }
+      },
+      "runs": [
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 506.56 ms (371.1 tok/s)",
+          "decode": "DECODE  128 tok in 4564.43 ms (27.82 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "b2757bc97e96f59adfab0c7348c5da49fcaa3a65c8f3dec11044e81b69f0fe35",
+          "arm": "A1",
+          "lookup": 0,
+          "prompt": "code",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 553.60 ms (368.5 tok/s)",
+          "decode": "DECODE  128 tok in 4570.90 ms (27.78 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "580691e9c2413eace8aa9d15165335488be8e315770c307f69a7df3d797fcbc2",
+          "arm": "A1",
+          "lookup": 0,
+          "prompt": "math",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 508.02 ms (354.3 tok/s)",
+          "decode": "DECODE  128 tok in 4572.36 ms (27.78 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "6826e91bb626d842bb9c2b0d9cc5489b67fec183883a1b10fef617cff80a2139",
+          "arm": "A1",
+          "lookup": 0,
+          "prompt": "prose",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 507.76 ms (370.3 tok/s)",
+          "decode": "DECODE  128 tok in 4149.51 ms (30.61 tok/s) [kv=f16, tp=1, slots=1, lookup=4, steps=95, tok/step=1.34, accept=32/72 (44.4%), mode=lossless]",
+          "sha256": "b2757bc97e96f59adfab0c7348c5da49fcaa3a65c8f3dec11044e81b69f0fe35",
+          "arm": "B1",
+          "lookup": 4,
+          "prompt": "code",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 554.87 ms (367.7 tok/s)",
+          "decode": "DECODE  128 tok in 4193.35 ms (30.29 tok/s) [kv=f16, tp=1, slots=1, lookup=4, steps=88, tok/step=1.44, accept=39/100 (39.0%), mode=lossless]",
+          "sha256": "580691e9c2413eace8aa9d15165335488be8e315770c307f69a7df3d797fcbc2",
+          "arm": "B1",
+          "lookup": 4,
+          "prompt": "math",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 508.49 ms (354.0 tok/s)",
+          "decode": "DECODE  128 tok in 4848.77 ms (26.19 tok/s) [kv=f16, tp=1, slots=1, lookup=4, steps=112, tok/step=1.13, accept=15/79 (19.0%), mode=lossless]",
+          "sha256": "6826e91bb626d842bb9c2b0d9cc5489b67fec183883a1b10fef617cff80a2139",
+          "arm": "B1",
+          "lookup": 4,
+          "prompt": "prose",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 509.53 ms (369.0 tok/s)",
+          "decode": "DECODE  128 tok in 4161.20 ms (30.52 tok/s) [kv=f16, tp=1, slots=1, lookup=4, steps=95, tok/step=1.34, accept=32/72 (44.4%), mode=lossless]",
+          "sha256": "b2757bc97e96f59adfab0c7348c5da49fcaa3a65c8f3dec11044e81b69f0fe35",
+          "arm": "B2",
+          "lookup": 4,
+          "prompt": "code",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 556.06 ms (366.9 tok/s)",
+          "decode": "DECODE  128 tok in 4200.21 ms (30.24 tok/s) [kv=f16, tp=1, slots=1, lookup=4, steps=88, tok/step=1.44, accept=39/100 (39.0%), mode=lossless]",
+          "sha256": "580691e9c2413eace8aa9d15165335488be8e315770c307f69a7df3d797fcbc2",
+          "arm": "B2",
+          "lookup": 4,
+          "prompt": "math",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 511.21 ms (352.1 tok/s)",
+          "decode": "DECODE  128 tok in 4854.84 ms (26.16 tok/s) [kv=f16, tp=1, slots=1, lookup=4, steps=112, tok/step=1.13, accept=15/79 (19.0%), mode=lossless]",
+          "sha256": "6826e91bb626d842bb9c2b0d9cc5489b67fec183883a1b10fef617cff80a2139",
+          "arm": "B2",
+          "lookup": 4,
+          "prompt": "prose",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 510.30 ms (368.4 tok/s)",
+          "decode": "DECODE  128 tok in 4585.17 ms (27.70 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "b2757bc97e96f59adfab0c7348c5da49fcaa3a65c8f3dec11044e81b69f0fe35",
+          "arm": "A2",
+          "lookup": 0,
+          "prompt": "code",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 556.81 ms (366.4 tok/s)",
+          "decode": "DECODE  128 tok in 4589.64 ms (27.67 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "580691e9c2413eace8aa9d15165335488be8e315770c307f69a7df3d797fcbc2",
+          "arm": "A2",
+          "lookup": 0,
+          "prompt": "math",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 509.20 ms (353.5 tok/s)",
+          "decode": "DECODE  128 tok in 4595.21 ms (27.64 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "6826e91bb626d842bb9c2b0d9cc5489b67fec183883a1b10fef617cff80a2139",
+          "arm": "A2",
+          "lookup": 0,
+          "prompt": "prose",
+          "generated": 128,
+          "exact": true
+        }
+      ]
+    },
+    {
+      "depth": 2,
+      "token_limit": 128,
+      "means_tok_s": {
+        "code": {
+          "serial": 27.745,
+          "lookup": 32.825,
+          "change_pct": 18.31
+        },
+        "math": {
+          "serial": 27.72,
+          "lookup": 34.78,
+          "change_pct": 25.47
+        },
+        "prose": {
+          "serial": 27.695,
+          "lookup": 29.06,
+          "change_pct": 4.93
+        },
+        "all": {
+          "serial": 27.72,
+          "lookup": 32.2217,
+          "change_pct": 16.24
+        }
+      },
+      "runs": [
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 507.08 ms (370.7 tok/s)",
+          "decode": "DECODE  128 tok in 4566.13 ms (27.81 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "b2757bc97e96f59adfab0c7348c5da49fcaa3a65c8f3dec11044e81b69f0fe35",
+          "arm": "A1",
+          "lookup": 0,
+          "prompt": "code",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 553.42 ms (368.6 tok/s)",
+          "decode": "DECODE  128 tok in 4570.86 ms (27.78 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "580691e9c2413eace8aa9d15165335488be8e315770c307f69a7df3d797fcbc2",
+          "arm": "A1",
+          "lookup": 0,
+          "prompt": "math",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 508.10 ms (354.3 tok/s)",
+          "decode": "DECODE  128 tok in 4576.89 ms (27.75 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "6826e91bb626d842bb9c2b0d9cc5489b67fec183883a1b10fef617cff80a2139",
+          "arm": "A1",
+          "lookup": 0,
+          "prompt": "prose",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 509.59 ms (368.9 tok/s)",
+          "decode": "DECODE  128 tok in 3865.77 ms (32.85 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=100, tok/step=1.27, accept=27/46 (58.7%), mode=lossless]",
+          "sha256": "b2757bc97e96f59adfab0c7348c5da49fcaa3a65c8f3dec11044e81b69f0fe35",
+          "arm": "B1",
+          "lookup": 2,
+          "prompt": "code",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 555.09 ms (367.5 tok/s)",
+          "decode": "DECODE  128 tok in 3648.29 ms (34.81 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=92, tok/step=1.38, accept=35/58 (60.3%), mode=lossless]",
+          "sha256": "580691e9c2413eace8aa9d15165335488be8e315770c307f69a7df3d797fcbc2",
+          "arm": "B1",
+          "lookup": 2,
+          "prompt": "math",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 508.48 ms (354.0 tok/s)",
+          "decode": "DECODE  128 tok in 4365.66 ms (29.09 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=114, tok/step=1.11, accept=13/44 (29.5%), mode=lossless]",
+          "sha256": "6826e91bb626d842bb9c2b0d9cc5489b67fec183883a1b10fef617cff80a2139",
+          "arm": "B1",
+          "lookup": 2,
+          "prompt": "prose",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 510.06 ms (368.6 tok/s)",
+          "decode": "DECODE  128 tok in 3872.43 ms (32.80 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=100, tok/step=1.27, accept=27/46 (58.7%), mode=lossless]",
+          "sha256": "b2757bc97e96f59adfab0c7348c5da49fcaa3a65c8f3dec11044e81b69f0fe35",
+          "arm": "B2",
+          "lookup": 2,
+          "prompt": "code",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 556.93 ms (366.3 tok/s)",
+          "decode": "DECODE  128 tok in 3654.25 ms (34.75 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=92, tok/step=1.38, accept=35/58 (60.3%), mode=lossless]",
+          "sha256": "580691e9c2413eace8aa9d15165335488be8e315770c307f69a7df3d797fcbc2",
+          "arm": "B2",
+          "lookup": 2,
+          "prompt": "math",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 509.60 ms (353.2 tok/s)",
+          "decode": "DECODE  128 tok in 4374.19 ms (29.03 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=114, tok/step=1.11, accept=13/44 (29.5%), mode=lossless]",
+          "sha256": "6826e91bb626d842bb9c2b0d9cc5489b67fec183883a1b10fef617cff80a2139",
+          "arm": "B2",
+          "lookup": 2,
+          "prompt": "prose",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 510.19 ms (368.5 tok/s)",
+          "decode": "DECODE  128 tok in 4588.14 ms (27.68 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "b2757bc97e96f59adfab0c7348c5da49fcaa3a65c8f3dec11044e81b69f0fe35",
+          "arm": "A2",
+          "lookup": 0,
+          "prompt": "code",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 557.42 ms (366.0 tok/s)",
+          "decode": "DECODE  128 tok in 4592.04 ms (27.66 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "580691e9c2413eace8aa9d15165335488be8e315770c307f69a7df3d797fcbc2",
+          "arm": "A2",
+          "lookup": 0,
+          "prompt": "math",
+          "generated": 128,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 510.24 ms (352.8 tok/s)",
+          "decode": "DECODE  128 tok in 4594.57 ms (27.64 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "6826e91bb626d842bb9c2b0d9cc5489b67fec183883a1b10fef617cff80a2139",
+          "arm": "A2",
+          "lookup": 0,
+          "prompt": "prose",
+          "generated": 128,
+          "exact": true
+        }
+      ]
+    },
+    {
+      "depth": 2,
+      "token_limit": 512,
+      "means_tok_s": {
+        "code": {
+          "serial": 27.72,
+          "lookup": 30.215,
+          "change_pct": 9.0
+        },
+        "math": {
+          "serial": 27.67,
+          "lookup": 33.395,
+          "change_pct": 20.69
+        },
+        "prose": {
+          "serial": 27.645,
+          "lookup": 27.665,
+          "change_pct": 0.07
+        },
+        "all": {
+          "serial": 27.6783,
+          "lookup": 30.425,
+          "change_pct": 9.92
+        }
+      },
+      "runs": [
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 522.92 ms (359.5 tok/s)",
+          "decode": "DECODE  512 tok in 18379.37 ms (27.80 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "3d8dc8241e4d5d8740e525bae3946aea1a7214dee1980ef09e3287eac5d6c78e",
+          "arm": "A1",
+          "lookup": 0,
+          "prompt": "code",
+          "generated": 512,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 555.40 ms (367.3 tok/s)",
+          "decode": "DECODE  512 tok in 18441.43 ms (27.71 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "407a656576670dc07d8cf4f6787b98be5660d0caac202d99db2089d72d7bee86",
+          "arm": "A1",
+          "lookup": 0,
+          "prompt": "math",
+          "generated": 512,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 509.61 ms (353.2 tok/s)",
+          "decode": "DECODE  512 tok in 18477.36 ms (27.66 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "8072613ff6c5ee984428cc502cf118f974fe637975dcc8581cc84f9c98e2f71f",
+          "arm": "A1",
+          "lookup": 0,
+          "prompt": "prose",
+          "generated": 512,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 512.72 ms (366.7 tok/s)",
+          "decode": "DECODE  512 tok in 16905.59 ms (30.23 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=430, tok/step=1.19, accept=81/235 (34.5%), mode=lossless]",
+          "sha256": "3d8dc8241e4d5d8740e525bae3946aea1a7214dee1980ef09e3287eac5d6c78e",
+          "arm": "B1",
+          "lookup": 2,
+          "prompt": "code",
+          "generated": 512,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 559.39 ms (364.7 tok/s)",
+          "decode": "DECODE  512 tok in 15293.94 ms (33.41 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=379, tok/step=1.35, accept=132/273 (48.4%), mode=lossless]",
+          "sha256": "407a656576670dc07d8cf4f6787b98be5660d0caac202d99db2089d72d7bee86",
+          "arm": "B1",
+          "lookup": 2,
+          "prompt": "math",
+          "generated": 512,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 510.29 ms (352.7 tok/s)",
+          "decode": "DECODE  512 tok in 18465.85 ms (27.67 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=491, tok/step=1.04, accept=20/123 (16.3%), mode=lossless]",
+          "sha256": "8072613ff6c5ee984428cc502cf118f974fe637975dcc8581cc84f9c98e2f71f",
+          "arm": "B1",
+          "lookup": 2,
+          "prompt": "prose",
+          "generated": 512,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 513.70 ms (366.0 tok/s)",
+          "decode": "DECODE  512 tok in 16921.61 ms (30.20 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=430, tok/step=1.19, accept=81/235 (34.5%), mode=lossless]",
+          "sha256": "3d8dc8241e4d5d8740e525bae3946aea1a7214dee1980ef09e3287eac5d6c78e",
+          "arm": "B2",
+          "lookup": 2,
+          "prompt": "code",
+          "generated": 512,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 559.44 ms (364.7 tok/s)",
+          "decode": "DECODE  512 tok in 15309.61 ms (33.38 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=379, tok/step=1.35, accept=132/273 (48.4%), mode=lossless]",
+          "sha256": "407a656576670dc07d8cf4f6787b98be5660d0caac202d99db2089d72d7bee86",
+          "arm": "B2",
+          "lookup": 2,
+          "prompt": "math",
+          "generated": 512,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 510.67 ms (352.5 tok/s)",
+          "decode": "DECODE  512 tok in 18473.38 ms (27.66 tok/s) [kv=f16, tp=1, slots=1, lookup=2, steps=491, tok/step=1.04, accept=20/123 (16.3%), mode=lossless]",
+          "sha256": "8072613ff6c5ee984428cc502cf118f974fe637975dcc8581cc84f9c98e2f71f",
+          "arm": "B2",
+          "lookup": 2,
+          "prompt": "prose",
+          "generated": 512,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 188,
+          "prefill": "PREFILL 188 tok in 512.93 ms (366.5 tok/s)",
+          "decode": "DECODE  512 tok in 18490.99 ms (27.64 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "3d8dc8241e4d5d8740e525bae3946aea1a7214dee1980ef09e3287eac5d6c78e",
+          "arm": "A2",
+          "lookup": 0,
+          "prompt": "code",
+          "generated": 512,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 204,
+          "prefill": "PREFILL 204 tok in 559.78 ms (364.4 tok/s)",
+          "decode": "DECODE  512 tok in 18497.47 ms (27.63 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "407a656576670dc07d8cf4f6787b98be5660d0caac202d99db2089d72d7bee86",
+          "arm": "A2",
+          "lookup": 0,
+          "prompt": "math",
+          "generated": 512,
+          "exact": true
+        },
+        {
+          "prompt_tokens": 180,
+          "prefill": "PREFILL 180 tok in 513.01 ms (350.9 tok/s)",
+          "decode": "DECODE  512 tok in 18494.53 ms (27.63 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "sha256": "8072613ff6c5ee984428cc502cf118f974fe637975dcc8581cc84f9c98e2f71f",
+          "arm": "A2",
+          "lookup": 0,
+          "prompt": "prose",
+          "generated": 512,
+          "exact": true
+        }
+      ]
+    }
+  ]
+}

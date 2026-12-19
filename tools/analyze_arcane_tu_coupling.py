@@ -30,6 +30,7 @@ OWNERS = {
     "other_models": ("dense", "gemma4"),
     "mla_moe": ("mla_moe", "deepseek41"),
     "lfm3": ("lfm3",),
+    "muse": ("muse",),
 }
 TUS = (*(f"{MODELS}{name}_tu.cpp" for name in OWNERS), MAIN)
 KERNEL_DIRS = ("dpas", "moe", "attention", "ssm", "norm_hc", "quant", "sampling")
@@ -99,6 +100,11 @@ def directives(source: str) -> Iterator[tuple[str, str]]:
 def boundary(tu: str, parent: str, child: str) -> str | None:
     """Check ownership of a reachable edge, including indirect dependencies."""
     name = posixpath.basename(child)
+    # The Muse graph shares only these standalone layout and kernel headers with Dense/Gemma.
+    if (tu == MODELS + "muse_tu.cpp" and parent == MODELS + "muse_glimmer_graph.hpp"
+            and child in {MODELS + h for h in ("dense_tp_layout.hpp", "gemma4_swa_kv_ring.hpp",
+                                               "gemma4_ple_ops.hpp", "gemma4_softcap_argmax.hpp")}):
+        return None
     if child.endswith(".cpp"):
         return "included implementation file"
     if (child.startswith(MODELS) or name.endswith("_graph.hpp")) and child not in SHARED_MODELS:

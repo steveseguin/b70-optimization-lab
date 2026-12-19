@@ -1465,6 +1465,32 @@ class InklingStreamSplitter:
         return self._route(rem)
 
 
+class MuseStreamSplitter(InklingStreamSplitter):
+    """Reuse the streaming marker scanner for ATEM's per-message recipients."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kind = "head"  # The prompt already includes <|start|>assistant.
+        self.header = ""
+
+    def _route(self, text: str) -> tuple[str, str]:
+        if self.kind == "head":
+            self.header += text
+            if len(self.header) > 64:
+                self.kind = None
+        return (text if self.kind == "think" else "", text if self.kind == "text" else "")
+
+    def _marker(self, m: str) -> None:
+        if m == "<|start|>":
+            self.header = ""
+            self.kind = "head"
+        elif m == "<|message|>" and self.kind == "head":
+            recipient = self.header.removeprefix("assistant").strip()
+            self.kind = {"to=self": "think", "to=commentary": "text", "to=user": "text", "": "text"}.get(recipient)
+        elif m in ("<|eom|>", "<|eot|>", "<|end_of_text|>"):
+            self.kind = None
+
+
 def inkling_marker_ids(tok: Any, worker: Any = None) -> dict[int, str]:
     """Token id -> marker string for the Inkling structural markers that encode to one special token."""
     out: dict[int, str] = {}
@@ -1903,7 +1929,7 @@ def parse_replica_card_groups(
 # and the engine's native text-chat encoder (@@READY native_text_chat=lfm2).
 LFM_NATIVE_ARCHS = ("lfm3", "lfm2", "lfm2moe")
 NATIVE_THINKING_FAMILIES = ("lfm3", "lfm2", "minicpm5")
-NATIVE_TEXT_CHAT_FAMILIES = NATIVE_THINKING_FAMILIES + ("smollm",)
+NATIVE_TEXT_CHAT_FAMILIES = NATIVE_THINKING_FAMILIES + ("smollm", "muse-glimmer")
 
 
 def lfm2_template_opens_think(template: str) -> bool:
@@ -2442,7 +2468,7 @@ def _parse_strict_bool(value: Any, field: str) -> bool:
     raise ChatRequestError(f"Unsupported boolean value for {field!r}: {value!r}")
 
 
-def _resolve_reasoning_effort(req: dict[str, Any]) -> str:
+def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str:
     """Wave-8G Qwen4 (qwen4exp) effort: off | low | high | xhigh, rendered as the official system turn.
 
     enable_thinking=False -> off; enable_thinking=True -> the explicit effort if it is not off, else high;
@@ -2460,7 +2486,8 @@ def _resolve_reasoning_effort(req: dict[str, Any]) -> str:
         reasoning = req.get("reasoning")
         if isinstance(reasoning, dict) and reasoning.get("effort") is not None:
             raw_effort = reasoning.get("effort")
-    effort = normalize_reasoning_effort(raw_effort)
+    # ATEM keeps medium distinct and defaults to xhigh. Its lowest strength is low.
+    effort = "medium" if muse and str(raw_effort).strip().lower() == "medium" else normalize_reasoning_effort(raw_effort)
 
     thinking: Any = None
     if "enable_thinking" in ctk:
@@ -2470,8 +2497,10 @@ def _resolve_reasoning_effort(req: dict[str, Any]) -> str:
     if thinking is not None:
         # An explicit enable_thinking wins on conflict (as _resolve_thinking always let it).
         if not _parse_strict_bool(thinking, "enable_thinking"):
-            return "off"
+            return "low" if muse else "off"
         return effort if effort not in (None, "off") else "high"
+    if muse:
+        return "low" if effort == "off" else effort or "xhigh"
     if effort is not None:
         return effort
     return "off"
@@ -3201,7 +3230,7 @@ def validate_p2p_mode(p2p: str | None) -> None:
 
 # Wave-18H: architectures whose b70_engine keeps a 16-bit KV cache in every mode. A balanced launch without --kv must
 # not default them to Q8_0 (b70_engine refuses an explicit Q8_0 KV for them), and /health must report f16.
-FP16_KV_ONLY_ARCHS = ("deepseek41",)
+FP16_KV_ONLY_ARCHS = ("deepseek41", "muse-glimmer")
 # DeepSeek-V4.1-Flash: one engine expert-parallel over 1..8 cards, one sequence, lossless, balanced,
 # or speed (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
 DEEPSEEK41_MAX_CARDS = 8
@@ -5240,11 +5269,17 @@ class EngineWorker:
         return out
 
     def encode_native_text_chat(
-        self, messages: list[dict[str, Any]], thinking: bool, helper: Any = None
+        self, messages: list[dict[str, Any]], thinking: bool, helper: Any = None, *, effort: str | None = None
     ) -> tuple[list[int], list[int]]:
         can_think = self.native_text_chat in NATIVE_THINKING_FAMILIES
         fields = ["TC", str(int(can_think and thinking))]
-        roles = ("system", "user", "assistant", "developer") if self.native_text_chat == "minicpm5" else ("system", "user", "assistant")
+        if self.native_text_chat == "muse-glimmer" and effort is not None:
+            if effort not in ("low", "medium", "high", "xhigh"):
+                raise ChatRequestError("Invalid Muse reasoning effort")
+            fields[1] = effort
+        roles = ("system", "user", "assistant")
+        if self.native_text_chat in ("minicpm5", "muse-glimmer"):
+            roles += ("developer",)
         for message in messages:
             if not isinstance(message, dict) or message.get("role") not in roles:
                 raise ChatRequestError("Native chat received an unsupported text turn role")
@@ -8445,7 +8480,7 @@ def make_http_handler(
         arch = primary_eng.arch
         chat = bool(live) and (arch not in LFM_NATIVE_ARCHS or bool(native))
         if native:
-            thinking = (native in NATIVE_THINKING_FAMILIES and
+            thinking = native == "muse-glimmer" or (native in NATIVE_THINKING_FAMILIES and
                         not (native == "lfm2" and lfm2_template_opens_think(chat_template or "")))
         else:
             thinking = arch in INKLING2_ARCHS or arch == "deepseek41" or (
@@ -9030,6 +9065,7 @@ def make_http_handler(
                 # Constrained output is literal JSON. Even a complete tool call or
                 # reasoning delimiter inside a string is ordinary answer content.
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS and json_cmd is None
+                muse_chat = is_chat and eng.arch == "muse-glimmer" and json_cmd is None
                 started_in_think = False
                 native_stops: list[int] = []
                 native_chat = getattr(eng, "native_text_chat", "")
@@ -9060,11 +9096,10 @@ def make_http_handler(
                         if json_cmd is None:
                             started_in_think = _resolve_thinking(native_chat, req, model_name) or opens_think
                         cpu_helper = getattr(tok, "cpu_helper", None)
-                        prompt_ids, native_stops = (
-                            eng.encode_native_text_chat(messages, started_in_think, helper=cpu_helper)
-                            if cpu_helper is not None
-                            else eng.encode_native_text_chat(messages, started_in_think)
-                        )
+                        chat_options = {"helper": cpu_helper} if cpu_helper is not None else {}
+                        if native_chat == "muse-glimmer":
+                            chat_options["effort"] = _resolve_reasoning_effort(req, muse=True)
+                        prompt_ids, native_stops = eng.encode_native_text_chat(messages, started_in_think, **chat_options)
                         if json_cmd is not None and opens_think:
                             # LFM2.5 appends <think> even with TC 0. Close it in the
                             # prompt so the first constrained token starts the answer.
@@ -9114,7 +9149,10 @@ def make_http_handler(
                         prompt_ids = tok.encode(prompt_str, parse_special=True, worker=eng)
                     else:
                         prompt_ids = tok.encode(prompt_str, parse_special=True)
-                    if eng.arch.startswith("qwen") or (json_cmd is not None and native_chat):
+                    if eng.arch == "muse-glimmer":
+                        prompt_ids.insert(0, 200000)  # The E pipe encodes fragments without BOS.
+                        stop_strs = ["<|eot|>", "<|end_of_text|>"]
+                    elif eng.arch.startswith("qwen") or (json_cmd is not None and native_chat):
                         stop_strs = ["<|im_end|>", "<|endoftext|>"]
                     elif json_cmd is not None:
                         # Raw completions have no chat prompt to supply end-of-turn IDs.
@@ -9297,6 +9335,7 @@ def make_http_handler(
 
                     utf8_dec = Utf8StreamDecoder()
                     think_split: Any = (
+                        MuseStreamSplitter() if muse_chat else
                         InklingStreamSplitter(tool_parser is not None) if inkling_chat else ThinkStreamSplitter(started_in_think)
                     )
                     frame_buf: list[bytes] = []
@@ -9492,8 +9531,15 @@ def make_http_handler(
                     usage_obj = usage_for(gen_n)
                     if is_chat:
                         msg: dict[str, Any] = {"role": "assistant", "content": full_text}
-                        if inkling_chat:
-                            reasoning, content = split_inkling_output(full_text, tool_parser is not None)
+                        if inkling_chat or muse_chat:
+                            if muse_chat:
+                                splitter = MuseStreamSplitter()
+                                reasoning, content = splitter.push(full_text)
+                                r_tail, c_tail = splitter.flush()
+                                reasoning += r_tail
+                                content += c_tail
+                            else:
+                                reasoning, content = split_inkling_output(full_text, tool_parser is not None)
                             msg["content"] = content
                             if reasoning:
                                 msg["reasoning_content"] = reasoning

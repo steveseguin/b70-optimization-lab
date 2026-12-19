@@ -1,5 +1,9 @@
 # Current Workspace State
 
+- Dec 19 (UTC) **[Muse Glimmer 1.5 Stage 1](notes/2026-12-19-muse-glimmer-15-stage1.md)** runs text on one B70. The installed Arcane build passed regular and streaming chat, sampling, prompt lookup and two wraps of the sliding window. The full BF16 model, assistant, GGUF target, projector and drafter are verified locally. Vision, learned drafting and multi-card execution remain disabled for Muse.
+  - On the six-card host, `b70-lab run muse15 --quality lossless --lookup 2` selects the tested checkout. The regular `b70` installation is unchanged. The CLI returned 42 for six times seven and shut down. No test server remains.
+  - Prompt lookup at depth 2 reproduced every output ID on the three prompts. It improved mean decode by 16.2% over 128 tokens and 9.9% over 512 tokens. Longer prose was essentially flat. Lookup remains opt-in.
+  - Arcane matched the top choice at 251 of 256 positions with either CPU attention setting in llama.cpp. Three differences persisted across both settings. Check those positions before extending the graph. A separate llama.cpp SYCL reference process crashed before comparison. The card passed the follow-up XPU check and the kernel journal showed no new GPU faults.
 - Dec 19 (UTC) **[DeepSeek Wave-23K confirmation](data/2026-12-19-w23k-auto-confirmation.json)** on the rebuilt engine. Cold four-card IQ2 automatically raised the DSpark share from 0.639 to 0.650. Warm six-card Q3 stayed at 0.641. Both reproduced the saved Lossless token digests and first output after 512 prompt tokens. No GPU faults. The original cold IQ2 figures below used equivalent manual settings.
 
 - Dec 19 (UTC): **Wave-23K (`Z211`, `arcane-v2.3k`, 100% `DeepSeek-V4.1-Flash-1214`): Balanced-only auto DDTree + cold probation up to 64 with the `#525` host-RAM guard + probation-aware DSpark bands (`+2.4%` 6x Lossless, `+19.6%..+21.4%` cold offload, `TOTAL_NEW_GPU_FAULTS=0`):**

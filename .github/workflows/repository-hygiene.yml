@@ -660,6 +660,9 @@ jobs:
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py
+      - name: Test Arcane Muse Glimmer 1.5 text graph and ATEM tokenizer on CPU
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_muse_glimmer_stage1_cpu.py
       - name: Test native vision and managed helper planning
         working-directory: cli
         timeout-minutes: 2

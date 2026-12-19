@@ -24,21 +24,32 @@ struct Gemma4ArgmaxPick {
     float val = 0.0f;
 };
 
-inline Gemma4ArgmaxPick gemma4_softcap_argmax_ref(const float* logits, int V, float cap) noexcept {
+// The Gemma path retains its exact division. Muse's two ggml_scale operations round
+// the pre-scaled logit first, then multiply by the FP32 reciprocal of the cap.
+inline float gemma4_softcap_value(float raw, float cap, float pre_scale = 1.0f) noexcept {
+    const float scaled = pre_scale == 1.0f ? raw : raw * pre_scale;
+    if (!(cap > 0.0f)) return scaled;
+    const float input = pre_scale == 1.0f ? raw / cap : scaled * (1.0f / cap);
+#ifdef __SYCL_DEVICE_ONLY__
+    return cap * sycl::tanh(input);
+#else
+    return cap * std::tanh(input);
+#endif
+}
+
+inline Gemma4ArgmaxPick gemma4_softcap_argmax_ref(const float* logits, int V, float cap,
+                                                 float pre_scale = 1.0f) noexcept {
     if (!logits || V <= 0) return {0, -1e38f};
     float best_v = -1e38f;
     int32_t best_i = 0;
     for (int i = 0; i < V; ++i) {
-        const float raw = logits[i];
-        const float v = (cap > 0.0f) ? (cap * std::tanh(raw / cap)) : raw;
+        const float v = gemma4_softcap_value(logits[i], cap, pre_scale);
         if (v > best_v) {
             best_v = v;
             best_i = i;
         }
     }
-    const float raw_win = logits[best_i];
-    const float val_win = (cap > 0.0f) ? (cap * std::tanh(raw_win / cap)) : raw_win;
-    return {best_i, val_win};
+    return {best_i, gemma4_softcap_value(logits[best_i], cap, pre_scale)};
 }
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -46,7 +57,7 @@ inline Gemma4ArgmaxPick gemma4_softcap_argmax_ref(const float* logits, int V, fl
 struct Gemma4SoftcapArgmaxPartKernel {
     const float* logits;
     int V;
-    float cap;
+    float cap, pre_scale;
     float* part_vals;
     int32_t* part_ids;
     sycl::local_accessor<float, 1> smax;
@@ -69,21 +80,11 @@ struct Gemma4SoftcapArgmaxPartKernel {
         float best_v = -1e38f;
         int32_t best_i = 0;
         constexpr int kStep = kGemma4ArgmaxParts * kGemma4ArgmaxWg;
-        if (cap > 0.0f) {
-            for (int i = part * kGemma4ArgmaxWg + tid; i < V; i += kStep) {
-                const float v = cap * sycl::tanh(lb[i] / cap);
-                if (v > best_v) {
-                    best_v = v;
-                    best_i = i;
-                }
-            }
-        } else {
-            for (int i = part * kGemma4ArgmaxWg + tid; i < V; i += kStep) {
-                const float v = lb[i];
-                if (v > best_v) {
-                    best_v = v;
-                    best_i = i;
-                }
+        for (int i = part * kGemma4ArgmaxWg + tid; i < V; i += kStep) {
+            const float v = gemma4_softcap_value(lb[i], cap, pre_scale);
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
             }
         }
 
@@ -114,7 +115,7 @@ struct Gemma4SoftcapArgmaxFoldKernel {
     const float* part_vals;
     const int32_t* part_ids;
     int V;
-    float cap;
+    float cap, pre_scale;
     int32_t* out_ids;
     float* out_vals;
     sycl::local_accessor<float, 1> smax;
@@ -151,7 +152,7 @@ struct Gemma4SoftcapArgmaxFoldKernel {
             if (out_vals != nullptr) {
                 const size_t clamped = (win >= 0 && win < V) ? static_cast<size_t>(win) : 0u;
                 const float raw = logits[static_cast<size_t>(b) * static_cast<size_t>(V) + clamped];
-                out_vals[b] = (cap > 0.0f) ? (cap * sycl::tanh(raw / cap)) : raw;
+                out_vals[b] = gemma4_softcap_value(raw, cap, pre_scale);
             }
         }
     }
@@ -159,7 +160,7 @@ struct Gemma4SoftcapArgmaxFoldKernel {
 
 inline void launch_gemma4_softcap_argmax(
     sycl::queue& q, const float* logits, int B, int V, float cap,
-    float* part_vals, int32_t* part_ids, int32_t* out_ids, float* out_vals = nullptr
+    float* part_vals, int32_t* part_ids, int32_t* out_ids, float* out_vals = nullptr, float pre_scale = 1.0f
 ) {
     if (B <= 0 || V <= 0) return;
     prof_emit(q.submit([&](sycl::handler& h) {
@@ -167,14 +168,14 @@ inline void launch_gemma4_softcap_argmax(
         sycl::local_accessor<int32_t, 1> sidx(kGemma4ArgmaxWg, h);
         h.parallel_for(
             sycl::nd_range<1>(static_cast<size_t>(B) * kGemma4ArgmaxParts * kGemma4ArgmaxWg, kGemma4ArgmaxWg),
-            Gemma4SoftcapArgmaxPartKernel{logits, V, cap, part_vals, part_ids, smax, sidx});
+            Gemma4SoftcapArgmaxPartKernel{logits, V, cap, pre_scale, part_vals, part_ids, smax, sidx});
     }));
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> smax(kGemma4ArgmaxParts, h);
         sycl::local_accessor<int32_t, 1> sidx(kGemma4ArgmaxParts, h);
         h.parallel_for(
             sycl::nd_range<1>(static_cast<size_t>(B) * kGemma4ArgmaxParts, kGemma4ArgmaxParts),
-            Gemma4SoftcapArgmaxFoldKernel{logits, part_vals, part_ids, V, cap, out_ids, out_vals, smax, sidx});
+            Gemma4SoftcapArgmaxFoldKernel{logits, part_vals, part_ids, V, cap, pre_scale, out_ids, out_vals, smax, sidx});
     }));
 }
 
