@@ -1,0 +1,69 @@
+name: Wave 23 budget and post-only compatibility
+on:
+  push:
+    branches: [dot/proof-wave23-budget-postonly-1219]
+    paths: [.github/workflows/wave23-budget-postonly-proof.yml]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          path: work
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/include/
+            arcane/src/models/
+            arcane/tests/arcane_include.py
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.cpp
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.py
+            arcane/tests/test_dsv41_w22u_graph_plan_cpu.cpp
+            arcane/tests/test_dsv41_w22u_graph_plan_cpu.py
+            arcane/tests/test_dsv41_expert_tier_cpu.cpp
+            arcane/tests/test_dsv41_expert_tier_cpu.py
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 17ec13b83ddec118e28ab3feb4780e985f228456
+          persist-credentials: false
+          path: base
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/src/models/deepseek41_graph.hpp
+            arcane/include/runtime/dsv41_expert_tier.hpp
+            arcane/tests/test_dsv41_w22u_graph_plan_cpu.cpp
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 9fa1a8ef3c9330b6fe643f4278922d9c28e62609
+          persist-credentials: false
+          path: budget
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/src/models/deepseek41_graph.hpp
+            arcane/include/runtime/dsv41_expert_tier.hpp
+            arcane/tests/test_dsv41_w22u_graph_plan_cpu.cpp
+      - name: Compose pinned product files in the runner
+        run: |
+          set -eu
+          test "$(git -C base rev-parse HEAD)" = '17ec13b83ddec118e28ab3feb4780e985f228456'
+          test "$(git -C budget rev-parse HEAD)" = '9fa1a8ef3c9330b6fe643f4278922d9c28e62609'
+          test "$(git hash-object work/arcane/src/models/deepseek41_graph.hpp)" = 'd572900dcd27e753db20737430c6d44cb0df39d8'
+          test "$(git hash-object work/arcane/tests/test_dsv41_w21s_causal_cone_cpu.cpp)" = 'ffe334a81fff6951a94bf91ee1e9f50c48213e80'
+          test "$(git hash-object work/arcane/tests/test_dsv41_w21s_causal_cone_cpu.py)" = 'a71059af89be2cd14c47542ad6506ce0374791d0'
+          test "$(git hash-object budget/arcane/src/models/deepseek41_graph.hpp)" = '629cf7dd6a6e8bb4a5c488d1cc30a9f4ebf5eef0'
+          test "$(git hash-object budget/arcane/include/runtime/dsv41_expert_tier.hpp)" = '8f0b0f7367623d5f1c4dde70573d36d55e84d2c8'
+          test "$(git hash-object budget/arcane/tests/test_dsv41_w22u_graph_plan_cpu.cpp)" = 'bc9c32a2e76923f10aef319f52fdec97bf8d3a06'
+          for file in arcane/src/models/deepseek41_graph.hpp arcane/include/runtime/dsv41_expert_tier.hpp arcane/tests/test_dsv41_w22u_graph_plan_cpu.cpp; do
+            git merge-file -p "work/$file" "base/$file" "budget/$file" > "$RUNNER_TEMP/composed"
+            cp "$RUNNER_TEMP/composed" "work/$file"
+            echo "PIN $(git hash-object "work/$file") $file"
+          done
+      - name: Run resident prefill and offload allocation oracles together
+        working-directory: work
+        run: |
+          env -u B70_MOE_HOST_GB python3 -B arcane/tests/test_dsv41_w22u_graph_plan_cpu.py
+          python3 -B arcane/tests/test_dsv41_expert_tier_cpu.py
+          python3 -B arcane/tests/test_dsv41_w21s_causal_cone_cpu.py
