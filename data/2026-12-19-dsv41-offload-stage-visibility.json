@@ -1,0 +1,1113 @@
+{
+ "question": "Why did the six-card DeepSeek 1214 UD-Q3_K_XL Lossless suite fail on bug-report-synthesis at token 208?",
+ "model": {
+  "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+  "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+  "quant": "UD-Q3_K_XL",
+  "draft": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf (unused: target-only workers)"
+ },
+ "setup": {
+  "cards": 6,
+  "context": 8192,
+  "kv": "FP16",
+  "flags": "--embed-host --moe-host-gb auto --xeh off",
+  "mode": "Lossless, target-only, fresh worker each, no prompt reuse",
+  "tasks": "incident-retrospective, code-review, customer-email, sql-debugging, release-plan, benchmark-analysis, architecture-tradeoff, bug-report-synthesis (suite order), 512 tokens each",
+  "trace": "B70_DSV41_SERIAL_TRACE: per step the compressed layer-20 rows (FP16) and all 129,280 scores (FP32)",
+  "trace_bytes_per_worker": 2010012160
+ },
+ "suite_failure": {
+  "task": "bug-report-synthesis",
+  "token": 208,
+  "serial1": [
+   3077,
+   9709,
+   69717
+  ],
+  "assisted1": [
+   3077,
+   666,
+   2136,
+   69717
+  ],
+  "note": "serial1 was the outlier: every later worker gave 666, 2136"
+ },
+ "clean_default_trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+ "arms": [
+  {
+   "label": "default",
+   "description": "Suite engine, default",
+   "engine_sha256": "60c3fc1e4d28d8cdff1382bb9375cc86ccb4042c1a5ea5cbc4f9cdb5cda3a60b",
+   "engine_source": "5a60566218bc",
+   "env": [],
+   "workers": [
+    {
+     "worker": 0,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 174,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 1,
+     "trace_sha256": "88844eb3cc6c9fa5a6ad23cb574519b117d7a3d0487e71af62d91958f1cb7375",
+     "equals_clean_default": false,
+     "first_byte_differing_from_worker0": 494752000,
+     "seconds_first_to_last_task": 175,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 2,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 177,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    }
+   ],
+   "workers_differing_from_clean": 1
+  },
+  {
+   "label": "nop2p",
+   "description": "Suite engine, card-to-card transfers off",
+   "engine_sha256": "60c3fc1e4d28d8cdff1382bb9375cc86ccb4042c1a5ea5cbc4f9cdb5cda3a60b",
+   "engine_source": "5a60566218bc",
+   "env": [
+    "B70_DSV41_EP_P2P=0"
+   ],
+   "workers": [
+    {
+     "worker": 0,
+     "trace_sha256": "95d0e403b57fa8d30aa54437dfa70ac148a2b4ec6deaa2fbf1644ef983cae5cd",
+     "equals_clean_default": false,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 185,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 1,
+     "trace_sha256": "a18482374b7c76da8aafa6eef15b95d6a27094bd03bfbdaf71910e1c69e87710",
+     "equals_clean_default": false,
+     "first_byte_differing_from_worker0": 586600960,
+     "seconds_first_to_last_task": 187,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 2,
+     "trace_sha256": "3c6ba6c556a48444f87b66b726a41eeb3c2b3c2ae7116ee57961a0792eecadbd",
+     "equals_clean_default": false,
+     "first_byte_differing_from_worker0": 135916800,
+     "seconds_first_to_last_task": 186,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 3,
+     "trace_sha256": "657bae971f0ca8c1ba90b8ac600a1eb2d823bcfeffa60ad38c7b1aed3bec05a7",
+     "equals_clean_default": false,
+     "first_byte_differing_from_worker0": 1285646080,
+     "seconds_first_to_last_task": 187,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 4,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": 1883522560,
+     "seconds_first_to_last_task": 185,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 5,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": 1883522560,
+     "seconds_first_to_last_task": 185,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    }
+   ],
+   "workers_differing_from_clean": 4
+  },
+  {
+   "label": "dep",
+   "description": "Test engine, compute queue waits on a copy-queue event",
+   "engine_sha256": "7a6523abfa9c636da70eda0accd8ba22ef210a3a6c257eb48c3bffb1c94b81c2",
+   "engine_source": "working tree: 5a60566218bc + the switch",
+   "env": [
+    "B70_DSV41_STAGE_ENGINE=dep"
+   ],
+   "workers": [
+    {
+     "worker": 0,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 174,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 1,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 177,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 2,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 175,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 3,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 175,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 4,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 176,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 5,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 174,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    }
+   ],
+   "workers_differing_from_clean": 0
+  },
+  {
+   "label": "compute",
+   "description": "Test engine, staging copies on the compute queue",
+   "engine_sha256": "7a6523abfa9c636da70eda0accd8ba22ef210a3a6c257eb48c3bffb1c94b81c2",
+   "engine_source": "working tree: 5a60566218bc + the switch",
+   "env": [
+    "B70_DSV41_STAGE_ENGINE=compute"
+   ],
+   "workers": [
+    {
+     "worker": 0,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 174,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 1,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 175,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 2,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 175,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 3,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 176,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 4,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 174,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    },
+    {
+     "worker": 5,
+     "trace_sha256": "7524a280df504beda2140b14c92b06ec3c8f5df81a7d3ff6233714840fa12633",
+     "equals_clean_default": true,
+     "first_byte_differing_from_worker0": null,
+     "seconds_first_to_last_task": 175,
+     "tasks": [
+      {
+       "task": "incident-retrospective",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "code-review",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "customer-email",
+       "tokens": 292,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "sql-debugging",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "release-plan",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "benchmark-analysis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "architecture-tradeoff",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": null
+      },
+      {
+       "task": "bug-report-synthesis",
+       "tokens": 512,
+       "first_id_diff_vs_suite_serial1": 208
+      }
+     ]
+    }
+   ],
+   "workers_differing_from_clean": 0
+  }
+ ]
+}

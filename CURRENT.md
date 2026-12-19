@@ -1,5 +1,7 @@
 # Current Workspace State
 
+- Dec 19 (UTC) **[DeepSeek 1214 with streamed experts](notes/2026-12-19-dsv41-offload-stage-visibility.md)** no longer changes scores at random. The six-card Q3 suite had failed on one token: a worker sometimes read a streamed expert before the copy engine's write was visible to the compute side, and kept the stale copy. A queued barrier fixed it. 12 of 12 test workers wrote identical score traces, against 5 of 9 before, at no measurable cost. The fix is on by default, and every published layout is being rerun with it.
+
 - Dec 19 (UTC) **[Glimmer 1.5 on two cards](notes/2026-12-19-muse-glimmer-15-verify.md)** kept the same answers for all 3,072 output IDs in a test with two proposed tokens at a time. Changing how the cards check them moved generation from 64.68 to 64.48 tokens/s (-0.32%). The change missed the speed target. The default still uses three proposals.
 
 - Dec 19 (UTC) **[Smaller reads for DeepSeek 1214](notes/2026-12-19-dsv41-single-miss.md)** helped four-card Q3. When just one expert is missing, Arcane can start copying it to the card sooner. Lossless generation changed by +6.07% on four-card Q3, +3.12% on two-card IQ2 and +2.81% on four-card IQ2. Outputs and bytes read matched. Try `B70_DSV41_TIER2_SPLIT_SINGLE=1` on fast NVMe. It is off by default.

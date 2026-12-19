@@ -1564,6 +1564,18 @@ class DeepSeek41Graph final : public ModelGraph {
 #else
     bool tier2_slice_par_ = false;
 #endif
+    // Streamed experts land in the staging bank through the copy engine. A host wait alone did not make those
+    // bytes reliably visible to the compute queue: about one six-card Q3 worker in three read a stale expert,
+    // and the promotion copy kept it in a probation slot (notes/2026-12-19-dsv41-offload-stage-visibility.md).
+    // The default adds a compute-queue barrier on a copy-queue event. Diagnostics only:
+    // B70_DSV41_STAGE_ENGINE=nodep restores the host wait alone, =compute stages on the compute queue.
+    int stage_engine_ = [] {
+        const char* v = std::getenv("B70_DSV41_STAGE_ENGINE");
+        if (!v || !*v || std::strcmp(v, "dep") == 0) return 2;
+        if (std::strcmp(v, "nodep") == 0) return 0;
+        if (std::strcmp(v, "compute") == 0) return 1;
+        throw std::invalid_argument("DeepSeek41: B70_DSV41_STAGE_ENGINE must be dep, nodep or compute");
+    }();
     uint64_t xeh_model_hash_ = 0;
     std::string xeh_save_path_;
     bool xeh_save_lenient_ = false;
@@ -3148,7 +3160,8 @@ class DeepSeek41Graph final : public ModelGraph {
         off.ex_sub_out = d.alloc_dev<float>(size_t(max_chunk) * dsv41_graph_detail::kTopK * dsv41_graph_detail::kEmbd);
         // Wave-22V: misses stream on the hardware copy engine (in-order, same context; a plain in-order queue
         // where the BCS interop is unavailable) while the compute queue runs the previous batch.
-        off.bcs_q.emplace(make_bcs_copy_queue(d, false));
+        if (stage_engine_ == 1) off.bcs_q.emplace(d.q);
+        else off.bcs_q.emplace(make_bcs_copy_queue(d, false));
     }
 
     // Wave-22W Stage 3: routed-bank formats. An MXFP4 gate or up needs MXFP4 gate, up and down (the grouped MXFP4
@@ -5397,6 +5410,8 @@ private:
                                              std::to_string(rc) + ")");
                 }
                 bcs.wait_and_throw();   // Tier 1 and every slice copy are in VRAM before the compute queue reads them
+                // The host wait orders the copies, but the compute queue must also wait on a copy-queue event.
+                if (stage_engine_ == 2) q.ext_oneapi_submit_barrier({bcs.ext_oneapi_submit_barrier()});
                 for (auto [w, base] : {std::pair{&staged.gate, bk.g}, std::pair{&staged.up, bk.u},
                                        std::pair{&staged.down, bk.d}}) {
                     w->ptr = base;
