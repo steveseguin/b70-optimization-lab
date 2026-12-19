@@ -18,12 +18,13 @@
 //       cone      = production rule: exact in both FFN models, every length and width;
 //       overrun   = cone plus random extra blocks: exact (running more blocks never hurts);
 //       row_cone  = row-level cone (block b keeps positions >= L - 128 - 127 * (39 - b)): exact only with the
-//                   row-independent FFN, breaks with the coupled FFN (why production does not use it);
+//                   row-independent FFN, breaks with the coupled FFN (so it needs a guard);
 //       row_cone+1 and cone-1 (one step too aggressive): must break (the constants are tight).
 //     Also multi-turn: prefill, 5 decode steps, a second prefill at pos > 0, and a HostPrefixCache-style restore into
 //     a fresh state with scrambled per-pass buffers, then a different continuation.
 // (c) Skipped block-row work at 2K..1M prompts, widths 512 / 256 / 128 (work share, not a speed claim).
 
+#include "../include/runtime/deepseek41_speed_cone.hpp"
 #include <algorithm>
 #include <array>
 #include <cinttypes>
@@ -50,6 +51,7 @@ namespace {
 
 using u64 = uint64_t;
 using b70::dsv41_graph_detail::causal_cone_blocks;
+using b70::dsv41_graph_detail::row_cone_blocks;
 constexpr int kL = 40, kSwa = 128, kCand = 20, kTap0 = 37, kMaxW = 512;
 
 int g_checks = 0, g_failures = 0;
@@ -281,6 +283,8 @@ void prefill(State& s, const int32_t* tokens, int n, int width, Policy policy, F
                     const int start = Lend - kSwa - (kSwa - 1) * (kL - 1 - b) + (policy == Policy::row_cone_tight);
                     if (last >= start) nb = b + 1;
                 }
+                if (policy == Policy::row_cone && nb != row_cone_blocks(rem))
+                    throw std::logic_error("Row bound differs from independent schedule");
                 if (head_rows || tap_first < M) nb = kL;
                 break;
             }
@@ -354,6 +358,47 @@ bool scenario(int n, int width, Policy policy, Ffn ffn, u64 seed, std::string& w
     return true;
 }
 
+void test_mixed_row_schedule() {
+    using b70::dsv41_speed_cone::build_causal_cone_chunks;
+    check(row_cone_blocks(0) == 40 && row_cone_blocks(127) == 40 && row_cone_blocks(128) == 39,
+          "first window boundary");
+    check(row_cone_blocks(2413) == 22 && row_cone_blocks(2414) == 21 &&
+          row_cone_blocks(std::numeric_limits<int64_t>::max()) == 21, "last suffix boundary");
+    std::mt19937_64 rng(41);
+    for (int n : {639, 640, 2925, 2926, 3053, 4096, 8192, 8203}) {
+        const auto chunks = build_causal_cone_chunks(n, 512, true);
+        std::vector<int32_t> tokens(size_t(n) + 256);
+        for (auto& t : tokens) t = int32_t(rng() % 97);
+        for (int prefix : {0, 193}) {
+            State ref;
+            ref.scramble(rng());
+            if (prefix) pass(ref, tokens.data(), prefix, 1, prefix - kSwa, kL, Ffn::independent);
+            State cand = ref;
+            cand.scramble(rng());
+            int old_work = 0, new_work = 0;
+            for (auto [start, end, blocks] : chunks) {
+                const int m = end - start, rem = n - end;
+                const int taps = std::clamp(m + rem - kSwa, 0, m);
+                const int nb = rem < kSwa ? kL : row_cone_blocks(rem);
+                const auto* t = tokens.data() + prefix + start;
+                pass(ref, t, m, int(rem == 0), taps, kL, Ffn::independent);
+                pass(cand, t, m, int(rem == 0), taps, nb, Ffn::independent);
+                old_work += blocks * m;
+                new_work += nb * m;
+            }
+            if (n == 4096) check(old_work == 139264 && new_work == 111616, "P4096 work");
+            std::string why;
+            check(same(ref, cand, why), "mixed prefill state");
+            for (int i = 0; i < 5; ++i) {
+                const int32_t t = tokens[size_t(n + prefix + i)];
+                decode(ref, t, Ffn::independent);
+                decode(cand, t, Ffn::independent);
+                check(same(ref, cand, why), "mixed prefill continuation");
+            }
+        }
+    }
+}
+
 void test_oracle() {
     const std::vector<int> lengths = {100, 129, 640, 2540, 2541, 2542, 3000, 8192, 10241, 12000};
     const std::vector<int> widths = {512, 257, 128, 127, 64, 17};
@@ -420,6 +465,7 @@ void report_work() {
 int main() {
     test_schedule();
     test_oracle();
+    test_mixed_row_schedule();
     report_work();
     std::printf("CPU checks=%d failures=%d\n", g_checks, g_failures);
     if (g_failures) return 1;

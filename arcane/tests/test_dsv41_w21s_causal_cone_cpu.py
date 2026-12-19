@@ -3,7 +3,7 @@
 
 The W21S-CONE region of deepseek41_graph.hpp is compiled verbatim into the C++ oracle (-O2 and ASan+UBSan). Source
 checks pin what the oracle models: the graph constants, the KV / indexer source lists, the cone guards and the
-dsv41_prefill width contract, and the window staging rules of all three MLA attention kernels. The two mla_moe_tu.cpp
+dsv41_prefill width contract, and the window staging rules of the MLA attention kernels. The two mla_moe_tu.cpp
 syntax targets (Xe2 BMG and Xe-LPG) run when icpx is installed and print SKIPPED otherwise. No GPU work.
 """
 import os
@@ -61,12 +61,16 @@ class DeepSeek41Wave21SCausalConeTests(unittest.TestCase):
                             r"attn_collapsed = run_block\(blocks\[size_t\(il\)\]")
         self.assertEqual(g.count("cone_width_ = int(width);"), 1)
         self.assertIn("g.cone_width_ = 0;", g)
-        self.assertIn("causal_cone_pf=%d\\n", g)
+        self.assertIn("causal_cone_pf=%d", g)
+        self.assertIn('env_flag("B70_DSV41_ROW_CONE_PREFILL", true)', g)
+        self.assertIn("if (row_cone_prefill_ && !balanced_mode_ && row_invariant && ep6_fast_)", g)
+        self.assertIn("return row_cone_blocks(prefill_future_tokens_);", g)
         # Per-pass state the cone relies on being rebuilt every run_forward.
         self.assertRegex(g, r"k_sel\.fill\(0\);\s*last_k_blk = 0;\s*last_commit20 = \{\};")
         # Every window kernel stages prev = min(pos0, 127) ring rows, reads len = min(128, pos + 1) rows per query
         # and writes back the last min(M, 128) rows: the oracle's model.
-        kernels = {"xe2_dsv41_attn.hpp": 1, "xe2_dsv41_mla_dpas.hpp": 1, "xe2_dsv41_mla_qtile.hpp": 1}
+        kernels = ("xe2_dsv41_attn.hpp", "xe2_dsv41_mla_dpas.hpp", "xe2_dsv41_mla_qtile.hpp",
+                   "xe2_dsv41_lossless_mla_fast.hpp")
         for name in kernels:
             k = (ATTN / name).read_text()
             self.assertIn("const int prev = std::min(pos0, kSwa - 1);", k, name)

@@ -251,6 +251,17 @@ constexpr int causal_cone_blocks(int64_t rem, int64_t width) noexcept {
     const int64_t steps = (future + g - 1) / g;
     return int(std::clamp<int64_t>(int64_t(kLayers) + 1 - steps, int64_t(kCandSource) + 1, kLayers));
 }
+
+// Lossless row-independent path. Block b >= 21 needs positions >= L - 128 - 127*(39-b)
+// to preserve the final rings and prediction. A whole chunk ending at L - rem - 1
+// intersects that suffix iff rem <= 127*(40-b). Rows before it can read stale
+// window state, so this bound is valid only when no row can affect another row's
+// projection or routed FFN. The compressed KV sources through block 20 always run.
+constexpr int row_cone_blocks(int64_t rem) noexcept {
+    if (rem <= 0) return kLayers;
+    const int64_t steps = 1 + (rem - 1) / (kSwa - 1);
+    return int(std::clamp<int64_t>(int64_t(kLayers) + 1 - steps, int64_t(kCandSource) + 1, kLayers));
+}
 // W21S-CONE-END
 static_assert(causal_cone_blocks(0, 512) == 40 && causal_cone_blocks(1, 512) == 40 &&
               causal_cone_blocks(513, 512) == 39 && causal_cone_blocks(19 * 512, 512) == 22 &&
@@ -1378,6 +1389,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-21S causal cone (dsv41_graph_detail::causal_cone_blocks). cone_width_ is dsv41_prefill's chunk width while
     // it runs and 0 otherwise, so a forward_chunk from any other caller runs all 40 blocks.
     bool causal_cone_prefill_ = env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true);
+    bool row_cone_prefill_ = env_flag("B70_DSV41_ROW_CONE_PREFILL", true);
     int cone_width_ = 0;
     uint64_t cone_skipped_blocks_ = 0, cone_skipped_rows_ = 0;
     int tap_first_ = 0, tap_rows_ = 0;   // this pass: chunk rows [tap_first_, tap_first_ + tap_rows_) feed the taps
@@ -5958,6 +5970,8 @@ private:
         using namespace dsv41_graph_detail;
         if (verify || head_rows || tap_rows_ || !causal_cone_prefill_ || cone_width_ <= 0 || M != cone_width_)
             return kLayers;
+        if (row_cone_prefill_ && !balanced_mode_ && row_invariant && ep6_fast_)
+            return row_cone_blocks(prefill_future_tokens_);
         if (cone_planned_blocks_ > 0) return std::clamp(cone_planned_blocks_, kCandSource + 1, kLayers);
         return causal_cone_blocks(prefill_future_tokens_, cone_width_);
     }

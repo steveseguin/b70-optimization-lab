@@ -1,5 +1,7 @@
 # Current Workspace State
 
+- Dec 19 (UTC) **[DeepSeek 1214 on six B70s](notes/2026-12-19-dsv41-row-cone.md)** now reads long prompts faster in Lossless mode when the model fits on the cards. IQ2 prompt speed improved by 14.1% at 2,048 tokens, 24.3% at 4,096 and 21.5% at 8,192. Every answer matched the full calculation. The separate fixed batch trial missed its target. The verified engine is installed for `b70-lab`.
+
 - Dec 19 (UTC) **[Muse Glimmer 1.5 on one B70](notes/2026-12-19-muse-glimmer-15-q4k.md)** now checks the model weights before selecting a faster decoder. In four fresh processes Lossless generation improved from 27.85 to 28.88 tokens/s and lookup at depth two improved from 30.63 to 32.07. Prompt speed was flat. All 6,144 benchmark IDs and 2,029 additional output IDs matched. Independent FP32 calculations also agreed on all 768 next tokens across code, math and prose.
 
 - Dec 19 (UTC) **[DeepSeek 1214 cold offload](notes/2026-12-19-dsv41-cold-cache.md)** keeps more recently used experts in GPU memory. On the six-card host, average Lossless generation improved 7.5% on four-card IQ2, 21.4% on two-card IQ2 and 12.2% on four-card Q3. Every tested output matched. On the two tighter setups the first prompt alone took longer, but the time including startup fell. A saved six-card Q3 profile kept the same placement.
