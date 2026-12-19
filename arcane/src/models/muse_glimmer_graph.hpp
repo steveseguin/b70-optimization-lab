@@ -479,9 +479,14 @@ private:
     // reduction order, so outputs and caches stay bitwise identical. They are
     // skipped under the test-only ring poison. B70_MUSE_FUSED=0 restores the
     // separate launches.
-    bool fused_small() const {
+    static bool fused_env() {
         static const bool on = env_flag("B70_MUSE_FUSED", true);
-        return on && ring_.poison == gemma4_ring::PoisonOld::Off;
+        return on;
+    }
+    bool fused_small() const { return fused_env() && ring_.poison == gemma4_ring::PoisonOld::Off; }
+    // Shared-launch Q4_K verification: the same per-row arithmetic as project().
+    bool fused_q4k(int M) const {
+        return fused_env() && uniform_q4k_ && verify_mode_on() && M <= 8 && verify_chunk_cap(M) == M;
     }
 
     // normed: the previous layer already wrote this layer's attention norm.
@@ -498,10 +503,16 @@ private:
         if (!normed) launch_rmsnorm(queue, a.x, w.attn_norm, a.norm, M, E, cfg_.rms_eps);
         // These four projections have identical M, K, source and tiling. On
         // the uniform prefill path they reuse one in-order activation split.
-        project(queue, w.wq, a.norm, a.q, M);
-        project(queue, w.wk, a.norm, a.k, M, true);
-        project(queue, w.wv, a.norm, a.v, M, true);
-        project(queue, w.gate, a.norm, a.gate, M, true);
+        if (fused_q4k(M)) {
+            const DevWeight* in[4] = {&w.wq, &w.wk, &w.wv, &w.gate};
+            float* const out[4] = {a.q, a.k, a.v, a.gate};
+            q4k_uniform::project4(queue, in, a.norm, out, M);
+        } else {
+            project(queue, w.wq, a.norm, a.q, M);
+            project(queue, w.wk, a.norm, a.k, M, true);
+            project(queue, w.wv, a.norm, a.v, M, true);
+            project(queue, w.gate, a.norm, a.gate, M, true);
+        }
         const int kv_pos = w.plan.window ? ring_pos : pos_;
         // The fused kernel rotates whole 128-value heads, as Glimmer does.
         if (fused && (!w.plan.uses_rope() || cfg_.rope_dim_swa == D)) {
@@ -559,9 +570,13 @@ private:
             launch_rmsnorm(queue, a.x, w.ffn_norm, a.norm, M, E, cfg_.rms_eps);
         }
         float* ff_gate = gather_ ? gather_->partial(r) : a.ff_gate;
-        project(queue, w.ff_gate, a.norm, ff_gate, M);
-        project(queue, w.up, a.norm, a.up, M, true);
-        launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
+        if (fused_q4k(M) && w.ff_gate.N == a.layout.ff_local) {
+            q4k_uniform::gate_up_swiglu(queue, w.ff_gate, w.up, a.norm, ff_gate, M);
+        } else {
+            project(queue, w.ff_gate, a.norm, ff_gate, M);
+            project(queue, w.up, a.norm, a.up, M, true);
+            launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
+        }
         if (gather_) {
             gather_->gather(r, queue, *ff_columns_, a.full, M);
             project(queue, w.down, a.full, gather_->partial(r), M);

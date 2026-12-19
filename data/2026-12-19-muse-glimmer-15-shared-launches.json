@@ -1,0 +1,998 @@
+{
+ "question": "Do shared launches for the Q/K/V/gate projections and for gate/up/SwiGLU speed up Glimmer 1.5 verification without changing any output?",
+ "model": {
+  "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+  "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+  "target": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+ },
+ "control_engine_sha256": "d8c2b0688a8633b92ed0ed8f6878cf9ece00aeb6bc5537d9a859c526dd943c54",
+ "candidate_engine_sha256": "4fb611f79f5c4ccae93ae2298c3d0b7d77e4010716c71c2464b0e01c01cf43d3",
+ "probe": [
+  "SWIGLU_EXPR pairs=16777216 differ=0",
+  "EXACT layer=51 outputs=1806336",
+  "EXACT layer=0 outputs=1806336",
+  "TIME tp=1 M=1 attn_4launch=4.037ms attn_1launch=3.324ms (-17.6%) ffn_3launch=13.877ms ffn_1launch=13.251ms (-4.5%) per 52 layers",
+  "TIME tp=1 M=4 attn_4launch=5.691ms attn_1launch=5.144ms (-9.6%) ffn_3launch=18.989ms ffn_1launch=17.750ms (-6.5%) per 52 layers",
+  "TIME tp=2 M=1 attn_4launch=2.831ms attn_1launch=2.096ms (-25.9%) ffn_3launch=7.628ms ffn_1launch=6.782ms (-11.1%) per 52 layers",
+  "TIME tp=2 M=4 attn_4launch=3.943ms attn_1launch=3.100ms (-21.4%) ffn_3launch=10.789ms ffn_1launch=8.766ms (-18.8%) per 52 layers",
+  "TIME tp=4 M=1 attn_4launch=2.265ms attn_1launch=0.938ms (-58.6%) ffn_3launch=4.477ms ffn_1launch=3.546ms (-20.8%) per 52 layers",
+  "TIME tp=4 M=4 attn_4launch=3.063ms attn_1launch=1.248ms (-59.3%) ffn_3launch=6.609ms ffn_1launch=4.945ms (-25.2%) per 52 layers",
+  "MULTI_PROBE_PASS"
+ ],
+ "step_breakdown_before": [
+  "== 2,3,4,5",
+  "[TP] FP32 gather ranks=4 via P2P (GPU mailbox)",
+  "PROMPT rows=200 pos=200 tp=4",
+  "RANK0_PROJ M=1 layers_ms=8.579 head_ms=1.288",
+  "RANK0_PROJ M=4 layers_ms=12.864 head_ms=1.501",
+  "TARGET M=1 ms=17.437 no_head_ms=15.977",
+  "TARGET M=2 ms=18.487 no_head_ms=17.866",
+  "TARGET M=3 ms=20.300 no_head_ms=18.825",
+  "TARGET M=4 ms=22.894 no_head_ms=22.775",
+  "TARGET M=5 ms=26.859 no_head_ms=24.710",
+  "PROPOSE k=3 ms=5.483",
+  "STEP k=3 steps=41 tokens=160 guessed=122 kept=119 ms_per_step=28.812 tok_s=135.45",
+  "== 2,3",
+  "[TP] FP32 gather ranks=2 via P2P (GPU mailbox)",
+  "PROMPT rows=200 pos=200 tp=2",
+  "RANK0_PROJ M=1 layers_ms=14.640 head_ms=1.290",
+  "RANK0_PROJ M=4 layers_ms=22.853 head_ms=1.626",
+  "TARGET M=1 ms=22.872 no_head_ms=21.119",
+  "TARGET M=2 ms=23.917 no_head_ms=24.277",
+  "TARGET M=3 ms=26.530 no_head_ms=27.245",
+  "TARGET M=4 ms=30.783 no_head_ms=33.326",
+  "TARGET M=5 ms=37.602 no_head_ms=37.258",
+  "PROPOSE k=3 ms=5.648",
+  "STEP k=3 steps=41 tokens=160 guessed=122 kept=119 ms_per_step=37.417 tok_s=104.30",
+  "== 5",
+  "PROMPT rows=200 pos=200 tp=1",
+  "RANK0_PROJ M=1 layers_ms=26.717 head_ms=1.290",
+  "RANK0_PROJ M=4 layers_ms=39.065 head_ms=1.705",
+  "TARGET M=1 ms=33.855 no_head_ms=32.004",
+  "TARGET M=2 ms=35.202 no_head_ms=35.972",
+  "TARGET M=3 ms=38.385 no_head_ms=41.050",
+  "TARGET M=4 ms=45.468 no_head_ms=58.308",
+  "TARGET M=5 ms=64.063 no_head_ms=66.161",
+  "PROPOSE k=3 ms=5.702",
+  "STEP k=3 steps=41 tokens=160 guessed=122 kept=119 ms_per_step=51.612 tok_s=75.61"
+ ],
+ "abba": [
+  {
+   "tp": 1,
+   "depth": 0,
+   "cards": "0",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": null,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     6.823,
+     6.803,
+     -0.3
+    ],
+    "prefill_tok_s": {
+     "code": [
+      467.826,
+      465.307,
+      -0.54
+     ],
+     "math": [
+      487.267,
+      485.628,
+      -0.34
+     ],
+     "prose": [
+      459.668,
+      458.687,
+      -0.21
+     ],
+     "mean": [
+      471.587,
+      469.874,
+      -0.36
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      30.258,
+      31.526,
+      4.19
+     ],
+     "math": [
+      30.273,
+      31.542,
+      4.19
+     ],
+     "prose": [
+      30.261,
+      31.53,
+      4.19
+     ],
+     "mean": [
+      30.264,
+      31.533,
+      4.19
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 6.857,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 469.648,
+       "decode_tok_s": 30.255,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 489.49,
+       "decode_tok_s": 30.271,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 461.042,
+       "decode_tok_s": 30.259,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 6.794,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 465.393,
+       "decode_tok_s": 31.528,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 486.143,
+       "decode_tok_s": 31.544,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 458.751,
+       "decode_tok_s": 31.532,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 6.811,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 465.22,
+       "decode_tok_s": 31.525,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 485.114,
+       "decode_tok_s": 31.54,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 458.622,
+       "decode_tok_s": 31.528,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 6.789,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 466.004,
+       "decode_tok_s": 30.262,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 485.044,
+       "decode_tok_s": 30.275,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 458.295,
+       "decode_tok_s": 30.264,
+       "match": true
+      }
+     }
+    }
+   ]
+  },
+  {
+   "tp": 1,
+   "depth": 3,
+   "cards": "0",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": true,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     7.71,
+     7.635,
+     -0.99
+    ],
+    "prefill_tok_s": {
+     "code": [
+      433.09,
+      433.215,
+      0.03
+     ],
+     "math": [
+      469.122,
+      469.238,
+      0.02
+     ],
+     "prose": [
+      442.386,
+      441.62,
+      -0.17
+     ],
+     "mean": [
+      448.199,
+      448.024,
+      -0.04
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      60.927,
+      61.564,
+      1.04
+     ],
+     "math": [
+      68.659,
+      69.376,
+      1.04
+     ],
+     "prose": [
+      46.595,
+      47.053,
+      0.98
+     ],
+     "mean": [
+      58.727,
+      59.331,
+      1.03
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 7.699,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 433.0,
+       "decode_tok_s": 60.93,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 469.602,
+       "decode_tok_s": 68.642,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 442.174,
+       "decode_tok_s": 46.544,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 7.638,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 432.751,
+       "decode_tok_s": 61.573,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 470.274,
+       "decode_tok_s": 69.386,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 441.696,
+       "decode_tok_s": 46.975,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 7.631,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 433.679,
+       "decode_tok_s": 61.554,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 468.201,
+       "decode_tok_s": 69.366,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 441.544,
+       "decode_tok_s": 47.131,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 7.722,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 433.18,
+       "decode_tok_s": 60.925,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 468.642,
+       "decode_tok_s": 68.676,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 442.598,
+       "decode_tok_s": 46.646,
+       "match": true
+      }
+     }
+    }
+   ]
+  },
+  {
+   "tp": 2,
+   "depth": 3,
+   "cards": "0,1",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": true,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     9.066,
+     9.044,
+     -0.24
+    ],
+    "prefill_tok_s": {
+     "code": [
+      557.285,
+      553.04,
+      -0.76
+     ],
+     "math": [
+      684.978,
+      684.209,
+      -0.11
+     ],
+     "prose": [
+      668.462,
+      666.582,
+      -0.28
+     ],
+     "mean": [
+      636.908,
+      634.61,
+      -0.36
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      80.359,
+      83.86,
+      4.36
+     ],
+     "math": [
+      91.767,
+      95.978,
+      4.59
+     ],
+     "prose": [
+      62.424,
+      65.302,
+      4.61
+     ],
+     "mean": [
+      78.183,
+      81.713,
+      4.51
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 9.106,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 557.615,
+       "decode_tok_s": 80.415,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 685.53,
+       "decode_tok_s": 91.831,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 668.747,
+       "decode_tok_s": 62.54,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 8.981,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 552.194,
+       "decode_tok_s": 84.002,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 684.978,
+       "decode_tok_s": 96.011,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 667.507,
+       "decode_tok_s": 65.293,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 9.107,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 553.886,
+       "decode_tok_s": 83.718,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 683.44,
+       "decode_tok_s": 95.946,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 665.656,
+       "decode_tok_s": 65.31,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 9.025,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 556.955,
+       "decode_tok_s": 80.303,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 684.426,
+       "decode_tok_s": 91.704,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 668.176,
+       "decode_tok_s": 62.308,
+       "match": true
+      }
+     }
+    }
+   ]
+  },
+  {
+   "tp": 4,
+   "depth": 3,
+   "cards": "0,1,2,3",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": true,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     10.65,
+     10.677,
+     0.25
+    ],
+    "prefill_tok_s": {
+     "code": [
+      715.237,
+      717.18,
+      0.27
+     ],
+     "math": [
+      930.508,
+      927.929,
+      -0.28
+     ],
+     "prose": [
+      951.226,
+      949.167,
+      -0.22
+     ],
+     "mean": [
+      865.657,
+      864.759,
+      -0.1
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      103.941,
+      112.644,
+      8.37
+     ],
+     "math": [
+      121.181,
+      131.468,
+      8.49
+     ],
+     "prose": [
+      82.439,
+      89.444,
+      8.5
+     ],
+     "mean": [
+      102.52,
+      111.185,
+      8.45
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 10.693,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 715.564,
+       "decode_tok_s": 103.495,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 929.978,
+       "decode_tok_s": 121.049,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 949.718,
+       "decode_tok_s": 82.425,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 10.664,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 715.101,
+       "decode_tok_s": 112.805,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 929.554,
+       "decode_tok_s": 131.469,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 949.067,
+       "decode_tok_s": 89.39,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 10.69,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 719.259,
+       "decode_tok_s": 112.483,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 926.304,
+       "decode_tok_s": 131.466,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 949.267,
+       "decode_tok_s": 89.498,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 10.607,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 714.91,
+       "decode_tok_s": 104.386,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 931.039,
+       "decode_tok_s": 121.314,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 952.734,
+       "decode_tok_s": 82.453,
+       "match": true
+      }
+     }
+    }
+   ]
+  },
+  {
+   "tp": 4,
+   "depth": 0,
+   "cards": "0,1,2,3",
+   "tokens": 256,
+   "protocol": "A B B A, fresh worker per arm. A = control engine, B = candidate engine. FP16 KV, ctx=12288, effort=low, greedy. SHA-256 of comma-separated IDs.",
+   "input_sha256": {
+    "code": "b572360263ca6a06d6d87d8f8c052e8c7e234078cc3a6b89f88e87e81a01200b",
+    "math": "35e12131b480ee27f33a1cd9602f2f02e409484fe167a702e8b60aed1433610a",
+    "prose": "bef9e2fb96fe895283c3f56001a7e14f1d4e3b42d1403ab7de979e2a0b73bef0"
+   },
+   "spec_identical": null,
+   "new_gpu_faults": 0,
+   "summary": {
+    "load_s": [
+     9.754,
+     9.787,
+     0.33
+    ],
+    "prefill_tok_s": {
+     "code": [
+      758.906,
+      758.661,
+      -0.03
+     ],
+     "math": [
+      962.241,
+      961.357,
+      -0.09
+     ],
+     "prose": [
+      987.221,
+      986.464,
+      -0.08
+     ],
+     "mean": [
+      902.79,
+      902.161,
+      -0.07
+     ]
+    },
+    "decode_tok_s": {
+     "code": [
+      55.835,
+      61.742,
+      10.58
+     ],
+     "math": [
+      56.525,
+      62.259,
+      10.14
+     ],
+     "prose": [
+      56.748,
+      62.297,
+      9.78
+     ],
+     "mean": [
+      56.37,
+      62.099,
+      10.16
+     ]
+    }
+   },
+   "runs": [
+    {
+     "arm": "A1",
+     "load_s": 9.723,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 758.615,
+       "decode_tok_s": 56.026,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 962.809,
+       "decode_tok_s": 56.644,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 987.925,
+       "decode_tok_s": 56.871,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B1",
+     "load_s": 9.779,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 758.095,
+       "decode_tok_s": 61.779,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 961.131,
+       "decode_tok_s": 62.542,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 986.626,
+       "decode_tok_s": 62.36,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "B2",
+     "load_s": 9.794,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 759.228,
+       "decode_tok_s": 61.705,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 961.584,
+       "decode_tok_s": 61.976,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 986.301,
+       "decode_tok_s": 62.234,
+       "match": true
+      }
+     }
+    },
+    {
+     "arm": "A2",
+     "load_s": 9.785,
+     "prompts": {
+      "code": {
+       "n": 256,
+       "eos": false,
+       "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+       "prefill_tok_s": 759.197,
+       "decode_tok_s": 55.644,
+       "match": true
+      },
+      "math": {
+       "n": 256,
+       "eos": false,
+       "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+       "prefill_tok_s": 961.674,
+       "decode_tok_s": 56.407,
+       "match": true
+      },
+      "prose": {
+       "n": 256,
+       "eos": false,
+       "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+       "prefill_tok_s": 986.518,
+       "decode_tok_s": 56.626,
+       "match": true
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "step_breakdown_note": "Diagnostic probe (cards 2-5, 2-3 and 5) on the fused-launch engine before this change. no_head_ms is meaningful at M=1 only: a pass with no scored rows leaves verification arithmetic, so its M>1 projections use another kernel. Synthetic prompt; acceptance is not representative."
+}

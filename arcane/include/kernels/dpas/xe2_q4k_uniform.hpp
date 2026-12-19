@@ -125,6 +125,186 @@ inline void launch(sycl::queue& q, const uint8_t* w, const float* x, float* y, i
                              UniformQ4K<M, R, WG>{w, x, y, n, k}));
 }
 
+// ---------------------------------------------------------------------------
+// Shared-launch verification (Glimmer). Each output row runs exactly the
+// UniformQ4K arithmetic above: the same lane mapping, 4-term dot products,
+// accumulator order, subgroup reduction and "+ 0.f" store. Only which rows
+// share one launch changes. rows[r] points at weight row r's first block.
+template<int M, int R>
+inline void dot_rows(const uint32_t* const (&rows)[R], const float* X, int K, int lane, float (&acc)[R][M]) {
+    const int blocks = K / 256;
+    for (int i = 0; i < blocks; ++i) {
+        float d[R], neg_min[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t* p = rows[r] + i * 36;
+            const uint32_t bits = p[0];
+            d[r] = f16_bits_to_f32(uint16_t(bits));
+            neg_min[r] = -f16_bits_to_f32(uint16_t(bits >> 16)) * float(p[2] & 63u);
+        }
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            uint32_t z[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r)
+                z[r] = rows[r][i * 36 + 4 + half * 16 + lane];
+            #pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float* x = X + m * K + i * 256 + half * 128 + (lane >> 3) * 64 + (lane & 7) * 4;
+                const auto lo = *reinterpret_cast<const sycl::float4*>(x);
+                const auto hi = *reinterpret_cast<const sycl::float4*>(x + 32);
+                const float sl = lo.x() + lo.y() + lo.z() + lo.w();
+                const float sh = hi.x() + hi.y() + hi.z() + hi.w();
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    float a = mac(acc[r][m], d[r], dot4<0>(z[r], lo));
+                    a = mac(a, neg_min[r], sl);
+                    a = mac(a, d[r], dot4<4>(z[r], hi));
+                    acc[r][m] = mac(a, neg_min[r], sh);
+                }
+            }
+        }
+    }
+}
+
+// Four matrices with the same input and K in one launch (Q, K, V and the
+// attention gate). Work-groups [g1, g2) belong to matrix 1, and so on.
+template<int M, int R, int WG = 8>
+struct UniformQ4K4 {
+    const uint8_t *W0, *W1, *W2, *W3;
+    float *Y0, *Y1, *Y2, *Y3;
+    int N0, N1, N2, N3, g1, g2, g3;
+    const float* X;
+    int K;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        int g = int(it.get_group(0));
+        const uint8_t* W = W0;
+        float* Y = Y0;
+        int N = N0;
+        if (g >= g3) { W = W3; Y = Y3; N = N3; g -= g3; }
+        else if (g >= g2) { W = W2; Y = Y2; N = N2; g -= g2; }
+        else if (g >= g1) { W = W1; Y = Y1; N = N1; g -= g1; }
+        const int row = (g * WG + int(sg.get_group_linear_id())) * R;
+        if (row >= N) return;
+        const size_t stride = size_t(K / 256) * 36;
+        const uint32_t* base = reinterpret_cast<const uint32_t*>(W) + size_t(row) * stride;
+        const uint32_t* rows[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) rows[r] = base + size_t(r) * stride;
+        float acc[R][M] = {};
+        dot_rows<M, R>(rows, X, K, lane, acc);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int m = 0; m < M; ++m) {
+                float sum = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>());
+                if (!lane) Y[m * N + row + r] = sum + 0.f;
+            }
+        }
+    }
+};
+
+// The expression of launch_swiglu (xe2_ops.hpp) on the stored gate and up values.
+inline float swiglu_value(float gv, float uv) { return (gv / (1.0f + sycl::exp(-gv))) * uv; }
+
+// Gate row j and up row j in one subgroup; lane 0 writes SwiGLU(gate, up).
+template<int M, int WG = 8>
+struct UniformQ4KGateUp {
+    const uint8_t *G, *U;
+    const float* X;
+    float* Y;
+    int N, K;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const int row = int(it.get_group(0)) * WG + int(sg.get_group_linear_id());
+        if (row >= N) return;
+        const size_t off = size_t(row) * (K / 256) * 36;
+        const uint32_t* rows[2] = {reinterpret_cast<const uint32_t*>(G) + off,
+                                   reinterpret_cast<const uint32_t*>(U) + off};
+        float acc[2][M] = {};
+        dot_rows<M, 2>(rows, X, K, lane, acc);
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float gv = sycl::reduce_over_group(sg, acc[0][m], sycl::plus<float>()) + 0.f;
+            const float uv = sycl::reduce_over_group(sg, acc[1][m], sycl::plus<float>()) + 0.f;
+            if (!lane) Y[m * N + row] = swiglu_value(gv, uv);
+        }
+    }
+};
+
+template<int M>
+inline void launch4(sycl::queue& q, const DevWeight* const (&w)[4], const float* x, float* const (&y)[4]) {
+    constexpr int WG = 8;
+    const int K = w[0]->K;
+    bool even = true;
+    for (const DevWeight* p : w) {
+        if (p->type != GGML_Q4_K || p->K != K || K % 256 || p->N < 1) throw std::invalid_argument("Uniform Q4_K x4: shape");
+        even &= p->N % 2 == 0;
+    }
+    auto go = [&]<int R>() {
+        int g[5] = {0};
+        for (int j = 0; j < 4; ++j) g[j + 1] = g[j] + (w[j]->N + WG * R - 1) / (WG * R);
+        prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(g[4]) * 16 * WG, 16 * WG),
+                                 UniformQ4K4<M, R, WG>{w[0]->ptr, w[1]->ptr, w[2]->ptr, w[3]->ptr, y[0], y[1], y[2],
+                                                       y[3], w[0]->N, w[1]->N, w[2]->N, w[3]->N, g[1], g[2], g[3],
+                                                       x, K}));
+    };
+    if (M <= 4 && even) go.template operator()<2>();
+    else go.template operator()<1>();
+}
+
+template<int M>
+inline void launch_gate_up(sycl::queue& q, const DevWeight& gate, const DevWeight& up, const float* x, float* y) {
+    constexpr int WG = 8;
+    if (gate.type != GGML_Q4_K || up.type != GGML_Q4_K || gate.N != up.N || gate.K != up.K || gate.K % 256 || gate.N < 1)
+        throw std::invalid_argument("Uniform Q4_K gate/up: shape");
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t((gate.N + WG - 1) / WG) * 16 * WG, 16 * WG),
+                             UniformQ4KGateUp<M, WG>{gate.ptr, up.ptr, x, y, gate.N, gate.K}));
+}
+
+// Q, K, V and gate projections of one input in one launch.
+inline void project4(sycl::queue& q, const DevWeight* const (&w)[4], const float* x, float* const (&y)[4], int m) {
+    switch (m) {
+        case 1: return launch4<1>(q, w, x, y);
+        case 2: return launch4<2>(q, w, x, y);
+        case 3: return launch4<3>(q, w, x, y);
+        case 4: return launch4<4>(q, w, x, y);
+        case 5: return launch4<5>(q, w, x, y);
+        case 6: return launch4<6>(q, w, x, y);
+        case 7: return launch4<7>(q, w, x, y);
+        case 8: return launch4<8>(q, w, x, y);
+        default: throw std::invalid_argument("Uniform Q4_K expects M=1..8");
+    }
+}
+
+// SwiGLU(gate x, up x) in one launch; y may not alias x.
+inline void gate_up_swiglu(sycl::queue& q, const DevWeight& gate, const DevWeight& up, const float* x, float* y, int m) {
+    switch (m) {
+        case 1: return launch_gate_up<1>(q, gate, up, x, y);
+        case 2: return launch_gate_up<2>(q, gate, up, x, y);
+        case 3: return launch_gate_up<3>(q, gate, up, x, y);
+        case 4: return launch_gate_up<4>(q, gate, up, x, y);
+        case 5: return launch_gate_up<5>(q, gate, up, x, y);
+        case 6: return launch_gate_up<6>(q, gate, up, x, y);
+        case 7: return launch_gate_up<7>(q, gate, up, x, y);
+        case 8: return launch_gate_up<8>(q, gate, up, x, y);
+        default: throw std::invalid_argument("Uniform Q4_K expects M=1..8");
+    }
+}
+
 // Use two output rows per subgroup through M=4. The narrow K/V projections
 // and larger batches need more independent subgroups or fewer live registers.
 inline void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int m) {

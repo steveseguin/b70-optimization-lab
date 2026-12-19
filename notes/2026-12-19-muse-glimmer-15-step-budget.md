@@ -61,7 +61,8 @@ The two-card code waits for every card at the end of each pass, alternates expor
 ## Next levers
 
 1. **Fewer launches** ([done](2026-12-19-muse-glimmer-15-fused-launches.md): +11.6% to +23.8% assisted). Each layer's Q and K head norms, rotary positions, FP16 KV write and ring copy can run as one kernel. Each post-norm residual addition can run with the RMSNorm that follows it. One split-K attention launch can cover all checked rows, because its split boundaries depend only on each row's own history length. All three keep every arithmetic expression and reduction order.
-2. **Fewer activation loads at four rows.** Sharing activations across more output rows without losing occupancy.
+2. **Fewer launches for the input projections** ([done](2026-12-19-muse-glimmer-15-shared-launches.md): +1.0% to +8.5% assisted).
+3. **Fewer activation loads at four rows.** Sharing activations across more output rows without losing occupancy.
 
 ## Evidence and patches
 
