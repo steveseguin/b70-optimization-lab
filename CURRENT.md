@@ -1,5 +1,7 @@
 # Current Workspace State
 
+- Dec 19 (UTC) **[DeepSeek 1214 cold offload](notes/2026-12-19-dsv41-cold-cache.md)** keeps more recently used experts in GPU memory. On the six-card host, average Lossless generation improved 7.5% on four-card IQ2, 21.4% on two-card IQ2 and 12.2% on four-card Q3. Every tested output matched. On the two tighter setups the first prompt alone took longer, but the time including startup fell. A saved six-card Q3 profile kept the same placement.
+
 - Dec 19 (UTC) **[Muse Glimmer 1.5 Stage 1](notes/2026-12-19-muse-glimmer-15-stage1.md)** runs text on one B70. The installed Arcane build passed regular and streaming chat, sampling, prompt lookup and two wraps of the sliding window. The full BF16 model, assistant, GGUF target, projector and drafter are verified locally. Vision, learned drafting and multi-card execution remain disabled for Muse.
   - On the six-card host, `b70-lab run muse15 --quality lossless --lookup 2` selects the tested checkout. The regular `b70` installation is unchanged. The CLI returned 42 for six times seven and shut down. No test server remains.
   - Prompt lookup at depth 2 reproduced every output ID on the three prompts. It improved mean decode by 16.2% over 128 tokens and 9.9% over 512 tokens. Longer prose was essentially flat. Lookup remains opt-in.

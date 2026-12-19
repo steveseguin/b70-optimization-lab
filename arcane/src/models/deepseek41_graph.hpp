@@ -881,8 +881,9 @@ inline uint32_t dsv41_xeh_raw_score(const dsv41_tier::XehProfile* xeh, int il, u
 //   cold (no profile): Wave-23K: the largest n <= 64 whose slots take at most kDsv41ColdProbationNum /
 //     kDsv41ColdProbationDen of the budget (Wave-23J: n <= 16 within half). The cold striped Tier-0 order knows
 //     nothing about the traffic; every live sweep 3 -> 16 kept climbing, so the LRU slots take most of the VRAM.
-//     plan_offload then lowers it where host RAM would otherwise stop covering the offload (#525,
-//     cap_dsv41_cold_probation_for_host_ram).
+//     plan_offload lowers this where host RAM would otherwise stop covering the offload (#525). Wave-23L can
+//     increase the reservation for cold NVMe runs with less than half the experts fitting on a rank. After
+//     permanent placement, cold streamed ranks can use remaining bytes at each layer's actual slot size.
 // fits(n, cap) is layers * n * max_single <= cap, evaluated without overflow.
 inline constexpr int kDsv41MaxProbationPerLayer = 64;
 inline constexpr uint64_t kDsv41ColdProbationNum = 3, kDsv41ColdProbationDen = 4;
@@ -930,6 +931,29 @@ inline void cap_dsv41_cold_probation_for_host_ram(int n, const bool* offloads, i
             grew = true;
         }
     }
+}
+
+// If even the no-probation offload needs NVMe and less than half the experts fit, an arbitrary fixed stripe
+// takes scarce space away from experts that are actually used. Let the cold cache occupy the entire budget
+// up to the 64-slot limit. Leave warm placement and RAM-backed plans on their original policy.
+inline int dsv41_cold_probation_target(int planned, int layers, uint64_t max_single, uint64_t budget,
+                                        uint64_t total, bool cold_nvme) {
+    if (!cold_nvme || budget >= total || budget >= total - budget) return planned;
+    return dsv41_probation_per_layer(kDsv41MaxProbationPerLayer, layers, max_single, budget);
+}
+
+// plan_tiers reserves every probation slot at the largest expert size. The actual bank for a layer uses its
+// own expert size, identical for all local IDs in that layer. One extra slot in each bank therefore costs
+// exactly total_expert_bytes / n_local. Spend only the unused reservation after the permanent tiers are fixed.
+// The host demand (including #525) and NVMe backing do not change. Each bank is also capped to its misses below.
+inline int dsv41_fill_probation_slack(int planned, int n_local, uint64_t total_expert_bytes,
+                                      uint64_t tier0_bytes, uint64_t vram_budget) {
+    if (planned <= 0 || planned >= kDsv41MaxProbationPerLayer || n_local <= planned ||
+        tier0_bytes >= vram_budget || !total_expert_bytes || total_expert_bytes % uint64_t(n_local))
+        return planned;
+    const uint64_t per_slot = total_expert_bytes / uint64_t(n_local);
+    const uint64_t fit = (vram_budget - tier0_bytes) / per_slot;
+    return std::max(planned, int(std::min<uint64_t>(fit, std::min(n_local, kDsv41MaxProbationPerLayer))));
 }
 
 // Wave-23K: VRAM-resident share of the routed-expert bytes over the offloading ranks: permanent Tier 0 plus the
@@ -2932,6 +2956,13 @@ class DeepSeek41Graph final : public ModelGraph {
                 base[i] = uint64_t(d0.total_expert_bytes - d0.tier0_bytes);
                 base_total += base[i];
             }
+            const bool cold_nvme = !xeh_loaded_ && base_total > host_cap && env_flag("B70_DSV41_COLD_LRU", true);
+            for (int r = 0; r < n_ranks_; ++r) {
+                const size_t i = size_t(r);
+                if (offl[i])
+                    want[i] = dsv41_cold_probation_target(want[i], kLayers, max_single, vram.vram_expert[i],
+                                                          fe[i], cold_nvme);
+            }
             cap_dsv41_cold_probation_for_host_ram(n_ranks_, offl.data(), kLayers, max_single, base.data(), want.data(),
                                                   host_cap, capped.data());
             for (int r = 0; r < n_ranks_; ++r) prob_pl[size_t(r)] = capped[size_t(r)];
@@ -3003,6 +3034,14 @@ class DeepSeek41Graph final : public ModelGraph {
                 size_t(off.vram_budget), size_t(off.host_budget), size_t(kLayers) * size_t(off.prob_per_layer), 4);
             const auto& pl = off.pool->plan();
             off.prob_per_layer = int(pl.probation_slots / size_t(kLayers));   // 0 when nothing was offloaded
+            if (prob_req < 0 && !xeh_loaded_ && pl.tier2_experts && env_flag("B70_DSV41_PROBATION_SLACK", true)) {
+                const int planned = off.prob_per_layer;
+                off.prob_per_layer = dsv41_fill_probation_slack(planned, off.n_local, pl.total_expert_bytes,
+                                                               pl.tier0_bytes, off.vram_budget);
+                if (off.prob_per_layer > planned)
+                    std::fprintf(stderr, "[DeepSeek41] offload rank %d: unused expert reservation expands cold "
+                                 "probation from %d to %d slots per block\n", r, planned, off.prob_per_layer);
+            }
             off.tier0_slot.assign(rank_descs.size(), int16_t(-1));
             int n0 = 0, n1 = 0, n2 = 0;
             for (int il = 0; il < kLayers; ++il)

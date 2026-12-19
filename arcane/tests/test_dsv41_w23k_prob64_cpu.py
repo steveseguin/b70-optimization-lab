@@ -32,6 +32,10 @@ PINNED = (
     (re.compile(r"return override_value < 0 \? \(!offload_active && balanced_mode\) : override_value == 1;"), 1),
     (re.compile(r"prob_req > kDsv41MaxProbationPerLayer\)"), 1),
     (re.compile(r"if \(prob_req < 0\) \{"), 1),
+    (re.compile(r'const bool cold_nvme = !xeh_loaded_ && base_total > host_cap && '
+                r'env_flag\("B70_DSV41_COLD_LRU", true\);'), 1),
+    (re.compile(r'if \(prob_req < 0 && !xeh_loaded_ && pl\.tier2_experts && '
+                r'env_flag\("B70_DSV41_PROBATION_SLACK", true\)\)'), 1),
     (re.compile(r"cap_dsv41_cold_probation_for_host_ram\(n_ranks_, offl\.data\(\), kLayers, max_single, base\.data\(\), "
                 r"want\.data\(\),\s*host_cap, capped\.data\(\)\);"), 1),
     (re.compile(r"const float frac = dsv41_graph_detail::dsv41_offload_vram_fraction\(n_ranks_, t0\.data\(\), "

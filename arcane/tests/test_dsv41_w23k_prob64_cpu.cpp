@@ -9,7 +9,8 @@
 //    #525 cap, the exact dry-run trim, the final budget pass, the real plan_tiers placement) on synthetic DeepSeek
 //    geometry: every host whose RAM covers the no-probation offload ends with 0 Tier-2 experts, small-RAM hosts keep
 //    the full cold probation.
-// 4. dsv41_offload_vram_fraction (W22V-OFFLOAD): Tier 0 + probation share, per-rank clamp, empty ranks ignored.
+// 4. Wave-23L cold NVMe target and exact per-layer slack, including mixed expert sizes and rounding.
+// 5. dsv41_offload_vram_fraction (W22V-OFFLOAD): Tier 0 + probation share, per-rank clamp, empty ranks ignored.
 //
 // Host-only, g++ -O2 and ASan/UBSan, driven by test_dsv41_w23k_prob64_cpu.py. No model files, no GPU.
 #ifndef B70_SHARED_HOST_ONLY
@@ -302,6 +303,43 @@ int test_plan_mirror() {
 }
 
 // ---- 4 ---------------------------------------------------------------------------------------------------------
+void test_cold_cache() {
+    using gd::dsv41_cold_probation_target;
+    using gd::dsv41_fill_probation_slack;
+    // The 50% boundary is strict and the comparison must work above 2^63.
+    CHECK(dsv41_cold_probation_target(3, 4, 5, 80, 161, true) == 4);
+    CHECK(dsv41_cold_probation_target(3, 4, 5, 80, 160, true) == 3);
+    CHECK(dsv41_cold_probation_target(3, 4, 5, 80, 161, false) == 3);
+    CHECK(dsv41_cold_probation_target(3, 4, 5, UINT64_MAX - 1, UINT64_MAX, true) == 3);
+    CHECK(dsv41_cold_probation_target(3, 4, 5, UINT64_MAX / 2, UINT64_MAX, true) == 64);
+    CHECK(dsv41_fill_probation_slack(0, 8, 80, 20, 80) == 0);
+    CHECK(dsv41_fill_probation_slack(3, 8, 81, 20, 80) == 3);
+    CHECK(dsv41_fill_probation_slack(3, 8, 80, 20, 79) == 5);
+    CHECK(dsv41_fill_probation_slack(3, 8, 80, 20, 80) == 6);
+    CHECK(dsv41_fill_probation_slack(3, 8, 80, 20, UINT64_MAX) == 8);
+    CHECK(dsv41_fill_probation_slack(3, 96, 960, 20, UINT64_MAX) == 64);
+    // Actual layers have different matrix sizes but every expert in a layer has the same size.
+    // Check that an extra slot fits across all banks and the next slot would cross the budget.
+    for (int n : {94, 96, 192}) {
+        Rank rank = make_rank(n, 32 * kGiB, 4 * kGiB);
+        for (auto& e : rank.descs)
+            if (e.layer % 3 == 0) e.gate.byte_len += kGate / 2;
+        const uint64_t largest = kExpert + kGate / 2;
+        const uint64_t step = rank.full() / n;
+        for (int gb = 1; gb <= 30; ++gb) {
+            const uint64_t budget = uint64_t(gb) * kGiB;
+            const int want = gd::dsv41_probation_per_layer(-1, kLayers, largest, budget);
+            const int old = dsv41_cold_probation_target(want, kLayers, largest, budget, rank.full(), true);
+            const auto p = tier::plan_tiers(rank.descs, budget, 0, size_t(kLayers * old));
+            const int slots = dsv41_fill_probation_slack(old, n, p.total_expert_bytes, p.tier0_bytes, budget);
+            CHECK(slots >= old && slots <= 64);
+            CHECK(p.tier0_bytes + step * slots <= budget);
+            CHECK(slots == 64 || p.tier0_bytes + step * (slots + 1) > budget);
+        }
+    }
+}
+
+// ---- 5 ---------------------------------------------------------------------------------------------------------
 int test_fraction() {
     int cases = 0;
     ++cases;
@@ -343,6 +381,7 @@ int test_fraction() {
 }  // namespace
 
 int main() {
+    test_cold_cache();
     const int a = test_host_cap(), b = test_cap(), c = test_plan_mirror(), d = test_fraction();
     std::printf("W23K_PROB64_CPU host_cap_cases=%d cap_cases=%d mirror_cases=%d fraction_cases=%d checks=%ld failures=%d\n",
                 a, b, c, d, g_checks, g_fail);
