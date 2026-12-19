@@ -5771,6 +5771,21 @@ class _BatchRequest:
     gen_count: int = 0
     phase: str = "prefill"
     observer: _PrefillObserver | None = None
+    _wide_prefill_progress: tuple[int, int] | None = field(default=None, init=False, repr=False)
+
+    def wide_prefill_progress(self) -> tuple[int, int] | None:
+        """Latest (committed prompt positions, admitted total), or no active snapshot."""
+        snapshot = self._wide_prefill_progress
+        return None if self.cancel_event.is_set() else snapshot
+
+    def _record_wide_prefill_progress(self) -> None:
+        if not self.cancel_event.is_set():
+            self._wide_prefill_progress = (self.prompt_idx, len(self.prompt_ids))
+
+    def _put_terminal(self, kind: str, payload: Any) -> None:
+        # Retire the snapshot before a consumer can see its terminal result.
+        self._wide_prefill_progress = None
+        self.out_queue.put((kind, payload))
 
 
 class ContinuousBatchScheduler:
@@ -5835,6 +5850,8 @@ class ContinuousBatchScheduler:
         sampling: bytes | None = None,
         requires_f: bool = False,
         json_cmd: bytes | None = None,
+        *,
+        track_wide_prefill: bool = False,
     ) -> _BatchRequest:
         req = _BatchRequest(
             prompt_ids=list(prompt_ids) if prompt_ids else [0],
@@ -5845,12 +5862,15 @@ class ContinuousBatchScheduler:
             requires_f=requires_f or sampling is not None or json_cmd is not None,
             cancel_event=cancel_event if cancel_event is not None else threading.Event(),
         )
+        # A native F/G prefix receipt is not wide prefill progress.
+        if track_wide_prefill and not req.requires_f:
+            req._wide_prefill_progress = (0, len(req.prompt_ids))
         if req.max_tokens <= 0 and json_cmd is None:
-            req.out_queue.put(("done", ("length", 0)))
+            req._put_terminal("done", ("length", 0))
             return req
         with self._cond:
             if self._stopped:
-                req.out_queue.put(("err", WorkerUnavailable("Continuous batch scheduler is stopped")))
+                req._put_terminal("err", WorkerUnavailable("Continuous batch scheduler is stopped"))
                 return req
             self._waiting.append(req)
             self.waiting_count = len(self._waiting)
@@ -5914,7 +5934,7 @@ class ContinuousBatchScheduler:
 
     @staticmethod
     def _notify_cancelled(req: _BatchRequest) -> None:
-        req.out_queue.put(("err", concurrent.futures.CancelledError()))
+        req._put_terminal("err", concurrent.futures.CancelledError())
 
     def _cancel_active(self, slot: int) -> None:
         req = self._active[slot]
@@ -5968,9 +5988,9 @@ class ContinuousBatchScheduler:
                     # Fail any remaining requests cleanly
                     while self._waiting:
                         w = self._waiting.popleft()
-                        w.out_queue.put(("err", WorkerUnavailable("Server shutting down")))
+                        w._put_terminal("err", WorkerUnavailable("Server shutting down"))
                     for req in self._active.values():
-                        req.out_queue.put(("err", WorkerUnavailable("Server shutting down")))
+                        req._put_terminal("err", WorkerUnavailable("Server shutting down"))
                     self._active.clear()
                     self.active_count = 0
                     self.waiting_count = 0
@@ -6017,7 +6037,7 @@ class ContinuousBatchScheduler:
                     self._cancel_active(slot)
                     continue
                 if req.pos >= self.worker.ctx:
-                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    req._put_terminal("done", ("length", req.gen_count))
                     self._release_slot(slot)
                     continue
                 if (getattr(self.worker, "wide_mtp", False) and req.phase == "decode"
@@ -6049,7 +6069,7 @@ class ContinuousBatchScheduler:
             except Exception as exc:
                 # All slots share one engine reset, including a cohort that did not run yet.
                 for slot, req in list(self._active.items()):
-                    req.out_queue.put(("err", exc))
+                    req._put_terminal("err", exc)
                     self._release_slot(slot)
                 self._recover_worker()
 
@@ -6079,12 +6099,12 @@ class ContinuousBatchScheduler:
                 **({"json_cmd": req.json_cmd} if req.json_cmd is not None else {}),
                 on_prefill=req.observer,
             )
-            req.out_queue.put(("done", (reason, count)))
+            req._put_terminal("done", (reason, count))
         except Exception as exc:
             # A failed native F/G marks the sequence unusable until R. Wide
             # peers have already drained, so recovery cannot erase their KV.
             self._recover_worker()
-            req.out_queue.put(("err", exc))
+            req._put_terminal("err", exc)
 
     def _step(self, batch: list[_BatchRequest], use_mtp: bool) -> None:
         args = [(req.slot, req.pos, req.prompt_ids[req.prompt_idx] if req.phase == "prefill" else req.cur_tok)
@@ -6126,14 +6146,16 @@ class ContinuousBatchScheduler:
                 req.pos += 1
                 if req.phase == "prefill":
                     req.prompt_idx += 1
+                    if req._wide_prefill_progress is not None:
+                        req._record_wide_prefill_progress()
                     if req.prompt_idx < len(req.prompt_ids):
                         if req.pos >= self.worker.ctx:
-                            req.out_queue.put(("done", ("length", req.gen_count)))
+                            req._put_terminal("done", ("length", req.gen_count))
                             self._release_slot(req.slot)
                         break
                     req.phase = "decode"
                 if next_tok in req.stop_ids:
-                    req.out_queue.put(("done", ("stop", req.gen_count)))
+                    req._put_terminal("done", ("stop", req.gen_count))
                     self._release_slot(req.slot)
                     break
                 req.cur_tok = next_tok
@@ -6141,7 +6163,7 @@ class ContinuousBatchScheduler:
                 req.out_queue.put(("tok", next_tok))
                 output_tokens += 1
                 if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
-                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    req._put_terminal("done", ("length", req.gen_count))
                     self._release_slot(req.slot)
                     break
 
@@ -6187,17 +6209,19 @@ class ContinuousBatchScheduler:
         next_tok = self.worker.wide_chunk_step(req.slot, req.pos, tokens, final)
         req.pos += n
         req.prompt_idx += n
+        if req._wide_prefill_progress is not None:
+            req._record_wide_prefill_progress()
         output_tokens = 0
         if req.cancel_event.is_set():
             self._cancel_active(req.slot)
         elif not final:
             if req.pos >= self.worker.ctx:
-                req.out_queue.put(("done", ("length", req.gen_count)))
+                req._put_terminal("done", ("length", req.gen_count))
                 self._release_slot(req.slot)
         else:
             req.phase = "decode"
             if next_tok in req.stop_ids:
-                req.out_queue.put(("done", ("stop", req.gen_count)))
+                req._put_terminal("done", ("stop", req.gen_count))
                 self._release_slot(req.slot)
             else:
                 req.cur_tok = next_tok
@@ -6205,7 +6229,7 @@ class ContinuousBatchScheduler:
                 req.out_queue.put(("tok", next_tok))
                 output_tokens = 1
                 if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
-                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    req._put_terminal("done", ("length", req.gen_count))
                     self._release_slot(req.slot)
         with self._cond:
             self.total_wide_steps += 1
