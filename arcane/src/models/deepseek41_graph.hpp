@@ -262,6 +262,12 @@ constexpr int row_cone_blocks(int64_t rem) noexcept {
     const int64_t steps = 1 + (rem - 1) / (kSwa - 1);
     return int(std::clamp<int64_t>(int64_t(kLayers) + 1 - steps, int64_t(kCandSource) + 1, kLayers));
 }
+// Experimental post-only epilogue: only a full-sized row-cone prefill chunk with a real block cut.
+constexpr bool cone_post_only_candidate(bool enabled, bool lossless_resident_row_cone, int M,
+                                        int n_blocks, int head_rows, int tap_rows, bool verify) noexcept {
+    return enabled && lossless_resident_row_cone && M >= 256 && n_blocks > 0 && n_blocks < kLayers &&
+           head_rows == 0 && tap_rows == 0 && !verify;
+}
 // W21S-CONE-END
 static_assert(causal_cone_blocks(0, 512) == 40 && causal_cone_blocks(1, 512) == 40 &&
               causal_cone_blocks(513, 512) == 39 && causal_cone_blocks(19 * 512, 512) == 22 &&
@@ -1391,6 +1397,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // it runs and 0 otherwise, so a forward_chunk from any other caller runs all 40 blocks.
     bool causal_cone_prefill_ = env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true);
     bool row_cone_prefill_ = env_flag("B70_DSV41_ROW_CONE_PREFILL", true);
+    bool row_cone_post_only_ = env_flag("B70_DSV41_ROW_CONE_POST_ONLY", false);
     bool offload_row_cone_ = env_flag("B70_DSV41_OFFLOAD_ROW_CONE", true);
     int cone_width_ = 0;
     uint64_t cone_skipped_blocks_ = 0, cone_skipped_rows_ = 0;
@@ -5844,7 +5851,7 @@ private:
         return rows;
     }
 
-    bool run_block(const Block& b, int M, int pos0, bool attn_collapsed = false) {
+    bool run_block(const Block& b, int M, int pos0, bool attn_collapsed, bool allow_next_attn_fusion) {
         using namespace dsv41_graph_detail;
         if (b.il > 0 && !attn_collapsed) {
             const int prev = blocks[size_t(b.il - 1)].owner;
@@ -5899,7 +5906,7 @@ private:
         profile_end(q, bp_.ep_moe_s);
         const int next_il = b.il + 1;
         const bool next_has_tap = tap_rows_ > 0 && next_il >= kTapLayer0 && next_il < kTapLayer0 + 3;
-        const bool fuse_next_attn = hc_fuse_post_collapse_ && (next_il < kLayers) &&
+        const bool fuse_next_attn = allow_next_attn_fusion && hc_fuse_post_collapse_ && (next_il < kLayers) &&
                                     (blocks[size_t(next_il)].owner == b.owner) &&
                                     (blocks[size_t(next_il)].engram < 0) && !next_has_tap;
         if (fuse_next_attn) {
@@ -6119,8 +6126,14 @@ private:
             embed(tokens, M);
             bool attn_collapsed = false;
             const int n_blocks = cone_blocks(M, head_rows, verify);
-            for (int il = 0; il < n_blocks; ++il)
-                attn_collapsed = run_block(blocks[size_t(il)], M, pos0, attn_collapsed);
+            const bool post_only_at_cut = cone_post_only_candidate(
+                row_cone_post_only_, ep6_fast_ && !speed_mode_ && use_row_cone(),
+                M, n_blocks, head_rows, tap_rows_, verify);
+            for (int il = 0; il < n_blocks; ++il) {
+                // The cut block still commits its post streams; only its dead next-attention scratch may be skipped.
+                const bool allow_next_attn_fusion = !post_only_at_cut || il + 1 < n_blocks;
+                attn_collapsed = run_block(blocks[size_t(il)], M, pos0, attn_collapsed, allow_next_attn_fusion);
+            }
             cone_skipped_blocks_ += uint64_t(kLayers - n_blocks);
             cone_skipped_rows_ += uint64_t(kLayers - n_blocks) * uint64_t(M);
             if (head_rows) head(M, head_rows);
