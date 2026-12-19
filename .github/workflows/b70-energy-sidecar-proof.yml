@@ -13,12 +13,15 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+          ref: e2b9076a2cc19e97e175bb12467fb1384fc15e54
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            experiments/muse-glimmer-30b-b70/scripts/sample-b70-telemetry.py
             experiments/muse-glimmer-30b-b70/scripts/validate-b70-energy.py
             experiments/muse-glimmer-30b-b70/scripts/test_validate_b70_energy.py
       - run: |
           test "$(git hash-object experiments/muse-glimmer-30b-b70/scripts/validate-b70-energy.py)" = '325a9806f73fc516013b00b8f9fef4b11d1832b2'
-          test "$(git hash-object experiments/muse-glimmer-30b-b70/scripts/test_validate_b70_energy.py)" = 'bfcef311a506dc1214c7480723bc21304922df6a'
+          test "$(git hash-object experiments/muse-glimmer-30b-b70/scripts/sample-b70-telemetry.py)" = 'e4da3ab8330634fa07c5e50010ff3cee71aa88d4'
+          test "$(git hash-object experiments/muse-glimmer-30b-b70/scripts/test_validate_b70_energy.py)" = '82e30f84f4e31f3153d46882d6640c84f4cc298f'
           python3 --version
           python3 -B experiments/muse-glimmer-30b-b70/scripts/test_validate_b70_energy.py
