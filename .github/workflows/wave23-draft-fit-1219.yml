@@ -1,0 +1,96 @@
+name: Verify Arcane drafts on newer source
+on:
+  push:
+    branches: [dot/proof-wave23-main-draft-fit-1219]
+    paths: [.github/workflows/wave23-draft-fit-1219.yml]
+permissions:
+  contents: read
+jobs:
+  fit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 7c10b22d0b6a3088bc2f42e602ee8cc4a590cd71
+          path: latest
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/serve/universal_server.py
+            arcane/serve/test_wide_prefill_progress.py
+            arcane/src/models/deepseek41_graph.hpp
+            arcane/include/runtime/dsv41_expert_tier.hpp
+            arcane/tests/test_dsv41_w22u_graph_plan_cpu.cpp
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.py
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.cpp
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 17ec13b83ddec118e28ab3feb4780e985f228456
+          path: base
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/serve/universal_server.py
+            arcane/serve/test_wide_prefill_progress.py
+            arcane/src/models/deepseek41_graph.hpp
+            arcane/include/runtime/dsv41_expert_tier.hpp
+            arcane/tests/test_dsv41_w22u_graph_plan_cpu.cpp
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.py
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.cpp
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: eccf19f9b49638cf8a8b9abd2bbf417c088e21de
+          path: progress
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/serve/universal_server.py
+            arcane/serve/test_wide_prefill_progress.py
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 9fa1a8ef3c9330b6fe643f4278922d9c28e62609
+          path: budget
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/src/models/deepseek41_graph.hpp
+            arcane/include/runtime/dsv41_expert_tier.hpp
+            arcane/tests/test_dsv41_w22u_graph_plan_cpu.cpp
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 2a973bc4a46a2f2ac1a3719a407d2cf4d1742cd8
+          path: rowcone
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            arcane/src/models/deepseek41_graph.hpp
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.py
+            arcane/tests/test_dsv41_w21s_causal_cone_cpu.cpp
+      - name: Check patch fit without touching a repository branch
+        run: |
+          set -eu
+          fit() {
+            name="$1"
+            shift
+            for path; do
+              if git merge-file -p "latest/$path" "base/$path" "$name/$path" > "$RUNNER_TEMP/fit.out"; then
+                echo "FIT $name $path clean"
+              else
+                echo "FIT $name $path conflict"
+              fi
+            done
+          }
+          fit budget arcane/src/models/deepseek41_graph.hpp arcane/include/runtime/dsv41_expert_tier.hpp arcane/tests/test_dsv41_w22u_graph_plan_cpu.cpp
+          fit rowcone arcane/src/models/deepseek41_graph.hpp arcane/tests/test_dsv41_w21s_causal_cone_cpu.py arcane/tests/test_dsv41_w21s_causal_cone_cpu.cpp
+      - name: Run progress tests on the newer Arcane source
+        run: |
+          test "$(git hash-object latest/arcane/serve/universal_server.py)" = '5022959a876e6c6237c6602c875e1c2107e433b7'
+          test "$(git hash-object base/arcane/serve/universal_server.py)" = 'a1aae3f59713e73e48232ca092c33e2429f13a07'
+          test "$(git hash-object progress/arcane/serve/universal_server.py)" = 'fc9dcaaf80ea93ea79816ed61d94229a53653b5c'
+          test "$(git hash-object progress/arcane/serve/test_wide_prefill_progress.py)" = '7097eec6c5d2236c689e13864ebed73fffbc7ce6'
+          git merge-file -p latest/arcane/serve/universal_server.py base/arcane/serve/universal_server.py progress/arcane/serve/universal_server.py > "$RUNNER_TEMP/progress.py"
+          cp "$RUNNER_TEMP/progress.py" latest/arcane/serve/universal_server.py
+          cp progress/arcane/serve/test_wide_prefill_progress.py latest/arcane/serve/test_wide_prefill_progress.py
+          cd latest/arcane/serve
+          python3 -B -m unittest -v test_wide_prefill_progress
