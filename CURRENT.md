@@ -1,5 +1,7 @@
 # Current Workspace State
 
+- Dec 19 (UTC) **[Glimmer 1.5 on two cards](notes/2026-12-19-muse-glimmer-15-verify.md)** kept the same answers for all 3,072 output IDs in a test with two proposed tokens at a time. Changing how the cards check them moved generation from 64.68 to 64.48 tokens/s (-0.32%). The change missed the speed target. The default still uses three proposals.
+
 - Dec 19 (UTC) **[Smaller reads for DeepSeek 1214](notes/2026-12-19-dsv41-single-miss.md)** helped four-card Q3. When just one expert is missing, Arcane can start copying it to the card sooner. Lossless generation changed by +6.07% on four-card Q3, +3.12% on two-card IQ2 and +2.81% on four-card IQ2. Outputs and bytes read matched. Try `B70_DSV41_TIER2_SPLIT_SINGLE=1` on fast NVMe. It is off by default.
 
 - Dec 19 (UTC) **[Glimmer 1.5 on one, two and four B70s](notes/2026-12-19-muse-glimmer-15-tp.md)** generated 52.53, 65.95 and 82.98 tokens/s with DFlash-2 on the same three tasks. All the outputs matched the target. It reads longer prompts 11.6–17.8% faster. Choose two or four cards to share one chat. One card and target-only decoding remain the defaults.

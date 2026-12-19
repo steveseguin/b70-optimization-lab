@@ -1,0 +1,22 @@
+--- a/arcane/tests/verify_muse_glimmer_dflash.py
++++ b/arcane/tests/verify_muse_glimmer_dflash.py
+@@ -51,2 +51,2 @@
+-    if (args.control_tp, args.control_depth) == (args.tp, args.spec):
+-        p.error("Choose a different card count or depth")
++    if (args.control_tp, args.control_depth, args.tp, args.spec) != (2, 2, 2, 2):
++        p.error("The M3 experiment requires TP2 and DFlash-2 depth 2 on both arms.")
+@@ -76,0 +77 @@
++        flags["B70_MUSE_TP2_VERIFY3"] = "1" if arm[0] == "B" else "0"
+@@ -82,0 +84,2 @@
++            if ("[Muse] TP2 verify M=3 schedules active" in log.read_text()) != (arm[0] == "B"):
++                raise RuntimeError("Incorrect verifier schedule")
+@@ -109,0 +113,4 @@
++        for tag, row in run["prompts"].items():
++            if (row["n"] != args.tokens or row["eos"] or
++                    row["spec"] != runs[0]["prompts"][tag]["spec"]):
++                raise RuntimeError(f"Changed generation length or draft counters for {tag}")
+@@ -123,2 +130,2 @@
+-    report["speed_gate"] = (decode["mean"][2] > 10 and all(decode[k][2] >= 0 for k in prompts)
+-                            and prefill["mean"][2] >= -15)
++    report["speed_gate"] = (decode["mean"][2] > 5 and all(decode[k][2] >= 0 for k in prompts)
++                            and prefill["mean"][2] >= -3)

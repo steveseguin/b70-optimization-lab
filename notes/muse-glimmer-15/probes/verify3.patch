@@ -1,0 +1,59 @@
+--- a/arcane/include/kernels/dpas/xe2_q4k_uniform.hpp
++++ b/arcane/include/kernels/dpas/xe2_q4k_uniform.hpp
+@@ -58 +58 @@
+-template<int M, int R, int WG = 8>
++template<int M, int R, int WG = 8, int S = 1>
+@@ -59,0 +60,3 @@
++    // S subgroups share output rows. Each subgroup processes M/S independent
++    // tokens with the original lane-to-weight mapping and reduction order.
++    static_assert(S > 0 && M % S == 0 && WG % S == 0);
+@@ -72 +75,2 @@
+-        const int row = (int(it.get_group(0)) * WG + int(sg.get_group_linear_id())) * R;
++        const int idx = int(it.get_group(0)) * WG + int(sg.get_group_linear_id());
++        const int row = (idx / S) * R, start = (idx % S) * (M / S);
+@@ -76 +80 @@
+-        float acc[R][M] = {};
++        float acc[R][M / S] = {};
+@@ -93,2 +97,2 @@
+-                for (int m = 0; m < M; ++m) {
+-                    const float* x = X + m * K + i * 256 + half * 128 + (lane >> 3) * 64 + (lane & 7) * 4;
++                for (int m = 0; m < M / S; ++m) {
++                    const float* x = X + (start + m) * K + i * 256 + half * 128 + (lane >> 3) * 64 + (lane & 7) * 4;
+@@ -112 +116 @@
+-            for (int m = 0; m < M; ++m) {
++            for (int m = 0; m < M / S; ++m) {
+@@ -114 +118 @@
+-                if (!lane) Y[m * N + row + r] = sum + 0.f;
++                if (!lane) Y[(start + m) * N + row + r] = sum + 0.f;
+@@ -120 +124 @@
+-template<int M, int R, int WG = 8>
++template<int M, int R, int WG = 8, int S = 1>
+@@ -123 +127 @@
+-    const size_t groups = (n + WG * R - 1) / (WG * R);
++    const size_t groups = (size_t(n) * S + WG * R - 1) / (WG * R);
+@@ -125 +129 @@
+-                             UniformQ4K<M, R, WG>{w, x, y, n, k}));
++                             UniformQ4K<M, R, WG, S>{w, x, y, n, k}));
+--- a/arcane/src/models/muse_glimmer_graph.hpp
++++ b/arcane/src/models/muse_glimmer_graph.hpp
+@@ -201 +201 @@
+-    bool uniform_q4k_ = false, uniform_prefill_ = false;
++    bool uniform_q4k_ = false, uniform_prefill_ = false, verify3_tp2_ = false;
+@@ -357,0 +358,2 @@
++        verify3_tp2_ = uniform_q4k_ && tp_ == 2 && env_flag("B70_MUSE_TP2_VERIFY3", true);
++        if (verify3_tp2_) std::fprintf(stderr, "[Muse] TP2 verify M=3 schedules active\n");
+@@ -467 +469,11 @@
+-        if (uniform_q4k_ && verify_mode_on() && M <= 8 && verify_chunk_cap(M) == M)
++        if (uniform_q4k_ && verify_mode_on() && M <= 8 && verify_chunk_cap(M) == M) {
++            if (M == 3 && verify3_tp2_) {
++                // Two-card target verification only. Keep the drafter and
++                // vocabulary projection on their normal schedules.
++                if (w.N == 9984 && w.K == 6656)
++                    return q4k_uniform::launch<3, 1>(queue, w.ptr, src, dst, w.N, w.K);
++                if (w.N == 3328 && (w.K == 4096 || w.K == 19968))
++                    return q4k_uniform::launch<3, 2>(queue, w.ptr, src, dst, w.N, w.K);
++                if (w.N == 128 && w.K == 6656)
++                    return q4k_uniform::launch<3, 1, 12, 3>(queue, w.ptr, src, dst, w.N, w.K);
++            }
+@@ -468,0 +481 @@
++        }
