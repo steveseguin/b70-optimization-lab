@@ -1,0 +1,169 @@
+{
+  "date_utc": "2026-12-19",
+  "deepseek_source": "e599d86d678c3b7f50b8dee5ef2ebd82dc13824a",
+  "engine_sha256": "97775827eee122ecedfc2957ee79df4e673b6fb0c8db87eb1ce9088c3024a519",
+  "scope": "One fresh process per configuration. Confirmation of automatic DSpark band selection and Lossless output IDs. No logits compared. Timings are diagnostic.",
+  "settings": "DeepSeek-V4.1-Flash-1214, MXFP8 Engram, Q8_0 DSpark k=5, FP16 KV, ctx=8192, --embed-host --moe-host-gb auto --xeh off. Warm arm loads an immutable profile via B70_DSV41_XEH_LOAD.",
+  "prompts": {
+    "code": "Write a Python function that parses an ISO-8601 date string without using the datetime module, validates month and day ranges including leap years, and returns a (year, month, day) tuple. Include docstrings and unit tests.",
+    "math": "A tank holds 1200 litres. Pipe A fills it in 6 hours, pipe B fills it in 4 hours, and a drain empties it in 12 hours. If all three are opened at once on an empty tank, how long until it is full? Show every step of the working.",
+    "prose": "Write a short essay explaining to a general reader why a city might choose to replace street parking with protected bike lanes, covering the costs, the benefits, and the objections local shop owners usually raise.",
+    "p512": "Repeat the tokenized prose chat prompt to 512 tokens and compare its first output token."
+  },
+  "arms": [
+    {
+      "label": "4x_iq2_cold",
+      "reference": "iq2_4x_p16",
+      "observed_share": 0.639,
+      "permanent_share": 0.186,
+      "effective_policy": {
+        "tier0_share": 0.65,
+        "lossless": 0.550000012,
+        "balanced": 0.550000012,
+        "cum_p_min": 0.0,
+        "min_nd": 1,
+        "raw": "[DeepSeek41] DSpark offload-aware p_min: Tier-0 share 0.650 -> lossless 0.550000012 balanced 0.550000012 cum_p_min 0 min_nd 1"
+      },
+      "probation_per_layer": [
+        42,
+        44,
+        44,
+        44
+      ],
+      "new_gpu_faults": 0,
+      "load_s": 15.88,
+      "lossless_checks": {
+        "code": {
+          "reference": {
+            "ids_sha256_prefix16": "942f4a0cbf8ea930",
+            "gen_n": 64
+          },
+          "candidate": {
+            "ids_sha256_prefix16": "942f4a0cbf8ea930",
+            "gen_n": 64
+          }
+        },
+        "math": {
+          "reference": {
+            "ids_sha256_prefix16": "08503114c2d1b25c",
+            "gen_n": 64
+          },
+          "candidate": {
+            "ids_sha256_prefix16": "08503114c2d1b25c",
+            "gen_n": 64
+          }
+        },
+        "prose": {
+          "reference": {
+            "ids_sha256_prefix16": "bdc06d6a7a951162",
+            "gen_n": 64
+          },
+          "candidate": {
+            "ids_sha256_prefix16": "bdc06d6a7a951162",
+            "gen_n": 64
+          }
+        },
+        "p512_first_token": {
+          "reference": 5165,
+          "candidate": 5165
+        }
+      },
+      "lossless_diagnostics": {
+        "mean_tok_s": 29.83,
+        "by_prompt_tok_s": {
+          "code": 24.8,
+          "math": 41.8,
+          "prose": 22.89
+        },
+        "p512_tok_s": 244.33
+      },
+      "balanced_diagnostics": {
+        "mean_tok_s": 32.5,
+        "by_prompt_tok_s": {
+          "code": 27.96,
+          "math": 44.76,
+          "prose": 24.78
+        },
+        "p512_tok_s": 400.09
+      }
+    },
+    {
+      "label": "6x_q3_warm",
+      "reference": "6x_q3_w23k_warm",
+      "observed_share": 0.641,
+      "permanent_share": 0.625,
+      "effective_policy": {
+        "tier0_share": 0.641,
+        "lossless": 0.550000012,
+        "balanced": 0.550000012,
+        "cum_p_min": 0.550000012,
+        "min_nd": 0,
+        "raw": "[DeepSeek41] DSpark offload-aware p_min: Tier-0 share 0.641 -> lossless 0.550000012 balanced 0.550000012 cum_p_min 0.550000012 min_nd 0"
+      },
+      "probation_per_layer": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "new_gpu_faults": 0,
+      "load_s": 47.28,
+      "lossless_checks": {
+        "code": {
+          "reference": {
+            "ids_sha256_prefix16": "7cdf91faac7b314b",
+            "gen_n": 64
+          },
+          "candidate": {
+            "ids_sha256_prefix16": "7cdf91faac7b314b",
+            "gen_n": 64
+          }
+        },
+        "math": {
+          "reference": {
+            "ids_sha256_prefix16": "5f85d15c2a9f18a3",
+            "gen_n": 64
+          },
+          "candidate": {
+            "ids_sha256_prefix16": "5f85d15c2a9f18a3",
+            "gen_n": 64
+          }
+        },
+        "prose": {
+          "reference": {
+            "ids_sha256_prefix16": "90664bc9039cc766",
+            "gen_n": 64
+          },
+          "candidate": {
+            "ids_sha256_prefix16": "90664bc9039cc766",
+            "gen_n": 64
+          }
+        },
+        "p512_first_token": {
+          "reference": 5165,
+          "candidate": 5165
+        }
+      },
+      "lossless_diagnostics": {
+        "mean_tok_s": 29.55,
+        "by_prompt_tok_s": {
+          "code": 31.66,
+          "math": 33.16,
+          "prose": 23.84
+        },
+        "p512_tok_s": 114.21
+      },
+      "balanced_diagnostics": {
+        "mean_tok_s": 31.44,
+        "by_prompt_tok_s": {
+          "code": 34.21,
+          "math": 35.67,
+          "prose": 24.45
+        },
+        "p512_tok_s": 408.09
+      }
+    }
+  ]
+}
