@@ -143,7 +143,7 @@ void formats(uint32_t type) {
         auto plain = reader(f.table, fast, "0");
         auto cached = reader(f.table, fast, "32");
         const size_t bytes = cached.cache_stats().bytes_used;
-        CHECK(bytes > 31 * mib && bytes <= 32 * mib);
+        CHECK(bytes > 16 * mib && bytes <= 32 * mib);
         Rows zeros(eg::kCols, 0);
         compare(cached, plain, 0, zeros, false, 1);
         compare(cached, plain, 0, zeros, true, 0);
@@ -174,7 +174,7 @@ void eviction() {
     auto plain = reader(f.table, 1, "0");
     auto cached = reader(f.table, 1, "1");
     const auto stats = cached.cache_stats();
-    CHECK(stats.bytes_used <= mib && stats.capacity_rows > 3000);
+    CHECK(stats.bytes_used > mib / 2 && stats.bytes_used <= mib && stats.capacity_rows >= 2048);
     const int32_t stride = int32_t(stats.capacity_rows / 4);
     // Keys differing by the number of sets collide. Four fit, the fifth evicts row zero.
     auto probe = [&](int i, size_t misses) {
@@ -202,10 +202,10 @@ void eviction() {
 void bounds_and_budgets() {
     Fixture f(eg::kTypeMxfp8);
     const auto standard = reader(f.table, 1, nullptr).cache_stats();
-    CHECK(standard.bytes_used > 31 * mib && standard.bytes_used <= 32 * mib);
-    CHECK(reader(f.table, 1, "32").cache_stats().bytes_used == standard.bytes_used);
+    CHECK(standard.bytes_used > 32 * mib && standard.bytes_used <= 64 * mib);
+    CHECK(reader(f.table, 1, "64").cache_stats().bytes_used == standard.bytes_used);
     const auto capped = reader(f.table, 1, "99999999999999999999999999999").cache_stats();
-    CHECK(capped.bytes_used > 255 * mib && capped.bytes_used <= 256 * mib);
+    CHECK(capped.bytes_used > 256 * mib && capped.bytes_used <= 512 * mib);
     for (auto value : {"-1", "0", "1x"})
         CHECK(!reader(f.table, 1, value).cache_stats().bytes_used);
 

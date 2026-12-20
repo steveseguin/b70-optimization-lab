@@ -57,11 +57,18 @@
 // routed hits, so every row equals sequential M = 1 decode even with B70_DSV41_ROW_INVARIANT=0) and keeps the longest
 // agreeing prefix plus its own next token. Rejected rows are rolled back: the raw window slots they overwrote, the
 // ratio-2 pending compressor row, the Engram history; compressed rows past the prefix are rewritten before any
-// query can see them. The output is the unchanged target's, greedy or sampled.
+// query can see them. Lossless retains the unchanged target. SafeHighK (Speed or Balanced opt-in) is lossy
+// on draft rows and supersedes Speed's ordinary per-row pruning for the entire verification packet.
 // Prompt lookup (O lookup 0..5) uses the same verifier. With DSpark attached, B70_DSV41_COPY_FIRST=1
 // tries a history match before running the drafter. Neither proposal source writes the drafter's rings.
 
 #include "platform.hpp"
+#include "dispatch_m.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -69,7 +76,6 @@
 #include "model_sampling.hpp"
 #include "prompt_lookup.hpp"
 #include "device.hpp"
-#include "dispatch_m.hpp"
 #include "hc_glue.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
@@ -113,15 +119,10 @@
 #include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "deepseek41_verify_width.hpp"
 
-#include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
-#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <exception>
 #include <initializer_list>
 #include <limits>
@@ -138,6 +139,126 @@
 namespace b70 {
 
 namespace dsv41_graph_detail {
+
+inline constexpr int kExperts = 384, kTopK = 6, kVerifyMax = 8;
+
+// SafeHighK (lxe/inference-optimization 95f3da63). Parse once per graph, but
+// use the currently committed mode and actual verification width on every pass.
+struct SafeHighKPolicy {
+    int enabled = -1; // auto (Speed only), off, or on (Speed and Balanced)
+    std::array<int, 4> budget{3, 2, 2, 1};
+
+    static SafeHighKPolicy from_env() {
+        SafeHighKPolicy p;
+        if (const char* v = std::getenv("B70_DSV41_SAFE_HIGHK"); v && *v) {
+            if (!std::strcmp(v, "0")) p.enabled = 0;
+            else if (!std::strcmp(v, "1")) p.enabled = 1;
+            else throw std::invalid_argument("DeepSeek41: B70_DSV41_SAFE_HIGHK must be 0 or 1");
+        }
+        if (const char* s = std::getenv("B70_DSV41_SAFE_HIGHK_BUDGET"); s && *s) {
+            for (size_t i = 0; i < p.budget.size(); ++i) {
+                if (*s < '0' || *s > '0' + kTopK || s[1] != (i + 1 == p.budget.size() ? '\0' : ','))
+                    throw std::invalid_argument("DeepSeek41: B70_DSV41_SAFE_HIGHK_BUDGET expects four values 0..6");
+                p.budget[i] = *s - '0';
+                if (s[1]) s += 2;
+            }
+        }
+        return p;
+    }
+
+    bool active(QualityMode mode, int M, int verify_rows, bool offload_active = false) const noexcept {
+        return M >= 2 && M <= kVerifyMax && verify_rows == M &&
+               ((mode == QualityMode::Speed && (enabled == 1 || (enabled < 0 && offload_active))) ||
+                (mode == QualityMode::Balanced && enabled == 1));
+    }
+};
+
+// The router selects by score + bias but emits unbiased weights scaled by
+// weights_scale (normally 1.5). Rank indices by weight, preserving slot order
+// on ties and leaving the ordered combine and the entire anchor untouched.
+inline bool apply_safe_highk_policy(const SafeHighKPolicy& policy, QualityMode mode, int M, int verify_rows,
+                                    const int32_t* ids, float* weights, bool offload_active = false) {
+    if (!policy.active(mode, M, verify_rows, offload_active)) return false;
+    std::array<bool, kExperts> active{};
+    for (int m = 0; m < M; ++m) {
+        bool positive = false;
+        for (int k = 0; k < kTopK; ++k) {
+            const int i = m * kTopK + k;
+            if (ids[i] < 0 || ids[i] >= kExperts || weights[i] < 0 || !std::isfinite(weights[i]))
+                throw std::runtime_error("DeepSeek41: invalid SafeHighK route packet");
+            positive |= weights[i] > 0;
+        }
+        if (!positive) throw std::runtime_error("DeepSeek41: empty SafeHighK router row");
+    }
+    for (int k = 0; k < kTopK; ++k) active[ids[k]] = true;
+    for (int m = 1; m < M; ++m) {
+        const auto* row = ids + m * kTopK;
+        float* w = weights + m * kTopK;
+        int order[kTopK];
+        double total = 0;
+        for (int k = 0; k < kTopK; ++k) {
+            total += w[k];
+            int j = k;
+            while (j && w[k] > w[order[j - 1]]) {
+                order[j] = order[j - 1];
+                --j;
+            }
+            order[j] = k;
+        }
+        int left = policy.budget[std::min(m - 1, 3)];
+        bool keep[kTopK]{};
+        double retained = 0;
+        bool dropped = false;
+        for (int k : order) {
+            if (w[k] == 0) continue; // already pruned
+            if (!active[row[k]]) {
+                if (!left) {
+                    dropped = true;
+                    continue;
+                }
+                --left;
+                active[row[k]] = true;
+            }
+            keep[k] = true;
+            retained += w[k];
+        }
+        if (!dropped) continue;
+        if (!retained) { // a zero override with no reusable expert
+            const int k = order[0];
+            keep[k] = active[row[k]] = true;
+            retained = w[k];
+        }
+        const double scale = total / retained;
+        for (int k = 0; k < kTopK; ++k) w[k] = keep[k] ? float(w[k] * scale) : 0.0f;
+    }
+    return true;
+}
+
+// EP-N requires all M*6 wire slots, including on one rank. Assign padding to
+// one already participating rank, then remove it before any expert scheduling.
+inline size_t pad_safe_highk_epn(int32_t* ids, const float* weights, size_t slots) {
+    size_t first = 0;
+    while (first < slots && !weights[first]) ++first;
+    if (first == slots) throw std::runtime_error("DeepSeek41: empty SafeHighK packet");
+    size_t padding = 0;
+    for (size_t i = 0; i < slots; ++i) {
+        if (weights[i]) continue;
+        ids[i] = ids[first];
+        ++padding;
+    }
+    return padding;
+}
+
+template<class Hit>
+inline int compact_safe_highk_hits(const Hit* hits, int n, Hit* kept, uint16_t* rows) {
+    int count = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!hits[i].weight) continue;
+        kept[count] = hits[i];
+        rows[count++] = uint16_t(i);
+    }
+    return count;
+}
 
 inline int parse_dsv41_ddtree_override(const char* raw_env) {
     if (!raw_env || !*raw_env) return -1;
@@ -194,7 +315,7 @@ namespace b70 {
 namespace dsv41_graph_detail {
 
 inline constexpr int kLayers = 40, kVocab = 129280;
-inline constexpr int kExperts = 384, kTopK = 6, kFf = 2304, kRanks = 6, kLocalExperts = kExperts / kRanks;
+inline constexpr int kFf = 2304, kRanks = 6, kLocalExperts = kExperts / kRanks;
 inline constexpr int kQLora = 1280, kHeads = 64, kHeadDim = 512, kRope = 64, kQDim = kHeads * kHeadDim;
 inline constexpr int kOGroups = 8, kOLora = 1024, kOGroupIn = kQDim / kOGroups, kOCat = kOGroups * kOLora;
 inline constexpr int kIdxHeads = 32, kIdxDim = 128, kIdxQ = kIdxHeads * kIdxDim;
@@ -230,7 +351,6 @@ inline constexpr int kExpertBatch = 64;
 // Linear verify (prompt lookup, DSpark chain): cur_tok + at most 5 drafts. Wave-22E DDTree verify: up to 8 tree nodes
 // (anchor + 5 spine drafts + 2 siblings), so every verify buffer is sized kVerifyMax.
 inline constexpr int kLinearVerifyMax = 6;
-inline constexpr int kVerifyMax = 8;
 inline constexpr int kTapLayer0 = 37;     // DSpark taps: HC means at the input of blocks 37, 38, 39
 static_assert(kVerifyMax <= kVerifyChunkMax && kVerifyMax <= kDefaultChunk);
 static_assert(kVerifyMax == dsv41_attn::kMaxTreeM && kLinearVerifyMax <= kVerifyMax);
@@ -1303,6 +1423,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool lossless_mla_hgroup_ = env_flag("B70_DSV41_LOSSLESS_MLA_HGROUP", true);
     bool lossless_pf_slice_ = env_flag("B70_DSV41_LOSSLESS_PF_SLICE", true);
     bool speed_mode_ = false;
+    const dsv41_graph_detail::SafeHighKPolicy safe_highk_ = dsv41_graph_detail::SafeHighKPolicy::from_env();
     int speed_topk_ = dsv41_speed_cone::speed_topk(-1, dsv41_graph_detail::kTopK);
     float speed_delta_ = 0.0f;
     std::optional<float> cached_speed_delta_;
@@ -5520,6 +5641,39 @@ private:
         }
     }
 
+    QualityMode route_mode() const noexcept {
+        return speed_mode_ ? QualityMode::Speed : (balanced_mode_ ? QualityMode::Balanced : QualityMode::Lossless);
+    }
+
+    // One host policy for both topologies and both readback paths. Trace the native router IDs.
+    bool read_host_routes(const Block& b, int M, sycl::queue& q, Rank& rk, size_t slots,
+                          int32_t* route_ids, float* route_w, double t_rt0) {
+        using namespace dsv41_graph_detail;
+        if (packed_router_readback) {
+            read_route_packet(b.owner, q, rk.route_packet, slots);
+        } else {
+            q.memcpy(host_ids.data(), route_ids, slots * sizeof(int32_t));
+            q.wait_and_throw();
+            q.memcpy(host_w.data(), route_w, slots * sizeof(float));
+            q.wait_and_throw();
+        }
+        if (ep_profile) router_d2h_s += now_s() - t_rt0;
+        if (route_trace_) {
+            std::lock_guard lock(route_trace_mutex_);
+            dsv41_ep::write_ep6_route_trace(route_trace_.get(), b.il, M, verify_rows_ > 0, host_ids.data());
+        }
+        const bool highk = apply_safe_highk_policy(safe_highk_, route_mode(), M, verify_rows_,
+                                                    host_ids.data(), host_w.data(), offload_active_);
+        if (speed_mode_ && !highk) {
+            for (int m = 0; m < M; ++m) {
+                (void)dsv41_speed_cone::prune_dsv41_speed_top6(
+                    host_ids.data() + size_t(m) * kTopK, host_w.data() + size_t(m) * kTopK, kTopK, speed_topk_,
+                    speed_delta_);
+            }
+        }
+        return highk;
+    }
+
     void ffn(const Block& b, int M) {
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
@@ -5682,11 +5836,12 @@ private:
         auto can_fuse_type = [&](uint32_t t) {
             return dsv41_hits_iquant_supported(t) && (fuse_k23_hits || !dsv41_hits_k23_type(t));
         };
-        // GPU target plans assume contiguous expert IDs. Only remapped blocks
-        // and trace collection need host IDs. DSpark has its own route policy.
+        // GPU target plans assume contiguous IDs and all six slots. SafeHighK,
+        // including Balanced opt-in, needs the host packet. DSpark has its own policy.
         // The GPU-plan kernels read the GGUF layout, never the XMX-repacked banks.
         const auto* place = placement_for(b.il);
-        bool all_ranks_fuse_down = !speed_mode_ && !place && !route_trace_ && independent && fused_routed_hits &&
+        bool all_ranks_fuse_down = !speed_mode_ && !safe_highk_.active(route_mode(), M, verify_rows_, offload_active_) &&
+                                   !place && !route_trace_ && independent && fused_routed_hits &&
                                    !hits_hist && !moe_xmx_packed_ && ep_comm->can_gpu_route_moe_ep6(M);
         for (int r = 0; all_ranks_fuse_down && r < kRanks; ++r) {
             const ExpertBank& er = experts[size_t(b.il)][size_t(r)];
@@ -5736,27 +5891,7 @@ private:
         } else {
             ep_comm->try_enqueue_preexport_x(b.owner, rk.cur, M);
         }
-        // The unpacked diagnostic path keeps its two waited pageable copies.
-        if (packed_router_readback) {
-            read_route_packet(b.owner, q, rk.route_packet, slots);
-        } else {
-            q.memcpy(host_ids.data(), route_ids, slots * sizeof(int32_t));
-            q.wait_and_throw();
-            q.memcpy(host_w.data(), route_w, slots * sizeof(float));
-            q.wait_and_throw();
-        }
-        if (ep_profile) router_d2h_s += now_s() - t_rt0;
-        if (route_trace_) {
-            std::lock_guard lock(route_trace_mutex_);
-            dsv41_ep::write_ep6_route_trace(route_trace_.get(), b.il, M, verify_rows_ > 0, host_ids.data());
-        }
-        if (speed_mode_) {
-            for (int m = 0; m < M; ++m) {
-                (void)dsv41_speed_cone::prune_dsv41_speed_top6(
-                    host_ids.data() + size_t(m) * kTopK, host_w.data() + size_t(m) * kTopK, kTopK, speed_topk_,
-                    speed_delta_);
-            }
-        }
+        const bool highk = read_host_routes(b, M, q, rk, slots, route_ids, route_w, t_rt0);
         if (hits_hist) {
             cur_rank_us_.fill(-1.0);
             cur_rank_hits_.fill(0);
@@ -5787,7 +5922,7 @@ private:
                 const sycl::half* x_hf, sycl::half* out_hf) {
                 run_local_experts(b, M, rank, hits, n, x, out, x_hf, out_hf);
             },
-            rk.sh_out, rk.moe_out, shared, prepare_rank, place, fp16_pull, fp16_combine, speed_mode_);
+            rk.sh_out, rk.moe_out, shared, prepare_rank, place, fp16_pull, fp16_combine, speed_mode_ || highk);
         if (hits_hist) {
             HitsPhaseHist& hp = hist_for(M);
             ++hp.moe_layers;
@@ -5820,26 +5955,7 @@ private:
     void ffn_epn(const Block& b, int M, sycl::queue& q, Rank& rk, size_t slots, int32_t* route_ids, float* route_w,
                  double t_rt0, Shared& shared) {
         using namespace dsv41_graph_detail;
-        if (packed_router_readback) {
-            read_route_packet(b.owner, q, rk.route_packet, slots);
-        } else {
-            q.memcpy(host_ids.data(), route_ids, slots * sizeof(int32_t));
-            q.wait_and_throw();
-            q.memcpy(host_w.data(), route_w, slots * sizeof(float));
-            q.wait_and_throw();
-        }
-        if (ep_profile) router_d2h_s += now_s() - t_rt0;
-        if (route_trace_) {
-            std::lock_guard lock(route_trace_mutex_);
-            dsv41_ep::write_ep6_route_trace(route_trace_.get(), b.il, M, verify_rows_ > 0, host_ids.data());
-        }
-        if (speed_mode_) {
-            for (int m = 0; m < M; ++m) {
-                (void)dsv41_speed_cone::prune_dsv41_speed_top6(
-                    host_ids.data() + size_t(m) * kTopK, host_w.data() + size_t(m) * kTopK, kTopK, speed_topk_,
-                    speed_delta_);
-            }
-        }
+        const bool highk = read_host_routes(b, M, q, rk, slots, route_ids, route_w, t_rt0);
         if (hits_hist) {
             cur_rank_us_.fill(-1.0);
             cur_rank_hits_.fill(0);
@@ -5851,19 +5967,35 @@ private:
         if (xeh_observed_) {
             uint32_t* sc = xeh_observed_->scores.data() + size_t(b.il) * size_t(kExperts);
             for (size_t s = 0; s < slots; ++s) {
+                if (highk && !host_w[s]) continue;
                 const int32_t ge = host_ids[s];
                 if (ge >= 0 && ge < kExperts && sc[ge] != UINT32_MAX) ++sc[ge];
             }
         }
 #endif
+        const size_t padding = highk ? pad_safe_highk_epn(host_ids.data(), host_w.data(), slots) : 0;
         const auto plan = epn_comm_->exchange_moe(
             b.owner, M, rk.cur, host_ids.data(), host_w.data(),
             [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
-                run_local_experts(b, M, rank, hits, n, x, out);
+                if (!padding || std::none_of(hits, hits + n, [](const auto& h) { return !h.weight; })) {
+                    run_local_experts(b, M, rank, hits, n, x, out);
+                    return;
+                }
+                // Only the padding rank needs a scatter. Its attention scratch is
+                // idle on this in-order queue (offload borrows it only for prefill).
+                static_assert(kVerifyMax * kTopK <= kExpertBatch && kTopK * kEmbd <= kQDim);
+                dsv41_ep::EpRankHit kept[kVerifyMax * kTopK];
+                BatchRows rows{};
+                const int count = compact_safe_highk_hits(hits, n, kept, rows.index);
+                float* scratch = ranks[size_t(rank)].q;
+                auto& qr = devs[size_t(rank)].q;
+                run_local_experts(b, M, rank, kept, count, x, scratch);
+                qr.memset(out, 0, size_t(n) * kEmbd * sizeof(float));
+                qr.parallel_for(hit_grid(count), Dsv41ScatterHitRowsKernel{{}, scratch, out, rows});
             },
             rk.sh_out, rk.moe_out, shared, !(hits_hist || block_profile_));
         if (hits_hist) ++hist_for(M).moe_layers;
-        n_hits += plan.total_hits();
+        n_hits += plan.total_hits() - padding;
     }
 
     // Owner change between consecutive blocks: HC streams and the lagged pre move to the next owner.
@@ -6139,7 +6271,7 @@ private:
     }
 
     // One target pass over tokens[0, M) at positions cur_pos .. cur_pos + M - 1; cur_pos is advanced by the caller.
-    // head_rows: 0, 1 (last row) or M (verify). A verify pass forces exact rows, saves its rollback state and leaves the
+    // head_rows: 0, 1 (last row) or M (verify). A verify pass forces row-invariant kernels, saves rollback state and leaves the
     // DSpark rings to the caller (only the accepted prefix is injected). Fails closed.
     void run_forward(const int32_t* tokens, int M, int head_rows, bool verify) {
         using namespace dsv41_graph_detail;

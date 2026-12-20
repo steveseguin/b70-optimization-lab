@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -937,6 +938,7 @@ private:
             if (!version || now.st_size != stamp.st_size ||
                 now.st_mtim.tv_sec != stamp.st_mtim.tv_sec || now.st_mtim.tv_nsec != stamp.st_mtim.tv_nsec ||
                 now.st_ctim.tv_sec != stamp.st_ctim.tv_sec || now.st_ctim.tv_nsec != stamp.st_ctim.tv_nsec) {
+                if (version == UINT32_MAX) throw std::overflow_error("Engram table version exhausted");
                 stamp = now;
                 ++version;
             }
@@ -945,13 +947,21 @@ private:
         }
     };
 
-    // B70_DSV41_ENGRAM_CACHE_MIB is a per-reader budget including tags and stripes.
-    // Store only the on-disk bytes, so both worker modes keep their original decoder.
+    // One cache per immutable (open file, table offset, type, row width). Global row
+    // numbers include head offsets. Reset cancels tickets, but these raw bytes stay
+    // valid until the module's file version changes or the reader is destroyed.
     class RowCache {
         static constexpr size_t ways = 4, stripes = 128;
         struct Set {
             uint64_t tags[ways]{};
-            unsigned next = 0;  // FIFO within this set
+            uint8_t order[ways]{0, 1, 2, 3};  // MRU first, unused ways at the back
+
+            void touch(size_t way) noexcept {
+                size_t pos = 0;
+                while (order[pos] != way) ++pos;
+                for (; pos; --pos) order[pos] = order[pos - 1];
+                order[0] = uint8_t(way);
+            }
         };
         struct alignas(64) Stripe {
             std::mutex mu;
@@ -965,17 +975,18 @@ private:
 
     public:
         static size_t budget() {
-            const char* value = std::getenv("B70_DSV41_ENGRAM_CACHE_MIB");
+            const char* value = std::getenv("B70_DSV41_ENGRAM_CACHE_MB");
+            if (!value || !*value) value = std::getenv("B70_DSV41_ENGRAM_CACHE_MIB"); // older launchers
             char* end = nullptr;
-            const long mib = value && *value ? std::strtol(value, &end, 10) : 32;
+            const long mib = value && *value ? std::strtol(value, &end, 10) : 64;
             if (end && *end) return 0;
-            return size_t(std::clamp(mib, 0L, 256L)) << 20;
+            return size_t(std::clamp(mib, 0L, 512L)) << 20;
         }
 
         static size_t compute_sets(size_t budget, size_t rb) noexcept {
             if (!rb || rb > (SIZE_MAX - sizeof(Set)) / ways || budget <= sizeof(RowCache)) return 0;
             const size_t per_set = sizeof(Set) + ways * rb;
-            return (budget - sizeof(RowCache)) / per_set;
+            return std::bit_floor((budget - sizeof(RowCache)) / per_set);
         }
 
         RowCache(size_t budget, size_t rb)
@@ -994,7 +1005,7 @@ private:
             }
             const uint32_t key = (uint32_t(module) << 31) | row;
             const uint64_t tag = (uint64_t(version) << 32) | key;
-            const size_t i = key % count_;
+            const size_t i = (row ^ (module * 0x9e3779b9u)) & (count_ - 1);
             auto& set = sets_[i];
             auto& stripe = locks_[i % stripes];
             uint8_t* base = data_.get() + i * ways * rb;
@@ -1003,6 +1014,7 @@ private:
                 for (size_t w = 0; w < ways; ++w) {
                     if (set.tags[w] == tag) {
                         std::memcpy(dst, base + w * rb, rb);
+                        set.touch(w);
                         ++stripe.hits;
                         return;
                     }
@@ -1013,11 +1025,11 @@ private:
             // active batch for this module. Publish only a complete read.
             table.file->read_at(dst, rb, table.table_base_off + uint64_t(row) * rb);
             std::lock_guard lock(stripe.mu);
-            const size_t w = set.next;
+            const size_t w = set.order[ways - 1];
             if (set.tags[w]) ++stripe.evictions;
             std::memcpy(base + w * rb, dst, rb);
             set.tags[w] = tag;
-            set.next = (w + 1) % ways;
+            set.touch(w);
         }
 
         CacheStats stats() {
@@ -1055,7 +1067,7 @@ private:
         std::exception_ptr failure;
         std::vector<size_t> reads;
     };
-    EngramTable table_;
+    const EngramTable table_;
     std::unique_ptr<RowCache> cache_;
     bool fast_ = true;
     size_t n_workers_ = kDefaultFastWorkers;
@@ -1338,7 +1350,15 @@ public:
             throw;
         }
     }
-    ~DeepSeek41EngramReader() { stop(); }
+    ~DeepSeek41EngramReader() {
+        stop();
+        if (env_flag("B70_DSV41_ENGRAM_CACHE_STATS", false)) {
+            const auto s = cache_stats();
+            std::fprintf(stderr, "[DeepSeek41] Engram cache bytes=%zu hits=%llu misses=%llu evictions=%llu\n",
+                         s.bytes_used, (unsigned long long)s.hits, (unsigned long long)s.misses,
+                         (unsigned long long)s.evictions);
+        }
+    }
 
     bool fast_mode() const noexcept { return fast_; }
     size_t workers() const noexcept { return n_workers_; }
