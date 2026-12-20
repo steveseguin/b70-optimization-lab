@@ -165,16 +165,7 @@ inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, boo
     return 2 * (q8 ? elems + elems / 32 * sizeof(uint16_t) : elems * sizeof(uint16_t));
 }
 
-inline int accepted_prefix(const int32_t* inputs, const int32_t* predictions, int drafts,
-                           const std::vector<int32_t>* stops) {
-    int n = 0;
-    while (n < drafts && predictions[n] == inputs[n + 1]) {
-        if (stops && std::find(stops->begin(), stops->end(), predictions[n]) != stops->end()) break;
-        ++n;
-    }
-    return n;
-}
-
+struct TreeDeviceMeta;
 } // namespace b70::muse
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -224,6 +215,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         int32_t* tokens;
 #ifndef B70_XE_LPG
         Bf16x2Scratch bf16x2;
+        muse::MuseLayerKvDesc* d_kv_descs_ = nullptr;
 #endif
     };
 
@@ -272,9 +264,24 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Increase depth after a full keep, decrease it after losing two or more.
     int depth_ = 0, depth_lo_ = 0, depth_hi_ = 0;
     bool adaptive_draft_ = false;
+#ifndef B70_XE_LPG
+    std::string ddtree_env_;
+    bool ddtree_active_ = false;
+    const float ddtree_cut_ = muse::df2::parse_ddtree_cut(std::getenv("B70_MUSE_DDTREE_CUT"));
+    const float ddtree_temp_ = muse::df2::parse_ddtree_temp(std::getenv("B70_MUSE_DDTREE_TEMP"));
+    const int ddtree_nodes_override_ = muse::df2::parse_ddtree_nodes(std::getenv("B70_MUSE_DDTREE_NODES"));
+    int ddtree_nodes_cfg_ = 0;
+
+    void apply_ddtree_policy() {
+        ddtree_active_ = muse::df2::ddtree_enabled(int(quality_.mode), ddtree_env_.c_str());
+        ddtree_nodes_cfg_ = ddtree_nodes_override_ ? ddtree_nodes_override_
+                                                  : (spec_explicit_ ? spec_k_ : muse::df2::proposals);
+    }
+#endif
     bool spec_stats_ = false;
     struct SpecStats {
         int steps = 0, guessed = 0, kept = 0;
+        int tree_steps = 0, tree_branch_hits = 0;
         int through[kVerifyChunkMax] = {};
     } stats_;
     std::vector<int32_t> history_;
@@ -336,6 +343,9 @@ class MuseGlimmerGraph final : public ModelGraph {
         depth_lo_ = policy.lo;
         depth_hi_ = policy.hi;
         adaptive_draft_ = policy.adaptive;
+#ifndef B70_XE_LPG
+        apply_ddtree_policy();
+#endif
     }
 
     // Return the budget left for the assistant after all target allocations,
@@ -355,6 +365,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         const size_t widest = assistant_bytes ? std::max(c.n_ff, muse::df2::features) : c.n_ff;
         const size_t workspace = detail::kGqaSplitkRowCapFloats + muse::kPrefill * (widest + widest / 32);
 #ifndef B70_XE_LPG
+        const size_t desc_bytes = c.n_layers * sizeof(muse::MuseLayerKvDesc);
         const size_t bf16x2_max_k = size_t(std::max(c.n_embd, c.n_ff));
         const size_t bf16x2_bytes = (quality_.bf16x2_dpas && quality_.xmx)
             ? (size_t(16) * bf16x2_max_k * sizeof(sycl::ext::oneapi::bfloat16) +
@@ -362,7 +373,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                q4k_muse_bf16x2::kMaxPartialsFloats * sizeof(float))
             : 0;
 #else
-        const size_t bf16x2_bytes = 0;
+        const size_t bf16x2_bytes = 0, desc_bytes = 0;
 #endif
         const size_t slice = !head_split_ ? 0
             : (r > 0 ? ggml_row_bytes(GGML_Q4_K, c.n_embd) * size_t(c.vocab_size / tp_) +
@@ -370,7 +381,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                   size_t(kVerifyChunkMax) * (c.vocab_size / tp_ + 2 * kGemma4ArgmaxParts) * sizeof(float);
         const size_t need = slice + muse::shard_bytes(c, shard, tp_, r) + muse::kv_bytes(c, shard, ctx_, quality_.q8_kv) +
                             (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes +
-                            bf16x2_bytes + (r == 0 ? vision_reserve_ : 0);
+                            desc_bytes + bf16x2_bytes + (r == 0 ? vision_reserve_ : 0);
         if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Muse requires in-order queues and free VRAM reporting "
                                      "(set ZES_ENABLE_SYSMAN=1 before SYCL initialization)");
@@ -458,6 +469,14 @@ class MuseGlimmerGraph final : public ModelGraph {
                 w.values = d.alloc_dev<sycl::half>(elems);
             }
         }
+#ifndef B70_XE_LPG
+        std::vector<muse::MuseLayerKvDesc> descs;
+        descs.reserve(a.layers.size());
+        for (const Layer& w : a.layers)
+            descs.push_back({w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc, w.plan.window});
+        a.d_kv_descs_ = d.alloc_dev<muse::MuseLayerKvDesc>(descs.size());
+        d.q.memcpy(a.d_kv_descs_, descs.data(), descs.size() * sizeof(muse::MuseLayerKvDesc)).wait_and_throw();
+#endif
         uint32_t bad = 1;
         if (invalid) d.q.memcpy(&bad, invalid, sizeof(bad)).wait_and_throw();
         auto scratch = [&](int width) { return d.alloc_dev<float>(size_t(muse::kPrefill) * width); };
@@ -501,6 +520,9 @@ public:
             // Fail at startup even if only a later mode switch would use it.
             muse::df2::parse_bal_spec(bal_spec_env_.c_str());
         }
+#ifndef B70_XE_LPG
+        if (const char* tree = std::getenv("B70_MUSE_DDTREE")) ddtree_env_ = tree;
+#endif
         apply_spec_policy();
         muse::validate_weights(file);
         const size_t draft_weights = draft ? muse::df2::validate(*draft) : 0;
@@ -711,6 +733,9 @@ public:
         adapt_env_.clear();
         spec_k_ = depth_ = depth_lo_ = depth_hi_ = k;
         adaptive_draft_ = false;
+#ifndef B70_XE_LPG
+        apply_ddtree_policy();
+#endif
     }
     bool last_forward_used_split_head() const { return last_split_head_; }
     void copy_last_logits(float* dst, int scores) {
@@ -736,10 +761,14 @@ public:
     void set_spec_stats(bool on) override { spec_stats_ = on; }
     void finish_request() override {
         prefill_.reset();
-        if (spec_stats_ && assistant_ && stats_.steps)
-            std::fprintf(stderr, "[Muse] DFlash-2 steps=%d guessed=%d kept=%d prefix=%d,%d,%d,%d,%d,%d,%d\n",
+        if (spec_stats_ && assistant_ && stats_.steps) {
+            std::fprintf(stderr, "[Muse] DFlash-2 steps=%d guessed=%d kept=%d prefix=%d,%d,%d,%d,%d,%d,%d",
                          stats_.steps, stats_.guessed, stats_.kept, stats_.through[1], stats_.through[2],
                          stats_.through[3], stats_.through[4], stats_.through[5], stats_.through[6], stats_.through[7]);
+            if (stats_.tree_steps)
+                std::fprintf(stderr, " tree_steps=%d tree_branch_hits=%d", stats_.tree_steps, stats_.tree_branch_hits);
+            std::fputc('\n', stderr);
+        }
         stats_ = {};
     }
 
@@ -803,21 +832,46 @@ public:
         int32_t inputs[kVerifyChunkMax] = {cur}, predictions[kVerifyChunkMax];
         const int want = assistant_ ? depth_ : mtp_draft_count();
         const int cap = std::min({want, max_new - 1, ctx_ - pos_ - 1});
-        int n = 0;
-        if (cap > 0 && assistant_) {
-            assistant_->propose(pos_, cur, cap, inputs + 1);
-            n = cap;
-        } else if (cap > 0) {
-            n = lookup_.propose(history_.data(), pos_, cur, cap, inputs + 1);
-            if (!muse::vision::valid_lookup_proposal(inputs + 1, n, cfg_.vocab_size)) n = 0;
+        int n = 0, keep = 0, n_draft = 0;
+#ifndef B70_XE_LPG
+        if (assistant_ && ddtree_active_ && cap > 0) {
+            const int tree_nodes = std::min({ddtree_nodes_cfg_, max_new - 1, ctx_ - pos_ - 1});
+            n_draft = std::min(depth_, tree_nodes);
+            muse::df2::DdTreePlan plan;
+            assistant_->propose_tree(pos_, cur, n_draft, tree_nodes, ddtree_temp_, ddtree_cut_, plan);
+            n = plan.n - 1;
+            forward(plan.tokens, plan.n, plan.n, predictions, false, plan.is_tree ? &plan : nullptr);
+            int path_rows[kVerifyChunkMax];
+            int32_t emitted[kVerifyChunkMax];
+            keep = muse::df2::accept_ddtree(plan, predictions, stops, emitted, path_rows);
+            const bool on_spine = muse::df2::is_identity_prefix(path_rows, keep + 1);
+            if (plan.is_tree && !on_spine) compact_path(path_rows, keep + 1);
+            if (spec_stats_) {
+                ++stats_.tree_steps;
+                stats_.tree_branch_hits += !on_spine;
+            }
+            // The final target pick is the next anchor. Its KV is not computed yet.
+            std::copy_n(emitted, keep, inputs + 1);
+            out.assign(emitted, emitted + keep + 1);
+        } else
+#endif
+        {
+            if (cap > 0 && assistant_) {
+                assistant_->propose(pos_, cur, cap, inputs + 1);
+                n = n_draft = cap;
+            } else if (cap > 0) {
+                n = lookup_.propose(history_.data(), pos_, cur, cap, inputs + 1);
+                if (!muse::vision::valid_lookup_proposal(inputs + 1, n, cfg_.vocab_size)) n = 0;
+            }
+            forward(inputs, n + 1, n + 1, predictions);
+            keep = muse::accepted_prefix(inputs, predictions, n, stops);
+            out.assign(predictions, predictions + keep + 1);
         }
-        forward(inputs, n + 1, n + 1, predictions);
-        const int keep = muse::accepted_prefix(inputs, predictions, n, stops);
-        out.assign(predictions, predictions + keep + 1);
         commit(inputs, keep + 1);
-        if (adaptive_draft_ && assistant_ && n == want) {
-            if (keep == n) depth_ = std::min(depth_ + 1, depth_hi_);
-            else if (keep + 2 <= n) depth_ = std::max(depth_ - 1, depth_lo_);
+        // Adapt by proposed depth. Stats count actual target-verified nodes.
+        if (adaptive_draft_ && assistant_ && n_draft == depth_) {
+            if (keep == n_draft) depth_ = std::min(depth_ + 1, depth_hi_);
+            else if (keep + 2 <= n_draft) depth_ = std::max(depth_ - 1, depth_lo_);
         }
         if (spec_stats_ && assistant_) {
             ++stats_.steps;
@@ -830,6 +884,24 @@ public:
     }
 
 private:
+#ifndef B70_XE_LPG
+    void compact_path(const int* path_rows, int count) {
+        const int ring_pos = pos_ - gemma4_ring::ring_shift(pos_, ring_.window, ring_.cap);
+        // Each in-order queue consumes the compacted rows before its next
+        // commit or target forward, even with the assistant on rank zero only.
+        for (int r = 0; r < tp_; ++r) {
+            const auto& a = ranks_[r];
+            auto compact = [&]<bool Q8>() {
+                muse::launch_compact_muse_kv_path<Q8>(devs_[r].q, a.d_kv_descs_, cfg_.n_layers,
+                    a.layout.heads.kv_local, pos_, ring_pos, ring_.cap, path_rows, count);
+            };
+            if (quality_.q8_kv) compact.template operator()<true>();
+            else compact.template operator()<false>();
+            if (!r || assistant_->split()) assistant_->compact_tapped(r, path_rows, count);
+        }
+    }
+#endif
+
     void check_append(size_t rows) const {
         if (rows > size_t(ctx_ - pos_)) throw std::invalid_argument("Muse: context limit exceeded");
     }
@@ -908,7 +980,8 @@ private:
 
     // normed: the previous layer already wrote this layer's attention norm.
     // next: the following layer, whose attention norm this layer may write.
-    void layer(int r, const Layer& w, int M, int ring_pos, bool normed, const Layer* next) {
+    void layer(int r, const Layer& w, int M, int ring_pos, bool normed, const Layer* next,
+               [[maybe_unused]] const muse::TreeDeviceMeta* meta) {
         auto& queue = devs_[r].q;
         auto& a = ranks_[r];
         const auto& h = a.layout.heads;
@@ -944,7 +1017,14 @@ private:
         const int kv_pos = w.plan.window ? ring_pos : pos_;
         // The fused kernel rotates whole 128-value heads, as Glimmer does.
         if (!quality_.q8_kv && fused && (!w.plan.uses_rope() || cfg_.rope_dim_swa == D)) {
-            prof_emit(muse::launch_qk_prep(queue, a.q, a.k, a.v, w.q_norm, w.k_norm, w.keys, w.values, M, h.h_local,
+#ifndef B70_XE_LPG
+            if (meta)
+                prof_emit(muse::launch_qk_prep_tree(queue, a.q, a.k, a.v, w.q_norm, w.k_norm, w.keys, w.values,
+                    M, h.h_local, h.kv_local, D, cfg_.rms_eps, w.plan.uses_rope(), pos_, cfg_.rope_theta_swa,
+                    kv_pos, w.plan.window ? ring_.cap : 0, *meta));
+            else
+#endif
+                prof_emit(muse::launch_qk_prep(queue, a.q, a.k, a.v, w.q_norm, w.k_norm, w.keys, w.values, M, h.h_local,
                                            h.kv_local, D, cfg_.rms_eps, w.plan.uses_rope(), pos_,
                                            cfg_.rope_theta_swa, kv_pos, w.plan.window ? ring_.cap : 0));
         } else {
@@ -952,8 +1032,17 @@ private:
             launch_head_rmsnorm(queue, a.k, w.k_norm, M, h.kv_local, D, cfg_.rms_eps);
             // RoPE always sees the logical position, never the physical ring offset.
             if (w.plan.uses_rope()) {
-                launch_rope(queue, a.q, M, h.h_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
-                launch_rope(queue, a.k, M, h.kv_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
+                auto rotate = [&](float* x, int heads) {
+#ifndef B70_XE_LPG
+                    if (meta) {
+                        muse::launch_rope_tree(queue, x, M, heads, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, *meta);
+                        return;
+                    }
+#endif
+                    launch_rope(queue, x, M, heads, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
+                };
+                rotate(a.q, h.h_local);
+                rotate(a.k, h.kv_local);
             }
             if (quality_.q8_kv)
                 launch_kv_write_q8(queue, a.k, a.v, w.k_q8, w.k_sc, w.v_q8, w.v_sc, M, kv_pos, h.kv_local, D);
@@ -977,6 +1066,13 @@ private:
         const int rows = verify_chunk_cap(M, 1);
         const float scale = 1.0f / std::sqrt(float(D));
         auto attend = [&]<bool Q8>() {
+#ifndef B70_XE_LPG
+            if (meta) {
+                muse::launch_muse_gqa_tree<Q8>(queue, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
+                    attn, M, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window, *meta);
+                return;
+            }
+#endif
             if (fused && rows < M && verify_chunk_width() > 1 && M <= kVerifyChunkMax && kv_pos + 1 >= 128 &&
                 launch_gqa_splitk_if_applicable<Q8>(queue, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
                                                     attn, M, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window))
@@ -1039,7 +1135,8 @@ private:
         }
     }
 
-    void forward(const int32_t* tokens, int M, int scores, int32_t* out, bool skip = false) {
+    void forward(const int32_t* tokens, int M, int scores, int32_t* out, bool skip = false,
+                 const muse::df2::DdTreePlan* tree = nullptr) {
         if (!tokens || M < 1 || M > muse::kPrefill || scores < 0 || scores > kVerifyChunkMax || scores > M)
             throw std::invalid_argument("Muse: invalid token chunk");
         check_append(M); // preserve the engine's whole-append prefill target
@@ -1067,6 +1164,17 @@ private:
             }
         }
 
+        const muse::TreeDeviceMeta* meta = nullptr;
+#ifndef B70_XE_LPG
+        muse::TreeDeviceMeta device_meta{};
+        if (tree && tree->is_tree) {
+            if (tree->n != M || scores != M) throw std::logic_error("Muse: invalid tree verification width");
+            device_meta = muse::tree_device_meta(*tree);
+            meta = &device_meta;
+        }
+#endif
+        // Reserve all physical DFS rows, including siblings at the same
+        // logical depth. translate checks the entire span against both halves.
         const int ring_pos = gemma4_ring::translate(ring_, pos_, M);
         const int E = cfg_.n_embd;
         // Both full and split heads use the same verification dispatch.
@@ -1102,7 +1210,7 @@ private:
                 if (!skip && assistant_ && (r == 0 || assistant_->split())) assistant_->capture(r, il, M);
                 const bool chain = fused_small();
                 layer(r, a.layers[il], M, ring_pos, chain && il > 0,
-                      chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr);
+                      chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr, meta);
 #ifdef ARCANE_MUSE_TEST_PROBE
                 if (r == 0 && observe_) observe_(queue, a.x, pos_, M, il + 1);
 #endif
@@ -1181,8 +1289,17 @@ private:
         uint32_t picks[kVerifyChunkMax];
         std::vector<std::vector<int32_t>> histories(scores);
         for (int m = 0; m < scores; ++m) {
-            positions[m] = pos_ + m;
-            histories[m] = sampling_row_history(tokens + 1, m);
+            if (tree && tree->is_tree) {
+                int32_t anc_tokens[kVerifyChunkMax];
+                const int depth = tree->depth[m];
+                for (int d = 1; d <= depth; ++d)
+                    anc_tokens[d - 1] = tree->tokens[tree->anc_row[m][d]];
+                positions[m] = uint64_t(pos_ + depth);
+                histories[m] = sampling_row_history(anc_tokens, depth);
+            } else {
+                positions[m] = pos_ + m;
+                histories[m] = sampling_row_history(tokens + 1, m);
+            }
         }
         sampler::sample_rows_1rank(queue, logits_, scores, V, sampling_, positions, histories, picks, &sampler_scratch_);
         for (int m = 0; m < scores; ++m)

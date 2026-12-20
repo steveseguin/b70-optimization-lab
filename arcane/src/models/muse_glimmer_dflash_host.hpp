@@ -6,17 +6,33 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace b70::muse {
+inline int accepted_prefix(const int32_t* inputs, const int32_t* predictions, int drafts,
+                           const std::vector<int32_t>* stops) {
+    int n = 0;
+    while (n < drafts && predictions[n] == inputs[n + 1]) {
+        if (stops && std::find(stops->begin(), stops->end(), predictions[n]) != stops->end()) break;
+        ++n;
+    }
+    return n;
+}
+} // namespace b70::muse
 
 namespace b70::muse::df2 {
 inline constexpr int layers = 5, embd = 6656, ff = 19968, vocab = 202048;
 inline constexpr int head_dim = 128, heads = 32, kv_heads = 8, q_dim = heads * head_dim, kv_dim = kv_heads * head_dim;
 inline constexpr int block = 16, max_rows = 8, window = 2048, ring = 4096;
+inline constexpr int proposals = max_rows - 1;
 inline constexpr int conv_taps = 2, group_size = 16, groups = embd / group_size, dynamic = 2 * conv_taps * groups;
 inline constexpr int rank = 256, topk = 16, mask = 201818, chunks = 32;
 inline constexpr float theta = 500000.f, eps = 1e-5f;
@@ -24,6 +40,134 @@ inline constexpr float theta = 500000.f, eps = 1e-5f;
 inline constexpr std::array<int, 5> taps{2, 14, 26, 38, 50};
 inline constexpr int features = embd * int(taps.size());
 static_assert(embd % group_size == 0 && ring >= window + max_rows && (ring & (ring - 1)) == 0);
+
+struct DdTreePlan {
+    int n = 1;
+    bool is_tree = false;
+    int8_t parent[max_rows]{-1};
+    int8_t depth[max_rows]{};
+    uint8_t anc_mask[max_rows]{};
+    uint8_t anc_row[max_rows][max_rows]{};
+    int32_t tokens[max_rows]{};
+};
+
+inline void finalize_tree_plan(DdTreePlan& plan) {
+    if (plan.n < 1 || plan.n > max_rows || plan.parent[0] != -1)
+        throw std::logic_error("Muse DDTree: invalid size or root");
+    plan.is_tree = false;
+    plan.depth[0] = 0;
+    plan.anc_mask[0] = 1;
+    plan.anc_row[0][0] = 0;
+    for (int i = 1; i < plan.n; ++i) {
+        const int p = plan.parent[i];
+        // DFS can only extend the previous row or backtrack to one of its ancestors.
+        if (p < 0 || p >= i || !(plan.anc_mask[i - 1] & (1u << p)))
+            throw std::logic_error("Muse DDTree: invalid DFS parent");
+        plan.is_tree |= p != i - 1;
+        plan.depth[i] = plan.depth[p] + 1;
+        plan.anc_mask[i] = plan.anc_mask[p] | (1u << i);
+        std::copy_n(plan.anc_row[p], plan.depth[i], plan.anc_row[i]);
+        plan.anc_row[i][plan.depth[i]] = uint8_t(i);
+    }
+}
+
+inline DdTreePlan build_ddtree_from_lattice(int32_t anchor, int n_draft, const int32_t* cand_ids,
+                                            const float* scores, int tree_nodes, float tree_temp = 1.f,
+                                            float tree_cut = 0.02f) {
+    if (!cand_ids || !scores || n_draft < 1 || n_draft > proposals || tree_nodes < 1 || tree_nodes > proposals ||
+        !(tree_temp > 0.f && std::isfinite(tree_temp)) || !(tree_cut >= 0.f && tree_cut <= 1.f))
+        throw std::invalid_argument("Muse DDTree: invalid lattice parameters");
+
+    // Expansion indices are stable until the final DFS. Each parent contributes
+    // at most topk edges and we expand at most tree_nodes parents.
+    struct Node {
+        int parent, depth, slot;
+        int32_t token;
+        double logp;
+    };
+    Node nodes[max_rows], frontier[proposals * topk];
+    nodes[0] = {-1, 0, 0, anchor, 0.};
+    int count = 1, end = 0;
+    while (count <= tree_nodes) {
+        const int u = count - 1;
+        const auto& node = nodes[u];
+        const int d = node.depth;
+        if (d < n_draft) {
+            const auto* ids = cand_ids + d * topk;
+            const auto* row = scores + (d * topk + node.slot) * topk;
+            const int begin = end;
+            double peak = -std::numeric_limits<double>::infinity();
+            for (int k = 0; k < topk; ++k) {
+                if (ids[k] < 0 || ids[k] >= vocab || !std::isfinite(row[k])) continue;
+                int j = begin;
+                while (j < end && frontier[j].token != ids[k]) ++j;
+                // Deduplicate before normalizing. The winning slot is also
+                // the predecessor index for this edge's next distribution.
+                if (j < end && row[frontier[j].slot] >= row[k]) continue;
+                if (j == end) ++end;
+                frontier[j] = {u, d + 1, k, ids[k], row[k]};
+                peak = std::max(peak, double(row[k]));
+            }
+            if (end > begin) {
+                double sum = 0.;
+                for (int j = begin; j < end; ++j) {
+                    frontier[j].logp = (frontier[j].logp - peak) / tree_temp;
+                    sum += std::exp(frontier[j].logp);
+                }
+                const double base = node.logp - std::log(sum);
+                for (int j = begin; j < end; ++j) frontier[j].logp += base;
+            }
+        }
+        if (!end) break;
+        auto* best = std::min_element(frontier, frontier + end, [](const Node& a, const Node& b) {
+            if (a.logp != b.logp) return a.logp > b.logp;
+            if (a.parent != b.parent) return a.parent < b.parent;
+            return a.slot < b.slot;
+        });
+        if (std::exp(best->logp) < tree_cut) break;
+        nodes[count++] = *best;
+        *best = frontier[--end];
+    }
+
+    DdTreePlan plan;
+    plan.tokens[0] = anchor;
+    // Siblings entered the frontier together. Selection order among them is
+    // therefore already descending cumulative log probability, then slot.
+    auto visit = [&](auto&& self, int u, int row) -> void {
+        for (int i = u + 1; i < count; ++i) {
+            if (nodes[i].parent != u) continue;
+            const int child = plan.n++;
+            plan.parent[child] = int8_t(row);
+            plan.tokens[child] = nodes[i].token;
+            self(self, i, child);
+        }
+    };
+    visit(visit, 0, 0);
+    finalize_tree_plan(plan);
+    return plan;
+}
+
+inline int accept_ddtree(const DdTreePlan& plan, const int32_t* predictions, const std::vector<int32_t>* stops,
+                         int32_t out_emitted[max_rows], int out_path_rows[max_rows]) {
+    int cur = 0, keep = 0;
+    out_path_rows[0] = 0;
+    for (;;) {
+        const int32_t want = predictions[cur];
+        out_emitted[keep] = want;
+        if (stops && std::find(stops->begin(), stops->end(), want) != stops->end()) break;
+        int child = cur + 1;
+        while (child < plan.n && (plan.parent[child] != cur || plan.tokens[child] != want)) ++child;
+        if (child == plan.n) break;
+        out_path_rows[++keep] = child;
+        cur = child;
+    }
+    return keep;
+}
+
+inline bool is_identity_prefix(const int* rows, int count) {
+    for (int i = 0; i < count; ++i) if (rows[i] != i) return false;
+    return true;
+}
 
 // The target's two-plane scratch is sized for the FFN, not the five-tap FC.
 inline constexpr bool bf16x2_fits(int k, int max_k) {
@@ -43,6 +187,47 @@ inline int parse_depth(const char*& text, const char* error) {
     if (errno != 0 || end == text || k < 1 || k >= max_rows) throw std::invalid_argument(error);
     text = end;
     return int(k);
+}
+
+inline bool ddtree_enabled(int mode, const char* env) {
+    std::string value(env ? env : "");
+    for (char& c : value) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (value.empty() || value == "auto") return mode != 0;
+    if (value == "1" || value == "true" || value == "on" || value == "yes") return true;
+    if (value == "0" || value == "false" || value == "off" || value == "no") return false;
+    throw std::invalid_argument("Muse: B70_MUSE_DDTREE must be auto, 1/0, true/false, on/off or yes/no");
+}
+
+inline float parse_ddtree_float(const char* s, float fallback, const char* error) {
+    if (!s || !*s) return fallback;
+    char* end = nullptr;
+    errno = 0;
+    const float value = std::strtof(s, &end);
+    if (std::isspace(static_cast<unsigned char>(*s)) || *end || !std::isfinite(value) || (errno && value == 0.f))
+        throw std::invalid_argument(error);
+    return value;
+}
+
+inline float parse_ddtree_cut(const char* s) {
+    constexpr const char* error = "Muse: B70_MUSE_DDTREE_CUT must be in [0,1]";
+    const float cut = parse_ddtree_float(s, 0.02f, error);
+    if (cut < 0.f || cut > 1.f) throw std::invalid_argument(error);
+    return cut;
+}
+
+inline float parse_ddtree_temp(const char* s) {
+    constexpr const char* error = "Muse: B70_MUSE_DDTREE_TEMP must be positive and finite";
+    const float temp = parse_ddtree_float(s, 1.f, error);
+    if (temp <= 0.f) throw std::invalid_argument(error);
+    return temp;
+}
+
+inline int parse_ddtree_nodes(const char* s) {
+    if (!s || !*s) return 0;
+    constexpr const char* error = "Muse: B70_MUSE_DDTREE_NODES must be in [1,7]";
+    const int nodes = parse_depth(s, error);
+    if (*s) throw std::invalid_argument(error);
+    return nodes;
 }
 
 inline SpecPolicy parse_bal_spec(const char* text) {

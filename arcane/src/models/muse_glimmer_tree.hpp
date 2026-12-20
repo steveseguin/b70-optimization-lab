@@ -1,0 +1,506 @@
+#pragma once
+// Muse Glimmer 1.5 verification. Logical time advances one step per ancestor,
+// while the target writes one physical KV row per node in DFS order.
+#ifndef B70_XE_LPG
+#include "muse_glimmer_dflash_host.hpp"
+#ifndef B70_SHARED_HOST_ONLY
+#include "xe2_gqa_splitk.hpp"
+#endif
+#include <bit>
+#include <type_traits>
+
+namespace b70::muse {
+
+struct TreeDeviceMeta {
+    int8_t depth[8];
+    uint8_t anc_row[8][8];
+
+    // Keep every access to the by-value kernel arguments at a fixed offset.
+    // Variable subscripts here make IGC copy the whole functor to scratch.
+    static_assert(std::endian::native == std::endian::little);
+    int node_depth(int m) const {
+        return int((std::bit_cast<uint64_t>(depth) >> (8 * m)) & 255);
+    }
+    uint64_t ancestors(int m) const {
+        const auto a = (m & 1) ? std::bit_cast<uint64_t>(anc_row[1]) : std::bit_cast<uint64_t>(anc_row[0]);
+        const auto b = (m & 1) ? std::bit_cast<uint64_t>(anc_row[3]) : std::bit_cast<uint64_t>(anc_row[2]);
+        const auto c = (m & 1) ? std::bit_cast<uint64_t>(anc_row[5]) : std::bit_cast<uint64_t>(anc_row[4]);
+        const auto d = (m & 1) ? std::bit_cast<uint64_t>(anc_row[7]) : std::bit_cast<uint64_t>(anc_row[6]);
+        return (m & 4) ? ((m & 2) ? d : c) : ((m & 2) ? b : a);
+    }
+    static size_t physical(uint64_t ancestors, int kv_pos, int t) {
+        return t < kv_pos ? t : kv_pos + int((ancestors >> (8 * (t - kv_pos))) & 255);
+    }
+};
+struct TreePathRows { int8_t row[8]; };
+static_assert(sizeof(TreeDeviceMeta) == 72 && sizeof(TreePathRows) == 8 && df2::max_rows == 8);
+
+inline TreeDeviceMeta tree_device_meta(const df2::DdTreePlan& plan) {
+    TreeDeviceMeta meta{};
+    for (int m = 0; m < plan.n; ++m) {
+        meta.depth[m] = plan.depth[m];
+        for (int d = 0; d <= meta.depth[m]; ++d) meta.anc_row[m][d] = plan.anc_row[m][d];
+    }
+    return meta;
+}
+
+inline TreePathRows tree_path_rows(const int* rows, int count) {
+    if (count < 1 || count > 8 || rows[0] != 0) throw std::invalid_argument("Muse: invalid tree path");
+    TreePathRows path{};
+    for (int j = 1; j < count; ++j) {
+        if (rows[j] <= rows[j - 1] || rows[j] >= 8) throw std::invalid_argument("Muse: invalid tree row");
+        path.row[j] = int8_t(rows[j]);
+    }
+    return path;
+}
+
+#ifndef B70_SHARED_HOST_ONLY
+struct MuseLayerKvDesc {
+    sycl::half *k_f16, *v_f16;
+    int8_t* k_q8;
+    sycl::half* k_sc;
+    int8_t* v_q8;
+    sycl::half* v_sc;
+    int window;
+};
+
+// Keep the normalization and rotation order of muse_glimmer_fused.hpp QkPrepKernel.
+// One 16-lane subgroup per (row, head). Q heads come first, then KV heads.
+// The KV-head subgroup also converts the matching V head.
+struct QkPrepTreeKernel {
+    float* q;
+    float* k;
+    const float* v;
+    const float* q_norm;
+    const float* k_norm;
+    sycl::half* keys;
+    sycl::half* values;
+    int M, h_local, kv_local, pos0, row0, cap;
+    float eps, theta;
+    bool rope;
+    TreeDeviceMeta meta;
+
+    static constexpr int SG = 16, D = 128, PerLane = D / SG;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::sub_group_size<16>,
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int per_row = h_local + kv_local;
+        // Uniform per subgroup, so the collectives below see whole subgroups.
+        const int idx = static_cast<int>(it.get_group(0)) * (static_cast<int>(it.get_local_range(0)) / SG) +
+                        static_cast<int>(sg.get_group_linear_id());
+        if (idx >= M * per_row) return;
+        const int m = idx / per_row, hh = idx % per_row;
+        const bool is_q = hh < h_local;
+        const int h = is_q ? hh : hh - h_local;
+        float* hptr = is_q ? q + (static_cast<size_t>(m) * h_local + h) * D
+                           : k + (static_cast<size_t>(m) * kv_local + h) * D;
+        const float* weight = is_q ? q_norm : k_norm;
+        // launch_head_rmsnorm: lane-strided sum of squares, then subgroup reduction.
+        float val[PerLane];
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < PerLane; ++j) {
+            const float t = hptr[lane + SG * j];
+            val[j] = t;
+            s += t * t;
+        }
+        s = sycl::reduce_over_group(sg, s, sycl::plus<float>());
+        const float inv = sycl::rsqrt(s / static_cast<float>(D) + eps);
+#pragma unroll
+        for (int j = 0; j < PerLane; ++j) {
+            const float w = weight ? weight[lane + SG * j] : 1.0f;
+            val[j] = val[j] * inv * w;
+        }
+        // launch_rope (non-NeoX, rope_dim == head_dim): pair (2i, 2i+1) sits in lanes (l, l^1).
+        if (rope) {
+            const int pos = pos0 + meta.node_depth(m);
+#pragma unroll
+            for (int j = 0; j < PerLane; ++j) {
+                const int e = lane + SG * j;
+                const int i = e >> 1;
+                const float other = sycl::permute_group_by_xor(sg, val[j], 1);
+                float freq = sycl::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(D));
+                const float angle = static_cast<float>(pos) * freq;
+                const float c = sycl::cos(angle);
+                const float sn = sycl::sin(angle);
+                const bool even = (e & 1) == 0;
+                const float x0 = even ? val[j] : other;
+                const float x1 = even ? other : val[j];
+                val[j] = even ? (x0 * c - x1 * sn) : (x0 * sn + x1 * c);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < PerLane; ++j) hptr[lane + SG * j] = val[j];
+        if (is_q) return;
+        // launch_kv_write_f16, then the ring mirror copies the same 16-bit values.
+        const int kv_dim = kv_local * D;
+        const int r = row0 + m;
+        const size_t dst = static_cast<size_t>(r) * kv_dim + static_cast<size_t>(h) * D;
+        const size_t twin = cap ? static_cast<size_t>(r < cap ? r + cap : r - cap) * kv_dim + static_cast<size_t>(h) * D
+                                : 0;
+        const float* vptr = v + (static_cast<size_t>(m) * kv_local + h) * D;
+#pragma unroll
+        for (int j = 0; j < PerLane; ++j) {
+            const int e = lane + SG * j;
+            const sycl::half kh = static_cast<sycl::half>(val[j]);
+            const sycl::half vh = static_cast<sycl::half>(vptr[e]);
+            keys[dst + e] = kh;
+            values[dst + e] = vh;
+            if (cap) {
+                keys[twin + e] = kh;
+                values[twin + e] = vh;
+            }
+        }
+    }
+};
+
+// rope: SWA layer (RoPE at logical positions pos0 + depth). row0: first
+// physical KV row. cap: ring capacity for the twin copy, 0 for none.
+inline sycl::event launch_qk_prep_tree(sycl::queue& q, float* qb, float* kb, const float* vb, const float* q_norm,
+                                       const float* k_norm, sycl::half* keys, sycl::half* values, int M, int h_local,
+                                       int kv_local, int head_dim, float eps, bool rope, int pos0, float theta, int row0,
+                                       int cap, TreeDeviceMeta meta) {
+    if (!q.is_in_order()) throw std::invalid_argument("Muse qk_prep_tree needs an in-order queue");
+    if (head_dim != QkPrepTreeKernel::D || M < 1 || M > 8 || h_local < 1 || kv_local < 1 || row0 < 0 || pos0 < 0 ||
+        (cap && (row0 + M > 2 * cap || M > cap)))
+        throw std::invalid_argument("Muse qk_prep_tree: unsupported shape");
+    constexpr int WG = 8 * QkPrepTreeKernel::SG;
+    const size_t items = static_cast<size_t>(M) * (h_local + kv_local) * QkPrepTreeKernel::SG;
+    const size_t glob = (items + WG - 1) / WG * WG;
+    return q.parallel_for(sycl::nd_range<1>(glob, WG),
+                          QkPrepTreeKernel{qb, kb, vb, q_norm, k_norm, keys, values, M, h_local, kv_local, pos0, row0,
+                                           cap, eps, theta, rope, meta});
+}
+
+struct RopeTreeKernel {
+    float* buf;
+    int total, n_heads, head_dim, rope_dim, pos0;
+    float theta;
+    TreeDeviceMeta meta;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::sub_group_size<16>,
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int g = int(it.get_global_id(0));
+        if (g >= total) return;
+        const int i = g % (rope_dim / 2), head = g / (rope_dim / 2);
+        const int pos = pos0 + meta.node_depth(head / n_heads);
+        const float freq = sycl::pow(theta, -2.0f * float(i) / float(rope_dim));
+        const float angle = float(pos) * freq;
+        const float c = sycl::cos(angle), s = sycl::sin(angle);
+        float* p = buf + size_t(head) * head_dim + 2 * i;
+        const float x0 = p[0], x1 = p[1];
+        p[0] = x0 * c - x1 * s;
+        p[1] = x0 * s + x1 * c;
+    }
+};
+
+inline void launch_rope_tree(sycl::queue& q, float* buf, int M, int n_heads, int head_dim, int rope_dim,
+                             int pos0, float theta, TreeDeviceMeta meta) {
+    if (M < 1 || M > 8 || n_heads < 1 || rope_dim <= 0 || rope_dim > head_dim || (rope_dim & 1))
+        throw std::invalid_argument("Muse: invalid tree RoPE geometry");
+    const int total = M * n_heads * (rope_dim / 2);
+    prof_emit(q.parallel_for(sycl::nd_range<1>((total + 255) / 256 * 256, 256),
+                             RopeTreeKernel{buf, total, n_heads, head_dim, rope_dim, pos0, theta, meta}));
+}
+
+struct MuseTreeAttention {
+    const float* Q;
+    const sycl::half *k_f16, *v_f16;
+    const int8_t* k_q8;
+    const sycl::half* k_sc;
+    const int8_t* v_q8;
+    const sycl::half* v_sc;
+    int kv_pos, n_heads, n_kv_heads, gqa_ratio, swa_window;
+    float scale;
+    TreeDeviceMeta meta;
+
+    int end(int m) const { return kv_pos + meta.node_depth(m) + 1; }
+    int start(int m) const {
+        const int len = end(m);
+        return swa_window > 0 && len > swa_window ? len - swa_window : 0;
+    }
+};
+
+// Same lane-local contiguous octets and online softmax as GqaSplitKPartKernel<...,128>.
+// Padded partitions have zero mass, so the common merge skips them.
+template<bool Q8_KV>
+struct MuseGqaTreeSplitKPartKernel {
+    static constexpr int NSG = detail::kGqaSplitkNsg;
+    MuseTreeAttention a;
+    float *part_o, *part_ms;
+    int n_splits;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::sub_group_size<16>,
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        using Vec = sycl::vec<std::conditional_t<Q8_KV, int8_t, sycl::half>, 8>;
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const int wg = int(it.get_group(0));
+        const int sp = wg % n_splits, tmp = wg / n_splits;
+        const int groups = (a.n_heads + NSG - 1) / NSG;
+        const int m = tmp / groups, h = tmp % groups * NSG + int(sg.get_group_linear_id());
+        if (h >= a.n_heads) return;
+        const int kvh = h / a.gqa_ratio;
+        const size_t head = size_t(m) * a.n_heads + h;
+        const size_t idx = head * n_splits + sp;
+        const int end = a.end(m), start = a.start(m), row_len = end - start;
+        const int splits = detail::gqa_splitk_row_splits(row_len, a.n_heads, 128);
+        const int block = splits ? (row_len + splits - 1) / splits : 0;
+        const int k0 = start + sp * block;
+        const int k1 = sp < splits ? std::min(end, k0 + block) : k0;
+        float q_reg[8], acc[8]{};
+#pragma unroll
+        for (int e = 0; e < 8; ++e) q_reg[e] = a.Q[head * 128 + lane * 8 + e];
+        constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+        float max_s = neg_inf, sum_e = 0.f;
+        const uint64_t ancestors = a.meta.ancestors(m);
+        for (int t = k0; t < k1; ++t) {
+            const size_t kh = TreeDeviceMeta::physical(ancestors, a.kv_pos, t) * a.n_kv_heads + kvh;
+            const size_t off = kh * 128 + lane * 8;
+            float dot = 0.f;
+            Vec v;
+            float vs = 1.f;
+            if constexpr (Q8_KV) {
+                const size_t b = kh * 4 + (lane >> 2);
+                const float ks = float(a.k_sc[b]);
+                vs = float(a.v_sc[b]);
+                const Vec k = *reinterpret_cast<const Vec*>(a.k_q8 + off);
+                v = *reinterpret_cast<const Vec*>(a.v_q8 + off);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) dot += q_reg[e] * (ks * float(k[e]));
+            } else {
+                const Vec k = *reinterpret_cast<const Vec*>(a.k_f16 + off);
+                v = *reinterpret_cast<const Vec*>(a.v_f16 + off);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) dot += q_reg[e] * float(k[e]);
+            }
+            const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * a.scale;
+            const float new_max = std::max(score, max_s);
+            const float alpha = sum_e > 0.f ? (max_s == new_max ? 1.f : sycl::exp(max_s - new_max)) : 0.f;
+            const float beta = score == neg_inf ? 0.f : (score == new_max ? 1.f : sycl::exp(score - new_max));
+            sum_e = sum_e * alpha + beta;
+            max_s = new_max;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float vv = Q8_KV ? vs * float(v[e]) : float(v[e]);
+                acc[e] = beta > 0.f ? acc[e] * alpha + beta * vv : acc[e] * alpha;
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) part_o[idx * 128 + lane * 8 + e] = acc[e];
+        if (lane == 0) {
+            part_ms[idx * 2] = k0 >= k1 ? -1e38f : max_s;
+            part_ms[idx * 2 + 1] = sum_e;
+        }
+    }
+};
+
+// launch_gqa_attn_kernel<...,16,false> stripes dimensions by lane, and keys by subgroup.
+template<bool Q8_KV>
+struct MuseGqaTreeShortKernel {
+    static constexpr int NSG = 16, SG = 16;
+    MuseTreeAttention a;
+    float* out;
+    int short_mask;
+    sycl::local_accessor<float, 1> smax, ssum, sout;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::sub_group_size<16>,
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int head = int(it.get_group(0)), m = head / a.n_heads;
+        if (!(short_mask & (1 << m))) return;
+        const int kvh = head % a.n_heads / a.gqa_ratio;
+        const auto sg = it.get_sub_group();
+        const int sg_id = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
+        float q_reg[8], acc[8]{};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) q_reg[j] = a.Q[head * 128 + lane + j * SG];
+        float max_s = -1e38f, sum_e = 0.f;
+        const uint64_t ancestors = a.meta.ancestors(m);
+        for (int t = a.start(m) + sg_id; t < a.end(m); t += NSG) {
+            const size_t kh = TreeDeviceMeta::physical(ancestors, a.kv_pos, t) * a.n_kv_heads + kvh;
+            float dot = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = lane + j * SG;
+                const size_t off = kh * 128 + d;
+                if constexpr (Q8_KV) dot += q_reg[j] * (float(a.k_sc[kh * 4 + (d >> 5)]) * float(a.k_q8[off]));
+                else dot += q_reg[j] * float(a.k_f16[off]);
+            }
+            const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * a.scale;
+            const float new_max = score > max_s ? score : max_s;
+            const float alpha = sum_e > 0.f ? sycl::exp(max_s - new_max) : 0.f;
+            const float beta = sycl::exp(score - new_max);
+            sum_e = sum_e * alpha + beta;
+            max_s = new_max;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = lane + j * SG;
+                const size_t off = kh * 128 + d;
+                float v;
+                if constexpr (Q8_KV) v = float(a.v_sc[kh * 4 + (d >> 5)]) * float(a.v_q8[off]);
+                else v = float(a.v_f16[off]);
+                acc[j] = acc[j] * alpha + beta * v;
+            }
+        }
+        if (!lane) {
+            smax[sg_id] = max_s;
+            ssum[sg_id] = sum_e;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sout[sg_id * 128 + lane + j * SG] = acc[j];
+        it.barrier(sycl::access::fence_space::local_space);
+
+        if (sg_id != 0) return;
+        float g_max = -1e38f;
+        for (int s = 0; s < NSG; ++s) if (ssum[s] > 0.f && smax[s] > g_max) g_max = smax[s];
+        // Consume each weight immediately. The sum and all eight outputs
+        // still accumulate in the original increasing subgroup order.
+        float g_sum = 0.f, vals[8]{};
+#pragma nounroll
+        for (int s = 0; s < NSG; ++s) {
+            const float weight = ssum[s] > 0.f ? sycl::exp(smax[s] - g_max) : 0.f;
+            g_sum += ssum[s] * weight;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vals[j] += sout[s * 128 + lane + j * SG] * weight;
+        }
+        const float inv_sum = g_sum > 0.f ? 1.f / g_sum : 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) out[head * 128 + lane + j * SG] = vals[j] * inv_sum;
+    }
+};
+
+template<bool Q8_KV>
+inline void launch_muse_gqa_tree(
+    sycl::queue& q, const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
+    const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
+    float* out, int M, int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale,
+    int swa_window, TreeDeviceMeta meta) {
+    if (!q.is_in_order() || head_dim != 128 || M < 1 || M > 8 || n_kv_heads < 1 ||
+        n_heads < 1 || n_heads % n_kv_heads || kv_pos < 0 || swa_window < 0)
+        throw std::invalid_argument("Muse: invalid tree attention geometry");
+    const MuseTreeAttention a{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, kv_pos, n_heads, n_kv_heads,
+                              n_heads / n_kv_heads, swa_window, scale, meta};
+    int splits = 0, short_mask = 0;
+    for (int m = 0; m < M; ++m) {
+        const int s = detail::gqa_splitk_enabled()
+                        ? detail::gqa_splitk_row_splits(a.end(m) - a.start(m), n_heads, 128) : 0;
+        if (!s) short_mask |= 1 << m;
+        splits = std::max(splits, s);
+    }
+    // The shared merge expects dense rows. On straddling trees its zero-mass
+    // placeholders are replaced in order by the short kernel below.
+    if (splits) {
+        const size_t parts = size_t(M) * n_heads * splits;
+        if (parts * 130 > detail::kGqaSplitkRowCapFloats)
+            throw std::invalid_argument("Muse: tree exceeds split-K scratch");
+        float* po = detail::gqa_splitk_scratch_pool().acquire(q, parts * 130);
+        float* ms = po + parts * 128;
+        constexpr int NSG = detail::kGqaSplitkNsg, WG = NSG * 16;
+        const size_t items = size_t(M) * ((n_heads + NSG - 1) / NSG) * WG;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(items * splits, WG),
+                                 MuseGqaTreeSplitKPartKernel<Q8_KV>{a, po, ms, splits}));
+        prof_emit(q.parallel_for(sycl::nd_range<1>(items, WG),
+                                 detail::GqaSplitKMergeKernel<128>{po, ms, out, n_heads, splits}));
+    }
+    if (short_mask) {
+        prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> smax(16, h), ssum(16, h), sout(16 * 128, h);
+            h.parallel_for(sycl::nd_range<1>(M * n_heads * 256, 256),
+                           MuseGqaTreeShortKernel<Q8_KV>{a, out, short_mask, smax, ssum, sout});
+        }));
+    }
+}
+
+// A lane owns eight consecutive dimensions at every row of this head.
+// The first four lanes also own one Q8 scale block each. All source reads
+// precede every store in the owning lane, even when the path overlaps itself.
+template<bool Q8_KV>
+struct CompactMuseKvPathKernel {
+    const MuseLayerKvDesc* descs;
+    int kv_heads, pos, ring_pos, cap, count;
+    TreePathRows path;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::sub_group_size<16>,
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        using Vec = sycl::vec<std::conditional_t<Q8_KV, int8_t, sycl::half>, 8>;
+        const int idx = int(it.get_group(0)), head = idx % kv_heads;
+        const int lane = int(it.get_sub_group().get_local_linear_id());
+        const auto& w = descs[idx / kv_heads];
+        const int base = w.window > 0 ? ring_pos : pos;
+        auto* k = Q8_KV ? reinterpret_cast<Vec*>(w.k_q8) : reinterpret_cast<Vec*>(w.k_f16);
+        auto* v = Q8_KV ? reinterpret_cast<Vec*>(w.v_q8) : reinterpret_cast<Vec*>(w.v_f16);
+        Vec keys[7], values[7];
+        sycl::half ks[7], vs[7];
+#pragma unroll
+        for (int j = 1; j < 8; ++j) {
+            if (j >= count) continue;
+            const size_t src = size_t(base + path.row[j]) * kv_heads + head;
+            keys[j - 1] = k[src * 16 + lane];
+            values[j - 1] = v[src * 16 + lane];
+            if constexpr (Q8_KV) {
+                if (lane < 4) {
+                    ks[j - 1] = w.k_sc[src * 4 + lane];
+                    vs[j - 1] = w.v_sc[src * 4 + lane];
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 1; j < 8; ++j) {
+            if (j >= count) continue;
+            auto write = [&](int row) {
+                const size_t dst = size_t(row) * kv_heads + head;
+                k[dst * 16 + lane] = keys[j - 1];
+                v[dst * 16 + lane] = values[j - 1];
+                if constexpr (Q8_KV) {
+                    if (lane < 4) {
+                        w.k_sc[dst * 4 + lane] = ks[j - 1];
+                        w.v_sc[dst * 4 + lane] = vs[j - 1];
+                    }
+                }
+            };
+            const int row = base + j;
+            write(row);
+            if (w.window > 0) write(row < cap ? row + cap : row - cap);
+        }
+    }
+};
+
+template<bool Q8_KV>
+inline void launch_compact_muse_kv_path(sycl::queue& q, const MuseLayerKvDesc* descs, int n_layers, int kv_heads,
+                                        int pos, int ring_pos, int cap, const int* path_rows, int count) {
+    const auto path = tree_path_rows(path_rows, count);
+    if (count == 1) return;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(n_layers * kv_heads * 16, 16),
+                             CompactMuseKvPathKernel<Q8_KV>{descs, kv_heads, pos, ring_pos, cap, count, path}));
+}
+
+#endif // B70_SHARED_HOST_ONLY
+} // namespace b70::muse
+#endif // B70_XE_LPG

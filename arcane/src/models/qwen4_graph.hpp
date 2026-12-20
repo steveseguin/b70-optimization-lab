@@ -1913,7 +1913,7 @@ public:
         has_mtp = (cfg.nextn_predict_layers >= 1 && n_trunk < cfg.n_layers &&
                    (!gguf.mtp_override.tensors.empty() ||
                     gguf.find("blk." + std::to_string(n_trunk) + ".nextn.eh_proj.weight") != nullptr));
-        mtp_draft = startup_mtp_depth(req_mtp_draft, req_mtp_adaptive.enabled);
+        mtp_draft = startup_mtp_depth(req_mtp_draft, req_mtp_adaptive.enabled, req_dflash_dir.empty());
         apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k, !gguf.mtp_override.tensors.empty());
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0 || wide_slots > 1) mtp_adaptive.enabled = false;
@@ -3036,7 +3036,7 @@ public:
         has_mtp = (cfg.nextn_predict_layers >= 1 && n_trunk < cfg.n_layers &&
                    (!sf.mtp_override.tensors.empty() || (sf.has_xebit4("mtp.fc_embedding") && sf.has_xebit4("mtp.fc_hidden")) ||
                     (sf.find("mtp.fc_embedding.weight") != nullptr && sf.find("mtp.fc_hidden.weight") != nullptr)));
-        mtp_draft = startup_mtp_depth(req_mtp_draft, req_mtp_adaptive.enabled);
+        mtp_draft = startup_mtp_depth(req_mtp_draft, req_mtp_adaptive.enabled, req_dflash_dir.empty());
         apply_spec_request(req_mtp_draft, req_dflash_dir, req_spec_k, !sf.mtp_override.tensors.empty());
         mtp_adaptive = req_mtp_adaptive;
         if (mtp_draft <= 0 || wide_slots > 1) mtp_adaptive.enabled = false;
@@ -4006,10 +4006,15 @@ private:
         mtp_draft = 0;
     }
 
-    int startup_mtp_depth(int requested, bool adaptive) const {
+    int startup_mtp_depth(int requested, bool adaptive, bool warn_wide_limit) const {
         if (!has_mtp) return 0;
         if (wide_slots == 1) return requested < 0 ? (adaptive ? 5 : 2) : std::min(requested, MAX_MTP_DRAFT);
-        if (wide_slots > MAX_WIDE_MTP_SLOTS) return 0;
+        if (wide_slots > MAX_WIDE_MTP_SLOTS) {
+            if (warn_wide_limit && requested > 0)
+                std::fprintf(stderr, "[Qwen4Graph] WARN: --mtp %d ignored with --slots %d; Qwen4 MTP supports "
+                             "at most %d slots (effective MTP depth 0)\n", requested, wide_slots, MAX_WIDE_MTP_SLOTS);
+            return 0;
+        }
         return std::clamp(requested, 0, MAX_WIDE_MTP_DRAFT);
     }
 

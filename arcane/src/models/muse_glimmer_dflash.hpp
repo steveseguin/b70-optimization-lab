@@ -41,6 +41,88 @@ struct History {
 } // namespace b70::muse::df2
 
 #ifndef B70_SHARED_HOST_ONLY
+#include "xe2_sampler.hpp"
+#ifndef B70_XE_LPG
+#include "muse_glimmer_tree.hpp"
+
+namespace b70::muse::df2 {
+
+// One subgroup owns a predecessor. Reuse its gated embedding across all
+// successors, keeping Select's lane order and final unary-logit addition.
+struct LatticeScoreKernel {
+    const sampler::Cand* candidates;
+    const uint32_t* counts;
+    const uint16_t *pred, *succ;
+    const float* gates;
+    float* d_scores;
+    int32_t* d_cand_ids;
+    int anchor;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const int row = int(it.get_group(0)), s = row / topk, kp = row % topk;
+        if (!s && kp) return;
+        const bool full = counts[s] == topk;
+        const int prev_id = !s ? anchor : (counts[s - 1] == topk ? int(candidates[(s - 1) * topk + kp].id) : -1);
+        const bool valid = full && prev_id >= 0 && prev_id < vocab;
+        float gp[rank / 16];
+#pragma unroll
+        for (int j = 0; j < rank / 16; ++j) {
+            const int d = lane + 16 * j;
+            gp[j] = valid ? gates[s * rank + d] * bf16_bits_to_f32(pred[prev_id * rank + d]) : 0.f;
+        }
+#pragma nounroll
+        for (int ks = 0; ks < topk; ++ks) {
+            const auto c = full ? candidates[s * topk + ks] : sampler::Cand{0.f, 0};
+            const bool valid_c = full && c.id < vocab;
+            float dot = 0.f;
+            if (valid && valid_c) {
+#pragma unroll
+                for (int j = 0; j < rank / 16; ++j)
+                    dot += gp[j] * bf16_bits_to_f32(succ[c.id * rank + lane + 16 * j]);
+            }
+            const float score = c.logit + sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+            if (lane == 0) {
+                d_scores[row * topk + ks] = valid && valid_c && sampler::live_logit(score)
+                    ? score : -std::numeric_limits<float>::infinity();
+                if (!kp) d_cand_ids[s * topk + ks] = valid_c ? int32_t(c.id) : -1;
+            }
+        }
+    }
+};
+
+struct CompactTappedPathKernel {
+    float* tapped;
+    TreePathRows path;
+    int count;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const int c = int(it.get_global_id(0));
+        float saved[proposals];
+#pragma unroll
+        for (int j = 1; j < max_rows; ++j)
+            if (j < count) saved[j - 1] = tapped[path.row[j] * features + c];
+#pragma unroll
+        for (int j = 1; j < max_rows; ++j)
+            if (j < count) tapped[j * features + c] = saved[j - 1];
+    }
+};
+
+} // namespace b70::muse::df2
+#endif
+
+#ifndef B70_MUSE_DDTREE_STANDALONE
 #include "device.hpp"
 #include "dispatch_m.hpp"
 #include "pinned_host_store.hpp"
@@ -49,7 +131,6 @@ struct History {
 #include "xe2_ops.hpp"
 #include "xe2_q4k_muse_bf16x2_dpas.hpp"
 #include "xe2_q4k_uniform.hpp"
-#include "xe2_sampler.hpp"
 #include "tp_row_gather.hpp"
 #include <cstring>
 #include <functional>
@@ -72,7 +153,7 @@ T* alloc_pinned_readback(DeviceContext& d, size_t count) {
 namespace df2 {
 
 static_assert(max_rows == kVerifyChunkMax);
-inline constexpr int ratio = heads / kv_heads, proposals = max_rows - 1;
+inline constexpr int ratio = heads / kv_heads;
 inline constexpr size_t partials = size_t(heads) * max_rows * chunks;
 
 #ifndef B70_XE_LPG
@@ -112,8 +193,13 @@ inline size_t extra_bytes(int prefill, int tp = 1, int r = 0) {
                         partials * (head_dim + 2)) * sizeof(float);
     const size_t candidates = proposals * (topk * sizeof(sampler::Cand) + sizeof(uint32_t));
     const size_t picks = r == 0 ? candidates + proposals * sizeof(int32_t) : 0;
+#ifndef B70_XE_LPG
+    const size_t lattice = r == 0 ? proposals * topk * sizeof(int32_t) + proposals * topk * topk * sizeof(float) : 0;
+#else
+    const size_t lattice = 0;
+#endif
     const size_t tiles = (vocab / tp + sampler::kTopKTile - 1) / sampler::kTopKTile;
-    return kv + tmp + picks + (tp > 1 ? candidates : 0) + sizeof(uint32_t) +
+    return kv + tmp + picks + lattice + (tp > 1 ? candidates : 0) + sizeof(uint32_t) +
            2 * tiles * proposals * topk * sizeof(uint64_t);
 }
 
@@ -329,6 +415,10 @@ class Assistant : private History {
     bool balanced_mode_ = false, xmx_enabled_ = false, bf16x2_enabled_ = false, uniform_prefill_ = false;
 #ifndef B70_XE_LPG
     Bf16x2Provider bf16x2_scratch_;
+    int32_t *d_cand_ids_ = nullptr, *cand_ids_pinned_ = nullptr;
+    float *d_scores_ = nullptr, *scores_pinned_ = nullptr;
+    std::array<int32_t, proposals * topk> host_ids_;
+    std::array<float, proposals * topk * topk> host_scores_;
 #endif
     const int prefill_;
 
@@ -504,6 +594,12 @@ class Assistant : private History {
             counts_ = dev.alloc_dev<uint32_t>(proposals);
             picks_ = dev.alloc_dev<int32_t>(proposals);
             picks_pinned_ = alloc_pinned_readback<int32_t>(dev, proposals);
+#ifndef B70_XE_LPG
+            d_cand_ids_ = dev.alloc_dev<int32_t>(proposals * topk);
+            d_scores_ = dev.alloc_dev<float>(proposals * topk * topk);
+            cand_ids_pinned_ = alloc_pinned_readback<int32_t>(dev, host_ids_.size());
+            scores_pinned_ = alloc_pinned_readback<float>(dev, host_scores_.size());
+#endif
         }
     }
 
@@ -524,7 +620,8 @@ class Assistant : private History {
         }
     }
 
-    void propose_part(int r, int pos, int32_t anchor, int n, int32_t* out) {
+    template<class Finish>
+    void propose_part(int r, int pos, int32_t anchor, int n, const Finish& finish) {
         DrafterScope scope;
         Part& p = parts_[size_t(r)];
         InlineTokens8 ids{};
@@ -536,7 +633,7 @@ class Assistant : private History {
         if (tp_ == 1) {
             mm(p, r, p.head, p.s.norm, p.s.logits, n);
             mm(p, r, selector_, p.s.norm, p.s.gate, n);
-            select(*p.q, p.s.logits, cand_, counts_, pred_, succ_, p.s.gate, picks_, anchor, n);
+            prof_emit(sampler::launch_local_topk(*p.q, p.s.logits, n, vocab, 0, topk, cand_, counts_));
         } else {
             mm(p, r, p.head, p.s.norm, p.head_logits, n);
             float* part = gather_->partial(r);
@@ -553,13 +650,23 @@ class Assistant : private History {
             static_assert(proposals <= 16);
             prof_emit(p.q->parallel_for(sycl::nd_range<1>(16, 16), MergeTopK{p.full, cand_, counts_, tp_, width, n}));
             mm(p, r, selector_, p.s.norm, p.s.gate, n);
-            prof_emit(p.q->parallel_for(sycl::nd_range<1>(topk * 16, topk * 16),
-                                        Select{cand_, counts_, pred_, succ_, p.s.gate, picks_, anchor, n}));
         }
-        if (picks_pinned_)
-            b70::enqueue_pinned_host_store_words(*p.q, picks_, picks_pinned_, n * sizeof(*out));
-        else
-            p.q->memcpy(out, picks_, n * sizeof(*out));
+        finish(p.s.gate);
+    }
+
+    // Both selectors consume the same global candidate list on rank zero.
+    template<class Finish>
+    void propose_with(int pos, int32_t anchor, int n, const Finish& finish) {
+        if (n < 1 || n > proposals || anchor < 0 || anchor >= vocab)
+            throw std::invalid_argument("Muse DFlash-2: invalid draft request");
+        align(pos);
+        if (tp_ == 1) {
+            propose_part(0, pos, anchor, n, finish);
+            queue_.wait_and_throw();
+        } else {
+            // run() drains each queue with wait_and_throw(), including rank zero.
+            gather_->run(*devs_, [&](int r) { propose_part(r, pos, anchor, n, finish); });
+        }
     }
 
     void finish_load(uint32_t* const* invalid, int count) {
@@ -690,22 +797,49 @@ public:
     }
 
     void propose(int pos, int32_t anchor, int n, int32_t* out) {
-        if (n < 1 || n > proposals || anchor < 0 || anchor >= vocab)
-            throw std::invalid_argument("Muse DFlash-2: invalid draft request");
-        align(pos);
-        if (tp_ == 1) {
-            propose_part(0, pos, anchor, n, out);
-            queue_.wait_and_throw();
-        } else {
-            // run() waits with wait_and_throw() on every rank, including rank zero.
-            gather_->run(*devs_, [&](int r) { propose_part(r, pos, anchor, n, out); });
-        }
+        propose_with(pos, anchor, n, [&](const float* gates) {
+            prof_emit(queue_.parallel_for(sycl::nd_range<1>(topk * 16, topk * 16),
+                                          Select{cand_, counts_, pred_, succ_, gates, picks_, anchor, n}));
+            if (picks_pinned_)
+                b70::enqueue_pinned_host_store_words(queue_, picks_, picks_pinned_, n * sizeof(*out));
+            else
+                queue_.memcpy(out, picks_, n * sizeof(*out));
+        });
         if (picks_pinned_) std::memcpy(out, picks_pinned_, n * sizeof(*out));
         for (int i = 0; i < n; ++i)
             if (out[i] < 0 || out[i] >= vocab) throw std::runtime_error("Muse DFlash-2: invalid candidate");
     }
+
+#ifndef B70_XE_LPG
+    void propose_tree(int pos, int32_t anchor, int n_draft, int tree_nodes, float tree_temp, float tree_cut,
+                      DdTreePlan& out_plan) {
+        propose_with(pos, anchor, n_draft, [&](const float* gates) {
+            const size_t slots = n_draft * topk;
+            prof_emit(queue_.parallel_for(sycl::nd_range<1>(slots * 16, 16),
+                LatticeScoreKernel{cand_, counts_, pred_, succ_, gates, d_scores_, d_cand_ids_, anchor}));
+            auto read = [&](const auto* device, auto* pinned, auto* fallback, size_t count) {
+                const size_t bytes = count * sizeof(*device);
+                if (pinned) b70::enqueue_pinned_host_store_words(queue_, device, pinned, bytes);
+                else queue_.memcpy(fallback, device, bytes);
+            };
+            read(d_cand_ids_, cand_ids_pinned_, host_ids_.data(), slots);
+            read(d_scores_, scores_pinned_, host_scores_.data(), slots * topk);
+        });
+        out_plan = build_ddtree_from_lattice(anchor, n_draft, cand_ids_pinned_ ? cand_ids_pinned_ : host_ids_.data(),
+                                             scores_pinned_ ? scores_pinned_ : host_scores_.data(),
+                                             tree_nodes, tree_temp, tree_cut);
+    }
+
+    void compact_tapped(int r, const int* path_rows, int keep_plus_1) {
+        Part& p = parts_.at(size_t(r));
+        static_assert(features % 256 == 0);
+        prof_emit(p.q->parallel_for(sycl::nd_range<1>(features, 256),
+            CompactTappedPathKernel{p.tapped, tree_path_rows(path_rows, keep_plus_1), keep_plus_1}));
+    }
+#endif
 };
 
 }  // namespace df2
 }  // namespace b70::muse
+#endif // B70_MUSE_DDTREE_STANDALONE
 #endif // B70_SHARED_HOST_ONLY

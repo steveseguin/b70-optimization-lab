@@ -602,6 +602,14 @@ public:
         cur_pos = graph->current_pos();
     }
 
+    std::string wide_request_error(const std::vector<int32_t>& /*tokens*/,
+                                   const std::vector<int32_t>& /*slots*/,
+                                   const std::vector<int32_t>& /*pos_arr*/) const {
+        if (!graph || !graph->supports_wide_batch())
+            return "wide decode is not supported for this configuration";
+        return {};
+    }
+
     void decode_wide(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
                      const std::vector<int32_t>& pos_arr, std::vector<int32_t>& out_next) {
         if (slots.size() != tokens.size() || pos_arr.size() != tokens.size() ||

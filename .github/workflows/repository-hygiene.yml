@@ -862,6 +862,15 @@ jobs:
       - name: Test Wave-24I Muse Glimmer 1.5 vision CLI and server contracts on CPU
         timeout-minutes: 5
         run: python3 -B arcane/tests/test_muse_w24i_vision_cli_server_cpu.py
+      - name: Test Wave-24J Muse Glimmer 1.5 DDTree host and syntax contracts on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24j_ddtree_gpu.py
+      - name: Test Wave-24J Qwen4 wide MTP warning on CPU (issue 529)
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_qwen4_wide_mtp_warning_cpu.py
+      - name: Test Wave-24J Gemma 4 KV ring wide-decode guard on CPU (issue 526)
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_gemma4_w24j_ring_wide_reject_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

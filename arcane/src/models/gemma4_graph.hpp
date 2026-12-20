@@ -1586,7 +1586,7 @@ public:
 #endif
         return bytes;
     }
-    bool supports_wide_batch() const override { return tp == 1; }
+    bool supports_wide_batch() const override { return tp == 1 && !swa_ring_.active; }
     int max_wide_slots() const override { return wide_slots; }
     int slot_ctx_limit() const override { return slot_ctx; }
 
@@ -1682,6 +1682,8 @@ public:
     void forward_wide_batch(
         const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out_next_tokens
     ) override {
+        if (swa_ring_.active)
+            throw std::runtime_error("Gemma4 wide K/V path is not supported with B70_GEMMA4_SWA_KV_RING=1");
         if (tp > 1) throw std::runtime_error("Gemma4 wide batching runs on one card (TP=" + std::to_string(tp) + ")");
         if (B <= 0 || B > wide_slots || B > MAX_BATCH) throw std::runtime_error("Invalid wide batch size");
         if (!slots || !pos_arr || !out_next_tokens) throw std::invalid_argument("Null Gemma4 wide batch buffer");
