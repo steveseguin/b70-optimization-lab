@@ -1557,8 +1557,8 @@ class B70UniversalAdapter:
                 raise ValueError("Muse Glimmer has no MTP head. Use --draft with the DFlash-2 GGUF.")
             if opts.spec is not None and draft_path is None:
                 raise ValueError("Muse Glimmer --spec requires --draft <DFlash-2.gguf>")
-            if draft_path:
-                muse_depth = 3 if opts.spec is None else opts.spec
+            if draft_path and opts.spec is not None:
+                muse_depth = opts.spec
                 if type(muse_depth) is not int or not 1 <= muse_depth <= 7:
                     raise ValueError("Muse Glimmer --spec must be an integer in 1..7")
         elif opts.spec is not None:
@@ -1924,6 +1924,13 @@ class B70UniversalAdapter:
         if muse_depth is not None:
             extra_lbl.append(f"spec={muse_depth}")
             fidelity_badge += f" | DFlash-2 k={muse_depth}"
+        elif arch_low == "muse-glimmer" and draft_path is not None:
+            if effective_quality == "lossless":
+                extra_lbl.append("spec=3")
+                fidelity_badge += " | DFlash-2 k=3"
+            else:
+                extra_lbl.append("spec=auto")
+                fidelity_badge += " | DFlash-2 k=auto(6,3..7)"
         if ple_path is not None:
             extra_lbl.append(f"ple={Path(ple_path).name}")
         if opts.lookup is not None and opts.lookup > 0:

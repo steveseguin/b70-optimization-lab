@@ -47,11 +47,14 @@ struct History {
 #include "xe2_df2_attn.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
+#include "xe2_q4k_muse_bf16x2_dpas.hpp"
 #include "xe2_q4k_uniform.hpp"
 #include "xe2_sampler.hpp"
 #include "tp_row_gather.hpp"
 #include <cstring>
+#include <functional>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace b70::muse {
@@ -71,6 +74,14 @@ namespace df2 {
 static_assert(max_rows == kVerifyChunkMax);
 inline constexpr int ratio = heads / kv_heads, proposals = max_rows - 1;
 inline constexpr size_t partials = size_t(heads) * max_rows * chunks;
+
+#ifndef B70_XE_LPG
+struct Bf16x2Scratch {
+    q4k_muse_bf16x2::bf16* packed = nullptr;
+    float* sums = nullptr;
+};
+using Bf16x2Provider = std::function<Bf16x2Scratch&(int, int)>;
+#endif
 
 // The target hands these buffers to the drafter on the same in-order queue,
 // only between target forwards. No extra copy of the output table or logits.
@@ -284,6 +295,8 @@ class Assistant : private History {
     // One card's copy. On one card it holds every weight.
     struct Part {
         sycl::queue* q = nullptr;
+        int rank_id = 0;
+        int bf16x2_max_k = 0;
         Scratch s{};
         float* full = nullptr;
         std::array<Layer, layers> blocks{};
@@ -310,6 +323,12 @@ class Assistant : private History {
     int32_t* picks_ = nullptr;
     int32_t* picks_pinned_ = nullptr;
     bool uniform_ = false;
+    bool async_commit_ = env_flag("B70_MUSE_ASYNC_COMMIT", true);
+    bool fused_ffn_ = env_flag("B70_MUSE_DF2_FUSED_FFN", true);
+    bool balanced_mode_ = false, xmx_enabled_ = false, bf16x2_enabled_ = false, uniform_prefill_ = false;
+#ifndef B70_XE_LPG
+    Bf16x2Provider bf16x2_scratch_;
+#endif
     const int prefill_;
 
     int q_loc() const { return q_dim / tp_; }
@@ -318,14 +337,34 @@ class Assistant : private History {
     int heads_loc() const { return heads / tp_; }
     int kv_heads_loc() const { return kv_heads / tp_; }
 
-    void mm(Part& p, const DevWeight& w, const float* src, float* dst, int n) {
+    // Drafter layers include the anchor, the vocabulary projection does not.
+    // Decide from the actual matrix rows, independently of target VerifyScope.
+#ifndef B70_XE_LPG
+    bool dpas_verify_enabled(int n) const {
+        return balanced_mode_ && xmx_enabled_ && bf16x2_enabled_ && uniform_ && n >= 4 && n <= max_rows;
+    }
+#endif
+
+    void mm(Part& p, [[maybe_unused]] int r, const DevWeight& w, const float* src, float* dst, int n) {
+#ifndef B70_XE_LPG
+        if (dpas_verify_enabled(n) && w.type == GGML_Q4_K && bf16x2_fits(w.K, p.bf16x2_max_k) &&
+            q4k_muse_bf16x2::use_project(n, w.N, w.K)) {
+            auto& s = bf16x2_scratch_(r, w.K);
+            return q4k_muse_bf16x2::project(*p.q, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, n);
+        }
+#endif
         if (uniform_ && n <= max_rows && w.type == GGML_Q4_K)
             return q4k_uniform::project(*p.q, w, src, dst, n);
+#ifndef B70_XE_LPG
+        if (balanced_mode_ && xmx_enabled_ && uniform_prefill_ && uniform_ && n > 32 &&
+            !verify_mode_on() && w.type == GGML_Q4_K)
+            return launch_gemm_xmx_dpas<GGML_Q4_K, 4, 8, false, true>(*p.q, w.ptr, src, dst, w.N, w.K, n);
+#endif
         launch_gemm(*p.q, w.type, w.ptr, src, dst, w.N, w.K, n);
     }
     void before(Part& p, const Sublayer& w, int n) {
         launch_rmsnorm(*p.q, p.s.x, w.norm, p.s.norm, n, embd, eps);
-        mm(p, w.proj, p.s.norm, p.dyn, n);
+        mm(p, p.rank_id, w.proj, p.s.norm, p.dyn, n);
         prof_emit(p.q->parallel_for(sycl::nd_range<1>(n * embd, 256), Conv<false>{p.s.norm, w.base, p.dyn, p.conv}));
     }
     void after(Part& p, const Sublayer& w, int n) {
@@ -342,9 +381,9 @@ class Assistant : private History {
     void layer(Part& p, int r, const Layer& w, int pos, int n) {
         const bool split = tp_ > 1;
         before(p, w.attn, n);
-        mm(p, w.wq, p.conv, p.s.q, n);
-        mm(p, w.wk, p.conv, p.s.k, n);
-        mm(p, w.wv, p.conv, p.s.v, n);
+        mm(p, r, w.wq, p.conv, p.s.q, n);
+        mm(p, r, w.wk, p.conv, p.s.k, n);
+        mm(p, r, w.wv, p.conv, p.s.v, n);
         normalize(p, p.s.q, w.q_norm, n, heads_loc(), pos);
         normalize(p, p.s.k, w.k_norm, n, kv_heads, pos);
         const size_t kv_off = size_t(r) * kv_heads_loc() * head_dim;
@@ -364,24 +403,38 @@ class Assistant : private History {
         if (stages > 1) prof_emit(combine);
         if (split) {
             gather_->gather(r, *p.q, *q_cols_, p.full, n);
-            mm(p, w.wo, p.full, gather_->partial(r), n);
+            mm(p, r, w.wo, p.full, gather_->partial(r), n);
             gather_->gather(r, *p.q, *out_cols_, p.s.norm, n);
         } else {
-            mm(p, w.wo, p.s.attn, p.s.norm, n);
+            mm(p, r, w.wo, p.s.attn, p.s.norm, n);
         }
         after(p, w.attn, n);
 
         before(p, w.ffn, n);
-        mm(p, w.gate, p.conv, p.s.ff_gate, n);
-        mm(p, w.up, p.conv, p.s.up, n);
+        float* swiglu_out = split ? gather_->partial(r) : p.s.ff_gate;
+        if (fused_ffn_ && uniform_ && n <= max_rows && w.gate.type == GGML_Q4_K && w.up.type == GGML_Q4_K) {
+#ifndef B70_XE_LPG
+            if (dpas_verify_enabled(n) && bf16x2_fits(embd, p.bf16x2_max_k) &&
+                q4k_muse_bf16x2::use_gate_up(n, w.gate.N, embd)) {
+                auto& s = bf16x2_scratch_(r, embd);
+                q4k_muse_bf16x2::gate_up_swiglu(*p.q, w.gate.ptr, w.up.ptr, p.conv, s.packed, s.sums,
+                                                swiglu_out, w.gate.N, embd, n);
+            } else
+#endif
+            {
+                q4k_uniform::gate_up_swiglu(*p.q, w.gate, w.up, p.conv, swiglu_out, n);
+            }
+        } else {
+            mm(p, r, w.gate, p.conv, p.s.ff_gate, n);
+            mm(p, r, w.up, p.conv, p.s.up, n);
+            launch_swiglu(*p.q, p.s.ff_gate, p.s.up, swiglu_out, n, ff_loc());
+        }
         if (split) {
-            launch_swiglu(*p.q, p.s.ff_gate, p.s.up, gather_->partial(r), n, ff_loc());
             gather_->gather(r, *p.q, *ff_cols_, p.full, n);
-            mm(p, w.down, p.full, gather_->partial(r), n);
+            mm(p, r, w.down, p.full, gather_->partial(r), n);
             gather_->gather(r, *p.q, *out_cols_, p.s.norm, n);
         } else {
-            launch_swiglu(*p.q, p.s.ff_gate, p.s.up, p.s.ff_gate, n, ff);
-            mm(p, w.down, p.s.ff_gate, p.s.norm, n);
+            mm(p, r, w.down, swiglu_out, p.s.norm, n);
         }
         after(p, w.ffn, n);
     }
@@ -391,6 +444,7 @@ class Assistant : private History {
     void load(DeviceContext& dev, Part& p, const GGUFFile& model, std::vector<uint8_t>& stage, int r,
               uint32_t* invalid) {
         p.q = &dev.q;
+        p.rank_id = r;
         auto matrix = [&](const std::string& name) {
             const auto& t = model.require(name + ".weight");
             auto weight = dev.upload_weight(t, stage, t.file_ptr ? t.file_ptr : &model.file);
@@ -454,13 +508,13 @@ class Assistant : private History {
 
     void commit_part(Part& p, int pos, int n) {
         DrafterScope scope;
-        mm(p, p.fc, p.tapped, p.s.x, n);
+        mm(p, p.rank_id, p.fc, p.tapped, p.s.x, n);
         launch_rmsnorm(*p.q, p.s.x, p.encoder_norm, p.s.norm, n, embd, eps);
         const int slot = History::slot(pos), first = std::min(n, ring - slot);
         for (const Layer& w : p.blocks) {
             // q and gate each have at least [prefill, kv_dim] space.
-            mm(p, w.wk, p.s.norm, p.s.q, n);
-            mm(p, w.wv, p.s.norm, p.s.gate, n);
+            mm(p, p.rank_id, w.wk, p.s.norm, p.s.q, n);
+            mm(p, p.rank_id, w.wv, p.s.norm, p.s.gate, n);
             normalize(p, p.s.q, w.k_norm, n, kv_heads, pos);
             launch_kv_write_f16(*p.q, p.s.q, p.s.gate, w.keys, w.values, first, slot, kv_heads, head_dim);
             if (first < n)
@@ -479,11 +533,11 @@ class Assistant : private History {
         for (const Layer& w : p.blocks) layer(p, r, w, pos, n + 1);
         launch_rmsnorm(*p.q, p.s.x + embd, p.out_norm, p.s.norm, n, embd, eps);
         if (tp_ == 1) {
-            mm(p, p.head, p.s.norm, p.s.logits, n);
-            mm(p, selector_, p.s.norm, p.s.gate, n);
+            mm(p, r, p.head, p.s.norm, p.s.logits, n);
+            mm(p, r, selector_, p.s.norm, p.s.gate, n);
             select(*p.q, p.s.logits, cand_, counts_, pred_, succ_, p.s.gate, picks_, anchor, n);
         } else {
-            mm(p, p.head, p.s.norm, p.head_logits, n);
+            mm(p, r, p.head, p.s.norm, p.head_logits, n);
             float* part = gather_->partial(r);
             const int width = candidate_width(n);
             prof_emit(sampler::launch_local_topk(*p.q, p.head_logits, n, p.head.N, p.head_start, topk,
@@ -497,7 +551,7 @@ class Assistant : private History {
             if (r != 0) return;
             static_assert(proposals <= 16);
             prof_emit(p.q->parallel_for(sycl::nd_range<1>(16, 16), MergeTopK{p.full, cand_, counts_, tp_, width, n}));
-            mm(p, selector_, p.s.norm, p.s.gate, n);
+            mm(p, r, selector_, p.s.norm, p.s.gate, n);
             prof_emit(p.q->parallel_for(sycl::nd_range<1>(topk * 16, topk * 16),
                                         Select{cand_, counts_, pred_, succ_, p.s.gate, picks_, anchor, n}));
         }
@@ -582,6 +636,19 @@ public:
                      layers, window, tp_);
     }
 
+#ifndef B70_XE_LPG
+    void set_bf16x2_provider(int max_k, Bf16x2Provider provider) {
+        bf16x2_scratch_ = std::move(provider);
+        for (auto& p : parts_) p.bf16x2_max_k = max_k;
+    }
+#endif
+    void set_quality(QualityMode mode, bool xmx, bool bf16x2, bool uniform_prefill) {
+        balanced_mode_ = mode != QualityMode::Lossless;
+        xmx_enabled_ = xmx;
+        bf16x2_enabled_ = bf16x2;
+        uniform_prefill_ = uniform_prefill;
+    }
+    bool async_commit() const { return async_commit_; }
     bool split() const { return tp_ > 1; }
     using History::reset;
     void skip_to(int end) { align(end); }
@@ -603,8 +670,21 @@ public:
         if (n < 1 || n > prefill_)
             throw std::logic_error("Muse DFlash-2: out-of-order history");
         align(pos);
-        if (tp_ == 1) commit_part(parts_[0], pos, n);
-        else gather_->run(*devs_, [&](int r) { commit_part(parts_[size_t(r)], pos, n); });
+        // Only device taps and rank-local buffers survive submission. Forward
+        // and propose reuse that scratch on the very same in-order queues.
+        if (async_commit_ || tp_ == 1) {
+            size_t submitted = 0;
+            try {
+                for (; submitted < parts_.size(); ++submitted) commit_part(parts_[submitted], pos, n);
+            } catch (...) {
+                for (size_t r = 0; r < submitted; ++r) {
+                    try { parts_[r].q->wait(); } catch (...) {}
+                }
+                throw;
+            }
+        } else {
+            gather_->run(*devs_, [&](int r) { commit_part(parts_[size_t(r)], pos, n); });
+        }
         appended(n);
     }
 

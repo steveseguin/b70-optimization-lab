@@ -18,6 +18,7 @@
 #include "../include/runtime/dsv41_ep_p2p_policy.hpp"   // SYCL-free (Issue #505)
 #include "../src/models/model_factories.hpp"
 #include "../src/models/qwen4_dflash2_host.hpp"
+namespace b70 { int default_muse_dflash_spec(QualityMode mode); }
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
 #include "b70_cli_args.hpp"
@@ -2242,7 +2243,6 @@ int main(int argc, char** argv) {
             // Resolve the companion once, before dispatch printing and generic MTP handling.
             dflash_dir = std::move(draft_path);
             draft_path.clear();
-            if (!spec_explicit) spec_k = 3;
         }
     }
 
@@ -2365,8 +2365,17 @@ int main(int argc, char** argv) {
     }
     const char* p2p_str = p2p_enabled ? "auto" : "off";
     if (print_dispatch) {
+        int muse_disp_spec = spec_k;
+        if (detected_arch == "muse-glimmer" && !dflash_dir.empty() && !spec_explicit) {
+            try {
+                muse_disp_spec = b70::default_muse_dflash_spec(quality);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "ERROR: muse-glimmer --draft: %s\n", e.what());
+                return 2;
+            }
+        }
         const int disp_spec = detected_arch == "deepseek41" ? dsv41_spec_k
-                            : !dflash_dir.empty() ? spec_k
+                            : !dflash_dir.empty() ? (detected_arch == "muse-glimmer" ? muse_disp_spec : spec_k)
                             : (is_qwen35_family && qwen35_mtp_k > 0 ? qwen35_mtp_k
                             : (!draft_path.empty() ? gemma_mtp_k : 0));
         const std::string prefix_disp = prefix_cache_dir.empty() ? std::string()

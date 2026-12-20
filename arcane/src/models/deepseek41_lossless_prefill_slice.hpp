@@ -18,6 +18,7 @@
 // when not selected the wrapper declines and the graph keeps its project_rows path.
 // B70_DSV41_KQUANT_PF_STANDALONE (standalone kernel tests only) also drops
 // xe2_dsv41_woa_strided.hpp (Q5_K wo_a is then rejected) and xe2_gemv.hpp.
+#include "deepseek41_bf16_dense.hpp"
 #include "dispatch_m.hpp"
 #include "dsv41_prompt_tiles.hpp"
 #include "gguf.hpp"
@@ -298,11 +299,14 @@ inline int q6k_rows(int N, int K, int s) noexcept {
 } // namespace detail
 
 inline SlicePlan plan_strided_woa(bool in_order, uint32_t type, const void* w, size_t rb, int K, int N,
-                                  const float* attn, float* cat, int M, bool lossless_q8_mr) {
+                                  const float* attn, float* cat, int M, bool lossless_q8_mr,
+                                  bool lossless_bf16_woa = false) {
 #ifdef B70_DSV41_KQUANT_PF_STANDALONE
     if (type == GGML_Q5_K) return {};  // its slice launcher lives in the dropped xe2_dsv41_woa_strided.hpp
 #endif
-    if (!detail::supported_type(type, lossless_q8_mr) || K != detail::woa_k || N != detail::woa_y_pitch ||
+    const bool supported = detail::supported_type(type, lossless_q8_mr) ||
+                           (type == GGML_BF16 && lossless_bf16_woa);
+    if (!supported || K != detail::woa_k || N != detail::woa_y_pitch ||
         rb != ggml_row_bytes(type, K) ||
         !detail::valid_buffers(in_order, M, {detail::weight(type, w, N, rb),
             detail::rows(attn, M, detail::woa_x_pitch), detail::rows(cat, M, N)})) return {};
@@ -371,8 +375,9 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
 #ifndef B70_SHARED_HOST_ONLY
 [[nodiscard]] inline bool try_launch_sliced_strided_woa_lossless(
     sycl::queue& q, uint32_t type, const void* w, size_t rb, int K, int N, const float* attn,
-    float* cat, int M, bool lossless_q8_mr) {
-    const auto plan = plan_strided_woa(q.is_in_order(), type, w, rb, K, N, attn, cat, M, lossless_q8_mr);
+    float* cat, int M, bool lossless_q8_mr, bool lossless_bf16_woa = false) {
+    const auto plan = plan_strided_woa(q.is_in_order(), type, w, rb, K, N, attn, cat, M,
+                                       lossless_q8_mr, lossless_bf16_woa);
     // Nothing is submitted before the single launch accepts, so declining falls back safely.
     if (type == GGML_Q8_0 && plan.total_rows && q8pf::selected(q8pf::Family::wo_a, M) &&
         dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_strided_woa_q8_0(q, w, attn, cat, M))
@@ -385,6 +390,8 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
         return true;
 #endif
     return plan.run([&](const float* a, float* c, float*, int s) {
+        if (type == GGML_BF16)
+            return launch_dsv41_lossless_strided_woa_1launch_bf16(q, w, a, c, s);
         if (type == GGML_Q8_0)
             return dsv41_lossless_q8_0::launch_dsv41_lossless_strided_woa_1launch_q8_0(q, w, a, c, s);
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY

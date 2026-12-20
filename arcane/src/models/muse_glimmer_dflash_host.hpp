@@ -5,7 +5,9 @@
 #include "gguf.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
@@ -22,6 +24,60 @@ inline constexpr float theta = 500000.f, eps = 1e-5f;
 inline constexpr std::array<int, 5> taps{2, 14, 26, 38, 50};
 inline constexpr int features = embd * int(taps.size());
 static_assert(embd % group_size == 0 && ring >= window + max_rows && (ring & (ring - 1)) == 0);
+
+// The target's two-plane scratch is sized for the FFN, not the five-tap FC.
+inline constexpr bool bf16x2_fits(int k, int max_k) {
+    return k > 0 && k <= max_k;
+}
+
+struct SpecPolicy {
+    int start = 0, lo = 0, hi = 0;
+    bool adaptive = false;
+};
+
+inline int parse_depth(const char*& text, const char* error) {
+    if (!text || *text < '0' || *text > '9') throw std::invalid_argument(error);
+    errno = 0;
+    char* end = nullptr;
+    const long k = std::strtol(text, &end, 10);
+    if (errno != 0 || end == text || k < 1 || k >= max_rows) throw std::invalid_argument(error);
+    text = end;
+    return int(k);
+}
+
+inline SpecPolicy parse_bal_spec(const char* text) {
+    if (!text || !*text) return {6, 3, 7, true};
+    constexpr const char* error = "Muse: B70_MUSE_BAL_SPEC must be K or START,LO,HI with 1 <= LO <= START <= HI <= 7";
+    const int start = parse_depth(text, error);
+    if (!*text) return {start, start, start, false};
+    if (*text++ != ',') throw std::invalid_argument(error);
+    const int lo = parse_depth(text, error);
+    if (*text++ != ',') throw std::invalid_argument(error);
+    const int hi = parse_depth(text, error);
+    if (*text || lo > start || start > hi) throw std::invalid_argument(error);
+    return {start, lo, hi, lo < hi};
+}
+
+// mode follows QualityMode (0 Lossless, 1 Balanced, 2 Speed).
+inline SpecPolicy resolve_spec_policy(int mode, bool has_assistant, bool spec_explicit, int explicit_k,
+                                      const char* adapt_env, const char* bal_spec_env, bool bf16x2_on, bool xmx_on) {
+    if (!has_assistant) return {};
+    const int base = spec_explicit ? explicit_k : 3;
+    if (adapt_env && *adapt_env) {
+        constexpr const char* error = "Muse: B70_MUSE_DEPTH_ADAPT=LO,HI needs 1 <= LO <= --spec <= HI <= 7";
+        const int lo = parse_depth(adapt_env, error);
+        if (*adapt_env++ != ',') throw std::invalid_argument(error);
+        const int hi = parse_depth(adapt_env, error);
+        if (*adapt_env || lo > base || base > hi) throw std::invalid_argument(error);
+        return {base, lo, hi, lo < hi};
+    }
+    if (spec_explicit || mode == 0 || !bf16x2_on || !xmx_on) {
+        if (base < 1 || base >= max_rows)
+            throw std::invalid_argument("Muse: --spec 1..7 requires the DFlash-2 companion");
+        return {base, base, base, false};
+    }
+    return parse_bal_spec(bal_spec_env);
+}
 
 inline size_t validate(const GGUFFile& gg) {
     const auto fail = [](const std::string& key) {

@@ -1,0 +1,109 @@
+// Host policy and shape checks for the Muse DFlash-2 drafter.
+#include "muse_glimmer_dflash.hpp"
+#include "muse_glimmer_graph.hpp"
+#include <cstdio>
+#include <string_view>
+
+namespace df = b70::muse::df2;
+namespace bf = b70::q4k_muse_bf16x2;
+using b70::QualityMode;
+using df::resolve_spec_policy;
+
+static_assert(int(QualityMode::Lossless) == 0 && int(QualityMode::Balanced) == 1 && int(QualityMode::Speed) == 2);
+static int checks = 0;
+#define CHECK(ok) do { if (!(ok)) throw std::runtime_error("line " + std::to_string(__LINE__) + \
+    " failed: " #ok); ++checks; } while (false)
+
+static void expect(df::SpecPolicy policy, int start, int lo, int hi, bool adaptive) {
+    CHECK(policy.start == start && policy.lo == lo && policy.hi == hi && policy.adaptive == adaptive);
+}
+
+static void rejects(auto run, std::string_view message) {
+    try {
+        run();
+    } catch (const std::invalid_argument& e) {
+        CHECK(std::string_view(e.what()).find(message) != std::string_view::npos);
+        return;
+    }
+    throw std::runtime_error("accepted invalid " + std::string(message));
+}
+
+static void policies() {
+    for (int mode : {0, 1, 2}) {
+        for (bool bf16x2 : {false, true}) for (bool xmx : {false, true}) {
+            for (bool explicit_spec : {false, true})
+                expect(resolve_spec_policy(mode, false, explicit_spec, 99, "bad", "bad", bf16x2, xmx), 0, 0, 0, false);
+            for (int k = 1; k <= 7; ++k) {
+                expect(resolve_spec_policy(mode, true, true, k, nullptr, "6,3,7", bf16x2, xmx), k, k, k, false);
+                expect(resolve_spec_policy(mode, true, true, k, "1,7", "5", bf16x2, xmx), k, 1, 7, true);
+            }
+            expect(resolve_spec_policy(mode, true, false, 6, "2,4", "7", bf16x2, xmx), 3, 2, 4, true);
+            expect(resolve_spec_policy(mode, true, false, 6, "3,3", nullptr, bf16x2, xmx), 3, 3, 3, false);
+            const auto automatic = [&](const char* bal) {
+                return resolve_spec_policy(mode, true, false, 7, "", bal, bf16x2, xmx);
+            };
+            if (mode && bf16x2 && xmx) {
+                expect(automatic(nullptr), 6, 3, 7, true);
+                expect(automatic(""), 6, 3, 7, true);
+                expect(automatic("7"), 7, 7, 7, false);
+                expect(automatic("6,3,7"), 6, 3, 7, true);
+                expect(automatic("4,4,4"), 4, 4, 4, false);
+                expect(automatic("1,1,7"), 1, 1, 7, true);
+                expect(automatic("7,1,7"), 7, 1, 7, true);
+            } else {
+                expect(automatic(nullptr), 3, 3, 3, false);
+                expect(automatic("7"), 3, 3, 3, false);
+            }
+        }
+    }
+
+    // A mode switch reuses the last start value as input, never as an explicit override.
+    b70::muse::Quality quality;
+    int k = 3;
+    for (int mode : {1, 0, 2, 0}) {
+        CHECK(quality.set(mode));
+        const auto policy = resolve_spec_policy(int(quality.mode), true, false, k, nullptr, nullptr, true, true);
+        if (mode) expect(policy, 6, 3, 7, true);
+        else expect(policy, 3, 3, 3, false);
+        k = policy.start;
+    }
+}
+
+static void invalid_policies() {
+    for (const char* bad : {"0", "8", "-1", "5,6,7", "6,3,5", "6,0,7", "6,3,8", "6,3,7x", "abc",
+                            "7x", "6,3", "6,,7", "6,3,", "6,3,7,1", "7 ", "4294967302", "999999999999999999999"}) {
+        // The constructor also runs this parser before loading a Lossless graph.
+        rejects([&] { df::parse_bal_spec(bad); }, "B70_MUSE_BAL_SPEC");
+        rejects([&] { resolve_spec_policy(1, true, false, 3, nullptr, bad, true, true); }, "B70_MUSE_BAL_SPEC");
+    }
+    for (const char* bad : {"0,3", "3,8", "4,7", "1,2", "3", "3,", "1,7x", "1,7,2", "abc"})
+        rejects([&] { resolve_spec_policy(2, true, false, 6, bad, "7", true, true); }, "B70_MUSE_DEPTH_ADAPT");
+    rejects([] { resolve_spec_policy(0, true, true, 6, "1,5", nullptr, false, false); }, "B70_MUSE_DEPTH_ADAPT");
+    for (int k : {-1, 0, 8})
+        rejects([&] { resolve_spec_policy(1, true, true, k, nullptr, "7", true, true); }, "--spec");
+}
+
+static void scratch_limits() {
+    constexpr int capacity = std::max(df::embd, df::ff);
+    static_assert(capacity == 19968 && df::features == 33280);
+    CHECK(df::bf16x2_fits(df::embd, capacity));
+    CHECK(df::bf16x2_fits(df::ff, capacity));
+    CHECK(!df::bf16x2_fits(df::embd, 0));
+    CHECK(!df::bf16x2_fits(capacity + 1, capacity));
+    // Even a hypothetical wider FC that clears the kernel crossover cannot fit.
+    CHECK(bf::use_project(8, df::ff, df::features));
+    CHECK(!df::bf16x2_fits(df::features, capacity));
+    for (int drafts = 1; drafts < df::max_rows; ++drafts) {
+        for (int tp : {1, 2, 4}) {
+            CHECK(bf::use_project(drafts, df::vocab / tp, df::embd) == (drafts >= 6));
+            CHECK(bf::use_gate_up(drafts + 1, df::ff / tp, df::embd) == (tp == 1 && drafts >= 5));
+        }
+    }
+}
+
+int main() {
+    policies();
+    invalid_policies();
+    scratch_limits();
+    std::printf("MUSE_W24G_DFLASH_OPT_CPU_PASS %d checks\n", checks);
+}

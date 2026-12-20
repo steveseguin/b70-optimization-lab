@@ -9736,8 +9736,6 @@ def main(argv: list[str] | None = None) -> int:
             validate_muse_args(card_groups, args.slots, args.dflash, args.mtp, args.mtp_adaptive,
                                args.draft, args.dflash_spec, mtp_tau=args.mtp_tau, mtp_tau_cum=args.mtp_tau_cum,
                                mtp_weights=args.mtp_weights)
-            if args.draft and args.dflash_spec is None:
-                args.dflash_spec = 3
         if model_arch == "deepseek41":
             validate_deepseek41_args(card_groups, args.slots, args.dflash, args.mtp, args.lookup, args.draft,
                                      args.dflash_spec, xeh=args.xeh, prefill_borrow=args.prefill_borrow)

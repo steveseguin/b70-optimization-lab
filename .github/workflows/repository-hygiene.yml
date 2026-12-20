@@ -684,6 +684,12 @@ jobs:
       - name: Test Muse Glimmer 1.5 DFlash-2 GGUF and launch settings on CPU
         timeout-minutes: 5
         run: python3 -B arcane/tests/test_muse_glimmer_dflash_cpu.py
+      - name: Test Wave-24G Muse Glimmer DFlash-2 policy and guards on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24g_dflash_opt_cpu.py
+      - name: Test Wave-24G DeepSeek-V4.1 BF16 dense guards on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_dsv41_w24g_bf16_dense_gpu.py --cpu
       - name: Test native vision and managed helper planning
         working-directory: cli
         timeout-minutes: 2

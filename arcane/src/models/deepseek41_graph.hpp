@@ -101,6 +101,7 @@
 #include "deepseek41_unsloth_bal_decode.hpp"
 #include "deepseek41_unsloth_bal_wo_sh_v3.hpp"
 #include "deepseek41_q8p_prefill_fast.hpp"
+#include "deepseek41_bf16_dense.hpp"
 #include "deepseek41_lossless_prefill_slice.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
 #include "xe2_dsv41_attn.hpp"
@@ -1401,6 +1402,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool qkv_norm_rope_fuse_ = env_flag("B70_DSV41_QKV_NORM_ROPE_FUSE", true);
     bool lossless_strided_woa_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA", true);
     bool lossless_strided_woa_1l_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA_1L", true);
+    bool lossless_bf16_woa_ = env_flag("B70_DSV41_LOSSLESS_BF16_WOA", true);
+    bool bal_bf16_verify_dpas_ = env_flag("B70_DSV41_BAL_BF16_VERIFY_DPAS", true);
     bool lossless_dual_shexp_ = true;
     bool lossless_dual_qkv_ = env_flag("B70_DSV41_LOSSLESS_DUAL_QKV", true);
     bool lossless_q5k_mr_ = env_flag("B70_DSV41_LOSSLESS_Q5K_MR", true);
@@ -4035,6 +4038,25 @@ private:
                                           reuse_p, l_m32, fast_kquant_prefill_);
     }
 
+    bool bf16_verify_dpas_active(int M) const noexcept {
+        return balanced_mode_ && bal_bf16_verify_dpas_ && dsv41_graph_detail::bf16_dense_xmx_enabled() &&
+               M >= 1 && M <= 8 && verify_chunk_cap(M, kVerifyChunkMax) == M;
+    }
+
+    bool bf16_scratch_ok(const Rank& rk, int K) const noexcept {
+        return rk.q5k_hf && size_t(max_chunk) * dsv41_graph_detail::kOCat >= size_t(2) * 8 * K;
+    }
+
+    void project_bf16_scratch(sycl::queue& q, const Rank& rk, const DevWeight& w,
+                              const float* x, float* y, int M) {
+        if (bf16_verify_dpas_active(M) && w.type == GGML_BF16 &&
+            w.row_bytes == ggml_row_bytes(GGML_BF16, w.K) && bf16_scratch_ok(rk, w.K) &&
+            dsv41_bf16_dense::use_gemm(M, w.N, w.K) &&
+            try_launch_bf16_xmx_gemm_m8(q, w.ptr, x, rk.q5k_hf, y, M, w.N, w.K))
+            return;
+        project(q, w, x, y, M);
+    }
+
     bool fast_q8p(int M) const {
         return fast_q8p_prefill_ && dense_xmx_packed_ && balanced_q8p_fp16_prefill_ && M >= 33 && !verify_mode_on();
     }
@@ -4202,7 +4224,7 @@ private:
             if (!pf::try_launch_dsv41_q5k_grouped_woa_decode_hf(
                     q, wo_a.ptr, attn_hf, rk.attn + size_t(M) * (kQDim / 2), cat, M, q5k_decode_exact_order_))
                 throw std::logic_error("DeepSeek41: Q5_K wo_a decode rejected after fused MLA pack");
-            if (!try_project_q5k_decode_hf(q, rk, wo_b, cat, out, M)) project(q, wo_b, cat, out, M);
+            if (!try_project_q5k_decode_hf(q, rk, wo_b, cat, out, M)) project_bf16_scratch(q, rk, wo_b, cat, out, M);
             return;
         }
         if (mla_packed && can_woa_q6k_bal_dec_hf(q, wo_a, wo_b, rk, M)) {
@@ -4219,7 +4241,7 @@ private:
             M >= 1 && M <= 8 && wo_a.type == GGML_Q5_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
             pf::try_launch_dsv41_q5k_grouped_woa_decode(q, wo_a.ptr, attn, cat, M, q5k_decode_exact_order_)) {
-            if (!try_project_q5k_decode_hf(q, rk, wo_b, cat, out, M)) project(q, wo_b, cat, out, M);
+            if (!try_project_q5k_decode_hf(q, rk, wo_b, cat, out, M)) project_bf16_scratch(q, rk, wo_b, cat, out, M);
             return;
         }
         if (can_woa_q5k_pf(wo_a, M)) {
@@ -4253,10 +4275,10 @@ private:
                                                           can_wo_b ? rk.q5k_sx : nullptr, M, q5k_prefill_v2_,
                                                           q5k_prefill_v3_, q5k_prefill_v4_, q5k_prefill_v5_)) {
                 if (!can_wo_b) {
-                    project(q, wo_b, cat, out, M);
+                    project_bf16_scratch(q, rk, wo_b, cat, out, M);
                 } else if (!try_project_q5k(q, rk, wo_b, out, M)) {
                     if (skip_cat_f32) throw std::logic_error("DeepSeek41: Q5_K wo_b prefill rejected after null cat");
-                    project(q, wo_b, cat, out, M);
+                    project_bf16_scratch(q, rk, wo_b, cat, out, M);
                 }
                 return;
             }
@@ -4272,7 +4294,7 @@ private:
                 if (!try_project_q6k_v6_buf(q, wo_b, rk.q5k_hf, out, M))
                     throw std::logic_error("DeepSeek41: Q6_K wo_b prefill V6 rejected after null cat");
             } else {
-                project(q, wo_b, cat, out, M);
+                project_bf16_scratch(q, rk, wo_b, cat, out, M);
             }
             return;
         }
@@ -4291,28 +4313,50 @@ private:
             (wo_a.type == GGML_Q5_K || wo_a.type == GGML_Q6_K) &&
             wo_a.K == kOGroupIn && wo_a.N == kOCat && wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
             dsv41_fast::launch_dsv41_kquant_grouped_wo_a(q, wo_a.type, wo_a.ptr, attn, cat, M)) {
-            project(q, wo_b, cat, out, M);
+            project_bf16_scratch(q, rk, wo_b, cat, out, M);
             return;
         }
         if (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ && M >= 1 && M <= 8) {
             if (wo_a.type == GGML_Q8_0_P &&
                 dsv41_unsloth_bal::try_launch_q8p_strided_wo_a(
                     q, wo_a.type, wo_a.ptr, attn, cat, M, kOLora, kOGroupIn, kOGroups)) {
-                project(q, wo_b, cat, out, M);
+                project_bf16_scratch(q, rk, wo_b, cat, out, M);
                 return;
             }
             if (wo_a.type == GGML_Q6_K &&
                 dsv41_unsloth_bal::try_launch_q6k_xmx_strided_wo_a(
                     q, wo_a.type, wo_a.ptr, attn, cat, M, kOLora, kOGroupIn, kOGroups)) {
-                project(q, wo_b, cat, out, M);
+                project_bf16_scratch(q, rk, wo_b, cat, out, M);
                 return;
             }
+        }
+        const bool bf16_woa_shape = wo_a.type == GGML_BF16 && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
+            wo_a.row_bytes == ggml_row_bytes(GGML_BF16, kOGroupIn);
+        if (balanced_mode_ && M >= 1 && M <= 8 && bf16_woa_shape) {
+            bool done = false;
+            if (bf16_verify_dpas_active(M) && dsv41_bf16_dense::use_strided_woa(M) &&
+                bf16_scratch_ok(rk, kQDim))
+                done = try_launch_bf16_xmx_strided_wo_a(q, wo_a.ptr, attn, rk.q5k_hf, cat, M);
+            // Below the DPAS crossover, retain the single-launch exact kernel so
+            // Balanced verification never enters the 24-launch extract/insert loop.
+            if (!done && lossless_bf16_woa_)
+                done = launch_dsv41_lossless_strided_woa_1launch_bf16(q, wo_a.ptr, attn, cat, M);
+            if (done) {
+                project_bf16_scratch(q, rk, wo_b, cat, out, M);
+                return;
+            }
+        }
+        if (!balanced_mode_ && !dense_xmx_packed_ && lossless_strided_woa_1l_ && lossless_bf16_woa_ &&
+            M >= 1 && M <= 8 && verify_chunk_cap(M, kVerifyChunkMax) == M && bf16_woa_shape &&
+            launch_dsv41_lossless_strided_woa_1launch_bf16(q, wo_a.ptr, attn, cat, M)) {
+            project_bf16_scratch(q, rk, wo_b, cat, out, M);
+            return;
         }
         if (!balanced_mode_ && !dense_xmx_packed_ && lossless_strided_woa_1l_ && M >= 1 && M <= 8 &&
             wo_a.type == GGML_Q5_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
             pf::launch_dsv41_lossless_strided_woa_1launch_q5k(q, wo_a.ptr, attn, cat, M)) {
-            project(q, wo_b, cat, out, M);
+            project_bf16_scratch(q, rk, wo_b, cat, out, M);
             return;
         }
         if (!balanced_mode_ && !dense_xmx_packed_ && lossless_strided_woa_1l_ && M >= 1 && M <= 8 &&
@@ -4320,7 +4364,7 @@ private:
             wo_a.type == GGML_Q6_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
             dsv41_lossless_q6k::launch_dsv41_lossless_strided_woa_1launch_q6k(q, wo_a.ptr, attn, cat, M)) {
-            project(q, wo_b, cat, out, M);
+            project_bf16_scratch(q, rk, wo_b, cat, out, M);
             return;
         }
         if (!balanced_mode_ && !dense_xmx_packed_ && lossless_strided_woa_1l_ && lossless_q8_mr_ && M >= 1 && M <= 8 &&
@@ -4328,7 +4372,7 @@ private:
             wo_a.type == GGML_Q8_0 && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == ggml_row_bytes(GGML_Q8_0, kOGroupIn) &&
             dsv41_lossless_q8_0::launch_dsv41_lossless_strided_woa_1launch_q8_0(q, wo_a.ptr, attn, cat, M)) {
-            project(q, wo_b, cat, out, M);
+            project_bf16_scratch(q, rk, wo_b, cat, out, M);
             return;
         }
         if (!balanced_mode_ && !dense_xmx_packed_ && lossless_strided_woa_ && M >= 2 && M <= 8 &&
@@ -4336,7 +4380,7 @@ private:
             wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
             rk.q && rk.ex_a_batch && rk.ex_a_batch_floats >= size_t(M) * kOCat &&
             pf::try_launch_dsv41_lossless_strided_woa_q5k(q, wo_a.ptr, attn, cat, M, rk.q, rk.ex_a_batch)) {
-            project(q, wo_b, cat, out, M);
+            project_bf16_scratch(q, rk, wo_b, cat, out, M);
             return;
         }
         // Raw-GGUF Balanced fallback (never invoked when dense weights are XMX-repacked).
@@ -4364,15 +4408,16 @@ private:
                 if (!dsv41_q6k_decode::try_launch_dsv41_q6k_decode(q, wo_b.ptr, rk.q5k_hf, out, M, kEmbd, kOCat))
                     throw std::logic_error("DeepSeek41: raw Q6_K wo_b decode rejected after validation");
             } else {
-                project(q, wo_b, cat, out, M);
+                project_bf16_scratch(q, rk, wo_b, cat, out, M);
             }
             return;
         }
         const bool l_m32 = lossless_dense_m32_ && !balanced_mode_ && row_invariant && (verify_rows_ == 0);
         if (l_m32 && !dense_xmx_packed_ && lossless_pf_slice_ && M > 8 &&
             dsv41_lossless_pf_slice::try_launch_sliced_strided_woa_lossless(
-                q, wo_a.type, wo_a.ptr, wo_a.row_bytes, wo_a.K, wo_a.N, attn, cat, M, lossless_q8_mr_)) {
-            project(q, wo_b, cat, out, M);
+                q, wo_a.type, wo_a.ptr, wo_a.row_bytes, wo_a.K, wo_a.N, attn, cat, M, lossless_q8_mr_,
+                lossless_bf16_woa_)) {
+            project_bf16_scratch(q, rk, wo_b, cat, out, M);
             return;
         }
         dsv41_graph_detail::project_attn_out_dense(q, wo_a, wo_b, attn, rk.grp_in, rk.grp_out, cat, out, M,
@@ -4573,6 +4618,13 @@ private:
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
+        const bool bal_dual_qkv_bf16 = bf16_verify_dpas_active(M) && M >= 2 &&
+            b.wq_a.type == GGML_BF16 && b.wkv.type == GGML_BF16 &&
+            b.wq_a.K == kEmbd && b.wq_a.N == kQLora && b.wkv.K == kEmbd && b.wkv.N == kHeadDim &&
+            b.wq_a.row_bytes == ggml_row_bytes(GGML_BF16, kEmbd) && b.wkv.row_bytes == b.wq_a.row_bytes &&
+            dsv41_bf16_dense::use_dual_qkv(M, b.wq_a.N, b.wkv.N, b.wq_a.K) && bf16_scratch_ok(rk, kEmbd) &&
+            try_launch_bf16_xmx_dual_qkv(q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.q5k_hf,
+                                         rk.qa, rk.kv_raw, M, b.wq_a.N, b.wkv.N, b.wq_a.K);
         const bool dual_qkv = q5k_dual_qkv_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
                               fast_q5k_decode_ && M >= 1 && M <= 8 &&
                               b.wq_a.type == GGML_Q5_K && b.wkv.type == GGML_Q5_K &&
@@ -4692,7 +4744,7 @@ private:
             dsv41_lossless_pf_slice::try_launch_sliced_dual_qkv_lossless(
                 q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, b.wq_a.row_bytes, b.wkv.row_bytes,
                 rk.cur, rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd, lossless_q8_dual_qkv_);
-        const bool any_dual_qkv = dual_qkv || ll_dual_qkv || ll_dual_qkv_q6k || ll_dual_qkv_q8 || bal_dual_qkv_q8p ||
+        const bool any_dual_qkv = bal_dual_qkv_bf16 || dual_qkv || ll_dual_qkv || ll_dual_qkv_q6k || ll_dual_qkv_q8 || bal_dual_qkv_q8p ||
                                   bal_dual_qkv_q6k_xmx || raw_dual_qkv_q6k || dual_qkv_v6 || dual_qkv_q6k_v6 ||
                                   bal_q8p_pf_dual_qkv || ll_sliced_dual_qkv;
         const bool qa_q5k = !any_dual_qkv && can_project_q5k(b.wq_a, M);
@@ -4827,7 +4879,7 @@ private:
                 dsv41_q6k_decode::launch_dsv41_q6k_pack_f32_to_f16(q, rk.qr, rk.q5k_hf, size_t(M) * kQLora);
                 if (!dsv41_q6k_decode::try_launch_dsv41_q6k_decode(q, b.wq_b.ptr, rk.q5k_hf, rk.q, M, kQDim, kQLora))
                     throw std::logic_error("DeepSeek41: raw Q6_K wq_b decode rejected after validation");
-            } else project(q, b.wq_b, rk.qr, rk.q, M);
+            } else project_bf16_scratch(q, rk, b.wq_b, rk.qr, rk.q, M);
             dsv41_attn::rope_last64_inplace_f32(q, rk.q, pos0, tree_pos, M, kHeads, kHeadDim, b.ratio, true, fast_rope_);
         }
         if (!qkv_fused) {

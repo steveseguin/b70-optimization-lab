@@ -41,7 +41,11 @@ struct Quality {
     const bool q8_kv;
     QualityMode mode;
     const bool xmx = env_flag("B70_MUSE_XMX", true);
+#ifndef B70_XE_LPG
     const bool bf16x2_dpas = env_flag("B70_MUSE_BF16X2_DPAS", true);
+#else
+    const bool bf16x2_dpas = false;
+#endif
 
     explicit Quality(bool q8 = false) : q8_kv(q8), mode(q8 ? QualityMode::Balanced : QualityMode::Lossless) {}
     bool set(int value) {
@@ -205,10 +209,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     };
 
 #ifndef B70_XE_LPG
-    struct Bf16x2Scratch {
-        q4k_muse_bf16x2::bf16* packed = nullptr;
-        float* sums = nullptr;
-    };
+    using Bf16x2Scratch = muse::df2::Bf16x2Scratch;
 #endif
     struct Rank {
         muse::Layout layout;
@@ -259,9 +260,9 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool uniform_q4k_ = false, uniform_prefill_ = false;
     std::unique_ptr<muse::df2::Assistant> assistant_;
     int spec_k_ = 0;
-    // Draft depth per step. Every depth gives the same output; only the cost
-    // changes. B70_MUSE_DEPTH_ADAPT=LO,HI: one deeper after a step that kept
-    // every draft token, one shallower after a step that lost two or more.
+    bool spec_explicit_ = true;
+    std::string adapt_env_, bal_spec_env_;
+    // Increase depth after a full keep, decrease it after losing two or more.
     int depth_ = 0, depth_lo_ = 0, depth_hi_ = 0;
     bool adaptive_draft_ = false;
     bool spec_stats_ = false;
@@ -270,6 +271,21 @@ class MuseGlimmerGraph final : public ModelGraph {
         int through[kVerifyChunkMax] = {};
     } stats_;
     std::vector<int32_t> history_;
+
+    void apply_spec_policy() {
+        // Constructor validation reserves zero for target-only graphs. In
+        // auto mode the resolver ignores the previous mode's start depth.
+        const auto policy = muse::df2::resolve_spec_policy(
+            int(quality_.mode), spec_k_ != 0, spec_explicit_, spec_k_, adapt_env_.c_str(), bal_spec_env_.c_str(),
+            quality_.bf16x2_dpas, quality_.xmx);
+        if (policy.adaptive && (!adaptive_draft_ || spec_k_ != policy.start ||
+                                depth_lo_ != policy.lo || depth_hi_ != policy.hi))
+            std::fprintf(stderr, "[Muse] draft depth %d, adapting within %d..%d\n", policy.start, policy.lo, policy.hi);
+        spec_k_ = depth_ = policy.start;
+        depth_lo_ = policy.lo;
+        depth_hi_ = policy.hi;
+        adaptive_draft_ = policy.adaptive;
+    }
 
     // Return the budget left for the assistant after all target allocations,
     // including the lazy workspaces that will be needed after a fallback.
@@ -417,22 +433,21 @@ class MuseGlimmerGraph final : public ModelGraph {
 
 public:
     MuseGlimmerGraph(const GGUFFile& file, const std::vector<int>& cards, int ctx, bool q8, int slots,
-                     const GGUFFile* draft = nullptr, int spec_k = 0)
+                     const GGUFFile* draft = nullptr, int spec_k = 0, bool spec_explicit = true)
         : cfg_(file.cfg), ctx_(std::min(ctx > 0 ? ctx : 8192, cfg_.max_ctx_train)), tp_(int(cards.size())),
-          quality_(q8), ring_{true, cfg_.swa_window, gemma4_ring::ring_cap(cfg_.swa_window)}, spec_k_(spec_k) {
+          quality_(q8), ring_{true, cfg_.swa_window, gemma4_ring::ring_cap(cfg_.swa_window)}, spec_k_(spec_k),
+          spec_explicit_(spec_explicit) {
         if ((tp_ != 1 && tp_ != 2 && tp_ != 4) || slots != 1)
             throw std::invalid_argument("Muse: one, two or four cards and one slot required");
         if (draft ? (spec_k < 1 || spec_k >= kVerifyChunkMax) : spec_k != 0)
             throw std::invalid_argument("Muse: --spec 1..7 requires the DFlash-2 companion");
-        depth_ = depth_lo_ = depth_hi_ = spec_k;
-        if (const char* adapt = std::getenv("B70_MUSE_DEPTH_ADAPT"); draft && adapt && *adapt) {
-            if (std::sscanf(adapt, "%d,%d", &depth_lo_, &depth_hi_) != 2 || depth_lo_ < 1 || depth_lo_ > spec_k ||
-                depth_hi_ < spec_k || depth_hi_ >= kVerifyChunkMax)
-                throw std::invalid_argument("Muse: B70_MUSE_DEPTH_ADAPT=LO,HI needs 1 <= LO <= --spec <= HI <= 7");
-            adaptive_draft_ = depth_lo_ < depth_hi_;
-            if (adaptive_draft_)
-                std::fprintf(stderr, "[Muse] draft depth %d, adapting within %d..%d\n", spec_k, depth_lo_, depth_hi_);
+        if (draft) {
+            if (const char* adapt = std::getenv("B70_MUSE_DEPTH_ADAPT")) adapt_env_ = adapt;
+            if (const char* bal = std::getenv("B70_MUSE_BAL_SPEC")) bal_spec_env_ = bal;
+            // Fail at startup even if only a later mode switch would use it.
+            muse::df2::parse_bal_spec(bal_spec_env_.c_str());
         }
+        apply_spec_policy();
         muse::validate_weights(file);
         const size_t draft_weights = draft ? muse::df2::validate(*draft) : 0;
         const size_t full_draft = draft ? draft_weights + muse::df2::extra_bytes(muse::kPrefill) : 0;
@@ -536,6 +551,12 @@ public:
                     devs_[0], *draft, stage, shards[0].scratch, ranks_[0].embedding, head_, uniform_q4k_ && !draft_split,
                     muse::kPrefill);
             }
+#ifndef B70_XE_LPG
+            // Borrow the target's lazy per-rank allocation already in preflight.
+            assistant_->set_bf16x2_provider(std::max(cfg_.n_embd, cfg_.n_ff),
+                [this](int r, int k) -> Bf16x2Scratch& { return bf16x2_scratch(devs_[r].q, k); });
+#endif
+            assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_);
             for (auto& d : devs_) d.q.wait_and_throw();
         }
         if (gather_) gather_->init(devs_, muse::kPrefill, ff_columns_->peak, cfg_.n_ff);
@@ -554,6 +575,8 @@ public:
     bool mtp_is_adaptive() const override { return assistant_ != nullptr && (adaptive_draft_ || depth_lo_ != depth_hi_); }
     void set_fixed_spec_depth(int k) {
         if (k < 1 || k >= kVerifyChunkMax) throw std::invalid_argument("Muse: fixed draft depth must be 1..7");
+        spec_explicit_ = true;
+        adapt_env_.clear();
         spec_k_ = depth_ = depth_lo_ = depth_hi_ = k;
         adaptive_draft_ = false;
     }
@@ -588,7 +611,16 @@ public:
         stats_ = {};
     }
 
-    bool set_quality_mode(int mode, int, float) override { return quality_.set(mode); }
+    bool set_quality_mode(int mode, int, float) override {
+        if (!quality_.set(mode)) return false;
+        const int old_spec = spec_k_, old_lo = depth_lo_, old_hi = depth_hi_, old_depth = depth_;
+        const bool old_adapt = adaptive_draft_;
+        apply_spec_policy();
+        if (spec_k_ == old_spec && depth_lo_ == old_lo && depth_hi_ == old_hi && adaptive_draft_ == old_adapt)
+            depth_ = old_depth;
+        if (assistant_) assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_);
+        return true;
+    }
     bool set_runtime_option(const std::string& key, int val) override {
         if (assistant_ || key != "prompt_lookup" || pos_ != 0 || val < 0 || val >= kVerifyChunkMax) return false;
         lookup_.configure(val, 3, ctx_);
@@ -596,6 +628,11 @@ public:
         return true;
     }
     void reset() override {
+        std::exception_ptr first_err;
+        for (auto& d : devs_) {
+            try { d.q.wait_and_throw(); }
+            catch (...) { if (!first_err) first_err = std::current_exception(); }
+        }
         finish_request();
         if (gather_) gather_->reset(devs_);
         if (assistant_) assistant_->reset();
@@ -607,6 +644,7 @@ public:
         history_.clear();
         lookup_.clear();
         sampling_history.clear();
+        if (first_err) std::rethrow_exception(first_err);
     }
     void prepare_kv_append(size_t rows, int = 0) override {
         check_append(rows);
@@ -668,7 +706,7 @@ private:
             if (skip) assistant_->skip_to(pos_ + n);
             else {
                 assistant_->commit(pos_, n);
-                devs_[0].q.wait_and_throw();
+                if (!assistant_->async_commit()) devs_[0].q.wait_and_throw();
             }
         }
         if (lookup_k_) history_.insert(history_.end(), tokens, tokens + n);
