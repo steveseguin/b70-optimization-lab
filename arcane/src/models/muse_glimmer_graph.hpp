@@ -217,6 +217,10 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool uniform_q4k_ = false, uniform_prefill_ = false;
     std::unique_ptr<muse::df2::Assistant> assistant_;
     int spec_k_ = 0;
+    // Draft depth per step. Every depth gives the same output; only the cost
+    // changes. B70_MUSE_DEPTH_ADAPT=LO,HI: one deeper after a step that kept
+    // every draft token, one shallower after a step that lost two or more.
+    int depth_ = 0, depth_lo_ = 0, depth_hi_ = 0;
     bool spec_stats_ = false;
     struct SpecStats {
         int steps = 0, guessed = 0, kept = 0;
@@ -354,6 +358,13 @@ public:
             throw std::invalid_argument("Muse: one, two or four cards, one slot and FP16 KV required");
         if (draft ? (spec_k < 1 || spec_k >= kVerifyChunkMax) : spec_k != 0)
             throw std::invalid_argument("Muse: --spec 1..7 requires the DFlash-2 companion");
+        depth_ = depth_lo_ = depth_hi_ = spec_k;
+        if (const char* adapt = std::getenv("B70_MUSE_DEPTH_ADAPT"); draft && adapt && *adapt) {
+            if (std::sscanf(adapt, "%d,%d", &depth_lo_, &depth_hi_) != 2 || depth_lo_ < 1 || depth_lo_ > spec_k ||
+                depth_hi_ < spec_k || depth_hi_ >= kVerifyChunkMax)
+                throw std::invalid_argument("Muse: B70_MUSE_DEPTH_ADAPT=LO,HI needs 1 <= LO <= --spec <= HI <= 7");
+            std::fprintf(stderr, "[Muse] draft depth %d, adapting within %d..%d\n", spec_k, depth_lo_, depth_hi_);
+        }
         muse::validate_weights(file);
         const size_t extra = draft ? muse::df2::validate(*draft) + muse::df2::extra_bytes(muse::kPrefill) : 0;
         ring_.poison = gemma4_ring::parse_poison_old(std::getenv("B70_GEMMA4_SWA_RING_POISON_OLD"));
@@ -458,6 +469,7 @@ public:
         finish_request();
         if (gather_) gather_->reset(devs_);
         if (assistant_) assistant_->reset();
+        depth_ = spec_k_;
         pos_ = ring_.hw = ring_.last_lo = 0;
         history_.clear();
         lookup_.clear();
@@ -483,7 +495,8 @@ public:
         if (accepted) *accepted = 0;
         if (max_new <= 0) return;
         int32_t inputs[kVerifyChunkMax] = {cur}, predictions[kVerifyChunkMax];
-        const int cap = std::min({mtp_draft_count(), max_new - 1, ctx_ - pos_ - 1});
+        const int want = assistant_ ? depth_ : mtp_draft_count();
+        const int cap = std::min({want, max_new - 1, ctx_ - pos_ - 1});
         int n = 0;
         if (cap > 0 && assistant_) {
             assistant_->propose(pos_, cur, cap, inputs + 1);
@@ -495,6 +508,10 @@ public:
         const int keep = muse::accepted_prefix(inputs, predictions, n, stops);
         out.assign(predictions, predictions + keep + 1);
         commit(inputs, keep + 1);
+        if (assistant_ && n == want) {
+            if (keep == n) depth_ = std::min(depth_ + 1, depth_hi_);
+            else if (keep + 2 <= n) depth_ = std::max(depth_ - 1, depth_lo_);
+        }
         if (spec_stats_ && assistant_) {
             ++stats_.steps;
             stats_.guessed += n;
