@@ -2893,6 +2893,19 @@ class DeepSeek41ServingTest(unittest.TestCase):
                 with self.subTest(mode=mode, kv=kv, arch=arch):
                     self.assertEqual(server.resolve_mode_kv(mode, kv, arch), expected)
 
+    def test_resolve_mode_kv_muse_glimmer_explicit_q8(self):
+        self.assertNotIn("muse-glimmer", server.FP16_KV_ONLY_ARCHS)
+        for mode, kv, expected in ((None, None, ("lossless", "f16")), ("lossless", None, ("lossless", "f16")),
+                                   ("lossless", "f16", ("lossless", "f16")), ("balanced", None, ("balanced", "f16")),
+                                   ("balanced", "f16", ("balanced", "f16")), ("balanced", "q8_0", ("balanced", "q8")),
+                                   ("speed", None, ("speed", "f16")), ("speed", "q8", ("speed", "q8")),
+                                   (None, "q8_0", ("balanced", "q8")), (None, "q8", ("balanced", "q8"))):
+            with self.subTest(mode=mode, kv=kv):
+                self.assertEqual(server.resolve_mode_kv(mode, kv, "muse-glimmer"), expected)
+        for kv in ("q8", "q8_0"):
+            with self.subTest(kv=kv), self.assertRaisesRegex(ValueError, "requires --kv f16"):
+                server.resolve_mode_kv("lossless", kv, "muse-glimmer")
+
     def test_resolve_mode_kv_deepseek41_is_fp16_in_every_mode(self):
         self.assertIn("deepseek41", server.FP16_KV_ONLY_ARCHS)
         for mode, kv, expected in ((None, None, ("lossless", "f16")), ("lossless", None, ("lossless", "f16")),

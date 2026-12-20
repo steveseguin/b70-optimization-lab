@@ -7,9 +7,9 @@
 #include "dispatch_m.hpp"
 #include "prompt_lookup.hpp"
 #include "xe2_q4k_uniform.hpp"
+#include "muse_glimmer_dflash.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
-#include "muse_glimmer_dflash.hpp"
 #include "pinned_host_store.hpp"
 #include <memory>
 #include "device.hpp"
@@ -35,6 +35,25 @@ namespace b70::muse {
 
 inline constexpr float kPostNormEps = 1e-8f;
 inline constexpr int kPrefill = 256;
+
+struct Quality {
+    const bool q8_kv;
+    QualityMode mode;
+    const bool xmx = env_flag("B70_MUSE_XMX", true);
+
+    explicit Quality(bool q8 = false) : q8_kv(q8), mode(q8 ? QualityMode::Balanced : QualityMode::Lossless) {}
+    bool set(int value) {
+        if (value < int(QualityMode::Lossless) || value > int(QualityMode::Speed) ||
+            (q8_kv && value == int(QualityMode::Lossless))) return false;
+        mode = static_cast<QualityMode>(value);
+        return true;
+    }
+    bool use_dpas_verify(int M, bool uniform) const {
+        // Serial decoding and speculative verification must use the same arithmetic.
+        return mode != QualityMode::Lossless && xmx && uniform && verify_mode_on() &&
+               M >= 1 && M <= kVerifyChunkMax && verify_chunk_cap(M) == M;
+    }
+};
 
 struct Layout {
     DenseTpLayout heads;
@@ -128,10 +147,11 @@ inline size_t shard_bytes(const ModelConfig& c, const Layout& shard, int tp, int
     return tables + c.n_layers * block;
 }
 
-inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx) {
+inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, bool q8 = false) {
     size_t rows = 0;
     for (int l = 0; l < cfg.n_layers; ++l) rows += layer_plan(cfg, l, ctx).kv_rows;
-    return rows * shard.heads.kv_dim_loc * 2 * sizeof(uint16_t);
+    const size_t elems = rows * shard.heads.kv_dim_loc;
+    return 2 * (q8 ? elems + elems / 32 * sizeof(uint16_t) : elems * sizeof(uint16_t));
 }
 
 inline int accepted_prefix(const int32_t* inputs, const int32_t* predictions, int drafts,
@@ -178,7 +198,8 @@ class MuseGlimmerGraph final : public ModelGraph {
         muse::LayerPlan plan;
         DevWeight wq, wk, wv, gate, wo, ff_gate, up, down;
         float *attn_norm, *q_norm, *k_norm, *post_attn_norm, *ffn_norm, *post_ffw_norm;
-        sycl::half *keys, *values;
+        sycl::half *keys = nullptr, *values = nullptr, *k_sc = nullptr, *v_sc = nullptr;
+        int8_t *k_q8 = nullptr, *v_q8 = nullptr;
     };
 
     struct Rank {
@@ -191,6 +212,8 @@ class MuseGlimmerGraph final : public ModelGraph {
 
     ModelConfig cfg_;
     int ctx_, pos_ = 0, tp_;
+    muse::Quality quality_;
+    muse::df2::PrefillWindow prefill_;
     gemma4_ring::Config ring_;
     std::vector<DeviceContext> devs_;
     std::vector<Rank> ranks_;
@@ -257,7 +280,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             : (r > 0 ? ggml_row_bytes(GGML_Q4_K, c.n_embd) * size_t(c.vocab_size / tp_) +
                            size_t(c.n_embd) * sizeof(float) : 0) +
                   size_t(kVerifyChunkMax) * (c.vocab_size / tp_ + 2 * kGemma4ArgmaxParts) * sizeof(float);
-        const size_t need = slice + muse::shard_bytes(c, shard, tp_, r) + muse::kv_bytes(c, shard, ctx_) +
+        const size_t need = slice + muse::shard_bytes(c, shard, tp_, r) + muse::kv_bytes(c, shard, ctx_, quality_.q8_kv) +
                             (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes;
         if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Muse requires in-order queues and free VRAM reporting "
@@ -336,8 +359,15 @@ class MuseGlimmerGraph final : public ModelGraph {
             w.up = matrix(p + "ffn_up", a.layout.ff_start, a.layout.ff_local);
             w.down = matrix(p + "ffn_down", r * out, out);
             const size_t elems = size_t(w.plan.kv_rows) * h.kv_dim_loc;
-            w.keys = d.alloc_dev<sycl::half>(elems);
-            w.values = d.alloc_dev<sycl::half>(elems);
+            if (quality_.q8_kv) {
+                w.k_q8 = d.alloc_dev<int8_t>(elems);
+                w.v_q8 = d.alloc_dev<int8_t>(elems);
+                w.k_sc = d.alloc_dev<sycl::half>(elems / 32);
+                w.v_sc = d.alloc_dev<sycl::half>(elems / 32);
+            } else {
+                w.keys = d.alloc_dev<sycl::half>(elems);
+                w.values = d.alloc_dev<sycl::half>(elems);
+            }
         }
         uint32_t bad = 1;
         if (invalid) d.q.memcpy(&bad, invalid, sizeof(bad)).wait_and_throw();
@@ -368,9 +398,9 @@ public:
     MuseGlimmerGraph(const GGUFFile& file, const std::vector<int>& cards, int ctx, bool q8, int slots,
                      const GGUFFile* draft = nullptr, int spec_k = 0)
         : cfg_(file.cfg), ctx_(std::min(ctx > 0 ? ctx : 8192, cfg_.max_ctx_train)), tp_(int(cards.size())),
-          ring_{true, cfg_.swa_window, gemma4_ring::ring_cap(cfg_.swa_window)}, spec_k_(spec_k) {
-        if ((tp_ != 1 && tp_ != 2 && tp_ != 4) || slots != 1 || q8)
-            throw std::invalid_argument("Muse: one, two or four cards, one slot and FP16 KV required");
+          quality_(q8), ring_{true, cfg_.swa_window, gemma4_ring::ring_cap(cfg_.swa_window)}, spec_k_(spec_k) {
+        if ((tp_ != 1 && tp_ != 2 && tp_ != 4) || slots != 1)
+            throw std::invalid_argument("Muse: one, two or four cards and one slot required");
         if (draft ? (spec_k < 1 || spec_k >= kVerifyChunkMax) : spec_k != 0)
             throw std::invalid_argument("Muse: --spec 1..7 requires the DFlash-2 companion");
         depth_ = depth_lo_ = depth_hi_ = spec_k;
@@ -529,6 +559,7 @@ public:
     const char* spec_kind() const override { return assistant_ ? "dflash2" : (lookup_k_ ? "lookup" : "none"); }
     void set_spec_stats(bool on) override { spec_stats_ = on; }
     void finish_request() override {
+        prefill_.reset();
         if (spec_stats_ && assistant_ && stats_.steps)
             std::fprintf(stderr, "[Muse] DFlash-2 steps=%d guessed=%d kept=%d prefix=%d,%d,%d,%d,%d,%d,%d\n",
                          stats_.steps, stats_.guessed, stats_.kept, stats_.through[1], stats_.through[2],
@@ -536,6 +567,7 @@ public:
         stats_ = {};
     }
 
+    bool set_quality_mode(int mode, int, float) override { return quality_.set(mode); }
     bool set_runtime_option(const std::string& key, int val) override {
         if (assistant_ || key != "prompt_lookup" || pos_ != 0 || val < 0 || val >= kVerifyChunkMax) return false;
         lookup_.configure(val, 3, ctx_);
@@ -556,13 +588,15 @@ public:
         sampling_history.clear();
     }
     void prepare_kv_append(size_t rows, int = 0) override {
-        if (rows > size_t(ctx_ - pos_)) throw std::invalid_argument("Muse: context limit exceeded");
+        check_append(rows);
+        prefill_.prepare(pos_, int(rows));
     }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         int32_t next = -1;
-        forward(tokens, M, compute_logits ? 1 : 0, &next);
-        commit(tokens, M);
+        const bool skip = assistant_ && prefill_.skip(pos_, M, compute_logits);
+        forward(tokens, M, compute_logits ? 1 : 0, &next, skip);
+        commit(tokens, M, skip);
         return next;
     }
 
@@ -570,6 +604,7 @@ public:
     // target pass. Any rejected tail is overwritten by subsequent target writes.
     void decode_step_mtp(int32_t cur, int max_new, std::vector<int32_t>& out, int* drafted, int* accepted,
                          const std::vector<int32_t>* stops) override {
+        prefill_.reset();
         out.clear();
         if (drafted) *drafted = 0;
         if (accepted) *accepted = 0;
@@ -603,17 +638,29 @@ public:
     }
 
 private:
-    void commit(const int32_t* tokens, int n) {
+    void check_append(size_t rows) const {
+        if (rows > size_t(ctx_ - pos_)) throw std::invalid_argument("Muse: context limit exceeded");
+    }
+
+    void commit(const int32_t* tokens, int n, bool skip = false) {
         if (assistant_) {
-            assistant_->commit(pos_, n);
-            devs_[0].q.wait_and_throw();
+            if (skip) assistant_->skip_to(pos_ + n);
+            else {
+                assistant_->commit(pos_, n);
+                devs_[0].q.wait_and_throw();
+            }
         }
         if (lookup_k_) history_.insert(history_.end(), tokens, tokens + n);
         pos_ += n;
+        prefill_.advance(pos_);
     }
+
+    bool use_dpas_verify(int M) const { return quality_.use_dpas_verify(M, uniform_q4k_); }
 
     void project(sycl::queue& queue, const DevWeight& w, const float* src, float* dst, int M,
                  [[maybe_unused]] bool same_input = false) {
+        // Wave-24B: insert Track A's use_dpas_verify(M) dispatch here. Bypass
+        // fused_q4k(M) for those rows only once the DPAS path is connected.
         if (uniform_q4k_ && verify_mode_on() && M <= 8 && verify_chunk_cap(M) == M)
             return q4k_uniform::project(queue, w, src, dst, M);
 #ifndef B70_XE_LPG
@@ -664,26 +711,31 @@ private:
         }
         const int kv_pos = w.plan.window ? ring_pos : pos_;
         // The fused kernel rotates whole 128-value heads, as Glimmer does.
-        if (fused && (!w.plan.uses_rope() || cfg_.rope_dim_swa == D)) {
+        if (!quality_.q8_kv && fused && (!w.plan.uses_rope() || cfg_.rope_dim_swa == D)) {
             prof_emit(muse::launch_qk_prep(queue, a.q, a.k, a.v, w.q_norm, w.k_norm, w.keys, w.values, M, h.h_local,
                                            h.kv_local, D, cfg_.rms_eps, w.plan.uses_rope(), pos_,
                                            cfg_.rope_theta_swa, kv_pos, w.plan.window ? ring_.cap : 0));
         } else {
-        launch_head_rmsnorm(queue, a.q, w.q_norm, M, h.h_local, D, cfg_.rms_eps);
-        launch_head_rmsnorm(queue, a.k, w.k_norm, M, h.kv_local, D, cfg_.rms_eps);
-        // RoPE always sees the logical position, never the physical ring offset.
-        if (w.plan.uses_rope()) {
-            launch_rope(queue, a.q, M, h.h_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
-            launch_rope(queue, a.k, M, h.kv_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
-        }
-        launch_kv_write_f16(queue, a.k, a.v, w.keys, w.values, M, kv_pos, h.kv_local, D);
-        if (w.plan.window) {
-            gemma4_ring::launch_mirror(queue, false, w.keys, w.values, nullptr, nullptr,
-                                       kv_pos, M, ring_.cap, h.kv_dim_loc);
-            if (ring_.poison != gemma4_ring::PoisonOld::Off)
-                gemma4_ring::launch_poison(queue, ring_.poison, false, w.keys, w.values, nullptr, nullptr,
-                                           pos_, M, ring_.window, ring_.cap, h.kv_dim_loc);
-        }
+            launch_head_rmsnorm(queue, a.q, w.q_norm, M, h.h_local, D, cfg_.rms_eps);
+            launch_head_rmsnorm(queue, a.k, w.k_norm, M, h.kv_local, D, cfg_.rms_eps);
+            // RoPE always sees the logical position, never the physical ring offset.
+            if (w.plan.uses_rope()) {
+                launch_rope(queue, a.q, M, h.h_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
+                launch_rope(queue, a.k, M, h.kv_local, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, false);
+            }
+            if (quality_.q8_kv)
+                launch_kv_write_q8(queue, a.k, a.v, w.k_q8, w.k_sc, w.v_q8, w.v_sc, M, kv_pos, h.kv_local, D);
+            else
+                launch_kv_write_f16(queue, a.k, a.v, w.keys, w.values, M, kv_pos, h.kv_local, D);
+            if (w.plan.window) {
+                void* k = quality_.q8_kv ? static_cast<void*>(w.k_q8) : w.keys;
+                void* v = quality_.q8_kv ? static_cast<void*>(w.v_q8) : w.values;
+                gemma4_ring::launch_mirror(queue, quality_.q8_kv, k, v, w.k_sc, w.v_sc,
+                                           kv_pos, M, ring_.cap, h.kv_dim_loc);
+                if (ring_.poison != gemma4_ring::PoisonOld::Off)
+                    gemma4_ring::launch_poison(queue, ring_.poison, quality_.q8_kv, k, v, w.k_sc, w.v_sc,
+                                               pos_, M, ring_.window, ring_.cap, h.kv_dim_loc);
+            }
         }
         // As in DenseGraph, pin every verify query to the serial reduction tree,
         // including at the split-K threshold. Prefill keeps the normal FA dispatch.
@@ -692,17 +744,20 @@ private:
         // 128 keys can therefore share one launch with the serial result.
         const int rows = verify_chunk_cap(M, 1);
         const float scale = 1.0f / std::sqrt(float(D));
-        const bool batched = fused && rows < M && verify_chunk_width() > 1 &&
-                             M <= kVerifyChunkMax && kv_pos + 1 >= 128 &&
-                             launch_gqa_splitk_if_applicable<false>(queue, a.q, w.keys, w.values, nullptr, nullptr,
-                                                                    nullptr, nullptr, attn, M, kv_pos, h.h_local,
-                                                                    h.kv_local, D, scale, w.plan.window);
-        for (int m = 0; !batched && m < M; m += rows) {
-            const size_t off = size_t(m) * h.q_dim_loc;
-            launch_gqa_attn_impl<false>(queue, a.q + off, w.keys, w.values, nullptr, nullptr, nullptr, nullptr,
-                                        attn + off, rows, kv_pos + m, h.h_local, h.kv_local, D, scale,
-                                        w.plan.window);
-        }
+        auto attend = [&]<bool Q8>() {
+            if (fused && rows < M && verify_chunk_width() > 1 && M <= kVerifyChunkMax && kv_pos + 1 >= 128 &&
+                launch_gqa_splitk_if_applicable<Q8>(queue, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
+                                                    attn, M, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window))
+                return;
+            for (int m = 0; m < M; m += rows) {
+                const size_t off = size_t(m) * h.q_dim_loc;
+                launch_gqa_attn_impl<Q8>(queue, a.q + off, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
+                                         attn + off, rows, kv_pos + m, h.h_local, h.kv_local, D, scale,
+                                         w.plan.window);
+            }
+        };
+        if (quality_.q8_kv) attend.template operator()<true>();
+        else attend.template operator()<false>();
         launch_mul_sigmoid_gate(queue, attn, a.gate, size_t(M) * h.q_dim_loc);
         if (gather_) {
             gather_->gather(r, queue, *q_columns_, a.full, M);
@@ -743,10 +798,10 @@ private:
         }
     }
 
-    void forward(const int32_t* tokens, int M, int scores, int32_t* out) {
+    void forward(const int32_t* tokens, int M, int scores, int32_t* out, bool skip = false) {
         if (!tokens || M < 1 || M > muse::kPrefill || scores < 0 || scores > kVerifyChunkMax || scores > M)
             throw std::invalid_argument("Muse: invalid token chunk");
-        prepare_kv_append(M);
+        check_append(M); // preserve the engine's whole-append prefill target
         for (int m = 0; m < M; ++m)
             if (tokens[m] < 0 || tokens[m] >= cfg_.vocab_size)
                 throw std::invalid_argument("Muse: token outside vocabulary");
@@ -779,7 +834,7 @@ private:
             if (r == 0 && observe_) observe_(queue, a.x, pos_, M, 0);
 #endif
             for (int il = 0; il < cfg_.n_layers; ++il) {
-                if (assistant_ && (r == 0 || assistant_->split())) assistant_->capture(r, il, M);
+                if (!skip && assistant_ && (r == 0 || assistant_->split())) assistant_->capture(r, il, M);
                 const bool chain = fused_small();
                 layer(r, a.layers[il], M, ring_pos, chain && il > 0,
                       chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr);

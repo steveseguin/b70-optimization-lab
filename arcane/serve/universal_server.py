@@ -3230,7 +3230,7 @@ def validate_p2p_mode(p2p: str | None) -> None:
 
 # Wave-18H: architectures whose b70_engine keeps a 16-bit KV cache in every mode. A balanced launch without --kv must
 # not default them to Q8_0 (b70_engine refuses an explicit Q8_0 KV for them), and /health must report f16.
-FP16_KV_ONLY_ARCHS = ("deepseek41", "muse-glimmer")
+FP16_KV_ONLY_ARCHS = ("deepseek41",)
 # DeepSeek-V4.1-Flash: one engine expert-parallel over 1..8 cards, one sequence, lossless, balanced,
 # or speed (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
 DEEPSEEK41_MAX_CARDS = 8
@@ -3267,6 +3267,11 @@ def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[s
             raise ValueError(f"deepseek41 (DeepSeek-V4.1-Flash) runs --mode lossless, balanced, or speed with FP16 KV; "
                              f"--mode {eff_mode} is not implemented")
         return eff_mode, "f16"
+    if arch == "muse-glimmer":
+        eff_mode = mode if mode is not None else ("balanced" if eff_kv == "q8" else "lossless")
+        if eff_mode == "lossless" and eff_kv == "q8":
+            raise ValueError("arch=muse-glimmer --mode lossless requires --kv f16")
+        return eff_mode, ("f16" if eff_kv is None else eff_kv)
     eff_mode = mode if mode is not None else ("balanced" if eff_kv == "q8" else "lossless")
     if eff_kv is None:
         eff_kv = "f16" if eff_mode == "lossless" else "q8"
@@ -6540,7 +6545,7 @@ def _spawn_replicas(
         try:
             # The GGUF determined the FP16 KV and draft options before
             # launch. Check each worker, including non-primary replicas.
-            if expected_arch in FP16_KV_ONLY_ARCHS and eng.arch != expected_arch:
+            if expected_arch in ("deepseek41", "muse-glimmer") and eng.arch != expected_arch:
                 raise RuntimeError(f"Replica {idx} on cards {cspec} did not confirm arch={expected_arch} "
                                    f"(@@READY reported {eng.arch!r}). Rebuild the worker.")
             sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
@@ -7678,7 +7683,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--prefix-cache-dir", help="Enable Dense exact-prefix checkpoints in this directory")
     ap.add_argument("--prefix-cache-max-bytes", type=int, help="Checkpoint directory budget (default 536870912)")
     ap.add_argument("--kv", choices=("f16", "q8", "q8_0"), default=None, help="KV cache precision (default: f16 for lossless, q8_0 for balanced/speed; "
-                    "f16 in every mode for deepseek41 and muse-glimmer, which refuse q8_0)")
+                    "f16 in every mode for deepseek41, which refuses q8_0; muse-glimmer defaults to f16 and accepts explicit q8_0 for balanced/speed)")
     ap.add_argument("--mode", "--quality", dest="mode", choices=("lossless", "balanced", "speed"), default=None,
                     help="Quality/speed mode: lossless (FP16 KV, bit-exact), balanced (Q8_0 KV, near-lossless), speed (Q8_0 KV + MoE top-k + relaxed spec)")
     ap.add_argument("--speed-topk", type=int, default=None, help="Active MoE experts in speed mode (e.g. 6)")
@@ -9746,6 +9751,9 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(str(exc))
     if model_arch in FP16_KV_ONLY_ARCHS and eff_mode != "lossless" and args.kv is None:
         print(f"[universal_server] {model_arch}: --mode {eff_mode} keeps FP16 KV (no Q8_0 KV for this arch)",
+              file=sys.stderr, flush=True)
+    elif model_arch == "muse-glimmer" and eff_mode != "lossless" and args.kv is None:
+        print(f"[universal_server] {model_arch}: --mode {eff_mode} keeps FP16 KV by default (pass --kv q8_0 to opt in)",
               file=sys.stderr, flush=True)
 
     with suppress(_StartupCancelled), ExitStack() as resources:

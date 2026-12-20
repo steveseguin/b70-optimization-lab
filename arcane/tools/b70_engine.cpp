@@ -1497,7 +1497,7 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
-                "                 qwen2, llama, phi3, muse-glimmer (text, muse-glimmer-tp 1/2/4, --slots 1, FP16 KV),\n"
+                "                 qwen2, llama, phi3, muse-glimmer (text, muse-glimmer-tp 1/2/4, --slots 1, FP16 KV default),\n"
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1,\n"
                 "                 lossless, balanced or speed, FP16 KV only)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
@@ -1529,6 +1529,7 @@ int main(int argc, char** argv) {
                 "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <d>]\n"
                 "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2)\n"
                 "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"
+                "                    muse-glimmer balanced/speed keep FP16 KV unless --kv q8_0 is explicit\n"
                 "                    deepseek41 balanced uses XMX dense prefill with FP16 KV (can change tokens)\n"
                 "                    speed   : balanced + MoE top-k pruning (--speed-topk; default 6, but every expert\n"
                 "                              while DFlash-2 drafts) + relaxed speculative acceptance within\n"
@@ -2208,9 +2209,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: muse-glimmer needs 1, 2 or 4 cards with --slots 1\n");
             return 2;
         }
-        if ((kv_explicit && q8_kv) || !dflash_dir.empty() || mtp_draft < -1 || mtp_draft > 0 ||
+        // Muse keeps FP16 in every mode unless a compressed target cache was requested.
+        q8_kv = kv_explicit && q8_kv;
+        if (q8_kv && mode_explicit && mode_requested == b70::QualityMode::Lossless) {
+            std::fprintf(stderr, "ERROR: muse-glimmer --mode lossless requires --kv f16\n");
+            return 2;
+        }
+        if (!dflash_dir.empty() || mtp_draft < -1 || mtp_draft > 0 ||
             mtp_adaptive.enabled || mtp_tau_explicit || mtp_tau_cum_explicit) {
-            std::fprintf(stderr, "ERROR: muse-glimmer requires FP16 KV, use --draft <DFlash-2.gguf> or --lookup 0..7\n");
+            std::fprintf(stderr, "ERROR: muse-glimmer supports --draft <DFlash-2.gguf> or --lookup 0..7\n");
             return 2;
         }
         if (spec_explicit && (draft_path.empty() || spec_k < 1 || spec_k > 7)) {
@@ -2237,7 +2244,6 @@ int main(int argc, char** argv) {
             draft_path.clear();
             if (!spec_explicit) spec_k = 3;
         }
-        q8_kv = false;
     }
 
     // Wave-13B: Gemma-4 tensor parallel (--cards a,b[,c,d]) runs one sequence on 2 or 4 cards. Model dimensions

@@ -206,8 +206,9 @@ class MuseStage1(unittest.TestCase):
                 downloader.require_runtime(entry, root)
         self.assertIn(arch, server.NATIVE_TEXT_CHAT_FAMILIES)
         self.assertEqual(server.resolve_mode_kv("balanced", None, arch), ("balanced", "f16"))
+        self.assertEqual(server.resolve_mode_kv("balanced", "q8", arch), ("balanced", "q8"))
         with self.assertRaises(ValueError):
-            server.resolve_mode_kv("balanced", "q8", arch)
+            server.resolve_mode_kv("lossless", "q8", arch)
         worker = mock.Mock(native_text_chat=arch)
         helper = mock.Mock()
         helper.encode_chat_wire.return_value = ([200000], [200001, 200008])

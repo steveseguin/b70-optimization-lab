@@ -2,6 +2,45 @@
 // Muse Glimmer's optional DFlash-2 companion. The proposal pass never owns
 // token selection for the target, its logits, or its sampler state.
 #include "muse_glimmer_dflash_host.hpp"
+#include "platform.hpp"
+
+namespace b70::muse::df2 {
+
+// lxe/mgx 2eb3f4f3 (#134): whole prompt chunks before the final window
+// cannot contribute to the first draft. Keep straddling chunks intact.
+struct PrefillWindow {
+    int prefill_target_end_ = -1;
+    bool enabled = env_flag("B70_MUSE_DF2_PREFILL_SKIP", true);
+
+    void reset() { prefill_target_end_ = -1; }
+    void prepare(int pos, int rows) { prefill_target_end_ = rows ? pos + rows : -1; }
+    bool skip(int pos, int n, bool logits) {
+        if (logits) reset();  // also ends a short prefill
+        return enabled && n > 0 && n <= prefill_target_end_ - window - pos;
+    }
+    void advance(int pos) {
+        if (pos >= prefill_target_end_) reset();
+    }
+};
+
+// Absolute positions drive both RoPE and ring addressing. A hole invalidates
+// all earlier rows, even if a short prompt leaves some of them in the window.
+struct History {
+    int committed_ = 0, valid_from_ = 0;
+
+    void reset() { committed_ = valid_from_ = 0; }
+    void align(int pos) {
+        if (pos < committed_) throw std::logic_error("Muse DFlash-2: out-of-order history");
+        if (pos > committed_) committed_ = valid_from_ = pos;
+    }
+    void appended(int n) { committed_ += n; }
+    int lower_bound() const { return std::max(valid_from_, committed_ - window + 1); }
+    static int slot(int pos) { return pos & (ring - 1); }
+};
+
+} // namespace b70::muse::df2
+
+#ifndef B70_SHARED_HOST_ONLY
 #include "device.hpp"
 #include "dispatch_m.hpp"
 #include "pinned_host_store.hpp"
@@ -228,7 +267,7 @@ struct NonUniformSplit : std::runtime_error {
     NonUniformSplit() : std::runtime_error("Muse DFlash-2: non-uniform split Q4_K weights") {}
 };
 
-class Assistant {
+class Assistant : private History {
 #ifdef ARCANE_MUSE_TEST_PROBE
     friend struct Probe;
 #endif
@@ -272,7 +311,6 @@ class Assistant {
     int32_t* picks_pinned_ = nullptr;
     bool uniform_ = false;
     const int prefill_;
-    int committed_ = 0;
 
     int q_loc() const { return q_dim / tp_; }
     int out_loc() const { return embd / tp_; }
@@ -314,7 +352,7 @@ class Assistant {
         g.q = p.s.q; g.q_ld = q_loc();
         g.kb = p.s.k + kv_off; g.vb = p.s.v + kv_off; g.kv_ld = kv_dim;
         g.K = w.keys + kv_off; g.V = w.values + kv_off; g.kd = kv_dim; g.km = ring - 1;
-        g.P0 = pos; g.win = window; g.lo = std::max(0, pos - window + 1);
+        g.P0 = pos; g.win = window; g.lo = lower_bound();
         g.nctx = pos - g.lo; g.nk = g.nctx + n;
         g.nr = max_rows * ratio; g.nch_ld = chunks; g.scale = 1.f / std::sqrt(float(head_dim));
         g.pO = p.pO; g.pM = p.pM; g.pL = p.pL;
@@ -418,7 +456,7 @@ class Assistant {
         DrafterScope scope;
         mm(p, p.fc, p.tapped, p.s.x, n);
         launch_rmsnorm(*p.q, p.s.x, p.encoder_norm, p.s.norm, n, embd, eps);
-        const int slot = pos & (ring - 1), first = std::min(n, ring - slot);
+        const int slot = History::slot(pos), first = std::min(n, ring - slot);
         for (const Layer& w : p.blocks) {
             // q and gate each have at least [prefill, kv_dim] space.
             mm(p, w.wk, p.s.norm, p.s.q, n);
@@ -545,7 +583,8 @@ public:
     }
 
     bool split() const { return tp_ > 1; }
-    void reset() { committed_ = 0; }
+    using History::reset;
+    void skip_to(int end) { align(end); }
 
     void capture(int r, int il, int n) {
         if (n < 1 || n > prefill_) throw std::invalid_argument("Muse DFlash-2: invalid target row count");
@@ -561,16 +600,18 @@ public:
     // from speculative rows is discarded, including all self-attention K/V.
     // Every card repeats the full K/V history, so no row needs an exchange.
     void commit(int pos, int n) {
-        if (pos != committed_ || n < 1 || n > prefill_)
+        if (n < 1 || n > prefill_)
             throw std::logic_error("Muse DFlash-2: out-of-order history");
+        align(pos);
         if (tp_ == 1) commit_part(parts_[0], pos, n);
         else gather_->run(*devs_, [&](int r) { commit_part(parts_[size_t(r)], pos, n); });
-        committed_ += n;
+        appended(n);
     }
 
     void propose(int pos, int32_t anchor, int n, int32_t* out) {
-        if (pos != committed_ || n < 1 || n > proposals || anchor < 0 || anchor >= vocab)
+        if (n < 1 || n > proposals || anchor < 0 || anchor >= vocab)
             throw std::invalid_argument("Muse DFlash-2: invalid draft request");
+        align(pos);
         if (tp_ == 1) {
             propose_part(0, pos, anchor, n, out);
             queue_.wait_and_throw();
@@ -586,3 +627,4 @@ public:
 
 }  // namespace df2
 }  // namespace b70::muse
+#endif // B70_SHARED_HOST_ONLY

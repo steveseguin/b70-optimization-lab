@@ -1643,13 +1643,9 @@ class B70UniversalAdapter:
             effective_quality = "lossless"
             fidelity_badge = "LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2)"
         elif arch_low == "muse-glimmer":
-            if opts.quality == "speed":
-                if opts.strict_quality:
-                    raise ValueError("Muse Glimmer supports lossless and balanced with FP16 KV.")
-                quality_warning = "Muse Glimmer uses balanced with FP16 KV for --quality speed."
             kv_arg = "f16"
-            mode_arg = effective_quality = "balanced"
-            fidelity_badge = "BALANCED | FP16 KV | Arcane Xe2"
+            mode_arg = effective_quality = opts.quality
+            fidelity_badge = f"{mode_arg.upper()} | FP16 KV | Arcane Xe2"
         elif opts.quality == "balanced":
             kv_arg = "q8"
             mode_arg = "balanced"
@@ -1815,6 +1811,12 @@ class B70UniversalAdapter:
                 server_supports_mode = False
         if server_supports_mode:
             cmd.extend(["--mode", mode_arg])
+        elif arch_low == "muse-glimmer" and mode_arg != "lossless":
+            if opts.strict_quality:
+                raise ValueError(f"Installed universal_server.py bundle does not support --mode {mode_arg}.")
+            effective_quality = "lossless"
+            fidelity_badge = "LOSSLESS | FP16 KV | Arcane Xe2"
+            quality_warning = "Installed universal_server.py predates --mode. Muse will run lossless with FP16 KV."
         elif mode_arg == "speed":
             if opts.strict_quality:
                 raise ValueError(
@@ -2949,7 +2951,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         notes.append("This opt-in quality mode can change output tokens.")
         if not ink and not dsv41 and arch != "muse-glimmer":
             dtype = "Q4_0" if backend == "llama-server" and opts.quality == "speed" else "Q8_0"
-        if backend == "b70-universal" and opts.quality == "speed" and arch != "qwen4exp" and not dsv41:
+        if backend == "b70-universal" and opts.quality == "speed" and arch not in ("qwen4exp", "muse-glimmer") and not dsv41:
             notes.append(f"The planner falls back to balanced for {arch}.")
     if dsv41:
         notes.append("DeepSeek-V4.1-Flash supports EP=1..8. Its sparse-attention FP16 KV cache is not modeled here.")
