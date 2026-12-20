@@ -422,7 +422,10 @@ struct SingleDot {
 
 // One weight row per call. The work-group stages up to MaxCnt activation blocks
 // into conflict-free SLM so GroupDot stays branchless and free of LSC gathers.
-template<uint32_t WType, int MaxCnt>
+// Limit K/Q sub-block unrolling so IGC does not hoist every hit's dequantization
+// temporaries across the whole 16-step loop. The scalar-pack Q2_K four-hit gate
+// keeps full unrolling: restricting it costs more than its standalone spill.
+template<uint32_t WType, int MaxCnt, int Unroll = 12>
 struct GroupDot {
     const iquant_detail::DeviceLut* lut;
     const typename HitsGridTraits<WType>::T* gridt;
@@ -431,6 +434,7 @@ struct GroupDot {
 
     [[gnu::always_inline]] void operator()(const uint8_t* blk, int k0, float& a0, float& a1, float& a2, float& a3) const {
         if constexpr (is_k23<WType>()) {
+            #pragma unroll(Unroll)
             for (int sub = 0; sub < 16; ++sub) {
                 const float w = dequant_k23_value<WType>(blk, sub * 16 + lane);
                 const int idx = sub * 17;
@@ -467,6 +471,7 @@ inline void dispatch_max_cnt(int max_group_len, Fn fn) {
 // Every work-item in the group executes every barrier inside the block loop.
 template<uint32_t WType, int MaxCnt = 4>
 struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
+    static constexpr bool kKeepQ2FourHitUnroll = true;
     const uint8_t *W_gate, *W_up;
     size_t exp_bytes_gate, exp_bytes_up;
     const float* X;
@@ -564,7 +569,8 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
                 const float* sx1 = &slm.x[CurCnt >= 2 ? 1 : 0][lane_slm];
                 const float* sx2 = &slm.x[CurCnt >= 3 ? 2 : 0][lane_slm];
                 const float* sx3 = &slm.x[CurCnt >= 4 ? 3 : 0][lane_slm];
-                const dsv41_hits_detail::GroupDot<WType, CurCnt> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
+                const dsv41_hits_detail::GroupDot<WType, CurCnt,
+                    (kKeepQ2FourHitUnroll && WType == GGML_Q2_K && CurCnt == 4) ? 16 : 12> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
 
                 const uint8_t* g0 = W_gate + le * exp_bytes_gate + size_t(ff_safe) * layout.rb;
                 const uint8_t* u0 = W_up + le * exp_bytes_up + size_t(ff_safe) * layout.rb;
@@ -629,6 +635,7 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
 
 template<uint32_t WType, int MaxCnt = 4>
 struct Dsv41DownScaleHitsKernel : dsv41_graph_detail::HitKernelProperties {
+    static constexpr bool kKeepQ2FourHitUnroll = false;
     const uint8_t* W_down;
     size_t exp_bytes_down;
     const float* act_in;
@@ -715,7 +722,8 @@ struct Dsv41DownScaleHitsKernel : dsv41_graph_detail::HitKernelProperties {
                 const float* sx1 = &slm.x[CurCnt >= 2 ? 1 : 0][lane_slm];
                 const float* sx2 = &slm.x[CurCnt >= 3 ? 2 : 0][lane_slm];
                 const float* sx3 = &slm.x[CurCnt >= 4 ? 3 : 0][lane_slm];
-                const dsv41_hits_detail::GroupDot<WType, CurCnt> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
+                const dsv41_hits_detail::GroupDot<WType, CurCnt,
+                    (kKeepQ2FourHitUnroll && WType == GGML_Q2_K && CurCnt == 4) ? 16 : 12> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
 
                 const uint8_t* d0 = W_down + le * exp_bytes_down + size_t(e_safe) * layout.rb;
                 const uint8_t* d1 = e_safe + 1 < E ? d0 + layout.rb : d0;
@@ -828,6 +836,7 @@ inline void launch_dsv41_routed_hits_down_scale(
 // Device-plan variants reading Dsv41Ep6GpuRankPlan36 directly from local GPU memory (zero host round-trip).
 template<uint32_t WType>
 struct Dsv41GateUpClampGpuPlanKernel : dsv41_graph_detail::HitKernelProperties {
+    static constexpr bool kKeepQ2FourHitUnroll = false;
     const uint8_t *W_gate, *W_up;
     size_t exp_bytes_gate, exp_bytes_up;
     const float* X;
@@ -914,7 +923,8 @@ struct Dsv41GateUpClampGpuPlanKernel : dsv41_graph_detail::HitKernelProperties {
                 const float* sx1 = &slm.x[CurCnt >= 2 ? 1 : 0][lane_slm];
                 const float* sx2 = &slm.x[CurCnt >= 3 ? 2 : 0][lane_slm];
                 const float* sx3 = &slm.x[CurCnt >= 4 ? 3 : 0][lane_slm];
-                const dsv41_hits_detail::GroupDot<WType, CurCnt> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
+                const dsv41_hits_detail::GroupDot<WType, CurCnt,
+                    (kKeepQ2FourHitUnroll && WType == GGML_Q2_K && CurCnt == 4) ? 16 : 12> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
 
                 const uint8_t* g0 = W_gate + le * exp_bytes_gate + size_t(ff_safe) * layout.rb;
                 const uint8_t* u0 = W_up + le * exp_bytes_up + size_t(ff_safe) * layout.rb;
@@ -976,6 +986,7 @@ struct Dsv41GateUpClampGpuPlanKernel : dsv41_graph_detail::HitKernelProperties {
 
 template<uint32_t WType>
 struct Dsv41DownScaleGpuPlanKernel : dsv41_graph_detail::HitKernelProperties {
+    static constexpr bool kKeepQ2FourHitUnroll = false;
     const uint8_t* W_down;
     size_t exp_bytes_down;
     const float* act_in;
@@ -1057,7 +1068,8 @@ struct Dsv41DownScaleGpuPlanKernel : dsv41_graph_detail::HitKernelProperties {
                 const float* sx1 = &slm.x[CurCnt >= 2 ? 1 : 0][lane_slm];
                 const float* sx2 = &slm.x[CurCnt >= 3 ? 2 : 0][lane_slm];
                 const float* sx3 = &slm.x[CurCnt >= 4 ? 3 : 0][lane_slm];
-                const dsv41_hits_detail::GroupDot<WType, CurCnt> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
+                const dsv41_hits_detail::GroupDot<WType, CurCnt,
+                    (kKeepQ2FourHitUnroll && WType == GGML_Q2_K && CurCnt == 4) ? 16 : 12> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
 
                 const uint8_t* d0 = W_down + le * exp_bytes_down + size_t(e_safe) * layout.rb;
                 const uint8_t* d1 = e_safe + 1 < E ? d0 + layout.rb : d0;

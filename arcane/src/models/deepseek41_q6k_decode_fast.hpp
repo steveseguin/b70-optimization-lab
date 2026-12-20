@@ -172,9 +172,13 @@ inline auto kernel_properties(sycl::ext::oneapi::experimental::properties_tag) {
     return oneapi::properties{sycl::ext::intel::experimental::grf_size<128>, oneapi::sub_group_size<16>};
 }
 
+// Keep the R=4 launch and row order, but finish and store two rows at a time
+// for the three high-pressure shapes. Each pass rereads X, keeping only 2*M
+// accumulators live while still decoding each weight row just once.
 template<int M, int R>
 struct Dsv41Q6KDecodeKernel {
     static_assert(R == 2 || R == 4);
+    static constexpr int tile_r = (M == 8 && R == 4) ? 2 : R;
     const uint8_t* w;
     const sycl::half* x;
     float* y;
@@ -182,21 +186,28 @@ struct Dsv41Q6KDecodeKernel {
     auto get(sycl::ext::oneapi::experimental::properties_tag tag) const { return kernel_properties(tag); }
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
-        const int lane = sg.get_local_linear_id();
         const int row0 = (it.get_group(0) * wg_sg + sg.get_group_linear_id()) * R;
+        const int group = row0 / N;
+#ifdef __SYCL_DEVICE_ONLY__
+#pragma nounroll
+#endif
+        for (int r = 0; r < R; r += tile_r)
+            compute_rows(sg, row0 + r, group);
+    }
+    void compute_rows(sycl::sub_group sg, int row0, int group) const {
+        const int lane = sg.get_local_linear_id();
         const size_t rb = b70::dsv41_lossless_q6k::detail::row_bytes(K);
-        const uint8_t* rows[R];
+        const uint8_t* rows[tile_r];
 #ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
-        for (int r = 0; r < R; ++r) rows[r] = w + size_t(row0 + r) * rb;
-        const int group = row0 / N;
-        float acc[R][M]{};
+        for (int r = 0; r < tile_r; ++r) rows[r] = w + size_t(row0 + r) * rb;
+        float acc[tile_r][M]{};
         accumulate_half_rows(rows, x + size_t(group) * K, K, lane, acc, x_pitch);
 #ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
-        for (int r = 0; r < R; ++r)
+        for (int r = 0; r < tile_r; ++r)
 #ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
@@ -210,6 +221,7 @@ struct Dsv41Q6KDecodeKernel {
 template<int M, int R>
 struct Dsv41Q6KPairKernel {
     static_assert(R == 2 || R == 4);
+    static constexpr int tile_r = ((M == 7 || M == 8) && R == 4) ? 2 : R;
     const uint8_t *w0, *w1;
     const sycl::half* x;
     float *y0, *y1;
@@ -217,23 +229,30 @@ struct Dsv41Q6KPairKernel {
     auto get(sycl::ext::oneapi::experimental::properties_tag tag) const { return kernel_properties(tag); }
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
-        const int lane = sg.get_local_linear_id();
         const int row0 = (it.get_group(0) * wg_sg + sg.get_group_linear_id()) * R;
+#ifdef __SYCL_DEVICE_ONLY__
+#pragma nounroll
+#endif
+        for (int r = 0; r < R; r += tile_r)
+            compute_rows(sg, row0 + r);
+    }
+    void compute_rows(sycl::sub_group sg, int row0) const {
+        const int lane = sg.get_local_linear_id();
         const size_t rb = b70::dsv41_lossless_q6k::detail::row_bytes(K);
-        const uint8_t* rows[R];
+        const uint8_t* rows[tile_r];
 #ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
-        for (int r = 0; r < R; ++r) {
+        for (int r = 0; r < tile_r; ++r) {
             const int row = row0 + r;
             rows[r] = row < n0 ? w0 + size_t(row) * rb : w1 + size_t(row - n0) * rb;
         }
-        float acc[R][M]{};
+        float acc[tile_r][M]{};
         accumulate_half_rows(rows, x, K, lane, acc);
 #ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
-        for (int r = 0; r < R; ++r) {
+        for (int r = 0; r < tile_r; ++r) {
             const int row = row0 + r;
 #ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll

@@ -661,6 +661,20 @@ inline void launch_lossless_mla_fast_h32_wg512(
                                                     pos0, prev, M - retained});
 }
 
+using MlaV2Us8 = unsigned short __attribute__((ext_vector_type(8)));
+
+// SIMD16 SLM block read: lane l element e = p[16 * e + l]. p must be 16-byte aligned.
+inline MlaV2Us8 mla_v2_lblk_us8(const unsigned short* p) {
+#ifdef __SYCL_DEVICE_ONLY__
+    const auto mp = sycl::address_space_cast<sycl::access::address_space::local_space,
+                                             sycl::access::decorated::yes>(p);
+    return __spirv_SubgroupBlockReadINTEL<MlaV2Us8>(mp.get_decorated());
+#else
+    (void)p;
+    return MlaV2Us8{};
+#endif
+}
+
 // Wave-22E H16_T24_V2: H16 with pass-2 jj-outer / h-inner loop interchange so each KV
 // element is read from SLM and converted FP16->FP32 once per jj across all 16 heads while
 // keeping strictly increasing global-j FP32 reduction order per head (100% 0-ULP).
@@ -751,9 +765,18 @@ struct Dsv41LosslessMlaH16V2Kernel {
                 float score = detail::neg_inf;
                 if (j < len || rows[j - len] >= 0) {
                     float dot = 0.0f;
+                    // Wave-24D: subgroup block read i gives lane l element e = row[128 * i + 16 * e + l],
+                    // i.e. exactly kv_tile[jj * kHeadDim + sg_lane + 16 * t] for t = 8 * i + e, consumed
+                    // in the same increasing-t order (16 packed GRF instead of 32 widened d16 gathers).
+                    const auto* row = reinterpret_cast<const unsigned short*>(kv_tile + jj * kHeadDim);
 #pragma unroll
-                    for (int t = 0; t < 32; ++t)
-                        dot += q_reg[t] * float(kv_tile[jj * kHeadDim + sg_lane + 16 * t]);
+                    for (int i = 0; i < 4; ++i) {
+                        const MlaV2Us8 v = mla_v2_lblk_us8(row + 128 * i);
+#pragma unroll
+                        for (int e = 0; e < 8; ++e)
+                            dot += q_reg[8 * i + e] * float(sycl::bit_cast<sycl::half>(
+                                                          static_cast<unsigned short>(v[e])));
+                    }
                     score = detail::sum16(sg, dot) * scale;
                 }
                 if (sg_lane == 0) logits[hh * TILE_J + jj] = score;
@@ -806,12 +829,22 @@ struct Dsv41LosslessMlaH16V2Kernel {
             const int tile_count = sycl::min(TILE_J, count - j0);
             load_tile(j0, tile_count);
             it.barrier(sycl::access::fence_space::local_space);
+            // Wave-24D: pass-2 weights use a [jj][h ^ (jj & 15)] layout (same H * TILE_J floats) so one
+            // per-lane SLM load yields all 16 heads' weights for row jj in a single GRF; head h is then a
+            // constant-lane select_from_group (a register region, no extra SLM traffic). The old [h][jj]
+            // layout made the unroll-4 jj loop hoist 4 x 16 uniform weight loads (64 GRF) on top of the
+            // 80 GRF w_reg/lo/hi state, which was the 2,560 B spill. The XOR swizzle keeps both the
+            // scattered stores (consecutive jj across lanes) and the row loads bank-conflict free.
+            static_assert(H == 16, "pass-2 weight row is one SIMD16 GRF");
 #pragma unroll
             for (int h = 0; h < H; ++h) {
 #pragma unroll
                 for (int r = 0; r < 3; ++r) {
                     const int j = lane + r * 256;
-                    if (j >= j0 && j < j0 + tile_count) logits[h * TILE_J + j - j0] = w_reg[h][r];
+                    if (j >= j0 && j < j0 + tile_count) {
+                        const int jj = j - j0;
+                        logits[jj * H + (h ^ (jj & (H - 1)))] = w_reg[h][r];
+                    }
                 }
             }
             it.barrier(sycl::access::fence_space::local_space);
@@ -821,9 +854,11 @@ struct Dsv41LosslessMlaH16V2Kernel {
                 if (j < len || rows[j - len] >= 0) {
                     const float kv_lo = float(kv_tile[jj * kHeadDim + lane]);
                     const float kv_hi = float(kv_tile[jj * kHeadDim + lane + 256]);
+                    // Lane l holds head l's weight for row jj (bit-identical value, moved not recomputed).
+                    const float w_row = logits[jj * H + (sg_lane ^ (jj & (H - 1)))];
 #pragma unroll
                     for (int h = 0; h < H; ++h) {
-                        const float weight = logits[h * TILE_J + jj];
+                        const float weight = sycl::select_from_group(sg, w_row, h);
                         lo[h] += weight * kv_lo;
                         hi[h] += weight * kv_hi;
                     }
