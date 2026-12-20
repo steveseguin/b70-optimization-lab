@@ -856,6 +856,12 @@ jobs:
       - name: Test Wave-24H Muse Glimmer 1.5 vision host foundation on CPU
         timeout-minutes: 5
         run: python3 -B arcane/tests/test_muse_w24h_vision_host_cpu.py
+      - name: Test Wave-24I Muse Glimmer 1.5 native vision ViT contracts on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24i_vision_gpu.py
+      - name: Test Wave-24I Muse Glimmer 1.5 vision CLI and server contracts on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24i_vision_cli_server_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

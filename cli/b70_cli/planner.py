@@ -90,7 +90,9 @@ TOOL_DIALECTS = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
                  "mistral_deepseek", "generic_json", "off")
 VISION_HELPER_MODES = ("auto", "ocr", "ui", "describe")
 # Wave-16P: LFM2-VL (lfm2 text + clip.projector_type lfm2) attaches its mmproj to the native Lfm3Graph.
-NATIVE_VISION_UNIVERSAL_ARCHS = frozenset({"qwen35", "qwen35moe", "qwen4exp", "gemma4", "lfm2", "lfm2moe", "lfm3"})
+NATIVE_VISION_UNIVERSAL_ARCHS = frozenset({
+    "qwen35", "qwen35moe", "qwen4exp", "gemma4", "lfm2", "lfm2moe", "lfm3", "muse-glimmer",
+})
 
 
 def parse_ctx_size(raw: str | int | None) -> int | None:
@@ -452,6 +454,8 @@ def _preflight_universal_bundle(
             engine["LFM2-VL vision"] = (b"B70_LFM_VISION_PATH", b"lfm2 vision:")
         elif arch == "qwen4exp":
             engine["Qwen4 vision"] = (b"B70_QWEN4_VISION_PATH",)
+        elif arch == "muse-glimmer":
+            engine["Muse vision"] = (b"B70_MUSE_VISION_PATH",)
         # Soundtrack extraction alone is server-side. Only a native Qwen vision
         # worker uses the V command for the accompanying video frames.
         if video_audio and arch in ("qwen35", "qwen35moe", "qwen4exp"):
@@ -1872,7 +1876,8 @@ class B70UniversalAdapter:
         native_vision = arch_low in NATIVE_VISION_UNIVERSAL_ARCHS
         if opts.use_vision is True and not native_vision:
             raise ValueError(
-                f"--vision requires a native multimodal model (Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4 or LFM2-VL); "
+                "--vision requires a native multimodal model (Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4, "
+                "LFM2-VL or muse-glimmer); "
                 f"got arch='{arch_low}' for '{entry.id}'. Use --vision-helper for text-only models."
             )
         projector = _vision_projector(entry, opts, eligible=native_vision and eff_slots == 1)
@@ -3175,7 +3180,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
                    "weights + DSpark arena (target sparse KV and runtime workspace excluded).")
     if backend == "b70-universal" and arch == "muse-glimmer":
         assumptions = ("Rank zero holds both embedding and output tables, the widest FF shard and any "
-                       "requested assistant. TP4 replicates each KV head twice. Excludes workspace.")
+                       "vision projector. TP4 replicates each KV head twice. Excludes workspace.")
     return {
         "backend": backend, "ctx": ctx, "context_length": limit, "mode": opts.quality,
         "cards": cards, "rank_count": ranks, "recommended_cards": recommended,

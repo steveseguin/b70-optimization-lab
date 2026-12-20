@@ -444,10 +444,10 @@ def built_in_catalog() -> list[ModelEntry]:
                               role="drafter"),
                 ModelFileSpec("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", muse, muse_rev, 1664293760,
                               sha256="7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
-                              role="vision", supported=False),
+                              role="vision"),
             ],
-            "Arcane source build, text only on 1, 2 or 4 B70s with FP16 KV. "
-            "Pass the local DFlash-2 GGUF with --draft for speculative decoding. Vision is pending.",
+            "Arcane source build on 1, 2 or 4 B70s with FP16 KV. Pull --vision for image input. "
+            "Pass the local DFlash-2 GGUF with --draft for speculative decoding.",
         ),
         ModelEntry(
             id="gemma-4-26b-a4b",
@@ -1245,10 +1245,10 @@ def standalone_ple_bytes(primary: Path, ple_path: str | None) -> int:
 
 
 def _gguf_sidecars(p: Path, arch: str, files: list[ModelFileSpec] | None = None) -> tuple[str | None, str | None]:
-    if arch == "muse-glimmer":
-        # Keep DFlash-2 opt-in via --draft. The projector needs a separate vision graph.
-        return None, None
     drafter, vision = _find_sidecars(p, files)
+    if arch == "muse-glimmer":
+        # The local projector attaches automatically. DFlash-2 stays opt-in via --draft.
+        return None, vision
     if arch == "qwen4exp" and drafter is None:
         drafter = next(iter(find_qwen4_dflash_dirs(p, prefer_dblaze=False)), None)
     elif arch == DEEPSEEK41_ARCH:

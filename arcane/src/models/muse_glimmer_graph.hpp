@@ -12,12 +12,16 @@
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
 #include "pinned_host_store.hpp"
+#include <filesystem>
+#include <limits>
+#include <map>
 #include <memory>
 #include "device.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "gemma4_ple_ops.hpp"
 #include "muse_glimmer_fused.hpp"
+#include "muse_glimmer_vision.hpp"
 #endif
 #include "gemma4_swa_kv_ring.hpp"
 #include "gemma4_softcap_argmax.hpp"
@@ -30,6 +34,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace b70::muse {
@@ -259,6 +264,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     int lookup_k_ = 0;
     bool uniform_q4k_ = false, uniform_prefill_ = false;
     std::unique_ptr<muse::df2::Assistant> assistant_;
+    std::unique_ptr<muse::vision::MuseVisionEncoder> vision_;
+    size_t vision_reserve_ = 0;
     int spec_k_ = 0;
     bool spec_explicit_ = true;
     std::string adapt_env_, bal_spec_env_;
@@ -271,6 +278,50 @@ class MuseGlimmerGraph final : public ModelGraph {
         int through[kVerifyChunkMax] = {};
     } stats_;
     std::vector<int32_t> history_;
+
+    static constexpr int32_t kPictureId0 = 1 << 29;
+    struct Picture {
+        std::vector<float> rows;
+        std::array<uint8_t, 32> content{}, projector{};
+        int32_t first_id = 0;
+        int count = 0, w = 0, h = 0;
+        uint32_t key = 0;
+        uint64_t used = 0;
+    };
+    struct PictureSpan { int row, count; const float* data; };
+    std::unordered_map<uint32_t, Picture> pictures_;
+    std::map<int32_t, uint32_t> picture_ranges_;
+    int64_t next_picture_id_ = kPictureId0;
+    uint64_t picture_clock_ = 0;
+    size_t picture_bytes_ = 0;
+
+    Picture* find_picture(int32_t id) noexcept {
+        if (id < kPictureId0 || id >= (1 << 30)) return nullptr;
+        auto range = picture_ranges_.upper_bound(id);
+        if (range == picture_ranges_.begin()) return nullptr;
+        --range;
+        auto pic = pictures_.find(range->second);
+        if (pic == pictures_.end() || id - pic->second.first_id >= pic->second.count ||
+            !vision_ || pic->second.projector != vision_->projector_identity()) return nullptr;
+        return &pic->second;
+    }
+    const Picture* find_picture(int32_t id) const noexcept {
+        return const_cast<MuseGlimmerGraph*>(this)->find_picture(id);
+    }
+    void erase_picture(std::unordered_map<uint32_t, Picture>::iterator it) {
+        picture_ranges_.erase(it->second.first_id);
+        picture_bytes_ -= it->second.rows.size() * sizeof(float);
+        pictures_.erase(it);
+    }
+    void trim_picture_cache() {
+        const size_t cap = size_t(std::max(0, env_int("B70_MUSE_PICTURE_CACHE_MB", 512))) << 20;
+        while (picture_bytes_ > cap) {
+            auto victim = pictures_.begin();
+            for (auto it = pictures_.begin(); it != pictures_.end(); ++it)
+                if (it->second.used < victim->second.used) victim = it;
+            erase_picture(victim);
+        }
+    }
 
     void apply_spec_policy() {
         // Constructor validation reserves zero for target-only graphs. In
@@ -319,7 +370,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                   size_t(kVerifyChunkMax) * (c.vocab_size / tp_ + 2 * kGemma4ArgmaxParts) * sizeof(float);
         const size_t need = slice + muse::shard_bytes(c, shard, tp_, r) + muse::kv_bytes(c, shard, ctx_, quality_.q8_kv) +
                             (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes +
-                            bf16x2_bytes;
+                            bf16x2_bytes + (r == 0 ? vision_reserve_ : 0);
         if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Muse requires in-order queues and free VRAM reporting "
                                      "(set ZES_ENABLE_SYSMAN=1 before SYCL initialization)");
@@ -434,10 +485,12 @@ class MuseGlimmerGraph final : public ModelGraph {
 
 public:
     MuseGlimmerGraph(const GGUFFile& file, const std::vector<int>& cards, int ctx, bool q8, int slots,
-                     const GGUFFile* draft = nullptr, int spec_k = 0, bool spec_explicit = true)
+                     const GGUFFile* draft = nullptr, int spec_k = 0, bool spec_explicit = true,
+                     const std::string& vision_path = "")
         : cfg_(file.cfg), ctx_(std::min(ctx > 0 ? ctx : 8192, cfg_.max_ctx_train)), tp_(int(cards.size())),
           quality_(q8), ring_{true, cfg_.swa_window, gemma4_ring::ring_cap(cfg_.swa_window)}, spec_k_(spec_k),
           spec_explicit_(spec_explicit) {
+        if (!vision_path.empty()) vision_reserve_ = muse::vision::estimate_vram_bytes(vision_path);
         if ((tp_ != 1 && tp_ != 2 && tp_ != 4) || slots != 1)
             throw std::invalid_argument("Muse: one, two or four cards and one slot required");
         if (draft ? (spec_k < 1 || spec_k >= kVerifyChunkMax) : spec_k != 0)
@@ -498,6 +551,11 @@ public:
 #endif
         std::fprintf(stderr, "[Muse] Q4_K prefill: %s\n", uniform_prefill_ ? "uniform (verified)" : "generic");
         std::fprintf(stderr, "[Muse] Q4_K decode: %s\n", uniform_q4k_ ? "uniform (verified)" : "generic");
+        if (!vision_path.empty()) {
+            vision_ = std::make_unique<muse::vision::MuseVisionEncoder>(devs_[0], vision_path);
+            if (vision_->device_bytes() != vision_reserve_)
+                throw std::logic_error("Muse: vision preflight reservation mismatch");
+        }
         if (draft) {
             // The assistant reuses each card's projection scratch. Its longest
             // injection has kPrefill rows. Self-attention uses at most max_rows.
@@ -573,6 +631,79 @@ public:
     }
     bool supports_sampling() const override { return true; }
     bool supports_mtp() const override { return assistant_ != nullptr; }
+    bool supports_vision() const override { return vision_ != nullptr; }
+    bool is_picture(int32_t id) const noexcept override { return find_picture(id) != nullptr; }
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply) override {
+        if (!vision_) throw NoVisionError();
+        if (key < 0 || key >= (1 << 30) - 1)
+            throw std::invalid_argument("Muse picture key must be 0..1073741822");
+        const auto geo = muse::vision::plan_geometry(w, h, vision_->max_picture_rows());
+        const size_t bytes = size_t(geo.rows) * cfg_.n_embd * sizeof(float);
+        const size_t cap = size_t(std::max(0, env_int("B70_MUSE_PICTURE_CACHE_MB", 512))) << 20;
+        if (bytes > cap) throw std::invalid_argument("Muse picture exceeds B70_MUSE_PICTURE_CACHE_MB");
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec) || ec)
+            throw std::invalid_argument("Muse picture path is not a regular file");
+        const auto rgb = muse::vision::read_rgb(path, geo.rgb_bytes);
+        const int32_t wh[2] = {w, h};
+        muse::vision::Sha256 sha;
+        sha.update(wh, sizeof(wh));
+        sha.update(rgb.data(), rgb.size());
+        const auto content = sha.digest();
+        const auto projector = vision_->projector_identity();
+        auto format = [&](const Picture& pic, bool cached) {
+            char text[160];
+            std::snprintf(text, sizeof(text), "@@IMG %d %d %d %.3f%s", key, pic.count, pic.first_id,
+                          cached ? 0.0 : vision_->last_seconds(), cached ? " cached" : "");
+            return std::string(text);
+        };
+        const uint32_t ukey = uint32_t(key);
+        const auto old = pictures_.find(ukey);
+        if (old != pictures_.end()) {
+            Picture& held = old->second;
+            if (held.w != w || held.h != h || held.content != content)
+                throw std::invalid_argument("image-id-collision: key " + std::to_string(key) + " holds another picture");
+            if (held.projector == projector) {
+                held.used = ++picture_clock_;
+                reply = format(held, true);
+                return;
+            }
+            std::vector<float> rows;
+            if (vision_->encode(rgb.data(), rgb.size(), w, h, rows) != held.count ||
+                rows.size() != size_t(held.count) * cfg_.n_embd)
+                throw std::runtime_error("Muse vision: inconsistent replacement row count");
+            auto message = format(held, false);
+            for (auto& d : devs_) d.q.wait_and_throw();
+            held.rows.swap(rows);
+            held.projector = projector;
+            held.used = ++picture_clock_;
+            reply = std::move(message);
+            return;
+        }
+        if (next_picture_id_ + geo.rows > (int64_t(1) << 30))
+            throw std::runtime_error("Muse picture ID space exhausted");
+        Picture pic;
+        pic.key = ukey; pic.w = w; pic.h = h; pic.count = geo.rows;
+        pic.first_id = int32_t(next_picture_id_); pic.content = content; pic.projector = projector;
+        pic.used = ++picture_clock_;
+        if (vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows) != pic.count || pic.rows.size() * 4 != bytes)
+            throw std::runtime_error("Muse vision: inconsistent encoded row count");
+        auto message = format(pic, false);
+        // No pageable source can be evicted while any rank still has a copy queued.
+        for (auto& d : devs_) d.q.wait_and_throw();
+        auto [it, inserted] = pictures_.emplace(ukey, std::move(pic));
+        if (!inserted) throw std::logic_error("Muse picture insertion race");
+        try {
+            picture_ranges_.emplace(it->second.first_id, ukey);
+        } catch (...) {
+            pictures_.erase(it);
+            throw;
+        }
+        next_picture_id_ += geo.rows;
+        picture_bytes_ += bytes;
+        trim_picture_cache();
+        reply = std::move(message);
+    }
     bool mtp_is_adaptive() const override { return assistant_ != nullptr && (adaptive_draft_ || depth_lo_ != depth_hi_); }
     void set_fixed_spec_depth(int k) {
         if (k < 1 || k >= kVerifyChunkMax) throw std::invalid_argument("Muse: fixed draft depth must be 1..7");
@@ -678,6 +809,7 @@ public:
             n = cap;
         } else if (cap > 0) {
             n = lookup_.propose(history_.data(), pos_, cur, cap, inputs + 1);
+            if (!muse::vision::valid_lookup_proposal(inputs + 1, n, cfg_.vocab_size)) n = 0;
         }
         forward(inputs, n + 1, n + 1, predictions);
         const int keep = muse::accepted_prefix(inputs, predictions, n, stops);
@@ -710,7 +842,11 @@ private:
                 if (!assistant_->async_commit()) devs_[0].q.wait_and_throw();
             }
         }
-        if (lookup_k_) history_.insert(history_.end(), tokens, tokens + n);
+        if (lookup_k_) {
+            history_.reserve(history_.size() + n);
+            for (int i = 0; i < n; ++i)
+                history_.push_back(muse::vision::sanitize_lookup_token(tokens[i], is_picture(tokens[i])));
+        }
         pos_ += n;
         prefill_.advance(pos_);
     }
@@ -907,9 +1043,29 @@ private:
         if (!tokens || M < 1 || M > muse::kPrefill || scores < 0 || scores > kVerifyChunkMax || scores > M)
             throw std::invalid_argument("Muse: invalid token chunk");
         check_append(M); // preserve the engine's whole-append prefill target
-        for (int m = 0; m < M; ++m)
+        bool has_picture = false;
+        for (int m = 0; m < M; ++m) {
+            if (is_picture(tokens[m])) { has_picture = true; continue; }
             if (tokens[m] < 0 || tokens[m] >= cfg_.vocab_size)
                 throw std::invalid_argument("Muse: token outside vocabulary");
+        }
+        std::vector<int32_t> text_ids;
+        std::vector<PictureSpan> picture_spans;
+        if (has_picture) {
+            text_ids.assign(tokens, tokens + M);
+            for (int m = 0; m < M; ++m) {
+                Picture* pic = find_picture(tokens[m]);
+                if (!pic) continue;
+                const int offset = tokens[m] - pic->first_id;
+                int count = 1;
+                while (m + count < M && tokens[m + count] == tokens[m] + count &&
+                       find_picture(tokens[m + count]) == pic) ++count;
+                std::fill_n(text_ids.begin() + m, count, 0);
+                picture_spans.push_back({m, count, pic->rows.data() + size_t(offset) * cfg_.n_embd});
+                pic->used = ++picture_clock_;
+                m += count - 1;
+            }
+        }
 
         const int ring_pos = gemma4_ring::translate(ring_, pos_, M);
         const int E = cfg_.n_embd;
@@ -929,10 +1085,15 @@ private:
             auto& a = ranks_[r];
             auto& queue = devs_[r].q;
             InlineTokens8 ids{};
-            const bool small = M <= 8;
+            const bool small = M <= 8 && !has_picture;
             if (small) std::copy_n(tokens, M, ids.ids);
-            else queue.memcpy(a.tokens, tokens, size_t(M) * sizeof(*tokens)).wait_and_throw();
+            else queue.memcpy(a.tokens, has_picture ? text_ids.data() : tokens, size_t(M) * sizeof(*tokens)).wait_and_throw();
             launch_embed_lookup(queue, a.embedding.type, a.embedding.ptr, small ? nullptr : a.tokens, a.x, M, E, 1.0f, ids);
+            if (has_picture) {
+                for (const auto& span : picture_spans)
+                    queue.memcpy(a.x + size_t(span.row) * E, span.data, size_t(span.count) * E * sizeof(float));
+                queue.wait_and_throw();
+            }
             launch_rmsnorm(queue, a.x, nullptr, a.x, M, E, cfg_.rms_eps);
 #ifdef ARCANE_MUSE_TEST_PROBE
             if (r == 0 && observe_) observe_(queue, a.x, pos_, M, 0);

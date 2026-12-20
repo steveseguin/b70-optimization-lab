@@ -172,8 +172,8 @@ class MuseStage1(unittest.TestCase):
         self.assertIn(arch, catalog.ARCANE_GATED_ARCHS)
         self.assertIn(arch, catalog.B70_UNIVERSAL_ARCHS)
         self.assertIn(arch, catalog.B70_UNIVERSAL_TP_ARCHS)
-        self.assertEqual([f.role for f in entry.files if not f.supported], ["vision"])
-        self.assertEqual(list(downloader.selected_model_files(entry, include_vision=True)), entry.files[:2])
+        self.assertEqual([f.role for f in entry.files if not f.supported], [])
+        self.assertEqual(list(downloader.selected_model_files(entry, include_vision=True)), entry.files)
         self.assertEqual(list(downloader.selected_model_files(entry, include_drafter=False)), entry.files[:1])
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, B70_HOME=tmp):
             os.environ.pop("B70_UNIVERSAL_ENGINE_BIN", None)

@@ -1110,6 +1110,7 @@ int main(int argc, char** argv) {
     unset_env_var("B70_GEMMA4_VISION_PATH");
     unset_env_var("B70_QWEN4_VISION_PATH");
     unset_env_var("B70_LFM_VISION_PATH");
+    unset_env_var("B70_MUSE_VISION_PATH");
     // 1) M9: the retired Mega-Win #62 entry points (ink_run / ink_run_multi names, explicit submodes, positional
     //    `<gguf> <card> <tokens> ...` invocation) exit 2 with an explanation instead of running anything.
     const std::string prog_name = path_basename(argc > 0 ? argv[0] : nullptr);
@@ -1498,7 +1499,7 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
-                "                 qwen2, llama, phi3, muse-glimmer (text, muse-glimmer-tp 1/2/4, --slots 1, FP16 KV default),\n"
+                "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1, FP16 KV default),\n"
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1,\n"
                 "                 lossless, balanced or speed, FP16 KV only)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
@@ -1559,7 +1560,8 @@ int main(int argc, char** argv) {
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
                 "                  (--inkling2-legacy and INK_SPLIT_PIPE: the Mega-Win #62 backend was retired in M9; exit 2)\n"
-                "                  --vision <mmproj.gguf>: Inkling-2, Qwen3.5, Qwen4 (qwen4exp), Gemma-4 12B (gemma4uv) or\n"
+                "                  --vision <mmproj.gguf>: Inkling-2, Qwen3.5, Qwen4 (qwen4exp), Gemma-4 12B (gemma4uv),\n"
+                "                    Muse Glimmer 1.5 (muse-glimmer, optional --draft DFlash-2 GGUF) or\n"
                 "                    LFM2-VL (lfm2 / lfm2moe / lfm3, clip.projector_type lfm2), one sequence.\n"
                 "                    The image encoder runs on the first card. In serve mode,\n"
                 "                    I <key> <w> <h> <rgb file> registers a picture and F prompts take its ids.\n"
@@ -2146,9 +2148,9 @@ int main(int argc, char** argv) {
 #endif
         if (detected_arch != "qwen35" && detected_arch != "qwen35moe" && detected_arch != "gemma4" &&
             detected_arch != "qwen4exp" && detected_arch != "lfm3" && detected_arch != "lfm2" &&
-            detected_arch != "lfm2moe") {
-            std::fprintf(stderr, "ERROR: --vision requires Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4, lfm3, lfm2 "
-                                 "or lfm2moe (got %s)\n",
+            detected_arch != "lfm2moe" && detected_arch != "muse-glimmer") {
+            std::fprintf(stderr, "ERROR: --vision requires Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4, lfm3, lfm2, "
+                                 "lfm2moe or muse-glimmer (got %s)\n",
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
         }
@@ -2495,12 +2497,14 @@ int main(int argc, char** argv) {
         // The factory consumes the path before loading weights. Also clear it on failures before dispatch.
         // Every platform (Issue #417): Windows used to skip this block and silently dropped --vision.
         static constexpr const char* kVisionKeys[] = {"B70_GEMMA4_VISION_PATH", "B70_QWEN4_VISION_PATH",
-                                                      "B70_LFM_VISION_PATH", "B70_QWEN35_VISION_PATH"};
+                                                      "B70_LFM_VISION_PATH", "B70_QWEN35_VISION_PATH",
+                                                      "B70_MUSE_VISION_PATH"};
         struct VisionPath {
             const char* key;
             ~VisionPath() { if (key) unset_env_var(key); }
         } handoff{vision_path.empty() ? nullptr : (detected_arch == "gemma4"     ? "B70_GEMMA4_VISION_PATH"
                                                    : detected_arch == "qwen4exp" ? "B70_QWEN4_VISION_PATH"
+                                                   : detected_arch == "muse-glimmer" ? "B70_MUSE_VISION_PATH"
                                                    : (detected_arch == "lfm3" || detected_arch == "lfm2" ||
                                                       detected_arch == "lfm2moe") ? "B70_LFM_VISION_PATH"
                                                                                  : "B70_QWEN35_VISION_PATH")};

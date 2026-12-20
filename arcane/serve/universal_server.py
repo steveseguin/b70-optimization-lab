@@ -3417,9 +3417,9 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None
     which has no MTP head)."""
     if draft:
         if dflash:
-            raise ValueError("--draft (Inkling-2 DFlash-2 GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
+            raise ValueError("--draft (GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
         if slots != 1:
-            raise ValueError(f"--draft requires --slots 1 (got {slots}); native Inkling-2 wide decoding has no drafter")
+            raise ValueError(f"--draft requires --slots 1 (got {slots})")
         if mtp < -1 or mtp > DRAFT_MTP_MAX:
             raise ValueError(f"Invalid --mtp {mtp} with --draft; expected 0..{DRAFT_MTP_MAX} (or -1 auto) for MTP drafter depth")
         if spec is not None and mtp > 0:
@@ -4592,8 +4592,8 @@ def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int], *, framing: str 
         begin, finish = "<|image>", "<image|>"
     elif arch in ("qwen35", "qwen35moe", "qwen4exp"):
         begin, finish = "<|vision_start|>", "<|vision_end|>"
-    elif arch in ("lfm2", "lfm2moe", "lfm3"):
-        # Wave-16P: LFM2-VL single tile (llama.cpp mtmd PROJECTOR_TYPE_LFM2): <|image_start|> rows <|image_end|>.
+    elif arch in ("lfm2", "lfm2moe", "lfm3", "muse-glimmer"):
+        # Both families wrap registered image rows in single-token delimiters.
         begin, finish = "<|image_start|>", "<|image_end|>"
     else:
         return pic_ids
@@ -5078,12 +5078,15 @@ class EngineWorker:
                 break
 
     def _require_muse_support(self) -> None:
-        """A stale worker can accept --draft but still decode the plain target."""
+        """Confirm the requested Muse topology and companions before serving."""
         if getattr(self, "arch", "") != "muse-glimmer":
             return
         if self.observed_tp != self.requested_tp:
             raise RuntimeError(f"b70_engine did not confirm Muse card count "
                                f"(@@READY reported tp={self.observed_tp!r}, requested {self.requested_tp}).")
+        if getattr(self, "vision", "") and self.capabilities.get("vision") != "1":
+            raise RuntimeError("b70_engine did not confirm Muse vision (@@CAP vision=1). "
+                               "Rebuild with Muse vision support or omit --vision.")
         if not getattr(self, "draft", ""):
             return
         depth = self.observed_spec_depth
@@ -7721,7 +7724,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     "1..5 for DeepSeek-V4.1 DSpark; default 5)")
     ap.add_argument("--draft", default="", help="Single-slot Inkling-2-Mini or Muse Glimmer DFlash-2 drafter, Gemma-4 assistant, "
                     "compatible Qwen3.5-family dense nextn drafter, or DeepSeek-V4.1 DSpark drafter GGUF")
-    ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1). Image inputs accept base64, "
+    ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1, compatible with muse-glimmer "
+                    "--draft). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--tool-dialect", choices=TOOL_DIALECT_CHOICES, default="auto",
@@ -8641,12 +8645,16 @@ def make_http_handler(
                     "digest": tag_digest, "details": tag_details,
                 }]})
                 return
+            if self.path not in ("/health", "/v1/models"):
+                self._json(404, {"error": {"message": "Not found"}})
+                return
+            phealth = pool.health_summary()
+            ready = phealth.get("ready_replicas")
+            if ready is None:
+                # Older single-worker adapters omit pool counts.
+                ready = int(ReplicaPool._usable(pool.primary))
+            features = client_features(phealth, ready)
             if self.path == "/health":
-                phealth = pool.health_summary()
-                ready = phealth.get("ready_replicas")
-                if ready is None:
-                    # Older single-worker adapters omit pool counts.
-                    ready = int(ReplicaPool._usable(pool.primary))
                 status = "error" if not ready else "ready" if ready == phealth.get("replicas", 1) else "degraded"
                 cards_display = ";".join(card_groups) if len(card_groups) > 1 else card_groups[0]
                 self._json(200 if ready else 503, {
@@ -8696,21 +8704,26 @@ def make_http_handler(
                     "multimodal_apis": ["openai", "anthropic", "ollama"],
                     **phealth,
                     **(admission.health_summary() if admission else {}),
-                    **client_features(phealth, ready),
+                    **features,
                 })
                 return
-            if self.path == "/v1/models":
-                self._json(200, {
-                    "object": "list",
-                    "data": [{
-                        "id": model_name,
-                        "object": "model",
-                        "created": int(time.time()),
-                        "owned_by": f"b70_engine:{primary_eng.arch}",
-                    }],
-                })
-                return
-            self._json(404, {"error": {"message": "Not found"}})
+            caps = features["client_capabilities"]
+            inputs = ["text"]
+            if caps["vision"]:
+                inputs.append("image")
+            if caps["audio_input"]:
+                inputs.append("audio")
+            self._json(200, {
+                "object": "list",
+                "data": [{
+                    "id": model_name,
+                    "object": "model",
+                    "created": int(time.time()),
+                    "owned_by": f"b70_engine:{primary_eng.arch}",
+                    "input_modalities": inputs,
+                    "output_modalities": ["text"],
+                }],
+            })
 
         def _speech(self, req: dict, raw: bytes) -> None:
             if tts_helper.kind == "cmd":
