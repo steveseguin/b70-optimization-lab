@@ -6,9 +6,9 @@
 
 Muse Glimmer 1.5 30B with its DFlash-2 draft replied at **55.34 tokens/s on one B70, 69.24 on two and 87.95 on four**. The target model alone ran at 29.41, 42.22 and 53.93, so the draft made replies 88%, 64% and 63% faster. DeepSeek V4.1 Flash 1214 in UD-IQ2_XXS on six B70s, with every expert on the cards, went from 32.26 to **48.55 tokens/s** with its DSpark draft (+50.5%).
 
-All of these are Lossless results with an uncompressed FP16 KV cache. In every layout, both assisted workers and a second target-only worker matched the first target-only worker on every output token: 72,009 comparisons in all.
+All of these are Lossless results with an uncompressed FP16 KV cache. In every layout, both assisted workers and a second target-only worker matched the first target-only worker on every output token. The 72,009 comparisons include 48,006 IDs from the two assisted runs and 24,003 from the repeat target-only run. These counts include stop IDs.
 
-We hold the DeepSeek layouts that stream experts from host memory or NVMe: IQ2 on one, two and four cards, and Q3 on four and six. Assisted runs on two of them changed one token. [Checks](#checks) explains what we found and fixed, and what remains.
+We hold the DeepSeek layouts that stream experts from host memory or NVMe: IQ2 on one, two and four cards, and Q3 on four and six. Assisted runs on two of those layouts diverged from target-only output. [Checks](#checks) explains what we found and fixed, and what remains.
 
 ## Glimmer measured again on 20 December
 
@@ -97,7 +97,7 @@ Every layout in this table keeps its experts on the cards, so none reads experts
 
 We hold every DeepSeek layout that streams experts from host memory or NVMe, and report two one-time events from this work.
 
-- **DeepSeek with streamed experts is held.** In the first final six-card Q3 run, the first target-only worker chose a different token at output 208 of one task. Score traces showed why: streamed experts were sometimes read before the copy engine's write was visible to the compute side. Without a fix, 5 of 9 fresh target-only workers wrote traces that differed from the others. With the [fix](../notes/2026-12-19-dsv41-offload-stage-visibility.md), 16 of 16 were identical, 4 of them on the engine measured here. On that engine, though, assisted workers still changed one token: six-card Q3 at output 328 of its sixth task, and two-card IQ2 at output 35 of its third. Four-card IQ2 matched, but it uses the same path. A second cause remains, so this page has no rows that stream experts until it is found. Six-card IQ2 keeps every expert on the cards, so it never uses the staging buffer.
+- **DeepSeek with streamed experts is held.** In the first final six-card Q3 run, the first target-only worker chose a different token at output 208 of one task. Score traces showed why: streamed experts were sometimes read before the copy engine's write was visible to the compute side. Without a fix, 5 of 9 fresh target-only workers wrote traces that differed from the others. With the [fix](../notes/2026-12-19-dsv41-offload-stage-visibility.md), 16 of 16 were identical, 4 of them on the engine measured here. On the final engine the first assisted differences appeared at output 328 of the sixth task on six-card Q3 and output 35 of the third task on two-card IQ2. The suite stopped on each failing task. The [recorded examples](../data/2026-12-19-dsv41-offload-stage-visibility.json) each show two adjacent IDs that differ. Four-card IQ2 matched, but it uses the same path. A second cause remains, so this page has no rows that stream experts until it is found. Six-card IQ2 keeps every expert on the cards, so it never uses the staging buffer.
 - **Glimmer two cards, an earlier pass.** One assisted task inserted a different token at output 419 and then continued identically. 182 fresh task runs and 9,000 repeated target passes did not reproduce it, and every later two-card suite run matched. The cause is unknown; see [the step-budget note](../notes/2026-12-19-muse-glimmer-15-step-budget.md#a-one-time-mismatch-on-two-cards).
 
 | Model and cards | IDs compared | Quality IDs observed | Draft tokens accepted | Answer checks |
@@ -158,20 +158,20 @@ spark="$ds/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
 iq2="$ds/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf"
 q3="$ds/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00001-of-00008.gguf"
 ./cli/b70 pull dsv41-1214 --no-engine
-opts=(--engine "$engine" --ple "$ple" --lookup 0 --draft "$spark" --spec 5 --xeh off
+opts=(--engine "$engine" --ple "$ple" --lookup 0 --xeh off
       --ctx 8192 --quality lossless --reasoning-effort none --prompt "How does a heat pump work?")
-./cli/b70 run "$iq2" --cards 0,1,2,3,4,5 "${opts[@]}"
+./cli/b70 run "$iq2" --cards 0,1,2,3,4,5 --draft "$spark" --spec 5 "${opts[@]}"
 ```
 
-If fewer cards are available, skip the six-card launch above. These offload flags run IQ2 on one, two or four cards and Q3 on four or six. We hold all results that stream experts: see [Checks](#checks). The following separate examples enable host embedding and an automatic host allowance for streamed experts.
+Use the six-card IQ2 command only when all experts fit on the cards. **For streamed experts, use target-only generation (`--spec 0`).** DSpark produced [different tokens](#checks) in this configuration. We are holding all streamed results. The examples below use host embeddings and an automatic host memory allowance.
 
 ```bash
-./cli/b70 run "$iq2" --cards 0,1 --embed-host --moe-host-gb auto "${opts[@]}"
+./cli/b70 run "$iq2" --cards 0,1 --spec 0 --embed-host --moe-host-gb auto "${opts[@]}"
 ./cli/b70 pull dsv41-1214-q3kxl --ple "$ple" --no-engine
-./cli/b70 run "$q3" --cards 0,1,2,3 --embed-host --moe-host-gb auto "${opts[@]}"
+./cli/b70 run "$q3" --cards 0,1,2,3 --spec 0 --embed-host --moe-host-gb auto "${opts[@]}"
 ```
 
-For DeepSeek target-only generation omit `--draft "$spark"` and replace `--spec 5` with `--spec 0`. In the measurements, `--xeh off` disables loading and saving an expert popularity profile. Expert residency can evolve within a worker as it sees new requests.
+For target-only generation on six-card IQ2, omit `--draft "$spark"` and replace `--spec 5` with `--spec 0`. In the measurements, `--xeh off` disables loading and saving an expert popularity profile. Expert residency can evolve within a worker as it sees new requests.
 
 ## Reproduce the measurements
 

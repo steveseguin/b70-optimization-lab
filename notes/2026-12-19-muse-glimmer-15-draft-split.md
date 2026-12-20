@@ -10,7 +10,7 @@ We used the [publisher's Q4_K GGUF and its DFlash-2 companion](https://huggingfa
 
 ## Outcome
 
-Adopted as the default on two and four cards. Every output ID, stop and draft counter matched the control engine, so every proposal was the same.
+Adopted as the default on two and four cards. Every output ID, stop and draft counter matched the control engine. The counters do not identify rejected proposals, so we cannot tell whether those were identical.
 
 | Cards | Draft depth | Control, tokens/s | Split draft, tokens/s | Change |
 | ---: | ---: | ---: | ---: | ---: |
