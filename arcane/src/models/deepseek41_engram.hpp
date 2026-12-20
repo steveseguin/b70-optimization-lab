@@ -1060,6 +1060,7 @@ private:
         std::vector<int32_t> carry_unique;
         PageAlignedBuffer<float> carry_dequant;
         uint64_t epoch = 0;  // worker launch serial, distinct from the valid generation
+        uint64_t draft_epoch = 0;  // survives cancellation until the draft workers drain
         uint64_t gen = 0;
         uint64_t queued = 0;  // reader-wide launch order, for the fast pool's priority
         size_t active = 0, consumer_waiting = 0;
@@ -1069,6 +1070,8 @@ private:
     };
     const EngramTable table_;
     std::unique_ptr<RowCache> cache_;
+    const bool draft_prefetch_ = env_flag("B70_DSV41_ENGRAM_DRAFT_PREFETCH",
+                                          env_flag("B70_DSV41_ENGRAM_DRAFT_OVERLAP", true));
     bool fast_ = true;
     size_t n_workers_ = kDefaultFastWorkers;
     Slot slots_[kModules];
@@ -1394,8 +1397,47 @@ public:
         return launch(s, rows_flat, count, lock);
     }
 
+    // Wave-24F: both the linear verifier and the DDTree root start at commit_pos().
+    // Only the caller touches history. launch copies the keys before waking readers.
+    bool prefetch_draft(const EngramHistoryState& history, int32_t anchor, std::vector<int32_t>& rows) {
+        if (!cache_ || !draft_prefetch_) return false;
+        // Never wait behind a consume, lookahead or cancelled batch.
+        static_assert(kModules == 2);
+        std::unique_lock first(slots_[0].api, std::try_to_lock);
+        std::unique_lock second(slots_[1].api, std::try_to_lock);
+        if (!first || !second) return false;
+        std::unique_lock lock(mu_);
+        for (const auto& s : slots_)
+            if (s.active || s.gen) return false;
+        history.peek_batch(&anchor, nullptr, 1, rows);
+        for (size_t e = 0; e < kModules; ++e) {
+            auto& s = slots_[e];
+            // If reset interrupted the second launch, the first still needs a drain.
+            if (!launch(s, rows.data() + e * kCols, kCols, lock)) return e != 0;
+            s.draft_epoch = s.epoch;
+        }
+        return true;
+    }
+
+private:
+    void drain_draft(std::unique_lock<std::mutex>& lock) {
+        const std::array epochs{slots_[0].draft_epoch, slots_[1].draft_epoch};
+        for (size_t e = 0; e < kModules; ++e) {
+            auto& s = slots_[e];
+            s.idle.wait(lock, [&] { return !s.active || s.epoch != epochs[e]; });
+        }
+    }
+
+public:
+    // Keep the completed generations for fast carry into verification. Legacy
+    // readers reuse the raw cache instead. Failed reads follow the usual retry path.
+    void drain_draft() {
+        std::unique_lock lock(mu_);
+        drain_draft(lock);
+    }
+
     void invalidate_pending() {
-        std::lock_guard lock(mu_);
+        std::unique_lock lock(mu_);
         ++cancel_epoch_;
         ++serial_;
         for (auto& s : slots_) {
@@ -1403,6 +1445,9 @@ public:
             s.cancel = true;
             s.idle.notify_all();
         }
+        // Reset drains draft I/O only. Ordinary rollback must still interrupt
+        // a waiting consumer without blocking on unrelated reads.
+        drain_draft(lock);
     }
 
     // Wait measures the consumer stall before FP32 expansion (legacy) or the gather (fast). A rollback
@@ -1449,6 +1494,29 @@ public:
         if (s.active) throw std::logic_error("Engram reads still pending");
         return s.reads;
     }
+};
+
+// Borrow the graph's reader only for the duration of the draft, including
+// unwinding after a partial enqueue. Cacheless lookup-only readers have no work.
+class DraftPrefetch {
+    DeepSeek41EngramReader* owner_ = nullptr;
+public:
+    DraftPrefetch() = default;
+    DraftPrefetch(const DraftPrefetch&) = delete;
+    DraftPrefetch& operator=(const DraftPrefetch&) = delete;
+
+    template<class Reader>
+    bool start(Reader& reader, const EngramHistoryState& history, int32_t anchor, std::vector<int32_t>& rows) {
+        if (owner_) return false;
+        if constexpr (requires { reader.prefetch_draft(history, anchor, rows); }) {
+            owner_ = &reader;
+            if (reader.prefetch_draft(history, anchor, rows)) return true;
+            owner_ = nullptr;
+        }
+        return false;
+    }
+
+    ~DraftPrefetch() { if (owner_) owner_->drain_draft(); }
 };
 
 } // namespace b70::dsv41_engram

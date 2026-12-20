@@ -1500,9 +1500,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool next_prefill_ready_ = false;                     // next_module_rows_ hold the next chunk's rows (this pass)
     std::vector<int32_t> next_engram_rows_;               // [M, 2, 24]
     std::array<std::vector<int32_t>, 2> next_module_rows_;
-    bool engram_draft_overlap_ = env_flag("B70_DSV41_ENGRAM_DRAFT_OVERLAP", true);
     std::vector<int32_t> draft_overlap_engram_rows_;
-    std::array<std::vector<int32_t>, 2> draft_overlap_module_rows_;
     std::vector<int32_t> host_ids;                        // [M, 6]
     std::vector<float> host_w;                            // [M, 6]
     bool pinned_readback_ = env_flag("B70_DSV41_PINNED_READBACK", true);
@@ -6568,19 +6566,15 @@ public:
         int nd = (copy_first_ || lookup_draft_k_ > 0)
             ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()), cur_tok, cap, batch.data() + 1) : 0;
         const bool from_dspark = dspark && nd == 0;
-        const bool overlap_row0 = from_dspark && engram_draft_overlap_ && engram_reader && engram_hist;
+        bool overlap_row0 = false;
         dsv41_dspark::DsparkTreeProposal tree;
         bool use_tree_verify = false;
         try {
-            if (overlap_row0) {
-                engram_hist->peek_batch(&cur_tok, nullptr, 1, draft_overlap_engram_rows_);
-                for (size_t e = 0; e < 2; ++e) {
-                    auto& rows = draft_overlap_module_rows_[e];
-                    rows.resize(kEngramCols);
-                    std::copy_n(draft_overlap_engram_rows_.data() + e * kEngramCols, kEngramCols, rows.data());
-                    (void)engram_reader->start_prefetch(int(e), rows.data(), 1);
-                }
-            }
+            // Both the chain and DDTree root start at the committed prefix. Drain
+            // before any verify, empty-draft fallback or exception leaves this scope.
+            dsv41_engram::DraftPrefetch prefetch;
+            if (from_dspark && engram_reader && engram_hist)
+                overlap_row0 = prefetch.start(*engram_reader, *engram_hist, cur_tok, draft_overlap_engram_rows_);
             if (from_dspark && ddtree_ && !json_active()) {
                 // Wave-22E: the spine keeps up to cap drafts; siblings fill the tree up to kVerifyMax nodes (an
                 // explicit B70_DSV41_DSPARK_VERIFY_CAP keeps Wave-22D's cap). Accepted tokens stay <= cap + 1.
