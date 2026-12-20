@@ -196,6 +196,26 @@ class SuiteTests(TestCase):
             with self.assertRaises(ValueError):
                 suite.steps(txt.replace("kept=6", bad), require_mixed=False)
 
+    def test_adaptive_depth_limit(self):
+        # The adaptive Glimmer depth starts at 4 and may check up to 6 proposals per step.
+        report = self.example_report()
+        self.assertEqual(suite.depth_max(report), 3)
+        report.update(depth=4, depth_max=6)
+        suite.check_config(report)
+        for depth, limit in ((4, 5), (4, 7), (3, 6), (5, 7)):
+            with self.subTest(depth=depth, limit=limit), self.assertRaises(ValueError):
+                suite.check_config(report | dict(depth=depth, depth_max=limit))
+        run = report["runs"][1]
+        stats = dict(steps=4, accepted=15, drafted=20, through=[4, 4, 3, 2, 1, 1, 0])
+        run.update(draft_stats=[stats], rows=[dict(output_ids=[4] * 20)])
+        suite.check_dispatch(run, report, True)
+        with self.assertRaises(ValueError):
+            suite.check_dispatch(run, report | dict(depth=3, depth_max=3), True)
+        run["draft_stats"] = [dict(steps=4, accepted=16, drafted=24, through=[4, 4, 3, 2, 1, 1, 1])]
+        run["rows"] = [dict(output_ids=[4] * 21)]
+        with self.assertRaises(ValueError):
+            suite.check_dispatch(run, report, True)
+
     def test_dspark_short_prefill_control(self):
         # The second assisted P512 measurement has no other requests. It can
         # finish with no proposals, no rejections or no acceptances.

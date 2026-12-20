@@ -362,11 +362,17 @@ def check_ready(line, report, assisted):
         raise ValueError(f"Wrong worker configuration {line}")
 
 
+def depth_max(report):
+    """Most proposals one step may check. Reports before the adaptive Glimmer depth have no depth_max: fixed depth."""
+    return report.get("depth_max", report["depth"])
+
+
 def check_config(report):
     arch, cards = report["arch"], report["cards"]
     muse = arch == "muse-glimmer"
     if (arch not in EFFORT or report["effort"] != EFFORT[arch] or report["ctx"] != CONTEXT[arch]
-            or report["depth"] != (3 if muse else 5) or bool(report["ple"]) == muse
+            or (report["depth"], depth_max(report)) not in (((3, 3), (4, 6)) if muse else ((5, 5),))
+            or bool(report["ple"]) == muse
             or not report["model"] or not report["draft"] or len(set(cards)) != len(cards)
             or any(type(i) is not int or i < 0 for i in cards)
             or len(cards) not in ((1, 2, 4) if muse else (1, 2, 4, 6) if report["offload"] else (6,))
@@ -424,7 +430,7 @@ def check_dispatch(run, report, assisted):
     # Glimmer emits a counter row only when the first token led to a draft step.
     drafted_rows = [row for row in run["rows"] if len(row["output_ids"]) > 1]
     if (run["transport"] != transport or len(stats) != ((len(drafted_rows) if muse else 1) if assisted else 0)
-            or any(not (s["steps"] >= 0 and 0 <= s["accepted"] <= s["drafted"] <= s["steps"] * report["depth"])
+            or any(not (s["steps"] >= 0 and 0 <= s["accepted"] <= s["drafted"] <= s["steps"] * depth_max(report))
                    or any(type(s[k]) is not int for k in ("steps", "drafted", "accepted")) for s in stats)
             or (assisted and not short and
                 not 0 < sum(s["accepted"] for s in stats) < sum(s["drafted"] for s in stats))):
@@ -432,7 +438,7 @@ def check_dispatch(run, report, assisted):
     if muse and assisted:
         for row, s in zip(drafted_rows, stats, strict=True):
             if (s["steps"] <= 0 or s["steps"] + s["accepted"] + 1 != len(row["output_ids"])
-                    or len(s["through"]) != 7 or any(s["through"][report["depth"]:])
+                    or len(s["through"]) != 7 or any(s["through"][depth_max(report):])
                     or any(type(t) is not int or not 0 <= t <= s["steps"] for t in s["through"])
                     or sum(s["through"]) != s["accepted"] or s["through"] != sorted(s["through"], reverse=True)):
                 raise ValueError("Wrong DFlash acceptance counts")
@@ -530,12 +536,14 @@ def worker_env(base):
 
 def configuration(args):
     muse = args.arch == "muse-glimmer"
-    depth, ctx, effort = (3 if muse else 5), CONTEXT[args.arch], EFFORT[args.arch]
+    # Glimmer starts each request at four proposals and adapts within 3..6.
+    depth, ctx, effort = (4 if muse else 5), CONTEXT[args.arch], EFFORT[args.arch]
     cards = list(map(int, args.cards.split(",")))
     env = worker_env(os.environ)
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     report = dict(engine_sha256=sha_file(args.engine), arch=args.arch, model=args.model.name, draft=args.draft.name,
-                  ple=args.ple.name if args.ple else None, cards=cards, ctx=ctx, depth=depth, offload=args.offload,
+                  ple=args.ple.name if args.ple else None, cards=cards, ctx=ctx, depth=depth,
+                  depth_max=depth + 2 if muse else depth, offload=args.offload,
                   started_utc=time.strftime("%FT%TZ", time.gmtime()), environment=ENV,
                   effort=effort, runs=[], script_sha256=scripts(), source_head=head)
     check_config(report)

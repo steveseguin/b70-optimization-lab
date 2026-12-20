@@ -85,7 +85,7 @@ def launch(args, port):
     cmd = plan.command
     helper = args.engine.resolve().with_name("arcane_tokenizer")
     for flag, want in (("--engine-bin", str(args.engine.resolve())), ("--host", "127.0.0.1"),
-                       ("--port", str(port)), ("--spec", "3" if muse else "5"),
+                       ("--port", str(port)), ("--spec", "4" if muse else "5"),
                        ("--model", str(args.model.resolve())), ("--model-name", entry.id),
                        ("--draft", str(args.draft.resolve())), ("--mode", "lossless"), ("--kv", "f16"),
                        ("--tokhelper", "native"), ("--native-tokenizer-helper", str(helper)),

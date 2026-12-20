@@ -226,8 +226,8 @@ class MuseDFlash(unittest.TestCase):
             for k in (None, 1, 3, 7):
                 result = plan(spec=k)
                 self.assertEqual(result.cards, [3])
-                self.assertIn(f"DFlash-2 k={k or 3}", result.fidelity_badge)
-                for flag, want in (("--draft", str(draft)), ("--spec", str(k or 3)), ("--kv", "f16")):
+                self.assertIn(f"DFlash-2 k={k or 4}", result.fidelity_badge)
+                for flag, want in (("--draft", str(draft)), ("--spec", str(k or 4)), ("--kv", "f16")):
                     self.assertEqual(result.command[result.command.index(flag) + 1], want)
                 self.assertNotIn("--dflash", result.command)
             for kwargs in ({"draft": None, "spec": 3}, {"spec": False}, {"spec": 0}, {"spec": 8},

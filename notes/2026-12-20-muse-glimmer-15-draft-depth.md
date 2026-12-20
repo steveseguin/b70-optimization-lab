@@ -12,7 +12,7 @@ We used the [publisher's Q4_K GGUF and its DFlash-2 companion](https://huggingfa
 
 ## Outcome
 
-Adapting the depth was fastest on every card count, with identical output IDs in every arm. It is committed as an option (`B70_MUSE_DEPTH_ADAPT=3,6` with `--spec 4`). The default remains a fixed depth of three until the twelve-task suite has measured the adaptive rule.
+Adapting the depth was fastest on every card count, with identical output IDs in every arm. It is now the default. Without `--spec`, each request starts at four proposals and adapts between three and six. `--spec D` starts at D and adapts between D−1 and D+2. `B70_MUSE_DEPTH_ADAPT=LO,HI` sets the range, and `B70_MUSE_DEPTH_ADAPT=0` keeps the depth fixed. The CLI planner and the twelve-task suite use the default, which they pass as `--spec 4`.
 
 | Cards | Fixed 3 (default) | Fixed 4 | Adaptive, start 3, 2–5 | Adaptive, start 4, 3–6 | Best change |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -35,11 +35,11 @@ These counts are for the three prompts in one run. They are the same on one, two
 
 ## What worked
 
-The rule adapts after each step. Each request starts at `--spec` proposals. A step that keeps every proposal makes the next step one deeper, up to the upper limit. A step that loses two or more proposals makes the next step one shallower, down to the lower limit. Steps cut short by the token limit or the context size do not change the depth. The code is in [the Glimmer graph](../arcane/src/models/muse_glimmer_graph.hpp). With the variable unset, the depth stays at `--spec` and the engine runs exactly as before.
+The rule adapts after each step. Each request starts at `--spec` proposals. A step that keeps every proposal makes the next step one deeper, up to the upper limit. A step that loses two or more proposals makes the next step one shallower, down to the lower limit. Steps cut short by the token limit or the context size do not change the depth. The code is in [the Glimmer graph](../arcane/src/models/muse_glimmer_graph.hpp). The suite checks now allow up to six proposals per step when a report starts at four. Earlier reports, which start at three with no range, are still checked as fixed depth three.
 
 ## What failed or remains uncertain
 
-These are three short prompts. The twelve-task suite has not measured the adaptive rule, and other ranges or growth steps were not tried. One card gains least, because each extra checked row costs more there.
+These are three short prompts; the twelve-task suite measures the default separately. Other ranges and growth steps were not tried. One card gains least, because each extra checked row costs more there.
 
 ## Evidence and patches
 
@@ -47,4 +47,4 @@ The [record](../data/2026-12-20-muse-glimmer-15-draft-depth.json) holds every ru
 
 ## When to revisit
 
-Measure the adaptive rule on the twelve-task suite and make it the default if it holds. Re-check the range after any change to the cost of five- to seven-row checks or to the draft model.
+Re-check the range after any change to the cost of five- to seven-row checks or to the draft model.
