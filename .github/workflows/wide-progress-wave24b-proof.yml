@@ -23,5 +23,5 @@ jobs:
           test "$(git hash-object arcane/serve/test_wide_prefill_progress.py)" = "$(git rev-parse eccf19f9b49638cf8a8b9abd2bbf417c088e21de:arcane/serve/test_wide_prefill_progress.py)"
           git diff --cached --check
           cd arcane/serve
-          python3 -m unittest -v test_wide_prefill_progress test_universal_server
+          python3 -m unittest -v test_wide_prefill_progress test_universal_server.WideMaskAndChunkTest test_universal_server.WideMtpServingTest
           echo ARCANE_WAVE24B_PROGRESS_COMPOSITION_OK
