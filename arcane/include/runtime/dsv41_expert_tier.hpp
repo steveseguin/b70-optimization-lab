@@ -357,12 +357,59 @@ struct FetchRequest3 {
 // wait_slot callback consume_slice must finish with the bytes before returning. With one, it may only
 // queue an asynchronous copy: the pool calls wait_slot(worker_id, slot) before it overwrites that slot
 // and before the worker leaves the batch, on success and on error alike.
+//
+// Wave-24E: consume_chunk (optional, takes precedence over consume_slice) also receives the byte offset of data
+// inside the matrix. With a nonzero chunk size (set_slice_chunk_bytes / B70_DSV41_TIER2_CHUNK_KB) the pool cuts
+// each slice at chunk-size multiples of the 4 KiB-aligned file frame, so every chunk after the first starts on a
+// 4 KiB file boundary and the chunks tile [0, byte_len) exactly once. Chunk size 0 delivers whole slices (offset 0).
 struct FetchSliceRequest {
     size_t expert_index = 0;
     void* context = nullptr;
     int (*consume_slice)(void* context, size_t expert_index, int part, size_t worker_id, size_t slot,
                          std::span<const uint8_t> data) noexcept = nullptr;
+    int (*consume_chunk)(void* context, size_t expert_index, int part, size_t offset, size_t worker_id, size_t slot,
+                         std::span<const uint8_t> data) noexcept = nullptr;
 };
+
+// Wave-24E. B70_DSV41_TIER2_CHUNK_KB: default chunk size for consume_chunk requests, 0 (whole slices, the
+// default) or a multiple of 4 KiB of at least 8 KiB. Delivered bytes are identical at every size.
+inline constexpr size_t kMinTier2Chunk = 2 * kDirectAlign;
+
+inline bool valid_tier2_chunk_bytes(size_t bytes) noexcept {
+    return !bytes || (bytes >= kMinTier2Chunk && bytes % kDirectAlign == 0 && bytes <= (size_t{1} << 30));
+}
+
+inline size_t tier2_chunk_bytes_env() {
+    const char* v = std::getenv("B70_DSV41_TIER2_CHUNK_KB");
+    if (!v || !*v) return 0;
+    const size_t bytes =
+        size_t(detail::parse_uint(v, size_t{1} << 20, "B70_DSV41_TIER2_CHUNK_KB expects 0..1048576 (KiB)")) * 1024;
+    if (!valid_tier2_chunk_bytes(bytes))
+        throw std::invalid_argument("B70_DSV41_TIER2_CHUNK_KB must be 0 or a multiple of 4 that is at least 8");
+    return bytes;
+}
+
+// Cut points sit at chunk_bytes multiples of the slice's framed coordinates (frame_head(s) + byte offset), so
+// every chunk after the first starts on a 4 KiB file boundary. With chunk_bytes >= 8 KiB the first chunk is longer
+// than a page; a tail shorter than a page is folded into the previous chunk. Either way every chunk of a slice of
+// at least one page keeps prefers_direct(), so chunking never turns a direct read into a buffered one.
+inline size_t tier2_chunk_count(const WeightSlice& s, size_t chunk_bytes) noexcept {
+    if (!chunk_bytes || s.byte_len <= chunk_bytes) return 1;
+    const size_t framed_end = frame_head(s) + s.byte_len;
+    size_t n = (framed_end + chunk_bytes - 1) / chunk_bytes;
+    if (n > 1 && framed_end - (n - 1) * chunk_bytes < kDirectAlign) --n;
+    return n;
+}
+
+// Chunk k (k < tier2_chunk_count) as {byte offset inside the slice, length}.
+inline std::pair<size_t, size_t> tier2_chunk(const WeightSlice& s, size_t chunk_bytes, size_t k) noexcept {
+    const size_t n = tier2_chunk_count(s, chunk_bytes);
+    if (n == 1) return {0, s.byte_len};
+    const size_t head = frame_head(s);
+    const size_t begin = k ? k * chunk_bytes - head : 0;
+    const size_t end = k + 1 == n ? s.byte_len : (k + 1) * chunk_bytes - head;
+    return {begin, end - begin};
+}
 
 // One missing expert. Each callback receives a non-overlapping part of gate,
 // up or down at the original byte offset within that matrix. It must finish
@@ -436,6 +483,42 @@ public:
     size_t bounce_bytes() const noexcept { return bounce_bytes_; }
     size_t bounce_alloc_bytes() const noexcept { return bounce_alloc_bytes_; }
     size_t max_slice_frame() const noexcept { return max_slice_frame_; }
+    size_t slice_chunk_bytes() const noexcept { return chunk_bytes_.load(std::memory_order_acquire); }
+    bool external_bounce() const noexcept { return !external_bounce_.empty(); }
+    const uint8_t* bounce_buffer(size_t worker_id) const noexcept {
+        return worker_id < bounce_.size() ? bounce_at(worker_id) : nullptr;
+    }
+
+    // Wave-24E. Chunk size for consume_chunk slice requests (see FetchSliceRequest); 0 delivers whole slices.
+    // Waits for any batch in flight. Throws std::invalid_argument for a size valid_tier2_chunk_bytes rejects.
+    void set_slice_chunk_bytes(size_t bytes) {
+        if (!valid_tier2_chunk_bytes(bytes)) throw std::invalid_argument("invalid Tier 2 chunk size");
+        std::lock_guard lock(submit_);
+        chunk_bytes_.store(bytes, std::memory_order_release);
+    }
+
+    // Wave-24E. Replace the pool's own worker bounce buffers by caller-owned ones (e.g. pinned USM host memory,
+    // so the caller's device copy needs no pageable staging and can run asynchronously with wait_slot). One
+    // buffer per worker, 4 KiB aligned, at least bounce_alloc_bytes() each, pairwise disjoint; they must stay
+    // valid until the pool is destroyed. The pool's own buffers are freed, so the host footprint does not grow.
+    // Waits for any batch in flight. Throws std::invalid_argument (pool unchanged) on any violation.
+    void use_external_bounce(std::span<uint8_t* const> buffers, size_t bytes_each) {
+        std::lock_guard lock(submit_);
+        if (!plan_.tier2_experts || buffers.size() != bounce_.size() || bytes_each < bounce_alloc_bytes_)
+            throw std::invalid_argument("external bounce: wrong count or size");
+        for (size_t i = 0; i < buffers.size(); ++i) {
+            const auto a = reinterpret_cast<uintptr_t>(buffers[i]);
+            if (!buffers[i] || a % kDirectAlign || a > UINTPTR_MAX - bytes_each)
+                throw std::invalid_argument("external bounce: null, misaligned or wrapping buffer");
+            for (size_t j = 0; j < i; ++j) {
+                const auto b = reinterpret_cast<uintptr_t>(buffers[j]);
+                if (a < b + bytes_each && b < a + bytes_each)
+                    throw std::invalid_argument("external bounce: overlapping buffers");
+            }
+        }
+        external_bounce_.assign(buffers.begin(), buffers.end());
+        for (auto& b : bounce_) b.reset();
+    }
 
     Tier2Stats tier2_stats() const noexcept {
         constexpr auto relaxed = std::memory_order_relaxed;
@@ -515,6 +598,9 @@ private:
     std::unique_ptr<detail::Shard[]> shards_;
     detail::Buffer host_{nullptr, &std::free};
     std::vector<detail::Buffer> bounce_;
+    std::vector<uint8_t*> external_bounce_;   // Wave-24E: caller-owned, replaces bounce_ when not empty
+    std::atomic<size_t> chunk_bytes_{tier2_chunk_bytes_env()};
+    size_t slice_items_ = 0;                  // items of the slice batch in flight (chunks over all slices)
     size_t bounce_bytes_ = 0;
     std::vector<std::thread> threads_;
     std::mutex submit_, mutex_;
@@ -531,6 +617,18 @@ private:
     size_t generation_ = 0, pending_ = 0;
     bool stopping_ = false;
     mutable Counters stats_;
+
+    uint8_t* bounce_at(size_t id) const noexcept {
+        return external_bounce_.empty() ? bounce_[id].get() : external_bounce_[id];
+    }
+
+    static WeightSlice part_slice(const ExpertDesc& e, int part) noexcept {
+        return part == 0 ? e.gate : part == 1 ? e.up : e.down;
+    }
+
+    size_t slice_chunks(const FetchSliceRequest& req, int part) const noexcept {
+        return req.consume_chunk ? tier2_chunk_count(part_slice(experts_[req.expert_index], part), chunk_bytes_) : 1;
+    }
 
     void load_tier1(size_t frame_bytes) {
         host_ = detail::allocate(2u << 20, plan_.tier1_bytes);
@@ -581,7 +679,7 @@ private:
             if (got < 0) {
                 const int err = errno;
                 if (err == EINTR) continue;
-                if (direct && (err == EINVAL || err == EOPNOTSUPP)) {
+                if (direct && (err == EINVAL || err == EOPNOTSUPP || err == EFAULT)) {
                     disable_direct(shard);
                     continue;
                 }
@@ -614,7 +712,7 @@ private:
             if (got < 0) {
                 const int err = errno;
                 if (err == EINTR) continue;
-                if (direct && (err == EINVAL || err == EOPNOTSUPP)) {
+                if (direct && (err == EINVAL || err == EOPNOTSUPP || err == EFAULT)) {
                     disable_direct(shard);
                     direct = false;
                     have = std::max(have, head);
@@ -656,7 +754,7 @@ private:
     // the compacted prefix, then slid down; frames never overlap bytes already placed, and
     // round_up(sum of earlier lengths) + framed_len(k) <= sum of framed lengths up to k.
     int stream(const FetchRequest& req, size_t worker_id) const noexcept {
-        uint8_t* const base = bounce_[worker_id].get();
+        uint8_t* const base = bounce_at(worker_id);
         const auto& e = experts_[req.expert_index];
         size_t cursor = 0;
         for (auto s : {e.gate, e.up, e.down}) {
@@ -673,7 +771,7 @@ private:
 
     // Frames are packed back to back; each span points at its payload inside its frame.
     int stream_spans(const FetchRequest3& req, size_t worker_id) const noexcept {
-        uint8_t* const base = bounce_[worker_id].get();
+        uint8_t* const base = bounce_at(worker_id);
         const auto& e = experts_[req.expert_index];
         std::array<std::span<const uint8_t>, 3> out{};
         size_t at = 0, k = 0;
@@ -691,7 +789,8 @@ private:
         if (batch.empty()) return 0;
         for (const auto& req : batch) {
             bool has_consumer;
-            if constexpr (std::is_same_v<Request, FetchSliceRequest>) has_consumer = req.consume_slice != nullptr;
+            if constexpr (std::is_same_v<Request, FetchSliceRequest>)
+                has_consumer = req.consume_slice != nullptr || req.consume_chunk != nullptr;
             else has_consumer = req.consume != nullptr;
             if (!has_consumer || req.expert_index >= plan_.placement.size() ||
                 plan_.placement[req.expert_index].tier != TierKind::Tier2Nvme) return EINVAL;
@@ -700,7 +799,12 @@ private:
         {
             std::lock_guard lock(mutex_);
             if constexpr (std::is_same_v<Request, FetchRequest3>) spans_batch_ = batch;
-            else if constexpr (std::is_same_v<Request, FetchSliceRequest>) slices_batch_ = batch;
+            else if constexpr (std::is_same_v<Request, FetchSliceRequest>) {
+                slices_batch_ = batch;
+                slice_items_ = 0;
+                for (const auto& req : batch)
+                    for (int part = 0; part < 3; ++part) slice_items_ += slice_chunks(req, part);
+            }
             else if constexpr (std::is_same_v<Request, FetchQuarterRequest>) quarters_ = &batch.front();
             else batch_ = batch;
             wait_ctx_ = wait_ctx;
@@ -717,6 +821,7 @@ private:
         batch_ = {};
         spans_batch_ = {};
         slices_batch_ = {};
+        slice_items_ = 0;
         quarters_ = nullptr;
         wait_ctx_ = nullptr;
         wait_slot_ = nullptr;
@@ -728,11 +833,13 @@ private:
         error_.compare_exchange_strong(expected, rc);
     }
 
+    // Items are expert-major, then gate/up/down, then chunk. Mapping an item walks at most 8 x 3 slices.
     void run_slices(size_t id) noexcept {
-        const size_t total = 3 * slices_batch_.size();
-        uint8_t* const base = bounce_[id].get();
+        const size_t total = slice_items_;
+        uint8_t* const base = bounce_at(id);
         size_t slot = 0;
         bool slot_busy[2]{};
+        size_t cursor_item = 0, cursor_req = 0;   // first item of slice (cursor_req / 3, cursor_req % 3)
         for (;;) {
             if (error_.load(std::memory_order_relaxed)) break;
             const size_t item = next_item_.fetch_add(1, std::memory_order_relaxed);
@@ -744,18 +851,35 @@ private:
                     break;
                 }
             }
-            const FetchSliceRequest& req = slices_batch_[item / 3];
-            const int part = int(item % 3);
-            const auto& e = experts_[req.expert_index];
-            const WeightSlice s = part == 0 ? e.gate : part == 1 ? e.up : e.down;
+            // Items only grow per worker, so the slice cursor moves forward.
+            for (;;) {
+                const size_t n = slice_chunks(slices_batch_[cursor_req / 3], int(cursor_req % 3));
+                if (item < cursor_item + n) break;
+                cursor_item += n;
+                ++cursor_req;
+            }
+            const FetchSliceRequest& req = slices_batch_[cursor_req / 3];
+            const int part = int(cursor_req % 3);
+            const WeightSlice whole = part_slice(experts_[req.expert_index], part);
+            WeightSlice s = whole;
+            size_t offset = 0;
+            if (req.consume_chunk) {
+                const auto [begin, len] = tier2_chunk(whole, chunk_bytes_, item - cursor_item);
+                offset = begin;
+                s.file_offset += begin;
+                s.byte_len = len;
+            }
             uint8_t* const frame = base + slot * max_slice_frame_;
             if (const int rc = read_framed(s, frame)) {
                 record_error(rc);
                 break;
             }
             if (wait_slot_) slot_busy[slot] = true;
-            if (const int rc = req.consume_slice(req.context, req.expert_index, part, id, slot,
-                                                 {frame + frame_head(s), s.byte_len})) {
+            const std::span<const uint8_t> data{frame + frame_head(s), s.byte_len};
+            const int rc = req.consume_chunk
+                               ? req.consume_chunk(req.context, req.expert_index, part, offset, id, slot, data)
+                               : req.consume_slice(req.context, req.expert_index, part, id, slot, data);
+            if (rc) {
                 record_error(rc);
                 break;
             }
@@ -771,7 +895,7 @@ private:
     void run_quarters(size_t id) noexcept {
         const auto& request = *quarters_;
         const auto& e = experts_[request.expert_index];
-        uint8_t* const frame = bounce_[id].get();
+        uint8_t* const frame = bounce_at(id);
         while (!error_.load(std::memory_order_relaxed)) {
             const size_t item = next_item_.fetch_add(1, std::memory_order_relaxed);
             if (item >= 12) break;

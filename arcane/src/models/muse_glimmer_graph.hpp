@@ -287,12 +287,22 @@ class MuseGlimmerGraph final : public ModelGraph {
         // float sum per 32 columns. The assistant's FC reads all five taps.
         const size_t widest = assistant_bytes ? std::max(c.n_ff, muse::df2::features) : c.n_ff;
         const size_t workspace = detail::kGqaSplitkRowCapFloats + muse::kPrefill * (widest + widest / 32);
+#ifndef B70_XE_LPG
+        const size_t bf16x2_max_k = size_t(std::max(c.n_embd, c.n_ff));
+        const size_t bf16x2_bytes = (quality_.bf16x2_dpas && quality_.xmx)
+            ? (size_t(16) * bf16x2_max_k * sizeof(sycl::ext::oneapi::bfloat16) +
+               size_t(8) * (bf16x2_max_k / 256) * sizeof(float))
+            : 0;
+#else
+        const size_t bf16x2_bytes = 0;
+#endif
         const size_t slice = !head_split_ ? 0
             : (r > 0 ? ggml_row_bytes(GGML_Q4_K, c.n_embd) * size_t(c.vocab_size / tp_) +
                            size_t(c.n_embd) * sizeof(float) : 0) +
                   size_t(kVerifyChunkMax) * (c.vocab_size / tp_ + 2 * kGemma4ArgmaxParts) * sizeof(float);
         const size_t need = slice + muse::shard_bytes(c, shard, tp_, r) + muse::kv_bytes(c, shard, ctx_, quality_.q8_kv) +
-                            (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes;
+                            (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes +
+                            bf16x2_bytes;
         if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Muse requires in-order queues and free VRAM reporting "
                                      "(set ZES_ENABLE_SYSMAN=1 before SYCL initialization)");

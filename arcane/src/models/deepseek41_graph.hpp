@@ -1680,6 +1680,10 @@ class DeepSeek41Graph final : public ModelGraph {
         int n_local = 0;
         std::vector<int16_t> tier0_slot;
         std::array<std::vector<uint16_t>, dsv41_graph_detail::kLayers> tier0_globals{};
+        // Wave-24E (B70_DSV41_TIER2_PINNED=1): pinned USM host bounce buffers handed to the pool (one per pool worker,
+        // freed after the pool) and each worker's two in-flight slot copies on bcs_q.
+        std::vector<DenseBuffer> pinned_bounce;
+        std::vector<std::array<std::optional<sycl::event>, 2>> slot_ev;
 #if defined(B70_DSV41_HAS_EXPERT_TIER)
         std::unique_ptr<dsv41_tier::Dsv41TieredExpertPool> pool;
 #endif
@@ -1717,6 +1721,10 @@ class DeepSeek41Graph final : public ModelGraph {
 #if defined(B70_DSV41_HAS_EXPERT_TIER)
     bool tier2_slice_par_ = true;
     bool tier2_split_single_ = env_flag("B70_DSV41_TIER2_SPLIT_SINGLE", false);
+    // Wave-24E: pinned pool bounce buffers, so slice copies are queued without a host wait and slice i + 1 is read
+    // while slice i is copied (the pool's double-slot wait_slot protocol). Same bytes in the same banks: 0-ULP. Off
+    // until a GPU A/B (NEO 26.44 pageable rule does not apply to USM host memory).
+    bool tier2_pinned_ = env_flag("B70_DSV41_TIER2_PINNED", false);
 #else
     bool tier2_slice_par_ = false;
 #endif
@@ -2914,6 +2922,10 @@ class DeepSeek41Graph final : public ModelGraph {
             try { off.pool.reset(); } catch (...) {}
         }
 #endif
+        for (auto& off : offload_) {   // after the pool: its workers read into these buffers
+            off.slot_ev.clear();
+            off.pinned_bounce.clear();
+        }
         if (n_ranks_ > 0 && devs.size() == size_t(n_ranks_)) {
             for (const Block& bl : blocks) {
                 auto& q = devs[size_t(bl.owner)].q;
@@ -3321,6 +3333,27 @@ class DeepSeek41Graph final : public ModelGraph {
         // where the BCS interop is unavailable) while the compute queue runs the previous batch.
         if (stage_engine_ == 1) off.bcs_q.emplace(d.q);
         else off.bcs_q.emplace(make_bcs_copy_queue(d, false));
+#if defined(B70_DSV41_HAS_EXPERT_TIER)
+        if (tier2_pinned_ && tier2_slice_par_ && off.pool && off.pool->plan().tier2_experts &&
+            off.pool->buffer_count()) {
+            // Same bytes as the pool's own buffers it frees (no new host footprint), now pinned.
+            const size_t workers = off.pool->buffer_count();
+            const size_t bytes = dsv41_graph_detail::round_up(off.pool->bounce_alloc_bytes(), dsv41_tier::kDirectAlign);
+            std::vector<uint8_t*> raw(workers);
+            if (!off.pinned_bounce.empty())
+                throw std::logic_error("DeepSeek41: allocate_offload_stage called with active pinned bounce");
+            for (size_t w = 0; w < workers; ++w) {
+                auto* p = static_cast<uint8_t*>(sycl::aligned_alloc_host(dsv41_tier::kDirectAlign, bytes, d.q));
+                if (!p) throw std::bad_alloc();
+                off.pinned_bounce.emplace_back(p, DenseBufferFree{&d.q});
+                raw[w] = p;
+            }
+            off.pool->use_external_bounce(std::span<uint8_t* const>(raw), bytes);
+            off.slot_ev.assign(workers, {});
+            std::fprintf(stderr, "[DeepSeek41] offload rank %d: Tier-2 pinned bounce %zu x %.1f MiB, chunk %zu KiB\n", r,
+                         workers, double(bytes) / double(1u << 20), off.pool->slice_chunk_bytes() >> 10);
+        }
+#endif
     }
 
     // Wave-22W Stage 3: routed-bank formats. An MXFP4 gate or up needs MXFP4 gate, up and down (the grouped MXFP4
@@ -5487,6 +5520,9 @@ private:
             sycl::queue* q;
             std::mutex* mu;
             bool failed = false;  // guarded by mu
+            // Wave-24E pinned mode: (worker, slot) -> the queued copy reading that bounce slot. Entry w is touched
+            // only by pool worker w's thread (consume and wait_slot), so it needs no lock.
+            std::vector<std::array<std::optional<sycl::event>, 2>>* ev = nullptr;
         };
         struct SliceDst {
             SliceShared* sh;
@@ -5521,8 +5557,57 @@ private:
             if (part < 0 || part > 2 || slot > 1 || data.size() != d->sz[size_t(part)]) return EINVAL;
             return d->copy(part, 0, data);
         };
+        // Wave-24E chunked slices (B70_DSV41_TIER2_CHUNK_KB): each chunk lands at its offset inside the matrix.
+        const auto consume_chunk_sync = [](void* ctx, size_t, int part, size_t offset, size_t, size_t,
+                                           std::span<const uint8_t> data) noexcept -> int {
+            return static_cast<SliceDst*>(ctx)->copy(part, offset, data);
+        };
+        // Wave-24E pinned: queue the copy and return; the pool calls wait_slot before it reuses that bounce slot and
+        // before its worker leaves the batch (on errors too). bcs.wait_and_throw() below still precedes compute.
+        const auto consume_chunk_async = [](void* ctx, size_t, int part, size_t offset, size_t worker, size_t slot,
+                                            std::span<const uint8_t> data) noexcept -> int {
+            auto* d = static_cast<SliceDst*>(ctx);
+            SliceShared* sh = d->sh;
+            if (part < 0 || part > 2 || slot > 1 || !sh->ev || worker >= sh->ev->size() || data.empty() ||
+                offset > d->sz[size_t(part)] || data.size() > d->sz[size_t(part)] - offset) return EINVAL;
+            try {
+                std::lock_guard lock(*sh->mu);
+                if (sh->failed) return EIO;
+                try {
+                    (*sh->ev)[worker][slot] = sh->q->memcpy(d->ptrs[size_t(part)] + offset, data.data(), data.size());
+                } catch (...) {
+                    sh->failed = true;
+                    return EIO;
+                }
+                return 0;
+            } catch (...) {
+                return EIO;
+            }
+        };
+        const auto wait_slot_event = [](void* ctx, size_t worker, size_t slot) noexcept -> int {
+            auto* sh = static_cast<SliceShared*>(ctx);
+            if (!sh->ev || worker >= sh->ev->size() || slot > 1) return EINVAL;
+            auto& ev = (*sh->ev)[worker][slot];
+            if (!ev) return 0;
+            int rc = 0;
+            try {
+                ev->wait_and_throw();
+            } catch (...) {
+                rc = EIO;
+            }
+            ev.reset();
+            if (rc) {
+                try {
+                    std::lock_guard lock(*sh->mu);
+                    sh->failed = true;
+                } catch (...) {}
+            }
+            return rc;
+        };
         sycl::queue& bcs = *off.bcs_q;
-        SliceShared slice_shared{&bcs, &off.copy_mutex};
+        const bool pinned_async = !off.pinned_bounce.empty() && off.slot_ev.size() == off.pool->buffer_count();
+        SliceShared slice_shared{&bcs, &off.copy_mutex, false, pinned_async ? &off.slot_ev : nullptr};
+        const bool chunked = pinned_async || off.pool->slice_chunk_bytes() != 0;
         std::array<SliceDst, kOffloadStageSlots> slice_dst{};
         std::vector<dsv41_tier::FetchSliceRequest> slice_reqs;
         const bool slice_par = tier2_slice_par_;
@@ -5557,7 +5642,12 @@ private:
                                                             {bk.g + size_t(k) * gb, bk.u + size_t(k) * ub,
                                                              bk.d + size_t(k) * db},
                                                             {gb, ub, db}};
-                            slice_reqs.push_back({index, &slice_dst[size_t(k)], +consume_slice});
+                            if (pinned_async)
+                                slice_reqs.push_back({index, &slice_dst[size_t(k)], nullptr, +consume_chunk_async});
+                            else if (chunked)
+                                slice_reqs.push_back({index, &slice_dst[size_t(k)], nullptr, +consume_chunk_sync});
+                            else
+                                slice_reqs.push_back({index, &slice_dst[size_t(k)], +consume_slice, nullptr});
                         } else {
                             tier2.push_back({index, &copies[size_t(k)], +consume_bounce_spans});
                         }
@@ -5574,7 +5664,10 @@ private:
                     if (const int rc = off.pool->fetch_tier2_quarters({req.expert_index, req.context, +consume_piece, {gb, ub, db}}))
                         throw std::runtime_error("DeepSeek41: Tier-2 quarter read failed (errno " + std::to_string(rc) + ")");
                     ++off.quarter_reads;
-                } else if (const int rc = off.pool->fetch_tier2_batch_slices(slice_reqs)) {
+                } else if (const int rc = pinned_async
+                                              ? off.pool->fetch_tier2_batch_slices(slice_reqs, &slice_shared,
+                                                                                   +wait_slot_event)
+                                              : off.pool->fetch_tier2_batch_slices(slice_reqs)) {
                     throw std::runtime_error("DeepSeek41: Tier-2 expert slice read failed (errno " +
                                              std::to_string(rc) + ")");
                 }
