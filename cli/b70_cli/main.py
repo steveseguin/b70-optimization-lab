@@ -169,7 +169,8 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         help="External drafter GGUF for speculative decoding on native Arcane: Gemma-4 / Qwen3.5-3.8 MTP drafters "
              "(e.g. mtp-gemma-4-26B-A4B-Q4_0.gguf, mtp-Qwen3.8-27B-Q4_0.gguf; --mtp N sets depth 0..4), the "
              "Inkling-2 or Muse Glimmer 1.5 DFlash-2 GGUF, or the DeepSeek-V4.1 DSpark drafter "
-             "(dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf, auto-attached when found; --spec sets its depth). "
+             "(--spec sets its depth). Automatic DSpark is off in Lossless mode when DeepSeek 1214 experts "
+             "may stream from host memory or disk. "
              "One sequence (--slots 1).",
     )
     p.add_argument(
@@ -1361,6 +1362,8 @@ def cmd_info(args: argparse.Namespace) -> int:
     draft = info["drafter"]
     if draft["path"]:
         cmd.extend(["--dflash" if entry.architecture.lower() == "qwen4exp" else "--draft", draft["path"]])
+    elif draft["kind"] == "DSpark" and draft.get("disabled_reason"):
+        cmd.extend(["--spec", "0"])
     elif draft["kind"] == "PromptLookup":
         cmd.extend(["--lookup", "2" if entry.architecture.lower() == "muse-glimmer" else "4"])
     info["launch_command"] = subprocess.list2cmdline(cmd) if WINDOWS else shlex.join(cmd)
@@ -1393,7 +1396,8 @@ def cmd_info(args: argparse.Namespace) -> int:
         print(f"    Weight room {gib(info['busiest_rank_weight_headroom_gib'])} before target KV/runtime")
     print(f"    Headroom    {gib(info['headroom_per_rank_gib'])}")
     print(f"  {info['assumptions']}")
-    detail = draft["path"] or ("needs a matching GGUF" if draft["source"] == "external" else draft["source"])
+    detail = draft.get("disabled_reason") or draft["path"] or (
+        "needs a matching GGUF" if draft["source"] == "external" else draft["source"])
     print(f"  Drafter       {draft['kind'] or 'none'}" + (f" ({detail})" if detail else ""))
     print(f"  Vision mmproj {info['vision_path'] or 'none detected'}")
     for note in info["warnings"]:

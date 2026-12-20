@@ -4536,7 +4536,7 @@ class TestWave21QUnslothDsv41(unittest.TestCase):
         self.eng = self.root / "arcane"
         for sub in ("bin", "serve", "scripts"):
             (self.eng / sub).mkdir(parents=True)
-        (self.eng / "bin" / "b70_engine").write_bytes(_DSV41_ENGINE)
+        hardware.executable(self.eng / "bin" / "b70_engine").write_bytes(_DSV41_ENGINE)
         (self.eng / "bin" / "tokhelper").write_bytes(b"")
         (self.eng / "scripts" / "on-card.sh").write_text("", encoding="utf-8")
         (self.eng / "serve" / "universal_server.py").write_text(
@@ -4666,6 +4666,72 @@ class TestWave21QUnslothDsv41(unittest.TestCase):
         self._make_valid_ple_gguf(alt_ple)
         plan2 = planner.build_launch_plan(entry, planner.LaunchOptions(ple=str(alt_ple)), free_cards=self.SIX)
         self.assertEqual(plan2.command[plan2.command.index("--ple") + 1], str(alt_ple))
+
+    def test_1214_lossless_streaming_skips_auto_dspark_in_plan_and_info(self):
+        tree = self._make_unsloth_1214(self.root / "stream")
+        entry = catalog.resolve_model(str(tree["main"]))
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
+            for options in ({"gpus": 1}, {"gpus": 2}, {"cards": self.SIX[:4]},
+                            {"moe_host_gb": "2"}, {"embed_host": True}):
+                with self.subTest(options=options):
+                    opts = planner.LaunchOptions(**options)
+                    plan = planner.build_launch_plan(entry, opts, free_cards=self.SIX)
+                    self.assertNotIn("--draft", plan.command)
+                    self.assertNotIn("--spec", plan.command)
+                    self.assertIn("plain", plan.fidelity_badge)
+                    self.assertIn("DSpark has changed output tokens", plan.quality_warning)
+                    info = planner.estimate_model_info(entry, opts)
+                    self.assertIsNone(info["drafter"]["path"])
+                    self.assertEqual(info["companions_gib"], 0)
+                    self.assertIn("DSpark has changed output tokens", " ".join(info["warnings"]))
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                self.assertEqual(main.main(["info", str(tree["main"]), "--cards", "0,1",
+                                            "--mode", "lossless", "--json"]), 0)
+            payload = json.loads(buf.getvalue())
+            self.assertIn("streamed experts", payload["drafter"]["disabled_reason"])
+            self.assertIn("--spec 0", payload["launch_command"])
+            self.assertNotIn("--draft", payload["launch_command"])
+
+    def test_1214_six_cards_distinguish_resident_iq2_and_streamed_q3_or_forced_offload(self):
+        tree = self._make_unsloth_1214(self.root / "six")
+        entry = catalog.resolve_model(str(tree["main"]))
+        opts = planner.LaunchOptions()
+        catalog_entries = catalog.built_in_catalog()
+        iq2 = next(e for e in catalog_entries if "dsv41-1214" in e.aliases)
+        q3 = next(e for e in catalog_entries if "dsv41-1214-q3kxl" in e.aliases)
+        with mock.patch.dict(os.environ, B70_DSV41_TIER0_MAX_MIB="0"):
+            with mock.patch.object(planner, "_weight_bytes", return_value=planner._weight_bytes(iq2, [])):
+                plan = planner.build_launch_plan(entry, opts, free_cards=self.SIX)
+                self.assertIn("DSpark k=5", plan.fidelity_badge)
+                self.assertIsNone(plan.quality_warning)
+            with mock.patch.object(planner, "_weight_bytes", return_value=planner._weight_bytes(q3, [])):
+                plan = planner.build_launch_plan(entry, opts, free_cards=self.SIX)
+                self.assertNotIn("--draft", plan.command)
+            os.environ["B70_DSV41_TIER0_MAX_MIB"] = "1024"
+            plan = planner.build_launch_plan(entry, opts, free_cards=self.SIX)
+            self.assertNotIn("--draft", plan.command)
+
+    def test_1214_streamed_dspark_requires_opt_in_and_warns_under_lossless(self):
+        tree = self._make_unsloth_1214(self.root / "diagnostic")
+        entry = catalog.resolve_model(str(tree["main"]))
+
+        def plan(**kwargs):
+            return planner.build_launch_plan(entry, planner.LaunchOptions(**kwargs), free_cards=self.SIX[:2])
+
+        for opts in ({"spec": 3}, {"draft": str(tree["dspark"])}):
+            with self.subTest(opts=opts):
+                diag = plan(**opts)
+                self.assertIn("--draft", diag.command)
+                self.assertEqual(diag.command[diag.command.index("--spec") + 1], str(opts.get("spec", 5)))
+                self.assertIn("EXPERIMENTAL", diag.fidelity_badge)
+                self.assertNotIn("LOSSLESS", diag.fidelity_badge)
+                self.assertIn("DSpark has changed output tokens", diag.quality_warning)
+        for opts in ({"spec": 0}, {"use_drafter": False}, {"lookup": 2}):
+            with self.subTest(opts=opts):
+                safe = plan(**opts)
+                self.assertNotIn("--draft", safe.command)
+                self.assertNotIn("DSpark", safe.quality_warning)
+        self.assertIn("--draft", plan(quality="balanced").command)
 
     def test_missing_shard6_without_ple_fails_closed(self):
         tree = self._make_unsloth_1214(self.root / "no_ple", nested=True, with_ple=False)

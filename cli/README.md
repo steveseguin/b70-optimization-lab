@@ -82,6 +82,12 @@ draft="$root/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
 
 `pull` prints the local `--draft` argument when it downloads the companion. Add `--no-drafter` to fetch just the target. The model runs on one card by default. Use `--cards 0,1` or `--cards 0,1,2,3` to split it. Each configuration uses one slot and FP16 KV. Only an explicit `--draft` turns on DFlash-2. The default depth with a draft is 3. Use `--reasoning-effort low` for the benchmark setting. Glimmer defaults to `xhigh`. The DeepSeek 1214 benchmark uses `--reasoning-effort none` for chat without thinking. See the [card comparisons and exactness tests](../notes/2026-12-19-muse-glimmer-15-tp.md).
 
+### DeepSeek 1214 with streamed experts
+
+In Lossless mode the CLI skips automatic DSpark when the plan indicates that experts may stream from host memory or NVMe. Two [recorded runs](../results/2026-12-19-glimmer-deepseek.md#checks) produced different tokens with DSpark. Use `--spec 0` without `--draft` for target-only generation. In the daemon use `--no-drafter`.
+
+The measured six-card IQ2 layout kept all experts on the cards. Actual placement depends on available GPU memory at load time. If you explicitly request DSpark with `--draft` or a positive `--spec` on a layout expected to stream experts, the CLI marks the run experimental.
+
 ## Chat in the terminal
 
 For one answer, supply a prompt. The temporary worker exits when the command ends.

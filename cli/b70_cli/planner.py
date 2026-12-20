@@ -185,6 +185,22 @@ def deepseek41_flags(opts: LaunchOptions) -> list[str]:
     return flags
 
 
+_DSPARK_STREAM_WARNING = "DSpark has changed output tokens with streamed DeepSeek 1214 experts."
+_DSPARK_STREAM_DEFAULT = f"{_DSPARK_STREAM_WARNING} Using the target alone by default."
+
+
+def _dsv41_may_stream_1214(entry: ModelEntry, opts: LaunchOptions, ranks: int, weights: int | None) -> bool:
+    """Predict expert offload from the plan. The worker makes the final decision using free VRAM."""
+    identity = f"{entry.id} {entry.name} {Path(entry.local_path or '').name}"
+    if not re.search(r"(?<!\d)1214(?!\d)", identity):
+        return False
+    # Six B70s normally fit IQ2 but not Q3. The NVMe Engram sidecar is excluded from weights.
+    budget = ranks * GPU_PROFILES["b70"].safe_vram_gib() * _GIB
+    cap = os.environ.get("B70_DSV41_TIER0_MAX_MIB", "").strip()
+    return (ranks < DEEPSEEK41_EP_CARDS or (weights is not None and weights > budget)
+            or opts.embed_host or opts.moe_host_gb is not None or cap not in ("", "0"))
+
+
 def _named_dflash_dirs(model_path: str | Path | None, key: str) -> Iterator[Path]:
     """Prefer siblings, then check other installations under the configured model roots."""
     yield from map(Path, find_qwen4_dflash_dirs(model_path, prefer_dblaze=key == "dblaze", resolve_paths=False))
@@ -2024,7 +2040,7 @@ class B70UniversalAdapter:
                 ple_path = str(cand_ple.parent.resolve() / cand_ple.name)
             else:
                 ple_path = find_dsv41_engram_ple(model_path)
-        _weight_bytes(entry, [], ple_path=ple_path)
+        weights = _weight_bytes(entry, [], ple_path=ple_path)
 
         engine_dir = _universal_bundle(entry, opts)
         server_py = engine_dir / "serve" / "universal_server.py"
@@ -2117,6 +2133,15 @@ class B70UniversalAdapter:
             else:
                 found = find_dspark_drafter(model_path)
                 draft_path = str(Path(found).resolve()) if found else None
+        streamed_dspark = (draft_path is not None and effective_quality == "lossless"
+                           and _dsv41_may_stream_1214(entry, opts, len(cards), weights))
+        if streamed_dspark:
+            if draft_override is None and spec is None:
+                draft_path = None
+                warnings.insert(0, _DSPARK_STREAM_DEFAULT)
+            else:
+                warnings.insert(0, f"Experimental. {_DSPARK_STREAM_WARNING} "
+                                   "Omit --draft and use --spec 0 to run the target alone.")
         if spec is not None and spec > 0 and draft_path is None:
             if not opts.use_drafter:
                 raise ValueError(f"--spec {spec} sets the DSpark depth but --no-drafter disables it; pass only one")
@@ -2185,7 +2210,9 @@ class B70UniversalAdapter:
         else:
             drafter_label = f"DSpark k={eff_spec}" if draft_path else "plain"
         n = len(cards)
-        if effective_quality == "lossless":
+        if streamed_dspark and draft_path:
+            fidelity_badge = f"EXPERIMENTAL | FP16 KV | can change tokens | {drafter_label} | {n}xB70 EP={n}"
+        elif effective_quality == "lossless":
             fidelity_badge = f"LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2) | {drafter_label} | {n}xB70 EP={n}"
         elif effective_quality == "speed":
             fidelity_badge = (f"SPEED | FP16 KV | MoE top-k (can change tokens) | {drafter_label} | "
@@ -2944,21 +2971,11 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             vision = Path(companion)
             notes.append("Found a projector in the checkpoint directory. This launcher only auto-attaches it for GGUF.")
     extras = Path(entry.vision_path).stat().st_size if vision and entry.vision_path else 0
-    dspark_total = 0
-    dspark_ranks: list[int] | None = [0] * DEEPSEEK41_EP_CARDS if dsv41 and not draft["path"] else None
-    if draft["path"]:
+    if draft["path"] and not dsv41:
         drafter = Path(draft["path"])
         if drafter.is_dir():
             extras += sum(p.stat().st_size for p in drafter.iterdir()
                           if p.suffix.lower() == ".safetensors" and p.is_file())
-        elif dsv41:
-            try:
-                dspark_ranks = _dspark_rank_bytes(drafter)
-            except (OSError, ValueError, KeyError, struct.error):
-                notes.append("DSpark companion layout is unvalidated. Owner overhead above the average is unknown.")
-                dspark_total = drafter.stat().st_size
-            else:
-                dspark_total = sum(dspark_ranks)
         else:
             extras += drafter.stat().st_size
             if arch == "muse-glimmer":
@@ -3016,10 +3033,27 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     if not budget:
         notes.append("No usable GPU memory budget is known.")
 
+    dspark_ranks: list[int] | None = None
     if dsv41:
         # Match automatic launch selection when hardware is known. Offline, keep the EP6 reference layout.
         ep = len(chosen) if opts.cards else (opts.gpus or (len(free) if budget and free else DEEPSEEK41_EP_CARDS))
-        extras += (dspark_total + ep - 1) // ep
+        # info turns a discovered path into an explicit --draft in its suggested command.
+        if opts.quality == "lossless" and _dsv41_may_stream_1214(entry, opts, ep, weights):
+            draft["path"] = None
+            draft["disabled_reason"] = "off by default for streamed experts"
+            notes.append(_DSPARK_STREAM_DEFAULT)
+        if draft["path"]:
+            drafter = Path(draft["path"])
+            try:
+                dspark_ranks = _dspark_rank_bytes(drafter)
+            except (OSError, ValueError, KeyError, struct.error):
+                notes.append("DSpark companion layout is unvalidated. Owner overhead above the average is unknown.")
+                dspark_total = drafter.stat().st_size
+            else:
+                dspark_total = sum(dspark_ranks)
+            extras += (dspark_total + ep - 1) // ep
+        else:
+            dspark_ranks = [0] * DEEPSEEK41_EP_CARDS
         if ep != DEEPSEEK41_EP_CARDS:
             # The native byte models above describe only the six-rank placement. Reuse totals, never its owners.
             if target_ranks is not None:
