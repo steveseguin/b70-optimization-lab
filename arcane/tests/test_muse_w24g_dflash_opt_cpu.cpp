@@ -90,14 +90,21 @@ static void scratch_limits() {
     CHECK(df::bf16x2_fits(df::ff, capacity));
     CHECK(!df::bf16x2_fits(df::embd, 0));
     CHECK(!df::bf16x2_fits(capacity + 1, capacity));
-    // Even a hypothetical wider FC that clears the kernel crossover cannot fit.
-    CHECK(bf::use_project(8, df::ff, df::features));
+    // Even a hypothetical wider FC that clears the Wave-24E kernel crossover cannot fit.
+    CHECK(bf::choose_project_ks(8, df::ff, df::features, false) > 0);
+    CHECK(!bf::choose_project_ks(8, df::ff, df::features, true));
     CHECK(!df::bf16x2_fits(df::features, capacity));
     for (int drafts = 1; drafts < df::max_rows; ++drafts) {
         for (int tp : {1, 2, 4}) {
-            CHECK(bf::use_project(drafts, df::vocab / tp, df::embd) == (drafts >= 6));
-            CHECK(bf::use_gate_up(drafts + 1, df::ff / tp, df::embd) == (tp == 1 && drafts >= 5));
+            CHECK((bf::choose_project_ks(drafts, df::vocab / tp, df::embd, false) > 0) == (drafts >= 6));
+            CHECK((bf::choose_gate_up_ks(drafts + 1, df::ff / tp, df::embd, false) > 0) == (tp == 1 && drafts >= 5));
         }
+    }
+    for (int drafts = 1; drafts < df::max_rows; ++drafts) {
+        CHECK(bf::choose_project_ks(drafts, df::vocab, df::embd, true) == 0);
+        CHECK(bf::choose_gate_up_ks(drafts + 1, df::ff, df::embd, true) == (drafts >= 5 ? 1 : 0));
+        CHECK(bf::choose_gate_up_ks(drafts + 1, df::ff / 2, df::embd, true) == (drafts >= 6 ? 2 : 0));
+        CHECK(bf::choose_gate_up_ks(drafts + 1, df::ff / 4, df::embd, true) == (drafts >= 4 ? 4 : 0));
     }
 }
 

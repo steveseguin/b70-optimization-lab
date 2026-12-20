@@ -307,7 +307,8 @@ class MuseGlimmerGraph final : public ModelGraph {
         const size_t bf16x2_max_k = size_t(std::max(c.n_embd, c.n_ff));
         const size_t bf16x2_bytes = (quality_.bf16x2_dpas && quality_.xmx)
             ? (size_t(16) * bf16x2_max_k * sizeof(sycl::ext::oneapi::bfloat16) +
-               size_t(8) * (bf16x2_max_k / 256) * sizeof(float))
+               size_t(8) * (bf16x2_max_k / 256) * sizeof(float) +
+               q4k_muse_bf16x2::kMaxPartialsFloats * sizeof(float))
             : 0;
 #else
         const size_t bf16x2_bytes = 0;
@@ -730,6 +731,7 @@ private:
             auto& s = ranks_[r].bf16x2;
             if (!s.packed) s.packed = d.alloc_dev<q4k_muse_bf16x2::bf16>(16 * max_k);
             if (!s.sums) s.sums = d.alloc_dev<float>(8 * (max_k / 256));
+            if (!s.partials) s.partials = d.alloc_dev<float>(q4k_muse_bf16x2::kMaxPartialsFloats);
             return s;
         }
         throw std::logic_error("Muse BF16x2: unknown rank queue");
@@ -741,7 +743,7 @@ private:
 #ifndef B70_XE_LPG
         if (use_dpas_verify(M) && q4k_muse_bf16x2::use_project(M, w.N, w.K)) {
             auto& s = bf16x2_scratch(queue, w.K);
-            return q4k_muse_bf16x2::project(queue, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, M);
+            return q4k_muse_bf16x2::project(queue, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, M, s.partials);
         }
 #endif
         if (uniform_q4k_ && verify_mode_on() && M <= 8 && verify_chunk_cap(M) == M)
@@ -791,7 +793,7 @@ private:
                 const uint8_t* weights[4] = {w.wq.ptr, w.wk.ptr, w.wv.ptr, w.gate.ptr};
                 const int widths[4] = {w.wq.N, w.wk.N, w.wv.N, w.gate.N};
                 auto& s = bf16x2_scratch(queue, E);
-                q4k_muse_bf16x2::project4(queue, weights, a.norm, s.packed, s.sums, out, widths, E, M);
+                q4k_muse_bf16x2::project4(queue, weights, a.norm, s.packed, s.sums, out, widths, E, M, s.partials);
             } else
 #endif
             {
@@ -874,7 +876,7 @@ private:
             if (use_dpas_verify(M) && q4k_muse_bf16x2::use_gate_up(M, w.ff_gate.N, E)) {
                 auto& s = bf16x2_scratch(queue, E);
                 q4k_muse_bf16x2::gate_up_swiglu(queue, w.ff_gate.ptr, w.up.ptr, a.norm,
-                                                s.packed, s.sums, ff_gate, w.ff_gate.N, E, M);
+                                                s.packed, s.sums, ff_gate, w.ff_gate.N, E, M, s.partials);
             } else
 #endif
             {

@@ -79,6 +79,7 @@ inline constexpr size_t partials = size_t(heads) * max_rows * chunks;
 struct Bf16x2Scratch {
     q4k_muse_bf16x2::bf16* packed = nullptr;
     float* sums = nullptr;
+    float* partials = nullptr;
 };
 using Bf16x2Provider = std::function<Bf16x2Scratch&(int, int)>;
 #endif
@@ -350,7 +351,7 @@ class Assistant : private History {
         if (dpas_verify_enabled(n) && w.type == GGML_Q4_K && bf16x2_fits(w.K, p.bf16x2_max_k) &&
             q4k_muse_bf16x2::use_project(n, w.N, w.K)) {
             auto& s = bf16x2_scratch_(r, w.K);
-            return q4k_muse_bf16x2::project(*p.q, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, n);
+            return q4k_muse_bf16x2::project(*p.q, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, n, s.partials);
         }
 #endif
         if (uniform_ && n <= max_rows && w.type == GGML_Q4_K)
@@ -418,7 +419,7 @@ class Assistant : private History {
                 q4k_muse_bf16x2::use_gate_up(n, w.gate.N, embd)) {
                 auto& s = bf16x2_scratch_(r, embd);
                 q4k_muse_bf16x2::gate_up_swiglu(*p.q, w.gate.ptr, w.up.ptr, p.conv, s.packed, s.sums,
-                                                swiglu_out, w.gate.N, embd, n);
+                                                swiglu_out, w.gate.N, embd, n, s.partials);
             } else
 #endif
             {

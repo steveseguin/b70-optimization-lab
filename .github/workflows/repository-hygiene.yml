@@ -850,6 +850,12 @@ jobs:
           python3 -B tools/test_arcane_site_freshness.py
           python3 -B tools/test_analyze_arcane_tu_coupling.py
           python3 -B tools/check_site_freshness.py
+      - name: Test Wave-24H Muse Glimmer K-split BF16x2 DPAS policy and guards on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24h_bf16x2_ksplit_gpu.py
+      - name: Test Wave-24H Muse Glimmer 1.5 vision host foundation on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24h_vision_host_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest
