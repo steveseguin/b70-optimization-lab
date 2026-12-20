@@ -80,7 +80,7 @@ draft="$root/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
   --ctx 12288 --quality lossless --lookup 0 --draft "$draft" --reasoning-effort low --prompt "Why are sunsets red?"
 ```
 
-`pull` prints the local `--draft` argument when it downloads the companion. Add `--no-drafter` to fetch just the target. The model runs on one card by default. Use `--cards 0,1` or `--cards 0,1,2,3` to split it. Each configuration uses one slot and FP16 KV. Only an explicit `--draft` turns on DFlash-2. With a draft, each request starts at four proposals per step, and the engine adapts the depth between three and six. `--spec D` sets the starting depth, and the engine then adapts it between D−1 and D+2. `B70_MUSE_DEPTH_ADAPT=0` keeps it fixed. The output is the same at every depth. Use `--reasoning-effort low` for the benchmark setting. Glimmer defaults to `xhigh`. The DeepSeek 1214 benchmark uses `--reasoning-effort none` for chat without thinking. See the [card comparisons and exactness tests](../notes/2026-12-19-muse-glimmer-15-tp.md).
+`pull` prints the local `--draft` argument when it downloads the companion. Add `--no-drafter` to fetch just the target. The model runs on one card by default. Use `--cards 0,1` or `--cards 0,1,2,3` to split it. Each configuration uses one slot and FP16 KV. Only an explicit `--draft` turns on DFlash-2. The default depth with a draft is 3. Use `--reasoning-effort low` for the benchmark setting. Glimmer defaults to `xhigh`. The DeepSeek 1214 benchmark uses `--reasoning-effort none` for chat without thinking. See the [card comparisons and exactness tests](../notes/2026-12-19-muse-glimmer-15-tp.md).
 
 ## Chat in the terminal
 

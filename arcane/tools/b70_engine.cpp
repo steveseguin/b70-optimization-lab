@@ -1501,7 +1501,7 @@ int main(int argc, char** argv) {
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1,\n"
                 "                 lossless, balanced or speed, FP16 KV only)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
-                "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..7]]   (muse-glimmer-dflash2, default k=4, adapts k-1..k+2)\n"
+                "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..7]]   (muse-glimmer-dflash2, default k=3)\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--embed-host | --no-embed-host] (deepseek41: enable or disable host embeddings)\n"
@@ -2235,7 +2235,7 @@ int main(int argc, char** argv) {
             // Resolve the companion once, before dispatch printing and generic MTP handling.
             dflash_dir = std::move(draft_path);
             draft_path.clear();
-            if (!spec_explicit) spec_k = 4;  // the starting depth; the graph adapts it within 3..6
+            if (!spec_explicit) spec_k = 3;
         }
         q8_kv = false;
     }

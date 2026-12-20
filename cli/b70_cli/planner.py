@@ -1542,7 +1542,7 @@ class B70UniversalAdapter:
             if opts.spec is not None and draft_path is None:
                 raise ValueError("Muse Glimmer --spec requires --draft <DFlash-2.gguf>")
             if draft_path:
-                muse_depth = 4 if opts.spec is None else opts.spec
+                muse_depth = 3 if opts.spec is None else opts.spec
                 if type(muse_depth) is not int or not 1 <= muse_depth <= 7:
                     raise ValueError("Muse Glimmer --spec must be an integer in 1..7")
         elif opts.spec is not None:

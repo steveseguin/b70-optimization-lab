@@ -1,0 +1,65 @@
+{
+  "engine_sha256": "d76b19c6ea23f7b6f636b7533c6b2086d32bf7229cc5dddf7f8b538ba4e05c8c",
+  "source_head": "ba4f10430d1d1cdf523604ad05070f4eb137676f",
+  "suite_sha256": "cdf65eae1b63d39fdca0ae320a91535c3108a6c0bb60c337bf7a060d83f3990c",
+  "harness_sha256": "21c498c30065c2bbf81e21a0e9eb0eaf909ed031f8d65ee55383ab802b17e4b1",
+  "tokenizer_sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24",
+  "http_sha256": "7bf4963c587d3a7dfcbfa6169b582949e280e1162e424ea379bb776767dafc29",
+  "classes": {
+    "incident-retrospective": "operations",
+    "code-review": "code",
+    "customer-email": "prose",
+    "sql-debugging": "code",
+    "release-plan": "operations",
+    "benchmark-analysis": "analysis",
+    "architecture-tradeoff": "analysis",
+    "bug-report-synthesis": "operations",
+    "technical-guide": "documentation",
+    "risk-register": "structured-writing",
+    "performance-hypotheses": "analysis",
+    "decision-memo": "prose"
+  },
+  "script_sha256": {
+    "verify_arcane_lossless_suite.py": "cca241631bd4e372fd8952bc32a2300e176dde177fd3897f156fc6c37029c96e",
+    "arcane_probe.py": "4470c4a257e7a9551f7b31c1f4ec272210596a56ff9fcf66d8060ec194b4f3e4",
+    "verify_dsv41_cold_cache.py": "fdba748998e3bed043717eb5fe9517ae6416c78de79df32cb0db078d316557b1",
+    "verify_muse_glimmer_dflash.py": "d777e5e547147cd9ebc0ce7f8a5d8f3ea9ca625fcc3767f435b4120227fc8eae",
+    "universal_server.py": "70c6f53e6b33fdcac75916d320ae46abaec857cfad9d09ae1f0d576446a6882e"
+  },
+  "quality_sha256": "acf070f5ab02a159b3cd707bc21f12d31bafa5804cc7626c08ac6e0f5539e19c",
+  "models": {
+    "muse": {
+      "alias": "muse15",
+      "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+      "files": [
+        "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+      ]
+    }
+  },
+  "weights": {
+    "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": {
+      "bytes": 15686273440,
+      "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+      "path": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "role": "main"
+    },
+    "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": {
+      "bytes": 1883980192,
+      "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+      "path": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "role": "drafter"
+    }
+  },
+  "unique_bytes": 17570253632,
+  "reports_sha256": {
+    "muse_1_quality.json": "4e215cc2c838543adef5c789e5b2fb16ff1bc155fa28a52dfa87e215d4326f0f",
+    "muse_1_suite.json": "5cb1106efec7410529ac3c2027a2e051d44d0477d4784f4ef04565f7287bc3b5",
+    "muse_2_quality.json": "dd831de323623a4b0d619256ffb2d72b253c6eadbd666999eb328be6c3794743",
+    "muse_2_suite.json": "e6d03f677ddc4c8afa368bd6a042a84507ada63a00f6bb034f671cbff56ba94d",
+    "muse_4_http.json": "c46bf0aa11dfbb7d4f6c319ba202b557591d1b6a03f7c4f5ce5ceadcaedac784",
+    "muse_4_quality.json": "13c2a1479ca30767432a6728cd7cc379d5118cc67164b0df805972c59ea52458",
+    "muse_4_suite.json": "6c714dd9c1e06fbcab0b5b0f847bb30dcd84cf8627f264dd130b19cf96d36e42"
+  }
+}

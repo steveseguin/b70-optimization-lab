@@ -7711,7 +7711,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Limit running plus queued generation requests across all replicas (default 0: unlimited)")
     ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1..8, no --mtp > 0)")
     ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=None,
-                    help="Maximum drafts per step (1..7 for Qwen4, Inkling-2 or Muse Glimmer DFlash-2 [Muse: starting depth, default 4, adapted by -1..+2], "
+                    help="Maximum drafts per step (1..7 for Qwen4, Inkling-2 or Muse Glimmer DFlash-2 [Muse default 3], "
                     "1..4 for Gemma-4 or Qwen3.5-family MTP, "
                     "1..5 for DeepSeek-V4.1 DSpark; default 5)")
     ap.add_argument("--draft", default="", help="Single-slot Inkling-2-Mini or Muse Glimmer DFlash-2 drafter, Gemma-4 assistant, "

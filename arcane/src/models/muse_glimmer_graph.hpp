@@ -27,7 +27,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace b70::muse {
@@ -219,10 +218,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     std::unique_ptr<muse::df2::Assistant> assistant_;
     int spec_k_ = 0;
     // Draft depth per step. Every depth gives the same output; only the cost
-    // changes. Each request starts at --spec; a step that kept every draft
-    // token makes the next one deeper, a step that lost two or more makes it
-    // shallower, within --spec - 1 .. --spec + 2. B70_MUSE_DEPTH_ADAPT=LO,HI
-    // sets the range; B70_MUSE_DEPTH_ADAPT=0 keeps the depth fixed.
+    // changes. B70_MUSE_DEPTH_ADAPT=LO,HI: one deeper after a step that kept
+    // every draft token, one shallower after a step that lost two or more.
     int depth_ = 0, depth_lo_ = 0, depth_hi_ = 0;
     bool spec_stats_ = false;
     struct SpecStats {
@@ -362,22 +359,11 @@ public:
         if (draft ? (spec_k < 1 || spec_k >= kVerifyChunkMax) : spec_k != 0)
             throw std::invalid_argument("Muse: --spec 1..7 requires the DFlash-2 companion");
         depth_ = depth_lo_ = depth_hi_ = spec_k;
-        if (draft) {
-            depth_lo_ = std::max(1, spec_k - 1);
-            depth_hi_ = std::min(kVerifyChunkMax - 1, spec_k + 2);
-            const char* adapt = std::getenv("B70_MUSE_DEPTH_ADAPT");
-            if (adapt && std::string_view(adapt) == "0") {
-                depth_lo_ = depth_hi_ = spec_k;
-            } else if (adapt && *adapt &&
-                       (std::sscanf(adapt, "%d,%d", &depth_lo_, &depth_hi_) != 2 || depth_lo_ < 1 ||
-                        depth_lo_ > spec_k || depth_hi_ < spec_k || depth_hi_ >= kVerifyChunkMax)) {
-                throw std::invalid_argument("Muse: B70_MUSE_DEPTH_ADAPT=LO,HI needs 1 <= LO <= --spec <= HI <= 7, "
-                                            "or 0 for a fixed depth");
-            }
-            if (depth_lo_ < depth_hi_)
-                std::fprintf(stderr, "[Muse] draft depth %d, adapting within %d..%d\n", spec_k, depth_lo_, depth_hi_);
-            else
-                std::fprintf(stderr, "[Muse] draft depth %d, fixed\n", spec_k);
+        if (const char* adapt = std::getenv("B70_MUSE_DEPTH_ADAPT"); draft && adapt && *adapt) {
+            if (std::sscanf(adapt, "%d,%d", &depth_lo_, &depth_hi_) != 2 || depth_lo_ < 1 || depth_lo_ > spec_k ||
+                depth_hi_ < spec_k || depth_hi_ >= kVerifyChunkMax)
+                throw std::invalid_argument("Muse: B70_MUSE_DEPTH_ADAPT=LO,HI needs 1 <= LO <= --spec <= HI <= 7");
+            std::fprintf(stderr, "[Muse] draft depth %d, adapting within %d..%d\n", spec_k, depth_lo_, depth_hi_);
         }
         muse::validate_weights(file);
         const size_t extra = draft ? muse::df2::validate(*draft) + muse::df2::extra_bytes(muse::kPrefill) : 0;

@@ -178,7 +178,7 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         choices=range(0, 8),
         default=None,
         metavar="0..7",
-        help="Muse Glimmer DFlash-2 with --draft accepts 1..7 as the starting depth (default 4; the engine adapts it by -1..+2). "
+        help="Muse Glimmer DFlash-2 with --draft accepts 1..7 (default 3). "
              "DeepSeek-V4.1 DSpark accepts 1..5 (default 5) or 0 for the plain target without --draft. "
              "Applied by run/plan/bench; the daemon (serve/switch/load) uses the default depth.",
     )
@@ -331,7 +331,7 @@ def _refuse_daemon_spec(args: argparse.Namespace) -> None:
     """The daemon load payload has no draft depth. Never drop an explicit --spec silently."""
     if getattr(args, "spec", None) is not None:
         raise ValueError(
-            "--spec is not forwarded through the b70 daemon. It uses depth 5 for DSpark and a starting depth of 4 for Muse DFlash-2. "
+            "--spec is not forwarded through the b70 daemon. It uses depth 5 for DSpark and 3 for Muse DFlash-2. "
             "Use --no-drafter for the plain target, or 'b70 run' / 'b70 plan' for another depth."
         )
 
