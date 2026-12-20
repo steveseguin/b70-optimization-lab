@@ -1,0 +1,27 @@
+name: Arcane Wave 24B progress compatibility
+on:
+  push:
+    branches: ['dot/proof-wide-progress-wave24b']
+    paths: ['.github/workflows/wide-progress-wave24b-proof.yml']
+permissions:
+  contents: read
+jobs:
+  served:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - name: Apply exact draft in a disposable sparse checkout and test
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin https://github.com/steveseguin/b70-optimization-lab.git
+          git sparse-checkout init --no-cone
+          git sparse-checkout set --no-cone '/arcane/serve/'
+          git fetch --filter=blob:none --no-tags --depth=1 origin 7c10ac8b42c51675ac9dbe6015a5c197a9cb0312 17ec13b83ddec118e28ab3feb4780e985f228456 eccf19f9b49638cf8a8b9abd2bbf417c088e21de
+          git checkout --detach 7c10ac8b42c51675ac9dbe6015a5c197a9cb0312
+          git diff --binary 17ec13b83ddec118e28ab3feb4780e985f228456 eccf19f9b49638cf8a8b9abd2bbf417c088e21de -- arcane/serve/universal_server.py arcane/serve/test_wide_prefill_progress.py | git apply --index
+          test "$(git hash-object arcane/serve/test_wide_prefill_progress.py)" = "$(git rev-parse eccf19f9b49638cf8a8b9abd2bbf417c088e21de:arcane/serve/test_wide_prefill_progress.py)"
+          git diff --cached --check
+          cd arcane/serve
+          python3 -m unittest -v test_wide_prefill_progress test_universal_server
+          echo ARCANE_WAVE24B_PROGRESS_COMPOSITION_OK
