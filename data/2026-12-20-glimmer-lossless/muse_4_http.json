@@ -1,0 +1,94 @@
+{
+  "engine_sha256": "cdd549ddedca15f26792b83dc3d480d62a59fe8fdce1e4153ae6ce4118f46941",
+  "arch": "muse-glimmer",
+  "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "ple": null,
+  "cards": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "ctx": 12288,
+  "depth": 3,
+  "offload": false,
+  "started_utc": "2026-12-20T00:34:42Z",
+  "environment": {
+    "ZE_ENABLE_PCI_ID_DEVICE_ORDER": "1",
+    "ZES_ENABLE_SYSMAN": "1",
+    "B70_HOST_CACHE": "0",
+    "B70_PROF": "0"
+  },
+  "effort": "low",
+  "script_sha256": {
+    "verify_arcane_lossless_suite.py": "3271854bcc9e2ffb954291fe6d0b3659ab0cde3051e223e3aa75f8e7c3270460",
+    "arcane_probe.py": "4470c4a257e7a9551f7b31c1f4ec272210596a56ff9fcf66d8060ec194b4f3e4",
+    "verify_dsv41_cold_cache.py": "fdba748998e3bed043717eb5fe9517ae6416c78de79df32cb0db078d316557b1",
+    "verify_muse_glimmer_dflash.py": "d777e5e547147cd9ebc0ce7f8a5d8f3ea9ca625fcc3767f435b4120227fc8eae",
+    "universal_server.py": "1b6947cceb7e0cc4ede894ce50fbc09d18ac39adac9e6ca5662245225365f00e"
+  },
+  "source_head": "22accceb10d7d8d799c1356a8813f78b51e17d70",
+  "weights": {
+    "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": {
+      "bytes": 15686273440,
+      "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
+    },
+    "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": {
+      "bytes": 1883980192,
+      "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"
+    }
+  },
+  "prompt": "What is six times seven? Reply only with the two digits.",
+  "answers": [
+    {
+      "stream": false,
+      "text": "42",
+      "finish_reason": "stop"
+    },
+    {
+      "stream": true,
+      "text": "42",
+      "finish_reason": "stop"
+    }
+  ],
+  "verifier_sha256": "45aba1b1a6999bc5052fddf7ef94d6356cdadb7643bc2c72958dc322d44733d1",
+  "model_name": "muse-glimmer-1.5-30b-int4-q4-k",
+  "tokenizer_sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24",
+  "health": {
+    "status": "ready",
+    "model": "muse-glimmer-1.5-30b-int4-q4-k",
+    "arch": "muse-glimmer",
+    "mode": "lossless",
+    "kv": "f16",
+    "tp": 4,
+    "max_context": 12288,
+    "cards": "0,1,2,3",
+    "slots": 1,
+    "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "spec": "dflash2",
+    "mtp": 3,
+    "observed_spec_kind": "dflash2",
+    "observed_spec_depth": 3,
+    "tokenizer": "native-cpu"
+  },
+  "after_chat": {
+    "status": "ready",
+    "model": "muse-glimmer-1.5-30b-int4-q4-k",
+    "arch": "muse-glimmer",
+    "mode": "lossless",
+    "kv": "f16",
+    "tp": 4,
+    "max_context": 12288,
+    "cards": "0,1,2,3",
+    "slots": 1,
+    "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "spec": "dflash2",
+    "mtp": 3,
+    "observed_spec_kind": "dflash2",
+    "observed_spec_depth": 3,
+    "tokenizer": "native-cpu"
+  },
+  "new_gpu_faults": 0,
+  "log_sha256": "a34269f843236bc56d5b3c15f3362e76edaae9f522fe4c74c0fe1b4eafe413cb"
+}

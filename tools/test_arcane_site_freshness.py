@@ -170,16 +170,20 @@ class NativeWorkerTests(unittest.TestCase):
     def setUpClass(cls):
         cls.native = sync.native
         cls.report = load(ROOT / sync.MANIFEST)["native"]
-        cls.identity = load(ROOT / cls.report["identity"])
+        cls.identity = load(ROOT / cls.report["rows"][0]["identity"])
         cls.tasks = load(ROOT / cls.native.SUITE)["prompts"]
 
     def test_table_matches_all_independent_pairs(self):
         section = self.native.build(ROOT)
         self.assertEqual(section, self.report)
         self.assertEqual([row["id"] for row in section["rows"]], list(self.native.LAYOUTS))
-        self.assertEqual(len(set(self.identity["classes"].values())), 6)
-        self.assertEqual(len(self.identity["weights"]), 16)
-        self.assertEqual(sum(w["bytes"] for w in self.identity["weights"].values()), self.identity["unique_bytes"])
+        self.assertEqual(section["identities"], list(dict.fromkeys(row["identity"] for row in section["rows"])))
+        for path in section["identities"]:
+            identity = load(ROOT / path)
+            self.assertEqual(len(set(identity["classes"].values())), 6)
+            files = {f for model in identity["models"].values() for f in model["files"]}
+            self.assertEqual(set(identity["weights"]), files)
+            self.assertEqual(sum(w["bytes"] for w in identity["weights"].values()), identity["unique_bytes"])
         for filename in ("README.md", "index.html"):
             text = (ROOT / filename).read_text()
             with self.subTest(filename=filename):
@@ -197,10 +201,11 @@ class NativeWorkerTests(unittest.TestCase):
 
     def test_reject_cached_missing_and_relabelled_responses(self):
         key = self.report["rows"][0]["id"]
+        folder = self.native.SOURCES[key]
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            paths = [self.native.FOLDER / f"{key}_{name}.json" for name in ("suite", "quality")]
-            (root / self.native.FOLDER).mkdir(parents=True)
+            paths = [folder / f"{key}_{name}.json" for name in ("suite", "quality")]
+            (root / folder).mkdir(parents=True)
             for kind in ("cache", "draft", "quant", "sample", "stop", "order", "assignment", "input", "quality",
                          "answer", "schema", "latency"):
                 suite, quality = [load(ROOT / p) for p in paths]
@@ -242,15 +247,16 @@ class NativeWorkerTests(unittest.TestCase):
     def test_changed_draft_counters_require_new_evidence(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            data = self.native.FOLDER
-            (root / data).mkdir(parents=True)
             target = self.native.SUITE
             (root / target).parent.mkdir(parents=True)
             (root / target).write_bytes((ROOT / target).read_bytes())
-            for name in ("identity.json", *self.identity["reports_sha256"]):
-                (root / data / name).write_bytes((ROOT / data / name).read_bytes())
+            for path in self.report["identities"]:
+                data = Path(path).parent
+                (root / data).mkdir(parents=True)
+                for name in ("identity.json", *load(ROOT / path)["reports_sha256"]):
+                    (root / data / name).write_bytes((ROOT / data / name).read_bytes())
             self.assertEqual(self.native.build(root), self.report)
-            path = root / data / "muse_4_suite.json"
+            path = root / self.native.SOURCES["muse_4"] / "muse_4_suite.json"
             modified = load(path)
             modified["runs"][1]["draft_stats"] = []
             path.write_text(json.dumps(modified))

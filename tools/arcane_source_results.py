@@ -17,6 +17,7 @@ import re
 from statistics import mean, median
 
 FOLDER = Path("data/2026-12-19-arcane-lossless")
+GLIMMER = Path("data/2026-12-20-glimmer-lossless")
 NOTE = "results/2026-12-19-glimmer-deepseek.md"
 SUITE = "repro/gemma4-26b-a4b-q8-b70/realistic-suite-v1.json"
 ARMS = ["serial1", "assisted1", "assisted2", "serial2"]
@@ -29,6 +30,9 @@ MODELS = {
 # (notes/2026-12-19-dsv41-offload-stage-visibility.md).
 LAYOUTS = ("muse_1", "muse_2", "muse_4", "iq2_6")
 HTTP = ("muse_4", "iq2_6")
+# Each dated folder pins one engine, its weights and its reports. Glimmer was
+# measured again on a later engine; DeepSeek keeps the December 19 build.
+SOURCES = {"muse_1": GLIMMER, "muse_2": GLIMMER, "muse_4": GLIMMER, "iq2_6": FOLDER}
 ANSWERS = {"arithmetic": "391", "copy": "Violet-C7-051", "json": {"city": "Oslo", "days": 7}, "needle": "Cedar-7159"}
 
 
@@ -107,12 +111,13 @@ def score(run, prompts, inputs, stops, baseline):
     return value
 
 
-def layout(root, key, identity, tasks, baseline, checks):
+def layout(root, key, identity, tasks, baseline, checks, folder=None):
     kind, cards = key.split("_")
     name, quant, arch, depth, effort, ctx = MODELS[kind]
     n = int(cards)
     offload = kind != "muse" and key != "iq2_6"
-    paths = [FOLDER / f"{key}_{label}.json" for label in ("suite", "quality")]
+    folder = SOURCES[key] if folder is None else folder
+    paths = [folder / f"{key}_{label}.json" for label in ("suite", "quality")]
     raw = [(root / path).read_bytes() for path in paths]
     suite, quality = map(json.loads, raw)
     shared = ("model", "draft", "ple", "engine_sha256", "weights", "source_head", "stops", "script_sha256")
@@ -198,31 +203,37 @@ def layout(root, key, identity, tasks, baseline, checks):
 
 def build(root):
     content = (root / SUITE).read_bytes()
-    path = FOLDER / "identity.json"
-    raw = (root / path).read_bytes()
-    identity = json.loads(raw)
-    # The dated index pins every worker report after offline verification.
-    # Keep the index separate from the derived, regenerable site manifest.
-    names = {f"{layout}_{kind}.json" for layout in LAYOUTS for kind in ("quality", "suite")}
-    names.update(f"{key}_http.json" for key in HTTP)
-    hashes = identity.get("reports_sha256", {})
-    require(names == set(hashes), "Missing or unexpected native worker reports")
-    for name in sorted(names):
-        require(digest((root / FOLDER / name).read_bytes()) == hashes[name], f"Changed native report {name}")
     tasks = json.loads(content)["prompts"]
-    # The harness assigns classes by task ID. Classes have one to three tasks.
-    require(len(tasks) == 12 and [p["id"] for p in tasks] == list(identity["classes"])
-            and len(set(identity["classes"].values())) == 6 and digest(content) == identity["suite_sha256"]
-            and re.fullmatch(r"[a-f0-9]{40}", identity["source_head"])
-            and re.fullmatch(r"[a-f0-9]{64}", identity["engine_sha256"]), "Incorrect build or prompt list")
+    identities = {}
+    for folder in dict.fromkeys(SOURCES[key] for key in LAYOUTS):
+        path = folder / "identity.json"
+        raw = (root / path).read_bytes()
+        identity = json.loads(raw)
+        # The dated index pins every worker report after offline verification.
+        # Keep the index separate from the derived, regenerable site manifest.
+        mine = [key for key in LAYOUTS if SOURCES[key] == folder]
+        names = {f"{layout}_{kind}.json" for layout in mine for kind in ("quality", "suite")}
+        names.update(f"{key}_http.json" for key in HTTP if key in mine)
+        hashes = identity.get("reports_sha256", {})
+        require(names <= set(hashes), "Missing native worker reports")
+        for name in sorted(hashes):
+            require(digest((root / folder / name).read_bytes()) == hashes[name], f"Changed native report {name}")
+        # The harness assigns classes by task ID. Classes have one to three tasks.
+        require(len(tasks) == 12 and [p["id"] for p in tasks] == list(identity["classes"])
+                and len(set(identity["classes"].values())) == 6 and digest(content) == identity["suite_sha256"]
+                and re.fullmatch(r"[a-f0-9]{40}", identity["source_head"])
+                and re.fullmatch(r"[a-f0-9]{64}", identity["engine_sha256"]), "Incorrect build or prompt list")
+        identities[folder] = (str(path), digest(raw), identity)
     # Also compare the same quantization on different card counts.
     outputs, checks = defaultdict(dict), defaultdict(dict)
     rows = []
     for key in LAYOUTS:
         kind = key.split("_")[0]
-        rows.append(layout(root, key, identity, tasks, outputs[kind], checks[kind]))
+        path, sha, identity = identities[SOURCES[key]]
+        row = layout(root, key, identity, tasks, outputs[kind], checks[kind])
+        rows.append(dict(row, identity=path, identity_sha256=sha))
     return dict(rows=rows, note=NOTE, benchmark=SUITE, benchmark_sha256=digest(content),
-                identity=str(path), identity_sha256=digest(raw),
+                identities=list(dict.fromkeys(r["identity"] for r in rows)),
                 ids_compared=sum(r["ids_compared"] for r in rows), date_utc=max(r["date_utc"] for r in rows))
 
 

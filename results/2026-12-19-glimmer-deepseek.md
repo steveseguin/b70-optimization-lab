@@ -2,11 +2,53 @@
 
 **19 December 2026 UTC · Arcane source build · one chat at a time**
 
+**Update, 20 December:** after five more exact changes, Glimmer replies at **63.19 tokens/s on one B70, 100.28 on two and 131.92 on four**, with every output token unchanged. See [Glimmer measured again](#glimmer-measured-again-on-20-december). The rest of this summary describes the 19 December run.
+
 Muse Glimmer 1.5 30B with its DFlash-2 draft replied at **55.34 tokens/s on one B70, 69.24 on two and 87.95 on four**. The target model alone ran at 29.41, 42.22 and 53.93, so the draft made replies 88%, 64% and 63% faster. DeepSeek V4.1 Flash 1214 in UD-IQ2_XXS on six B70s, with every expert on the cards, went from 32.26 to **48.55 tokens/s** with its DSpark draft (+50.5%).
 
 All of these are Lossless results with an uncompressed FP16 KV cache. In every layout, both assisted workers and a second target-only worker matched the first target-only worker on every output token: 72,009 comparisons in all.
 
 We hold the DeepSeek layouts that stream experts from host memory or NVMe: IQ2 on one, two and four cards, and Q3 on four and six. Assisted runs on two of them changed one token. [Checks](#checks) explains what we found and fixed, and what remains.
+
+## Glimmer measured again on 20 December
+
+After this page's first measurement, five exact changes made Glimmer faster: [shared launches](../notes/2026-12-19-muse-glimmer-15-shared-launches.md), [fewer launches per layer](../notes/2026-12-19-muse-glimmer-15-fused-launches.md), the [output head split](../notes/2026-12-19-muse-glimmer-15-head-split.md), the [split draft model](../notes/2026-12-19-muse-glimmer-15-draft-split.md) and [verification tiles sized to one wave](../notes/2026-12-19-muse-glimmer-15-row-tiles.md). We ran the same twelve tasks and checks again on 20 December, with the same protocol, weights and worker order. Every output token, stop and draft counter matched the 19 December run on one, two and four cards. The README and site tables now show these Glimmer rows. The DeepSeek row is unchanged.
+
+| Model and cards | Target alone, Dec 19 → Dec 20 | Change | With draft, Dec 19 → Dec 20 | Change | 12 tasks with draft, seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Glimmer Q4_K × 1 | 29.41 → 31.54 | +7.2% | 55.34 → 63.19 | +14.2% | 145.93 → 128.92 |
+| Glimmer Q4_K × 2 | 42.22 → 48.45 | +14.8% | 69.24 → 100.28 | +44.8% | 115.74 → 81.74 |
+| Glimmer Q4_K × 4 | 53.93 → 66.36 | +23.0% | 87.95 → 131.92 | +50.0% | 90.91 → 61.51 |
+
+The draft accepted the same 43.9% of its proposals as before. The speedup comes from shorter steps, not better guesses. Prompt reading changed by −0.8% to +0.4%.
+
+The engine was built from [`f67031eb22`](https://github.com/steveseguin/b70-optimization-lab/tree/f67031eb2216a5db2ed1c6193bb763b5a852d140). The reports record `22accceb10` as the checkout, which changed only notes. The engine SHA-256 was `cdd549ddedca15f26792b83dc3d480d62a59fe8fdce1e4153ae6ce4118f46941`. The [identity record](../data/2026-12-20-glimmer-lossless/identity.json) pins the weights, scripts and report hashes. The four-card HTTP check passed on the same engine ([record](../data/2026-12-20-glimmer-lossless/muse_4_http.json)).
+
+| Model and cards | Target runs | Draft runs | Mean target → draft | Gain |
+| --- | ---: | ---: | ---: | ---: |
+| [Glimmer Q4_K × 1](../data/2026-12-20-glimmer-lossless/muse_1_suite.json) | 31.53 / 31.54 | 63.21 / 63.17 | 31.54 → 63.19 | +100.4% |
+| [Glimmer Q4_K × 2](../data/2026-12-20-glimmer-lossless/muse_2_suite.json) | 48.45 / 48.46 | 100.29 / 100.26 | 48.45 → 100.28 | +107.0% |
+| [Glimmer Q4_K × 4](../data/2026-12-20-glimmer-lossless/muse_4_suite.json) | 66.45 / 66.26 | 131.68 / 132.15 | 66.36 → 131.92 | +98.8% |
+
+| Model and cards | Target tokens/s | Draft tokens/s | Target first token | Draft first token |
+| --- | ---: | ---: | ---: | ---: |
+| [Glimmer Q4_K × 1](../data/2026-12-20-glimmer-lossless/muse_1_quality.json) | 506.9 | 488.1 | 1,010 ms | 1,049 ms |
+| [Glimmer Q4_K × 2](../data/2026-12-20-glimmer-lossless/muse_2_quality.json) | 743.8 | 719.0 | 689 ms | 712 ms |
+| [Glimmer Q4_K × 4](../data/2026-12-20-glimmer-lossless/muse_4_quality.json) | 949.4 | 901.7 | 540 ms | 568 ms |
+
+| Model and cards | Output tokens | Stops | 12 tasks, seconds (target / draft) | Load, s | Per card, GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Glimmer Q4_K × 1 | 6,012 | 1 | 195.07 / 128.92 | 7.7 | 17.2–17.2 |
+| Glimmer Q4_K × 2 | 6,012 | 1 | 127.11 / 81.74 | 9.6 | 9.2–9.8 |
+| Glimmer Q4_K × 4 | 6,012 | 1 | 92.86 / 61.51 | 11.5 | 5.4–6.3 |
+
+| Model and cards | IDs compared | Quality IDs observed | Draft tokens accepted | Answer checks |
+| --- | ---: | ---: | ---: | ---: |
+| Glimmer Q4_K × 1 | 18,039 | 1,568 | 43.9% | Pass |
+| Glimmer Q4_K × 2 | 18,039 | 1,568 | 43.9% | Pass |
+| Glimmer Q4_K × 4 | 18,039 | 1,568 | 43.9% | Pass |
+
+The sections below describe the 19 December measurement.
 
 ## What the speeds measure
 

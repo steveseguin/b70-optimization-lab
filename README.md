@@ -119,14 +119,14 @@ Use `--strict-quality` to reject a fallback. Check `mode` and `kv` at `/health` 
 
 ### Glimmer 1.5 and DeepSeek Flash 1214
 
-**Source build · <!-- ARCANE_LIVE_DATA:START /native/date_utc -->2026-12-19<!-- ARCANE_LIVE_DATA:END --> UTC.** One chat at a time on 32 GiB B70s, greedy Lossless decoding, FP16 KV and no prompt reuse. We ran the same [12 tasks](repro/gemma4-26b-a4b-q8-b70/realistic-suite-v1.json) twice with the target alone and twice with a draft. Glimmer used low reasoning effort and DFlash-2 at depth 3. DeepSeek used chat mode without thinking, DSpark at depth 5 and MXFP8 Engram. DeepSeek layouts that stream experts from host memory or NVMe are [held](results/2026-12-19-glimmer-deepseek.md#checks) while an assisted fault is investigated.
+**Source build · <!-- ARCANE_LIVE_DATA:START /native/date_utc -->2026-12-20<!-- ARCANE_LIVE_DATA:END --> UTC.** One chat at a time on 32 GiB B70s, greedy Lossless decoding, FP16 KV and no prompt reuse. We ran the same [12 tasks](repro/gemma4-26b-a4b-q8-b70/realistic-suite-v1.json) twice with the target alone and twice with a draft. Glimmer used low reasoning effort and DFlash-2 at depth 3. DeepSeek used chat mode without thinking, DSpark at depth 5 and MXFP8 Engram. Glimmer was measured again on 20 December on a faster engine, with every output token, stop and draft count identical to the 19 December run; the DeepSeek row is from 19 December. DeepSeek layouts that stream experts from host memory or NVMe are [held](results/2026-12-19-glimmer-deepseek.md#checks) while an assisted fault is investigated.
 
 <!-- ARCANE_LIVE_DATA:START native -->
 | Model and weights | B70s | Read 512 | First token | Target only | With draft | Gain |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-19-arcane-lossless/muse_1_suite.json) | 1 | [486.0](data/2026-12-19-arcane-lossless/muse_1_quality.json) | 1,054 ms | 29.41 | 55.34 | +88.2% |
-| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-19-arcane-lossless/muse_2_suite.json) | 2 | [723.6](data/2026-12-19-arcane-lossless/muse_2_quality.json) | 708 ms | 42.22 | 69.24 | +64.0% |
-| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-19-arcane-lossless/muse_4_suite.json) | 4 | [906.5](data/2026-12-19-arcane-lossless/muse_4_quality.json) | 565 ms | 53.93 | 87.95 | +63.1% |
+| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_1_suite.json) | 1 | [488.1](data/2026-12-20-glimmer-lossless/muse_1_quality.json) | 1,049 ms | 31.54 | 63.19 | +100.4% |
+| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_2_suite.json) | 2 | [719.0](data/2026-12-20-glimmer-lossless/muse_2_quality.json) | 712 ms | 48.45 | 100.28 | +107.0% |
+| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_4_suite.json) | 4 | [901.7](data/2026-12-20-glimmer-lossless/muse_4_quality.json) | 568 ms | 66.36 | 131.92 | +98.8% |
 | [DeepSeek V4.1 Flash 1214 · UD-IQ2_XXS](data/2026-12-19-arcane-lossless/iq2_6_suite.json) | 6 | [234.9](data/2026-12-19-arcane-lossless/iq2_6_quality.json) | 2,180 ms | 32.26 | 48.55 | +50.5% |
 <!-- ARCANE_LIVE_DATA:END -->
 

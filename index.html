@@ -840,7 +840,7 @@ b70 run inkling-2-mini</pre></div>
 
 <section id="source-runs" aria-labelledby="source-title">
   <div class="wrap">
-    <p class="source-tag">Source build · <!-- ARCANE_LIVE_DATA:START /native/date_utc -->2026-12-19<!-- ARCANE_LIVE_DATA:END --> UTC</p>
+    <p class="source-tag">Source build · <!-- ARCANE_LIVE_DATA:START /native/date_utc -->2026-12-20<!-- ARCANE_LIVE_DATA:END --> UTC</p>
     <h2 id="source-title">Glimmer 1.5 and DeepSeek Flash 1214</h2>
     <p>How fast can one chat run on 32 GiB B70s? We timed 12 writing, coding and analysis tasks with fresh prompts in Lossless mode and FP16 KV. <strong>Speeds are in tokens per second.</strong> Each model name links to the runs behind that row.</p>
     <!-- ARCANE_LIVE_DATA:START native -->
@@ -849,31 +849,31 @@ b70 run inkling-2-mini</pre></div>
       <thead><tr><th scope="col">Model and weights</th><th scope="col">B70s</th><th scope="col">Read 512</th><th scope="col">First token</th><th scope="col">Target only</th><th scope="col">With draft</th><th scope="col">Gain</th></tr></thead>
       <tbody>
         <tr>
-          <th scope="row"><a href="data/2026-12-19-arcane-lossless/muse_1_suite.json" aria-label="Muse Glimmer 1.5 30B INT4 Q4_K, 1 B70, 12 tasks">Muse Glimmer 1.5 30B</a> <small>INT4 Q4_K</small></th>
+          <th scope="row"><a href="data/2026-12-20-glimmer-lossless/muse_1_suite.json" aria-label="Muse Glimmer 1.5 30B INT4 Q4_K, 1 B70, 12 tasks">Muse Glimmer 1.5 30B</a> <small>INT4 Q4_K</small></th>
           <td data-label="B70s">1</td>
-          <td data-label="Read 512"><a href="data/2026-12-19-arcane-lossless/muse_1_quality.json" aria-label="486.0, Muse Glimmer 1.5 30B INT4 Q4_K, 1 B70, prompt and answer checks">486.0</a></td>
-          <td data-label="First token">1,054 ms</td>
-          <td data-label="Target only">29.41</td>
-          <td data-label="With draft"><strong>55.34</strong></td>
-          <td data-label="Gain">+88.2%</td>
+          <td data-label="Read 512"><a href="data/2026-12-20-glimmer-lossless/muse_1_quality.json" aria-label="488.1, Muse Glimmer 1.5 30B INT4 Q4_K, 1 B70, prompt and answer checks">488.1</a></td>
+          <td data-label="First token">1,049 ms</td>
+          <td data-label="Target only">31.54</td>
+          <td data-label="With draft"><strong>63.19</strong></td>
+          <td data-label="Gain">+100.4%</td>
         </tr>
         <tr>
-          <th scope="row"><a href="data/2026-12-19-arcane-lossless/muse_2_suite.json" aria-label="Muse Glimmer 1.5 30B INT4 Q4_K, 2 B70s, 12 tasks">Muse Glimmer 1.5 30B</a> <small>INT4 Q4_K</small></th>
+          <th scope="row"><a href="data/2026-12-20-glimmer-lossless/muse_2_suite.json" aria-label="Muse Glimmer 1.5 30B INT4 Q4_K, 2 B70s, 12 tasks">Muse Glimmer 1.5 30B</a> <small>INT4 Q4_K</small></th>
           <td data-label="B70s">2</td>
-          <td data-label="Read 512"><a href="data/2026-12-19-arcane-lossless/muse_2_quality.json" aria-label="723.6, Muse Glimmer 1.5 30B INT4 Q4_K, 2 B70s, prompt and answer checks">723.6</a></td>
-          <td data-label="First token">708 ms</td>
-          <td data-label="Target only">42.22</td>
-          <td data-label="With draft"><strong>69.24</strong></td>
-          <td data-label="Gain">+64.0%</td>
+          <td data-label="Read 512"><a href="data/2026-12-20-glimmer-lossless/muse_2_quality.json" aria-label="719.0, Muse Glimmer 1.5 30B INT4 Q4_K, 2 B70s, prompt and answer checks">719.0</a></td>
+          <td data-label="First token">712 ms</td>
+          <td data-label="Target only">48.45</td>
+          <td data-label="With draft"><strong>100.28</strong></td>
+          <td data-label="Gain">+107.0%</td>
         </tr>
         <tr>
-          <th scope="row"><a href="data/2026-12-19-arcane-lossless/muse_4_suite.json" aria-label="Muse Glimmer 1.5 30B INT4 Q4_K, 4 B70s, 12 tasks">Muse Glimmer 1.5 30B</a> <small>INT4 Q4_K</small></th>
+          <th scope="row"><a href="data/2026-12-20-glimmer-lossless/muse_4_suite.json" aria-label="Muse Glimmer 1.5 30B INT4 Q4_K, 4 B70s, 12 tasks">Muse Glimmer 1.5 30B</a> <small>INT4 Q4_K</small></th>
           <td data-label="B70s">4</td>
-          <td data-label="Read 512"><a href="data/2026-12-19-arcane-lossless/muse_4_quality.json" aria-label="906.5, Muse Glimmer 1.5 30B INT4 Q4_K, 4 B70s, prompt and answer checks">906.5</a></td>
-          <td data-label="First token">565 ms</td>
-          <td data-label="Target only">53.93</td>
-          <td data-label="With draft"><strong>87.95</strong></td>
-          <td data-label="Gain">+63.1%</td>
+          <td data-label="Read 512"><a href="data/2026-12-20-glimmer-lossless/muse_4_quality.json" aria-label="901.7, Muse Glimmer 1.5 30B INT4 Q4_K, 4 B70s, prompt and answer checks">901.7</a></td>
+          <td data-label="First token">568 ms</td>
+          <td data-label="Target only">66.36</td>
+          <td data-label="With draft"><strong>131.92</strong></td>
+          <td data-label="Gain">+98.8%</td>
         </tr>
         <tr>
           <th scope="row"><a href="data/2026-12-19-arcane-lossless/iq2_6_suite.json" aria-label="DeepSeek V4.1 Flash 1214 UD-IQ2_XXS, 6 B70s, 12 tasks">DeepSeek V4.1 Flash 1214</a> <small>UD-IQ2_XXS</small></th>
@@ -887,11 +887,12 @@ b70 run inkling-2-mini</pre></div>
       </tbody>
     </table>
     <!-- ARCANE_LIVE_DATA:END -->
-    <p class="source-method">Glimmer 1.5 ran text only at low reasoning effort with up to three DFlash-2 proposals per step. DeepSeek ran in chat mode without thinking, with up to five DSpark proposals and MXFP8 Engram. DeepSeek layouts that stream experts from host memory or NVMe are held while an assisted fault is investigated.</p>
+    <p class="source-method">Glimmer 1.5 was measured again on 20 December on a faster engine, with every output token identical to the 19 December run. DeepSeek is from 19 December. Glimmer 1.5 ran text only at low reasoning effort with up to three DFlash-2 proposals per step. DeepSeek ran in chat mode without thinking, with up to five DSpark proposals and MXFP8 Engram. DeepSeek layouts that stream experts from host memory or NVMe are held while an assisted fault is investigated.</p>
     <p class="source-method">Reading and time to first token use a separate 512-token prompt with the draft loaded. Reply speed covers the first 100 generated tokens, including reasoning and control tokens. We give six task types equal weight, then average two runs.</p>
     <p class="source-links">
       <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md">Lab replay and checks →</a>
-      <a href="data/2026-12-19-arcane-lossless/identity.json">Build and weights</a>
+      <a href="data/2026-12-20-glimmer-lossless/identity.json">Glimmer build and weights</a>
+      <a href="data/2026-12-19-arcane-lossless/identity.json">DeepSeek build and weights</a>
       <a href="data/arcane-live-benchmarks.json">Benchmark data</a>
     </p>
   </div>
