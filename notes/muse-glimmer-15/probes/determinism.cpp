@@ -1,6 +1,6 @@
 // Diagnostic only: is a Glimmer target pass bitwise repeatable on several cards?
-// Prefills a synthetic prompt, records the logits of a serial row and a 4-row
-// verify pass at the same position, then repeats both passes (with a drafter
+// Prefills a synthetic prompt, records the logits of widths 1..8
+// at the same position, then repeats each pass (with a drafter
 // proposal in between, as in assisted decoding) and compares every logit bit.
 // Usage: determ TARGET DRAFT CARDS ITER [PROMPT_ROWS=600] [PROPOSE=1]
 #define ARCANE_MUSE_TEST_PROBE
@@ -17,7 +17,6 @@
 namespace b70 {
 struct MuseGlimmerProbe {
     static int run(MuseGlimmerGraph& g, int n_prompt, int iters, bool propose) {
-        auto& q = g.devs_[0].q;
         const int V = g.cfg_.vocab_size;
         std::vector<int32_t> ids(static_cast<size_t>(n_prompt), 0);
         for (int i = 0; i < n_prompt; ++i) ids[size_t(i)] = 1000 + int((int64_t(i) * 7919) % 150000);
@@ -28,22 +27,28 @@ struct MuseGlimmerProbe {
             cur = g.forward_chunk(ids.data() + off, n, off + n == n_prompt);
         }
         std::printf("PROMPT rows=%d pos=%d first=%d tp=%zu\n", n_prompt, g.pos_, cur, g.devs_.size());
-        int32_t in[8] = {cur, 1203, 4417, 30}, out[8], drafts[8];
+        int32_t in[8] = {cur, 1203, 4417, 30, 701, 8152, 3290, 224}, out[8], drafts[8];
         std::vector<float> ref[9], got(size_t(8) * V);
         int32_t ref_out[9][8];
         auto pass = [&](int M, std::vector<float>& dst, int32_t* picks) {
             g.forward(in, M, M, picks);
             dst.resize(size_t(M) * V);
-            q.memcpy(dst.data(), g.logits_, dst.size() * sizeof(float)).wait_and_throw();
+            g.copy_last_logits(dst.data(), M);
         };
-        const int widths[] = {1, 4};
-        for (int M : widths) pass(M, ref[M], ref_out[M]);
+        bool split[9]{};
+        for (int M = 1; M <= 8; ++M) {
+            pass(M, ref[M], ref_out[M]);
+            split[M] = g.last_forward_used_split_head();
+            std::printf("HEAD M=%d path=%s logits=%zu\n", M, split[M] ? "split" : "full", ref[M].size());
+        }
         long bad = 0, checked = 0;
         const auto t0 = std::chrono::steady_clock::now();
         for (int it = 0; it < iters; ++it) {
-            for (int M : widths) {
+            for (int M = 1; M <= 8; ++M) {
                 if (propose && g.assistant_) g.assistant_->propose(g.pos_, cur, 3, drafts);
                 pass(M, got, out);
+                if (g.last_forward_used_split_head() != split[M])
+                    throw std::runtime_error("Head path changed for M=" + std::to_string(M));
                 checked += long(M) * V;
                 if (std::memcmp(got.data(), ref[M].data(), size_t(M) * V * sizeof(float)) ||
                     std::memcmp(out, ref_out[M], size_t(M) * sizeof(int32_t))) {
@@ -67,7 +72,7 @@ struct MuseGlimmerProbe {
                 std::fflush(stdout);
             }
         }
-        std::printf("DETERM_DONE bad=%ld of %d passes\n", bad, 2 * iters);
+        std::printf("DETERM_DONE bad=%ld of %ld passes\n", bad, 8L * iters);
         return bad ? 2 : 0;
     }
 };
@@ -80,6 +85,7 @@ int main(int argc, char** argv) try {
     for (std::string c; std::getline(ss, c, ',');) cards.push_back(std::stoi(c));
     const int iters = std::stoi(argv[4]);
     const int rows = argc > 5 ? std::stoi(argv[5]) : 600;
+    if (iters < 1 || rows < 1 || rows > 12288 - 8) throw std::invalid_argument("Invalid iterations or prompt length");
     const bool propose = argc > 6 ? std::stoi(argv[6]) != 0 : true;
     b70::GGUFFile model(argv[1]), draft(argv[2], b70::GGUFFile::SingleFileOnly{});
     b70::MuseGlimmerGraph graph(model, cards, 12288, false, 1, &draft, 3);

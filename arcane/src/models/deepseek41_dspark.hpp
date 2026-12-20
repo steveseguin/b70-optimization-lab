@@ -436,13 +436,18 @@ public:
                     if (!iquant_detail::device_lut(dev.q)) throw std::bad_alloc();
             load(jobs);
             if (embed_host_) stage_mask_rows();
-            reset(devs_[size_t(owner_rank_)].q);
-            devs_[size_t(owner_rank_)].q.wait_and_throw();
+            auto& q = devs_[size_t(owner_rank_)].q;
+            reset(q);
+            q.wait_and_throw();
+            host_packet_.resize(dsv41_ep::ep6_router_packet_bytes(size_t(kBlockMax) * kTopK));
+            if (b70::env_flag("B70_DSV41_PINNED_READBACK", true)) {
+                packet_pinned_ = sycl::malloc_host<std::byte>(host_packet_.size(), q);
+                if (!packet_pinned_) throw std::bad_alloc();
+            }
         } catch (...) {
             free();
             throw;
         }
-        host_packet_.resize(dsv41_ep::ep6_router_packet_bytes(size_t(kBlockMax) * kTopK));
         live_ = true;
         size_t peers = 0;
         for (int r = 0; r < n_ranks_; ++r) peers = r == owner_rank_ ? peers : std::max(peers, bytes_[size_t(r)]);
@@ -476,9 +481,14 @@ public:
         release_q8p_shadow();
         for (int r = 0; r < kMaxRanks && size_t(r) < devs_.size(); ++r) {
             auto& owned = owned_[size_t(r)];
-            if (owned.empty()) continue;
+            const bool owns_packet = r == owner_rank_ && packet_pinned_;
+            if (owned.empty() && !owns_packet) continue;
             auto& q = devs_[size_t(r)].q;
             try { q.wait(); } catch (...) {}
+            if (owns_packet) {
+                try { sycl::free(packet_pinned_, q); } catch (...) {}
+                packet_pinned_ = nullptr;
+            }
             for (void* p : owned) {
                 try { sycl::free(p, q); } catch (...) {}
             }
@@ -1410,6 +1420,15 @@ private:
                                       nullptr, b70::env_flag("B70_DSV41_FAST_F32_MATMUL", true), fast_f32_gemm_);
         dsv41::launch_dsv41_route_topk(q, L_.router_logits, st.exp_probs_b, ids, w, B_, dsv41_dspark::kExperts,
                                        kTopK, w_scale_, 1e-20f);
+        const auto read_packet = [&] {
+            if (packet_pinned_) {
+                dsv41_ep::read_ep6_router_packet_pinned(q, L_.route_packet, packet_pinned_, host_ids_.data(),
+                                                        host_w_.data(), slots);
+            } else {
+                dsv41_ep::read_ep6_router_packet(q, L_.route_packet, host_packet_.data(), host_ids_.data(),
+                                                 host_w_.data(), slots);
+            }
+        };
         const auto shared = [&] {
             if (!try_dual_shexp(q, st)) {
                 project_dense(q, st.sh_gate, L_.cur, L_.sh_g, B_, dense_xmx_);
@@ -1420,8 +1439,7 @@ private:
         };
         if (!comm6_) {
             // EP-N: the shared expert finishes before the combine reads it (same queue, same order of sums).
-            dsv41_ep::read_ep6_router_packet(q, L_.route_packet, host_packet_.data(), host_ids_.data(),
-                                             host_w_.data(), slots);
+            read_packet();
             // Wave-23G: shared() runs inside the exchange after norm_x left the owner (on_owner_after_fanout), so
             // it overlaps the peers' routed experts; it is still enqueued on q before the owner's combine.
             const auto plan = commn_->exchange_dspark(
@@ -1464,8 +1482,7 @@ private:
             return;
         }
         comm_.try_enqueue_preexport_x(kOwner, L_.cur, B_);
-        dsv41_ep::read_ep6_router_packet(q, L_.route_packet, host_packet_.data(), host_ids_.data(), host_w_.data(),
-                                         slots);
+        read_packet();
         if (!overlap) shared();
         const auto plan = comm_.exchange_dspark_ep6(
             kOwner, B_, L_.cur, host_ids_.data(), host_w_.data(),
@@ -1559,6 +1576,7 @@ private:
     std::array<std::vector<void*>, kMaxRanks> owned_{};
     std::array<size_t, kMaxRanks> bytes_{};
     std::vector<std::byte> host_packet_;
+    std::byte* packet_pinned_ = nullptr;
     std::array<int32_t, size_t(kBlockMax) * kTopK> host_ids_{};
     std::array<float, size_t(kBlockMax) * kTopK> host_w_{};
     TokConf host_tc_{};

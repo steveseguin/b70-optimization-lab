@@ -264,11 +264,11 @@ class NativeWorkerTests(unittest.TestCase):
                 self.native.build(root)
 
     def test_hold_never_interpolates(self):
-        row = dict(self.report["rows"][0], assisted_tok_s=None, serial_tok_s=None, gain_pct=None, answers_pass=True,
-                   full_window=False)
+        row = dict(self.report["rows"][0], assisted_tok_s=None, full_reply_tok_s=None, serial_tok_s=None,
+                   gain_pct=None, answers_pass=True, full_window=False)
         for is_html in (False, True):
             rendered = self.native.table({"rows": [row]}, is_html)
-            self.assertEqual(rendered.count("—"), 3)
+            self.assertEqual(rendered.count("—"), 4)
             self.assertNotIn("None", rendered)
             self.assertIn("before 100 tokens", rendered)
             held = self.native.table({"rows": [dict(row, answers_pass=False)]}, is_html)

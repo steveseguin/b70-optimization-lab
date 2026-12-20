@@ -3081,10 +3081,21 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             used = max(per_rank_used) if per_rank_used is not None else peak_target + peak_dspark
         else:
             weight = (weights + n - 1) // n if weights else None
+            rank_extras = extras
             if backend == "b70-universal" and arch == "muse-glimmer":
                 weight = _muse_peak_weight_bytes(n)
+                if n > 1 and draft["path"] and not (os.environ.get("B70_MUSE_DRAFT_SPLIT") == "0"):
+                    # Split DFlash-2 only shards Q/O/FFN weights across TP ranks. K/V, FC, conv and
+                    # norms (~386 MB) are replicated per card, selector tensors (~210 MB) stay on
+                    # rank 0, and KV ring/taps/scratch are replicated per card.
+                    d_bytes = Path(draft["path"]).stat().st_size
+                    d_kv_taps = 5 * 2 * 4096 * 1024 * 2 + 5 * 256 * 6656 * 4 + (8 << 20)
+                    d_repl = min(d_bytes, 386_000_000)
+                    d_rank0 = min(max(0, d_bytes - d_repl), 211_000_000)
+                    d_sharded = max(0, d_bytes - d_repl - d_rank0)
+                    rank_extras = (extras - d_bytes - d_kv_taps) + d_repl + d_rank0 + (d_sharded + n - 1) // n + d_kv_taps
             kv = _kv_rank_bytes(dims, ctx, n, dtype)
-            used = (weight or 0) + (kv or 0) + extras
+            used = (weight or 0) + (kv or 0) + rank_extras
         estimates[n] = (weight, kv, used)
     if dsv41 and per_rank_used is not None and opts.cards and len(group) == DEEPSEEK41_EP_CARDS:
         fits_ep6 = all(per_rank_used[r] <= int(group[r].safe_vram_gib(ram) * _GIB)

@@ -70,7 +70,7 @@ The rule's ranges and growth steps were not tuned beyond the two tried. Any rule
 
 ## Evidence and patches
 
-The [record](../data/2026-12-20-muse-glimmer-15-draft-depth.json) holds every run of both short-prompt comparisons: output digests, prompt reading, speeds and draft counters per prompt. The [suite folder](../data/2026-12-20-glimmer-adaptive-depth/identity.json) pins the adaptive suite's engine, weights, scripts and reports, including per-task token arrival times and draft counters. The fixed-depth suite it is compared with is in [the 20 December folder](../data/2026-12-20-glimmer-lossless/identity.json).
+The [record](../data/2026-12-20-muse-glimmer-15-draft-depth.json) holds every run of both short-prompt comparisons (output digests, prompt reading, speeds and draft counters per prompt) plus the compact `adaptive_depth_suite_summary` extracted from the rejected adaptive-depth twelve-task run. The fixed-depth suite it is compared with is in [the 20 December folder](../data/2026-12-20-glimmer-lossless/identity.json).
 
 ## When to revisit
 

@@ -71,7 +71,7 @@ struct MuseGlimmerProbe {
             std::printf("PROPOSE k=%d ms=%.3f\n", k, median_ms(reps, f));
         }
         for (int k : {3}) {
-            g.spec_k_ = k;
+            g.set_fixed_spec_depth(k);
             g.reset();
             cur = g.forward_chunk(ids.data(), n_prompt, true);
             std::vector<int32_t> o;

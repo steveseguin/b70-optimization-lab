@@ -34,14 +34,15 @@
 //   exporting never exports a SYCL USM pool), waits (producer-ready), then the reader copies from its IPC import
 //   and waits (reader-done) before the phase is reused.
 //
-// Memory rules: host staging is ordinary 4096-byte aligned pageable RAM (b70::PageAlignedBuffer) only. ZERO
-// sycl::malloc_host, ZERO mlock. Every pageable copy is followed by its own wait (NEO 26.44 event-chained
+// Collective staging uses ordinary 4096-byte aligned pageable RAM (b70::PageAlignedBuffer). The separate
+// router readback can use pinned USM. Every pageable copy is followed by its own wait (NEO 26.44 event-chained
 // pageable copies can hang). IPC export handles are never put, and since zeMemFree closes NEO's internal
 // dma-buf FD without evicting NEO's FD-keyed importer cache, release() parks retired FD slots on /dev/null
 // (capped at 128 FDs/process) while allocate_and_connect() verifies a per-instance monotonic atomic tag.
 
 #include "platform.hpp"
 #include "dsv41_ep_p2p_policy.hpp"
+#include "pinned_host_store.hpp"
 
 #include <algorithm>
 #include <array>
@@ -189,26 +190,55 @@ constexpr size_t ep6_router_packet_bytes(size_t slots) noexcept {
 }
 static_assert(sizeof(int32_t) % alignof(float) == 0);
 
-template <class Queue>
-void read_ep6_router_packet(Queue& q, const std::byte* device, std::byte* pageable,
-                            int32_t* ids, float* weights, size_t slots) {
-    if constexpr (requires { q.is_in_order(); }) {
+template <bool Pinned, class Queue>
+void read_ep6_router_packet_impl(Queue& q, const std::byte* device, std::byte* staging,
+                                 int32_t* ids, float* weights, size_t slots) {
+    if constexpr (Pinned || requires { q.is_in_order(); }) {
         if (!q.is_in_order()) throw std::invalid_argument("read_ep6_router_packet: queue must be in-order");
     }
     if (!slots || slots > SIZE_MAX / (sizeof(int32_t) + sizeof(float)) ||
-        !device || !pageable || !ids || !weights)
+        !device || !staging || !ids || !weights)
         throw std::invalid_argument("read_ep6_router_packet: invalid slot count or null pointer");
     const size_t ids_bytes = ep6_router_id_bytes(slots);
     const size_t w_bytes = slots * sizeof(float);
     const size_t packet_bytes = ids_bytes + w_bytes;
-    if (ranges_overlap_bytes(pageable, packet_bytes, ids, ids_bytes) ||
-        ranges_overlap_bytes(pageable, packet_bytes, weights, w_bytes) ||
+    if (ranges_overlap_bytes(staging, packet_bytes, ids, ids_bytes) ||
+        ranges_overlap_bytes(staging, packet_bytes, weights, w_bytes) ||
         ranges_overlap_bytes(ids, ids_bytes, weights, w_bytes))
         throw std::invalid_argument("read_ep6_router_packet: overlapping host destination buffers");
-    q.memcpy(pageable, device, packet_bytes);
-    q.wait_and_throw();
-    std::memcpy(ids, pageable, ids_bytes);
-    std::memcpy(weights, pageable + ids_bytes, w_bytes);
+    if constexpr (Pinned) {
+        if (ranges_overlap_bytes(device, packet_bytes, staging, packet_bytes) ||
+            ranges_overlap_bytes(device, packet_bytes, ids, ids_bytes) ||
+            ranges_overlap_bytes(device, packet_bytes, weights, w_bytes))
+            throw std::invalid_argument("read_ep6_router_packet_pinned: overlapping source and destination");
+#ifdef B70_SHARED_HOST_ONLY
+        // Model the kernel's alignment and completion contract with a delayed host copy.
+        if ((reinterpret_cast<uintptr_t>(device) | reinterpret_cast<uintptr_t>(staging)) & 3u)
+            throw std::invalid_argument("read_ep6_router_packet_pinned: unaligned packet");
+        q.memcpy(staging, device, packet_bytes);
+        q.wait_and_throw();
+#else
+        b70::store_words_to_pinned_host(q, device, staging, packet_bytes);
+#endif
+    } else {
+        q.memcpy(staging, device, packet_bytes);
+        q.wait_and_throw();
+    }
+    std::memcpy(ids, staging, ids_bytes);
+    std::memcpy(weights, staging + ids_bytes, w_bytes);
+}
+
+template <class Queue>
+void read_ep6_router_packet(Queue& q, const std::byte* device, std::byte* pageable,
+                            int32_t* ids, float* weights, size_t slots) {
+    read_ep6_router_packet_impl<false>(q, device, pageable, ids, weights, slots);
+}
+
+// Pinned storage belongs to the producer queue's context and holds one full packet.
+template <class Queue>
+void read_ep6_router_packet_pinned(Queue& q, const std::byte* device, std::byte* pinned,
+                                   int32_t* ids, float* weights, size_t slots) {
+    read_ep6_router_packet_impl<true>(q, device, pinned, ids, weights, slots);
 }
 
 // Caller serializes records. Native int32 header followed by global expert IDs

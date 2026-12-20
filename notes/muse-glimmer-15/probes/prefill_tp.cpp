@@ -54,7 +54,7 @@ struct MuseGlimmerProbe {
             std::printf("ROWS=%d forward_ms=%.3f commit_ms=%.3f\n", n, fw[fw.size() / 2], cm[cm.size() / 2]);
         }
         // A/B pattern: prompt (256 + 44 rows), 200 generated tokens, reset, repeat.
-        g.spec_k_ = 3;
+        g.set_fixed_spec_depth(3);
         for (int cycle = 0; cycle < 4; ++cycle) {
             g.reset();
             const auto t0 = clk::now();

@@ -845,8 +845,8 @@ b70 run inkling-2-mini</pre></div>
     <p>How fast can one chat run on 32 GiB B70s? We timed 12 writing, coding and analysis tasks with fresh prompts in Lossless mode and FP16 KV. <strong>Speeds are in tokens per second.</strong> Each model name links to the runs behind that row.</p>
     <!-- ARCANE_LIVE_DATA:START native -->
     <table class="source-table">
-      <caption class="visually-hidden">Native Lossless results. Reading and generation in tokens per second. First token in milliseconds. Each model links to the 12 prompt results.</caption>
-      <thead><tr><th scope="col">Model and weights</th><th scope="col">B70s</th><th scope="col">Read 512</th><th scope="col">First token</th><th scope="col">Target only</th><th scope="col">With draft</th><th scope="col">Gain</th></tr></thead>
+      <caption class="visually-hidden">Native Lossless results. Reading and generation in tokens per second. First token in milliseconds. 1st 100 uses the first 99 intervals; Full reply pools every generated token. Each model links to the 12 prompt results.</caption>
+      <thead><tr><th scope="col">Model and weights</th><th scope="col">B70s</th><th scope="col">Read 512</th><th scope="col">First token</th><th scope="col">Target only</th><th scope="col">1st 100</th><th scope="col">Full reply</th><th scope="col">Gain</th></tr></thead>
       <tbody>
         <tr>
           <th scope="row"><a href="data/2026-12-20-glimmer-lossless/muse_1_suite.json" aria-label="Muse Glimmer 1.5 30B INT4 Q4_K, 1 B70, 12 tasks">Muse Glimmer 1.5 30B</a> <small>INT4 Q4_K</small></th>
@@ -854,7 +854,8 @@ b70 run inkling-2-mini</pre></div>
           <td data-label="Read 512"><a href="data/2026-12-20-glimmer-lossless/muse_1_quality.json" aria-label="488.1, Muse Glimmer 1.5 30B INT4 Q4_K, 1 B70, prompt and answer checks">488.1</a></td>
           <td data-label="First token">1,049 ms</td>
           <td data-label="Target only">31.54</td>
-          <td data-label="With draft"><strong>63.19</strong></td>
+          <td data-label="1st 100"><strong>63.19</strong></td>
+          <td data-label="Full reply"><strong>48.51</strong></td>
           <td data-label="Gain">+100.4%</td>
         </tr>
         <tr>
@@ -863,7 +864,8 @@ b70 run inkling-2-mini</pre></div>
           <td data-label="Read 512"><a href="data/2026-12-20-glimmer-lossless/muse_2_quality.json" aria-label="719.0, Muse Glimmer 1.5 30B INT4 Q4_K, 2 B70s, prompt and answer checks">719.0</a></td>
           <td data-label="First token">712 ms</td>
           <td data-label="Target only">48.45</td>
-          <td data-label="With draft"><strong>100.28</strong></td>
+          <td data-label="1st 100"><strong>100.28</strong></td>
+          <td data-label="Full reply"><strong>76.89</strong></td>
           <td data-label="Gain">+107.0%</td>
         </tr>
         <tr>
@@ -872,7 +874,8 @@ b70 run inkling-2-mini</pre></div>
           <td data-label="Read 512"><a href="data/2026-12-20-glimmer-lossless/muse_4_quality.json" aria-label="901.7, Muse Glimmer 1.5 30B INT4 Q4_K, 4 B70s, prompt and answer checks">901.7</a></td>
           <td data-label="First token">568 ms</td>
           <td data-label="Target only">66.36</td>
-          <td data-label="With draft"><strong>131.92</strong></td>
+          <td data-label="1st 100"><strong>131.92</strong></td>
+          <td data-label="Full reply"><strong>101.94</strong></td>
           <td data-label="Gain">+98.8%</td>
         </tr>
         <tr>
@@ -881,14 +884,15 @@ b70 run inkling-2-mini</pre></div>
           <td data-label="Read 512"><a href="data/2026-12-19-arcane-lossless/iq2_6_quality.json" aria-label="234.9, DeepSeek V4.1 Flash 1214 UD-IQ2_XXS, 6 B70s, prompt and answer checks">234.9</a></td>
           <td data-label="First token">2,180 ms</td>
           <td data-label="Target only">32.26</td>
-          <td data-label="With draft"><strong>48.55</strong></td>
+          <td data-label="1st 100"><strong>48.55</strong></td>
+          <td data-label="Full reply"><strong>45.91</strong></td>
           <td data-label="Gain">+50.5%</td>
         </tr>
       </tbody>
     </table>
     <!-- ARCANE_LIVE_DATA:END -->
     <p class="source-method">Glimmer 1.5 was measured again on 20 December on a faster engine, with every output token identical to the 19 December run. DeepSeek is from 19 December. Glimmer 1.5 ran text only at low reasoning effort with up to three DFlash-2 proposals per step. DeepSeek ran in chat mode without thinking, with up to five DSpark proposals and MXFP8 Engram. DeepSeek layouts that stream experts from host memory or NVMe are held while an assisted fault is investigated.</p>
-    <p class="source-method">Reading and time to first token use a separate 512-token prompt with the draft loaded. Reply speed covers the first 100 generated tokens, including reasoning and control tokens. We give six task types equal weight, then average two runs.</p>
+    <p class="source-method">Reading and time to first token use a separate 512-token prompt with the draft loaded. <strong>1st 100</strong> covers the first 99 token intervals (median of six task classes averaged over two runs); <strong>Full reply</strong> pools every generated token interval across all twelve tasks (including reasoning and control tokens). For DeepSeek Balanced mode (up to 107.5 tok/s / 1,658.9 P8192) and 1&times;&ndash;6&times; offload scaling, see <a href="#deepseek-v41-highlight">DeepSeek-V4.1-Flash-1214 below</a>.</p>
     <p class="source-links">
       <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md">Lab replay and checks →</a>
       <a href="data/2026-12-20-glimmer-lossless/identity.json">Glimmer build and weights</a>
@@ -977,7 +981,7 @@ b70 run inkling-2-mini</pre></div>
         <h3>Room for more context</h3>
         <ul>
           <li><strong>Qwen4</strong> uses hardware-MMU paged KV in 2 MiB pages. The lab checked 128K on four cards and 262,144 tokens (about 262K) on one. These are configured limits.</li>
-          <li><strong>DeepSeek Flash 1214</strong> fits its IQ2 backbone on six B70s. With fewer cards, or with Q3, use fast NVMe for the experts that don’t fit. Both use a separate Engram file. <a href="#source-runs">Compare card counts</a> or see the <a href="docs/release-notes/arcane-v2.3-universal.md">v2.3 release tests</a>.</li>
+          <li><strong>DeepSeek-V4.1-Flash-1214 (748B, 1&times;&ndash;8&times; B70 3-tier offload, <a href="docs/release-notes/arcane-v2.3-universal.md">v2.3-universal</a>)</strong> reaches <strong>62.9 tok/s Lossless 0-ULP</strong> (76.2 code / 70.1 math / 42.4 prose, 320.5 P4096) and <strong>97.6 tok/s Balanced</strong> (124.4 code / 110.4 math, <strong>1,658.9 P8192</strong>, FP16 KV) at 32K on 6&times; B70 with <strong>Unsloth UD-IQ2_XXS (v3.1)</strong> + <code>--ple MXFP8</code> + <code>DDTree</code> + <code>dspark-Q8_0</code> (<a href="docs/release-notes/arcane-v2.2m-deepseek41-1214-r4-lean-dec-bal-nogo-282-receipts.json">Wave-22M</a>), and scales across 1&times;&ndash;6&times; &amp; asymmetric B70s via VRAM / host-RAM / <code>O_DIRECT</code> NVMe offload (<a href="docs/release-notes/arcane-v2.2w-deepseek41-stage3-formats-ep135-asym-503-508-receipts.json">Waves 22V&ndash;22W</a>: 6&times; 67.8/107.5, 5&times; 59.0/83.2, 4&times; 54.2/66.4, 3&times; 21.9/23.8, asym 14.5/14.9, 2&times; 9.25/9.36, 1&times; 3.91 code). Also runs 262.9 GiB <strong>UD-Q3_K_XL</strong> on 6&times; (<strong>36.6 Lossless</strong> [50.3 code] / <strong>36.3 Balanced</strong> [62.5 code]; 124.6 P512 on combined <code>.xeh</code>) &amp; 4&times; (6.95/6.91, <a href="docs/release-notes/arcane-v2.3a-deepseek41-1214-ud-q3-k-xl-live-6x-4x-receipts.json">Wave-23A</a>), <code>GSQ-RCO-IQ2_XXS</code> (57.2/99.9), <code>AD-IQ1_M</code>, the 10-quant Unsloth ladder, 7 Engram formats, <code>--lookup 1..5</code>, and <code>mmproj-BF16</code> vision. <em>(Streamed-expert Lossless 12-task certification is pending re-run of the Wave-24A pinned kernel-store router readback fix; see <a href="#source-runs">resident 6&times; row</a>.)</em></li>
           <li><strong>DeepSeek-Coder-V2-Lite</strong> (<code>deepseek2</code>) is also supported on 1&times; B70 via FlashMLA.</li>
           <li><a href="#long-tasks"><strong>ctxkeeper</strong></a> keeps older turns searchable outside the live window.</li>
         </ul>

@@ -79,6 +79,12 @@ def verified_answer(row):
     return True
 
 
+def full_reply_rate(run):
+    dt = sum((r["last_token_ns"] - r["token_arrival_ns"][0]) / 1e9 for r in run["rows"] if r["completion_tokens"] > 1)
+    nt = sum(r["completion_tokens"] - 1 for r in run["rows"] if r["completion_tokens"] > 1)
+    return nt / dt if dt > 0 and nt > 0 else None
+
+
 def score(run, prompts, inputs, stops, baseline):
     rows = run["rows"]
     require([r["prompt_id"] for r in rows] == list(prompts), "Incomplete or reordered prompt set")
@@ -155,6 +161,7 @@ def layout(root, key, identity, tasks, baseline, checks, folder=None):
                         "Unverified NVMe path")
     speeds = [score(run, identity["classes"], suite["input_ids"], suite["stops"], baseline)
               for run in suite["runs"]]
+    full_speeds = [full_reply_rate(run) for run in suite["runs"]]
     comparisons = sum(len(r["output_ids"]) for run in suite["runs"][1:] for r in run["rows"])
     prefill, latency, answers = [], [], []
     require(quality["expected"] == ANSWERS, "Wrong answer key")
@@ -190,15 +197,18 @@ def layout(root, key, identity, tasks, baseline, checks, folder=None):
             latency.append(first["ttft_ms"])
     passed = all(answers)
     require(passed is quality["passed"], "Inconsistent answer checks")
-    serial = draft = gain = None
+    serial = draft = full_draft = gain = None
     if passed and None not in speeds:
         serial, draft = mean((speeds[0], speeds[3])), mean(speeds[1:3])
+        if None not in full_speeds:
+            full_draft = mean(full_speeds[1:3])
         gain = 100 * (draft / serial - 1)
     return dict(id=key, model=name, quant=quant, cards=n, offload=offload, depth=depth,
                 date_utc=suite["started_utc"][:10], source_head=suite["source_head"], engine_sha256=suite["engine_sha256"],
                 suite=str(paths[0]), suite_sha256=digest(raw[0]), quality=str(paths[1]), quality_sha256=digest(raw[1]),
                 ids_compared=comparisons, answers_pass=passed, full_window=None not in speeds,
-                prefill_tok_s=mean(prefill), ttft_ms=mean(latency), serial_tok_s=serial, assisted_tok_s=draft, gain_pct=gain)
+                prefill_tok_s=mean(prefill), ttft_ms=mean(latency), serial_tok_s=serial, assisted_tok_s=draft,
+                full_reply_tok_s=full_draft, gain_pct=gain)
 
 
 def build(root):
@@ -238,16 +248,17 @@ def build(root):
 
 
 def table(data, is_html):
-    columns = ["Model and weights", "B70s", "Read 512", "First token", "Target only", "With draft", "Gain"]
+    columns = ["Model and weights", "B70s", "Read 512", "First token", "Target only", "1st 100", "Full reply", "Gain"]
     rows = data["rows"]
     if is_html:
         headers = "".join(f'<th scope="col">{c}</th>' for c in columns)
         result = ['<table class="source-table">',
                   '  <caption class="visually-hidden">Native Lossless results. Reading and generation in tokens per second. '
-                  'First token in milliseconds. Each model links to the 12 prompt results.</caption>',
+                  'First token in milliseconds. 1st 100 uses the first 99 intervals; Full reply pools every generated token. '
+                  'Each model links to the 12 prompt results.</caption>',
                   f'  <thead><tr>{headers}</tr></thead>', '  <tbody>']
     else:
-        result = ["| " + " | ".join(columns) + " |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        result = ["| " + " | ".join(columns) + " |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for r in rows:
         label = f'{r["model"]} · {r["quant"]}'
         count = str(r["cards"])
@@ -257,9 +268,10 @@ def table(data, is_html):
         if not r["answers_pass"]:
             metrics[1:] = ["Held", "—"]
         if r["gain_pct"] is None:
-            metrics += ["—", "—", "—"]
+            metrics += ["—", "—", "—", "—"]
         else:
-            metrics += [f'{r["serial_tok_s"]:.2f}', f'{r["assisted_tok_s"]:.2f}', f'{r["gain_pct"]:+.1f}%']
+            full_s = f'{r["full_reply_tok_s"]:.2f}' if r.get("full_reply_tok_s") is not None else "—"
+            metrics += [f'{r["serial_tok_s"]:.2f}', f'{r["assisted_tok_s"]:.2f}', full_s, f'{r["gain_pct"]:+.1f}%']
         if is_html:
             name = html.escape(r["model"])
             quant = html.escape(r["quant"])
@@ -270,7 +282,7 @@ def table(data, is_html):
             for col, value in zip(columns[1:], metrics, strict=True):
                 if col == "Read 512":
                     value = f'<a href="{r["quality"]}" aria-label="{value}, {layout}, prompt and answer checks">{value}</a>'
-                if col == "With draft":
+                if col in ("1st 100", "Full reply"):
                     value = f'<strong>{value}</strong>'
                 result.append(f'      <td data-label="{col}">{value}</td>')
             result.append('    </tr>')

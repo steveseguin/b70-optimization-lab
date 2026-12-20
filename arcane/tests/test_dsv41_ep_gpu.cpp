@@ -225,6 +225,8 @@ void test_router_packet() {
         const void* src = nullptr;
         size_t bytes = 0;
         int copies = 0, waits = 0;
+        bool ordered = true;
+        bool is_in_order() const { return ordered; }
         void memcpy(void* d, const void* s, size_t n) {
             CHECK(dst == nullptr);
             dst = d;
@@ -267,6 +269,21 @@ void test_router_packet() {
         CHECK(std::all_of(host.begin() + q.bytes, host.end(), [&](auto b) { return b == poison; }));
         CHECK(std::all_of(ids.begin() + slots, ids.end(), [](auto id) { return id == -1; }));
         CHECK(std::all_of(weights.begin() + slots, weights.end(), [](auto w) { return w == -987.0f; }));
+#ifdef B70_SHARED_HOST_ONLY
+        // Poison all three destinations again so the pageable result cannot mask an early unpack.
+        std::fill(host.begin(), host.end(), poison);
+        std::fill(ids.begin(), ids.end(), -1);
+        std::fill(weights.begin(), weights.end(), -987.0f);
+        DelayedCopy pinned;
+        read_ep6_router_packet_pinned(pinned, device.data(), host.data(), ids.data(), weights.data(), slots);
+        CHECK(pinned.copies == 1 && pinned.waits == 1 && pinned.bytes == ep6_router_packet_bytes(slots));
+        CHECK(!std::memcmp(host.data(), device.data(), pinned.bytes));
+        CHECK(!std::memcmp(ids.data(), expected.data(), offset));
+        CHECK(!std::memcmp(weights.data(), bits.data(), slots * sizeof(float)));
+        CHECK(std::all_of(host.begin() + pinned.bytes, host.end(), [&](auto b) { return b == poison; }));
+        CHECK(std::all_of(ids.begin() + slots, ids.end(), [](auto id) { return id == -1; }));
+        CHECK(std::all_of(weights.begin() + slots, weights.end(), [](auto w) { return w == -987.0f; }));
+#endif
     }
     DelayedCopy q;
     for (size_t bad : {size_t{0}, SIZE_MAX}) {
@@ -281,7 +298,39 @@ void test_router_packet() {
         }));
     }
     CHECK(q.copies == 0 && q.waits == 0);
-    std::printf("EP6 router readback: 8 active chunks, exact bytes and single waited copy\n");
+    std::printf("EP6 router readback: 6 active chunks, exact bytes and single waited copy\n");
+#ifdef B70_SHARED_HOST_ONLY
+    auto* d = device.data();
+    auto* p = host.data();
+    auto* i = ids.data();
+    auto* w = weights.data();
+    const auto reject = [&](const std::byte* src, std::byte* staging, int32_t* out_ids, float* out_w,
+                            size_t slots = 2) {
+        CHECK(throws<std::invalid_argument>([&] {
+            read_ep6_router_packet_pinned(q, src, staging, out_ids, out_w, slots);
+        }));
+        CHECK(q.copies == 0 && q.waits == 0);
+    };
+    reject(nullptr, p, i, w);
+    reject(d, nullptr, i, w);
+    reject(d, p, nullptr, w);
+    reject(d, p, i, nullptr);
+    reject(d, p, i, w, 0);
+    reject(d, p, i, w, SIZE_MAX / ep6_router_packet_bytes(1) + 1);
+    reject(d, p, i, w, SIZE_MAX / ep6_router_packet_bytes(1));  // address range wraps
+    reject(d + 1, p, i, w);
+    reject(d, p + 1, i, w);
+    // All six buffer pairs, including partial overlaps away from the start.
+    reject(d, d + 4, i, w);
+    reject(d, p, reinterpret_cast<int32_t*>(d + 4), w);
+    reject(d, p, i, reinterpret_cast<float*>(d + 12));
+    reject(d, p, reinterpret_cast<int32_t*>(p + 4), w);
+    reject(d, p, i, reinterpret_cast<float*>(p + 12));
+    reject(d, p, i, reinterpret_cast<float*>(i + 1));
+    q.ordered = false;
+    reject(d, p, i, w);
+    std::printf("EP6 pinned router readback: 6 exact packets, 16 invalid calls rejected before submission\n");
+#endif
 }
 
 constexpr int dspark_begin[] = {0, 22, 44, 65, 86, 107, 128};

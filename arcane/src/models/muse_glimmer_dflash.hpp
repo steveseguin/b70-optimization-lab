@@ -4,16 +4,30 @@
 #include "muse_glimmer_dflash_host.hpp"
 #include "device.hpp"
 #include "dispatch_m.hpp"
+#include "pinned_host_store.hpp"
 #include "xe2_df2_attn.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "xe2_q4k_uniform.hpp"
 #include "xe2_sampler.hpp"
 #include "tp_row_gather.hpp"
+#include <cstring>
 #include <optional>
 #include <vector>
 
-namespace b70::muse::df2 {
+namespace b70::muse {
+
+// The queue's context owns the staging allocation for the life of this rank.
+template<class T>
+T* alloc_pinned_readback(DeviceContext& d, size_t count) {
+    if (!env_flag("B70_MUSE_PINNED_READBACK", true)) return nullptr;
+    T* p = sycl::malloc_host<T>(count, d.q);
+    if (!p) throw std::runtime_error("Muse: pinned readback allocation failed");
+    d.allocs.push_back(p);
+    return p;
+}
+
+namespace df2 {
 
 static_assert(max_rows == kVerifyChunkMax);
 inline constexpr int ratio = heads / kv_heads, proposals = max_rows - 1;
@@ -25,21 +39,45 @@ struct Scratch {
     float *x, *norm, *q, *k, *v, *gate, *attn, *ff_gate, *up, *logits;
 };
 
-inline size_t extra_bytes(int prefill) {
+// validate() has checked the tensor set. Only the five matrices loaded
+// through rows() are sharded. K/V, FC and convolution weights are replicated.
+inline size_t weight_bytes(const GGUFFile& model, size_t total, int tp, int r) {
+    if (tp == 1) return r == 0 ? total : 0;
+    size_t split = 0;
+    for (int i = 0; i < layers; ++i) {
+        const std::string pre = "blk." + std::to_string(i) + ".";
+        for (const char* name : {"attn_q", "attn_output", "ffn_gate", "ffn_up", "ffn_down"})
+            split += model.require(pre + name + ".weight").nbytes;
+    }
+    if (r != 0)
+        for (const char* name : {"selector_hidden.weight", "selector_predecessor.weight", "selector_successor.weight"})
+            total -= model.require(name).nbytes;
+    return total - split + split / tp;
+}
+
+inline size_t extra_bytes(int prefill, int tp = 1, int r = 0) {
     const size_t kv = size_t(2) * layers * ring * kv_dim * sizeof(sycl::half);
     const size_t tmp = (size_t(prefill) * features + max_rows * (embd + dynamic) +
                         partials * (head_dim + 2)) * sizeof(float);
-    const size_t picks = proposals * (topk * sizeof(sampler::Cand) + sizeof(uint32_t) + sizeof(int32_t));
-    constexpr int tiles = (vocab + sampler::kTopKTile - 1) / sampler::kTopKTile;
-    return kv + tmp + picks + sizeof(uint32_t) + 2 * tiles * proposals * topk * sizeof(uint64_t);
+    const size_t candidates = proposals * (topk * sizeof(sampler::Cand) + sizeof(uint32_t));
+    const size_t picks = r == 0 ? candidates + proposals * sizeof(int32_t) : 0;
+    const size_t tiles = (vocab / tp + sampler::kTopKTile - 1) / sampler::kTopKTile;
+    return kv + tmp + picks + (tp > 1 ? candidates : 0) + sizeof(uint32_t) +
+           2 * tiles * proposals * topk * sizeof(uint64_t);
 }
 
+static_assert(embd % 256 == 0);
 struct Capture {
     const float* src;
     float* dst;
     int slot;
-    void operator()(sycl::id<1> i) const {
-        const int idx = static_cast<int>(i[0]);
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const int idx = int(it.get_global_id(0));
         dst[(idx / embd) * features + slot * embd + idx % embd] = src[idx];
     }
 };
@@ -50,8 +88,13 @@ template<bool Residual>
 struct Conv {
     const float *src, *base, *dyn;
     float* dst;
-    void operator()(sycl::id<1> i) const {
-        const int idx = static_cast<int>(i[0]);
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const int idx = int(it.get_global_id(0));
         const int row = idx / embd, c = idx % embd;
         constexpr int side = Residual ? conv_taps : 0;
         const int b = side * embd + c, d = row * dynamic + side * groups + c / group_size;
@@ -124,6 +167,7 @@ struct Shard {
 };
 
 // Floats per card in the candidate gather: n rows of topk candidates, then n counts.
+static_assert(sizeof(sampler::Cand) == 2 * sizeof(float) && sizeof(uint32_t) == sizeof(float));
 inline int candidate_width(int n) { return (n * topk * 2 + n + 3) / 4 * 4; }
 
 // Merge each card's sorted top-k (logit desc, global id asc) into the
@@ -134,15 +178,22 @@ struct MergeTopK {
     sampler::Cand* out;
     uint32_t* counts;
     int tp, width, n;
-    void operator()(sycl::id<1> id) const {
-        const int s = int(id[0]);
-        const sampler::Cand* list[4];
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const int s = int(it.get_global_id(0));
+        if (s >= n) return;
+        const float* list[4];
         uint32_t have[4], at[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const float* base = all + size_t(r < tp ? r : 0) * width;
-            list[r] = reinterpret_cast<const sampler::Cand*>(base) + size_t(s) * topk;
-            const uint32_t c = reinterpret_cast<const uint32_t*>(base + n * topk * 2)[s];
+            list[r] = base + size_t(s) * topk * 2;
+            uint32_t c;
+            std::memcpy(&c, base + n * topk * 2 + s, sizeof(c));
             have[r] = r < tp ? sycl::min(c, uint32_t(topk)) : 0u;
         }
         uint32_t taken = 0;
@@ -153,7 +204,8 @@ struct MergeTopK {
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 if (at[r] < have[r]) {
-                    const sampler::Cand c = list[r][at[r]];
+                    sampler::Cand c;
+                    std::memcpy(&c, list[r] + 2 * at[r], sizeof(c));
                     const uint64_t key = sampler::order_key(c.logit, c.id);
                     if (from < 0 || key < best) {
                         best = key;
@@ -170,6 +222,10 @@ struct MergeTopK {
         }
         counts[s] = taken;
     }
+};
+
+struct NonUniformSplit : std::runtime_error {
+    NonUniformSplit() : std::runtime_error("Muse DFlash-2: non-uniform split Q4_K weights") {}
 };
 
 class Assistant {
@@ -195,6 +251,8 @@ class Assistant {
         DevWeight embed, head, fc;
         int head_start = 0;
         float* head_logits = nullptr;
+        sampler::Cand* local_cand = nullptr;
+        uint32_t* local_counts = nullptr;
         const float *encoder_norm = nullptr, *out_norm = nullptr;
         float *tapped = nullptr, *conv = nullptr, *dyn = nullptr, *pO = nullptr, *pM = nullptr, *pL = nullptr;
     };
@@ -211,6 +269,7 @@ class Assistant {
     sampler::Cand* cand_ = nullptr;
     uint32_t* counts_ = nullptr;
     int32_t* picks_ = nullptr;
+    int32_t* picks_pinned_ = nullptr;
     bool uniform_ = false;
     const int prefill_;
     int committed_ = 0;
@@ -229,10 +288,10 @@ class Assistant {
     void before(Part& p, const Sublayer& w, int n) {
         launch_rmsnorm(*p.q, p.s.x, w.norm, p.s.norm, n, embd, eps);
         mm(p, w.proj, p.s.norm, p.dyn, n);
-        prof_emit(p.q->parallel_for(sycl::range<1>(n * embd), Conv<false>{p.s.norm, w.base, p.dyn, p.conv}));
+        prof_emit(p.q->parallel_for(sycl::nd_range<1>(n * embd, 256), Conv<false>{p.s.norm, w.base, p.dyn, p.conv}));
     }
     void after(Part& p, const Sublayer& w, int n) {
-        prof_emit(p.q->parallel_for(sycl::range<1>(n * embd), Conv<true>{p.s.norm, w.base, p.dyn, p.s.x}));
+        prof_emit(p.q->parallel_for(sycl::nd_range<1>(n * embd, 256), Conv<true>{p.s.norm, w.base, p.dyn, p.s.x}));
     }
     void normalize(Part& p, float* dst, const float* weight, int n, int h, int pos) {
         launch_head_rmsnorm(*p.q, dst, weight, n, h, head_dim, eps);
@@ -343,10 +402,15 @@ class Assistant {
         p.pO = dev.alloc_dev<float>(partials * head_dim);
         p.pM = dev.alloc_dev<float>(partials);
         p.pL = dev.alloc_dev<float>(partials);
+        if (tp_ > 1) {
+            p.local_cand = dev.alloc_dev<sampler::Cand>(proposals * topk);
+            p.local_counts = dev.alloc_dev<uint32_t>(proposals);
+        }
         if (r == 0) {
             cand_ = dev.alloc_dev<sampler::Cand>(proposals * topk);
             counts_ = dev.alloc_dev<uint32_t>(proposals);
             picks_ = dev.alloc_dev<int32_t>(proposals);
+            picks_pinned_ = alloc_pinned_readback<int32_t>(dev, proposals);
         }
     }
 
@@ -385,17 +449,24 @@ class Assistant {
             float* part = gather_->partial(r);
             const int width = candidate_width(n);
             prof_emit(sampler::launch_local_topk(*p.q, p.head_logits, n, p.head.N, p.head_start, topk,
-                                                 reinterpret_cast<sampler::Cand*>(part),
-                                                 reinterpret_cast<uint32_t*>(part + n * topk * 2)));
+                                                 p.local_cand, p.local_counts));
+            // The gather transports float4-sized packets as bytes. Only the
+            // sampler and the merge access candidates and counts as values.
+            p.q->memcpy(part, p.local_cand, n * topk * sizeof(sampler::Cand));
+            p.q->memcpy(part + n * topk * 2, p.local_counts, n * sizeof(uint32_t));
             const TpColumnPlan plan(tp_, {width, width, width, width});
             gather_->gather(r, *p.q, plan, p.full, 1);
             if (r != 0) return;
-            prof_emit(p.q->parallel_for(sycl::range<1>(n), MergeTopK{p.full, cand_, counts_, tp_, width, n}));
+            static_assert(proposals <= 16);
+            prof_emit(p.q->parallel_for(sycl::nd_range<1>(16, 16), MergeTopK{p.full, cand_, counts_, tp_, width, n}));
             mm(p, selector_, p.s.norm, p.s.gate, n);
             prof_emit(p.q->parallel_for(sycl::nd_range<1>(topk * 16, topk * 16),
                                         Select{cand_, counts_, pred_, succ_, p.s.gate, picks_, anchor, n}));
         }
-        p.q->memcpy(out, picks_, n * sizeof(*out));
+        if (picks_pinned_)
+            b70::enqueue_pinned_host_store_words(*p.q, picks_, picks_pinned_, n * sizeof(*out));
+        else
+            p.q->memcpy(out, picks_, n * sizeof(*out));
     }
 
     void finish_load(uint32_t* const* invalid, int count) {
@@ -468,9 +539,7 @@ public:
         out_cols_.emplace(tp_, outs);
         tapped_ = parts_[0].tapped;
         finish_load(invalid.data(), tp_);
-        if (!uniform_)
-            throw std::runtime_error("Muse DFlash-2: the split assistant needs verified Q4_K weights "
-                                     "(B70_MUSE_DRAFT_SPLIT=0 keeps it on card 0)");
+        if (!uniform_) throw NonUniformSplit();
         std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=uniform (verified), split over %d cards\n",
                      layers, window, tp_);
     }
@@ -483,7 +552,7 @@ public:
         Part& p = parts_.at(size_t(r));
         for (int i = 0; i < int(taps.size()); ++i) {
             if (il != taps[i]) continue;
-            prof_emit(p.q->parallel_for(sycl::range<1>(n * embd), Capture{p.s.x, p.tapped, i}));
+            prof_emit(p.q->parallel_for(sycl::nd_range<1>(n * embd, 256), Capture{p.s.x, p.tapped, i}));
             break;
         }
     }
@@ -506,11 +575,14 @@ public:
             propose_part(0, pos, anchor, n, out);
             queue_.wait_and_throw();
         } else {
+            // run() waits with wait_and_throw() on every rank, including rank zero.
             gather_->run(*devs_, [&](int r) { propose_part(r, pos, anchor, n, out); });
         }
+        if (picks_pinned_) std::memcpy(out, picks_pinned_, n * sizeof(*out));
         for (int i = 0; i < n; ++i)
             if (out[i] < 0 || out[i] >= vocab) throw std::runtime_error("Muse DFlash-2: invalid candidate");
     }
 };
 
-}  // namespace b70::muse::df2
+}  // namespace df2
+}  // namespace b70::muse

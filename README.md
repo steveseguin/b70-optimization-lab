@@ -122,17 +122,31 @@ Use `--strict-quality` to reject a fallback. Check `mode` and `kv` at `/health` 
 **Source build · <!-- ARCANE_LIVE_DATA:START /native/date_utc -->2026-12-20<!-- ARCANE_LIVE_DATA:END --> UTC.** One chat at a time on 32 GiB B70s, greedy Lossless decoding, FP16 KV and no prompt reuse. We ran the same [12 tasks](repro/gemma4-26b-a4b-q8-b70/realistic-suite-v1.json) twice with the target alone and twice with a draft. Glimmer used low reasoning effort and DFlash-2 at depth 3. DeepSeek used chat mode without thinking, DSpark at depth 5 and MXFP8 Engram. Glimmer was measured again on 20 December on a faster engine, with every output token, stop and draft count identical to the 19 December run; the DeepSeek row is from 19 December. DeepSeek layouts that stream experts from host memory or NVMe are [held](results/2026-12-19-glimmer-deepseek.md#checks) while an assisted fault is investigated.
 
 <!-- ARCANE_LIVE_DATA:START native -->
-| Model and weights | B70s | Read 512 | First token | Target only | With draft | Gain |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_1_suite.json) | 1 | [488.1](data/2026-12-20-glimmer-lossless/muse_1_quality.json) | 1,049 ms | 31.54 | 63.19 | +100.4% |
-| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_2_suite.json) | 2 | [719.0](data/2026-12-20-glimmer-lossless/muse_2_quality.json) | 712 ms | 48.45 | 100.28 | +107.0% |
-| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_4_suite.json) | 4 | [901.7](data/2026-12-20-glimmer-lossless/muse_4_quality.json) | 568 ms | 66.36 | 131.92 | +98.8% |
-| [DeepSeek V4.1 Flash 1214 · UD-IQ2_XXS](data/2026-12-19-arcane-lossless/iq2_6_suite.json) | 6 | [234.9](data/2026-12-19-arcane-lossless/iq2_6_quality.json) | 2,180 ms | 32.26 | 48.55 | +50.5% |
+| Model and weights | B70s | Read 512 | First token | Target only | 1st 100 | Full reply | Gain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_1_suite.json) | 1 | [488.1](data/2026-12-20-glimmer-lossless/muse_1_quality.json) | 1,049 ms | 31.54 | 63.19 | 48.51 | +100.4% |
+| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_2_suite.json) | 2 | [719.0](data/2026-12-20-glimmer-lossless/muse_2_quality.json) | 712 ms | 48.45 | 100.28 | 76.89 | +107.0% |
+| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_4_suite.json) | 4 | [901.7](data/2026-12-20-glimmer-lossless/muse_4_quality.json) | 568 ms | 66.36 | 131.92 | 101.94 | +98.8% |
+| [DeepSeek V4.1 Flash 1214 · UD-IQ2_XXS](data/2026-12-19-arcane-lossless/iq2_6_suite.json) | 6 | [234.9](data/2026-12-19-arcane-lossless/iq2_6_quality.json) | 2,180 ms | 32.26 | 48.55 | 45.91 | +50.5% |
 <!-- ARCANE_LIVE_DATA:END -->
 
-Rates are in tokens/s. **Read 512** and **First token** cover a separate 512-token prompt with the draft loaded. Reply speeds count generated reasoning and control tokens. They use the 99 intervals between tokens 1 and 100, taking the median of six task-class medians per run and averaging the two runs. The timer excludes model loading, tokenization and HTTP. Model names link to raw response records. Prompt rates link to the separate checks.
+Rates are in tokens/s. **Read 512** and **First token** cover a separate 512-token prompt with the draft loaded. Reply speeds count generated reasoning and control tokens: **1st 100** uses the 99 intervals between tokens 1 and 100 (median of six task-class medians averaged across two runs), and **Full reply** pools every generated token interval across all twelve tasks. The timer excludes model loading, tokenization and HTTP. Model names link to raw response records. Prompt rates link to the separate checks.
 
 [Commands and full results](results/2026-12-19-glimmer-deepseek.md) · [What the optimizations changed](results/2026-12-19-glimmer-deepseek.md#what-the-optimizations-changed) · [Build from source](arcane/README.md#from-this-checkout)
+
+### DeepSeek V4.1 Flash 1214 (1×–6× B70 · Lossless & Balanced)
+
+These earlier multi-mode runs (Waves 21N–23K, code/math/prose prompts) show **both Lossless (0-ULP) and Balanced (FP16 KV + XMX)** throughput across 1×–6× Intel Arc Pro B70s. Streamed-expert Lossless 12-task rows are held pending live re-verification of the Wave-24A pinned kernel-store router readback fix ([stage-visibility note](notes/2026-12-19-dsv41-offload-stage-visibility.md)).
+
+| Model release | Weights &amp; Engram | Context | Lossless (tok/s) | Balanced FP16 KV (tok/s) | Prefill &amp; HostCache |
+| --- | --- | ---: | --- | --- | --- |
+| [DeepSeek-V4.1-Flash-1214 (Wave-22M)](docs/release-notes/arcane-v2.2m-deepseek41-1214-r4-lean-dec-bal-nogo-282-receipts.json) | **Unsloth `UD-IQ2_XXS` (v3.1)** + `--ple` `MXFP8` + `DDTree` + `R=4` MoE (`dspark-Q8_0 k=5`) | `32K` | **62.9** mean (**`76.2`** code / **`70.1`** math / **`42.4`** prose, `paris64` `79.0`, `0-ULP`) | **97.6** mean (**`124.4`** code / `110.4` math / `58.0` prose) | Lossless `P4096` **`320.5`**; Balanced **`1,658.9`** (`P8192`) |
+| [DeepSeek-V4.1-Flash-1214 `1×..6×` &amp; Asym (Waves 22V–22W)](docs/release-notes/arcane-v2.2w-deepseek41-stage3-formats-ep135-asym-503-508-receipts.json) | **Unsloth `UD-IQ2_XXS` (v3.1)** + `--ple` `MXFP8` 3-tier offload (`--embed-host --moe-host-gb auto`, warm `.xeh`, `dspark-Q8_0 k=5`) | `8K` | `6×` **`67.8`** · `5×` **`59.0`** · `4×` **`54.2`** · `3×` **`21.9`** · `asym` **`14.5`** · `2×` **`9.25`** · `1×` **`3.91`** code | `6×` **`107.5`** · `5×` **`83.2`** · `4×` **`66.4`** · `3×` **`23.8`** · `asym` **`14.9`** · `2×` **`9.36`** | `P512` `6×` `282.1`/`1,115.5` · `5×` `210.3`/`652.9` · `4×` `203.3`/`533.0` |
+| [DeepSeek-V4.1-Flash-1214 offload (Wave-23K)](docs/release-notes/arcane-v2.3k-deepseek41-1214-prob64-ddtree-receipts.json) | **Unsloth `UD-IQ2_XXS` / `UD-Q3_K_XL`** + `--ple` `MXFP8` 3-tier offload (`--embed-host --moe-host-gb auto`, cold first launch = no `.xeh`, up to 64 LRU probation slots per block, `dspark-Q8_0 k=5`, 15.5 GiB host) | `8K` | code/math/prose mean: `6×` Q3 warm **`29.9`** · `4×` IQ2 cold **`30.0`** · `4×` Q3 cold **`12.5`** · `2×` IQ2 cold **`13.5`** ([Lossless token checks](data/2026-12-19-w23k-auto-confirmation.json)) | `6×` Q3 **`31.7`** · `4×` IQ2 **`32.5`** · `4×` Q3 **`12.4`** · `2×` IQ2 **`13.0`** | `P512` `4×` IQ2 cold `243.6` / `384.1`; `6×` Q3 `113.7` / `406.6`; cold load `4×` IQ2 `14.0 s`. |
+| [DeepSeek-V4.1-Flash-1214 (Wave-23A)](docs/release-notes/arcane-v2.3a-deepseek41-1214-ud-q3-k-xl-live-6x-4x-receipts.json) | **Unsloth `UD-Q3_K_XL` (`262.9 GiB` `MXFP4`+`IQ3_S`)** + `--ple` `MXFP8` + `dspark-Q8_0` (`6×` &amp; `4×`, warm `.xeh`) | `8K` | `6×` **`36.6`** (**`50.3`** code, `51.4` restored; **`16.6`** combined `.xeh`) · `4×` **`6.95`** (`0-ULP`) | `6×` **`36.3`** (**`62.5`** code; **`21.3`** combined `.xeh`) · `4×` **`6.91`** | Combined `P512`: `6×` **`76.6` / `124.6`**, `4×` `43.2` / `49.2` |
+| [DeepSeek-V4.1-Flash-1214 (earlier Wave-21N)](docs/release-notes/arcane-v2.1n-deepseek41-1214-q5k-dual-shexp-v6-video-nostdin-receipts.json) | `GSQ-RCO-IQ2_XXS` (`IQ4_NL` NVMe Engram) + `DSpark-BF16` (`k=5`) | `16K` | **57.2** mean (`62.8` code / `68.2` math / `40.6` prose) | **99.9** mean (`110.4` code / `127.6` math / `61.5` prose) | Balanced uncached `1,375.1` (`P2048`) / `1,397.1` (`P8192`); `HostCache` `2.2 ms` (`711×`) |
+
+> See [`arcane-v2.3-universal.md`](docs/release-notes/arcane-v2.3-universal.md) for tarball digests, `#490` packaged verification, and `b70 pull --engine-only` receipts. `b70` defaults `deepseek-v4.1-flash-1214` to `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` `UD-IQ2_XXS` (`00001..00005`) with auto-attached `--ple` `engram-MXFP8.gguf_file`, and the catalog covers the full Unsloth quant ladder (`UD-IQ1_S` through `UD-Q3_K_XL` / `BF16`), `GSQ-RCO-IQ2_XXS`, and `AD-IQ1_M` ([#429](https://github.com/steveseguin/b70-optimization-lab/issues/429)).
 
 ### Earlier release measurements
 
@@ -181,23 +195,6 @@ Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed o
 | DeepSeek-V4.1-Flash-1017 UD-IQ2_XXS | — | — | — | 69.5 / — |
 
 ![v2.0 Lossless and Balanced rates for Inkling, Qwen3.8, Gemma-4, Bonsai and DeepSeek-V4.1 on the tested card counts](docs/assets/arcane-v2.0-b70-qwen4-chart-flagship-multi-model-stack.png)
-
-</details>
-
-<details>
-<summary>Earlier DeepSeek V4.1 Flash 1214 tests on one to six cards, through Wave-23K</summary>
-
-These use several prompt sets, contexts, expert profiles and builds. The packaged v2.3 release predates some of these trials. For the same twelve requests on every layout, see [Glimmer and DeepSeek](#glimmer-15-and-deepseek-flash-1214).
-
-| Model release | Weights &amp; Engram | Context | Lossless (tok/s) | Balanced FP16 KV (tok/s) | Prefill &amp; HostCache |
-| --- | --- | ---: | --- | --- | --- |
-| [DeepSeek-V4.1-Flash-1214 (Wave-22M)](docs/release-notes/arcane-v2.2m-deepseek41-1214-r4-lean-dec-bal-nogo-282-receipts.json) | **Unsloth `UD-IQ2_XXS` (v3.1)** + `--ple` `MXFP8` + `DDTree` + `R=4` MoE (`dspark-Q8_0 k=5`) | `32K` | **62.9** mean (**`76.2`** code / **`70.1`** math / **`42.4`** prose, `paris64` `79.0`, `0-ULP`) | **97.6** mean (**`124.4`** code / `110.4` math / `58.0` prose) | Lossless `P4096` **`320.5`**; Balanced **`1,658.9`** (`P8192`) |
-| [DeepSeek-V4.1-Flash-1214 `1×..6×` &amp; Asym (Waves 22V–22W)](docs/release-notes/arcane-v2.2w-deepseek41-stage3-formats-ep135-asym-503-508-receipts.json) | **Unsloth `UD-IQ2_XXS` (v3.1)** + `--ple` `MXFP8` 3-tier offload (`--embed-host --moe-host-gb auto`, warm `.xeh`, `dspark-Q8_0 k=5`) | `8K` | `6×` **`67.8`** · `5×` **`59.0`** · `4×` **`54.2`** · `3×` **`21.9`** · `asym` **`14.5`** · `2×` **`9.25`** · `1×` **`3.91`** code | `6×` **`107.5`** · `5×` **`83.2`** · `4×` **`66.4`** · `3×` **`23.8`** · `asym` **`14.9`** · `2×` **`9.36`** | `P512` `6×` `282.1`/`1,115.5` · `5×` `210.3`/`652.9` · `4×` `203.3`/`533.0` |
-| [DeepSeek-V4.1-Flash-1214 offload (Wave-23K)](docs/release-notes/arcane-v2.3k-deepseek41-1214-prob64-ddtree-receipts.json) | **Unsloth `UD-IQ2_XXS` / `UD-Q3_K_XL`** + `--ple` `MXFP8` 3-tier offload (`--embed-host --moe-host-gb auto`, cold first launch = no `.xeh`, up to 64 LRU probation slots per block, `dspark-Q8_0 k=5`, 15.5 GiB host) | `8K` | code/math/prose mean: `6×` Q3 warm **`29.9`** · `4×` IQ2 cold **`30.0`** · `4×` Q3 cold **`12.5`** · `2×` IQ2 cold **`13.5`** ([Lossless token checks](data/2026-12-19-w23k-auto-confirmation.json)) | `6×` Q3 **`31.7`** · `4×` IQ2 **`32.5`** · `4×` Q3 **`12.4`** · `2×` IQ2 **`13.0`** | `P512` `4×` IQ2 cold `243.6` / `384.1`; `6×` Q3 `113.7` / `406.6`; cold load `4×` IQ2 `14.0 s`. The cold 4× IQ2 run used explicit DSpark settings equivalent to the final automatic policy. |
-| [DeepSeek-V4.1-Flash-1214 (Wave-23A)](docs/release-notes/arcane-v2.3a-deepseek41-1214-ud-q3-k-xl-live-6x-4x-receipts.json) | **Unsloth `UD-Q3_K_XL` (`262.9 GiB` `MXFP4`+`IQ3_S`)** + `--ple` `MXFP8` + `dspark-Q8_0` (`6×` &amp; `4×`, warm `.xeh`) | `8K` | `6×` **`36.6`** (**`50.3`** code, `51.4` restored; **`16.6`** combined `.xeh`) · `4×` **`6.95`** (`0-ULP`) | `6×` **`36.3`** (**`62.5`** code; **`21.3`** combined `.xeh`) · `4×` **`6.91`** | Combined `P512`: `6×` **`76.6` / `124.6`**, `4×` `43.2` / `49.2` |
-| [DeepSeek-V4.1-Flash-1214 (earlier Wave-21N)](docs/release-notes/arcane-v2.1n-deepseek41-1214-q5k-dual-shexp-v6-video-nostdin-receipts.json) | `GSQ-RCO-IQ2_XXS` (`IQ4_NL` NVMe Engram) + `DSpark-BF16` (`k=5`) | `16K` | **57.2** mean (`62.8` code / `68.2` math / `40.6` prose) | **99.9** mean (`110.4` code / `127.6` math / `61.5` prose) | Balanced uncached `1,375.1` (`P2048`) / `1,397.1` (`P8192`); `HostCache` `2.2 ms` (`711×`) |
-
-> See [`arcane-v2.3-universal.md`](docs/release-notes/arcane-v2.3-universal.md) for tarball digests, `#490` packaged verification, and `b70 pull --engine-only` receipts. `b70` defaults `deepseek-v4.1-flash-1214` to `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` `UD-IQ2_XXS` (`00001..00005`) with auto-attached `--ple` `engram-MXFP8.gguf_file`, and the catalog now covers the full Unsloth quant ladder (`UD-IQ1_S` through `UD-Q3_K_XL` / `BF16`), `GSQ-RCO-IQ2_XXS`, and `AD-IQ1_M` ([#429](https://github.com/steveseguin/b70-optimization-lab/issues/429)).
 
 </details>
 

@@ -81,7 +81,7 @@ struct MuseGlimmerProbe {
 
         // 4) Whole speculative steps at fixed depth from the same prompt.
         for (int k = 1; k <= 7; ++k) {
-            g.spec_k_ = k;
+            g.set_fixed_spec_depth(k);
             g.reset();
             cur = g.forward_chunk(ids.data(), n_prompt, true);
             std::vector<int32_t> o;

@@ -62,8 +62,11 @@ operations to the worker. The graph advertises which optional operations it impl
 - [**MuseGlimmerGraph**](src/models/muse_glimmer_graph.hpp) (`muse-glimmer`) serves
   one text sequence on one, two or four cards. It partitions output channels
   and [gathers FP32 columns](include/runtime/tp_row_gather.hpp) in their original
-  order so each dot product stays on one device. The first card runs the output
-  head, sampler and optional [DFlash-2 draft](src/models/muse_glimmer_dflash.hpp).
+  order so each dot product stays on one device. On greedy TP 2/4 runs it also
+  shards the 202,048-row output head and the optional [DFlash-2 draft](src/models/muse_glimmer_dflash.hpp)
+  across cards (merging per-card top-k candidates with exact global tie-breaking);
+  non-greedy sampling and `B70_MUSE_HEAD_SPLIT=0` / `B70_MUSE_DRAFT_SPLIT=0`
+  keep the head or drafter on card 0.
   The target checks every proposal. The graph verifies the Q4_K weight layout
   before using the [specialized kernels](include/kernels/dpas/xe2_q4k_uniform.hpp).
 - [**DeepSeek41Graph**](src/models/deepseek41_graph.hpp) (`deepseek41`) supports

@@ -292,7 +292,43 @@ inline size_t checked_add(size_t a, size_t b) {
     if (b > SIZE_MAX - a) throw std::invalid_argument("expert frame size overflow");
     return a + b;
 }
+
+struct ExpertReadFrame {
+    size_t total = 0, largest = 0;
+
+    void add(const WeightSlice& slice) {
+        const size_t bytes = framed_len(slice);
+        total = checked_add(total, bytes);
+        largest = std::max(largest, bytes);
+    }
+};
+
+struct Tier2ReadFrames {
+    size_t whole = 0, slice = 0;
+
+    void include(const ExpertReadFrame& frame) {
+        whole = std::max(whole, frame.total);
+        slice = std::max(slice, frame.largest);
+    }
+
+    // Span reads need a whole expert; per-slice reads use two slots per worker.
+    size_t per_worker() const { return std::max(whole, checked_add(slice, slice)); }
+};
 }  // namespace detail
+
+// Sizing for a validated placement; shares the pool's worker-buffer calculation and does no I/O.
+inline size_t planned_tier2_worker_bytes(std::span<const ExpertDesc> experts, const TierPlan& plan) {
+    if (!plan.tier2_experts) return 0;
+    detail::Tier2ReadFrames frames;
+    for (size_t i = 0; i < experts.size(); ++i) {
+        if (plan.placement[i].tier != TierKind::Tier2Nvme) continue;
+        const auto& e = experts[i];
+        detail::ExpertReadFrame frame;
+        for (const auto s : {e.gate, e.up, e.down}) frame.add(s);
+        frames.include(frame);
+    }
+    return frames.per_worker();
+}
 
 // consume must finish using the bytes before returning. It can copy to a caller-owned buffer or
 // perform a waited device transfer. Batch callbacks can run concurrently and in any order.
@@ -354,11 +390,12 @@ public:
         shards_ = std::make_unique<detail::Shard[]>(paths.size());
         std::vector<bool> used(paths.size()), direct(paths.size());
         size_t tier1_frame = 0;
+        detail::Tier2ReadFrames tier2_frames;
         for (size_t i = 0; i < experts.size(); ++i) {
             const TierKind tier = plan_.placement[i].tier;
             if (tier == TierKind::Tier0Vram) continue;
             const auto& e = experts[i];
-            size_t frames = 0;
+            detail::ExpertReadFrame frame;
             for (auto s : {e.gate, e.up, e.down}) {
                 if (s.shard_idx >= paths.size()) throw std::invalid_argument("unknown expert shard");
                 used[s.shard_idx] = true;
@@ -366,18 +403,14 @@ public:
                 if (want) direct[s.shard_idx] = true;
                 if (want && tier == TierKind::Tier1HostRam && !is_sector_aligned(s))
                     tier1_frame = std::max(tier1_frame, framed_len(s));
-                frames = detail::checked_add(frames, framed_len(s));
+                frame.add(s);
             }
-            // Spans need sum(frames). The contiguous layout never needs more (see stream()).
-            if (tier == TierKind::Tier2Nvme) {
-                bounce_bytes_ = std::max(bounce_bytes_, frames);
-                for (auto s : {e.gate, e.up, e.down}) max_slice_frame_ = std::max(max_slice_frame_, framed_len(s));
-            }
+            if (tier == TierKind::Tier2Nvme) tier2_frames.include(frame);
         }
-        // Wave-23H: each worker buffer also holds two per-slice slots. On DeepSeek sum(frames) ~ 3 * max slice
-        // frame, so the allocation equals bounce_bytes_ (no extra RAM). bounce_bytes() keeps reporting the
-        // whole-expert frame bound; bounce_alloc_bytes() is what each worker buffer really holds.
-        bounce_alloc_bytes_ = std::max(bounce_bytes_, detail::checked_add(max_slice_frame_, max_slice_frame_));
+        // Keep separate accessors for the whole-expert span and the actual double-slot allocation.
+        bounce_bytes_ = tier2_frames.whole;
+        max_slice_frame_ = tier2_frames.slice;
+        bounce_alloc_bytes_ = tier2_frames.per_worker();
         for (size_t i = 0; i < paths.size(); ++i)
             if (used[i]) shards_[i].open(paths[i], direct[i]);
 

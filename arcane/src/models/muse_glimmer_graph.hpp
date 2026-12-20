@@ -10,6 +10,7 @@
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
 #include "muse_glimmer_dflash.hpp"
+#include "pinned_host_store.hpp"
 #include <memory>
 #include "device.hpp"
 #include "xe2_gemv.hpp"
@@ -24,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -113,8 +115,8 @@ inline size_t validate_weights(const GGUFFile& file) {
     return bytes;
 }
 
-// The input embedding is replicated. Rank zero owns the complete head.
-// Preflight counts any additional head slices and assistant weights separately.
+// The input embedding is replicated. Rank zero owns the full head. Extra
+// head slices and assistant allocations are accounted for in preflight.
 inline size_t shard_bytes(const ModelConfig& c, const Layout& shard, int tp, int rank) {
     const auto& h = shard.heads;
     const int E = c.n_embd;
@@ -205,14 +207,19 @@ class MuseGlimmerGraph final : public ModelGraph {
         const float* norm = nullptr;
         float *logits = nullptr, *part_vals = nullptr;
         int32_t* part_ids = nullptr;
+        uint32_t* pinned_vals = nullptr;
+        int32_t* pinned_ids = nullptr;
         int start = 0;
         std::array<float, kVerifyChunkMax * kGemma4ArgmaxParts> host_vals{};
         std::array<int32_t, kVerifyChunkMax * kGemma4ArgmaxParts> host_ids{};
     };
     std::array<HeadSlice, 4> head_slices_{};
     bool head_split_ = false;
+    bool last_split_head_ = false;
+    int last_scores_ = 0;
     float *output_norm_, *logits_, *part_vals_;
     int32_t *part_ids_, *picks_;
+    int32_t* picks_pinned_ = nullptr;
     RuntimePromptLookup lookup_;
     int lookup_k_ = 0;
     bool uniform_q4k_ = false, uniform_prefill_ = false;
@@ -222,6 +229,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     // changes. B70_MUSE_DEPTH_ADAPT=LO,HI: one deeper after a step that kept
     // every draft token, one shallower after a step that lost two or more.
     int depth_ = 0, depth_lo_ = 0, depth_hi_ = 0;
+    bool adaptive_draft_ = false;
     bool spec_stats_ = false;
     struct SpecStats {
         int steps = 0, guessed = 0, kept = 0;
@@ -229,7 +237,9 @@ class MuseGlimmerGraph final : public ModelGraph {
     } stats_;
     std::vector<int32_t> history_;
 
-    void preflight(int r, size_t assistant_bytes) {
+    // Return the budget left for the assistant after all target allocations,
+    // including the lazy workspaces that will be needed after a fallback.
+    size_t preflight(int r, size_t assistant_bytes) {
         auto& d = devs_[r];
         const auto& c = cfg_;
         const auto& shard = ranks_[r].layout;
@@ -259,6 +269,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             throw std::runtime_error("Muse: need " + std::to_string(need >> 20) + " MiB on rank " +
                                      std::to_string(r) + ", available " + std::to_string(available >> 20) +
                                      " MiB after reserve. Reduce --ctx.");
+        return available - (need - assistant_bytes);
     }
 
     bool load_rank(const GGUFFile& file, int r, std::vector<uint8_t>& stage) {
@@ -302,6 +313,8 @@ class MuseGlimmerGraph final : public ModelGraph {
             hs.logits = d.alloc_dev<float>(size_t(kVerifyChunkMax) * count);
             hs.part_vals = d.alloc_dev<float>(kVerifyChunkMax * kGemma4ArgmaxParts);
             hs.part_ids = d.alloc_dev<int32_t>(kVerifyChunkMax * kGemma4ArgmaxParts);
+            hs.pinned_vals = muse::alloc_pinned_readback<uint32_t>(d, hs.host_vals.size());
+            hs.pinned_ids = muse::alloc_pinned_readback<int32_t>(d, hs.host_ids.size());
         }
         a.layers.resize(cfg_.n_layers);
         for (int l = 0; l < cfg_.n_layers; ++l) {
@@ -345,6 +358,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             part_vals_ = d.alloc_dev<float>(kVerifyChunkMax * kGemma4ArgmaxParts);
             part_ids_ = d.alloc_dev<int32_t>(kVerifyChunkMax * kGemma4ArgmaxParts);
             picks_ = d.alloc_dev<int32_t>(kVerifyChunkMax);
+            picks_pinned_ = muse::alloc_pinned_readback<int32_t>(d, kVerifyChunkMax);
         }
         d.q.wait_and_throw();
         return bad == 0;
@@ -364,10 +378,13 @@ public:
             if (std::sscanf(adapt, "%d,%d", &depth_lo_, &depth_hi_) != 2 || depth_lo_ < 1 || depth_lo_ > spec_k ||
                 depth_hi_ < spec_k || depth_hi_ >= kVerifyChunkMax)
                 throw std::invalid_argument("Muse: B70_MUSE_DEPTH_ADAPT=LO,HI needs 1 <= LO <= --spec <= HI <= 7");
-            std::fprintf(stderr, "[Muse] draft depth %d, adapting within %d..%d\n", spec_k, depth_lo_, depth_hi_);
+            adaptive_draft_ = depth_lo_ < depth_hi_;
+            if (adaptive_draft_)
+                std::fprintf(stderr, "[Muse] draft depth %d, adapting within %d..%d\n", spec_k, depth_lo_, depth_hi_);
         }
         muse::validate_weights(file);
-        const size_t extra = draft ? muse::df2::validate(*draft) + muse::df2::extra_bytes(muse::kPrefill) : 0;
+        const size_t draft_weights = draft ? muse::df2::validate(*draft) : 0;
+        const size_t full_draft = draft ? draft_weights + muse::df2::extra_bytes(muse::kPrefill) : 0;
         ring_.poison = gemma4_ring::parse_poison_old(std::getenv("B70_GEMMA4_SWA_RING_POISON_OLD"));
         if (!draft)
             set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
@@ -397,7 +414,14 @@ public:
         }
         // B70_MUSE_DRAFT_SPLIT=0 keeps the whole DFlash-2 assistant on card 0.
         const bool draft_split = draft && gather_ && head_split_ && env_flag("B70_MUSE_DRAFT_SPLIT", true);
-        for (int r = 0; r < tp_; ++r) preflight(r, r == 0 || draft_split ? extra : 0);
+        size_t rank0_budget = 0;
+        for (int r = 0; r < tp_; ++r) {
+            const size_t extra = draft_split
+                ? muse::df2::weight_bytes(*draft, draft_weights, tp_, r) + muse::df2::extra_bytes(muse::kPrefill, tp_, r)
+                : (r == 0 ? full_draft : 0);
+            const size_t budget = preflight(r, extra);
+            if (r == 0) rank0_budget = budget;
+        }
         std::vector<uint8_t> stage(16u << 20);
         uniform_q4k_ = true;
         for (int r = 0; r < tp_; ++r) uniform_q4k_ &= load_rank(file, r, stage);
@@ -426,11 +450,39 @@ public:
                                   a.full, a.embedding, hs.w, hs.start, hs.logits});
             }
             if (split) {
-                assistant_ = std::make_unique<muse::df2::Assistant>(devs_, *draft, stage, shards, *gather_,
-                                                                    muse::kPrefill);
-            } else {
+                // Uniformity is checked on the actual uploaded weights. Only
+                // the assistant appends allocations between here and finish_load.
+                std::array<size_t, 4> mark{}, bytes{};
+                for (int r = 0; r < tp_; ++r) {
+                    mark[r] = devs_[r].allocs.size();
+                    bytes[r] = devs_[r].total_vram_bytes;
+                }
+                try {
+                    assistant_ = std::make_unique<muse::df2::Assistant>(devs_, *draft, stage, shards, *gather_,
+                                                                        muse::kPrefill);
+                } catch (const muse::df2::NonUniformSplit&) {
+                    for (int r = 0; r < tp_; ++r) {
+                        auto& d = devs_[r];
+                        d.q.wait_and_throw();
+                        while (d.allocs.size() > mark[r]) {
+                            sycl::free(d.allocs.back(), d.ctx);
+                            d.allocs.pop_back();
+                        }
+                        d.total_vram_bytes = bytes[r];
+                    }
+                }
+            }
+            if (!assistant_) {
+                if (draft_split) {
+                    if (full_draft > rank0_budget)
+                        throw std::runtime_error("Muse: generic DFlash-2 fallback needs " +
+                            std::to_string(full_draft >> 20) + " MiB on rank 0, available " +
+                            std::to_string(rank0_budget >> 20) + " MiB after target and reserve. Reduce --ctx.");
+                    std::fprintf(stderr, "[Muse] WARN: %s Q4_K weights failed split eligibility, "
+                                         "using generic DFlash-2 on rank 0\n", split ? "draft" : "target");
+                }
                 assistant_ = std::make_unique<muse::df2::Assistant>(
-                    devs_[0], *draft, stage, shards[0].scratch, ranks_[0].embedding, head_, uniform_q4k_,
+                    devs_[0], *draft, stage, shards[0].scratch, ranks_[0].embedding, head_, uniform_q4k_ && !draft_split,
                     muse::kPrefill);
             }
             for (auto& d : devs_) d.q.wait_and_throw();
@@ -448,7 +500,30 @@ public:
     }
     bool supports_sampling() const override { return true; }
     bool supports_mtp() const override { return assistant_ != nullptr; }
-    bool mtp_is_adaptive() const override { return assistant_ && depth_lo_ != depth_hi_; }
+    bool mtp_is_adaptive() const override { return assistant_ != nullptr && (adaptive_draft_ || depth_lo_ != depth_hi_); }
+    void set_fixed_spec_depth(int k) {
+        if (k < 1 || k >= kVerifyChunkMax) throw std::invalid_argument("Muse: fixed draft depth must be 1..7");
+        spec_k_ = depth_ = depth_lo_ = depth_hi_ = k;
+        adaptive_draft_ = false;
+    }
+    bool last_forward_used_split_head() const { return last_split_head_; }
+    void copy_last_logits(float* dst, int scores) {
+        if (!dst || scores < 1 || scores != last_scores_)
+            throw std::invalid_argument("Muse: expected the last forward's scored rows");
+        const size_t vocab = cfg_.vocab_size;
+        if (!last_split_head_) {
+            devs_[0].q.memcpy(dst, logits_, scores * vocab * sizeof(float)).wait_and_throw();
+            return;
+        }
+        for (int r = 0; r < tp_; ++r) {
+            const auto& hs = head_slices_[r];
+            auto& q = devs_[r].q;
+            for (int m = 0; m < scores; ++m) {
+                q.memcpy(dst + m * vocab + hs.start, hs.logits + size_t(m) * hs.w.N, hs.w.N * sizeof(float));
+                q.wait_and_throw();
+            }
+        }
+    }
     bool supports_prompt_lookup() const override { return !assistant_; }
     int mtp_draft_count() const override { return assistant_ ? spec_k_ : lookup_k_; }
     const char* spec_kind() const override { return assistant_ ? "dflash2" : (lookup_k_ ? "lookup" : "none"); }
@@ -471,7 +546,10 @@ public:
         finish_request();
         if (gather_) gather_->reset(devs_);
         if (assistant_) assistant_->reset();
-        depth_ = spec_k_;
+        if (!adaptive_draft_) depth_ = depth_lo_ = depth_hi_ = spec_k_;
+        else depth_ = spec_k_;
+        last_split_head_ = false;
+        last_scores_ = 0;
         pos_ = ring_.hw = ring_.last_lo = 0;
         history_.clear();
         lookup_.clear();
@@ -510,7 +588,7 @@ public:
         const int keep = muse::accepted_prefix(inputs, predictions, n, stops);
         out.assign(predictions, predictions + keep + 1);
         commit(inputs, keep + 1);
-        if (assistant_ && n == want) {
+        if (adaptive_draft_ && assistant_ && n == want) {
             if (keep == n) depth_ = std::min(depth_ + 1, depth_hi_);
             else if (keep + 2 <= n) depth_ = std::max(depth_ - 1, depth_lo_);
         }
@@ -614,7 +692,8 @@ private:
         // 128 keys can therefore share one launch with the serial result.
         const int rows = verify_chunk_cap(M, 1);
         const float scale = 1.0f / std::sqrt(float(D));
-        const bool batched = fused && rows < M && M <= kVerifyChunkMax && kv_pos + 1 >= 128 &&
+        const bool batched = fused && rows < M && verify_chunk_width() > 1 &&
+                             M <= kVerifyChunkMax && kv_pos + 1 >= 128 &&
                              launch_gqa_splitk_if_applicable<false>(queue, a.q, w.keys, w.values, nullptr, nullptr,
                                                                     nullptr, nullptr, attn, M, kv_pos, h.h_local,
                                                                     h.kv_local, D, scale, w.plan.window);
@@ -665,7 +744,7 @@ private:
     }
 
     void forward(const int32_t* tokens, int M, int scores, int32_t* out) {
-        if (!tokens || M < 1 || M > muse::kPrefill || scores > kVerifyChunkMax || scores > M)
+        if (!tokens || M < 1 || M > muse::kPrefill || scores < 0 || scores > kVerifyChunkMax || scores > M)
             throw std::invalid_argument("Muse: invalid token chunk");
         prepare_kv_append(M);
         for (int m = 0; m < M; ++m)
@@ -676,14 +755,18 @@ private:
         const int E = cfg_.n_embd;
         // Only where every rank's head projection takes the uniform verification
         // kernel, whose rows do not depend on how many rows share a launch.
+        const bool verifying = M == 1 || scores > 1;
+        VerifyScope verify(verifying);
         const bool split = gather_ && head_split_ && uniform_q4k_ && scores > 0 && !sampling_active() &&
-                           (M == 1 || scores > 1) && verify_chunk_cap(scores) == scores;
+                           verifying && verify_chunk_cap(scores) == scores;
 #ifdef ARCANE_MUSE_TEST_PROBE
         observed_split_ = split;
 #endif
+        last_split_head_ = split;
+        last_scores_ = scores;
         auto submit = [&](int r) {
             // VerifyScope is thread-local. Every rank must select serial arithmetic.
-            VerifyScope verify(M == 1 || scores > 1);
+            VerifyScope rank_verify(verifying);
             auto& a = ranks_[r];
             auto& queue = devs_[r].q;
             InlineTokens8 ids{};
@@ -711,8 +794,17 @@ private:
                 launch_gemma4_softcap_argmax_parts(queue, hs.logits, scores, hs.w.N, cfg_.final_logit_softcap,
                                                    hs.part_vals, hs.part_ids, cfg_.logit_scale);
                 const size_t parts = size_t(scores) * kGemma4ArgmaxParts;
-                queue.memcpy(hs.host_vals.data(), hs.part_vals, parts * sizeof(float)).wait_and_throw();
-                queue.memcpy(hs.host_ids.data(), hs.part_ids, parts * sizeof(int32_t)).wait_and_throw();
+                const size_t values_bytes = parts * sizeof(float), ids_bytes = parts * sizeof(int32_t);
+                if (hs.pinned_vals) {
+                    b70::enqueue_pinned_host_store_words(queue, hs.part_vals, hs.pinned_vals, values_bytes);
+                    b70::enqueue_pinned_host_store_words(queue, hs.part_ids, hs.pinned_ids, ids_bytes);
+                    queue.wait_and_throw();
+                    std::memcpy(hs.host_vals.data(), hs.pinned_vals, values_bytes);
+                    std::memcpy(hs.host_ids.data(), hs.pinned_ids, ids_bytes);
+                } else {
+                    queue.memcpy(hs.host_vals.data(), hs.part_vals, values_bytes).wait_and_throw();
+                    queue.memcpy(hs.host_ids.data(), hs.part_ids, ids_bytes).wait_and_throw();
+                }
             }
         };
         if (gather_) gather_->run(devs_, submit);
@@ -742,7 +834,6 @@ private:
             }
             return;
         }
-        VerifyScope verify(M == 1 || scores > 1);
         auto& a = ranks_[0];
         launch_rmsnorm(queue, a.x + size_t(M - scores) * E, output_norm_, a.norm, scores, E, cfg_.rms_eps);
         project(queue, head_, a.norm, logits_, scores);
@@ -750,7 +841,11 @@ private:
         if (!sampling_active()) {
             launch_gemma4_softcap_argmax(queue, logits_, scores, V, cfg_.final_logit_softcap,
                                           part_vals_, part_ids_, picks_, nullptr, cfg_.logit_scale);
-            queue.memcpy(out, picks_, size_t(scores) * sizeof(*out)).wait_and_throw();
+            const size_t bytes = size_t(scores) * sizeof(*out);
+            if (picks_pinned_)
+                b70::read_via_pinned_host(queue, picks_, picks_pinned_, out, bytes);
+            else
+                queue.memcpy(out, picks_, bytes).wait_and_throw();
             return;
         }
         const int count = scores * V;

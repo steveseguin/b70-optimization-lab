@@ -26,7 +26,8 @@
 // Parallel readers release a block only after all six slices land. Include ONLY from mla_moe_tu.cpp.
 //
 // Router readback (B70_DSV41_PACKED_ROUTER_READBACK=1, default): ids and weights share one [int32 | float] device
-// packet and come back in one waited copy (dsv41_ep::read_ep6_router_packet, from steveseguin PR #357 / #356).
+// packet (steveseguin PR #357 / #356). A kernel stores it into pinned host memory by default.
+// B70_DSV41_PINNED_READBACK=0 restores the waited pageable copy for packets and chosen tokens.
 //
 // Balanced routed MoE (Wave-18I, B70_DSV41_BALANCED_MOE_DPAS=1, default): --mode balanced repacks every I-quant
 // routed bank to the XMX layout of xe2_dsv41_iquant_moe_dpas.hpp in place on its own card (set_quality_mode, empty
@@ -261,6 +262,12 @@ constexpr int row_cone_blocks(int64_t rem) noexcept {
     if (rem <= 0) return kLayers;
     const int64_t steps = 1 + (rem - 1) / (kSwa - 1);
     return int(std::clamp<int64_t>(int64_t(kLayers) + 1 - steps, int64_t(kCandSource) + 1, kLayers));
+}
+// Experimental post-only epilogue: only a full-sized row-cone prefill chunk with a real block cut.
+constexpr bool cone_post_only_candidate(bool enabled, bool lossless_resident_row_cone, int M,
+                                        int n_blocks, int head_rows, int tap_rows, bool verify) noexcept {
+    return enabled && lossless_resident_row_cone && M >= 256 && n_blocks > 0 && n_blocks < kLayers &&
+           head_rows == 0 && tap_rows == 0 && !verify;
 }
 // W21S-CONE-END
 static_assert(causal_cone_blocks(0, 512) == 40 && causal_cone_blocks(1, 512) == 40 &&
@@ -619,11 +626,13 @@ struct Dsv41ScatterHitRowsKernel : HitKernelProperties {
 // (or that the B70_DSV41_TIER0_MAX_MIB test cap limits) offloads: Tier 0 (VRAM) keeps what is left after its
 // non-expert bytes and its staging bank. Tier 1 (host RAM) is planned once for the whole process and split in
 // proportion to what each rank could not keep in VRAM; the remainder streams from the GGUF shards (Tier 2).
+inline constexpr size_t kDsv41Tier2Workers = 4;
+
 struct Dsv41OffloadBudget {
-    bool active = false;
+    bool active = false, host_auto = false;
     std::array<bool, dsv41_ep::kMaxEpRanks> offloads{};
     std::array<uint64_t, dsv41_ep::kMaxEpRanks> vram_expert{}, needed{}, host{};
-    uint64_t host_total = 0, bounce_reserve = 0;
+    uint64_t host_total = 0, bounce_reserve = 0, host_cap = 0;
 };
 
 // Wave-23K: the host-wide Tier-1 RAM ceiling before any bounce reserve. config: --moe-host-gb text, or nullptr /
@@ -697,10 +706,11 @@ inline Dsv41OffloadBudget plan_dsv41_offload(int n, const uint64_t* free_vram, c
     }
     if (!total) return p;
     const char* config = host_gb ? host_gb : std::getenv("B70_MOE_HOST_GB");
-    const bool auto_mode = !config || std::string_view(config) == "auto";
+    p.host_auto = !config || std::string_view(config) == "auto";
+    p.host_cap = dsv41_host_ram_cap_bytes(mem, config);
     uint64_t host = 0;
-    if (auto_mode) {
-        const uint64_t raw_cap = dsv41_host_ram_cap_bytes(mem, config);
+    if (p.host_auto) {
+        const uint64_t raw_cap = p.host_cap;
         if (exact_needed && raw_cap >= total) {
             p.bounce_reserve = 0;
             host = total;
@@ -713,14 +723,14 @@ inline Dsv41OffloadBudget plan_dsv41_offload(int n, const uint64_t* free_vram, c
                 for (int r = 0; r < n; ++r) demand_ranks += p.needed[size_t(r)] > 0 ? 1 : 0;
             const uint64_t reserve_ranks = exact_needed ? uint64_t(demand_ranks) : uint64_t(n);
             const uint64_t per_worker = std::max(max_single_expert, worker_bounce_bytes);
-            const unsigned __int128 br128 = static_cast<unsigned __int128>(reserve_ranks * 4u) * per_worker;
+            const unsigned __int128 br128 = static_cast<unsigned __int128>(reserve_ranks * kDsv41Tier2Workers) * per_worker;
             if (br128 > UINT64_MAX) throw std::overflow_error("DeepSeek41 offload: bounce reserve overflow");
             host = std::min(total, raw_cap);
             p.bounce_reserve = uint64_t(br128);
             host = host > p.bounce_reserve ? host - p.bounce_reserve : 0;
         }
     } else {
-        host = std::min(total, dsv41_host_ram_cap_bytes(mem, config));
+        host = std::min(total, p.host_cap);
     }
     p.host_total = host;
     // Largest remainder in proportion to each rank's offload; ties go to the lower rank.
@@ -742,6 +752,27 @@ inline Dsv41OffloadBudget plan_dsv41_offload(int n, const uint64_t* free_vram, c
         ++given;
     }
     return p;
+}
+// Only preflight when even zero Tier-1 residency would not cover the conservative reserve.
+inline bool warn_dsv41_auto_bounce_budget(const Dsv41OffloadBudget& budget, int ranks,
+                                       const std::vector<dsv41_tier::ExpertDesc>* descs, const int* prob_per_layer,
+                                       size_t layers, std::FILE* report = stderr) {
+    if (!budget.host_auto || budget.bounce_reserve <= budget.host_cap) return false;
+    unsigned __int128 worker_bytes = 0;
+    for (int r = 0; r < ranks; ++r) {
+        const size_t i = size_t(r);
+        if (!budget.offloads[i] || !budget.needed[i]) continue;
+        const auto plan = dsv41_tier::plan_tiers(descs[i], size_t(budget.vram_expert[i]), size_t(budget.host[i]),
+                                                 layers * size_t(prob_per_layer[i]));
+        worker_bytes += static_cast<unsigned __int128>(dsv41_tier::planned_tier2_worker_bytes(descs[i], plan)) *
+                        kDsv41Tier2Workers;
+    }
+    if (worker_bytes <= budget.host_cap) return false;
+    constexpr double MiB = double(1u << 20);
+    std::fprintf(report, "[DeepSeek41] WARN: SSD expert read buffers need %.2f MiB but the automatic host RAM "
+                         "allowance is %.2f MiB. Startup may need more RAM; no offload settings were changed.\n",
+                         double(worker_bytes) / MiB, double(budget.host_cap) / MiB);
+    return true;
 }
 // W22U-TIER-END
 
@@ -1353,6 +1384,7 @@ class DeepSeek41Graph final : public ModelGraph {
     std::array<std::vector<int32_t>, 2> draft_overlap_module_rows_;
     std::vector<int32_t> host_ids;                        // [M, 6]
     std::vector<float> host_w;                            // [M, 6]
+    bool pinned_readback_ = env_flag("B70_DSV41_PINNED_READBACK", true);
     std::vector<std::byte> host_route_packet;             // pageable [M * 6 ids | M * 6 weights]
     std::vector<std::vector<int32_t>> sample_histories_;
 
@@ -1391,6 +1423,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // it runs and 0 otherwise, so a forward_chunk from any other caller runs all 40 blocks.
     bool causal_cone_prefill_ = env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true);
     bool row_cone_prefill_ = env_flag("B70_DSV41_ROW_CONE_PREFILL", true);
+    bool row_cone_post_only_ = env_flag("B70_DSV41_ROW_CONE_POST_ONLY", false);
     bool offload_row_cone_ = env_flag("B70_DSV41_OFFLOAD_ROW_CONE", true);
     int cone_width_ = 0;
     uint64_t cone_skipped_blocks_ = 0, cone_skipped_rows_ = 0;
@@ -1469,14 +1502,16 @@ class DeepSeek41Graph final : public ModelGraph {
     std::vector<DeviceContext> devs;
     std::array<Rank, dsv41_graph_detail::kMaxRanks> ranks{};
     DevWeight tok_embd, output_w;   // --embed-host: tok_embd is a descriptor (ptr null) of the host table
-    // Only the raw-DSpark control needs a separate packed target head.
     struct DenseBufferFree {
         sycl::queue* q;
-        void operator()(uint8_t* p) const noexcept {
+        void operator()(void* p) const noexcept {
             try { q->wait(); sycl::free(p, *q); } catch (...) {}
         }
     };
     using DenseBuffer = std::unique_ptr<uint8_t, DenseBufferFree>;
+    // Each in-order owner queue reuses its pinned buffer only after the preceding read has completed.
+    std::array<std::unique_ptr<std::byte, DenseBufferFree>, dsv41_graph_detail::kMaxRanks> readback_host_{};
+    // Only the raw-DSpark control needs a separate packed target head.
     DenseBuffer packed_head_{nullptr, DenseBufferFree{nullptr}};
     size_t packed_head_bytes_ = 0;
     DevWeight raw_head_;
@@ -1564,10 +1599,10 @@ class DeepSeek41Graph final : public ModelGraph {
 #else
     bool tier2_slice_par_ = false;
 #endif
-    // Streamed experts land in the staging bank through the copy engine. A host wait alone did not make those
-    // bytes reliably visible to the compute queue: about one six-card Q3 worker in three read a stale expert,
-    // and the promotion copy kept it in a probation slot (notes/2026-12-19-dsv41-offload-stage-visibility.md).
-    // The default adds a compute-queue barrier on a copy-queue event. Diagnostics only:
+    // Retain the measured BCS-to-compute visibility mitigation (8631b434cd): all ten barrier workers
+    // matched the reference trace. Stale expert bytes were never observed directly. Later divergences
+    // localized to host router packets, addressed separately by the pinned kernel store in read_route_packet.
+    // See notes/2026-12-19-dsv41-offload-stage-visibility.md. Diagnostics only:
     // B70_DSV41_STAGE_ENGINE=nodep restores the host wait alone, =compute stages on the compute queue.
     int stage_engine_ = [] {
         const char* v = std::getenv("B70_DSV41_STAGE_ENGINE");
@@ -2750,6 +2785,7 @@ class DeepSeek41Graph final : public ModelGraph {
         }
         if (dspark) dspark->free();   // its exchanges use ep_comm; its buffers live on devs
         dspark.reset();
+        for (auto& buffer : readback_host_) buffer.reset();
         ep_comm.reset();
         epn_comm_.reset();
 #if defined(B70_DSV41_HAS_EXPERT_TIER)
@@ -3036,6 +3072,7 @@ class DeepSeek41Graph final : public ModelGraph {
                                                tier0_cap, mem, host_gb, prob_bytes.data(), exact_needed.data(),
                                                worker_bounce);
         if (!budget.active) return;
+        warn_dsv41_auto_bounce_budget(budget, n_ranks_, descs.data(), prob_pl.data(), kLayers);
         tier2_slice_par_ = dsv41_tier::tier2_slice_par_enabled();
         offload_active_ = true;
         constexpr double MiB = double(1u << 20);
@@ -3058,7 +3095,8 @@ class DeepSeek41Graph final : public ModelGraph {
             const auto& rank_descs = descs[size_t(r)];
             off.pool = std::make_unique<dsv41_tier::Dsv41TieredExpertPool>(
                 std::span<const dsv41_tier::ExpertDesc>(rank_descs), std::span<const std::string>(paths),
-                size_t(off.vram_budget), size_t(off.host_budget), size_t(kLayers) * size_t(off.prob_per_layer), 4);
+                size_t(off.vram_budget), size_t(off.host_budget), size_t(kLayers) * size_t(off.prob_per_layer),
+                kDsv41Tier2Workers);
             const auto& pl = off.pool->plan();
             off.prob_per_layer = int(pl.probation_slots / size_t(kLayers));   // 0 when nothing was offloaded
             if (prob_req < 0 && !xeh_loaded_ && pl.tier2_experts && env_flag("B70_DSV41_PROBATION_SLACK", true)) {
@@ -3490,6 +3528,16 @@ class DeepSeek41Graph final : public ModelGraph {
         host_ids.resize(M * kTopK);
         host_w.resize(M * kTopK);
         host_route_packet.resize(dsv41_ep::ep6_router_packet_bytes(M * kTopK));
+        if (pinned_readback_) {
+            const size_t bytes = std::max(host_route_packet.size(), size_t(kVerifyMax) * sizeof(int32_t));
+            const size_t aligned = (bytes + 3) & ~size_t(3);
+            for (size_t r = 0; r < devs.size(); ++r) {
+                auto& q = devs[r].q;
+                auto* pinned = sycl::malloc_host<std::byte>(aligned, q);
+                if (!pinned) throw std::bad_alloc();
+                readback_host_[r] = {pinned, DenseBufferFree{&q}};
+            }
+        }
         sample_histories_.resize(1);
         if (!set_quality_mode(int(initial_mode.value_or(QualityMode::Lossless)), -1, -1.0f))
             throw std::invalid_argument("DeepSeek41: unsupported initial quality mode");
@@ -5463,6 +5511,15 @@ private:
 #endif
     }
 
+    void read_route_packet(int owner, sycl::queue& q, const std::byte* packet, size_t slots) {
+        if (pinned_readback_) {
+            dsv41_ep::read_ep6_router_packet_pinned(q, packet, readback_host_[size_t(owner)].get(),
+                                                    host_ids.data(), host_w.data(), slots);
+        } else {
+            dsv41_ep::read_ep6_router_packet(q, packet, host_route_packet.data(), host_ids.data(), host_w.data(), slots);
+        }
+    }
+
     void ffn(const Block& b, int M) {
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
@@ -5679,10 +5736,9 @@ private:
         } else {
             ep_comm->try_enqueue_preexport_x(b.owner, rk.cur, M);
         }
-        // Routes to pageable host memory: one waited copy of the packet, or (packed readback off) two waited copies.
+        // The unpacked diagnostic path keeps its two waited pageable copies.
         if (packed_router_readback) {
-            dsv41_ep::read_ep6_router_packet(q, rk.route_packet, host_route_packet.data(), host_ids.data(),
-                                             host_w.data(), slots);
+            read_route_packet(b.owner, q, rk.route_packet, slots);
         } else {
             q.memcpy(host_ids.data(), route_ids, slots * sizeof(int32_t));
             q.wait_and_throw();
@@ -5765,8 +5821,7 @@ private:
                  double t_rt0, Shared& shared) {
         using namespace dsv41_graph_detail;
         if (packed_router_readback) {
-            dsv41_ep::read_ep6_router_packet(q, rk.route_packet, host_route_packet.data(), host_ids.data(),
-                                             host_w.data(), slots);
+            read_route_packet(b.owner, q, rk.route_packet, slots);
         } else {
             q.memcpy(host_ids.data(), route_ids, slots * sizeof(int32_t));
             q.wait_and_throw();
@@ -5844,7 +5899,7 @@ private:
         return rows;
     }
 
-    bool run_block(const Block& b, int M, int pos0, bool attn_collapsed = false) {
+    bool run_block(const Block& b, int M, int pos0, bool attn_collapsed, bool allow_next_attn_fusion) {
         using namespace dsv41_graph_detail;
         if (b.il > 0 && !attn_collapsed) {
             const int prev = blocks[size_t(b.il - 1)].owner;
@@ -5899,7 +5954,7 @@ private:
         profile_end(q, bp_.ep_moe_s);
         const int next_il = b.il + 1;
         const bool next_has_tap = tap_rows_ > 0 && next_il >= kTapLayer0 && next_il < kTapLayer0 + 3;
-        const bool fuse_next_attn = hc_fuse_post_collapse_ && (next_il < kLayers) &&
+        const bool fuse_next_attn = allow_next_attn_fusion && hc_fuse_post_collapse_ && (next_il < kLayers) &&
                                     (blocks[size_t(next_il)].owner == b.owner) &&
                                     (blocks[size_t(next_il)].engram < 0) && !next_has_tap;
         if (fuse_next_attn) {
@@ -5960,13 +6015,24 @@ private:
         return pick == sampler::kNoToken ? (json_active() ? -1 : 0) : static_cast<int32_t>(pick);
     }
 
+    void read_tokens(int hr, int32_t* dst, const int32_t* src, int M) {
+        if (M < 1 || M > dsv41_graph_detail::kVerifyMax)
+            throw std::invalid_argument("DeepSeek41: invalid chosen-token count");
+        auto& q = devs[size_t(hr)].q;
+        const size_t bytes = size_t(M) * sizeof(int32_t);
+        if (pinned_readback_) {
+            b70::read_via_pinned_host(q, src, readback_host_[size_t(hr)].get(), dst, bytes);
+        } else {
+            q.memcpy(dst, src, bytes);
+            q.wait_and_throw();
+        }
+    }
+
     int32_t select_token(int pos) {
         const int hr = head_rank_;
         if (!logits_selection_active()) {
-            auto& q = devs[size_t(hr)].q;
             int32_t tok = -1;
-            q.memcpy(&tok, ranks[size_t(hr)].argmax, sizeof(tok));
-            q.wait_and_throw();
+            read_tokens(hr, &tok, ranks[size_t(hr)].argmax, 1);
             return tok;
         }
         return sample_row(0, pos, nullptr);
@@ -6119,8 +6185,14 @@ private:
             embed(tokens, M);
             bool attn_collapsed = false;
             const int n_blocks = cone_blocks(M, head_rows, verify);
-            for (int il = 0; il < n_blocks; ++il)
-                attn_collapsed = run_block(blocks[size_t(il)], M, pos0, attn_collapsed);
+            const bool post_only_at_cut = cone_post_only_candidate(
+                row_cone_post_only_, ep6_fast_ && !speed_mode_ && use_row_cone(),
+                M, n_blocks, head_rows, tap_rows_, verify);
+            for (int il = 0; il < n_blocks; ++il) {
+                // The cut block still commits its post streams; only its dead next-attention scratch may be skipped.
+                const bool allow_next_attn_fusion = !post_only_at_cut || il + 1 < n_blocks;
+                attn_collapsed = run_block(blocks[size_t(il)], M, pos0, attn_collapsed, allow_next_attn_fusion);
+            }
             cone_skipped_blocks_ += uint64_t(kLayers - n_blocks);
             cone_skipped_rows_ += uint64_t(kLayers - n_blocks) * uint64_t(M);
             if (head_rows) head(M, head_rows);
@@ -6352,9 +6424,7 @@ public:
             try {
                 if (!logits_selection_active()) {
                     std::array<int32_t, kVerifyMax> sampled{};
-                    auto& q = devs[size_t(hr)].q;
-                    q.memcpy(sampled.data(), ranks[size_t(hr)].argmax, size_t(M) * sizeof(int32_t));
-                    q.wait_and_throw();
+                    read_tokens(hr, sampled.data(), ranks[size_t(hr)].argmax, M);
                     n_keep = dsv41_dspark::walk_dspark_tree(
                         tree, [&](int u) { return sampled[size_t(u)]; },
                         [&](int32_t tok) { return is_stop(tok, stop_ids); },
@@ -6423,9 +6493,7 @@ public:
         int row = 0;
         try {
             if (!logits_selection_active()) {
-                auto& q = devs[size_t(hr)].q;
-                q.memcpy(sampled.data(), ranks[size_t(hr)].argmax, size_t(M) * sizeof(int32_t));
-                q.wait_and_throw();
+                read_tokens(hr, sampled.data(), ranks[size_t(hr)].argmax, M);
             } else {
                 // UniversalEngine recorded cur_tok and appends the accepted drafts on return: rows after the first see
                 // their accepted ancestors only for the length of this loop.

@@ -103,8 +103,9 @@ struct Probe {
         q.memcpy(x, src.data(), src.size() * 4).wait_and_throw();
         for (int side : {0, 1}) {
             q.fill(y, 3.f, src.size());
-            if (side) q.parallel_for(sycl::range<1>(src.size()), Conv<true>{x, bs, dy, y});
-            else q.parallel_for(sycl::range<1>(src.size()), Conv<false>{x, bs, dy, y});
+            const sycl::nd_range<1> launch(src.size(), 256);
+            if (side) q.parallel_for(launch, Conv<true>{x, bs, dy, y});
+            else q.parallel_for(launch, Conv<false>{x, bs, dy, y});
             q.memcpy(got.data(), y, got.size() * 4).wait_and_throw();
             for (int t = 0; t < max_rows; ++t) for (int c = 0; c < embd; ++c) {
                 float ref = side ? 3.f : 0.f;
@@ -129,7 +130,7 @@ struct MuseGlimmerProbe {
         g.depth_lo_ = 3;
         CHECK(g.mtp_is_adaptive() && g.mtp_draft_count() == 7);
         for (int depth : {7, 3, 1, 5, 2, 4, 6}) {
-            g.spec_k_ = g.depth_lo_ = g.depth_hi_ = depth;
+            g.set_fixed_spec_depth(depth);
             g.reset();
             CHECK(!g.mtp_is_adaptive() && g.mtp_draft_count() == depth);
             int32_t cur = g.forward_chunk(ids.data(), n, true);

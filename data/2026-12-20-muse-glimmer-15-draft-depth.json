@@ -3662,5 +3662,356 @@
  "engines": {
   "fixed_sweep": "suite1 engine (source f67031eb22), the measured 20 December suite engine",
   "adaptive": "adapt1: source 22accceb10 plus the B70_MUSE_DEPTH_ADAPT change in muse_glimmer_graph.hpp"
+ },
+ "adaptive_depth_suite_summary": {
+  "note": "Compact summary extracted from archived rejected adaptive-depth 12-task JSON dumps (removed ~2.2 MB / ~100k lines of duplicated token timestamps).",
+  "engine_sha256": "d76b19c6ea23f7b6f636b7533c6b2086d32bf7229cc5dddf7f8b538ba4e05c8c",
+  "source_head": "ba4f10430d1d1cdf523604ad05070f4eb137676f",
+  "suite_sha256": "cdf65eae1b63d39fdca0ae320a91535c3108a6c0bb60c337bf7a060d83f3990c",
+  "reports_sha256": {
+   "muse_1_quality.json": "4e215cc2c838543adef5c789e5b2fb16ff1bc155fa28a52dfa87e215d4326f0f",
+   "muse_1_suite.json": "5cb1106efec7410529ac3c2027a2e051d44d0477d4784f4ef04565f7287bc3b5",
+   "muse_2_quality.json": "dd831de323623a4b0d619256ffb2d72b253c6eadbd666999eb328be6c3794743",
+   "muse_2_suite.json": "e6d03f677ddc4c8afa368bd6a042a84507ada63a00f6bb034f671cbff56ba94d",
+   "muse_4_http.json": "c46bf0aa11dfbb7d4f6c319ba202b557591d1b6a03f7c4f5ce5ceadcaedac784",
+   "muse_4_quality.json": "13c2a1479ca30767432a6728cd7cc379d5118cc67164b0df805972c59ea52458",
+   "muse_4_suite.json": "6c714dd9c1e06fbcab0b5b0f847bb30dcd84cf8627f264dd130b19cf96d36e42"
+  },
+  "layouts": {
+   "muse_1": {
+    "cards": [
+     0
+    ],
+    "ctx": 12288,
+    "depth": 4,
+    "new_gpu_faults": 0,
+    "source_suite_sha256": "5cb1106efec7410529ac3c2027a2e051d44d0477d4784f4ef04565f7287bc3b5",
+    "arms": {
+     "serial1": {
+      "first100_median_tok_s": 31.5453,
+      "full_reply_tok_s": 31.5848,
+      "first100_s": 37.672,
+      "full_decode_s": 189.965,
+      "wall_s": 195.015,
+      "steps": 0,
+      "drafted": 0,
+      "accepted": 0,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     },
+     "assisted1": {
+      "first100_median_tok_s": 63.8628,
+      "full_reply_tok_s": 47.8858,
+      "first100_s": 18.233,
+      "full_decode_s": 125.298,
+      "wall_s": 130.559,
+      "steps": 2492,
+      "drafted": 8439,
+      "accepted": 3509,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     },
+     "assisted2": {
+      "first100_median_tok_s": 63.9097,
+      "full_reply_tok_s": 47.834,
+      "first100_s": 18.216,
+      "full_decode_s": 125.434,
+      "wall_s": 130.681,
+      "steps": 2492,
+      "drafted": 8439,
+      "accepted": 3509,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     },
+     "serial2": {
+      "first100_median_tok_s": 31.531,
+      "full_reply_tok_s": 31.5671,
+      "first100_s": 37.691,
+      "full_decode_s": 190.071,
+      "wall_s": 195.111,
+      "steps": 0,
+      "drafted": 0,
+      "accepted": 0,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     }
+    },
+    "assisted_first100_mean_tok_s": 63.8863,
+    "assisted_full_reply_mean_tok_s": 47.8599,
+    "assisted_wall_mean_s": 130.62
+   },
+   "muse_2": {
+    "cards": [
+     0,
+     1
+    ],
+    "ctx": 12288,
+    "depth": 4,
+    "new_gpu_faults": 0,
+    "source_suite_sha256": "e6d03f677ddc4c8afa368bd6a042a84507ada63a00f6bb034f671cbff56ba94d",
+    "arms": {
+     "serial1": {
+      "first100_median_tok_s": 48.4707,
+      "full_reply_tok_s": 48.5814,
+      "first100_s": 24.556,
+      "full_decode_s": 123.504,
+      "wall_s": 127.027,
+      "steps": 0,
+      "drafted": 0,
+      "accepted": 0,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     },
+     "assisted1": {
+      "first100_median_tok_s": 103.0696,
+      "full_reply_tok_s": 76.3718,
+      "first100_s": 11.348,
+      "full_decode_s": 78.563,
+      "wall_s": 82.291,
+      "steps": 2492,
+      "drafted": 8439,
+      "accepted": 3509,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     },
+     "assisted2": {
+      "first100_median_tok_s": 103.1326,
+      "full_reply_tok_s": 76.2656,
+      "first100_s": 11.346,
+      "full_decode_s": 78.672,
+      "wall_s": 82.398,
+      "steps": 2492,
+      "drafted": 8439,
+      "accepted": 3509,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     },
+     "serial2": {
+      "first100_median_tok_s": 48.48,
+      "full_reply_tok_s": 48.552,
+      "first100_s": 24.565,
+      "full_decode_s": 123.579,
+      "wall_s": 127.102,
+      "steps": 0,
+      "drafted": 0,
+      "accepted": 0,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     }
+    },
+    "assisted_first100_mean_tok_s": 103.1011,
+    "assisted_full_reply_mean_tok_s": 76.3187,
+    "assisted_wall_mean_s": 82.344
+   },
+   "muse_4": {
+    "cards": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "ctx": 12288,
+    "depth": 4,
+    "new_gpu_faults": 0,
+    "source_suite_sha256": "6c714dd9c1e06fbcab0b5b0f847bb30dcd84cf8627f264dd130b19cf96d36e42",
+    "arms": {
+     "serial1": {
+      "first100_median_tok_s": 66.5589,
+      "full_reply_tok_s": 66.569,
+      "first100_s": 17.942,
+      "full_decode_s": 90.132,
+      "wall_s": 92.692,
+      "steps": 0,
+      "drafted": 0,
+      "accepted": 0,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     },
+     "assisted1": {
+      "first100_median_tok_s": 139.4705,
+      "full_reply_tok_s": 101.8649,
+      "first100_s": 8.431,
+      "full_decode_s": 58.902,
+      "wall_s": 61.545,
+      "steps": 2492,
+      "drafted": 8439,
+      "accepted": 3509,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     },
+     "assisted2": {
+      "first100_median_tok_s": 139.6177,
+      "full_reply_tok_s": 101.7674,
+      "first100_s": 8.439,
+      "full_decode_s": 58.958,
+      "wall_s": 61.604,
+      "steps": 2492,
+      "drafted": 8439,
+      "accepted": 3509,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     },
+     "serial2": {
+      "first100_median_tok_s": 66.6856,
+      "full_reply_tok_s": 66.7467,
+      "first100_s": 17.908,
+      "full_decode_s": 89.892,
+      "wall_s": 92.453,
+      "steps": 0,
+      "drafted": 0,
+      "accepted": 0,
+      "output_digests": {
+       "incident-retrospective": "2610f5eb502b5680483e22d599af527f130db36f8a5c370034eacce5fca2e392",
+       "code-review": "bf11b6b5c3a4cd5eb51d126114e14d2d25b492ed9d37e18de5918e42fa86a62d",
+       "customer-email": "a036a1e82eb122ab71238f1759b7f5e93809bbb77a487f46b51e034b142a6ea3",
+       "sql-debugging": "4fa60a18061e3c5e01f8113674bcbfa1d8e54b6b0f393187272f9b7c857a429a",
+       "release-plan": "c73e980d74fac142c309c349a66c5c19be83c80b836dc580341448ce7b0bd979",
+       "benchmark-analysis": "0267cadc512d12066ce2ecbc7bb540a2e6369e15dfd3e978628709741d52ec3c",
+       "architecture-tradeoff": "5c9afc327b9e2de9b5d74166decfe67a3cd3a7306ba0ee19f25b91c7a6f94693",
+       "bug-report-synthesis": "0a9d02f1556ae419d623b9c2d7e2542926596521f88569fa2a7e6faec38a1719",
+       "technical-guide": "5e99b201d39754820e74ea8875c560eefd3145fd10330f57f4170c9ae2688724",
+       "risk-register": "c7e37eaf0293b7c5bb3d011950484e8c1d46f006d40cad9cfedba22921846bb0",
+       "performance-hypotheses": "64ecffea400f48604e9126a95323a3d1b7d2e9e1ee15a1fbd2334c94485a8151",
+       "decision-memo": "1107832139cfcf4341ae02679859bed76af090b958290f7f2cc440606d7d3177"
+      }
+     }
+    },
+    "assisted_first100_mean_tok_s": 139.5441,
+    "assisted_full_reply_mean_tok_s": 101.8161,
+    "assisted_wall_mean_s": 61.575
+   }
+  }
  }
 }
