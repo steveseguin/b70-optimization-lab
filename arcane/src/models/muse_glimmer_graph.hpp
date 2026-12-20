@@ -9,6 +9,7 @@
 #include "xe2_q4k_uniform.hpp"
 #include "xe2_q4k_muse_bf16x2_dpas.hpp"
 #include "xe2_q4k_muse_vnni_dpas.hpp"
+#include "xe2_host_cache.hpp"
 #include "muse_glimmer_dflash.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
@@ -172,6 +173,23 @@ inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, boo
     return 2 * (q8 ? elems + elems / 32 * sizeof(uint16_t) : elems * sizeof(uint16_t));
 }
 
+namespace hc_plan {
+inline size_t rank_snapshot_bytes(const ModelConfig& cfg, const Layout& shard, int pos,
+                                  bool q8_kv, bool include_df2 = false, int df2_rows = 0) {
+    if (pos < 0) throw std::invalid_argument("Muse HC: negative snapshot position");
+    const size_t kv_dim = size_t(shard.heads.kv_dim_loc);
+    size_t total = 0;
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        const size_t rows = size_t(cfg.layer_is_swa.at(l) ? std::min(pos, cfg.swa_window) : pos);
+        const size_t elems = rows * kv_dim;
+        total += q8_kv ? 2u * (elems + (elems / 32u) * sizeof(uint16_t))
+                       : 2u * elems * sizeof(uint16_t);
+    }
+    if (include_df2) total += df2_snapshot_bytes(df2_rows);
+    return total;
+}
+} // namespace hc_plan
+
 struct TreeDeviceMeta;
 } // namespace b70::muse
 
@@ -306,6 +324,191 @@ class MuseGlimmerGraph final : public ModelGraph {
         int through[kVerifyChunkMax] = {};
     } stats_;
     std::vector<int32_t> history_;
+    HostPrefixCache hc_cache_;
+    bool hc_serve_mode_ = false, hc_logged_ = false, hc_warned_ = false, hc_hist_ok_ = true;
+    const bool hc_stats_ = env_flag("B70_HOST_CACHE_STATS", false);
+    std::vector<int32_t> hc_hist_;
+    PrefillCacheStats hc_last_{};
+
+    bool hc_active() const noexcept { return hc_cache_.enabled(); }
+    void init_host_cache() {
+        const HostCacheEnvConfig ec = parse_host_cache_env(/*wide_slots=*/1, hc_serve_mode_);
+        if (!hc_warned_) {
+            if (ec.invalid_flag)
+                std::fprintf(stderr, "[Muse] unknown B70_HOST_CACHE=%s; using auto\n", ec.raw_flag.c_str());
+            if (ec.invalid_mb_flag)
+                std::fprintf(stderr, "[Muse] invalid B70_HOST_CACHE_MB=%s; using default 1024 MiB\n", ec.raw_mb_flag.c_str());
+            if (ec.invalid_min_flag)
+                std::fprintf(stderr, "[Muse] invalid B70_HOST_CACHE_MIN=%s; using default 16 tokens\n", ec.raw_min_flag.c_str());
+            hc_warned_ = ec.invalid_flag || ec.invalid_mb_flag || ec.invalid_min_flag;
+        }
+        hc_cache_.configure(ec.enabled, ec.max_bytes, ec.min_tokens);
+        if (!hc_cache_.enabled()) hc_hist_.clear();
+        if (hc_cache_.enabled() && !hc_logged_) {
+            hc_logged_ = true;
+            std::fprintf(stderr, "[Muse] Host prefix cache enabled (budget=%zu MiB, min_tokens=%zu, pageable ring)\n",
+                         hc_cache_.max_bytes() >> 20, hc_cache_.min_tokens());
+        }
+    }
+    HostCacheKey hc_key() const noexcept {
+        HostCacheKey k{};
+        k.quality_mode = int(quality_.mode);
+        k.q8_kv = quality_.q8_kv;
+        k.moe_top_k = tp_;
+        k.has_df2 = (assistant_ != nullptr);
+        k.xebit4_int8 = vnni_repack_;
+#ifndef B70_XE_LPG
+        k.esimd_hc_up = uniform_prefill_ && prefill_xmx_enabled(muse::kPrefill);
+        k.bf16_wire = (vnni_planes() == 1);
+#endif
+        return k;
+    }
+    template<class Fn>
+    static void visit_layer_kv(const Layer& w, bool q8_kv, int pos, int kv_dim, int cap, Fn&& fn) {
+        const bool swa = w.plan.window > 0;
+        const muse::hc_plan::RingSlicePlan sp = swa
+            ? muse::hc_plan::plan_swa_slice(pos, w.plan.window, cap)
+            : muse::hc_plan::RingSlicePlan{0, pos, 0, pos, 0};
+        if (sp.rows <= 0) return;
+        const size_t q8_row = size_t(kv_dim);
+        const size_t sc_row = size_t(kv_dim / 32) * sizeof(sycl::half);
+        const size_t f16_row = size_t(kv_dim) * sizeof(sycl::half);
+        auto emit_plane = [&](void* base, size_t row_bytes) {
+            uint8_t* p = static_cast<uint8_t*>(base);
+            fn(p + size_t(sp.s0) * row_bytes, swa ? p + size_t(cap + sp.s0) * row_bytes : nullptr,
+               size_t(sp.first) * row_bytes);
+            if (sp.second > 0)
+                fn(p, swa ? p + size_t(cap) * row_bytes : nullptr, size_t(sp.second) * row_bytes);
+        };
+        if (q8_kv) {
+            emit_plane(w.k_q8, q8_row);
+            emit_plane(w.k_sc, sc_row);
+            emit_plane(w.v_q8, q8_row);
+            emit_plane(w.v_sc, sc_row);
+        } else {
+            emit_plane(w.keys, f16_row);
+            emit_plane(w.values, f16_row);
+        }
+    }
+    bool save_host_snapshot(int32_t next_tok) {
+        if (!hc_active() || !hc_hist_ok_ || pos_ <= 0 || pos_ > ctx_ ||
+            size_t(pos_) < hc_cache_.min_tokens() || hc_hist_.size() != size_t(pos_))
+            return false;
+        if (assistant_ && assistant_->committed() != pos_) return false;
+        const HostCacheKey key = hc_key();
+        std::vector<size_t> rank_target_bytes(size_t(tp_), 0);
+        std::vector<size_t> rank_total_bytes(size_t(tp_), 0);
+        size_t df2_bytes = 0, total = 0;
+        HostCacheEntry entry;
+        try {
+            if (assistant_) df2_bytes = assistant_->host_cache_bytes(pos_);
+            for (int r = 0; r < tp_; ++r) {
+                const size_t tb = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[size_t(r)].layout, pos_, quality_.q8_kv);
+                const size_t rb = tb + (r == 0 ? df2_bytes : 0);
+                if (rb < tb || rb > std::numeric_limits<size_t>::max() - total) return false;
+                rank_target_bytes[size_t(r)] = tb;
+                rank_total_bytes[size_t(r)] = rb;
+                total += rb;
+            }
+            if (!hc_cache_.prepare_slot(key, hc_hist_.data(), hc_hist_.size(), total, next_tok)) return false;
+            entry.key = key;
+            entry.tokens = hc_hist_;
+            entry.next_tok = next_tok;
+            entry.df2_valid_from = assistant_ ? assistant_->valid_from() : 0;
+            entry.rank_blobs.resize(size_t(tp_));
+            for (int r = 0; r < tp_; ++r) entry.rank_blobs[size_t(r)].resize(rank_total_bytes[size_t(r)]);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        for (int r = 0; r < tp_; ++r) {
+            auto& q = devs_[size_t(r)].q;
+            uint8_t* dst = entry.rank_blobs[size_t(r)].data();
+            size_t off = 0;
+            with_host_cache_copy_batch(q, [&] {
+                const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
+                for (const Layer& w : ranks_[size_t(r)].layers) {
+                    visit_layer_kv(w, quality_.q8_kv, pos_, kv_dim, ring_.cap,
+                        [&](uint8_t* primary, uint8_t*, size_t bytes) {
+                            q.memcpy(dst + off, primary, bytes);
+                            off += bytes;
+                        });
+                }
+            });
+            if (off != rank_target_bytes[size_t(r)])
+                throw std::logic_error("Muse HC: snapshot target size drift");
+            if (r == 0 && assistant_) {
+                const size_t wrote = assistant_->save_host_cache(pos_, dst + off);
+                if (wrote != df2_bytes)
+                    throw std::logic_error("Muse HC: snapshot DFlash-2 size drift");
+            }
+        }
+        try {
+            return hc_cache_.insert(std::move(entry));
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
+    void restore_host_snapshot(const HostCacheEntry& entry) {
+        const int pos = int(entry.tokens.size());
+        if (pos <= 0 || pos > ctx_ || entry.rank_blobs.size() != size_t(tp_))
+            throw std::runtime_error("Muse HC: invalid snapshot length or rank count");
+        const int df2_rows = assistant_
+            ? muse::hc_plan::plan_df2_slice(pos, entry.df2_valid_from, muse::df2::window, muse::df2::ring).rows
+            : 0;
+        const size_t df2_bytes = assistant_ ? muse::hc_plan::df2_snapshot_bytes(df2_rows) : 0;
+        std::vector<size_t> rank_target_bytes(size_t(tp_), 0);
+        for (int r = 0; r < tp_; ++r) {
+            const size_t tb = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[size_t(r)].layout, pos, quality_.q8_kv);
+            const size_t expected = tb + (r == 0 ? df2_bytes : 0);
+            if (entry.rank_blobs[size_t(r)].count != expected)
+                throw std::runtime_error("Muse HC: snapshot layout mismatch");
+            rank_target_bytes[size_t(r)] = tb;
+        }
+        prefill_.reset();
+        if (gather_) gather_->reset(devs_);
+        last_split_head_ = false;
+        last_scores_ = 0;
+        for (int r = 0; r < tp_; ++r) {
+            auto& q = devs_[size_t(r)].q;
+            const uint8_t* src = entry.rank_blobs[size_t(r)].data();
+            size_t off = 0;
+            with_host_cache_copy_batch(q, [&] {
+                const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
+                for (Layer& w : ranks_[size_t(r)].layers) {
+                    visit_layer_kv(w, quality_.q8_kv, pos, kv_dim, ring_.cap,
+                        [&](uint8_t* primary, uint8_t* twin, size_t bytes) {
+                            q.memcpy(primary, src + off, bytes);
+                            if (twin) q.memcpy(twin, src + off, bytes);
+                            off += bytes;
+                        });
+                    if (ring_.poison != gemma4_ring::PoisonOld::Off && w.plan.window > 0) {
+                        void* k_buf = quality_.q8_kv ? static_cast<void*>(w.k_q8) : static_cast<void*>(w.keys);
+                        void* v_buf = quality_.q8_kv ? static_cast<void*>(w.v_q8) : static_cast<void*>(w.values);
+                        gemma4_ring::launch_poison(q, ring_.poison, quality_.q8_kv, k_buf, v_buf,
+                                                   w.k_sc, w.v_sc, pos - 1, 1, w.plan.window, ring_.cap, kv_dim);
+                    }
+                }
+            });
+            if (off != rank_target_bytes[size_t(r)])
+                throw std::logic_error("Muse HC: restore target size drift");
+        }
+        if (assistant_) {
+            assistant_->restore_host_cache(pos, entry.df2_valid_from,
+                                           entry.rank_blobs[0].data() + rank_target_bytes[0], df2_bytes);
+        }
+        pos_ = pos;
+        ring_.hw = pos;
+        ring_.last_lo = gemma4_ring::live_lo(pos - 1, ring_.window);
+        hc_hist_ = entry.tokens;
+        hc_hist_ok_ = true;
+        lookup_.clear();
+        history_.clear();
+        if (lookup_k_) {
+            history_.reserve(entry.tokens.size());
+            for (int32_t t : entry.tokens)
+                history_.push_back(muse::vision::sanitize_lookup_token(t, is_picture(t)));
+        }
+    }
 
     static constexpr int32_t kPictureId0 = 1 << 29;
     struct Picture {
@@ -709,6 +912,63 @@ public:
             for (auto& d : devs_) d.q.wait_and_throw();
         }
         if (gather_) gather_->init(devs_, muse::kPrefill, ff_columns_->peak, cfg_.n_ff);
+        init_host_cache();
+    }
+
+    void set_serve_mode(bool serve) override {
+        hc_serve_mode_ = serve;
+        init_host_cache();
+    }
+    bool supports_host_prefill() const override { return hc_active(); }
+    PrefillCacheStats last_prefill_stats() const override { return hc_last_; }
+    int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        hc_last_ = {};
+        if (n == 0) return -1;
+        if (!tokens) throw std::invalid_argument("Muse: null prompt tokens");
+        check_append(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (!is_picture(tokens[i]) && (tokens[i] < 0 || tokens[i] >= cfg_.vocab_size))
+                throw std::invalid_argument("Muse: token outside vocabulary");
+        }
+        prefill_.prepare(pos_, int(n));
+        const bool sampling = logits_selection_active();
+        const size_t lookup_n = sampling ? (n - 1) : n;
+        size_t restored = 0;
+        int32_t next_tok = -1;
+        if (hc_active() && pos_ == 0 && lookup_n > 0) {
+            if (const HostCacheEntry* hit = hc_cache_.find_longest_prefix(
+                    hc_key(), tokens, lookup_n, /*touch=*/true, /*allow_exact_without_next=*/sampling)) {
+                const double t0 = now_s();
+                try {
+                    restore_host_snapshot(*hit);
+                } catch (...) {
+                    hc_hist_ok_ = false;
+                    try { reset(); } catch (...) {}
+                    throw;
+                }
+                hc_last_.restore_ms = (now_s() - t0) * 1e3;
+                restored = hit->tokens.size();
+                prefill_.prepare(pos_, int(n - restored));
+                if (restored == n) next_tok = hit->next_tok;
+            }
+        }
+        if (restored < n) {
+            const int eff_chunk = std::clamp(max_chunk, 1, muse::kPrefill);
+            size_t off = restored;
+            while (off < n) {
+                const int chunk = int(std::min<size_t>(size_t(eff_chunk), n - off));
+                const bool is_last = (off + size_t(chunk) == n);
+                next_tok = forward_chunk(tokens + off, chunk, is_last);
+                off += size_t(chunk);
+            }
+            if (hc_active()) {
+                const double t0 = now_s();
+                if (save_host_snapshot(sampling ? -1 : next_tok)) hc_last_.keep_ms = (now_s() - t0) * 1e3;
+            }
+        }
+        hc_last_.restored = restored;
+        hc_last_.evaluated = n - restored;
+        return next_tok;
     }
 
     int current_pos() const override { return pos_; }
@@ -767,6 +1027,9 @@ public:
             held.rows.swap(rows);
             held.projector = projector;
             held.used = ++picture_clock_;
+            hc_cache_.clear();
+            hc_hist_.clear();
+            hc_hist_ok_ = false;
             reply = std::move(message);
             return;
         }
@@ -827,7 +1090,27 @@ public:
     int mtp_draft_count() const override { return assistant_ ? spec_k_ : lookup_k_; }
     const char* spec_kind() const override { return assistant_ ? "dflash2" : (lookup_k_ ? "lookup" : "none"); }
     void set_spec_stats(bool on) override { spec_stats_ = on; }
-    void finish_request() override {
+    void finish_request() override { finish_request_impl(/*allow_save=*/true); }
+    void finish_request_impl(bool allow_save) {
+        double finish_keep_ms = 0.0;
+        if (allow_save && hc_active() && hc_hist_ok_ && pos_ > 0) {
+            const double t0 = now_s();
+            try {
+                if (save_host_snapshot(/*next_tok=*/-1)) finish_keep_ms = (now_s() - t0) * 1e3;
+            } catch (...) {
+                hc_hist_ok_ = false;
+                throw;
+            }
+        }
+        if (hc_stats_ && hc_active()) {
+            std::fprintf(stderr,
+                         "[Muse-HC] req_done: pos=%d restored=%zu eval=%zu restore_ms=%.2f keep_ms=%.2f "
+                         "finish_keep_ms=%.2f entries=%zu used_bytes=%zu max_bytes=%zu hits=%zu misses=%zu "
+                         "evictions=%zu skips_oversize=%zu\n",
+                         pos_, hc_last_.restored, hc_last_.evaluated, hc_last_.restore_ms, hc_last_.keep_ms,
+                         finish_keep_ms, hc_cache_.entry_count(), hc_cache_.used_bytes(), hc_cache_.max_bytes(),
+                         hc_cache_.hits(), hc_cache_.misses(), hc_cache_.evictions(), hc_cache_.skips_oversize());
+        }
         prefill_.reset();
         if (spec_stats_ && assistant_ && stats_.steps) {
             std::fprintf(stderr, "[Muse] DFlash-2 steps=%d guessed=%d kept=%d prefix=%d,%d,%d,%d,%d,%d,%d",
@@ -862,7 +1145,9 @@ public:
             try { d.q.wait_and_throw(); }
             catch (...) { if (!first_err) first_err = std::current_exception(); }
         }
-        finish_request();
+        // Never snapshot KV from reset(): finish_request() already keeps clean request tails,
+        // and error-path resets must never cache torn state or mask first_err.
+        finish_request_impl(/*allow_save=*/false);
         if (gather_) gather_->reset(devs_);
         if (assistant_) assistant_->reset();
         if (!adaptive_draft_) depth_ = depth_lo_ = depth_hi_ = spec_k_;
@@ -871,6 +1156,9 @@ public:
         last_scores_ = 0;
         pos_ = ring_.hw = ring_.last_lo = 0;
         history_.clear();
+        hc_hist_.clear();
+        hc_hist_ok_ = true;
+        hc_last_ = {};
         lookup_.clear();
         sampling_history.clear();
         if (first_err) std::rethrow_exception(first_err);
@@ -881,17 +1169,23 @@ public:
     }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
-        int32_t next = -1;
-        const bool skip = assistant_ && prefill_.skip(pos_, M, compute_logits);
-        forward(tokens, M, compute_logits ? 1 : 0, &next, skip);
-        commit(tokens, M, skip);
-        return next;
+        try {
+            int32_t next = -1;
+            const bool skip = assistant_ && prefill_.skip(pos_, M, compute_logits);
+            forward(tokens, M, compute_logits ? 1 : 0, &next, skip);
+            commit(tokens, M, skip);
+            return next;
+        } catch (...) {
+            hc_hist_ok_ = false;
+            throw;
+        }
     }
 
     // Both sources propose only. Score the anchor and every proposal in one
     // target pass. Any rejected tail is overwritten by subsequent target writes.
     void decode_step_mtp(int32_t cur, int max_new, std::vector<int32_t>& out, int* drafted, int* accepted,
                          const std::vector<int32_t>* stops) override {
+        try {
         prefill_.reset();
         out.clear();
         if (drafted) *drafted = 0;
@@ -949,6 +1243,10 @@ public:
         }
         if (drafted) *drafted = n;
         if (accepted) *accepted = keep;
+        } catch (...) {
+            hc_hist_ok_ = false;
+            throw;
+        }
     }
 
 private:
@@ -986,6 +1284,10 @@ private:
             history_.reserve(history_.size() + n);
             for (int i = 0; i < n; ++i)
                 history_.push_back(muse::vision::sanitize_lookup_token(tokens[i], is_picture(tokens[i])));
+        }
+        if (hc_active() && hc_hist_ok_) {
+            try { hc_hist_.insert(hc_hist_.end(), tokens, tokens + n); }
+            catch (...) { hc_hist_.clear(); hc_hist_ok_ = false; }
         }
         pos_ += n;
         prefill_.advance(pos_);

@@ -29,6 +29,14 @@ struct History {
     int committed_ = 0, valid_from_ = 0;
 
     void reset() { committed_ = valid_from_ = 0; }
+    int committed() const noexcept { return committed_; }
+    int valid_from() const noexcept { return valid_from_; }
+    void restore_history(int pos, int valid_from) {
+        if (pos < 0 || valid_from < 0 || valid_from > pos)
+            throw std::invalid_argument("Muse DFlash-2: invalid restored history");
+        committed_ = pos;
+        valid_from_ = valid_from;
+    }
     void align(int pos) {
         if (pos < committed_) throw std::logic_error("Muse DFlash-2: out-of-order history");
         if (pos > committed_) committed_ = valid_from_ = pos;
@@ -129,6 +137,7 @@ struct CompactTappedPathKernel {
 #include "xe2_df2_attn.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
+#include "xe2_host_cache.hpp"
 #include "xe2_q4k_muse_bf16x2_dpas.hpp"
 #include "xe2_q4k_muse_vnni_dpas.hpp"
 #include "xe2_q4k_uniform.hpp"
@@ -798,8 +807,79 @@ public:
     }
     bool async_commit() const { return async_commit_; }
     bool split() const { return tp_ > 1; }
+    using History::committed;
+    using History::valid_from;
     using History::reset;
     void skip_to(int end) { align(end); }
+
+    size_t host_cache_bytes(int pos) const {
+        if (pos != committed()) throw std::logic_error("Muse DFlash-2: host cache pos mismatch");
+        return hc_plan::df2_snapshot_bytes(hc_plan::plan_df2_slice(pos, valid_from(), window, ring).rows);
+    }
+
+    size_t save_host_cache(int pos, uint8_t* dst) const {
+        if (pos != committed()) throw std::logic_error("Muse DFlash-2: host cache save pos mismatch");
+        const auto sp = hc_plan::plan_df2_slice(pos, valid_from(), window, ring);
+        const size_t total = hc_plan::df2_snapshot_bytes(sp.rows);
+        if (total == 0) return 0;
+        if (!dst) throw std::invalid_argument("Muse DFlash-2: null host cache buffer");
+        const size_t row_bytes = size_t(kv_dim) * sizeof(sycl::half);
+        const size_t b1 = size_t(sp.first) * row_bytes;
+        const size_t b2 = size_t(sp.second) * row_bytes;
+        const Part& p = parts_[0];
+        with_host_cache_copy_batch(*p.q, [&] {
+            uint8_t* out = dst;
+            for (const Layer& w : p.blocks) {
+                p.q->memcpy(out, w.keys + size_t(sp.s0) * kv_dim, b1);
+                out += b1;
+                if (b2) {
+                    p.q->memcpy(out, w.keys, b2);
+                    out += b2;
+                }
+                p.q->memcpy(out, w.values + size_t(sp.s0) * kv_dim, b1);
+                out += b1;
+                if (b2) {
+                    p.q->memcpy(out, w.values, b2);
+                    out += b2;
+                }
+            }
+        });
+        return total;
+    }
+
+    void restore_host_cache(int pos, int saved_valid_from, const uint8_t* src, size_t bytes) {
+        if (pos < 0 || saved_valid_from < 0 || saved_valid_from > pos)
+            throw std::invalid_argument("Muse DFlash-2: invalid restored valid_from");
+        const auto sp = hc_plan::plan_df2_slice(pos, saved_valid_from, window, ring);
+        const size_t expected = hc_plan::df2_snapshot_bytes(sp.rows);
+        if (bytes != expected || (expected > 0 && !src))
+            throw std::runtime_error("Muse DFlash-2: host cache layout mismatch");
+        if (expected > 0) {
+            const size_t row_bytes = size_t(kv_dim) * sizeof(sycl::half);
+            const size_t b1 = size_t(sp.first) * row_bytes;
+            const size_t b2 = size_t(sp.second) * row_bytes;
+            for (Part& p : parts_) {
+                with_host_cache_copy_batch(*p.q, [&] {
+                    const uint8_t* in = src;
+                    for (Layer& w : p.blocks) {
+                        p.q->memcpy(w.keys + size_t(sp.s0) * kv_dim, in, b1);
+                        in += b1;
+                        if (b2) {
+                            p.q->memcpy(w.keys, in, b2);
+                            in += b2;
+                        }
+                        p.q->memcpy(w.values + size_t(sp.s0) * kv_dim, in, b1);
+                        in += b1;
+                        if (b2) {
+                            p.q->memcpy(w.values, in, b2);
+                            in += b2;
+                        }
+                    }
+                });
+            }
+        }
+        restore_history(pos, sp.row0);
+    }
 
     void capture(int r, int il, int n) {
         if (n < 1 || n > prefill_) throw std::invalid_argument("Muse DFlash-2: invalid target row count");

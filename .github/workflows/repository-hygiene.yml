@@ -883,6 +883,9 @@ jobs:
       - name: Test Wave-24L Muse Glimmer 1.5 native ATEM tool calling and multimodal tool results
         timeout-minutes: 2
         run: python3 -B -m unittest arcane/serve/test_muse_atem_tools.py
+      - name: Test Wave-24M Muse Glimmer 1.5 host prefix cache contracts on CPU
+        timeout-minutes: 5
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24m_host_cache_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

@@ -203,6 +203,10 @@ struct Graph {
     int32_t select_token(int pos) {
         return logits_selection_active() ? sample_row(0, pos, nullptr) : ranks[0].argmax[0];
     }
+    void read_tokens(int hr, int32_t* dst, const int32_t* src, int M) {
+        assert(hr >= 0 && M >= 1 && M <= kVerifyMax);
+        std::copy_n(src, M, dst);
+    }
 
 #include "graph_methods.inc"
 

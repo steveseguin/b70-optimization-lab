@@ -7,6 +7,7 @@
 #include <array>
 #include <cerrno>
 #include <cctype>
+#include <cstddef>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -350,3 +351,45 @@ inline size_t validate(const GGUFFile& gg) {
     return total;
 }
 } // namespace b70::muse::df2
+
+namespace b70::muse::hc_plan {
+
+struct RingSlicePlan {
+    int row0 = 0;
+    int rows = 0;
+    int s0 = 0;
+    int first = 0;
+    int second = 0;
+};
+
+inline RingSlicePlan plan_swa_slice(int pos, int window, int cap) {
+    if (pos < 0 || window <= 0 || cap < window)
+        throw std::invalid_argument("Muse HC: invalid SWA ring slice parameters");
+    RingSlicePlan p{};
+    p.rows = std::min(pos, window);
+    p.row0 = pos - p.rows;
+    p.s0 = p.rows ? (p.row0 % cap) : 0;
+    p.first = std::min(p.rows, cap - p.s0);
+    p.second = p.rows - p.first;
+    return p;
+}
+
+inline RingSlicePlan plan_df2_slice(int pos, int valid_from, int window, int ring) {
+    if (pos < 0 || window <= 0 || ring <= 0 || (ring & (ring - 1)) != 0 || ring < window)
+        throw std::invalid_argument("Muse HC: invalid DFlash-2 ring slice parameters");
+    const int vf = std::clamp(valid_from, 0, pos);
+    RingSlicePlan p{};
+    p.row0 = std::max(vf, pos - window);
+    p.rows = pos - p.row0;
+    p.s0 = p.rows ? (p.row0 & (ring - 1)) : 0;
+    p.first = std::min(p.rows, ring - p.s0);
+    p.second = p.rows - p.first;
+    return p;
+}
+
+inline size_t df2_snapshot_bytes(int df2_rows) noexcept {
+    if (df2_rows <= 0) return 0;
+    return size_t(muse::df2::layers) * 2u * size_t(df2_rows) * size_t(muse::df2::kv_dim) * sizeof(uint16_t);
+}
+
+} // namespace b70::muse::hc_plan

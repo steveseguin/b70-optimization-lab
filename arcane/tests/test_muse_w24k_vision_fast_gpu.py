@@ -31,10 +31,13 @@ def host():
     output = run([exe])
     if "HOST_W24K_VISION_PASS" not in output or "W24K_PACK_HOST_PASS" not in output:
         raise AssertionError("missing CPU gate")
-    for target, flag in (("intel_gpu_bmg_g31", "-DB70_HAS_FP8_E5M2=1"),
-                         ("intel_gpu_mtl_u", "-DB70_XE_LPG=1")):
-        compile_sycl("-fsycl", f"-fsycl-targets={target}", flag, "-fsyntax-only", SOURCE)
-        print(f"W24K_SYNTAX_PASS {target} {flag}", flush=True)
+    if Path(ICPX).exists():
+        for target, flag in (("intel_gpu_bmg_g31", "-DB70_HAS_FP8_E5M2=1"),
+                             ("intel_gpu_mtl_u", "-DB70_XE_LPG=1")):
+            compile_sycl("-fsycl", f"-fsycl-targets={target}", flag, "-fsyntax-only", SOURCE)
+            print(f"W24K_SYNTAX_PASS {target} {flag}", flush=True)
+    else:
+        print("W24K_SYNTAX_SKIP icpx unavailable", flush=True)
 
 
 def audit(exe):

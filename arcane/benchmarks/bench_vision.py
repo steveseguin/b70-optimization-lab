@@ -253,6 +253,28 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
         "ctx": 8192,
         "env": {"B70_LFM2_VISION_MAX_TOKENS": "1024"},
     },
+    "muse-glimmer-1.5-tp1": {
+        "label": "1× Muse Glimmer 1.5 30B Q4_K + DFlash-2 (Balanced)",
+        "arch": "muse-glimmer",
+        "model": "/mnt/fast-ai/llm-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "vision": "/mnt/fast-ai/llm-models/Muse-Glimmer-1.5-30B-GGUF/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+        "draft": "/mnt/fast-ai/llm-models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "mode": "balanced",
+        "cards": "0",
+        "ctx": 16384,
+        "env": {"B70_MUSE_VISION_MAX_TOKENS": "4096"},
+    },
+    "muse-glimmer-1.5-tp4": {
+        "label": "4× Muse Glimmer 1.5 30B Q4_K + DFlash-2 (Balanced)",
+        "arch": "muse-glimmer",
+        "model": "/mnt/fast-ai/llm-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "vision": "/mnt/fast-ai/llm-models/Muse-Glimmer-1.5-30B-GGUF/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+        "draft": "/mnt/fast-ai/llm-models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "mode": "balanced",
+        "cards": "0,1,2,3",
+        "ctx": 16384,
+        "env": {"B70_MUSE_VISION_MAX_TOKENS": "4096"},
+    },
     "qwen4-35b-a3b-helper": {
         "label": "Qwen4-35B-A3B + Qwen3.5-4B Vision Helper",
         "arch": "qwen4exp",
@@ -1348,8 +1370,8 @@ class EnginePipeClient:
             end = self.encode_text("<image|>", parse_special=True)
             if len(start) == 1 and len(end) == 1:
                 return start + pic_ids + end
-        elif self.arch in ("lfm2", "lfm2moe", "lfm3"):
-            # Wave-16P: LFM2-VL single tile (llama.cpp mtmd PROJECTOR_TYPE_LFM2).
+        elif self.arch in ("lfm2", "lfm2moe", "lfm3", "muse-glimmer"):
+            # Wave-16P / Wave-24M: LFM2-VL and Muse Glimmer 1.5 wrap registered image rows in single-token delimiters.
             start = self.encode_text("<|image_start|>", parse_special=True)
             end = self.encode_text("<|image_end|>", parse_special=True)
             if len(start) == 1 and len(end) == 1:
@@ -1358,6 +1380,21 @@ class EnginePipeClient:
 
     def build_chat_prompt_ids(self, pic_ids: list[int], user_prompt: str) -> list[int]:
         vis = self.wrap_vision_ids(pic_ids)
+        if self.arch == "muse-glimmer":
+            pre = self.encode_text(
+                '<|begin_of_text|><|start|>system<|message|>'
+                'You are an open source large language model trained by Meta Superintelligence Labs\n\n'
+                'Knowledge cutoff: 2026-02-28.\n\nReasoning strength: 8.\n\n'
+                '# Valid recipients: "self", "commentary", "user".'
+                '<|eot|><|start|>user<|message|>',
+                parse_special=True,
+            )
+            body = self.encode_text("\n" + user_prompt, parse_special=False)
+            post = self.encode_text(
+                "<|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>",
+                parse_special=True,
+            )
+            return pre + vis + body + post
         if self.arch in ("qwen35", "qwen35moe", "qwen4exp"):
             pre = self.encode_text("<|im_start|>user\n", parse_special=True)
             body = self.encode_text("\n" + user_prompt, parse_special=False)
@@ -2156,7 +2193,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--spec", type=int, default=None, help="speculative depth")
     ap.add_argument("--cards", default="4", help="card or comma-separated cards (e.g. 4 or 4,5)")
     ap.add_argument("--ctx", type=int, default=8192)
-    ap.add_argument("--engine-mode", choices=("lossless", "balanced", "speed"), default="lossless")
+    ap.add_argument("--engine-mode", choices=("lossless", "balanced", "speed"), default=None,
+                    help="override preset engine mode (defaults to preset mode or lossless)")
     ap.add_argument("--label", default="", help="display label for custom model")
     ap.add_argument("--cases", default="ocr_512,table_1024,browser_1080p", help="comma-separated resolution cases")
     ap.add_argument("--max-tokens", type=int, default=128)
@@ -2226,7 +2264,7 @@ def main(argv: list[str] | None = None) -> int:
         for cfg in targets:
             cmd = build_engine_serve_cmd(
                 args.engine_bin, cfg["model"], cfg["vision"],
-                cards=cfg["cards"], ctx=cfg["ctx"], mode=args.engine_mode,
+                cards=cfg["cards"], ctx=cfg["ctx"], mode=args.engine_mode or cfg.get("mode") or "lossless",
                 draft_path=cfg.get("draft", ""), spec_depth=cfg.get("spec"),
                 dflash_path=cfg.get("dflash", ""), mtp_depth=cfg.get("mtp"),
             )
