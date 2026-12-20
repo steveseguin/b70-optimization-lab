@@ -7,6 +7,7 @@
 #include "dispatch_m.hpp"
 #include "prompt_lookup.hpp"
 #include "xe2_q4k_uniform.hpp"
+#include "xe2_q4k_muse_bf16x2_dpas.hpp"
 #include "muse_glimmer_dflash.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
@@ -40,6 +41,7 @@ struct Quality {
     const bool q8_kv;
     QualityMode mode;
     const bool xmx = env_flag("B70_MUSE_XMX", true);
+    const bool bf16x2_dpas = env_flag("B70_MUSE_BF16X2_DPAS", true);
 
     explicit Quality(bool q8 = false) : q8_kv(q8), mode(q8 ? QualityMode::Balanced : QualityMode::Lossless) {}
     bool set(int value) {
@@ -49,7 +51,7 @@ struct Quality {
         return true;
     }
     bool use_dpas_verify(int M, bool uniform) const {
-        // Serial decoding and speculative verification must use the same arithmetic.
+        // Lossless keeps the serial arithmetic at every verification width.
         return mode != QualityMode::Lossless && xmx && uniform && verify_mode_on() &&
                M >= 1 && M <= kVerifyChunkMax && verify_chunk_cap(M) == M;
     }
@@ -202,12 +204,21 @@ class MuseGlimmerGraph final : public ModelGraph {
         int8_t *k_q8 = nullptr, *v_q8 = nullptr;
     };
 
+#ifndef B70_XE_LPG
+    struct Bf16x2Scratch {
+        q4k_muse_bf16x2::bf16* packed = nullptr;
+        float* sums = nullptr;
+    };
+#endif
     struct Rank {
         muse::Layout layout;
         DevWeight embedding;
         std::vector<Layer> layers;
         float *x, *norm, *q, *k, *v, *gate, *attn, *ff_gate, *up, *full;
         int32_t* tokens;
+#ifndef B70_XE_LPG
+        Bf16x2Scratch bf16x2;
+#endif
     };
 
     ModelConfig cfg_;
@@ -655,12 +666,36 @@ private:
         prefill_.advance(pos_);
     }
 
-    bool use_dpas_verify(int M) const { return quality_.use_dpas_verify(M, uniform_q4k_); }
+#ifndef B70_XE_LPG
+    bool use_dpas_verify(int M) const {
+        return quality_.bf16x2_dpas && quality_.use_dpas_verify(M, uniform_q4k_);
+    }
+
+    // Quality can change after load. Allocate on the first eligible launch,
+    // then reuse in queue order. DeviceContext owns and frees both buffers.
+    Bf16x2Scratch& bf16x2_scratch(sycl::queue& queue, int k) {
+        const int max_k = std::max(cfg_.n_embd, cfg_.n_ff); // TP gathers full K
+        if (k > max_k) throw std::logic_error("Muse BF16x2: scratch capacity exceeded");
+        for (int r = 0; r < tp_; ++r) {
+            auto& d = devs_[r];
+            if (&d.q != &queue) continue;
+            auto& s = ranks_[r].bf16x2;
+            if (!s.packed) s.packed = d.alloc_dev<q4k_muse_bf16x2::bf16>(16 * max_k);
+            if (!s.sums) s.sums = d.alloc_dev<float>(8 * (max_k / 256));
+            return s;
+        }
+        throw std::logic_error("Muse BF16x2: unknown rank queue");
+    }
+#endif
 
     void project(sycl::queue& queue, const DevWeight& w, const float* src, float* dst, int M,
                  [[maybe_unused]] bool same_input = false) {
-        // Wave-24B: insert Track A's use_dpas_verify(M) dispatch here. Bypass
-        // fused_q4k(M) for those rows only once the DPAS path is connected.
+#ifndef B70_XE_LPG
+        if (use_dpas_verify(M) && q4k_muse_bf16x2::use_project(M, w.N, w.K)) {
+            auto& s = bf16x2_scratch(queue, w.K);
+            return q4k_muse_bf16x2::project(queue, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, M);
+        }
+#endif
         if (uniform_q4k_ && verify_mode_on() && M <= 8 && verify_chunk_cap(M) == M)
             return q4k_uniform::project(queue, w, src, dst, M);
 #ifndef B70_XE_LPG
@@ -680,7 +715,7 @@ private:
         return on;
     }
     bool fused_small() const { return fused_env() && ring_.poison == gemma4_ring::PoisonOld::Off; }
-    // Shared-launch Q4_K verification: the same per-row arithmetic as project().
+    // Shared-launch Q4_K verification. Each fusion has its own DPAS crossover.
     bool fused_q4k(int M) const {
         return fused_env() && uniform_q4k_ && verify_mode_on() && M <= 8 && verify_chunk_cap(M) == M;
     }
@@ -702,7 +737,18 @@ private:
         if (fused_q4k(M)) {
             const DevWeight* in[4] = {&w.wq, &w.wk, &w.wv, &w.gate};
             float* const out[4] = {a.q, a.k, a.v, a.gate};
-            q4k_uniform::project4(queue, in, a.norm, out, M);
+#ifndef B70_XE_LPG
+            if (use_dpas_verify(M) && q4k_muse_bf16x2::use_project4(
+                    M, w.wq.N + w.wk.N + w.wv.N + w.gate.N, E)) {
+                const uint8_t* weights[4] = {w.wq.ptr, w.wk.ptr, w.wv.ptr, w.gate.ptr};
+                const int widths[4] = {w.wq.N, w.wk.N, w.wv.N, w.gate.N};
+                auto& s = bf16x2_scratch(queue, E);
+                q4k_muse_bf16x2::project4(queue, weights, a.norm, s.packed, s.sums, out, widths, E, M);
+            } else
+#endif
+            {
+                q4k_uniform::project4(queue, in, a.norm, out, M);
+            }
         } else {
             project(queue, w.wq, a.norm, a.q, M);
             project(queue, w.wk, a.norm, a.k, M, true);
@@ -776,7 +822,16 @@ private:
         }
         float* ff_gate = gather_ ? gather_->partial(r) : a.ff_gate;
         if (fused_q4k(M) && w.ff_gate.N == a.layout.ff_local) {
-            q4k_uniform::gate_up_swiglu(queue, w.ff_gate, w.up, a.norm, ff_gate, M);
+#ifndef B70_XE_LPG
+            if (use_dpas_verify(M) && q4k_muse_bf16x2::use_gate_up(M, w.ff_gate.N, E)) {
+                auto& s = bf16x2_scratch(queue, E);
+                q4k_muse_bf16x2::gate_up_swiglu(queue, w.ff_gate.ptr, w.up.ptr, a.norm,
+                                                s.packed, s.sums, ff_gate, w.ff_gate.N, E, M);
+            } else
+#endif
+            {
+                q4k_uniform::gate_up_swiglu(queue, w.ff_gate, w.up, a.norm, ff_gate, M);
+            }
         } else {
             project(queue, w.ff_gate, a.norm, ff_gate, M);
             project(queue, w.up, a.norm, a.up, M, true);
@@ -808,8 +863,7 @@ private:
 
         const int ring_pos = gemma4_ring::translate(ring_, pos_, M);
         const int E = cfg_.n_embd;
-        // Only where every rank's head projection takes the uniform verification
-        // kernel, whose rows do not depend on how many rows share a launch.
+        // Both full and split heads use the same verification dispatch.
         const bool verifying = M == 1 || scores > 1;
         VerifyScope verify(verifying);
         const bool split = gather_ && head_split_ && uniform_q4k_ && scores > 0 && !sampling_active() &&
@@ -820,7 +874,7 @@ private:
         last_split_head_ = split;
         last_scores_ = scores;
         auto submit = [&](int r) {
-            // VerifyScope is thread-local. Every rank must select serial arithmetic.
+            // VerifyScope is thread-local. Every rank must see the same mode.
             VerifyScope rank_verify(verifying);
             auto& a = ranks_[r];
             auto& queue = devs_[r].q;
