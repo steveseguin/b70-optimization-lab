@@ -26,7 +26,7 @@ SYCL = ["-fsycl", "-fsycl-targets=spir64_gen", "-Xs", "-device bmg", "-fp-model=
         "-ffp-contract=off", "-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt"]
 FAULTS = re.compile(r"Fault response|CAT error|engine reset|exec queue reset|GPU HANG|"
                     r"(?:dev)?coredump(?! has been deleted)|job timed out|timed out job|job timeout", re.I)
-NEW_KERNELS = ("GemmXmx", "GemmSimt", "GeluErfKernel", "LayerNormKernel", "PatchifyKernel", "GatherKernel",
+NEW_KERNELS = ("GemmXmx", "GemmSimt", "LayerNormKernel", "PatchifyKernel", "GatherKernel",
                "PixelShuffleKernel", "Rope2dKernel", "SegmentAttentionSimt", "SegmentAttentionXmx")
 
 

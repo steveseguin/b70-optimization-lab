@@ -871,6 +871,12 @@ jobs:
       - name: Test Wave-24J Gemma 4 KV ring wide-decode guard on CPU (issue 526)
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_gemma4_w24j_ring_wide_reject_cpu.py
+      - name: Test Wave-24K Muse Glimmer 1.5 VNNI ViT contracts on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24k_vision_fast_gpu.py
+      - name: Test Wave-24K Qwen4 VMM boot preflight on CPU (issue 528)
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_qwen4_w24k_vmm_preflight_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

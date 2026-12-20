@@ -13,6 +13,7 @@
 
 #include "model_sampling.hpp"
 #include "qwen4_dflash2.hpp"
+#include "qwen4_vmm_preflight.hpp"
 #include "qwen4_wide_ctx.hpp"
 #include "qwen35_vision.hpp"
 #include "device.hpp"
@@ -2370,9 +2371,15 @@ public:
         const size_t stride = qwen4_wide_ctx::extent(1, slot_ctx, max_row);
         const bool same_width = std::all_of(vmm_row_bytes.begin(), vmm_row_bytes.end(),
                                              [max_row](size_t row) { return row == max_row; });
-        // Reserve every rank before publishing any pointers. Failure on one rank falls back on all.
+        // Reserve every rank before publishing any pointers. Failure on one rank falls back on all
+        // — or fails fast at boot when static KV cannot fit or B70_VMM_KV=1 is forced (Issue #528).
+        const bool run_preflight = b70::qwen4_vmm::preflight_enabled();
+        int active_rank = 0;
+        size_t active_va_bytes = 0;
         try {
             for (int r = 0; r < tp; ++r) {
+                active_rank = r;
+                active_va_bytes = 0;
                 auto& rk = ranks[r];
                 auto& d = devs[r];
                 const size_t limit = d.vram_limit();
@@ -2389,10 +2396,43 @@ public:
                     else rk.vmm_kv.reset();
                 }
                 if (!rk.vmm_kv) rk.vmm_kv = make_pool(1);
+                active_va_bytes = rk.vmm_kv->slot_va_size() * static_cast<size_t>(buffers) *
+                                  static_cast<size_t>(rk.vmm_slots_per_buffer);
+                if (run_preflight) {
+                    b70::qwen4_vmm::preflight_vmm_pool(*rk.vmm_kv, buffers * rk.vmm_slots_per_buffer);
+                }
             }
         } catch (const std::exception& e) {
-            for (auto& rk : ranks) rk.vmm_kv.reset();
-            std::fprintf(stderr, "[Qwen4] VMM KV reservation failed (%s); using static KV on all ranks\n", e.what());
+            const int fail_card = devs[active_rank].card_idx;
+            for (auto& rk : ranks) {
+                rk.vmm_kv.reset();
+                rk.vmm_slots_per_buffer = 1;
+            }
+            size_t fail_reserve = 0;
+            size_t fail_free = 0;
+            try {
+                fail_reserve = devs[active_rank].total_mem() - devs[active_rank].vram_limit();
+                size_t min_usable = std::numeric_limits<size_t>::max();
+                for (int r = 0; r < tp; ++r) {
+                    const size_t res_r = devs[r].total_mem() - devs[r].vram_limit();
+                    const size_t free_r = devs[r].dev.has(sycl::aspect::ext_intel_free_memory)
+                        ? devs[r].dev.get_info<sycl::ext::intel::info::device::free_memory>()
+                        : 0;
+                    const size_t usable_r = free_r > res_r ? (free_r - res_r) : 0;
+                    if (usable_r < min_usable) {
+                        min_usable = usable_r;
+                        fail_free = free_r;
+                        fail_reserve = res_r;
+                    }
+                }
+            } catch (...) {
+                fail_free = 0;
+            }
+            if (b70::qwen4_vmm::should_fail_fast_on_vmm_error(forced, static_bytes, fail_free, fail_reserve)) {
+                throw std::runtime_error(b70::qwen4_vmm::format_boot_error(
+                    fail_card, active_va_bytes, static_bytes, fail_free, fail_reserve, e.what()));
+            }
+            std::fprintf(stderr, "[Qwen4] VMM KV reservation/preflight failed (%s); using static KV on all ranks\n", e.what());
             return;
         }
         for (int r = 0; r < tp; ++r) {

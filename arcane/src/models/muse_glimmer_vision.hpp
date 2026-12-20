@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 #ifndef B70_SHARED_HOST_ONLY
 #include "device.hpp"
 #include "dispatch_m.hpp"
@@ -159,6 +160,155 @@ inline size_t estimate_vram_bytes(const std::string& path) {
            metadata_ints(max_patches) * sizeof(int32_t);
 }
 
+namespace detail {
+// Round the number of work-items up to a whole work-group in each axis.
+constexpr size_t tile_grid(size_t count, size_t tile, size_t group) {
+    return (count + tile * group - 1) / (tile * group) * group;
+}
+
+constexpr bool use_two_rblocks(int rows, int n) {
+    return rows >= 32 && (size_t(rows) / 32) * ((size_t(n) + 15) / 16) >= 1024;
+}
+
+// Tile order [row/16][k/32]. Each field runs across 16 channels.
+struct PackedQ4_1Tile16x32 {
+    uint16_t d[16], m[16];
+    uint32_t qwords[2][2][16]; // half, group of eight nibbles, channel
+};
+struct PackedQ8_0Tile16x32 {
+    uint16_t d[16];
+    uint16_t pairs[2][8][16]; // half, K pair, channel
+};
+static_assert(sizeof(PackedQ4_1Tile16x32) == 320 && sizeof(PackedQ8_0Tile16x32) == 544);
+
+inline void pack_vnni_tile16(uint32_t type, const uint8_t* src, int rows, int cols,
+                             std::vector<uint8_t>& dst) {
+    if (!src || rows <= 0 || rows % 16 || cols <= 0 || cols % 32 ||
+        (type != GGML_Q4_1 && type != GGML_Q8_0))
+        throw std::invalid_argument("Muse ViT pack dimensions or type");
+    const size_t blocks = size_t(cols) / 32;
+    const size_t stride = blocks * (type == GGML_Q4_1 ? 20 : 34);
+    if (size_t(rows) > dst.max_size() / stride) throw std::length_error("Muse ViT pack size");
+    dst.resize(size_t(rows) * stride);
+    auto* out = dst.data();
+    for (int r = 0; r < rows; r += 16) {
+        const auto* base = src + size_t(r) * stride;
+        for (size_t k = 0; k < blocks; ++k) {
+            if (type == GGML_Q4_1) {
+                PackedQ4_1Tile16x32 tile;
+                for (int c = 0; c < 16; ++c) {
+                    const auto* p = base + c * stride + k * 20;
+                    std::memcpy(&tile.d[c], p, 2);
+                    std::memcpy(&tile.m[c], p + 2, 2);
+                    for (int g = 0; g < 2; ++g) {
+                        // GGML stores K and K+16 in the same byte. Compact
+                        // eight adjacent low or high nibbles into a word.
+                        uint64_t v;
+                        std::memcpy(&v, p + 4 + 8*g, 8);
+                        for (int h = 0; h < 2; ++h) {
+                            uint64_t a = (v >> (4*h)) & 0x0f0f0f0f0f0f0f0fULL;
+                            a = (a | (a >> 4)) & 0x00ff00ff00ff00ffULL;
+                            a = (a | (a >> 8)) & 0x0000ffff0000ffffULL;
+                            tile.qwords[h][g][c] = uint32_t(a | (a >> 16));
+                        }
+                    }
+                }
+                std::memcpy(out, &tile, sizeof(tile));
+                out += sizeof(tile);
+            } else {
+                PackedQ8_0Tile16x32 tile;
+                for (int c = 0; c < 16; ++c) {
+                    const auto* p = base + c * stride + k * 34;
+                    std::memcpy(&tile.d[c], p, 2);
+                    for (int h = 0; h < 2; ++h)
+                        for (int j = 0; j < 8; ++j)
+                            std::memcpy(&tile.pairs[h][j][c], p + 2 + h*16 + j*2, 2);
+                }
+                std::memcpy(out, &tile, sizeof(tile));
+                out += sizeof(tile);
+            }
+        }
+    }
+}
+
+// Round the exponent to float first, as in the generic pow path.
+inline constexpr float inv_freq[24] = {
+    1.f, 0.681292057f, 0.4641588628f, 0.3162277639f,
+    0.2154434621f, 0.1467799395f, 0.1000000015f, 0.06812921166f,
+    0.04641588405f, 0.0316227749f, 0.02154434845f, 0.01467799116f,
+    0.009999999776f, 0.006812919397f, 0.004641589709f, 0.00316227763f,
+    0.002154434333f, 0.001467799535f, 0.001000000047f, 0.0006812919164f,
+    0.0004641589767f, 0.0003162277571f, 0.0002154434333f, 0.0001467799593f
+};
+
+inline bool vector_norm(int width, const float* x, const float* w, const float* b, float* y) {
+    return width % 64 == 0 &&
+           ((uintptr_t(x) | uintptr_t(w) | uintptr_t(b) | uintptr_t(y)) & 15) == 0;
+}
+
+#ifndef B70_XE_LPG
+// Chebyshev interpolation at first-kind roots, converted to power form.
+// Fit erf(a)/a - 1 in a² on [0, 1.25²] and erfc(a) in a - 2.625
+// on [1.25, 4]. Keeping the small correction separate limits rounding
+// error near zero. Share every coefficient and operation with the CPU gate.
+template<class V>
+[[gnu::always_inline]] inline V vision_erf(V z) {
+    V a;
+    if constexpr (std::is_same_v<V, float>) a = std::min(std::abs(z), 4.f);
+    else {
+        a = z;
+        a.merge(-z, z < 0.f);
+        a.merge(4.f, a > 4.f);
+    }
+    const V s = a * a, t = a - 2.625f;
+    V small = -8.1827508325e-08f;
+    small = small * s + (1.4071301848e-06f);
+    small = small * s + (-1.4513412680e-05f);
+    small = small * s + (1.2011215586e-04f);
+    small = small * s + (-8.5453648353e-04f);
+    small = small * s + (5.2238553762e-03f);
+    small = small * s + (-2.6866141707e-02f);
+    small = small * s + (1.1283791065e-01f);
+    small = small * s + (-3.7612637877e-01f);
+    small = small * s + (1.2837916613e-01f);
+    V tail = -7.9715904988e-09f;
+    tail = tail * t + (-7.4462931821e-08f);
+    tail = tail * t + (3.6667478298e-07f);
+    tail = tail * t + (3.4643755953e-07f);
+    tail = tail * t + (-4.3119061957e-06f);
+    tail = tail * t + (7.3084479482e-06f);
+    tail = tail * t + (1.0489280612e-05f);
+    tail = tail * t + (-7.4639319791e-05f);
+    tail = tail * t + (1.5249755234e-04f);
+    tail = tail * t + (-3.4201355447e-05f);
+    tail = tail * t + (-6.8083114456e-04f);
+    tail = tail * t + (2.2466718219e-03f);
+    tail = tail * t + (-4.2178872973e-03f);
+    tail = tail * t + (5.4143234156e-03f);
+    tail = tail * t + (-4.8904260620e-03f);
+    tail = tail * t + (3.0131700914e-03f);
+    tail = tail * t + (-1.1478750966e-03f);
+    tail = tail * t + (2.0537576347e-04f);
+    V result = a + a * small;
+    if constexpr (std::is_same_v<V, float>) {
+        if (a > 1.25f) result = 1.f - tail;
+        if (a >= 4.f) result = 1.f;
+        return z < 0.f ? -result : result;
+    } else {
+        result.merge(1.f - tail, a > 1.25f);
+        result.merge(1.f, a >= 4.f);
+        result.merge(-result, z < 0.f);
+        return result;
+    }
+}
+
+template<class V>
+[[gnu::always_inline]] inline V vision_gelu(V v) {
+    return 0.5f * v * (1.f + vision_erf(v * 0.7071067811865475f));
+}
+#endif
+} // namespace detail
+
 #ifndef B70_SHARED_HOST_ONLY
 namespace detail {
 #ifndef B70_XE_LPG
@@ -177,7 +327,9 @@ inline bool xmx_enabled() {
 struct Props {
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
+#ifndef B70_XE_LPG
             sycl::ext::intel::experimental::grf_size<128>,
+#endif
             sycl::ext::oneapi::experimental::sub_group_size<16>};
     }
 };
@@ -223,23 +375,35 @@ inline float weight_at(const uint8_t* w, int row, int col, int cols) {
     }
 }
 
-struct GeluErfKernel : Props {
-    float* y;
-    size_t count;
-    void operator()(sycl::nd_item<1> it) const {
-        const size_t i = it.get_global_linear_id();
-        if (i >= count) return;
-        const float v = y[i];
-        y[i] = 0.5f * v * (1.f + sycl::erf(v * 0.7071067811865475f));
+template<uint32_t Type>
+inline const uint8_t* packed_block(const uint8_t* w, int row, int col, int cols) {
+    static_assert(Type == GGML_Q4_1 || Type == GGML_Q8_0);
+    constexpr size_t bytes = Type == GGML_Q4_1 ? sizeof(PackedQ4_1Tile16x32) : sizeof(PackedQ8_0Tile16x32);
+    return w + (size_t(row / 16) * (cols / 32) + col / 32) * bytes;
+}
+
+template<uint32_t Type>
+inline float weight_at_packed(const uint8_t* w, int row, int col, int cols) {
+    const auto* tile = packed_block<Type>(w, row, col, cols);
+    const int c = row % 16, k = col % 32;
+    const auto* hdr = reinterpret_cast<const uint16_t*>(tile);
+    const float scale = fp16_bits(hdr[c]);
+    if constexpr (Type == GGML_Q4_1) {
+        const auto word = reinterpret_cast<const uint32_t*>(tile + 64)[(k / 8) * 16 + c];
+        return scale * int((word >> (4 * (k % 8))) & 15u) + fp16_bits(hdr[16 + c]);
+    } else {
+        const auto* qs = reinterpret_cast<const int8_t*>(tile + 32);
+        return scale * float(qs[(k / 2) * 32 + c * 2 + k % 2]);
     }
-};
+}
 
 #ifndef B70_XE_LPG
-template<uint32_t Type, bool Fast>
+template<uint32_t Type, bool Fast, bool Packed = false, int RBlocks = 1>
 struct GemmXmx : EsimdProps {
     static constexpr bool f32 = Type == GGML_F32;
     static constexpr bool one_pass = Fast && !f32;
     static constexpr int m_tiles = f32 ? 1 : 2;
+    static constexpr int r_blocks = RBlocks;
     const uint8_t* w;
     const float* x;
     float* y;
@@ -275,163 +439,215 @@ struct GemmXmx : EsimdProps {
     }
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-        const int r0 = int(it.get_global_id(0)) * 16;
+        const int r0 = int(it.get_global_id(0)) * (16 * r_blocks);
         const int m0 = int(it.get_global_id(1)) * (8 * m_tiles);
         if (r0 >= rows || m0 >= n) return;
-        es::simd<float, 128> acc[m_tiles];
+        const bool has_r1 = r0 + 16 < rows;
+        es::simd<float, 128> acc[r_blocks][m_tiles];
 #pragma unroll
-        for (int mt = 0; mt < m_tiles; ++mt) acc[mt] = 0.f;
+        for (int rb = 0; rb < r_blocks; ++rb) {
+#pragma unroll
+            for (int mt = 0; mt < m_tiles; ++mt) acc[rb][mt] = 0.f;
+        }
         const unsigned xp = unsigned(cols * sizeof(float)) - 1;
 
-        if constexpr (Type == GGML_BF16) {
+        if constexpr (!f32) {
+            constexpr bool q4 = Type == GGML_Q4_1, bf16 = Type == GGML_BF16;
+            constexpr int step = bf16 ? 16 : 32;
+            constexpr unsigned bytes = q4 ? 20 : 34;
+            const unsigned stride = unsigned(cols / 32) * bytes;
+            const es::simd<uint32_t, 16> row_off(0u, stride);
             const unsigned wp = unsigned(cols * sizeof(uint16_t)) - 1;
-            for (int k0 = 0; k0 < cols; k0 += 16) {
-                auto pairs = esx::lsc_load_2d<uint32_t, 8, 16, 1, true>(
-                    reinterpret_cast<const uint32_t*>(w), wp, rows - 1, wp, k0 / 2, r0);
-                es::simd<bf, 256> bh = pairs.template bit_cast_view<bf>();
+            for (int k0 = 0; k0 < cols; k0 += step) {
+                // Keep packed Q4 words and scales across the two K halves.
+                es::simd<float, 16> scale[r_blocks], offset[r_blocks];
+                es::simd<uint32_t, 16> qw[r_blocks][4];
+                if constexpr (!bf16) {
 #pragma unroll
-                for (int mt = 0; mt < m_tiles; ++mt) {
-                    es::simd<bf, 128> ah;
-                    [[maybe_unused]] es::simd<bf, 128> al;
-                    load_x_tile(k0, m0 + mt * 8, xp, ah, al);
-                    dpas_x(acc[mt], bh, ah, al);
-                }
-            }
-        } else if constexpr (Type == GGML_Q4_1) {
-            const size_t nblk = size_t(cols) / 32;
-            const uint32_t stride = uint32_t(nblk * 20);
-            const es::simd<uint32_t, 16> row_off(0u, stride);
-            for (int k0 = 0; k0 < cols; k0 += 32) {
-                const uint8_t* w_blk = w + (size_t(r0) * nblk + size_t(k0 / 32)) * 20;
-                const auto hdr = es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(w_blk), row_off);
-                es::simd<uint16_t, 16> d_u16 = es::convert<uint16_t>(hdr & 0xFFFFu);
-                es::simd<uint16_t, 16> m_u16 = es::convert<uint16_t>(hdr >> 16);
-                const es::simd<float, 16> d_f = es::convert<float>(d_u16.template bit_cast_view<hf>().read());
-                const es::simd<float, 16> m_f = es::convert<float>(m_u16.template bit_cast_view<hf>().read());
-                es::simd<uint32_t, 16> qw[4];
+                    for (int rb = 0; rb < r_blocks; ++rb) {
+                        if (rb && !has_r1) continue;
+                        const int r = r0 + rb * 16;
+                        if constexpr (Packed) {
+                            const auto* hdr = reinterpret_cast<const uint16_t*>(packed_block<Type>(w, r, k0, cols));
+                            auto dm = es::block_load<uint16_t, q4 ? 32 : 16>(hdr);
+                            auto halves = dm.template bit_cast_view<hf>();
+                            scale[rb] = es::convert<float>(halves.template select<16, 1>(0).read());
+                            if constexpr (q4)
+                                offset[rb] = es::convert<float>(halves.template select<16, 1>(16).read());
+                        } else if constexpr (q4) {
+                            const auto* block = w + size_t(r) * stride + (k0 / 32) * bytes;
+                            const auto* words = reinterpret_cast<const uint32_t*>(block);
+                            const auto hdr = es::gather<uint32_t, 16>(words, row_off);
+                            auto d = es::convert<uint16_t>(hdr & 0xffffu);
+                            auto m = es::convert<uint16_t>(hdr >> 16);
+                            scale[rb] = es::convert<float>(d.template bit_cast_view<hf>().read());
+                            offset[rb] = es::convert<float>(m.template bit_cast_view<hf>().read());
 #pragma unroll
-                for (int w_idx = 0; w_idx < 4; ++w_idx) {
-                    qw[w_idx] = es::gather<uint32_t, 16>(
-                        reinterpret_cast<const uint32_t*>(w_blk), row_off + uint32_t(4 + 4 * w_idx));
-                }
-#pragma unroll
-                for (int half = 0; half < 2; ++half) {
-                    const uint32_t sbase = uint32_t(half * 4);
-                    es::simd<bf, 256> bh;
-                    [[maybe_unused]] es::simd<bf, 256> bl;
-#pragma unroll
-                    for (int w_idx = 0; w_idx < 4; ++w_idx) {
-                        const int p0 = 2 * w_idx, p1 = 2 * w_idx + 1;
-                        const es::simd<float, 16> vf0 = es::convert<float>((qw[w_idx] >> (sbase + 0)) & 0xFu) * d_f + m_f;
-                        const es::simd<float, 16> vf1 = es::convert<float>((qw[w_idx] >> (sbase + 8)) & 0xFu) * d_f + m_f;
-                        const es::simd<float, 16> vf2 = es::convert<float>((qw[w_idx] >> (sbase + 16)) & 0xFu) * d_f + m_f;
-                        const es::simd<float, 16> vf3 = es::convert<float>((qw[w_idx] >> (sbase + 24)) & 0xFu) * d_f + m_f;
-                        const es::simd<bf, 16> hi0 = es::convert<bf>(vf0);
-                        const es::simd<bf, 16> hi1 = es::convert<bf>(vf1);
-                        const es::simd<bf, 16> hi2 = es::convert<bf>(vf2);
-                        const es::simd<bf, 16> hi3 = es::convert<bf>(vf3);
-                        bh.template select<16, 2>(p0 * 32 + 0) = hi0;
-                        bh.template select<16, 2>(p0 * 32 + 1) = hi1;
-                        bh.template select<16, 2>(p1 * 32 + 0) = hi2;
-                        bh.template select<16, 2>(p1 * 32 + 1) = hi3;
-                        if constexpr (!one_pass) {
-                            bl.template select<16, 2>(p0 * 32 + 0) = es::convert<bf>(vf0 - es::convert<float>(hi0));
-                            bl.template select<16, 2>(p0 * 32 + 1) = es::convert<bf>(vf1 - es::convert<float>(hi1));
-                            bl.template select<16, 2>(p1 * 32 + 0) = es::convert<bf>(vf2 - es::convert<float>(hi2));
-                            bl.template select<16, 2>(p1 * 32 + 1) = es::convert<bf>(vf3 - es::convert<float>(hi3));
+                            for (int j = 0; j < 4; ++j)
+                                qw[rb][j] = es::gather<uint32_t, 16>(words, row_off + uint32_t(4 + 4*j));
+                        } else {
+                            const auto* block = w + size_t(r) * stride + (k0 / 32) * bytes;
+                            auto d = es::gather<uint16_t, 16>(reinterpret_cast<const uint16_t*>(block), row_off);
+                            scale[rb] = es::convert<float>(d.template bit_cast_view<hf>().read());
                         }
                     }
-#pragma unroll
-                    for (int mt = 0; mt < m_tiles; ++mt) {
-                        es::simd<bf, 128> ah;
-                        [[maybe_unused]] es::simd<bf, 128> al;
-                        load_x_tile(k0 + half * 16, m0 + mt * 8, xp, ah, al);
-                        dpas_wx(acc[mt], bh, bl, ah, al);
-                    }
                 }
-            }
-        } else if constexpr (Type == GGML_Q8_0) {
-            const size_t nblk = size_t(cols) / 32;
-            const uint32_t stride = uint32_t(nblk * 34);
-            const es::simd<uint32_t, 16> row_off(0u, stride);
-            for (int k0 = 0; k0 < cols; k0 += 32) {
-                const uint8_t* w_blk = w + (size_t(r0) * nblk + size_t(k0 / 32)) * 34;
-                auto d_u16 = es::gather<uint16_t, 16>(reinterpret_cast<const uint16_t*>(w_blk), row_off);
-                const es::simd<float, 16> d_f = es::convert<float>(d_u16.template bit_cast_view<hf>().read());
 #pragma unroll
-                for (int half = 0; half < 2; ++half) {
-                    es::simd<bf, 256> bh;
-                    [[maybe_unused]] es::simd<bf, 256> bl;
+                for (int half = 0; half < step / 16; ++half) {
+                    es::simd<bf, 128> ah[m_tiles], al[m_tiles];
 #pragma unroll
-                    for (int p = 0; p < 8; ++p) {
-                        const auto pair_u16 = es::gather<uint16_t, 16>(
-                            reinterpret_cast<const uint16_t*>(w_blk), row_off + uint32_t(2 + half * 16 + 2 * p));
-                        const es::simd<int32_t, 16> u = es::convert<int32_t>(pair_u16);
-                        const es::simd<float, 16> vf0 = es::convert<float>((u << 24) >> 24) * d_f;
-                        const es::simd<float, 16> vf1 = es::convert<float>((u << 16) >> 24) * d_f;
-                        const es::simd<bf, 16> hi0 = es::convert<bf>(vf0);
-                        const es::simd<bf, 16> hi1 = es::convert<bf>(vf1);
-                        bh.template select<16, 2>(p * 32 + 0) = hi0;
-                        bh.template select<16, 2>(p * 32 + 1) = hi1;
-                        if constexpr (!one_pass) {
-                            bl.template select<16, 2>(p * 32 + 0) = es::convert<bf>(vf0 - es::convert<float>(hi0));
-                            bl.template select<16, 2>(p * 32 + 1) = es::convert<bf>(vf1 - es::convert<float>(hi1));
+                    for (int mt = 0; mt < m_tiles; ++mt)
+                        load_x_tile(k0 + half * 16, m0 + mt * 8, xp, ah[mt], al[mt]);
+                    // Both output blocks consume the same activation planes.
+                    // Expand only one 16x16 weight tile at a time.
+#pragma unroll
+                    for (int rb = 0; rb < r_blocks; ++rb) {
+                        if (rb && !has_r1) continue;
+                        const int r = r0 + 16 * rb;
+                        es::simd<bf, 256> bh, bl;
+                        if constexpr (bf16) {
+                            auto pairs = esx::lsc_load_2d<uint32_t, 8, 16, 1, true>(
+                                reinterpret_cast<const uint32_t*>(w), wp, rows - 1, wp, k0 / 2, r);
+                            bh = pairs.template bit_cast_view<bf>();
+                        } else {
+                            es::simd<uint32_t, 32> words;
+                            es::simd<uint16_t, 128> pairs;
+                            if constexpr (Packed) {
+                                const auto* tile = packed_block<Type>(w, r, k0, cols);
+                                if constexpr (q4) {
+                                    words = es::block_load<uint32_t, 32>(
+                                        reinterpret_cast<const uint32_t*>(tile + 64 + half * 128));
+                                } else {
+                                    // 544-byte tiles guarantee 32-byte alignment (block_load needs 4 B).
+                                    const auto* p = reinterpret_cast<const uint16_t*>(tile + 32 + half * 256);
+                                    pairs.template select<64, 1>(0) = es::block_load<uint16_t, 64>(p);
+                                    pairs.template select<64, 1>(64) = es::block_load<uint16_t, 64>(p + 64);
+                                }
+                            }
+#pragma unroll
+                            for (int p = 0; p < 8; ++p) {
+                                es::simd<int32_t, 16> pair;
+                                if constexpr (!q4 && Packed) {
+                                    pair = es::convert<int32_t>(pairs.template select<16, 1>(p * 16).read());
+                                } else if constexpr (!q4) {
+                                    const auto* block = w + size_t(r) * stride + (k0 / 32) * bytes;
+                                    pair = es::convert<int32_t>(es::gather<uint16_t, 16>(
+                                        reinterpret_cast<const uint16_t*>(block),
+                                        row_off + uint32_t(2 + half * 16 + 2 * p)));
+                                }
+#pragma unroll
+                                for (int j = 0; j < 2; ++j) {
+                                    es::simd<float, 16> v;
+                                    if constexpr (q4) {
+                                        es::simd<uint32_t, 16> q;
+                                        if constexpr (Packed) {
+                                            const auto word = words.template select<16, 1>((p / 4) * 16).read();
+                                            q = (word >> (8 * (p % 4) + 4 * j)) & 15u;
+                                        } else {
+                                            const unsigned shift = 4 * half + 16 * (p % 2) + 8 * j;
+                                            q = (qw[rb][p / 2] >> shift) & 15u;
+                                        }
+                                        v = es::convert<float>(q) * scale[rb] + offset[rb];
+                                    } else {
+                                        v = es::convert<float>((pair << (24 - 8 * j)) >> 24) * scale[rb];
+                                    }
+                                    const auto hi = es::convert<bf>(v);
+                                    bh.template select<16, 2>(p * 32 + j) = hi;
+                                    if constexpr (!one_pass)
+                                        bl.template select<16, 2>(p * 32 + j) = es::convert<bf>(v - es::convert<float>(hi));
+                                }
+                            }
                         }
-                    }
 #pragma unroll
-                    for (int mt = 0; mt < m_tiles; ++mt) {
-                        es::simd<bf, 128> ah;
-                        [[maybe_unused]] es::simd<bf, 128> al;
-                        load_x_tile(k0 + half * 16, m0 + mt * 8, xp, ah, al);
-                        dpas_wx(acc[mt], bh, bl, ah, al);
+                        for (int mt = 0; mt < m_tiles; ++mt) {
+                            if constexpr (bf16) dpas_x(acc[rb][mt], bh, ah[mt], al[mt]);
+                            else dpas_wx(acc[rb][mt], bh, bl, ah[mt], al[mt]);
+                        }
                     }
                 }
             }
         } else {
+            // LSC 2D uses a 64-byte aligned surface and a multiple-of-16
+            // byte pitch on Xe2/BMG. The 588-column patch has 36 full tiles and a tail.
+            const bool aligned = ((uintptr_t(w) | uintptr_t(x)) & 63) == 0 && cols % 4 == 0;
             for (int k0 = 0; k0 < cols; k0 += 16) {
+                const bool full = aligned && k0 + 16 <= cols;
                 es::simd<bf, 128> ah, al;
-                load_x_tile(k0, m0, xp, ah, al);
-                es::simd<bf, 256> bh = bf(0.f), bl = bf(0.f);
+                if (full) {
+                    load_x_tile(k0, m0, xp, ah, al);
+                } else {
+                    es::simd<float, 128> a = 0.f;
 #pragma unroll
-                for (int k = 0; k < 16; ++k) {
+                    for (int m = 0; m < 8; ++m) {
+                        if (m0 + m >= n) break;
 #pragma unroll
-                    for (int c = 0; c < 16; ++c) {
-                        const int at = (k / 2) * 32 + c * 2 + k % 2;
-                        if (k0 + k < cols) {
-                            const float v = weight_at<Type>(w, r0 + c, k0 + k, cols);
-                            const bf hi = bf(v);
-                            bh[at] = hi;
-                            const float hif = sycl::bit_cast<float>(uint32_t(sycl::bit_cast<uint16_t>(hi)) << 16);
-                            bl[at] = bf(v - hif);
+                        for (int j = 0; j < 16; ++j)
+                            if (k0 + j < cols) a[m*16+j] = x[size_t(m0 + m)*cols + k0+j];
+                    }
+                    ah = es::convert<bf>(a);
+                    al = es::convert<bf>(a - es::convert<float>(ah));
+                }
+#pragma unroll
+                for (int rb = 0; rb < r_blocks; ++rb) {
+                    if (rb && !has_r1) continue;
+                    const int r = r0 + rb * 16;
+                    es::simd<bf, 256> bh, bl;
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        const int k = k0 + half * 8;
+                        es::simd<float, 128> f = 0.f;
+                        if (full) {
+                            f = esx::lsc_load_2d<float, 8, 16, 1, true>(
+                                reinterpret_cast<const float*>(w), xp, rows - 1, xp, k, r);
+                        } else {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                if (k + j >= cols) break;
+#pragma unroll
+                                for (int c = 0; c < 16; ++c)
+                                    f[j*16+c] = weight_at<Type>(w, r+c, k+j, cols);
+                            }
+                        }
+                        // Transposed [K][channel] -> DPAS [K/2][channel][2].
+                        auto high = es::convert<bf>(f);
+                        auto low = es::convert<bf>(f - es::convert<float>(high));
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int offset = half*128 + (j/2)*32 + j%2;
+                            bh.template select<16, 2>(offset) = high.template select<16, 1>(j*16);
+                            bl.template select<16, 2>(offset) = low.template select<16, 1>(j*16);
                         }
                     }
+                    dpas_wx(acc[rb][0], bh, bl, ah, al);
                 }
-                acc[0] = xmx::dpas<8, 8, float>(acc[0], bh, ah);
-                acc[0] = xmx::dpas<8, 8, float>(acc[0], bh, al);
-                acc[0] = xmx::dpas<8, 8, float>(acc[0], bl, ah);
-                acc[0] = xmx::dpas<8, 8, float>(acc[0], bl, al);
             }
         }
 
-        es::simd<float, 16> bv = 0.f;
-        if (bias) bv = es::block_load<float, 16>(bias + r0);
 #pragma unroll
-        for (int mt = 0; mt < m_tiles; ++mt) {
+        for (int rb = 0; rb < r_blocks; ++rb) {
+            if (rb && !has_r1) continue;
+            const int r = r0 + 16 * rb;
+            es::simd<float, 16> bv = 0.f;
+            if (bias) bv = es::block_load<float, 16>(bias + r);
 #pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                const int row_idx = m0 + mt * 8 + m;
-                if (row_idx >= n) break;
-                float* dst = y + size_t(row_idx) * rows + r0;
-                auto v = acc[mt].template select<16, 1>(m * 16).read() + bv;
-                if (add_to_y) v += es::block_load<float, 16>(dst);
-                es::block_store(dst, v);
+            for (int mt = 0; mt < m_tiles; ++mt) {
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    const int token = m0 + mt * 8 + m;
+                    if (token >= n) break;
+                    float* dst = y + size_t(token) * rows + r;
+                    auto v = acc[rb][mt].template select<16, 1>(m * 16).read() + bv;
+                    if (gelu) v = vision_gelu(v);
+                    if (add_to_y) v += es::block_load<float, 16>(dst);
+                    es::block_store(dst, v);
+                }
             }
         }
     }
 };
 #endif
 
-template<uint32_t Type>
+template<uint32_t Type, bool Packed = false>
 struct GemmSimt : Props {
     const uint8_t* w;
     const float* x;
@@ -444,7 +660,12 @@ struct GemmSimt : Props {
         if (id >= size_t(rows) * n) return;
         const int r = int(id % size_t(rows)), m = int(id / size_t(rows));
         float acc = 0.f;
-        for (int k = 0; k < cols; ++k) acc += weight_at<Type>(w, r, k, cols) * x[size_t(m) * cols + k];
+        for (int k = 0; k < cols; ++k) {
+            float v;
+            if constexpr (Packed) v = weight_at_packed<Type>(w, r, k, cols);
+            else v = weight_at<Type>(w, r, k, cols);
+            acc += v * x[size_t(m) * cols + k];
+        }
         if (bias) acc += bias[r];
         if (gelu) acc = 0.5f * acc * (1.f + sycl::erf(acc * 0.7071067811865475f));
         float* dst = y + id;
@@ -452,28 +673,32 @@ struct GemmSimt : Props {
     }
 };
 
-template<uint32_t Type>
+template<uint32_t Type, bool Packed = false>
 inline void gemm_t(sycl::queue& q, const uint8_t* w, const float* x, float* y, const float* bias,
                    int rows, int cols, int n, bool add, bool gelu) {
 #ifndef B70_XE_LPG
     if (xmx_enabled()) {
         constexpr bool is_f32 = (Type == GGML_F32);
-        constexpr size_t m_tiles = is_f32 ? 1 : 2;
         constexpr size_t wg_m = is_f32 ? 1 : 2;
-        const size_t group_m = 8 * m_tiles * wg_m;
-        const sycl::nd_range<2> range({(size_t(rows) / 16 + 3) / 4 * 4,
-                                       (size_t(n) + group_m - 1) / group_m * wg_m}, {4, wg_m});
-        if (::b70::vit_fast_fp16_enabled() && !is_f32)
-            q.parallel_for(range, GemmXmx<Type, true>{{}, w, x, y, bias, rows, cols, n, add, gelu});
-        else
-            q.parallel_for(range, GemmXmx<Type, false>{{}, w, x, y, bias, rows, cols, n, add, gelu});
-        if (gelu) q.parallel_for(flat(size_t(rows)*n), GeluErfKernel{{},y,size_t(rows)*n});
+        auto launch = [&]<int RBlocks>() {
+            using Tile = GemmXmx<Type, false, Packed, RBlocks>;
+            const sycl::nd_range<2> range({tile_grid(rows, 16 * RBlocks, 4),
+                                           tile_grid(n, 8 * Tile::m_tiles, wg_m)}, {4, wg_m});
+            if (::b70::vit_fast_fp16_enabled() && !is_f32)
+                q.parallel_for(range, GemmXmx<Type, true, Packed, RBlocks>{
+                    {}, w, x, y, bias, rows, cols, n, add, gelu});
+            else
+                q.parallel_for(range, Tile{{}, w, x, y, bias, rows, cols, n, add, gelu});
+        };
+        if (use_two_rblocks(rows, n)) launch.template operator()<2>();
+        else launch.template operator()<1>();
         return;
     }
 #endif
-    q.parallel_for(flat(size_t(rows) * n), GemmSimt<Type>{{}, w, x, y, bias, rows, cols, n, add, gelu});
+    q.parallel_for(flat(size_t(rows) * n), GemmSimt<Type, Packed>{{}, w, x, y, bias, rows, cols, n, add, gelu});
 }
 
+template<bool Packed = false>
 inline void gemm(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y,
                  const float* bias, int rows, int cols, int n, bool add = false, bool gelu = false) {
     if (rows <= 0 || cols <= 0 || n <= 0 || rows % 16 ||
@@ -481,12 +706,17 @@ inline void gemm(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x
         (add && gelu))
         throw std::invalid_argument("Muse ViT GEMM dimensions");
     switch (type) {
-        case GGML_Q4_1: return gemm_t<GGML_Q4_1>(q, w, x, y, bias, rows, cols, n, add, gelu);
-        case GGML_Q8_0: return gemm_t<GGML_Q8_0>(q, w, x, y, bias, rows, cols, n, add, gelu);
+        case GGML_Q4_1: return gemm_t<GGML_Q4_1, Packed>(q, w, x, y, bias, rows, cols, n, add, gelu);
+        case GGML_Q8_0: return gemm_t<GGML_Q8_0, Packed>(q, w, x, y, bias, rows, cols, n, add, gelu);
         case GGML_BF16: return gemm_t<GGML_BF16>(q, w, x, y, bias, rows, cols, n, add, gelu);
         case GGML_F32: return gemm_t<GGML_F32>(q, w, x, y, bias, rows, cols, n, add, gelu);
         default: throw std::invalid_argument("Muse ViT GEMM weight type");
     }
+}
+
+inline void gemm_packed(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y,
+                        const float* bias, int rows, int cols, int n, bool add = false, bool gelu = false) {
+    gemm<true>(q, type, w, x, y, bias, rows, cols, n, add, gelu);
 }
 
 struct LayerNormKernel : Props {
@@ -499,13 +729,36 @@ struct LayerNormKernel : Props {
         const int row = int(it.get_global_id(0) / 16), lane = int(sg.get_local_linear_id());
         if (row >= rows) return;
         const float* src = x + size_t(row) * width;
+        float* dst = y + size_t(row) * width;
+        if (vector_norm(width, src, w, b, dst)) {
+            using F4 = sycl::float4;
+            const auto* in = reinterpret_cast<const F4*>(src);
+            const auto* scale = reinterpret_cast<const F4*>(w);
+            const auto* bias = reinterpret_cast<const F4*>(b);
+            auto* out = reinterpret_cast<F4*>(dst);
+            F4 sum4(0.f), var4(0.f);
+            // Keep width=1536 (6 KiB row) L1-hot instead of caching 24 float4/lane
+            // in GRFs, which spilled 960 B inside the unified AOT link.
+            const int vecs = width / 4;
+            for (int i = lane; i < vecs; i += 16) sum4 += in[i];
+            const float sum = (sum4.x() + sum4.y()) + (sum4.z() + sum4.w());
+            const float mean = sycl::reduce_over_group(sg, sum, sycl::plus<float>()) / width;
+            for (int i = lane; i < vecs; i += 16) {
+                const F4 d = in[i] - mean;
+                var4 += d * d;
+            }
+            const float var = (var4.x() + var4.y()) + (var4.z() + var4.w());
+            const float inv = sycl::rsqrt(sycl::reduce_over_group(sg, var, sycl::plus<float>()) / width + eps);
+            for (int i = lane; i < vecs; i += 16)
+                out[i] = (in[i] - mean) * inv * scale[i] + bias[i];
+            return;
+        }
         float sum = 0.f;
         for (int i = lane; i < width; i += 16) sum += src[i];
         const float mean = sycl::reduce_over_group(sg, sum, sycl::plus<float>()) / width;
         float var = 0.f;
         for (int i = lane; i < width; i += 16) { const float d = src[i] - mean; var += d*d; }
         const float inv = sycl::rsqrt(sycl::reduce_over_group(sg, var, sycl::plus<float>()) / width + eps);
-        float* dst = y + size_t(row) * width;
         for (int i = lane; i < width; i += 16) dst[i] = (src[i] - mean) * inv * w[i] + b[i];
     }
 };
@@ -561,7 +814,8 @@ struct Rope2dKernel : Props {
         if (id >= size_t(n) * heads * pairs) return;
         const int p = int(id % pairs), z = int(id / pairs), head = z % heads, token = z / heads;
         const int half = hd / 2, pair = p % (half / 2), d = (p >= half / 2 ? half : 0) + pair * 2;
-        const float freq = sycl::pow(theta, -2.f * pair / float(half));
+        const float freq = hd == 96 && theta == 10000.f ? inv_freq[pair]
+                                                        : sycl::pow(theta, -2.f * pair / float(half));
         const float angle = float((p >= half / 2 ? pos_h : pos_w)[token]) * freq;
         const float cs = sycl::cos(angle), sn = sycl::sin(angle);
         float* v = x + (size_t(token) * heads + head) * hd + d;
@@ -781,7 +1035,7 @@ struct SegmentAttentionXmx : EsimdProps {
 
 inline void attention(sycl::queue& q, const float* query, const float* key, const float* value, float* out,
                       int n, const int32_t* offsets, const int32_t* lens, const int32_t* qbases, int segments,
-                      int query_groups) {
+                      [[maybe_unused]] int query_groups) {
 #ifndef B70_XE_LPG
     if (xmx_enabled()) {
         const auto range = sycl::nd_range<2>({size_t(query_groups)*8,size_t(16)},{8,1});
@@ -827,6 +1081,14 @@ public:
         };
         auto matrix = [&](const std::string& name) {
             const auto& t = gg.tensors.at(name);
+            if (t.type == GGML_Q4_1 || t.type == GGML_Q8_0) {
+                // Reuse the upload buffer, with one device allocation per tensor.
+                detail::pack_vnni_tile16(t.type, t.host_ptr, int(t.ne[1]), int(t.ne[0]), stage);
+                if (stage.size() != t.nbytes) throw std::logic_error("Muse ViT packed size");
+                auto* dst = dc.alloc_dev<uint8_t>(t.nbytes);
+                q.memcpy(dst, stage.data(), t.nbytes).wait_and_throw();
+                return Matrix{dst,t.type};
+            }
             return Matrix{put(t.host_ptr,t.nbytes),t.type};
         };
         const auto& p0 = gg.tensors.at("v.patch_embd.weight"), &p1 = gg.tensors.at("v.patch_embd.weight.1");
@@ -872,7 +1134,8 @@ public:
         }
     }
 
-    int encode(const uint8_t* rgb, size_t rgb_len, int w, int h, std::vector<float>& out_host_rows) {
+    int encode(const uint8_t* rgb, size_t rgb_len, int w, int h, std::vector<float>& out_host_rows,
+               double* cpu_preproc_ms = nullptr, double* gpu_vit_ms = nullptr) {
         const auto t0=std::chrono::steady_clock::now();
         const Geometry geo=plan_geometry(w,h,max_tokens);
         if (!rgb || rgb_len!=geo.rgb_bytes) throw std::invalid_argument("Muse vision: RGB byte count mismatch");
@@ -883,6 +1146,10 @@ public:
         const size_t plane=size_t(geo.rw)*geo.rh;
         for (size_t i=0;i<plane;++i) for (int c=0;c<3;++c) planar[size_t(c)*plane+i]=resized[i*3+c];
         auto positions=interpolate_pos_embd(pos_table,geo.gw,geo.gh);
+        std::vector<int32_t> qgroups(plan.sp_window_lens.size()+1,0);
+        for (size_t i=0;i<plan.sp_window_lens.size();++i)
+            qgroups[i+1]=qgroups[i]+(plan.sp_window_lens[i]+63)/64;
+        const auto prepared = std::chrono::steady_clock::now();
         q.memcpy(d_planar,planar.data(),planar.size()*4);
         q.memcpy(d_x,positions.data(),positions.size()*4);
         q.memcpy(sp,plan.sp_perm.data(),plan.n_tok*4);
@@ -892,15 +1159,13 @@ public:
         q.memcpy(ds,plan.ds_perm.data(),plan.n_tok*4);
         q.memcpy(so,plan.sp_window_offsets.data(),plan.sp_window_offsets.size()*4);
         q.memcpy(sl,plan.sp_window_lens.data(),plan.sp_window_lens.size()*4);
-        std::vector<int32_t> qgroups(plan.sp_window_lens.size()+1,0);
-        for (size_t i=0;i<plan.sp_window_lens.size();++i)
-            qgroups[i+1]=qgroups[i]+(plan.sp_window_lens[i]+63)/64;
         q.memcpy(sq,qgroups.data(),qgroups.size()*4);
         const int32_t global_zero=0, global_count=plan.n_tok, global_groups=(plan.n_tok+63)/64;
         q.memcpy(global_off,&global_zero,4);
         q.memcpy(global_len,&global_count,4);
         q.memcpy(global_q,&global_zero,4);
         q.wait_and_throw();
+        const auto uploaded = std::chrono::steady_clock::now();
         q.parallel_for(detail::flat(size_t(plan.n_tok)*588),
                        detail::PatchifyKernel{{},d_planar,d_pix,geo.rw,geo.gw,geo.gh});
         detail::gemm(q,patch.type,patch.data,d_pix,d_x,nullptr,1536,588,plan.n_tok,true,false);
@@ -909,18 +1174,18 @@ public:
         for (int l=0;l<50;++l) {
             const Block& b=blocks[l];
             layer_norm(d_x,b.ln1w,b.ln1b,d_xn,plan.n_tok);
-            detail::gemm(q,b.wq.type,b.wq.data,d_xn,d_q,b.qb,1536,1536,plan.n_tok);
-            detail::gemm(q,b.wk.type,b.wk.data,d_xn,d_k,b.kb,1536,1536,plan.n_tok);
-            detail::gemm(q,b.wv.type,b.wv.data,d_xn,d_v,b.vb,1536,1536,plan.n_tok);
+            detail::gemm_packed(q,b.wq.type,b.wq.data,d_xn,d_q,b.qb,1536,1536,plan.n_tok);
+            detail::gemm_packed(q,b.wk.type,b.wk.data,d_xn,d_k,b.kb,1536,1536,plan.n_tok);
+            detail::gemm_packed(q,b.wv.type,b.wv.data,d_xn,d_v,b.vb,1536,1536,plan.n_tok);
             detail::rope2d(q,d_q,pw,ph,plan.n_tok); detail::rope2d(q,d_k,pw,ph,plan.n_tok);
             if (is_global_layer(l))
                 detail::attention(q,d_q,d_k,d_v,d_att,plan.n_tok,global_off,global_len,global_q,1,global_groups);
             else
                 detail::attention(q,d_q,d_k,d_v,d_att,plan.n_tok,so,sl,sq,int(plan.sp_window_lens.size()),qgroups.back());
-            detail::gemm(q,b.wo.type,b.wo.data,d_att,d_x,b.ob,1536,1536,plan.n_tok,true,false);
+            detail::gemm_packed(q,b.wo.type,b.wo.data,d_att,d_x,b.ob,1536,1536,plan.n_tok,true,false);
             layer_norm(d_x,b.ln2w,b.ln2b,d_xn,plan.n_tok);
-            detail::gemm(q,b.up.type,b.up.data,d_xn,d_ff,b.upb,8960,1536,plan.n_tok,false,true);
-            detail::gemm(q,b.down.type,b.down.data,d_ff,d_x,b.downb,1536,8960,plan.n_tok,true,false);
+            detail::gemm_packed(q,b.up.type,b.up.data,d_xn,d_ff,b.upb,8960,1536,plan.n_tok,false,true);
+            detail::gemm_packed(q,b.down.type,b.down.data,d_ff,d_x,b.downb,1536,8960,plan.n_tok,true,false);
         }
         gather(d_x,d_xn,inv,plan.n_tok);
         layer_norm(d_xn,post_w,post_b,d_x,plan.n_tok);
@@ -929,6 +1194,13 @@ public:
         detail::gemm(q,mm0.type,mm0.data,d_q,d_ff,nullptr,4096,6144,plan.n_out,false,true);
         detail::gemm(q,mm1.type,mm1.data,d_ff,d_q,nullptr,4096,4096,plan.n_out,false,true);
         detail::gemm(q,mm2.type,mm2.data,d_q,d_out,nullptr,6656,4096,plan.n_out,false,false);
+        if (cpu_preproc_ms) *cpu_preproc_ms = std::chrono::duration<double, std::milli>(prepared-t0).count();
+        if (gpu_vit_ms) {
+            // Timed tests only. Exclude host transfers from the ViT wall time.
+            q.wait_and_throw();
+            *gpu_vit_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now()-uploaded).count();
+        }
         out_host_rows.resize(size_t(plan.n_out)*6656);
         q.memcpy(out_host_rows.data(),d_out,out_host_rows.size()*4).wait_and_throw();
         last_s=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
