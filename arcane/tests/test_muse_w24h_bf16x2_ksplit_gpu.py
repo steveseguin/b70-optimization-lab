@@ -167,7 +167,7 @@ class HostTests(unittest.TestCase):
         self.assertIn("q4k_muse_bf16x2::kMaxPartialsFloats * sizeof(float)", graph)
         self.assertIn("d.alloc_dev<float>(q4k_muse_bf16x2::kMaxPartialsFloats)", graph)
         self.assertEqual(graph.count("s.partials"), 5)  # null check + allocation + three call sites
-        self.assertEqual(dflash.count("s.partials"), 2)
+        self.assertEqual(dflash.count("s.partials"), 3)  # vnni dpas_gate_up_swiglu + bf16x2 project & gate_up_swiglu
         self.assertIn("mode != QualityMode::Lossless && xmx && uniform", graph)
         self.assertIn("balanced_mode_ = mode != QualityMode::Lossless;", dflash)
         self.assertNotIn("mode == QualityMode::Lossless && q4k_muse_bf16x2", graph + dflash)
