@@ -100,9 +100,14 @@ class MuseDFlash(unittest.TestCase):
 
     def test_ready_fields(self):
         from muse_glimmer_probe import require_ready
-        report = "@@READY arch=muse-glimmer ctx=12288 kv=f16 tp=1 slots=1 mtp=3 spec=dflash2 mode=lossless"
+        report = "@@READY arch=muse-glimmer ctx=12288 kv=f16 tp=1 slots=1 mtp=3 mtp_adaptive=0 spec=dflash2 mode=lossless"
         require_ready(report, 1, 3)
+        adaptive = report.replace("mtp_adaptive=0", "mtp_adaptive=1")
+        require_ready(adaptive, 1, 3, adaptive=True)
+        with self.assertRaises(ValueError):
+            require_ready(report, 1, 3, adaptive=True)
         for text in (report.replace("tp=1 ", ""), report.replace("tp=1 ", "tp=4 "), report + " tp=1",
+                     adaptive, report.replace("mtp_adaptive=0 ", ""), report + " mtp_adaptive=1",
                      report.replace("f16", "q8_0"), report.replace("lossless", "losslessX")):
             with self.assertRaises(ValueError):
                 require_ready(text, 1, 3)
@@ -188,13 +193,13 @@ class MuseDFlash(unittest.TestCase):
 
     def test_planner(self):
         with mock.patch.object(sys, "path", [str(ARCANE.parent / "cli"), *sys.path]):
-            from b70_cli import catalog, planner
+            from b70_cli import catalog, downloader, planner
             from test_muse_glimmer_stage1_cpu import fixture as target_fixture
         entry = next(e for e in catalog.built_in_catalog() if e.architecture == "muse-glimmer")
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, B70_HOME=tmp):
             os.environ.pop("B70_UNIVERSAL_ENGINE_BIN", None)
             root = Path(tmp)
-            engine = root / "bin/b70_engine"
+            engine = downloader.universal_engine_binary(root)
             server = root / "serve/universal_server.py"
             engine.parent.mkdir()
             server.parent.mkdir()

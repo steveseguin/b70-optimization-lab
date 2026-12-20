@@ -72,6 +72,33 @@ def fixture(path):
 
 
 class MuseStage1(unittest.TestCase):
+    def test_tp_probe_coverage(self):
+        from verify_muse_glimmer_tp_probe import BOUNDARIES, CONFIGS, inspect
+
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "tp.log"
+            for tp, peer, uniform in CONFIGS:
+                prefill = "uniform (verified)" if uniform else "generic"
+                log = f"[Muse] Q4_K decode: uniform (verified)\n[Muse] Q4_K prefill: {prefill}\n"
+                if tp > 1:
+                    log += f"COLUMN_GATHER_PASS shapes=3 widths=7 phases=2 ranks={tp} p2p={peer}\n" * 2
+                    log += f"REUSE_PASS packets=320 ranks={tp}\n"
+                log += "".join(f"CHECK position={pos}\n" for pos in BOUNDARIES)
+                log += f"MUSE_TP_PASS ranks={tp} passes=22 residuals=312552448 logits=18386368 "
+                split = 83 if tp > 1 else 0
+                header = f"picks=91 split_rows={split} fused={peer} "
+                log += f"{header}reference={int(not uniform)}\n"
+                log += "MUSE_GPU_OK faults=0\n"
+                path.write_text(log)
+                self.assertEqual(inspect(path, tp, peer, uniform, 188)["picks"], 91)
+                for bad in (header.replace("picks=91", "picks=90"), header.replace(f"split_rows={split}", "split_rows=1"),
+                            header.replace(f"fused={peer}", f"fused={1-peer}"), ""):
+                    path.write_text(log.replace(header, bad))
+                    with self.assertRaises(ValueError):
+                        inspect(path, tp, peer, uniform, 188)
+                # Pre-split logs remain valid only for checking archived evidence.
+                self.assertNotIn("picks", inspect(path, tp, peer, uniform, 188, legacy=True))
+
     def test_http_chat(self):
         with mock.patch.object(sys, "path", [str(ARCANE / "serve"), *sys.path]):
             import universal_server as server
@@ -152,7 +179,8 @@ class MuseStage1(unittest.TestCase):
             os.environ.pop("B70_UNIVERSAL_ENGINE_BIN", None)
             root = Path(tmp)
             (root / "bin").mkdir()
-            (root / "bin/b70_engine").write_bytes(b"\x7fELF Architectures: muse-glimmer\nUsage: --lookup")
+            engine = downloader.universal_engine_binary(root)
+            engine.write_bytes(b"\x7fELF Architectures: muse-glimmer\nUsage: --lookup")
             (root / "serve").mkdir()
             (root / "serve/universal_server.py").write_text(
                 'ARCH = "muse-glimmer"\nap.add_argument("--mode")\nap.add_argument("--lookup")\n')
@@ -173,7 +201,7 @@ class MuseStage1(unittest.TestCase):
             (root / "serve/universal_server.py").write_text('ARCH = "llama"\n')
             with self.assertRaisesRegex(ValueError, "server .* lacks muse-glimmer"):
                 downloader.require_runtime(entry, root)
-            (root / "bin/b70_engine").write_bytes(b"\x7fELF Architectures: muse-glimmer-old\n")
+            engine.write_bytes(b"\x7fELF Architectures: muse-glimmer-old\n")
             with self.assertRaisesRegex(ValueError, "does not advertise muse-glimmer"):
                 downloader.require_runtime(entry, root)
         self.assertIn(arch, server.NATIVE_TEXT_CHAT_FAMILIES)

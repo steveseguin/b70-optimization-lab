@@ -126,9 +126,12 @@ struct MuseGlimmerProbe {
         using Clock = std::chrono::steady_clock;
         CHECK(g.assistant_ && !g.supports_prompt_lookup() && !g.set_runtime_option("prompt_lookup", 2));
         if (deep) muse::df2::Probe::operators(g.devs_[0]);
+        g.depth_lo_ = 3;
+        CHECK(g.mtp_is_adaptive() && g.mtp_draft_count() == 7);
         for (int depth : {7, 3, 1, 5, 2, 4, 6}) {
-            g.spec_k_ = depth;
+            g.spec_k_ = g.depth_lo_ = g.depth_hi_ = depth;
             g.reset();
+            CHECK(!g.mtp_is_adaptive() && g.mtp_draft_count() == depth);
             int32_t cur = g.forward_chunk(ids.data(), n, true);
             CHECK(ids.at(n) == cur && g.current_pos() == n);
             if (depth == 7) muse::df2::Probe::inspect(*g.assistant_, n, cur, file);

@@ -23,6 +23,27 @@ struct MuseGlimmerProbe {
         q.memcpy(snapshots.data() + size_t(il) * m * E, x, size_t(m) * E * sizeof(float));
     }
 
+    static std::vector<float> read_logits(MuseGlimmerGraph& g, int scores) {
+        std::vector<float> logits(size_t(scores) * V);
+        if (!g.observed_split_) {
+            g.devs_[0].q.memcpy(logits.data(), g.logits_, logits.size() * sizeof(float)).wait_and_throw();
+            return logits;
+        }
+        // Split passes leave logits_ untouched. Each rank's rows have a
+        // shorter stride, so gather vocabulary columns within each row.
+        const int width = V / g.tp_;
+        const TpColumnPlan plan(g.tp_, {width, width, width, width});
+        std::vector<float> part(size_t(scores) * width);
+        for (int r = 0; r < g.tp_; ++r) {
+            const auto& head = g.head_slices_[r];
+            if (head.start != plan.offset[r] || head.w.N != width || plan.total != V)
+                throw std::logic_error("Unexpected split vocabulary layout");
+            g.devs_[r].q.memcpy(part.data(), head.logits, part.size() * sizeof(float)).wait_and_throw();
+            plan.copy_host(logits.data(), part.data(), r, scores);
+        }
+        return logits;
+    }
+
     static void transport(MuseGlimmerGraph& g, bool peer) {
         if (!g.gather_) return;
         if (peer != g.gather_->p2p()) throw std::runtime_error("Unexpected collective transport");
@@ -103,7 +124,7 @@ struct MuseGlimmerProbe {
         gold.exceptions(std::ios::badbit | std::ios::failbit);
         gold.open(file, std::ios::binary | (record ? std::ios::out : std::ios::in));
         size_t nl = 0, nr = 0;
-        int passes = 0;
+        int passes = 0, split_rows = 0, pick_count = 0;
         auto check = [&](const char* tag, std::vector<float>& data, int pos, int width, int scores) {
             const size_t bytes = data.size() * sizeof(float);
             if (record) {
@@ -128,10 +149,21 @@ struct MuseGlimmerProbe {
             g.observe_ = observe;
             g.forward(data, m, scores, picks);
             g.observe_ = nullptr;
-            std::vector<float> logits(size_t(scores) * V);
-            g.devs_[0].q.memcpy(logits.data(), g.logits_, logits.size() * sizeof(float)).wait_and_throw();
+            auto logits = read_logits(g, scores);
             check("residual", snapshots, pos, m, scores);
             check("logits", logits, pos, m, scores);
+            // Equal raw scores alone do not exercise the split softcap/argmax fold.
+            if (record) {
+                gold.write(reinterpret_cast<const char*>(picks), scores * sizeof(*picks));
+            } else {
+                int32_t expected[8];
+                gold.read(reinterpret_cast<char*>(expected), scores * sizeof(*expected));
+                for (int i = 0; i < scores; ++i)
+                    if (picks[i] != expected[i])
+                        throw std::runtime_error("TP pick mismatch at position " + std::to_string(pos + m - scores + i));
+            }
+            if (g.observed_split_) split_rows += scores;
+            pick_count += scores;
             nr += snapshots.size();
             nl += logits.size();
             ++passes;
@@ -174,7 +206,8 @@ struct MuseGlimmerProbe {
         if (!record && gold.peek() != std::char_traits<char>::eof()) throw std::runtime_error("Unused gold records");
         gold.close();
         std::cout << "MUSE_TP_PASS ranks=" << g.tp_ << " passes=" << passes << " residuals=" << nr
-                  << " logits=" << nl << " reference=" << record << std::endl;
+                  << " logits=" << nl << " picks=" << pick_count << " split_rows=" << split_rows
+                  << " fused=" << g.fused_small() << " reference=" << record << std::endl;
     }
 };
 

@@ -113,8 +113,8 @@ inline size_t validate_weights(const GGUFFile& file) {
     return bytes;
 }
 
-// The input embedding is replicated. Only rank zero owns the head and the
-// assistant. Each shard keeps full residual vectors and the associated norms.
+// The input embedding is replicated. Rank zero owns the complete head.
+// Preflight counts any additional head slices and assistant weights separately.
 inline size_t shard_bytes(const ModelConfig& c, const Layout& shard, int tp, int rank) {
     const auto& h = shard.heads;
     const int E = c.n_embd;
@@ -170,6 +170,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     friend struct MuseGlimmerProbe;
     // Standalone diagnostic TU only. Snapshot after embedding and each residual block.
     void (*observe_)(sycl::queue&, const float*, int, int, int) = nullptr;
+    bool observed_split_ = false;
 #endif
     struct Layer {
         muse::LayerPlan plan;
@@ -447,6 +448,7 @@ public:
     }
     bool supports_sampling() const override { return true; }
     bool supports_mtp() const override { return assistant_ != nullptr; }
+    bool mtp_is_adaptive() const override { return assistant_ && depth_lo_ != depth_hi_; }
     bool supports_prompt_lookup() const override { return !assistant_; }
     int mtp_draft_count() const override { return assistant_ ? spec_k_ : lookup_k_; }
     const char* spec_kind() const override { return assistant_ ? "dflash2" : (lookup_k_ ? "lookup" : "none"); }
@@ -676,6 +678,9 @@ private:
         // kernel, whose rows do not depend on how many rows share a launch.
         const bool split = gather_ && head_split_ && uniform_q4k_ && scores > 0 && !sampling_active() &&
                            (M == 1 || scores > 1) && verify_chunk_cap(scores) == scores;
+#ifdef ARCANE_MUSE_TEST_PROBE
+        observed_split_ = split;
+#endif
         auto submit = [&](int r) {
             // VerifyScope is thread-local. Every rank must select serial arithmetic.
             VerifyScope verify(M == 1 || scores > 1);

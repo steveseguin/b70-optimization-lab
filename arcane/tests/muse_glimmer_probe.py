@@ -15,10 +15,10 @@ def probe_env(**flags):
                 B70_MUSE_UNIFORM_Q4K="1", B70_VERIFY_CHUNK="8", **flags)
 
 
-def require_ready(line: str, tp: int, depth: int):
+def require_ready(line: str, tp: int, depth: int, *, adaptive: bool = False):
     """Check individual READY fields. A depth like mtp=2 cannot establish tp=2."""
     expected = dict(arch="muse-glimmer", tp=str(tp), mtp=str(depth), spec="dflash2" if depth else "none",
-                    slots="1", kv="f16", mode="lossless", ctx="12288")
+                    mtp_adaptive=str(int(adaptive)), slots="1", kv="f16", mode="lossless", ctx="12288")
     fields = line.split()
     if not fields or fields[0] != "@@READY":
         raise ValueError(line)
