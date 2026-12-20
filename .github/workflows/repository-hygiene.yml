@@ -886,6 +886,12 @@ jobs:
       - name: Test Wave-24M Muse Glimmer 1.5 host prefix cache contracts on CPU
         timeout-minutes: 5
         run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24m_host_cache_cpu.py
+      - name: Test Wave-24N fail-closed LoopRes refusal guard on CPU (issue 524)
+        timeout-minutes: 2
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_loopres_refusal_524_cpu.py
+      - name: Test Wave-24N Muse Glimmer 1.5 DFlash-2 and VNNI unpack contracts on CPU
+        timeout-minutes: 5
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24n_prefill_df2_vnni_gpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

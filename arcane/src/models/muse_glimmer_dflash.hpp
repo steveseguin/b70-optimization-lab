@@ -393,6 +393,9 @@ class Assistant : private History {
 #ifdef ARCANE_MUSE_TEST_PROBE
     friend struct Probe;
 #endif
+    struct AssistantWeight : DevWeight {
+        bool vnni_packed = false;
+    };
     struct Sublayer {
         const float *norm, *base;
         DevWeight proj;
@@ -400,7 +403,7 @@ class Assistant : private History {
     struct Layer {
         Sublayer attn, ffn;
         const float *q_norm, *k_norm;
-        DevWeight wq, wk, wv, wo, gate, up, down;
+        AssistantWeight wq, wk, wv, wo, gate, up, down;
         sycl::half *keys, *values;
     };
     // One card's copy. On one card it holds every weight.
@@ -411,7 +414,8 @@ class Assistant : private History {
         Scratch s{};
         float* full = nullptr;
         std::array<Layer, layers> blocks{};
-        DevWeight embed, head, fc;
+        DevWeight embed, head;
+        AssistantWeight fc;
         int head_start = 0;
         float* head_logits = nullptr;
         bool head_vnni = false;
@@ -435,6 +439,8 @@ class Assistant : private History {
     int32_t* picks_ = nullptr;
     int32_t* picks_pinned_ = nullptr;
     bool uniform_ = false;
+    bool host_nonuniform_ = false;
+    size_t vnni_matrices_ = 0;
     bool async_commit_ = env_flag("B70_MUSE_ASYNC_COMMIT", true);
     bool fused_ffn_ = env_flag("B70_MUSE_DF2_FUSED_FFN", true);
     bool balanced_mode_ = false, xmx_enabled_ = false, bf16x2_enabled_ = false, uniform_prefill_ = false;
@@ -459,25 +465,42 @@ class Assistant : private History {
     // Drafter layers include the anchor, the vocabulary projection does not.
     // Decide from the actual matrix rows, independently of target VerifyScope.
 #ifndef B70_XE_LPG
+    bool dpas_verify_for(int n, int k) const {
+        const int min_n = k >= features ? 2 : 4;
+        return balanced_mode_ && xmx_enabled_ && bf16x2_enabled_ && uniform_ && n >= min_n && n <= max_rows;
+    }
     bool dpas_verify_enabled(int n) const {
-        return balanced_mode_ && xmx_enabled_ && bf16x2_enabled_ && uniform_ && n >= 4 && n <= max_rows;
+        return dpas_verify_for(n, embd);
+    }
+    enum class VnniPath { None, VerifyDpas, PrefillDpas };
+    VnniPath vnni_path(const Part& p, bool vnni, int n_out, int k_in, int rows) const {
+        if (!vnni || !bf16x2_fits(k_in, p.bf16x2_max_k)) return VnniPath::None;
+        if (dpas_verify_for(rows, k_in) && q4k_muse_vnni::vnni_verify_for(rows, n_out, k_in, vnni_min_m_))
+            return VnniPath::VerifyDpas;
+        if (balanced_mode_ && xmx_enabled_ && uniform_prefill_ && !verify_mode_on() && rows >= 9)
+            return VnniPath::PrefillDpas;
+        return VnniPath::None;
     }
 #endif
+
+    void mm(Part& p, [[maybe_unused]] int r, const AssistantWeight& w, const float* src, float* dst, int n,
+            [[maybe_unused]] bool same_input = false) {
+        mm(p, r, static_cast<const DevWeight&>(w), src, dst, n, w.vnni_packed, same_input);
+    }
 
     void mm(Part& p, [[maybe_unused]] int r, const DevWeight& w, const float* src, float* dst, int n,
             [[maybe_unused]] bool vnni = false, [[maybe_unused]] bool same_input = false) {
 #ifndef B70_XE_LPG
         if (vnni) {
-            if (!bf16x2_fits(w.K, p.bf16x2_max_k))
-                return vnni_simt_chunks(*p.q, w, src, dst, n);
-            if (dpas_verify_enabled(n) && q4k_muse_vnni::vnni_verify(n, w.N, vnni_min_m_)) {
+            const VnniPath path = vnni_path(p, true, w.N, w.K, n);
+            if (path == VnniPath::VerifyDpas) {
                 auto& scratch = bf16x2_scratch_(r, w.K);
                 const int ks = q4k_muse_vnni::select_project_ks(n, w.N, w.K);
                 return q4k_muse_vnni::dpas_project(*p.q, w.ptr, src, scratch.packed, scratch.sums,
                     scratch.partials, dst, w.N, w.K, n, one_plane_ ? 1 : 2, ks, same_input,
                     q4k_muse_vnni::vnni_streaming_for(w.N, w.K));
             }
-            if (balanced_mode_ && xmx_enabled_ && uniform_prefill_ && !verify_mode_on() && n >= 9) {
+            if (path == VnniPath::PrefillDpas) {
                 auto& scratch = bf16x2_scratch_(r, w.K);
                 return q4k_muse_vnni::dpas_prefill(*p.q, w.ptr, src, dst, w.N, w.K, n,
                     scratch.prefill_packed, scratch.sums, one_plane_ ? 1 : 2, same_input);
@@ -518,9 +541,23 @@ class Assistant : private History {
     void layer(Part& p, int r, const Layer& w, int pos, int n) {
         const bool split = tp_ > 1;
         before(p, w.attn, n);
+#ifndef B70_XE_LPG
+        VnniPath conv_path = VnniPath::None;
+        auto qkv_mm = [&](const AssistantWeight& aw, float* dst) {
+            const VnniPath path = vnni_path(p, aw.vnni_packed, aw.N, aw.K, n);
+            const bool share = path != VnniPath::None && path == conv_path;
+            mm(p, r, aw, p.conv, dst, n, share);
+            if (path == VnniPath::None && !aw.vnni_packed) conv_path = VnniPath::None;
+            else if (path != VnniPath::None && conv_path == VnniPath::None) conv_path = path;
+        };
+        qkv_mm(w.wq, p.s.q);
+        qkv_mm(w.wk, p.s.k);
+        qkv_mm(w.wv, p.s.v);
+#else
         mm(p, r, w.wq, p.conv, p.s.q, n);
         mm(p, r, w.wk, p.conv, p.s.k, n);
         mm(p, r, w.wv, p.conv, p.s.v, n);
+#endif
         normalize(p, p.s.q, w.q_norm, n, heads_loc(), pos);
         normalize(p, p.s.k, w.k_norm, n, kv_heads, pos);
         const size_t kv_off = size_t(r) * kv_heads_loc() * head_dim;
@@ -549,10 +586,23 @@ class Assistant : private History {
 
         before(p, w.ffn, n);
         float* swiglu_out = split ? gather_->partial(r) : p.s.ff_gate;
-        if (fused_ffn_ && uniform_ && n <= max_rows && w.gate.type == GGML_Q4_K && w.up.type == GGML_Q4_K) {
+        if (fused_ffn_ && n <= max_rows && w.gate.type == GGML_Q4_K && w.up.type == GGML_Q4_K &&
+            w.gate.vnni_packed == w.up.vnni_packed && (w.gate.vnni_packed || uniform_)) {
 #ifndef B70_XE_LPG
-            if (dpas_verify_enabled(n) && bf16x2_fits(embd, p.bf16x2_max_k) &&
-                q4k_muse_bf16x2::use_gate_up(n, w.gate.N, embd)) {
+            if (w.gate.vnni_packed) {
+                if (dpas_verify_enabled(n) && bf16x2_fits(embd, p.bf16x2_max_k) &&
+                    q4k_muse_vnni::vnni_verify(n, w.gate.N + w.up.N, vnni_min_m_)) {
+                    auto& s = bf16x2_scratch_(r, embd);
+                    q4k_muse_vnni::dpas_gate_up_swiglu(*p.q, w.gate.ptr, w.up.ptr, p.conv, s.packed, s.sums,
+                        s.partials, swiglu_out, w.gate.N, embd, n, one_plane_ ? 1 : 2,
+                        q4k_muse_vnni::select_gate_up_ks(n, w.gate.N, embd), false,
+                        q4k_muse_vnni::vnni_streaming_for(w.gate.N + w.up.N, embd));
+                } else {
+                    q4k_muse_vnni::simt_gate_up_swiglu(*p.q, w.gate.ptr, w.up.ptr, p.conv, swiglu_out,
+                                                       w.gate.N, embd, n);
+                }
+            } else if (dpas_verify_enabled(n) && bf16x2_fits(embd, p.bf16x2_max_k) &&
+                       q4k_muse_bf16x2::use_gate_up(n, w.gate.N, embd)) {
                 auto& s = bf16x2_scratch_(r, embd);
                 q4k_muse_bf16x2::gate_up_swiglu(*p.q, w.gate.ptr, w.up.ptr, p.conv, s.packed, s.sums,
                                                 swiglu_out, w.gate.N, embd, n, s.partials);
@@ -579,7 +629,7 @@ class Assistant : private History {
     // Loads card r's copy. Split rows go through the uniform kernel only, whose
     // rows do not depend on how many rows a matrix has.
     void load(DeviceContext& dev, Part& p, const GGUFFile& model, std::vector<uint8_t>& stage, int r,
-              uint32_t* invalid) {
+              uint32_t* invalid, [[maybe_unused]] bool vnni_repack) {
         p.q = &dev.q;
         p.rank_id = r;
         auto matrix = [&](const std::string& name) {
@@ -588,22 +638,66 @@ class Assistant : private History {
             if (invalid && t.type == GGML_Q4_K) q4k_uniform::check(dev.q, weight, invalid);
             return weight;
         };
+        auto q4k_matrix = [&](const std::string& name, int start, int count, [[maybe_unused]] bool release) {
+            const auto& t = model.require(name + ".weight");
+            if (start < 0 || count < 1 || size_t(start) + size_t(count) > size_t(t.ne[1]))
+                throw std::logic_error("Muse DFlash-2: invalid matrix shard for " + t.name);
+            auto* mf = t.file_ptr ? t.file_ptr : &model.file;
+#ifndef B70_XE_LPG
+            if (vnni_repack && t.type == GGML_Q4_K && count % 16 == 0 &&
+                t.ne[0] >= 256 && t.ne[0] % 256 == 0) {
+                const size_t raw_row = ggml_row_bytes(GGML_Q4_K, t.ne[0]);
+                const uint8_t* src = t.host_ptr + size_t(start) * raw_row;
+                using Tile = q4k_muse_vnni::PackedUniformQ4KTile16x256;
+                const size_t bytes = q4k_muse_vnni::packed_bytes(count, int(t.ne[0]));
+                if (q4k_muse_vnni::uniform_rows(src, count, int(t.ne[0]))) {
+                    AssistantWeight w;
+                    w.type = GGML_Q4_K; w.N = count; w.K = int(t.ne[0]);
+                    w.row_bytes = bytes / size_t(count);
+                    w.expert_bytes = w.nbytes = bytes; w.vnni_packed = true;
+                    w.ptr = dev.alloc_dev<uint8_t>(bytes);
+                    const int chunk = std::min(2048, count);
+                    auto tiles = std::make_unique_for_overwrite<Tile[]>(size_t(chunk) * w.row_bytes / sizeof(Tile));
+                    auto* packed = reinterpret_cast<uint8_t*>(tiles.get());
+                    for (int row = 0; row < count; row += chunk) {
+                        const int nr = std::min(chunk, count - row);
+                        const auto* raw = src + size_t(row) * raw_row;
+                        if (!q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni(raw, nr, w.K, packed))
+                            throw std::runtime_error("Muse DFlash-2: Q4_K changed after uniformity scan for " + t.name);
+                        dev.q.memcpy(w.ptr + size_t(row) * w.row_bytes, packed,
+                                     size_t(nr) * w.row_bytes).wait_and_throw();
+                        if (release) mf->release_pages(raw, size_t(nr) * raw_row);
+                    }
+                    ++vnni_matrices_;
+                    return w;
+                }
+                host_nonuniform_ = true;
+            }
+#endif
+            AssistantWeight w;
+            static_cast<DevWeight&>(w) = (start == 0 && size_t(count) == size_t(t.ne[1]))
+                ? dev.upload_weight(t, stage, mf)
+                : dev.upload_weight_row_slice(t, start, count, stage, mf);
+            if (invalid && t.type == GGML_Q4_K) q4k_uniform::check(dev.q, w, invalid);
+            return w;
+        };
+        auto full_q4k = [&](const std::string& name) {
+            const auto& t = model.require(name + ".weight");
+            return q4k_matrix(name, 0, int(t.ne[1]), r == tp_ - 1);
+        };
         auto rows = [&](const std::string& name, int count) {
-            if (tp_ == 1) return matrix(name);
+            if (tp_ == 1) return full_q4k(name);
             const auto& t = model.require(name + ".weight");
             if (size_t(count) * size_t(tp_) != size_t(t.ne[1]))
                 throw std::logic_error("Muse DFlash-2: uneven split of " + t.name);
-            auto weight = dev.upload_weight_row_slice(t, r * count, count, stage,
-                                                      t.file_ptr ? t.file_ptr : &model.file);
-            if (invalid && t.type == GGML_Q4_K) q4k_uniform::check(dev.q, weight, invalid);
-            return weight;
+            return q4k_matrix(name, r * count, count, true);
         };
         auto norm = [&](const std::string& name) { return dev.upload_f32(model.require(name + ".weight")); };
         auto sublayer = [&](const std::string& pre) {
             return Sublayer{norm(pre + "_norm"), dev.upload_f32(model.require(pre + "_conv_base")),
                             matrix(pre + "_conv_proj")};
         };
-        p.fc = matrix("fc");
+        p.fc = full_q4k("fc");
         p.encoder_norm = norm("enc.output_norm");
         p.out_norm = norm("output_norm");
         if (r == 0) {
@@ -618,8 +712,8 @@ class Assistant : private History {
             w.ffn = sublayer(pre + "ffn");
             w.q_norm = norm(pre + "attn_q_norm");
             w.k_norm = norm(pre + "attn_k_norm");
-            w.wq = rows(pre + "attn_q", q_loc()); w.wk = matrix(pre + "attn_k");
-            w.wv = matrix(pre + "attn_v"); w.wo = rows(pre + "attn_output", out_loc());
+            w.wq = rows(pre + "attn_q", q_loc()); w.wk = full_q4k(pre + "attn_k");
+            w.wv = full_q4k(pre + "attn_v"); w.wo = rows(pre + "attn_output", out_loc());
             w.gate = rows(pre + "ffn_gate", ff_loc()); w.up = rows(pre + "ffn_up", ff_loc());
             w.down = rows(pre + "ffn_down", out_loc());
             w.keys = dev.alloc_dev<sycl::half>(ring * kv_dim);
@@ -654,10 +748,25 @@ class Assistant : private History {
         mm(p, p.rank_id, p.fc, p.tapped, p.s.x, n);
         launch_rmsnorm(*p.q, p.s.x, p.encoder_norm, p.s.norm, n, embd, eps);
         const int slot = History::slot(pos), first = std::min(n, ring - slot);
+#ifndef B70_XE_LPG
+        VnniPath norm_path = VnniPath::None;
+        auto kv_mm = [&](const AssistantWeight& aw, float* dst) {
+            const VnniPath path = vnni_path(p, aw.vnni_packed, aw.N, aw.K, n);
+            const bool share = path != VnniPath::None && path == norm_path;
+            mm(p, p.rank_id, aw, p.s.norm, dst, n, share);
+            if (path == VnniPath::None && !aw.vnni_packed) norm_path = VnniPath::None;
+            else if (path != VnniPath::None && norm_path == VnniPath::None) norm_path = path;
+        };
+#endif
         for (const Layer& w : p.blocks) {
             // q and gate each have at least [prefill, kv_dim] space.
+#ifndef B70_XE_LPG
+            kv_mm(w.wk, p.s.q);
+            kv_mm(w.wv, p.s.gate);
+#else
             mm(p, p.rank_id, w.wk, p.s.norm, p.s.q, n);
             mm(p, p.rank_id, w.wv, p.s.norm, p.s.gate, n);
+#endif
             normalize(p, p.s.q, w.k_norm, n, kv_heads, pos);
             launch_kv_write_f16(*p.q, p.s.q, p.s.gate, w.keys, w.values, first, slot, kv_heads, head_dim);
             if (first < n)
@@ -723,12 +832,13 @@ class Assistant : private History {
             parts_[size_t(r)].q->memcpy(&v, invalid[r], sizeof(v)).wait_and_throw();
             bad |= v;
         }
-        uniform_ = bad == 0;
+        uniform_ = (bad == 0) && !host_nonuniform_;
     }
 
 public:
     Assistant(DeviceContext& dev, const GGUFFile& model, std::vector<uint8_t>& stage, Scratch scratch,
-              DevWeight embed, DevWeight head, bool head_vnni, bool uniform_target, int prefill)
+              DevWeight embed, DevWeight head, bool head_vnni, bool uniform_target, int prefill,
+              bool vnni_repack = false)
         : tp_(1), parts_(1), queue_(dev.q), s_(scratch), prefill_(prefill) {
         validate(model);
         if (!queue_.is_in_order() || prefill < max_rows * kv_dim / 256 || prefill > ring)
@@ -743,16 +853,16 @@ public:
         p.embed = embed;
         p.head = head;
         p.head_vnni = head_vnni;
-        load(dev, p, model, stage, 0, invalid);
+        load(dev, p, model, stage, 0, invalid, vnni_repack);
         tapped_ = p.tapped;
         finish_load(&invalid, 1);
-        std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=%s\n", layers, window,
-                     uniform_ ? "uniform (verified)" : "generic");
+        std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=%s, VNNI=%zu\n", layers, window,
+                     uniform_ ? "uniform (verified)" : "generic", vnni_matrices_);
     }
 
     // Split across devs.size() cards. Requires the uniform kernel for every Q4_K weight.
     Assistant(std::vector<DeviceContext>& devs, const GGUFFile& model, std::vector<uint8_t>& stage,
-              const std::vector<Shard>& shards, TpRowGather& gather, int prefill)
+              const std::vector<Shard>& shards, TpRowGather& gather, int prefill, bool vnni_repack = false)
         : tp_(int(devs.size())), parts_(devs.size()), gather_(&gather), devs_(&devs), queue_(devs[0].q),
           s_(shards.at(0).scratch), prefill_(prefill) {
         validate(model);
@@ -779,7 +889,7 @@ public:
             p.head_vnni = sh.head_vnni;
             p.head_start = sh.head_start;
             p.head_logits = sh.head_logits;
-            load(dev, p, model, stage, r, invalid[r]);
+            load(dev, p, model, stage, r, invalid[r], vnni_repack);
             if (invalid[r] && !p.head_vnni) q4k_uniform::check(dev.q, p.head, invalid[r]);
         }
         q_cols_.emplace(tp_, qs);
@@ -788,8 +898,8 @@ public:
         tapped_ = parts_[0].tapped;
         finish_load(invalid.data(), tp_);
         if (!uniform_) throw NonUniformSplit();
-        std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=uniform (verified), split over %d cards\n",
-                     layers, window, tp_);
+        std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=uniform (verified), split over %d cards, VNNI=%zu\n",
+                     layers, window, tp_, vnni_matrices_);
     }
 
 #ifndef B70_XE_LPG

@@ -66,7 +66,7 @@ float bf_round(float v) {
     return std::bit_cast<float>(rounded & 0xffff0000u);
 }
 
-// DPAS uses BF16 activation planes for q*x, but full FP32 x for the minimum.
+// When planes != 0, DPAS multiplies both d*q and neg_min by the BF16 activation plane(s).
 std::vector<float> reference(const std::vector<uint8_t>& w, const std::vector<float>& x,
                              int n, int k, int m, int planes = 0) {
     std::vector<float> y(size_t(m) * n), rounded = x;
@@ -85,7 +85,7 @@ std::vector<float> reference(const std::vector<uint8_t>& w, const std::vector<fl
             for (int col = 0; col < 256; ++col) {
                 const size_t i = size_t(token) * k + b * 256 + col;
                 const int code = (src[16 + (col / 64) * 32 + col % 32] >> (4 * ((col / 32) % 2))) & 15;
-                sum += double(rounded[i]) * d * code + double(x[i]) * neg;
+                sum += double(rounded[i]) * (d * code + neg);
             }
         }
         y[size_t(token) * n + row] = float(sum);

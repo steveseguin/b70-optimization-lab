@@ -43,6 +43,12 @@ inline constexpr bool vnni_verify(int rows, int total_n, int min_m) {
     return rows >= min_m || (min_m <= 5 && rows == 4 && total_n >= 16384);
 }
 
+// DFlash-2 p.fc (6656 x 33280) wins over SimtProject starting at M=2 on Card 5
+// (1.47x 2-plane, 1.76x 1-plane; 4.63x/5.26x at M=8).
+inline constexpr bool vnni_verify_for(int rows, int total_n, int k, int min_m) {
+    return (min_m <= 5 && k >= 33280 && rows >= 2) || vnni_verify(rows, total_n, min_m);
+}
+
 inline bool vnni_streaming_for(int n, int k) {
     static const int policy = [] {
         const char* value = std::getenv("B70_MUSE_VNNI_LSC_STREAM");
@@ -131,9 +137,9 @@ inline bool pack_uniform_q4k_rows_to_vnni(const uint8_t* raw, int N, int K, uint
 inline constexpr int choose_ks(int requested, int m, int n, int k) {
     if (requested != 1 && requested != 2 && requested != 4 && requested != 8) return 0;
     if (m < 1 || m > 8 || n <= 0 || n % 16 || k < 256 || k % 256) return 0;
-    // Muse's 26- and 78-block projections use the raw BF16x2 partition
-    // boundaries below. Requiring equal sizes here would cap both at KS=2.
-    if (k / 256 % requested && k != 6656 && k != 19968) return 0;
+    // partition_start(blocks, part, ks) splits any blocks >= ks into contiguous
+    // non-empty spans (including 26-, 78-, and 130-block Muse/DFlash-2 matrices).
+    if ((k / 256) < requested) return 0;
     return (requested == 1 || size_t(requested) * m * n <= kMaxPartialsFloats) ? requested : 0;
 }
 
@@ -406,15 +412,17 @@ inline void simt_gate_up_swiglu(sycl::queue& q, const uint8_t* g, const uint8_t*
     }
 }
 
-// One SG16 owns one row of a 256-column block. The padded row count
-// determines both the stride between K16 slices and the stride between sums.
+// Eight SG16 subgroups per WG; each owns one row of a 256-column block.
+// Sum the exact BF16 planes fed to DPAS so accumulate_scaled's -16*d term
+// cancels the 0x41804180u integer unpack bias with zero 1-plane drift.
 template<int Planes>
 inline void pack_activation_block(sycl::nd_item<1> it, const float* x, bf16* p, float* sx,
                                   int m, int k, int padded) {
     static_assert(Planes == 1 || Planes == 2);
     const auto sg = it.get_sub_group();
     const int lane = int(sg.get_local_linear_id());
-    const int id = int(it.get_group(0));
+    const int id = int(it.get_group(0)) * 8 + int(sg.get_group_linear_id());
+    if (id >= padded * (k / 256)) return;
     const int b = id / padded, row = id % padded;
     float sum = 0.f;
 #pragma unroll
@@ -424,8 +432,12 @@ inline void pack_activation_block(sycl::nd_item<1> it, const float* x, bf16* p, 
         const size_t i = (size_t(b * 16 + e) * padded + row) * 16 + lane;
         const bf16 hi(v);
         p[i] = hi;
-        if constexpr (Planes == 2) p[size_t(padded) * k + i] = bf16(v - float(hi));
-        sum += v;
+        sum += float(hi);
+        if constexpr (Planes == 2) {
+            const bf16 lo(v - float(hi));
+            p[size_t(padded) * k + i] = lo;
+            sum += float(lo);
+        }
     }
     const float total = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
     if (!lane) sx[id] = total;
@@ -457,7 +469,7 @@ template<int Planes = 2>
 inline void split_activation(sycl::queue& q, const float* x, bf16* p, float* sx, int m, int k) {
     if (!x || !p || !sx || m < 1 || m > 8 || k < 256 || k % 256)
         throw std::invalid_argument("Muse VNNI activation split: shape");
-    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(8) * (k / 256) * 16, 16),
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(8) * (k / 256) * 16, 128),
                              SplitActivation<Planes>{{}, x, p, sx, m, k}));
 }
 
@@ -485,18 +497,24 @@ ESIMD_INLINE QGroup load_q_grp_2d(const PackedUniformQ4KTile16x256* t, int grp) 
 }
 
 // DPAS B is [K pair][N][even/odd K]. Each word spans two pairs.
+// IEEE-754 BF16(16 + q) = 0x4180 | (q << 3); packing pairs directly avoids
+// float/bf16 converts and stride-2 scatters. accumulate_scaled subtracts 16*d.
 template<int NibShift>
 ESIMD_INLINE es::simd<bf16, 256> unpack_2d_slice(es::simd<uint32_t, 64> w4) SYCL_ESIMD_FUNCTION {
-    es::simd<bf16, 256> b;
+    es::simd<uint32_t, 128> packed;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const auto u = w4.template select<16, 1>(j * 16).read();
-        b.template select<16, 2>(j * 64)      = es::convert<bf16>(es::convert<float>((u >> NibShift) & 15u));
-        b.template select<16, 2>(j * 64 + 1)  = es::convert<bf16>(es::convert<float>((u >> (8 + NibShift)) & 15u));
-        b.template select<16, 2>(j * 64 + 32) = es::convert<bf16>(es::convert<float>((u >> (16 + NibShift)) & 15u));
-        b.template select<16, 2>(j * 64 + 33) = es::convert<bf16>(es::convert<float>((u >> (24 + NibShift)) & 15u));
+        const auto q0 = (u >> NibShift) & 15u;
+        const auto q1 = (u >> (8 + NibShift)) & 15u;
+        const auto q2 = (u >> (16 + NibShift)) & 15u;
+        const auto q3 = (u >> (24 + NibShift)) & 15u;
+        packed.template select<16, 1>(j * 32) =
+            es::simd<uint32_t, 16>(0x41804180u) | (q0 << 3) | (q1 << 19);
+        packed.template select<16, 1>(j * 32 + 16) =
+            es::simd<uint32_t, 16>(0x41804180u) | (q2 << 3) | (q3 << 19);
     }
-    return b;
+    return packed.template bit_cast_view<bf16>();
 }
 
 ESIMD_INLINE es::simd<bf16, 256> unpack_group_step(QGroup words, int sub) SYCL_ESIMD_FUNCTION {
@@ -509,11 +527,13 @@ using Acc = es::simd<float, 128>;
 ESIMD_INLINE void accumulate_scaled(Acc& total, Acc& acc, es::simd<float, 16> d,
                                      es::simd<float, 16> neg_min,
                                      es::simd<float, 8> sums) SYCL_ESIMD_FUNCTION {
+    const auto neg_min_eff = esx::fma(d, es::simd<float, 16>(-16.0f), neg_min);
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
         const es::simd<float, 16> sum(sums[r]);
         auto out = total.template select<16, 1>(r * 16);
-        out = esx::fma(d, acc.template select<16, 1>(r * 16).read(), esx::fma(neg_min, sum, out.read()));
+        out = esx::fma(d, acc.template select<16, 1>(r * 16).read(),
+                       esx::fma(neg_min_eff, sum, out.read()));
     }
 }
 
@@ -865,7 +885,7 @@ inline void pack_prefill_input(sycl::queue& q, const float* x, bf16* packed_x, f
                                int m, int k, int planes) {
     validate_prefill(x, packed_x, sx, m, k, planes);
     const int padded = (m + 7) / 8 * 8;
-    const sycl::nd_range<1> grid(size_t(padded) * (k / 256) * 16, 16);
+    const sycl::nd_range<1> grid(size_t(padded) * (k / 256) * 16, 128);
     if (planes == 1)
         prof_emit(q.parallel_for(grid, PackPrefillInput<1>{{}, x, packed_x, sx, m, k, padded}));
     else

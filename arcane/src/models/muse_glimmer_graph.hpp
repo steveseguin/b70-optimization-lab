@@ -285,6 +285,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool uniform_q4k_ = false, uniform_prefill_ = false;
     size_t vnni_matrices_ = 0;
 #ifndef B70_XE_LPG
+    int bf16x2_max_k_ = 0;
     const int vnni_min_m_ = env_int("B70_MUSE_VNNI_MIN_M", 5);
     const bool one_plane_dpas_ = env_flag("B70_MUSE_1PLANE_DPAS", false);
     const bool xmx_prefill_ = env_flag("B70_XMX_PREFILL", true);
@@ -589,7 +590,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         const size_t workspace = detail::kGqaSplitkRowCapFloats + muse::kPrefill * (widest + widest / 32);
 #ifndef B70_XE_LPG
         const size_t desc_bytes = c.n_layers * sizeof(muse::MuseLayerKvDesc);
-        const size_t bf16x2_max_k = size_t(std::max(c.n_embd, c.n_ff));
+        const size_t bf16x2_max_k = size_t(bf16x2_max_k_);
         static_assert(q4k_muse_bf16x2::kMaxPartialsFloats >= q4k_muse_vnni::kMaxPartialsFloats);
         const size_t packed_rows = vnni_repack_ ? 2 * muse::kPrefill : 0;
         const size_t bf16x2_bytes = (quality_.xmx && (quality_.bf16x2_dpas || vnni_repack_))
@@ -824,6 +825,10 @@ public:
         }
         // B70_MUSE_DRAFT_SPLIT=0 keeps the whole DFlash-2 assistant on card 0.
         const bool draft_split = draft && gather_ && head_split_ && env_flag("B70_MUSE_DRAFT_SPLIT", true);
+#ifndef B70_XE_LPG
+        bf16x2_max_k_ = draft ? std::max({cfg_.n_embd, cfg_.n_ff, muse::df2::features})
+                              : std::max(cfg_.n_embd, cfg_.n_ff);
+#endif
         std::array<size_t, 4> spare{};
         size_t rank0_extra = 0;
         for (int r = 0; r < tp_; ++r) {
@@ -877,7 +882,7 @@ public:
                 }
                 try {
                     assistant_ = std::make_unique<muse::df2::Assistant>(devs_, *draft, stage, shards, *gather_,
-                                                                        muse::kPrefill);
+                                                                        muse::kPrefill, vnni_repack_);
                 } catch (const muse::df2::NonUniformSplit&) {
                     for (int r = 0; r < tp_; ++r) {
                         auto& d = devs_[r];
@@ -901,11 +906,11 @@ public:
                 }
                 assistant_ = std::make_unique<muse::df2::Assistant>(
                     devs_[0], *draft, stage, shards[0].scratch, ranks_[0].embedding, head_, head_.vnni_packed,
-                    uniform_q4k_ && !draft_split, muse::kPrefill);
+                    uniform_q4k_ && !draft_split, muse::kPrefill, vnni_repack_);
             }
 #ifndef B70_XE_LPG
             // Borrow the target's lazy per-rank allocation already in preflight.
-            assistant_->set_bf16x2_provider(std::max(cfg_.n_embd, cfg_.n_ff),
+            assistant_->set_bf16x2_provider(bf16x2_max_k_,
                 [this](int r, int k) -> Bf16x2Scratch& { return bf16x2_scratch(devs_[r].q, k); });
 #endif
             assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_);
@@ -1301,7 +1306,7 @@ private:
     // Quality can change after load. Allocate on the first eligible launch,
     // then reuse in queue order. DeviceContext owns all scratch allocations.
     Bf16x2Scratch& bf16x2_scratch(sycl::queue& queue, int k) {
-        const int max_k = std::max(cfg_.n_embd, cfg_.n_ff); // TP gathers full K
+        const int max_k = bf16x2_max_k_; // TP gathers full K; includes DFlash-2 five-tap FC when loaded
         if (k > max_k) throw std::logic_error("Muse BF16x2: scratch capacity exceeded");
         for (int r = 0; r < tp_; ++r) {
             auto& d = devs_[r];

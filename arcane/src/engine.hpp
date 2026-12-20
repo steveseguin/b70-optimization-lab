@@ -18,6 +18,7 @@
 #include "qwen4_mtp_preflight.hpp"
 #include "adaptive_mtp_config.hpp"
 #include "dense_prefix_ckpt.hpp"
+#include "loopres_guard.hpp"
 #include "models/model_factories.hpp"
 #include "models/model_graph.hpp"
 
@@ -191,6 +192,7 @@ public:
         if (!mtp_weights.empty() || mtp_draft > 0 || is_safetensors_dir(gguf_path))
             throw std::invalid_argument("Xe-LPG requires a dense GGUF without MTP");
         GGUFFile gguf(gguf_path, ple_path);
+        loopres_guard::check_gguf(gguf, gguf_path);
         cfg = gguf.cfg;
         reject_dflash(cfg.arch);
         check_xe_lpg_target(cfg.arch, cards.size());
@@ -219,6 +221,7 @@ public:
                          mtp_weights.c_str(), count);
         };
         if (is_safetensors_dir(gguf_path)) {
+            loopres_guard::check_safetensors_dir(gguf_path);
             if (!mtp_weights.empty() && safetensors_target_arch(gguf_path) != "qwen4exp")
                 throw std::invalid_argument("--mtp-weights supports only qwen4exp safetensors targets");
             SafetensorsSet sf(gguf_path, ple_path);
@@ -233,6 +236,7 @@ public:
             }
         } else {
             GGUFFile gguf(gguf_path, ple_path);
+            loopres_guard::check_gguf(gguf, gguf_path);
             apply_mtp(gguf);
             cfg = gguf.cfg;
 #if defined(__linux__)

@@ -18,7 +18,7 @@
 #include "../include/runtime/dsv41_ep_p2p_policy.hpp"   // SYCL-free (Issue #505)
 #include "../src/models/model_factories.hpp"
 #include "../src/models/qwen4_dflash2_host.hpp"
-namespace b70 { int default_muse_dflash_spec(QualityMode mode); }
+#include "../include/runtime/muse_spec_policy.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
 #include "b70_cli_args.hpp"
@@ -1725,6 +1725,7 @@ int main(int argc, char** argv) {
                     "Xe-LPG worker does not support --draft, --dflash, --mtp, or --spec speculative drafters");
         }
 #endif
+        if (!tokenize_only) b70::loopres_guard::check_path_pre_dispatch(model_path);
         if (!tokenize_only) check_effort(detected_arch);
         if (check_mtp_weights && !print_dispatch) b70::check_qwen4_mtp_arch(detected_arch);
     } catch (const std::exception& e) {
