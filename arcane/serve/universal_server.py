@@ -23,6 +23,7 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from datetime import datetime, timezone
 from fractions import Fraction
 import hashlib
+import html
 import math
 import http.client
 import io
@@ -68,6 +69,7 @@ _TOOL_FRAMES = {
     "gemma4": ("<|tool_call>", "<tool_call|>"),
     "inkling2": ("<|content_invoke_tool_json|>", "<|end_message|>"),
     "lfm3": ("<|tool_call_start|>", "<|tool_call_end|>"),
+    "muse_atem": ("<atem:function_calls>", "</atem:function_calls>"),
     "mistral_deepseek": ("[TOOL_CALLS]", ""),
     "generic_json": ("", ""),
 }
@@ -82,8 +84,13 @@ _DSML_PARAMETER = ('<｜DSML｜ parameter name="', "</｜DSML｜ parameter>")
 _TOOL_FRAMES["deepseek_dsml"] = _DSML_CALLS
 
 
-def detect_tool_dialect(template: str) -> str:
-    """Use the actual template grammar, independently of model name and path."""
+_ATEM_INVOKE = ("<atem:invoke", "</atem:invoke>")
+
+
+def detect_tool_dialect(template: str, arch: str = "") -> str:
+    """Use the template grammar, including native Muse bundles without a template."""
+    if arch == "muse-glimmer" or _TOOL_FRAMES["muse_atem"][0] in template or _ATEM_INVOKE[0] in template:
+        return "muse_atem"
     if _DSML in template:
         return "deepseek_dsml"
     if "<|content_invoke_tool_json|>" in template or "<|message_system|>tool_declare" in template:
@@ -688,6 +695,76 @@ def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
         calls.append({"name": name, "arguments": args})
 
 
+def _schema_json_types(schema: Any) -> set[str]:
+    """Collect declared JSON type names, including anyOf/oneOf/allOf nullable wrappers."""
+    if not isinstance(schema, dict):
+        return set()
+    out: set[str] = set()
+    t = schema.get("type")
+    if isinstance(t, str):
+        out.add(t)
+    elif isinstance(t, list):
+        out.update(k for k in t if isinstance(k, str))
+    for comb in ("anyOf", "oneOf", "allOf"):
+        items = schema.get(comb)
+        if isinstance(items, list):
+            for sub in items:
+                out.update(_schema_json_types(sub))
+    return out
+
+
+def _atem_value(raw: str, schema: Any) -> Any:
+    """ATEM has no framing newlines or string flag. Only convert a declared, matching JSON type."""
+    if not isinstance(schema, dict) or _schema_is_string(schema):
+        return raw
+    kinds = _schema_json_types(schema)
+    if not kinds:
+        return raw
+    try:
+        value = json.loads(raw, parse_constant=_reject_json_constant)
+        json.dumps(value, allow_nan=False)
+    except (ValueError, RecursionError):
+        return raw
+    # bool is an int subclass, but JSON booleans are never numbers.
+    kind = {int: "integer", float: "number", bool: "boolean", type(None): "null",
+            list: "array", dict: "object"}.get(type(value))
+    if kind in kinds or (kind == "integer" and "number" in kinds):
+        return value
+    return raw
+
+
+_ATEM_INVOKE_HEAD = re.compile(r'<atem:invoke\s+name="([^"<>]+)"\s*>')
+_ATEM_PARAM_HEAD = re.compile(r'<atem:parameter\s+name="([^"<>]*)"\s*>')
+_ATEM_PARAM_END = "</atem:parameter>"
+
+
+def _atem_call(body: str, schemas: dict | None) -> dict:
+    """One complete invoke per ATEM message. Attribute escaping does not apply to values."""
+    head = _ATEM_INVOKE_HEAD.match(body)
+    if not head:
+        raise ValueError("invalid ATEM invoke")
+    name = html.unescape(head[1])
+    props = (schemas or {}).get(name, {})
+    args = {}
+    pos = _skip_space(body, head.end())
+    while not body.startswith(_ATEM_INVOKE[1], pos):
+        param = _ATEM_PARAM_HEAD.match(body, pos)
+        if not param:
+            raise ValueError("invalid ATEM parameter")
+        key = html.unescape(param[1])
+        end = body.find(_ATEM_PARAM_END, param.end())
+        if end < 0 or key in args:
+            raise ValueError("unterminated or duplicate ATEM parameter")
+        raw = body[param.end():end]
+        if "<atem:parameter" in raw or _ATEM_INVOKE[1] in raw:
+            raise ValueError("nested ATEM markup")
+        args[key] = _atem_value(raw, props.get(key))
+        pos = _skip_space(body, end + len(_ATEM_PARAM_END))
+    if pos + len(_ATEM_INVOKE[1]) != len(body):
+        raise ValueError("unexpected text after ATEM invoke")
+    return {"name": name, "arguments": args}
+
+
 def _gemma_function_call(body: str) -> dict:
     match = re.fullmatch(r"call:\s*([\w.-]+)\s*(\{.*\})", body, re.S)
     if not match:
@@ -731,6 +808,8 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
         payload = _chatml_calls(raw, schemas, closed)
     elif dialect == "deepseek_dsml":
         payload = _dsml_calls(body, schemas)
+    elif dialect == "muse_atem":
+        payload = _atem_call(body, schemas)
     elif dialect == "gemma4" and body.startswith("call:"):
         payload = _gemma_function_call(body)
     elif dialect == "mistral_deepseek" and body.startswith(_DEEPSEEK_FRAME[0]):
@@ -904,6 +983,10 @@ class ToolCallParser:
             self.frames = {"{": "", "[": ""}
         elif dialect in _TOOL_FRAMES:
             self.frames = dict([tool_markers(dialect, template)])
+        if dialect == "muse_atem":
+            self.frames.update([_ATEM_INVOKE])
+            if tools is not None:
+                tools = _muse_call_tools(tools)
         if dialect == "mistral_deepseek":
             self.frames.update([_TOOL_FRAMES[dialect], _DEEPSEEK_FRAME, _DEEPSEEK_GROUP])
         if dialect == "gemma4":
@@ -1046,6 +1129,8 @@ class ToolCallParser:
         return max(body.rfind("</parameter>"), body.rfind("</function>")) < last.start()
 
     def _decode(self, prefix: str, body: str, end: str, closed: bool) -> list[dict]:
+        if self.dialect == "muse_atem" and prefix == _ATEM_INVOKE[0]:
+            body = prefix + body + end
         if self.dialect == "generic_json":
             return _tool_call_functions(self.dialect, prefix + body)
         if self.dialect == "chatml_qwen" and prefix == _BARE_FUNCTION[0]:
@@ -1181,6 +1266,12 @@ class ToolCallParser:
                     break
                 events.append(self._release_bare(""))
                 continue  # rescan what followed the head
+            if self.dialect == "muse_atem" and self.start == _ATEM_INVOKE[0] and not self.parts and text:
+                if not text[0].isspace():
+                    start = self.start
+                    self.start = ""
+                    events.append(self._content(start))
+                    continue
             end = self.frames[self.start]
             if self.deferred is not None:
                 # The preceding </tool_call> could be either data or an implicit parameter
@@ -1430,17 +1521,26 @@ class InklingStreamSplitter:
             self.kind = "other"
         # Any other <|...|> special token is dropped without changing state.
 
-    def push(self, chunk: str) -> tuple[str, str]:
-        if not chunk:
-            return "", ""
+    def _scan(self, chunk: str):
+        """Yield text and the marker immediately following it, holding partial markers."""
         self._buf += chunk
-        rc, txt = [], []
         pos = 0
         for m in self._MARKER_RE.finditer(self._buf):
-            r, t = self._route(self._buf[pos:m.start()])
+            yield self._buf[pos:m.start()], m.group(0)
+            pos = m.end()
+        rest = self._buf[pos:]
+        pm = self._PARTIAL_RE.search(rest)
+        self._buf = rest[pm.start():] if pm else ""
+        yield rest[:len(rest) - len(self._buf)], ""
+
+    def push(self, chunk: str) -> tuple[str, str]:
+        rc, txt = [], []
+        for text, marker in self._scan(chunk):
+            r, t = self._route(text)
             rc.append(r)
             txt.append(t)
-            marker = m.group(0)
+            if not marker:
+                break
             if self.tool_calls and marker == "<|content_invoke_tool_json|>":
                 self.kind = "invoke"
                 txt.append(marker)
@@ -1450,14 +1550,6 @@ class InklingStreamSplitter:
                 if self.kind == "invoke":
                     txt.append(marker)
                 self._marker(marker)
-            pos = m.end()
-        rest = self._buf[pos:]
-        pm = self._PARTIAL_RE.search(rest)
-        keep = rest[pm.start():] if pm else ""
-        r, t = self._route(rest[:len(rest) - len(keep)])
-        rc.append(r)
-        txt.append(t)
-        self._buf = keep
         return "".join(rc), "".join(txt)
 
     def flush(self) -> tuple[str, str]:
@@ -1471,24 +1563,51 @@ class MuseStreamSplitter(InklingStreamSplitter):
     def __init__(self) -> None:
         super().__init__()
         self.kind = "head"  # The prompt already includes <|start|>assistant.
-        self.header = ""
+        self.header: list[str] = []
 
     def _route(self, text: str) -> tuple[str, str]:
-        if self.kind == "head":
-            self.header += text
-            if len(self.header) > 64:
-                self.kind = None
+        if self.kind == "head" and text:
+            # The scanner holds a lone '<' until it can distinguish ATEM from a control token.
+            if not self.header:
+                text = text.lstrip()
+            if not self.header and text.startswith("<"):
+                self.kind = "text"  # Headerless ATEM.
+            elif text:
+                if sum(len(p) for p in self.header) + len(text) > 512:
+                    self.header.clear()
+                    self.kind = None
+                else:
+                    self.header.append(text)
         return (text if self.kind == "think" else "", text if self.kind == "text" else "")
 
     def _marker(self, m: str) -> None:
         if m == "<|start|>":
-            self.header = ""
+            self.header.clear()
             self.kind = "head"
         elif m == "<|message|>" and self.kind == "head":
-            recipient = self.header.removeprefix("assistant").strip()
-            self.kind = {"to=self": "think", "to=commentary": "text", "to=user": "text", "": "text"}.get(recipient)
+            recipient = "".join(self.header).strip().removeprefix("assistant").strip()
+            self.header.clear()
+            self.kind = "think" if recipient == "to=self" else "text"
         elif m in ("<|eom|>", "<|eot|>", "<|end_of_text|>"):
             self.kind = None
+
+    def tool_deltas(self, chunk: str, parser: ToolCallParser) -> list[dict]:
+        """Keep reasoning out of ATEM and never join partial frames across messages.
+
+        finish() releases incomplete markup but preserves call indices and the parallel limit.
+        """
+        events = []
+        for text, marker in self._scan(chunk):
+            reasoning, visible = self._route(text)
+            if reasoning:
+                events.append({"reasoning_content": reasoning})
+            if visible:
+                events.extend(parser.feed(visible))
+            if marker:
+                if marker in ("<|start|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"):
+                    events.extend(parser.finish())
+                self._marker(marker)
+        return events
 
 
 def inkling_marker_ids(tok: Any, worker: Any = None) -> dict[int, str]:
@@ -2007,7 +2126,7 @@ def _check_request_error(reply: bytes) -> None:
         raise ChatRequestError(reply.decode("utf-8", errors="replace").strip())
 
 
-TOOL_DIALECT_CHOICES = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
+TOOL_DIALECT_CHOICES = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3", "muse_atem",
                         "mistral_deepseek", "deepseek_dsml", "generic_json", "off")
 
 # DeepSeek-V4.1 chat_template.jinja render_tools text, verbatim. It is template text, so it is encoded with special
@@ -2097,6 +2216,256 @@ def _history_arguments(fn: dict) -> dict:
     return args
 
 
+# Literal instructions from the Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf tokenizer.chat_template.
+_MUSE_TOOL_INTRO = """In this environment you have access to a set of tools you can use to answer the user's question.
+
+You can invoke a function by writing a "<atem:function_calls>" block like the following:
+<atem:function_calls>
+<atem:invoke name="$FUNCTION_NAME">
+<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>
+...
+</atem:invoke>
+</atem:function_calls>
+
+String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.
+Here are the functions available in JSONSchema format:"""
+
+_MUSE_TOOL_EXAMPLES = """Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
+(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)
+
+to=example_tool_name_1.example_function_name_1
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_1.example_function_name_1">
+<atem:parameter name="example_parameter_1">value_1</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+to=example_tool_name_2.example_function_name_2
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_2.example_function_name_2">
+<atem:parameter name="example_parameter_2">This is the value for the second parameter
+that can span
+"multiple" lines
+</atem:parameter>
+<atem:parameter name="example_parameter_3">value_3</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+Tool Use Constraints:
+You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message."""
+
+
+def _muse_function(tool: Any) -> dict:
+    """ATEM also accepts unwrapped functions and escapes names in headers and attributes."""
+    if not isinstance(tool, dict) or tool.get("type", "function") != "function":
+        raise ChatRequestError("Expected a Muse function")
+    fn = tool.get("function", tool)
+    if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+        raise ChatRequestError("A Muse function needs a nonempty name")
+    if fn.get("description") is not None and not isinstance(fn["description"], str):
+        raise ChatRequestError("A Muse function description must be text")
+    return fn
+
+
+def _muse_groups(tools: list):
+    """Yield the original namespace (if any) and its fully qualified function definitions."""
+    for tool in tools:
+        if isinstance(tool, dict) and tool.get("type") == "namespace":
+            name, members = tool.get("name"), tool.get("tools", [])
+            if not isinstance(name, str) or not name.strip() or not isinstance(members, list):
+                raise ChatRequestError("A Muse namespace needs a name and a list of functions")
+            if tool.get("description") is not None and not isinstance(tool["description"], str):
+                raise ChatRequestError("A Muse namespace description must be text")
+            yield tool, [{**fn, "name": name + "." + fn["name"]} for fn in map(_muse_function, members)]
+        else:
+            yield None, [_muse_function(tool)]
+
+
+def _muse_call_tools(tools: list) -> list[dict]:
+    return [{"type": "function", "function": fn} for _, group in _muse_groups(tools) for fn in group]
+
+
+def _muse_esc(value: str) -> str:
+    # Picture markers are opaque NUL-delimited strings. Only escape literal placeholders.
+    return value.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+
+
+def _muse_header(value: str) -> str:
+    return _muse_esc(value).replace("\r", " ").replace("\n", " ")
+
+
+def _muse_attr(value: str) -> str:
+    return html.escape(_muse_header(value)).replace("&#x27;", "&#39;")
+
+
+def _muse_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return _muse_esc(content)
+    if not isinstance(content, list):
+        raise ChatRequestError("Muse content must be text or a list of parts")
+    parts = []
+    for part in content:
+        if (not isinstance(part, dict) or part.get("type") not in ("text", "input_text", "output_text")
+                or not isinstance(part.get("text"), str)):
+            raise ChatRequestError("Muse expects text parts after image registration")
+        parts.append(_muse_esc(part["text"]))
+    return "".join(parts)
+
+
+def _muse_invoke(name: str, args: dict) -> str:
+    lines = ["<atem:function_calls>", f'<atem:invoke name="{_muse_attr(name)}">']
+    for key, value in args.items():
+        raw = value if isinstance(value, str) else _template_tojson(value)
+        lines.append(f'<atem:parameter name="{_muse_attr(key)}">{_muse_esc(raw)}</atem:parameter>')
+    return "\n".join([*lines, "</atem:invoke>", "</atem:function_calls>"])
+
+
+def _muse_tool_defs(tools: list) -> tuple[str, list[str]]:
+    """Render metadata and schemas in declaration order, recipient patterns in code point order."""
+    metadata, schemas = [], []
+    recipients = set()
+    loose = False
+    for namespace, functions in _muse_groups(tools):
+        deferred = bool(namespace and namespace.get("defer_loading"))
+        if namespace:
+            desc = namespace.get("description") or ""
+            row = {"name": namespace["name"], "description": desc}
+            if deferred:
+                row["description"] = (f"{desc} " if desc else "") + "[deferred: use tool_search to discover functions]"
+                row["has_deferred_functions"] = True
+            metadata.append(_template_tojson(row))
+            recipients.add(namespace["name"] + ".*")
+        elif not loose:
+            loose = True
+            metadata.append('{"name": "", "description": ""}')
+            recipients.add(f'[func_name] (e.g., {functions[0]["name"]})')
+        # Only a mixed deferred namespace exposes its explicitly eager members.
+        mixed = {fn.get("defer_loading") is False for fn in functions} == {True, False}
+        for fn in functions:
+            if deferred and not (mixed and fn.get("defer_loading") is False):
+                continue
+            row = {"name": fn["name"], "description": fn.get("description") or ""}
+            if fn.get("defer_loading"):
+                row["description"] += " [deferred: use tool_search to load full schema]"
+                row["defer_loading"] = True
+            else:
+                params = dict(fn.get("parameters") or {"type": "object", "properties": {}})
+                params.setdefault("additionalProperties", False)
+                row["parameters"] = params
+            schemas.append(_template_tojson(row))
+    lines = [_MUSE_TOOL_INTRO, "// Tool metadata", *metadata, "// Function schemas", *schemas]
+    return _muse_esc("\n".join(lines)) + "\n\n" + _MUSE_TOOL_EXAMPLES, sorted(recipients)
+
+
+def _muse_recipients(names: list[str]) -> str:
+    lines = [
+        "Use the appropriate recipient for each message:\n",
+        '- "self": private reasoning and tool planning.',
+        '- "commentary": user-visible intermediate updates while the assistant will continue working, '
+        'including messages sent to the user before or between tool calls.',
+    ]
+    if names:
+        lines.append('- "tool" or "[tool name]": the name of the tool to call.')
+    lines.append('- "user": messages that end the assistant turn, such as a completed response or clarification '
+                 "question that waits for the user's reply; do not use for pre-tool updates or partial responses.")
+    recipients = ", ".join(f'"{_muse_header(n)}"' for n in ["self", "commentary", *names, "user"])
+    return "\n".join(lines) + "\n\n# Valid recipients: " + recipients + "."
+
+
+def _needs_muse_segments(req: dict, messages: list[dict]) -> bool:
+    """Plain text and images can use TC. ATEM declarations and recipient history need the full template."""
+    if req.get("tools") is not None or req.get("tool_choice") is not None:
+        return True
+    for msg in messages:
+        if msg.get("role") == "tool" or msg.get("tool_calls") is not None:
+            return True
+        if msg.get("role") == "assistant" and any(
+                msg.get(key) is not None for key in ("reasoning_content", "reasoning", "recipient")):
+            return True
+    return False
+
+
+def _format_muse_segments(messages: list[dict], tools: list | None = None, tool_choice: Any = None,
+                          effort: str = "xhigh") -> list[tuple[str, bool]]:
+    """Muse Glimmer 1.5 ATEM template. Only protocol delimiters may encode as special tokens."""
+    segs = [("<|begin_of_text|>", True)]
+
+    def turn(header: str, body: str, end: str = "<|eot|>") -> None:
+        segs.extend([("<|start|>", True), (header, False), ("<|message|>", True), (body, False), (end, True)])
+
+    parts = ["You are an open source large language model trained by Meta Superintelligence Labs",
+             "Knowledge cutoff: 2026-02-28."]
+    instructions = ""
+    if messages and messages[0].get("role") in ("system", "developer"):
+        instructions = _muse_content(messages[0].get("content"))
+        messages = messages[1:]
+        for old, new in (("Reasoning effort", "Reasoning strength"), ("Reasoning Effort", "Reasoning Strength"),
+                         ("reasoning effort", "reasoning strength"), ("REASONING EFFORT", "REASONING STRENGTH")):
+            instructions = instructions.replace(old, new)
+        if instructions:
+            parts.append(instructions)
+    recipients = []
+    if tools:
+        definitions, recipients = _muse_tool_defs(tools)
+        parts.append(definitions)
+    if tool_choice == "required":
+        parts.append("Call at least one of the listed functions.")
+    elif tool_choice == "none":
+        parts.append("Answer directly without calling a function.")
+    elif isinstance(tool_choice, dict):
+        parts.append("Call the function " + _muse_header(_muse_function(tool_choice)["name"]) + ".")
+    if "reasoning strength:" not in instructions.lower():
+        strength = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}[effort]
+        parts.append(f"Reasoning strength: {strength}.")
+    parts.append(_muse_recipients(recipients))
+    turn("system", "\n\n".join(parts))
+
+    id_names = {}
+    for i, msg in enumerate(messages):
+        role = msg.get("role")
+        body = _muse_content(msg.get("content"))
+        if role in ("system", "developer", "user"):
+            turn(role, body)
+        elif role == "tool":
+            cid = msg.get("tool_call_id")
+            name = msg.get("name") or id_names.get(cid) or cid
+            if not name:
+                raise ChatRequestError("A Muse tool result needs a name or tool_call_id")
+            turn("tool " + _muse_header(name), f'<tool_output name="{_muse_attr(name)}">\n{body}\n</tool_output>')
+        elif role == "assistant":
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+            if reasoning:
+                if not isinstance(reasoning, str):
+                    raise ChatRequestError("Muse reasoning must be text")
+                turn("assistant to=self", _muse_esc(reasoning), "<|eom|>")
+            calls = msg.get("tool_calls")
+            if calls:
+                if body:
+                    turn("assistant to=commentary", body, "<|eom|>")
+                continues = i + 1 < len(messages) and messages[i + 1].get("role") == role
+                for j, call in enumerate(calls):
+                    fn = _muse_function(call)
+                    name = fn["name"]
+                    if call.get("id"):
+                        id_names[call["id"]] = name
+                    end = "<|eom|>" if continues or j + 1 < len(calls) else "<|eot|>"
+                    turn("assistant to=" + _muse_header(name), _muse_invoke(name, _history_arguments(fn)), end)
+            elif body or not reasoning:
+                recipient = msg.get("recipient") or "user"
+                if not isinstance(recipient, str):
+                    raise ChatRequestError("Muse recipient must be text")
+                done = recipient == "user" or (recipient not in ("self", "commentary") and msg.get("end_turn"))
+                turn("assistant to=" + _muse_header(recipient), body, "<|eot|>" if done else "<|eom|>")
+        else:
+            raise ChatRequestError("Unsupported Muse message role")
+    segs.extend([("<|start|>", True), ("assistant", False)])
+    return segs
+
+
 class ToolPrompt:
     """Keep generated protocol delimiters separate from untrusted message and schema text."""
 
@@ -2106,6 +2475,7 @@ class ToolPrompt:
         self.markers: dict[str, str] = {}
         self.call_tools: list[dict] = []
         self.inkling_tools = []
+        self.muse_tools: list[dict] = []
         # deepseek_dsml on a deepseek41 worker: the declared tools that _format_deepseek41_segments renders itself.
         self.dsml_tools: list[dict] = []
 
@@ -2137,6 +2507,8 @@ class ToolPrompt:
         return _tool_json(value)
 
     def call(self, name: str, args: dict, *, example: bool = False) -> str:
+        if self.dialect == "muse_atem":
+            return _muse_invoke(name, args)
         left, right = tool_markers(self.dialect, self.template)
         mark = (lambda text: text) if example else self.marker
         body = _tool_json({"name": name, "arguments": args})
@@ -2182,7 +2554,13 @@ class ToolPrompt:
                                    "Use --tool-dialect generic_json to enable JSON function calls.")
         if tools is not None and not isinstance(tools, list):
             raise ChatRequestError("tools must be a list of function definitions")
-        names = [_tool_function(t)["name"] for t in tools or []]
+        atem = self.dialect == "muse_atem"
+        muse_native = atem and arch == "muse-glimmer"
+        function = _muse_function if atem else _tool_function
+        if atem:
+            self.muse_tools = list(tools or [])
+            tools = _muse_call_tools(self.muse_tools)
+        names = [function(t)["name"] for t in tools or []]
         if len(set(names)) != len(names):
             raise ChatRequestError("Tool names must be unique")
         for tool in tools or []:
@@ -2191,7 +2569,7 @@ class ToolPrompt:
         if choice is None:
             choice = "auto" if names else "none"
         if isinstance(choice, dict):
-            name = _tool_function(choice)["name"]
+            name = function(choice)["name"]
             if name not in names:
                 raise ChatRequestError("tool_choice names an undeclared function")
             # Keep the original declaration, including its argument schema.
@@ -2199,7 +2577,7 @@ class ToolPrompt:
             instruction = "Call the function " + name + "."
         elif choice == "required" and names:
             instruction = "Call at least one of the listed functions."
-        elif choice == "auto" and names:
+        elif choice == "auto" and (names or muse_native):
             instruction = "Call a listed function when needed."
         elif choice == "none":
             instruction = "Answer directly without calling a function."
@@ -2222,7 +2600,7 @@ class ToolPrompt:
                 mistral_calls = []
                 dsml_calls = []
                 for call in calls:
-                    fn = _tool_function(call)
+                    fn = function(call)
                     args = _history_arguments(fn)
                     cid = call.get("id")
                     if cid is not None:
@@ -2236,9 +2614,9 @@ class ToolPrompt:
                         mistral_calls.append(entry)
                     elif dsml:
                         dsml_calls.append((fn["name"], args))
-                    elif not inkling_native:
+                    elif not inkling_native and not muse_native:
                         rendered.append(self.call(fn["name"], args))
-                if not inkling_native and not dsml_native:
+                if not inkling_native and not dsml_native and not muse_native:
                     m.pop("tool_calls")
                     if mistral_calls:
                         rendered = [self.marker("[TOOL_CALLS]"), _tool_json(mistral_calls)]
@@ -2263,7 +2641,12 @@ class ToolPrompt:
                 if name is not None and not isinstance(name, str):
                     raise ChatRequestError("Tool result name must be a string")
                 name = name or id_names.get(cid)
-                if inkling_native:
+                if muse_native:
+                    if not (name or cid):
+                        raise ChatRequestError("A Muse tool result needs a name or tool_call_id")
+                    if not isinstance(m["content"], (str, list)):
+                        raise ChatRequestError("A Muse tool result needs text or content parts")
+                elif inkling_native:
                     m["name"] = name
                 elif dsml_native:
                     pass  # a <tool_result> block of the merged user turn
@@ -2307,6 +2690,8 @@ class ToolPrompt:
                         content = self.marker(left) + _tool_json({**result, "content": content}) + self.marker(right)
                     m = {"role": role, "content": content}
             out.append(m)
+        if muse_native:
+            return out  # Keep ATEM history and multimodal results structured until image marking.
         if names and dsml:
             # The template has no tool_choice; the default (auto) renders the tool list alone.
             note = "" if choice == "auto" else instruction
@@ -8488,7 +8873,8 @@ def make_http_handler(
             and getattr(audio_helper, "supports_live_input", False) is True
             and callable(getattr(audio_helper, "transcribe_live", None))):
         live_manager = LiveAudioManager(audio_helper, max_live_audio_sessions)
-    active_dialect = detect_tool_dialect(chat_template) if tool_dialect == "auto" else (tool_dialect or "none")
+    active_dialect = (detect_tool_dialect(chat_template, primary_eng.arch)
+                      if tool_dialect == "auto" else (tool_dialect or "none"))
     try:
         modified_at = datetime.fromtimestamp(os.path.getmtime(primary_eng.model_path), timezone.utc)
     except (AttributeError, OSError):
@@ -9080,6 +9466,7 @@ def make_http_handler(
                     messages = req.get("messages", [])
                     if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
                         raise ChatRequestError("messages must be a list of message objects")
+                    muse_segments = primary_eng.arch == "muse-glimmer" and _needs_muse_segments(req, messages)
                     # All replicas serve the same model and template. Validate tool
                     # history before counting this request against a replica.
                     tool_prompt = ToolPrompt(active_dialect, chat_template)
@@ -9142,6 +9529,8 @@ def make_http_handler(
                     if tool_prompt.call_tools and json_cmd is None:
                         tool_parser = ToolCallParser(active_dialect, chat_template, tool_prompt.call_tools,
                                                      parallel_tool_calls=req.get("parallel_tool_calls") is not False)
+                    if muse_segments:
+                        native_chat = ""
                     if images:
                         image_request.enter_context(replica.image_lock)
                     if eng.arch in LFM_NATIVE_ARCHS and not native_chat:
@@ -9169,6 +9558,12 @@ def make_http_handler(
                                 tok, prompt_ids, eng, images,
                                 lambda image: _wrap_vision_ids(tok, eng, _register_image(eng, image)))
                         stop_strs = []
+                    elif eng.arch == "muse-glimmer":
+                        segs = _format_muse_segments(
+                            messages, tools=tool_prompt.muse_tools,
+                            tool_choice=req.get("tool_choice") if active_dialect == "muse_atem" else None,
+                            effort=_resolve_reasoning_effort(req, muse=True))
+                        stop_strs = ["<|eot|>", "<|end_of_text|>"]
                     elif eng.arch in INKLING2_ARCHS:
                         segs, stop_strs, started_in_think = _format_inkling2_segments(
                             messages, 0.0 if json_cmd is not None else _resolve_inkling_effort(req),
@@ -9266,10 +9661,13 @@ def make_http_handler(
                         matcher.add_delimiter(ss)
 
                 marker_ids = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
-                if tool_parser is not None:
-                    # Native vocab exports may leave special-token pieces empty. Recover only
-                    # known control IDs, and only for requests that enabled structured output.
-                    markers = list(tool_markers(active_dialect, chat_template))
+                muse_atem = muse_chat and tool_parser is not None and active_dialect == "muse_atem"
+                if tool_parser is not None or muse_chat:
+                    # Native vocab exports may leave special-token pieces empty. Muse still needs
+                    # recipient markers when tool_choice disables structured calls.
+                    markers = list(tool_markers(active_dialect, chat_template)) if tool_parser else []
+                    if muse_chat:
+                        markers += ["<|start|>", "<|message|>", "<|eom|>"]
                     if active_dialect == "gemma4":
                         markers += ['<|"|>', "<|tool_call>", "<tool_call|>", "<|call>", "<call|>"]
                     elif active_dialect == "mistral_deepseek":
@@ -9471,18 +9869,23 @@ def make_http_handler(
                         elif rc:
                             frame_buf.append(sse_pre_rc + _enc_str(rc).encode("utf-8") + sse_suf)
 
-                    def emit_bytes(raw: bytes) -> None:
-                        piece = utf8_dec.push(raw)
-                        if piece:
+                    def emit_piece(piece: str) -> None:
+                        if not piece:
+                            return
+                        if muse_atem:
+                            for delta in think_split.tool_deltas(piece, tool_parser):
+                                _emit_tool_delta(delta)
+                        else:
                             _emit(*think_split.push(piece))
 
+                    def emit_bytes(raw: bytes) -> None:
+                        emit_piece(utf8_dec.push(raw))
+
                     def on_tok(tid: int) -> None:
-                        if inkling_chat or tool_parser is not None:
+                        if marker_ids or tool_parser is not None:
                             mk = marker_ids.get(tid)
                             piece = utf8_dec.flush() + mk if mk is not None else utf8_dec.push(tok.piece_bytes(tid))
-                            if piece:
-                                rc, txt = think_split.push(piece)
-                                _emit(rc, txt)
+                            emit_piece(piece)
                             return
                         if (
                             not ollama
@@ -9500,10 +9903,7 @@ def make_http_handler(
 
                     try:
                         gen_n, finish_reason = generate(on_tok, emit_bytes, _flush_frames)
-                        tail = utf8_dec.flush()
-                        if tail:
-                            rc, txt = think_split.push(tail)
-                            _emit(rc, txt)
+                        emit_piece(utf8_dec.flush())
                         rc, txt = think_split.flush()
                         _emit(rc, txt)
                         stream_warning = None
@@ -9587,7 +9987,16 @@ def make_http_handler(
                     usage_obj = usage_for(gen_n)
                     if is_chat:
                         msg: dict[str, Any] = {"role": "assistant", "content": full_text}
-                        if inkling_chat or muse_chat:
+                        deltas = None
+                        if muse_atem:
+                            splitter = MuseStreamSplitter()
+                            deltas = splitter.tool_deltas(full_text, tool_parser)
+                            r_tail, c_tail = splitter.flush()
+                            deltas.extend(tool_parser.feed(c_tail))
+                            reasoning = "".join(d.get("reasoning_content", "") for d in deltas) + r_tail
+                            if reasoning:
+                                msg["reasoning_content"] = reasoning
+                        elif inkling_chat or muse_chat:
                             if muse_chat:
                                 splitter = MuseStreamSplitter()
                                 reasoning, content = splitter.push(full_text)
@@ -9608,13 +10017,16 @@ def make_http_handler(
                                 msg["reasoning_content"] = full_text
                                 msg["content"] = ""
                         if tool_parser is not None:
-                            deltas = tool_parser.feed(msg["content"]) + tool_parser.finish(finish_reason)
+                            if deltas is None:
+                                deltas = tool_parser.feed(msg["content"])
+                            deltas.extend(tool_parser.finish(finish_reason))
                             calls = [call if ollama else {k: v for k, v in call.items() if k != "index"}
                                      for delta in deltas for call in delta.get("tool_calls", [])]
+                            if calls or muse_atem:
+                                prose = "".join(delta.get("content", "") for delta in deltas)
+                                msg["content"] = None if calls and not prose.strip() else prose
                             if calls:
                                 msg["tool_calls"] = calls
-                                prose = "".join(delta.get("content", "") for delta in deltas)
-                                msg["content"] = prose if prose.strip() else None
                                 if finish_reason != "length":
                                     finish_reason = "tool_calls"
                             issue = tool_parser.warning()

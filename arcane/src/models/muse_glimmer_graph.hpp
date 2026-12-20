@@ -8,6 +8,7 @@
 #include "prompt_lookup.hpp"
 #include "xe2_q4k_uniform.hpp"
 #include "xe2_q4k_muse_bf16x2_dpas.hpp"
+#include "xe2_q4k_muse_vnni_dpas.hpp"
 #include "muse_glimmer_dflash.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
@@ -145,13 +146,19 @@ inline size_t validate_weights(const GGUFFile& file) {
     return bytes;
 }
 
-// The input embedding is replicated. Rank zero owns the full head. Extra
+// The input embedding stays raw. Rank zero owns the full head. Extra
 // head slices and assistant allocations are accounted for in preflight.
-inline size_t shard_bytes(const ModelConfig& c, const Layout& shard, int tp, int rank) {
+inline size_t projection_bytes(int k, int n, bool vnni) {
+    return vnni && n % 16 == 0 && k % 256 == 0 ? q4k_muse_vnni::packed_bytes(n, k)
+                                               : ggml_row_bytes(GGML_Q4_K, k) * size_t(n);
+}
+
+inline size_t shard_bytes(const ModelConfig& c, const Layout& shard, int tp, int rank, bool vnni = false) {
     const auto& h = shard.heads;
     const int E = c.n_embd;
-    auto matrix = [](int k, int n) { return ggml_row_bytes(GGML_Q4_K, k) * size_t(n); };
-    const size_t tables = matrix(E, c.vocab_size) * (rank == 0 ? 2 : 1) + (rank == 0 ? E * sizeof(float) : 0);
+    auto matrix = [vnni](int k, int n) { return projection_bytes(k, n, vnni); };
+    const size_t tables = projection_bytes(E, c.vocab_size, false) +
+                          (rank == 0 ? matrix(E, c.vocab_size) + E * sizeof(float) : 0);
     const size_t block = (4 * E + 2 * c.head_dim) * sizeof(float) +
         2 * matrix(E, h.q_dim_loc) + 2 * matrix(E, h.kv_dim_loc) + matrix(h.q_dim_full, E / tp) +
         2 * matrix(E, shard.ff_local) + matrix(c.n_ff, E / tp);
@@ -196,9 +203,12 @@ class MuseGlimmerGraph final : public ModelGraph {
     void (*observe_)(sycl::queue&, const float*, int, int, int) = nullptr;
     bool observed_split_ = false;
 #endif
+    struct MuseWeight : DevWeight {
+        bool vnni_packed = false;
+    };
     struct Layer {
         muse::LayerPlan plan;
-        DevWeight wq, wk, wv, gate, wo, ff_gate, up, down;
+        MuseWeight wq, wk, wv, gate, wo, ff_gate, up, down;
         float *attn_norm, *q_norm, *k_norm, *post_attn_norm, *ffn_norm, *post_ffw_norm;
         sycl::half *keys = nullptr, *values = nullptr, *k_sc = nullptr, *v_sc = nullptr;
         int8_t *k_q8 = nullptr, *v_q8 = nullptr;
@@ -229,13 +239,13 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Release peer imports before DeviceContext frees the exported buffers.
     std::unique_ptr<TpRowGather> gather_;
     std::optional<TpColumnPlan> q_columns_, ff_columns_, out_columns_;
-    DevWeight head_;
+    MuseWeight head_;
     // Greedy head split across TP ranks: rank r scores vocabulary rows
     // [start, start + w.N) with the same projection and softcap scan; the host
     // folds the per-part maxima with the kernel's rule (larger value, then the
     // lower ID), which gives the single-card pick.
     struct HeadSlice {
-        DevWeight w;
+        MuseWeight w;
         const float* norm = nullptr;
         float *logits = nullptr, *part_vals = nullptr;
         int32_t* part_ids = nullptr;
@@ -255,6 +265,17 @@ class MuseGlimmerGraph final : public ModelGraph {
     RuntimePromptLookup lookup_;
     int lookup_k_ = 0;
     bool uniform_q4k_ = false, uniform_prefill_ = false;
+    size_t vnni_matrices_ = 0;
+#ifndef B70_XE_LPG
+    const int vnni_min_m_ = env_int("B70_MUSE_VNNI_MIN_M", 5);
+    const bool one_plane_dpas_ = env_flag("B70_MUSE_1PLANE_DPAS", false);
+    const bool xmx_prefill_ = env_flag("B70_XMX_PREFILL", true);
+    const bool vnni_repack_ = env_flag("B70_MUSE_XMX", true) &&
+                              env_flag("B70_MUSE_UNIFORM_Q4K", true) &&
+                              env_flag("B70_MUSE_VNNI_Q4K", true);
+#else
+    static constexpr bool vnni_repack_ = false;
+#endif
     std::unique_ptr<muse::df2::Assistant> assistant_;
     std::unique_ptr<muse::vision::MuseVisionEncoder> vision_;
     size_t vision_reserve_ = 0;
@@ -348,8 +369,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
     }
 
-    // Return the budget left for the assistant after all target allocations,
-    // including the lazy workspaces that will be needed after a fallback.
+    // Return spare VRAM after all target, assistant and lazy scratch reservations.
     size_t preflight(int r, size_t assistant_bytes) {
         auto& d = devs_[r];
         const auto& c = cfg_;
@@ -367,19 +387,22 @@ class MuseGlimmerGraph final : public ModelGraph {
 #ifndef B70_XE_LPG
         const size_t desc_bytes = c.n_layers * sizeof(muse::MuseLayerKvDesc);
         const size_t bf16x2_max_k = size_t(std::max(c.n_embd, c.n_ff));
-        const size_t bf16x2_bytes = (quality_.bf16x2_dpas && quality_.xmx)
-            ? (size_t(16) * bf16x2_max_k * sizeof(sycl::ext::oneapi::bfloat16) +
-               size_t(8) * (bf16x2_max_k / 256) * sizeof(float) +
+        static_assert(q4k_muse_bf16x2::kMaxPartialsFloats >= q4k_muse_vnni::kMaxPartialsFloats);
+        const size_t packed_rows = vnni_repack_ ? 2 * muse::kPrefill : 0;
+        const size_t bf16x2_bytes = (quality_.xmx && (quality_.bf16x2_dpas || vnni_repack_))
+            ? ((16 + packed_rows) * bf16x2_max_k * sizeof(sycl::ext::oneapi::bfloat16) +
+               size_t(muse::kPrefill) * (bf16x2_max_k / 256) * sizeof(float) +
                q4k_muse_bf16x2::kMaxPartialsFloats * sizeof(float))
             : 0;
 #else
         const size_t bf16x2_bytes = 0, desc_bytes = 0;
 #endif
         const size_t slice = !head_split_ ? 0
-            : (r > 0 ? ggml_row_bytes(GGML_Q4_K, c.n_embd) * size_t(c.vocab_size / tp_) +
+            : (r > 0 ? muse::projection_bytes(c.n_embd, c.vocab_size / tp_, vnni_repack_) +
                            size_t(c.n_embd) * sizeof(float) : 0) +
                   size_t(kVerifyChunkMax) * (c.vocab_size / tp_ + 2 * kGemma4ArgmaxParts) * sizeof(float);
-        const size_t need = slice + muse::shard_bytes(c, shard, tp_, r) + muse::kv_bytes(c, shard, ctx_, quality_.q8_kv) +
+        const size_t need = slice + muse::shard_bytes(c, shard, tp_, r, vnni_repack_) +
+                            muse::kv_bytes(c, shard, ctx_, quality_.q8_kv) +
                             (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes +
                             desc_bytes + bf16x2_bytes + (r == 0 ? vision_reserve_ : 0);
         if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
@@ -387,15 +410,16 @@ class MuseGlimmerGraph final : public ModelGraph {
                                      "(set ZES_ENABLE_SYSMAN=1 before SYCL initialization)");
         const size_t free = d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
         const size_t reserve = d.total_mem() - d.vram_limit();
-        const size_t available = std::min(d.vram_limit(), free > reserve ? free - reserve : size_t{0});
+        const size_t unallocated = d.vram_limit() - std::min(d.total_vram_bytes, d.vram_limit());
+        const size_t available = std::min(unallocated, free > reserve ? free - reserve : size_t{0});
         if (need > available)
             throw std::runtime_error("Muse: need " + std::to_string(need >> 20) + " MiB on rank " +
                                      std::to_string(r) + ", available " + std::to_string(available >> 20) +
                                      " MiB after reserve. Reduce --ctx.");
-        return available - (need - assistant_bytes);
+        return available - need;
     }
 
-    bool load_rank(const GGUFFile& file, int r, std::vector<uint8_t>& stage) {
+    bool load_rank(const GGUFFile& file, int r, std::vector<uint8_t>& stage, [[maybe_unused]] size_t& spare) {
         auto& d = devs_[r];
         auto& a = ranks_[r];
         const auto& h = a.layout.heads;
@@ -406,16 +430,57 @@ class MuseGlimmerGraph final : public ModelGraph {
             invalid = d.alloc_dev<uint32_t>(1);
             d.q.memset(invalid, 0, sizeof(*invalid));
         }
-        auto matrix = [&](const std::string& name, int start, int count) {
+        auto matrix = [&](const std::string& name, int start, int count, [[maybe_unused]] bool allow_vnni = true) {
             const auto& t = file.require(name + ".weight");
             if (start < 0 || count < 1 || size_t(start) + count > t.ne[1])
                 throw std::logic_error("Muse: invalid matrix shard for " + t.name);
-            DevWeight w = d.upload_weight_row_slice(t, start, count, stage, t.file_ptr ? t.file_ptr : &file.file);
+            auto* mf = t.file_ptr ? t.file_ptr : &file.file;
+#ifndef B70_XE_LPG
+            if (allow_vnni && vnni_repack_ && t.type == GGML_Q4_K && count % 16 == 0 &&
+                t.ne[0] >= 256 && t.ne[0] % 256 == 0) {
+                const size_t raw_row = ggml_row_bytes(GGML_Q4_K, t.ne[0]);
+                const uint8_t* src = t.host_ptr + size_t(start) * raw_row;
+                using Tile = q4k_muse_vnni::PackedUniformQ4KTile16x256;
+                const size_t bytes = q4k_muse_vnni::packed_bytes(count, int(t.ne[0]));
+                // Check every header before committing VRAM. Each aligned chunk
+                // then packs independent 16-row tiles into one reusable buffer.
+                if (q4k_muse_vnni::uniform_rows(src, count, int(t.ne[0]))) {
+                    MuseWeight w;
+                    w.type = GGML_Q4_K; w.N = count; w.K = int(t.ne[0]);
+                    // Logical bytes per row for accounting. Addressing uses complete 16-row tiles.
+                    w.row_bytes = bytes / size_t(count);
+                    w.expert_bytes = w.nbytes = bytes; w.vnni_packed = true;
+                    w.ptr = d.alloc_dev<uint8_t>(bytes);
+                    const int chunk = std::min(2048, count); // Both bounds and the tail are whole tiles.
+                    auto tiles = std::make_unique_for_overwrite<Tile[]>(size_t(chunk) * w.row_bytes / sizeof(Tile));
+                    auto* packed = reinterpret_cast<uint8_t*>(tiles.get());
+                    for (int row = 0; row < count; row += chunk) {
+                        const int nr = std::min(chunk, count - row);
+                        const auto* raw = src + size_t(row) * raw_row;
+                        if (!q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni(raw, nr, w.K, packed))
+                            throw std::runtime_error("Muse: Q4_K changed after uniformity scan for " + t.name);
+                        d.q.memcpy(w.ptr + size_t(row) * w.row_bytes, packed,
+                                   size_t(nr) * w.row_bytes).wait_and_throw();
+                        mf->release_pages(raw, size_t(nr) * raw_row);
+                    }
+                    ++vnni_matrices_;
+                    return w;
+                }
+                // Non-uniform blocks require the raw matrix. Preserve the
+                // assistant, KV and lazy scratch reservations on fallback.
+                const size_t extra = raw_row * size_t(count) - bytes;
+                if (extra > spare)
+                    throw std::runtime_error("Muse: raw Q4_K fallback exceeds VRAM budget for " + t.name);
+                spare -= extra;
+            }
+#endif
+            MuseWeight w;
+            static_cast<DevWeight&>(w) = d.upload_weight_row_slice(t, start, count, stage, mf);
             if (invalid) q4k_uniform::check(d.q, w, invalid);
             return w;
         };
         auto norm = [&](const std::string& name) { return d.upload_f32(file.require(name + ".weight")); };
-        a.embedding = matrix("token_embd", 0, cfg_.vocab_size);
+        a.embedding = matrix("token_embd", 0, cfg_.vocab_size, false);
         if (r == 0) {
             head_ = matrix("output", 0, cfg_.vocab_size);
             output_norm_ = norm("output_norm");
@@ -427,7 +492,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             if (r == 0) {
                 hs.w = head_;
                 hs.w.N = count;
-                hs.w.nbytes = hs.w.row_bytes * size_t(count);
+                hs.w.expert_bytes = hs.w.nbytes = hs.w.row_bytes * size_t(count);
                 hs.norm = output_norm_;
             } else {
                 hs.w = matrix("output", hs.start, count);
@@ -556,23 +621,26 @@ public:
         }
         // B70_MUSE_DRAFT_SPLIT=0 keeps the whole DFlash-2 assistant on card 0.
         const bool draft_split = draft && gather_ && head_split_ && env_flag("B70_MUSE_DRAFT_SPLIT", true);
-        size_t rank0_budget = 0;
+        std::array<size_t, 4> spare{};
+        size_t rank0_extra = 0;
         for (int r = 0; r < tp_; ++r) {
             const size_t extra = draft_split
                 ? muse::df2::weight_bytes(*draft, draft_weights, tp_, r) + muse::df2::extra_bytes(muse::kPrefill, tp_, r)
                 : (r == 0 ? full_draft : 0);
-            const size_t budget = preflight(r, extra);
-            if (r == 0) rank0_budget = budget;
+            spare[r] = preflight(r, extra);
+            if (r == 0) rank0_extra = extra;
         }
         std::vector<uint8_t> stage(16u << 20);
         uniform_q4k_ = true;
-        for (int r = 0; r < tp_; ++r) uniform_q4k_ &= load_rank(file, r, stage);
+        for (int r = 0; r < tp_; ++r) uniform_q4k_ &= load_rank(file, r, stage, spare[r]);
+        const size_t rank0_budget = rank0_extra + spare[0];
 #ifndef B70_XE_LPG
-        uniform_prefill_ = uniform_q4k_ && env_flag("B70_XMX_PREFILL", true) &&
+        uniform_prefill_ = uniform_q4k_ && xmx_prefill_ &&
                            env_flag("B70_MUSE_UNIFORM_PREFILL", true);
 #endif
         std::fprintf(stderr, "[Muse] Q4_K prefill: %s\n", uniform_prefill_ ? "uniform (verified)" : "generic");
-        std::fprintf(stderr, "[Muse] Q4_K decode: %s\n", uniform_q4k_ ? "uniform (verified)" : "generic");
+        std::fprintf(stderr, "[Muse] Q4_K decode: %s, VNNI packed matrices: %zu\n",
+                     uniform_q4k_ ? "uniform (verified)" : "generic", vnni_matrices_);
         if (!vision_path.empty()) {
             vision_ = std::make_unique<muse::vision::MuseVisionEncoder>(devs_[0], vision_path);
             if (vision_->device_bytes() != vision_reserve_)
@@ -594,7 +662,7 @@ public:
                 const auto& hs = head_slices_[size_t(r)];
                 shards.push_back({muse::df2::Scratch{a.x, a.norm, a.q, a.k, a.v, a.gate, a.attn, a.ff_gate, a.up,
                                                      r == 0 ? logits_ : nullptr},
-                                  a.full, a.embedding, hs.w, hs.start, hs.logits});
+                                  a.full, a.embedding, hs.w, hs.start, hs.logits, hs.w.vnni_packed});
             }
             if (split) {
                 // Uniformity is checked on the actual uploaded weights. Only
@@ -629,8 +697,8 @@ public:
                                          "using generic DFlash-2 on rank 0\n", split ? "draft" : "target");
                 }
                 assistant_ = std::make_unique<muse::df2::Assistant>(
-                    devs_[0], *draft, stage, shards[0].scratch, ranks_[0].embedding, head_, uniform_q4k_ && !draft_split,
-                    muse::kPrefill);
+                    devs_[0], *draft, stage, shards[0].scratch, ranks_[0].embedding, head_, head_.vnni_packed,
+                    uniform_q4k_ && !draft_split, muse::kPrefill);
             }
 #ifndef B70_XE_LPG
             // Borrow the target's lazy per-rank allocation already in preflight.
@@ -929,7 +997,7 @@ private:
     }
 
     // Quality can change after load. Allocate on the first eligible launch,
-    // then reuse in queue order. DeviceContext owns and frees both buffers.
+    // then reuse in queue order. DeviceContext owns all scratch allocations.
     Bf16x2Scratch& bf16x2_scratch(sycl::queue& queue, int k) {
         const int max_k = std::max(cfg_.n_embd, cfg_.n_ff); // TP gathers full K
         if (k > max_k) throw std::logic_error("Muse BF16x2: scratch capacity exceeded");
@@ -938,17 +1006,46 @@ private:
             if (&d.q != &queue) continue;
             auto& s = ranks_[r].bf16x2;
             if (!s.packed) s.packed = d.alloc_dev<q4k_muse_bf16x2::bf16>(16 * max_k);
-            if (!s.sums) s.sums = d.alloc_dev<float>(8 * (max_k / 256));
+            if (vnni_repack_ && !s.prefill_packed)
+                s.prefill_packed = d.alloc_dev<q4k_muse_bf16x2::bf16>(2 * size_t(muse::kPrefill) * max_k);
+            if (!s.sums) s.sums = d.alloc_dev<float>(size_t(muse::kPrefill) * (max_k / 256));
             if (!s.partials) s.partials = d.alloc_dev<float>(q4k_muse_bf16x2::kMaxPartialsFloats);
             return s;
         }
         throw std::logic_error("Muse BF16x2: unknown rank queue");
     }
+
+    bool prefill_xmx_enabled(int M) const {
+        if (!quality_.xmx || !xmx_prefill_) return false;
+        if (quality_.mode != QualityMode::Lossless) return uniform_prefill_ && M >= 9;
+        return M > 32; // Match raw Q4_K Lossless M>32 2-plane XMX prefill; M<=32 stays FP32 SIMT.
+    }
+
+    int vnni_planes() const {
+        return quality_.mode == QualityMode::Speed ||
+               (quality_.mode != QualityMode::Lossless && one_plane_dpas_) ? 1 : 2;
+    }
 #endif
 
-    void project(sycl::queue& queue, const DevWeight& w, const float* src, float* dst, int M,
+    void project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M,
                  [[maybe_unused]] bool same_input = false) {
 #ifndef B70_XE_LPG
+        if (w.vnni_packed) {
+            if (use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, w.N, vnni_min_m_)) {
+                auto& scratch = bf16x2_scratch(queue, w.K);
+                const int ks = q4k_muse_vnni::select_project_ks(M, w.N, w.K);
+                return q4k_muse_vnni::dpas_project(queue, w.ptr, src, scratch.packed, scratch.sums,
+                    scratch.partials, dst, w.N, w.K, M, vnni_planes(), ks, same_input,
+                    q4k_muse_vnni::vnni_streaming_for(w.N, w.K));
+            }
+            if (prefill_xmx_enabled(M) && !verify_mode_on()) {
+                auto& scratch = bf16x2_scratch(queue, w.K);
+                return q4k_muse_vnni::dpas_prefill(queue, w.ptr, src, dst, w.N, w.K, M,
+                                                    scratch.prefill_packed, scratch.sums, vnni_planes(),
+                                                    same_input && uniform_prefill_);
+            }
+            return muse::vnni_simt_chunks(queue, w, src, dst, M);
+        }
         if (use_dpas_verify(M) && q4k_muse_bf16x2::use_project(M, w.N, w.K)) {
             auto& s = bf16x2_scratch(queue, w.K);
             return q4k_muse_bf16x2::project(queue, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, M, s.partials);
@@ -993,14 +1090,34 @@ private:
         if (!normed) launch_rmsnorm(queue, a.x, w.attn_norm, a.norm, M, E, cfg_.rms_eps);
         // These four projections have identical M, K, source and tiling. On
         // the uniform prefill path they reuse one in-order activation split.
-        if (fused_q4k(M)) {
+        const bool same_layout = w.wq.vnni_packed == w.wk.vnni_packed &&
+            w.wq.vnni_packed == w.wv.vnni_packed && w.wq.vnni_packed == w.gate.vnni_packed;
+#ifndef B70_XE_LPG
+        const bool all_vnni = same_layout && w.wq.vnni_packed;
+        const bool prefill4 = all_vnni && !verify_mode_on() && uniform_prefill_ && prefill_xmx_enabled(M) && fused_env();
+#else
+        constexpr bool prefill4 = false;
+#endif
+        if (prefill4 || (fused_q4k(M) && same_layout)) {
             const DevWeight* in[4] = {&w.wq, &w.wk, &w.wv, &w.gate};
             float* const out[4] = {a.q, a.k, a.v, a.gate};
 #ifndef B70_XE_LPG
-            if (use_dpas_verify(M) && q4k_muse_bf16x2::use_project4(
-                    M, w.wq.N + w.wk.N + w.wv.N + w.gate.N, E)) {
-                const uint8_t* weights[4] = {w.wq.ptr, w.wk.ptr, w.wv.ptr, w.gate.ptr};
-                const int widths[4] = {w.wq.N, w.wk.N, w.wv.N, w.gate.N};
+            const uint8_t* weights[4] = {w.wq.ptr, w.wk.ptr, w.wv.ptr, w.gate.ptr};
+            const int widths[4] = {w.wq.N, w.wk.N, w.wv.N, w.gate.N};
+            const int total_n = q4k_muse_vnni::project4_width(widths);
+            if (prefill4) {
+                auto& scratch = bf16x2_scratch(queue, E);
+                q4k_muse_vnni::dpas_prefill4(queue, weights, a.norm, out, widths, E, M,
+                                             scratch.prefill_packed, scratch.sums, vnni_planes());
+            } else if (all_vnni && use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, total_n, vnni_min_m_)) {
+                const int ks = q4k_muse_vnni::select_project4_ks(M, widths, E);
+                auto& scratch = bf16x2_scratch(queue, E);
+                q4k_muse_vnni::dpas_project4(queue, weights, a.norm, scratch.packed, scratch.sums,
+                    scratch.partials, out, widths, E, M, vnni_planes(), ks, false,
+                    q4k_muse_vnni::vnni_streaming_for(total_n, E));
+            } else if (w.wq.vnni_packed) {
+                q4k_muse_vnni::simt_project4(queue, weights, a.norm, out, widths, E, M);
+            } else if (use_dpas_verify(M) && q4k_muse_bf16x2::use_project4(M, total_n, E)) {
                 auto& s = bf16x2_scratch(queue, E);
                 q4k_muse_bf16x2::project4(queue, weights, a.norm, s.packed, s.sums, out, widths, E, M, s.partials);
             } else
@@ -1009,10 +1126,15 @@ private:
                 q4k_uniform::project4(queue, in, a.norm, out, M);
             }
         } else {
+#ifndef B70_XE_LPG
+            const bool share_prefill_pack = !verify_mode_on() && uniform_prefill_ && prefill_xmx_enabled(M);
+#else
+            constexpr bool share_prefill_pack = false;
+#endif
             project(queue, w.wq, a.norm, a.q, M);
-            project(queue, w.wk, a.norm, a.k, M, true);
-            project(queue, w.wv, a.norm, a.v, M, true);
-            project(queue, w.gate, a.norm, a.gate, M, true);
+            project(queue, w.wk, a.norm, a.k, M, share_prefill_pack && w.wq.vnni_packed == w.wk.vnni_packed);
+            project(queue, w.wv, a.norm, a.v, M, share_prefill_pack && w.wk.vnni_packed == w.wv.vnni_packed);
+            project(queue, w.gate, a.norm, a.gate, M, share_prefill_pack && w.wv.vnni_packed == w.gate.vnni_packed);
         }
         const int kv_pos = w.plan.window ? ring_pos : pos_;
         // The fused kernel rotates whole 128-value heads, as Glimmer does.
@@ -1103,9 +1225,19 @@ private:
             launch_rmsnorm(queue, a.x, w.ffn_norm, a.norm, M, E, cfg_.rms_eps);
         }
         float* ff_gate = gather_ ? gather_->partial(r) : a.ff_gate;
-        if (fused_q4k(M) && w.ff_gate.N == a.layout.ff_local) {
+        const bool same_ff_layout = w.ff_gate.vnni_packed == w.up.vnni_packed;
+        if (fused_q4k(M) && same_ff_layout && w.ff_gate.N == a.layout.ff_local) {
 #ifndef B70_XE_LPG
-            if (use_dpas_verify(M) && q4k_muse_bf16x2::use_gate_up(M, w.ff_gate.N, E)) {
+            const int total_n = w.ff_gate.N + w.up.N;
+            if (w.ff_gate.vnni_packed && use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, total_n, vnni_min_m_)) {
+                auto& scratch = bf16x2_scratch(queue, E);
+                const int ks = q4k_muse_vnni::select_gate_up_ks(M, w.ff_gate.N, E);
+                q4k_muse_vnni::dpas_gate_up_swiglu(queue, w.ff_gate.ptr, w.up.ptr, a.norm, scratch.packed,
+                    scratch.sums, scratch.partials, ff_gate, w.ff_gate.N, E, M, vnni_planes(), ks, false,
+                    q4k_muse_vnni::vnni_streaming_for(total_n, E));
+            } else if (w.ff_gate.vnni_packed) {
+                q4k_muse_vnni::simt_gate_up_swiglu(queue, w.ff_gate.ptr, w.up.ptr, a.norm, ff_gate, w.ff_gate.N, E, M);
+            } else if (use_dpas_verify(M) && q4k_muse_bf16x2::use_gate_up(M, w.ff_gate.N, E)) {
                 auto& s = bf16x2_scratch(queue, E);
                 q4k_muse_bf16x2::gate_up_swiglu(queue, w.ff_gate.ptr, w.up.ptr, a.norm,
                                                 s.packed, s.sums, ff_gate, w.ff_gate.N, E, M, s.partials);
@@ -1116,7 +1248,7 @@ private:
             }
         } else {
             project(queue, w.ff_gate, a.norm, ff_gate, M);
-            project(queue, w.up, a.norm, a.up, M, true);
+            project(queue, w.up, a.norm, a.up, M, same_ff_layout);
             launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
         }
         if (gather_) {

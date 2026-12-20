@@ -130,8 +130,10 @@ struct CompactTappedPathKernel {
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "xe2_q4k_muse_bf16x2_dpas.hpp"
+#include "xe2_q4k_muse_vnni_dpas.hpp"
 #include "xe2_q4k_uniform.hpp"
 #include "tp_row_gather.hpp"
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <optional>
@@ -139,6 +141,17 @@ struct CompactTappedPathKernel {
 #include <vector>
 
 namespace b70::muse {
+
+#ifndef B70_XE_LPG
+inline void vnni_simt_chunks(sycl::queue& q, const DevWeight& w, const float* src, float* dst, int rows) {
+    for (int m0 = 0; m0 < rows; ) {
+        const int step = verify_mode_on() ? verify_chunk_cap(rows - m0) : std::min(8, rows - m0);
+        q4k_muse_vnni::simt_project(q, w.ptr, src + size_t(m0) * w.K, dst + size_t(m0) * w.N,
+                                   w.N, w.K, step);
+        m0 += step;
+    }
+}
+#endif
 
 // The queue's context owns the staging allocation for the life of this rank.
 template<class T>
@@ -159,6 +172,7 @@ inline constexpr size_t partials = size_t(heads) * max_rows * chunks;
 #ifndef B70_XE_LPG
 struct Bf16x2Scratch {
     q4k_muse_bf16x2::bf16* packed = nullptr;
+    q4k_muse_bf16x2::bf16* prefill_packed = nullptr;
     float* sums = nullptr;
     float* partials = nullptr;
 };
@@ -301,6 +315,7 @@ struct Shard {
     DevWeight embed, head;         // head: this card's vocabulary rows
     int head_start = 0;
     float* head_logits = nullptr;  // at least proposals x head.N floats
+    bool head_vnni = false;
 };
 
 // Floats per card in the candidate gather: n rows of topk candidates, then n counts.
@@ -390,6 +405,7 @@ class Assistant : private History {
         DevWeight embed, head, fc;
         int head_start = 0;
         float* head_logits = nullptr;
+        bool head_vnni = false;
         sampler::Cand* local_cand = nullptr;
         uint32_t* local_counts = nullptr;
         const float *encoder_norm = nullptr, *out_norm = nullptr;
@@ -413,7 +429,10 @@ class Assistant : private History {
     bool async_commit_ = env_flag("B70_MUSE_ASYNC_COMMIT", true);
     bool fused_ffn_ = env_flag("B70_MUSE_DF2_FUSED_FFN", true);
     bool balanced_mode_ = false, xmx_enabled_ = false, bf16x2_enabled_ = false, uniform_prefill_ = false;
+    const bool one_plane_dpas_ = env_flag("B70_MUSE_1PLANE_DPAS", false);
+    bool one_plane_ = false;
 #ifndef B70_XE_LPG
+    const int vnni_min_m_ = env_int("B70_MUSE_VNNI_MIN_M", 5);
     Bf16x2Provider bf16x2_scratch_;
     int32_t *d_cand_ids_ = nullptr, *cand_ids_pinned_ = nullptr;
     float *d_scores_ = nullptr, *scores_pinned_ = nullptr;
@@ -436,8 +455,26 @@ class Assistant : private History {
     }
 #endif
 
-    void mm(Part& p, [[maybe_unused]] int r, const DevWeight& w, const float* src, float* dst, int n) {
+    void mm(Part& p, [[maybe_unused]] int r, const DevWeight& w, const float* src, float* dst, int n,
+            [[maybe_unused]] bool vnni = false, [[maybe_unused]] bool same_input = false) {
 #ifndef B70_XE_LPG
+        if (vnni) {
+            if (!bf16x2_fits(w.K, p.bf16x2_max_k))
+                return vnni_simt_chunks(*p.q, w, src, dst, n);
+            if (dpas_verify_enabled(n) && q4k_muse_vnni::vnni_verify(n, w.N, vnni_min_m_)) {
+                auto& scratch = bf16x2_scratch_(r, w.K);
+                const int ks = q4k_muse_vnni::select_project_ks(n, w.N, w.K);
+                return q4k_muse_vnni::dpas_project(*p.q, w.ptr, src, scratch.packed, scratch.sums,
+                    scratch.partials, dst, w.N, w.K, n, one_plane_ ? 1 : 2, ks, same_input,
+                    q4k_muse_vnni::vnni_streaming_for(w.N, w.K));
+            }
+            if (balanced_mode_ && xmx_enabled_ && uniform_prefill_ && !verify_mode_on() && n >= 9) {
+                auto& scratch = bf16x2_scratch_(r, w.K);
+                return q4k_muse_vnni::dpas_prefill(*p.q, w.ptr, src, dst, w.N, w.K, n,
+                    scratch.prefill_packed, scratch.sums, one_plane_ ? 1 : 2, same_input);
+            }
+            return vnni_simt_chunks(*p.q, w, src, dst, n);
+        }
         if (dpas_verify_enabled(n) && w.type == GGML_Q4_K && bf16x2_fits(w.K, p.bf16x2_max_k) &&
             q4k_muse_bf16x2::use_project(n, w.N, w.K)) {
             auto& s = bf16x2_scratch_(r, w.K);
@@ -631,11 +668,11 @@ class Assistant : private History {
         for (const Layer& w : p.blocks) layer(p, r, w, pos, n + 1);
         launch_rmsnorm(*p.q, p.s.x + embd, p.out_norm, p.s.norm, n, embd, eps);
         if (tp_ == 1) {
-            mm(p, r, p.head, p.s.norm, p.s.logits, n);
+            mm(p, r, p.head, p.s.norm, p.s.logits, n, p.head_vnni);
             mm(p, r, selector_, p.s.norm, p.s.gate, n);
             prof_emit(sampler::launch_local_topk(*p.q, p.s.logits, n, vocab, 0, topk, cand_, counts_));
         } else {
-            mm(p, r, p.head, p.s.norm, p.head_logits, n);
+            mm(p, r, p.head, p.s.norm, p.head_logits, n, p.head_vnni);
             float* part = gather_->partial(r);
             const int width = candidate_width(n);
             prof_emit(sampler::launch_local_topk(*p.q, p.head_logits, n, p.head.N, p.head_start, topk,
@@ -682,7 +719,7 @@ class Assistant : private History {
 
 public:
     Assistant(DeviceContext& dev, const GGUFFile& model, std::vector<uint8_t>& stage, Scratch scratch,
-              DevWeight embed, DevWeight head, bool uniform_target, int prefill)
+              DevWeight embed, DevWeight head, bool head_vnni, bool uniform_target, int prefill)
         : tp_(1), parts_(1), queue_(dev.q), s_(scratch), prefill_(prefill) {
         validate(model);
         if (!queue_.is_in_order() || prefill < max_rows * kv_dim / 256 || prefill > ring)
@@ -696,6 +733,7 @@ public:
         p.s = scratch;
         p.embed = embed;
         p.head = head;
+        p.head_vnni = head_vnni;
         load(dev, p, model, stage, 0, invalid);
         tapped_ = p.tapped;
         finish_load(&invalid, 1);
@@ -729,10 +767,11 @@ public:
             p.full = sh.full;
             p.embed = sh.embed;
             p.head = sh.head;
+            p.head_vnni = sh.head_vnni;
             p.head_start = sh.head_start;
             p.head_logits = sh.head_logits;
             load(dev, p, model, stage, r, invalid[r]);
-            if (invalid[r]) q4k_uniform::check(dev.q, p.head, invalid[r]);
+            if (invalid[r] && !p.head_vnni) q4k_uniform::check(dev.q, p.head, invalid[r]);
         }
         q_cols_.emplace(tp_, qs);
         ff_cols_.emplace(tp_, ffs);
@@ -752,6 +791,7 @@ public:
 #endif
     void set_quality(QualityMode mode, bool xmx, bool bf16x2, bool uniform_prefill) {
         balanced_mode_ = mode != QualityMode::Lossless;
+        one_plane_ = balanced_mode_ && (mode == QualityMode::Speed || one_plane_dpas_);
         xmx_enabled_ = xmx;
         bf16x2_enabled_ = bf16x2;
         uniform_prefill_ = uniform_prefill;

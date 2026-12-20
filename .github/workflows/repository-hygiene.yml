@@ -877,6 +877,12 @@ jobs:
       - name: Test Wave-24K Qwen4 VMM boot preflight on CPU (issue 528)
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_qwen4_w24k_vmm_preflight_cpu.py
+      - name: Test Wave-24L Muse Glimmer 1.5 VNNI Q4_K XMX contracts on CPU
+        timeout-minutes: 5
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24l_vnni_1plane_gpu.py
+      - name: Test Wave-24L Muse Glimmer 1.5 native ATEM tool calling and multimodal tool results
+        timeout-minutes: 2
+        run: python3 -B -m unittest arcane/serve/test_muse_atem_tools.py
 
   windows-engine-pipe:
     runs-on: windows-latest
