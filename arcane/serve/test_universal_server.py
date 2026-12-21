@@ -1610,6 +1610,17 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertFalse(sched2._chunk_only_prefill)
         self.assertFalse(sched2.wide_cache_enabled)
 
+    def test_deepseek41_default_wide_prefill_chunk_is_512(self):
+        dsv = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
+        dsv.arch = "deepseek41"
+        other = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
+        other.arch = "qwen4exp"
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("B70_WIDE_PREFILL_CHUNK", None)
+            self.assertEqual(self.scheduler(dsv, {})._prefill_chunk, 512)
+            self.assertEqual(self.scheduler(other, {})._prefill_chunk, 256)
+            self.assertEqual(self.scheduler(dsv, {"B70_WIDE_PREFILL_CHUNK": "256"})._prefill_chunk, 256)
+
 
 class ChatContentTest(unittest.TestCase):
     def test_input_text_and_text_preserve_turn_order(self):

@@ -6233,10 +6233,11 @@ class ContinuousBatchScheduler:
         # Wave-14A (#128): engine capabilities for masked W (WN) and one-slot prompt chunks (WC).
         caps = getattr(worker, "capabilities", None) or {}
         self._wide_mask = caps.get("wide_mask") == "1"
+        default_chunk = 512 if getattr(worker, "arch", None) == "deepseek41" else 256
         try:
-            chunk = int(os.environ.get("B70_WIDE_PREFILL_CHUNK", "256"))
+            chunk = int(os.environ.get("B70_WIDE_PREFILL_CHUNK", str(default_chunk)))
         except ValueError:
-            chunk = 256
+            chunk = default_chunk
         self._prefill_chunk = max(0, chunk) if caps.get("slot_chunk") == "1" else 0
         self._wide_cache = caps.get("wide_cache") == "1" and self._prefill_chunk > 0
         chunk_only_raw = os.environ.get("B70_WIDE_PREFILL_CHUNK_ONLY", "1").strip().lower()

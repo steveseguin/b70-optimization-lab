@@ -103,6 +103,7 @@
 #include "deepseek41_q6k_decode_fast.hpp"
 #include "deepseek41_unsloth_bal_decode.hpp"
 #include "deepseek41_unsloth_bal_wo_sh_v3.hpp"
+#include "deepseek41_unsloth_bal_m16.hpp"
 #include "deepseek41_q8p_prefill_fast.hpp"
 #include "deepseek41_bf16_dense.hpp"
 #include "deepseek41_lossless_prefill_slice.hpp"
@@ -111,6 +112,7 @@
 #include "xe2_dsv41_lossless_mla_fast.hpp"
 #include "xe2_dsv41_qkv_norm_rope_fuse.hpp"
 #include "xe2_dsv41_mla_dpas.hpp"
+#include "xe2_dsv41_wide_attn.hpp"
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "dsv41_ep.hpp"
 #if defined(__linux__) && __has_include("dsv41_expert_tier.hpp")
@@ -1443,6 +1445,7 @@ class DeepSeek41Graph final : public ModelGraph {
     int& cur_pos = slot_pos_[0];
 
     static constexpr int kWide = dsv41_graph_detail::kMaxWideSlots;
+    static_assert(kWide == dsv41_attn::kMaxWideSlots);
     bool wide_step_active_ = false;
     int wide_B_ = 0;
     std::array<int32_t, kWide> wide_row_slots_{}, wide_row_pos_{};
@@ -1511,6 +1514,8 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-22A: also run the pinned pair on blocks where only one pass (or neither) is prefill-eligible,
     // per the measured block table (dsv41_lossless_hits_mr::prefill_pair_eligible). 0 = Wave-21Z rule.
     bool lossless_hits_mr_pf_hybrid_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR_PF_HYBRID", true);
+    bool wide_attn_batch_ = env_flag("B70_DSV41_WIDE_ATTN_BATCH", true);
+    bool unsloth_bal_m16_ = env_flag("B70_DSV41_UNSLOTH_BAL_M16", true);
     bool unsloth_bal_decode_ = env_flag("B70_DSV41_UNSLOTH_BAL_DECODE", true);
     bool unsloth_bal_dec_v2_ = env_flag("B70_DSV41_UNSLOTH_BAL_DEC_V2", true);
     bool q8p_wqb_rope_dec_ = env_flag("B70_DSV41_Q8P_WQB_ROPE_DEC", false);
@@ -2781,7 +2786,7 @@ class DeepSeek41Graph final : public ModelGraph {
         rk.sel_cap = select_scratch_cap();
         rk.sel_scores = F(rk.sel_cap);
         rk.sel_idx = I(rk.sel_cap);
-        rk.win_scratch = take<sycl::half>(d, (size_t(kSwa) + M) * kHeadDim, b);
+        rk.win_scratch = take<sycl::half>(d, dsv41_attn::wide_window_elements(kSwa, M, wide_slots_, kHeadDim), b);
         if (balanced_mla_dpas_ && mla_splitk_) {
             // DeviceContext owns both buffers, including across quality-mode switches.
             auto& ws = rk.mla_splitk_ws;
@@ -3657,7 +3662,8 @@ class DeepSeek41Graph final : public ModelGraph {
         }
 
         // Scratch influences the automatic choice only. A tight explicit plan can still run raw dense weights.
-        const int requested = max_chunk, min_chunk = dspark_header_ ? kVerifyMax : 1;
+        const int requested = max_chunk;
+        const int min_chunk = dsv41_attn::wide_min_chunk(dspark_header_ ? kVerifyMax : 1, wide_slots_);
         const auto plan_runtime = [&] {
             bool fits = true;
             for (int r = 0; r < n_ranks_; ++r) {
@@ -3831,6 +3837,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d q5k_v6=%d q5k_dual_sh_v6=%d lossless_hits_mr=%d "
                      "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d "
                      "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d "
+                     "wide_attn_batch=%d unsloth_bal_m16=%d "
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d\n",
@@ -3866,6 +3873,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(q5k_prefill_v6_), int(q5k_dual_sh_v6_), int(lossless_hits_mr_),
                      int(q5k_dual_qkv_v6_), int(q5k_wqb_rope_v6_), int(qkv_norm_rope_fuse_),
                      int(q6k_prefill_v6_), int(q6k_dual_qkv_v6_), int(q6k_wqb_rope_v6_), int(lossless_q6k_mr_),
+                     int(wide_attn_batch_), int(unsloth_bal_m16_),
                      int(unsloth_bal_decode_), int(lossless_q8_mr_),
                      int(use_cone_ramp256()), int(causal_cone_prefill_), int(use_row_cone()),
                      int(unsloth_bal_dec_v2_), int(q8p_pf_fast_), int(q8p_mla_pack_), int(q6k_wo_hf_),
@@ -4305,6 +4313,49 @@ private:
                pf::can_dsv41_q5k_grouped_woa_decode_hf(wo_a.type, wo_a.ptr, M);
     }
 
+    bool use_bal_m16(int M) const noexcept {
+        return M >= 9 && M <= 16 && !verify_tree_active_ && unsloth_bal_m16_ && balanced_mode_ &&
+               balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_;
+    }
+
+    // Only the new wide MLA path can supply a packed Q8 decode input at M <= 8.
+    bool can_woa_q8p_wide_hf(sycl::queue& q, const DevWeight& w, const Rank& rk, int M) const {
+        using namespace dsv41_graph_detail;
+        return wide_step_active_ && M >= 1 && M <= 8 && q8p_mla_pack_ && balanced_mode_ &&
+               balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ &&
+               w.type == GGML_Q8_0_P && w.K == kOGroupIn && w.N == kOCat && w.row_bytes == kOGroupIn / 32 * 34 &&
+               dsv41_unsloth_bal_v3::can_launch_q8p_strided_wo_a_hf(
+                   q, w.type, w.ptr, reinterpret_cast<const sycl::half*>(rk.attn), rk.cat, nullptr, M);
+    }
+
+    // The picker and consumer must agree on both the MLA input and wo_a output.
+    // If wo_b can't read FP16, keep cat in FP32 for the ordinary projection.
+    enum class M16Wo { unavailable, float_cat, half_cat };
+    M16Wo plan_m16_wo(sycl::queue& q, const DevWeight& a, const DevWeight& b, const Rank& rk,
+                      int M, bool packed) const {
+        using namespace dsv41_graph_detail;
+        namespace m16 = dsv41_unsloth_bal_m16;
+        if (!use_bal_m16(M) || a.K != kOGroupIn || a.N != kOCat ||
+            (a.type != GGML_Q8_0_P && a.type != GGML_Q6_K)) return M16Wo::unavailable;
+        const bool q8 = a.type == GGML_Q8_0_P;
+        if (a.row_bytes != (q8 ? kOGroupIn / 32 * 34 : ggml_row_bytes(GGML_Q6_K, kOGroupIn)) ||
+            (packed && !(q8 ? q8p_mla_pack_ : q6k_wo_hf_))) return M16Wo::unavailable;
+        const auto* cat_hf = reinterpret_cast<const sycl::half*>(rk.cat);
+        const bool half = b.K == kOCat && b.N == kEmbd &&
+            ((b.type == GGML_Q8_0_P && b.row_bytes == kOCat / 32 * 34 &&
+              m16::can_launch_q8p_gemm_m16_nt2(q, b.type, b.ptr, nullptr, cat_hf, rk.attn_out, nullptr, M, kEmbd, kOCat)) ||
+             (b.type == GGML_Q6_K && b.row_bytes == ggml_row_bytes(GGML_Q6_K, kOCat) &&
+              m16::can_launch_q6k_xmx_gemm_m16_nt1(q, b.type, b.ptr, nullptr, cat_hf, rk.attn_out, M, kEmbd, kOCat)));
+        const auto* xf = packed ? nullptr : rk.attn;
+        const auto* xh = packed ? reinterpret_cast<const sycl::half*>(rk.attn) : nullptr;
+        const auto* yf = half ? nullptr : rk.cat;
+        const auto* yh = half ? cat_hf : nullptr;
+        const bool ok = q8 ? m16::can_launch_q8p_strided_wo_a_m16_hf(q, a.type, a.ptr, xf, xh, yf, yh, M)
+                           : m16::can_launch_q6k_xmx_strided_wo_a_m16_hf(q, a.type, a.ptr, xf, xh, yf, yh, M);
+        if (!ok) return M16Wo::unavailable;
+        return half ? M16Wo::half_cat : M16Wo::float_cat;
+    }
+
     bool can_woa_q6k_bal_dec_hf(const sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b,
                                 const Rank& rk, int M) const noexcept {
         using namespace dsv41_graph_detail;
@@ -4344,6 +4395,33 @@ private:
         // MLA is the last reader of rk.q on this in-order queue. Top-k reads rk.qr.
         auto* attn_hf = mla_packed ? reinterpret_cast<sycl::half*>(rk.attn) : reinterpret_cast<sycl::half*>(rk.q);
         static_assert(kOGroups == pf::kWoaGroups && kOGroupIn == pf::kWoaK && kOLora == pf::kWoaN);
+        if (const auto plan = plan_m16_wo(q, wo_a, wo_b, rk, M, mla_packed); plan != M16Wo::unavailable) {
+            namespace m16 = dsv41_unsloth_bal_m16;
+            auto* xf = mla_packed ? nullptr : attn;
+            auto* xh = mla_packed ? attn_hf : nullptr;
+            auto* yf = plan == M16Wo::float_cat ? cat : nullptr;
+            auto* yh = plan == M16Wo::half_cat ? reinterpret_cast<sycl::half*>(cat) : nullptr;
+            const bool done = wo_a.type == GGML_Q8_0_P
+                ? m16::try_launch_q8p_strided_wo_a_m16_hf(q, wo_a.type, wo_a.ptr, xf, xh, yf, yh, M)
+                : m16::try_launch_q6k_xmx_strided_wo_a_m16_hf(q, wo_a.type, wo_a.ptr, xf, xh, yf, yh, M);
+            if (!done) throw std::logic_error("DeepSeek41: validated M16 wo_a declined");
+            if (yf) {
+                project_bf16_scratch(q, rk, wo_b, cat, out, M);
+            } else {
+                const bool projected = wo_b.type == GGML_Q8_0_P
+                    ? m16::try_launch_q8p_gemm_m16_nt2(q, wo_b.type, wo_b.ptr, nullptr, yh, out, nullptr, M, kEmbd, kOCat)
+                    : m16::try_launch_q6k_xmx_gemm_m16_nt1(q, wo_b.type, wo_b.ptr, nullptr, yh, out, M, kEmbd, kOCat);
+                if (!projected) throw std::logic_error("DeepSeek41: validated M16 wo_b declined");
+            }
+            return;
+        }
+        if (mla_packed && can_woa_q8p_wide_hf(q, wo_a, rk, M)) {
+            if (!dsv41_unsloth_bal_v3::try_launch_q8p_strided_wo_a_hf(
+                    q, wo_a.type, wo_a.ptr, attn_hf, cat, nullptr, M))
+                throw std::logic_error("DeepSeek41: validated wide Q8 wo_a declined");
+            project_bf16_scratch(q, rk, wo_b, cat, out, M);
+            return;
+        }
         if (mla_packed && can_woa_q5k_dec_hf(wo_a, M)) {
             if (!pf::try_launch_dsv41_q5k_grouped_woa_decode_hf(
                     q, wo_a.ptr, attn_hf, rk.attn + size_t(M) * (kQDim / 2), cat, M, q5k_decode_exact_order_))
@@ -4722,18 +4800,39 @@ private:
         dsv41_attn::scale_f32(q, rk.iw, size_t(M) * kIdxHeads, 1.0f / std::sqrt(float(kIdxDim * kIdxHeads)));
         const bool pick = b.cand_source;
         if (wide_step_active_) {
+            dsv41_attn::WideTopkSlots slots{};
+            bool batched = false;
+            if (wide_attn_batch_ && M >= 1 && M <= kWide &&
+                rk.sel_cap >= dsv41_attn::select_scratch_floats_needed(M)) {
+                for (int m = 0; m < M; ++m) {
+                    slots.comp_rows_f16[m] = comp_rows_for_slot(b, wide_row_slots_[m]);
+                    slots.pos[m] = wide_row_pos_[m];
+                    slots.n_comp[m] = b.ratio ? (slots.pos[m] + 1) / b.ratio : 0;
+                    slots.topk_out[m] = topk_rows[b.il] + size_t(m) * kTopKRows;
+                    if (pick) {
+                        slots.cand_out[m] = rk.cand + size_t(m) * kCandTopKBlocks;
+                    } else if (b.il > kCandSource && wide_k_blk_[m] > 0) {
+                        slots.cand_in[m] = rk.cand + size_t(m) * kCandTopKBlocks;
+                        slots.k_blk_in[m] = wide_k_blk_[m];
+                    }
+                }
+                batched = dsv41_attn::select_lightning_topk_wide(
+                    q, slots, rk.iq, rk.iw, M, b.ratio, pick, rk.sel_scores, rk.sel_cap, rk.sel_idx, rk.sel_cap,
+                    kTopKRows, kCandBlock, kCandTopKBlocks, fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_);
+            }
             bool any_candidates = false;
             for (int m = 0; m < M; ++m) {
-                const int s = wide_row_slots_[m];
-                const bool use = !pick && b.il > kCandSource && wide_k_blk_[m] > 0;
-                int32_t* cand = (pick || use) ? rk.cand + size_t(m) * kCandTopKBlocks : nullptr;
-                int k_blk_out = 0, ks = 0;
-                dsv41_attn::select_lightning_topk(
-                    q, comp_rows_for_slot(b, s), rk.iq + size_t(m) * kIdxQ, rk.iw + size_t(m) * kIdxHeads,
-                    wide_row_pos_[m], 1, b.ratio, pick, use ? cand : nullptr, use ? wide_k_blk_[m] : 0,
-                    pick ? cand : nullptr, k_blk_out, topk_rows[b.il] + size_t(m) * kTopKRows, ks,
-                    rk.sel_scores, rk.sel_cap, rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks,
-                    fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_);
+                int k_blk_out = slots.k_blk_out[m], ks = slots.k_sel_out[m];
+                if (!batched) {
+                    const bool use = !pick && b.il > kCandSource && wide_k_blk_[m] > 0;
+                    int32_t* cand = (pick || use) ? rk.cand + size_t(m) * kCandTopKBlocks : nullptr;
+                    dsv41_attn::select_lightning_topk(
+                        q, comp_rows_for_slot(b, wide_row_slots_[m]), rk.iq + size_t(m) * kIdxQ, rk.iw + size_t(m) * kIdxHeads,
+                        wide_row_pos_[m], 1, b.ratio, pick, use ? cand : nullptr, use ? wide_k_blk_[m] : 0,
+                        pick ? cand : nullptr, k_blk_out, topk_rows[b.il] + size_t(m) * kTopKRows, ks,
+                        rk.sel_scores, rk.sel_cap, rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks,
+                        fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_);
+                }
                 if (ks < 0 || ks > kTopKRows || k_blk_out < 0 || k_blk_out > kCandTopKBlocks)
                     throw std::runtime_error("DeepSeek41: invalid wide lightning selection width");
                 wide_k_sel_[b.il][m] = ks;
@@ -4836,19 +4935,22 @@ private:
                                     b.wkv.row_bytes == ggml_row_bytes(GGML_Q8_0, kEmbd) &&
                                     dsv41_lossless_q8_0::try_launch_dsv41_lossless_dual_qkv_q8_0(
                                         q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M);
-        const bool bal_dual_qkv_q8p = balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
-                                      unsloth_bal_decode_ && M >= 1 && M <= 8 &&
-                                      b.wq_a.type == GGML_Q8_0_P && b.wkv.type == GGML_Q8_0_P &&
-                                      dsv41_unsloth_bal::try_launch_q8p_dual_qkv(
-                                          q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
-                                          rk.kv_raw, M, kQLora, kHeadDim, kEmbd);
-        const bool bal_dual_qkv_q6k_xmx = !bal_dual_qkv_q8p && unsloth_bal_dec_v2_ && balanced_mode_ &&
-                                          balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ &&
-                                          M >= 1 && M <= 8 &&
-                                          b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
-                                          dsv41_unsloth_bal::try_launch_q6k_xmx_dual_qkv(
-                                              q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
-                                              rk.kv_raw, M, kQLora, kHeadDim, kEmbd);
+        namespace m16 = dsv41_unsloth_bal_m16;
+        const bool bal_m16 = use_bal_m16(M);
+        const bool bal_m8 = M >= 1 && M <= 8 && balanced_mode_ && balanced_dense_dpas_ &&
+                            dense_xmx_packed_ && unsloth_bal_decode_;
+        const bool bal_dual_qkv_q8p = b.wq_a.type == GGML_Q8_0_P && b.wkv.type == GGML_Q8_0_P &&
+            (bal_m16 ? m16::try_launch_q8p_dual_qkv_m16(
+                           q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M)
+                     : bal_m8 && dsv41_unsloth_bal::try_launch_q8p_dual_qkv(
+                           q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
+                           rk.kv_raw, M, kQLora, kHeadDim, kEmbd));
+        const bool bal_dual_qkv_q6k_xmx = b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
+            (bal_m16 ? m16::try_launch_q6k_xmx_dual_qkv_m16(
+                           q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M)
+                     : bal_m8 && unsloth_bal_dec_v2_ && dsv41_unsloth_bal::try_launch_q6k_xmx_dual_qkv(
+                           q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
+                           rk.kv_raw, M, kQLora, kHeadDim, kEmbd));
         const bool raw_dual_qkv_q6k = !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 &&
                                       !bal_dual_qkv_q8p && !bal_dual_qkv_q6k_xmx &&
                                       can_raw_q6k_decode(M) && rk.q5k_hf &&
@@ -5018,7 +5120,15 @@ private:
             b.wq_b.type == GGML_Q8_0_P &&
             dsv41_unsloth_bal::try_launch_q8p_wqb_rope(
                 q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos);
-        if (wqb_rope_eligible) {
+        // The in-order queue finishes RoPE's [M,64] table before wo_a reuses rk.cat.
+        const bool m16_rope = bal_m16 &&
+            (m16::try_launch_q8p_wqb_rope_m16(
+                 q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos) ||
+             m16::try_launch_q6k_xmx_wqb_rope_m16(
+                 q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos));
+        if (m16_rope || bal_wqb_q6k_xmx_rope || bal_wqb_q8p_dec_rope) {
+            // Fused wq_b + RoPE already wrote rotated rk.q.
+        } else if (wqb_rope_eligible) {
             // rk.cat is idle until project_attn_out and holds the [M, 64] RoPE table.
             if (!dsv41_qkv_v6::try_launch_dsv41_q5k_wqb_rope_prefill_v6(
                     q, b.wq_b.ptr, rk.q5k_hf, rk.q, rk.cat, pos0, M, b.ratio, b.wq_b.N, b.wq_b.K))
@@ -5028,8 +5138,6 @@ private:
             if (!dsv41_q6k_qkv_v6::try_launch_dsv41_q6k_wqb_rope_prefill_v6(
                     q, b.wq_b.ptr, rk.q5k_hf, rk.q, rk.cat, pos0, M, b.ratio, b.wq_b.N, b.wq_b.K))
                 throw std::logic_error("DSV41 Q6_K wq_b RoPE V6 rejected validated inputs");
-        } else if (bal_wqb_q6k_xmx_rope || bal_wqb_q8p_dec_rope) {
-            // Fused wq_b + RoPE already wrote rotated rk.q.
         } else if (wqb_q8p_pf_rope) {
             if (!qkv_fused || !qr_hf_out)
                 dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, qr_p, size_t(M) * kQLora);
@@ -5086,8 +5194,11 @@ private:
         const bool bal_mla_dpas = balanced_mode_ && balanced_mla_dpas_;
         const auto pick_mla_packed = [&] {
             return mla_fused_q5k_pack_ &&
-                   dsv41_attn::dpas_detail::supports_fused_pack(dsv41_attn::dpas_detail::resolve_variant(mla_variant, M)) &&
-                   (can_woa_q5k_pf(b.wo_a, M) || can_woa_q5k_dec_hf(b.wo_a, M) ||
+                   dsv41_attn::dpas_detail::supports_fused_pack(
+                       dsv41_attn::dpas_detail::resolve_variant(mla_variant, wide_step_active_ ? 1 : M)) &&
+                   (plan_m16_wo(q, b.wo_a, b.wo_b, rk, M, true) != M16Wo::unavailable ||
+                    can_woa_q8p_wide_hf(q, b.wo_a, rk, M) ||
+                    can_woa_q5k_pf(b.wo_a, M) || can_woa_q5k_dec_hf(b.wo_a, M) ||
                     can_woa_q6k_v6_pf(q, b.wo_a, rk, true, M) ||
                     can_woa_q6k_bal_dec_hf(q, b.wo_a, b.wo_b, rk, M) ||
                     can_woa_q8p_pf(b.wo_a, b.wo_b, rk, true, M));
@@ -5098,8 +5209,33 @@ private:
                                dsv41_attn::dpas_detail::tree_dpas_supported(
                                    dsv41_attn::dpas_detail::resolve_variant(mla_variant, M));
         if (wide_step_active_) {
-            // Only the attention operation is per sequence. Keep FP32 output contiguous for the batched wo.
-            for (int m = 0; m < M; ++m) {
+            const bool hgroup = lossless_mla_hgroup_ && !dense_xmx_packed_ && row_invariant;
+            bool batched = false;
+            if (wide_attn_batch_ && M >= 1 && M <= kWide) {
+                dsv41_attn::WideAttnSlots slots{};
+                for (int m = 0; m < M; ++m) {
+                    const int s = wide_row_slots_[m], p = wide_row_pos_[m];
+                    slots.ring_f16[m] = slot_windows_[s][b.il].ring_f16;
+                    slots.comp_rows_f16[m] = b.ratio ? comp_rows_for_slot(b, s) : nullptr;
+                    slots.pos[m] = p;
+                    slots.prev[m] = std::min(p, kSwa - 1);
+                    slots.k_sel[m] = b.ratio ? wide_k_sel_[b.topk_src][m] : 0;
+                    slots.n_comp[m] = b.ratio ? (p + 1) / b.ratio : 0;
+                }
+                if (bal_mla_dpas) {
+                    const bool pack = pick_mla_packed();
+                    batched = dsv41_attn::attend_and_update_window_dpas_wide(
+                        q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio, rk.win_scratch,
+                        pack ? nullptr : rk.attn, mla_variant, pack ? reinterpret_cast<sycl::half*>(rk.attn) : nullptr,
+                        pack ? rk.attn + size_t(M) * (kQDim / 2) : nullptr, &rk.mla_splitk_ws, mla_splitk_);
+                    mla_packed = batched && pack;
+                } else {
+                    batched = dsv41_attn::attend_and_update_window_tiled_wide(
+                        q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio, rk.win_scratch, rk.attn,
+                        hgroup, fast_rope_, lossless_fuse_derope_);
+                }
+            }
+            if (!batched) for (int m = 0; m < M; ++m) {
                 const int s = wide_row_slots_[m], p = wide_row_pos_[m];
                 auto& win = slot_windows_[s][b.il];
                 const auto* rows = b.ratio ? comp_rows_for_slot(b, s) : nullptr;
@@ -5115,7 +5251,7 @@ private:
                 else
                     dsv41_attn::attend_and_update_window_tiled(
                         q, win, query, kv, b.attn_sinks, rows, selected, count, p, 1, b.ratio,
-                        rk.win_scratch, out, lossless_mla_hgroup_ && !dense_xmx_packed_ && row_invariant,
+                        rk.win_scratch, out, hgroup,
                         fast_rope_, lossless_fuse_derope_);
             }
         } else if (tree_dpas) {
@@ -6064,6 +6200,21 @@ private:
                 dsv41_lossless_q8_0::try_launch_dsv41_lossless_dual_shexp_q8_0(
                     q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a, b.clamp_shexp, M, kFf, kEmbd)) {
                 project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
+                profile_end(q, bp_.shexp_s);
+                return;
+            }
+            // sh_a has M * kFf floats of separate storage. Only write halves
+            // when the following sh_down can consume them on this same queue.
+            namespace m16 = dsv41_unsloth_bal_m16;
+            auto* sh_hf = reinterpret_cast<sycl::half*>(rk.sh_a);
+            if (use_bal_m16(M) && b.sh_down.K == kFf && b.sh_down.N == kEmbd &&
+                m16::can_launch_q8p_gemm_m16_nt2(
+                    q, b.sh_down.type, b.sh_down.ptr, nullptr, sh_hf, rk.sh_out, nullptr, M, kEmbd, kFf) &&
+                m16::try_launch_q8p_dual_shexp_swiglu_m16_hf(
+                    q, b.sh_gate.type, b.sh_up.type, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, sh_hf, b.clamp_shexp, M)) {
+                if (!m16::try_launch_q8p_gemm_m16_nt2(
+                        q, b.sh_down.type, b.sh_down.ptr, nullptr, sh_hf, rk.sh_out, nullptr, M, kEmbd, kFf))
+                    throw std::logic_error("DeepSeek41: validated M16 sh_down declined");
                 profile_end(q, bp_.shexp_s);
                 return;
             }

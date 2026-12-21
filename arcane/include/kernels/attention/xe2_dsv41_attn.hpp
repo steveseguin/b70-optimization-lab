@@ -78,7 +78,8 @@ inline F32Path validate_matmul_f32(const float* W, const float* X, float* Y, int
     check_buffers({{Y, product(M, N)}}, {{W, product(N, K)}, {X, product(M, K)},
                                         {bias, bias ? size_t(N) : 0}});
 #ifndef B70_XE_LPG
-    if (dpas_balanced && M >= 16 && K % 32 == 0 && N >= 16)
+    if (dpas_balanced && M >= 16 && K % 32 == 0 && N >= 16 &&
+        (N >= 1024 || M >= 64 || (M >= 33 && N >= 384)))
         return dpas_slm && M >= 32 && N >= 64 ? F32Path::dpas_slm_balanced : F32Path::dpas_balanced;
 #else
     (void)dpas_balanced;

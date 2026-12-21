@@ -3,9 +3,7 @@
 // travel as kernel arguments. No USM descriptor, memcpy or host wait is needed.
 #include "xe2_dsv41_attn.hpp"
 #include <utility>
-#ifdef B70_SHARED_HOST_ONLY
-namespace sycl { class half; }
-#elif !defined(B70_XE_LPG)
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
 #include "xe2_dsv41_mla_dpas.hpp"
 #endif
 
@@ -13,15 +11,32 @@ namespace b70::dsv41_attn {
 
 inline constexpr int kMaxWideSlots = 16;
 
+// Count and allocation passes use the same maximum. Wide rows have independent windows.
+inline constexpr size_t wide_window_elements(int swa, int rows, int slots, int head_dim) {
+    return std::max(size_t(swa) + size_t(rows), size_t(slots) * size_t(swa)) * size_t(head_dim);
+}
+
+inline constexpr int wide_min_chunk(int base, int slots) {
+    return std::max(base, slots);
+}
+
+// Host-only descriptors never dereference these pointers. Declaring a
+// sycl::half class would conflict with the SYCL implementation's alias.
+#ifdef B70_SHARED_HOST_ONLY
+using WideHalf = void;
+#else
+using WideHalf = sycl::half;
+#endif
+
 struct WideAttnSlots {
-    sycl::half* ring_f16[kMaxWideSlots]{};
-    const sycl::half* comp_rows_f16[kMaxWideSlots]{};
+    WideHalf* ring_f16[kMaxWideSlots]{};
+    const WideHalf* comp_rows_f16[kMaxWideSlots]{};
     int32_t pos[kMaxWideSlots]{}, prev[kMaxWideSlots]{};
     int32_t k_sel[kMaxWideSlots]{}, n_comp[kMaxWideSlots]{};
 };
 
 struct WideTopkSlots {
-    const sycl::half* comp_rows_f16[kMaxWideSlots]{};
+    const WideHalf* comp_rows_f16[kMaxWideSlots]{};
     const int32_t* cand_in[kMaxWideSlots]{};
     int32_t* cand_out[kMaxWideSlots]{};
     int32_t* topk_out[kMaxWideSlots]{};
