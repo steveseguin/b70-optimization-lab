@@ -11,6 +11,64 @@
 //   - Full 1x / 2x / 4x Tensor Parallelism (including n_kv_heads=2 pair-replication on TP=4 & vocab-sharded lm_head!)
 //   - Built-in Layer-40 MTP Speculative Drafting (--mtp 0..3, default 2 when blk.40 present) with exact state rollback
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace b70::wide_ple {
+
+// Keep the n-gram context across the split between committed history and drafts.
+inline int suffix_window(int32_t* win, const int32_t* history, int pos, const int32_t* tokens,
+                         int count, int first, int ngram) {
+    const int pre = std::min(pos + first, ngram - 1);
+    for (int i = 0; i < pre; ++i) {
+        const int preceding = first - pre + i;
+        win[i] = preceding < 0 ? history[pos + preceding] : tokens[preceding];
+    }
+    std::memcpy(win + pre, tokens + first, sizeof(int32_t) * static_cast<size_t>(count - first));
+    return pre;
+}
+
+// Packed order depends on the output budget alone, even for slots that cannot propose.
+template<class Emit>
+int pack_anchors(const int32_t* max_new, int B, Emit emit) {
+    int count = 0;
+    for (int b = 0; b < B; ++b)
+        if (max_new[b] > 0) emit(b, count++);
+    return count;
+}
+
+// Each destination is at or to the right of its packed source. Expand from the
+// end so a long early draft cannot overwrite a later slot's unread anchor.
+template<class T>
+void scatter_anchors(T* buf, size_t width, const int* offsets, int B, int count) {
+    for (int b = B - 1; b >= 0; --b) {
+        if (offsets[b] == offsets[b + 1]) continue;
+        const int src = --count, dst = offsets[b];
+        if (src != dst) std::memcpy(buf + dst * width, buf + src * width, width * sizeof(T));
+    }
+}
+
+// Partition just the draft heads across workers, emitting ranges in final buffer order.
+template<class Emit>
+void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, int parts, Emit emit) {
+    const int total = (offsets[B] - anchors) * heads;
+    int lo = total * part / parts, hi = total * (part + 1) / parts;
+    if (lo == hi) return;
+    for (int b = 0; b < B && hi > 0; ++b) {
+        const int start = (offsets[b] + 1) * heads;
+        const int span = offsets[b + 1] * heads - start;
+        if (span <= 0) continue;
+        if (lo < span) emit(start + std::max(lo, 0), start + std::min(hi, span));
+        lo -= span;
+        hi -= span;
+    }
+}
+
+} // namespace b70::wide_ple
+
+#ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
 #include "qwen4_dflash2.hpp"
 #include "qwen4_vmm_preflight.hpp"
@@ -48,14 +106,12 @@
 #include "xe2_vmm_kv.hpp"
 #endif
 
-#include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -9089,17 +9145,12 @@ private:
         );
     }
 
-    // TP1 MTP overlap only: hash the unsubmitted suffix, using the preceding draft tokens when needed.
+    // Hash the unsubmitted suffix, using the anchor and preceding draft tokens when needed.
     void compute_ple_rows_suffix(int pos0, const int32_t* tokens, int M, int32_t* out_rows,
-                                int first_tok) const {
-        const auto& hist0 = slot_token_history[0];
-        const int pre_len = std::min(pos0 + first_tok, cfg.ple_ngram_size - 1);
+                                int first_tok, int slot = 0) const {
         int32_t win[MAX_PREFILL_CHUNK_1X + 8];
-        for (int i = 0; i < pre_len; ++i) {
-            const int preceding = first_tok - pre_len + i;
-            win[i] = preceding < 0 ? hist0[static_cast<size_t>(pos0 + preceding)] : tokens[preceding];
-        }
-        std::memcpy(win + pre_len, tokens + first_tok, sizeof(int32_t) * static_cast<size_t>(M - first_tok));
+        const int pre_len = wide_ple::suffix_window(win, slot_token_history[slot].data(), pos0, tokens,
+                                                   M, first_tok, cfg.ple_ngram_size);
         ple_compute_ngram_rows(
             win, pre_len, M - first_tok,
             cfg.ple_ngram_size, cfg.ple_heads_per_ngram, cfg.ple_eos_token_id,
@@ -11082,12 +11133,75 @@ private:
         }
     };
 
+    // Own both phases until the target consumes the suffix. The draft can throw
+    // before offsets exist, and the trunk can throw before the first PLE layer.
+    struct WidePleReads {
+        Qwen4Graph& g;
+        int B;
+        int anchors = 0;
+        const int* offsets = nullptr;
+        PleUringGuard ring{g.ple_uring};
+        bool pool = false;
+
+        ~WidePleReads() noexcept {
+            if (pool) {
+                try { g.ple_pool.wait_async(); } catch (...) {}
+            }
+        }
+
+        void finish() {
+            if (pool) g.ple_pool.wait_async();
+            if (ring.armed) g.ple_uring.finish_pending(&g);
+            pool = false;
+            ring.disarm();
+        }
+
+        template<class Emit>
+        void ranges(int part, int parts, Emit emit) const {
+            const int heads = g.cfg.ple_n_heads;
+            if (offsets) {
+                wide_ple::suffix_ranges(offsets, B, anchors, heads, part, parts, emit);
+            } else {
+                const int n = anchors * heads;
+                emit(n * part / parts, n * (part + 1) / parts);
+            }
+        }
+
+        static void gather(void* raw, int part, int parts) {
+            auto& reads = *static_cast<WidePleReads*>(raw);
+            auto& g = reads.g;
+            reads.ranges(part, parts, [&](int lo, int hi) {
+                PLETaskCtx tc;
+                tc.set(&g, g.ple_rows_buf.data(), lo, hi, g.ple_use_pread ? g.ple_fadvise : g.ple_madvise,
+                       g.ple_use_pread, g.ple_madvise && hi - lo > 16 && g.ple_owned_file != nullptr);
+                ple_task_thunk(&tc, 0, 1);
+            });
+        }
+
+        void start(const int* final_offsets = nullptr) {
+            offsets = final_offsets;
+            const int tokens = offsets ? offsets[B] - anchors : anchors;
+            if (!tokens) return;
+            // Avoid a synchronous mid-submit ring flush on large verify batches.
+            if (g.ple_uring.enabled &&
+                (g.ple_pool.n_bg == 0 || tokens * g.cfg.ple_n_heads <= PLEUringReader::MAX_PENDING)) {
+                ring.armed = true;
+                ranges(0, 1, [&](int lo, int hi) {
+                    g.ple_uring.submit_range(&g, g.ple_rows_buf.data(), lo, hi);
+                });
+            } else {
+                pool = true;
+                g.ple_pool.start_async(&gather, this, g.ple_pool.n_bg);
+            }
+        }
+    };
+
     // PLE row IDs are ready before entry. QSA consumes logical positions, while recurrent
     // layers consume contiguous same-slot runs and retain their intermediate ring states.
     template<class BeforeHead, class AfterHead>
     void run_wide_target(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
                          int B, int32_t* out_next_tokens, BeforeHead&& before_head, AfterHead&& after_head,
-                         bool skip_head = false) {
+                         bool skip_head = false, WidePleReads* prefetched = nullptr) {
         int avg_pos = 0;
         for (int i = 0; i < B; ++i) avg_pos += pos_arr[i];
         avg_pos /= B;
@@ -11095,7 +11209,13 @@ private:
 
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
         bool async_ple_started = false;
-        if (has_ple) {
+        int ple_row_start = 0;
+        if (prefetched) {
+            // The upload still covers every row. Never run an inline gather over anchors.
+            ple_row_start = B * cfg.ple_n_heads;
+            if (!defer_ple_to_l0) prefetched->finish();
+            async_ple_started = prefetched->pool;
+        } else if (has_ple) {
             for (int r = 0; r < tp; ++r) sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
             const int n_ple_rows = B * cfg.ple_n_heads;
             if (defer_ple_to_l0 && ple_pool.n_bg > 0 && (tp == 1 || B >= 16)) {
@@ -11114,9 +11234,20 @@ private:
         allreduce.run_parallel([&](int r) {
             {
                 ::b70::VerifyScope exact(wide_spec_layout());
-                run_trunk_layers_rank(r, tokens, B, avg_pos, /*save_snaps=*/false,
-                                      has_ple ? ple_rows_buf.data() : nullptr, !async_ple_started,
-                                      async_ple_started, slots, pos_arr, /*wide=*/true);
+                if (prefetched && prefetched->ring.armed) {
+                    // External gather hook runs on rank zero. TP peers wait at the
+                    // trunk barrier and each upload the completed buffer there.
+                    auto finish = [&]() {
+                        if (tp > 1) ple_uring.finish_pending(this);
+                        else finish_tp1_uring_ple_l0(size_t(B) * ple_emb_dim * sizeof(float), false);
+                    };
+                    run_trunk_layers_rank_impl(r, tokens, B, avg_pos, false, nullptr, true, false,
+                                               finish, slots, pos_arr, /*wide=*/true);
+                } else {
+                    run_trunk_layers_rank(r, tokens, B, avg_pos, /*save_snaps=*/false,
+                                          has_ple ? ple_rows_buf.data() : nullptr, !async_ple_started,
+                                          async_ple_started, slots, pos_arr, /*wide=*/true, ple_row_start);
+                }
             }
             before_head(r);
             if (skip_head) {
@@ -11517,6 +11648,20 @@ public:
                 depths[b] = std::min(mtp_draft, budget);
             }
         }
+        static const bool prefetch_on = env_flag("B70_QWEN4_WIDE_DF2_PLE_PREFETCH", true);
+        const bool prefetch = prefetch_on && has_ple && !ple_vram_on && (ple_pool.n_bg > 0 || ple_uring.enabled);
+        WidePleReads reads{*this, B};
+        if (prefetch) {
+            reads.anchors = wide_ple::pack_anchors(max_new, B, [&](int b, int packed) {
+                compute_ple_rows_window(positions[b], cur_tokens + b, 1,
+                                        ple_rows_buf.data() + packed * cfg.ple_n_heads, slots[b]);
+            });
+            if (reads.anchors) {
+                // Cache hits can write host staging immediately on submission.
+                for (int r = 0; r < tp; ++r) sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
+                reads.start();
+            }
+        }
         if (dflash && n_df2_act > 0) {
             if (n_df2_act == 1 || !wide_df2_batch_on) {
                 for (int j = 0; j < n_df2_act; ++j) {
@@ -11583,10 +11728,25 @@ public:
 
         const double verify_t0 = profile.owns ? now_s() : 0.0;
         if (profile.owns) active_prof->add_host(dflash ? "df2_draft" : "mtp_draft", (verify_t0 - draft_t0) * 1e3);
-        for (int b = 0; has_ple && b < B; ++b) {
-            if (max_new[b] == 0) continue;
-            compute_ple_rows_window(positions[b], tokens.data() + offsets[b], depths[b] + 1,
-                                    ple_rows_buf.data() + offsets[b] * cfg.ple_n_heads, slots[b]);
+        if (prefetch) {
+            // Workers may still be reading the packed IDs and writing the packed embeddings.
+            const double wait_t0 = profile.owns ? now_s() : 0.0;
+            reads.finish();
+            wide_ple::scatter_anchors(ple_rows_buf.data(), cfg.ple_n_heads, offsets.data(), B, reads.anchors);
+            wide_ple::scatter_anchors(ple_host_buf.data(), ple_emb_dim, offsets.data(), B, reads.anchors);
+            if (profile.owns) active_prof->add_host("ple_anchor_wait", (now_s() - wait_t0) * 1e3);
+            for (int b = 0; b < B; ++b) {
+                if (!depths[b]) continue;
+                compute_ple_rows_suffix(positions[b], tokens.data() + offsets[b], depths[b] + 1,
+                                        ple_rows_buf.data() + offsets[b] * cfg.ple_n_heads, 1, slots[b]);
+            }
+            reads.start(offsets.data());
+        } else {
+            for (int b = 0; has_ple && b < B; ++b) {
+                if (max_new[b] == 0) continue;
+                compute_ple_rows_window(positions[b], tokens.data() + offsets[b], depths[b] + 1,
+                                        ple_rows_buf.data() + offsets[b] * cfg.ple_n_heads, slots[b]);
+            }
         }
         run_wide_target(tokens.data(), row_slots.data(), row_pos.data(), rows, predicted.data(),
                         [](int) {}, [&](int r, const int32_t* target) {
@@ -11608,7 +11768,7 @@ public:
                     active_prof->add_host(dflash ? "df2_commit" : "mtp_resync", (now_s() - replay_t0) * 1e3);
                 }
             }
-        });
+        }, /*skip_head=*/false, prefetch ? &reads : nullptr);
         int emitted = 0;
         for (int b = 0; b < B; ++b) {
             if (max_new[b] == 0) continue;
@@ -12765,3 +12925,4 @@ private:
 };
 
 } // namespace b70
+#endif // !B70_SHARED_HOST_ONLY
