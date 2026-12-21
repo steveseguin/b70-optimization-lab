@@ -50,6 +50,8 @@ KNOWN = {
         "Keep the Qwen4 wide prefix-cache bridge header host-only (<cstdint> only).",
     (MAIN, MAIN, MODELS + "dsv41_wide_cache_api.hpp"):
         "Keep the DeepSeek-V4.1 wide prefix-cache bridge header host-only (<cstdint> only).",
+    (MAIN, MAIN, MODELS + "inkling2_wide_cache_api.hpp"):
+        "Keep the Inkling-2 wide prefix-cache bridge header host-only (<cstdint> only).",
 }
 
 # Preserve quoted include operands and protect comment markers in literals.

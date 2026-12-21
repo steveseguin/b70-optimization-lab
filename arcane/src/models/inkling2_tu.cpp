@@ -6,6 +6,7 @@
 #include "model_factories.hpp"
 #include "inkling2_graph.hpp"
 #include "inkling2_wide.hpp"
+#include "inkling2_wide_cache_api.hpp"
 #include "../../tools/b70_cli_args.hpp"
 #include "platform.hpp"
 
@@ -26,6 +27,18 @@
 #include <unistd.h>
 
 namespace b70 {
+
+bool inkling2_supports_wide_prefix_cache(const ModelGraphBase* g) noexcept {
+    const auto* graph = dynamic_cast<const Inkling2WideGraph*>(g);
+    return graph && graph->supports_wide_prefix_cache();
+}
+
+bool inkling2_restore_wide_slot_prefix(ModelGraphBase* g, int slot, const int32_t* tokens, int n,
+                                       int lcp_hint, int& out_restored, int& out_lcp_target) {
+    auto* graph = dynamic_cast<Inkling2WideGraph*>(g);
+    return graph && graph->restore_wide_slot_prefix(slot, tokens, n, lcp_hint, out_restored, out_lcp_target);
+}
+
 namespace {
 // ---- Native Inkling-2-Mini (Wave-8V) -----------------------------------------------------------------------------
 // Directory of this executable ("" if unknown).
@@ -148,14 +161,16 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
     }
     std::string extra;
     if (wide && (!vision_path.empty() || !cache_load.empty() || !cache_save.empty()))
-        throw std::runtime_error("native Inkling-2 wide decoding has no image encoder or prefix cache; use --slots 1");
+        throw std::runtime_error("native Inkling-2 wide decoding has no image encoder or on-disk prefix cache; use --slots 1");
     if (wide) {
         if (devices.size() != 1)
             throw std::runtime_error("native Inkling-2 wide decoding runs on one card (got " +
                                      std::to_string(devices.size()) + "); use --cards 0,1 / 0,1,2,3 with --slots 1 for TP");
         if (!draft_path.empty())
             throw std::runtime_error("native Inkling-2 wide decoding has no DFlash-2 drafter; drop --draft or use --slots 1");
-        graph = std::make_unique<Inkling2WideGraph>(path, devices[0], max_ctx, slots);
+        auto w = std::make_unique<Inkling2WideGraph>(path, devices[0], max_ctx, slots);
+        if (w->nvfp4_dpas_active()) mode = requested;
+        graph = std::move(w);
         wide_slots = graph->max_wide_slots();
         extra = " wide";
     } else {

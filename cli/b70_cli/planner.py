@@ -21,7 +21,7 @@ import urllib.request
 from collections.abc import Iterator
 from contextlib import closing
 from urllib.parse import urlsplit
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -522,15 +522,17 @@ def _maybe_native_tokenizer_helper(engine_bin: Path, server_py: Path, tok_arg: s
 # A binary without them runs Inkling-2 lossless whatever --mode says (it warns "--mode/--kv ignored").
 _INK_TP_SUMS_MARKERS = (b"INK_TP_EXACT=1 keeps exact sums",)
 _INK_NVFP4_DPAS_MARKERS = (b"nvfp4_dpas=", b"INK_NVFP4_DPAS_NONLOSSLESS must be 0 or 1")
+_INK_WIDE_DPAS_MARKER = b"FP16 DPAS enabled for wide NVFP4 experts"  # Wave-25F
 
 
 def inkling_engine_mode_support(engine_bin: Path) -> dict[str, bool]:
-    """Which Inkling-2 non-lossless paths a bundled engine binary implements: {"tp": ..., "one_card": ...}."""
-    found = {"tp": False, "one_card": False}
+    """Which Inkling-2 non-lossless paths a bundled engine binary implements."""
+    found = {"tp": False, "one_card": False, "wide": False}
     try:
         with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
             found["tp"] = any(image.find(m) >= 0 for m in _INK_TP_SUMS_MARKERS)
             found["one_card"] = any(image.find(m) >= 0 for m in _INK_NVFP4_DPAS_MARKERS)
+            found["wide"] = image.find(_INK_WIDE_DPAS_MARKER) >= 0
     except (OSError, ValueError):  # unreadable, or empty (mmap of 0 bytes)
         pass
     return found
@@ -703,7 +705,8 @@ def _negotiate_inkling_native_quality(
                              "or speed; unset it for lossless.")
         return quality, None
     exact = os.environ.get("INK_TP_EXACT")
-    if wide:
+    # Earlier bundles can advertise both qualities for single-sequence workers only.
+    if wide and not inkling_engine_mode_support(engine_bin)["wide"]:
         reason = "native Inkling-2 wide decoding (--slots > 1) has no non-lossless path"
     elif tp and os.environ.get("INK_TP_REPLICATED") == "1":
         reason = "INK_TP_REPLICATED=1 disables sharded partial TP sums"
@@ -717,6 +720,10 @@ def _negotiate_inkling_native_quality(
         reason = "INK_NVFP4_DPAS_NONLOSSLESS=0 disables one-card non-lossless NVFP4 DPAS"
     elif not tp and os.environ.get("B70_INKLING_NV_COMPACT") == "0":
         reason = "B70_INKLING_NV_COMPACT=0 disables the compact NVFP4 path required by one-card DPAS"
+    elif wide and opts.ctx_per_session < 2:
+        reason = "native Inkling-2 wide decoding requires at least 2 context positions for NVFP4 DPAS"
+    elif wide:
+        return quality, None
     else:
         need = "tp" if tp else "one_card"
         if _manifest_declares_inkling_quality(manifest, quality) or inkling_engine_mode_support(engine_bin)[need]:
@@ -1054,8 +1061,7 @@ class Inkling2Adapter:
         quality_warning: str | None = None
         effective_quality = opts.quality
         if native_serve and opts.quality != "lossless":
-            # Wave-15F/15L: the native engine's balanced/speed arithmetic depends on the topology (partial TP sums on
-            # 2/4 cards, NVFP4 FP16 DPAS on one card, nothing on the wide worker). _plan_universal negotiates it.
+            # _plan_universal checks native TP, single-sequence and wide arithmetic independently.
             pass
         elif not q_info.get("supported", False):
             if opts.strict_quality:
@@ -1368,6 +1374,13 @@ class Inkling2Adapter:
                 cmd += ["--on-card", str(wrapper)]
         draft_path: str | None = None
         notes: list[str] = []
+        # An explicit multi-slot Balanced/Speed request selects the one-card wide worker even
+        # with the default profile. Keep explicit replica groups and multi-card plans opt-in.
+        if (opts.profile == "single" and opts.quality != "lossless" and (opts.slots or 0) > 1
+                and opts.replicas == 1 and not opts.replica_cards):
+            selected = select_cards(opts, free_cards, opts.profile, opts.ctx)
+            if len(selected) == 1:
+                opts = replace(opts, profile="concurrent", cards=selected, ctx_per_session=opts.ctx or opts.ctx_per_session)
         if opts.profile != "concurrent" and (
             (opts.slots is not None and opts.slots > 1) or opts.replicas > 1 or opts.replica_cards
         ):
@@ -1483,8 +1496,9 @@ class Inkling2Adapter:
                 f"TP={len(cards)}"
             )
         else:
+            rows = "2..512" if wide else "4..8"
             fidelity_badge = (
-                f"{effective_quality.upper()} | FP16 KV | NVFP4 FP16 DPAS at 4..8 rows (can change tokens) | "
+                f"{effective_quality.upper()} | FP16 KV | NVFP4 FP16 DPAS at {rows} rows (can change tokens) | "
                 f"{drafter_label} | " + ("1xB70" if len(cards) == 1 else f"{len(cards)}xB70 DP (1xB70 each)")
             )
         if notes:

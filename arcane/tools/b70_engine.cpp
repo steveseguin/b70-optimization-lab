@@ -20,6 +20,7 @@
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "../src/models/qwen4_wide_cache_api.hpp"
 #include "../src/models/dsv41_wide_cache_api.hpp"
+#include "../src/models/inkling2_wide_cache_api.hpp"
 #include "../include/runtime/muse_spec_policy.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
@@ -271,13 +272,16 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     // WC accepted. Older parsers ignore unknown k=v tokens.
     // Wave-18N (#416): prefix_ckpt=1 -> PC save|load|delete <id> and PC purge (--prefix-cache-dir Dense workers).
     const bool wide_ok = eng.graph->supports_wide_batch() && eng.wide_slots > 1;
-    // Only the full universal worker links the Qwen4 translation unit.
+    // The Xe-LPG worker excludes these model bridges.
     auto wide_cache_ok = [&]() {
 #ifndef B70_XE_LPG
         if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
             return wide_ok && eng.graph->supports_slot_prefill() &&
                    (b70::qwen4_supports_wide_prefix_cache(eng.graph.get()) ||
                     b70::dsv41_supports_wide_prefix_cache(eng.graph.get()));
+        else if constexpr (std::is_same_v<Engine, b70::NativeInklingEngine>)
+            return wide_ok && eng.graph->supports_slot_prefill() &&
+                   b70::inkling2_supports_wide_prefix_cache(eng.graph.get());
 #endif
         return false;
     };
@@ -572,6 +576,27 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                     }
                     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                     std::printf("@@WROK %d %d %.2f\n", res.restored, res.lcp_target, ms);
+                    std::fflush(stdout);
+                } catch (const std::exception& e) {
+                    failed(e);
+                }
+            } else if constexpr (std::is_same_v<Engine, b70::NativeInklingEngine>) {
+                try {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    int restored = 0, lcp_target = 0;
+                    if (!b70::inkling2_restore_wide_slot_prefix(
+                            eng.graph.get(), slot, toks.data(), static_cast<int>(toks.size()),
+                            lcp_hint, restored, lcp_target)) {
+                        reply("@@ERR no_wide_cache");
+                        continue;
+                    }
+                    if (slot == 0 && restored > 0) {
+                        eng.cur_pos = eng.graph->current_pos();
+                        pending_tok = -1;
+                    }
+                    const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    std::printf("@@WROK %d %d %.2f\n", restored, lcp_target, ms);
                     std::fflush(stdout);
                 } catch (const std::exception& e) {
                     failed(e);
@@ -2129,11 +2154,12 @@ int main(int argc, char** argv) {
                                  "--mode balanced or speed\n");
             return 2;
         }
-        const bool ink_dpas_requested = !use_wide && ink_requested != b70::QualityMode::Lossless && dpas_override != "0";
+        const bool ink_dpas_requested = ink_requested != b70::QualityMode::Lossless && dpas_override != "0";
         const b70::QualityMode ink_mode = (ink_partial || ink_dpas_requested) ? ink_requested : b70::QualityMode::Lossless;
         // The graph additionally checks the GGUF weight layout when loading the model.
         const char* compact_env = std::getenv("B70_INKLING_NV_COMPACT");
-        const bool ink_dpas = ink_dpas_requested && max_ctx >= 4 && (cards.size() == 1 || ink_partial) &&
+        const bool ink_dpas = ink_dpas_requested && max_ctx >= (use_wide ? 2 : 4) &&
+                              (cards.size() == 1 || (!use_wide && ink_partial)) &&
                               !(compact_env && std::string_view(compact_env) == "0");
         if (use_wide && !draft_path.empty()) {
             std::fprintf(stderr, "ERROR: native Inkling-2 wide decoding has no DFlash-2 drafter; drop --draft or run "
@@ -2205,8 +2231,12 @@ int main(int argc, char** argv) {
             b70::NativeInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path,
                                          ink_spec, ink_mode, vision_path, cache_load, cache_save, serve);
             if (ink_dpas && eng.mode != b70::QualityMode::Lossless)
-                std::fprintf(stderr, "[b70_engine] mode=%s kv=f16; FP16 DPAS enabled for eligible compact NVFP4 "
-                                     "experts at 4..8 rows (can change tokens)\n", b70::quality_mode_name(eng.mode));
+                std::fprintf(stderr,
+                             use_wide ? "[b70_engine] mode=%s kv=f16; FP16 DPAS enabled for wide NVFP4 experts at 2..512 rows "
+                                        "(can change tokens)\n"
+                                      : "[b70_engine] mode=%s kv=f16; FP16 DPAS enabled for eligible compact NVFP4 "
+                                        "experts at 4..8 rows (can change tokens)\n",
+                             b70::quality_mode_name(eng.mode));
             if (const char* it = std::getenv("INK_IMAGE_TEST"); it && *it) return eng.image_test(it);
             return run_loaded(eng, tok.get());
         } catch (const std::exception& e) {

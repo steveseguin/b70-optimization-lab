@@ -927,6 +927,11 @@ jobs:
         run: |
           g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror arcane/tests/test_w25c_qwen4_wide_cache_cpu.cpp -o /tmp/test_w25c_qwen4_wide_cache_cpu
           ASAN_OPTIONS=detect_leaks=0 /tmp/test_w25c_qwen4_wide_cache_cpu
+      - name: Test Wave-25F Inkling-2-Mini wide prefix cache and LCP checkpoints on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined arcane/tests/test_w25f_inkling_wide_cache_cpu.cpp -o /tmp/test_w25f_inkling_wide_cache_cpu
+          ASAN_OPTIONS=detect_leaks=0 timeout 30 /tmp/test_w25f_inkling_wide_cache_cpu
 
   windows-engine-pipe:
     runs-on: windows-latest

@@ -3,7 +3,7 @@
 //
 // Up to 32 sequences ("slots"), each with its own position, KV history and convolution histories. A wide step advances
 // W listed sequences by one token each as W rows of one forward pass; a prompt step feeds up to `chunk` tokens of one
-// sequence. Every row is bit for bit the row a one-sequence Inkling2Graph would compute for that sequence:
+// sequence. In lossless mode every row is bit for bit the row a one-sequence Inkling2Graph would compute:
 //   - row-wise work (embedding, depth mixes, norms, loop controls, every projection, router, experts, head, arg-max) runs
 //     at M = W rows through the shared kernels, whose rows do not depend on the step's other rows (the Inkling kernel
 //     contract; a native M-row step's rows equal its one-row steps' logits, Wave-8U probe M 2..32);
@@ -22,11 +22,19 @@
 // pageable memory (no USM host allocations, no mlock). A failed step drains the queue and leaves the graph unusable
 // until init().
 
+#ifdef B70_SHARED_HOST_ONLY
+#include "../../include/runtime/xe2_host_cache.hpp"
+#include "../../include/runtime/prefix_lcp_tracker.hpp"
+#else
+#include "xe2_host_cache.hpp"
+#include "prefix_lcp_tracker.hpp"
 #include "model_sampling.hpp"
 #include "device.hpp"
 #include "xe2_depth_mix.hpp"
 #include "xe2_inkling_ops.hpp"
+#include "xe2_nvfp4_moe_dpas_wide.hpp"
 #include "xe2_swa_relpe.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -43,10 +51,113 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+namespace b70::ink_wide_cache_detail {
+
+inline bool enabled_by_default(const char* raw) {
+    if (!raw || !*raw) return true;
+    std::string mode(raw);
+    for (char &c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return mode != "0" && mode != "false" && mode != "off" && mode != "no";
+}
+
+inline int lcp_target(size_t planned, size_t restored, int n, size_t minimum, int hint,
+                      int capacity, bool enabled) noexcept {
+    if (!enabled) return 0;
+    const size_t lo = std::max(minimum, restored + PrefixLcpTracker::kMinGainTokens);
+    const size_t hi = size_t(std::min(n, capacity) - 1);
+    if (lo > hi) return 0;
+    // Learned targets already reserve the tracker's tail. A burst hint can leave just one WC row.
+    if (hint > 0) planned = std::max(planned, std::clamp(size_t(hint), lo, hi));
+    return planned >= lo && planned <= hi ? int(planned) : 0;
+}
+
+inline constexpr bool clear_lcp_on_pos0(bool armed, size_t saved) noexcept {
+    return !armed || saved > 0;
+}
+
+struct SnapshotHeader {
+    uint32_t magic = 0x494e4b57, version = 1, pos = 0, conv_bytes = 0;
+    uint64_t kv_bytes = 0;
+    std::array<uint32_t, 48> keep{};
+    bool operator==(const SnapshotHeader&) const = default;
+};
+static_assert(sizeof(SnapshotHeader) == 216);
+
+// Each application stores consecutive chunks of K rows followed by the same chunk of V rows.
+inline size_t snapshot_layout(SnapshotHeader& hdr, int pos, int tail, size_t conv_bytes, size_t kv_width) {
+    if (pos <= 0 || conv_bytes > UINT32_MAX || conv_bytes > SIZE_MAX - sizeof(hdr) ||
+        kv_width == 0 || kv_width > SIZE_MAX / (2 * sizeof(uint16_t))) return 0;
+    hdr = {};
+    hdr.pos = uint32_t(pos);
+    hdr.conv_bytes = uint32_t(conv_bytes);
+    const size_t row = kv_width * 2 * sizeof(uint16_t);
+    size_t bytes = sizeof(hdr) + conv_bytes;
+    for (size_t il = 0; il < hdr.keep.size(); ++il) {
+        const size_t keep = il % 6 == 5 ? pos : std::min(pos, tail);
+        if (keep > (SIZE_MAX - bytes) / row) return 0;
+        hdr.keep[il] = uint32_t(keep);
+        bytes += keep * row;
+    }
+    hdr.kv_bytes = bytes - sizeof(hdr) - conv_bytes;
+    return bytes;
+}
+
+inline bool valid_snapshot(const HostCacheEntry& entry, const SnapshotHeader& expected, size_t bytes) {
+    if (bytes < sizeof(expected) || entry.payload_bytes != bytes || entry.rank_blobs.size() != 1 ||
+        entry.rank_blobs[0].count != bytes || !entry.rank_blobs[0].data()) return false;
+    SnapshotHeader actual;
+    std::memcpy(&actual, entry.rank_blobs[0].data(), sizeof(actual));
+    return actual == expected;
+}
+
+#ifdef B70_SHARED_HOST_ONLY
+// Host tests use the same element mapping without the SYCL attention header.
+namespace swa_relpe { inline constexpr int RING9 = 9 * 128; }
+#endif
+static_assert(swa_relpe::RING9 == 1152);
+
+inline constexpr int history_row(bool ring9, int p0, int p) noexcept {
+    return ring9 ? ((p0 + p) % swa_relpe::RING9) : (p0 + p);
+}
+
+template<bool Pack, typename Half>
+struct KvCopy {
+    Half *key, *value, *stage_key, *stage_value;
+    int kv_width, vld, p0;
+    bool ring9;
+
+    void copy(size_t i) const {
+        const int p = int(i / kv_width), c = int(i % kv_width);
+        const int slot_p = history_row(ring9, p0, p);
+        const size_t k = size_t(slot_p) * kv_width + c, v = size_t(c) * vld + slot_p;
+        if constexpr (Pack) {
+            stage_key[i] = key[k];
+            stage_value[i] = value[v];
+        } else {
+            key[k] = stage_key[i];
+            value[v] = stage_value[i];
+        }
+    }
+#ifndef B70_SHARED_HOST_ONLY
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>, sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const { copy(it.get_global_linear_id()); }
+#endif
+};
+#ifndef B70_SHARED_HOST_ONLY
+using InkWideKvPackKernel = KvCopy<true, sycl::half>;
+using InkWideKvUnpackKernel = KvCopy<false, sycl::half>;
+#endif
+} // namespace b70::ink_wide_cache_detail
+
+#ifndef B70_SHARED_HOST_ONLY
 namespace b70 {
 
 // ---- Selective table save (#232) ----------------------------------------------------------------------------------
@@ -131,6 +242,9 @@ public:
     static constexpr int block_width = 2304, query_heads = 24, kv_heads = 8, head_width = 128;
     static constexpr int kv_width = kv_heads * head_width, query_width = query_heads * head_width;
     static constexpr int rel_width = 16, window = 1024, applications = 48;
+    // The prompt gather rounds its first read down by up to 15 positions. Wide decode needs only window - 1.
+    static constexpr int swa_snapshot_tail = window + 16;
+    static_assert(swa_snapshot_tail <= swa_relpe::RING9);
     static constexpr size_t conv_stride = 3 * (2 * kv_width + 2 * block_width);
     static constexpr size_t conv_all = size_t(applications) * conv_stride;
     static constexpr float norm_epsilon = 1.0e-6f;
@@ -154,6 +268,11 @@ private:
         const char *v = std::getenv("B70_INKLING_NV_COMPACT");
         return !v || std::string_view(v) != "0";
     }();
+    const bool nvfp4_dpas_on = [this] {
+        const char* v = std::getenv("INK_NVFP4_DPAS_NONLOSSLESS");
+        return nvfp4_dpas_wide::supported && compact_nv && batch >= 2 && v && std::string_view(v) == "1";
+    }();
+    nvfp4_dpas_wide::Workspace dpas_wide_ws{};
     int32_t *group_offsets = nullptr;
     uint16_t *grouped_hidden = nullptr;
     struct RawScales { const uint32_t *gu = nullptr, *dn = nullptr; };
@@ -215,13 +334,17 @@ private:
     const bool selective_save = env_flag("B70_INK_WIDE_SELECTIVE_SAVE", true);
     // Wave-25C (WC): slot-addressed chunked prefill (prefill_slot_chunk). B70_INK_WIDE_XMX_PREFILL=0|false|off|no
     // (any case) withdraws slot_chunk=1 so the server falls back to masked wide prompt rows.
-    const bool wide_xmx_prefill_on = [] {
-        const char *raw = std::getenv("B70_INK_WIDE_XMX_PREFILL");
-        if (!raw || !*raw) return true;
-        std::string mode(raw);
-        for (char &c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return mode != "0" && mode != "false" && mode != "off" && mode != "no";
+    const bool wide_xmx_prefill_on = ink_wide_cache_detail::enabled_by_default(std::getenv("B70_INK_WIDE_XMX_PREFILL"));
+    const bool wide_host_cache_on = ink_wide_cache_detail::enabled_by_default(std::getenv("B70_INK_WIDE_HOST_CACHE"));
+    HostPrefixCache hc_ = [] {
+        const auto cfg = parse_host_cache_env(1, true); // One LRU budget per replica, shared by all slots.
+        return HostPrefixCache(cfg.enabled, cfg.max_bytes, cfg.min_tokens);
     }();
+    PrefixLcpTracker prefix_lcp_;
+    std::vector<std::vector<int32_t>> slot_token_history_;
+    std::vector<int> slot_lcp_target_;
+    std::vector<size_t> slot_lcp_saved_;
+    std::vector<uint8_t> slot_lcp_armed_;
     std::array<const float*, ink_wide_save::states> save_states{};
     std::array<uint32_t, ink_wide_save::states> save_groups{};
 
@@ -474,6 +597,7 @@ private:
         }
     }
     void load_nv_raw_scales() {
+        if (nvfp4_dpas_on && batch <= nvfp4_dpas_wide::max_tokens) return;
         if (!compact_nv || batch < 512) return;
         const char *setting = std::getenv("B70_INKLING_NV_RAW8");
         if (setting && std::string_view(setting) == "0") return;
@@ -525,6 +649,34 @@ private:
         route_ids = alloc<int32_t>(size_t(batch) * top_k);
         route_weights = alloc<float>(size_t(batch) * top_k);
         router_logits = alloc<float>(size_t(batch) * experts_per_layer);
+        if (nvfp4_dpas_on) {
+            static_assert(width == nvfp4_dpas_wide::width && expert_width == nvfp4_dpas_wide::expert_width &&
+                          top_k == nvfp4_dpas_wide::top_k && experts_per_layer == nvfp4_dpas_wide::local_experts);
+            const int dpas_cap = std::min(batch, nvfp4_dpas_wide::max_tokens);
+            const auto s = nvfp4_dpas_wide::workspace_sizes(dpas_cap);
+            // DeviceContext owns the original allocation, including the alignment padding.
+            uint8_t* raw = alloc<uint8_t>(s.total() + 63);
+            const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + 63u) & ~uintptr_t(63u);
+            auto* base = reinterpret_cast<uint8_t*>(aligned);
+            dc.q.memset(base, 0, s.total());
+            dc.q.wait_and_throw();
+            dpas_wide_ws = {};
+            dpas_wide_ws.max_tokens_cap = dpas_cap;
+            size_t at = 0;
+            auto carve = [&](auto*& p, size_t bytes) {
+                p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(base + at);
+                at += bytes;
+            };
+            carve(dpas_wide_ws.d_n_groups, s.n_groups);
+            carve(dpas_wide_ws.d_g_exp, s.g_exp);
+            carve(dpas_wide_ws.d_g_cnt, s.g_cnt);
+            carve(dpas_wide_ws.d_g_off, s.g_off);
+            carve(dpas_wide_ws.d_row_tok, s.row_tok);
+            carve(dpas_wide_ws.d_slot_pos, s.slot_pos);
+            carve(dpas_wide_ws.d_block_off, s.block_off);
+            carve(dpas_wide_ws.d_x_f16, s.x_f16);
+            carve(dpas_wide_ws.d_act_hf, s.act_hf);
+        }
     }
 
     void init_blocks() {
@@ -754,6 +906,12 @@ private:
         if (compact_nv && physical < 20 && m == 1) {
             inkling_ops::compact_decode::launch(dc.q, nv_ws, g, d, gs, ds, bs.proj_parts, route_ids, route_weights, tail,
                                                 raw_scales[size_t(physical)].gu, raw_scales[size_t(physical)].dn);
+            return;
+        }
+        if (nvfp4_dpas_on && physical < 20 && m >= 2 && m <= dpas_wide_ws.max_tokens_cap) {
+            nvfp4_dpas_wide::launch(dc.q, dpas_wide_ws, reinterpret_cast<const uint32_t*>(g),
+                                    reinterpret_cast<const uint32_t*>(d), gs, ds, x, route_ids, route_weights,
+                                    nv_ws.y, combined, m, experts_per_layer, prof_emit);
             return;
         }
         if (compact_nv && physical < 20 && m > 8) {
@@ -1182,6 +1340,102 @@ private:
     void check_slot(int slot) const {
         if (slot < 0 || slot >= nslots) throw std::out_of_range("Inkling2WideGraph slot");
     }
+
+    int active_quality_mode() const noexcept { return nvfp4_dpas_on ? 1 : 0; }
+    HostCacheKey hc_key() const noexcept {
+        HostCacheKey key{};
+        key.quality_mode = active_quality_mode();
+        key.moe_top_k = top_k;
+        return key;
+    }
+    void clear_slot_lcp(int slot) noexcept {
+        slot_lcp_target_[slot] = 0;
+        slot_lcp_saved_[slot] = 0;
+        slot_lcp_armed_[slot] = false;
+    }
+    void append_history(int slot, const int32_t* tokens, int n) {
+        auto& ids = slot_token_history_[slot];
+        if (supports_wide_prefix_cache() && ids.size() == size_t(seq_position[slot]))
+            ids.insert(ids.end(), tokens, tokens + n);
+    }
+
+    using SnapshotHeader = ink_wide_cache_detail::SnapshotHeader;
+    static size_t snapshot_bytes(SnapshotHeader& hdr, int pos) {
+        static_assert(applications == SnapshotHeader{}.keep.size());
+        static_assert(sizeof(sycl::half) == sizeof(uint16_t) && kv_width % 128 == 0);
+        return ink_wide_cache_detail::snapshot_layout(hdr, pos, swa_snapshot_tail, conv_all * sizeof(float), kv_width);
+    }
+
+    // The in-order queue completes each pack and download (or upload and scatter) before reusing
+    // the prompt scratch. Both 4 MiB planes are dead between steps. No host pointer survives the wait.
+    template<bool Restore, typename Byte>
+    void copy_slot_snapshot(int slot, const SnapshotHeader& hdr, Byte* blob) {
+        using namespace ink_wide_cache_detail;
+        with_host_cache_copy_batch(dc.q, [&] {
+            auto* cursor = blob + sizeof(hdr);
+            if constexpr (Restore) {
+                dc.q.memcpy(state_block(0, slot), cursor, hdr.conv_bytes);
+                dc.q.memset(state_block(1, slot), 0, hdr.conv_bytes);
+            } else {
+                dc.q.memcpy(cursor, state_block(seq_parity[slot], slot), hdr.conv_bytes);
+            }
+            cursor += hdr.conv_bytes;
+            for (int il = 0; il < applications; ++il) {
+                const auto& h = history[il];
+                auto* key = h.key + size_t(slot) * h.slot_halves;
+                auto* value = h.value + size_t(slot) * h.slot_halves;
+                for (int p0 = int(hdr.pos - hdr.keep[il]); p0 < int(hdr.pos);) {
+                    const int n = std::min(stage_ring, int(hdr.pos) - p0);
+                    const size_t items = size_t(n) * kv_width, bytes = items * sizeof(sycl::half);
+                    const sycl::nd_range<1> grid(items, 128);
+                    if constexpr (Restore) {
+                        dc.q.memcpy(stage_key, cursor, bytes);
+                        dc.q.memcpy(stage_value, cursor + bytes, bytes);
+                        dc.q.parallel_for(grid, InkWideKvUnpackKernel{
+                            key, value, stage_key, stage_value, kv_width, h.vld, p0, h.ring9});
+                    } else {
+                        dc.q.parallel_for(grid, InkWideKvPackKernel{
+                            key, value, stage_key, stage_value, kv_width, h.vld, p0, h.ring9});
+                        dc.q.memcpy(cursor, stage_key, bytes);
+                        dc.q.memcpy(cursor + bytes, stage_value, bytes);
+                    }
+                    cursor += 2 * bytes;
+                    p0 += n;
+                }
+            }
+        });
+    }
+
+    bool save_slot_snapshot(int slot, int32_t next_tok, size_t protect) {
+        const int pos = seq_position[slot];
+        const auto& ids = slot_token_history_[slot];
+        if (!usable || pos <= 0 || pos > capacity || size_t(pos) < hc_.min_tokens() || ids.size() != size_t(pos))
+            return false;
+        SnapshotHeader hdr;
+        const size_t blob_bytes = snapshot_bytes(hdr, pos);
+        HostCacheEntry entry;
+        entry.key = hc_key();
+        if (!blob_bytes || !hc_.prepare_slot(entry.key, ids.data(), ids.size(), blob_bytes, next_tok, protect))
+            return false;
+        try {
+            entry.tokens = ids;
+            entry.next_tok = next_tok;
+            entry.rank_blobs.resize(1);
+            entry.rank_blobs[0].resize(blob_bytes);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        auto* blob = entry.rank_blobs[0].data();
+        std::memcpy(blob, &hdr, sizeof(hdr));
+        usable = false;
+        copy_slot_snapshot<false>(slot, hdr, blob);
+        usable = true;
+        try {
+            return hc_.insert(std::move(entry), protect);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
     // The prompt loop shared by prefill_seq and prefill_slot_chunk (arguments already checked): n tokens of sequence
     // `slot` at [seq_position, seq_position + n) in steps of up to `chunk`; only `slot`'s states, histories, position
     // and parity change. The head runs on the last step only, and only when the caller wants logits or
@@ -1202,6 +1456,7 @@ private:
                 staged_rows[0] = swa_relpe::WideRow{slot, pos, plan.par, 0};
             int32_t out = -1;
             guarded(tokens + done, plan, want ? &out : nullptr);   // guarded() clears valid_rows
+            append_history(slot, tokens + done, m);
             pos += m;
             seq_parity[size_t(slot)] ^= 1;
             done += m;
@@ -1235,6 +1490,13 @@ public:
             load_decode_operands(model_weights);
             seq_position.assign(size_t(nslots), 0);
             seq_parity.assign(size_t(nslots), 0);
+            slot_token_history_.resize(nslots);
+            slot_lcp_target_.resize(nslots);
+            slot_lcp_saved_.resize(nslots);
+            slot_lcp_armed_.resize(nslots);
+            // No allocations between a successful step and committing its position.
+            if (supports_wide_prefix_cache())
+                for (auto& ids : slot_token_history_) ids.reserve(size_t(capacity));
             dc.q.memset(states, 0, 2 * size_t(nslots) * conv_all * sizeof(float));
             dc.q.wait_and_throw();
             usable = true;
@@ -1278,10 +1540,15 @@ public:
         }
         std::fill(seq_position.begin(), seq_position.end(), 0);
         std::fill(seq_parity.begin(), seq_parity.end(), 0);
+        for (int slot = 0; slot < nslots; ++slot) {
+            slot_token_history_[slot].clear();
+            clear_slot_lcp(slot);
+        }
+        prefix_lcp_.clear();
         usable = true;
     }
-    // Sequence `slot` empty; the others keep their state.
-    void reset_seq(int slot) {
+private:
+    void reset_seq_impl(int slot, bool clear_lcp) {
         check_slot(slot);
         if (!usable) throw std::logic_error("Inkling2WideGraph: init() after a failed step");
         usable = false;
@@ -1295,9 +1562,14 @@ public:
         }
         seq_position[size_t(slot)] = 0;
         seq_parity[size_t(slot)] = 0;
+        slot_token_history_[slot].clear();
+        if (clear_lcp) clear_slot_lcp(slot);
         valid_rows = 0;
         usable = true;
     }
+public:
+    // Sequence `slot` empty; the others keep their state.
+    void reset_seq(int slot) { reset_seq_impl(slot, true); }
     // Feeds n prompt tokens to sequence `slot` (in steps of up to `chunk`); returns the arg-max after the last one
     // (its logits: read_logits_row(0)).
     int32_t prefill_seq(int slot, const int32_t* tokens, int n) {
@@ -1305,6 +1577,7 @@ public:
         if (n < 1 || n > capacity - seq_position[size_t(slot)])
             throw std::invalid_argument("Inkling prompt length or context overflow");
         check_tokens(tokens, n);
+        clear_slot_lcp(slot);
         return feed_slot(slot, tokens, n, true);
     }
     // One token for each listed sequence (distinct slots, B in 1..slots), as rows 0..B-1 of one step; out_ids[i] is the
@@ -1336,6 +1609,9 @@ public:
         if (!head) std::fill_n(out_ids, B, int32_t(-1));
         for (int i = 0; i < B; ++i) {
             const int s = snap_slots[size_t(i)];
+            // out_ids may alias tokens. The staged copy still holds the input.
+            append_history(s, staged_ids.data() + i, 1);
+            clear_slot_lcp(s);
             ++seq_position[size_t(s)];
             seq_parity[size_t(s)] ^= 1;
         }
@@ -1363,6 +1639,8 @@ public:
         plan.max_pos = pos;
         if (plan.table) staged_rows[0] = swa_relpe::WideRow{0, pos, plan.par, 0};
         guarded(tokens, plan, nullptr);
+        append_history(0, tokens, M);
+        clear_slot_lcp(0);
         pos += M;
         seq_parity[0] ^= 1;
         return -1;
@@ -1370,6 +1648,48 @@ public:
     int current_pos() const override { return seq_position.empty() ? 0 : seq_position[0]; }
     size_t total_vram_bytes() const override { return dc.total_vram_bytes; }
     int max_prefill_chunk() const override { return chunk; }
+    bool nvfp4_dpas_active() const noexcept { return nvfp4_dpas_on; }
+
+    bool supports_wide_prefix_cache() const noexcept {
+        return nslots > 1 && wide_xmx_prefill_on && wide_host_cache_on && hc_.enabled();
+    }
+    bool restore_wide_slot_prefix(int slot, const int32_t* tokens, int n, int lcp_hint,
+                                  int& out_restored, int& out_lcp_target) {
+        if (!supports_wide_prefix_cache()) return false;
+        if (!usable) throw std::logic_error("Inkling2WideGraph: init() after a failed step");
+        check_slot(slot);
+        if (n < 2 || n > capacity || lcp_hint < 0)
+            throw std::invalid_argument("Inkling wide prefix: invalid length or LCP hint");
+        check_tokens(tokens, n);
+        int restored = 0;
+        // Even an exact prompt match needs a fresh last row for WC.
+        if (const auto* hit = hc_.find_longest_prefix(hc_key(), tokens, size_t(n - 1), true, true)) {
+            restored = int(hit->tokens.size());
+            usable = false;
+            valid_rows = 0;
+            SnapshotHeader hdr;
+            const size_t bytes = snapshot_bytes(hdr, restored);
+            if (!ink_wide_cache_detail::valid_snapshot(*hit, hdr, bytes))
+                throw std::runtime_error("Inkling wide prefix: snapshot layout mismatch");
+            copy_slot_snapshot<true>(slot, hdr, hit->rank_blobs[0].data());
+            seq_position[slot] = restored;
+            seq_parity[slot] = 0;
+            slot_token_history_[slot].assign(tokens, tokens + restored);
+            usable = true;
+        }
+        const bool lcp_on = host_cache_lcp_enabled();
+        const size_t minimum = hc_.min_tokens();
+        const size_t planned = prefix_lcp_.plan_checkpoint(tokens, size_t(n), size_t(restored), minimum, lcp_on);
+        const int target = ink_wide_cache_detail::lcp_target(planned, restored, n, minimum, lcp_hint, capacity, lcp_on);
+        if (lcp_on) prefix_lcp_.record(tokens, size_t(n));
+        slot_lcp_target_[slot] = target;
+        slot_lcp_saved_[slot] = size_t(restored);
+        slot_lcp_armed_[slot] = true;
+        out_restored = restored;
+        out_lcp_target = target;
+        return true;
+    }
+
     // Wave-25C (WC, slot_chunk=1): rows [pos0, pos0 + M) of sequence `slot`, any M (steps of up to `chunk`), without
     // touching any other slot. pos0 == 0 restarts the slot (reset_seq when it holds positions); otherwise pos0 must be
     // the slot's position. Returns the next token after the last row when compute_logits, else -1.
@@ -1382,8 +1702,29 @@ public:
         check_tokens(tokens, M);
         if (pos0 != 0 && pos0 != seq_position[size_t(slot)])
             throw std::invalid_argument("Inkling slot prefill must continue the slot or restart at zero");
-        if (pos0 == 0 && seq_position[size_t(slot)] != 0) reset_seq(slot);
-        return feed_slot(slot, tokens, M, compute_logits);
+        if (!supports_wide_prefix_cache()) {
+            if (pos0 == 0 && seq_position[size_t(slot)] != 0) reset_seq(slot);
+            return feed_slot(slot, tokens, M, compute_logits);
+        }
+        if (pos0 == 0) {
+            // Only a newly armed miss belongs to this restart. A hit should continue at its restored position.
+            const bool clear = ink_wide_cache_detail::clear_lcp_on_pos0(slot_lcp_armed_[slot], slot_lcp_saved_[slot]);
+            if (seq_position[slot] != 0) reset_seq_impl(slot, clear);
+            else if (clear) clear_slot_lcp(slot);
+        }
+        slot_lcp_armed_[slot] = false;
+        const int32_t next = feed_slot(slot, tokens, M, compute_logits);
+        const int target = slot_lcp_target_[slot], pos = seq_position[slot];
+        if (target > 0 && pos >= target) {
+            if (pos == target && !compute_logits && save_slot_snapshot(slot, -1, 0))
+                slot_lcp_saved_[slot] = size_t(target);
+            slot_lcp_target_[slot] = 0;
+        }
+        if (compute_logits) {
+            save_slot_snapshot(slot, next, slot_lcp_saved_[slot]);
+            clear_slot_lcp(slot);
+        }
+        return next;
     }
     bool supports_wide_batch() const override { return true; }
     int max_wide_slots() const override { return nslots; }
@@ -1416,3 +1757,4 @@ public:
 };
 
 } // namespace b70
+#endif // B70_SHARED_HOST_ONLY

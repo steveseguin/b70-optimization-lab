@@ -17,6 +17,7 @@ from b70_cli import catalog, planner  # noqa: E402
 
 TP_MARKER = b"... --mode non-lossless on TP 2/4 (INK_TP_EXACT=1 keeps exact sums) ..."   # Wave-15F build
 DPAS_MARKER = b"... mode=%s tp_sums=%s nvfp4_dpas=%s p2p=%s ..."                          # Wave-15L build
+WIDE_MARKER = b"... FP16 DPAS enabled for wide NVFP4 experts at 2..512 rows (can change tokens) ..."  # Wave-25F
 SERVER_ARGS = ("--engine-bin", "--tokhelper", "--model", "--model-name", "--card", "--cards", "--ctx", "--kv",
                "--mode", "--p2p", "--draft", "--spec", "--slots", "--replicas", "--replica-cards", "--host", "--port")
 
@@ -138,13 +139,57 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "strict-quality"):
                     self.plan(quality="speed", gpus=gpus, strict_quality=True)
 
-    def test_wide_concurrent_profile_has_no_non_lossless_path(self):
+    def test_legacy_wide_concurrent_profile_has_no_non_lossless_path(self):
         plan = self.plan(quality="balanced", profile="concurrent")
         self.assert_lossless(plan)
         self.assertIn("--slots", plan.command)
         self.assertIn("wide decoding", plan.quality_warning)
         with self.assertRaisesRegex(ValueError, "wide decoding"):
             self.plan(quality="balanced", profile="concurrent", strict_quality=True)
+
+        # A general quality declaration from a single-sequence bundle cannot enable wide DPAS.
+        self.write_manifest({"inkling_native_serve": True, "backends": {"inkling2": {"qualities": {
+            "speed": {"supported": True}}}}})
+        plan = self.plan(quality="speed", slots=2, gpus=1)
+        self.assert_lossless(plan)
+        self.assertIn("wide decoding", plan.quality_warning)
+        with self.assertRaisesRegex(ValueError, "strict-quality"):
+            self.plan(quality="speed", slots=2, gpus=1, strict_quality=True)
+
+    def test_wave25f_wide_modes_keep_fp16_kv(self):
+        self.write_engine(TP_MARKER + DPAS_MARKER + WIDE_MARKER)
+        self.assert_lossless(self.plan(profile="concurrent", slots=2))
+        for quality in ("balanced", "speed"):
+            for opts in (dict(gpus=1, ctx=4096), dict(profile="concurrent", gpus=1)):
+                with self.subTest(quality=quality, **opts):
+                    plan = self.plan(quality=quality, slots=4, strict_quality=True, **opts)
+                    self.assertEqual(plan.effective_quality, quality)
+                    self.assertEqual(arg(plan.command, "--mode"), quality)
+                    self.assertEqual(arg(plan.command, "--slots"), "4")
+                    self.assertEqual(arg(plan.command, "--ctx"), str(opts.get("ctx", 8192)))
+                    self.assertEqual(arg(plan.command, "--kv"), "f16")
+                    self.assertIn("NVFP4 FP16 DPAS at 2..512 rows", plan.fidelity_badge)
+                    self.assertIsNone(plan.quality_warning)
+        with mock.patch.dict(os.environ, {"INK_NVFP4_DPAS_NONLOSSLESS": "1"}):
+            plan = self.plan(quality="speed", profile="concurrent", slots=2, replicas=2)
+            self.assertEqual(plan.effective_quality, "speed")
+            self.assertIn("2xB70 DP (1xB70 each)", plan.fidelity_badge)
+            with self.assertRaisesRegex(ValueError, "requires --quality balanced"):
+                self.plan(profile="concurrent", slots=2)
+
+    def test_wave25f_wide_dpas_disabled(self):
+        self.write_engine(TP_MARKER + DPAS_MARKER + WIDE_MARKER)
+        for override in ("INK_NVFP4_DPAS_NONLOSSLESS", "B70_INKLING_NV_COMPACT"):
+            for quality in ("balanced", "speed"):
+                with self.subTest(override=override, quality=quality), mock.patch.dict(os.environ, {override: "0"}):
+                    plan = self.plan(quality=quality, profile="concurrent", slots=2)
+                    self.assert_lossless(plan)
+                    self.assertEqual(plan.env[override], "0")
+                    self.assertIn(override, plan.quality_warning)
+                    with self.assertRaisesRegex(ValueError, "strict-quality"):
+                        self.plan(quality=quality, profile="concurrent", slots=2, strict_quality=True)
+        self.assert_lossless(self.plan(quality="balanced", slots=2, ctx=1))
+        self.assertEqual(self.plan(quality="balanced", slots=2, ctx=2).effective_quality, "balanced")
 
     def test_manifest_declaration_is_authoritative_yes(self):
         self.write_engine(b"no markers")
@@ -197,7 +242,7 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
         self.assertEqual(plan.effective_quality, "balanced")
         self.assertIn("NVFP4 FP16 DPAS", plan.fidelity_badge)
         self.assertIn("2xB70 DP (1xB70 each)", plan.fidelity_badge)
-        # Two slots is the wide worker: still lossless, and a forced DPAS override cannot ride along.
+        # This legacy binary has no wide marker, so a forced DPAS override cannot ride along.
         self.assert_lossless(self.plan(quality="speed", profile="concurrent", slots=2, free_cards=(0,)))
         with mock.patch.dict(os.environ, {"INK_NVFP4_DPAS_NONLOSSLESS": "1"}):
             with self.assertRaisesRegex(ValueError, "wide decoding"):
@@ -275,9 +320,11 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
         empty.write_bytes(b"")
         for path in (empty, self.eng / "bin" / "missing"):
             with self.subTest(path=path.name):
-                self.assertEqual(planner.inkling_engine_mode_support(path), {"tp": False, "one_card": False})
-        self.assertEqual(planner.inkling_engine_mode_support(self.eng / "bin" / "b70_engine"),
-                         {"tp": True, "one_card": True})
+                self.assertEqual(planner.inkling_engine_mode_support(path), {"tp": False, "one_card": False, "wide": False})
+        engine = self.eng / "bin" / "b70_engine"
+        self.assertEqual(planner.inkling_engine_mode_support(engine), {"tp": True, "one_card": True, "wide": False})
+        self.write_engine(WIDE_MARKER)
+        self.assertEqual(planner.inkling_engine_mode_support(engine), {"tp": False, "one_card": False, "wide": True})
 
 
 if __name__ == "__main__":
