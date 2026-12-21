@@ -4381,6 +4381,56 @@ private:
         return half ? M16Wo::half_cat : M16Wo::float_cat;
     }
 
+    // Wave-25I: Balanced wide 17..32 rows, Q8_0_P wo_a + wo_b on the MLA-packed FP16 input (the wide MLA writes
+    // rows [16, M) at out_hf + 16 * kQDim). Rows [0,16) run M16, the tail M16 (9..16) or M8 (1..8), so every row
+    // keeps its M8 bits. Card-4 cold ABBA (M = 17/24/32, tests/test_w25i_dsv41_s32_wo_fast_q8p_gpu.cpp):
+    // wo_a 179/181/238 -> 127/130/132 us, wo_b 240/241/320 -> 169/167/176 us vs the 8-row slices.
+    template<class Fn>
+    static bool for_wo_chunks(int M, Fn&& fn) {
+        return M > 16 && M <= 32 && fn(0, 16) && fn(16, M - 16);
+    }
+    bool can_wo_chunks(sycl::queue& q, const DevWeight& a, const DevWeight& b, const Rank& rk, int M) const {
+        using namespace dsv41_graph_detail;
+        namespace m16 = dsv41_unsloth_bal_m16;
+        namespace v3 = dsv41_unsloth_bal_v3;
+        if (!use_bal_m16_chunks(M) || !q8p_mla_pack_ || a.type != GGML_Q8_0_P || b.type != GGML_Q8_0_P ||
+            a.K != kOGroupIn || a.N != kOCat || a.row_bytes != kOGroupIn / 32 * 34 ||
+            b.K != kOCat || b.N != kEmbd || b.row_bytes != kOCat / 32 * 34)
+            return false;
+        const auto* xh = reinterpret_cast<const sycl::half*>(rk.attn);
+        const auto* ch = reinterpret_cast<const sycl::half*>(rk.cat);
+        return for_wo_chunks(M, [&](int off, int n) {
+            const auto* x = xh + size_t(off) * kQDim;
+            const auto* c = ch + size_t(off) * kOCat;
+            const float* y = rk.attn_out + size_t(off) * kEmbd;
+            return n >= 9
+                ? m16::can_launch_q8p_strided_wo_a_m16_hf(q, a.type, a.ptr, nullptr, x, nullptr, c, n) &&
+                  m16::can_launch_q8p_gemm_m16_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat)
+                : v3::can_launch_q8p_strided_wo_a_hf(q, a.type, a.ptr, x, nullptr, c, n) &&
+                  v3::can_launch_q8p_gemm_m8_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat);
+        });
+    }
+    // Both wo_a chunks, then both wo_b chunks: cat holds all M FP16 rows, so nothing is overwritten in between.
+    void run_wo_chunks(sycl::queue& q, const DevWeight& a, const DevWeight& b, Rank& rk, int M) const {
+        using namespace dsv41_graph_detail;
+        namespace m16 = dsv41_unsloth_bal_m16;
+        namespace v3 = dsv41_unsloth_bal_v3;
+        const auto* xh = reinterpret_cast<const sycl::half*>(rk.attn);
+        auto* ch = reinterpret_cast<sycl::half*>(rk.cat);
+        const bool ok = for_wo_chunks(M, [&](int off, int n) {
+            const auto* x = xh + size_t(off) * kQDim;
+            auto* c = ch + size_t(off) * kOCat;
+            return n >= 9 ? m16::try_launch_q8p_strided_wo_a_m16_hf(q, a.type, a.ptr, nullptr, x, nullptr, c, n)
+                          : v3::try_launch_q8p_strided_wo_a_hf(q, a.type, a.ptr, x, nullptr, c, n);
+        }) && for_wo_chunks(M, [&](int off, int n) {
+            const auto* c = ch + size_t(off) * kOCat;
+            float* y = rk.attn_out + size_t(off) * kEmbd;
+            return n >= 9 ? m16::try_launch_q8p_gemm_m16_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat)
+                          : v3::try_launch_q8p_gemm_m8_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat);
+        });
+        if (!ok) throw std::logic_error("DeepSeek41: validated Balanced M16 wo chunk declined");
+    }
+
     bool can_woa_q6k_bal_dec_hf(const sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b,
                                 const Rank& rk, int M) const noexcept {
         using namespace dsv41_graph_detail;
@@ -4438,6 +4488,10 @@ private:
                     : m16::try_launch_q6k_xmx_gemm_m16_nt1(q, wo_b.type, wo_b.ptr, nullptr, yh, out, M, kEmbd, kOCat);
                 if (!projected) throw std::logic_error("DeepSeek41: validated M16 wo_b declined");
             }
+            return;
+        }
+        if (mla_packed && can_wo_chunks(q, wo_a, wo_b, rk, M)) {
+            run_wo_chunks(q, wo_a, wo_b, rk, M);
             return;
         }
         if (mla_packed && can_woa_q8p_wide_hf(q, wo_a, rk, M)) {
@@ -5306,6 +5360,7 @@ private:
                    dsv41_attn::dpas_detail::supports_fused_pack(
                        dsv41_attn::dpas_detail::resolve_variant(mla_variant, wide_step_active_ ? 1 : M)) &&
                    (plan_m16_wo(q, b.wo_a, b.wo_b, rk, M, true) != M16Wo::unavailable ||
+                    can_wo_chunks(q, b.wo_a, b.wo_b, rk, M) ||
                     can_woa_q8p_wide_hf(q, b.wo_a, rk, M) ||
                     can_woa_q5k_pf(b.wo_a, M) || can_woa_q5k_dec_hf(b.wo_a, M) ||
                     can_woa_q6k_v6_pf(q, b.wo_a, rk, true, M) ||

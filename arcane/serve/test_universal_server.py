@@ -790,6 +790,38 @@ class ReplicaAffinityTest(unittest.TestCase):
         with patch.object(server, "_read_mem_total_mib", return_value=None):
             self.assertEqual(server._multi_replica_default_env(6, 1, {}), {})
 
+    def test_wide_slot_ctx_default_env(self):
+        # Propagates for qwen4exp GGUF when slots > 1 and ctx > 2048
+        self.assertEqual(
+            server._wide_slot_ctx_default_env("qwen4exp", 8, 16384, {}),
+            {"B70_WIDE_SLOT_CTX": "16384"},
+        )
+        # Respects explicit override
+        self.assertEqual(
+            server._wide_slot_ctx_default_env("qwen4exp", 8, 16384, {"B70_WIDE_SLOT_CTX": "4096"}),
+            {},
+        )
+        # No-op for slots == 1, ctx <= 2048, or non-qwen4exp
+        self.assertEqual(server._wide_slot_ctx_default_env("qwen4exp", 1, 16384, {}), {})
+        self.assertEqual(server._wide_slot_ctx_default_env("qwen4exp", 8, 2048, {}), {})
+        self.assertEqual(server._wide_slot_ctx_default_env("deepseek41", 16, 16384, {}), {})
+        self.assertEqual(server._wide_slot_ctx_default_env("inkling2", 16, 16384, {}), {})
+        # Detects safetensors HF dirs (e.g. Qwen4-35B-A3B-XeBit4) via config.json
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = Path(td) / "config.json"
+            cfg_p.write_text(json.dumps({"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text"}}))
+            self.assertEqual(
+                server._wide_slot_ctx_default_env("", 32, 16384, {}, model_path=td),
+                {"B70_WIDE_SLOT_CTX": "16384"},
+            )
+            cfg_p.write_text(json.dumps({"model_type": "llama"}))
+            self.assertEqual(server._wide_slot_ctx_default_env("", 32, 16384, {}, model_path=td), {})
+            cfg_p.write_text("{bad json")
+            self.assertEqual(server._wide_slot_ctx_default_env("", 32, 16384, {}, model_path=td), {})
+            # Real XeBit4 dir if present? Covered via synthetic dir above; explicit arch overrides dir.
+            cfg_p.write_text(json.dumps({"model_type": "qwen4_moe"}))
+            self.assertEqual(server._wide_slot_ctx_default_env("llama", 32, 16384, {}, model_path=td), {})
+
 
 
 class ReplicaHealthTest(unittest.TestCase):

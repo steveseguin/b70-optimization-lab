@@ -15,6 +15,29 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "dispatch_m.hpp"
+
+namespace b70::qwen4_wide {
+
+struct MoeBatch {
+    int slots, rows;
+    bool wide, speculative;
+
+    // Flattened WM verification can have 16 or 32 rows with just a few slots.
+    constexpr bool plain() const noexcept {
+        return wide && !speculative && rows > 8 && rows <= 32 && rows <= slots;
+    }
+
+    // Grouping packs activations to FP16. Check the live mode and keep the
+    // FP32 path for short batches where the grouping cost dominates.
+    constexpr bool grouped(bool enabled, QualityMode mode, bool q8_kv, int tp,
+                           int emb, int ff, int experts, int top_k) const noexcept {
+        return plain() && enabled && mode == QualityMode::Balanced && q8_kv && tp == 1 &&
+               rows >= 16 && emb == 2048 && ff == 512 && experts == 256 && top_k == 8;
+    }
+};
+
+} // namespace b70::qwen4_wide
 
 namespace b70::wide_ple {
 
@@ -75,7 +98,6 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_wide_ctx.hpp"
 #include "qwen35_vision.hpp"
 #include "device.hpp"
-#include "dispatch_m.hpp"
 #include "safetensors.hpp"
 #include "tp_allreduce.hpp"
 #include "tp_p2p_hc_fused.hpp"
@@ -192,8 +214,8 @@ inline bool qwen4_shexp_dpas_eligible(QualityMode mode, bool enabled, bool wide,
            (down.K == 128 || down.K == 256 || down.K == 512) && gu.N == 2 * down.K;
 }
 
-// Wave-8Y diagnostic, off by default (B70_MOE_ROUTE_STATS=1): in verify mode, copy each MoE layer's routed expert
-// ids to the host (one sync per layer; never for speed runs) and count, per verify width M, the (row, expert) pairs
+// Wave-8Y diagnostic, off by default (B70_MOE_ROUTE_STATS=1): in verify or plain wide XeBit4, copy each MoE layer's
+// ids to the host (one sync per layer; never for speed runs) and count, per width M, the (row, expert) pairs
 // and how many distinct experts they name. Printed to stderr (cumulative) every 2000 layer-steps and at exit. Used to
 // size an expert-shared verify kernel.
 namespace w8y_route_stats {
@@ -1319,6 +1341,12 @@ public:
     const bool q8p_m8_enabled = env_flag("B70_Q8P_DPAS_M8", true);
     const bool q8p_qkv_grouped_enabled = env_flag("B70_Q8P_QKV_GROUPED_M8", true);
     const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_NONLOSSLESS", true);
+#ifdef B70_XE_LPG
+    static constexpr bool wide_fast_b32 = false;
+#else
+    const bool wide_fast_b32 = env_flag("B70_QWEN4_WIDE_FAST_B32", true) &&
+                               env_flag("B70_XMX_PREFILL", true) && env_flag("B70_MOE_XMX", true);
+#endif
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
     bool in_prefill_chunk = false;   // Wave-8G: short/tail prefill chunks (M <= 8) stay FP32
@@ -1895,6 +1923,7 @@ public:
     bool prof_on = false;
     ProfAccum prof_prefill;
     ProfAccum prof_decode;
+    ProfAccum prof_wide_decode{"wide_decode", prof_on};
     ProfAccum prof_wide_mtp{"wide_mtp", prof_on};
     ProfAccum* active_prof = nullptr;
 
@@ -4594,6 +4623,7 @@ public:
         if (prof_on) {
             prof_prefill.report(stderr);
             prof_decode.report(stderr);
+            prof_wide_decode.report(stderr);
             prof_wide_mtp.report(stderr);
         }
     }
@@ -4622,6 +4652,8 @@ public:
             prof_prefill.reset_all();
             prof_decode.reset_all();
             // Wide-bench resets between measurement and its serial parity pass.
+            prof_wide_decode.report(stderr);
+            prof_wide_decode.reset_all();
             prof_wide_mtp.report(stderr);
             prof_wide_mtp.reset_all();
             active_prof = nullptr;
@@ -8439,7 +8471,10 @@ private:
                                      false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
                 }
             }
-            if (vmode && M > 1 && r == 0 && w8y_route_stats::on()) {
+            const qwen4_wide::MoeBatch batch{wide_slots, M, wide, wide_mtp || vmode || wide_spec_layout()};
+            const bool wide_xe = batch.plain() && cfg.is_xebit4_hf && lw.fused_moe_gu &&
+                lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_down_exps.type == GGML_XEBIT4;
+            if ((vmode || wide_xe) && M > 1 && r == 0 && w8y_route_stats::on()) {
                 std::vector<int32_t> ids(static_cast<size_t>(M) * static_cast<size_t>(eff_top_k));
                 q.memcpy(ids.data(), rk.d_exp_ids, ids.size() * sizeof(int32_t));
                 q.wait_and_throw();
@@ -8579,6 +8614,30 @@ private:
                             pr->add_event(l_dn, ev.down, experts * dn_exp_bytes);
                             pr->add_event(l_dn, ev.reduce, 0);
                         }
+                    }
+                }
+            } else if (wide_xe) {
+                // One GPU grouping plan for both stages. Each tile shares the expert
+                // across up to eight pairs, then reduces in the original top-k order.
+                // Plain wide HC did not produce a reusable rotation.
+                if (batch.grouped(wide_fast_b32, quality_mode, q8_kv, tp, cfg.n_embd, l_ff,
+                                  cfg.expert_count, eff_top_k) && q.is_in_order()) {
+                    ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
+                    launch_moe_ffn_xebit4_xmx(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
+                        rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, p_out,
+                        M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count, false);
+                } else {
+                    // Same two calls as launch_moe_ffn(exact_fp32=true), with separate
+                    // event sinks so the control and Lossless have comparable buckets.
+                    {
+                        ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
+                        launch_xebit4_moe_gate_up_act_esimd(q, lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids,
+                            rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
+                    }
+                    {
+                        ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
+                        launch_xebit4_moe_down_reduce_esimd(q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids,
+                            rk.d_exp_wts, p_out, M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
                     }
                 }
             } else if (Md == 1 || (Md <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
@@ -9750,6 +9809,10 @@ private:
         if (wide_spec_layout()) return;
         enqueue_upload_slot(r, slot_upload_evs[r], ranks[r].d_slots, h_slot_stage[r].data(), bytes, &slot_ev_valid[r]);
         enqueue_upload_slot(r, pos_upload_evs[r], ranks[r].d_pos, h_pos_stage[r].data(), bytes, &pos_ev_valid[r]);
+        if (auto* pr = prof_for_rank(r); pr == &prof_wide_decode) {
+            pr->add_event("wide_rows", slot_upload_evs[r], bytes);
+            pr->add_event("wide_rows", pos_upload_evs[r], bytes);
+        }
     }
 
     // Output res_hc lands in rk.d_mtp_res_hc[0..M-1].
@@ -11205,7 +11268,10 @@ private:
         int avg_pos = 0;
         for (int i = 0; i < B; ++i) avg_pos += pos_arr[i];
         avg_pos /= B;
-        WideStepProfile profile(active_prof, prof_decode);
+        // Plain W has no prompt/generation marker. Count full-head ticks together,
+        // excluding masked prompt-only ticks and leaving speculative accounting alone.
+        WideStepProfile profile(active_prof, wide_slots > MAX_WIDE_MTP_SLOTS && !skip_head
+                                             ? prof_wide_decode : prof_decode);
 
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
         bool async_ple_started = false;

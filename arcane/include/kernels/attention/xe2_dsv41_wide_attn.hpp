@@ -273,7 +273,7 @@ struct GroupedMlaDpasWideKernel {
         es::slm_init<Base::SLM_TOTAL_BYTES>();
         const int local = it.get_group(1), m = first + local, ns = a.ns(m);
         if constexpr (Partial) {
-            if (it.get_group(0) / Base::WGs_PER_TOKEN >= ns) return;
+            if (it.get_group(0) / Base::WGs_PER_TOKEN >= size_t(ns)) return;
         } else if (ns) return;
         const int sel = at(a.slots.k_sel, m);
         const Base b{a.queries + m * width, a.sinks, a.scratch + m * window, at(a.slots.comp_rows_f16, m),

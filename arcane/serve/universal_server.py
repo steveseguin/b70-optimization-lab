@@ -7016,6 +7016,46 @@ def _read_mem_total_mib() -> int | None:
     return None
 
 
+def _is_qwen4_checkpoint(expected_arch: str, model_path: str | Path = "") -> bool:
+    if expected_arch == "qwen4exp":
+        return True
+    if expected_arch or not model_path:
+        return False
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    top = str(cfg.get("model_type") or "").strip().lower()
+    if top in ("qwen4exp", "qwen4_moe", "qwen4_moe_text"):
+        return True
+    tc = cfg.get("text_config")
+    if isinstance(tc, dict):
+        sub = str(tc.get("model_type") or "").strip().lower()
+        if sub in ("qwen4exp", "qwen4_moe", "qwen4_moe_text"):
+            return True
+    return False
+
+
+def _wide_slot_ctx_default_env(
+    expected_arch: str,
+    slots: int,
+    ctx: int,
+    environ: Mapping[str, str],
+    model_path: str | Path = "",
+) -> dict[str, str]:
+    """Propagate --ctx as B70_WIDE_SLOT_CTX for wide Qwen4 replicas unless set explicitly."""
+    if slots <= 1 or ctx <= 2048 or "B70_WIDE_SLOT_CTX" in environ:
+        return {}
+    if not _is_qwen4_checkpoint(expected_arch, model_path):
+        return {}
+    return {"B70_WIDE_SLOT_CTX": str(ctx)}
+
+
 def _multi_replica_default_env(
     num_replicas: int,
     slots: int,
@@ -7112,6 +7152,12 @@ def _spawn_replicas(
     if default_env:
         summary = " ".join(f"{k}={v}" for k, v in sorted(default_env.items()))
         print(f"[universal_server] Multi-replica low-RAM defaults ({len(card_groups)} replicas): {summary}",
+              file=sys.stderr, flush=True)
+    wide_ctx_env = _wide_slot_ctx_default_env(expected_arch, slots, ctx, os.environ, model_path=gguf)
+    if wide_ctx_env:
+        default_env.update(wide_ctx_env)
+        print(f"[universal_server] Wide Qwen4 default: B70_WIDE_SLOT_CTX={wide_ctx_env['B70_WIDE_SLOT_CTX']} "
+              f"(slots={slots}, ctx={ctx}; set B70_WIDE_SLOT_CTX explicitly to override)",
               file=sys.stderr, flush=True)
 
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
