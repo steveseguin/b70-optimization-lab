@@ -104,6 +104,7 @@
 #include "deepseek41_unsloth_bal_decode.hpp"
 #include "deepseek41_unsloth_bal_wo_sh_v3.hpp"
 #include "deepseek41_unsloth_bal_m16.hpp"
+#include "deepseek41_unsloth_bal_m32.hpp"
 #include "deepseek41_q8p_prefill_fast.hpp"
 #include "deepseek41_bf16_dense.hpp"
 #include "deepseek41_lossless_prefill_slice.hpp"
@@ -1525,6 +1526,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool bal_m16_chunk_ = env_flag("B70_DSV41_BAL_M16_CHUNK", true);
     // Wave-25J: Balanced/Speed wide M = 17..32 runs wo_a as one fast_q8p FP16-XMX launch (Card-4 ABBA, W25I:
     // 132 -> 92 us at M = 32) ahead of the 2xM16 wo_b. Never in Lossless (balanced_mode_ gates use_bal_m16).
+    // Wave-25N: the same flag runs wo_b, dual QKV, the shared expert and XMX-Q6_K wq_b as single-pass M32 launches.
     bool bal_m32_fast_q8p_ = env_flag("B70_DSV41_BAL_M32_FAST_Q8P", true);
     bool unsloth_bal_decode_ = env_flag("B70_DSV41_UNSLOTH_BAL_DECODE", true);
     bool unsloth_bal_dec_v2_ = env_flag("B70_DSV41_UNSLOTH_BAL_DEC_V2", true);
@@ -4347,6 +4349,13 @@ private:
         return bal_m16_chunk_ && wide_step_active_ && M > 16 && M <= 32 && use_bal_m16(16);
     }
 
+    // Wave-25N: a 17..32-row chunk step reads each Q8_0_P wo_b / dual-QKV / shared-expert and XMX-Q6_K dual-QKV /
+    // wq_b weight once through the M32 kernels (deepseek41_unsloth_bal_m32.hpp). Every row keeps its M16/M8 chunk
+    // bits (Card-4 bitwise A/B).
+    bool use_bal_m32(int M) const noexcept {
+        return bal_m32_fast_q8p_ && use_bal_m16_chunks(M) && !verify_mode_on();
+    }
+
     // Validate both chunks before launching either; a validated chunk that declines is a logic error.
     template<class Can, class Run>
     static bool run_bal_m16_chunks(int M, Can&& can, Run&& run) {
@@ -4412,6 +4421,13 @@ private:
                (size_t(kOLora) * a.row_bytes) % 64 == 0 &&
                dsv41_fast::valid_q8p_gemm(a.ptr, rk.attn, rk.cat, kOLora, kOGroupIn, M, kQDim, kOCat, true, kOGroups);
     }
+    // Wave-25N: wo_b as one M32 launch on the FP16 cat (Card-4 cold ABBA, M = 17/24/32: 167/168/177 -> 87/89/97 us).
+    bool can_wo_b_m32(sycl::queue& q, const DevWeight& b, const Rank& rk, int M) const {
+        using namespace dsv41_graph_detail;
+        return use_bal_m32(M) && dsv41_unsloth_bal_m32::can_launch_q8p_gemm_m32(
+            q, b.type, b.ptr, 0u, nullptr, nullptr, reinterpret_cast<const sycl::half*>(rk.cat), rk.attn_out, nullptr,
+            M, kEmbd, 0, kOCat);
+    }
     bool can_wo_chunks(sycl::queue& q, const DevWeight& a, const DevWeight& b, const Rank& rk, int M) const {
         using namespace dsv41_graph_detail;
         namespace m16 = dsv41_unsloth_bal_m16;
@@ -4423,15 +4439,16 @@ private:
         const auto* xh = reinterpret_cast<const sycl::half*>(rk.attn);
         const auto* ch = reinterpret_cast<const sycl::half*>(rk.cat);
         const bool fast_a = can_wo_a_fast_m32(a, rk, M);
+        const bool m32_b = can_wo_b_m32(q, b, rk, M);
         return for_wo_chunks(M, [&](int off, int n) {
             const auto* x = xh + size_t(off) * kQDim;
             const auto* c = ch + size_t(off) * kOCat;
             const float* y = rk.attn_out + size_t(off) * kEmbd;
             return n >= 9
                 ? (fast_a || m16::can_launch_q8p_strided_wo_a_m16_hf(q, a.type, a.ptr, nullptr, x, nullptr, c, n)) &&
-                  m16::can_launch_q8p_gemm_m16_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat)
+                  (m32_b || m16::can_launch_q8p_gemm_m16_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat))
                 : (fast_a || v3::can_launch_q8p_strided_wo_a_hf(q, a.type, a.ptr, x, nullptr, c, n)) &&
-                  v3::can_launch_q8p_gemm_m8_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat);
+                  (m32_b || v3::can_launch_q8p_gemm_m8_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat));
         });
     }
     // Both wo_a chunks, then both wo_b chunks: cat holds all M FP16 rows, so nothing is overwritten in between.
@@ -4442,18 +4459,21 @@ private:
         const auto* xh = reinterpret_cast<const sycl::half*>(rk.attn);
         auto* ch = reinterpret_cast<sycl::half*>(rk.cat);
         const bool fast_a = can_wo_a_fast_m32(a, rk, M);
+        const bool m32_b = can_wo_b_m32(q, b, rk, M);
         if (fast_a) dsv41_fast::launch_dsv41_q8p_fp16_grouped_wo_a(q, a.ptr, xh, ch, M);
         const bool ok = (fast_a || for_wo_chunks(M, [&](int off, int n) {
             const auto* x = xh + size_t(off) * kQDim;
             auto* c = ch + size_t(off) * kOCat;
             return n >= 9 ? m16::try_launch_q8p_strided_wo_a_m16_hf(q, a.type, a.ptr, nullptr, x, nullptr, c, n)
                           : v3::try_launch_q8p_strided_wo_a_hf(q, a.type, a.ptr, x, nullptr, c, n);
-        })) && for_wo_chunks(M, [&](int off, int n) {
+        })) && (m32_b ? dsv41_unsloth_bal_m32::try_launch_q8p_gemm_m32(q, b.type, b.ptr, 0u, nullptr, nullptr, ch,
+                                                                       rk.attn_out, nullptr, M, kEmbd, 0, kOCat)
+                      : for_wo_chunks(M, [&](int off, int n) {
             const auto* c = ch + size_t(off) * kOCat;
             float* y = rk.attn_out + size_t(off) * kEmbd;
             return n >= 9 ? m16::try_launch_q8p_gemm_m16_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat)
                           : v3::try_launch_q8p_gemm_m8_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat);
-        });
+        }));
         if (!ok) throw std::logic_error("DeepSeek41: validated Balanced M16 wo chunk declined");
     }
 
@@ -5081,6 +5101,32 @@ private:
                                     kHeadDim, kEmbd);
                 });
         };
+        // Wave-25N: one M32 dual-QKV launch on the clamped RTE FP16 pack of rk.cur in rk.attn (the M >= 33 handoff;
+        // the fused q_a norm rewrites it as qr_hf afterwards), bit-identical to the chunks. Card-4 cold ABBA incl. the
+        // pack, M = 17/24/32: Q8_0_P 34.7/36.6/41.7 -> 29.3/30.2/32.9 us, XMX-Q6_K 50.2/51.7/55.2 -> 37.5/38.5/45.1 us.
+        // The Q6_K chunk tail (M8) needs unsloth_bal_dec_v2_, so the M32 launch does too.
+        const auto qkv_m32 = [&](bool q8) {
+            namespace m32 = dsv41_unsloth_bal_m32;
+            auto* xh = reinterpret_cast<sycl::half*>(rk.attn);
+            const auto can = [&] {
+                return q8 ? m32::can_launch_q8p_dual_qkv_m32(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, nullptr,
+                                                             xh, rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd)
+                          : unsloth_bal_dec_v2_ &&
+                                m32::can_launch_q6k_xmx_dual_qkv_m32(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr,
+                                                                     nullptr, xh, rk.qa, rk.kv_raw, M, kQLora,
+                                                                     kHeadDim, kEmbd);
+            };
+            if (!use_bal_m32(M) || !dsv41_fast::valid_half_pack(rk.cur, xh, size_t(M) * kEmbd) || !can())
+                return false;
+            dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, xh, size_t(M) * kEmbd);
+            const bool done = q8
+                ? m32::try_launch_q8p_dual_qkv_m32(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, nullptr, xh,
+                                                   rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd)
+                : m32::try_launch_q6k_xmx_dual_qkv_m32(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, nullptr, xh,
+                                                       rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd);
+            if (!done) throw std::logic_error("DeepSeek41: validated M32 dual QKV declined");
+            return true;
+        };
         const bool bal_qkv_chunks = use_bal_m16_chunks(M);
         const bool bal_dual_qkv_q8p = b.wq_a.type == GGML_Q8_0_P && b.wkv.type == GGML_Q8_0_P &&
             (bal_m16 ? m16::try_launch_q8p_dual_qkv_m16(
@@ -5088,14 +5134,14 @@ private:
                      : bal_m8 ? dsv41_unsloth_bal::try_launch_q8p_dual_qkv(
                            q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
                            rk.kv_raw, M, kQLora, kHeadDim, kEmbd)
-                     : bal_qkv_chunks && qkv_chunks(true));
+                     : bal_qkv_chunks && (qkv_m32(true) || qkv_chunks(true)));
         const bool bal_dual_qkv_q6k_xmx = b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
             (bal_m16 ? m16::try_launch_q6k_xmx_dual_qkv_m16(
                            q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M)
                      : bal_m8 ? unsloth_bal_dec_v2_ && dsv41_unsloth_bal::try_launch_q6k_xmx_dual_qkv(
                            q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
                            rk.kv_raw, M, kQLora, kHeadDim, kEmbd)
-                     : bal_qkv_chunks && qkv_chunks(false));
+                     : bal_qkv_chunks && (qkv_m32(false) || qkv_chunks(false)));
         const bool raw_dual_qkv_q6k = !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 &&
                                       !bal_dual_qkv_q8p && !bal_dual_qkv_q6k_xmx &&
                                       can_raw_q6k_decode(M) && rk.q5k_hf &&
@@ -5315,6 +5361,22 @@ private:
                                                                                b.wq_b.N, b.wq_b.K, tp);
                 });
         };
+        // Wave-25N: XMX-Q6_K wq_b + RoPE over all 17..32 rows in one launch (cs table at rk.cat from tree_pos), on the
+        // FP16 qr the q_a norm leaves in rk.q5k_hf when qb_q6k, else the FP32 rk.qr. Bit-identical to the chunks.
+        // Card-4 cold ABBA, M = 17/24/32: 148/153/168 -> 88/91/106 us (FP16 qr), 101/109/131 us (FP32 qr).
+        const auto wqb_q6k_m32 = [&] {
+            namespace m32 = dsv41_unsloth_bal_m32;
+            const float* xf = qb_q6k ? nullptr : rk.qr;
+            const sycl::half* xh = qb_q6k ? rk.q5k_hf : nullptr;
+            if (!use_bal_m32(M) || !unsloth_bal_dec_v2_ ||
+                !m32::can_launch_q6k_xmx_wqb_rope_m32(q, b.wq_b.type, b.wq_b.ptr, xf, xh, rk.q, rk.cat, M, pos0,
+                                                      b.ratio, b.wq_b.N, b.wq_b.K, tree_pos))
+                return false;
+            if (!m32::try_launch_q6k_xmx_wqb_rope_m32(q, b.wq_b.type, b.wq_b.ptr, xf, xh, rk.q, rk.cat, M, pos0,
+                                                      b.ratio, b.wq_b.N, b.wq_b.K, tree_pos))
+                throw std::logic_error("DeepSeek41: validated M32 Q6_K wq_b RoPE declined");
+            return true;
+        };
         // Per-row cs table from tree_pos at rk.cat, then the M >= 33 prefill kernel over all M rows.
         const auto launch_wqb_fast_m32 = [&]() -> bool {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
@@ -5338,7 +5400,7 @@ private:
                  q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos))) ||
             (use_bal_m16_chunks(M) &&
              ((b.wq_b.type == GGML_Q8_0_P && wqb_rope_chunks(true)) ||
-              (b.wq_b.type == GGML_Q6_K && wqb_rope_chunks(false)))));
+              (b.wq_b.type == GGML_Q6_K && (wqb_q6k_m32() || wqb_rope_chunks(false))))));
         if (fast_m32_rope || m16_rope || bal_wqb_q6k_xmx_rope || bal_wqb_q8p_dec_rope) {
             // Fused wq_b + RoPE already wrote rotated rk.q.
         } else if (wqb_rope_eligible) {
@@ -6429,6 +6491,26 @@ private:
                 if (!m16::try_launch_q8p_gemm_m16_nt2(
                         q, b.sh_down.type, b.sh_down.ptr, nullptr, sh_hf, rk.sh_out, nullptr, M, kEmbd, kFf))
                     throw std::logic_error("DeepSeek41: validated M16 sh_down declined");
+                profile_end(q, bp_.shexp_s);
+                return;
+            }
+            // Wave-25N: Balanced wide 17..32 rows in one weight pass, bit-identical to the chunks below: the clamped
+            // RTE FP16 pack of rk.cur in the Q5_K scratch, fused gate/up/SwiGLU into the FP16 sh_a, then sh_down.
+            // Card-4 cold ABBA, M = 17/24/32: gate/up 82/84/94 -> 61/62/67 us, sh_down 37/38/40 -> 25/27/30 us.
+            namespace m32 = dsv41_unsloth_bal_m32;
+            if (use_bal_m32(M) && rk.q5k_hf && b.sh_down.K == kFf && b.sh_down.N == kEmbd &&
+                dsv41_fast::valid_half_pack(rk.cur, rk.q5k_hf, size_t(M) * kEmbd) &&
+                m32::can_launch_q8p_dual_shexp_swiglu_m32_hf(q, b.sh_gate.type, b.sh_up.type, b.sh_gate.ptr,
+                                                             b.sh_up.ptr, nullptr, rk.q5k_hf, sh_hf, b.clamp_shexp, M) &&
+                m32::can_launch_q8p_gemm_m32(q, b.sh_down.type, b.sh_down.ptr, 0u, nullptr, nullptr, sh_hf,
+                                             rk.sh_out, nullptr, M, kEmbd, 0, kFf)) {
+                dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, rk.q5k_hf, size_t(M) * kEmbd);
+                if (!m32::try_launch_q8p_dual_shexp_swiglu_m32_hf(q, b.sh_gate.type, b.sh_up.type, b.sh_gate.ptr,
+                                                                  b.sh_up.ptr, nullptr, rk.q5k_hf, sh_hf,
+                                                                  b.clamp_shexp, M) ||
+                    !m32::try_launch_q8p_gemm_m32(q, b.sh_down.type, b.sh_down.ptr, 0u, nullptr, nullptr, sh_hf,
+                                                  rk.sh_out, nullptr, M, kEmbd, 0, kFf))
+                    throw std::logic_error("DeepSeek41: validated M32 shared expert declined");
                 profile_end(q, bp_.shexp_s);
                 return;
             }

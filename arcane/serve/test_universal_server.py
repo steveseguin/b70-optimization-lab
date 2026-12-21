@@ -1683,21 +1683,29 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertFalse(sched2.wide_cache_enabled)
 
     def test_qwen4_and_deepseek_default_chunk_and_override(self):
-        for arch in ("qwen4exp", "deepseek41"):
+        for arch, default in (("qwen4exp", 256), ("deepseek41", 512)):
             worker = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
             worker.arch = arch
-            for raw, expected in ((None, 512), ("bad", 512), ("256", 256), ("0", 0)):
+            for raw, expected in ((None, default), ("bad", default), ("256", 256), ("512", 512), ("0", 0)):
                 with self.subTest(arch=arch, raw=raw):
                     env = {} if raw is None else {"B70_WIDE_PREFILL_CHUNK": raw}
                     self.assertEqual(self.scheduler(worker, env)._prefill_chunk, expected)
 
     def test_wide_cache_late_peers_elect_leader_before_revisiting_checked_slots(self):
+        self.check_late_peers({}, 256)
+
+    def test_wide_cache_late_peers_with_512_override(self):
+        self.check_late_peers({"B70_WIDE_PREFILL_CHUNK": "512"}, 512)
+
+    def check_late_peers(self, env, chunk):
+        prefix = 32 * chunk
         worker = WidePipe(mtp=0, ctx=17000, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
         worker.slots = 4
         worker._wide_prefix_cache = {}
         worker._wide_slot_hist = {}
-        sched = self.scheduler(worker)
-        shared = list(range(16384))
+        worker.arch = "qwen4exp"
+        sched = self.scheduler(worker, env)
+        shared = list(range(prefix))
         late = []
 
         def admit_during_chunk(cmd):
@@ -1712,11 +1720,11 @@ class WideMaskAndChunkTest(unittest.TestCase):
         first = sched.submit(shared + [10] * 32, 1, [])
         self.assertEqual(self.drain_wide_cache(first), ([11], "length", [0]))
         self.assertEqual([self.drain_wide_cache(req) for req in late],
-                         [([21], "length", [0]), ([31], "length", [0]), ([41], "length", [16384])])
+                         [([21], "length", [0]), ([31], "length", [0]), ([41], "length", [prefix])])
         self.assertEqual([(p[0], p[1]) for cmd, p in worker.commands if cmd == "WR"],
-                         [(0, 0), (1, 0), (2, 16384), (3, 16384)])
+                         [(0, 0), (1, 0), (2, prefix), (3, prefix)])
         chunks = [(p[0], p[1], len(p[3])) for cmd, p in worker.commands if cmd == "WC"]
-        self.assertEqual(chunks[3:35], [(2, pos, 512) for pos in range(0, 16384, 512)])
+        self.assertEqual(chunks[3:35], [(2, pos, chunk) for pos in range(0, prefix, chunk)])
 
     def test_wide_cache_continuous_wr_misses_yield_to_checked_slots(self):
         worker = WidePipe(mtp=0, ctx=1024, caps="slot_chunk=1 wide_cache=1")

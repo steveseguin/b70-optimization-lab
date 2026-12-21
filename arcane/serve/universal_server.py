@@ -6233,7 +6233,8 @@ class ContinuousBatchScheduler:
         # Wave-14A (#128): engine capabilities for masked W (WN) and one-slot prompt chunks (WC).
         caps = getattr(worker, "capabilities", None) or {}
         self._wide_mask = caps.get("wide_mask") == "1"
-        default_chunk = 512 if getattr(worker, "arch", None) in ("deepseek41", "qwen4exp") else 256
+        # Qwen4 caps prefill at 256. Larger WC requests hold the replica lock across passes.
+        default_chunk = 512 if getattr(worker, "arch", None) == "deepseek41" else 256
         try:
             chunk = int(os.environ.get("B70_WIDE_PREFILL_CHUNK", str(default_chunk)))
         except ValueError:

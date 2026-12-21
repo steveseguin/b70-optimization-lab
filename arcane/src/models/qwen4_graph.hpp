@@ -153,6 +153,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "qwen4_wide_qsa.hpp"
+#include "qwen4_wide_fast.hpp"
 #include "xe2_gdn_fused.hpp"
 #include "xe2_gdn_ba_fused.hpp"
 #include "xe2_gdn_replay_esimd.hpp"
@@ -1734,6 +1735,7 @@ public:
 #endif
     // Wide grouping and one-plane HC default on together. B70_QWEN4_WIDE_HC_B32=0 keeps grouping alone.
     const bool wide_hc_b32 = wide_fast_b32 && env_flag("B70_QWEN4_WIDE_HC_B32", true);
+    const bool wide_fast_ops = wide_fast_b32 && env_flag("B70_QWEN4_WIDE_FAST_OPS", true);
     const bool wide_qsa_splitk = env_flag("B70_QWEN4_WIDE_QSA_SPLITK", true);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
@@ -6692,6 +6694,13 @@ private:
             cfg.is_xebit4_hf, q.is_in_order(), prefill_mb_cap, cfg.n_embd, hc, hc_lr);
     }
 
+    bool use_wide_fast_ops(const sycl::queue& q, int M, bool wide, bool wide_mtp = false) const {
+        if (!wide || !wide_fast_ops || quality_mode == QualityMode::Lossless || tp != 1 ||
+            !cfg.is_xebit4_hf || cfg.n_embd != 2048 || M < 16 || !q.is_in_order()) return false;
+        return qwen4_wide::MoeBatch{wide_slots, M, wide,
+            wide_mtp || wide_spec_layout() || ::b70::verify_mode_on()}.plain();
+    }
+
     static bool aligned_hc(const void* p) {
         return p && (reinterpret_cast<uintptr_t>(p) & 63u) == 0;
     }
@@ -6792,8 +6801,24 @@ private:
             }
             return rot ? CurPack::xebit_rotated : CurPack::none;
         }
+        sycl::half* wide_lo = nullptr;
         auto down_xmx = [&](const DevWeight& weight, float* inject, bool emit_lo) {
             if (wide_p1) {
+#ifndef B70_XE_LPG
+                if (wide_fast_ops && quality_mode != QualityMode::Lossless && inject && emit_lo &&
+                    aligned_hc(rk.d_hc_lo_inj)) {
+                    // P may still be read by other down tiles. Put the up input
+                    // in the otherwise unused split-GEMM buffer (M x 260 floats).
+                    sycl::ext::oneapi::bfloat16* p = nullptr;
+                    float* sx = nullptr;
+                    xmx_scratch_pool().acquire(q, 32u * hc_dim, 0, p, sx);
+                    if (!reuse_xn_p) launch_xmx_split_x<1>(q, hc_xn, p, nullptr, M, 32, hc_dim);
+                    wide_lo = reinterpret_cast<sycl::half*>(rk.d_hc_lo_inj);
+                    qwen4_wide::launch_wide_hc(q, weight.ptr, reinterpret_cast<const sycl::half*>(p),
+                                              rk.d_hc_lo, inject, wide_lo, M);
+                    return;
+                }
+#endif
                 // The generic wrapper drops both pack flags below 33. Its typed
                 // Q8P kernel supports 16-row tiles with guarded tails, K % (8*256)
                 // == 0 and reserves at least 32*256 halves for SiLU at offset 0.
@@ -6943,7 +6968,15 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
-                if (wide_p1 && up_p1_ready) {
+                if (wide_lo) {
+                    if (!try_launch_esimd_xmx_q8p_fp16<GGML_Q8_0_P, 2, 4, false, true>(
+                            q, hw.up.ptr, reinterpret_cast<const sycl::ext::oneapi::bfloat16*>(wide_lo),
+                            rk.d_hc_gate, nullptr, hc_dim, hc_lr, M, ((M + 15) / 16) * 16, false, 1)) {
+                        // The generic up path owns P. Repack from the identical FP32 SiLU output.
+                        launch_gemm_xmx_dpas<GGML_Q8_0_P, 2, 4, true>(
+                            q, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M);
+                    }
+                } else if (wide_p1 && up_p1_ready) {
                     // Same in-order queue, no intervening scratch user. K=256,
                     // Mpad<=32, one plane. Acquiring this smaller P cannot grow it.
                     launch_gemm_xmx_dpas<GGML_Q8_0_P, 2, 4, true>(
@@ -7979,7 +8012,12 @@ private:
                 // The separate fused BA kernel has an FP32-only state ABI.
                 fuse_ba_step = !gdn_state_f16() && gdn_fuse_ba && fuse_step && S == 128 && lw.w_ba.type == GGML_Q8_0_P &&
                                cfg.n_embd > 0 && q.is_in_order();
-                if (!fuse_ba_step) {
+                if (lw.w_ba.type == GGML_Q8_0_P && hv_local == 32 && !lw.w_ba.dense_dpas_repacked &&
+                    aligned_hc(lw.w_ba.ptr) && aligned_hc(rk.d_cur) && use_wide_fast_ops(q, M, wide)) {
+                    ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
+                    qwen4_wide::launch_wide_ba(q, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a,
+                                              beta_buf, g_buf, M);
+                } else if (!fuse_ba_step) {
                     ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
                     launch_gdn_beta_alpha_fused(q, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a,
                                                 beta_buf, g_buf, hv_local, cfg.n_embd, M, lw.w_ba.type);
@@ -8601,7 +8639,21 @@ private:
             // have stride eff_top_k throughout (buffers are sized for cfg.expert_used_count).
             const int eff_top_k = moe_top_k();
             static const bool use_fused_rtr = env_flag("B70_ESIMD_DECODE", true) && env_flag("B70_FUSED_ROUTER", false);
-            if (use_fused_rtr && (!wide || vmode) && M >= 1 && (M <= 4 || vmode) &&
+            if (cfg.expert_count == 256 && eff_top_k == 8 && lw.w_router.type == GGML_BF16 &&
+                !lw.w_router.dense_dpas_repacked && aligned_hc(lw.w_router.ptr) && aligned_hc(rk.d_cur) &&
+                use_wide_fast_ops(q, M, wide, wide_mtp)) {
+                ScopedProfSink _(pr, l_rtr, static_cast<double>(lw.w_router.nbytes) +
+                                            static_cast<double>(M) * cfg.expert_count * 4.0);
+                // The original final 1..4 rows use a different summation order.
+                // Keep that dispatch intact even when ESIMD decode is disabled.
+                const int tail = M % 8 <= 4 ? M % 8 : 0;
+                const int bulk = M - tail;
+                qwen4_wide::launch_router_logits(q, lw.w_router.ptr, rk.d_cur, rk.d_router_logits, bulk);
+                if (tail) launch_gemv_kpar<GGML_BF16>(q, lw.w_router.ptr, rk.d_cur + bulk * 2048,
+                                                      rk.d_router_logits + bulk * 256, 256, 2048, tail);
+                prof_emit(q.parallel_for(sycl::nd_range<1>(M * 16, 16),
+                    qwen4_wide::WideTop8{rk.d_router_logits, rk.d_exp_ids, rk.d_exp_wts}));
+            } else if (use_fused_rtr && (!wide || vmode) && M >= 1 && (M <= 4 || vmode) &&
                 lw.w_router.type == GGML_BF16 &&
                 cfg.expert_count == 256 && eff_top_k <= 16 &&
                 (cfg.n_embd % 512) == 0 &&
