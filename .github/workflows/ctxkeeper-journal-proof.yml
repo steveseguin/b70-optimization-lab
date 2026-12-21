@@ -1,0 +1,37 @@
+name: Ctxkeeper text journal compatibility proof
+on:
+  push:
+    branches: [dot/ctxkeeper-journal-replay]
+permissions:
+  contents: read
+jobs:
+  journal:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 7
+    defaults:
+      run:
+        working-directory: tools/ctxkeeper
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.10'
+      - run: |
+          python -B -m unittest -v \
+            test_conversations.SavedConversations.test_original_request_final_response_and_managed_view_survive_process_restart \
+            test_conversations.SavedConversations.test_resume_with_new_keeper_retains_archive_and_rules \
+            test_conversations.SavedConversations.test_branch_does_not_overwrite_old_turn_or_duplicate_messages \
+            test_conversations.SavedConversations.test_input_is_durable_before_model_call_and_failure_is_not_a_completed_turn \
+            test_conversations.SavedConversations.test_simultaneous_sessions_have_separate_turns \
+            test_conversations.SavedConversations.test_background_calls_do_not_borrow_foreground_turn \
+            test_conversations.SavedConversations.test_off_by_default_and_missing_journal_cli_does_not_create_files \
+            test_conversations.SavedConversations.test_cli_lists_sessions_and_turns_and_rejects_missing_selection \
+            test_conversations.SavedConversations.test_abrupt_process_exit_preserves_input_and_pending_call \
+            test_conversations.SavedConversations.test_streamed_http_reply_has_a_durable_final_response
