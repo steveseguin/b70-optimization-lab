@@ -176,10 +176,10 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     p.add_argument(
         "--spec",
         type=int,
-        choices=range(0, 8),
+        choices=range(0, 16),
         default=None,
-        metavar="0..7",
-        help="Muse Glimmer DFlash-2 with --draft accepts 1..7 (default 3). "
+        metavar="0..15",
+        help="Muse Glimmer DFlash-2 with --draft accepts 1..15 (default 3). "
              "DeepSeek-V4.1 DSpark accepts 1..5 (default 5) or 0 for the plain target without --draft. "
              "Applied by run/plan/bench; the daemon (serve/switch/load) uses the default depth.",
     )

@@ -120,10 +120,10 @@ class MuseDFlash(unittest.TestCase):
         server.validate_draft_arch("draft.gguf", "muse-glimmer")
         args = dict(card_groups=["2", "3"], slots=1, dflash="", mtp=-1, mtp_adaptive=False,
                     draft="draft.gguf", spec=3)
-        for change in ({}, {"spec": 7}, {"spec": None}, {"draft": "", "spec": None},
+        for change in ({}, {"spec": 7}, {"spec": 15}, {"spec": None}, {"draft": "", "spec": None},
                        {"card_groups": ["2,3", "4,5"]}, {"card_groups": ["0,1,2,3"]}):
             server.validate_muse_args(**(args | change))
-        for change in ({"spec": 0}, {"spec": 8}, {"spec": True}, {"draft": ""}, {"dflash": "dir"},
+        for change in ({"spec": 0}, {"spec": 16}, {"spec": True}, {"draft": ""}, {"dflash": "dir"},
                        {"slots": 2}, {"mtp": 1}, {"mtp": -2}, {"mtp_adaptive": True}, {"mtp_tau": 0.6},
                        {"mtp_weights": "file"}, {"card_groups": ["2,3,4"]}, {"card_groups": []}):
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -228,7 +228,7 @@ class MuseDFlash(unittest.TestCase):
                 planner._preflight_universal_bundle(entry, engine, server, draft=True, vision=False, video_audio=False)
             engine.write_bytes(old + b" muse-glimmer-dflash2")
             server.write_text(server.read_text() + "def validate_muse_args(): pass\n")
-            for k in (None, 1, 3, 7):
+            for k in (None, 1, 3, 7, 12, 15):
                 result = plan(spec=k)
                 self.assertEqual(result.cards, [3])
                 self.assertIn(f"DFlash-2 k={k or 3}", result.fidelity_badge)
@@ -242,7 +242,7 @@ class MuseDFlash(unittest.TestCase):
             bal = plan(spec=None, quality="balanced")
             self.assertNotIn("--spec", bal.command)
             self.assertIn("DFlash-2 k=auto(6,3..7)", bal.fidelity_badge)
-            for kwargs in ({"draft": None, "spec": 3}, {"spec": False}, {"spec": 0}, {"spec": 8},
+            for kwargs in ({"draft": None, "spec": 3}, {"spec": False}, {"spec": 0}, {"spec": 16},
                            {"slots": 2}, {"mtp": 1}, {"mtp_adaptive": True}, {"mtp_tau_cum": 0.25},
                            {"lookup": 1}, {"dflash_spec": 3}, {"use_drafter": False}):
                 with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):

@@ -892,6 +892,9 @@ jobs:
       - name: Test Wave-24N Muse Glimmer 1.5 DFlash-2 and VNNI unpack contracts on CPU
         timeout-minutes: 5
         run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24n_prefill_df2_vnni_gpu.py
+      - name: Test Wave-24O Muse Glimmer 1.5 16-row DFlash-2 and Dpas2M contracts on CPU
+        timeout-minutes: 5
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24o_deep_draft_m16_gpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

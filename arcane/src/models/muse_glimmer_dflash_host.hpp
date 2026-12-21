@@ -33,7 +33,7 @@ inline int accepted_prefix(const int32_t* inputs, const int32_t* predictions, in
 namespace b70::muse::df2 {
 inline constexpr int layers = 5, embd = 6656, ff = 19968, vocab = 202048;
 inline constexpr int head_dim = 128, heads = 32, kv_heads = 8, q_dim = heads * head_dim, kv_dim = kv_heads * head_dim;
-inline constexpr int block = 16, max_rows = 8, window = 2048, ring = 4096;
+inline constexpr int block = 16, max_rows = 16, window = 2048, ring = 4096;
 inline constexpr int proposals = max_rows - 1;
 inline constexpr int conv_taps = 2, group_size = 16, groups = embd / group_size, dynamic = 2 * conv_taps * groups;
 inline constexpr int rank = 256, topk = 16, mask = 201818, chunks = 32;
@@ -42,13 +42,14 @@ inline constexpr float theta = 500000.f, eps = 1e-5f;
 inline constexpr std::array<int, 5> taps{2, 14, 26, 38, 50};
 inline constexpr int features = embd * int(taps.size());
 static_assert(embd % group_size == 0 && ring >= window + max_rows && (ring & (ring - 1)) == 0);
+static_assert(max_rows == kPolicyMaxRows && max_rows <= 16);
 
 struct DdTreePlan {
     int n = 1;
     bool is_tree = false;
     int8_t parent[max_rows]{-1};
     int8_t depth[max_rows]{};
-    uint8_t anc_mask[max_rows]{};
+    uint16_t anc_mask[max_rows]{};
     uint8_t anc_row[max_rows][max_rows]{};
     int32_t tokens[max_rows]{};
 };
@@ -58,16 +59,16 @@ inline void finalize_tree_plan(DdTreePlan& plan) {
         throw std::logic_error("Muse DDTree: invalid size or root");
     plan.is_tree = false;
     plan.depth[0] = 0;
-    plan.anc_mask[0] = 1;
+    plan.anc_mask[0] = uint16_t(1u);
     plan.anc_row[0][0] = 0;
     for (int i = 1; i < plan.n; ++i) {
         const int p = plan.parent[i];
         // DFS can only extend the previous row or backtrack to one of its ancestors.
-        if (p < 0 || p >= i || !(plan.anc_mask[i - 1] & (1u << p)))
+        if (p < 0 || p >= i || !(plan.anc_mask[i - 1] & uint16_t(1u << p)))
             throw std::logic_error("Muse DDTree: invalid DFS parent");
         plan.is_tree |= p != i - 1;
         plan.depth[i] = plan.depth[p] + 1;
-        plan.anc_mask[i] = plan.anc_mask[p] | (1u << i);
+        plan.anc_mask[i] = uint16_t(plan.anc_mask[p] | uint16_t(1u << i));
         std::copy_n(plan.anc_row[p], plan.depth[i], plan.anc_row[i]);
         plan.anc_row[i][plan.depth[i]] = uint8_t(i);
     }
@@ -211,7 +212,7 @@ inline float parse_ddtree_temp(const char* s) {
 
 inline int parse_ddtree_nodes(const char* s) {
     if (!s || !*s) return 0;
-    constexpr const char* error = "Muse: B70_MUSE_DDTREE_NODES must be in [1,7]";
+    constexpr const char* error = "Muse: B70_MUSE_DDTREE_NODES must be in [1,15]";
     const int nodes = parse_depth(s, error);
     if (nodes < 1 || nodes >= max_rows || *s) throw std::invalid_argument(error);
     return nodes;

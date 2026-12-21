@@ -33,9 +33,9 @@ static void policies() {
         for (bool bf16x2 : {false, true}) for (bool xmx : {false, true}) {
             for (bool explicit_spec : {false, true})
                 expect(resolve_spec_policy(mode, false, explicit_spec, 99, "bad", "bad", bf16x2, xmx), 0, 0, 0, false);
-            for (int k = 1; k <= 7; ++k) {
+            for (int k = 1; k <= 15; ++k) {
                 expect(resolve_spec_policy(mode, true, true, k, nullptr, "6,3,7", bf16x2, xmx), k, k, k, false);
-                expect(resolve_spec_policy(mode, true, true, k, "1,7", "5", bf16x2, xmx), k, 1, 7, true);
+                expect(resolve_spec_policy(mode, true, true, k, "1,15", "5", bf16x2, xmx), k, 1, 15, true);
             }
             expect(resolve_spec_policy(mode, true, false, 6, "2,4", "7", bf16x2, xmx), 3, 2, 4, true);
             expect(resolve_spec_policy(mode, true, false, 6, "3,3", nullptr, bf16x2, xmx), 3, 3, 3, false);
@@ -46,10 +46,12 @@ static void policies() {
                 expect(automatic(nullptr), 6, 3, 7, true);
                 expect(automatic(""), 6, 3, 7, true);
                 expect(automatic("7"), 7, 7, 7, false);
+                expect(automatic("15"), 15, 15, 15, false);
                 expect(automatic("6,3,7"), 6, 3, 7, true);
+                expect(automatic("12,4,15"), 12, 4, 15, true);
                 expect(automatic("4,4,4"), 4, 4, 4, false);
-                expect(automatic("1,1,7"), 1, 1, 7, true);
-                expect(automatic("7,1,7"), 7, 1, 7, true);
+                expect(automatic("1,1,15"), 1, 1, 15, true);
+                expect(automatic("15,1,15"), 15, 1, 15, true);
             } else {
                 expect(automatic(nullptr), 3, 3, 3, false);
                 expect(automatic("7"), 3, 3, 3, false);
@@ -70,16 +72,16 @@ static void policies() {
 }
 
 static void invalid_policies() {
-    for (const char* bad : {"0", "8", "-1", "5,6,7", "6,3,5", "6,0,7", "6,3,8", "6,3,7x", "abc",
+    for (const char* bad : {"0", "16", "-1", "5,6,7", "6,3,5", "6,0,7", "6,3,16", "6,3,7x", "abc",
                             "7x", "6,3", "6,,7", "6,3,", "6,3,7,1", "7 ", "4294967302", "999999999999999999999"}) {
         // The constructor also runs this parser before loading a Lossless graph.
         rejects([&] { df::parse_bal_spec(bad); }, "B70_MUSE_BAL_SPEC");
         rejects([&] { resolve_spec_policy(1, true, false, 3, nullptr, bad, true, true); }, "B70_MUSE_BAL_SPEC");
     }
-    for (const char* bad : {"0,3", "3,8", "4,7", "1,2", "3", "3,", "1,7x", "1,7,2", "abc"})
+    for (const char* bad : {"0,3", "3,16", "4,7", "1,2", "3", "3,", "1,7x", "1,7,2", "abc"})
         rejects([&] { resolve_spec_policy(2, true, false, 6, bad, "7", true, true); }, "B70_MUSE_DEPTH_ADAPT");
     rejects([] { resolve_spec_policy(0, true, true, 6, "1,5", nullptr, false, false); }, "B70_MUSE_DEPTH_ADAPT");
-    for (int k : {-1, 0, 8})
+    for (int k : {-1, 0, 16})
         rejects([&] { resolve_spec_policy(1, true, true, k, nullptr, "7", true, true); }, "--spec");
 }
 
@@ -94,13 +96,13 @@ static void scratch_limits() {
     CHECK(bf::choose_project_ks(8, df::ff, df::features, false) > 0);
     CHECK(!bf::choose_project_ks(8, df::ff, df::features, true));
     CHECK(!df::bf16x2_fits(df::features, capacity));
-    for (int drafts = 1; drafts < df::max_rows; ++drafts) {
+    for (int drafts = 1; drafts < 8; ++drafts) {
         for (int tp : {1, 2, 4}) {
             CHECK((bf::choose_project_ks(drafts, df::vocab / tp, df::embd, false) > 0) == (drafts >= 6));
             CHECK((bf::choose_gate_up_ks(drafts + 1, df::ff / tp, df::embd, false) > 0) == (tp == 1 && drafts >= 5));
         }
     }
-    for (int drafts = 1; drafts < df::max_rows; ++drafts) {
+    for (int drafts = 1; drafts < 8; ++drafts) {
         CHECK(bf::choose_project_ks(drafts, df::vocab, df::embd, true) == 0);
         CHECK(bf::choose_gate_up_ks(drafts + 1, df::ff, df::embd, true) == (drafts >= 5 ? 1 : 0));
         CHECK(bf::choose_gate_up_ks(drafts + 1, df::ff / 2, df::embd, true) == (drafts >= 6 ? 2 : 0));

@@ -26,6 +26,8 @@ namespace b70::q4k_muse_vnni {
 
 inline constexpr int kTileBytes = 2176;
 inline constexpr size_t kMaxPartialsFloats = 327680;
+inline constexpr size_t kMaxPartialsFloats2M = 2 * kMaxPartialsFloats;
+inline constexpr size_t max_partials_for_m(int m) { return m <= 8 ? kMaxPartialsFloats : kMaxPartialsFloats2M; }
 
 struct alignas(64) PackedUniformQ4KTile16x256 {
     float d[16];
@@ -134,13 +136,17 @@ inline bool pack_uniform_q4k_rows_to_vnni(const uint8_t* raw, int N, int K, uint
     });
 }
 
+inline bool dpas_2m_enabled() {
+    return env_flag("B70_MUSE_DPAS_2M", true);
+}
+
 inline constexpr int choose_ks(int requested, int m, int n, int k) {
     if (requested != 1 && requested != 2 && requested != 4 && requested != 8) return 0;
-    if (m < 1 || m > 8 || n <= 0 || n % 16 || k < 256 || k % 256) return 0;
+    if (m < 1 || m > 16 || n <= 0 || n % 16 || k < 256 || k % 256) return 0;
     // partition_start(blocks, part, ks) splits any blocks >= ks into contiguous
     // non-empty spans (including 26-, 78-, and 130-block Muse/DFlash-2 matrices).
     if ((k / 256) < requested) return 0;
-    return (requested == 1 || size_t(requested) * m * n <= kMaxPartialsFloats) ? requested : 0;
+    return (requested == 1 || size_t(requested) * m * n <= max_partials_for_m(m)) ? requested : 0;
 }
 
 inline constexpr int partition_start(int blocks, int part, int ks) {
@@ -153,7 +159,7 @@ inline constexpr int select_ks(int preferred, int m, int n, int k, int outputs =
     if (!choose_ks(1, m, n, k)) return 0;
     int ks = preferred ? preferred : 1;
     while (ks < 8 && n / 16 * ks < 1536) ks *= 2;
-    while (ks > 1 && (!choose_ks(ks, m, n, k) || size_t(ks) * m * n * outputs > kMaxPartialsFloats))
+    while (ks > 1 && (!choose_ks(ks, m, n, k) || size_t(ks) * m * n * outputs > max_partials_for_m(m)))
         ks /= 2;
     return ks;
 }
@@ -352,14 +358,19 @@ inline void simt_project_m(sycl::queue& q, const uint8_t* w, const float* x, flo
 }
 
 inline void simt_project(sycl::queue& q, const uint8_t* w, const float* x, float* y, int n, int k, int m) {
-    if (!w || !x || !y || n <= 0 || n % 16 || k < 256 || k % 256)
+    if (!w || !x || !y || n <= 0 || n % 16 || k < 256 || k % 256 || m < 1)
         throw std::invalid_argument("Muse VNNI SIMT project: shape");
-    switch (m) {
-        case 1: return simt_project_m<1>(q,w,x,y,n,k); case 2: return simt_project_m<2>(q,w,x,y,n,k);
-        case 3: return simt_project_m<3>(q,w,x,y,n,k); case 4: return simt_project_m<4>(q,w,x,y,n,k);
-        case 5: return simt_project_m<5>(q,w,x,y,n,k); case 6: return simt_project_m<6>(q,w,x,y,n,k);
-        case 7: return simt_project_m<7>(q,w,x,y,n,k); case 8: return simt_project_m<8>(q,w,x,y,n,k);
-        default: throw std::invalid_argument("Muse VNNI SIMT expects M=1..8");
+    for (int m0 = 0; m0 < m; ) {
+        const int step = std::min(8, m - m0);
+        const float* xm = x + size_t(m0) * k;
+        float* ym = y + size_t(m0) * n;
+        switch (step) {
+            case 1: simt_project_m<1>(q,w,xm,ym,n,k); break; case 2: simt_project_m<2>(q,w,xm,ym,n,k); break;
+            case 3: simt_project_m<3>(q,w,xm,ym,n,k); break; case 4: simt_project_m<4>(q,w,xm,ym,n,k); break;
+            case 5: simt_project_m<5>(q,w,xm,ym,n,k); break; case 6: simt_project_m<6>(q,w,xm,ym,n,k); break;
+            case 7: simt_project_m<7>(q,w,xm,ym,n,k); break; case 8: simt_project_m<8>(q,w,xm,ym,n,k); break;
+        }
+        m0 += step;
     }
 }
 
@@ -376,17 +387,23 @@ inline void simt_project4_m(sycl::queue& q, const uint8_t* const (&w)[4], const 
 
 inline void simt_project4(sycl::queue& q, const uint8_t* const (&w)[4], const float* x,
                           float* const (&y)[4], const int (&n)[4], int k, int m) {
-    if (!x || !project4_width(n) || k < 256 || k % 256)
+    if (!x || !project4_width(n) || k < 256 || k % 256 || m < 1)
         throw std::invalid_argument("Muse VNNI SIMT x4: shape or input");
     for (int j = 0; j < 4; ++j)
         if (!w[j] || !y[j]) throw std::invalid_argument("Muse VNNI SIMT x4: null weight or output");
-    auto run = [&]<int M>() { simt_project4_m<M>(q,w,x,y,n,k); };
-    switch (m) {
-        case 1: return run.template operator()<1>(); case 2: return run.template operator()<2>();
-        case 3: return run.template operator()<3>(); case 4: return run.template operator()<4>();
-        case 5: return run.template operator()<5>(); case 6: return run.template operator()<6>();
-        case 7: return run.template operator()<7>(); case 8: return run.template operator()<8>();
-        default: throw std::invalid_argument("Muse VNNI SIMT x4 expects M=1..8");
+    for (int m0 = 0; m0 < m; ) {
+        const int step = std::min(8, m - m0);
+        const float* xm = x + size_t(m0) * k;
+        float* const ym[4] = {y[0] + size_t(m0) * n[0], y[1] + size_t(m0) * n[1],
+                              y[2] + size_t(m0) * n[2], y[3] + size_t(m0) * n[3]};
+        auto run = [&]<int M>() { simt_project4_m<M>(q,w,xm,ym,n,k); };
+        switch (step) {
+            case 1: run.template operator()<1>(); break; case 2: run.template operator()<2>(); break;
+            case 3: run.template operator()<3>(); break; case 4: run.template operator()<4>(); break;
+            case 5: run.template operator()<5>(); break; case 6: run.template operator()<6>(); break;
+            case 7: run.template operator()<7>(); break; case 8: run.template operator()<8>(); break;
+        }
+        m0 += step;
     }
 }
 
@@ -400,15 +417,20 @@ inline void simt_gate_m(sycl::queue& q, const uint8_t* g, const uint8_t* u, cons
 
 inline void simt_gate_up_swiglu(sycl::queue& q, const uint8_t* g, const uint8_t* u, const float* x,
                                 float* y, int n, int k, int m) {
-    if (!g || !u || !x || !y || n <= 0 || n % 16 || k < 256 || k % 256)
+    if (!g || !u || !x || !y || n <= 0 || n % 16 || k < 256 || k % 256 || m < 1)
         throw std::invalid_argument("Muse VNNI SIMT gate/up: shape or pointer");
-    auto run = [&]<int M>() { simt_gate_m<M>(q,g,u,x,y,n,k); };
-    switch (m) {
-        case 1: return run.template operator()<1>(); case 2: return run.template operator()<2>();
-        case 3: return run.template operator()<3>(); case 4: return run.template operator()<4>();
-        case 5: return run.template operator()<5>(); case 6: return run.template operator()<6>();
-        case 7: return run.template operator()<7>(); case 8: return run.template operator()<8>();
-        default: throw std::invalid_argument("Muse VNNI SIMT gate/up expects M=1..8");
+    for (int m0 = 0; m0 < m; ) {
+        const int step = std::min(8, m - m0);
+        const float* xm = x + size_t(m0) * k;
+        float* ym = y + size_t(m0) * n;
+        auto run = [&]<int M>() { simt_gate_m<M>(q,g,u,xm,ym,n,k); };
+        switch (step) {
+            case 1: run.template operator()<1>(); break; case 2: run.template operator()<2>(); break;
+            case 3: run.template operator()<3>(); break; case 4: run.template operator()<4>(); break;
+            case 5: run.template operator()<5>(); break; case 6: run.template operator()<6>(); break;
+            case 7: run.template operator()<7>(); break; case 8: run.template operator()<8>(); break;
+        }
+        m0 += step;
     }
 }
 
@@ -467,10 +489,15 @@ struct PackPrefillInput : SimtProps {
 
 template<int Planes = 2>
 inline void split_activation(sycl::queue& q, const float* x, bf16* p, float* sx, int m, int k) {
-    if (!x || !p || !sx || m < 1 || m > 8 || k < 256 || k % 256)
+    if (!x || !p || !sx || m < 1 || m > 16 || k < 256 || k % 256)
         throw std::invalid_argument("Muse VNNI activation split: shape");
-    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(8) * (k / 256) * 16, 128),
-                             SplitActivation<Planes>{{}, x, p, sx, m, k}));
+    if (m <= 8) {
+        prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(8) * (k / 256) * 16, 128),
+                                 SplitActivation<Planes>{{}, x, p, sx, m, k}));
+    } else {
+        prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(16) * (k / 256) * 16, 128),
+                                 PackPrefillInput<Planes>{{}, x, p, sx, m, k, 16}));
+    }
 }
 
 struct EsimdProps {
@@ -660,6 +687,148 @@ struct DpasGateUpPartials : EsimdProps {
         const int part = id % KS;
         project_tile<Planes, KS, Streaming, true>(g, p, sx, partials + size_t(part) * m * n,
                                                  n, k, m, (id / KS) * 16, part, u);
+    }
+};
+
+// Two-M-tile verification (M = 9..16, padded = 16). Loads and unpacks each
+// weight slice once across both 8-row activation tiles. In GateUp mode the
+// gate and up weight groups are sequenced so w_tr and up_tr never overlap
+// inside 128-GRF.
+template<int Planes, int KS, bool Streaming, bool GateUp = false>
+ESIMD_INLINE void project_tile_2m(const uint8_t* w, const bf16* p, const float* sx, float* y,
+                                  int n, int k, int m, int n0, int part,
+                                  const uint8_t* u = nullptr) SYCL_ESIMD_FUNCTION {
+    const int blocks = k / 256;
+    const size_t plane = size_t(16) * k;
+    Acc total0 = 0.f, total1 = 0.f;
+    Acc up_total0 = 0.f, up_total1 = 0.f;
+    const int end = partition_start(blocks, part + 1, KS);
+    for (int b = partition_start(blocks, part, KS); b < end; ++b) {
+        const auto* t = tile(w, n0, b, k);
+        Acc acc0 = 0.f, acc1 = 0.f;
+#pragma nounroll
+        for (int grp = 0; grp < 4; ++grp) {
+            const auto w_tr = load_q_grp_2d<Streaming>(t, grp);
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const size_t off0 = size_t(b * 16 + grp * 4 + sub) * 256;
+                const auto ah0 = es::block_load<bf16, 128>(p + off0);
+                const auto ah1 = es::block_load<bf16, 128>(p + off0 + 128);
+                const auto bh = unpack_group_step(w_tr, sub);
+                acc0 = xmx::dpas<8, 8, float>(acc0, bh, ah0);
+                acc1 = xmx::dpas<8, 8, float>(acc1, bh, ah1);
+                if constexpr (Planes == 2) {
+                    const auto al0 = es::block_load<bf16, 128>(p + plane + off0);
+                    const auto al1 = es::block_load<bf16, 128>(p + plane + off0 + 128);
+                    acc0 = xmx::dpas<8, 8, float>(acc0, bh, al0);
+                    acc1 = xmx::dpas<8, 8, float>(acc1, bh, al1);
+                }
+            }
+        }
+        accumulate_block(total0, acc0, t, sx + b * 16);
+        accumulate_block(total1, acc1, t, sx + b * 16 + 8);
+        if constexpr (GateUp) {
+            const auto* up = tile(u, n0, b, k);
+            Acc up_acc0 = 0.f, up_acc1 = 0.f;
+#pragma nounroll
+            for (int grp = 0; grp < 4; ++grp) {
+                const auto up_tr = load_q_grp_2d<Streaming>(up, grp);
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    const size_t off0 = size_t(b * 16 + grp * 4 + sub) * 256;
+                    const auto ah0 = es::block_load<bf16, 128>(p + off0);
+                    const auto ah1 = es::block_load<bf16, 128>(p + off0 + 128);
+                    const auto bu = unpack_group_step(up_tr, sub);
+                    up_acc0 = xmx::dpas<8, 8, float>(up_acc0, bu, ah0);
+                    up_acc1 = xmx::dpas<8, 8, float>(up_acc1, bu, ah1);
+                    if constexpr (Planes == 2) {
+                        const auto al0 = es::block_load<bf16, 128>(p + plane + off0);
+                        const auto al1 = es::block_load<bf16, 128>(p + plane + off0 + 128);
+                        up_acc0 = xmx::dpas<8, 8, float>(up_acc0, bu, al0);
+                        up_acc1 = xmx::dpas<8, 8, float>(up_acc1, bu, al1);
+                    }
+                }
+            }
+            accumulate_block(up_total0, up_acc0, up, sx + b * 16);
+            accumulate_block(up_total1, up_acc1, up, sx + b * 16 + 8);
+        }
+    }
+    if constexpr (GateUp && KS > 1) {
+        float* up_y = y + size_t(KS) * m * n + n0;
+        store_tile(up_y, up_total0, n, 8);
+        store_tile(up_y + size_t(8) * n, up_total1, n, m - 8);
+    } else if constexpr (GateUp) {
+        total0 = (total0 / (1.f + es::exp(-total0))) * up_total0;
+        total1 = (total1 / (1.f + es::exp(-total1))) * up_total1;
+    }
+    store_tile(y + n0, total0, n, 8);
+    store_tile(y + size_t(8) * n + n0, total1, n, m - 8);
+}
+
+template<int Planes, int KS, bool Streaming>
+struct DpasProject2M : EsimdProps {
+    const uint8_t* w;
+    const bf16* p;
+    const float* sx;
+    float* y;
+    int n, k, m;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int id = int(it.get_global_id(0));
+        if (id >= (n / 16) * KS) return;
+        const int part = id % KS, n0 = (id / KS) * 16;
+        project_tile_2m<Planes, KS, Streaming>(w, p, sx, y + size_t(part) * m * n, n, k, m, n0, part);
+    }
+};
+
+template<int Planes, int KS, bool Streaming>
+struct DpasProject4_2M : EsimdProps {
+    const uint8_t *w0, *w1, *w2, *w3;
+    const bf16* p;
+    const float* sx;
+    float *y0, *y1, *y2, *y3, *partials;
+    int g1, g2, g3, groups, k, m;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int id = int(it.get_global_id(0));
+        if (id >= groups * KS) return;
+        const int part = id % KS, g = id / KS;
+        const uint8_t* w = w0;
+        float* y = y0;
+        int begin = 0, end = g1;
+        if (g >= g3)      { w = w3; y = y3; begin = g3; end = groups; }
+        else if (g >= g2) { w = w2; y = y2; begin = g2; end = g3; }
+        else if (g >= g1) { w = w1; y = y1; begin = g1; end = g2; }
+        if constexpr (KS > 1) y = partials + (size_t(part) * groups + begin) * 16 * m;
+        project_tile_2m<Planes, KS, Streaming>(w, p, sx, y, (end - begin) * 16, k, m, (g - begin) * 16, part);
+    }
+};
+
+template<int Planes, bool Streaming>
+struct DpasGateUpSwiglu2M : EsimdProps {
+    const uint8_t *g, *u;
+    const bf16* p;
+    const float* sx;
+    float* y;
+    int n, k, m;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int id = int(it.get_global_id(0));
+        if (id >= n / 16) return;
+        project_tile_2m<Planes, 1, Streaming, true>(g, p, sx, y, n, k, m, id * 16, 0, u);
+    }
+};
+
+template<int Planes, int KS, bool Streaming>
+struct DpasGateUpPartials2M : EsimdProps {
+    const uint8_t *g, *u;
+    const bf16* p;
+    const float* sx;
+    float* partials;
+    int n, k, m;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int id = int(it.get_global_id(0));
+        if (id >= (n / 16) * KS) return;
+        const int part = id % KS;
+        project_tile_2m<Planes, KS, Streaming, true>(g, p, sx, partials + size_t(part) * m * n,
+                                                    n, k, m, (id / KS) * 16, part, u);
     }
 };
 
@@ -1032,10 +1201,21 @@ inline void dpas_project(sycl::queue& q, const uint8_t* w, const float* x, bf16*
                          float* partials, float* y, int n, int k, int m, int planes = 2, int ks = 1,
                          bool same_input = false, bool streaming = false) {
     if (!w || !y) throw std::invalid_argument("Muse VNNI DPAS: null weight or output");
+    if (m > 8 && m <= 16 && !dpas_2m_enabled()) {
+        dpas_project(q, w, x, p, sx, partials, y, n, k, 8, planes, select_project_ks(8, n, k), false, streaming);
+        dpas_project(q, w, x + size_t(8) * k, p, sx, partials, y + size_t(8) * n, n, k, m - 8,
+                     planes, select_project_ks(m - 8, n, k), false, streaming);
+        return;
+    }
     dispatch_dpas(q, x, p, sx, partials, n, k, m, planes, ks, same_input, streaming,
         [&]<int Planes, int KS, bool Streaming>() {
-            prof_emit(q.parallel_for(verify_range(size_t(n / 16) * KS),
-                DpasProject<Planes, KS, Streaming>{{}, w, p, sx, KS == 1 ? y : partials, n, k, m}));
+            const auto grid = verify_range(size_t(n / 16) * KS);
+            if (m <= 8)
+                prof_emit(q.parallel_for(grid,
+                    DpasProject<Planes, KS, Streaming>{{}, w, p, sx, KS == 1 ? y : partials, n, k, m}));
+            else
+                prof_emit(q.parallel_for(grid,
+                    DpasProject2M<Planes, KS, Streaming>{{}, w, p, sx, KS == 1 ? y : partials, n, k, m}));
             if constexpr (KS > 1)
                 prof_emit(q.parallel_for(combine_range(m * n), Combine<KS>{{}, partials, y, m * n}));
         });
@@ -1047,12 +1227,26 @@ inline void dpas_project4(sycl::queue& q, const uint8_t* const (&w)[4], const fl
     for (int j = 0; j < 4; ++j)
         if (!w[j] || !y[j]) throw std::invalid_argument("Muse VNNI DPAS x4: null weight or output");
     const int width = project4_width(n);
+    if (m > 8 && m <= 16 && !dpas_2m_enabled()) {
+        float* const y1[4] = {y[0] + size_t(8) * n[0], y[1] + size_t(8) * n[1],
+                              y[2] + size_t(8) * n[2], y[3] + size_t(8) * n[3]};
+        dpas_project4(q, w, x, p, sx, partials, y, n, k, 8, planes, select_project4_ks(8, n, k), false, streaming);
+        dpas_project4(q, w, x + size_t(8) * k, p, sx, partials, y1, n, k, m - 8,
+                      planes, select_project4_ks(m - 8, n, k), false, streaming);
+        return;
+    }
     dispatch_dpas(q, x, p, sx, partials, width, k, m, planes, ks, same_input, streaming,
         [&]<int Planes, int KS, bool Streaming>() {
             const int g1 = n[0] / 16, g2 = g1 + n[1] / 16, g3 = g2 + n[2] / 16;
-            prof_emit(q.parallel_for(verify_range(size_t(width / 16) * KS),
-                DpasProject4<Planes, KS, Streaming>{{}, w[0], w[1], w[2], w[3], p, sx,
-                    y[0], y[1], y[2], y[3], partials, g1, g2, g3, width / 16, k, m}));
+            const auto grid = verify_range(size_t(width / 16) * KS);
+            if (m <= 8)
+                prof_emit(q.parallel_for(grid,
+                    DpasProject4<Planes, KS, Streaming>{{}, w[0], w[1], w[2], w[3], p, sx,
+                        y[0], y[1], y[2], y[3], partials, g1, g2, g3, width / 16, k, m}));
+            else
+                prof_emit(q.parallel_for(grid,
+                    DpasProject4_2M<Planes, KS, Streaming>{{}, w[0], w[1], w[2], w[3], p, sx,
+                        y[0], y[1], y[2], y[3], partials, g1, g2, g3, width / 16, k, m}));
             if constexpr (KS > 1)
                 prof_emit(q.parallel_for(combine_range(m * width), Combine4<KS>{{}, partials,
                     y[0], y[1], y[2], y[3], g1 * 16 * m, g2 * 16 * m, g3 * 16 * m, m * width}));
@@ -1062,16 +1256,30 @@ inline void dpas_project4(sycl::queue& q, const uint8_t* const (&w)[4], const fl
 inline void dpas_gate_up_swiglu(sycl::queue& q, const uint8_t* g, const uint8_t* u, const float* x,
                                 bf16* p, float* sx, float* partials, float* y, int n, int k, int m,
                                 int planes = 2, int ks = 1, bool same_input = false, bool streaming = false) {
-    if (!g || !u || !y || (ks > 1 && size_t(2) * ks * m * n > kMaxPartialsFloats))
+    if (!g || !u || !y || (ks > 1 && size_t(2) * ks * m * n > max_partials_for_m(m)))
         throw std::invalid_argument("Muse VNNI gate/up: weights, output or scratch");
+    if (m > 8 && m <= 16 && !dpas_2m_enabled()) {
+        dpas_gate_up_swiglu(q, g, u, x, p, sx, partials, y, n, k, 8, planes,
+                            select_gate_up_ks(8, n, k), false, streaming);
+        dpas_gate_up_swiglu(q, g, u, x + size_t(8) * k, p, sx, partials, y + size_t(8) * n, n, k, m - 8,
+                            planes, select_gate_up_ks(m - 8, n, k), false, streaming);
+        return;
+    }
     dispatch_dpas(q, x, p, sx, partials, n, k, m, planes, ks, same_input, streaming,
         [&]<int Planes, int KS, bool Streaming>() {
             const auto grid = verify_range(size_t(n / 16) * KS);
             if constexpr (KS == 1) {
-                prof_emit(q.parallel_for(grid, DpasGateUpSwiglu<Planes, Streaming>{{}, g, u, p, sx, y, n, k, m}));
+                if (m <= 8)
+                    prof_emit(q.parallel_for(grid, DpasGateUpSwiglu<Planes, Streaming>{{}, g, u, p, sx, y, n, k, m}));
+                else
+                    prof_emit(q.parallel_for(grid, DpasGateUpSwiglu2M<Planes, Streaming>{{}, g, u, p, sx, y, n, k, m}));
             } else {
-                prof_emit(q.parallel_for(grid, DpasGateUpPartials<Planes, KS, Streaming>{
-                    {}, g, u, p, sx, partials, n, k, m}));
+                if (m <= 8)
+                    prof_emit(q.parallel_for(grid, DpasGateUpPartials<Planes, KS, Streaming>{
+                        {}, g, u, p, sx, partials, n, k, m}));
+                else
+                    prof_emit(q.parallel_for(grid, DpasGateUpPartials2M<Planes, KS, Streaming>{
+                        {}, g, u, p, sx, partials, n, k, m}));
                 prof_emit(q.parallel_for(combine_range(m * n), CombineGate<KS>{{}, partials, y, m * n}));
             }
         });

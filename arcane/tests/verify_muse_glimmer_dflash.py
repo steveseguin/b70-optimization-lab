@@ -23,7 +23,7 @@ def steps(text, *, require_mixed=True):
     for m in re.finditer(r"^\[Muse\] DFlash-2 steps=(\d+) guessed=(\d+) kept=(\d+) prefix=([\d,]+)$", text, re.M):
         count, guessed, kept = map(int, m.groups()[:3])
         prefix = list(map(int, m[4].split(",")))
-        if not (count > 0 and guessed >= kept >= 0 and len(prefix) == 7 and prefix == sorted(prefix, reverse=True)
+        if not (count > 0 and guessed >= kept >= 0 and len(prefix) in (7, 15) and prefix == sorted(prefix, reverse=True)
                 and count >= prefix[0] and kept == sum(prefix)):
             raise ValueError("Invalid DFlash-2 counts or prefix lengths")
         if require_mixed and kept in (0, guessed):
@@ -37,8 +37,8 @@ def main():
     p.add_argument("--engine", type=Path, default=Path(__file__).resolve().parents[1] / "build/b70_engine")
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--draft", type=Path)
-    p.add_argument("--spec", type=int, choices=range(8), required=True, help="0 tests serial decoding")
-    p.add_argument("--control-depth", type=int, choices=range(8), default=0)
+    p.add_argument("--spec", type=int, choices=range(16), required=True, help="0 tests serial decoding")
+    p.add_argument("--control-depth", type=int, choices=range(16), default=0)
     p.add_argument("--card", type=int, default=0, help="Index of first card in a contiguous group")
     p.add_argument("--tp", type=int, choices=(1, 2, 4), default=1, help="Candidate card count")
     p.add_argument("--host", action="store_true", help="Require host staging for every multi-card arm")

@@ -432,7 +432,7 @@ def check_dispatch(run, report, assisted):
     if muse and assisted:
         for row, s in zip(drafted_rows, stats, strict=True):
             if (s["steps"] <= 0 or s["steps"] + s["accepted"] + 1 != len(row["output_ids"])
-                    or len(s["through"]) != 7 or any(s["through"][report["depth"]:])
+                    or len(s["through"]) not in (7, 15) or any(s["through"][report["depth"]:])
                     or any(type(t) is not int or not 0 <= t <= s["steps"] for t in s["through"])
                     or sum(s["through"]) != s["accepted"] or s["through"] != sorted(s["through"], reverse=True)):
                 raise ValueError("Wrong DFlash acceptance counts")

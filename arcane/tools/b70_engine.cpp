@@ -1503,7 +1503,7 @@ int main(int argc, char** argv) {
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1,\n"
                 "                 lossless, balanced or speed, FP16 KV only)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
-                "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..7]]   (muse-glimmer-dflash2, default k=3)\n"
+                "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--embed-host | --no-embed-host] (deepseek41: enable or disable host embeddings)\n"
@@ -2224,8 +2224,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: muse-glimmer supports --draft <DFlash-2.gguf> or --lookup 0..7\n");
             return 2;
         }
-        if (spec_explicit && (draft_path.empty() || spec_k < 1 || spec_k > 7)) {
-            std::fprintf(stderr, "ERROR: muse-glimmer --spec requires --draft and depth 1..7\n");
+        if (spec_explicit && (draft_path.empty() || spec_k < 1 || spec_k >= b70::muse::df2::kPolicyMaxRows)) {
+            std::fprintf(stderr, "ERROR: muse-glimmer --spec requires --draft and depth 1..15\n");
             return 2;
         }
         if (!draft_path.empty()) {

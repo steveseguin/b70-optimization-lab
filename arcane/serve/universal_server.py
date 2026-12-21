@@ -3779,6 +3779,7 @@ def validate_lookup_args(lookup: Any, slots: int, dflash: str, draft: str, mtp: 
 
 
 DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP --draft depth (b70_engine: --mtp 0..4 or --spec 1..4)
+MUSE_DFLASH_SPEC_MAX = 15  # Muse Glimmer DFlash-2 --draft depth (dflash.block_size=16, 1..15)
 
 
 def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int, mtp_adaptive: bool,
@@ -3789,17 +3790,18 @@ def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int
         raise ValueError("Muse Glimmer needs 1, 2 or 4 cards per replica and --slots 1")
     if dflash or mtp not in (-1, 0) or mtp_adaptive or mtp_tau is not None or mtp_tau_cum is not None or mtp_weights:
         raise ValueError("Muse Glimmer uses --draft <DFlash-2.gguf>. Omit --dflash and MTP options.")
-    if spec is not None and (not draft or type(spec) is not int or not 1 <= spec <= 7):
-        raise ValueError("Muse Glimmer --spec needs --draft and a depth in 1..7")
+    if spec is not None and (not draft or type(spec) is not int or not 1 <= spec <= MUSE_DFLASH_SPEC_MAX):
+        raise ValueError(f"Muse Glimmer --spec needs --draft and a depth in 1..{MUSE_DFLASH_SPEC_MAX}")
 
 
-def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None, mtp: int, slots: int) -> None:
+def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None, mtp: int, slots: int,
+                          *, spec_max: int = 7) -> None:
     """--draft <drafter.gguf> [--spec N | --mtp N] and --vision <mmproj.gguf>, one sequence only.
 
-    --draft is the Inkling-2 or Muse DFlash-2 drafter (--spec 1..7), the Gemma-4 gemma4-assistant MTP drafter, the
-    Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4) or the DeepSeek-V4.1 DSpark drafter (--spec 1..5,
-    no --mtp). The depth is given once; b70_engine applies the arch-specific range (and ignores --mtp for Inkling-2,
-    which has no MTP head)."""
+    --draft is the Inkling-2 DFlash-2 drafter (--spec 1..7), the Muse Glimmer DFlash-2 drafter (--spec 1..15), the
+    Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4) or the
+    DeepSeek-V4.1 DSpark drafter (--spec 1..5, no --mtp). The depth is given once; b70_engine applies the
+    arch-specific range (and ignores --mtp for Inkling-2, which has no MTP head)."""
     if draft:
         if dflash:
             raise ValueError("--draft (GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
@@ -3809,8 +3811,8 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None
             raise ValueError(f"Invalid --mtp {mtp} with --draft; expected 0..{DRAFT_MTP_MAX} (or -1 auto) for MTP drafter depth")
         if spec is not None and mtp > 0:
             raise ValueError(f"--spec {spec} and --mtp {mtp} both set the --draft depth; pass only one")
-        if spec is not None and (spec < 1 or spec > 7):
-            raise ValueError(f"Invalid --spec {spec}; expected 1..7 with --draft")
+        if spec is not None and (spec < 1 or spec > spec_max):
+            raise ValueError(f"Invalid --spec {spec}; expected 1..{spec_max} with --draft")
     if vision and slots > 1:
         raise ValueError(f"--vision requires --slots 1 (got {slots}); the wide worker protocol has no image command")
 
@@ -5246,7 +5248,8 @@ class EngineWorker:
         validate_decode_wire(decode_wire, mode)
         validate_p2p_mode(p2p)
         validate_dflash_args(dflash, dflash_spec, mtp, slots, mtp_weights)
-        validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots)
+        spec_max = MUSE_DFLASH_SPEC_MAX if gguf_architecture(gguf) == "muse-glimmer" else 7
+        validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots, spec_max=spec_max)
         validate_lookup_args(lookup, slots, dflash, draft, mtp)
 
         card_spec = cards.strip() if cards.strip() else str(card)
@@ -10122,9 +10125,12 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"--mtp must be -1 (auto) or 0..7 (got {args.mtp})")
     if args.slots < 1 or args.slots > 64:
         ap.error(f"--slots must be 1..64 (got {args.slots})")
+    # The engine reports its arch only after loading; read the GGUF header so FP16-KV-only models never get Q8_0 KV.
+    model_arch = gguf_architecture(args.model)
     try:
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
-        validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots)
+        validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots,
+                              spec_max=MUSE_DFLASH_SPEC_MAX if model_arch == "muse-glimmer" else 7)
         validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
         _validate_prefix_cache(args.prefix_cache_dir, args.prefix_cache_max_bytes)
         if args.tts_helper is not None:
@@ -10153,8 +10159,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.vision_helper_card is not None and args.vision_helper_card < 0:
         ap.error("--vision-helper-card must be a nonnegative card index")
 
-    # The engine reports its arch only after loading; read the GGUF header so FP16-KV-only models never get Q8_0 KV.
-    model_arch = gguf_architecture(args.model)
     try:
         eff_mode, eff_kv = resolve_mode_kv(args.mode, args.kv, model_arch)
         if model_arch == "muse-glimmer":

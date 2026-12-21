@@ -12,44 +12,67 @@
 namespace b70::muse {
 
 struct TreeDeviceMeta {
-    int8_t depth[8];
-    uint8_t anc_row[8][8];
+    uint64_t depth_nibbles;
+    uint64_t anc_nibbles[16];
 
     // Keep every access to the by-value kernel arguments at a fixed offset.
     // Variable subscripts here make IGC copy the whole functor to scratch.
     static_assert(std::endian::native == std::endian::little);
     int node_depth(int m) const {
-        return int((std::bit_cast<uint64_t>(depth) >> (8 * m)) & 255);
+        return int((depth_nibbles >> (4 * m)) & 15u);
     }
     uint64_t ancestors(int m) const {
-        const auto a = (m & 1) ? std::bit_cast<uint64_t>(anc_row[1]) : std::bit_cast<uint64_t>(anc_row[0]);
-        const auto b = (m & 1) ? std::bit_cast<uint64_t>(anc_row[3]) : std::bit_cast<uint64_t>(anc_row[2]);
-        const auto c = (m & 1) ? std::bit_cast<uint64_t>(anc_row[5]) : std::bit_cast<uint64_t>(anc_row[4]);
-        const auto d = (m & 1) ? std::bit_cast<uint64_t>(anc_row[7]) : std::bit_cast<uint64_t>(anc_row[6]);
-        return (m & 4) ? ((m & 2) ? d : c) : ((m & 2) ? b : a);
+        const uint64_t a0 = (m & 1) ? anc_nibbles[1] : anc_nibbles[0];
+        const uint64_t a1 = (m & 1) ? anc_nibbles[3] : anc_nibbles[2];
+        const uint64_t a2 = (m & 1) ? anc_nibbles[5] : anc_nibbles[4];
+        const uint64_t a3 = (m & 1) ? anc_nibbles[7] : anc_nibbles[6];
+        const uint64_t a4 = (m & 1) ? anc_nibbles[9] : anc_nibbles[8];
+        const uint64_t a5 = (m & 1) ? anc_nibbles[11] : anc_nibbles[10];
+        const uint64_t a6 = (m & 1) ? anc_nibbles[13] : anc_nibbles[12];
+        const uint64_t a7 = (m & 1) ? anc_nibbles[15] : anc_nibbles[14];
+        const uint64_t b0 = (m & 2) ? a1 : a0;
+        const uint64_t b1 = (m & 2) ? a3 : a2;
+        const uint64_t b2 = (m & 2) ? a5 : a4;
+        const uint64_t b3 = (m & 2) ? a7 : a6;
+        const uint64_t c0 = (m & 4) ? b1 : b0;
+        const uint64_t c1 = (m & 4) ? b3 : b2;
+        return (m & 8) ? c1 : c0;
     }
     static size_t physical(uint64_t ancestors, int kv_pos, int t) {
-        return t < kv_pos ? t : kv_pos + int((ancestors >> (8 * (t - kv_pos))) & 255);
+        return t < kv_pos ? size_t(t) : size_t(kv_pos + int((ancestors >> (4 * (t - kv_pos))) & 15u));
     }
 };
-struct TreePathRows { int8_t row[8]; };
-static_assert(sizeof(TreeDeviceMeta) == 72 && sizeof(TreePathRows) == 8 && df2::max_rows == 8);
+struct TreePathRows {
+    uint64_t row_nibbles;
+    int at(int j) const { return int((row_nibbles >> (4 * j)) & 15u); }
+};
+static_assert(sizeof(TreeDeviceMeta) == 136 && sizeof(TreePathRows) == 8 && df2::max_rows == 16);
 
 inline TreeDeviceMeta tree_device_meta(const df2::DdTreePlan& plan) {
     TreeDeviceMeta meta{};
-    for (int m = 0; m < plan.n; ++m) {
-        meta.depth[m] = plan.depth[m];
-        for (int d = 0; d <= meta.depth[m]; ++d) meta.anc_row[m][d] = plan.anc_row[m][d];
+    const int n = std::min<int>(std::max<int>(plan.n, 0), df2::max_rows);
+    for (int m = 0; m < n; ++m) {
+        const int depth = plan.depth[m];
+        if (depth < 0 || depth >= df2::max_rows)
+            throw std::logic_error("Muse DDTree: node depth out of range");
+        meta.depth_nibbles |= uint64_t(depth & 15u) << (4 * m);
+        uint64_t anc = 0;
+        for (int d = 0; d <= depth; ++d) {
+            if (plan.anc_row[m][d] >= df2::max_rows)
+                throw std::logic_error("Muse DDTree: ancestor row out of range");
+            anc |= uint64_t(plan.anc_row[m][d]) << (4 * d);
+        }
+        meta.anc_nibbles[m] = anc;
     }
     return meta;
 }
 
 inline TreePathRows tree_path_rows(const int* rows, int count) {
-    if (count < 1 || count > 8 || rows[0] != 0) throw std::invalid_argument("Muse: invalid tree path");
+    if (count < 1 || count > df2::max_rows || rows[0] != 0) throw std::invalid_argument("Muse: invalid tree path");
     TreePathRows path{};
     for (int j = 1; j < count; ++j) {
-        if (rows[j] <= rows[j - 1] || rows[j] >= 8) throw std::invalid_argument("Muse: invalid tree row");
-        path.row[j] = int8_t(rows[j]);
+        if (rows[j] <= rows[j - 1] || rows[j] >= df2::max_rows) throw std::invalid_argument("Muse: invalid tree row");
+        path.row_nibbles |= uint64_t(rows[j] & 15u) << (4 * j);
     }
     return path;
 }
@@ -168,7 +191,7 @@ inline sycl::event launch_qk_prep_tree(sycl::queue& q, float* qb, float* kb, con
                                        int kv_local, int head_dim, float eps, bool rope, int pos0, float theta, int row0,
                                        int cap, TreeDeviceMeta meta) {
     if (!q.is_in_order()) throw std::invalid_argument("Muse qk_prep_tree needs an in-order queue");
-    if (head_dim != QkPrepTreeKernel::D || M < 1 || M > 8 || h_local < 1 || kv_local < 1 || row0 < 0 || pos0 < 0 ||
+    if (head_dim != QkPrepTreeKernel::D || M < 1 || M > df2::max_rows || h_local < 1 || kv_local < 1 || row0 < 0 || pos0 < 0 ||
         (cap && (row0 + M > 2 * cap || M > cap)))
         throw std::invalid_argument("Muse qk_prep_tree: unsupported shape");
     constexpr int WG = 8 * QkPrepTreeKernel::SG;
@@ -208,7 +231,7 @@ struct RopeTreeKernel {
 
 inline void launch_rope_tree(sycl::queue& q, float* buf, int M, int n_heads, int head_dim, int rope_dim,
                              int pos0, float theta, TreeDeviceMeta meta) {
-    if (M < 1 || M > 8 || n_heads < 1 || rope_dim <= 0 || rope_dim > head_dim || (rope_dim & 1))
+    if (M < 1 || M > df2::max_rows || n_heads < 1 || rope_dim <= 0 || rope_dim > head_dim || (rope_dim & 1))
         throw std::invalid_argument("Muse: invalid tree RoPE geometry");
     const int total = M * n_heads * (rope_dim / 2);
     prof_emit(q.parallel_for(sycl::nd_range<1>((total + 255) / 256 * 256, 256),
@@ -225,6 +248,7 @@ struct MuseTreeAttention {
     int kv_pos, n_heads, n_kv_heads, gqa_ratio, swa_window;
     float scale;
     TreeDeviceMeta meta;
+    int m_base = 0;
 
     int end(int m) const { return kv_pos + meta.node_depth(m) + 1; }
     int start(int m) const {
@@ -255,10 +279,11 @@ struct MuseGqaTreeSplitKPartKernel {
         const int wg = int(it.get_group(0));
         const int sp = wg % n_splits, tmp = wg / n_splits;
         const int groups = (a.n_heads + NSG - 1) / NSG;
-        const int m = tmp / groups, h = tmp % groups * NSG + int(sg.get_group_linear_id());
+        const int m_loc = tmp / groups, h = tmp % groups * NSG + int(sg.get_group_linear_id());
         if (h >= a.n_heads) return;
+        const int m = a.m_base + m_loc;
         const int kvh = h / a.gqa_ratio;
-        const size_t head = size_t(m) * a.n_heads + h;
+        const size_t head = size_t(m_loc) * a.n_heads + h;
         const size_t idx = head * n_splits + sp;
         const int end = a.end(m), start = a.start(m), row_len = end - start;
         const int splits = detail::gqa_splitk_row_splits(row_len, a.n_heads, 128);
@@ -318,7 +343,7 @@ struct MuseGqaTreeShortKernel {
     static constexpr int NSG = 16, SG = 16;
     MuseTreeAttention a;
     float* out;
-    int short_mask;
+    uint32_t short_mask;
     sycl::local_accessor<float, 1> smax, ssum, sout;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -329,7 +354,7 @@ struct MuseGqaTreeShortKernel {
 
     void operator()(sycl::nd_item<1> it) const {
         const int head = int(it.get_group(0)), m = head / a.n_heads;
-        if (!(short_mask & (1 << m))) return;
+        if (!(short_mask & (1u << m))) return;
         const int kvh = head % a.n_heads / a.gqa_ratio;
         const auto sg = it.get_sub_group();
         const int sg_id = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
@@ -397,32 +422,45 @@ inline void launch_muse_gqa_tree(
     const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale,
     int swa_window, TreeDeviceMeta meta) {
-    if (!q.is_in_order() || head_dim != 128 || M < 1 || M > 8 || n_kv_heads < 1 ||
+    if (!q.is_in_order() || head_dim != 128 || M < 1 || M > df2::max_rows || n_kv_heads < 1 ||
         n_heads < 1 || n_heads % n_kv_heads || kv_pos < 0 || swa_window < 0)
         throw std::invalid_argument("Muse: invalid tree attention geometry");
     const MuseTreeAttention a{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, kv_pos, n_heads, n_kv_heads,
-                              n_heads / n_kv_heads, swa_window, scale, meta};
-    int splits = 0, short_mask = 0;
+                              n_heads / n_kv_heads, swa_window, scale, meta, 0};
+    int splits = 0;
+    uint32_t short_mask = 0;
     for (int m = 0; m < M; ++m) {
         const int s = detail::gqa_splitk_enabled()
                         ? detail::gqa_splitk_row_splits(a.end(m) - a.start(m), n_heads, 128) : 0;
-        if (!s) short_mask |= 1 << m;
+        if (!s) short_mask |= 1u << m;
         splits = std::max(splits, s);
     }
     // The shared merge expects dense rows. On straddling trees its zero-mass
     // placeholders are replaced in order by the short kernel below.
+    // Sub-batch rows whenever M * n_heads * splits * 130 exceeds the 8 MiB scratch pool
+    // (e.g. 1x B70 n_heads=32, splits=32, M=16 splits into 15 + 1 with 0 B extra VRAM).
     if (splits) {
-        const size_t parts = size_t(M) * n_heads * splits;
-        if (parts * 130 > detail::kGqaSplitkRowCapFloats)
+        const size_t per_row_floats = size_t(n_heads) * splits * 130;
+        const int max_sub_m = int(detail::kGqaSplitkRowCapFloats / per_row_floats);
+        if (max_sub_m < 1)
             throw std::invalid_argument("Muse: tree exceeds split-K scratch");
-        float* po = detail::gqa_splitk_scratch_pool().acquire(q, parts * 130);
-        float* ms = po + parts * 128;
         constexpr int NSG = detail::kGqaSplitkNsg, WG = NSG * 16;
-        const size_t items = size_t(M) * ((n_heads + NSG - 1) / NSG) * WG;
-        prof_emit(q.parallel_for(sycl::nd_range<1>(items * splits, WG),
-                                 MuseGqaTreeSplitKPartKernel<Q8_KV>{a, po, ms, splits}));
-        prof_emit(q.parallel_for(sycl::nd_range<1>(items, WG),
-                                 detail::GqaSplitKMergeKernel<128>{po, ms, out, n_heads, splits}));
+        const size_t row_items = size_t((n_heads + NSG - 1) / NSG) * WG;
+        for (int m0 = 0; m0 < M; m0 += max_sub_m) {
+            const int sub_m = std::min(max_sub_m, M - m0);
+            const size_t parts = size_t(sub_m) * n_heads * splits;
+            float* po = detail::gqa_splitk_scratch_pool().acquire(q, parts * 130);
+            float* ms = po + parts * 128;
+            MuseTreeAttention sub = a;
+            sub.Q = Q + size_t(m0) * n_heads * 128;
+            sub.m_base = m0;
+            float* sub_out = out + size_t(m0) * n_heads * 128;
+            const size_t items = size_t(sub_m) * row_items;
+            prof_emit(q.parallel_for(sycl::nd_range<1>(items * splits, WG),
+                                     MuseGqaTreeSplitKPartKernel<Q8_KV>{sub, po, ms, splits}));
+            prof_emit(q.parallel_for(sycl::nd_range<1>(items, WG),
+                                     detail::GqaSplitKMergeKernel<128>{po, ms, sub_out, n_heads, splits}));
+        }
     }
     if (short_mask) {
         prof_emit(q.submit([&](sycl::handler& h) {
@@ -434,8 +472,9 @@ inline void launch_muse_gqa_tree(
 }
 
 // A lane owns eight consecutive dimensions at every row of this head.
-// The first four lanes also own one Q8 scale block each. All source reads
-// precede every store in the owning lane, even when the path overlaps itself.
+// The first four lanes also own one Q8 scale block each. Path rows are
+// strictly increasing with path.at(0) == 0, so path.at(j) >= j always and
+// copying in ascending order is safe in-place with zero register pressure.
 template<bool Q8_KV>
 struct CompactMuseKvPathKernel {
     const MuseLayerKvDesc* descs;
@@ -456,38 +495,40 @@ struct CompactMuseKvPathKernel {
         const int base = w.window > 0 ? ring_pos : pos;
         auto* k = Q8_KV ? reinterpret_cast<Vec*>(w.k_q8) : reinterpret_cast<Vec*>(w.k_f16);
         auto* v = Q8_KV ? reinterpret_cast<Vec*>(w.v_q8) : reinterpret_cast<Vec*>(w.v_f16);
-        Vec keys[7], values[7];
-        sycl::half ks[7], vs[7];
-#pragma unroll
-        for (int j = 1; j < 8; ++j) {
-            if (j >= count) continue;
-            const size_t src = size_t(base + path.row[j]) * kv_heads + head;
-            keys[j - 1] = k[src * 16 + lane];
-            values[j - 1] = v[src * 16 + lane];
+        for (int j = 1; j < count; ++j) {
+            const int r_off = path.at(j);
+            const size_t src = size_t(base + r_off) * kv_heads + head;
+            const Vec key = k[src * 16 + lane];
+            const Vec val = v[src * 16 + lane];
+            sycl::half ks = 0, vs = 0;
             if constexpr (Q8_KV) {
                 if (lane < 4) {
-                    ks[j - 1] = w.k_sc[src * 4 + lane];
-                    vs[j - 1] = w.v_sc[src * 4 + lane];
+                    ks = w.k_sc[src * 4 + lane];
+                    vs = w.v_sc[src * 4 + lane];
                 }
             }
-        }
-#pragma unroll
-        for (int j = 1; j < 8; ++j) {
-            if (j >= count) continue;
-            auto write = [&](int row) {
-                const size_t dst = size_t(row) * kv_heads + head;
-                k[dst * 16 + lane] = keys[j - 1];
-                v[dst * 16 + lane] = values[j - 1];
+            const int row = base + j;
+            const size_t dst0 = size_t(row) * kv_heads + head;
+            k[dst0 * 16 + lane] = key;
+            v[dst0 * 16 + lane] = val;
+            if constexpr (Q8_KV) {
+                if (lane < 4) {
+                    w.k_sc[dst0 * 4 + lane] = ks;
+                    w.v_sc[dst0 * 4 + lane] = vs;
+                }
+            }
+            if (w.window > 0) {
+                const int twin = row < cap ? row + cap : row - cap;
+                const size_t dst1 = size_t(twin) * kv_heads + head;
+                k[dst1 * 16 + lane] = key;
+                v[dst1 * 16 + lane] = val;
                 if constexpr (Q8_KV) {
                     if (lane < 4) {
-                        w.k_sc[dst * 4 + lane] = ks[j - 1];
-                        w.v_sc[dst * 4 + lane] = vs[j - 1];
+                        w.k_sc[dst1 * 4 + lane] = ks;
+                        w.v_sc[dst1 * 4 + lane] = vs;
                     }
                 }
-            };
-            const int row = base + j;
-            write(row);
-            if (w.window > 0) write(row < cap ? row + cap : row - cap);
+            }
         }
     }
 };
@@ -496,6 +537,7 @@ template<bool Q8_KV>
 inline void launch_compact_muse_kv_path(sycl::queue& q, const MuseLayerKvDesc* descs, int n_layers, int kv_heads,
                                         int pos, int ring_pos, int cap, const int* path_rows, int count) {
     const auto path = tree_path_rows(path_rows, count);
+    if (cap && cap < count) throw std::invalid_argument("Muse: ring capacity smaller than compacted path");
     if (count == 1) return;
     prof_emit(q.parallel_for(sycl::nd_range<1>(n_layers * kv_heads * 16, 16),
                              CompactMuseKvPathKernel<Q8_KV>{descs, kv_heads, pos, ring_pos, cap, count, path}));

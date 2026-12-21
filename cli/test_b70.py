@@ -4307,8 +4307,8 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         self.assertEqual((opts.spec, opts.quality), (3, "balanced"))
         self.assertIsNone(main._opts_from_args(main.build_parser().parse_args(["plan", "m"])).spec)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            main.build_parser().parse_args(["plan", "m", "--spec", "8"])
-        self.assertEqual(main.build_parser().parse_args(["plan", "muse15", "--spec", "7"]).spec, 7)
+            main.build_parser().parse_args(["plan", "m", "--spec", "16"])
+        self.assertEqual(main.build_parser().parse_args(["plan", "muse15", "--spec", "15"]).spec, 15)
         # The daemon payload has no DSpark depth: refuse rather than drop it.
         for argv in (["serve", "--spec", "3"], ["switch", "m", "--spec", "0"], ["load", "m", "--spec", "2"]):
             err = io.StringIO()

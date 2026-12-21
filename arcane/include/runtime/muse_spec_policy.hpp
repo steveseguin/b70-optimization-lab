@@ -13,7 +13,7 @@
 
 namespace b70::muse::df2 {
 
-inline constexpr int kPolicyMaxRows = kVerifyChunkMax;
+inline constexpr int kPolicyMaxRows = 16;
 
 struct SpecPolicy {
     int start = 0, lo = 0, hi = 0;
@@ -32,7 +32,7 @@ inline int parse_depth(const char*& text, const char* error) {
 
 inline SpecPolicy parse_bal_spec(const char* text) {
     if (!text || !*text) return {6, 3, 7, true};
-    constexpr const char* error = "Muse: B70_MUSE_BAL_SPEC must be K or START,LO,HI with 1 <= LO <= START <= HI <= 7";
+    constexpr const char* error = "Muse: B70_MUSE_BAL_SPEC must be K or START,LO,HI with 1 <= LO <= START <= HI <= 15";
     const int start = parse_depth(text, error);
     if (!*text) return {start, start, start, false};
     if (*text++ != ',') throw std::invalid_argument(error);
@@ -49,7 +49,7 @@ inline SpecPolicy resolve_spec_policy(int mode, bool has_assistant, bool spec_ex
     if (!has_assistant) return {};
     const int base = spec_explicit ? explicit_k : 3;
     if (adapt_env && *adapt_env) {
-        constexpr const char* error = "Muse: B70_MUSE_DEPTH_ADAPT=LO,HI needs 1 <= LO <= --spec <= HI <= 7";
+        constexpr const char* error = "Muse: B70_MUSE_DEPTH_ADAPT=LO,HI needs 1 <= LO <= --spec <= HI <= 15";
         const int lo = parse_depth(adapt_env, error);
         if (*adapt_env++ != ',') throw std::invalid_argument(error);
         const int hi = parse_depth(adapt_env, error);
@@ -58,7 +58,7 @@ inline SpecPolicy resolve_spec_policy(int mode, bool has_assistant, bool spec_ex
     }
     if (spec_explicit || mode == 0 || !bf16x2_on || !xmx_on) {
         if (base < 1 || base >= kPolicyMaxRows)
-            throw std::invalid_argument("Muse: --spec 1..7 requires the DFlash-2 companion");
+            throw std::invalid_argument("Muse: --spec 1..15 requires the DFlash-2 companion");
         return {base, base, base, false};
     }
     return parse_bal_spec(bal_spec_env);

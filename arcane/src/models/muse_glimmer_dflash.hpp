@@ -117,13 +117,11 @@ struct CompactTappedPathKernel {
     }
     void operator()(sycl::nd_item<1> it) const {
         const int c = int(it.get_global_id(0));
-        float saved[proposals];
-#pragma unroll
-        for (int j = 1; j < max_rows; ++j)
-            if (j < count) saved[j - 1] = tapped[path.row[j] * features + c];
-#pragma unroll
-        for (int j = 1; j < max_rows; ++j)
-            if (j < count) tapped[j * features + c] = saved[j - 1];
+        for (int j = 1; j < count; ++j) {
+            const int r = path.at(j);
+            if (r == j) continue;
+            tapped[size_t(j) * features + c] = tapped[size_t(r) * features + c];
+        }
     }
 };
 
@@ -174,7 +172,7 @@ T* alloc_pinned_readback(DeviceContext& d, size_t count) {
 
 namespace df2 {
 
-static_assert(max_rows == kVerifyChunkMax);
+static_assert(max_rows == block);
 inline constexpr int ratio = heads / kv_heads;
 inline constexpr size_t partials = size_t(heads) * max_rows * chunks;
 
@@ -477,7 +475,7 @@ class Assistant : private History {
         if (!vnni || !bf16x2_fits(k_in, p.bf16x2_max_k)) return VnniPath::None;
         if (dpas_verify_for(rows, k_in) && q4k_muse_vnni::vnni_verify_for(rows, n_out, k_in, vnni_min_m_))
             return VnniPath::VerifyDpas;
-        if (balanced_mode_ && xmx_enabled_ && uniform_prefill_ && !verify_mode_on() && rows >= 9)
+        if (balanced_mode_ && xmx_enabled_ && uniform_prefill_ && !verify_mode_on() && rows > max_rows)
             return VnniPath::PrefillDpas;
         return VnniPath::None;
     }
@@ -507,14 +505,20 @@ class Assistant : private History {
             }
             return vnni_simt_chunks(*p.q, w, src, dst, n);
         }
-        if (dpas_verify_enabled(n) && w.type == GGML_Q4_K && bf16x2_fits(w.K, p.bf16x2_max_k) &&
+        if (dpas_verify_enabled(n) && n <= 8 && w.type == GGML_Q4_K && bf16x2_fits(w.K, p.bf16x2_max_k) &&
             q4k_muse_bf16x2::use_project(n, w.N, w.K)) {
             auto& s = bf16x2_scratch_(r, w.K);
             return q4k_muse_bf16x2::project(*p.q, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, n, s.partials);
         }
 #endif
-        if (uniform_ && n <= max_rows && w.type == GGML_Q4_K)
-            return q4k_uniform::project(*p.q, w, src, dst, n);
+        if (uniform_ && n <= max_rows && w.type == GGML_Q4_K) {
+            for (int m0 = 0; m0 < n; ) {
+                const int step = std::min(8, n - m0);
+                q4k_uniform::project(*p.q, w, src + size_t(m0) * w.K, dst + size_t(m0) * w.N, step);
+                m0 += step;
+            }
+            return;
+        }
 #ifndef B70_XE_LPG
         if (balanced_mode_ && xmx_enabled_ && uniform_prefill_ && uniform_ && n > 32 &&
             !verify_mode_on() && w.type == GGML_Q4_K)
@@ -601,7 +605,7 @@ class Assistant : private History {
                     q4k_muse_vnni::simt_gate_up_swiglu(*p.q, w.gate.ptr, w.up.ptr, p.conv, swiglu_out,
                                                        w.gate.N, embd, n);
                 }
-            } else if (dpas_verify_enabled(n) && bf16x2_fits(embd, p.bf16x2_max_k) &&
+            } else if (dpas_verify_enabled(n) && n <= 8 && bf16x2_fits(embd, p.bf16x2_max_k) &&
                        q4k_muse_bf16x2::use_gate_up(n, w.gate.N, embd)) {
                 auto& s = bf16x2_scratch_(r, embd);
                 q4k_muse_bf16x2::gate_up_swiglu(*p.q, w.gate.ptr, w.up.ptr, p.conv, s.packed, s.sums,
@@ -609,7 +613,12 @@ class Assistant : private History {
             } else
 #endif
             {
-                q4k_uniform::gate_up_swiglu(*p.q, w.gate, w.up, p.conv, swiglu_out, n);
+                for (int m0 = 0; m0 < n; ) {
+                    const int step = std::min(8, n - m0);
+                    q4k_uniform::gate_up_swiglu(*p.q, w.gate, w.up, p.conv + size_t(m0) * embd,
+                                                swiglu_out + size_t(m0) * w.gate.N, step);
+                    m0 += step;
+                }
             }
         } else {
             mm(p, r, w.gate, p.conv, p.s.ff_gate, n);
@@ -779,11 +788,20 @@ class Assistant : private History {
     void propose_part(int r, int pos, int32_t anchor, int n, const Finish& finish) {
         DrafterScope scope;
         Part& p = parts_[size_t(r)];
-        InlineTokens8 ids{};
-        ids.ids[0] = anchor;
-        std::fill_n(ids.ids + 1, n, mask);
-        launch_embed_lookup(*p.q, p.embed.type, p.embed.ptr, nullptr, p.s.x, n + 1, embd, 1.f, ids);
-        for (const Layer& w : p.blocks) layer(p, r, w, pos, n + 1);
+        const int rows = n + 1;
+        for (int r0 = 0; r0 < rows; r0 += 8) {
+            const int step = std::min(8, rows - r0);
+            InlineTokens8 ids{};
+            if (r0 == 0) {
+                ids.ids[0] = anchor;
+                std::fill_n(ids.ids + 1, step - 1, mask);
+            } else {
+                std::fill_n(ids.ids, step, mask);
+            }
+            launch_embed_lookup(*p.q, p.embed.type, p.embed.ptr, nullptr,
+                                p.s.x + size_t(r0) * embd, step, embd, 1.f, ids);
+        }
+        for (const Layer& w : p.blocks) layer(p, r, w, pos, rows);
         launch_rmsnorm(*p.q, p.s.x + embd, p.out_norm, p.s.norm, n, embd, eps);
         if (tp_ == 1) {
             mm(p, r, p.head, p.s.norm, p.s.logits, n, p.head_vnni);

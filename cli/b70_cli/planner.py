@@ -1563,8 +1563,8 @@ class B70UniversalAdapter:
                 raise ValueError("Muse Glimmer --spec requires --draft <DFlash-2.gguf>")
             if draft_path and opts.spec is not None:
                 muse_depth = opts.spec
-                if type(muse_depth) is not int or not 1 <= muse_depth <= 7:
-                    raise ValueError("Muse Glimmer --spec must be an integer in 1..7")
+                if type(muse_depth) is not int or not 1 <= muse_depth <= 15:
+                    raise ValueError("Muse Glimmer --spec must be an integer in 1..15")
         elif opts.spec is not None:
             raise ValueError(
                 f"--spec sets the DeepSeek-V4.1 DSpark depth; arch='{arch_low}' uses --mtp (MTP drafters) or "

@@ -15,7 +15,7 @@ class MuseVisionHost(unittest.TestCase):
     def build_run(self, sanitize=False):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "vision_host"
-            flags = ["g++", "-std=c++20", "-DB70_SHARED_HOST_ONLY", "-Wall", "-Wextra"]
+            flags = ["g++", "-std=c++20", "-DB70_SHARED_HOST_ONLY", "-Wall", "-Wextra", "-ffp-contract=off"]
             if sanitize:
                 flags += ["-O1", "-g", "-fsanitize=address,undefined",
                           "-fno-omit-frame-pointer", "-fno-pie", "-no-pie"]
