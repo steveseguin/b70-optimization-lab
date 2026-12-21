@@ -888,6 +888,7 @@ def summarize_cell(
     max_tokens: int,
     prime_ttft_ms: float | None = None,
     prime_prompt_tokens: int | None = None,
+    prime_ok: bool | None = None,
     health_delta: dict[str, Any] | None = None,
     vram_gib_per_card: dict[str, float] | None = None,
     new_gpu_faults: int = 0,
@@ -961,6 +962,7 @@ def summarize_cell(
         "e2e_p95_ms": round(percentile(e2es, 95.0), 2),
         "prime_ttft_ms": round(prime_ttft_ms, 2) if prime_ttft_ms is not None else None,
         "prime_prompt_tokens": prime_prompt_tokens,
+        "prime_ok": prime_ok,
         "replica_request_dist": dict(sorted(replica_dist.items())),
         "health_delta": health_delta or {},
         "vram_gib_per_card": vram_map,
@@ -999,6 +1001,7 @@ def run_swarm_cell(
     )
     prime_ttft_ms: float | None = None
     prime_prompt_tokens: int | None = None
+    prime_ok: bool | None = None
     if workload == "shared_prefix" and prime_shared:
         prime_prompt = prompts.pop()
         prime_res = run_streaming_request(
@@ -1011,7 +1014,8 @@ def run_swarm_cell(
             reasoning_effort=reasoning_effort,
             timeout_s=timeout_s,
         )
-        if not prime_res.ok:
+        prime_ok = prime_res.ok
+        if not prime_ok:
             print(f"[bench_code_swarm] WARN shared-prefix prime failed: {prime_res.error}", file=sys.stderr, flush=True)
         prime_ttft_ms = prime_res.ttft_ms
         prime_prompt_tokens = prime_res.prompt_tokens
@@ -1061,6 +1065,7 @@ def run_swarm_cell(
         max_tokens=max_tokens,
         prime_ttft_ms=prime_ttft_ms,
         prime_prompt_tokens=prime_prompt_tokens,
+        prime_ok=prime_ok,
         health_delta=_diff_health_stats(health_before, health_after),
         vram_gib_per_card=vram_map,
         new_gpu_faults=n_faults,
@@ -1083,8 +1088,11 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for c in report.get("cells") or []:
+        workload = c["workload"]
+        if c.get("prime_ok") is False:
+            workload += " (prime failed)"
         lines.append(
-            f"| {c['workload']} | {c['prompt_tokens_avg']:.0f} | {c['concurrency']} | {c['requests_ok']}/{c['requests_total']} "
+            f"| {workload} | {c['prompt_tokens_avg']:.0f} | {c['concurrency']} | {c['requests_ok']}/{c['requests_total']} "
             f"| **{c['agg_output_tok_s']:.1f}** | {c['steady_decode_tok_s']:.1f} | {c['agg_prefill_tok_s']:.1f} "
             f"| {c['prefix_cache_hit_pct']:.1f}% | {c['prefix_cache_hit_tok_s']:.1f} | {c['tasks_per_min']:.1f} "
             f"| {c['ttft_p50_ms']:.0f}/{c['ttft_p95_ms']:.0f} | {c['itl_p50_ms']:.1f}/{c['itl_p95_ms']:.1f} "
