@@ -1,0 +1,35 @@
+name: Arcane chart local Pages staging proof
+on:
+  push:
+    branches: [dot/arcane-swarm-chart-stage-proof]
+permissions:
+  contents: read
+jobs:
+  stage-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Stage exact draft files without publishing
+        shell: bash
+        run: |
+          python3 -m unittest tools/test_stage_pages.py
+          python3 tools/stage-pages.py --source-sha "$GITHUB_SHA" --output "$RUNNER_TEMP/arcane-site" --report "$RUNNER_TEMP/pages-report.json" --max-bytes 900000000
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          import os
+          stage = Path(os.environ["RUNNER_TEMP"]) / "arcane-site"
+          path = Path("docs/assets/arcane-six-b70-code-swarm-selected.svg")
+          assert (stage / path).read_bytes() == path.read_bytes()
+          svg = ElementTree.parse(stage / path).getroot()
+          assert svg.get("aria-labelledby") == "title desc"
+          assert {child.get("id") for child in svg} >= {"title", "desc"}
+          for name in ("index.html", "downloads.html"):
+              html = (stage / name).read_text()
+              assert f'src="{path}"' in html
+              assert 'arcane-v2.4-b70-6card-code-swarm-chart.png' not in html
+          print("ARCanE chart staged byte-for-byte; both pages reference the new SVG.")
+          PY
