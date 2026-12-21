@@ -904,6 +904,9 @@ jobs:
       - name: Test Wave-24R Muse Glimmer 1.5 Megatron K-sharded wo/down and P2P allreduce_sum contracts on CPU
         timeout-minutes: 3
         run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24r_tp_megatron_gpu.py
+      - name: Test Wave-25A code-swarm benchmark harness on mock SSE server
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v arcane/benchmarks/test_bench_code_swarm.py
 
   windows-engine-pipe:
     runs-on: windows-latest

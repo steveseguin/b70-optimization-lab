@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Offline unit tests for arcane/benchmarks/bench_code_swarm.py."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BENCH_DIR = Path(__file__).resolve().parent
+SERVE_DIR = REPO_ROOT / "arcane" / "serve"
+
+for p in (str(BENCH_DIR), str(SERVE_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import bench_code_swarm as bcs  # noqa: E402
+import universal_server as us  # noqa: E402
+
+
+class _MockSwarmHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    lock = threading.Lock()
+    counter = 0
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            with type(self).lock:
+                cnt = type(self).counter
+            body = json.dumps({
+                "status": "ready",
+                "model": "mock-model",
+                "arch": "qwen4exp",
+                "mode": "balanced",
+                "kv": "q8_0",
+                "max_context": 16384,
+                "slots": 8,
+                "replicas": 2,
+                "ready_replicas": 2,
+                "replica_status": [
+                    {
+                        "index": 0,
+                        "requests_total": cnt // 2,
+                        "tokens_generated": (cnt // 2) * 4,
+                        "wide_steps": cnt,
+                        "wide_chunk_steps": cnt,
+                        "wide_mtp_tokens": cnt * 2,
+                        "max_batch_seen": 4,
+                    },
+                    {
+                        "index": 1,
+                        "requests_total": cnt - (cnt // 2),
+                        "tokens_generated": (cnt - (cnt // 2)) * 4,
+                        "wide_steps": cnt,
+                        "wide_chunk_steps": cnt,
+                        "wide_mtp_tokens": cnt * 2,
+                        "max_batch_seen": 4,
+                    },
+                ],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        if self.path != "/v1/chat/completions":
+            self.send_response(404)
+            self.end_headers()
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(length).decode("utf-8"))
+        user_msg = req["messages"][-1]["content"]
+        is_shared = user_msg.startswith("Shared repository context bundle")
+        with type(self).lock:
+            idx = type(self).counter
+            type(self).counter += 1
+        rep = str(idx % 2)
+        prompt_toks = 2000
+        cached_toks = 1600 if is_shared else 0
+        comp_toks = 4
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("X-Arcane-Replica", rep)
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        time.sleep(0.015)
+        for j in range(comp_toks):
+            ev = {
+                "id": f"chatcmpl-mock-{idx}",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": req.get("model", "mock-model"),
+                "choices": [{"index": 0, "delta": {"content": f"t{j} "}, "finish_reason": None}],
+            }
+            self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            if j < comp_toks - 1:
+                time.sleep(0.008)
+
+        end_ev = {
+            "id": f"chatcmpl-mock-{idx}",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": req.get("model", "mock-model"),
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": prompt_toks,
+                "completion_tokens": comp_toks,
+                "total_tokens": prompt_toks + comp_toks,
+                "prompt_tokens_details": {"cached_tokens": cached_toks},
+            },
+        }
+        self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+        self.wfile.flush()
+
+
+class TestBenchCodeSwarm(unittest.TestCase):
+    def test_prompt_builder_independent_and_shared(self) -> None:
+        corpus = bcs._synthetic_source_chunks()
+        indep = bcs.build_prompt_messages(workload="independent", count=4, prompt_tokens=2048, corpus=corpus, seed=7)
+        shared = bcs.build_prompt_messages(workload="shared_prefix", count=4, prompt_tokens=2048, corpus=corpus, seed=7)
+        self.assertEqual(len(indep), 4)
+        self.assertEqual(len(shared), 4)
+
+        # Independent prompts must have distinct opening lines.
+        indep_heads = {m[1]["content"][:100] for m in indep}
+        self.assertEqual(len(indep_heads), 4)
+
+        # Shared-prefix prompts must share a large exact prefix and differ in suffix.
+        common_len = 0
+        s0 = shared[0][1]["content"]
+        for i in range(len(s0)):
+            if all(i < len(m[1]["content"]) and m[1]["content"][i] == s0[i] for m in shared[1:]):
+                common_len += 1
+            else:
+                break
+        self.assertGreater(common_len, int(len(s0) * 0.70))
+        self.assertEqual(len({m[1]["content"] for m in shared}), 4)
+
+        # Target length should track ~3.0 chars/token within a reasonable band.
+        for msg in indep + shared:
+            chars = len(msg[0]["content"]) + len(msg[1]["content"])
+            self.assertGreater(chars, 4800)
+            self.assertLess(chars, 7500)
+
+    def test_preset_server_cmds_pass_universal_server_validators(self) -> None:
+        parser = us.build_arg_parser()
+        cases = [
+            ("qwen4-xebit4", "6x1", 1, "lossless"),
+            ("qwen4-xebit4", "6x1", 8, "balanced"),
+            ("qwen4-xebit4", "6x1", 16, "speed"),
+            ("qwen4-xebit4", "3x2", 8, "balanced"),
+            ("qwen4-q4kxl", "6x1", 8, "lossless"),
+            ("qwen4-q4kxl", "3x2", 8, "balanced"),
+            ("inkling2", "6x1", 1, "lossless"),
+            ("inkling2", "6x1", 8, "balanced"),
+            ("inkling2", "6x1", 16, "lossless"),
+            ("inkling2", "6x1", 32, "balanced"),
+            ("deepseek41-iq2", "1x6", 1, "lossless"),
+            ("deepseek41-iq2", "1x6", 1, "balanced"),
+            ("deepseek41-q3kxl", "1x6", 1, "balanced"),
+        ]
+        for preset, topo, slots, mode in cases:
+            with self.subTest(preset=preset, topo=topo, slots=slots, mode=mode):
+                cmd, cards = bcs.build_server_cmd(
+                    preset=preset,
+                    topology=topo,
+                    slots=slots,
+                    mode=mode,
+                    port=9999,
+                )
+                self.assertTrue(cards)
+                # Strip python -B server_script prefix
+                args = parser.parse_args(cmd[3:])
+                groups = us.parse_replica_card_groups(
+                    card=args.card, cards=args.cards, replicas=args.replicas, replica_cards=args.replica_cards
+                )
+                us.validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
+                us.validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots)
+                us.validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
+                if bcs.MODEL_PRESETS[preset]["arch"] == "deepseek41":
+                    us.validate_deepseek41_args(
+                        groups, args.slots, args.dflash, args.mtp, args.lookup,
+                        args.draft, args.dflash_spec, xeh=args.xeh, prefill_borrow=args.prefill_borrow,
+                    )
+                self.assertEqual(args.max_in_flight, 256)
+        cmd_none, _ = bcs.build_server_cmd(
+            preset="qwen4-xebit4", topology="6x1", slots=1, mode="lossless", drafter="none", port=9999,
+        )
+        self.assertIn("--mtp", cmd_none)
+        self.assertEqual(cmd_none[cmd_none.index("--mtp") + 1], "0")
+        with self.assertRaises(ValueError):
+            bcs.build_server_cmd(preset="deepseek41-iq2", topology="1x6", slots=2, mode="balanced")
+        with self.assertRaises(ValueError):
+            bcs.build_server_cmd(preset="deepseek41-iq2", topology="1x6", slots=1, mode="balanced", kv="q8_0")
+        self.assertEqual(
+            bcs.parse_env_overrides(["B70_HOST_CACHE_MB=128", "B70_PLE_CACHE_ROWS=32768"]),
+            {"B70_HOST_CACHE_MB": "128", "B70_PLE_CACHE_ROWS": "32768"},
+        )
+        with self.assertRaises(ValueError):
+            bcs.parse_env_overrides(["MISSING_EQUALS"])
+        with self.assertRaises(ValueError):
+            bcs.parse_env_overrides(["=empty_key"])
+
+    def test_mock_sse_metrics_and_markdown(self) -> None:
+        _MockSwarmHandler.counter = 0
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockSwarmHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{port}"
+            corpus = bcs._synthetic_source_chunks()
+            indep_cell = bcs.run_swarm_cell(
+                base_url=url,
+                model_name="mock-model",
+                workload="independent",
+                prompt_tokens=2048,
+                max_tokens=4,
+                concurrency=4,
+                num_requests=4,
+                temperature=0.0,
+                reasoning_effort="off",
+                timeout_s=10.0,
+                corpus=corpus,
+                card_ids=[],
+                seed=0,
+                prime_shared=False,
+                probe_faults=False,
+                probe_vram=False,
+            )
+            self.assertEqual(indep_cell["requests_ok"], 4)
+            self.assertEqual(indep_cell["errors"], 0)
+            self.assertEqual(indep_cell["completion_tokens_sum"], 16)
+            self.assertEqual(indep_cell["prompt_tokens_sum"], 8000)
+            self.assertEqual(indep_cell["prefix_cache_hit_pct"], 0.0)
+            self.assertGreater(indep_cell["agg_output_tok_s"], 0.0)
+            self.assertGreater(indep_cell["agg_prefill_tok_s"], 0.0)
+            self.assertGreater(indep_cell["tasks_per_min"], 0.0)
+            self.assertGreater(indep_cell["ttft_p50_ms"], 5.0)
+            self.assertGreaterEqual(indep_cell["ttft_p95_ms"], indep_cell["ttft_p50_ms"])
+            self.assertGreater(indep_cell["itl_p50_ms"], 2.0)
+            self.assertEqual(indep_cell["replica_request_dist"], {"0": 2, "1": 2})
+
+            shared_cell = bcs.run_swarm_cell(
+                base_url=url,
+                model_name="mock-model",
+                workload="shared_prefix",
+                prompt_tokens=2048,
+                max_tokens=4,
+                concurrency=4,
+                num_requests=4,
+                temperature=0.0,
+                reasoning_effort="off",
+                timeout_s=10.0,
+                corpus=corpus,
+                card_ids=[],
+                seed=1,
+                prime_shared=True,
+                probe_faults=False,
+                probe_vram=False,
+            )
+            self.assertEqual(shared_cell["requests_ok"], 4)
+            self.assertAlmostEqual(shared_cell["prefix_cache_hit_pct"], 80.0, places=1)
+            self.assertGreater(shared_cell["prefix_cache_hit_tok_s"], 0.0)
+            self.assertIsNotNone(shared_cell["prime_ttft_ms"])
+            self.assertGreater(shared_cell["health_delta"]["totals"]["wide_steps"], 0)
+
+            md = bcs.render_markdown_report({
+                "meta": {"label": "Mock Test", "model_name": "mock-model", "topology": "2x1", "slots": 8, "mode": "balanced", "kv": "q8_0"},
+                "total_new_gpu_faults": 0,
+                "cells": [indep_cell, shared_cell],
+            })
+            self.assertIn("independent", md)
+            self.assertIn("shared_prefix", md)
+            self.assertIn("80.0%", md)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
