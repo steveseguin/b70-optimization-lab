@@ -44,7 +44,7 @@ b70 serve muse15 --cards 0,1 --ctx 8192 --quality balanced --vision --port 8001
 
 ```bash
 python3 serve/universal_server.py \
-  --engine bin/arcane \
+  --engine-bin bin/arcane \
   --model /path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --draft /path/to/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --vision /path/to/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
@@ -56,7 +56,7 @@ python3 serve/universal_server.py \
 - **`--vision <mmproj-Muse-Glimmer-1.5-30B-INT4.gguf>`:** Enables the native Xe2 XMX ViT image encoder (`224²` `66 ms` / `448²` `280 ms` / `896²` `880 ms` Balanced). Send OpenAI `image_url` data URLs or URLs on `POST /v1/chat/completions`.
 - **`--tool-dialect muse_atem`:** Auto-detected for Muse Glimmer 1.5 when omitted; explicitly selectable via `--tool-dialect muse_atem` for OpenAI `tools` / `tool_choice` and multimodal tool results.
 - **Mode-aware DFlash-2 defaults (`--spec` omitted):** `Lossless` = `3` (`0-ULP` bit-exact), `Balanced` = adaptive 2-band `{6, 3, 15}` `DDTree`, `Speed` = `15` (16-row verify with `Dpas*2M` XMX). Override with `--spec 1..15`, `B70_MUSE_TP_MEGATRON=0|1` (default `1`), `B70_MUSE_TP_BF16=0|speed|all` (default `speed`), or `B70_MUSE_TP_UNCAPPED_MAILBOX=0|1` (default `1`).
-- **Reasoning effort:** Muse Glimmer defaults to `xhigh`; pass `"reasoning_effort": "low"` (or `--reasoning-effort low`) for concise replies.
+- **Reasoning effort:** Muse Glimmer defaults to `xhigh`; set `"reasoning_effort": "low"` in the JSON body of `POST /v1/chat/completions` for concise replies. This is a request option, not a server startup flag.
 
 ## Muse Glimmer 1.5 benchmarks (`Waves 24P–24R`, `bin/arcane` `fea98dbf9b9c`)
 
