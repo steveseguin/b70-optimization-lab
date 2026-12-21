@@ -58,7 +58,7 @@ struct MoeBatch {
 
     constexpr bool fast_hc(bool enabled, QualityMode mode, bool q8_kv, int tp, bool xebit4,
                            bool in_order, int capacity, int emb, int streams, int rank) const noexcept {
-        return plain() && rows >= 16 && enabled && mode == QualityMode::Balanced && q8_kv &&
+        return plain() && rows >= 16 && enabled && mode != QualityMode::Lossless && q8_kv &&
                tp == 1 && xebit4 && in_order && rows <= capacity &&
                emb == 2048 && streams == 4 && rank == 256;
     }
@@ -73,8 +73,8 @@ struct MoeBatch {
     // FP32 path for short batches where the grouping cost dominates.
     constexpr bool grouped(bool enabled, QualityMode mode, bool q8_kv, int tp,
                            int emb, int ff, int experts, int top_k) const noexcept {
-        return plain() && enabled && mode == QualityMode::Balanced && q8_kv && tp == 1 &&
-               rows >= 16 && emb == 2048 && ff == 512 && experts == 256 && top_k == 8;
+        return plain() && enabled && mode != QualityMode::Lossless && q8_kv && tp == 1 &&
+               rows >= 16 && emb == 2048 && ff == 512 && experts == 256 && (top_k == 6 || top_k == 8);
     }
 };
 
@@ -204,6 +204,59 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #endif
 
 namespace b70::wide_ple {
+
+// Stable compaction lets the reader reuse the front of ple_host_buf. Every
+// compact index is <= its original position, so reverse expansion is safe.
+struct PrefillRows {
+    std::vector<int32_t> unique, source, slots;
+
+    int compact(const int32_t* rows, int count, int64_t limit) {
+        size_t capacity = 1;
+        while (capacity < 2 * size_t(count)) capacity <<= 1;
+        slots.assign(capacity, -1);
+        source.resize(count);
+        unique.clear();
+        unique.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            const int32_t row = rows[i];
+            if (row < 0 || row >= limit) throw std::out_of_range("PLE hash row index out of range");
+            const uint32_t h = uint32_t(row) * 2654435761u;
+            size_t s = (h ^ (h >> 16)) & (capacity - 1);
+            while (slots[s] >= 0 && unique[slots[s]] != row) s = (s + 1) & (capacity - 1);
+            if (slots[s] < 0) {
+                slots[s] = static_cast<int32_t>(unique.size());
+                unique.push_back(row);
+            }
+            source[i] = slots[s];
+        }
+        return static_cast<int>(unique.size());
+    }
+
+    void expand(float* buf, size_t dim) const {
+        for (size_t i = source.size(); i-- > 0;) {
+            const size_t src = source[i];
+            if (src == i) break;  // All earlier rows were unique.
+            std::memcpy(buf + i * dim, buf + src * dim, dim * sizeof(float));
+        }
+    }
+
+    // Submit just the first window before queuing the non-PLE layers.
+    // The reader already handles cache hits, shards and full-window drains.
+    template<class Graph>
+    void submit(Graph* g, const int32_t* rows, int count) {
+        const int n = compact(rows, count, g->ple_n_rows);
+        g->ple_uring.submit_range(g, unique.data(), 0, std::min(n, g->ple_uring.MAX_PENDING));
+    }
+
+    template<class Graph>
+    void finish(Graph* g) const {
+        const int n = static_cast<int>(unique.size());
+        if (n > g->ple_uring.MAX_PENDING)
+            g->ple_uring.submit_range(g, unique.data(), g->ple_uring.MAX_PENDING, n);
+        g->ple_uring.finish_pending(g);
+        expand(g->ple_host_buf.data(), g->ple_head_dim);
+    }
+};
 
 // Keep the real ring and exception guard available to host-only tests.
 // Graph supplies row resolution, the optional cache and the dequant destination.
@@ -1269,18 +1322,18 @@ public:
         float*   d_argmax_tmp_vals = nullptr;// [logit_batch_cap * B70_ARGMAX_PARTS]
         float*   d_argmax_tmp_sums = nullptr;// [B70_ARGMAX_PARTS] (exact softmax sum_exp for MTP draft)
         uint32_t* d_draft_prob = nullptr;    // [4]: packed (best_id, max_logit, sum_exp, pad) for 12B single-D2H!
-        float* d_emb = nullptr;           // [MAX_PREFILL_CHUNK, E]
-        float* d_res_hc = nullptr;        // [MAX_PREFILL_CHUNK, hc_dim]
-        float* d_hc_xn = nullptr;         // [MAX_PREFILL_CHUNK, hc_dim]
-        float* d_hc_lo_inj = nullptr;     // [MAX_PREFILL_CHUNK, hc_lr + hc]
-        float* d_hc_lo = nullptr;         // [MAX_PREFILL_CHUNK, hc_lr]
+        float* d_emb = nullptr;           // [prefill_chunk_cap, E]
+        float* d_res_hc = nullptr;        // [prefill_chunk_cap, hc_dim]
+        float* d_hc_xn = nullptr;         // [prefill_chunk_cap, hc_dim]
+        float* d_hc_lo_inj = nullptr;     // [prefill_mb_cap, hc_lr + hc]
+        float* d_hc_lo = nullptr;         // [prefill_mb_cap, hc_lr]
         bool hc_dpas_ready = false;       // rank queue and model match the M=5..8 kernels
         uint32_t* d_hc_dpas_cnt = nullptr; // one arrival counter per 16 output columns
         float* d_hc_dpas_part = nullptr;   // [column tile, K split, 8 rows, 16 columns]
-        float* d_hc_inject = nullptr;     // [MAX_PREFILL_CHUNK, hc]
-        float* d_hc_gate = nullptr;       // [MAX_PREFILL_CHUNK, hc_dim]
-        float* d_cur = nullptr;           // [MAX_PREFILL_CHUNK, E]
-        float* d_partial = nullptr;       // [MAX_PREFILL_CHUNK, E] (with Wave-8K P2P: always p2p_partial.cur())
+        float* d_hc_inject = nullptr;     // [prefill_chunk_cap, hc]
+        float* d_hc_gate = nullptr;       // [prefill_mb_cap, hc_dim]
+        float* d_cur = nullptr;           // [prefill_mb_cap, E]
+        float* d_partial = nullptr;       // [prefill_chunk_cap, E] (with Wave-8K P2P: always p2p_partial.cur())
         // Wave-8K direct GPU P2P allreduce: two [prefill_chunk_cap, E] phases in one allocation (tp > 1 and B70_TP_P2P);
         // every P2P allreduce flips it on all ranks together, so NEVER cache d_partial across an allreduce.
         TpP2pDoubleBuffer p2p_partial;
@@ -1288,11 +1341,11 @@ public:
         uint16_t* d_wire_bf16 = nullptr;  // Wave-8G BF16 decode wire [kDecodeWireMaxRows * E] (tp > 1 only)
 
         // PLE scratch
-        float* d_ple_emb = nullptr;       // [MAX_PREFILL_CHUNK, ple_emb_dim]
-        float* d_ple_key = nullptr;       // [MAX_PREFILL_CHUNK, hc_dim]
-        float* d_ple_val = nullptr;       // [MAX_PREFILL_CHUNK, E]
-        float* d_ple_gated = nullptr;     // [MAX_PREFILL_CHUNK, hc_dim]
-        float* d_ple_norm = nullptr;      // [MAX_PREFILL_CHUNK, hc_dim]
+        float* d_ple_emb = nullptr;       // [prefill_chunk_cap, ple_emb_dim]
+        float* d_ple_key = nullptr;       // [prefill_mb_cap, hc_dim]
+        float* d_ple_val = nullptr;       // [prefill_mb_cap, E]
+        float* d_ple_gated = nullptr;     // [prefill_mb_cap, hc_dim]
+        float* d_ple_norm = nullptr;      // [prefill_mb_cap, hc_dim]
 
         // Vision-only position scratch. Block starts survive chunk boundaries for indexer pooling.
         int32_t* d_mrope_pos = nullptr;       // [4][prefill_chunk_cap]
@@ -1309,15 +1362,15 @@ public:
         float* d_attn = nullptr;
         float* d_wide_qsa_part = nullptr; // DeviceContext owns and frees this after queue drain.
         int wide_max_len = 0;
-        float* d_idx_q = nullptr;         // [MAX_PREFILL_CHUNK, idx_n_head * idx_dim]
-        float* d_idx_k_raw = nullptr;     // [MAX_PREFILL_CHUNK, idx_dim]
-        float* d_idx_scores = nullptr;    // [MAX_PREFILL_CHUNK, max_blocks] (only when max_ctx > top_k)
-        int32_t* d_top_blocks = nullptr;  // [MAX_PREFILL_CHUNK, n_top_pool]
+        float* d_idx_q = nullptr;         // [prefill_mb_cap, idx_n_head * idx_dim]
+        float* d_idx_k_raw = nullptr;     // [prefill_mb_cap, idx_dim]
+        float* d_idx_scores = nullptr;    // [prefill_mb_cap, max_blocks] (only when max_ctx > top_k)
+        int32_t* d_top_blocks = nullptr;  // [prefill_mb_cap, n_top_pool]
         int qsa_sel_reuse_nv = -1;  // Wave-16L: visible blocks of the MTP draft selection in d_top_blocks row 0 (-1 = none)
 
         // GDN scratch
-        float* d_qkvz = nullptr;          // [MAX_PREFILL_CHUNK, conv_dim_loc + v_dim_loc]
-        float* d_ba_raw = nullptr;        // [MAX_PREFILL_CHUNK, 2 * hv_local]
+        float* d_qkvz = nullptr;          // [prefill_mb_cap, conv_dim_loc + v_dim_loc]
+        float* d_ba_raw = nullptr;        // [prefill_mb_cap, 2 * hv_local]
         float* d_beta = nullptr;
         float* d_g = nullptr;
         float* d_gdn_q = nullptr;
@@ -1974,6 +2027,8 @@ public:
     TPAllReduce allreduce;
     bool tp_p2p_req = false;  // Wave-8K: tp > 1 && B70_TP_P2P (default 1): two-phase d_partial allocated
     bool tp_p2p_on = false;   // ... and every card pair mapped (TPAllReduce::init_p2p succeeded)
+    const bool prefill_ple_opt = env_flag("B70_QWEN4_PREFILL_PLE_OPT", true);
+    wide_ple::PrefillRows prefill_ple_rows;
     PLEUringReader ple_uring;
     PLEAsyncPool ple_pool;
     PLETaskCtx ple_async_ctx;
@@ -6212,10 +6267,21 @@ private:
             const int clamped = std::max(MAX_PREFILL_CHUNK, std::min(req_1x, MAX_PREFILL_CHUNK_1X));
             prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped, std::max(MAX_PREFILL_CHUNK, max_ctx)));
             prefill_mb_cap = prefill_chunk_cap;
+        } else if (tp == 1 && wide_slots > 1) {
+            const int requested = env_int("B70_WIDE_PREFILL_CHUNK_CAP", 512);
+            const int ceiling = std::max(MAX_PREFILL_CHUNK, std::min(1024, max_ctx));
+            prefill_chunk_cap = std::clamp(requested, MAX_PREFILL_CHUNK, ceiling);
+            prefill_mb_cap = prefill_chunk_cap;  // WC runs one flat trunk pass.
         } else {
             prefill_chunk_cap = MAX_PREFILL_CHUNK;
             prefill_mb_cap = MAX_PREFILL_CHUNK;
         }
+    }
+
+    // The mode can change after allocation. Keep the previous Lossless
+    // batch shape for both WC and ordinary forwards on a wide graph.
+    int flat_prefill_rows() const noexcept {
+        return wide_slots > 1 && quality_mode == QualityMode::Lossless ? MAX_PREFILL_CHUNK : prefill_mb_cap;
     }
 
     bool prefill_pipeline_available() const {
@@ -6275,12 +6341,14 @@ private:
     }
 
     /// Completes pending io_uring PLE reads and uploads ple_host_buf on TP=1 before the first PLE layer.
-    void finish_tp1_uring_ple_l0(size_t ple_bytes, bool allow_eventless_memcpy, double extra_host_ms = 0.0) {
+    void finish_tp1_uring_ple_l0(size_t ple_bytes, bool allow_eventless_memcpy, double extra_host_ms = 0.0,
+                                  bool compact_prefill = false) {
         auto& q = devs[0].q;
         auto& rk = ranks[0];
         ProfAccum* pr = prof_for_rank(0);
         const double pt0 = pr ? now_s() : 0.0;
-        ple_uring.finish_pending(this);
+        if (compact_prefill) prefill_ple_rows.finish(this);
+        else ple_uring.finish_pending(this);
         if (!pr && allow_eventless_memcpy && (allreduce.eventless_memcpy || devs[0].discard_events) && n_trunk > 1) {
             // The argmax read-back below synchronises the queue before ple_host_buf is reused.
             sycl::ext::oneapi::experimental::memcpy(q, rk.d_ple_emb, ple_host_buf.data(), ple_bytes);
@@ -8639,7 +8707,7 @@ private:
             // have stride eff_top_k throughout (buffers are sized for cfg.expert_used_count).
             const int eff_top_k = moe_top_k();
             static const bool use_fused_rtr = env_flag("B70_ESIMD_DECODE", true) && env_flag("B70_FUSED_ROUTER", false);
-            if (cfg.expert_count == 256 && eff_top_k == 8 && lw.w_router.type == GGML_BF16 &&
+            if (cfg.expert_count == 256 && (eff_top_k == 6 || eff_top_k == 8) && lw.w_router.type == GGML_BF16 &&
                 !lw.w_router.dense_dpas_repacked && aligned_hc(lw.w_router.ptr) && aligned_hc(rk.d_cur) &&
                 use_wide_fast_ops(q, M, wide, wide_mtp)) {
                 ScopedProfSink _(pr, l_rtr, static_cast<double>(lw.w_router.nbytes) +
@@ -8651,8 +8719,11 @@ private:
                 qwen4_wide::launch_router_logits(q, lw.w_router.ptr, rk.d_cur, rk.d_router_logits, bulk);
                 if (tail) launch_gemv_kpar<GGML_BF16>(q, lw.w_router.ptr, rk.d_cur + bulk * 2048,
                                                       rk.d_router_logits + bulk * 256, 256, 2048, tail);
-                prof_emit(q.parallel_for(sycl::nd_range<1>(M * 16, 16),
-                    qwen4_wide::WideTop8{rk.d_router_logits, rk.d_exp_ids, rk.d_exp_wts}));
+                const sycl::nd_range<1> range(M * 16, 16);
+                if (eff_top_k == 6)
+                    prof_emit(q.parallel_for(range, qwen4_wide::WideTop6{rk.d_router_logits, rk.d_exp_ids, rk.d_exp_wts}));
+                else
+                    prof_emit(q.parallel_for(range, qwen4_wide::WideTop8{rk.d_router_logits, rk.d_exp_ids, rk.d_exp_wts}));
             } else if (use_fused_rtr && (!wide || vmode) && M >= 1 && (M <= 4 || vmode) &&
                 lw.w_router.type == GGML_BF16 &&
                 cfg.expert_count == 256 && eff_top_k <= 16 &&
@@ -10068,6 +10139,7 @@ private:
                                   bool compute_last_logit, int32_t* out_draft_tok, PreAttnArFn&& pre_attn_ar,
                                   ArgmaxProbResult* out_prob = nullptr, bool wide = false, int draft_j = -1,
                                   const sycl::float2* mrope_cs_sn = nullptr, SingleSlotTarget target = {0, -1}) {
+        if (M > MAX_PREFILL_CHUNK) throw std::length_error("Qwen4: MTP staging capacity exceeded");
         validate_token_ids(tokens, M, cfg.vocab_size);
         if (!wide) ensure_vmm_kv_rank(r, target.slot, mtp_pos0 + M); // wide draft/resync already staged by slot
         auto& q = devs[r].q;
@@ -11136,7 +11208,8 @@ public:
         PrefillWireGuard prefill_wire_guard(in_prefill_chunk, in_prefill_chunk || (M > 1) || !compute_logits || (cur_pos == 0));
 
         // Split at the graph boundary so each subchunk advances PLE, KV, MTP and history together.
-        if (M > prefill_mb_cap && !prefill_pipeline_available()) {
+        const int flat_rows = flat_prefill_rows();
+        if (M > flat_rows && !prefill_pipeline_available()) {
             const int outer_future = prefill_future_tokens;
             struct FutureRestore {
                 int& field;
@@ -11144,8 +11217,8 @@ public:
                 ~FutureRestore() noexcept { field = prev; }
             } future_restore{prefill_future_tokens, outer_future};
             int32_t last = -1;
-            for (int off = 0; off < M; off += prefill_mb_cap) {
-                const int rows = std::min(prefill_mb_cap, M - off);
+            for (int off = 0; off < M; off += flat_rows) {
+                const int rows = std::min(flat_rows, M - off);
                 const int64_t rem_sub = static_cast<int64_t>(outer_future) + static_cast<int64_t>(M - (off + rows));
                 prefill_future_tokens = (rem_sub > static_cast<int64_t>(std::numeric_limits<int>::max()))
                     ? std::numeric_limits<int>::max()
@@ -11223,7 +11296,11 @@ private:
         const int tap_start = slot_prefill ? df2_skip_rows : 0;
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
         static const int pipe_min_m = env_int("B70_TP_PIPE_MIN_M", 256);
-        const bool use_uring_l0 = has_ple && defer_ple_to_l0 && ple_uring.enabled && !ple_vram_on && (M <= 8) &&
+        // Bound the compact map to 8192 input rows (128 KiB for 16 heads at M=512).
+        const bool compact_prefill = prefill_ple_opt && tp == 1 && quality_mode != QualityMode::Lossless &&
+                                     ple_use_pread && M >= 256 && M <= 512 && cfg.ple_n_heads <= 16;
+        const bool use_uring_l0 = has_ple && defer_ple_to_l0 && ple_uring.enabled && !ple_vram_on &&
+                                  (M <= 8 || compact_prefill) &&
                                   !(tp > 1 && M >= 2 && (M > prefill_mb_cap || M >= pipe_min_m) && prefill_pipeline_available());
         bool async_ple_started = false;
         if (has_ple) {
@@ -11263,7 +11340,8 @@ private:
             const int n_ple_rows = M * cfg.ple_n_heads;
             const double st0 = prof_for_rank(0) ? now_s() : 0.0;
             compute_ple_rows_window(pos0, tokens, M, ple_rows_buf.data(), target.slot);
-            ple_uring.submit_range(this, ple_rows_buf.data(), 0, n_ple_rows);
+            if (compact_prefill) prefill_ple_rows.submit(this, ple_rows_buf.data(), n_ple_rows);
+            else ple_uring.submit_range(this, ple_rows_buf.data(), 0, n_ple_rows);
             if (prof_for_rank(0)) uring_submit_ms = (now_s() - st0) * 1e3;
         }
         const bool verify = ::b70::detail::verify_mode_flag();
@@ -11275,7 +11353,7 @@ private:
                 if (tp > 1 && pr && uring_submit_ms > 0.0) pr->add_host("ple_host_gather", uring_submit_ms);
                 auto finish_ple_uring_l0 = [&]() {
                     if (tp > 1) ple_uring.finish_pending(this);
-                    else finish_tp1_uring_ple_l0(ple_bytes, compute_logits, uring_submit_ms);
+                    else finish_tp1_uring_ple_l0(ple_bytes, compute_logits, uring_submit_ms, compact_prefill);
                 };
                 run_trunk_layers_rank_impl(r, tokens, M, pos0, /*save_snaps=*/false,
                                            nullptr, /*ple_already_prefetched=*/true,
@@ -11296,12 +11374,17 @@ private:
             // Invariant: mtp_pos == cur_pos ALWAYS (every 4-token kpool block boundary matches llama.cpp 100%)!
             if (slot_prefill && !df2 && mtp_draft > 0 && wide_spec_layout()) {
                 auto& rk = ranks[r];
-                const float* hidden = wide_hidden_input(r, M, [&](int i) -> WideHiddenRow {
-                    if (i > 0) return {rk.d_res_hc, i - 1};
-                    return {pos0 == 0 ? nullptr : rk.d_wide_mtp_h, target.slot};
-                });
-                run_mtp_layers_rank_impl(r, tokens, hidden, M, pos0, false, nullptr,
-                                         []() noexcept {}, nullptr, false, -1, nullptr, target);
+                // Only the trunk widens. Layer 40 shares the fixed-size MTP
+                // staging buffers with serial prefill, including across WC seams.
+                for (int done = 0; done < M; done += MAX_PREFILL_CHUNK) {
+                    const int sub = std::min(MAX_PREFILL_CHUNK, M - done);
+                    const float* hidden = wide_hidden_input(r, sub, [&](int i) -> WideHiddenRow {
+                        if (done + i > 0) return {rk.d_res_hc, done + i - 1};
+                        return {pos0 == 0 ? nullptr : rk.d_wide_mtp_h, target.slot};
+                    });
+                    run_mtp_layers_rank_impl(r, tokens + done, hidden, sub, pos0 + done, false, nullptr,
+                                             []() noexcept {}, nullptr, false, -1, nullptr, target);
+                }
                 devs[r].q.memcpy(rk.d_wide_mtp_h + size_t(target.slot) * hc_dim,
                                  rk.d_res_hc + size_t(M - 1) * hc_dim, size_t(hc_dim) * sizeof(float));
             } else if (!slot_prefill && mtp_draft > 0) {
@@ -11650,6 +11733,7 @@ private:
     // therefore be read in place. Compact sparse or restarted slots into scratch.
     template<class RowAt>
     const float* wide_hidden_input(int r, int count, RowAt&& row_at) {
+        if (count > MAX_PREFILL_CHUNK) throw std::length_error("Qwen4: MTP staging capacity exceeded");
         auto& rk = ranks[r];
         auto& q = devs[r].q;
         const size_t bytes = static_cast<size_t>(hc_dim) * sizeof(float);
@@ -11802,7 +11886,7 @@ public:
         return std::min(std::min(n_state_slabs, MV_MAX), std::min(MAX_WIDE_SLOTS, MAX_WIDE_MTP_SLOTS * MV_MAX));
     }
     int slot_chunk_rows() const noexcept {
-        return wide_xmx_prefill_on ? prefill_chunk_cap : legacy_slot_chunk_rows();
+        return wide_xmx_prefill_on ? flat_prefill_rows() : legacy_slot_chunk_rows();
     }
     bool supports_slot_prefill() const noexcept override {
         if (wide_xmx_prefill_on) return wide_slots > 1;

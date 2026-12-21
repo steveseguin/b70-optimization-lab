@@ -129,7 +129,9 @@ inline void launch_router_logits(sycl::queue& q, const uint8_t* weights, const f
 
 // One SG per token. Reduce each contiguous group of 16 first, then the
 // 16 partials in lane order. Select on rounded probabilities, including ties.
-struct WideTop8 {
+template<int K>
+struct WideTopK {
+    static_assert(K == 6 || K == 8);
     const float* logits;
     int32_t* ids;
     float* weights;
@@ -161,7 +163,7 @@ struct WideTop8 {
         for (int i = 0; i < 16; ++i) p[i] *= inv;
         float sum = 0, selected = 0;
         int id = 0;
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < K; ++j) {
             float best = p[0];
             #pragma unroll
             for (int i = 1; i < 16; ++i) best = sycl::max(best, p[i]);
@@ -175,12 +177,15 @@ struct WideTop8 {
             #pragma unroll
             for (int i = 0; i < 16; ++i) if (pick == i * 16 + lane) p[i] = -1e38f;
         }
-        if (lane < 8) {
-            ids[m * 8 + lane] = id;
-            weights[m * 8 + lane] = selected * (1.f / (sum + 1e-20f));
+        if (lane < K) {
+            ids[m * K + lane] = id;
+            weights[m * K + lane] = selected * (1.f / (sum + 1e-20f));
         }
     }
 };
+
+using WideTop6 = WideTopK<6>;
+using WideTop8 = WideTopK<8>;
 
 #ifndef B70_XE_LPG
 // One 8x16 or 16x16 output tile per group. The eight original 1024-wide K splits

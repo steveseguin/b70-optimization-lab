@@ -1683,7 +1683,7 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertFalse(sched2.wide_cache_enabled)
 
     def test_qwen4_and_deepseek_default_chunk_and_override(self):
-        for arch, default in (("qwen4exp", 256), ("deepseek41", 512)):
+        for arch, default in (("qwen4exp", 512), ("deepseek41", 512)):
             worker = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
             worker.arch = arch
             for raw, expected in ((None, default), ("bad", default), ("256", 256), ("512", 512), ("0", 0)):
@@ -1692,10 +1692,10 @@ class WideMaskAndChunkTest(unittest.TestCase):
                     self.assertEqual(self.scheduler(worker, env)._prefill_chunk, expected)
 
     def test_wide_cache_late_peers_elect_leader_before_revisiting_checked_slots(self):
-        self.check_late_peers({}, 256)
+        self.check_late_peers({}, 512)
 
-    def test_wide_cache_late_peers_with_512_override(self):
-        self.check_late_peers({"B70_WIDE_PREFILL_CHUNK": "512"}, 512)
+    def test_wide_cache_late_peers_with_256_override(self):
+        self.check_late_peers({"B70_WIDE_PREFILL_CHUNK": "256"}, 256)
 
     def check_late_peers(self, env, chunk):
         prefix = 32 * chunk

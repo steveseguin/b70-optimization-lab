@@ -27,8 +27,10 @@ int main() {
                             for (auto mode : {QualityMode::Lossless, QualityMode::Balanced,
                                               QualityMode::Speed, QualityMode::Lossless}) {
                                 const bool fast = batch.grouped(enabled, mode, q8, 1, 2048, 512, 256, 8);
-                                assert(fast == (plain && enabled && q8 && mode == QualityMode::Balanced &&
+                                assert(fast == (plain && enabled && q8 && mode != QualityMode::Lossless &&
                                                 rows >= 16));
+                                const bool fast6 = batch.grouped(enabled, mode, q8, 1, 2048, 512, 256, 6);
+                                assert(fast6 == fast);
                                 ++cases;
                             }
                         }
@@ -45,7 +47,8 @@ int main() {
         assert(!batch.grouped(true, bal, true, 1, 4096, 512, 256, 8));
         assert(!batch.grouped(true, bal, true, 1, 2048, 256, 256, 8));
         assert(!batch.grouped(true, bal, true, 1, 2048, 512, 128, 8));
-        assert(!batch.grouped(true, bal, true, 1, 2048, 512, 256, 6));
+        assert(!batch.grouped(true, bal, true, 1, 2048, 512, 256, 4));
+        assert(!batch.grouped(true, bal, true, 1, 2048, 512, 256, 7));
         // A flattened verify can be wider than its live slot count.
         for (int slots = 1; slots <= 8; ++slots) {
             b70::VerifyScope verify;

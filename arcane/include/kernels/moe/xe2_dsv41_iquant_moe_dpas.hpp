@@ -236,15 +236,24 @@ consteval bool verify_iq1m_packed2b_inplace(const std::array<uint32_t, 1024>& pa
 }
 static_assert(verify_iq1m_packed2b_inplace(kIq1mPacked2b), "Wave-25M IQ1 in-place trit extraction");
 
-ESIMD_INLINE void unpack_iq1_packed2b_vnni_16(
-    es::simd<uint32_t, 16> ix0,
-    es::simd<uint32_t, 16> ix1,
+// Wave-25O. Bit-field insert: (t & ~mask) | ((v << off) & mask), mask = ((1 << width) - 1) << off.
+// Calls the intrinsic directly: esx::bf_insert's operand static_assert rejects uint32_t in oneAPI 2026.1.
+ESIMD_INLINE es::simd<uint32_t, 16> dsv41_bfi(uint32_t width, uint32_t off, es::simd<uint32_t, 16> v,
+                                              es::simd<uint32_t, 16> t) SYCL_ESIMD_FUNCTION {
+    return __esimd_bfi<uint32_t, 16>(es::simd<uint32_t, 16>(width).data(), es::simd<uint32_t, 16>(off).data(),
+                                     v.data(), t.data());
+}
+
+// Takes SLM byte offsets (LUT index << 1). Wave-25O callers build them with iq1_packed2b_off.
+ESIMD_INLINE void unpack_iq1_packed2b_off_vnni_16(
+    es::simd<uint32_t, 16> off0,
+    es::simd<uint32_t, 16> off1,
     es::simd<uint32_t, 16> delta_signs,
     es::simd<hf, 256>& bw
 ) SYCL_ESIMD_FUNCTION {
     // 16-bit gathers return each lane's code16 directly (no select shift or mask).
-    const es::simd<uint32_t, 16> code0 = es::slm_gather<uint16_t, 16>(ix0 << 1u);
-    const es::simd<uint32_t, 16> code1 = es::slm_gather<uint16_t, 16>(ix1 << 1u);
+    const es::simd<uint32_t, 16> code0 = es::slm_gather<uint16_t, 16>(off0);
+    const es::simd<uint32_t, 16> code1 = es::slm_gather<uint16_t, 16>(off1);
 
     es::simd<uint32_t, 16> d0_u =
         0x30003000u | ((delta_signs & 0x08u) << 12u) | ((delta_signs & 0x08u) << 28u);
@@ -265,6 +274,27 @@ ESIMD_INLINE void unpack_iq1_packed2b_vnni_16(
     };
     emit8(0, code0, d0_h);
     emit8(1, code1, d1_h);
+}
+
+ESIMD_INLINE void unpack_iq1_packed2b_vnni_16(
+    es::simd<uint32_t, 16> ix0,
+    es::simd<uint32_t, 16> ix1,
+    es::simd<uint32_t, 16> delta_signs,
+    es::simd<hf, 256>& bw
+) SYCL_ESIMD_FUNCTION {
+    unpack_iq1_packed2b_off_vnni_16(ix0 << 1u, ix1 << 1u, delta_signs, bw);
+}
+
+// Wave-25O. SLM byte offset (((q >> QS) & 0xFF) | (((h >> HS) & 7) << 8)) << 1 of the packed
+// IQ1 LUT, built with two bit-field inserts instead of the and/shl/or chain plus the final << 1.
+// Card 4, 0-ULP: IQ1_S / IQ1_M 1.05-1.09x at M = 32..512 (proof: verify_wave25o_bfi).
+template <uint32_t QS, uint32_t HS>
+ESIMD_INLINE es::simd<uint32_t, 16> iq1_packed2b_off(es::simd<uint32_t, 16> q,
+                                                     es::simd<uint32_t, 16> h) SYCL_ESIMD_FUNCTION {
+    if constexpr (QS != 0) q = q >> QS;
+    if constexpr (HS != 0) h = h >> HS;
+    const es::simd<uint32_t, 16> lo = dsv41_bfi(8u, 1u, q, es::simd<uint32_t, 16>(0u));
+    return dsv41_bfi(3u, 9u, h, lo);
 }
 
 inline constexpr size_t kTotalLutDw =
@@ -445,30 +475,67 @@ consteval bool verify_iq2_sign_masks() {
 }
 static_assert(verify_iq2_sign_masks(), "Wave-25M IQ2 sign masks must match unpack_iq2_vnni_16");
 
-// Seven sign bits -> eight (parity in bit 7; bits 8..9 may hold carry junk, ignored below).
-ESIMD_INLINE es::simd<uint32_t, 16> sign8_from7(es::simd<uint32_t, 16> s7) SYCL_ESIMD_FUNCTION {
-    return s7 | (es::cbit(s7) << 7u);
+// Host model of the device bit-field insert (dsv41_bfi), for the proofs below.
+consteval uint32_t bfi_ref(uint32_t width, uint32_t off, uint32_t v, uint32_t t) {
+    const uint32_t mask = ((1u << width) - 1u) << off;
+    return (t & ~mask) | ((v << off) & mask);
+}
+
+// Wave-25O proofs. (1) iq2_sign_r_from7 yields the same sign masks as the Wave-25M
+// r = s8 | s8 << 15 with s8 = s7 | cbit(s7) << 7 (whose bits 8..9 were carry junk).
+// (2) iq1_packed2b_off equals ((q8 | h3 << 8) << 1) for every q / h with junk high bits.
+consteval bool verify_wave25o_bfi() {
+    for (uint32_t s7 = 0; s7 < 128; ++s7) {
+        const uint32_t old8 = s7 | (static_cast<uint32_t>(__builtin_popcount(s7)) << 7u);
+        const uint32_t old_r = old8 | (old8 << 15u);
+        const uint32_t s8 = bfi_ref(1u, 7u, static_cast<uint32_t>(__builtin_popcount(s7)), s7);
+        const uint32_t new_r = bfi_ref(8u, 15u, s8, s8);
+        for (uint32_t k = 0; k < 4; ++k) {
+            if (((old_r << (15u - 2u * k)) & 0x80008000u) != ((new_r << (15u - 2u * k)) & 0x80008000u)) return false;
+        }
+    }
+    for (uint32_t junk : {0u, 0xFFFFF800u, 0xA5A5A000u}) {
+        for (uint32_t q = 0; q < 256; ++q) {
+            for (uint32_t h = 0; h < 8; ++h) {
+                const uint32_t qj = q | (junk & ~0xFFu), hj = h | (junk & ~7u);
+                if (bfi_ref(3u, 9u, hj, bfi_ref(8u, 1u, qj, 0u)) != ((q | (h << 8u)) << 1u)) return false;
+            }
+            // IQ2 SLM byte offsets: (q << 4) & 0xFF0 and (q << 4) & 0x1FF0.
+            if (bfi_ref(8u, 4u, q | junk, 0u) != (((q | junk) << 4u) & 0xFF0u)) return false;
+            if (bfi_ref(9u, 4u, q | junk, 0u) != (((q | junk) << 4u) & 0x1FF0u)) return false;
+            if (bfi_ref(9u, 4u, q | 0x100u | junk, 0u) != (((q | 0x100u | junk) << 4u) & 0x1FF0u)) return false;
+        }
+    }
+    return true;
+}
+static_assert(verify_wave25o_bfi(), "Wave-25O bit-field inserts must match the Wave-25M sign and offset forms");
+
+// Wave-25O. The Wave-25M r = s8 | s8 << 15 (s8 = s7 | parity << 7) built with cbit plus two
+// bit-field inserts instead of shl/or pairs: Card 4, 0-ULP, IQ2_XXS 1.02-1.03x and IQ2_XS
+// 1.04-1.06x at M = 512. s7 must hold the seven signs in bits 0..6 and zeros above.
+ESIMD_INLINE es::simd<uint32_t, 16> iq2_sign_r_from7(es::simd<uint32_t, 16> s7) SYCL_ESIMD_FUNCTION {
+    const es::simd<uint32_t, 16> s8 = dsv41_bfi(1u, 7u, es::cbit(s7), s7);
+    return dsv41_bfi(8u, 15u, s8, s8);
 }
 
 // Bit-identical to iq12_moe_dpas::unpack_iq2_vnni_16, taking SLM byte offsets (index << 4)
-// and sign words whose bits 0..7 are the signs and bits 16..31 are zero.
-ESIMD_INLINE void unpack_iq2_off_vnni_16(
-    es::simd<uint32_t, 16> off0, es::simd<uint32_t, 16> sg0,
-    es::simd<uint32_t, 16> off1, es::simd<uint32_t, 16> sg1,
+// and sign words already expanded by iq2_sign_r_from7.
+ESIMD_INLINE void unpack_iq2_off_r_vnni_16(
+    es::simd<uint32_t, 16> off0, es::simd<uint32_t, 16> r0,
+    es::simd<uint32_t, 16> off1, es::simd<uint32_t, 16> r1,
     es::simd<hf, 256>& bw
 ) SYCL_ESIMD_FUNCTION {
     auto bw_u32 = bw.template bit_cast_view<uint32_t>();
-    auto emit8 = [&](int g, es::simd<uint32_t, 16> off, es::simd<uint32_t, 16> sg) SYCL_ESIMD_FUNCTION {
+    auto emit8 = [&](int g, es::simd<uint32_t, 16> off, es::simd<uint32_t, 16> r) SYCL_ESIMD_FUNCTION {
         es::simd<uint32_t, 64> gv = es::slm_gather<uint32_t, 64, 4>(off);
-        const es::simd<uint32_t, 16> r = sg | (sg << 15u);
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             bw_u32.template select<16, 1>((4 * g + k) * 16) =
                 gv.template select<16, 1>(16 * k) ^ ((r << static_cast<uint32_t>(15 - 2 * k)) & 0x80008000u);
         }
     };
-    emit8(0, off0, sg0);
-    emit8(1, off1, sg1);
+    emit8(0, off0, r0);
+    emit8(1, off1, r1);
 }
 
 // RC=16 reuses each VNNI weight tile for two independent eight-row DPAS
@@ -636,15 +703,17 @@ ESIMD_INLINE void eval_iq12_tile_rc(
                     es::simd<hf, 256> bw;
                     {
                         const es::simd<uint32_t, 16> qs_lo = qs.template select<16, 1>(j * 32 + 0);
-                        unpack_iq2_off_vnni_16((qs_lo << 4u) & 0x1FF0u, sign8_from7((qs_lo >> 9u) & 127u),
-                                               (qs_lo >> 12u) & 0x1FF0u, sign8_from7(qs_lo >> 25u), bw);
+                        unpack_iq2_off_r_vnni_16(dsv41_bfi(9u, 4u, qs_lo, es::simd<uint32_t, 16>(0u)),
+                                                 iq2_sign_r_from7((qs_lo >> 9u) & 127u),
+                                                 (qs_lo >> 12u) & 0x1FF0u, iq2_sign_r_from7(qs_lo >> 25u), bw);
                         const es::simd<float, RC * 16> s0 = dsv41_dpas<RC>(es::simd<float, RC * 16>(0.0f), bw, a0);
                         scale_acc_rc<RC>(acc, s0, dq * (0.5f + es::simd<float, 16>(sc_ib & 0x0Fu)));
                     }
                     {
                         const es::simd<uint32_t, 16> qs_hi = qs.template select<16, 1>(j * 32 + 16);
-                        unpack_iq2_off_vnni_16((qs_hi << 4u) & 0x1FF0u, sign8_from7((qs_hi >> 9u) & 127u),
-                                               (qs_hi >> 12u) & 0x1FF0u, sign8_from7(qs_hi >> 25u), bw);
+                        unpack_iq2_off_r_vnni_16(dsv41_bfi(9u, 4u, qs_hi, es::simd<uint32_t, 16>(0u)),
+                                                 iq2_sign_r_from7((qs_hi >> 9u) & 127u),
+                                                 (qs_hi >> 12u) & 0x1FF0u, iq2_sign_r_from7(qs_hi >> 25u), bw);
                         const es::simd<float, RC * 16> s1 = dsv41_dpas<RC>(es::simd<float, RC * 16>(0.0f), bw, a1);
                         scale_acc_rc<RC>(acc, s1, dq * (0.5f + es::simd<float, 16>(sc_ib >> 4u)));
                     }
@@ -689,11 +758,12 @@ ESIMD_INLINE void eval_iq12_tile_rc(
                     const es::simd<uint32_t, 16> sv_ib = sv.template select<16, 1>(j * 16);
                     const es::simd<float, 16> db = dq * (0.5f + es::simd<float, 16>(sv_ib >> 28u));
                     es::simd<hf, 256> bw;
-                    unpack_iq2_off_vnni_16((qv_ib << 4u) & 0xFF0u,  sign8_from7(sv_ib & 127u),
-                                           (qv_ib >> 4u) & 0xFF0u,  sign8_from7((sv_ib >> 7u) & 127u), bw);
+                    unpack_iq2_off_r_vnni_16(dsv41_bfi(8u, 4u, qv_ib, es::simd<uint32_t, 16>(0u)),
+                                             iq2_sign_r_from7(sv_ib & 127u),
+                                             (qv_ib >> 4u) & 0xFF0u, iq2_sign_r_from7((sv_ib >> 7u) & 127u), bw);
                     es::simd<float, RC * 16> sub_acc = dsv41_dpas<RC>(es::simd<float, RC * 16>(0.0f), bw, a0);
-                    unpack_iq2_off_vnni_16((qv_ib >> 12u) & 0xFF0u, sign8_from7((sv_ib >> 14u) & 127u),
-                                           (qv_ib >> 20u) & 0xFF0u, sign8_from7((sv_ib >> 21u) & 127u), bw);
+                    unpack_iq2_off_r_vnni_16((qv_ib >> 12u) & 0xFF0u, iq2_sign_r_from7((sv_ib >> 14u) & 127u),
+                                             (qv_ib >> 20u) & 0xFF0u, iq2_sign_r_from7((sv_ib >> 21u) & 127u), bw);
                     sub_acc = dsv41_dpas<RC>(sub_acc, bw, a1);
                     scale_acc_rc<RC>(acc, sub_acc, db);
                 };
@@ -747,11 +817,17 @@ ESIMD_INLINE void eval_iq12_tile_rc(
                     const es::simd<float, 16> db = d * es::simd<float, 16>(1u + 2u * ((qh >> 12u) & 7u));
                     const es::simd<uint32_t, 16> delta_signs = (qh >> 15u) * 0x88u;
                     es::simd<hf, 256> bw;
-                    unpack_iq1<Packed>(
+                    if constexpr (Packed)
+                        unpack_iq1_packed2b_off_vnni_16(iq1_packed2b_off<0, 0>(qs, qh),
+                                                        iq1_packed2b_off<8, 3>(qs, qh), delta_signs, bw);
+                    else unpack_iq1<false>(
                         (qs & 0xFFu)         | ((qh & 7u) << 8u),
                         ((qs >> 8u) & 0xFFu) | (((qh >> 3u) & 7u) << 8u), delta_signs, bw);
                     es::simd<float, RC * 16> sub_acc = dsv41_dpas<RC>(es::simd<float, RC * 16>(0.0f), bw, a0);
-                    unpack_iq1<Packed>(
+                    if constexpr (Packed)
+                        unpack_iq1_packed2b_off_vnni_16(iq1_packed2b_off<16, 6>(qs, qh),
+                                                        iq1_packed2b_off<24, 9>(qs, qh), delta_signs, bw);
+                    else unpack_iq1<false>(
                         ((qs >> 16u) & 0xFFu) | (((qh >> 6u) & 7u) << 8u),
                         (qs >> 24u)           | (((qh >> 9u) & 7u) << 8u), delta_signs, bw);
                     sub_acc = dsv41_dpas<RC>(sub_acc, bw, a1);
@@ -817,7 +893,10 @@ ESIMD_INLINE void eval_iq12_tile_rc(
                     {
                         const es::simd<uint32_t, 16> qh_lo = qh_ib & 0xFFu;
                         const es::simd<float, 16> db0 = dv * es::simd<float, 16>(1u + 2u * ((sc_h >> sc_sh) & 7u));
-                        unpack_iq1<Packed>(
+                        if constexpr (Packed)
+                            unpack_iq1_packed2b_off_vnni_16(iq1_packed2b_off<0, 0>(qs_ib, qh_ib),
+                                                            iq1_packed2b_off<8, 4>(qs_ib, qh_ib), qh_lo, bw);
+                        else unpack_iq1<false>(
                             (qs_ib & 0xFFu)         | ((qh_lo & 0x07u) << 8u),
                             ((qs_ib >> 8u) & 0xFFu) | (((qh_lo >> 4u) & 0x07u) << 8u), qh_lo, bw);
                         const es::simd<float, RC * 16> s0 = dsv41_dpas<RC>(es::simd<float, RC * 16>(0.0f), bw, a0);
@@ -826,7 +905,10 @@ ESIMD_INLINE void eval_iq12_tile_rc(
                     {
                         const es::simd<uint32_t, 16> qh_hi = (qh_ib >> 8u) & 0xFFu;
                         const es::simd<float, 16> db1 = dv * es::simd<float, 16>(1u + 2u * ((sc_h >> (sc_sh + 3u)) & 7u));
-                        unpack_iq1<Packed>(
+                        if constexpr (Packed)
+                            unpack_iq1_packed2b_off_vnni_16(iq1_packed2b_off<16, 8>(qs_ib, qh_ib),
+                                                            iq1_packed2b_off<24, 12>(qs_ib, qh_ib), qh_hi, bw);
+                        else unpack_iq1<false>(
                             ((qs_ib >> 16u) & 0xFFu) | ((qh_hi & 0x07u) << 8u),
                             (qs_ib >> 24u)           | (((qh_hi >> 4u) & 0x07u) << 8u), qh_hi, bw);
                         const es::simd<float, RC * 16> s1 = dsv41_dpas<RC>(es::simd<float, RC * 16>(0.0f), bw, a1);
