@@ -1,0 +1,694 @@
+#pragma once
+// Wave-25E. Independent one-token sequences, in graph row order. All descriptors
+// travel as kernel arguments. No USM descriptor, memcpy or host wait is needed.
+#include "xe2_dsv41_attn.hpp"
+#include <utility>
+#ifdef B70_SHARED_HOST_ONLY
+namespace sycl { class half; }
+#elif !defined(B70_XE_LPG)
+#include "xe2_dsv41_mla_dpas.hpp"
+#endif
+
+namespace b70::dsv41_attn {
+
+inline constexpr int kMaxWideSlots = 16;
+
+struct WideAttnSlots {
+    sycl::half* ring_f16[kMaxWideSlots]{};
+    const sycl::half* comp_rows_f16[kMaxWideSlots]{};
+    int32_t pos[kMaxWideSlots]{}, prev[kMaxWideSlots]{};
+    int32_t k_sel[kMaxWideSlots]{}, n_comp[kMaxWideSlots]{};
+};
+
+struct WideTopkSlots {
+    const sycl::half* comp_rows_f16[kMaxWideSlots]{};
+    const int32_t* cand_in[kMaxWideSlots]{};
+    int32_t* cand_out[kMaxWideSlots]{};
+    int32_t* topk_out[kMaxWideSlots]{};
+    int32_t pos[kMaxWideSlots]{}, n_comp[kMaxWideSlots]{};
+    int32_t k_blk_in[kMaxWideSlots]{}, k_blk_out[kMaxWideSlots]{}, k_sel_out[kMaxWideSlots]{};
+};
+
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+template<class... A> inline bool attend_and_update_window_dpas_wide(A&&...) { return false; }
+template<class... A> inline bool attend_and_update_window_tiled_wide(A&&...) { return false; }
+template<class... A> inline bool select_lightning_topk_wide(A&&...) { return false; }
+#else
+namespace wide_detail {
+using detail::require;
+inline constexpr int window = kSwa * kHeadDim, width = kHeads * kHeadDim;
+
+// Constant argument offsets avoid materializing an indirectly indexed array
+// in per-thread memory (including arrays of 64-bit USM addresses).
+template<class T, size_t... I>
+[[gnu::always_inline]] inline T select_arg(const T* a, int m, std::index_sequence<I...>) {
+    T v = a[0];
+    ((v = m == I + 1 ? a[I + 1] : v), ...);
+    return v;
+}
+
+template<class T>
+[[gnu::always_inline]] inline T at(const T (&a)[kMaxWideSlots], int m) {
+    return select_arg(a, m, std::make_index_sequence<kMaxWideSlots - 1>{});
+}
+
+inline void check_shape(sycl::queue& q, int M, int ratio) {
+    detail::ordered(q);
+    require(M >= 1 && M <= kMaxWideSlots && ratio >= 0 && ratio <= 2, "Invalid wide attention shape");
+}
+
+inline void check_count(int pos, int n, int ratio) {
+    const int end = detail::end_pos(pos, 1);
+    require(n == (ratio ? end / ratio : 0), "Inconsistent wide compressed row count");
+}
+
+// Like detail::check_buffers, but also compare writes against all other slots.
+// Read-only spans may be shared. Span checks null, natural alignment and wrap.
+struct Buffers {
+    struct Entry { uintptr_t begin, end; bool write; };
+    Entry spans[4 * kMaxWideSlots + 10];
+    int count = 0;
+
+    void add(detail::Span s, bool write, size_t alignment = 1) {
+        if (s.begin == s.end) return;
+        require(s.begin % alignment == 0, "Misaligned wide buffer");
+        for (int i = 0; i < count; ++i) {
+            const auto& x = spans[i];
+            require(!(write || x.write) || s.end <= x.begin || x.end <= s.begin, "Overlapping wide buffers");
+        }
+        spans[count++] = {s.begin, s.end, write};
+    }
+};
+
+struct StageWindowWideEsimdKernel {
+    WideAttnSlots slots;
+    const float* kv;
+    sycl::half* scratch;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return dpas_detail::tree_dpas_props(); }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto a4 = es::properties{es::alignment<4>};
+        const int m = it.get_group(0), row = it.get_global_id(1) / 8, d = it.get_local_id(1) % 8 * 64;
+        const int prev = at(slots.prev, m);
+        if (row > prev) return;
+        es::simd<sycl::half, 64> v;
+        if (row < prev) {
+            const int src = (at(slots.pos, m) - prev + row) % kSwa;
+            v = es::block_load<sycl::half, 64>(at(slots.ring_f16, m) + src * kHeadDim + d, a4);
+        } else {
+            v = es::simd<sycl::half, 64>(es::block_load<float, 64>(kv + m * kHeadDim + d, a4));
+        }
+        es::block_store<sycl::half, 64>(scratch + m * window + row * kHeadDim + d, v, a4);
+    }
+};
+
+struct UpdateRingWideEsimdKernel {
+    WideAttnSlots slots;
+    const sycl::half* scratch;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return dpas_detail::tree_dpas_props(); }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto a4 = es::properties{es::alignment<4>};
+        const int m = it.get_group(0), d = it.get_local_id(0) * 64;
+        const auto v = es::block_load<sycl::half, 64>(scratch + m * window + at(slots.prev, m) * kHeadDim + d, a4);
+        es::block_store<sycl::half, 64>(at(slots.ring_f16, m) + at(slots.pos, m) % kSwa * kHeadDim + d, v, a4);
+    }
+};
+
+struct MlaArgs {
+    const sycl::half* comp_rows_f16[kMaxWideSlots]{};
+    int32_t pos[kMaxWideSlots]{}, k_sel[kMaxWideSlots]{};
+    MlaArgs(const WideAttnSlots& s) {
+        for (int i = 0; i < kMaxWideSlots; ++i) {
+            comp_rows_f16[i] = s.comp_rows_f16[i];
+            pos[i] = s.pos[i];
+            k_sel[i] = s.k_sel[i];
+        }
+    }
+};
+
+struct Attention {
+    const float *queries, *sinks;
+    MlaArgs slots;
+    const int32_t* topk;
+    sycl::half* scratch;
+    float* out;
+    int ratio;
+    detail::Rope rope;
+    sycl::half* hf = nullptr;
+    float* sx = nullptr;
+    float scale = 1.0f / std::sqrt(float(kHeadDim));
+    uint64_t splits = 0; // four bits per slot, 0 = whole token
+
+    void stage(sycl::queue& q, int M, const float* kv, Buffers& buffers, const WideAttnSlots& slots) const {
+        const size_t n = size_t(M) * width;
+        require(bool(hf) == bool(sx) && bool(out) != bool(hf), "Expected FP32 or both packed outputs");
+        buffers.add({scratch, size_t(M) * window}, true, 4);
+        buffers.add({out, out ? n : 0}, true);
+        buffers.add({hf, hf ? n : 0}, true, 64);
+        buffers.add({sx, sx ? n / 32 : 0}, true, 64);
+        buffers.add({queries, n}, false);
+        buffers.add({kv, size_t(M) * kHeadDim}, false);
+        buffers.add({sinks, kHeads}, false);
+        int rows = 0, extent = 0;
+        for (int m = 0; m < M; ++m) {
+            const int pos = slots.pos[m], sel = slots.k_sel[m], nc = slots.n_comp[m];
+            check_count(pos, nc, ratio);
+            require(slots.prev[m] == std::min(pos, kSwa - 1) && sel >= 0 && sel <= std::min(nc, kTopK),
+                    "Invalid wide window or selection length");
+            rows = std::max(rows, slots.prev[m] + 1);
+            buffers.add({slots.ring_f16[m], window}, true, 4);
+            if (sel) {
+                buffers.add({slots.comp_rows_f16[m], size_t(nc) * kCompRowHalfs}, false, 4);
+                extent = m * kTopK + sel;
+            }
+        }
+        buffers.add({topk, size_t(extent)}, false);
+        q.parallel_for(sycl::nd_range<2>{{size_t(M), size_t((rows + 3) / 4) * 32}, {1, 32}},
+                       StageWindowWideEsimdKernel{slots, kv, scratch});
+    }
+    void update(sycl::queue& q, int M, const WideAttnSlots& slots) const {
+        q.parallel_for(sycl::nd_range<1>{size_t(M) * 8, 8}, UpdateRingWideEsimdKernel{slots, scratch});
+    }
+    int ns(int m) const { return int((splits >> (4 * m)) & 15); }
+};
+
+// group(1) selects the sequence. group(0) is exactly the original M=1
+// (split,head group) coordinate, so Base::run sees m=0 and needs no biased
+// pointers, synthetic positions or changes to its arithmetic.
+template<class Base, bool Partial = false>
+struct GroupedMlaDpasWideKernel {
+    Attention a;
+    int first = 0, pitch = 0;
+    float *po = nullptr, *ml = nullptr;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return dpas_detail::tree_dpas_props(); }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<Base::SLM_TOTAL_BYTES>();
+        const int local = it.get_group(1), m = first + local, ns = a.ns(m);
+        if constexpr (Partial) {
+            if (it.get_group(0) / Base::WGs_PER_TOKEN >= ns) return;
+        } else if (ns) return;
+        const int sel = at(a.slots.k_sel, m);
+        const Base b{a.queries + m * width, a.sinks, a.scratch + m * window, at(a.slots.comp_rows_f16, m),
+                     sel ? a.topk + m * kTopK : nullptr, a.out ? a.out + m * width : nullptr,
+                     at(a.slots.pos, m), std::min(at(a.slots.pos, m), kSwa - 1), a.ratio, sel, a.scale,
+                     a.rope, a.hf ? a.hf + m * width : nullptr, a.sx ? a.sx + m * (width / 32) : nullptr};
+        if constexpr (Partial)
+            b.template run<true>(it, ns, po + local * pitch * width, ml + local * pitch * kHeads * 2);
+        else
+            b.template run<false>(it, 1, nullptr, nullptr);
+    }
+};
+
+template<bool Pack>
+struct MlaSplitKMergeWideKernel {
+    Attention a;
+    int first, pitch;
+    const float *po, *ml;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return dpas_detail::tree_dpas_props(); }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using Base = dpas_detail::MlaSplitKMergeKernel<Pack>;
+        const int local = it.get_global_linear_id() / (kHeads * Base::D_SLICES);
+        const int m = first + local, ns = a.ns(m);
+        if (!ns) return;
+        // Base adds local * ns to the partial index and local to pos0.
+        const int pad = local * (pitch - ns);
+        const Base b{po + pad * width, ml + pad * kHeads * 2,
+                     Pack ? nullptr : a.out + first * width, Pack ? a.hf + first * width : nullptr,
+                     Pack ? a.sx + first * (width / 32) : nullptr, at(a.slots.pos, m) - local, ns, a.rope};
+        b.template run<false>(it, 0u);
+    }
+};
+} // namespace wide_detail
+
+// topk is [M,kTopK], including when the selected lengths differ. The caller
+// supplies [M,kSwa,kHeadDim] scratch and one distinct ring per live sequence.
+inline bool attend_and_update_window_dpas_wide(
+    sycl::queue& q, const WideAttnSlots& slots, const float* queries, const float* kv, const float* sinks,
+    const int32_t* topk, int M, int ratio, sycl::half* scratch, float* out,
+    MlaDpasVariant variant = MlaDpasVariant::H32_SPLIT_SLM,
+    sycl::half* attn_out_hf_dev = nullptr, float* attn_out_sx_dev = nullptr,
+    MlaSplitKScratch* ws = nullptr, bool enable_splitk = false) {
+    using namespace wide_detail;
+    check_shape(q, M, ratio);
+    variant = dpas_detail::resolve_variant(variant, 1);
+    const bool pack = attn_out_hf_dev != nullptr;
+    require(!pack || dpas_detail::supports_fused_pack(variant), "Unsupported wide packed MLA variant");
+    Attention a{queries, sinks, slots, topk, scratch, out, ratio, detail::resolve_rope(ratio),
+                attn_out_hf_dev, attn_out_sx_dev};
+    int pitch = 0, whole = M;
+    Buffers buffers;
+    if (enable_splitk) {
+        require(ws && ws->d_partial_o && ws->d_partial_ml, "Missing wide split-K workspace");
+        if (dpas_detail::is_exact_q2p2(variant)) {
+            for (int m = 0; m < M; ++m) {
+                detail::end_pos(slots.pos[m], 1);
+                require(slots.k_sel[m] >= 0 && slots.k_sel[m] <= kTopK, "Invalid wide split-K selection");
+                const int tiles = dpas_detail::mla_total_tiles(slots.pos[m], slots.k_sel[m]);
+                const int ns = dpas_detail::splitk_splits(1, tiles);
+                pitch = std::max(pitch, ns);
+                a.splits |= uint64_t(ns) << (4 * m);
+                if (ns) --whole;
+            }
+        }
+        if (pitch) {
+            const size_t used = std::min(M, MlaSplitKScratch::kMaxSplitSlots / pitch) * pitch;
+            buffers.add({ws->d_partial_o, used * width}, true);
+            buffers.add({ws->d_partial_ml, used * kHeads * 2}, true);
+        }
+    }
+    a.stage(q, M, kv, buffers, slots);
+    // Keep the exact per-sequence split count even when 16 x 8 exceeds
+    // the existing 64 partial slots. Reuse them after each in-order merge.
+    if (pitch) {
+        using B = dpas_detail::MlaSplitKPartialKernel::Base;
+        const int batch = MlaSplitKScratch::kMaxSplitSlots / pitch;
+        for (int first = 0; first < M; first += batch) {
+            const size_t rows = std::min(batch, M - first);
+            q.parallel_for(sycl::nd_range<2>{{size_t(pitch) * B::WGs_PER_TOKEN, rows * B::WG_THREADS},
+                                             {1, B::WG_THREADS}},
+                           GroupedMlaDpasWideKernel<B, true>{a, first, pitch, ws->d_partial_o, ws->d_partial_ml});
+            const sycl::nd_range<1> range{rows * kHeads * (kHeadDim / 64), 64};
+            if (pack) q.parallel_for(range, MlaSplitKMergeWideKernel<true>{a, first, pitch, ws->d_partial_o, ws->d_partial_ml});
+            else q.parallel_for(range, MlaSplitKMergeWideKernel<false>{a, first, pitch, ws->d_partial_o, ws->d_partial_ml});
+        }
+    }
+    auto launch = [&]<int H, bool Shared, bool Q2, bool P2, bool Pack = false>() {
+        using B = dpas_detail::GroupedMlaDpasKernel<H, Shared, Q2, P2, Pack>;
+        q.parallel_for(sycl::nd_range<2>{{B::WGs_PER_TOKEN, size_t(M) * B::WG_THREADS}, {1, B::WG_THREADS}},
+                       GroupedMlaDpasWideKernel<B>{a});
+    };
+    using V = MlaDpasVariant;
+    if (whole) switch (variant) {
+    case V::H16_SHARED_SLM: launch.template operator()<2, true, true, true>(); break;
+    case V::H16_Q2P1_OPT:   launch.template operator()<2, true, true, false>(); break;
+    case V::H32_SHARED_SLM: launch.template operator()<4, true, true, true>(); break;
+    case V::H32_SPLIT_SLM:
+        if (pack) launch.template operator()<4, false, true, true, true>();
+        else launch.template operator()<4, false, true, true>();
+        break;
+    case V::H64_SHARED_SLM: launch.template operator()<8, true, true, true>(); break;
+    case V::H32_Q2P1:       launch.template operator()<4, true, true, false>(); break;
+    case V::H64_Q2P1:       launch.template operator()<8, true, true, false>(); break;
+    case V::H32_SPLIT_Q2P1:
+        if (pack) launch.template operator()<4, false, true, false, true>();
+        else launch.template operator()<4, false, true, false>();
+        break;
+    case V::H32_SPLIT_Q1P1:
+        if (pack) launch.template operator()<4, false, false, false, true>();
+        else launch.template operator()<4, false, false, false>();
+        break;
+    case V::H64_SHARED_Q1P1:
+        if (pack) launch.template operator()<8, true, false, false, true>();
+        else launch.template operator()<8, true, false, false>();
+        break;
+    case V::H64_SPLIT_SLM:
+        if (pack) launch.template operator()<8, false, true, true, true>();
+        else launch.template operator()<8, false, true, true>();
+        break;
+    case V::AUTO_FAST:
+    case V::AUTO_FAST_V2:   throw std::logic_error("unresolved MLA DPAS variant");
+    }
+    a.update(q, M, slots);
+    return true;
+}
+
+namespace wide_detail {
+inline auto simt_props() {
+    return sycl::ext::oneapi::experimental::properties{
+        sycl::ext::intel::experimental::grf_size<128>,
+        sycl::ext::oneapi::experimental::sub_group_size<16>};
+}
+
+// At M=1 neither the H-group dispatch (>=16) nor fast RoPE (>=128)
+// activates. Preserve the scalar reference's dot, sum256 and sequential PV.
+// Both inverse rotations fit in this launch. The unfused variant exchanges
+// normalized pairs through the output before calling the reference rotate.
+template<bool Fused>
+struct TiledMlaWideKernel {
+    Attention a;
+    detail::LocalFloats logits, partial;
+    sycl::local_accessor<int32_t, 1> rows;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simt_props(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t head = it.get_group(0);
+        const int m = head / kHeads, lane = it.get_local_linear_id();
+        const auto sg = it.get_sub_group();
+        const int pos = at(a.slots.pos, m), visible = a.ratio ? (pos + 1) / a.ratio : 0;
+        const int len = std::min(pos + 1, kSwa), selected = at(a.slots.k_sel, m), count = len + selected;
+        const auto* raw = a.scratch + m * window;
+        const auto* comp_rows_f16 = at(a.slots.comp_rows_f16, m);
+        const float* query = a.queries + head * kHeadDim;
+        const float sink = a.sinks[head % kHeads], scale = a.scale;
+        const auto rope = a.rope;
+        auto* attn_derope_out_dev = a.out;
+        for (int j = lane; j < selected; j += 256) {
+            const int id = a.topk[m * kTopK + j];
+            rows[j] = id >= 0 && id < visible ? id : -1;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        const auto value = [&](int j) -> const sycl::half* {
+            if (j < len) return raw + j * kHeadDim;
+            const int id = rows[j - len];
+            return id < 0 ? nullptr : comp_rows_f16 + size_t(id) * kCompRowHalfs;
+        };
+        // One subgroup computes each dot. Do not touch a masked cache row.
+        float mx = sink;
+        for (int j = sg.get_group_linear_id(); j < count; j += 16) {
+            const auto* v = value(j);
+            float score = detail::neg_inf;
+            if (v) {
+                float dot = 0;
+#pragma unroll 4
+                for (int d = sg.get_local_linear_id(); d < kHeadDim; d += 16)
+                    dot += query[d] * float(v[d]);
+                score = detail::sum16(sg, dot) * scale;
+            }
+            if (sg.get_local_linear_id() == 0) logits[j] = score;
+            mx = sycl::fmax(mx, score);
+        }
+        mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+        it.barrier(sycl::access::fence_space::local_space);
+        float sum = 0;
+        for (int j = lane; j < count; j += 256) {
+            const float weight = sycl::exp(logits[j] - mx);
+            logits[j] = weight;
+            sum += weight;
+        }
+        const float inv = 1.0f / (detail::sum256(it, partial, sum) + sycl::exp(sink - mx));
+        float lo = 0, hi = 0;
+        for (int j = 0; j < count; ++j) {
+            const auto* v = value(j);
+            if (v) {
+                lo += logits[j] * float(v[lane]);
+                hi += logits[j] * float(v[lane + 256]);
+            }
+        }
+        const float lo_norm = lo * inv;
+        const float hi_norm = hi * inv;
+        attn_derope_out_dev[head * kHeadDim + lane] = lo_norm;
+        float high = hi_norm;
+        if constexpr (Fused) {
+            // Converged collective: every lane in every subgroup participates,
+            // including lanes whose high half is outside the rotated suffix.
+            const float mate_hi_norm = sycl::permute_group_by_xor(sg, hi_norm, 1u);
+            if (lane >= 192) {
+                const int pair = (lane - 192) / 2;
+                const float theta = rope.angle(pos, pair);
+                const float c = sycl::cos(theta) * rope.magnitude;
+                const float s = -sycl::sin(theta) * rope.magnitude;
+                high = (lane & 1) ? mate_hi_norm * s + hi_norm * c
+                                  : hi_norm * c - mate_hi_norm * s;
+            }
+            attn_derope_out_dev[head * kHeadDim + lane + 256] = high;
+        } else {
+            attn_derope_out_dev[head * kHeadDim + lane + 256] = hi_norm;
+            it.barrier(sycl::access::fence_space::global_space);
+            if (lane < 32) {
+                const float theta = rope.angle(pos, lane);
+                const float c = sycl::cos(theta) * rope.magnitude, s = sycl::sin(theta) * rope.magnitude;
+                detail::rotate(a.out + head * kHeadDim + kHeadDim - kRopeDim + 2 * lane, c, -s);
+            }
+        }
+    }
+};
+} // namespace wide_detail
+
+inline bool attend_and_update_window_tiled_wide(
+    sycl::queue& q, const WideAttnSlots& slots, const float* queries, const float* kv, const float* sinks,
+    const int32_t* topk, int M, int ratio, sycl::half* scratch, float* out,
+    bool /*hgroup*/, bool /*fast_rope*/, bool fuse_derope) {
+    using namespace wide_detail;
+    check_shape(q, M, ratio);
+    Attention a{queries, sinks, slots, topk, scratch, out, ratio, detail::resolve_rope(ratio)};
+    Buffers buffers;
+    a.stage(q, M, kv, buffers, slots);
+    const int k = *std::max_element(slots.k_sel, slots.k_sel + M);
+    q.submit([&](sycl::handler& h) {
+        detail::LocalFloats logits(kSwa + k, h), partial(16, h);
+        sycl::local_accessor<int32_t, 1> rows(std::max(1, k), h);
+        const sycl::nd_range<1> range{size_t(M) * kHeads * 256, 256};
+        if (fuse_derope) h.parallel_for(range, TiledMlaWideKernel<true>{a, logits, partial, rows});
+        else h.parallel_for(range, TiledMlaWideKernel<false>{a, logits, partial, rows});
+    });
+    a.update(q, M, slots);
+    return true;
+}
+
+namespace wide_detail {
+// Each slot carries its own tile length and last-tile test. A zero length
+// retires the entire workgroup before any pointer arithmetic or barrier.
+struct Selection {
+    const float *iq, *iw;
+    WideTopkSlots slots;
+    float* scores;
+    int32_t* ids;
+    detail::Layout layout;
+    int bs, tile, base;
+    int total(int m) const {
+        const int kb = at(slots.k_blk_in, m);
+        return kb ? kb * bs : at(slots.n_comp, m);
+    }
+    int count(int m) const { return std::min(tile, total(m) - base); }
+};
+
+struct TopkDedupWideKernel {
+    Selection a;
+    sycl::local_accessor<uint32_t, 1> tmp;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simt_props(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = it.get_group(0), nc = at(a.slots.n_comp, m), kb = at(a.slots.k_blk_in, m);
+        if (!nc || !kb) return;
+        detail::unique_blocks(at(a.slots.cand_in, m), a.ids + m * a.layout.stride() + a.layout.block_offset(),
+                              kb, detail::ceil_div(nc, a.bs), tmp, it.get_local_linear_id(), 256,
+                              [&] { it.barrier(sycl::access::fence_space::local_space); });
+    }
+};
+
+struct TopkDpasWideKernel {
+    Selection a;
+    int wgs;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return dpas_detail::tree_dpas_props(); }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using Scorer = detail::TopkDpasScorer<true>;
+        const int m = it.get_group(0) / wgs, count = a.count(m);
+        if (int(it.get_group(0) % wgs) * Scorer::kThreads * Scorer::kRows >= count) return;
+        const int nc = at(a.slots.n_comp, m);
+        // Scorer computes visible = (pos0 + m + 1) / ratio. All nc rows
+        // are visible for a single query, including restricted lists.
+        Scorer{at(a.slots.comp_rows_f16, m), a.iq, a.iw, a.scores, a.ids,
+               nc - 1 - m, 0, 1, nc, a.base, count, a.bs, a.layout.stride(), a.layout.block_offset(),
+               wgs, 1, at(a.slots.k_blk_in, m) != 0}(it);
+    }
+};
+
+struct TopkScalarWideKernel {
+    Selection a;
+    int groups;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simt_props(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = it.get_group(0) / groups, i = it.get_group(0) % groups;
+        if (i >= a.count(m)) return;
+        const int lane = it.get_local_linear_id(), off = m * a.layout.stride();
+        const int nc = at(a.slots.n_comp, m);
+        const auto* list = at(a.slots.k_blk_in, m) ? a.ids + off + a.layout.block_offset() : nullptr;
+        const int row = detail::candidate_row(list, a.base + i, a.bs, nc);
+        float score = detail::neg_inf;
+        if (row < nc) {
+            const auto* key = at(a.slots.comp_rows_f16, m) + size_t(row) * kCompRowHalfs + kHeadDim;
+            const auto* iq = a.iq + m * kIdxHeads * kIdxDim;
+            score = 0;
+#pragma unroll 1
+            for (int h = 0; h < kIdxHeads; ++h) {
+                float dot = 0;
+#pragma unroll
+                for (int d = 0; d < kIdxDim; d += 16)
+                    dot += iq[h * kIdxDim + d + lane] * float(key[d + lane]);
+                dot = detail::sum16(it.get_sub_group(), dot);
+                score += sycl::fmax(dot, 0.0f) * a.iw[m * kIdxHeads + h];
+            }
+        }
+        if (!lane) {
+            a.scores[off + i] = score;
+            a.ids[off + i] = row;
+        }
+    }
+};
+
+struct TopkFastWideKernel {
+    static constexpr int per_sg = 4, tile_rows = 16 * per_sg, query_size = kIdxHeads * kIdxDim;
+    Selection a;
+    int tiles;
+    detail::LocalFloats iq_slm;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simt_props(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = it.get_group(0) / tiles, off = m * a.layout.stride(), count = a.count(m);
+        if (int(it.get_group(0) % tiles) * tile_rows >= count) return;
+        const auto* iq_rot_dev = a.iq;
+        const auto* iw_scaled_dev = a.iw;
+        auto* scratch_scores_dev = a.scores;
+        auto* scratch_idx_dev = a.ids;
+        const auto layout = a.layout;
+        const bool restricted = at(a.slots.k_blk_in, m) != 0;
+        const int base = a.base, bs = a.bs, n_comp = at(a.slots.n_comp, m);
+        const auto* comp_rows_f16 = at(a.slots.comp_rows_f16, m);
+        const int lid = it.get_local_linear_id();
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id();
+        const int i0 = (it.get_group(0) % tiles) * tile_rows + sg.get_group_linear_id();
+        const auto* iq = iq_rot_dev + size_t(m) * query_size;
+        for (int j = lid; j < query_size; j += 256) iq_slm[j] = iq[j];
+        if (lid < kIdxHeads) iq_slm[query_size + lid] = iw_scaled_dev[size_t(m) * kIdxHeads + lid];
+        it.barrier(sycl::access::fence_space::local_space);
+
+        const auto* list = restricted ? scratch_idx_dev + off + layout.block_offset() : nullptr;
+        int row[per_sg];
+        bool live[per_sg];
+        float score[per_sg], kv[per_sg][8] = {};
+#pragma unroll
+        for (int k = 0; k < per_sg; ++k) {
+            const int i = i0 + k * 16;
+            row[k] = i < count ? detail::candidate_row(list, base + i, bs, n_comp) : 0;
+            live[k] = i < count && row[k] < n_comp;
+            score[k] = live[k] ? 0.0f : detail::neg_inf;
+            if (live[k]) {
+                const auto* key = comp_rows_f16 + size_t(row[k]) * kCompRowHalfs + kHeadDim;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) kv[k][j] = float(key[j * 16 + lane]);
+            }
+        }
+#pragma unroll 1
+        for (int head = 0; head < kIdxHeads; ++head) {
+            float qv[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qv[j] = iq_slm[head * kIdxDim + j * 16 + lane];
+            const float iw = iq_slm[query_size + head];
+#pragma unroll
+            for (int k = 0; k < per_sg; ++k) {
+                float dot = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) dot += qv[j] * kv[k][j];
+                dot = detail::sum16(sg, dot);
+                if (live[k]) score[k] += sycl::fmax(dot, 0.0f) * iw;
+            }
+        }
+        if (!lane) {
+#pragma unroll
+            for (int k = 0; k < per_sg; ++k) {
+                const int i = i0 + k * 16;
+                if (i < count) {
+                    scratch_scores_dev[off + i] = score[k];
+                    scratch_idx_dev[off + i] = row[k];
+                }
+            }
+        }
+    }
+};
+
+struct TopkMergeWideKernel {
+    Selection a;
+    int M;
+    sycl::local_accessor<uint64_t, 1> keys;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simt_props(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const int group = it.get_group(0), m = group % M, count = a.count(m);
+        if (count <= 0) return;
+        const bool pool = group >= M;
+        const int nc = at(a.slots.n_comp, m), off = m * a.layout.stride();
+        const detail::Merge op{pool ? a.layout.block_offset() : detail::kTile,
+                               pool ? detail::ceil_div(count, a.bs) : count,
+                               pool ? at(a.slots.k_blk_out, m) : at(a.slots.k_sel_out, m),
+                               pool ? detail::ceil_div(nc, a.bs) : nc, a.base, a.bs, nc, pool, count};
+        int32_t* dst = nullptr;
+        if (count == a.total(m) - a.base)
+            dst = pool ? at(a.slots.cand_out, m) : at(a.slots.topk_out, m);
+        op.run(a.scores + off, a.ids + off, dst, keys, it.get_local_linear_id(), 256,
+               [&](bool global = false) {
+                   it.barrier(global ? sycl::access::fence_space::global_and_local
+                                     : sycl::access::fence_space::local_space);
+               });
+    }
+};
+} // namespace wide_detail
+
+// cand_in[m] selects restricted scoring for that slot only. The lengths are
+// host outputs, assigned before return. Device outputs follow queue order.
+inline bool select_lightning_topk_wide(
+    sycl::queue& q, WideTopkSlots& slots, const float* iq, const float* iw, int M, int ratio,
+    bool pick_cand_blocks, float* scores, size_t scores_cap, int32_t* idx, size_t idx_cap,
+    int top_k_rows = kTopK, int bs = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks,
+    bool fast_topk = false, bool dpas_scorer = false) {
+    using namespace wide_detail;
+    check_shape(q, M, ratio);
+    const auto layout = detail::layout(top_k_rows, cand_topk_blocks);
+    require(bs > 0 && bs <= detail::kTile, "Invalid wide candidate block size");
+    const int tile = detail::kTile / bs * bs;
+    Selection a{iq, iw, slots, scores, idx, layout, bs, tile, 0};
+    Buffers buffers;
+    int total = 0, max_in = 0, max_kr = 0, max_kb = 0;
+    for (int m = 0; m < M; ++m) {
+        const int nc = slots.n_comp[m], kb = slots.k_blk_in[m];
+        check_count(slots.pos[m], nc, ratio);
+        const int kr = std::min(nc, top_k_rows);
+        const int keep = pick_cand_blocks ? std::min(detail::ceil_div(nc, bs), cand_topk_blocks) : 0;
+        a.slots.k_sel_out[m] = kr;
+        a.slots.k_blk_out[m] = keep;
+        if (!nc) {
+            a.slots.k_blk_in[m] = 0;
+            continue;
+        }
+        require(slots.cand_in[m] ? !pick_cand_blocks && kb > 0 && kb <= cand_topk_blocks : kb == 0,
+                "Invalid wide restricted list");
+        buffers.add({slots.comp_rows_f16[m], size_t(nc) * kCompRowHalfs}, false, dpas_scorer ? 16 : 2);
+        buffers.add({slots.cand_in[m], size_t(kb)}, false);
+        buffers.add({slots.topk_out[m], size_t(kr)}, true);
+        buffers.add({slots.cand_out[m], size_t(keep)}, true);
+        max_in = std::max(max_in, kb);
+        max_kr = std::max(max_kr, kr);
+        max_kb = std::max(max_kb, keep);
+        total = std::max(total, kb ? kb * bs : nc);
+    }
+    const size_t need = total ? size_t(M) * layout.stride() : 0;
+    require(scores_cap >= need && idx_cap >= need, "Insufficient wide selection scratch");
+    buffers.add({scores, need}, true);
+    buffers.add({idx, need}, true);
+    buffers.add({iq, total ? size_t(M) * kIdxHeads * kIdxDim : 0}, false, dpas_scorer ? 16 : 4);
+    buffers.add({iw, total ? size_t(M) * kIdxHeads : 0}, false);
+    slots = a.slots;
+    if (max_in) q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> tmp(detail::sort_size(max_in), h);
+        h.parallel_for(sycl::nd_range<1>{size_t(M) * 256, 256}, TopkDedupWideKernel{a, tmp});
+    });
+    while (a.base < total) {
+        const int count = std::min(total - a.base, tile);
+        if (dpas_scorer) {
+            using Scorer = detail::TopkDpasScorer<true>;
+            const int wgs = detail::ceil_div(count, Scorer::kThreads * Scorer::kRows);
+            q.parallel_for(sycl::nd_range<1>{size_t(M) * wgs * Scorer::kThreads, Scorer::kThreads},
+                           TopkDpasWideKernel{a, wgs});
+        } else if (fast_topk) {
+            q.submit([&](sycl::handler& h) {
+                using K = TopkFastWideKernel;
+                const int tiles = detail::ceil_div(count, K::tile_rows);
+                detail::LocalFloats tmp(K::query_size + kIdxHeads, h);
+                h.parallel_for(sycl::nd_range<1>{size_t(M) * tiles * 256, 256}, K{a, tiles, tmp});
+            });
+        } else {
+            q.parallel_for(sycl::nd_range<1>{size_t(M) * count * 16, 16}, TopkScalarWideKernel{a, count});
+        }
+        const int cap = detail::sort_size(std::max(count + max_kr, max_kb ? detail::ceil_div(count, bs) + max_kb : 0));
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint64_t, 1> keys(cap, h);
+            const size_t groups = size_t(M) * (max_kb ? 2 : 1);
+            h.parallel_for(sycl::nd_range<1>{groups * 256, 256}, TopkMergeWideKernel{a, M, keys});
+        });
+        a.base += count;
+    }
+    return true;
+}
+
+#endif
+} // namespace b70::dsv41_attn
