@@ -1155,6 +1155,7 @@ public:
     bool q8_kv = false;
     bool has_moe = false;
     bool has_ple = false;
+    int first_ple_layer_ = -1;
     bool has_mtp = false;
     int mtp_draft = 0;
     int mtp_loaded_draft_cap = 0;
@@ -1186,7 +1187,7 @@ public:
         }
     };
     std::array<Df2Slot, MAX_WIDE_MTP_SLOTS> df2_slots{};
-    std::array<int, MAX_WIDE_MTP_SLOTS> next_prefill_end{}; // consumed once at W position zero
+    std::array<int, MAX_WIDE_MTP_SLOTS> next_prefill_end{}; // consumed at restart or first WC after WR
     bool df2_stats = false;
     float df2_pmin = 0.0f;
     long long df2_steps = 0, df2_drafted = 0, df2_accepted = 0, df2_emitted = 0;
@@ -1763,6 +1764,17 @@ public:
     std::vector<std::vector<int32_t>> slot_token_history;
     std::array<int, MAX_WIDE_MTP_SLOTS> slot_active_slab{};
     std::array<bool, MAX_WIDE_MTP_SLOTS> slot_has_mtp_h{};
+    const bool wide_host_cache_on = env_flag("B70_QWEN4_WIDE_HOST_CACHE", true);
+    std::vector<int> slot_lcp_target;
+    std::vector<size_t> slot_lcp_saved;
+    std::vector<bool> slot_lcp_armed;
+
+    void reset_slot_checkpoints() {
+        slot_lcp_target.assign(wide_slots, 0);
+        slot_lcp_saved.assign(wide_slots, 0);
+        slot_lcp_armed.assign(wide_slots, false);
+    }
+
     PrefixLcpTracker prefix_lcp_;  // Token hints survive reset. HostCacheKey still governs every restore.
     HostPrefixCache host_cache;
     bool host_cache_serve_mode = false;
@@ -1892,6 +1904,7 @@ public:
         wide_slots = std::max(1, num_slots);
         logit_batch_cap = std::max(MAX_LOGIT_BATCH, wide_slots);
         slot_token_history.resize(static_cast<size_t>(wide_slots));
+        reset_slot_checkpoints();
         if (cfg.hc_mult <= 1 || cfg.hc_low_rank <= 0) {
             throw std::runtime_error("Qwen4Graph missing hyper_connection metadata");
         }
@@ -3069,6 +3082,7 @@ public:
         wide_slots = std::max(1, num_slots);
         logit_batch_cap = std::max(MAX_LOGIT_BATCH, wide_slots);
         slot_token_history.resize(static_cast<size_t>(wide_slots));
+        reset_slot_checkpoints();
 
         hc      = cfg.hc_mult;
         hc_dim  = hc * cfg.n_embd;
@@ -4253,8 +4267,16 @@ private:
         // Allocate contiguous zero-copy GDN recurrent state ring pools per rank [n_state_slabs, n_rec_layers, ...]
         // Commit & rollback are pure integer slab index rotations (0 bytes copied, 0.000 ms!)
         n_rec_layers = 0;
+        first_ple_layer_ = -1;
         for (int l = 0; l < total_layers_to_load; ++l) {
             if (ranks[0].layers[l].is_recurrent) ++n_rec_layers;
+            if (l < n_trunk && first_ple_layer_ < 0 && ranks[0].layers[l].is_ple) first_ple_layer_ = l;
+        }
+        // Every rank must reach the upload barrier before any rank consumes PLE.
+        for (const auto& rk : ranks) {
+            for (int l = 0; l < first_ple_layer_; ++l) {
+                if (rk.layers[l].is_ple) throw std::logic_error("Qwen4: inconsistent first PLE layer across ranks");
+            }
         }
         const size_t conv_layer_elems = static_cast<size_t>(conv_dim_loc) * 3;
         const size_t ssm_layer_elems  = static_cast<size_t>(hv_local) * S * S;
@@ -4537,6 +4559,7 @@ public:
         last_lcp_snapshot_len_ = 0;
         last_finish_keep_ms_ = 0.0;
         for (auto& h : slot_token_history) h.clear();
+        reset_slot_checkpoints();
         slot_active_slab.fill(0);
         slot_has_mtp_h.fill(false);
         if (prof_on) {
@@ -5202,7 +5225,7 @@ public:
                 return false;
             const int slot = key.back() - '0';
             if (slot < 0 || slot >= wide_slots) return false;
-            next_prefill_end[slot] = val;
+            hint_wide_prefill_end(slot, val);
             return true;
         }
         if (key == "df2_adaptive") {
@@ -5358,6 +5381,43 @@ public:
         init_host_cache();
     }
 
+    bool supports_wide_prefix_cache() const noexcept { return wide_host_cache_active(); }
+
+    WidePrefixRestoreResult restore_wide_slot_prefix(int slot, const int32_t* tokens, int n, int lcp_hint) {
+        if (!wide_host_cache_active()) return {};
+        require_valid_weight_layout();
+        if (slot < 0 || slot >= wide_slots || !tokens || n < 2 || n > slot_ctx || lcp_hint < 0)
+            throw std::invalid_argument("Qwen4: invalid wide prefix request");
+        validate_token_ids(tokens, n, cfg.vocab_size);
+
+        // WR and WC are serialized by the worker. All rank copies complete before
+        // returning to the pipe, so no cache insertion can invalidate this hit.
+        int restored = 0;
+        const auto key = current_host_cache_key();
+        if (const auto* hit = host_cache.find_longest_prefix(key, tokens, static_cast<size_t>(n - 1),
+                                                             /*touch=*/true, /*allow_exact_without_next=*/true)) {
+            restore_slot_host_snapshot(slot, *hit);
+            restored = static_cast<int>(hit->tokens.size());
+        }
+
+        const bool lcp_on = host_cache_lcp_enabled();
+        const size_t len = static_cast<size_t>(n);
+        const size_t saved = static_cast<size_t>(restored);
+        size_t target = prefix_lcp_.plan_checkpoint(tokens, len, saved, host_cache.min_tokens(), lcp_on);
+        if (lcp_on && lcp_hint > 0 && lcp_hint < slot_ctx) {
+            const size_t hint = static_cast<size_t>(lcp_hint);
+            const size_t floor = std::max(host_cache.min_tokens(), saved + PrefixLcpTracker::kMinGainTokens);
+            if (hint >= floor && len >= PrefixLcpTracker::kMinTailTokens &&
+                hint <= len - PrefixLcpTracker::kMinTailTokens)
+                target = std::max(target, hint);
+        }
+        if (lcp_on) prefix_lcp_.record(tokens, len);
+        slot_lcp_target[slot] = static_cast<int>(target);
+        slot_lcp_saved[slot] = saved;
+        slot_lcp_armed[slot] = true;
+        return {restored, static_cast<int>(target), true};
+    }
+
     bool supports_host_prefill() const override { return true; }
     // All single-sequence target heads use the shared sampler for sampling or JSON.
     // Unconstrained greedy keeps the direct argmax path (sreq == nullptr).
@@ -5492,11 +5552,11 @@ public:
                     std::fprintf(stderr, "[Qwen4-HC] prefill_restored=%zu prefill_eval=%zu prefill_restore_ms=%.3f "
                                  "prefill_keep_ms=%.3f finish_keep_ms=%.3f entries=%zu used_bytes=%zu max_bytes=%zu "
                                  "hits=%zu misses=%zu evictions=%zu skips_oversize=%zu skips_protected=%zu "
-                                 "prot_len=%zu lcp_saved=%zu cur_pos=%d\n",
+                                 "prot_len=%zu cur_pos=%d lcp_saved=%zu\n",
                                  prefill.restored, prefill.evaluated, prefill.restore_ms, prefill.keep_ms,
                                  graph.last_finish_keep_ms_, cache.entry_count(), cache.used_bytes(), cache.max_bytes(),
                                  cache.hits(), cache.misses(), cache.evictions(), cache.skips_oversize(),
-                                 cache.skips_protected(), prot_len, graph.last_lcp_snapshot_len_, graph.cur_pos);
+                                 cache.skips_protected(), prot_len, graph.cur_pos, graph.last_lcp_snapshot_len_);
                 }
             } else if (keep) {
                 (void)graph.save_host_snapshot(-1);
@@ -5596,8 +5656,19 @@ private:
         }(*this);
     }
 
+    bool wide_host_cache_active() const noexcept {
+        return wide_slots > 1 && wide_host_cache_on && host_cache.enabled() && !prompt_had_picture_ && wide_xmx_prefill_on;
+    }
+
     void init_host_cache() {
-        const HostCacheEnvConfig ec = parse_host_cache_env(wide_slots, host_cache_serve_mode);
+        // The standalone single-sequence cache harness has no wide path.
+        const int cache_slots = [](const auto& graph) {
+            if constexpr (requires { graph.wide_host_cache_on; }) {
+                if (graph.wide_slots > 1 && graph.wide_host_cache_on) return 1;
+            }
+            return graph.wide_slots;
+        }(*this);
+        const HostCacheEnvConfig ec = parse_host_cache_env(cache_slots, host_cache_serve_mode);
         if (!host_cache_warned) {
             if (ec.invalid_flag) {
                 std::fprintf(stderr, "[Qwen4] unknown B70_HOST_CACHE=%s; using auto\n", ec.raw_flag.c_str());
@@ -5652,7 +5723,7 @@ private:
 
     template <class Fn>
     size_t visit_rank_snapshot_slices(int r, int pos, bool has_mtp_state, int df2_lo, int df2_hi,
-                                      bool capture_mode, Fn&& fn) {
+                                      bool capture_mode, Fn&& fn, int slot = 0, int state_slab = -1) {
         auto& rk = ranks[static_cast<size_t>(r)];
         const int layer_end = (has_mtp_state && rk.layers.size() > static_cast<size_t>(n_trunk))
             ? static_cast<int>(rk.layers.size()) : n_trunk;
@@ -5668,17 +5739,18 @@ private:
             if (lw.is_recurrent) continue;
             const int kv_loc = (lw.kv_heads > 0) ? lw.kv_heads : kv_local;
             const size_t kv_dim = static_cast<size_t>(kv_loc) * static_cast<size_t>(cfg.head_dim);
+            const size_t kv_slot_off = static_cast<size_t>(slot) * static_cast<size_t>(slot_ctx) * kv_dim;
             const size_t kv_elems = static_cast<size_t>(pos) * kv_dim;
             if (!q8_kv) {
-                emit(lw.k_f16, kv_elems * sizeof(sycl::half), true);
-                emit(lw.v_f16, kv_elems * sizeof(sycl::half), true);
+                emit(lw.k_f16 + kv_slot_off, kv_elems * sizeof(sycl::half), true);
+                emit(lw.v_f16 + kv_slot_off, kv_elems * sizeof(sycl::half), true);
             } else {
-                emit(lw.k_q8, kv_elems * sizeof(int8_t), true);
-                emit(lw.k_sc, (kv_elems / 32u) * sizeof(sycl::half), false);
-                emit(lw.v_q8, kv_elems * sizeof(int8_t), true);
-                emit(lw.v_sc, (kv_elems / 32u) * sizeof(sycl::half), false);
+                emit(lw.k_q8 + kv_slot_off, kv_elems * sizeof(int8_t), true);
+                emit(lw.k_sc + kv_slot_off / 32u, (kv_elems / 32u) * sizeof(sycl::half), false);
+                emit(lw.v_q8 + kv_slot_off, kv_elems * sizeof(int8_t), true);
+                emit(lw.v_sc + kv_slot_off / 32u, (kv_elems / 32u) * sizeof(sycl::half), false);
             }
-            if (lw.has_qsa && qsa_can_trigger) {
+            if (lw.has_qsa && qsa_can_trigger && slot == 0) {
                 const size_t n_pooled = static_cast<size_t>(pos / kpool);
                 if (n_pooled > 0) {
                     emit(lw.idx_k_pooled, n_pooled * static_cast<size_t>(idx_dim) * sizeof(sycl::half), false);
@@ -5700,8 +5772,8 @@ private:
         }
 
         if (n_rec_layers > 0) {
-            const int c_slab = capture_mode ? rk.active_conv_slab : 0;
-            const int s_slab = capture_mode ? rk.active_ssm_slab  : 0;
+            const int c_slab = (state_slab >= 0) ? state_slab : (capture_mode ? rk.active_conv_slab : 0);
+            const int s_slab = (state_slab >= 0) ? state_slab : (capture_mode ? rk.active_ssm_slab : 0);
             emit(rk.d_conv_state_slab + static_cast<size_t>(c_slab) * conv_snap_stride,
                  conv_snap_stride * sizeof(float), false);
             emit(rk.d_ssm_state_slab + static_cast<size_t>(s_slab) * ssm_snap_stride,
@@ -5709,7 +5781,7 @@ private:
         }
 
         {
-            const int p_slab = capture_mode ? rk.active_ple_slab : 0;
+            const int p_slab = (state_slab >= 0) ? state_slab : (capture_mode ? rk.active_ple_slab : 0);
             const size_t ple_conv_bytes = static_cast<size_t>(hc_dim) * 9u * sizeof(float);
             for (int l = 0; l < n_trunk; ++l) {
                 const auto& lw = rk.layers[static_cast<size_t>(l)];
@@ -5720,27 +5792,32 @@ private:
             }
         }
 
-        if (has_mtp_state && rk.d_last_h != nullptr) {
-            emit(rk.d_last_h, static_cast<size_t>(hc_dim) * sizeof(float), false);
+        if (has_mtp_state) {
+            float* hidden = wide_slots > 1
+                ? (rk.d_wide_mtp_h ? rk.d_wide_mtp_h + static_cast<size_t>(slot) * hc_dim : nullptr)
+                : rk.d_last_h;
+            emit(hidden, static_cast<size_t>(hc_dim) * sizeof(float), false);
         }
 
         if (df2 != nullptr && df2_hi > df2_lo) {
+            // Same stride as Qwen4DFlash2's private SLOT_RING_ELEMS.
+            const size_t ring_off = static_cast<size_t>(slot) * qdf2::RING * qdf2::KVD;
             const int ring_n = df2_hi - df2_lo;
             const int s0 = df2_lo & (qdf2::RING - 1);
             const int part1 = std::min(ring_n, qdf2::RING - s0);
             const int part2 = ring_n - part1;
             for (int dl = 0; dl < qdf2::NL; ++dl) {
                 const auto& L = df2->rb[static_cast<size_t>(r)].L[static_cast<size_t>(dl)];
-                emit(L.ring_k + static_cast<size_t>(s0) * qdf2::KVD,
+                emit(L.ring_k + ring_off + static_cast<size_t>(s0) * qdf2::KVD,
                      static_cast<size_t>(part1) * qdf2::KVD * sizeof(sycl::half), false);
                 if (part2 > 0) {
-                    emit(L.ring_k,
+                    emit(L.ring_k + ring_off,
                          static_cast<size_t>(part2) * qdf2::KVD * sizeof(sycl::half), false);
                 }
-                emit(L.ring_v + static_cast<size_t>(s0) * qdf2::KVD,
+                emit(L.ring_v + ring_off + static_cast<size_t>(s0) * qdf2::KVD,
                      static_cast<size_t>(part1) * qdf2::KVD * sizeof(sycl::half), false);
                 if (part2 > 0) {
-                    emit(L.ring_v,
+                    emit(L.ring_v + ring_off,
                          static_cast<size_t>(part2) * qdf2::KVD * sizeof(sycl::half), false);
                 }
             }
@@ -5765,15 +5842,36 @@ private:
         else devs[r].q.memcpy(host_ptr, dev_ptr, bytes);
     }
 
-    bool save_host_snapshot(int32_t next_tok, size_t protected_prefix_len = 0) {
-        if (!host_cache_active()) return false;
-        const int pos = cur_pos;
-        if (pos < static_cast<int>(host_cache.min_tokens())) return false;
-        if (slot_token_history.empty() || slot_token_history[0].size() != static_cast<size_t>(pos)) return false;
+    bool save_slot_host_snapshot(int slot, int32_t next_tok, size_t protected_prefix_len) {
+        if (!wide_host_cache_active() || slot < 0 || slot >= wide_slots) return false;
+        const int state_slab = wide_spec_layout() ? slot * n_state_slabs + slot_active_slab[slot] : slot;
+        return save_host_snapshot(next_tok, protected_prefix_len, slot, state_slab);
+    }
+
+    // A negative slab selects the single-sequence active slabs. Both paths share
+    // the allocation-free sizing pass, budget check and exception-safe copy batch.
+    bool save_host_snapshot(int32_t next_tok, size_t protected_prefix_len = 0, int slot = 0, int state_slab = -1) {
+        if (state_slab < 0 && !host_cache_active()) return false;
+        if (static_cast<size_t>(slot) >= slot_token_history.size()) return false;
+        const auto& hist = slot_token_history[slot];
+        if (hist.size() < host_cache.min_tokens()) return false;
+        const int pos = static_cast<int>(hist.size());
+        if (state_slab < 0 && pos != cur_pos) return false;
 
         const HostCacheKey key = current_host_cache_key();
-        const int df2_lo = df2 ? std::min(pos, std::max(df2_slots[0].valid_from, std::max(0, pos - qdf2::WIN))) : 0;
+        const int df2_lo = df2 ? std::min(pos, std::max(df2_slots[slot].valid_from, std::max(0, pos - qdf2::WIN))) : 0;
         const int df2_hi = df2 ? pos : 0;
+        // Never publish a wide checkpoint with a hole in the drafter's live window.
+        if (state_slab >= 0 && df2 && df2_lo > std::max(0, pos - qdf2::WIN)) return false;
+
+        auto visit = [&](auto& graph, int r, auto fn) {
+            if constexpr (requires { graph.visit_rank_snapshot_slices(r, pos, key.has_mtp, df2_lo, df2_hi,
+                                                                       true, fn, slot, state_slab); }) {
+                return graph.visit_rank_snapshot_slices(r, pos, key.has_mtp, df2_lo, df2_hi, true, fn, slot, state_slab);
+            } else {
+                return graph.visit_rank_snapshot_slices(r, pos, key.has_mtp, df2_lo, df2_hi, true, fn);
+            }
+        };
 
         // Even the sizing pass must be allocation-free on a protected skip.
         std::array<size_t, TP_MAX_RANKS> rank_bytes{};
@@ -5781,15 +5879,12 @@ private:
         HostCacheEntry entry;
         try {
             for (int r = 0; r < tp; ++r) {
-                const size_t rb = visit_rank_snapshot_slices(
-                    r, pos, key.has_mtp, df2_lo, df2_hi, /*capture_mode=*/true,
-                    [](void*, size_t, size_t, bool) noexcept {});
+                const size_t rb = visit(*this, r, [](void*, size_t, size_t, bool) noexcept {});
                 if (rb > std::numeric_limits<size_t>::max() - total_bytes) return false;
                 rank_bytes[static_cast<size_t>(r)] = rb;
                 total_bytes += rb;
             }
 
-            const auto& hist = slot_token_history[0];
             if (!host_cache.prepare_slot(key, hist.data(), hist.size(), total_bytes, next_tok, protected_prefix_len)) {
                 return false;
             }
@@ -5812,11 +5907,9 @@ private:
             with_host_cache_copy_batch(devs[r].q, [&] {
                 allreduce.enqueue_p2p_timeout(r, devs[r].q);
                 uint8_t* dst_base = entry.rank_blobs[static_cast<size_t>(r)].data();
-                visit_rank_snapshot_slices(
-                    r, pos, key.has_mtp, df2_lo, df2_hi, /*capture_mode=*/true,
-                    [&](void* dev_ptr, size_t off, size_t bytes, bool is_vmm_kv) {
-                        copy_slice_rank(r, /*to_dev=*/false, dev_ptr, dst_base + off, bytes, is_vmm_kv);
-                    });
+                visit(*this, r, [&](void* dev_ptr, size_t off, size_t bytes, bool is_vmm_kv) {
+                    copy_slice_rank(r, /*to_dev=*/false, dev_ptr, dst_base + off, bytes, is_vmm_kv);
+                });
             });
             allreduce.check_p2p_timeout(r);
         });
@@ -5828,29 +5921,58 @@ private:
         }
     }
 
-    void restore_host_snapshot(const HostCacheEntry& entry) {
+    void restore_snapshot_ranks(int slot, int state_slab, const HostCacheEntry& entry) {
         const int pos = static_cast<int>(entry.tokens.size());
-        if (pos <= 0 || pos > max_ctx) {
-            throw std::runtime_error("Qwen4: invalid cached prefix length");
+        if (pos <= 0 || pos > slot_ctx || entry.rank_blobs.size() != static_cast<size_t>(tp)) {
+            throw std::runtime_error("Qwen4: invalid cached prefix length or rank count");
         }
         allreduce.run_parallel([&](int r) {
-            ensure_vmm_kv_rank(r, 0, pos);
-            auto& rk = ranks[static_cast<size_t>(r)];
-            rk.reducer_phase = 0;
-            rk.active_conv_slab = 0;
-            rk.active_ssm_slab = 0;
-            rk.active_ple_slab = 0;
-            rk.dc_used = false;
+            ensure_vmm_kv_rank(r, slot, pos);
+            if (slot == 0) {
+                auto& rk = ranks[static_cast<size_t>(r)];
+                rk.reducer_phase = 0;
+                rk.active_conv_slab = 0;
+                rk.active_ssm_slab = 0;
+                rk.active_ple_slab = 0;
+                rk.dc_used = false;
+            }
             with_host_cache_copy_batch(devs[r].q, [&] {
                 uint8_t* src_base = const_cast<uint8_t*>(entry.rank_blobs[static_cast<size_t>(r)].data());
                 visit_rank_snapshot_slices(
                     r, pos, entry.key.has_mtp, entry.df2_ring_lo, entry.df2_ring_hi, /*capture_mode=*/false,
                     [&](void* dev_ptr, size_t off, size_t bytes, bool is_vmm_kv) {
                         copy_slice_rank(r, /*to_dev=*/true, dev_ptr, src_base + off, bytes, is_vmm_kv);
-                    });
+                    }, slot, state_slab);
             });
         });
+    }
 
+    void restore_slot_host_snapshot(int slot, const HostCacheEntry& entry) {
+        const bool spec = wide_spec_layout();
+        restore_snapshot_ranks(slot, spec ? slot * n_state_slabs : slot, entry);
+        slot_token_history[slot] = entry.tokens;
+        // Non-speculative wide graphs can have more than MAX_WIDE_MTP_SLOTS.
+        if (spec) {
+            slot_active_slab[slot] = 0;
+            slot_has_mtp_h[slot] = entry.key.has_mtp;
+        }
+        if (df2) {
+            df2_slots[slot] = {};
+            df2_slots[slot].valid_from = entry.df2_valid_from;
+        }
+        if (slot == 0) {
+            cur_pos = static_cast<int>(entry.tokens.size());
+            mtp_pos = entry.key.has_mtp ? cur_pos : 0;
+            lookup.clear();
+            lk_shadow.reset();
+            lk_yield = qdf2::kLookupYieldInit;
+        }
+        wide_state_dirty = true;
+    }
+
+    void restore_host_snapshot(const HostCacheEntry& entry) {
+        restore_snapshot_ranks(0, -1, entry);
+        const int pos = static_cast<int>(entry.tokens.size());
         reset_picture_sequence();
         cur_pos = pos;
         mtp_pos = entry.key.has_mtp ? pos : 0;
@@ -5920,7 +6042,7 @@ private:
     }
 
     bool can_defer_ple_to_l0() const noexcept {
-        return has_ple && (n_trunk > 1) && !ranks[0].layers[0].is_ple;
+        return has_ple && first_ple_layer_ > 0;
     }
 
     inline ProfAccum* prof_for_rank(int r) const {
@@ -5963,7 +6085,7 @@ private:
         enqueue_upload_slot(r, ple_upload_evs[r], dst, src, bytes, retain_upload ? &ple_ev_valid[r] : nullptr);
     }
 
-    /// Completes pending io_uring PLE reads and uploads ple_host_buf on TP=1 after Layer 0.
+    /// Completes pending io_uring PLE reads and uploads ple_host_buf on TP=1 before the first PLE layer.
     void finish_tp1_uring_ple_l0(size_t ple_bytes, bool allow_eventless_memcpy, double extra_host_ms = 0.0) {
         auto& q = devs[0].q;
         auto& rk = ranks[0];
@@ -9896,7 +10018,7 @@ private:
             }
         };
 
-        auto finish_l0_ple = [&]() {
+        auto finish_deferred_ple = [&]() {
             if (!defer_ple_to_l0) return;
             double pt0 = pr ? now_s() : 0.0;
             if (async_ple_inflight) {
@@ -9999,8 +10121,8 @@ private:
             };
 
             for (int l = 0; l < n_trunk; ++l) {
-                if (l == 1 && defer_ple_to_l0) {
-                    finish_l0_ple();
+                if (l == first_ple_layer_ && defer_ple_to_l0) {
+                    finish_deferred_ple();
                 }
                 const bool layer_is_ple = rk.layers[l].is_ple;
                 for (int s = 0; s < S; ++s) {
@@ -10082,8 +10204,8 @@ private:
         };
 
         for (int l = 0; l < n_trunk; ++l) {
-            if (l == 1 && defer_ple_to_l0) {
-                finish_l0_ple();
+            if (l == first_ple_layer_ && defer_ple_to_l0) {
+                finish_deferred_ple();
             }
             const bool layer_is_ple = rk.layers[l].is_ple;
             for (int s = 0; s < S; ++s) {
@@ -10199,11 +10321,8 @@ private:
     }
 
     // Run 40 trunk layers on rank r (called concurrently by all `tp` ranks inside allreduce.run_parallel()).
-    // Overlaps PLE gather/dequant with Layer 0 GPU compute whenever n_trunk > 1 and Layer 0 is not itself a PLE layer:
-    //   - On tp == 1: runs `after_l0_hook()`, async `ple_pool`, or parallel `ple_pool` after Layer 0 is submitted!
-    //   - On tp > 1: submits ALL of Layer 0 (attn + tp_allreduce_attn + FFN + tp_allreduce_moe + hc_combine) before
-    //     waiting for async `ple_pool` / running disjoint PLE slices when GPU P2P mailbox barrier is active (or
-    //     overlaps PLE slices inside Layer 0 `tp_allreduce_moe` on host-barrier / host-allreduce fallbacks)!
+    // The historical after_l0_hook name covers PLE completion only. Submit all non-PLE
+    // layers before waiting, with inline TP gathers overlapping the last MoE reduction.
     // If `tokens == nullptr`, assumes `rk.d_tokens[0..M-1]` is ALREADY populated on GPU.
     template <class AfterL0Fn, class AfterInitFn = std::nullptr_t>
     void run_trunk_layers_rank_impl(int r, const int32_t* tokens, int M, int pos0, bool save_snaps,
@@ -10221,6 +10340,7 @@ private:
         const int n_ple_rows = has_ple ? (M * cfg.ple_n_heads) : 0;
         const size_t ple_bytes = has_ple ? (static_cast<size_t>(M) * ple_emb_dim * sizeof(float)) : 0u;
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
+        const int ple_wait_layer = first_ple_layer_ - 1;
         const bool decode_hc = !wide || (wide_spec_layout() && ::b70::verify_mode_on());
 
         if (has_ple && !async_ple_inflight && !defer_ple_to_l0) {
@@ -10457,7 +10577,7 @@ private:
             const CurPack ffn_cur_p_ready = mix(lw.hc_ffn, true, ffn_xn_p_ready, decode_hc && lw.has_shexp);
             run_ffn_block_rank(r, lw, M, nullptr, ffn_cur_p_ready, nullptr, wide);
 
-            const bool defer_l0_inline_tp = (l == 0) && defer_ple_to_l0 && (tp > 1) && !async_ple_inflight && (ple_rows != nullptr);
+            const bool defer_l0_inline_tp = (l == ple_wait_layer) && defer_ple_to_l0 && (tp > 1) && !async_ple_inflight && (ple_rows != nullptr);
             const bool moe_gpu_barrier = defer_l0_inline_tp &&
                                          use_p2p_allreduce(r, rk.d_partial, x_elems) &&
                                          allreduce.p2p_gpu_barrier_would_run(x_elems, q);
@@ -10501,10 +10621,10 @@ private:
                 run_moe_ar([]() noexcept {});
             }
 
-            // Finish overlapped PLE gather AFTER the ENTIRE Layer 0 (attn + FFN) is queued/done, right before Layer 1!
-            if (l == 0 && tp == 1) {
+            // Queue the upload immediately before the first layer that reads d_ple_emb.
+            if (l == ple_wait_layer && tp == 1 && defer_ple_to_l0) {
                 after_l0_hook();
-                if (defer_ple_to_l0 && async_ple_inflight) {
+                if (async_ple_inflight) {
                     double pt0 = pr ? now_s() : 0.0;
                     ple_pool.wait_async();
                     enqueue_upload_slot(0, ple_upload_evs[0], rk.d_ple_emb, ple_host_buf.data(), ple_bytes, &ple_ev_valid[0]);
@@ -10512,7 +10632,7 @@ private:
                         pr->add_host("ple_host_gather", (now_s() - pt0) * 1e3);
                         pr->add_event("ple_host_gather", ple_upload_evs[0], static_cast<double>(ple_bytes));
                     }
-                } else if (defer_ple_to_l0 && !async_ple_inflight && ple_rows != nullptr) {
+                } else if (ple_rows != nullptr) {
                     sync_upload_slot(0, ple_upload_evs[0], ple_ev_valid[0]);
                     double pt0 = pr ? now_s() : 0.0;
                     if (ple_row_start < n_ple_rows) {
@@ -10532,21 +10652,19 @@ private:
                         pr->add_event("ple_host_gather", ple_upload_evs[0], static_cast<double>(ple_bytes));
                     }
                 }
-            } else if (l == 0 && tp > 1 && defer_ple_to_l0) {
+            } else if (l == ple_wait_layer && tp > 1 && defer_ple_to_l0) {
                 double pt0 = pr ? now_s() : 0.0;
                 if (async_ple_inflight) {
-                    // Background PLEAsyncPool ran on spare CCX CPUs throughout ENTIRE Layer 0 (Attn + FFN)!
                     if (r == 0) ple_pool.wait_async();
                     allreduce.barrier.arrive("Qwen4: peer aborted waiting for async PLE gather");
                 } else if (ple_rows == nullptr) {
-                    // External / io_uring Layer-0 PLE gather: rank 0 finishes into ple_host_buf before peer H2D.
+                    // External / io_uring PLE gather: rank 0 finishes into ple_host_buf before peer H2D.
                     if (r == 0) after_l0_hook();
                     allreduce.barrier.arrive("Qwen4: peer aborted waiting for PLE uring gather");
                 } else if (moe_gpu_barrier) {
-                    // GPU-side P2P mailbox barrier queued ALL of Layer 0 (Attn + MoE FFN) with 0 CPU block;
-                    // gather disjoint PLE slices in parallel with Layer 0 GPU execution, then sync before H2D.
+                    // The GPU mailbox skipped the host callback. Gather disjoint slices before H2D.
                     dequant_ple_slice_rank(r, ple_rows, n_ple_rows, !ple_already_prefetched, ple_row_start);
-                    allreduce.barrier.arrive("Qwen4: peer aborted after Layer 0 PLE gather");
+                    allreduce.barrier.arrive("Qwen4: peer aborted after deferred PLE gather");
                 }
                 const double ut0 = pr ? now_s() : 0.0;
                 upload_deferred_ple_rank(r, ple_bytes, retain_ple_upload);
@@ -10917,9 +11035,23 @@ private:
 #endif
     }
 
+    void clamp_df2_checkpoint_window(int slot) {
+        if (slot_lcp_target[slot] > 0) {
+            auto& keep_from = df2_slots[slot].keep_from;
+            keep_from = std::min(keep_from, std::max(0, slot_lcp_target[slot] - qdf2::WIN));
+        }
+    }
+
+    void hint_wide_prefill_end(int slot, int end) {
+        next_prefill_end[slot] = end;
+        clamp_df2_checkpoint_window(slot);
+    }
+
     void prepare_wide_df2_slot(int slot, int pos, bool prompt_row, bool preserve_slab = false) {
-        if (pos == 0) {
-            wide_reset_slot(slot, preserve_slab);
+        if (pos == 0) wide_reset_slot(slot, preserve_slab);
+        // A cache hit starts WC at a positive position. Consume that request's
+        // hint once too, without resetting its restored ring or recurrent slab.
+        if (pos == 0 || (slot_lcp_armed[slot] && slot_lcp_saved[slot] == static_cast<size_t>(pos))) {
             static const bool skip = env_flag("B70_DF2_PREFILL_SKIP", true);
             df2_slots[slot].keep_from = skip ? std::max(0, next_prefill_end[slot] - qdf2::WIN) : 0;
             next_prefill_end[slot] = 0;
@@ -11220,12 +11352,18 @@ private:
 
     int32_t slot_chunk_pass_xmx(int slot, int pos, const int32_t* toks, int rows, bool skip_head) {
         const bool spec = wide_spec_layout();
+        if (pos == 0 && !slot_lcp_armed[slot]) {
+            slot_lcp_target[slot] = 0;
+            slot_lcp_saved[slot] = 0;
+        }
         int df2_skip = 0;
         if (df2 && spec) {
             // A restart can release this slot's VMM pages. Remap only after the reset.
             prepare_wide_df2_slot(slot, pos, true, /*preserve_slab=*/true);
+            clamp_df2_checkpoint_window(slot);
             df2_skip = std::clamp(df2_slots[slot].keep_from - pos, 0, rows);
         }
+        slot_lcp_armed[slot] = false;
         const int state_slab = spec ? slot * n_state_slabs + slot_active_slab[slot] : slot;
         if (pos == 0) {
             // GDN pools are [slab][recurrent layer][state]. PLE has a separate pool per layer.
@@ -11249,9 +11387,12 @@ private:
         }
 
         // The flat trunk ensures VMM through pos + rows on each rank, including blk.40.
-        PrefillWireGuard wire(in_prefill_chunk, true);
-        const int32_t predicted = run_prefill_chunk(toks, rows, pos, !skip_head, nullptr, df2_skip,
-                                                    {slot, state_slab});
+        int32_t predicted;
+        {
+            // Restore the decode wire before computing the same cache key as WR.
+            PrefillWireGuard wire(in_prefill_chunk, true);
+            predicted = run_prefill_chunk(toks, rows, pos, !skip_head, nullptr, df2_skip, {slot, state_slab});
+        }
         auto& hist = slot_token_history[slot];
         hist.resize(static_cast<size_t>(pos));
         hist.insert(hist.end(), toks, toks + rows);
@@ -11264,6 +11405,15 @@ private:
             if (mtp_draft > 0) mtp_pos = cur_pos;
         }
         wide_state_dirty = true;
+
+        // Only exact WC boundaries have the requested GDN, PLE and DF2 state.
+        const int new_pos = pos + rows;
+        if (wide_host_cache_active() && slot_lcp_target[slot] > 0 && new_pos >= slot_lcp_target[slot]) {
+            if (new_pos == slot_lcp_target[slot] && save_slot_host_snapshot(slot, -1, 0))
+                slot_lcp_saved[slot] = static_cast<size_t>(new_pos);
+            slot_lcp_target[slot] = 0;
+            slot_lcp_armed[slot] = false;
+        }
         return predicted;
     }
 
@@ -11661,10 +11811,8 @@ public:
                 }
             };
 
-            // Start async PLE gather for ONLY the remaining token ver_toks[cur_nd] (0 rows if already done!)
-            // BEFORE enqueuing embed_init + Layer 0 ONLY when prior ple_inflight is already done; if a cold
-            // NVMe PLE read is still in flight, NEVER stall the GPU before embed_init — enqueue Layer 0 first
-            // (0 us GPU bubble!) and finish the remaining PLE inside after_l0_hook while Layer 0 executes!
+            // Start the remaining token now if the pool is free. Otherwise after_l0_hook
+            // waits for the pending read and gathers the suffix before the first PLE layer.
             bool last_ple_async = false;
             bool defer_inflight_to_after_l0 = false;
             if (!use_uring_mtp && has_ple && defer_ple_to_l0 && ple_pool.n_bg > 0) {
@@ -12324,8 +12472,8 @@ private:
 
         // Wave-8C/9O TP>=1 PLE overlap (B70_DF2_PLE_URING=1 default): the anchor's PLE rows (cur_tok at pos0)
         // do not depend on the draft, so their io_uring reads are submitted here and run during the draft.
-        // Rank 0 submits rows 1..nd as soon as the walk returns; everything is finished by rank 0 after Layer 0,
-        // synchronized across ranks, and uploaded before Layer 1. The rows and dequantisation bits are unchanged.
+        // Rank 0 submits rows 1..nd as soon as the walk returns. All ranks synchronize
+        // and upload before the first PLE layer. The rows and dequantisation bits are unchanged.
         static const bool df2_ple_uring_on = env_flag("B70_DF2_PLE_URING", true);
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
         const bool use_uring_df2 = df2_ple_uring_on && defer_ple_to_l0 && ple_uring.enabled && !ple_vram_on;
@@ -12482,7 +12630,7 @@ private:
                         else finish_tp1_uring_ple_l0(ple_bytes, true);
                     };
                     // A drafted suffix implies save_snaps, so verify stays flat. Rank 0
-                    // submits before its L0 finish hook; peers upload after the L0 barrier.
+                    // submits before its PLE finish hook; peers upload after the gather barrier.
                     run_trunk_layers_rank_impl(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0),
                                                nullptr, /*ple_already_prefetched=*/true,
                                                /*async_ple_inflight=*/false, finish_ple_uring_l0,

@@ -2,6 +2,7 @@
 // The only TU that includes qwen4_graph.hpp; Qwen4Graph configures its own TP / XeBit4 multi-GPU state in both loaders.
 
 #include "model_factories.hpp"
+#include "qwen4_wide_cache_api.hpp"
 #include "qwen4_graph.hpp"
 #include "tokenizer.hpp"
 
@@ -12,6 +13,17 @@
 #include <vector>
 
 namespace b70 {
+
+bool qwen4_supports_wide_prefix_cache(const ModelGraphBase* g) noexcept {
+    const auto* graph = dynamic_cast<const Qwen4Graph*>(g);
+    return graph && graph->supports_wide_prefix_cache();
+}
+
+WidePrefixRestoreResult qwen4_restore_wide_slot_prefix(
+    ModelGraphBase* g, int slot, const int32_t* tokens, int n, int lcp_hint) {
+    auto* graph = dynamic_cast<Qwen4Graph*>(g);
+    return graph ? graph->restore_wide_slot_prefix(slot, tokens, n, lcp_hint) : WidePrefixRestoreResult{};
+}
 
 // Check every tensor before GPU allocation. Kernels size their reads from the target's config.
 void validate_qwen4_mtp_layer(const Qwen4MtpWeights& weights, const ModelConfig& cfg) {

@@ -18,6 +18,7 @@
 #include "../include/runtime/dsv41_ep_p2p_policy.hpp"   // SYCL-free (Issue #505)
 #include "../src/models/model_factories.hpp"
 #include "../src/models/qwen4_dflash2_host.hpp"
+#include "../src/models/qwen4_wide_cache_api.hpp"
 #include "../include/runtime/muse_spec_policy.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
@@ -242,6 +243,21 @@ static std::unique_ptr<b70::pckpt::Session> open_prefix_ckpt(b70::UniversalEngin
     return session;
 }
 
+static std::string parse_wide_tokens(std::string_view rest, int vocab_limit, std::vector<int32_t>& toks) {
+    if (rest.empty()) return "empty token list";
+    for (;;) {
+        const size_t comma = rest.find(',');
+        const std::string_view item = rest.substr(0, comma);
+        int t = -1;
+        if (!b70::cli::parse_int(item, t) || t < 0 || t >= vocab_limit)
+            return "'" + std::string(item) + "' is not a token id";
+        toks.push_back(t);
+        if (comma == std::string_view::npos) return {};
+        rest.remove_prefix(comma + 1);
+        if (rest.empty()) return "trailing comma in token list";
+    }
+}
+
 // prefix_ckpt (Wave-18N): the PC command session, UniversalEngine only; every other engine answers no_prefix_ckpt.
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
@@ -254,15 +270,23 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     // WC accepted. Older parsers ignore unknown k=v tokens.
     // Wave-18N (#416): prefix_ckpt=1 -> PC save|load|delete <id> and PC purge (--prefix-cache-dir Dense workers).
     const bool wide_ok = eng.graph->supports_wide_batch() && eng.wide_slots > 1;
+    // Only the full universal worker links the Qwen4 translation unit.
+    auto wide_cache_ok = [&]() {
+#ifndef B70_XE_LPG
+        if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
+            return wide_ok && eng.graph->supports_slot_prefill() && b70::qwen4_supports_wide_prefix_cache(eng.graph.get());
+#endif
+        return false;
+    };
     const bool video_ok = eng.graph->supports_video();
     b70::pckpt::Session* ckpt = nullptr;
     if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) ckpt = prefix_ckpt;
     else (void)prefix_ckpt;
-    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d lookup=%d video=%d json_schema=%d"
+    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
                 " prefix_ckpt=%d%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
-                (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0,
+                (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
                 json.supported() ? 1 : 0, ckpt ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
@@ -490,8 +514,57 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::exception& e) {
                 failed(e);
             }
-        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC") && json.active()) {
+        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WR") && json.active()) {
             reply("@@ERR bad_sampling structured output requires single-sequence F and G");
+        } else if (cmd == "WR") {
+            // WR <slot> <lcp_hint> <tok,tok,...> leaves at least one row for WC.
+            if (!wide_cache_ok()) {
+                reply("@@ERR no_wide_cache");
+                continue;
+            }
+            int slot = -1, lcp_hint = -1;
+            std::vector<int32_t> toks;
+            std::string err;
+            if (fields.size() != 4 || !b70::cli::parse_int(fields[1], slot) ||
+                !b70::cli::parse_int(fields[2], lcp_hint) || lcp_hint < 0) {
+                err = "WR expects <slot> <lcp_hint> <tok,tok,...>";
+            } else if (slot < 0 || slot >= eng.wide_slots) {
+                err = "slot " + std::to_string(slot) + " is out of range";
+            } else {
+                err = parse_wide_tokens(fields[3], vocab_limit, toks);
+                if (err.empty() && (toks.size() < 2 || toks.size() > static_cast<size_t>(eng.max_ctx)))
+                    err = "WR needs 2..ctx tokens";
+            }
+            if (!err.empty()) {
+                reply("@@ERR bad_wide_args " + err);
+                continue;
+            }
+            if (needs_reset) {
+                reply("@@ERR needs_reset");
+                continue;
+            }
+#ifndef B70_XE_LPG
+            if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
+                try {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const auto res = b70::qwen4_restore_wide_slot_prefix(
+                        eng.graph.get(), slot, toks.data(), static_cast<int>(toks.size()), lcp_hint);
+                    if (!res.supported) {
+                        reply("@@ERR no_wide_cache");
+                        continue;
+                    }
+                    if (wide_mtp_session && slot == 0 && res.restored > 0) {
+                        eng.cur_pos = eng.graph->current_pos();
+                        pending_tok = -1;
+                    }
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    std::printf("@@WROK %d %d %.2f\n", res.restored, res.lcp_target, ms);
+                    std::fflush(stdout);
+                } catch (const std::exception& e) {
+                    failed(e);
+                }
+            }
+#endif
         } else if (cmd == "WC") {
             // Wave-14A (#128 arm B): WC <slot> <pos0> <compute_logits 0|1> <tok,tok,...> feeds one slot's
             // contiguous prompt rows [pos0, pos0 + n). Reply "@@WCOK <next|-1> <ms>".
@@ -508,20 +581,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } else if (slot < 0 || slot >= eng.wide_slots) {
                 err = "slot " + std::to_string(slot) + " is out of range";
             } else {
-                std::string_view rest = fields[4];
-                while (err.empty() && !rest.empty()) {
-                    const size_t comma = rest.find(',');
-                    const std::string_view item = rest.substr(0, comma);
-                    int t = -1;
-                    if (!b70::cli::parse_int(item, t) || t < 0 || t >= vocab_limit)
-                        err = "'" + std::string(item) + "' is not a token id";
-                    else
-                        toks.push_back(t);
-                    if (comma == std::string_view::npos) break;
-                    rest.remove_prefix(comma + 1);
-                    if (rest.empty()) err = "trailing comma in token list";
-                }
-                if (err.empty() && toks.empty()) err = "empty token list";
+                err = parse_wide_tokens(fields[4], vocab_limit, toks);
                 if (err.empty() && (pos0 < 0 || static_cast<int64_t>(pos0) + static_cast<int64_t>(toks.size()) >
                                                     static_cast<int64_t>(eng.max_ctx)))
                     err = "rows exceed the context";
