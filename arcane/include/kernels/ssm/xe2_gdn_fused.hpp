@@ -164,6 +164,9 @@ struct StepArgs {
     // Q/K conv-state ownership (plan.readers_per_k() > 1): zero-initialised arrival counters, >= H_k of them.
     uint32_t* qk_arrive = nullptr;
     size_t qk_arrive_count = 0;
+    // The legacy float* fields carry device addresses. In half mode ssm_state
+    // and final_only_dst point to half storage. Strides always count elements.
+    bool state_f16 = false;
 };
 
 // Wide (continuous batching) step arguments: B sequences, one row each, every row on its own state slot d_slots[b];
@@ -190,6 +193,8 @@ struct WideArgs {
     float eps = 0.0f;
     uint32_t* qk_arrive = nullptr;          // [B * H_k] zero-initialised (plan.readers_per_k() > 1)
     size_t qk_arrive_count = 0;
+    // As in StepArgs, a packed ssm_state uses a stride in half elements.
+    bool state_f16 = false;
 };
 
 namespace detail {
@@ -305,7 +310,70 @@ inline void check_wide_args(const Plan& p, const WideArgs& a, int S) {
 namespace b70 {
 namespace gdn_fused {
 
-template <int S_CONST, bool TREE = false>
+// The XMX prefill, replay and unfused recurrence kernels have an FP32 ABI.
+// Stage just one layer in the unused tail of the allocation. Only the active
+// ring entry is read, only written entries are packed, and sparse wide rows
+// use the same device slot map as the recurrence.
+template<bool Pack>
+struct StateTransfer {
+    sycl::half* packed;
+    float* scratch;
+    size_t packed_stride, layer;
+    const int32_t* slots;
+    int active, ring;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<2> it) const {
+        const int row = int(it.get_global_id(0));
+        const int slot = slots ? slots[row] : (active + row) % ring;
+        const size_t i = it.get_global_id(1);
+        auto& h = packed[slot * packed_stride + i];
+        auto& f = scratch[slot * layer + i];
+        if constexpr (Pack) h = sycl::half(f);
+        else f = float(h);
+    }
+};
+
+template<bool Pack>
+inline void transfer_state(sycl::queue& q, float* storage, float* scratch, size_t stride, size_t layer,
+                           int count = 1, int active = 0, int ring = 1, const int32_t* slots = nullptr) {
+    // S=64/128, so every layer contains a whole number of work-groups.
+    prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(count), layer}, {1, 256}),
+        StateTransfer<Pack>{reinterpret_cast<sycl::half*>(storage), scratch, stride, layer, slots, active, ring}));
+}
+
+// FP32-only operators see the original layout when scratch is null. Otherwise
+// load the live state into compact FP32 scratch and commit only written slots.
+// A speculative final-only write uses a second layer so rejection preserves S0.
+struct StateWork {
+    float* state;
+    float* final;
+    size_t stride;
+    float* packed;
+    size_t packed_stride;
+    int active, ring;
+    const int32_t* slots;
+
+    static StateWork load(sycl::queue& q, float* input, float* dst, size_t stride, size_t layer,
+                          float* scratch, int active = 0, int ring = 1,
+                          const int32_t* slots = nullptr, int rows = 1) {
+        if (!scratch) return {input, dst, stride, nullptr, 0, 0, 1, nullptr};
+        transfer_state<false>(q, input, scratch, stride, layer, rows, active, ring, slots);
+        return {scratch, dst ? scratch + layer : nullptr, layer, dst ? dst : input, stride, active, ring, slots};
+    }
+
+    void store(sycl::queue& q, int rows) const {
+        if (!packed) return;
+        const int count = slots ? rows : (rows < ring ? rows : ring);
+        transfer_state<true>(q, packed, final ? final : state, packed_stride, stride, count, active, ring, slots);
+    }
+};
+
+template <int S_CONST, bool TREE = false, class State = float>
 struct GdnFusedStepKernel {
     static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN step covers S = 64 and S = 128 only");
     static constexpr int SG    = 16;
@@ -332,11 +400,11 @@ struct GdnFusedStepKernel {
     int z_row_stride;
     int z_col_offset;
     const float* ssm_norm;
-    float* ssm_state;
+    State* ssm_state;
     size_t ssm_snap_stride;
     int ssm_ring_n;
     int ssm_ring_active;
-    float* final_only_dst;
+    State* final_only_dst;
     float* norm_out;
     const int8_t* xebit4_signs;
     int xebit4_sign_off;
@@ -401,8 +469,8 @@ struct GdnFusedStepKernel {
         const int row1 = h_v * S_CONST + j1;
         const bool ring_mode = (final_only_dst == nullptr) && (ssm_ring_n > 1);
         const size_t base_off = ring_mode ? (static_cast<size_t>(ssm_ring_active) * ssm_snap_stride) : 0u;
-        float* mptr0 = ssm_state + base_off + static_cast<size_t>(row0) * S_CONST;
-        float* mptr1 = ssm_state + base_off + static_cast<size_t>(row1) * S_CONST;
+        State* mptr0 = ssm_state + base_off + static_cast<size_t>(row0) * S_CONST;
+        State* mptr1 = ssm_state + base_off + static_cast<size_t>(row1) * S_CONST;
         float m0[N_P], m1[N_P];
         #pragma unroll
         for (int p = 0; p < N_P; ++p) {
@@ -581,8 +649,8 @@ struct GdnFusedStepKernel {
                     }
                 }
                 if (m == tree.final_row) {
-                    float* wp0 = final_only_dst + static_cast<size_t>(row0) * S_CONST;
-                    float* wp1 = final_only_dst + static_cast<size_t>(row1) * S_CONST;
+                    State* wp0 = final_only_dst + static_cast<size_t>(row0) * S_CONST;
+                    State* wp1 = final_only_dst + static_cast<size_t>(row1) * S_CONST;
                     #pragma unroll
                     for (int p = 0; p < N_P; ++p) {
                         wp0[lane + p * SG] = m0[p];
@@ -592,8 +660,8 @@ struct GdnFusedStepKernel {
             } else if (ring_mode) {
                 const int dst_slot = (ssm_ring_active + m) % ssm_ring_n;
                 const size_t dst_off = static_cast<size_t>(dst_slot) * ssm_snap_stride;
-                float* sptr0 = ssm_state + dst_off + static_cast<size_t>(row0) * S_CONST;
-                float* sptr1 = ssm_state + dst_off + static_cast<size_t>(row1) * S_CONST;
+                State* sptr0 = ssm_state + dst_off + static_cast<size_t>(row0) * S_CONST;
+                State* sptr1 = ssm_state + dst_off + static_cast<size_t>(row1) * S_CONST;
                 #pragma unroll
                 for (int p = 0; p < N_P; ++p) {
                     sptr0[lane + p * SG] = m0[p];
@@ -603,8 +671,8 @@ struct GdnFusedStepKernel {
         }
 
         if (!TREE && !ring_mode) {
-            float* wptr0 = final_only_dst ? (final_only_dst + static_cast<size_t>(row0) * S_CONST) : mptr0;
-            float* wptr1 = final_only_dst ? (final_only_dst + static_cast<size_t>(row1) * S_CONST) : mptr1;
+            State* wptr0 = final_only_dst ? (final_only_dst + static_cast<size_t>(row0) * S_CONST) : mptr0;
+            State* wptr1 = final_only_dst ? (final_only_dst + static_cast<size_t>(row1) * S_CONST) : mptr1;
             #pragma unroll
             for (int p = 0; p < N_P; ++p) {
                 wptr0[lane + p * SG] = m0[p];
@@ -703,7 +771,7 @@ struct GdnFusedStepKernel {
 // chain's two-level one), the wide recurrence's zero-state branch, the plain gated norm (no FWHT: the wide ssm_out
 // GEMM takes unrotated rows). One work-group per (row b, local V head); Q/K conv state of (slot, K head) is written
 // by the last of its readers_per_k readers (qk_arrive[b * H_k + h_k]).
-template <int S_CONST>
+template <int S_CONST, class State = float>
 struct GdnFusedWideKernel {
     static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN wide step covers S = 64 and S = 128 only");
     static constexpr int SG     = 16;
@@ -725,7 +793,7 @@ struct GdnFusedWideKernel {
     int z_row_stride;
     int z_col_offset;
     const float* ssm_norm;
-    float* ssm_state;
+    State* ssm_state;
     size_t ssm_slot_stride;
     float* norm_out;
     const int32_t* d_slots;
@@ -768,9 +836,9 @@ struct GdnFusedWideKernel {
         // Phase 0: state rows of this slot (zero for a fresh slot, as the wide recurrence).
         const int j0 = sg_id;
         const int j1 = sg_id + WG_SG;
-        float* state_h = ssm_state + static_cast<size_t>(slot) * ssm_slot_stride + static_cast<size_t>(h_v) * S_CONST * S_CONST;
-        float* mptr0 = state_h + static_cast<size_t>(j0) * S_CONST;
-        float* mptr1 = state_h + static_cast<size_t>(j1) * S_CONST;
+        State* state_h = ssm_state + static_cast<size_t>(slot) * ssm_slot_stride + static_cast<size_t>(h_v) * S_CONST * S_CONST;
+        State* mptr0 = state_h + static_cast<size_t>(j0) * S_CONST;
+        State* mptr1 = state_h + static_cast<size_t>(j1) * S_CONST;
         float m0[N_P], m1[N_P];
         if (hist) {
             #pragma unroll
@@ -1090,10 +1158,10 @@ inline void require_in_order(const sycl::queue& q) {
     if (!q.is_in_order()) throw std::invalid_argument("gdn_fused: launches need an in-order queue");
 }
 
-template <int S_CONST>
+template <int S_CONST, class State = float>
 inline void submit_wide_original(sycl::queue& q, const Plan& plan, const WideArgs& a) {
     static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN wide step covers S = 64 and S = 128 only");
-    using KT = GdnFusedWideKernel<S_CONST>;
+    using KT = GdnFusedWideKernel<S_CONST, State>;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> slm(static_cast<size_t>(9) * S_CONST + 2, h);
@@ -1101,7 +1169,7 @@ inline void submit_wide_original(sycl::queue& q, const Plan& plan, const WideArg
         h.parallel_for(
             sycl::nd_range<1>(static_cast<size_t>(a.B) * static_cast<size_t>(plan.H_v()) * KT::WG, KT::WG),
             KT{a.qkvz_in, a.in_row_stride, a.conv_w, a.conv_state, a.conv_slot_stride, a.g, a.beta,
-               a.z_base, a.z_row_stride, a.z_col_offset, a.ssm_norm, a.ssm_state, a.ssm_slot_stride, a.norm_out,
+               a.z_base, a.z_row_stride, a.z_col_offset, a.ssm_norm, reinterpret_cast<State*>(a.ssm_state), a.ssm_slot_stride, a.norm_out,
                a.d_slots, a.d_pos, plan.H_k(), plan.H_v(), plan.hv_offset(), plan.hf_v_per_k(), plan.qk_dim(),
                a.eps, q_scale, a.qk_arrive, plan.readers_per_k(), slm, s_last});
     }));
@@ -1116,17 +1184,19 @@ inline void launch_wide(sycl::queue& q, const Plan& plan, const WideArgs& a) {
         static const bool opt = env_flag("B70_GDN_WIDE_OPT", true);
         if (opt && (a.B == 16 || a.B == 32) && plan.H_k() == 16 && plan.H_v() == 32 &&
             plan.hv_offset() == 0 && plan.hf_v_per_k() == 2) {
-            paired128::submit<16>(q, a);
+            if (a.state_f16) paired128::submit<16, sycl::half>(q, a);
+            else paired128::submit<16>(q, a);
             return;
         }
     }
 #endif
-    submit_wide_original<S_CONST>(q, plan, a);
+    if (a.state_f16) submit_wide_original<S_CONST, sycl::half>(q, plan, a);
+    else submit_wide_original<S_CONST>(q, plan, a);
 }
 
-template <int S_CONST, bool TREE>
+template <int S_CONST, bool TREE, class State = float>
 inline void submit_step(sycl::queue& q, const Plan& plan, const StepArgs& a, float* tree_S, const DdTreePlan& tree) {
-    using KT = GdnFusedStepKernel<S_CONST, TREE>;
+    using KT = GdnFusedStepKernel<S_CONST, TREE, State>;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
     const int qk_dim = plan.qk_dim();
     const int v_dim  = plan.v_dim();
@@ -1141,7 +1211,8 @@ inline void submit_step(sycl::queue& q, const Plan& plan, const StepArgs& a, flo
             sycl::nd_range<1>(static_cast<size_t>(plan.H_v()) * KT::WG, KT::WG),
             KT{a.qkvz_in, a.in_row_stride, a.conv_w, a.conv_state, conv_stride, a.conv_ring_n, a.conv_ring_active,
                a.g, a.beta, a.z_base, a.z_row_stride, a.z_col_offset, a.ssm_norm,
-               a.ssm_state, ssm_stride, a.ssm_ring_n, a.ssm_ring_active, a.final_only_dst,
+               reinterpret_cast<State*>(a.ssm_state), ssm_stride, a.ssm_ring_n, a.ssm_ring_active,
+               reinterpret_cast<State*>(a.final_only_dst),
                a.norm_out, a.xebit4_signs, a.xebit4_sign_off, a.q_store, a.k_store, a.v_store,
                a.M, plan.H_k(), plan.H_v(), plan.hv_offset(), plan.hf_v_per_k(), qk_dim, v_dim, a.eps, q_scale,
                a.qk_arrive, plan.readers_per_k(), slm, s_last, tree_S, tree});
@@ -1156,7 +1227,8 @@ inline void launch_step(sycl::queue& q, const Plan& plan, const StepArgs& a) {
     static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN step covers S = 64 and S = 128 only");
     check_step_args(plan, a, S_CONST);
     require_in_order(q);
-    submit_step<S_CONST, false>(q, plan, a, nullptr, DdTreePlan{});
+    if (a.state_f16) submit_step<S_CONST, false, sycl::half>(q, plan, a, nullptr, DdTreePlan{});
+    else submit_step<S_CONST, false>(q, plan, a, nullptr, DdTreePlan{});
 }
 
 // DDTree verify launch: replaces launch_conv1d_silu_l2norm_split_tree<S> + launch_gdn_step_norm_sig_qwen4_tree<S>.
@@ -1169,7 +1241,8 @@ inline void launch_step_tree(sycl::queue& q, const Plan& plan, const StepArgs& a
         throw std::invalid_argument("gdn_fused: tree verify needs a conv ring of >= M slabs, a final-state slab and tree slots");
     check_tree_plan(tree, a.M);
     require_in_order(q);
-    submit_step<S_CONST, true>(q, plan, a, tree_S, tree);
+    if (a.state_f16) submit_step<S_CONST, true, sycl::half>(q, plan, a, tree_S, tree);
+    else submit_step<S_CONST, true>(q, plan, a, tree_S, tree);
 }
 
 } // namespace gdn_fused

@@ -11,6 +11,7 @@ inline bool moe_dpas_w22m_enabled() {
 struct Dsv41MoeDpasWorkspace {
     bool dec_ksplit = moe_dpas_dec_ksplit_enabled();
     bool w22m = moe_dpas_w22m_enabled();
+    int s32_bw = 0;
 };
 } // namespace b70::dsv41_moe_dpas
 #else
@@ -1312,6 +1313,12 @@ struct Dsv41MoeDpasWorkspace {
     // but live 6x B70 EP=6 prefill lost -0.6%..-0.9% from halving N-groups (18 -> 9),
     // so keep opt-in via B70_DSV41_W21A_GU_NT2=1 while default stays N_TILES=1.
     bool w21a_gu_nt2 = env_flag("B70_DSV41_W21A_GU_NT2", false);
+    // Wave-25L Track A. M = 9..64 GateUp tile plans (set by the caller, never from env here):
+    //   0 = exact Wave-25K dispatch;
+    //   1 = Wave-20T uniform WG_K=4 GateUp (RC2/RC4/RC8) lifted past M <= 8 (caller passes use_slm_a=false);
+    //   2 = hybrid: 1-2 hit tiles take the non-SLM-A RC2 WG_K=4 GateUp, the rest keep SLM-A (use_slm_a=true).
+    // Modes 1/2 also make the planner split the <=2-row prefix at M = 9..64 (pack_dsv41_moe_meta split_wide).
+    int s32_bw = 0;
     const uint32_t *d_iq2s_hf = nullptr, *d_iq2xs_hf = nullptr, *d_iq2xxs_hf = nullptr,
                    *d_iq1m_hf = nullptr, *d_iq3s_hf = nullptr, *d_iq3xxs_hf = nullptr;
     int max_m = 0, max_hits = 0, alloc_e = 0, alloc_ff = 0;
@@ -1438,6 +1445,11 @@ inline void launch_dsv41_pack_x_half(
 inline constexpr int kMinM16Tiles = 12;
 // Wave-20T RC8 K-split GateUp workgroup width (Card 4 ABBA, test_dsv41_w20t_moe_dec_ksplit_gpu).
 inline constexpr int kDecRc8WgN = 4;
+// Wave-25L Track A: largest M that the s32_bw tile plans (Dsv41MoeDpasWorkspace::s32_bw) apply to.
+inline constexpr int kS32BwMaxM = 64;
+// Test hook: GateUp kernel launches enqueued by the last launch_dsv41_routed_moe_dpas_prepared on this thread
+// (the first that many emitted events are GateUp, the rest DownScale). Host-only bookkeeping.
+inline thread_local int tls_last_gu_launches = 0;
 
 // Card-5 repeated cold-DRAM ABBA: these RC8 pairs cleared 1.04x at both hit counts.
 // RC4 regressed everywhere; all other RC8 pairs missed 1.04x at 512 hits on repeat.
@@ -1449,7 +1461,8 @@ inline constexpr bool w21a_gu_nt2_promoted = RC == 8 &&
 // order within each expert, including experts that span several full tiles.
 inline Dsv41MoEDpasPreparedPlan pack_dsv41_moe_meta(
     const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts,
-    PageAlignedBuffer<uint8_t>& host_stage, bool allow_m16, bool split_small = false
+    PageAlignedBuffer<uint8_t>& host_stage, bool allow_m16, bool split_small = false,
+    bool split_wide = false
 ) {
     using namespace detail;
     if (!hits || n_hits < 1 || M < 1 || n_local_experts < 1)
@@ -1504,7 +1517,7 @@ inline Dsv41MoEDpasPreparedPlan pack_dsv41_moe_meta(
     Dsv41MoEDpasPreparedPlan plan{};
     plan.n_tiles_9to16 = large >= kMinM16Tiles ? large : 0;
     const int stride = plan.stride();
-    const bool prefix = split_small && M <= 8;
+    const bool prefix = (split_small && M <= 8) || (split_wide && M > 8 && M <= kS32BwMaxM);
     for (int le = 0; le < n_local_experts; ++le) {
         const int ec = exp_cnt[le];
         plan.n_tiles += ec / stride + (ec % stride != 0);
@@ -1604,7 +1617,8 @@ inline Dsv41MoEDpasPreparedPlan prepare_dsv41_routed_moe_dpas_meta(
     if (!q.is_in_order() || ws.max_m < M || ws.max_hits < n_hits || !iq3_moe_dpas::aligned16(ws.d_meta))
         throw std::invalid_argument("prepare_dsv41_routed_moe_dpas_meta: invalid argument or alignment");
     auto plan = pack_dsv41_moe_meta(hits, n_hits, M, n_local_experts, host_stage,
-                                    allow_m16 && ws.packed_lut && ws.m16, ws.ksplit || ws.dec_ksplit);
+                                    allow_m16 && ws.packed_lut && ws.m16, ws.ksplit || ws.dec_ksplit,
+                                    ws.s32_bw != 0);
     if (!plan.use_inline) {
         if (plan.meta_bytes > ws.meta_bytes) throw std::invalid_argument("DSV41 meta capacity exceeded");
         const uint64_t next_gen = ++ws.meta_upload_gen;
@@ -1634,6 +1648,7 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
 ) {
     using namespace detail;
     using iq3_moe_dpas::aligned16;
+    tls_last_gu_launches = 0;
 
     const int n_hits = plan.n_hits;
     const int M = plan.M;
@@ -1739,7 +1754,11 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
     const bool shape = E == 5120 && FF == 2304;
     const bool wgn16 = ws.wgn16 && shape && run_down && (M == 512 || (ws.m16_all && M == 256));
     // Wave-20T: dec covers every tile height; the RC2 prefix stays a pure bucket boundary.
-    const bool dec = ws.dec_ksplit && shape && !use_slm_a && M <= 8 && run_down;
+    const bool s32_bw = ws.s32_bw != 0 && shape && run_down && M > 8 && M <= kS32BwMaxM;
+    const bool dec = shape && !use_slm_a && run_down &&
+                     ((ws.dec_ksplit && M <= 8) || (s32_bw && ws.s32_bw == 1));
+    // Wave-25L hybrid: the <=2-row prefix runs non-SLM-A RC2 WG_K=4 GateUp, the rest keeps SLM-A.
+    const int hyb_le2 = s32_bw && ws.s32_bw == 2 && use_slm_a ? plan.n_tiles_le2 : 0;
     const int small = !dec && ws.ksplit && shape && !use_slm_a && M <= 8 && run_down ? plan.n_tiles_le2 : 0;
     auto buckets = [&]<bool Wide>(auto launch, int first = 0) {
         const int end8 = n_tiles - large;
@@ -1757,6 +1776,7 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
         auto launch_gu = [&]<uint32_t WT, bool ACT_OUT_FP32, int RC, bool SLM_A, bool Packed,
                              int WN = 8, int WK = 1, int NT = 1>(int offset, int count) {
             using Kernel = EsimdDsv41GateUpDpasKernel<WT, ACT_OUT_FP32, RC, SLM_A, Packed, WN, WK, NT>;
+            ++tls_last_gu_launches;
             const uint32_t* lut = Packed ? ws.d_packed2b : ws.lut_for<WT>();
             if (!aligned16(lut)) throw std::invalid_argument("launch_dsv41_routed_moe_dpas: null gate/up LUT");
             const size_t out_tiles = (static_cast<size_t>(FF / 16) + NT - 1u) / NT;
@@ -1771,6 +1791,12 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
         auto dispatch_gu = [&]<uint32_t WT, bool ACT_OUT_FP32, bool SLM_A>() {
             // Only the experimental RC2 path needs the compressed IQ1 LUT on decode.
             int first = 0;
+            if constexpr (SLM_A && !ACT_OUT_FP32) {
+                if (hyb_le2 && (!is_iq1(WT) || ws.packed_lut)) {
+                    launch_gu.template operator()<WT, false, 2, false, is_iq1(WT), 4, 4>(0, hyb_le2);
+                    first = hyb_le2;
+                }
+            }
             if constexpr (!SLM_A && !ACT_OUT_FP32) {
                 // IQ1 needs the 4 KiB packed LUT to fit the K-split partials in 32 KiB SLM.
                 if (dec && (!is_iq1(WT) || ws.packed_lut)) {
@@ -1799,7 +1825,7 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
                             if (ws.w21a_gu_nt2) return launch_gu.template operator()<WT, ACT_OUT_FP32, RC, SLM_A, true, 8, 1, 2>(off, count);
                         }
                         launch_gu.template operator()<WT, ACT_OUT_FP32, RC, SLM_A, true>(off, count);
-                    });
+                    }, first);
                     return;
                 }
             }
@@ -1814,7 +1840,7 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
                             if (ws.w21a_gu_nt2) return launch_gu.template operator()<WT, ACT_OUT_FP32, RC, true, false, 8, 1, 2>(off, count);
                         }
                         launch_gu.template operator()<WT, ACT_OUT_FP32, RC, true, false>(off, count);
-                    });
+                    }, first);
                     return;
                 }
             }

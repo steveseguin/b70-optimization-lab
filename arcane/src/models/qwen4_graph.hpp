@@ -16,8 +16,32 @@
 #include <cstdint>
 #include <cstring>
 #include "dispatch_m.hpp"
+#include "platform.hpp"
 
 namespace b70::qwen4_wide {
+
+// The slab retains FP32 capacity across live mode changes. Offsets in the
+// graph are in logical state elements, never in FP32 words.
+struct GdnStorage {
+    // Both targets support half storage. Xe-LPG uses the generic wide kernel.
+    const bool enabled = env_flag("B70_QWEN4_GDN_STATE_F16", true);
+    bool half(QualityMode mode) const noexcept {
+        return enabled && mode != QualityMode::Lossless;
+    }
+    static constexpr size_t bytes(bool half) noexcept { return half ? 2 : 4; }
+    size_t reset_width(QualityMode from, QualityMode to) const noexcept {
+        return half(from) == half(to) ? 0 : bytes(half(to));
+    }
+    static constexpr size_t capacity_words(size_t layers, size_t layer, size_t slabs) noexcept {
+        // The compact FP32 workspace uses one layer per slab. Normally the
+        // upper half is more than sufficient, even for the full wide ring.
+        return std::max(layers * layer, layers * layer / 2 + layer) * slabs;
+    }
+    static constexpr int32_t cache_wire(DecodeWire wire, bool half) noexcept {
+        // HostCacheKey has no model-specific field. DecodeWire uses bits 0..1.
+        return static_cast<int32_t>(wire) | (half ? 0x100 : 0);
+    }
+};
 
 struct MoeBatch {
     int slots, rows;
@@ -57,6 +81,13 @@ struct MoeBatch {
 } // namespace b70::qwen4_wide
 
 namespace b70::wide_ple {
+
+struct RingPolicy {
+    const bool enabled = env_flag("B70_QWEN4_WIDE_PLE_URING", true);
+    bool use(bool ready, bool deferred, bool vram) const noexcept {
+        return enabled && ready && deferred && !vram;
+    }
+};
 
 // Keep the n-gram context across the split between committed history and drafts.
 inline int suffix_window(int32_t* win, const int32_t* history, int pos, const int32_t* tokens,
@@ -145,7 +176,6 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "xe2_vmm_kv.hpp"
 #endif
 
-#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -156,9 +186,12 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
+#endif // B70_SHARED_HOST_ONLY
+
+#include <array>
+#include <stdexcept>
 #include <vector>
 #if defined(__linux__)
 #include <fcntl.h>
@@ -168,6 +201,321 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include <unistd.h>
 #endif
 
+namespace b70::wide_ple {
+
+// Keep the real ring and exception guard available to host-only tests.
+// Graph supplies row resolution, the optional cache and the dequant destination.
+template<class Graph>
+struct ReaderTypes {
+    // One ring holds all 32 x 16 heads in a plain wide tick. Speculative
+    // reads may append more ranges. Reap at the first PLE dependency or
+    // when a longer batch fills the ring.
+    struct PLEUringReader {
+        static constexpr int MAX_PENDING = 512;
+        static constexpr size_t SLOT_BYTES = 512u;
+
+        struct PendingRow {
+            int32_t row_id = -1;
+            int dst_idx = 0;
+            int32_t result = INT32_MIN;
+        };
+        struct DupRow {
+            int dst_idx = 0;
+            int src_slot = 0;
+        };
+
+        bool enabled = false;
+        int file_fd = -1;
+        uint64_t file_off = 0;
+        size_t row_bytes = 0;
+        int64_t n_rows = 0;
+
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+        int ring_fd = -1;
+        int teardown_reader = -1;
+        uint8_t* sq_ptr = nullptr;
+        uint8_t* cq_ptr = nullptr;
+        struct io_uring_sqe* sqes = nullptr;
+        size_t sq_sz = 0;
+        size_t cq_sz = 0;
+        size_t sqes_sz = 0;
+        bool single_mmap = false;
+        unsigned* sq_head = nullptr;
+        unsigned* sq_tail = nullptr;
+        unsigned* sq_mask = nullptr;
+        unsigned* sq_array = nullptr;
+        unsigned* cq_head = nullptr;
+        unsigned* cq_tail = nullptr;
+        unsigned* cq_mask = nullptr;
+        struct io_uring_cqe* cqes = nullptr;
+#endif
+        std::vector<uint8_t> raw_buf;
+        std::array<PendingRow, MAX_PENDING> pending{};
+        std::array<DupRow, MAX_PENDING> dups{};
+        int n_pending = 0;
+        int n_dups = 0;
+        unsigned accepted = 0;
+        unsigned reaped = 0;
+
+        PLEUringReader() = default;
+        ~PLEUringReader() { shutdown(); }
+        PLEUringReader(const PLEUringReader&) = delete;
+        PLEUringReader& operator=(const PLEUringReader&) = delete;
+
+        bool init(int fd, uint64_t foff, size_t rb, int64_t nr) {
+            shutdown();
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+            if (fd < 0 || rb == 0 || rb > SLOT_BYTES || nr <= 0) return false;
+            struct io_uring_params p{};
+            long rfd = syscall(__NR_io_uring_setup, static_cast<unsigned>(MAX_PENDING), &p);
+            if (rfd < 0) return false;
+            ring_fd = static_cast<int>(rfd);
+            sq_sz = p.sq_off.array + static_cast<size_t>(p.sq_entries) * sizeof(unsigned);
+            cq_sz = p.cq_off.cqes  + static_cast<size_t>(p.cq_entries) * sizeof(struct io_uring_cqe);
+            single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0u;
+            if (single_mmap) {
+                if (cq_sz > sq_sz) sq_sz = cq_sz;
+                cq_sz = sq_sz;
+            }
+            void* sm = mmap(nullptr, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQ_RING);
+            if (sm == MAP_FAILED) { shutdown(); return false; }
+            sq_ptr = static_cast<uint8_t*>(sm);
+            if (single_mmap) {
+                cq_ptr = sq_ptr;
+            } else {
+                void* cm = mmap(nullptr, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_CQ_RING);
+                if (cm == MAP_FAILED) { shutdown(); return false; }
+                cq_ptr = static_cast<uint8_t*>(cm);
+            }
+            sqes_sz = static_cast<size_t>(p.sq_entries) * sizeof(struct io_uring_sqe);
+            void* qm = mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQES);
+            if (qm == MAP_FAILED) { shutdown(); return false; }
+            sqes = static_cast<struct io_uring_sqe*>(qm);
+
+            sq_head  = reinterpret_cast<unsigned*>(sq_ptr + p.sq_off.head);
+            sq_tail  = reinterpret_cast<unsigned*>(sq_ptr + p.sq_off.tail);
+            sq_mask  = reinterpret_cast<unsigned*>(sq_ptr + p.sq_off.ring_mask);
+            sq_array = reinterpret_cast<unsigned*>(sq_ptr + p.sq_off.array);
+            cq_head  = reinterpret_cast<unsigned*>(cq_ptr + p.cq_off.head);
+            cq_tail  = reinterpret_cast<unsigned*>(cq_ptr + p.cq_off.tail);
+            cq_mask  = reinterpret_cast<unsigned*>(cq_ptr + p.cq_off.ring_mask);
+            cqes     = reinterpret_cast<struct io_uring_cqe*>(cq_ptr + p.cq_off.cqes);
+
+            // Ring close can complete asynchronously. Its private pipe writer is released
+            // at ring teardown, after outstanding requests can no longer touch raw_buf.
+            int fence[2];
+            if (pipe2(fence, O_CLOEXEC) < 0) { shutdown(); return false; }
+            const long reg = syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES, &fence[1], 1u);
+            close(fence[1]);
+            if (reg < 0) { close(fence[0]); shutdown(); return false; }
+            teardown_reader = fence[0];
+            file_fd   = fd;
+            file_off  = foff;
+            row_bytes = rb;
+            n_rows    = nr;
+            raw_buf.resize(static_cast<size_t>(MAX_PENDING) * SLOT_BYTES);
+            n_pending = 0;
+            n_dups    = 0;
+            accepted = reaped = 0;
+            enabled   = true;
+            return true;
+#else
+            (void)fd; (void)foff; (void)rb; (void)nr;
+            return false;
+#endif
+        }
+
+        [[noreturn]] void fail_ring(const char* message) {
+            shutdown();
+            throw std::runtime_error(message);
+        }
+
+        void reap() {
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+            while (reaped < accepted) {
+                unsigned head = *cq_head;
+                const unsigned tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+                while (head != tail) {
+                    const auto& cqe = cqes[head & *cq_mask];
+                    if (cqe.user_data >= accepted || pending[cqe.user_data].result != INT32_MIN) {
+                        fail_ring("PLEUringReader: invalid completion");
+                    }
+                    pending[cqe.user_data].result = cqe.res;
+                    ++head;
+                    ++reaped;
+                }
+                __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
+                if (reaped < accepted &&
+                    syscall(__NR_io_uring_enter, ring_fd, 0u, accepted - reaped,
+                            IORING_ENTER_GETEVENTS, nullptr, 0u) < 0 && errno != EINTR) {
+                    fail_ring("PLEUringReader: completion wait failed");
+                }
+            }
+#endif
+        }
+
+        void drain_discard() {
+            reap();
+            n_pending = n_dups = 0;
+            accepted = reaped = 0;
+        }
+
+        void shutdown() noexcept {
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+            if (sqes) { munmap(sqes, sqes_sz); sqes = nullptr; }
+            if (cq_ptr && !single_mmap) { munmap(cq_ptr, cq_sz); }
+            cq_ptr = nullptr;
+            if (sq_ptr) { munmap(sq_ptr, sq_sz); sq_ptr = nullptr; }
+            if (ring_fd >= 0) { close(ring_fd); ring_fd = -1; }
+            if (teardown_reader >= 0) {
+                char unused;
+                ssize_t rc;
+                do { rc = read(teardown_reader, &unused, 1); } while (rc < 0 && errno == EINTR);
+                // Only the ring held the writer. Without EOF it is unsafe to free the buffer.
+                if (rc != 0) std::terminate();
+                close(teardown_reader);
+                teardown_reader = -1;
+            }
+#endif
+            enabled   = false;
+            file_fd   = -1;
+            n_pending = 0;
+            n_dups    = 0;
+            accepted = reaped = 0;
+        }
+
+        void submit_range(Graph* self, const int32_t* rows, int i0, int i1) try {
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+            if (!enabled || i1 <= i0) return;
+            const bool use_cache = self->ple_cache.enabled && (row_bytes <= SLOT_BYTES);
+            uint8_t raw_local[SLOT_BYTES];
+            unsigned tail = *sq_tail;
+            auto flush_sq = [&]() {
+                const unsigned published = static_cast<unsigned>(n_pending);
+                if (published == accepted) return;
+                __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
+                while (accepted < published) {
+                    const long rc = syscall(__NR_io_uring_enter, ring_fd, published - accepted, 0u, 0u, nullptr, 0u);
+                    // No SQPOLL: the acquired SQ head also accounts for progress on an interrupted enter.
+                    const unsigned remaining = tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+                    if (remaining > published - accepted || (rc < 0 && errno != EINTR) ||
+                        (rc == 0 && remaining == published - accepted)) {
+                        fail_ring("PLEUringReader: submission failed");
+                    }
+                    accepted = published - remaining;
+                }
+            };
+
+            for (int i = i0; i < i1; ++i) {
+                const int32_t row = rows[i];
+                if (row < 0 || static_cast<int64_t>(row) >= n_rows) {
+                    throw std::out_of_range("PLE hash row index out of range");
+                }
+                if (use_cache && self->ple_cache.lookup(row, raw_local)) {
+                    float* dst = self->ple_host_buf.data() + static_cast<size_t>(i) * self->ple_head_dim;
+                    dequant_row(self->ple_table_type, raw_local, dst, self->ple_head_dim);
+                    if (self->ple_scale != 1.0f) {
+                        for (int d = 0; d < self->ple_head_dim; ++d) dst[d] *= self->ple_scale;
+                    }
+                    continue;
+                }
+                int dup_slot = -1;
+                for (int k = 0; k < n_pending; ++k) {
+                    if (pending[k].row_id == row) { dup_slot = k; break; }
+                }
+                if (dup_slot >= 0 && n_dups < MAX_PENDING) {
+                    dups[n_dups++] = DupRow{i, dup_slot};
+                    continue;
+                }
+                // Longer batches drain a full chunk before reusing any raw row.
+                if (n_pending >= MAX_PENDING || tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE) > *sq_mask) {
+                    flush_sq();
+                    finish_pending(self);
+                    tail = *sq_tail;
+                }
+                int fidx = 0;
+                const uint64_t foff = self->ple_row_file_off(row, fidx);
+                const auto* mf = self->ple_file_for_idx(fidx);
+                const int slot = n_pending++;
+                pending[slot] = PendingRow{row, i};
+                const unsigned idx = tail & *sq_mask;
+                struct io_uring_sqe& sqe = sqes[idx];
+                std::memset(&sqe, 0, sizeof(sqe));
+                sqe.opcode    = IORING_OP_READ;
+                sqe.fd        = (mf && mf->fd >= 0) ? mf->fd : file_fd;
+                sqe.off       = foff;
+                sqe.addr      = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(raw_buf.data() + static_cast<size_t>(slot) * SLOT_BYTES));
+                sqe.len       = static_cast<uint32_t>(row_bytes);
+                sqe.user_data = static_cast<uint64_t>(slot);
+                sq_array[idx] = idx;
+                ++tail;
+            }
+            flush_sq();
+#else
+            (void)self; (void)rows; (void)i0; (void)i1;
+#endif
+        } catch (...) {
+            shutdown();
+            throw;
+        }
+
+        void finish_pending(Graph* self) try {
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+            if (!enabled || n_pending == 0) return;
+            if (accepted != static_cast<unsigned>(n_pending)) fail_ring("PLEUringReader: unpublished rows");
+            reap();
+            const bool use_cache = self->ple_cache.enabled && (row_bytes <= SLOT_BYTES);
+            for (int k = 0; k < n_pending; ++k) {
+                const uint8_t* src = raw_buf.data() + static_cast<size_t>(k) * SLOT_BYTES;
+                if (pending[k].result != static_cast<int32_t>(row_bytes)) {
+                    self->ple_read_row_pread(pending[k].row_id, raw_buf.data() + static_cast<size_t>(k) * SLOT_BYTES);
+                }
+                if (use_cache) self->ple_cache.insert(pending[k].row_id, src);
+                float* dst = self->ple_host_buf.data() + static_cast<size_t>(pending[k].dst_idx) * self->ple_head_dim;
+                dequant_row(self->ple_table_type, src, dst, self->ple_head_dim);
+                if (self->ple_scale != 1.0f) {
+                    for (int d = 0; d < self->ple_head_dim; ++d) dst[d] *= self->ple_scale;
+                }
+            }
+            for (int d_i = 0; d_i < n_dups; ++d_i) {
+                const uint8_t* src = raw_buf.data() + static_cast<size_t>(dups[d_i].src_slot) * SLOT_BYTES;
+                float* dst = self->ple_host_buf.data() + static_cast<size_t>(dups[d_i].dst_idx) * self->ple_head_dim;
+                dequant_row(self->ple_table_type, src, dst, self->ple_head_dim);
+                if (self->ple_scale != 1.0f) {
+                    for (int d = 0; d < self->ple_head_dim; ++d) dst[d] *= self->ple_scale;
+                }
+            }
+            n_pending = 0;
+            n_dups    = 0;
+            accepted = reaped = 0;
+#else
+            (void)self;
+#endif
+        } catch (...) {
+            shutdown();
+            throw;
+        }
+    };
+
+    /// RAII guard that drains or discards pending io_uring PLE reads if an exception unwinds after submission.
+    struct PleUringGuard {
+        PLEUringReader& reader;
+        bool armed = false;
+        PleUringGuard(PLEUringReader& r, bool on = false) noexcept : reader(r), armed(on) {}
+        void disarm() noexcept { armed = false; }
+        ~PleUringGuard() noexcept {
+            if (armed) {
+                try { reader.drain_discard(); } catch (...) { reader.shutdown(); }
+            }
+        }
+        PleUringGuard(const PleUringGuard&) = delete;
+        PleUringGuard& operator=(const PleUringGuard&) = delete;
+    };
+};
+
+} // namespace b70::wide_ple
+
+#ifndef B70_SHARED_HOST_ONLY
 namespace b70 {
 
 namespace q35_vision {
@@ -795,7 +1143,6 @@ public:
         float* ssm_norm    = nullptr;     // [S]
         int rec_idx        = -1;          // 0..n_rec_layers-1 for recurrent layers
         float* conv_state  = nullptr;     // layer slice base inside d_conv_state_slab (slab 0)
-        float* ssm_state   = nullptr;     // layer slice base inside d_ssm_state_slab  (slab 0)
 
         // Dense SwiGLU FFN fallback (when !is_moe)
         DenseWeight wgate, wup, wdown;
@@ -1339,6 +1686,24 @@ public:
     // (initialized at construction; an explicit `O speed_topk 0` / `O speed_delta_milli 0` zeroes them).
     // quality_mode is the label: any active pruning / relaxed acceptance makes it Speed.
     QualityMode quality_mode = QualityMode::Lossless;
+    const qwen4_wide::GdnStorage gdn_storage;
+    const wide_ple::RingPolicy wide_ple_ring;
+
+    bool gdn_state_f16() const noexcept { return gdn_storage.half(quality_mode); }
+    size_t ssm_bytes() const noexcept { return gdn_storage.bytes(gdn_state_f16()); }
+    size_t ssm_layer_size() const noexcept { return size_t(hv_local) * S * S; }
+
+    static_assert(sizeof(sycl::half) == 2 && sizeof(float) == 4);
+    // Resolve the layer offset at use time. A cached layer pointer would
+    // otherwise retain the previous format after O mode.
+    float* ssm_at(float* base, size_t elems) const noexcept {
+        return gdn_state_f16() ? reinterpret_cast<float*>(reinterpret_cast<sycl::half*>(base) + elems)
+                               : base + elems;
+    }
+    float* ssm_layer(const RankState& rk, const LayerShard& lw, size_t slab = 0) const noexcept {
+        return ssm_at(rk.d_ssm_state_slab, slab * ssm_snap_stride + size_t(lw.rec_idx) * ssm_layer_size());
+    }
+
     const bool kquant_moe_enabled = env_flag("B70_KQUANT_MOE_DPAS", true);
     const bool kquant_grouped_prefill = env_flag("B70_KQUANT_MOE_GROUPED_PREFILL", true);
     const bool iq3_moe_enabled = env_flag("B70_IQ3_MOE_DPAS", true);
@@ -1393,7 +1758,7 @@ public:
     int n_trunk = 40;
     int n_rec_layers = 0;
     size_t conv_snap_stride = 0;
-    size_t ssm_snap_stride = 0;
+    size_t ssm_snap_stride = 0;  // elements per logical slab, independent of storage width
     size_t gdn_replay_layer_stride = 0;
     int tp = 1;
     int cur_pos = 0;
@@ -1558,309 +1923,8 @@ public:
         }
     };
 
-    // True non-blocking Linux io_uring QD=16..256 PLE reader (0 thread wakeups, 0 mlock, 0 sycl::malloc_host).
-    // Pipelines ver_toks[0], ver_toks[1], ..., ver_toks[cur_nd] into a single NVMe hardware queue without ever
-    // waiting between draft tokens, then reaps all CQEs after Layer 0 so cold NVMe PLE finishes inside Layer 0!
-    struct PLEUringReader {
-        static constexpr int MAX_PENDING = 256;
-        static constexpr size_t SLOT_BYTES = 512u;
-
-        struct PendingRow {
-            int32_t row_id = -1;
-            int dst_idx = 0;
-            int32_t result = INT32_MIN;
-        };
-        struct DupRow {
-            int dst_idx = 0;
-            int src_slot = 0;
-        };
-
-        bool enabled = false;
-        int file_fd = -1;
-        uint64_t file_off = 0;
-        size_t row_bytes = 0;
-        int64_t n_rows = 0;
-
-#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
-        int ring_fd = -1;
-        int teardown_reader = -1;
-        uint8_t* sq_ptr = nullptr;
-        uint8_t* cq_ptr = nullptr;
-        struct io_uring_sqe* sqes = nullptr;
-        size_t sq_sz = 0;
-        size_t cq_sz = 0;
-        size_t sqes_sz = 0;
-        bool single_mmap = false;
-        unsigned* sq_head = nullptr;
-        unsigned* sq_tail = nullptr;
-        unsigned* sq_mask = nullptr;
-        unsigned* sq_array = nullptr;
-        unsigned* cq_head = nullptr;
-        unsigned* cq_tail = nullptr;
-        unsigned* cq_mask = nullptr;
-        struct io_uring_cqe* cqes = nullptr;
-#endif
-        std::vector<uint8_t> raw_buf;
-        std::array<PendingRow, MAX_PENDING> pending{};
-        std::array<DupRow, MAX_PENDING> dups{};
-        int n_pending = 0;
-        int n_dups = 0;
-        unsigned accepted = 0;
-        unsigned reaped = 0;
-
-        PLEUringReader() = default;
-        ~PLEUringReader() { shutdown(); }
-        PLEUringReader(const PLEUringReader&) = delete;
-        PLEUringReader& operator=(const PLEUringReader&) = delete;
-
-        bool init(int fd, uint64_t foff, size_t rb, int64_t nr) {
-            shutdown();
-#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
-            if (fd < 0 || rb == 0 || rb > SLOT_BYTES || nr <= 0) return false;
-            struct io_uring_params p{};
-            long rfd = syscall(__NR_io_uring_setup, static_cast<unsigned>(MAX_PENDING), &p);
-            if (rfd < 0) return false;
-            ring_fd = static_cast<int>(rfd);
-            sq_sz = p.sq_off.array + static_cast<size_t>(p.sq_entries) * sizeof(unsigned);
-            cq_sz = p.cq_off.cqes  + static_cast<size_t>(p.cq_entries) * sizeof(struct io_uring_cqe);
-            single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0u;
-            if (single_mmap) {
-                if (cq_sz > sq_sz) sq_sz = cq_sz;
-                cq_sz = sq_sz;
-            }
-            void* sm = mmap(nullptr, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQ_RING);
-            if (sm == MAP_FAILED) { shutdown(); return false; }
-            sq_ptr = static_cast<uint8_t*>(sm);
-            if (single_mmap) {
-                cq_ptr = sq_ptr;
-            } else {
-                void* cm = mmap(nullptr, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_CQ_RING);
-                if (cm == MAP_FAILED) { shutdown(); return false; }
-                cq_ptr = static_cast<uint8_t*>(cm);
-            }
-            sqes_sz = static_cast<size_t>(p.sq_entries) * sizeof(struct io_uring_sqe);
-            void* qm = mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQES);
-            if (qm == MAP_FAILED) { shutdown(); return false; }
-            sqes = static_cast<struct io_uring_sqe*>(qm);
-
-            sq_head  = reinterpret_cast<unsigned*>(sq_ptr + p.sq_off.head);
-            sq_tail  = reinterpret_cast<unsigned*>(sq_ptr + p.sq_off.tail);
-            sq_mask  = reinterpret_cast<unsigned*>(sq_ptr + p.sq_off.ring_mask);
-            sq_array = reinterpret_cast<unsigned*>(sq_ptr + p.sq_off.array);
-            cq_head  = reinterpret_cast<unsigned*>(cq_ptr + p.cq_off.head);
-            cq_tail  = reinterpret_cast<unsigned*>(cq_ptr + p.cq_off.tail);
-            cq_mask  = reinterpret_cast<unsigned*>(cq_ptr + p.cq_off.ring_mask);
-            cqes     = reinterpret_cast<struct io_uring_cqe*>(cq_ptr + p.cq_off.cqes);
-
-            // Ring close can complete asynchronously. Its private pipe writer is released
-            // at ring teardown, after outstanding requests can no longer touch raw_buf.
-            int fence[2];
-            if (pipe2(fence, O_CLOEXEC) < 0) { shutdown(); return false; }
-            const long reg = syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES, &fence[1], 1u);
-            close(fence[1]);
-            if (reg < 0) { close(fence[0]); shutdown(); return false; }
-            teardown_reader = fence[0];
-            file_fd   = fd;
-            file_off  = foff;
-            row_bytes = rb;
-            n_rows    = nr;
-            raw_buf.resize(static_cast<size_t>(MAX_PENDING) * SLOT_BYTES);
-            n_pending = 0;
-            n_dups    = 0;
-            accepted = reaped = 0;
-            enabled   = true;
-            return true;
-#else
-            (void)fd; (void)foff; (void)rb; (void)nr;
-            return false;
-#endif
-        }
-
-        [[noreturn]] void fail_ring(const char* message) {
-            shutdown();
-            throw std::runtime_error(message);
-        }
-
-        void reap() {
-#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
-            while (reaped < accepted) {
-                unsigned head = *cq_head;
-                const unsigned tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
-                while (head != tail) {
-                    const auto& cqe = cqes[head & *cq_mask];
-                    if (cqe.user_data >= accepted || pending[cqe.user_data].result != INT32_MIN) {
-                        fail_ring("PLEUringReader: invalid completion");
-                    }
-                    pending[cqe.user_data].result = cqe.res;
-                    ++head;
-                    ++reaped;
-                }
-                __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
-                if (reaped < accepted &&
-                    syscall(__NR_io_uring_enter, ring_fd, 0u, accepted - reaped,
-                            IORING_ENTER_GETEVENTS, nullptr, 0u) < 0 && errno != EINTR) {
-                    fail_ring("PLEUringReader: completion wait failed");
-                }
-            }
-#endif
-        }
-
-        void drain_discard() {
-            reap();
-            n_pending = n_dups = 0;
-            accepted = reaped = 0;
-        }
-
-        void shutdown() noexcept {
-#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
-            if (sqes) { munmap(sqes, sqes_sz); sqes = nullptr; }
-            if (cq_ptr && !single_mmap) { munmap(cq_ptr, cq_sz); }
-            cq_ptr = nullptr;
-            if (sq_ptr) { munmap(sq_ptr, sq_sz); sq_ptr = nullptr; }
-            if (ring_fd >= 0) { close(ring_fd); ring_fd = -1; }
-            if (teardown_reader >= 0) {
-                char unused;
-                ssize_t rc;
-                do { rc = read(teardown_reader, &unused, 1); } while (rc < 0 && errno == EINTR);
-                // Only the ring held the writer. Without EOF it is unsafe to free the buffer.
-                if (rc != 0) std::terminate();
-                close(teardown_reader);
-                teardown_reader = -1;
-            }
-#endif
-            enabled   = false;
-            file_fd   = -1;
-            n_pending = 0;
-            n_dups    = 0;
-            accepted = reaped = 0;
-        }
-
-        void submit_range(Qwen4Graph* self, const int32_t* rows, int i0, int i1) try {
-#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
-            if (!enabled || i1 <= i0) return;
-            const bool use_cache = self->ple_cache.enabled && (row_bytes <= SLOT_BYTES);
-            uint8_t raw_local[SLOT_BYTES];
-            unsigned tail = *sq_tail;
-            auto flush_sq = [&]() {
-                const unsigned published = static_cast<unsigned>(n_pending);
-                if (published == accepted) return;
-                __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
-                while (accepted < published) {
-                    const long rc = syscall(__NR_io_uring_enter, ring_fd, published - accepted, 0u, 0u, nullptr, 0u);
-                    // No SQPOLL: the acquired SQ head also accounts for progress on an interrupted enter.
-                    const unsigned remaining = tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
-                    if (remaining > published - accepted || (rc < 0 && errno != EINTR) ||
-                        (rc == 0 && remaining == published - accepted)) {
-                        fail_ring("PLEUringReader: submission failed");
-                    }
-                    accepted = published - remaining;
-                }
-            };
-
-            for (int i = i0; i < i1; ++i) {
-                const int32_t row = rows[i];
-                if (row < 0 || static_cast<int64_t>(row) >= n_rows) {
-                    throw std::out_of_range("PLE hash row index out of range");
-                }
-                if (use_cache && self->ple_cache.lookup(row, raw_local)) {
-                    float* dst = self->ple_host_buf.data() + static_cast<size_t>(i) * self->ple_head_dim;
-                    dequant_row(self->ple_table_type, raw_local, dst, self->ple_head_dim);
-                    if (self->ple_scale != 1.0f) {
-                        for (int d = 0; d < self->ple_head_dim; ++d) dst[d] *= self->ple_scale;
-                    }
-                    continue;
-                }
-                int dup_slot = -1;
-                for (int k = 0; k < n_pending; ++k) {
-                    if (pending[k].row_id == row) { dup_slot = k; break; }
-                }
-                if (dup_slot >= 0 && n_dups < MAX_PENDING) {
-                    dups[n_dups++] = DupRow{i, dup_slot};
-                    continue;
-                }
-                if (n_pending >= MAX_PENDING || tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE) > *sq_mask) {
-                    flush_sq();
-                    finish_pending(self);
-                    tail = *sq_tail;
-                }
-                int fidx = 0;
-                const uint64_t foff = self->ple_row_file_off(row, fidx);
-                const MappedFile* mf = self->ple_file_for_idx(fidx);
-                const int slot = n_pending++;
-                pending[slot] = PendingRow{row, i};
-                const unsigned idx = tail & *sq_mask;
-                struct io_uring_sqe& sqe = sqes[idx];
-                std::memset(&sqe, 0, sizeof(sqe));
-                sqe.opcode    = IORING_OP_READ;
-                sqe.fd        = (mf && mf->fd >= 0) ? mf->fd : file_fd;
-                sqe.off       = foff;
-                sqe.addr      = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(raw_buf.data() + static_cast<size_t>(slot) * SLOT_BYTES));
-                sqe.len       = static_cast<uint32_t>(row_bytes);
-                sqe.user_data = static_cast<uint64_t>(slot);
-                sq_array[idx] = idx;
-                ++tail;
-            }
-            flush_sq();
-#else
-            (void)self; (void)rows; (void)i0; (void)i1;
-#endif
-        } catch (...) {
-            shutdown();
-            throw;
-        }
-
-        void finish_pending(Qwen4Graph* self) try {
-#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
-            if (!enabled || n_pending == 0) return;
-            if (accepted != static_cast<unsigned>(n_pending)) fail_ring("PLEUringReader: unpublished rows");
-            reap();
-            const bool use_cache = self->ple_cache.enabled && (row_bytes <= SLOT_BYTES);
-            for (int k = 0; k < n_pending; ++k) {
-                const uint8_t* src = raw_buf.data() + static_cast<size_t>(k) * SLOT_BYTES;
-                if (pending[k].result != static_cast<int32_t>(row_bytes)) {
-                    self->ple_read_row_pread(pending[k].row_id, raw_buf.data() + static_cast<size_t>(k) * SLOT_BYTES);
-                }
-                if (use_cache) self->ple_cache.insert(pending[k].row_id, src);
-                float* dst = self->ple_host_buf.data() + static_cast<size_t>(pending[k].dst_idx) * self->ple_head_dim;
-                dequant_row(self->ple_table_type, src, dst, self->ple_head_dim);
-                if (self->ple_scale != 1.0f) {
-                    for (int d = 0; d < self->ple_head_dim; ++d) dst[d] *= self->ple_scale;
-                }
-            }
-            for (int d_i = 0; d_i < n_dups; ++d_i) {
-                const uint8_t* src = raw_buf.data() + static_cast<size_t>(dups[d_i].src_slot) * SLOT_BYTES;
-                float* dst = self->ple_host_buf.data() + static_cast<size_t>(dups[d_i].dst_idx) * self->ple_head_dim;
-                dequant_row(self->ple_table_type, src, dst, self->ple_head_dim);
-                if (self->ple_scale != 1.0f) {
-                    for (int d = 0; d < self->ple_head_dim; ++d) dst[d] *= self->ple_scale;
-                }
-            }
-            n_pending = 0;
-            n_dups    = 0;
-            accepted = reaped = 0;
-#else
-            (void)self;
-#endif
-        } catch (...) {
-            shutdown();
-            throw;
-        }
-    };
-
-    /// RAII guard that drains or discards pending io_uring PLE reads if an exception unwinds after submission.
-    struct PleUringGuard {
-        PLEUringReader& reader;
-        bool armed = false;
-        PleUringGuard(PLEUringReader& r, bool on = false) noexcept : reader(r), armed(on) {}
-        void disarm() noexcept { armed = false; }
-        ~PleUringGuard() noexcept {
-            if (armed) {
-                try { reader.drain_discard(); } catch (...) { reader.shutdown(); }
-            }
-        }
-        PleUringGuard(const PleUringGuard&) = delete;
-        PleUringGuard& operator=(const PleUringGuard&) = delete;
-    };
+    using PLEUringReader = wide_ple::ReaderTypes<Qwen4Graph>::PLEUringReader;
+    using PleUringGuard = wide_ple::ReaderTypes<Qwen4Graph>::PleUringGuard;
 
     // Host staging buffers, TPAllReduce, PLERowCache, PLEUringReader, & PLEAsyncPool MUST be declared BEFORE devs
     // so they always outlive every device queue (and ple_host_buf/ple_cache/ple_owned_file outlive ple_pool)!
@@ -4412,7 +4476,8 @@ private:
                 throw std::logic_error("Qwen4 wide speculation requires an in-order rank queue");
             if (n_rec_layers > 0) {
                 rk.d_conv_state_slab = devs[r].alloc_dev<float>(static_cast<size_t>(state_slabs) * conv_snap_stride);
-                rk.d_ssm_state_slab  = devs[r].alloc_dev<float>(ssm_slabs_alloc * ssm_snap_stride);
+                rk.d_ssm_state_slab  = devs[r].alloc_dev<float>(
+                    gdn_storage.capacity_words(n_rec_layers, ssm_layer_elems, ssm_slabs_alloc));
                 if (wide_slots == 1 && (mtp_draft > 0 || spec_max > 0)) {
                     rk.d_gdn_replay_buf = devs[r].alloc_dev<float>(static_cast<size_t>(n_rec_layers) * gdn_replay_layer_stride);
                 }
@@ -4436,7 +4501,6 @@ private:
                     if (!lw.is_recurrent) continue;
                     lw.rec_idx    = rec_idx;
                     lw.conv_state = rk.d_conv_state_slab + static_cast<size_t>(rec_idx) * conv_layer_elems;
-                    lw.ssm_state  = rk.d_ssm_state_slab  + static_cast<size_t>(rec_idx) * ssm_layer_elems;
                     ++rec_idx;
                 }
             }
@@ -4651,7 +4715,10 @@ public:
         prefill_future_tokens = std::max(0, n_future_tokens);
     }
 
-    void reset() override {
+    void reset() override { reset_for_layout(ssm_bytes()); }
+
+private:
+    void reset_for_layout(size_t state_width) {
         require_valid_weight_layout();
         ple_pool.wait_async();
         ple_uring.drain_discard();
@@ -4729,7 +4796,7 @@ public:
             ranks[r].dc_used = false;
             if (n_rec_layers > 0) {
                 devs[r].q.memset(ranks[r].d_conv_state_slab, 0, slabs_to_zero * conv_snap_stride * sizeof(float));
-                devs[r].q.memset(ranks[r].d_ssm_state_slab,  0, ssm_slabs_to_zero * ssm_snap_stride  * sizeof(float));
+                devs[r].q.memset(ranks[r].d_ssm_state_slab,  0, ssm_slabs_to_zero * ssm_snap_stride * state_width);
             }
             if (ranks[r].d_gdn_qk_arrive != nullptr) {
                 // Wave-8X: a launch cut short by a fault can leave a partial arrival count, which would elect a Q/K
@@ -4749,6 +4816,7 @@ public:
         }
     }
 
+public:
     int current_pos() const override { return cur_pos; }
     size_t total_vram_bytes() const override {
         size_t bytes = 0;
@@ -5403,14 +5471,13 @@ public:
             if (cur_pos > 0 || wide_state_dirty) return false;
             if (!has_moe) return val <= 0;
             if (val > cfg.expert_used_count) return false;
-            if (val > 0 && val < cfg.expert_used_count) set_weight_quality_layout(QualityMode::Speed);
+            if (val > 0 && val < cfg.expert_used_count) apply_quality_mode(QualityMode::Speed);
             if (val < 0) {
                 speed_topk_cfg = kSpeedTopKDefault;
                 speed_topk_explicit = false;
             } else {
                 speed_topk_cfg = val;  // 0 = every expert
                 speed_topk_explicit = true;
-                if (val > 0 && val < cfg.expert_used_count) quality_mode = QualityMode::Speed;
             }
             speed_topk = speed_topk_for(quality_mode);
             speed_topk_pending = false;
@@ -5419,14 +5486,24 @@ public:
         if (key == "speed_delta_milli") {
             if (cur_pos > 0 || wide_state_dirty) return false;
             if (val < 0 || val > kSpeedDeltaMilliMax) return false;
-            if (val > 0) set_weight_quality_layout(QualityMode::Speed);
+            if (val > 0) apply_quality_mode(QualityMode::Speed);
             speed_delta = static_cast<float>(val) / 1000.0f;
             speed_delta_cfg = speed_delta;
-            if (val > 0) quality_mode = QualityMode::Speed;
             return true;
         }
         return false;
     }
+private:
+    // All three callers require an empty sequence. Clear the new layout on
+    // each rank's in-order queue before any future prefill or cache restore.
+    void apply_quality_mode(QualityMode next) {
+        // Keep the old format published until reset and conversion succeed.
+        if (const size_t width = gdn_storage.reset_width(quality_mode, next)) reset_for_layout(width);
+        set_weight_quality_layout(next);
+        quality_mode = next;
+    }
+
+public:
     bool set_quality_mode(int mode, int topk_cfg, float delta_cfg) override {
         if (mode < 0 || mode > 2) return false;
         // Lossless needs FP16 KV (and, Wave-8G, no explicit BF16 decode wire); a mode change needs an empty
@@ -5435,7 +5512,7 @@ public:
         if (!decode_wire_allowed(decode_wire_req, static_cast<QualityMode>(mode))) return false;
         if (cur_pos > 0 || wide_state_dirty) return false;
         const QualityMode qm = static_cast<QualityMode>(mode);
-        set_weight_quality_layout(qm);
+        apply_quality_mode(qm);
         // topk_cfg < 0 keeps the stored setting AND whether it was explicit (the CLI passes -1 when
         // --speed-topk is absent; `O mode N` always does).
         if (topk_cfg == 0) {
@@ -5449,7 +5526,6 @@ public:
         speed_topk = speed_topk_for(qm);
         speed_topk_pending = false;
         speed_delta = (qm == QualityMode::Speed) ? speed_delta_cfg : 0.0f;
-        quality_mode = qm;
         return true;
     }
     // Wave-8J: active MoE top-k for mode m (0 = every expert). Lossless / balanced never prune. Speed prunes to
@@ -5824,7 +5900,7 @@ private:
         k.xebit4_int8 = ::b70::xebit4_int8_prefill_enabled();
         k.bf16_wire = (tp > 1) && (tp_p2p_on ? use_p2p_bf16(cfg.n_embd, devs[0].q)
                                               : decode_wire_is_bf16(decode_wire_req, quality_mode));
-        k.decode_wire_req = static_cast<int32_t>(decode_wire_req);
+        k.decode_wire_req = gdn_storage.cache_wire(decode_wire_req, gdn_state_f16());
         return k;
     }
 
@@ -5883,8 +5959,8 @@ private:
             const int s_slab = (state_slab >= 0) ? state_slab : (capture_mode ? rk.active_ssm_slab : 0);
             emit(rk.d_conv_state_slab + static_cast<size_t>(c_slab) * conv_snap_stride,
                  conv_snap_stride * sizeof(float), false);
-            emit(rk.d_ssm_state_slab + static_cast<size_t>(s_slab) * ssm_snap_stride,
-                 ssm_snap_stride * sizeof(float), false);
+            emit(ssm_at(rk.d_ssm_state_slab, size_t(s_slab) * ssm_snap_stride),
+                 ssm_snap_stride * ssm_bytes(), false);
         }
 
         {
@@ -7623,11 +7699,21 @@ private:
         }
     }
 
+    ::b70::gdn_fused::StateWork load_gdn_work(int r, float* state, float* final = nullptr, int active = 0,
+                                               int ring = 1, const int32_t* slots = nullptr, int rows = 1) {
+        // Compact scratch is shared by successive layers on the in-order rank queue.
+        float* scratch = gdn_state_f16()
+            ? ranks[r].d_ssm_state_slab + size_t(wide_slots) * n_ssm_slabs * ssm_snap_stride / 2
+            : nullptr;
+        return ::b70::gdn_fused::StateWork::load(devs[r].q, state, final, ssm_snap_stride, ssm_layer_size(),
+                                                  scratch, active, ring, slots, rows);
+    }
+
     // Non-wide S=128 recurrence. The WY solve changes FP32 rounding, so only an explicit
     // override may select it in lossless mode. Read quality_mode on each call (live mode changes).
     void run_gdn_prefill_rank_128(int r, int M, const float* Q, const float* K, const float* V,
                                   const float* g, const float* beta, float* state, float* final_dst,
-                                  int hv_off, int hf_v_per_k, bool ssm_ring) {
+                                  int hv_off, int hf_v_per_k, bool ssm_ring, size_t stride) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         static const int policy = [] {
@@ -7690,7 +7776,7 @@ private:
             return;
         }
         launch_gdn_step_qwen4_impl<128>(q, Q, K, V, g, beta, state, rk.d_gdn_out,
-                                        M, hk_local, hv_local, hv_off, nullptr, ssm_snap_stride,
+                                        M, hk_local, hv_local, hv_off, nullptr, stride,
                                         ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
     }
 
@@ -7736,7 +7822,8 @@ private:
         a.z_row_stride = z_stride;
         a.z_col_offset = z_off;
         a.ssm_norm = lw.ssm_norm;
-        a.ssm_state = lw.ssm_state + ring.base * ssm_snap_stride;
+        a.state_f16 = gdn_state_f16();
+        a.ssm_state = ssm_layer(rk, lw, ring.base);
         a.ssm_snap_stride = ssm_snap_stride;
         a.ssm_ring_n = ring.size;
         a.ssm_ring_active = ring.active;
@@ -7766,7 +7853,7 @@ private:
         auto a = wide_gdn_args<HeadSize>(r, lw, ring, g, beta, z, z_stride, z_off, in_stride);
         if (ring.fresh) {
             q.memset(a.conv_state + ring.active * conv_snap_stride, 0, size_t(conv_dim_loc) * 3 * sizeof(float));
-            q.memset(a.ssm_state + ring.active * ssm_snap_stride, 0, size_t(hv_local) * S * S * sizeof(float));
+            q.memset(ssm_at(a.ssm_state, ring.active * ssm_snap_stride), 0, ssm_layer_size() * ssm_bytes());
         }
         const auto& plan = rk.gdn_fused_plan;
         if (gdn_fused_on && plan.fusable() && plan.S() == HeadSize &&
@@ -7779,10 +7866,12 @@ private:
         float* vr = rk.d_gdn_v + row * v_dim_loc;
         launch_conv1d_silu_l2norm_split_strided<HeadSize>(q, a.qkvz_in, in_stride, a.conv_w, a.conv_state,
             qr, kr, vr, ring.rows, hk_local, hv_local, a.eps, nullptr, conv_snap_stride, ring.size, ring.active);
+        const auto work = load_gdn_work(r, a.ssm_state, nullptr, ring.active, ring.size);
         launch_gdn_step_norm_sig_qwen4_impl<HeadSize>(q, qr, kr, vr, a.g, a.beta, a.z_base, z_stride, z_off,
-            a.ssm_norm, a.ssm_state, a.norm_out, ring.rows, hk_local, hv_local, gdn_shard_qk ? 0 : r * hv_local,
-            a.eps, nullptr, ssm_snap_stride, ring.size, ring.active, nullptr, cfg.hf_gdn_grouped ? H_v / H_k : 0,
+            a.ssm_norm, work.state, a.norm_out, ring.rows, hk_local, hv_local, gdn_shard_qk ? 0 : r * hv_local,
+            a.eps, nullptr, work.stride, ring.size, ring.active, nullptr, cfg.hf_gdn_grouped ? H_v / H_k : 0,
             a.xebit4_signs, a.xebit4_sign_off);
+        work.store(q, ring.rows);
     }
 
     void run_gdn_block_rank(int r, const LayerShard& lw, int M, bool save_snaps, bool wide = false,
@@ -7873,7 +7962,8 @@ private:
             if (can_fuse_ba) {
                 // The plan already checked uniform V-head ownership. Only replace the Q8_0_P
                 // BA reduction on the sequential step path, with its original dispatch threshold.
-                fuse_ba_step = gdn_fuse_ba && fuse_step && S == 128 && lw.w_ba.type == GGML_Q8_0_P &&
+                // The separate fused BA kernel has an FP32-only state ABI.
+                fuse_ba_step = !gdn_state_f16() && gdn_fuse_ba && fuse_step && S == 128 && lw.w_ba.type == GGML_Q8_0_P &&
                                cfg.n_embd > 0 && q.is_in_order();
                 if (!fuse_ba_step) {
                     ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
@@ -7918,11 +8008,12 @@ private:
         const bool conv_ring = (!wide) && save_snaps && (n_state_slabs > 1);
         const bool wide_ring = wide && wide_spec_layout();
         if (wide_ring) {
-            const double state_bytes = static_cast<double>(M) * (hv_local * S * S + conv_dim_loc * 3) * sizeof(float) * 2;
+            const double state_bytes = static_cast<double>(M) * (ssm_layer_size() * ssm_bytes() + conv_dim_loc * 3 * sizeof(float)) * 2;
             ScopedProfSink _(pr, "gdn_step", state_bytes);
             static const bool batch_on = env_flag("B70_M7_RING", false);
             auto batch = [&]<int HeadSize>() {
-                if (!batch_on || !gdn_fused_on || !rk.gdn_fused_plan.fusable() || M < 2) return false;
+                // M7 builds an FP32 step directly. Packed rings use launch_step below.
+                if (gdn_state_f16() || !batch_on || !gdn_fused_on || !rk.gdn_fused_plan.fusable() || M < 2) return false;
                 const WideRing origin{0, 1, 0, n_state_slabs, 0, false};
                 auto base = wide_gdn_args<HeadSize>(r, lw, origin, g_buf, beta_buf, z_ptr, z_stride, z_off, in_stride);
                 return m7::gdn::try_launch<HeadSize>(q, rk.gdn_fused_plan, base, slots, pos_arr, M,
@@ -7953,14 +8044,16 @@ private:
                     launch_head_l2_norm(q, k_buf, M, hk_local, S, cfg.rms_eps);
                 }
                 {
-                    const double ssm_state_bytes = static_cast<double>(hv_local) * S * S * 4.0;
+                    const double ssm_state_bytes = static_cast<double>(ssm_layer_size()) * ssm_bytes();
                     const double gdn_step_bytes  = 2.0 * static_cast<double>(M) * ssm_state_bytes;
                     const int hv_off = gdn_shard_qk ? 0 : (r * hv_local);
                     const int hf_v_per_k = cfg.hf_gdn_grouped ? (H_v / H_k) : 0;
                     ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
+                    const auto work = load_gdn_work(r, ssm_layer(rk, lw), nullptr, 0, 1, rk.d_slots, M);
                     launch_gdn_step_qwen4_wide(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                               lw.ssm_state, ssm_snap_stride, rk.d_gdn_out,
+                                               work.state, work.stride, rk.d_gdn_out,
                                                M, hk_local, hv_local, S, hv_off, rk.d_slots, rk.d_pos, hf_v_per_k);
+                    work.store(q, M);
                 }
                 {
                     ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 12.0);
@@ -8008,21 +8101,25 @@ private:
                 }
             }
             {
-                const double ssm_state_bytes = static_cast<double>(hv_local) * S * S * 4.0;
+                const double ssm_state_bytes = static_cast<double>(ssm_layer_size()) * ssm_bytes();
                 const bool ssm_ring = save_snaps && !use_dc && (n_ssm_slabs > 1);
                 const double gdn_step_bytes = (ssm_ring
                     ? (static_cast<double>(1 + M) * ssm_state_bytes)
                     : (2.0 * ssm_state_bytes)) + (M <= 8 ? static_cast<double>(M) * v_dim_loc * 8.0 : 0.0);
                 const int hv_off = gdn_shard_qk ? 0 : (r * hv_local);
                 const int hf_v_per_k = cfg.hf_gdn_grouped ? (H_v / H_k) : 0;
-                float* ssm_in_ptr = ssm_ring
-                    ? lw.ssm_state
-                    : (lw.ssm_state + static_cast<size_t>(target.slab_or(rk.active_ssm_slab)) * ssm_snap_stride);
-                // DC-GDN: S_M goes to the other slab of the pair (legacy lazy-M2: the next ring slab).
-                float* final_dst = use_dc
-                    ? (lw.ssm_state + static_cast<size_t>(dcgdn_on ? (rk.active_ssm_slab ^ 1)
-                                                                   : ((rk.active_ssm_slab + 1) % n_ssm_slabs)) * ssm_snap_stride)
-                    : nullptr;
+                auto* input = ssm_layer(rk, lw, ssm_ring ? 0 : target.slab_or(rk.active_ssm_slab));
+                auto* spare = use_dc ? ssm_layer(rk, lw, dcgdn_on ? (rk.active_ssm_slab ^ 1)
+                                                                  : (rk.active_ssm_slab + 1) % n_ssm_slabs) : nullptr;
+                // The nested operator scopes account for the arithmetic. Record
+                // both conversion launches separately from idle time.
+                ScopedProfSink io(gdn_state_f16() ? pr : nullptr, "gdn_state_io",
+                                  double(ssm_layer_size()) * (sizeof(float) + sizeof(sycl::half)) *
+                                  (ssm_ring ? 1 + M : 2));
+                const auto work = load_gdn_work(r, input, spare, ssm_ring ? rk.active_ssm_slab : 0,
+                                                ssm_ring ? n_ssm_slabs : 1);
+                float* ssm_in_ptr = work.state;
+                float* final_dst = work.final;
                 if (M <= 8 && !gdn_xe_fuse_prf) {
                     const int8_t* xe_signs = nullptr;
                     int xe_sign_off = 0;
@@ -8055,7 +8152,7 @@ private:
                             q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                             z_ptr, z_stride, z_off, lw.ssm_norm,
                             ssm_in_ptr, rk.d_gdn_norm, M, hk_local, hv_local, hv_off, cfg.rms_eps,
-                            nullptr, ssm_snap_stride,
+                            nullptr, work.stride,
                             ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k,
                             xe_signs, xe_sign_off);
                     } else {
@@ -8063,7 +8160,7 @@ private:
                             q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                             z_ptr, z_stride, z_off, lw.ssm_norm,
                             ssm_in_ptr, rk.d_gdn_norm, M, hk_local, hv_local, hv_off, cfg.rms_eps,
-                            nullptr, ssm_snap_stride,
+                            nullptr, work.stride,
                             ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                     }
                 } else {
@@ -8072,12 +8169,12 @@ private:
                         ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
                         if (S == 128) {
                             run_gdn_prefill_rank_128(r, M, q_buf, k_buf, v_buf, g_buf, beta_buf,
-                                                     ssm_in_ptr, final_dst, hv_off, hf_v_per_k, ssm_ring);
+                                                     ssm_in_ptr, final_dst, hv_off, hf_v_per_k, ssm_ring, work.stride);
                         } else {
                             launch_gdn_step_qwen4_impl<64>(
                                 q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                 ssm_in_ptr, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
-                                nullptr, ssm_snap_stride,
+                                nullptr, work.stride,
                                 ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                         }
                     }
@@ -8097,6 +8194,7 @@ private:
                             M, hv_local, S, cfg.rms_eps);
                     }
                 }
+                work.store(q, M);
             }
         }
         {
@@ -8166,14 +8264,13 @@ private:
         a.z_row_stride = z_stride;
         a.z_col_offset = z_off;
         a.ssm_norm = lw.ssm_norm;
-        a.ssm_state = ssm_ring ? lw.ssm_state : (lw.ssm_state + static_cast<size_t>(target.slab_or(rk.active_ssm_slab)) * ssm_snap_stride);
+        a.state_f16 = gdn_state_f16();
+        a.ssm_state = ssm_layer(rk, lw, ssm_ring ? 0 : target.slab_or(rk.active_ssm_slab));
         a.ssm_snap_stride = ssm_snap_stride;
         a.ssm_ring_n = ssm_ring ? n_ssm_slabs : 0;
         a.ssm_ring_active = rk.active_ssm_slab;
-        a.final_only_dst = use_dc
-            ? (lw.ssm_state + static_cast<size_t>(dcgdn_on ? (rk.active_ssm_slab ^ 1)
-                                                           : ((rk.active_ssm_slab + 1) % n_ssm_slabs)) * ssm_snap_stride)
-            : nullptr;
+        a.final_only_dst = use_dc ? ssm_layer(rk, lw, dcgdn_on ? (rk.active_ssm_slab ^ 1)
+                                                                : (rk.active_ssm_slab + 1) % n_ssm_slabs) : nullptr;
         a.norm_out = rk.d_gdn_norm;
         if (gdn_xe_fuse_dec) {
             const XeBit4PtrMeta meta_out = XeBit4MetaRegistry::instance().get(lw.ssm_out.ptr, v_dim_loc);
@@ -8190,7 +8287,7 @@ private:
         a.qk_arrive = rk.d_gdn_qk_arrive;
         a.qk_arrive_count = rk.gdn_qk_arrive_n;
 
-        const double ssm_state_bytes = static_cast<double>(hv_local) * S * S * 4.0;
+        const double ssm_state_bytes = static_cast<double>(ssm_layer_size()) * ssm_bytes();
         const double bytes = (ssm_ring ? static_cast<double>(1 + M) * ssm_state_bytes : 2.0 * ssm_state_bytes) +
                              static_cast<double>(conv_dim_loc) * (6.0 + 2.0 * M) * 4.0 +
                              static_cast<double>(M) * v_dim_loc * 8.0;
@@ -8233,7 +8330,8 @@ private:
         a.z_row_stride = z_stride;
         a.z_col_offset = z_off;
         a.ssm_norm = lw.ssm_norm;
-        a.ssm_state = lw.ssm_state;
+        a.state_f16 = gdn_state_f16();
+        a.ssm_state = ssm_layer(rk, lw);
         a.ssm_slot_stride = ssm_snap_stride;
         a.norm_out = rk.d_gdn_norm;
         a.d_slots = rk.d_slots;
@@ -8242,7 +8340,7 @@ private:
         a.eps = cfg.rms_eps;
         a.qk_arrive = rk.d_gdn_qk_arrive;
         a.qk_arrive_count = rk.gdn_qk_arrive_n;
-        const double bytes = 2.0 * static_cast<double>(B) * static_cast<double>(hv_local) * S * S * 4.0 +
+        const double bytes = 2.0 * static_cast<double>(B) * static_cast<double>(ssm_layer_size()) * ssm_bytes() +
                              static_cast<double>(B) * static_cast<double>(conv_dim_loc) * 8.0 * 4.0;
         ScopedProfSink _(pr, "gdn_fused", bytes);
         if (S == 128) ::b70::gdn_fused::launch_wide<128>(q, plan, a);
@@ -8264,7 +8362,7 @@ private:
         ProfAccum* pr = prof_for_rank(r);
         const int hv_off = gdn_shard_qk ? 0 : (r * hv_local);
         const int hf_v_per_k = cfg.hf_gdn_grouped ? (H_v / H_k) : 0;
-        const double ssm_state_bytes = static_cast<double>(hv_local) * S * S * 4.0;
+        const double ssm_state_bytes = static_cast<double>(ssm_layer_size()) * ssm_bytes();
         for (int l = 0; l < n_trunk; ++l) {
             const auto& lw = rk.layers[l];
             if (!lw.is_recurrent) continue;
@@ -8274,20 +8372,22 @@ private:
             float* v_buf    = k_buf + static_cast<size_t>(MV_MAX) * qk_dim;
             float* g_buf    = v_buf + static_cast<size_t>(MV_MAX) * v_dim_loc;
             float* beta_buf = g_buf + static_cast<size_t>(MV_MAX) * hv_local;
-            float* ssm_ptr  = lw.ssm_state + static_cast<size_t>(rk.active_ssm_slab) * ssm_snap_stride;
             ScopedProfSink _(pr, "mtp_gdn_replay", 2.0 * ssm_state_bytes);
-            if (!lossless_mode && use_replay_esimd &&
+            const auto work = load_gdn_work(r, ssm_layer(rk, lw, rk.active_ssm_slab));
+            float* ssm_ptr = work.state;
+            const bool replayed = !lossless_mode && use_replay_esimd &&
                 launch_gdn_replay_esimd(q, q_buf, k_buf, v_buf, g_buf, beta_buf, ssm_ptr, rk.d_gdn_out,
-                                        k, S, hk_local, hv_local, hv_off, hf_v_per_k, row_map4)) continue;
-            if (S == 128) {
+                                        k, S, hk_local, hv_local, hv_off, hf_v_per_k, row_map4);
+            if (!replayed && S == 128) {
                 launch_gdn_step_qwen4_impl<128>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                                 ssm_ptr, rk.d_gdn_out, k, hk_local, hv_local, hv_off,
                                                 nullptr, 0, 0, 0, nullptr, hf_v_per_k, row_map4);
-            } else {
+            } else if (!replayed) {
                 launch_gdn_step_qwen4_impl<64>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                                ssm_ptr, rk.d_gdn_out, k, hk_local, hv_local, hv_off,
                                                nullptr, 0, 0, 0, nullptr, hf_v_per_k, row_map4);
             }
+            work.store(q, 1);
         }
     }
 
@@ -9858,7 +9958,18 @@ private:
     void stage_wide_rows(int r, const int32_t* slots, const int32_t* positions, int rows) {
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (ranks[r].vmm_kv) {
-            for (int i = 0; i < rows; ++i) ensure_vmm_kv_rank(r, slots[i], positions[i] + 1);
+            // Wave-25K s32: Q8 rows are 512 bytes, so the first 2 MiB page
+            // covers all 36 ticks. Attribute first use and later page crossings
+            // separately from the cached bounds check between the two uploads.
+            auto* pr = prof_for_rank(r);
+            const double start = pr ? now_s() : 0;
+            bool grow = false;
+            for (int i = 0; i < rows; ++i) {
+                if (positions[i] < ranks[r].vmm_slot_committed[slots[i]]) continue;
+                grow = true;
+                ensure_vmm_kv_rank(r, slots[i], positions[i] + 1);
+            }
+            if (pr) pr->add_host(grow ? "wide_vmm_grow" : "wide_vmm_hit", (now_s() - start) * 1e3);
         }
 #endif
         const size_t bytes = sizeof(int32_t) * static_cast<size_t>(rows);
@@ -11366,6 +11477,7 @@ private:
                                              ? prof_wide_decode : prof_decode);
 
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
+        PleUringGuard plain_ring{ple_uring};
         bool async_ple_started = false;
         int ple_row_start = 0;
         if (prefetched) {
@@ -11376,7 +11488,15 @@ private:
         } else if (has_ple) {
             for (int r = 0; r < tp; ++r) sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
             const int n_ple_rows = B * cfg.ple_n_heads;
-            if (defer_ple_to_l0 && ple_pool.n_bg > 0 && (tp == 1 || B >= 16)) {
+            if (wide_ple_ring.use(ple_uring.enabled, defer_ple_to_l0, ple_vram_on)) {
+                // Submit once before rank work. Rank zero reaps at the same
+                // pre-PLE barrier as speculative prefetch, including TP peers.
+                plain_ring.armed = true;
+                auto* pr = prof_for_rank(0);
+                const double start = pr ? now_s() : 0;
+                ple_uring.submit_range(this, ple_rows_buf.data(), 0, n_ple_rows);
+                if (pr) pr->add_host("ple_uring_submit", (now_s() - start) * 1e3);
+            } else if (defer_ple_to_l0 && ple_pool.n_bg > 0 && (tp == 1 || B >= 16)) {
                 const bool use_pread_now = ple_use_pread;
                 // Wave-8J: page dedup + advice run per part in the workers (advise_ple_row_pages), not here.
                 const bool part_pages = ple_madvise && n_ple_rows > 16 && ple_owned_file != nullptr;
@@ -11397,7 +11517,7 @@ private:
         allreduce.run_parallel([&](int r) {
             {
                 ::b70::VerifyScope exact(exact_rows);
-                if (prefetched && prefetched->ring.armed) {
+                if (plain_ring.armed || (prefetched && prefetched->ring.armed)) {
                     // External gather hook runs on rank zero. TP peers wait at the
                     // trunk barrier and each upload the completed buffer there.
                     auto finish = [&]() {
@@ -11405,13 +11525,21 @@ private:
                         else finish_tp1_uring_ple_l0(size_t(B) * ple_emb_dim * sizeof(float), false);
                     };
                     run_trunk_layers_rank_impl(r, tokens, B, avg_pos, false, nullptr, true, false,
-                                               finish, slots, pos_arr, /*wide=*/true);
+                                               finish, slots, pos_arr, /*wide=*/true, 0, false,
+                                               /*retain_ple_upload=*/true);
                 } else {
                     run_trunk_layers_rank(r, tokens, B, avg_pos, /*save_snaps=*/false,
                                           has_ple ? ple_rows_buf.data() : nullptr, !async_ple_started,
                                           async_ple_started, slots, pos_arr, /*wide=*/true, ple_row_start);
                 }
             }
+            // A queue drain or in-order argmax readback covers all earlier
+            // uploads. Stale flags would wait again after the next token H2D
+            // (a full queue wait on discard_events queues).
+            auto uploads_done = [&] {
+                tok_ev_valid[r] = slot_ev_valid[r] = pos_ev_valid[r] = 0;
+                if (has_ple) ple_ev_valid[r] = 0;
+            };
             before_head(r);
             if (skip_head) {
                 // Wave-14A (#128 arm A): no row reads its next token. The trunk (and any blk.40 commit queued by
@@ -11420,7 +11548,7 @@ private:
                 allreduce.enqueue_p2p_timeout(r, devs[r].q);
                 devs[r].q.wait_and_throw();
                 allreduce.check_p2p_timeout(r);
-                if (has_ple) ple_ev_valid[r] = 0;
+                uploads_done();
                 return;
             }
             int32_t local_out[MAX_WIDE_SLOTS]{};
@@ -11428,12 +11556,14 @@ private:
                 ::b70::VerifyScope exact(exact_rows);
                 run_lm_head_argmax_rank(r, false, 0, B, local_out, true);
             }
-            if (has_ple && devs[r].q.is_in_order()) ple_ev_valid[r] = 0; // In-order queue synced at argmax -> PLE upload complete!
+            if (devs[r].q.is_in_order()) uploads_done();
             after_head(r, local_out);
             if (r == 0) {
                 std::memcpy(out_next_tokens, local_out, sizeof(int32_t) * static_cast<size_t>(B));
             }
         });
+        // Do not mutate armed while TP workers may still be reading it.
+        plain_ring.disarm();
         if (skip_head) std::fill_n(out_next_tokens, B, int32_t{-1});
         if (profile.owns) {
             for (int r = 0; r < tp; ++r) devs[r].q.wait_and_throw();
@@ -11668,7 +11798,7 @@ private:
                 auto& q = devs[r].q;
                 if (n_rec_layers > 0) {
                     q.memset(rk.d_conv_state_slab + slab * conv_snap_stride, 0, conv_snap_stride * sizeof(float));
-                    q.memset(rk.d_ssm_state_slab + slab * ssm_snap_stride, 0, ssm_snap_stride * sizeof(float));
+                    q.memset(ssm_at(rk.d_ssm_state_slab, slab * ssm_snap_stride), 0, ssm_snap_stride * ssm_bytes());
                 }
                 if (has_ple) {
                     for (int l = 0; l < n_trunk; ++l) {
