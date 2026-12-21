@@ -1523,6 +1523,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool unsloth_bal_m16_ = env_flag("B70_DSV41_UNSLOTH_BAL_M16", true);
     // Wave-25H: Balanced wide M = 17..32 runs [0,16) and [16,M) through the M16 / M8 kernels.
     bool bal_m16_chunk_ = env_flag("B70_DSV41_BAL_M16_CHUNK", true);
+    // Wave-25J: Balanced/Speed wide M = 17..32 runs wo_a as one fast_q8p FP16-XMX launch (Card-4 ABBA, W25I:
+    // 132 -> 92 us at M = 32) ahead of the 2xM16 wo_b. Never in Lossless (balanced_mode_ gates use_bal_m16).
+    bool bal_m32_fast_q8p_ = env_flag("B70_DSV41_BAL_M32_FAST_Q8P", true);
     bool unsloth_bal_decode_ = env_flag("B70_DSV41_UNSLOTH_BAL_DECODE", true);
     bool unsloth_bal_dec_v2_ = env_flag("B70_DSV41_UNSLOTH_BAL_DEC_V2", true);
     bool q8p_wqb_rope_dec_ = env_flag("B70_DSV41_Q8P_WQB_ROPE_DEC", false);
@@ -4389,6 +4392,15 @@ private:
     static bool for_wo_chunks(int M, Fn&& fn) {
         return M > 16 && M <= 32 && fn(0, 16) && fn(16, M - 16);
     }
+    // Wave-25J: one fast_q8p grouped wo_a launch over all M rows (the M >= 33 Balanced prefill kernel) in place of
+    // the two M16/M8 wo_a chunks. Requires the wide chunk gate, so Lossless and verify never take it.
+    bool can_wo_a_fast_m32(const DevWeight& a, const Rank& rk, int M) const {
+        using namespace dsv41_graph_detail;
+        return bal_m32_fast_q8p_ && balanced_mode_ && use_bal_m16_chunks(M) && fast_q8p_prefill_ &&
+               balanced_q8p_fp16_prefill_ && !verify_mode_on() && a.type == GGML_Q8_0_P &&
+               (size_t(kOLora) * a.row_bytes) % 64 == 0 &&
+               dsv41_fast::valid_q8p_gemm(a.ptr, rk.attn, rk.cat, kOLora, kOGroupIn, M, kQDim, kOCat, true, kOGroups);
+    }
     bool can_wo_chunks(sycl::queue& q, const DevWeight& a, const DevWeight& b, const Rank& rk, int M) const {
         using namespace dsv41_graph_detail;
         namespace m16 = dsv41_unsloth_bal_m16;
@@ -4399,14 +4411,15 @@ private:
             return false;
         const auto* xh = reinterpret_cast<const sycl::half*>(rk.attn);
         const auto* ch = reinterpret_cast<const sycl::half*>(rk.cat);
+        const bool fast_a = can_wo_a_fast_m32(a, rk, M);
         return for_wo_chunks(M, [&](int off, int n) {
             const auto* x = xh + size_t(off) * kQDim;
             const auto* c = ch + size_t(off) * kOCat;
             const float* y = rk.attn_out + size_t(off) * kEmbd;
             return n >= 9
-                ? m16::can_launch_q8p_strided_wo_a_m16_hf(q, a.type, a.ptr, nullptr, x, nullptr, c, n) &&
+                ? (fast_a || m16::can_launch_q8p_strided_wo_a_m16_hf(q, a.type, a.ptr, nullptr, x, nullptr, c, n)) &&
                   m16::can_launch_q8p_gemm_m16_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat)
-                : v3::can_launch_q8p_strided_wo_a_hf(q, a.type, a.ptr, x, nullptr, c, n) &&
+                : (fast_a || v3::can_launch_q8p_strided_wo_a_hf(q, a.type, a.ptr, x, nullptr, c, n)) &&
                   v3::can_launch_q8p_gemm_m8_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat);
         });
     }
@@ -4417,12 +4430,14 @@ private:
         namespace v3 = dsv41_unsloth_bal_v3;
         const auto* xh = reinterpret_cast<const sycl::half*>(rk.attn);
         auto* ch = reinterpret_cast<sycl::half*>(rk.cat);
-        const bool ok = for_wo_chunks(M, [&](int off, int n) {
+        const bool fast_a = can_wo_a_fast_m32(a, rk, M);
+        if (fast_a) dsv41_fast::launch_dsv41_q8p_fp16_grouped_wo_a(q, a.ptr, xh, ch, M);
+        const bool ok = (fast_a || for_wo_chunks(M, [&](int off, int n) {
             const auto* x = xh + size_t(off) * kQDim;
             auto* c = ch + size_t(off) * kOCat;
             return n >= 9 ? m16::try_launch_q8p_strided_wo_a_m16_hf(q, a.type, a.ptr, nullptr, x, nullptr, c, n)
                           : v3::try_launch_q8p_strided_wo_a_hf(q, a.type, a.ptr, x, nullptr, c, n);
-        }) && for_wo_chunks(M, [&](int off, int n) {
+        })) && for_wo_chunks(M, [&](int off, int n) {
             const auto* c = ch + size_t(off) * kOCat;
             float* y = rk.attn_out + size_t(off) * kEmbd;
             return n >= 9 ? m16::try_launch_q8p_gemm_m16_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat)
@@ -5198,13 +5213,21 @@ private:
         constexpr bool wqb_rope_q6k_eligible = false;
         constexpr bool qb_v6_only = false;
 #endif
-        auto* qr_p = (fast_q8p(M) && balanced_moe_dpas_ && !pack_q5k && !pack_q6k) ? p_cur_hf : p;
+        // Wave-25J: Balanced/Speed wide 17..32 rows run wq_b + RoPE as one fast_q8p FP16-XMX launch on the FP16
+        // qr (per-row positions; Card-4 ABBA, W25I: 176 -> 114 us at M = 32). Lossless never: use_bal_m16_chunks
+        // requires balanced_mode_.
+        const bool wqb_fast_m32 = bal_m32_fast_q8p_ && balanced_mode_ && use_bal_m16_chunks(M) && fast_q8p_prefill_ &&
+            balanced_q8p_fp16_prefill_ && q8p_pf_fast_ && !verify_mode_on() && !verify_tree_active_ &&
+            !pack_q5k && !pack_q6k && !qb_q5k && !qb_q6k && rk.tree_pos_dev && b.wq_b.type == GGML_Q8_0_P &&
+            dsv41_q8p_pf::can_launch_q8p_fp16_wqb_rope(
+                q, b.wq_b.ptr, p_cur_hf, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K);
+        auto* qr_p = ((fast_q8p(M) && balanced_moe_dpas_ && !pack_q5k && !pack_q6k) || wqb_fast_m32) ? p_cur_hf : p;
         const bool wqb_q8p_pf_rope = !wide_step_active_ && !verify_tree_active_ && q8p_pf_fast_ && qr_p && b.wq_b.type == GGML_Q8_0_P &&
             dsv41_q8p_pf::can_launch_q8p_fp16_wqb_rope(
                 q, b.wq_b.ptr, qr_p, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K);
-        const bool wqb_q8p_half = !wqb_q8p_pf_rope && qr_p && can_project_half(b.wq_b, qr_p, rk.q, M);
+        const bool wqb_q8p_half = !wqb_fast_m32 && !wqb_q8p_pf_rope && qr_p && can_project_half(b.wq_b, qr_p, rk.q, M);
         auto* qr_hf_out = (qb_q5k || qb_q6k) ? rk.q5k_hf
-                          : ((q8p_pf_fast_ && (wqb_q8p_pf_rope || wqb_q8p_half)) ? qr_p : nullptr);
+                          : ((q8p_pf_fast_ && (wqb_q8p_pf_rope || wqb_q8p_half || wqb_fast_m32)) ? qr_p : nullptr);
         auto* qr_sx_out = (qb_q5k && !qb_v6_only) ? rk.q5k_sx : nullptr;
         // Wave-22E: a DDTree verify passes the node positions (pos0 + depth[m]) to the fused RoPE kernels.
         const int32_t* tree_pos = (verify_tree_active_ || wide_step_active_) ? rk.tree_pos_dev : nullptr;
@@ -5281,15 +5304,31 @@ private:
                                                                                b.wq_b.N, b.wq_b.K, tp);
                 });
         };
-        const bool m16_rope = (bal_m16 &&
+        // Per-row cs table from tree_pos at rk.cat, then the M >= 33 prefill kernel over all M rows.
+        const auto launch_wqb_fast_m32 = [&]() -> bool {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+            return false;
+#else
+            if (!qkv_fused) dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, qr_p, size_t(M) * kQLora);
+            if (!dsv41_unsloth_bal::try_launch_rope_cs_table(q, rk.cat, pos0, M, b.ratio, tree_pos))
+                throw std::logic_error("DeepSeek41: validated fast M32 wq_b RoPE table declined");
+            namespace qpf = dsv41_q8p_pf::detail;
+            ::b70::prof_emit(q.parallel_for(qpf::grid<4>(b.wq_b.N, M), qpf::EsimdQ8PFp16WqbRopeKernel<4>{
+                {}, static_cast<const uint8_t*>(static_cast<const void*>(b.wq_b.ptr)), qr_p, rk.q, rk.cat,
+                b.wq_b.N, b.wq_b.K, M, 0u}));
+            return true;
+#endif
+        };
+        const bool fast_m32_rope = wqb_fast_m32 && launch_wqb_fast_m32();
+        const bool m16_rope = !fast_m32_rope && ((bal_m16 &&
             (m16::try_launch_q8p_wqb_rope_m16(
                  q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos) ||
              m16::try_launch_q6k_xmx_wqb_rope_m16(
                  q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos))) ||
             (use_bal_m16_chunks(M) &&
              ((b.wq_b.type == GGML_Q8_0_P && wqb_rope_chunks(true)) ||
-              (b.wq_b.type == GGML_Q6_K && wqb_rope_chunks(false))));
-        if (m16_rope || bal_wqb_q6k_xmx_rope || bal_wqb_q8p_dec_rope) {
+              (b.wq_b.type == GGML_Q6_K && wqb_rope_chunks(false)))));
+        if (fast_m32_rope || m16_rope || bal_wqb_q6k_xmx_rope || bal_wqb_q8p_dec_rope) {
             // Fused wq_b + RoPE already wrote rotated rk.q.
         } else if (wqb_rope_eligible) {
             // rk.cat is idle until project_attn_out and holds the [M, 64] RoPE table.

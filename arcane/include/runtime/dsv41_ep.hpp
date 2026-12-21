@@ -24,6 +24,7 @@
 //   B70_DSV41_EP_OVERLAP=0 restores waited dispatch and per-rank gather fences.
 //   B70_DSV41_EP_PREPACK_META=0 prepares peer metadata after the phase and activation waits.
 //   B70_DSV41_EP_EARLY_SLOTMAP=0 uploads large direct slot maps after the experts.
+//   B70_DSV41_EP_SLOTMAP192=1 passes 97..192 slots as an inline 192-slot map instead of a pageable upload (default 0).
 //   B70_DSV41_EP_PARALLEL_PULL=0 pairs each pull with its local expert submission.
 //   B70_DSV41_EP_PREFILL_PEER_FIRST=0 disables peer-first prepared dispatch at M >= 128
 //   unless B70_DSV41_EP_PEER_FIRST=1 explicitly requests it at every M.
@@ -576,6 +577,8 @@ inline void combine_dspark_ep6_slots_cpu(const float* slot_down_flat, const floa
 // Pure-scalar bit-packed slot table (zero C arrays -> private_size == 0) holding up to 96
 // (rank, hit_idx) entries encoded as (rank & 7u) | (hit_idx << 3).
 inline constexpr int kDirectCombineMaxSlots = 96;
+// Wave-25J: a second inline (kernel-argument) table covers 97..192 slots (M = 17..32 at top-6).
+inline constexpr int kDirectCombineMaxSlots192 = 192;
 inline constexpr int kGpuRouteMaxSlots = 36;
 inline constexpr uint16_t kEmptyDirectSlot = 0xFFFFu;
 
@@ -656,6 +659,7 @@ inline bool check_ep6_ptr_inputs(const Wire* const (&ptrs)[kEpRanks], const uint
 }  // namespace detail
 
 struct EpDirectSlotMap96 {
+    static constexpr int kSlots = kDirectCombineMaxSlots;
     uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
     uint64_t w8 = 0, w9 = 0, w10 = 0, w11 = 0, w12 = 0, w13 = 0, w14 = 0, w15 = 0;
     uint64_t w16 = 0, w17 = 0, w18 = 0, w19 = 0, w20 = 0, w21 = 0, w22 = 0, w23 = 0;
@@ -720,6 +724,28 @@ struct EpDirectSlotMap96 {
         return uint16_t((v >> ((idx & 3) * 16)) & 0xFFFFu);
     }
 };
+
+static_assert(sizeof(EpDirectSlotMap96) == 192 && alignof(EpDirectSlotMap96) == 8);
+
+// Wave-25J: 192-slot inline table (384 B by value, the byte layout of std::array<uint16_t, 192> on a little-endian
+// host). Two 96-slot halves keep the device read as the vetted select chain over uniform kernel-argument words, so
+// no slot is ever indexed dynamically out of private memory. Slot s holds the same encoding as the 96 map.
+struct EpDirectSlotMap192 {
+    static constexpr int kSlots = kDirectCombineMaxSlots192;
+    EpDirectSlotMap96 lo{}, hi{};
+
+    void set(int idx, uint16_t v) noexcept {
+        if (idx < 0 || idx >= kSlots) return;
+        if (idx < kDirectCombineMaxSlots) lo.set(idx, v);
+        else hi.set(idx - kDirectCombineMaxSlots, v);
+    }
+
+    [[gnu::always_inline]] uint16_t get(int idx) const noexcept {
+        return idx < kDirectCombineMaxSlots ? lo.get(idx) : hi.get(idx - kDirectCombineMaxSlots);
+    }
+};
+static_assert(sizeof(EpDirectSlotMap192) == sizeof(std::array<uint16_t, kDirectCombineMaxSlots192>) &&
+              alignof(EpDirectSlotMap192) == 8 && std::is_trivially_copyable_v<EpDirectSlotMap192>);
 
 // Device-resident per-rank route plan for small-M EP6 exchanges (M * TopK <= 36).
 // Holds both the grouped plan (for deepseek41_moe_hits.hpp) and raw (m, k) ordered
@@ -1225,6 +1251,30 @@ inline void build_direct_slot_map(const Plan& plan, size_t slots, uint16_t* map)
     });
 }
 
+// Wave-25J: 97..192 slots ride the 192-slot inline table when enabled (B70_DSV41_EP_SLOTMAP192, default 0),
+// so M = 17..32 never uploads a pageable map or drains the owner queue for it.
+inline constexpr bool epn_direct_inline_map192(size_t slots, bool enabled) noexcept {
+    return enabled && slots > static_cast<size_t>(kDirectCombineMaxSlots) &&
+           slots <= static_cast<size_t>(kDirectCombineMaxSlots192);
+}
+
+// Packs a plan into an inline map type (EpDirectSlotMap96 or EpDirectSlotMap192); unused slots stay zero.
+template <int TopK, class SlotMap, class Plan>
+inline SlotMap build_direct_slot_map_inline(const Plan& plan, size_t slots) {
+    if (slots > static_cast<size_t>(SlotMap::kSlots))
+        throw std::invalid_argument("build_direct_slot_map_inline: more slots than the inline map holds");
+    std::array<uint16_t, SlotMap::kSlots> flat{};
+    build_direct_slot_map<TopK>(plan, slots, flat.data());
+    SlotMap map{};
+    for (size_t s = 0; s < slots; ++s) map.set(int(s), flat[s]);
+    return map;
+}
+
+template <int TopK, class Plan>
+inline EpDirectSlotMap192 build_direct_slot_map192(const Plan& plan, size_t slots) {
+    return build_direct_slot_map_inline<TopK, EpDirectSlotMap192>(plan, slots);
+}
+
 template <int TopK, class Plan>
 inline EpDirectSlotMap96 build_direct_slot_map96(const Plan& plan, size_t slots) {
     if (!epn_direct_inline_map(slots)) throw std::invalid_argument("build_direct_slot_map96: more than 96 slots");
@@ -1526,13 +1576,13 @@ template <bool Vec4, class Wire>
 
 // Direct P2P EP6 combine: reads pre-weighted hit rows straight from each rank's IPC import/local
 // hit buffer and reduces in exact left-to-right FP32 order, eliminating owner-queue gather memcpys.
-template <int TopK, bool HasShexp, bool Vec4, bool HalfWire = false>
+template <int TopK, bool HasShexp, bool Vec4, bool HalfWire = false, class SlotMap = EpDirectSlotMap96>
 struct Dsv41EpDirectCombineKernel {
     using Wire = detail::EpWire<HalfWire>;
     const Wire *p0, *p1, *p2, *p3, *p4, *p5;
     const float* shexp;
     float* out;
-    EpDirectSlotMap96 slot_map;
+    SlotMap slot_map;
     size_t n_items;
     int D;
 
@@ -1565,15 +1615,16 @@ struct Dsv41EpDirectCombineKernel {
     }
 };
 
-template <int TopK, bool HalfWire = false>
+template <int TopK, bool HalfWire = false, class SlotMap = EpDirectSlotMap96>
 inline sycl::event launch_direct_combine(
     sycl::queue& q, const detail::EpWire<HalfWire>* p0, const detail::EpWire<HalfWire>* p1,
     const detail::EpWire<HalfWire>* p2, const detail::EpWire<HalfWire>* p3,
     const detail::EpWire<HalfWire>* p4, const detail::EpWire<HalfWire>* p5, const float* shexp,
-    float* out, const EpDirectSlotMap96& slot_map, int M, int D) {
+    float* out, const SlotMap& slot_map, int M, int D) {
     static_assert(TopK == kTopK || TopK == kDsparkTopK);
+    static_assert(std::is_same_v<SlotMap, EpDirectSlotMap96> || std::is_same_v<SlotMap, EpDirectSlotMap192>);
     detail::require(q.is_in_order(), "EP6 direct combine: queue must be in-order");
-    detail::require(M >= 1 && M <= kDirectCombineMaxSlots / TopK && D >= 1 && out,
+    detail::require(M >= 1 && M <= SlotMap::kSlots / TopK && D >= 1 && out,
                     "EP6 direct combine: invalid shape or null out");
     const size_t total = checked_mul(static_cast<size_t>(M), static_cast<size_t>(D), "EP6 direct combine overflow");
     const size_t bytes = checked_mul(total, sizeof(float), "EP6 direct combine byte overflow");
@@ -1603,7 +1654,7 @@ inline sycl::event launch_direct_combine(
     detail::require(n_items <= SIZE_MAX - (wg - 1), "EP6 direct combine: grid overflow");
     const sycl::nd_range<1> range{sycl::range<1>{(n_items + wg - 1) / wg * wg}, sycl::range<1>{wg}};
     auto launch = [&]<bool HasShexp, bool Vec4>() -> sycl::event {
-        return q.parallel_for(range, Dsv41EpDirectCombineKernel<TopK, HasShexp, Vec4, HalfWire>{
+        return q.parallel_for(range, Dsv41EpDirectCombineKernel<TopK, HasShexp, Vec4, HalfWire, SlotMap>{
             p0, p1, p2, p3, p4, p5, shexp, out, slot_map, n_items, D});
     };
     if (shexp && vec4) return launch.template operator()<true, true>();
@@ -2349,6 +2400,7 @@ public:
     bool overlap_enabled() const noexcept { return overlap_; }
     bool prepack_meta_enabled() const noexcept { return prepack_meta_; }
     bool early_slotmap_enabled() const noexcept { return early_slotmap_; }
+    bool slotmap192_enabled() const noexcept { return slotmap192_; }
     // Borrowed only while on_owner_ready submits work on the in-order owner queue.
     const sycl::half* active_owner_x_hf() const noexcept { return active_owner_x_hf_; }
     bool parallel_pull_enabled() const noexcept { return parallel_pull_; }
@@ -2733,7 +2785,7 @@ public:
                     }
                 }
                 last_exchange_was_gpu_ = false;
-            } else if (size_t(last_exchange_M_) * last_exchange_topk_ > kDirectCombineMaxSlots) {
+            } else if (last_exchange_map_large_) {
                 last_exchange_plan_ = detail::ep6_gather_plan_from_slots(
                     host_slot_map_.data(), last_exchange_M_, last_exchange_topk_);
             }
@@ -3039,7 +3091,9 @@ private:
                                                 : build_ep6_route_plan(host_ids, host_weights, M, place,
                                                                        skip_zero_weights);
         const size_t slots = static_cast<size_t>(M) * TopK;
-        const bool large = slots > kDirectCombineMaxSlots;
+        // Wave-25J: 97..192 slots use the 192-slot kernel-argument map instead of the pageable upload.
+        const bool inline192 = epn_direct_inline_map192(slots, slotmap192_);
+        const bool large = slots > kDirectCombineMaxSlots && !inline192;
         const bool can_direct = direct_combine_ && (!large || large_direct_combine_) &&
                                 ep6_direct_hits_readable(plan, owner_rank, peer_ok_[owner_rank]);
         const bool use_fp16_out = fp16_out_combine && can_direct;
@@ -3222,15 +3276,17 @@ private:
                         const auto* base = (r == owner_rank || !active(r)) ? own(owner_rank) : peer(owner_rank, r);
                         return reinterpret_cast<const Wire*>(base + off_hit_[ph]);
                     };
-                    if (!large) {
-                        EpDirectSlotMap96 slot_map{};
+                    const auto inline_combine = [&]<class SlotMap>() -> sycl::event {
+                        SlotMap slot_map{};
                         if (static_cast<size_t>(plan.total_hits()) < slots)
                             for (size_t s = 0; s < slots; ++s) slot_map.set(int(s), kEmptyDirectSlot);
                         pack_ep6_direct_slots<TopK>(plan, [&](int slot, uint16_t e) { slot_map.set(slot, e); });
-                        return launch_direct_combine<TopK, HalfWire>(
+                        return launch_direct_combine<TopK, HalfWire, SlotMap>(
                             qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3), ptr_for(4), ptr_for(5),
                             owner_shexp_dev, owner_out_dev, slot_map, M, kEmbd);
-                    }
+                    };
+                    if (inline192) return inline_combine.template operator()<EpDirectSlotMap192>();
+                    if (!large) return inline_combine.template operator()<EpDirectSlotMap96>();
                     return launch_direct_combine_ptr<TopK, HalfWire>(
                         qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3), ptr_for(4), ptr_for(5),
                         owner_shexp_dev, owner_out_dev, d_slot_map, host_slot_map_.data(), M, kEmbd, max_M_,
@@ -3249,6 +3305,7 @@ private:
                 // exchange invalidates last_exchange_owner_ before repacking.
                 // Avoid copying up to 3072 hits just for last_gather_dev().
                 if (!large) last_exchange_plan_ = plan;
+                last_exchange_map_large_ = large;
                 last_exchange_M_ = M;
                 last_exchange_owner_ = owner_rank;
                 last_exchange_topk_ = TopK;
@@ -3321,6 +3378,10 @@ private:
     const bool overlap_ = env_flag_on_default_true("B70_DSV41_EP_OVERLAP");
     const bool prepack_meta_ = env_flag_on_default_true("B70_DSV41_EP_PREPACK_META");
     const bool early_slotmap_ = env_flag_on_default_true("B70_DSV41_EP_EARLY_SLOTMAP");
+    // Wave-25J: B70_DSV41_EP_SLOTMAP192=1 opts 97..192 slots into the inline map. Default off: Card-4 isolated
+    // upload+combine (tests/test_w25j_dsv41_s32_ep_moe_gpu.cpp) measured 0.80-0.93x vs the pageable map (M = 32:
+    // 12.1 vs 10.0 us); 0-ULP and 0 spills, so it stays an engine-level A/B candidate.
+    const bool slotmap192_ = env_flag_with_fallback("B70_DSV41_EP_SLOTMAP192", false);
     // Wave-20J 6x B70 ablation: peer_first=1 regressed decode -2.0% by delaying rank-0 shared_expert.
     const bool peer_first_ = env_flag("B70_DSV41_EP_PEER_FIRST", false);
     const bool prefill_peer_first_ = env_flag_on_default_true("B70_DSV41_EP_PREFILL_PEER_FIRST");
@@ -3373,6 +3434,7 @@ private:
     int ex_phase_ = 1;
     int last_exchange_phase_ = 0;
     Ep6RoutePlan last_exchange_plan_{};
+    bool last_exchange_map_large_ = false;  // last direct combine read the pageable host_slot_map_
     int last_exchange_owner_ = -1;
     int last_exchange_topk_ = kTopK;
     int last_exchange_M_ = 0;

@@ -28,6 +28,23 @@ struct MoeBatch {
         return wide && !speculative && rows > 8 && rows <= 32 && rows <= slots;
     }
 
+    constexpr bool exact_decode(QualityMode mode, bool xebit4, int tp) const noexcept {
+        return plain() && rows >= 16 && xebit4 && tp == 1 && mode == QualityMode::Lossless;
+    }
+
+    constexpr bool fast_hc(bool enabled, QualityMode mode, bool q8_kv, int tp, bool xebit4,
+                           bool in_order, int capacity, int emb, int streams, int rank) const noexcept {
+        return plain() && rows >= 16 && enabled && mode == QualityMode::Balanced && q8_kv &&
+               tp == 1 && xebit4 && in_order && rows <= capacity &&
+               emb == 2048 && streams == 4 && rank == 256;
+    }
+
+    static constexpr bool rotation_matches(int seed, int weight_seed, int block, int global_k,
+                                           int offset, int k, int n) noexcept {
+        return seed == weight_seed && block == 128 && global_k == 2048 && offset == 0 &&
+               k == 2048 && n >= 16 && n % 16 == 0;
+    }
+
     // Grouping packs activations to FP16. Check the live mode and keep the
     // FP32 path for short batches where the grouping cost dominates.
     constexpr bool grouped(bool enabled, QualityMode mode, bool q8_kv, int tp,
@@ -1347,6 +1364,8 @@ public:
     const bool wide_fast_b32 = env_flag("B70_QWEN4_WIDE_FAST_B32", true) &&
                                env_flag("B70_XMX_PREFILL", true) && env_flag("B70_MOE_XMX", true);
 #endif
+    // Keep Wave-25I grouping's default. One-plane HC requires an explicit opt-in.
+    const bool wide_hc_b32 = wide_fast_b32 && env_flag("B70_QWEN4_WIDE_FAST_B32", false);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
     bool in_prefill_chunk = false;   // Wave-8G: short/tail prefill chunks (M <= 8) stay FP32
@@ -6586,6 +6605,31 @@ private:
         prof_emit(xebit4_dpas_m8::launch(q, w.ptr, rot, out, n, k, M));
     }
 
+    bool fast_wide_hc(const sycl::queue& q, int M, bool wide, bool wide_mtp = false) const {
+        if (!wide || !wide_hc_b32) return false;
+        const qwen4_wide::MoeBatch batch{wide_slots, M, wide, wide_mtp || wide_spec_layout() || ::b70::verify_mode_on()};
+        return batch.fast_hc(wide_hc_b32, quality_mode, q8_kv, tp,
+            cfg.is_xebit4_hf, q.is_in_order(), prefill_mb_cap, cfg.n_embd, hc, hc_lr);
+    }
+
+    static bool aligned_hc(const void* p) {
+        return p && (reinterpret_cast<uintptr_t>(p) & 63u) == 0;
+    }
+
+    static bool wide_hc_weights(const HCWeights& hw, bool inject) {
+        const auto& down = inject ? hw.down_inject : hw.down;
+        return hw.fused_down_inject == inject && down.type == GGML_Q8_0_P && hw.up.type == GGML_Q8_0_P &&
+               down.K == 8192 && down.N == (inject ? 260 : 256) && hw.up.K == 256 && hw.up.N == 8192 &&
+               !down.dense_dpas_repacked && !hw.up.dense_dpas_repacked && aligned_hc(down.ptr) && aligned_hc(hw.up.ptr);
+    }
+
+    bool wide_rot_consumer(const DevWeight& w) const {
+        if (!aligned_hc(w.ptr) || w.type != GGML_XEBIT4 || cfg.had_block != 128) return false;
+        const auto meta = XeBit4MetaRegistry::instance().get(w.ptr, w.K);
+        return qwen4_wide::MoeBatch::rotation_matches(cfg.had_seed, meta.had_seed, meta.had_block,
+                                                      meta.had_k_global, meta.had_k_off, w.K, w.N);
+    }
+
     CurPack run_hc_mix_rank(int r, const float* x_hc, const HCWeights& hw, int M, bool want_inject,
                          const char* prof_override = nullptr, bool skip_norm = false,
                          bool reuse_xn_p = false, bool emit_cur_fp16 = false,
@@ -6616,7 +6660,11 @@ private:
         // hc_up family as M >= 64 (one launch on reused P1 instead of split_x + exact-split GEMM).
         const uint32_t lo_src_type = (want_inject && hw.fused_down_inject) ? hw.down_inject.type : hw.down.type;
         const bool up_p1_type_match = (lo_src_type == GGML_BF16) == (hw.up.type == GGML_BF16);
-        const bool want_up_p1 = (!wide) && xmx_prefill_on && (Md >= 33) && (up_q8_ok || up_bf16_ok) && up_p1_type_match;
+        const bool wide_p1 = !full_rows && fast_wide_hc(q, M, wide, wide_mtp) && wide_hc_weights(hw, want_inject) &&
+            aligned_hc(hc_xn) && aligned_hc(rk.d_hc_lo) && aligned_hc(rk.d_hc_gate) && aligned_hc(cur_out) &&
+            (!want_inject || aligned_hc(hc_inj));
+        const bool want_up_p1 = wide_p1 ||
+            (!wide && xmx_prefill_on && Md >= 33 && (up_q8_ok || up_bf16_ok) && up_p1_type_match);
         bool up_p1_ready = false;
 
         if (!skip_norm) {
@@ -6665,6 +6713,14 @@ private:
             return rot ? CurPack::xebit_rotated : CurPack::none;
         }
         auto down_xmx = [&](const DevWeight& weight, float* inject, bool emit_lo) {
+            if (wide_p1) {
+                // The generic wrapper drops both pack flags below 33. Its typed
+                // Q8P kernel supports 16-row tiles with guarded tails, K % (8*256)
+                // == 0 and reserves at least 32*256 halves for SiLU at offset 0.
+                launch_hc_down_inject_silu_xmx_typed<GGML_Q8_0_P, 2, 4, true>(
+                    q, weight.ptr, hc_xn, rk.d_hc_lo, inject, hc_lr, hc, hc_dim, M, 8, reuse_xn_p, emit_lo);
+                return;
+            }
             if (!full_rows) {
                 launch_hc_down_inject_silu_xmx(q, weight.type, weight.ptr, hc_xn, rk.d_hc_lo, inject,
                                                hc_lr, hc, hc_dim, M, reuse_xn_p, emit_lo, !wide);
@@ -6807,7 +6863,12 @@ private:
             }
             {
                 ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
-                if (!wide && Md >= 33) {
+                if (wide_p1 && up_p1_ready) {
+                    // Same in-order queue, no intervening scratch user. K=256,
+                    // Mpad<=32, one plane. Acquiring this smaller P cannot grow it.
+                    launch_gemm_xmx_dpas<GGML_Q8_0_P, 2, 4, true>(
+                        q, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, nullptr, false, true);
+                } else if (!wide && Md >= 33) {
                     const bool reuse_lo_p = up_p1_ready && (hw.up.type != GGML_BF16);
                     launch_gemm_normed_xmx(q, hw.up, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, reuse_lo_p, nullptr, false, true);
                 } else {
@@ -8382,7 +8443,10 @@ private:
                 shexp_gu_done = true;
                 shexp_dpas = args;
             };
-            if (lw.has_shexp && !wide && Md >= 33 && can_reuse_cur(cur_pack, lw.w_gate_shexp.type)) {
+            // Plain wide only emits this pack for matching fused XeBit4 shared
+            // and routed gates. Read it before MoE down can overwrite scratch.
+            const bool wide_rot = cur_pack == CurPack::xebit_rotated && fast_wide_hc(q, M, wide, wide_mtp);
+            if (lw.has_shexp && ((!wide && Md >= 33) || wide_rot) && can_reuse_cur(cur_pack, lw.w_gate_shexp.type)) {
                 const int sff = lw.fused_shexp_gu ? (lw.w_gate_shexp.N / 2) : lw.w_gate_shexp.N;
                 if (lw.w_gate_shexp.type == GGML_BF16 && (lw.fused_shexp_gu || lw.w_up_shexp.type == GGML_BF16) &&
                     (cfg.n_embd >= 1024) && ((cfg.n_embd % 1024) == 0)) {
@@ -8619,13 +8683,13 @@ private:
             } else if (wide_xe) {
                 // One GPU grouping plan for both stages. Each tile shares the expert
                 // across up to eight pairs, then reduces in the original top-k order.
-                // Plain wide HC did not produce a reusable rotation.
+                // The BF16 router does not touch the XeBit4 rotation pool.
                 if (batch.grouped(wide_fast_b32, quality_mode, q8_kv, tp, cfg.n_embd, l_ff,
                                   cfg.expert_count, eff_top_k) && q.is_in_order()) {
                     ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
                     launch_moe_ffn_xebit4_xmx(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
                         rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, p_out,
-                        M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count, false);
+                        M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count, wide_rot);
                 } else {
                     // Same two calls as launch_moe_ffn(exact_fp32=true), with separate
                     // event sinks so the control and Lossless have comparable buckets.
@@ -10456,6 +10520,10 @@ private:
         const bool defer_ple_to_l0 = can_defer_ple_to_l0();
         const int ple_wait_layer = first_ple_layer_ - 1;
         const bool decode_hc = !wide || (wide_spec_layout() && ::b70::verify_mode_on());
+        const bool fast_hc = fast_wide_hc(q, M, wide);
+        const qwen4_wide::MoeBatch batch{wide_slots, M, wide, wide_spec_layout() || ::b70::verify_mode_on()};
+        const bool wide_fwht = fast_hc && aligned_hc(rk.d_hc_xn) && aligned_hc(rk.d_hc_gate) &&
+                               aligned_hc(rk.d_cur) && cfg.had_block == 128;
 
         if (has_ple && !async_ple_inflight && !defer_ple_to_l0) {
             sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
@@ -10550,13 +10618,20 @@ private:
         };
         auto acquire_hc_xn_p = [&](const HCWeights& next_hw) -> HcXnScratchFlat {
             HcXnScratchFlat out;
-            if (wide || sp_m < 33 || cfg.n_embd != 2048) return out;
+            // Only the vectorized E=2048 combine kernel writes the FP16 copy.
+            // Reserve the full 32-row input so the following typed down cannot
+            // reallocate P, including partial tiles. PLE breaks this handoff.
+            if (wide) {
+                if (!fast_hc || !wide_hc_weights(next_hw, true) || !aligned_hc(res) ||
+                    !aligned_hc(rk.d_partial) || !aligned_hc(next_hw.norm) || !aligned_hc(xn)) return out;
+            } else if (sp_m < 33 || cfg.n_embd != 2048) return out;
             const uint32_t wt = next_hw.fused_down_inject ? next_hw.down_inject.type : next_hw.down.type;
             if (wt == GGML_Q8_0_P || wt == GGML_Q8_0) {
                 const size_t mpad32 = static_cast<size_t>(((sp_m + 31) / 32) * 32);
                 sycl::ext::oneapi::bfloat16* dP = nullptr;
                 float* dSX = nullptr;
                 xmx_scratch_pool().acquire(q, mpad32 * static_cast<size_t>(hc_dim), 0, dP, dSX);
+                if (wide && !aligned_hc(dP)) return out;
                 out.fp16 = reinterpret_cast<sycl::half*>(dP);
             } else if (wt == GGML_BF16 && ((M % 32) == 0)) {
                 const size_t plane = static_cast<size_t>(sp_m) * static_cast<size_t>(hc_dim);
@@ -10635,7 +10710,14 @@ private:
                 attn_xn_p_ready = false;
             }
 
-            const CurPack attn_cur_p_ready = mix(lw.hc_attn, attn_norm_done, attn_xn_p_ready, decode_hc);
+            // These XeBit4 projections already read one FP16 plane at M>=8.
+            // Fuse just their common signed FWHT into the gated mean. Plain
+            // wide QSA skips the indexer, so no projection intervenes.
+            const bool rotate_attn = wide_fwht && (lw.is_recurrent
+                ? lw.fused_qkv_z && lw.wqkv_z.N == conv_dim_loc + v_dim_loc && wide_rot_consumer(lw.wqkv_z)
+                : lw.wq.N == 2 * h_local * cfg.head_dim && lw.wk.N == kv_local * cfg.head_dim &&
+                  lw.wv.N == lw.wk.N && wide_rot_consumer(lw.wq) && wide_rot_consumer(lw.wk) && wide_rot_consumer(lw.wv));
+            const CurPack attn_cur_p_ready = mix(lw.hc_attn, attn_norm_done, attn_xn_p_ready, decode_hc || rotate_attn);
             attn_norm_done = false;
             attn_xn_p_ready = false;
             // Wave-8B DFlash-2 tap: layer target+1's attention-mix input is the hidden state layer `target` produced.
@@ -10688,7 +10770,17 @@ private:
                                                 ffn_p.fp16, ffn_p.bf16, ffn_p.bf16_plane);
             }
 
-            const CurPack ffn_cur_p_ready = mix(lw.hc_ffn, true, ffn_xn_p_ready, decode_hc && lw.has_shexp);
+            // HC writes [32,2048] halves, including zero padding. The shared
+            // GEMM borrows those rows, then grouped MoE gathers into its own
+            // pair scratch (E % 64 == 0). Both must use the same sign slice.
+            const bool rotate_ffn = wide_fwht && lw.is_moe && lw.fused_moe_gu && lw.has_shexp &&
+                lw.fused_shexp_gu && lw.w_router.type == GGML_BF16 && lw.w_down_exps.type == GGML_XEBIT4 &&
+                batch.grouped(wide_fast_b32, quality_mode, q8_kv, tp, cfg.n_embd, lw.moe_ff_loc,
+                              cfg.expert_count, moe_top_k()) &&
+                lw.w_gate_exps.N == 2 * lw.moe_ff_loc && lw.w_gate_shexp.N <= 2 * shexp_ff &&
+                wide_rot_consumer(lw.w_gate_exps) && wide_rot_consumer(lw.w_gate_shexp);
+            const CurPack ffn_cur_p_ready = mix(lw.hc_ffn, true, ffn_xn_p_ready,
+                                               (decode_hc && lw.has_shexp) || rotate_ffn);
             run_ffn_block_rank(r, lw, M, nullptr, ffn_cur_p_ready, nullptr, wide);
 
             const bool defer_l0_inline_tp = (l == ple_wait_layer) && defer_ple_to_l0 && (tp > 1) && !async_ple_inflight && (ple_rows != nullptr);
@@ -11297,9 +11389,14 @@ private:
             }
         }
 
+        // Plain XeBit4 decode also needs serial arithmetic in Lossless. The prefill
+        // family rounds FWHT to half and switches to cooperative K splits at 17
+        // rows. Keep the real slot count and use the existing exact row chunks.
+        const qwen4_wide::MoeBatch batch{wide_slots, B, true, wide_spec_layout()};
+        const bool exact_rows = wide_spec_layout() || batch.exact_decode(quality_mode, cfg.is_xebit4_hf, tp);
         allreduce.run_parallel([&](int r) {
             {
-                ::b70::VerifyScope exact(wide_spec_layout());
+                ::b70::VerifyScope exact(exact_rows);
                 if (prefetched && prefetched->ring.armed) {
                     // External gather hook runs on rank zero. TP peers wait at the
                     // trunk barrier and each upload the completed buffer there.
@@ -11328,7 +11425,7 @@ private:
             }
             int32_t local_out[MAX_WIDE_SLOTS]{};
             {
-                ::b70::VerifyScope exact(wide_spec_layout());
+                ::b70::VerifyScope exact(exact_rows);
                 run_lm_head_argmax_rank(r, false, 0, B, local_out, true);
             }
             if (has_ple && devs[r].q.is_in_order()) ple_ev_valid[r] = 0; // In-order queue synced at argmax -> PLE upload complete!

@@ -1,0 +1,1928 @@
+{
+  "wave": "Wave-25J",
+  "generated_utc": "2026-12-21T17:14:02Z",
+  "engine_sha256": "141cdcfba032709adb2390ec2f54eb9528c5246717ea49345c2e14467ba00ee3",
+  "tus_compiled": [
+    "qwen4_tu.o",
+    "mla_moe_tu.o"
+  ],
+  "tus_reused": 6,
+  "ze_info_audit": "images=61 kernels=4856 (+16) spills=6 private_kernels=21 thread_buffer_kernels=33 new_or_changed=[]",
+  "gates": {
+    "carbon_pro_audit": "44fa8874 CLEAN (0 P0, 0 P1, 6 minor P2/scope notes)",
+    "host_tests": [
+      "test_tu_decoupling.py (2/2 OK)",
+      "W25J_SLOTMAP192_CPU_PASS checks=516",
+      "W25J_QWEN4_WIDE_B32_CPU_PASS cases=228096",
+      "W25I_QWEN4_WIDE_DECODE_CPU_PASS cases=270336",
+      "W25H_DSV41_S32_CPU_PASS args=550 sizing=769 slicing=2128",
+      "W25H_QWEN4_WIDE_PLE_CPU_PASS cases=10202",
+      "W25D_DSV41_WIDE_CPU_PASS"
+    ],
+    "dsv41_s32_lossless_parity_slotmap192": "DSV41_W25J_S32_LOSSLESS_0ULP_PASS (slot 0 == seq0 16/16, slot 15 == seq1 16/16, slot 16 == seq2 1/1, slot 31 == seq3 1/1)",
+    "dsv41_s32_balanced_3arm_ab": {
+      "arm0_w25i_base": {
+        "fast_q8p": 0,
+        "slotmap192": 0,
+        "decode_med_ms": 70.43,
+        "agg_tok_s": 454.4,
+        "forward_s": 6.372,
+        "qkv_proj_s": 0.812075,
+        "mla_attn_s": 0.274707,
+        "wo_ab_s": 1.097379,
+        "ep_moe_s": 2.439874,
+        "dispatch_enq_s": 1.158,
+        "experts_wait_s": 1.495,
+        "combine_s": 0.008
+      },
+      "arm1_fast_q8p": {
+        "fast_q8p": 1,
+        "slotmap192": 0,
+        "decode_med_ms": 67.33,
+        "agg_tok_s": 475.3,
+        "forward_s": 6.239,
+        "qkv_proj_s": 0.760202,
+        "mla_attn_s": 0.243273,
+        "wo_ab_s": 1.066119,
+        "ep_moe_s": 2.4295,
+        "dispatch_enq_s": 1.148,
+        "experts_wait_s": 1.497,
+        "combine_s": 0.008
+      },
+      "arm2_both": {
+        "fast_q8p": 1,
+        "slotmap192": 1,
+        "decode_med_ms": 67.65,
+        "agg_tok_s": 473.0,
+        "forward_s": 6.577,
+        "qkv_proj_s": 0.791426,
+        "mla_attn_s": 0.280537,
+        "wo_ab_s": 1.065288,
+        "ep_moe_s": 2.560374,
+        "dispatch_enq_s": 1.278,
+        "experts_wait_s": 1.495,
+        "combine_s": 0.012
+      }
+    },
+    "dsv41_card4_slotmap192_abba": "0.80-0.93x vs pageable map (M=32: 12.1 vs 9.9-10.1 us), 12/12 bit-exact, 0 spills -> kept default off",
+    "dsv41_deferred_deliverable2": "4-format s32 EP MoE kernel tuning (IQ2_XXS/IQ1_M/IQ1_S/IQ2_XS RC=2/non-SLM/inline meta) deferred to Wave-25K",
+    "qwen4_s16_lossless_f16_ctx16384": "WIDE_PARITY exact_slots=16/16 (144/144, 100.00%) [EXACT PASS] | 498.00 agg tok/s | 32.13 ms/step | VRAM=19.74 GiB",
+    "qwen4_s32_lossless_f16_ctx8192": "WIDE_PARITY exact_slots=32/32 (288/288, 100.00%) [EXACT PASS] | 532.29 agg tok/s | 60.12 ms/step | VRAM=20.74 GiB (slot=4 FIXED!)",
+    "qwen4_card0_fast_b32_ab_prof0_neo2644": {
+      "s16": {
+        "0": 491.36,
+        "unset": 513.23,
+        "1": 531.28,
+        "ms_per_step": [
+          32.56,
+          31.18,
+          30.12
+        ],
+        "parity": [
+          "97/144 (7/16)",
+          "113/144 (8/16)",
+          "93/144 (5/16)"
+        ]
+      },
+      "s32": {
+        "0": 623.58,
+        "unset": 729.83,
+        "1": 751.0,
+        "ms_per_step": [
+          51.32,
+          43.85,
+          42.61
+        ],
+        "parity": [
+          "217/288 (18/32)",
+          "223/288 (18/32)",
+          "227/288 (18/32)"
+        ]
+      }
+    },
+    "qwen4_card0_wide_decode_prof_neo2644": {
+      "wall_ms": [
+        49.012,
+        47.367
+      ],
+      "gpu_busy_ms": [
+        38.529,
+        37.267
+      ],
+      "launches_per_step": [
+        1677.0,
+        1398.0
+      ],
+      "hc_down_inject_ms": [
+        2.539,
+        1.925
+      ],
+      "hc_up_ms": [
+        1.338,
+        0.836
+      ],
+      "shexp_gate_up_ms": [
+        0.551,
+        0.386
+      ],
+      "hc_pre_mean_ms": [
+        0.438,
+        0.337
+      ],
+      "gdn_qkv_gate_ms": [
+        1.392,
+        1.302
+      ],
+      "qsa_qkv_ms": [
+        0.492,
+        0.462
+      ],
+      "gdn_fused_ms_neo2644_vs_sysl0": [
+        9.82,
+        7.731
+      ]
+    }
+  },
+  "showcase_env_notes": {
+    "dsv41": "default (B70_DSV41_BAL_M32_FAST_Q8P=1, B70_DSV41_EP_SLOTMAP192=0)",
+    "qwen4": "B70_WIDE_SLOT_CTX unset (auto-propagated); explicit --server-env B70_QWEN4_WIDE_FAST_B32=1 (wide_hc_b32 opt-in)"
+  },
+  "configs_count": 6,
+  "cells_count": 16,
+  "total_errors": 0,
+  "earlyoom_kills": 0,
+  "total_new_gpu_faults": 0,
+  "runs": {
+    "dsv41_iq2_1x6_s32_balanced_2k": {
+      "meta": {
+        "label": "dsv41_iq2_1x6_s32_balanced_2k",
+        "preset": "deepseek41-iq2",
+        "model_name": "deepseek41-iq2",
+        "topology": "1x6",
+        "slots": 32,
+        "mode": "balanced",
+        "kv": "f16",
+        "drafter": "none",
+        "ctx": 16384,
+        "arch": "deepseek41",
+        "vram_loaded_gib_per_card": {
+          "0": 27.197,
+          "1": 26.582,
+          "2": 26.763,
+          "3": 27.229,
+          "4": 27.03,
+          "5": 27.451
+        },
+        "vram_max_gib": 27.485,
+        "fault_probe_available": true,
+        "run_gpu_fault_lines": [],
+        "server_died_early": false,
+        "server_env_overrides": {},
+        "server_cmd": [
+          "/usr/bin/python3",
+          "-B",
+          "/home/steve/b70-optimization-lab/arcane/serve/universal_server.py",
+          "--engine-bin",
+          "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+          "--model",
+          "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+          "--model-name",
+          "deepseek41-iq2",
+          "--replica-cards",
+          "0,1,2,3,4,5",
+          "--replicas",
+          "1",
+          "--ctx",
+          "16384",
+          "--slots",
+          "32",
+          "--mode",
+          "balanced",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "42607",
+          "--max-in-flight",
+          "256",
+          "--kv",
+          "f16",
+          "--ple",
+          "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+          "--mtp",
+          "0"
+        ],
+        "timestamp_utc": "2026-12-21T17:01:29Z"
+      },
+      "total_new_gpu_faults": 0,
+      "cells": [
+        {
+          "workload": "independent",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 16,
+          "requests_total": 16,
+          "requests_ok": 16,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 39.7313,
+          "prompt_tokens_sum": 28937,
+          "prompt_tokens_avg": 1808.6,
+          "cached_tokens_sum": 0,
+          "completion_tokens_sum": 4096,
+          "agg_output_tok_s": 103.09,
+          "steady_decode_tok_s": 153.25,
+          "agg_prefill_tok_s": 1138.46,
+          "uncached_prefill_tok_s": 1138.46,
+          "prefix_cache_hit_pct": 0.0,
+          "prefix_cache_hit_tok_s": 0.0,
+          "tasks_per_min": 24.16,
+          "ttft_p50_ms": 22550.88,
+          "ttft_p95_ms": 25221.62,
+          "itl_p50_ms": 56.96,
+          "itl_p95_ms": 58.4,
+          "e2e_p50_ms": 39466.29,
+          "e2e_p95_ms": 39706.03,
+          "prime_ttft_ms": null,
+          "prime_prompt_tokens": null,
+          "replica_request_dist": {
+            "0": 16
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 350,
+              "wide_chunk_steps": 64,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 4096,
+              "wide_prefill_positions": 28937,
+              "requests_delta": 16,
+              "tokens_delta": 4096,
+              "max_batch_seen": 16
+            },
+            "per_replica": {
+              "0": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 350,
+                "wide_chunk_steps": 64,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 27.238,
+            "1": 26.622,
+            "2": 26.803,
+            "3": 27.269,
+            "4": 27.067,
+            "5": 27.485
+          },
+          "vram_max_gib": 27.485,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        },
+        {
+          "workload": "independent",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 32,
+          "requests_total": 32,
+          "requests_ok": 32,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 75.4115,
+          "prompt_tokens_sum": 59085,
+          "prompt_tokens_avg": 1846.4,
+          "cached_tokens_sum": 0,
+          "completion_tokens_sum": 8192,
+          "agg_output_tok_s": 108.63,
+          "steady_decode_tok_s": 165.11,
+          "agg_prefill_tok_s": 1125.65,
+          "uncached_prefill_tok_s": 1125.65,
+          "prefix_cache_hit_pct": 0.0,
+          "prefix_cache_hit_tok_s": 0.0,
+          "tasks_per_min": 25.46,
+          "ttft_p50_ms": 48229.72,
+          "ttft_p95_ms": 52204.47,
+          "itl_p50_ms": 93.81,
+          "itl_p95_ms": 244.88,
+          "e2e_p50_ms": 74762.91,
+          "e2e_p95_ms": 75365.6,
+          "prime_ttft_ms": null,
+          "prime_prompt_tokens": null,
+          "replica_request_dist": {
+            "0": 32
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 453,
+              "wide_chunk_steps": 132,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 8192,
+              "wide_prefill_positions": 59085,
+              "requests_delta": 32,
+              "tokens_delta": 8192,
+              "max_batch_seen": 32
+            },
+            "per_replica": {
+              "0": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 453,
+                "wide_chunk_steps": 132,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 27.241,
+            "1": 26.625,
+            "2": 26.806,
+            "3": 27.272,
+            "4": 27.067,
+            "5": 27.485
+          },
+          "vram_max_gib": 27.485,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        },
+        {
+          "workload": "independent",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 64,
+          "requests_total": 64,
+          "requests_ok": 64,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 151.6888,
+          "prompt_tokens_sum": 119508,
+          "prompt_tokens_avg": 1867.3,
+          "cached_tokens_sum": 0,
+          "completion_tokens_sum": 16375,
+          "agg_output_tok_s": 107.95,
+          "steady_decode_tok_s": 144.08,
+          "agg_prefill_tok_s": 925.66,
+          "uncached_prefill_tok_s": 925.66,
+          "prefix_cache_hit_pct": 0.0,
+          "prefix_cache_hit_tok_s": 0.0,
+          "tasks_per_min": 25.31,
+          "ttft_p50_ms": 69754.03,
+          "ttft_p95_ms": 128036.06,
+          "itl_p50_ms": 93.95,
+          "itl_p95_ms": 459.54,
+          "e2e_p50_ms": 115854.31,
+          "e2e_p95_ms": 151583.55,
+          "prime_ttft_ms": null,
+          "prime_prompt_tokens": null,
+          "replica_request_dist": {
+            "0": 64
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 909,
+              "wide_chunk_steps": 265,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 16375,
+              "wide_prefill_positions": 119508,
+              "requests_delta": 64,
+              "tokens_delta": 16375,
+              "max_batch_seen": 32
+            },
+            "per_replica": {
+              "0": {
+                "requests": 64,
+                "tokens": 16375,
+                "wide_steps": 909,
+                "wide_chunk_steps": 265,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 27.241,
+            "1": 26.625,
+            "2": 26.806,
+            "3": 27.272,
+            "4": 27.067,
+            "5": 27.485
+          },
+          "vram_max_gib": 27.485,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        },
+        {
+          "workload": "shared_prefix",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 16,
+          "requests_total": 16,
+          "requests_ok": 16,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 19.9577,
+          "prompt_tokens_sum": 24269,
+          "prompt_tokens_avg": 1516.8,
+          "cached_tokens_sum": 19800,
+          "completion_tokens_sum": 4079,
+          "agg_output_tok_s": 204.38,
+          "steady_decode_tok_s": 219.1,
+          "agg_prefill_tok_s": 4180.22,
+          "uncached_prefill_tok_s": 769.76,
+          "prefix_cache_hit_pct": 81.59,
+          "prefix_cache_hit_tok_s": 3410.45,
+          "tasks_per_min": 48.1,
+          "ttft_p50_ms": 3578.4,
+          "ttft_p95_ms": 5558.08,
+          "itl_p50_ms": 56.28,
+          "itl_p95_ms": 57.75,
+          "e2e_p50_ms": 19715.66,
+          "e2e_p95_ms": 19936.63,
+          "prime_ttft_ms": 1365.66,
+          "prime_prompt_tokens": 1522,
+          "replica_request_dist": {
+            "0": 16
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 289,
+              "wide_chunk_steps": 19,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 4079,
+              "wide_prefill_positions": 4469,
+              "requests_delta": 16,
+              "tokens_delta": 4079,
+              "max_batch_seen": 32
+            },
+            "per_replica": {
+              "0": {
+                "requests": 16,
+                "tokens": 4079,
+                "wide_steps": 289,
+                "wide_chunk_steps": 19,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 27.241,
+            "1": 26.625,
+            "2": 26.806,
+            "3": 27.272,
+            "4": 27.067,
+            "5": 27.485
+          },
+          "vram_max_gib": 27.485,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        },
+        {
+          "workload": "shared_prefix",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 32,
+          "requests_total": 32,
+          "requests_ok": 32,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 33.805,
+          "prompt_tokens_sum": 50020,
+          "prompt_tokens_avg": 1563.1,
+          "cached_tokens_sum": 42253,
+          "completion_tokens_sum": 7954,
+          "agg_output_tok_s": 235.29,
+          "steady_decode_tok_s": 244.8,
+          "agg_prefill_tok_s": 4441.7,
+          "uncached_prefill_tok_s": 689.7,
+          "prefix_cache_hit_pct": 84.47,
+          "prefix_cache_hit_tok_s": 3752.0,
+          "tasks_per_min": 56.8,
+          "ttft_p50_ms": 6102.64,
+          "ttft_p95_ms": 10758.77,
+          "itl_p50_ms": 92.31,
+          "itl_p95_ms": 318.14,
+          "e2e_p50_ms": 33075.92,
+          "e2e_p95_ms": 33740.52,
+          "prime_ttft_ms": 1375.57,
+          "prime_prompt_tokens": 1528,
+          "replica_request_dist": {
+            "0": 32
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 321,
+              "wide_chunk_steps": 35,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 7954,
+              "wide_prefill_positions": 7767,
+              "requests_delta": 32,
+              "tokens_delta": 7954,
+              "max_batch_seen": 32
+            },
+            "per_replica": {
+              "0": {
+                "requests": 32,
+                "tokens": 7954,
+                "wide_steps": 321,
+                "wide_chunk_steps": 35,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 27.241,
+            "1": 26.625,
+            "2": 26.806,
+            "3": 27.272,
+            "4": 27.067,
+            "5": 27.485
+          },
+          "vram_max_gib": 27.485,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        },
+        {
+          "workload": "shared_prefix",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 64,
+          "requests_total": 64,
+          "requests_ok": 64,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 66.4993,
+          "prompt_tokens_sum": 125328,
+          "prompt_tokens_avg": 1958.2,
+          "cached_tokens_sum": 110880,
+          "completion_tokens_sum": 16384,
+          "agg_output_tok_s": 246.38,
+          "steady_decode_tok_s": 252.18,
+          "agg_prefill_tok_s": 2859.69,
+          "uncached_prefill_tok_s": 329.67,
+          "prefix_cache_hit_pct": 88.47,
+          "prefix_cache_hit_tok_s": 2530.02,
+          "tasks_per_min": 57.74,
+          "ttft_p50_ms": 21982.1,
+          "ttft_p95_ms": 42610.81,
+          "itl_p50_ms": 93.08,
+          "itl_p95_ms": 353.09,
+          "e2e_p50_ms": 54062.01,
+          "e2e_p95_ms": 66397.89,
+          "prime_ttft_ms": 1690.45,
+          "prime_prompt_tokens": 1989,
+          "replica_request_dist": {
+            "0": 64
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 610,
+              "wide_chunk_steps": 68,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 16384,
+              "wide_prefill_positions": 14448,
+              "requests_delta": 64,
+              "tokens_delta": 16384,
+              "max_batch_seen": 32
+            },
+            "per_replica": {
+              "0": {
+                "requests": 64,
+                "tokens": 16384,
+                "wide_steps": 610,
+                "wide_chunk_steps": 68,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 27.241,
+            "1": 26.625,
+            "2": 26.806,
+            "3": 27.272,
+            "4": 27.067,
+            "5": 27.485
+          },
+          "vram_max_gib": 27.485,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        }
+      ]
+    },
+    "dsv41_iq2_1x6_s32_balanced_8k": {
+      "meta": {
+        "label": "dsv41_iq2_1x6_s32_balanced_8k",
+        "preset": "deepseek41-iq2",
+        "model_name": "deepseek41-iq2",
+        "topology": "1x6",
+        "slots": 32,
+        "mode": "balanced",
+        "kv": "f16",
+        "drafter": "none",
+        "ctx": 16384,
+        "arch": "deepseek41",
+        "vram_loaded_gib_per_card": {
+          "0": 27.197,
+          "1": 26.582,
+          "2": 26.763,
+          "3": 27.229,
+          "4": 27.03,
+          "5": 27.451
+        },
+        "vram_max_gib": 27.485,
+        "fault_probe_available": true,
+        "run_gpu_fault_lines": [],
+        "server_died_early": false,
+        "server_env_overrides": {},
+        "server_cmd": [
+          "/usr/bin/python3",
+          "-B",
+          "/home/steve/b70-optimization-lab/arcane/serve/universal_server.py",
+          "--engine-bin",
+          "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+          "--model",
+          "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+          "--model-name",
+          "deepseek41-iq2",
+          "--replica-cards",
+          "0,1,2,3,4,5",
+          "--replicas",
+          "1",
+          "--ctx",
+          "16384",
+          "--slots",
+          "32",
+          "--mode",
+          "balanced",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "46597",
+          "--max-in-flight",
+          "256",
+          "--kv",
+          "f16",
+          "--ple",
+          "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+          "--mtp",
+          "0"
+        ],
+        "timestamp_utc": "2026-12-21T17:04:29Z"
+      },
+      "total_new_gpu_faults": 0,
+      "cells": [
+        {
+          "workload": "shared_prefix",
+          "prompt_tokens_target": 8192,
+          "max_tokens": 256,
+          "concurrency": 16,
+          "requests_total": 16,
+          "requests_ok": 16,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 36.1312,
+          "prompt_tokens_sum": 113223,
+          "prompt_tokens_avg": 7076.4,
+          "cached_tokens_sum": 90600,
+          "completion_tokens_sum": 4096,
+          "agg_output_tok_s": 113.36,
+          "steady_decode_tok_s": 172.05,
+          "agg_prefill_tok_s": 5273.31,
+          "uncached_prefill_tok_s": 1053.66,
+          "prefix_cache_hit_pct": 80.02,
+          "prefix_cache_hit_tok_s": 4219.65,
+          "tasks_per_min": 26.57,
+          "ttft_p50_ms": 19435.73,
+          "ttft_p95_ms": 21248.82,
+          "itl_p50_ms": 58.29,
+          "itl_p95_ms": 60.05,
+          "e2e_p50_ms": 35853.95,
+          "e2e_p95_ms": 36106.7,
+          "prime_ttft_ms": 5711.43,
+          "prime_prompt_tokens": 6940,
+          "replica_request_dist": {
+            "0": 16
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 330,
+              "wide_chunk_steps": 52,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 4096,
+              "wide_prefill_positions": 22623,
+              "requests_delta": 16,
+              "tokens_delta": 4096,
+              "max_batch_seen": 16
+            },
+            "per_replica": {
+              "0": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 330,
+                "wide_chunk_steps": 52,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 27.238,
+            "1": 26.622,
+            "2": 26.803,
+            "3": 27.269,
+            "4": 27.067,
+            "5": 27.485
+          },
+          "vram_max_gib": 27.485,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        },
+        {
+          "workload": "shared_prefix",
+          "prompt_tokens_target": 8192,
+          "max_tokens": 256,
+          "concurrency": 32,
+          "requests_total": 32,
+          "requests_ok": 32,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 77.6799,
+          "prompt_tokens_sum": 240022,
+          "prompt_tokens_avg": 7500.7,
+          "cached_tokens_sum": 181994,
+          "completion_tokens_sum": 8192,
+          "agg_output_tok_s": 105.46,
+          "steady_decode_tok_s": 195.97,
+          "agg_prefill_tok_s": 4416.32,
+          "uncached_prefill_tok_s": 1067.7,
+          "prefix_cache_hit_pct": 75.82,
+          "prefix_cache_hit_tok_s": 3348.63,
+          "tasks_per_min": 24.72,
+          "ttft_p50_ms": 47685.97,
+          "ttft_p95_ms": 53999.22,
+          "itl_p50_ms": 96.26,
+          "itl_p95_ms": 236.74,
+          "e2e_p50_ms": 76760.29,
+          "e2e_p95_ms": 77633.28,
+          "prime_ttft_ms": 6019.59,
+          "prime_prompt_tokens": 7377,
+          "replica_request_dist": {
+            "0": 32
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 427,
+              "wide_chunk_steps": 129,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 8192,
+              "wide_prefill_positions": 58028,
+              "requests_delta": 32,
+              "tokens_delta": 8192,
+              "max_batch_seen": 32
+            },
+            "per_replica": {
+              "0": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 427,
+                "wide_chunk_steps": 129,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 27.238,
+            "1": 26.622,
+            "2": 26.803,
+            "3": 27.269,
+            "4": 27.067,
+            "5": 27.485
+          },
+          "vram_max_gib": 27.485,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        }
+      ]
+    },
+    "dsv41_iq2_1x6_s32_lossless_2k": {
+      "meta": {
+        "label": "dsv41_iq2_1x6_s32_lossless_2k",
+        "preset": "deepseek41-iq2",
+        "model_name": "deepseek41-iq2",
+        "topology": "1x6",
+        "slots": 32,
+        "mode": "lossless",
+        "kv": "f16",
+        "drafter": "none",
+        "ctx": 16384,
+        "arch": "deepseek41",
+        "vram_loaded_gib_per_card": {
+          "0": 27.136,
+          "1": 26.521,
+          "2": 26.702,
+          "3": 27.167,
+          "4": 26.968,
+          "5": 27.389
+        },
+        "vram_max_gib": 27.501,
+        "fault_probe_available": true,
+        "run_gpu_fault_lines": [],
+        "server_died_early": false,
+        "server_env_overrides": {},
+        "server_cmd": [
+          "/usr/bin/python3",
+          "-B",
+          "/home/steve/b70-optimization-lab/arcane/serve/universal_server.py",
+          "--engine-bin",
+          "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+          "--model",
+          "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+          "--model-name",
+          "deepseek41-iq2",
+          "--replica-cards",
+          "0,1,2,3,4,5",
+          "--replicas",
+          "1",
+          "--ctx",
+          "16384",
+          "--slots",
+          "32",
+          "--mode",
+          "lossless",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "54519",
+          "--max-in-flight",
+          "256",
+          "--kv",
+          "f16",
+          "--ple",
+          "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+          "--mtp",
+          "0"
+        ],
+        "timestamp_utc": "2026-12-21T17:07:18Z"
+      },
+      "total_new_gpu_faults": 0,
+      "cells": [
+        {
+          "workload": "shared_prefix",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 32,
+          "requests_total": 32,
+          "requests_ok": 32,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 110.708,
+          "prompt_tokens_sum": 50020,
+          "prompt_tokens_avg": 1563.1,
+          "cached_tokens_sum": 42253,
+          "completion_tokens_sum": 8137,
+          "agg_output_tok_s": 73.5,
+          "steady_decode_tok_s": 77.29,
+          "agg_prefill_tok_s": 1398.87,
+          "uncached_prefill_tok_s": 217.21,
+          "prefix_cache_hit_pct": 84.47,
+          "prefix_cache_hit_tok_s": 1181.65,
+          "tasks_per_min": 17.34,
+          "ttft_p50_ms": 19395.75,
+          "ttft_p95_ms": 33930.25,
+          "itl_p50_ms": 309.68,
+          "itl_p95_ms": 964.24,
+          "e2e_p50_ms": 108949.15,
+          "e2e_p95_ms": 110640.41,
+          "prime_ttft_ms": 5442.14,
+          "prime_prompt_tokens": 1528,
+          "replica_request_dist": {
+            "0": 32
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 321,
+              "wide_chunk_steps": 35,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 8137,
+              "wide_prefill_positions": 7767,
+              "requests_delta": 32,
+              "tokens_delta": 8137,
+              "max_batch_seen": 32
+            },
+            "per_replica": {
+              "0": {
+                "requests": 32,
+                "tokens": 8137,
+                "wide_steps": 321,
+                "wide_chunk_steps": 35,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 27.248,
+            "1": 26.616,
+            "2": 26.813,
+            "3": 27.279,
+            "4": 27.084,
+            "5": 27.501
+          },
+          "vram_max_gib": 27.501,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        }
+      ]
+    },
+    "qwen4_xb4_6x1_s32_balanced_2k": {
+      "meta": {
+        "label": "qwen4_xb4_6x1_s32_balanced_2k",
+        "preset": "qwen4-xebit4",
+        "model_name": "qwen4-xebit4",
+        "topology": "6x1",
+        "slots": 32,
+        "mode": "balanced",
+        "kv": "q8_0",
+        "drafter": "none",
+        "ctx": 16384,
+        "arch": "qwen4exp",
+        "vram_loaded_gib_per_card": {
+          "0": 21.433,
+          "1": 21.361,
+          "2": 21.361,
+          "3": 21.368,
+          "4": 21.361,
+          "5": 21.361
+        },
+        "vram_max_gib": 22.771,
+        "fault_probe_available": true,
+        "run_gpu_fault_lines": [],
+        "server_died_early": false,
+        "server_env_overrides": {
+          "B70_QWEN4_WIDE_FAST_B32": "1"
+        },
+        "server_cmd": [
+          "/usr/bin/python3",
+          "-B",
+          "/home/steve/b70-optimization-lab/arcane/serve/universal_server.py",
+          "--engine-bin",
+          "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+          "--model",
+          "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+          "--model-name",
+          "qwen4-xebit4",
+          "--replica-cards",
+          "0;1;2;3;4;5",
+          "--replicas",
+          "6",
+          "--ctx",
+          "16384",
+          "--slots",
+          "32",
+          "--mode",
+          "balanced",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "47465",
+          "--max-in-flight",
+          "256",
+          "--kv",
+          "q8_0",
+          "--mtp",
+          "0"
+        ],
+        "timestamp_utc": "2026-12-21T17:10:18Z"
+      },
+      "total_new_gpu_faults": 0,
+      "cells": [
+        {
+          "workload": "independent",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 96,
+          "requests_total": 96,
+          "requests_ok": 96,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 23.6845,
+          "prompt_tokens_sum": 180995,
+          "prompt_tokens_avg": 1885.4,
+          "cached_tokens_sum": 0,
+          "completion_tokens_sum": 24576,
+          "agg_output_tok_s": 1037.64,
+          "steady_decode_tok_s": 1496.29,
+          "agg_prefill_tok_s": 15149.18,
+          "uncached_prefill_tok_s": 15149.18,
+          "prefix_cache_hit_pct": 0.0,
+          "prefix_cache_hit_tok_s": 0.0,
+          "tasks_per_min": 243.2,
+          "ttft_p50_ms": 10258.65,
+          "ttft_p95_ms": 11584.77,
+          "itl_p50_ms": 47.28,
+          "itl_p95_ms": 69.17,
+          "e2e_p50_ms": 22893.23,
+          "e2e_p95_ms": 23566.08,
+          "prime_ttft_ms": null,
+          "prime_prompt_tokens": null,
+          "replica_request_dist": {
+            "0": 16,
+            "1": 16,
+            "2": 16,
+            "3": 16,
+            "4": 16,
+            "5": 16
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 2494,
+              "wide_chunk_steps": 755,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 24576,
+              "wide_prefill_positions": 180995,
+              "requests_delta": 96,
+              "tokens_delta": 24576,
+              "max_batch_seen": 16
+            },
+            "per_replica": {
+              "0": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 429,
+                "wide_chunk_steps": 129,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "1": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 407,
+                "wide_chunk_steps": 125,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "2": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 401,
+                "wide_chunk_steps": 121,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "3": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 419,
+                "wide_chunk_steps": 125,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "4": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 416,
+                "wide_chunk_steps": 128,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "5": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 422,
+                "wide_chunk_steps": 127,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 22.184,
+            "1": 22.073,
+            "2": 22.075,
+            "3": 22.082,
+            "4": 22.07,
+            "5": 22.073
+          },
+          "vram_max_gib": 22.184,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        },
+        {
+          "workload": "independent",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 192,
+          "requests_total": 192,
+          "requests_ok": 192,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 37.8747,
+          "prompt_tokens_sum": 370956,
+          "prompt_tokens_avg": 1932.1,
+          "cached_tokens_sum": 0,
+          "completion_tokens_sum": 49152,
+          "agg_output_tok_s": 1297.75,
+          "steady_decode_tok_s": 1790.3,
+          "agg_prefill_tok_s": 15798.22,
+          "uncached_prefill_tok_s": 15798.22,
+          "prefix_cache_hit_pct": 0.0,
+          "prefix_cache_hit_tok_s": 0.0,
+          "tasks_per_min": 304.16,
+          "ttft_p50_ms": 20047.62,
+          "ttft_p95_ms": 22548.96,
+          "itl_p50_ms": 60.17,
+          "itl_p95_ms": 113.68,
+          "e2e_p50_ms": 36256.66,
+          "e2e_p95_ms": 37719.34,
+          "prime_ttft_ms": null,
+          "prime_prompt_tokens": null,
+          "replica_request_dist": {
+            "0": 32,
+            "1": 32,
+            "2": 32,
+            "3": 32,
+            "4": 32,
+            "5": 32
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 3702,
+              "wide_chunk_steps": 1547,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 49152,
+              "wide_prefill_positions": 370956,
+              "requests_delta": 192,
+              "tokens_delta": 49152,
+              "max_batch_seen": 32
+            },
+            "per_replica": {
+              "0": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 614,
+                "wide_chunk_steps": 263,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "1": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 621,
+                "wide_chunk_steps": 264,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "2": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 599,
+                "wide_chunk_steps": 253,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "3": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 631,
+                "wide_chunk_steps": 253,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "4": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 647,
+                "wide_chunk_steps": 261,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "5": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 590,
+                "wide_chunk_steps": 253,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 22.771,
+            "1": 22.7,
+            "2": 22.703,
+            "3": 22.711,
+            "4": 22.696,
+            "5": 22.703
+          },
+          "vram_max_gib": 22.771,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        },
+        {
+          "workload": "shared_prefix",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 96,
+          "requests_total": 96,
+          "requests_ok": 96,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 15.5254,
+          "prompt_tokens_sum": 219000,
+          "prompt_tokens_avg": 2281.2,
+          "cached_tokens_sum": 165241,
+          "completion_tokens_sum": 24576,
+          "agg_output_tok_s": 1582.95,
+          "steady_decode_tok_s": 1649.3,
+          "agg_prefill_tok_s": 54972.39,
+          "uncached_prefill_tok_s": 13494.34,
+          "prefix_cache_hit_pct": 75.45,
+          "prefix_cache_hit_tok_s": 41478.05,
+          "tasks_per_min": 371.0,
+          "ttft_p50_ms": 2203.9,
+          "ttft_p95_ms": 3307.71,
+          "itl_p50_ms": 46.03,
+          "itl_p95_ms": 77.64,
+          "e2e_p50_ms": 14767.75,
+          "e2e_p95_ms": 15412.56,
+          "prime_ttft_ms": 703.74,
+          "prime_prompt_tokens": 2295,
+          "replica_request_dist": {
+            "0": 16,
+            "1": 16,
+            "2": 16,
+            "3": 16,
+            "4": 16,
+            "5": 16
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 1913,
+              "wide_chunk_steps": 239,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 24576,
+              "wide_prefill_positions": 53759,
+              "requests_delta": 96,
+              "tokens_delta": 24576,
+              "max_batch_seen": 32
+            },
+            "per_replica": {
+              "0": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 318,
+                "wide_chunk_steps": 42,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "1": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 315,
+                "wide_chunk_steps": 35,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "2": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 328,
+                "wide_chunk_steps": 42,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "3": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 311,
+                "wide_chunk_steps": 34,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "4": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 321,
+                "wide_chunk_steps": 43,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "5": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 320,
+                "wide_chunk_steps": 43,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 22.771,
+            "1": 22.7,
+            "2": 22.703,
+            "3": 22.71,
+            "4": 22.699,
+            "5": 22.703
+          },
+          "vram_max_gib": 22.771,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        },
+        {
+          "workload": "shared_prefix",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 192,
+          "requests_total": 192,
+          "requests_ok": 192,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 23.017,
+          "prompt_tokens_sum": 307508,
+          "prompt_tokens_avg": 1601.6,
+          "cached_tokens_sum": 232568,
+          "completion_tokens_sum": 49152,
+          "agg_output_tok_s": 2135.47,
+          "steady_decode_tok_s": 2173.99,
+          "agg_prefill_tok_s": 31310.98,
+          "uncached_prefill_tok_s": 7630.52,
+          "prefix_cache_hit_pct": 75.63,
+          "prefix_cache_hit_tok_s": 23680.47,
+          "tasks_per_min": 500.5,
+          "ttft_p50_ms": 3005.65,
+          "ttft_p95_ms": 8320.65,
+          "itl_p50_ms": 53.31,
+          "itl_p95_ms": 116.15,
+          "e2e_p50_ms": 17527.9,
+          "e2e_p95_ms": 22773.04,
+          "prime_ttft_ms": 566.73,
+          "prime_prompt_tokens": 1565,
+          "replica_request_dist": {
+            "0": 32,
+            "1": 32,
+            "2": 32,
+            "3": 32,
+            "4": 32,
+            "5": 32
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 2145,
+              "wide_chunk_steps": 347,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 49152,
+              "wide_prefill_positions": 74940,
+              "requests_delta": 192,
+              "tokens_delta": 49152,
+              "max_batch_seen": 32
+            },
+            "per_replica": {
+              "0": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 359,
+                "wide_chunk_steps": 56,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "1": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 345,
+                "wide_chunk_steps": 52,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "2": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 328,
+                "wide_chunk_steps": 40,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "3": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 346,
+                "wide_chunk_steps": 50,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "4": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 324,
+                "wide_chunk_steps": 38,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              },
+              "5": {
+                "requests": 32,
+                "tokens": 8192,
+                "wide_steps": 443,
+                "wide_chunk_steps": 111,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 32
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 22.771,
+            "1": 22.7,
+            "2": 22.703,
+            "3": 22.711,
+            "4": 22.699,
+            "5": 22.703
+          },
+          "vram_max_gib": 22.771,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        }
+      ]
+    },
+    "qwen4_xb4_6x1_s32_balanced_8k": {
+      "meta": {
+        "label": "qwen4_xb4_6x1_s32_balanced_8k",
+        "preset": "qwen4-xebit4",
+        "model_name": "qwen4-xebit4",
+        "topology": "6x1",
+        "slots": 32,
+        "mode": "balanced",
+        "kv": "q8_0",
+        "drafter": "none",
+        "ctx": 16384,
+        "arch": "qwen4exp",
+        "vram_loaded_gib_per_card": {
+          "0": 21.433,
+          "1": 21.361,
+          "2": 21.361,
+          "3": 21.368,
+          "4": 21.361,
+          "5": 21.361
+        },
+        "vram_max_gib": 23.597,
+        "fault_probe_available": true,
+        "run_gpu_fault_lines": [],
+        "server_died_early": false,
+        "server_env_overrides": {
+          "B70_QWEN4_WIDE_FAST_B32": "1"
+        },
+        "server_cmd": [
+          "/usr/bin/python3",
+          "-B",
+          "/home/steve/b70-optimization-lab/arcane/serve/universal_server.py",
+          "--engine-bin",
+          "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+          "--model",
+          "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+          "--model-name",
+          "qwen4-xebit4",
+          "--replica-cards",
+          "0;1;2;3;4;5",
+          "--replicas",
+          "6",
+          "--ctx",
+          "16384",
+          "--slots",
+          "32",
+          "--mode",
+          "balanced",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "42761",
+          "--max-in-flight",
+          "256",
+          "--kv",
+          "q8_0",
+          "--mtp",
+          "0"
+        ],
+        "timestamp_utc": "2026-12-21T17:12:19Z"
+      },
+      "total_new_gpu_faults": 0,
+      "cells": [
+        {
+          "workload": "shared_prefix",
+          "prompt_tokens_target": 8192,
+          "max_tokens": 256,
+          "concurrency": 48,
+          "requests_total": 48,
+          "requests_ok": 48,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 15.4989,
+          "prompt_tokens_sum": 292086,
+          "prompt_tokens_avg": 6085.1,
+          "cached_tokens_sum": 171609,
+          "completion_tokens_sum": 12288,
+          "agg_output_tok_s": 792.83,
+          "steady_decode_tok_s": 1078.9,
+          "agg_prefill_tok_s": 33256.38,
+          "uncached_prefill_tok_s": 13717.29,
+          "prefix_cache_hit_pct": 58.75,
+          "prefix_cache_hit_tok_s": 19539.09,
+          "tasks_per_min": 185.82,
+          "ttft_p50_ms": 5848.63,
+          "ttft_p95_ms": 8245.92,
+          "itl_p50_ms": 27.91,
+          "itl_p95_ms": 94.44,
+          "e2e_p50_ms": 14525.94,
+          "e2e_p95_ms": 15391.55,
+          "prime_ttft_ms": 2241.36,
+          "prime_prompt_tokens": 6370,
+          "replica_request_dist": {
+            "0": 8,
+            "1": 8,
+            "2": 8,
+            "3": 8,
+            "4": 8,
+            "5": 8
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 2195,
+              "wide_chunk_steps": 501,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 12288,
+              "wide_prefill_positions": 120477,
+              "requests_delta": 48,
+              "tokens_delta": 12288,
+              "max_batch_seen": 8
+            },
+            "per_replica": {
+              "0": {
+                "requests": 8,
+                "tokens": 2048,
+                "wide_steps": 326,
+                "wide_chunk_steps": 58,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 8
+              },
+              "1": {
+                "requests": 8,
+                "tokens": 2048,
+                "wide_steps": 361,
+                "wide_chunk_steps": 77,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 8
+              },
+              "2": {
+                "requests": 8,
+                "tokens": 2048,
+                "wide_steps": 380,
+                "wide_chunk_steps": 95,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 8
+              },
+              "3": {
+                "requests": 8,
+                "tokens": 2048,
+                "wide_steps": 386,
+                "wide_chunk_steps": 98,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 8
+              },
+              "4": {
+                "requests": 8,
+                "tokens": 2048,
+                "wide_steps": 384,
+                "wide_chunk_steps": 98,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 8
+              },
+              "5": {
+                "requests": 8,
+                "tokens": 2048,
+                "wide_steps": 358,
+                "wide_chunk_steps": 75,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 8
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 22.261,
+            "1": 22.074,
+            "2": 22.074,
+            "3": 22.081,
+            "4": 22.075,
+            "5": 22.07
+          },
+          "vram_max_gib": 22.261,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        },
+        {
+          "workload": "shared_prefix",
+          "prompt_tokens_target": 8192,
+          "max_tokens": 256,
+          "concurrency": 96,
+          "requests_total": 96,
+          "requests_ok": 96,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 39.2392,
+          "prompt_tokens_sum": 703002,
+          "prompt_tokens_avg": 7322.9,
+          "cached_tokens_sum": 477999,
+          "completion_tokens_sum": 24576,
+          "agg_output_tok_s": 626.31,
+          "steady_decode_tok_s": 744.57,
+          "agg_prefill_tok_s": 35141.28,
+          "uncached_prefill_tok_s": 11247.33,
+          "prefix_cache_hit_pct": 67.99,
+          "prefix_cache_hit_tok_s": 23893.96,
+          "tasks_per_min": 146.79,
+          "ttft_p50_ms": 10117.01,
+          "ttft_p95_ms": 16458.38,
+          "itl_p50_ms": 84.31,
+          "itl_p95_ms": 155.94,
+          "e2e_p50_ms": 33370.4,
+          "e2e_p95_ms": 38916.34,
+          "prime_ttft_ms": 2528.72,
+          "prime_prompt_tokens": 7229,
+          "replica_request_dist": {
+            "0": 16,
+            "1": 16,
+            "2": 16,
+            "3": 16,
+            "4": 16,
+            "5": 16
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 2711,
+              "wide_chunk_steps": 936,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 24576,
+              "wide_prefill_positions": 225003,
+              "requests_delta": 96,
+              "tokens_delta": 24576,
+              "max_batch_seen": 16
+            },
+            "per_replica": {
+              "0": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 371,
+                "wide_chunk_steps": 95,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "1": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 503,
+                "wide_chunk_steps": 202,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "2": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 430,
+                "wide_chunk_steps": 125,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "3": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 528,
+                "wide_chunk_steps": 226,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "4": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 441,
+                "wide_chunk_steps": 144,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "5": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 438,
+                "wide_chunk_steps": 144,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 23.597,
+            "1": 23.325,
+            "2": 23.327,
+            "3": 23.334,
+            "4": 23.325,
+            "5": 23.32
+          },
+          "vram_max_gib": 23.597,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        }
+      ]
+    },
+    "qwen4_xb4_6x1_s16_balanced_2k": {
+      "meta": {
+        "label": "qwen4_xb4_6x1_s16_balanced_2k",
+        "preset": "qwen4-xebit4",
+        "model_name": "qwen4-xebit4",
+        "topology": "6x1",
+        "slots": 16,
+        "mode": "balanced",
+        "kv": "q8_0",
+        "drafter": "none",
+        "ctx": 16384,
+        "arch": "qwen4exp",
+        "vram_loaded_gib_per_card": {
+          "0": 20.276,
+          "1": 20.204,
+          "2": 20.204,
+          "3": 20.211,
+          "4": 20.204,
+          "5": 20.204
+        },
+        "vram_max_gib": 20.981,
+        "fault_probe_available": true,
+        "run_gpu_fault_lines": [],
+        "server_died_early": false,
+        "server_env_overrides": {
+          "B70_QWEN4_WIDE_FAST_B32": "1"
+        },
+        "server_cmd": [
+          "/usr/bin/python3",
+          "-B",
+          "/home/steve/b70-optimization-lab/arcane/serve/universal_server.py",
+          "--engine-bin",
+          "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+          "--model",
+          "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+          "--model-name",
+          "qwen4-xebit4",
+          "--replica-cards",
+          "0;1;2;3;4;5",
+          "--replicas",
+          "6",
+          "--ctx",
+          "16384",
+          "--slots",
+          "16",
+          "--mode",
+          "balanced",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "57489",
+          "--max-in-flight",
+          "256",
+          "--kv",
+          "q8_0",
+          "--mtp",
+          "0"
+        ],
+        "timestamp_utc": "2026-12-21T17:13:33Z"
+      },
+      "total_new_gpu_faults": 0,
+      "cells": [
+        {
+          "workload": "shared_prefix",
+          "prompt_tokens_target": 2048,
+          "max_tokens": 256,
+          "concurrency": 96,
+          "requests_total": 96,
+          "requests_ok": 96,
+          "errors": 0,
+          "error_samples": [],
+          "wall_s": 16.1085,
+          "prompt_tokens_sum": 219000,
+          "prompt_tokens_avg": 2281.2,
+          "cached_tokens_sum": 161118,
+          "completion_tokens_sum": 24576,
+          "agg_output_tok_s": 1525.66,
+          "steady_decode_tok_s": 1631.12,
+          "agg_prefill_tok_s": 45698.83,
+          "uncached_prefill_tok_s": 12078.26,
+          "prefix_cache_hit_pct": 73.57,
+          "prefix_cache_hit_tok_s": 33620.56,
+          "tasks_per_min": 357.58,
+          "ttft_p50_ms": 2584.88,
+          "ttft_p95_ms": 4060.41,
+          "itl_p50_ms": 46.09,
+          "itl_p95_ms": 54.58,
+          "e2e_p50_ms": 15174.42,
+          "e2e_p95_ms": 15950.02,
+          "prime_ttft_ms": 610.17,
+          "prime_prompt_tokens": 2295,
+          "replica_request_dist": {
+            "0": 16,
+            "1": 16,
+            "2": 16,
+            "3": 16,
+            "4": 16,
+            "5": 16
+          },
+          "health_delta": {
+            "totals": {
+              "wide_steps": 1926,
+              "wide_chunk_steps": 258,
+              "wide_mtp_tokens": 0,
+              "wide_output_tokens": 24576,
+              "wide_prefill_positions": 57882,
+              "requests_delta": 96,
+              "tokens_delta": 24576,
+              "max_batch_seen": 16
+            },
+            "per_replica": {
+              "0": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 304,
+                "wide_chunk_steps": 34,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "1": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 338,
+                "wide_chunk_steps": 52,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "2": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 319,
+                "wide_chunk_steps": 43,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "3": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 316,
+                "wide_chunk_steps": 42,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "4": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 318,
+                "wide_chunk_steps": 43,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              },
+              "5": {
+                "requests": 16,
+                "tokens": 4096,
+                "wide_steps": 331,
+                "wide_chunk_steps": 44,
+                "wide_mtp_tokens": 0,
+                "max_batch_seen": 16
+              }
+            }
+          },
+          "vram_gib_per_card": {
+            "0": 20.981,
+            "1": 20.906,
+            "2": 20.91,
+            "3": 20.913,
+            "4": 20.913,
+            "5": 20.912
+          },
+          "vram_max_gib": 20.981,
+          "new_gpu_faults": 0,
+          "fault_probe_available": true,
+          "gpu_fault_lines": []
+        }
+      ]
+    }
+  }
+}
