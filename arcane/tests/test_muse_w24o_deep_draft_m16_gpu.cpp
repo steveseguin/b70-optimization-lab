@@ -67,7 +67,9 @@ static void test_policy_16() {
         HCHECK(parse_ddtree_nodes(std::to_string(k).c_str()) == k);
     }
     auto p_def = resolve_spec_policy(1, true, false, 3, nullptr, nullptr, true, true);
-    HCHECK(p_def.start == 6 && p_def.lo == 3 && p_def.hi == 7 && p_def.adaptive);
+    HCHECK(p_def.start == 6 && p_def.lo == 3 && p_def.hi == 15 && p_def.adaptive);
+    auto p_spd = resolve_spec_policy(2, true, false, 3, nullptr, nullptr, true, true);
+    HCHECK(p_spd.start == 15 && p_spd.lo == 15 && p_spd.hi == 15 && !p_spd.adaptive);
     auto p_wide = resolve_spec_policy(1, true, false, 3, nullptr, "12,4,15", true, true);
     HCHECK(p_wide.start == 12 && p_wide.lo == 4 && p_wide.hi == 15 && p_wide.adaptive);
     rejects([] { resolve_spec_policy(1, true, true, 16, nullptr, nullptr, true, true); });

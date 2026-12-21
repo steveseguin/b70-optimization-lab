@@ -42,9 +42,9 @@ static void policies() {
             const auto automatic = [&](const char* bal) {
                 return resolve_spec_policy(mode, true, false, 7, "", bal, bf16x2, xmx);
             };
-            if (mode && bf16x2 && xmx) {
-                expect(automatic(nullptr), 6, 3, 7, true);
-                expect(automatic(""), 6, 3, 7, true);
+            if (mode == 1 && bf16x2 && xmx) {
+                expect(automatic(nullptr), 6, 3, 15, true);
+                expect(automatic(""), 6, 3, 15, true);
                 expect(automatic("7"), 7, 7, 7, false);
                 expect(automatic("15"), 15, 15, 15, false);
                 expect(automatic("6,3,7"), 6, 3, 7, true);
@@ -52,6 +52,15 @@ static void policies() {
                 expect(automatic("4,4,4"), 4, 4, 4, false);
                 expect(automatic("1,1,15"), 1, 1, 15, true);
                 expect(automatic("15,1,15"), 15, 1, 15, true);
+            } else if (mode == 2 && bf16x2 && xmx) {
+                expect(automatic(nullptr), 15, 15, 15, false);
+                expect(automatic(""), 15, 15, 15, false);
+                expect(automatic("7"), 7, 7, 7, false);
+                expect(automatic("15"), 15, 15, 15, false);
+                expect(automatic("6,3,7"), 6, 3, 7, true);
+                expect(automatic("12,4,15"), 12, 4, 15, true);
+                expect(resolve_spec_policy(2, true, false, 3, "", "6,3,7", bf16x2, xmx, "12,4,15"), 12, 4, 15, true);
+                expect(resolve_spec_policy(2, true, false, 3, "", nullptr, bf16x2, xmx, "11"), 11, 11, 11, false);
             } else {
                 expect(automatic(nullptr), 3, 3, 3, false);
                 expect(automatic("7"), 3, 3, 3, false);
@@ -64,8 +73,9 @@ static void policies() {
     int k = 3;
     for (int mode : {1, 0, 2, 0}) {
         CHECK(quality.set(mode));
-        const auto policy = resolve_spec_policy(int(quality.mode), true, false, k, nullptr, nullptr, true, true);
-        if (mode) expect(policy, 6, 3, 7, true);
+        const auto policy = resolve_spec_policy(int(quality.mode), true, false, k, nullptr, nullptr, true, true, nullptr);
+        if (mode == 1) expect(policy, 6, 3, 15, true);
+        else if (mode == 2) expect(policy, 15, 15, 15, false);
         else expect(policy, 3, 3, 3, false);
         k = policy.start;
     }
@@ -77,6 +87,8 @@ static void invalid_policies() {
         // The constructor also runs this parser before loading a Lossless graph.
         rejects([&] { df::parse_bal_spec(bad); }, "B70_MUSE_BAL_SPEC");
         rejects([&] { resolve_spec_policy(1, true, false, 3, nullptr, bad, true, true); }, "B70_MUSE_BAL_SPEC");
+        rejects([&] { df::parse_speed_spec(bad); }, "B70_MUSE_SPEED_SPEC");
+        rejects([&] { resolve_spec_policy(2, true, false, 3, nullptr, nullptr, true, true, bad); }, "B70_MUSE_SPEED_SPEC");
     }
     for (const char* bad : {"0,3", "3,16", "4,7", "1,2", "3", "3,", "1,7x", "1,7,2", "abc"})
         rejects([&] { resolve_spec_policy(2, true, false, 6, bad, "7", true, true); }, "B70_MUSE_DEPTH_ADAPT");

@@ -895,6 +895,9 @@ jobs:
       - name: Test Wave-24O Muse Glimmer 1.5 16-row DFlash-2 and Dpas2M contracts on CPU
         timeout-minutes: 5
         run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24o_deep_draft_m16_gpu.py
+      - name: Test Wave-24P Muse Glimmer 1.5 mode-aware spec policy and 2-gear DDTree hysteresis on CPU
+        timeout-minutes: 2
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24p_mode_policy_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

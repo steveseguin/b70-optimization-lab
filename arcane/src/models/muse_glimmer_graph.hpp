@@ -321,9 +321,10 @@ class MuseGlimmerGraph final : public ModelGraph {
     size_t vision_reserve_ = 0;
     int spec_k_ = 0;
     bool spec_explicit_ = true;
-    std::string adapt_env_, bal_spec_env_;
+    std::string adapt_env_, bal_spec_env_, speed_spec_env_;
     // Increase depth after a full keep, decrease it after losing two or more.
     int depth_ = 0, depth_lo_ = 0, depth_hi_ = 0;
+    int hot_streak_ = 0, cold_streak_ = 0;
     bool adaptive_draft_ = false;
 #ifndef B70_XE_LPG
     std::string ddtree_env_;
@@ -331,6 +332,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     const float ddtree_cut_ = muse::df2::parse_ddtree_cut(std::getenv("B70_MUSE_DDTREE_CUT"));
     const float ddtree_temp_ = muse::df2::parse_ddtree_temp(std::getenv("B70_MUSE_DDTREE_TEMP"));
     const int ddtree_nodes_override_ = muse::df2::parse_ddtree_nodes(std::getenv("B70_MUSE_DDTREE_NODES"));
+    const bool ddtree_nodes_explicit_ = ddtree_nodes_override_ > 0;
     int ddtree_nodes_cfg_ = 0;
 
     void apply_ddtree_policy() {
@@ -581,10 +583,13 @@ class MuseGlimmerGraph final : public ModelGraph {
         // auto mode the resolver ignores the previous mode's start depth.
         const auto policy = muse::df2::resolve_spec_policy(
             int(quality_.mode), spec_k_ != 0, spec_explicit_, spec_k_, adapt_env_.c_str(), bal_spec_env_.c_str(),
-            quality_.bf16x2_dpas, quality_.xmx);
+            quality_.bf16x2_dpas, quality_.xmx, speed_spec_env_.c_str());
         if (policy.adaptive && (!adaptive_draft_ || spec_k_ != policy.start ||
                                 depth_lo_ != policy.lo || depth_hi_ != policy.hi))
             std::fprintf(stderr, "[Muse] draft depth %d, adapting within %d..%d\n", policy.start, policy.lo, policy.hi);
+        if (spec_k_ != policy.start || depth_lo_ != policy.lo || depth_hi_ != policy.hi ||
+            adaptive_draft_ != policy.adaptive)
+            hot_streak_ = cold_streak_ = 0;
         spec_k_ = depth_ = policy.start;
         depth_lo_ = policy.lo;
         depth_hi_ = policy.hi;
@@ -808,8 +813,10 @@ public:
         if (draft) {
             if (const char* adapt = std::getenv("B70_MUSE_DEPTH_ADAPT")) adapt_env_ = adapt;
             if (const char* bal = std::getenv("B70_MUSE_BAL_SPEC")) bal_spec_env_ = bal;
+            if (const char* spd = std::getenv("B70_MUSE_SPEED_SPEC")) speed_spec_env_ = spd;
             // Fail at startup even if only a later mode switch would use it.
             muse::df2::parse_bal_spec(bal_spec_env_.c_str());
+            muse::df2::parse_speed_spec(speed_spec_env_.c_str());
         }
 #ifndef B70_XE_LPG
         if (const char* tree = std::getenv("B70_MUSE_DDTREE")) ddtree_env_ = tree;
@@ -1090,6 +1097,7 @@ public:
         spec_explicit_ = true;
         adapt_env_.clear();
         spec_k_ = depth_ = depth_lo_ = depth_hi_ = k;
+        hot_streak_ = cold_streak_ = 0;
         adaptive_draft_ = false;
 #ifndef B70_XE_LPG
         apply_ddtree_policy();
@@ -1154,10 +1162,14 @@ public:
     bool set_quality_mode(int mode, int, float) override {
         if (!quality_.set(mode)) return false;
         const int old_spec = spec_k_, old_lo = depth_lo_, old_hi = depth_hi_, old_depth = depth_;
+        const int old_hot = hot_streak_, old_cold = cold_streak_;
         const bool old_adapt = adaptive_draft_;
         apply_spec_policy();
-        if (spec_k_ == old_spec && depth_lo_ == old_lo && depth_hi_ == old_hi && adaptive_draft_ == old_adapt)
+        if (spec_k_ == old_spec && depth_lo_ == old_lo && depth_hi_ == old_hi && adaptive_draft_ == old_adapt) {
             depth_ = old_depth;
+            hot_streak_ = old_hot;
+            cold_streak_ = old_cold;
+        }
         if (assistant_) assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_);
         return true;
     }
@@ -1180,6 +1192,7 @@ public:
         if (assistant_) assistant_->reset();
         if (!adaptive_draft_) depth_ = depth_lo_ = depth_hi_ = spec_k_;
         else depth_ = spec_k_;
+        hot_streak_ = cold_streak_ = 0;
         last_split_head_ = false;
         last_scores_ = 0;
         pos_ = ring_.hw = ring_.last_lo = 0;
@@ -1222,14 +1235,20 @@ public:
         int32_t inputs[muse::df2::max_rows] = {cur}, predictions[muse::df2::max_rows];
         const int want = assistant_ ? depth_ : mtp_draft_count();
         const int cap = std::min({want, max_new - 1, ctx_ - pos_ - 1});
-        int n = 0, keep = 0, n_draft = 0;
+        int n = 0, keep = 0, n_draft = 0, max_possible = 0;
 #ifndef B70_XE_LPG
+        bool used_tree = false;
         if (assistant_ && ddtree_active_ && cap > 0) {
-            const int tree_nodes = std::min({ddtree_nodes_cfg_, max_new - 1, ctx_ - pos_ - 1});
+            used_tree = true;
+            const int node_cap = (!ddtree_nodes_explicit_ && !spec_explicit_ && adaptive_draft_)
+                ? std::max(7, depth_) : ddtree_nodes_cfg_;
+            const int tree_nodes = std::min({node_cap, max_new - 1, ctx_ - pos_ - 1});
             n_draft = std::min(depth_, tree_nodes);
             muse::df2::DdTreePlan plan;
             assistant_->propose_tree(pos_, cur, n_draft, tree_nodes, ddtree_temp_, ddtree_cut_, plan);
             n = plan.n - 1;
+            for (int i = 0; i < plan.n; ++i)
+                max_possible = std::max(max_possible, int(plan.depth[i]));
             forward(plan.tokens, plan.n, plan.n, predictions, false, plan.is_tree ? &plan : nullptr);
             int path_rows[muse::df2::max_rows];
             int32_t emitted[muse::df2::max_rows];
@@ -1248,7 +1267,7 @@ public:
         {
             if (cap > 0 && assistant_) {
                 assistant_->propose(pos_, cur, cap, inputs + 1);
-                n = n_draft = cap;
+                n = n_draft = max_possible = cap;
             } else if (cap > 0) {
                 n = lookup_.propose(history_.data(), pos_, cur, cap, inputs + 1);
                 if (!muse::vision::valid_lookup_proposal(inputs + 1, n, cfg_.vocab_size)) n = 0;
@@ -1260,8 +1279,14 @@ public:
         commit(inputs, keep + 1);
         // Adapt by proposed depth. Stats count actual target-verified nodes.
         if (adaptive_draft_ && assistant_ && n_draft == depth_) {
-            if (keep == n_draft) depth_ = std::min(depth_ + 1, depth_hi_);
-            else if (keep + 2 <= n_draft) depth_ = std::max(depth_ - 1, depth_lo_);
+#ifndef B70_XE_LPG
+            const bool two_gear = used_tree && !ddtree_nodes_explicit_ && !spec_explicit_ &&
+                                  depth_lo_ == 3 && depth_hi_ == 15;
+#else
+            const bool two_gear = false;
+#endif
+            muse::df2::update_adaptive_depth(depth_, hot_streak_, cold_streak_,
+                                             depth_lo_, depth_hi_, keep, max_possible, two_gear);
         }
         if (spec_stats_ && assistant_) {
             ++stats_.steps;
