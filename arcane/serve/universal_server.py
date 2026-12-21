@@ -54,7 +54,7 @@ from urllib.request import url2pathname
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 
 _FORCE_NON_SELECT_PIPES = False
@@ -5235,6 +5235,7 @@ class EngineWorker:
         moe_host_gb: str | None = None,
         xeh: str | None = None,
         prefill_borrow: bool | None = None,
+        extra_env: Mapping[str, str] | None = None,
     ):
         if not math.isfinite(drain_timeout) or drain_timeout <= 0:
             raise ValueError("--drain-timeout must be finite and greater than zero")
@@ -5311,6 +5312,9 @@ class EngineWorker:
                 cmd = [engine_bin, "--model", gguf, "--card", card_spec, "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
 
         proc_env = dict(os.environ)
+        if extra_env:
+            for k, v in extra_env.items():
+                proc_env.setdefault(k, v)
         # Forward adaptive MTP hints via env too for graceful compatibility with Wave-4A builds
         if mtp_adaptive:
             proc_env.setdefault("B70_MTP_ADAPTIVE", "1")
@@ -6194,9 +6198,9 @@ class ContinuousBatchScheduler:
         caps = getattr(worker, "capabilities", None) or {}
         self._wide_mask = caps.get("wide_mask") == "1"
         try:
-            chunk = int(os.environ.get("B70_WIDE_PREFILL_CHUNK", "64"))
+            chunk = int(os.environ.get("B70_WIDE_PREFILL_CHUNK", "256"))
         except ValueError:
-            chunk = 64
+            chunk = 256
         self._prefill_chunk = max(0, chunk) if caps.get("slot_chunk") == "1" else 0
         self._chunk_cursor = -1
 
@@ -6782,9 +6786,7 @@ class ReplicaPool:
 
         def rank(r: ReplicaWorker) -> tuple[int, int, int, int]:
             load = r.in_flight - int(r is current)
-            match = 0
-            if not load:
-                match = next((k[0] for k in reversed(keys) if k in r.prefixes), 0)
+            match = next((k[0] for k in reversed(keys) if k in r.prefixes), 0)
             return load, -match, r.requests_total - int(r is current), r.index
 
         with self.lock:
@@ -6798,11 +6800,10 @@ class ReplicaPool:
             if current is not None:
                 current.in_flight -= 1
                 current.requests_total -= 1
-            if not chosen.in_flight:
-                for key in reversed(keys):
-                    if key in chosen.prefixes:
-                        chosen.prefixes.move_to_end(key)
-                        break
+            for key in reversed(keys):
+                if key in chosen.prefixes:
+                    chosen.prefixes.move_to_end(key)
+                    break
             chosen.in_flight += 1
             chosen.requests_total += 1
             return chosen
@@ -6862,6 +6863,47 @@ class ReplicaPool:
             r.close()
 
 
+def _read_mem_total_mib() -> int | None:
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return max(1, int(parts[1]) // 1024)
+    except (OSError, ValueError):
+        pass
+    if hasattr(os, "sysconf"):
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_sz = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_sz > 0:
+                return max(1, (pages * page_sz) // (1024 * 1024))
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _multi_replica_default_env(
+    num_replicas: int,
+    slots: int,
+    environ: Mapping[str, str],
+    mem_total_mib: int | None = None,
+) -> dict[str, str]:
+    """Scale unset per-replica host-RAM caches on <32 GiB hosts to avoid earlyoom kills."""
+    if num_replicas < 2:
+        return {}
+    total_mib = _read_mem_total_mib() if mem_total_mib is None else mem_total_mib
+    if total_mib is None or total_mib >= 32768:
+        return {}
+    out: dict[str, str] = {}
+    if "B70_PLE_CACHE_ROWS" not in environ:
+        out["B70_PLE_CACHE_ROWS"] = str(max(32768, 262144 // num_replicas))
+    if "B70_HOST_CACHE_MB" not in environ and slots == 1:
+        out["B70_HOST_CACHE_MB"] = str(max(128, 1024 // num_replicas))
+    return out
+
+
 def _spawn_replicas(
     *,
     engine_bin: str,
@@ -6897,6 +6939,12 @@ def _spawn_replicas(
     prefill_borrow: bool | None = None,
     expected_arch: str = "",
 ) -> ReplicaPool:
+    default_env = _multi_replica_default_env(len(card_groups), slots, os.environ)
+    if default_env:
+        summary = " ".join(f"{k}={v}" for k, v in sorted(default_env.items()))
+        print(f"[universal_server] Multi-replica low-RAM defaults ({len(card_groups)} replicas): {summary}",
+              file=sys.stderr, flush=True)
+
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
         eng = EngineWorker(
@@ -6932,6 +6980,7 @@ def _spawn_replicas(
             prefix_cache_dir=prefix_cache_dir,
             prefix_cache_max_bytes=prefix_cache_max_bytes,
             drain_timeout=drain_timeout,
+            **({"extra_env": default_env} if default_env else {}),
         )
         try:
             # The GGUF determined the FP16 KV and draft options before
@@ -8789,6 +8838,7 @@ class ThreadingHTTPServer(_ThreadingHTTPServer):
     # ThreadingMixIn tracks non-daemon threads and joins them in server_close.
     daemon_threads = False
     block_on_close = True
+    request_queue_size = 256
 
     def __init__(self, *args, **kwargs):
         self.replica_exhausted: Callable[[], bool] | None = None
@@ -9616,7 +9666,7 @@ def make_http_handler(
 
                 # E/TC may need an idle engine before we know the tokens. Only
                 # text can move after encoding. Picture IDs belong to one worker.
-                affinity = len(card_groups) > 1 and not images and replica.scheduler is None
+                affinity = len(card_groups) > 1 and not images
                 if affinity and prompt_ids:
                     replica = pool.acquire(prompt_ids, current=replica, framing=framing)
                     eng = replica.engine

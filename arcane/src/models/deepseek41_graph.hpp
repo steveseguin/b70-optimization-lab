@@ -77,6 +77,7 @@
 #include "prompt_lookup.hpp"
 #include "device.hpp"
 #include "hc_glue.hpp"
+#include "prefix_lcp_tracker.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_q8p_dpas_m8.hpp"
@@ -1567,6 +1568,11 @@ class DeepSeek41Graph final : public ModelGraph {
     size_t hc_prof_cleared_bytes_ = 0, hc_prof_copied_bytes_ = 0, hc_prof_saved_bytes_ = 0;
     const int32_t* restore_tokens_ptr_ = nullptr;
     size_t restore_tokens_n_ = 0;
+    // Wave-25B shared-prefix checkpoints (B70_HOST_CACHE_LCP, default 1): token IDs of recent fresh prompts only, no
+    // state, so it survives reset and mode changes; HostCacheKey still governs every restore. last_lcp_snapshot_len_
+    // is the prefix snapshot this sequence's later saves keep from eviction (0 = none; reset by a fresh prefill).
+    b70::PrefixLcpTracker prefix_lcp_;
+    size_t last_lcp_snapshot_len_ = 0;
 
     // ---- telemetry ------------------------------------------------------------------------------------------------
     uint64_t n_chunks = 0, n_tokens = 0, n_handoffs = 0, n_hits = 0;
@@ -2382,6 +2388,7 @@ class DeepSeek41Graph final : public ModelGraph {
         if (failure) {
             state_valid = false;   // layout_valid stays false: no chunk or reset() runs on a mixed layout
             hc.invalidate();
+            last_lcp_snapshot_len_ = 0;
             std::rethrow_exception(failure);
         }
         layout_valid = true;
@@ -6336,7 +6343,8 @@ private:
         state_valid = false;
         verify_rows_ = 0;
         verify_tree_active_ = false;
-        hc.invalidate();   // no snapshot of a partly written state
+        hc.invalidate();
+        last_lcp_snapshot_len_ = 0;   // no snapshot of a partly written state
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
         }
@@ -6826,6 +6834,7 @@ private:
         // Fail closed until every cache is cleared or restored.
         state_valid = false;
         hc.invalidate();
+        last_lcp_snapshot_len_ = 0;
         for (auto& d : devs) d.q.wait_and_throw();
         // Wave-22V: drain the staging copies. Probation slots stay resident across sequences; their hit counts
         // halve, so the next prompt's traffic takes over quickly.
@@ -6961,6 +6970,7 @@ public:
                     moe_layout_valid_ = false;
                     state_valid = false;
                     hc.invalidate();
+                    last_lcp_snapshot_len_ = 0;
                     throw;
                 }
             }
@@ -7019,13 +7029,41 @@ public:
         return dsv41_prefill(tokens, n, max_chunk_in, effective_prefill_chunk());
     }
     void finish_request() override {
-        if (hc.active(1)) (void)dsv41_save_snapshot(-1);
+        if (hc.active(1)) (void)dsv41_save_snapshot(-1, last_lcp_snapshot_len_);
+    }
+
+    // Prefill tokens[span_begin, span_end) as if span_end were the end of the prompt: the causal cone, the DSpark tap
+    // tail and the Engram lookahead all stop at span_end, so the state at span_end equals a standalone prefill of
+    // tokens[0, span_end) (all 40 blocks run the last 127+ rows; window and DSpark rings are complete). The caller
+    // holds the FutureGuard. Returns the head token of the last chunk when compute_final_logits, else -1.
+    int32_t run_prefill_span(const int32_t* tokens, size_t span_begin, size_t span_end, size_t width,
+                             bool compute_final_logits) {
+        int32_t last_tok = -1;
+        if (span_end <= span_begin) return last_tok;
+        const auto chunks = dsv41_speed_cone::build_causal_cone_chunks(
+            int(span_end - span_begin), int(width), causal_cone_prefill_ && use_cone_ramp256());
+        for (size_t idx = 0; idx < chunks.size(); ++idx) {
+            const auto& c = chunks[idx];
+            const size_t off = span_begin + size_t(c.start);
+            const size_t chunk = size_t(c.end - c.start);
+            const size_t rem = span_end - (off + chunk);  // relative to the span end, bounded by max_ctx
+            cone_width_ = c.end - c.start;
+            cone_planned_blocks_ = causal_cone_prefill_ ? c.blocks : dsv41_graph_detail::kLayers;
+            set_prefill_future_tokens(int(rem));
+            // Engram lookahead target: the chunk the next iteration will run (the caller owns tokens).
+            next_prefill_tokens_ = (idx + 1 < chunks.size()) ? (tokens + span_begin + chunks[idx + 1].start) : nullptr;
+            next_prefill_M_ = (idx + 1 < chunks.size()) ? (chunks[idx + 1].end - chunks[idx + 1].start) : 0;
+            last_tok = forward_chunk(tokens + off, int(chunk), compute_final_logits && rem == 0);
+        }
+        return last_tok;
     }
 
     // Keep the shared cache's prefix and sampling rules. Only the rank-copy schedule is model-specific.
     int32_t dsv41_prefill(const int32_t* tokens, size_t n, int max_chunk_in, int chunk_cap) {
         hc.last = {};
         if (!tokens || n == 0) return -1;
+        const bool cur_pos_was_zero = (cur_pos == 0);
+        if (cur_pos_was_zero) last_lcp_snapshot_len_ = 0;
         if (n > size_t(std::max(0, max_ctx - cur_pos)))
             throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         const size_t width = size_t(std::clamp(max_chunk_in, 1, chunk_cap));
@@ -7034,9 +7072,13 @@ public:
         if (serial_trace_ && hc.active(1))
             throw std::invalid_argument("DeepSeek41: disable prefix caching for complete serial traces");
         if (speed_mode_) {
-            if (cached_speed_delta_ && *cached_speed_delta_ != speed_delta_) hc.invalidate();
+            if (cached_speed_delta_ && *cached_speed_delta_ != speed_delta_) {
+                hc.invalidate();
+                hc.cache.clear();
+            }
             cached_speed_delta_ = speed_delta_;
         }
+        const bool lcp_on = b70::host_cache_lcp_enabled();
         size_t restored = 0;
         int32_t next_tok = -1;
         if (hc.active(1) && cur_pos == 0 && lookup_n) {
@@ -7050,9 +7092,18 @@ public:
                 }
                 hc.last.restore_ms = (now_s() - t0) * 1e3;
                 restored = hit->tokens.size();
+                if (lcp_on && restored > 0) last_lcp_snapshot_len_ = restored;
                 if (restored == n) next_tok = hit->next_tok;
             }
         }
+        // Wave-25B: checkpoint the longest prefix shared with a recent prompt so the next prompt that shares it
+        // restores there. Planned only for a fresh greedy prompt whose history can be saved (a Speed delta change
+        // invalidates it); every fresh prompt is recorded (token IDs only) when B70_HOST_CACHE_LCP is enabled.
+        const size_t lcp_target = (lcp_on && hc.active(1) && hc.hist_ok && cur_pos_was_zero && !sampling)
+            ? prefix_lcp_.plan_checkpoint(tokens, n, restored, hc.cache.min_tokens(), true)
+            : 0;
+        if (lcp_on && hc.active(1) && cur_pos_was_zero) prefix_lcp_.record(tokens, n);
+        size_t saved_lcp = 0;
         if (restored < n) {
             struct FutureGuard {
                 DeepSeek41Graph& g;
@@ -7065,24 +7116,25 @@ public:
                 }
             } guard{*this};
             cone_width_ = int(width);  // Ramp256 steps 512 -> 256 per chunk while preserving contract
-            const auto chunks = dsv41_speed_cone::build_causal_cone_chunks(
-                int(n - restored), int(width), causal_cone_prefill_ && use_cone_ramp256());
-            for (size_t idx = 0; idx < chunks.size(); ++idx) {
-                const auto& c = chunks[idx];
-                const size_t off = restored + size_t(c.start);
-                const size_t chunk = size_t(c.end - c.start);
-                const size_t rem = n - (off + chunk);  // bounded by max_ctx
-                cone_width_ = c.end - c.start;
-                cone_planned_blocks_ = causal_cone_prefill_ ? c.blocks : dsv41_graph_detail::kLayers;
-                set_prefill_future_tokens(int(rem));
-                // Engram lookahead target: the chunk the next iteration will run (the caller owns tokens).
-                next_prefill_tokens_ = (idx + 1 < chunks.size()) ? (tokens + restored + chunks[idx + 1].start) : nullptr;
-                next_prefill_M_ = (idx + 1 < chunks.size()) ? (chunks[idx + 1].end - chunks[idx + 1].start) : 0;
-                next_tok = forward_chunk(tokens + off, int(chunk), rem == 0);
+            if (lcp_target > restored && lcp_target < n) {
+                // Phase 1 ends exactly at lcp_target with full-depth final rows and no head; its snapshot is the
+                // state of a standalone tokens[0, lcp_target) prefill. Phase 2 continues from it like a restore.
+                (void)run_prefill_span(tokens, restored, lcp_target, width, false);
+                const double kt0 = now_s();
+                if (dsv41_save_snapshot(-1, 0)) {
+                    hc.last.keep_ms += (now_s() - kt0) * 1e3;
+                    saved_lcp = lcp_target;
+                }
+                next_tok = run_prefill_span(tokens, lcp_target, n, width, true);
+            } else {
+                next_tok = run_prefill_span(tokens, restored, n, width, true);
             }
+            // Keep the new checkpoint (or restored prefix set above) resident through the full-prompt save below and
+            // finish_request's save. A continuation (cur_pos > 0) keeps its fresh prefill's prefix.
+            if (lcp_on && saved_lcp) last_lcp_snapshot_len_ = saved_lcp;
             if (hc.active(1) && !sampling) {
-                const double t0 = now_s();
-                if (dsv41_save_snapshot(next_tok)) hc.last.keep_ms = (now_s() - t0) * 1e3;
+                const double kt0 = now_s();
+                if (dsv41_save_snapshot(next_tok, last_lcp_snapshot_len_)) hc.last.keep_ms += (now_s() - kt0) * 1e3;
             }
         }
         hc.last.restored = restored;
@@ -7263,7 +7315,8 @@ public:
         std::fputc('\n', stderr);
     }
 
-    bool dsv41_save_snapshot(int32_t next_tok) {
+    // protected_prefix_len > 0 names a saved prefix of this sequence that eviction for this save must not remove.
+    bool dsv41_save_snapshot(int32_t next_tok, size_t protected_prefix_len = 0) {
         using namespace dsv41_graph_detail;
         const int pos = current_pos();
         if (!hc.active(1) || !hc.hist_ok || !state_valid || pos <= 0 || pos > max_ctx ||
@@ -7279,7 +7332,8 @@ public:
                 total += sizes[r];
             }
             entry.key = hc_key();
-            if (!hc.cache.prepare_slot(entry.key, hc.hist.data(), hc.hist.size(), total, next_tok)) return false;
+            if (!hc.cache.prepare_slot(entry.key, hc.hist.data(), hc.hist.size(), total, next_tok,
+                                       protected_prefix_len)) return false;
             entry.tokens = hc.hist;
             entry.next_tok = next_tok;
             entry.rank_blobs.resize(size_t(n_ranks_));
@@ -7291,7 +7345,7 @@ public:
         CopyTimings timings{};
         hc_copy_ranks(entry, pos, false, timings);
         try {
-            if (!hc.cache.insert(std::move(entry))) return false;
+            if (!hc.cache.insert(std::move(entry), protected_prefix_len)) return false;
         } catch (const std::bad_alloc&) {
             return false;
         }

@@ -907,6 +907,16 @@ jobs:
       - name: Test Wave-25A code-swarm benchmark harness on mock SSE server
         timeout-minutes: 2
         run: python3 -B -m unittest -v arcane/benchmarks/test_bench_code_swarm.py
+      - name: Test Wave-25B online LCP shared-prefix tracker on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Iarcane/include/runtime arcane/tests/test_w25b_prefix_lcp_cpu.cpp -o /tmp/test_w25b_prefix_lcp_cpu
+          ASAN_OPTIONS=detect_leaks=0 /tmp/test_w25b_prefix_lcp_cpu
+      - name: Test Wave-25B DeepSeek-V4.1 2-phase causal-cone LCP split on CPU
+        timeout-minutes: 3
+        run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror arcane/tests/test_dsv41_w25b_lcp_split_cpu.cpp -o /tmp/test_dsv41_w25b_lcp_split_cpu
+          ASAN_OPTIONS=detect_leaks=0 /tmp/test_dsv41_w25b_lcp_split_cpu
 
   windows-engine-pipe:
     runs-on: windows-latest

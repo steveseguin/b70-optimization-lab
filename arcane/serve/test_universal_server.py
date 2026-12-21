@@ -728,8 +728,39 @@ class ReplicaAffinityTest(unittest.TestCase):
         self.pool.remember_prompt(self.b, [1, 2])
         self.assertIs(self.pool.acquire(), self.a)
         self.assertIs(self.pool.acquire(), self.b)
-        self.assertIs(self.pool.acquire([1, 2]), self.a)
+        # Equal in-flight load (1 vs 1) tie-breaks by cached prefix match, then load wins again.
         self.assertIs(self.pool.acquire([1, 2]), self.b)
+        self.assertIs(self.pool.acquire([1, 2]), self.a)
+
+    def test_affinity_works_for_wide_replicas_and_request_queue_size(self):
+        self.assertGreaterEqual(server.ThreadingHTTPServer.request_queue_size, 256)
+        self.a.scheduler = object()
+        self.b.scheduler = object()
+        ids = list(range(80))
+        self.pool.remember_prompt(self.b, ids)
+        chosen = self.pool.acquire(ids)
+        self.assertIs(chosen, self.b)
+        self.assertEqual(self.b.in_flight, 1)
+        self.pool.release(chosen)
+
+    def test_multi_replica_default_env_scaling(self):
+        self.assertEqual(server._multi_replica_default_env(1, 1, {}, mem_total_mib=16384), {})
+        self.assertEqual(server._multi_replica_default_env(6, 1, {}, mem_total_mib=65536), {})
+        scaled = server._multi_replica_default_env(6, 1, {}, mem_total_mib=16384)
+        self.assertEqual(scaled, {"B70_PLE_CACHE_ROWS": "43690", "B70_HOST_CACHE_MB": "170"})
+        wide_scaled = server._multi_replica_default_env(6, 8, {}, mem_total_mib=16384)
+        self.assertEqual(wide_scaled, {"B70_PLE_CACHE_ROWS": "43690"})
+        explicit = server._multi_replica_default_env(
+            6, 1, {"B70_PLE_CACHE_ROWS": "99999", "B70_HOST_CACHE_MB": "512"}, mem_total_mib=16384
+        )
+        self.assertEqual(explicit, {})
+        partial = server._multi_replica_default_env(
+            12, 1, {"B70_HOST_CACHE_MB": "64"}, mem_total_mib=16384
+        )
+        self.assertEqual(partial, {"B70_PLE_CACHE_ROWS": "32768"})
+        with patch.object(server, "_read_mem_total_mib", return_value=None):
+            self.assertEqual(server._multi_replica_default_env(6, 1, {}), {})
+
 
 
 class ReplicaHealthTest(unittest.TestCase):
@@ -1456,6 +1487,12 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertIn(("R", []), worker.commands)
         worker.on_wide = None
         self.assertEqual(self.result(sched.submit([70], 1, [])), ([71], "length"))
+
+    def test_wc_default_chunk_is_256(self):
+        worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
+        sched = self.scheduler(worker, {})
+        self.assertEqual(sched._prefill_chunk, 256)
+        self.assertEqual(sched.stats()["wide_prefill_chunk"], 256)
 
 
 class ChatContentTest(unittest.TestCase):
