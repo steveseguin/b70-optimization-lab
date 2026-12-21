@@ -212,8 +212,12 @@ class TestBenchCodeSwarm(unittest.TestCase):
         )
         self.assertNotIn("--draft", cmd_ds_wide)
         self.assertNotIn("--spec", cmd_ds_wide)
+        cmd_ds_s32, _ = bcs.build_server_cmd(
+            preset="deepseek41-iq2", topology="1x6", slots=32, mode="balanced", port=9999,
+        )
+        self.assertEqual(cmd_ds_s32[cmd_ds_s32.index("--slots") + 1], "32")
         with self.assertRaises(ValueError):
-            bcs.build_server_cmd(preset="deepseek41-iq2", topology="1x6", slots=17, mode="balanced")
+            bcs.build_server_cmd(preset="deepseek41-iq2", topology="1x6", slots=33, mode="balanced")
         with self.assertRaises(ValueError):
             bcs.build_server_cmd(
                 preset="deepseek41-iq2", topology="1x6", slots=8, mode="balanced", drafter="dspark",

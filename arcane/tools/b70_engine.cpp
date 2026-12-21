@@ -1609,7 +1609,7 @@ int main(int argc, char** argv) {
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
                 "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1, FP16 KV default),\n"
-                "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..16,\n"
+                "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..32,\n"
                 "                 lossless, balanced or speed, FP16 KV only)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
@@ -2030,13 +2030,20 @@ int main(int argc, char** argv) {
         }
         // Wave-8E: "mode=..." (+ ", topk=.., delta=.." in speed); Wave-8G: + ", wire=f32|bf16" on TP > 1.
         const std::string mode_s = eng.quality_desc(", ") + eng.wire_desc(", ");
+        const char* kv_str = [](auto& e) -> const char* {
+#ifndef B70_XE_LPG
+            if constexpr (std::is_same_v<std::decay_t<decltype(e)>, b70::NativeInklingEngine>)
+                return e.q8_kv ? "q8_0" : "f16";
+#endif
+            return e.kv_name();
+        }(eng);
         if (eng.mtp_draft_count() > 0 && (total_drafted > 0 || mtp_steps > 0)) {
             if (eng.mtp_is_adaptive()) {
                 const double avg_nd = static_cast<double>(total_drafted) / std::max(mtp_steps, 1);
                 const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
                 std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d(adapt), steps=%d, avg_nd=%.2f, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
                             gen.size(), dec_ms, dec_tps,
-                            eng.kv_name(), cards.size(), slots,
+                            kv_str, cards.size(), slots,
                             eng.mtp_draft_count(), mtp_steps, avg_nd, tok_per_step,
                             total_accepted, total_drafted,
                             100.0 * total_accepted / std::max(total_drafted, 1), mode_s.c_str());
@@ -2044,7 +2051,7 @@ int main(int argc, char** argv) {
                 const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
                 std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, %s=%d, steps=%d, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
                             gen.size(), dec_ms, dec_tps,
-                            eng.kv_name(), cards.size(), slots,
+                            kv_str, cards.size(), slots,
                             eng.spec_kind(), eng.mtp_draft_count(), mtp_steps, tok_per_step,
                             total_accepted, total_drafted,
                             100.0 * total_accepted / std::max(total_drafted, 1), mode_s.c_str());
@@ -2052,7 +2059,7 @@ int main(int argc, char** argv) {
         } else {
             std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d, %s]\n",
                         gen.size(), dec_ms, dec_tps,
-                        eng.kv_name(), cards.size(), slots, eng.mtp_draft_count(), mode_s.c_str());
+                        kv_str, cards.size(), slots, eng.mtp_draft_count(), mode_s.c_str());
         }
         std::printf("TOKENS ");
         for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);
@@ -2402,7 +2409,7 @@ int main(int argc, char** argv) {
 
     int speed_topk_cfg = speed_topk_cli;
     float speed_delta_cfg = speed_delta_set ? speed_delta_cli : b70::kSpeedDeltaDefault;
-    // DeepSeek-V4.1-Flash runs expert-parallel over 1..8 cards, 1..16 sequences, FP16 KV in every mode. Checked before
+    // DeepSeek-V4.1-Flash runs expert-parallel over 1..8 cards, 1..32 sequences, FP16 KV in every mode. Checked before
     // --print-dispatch so a wrong topology exits 2 without touching 154 GiB of weights.
     int dsv41_spec_k = 0;   // deepseek41 DSpark depth (0 = no drafter)
     if (detected_arch == "deepseek41") {
@@ -2411,12 +2418,12 @@ int main(int argc, char** argv) {
                          cards.size());
             return 2;
         }
-        if (slots < 1 || slots > 16) {
-            std::fprintf(stderr, "ERROR: deepseek41 supports --slots 1..16 (got %d)\n", slots);
+        if (slots < 1 || slots > 32) {
+            std::fprintf(stderr, "ERROR: deepseek41 supports --slots 1..32 (got %d)\n", slots);
             return 2;
         }
         if (wide_bench > 0 && slots < 2) {
-            std::fprintf(stderr, "ERROR: deepseek41 --wide-bench requires --slots 2..16 (got %d)\n", slots);
+            std::fprintf(stderr, "ERROR: deepseek41 --wide-bench requires --slots 2..32 (got %d)\n", slots);
             return 2;
         }
         if (slots > 1 && !draft_path.empty()) {

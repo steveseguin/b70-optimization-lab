@@ -137,6 +137,7 @@
 #include <optional>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #endif
 
@@ -146,7 +147,7 @@ namespace dsv41_graph_detail {
 
 inline constexpr int kExperts = 384, kTopK = 6, kVerifyMax = 8;
 
-inline constexpr int kMaxWideSlots = 16;
+inline constexpr int kMaxWideSlots = 32;
 
 inline std::string dsv41_wide_args_error(int wide_slots, const int32_t* tokens, const int32_t* slots,
                                          const int32_t* pos_arr, int B, const std::vector<int>& slot_pos,
@@ -382,6 +383,10 @@ struct WidePositions {
             if (m < B) dst[m] = pos[m];
     }
 };
+
+// Wave-25H: 32 positions travel in one 144-byte argument block; the unrolled
+// loop stores with constant indices (no private array, no spill).
+static_assert(sizeof(WidePositions) <= 160);
 
 inline void set_wide_positions(sycl::queue& q, int32_t* pos_dev, std::array<int32_t, kMaxWideSlots> pos, int B) {
     q.single_task(WidePositions{pos_dev, pos, B});
@@ -1431,7 +1436,7 @@ class DeepSeek41Graph final : public ModelGraph {
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk;
     static int checked_slot_count(int n) {
         if (n < 1 || n > dsv41_graph_detail::kMaxWideSlots)
-            throw std::invalid_argument("DeepSeek41: --slots must be in 1..16");
+            throw std::invalid_argument("DeepSeek41: --slots must be in 1..32");
         return n;
     }
     // Allocate the outer vectors once. The legacy single-sequence paths alias slot zero for their lifetime.
@@ -1516,6 +1521,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool lossless_hits_mr_pf_hybrid_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR_PF_HYBRID", true);
     bool wide_attn_batch_ = env_flag("B70_DSV41_WIDE_ATTN_BATCH", true);
     bool unsloth_bal_m16_ = env_flag("B70_DSV41_UNSLOTH_BAL_M16", true);
+    // Wave-25H: Balanced wide M = 17..32 runs [0,16) and [16,M) through the M16 / M8 kernels.
+    bool bal_m16_chunk_ = env_flag("B70_DSV41_BAL_M16_CHUNK", true);
     bool unsloth_bal_decode_ = env_flag("B70_DSV41_UNSLOTH_BAL_DECODE", true);
     bool unsloth_bal_dec_v2_ = env_flag("B70_DSV41_UNSLOTH_BAL_DEC_V2", true);
     bool q8p_wqb_rope_dec_ = env_flag("B70_DSV41_Q8P_WQB_ROPE_DEC", false);
@@ -4318,6 +4325,24 @@ private:
                balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_;
     }
 
+    // Wave-25H: a Balanced wide step of 17..32 rows otherwise falls between the M16 kernels (<= 16) and
+    // fast_q8p (>= 33) into 8-row slices, 3-4 weight passes per projection. Run rows [0,16) on the M16
+    // kernel and the tail [16,M) on M16 (9..16 rows) or the shipped Balanced M8 kernel (1..8 rows). The M16
+    // kernels repeat the M8 arithmetic per 8-row group, so every row keeps its M <= 16 bits.
+    bool use_bal_m16_chunks(int M) const noexcept {
+        return bal_m16_chunk_ && wide_step_active_ && M > 16 && M <= 32 && use_bal_m16(16);
+    }
+
+    // Validate both chunks before launching either; a validated chunk that declines is a logic error.
+    template<class Can, class Run>
+    static bool run_bal_m16_chunks(int M, Can&& can, Run&& run) {
+        const int tail = M - 16;
+        if (M <= 16 || M > 32 || !can(0, 16) || !can(16, tail)) return false;
+        if (!run(0, 16) || !run(16, tail))
+            throw std::logic_error("DeepSeek41: validated Balanced M16 chunk declined");
+        return true;
+    }
+
     // Only the new wide MLA path can supply a packed Q8 decode input at M <= 8.
     bool can_woa_q8p_wide_hf(sycl::queue& q, const DevWeight& w, const Rank& rk, int M) const {
         using namespace dsv41_graph_detail;
@@ -4939,18 +4964,58 @@ private:
         const bool bal_m16 = use_bal_m16(M);
         const bool bal_m8 = M >= 1 && M <= 8 && balanced_mode_ && balanced_dense_dpas_ &&
                             dense_xmx_packed_ && unsloth_bal_decode_;
+        // Wave-25H: rows [off, off + n) of a Balanced 17..32-row wide step.
+        const auto qkv_chunks = [&](bool q8) {
+            const auto io = [&](int off) {
+                return std::tuple{rk.cur + size_t(off) * kEmbd, rk.qa + size_t(off) * kQLora,
+                                  rk.kv_raw + size_t(off) * kHeadDim};
+            };
+            return run_bal_m16_chunks(M,
+                [&](int off, int n) {
+                    const auto [x, y0, y1] = io(off);
+                    if (n >= 9)
+                        return q8 ? m16::can_launch_q8p_dual_qkv_m16(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr,
+                                                                     b.wkv.ptr, x, y0, y1, n)
+                                  : m16::can_launch_q6k_xmx_dual_qkv_m16(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr,
+                                                                         b.wkv.ptr, x, y0, y1, n);
+                    return q8 ? dsv41_unsloth_bal::can_launch_q8p_dual_qkv(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr,
+                                                                           b.wkv.ptr, x, y0, y1, n, kQLora,
+                                                                           kHeadDim, kEmbd)
+                              : unsloth_bal_dec_v2_ &&
+                                    dsv41_unsloth_bal::can_launch_q6k_xmx_dual_qkv(
+                                        q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, x, y0, y1, n, kQLora,
+                                        kHeadDim, kEmbd);
+                },
+                [&](int off, int n) {
+                    const auto [x, y0, y1] = io(off);
+                    if (n >= 9)
+                        return q8 ? m16::try_launch_q8p_dual_qkv_m16(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr,
+                                                                     b.wkv.ptr, x, y0, y1, n)
+                                  : m16::try_launch_q6k_xmx_dual_qkv_m16(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr,
+                                                                         b.wkv.ptr, x, y0, y1, n);
+                    return q8 ? dsv41_unsloth_bal::try_launch_q8p_dual_qkv(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr,
+                                                                           b.wkv.ptr, x, y0, y1, n, kQLora,
+                                                                           kHeadDim, kEmbd)
+                              : dsv41_unsloth_bal::try_launch_q6k_xmx_dual_qkv(
+                                    q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, x, y0, y1, n, kQLora,
+                                    kHeadDim, kEmbd);
+                });
+        };
+        const bool bal_qkv_chunks = use_bal_m16_chunks(M);
         const bool bal_dual_qkv_q8p = b.wq_a.type == GGML_Q8_0_P && b.wkv.type == GGML_Q8_0_P &&
             (bal_m16 ? m16::try_launch_q8p_dual_qkv_m16(
                            q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M)
-                     : bal_m8 && dsv41_unsloth_bal::try_launch_q8p_dual_qkv(
+                     : bal_m8 ? dsv41_unsloth_bal::try_launch_q8p_dual_qkv(
                            q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
-                           rk.kv_raw, M, kQLora, kHeadDim, kEmbd));
+                           rk.kv_raw, M, kQLora, kHeadDim, kEmbd)
+                     : bal_qkv_chunks && qkv_chunks(true));
         const bool bal_dual_qkv_q6k_xmx = b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
             (bal_m16 ? m16::try_launch_q6k_xmx_dual_qkv_m16(
                            q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M)
-                     : bal_m8 && unsloth_bal_dec_v2_ && dsv41_unsloth_bal::try_launch_q6k_xmx_dual_qkv(
+                     : bal_m8 ? unsloth_bal_dec_v2_ && dsv41_unsloth_bal::try_launch_q6k_xmx_dual_qkv(
                            q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
-                           rk.kv_raw, M, kQLora, kHeadDim, kEmbd));
+                           rk.kv_raw, M, kQLora, kHeadDim, kEmbd)
+                     : bal_qkv_chunks && qkv_chunks(false));
         const bool raw_dual_qkv_q6k = !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 &&
                                       !bal_dual_qkv_q8p && !bal_dual_qkv_q6k_xmx &&
                                       can_raw_q6k_decode(M) && rk.q5k_hf &&
@@ -5121,11 +5186,55 @@ private:
             dsv41_unsloth_bal::try_launch_q8p_wqb_rope(
                 q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos);
         // The in-order queue finishes RoPE's [M,64] table before wo_a reuses rk.cat.
-        const bool m16_rope = bal_m16 &&
+        // Wave-25H: Balanced wide 17..32 rows. Each chunk rebuilds the [n,64] RoPE table at rk.cat from its own
+        // positions; the in-order queue finishes chunk 0's reads before chunk 1 rewrites the table.
+        const auto wqb_rope_chunks = [&](bool q8) {
+            const auto io = [&](int off) {
+                return std::tuple{rk.qr + size_t(off) * b.wq_b.K, rk.q + size_t(off) * b.wq_b.N,
+                                  tree_pos ? tree_pos + off : nullptr};
+            };
+            return run_bal_m16_chunks(M,
+                [&](int off, int n) {
+                    const auto [x, y, tp] = io(off);
+                    if (n >= 9)
+                        return q8 ? m16::can_launch_q8p_wqb_rope_m16(q, b.wq_b.type, b.wq_b.ptr, x, y, rk.cat, n,
+                                                                     pos0 + off, b.ratio, b.wq_b.N, b.wq_b.K, tp)
+                                  : m16::can_launch_q6k_xmx_wqb_rope_m16(q, b.wq_b.type, b.wq_b.ptr, x, y, rk.cat,
+                                                                         n, pos0 + off, b.ratio, b.wq_b.N,
+                                                                         b.wq_b.K, tp);
+                    return q8 ? q8p_wqb_rope_dec_ &&
+                                    dsv41_unsloth_bal::can_launch_q8p_wqb_rope(q, b.wq_b.type, b.wq_b.ptr, x, y,
+                                                                               rk.cat, n, pos0 + off, b.ratio,
+                                                                               b.wq_b.N, b.wq_b.K, tp)
+                              : unsloth_bal_dec_v2_ &&
+                                    dsv41_unsloth_bal::can_launch_q6k_xmx_wqb_rope(q, b.wq_b.type, b.wq_b.ptr, x, y,
+                                                                                   rk.cat, n, pos0 + off, b.ratio,
+                                                                                   b.wq_b.N, b.wq_b.K, tp);
+                },
+                [&](int off, int n) {
+                    const auto [x, y, tp] = io(off);
+                    if (n >= 9)
+                        return q8 ? m16::try_launch_q8p_wqb_rope_m16(q, b.wq_b.type, b.wq_b.ptr, x, y, rk.cat, n,
+                                                                     pos0 + off, b.ratio, b.wq_b.N, b.wq_b.K, tp)
+                                  : m16::try_launch_q6k_xmx_wqb_rope_m16(q, b.wq_b.type, b.wq_b.ptr, x, y, rk.cat,
+                                                                         n, pos0 + off, b.ratio, b.wq_b.N,
+                                                                         b.wq_b.K, tp);
+                    return q8 ? dsv41_unsloth_bal::try_launch_q8p_wqb_rope(q, b.wq_b.type, b.wq_b.ptr, x, y, rk.cat,
+                                                                           n, pos0 + off, b.ratio, b.wq_b.N,
+                                                                           b.wq_b.K, tp)
+                              : dsv41_unsloth_bal::try_launch_q6k_xmx_wqb_rope(q, b.wq_b.type, b.wq_b.ptr, x, y,
+                                                                               rk.cat, n, pos0 + off, b.ratio,
+                                                                               b.wq_b.N, b.wq_b.K, tp);
+                });
+        };
+        const bool m16_rope = (bal_m16 &&
             (m16::try_launch_q8p_wqb_rope_m16(
                  q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos) ||
              m16::try_launch_q6k_xmx_wqb_rope_m16(
-                 q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos));
+                 q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos))) ||
+            (use_bal_m16_chunks(M) &&
+             ((b.wq_b.type == GGML_Q8_0_P && wqb_rope_chunks(true)) ||
+              (b.wq_b.type == GGML_Q6_K && wqb_rope_chunks(false))));
         if (m16_rope || bal_wqb_q6k_xmx_rope || bal_wqb_q8p_dec_rope) {
             // Fused wq_b + RoPE already wrote rotated rk.q.
         } else if (wqb_rope_eligible) {
@@ -6215,6 +6324,44 @@ private:
                 if (!m16::try_launch_q8p_gemm_m16_nt2(
                         q, b.sh_down.type, b.sh_down.ptr, nullptr, sh_hf, rk.sh_out, nullptr, M, kEmbd, kFf))
                     throw std::logic_error("DeepSeek41: validated M16 sh_down declined");
+                profile_end(q, bp_.shexp_s);
+                return;
+            }
+            // Wave-25H: Balanced wide 17..32 rows. Chunk c runs gate/up/SwiGLU then sh_down on its own rows,
+            // reusing the front of rk.sh_a; the in-order queue orders chunk 1's writes after chunk 0's reads.
+            if (use_bal_m16_chunks(M) && b.sh_gate.type == GGML_Q8_0_P && b.sh_up.type == GGML_Q8_0_P &&
+                b.sh_down.K == kFf && b.sh_down.N == kEmbd &&
+                run_bal_m16_chunks(M,
+                    [&](int off, int n) {
+                        const float* x = rk.cur + size_t(off) * kEmbd;
+                        if (n < 9)
+                            return dsv41_unsloth_bal::can_launch_q8p_dual_shexp_swiglu(
+                                q, b.sh_gate.type, b.sh_up.type, b.sh_gate.ptr, b.sh_up.ptr, x, rk.sh_a,
+                                b.clamp_shexp, n, kFf, kEmbd);
+                        return m16::can_launch_q8p_gemm_m16_nt2(q, b.sh_down.type, b.sh_down.ptr, nullptr, sh_hf,
+                                                                rk.sh_out + size_t(off) * kEmbd, nullptr, n, kEmbd,
+                                                                kFf) &&
+                               m16::can_launch_q8p_dual_shexp_swiglu_m16_hf(
+                                   q, b.sh_gate.type, b.sh_up.type, b.sh_gate.ptr, b.sh_up.ptr, x, sh_hf,
+                                   b.clamp_shexp, n);
+                    },
+                    [&](int off, int n) {
+                        const float* x = rk.cur + size_t(off) * kEmbd;
+                        float* y = rk.sh_out + size_t(off) * kEmbd;
+                        if (n < 9) {
+                            if (!dsv41_unsloth_bal::try_launch_q8p_dual_shexp_swiglu(
+                                    q, b.sh_gate.type, b.sh_up.type, b.sh_gate.ptr, b.sh_up.ptr, x, rk.sh_a,
+                                    b.clamp_shexp, n, kFf, kEmbd))
+                                return false;
+                            project(q, b.sh_down, rk.sh_a, y, n);
+                            return true;
+                        }
+                        return m16::try_launch_q8p_dual_shexp_swiglu_m16_hf(
+                                   q, b.sh_gate.type, b.sh_up.type, b.sh_gate.ptr, b.sh_up.ptr, x, sh_hf,
+                                   b.clamp_shexp, n) &&
+                               m16::try_launch_q8p_gemm_m16_nt2(q, b.sh_down.type, b.sh_down.ptr, nullptr, sh_hf, y,
+                                                                nullptr, n, kEmbd, kFf);
+                    })) {
                 profile_end(q, bp_.shexp_s);
                 return;
             }

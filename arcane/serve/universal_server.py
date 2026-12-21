@@ -3620,7 +3620,7 @@ FP16_KV_ONLY_ARCHS = ("deepseek41",)
 # or speed (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
 DEEPSEEK41_MAX_CARDS = 8
 DEEPSEEK41_EP_RANGE = (1, DEEPSEEK41_MAX_CARDS)
-DEEPSEEK41_MAX_SLOTS = 16
+DEEPSEEK41_MAX_SLOTS = 32
 DEEPSEEK41_MODES = ("lossless", "balanced", "speed")
 DSPARK_SPEC_MAX = 5
 # Wave-21X: prompt-lookup n-gram drafting (--lookup K, verified by the unchanged target) instead of a DSpark --draft.
@@ -7036,6 +7036,43 @@ def _multi_replica_default_env(
     return out
 
 
+def _read_mem_available_gib() -> float | None:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) / (1024.0 * 1024.0)
+    except OSError:
+        return None
+    return None
+
+
+def _replica_load_workers(num_replicas: int, mem_available_gib: float | None = None) -> int:
+    """Bound concurrent replica startup to prevent host RAM spikes / earlyoom."""
+    if num_replicas <= 1:
+        return 1
+    raw = os.environ.get("B70_REPLICA_LOAD_WORKERS", "").strip()
+    if raw:
+        try:
+            n = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"B70_REPLICA_LOAD_WORKERS must be a positive integer (got {raw!r})") from exc
+        if n < 1:
+            raise ValueError(f"B70_REPLICA_LOAD_WORKERS must be a positive integer (got {raw!r})")
+        return min(num_replicas, n)
+    if num_replicas <= 2:
+        return num_replicas
+    avail = _read_mem_available_gib() if mem_available_gib is None else mem_available_gib
+    if avail is not None:
+        if avail < 6.0:
+            return 1
+        if avail < 12.0:
+            return 2
+    return num_replicas
+
+
 def _spawn_replicas(
     *,
     engine_bin: str,
@@ -7135,8 +7172,9 @@ def _spawn_replicas(
 
     replicas: list[ReplicaWorker | None] = [None] * len(card_groups)
     futs: dict[concurrent.futures.Future[ReplicaWorker], int] = {}
+    load_workers = _replica_load_workers(len(card_groups))
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(card_groups)) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=load_workers) as ex:
             for idx, group in enumerate(card_groups):
                 futs[ex.submit(_build_one, idx, group)] = idx
             for fut in concurrent.futures.as_completed(futs):

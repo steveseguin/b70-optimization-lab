@@ -23,7 +23,7 @@ using b70::PrefixLcpTracker;
 
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error("failed: " #expr); } while (false)
 
-static_assert(kMaxWideSlots == 16);
+static_assert(kMaxWideSlots == 32);
 static_assert(std::is_same_v<decltype(b70::dsv41_supports_wide_prefix_cache),
                              bool(const b70::ModelGraphBase*) noexcept>);
 static_assert(std::is_same_v<decltype(b70::dsv41_restore_wide_slot_prefix),
@@ -44,14 +44,14 @@ void arguments() {
                                      current, ctx, vocab).empty();
     };
     for (int B = 1; B <= kMaxWideSlots; ++B) CHECK(valid(B));
-    CHECK(!valid(0) && !valid(17));
+    CHECK(!valid(0) && !valid(kMaxWideSlots + 1));
     pos[1] = 0; // Only the second row starts a fresh request.
     CHECK(valid(2));
     slots[1] = slots[0];
     CHECK(!valid(2));
     slots[1] = -1;
     CHECK(!valid(2));
-    slots[1] = 16;
+    slots[1] = kMaxWideSlots;
     CHECK(!valid(2));
     slots[1] = 1;
     pos[1] = current[1] + 1;

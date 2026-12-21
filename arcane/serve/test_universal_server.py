@@ -3163,7 +3163,7 @@ class DeepSeek41ServingTest(unittest.TestCase):
             (["--cards", "0,01,1"], "Duplicate card"),
             (["--replica-cards", "0,1,2;2,3,4"], "must use disjoint cards"),
             (["--card", "-1"], "nonnegative card index"),
-            ([*self.SIX, "--slots", "17"], "supports --slots 1..16"),
+            ([*self.SIX, "--slots", "33"], "supports --slots 1..32"),
             ([*self.SIX, "--slots", "2", "--draft", draft], "--draft requires --slots 1"),
             ([*self.SIX, "--slots", "2", "--lookup", "2"], "requires --slots 1"),
             ([*self.SIX, "--mtp", "2"], "no --dflash or --mtp"),
@@ -3245,11 +3245,11 @@ class DeepSeek41ServingTest(unittest.TestCase):
                               ((["0,1,2,3,4,5,6,7,8"], 1, "", 0, 3, "", None), r"requires 1\.\.8 distinct"),
                               ((six, 2, "", 0, 3, "", None), "--lookup requires --slots 1"),
                               ((six, 2, "", 0, 0, str(self.draft), None), "--draft requires --slots 1"),
-                              ((six, 0, "", 0, 0, "", None), r"supports --slots 1\.\.16"),
-                              ((six, 17, "", 0, 0, "", None), r"supports --slots 1\.\.16")):
+                              ((six, 0, "", 0, 0, "", None), r"supports --slots 1\.\.32"),
+                              ((six, 33, "", 0, 0, "", None), r"supports --slots 1\.\.32")):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
                 server.validate_deepseek41_args(*args)
-        for wide_slots in (2, 4, 8, 16):
+        for wide_slots in (2, 4, 8, 16, 32):
             with self.subTest(wide_slots=wide_slots):
                 server.validate_deepseek41_args(six, wide_slots, "", 0, 0, "", None)
                 server.validate_deepseek41_args(six, wide_slots, "", -1, None, "", None)

@@ -9,7 +9,13 @@
 
 namespace b70::dsv41_attn {
 
-inline constexpr int kMaxWideSlots = 16;
+// Wave-25H: the scheduler holds up to 32 live sequences. Every device kernel
+// still sees at most kKernelMaxSlots, so its argument block and 15-way
+// select_arg are unchanged. Launchers run [0,16), [16,M) as in-order slices.
+inline constexpr int kMaxWideSlots = 32;
+inline constexpr int kKernelMaxSlots = 16;
+static_assert(kMaxWideSlots % kKernelMaxSlots == 0 && kKernelMaxSlots * 4 <= 64,
+              "split-K packs four bits per kernel slot into uint64_t");
 
 // Count and allocation passes use the same maximum. Wide rows have independent windows.
 inline constexpr size_t wide_window_elements(int swa, int rows, int slots, int head_dim) {
@@ -20,6 +26,16 @@ inline constexpr int wide_min_chunk(int base, int slots) {
     return std::max(base, slots);
 }
 
+// Slice i of an M-row wide batch: rows [first, first + count).
+struct WideSlice { int first, count; };
+inline constexpr int wide_slice_count(int M) {
+    return M <= 0 ? 0 : (M + kKernelMaxSlots - 1) / kKernelMaxSlots;
+}
+inline constexpr WideSlice wide_slice(int M, int i) {
+    const int first = i * kKernelMaxSlots;
+    return {first, std::min(kKernelMaxSlots, M - first)};
+}
+
 // Host-only descriptors never dereference these pointers. Declaring a
 // sycl::half class would conflict with the SYCL implementation's alias.
 #ifdef B70_SHARED_HOST_ONLY
@@ -28,21 +44,69 @@ using WideHalf = void;
 using WideHalf = sycl::half;
 #endif
 
-struct WideAttnSlots {
-    WideHalf* ring_f16[kMaxWideSlots]{};
-    const WideHalf* comp_rows_f16[kMaxWideSlots]{};
-    int32_t pos[kMaxWideSlots]{}, prev[kMaxWideSlots]{};
-    int32_t k_sel[kMaxWideSlots]{}, n_comp[kMaxWideSlots]{};
+template<int N>
+struct WideAttnSlotsN {
+    WideHalf* ring_f16[N]{};
+    const WideHalf* comp_rows_f16[N]{};
+    int32_t pos[N]{}, prev[N]{};
+    int32_t k_sel[N]{}, n_comp[N]{};
 };
 
-struct WideTopkSlots {
-    const WideHalf* comp_rows_f16[kMaxWideSlots]{};
-    const int32_t* cand_in[kMaxWideSlots]{};
-    int32_t* cand_out[kMaxWideSlots]{};
-    int32_t* topk_out[kMaxWideSlots]{};
-    int32_t pos[kMaxWideSlots]{}, n_comp[kMaxWideSlots]{};
-    int32_t k_blk_in[kMaxWideSlots]{}, k_blk_out[kMaxWideSlots]{}, k_sel_out[kMaxWideSlots]{};
+template<int N>
+struct WideTopkSlotsN {
+    const WideHalf* comp_rows_f16[N]{};
+    const int32_t* cand_in[N]{};
+    int32_t* cand_out[N]{};
+    int32_t* topk_out[N]{};
+    int32_t pos[N]{}, n_comp[N]{};
+    int32_t k_blk_in[N]{}, k_blk_out[N]{}, k_sel_out[N]{};
 };
+
+using WideAttnSlots = WideAttnSlotsN<kMaxWideSlots>;
+using WideTopkSlots = WideTopkSlotsN<kMaxWideSlots>;
+using KernelWideAttnSlots = WideAttnSlotsN<kKernelMaxSlots>;
+using KernelWideTopkSlots = WideTopkSlotsN<kKernelMaxSlots>;
+
+inline KernelWideAttnSlots slice_wide_slots(const WideAttnSlots& s, WideSlice x) {
+    KernelWideAttnSlots k{};
+    for (int i = 0; i < x.count; ++i) {
+        const int m = x.first + i;
+        k.ring_f16[i] = s.ring_f16[m];
+        k.comp_rows_f16[i] = s.comp_rows_f16[m];
+        k.pos[i] = s.pos[m];
+        k.prev[i] = s.prev[m];
+        k.k_sel[i] = s.k_sel[m];
+        k.n_comp[i] = s.n_comp[m];
+    }
+    return k;
+}
+
+inline KernelWideTopkSlots slice_wide_slots(const WideTopkSlots& s, WideSlice x) {
+    KernelWideTopkSlots k{};
+    for (int i = 0; i < x.count; ++i) {
+        const int m = x.first + i;
+        k.comp_rows_f16[i] = s.comp_rows_f16[m];
+        k.cand_in[i] = s.cand_in[m];
+        k.cand_out[i] = s.cand_out[m];
+        k.topk_out[i] = s.topk_out[m];
+        k.pos[i] = s.pos[m];
+        k.n_comp[i] = s.n_comp[m];
+        k.k_blk_in[i] = s.k_blk_in[m];
+        k.k_blk_out[i] = s.k_blk_out[m];
+        k.k_sel_out[i] = s.k_sel_out[m];
+    }
+    return k;
+}
+
+// Host outputs of a top-k slice (k_blk_in is cleared for empty slots).
+inline void unslice_wide_outputs(WideTopkSlots& s, const KernelWideTopkSlots& k, WideSlice x) {
+    for (int i = 0; i < x.count; ++i) {
+        const int m = x.first + i;
+        s.k_blk_in[m] = k.k_blk_in[i];
+        s.k_blk_out[m] = k.k_blk_out[i];
+        s.k_sel_out[m] = k.k_sel_out[i];
+    }
+}
 
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
 template<class... A> inline bool attend_and_update_window_dpas_wide(A&&...) { return false; }
@@ -63,8 +127,8 @@ template<class T, size_t... I>
 }
 
 template<class T>
-[[gnu::always_inline]] inline T at(const T (&a)[kMaxWideSlots], int m) {
-    return select_arg(a, m, std::make_index_sequence<kMaxWideSlots - 1>{});
+[[gnu::always_inline]] inline T at(const T (&a)[kKernelMaxSlots], int m) {
+    return select_arg(a, m, std::make_index_sequence<kKernelMaxSlots - 1>{});
 }
 
 inline void check_shape(sycl::queue& q, int M, int ratio) {
@@ -96,7 +160,7 @@ struct Buffers {
 };
 
 struct StageWindowWideEsimdKernel {
-    WideAttnSlots slots;
+    KernelWideAttnSlots slots;
     const float* kv;
     sycl::half* scratch;
     auto get(sycl::ext::oneapi::experimental::properties_tag) const { return dpas_detail::tree_dpas_props(); }
@@ -118,7 +182,7 @@ struct StageWindowWideEsimdKernel {
 };
 
 struct UpdateRingWideEsimdKernel {
-    WideAttnSlots slots;
+    KernelWideAttnSlots slots;
     const sycl::half* scratch;
     auto get(sycl::ext::oneapi::experimental::properties_tag) const { return dpas_detail::tree_dpas_props(); }
 
@@ -131,10 +195,10 @@ struct UpdateRingWideEsimdKernel {
 };
 
 struct MlaArgs {
-    const sycl::half* comp_rows_f16[kMaxWideSlots]{};
-    int32_t pos[kMaxWideSlots]{}, k_sel[kMaxWideSlots]{};
-    MlaArgs(const WideAttnSlots& s) {
-        for (int i = 0; i < kMaxWideSlots; ++i) {
+    const sycl::half* comp_rows_f16[kKernelMaxSlots]{};
+    int32_t pos[kKernelMaxSlots]{}, k_sel[kKernelMaxSlots]{};
+    MlaArgs(const KernelWideAttnSlots& s) {
+        for (int i = 0; i < kKernelMaxSlots; ++i) {
             comp_rows_f16[i] = s.comp_rows_f16[i];
             pos[i] = s.pos[i];
             k_sel[i] = s.k_sel[i];
@@ -155,7 +219,10 @@ struct Attention {
     float scale = 1.0f / std::sqrt(float(kHeadDim));
     uint64_t splits = 0; // four bits per slot, 0 = whole token
 
-    void stage(sycl::queue& q, int M, const float* kv, Buffers& buffers, const WideAttnSlots& slots) const {
+    // Host validation only. Also run over the whole batch (S = WideAttnSlots)
+    // so writes of one slice are checked against every other slice.
+    template<class S>
+    int validate(int M, const float* kv, Buffers& buffers, const S& slots) const {
         const size_t n = size_t(M) * width;
         require(bool(hf) == bool(sx) && bool(out) != bool(hf), "Expected FP32 or both packed outputs");
         buffers.add({scratch, size_t(M) * window}, true, 4);
@@ -179,10 +246,14 @@ struct Attention {
             }
         }
         buffers.add({topk, size_t(extent)}, false);
+        return rows;
+    }
+    void stage(sycl::queue& q, int M, const float* kv, Buffers& buffers, const KernelWideAttnSlots& slots) const {
+        const int rows = validate(M, kv, buffers, slots);
         q.parallel_for(sycl::nd_range<2>{{size_t(M), size_t((rows + 3) / 4) * 32}, {1, 32}},
                        StageWindowWideEsimdKernel{slots, kv, scratch});
     }
-    void update(sycl::queue& q, int M, const WideAttnSlots& slots) const {
+    void update(sycl::queue& q, int M, const KernelWideAttnSlots& slots) const {
         q.parallel_for(sycl::nd_range<1>{size_t(M) * 8, 8}, UpdateRingWideEsimdKernel{slots, scratch});
     }
     int ns(int m) const { return int((splits >> (4 * m)) & 15); }
@@ -236,44 +307,63 @@ struct MlaSplitKMergeWideKernel {
         b.template run<false>(it, 0u);
     }
 };
-} // namespace wide_detail
+// Exact per-sequence split count (0 = whole token). splits, when given,
+// receives four bits per slot and therefore needs M <= kKernelMaxSlots.
+template<class S>
+int splitk_plan(const S& slots, int M, MlaDpasVariant variant, bool enable_splitk, MlaSplitKScratch* ws,
+                uint64_t* splits) {
+    if (!enable_splitk) return 0;
+    require(ws && ws->d_partial_o && ws->d_partial_ml, "Missing wide split-K workspace");
+    if (!dpas_detail::is_exact_q2p2(variant)) return 0;
+    require(!splits || M <= kKernelMaxSlots, "Wide split-K plan exceeds one kernel slice");
+    int pitch = 0;
+    for (int m = 0; m < M; ++m) {
+        detail::end_pos(slots.pos[m], 1);
+        require(slots.k_sel[m] >= 0 && slots.k_sel[m] <= kTopK, "Invalid wide split-K selection");
+        const int tiles = dpas_detail::mla_total_tiles(slots.pos[m], slots.k_sel[m]);
+        const int ns = dpas_detail::splitk_splits(1, tiles);
+        pitch = std::max(pitch, ns);
+        if (splits) *splits |= uint64_t(ns) << (4 * m);
+    }
+    return pitch;
+}
 
-// topk is [M,kTopK], including when the selected lengths differ. The caller
-// supplies [M,kSwa,kHeadDim] scratch and one distinct ring per live sequence.
-inline bool attend_and_update_window_dpas_wide(
-    sycl::queue& q, const WideAttnSlots& slots, const float* queries, const float* kv, const float* sinks,
-    const int32_t* topk, int M, int ratio, sycl::half* scratch, float* out,
-    MlaDpasVariant variant = MlaDpasVariant::H32_SPLIT_SLM,
-    sycl::half* attn_out_hf_dev = nullptr, float* attn_out_sx_dev = nullptr,
-    MlaSplitKScratch* ws = nullptr, bool enable_splitk = false) {
-    using namespace wide_detail;
-    check_shape(q, M, ratio);
-    variant = dpas_detail::resolve_variant(variant, 1);
+inline void add_splitk(Buffers& buffers, const MlaSplitKScratch* ws, int M, int pitch) {
+    if (!pitch) return;
+    const size_t used = std::min(M, MlaSplitKScratch::kMaxSplitSlots / pitch) * pitch;
+    buffers.add({ws->d_partial_o, used * width}, true);
+    buffers.add({ws->d_partial_ml, used * kHeads * 2}, true);
+}
+
+// Whole-batch host check for M > kKernelMaxSlots: every write span of every
+// slice (rings, scratch, outputs, split-K workspace) against all other spans.
+// Each slice repeats its own check; this adds the cross-slice pairs.
+inline void check_wide_batch(const WideAttnSlots& slots, const float* queries, const float* kv,
+                             const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
+                             float* out, sycl::half* hf, float* sx, const MlaSplitKScratch* ws, int pitch) {
+    const Attention a{queries, sinks, KernelWideAttnSlots{}, topk, scratch, out, ratio,
+                      detail::resolve_rope(ratio), hf, sx};
+    Buffers buffers;
+    add_splitk(buffers, ws, std::min(M, kKernelMaxSlots), pitch);
+    a.validate(M, kv, buffers, slots);
+}
+
+// One kernel slice: M <= kKernelMaxSlots and every pointer already biased to
+// the slice's first row. This is exactly the Wave-25E launcher body.
+inline void attend_dpas_wide_slice(
+    sycl::queue& q, const KernelWideAttnSlots& slots, const float* queries, const float* kv, const float* sinks,
+    const int32_t* topk, int M, int ratio, sycl::half* scratch, float* out, MlaDpasVariant variant,
+    sycl::half* attn_out_hf_dev, float* attn_out_sx_dev, MlaSplitKScratch* ws, bool enable_splitk) {
+    require(M >= 1 && M <= kKernelMaxSlots, "Invalid wide attention slice");
     const bool pack = attn_out_hf_dev != nullptr;
-    require(!pack || dpas_detail::supports_fused_pack(variant), "Unsupported wide packed MLA variant");
     Attention a{queries, sinks, slots, topk, scratch, out, ratio, detail::resolve_rope(ratio),
                 attn_out_hf_dev, attn_out_sx_dev};
-    int pitch = 0, whole = M;
     Buffers buffers;
-    if (enable_splitk) {
-        require(ws && ws->d_partial_o && ws->d_partial_ml, "Missing wide split-K workspace");
-        if (dpas_detail::is_exact_q2p2(variant)) {
-            for (int m = 0; m < M; ++m) {
-                detail::end_pos(slots.pos[m], 1);
-                require(slots.k_sel[m] >= 0 && slots.k_sel[m] <= kTopK, "Invalid wide split-K selection");
-                const int tiles = dpas_detail::mla_total_tiles(slots.pos[m], slots.k_sel[m]);
-                const int ns = dpas_detail::splitk_splits(1, tiles);
-                pitch = std::max(pitch, ns);
-                a.splits |= uint64_t(ns) << (4 * m);
-                if (ns) --whole;
-            }
-        }
-        if (pitch) {
-            const size_t used = std::min(M, MlaSplitKScratch::kMaxSplitSlots / pitch) * pitch;
-            buffers.add({ws->d_partial_o, used * width}, true);
-            buffers.add({ws->d_partial_ml, used * kHeads * 2}, true);
-        }
-    }
+    const int pitch = splitk_plan(slots, M, variant, enable_splitk, ws, &a.splits);
+    int whole = M;
+    for (int m = 0; m < M; ++m)
+        if (a.ns(m)) --whole;
+    add_splitk(buffers, ws, M, pitch);
     a.stage(q, M, kv, buffers, slots);
     // Keep the exact per-sequence split count even when 16 x 8 exceeds
     // the existing 64 partial slots. Reuse them after each in-order merge.
@@ -327,6 +417,36 @@ inline bool attend_and_update_window_dpas_wide(
     case V::AUTO_FAST_V2:   throw std::logic_error("unresolved MLA DPAS variant");
     }
     a.update(q, M, slots);
+}
+} // namespace wide_detail
+
+// topk is [M,kTopK], including when the selected lengths differ. The caller
+// supplies [M,kSwa,kHeadDim] scratch and one distinct ring per live sequence.
+// M > kKernelMaxSlots runs in-order slices of kKernelMaxSlots rows. Each row's
+// arithmetic depends only on its own slot, so slicing is bit-exact.
+inline bool attend_and_update_window_dpas_wide(
+    sycl::queue& q, const WideAttnSlots& slots, const float* queries, const float* kv, const float* sinks,
+    const int32_t* topk, int M, int ratio, sycl::half* scratch, float* out,
+    MlaDpasVariant variant = MlaDpasVariant::H32_SPLIT_SLM,
+    sycl::half* attn_out_hf_dev = nullptr, float* attn_out_sx_dev = nullptr,
+    MlaSplitKScratch* ws = nullptr, bool enable_splitk = false) {
+    using namespace wide_detail;
+    check_shape(q, M, ratio);
+    variant = dpas_detail::resolve_variant(variant, 1);
+    const bool pack = attn_out_hf_dev != nullptr;
+    require(!pack || dpas_detail::supports_fused_pack(variant), "Unsupported wide packed MLA variant");
+    if (M > kKernelMaxSlots)
+        check_wide_batch(slots, queries, kv, sinks, topk, M, ratio, scratch, out, attn_out_hf_dev, attn_out_sx_dev,
+                         ws, splitk_plan(slots, M, variant, enable_splitk, ws, nullptr));
+    for (int i = 0; i < wide_slice_count(M); ++i) {
+        const WideSlice x = wide_slice(M, i);
+        const size_t f = size_t(x.first);
+        attend_dpas_wide_slice(q, slice_wide_slots(slots, x), queries + f * width, kv + f * kHeadDim, sinks,
+                               topk ? topk + f * kTopK : nullptr, x.count, ratio, scratch + f * window,
+                               out ? out + f * width : nullptr, variant,
+                               attn_out_hf_dev ? attn_out_hf_dev + f * width : nullptr,
+                               attn_out_sx_dev ? attn_out_sx_dev + f * (width / 32) : nullptr, ws, enable_splitk);
+    }
     return true;
 }
 
@@ -438,18 +558,27 @@ inline bool attend_and_update_window_tiled_wide(
     bool /*hgroup*/, bool /*fast_rope*/, bool fuse_derope) {
     using namespace wide_detail;
     check_shape(q, M, ratio);
-    Attention a{queries, sinks, slots, topk, scratch, out, ratio, detail::resolve_rope(ratio)};
-    Buffers buffers;
-    a.stage(q, M, kv, buffers, slots);
-    const int k = *std::max_element(slots.k_sel, slots.k_sel + M);
-    q.submit([&](sycl::handler& h) {
-        detail::LocalFloats logits(kSwa + k, h), partial(16, h);
-        sycl::local_accessor<int32_t, 1> rows(std::max(1, k), h);
-        const sycl::nd_range<1> range{size_t(M) * kHeads * 256, 256};
-        if (fuse_derope) h.parallel_for(range, TiledMlaWideKernel<true>{a, logits, partial, rows});
-        else h.parallel_for(range, TiledMlaWideKernel<false>{a, logits, partial, rows});
-    });
-    a.update(q, M, slots);
+    if (M > kKernelMaxSlots)
+        check_wide_batch(slots, queries, kv, sinks, topk, M, ratio, scratch, out, nullptr, nullptr, nullptr, 0);
+    for (int i = 0; i < wide_slice_count(M); ++i) {
+        const WideSlice x = wide_slice(M, i);
+        const size_t f = size_t(x.first);
+        const int n = x.count;
+        const KernelWideAttnSlots ks = slice_wide_slots(slots, x);
+        Attention a{queries + f * width, sinks, ks, topk ? topk + f * kTopK : nullptr, scratch + f * window,
+                    out ? out + f * width : nullptr, ratio, detail::resolve_rope(ratio)};
+        Buffers buffers;
+        a.stage(q, n, kv + f * kHeadDim, buffers, ks);
+        const int k = *std::max_element(ks.k_sel, ks.k_sel + n);
+        q.submit([&](sycl::handler& h) {
+            detail::LocalFloats logits(kSwa + k, h), partial(16, h);
+            sycl::local_accessor<int32_t, 1> rows(std::max(1, k), h);
+            const sycl::nd_range<1> range{size_t(n) * kHeads * 256, 256};
+            if (fuse_derope) h.parallel_for(range, TiledMlaWideKernel<true>{a, logits, partial, rows});
+            else h.parallel_for(range, TiledMlaWideKernel<false>{a, logits, partial, rows});
+        });
+        a.update(q, n, ks);
+    }
     return true;
 }
 
@@ -458,7 +587,7 @@ namespace wide_detail {
 // retires the entire workgroup before any pointer arithmetic or barrier.
 struct Selection {
     const float *iq, *iw;
-    WideTopkSlots slots;
+    KernelWideTopkSlots slots;
     float* scores;
     int32_t* ids;
     detail::Layout layout;
@@ -629,49 +758,61 @@ struct TopkMergeWideKernel {
 };
 } // namespace wide_detail
 
-// cand_in[m] selects restricted scoring for that slot only. The lengths are
-// host outputs, assigned before return. Device outputs follow queue order.
-inline bool select_lightning_topk_wide(
-    sycl::queue& q, WideTopkSlots& slots, const float* iq, const float* iw, int M, int ratio,
-    bool pick_cand_blocks, float* scores, size_t scores_cap, int32_t* idx, size_t idx_cap,
-    int top_k_rows = kTopK, int bs = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks,
-    bool fast_topk = false, bool dpas_scorer = false) {
-    using namespace wide_detail;
-    check_shape(q, M, ratio);
-    const auto layout = detail::layout(top_k_rows, cand_topk_blocks);
-    require(bs > 0 && bs <= detail::kTile, "Invalid wide candidate block size");
-    const int tile = detail::kTile / bs * bs;
-    Selection a{iq, iw, slots, scores, idx, layout, bs, tile, 0};
-    Buffers buffers;
-    int total = 0, max_in = 0, max_kr = 0, max_kb = 0;
+namespace wide_detail {
+struct TopkPlan { int total = 0, max_in = 0, max_kr = 0, max_kb = 0; };
+
+// Validates s[0..M) and assigns its host outputs in place (k_sel_out,
+// k_blk_out; k_blk_in = 0 for an empty slot). Run per slice, and over the
+// whole batch for M > kKernelMaxSlots so writes are checked across slices.
+template<class S>
+TopkPlan plan_topk(S& s, int M, int ratio, bool pick_cand_blocks, int top_k_rows, int bs, int cand_topk_blocks,
+                   const detail::Layout& layout, const float* scores, size_t scores_cap, const int32_t* idx,
+                   size_t idx_cap, const float* iq, const float* iw, bool dpas_scorer, Buffers& buffers) {
+    TopkPlan p;
     for (int m = 0; m < M; ++m) {
-        const int nc = slots.n_comp[m], kb = slots.k_blk_in[m];
-        check_count(slots.pos[m], nc, ratio);
+        const int nc = s.n_comp[m], kb = s.k_blk_in[m];
+        check_count(s.pos[m], nc, ratio);
         const int kr = std::min(nc, top_k_rows);
         const int keep = pick_cand_blocks ? std::min(detail::ceil_div(nc, bs), cand_topk_blocks) : 0;
-        a.slots.k_sel_out[m] = kr;
-        a.slots.k_blk_out[m] = keep;
+        s.k_sel_out[m] = kr;
+        s.k_blk_out[m] = keep;
         if (!nc) {
-            a.slots.k_blk_in[m] = 0;
+            s.k_blk_in[m] = 0;
             continue;
         }
-        require(slots.cand_in[m] ? !pick_cand_blocks && kb > 0 && kb <= cand_topk_blocks : kb == 0,
+        require(s.cand_in[m] ? !pick_cand_blocks && kb > 0 && kb <= cand_topk_blocks : kb == 0,
                 "Invalid wide restricted list");
-        buffers.add({slots.comp_rows_f16[m], size_t(nc) * kCompRowHalfs}, false, dpas_scorer ? 16 : 2);
-        buffers.add({slots.cand_in[m], size_t(kb)}, false);
-        buffers.add({slots.topk_out[m], size_t(kr)}, true);
-        buffers.add({slots.cand_out[m], size_t(keep)}, true);
-        max_in = std::max(max_in, kb);
-        max_kr = std::max(max_kr, kr);
-        max_kb = std::max(max_kb, keep);
-        total = std::max(total, kb ? kb * bs : nc);
+        buffers.add({s.comp_rows_f16[m], size_t(nc) * kCompRowHalfs}, false, dpas_scorer ? 16 : 2);
+        buffers.add({s.cand_in[m], size_t(kb)}, false);
+        buffers.add({s.topk_out[m], size_t(kr)}, true);
+        buffers.add({s.cand_out[m], size_t(keep)}, true);
+        p.max_in = std::max(p.max_in, kb);
+        p.max_kr = std::max(p.max_kr, kr);
+        p.max_kb = std::max(p.max_kb, keep);
+        p.total = std::max(p.total, kb ? kb * bs : nc);
     }
-    const size_t need = total ? size_t(M) * layout.stride() : 0;
+    const size_t need = p.total ? size_t(M) * layout.stride() : 0;
     require(scores_cap >= need && idx_cap >= need, "Insufficient wide selection scratch");
     buffers.add({scores, need}, true);
     buffers.add({idx, need}, true);
-    buffers.add({iq, total ? size_t(M) * kIdxHeads * kIdxDim : 0}, false, dpas_scorer ? 16 : 4);
-    buffers.add({iw, total ? size_t(M) * kIdxHeads : 0}, false);
+    buffers.add({iq, p.total ? size_t(M) * kIdxHeads * kIdxDim : 0}, false, dpas_scorer ? 16 : 4);
+    buffers.add({iw, p.total ? size_t(M) * kIdxHeads : 0}, false);
+    return p;
+}
+
+// One kernel slice (M <= kKernelMaxSlots), pointers biased to its first row.
+inline void select_topk_wide_slice(
+    sycl::queue& q, KernelWideTopkSlots& slots, const float* iq, const float* iw, int M, int ratio,
+    bool pick_cand_blocks, float* scores, size_t scores_cap, int32_t* idx, size_t idx_cap,
+    int top_k_rows, int bs, int cand_topk_blocks, bool fast_topk, bool dpas_scorer) {
+    require(M >= 1 && M <= kKernelMaxSlots, "Invalid wide selection slice");
+    const auto layout = detail::layout(top_k_rows, cand_topk_blocks);
+    const int tile = detail::kTile / bs * bs;
+    Selection a{iq, iw, slots, scores, idx, layout, bs, tile, 0};
+    Buffers buffers;
+    const TopkPlan plan = plan_topk(a.slots, M, ratio, pick_cand_blocks, top_k_rows, bs, cand_topk_blocks, layout,
+                                    scores, scores_cap, idx, idx_cap, iq, iw, dpas_scorer, buffers);
+    const int total = plan.total, max_in = plan.max_in, max_kr = plan.max_kr, max_kb = plan.max_kb;
     slots = a.slots;
     if (max_in) q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> tmp(detail::sort_size(max_in), h);
@@ -701,6 +842,41 @@ inline bool select_lightning_topk_wide(
             h.parallel_for(sycl::nd_range<1>{groups * 256, 256}, TopkMergeWideKernel{a, M, keys});
         });
         a.base += count;
+    }
+}
+} // namespace wide_detail
+
+// cand_in[m] selects restricted scoring for that slot only. The lengths are
+// host outputs, assigned before return. Device outputs follow queue order.
+// Slice i uses scratch rows [16 i, 16 i + n) exactly as one M-row launch would.
+inline bool select_lightning_topk_wide(
+    sycl::queue& q, WideTopkSlots& slots, const float* iq, const float* iw, int M, int ratio,
+    bool pick_cand_blocks, float* scores, size_t scores_cap, int32_t* idx, size_t idx_cap,
+    int top_k_rows = kTopK, int bs = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks,
+    bool fast_topk = false, bool dpas_scorer = false) {
+    using namespace wide_detail;
+    check_shape(q, M, ratio);
+    const auto layout = detail::layout(top_k_rows, cand_topk_blocks);
+    require(bs > 0 && bs <= detail::kTile, "Invalid wide candidate block size");
+    bool any = true;
+    if (M > kKernelMaxSlots) {
+        WideTopkSlots all = slots;
+        Buffers buffers;
+        any = plan_topk(all, M, ratio, pick_cand_blocks, top_k_rows, bs, cand_topk_blocks, layout, scores,
+                        scores_cap, idx, idx_cap, iq, iw, dpas_scorer, buffers).total > 0;
+    }
+    const size_t stride = layout.stride();
+    for (int i = 0; i < wide_slice_count(M); ++i) {
+        const WideSlice x = wide_slice(M, i);
+        // With no work anywhere the scratch is never touched; keep it unbiased.
+        const size_t off = any ? size_t(x.first) * stride : 0;
+        KernelWideTopkSlots ks = slice_wide_slots(slots, x);
+        select_topk_wide_slice(q, ks, iq ? iq + size_t(x.first) * kIdxHeads * kIdxDim : nullptr,
+                               iw ? iw + size_t(x.first) * kIdxHeads : nullptr, x.count, ratio, pick_cand_blocks,
+                               scores ? scores + off : nullptr, scores_cap - std::min(scores_cap, off),
+                               idx ? idx + off : nullptr, idx_cap - std::min(idx_cap, off), top_k_rows, bs,
+                               cand_topk_blocks, fast_topk, dpas_scorer);
+        unslice_wide_outputs(slots, ks, x);
     }
     return true;
 }
