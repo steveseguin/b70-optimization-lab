@@ -8,7 +8,7 @@ weights.
 
 ## Install
 
-The [prebuilt Arcane v2.3 bundle](../docs/release-notes/arcane-v2.3-universal.md)
+The [prebuilt Arcane v2.4 bundle](../docs/release-notes/arcane-v2.4-universal.md)
 targets Intel Arc Pro B70 on Ubuntu 24.04 x86-64. Start with the Intel GPU
 driver, Level Zero, Python 3 and curl. The bundle supplies the runtime libraries.
 You only need the oneAPI compiler to [build from source](../arcane/README.md#from-this-checkout).
@@ -68,19 +68,16 @@ To discover existing files, use `b70 config add-dir /path/to/models` and
 `b70 list`. You can also pass a GGUF path directly. Use the first shard for a
 split GGUF, or the checkpoint directory for Qwen4 XeBit4 or BF16 safetensors.
 
-### Muse Glimmer 1.5 with an optional draft
+### Muse Glimmer 1.5 with optional DFlash-2, `--vision`, and `muse_atem` tools
 
-Use a [source build](../arcane/README.md#from-this-checkout) and the CLI in the same checkout. The pinned v2.3 bundle predates Glimmer 1.5. From the repository root, this example downloads the 14.61 GiB INT4 Q4_K text model and its 1.75 GiB DFlash-2 file. It uses two cards for a single chat.
+The pinned [Arcane v2.4 bundle](../docs/release-notes/arcane-v2.4-universal.md) supports Muse Glimmer 1.5 natively (1, 2 or 4 B70s, FP16 KV, Megatron K-sharded TP in Balanced/Speed, 16-row DFlash-2/DDTree, `--vision`, and `--tool-dialect muse_atem`). This example downloads the 14.61 GiB INT4 Q4_K text model, its 1.75 GiB DFlash-2 drafter, and (with `--vision`) its 1.55 GiB `mmproj` projector:
 
 ```bash
-./cli/b70 pull muse15 --no-engine
-root="${B70_HOME:-$HOME/.local/share/b70}/models/meta-models--Muse-Glimmer-1.5-30B-GGUF"
-draft="$root/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
-./cli/b70 run muse15 --engine "$PWD/arcane/build/b70_engine" --cards 0,1 \
-  --ctx 12288 --quality lossless --lookup 0 --draft "$draft" --reasoning-effort low --prompt "Why are sunsets red?"
+b70 pull muse15 --vision
+b70 serve muse15 --cards 0,1 --ctx 8192 --quality balanced --vision --port 8001
 ```
 
-`pull` prints the local `--draft` argument when it downloads the companion. Add `--no-drafter` to fetch just the target. The model runs on one card by default. Use `--cards 0,1` or `--cards 0,1,2,3` to split it. Each configuration uses one slot and FP16 KV. Only an explicit `--draft` turns on DFlash-2. The default depth with a draft is 3. Use `--reasoning-effort low` for the benchmark setting. Glimmer defaults to `xhigh`. The DeepSeek 1214 benchmark uses `--reasoning-effort none` for chat without thinking. See the [card comparisons and exactness tests](../notes/2026-12-19-muse-glimmer-15-tp.md).
+For standalone `universal_server.py`, pass `--vision <mmproj-Muse-Glimmer-1.5-30B-INT4.gguf>` and `--tool-dialect muse_atem` (auto-detected when omitted). Use `--draft <dflash.gguf>` for speculative decoding (`Lossless` defaults to depth 3, `Balanced` adapts 3..7/15, `Speed` defaults to 15). Use `--reasoning-effort low` for short replies (Glimmer defaults to `xhigh`). See the [v2.4 release notes](../docs/release-notes/arcane-v2.4-universal.md) and [card comparisons and exactness tests](../notes/2026-12-19-muse-glimmer-15-tp.md).
 
 ### DeepSeek 1214 with streamed experts
 

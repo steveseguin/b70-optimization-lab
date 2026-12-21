@@ -20,22 +20,22 @@ from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v2.3-universal",
-    "version": "v2.3-universal",
-    "asset_name": "arcane-v2.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v2.4-universal",
+    "version": "v2.4-universal",
+    "asset_name": "arcane-v2.4-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.3-universal/arcane-v2.3-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v2.4-universal/arcane-v2.4-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "0aaca0430a22f5570142ac0f191c47f72e5acb0b5cbb43eb069cf890c54ccc70",
-    "asset_bytes": 70713884,
+    "asset_sha256": "094e33995b318fa0f93e1020c7d6359d0f937bd92ef55a25c486a174d372d251",
+    "asset_bytes": 72839967,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.3-universal/manifest.json"
+        "arcane-v2.4-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.3-universal/SHA256SUMS.txt"
+        "arcane-v2.4-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -51,6 +51,9 @@ ARCANE_ARCHIVE_CAPS = {
     # Wave-23B (847e6960d8), arcane-v2.3-universal.
     ("arcane-v2.3-universal", "0aaca0430a22f5570142ac0f191c47f72e5acb0b5cbb43eb069cf890c54ccc70"):
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "embedded-nextn"},
+    # Wave-24S (ad86889396), arcane-v2.4-universal.
+    ("arcane-v2.4-universal", "094e33995b318fa0f93e1020c7d6359d0f937bd92ef55a25c486a174d372d251"):
+        {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
 }
 
 
@@ -446,8 +449,11 @@ def built_in_catalog() -> list[ModelEntry]:
                               sha256="7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
                               role="vision"),
             ],
-            "Arcane source build on 1, 2 or 4 B70s with FP16 KV. Pull --vision for image input. "
-            "Pass the local DFlash-2 GGUF with --draft for speculative decoding.",
+            "Packaged in arcane-v2.4-universal (1, 2 or 4 B70s, FP16 KV, Megatron row-parallel TP in Balanced/Speed). "
+            "Pass --vision mmproj-Muse-Glimmer-1.5-30B-INT4.gguf for native image input, --draft for 16-row DFlash-2/DDTree, "
+            "and --tool-dialect muse_atem (auto-detected) for native ATEM tool calling. "
+            "Waves 24P–24R (code/math/prose/tool mean, ctx=8K): 1x 64.0 / 96.6 / 137.3 tok/s | "
+            "2x 100.3 / 156.4 / 212.5 | 4x 129.3 / 200.0 / 254.5 (math 351.1, P2048 1,515.2 tok/s).",
         ),
         ModelEntry(
             id="gemma-4-26b-a4b",

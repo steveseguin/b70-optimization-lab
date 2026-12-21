@@ -4340,15 +4340,20 @@ class TestLfm2VlVision(unittest.TestCase):
 
 
 class TestArcaneV21Catalog(unittest.TestCase):
-    """Wave-23B: v2.3 runtime release pin and DeepSeek-V4.1-Flash-1214 entries."""
+    """Wave-24S: v2.4 runtime release pin, muse-glimmer capability gate, and DeepSeek-V4.1-Flash-1214 entries."""
 
     def test_v21_release_and_dsv41_1214_entries(self):
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.3-universal")
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.4-universal")
         self.assertEqual(
             catalog.B70_RUNTIME_RELEASE["asset_sha256"],
-            "0aaca0430a22f5570142ac0f191c47f72e5acb0b5cbb43eb069cf890c54ccc70",
+            "094e33995b318fa0f93e1020c7d6359d0f937bd92ef55a25c486a174d372d251",
         )
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 70713884)
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 72839967)
+        v24_caps = catalog.ARCANE_ARCHIVE_CAPS[
+            ("arcane-v2.4-universal", "094e33995b318fa0f93e1020c7d6359d0f937bd92ef55a25c486a174d372d251")
+        ]
+        self.assertIn("muse-glimmer", v24_caps)
+        self.assertIn("deepseek41", v24_caps)
         by_id = {e.id: e for e in catalog.built_in_catalog()}
 
         unsloth = by_id["deepseek-v4.1-flash-1214"]

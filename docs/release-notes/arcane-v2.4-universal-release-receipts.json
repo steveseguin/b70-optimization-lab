@@ -1,0 +1,73 @@
+{
+  "wave": "Wave-24S",
+  "version": "v2.4-universal",
+  "timestamp_utc": "2026-12-21T02:39:00Z",
+  "status": "passed",
+  "total_new_gpu_faults": 0,
+  "tag": "arcane-v2.4-universal",
+  "commit": "ad86889396159a6655af48f3ee079960d9e48910",
+  "wave_commit": "7b9d38657a",
+  "asset": {
+    "name": "arcane-v2.4-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "bytes": 72839967,
+    "sha256": "094e33995b318fa0f93e1020c7d6359d0f937bd92ef55a25c486a174d372d251"
+  },
+  "manifest": {
+    "bytes": 6934,
+    "sha256": "68f8434c0348a42ab91531f21ab5a439cc517f93d63c500c1a10d3dd8d5bcb20"
+  },
+  "binaries": {
+    "arcane": {
+      "bytes": 207827096,
+      "sha256": "fea98dbf9b9ce0cdfe4ef55cc3eb9e34a73ae6e16fe22473125c363ea0ce8920",
+      "zeinfo": {
+        "images": 61,
+        "kernels": 4738,
+        "spills": 6,
+        "private_kernels": 21,
+        "thread_buffer_kernels": 33,
+        "new_or_changed": []
+      }
+    },
+    "arcane_tokenizer": {
+      "bytes": 353376,
+      "sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24"
+    },
+    "universal_server_py": {
+      "bytes": 510686,
+      "sha256": "06bfd85cd8c55abb261dbe993812718ed11e90ceaeb0ced33b2d489e38867d0c"
+    }
+  },
+  "packaged_smoke": {
+    "env": "zero-oneAPI env -i",
+    "card": 0,
+    "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "vision": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+    "tool_dialect": "muse_atem",
+    "mode": "balanced",
+    "ready_s": 8.52,
+    "tool_call_ok": true,
+    "vision_ok": true,
+    "vision_reply": "Left: red. Right: blue.",
+    "sigterm_rc": 0,
+    "new_gpu_faults": 0
+  },
+  "muse_benchmarks_w24r": {
+    "parity_0ulp": "1x_s0 == 1x_df == 2x_df == 4x_df exact across code/math/prose/tool/p2048",
+    "mode_switch_2x_0ulp": [114.06, 216.13, 287.14, 117.85],
+    "mode_switch_4x_0ulp": [145.34, 277.47, 348.57, 153.95],
+    "p2048_abba": {
+      "2x_balanced": {"off_tok_s": 1037.3, "on_tok_s": 1136.2, "delta_pct": 9.5},
+      "2x_speed": {"off_tok_s": 1421.5, "on_tok_s": 1482.8, "delta_pct": 4.3},
+      "4x_balanced": {"off_tok_s": 988.2, "on_tok_s": 1113.4, "delta_pct": 12.7},
+      "4x_speed": {"off_tok_s": 1439.6, "on_tok_s": 1515.2, "delta_pct": 5.2}
+    },
+    "decode_4prompt_mean": {
+      "2x_balanced": {"off": 150.20, "on": 156.43, "delta_pct": 4.1},
+      "2x_speed": {"off": 197.30, "on": 212.49, "delta_pct": 7.7},
+      "4x_balanced": {"off": 199.42, "on": 200.03, "delta_pct": 0.3},
+      "4x_speed": {"off": 252.95, "on": 254.45, "delta_pct": 0.6, "math": 351.1, "short_pf": [1282.8, 1701.0, 1860.5, 1926.8]}
+    }
+  }
+}

@@ -17,7 +17,7 @@ launches and the browser dashboard.
 
 Use Ubuntu 24.04 x86-64, one B70, an Intel GPU driver with Level Zero, Python 3
 and `curl`. The [installer](../scripts/install-b70.sh) puts `b70` in `~/.local/bin`.
-The [v2.3 runtime](../docs/release-notes/arcane-v2.3-universal.md) includes its Intel
+The [v2.4 runtime](../docs/release-notes/arcane-v2.4-universal.md) includes its Intel
 libraries. No oneAPI install is needed. Budget extra time for the initial download.
 
 ```bash
@@ -242,7 +242,7 @@ B70_DSV41_CHAT_GGUF="$MODEL" B70_DSV41_CHAT_ENGINE=arcane/build/b70_engine \
 
 #### DeepSeek-V4.1-Flash prompt lookup
 
-Use the **prebuilt [v2.3-universal bundle](../docs/release-notes/arcane-v2.3-universal.md)**
+Use the **prebuilt [v2.4-universal bundle](../docs/release-notes/arcane-v2.4-universal.md)**
 or a matching **Wave-21Y or newer source build** (set `B70_ENGINE_DIR` if pointing at
 an unpacked bundle containing both `b70_engine` and `universal_server.py`).
 The earlier `v2.1-universal` bundle (Wave-21N) did not support DeepSeek-V4.1

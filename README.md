@@ -15,7 +15,7 @@ one port. This lab also keeps the source code, test inputs and results behind ea
 ## 60-second quickstart
 
 Start with one B70, Ubuntu 24.04 x86-64, an Intel GPU driver with Level Zero,
-Python 3 and curl. The [prebuilt v2.3 bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.3-universal)
+Python 3 and curl. The [prebuilt v2.4 bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.4-universal)
 includes the Intel runtime libraries. Allow extra time for the first download.
 
 **1. Install the CLI and check the machine.** If you already have a checkout, use
@@ -146,7 +146,7 @@ These earlier multi-mode runs (Waves 21N–23K, code/math/prose prompts) show **
 | [DeepSeek-V4.1-Flash-1214 (Wave-23A)](docs/release-notes/arcane-v2.3a-deepseek41-1214-ud-q3-k-xl-live-6x-4x-receipts.json) | **Unsloth `UD-Q3_K_XL` (`262.9 GiB` `MXFP4`+`IQ3_S`)** + `--ple` `MXFP8` + `dspark-Q8_0` (`6×` &amp; `4×`, warm `.xeh`) | `8K` | `6×` **`36.6`** (**`50.3`** code, `51.4` restored; **`16.6`** combined `.xeh`) · `4×` **`6.95`** (`0-ULP`) | `6×` **`36.3`** (**`62.5`** code; **`21.3`** combined `.xeh`) · `4×` **`6.91`** | Combined `P512`: `6×` **`76.6` / `124.6`**, `4×` `43.2` / `49.2` |
 | [DeepSeek-V4.1-Flash-1214 (earlier Wave-21N)](docs/release-notes/arcane-v2.1n-deepseek41-1214-q5k-dual-shexp-v6-video-nostdin-receipts.json) | `GSQ-RCO-IQ2_XXS` (`IQ4_NL` NVMe Engram) + `DSpark-BF16` (`k=5`) | `16K` | **57.2** mean (`62.8` code / `68.2` math / `40.6` prose) | **99.9** mean (`110.4` code / `127.6` math / `61.5` prose) | Balanced uncached `1,375.1` (`P2048`) / `1,397.1` (`P8192`); `HostCache` `2.2 ms` (`711×`) |
 
-> See [`arcane-v2.3-universal.md`](docs/release-notes/arcane-v2.3-universal.md) for tarball digests, `#490` packaged verification, and `b70 pull --engine-only` receipts. `b70` defaults `deepseek-v4.1-flash-1214` to `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` `UD-IQ2_XXS` (`00001..00005`) with auto-attached `--ple` `engram-MXFP8.gguf_file`, and the catalog covers the full Unsloth quant ladder (`UD-IQ1_S` through `UD-Q3_K_XL` / `BF16`), `GSQ-RCO-IQ2_XXS`, and `AD-IQ1_M` ([#429](https://github.com/steveseguin/b70-optimization-lab/issues/429)).
+> See [`arcane-v2.4-universal.md`](docs/release-notes/arcane-v2.4-universal.md) for v2.4 tarball digests, Muse Glimmer 1.5 `--vision` / `muse_atem` flags, zero-oneAPI packaged verification, and `b70 pull --engine-only` receipts. `b70` defaults `deepseek-v4.1-flash-1214` to `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` `UD-IQ2_XXS` (`00001..00005`) with auto-attached `--ple` `engram-MXFP8.gguf_file`, and the catalog covers the full Unsloth quant ladder (`UD-IQ1_S` through `UD-Q3_K_XL` / `BF16`), `GSQ-RCO-IQ2_XXS`, and `AD-IQ1_M` ([#429](https://github.com/steveseguin/b70-optimization-lab/issues/429)).
 
 ### Earlier release measurements
 
