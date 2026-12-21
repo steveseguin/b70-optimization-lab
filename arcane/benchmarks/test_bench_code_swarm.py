@@ -27,6 +27,7 @@ class _MockSwarmHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     lock = threading.Lock()
     counter = 0
+    fail_shared_prime = False
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         return
@@ -84,6 +85,9 @@ class _MockSwarmHandler(BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(length).decode("utf-8"))
         user_msg = req["messages"][-1]["content"]
         is_shared = user_msg.startswith("Shared repository context bundle")
+        if is_shared and req.get("max_tokens") == 16 and type(self).fail_shared_prime:
+            self.send_error(503, "Prime unavailable")
+            return
         with type(self).lock:
             idx = type(self).counter
             type(self).counter += 1
@@ -295,6 +299,8 @@ class TestBenchCodeSwarm(unittest.TestCase):
             self.assertAlmostEqual(shared_cell["prefix_cache_hit_pct"], 80.0, places=1)
             self.assertGreater(shared_cell["prefix_cache_hit_tok_s"], 0.0)
             self.assertIsNotNone(shared_cell["prime_ttft_ms"])
+            self.assertIs(shared_cell["prime_ok"], True)
+            self.assertIsNone(indep_cell["prime_ok"])
             self.assertGreater(shared_cell["health_delta"]["totals"]["wide_steps"], 0)
 
             md = bcs.render_markdown_report({
@@ -305,6 +311,34 @@ class TestBenchCodeSwarm(unittest.TestCase):
             self.assertIn("independent", md)
             self.assertIn("shared_prefix", md)
             self.assertIn("80.0%", md)
+            self.assertNotIn("prime failed", md)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+
+    def test_failed_prime_is_visible_without_counting_as_measured_request(self) -> None:
+        class FailedPrimeHandler(_MockSwarmHandler):
+            fail_shared_prime = True
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), FailedPrimeHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            kwargs = dict(base_url=f"http://127.0.0.1:{srv.server_address[1]}", model_name="mock-model",
+                          workload="shared_prefix", prompt_tokens=2048, max_tokens=4,
+                          concurrency=1, num_requests=1, temperature=0.0, reasoning_effort="off",
+                          timeout_s=10.0, corpus=bcs._synthetic_source_chunks(), card_ids=[],
+                          seed=0, probe_faults=False, probe_vram=False)
+            failed = bcs.run_swarm_cell(**kwargs, prime_shared=True)
+            self.assertIs(failed["prime_ok"], False)
+            self.assertEqual((failed["requests_ok"], failed["requests_total"], failed["errors"]), (1, 1, 0))
+            disabled = bcs.run_swarm_cell(**kwargs, prime_shared=False)
+            self.assertIsNone(disabled["prime_ok"])
+            old = {k: v for k, v in disabled.items() if k != "prime_ok"}
+            md = bcs.render_markdown_report({"cells": [failed, disabled, old]})
+            self.assertEqual(md.count("shared_prefix (prime failed)"), 1)
         finally:
             srv.shutdown()
             srv.server_close()
