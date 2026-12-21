@@ -912,12 +912,12 @@ b70 run inkling-2-mini</pre></div>
     <p class="chart-note">Open any chart at full size. Lossless uses FP16 KV. Balanced and Speed can change answers.</p>
     <div class="chart-gallery chart-gallery-featured">
       <figure>
-        <a class="chart-image" href="docs/assets/arcane-v2.4-b70-6card-code-swarm-chart.png" aria-label="Open full-size chart for six-card aggregate code-swarm decode and prefill">
+        <a class="chart-image" href="docs/assets/arcane-six-b70-code-swarm-selected.svg" aria-label="Open full-size chart for six-card aggregate code-swarm decode and prefill">
           <b>6× B70 aggregate code-swarm</b>
-          <img src="docs/assets/arcane-v2.4-b70-6card-code-swarm-chart.png" width="3000" height="2112" alt="Six-card Intel Arc Pro B70 aggregate decode and prompt-processing throughput across Qwen4, Inkling-2-Mini and DeepSeek-V4.1-Flash-1214" loading="lazy" decoding="async">
+          <img src="docs/assets/arcane-six-b70-code-swarm-selected.svg" width="1600" height="1165" alt="Six-card Intel Arc Pro B70 aggregate decode and prompt-processing throughput across Qwen4, Inkling-2-Mini and DeepSeek-V4.1-Flash-1214" loading="lazy" decoding="async">
         </a>
         <figcaption>
-          High-concurrency 6× B70 (192 GiB) lab runs reach up to 2,637.2 tok/s aggregate decode (1,165.2 Lossless) and 54,972 tok/s shared-prefix prefill (22,669 uncached).
+          Qwen4 reached 2,637.2 tok/s aggregate output in Wave 25K: Balanced, 32 slots per replica, shared 2K prompts, 192 concurrent requests on six B70s. The chart shows selected measurements from different workloads and modes, not a matched speedup.
           <a href="results/code-swarm-wave25k.json">Code-swarm data →</a>
         </figcaption>
       </figure>
