@@ -245,6 +245,8 @@ the notes no longer had room to be written in place. Bigger windows are slower: 
 | `--upstream URL` | the model server, without `/v1` |
 | `--host`, `--port` | where the proxy listens (default `127.0.0.1:18200`) |
 | `--budget N` | live window in tokens, reply included |
+| `--reply-reserve N` | tokens reserved for a reply (2,048 with either recipe, 4,096 without a recipe) |
+| `--fit-reply` | reserve more room when the client requests a longer reply (off by default) |
 | `--recite-when REGEX` | also repeat the rules when the newest message matches (instructions arriving in tool results) |
 | `--think-when REGEX`, `--think-until REGEX` | turn thinking on only around matching messages (Qwen-style `enable_thinking`) |
 | `--notes-checks near` | extra checks for ledger-like state with names such as `abcd12` (the lab's memory streams); leave it off for ordinary agent work |
@@ -255,6 +257,18 @@ the notes no longer had room to be written in place. Bigger windows are slower: 
 | `--no-memory-note` | do not add the short paragraph that tells the model about its notes and `recall` |
 
 Everything else: `ctxkeeper --help`.
+
+### Fitting longer replies
+
+With `--recipe agent --budget 8192 --inplace-fit --fit-reply`, a request for 4,096 reply tokens leaves
+4,096 tokens for the prompt. A short reply still gets the recipe's 2,048-token reserve. The proxy uses
+the first positive integer in `max_completion_tokens` or `max_tokens` for that request. It applies the
+same reserve to compaction and archive searches. The client can increase the reserve up to half of
+`--budget`. A larger explicit `--reply-reserve` still applies.
+
+The proxy leaves the client's limit unchanged. Token counts are estimates and the opening messages
+and newest exchange stay in view. If they are too large or the requested reply exceeds the available
+space, the server may still shorten the reply or reject the request.
 
 ### Added in 1.1.0 (all off by default)
 

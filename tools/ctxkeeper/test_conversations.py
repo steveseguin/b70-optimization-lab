@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from unittest.mock import patch
 
 import ctxkeeper as ck
@@ -73,7 +74,7 @@ class SavedConversations(unittest.TestCase):
         keeper.complete(self.body, "work")
         self.assertEqual(self.read(turn=first["turn"]), first)
         self.assertEqual(self.read()["request"], self.body)
-        with sqlite3.connect(self.root / "conversations.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "conversations.sqlite3")) as db:
             count = db.execute("SELECT COUNT(*) FROM objects WHERE data = ?",
                                (json.dumps(self.body["messages"][0], ensure_ascii=False,
                                            separators=(",", ":")),)).fetchone()[0]
@@ -231,12 +232,14 @@ class SavedConversations(unittest.TestCase):
 
     def test_corrupted_object_and_unknown_schema_are_rejected(self):
         self.keeper().complete(self.body, "work")
-        with sqlite3.connect(self.root / "conversations.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "conversations.sqlite3")) as db:
             db.execute("UPDATE objects SET data = '{}' WHERE hash IN (SELECT request FROM turns)")
+            db.commit()
         with self.assertRaisesRegex(ValueError, "missing or damaged"):
             self.read()
-        with sqlite3.connect(self.root / "conversations.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "conversations.sqlite3")) as db:
             db.execute("PRAGMA user_version = 99")
+            db.commit()
         with self.assertRaisesRegex(ValueError, "unsupported"):
             ck.Conversations(self.root)
 
@@ -258,7 +261,7 @@ class SavedConversations(unittest.TestCase):
                           real_connect(*a, **kw, factory=Interrupted)):
             with self.assertRaises(sqlite3.DatabaseError):
                 ck.Conversations(self.root, create=True)
-        with real_connect(self.root / "conversations.sqlite3") as db:
+        with closing(real_connect(self.root / "conversations.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").fetchone()[0], 0)
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
         self.assertEqual(ck.Conversations(self.root, create=True).listing(), [])

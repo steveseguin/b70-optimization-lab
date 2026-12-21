@@ -413,6 +413,19 @@ class InPlace(unittest.TestCase):
         s_off = self.run_conversation(off, 2)
         self.assertEqual(off.inplace_threshold(s_off, conversation(2), 2), 5000)
 
+    def test_fit_reply_lowers_the_inplace_fit_threshold_for_live_and_background_notes(self):
+        k = self.keeper(LedgerModel(), budget=8192, reply_reserve=2048, headroom=1024, inplace_tokens=15000,
+                        inplace_fit=True, fit_reply=True, notes_async="wait")
+        # 15 exchanges cross the lower threshold only once the model has replied. At 16 it is crossed already.
+        for n, cap, live, pending in [(16, 2048, 0, False), (16, 4096, 1, False), (15, 4096, 0, True)]:
+            name = f"notes-{n}-{cap}"
+            k.complete({"model": "m", "messages": conversation(n), "max_completion_tokens": cap}, name)
+            s = k.sessions[name]
+            if s.pending:
+                s.pending["thread"].join()
+            self.assertEqual(s.state["inplace_cuts"], live)
+            self.assertEqual(s.pending is not None, pending)
+
     def test_a_think_that_eats_the_notes_reply_is_followed_by_a_try_without_thinking(self):
         """Campaign 13, the first run on real code: the notes call thought to the token cap and wrote nothing."""
         class Thinker(LedgerModel):
@@ -1123,6 +1136,54 @@ class Policy(unittest.TestCase):
         self.assertEqual(sent["messages"], body["messages"])
         self.assertEqual([t["function"]["name"] for t in sent["tools"]], ["bash"])       # no recall tool before any cut
         self.assertEqual(resp["choices"][0]["message"]["content"], "ok 6")
+
+    def test_fit_reply_compacts_earlier_per_request_and_forwards_the_original_limit(self):
+        opts = dict(budget=8192, reply_reserve=2048, headroom=1024, memory_note=False)
+        messages = conversation(28)
+        default = ck.Keeper(self.model, Path(self.dir.name), **opts)
+        default.complete({"model": "m", "messages": messages, "max_tokens": 4096}, "default")
+        self.assertEqual(self.model.requests[-1]["messages"], messages)
+        k = ck.Keeper(self.model, Path(self.dir.name), fit_reply=True, **opts)
+        for field in ("max_tokens", "max_completion_tokens"):
+            k.complete({"model": "m", "messages": messages, field: 4096}, field)
+            sent = self.model.requests[-1]
+            self.assertEqual({key: sent[key] for key in ("max_tokens", "max_completion_tokens") if key in sent},
+                             {field: 4096})
+            self.assertGreater(k.sessions[field].state["cut"], 0)
+            self.assertLessEqual(k.tokens(k.sessions[field], sent["messages"]), 4096)
+            self.assertEqual(sent["messages"][-2:], messages[-2:])
+        k.complete({"model": "m", "messages": messages, "max_tokens": 512}, "other")
+        self.assertEqual(self.model.requests[-1]["messages"], messages)
+        self.assertEqual(k.reply_reserve, 2048)
+
+    def test_fit_reply_is_bounded_and_ignores_invalid_limits(self):
+        k = ck.Keeper(self.model, Path(self.dir.name), budget=8192, reply_reserve=2048, fit_reply=True)
+        for value in (None, 0, -1, 512, "4096", 4096.5, True):
+            self.assertEqual(k.prompt_budget({"max_tokens": value}), 6144)
+        self.assertEqual(k.prompt_budget({}), 6144)
+        self.assertEqual(k.prompt_budget({"max_tokens": 4096, "max_completion_tokens": 3000}), 5192)
+        self.assertEqual(k.prompt_budget({"max_tokens": 10**9}), 4096)
+        body = {"model": "m", "messages": conversation(1), "max_tokens": 10**9}
+        k.complete(body)
+        self.assertEqual(self.model.requests[-1]["max_tokens"], 10**9)
+        self.assertEqual(len(self.model.requests), 1)
+
+    def test_fit_reply_keeps_archive_searches_and_carried_results_inside_the_smaller_window(self):
+        k = ck.Keeper(self.model, Path(self.dir.name), budget=6000, reply_reserve=500, fit_reply=True)
+        body = {"model": "m", "messages": [{"role": "user", "content": "Find it."}], "max_tokens": 3000}
+        s = k.session(body, "chat")
+        s.archive.add(3, [{"role": "tool", "content": "filler " * 300}] * 40)
+        self.model.recall_once = {"pattern": "filler"}
+        k.complete(body, "chat")
+        sent = self.model.requests[-1]["messages"]
+        self.assertTrue(any(m.get("role") == "tool" for m in sent))
+        self.assertLessEqual(k.tokens(s, sent), 3000)
+        history = ck.with_memory_note(body["messages"])
+        s.state["carry"] = {"text": "found 42 " * 3000, "n": len(history), "of": ck.fingerprint(history)}
+        k.complete(body, "chat")
+        sent = self.model.requests[-1]["messages"]
+        self.assertTrue(sent[-1]["content"].startswith(ck.CARRY_HEAD))
+        self.assertLessEqual(k.tokens(s, sent), 3000)
 
     def test_long_conversation_is_cut_archived_and_noted(self):
         s = self.run_conversation(30)
@@ -2423,14 +2484,18 @@ class UpstreamRetry(unittest.TestCase):
 
     def test_gives_up_after_the_retries(self):
         base, calls = self.serve([500])
-        with self.assertRaises(urllib.error.HTTPError):
+        with self.assertRaises(urllib.error.HTTPError) as failure:
             ck.post_json_retrying(base + "/v1/chat/completions", {"m": 1}, 10, 2, 5, base + "/health", poll=0.05)
+        with failure.exception as response:
+            self.assertEqual(json.load(response), {"error": {}})
         self.assertEqual(calls["post"], 3)
 
     def test_a_refusal_is_not_retried(self):
         base, calls = self.serve([400, 200])
-        with self.assertRaises(urllib.error.HTTPError):
+        with self.assertRaises(urllib.error.HTTPError) as failure:
             ck.post_json_retrying(base + "/v1/chat/completions", {"m": 1}, 10, 3, 5, base + "/health", poll=0.05)
+        with failure.exception as response:
+            self.assertEqual(json.load(response), {"error": {}})
         self.assertEqual(calls["post"], 1)
 
     def test_no_server_waits_then_raises(self):

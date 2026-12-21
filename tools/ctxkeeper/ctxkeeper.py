@@ -973,7 +973,7 @@ class Keeper:
                  inplace_fit: bool = False, notes_extra: dict | None = None, notes_prefill: bool = False,
                  lookups: bool = False, rule_scan: str | None = None, hold_open: bool = False,
                  notes_upto: bool = False, sum_check: bool = False, cited_entries: bool = False,
-                 set_check: bool = False, save_conversations: bool = False) -> None:
+                 set_check: bool = False, save_conversations: bool = False, fit_reply: bool = False) -> None:
         self.ask, self.root = ask, Path(state_dir)
         self.conversations = Conversations(self.root, create=True) if save_conversations else None
         # ask_notes: a separate keeper model's server for the notes calls (--notes-upstream), with notes_model as its
@@ -1011,6 +1011,7 @@ class Keeper:
         self.budget, self.target_ratio, self.headroom = budget, target_ratio, headroom
         self.notes_cap, self.notes_max_tokens, self.notes_thinking = notes_cap, notes_max_tokens, notes_thinking
         self.recite, self.max_recalls, self.reply_reserve = recite, max_recalls, reply_reserve
+        self.fit_reply = fit_reply
         # Optional, for servers and tasks that need them (see README): recite_when = also repeat the RULES when the
         # newest message matches this pattern (questions that arrive in a tool result, not from the user);
         # think_when = set chat_template_kwargs.enable_thinking per call, on when the newest message is from the user
@@ -1102,6 +1103,18 @@ class Keeper:
     # -- sizes: characters over a ratio learned from the server's own prompt_tokens
     def tokens(self, s: Session, messages: list[dict[str, Any]]) -> int:
         return int(chars_of(messages) / s.state["ratio"]) + 1
+
+    def prompt_budget(self, client: dict[str, Any] | None) -> int:
+        """Room for this request's prompt. A large client limit can reserve up to half the window.
+        Keep the configured reserve as a floor, even when it already exceeds half the window."""
+        reserve = self.reply_reserve
+        if self.fit_reply and client:
+            for key in ("max_completion_tokens", "max_tokens"):
+                cap = client.get(key)
+                if type(cap) is int and cap > 0:
+                    reserve = max(reserve, min(cap, self.budget // 2))
+                    break
+        return self.budget - reserve
 
     def upstream(self, body: dict[str, Any], s: Session | None = None, kind: str = "main") -> dict[str, Any]:
         """One call to a model server, timed (the session's state keeps the totals: where a run's minutes went).
@@ -1300,6 +1313,7 @@ class Keeper:
         """Cut, archive and take notes if the view no longer leaves room for a reply and one more large turn (and,
         with in-place notes, earlier: as soon as enough turns have gathered and no question is open)."""
         h = head_length(messages)
+        limit = self.prompt_budget(body)
         # A history that no longer contains what was archived (the client rewrote it, or started the same task again)
         # is a new conversation: notes and cut start over, and the old archive is set aside, not searched.
         if s.state["cut"] and (len(messages) < h + s.state["cut"]
@@ -1314,7 +1328,7 @@ class Keeper:
             took = False
             if s.pending is not None:
                 room = (self.tokens(s, self.view(s, messages))
-                        <= self.budget - self.reply_reserve - max(s.state["largest_turn"], 0) - self.headroom)
+                        <= limit - max(s.state["largest_turn"], 0) - self.headroom)
                 took = self.async_take(s, messages, h, room)
                 if took is None and room:
                     return
@@ -1323,7 +1337,6 @@ class Keeper:
             if took is False and self.keep_inplace(s, model, messages, h, body or {}):
                 return
         view = self.view(s, messages)
-        limit = self.budget - self.reply_reserve
         if self.tokens(s, view) <= limit - max(s.state["largest_turn"], 0) - self.headroom:
             return
         body = messages[h + s.state["cut"]:]
@@ -1358,7 +1371,8 @@ class Keeper:
             return delta
         return dict(delta, changes=[(k, v) for k, v in delta["changes"] if k not in gone], unsupported=gone)
 
-    def inplace_plan(self, s: Session, messages: list[dict[str, Any]], h: int) -> list[dict[str, Any]] | None:
+    def inplace_plan(self, s: Session, messages: list[dict[str, Any]], h: int,
+                     client: dict[str, Any] | None = None) -> list[dict[str, Any]] | None:
         """The turns an in-place cut would note now: everything before the newest exchange, the assistant's last
         message with its tool calls and everything after it (their results, and a user message that may follow them:
         a call is never parted from its results), or, after a reply without tool calls, whatever came after that
@@ -1372,14 +1386,15 @@ class Keeper:
         keep_from = j if body[j].get("tool_calls") or not tail else j + 1
         noted = body[:keep_from]
         size = self.tokens(s, noted) if noted else 0
-        if size <= self.inplace_threshold(s, messages, h) or s.state.get("hold"):
+        if size <= self.inplace_threshold(s, messages, h, client) or s.state.get("hold"):
             return None
         found = self.opener(body)
         if (found and found[0] == "pattern") or s.state.get("kept_open") is not None:
             return None
         return noted
 
-    def inplace_threshold(self, s: Session, messages: list[dict[str, Any]], h: int) -> int:
+    def inplace_threshold(self, s: Session, messages: list[dict[str, Any]], h: int,
+                          client: dict[str, Any] | None = None) -> int:
         """How many tokens of turns gather before in-place notes are taken: --inplace-tokens, or with --inplace-fit
         at most 3/4 of the room the window leaves them (budget less the reply reserve, the largest turn seen, the
         headroom, and the opening messages with the NOTES). Without it a small window fills before the turns reach
@@ -1387,7 +1402,7 @@ class Keeper:
         cuts in place at 8K, 0 of 85 at 12K, 34 of 35 at 16K)."""
         if not self.inplace_fit:
             return self.inplace_tokens
-        room = (self.budget - self.reply_reserve - max(s.state["largest_turn"], 0) - self.headroom
+        room = (self.prompt_budget(client) - max(s.state["largest_turn"], 0) - self.headroom
                 - self.tokens(s, self.fixed(s, messages, h)))
         return min(self.inplace_tokens, max(INPLACE_FIT_FLOOR, int(0.75 * room)))
 
@@ -1858,7 +1873,7 @@ class Keeper:
     def keep_inplace(self, s: Session, model: Any, messages: list[dict[str, Any]], h: int, client: dict[str, Any]) -> bool:
         """In-place notes (see INPLACE_REQUEST). True when the turns before the newest exchange were noted and moved
         out; False leaves everything as it was, and the ordinary cut handles those turns when the window fills."""
-        noted = self.inplace_plan(s, messages, h)
+        noted = self.inplace_plan(s, messages, h, client)
         if not noted:
             return False
         req, tools = self.inplace_request(s, messages, h, noted, client)
@@ -1878,7 +1893,7 @@ class Keeper:
         if s.pending is not None:
             return
         h = head_length(history)
-        noted = self.inplace_plan(s, history, h)
+        noted = self.inplace_plan(s, history, h, client)
         if not noted:
             return
         req, tools = self.inplace_request(s, history, h, noted, client)
@@ -1993,6 +2008,7 @@ class Keeper:
                 s.state["largest_turn"] = max(s.state["largest_turn"], self.tokens(s, messages[-1:]))
             self.keep(s, body.get("model"), messages, body)
             view = self.view(s, messages)
+            limit = self.prompt_budget(body)
             newest = text_of(messages[-1]) if messages else ""
             from_user = bool(messages) and messages[-1].get("role") == "user"
             asked = from_user or bool(self.recite_when and self.recite_when.search(newest))
@@ -2008,7 +2024,7 @@ class Keeper:
             if (carry and len(messages) >= carry["n"] and fingerprint(messages[:carry["n"]]) == carry["of"]
                     and (held or not carry.get("held"))):
                 head = CARRY_OPEN_HEAD if carry.get("held") else CARRY_HEAD
-                room = self.budget - self.reply_reserve - RECALL_MARGIN - self.tokens(s, view + [{"role": "user", "content": head}])
+                room = limit - RECALL_MARGIN - self.tokens(s, view + [{"role": "user", "content": head}])
                 carried = carry["text"][-int(max(room, 0) * s.state["ratio"]):] if room > 0 else ""
             if carried:
                 view.append({"role": "user", "content": head + "\n" + carried})
@@ -2092,7 +2108,7 @@ class Keeper:
                     msg["tool_calls"] = [c for c in calls if c not in mine]
                     break
                 results = []
-                room = self.budget - self.reply_reserve - self.tokens(s, out["messages"] + [msg])
+                room = limit - self.tokens(s, out["messages"] + [msg])
                 for c in mine:
                     try:
                         args = json.loads((c.get("function") or {}).get("arguments") or "{}")
@@ -2219,7 +2235,12 @@ def post_json_retrying(url: str, body: dict[str, Any], timeout: float, retries: 
             try:
                 with urllib.request.urlopen(health_url, timeout=10) as r:
                     if r.status == 200:
+                        # The failed response will no longer be passed to the caller.
+                        if isinstance(err, urllib.error.HTTPError):
+                            err.close()
                         break
+            except urllib.error.HTTPError as health_error:
+                health_error.close()
             except Exception:
                 pass
             if time.monotonic() > deadline:
@@ -2312,6 +2333,8 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=18200)
     ap.add_argument("--budget", type=int, default=32768, help="live window in tokens, reply included")
     ap.add_argument("--reply-reserve", type=int, default=4096, help="room kept for the model's reply")
+    ap.add_argument("--fit-reply", action="store_true",
+                    help="raise the reserve per request for max_completion_tokens or max_tokens, up to half the budget")
     ap.add_argument("--target-ratio", type=float, default=0.6, help="a cut goes down to this share of the window")
     ap.add_argument("--headroom", type=int, default=2048)
     ap.add_argument("--notes-cap", type=int, default=2048, help="NOTES size the model is asked to stay under")
@@ -2462,7 +2485,7 @@ def main() -> None:
                     budget=a.budget, target_ratio=a.target_ratio, headroom=a.headroom, notes_cap=a.notes_cap,
                     notes_max_tokens=a.notes_max_tokens,
                     notes_thinking={"on": True, "off": False, "unset": None}[a.notes_thinking],
-                    recite=not a.no_recite, reply_reserve=a.reply_reserve, recite_when=a.recite_when,
+                    recite=not a.no_recite, reply_reserve=a.reply_reserve, fit_reply=a.fit_reply, recite_when=a.recite_when,
                     think_when=a.think_when, effort=a.effort, memory_note=not a.no_memory_note,
                     think_until=a.think_until, repeat_limit=a.repeat_limit, notes_mode=a.notes_mode,
                     inplace_tokens=a.inplace_tokens, notes_checks=a.notes_checks, notes_scan=a.notes_scan,
