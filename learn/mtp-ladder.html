@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How far should MTP draft ahead? — neural.download</title>
+<meta name="description" content="Learn how to compare Arcane MTP depths against plain decoding, select a compatible head and interpret the v1.7a GPU MTP checks.">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<link rel="canonical" href="https://neural.download/learn/mtp-ladder.html">
+<meta name="theme-color" content="#114ec7">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/learn/mtp-ladder.html">
+<meta property="og:title" content="How far should MTP draft ahead? — neural.download">
+<meta property="og:description" content="Learn how to compare Arcane MTP depths against plain decoding, select a compatible head and interpret the v1.7a GPU MTP checks.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/learn/mtp-ladder.html">
+<meta name="twitter:title" content="How far should MTP draft ahead? — neural.download">
+<meta name="twitter:description" content="Learn how to compare Arcane MTP depths against plain decoding, select a compatible head and interpret the v1.7a GPU MTP checks.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"TechArticle","name":"How far should MTP draft ahead?","description":"Learn how to compare Arcane MTP depths against plain decoding, select a compatible head and interpret the v1.7a GPU MTP checks.","url":"https://neural.download/learn/mtp-ladder.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"How far should MTP draft ahead?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"How far should MTP draft ahead?","item":"https://neural.download/learn/mtp-ladder.html"}]}
+</script>
+<link rel="stylesheet" href="learn.css">
+</head>
+<body class="learn article-page" id="top">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Engines</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 06 <span>/</span> Arcane v1.7a</p>
+  <h1>How far should MTP draft ahead?</h1>
+  <p>Multi-token prediction uses a small part of the model to guess what comes next. Each extra guess takes work, even when the target rejects it.</p>
+</div></header>
+
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#depth">Draft depth</a>
+    <a href="#ladder">Bonsai results</a>
+    <a href="#gpu">GPU MTP checks</a>
+    <a href="#heads">Compatible heads</a>
+  </aside>
+  <article class="prose">
+  <h2 id="depth">Start with depth zero</h2>
+  <p>Set <code>--mtp 0</code> for a plain reference. At depth two the head can propose two tokens before the full model checks them. When the first guess fails, the target’s correction changes what follows and the second guess is discarded.</p>
+  <p>Record how many tokens the target commits per step and how long a step takes. Longer drafts can increase both. The faster setup is the one that finishes the same answer sooner.</p>
+
+  <h2 id="ladder">An example with three measured depths</h2>
+  <p>The <a href="../docs/release-notes/arcane-v1.6o-vision-receipts.json">Wave 16O Bonsai test</a> recorded a 64-token parity check. These are the three decode rates in that test. It gives no result for depth one or four.</p>
+  <div class="metrics">
+    <div class="metric"><b>18.32</b><span>Depth 0 · tok/s</span></div>
+    <div class="metric"><b>36.13</b><span>Depth 2 · tok/s</span></div>
+    <div class="metric"><b>43.45</b><span>Depth 3 · tok/s</span></div>
+  </div>
+  <p>Depth three worked well for this input. A change in prompt, weight format or number of users can shift the cost of verification. Repeat the comparison with your own mix of requests.</p>
+
+  <h2 id="gpu">Does moving the draft to the GPU help?</h2>
+  <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Arcane v1.7a comparison</a> fixed depth at three and changed where the draft chain ran. Both variants matched plain decoding in the recorded checks.</p>
+  <div class="scroller" role="region" aria-label="Host and GPU MTP3 in Wave 17A" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Model</th><th scope="col">Host MTP (tok/s)</th><th scope="col">GPU MTP (tok/s)</th></tr></thead>
+    <tbody>
+      <tr><td>Bonsai 27B PTQ1</td><td>30.95</td><td>30.95</td></tr>
+      <tr><td>Qwen3.8-27B Q4_K_M</td><td>44.14</td><td>44.12</td></tr>
+    </tbody>
+  </table></div>
+  <p>Both results were effectively flat. The earlier depth test and this placement test have different baselines. Comparing them as one speed trend would hide what changed.</p>
+
+  <h2 id="heads">Pick a head and compare it fairly</h2>
+  <ul>
+    <li><strong>Qwen4.</strong> Try the built-in block 40 head, then the <a href="speculative-methods.html#mtp-1207">1207 MTP override</a> at the same depth. One slot allows depths 1–7. With 2–8 slots use depths 1–3.</li>
+    <li><strong>Qwen3.5 family.</strong> Check for an embedded <code>nextn</code> block or supply an external head. Use one slot and depths 1–4.</li>
+    <li><strong>Gemma 4.</strong> Use a matching assistant head with one slot and depth 1–4. See <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#drafting">drafting flags</a> for each family.</li>
+  </ul>
+  <aside class="callout key"><strong class="tag">Before comparing speed</strong>
+    <p>Keep weights, prompt tokens, full FP16 KV, temperature, output limit and GPU count fixed. Use a fresh run at each depth. Check every generated token against depth zero. Include plain decoding among the candidates.</p>
+  </aside>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="speculative-methods.html"><b>Speculative decoding →</b><span>Try DFlash-2 with DDTree, Qwen4’s 1207 MTP head or PromptLookup.</span></a>
+      <a href="multi-user.html"><b>Serving multiple users →</b><span>Compare one person’s wait with the total work a batch can finish.</span></a>
+      <a href="models.html"><b>Choosing a model →</b><span>Read a model name, estimate memory and check which inputs the model understands.</span></a>
+  </div>
+</section>
+</div></main>
+
+<footer><div class="wrap">
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
+</div></footer>
+</body>
+</html>

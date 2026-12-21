@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Choosing hardware for local AI — neural.download</title>
+<meta name="description" content="Compare usable memory, PCIe links and runtime support. Read Arcane B70 measurements separately from community reports and hardware projections.">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<link rel="canonical" href="https://neural.download/learn/hardware.html">
+<meta name="theme-color" content="#114ec7">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/learn/hardware.html">
+<meta property="og:title" content="Choosing hardware for local AI — neural.download">
+<meta property="og:description" content="Compare usable memory, PCIe links and runtime support. Read Arcane B70 measurements separately from community reports and hardware projections.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/learn/hardware.html">
+<meta name="twitter:title" content="Choosing hardware for local AI — neural.download">
+<meta name="twitter:description" content="Compare usable memory, PCIe links and runtime support. Read Arcane B70 measurements separately from community reports and hardware projections.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"TechArticle","name":"Choosing hardware for local AI","description":"Compare usable memory, PCIe links and runtime support. Read Arcane B70 measurements separately from community reports and hardware projections.","url":"https://neural.download/learn/hardware.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Choosing hardware for local AI","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Choosing hardware for local AI","item":"https://neural.download/learn/hardware.html"}]}
+</script>
+<link rel="stylesheet" href="learn.css">
+<link rel="preconnect" href="https://mlbottleneck.com">
+</head>
+<body class="learn article-page" id="top">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Engines</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 08 <span>/</span> Arcane v1.7a</p>
+  <h1>Choosing hardware for local AI</h1>
+  <p>Start with the model, the longest prompt you expect and the number of people who will use it at once. Those choices tell you how much memory to look for and which speed tests matter.</p>
+</div></header>
+
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#fit">Memory and software</a>
+    <a href="#cards">Compare hardware</a>
+    <a href="#pcie">Check the PCIe path</a>
+    <a href="#scaling">One, two or four B70s</a>
+    <a href="#projected">Hardware projections</a>
+  </aside>
+  <article class="prose">
+  <h2 id="fit">Will your model fit and run?</h2>
+  <p>Pick the weight file and <a href="runtimes.html#choice">runtime</a> together. Check that the runtime supports the model architecture, weight format and features you need on your GPU. A text-only setup can have a different memory budget from one with a vision encoder or a draft model.</p>
+  <ul>
+    <li><strong>Memory capacity</strong> must cover weights, working buffers and the growing KV cache for every active conversation. Check <a href="b70-ecc-and-vram.html">usable VRAM with ECC</a> before counting on the full 32 GB.</li>
+    <li><strong>Memory bandwidth</strong> matters when generating one token at a time requires reading much of the model from memory. Compare decode rates for the same weights and context.</li>
+    <li><strong>Compute throughput</strong> matters when the GPU processes many input tokens together. For long documents, compare <a href="prefill-vs-clockrate.html">prefill and time to first token</a> at the prompt length you need.</li>
+  </ul>
+
+  <h2 id="cards">Which comparisons have measurements?</h2>
+  <p>The lab runs Arcane on Intel Arc Pro B70 cards. The other systems below illustrate different memory and software choices. Published capacities describe the hardware. The applications and operating system can share part of that memory.</p>
+  <div class="scroller" role="region" aria-label="GPU memory, software ecosystems and evidence" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Hardware</th><th scope="col">Memory</th><th scope="col">Software</th><th scope="col">Evidence</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="Hardware">Arc Pro B70</th><td data-label="Memory">32 GB GDDR6</td><td data-label="Software">Intel XPU / SYCL</td><td data-label="Evidence">Lab measurements</td></tr>
+      <tr><th scope="row" data-label="Hardware">Arc Pro B65</th><td data-label="Memory">32 GB GDDR6</td><td data-label="Software">Intel XPU / SYCL</td><td data-label="Evidence">Community report</td></tr>
+      <tr><th scope="row" data-label="Hardware">Intel Max 1100</th><td data-label="Memory">48 GB HBM2e</td><td data-label="Software">Intel oneAPI</td><td data-label="Evidence">Specifications only</td></tr>
+      <tr><th scope="row" data-label="Hardware">Radeon AI PRO R9700</th><td data-label="Memory">32 GB GDDR6</td><td data-label="Software">AMD ROCm / Vulkan</td><td data-label="Evidence">Specifications only</td></tr>
+      <tr><th scope="row" data-label="Hardware">GB10 (DGX Spark)</th><td data-label="Memory">128 GB unified LPDDR5X</td><td data-label="Software">NVIDIA CUDA</td><td data-label="Evidence">Specifications only</td></tr>
+    </tbody>
+  </table></div>
+  <p>The <a href="../models/qwen38-27b-q4km-tp1-b70.html">one-B70 Qwen3.8-27B Q4_K_M recipe</a> measured 27.8 tok/s with llama.cpp and no speculation. <a href="../community/field-reports/boyter/arc-pro-b65-qwen38/README.md">Boyter reported about 22 tok/s on a B65</a> without MTP. The B65 report lacks the exact checkpoint, prompts and timing window. The <a href="assets/hw-b65-b70.svg">archived chart</a> shows those observations side by side, but they cannot establish a hardware speed ratio.</p>
+
+  <h2 id="pcie">Check the path between cards</h2>
+  <p>Tensor parallelism splits work across cards that repeatedly exchange results. Check the motherboard’s lane allocation with all slots occupied. On the lab’s B70s, the GPU endpoint showed <code>2.5 GT/s x1</code> for an internal hop. The <a href="../docs/pcie-topology-and-llm-inference.md">upstream switch and root port</a> showed the actual host connection.</p>
+  <p>For Arcane v1.7a, verify <a href="runtimes.html#rebar">Resizable BAR</a> for each card and check the worker log for <a href="runtimes.html#p2p">direct Level Zero peer access</a>. In automatic mode the runtime can fall back to transfers through host memory. The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave-17A Qwen4 check</a> found identical output with peer access enabled and disabled.</p>
+
+  <h2 id="scaling">What did another B70 change?</h2>
+  <p>These are mean single-user decode rates for <strong>Qwen4-35B-A3B XeBit4 with DFlash-2</strong> in the <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">Arcane v1.6 release sweep</a>. Only the card count changes across these three Lossless configurations.</p>
+  <div class="metrics">
+    <div class="metric"><b>306.1</b><span>1× B70 · decode tok/s</span></div>
+    <div class="metric"><b>395.9</b><span>2× B70 · decode tok/s</span></div>
+    <div class="metric"><b>473.4</b><span>4× B70 · decode tok/s</span></div>
+  </div>
+  <p>Each fresh process answered one code, math or prose prompt at temperature zero with FP16 KV, an 8,192-token context limit and 256 output tokens. Doubling the cards did less than double the rate. For multiple people, compare <a href="multi-user.html#slots">batching and separate workers</a> as well.</p>
+
+  <h2 id="projected">Compare projected performance</h2>
+  <p><strong>Projected, not measured.</strong> The <a href="https://mlbottleneck.com/">ML Bottleneck</a> planner uses hardware specifications, model architecture and runtime assumptions to estimate performance. Some of the lab’s B70 results helped calibrate it. Use the estimates to decide what to test.</p>
+  <div id="projected-comparison" class="projection" hidden>
+    <p class="projection-status" data-projection-status>Loading estimates from mlbottleneck.com…</p>
+    <div data-projection-charts></div>
+  </div>
+  <p><a href="https://mlbottleneck.com/?hardware=Intel%20Arc%20Pro%20B70&amp;model=qwen3.8_27b&amp;format=Q4_K_M#plan">Open the full planner</a> to change the model, weight format or GPU count.</p>
+  <noscript><p class="projection-status">Enable JavaScript to see projections. The specifications and lab results above are available without it.</p></noscript>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="b70-ecc-and-vram.html"><b>ECC and usable VRAM →</b><span>Check how much memory your B70 exposes with error correction enabled.</span></a>
+      <a href="runtimes.html"><b>Running Arcane →</b><span>Match the engine and server, check GPU transfers and connect a client.</span></a>
+      <a href="host-tuning.html"><b>Host tuning →</b><span>Look for delays between CPU submissions and GPU work on your machine.</span></a>
+  </div>
+</section>
+</div></main>
+
+<footer><div class="wrap">
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
+</div></footer>
+<script defer src="assets/mlbottleneck-bridge.js?v=adb65af63e"></script>
+</body>
+</html>
