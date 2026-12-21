@@ -1,0 +1,18 @@
+name: Code-swarm draft composition proof
+on:
+  push:
+    branches: [dot/code-swarm-drafts-composition]
+permissions:
+  contents: read
+jobs:
+  composed-cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: DeepSeek EP boundary test plus mock SSE benchmark
+        run: |
+          python3 -B arcane/tests/test_dsv41_w22u_cli_server.py -v
+          python3 -B arcane/benchmarks/test_bench_code_swarm.py -v
