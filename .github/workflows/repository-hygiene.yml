@@ -898,6 +898,9 @@ jobs:
       - name: Test Wave-24P Muse Glimmer 1.5 mode-aware spec policy and 2-gear DDTree hysteresis on CPU
         timeout-minutes: 2
         run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24p_mode_policy_cpu.py
+      - name: Test Wave-24Q Muse Glimmer 1.5 uncapped mailbox and BF16x8 TpRowGather contracts on CPU
+        timeout-minutes: 3
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24q_tp_gather_gpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

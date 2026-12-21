@@ -444,6 +444,8 @@ class Assistant : private History {
     bool balanced_mode_ = false, xmx_enabled_ = false, bf16x2_enabled_ = false, uniform_prefill_ = false;
     const bool one_plane_dpas_ = env_flag("B70_MUSE_1PLANE_DPAS", false);
     bool one_plane_ = false;
+    const int tp_bf16_policy_ = parse_muse_tp_bf16_mode(std::getenv("B70_MUSE_TP_BF16"));
+    int quality_mode_ = 0;
 #ifndef B70_XE_LPG
     const int vnni_min_m_ = env_int("B70_MUSE_VNNI_MIN_M", 5);
     Bf16x2Provider bf16x2_scratch_;
@@ -580,9 +582,10 @@ class Assistant : private History {
         prof_emit(span);
         if (stages > 1) prof_emit(combine);
         if (split) {
-            gather_->gather(r, *p.q, *q_cols_, p.full, n);
+            const bool bf16_tp = muse_tp_bf16_active(quality_mode_, tp_bf16_policy_);
+            gather_->gather(r, *p.q, *q_cols_, p.full, n, bf16_tp);
             mm(p, r, w.wo, p.full, gather_->partial(r), n);
-            gather_->gather(r, *p.q, *out_cols_, p.s.norm, n);
+            gather_->gather(r, *p.q, *out_cols_, p.s.norm, n, bf16_tp);
         } else {
             mm(p, r, w.wo, p.s.attn, p.s.norm, n);
         }
@@ -626,9 +629,10 @@ class Assistant : private History {
             launch_swiglu(*p.q, p.s.ff_gate, p.s.up, swiglu_out, n, ff_loc());
         }
         if (split) {
-            gather_->gather(r, *p.q, *ff_cols_, p.full, n);
+            const bool bf16_tp = muse_tp_bf16_active(quality_mode_, tp_bf16_policy_);
+            gather_->gather(r, *p.q, *ff_cols_, p.full, n, bf16_tp);
             mm(p, r, w.down, p.full, gather_->partial(r), n);
-            gather_->gather(r, *p.q, *out_cols_, p.s.norm, n);
+            gather_->gather(r, *p.q, *out_cols_, p.s.norm, n, bf16_tp);
         } else {
             mm(p, r, w.down, swiglu_out, p.s.norm, n);
         }
@@ -927,6 +931,7 @@ public:
     }
 #endif
     void set_quality(QualityMode mode, bool xmx, bool bf16x2, bool uniform_prefill) {
+        quality_mode_ = int(mode);
         balanced_mode_ = mode != QualityMode::Lossless;
         one_plane_ = balanced_mode_ && (mode == QualityMode::Speed || one_plane_dpas_);
         xmx_enabled_ = xmx;

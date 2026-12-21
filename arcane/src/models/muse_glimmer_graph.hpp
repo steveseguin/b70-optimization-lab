@@ -316,6 +316,8 @@ class MuseGlimmerGraph final : public ModelGraph {
 #else
     static constexpr bool vnni_repack_ = false;
 #endif
+    const int tp_bf16_policy_ = parse_muse_tp_bf16_mode(std::getenv("B70_MUSE_TP_BF16"));
+    bool tp_bf16_active() const noexcept { return muse_tp_bf16_active(int(quality_.mode), tp_bf16_policy_); }
     std::unique_ptr<muse::df2::Assistant> assistant_;
     std::unique_ptr<muse::vision::MuseVisionEncoder> vision_;
     size_t vision_reserve_ = 0;
@@ -383,7 +385,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         k.xebit4_int8 = vnni_repack_;
 #ifndef B70_XE_LPG
         k.esimd_hc_up = uniform_prefill_ && prefill_xmx_enabled(muse::kPrefill);
-        k.bf16_wire = (vnni_planes() == 1);
+        k.bf16_wire = (vnni_planes() == 1) || (gather_ && tp_bf16_active() && gather_->gpu_mailbox_available());
 #endif
         return k;
     }
@@ -608,7 +610,8 @@ class MuseGlimmerGraph final : public ModelGraph {
         const size_t activations = size_t(muse::kPrefill) * (2 * c.n_embd + 3 * h.q_dim_loc +
                                                             2 * h.kv_dim_loc + 2 * shard.ff_local);
         const size_t head = r == 0 ? size_t(muse::df2::max_rows) * (c.vocab_size + 2 * kGemma4ArgmaxParts + 1) : 0;
-        const size_t tp = gather_ ? size_t(muse::kPrefill) * (c.n_ff + 2 * ff_columns_->peak) : 0;
+        const size_t tp = gather_ ? size_t(muse::kPrefill) * c.n_ff +
+                                    2 * TpColumnPlan::phase_floats(size_t(muse::kPrefill) * ff_columns_->peak) : 0;
         // Lazy per-device workspaces also count against the same limit.
         // Split-K attention is capped. XMX uses two BF16 input planes and a
         // float sum per 32 columns. The assistant's FC reads all five taps.
@@ -1595,9 +1598,10 @@ private:
         else attend.template operator()<false>();
         launch_mul_sigmoid_gate(queue, attn, a.gate, size_t(M) * h.q_dim_loc);
         if (gather_) {
-            gather_->gather(r, queue, *q_columns_, a.full, M);
+            const bool bf16_tp = tp_bf16_active();
+            gather_->gather(r, queue, *q_columns_, a.full, M, bf16_tp);
             project(queue, w.wo, a.full, gather_->partial(r), M);
-            gather_->gather(r, queue, *out_columns_, a.norm, M);
+            gather_->gather(r, queue, *out_columns_, a.norm, M, bf16_tp);
         } else {
             project(queue, w.wo, attn, a.norm, M);
         }
@@ -1642,9 +1646,10 @@ private:
             launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
         }
         if (gather_) {
-            gather_->gather(r, queue, *ff_columns_, a.full, M);
+            const bool bf16_tp = tp_bf16_active();
+            gather_->gather(r, queue, *ff_columns_, a.full, M, bf16_tp);
             project(queue, w.down, a.full, gather_->partial(r), M);
-            gather_->gather(r, queue, *out_columns_, a.norm, M);
+            gather_->gather(r, queue, *out_columns_, a.norm, M, bf16_tp);
         } else {
             project(queue, w.down, ff_gate, a.norm, M);
         }
