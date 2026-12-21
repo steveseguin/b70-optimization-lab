@@ -66,7 +66,7 @@ void contracts() {
     auto wc = graph.substr(require(graph, "int32_t slot_chunk_pass_xmx("));
     assert(require(wc, "clamp_df2_checkpoint_window(slot)") < require(wc, "df2_skip = std::clamp"));
     assert(require(wc, "valid_from = pos + df2_skip") < require(wc, "save_slot_host_snapshot(slot, -1, 0)"));
-    require(wc, "pos == 0 && !slot_lcp_armed[slot]");
+    require(wc, "pos == 0 && !(slot_lcp_armed[slot] && slot_lcp_saved[slot] == 0)");
     require(wc, "new_pos == slot_lcp_target[slot]");
     require(graph, "has_ple && first_ple_layer_ > 0");
     require(graph, "ple_wait_layer = first_ple_layer_ - 1");

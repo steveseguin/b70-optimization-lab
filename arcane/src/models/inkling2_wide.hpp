@@ -32,6 +32,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -212,6 +213,15 @@ private:
     // Selective table save (#232; B70_INK_WIDE_SELECTIVE_SAVE=0 saves every group): per state buffer (ink_wide_save
     // ids) its rows and the query groups its table row keeps, from ink_wide_save::replay() at init.
     const bool selective_save = env_flag("B70_INK_WIDE_SELECTIVE_SAVE", true);
+    // Wave-25C (WC): slot-addressed chunked prefill (prefill_slot_chunk). B70_INK_WIDE_XMX_PREFILL=0|false|off|no
+    // (any case) withdraws slot_chunk=1 so the server falls back to masked wide prompt rows.
+    const bool wide_xmx_prefill_on = [] {
+        const char *raw = std::getenv("B70_INK_WIDE_XMX_PREFILL");
+        if (!raw || !*raw) return true;
+        std::string mode(raw);
+        for (char &c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return mode != "0" && mode != "false" && mode != "off" && mode != "no";
+    }();
     std::array<const float*, ink_wide_save::states> save_states{};
     std::array<uint32_t, ink_wide_save::states> save_groups{};
 
@@ -1172,6 +1182,36 @@ private:
     void check_slot(int slot) const {
         if (slot < 0 || slot >= nslots) throw std::out_of_range("Inkling2WideGraph slot");
     }
+    // The prompt loop shared by prefill_seq and prefill_slot_chunk (arguments already checked): n tokens of sequence
+    // `slot` at [seq_position, seq_position + n) in steps of up to `chunk`; only `slot`'s states, histories, position
+    // and parity change. The head runs on the last step only, and only when the caller wants logits or
+    // B70_WIDE_SKIP_UNUSED_LM=0 keeps it (then read_logits_row(0) is readable). Returns the last arg-max when
+    // compute_logits, else -1.
+    int32_t feed_slot(int slot, const int32_t* tokens, int n, bool compute_logits) {
+        static const bool skip_unused = env_flag("B70_WIDE_SKIP_UNUSED_LM", true);
+        int &pos = seq_position[size_t(slot)];
+        int32_t id = -1;
+        for (int done = 0; done < n;) {
+            const int m = std::min(chunk, n - done);
+            const bool last = done + m == n;
+            const bool want = (compute_logits || !skip_unused) && last;
+            Plan plan{};
+            plan.m = m; plan.rows = want ? 1 : 0; plan.table = (m == 1);
+            plan.slot = slot; plan.pos0 = pos; plan.par = seq_parity[size_t(slot)]; plan.max_pos = pos;
+            if (plan.table)
+                staged_rows[0] = swa_relpe::WideRow{slot, pos, plan.par, 0};
+            int32_t out = -1;
+            guarded(tokens + done, plan, want ? &out : nullptr);   // guarded() clears valid_rows
+            pos += m;
+            seq_parity[size_t(slot)] ^= 1;
+            done += m;
+            if (want) {
+                valid_rows = 1;
+                if (compute_logits) id = out;
+            }
+        }
+        return compute_logits ? id : -1;
+    }
 
 public:
     // ctx: positions per sequence; slots: 1..32 sequences; chunk: the largest prompt step (<= 1,009 positions).
@@ -1262,26 +1302,10 @@ public:
     // (its logits: read_logits_row(0)).
     int32_t prefill_seq(int slot, const int32_t* tokens, int n) {
         check_slot(slot);
-        int &pos = seq_position[size_t(slot)];
-        if (n < 1 || n > capacity - pos) throw std::invalid_argument("Inkling prompt length or context overflow");
+        if (n < 1 || n > capacity - seq_position[size_t(slot)])
+            throw std::invalid_argument("Inkling prompt length or context overflow");
         check_tokens(tokens, n);
-        int32_t id = -1;
-        for (int done = 0; done < n;) {
-            const int m = std::min(chunk, n - done);
-            const bool last = done + m == n;
-            Plan plan{};
-            plan.m = m; plan.rows = last ? 1 : 0; plan.table = m == 1;
-            plan.slot = slot; plan.pos0 = pos; plan.par = seq_parity[size_t(slot)]; plan.max_pos = pos;
-            if (plan.table)
-                staged_rows[0] = swa_relpe::WideRow{slot, pos, plan.par, 0};
-            int32_t out = -1;
-            guarded(tokens + done, plan, &out);
-            pos += m;
-            seq_parity[size_t(slot)] ^= 1;
-            done += m;
-            if (last) { id = out; valid_rows = 1; }
-        }
-        return id;
+        return feed_slot(slot, tokens, n, true);
     }
     // One token for each listed sequence (distinct slots, B in 1..slots), as rows 0..B-1 of one step; out_ids[i] is the
     // arg-max after row i (its logits: read_logits_row(i)). head = false (#128 arm A, no row needs logits): the same
@@ -1346,6 +1370,21 @@ public:
     int current_pos() const override { return seq_position.empty() ? 0 : seq_position[0]; }
     size_t total_vram_bytes() const override { return dc.total_vram_bytes; }
     int max_prefill_chunk() const override { return chunk; }
+    // Wave-25C (WC, slot_chunk=1): rows [pos0, pos0 + M) of sequence `slot`, any M (steps of up to `chunk`), without
+    // touching any other slot. pos0 == 0 restarts the slot (reset_seq when it holds positions); otherwise pos0 must be
+    // the slot's position. Returns the next token after the last row when compute_logits, else -1.
+    bool supports_slot_prefill() const noexcept override { return wide_xmx_prefill_on && nslots > 1 && chunk >= 2; }
+    int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
+        if (!supports_slot_prefill()) throw std::runtime_error("slot prefill unsupported");
+        check_slot(slot);
+        if (!tokens || M < 1) throw std::invalid_argument("Inkling slot prefill: empty chunk");
+        if (pos0 < 0 || M > capacity - pos0) throw std::invalid_argument("Inkling slot prefill: context overflow");
+        check_tokens(tokens, M);
+        if (pos0 != 0 && pos0 != seq_position[size_t(slot)])
+            throw std::invalid_argument("Inkling slot prefill must continue the slot or restart at zero");
+        if (pos0 == 0 && seq_position[size_t(slot)] != 0) reset_seq(slot);
+        return feed_slot(slot, tokens, M, compute_logits);
+    }
     bool supports_wide_batch() const override { return true; }
     int max_wide_slots() const override { return nslots; }
     int slot_ctx_limit() const override { return capacity; }

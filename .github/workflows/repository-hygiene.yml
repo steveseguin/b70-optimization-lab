@@ -917,6 +917,16 @@ jobs:
         run: |
           g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror arcane/tests/test_dsv41_w25b_lcp_split_cpu.cpp -o /tmp/test_dsv41_w25b_lcp_split_cpu
           ASAN_OPTIONS=detect_leaks=0 /tmp/test_dsv41_w25b_lcp_split_cpu
+      - name: Test Wave-25C Inkling-2-Mini wide slot-chunk prefill (WC) on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror arcane/tests/test_w25c_inkling_wide_chunk_cpu.cpp -o /tmp/test_w25c_inkling_wide_chunk_cpu
+          ASAN_OPTIONS=detect_leaks=0 /tmp/test_w25c_inkling_wide_chunk_cpu
+      - name: Test Wave-25C Qwen4 wide prefix cache and PLE overlap policy on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror arcane/tests/test_w25c_qwen4_wide_cache_cpu.cpp -o /tmp/test_w25c_qwen4_wide_cache_cpu
+          ASAN_OPTIONS=detect_leaks=0 /tmp/test_w25c_qwen4_wide_cache_cpu
 
   windows-engine-pipe:
     runs-on: windows-latest

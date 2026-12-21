@@ -586,6 +586,11 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                                                     static_cast<int64_t>(eng.max_ctx)))
                     err = "rows exceed the context";
             }
+            if (err.empty()) {
+                if constexpr (requires { eng.wide_request_error(toks, std::vector<int32_t>{}, std::vector<int32_t>{}); }) {
+                    err = eng.wide_request_error({toks[0]}, {slot}, {pos0});
+                }
+            }
             if (!err.empty()) {
                 reply("@@ERR bad_wide_args " + err);
                 continue;
@@ -603,7 +608,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                     next = eng.graph->prefill_slot_chunk(slot, pos0, toks.data(), static_cast<int>(toks.size()),
                                                          want == 1);
                 }
-                if (wide_mtp_session && slot == 0) {
+                if (slot == 0) {
                     eng.cur_pos = eng.graph->current_pos();
                     pending_tok = next;
                 }

@@ -614,16 +614,43 @@ class WidePipe(server.EngineWorker):
     def _write_all(self, data):
         fields = data.decode("ascii").split()
         cmd = fields[0]
-        if cmd in ("WN", "WC") and self.on_wide:
+        if cmd in ("WN", "WC", "WR") and self.on_wide:
             override = self.on_wide(cmd)
             if override is not None:
                 self.commands.append((cmd, fields[1:]))
                 self.reply = override
                 return
+        if cmd == "WR":
+            slot, lcp_hint = int(fields[1]), int(fields[2])
+            toks = [int(t) for t in fields[3].split(",")]
+            self.commands.append((cmd, (slot, lcp_hint, toks)))
+            cache = getattr(self, "_wide_prefix_cache", {})
+            restored = 0
+            for key in cache:
+                n = min(len(toks) - 1, len(key))
+                if n > restored and toks[:n] == list(key[:n]):
+                    restored = n
+            lcp_target = lcp_hint if (lcp_hint > restored and lcp_hint < len(toks)) else 0
+            self._wide_lcp_targets = getattr(self, "_wide_lcp_targets", {})
+            self._wide_lcp_targets[slot] = lcp_target
+            self.reply = f"@@WROK {restored} {lcp_target} 0.25\n".encode()
+            return
         if cmd == "WC":
             slot, pos0, need = int(fields[1]), int(fields[2]), int(fields[3])
             toks = [int(t) for t in fields[4].split(",")]
             self.commands.append((cmd, (slot, pos0, need, toks)))
+            targets = getattr(self, "_wide_lcp_targets", None)
+            if targets and targets.get(slot) == pos0 + len(toks):
+                cache = getattr(self, "_wide_prefix_cache", None)
+                if cache is not None:
+                    hist = getattr(self, "_wide_slot_hist", {})
+                    prefix = tuple(hist.get(slot, [])[:pos0] + toks)
+                    cache[prefix] = True
+                targets[slot] = 0
+            hist = getattr(self, "_wide_slot_hist", None)
+            if hist is not None:
+                cur = hist.get(slot, [])[:pos0]
+                hist[slot] = cur + toks
             self.reply = f"@@WCOK {toks[-1] + 1 if need else -1} 0.50\n".encode()
             return
         if cmd == "S":
@@ -747,9 +774,11 @@ class ReplicaAffinityTest(unittest.TestCase):
         self.assertEqual(server._multi_replica_default_env(1, 1, {}, mem_total_mib=16384), {})
         self.assertEqual(server._multi_replica_default_env(6, 1, {}, mem_total_mib=65536), {})
         scaled = server._multi_replica_default_env(6, 1, {}, mem_total_mib=16384)
-        self.assertEqual(scaled, {"B70_PLE_CACHE_ROWS": "43690", "B70_HOST_CACHE_MB": "170"})
+        self.assertEqual(scaled, {"B70_PLE_CACHE_ROWS": "43690", "B70_HOST_CACHE_MB": "448"})
         wide_scaled = server._multi_replica_default_env(6, 8, {}, mem_total_mib=16384)
-        self.assertEqual(wide_scaled, {"B70_PLE_CACHE_ROWS": "43690"})
+        self.assertEqual(wide_scaled, {"B70_PLE_CACHE_ROWS": "43690", "B70_HOST_CACHE_MB": "448"})
+        many_scaled = server._multi_replica_default_env(12, 1, {}, mem_total_mib=16384)
+        self.assertEqual(many_scaled, {"B70_PLE_CACHE_ROWS": "32768", "B70_HOST_CACHE_MB": "273"})
         explicit = server._multi_replica_default_env(
             6, 1, {"B70_PLE_CACHE_ROWS": "99999", "B70_HOST_CACHE_MB": "512"}, mem_total_mib=16384
         )
@@ -1493,6 +1522,93 @@ class WideMaskAndChunkTest(unittest.TestCase):
         sched = self.scheduler(worker, {})
         self.assertEqual(sched._prefill_chunk, 256)
         self.assertEqual(sched.stats()["wide_prefill_chunk"], 256)
+        self.assertTrue(sched._chunk_only_prefill)
+        self.assertFalse(sched.wide_cache_enabled)
+
+    def test_wide_cache_leader_first_lcp_and_clamp(self):
+        worker = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
+        worker._wide_prefix_cache = {}
+        worker._wide_slot_hist = {}
+        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "256"})
+        self.assertTrue(sched.wide_cache_enabled)
+        shared = list(range(10, 610))          # 600-token shared prefix
+        p1 = shared + list(range(1000, 1040))  # 640 tokens
+        p2 = shared + list(range(2000, 2040))  # 640 tokens
+        with sched._cond:
+            r1 = sched.submit(p1, 2, [])
+            r2 = sched.submit(p2, 2, [])
+
+        def drain(req):
+            toks, prefills = [], []
+            while True:
+                kind, payload = req.out_queue.get(timeout=5)
+                if kind == "prefill":
+                    prefills.append(payload)
+                elif kind == "tok":
+                    toks.append(payload)
+                elif kind == "done":
+                    return toks, payload[0], prefills
+                else:
+                    raise payload
+
+        toks1, reason1, pf1 = drain(r1)
+        toks2, reason2, pf2 = drain(r2)
+        self.assertEqual((toks1, reason1, pf1), ([1040, 1041], "length", [0]))
+        self.assertEqual((toks2, reason2, pf2), ([2040, 2041], "length", [600]))
+        wr_cmds = [payload for cmd, payload in worker.commands if cmd == "WR"]
+        wc_cmds = [payload for cmd, payload in worker.commands if cmd == "WC"]
+        self.assertEqual(len(wr_cmds), 2)
+        self.assertEqual(wr_cmds[0][1], 600)
+        # Leader (slot 0) must finish 256 + 256 + 88 (clamped to 600!) before slot 1 runs WR.
+        first_wr2 = [i for i, (cmd, _) in enumerate(worker.commands) if cmd == "WR"][1]
+        leader_chunks_before_wr2 = [
+            payload for cmd, payload in worker.commands[:first_wr2]
+            if cmd == "WC" and payload[0] == wr_cmds[0][0]
+        ]
+        self.assertEqual([(p[1], len(p[3])) for p in leader_chunks_before_wr2], [(0, 256), (256, 256), (512, 88)])
+        # Follower (slot 1) starts at restored pos=600 with only the 40-token tail.
+        follower_chunks = [p for p in wc_cmds if p[0] == wr_cmds[1][0]]
+        self.assertEqual([(p[1], len(p[3])) for p in follower_chunks], [(600, 40)])
+        self.assertEqual(sched.stats()["wide_cache_restored_tokens"], 600)
+        self.assertNotIn("WN", [cmd for cmd, _ in worker.commands[:first_wr2]])
+
+        # Verify malformed @@WROK replies fail cleanly.
+        for bad in (b"@@WROK 1 0.1", b"@@WROK 5 0 0.1", b"@@WROK 0 5 0.1", b"@@WROK 2 2 0.1",
+                    b"@@WROK 0 1 -0.5", b"@@WROK 0 1 nan", b"@@ERR no_wide_cache"):
+            with self.subTest(reply=bad):
+                worker.on_wide = lambda _cmd, r=bad: r
+                with self.assertRaises(RuntimeError):
+                    worker.wide_restore_prefix(0, [1, 2, 3, 4], 0)
+
+    def test_wide_cache_one_token_prompt_and_chunk_only_toggle(self):
+        worker = WidePipe(mtp=0, ctx=64, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
+        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "4"})
+        events = []
+        r = sched.submit([7], 2, [])
+        seen = []
+        while True:
+            kind, payload = r.out_queue.get(timeout=2)
+            events.append((kind, payload))
+            if kind == "tok":
+                seen.append(payload)
+            elif kind == "done":
+                break
+        self.assertEqual(seen, [8, 9])
+        self.assertIn(("prefill", 0), events)
+        self.assertNotIn("WR", [cmd for cmd, _ in worker.commands])
+
+        # Verify ReplicaWorker skips eager on_prefill(0) when scheduler has wide_cache_enabled=True
+        rep = server.ReplicaWorker(0, "0", worker, sched)
+        got_prefill = []
+        with patch.object(sched, "generate_with_reason", return_value=(1, "length")):
+            rep.generate_with_reason([1, 2, 3], 1, [], lambda _t: None, on_prefill=got_prefill.append)
+        self.assertEqual(got_prefill, [])
+
+        # B70_WIDE_PREFILL_CHUNK_ONLY=0 disables chunk-only mode when wide_cache is off.
+        worker2 = WidePipe(mtp=0, ctx=64, caps="wide_mask=1 slot_chunk=1")
+        sched2 = self.scheduler(worker2, {"B70_WIDE_PREFILL_CHUNK": "3", "B70_WIDE_PREFILL_CHUNK_ONLY": "0"})
+        self.assertFalse(sched2._chunk_only_prefill)
+        self.assertFalse(sched2.wide_cache_enabled)
 
 
 class ChatContentTest(unittest.TestCase):

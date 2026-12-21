@@ -11352,7 +11352,7 @@ private:
 
     int32_t slot_chunk_pass_xmx(int slot, int pos, const int32_t* toks, int rows, bool skip_head) {
         const bool spec = wide_spec_layout();
-        if (pos == 0 && !slot_lcp_armed[slot]) {
+        if (pos == 0 && !(slot_lcp_armed[slot] && slot_lcp_saved[slot] == 0)) {
             slot_lcp_target[slot] = 0;
             slot_lcp_saved[slot] = 0;
         }

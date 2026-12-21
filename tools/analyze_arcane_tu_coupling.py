@@ -46,6 +46,8 @@ KNOWN = {
         "Move the shared Qwen VL encoder and M-RoPE types behind a common vision interface.",
     (MAIN, MAIN, MODELS + "qwen4_dflash2_host.hpp"):
         "Keep the DFlash host helpers free of graph and device includes.",
+    (MAIN, MAIN, MODELS + "qwen4_wide_cache_api.hpp"):
+        "Keep the Qwen4 wide prefix-cache bridge header host-only (<cstdint> only).",
 }
 
 # Preserve quoted include operands and protect comment markers in literals.

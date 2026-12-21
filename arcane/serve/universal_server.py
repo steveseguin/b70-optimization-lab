@@ -5914,6 +5914,30 @@ class EngineWorker:
             raise WorkerError(f"Invalid slot-chunk reply: {line!r}")
         return next_tok
 
+    def wide_restore_prefix(self, slot: int, tokens: list[int], lcp_hint: int = 0) -> tuple[int, int]:
+        """WR (Wave-25C): restore a wide slot's longest cached prefix and arm LCP checkpointing."""
+        if len(tokens) < 2:
+            raise ValueError("WR needs at least two tokens")
+        toks = ",".join(str(int(t)) for t in tokens)
+        hint = max(0, int(lcp_hint))
+        reply = _exchange_line(self, f"WR {slot} {hint} {toks}\n".encode("ascii"))
+        line = reply.decode("ascii", errors="replace").strip()
+        fields = line.split()
+        if len(fields) != 4 or fields[0] != "@@WROK":
+            raise WorkerError(f"Unexpected wide-restore reply: {line!r}")
+        try:
+            restored = int(fields[1])
+            lcp_target = int(fields[2])
+            elapsed_ms = float(fields[3])
+        except ValueError as exc:
+            raise WorkerError(f"Malformed wide-restore reply: {line!r}") from exc
+        if (not math.isfinite(elapsed_ms) or elapsed_ms < 0.0
+                or restored < 0 or restored >= len(tokens)
+                or lcp_target < 0 or lcp_target >= len(tokens)
+                or (lcp_target > 0 and lcp_target <= restored)):
+            raise WorkerError(f"Invalid wide-restore reply: {line!r}")
+        return restored, lcp_target
+
     def wide_mtp_step(self, entries: list[tuple[int, int, int, int]]) -> list[list[int]]:
         if not entries:
             return []
@@ -6171,6 +6195,9 @@ class _BatchRequest:
     gen_count: int = 0
     phase: str = "prefill"
     observer: _PrefillObserver | None = None
+    wr_checked: bool = False
+    lcp_target: int = 0
+    restored_tokens: int = 0
 
 
 class ContinuousBatchScheduler:
@@ -6179,6 +6206,10 @@ class ContinuousBatchScheduler:
     _MAX_ADMISSION_BYPASSES = 7
     _SHORT_PROMPT = 128
     _LONG_PROMPT = 256
+    _BURST_LCP_MIN_PREFIX = 64
+    _BURST_LCP_MIN_TAIL = 16
+    _BURST_LCP_MAX_PEERS = 32
+    _MAX_LEADER_STREAK = 8
 
     def __init__(self, worker: EngineWorker) -> None:
         self.worker = worker
@@ -6202,7 +6233,13 @@ class ContinuousBatchScheduler:
         except ValueError:
             chunk = 256
         self._prefill_chunk = max(0, chunk) if caps.get("slot_chunk") == "1" else 0
+        self._wide_cache = caps.get("wide_cache") == "1" and self._prefill_chunk > 0
+        chunk_only_raw = os.environ.get("B70_WIDE_PREFILL_CHUNK_ONLY", "1").strip().lower()
+        self._chunk_only_prefill = (
+            self._prefill_chunk > 0 and chunk_only_raw not in ("0", "false", "off", "no")
+        )
         self._chunk_cursor = -1
+        self._leader_streak = 0
 
         # Live telemetry (updated by scheduler thread, read under _cond)
         self.total_wide_steps = 0
@@ -6214,6 +6251,7 @@ class ContinuousBatchScheduler:
         self.total_wide_mtp_tokens = 0
         self.total_wide_chunk_steps = 0
         self.total_wide_chunk_tokens = 0
+        self.total_wide_cache_restored_tokens = 0
         self.max_batch_seen = 0
         self.max_wide_slot_id_seen = -1
         self.active_count = 0
@@ -6225,6 +6263,10 @@ class ContinuousBatchScheduler:
             daemon=True,
         )
         self._thread.start()
+
+    @property
+    def wide_cache_enabled(self) -> bool:
+        return self._wide_cache
 
     def submit(
         self,
@@ -6429,6 +6471,10 @@ class ContinuousBatchScheduler:
             chunk_req = self._pick_chunk(plain)
             if chunk_req is not None:
                 plain.remove(chunk_req)
+            if self._chunk_only_prefill or self._wide_cache:
+                # Keep multi-token prefillers on WC so they do not waste 1-token WN ticks or advance past pos=0 before WR.
+                plain = [req for req in plain
+                         if not (req.phase == "prefill" and len(req.prompt_ids) - req.prompt_idx >= 2)]
 
             try:
                 # R must succeed before J/S reset and the first wide command.
@@ -6480,6 +6526,15 @@ class ContinuousBatchScheduler:
                 on_prefill=req.observer,
             )
             req.out_queue.put(("done", (reason, count)))
+            if self._wide_cache or _vision_enabled(self.worker):
+                # Clear prompt_had_picture_ (or any single-sequence state) before returning to wide WR/WC.
+                try:
+                    self.worker.reset()
+                except Exception as reset_exc:
+                    self.worker.ready = False
+                    self.worker.broken = True
+                    print(f"[universal_server] ERROR post-single reset failed ({type(reset_exc).__name__})",
+                          file=sys.stderr, flush=True)
         except Exception as exc:
             # A failed native F/G marks the sequence unusable until R. Wide
             # peers have already drained, so recovery cannot erase their KV.
@@ -6499,6 +6554,11 @@ class ContinuousBatchScheduler:
                 # These replies explicitly guarantee that WM never advanced the engine.
                 use_mtp = False
         if not use_mtp:
+            if self._wide_cache:
+                for req in batch:
+                    if req.phase == "prefill" and not req.wr_checked:
+                        req.wr_checked = True
+                        req.out_queue.put(("prefill", 0))
             window = getattr(self.worker, "wide_df2_prefill_window", 0)
             if window > 0:
                 for req in batch:
@@ -6558,8 +6618,41 @@ class ContinuousBatchScheduler:
                 self.total_wide_mtp_rows += len(batch)
                 self.total_wide_mtp_tokens += positions
 
+    def _compute_burst_lcp_hint(self, req: _BatchRequest) -> int:
+        limit = min(len(req.prompt_ids), self.worker.ctx)
+        max_hint = limit - self._BURST_LCP_MIN_TAIL
+        if max_hint < self._BURST_LCP_MIN_PREFIX:
+            return 0
+        with self._cond:
+            peers: list[list[int]] = []
+            for other in self._active.values():
+                if other is not req and not other.requires_f and not other.cancel_event.is_set():
+                    peers.append(other.prompt_ids)
+                    if len(peers) >= self._BURST_LCP_MAX_PEERS:
+                        break
+            if len(peers) < self._BURST_LCP_MAX_PEERS:
+                for other in self._waiting:
+                    if other is not req and not other.requires_f and not other.cancel_event.is_set():
+                        peers.append(other.prompt_ids)
+                        if len(peers) >= self._BURST_LCP_MAX_PEERS:
+                            break
+        mine = req.prompt_ids
+        best = 0
+        for peer in peers:
+            n = min(max_hint, len(peer))
+            if n <= best:
+                continue
+            lcp = 0
+            while lcp < n and mine[lcp] == peer[lcp]:
+                lcp += 1
+            if lcp > best:
+                best = lcp
+                if best == max_hint:
+                    break
+        return best if best >= self._BURST_LCP_MIN_PREFIX else 0
+
     def _pick_chunk(self, plain: list[_BatchRequest]) -> _BatchRequest | None:
-        """Round-robin one prefilling slot with >= 2 prompt tokens left for a WC chunk this tick."""
+        """Pick the active LCP leader first (if wide_cache on), else round-robin WC slots with >= 2 tokens left."""
         if self._prefill_chunk <= 0:
             return None
         candidates = [req for req in plain
@@ -6567,19 +6660,44 @@ class ContinuousBatchScheduler:
                       and len(req.prompt_ids) - req.prompt_idx >= 2 and req.pos < self.worker.ctx]
         if not candidates:
             return None
+        if self._wide_cache:
+            leaders = [req for req in candidates if req.wr_checked and req.lcp_target > req.pos]
+            if leaders and self._leader_streak < self._MAX_LEADER_STREAK:
+                # Advance the furthest LCP leader first (bounded streak so unrelated prefillers never starve).
+                self._leader_streak += 1
+                return min(leaders, key=lambda req: (-req.pos, req.slot))
+        self._leader_streak = 0
         candidates.sort(key=lambda req: req.slot)
         pick = next((req for req in candidates if req.slot > self._chunk_cursor), candidates[0])
         self._chunk_cursor = pick.slot
         return pick
 
     def _chunk_step(self, req: _BatchRequest) -> None:
+        if self._wide_cache and not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2:
+            wr_tokens = req.prompt_ids[:self.worker.ctx]
+            if len(wr_tokens) >= 2:
+                lcp_hint = self._compute_burst_lcp_hint(req)
+                restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+            else:
+                restored, lcp_target = 0, 0
+            req.wr_checked = True
+            req.pos = restored
+            req.prompt_idx = restored
+            req.restored_tokens = restored
+            req.lcp_target = lcp_target
+            req.out_queue.put(("prefill", restored))
+            if restored > 0:
+                with self._cond:
+                    self.total_wide_cache_restored_tokens += restored
         remaining = len(req.prompt_ids) - req.prompt_idx
         n = min(self._prefill_chunk, remaining, self.worker.ctx - req.pos)
+        if req.lcp_target > req.pos:
+            n = min(n, req.lcp_target - req.pos)
         if n < 1:
             return
         final = req.prompt_idx + n >= len(req.prompt_ids)
         window = getattr(self.worker, "wide_df2_prefill_window", 0)
-        if window > 0 and req.pos == 0:
+        if window > 0 and req.pos == req.restored_tokens:
             end = min(len(req.prompt_ids), self.worker.ctx)
             if end > window:
                 self.worker.hint_wide_prefill_end(req.slot, end)
@@ -6635,6 +6753,8 @@ class ContinuousBatchScheduler:
                 "wide_chunk_steps": self.total_wide_chunk_steps,
                 "wide_chunk_tokens": self.total_wide_chunk_tokens,
                 "wide_prefill_chunk": self._prefill_chunk,
+                "wide_cache": self._wide_cache,
+                "wide_cache_restored_tokens": self.total_wide_cache_restored_tokens,
                 "wide_mask": self._wide_mask,
                 "max_batch_seen": self.max_batch_seen,
                 "wide_slot_packing": self._pack_slots,
@@ -6678,8 +6798,9 @@ class ReplicaWorker:
         session_id: str = "",
     ) -> tuple[int, str]:
         if self.scheduler is not None:
-            # W/WM cannot restore snapshots, while F reports its native receipt.
-            if sampling is None and json_cmd is None and not requires_f and on_prefill is not None:
+            # When wide_cache is enabled, ContinuousBatchScheduler emits ("prefill", restored) once WR runs.
+            if (sampling is None and json_cmd is None and not requires_f and on_prefill is not None
+                    and not getattr(self.scheduler, "wide_cache_enabled", False)):
                 on_prefill(0)
 
             def _tok_and_flush(tid: int) -> None:
@@ -6899,8 +7020,8 @@ def _multi_replica_default_env(
     out: dict[str, str] = {}
     if "B70_PLE_CACHE_ROWS" not in environ:
         out["B70_PLE_CACHE_ROWS"] = str(max(32768, 262144 // num_replicas))
-    if "B70_HOST_CACHE_MB" not in environ and slots == 1:
-        out["B70_HOST_CACHE_MB"] = str(max(128, 1024 // num_replicas))
+    if "B70_HOST_CACHE_MB" not in environ:
+        out["B70_HOST_CACHE_MB"] = str(min(448, max(256, (total_mib // 5) // num_replicas)))
     return out
 
 
