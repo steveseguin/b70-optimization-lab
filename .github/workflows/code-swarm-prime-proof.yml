@@ -1,0 +1,30 @@
+name: Code-swarm prime status proof
+on:
+  push:
+    branches: [dot/code-swarm-prime-proof]
+permissions:
+  contents: read
+jobs:
+  mock-sse-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Prove the new case fails against the original harness
+        shell: bash
+        run: |
+          path=arcane/benchmarks/bench_code_swarm.py
+          cp "$path" "$RUNNER_TEMP/bench_code_swarm.py"
+          trap 'cp "$RUNNER_TEMP/bench_code_swarm.py" "$path"' EXIT
+          git show c2afd0c041a537ea87ca5c40447300b74c5c2b8c:"$path" > "$path"
+          if python3 -B arcane/benchmarks/test_bench_code_swarm.py -k failed_prime > "$RUNNER_TEMP/prime-red.log" 2>&1; then
+            echo 'Expected original harness to lose the prime status'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/prime-red.log"
+          grep -F "KeyError: 'prime_ok'" "$RUNNER_TEMP/prime-red.log"
+      - name: Verify exact draft benchmark code against the local SSE server
+        run: python3 -B arcane/benchmarks/test_bench_code_swarm.py -v
