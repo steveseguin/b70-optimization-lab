@@ -1364,8 +1364,8 @@ public:
     const bool wide_fast_b32 = env_flag("B70_QWEN4_WIDE_FAST_B32", true) &&
                                env_flag("B70_XMX_PREFILL", true) && env_flag("B70_MOE_XMX", true);
 #endif
-    // Keep Wave-25I grouping's default. One-plane HC requires an explicit opt-in.
-    const bool wide_hc_b32 = wide_fast_b32 && env_flag("B70_QWEN4_WIDE_FAST_B32", false);
+    // Wide grouping and one-plane HC default on together. B70_QWEN4_WIDE_HC_B32=0 keeps grouping alone.
+    const bool wide_hc_b32 = wide_fast_b32 && env_flag("B70_QWEN4_WIDE_HC_B32", true);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
     bool in_prefill_chunk = false;   // Wave-8G: short/tail prefill chunks (M <= 8) stay FP32

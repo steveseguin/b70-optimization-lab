@@ -945,6 +945,145 @@ struct GdnFusedWideKernel {
     }
 };
 
+#ifndef B70_XE_LPG
+// Wave-25K: Qwen4 grouped HF layout (16 K, 32 V). A group owns one key and
+// its two values, so the old Q/K taps have no other readers. No atomic
+// election or global fence is needed. Only the two SLM handoffs remain.
+namespace paired128 {
+namespace ex = sycl::ext::oneapi::experimental;
+inline constexpr int S = 128, K = 16, Temp = 4 * S + 4, Out = 2 * S;
+
+// Layout: Q, K, V0, V1, two decay factors and two betas. Subgroups 0..3 compute
+// 8 channels per lane, so Q/K normalization needs no shared reduction.
+inline void prepare(WideArgs a, int pair, sycl::sub_group sg, float* buf) {
+    const int b = pair / K, h = pair % K, id = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
+    if (id == 4) {
+        if (lane < 2) {
+            buf[4 * S + lane] = sycl::exp(a.g[2 * pair + lane]);
+            buf[4 * S + 2 + lane] = a.beta[2 * pair + lane];
+        }
+        return;
+    }
+    if (id >= 4) return;
+    const int base = (id < 2 ? id * K + h : 2 * K + 2 * h + id - 2) * S;
+    const bool hist = a.d_pos[b] > 0;
+    float x[8], sum = 0;
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const int c = base + lane + 16 * p;
+        float* st = a.conv_state + a.d_slots[b] * a.conv_slot_stride + 3 * c;
+        const float* w = a.conv_w + 4 * c;
+        const float u = hist ? st[0] : 0, v = hist ? st[1] : 0, t = hist ? st[2] : 0;
+        const float cur = a.qkvz_in[size_t(b) * a.in_row_stride + c];
+        const float y = u * w[0] + v * w[1] + t * w[2] + cur * w[3];
+        st[0] = v;
+        st[1] = t;
+        st[2] = cur;
+        x[p] = y / (1.0f + sycl::exp(-y));
+        sum += x[p] * x[p];
+    }
+    const float inv = id < 2 ? sycl::rsqrt(sycl::reduce_over_group(sg, sum, sycl::plus<float>()) + a.eps) : 1.f;
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) buf[id * S + lane + 16 * p] = x[p] * inv;
+}
+
+inline void finish(WideArgs a, int pair, sycl::sub_group sg, const float* out) {
+    const int id = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
+    if (id >= 2) return;
+    float x[8], sum = 0;
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        x[p] = out[id * S + lane + 16 * p];
+        sum += x[p] * x[p];
+    }
+    const float inv = sycl::rsqrt(sycl::reduce_over_group(sg, sum, sycl::plus<float>()) / S + a.eps);
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const int i = lane + 16 * p;
+        const float z =
+            a.z_base[size_t(pair / K) * a.z_row_stride + a.z_col_offset + (2 * (pair % K) + id) * S + i];
+        a.norm_out[(2 * pair + id) * S + i] = x[p] * inv * a.ssm_norm[i] * (1.f / (1.f + sycl::exp(-z)));
+    }
+}
+
+// Each lane owns the same eight columns, in the same order, as GdnFusedWideKernel.
+template <class T> struct Striped {
+    static void load(sycl::sub_group sg, const T* row, float* m) {
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) m[p] = float(row[sg.get_local_linear_id() + 16 * p]);
+    }
+    static void store(sycl::sub_group sg, T* row, const float* m) {
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) row[sg.get_local_linear_id() + 16 * p] = T(m[p]);
+    }
+};
+
+template <int Groups, class T = float, class IO = Striped<T>> struct Paired {
+    static_assert(Groups >= 8 && Groups <= 64 && 64 % Groups == 0);
+    WideArgs a;
+    float scale;
+    sycl::local_accessor<float, 1> tmp;
+    auto get(ex::properties_tag) const {
+        return ex::properties{sycl::ext::intel::experimental::grf_size<128>, ex::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const int pair = it.get_group(0), b = pair / K;
+        auto sg = it.get_sub_group();
+        const int id = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
+        float* buf = &tmp[0];
+        float* out = buf + Temp;
+        prepare(a, pair, sg, buf);
+        T* head = reinterpret_cast<T*>(a.ssm_state) + a.d_slots[b] * a.ssm_slot_stride + (pair % K) * 2 * S * S;
+        const bool hist = a.d_pos[b] > 0;
+        it.barrier(sycl::access::fence_space::local_space);
+        // Four rows in flight. Each four-row tile lies entirely within one V head.
+        #pragma unroll 1
+        for (int first = id * 4; first < 2 * S; first += 4 * Groups) {
+            const int hv = first / S;
+            const float decay = buf[4 * S + hv], beta = buf[4 * S + 2 + hv];
+            float m[4][8];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                T* row = head + (first + r) * S;
+                if (hist) IO::load(sg, row, m[r]);
+                #pragma unroll
+                for (int p = 0; p < 8; ++p) m[r][p] = hist ? m[r][p] * decay : 0.f;
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float dot = 0;
+                #pragma unroll
+                for (int p = 0; p < 8; ++p) dot += m[r][p] * buf[S + lane + 16 * p];
+                const float delta =
+                    (buf[2 * S + first + r] - sycl::reduce_over_group(sg, dot, sycl::plus<float>())) * beta;
+                float y = 0;
+                #pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    m[r][p] += delta * buf[S + lane + 16 * p];
+                    y += m[r][p] * buf[lane + 16 * p];
+                }
+                const float val = sycl::reduce_over_group(sg, y, sycl::plus<float>()) * scale;
+                if (lane == 0) out[first + r] = val;
+                T* row = head + (first + r) * S;
+                IO::store(sg, row, m[r]);
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        finish(a, pair, sg, out);
+    }
+};
+
+template <int Groups, class T = float, class IO = Striped<T>>
+inline void submit(sycl::queue& q, const WideArgs& a) {
+    const float scale = 1.f / std::sqrt(float(S));
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> tmp(Temp + Out, h);
+        h.parallel_for(sycl::nd_range<1>(a.B * K * Groups * 16, Groups * 16), Paired<Groups, T, IO>{a, scale, tmp});
+    }));
+}
+} // namespace paired128
+#endif
+
 // The arrival counters and the in-place state need launches on one queue to run in submission order: a second
 // launch's arrivals must not interleave with the first's, and its reads must see the first's writes.
 inline void require_in_order(const sycl::queue& q) {
@@ -952,10 +1091,8 @@ inline void require_in_order(const sycl::queue& q) {
 }
 
 template <int S_CONST>
-inline void launch_wide(sycl::queue& q, const Plan& plan, const WideArgs& a) {
+inline void submit_wide_original(sycl::queue& q, const Plan& plan, const WideArgs& a) {
     static_assert(S_CONST == 64 || S_CONST == 128, "the fused GDN wide step covers S = 64 and S = 128 only");
-    check_wide_args(plan, a, S_CONST);
-    require_in_order(q);
     using KT = GdnFusedWideKernel<S_CONST>;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
     prof_emit(q.submit([&](sycl::handler& h) {
@@ -968,6 +1105,23 @@ inline void launch_wide(sycl::queue& q, const Plan& plan, const WideArgs& a) {
                a.d_slots, a.d_pos, plan.H_k(), plan.H_v(), plan.hv_offset(), plan.hf_v_per_k(), plan.qk_dim(),
                a.eps, q_scale, a.qk_arrive, plan.readers_per_k(), slm, s_last});
     }));
+}
+
+template <int S_CONST>
+inline void launch_wide(sycl::queue& q, const Plan& plan, const WideArgs& a) {
+    check_wide_args(plan, a, S_CONST);
+    require_in_order(q);
+#ifndef B70_XE_LPG
+    if constexpr (S_CONST == 128) {
+        static const bool opt = env_flag("B70_GDN_WIDE_OPT", true);
+        if (opt && (a.B == 16 || a.B == 32) && plan.H_k() == 16 && plan.H_v() == 32 &&
+            plan.hv_offset() == 0 && plan.hf_v_per_k() == 2) {
+            paired128::submit<16>(q, a);
+            return;
+        }
+    }
+#endif
+    submit_wide_original<S_CONST>(q, plan, a);
 }
 
 template <int S_CONST, bool TREE>
