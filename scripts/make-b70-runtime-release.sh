@@ -13,17 +13,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v2.3-universal"
-TAG="arcane-v2.3-universal"
-INK_VER="native-v2.3"
+VERSION="v2.4-universal"
+TAG="arcane-v2.4-universal"
+INK_VER="native-v2.4"
 INK_COMMIT="native-unified"
-UNIV_VER="v2.3"
+UNIV_VER="v2.4"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
 INK_SRC_DIR=""
 UNIV_BIN="$REPO_ROOT/arcane/build/b70_engine"
-OUT_DIR="/tmp/arcane-v2.3-dist"
+OUT_DIR="/tmp/arcane-v2.4-dist"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -340,13 +340,16 @@ manifest = {
         },
         "arcane-universal": {
             "version": univ_ver,
-            "architectures": ["qwen4exp", "inkling2", "inkling2_loop", "qwen35", "qwen35moe", "gemma4", "glm4moelite", "deepseek2", "deepseek41", "lfm3", "lfm2", "lfm2moe", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5"],
+            "architectures": ["qwen4exp", "inkling2", "inkling2_loop", "muse-glimmer", "qwen35", "qwen35moe", "gemma4", "glm4moelite", "deepseek2", "deepseek41", "lfm3", "lfm2", "lfm2moe", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5"],
+            "vision_architectures": ["muse-glimmer", "qwen4exp", "qwen35", "qwen35moe", "gemma4", "inkling2", "lfm2"],
+            "tool_dialects": ["chatml_qwen", "gemma4", "inkling2", "muse_atem"],
             "tensor_parallel": [1, 2, 4, 6],
             "expert_parallel": [1, 2, 3, 4, 5, 6, 7, 8],
             "wide_batch_max_slots": 64,
             "continuous_wide_batching": True,
             "multi_replica_dp": True,
             "mtp_max_depth": 7,
+            "dflash_max_depth": 15,
             "mtp_adaptive": True,
             "vmm_paged_kv": True,
             "batched_wide_mtp": True,
