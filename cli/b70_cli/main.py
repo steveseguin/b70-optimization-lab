@@ -187,6 +187,9 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     p.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau.")
     p.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum.")
     p.add_argument("--slots", type=int, default=None, help="Wide-batch slot count 1..32 (native b70_engine; >1 enables continuous wide-batching).")
+    p.add_argument("--kv", choices=("f16", "q8_0"),
+                   help="Inkling-2 KV precision. Supported wide workers default to q8_0 for balanced/speed. "
+                        "Use f16 to keep 16-bit KV.")
     p.add_argument("--replicas", type=int, default=1, help="Number of independent data-parallel replicas (native b70_engine).")
     p.add_argument(
         "--replica-cards",
@@ -315,6 +318,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         mtp_tau=getattr(args, "mtp_tau", None),
         mtp_tau_cum=getattr(args, "mtp_tau_cum", None),
         slots=getattr(args, "slots", None),
+        kv=getattr(args, "kv", None),
         replicas=int(getattr(args, "replicas", 1) or 1),
         replica_cards=getattr(args, "replica_cards", None),
         p2p=getattr(args, "p2p", None),
@@ -803,6 +807,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "mtp_tau": args.mtp_tau,
             "mtp_tau_cum": args.mtp_tau_cum,
             "slots": args.slots,
+            "kv": opts.kv,
             "replicas": args.replicas,
             "replica_cards": args.replica_cards,
             "p2p": getattr(args, "p2p", None),
@@ -863,6 +868,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--mtp-tau-cum", str(args.mtp_tau_cum)])
         if args.slots is not None:
             cmd.extend(["--slots", str(args.slots)])
+        if getattr(args, "kv", None) is not None:
+            cmd.extend(["--kv", args.kv])
         if args.replicas and args.replicas > 1:
             cmd.extend(["--replicas", str(args.replicas)])
         if args.replica_cards:
@@ -991,6 +998,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "mtp_tau": args.mtp_tau,
         "mtp_tau_cum": args.mtp_tau_cum,
         "slots": args.slots,
+        "kv": getattr(args, "kv", None),
         "replicas": args.replicas,
         "replica_cards": args.replica_cards,
         "p2p": getattr(args, "p2p", None),

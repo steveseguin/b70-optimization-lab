@@ -18,6 +18,7 @@ from b70_cli import catalog, planner  # noqa: E402
 TP_MARKER = b"... --mode non-lossless on TP 2/4 (INK_TP_EXACT=1 keeps exact sums) ..."   # Wave-15F build
 DPAS_MARKER = b"... mode=%s tp_sums=%s nvfp4_dpas=%s p2p=%s ..."                          # Wave-15L build
 WIDE_MARKER = b"... FP16 DPAS enabled for wide NVFP4 experts at 2..512 rows (can change tokens) ..."  # Wave-25F
+WIDE_Q8_MARKER = b"... Q8_0 KV enabled for wide Inkling-2 (can change tokens) ..."  # Wave-25G
 SERVER_ARGS = ("--engine-bin", "--tokhelper", "--model", "--model-name", "--card", "--cards", "--ctx", "--kv",
                "--mode", "--p2p", "--draft", "--spec", "--slots", "--replicas", "--replica-cards", "--host", "--port")
 
@@ -158,6 +159,8 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
 
     def test_wave25f_wide_modes_keep_fp16_kv(self):
         self.write_engine(TP_MARKER + DPAS_MARKER + WIDE_MARKER)
+        with self.assertRaisesRegex(ValueError, "Wave-25G"):
+            self.plan(quality="balanced", slots=2, gpus=1, kv="q8_0")
         self.assert_lossless(self.plan(profile="concurrent", slots=2))
         for quality in ("balanced", "speed"):
             for opts in (dict(gpus=1, ctx=4096), dict(profile="concurrent", gpus=1)):
@@ -176,6 +179,57 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
             self.assertIn("2xB70 DP (1xB70 each)", plan.fidelity_badge)
             with self.assertRaisesRegex(ValueError, "requires --quality balanced"):
                 self.plan(profile="concurrent", slots=2)
+
+    def test_wave25g_q8_defaults_only_on_nonlossless_wide_workers(self):
+        self.write_engine(TP_MARKER + DPAS_MARKER + WIDE_MARKER + WIDE_Q8_MARKER)
+        self.assert_lossless(self.plan(profile="concurrent", slots=4))
+        with self.assertRaisesRegex(ValueError, "requires --quality balanced"):
+            self.plan(profile="concurrent", slots=4, kv="q8_0")
+        for quality in ("balanced", "speed"):
+            for opts in (dict(gpus=1), dict(profile="concurrent", replicas=2)):
+                for override, expected in ((None, "q8_0"), ("f16", "f16"), ("q8_0", "q8_0")):
+                    with self.subTest(quality=quality, kv=override, **opts):
+                        plan = self.plan(quality=quality, slots=4, kv=override, strict_quality=True, **opts)
+                        self.assertEqual(arg(plan.command, "--mode"), quality)
+                        self.assertEqual(plan.command.count("--kv"), 1)
+                        self.assertEqual(arg(plan.command, "--kv"), expected)
+                        self.assertIn("FP16 KV" if expected == "f16" else "Q8_0 KV", plan.fidelity_badge)
+                        self.assertIn("NVFP4 FP16 DPAS", plan.fidelity_badge)
+                        self.assertIsNone(plan.quality_warning)
+            for opts in (dict(profile="concurrent", slots=1), dict(gpus=1), dict(gpus=2)):
+                with self.subTest(quality=quality, **opts):
+                    plan = self.plan(quality=quality, **opts)
+                    self.assertEqual(arg(plan.command, "--kv"), "f16")
+                    with self.assertRaisesRegex(ValueError, "wide worker"):
+                        self.plan(quality=quality, kv="q8_0", **opts)
+
+    def test_wave25g_cli_and_daemon_kv_override(self):
+        from b70_cli import daemon, main
+
+        self.write_engine(DPAS_MARKER + WIDE_MARKER + WIDE_Q8_MARKER)
+        parser = main.build_parser()
+        for kv in ("f16", "q8_0"):
+            args = parser.parse_args(["serve", self.entry.id, "--quality", "speed", "--slots", "4", "--kv", kv])
+            opts = main._opts_from_args(args)
+            self.assertEqual(opts.kv, kv)
+            ctrl = daemon.DaemonController("127.0.0.1", 8001)
+            with mock.patch.object(daemon, "resolve_model", return_value=self.entry), \
+                    mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0])), \
+                    mock.patch.object(daemon, "start_worker") as start, mock.patch.object(ctrl, "status"):
+                ctrl.load_model({"model": self.entry.id, "quality": opts.quality, "slots": opts.slots, "kv": opts.kv})
+                self.assertEqual(arg(start.call_args.args[0].command, "--kv"), kv)
+
+    def test_wave25g_wide_q8_independent_of_dpas(self):
+        for marker, env in ((b"", {}), (WIDE_MARKER, {"INK_NVFP4_DPAS_NONLOSSLESS": "0"}),
+                            (WIDE_MARKER, {"B70_INKLING_NV_COMPACT": "0"})):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                self.write_engine(marker + WIDE_Q8_MARKER)
+                plan = self.plan(quality="speed", slots=4, gpus=1, strict_quality=True)
+                self.assertEqual(arg(plan.command, "--mode"), "speed")
+                self.assertEqual(arg(plan.command, "--kv"), "q8_0")
+                self.assertNotIn("DPAS", plan.fidelity_badge)
+                self.assertIn("Q8_0 KV (can change tokens)", plan.fidelity_badge)
+                self.assert_lossless(self.plan(quality="speed", slots=4, gpus=1, kv="f16"))
 
     def test_wave25f_wide_dpas_disabled(self):
         self.write_engine(TP_MARKER + DPAS_MARKER + WIDE_MARKER)
@@ -320,11 +374,17 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
         empty.write_bytes(b"")
         for path in (empty, self.eng / "bin" / "missing"):
             with self.subTest(path=path.name):
-                self.assertEqual(planner.inkling_engine_mode_support(path), {"tp": False, "one_card": False, "wide": False})
+                self.assertEqual(planner.inkling_engine_mode_support(path),
+                                 {"tp": False, "one_card": False, "wide": False, "wide_q8": False})
         engine = self.eng / "bin" / "b70_engine"
-        self.assertEqual(planner.inkling_engine_mode_support(engine), {"tp": True, "one_card": True, "wide": False})
+        self.assertEqual(planner.inkling_engine_mode_support(engine),
+                         {"tp": True, "one_card": True, "wide": False, "wide_q8": False})
         self.write_engine(WIDE_MARKER)
-        self.assertEqual(planner.inkling_engine_mode_support(engine), {"tp": False, "one_card": False, "wide": True})
+        self.assertEqual(planner.inkling_engine_mode_support(engine),
+                         {"tp": False, "one_card": False, "wide": True, "wide_q8": False})
+        self.write_engine(WIDE_Q8_MARKER)
+        self.assertEqual(planner.inkling_engine_mode_support(engine),
+                         {"tp": False, "one_card": False, "wide": False, "wide_q8": True})
 
 
 if __name__ == "__main__":

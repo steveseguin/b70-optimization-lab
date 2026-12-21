@@ -25,6 +25,7 @@ from .dashboard import DASHBOARD_HTML
 from .downloader import pull_model
 from .hardware import WINDOWS, get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
 from .planner import (
+    Inkling2Adapter,
     LaunchOptions,
     LaunchPlan,
     WorkerHandle,
@@ -167,7 +168,7 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
                              f"this model runs on the llama-server fallback")
     kv = payload.get("kv")
     if kv is not None:
-        if plan.backend == "inkling2":
+        if plan.backend == "inkling2" and "--kv" not in plan.command:
             actual = "f16"
         else:
             flag = "-ctk" if plan.backend == "llama-server" else "--kv"
@@ -612,6 +613,7 @@ class DaemonController:
                 entry = replace(entry, drafter_path=None)
         opts = LaunchOptions(
             quality=str(payload.get("quality") or ("balanced" if kv == "q8_0" else "lossless")),
+            kv=kv if kv is not None and Inkling2Adapter.supports(entry) else None,
             strict_quality=bool(payload.get("strict_quality", False)),
             tool_dialect=payload.get("tool_dialect", "auto"),
             strict_params=payload.get("strict_params", False),

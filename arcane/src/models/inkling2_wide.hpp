@@ -15,7 +15,7 @@
 // Windowed (SWA) histories keep 1,152 positions per sequence (the Ring9 map: nine 128-position blocks, position p at
 // p mod 1,152); full-attention histories are linear to the context. Prompt steps run the windowed applications on a
 // shared 2,048-position staging ring: the sequence's last window is gathered there, the step's K / V are written and
-// read there, and the step's positions are committed back to the sequence's ring (bit copies).
+// read there, and the step's positions are committed back to the sequence's ring (bit copies for FP16, quantized for Q8).
 //
 // Clean-room: built only from shared/ primitives and this engine's model loader conventions (no inkling2/ sources).
 // One dedicated SYCL context; device allocations keep a 512 MiB reserve; host staging is ordinary 4 KiB-aligned
@@ -34,6 +34,7 @@
 #include "xe2_inkling_ops.hpp"
 #include "xe2_nvfp4_moe_dpas_wide.hpp"
 #include "xe2_swa_relpe.hpp"
+#include "xe2_swa_relpe_q8.hpp"
 #endif
 
 #include <algorithm>
@@ -92,7 +93,9 @@ inline size_t snapshot_protection(HostPrefixCache& cache, const HostCacheKey& ke
 }
 
 struct SnapshotHeader {
-    uint32_t magic = 0x494e4b57, version = 1, pos = 0, conv_bytes = 0;
+    uint32_t magic = 0x494e4b57;
+    uint16_t version = 1, kv_format = 0;  // old version word's high half: 0 = FP16, 1 = Q8 + FP32 scales
+    uint32_t pos = 0, conv_bytes = 0;
     uint64_t kv_bytes = 0;
     std::array<uint32_t, 48> keep{};
     bool operator==(const SnapshotHeader&) const = default;
@@ -100,13 +103,17 @@ struct SnapshotHeader {
 static_assert(sizeof(SnapshotHeader) == 216);
 
 // Each application stores consecutive chunks of K rows followed by the same chunk of V rows.
-inline size_t snapshot_layout(SnapshotHeader& hdr, int pos, int tail, size_t conv_bytes, size_t kv_width) {
+inline size_t snapshot_layout(SnapshotHeader& hdr, int pos, int tail, size_t conv_bytes, size_t kv_width,
+                              bool q8_kv = false) {
     if (pos <= 0 || conv_bytes > UINT32_MAX || conv_bytes > SIZE_MAX - sizeof(hdr) ||
         kv_width == 0 || kv_width > SIZE_MAX / (2 * sizeof(uint16_t))) return 0;
+    // PackLayout aligns scales to 256 bytes. Inkling rows already meet that alignment for every chunk.
+    if (q8_kv && kv_width % 256 != 0) return 0;
     hdr = {};
+    hdr.kv_format = q8_kv;
     hdr.pos = uint32_t(pos);
     hdr.conv_bytes = uint32_t(conv_bytes);
-    const size_t row = kv_width * 2 * sizeof(uint16_t);
+    const size_t row = q8_kv ? 2 * (kv_width + kv_width / 128 * sizeof(float)) : kv_width * 2 * sizeof(uint16_t);
     size_t bytes = sizeof(hdr) + conv_bytes;
     for (size_t il = 0; il < hdr.keep.size(); ++il) {
         const size_t keep = il % 6 == 5 ? pos : std::min(pos, tail);
@@ -123,7 +130,7 @@ inline bool valid_snapshot(const HostCacheEntry& entry, const SnapshotHeader& ex
         entry.rank_blobs[0].count != bytes || !entry.rank_blobs[0].data()) return false;
     SnapshotHeader actual;
     std::memcpy(&actual, entry.rank_blobs[0].data(), sizeof(actual));
-    return actual == expected;
+    return actual.kv_format == entry.key.q8_kv && actual == expected;
 }
 
 #ifdef B70_SHARED_HOST_ONLY
@@ -268,6 +275,7 @@ private:
     GGUFFile gg;
     DeviceContext dc;
     const int capacity, nslots, chunk, batch;
+    const bool q8_kv = false;
     size_t memory_budget = 0;
     bool usable = false;
 
@@ -323,6 +331,9 @@ private:
     struct History {
         sycl::half *key = nullptr, *value = nullptr;
         size_t slot_halves = 0;
+        int8_t *key_q8 = nullptr, *val_q8 = nullptr;
+        float *key_sc = nullptr, *val_sc = nullptr;
+        size_t slot_elems = 0, slot_scales = 0;
         int vld = 0;
         bool ring9 = false;
     };
@@ -730,6 +741,20 @@ private:
             auto &h = history[size_t(il)];
             h.ring9 = il % 6 != 5;
             h.vld = h.ring9 ? swa_relpe::RING9 : int(linear);
+            if (q8_kv) {
+                h.slot_elems = size_t(h.vld) * kv_width;
+                h.slot_scales = size_t(h.vld) * kv_heads;
+                const size_t elems = size_t(nslots) * h.slot_elems, scales = size_t(nslots) * h.slot_scales;
+                h.key_q8 = alloc<int8_t>(elems);
+                h.key_sc = alloc<float>(scales);
+                h.val_q8 = alloc<int8_t>(elems);
+                h.val_sc = alloc<float>(scales);
+                dc.q.memset(h.key_q8, 0, elems);
+                dc.q.memset(h.key_sc, 0, scales * sizeof(float));
+                dc.q.memset(h.val_q8, 0, elems);
+                dc.q.memset(h.val_sc, 0, scales * sizeof(float));
+                continue;
+            }
             h.slot_halves = size_t(h.vld) * kv_width;
             h.key = alloc<sycl::half>(size_t(nslots) * h.slot_halves);
             h.value = alloc<sycl::half>(size_t(nslots) * h.slot_halves);
@@ -1039,6 +1064,23 @@ private:
         return swa_relpe::WideCache{h.key, h.value, h.slot_halves, h.vld, h.ring9};
     }
 
+    swa_relpe_q8::WideCacheQ8 wide_cache_q8(int il) const {
+        const auto &h = history[size_t(il)];
+        return {h.key_q8, h.key_sc, h.val_q8, h.val_sc, h.slot_elems, h.slot_scales, h.vld, h.ring9};
+    }
+
+    swa_relpe_q8::PackQ8 stage_pack_q8(int n) const {
+        if (n <= 0 || n > stage_ring) throw std::logic_error("Invalid Inkling Q8 snapshot chunk");
+        const auto layout = swa_relpe_q8::pack_layout(n, kv_heads);
+        if (layout.side_bytes > size_t(stage_ring) * kv_width * sizeof(sycl::half) ||
+            layout.side_bytes != size_t(n) * (kv_width + kv_heads * sizeof(float)) ||
+            layout.sc_off != size_t(n) * kv_width ||
+            (reinterpret_cast<uintptr_t>(stage_key) + layout.sc_off) % alignof(float) ||
+            (reinterpret_cast<uintptr_t>(stage_value) + layout.sc_off) % alignof(float))
+            throw std::logic_error("Invalid Inkling Q8 snapshot staging layout");
+        return swa_relpe_q8::pack_view(stage_key, stage_value, n, kv_heads);
+    }
+
     bool attention_product(int il, const Plan &plan, const VisitWeights &w, const float *const (&inputs)[3],
                            const float *residual, bool boundary) {
         const bool full = il % 6 == 5;
@@ -1103,26 +1145,42 @@ private:
             prep.Kr = bs.k; prep.Vr = bs.v; prep.dynK = bs.kdyn; prep.dynV = bs.vdyn;
             prep.k_conv = w.kconv; prep.v_conv = w.vconv; prep.ktaps = 4; prep.kv_scale = kv_scale; prep.eps = norm_epsilon;
             prep.st = states; prep.st_slot = conv_all; prep.st_app = size_t(il) * conv_stride;
-            prep.kv = wide_cache(il);
             prep.R = bs.r; prep.Rc = bs.rc; prep.rel_clip = w.rclip; prep.rel_clip_thr = 8.0f; prep.rows = rows_dev;
-            swa_relpe::launch_wide_prep(q, prep);
             swa_relpe::WideAttnArgs attn{};
             attn.nrows = m; attn.nh = query_heads; attn.nkvh = kv_heads;
             attn.win = full ? 0 : window; attn.ext = window; attn.scale = attn_scale;
-            attn.Q = bs.q; attn.kv = wide_cache(il); attn.Rc = bs.rc; attn.rel_bias = w.bias; attn.nr = rel_width;
+            attn.Q = bs.q; attn.Rc = bs.rc; attn.rel_bias = w.bias; attn.nr = rel_width;
             attn.sink = bs.sink; attn.gate = bs.gate; attn.out = bs.att; attn.rows = rows_dev;
-            if (full) swa_relpe::launch_wide_attn_full<3>(q, attn, attn_workspace, plan.max_pos);
-            else swa_relpe::launch_wide_attn_window<3>(q, attn, plan.max_pos);
+            if (q8_kv) {
+                const auto kv = wide_cache_q8(il);
+                const swa_relpe_q8::WidePrepQ8Args qa{prep, kv};
+                const swa_relpe_q8::WideAttnQ8Args aa{attn, kv};
+                swa_relpe_q8::launch_wide_prep_q8(q, qa);
+                if (full) swa_relpe_q8::launch_wide_attn_full_q8<3>(q, aa, attn_workspace, plan.max_pos);
+                else swa_relpe_q8::launch_wide_attn_window_q8<3>(q, aa, plan.max_pos);
+            } else {
+                prep.kv = attn.kv = wide_cache(il);
+                swa_relpe::launch_wide_prep(q, prep);
+                if (full) swa_relpe::launch_wide_attn_full<3>(q, attn, attn_workspace, plan.max_pos);
+                else swa_relpe::launch_wide_attn_window<3>(q, attn, plan.max_pos);
+            }
         } else {
             const auto &h = history[size_t(il)];
-            sycl::half *Kc = h.key + size_t(plan.slot) * h.slot_halves, *Vc = h.value + size_t(plan.slot) * h.slot_halves;
-            const swa_relpe::CacheView own{Kc, Vc, h.vld, swa_relpe::CacheMap::ring9};
+            swa_relpe::CacheView own{};
+            if (!q8_kv) {
+                sycl::half *Kc = h.key + size_t(plan.slot) * h.slot_halves, *Vc = h.value + size_t(plan.slot) * h.slot_halves;
+                own = {Kc, Vc, h.vld, full ? swa_relpe::CacheMap::linear : swa_relpe::CacheMap::ring9};
+            }
             const swa_relpe::CacheView stage{stage_key, stage_value, stage_ring, swa_relpe::CacheMap::mask};
+            const auto &source = full ? own : stage;
             int vld = h.vld, km = std::numeric_limits<int>::max();
             if (!full) {  // the window before the step, from the sequence's ring to the staging ring
                 const int read_lo = std::max(0, plan.pos0 - (window - 1)) & ~15;
-                swa_relpe::launch_cache_copy(q, own, stage, read_lo, plan.pos0, kv_width);
-                Kc = stage_key; Vc = stage_value; vld = stage_ring; km = stage_ring - 1;
+                if (q8_kv)
+                    swa_relpe_q8::launch_cache_gather_q8_to_f16(q, wide_cache_q8(il), plan.slot, kv_heads,
+                                                               stage, read_lo, plan.pos0);
+                else swa_relpe::launch_cache_copy(q, own, stage, read_lo, plan.pos0, kv_width);
+                vld = stage_ring; km = stage_ring - 1;
             }
             swa_relpe::PrepArgs prep{};
             prep.ntok = m; prep.pos0 = plan.pos0; prep.nh = query_heads; prep.nkvh = kv_heads; prep.ext = window;
@@ -1133,21 +1191,30 @@ private:
             prep.eps = norm_epsilon;
             prep.st_in = state_block(plan.par, plan.slot) + size_t(il) * conv_stride;
             prep.st_out = state_block(plan.par ^ 1, plan.slot) + size_t(il) * conv_stride;
-            prep.Kc = Kc; prep.Vc = Vc; prep.vld = vld; prep.km = km;
+            prep.Kc = source.K; prep.Vc = source.Vt; prep.vld = vld; prep.km = km;
             prep.R = bs.r; prep.Rc = bs.rc; prep.rel_clip = w.rclip; prep.rel_clip_thr = 8.0f;
             prep.rel_bias = w.bias; prep.tab = m < 16 ? bs.table : nullptr; prep.tab_live = std::min(window, plan.pos0 + m);
-            swa_relpe::launch_prep(q, prep);
+            if (q8_kv && full) {
+                const swa_relpe_q8::PrepFullQ8Args pqa{prep, wide_cache_q8(il), plan.slot};
+                swa_relpe_q8::launch_prep_full_q8(q, pqa);
+            } else swa_relpe::launch_prep(q, prep);
             swa_relpe::AttnArgs attn{};
             attn.ntok = m; attn.pos0 = plan.pos0; attn.nh = query_heads; attn.nkvh = kv_heads;
             attn.win = full ? 0 : window; attn.ext = window; attn.scale = attn_scale;
-            attn.Q = bs.q; attn.K = Kc; attn.Vt = Vc; attn.vld = vld; attn.km = km;
+            attn.Q = bs.q; attn.K = source.K; attn.Vt = source.Vt; attn.vld = vld; attn.km = km;
             attn.tab = prep.tab; attn.Rc = bs.rc; attn.rel_bias = w.bias;
             attn.sink = bs.sink; attn.gate = bs.gate; attn.out = bs.att;
-            if (full) swa_relpe::launch_attn_full<3>(q, attn, attn_workspace);
+            if (q8_kv && full) {
+                const swa_relpe_q8::AttnQ8Args aqa{attn, wide_cache_q8(il), plan.slot};
+                swa_relpe_q8::launch_attn_full_q8<3>(q, aqa, attn_workspace);
+            } else if (full) swa_relpe::launch_attn_full<3>(q, attn, attn_workspace);
             else {
                 swa_relpe::launch_attn_window<3>(q, attn, attn_workspace);
                 const int end = plan.pos0 + m;  // the step's positions back to the sequence's ring
-                swa_relpe::launch_cache_copy(q, stage, own, std::max(plan.pos0, end - swa_relpe::RING9), end, kv_width);
+                if (q8_kv)
+                    swa_relpe_q8::launch_cache_commit_f16_to_q8(q, stage, wide_cache_q8(il), plan.slot, kv_heads,
+                                                               std::max(plan.pos0, end - swa_relpe::RING9), end);
+                else swa_relpe::launch_cache_copy(q, stage, own, std::max(plan.pos0, end - swa_relpe::RING9), end, kv_width);
             }
         }
         attention_sink.reset();
@@ -1356,6 +1423,7 @@ private:
     HostCacheKey hc_key() const noexcept {
         HostCacheKey key{};
         key.quality_mode = active_quality_mode();
+        key.q8_kv = q8_kv;
         key.moe_top_k = top_k;
         return key;
     }
@@ -1371,10 +1439,10 @@ private:
     }
 
     using SnapshotHeader = ink_wide_cache_detail::SnapshotHeader;
-    static size_t snapshot_bytes(SnapshotHeader& hdr, int pos) {
+    size_t snapshot_bytes(SnapshotHeader& hdr, int pos) const {
         static_assert(applications == SnapshotHeader{}.keep.size());
-        static_assert(sizeof(sycl::half) == sizeof(uint16_t) && kv_width % 128 == 0);
-        return ink_wide_cache_detail::snapshot_layout(hdr, pos, swa_snapshot_tail, conv_all * sizeof(float), kv_width);
+        static_assert(sizeof(sycl::half) == sizeof(uint16_t) && head_width == swa_relpe::HD && kv_width % 256 == 0);
+        return ink_wide_cache_detail::snapshot_layout(hdr, pos, swa_snapshot_tail, conv_all * sizeof(float), kv_width, q8_kv);
     }
 
     // The in-order queue completes each pack and download (or upload and scatter) before reusing
@@ -1393,10 +1461,27 @@ private:
             cursor += hdr.conv_bytes;
             for (int il = 0; il < applications; ++il) {
                 const auto& h = history[il];
-                auto* key = h.key + size_t(slot) * h.slot_halves;
-                auto* value = h.value + size_t(slot) * h.slot_halves;
                 for (int p0 = int(hdr.pos - hdr.keep[il]); p0 < int(hdr.pos);) {
                     const int n = std::min(stage_ring, int(hdr.pos) - p0);
+                    if (q8_kv) {
+                        const auto kv = wide_cache_q8(il);
+                        const auto pack = stage_pack_q8(n);
+                        const size_t bytes = swa_relpe_q8::pack_layout(n, kv_heads).side_bytes;
+                        if constexpr (Restore) {
+                            dc.q.memcpy(stage_key, cursor, bytes);
+                            dc.q.memcpy(stage_value, cursor + bytes, bytes);
+                            swa_relpe_q8::launch_unpack_kv_q8(dc.q, pack, kv, slot, kv_heads, p0, n);
+                        } else {
+                            swa_relpe_q8::launch_pack_kv_q8(dc.q, kv, slot, kv_heads, pack, p0, n);
+                            dc.q.memcpy(cursor, stage_key, bytes);
+                            dc.q.memcpy(cursor + bytes, stage_value, bytes);
+                        }
+                        cursor += 2 * bytes;
+                        p0 += n;
+                        continue;
+                    }
+                    auto* key = h.key + size_t(slot) * h.slot_halves;
+                    auto* value = h.value + size_t(slot) * h.slot_halves;
                     const size_t items = size_t(n) * kv_width, bytes = items * sizeof(sycl::half);
                     const sycl::nd_range<1> grid(items, 128);
                     if constexpr (Restore) {
@@ -1482,9 +1567,10 @@ private:
 
 public:
     // ctx: positions per sequence; slots: 1..32 sequences; chunk: the largest prompt step (<= 1,009 positions).
-    Inkling2WideGraph(const std::string& path, const sycl::device& device, int ctx, int slots, int prompt_chunk = 512)
+    Inkling2WideGraph(const std::string& path, const sycl::device& device, int ctx, int slots, int prompt_chunk = 512,
+                      bool use_q8_kv = false)
         : gg(path), dc(device, 0, true), capacity(ctx), nslots(checked_slots(slots)),
-          chunk(checked_chunk(ctx, prompt_chunk)), batch(std::max(chunk, nslots)) {
+          chunk(checked_chunk(ctx, prompt_chunk)), batch(std::max(chunk, nslots)), q8_kv(use_q8_kv) {
         if (ctx > gg.meta_i.at("inkling2.context_length")) throw std::invalid_argument("Invalid Inkling context");
         if (!dc.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Free card memory unavailable (enable ZES_ENABLE_SYSMAN=1)");
@@ -1661,6 +1747,7 @@ public:
     size_t total_vram_bytes() const override { return dc.total_vram_bytes; }
     int max_prefill_chunk() const override { return chunk; }
     bool nvfp4_dpas_active() const noexcept { return nvfp4_dpas_on; }
+    bool q8_kv_active() const noexcept { return q8_kv; }
 
     bool supports_wide_prefix_cache() const noexcept {
         return nslots > 1 && wide_xmx_prefill_on && wide_host_cache_on && hc_.enabled();

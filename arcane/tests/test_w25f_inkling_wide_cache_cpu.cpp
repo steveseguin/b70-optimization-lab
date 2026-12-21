@@ -47,6 +47,15 @@ void contracts() {
     const auto key = wide.find("HostCacheKey hc_key()");
     CHECK(key != std::string::npos);
     CHECK(wide.find("key.quality_mode = active_quality_mode()", key) < wide.find("return key;", key));
+    CHECK(wide.find("key.q8_kv = q8_kv", key) < wide.find("return key;", key));
+    CHECK(wide.find("bool q8_kv_active() const noexcept") < wide.find("bool supports_wide_batch() const override"));
+    CHECK(tu.find("q8_kv = w->q8_kv_active()") != std::string::npos);
+    CHECK(cli.find("Q8_0 KV enabled for wide Inkling-2") != std::string::npos);
+    for (const char* launch : {"launch_pack_kv_q8", "launch_unpack_kv_q8", "launch_wide_prep_q8",
+                               "launch_wide_attn_window_q8<3>", "launch_wide_attn_full_q8<3>",
+                               "launch_cache_gather_q8_to_f16", "launch_cache_commit_f16_to_q8",
+                               "launch_prep_full_q8", "launch_attn_full_q8<3>"})
+        CHECK(wide.find(std::string("swa_relpe_q8::") + launch + "(") != std::string::npos);
     CHECK(tu.find("#include \"inkling2_wide_cache_api.hpp\"") != std::string::npos);
     CHECK(cli.find("#include \"../src/models/inkling2_wide_cache_api.hpp\"") != std::string::npos);
     const auto cap = cli.find("auto wide_cache_ok");
@@ -142,6 +151,57 @@ void sizes() {
     CHECK(!cache.find_longest_prefix(other, ids.data(), 16, true, true));
 }
 
+void q8_sizes() {
+    constexpr size_t side = width + 8 * sizeof(float);
+    static_assert(stage * side == 2162688 && stage * side <= stage * width * sizeof(uint16_t));
+    SnapshotHeader fp16, q8;
+    for (auto [pos, expected] : {std::pair{1600, 118726872u}, {4096, 160899288u}, {6000, 193069272u}}) {
+        const size_t plain = snapshot_layout(fp16, pos, tail, conv, width);
+        const size_t bytes = snapshot_layout(q8, pos, tail, conv, width, true);
+        CHECK(bytes == expected && budget / bytes >= 2);
+        CHECK(plain > 1.90 * bytes && plain < 1.94 * bytes);
+        CHECK(q8.kv_format == 1 && fp16.kv_format == 0 && q8.keep == fp16.keep);
+        CHECK(q8.kv_bytes == size_t(40 * tail + 8 * pos) * 2 * side);
+        size_t cursor = sizeof(q8) + conv;
+        for (int keep : q8.keep) {
+            for (int left = keep; left > 0; left -= stage) {
+                const size_t n = std::min(left, stage);
+                const size_t sc_off = (n * width + 255) / 256 * 256;
+                CHECK(sc_off == n * width && sc_off % alignof(float) == 0);
+                cursor += 2 * (sc_off + n * 8 * sizeof(float));
+            }
+        }
+        CHECK(cursor == bytes);
+        std::printf("pos=%d q8_snapshot_bytes=%zu prefixes=%zu\n", pos, bytes, budget / bytes);
+    }
+    CHECK(!snapshot_layout(q8, 1024, tail, conv, SIZE_MAX / 4 - 255, true));
+    CHECK(!snapshot_layout(q8, 1024, tail, conv, SIZE_MAX, true));
+    CHECK(!snapshot_layout(q8, 1024, tail, conv, 128, true));
+
+    HostCacheEntry entry;
+    const size_t bytes = snapshot_layout(q8, 17, tail, conv, width, true);
+    entry.payload_bytes = bytes;
+    entry.rank_blobs.resize(1);
+    entry.rank_blobs[0].resize(bytes);
+    auto* blob = entry.rank_blobs[0].data();
+    std::memcpy(blob, &q8, sizeof(q8));
+    CHECK(!valid_snapshot(entry, q8, bytes));  // FP16 key
+    entry.key.q8_kv = true;
+    CHECK(valid_snapshot(entry, q8, bytes));
+    auto wrong = q8;
+    wrong.kv_format = 0;
+    std::memcpy(blob, &wrong, sizeof(wrong));
+    CHECK(!valid_snapshot(entry, q8, bytes));
+    std::memcpy(blob, &q8, sizeof(q8));
+    HostPrefixCache cache(true, budget);
+    std::vector<int32_t> ids(17, 42);
+    entry.tokens = ids;
+    const auto key = entry.key;
+    CHECK(cache.insert(std::move(entry)));
+    CHECK(cache.find_longest_prefix(key, ids.data(), ids.size(), true, true));
+    CHECK(!cache.find_longest_prefix({}, ids.data(), ids.size(), true, true));
+}
+
 void cold_slot_preserves_peer_prefix() {
     HostPrefixCache cache(true, budget);
     HostCacheKey key{};
@@ -211,6 +271,7 @@ int main() {
     round_trip(false);
     round_trip(true);
     sizes();
+    q8_sizes();
     cold_slot_preserves_peer_prefix();
     checkpoints();
     std::printf("W25F_INKLING_WIDE_CACHE_CPU_PASS checks=%d\n", checks);

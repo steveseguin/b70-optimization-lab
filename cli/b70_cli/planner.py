@@ -171,6 +171,7 @@ class LaunchOptions:
     moe_host_gb: str | None = None
     xeh: str | None = None
     prefill_borrow: bool | None = None
+    kv: str | None = None             # Inkling-2 KV override: f16, or q8_0 on native wide workers
 
 
 def deepseek41_flags(opts: LaunchOptions) -> list[str]:
@@ -523,16 +524,18 @@ def _maybe_native_tokenizer_helper(engine_bin: Path, server_py: Path, tok_arg: s
 _INK_TP_SUMS_MARKERS = (b"INK_TP_EXACT=1 keeps exact sums",)
 _INK_NVFP4_DPAS_MARKERS = (b"nvfp4_dpas=", b"INK_NVFP4_DPAS_NONLOSSLESS must be 0 or 1")
 _INK_WIDE_DPAS_MARKER = b"FP16 DPAS enabled for wide NVFP4 experts"  # Wave-25F
+_INK_WIDE_Q8_MARKER = b"Q8_0 KV enabled for wide Inkling-2"  # Wave-25G
 
 
 def inkling_engine_mode_support(engine_bin: Path) -> dict[str, bool]:
     """Which Inkling-2 non-lossless paths a bundled engine binary implements."""
-    found = {"tp": False, "one_card": False, "wide": False}
+    found = {"tp": False, "one_card": False, "wide": False, "wide_q8": False}
     try:
         with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
             found["tp"] = any(image.find(m) >= 0 for m in _INK_TP_SUMS_MARKERS)
             found["one_card"] = any(image.find(m) >= 0 for m in _INK_NVFP4_DPAS_MARKERS)
             found["wide"] = image.find(_INK_WIDE_DPAS_MARKER) >= 0
+            found["wide_q8"] = image.find(_INK_WIDE_Q8_MARKER) >= 0
     except (OSError, ValueError):  # unreadable, or empty (mmap of 0 bytes)
         pass
     return found
@@ -682,9 +685,17 @@ def _inkling_native_tp_env(n_cards: int, lossless: bool) -> tuple[bool, str | No
     return partial, None
 
 
+@dataclass(frozen=True)
+class _InklingMode:
+    quality: str
+    warning: str | None = None
+    wide_q8: bool = False
+    wide_dpas: bool = False
+
+
 def _negotiate_inkling_native_quality(
     opts: "LaunchOptions", manifest: dict[str, Any], engine_bin: Path, *, wide: bool, n_cards: int,
-) -> tuple[str, str | None]:
+) -> _InklingMode:
     """Effective --mode for native Inkling-2 (universal_server.py) and an honest warning when it falls back.
 
     wide: the engine decodes more than one slot (the native wide worker); n_cards: the cards of one engine
@@ -703,10 +714,14 @@ def _negotiate_inkling_native_quality(
         if dpas == "1":
             raise ValueError("INK_NVFP4_DPAS_NONLOSSLESS=1 changes NVFP4 arithmetic and requires --quality balanced "
                              "or speed; unset it for lossless.")
-        return quality, None
+        return _InklingMode(quality)
     exact = os.environ.get("INK_TP_EXACT")
     # Earlier bundles can advertise both qualities for single-sequence workers only.
-    if wide and not inkling_engine_mode_support(engine_bin)["wide"]:
+    support = inkling_engine_mode_support(engine_bin) if wide else {}
+    wide_q8 = wide and support["wide_q8"] and opts.kv != "f16"
+    if opts.kv == "q8_0" and not wide_q8:
+        raise ValueError("--kv q8_0 requires a Wave-25G+ Inkling-2 wide worker (--slots > 1)")
+    if wide and not support["wide"]:
         reason = "native Inkling-2 wide decoding (--slots > 1) has no non-lossless path"
     elif tp and os.environ.get("INK_TP_REPLICATED") == "1":
         reason = "INK_TP_REPLICATED=1 disables sharded partial TP sums"
@@ -723,15 +738,18 @@ def _negotiate_inkling_native_quality(
     elif wide and opts.ctx_per_session < 2:
         reason = "native Inkling-2 wide decoding requires at least 2 context positions for NVFP4 DPAS"
     elif wide:
-        return quality, None
+        return _InklingMode(quality, wide_q8=wide_q8, wide_dpas=True)
     else:
         need = "tp" if tp else "one_card"
         if _manifest_declares_inkling_quality(manifest, quality) or inkling_engine_mode_support(engine_bin)[need]:
-            return quality, None
+            return _InklingMode(quality)
         reason = (
             f"the bundled engine ({engine_bin.name}) predates Inkling-2 --mode {quality} on "
             + ("TP=%d (Wave-15F partial TP sums)" % n_cards if tp else "one card (Wave-15L NVFP4 DPAS)")
         )
+    # Q8 KV can run independently even if the compact NVFP4 DPAS path is disabled.
+    if wide_q8:
+        return _InklingMode(quality, wide_q8=True)
     if opts.strict_quality:
         raise ValueError(f"Engine 'inkling2' cannot run --quality {quality}: {reason} (--strict-quality set).")
     if dpas == "1":
@@ -744,7 +762,7 @@ def _negotiate_inkling_native_quality(
         if refusal:   # the lossless fallback must itself start
             raise ValueError(f"Engine 'inkling2' cannot run --quality {quality} ({reason}) nor its lossless "
                              f"fallback on TP={n_cards}: {refusal}.")
-    return "lossless", f"inkling2: {reason}; falling back honestly to 'lossless' (FP16 KV)."
+    return _InklingMode("lossless", f"inkling2: {reason}; falling back honestly to 'lossless' (FP16 KV).")
 
 
 def preflight_mtp_weights_bundle(entry: ModelEntry, engine_dir: Path | None = None) -> None:
@@ -777,6 +795,8 @@ def _inkling_bundle(entry: ModelEntry) -> tuple[Path, Path | None, bool]:
 
 
 def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
+    if opts.kv is not None and _select_adapter(entry).name != "inkling2":
+        raise ValueError("--kv overrides are supported for Inkling-2 only")
     if (opts.embed_host or opts.moe_host_gb is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
         raise ValueError("--embed-host / --moe-host-gb are supported for deepseek41 only")
     if (opts.xeh is not None or opts.prefill_borrow is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
@@ -1032,6 +1052,10 @@ class Inkling2Adapter:
                              "depth (use --no-drafter for the plain target)")
         if opts.quality not in VALID_QUALITIES:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
+        if opts.kv not in (None, "f16", "q8_0"):
+            raise ValueError("Invalid --kv for Inkling-2, expected f16 or q8_0")
+        if opts.kv == "q8_0" and opts.quality == "lossless":
+            raise ValueError("--kv q8_0 requires --quality balanced or speed")
         if opts.profile not in VALID_PROFILES:
             raise ValueError(f"Invalid --profile '{opts.profile}'. Choose from: {', '.join(VALID_PROFILES)}")
         # Reject incompatible explicit --engine overrides before local model lookup or managed installs.
@@ -1041,6 +1065,8 @@ class Inkling2Adapter:
         draft_override = _checked_draft(opts)
 
         engine_dir, unified_bin, native_serve = _inkling_bundle(entry)
+        if opts.kv == "q8_0" and not native_serve:
+            raise ValueError("--kv q8_0 requires a native Inkling-2 wide worker")
 
         # Read engine manifest capabilities if present
         manifest: dict[str, Any] = {}
@@ -1457,21 +1483,22 @@ class Inkling2Adapter:
                 cmd += ["--vision", str(projector.resolve())]
             elif opts.use_vision is True:
                 notes.append("vision mmproj not loaded: the installed universal_server.py predates --vision (text-only)")
-        # Native Inkling-2 always keeps FP16 KV. An explicit --quality balanced|speed is forwarded only where the
-        # bundled engine implements it for this topology; otherwise the plan falls back honestly to lossless.
         # Concurrent replicas are one card each. Run for lossless too: native TP environment refusals apply there.
         tp_group = opts.profile != "concurrent" and len(cards) > 1
-        effective_quality, mode_warning = _negotiate_inkling_native_quality(
+        mode = _negotiate_inkling_native_quality(
             opts, manifest, engine_bin, wide=wide, n_cards=len(cards) if tp_group else 1)
-        if mode_warning:
-            quality_warning = "; ".join(filter(None, (quality_warning, mode_warning)))
+        effective_quality = mode.quality
+        if mode.warning:
+            quality_warning = "; ".join(filter(None, (quality_warning, mode.warning)))
         p2p_opt = _validate_p2p_opt(opts.p2p)
         if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
             cmd += ["--p2p", p2p_opt]
         cmd += ["--mode", effective_quality]
-        if effective_quality != "lossless" and _server_supports_flag(server_py, "--kv"):
-            # universal_server.py defaults balanced/speed to Q8_0 KV; Inkling ignores it, but /health must not say q8.
-            cmd += ["--kv", "f16"]
+        if effective_quality != "lossless":
+            if _server_supports_flag(server_py, "--kv"):
+                cmd += ["--kv", "q8_0" if mode.wide_q8 else "f16"]
+            elif wide and opts.kv is not None:
+                raise ValueError("Installed universal_server.py cannot forward an explicit --kv override")
         cmd += ["--host", opts.host, "--port", str(opts.port)]
 
         env = build_sycl_env()
@@ -1497,8 +1524,10 @@ class Inkling2Adapter:
             )
         else:
             rows = "2..512" if wide else "4..8"
+            kv_label = "Q8_0" if mode.wide_q8 else "FP16"
+            dpas_label = f" | NVFP4 FP16 DPAS at {rows} rows" if not wide or mode.wide_dpas else ""
             fidelity_badge = (
-                f"{effective_quality.upper()} | FP16 KV | NVFP4 FP16 DPAS at {rows} rows (can change tokens) | "
+                f"{effective_quality.upper()} | {kv_label} KV{dpas_label} (can change tokens) | "
                 f"{drafter_label} | " + ("1xB70" if len(cards) == 1 else f"{len(cards)}xB70 DP (1xB70 each)")
             )
         if notes:

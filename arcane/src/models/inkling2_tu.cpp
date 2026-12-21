@@ -168,8 +168,13 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
                                      std::to_string(devices.size()) + "); use --cards 0,1 / 0,1,2,3 with --slots 1 for TP");
         if (!draft_path.empty())
             throw std::runtime_error("native Inkling-2 wide decoding has no DFlash-2 drafter; drop --draft or use --slots 1");
-        auto w = std::make_unique<Inkling2WideGraph>(path, devices[0], max_ctx, slots);
-        if (w->nvfp4_dpas_active()) mode = requested;
+        const char* q8_env = std::getenv("B70_INK_WIDE_Q8_KV");
+        const bool req_q8_kv = q8_env && std::string_view(q8_env) == "1";
+        auto w = std::make_unique<Inkling2WideGraph>(path, devices[0], max_ctx, slots, 512,
+                                                     requested != QualityMode::Lossless && req_q8_kv);
+        q8_kv = w->q8_kv_active();
+        const bool dpas_active = w->nvfp4_dpas_active();
+        if (dpas_active || q8_kv) mode = requested;
         graph = std::move(w);
         wide_slots = graph->max_wide_slots();
         extra = " wide";
@@ -245,10 +250,10 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
                  "[b70_engine] Loaded %s (arch=%s, native Inkling2%sGraph%s) on card(s) %s (TP=%zu) | ctx=%d slots=%d "
-                 "kv=f16 %s spec=%s | VRAM=%.2f GiB%s | %.2fs\n",
+                 "kv=%s %s spec=%s | VRAM=%.2f GiB%s | %.2fs\n",
                  cfg.name.c_str(), cfg.arch.c_str(), wide ? "Wide" : "", extra.c_str(),
                  format_card_load_tag(cards, pci_bdfs).c_str(), cards.size(),
-                 max_ctx, wide_slots, quality_desc(" ").c_str(), graph->spec_kind(),
+                 max_ctx, wide_slots, q8_kv ? "q8_0" : "f16", quality_desc(" ").c_str(), graph->spec_kind(),
                  double(graph->total_vram_bytes()) / double(1u << 30), per_card.c_str(), load_s);
 }
 

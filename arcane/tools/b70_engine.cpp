@@ -300,8 +300,12 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
     const bool wide_df2 = wide_mtp_session && std::string_view(eng.spec_kind()) == "dflash2";
+    const char* kv_str = eng.kv_name();
+#ifndef B70_XE_LPG
+    if constexpr (std::is_same_v<Engine, b70::NativeInklingEngine>) kv_str = eng.q8_kv ? "q8_0" : "f16";
+#endif
     std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s wide_mtp=%d",
-                eng.cfg.arch.c_str(), eng.max_ctx, eng.kv_name(),
+                eng.cfg.arch.c_str(), eng.max_ctx, kv_str,
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(), int(wide_mtp_session));
     if (wide_df2) std::printf(" wide_df2_prefill_window=%d", b70::qdf2::WIN);
@@ -1645,8 +1649,9 @@ int main(int argc, char** argv) {
                 "                              (top-k 4..8, capped by router width, default 5 on deepseek41, 6 otherwise, 0 = all; delta is\n"
                 "                              a router weight gap, default 0 = off). Can change tokens.\n"
                 "                    an explicit --kv wins over the mode's KV; --kv q8_0 without --mode means balanced\n"
-                "                    Inkling-2 always uses FP16 KV. On one sequence, balanced/speed enable FP16 NVFP4\n"
-                "                    DPAS for 4..8 rows (INK_NVFP4_DPAS_NONLOSSLESS=0 disables it).\n"
+                "                    Inkling-2 wide defaults to Q8_0 KV only in balanced/speed (--kv f16 overrides it).\n"
+                "                    Single-sequence Inkling-2 keeps FP16 KV. Balanced/speed enable FP16 NVFP4 DPAS\n"
+                "                    for eligible rows (INK_NVFP4_DPAS_NONLOSSLESS=0 disables it).\n"
                 "                  [--decode-wire auto|f32|bf16] (B70_TP_DECODE_WIRE; TP > 1 decode allreduce wire)\n"
                 "                    auto (default): f32 in lossless, bf16 in balanced/speed; bf16 halves the PCIe bytes\n"
                 "                    but rounds the partial sums, so it is refused with lossless\n"
@@ -1765,17 +1770,12 @@ int main(int argc, char** argv) {
 #endif
     // Wave-8E mode <-> KV resolution. No --kv: lossless -> f16, balanced/speed -> q8_0. An explicit --kv always
     // wins; --kv q8_0 without --mode keeps the old meaning (balanced). Explicit lossless + --kv q8_0 cannot be
-    // lossless (compressed KV), so it is reported as balanced rather than mislabelled.
+    // lossless (compressed KV). Resolve that conflict after native Inkling-2 checks the original mode.
     // Note: ViT image encoding defaults to Xe2 XMX DPAS (B70_VIT_XMX=1; B70_VIT_XMX=0 or INK_VISION_MM=exact selects
     // scalar SIMT reference arithmetic).
-    const b70::QualityMode mode_requested = quality;   // --mode / B70_MODE before the KV rule (Inkling: FP16 KV only)
+    const b70::QualityMode mode_requested = quality;   // --mode / B70_MODE before the KV rule
     if (kv_explicit) {
         if (q8_kv && !mode_explicit) quality = b70::QualityMode::Balanced;
-        if (q8_kv && quality == b70::QualityMode::Lossless) {
-            std::fprintf(stderr, "[b70_engine] WARN: --kv q8_0 compresses the KV cache, so the output is not lossless; "
-                                 "running --mode balanced\n");
-            quality = b70::QualityMode::Balanced;
-        }
     } else {
         q8_kv = (quality != b70::QualityMode::Lossless);
     }
@@ -2131,7 +2131,7 @@ int main(int argc, char** argv) {
         }
         const int ink_spec = draft_path.empty() ? 0 : (spec_k < 0 ? 7 : spec_k);
         // Partial TP sums are lossy: only under an explicit non-lossless --mode (or B70_MODE), judged on the mode as
-        // requested before the KV rule (Inkling runs FP16 KV, so --kv q8_0 alone never selects them). Wave-15F: with
+        // requested before the KV rule (--kv q8_0 alone never selects them). Wave-15F: with
         // INK_TP_EXACT unset, --mode balanced / speed on 2 or 4 cards selects them by itself (default placement,
         // sharded experts); an explicit INK_TP_EXACT is honoured verbatim (=0 under lossless still exits 2).
         const b70::QualityMode ink_requested = mode_explicit ? mode_requested : b70::QualityMode::Lossless;
@@ -2154,8 +2154,14 @@ int main(int argc, char** argv) {
                                  "--mode balanced or speed\n");
             return 2;
         }
+        if (mode_explicit && ink_requested == b70::QualityMode::Lossless && kv_explicit && q8_kv) {
+            std::fprintf(stderr, "ERROR: Inkling-2 --mode lossless requires --kv f16\n");
+            return 2;
+        }
+        const bool ink_q8_kv = use_wide && ink_requested != b70::QualityMode::Lossless && (!kv_explicit || q8_kv);
         const bool ink_dpas_requested = ink_requested != b70::QualityMode::Lossless && dpas_override != "0";
-        const b70::QualityMode ink_mode = (ink_partial || ink_dpas_requested) ? ink_requested : b70::QualityMode::Lossless;
+        const b70::QualityMode ink_mode = (ink_partial || ink_dpas_requested || ink_q8_kv)
+                                              ? ink_requested : b70::QualityMode::Lossless;
         // The graph additionally checks the GGUF weight layout when loading the model.
         const char* compact_env = std::getenv("B70_INKLING_NV_COMPACT");
         const bool ink_dpas = ink_dpas_requested && max_ctx >= (use_wide ? 2 : 4) &&
@@ -2184,11 +2190,12 @@ int main(int argc, char** argv) {
         if (print_dispatch) {
             std::printf("DISPATCH backend=%s arch=%s model=%s cards=%s ctx=%d slots=%d draft=%s serve=%d spec=%d "
                         "mode=%s tp_sums=%s nvfp4_dpas=%s "
-                        "p2p=%s vision=%s cache_load=%s cache_save=%s\n",
+                        "p2p=%s kv=%s vision=%s cache_load=%s cache_save=%s\n",
                         b70::cli::backend_name(backend), detected_arch.c_str(), model_path.c_str(), cards_joined.c_str(),
                         max_ctx, eff_seqs, draft_path.empty() ? "none" : draft_path.c_str(), serve ? 1 : 0, ink_spec,
                         b70::quality_mode_name(ink_mode), ink_partial ? "partial" : "exact", ink_dpas ? "on" : "off", p2p_str,
-                        vision_path.empty() ? "none" : vision_path.c_str(), cache_load.empty() ? "none" : cache_load.c_str(),
+                        ink_q8_kv ? "q8_0" : "f16", vision_path.empty() ? "none" : vision_path.c_str(),
+                        cache_load.empty() ? "none" : cache_load.c_str(),
                         cache_save.empty() ? "none" : cache_save.c_str());
             return 0;
         }
@@ -2210,15 +2217,27 @@ int main(int argc, char** argv) {
             std::perror("setting INK_NVFP4_DPAS_NONLOSSLESS");
             return 1;
         }
+        if (use_wide && setenv("B70_INK_WIDE_Q8_KV", ink_q8_kv ? "1" : "0", 1) != 0) {
+            std::perror("setting B70_INK_WIDE_Q8_KV");
+            return 1;
+        }
+#elif defined(_WIN32)
+        if (use_wide && _putenv_s("B70_INK_WIDE_Q8_KV", ink_q8_kv ? "1" : "0") != 0) {
+            std::perror("setting B70_INK_WIDE_Q8_KV");
+            return 1;
+        }
 #endif
         if (ink_partial)
             std::fprintf(stderr, "[b70_engine] WARN: %s: partial TP sums (FP32 reassociation, can change "
-                                 "tokens), running --mode %s%s\n",
+                                 "tokens), running --mode %s\n",
                          ink_sums.automatic ? "--mode non-lossless on TP 2/4 (INK_TP_EXACT=1 keeps exact sums)"
                                             : "INK_TP_EXACT=0",
-                         b70::quality_mode_name(ink_mode), kv_explicit ? "; --kv ignored (FP16 KV)" : "");
-        else if (ink_mode == b70::QualityMode::Lossless && (quality != b70::QualityMode::Lossless || kv_explicit))
-            std::fprintf(stderr, "[b70_engine] WARN: native Inkling-2 runs lossless with FP16 KV; --mode/--kv ignored\n");
+                         b70::quality_mode_name(ink_mode));
+        else if (ink_mode == b70::QualityMode::Lossless && ink_requested != b70::QualityMode::Lossless)
+            std::fprintf(stderr, "[b70_engine] WARN: native Inkling-2 runs lossless with FP16 KV; --mode ignored\n");
+        if (kv_explicit && q8_kv && !ink_q8_kv)
+            std::fprintf(stderr, "[b70_engine] WARN: --kv q8_0 ignored (FP16 KV); Inkling-2 requires wide decoding "
+                                 "and --mode balanced or speed for Q8_0 KV\n");
         if (draft_path.empty() && spec_k >= 0)
             std::fprintf(stderr, "[b70_engine] WARN: --spec %d needs --draft <dflash2.gguf>; ignored\n", spec_k);
         if (mtp_draft > 0)
@@ -2230,13 +2249,16 @@ int main(int argc, char** argv) {
             auto tok = load_tokenizer();
             b70::NativeInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path,
                                          ink_spec, ink_mode, vision_path, cache_load, cache_save, serve);
+            if (use_wide && eng.q8_kv)
+                std::fprintf(stderr, "[b70_engine] mode=%s kv=q8_0; Q8_0 KV enabled for wide Inkling-2 (can change tokens)\n",
+                             b70::quality_mode_name(eng.mode));
             if (ink_dpas && eng.mode != b70::QualityMode::Lossless)
                 std::fprintf(stderr,
-                             use_wide ? "[b70_engine] mode=%s kv=f16; FP16 DPAS enabled for wide NVFP4 experts at 2..512 rows "
+                             use_wide ? "[b70_engine] mode=%s kv=%s; FP16 DPAS enabled for wide NVFP4 experts at 2..512 rows "
                                         "(can change tokens)\n"
-                                      : "[b70_engine] mode=%s kv=f16; FP16 DPAS enabled for eligible compact NVFP4 "
+                                      : "[b70_engine] mode=%s kv=%s; FP16 DPAS enabled for eligible compact NVFP4 "
                                         "experts at 4..8 rows (can change tokens)\n",
-                             b70::quality_mode_name(eng.mode));
+                             b70::quality_mode_name(eng.mode), eng.q8_kv ? "q8_0" : "f16");
             if (const char* it = std::getenv("INK_IMAGE_TEST"); it && *it) return eng.image_test(it);
             return run_loaded(eng, tok.get());
         } catch (const std::exception& e) {
@@ -2246,6 +2268,11 @@ int main(int argc, char** argv) {
     }
 
 #endif
+    if (kv_explicit && q8_kv && quality == b70::QualityMode::Lossless) {
+        std::fprintf(stderr, "[b70_engine] WARN: --kv q8_0 compresses the KV cache, so the output is not lossless; "
+                             "running --mode balanced\n");
+        quality = b70::QualityMode::Balanced;
+    }
     // The single-sequence graphs encode on rank 0. Validate before reporting a launchable dispatch.
     if (!vision_path.empty()) {
 #ifdef B70_XE_LPG
