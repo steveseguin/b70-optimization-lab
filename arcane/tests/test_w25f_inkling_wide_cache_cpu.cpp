@@ -142,6 +142,43 @@ void sizes() {
     CHECK(!cache.find_longest_prefix(other, ids.data(), 16, true, true));
 }
 
+void cold_slot_preserves_peer_prefix() {
+    HostPrefixCache cache(true, budget);
+    HostCacheKey key{};
+    std::vector<int32_t> ids(2211);
+    std::iota(ids.begin(), ids.end(), 1);
+    // Slot 0 starts cold, before slot 1 saves the shared checkpoint.
+    CHECK(!cache.find_longest_prefix(key, ids.data(), ids.size() - 1, true, true));
+    constexpr size_t lcp = 1600;
+    SnapshotHeader hdr;
+    const size_t prefix_bytes = snapshot_layout(hdr, lcp, tail, conv, width);
+    const size_t full_bytes = snapshot_layout(hdr, ids.size(), tail, conv, width);
+    CHECK(full_bytes <= budget && prefix_bytes + full_bytes > budget);
+    HostCacheEntry peer;
+    peer.key = key;
+    peer.tokens.assign(ids.begin(), ids.begin() + lcp);
+    peer.rank_blobs.resize(1);
+    peer.rank_blobs[0].resize(prefix_bytes);
+    CHECK(cache.insert(std::move(peer)));
+
+    // Slot 0 has no saved LCP of its own. Token 0 is a valid final prediction.
+    const size_t protect = snapshot_protection(cache, key, ids, 0, 0);
+    CHECK(protect == lcp);
+    CHECK(!cache.prepare_slot(key, ids.data(), ids.size(), full_bytes, 0, protect));
+    CHECK(cache.skips_protected() == 1 && cache.evictions() == 0);
+    CHECK(cache.entry_count() == 1 && cache.used_bytes() == prefix_bytes);
+    ++ids[lcp];  // A follower with a different tail can still restore the checkpoint.
+    const auto* hit = cache.find_longest_prefix(key, ids.data(), ids.size() - 1, true, true);
+    CHECK(hit && hit->tokens.size() == lcp && hit->next_tok == -1);
+
+    CHECK(snapshot_protection(cache, key, ids, -1, 0) == 0);
+    CHECK(snapshot_protection(cache, key, ids, 0, 128) == 128);
+    ids.resize(lcp + 1);
+    CHECK(snapshot_protection(cache, key, ids, 0, 0) == lcp);
+    ids.resize(lcp);
+    CHECK(snapshot_protection(cache, key, ids, 0, 0) == 0);
+}
+
 void checkpoints() {
     CHECK(!clear_lcp_on_pos0(true, 0));
     CHECK(clear_lcp_on_pos0(false, 0));
@@ -174,6 +211,7 @@ int main() {
     round_trip(false);
     round_trip(true);
     sizes();
+    cold_slot_preserves_peer_prefix();
     checkpoints();
     std::printf("W25F_INKLING_WIDE_CACHE_CPU_PASS checks=%d\n", checks);
 }

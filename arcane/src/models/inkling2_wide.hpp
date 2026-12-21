@@ -80,6 +80,17 @@ inline constexpr bool clear_lcp_on_pos0(bool armed, size_t saved) noexcept {
     return !armed || saved > 0;
 }
 
+// A peer may have saved a shared prefix since this slot's WR. Exclude the full
+// prompt so that an exact entry can still be refreshed with a new next token.
+inline size_t snapshot_protection(HostPrefixCache& cache, const HostCacheKey& key,
+                                  const std::vector<int32_t>& ids, int32_t next_tok, size_t protect) {
+    if (protect == 0 && next_tok >= 0 && ids.size() >= 2) {
+        if (const auto* pfx = cache.find_longest_prefix(key, ids.data(), ids.size() - 1, false, true))
+            protect = pfx->tokens.size();
+    }
+    return protect;
+}
+
 struct SnapshotHeader {
     uint32_t magic = 0x494e4b57, version = 1, pos = 0, conv_bytes = 0;
     uint64_t kv_bytes = 0;
@@ -1415,6 +1426,7 @@ private:
         const size_t blob_bytes = snapshot_bytes(hdr, pos);
         HostCacheEntry entry;
         entry.key = hc_key();
+        protect = ink_wide_cache_detail::snapshot_protection(hc_, entry.key, ids, next_tok, protect);
         if (!blob_bytes || !hc_.prepare_slot(entry.key, ids.data(), ids.size(), blob_bytes, next_tok, protect))
             return false;
         try {

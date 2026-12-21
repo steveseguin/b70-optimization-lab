@@ -6214,7 +6214,7 @@ class ContinuousBatchScheduler:
     _BURST_LCP_MIN_PREFIX = 64
     _BURST_LCP_MIN_TAIL = 16
     _BURST_LCP_MAX_PEERS = 32
-    _MAX_LEADER_STREAK = 8
+    _MAX_LEADER_STREAK = 24
 
     def __init__(self, worker: EngineWorker) -> None:
         self.worker = worker
@@ -6240,6 +6240,11 @@ class ContinuousBatchScheduler:
             chunk = default_chunk
         self._prefill_chunk = max(0, chunk) if caps.get("slot_chunk") == "1" else 0
         self._wide_cache = caps.get("wide_cache") == "1" and self._prefill_chunk > 0
+        try:
+            streak = int(os.environ.get("B70_WIDE_MAX_LEADER_STREAK", str(self._MAX_LEADER_STREAK)))
+        except ValueError:
+            streak = self._MAX_LEADER_STREAK
+        self._max_leader_streak = max(1, min(64, streak))
         chunk_only_raw = os.environ.get("B70_WIDE_PREFILL_CHUNK_ONLY", "1").strip().lower()
         self._chunk_only_prefill = (
             self._prefill_chunk > 0 and chunk_only_raw not in ("0", "false", "off", "no")
@@ -6668,7 +6673,7 @@ class ContinuousBatchScheduler:
             return None
         if self._wide_cache:
             leaders = [req for req in candidates if req.wr_checked and req.lcp_target > req.pos]
-            if leaders and self._leader_streak < self._MAX_LEADER_STREAK:
+            if leaders and self._leader_streak < self._max_leader_streak:
                 # Advance the furthest LCP leader first (bounded streak so unrelated prefillers never starve).
                 self._leader_streak += 1
                 return min(leaders, key=lambda req: (-req.pos, req.slot))

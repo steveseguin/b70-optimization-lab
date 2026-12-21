@@ -1391,6 +1391,8 @@ class WideMaskAndChunkTest(unittest.TestCase):
 
     def scheduler(self, worker, env=None):
         with patch.dict(os.environ, {"B70_WIDE_PACK_SLOTS": "0", **(env or {})}):
+            if "B70_WIDE_MAX_LEADER_STREAK" not in (env or {}):
+                os.environ.pop("B70_WIDE_MAX_LEADER_STREAK", None)
             sched = server.ContinuousBatchScheduler(worker)
         self.addCleanup(sched.close)
         return sched
@@ -1525,6 +1527,55 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertTrue(sched._chunk_only_prefill)
         self.assertFalse(sched.wide_cache_enabled)
 
+    def drain_wide_cache(self, req):
+        toks, prefills = [], []
+        while True:
+            kind, payload = req.out_queue.get(timeout=5)
+            if kind == "prefill":
+                prefills.append(payload)
+            elif kind == "tok":
+                toks.append(payload)
+            elif kind == "done":
+                return toks, payload[0], prefills
+            else:
+                raise payload
+
+    def test_wide_cache_default_streak_reaches_15_chunk_lcp_before_follower_wr(self):
+        worker = WidePipe(mtp=0, ctx=8192, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
+        worker._wide_prefix_cache = {}
+        worker._wide_slot_hist = {}
+        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "512"})
+        shared = list(range(7285))
+        with sched._cond:
+            leader = sched.submit(shared + [10] * 32, 1, [])
+            follower = sched.submit(shared + [20] * 32, 1, [])
+        self.assertEqual(self.drain_wide_cache(leader), ([11], "length", [0]))
+        self.assertEqual(self.drain_wide_cache(follower), ([21], "length", [7285]))
+        follower_wr = next(i for i, (cmd, p) in enumerate(worker.commands) if cmd == "WR" and p[0] == 1)
+        chunks = [(p[0], p[1], len(p[3])) for cmd, p in worker.commands[:follower_wr] if cmd == "WC"]
+        self.assertEqual(chunks, [(0, pos, min(512, 7285 - pos)) for pos in range(0, 7285, 512)])
+
+    def test_wide_cache_streak_yields_to_unrelated_prefill(self):
+        worker = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
+        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "64", "B70_WIDE_MAX_LEADER_STREAK": "2"})
+        shared = list(range(640))
+        with sched._cond:
+            leader = sched.submit(shared + [10] * 32, 1, [])
+            unrelated = sched.submit([20] * 672, 1, [])
+            # The waiting peer supplies the leader's LCP hint while both slots are busy.
+            peer = sched.submit(shared + [30] * 32, 1, [])
+        for req, token in ((leader, 11), (unrelated, 21), (peer, 31)):
+            self.assertEqual(self.drain_wide_cache(req)[0], [token])
+        chunks = [(p[0], p[1]) for cmd, p in worker.commands if cmd == "WC"]
+        # Initial round-robin chunk, two priority chunks, then slot 1 gets a turn.
+        self.assertEqual(chunks[:4], [(0, 0), (0, 64), (0, 128), (1, 0)])
+
+    def test_wide_cache_streak_env(self):
+        for raw, expected in ((None, 24), ("", 24), ("bad", 24), ("-4", 1), ("0", 1), ("2", 2), ("65", 64)):
+            with self.subTest(raw=raw):
+                env = {} if raw is None else {"B70_WIDE_MAX_LEADER_STREAK": raw}
+                self.assertEqual(self.scheduler(WidePipe(), env)._max_leader_streak, expected)
+
     def test_wide_cache_leader_first_lcp_and_clamp(self):
         worker = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
         worker._wide_prefix_cache = {}
@@ -1538,21 +1589,8 @@ class WideMaskAndChunkTest(unittest.TestCase):
             r1 = sched.submit(p1, 2, [])
             r2 = sched.submit(p2, 2, [])
 
-        def drain(req):
-            toks, prefills = [], []
-            while True:
-                kind, payload = req.out_queue.get(timeout=5)
-                if kind == "prefill":
-                    prefills.append(payload)
-                elif kind == "tok":
-                    toks.append(payload)
-                elif kind == "done":
-                    return toks, payload[0], prefills
-                else:
-                    raise payload
-
-        toks1, reason1, pf1 = drain(r1)
-        toks2, reason2, pf2 = drain(r2)
+        toks1, reason1, pf1 = self.drain_wide_cache(r1)
+        toks2, reason2, pf2 = self.drain_wide_cache(r2)
         self.assertEqual((toks1, reason1, pf1), ([1040, 1041], "length", [0]))
         self.assertEqual((toks2, reason2, pf2), ([2040, 2041], "length", [600]))
         wr_cmds = [payload for cmd, payload in worker.commands if cmd == "WR"]
