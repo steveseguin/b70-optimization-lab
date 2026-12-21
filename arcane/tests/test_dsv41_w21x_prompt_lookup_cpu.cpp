@@ -142,6 +142,7 @@ struct Graph {
     } hc;
     const int32_t* restore_tokens_ptr_ = nullptr;
     size_t restore_tokens_n_ = 0;
+    size_t last_lcp_snapshot_len_ = 0;
     size_t hc_prof_copied_bytes_ = 0, hc_prof_cleared_bytes_ = 0;
     double hc_prof_reset_ms_ = 0, hc_prof_copy_end_ = 0, hc_prof_copy_t0_ = 0;
     int hc_restore_conc_ = 0, hc_prof_restore_timings_ = 0;
@@ -217,7 +218,9 @@ struct Graph {
             forward_chunk(prompt.data() + i, std::min(max_chunk, int(prompt.size() - i)), false);
         if (restore) {
             // As in fast HostCache restore, retain the device rings and replay the raw prefix.
+            last_lcp_snapshot_len_ = prompt.size();
             begin_reset();
+            assert(last_lcp_snapshot_len_ == 0);
             restore_tokens_ptr_ = prompt.data();
             restore_tokens_n_ = prompt.size();
             hc_after_restore(int(prompt.size()));
