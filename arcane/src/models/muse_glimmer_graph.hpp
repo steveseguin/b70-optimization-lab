@@ -247,7 +247,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     };
     struct Layer {
         muse::LayerPlan plan;
-        MuseWeight wq, wk, wv, gate, wo, ff_gate, up, down;
+        MuseWeight wq, wk, wv, gate, wo, wo_kshard, ff_gate, up, down, down_kshard;
         float *attn_norm, *q_norm, *k_norm, *post_attn_norm, *ffn_norm, *post_ffw_norm;
         sycl::half *keys = nullptr, *values = nullptr, *k_sc = nullptr, *v_sc = nullptr;
         int8_t *k_q8 = nullptr, *v_q8 = nullptr;
@@ -318,6 +318,20 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
     const int tp_bf16_policy_ = parse_muse_tp_bf16_mode(std::getenv("B70_MUSE_TP_BF16"));
     bool tp_bf16_active() const noexcept { return muse_tp_bf16_active(int(quality_.mode), tp_bf16_policy_); }
+    const bool tp_megatron_req_ = parse_muse_tp_megatron_mode(std::getenv("B70_MUSE_TP_MEGATRON"));
+    bool tp_megatron_ = false;
+    bool tp_megatron_active() const noexcept { return tp_megatron_ && quality_.mode != QualityMode::Lossless; }
+    int max_gather_shard() const noexcept { return ff_columns_ ? std::max(ff_columns_->peak, cfg_.n_embd) : cfg_.n_embd; }
+    size_t megatron_rank_bytes([[maybe_unused]] int r) const noexcept {
+#ifndef B70_XE_LPG
+        if (!gather_ || !vnni_repack_ || !tp_megatron_req_) return 0;
+        return size_t(cfg_.n_layers) *
+               (q4k_muse_vnni::packed_bytes(cfg_.n_embd, q_columns_->width[r]) +
+                q4k_muse_vnni::packed_bytes(cfg_.n_embd, ff_columns_->width[r]));
+#else
+        return 0;
+#endif
+    }
     std::unique_ptr<muse::df2::Assistant> assistant_;
     std::unique_ptr<muse::vision::MuseVisionEncoder> vision_;
     size_t vision_reserve_ = 0;
@@ -386,6 +400,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 #ifndef B70_XE_LPG
         k.esimd_hc_up = uniform_prefill_ && prefill_xmx_enabled(muse::kPrefill);
         k.bf16_wire = (vnni_planes() == 1) || (gather_ && tp_bf16_active() && gather_->gpu_mailbox_available());
+        k.decode_wire_req = (gather_ && tp_megatron_active()) ? 1 : 0;
 #endif
         return k;
     }
@@ -611,7 +626,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                                                             2 * h.kv_dim_loc + 2 * shard.ff_local);
         const size_t head = r == 0 ? size_t(muse::df2::max_rows) * (c.vocab_size + 2 * kGemma4ArgmaxParts + 1) : 0;
         const size_t tp = gather_ ? size_t(muse::kPrefill) * c.n_ff +
-                                    2 * TpColumnPlan::phase_floats(size_t(muse::kPrefill) * ff_columns_->peak) : 0;
+                                    2 * TpColumnPlan::phase_floats(size_t(muse::kPrefill) * max_gather_shard()) : 0;
         // Lazy per-device workspaces also count against the same limit.
         // Split-K attention is capped. XMX uses two BF16 input planes and a
         // float sum per 32 columns. The assistant's FC reads all five taps.
@@ -664,7 +679,8 @@ class MuseGlimmerGraph final : public ModelGraph {
             invalid = d.alloc_dev<uint32_t>(1);
             d.q.memset(invalid, 0, sizeof(*invalid));
         }
-        auto matrix = [&](const std::string& name, int start, int count, [[maybe_unused]] bool allow_vnni = true) {
+        auto matrix = [&](const std::string& name, int start, int count, [[maybe_unused]] bool allow_vnni = true,
+                          bool release = true) {
             const auto& t = file.require(name + ".weight");
             if (start < 0 || count < 1 || size_t(start) + count > t.ne[1])
                 throw std::logic_error("Muse: invalid matrix shard for " + t.name);
@@ -695,7 +711,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                             throw std::runtime_error("Muse: Q4_K changed after uniformity scan for " + t.name);
                         d.q.memcpy(w.ptr + size_t(row) * w.row_bytes, packed,
                                    size_t(nr) * w.row_bytes).wait_and_throw();
-                        mf->release_pages(raw, size_t(nr) * raw_row);
+                        if (release) mf->release_pages(raw, size_t(nr) * raw_row);
                     }
                     ++vnni_matrices_;
                     return w;
@@ -709,10 +725,42 @@ class MuseGlimmerGraph final : public ModelGraph {
             }
 #endif
             MuseWeight w;
-            static_cast<DevWeight&>(w) = d.upload_weight_row_slice(t, start, count, stage, mf);
+            static_cast<DevWeight&>(w) = d.upload_weight_row_slice(t, start, count, stage, release ? mf : nullptr);
             if (invalid) q4k_uniform::check(d.q, w, invalid);
             return w;
         };
+#ifndef B70_XE_LPG
+        auto matrix_kslice = [&](const std::string& name, int k_off, int k_slice, bool release_all) {
+            const auto& t = file.require(name + ".weight");
+            auto* mf = t.file_ptr ? t.file_ptr : &file.file;
+            const int count = cfg_.n_embd;
+            if (t.type != GGML_Q4_K || int(t.ne[1]) != count ||
+                !q4k_muse_vnni::uniform_kslice(t.host_ptr, count, k_off, k_slice, int(t.ne[0])))
+                return MuseWeight{};
+            using Tile = q4k_muse_vnni::PackedUniformQ4KTile16x256;
+            const size_t raw_row = ggml_row_bytes(GGML_Q4_K, t.ne[0]);
+            const size_t bytes = q4k_muse_vnni::packed_bytes(count, k_slice);
+            MuseWeight w;
+            w.type = GGML_Q4_K; w.N = count; w.K = k_slice;
+            w.row_bytes = bytes / size_t(count);
+            w.expert_bytes = w.nbytes = bytes; w.vnni_packed = true;
+            w.ptr = d.alloc_dev<uint8_t>(bytes);
+            const int chunk = std::min(2048, count);
+            auto tiles = std::make_unique_for_overwrite<Tile[]>(size_t(chunk) * w.row_bytes / sizeof(Tile));
+            auto* packed = reinterpret_cast<uint8_t*>(tiles.get());
+            for (int row = 0; row < count; row += chunk) {
+                const int nr = std::min(chunk, count - row);
+                const auto* raw = t.host_ptr + size_t(row) * raw_row;
+                if (!q4k_muse_vnni::pack_uniform_q4k_kslice_to_vnni(raw, nr, k_off, k_slice, int(t.ne[0]), packed))
+                    throw std::runtime_error("Muse: Q4_K changed after kslice uniformity scan for " + t.name);
+                d.q.memcpy(w.ptr + size_t(row) * w.row_bytes, packed,
+                           size_t(nr) * w.row_bytes).wait_and_throw();
+            }
+            if (release_all) mf->release_pages(t.host_ptr, size_t(count) * raw_row);
+            ++vnni_matrices_;
+            return w;
+        };
+#endif
         auto norm = [&](const std::string& name) { return d.upload_f32(file.require(name + ".weight")); };
         a.embedding = matrix("token_embd", 0, cfg_.vocab_size, false);
         if (r == 0) {
@@ -753,10 +801,16 @@ class MuseGlimmerGraph final : public ModelGraph {
             w.wk = matrix(p + "attn_k", rows.k, h.kv_dim_loc);
             w.wv = matrix(p + "attn_v", rows.v, h.kv_dim_loc);
             w.gate = matrix(p + "attn_gate", rows.q, h.q_dim_loc);
-            w.wo = matrix(p + "attn_output", r * out, out);
+            w.wo = matrix(p + "attn_output", r * out, out, true, !tp_megatron_);
             w.ff_gate = matrix(p + "ffn_gate", a.layout.ff_start, a.layout.ff_local);
             w.up = matrix(p + "ffn_up", a.layout.ff_start, a.layout.ff_local);
-            w.down = matrix(p + "ffn_down", r * out, out);
+            w.down = matrix(p + "ffn_down", r * out, out, true, !tp_megatron_);
+#ifndef B70_XE_LPG
+            if (tp_megatron_) {
+                w.wo_kshard = matrix_kslice(p + "attn_output", q_columns_->offset[r], h.q_dim_loc, r == tp_ - 1);
+                w.down_kshard = matrix_kslice(p + "ffn_down", a.layout.ff_start, a.layout.ff_local, r == tp_ - 1);
+            }
+#endif
             const size_t elems = size_t(w.plan.kv_rows) * h.kv_dim_loc;
             if (quality_.q8_kv) {
                 w.k_q8 = d.alloc_dev<int8_t>(elems);
@@ -870,9 +924,44 @@ public:
             spare[r] = preflight(r, extra);
             if (r == 0) rank0_extra = extra;
         }
+        tp_megatron_ = (tp_ > 1 && vnni_repack_ && tp_megatron_req_);
+        for (int r = 0; r < tp_; ++r) {
+            if (spare[r] < megatron_rank_bytes(r)) tp_megatron_ = false;
+        }
+        if (tp_megatron_) {
+            for (int r = 0; r < tp_; ++r) spare[r] -= megatron_rank_bytes(r);
+        }
         std::vector<uint8_t> stage(16u << 20);
         uniform_q4k_ = true;
         for (int r = 0; r < tp_; ++r) uniform_q4k_ &= load_rank(file, r, stage, spare[r]);
+        if (tp_megatron_) {
+            bool all_ok = true;
+            for (int r = 0; r < tp_; ++r)
+                for (const Layer& w : ranks_[r].layers)
+                    if (!w.wo_kshard.vnni_packed || !w.down_kshard.vnni_packed) all_ok = false;
+            if (!all_ok) {
+                auto free_kshard = [&](int r, MuseWeight& w) {
+                    if (!w.ptr) return;
+                    auto& d = devs_[r];
+                    auto it = std::find(d.allocs.begin(), d.allocs.end(), static_cast<void*>(w.ptr));
+                    if (it != d.allocs.end()) d.allocs.erase(it);
+                    if (d.total_vram_bytes >= w.nbytes) d.total_vram_bytes -= w.nbytes;
+                    sycl::free(w.ptr, d.ctx);
+                    w = MuseWeight{};
+                };
+                for (int r = 0; r < tp_; ++r) {
+                    devs_[r].q.wait_and_throw();
+                    for (Layer& w : ranks_[r].layers) {
+                        free_kshard(r, w.wo_kshard);
+                        free_kshard(r, w.down_kshard);
+                    }
+                }
+                tp_megatron_ = false;
+            }
+        }
+        if (tp_ > 1)
+            std::fprintf(stderr, "[Muse] TP Megatron wo/down: %s\n",
+                         tp_megatron_ ? "enabled (2 allreduces/layer in Balanced/Speed)" : "disabled");
         const size_t rank0_budget = rank0_extra + spare[0];
 #ifndef B70_XE_LPG
         uniform_prefill_ = uniform_q4k_ && xmx_prefill_ &&
@@ -948,7 +1037,7 @@ public:
             assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_);
             for (auto& d : devs_) d.q.wait_and_throw();
         }
-        if (gather_) gather_->init(devs_, muse::kPrefill, ff_columns_->peak, cfg_.n_ff);
+        if (gather_) gather_->init(devs_, muse::kPrefill, max_gather_shard(), cfg_.n_ff);
         init_host_cache();
     }
 
@@ -1449,9 +1538,10 @@ private:
         auto& queue = devs_[r].q;
         auto& a = ranks_[r];
         const auto& h = a.layout.heads;
-        // In TP, write the local gated features directly into an exported
-        // phase. The second phase is available for this rank's output rows.
-        float* attn = gather_ ? gather_->partial(r) : a.attn;
+        // In TP gather mode, write local gated features directly into an exported
+        // phase. In Megatron mode, keep them in a.attn and export wo's partial sum.
+        const bool megatron_tp = gather_ && tp_megatron_active();
+        float* attn = (gather_ && !megatron_tp) ? gather_->partial(r) : a.attn;
         const int E = cfg_.n_embd, D = cfg_.head_dim;
         const bool fused = fused_small();
         if (!normed) launch_rmsnorm(queue, a.x, w.attn_norm, a.norm, M, E, cfg_.rms_eps);
@@ -1597,7 +1687,11 @@ private:
         if (quality_.q8_kv) attend.template operator()<true>();
         else attend.template operator()<false>();
         launch_mul_sigmoid_gate(queue, attn, a.gate, size_t(M) * h.q_dim_loc);
-        if (gather_) {
+        if (megatron_tp) {
+            const bool bf16_tp = tp_bf16_active();
+            project(queue, w.wo_kshard, attn, gather_->partial(r), M);
+            gather_->allreduce_sum(r, queue, a.norm, size_t(M) * E, bf16_tp);
+        } else if (gather_) {
             const bool bf16_tp = tp_bf16_active();
             gather_->gather(r, queue, *q_columns_, a.full, M, bf16_tp);
             project(queue, w.wo, a.full, gather_->partial(r), M);
@@ -1613,7 +1707,7 @@ private:
                                                             M, E, muse::kPostNormEps));
             launch_rmsnorm(queue, a.x, w.ffn_norm, a.norm, M, E, cfg_.rms_eps);
         }
-        float* ff_gate = gather_ ? gather_->partial(r) : a.ff_gate;
+        float* ff_gate = (gather_ && !megatron_tp) ? gather_->partial(r) : a.ff_gate;
         const bool same_ff_layout = w.ff_gate.vnni_packed == w.up.vnni_packed;
         if (fused_q4k(M) && same_ff_layout && w.ff_gate.N == a.layout.ff_local) {
 #ifndef B70_XE_LPG
@@ -1645,7 +1739,11 @@ private:
             project(queue, w.up, a.norm, a.up, M, same_ff_layout);
             launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
         }
-        if (gather_) {
+        if (megatron_tp) {
+            const bool bf16_tp = tp_bf16_active();
+            project(queue, w.down_kshard, ff_gate, gather_->partial(r), M);
+            gather_->allreduce_sum(r, queue, a.norm, size_t(M) * E, bf16_tp);
+        } else if (gather_) {
             const bool bf16_tp = tp_bf16_active();
             gather_->gather(r, queue, *ff_columns_, a.full, M, bf16_tp);
             project(queue, w.down, a.full, gather_->partial(r), M);

@@ -136,6 +136,52 @@ inline bool pack_uniform_q4k_rows_to_vnni(const uint8_t* raw, int N, int K, uint
     });
 }
 
+inline bool uniform_kslice(const uint8_t* raw, int N, int k_off, int k_slice, int full_K) {
+    if (!raw || N <= 0 || N % 16 || k_off < 0 || k_slice < 256 || k_off % 256 || k_slice % 256 ||
+        full_K < k_slice || k_off > full_K - k_slice || full_K % 256)
+        return false;
+    const size_t full_blocks = size_t(full_K / 256);
+    const size_t slice_blocks = size_t(k_slice / 256);
+    const size_t off_blocks = size_t(k_off / 256);
+    return for_tile_rows(N / 16, N / 16 >= 64 || size_t(N) * slice_blocks >= 16384, [&](int tr) {
+        for (int r = 0; r < 16; ++r) {
+            const uint8_t* row_base = raw + (size_t(16 * tr + r) * full_blocks + off_blocks) * 144;
+            for (size_t b = 0; b < slice_blocks; ++b) {
+                uint32_t h[3];
+                std::memcpy(h, row_base + b * 144 + 4, sizeof(h));
+                if (!q4k_uniform::uniform(h[0], h[1], h[2])) return false;
+            }
+        }
+        return true;
+    });
+}
+
+inline bool pack_uniform_q4k_kslice_to_vnni(const uint8_t* raw, int N, int k_off, int k_slice,
+                                            int full_K, uint8_t* out) {
+    if (!raw || !out || uintptr_t(out) % 64 || N <= 0 || N % 16 || k_off < 0 || k_slice < 256 ||
+        k_off % 256 || k_slice % 256 || full_K < k_slice || k_off > full_K - k_slice || full_K % 256)
+        return false;
+    const size_t full_blocks = size_t(full_K / 256);
+    const size_t slice_blocks = size_t(k_slice / 256);
+    const size_t off_blocks = size_t(k_off / 256);
+    return for_tile_rows(N / 16, N / 16 >= 64, [&](int tr) {
+        for (size_t b = 0; b < slice_blocks; ++b) {
+            auto* tile = reinterpret_cast<PackedUniformQ4KTile16x256*>(
+                out + (size_t(tr) * slice_blocks + b) * kTileBytes);
+            for (int r = 0; r < 16; ++r) {
+                const uint8_t* block = raw + (size_t(16 * tr + r) * full_blocks + off_blocks + b) * 144;
+                uint32_t h[4];
+                std::memcpy(h, block, sizeof(h));
+                if (!q4k_uniform::uniform(h[1], h[2], h[3])) return false;
+                tile->d[r] = f16_bits_to_f32(uint16_t(h[0]));
+                tile->neg_min[r] = -f16_bits_to_f32(uint16_t(h[0] >> 16)) * float(h[2] & 63u);
+                std::memcpy(tile->q[r], block + 16, 128);
+            }
+        }
+        return true;
+    });
+}
+
 inline bool dpas_2m_enabled() {
     return env_flag("B70_MUSE_DPAS_2M", true);
 }

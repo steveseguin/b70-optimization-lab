@@ -901,6 +901,9 @@ jobs:
       - name: Test Wave-24Q Muse Glimmer 1.5 uncapped mailbox and BF16x8 TpRowGather contracts on CPU
         timeout-minutes: 3
         run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24q_tp_gather_gpu.py
+      - name: Test Wave-24R Muse Glimmer 1.5 Megatron K-sharded wo/down and P2P allreduce_sum contracts on CPU
+        timeout-minutes: 3
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24r_tp_megatron_gpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

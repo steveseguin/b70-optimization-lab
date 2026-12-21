@@ -66,6 +66,17 @@ inline bool muse_tp_bf16_active(int quality_mode, int policy) noexcept {
     return quality_mode != 0 && (policy == 2 || (policy == 1 && quality_mode == 2));
 }
 
+inline bool parse_muse_tp_megatron_mode(const char* s) {
+    std::string v(s ? s : "");
+    for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (v.empty() || v == "auto" || v == "1" || v == "true" || v == "on" || v == "yes")
+        return true;
+    if (v == "0" || v == "false" || v == "off" || v == "no")
+        return false;
+    throw std::invalid_argument(
+        "Muse: B70_MUSE_TP_MEGATRON must be auto, 1/0, true/false, on/off or yes/no");
+}
+
 } // namespace b70
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -215,10 +226,10 @@ class TpRowGather {
     std::array<TpP2pDoubleBuffer, TP_MAX_RANKS> buffers_{};
     std::vector<float> rows_;
     TPAllReduce transport_;
-    // Split warmup counters by [bf16][verify_mode_on][size_bkt][rank] so a
-    // prefill or different size/verify tier cannot skip the host rendezvous
-    // needed for lazy zeModuleCreate without tripping the mailbox watchdog.
-    std::array<std::array<std::array<std::array<uint32_t, TP_MAX_RANKS>, 4>, 2>, 2> extra_warm_{};
+    // Split warmup counters by [op: 0=f32_gather, 1=bf16_gather, 2=f32_reduce, 3=bf16_reduce]
+    // [verify_mode_on][size_bkt][rank] so a prefill or different size/verify/op tier cannot skip
+    // the host rendezvous needed for lazy zeModuleCreate without tripping the mailbox watchdog.
+    std::array<std::array<std::array<std::array<uint32_t, TP_MAX_RANKS>, 4>, 2>, 4> extra_warm_{};
     size_t capacity_ = 0;
     size_t bf16_off_ = 0;
     size_t phase_floats_ = 0;
@@ -367,6 +378,84 @@ public:
             t.barrier.arrive("FP32 gather aborted during host assembly");
             q.memcpy(dst, rows_.data(), full * sizeof(float)).wait_and_throw();
             t.barrier.arrive("FP32 gather aborted during host upload");
+        }
+    }
+
+    // Wave-24R: Megatron row-parallel sum allreduce reusing the same IPC double buffer &
+    // uncapped GPU mailbox (FP32 or BF16x4 wire; Lossless never calls this path).
+    void allreduce_sum(int r, sycl::queue& q, float* dst, size_t count, bool allow_bf16 = false) {
+        auto& t = transport_;
+        const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(dst);
+        const uintptr_t own_addr = reinterpret_cast<uintptr_t>(partial(r));
+        const size_t dst_bytes = count * sizeof(float);
+        const size_t own_bytes = phase_floats_ * sizeof(float);
+        if ((t.tp != 2 && t.tp != 4) || count == 0 || count > capacity_ || count % 4 != 0 ||
+            r < 0 || r >= t.tp || !dst || dst_addr % alignof(sycl::uint4) != 0 ||
+            (dst_addr < own_addr + own_bytes && own_addr < dst_addr + dst_bytes))
+            throw std::invalid_argument("FP32 allreduce outside its plan");
+        if (t.has_p2p()) {
+            if (gpu_mailbox_ready(count, q)) {
+                const uint32_t ph = buffers_[r].phase & 1u;
+                const bool use_bf16 = allow_bf16;
+                const size_t v_bkt = ::b70::verify_mode_on() ? 1u : 0u;
+                const size_t s_bkt = count <= 8192u ? 0u
+                                   : (count <= 32768u ? 1u
+                                   : (count <= TPAllReduce::p2p_gpu_max_elems ? 2u : 3u));
+                uint32_t& warm = extra_warm_[use_bf16 ? 3u : 2u][v_bkt][s_bkt][r];
+                if (warm < TPAllReduce::kP2pGpuWarmCollectives) {
+                    q.wait_and_throw();
+                    t.barrier.arrive("FP32 allreduce aborted during GPU barrier warmup");
+                    ++warm;
+                }
+                if (t.p2p_gpu_seq[r] == UINT32_MAX) t.p2p_gpu_seq[r] = 0;
+                const uint32_t seq = ++t.p2p_gpu_seq[r];
+                t.p2p_gpu_pending[r] = true;
+                const TpP2pGpuBarrier mailbox{t.p2p_inbox[r], t.p2p_inbox[r][r], r, t.tp, seq};
+                if (use_bf16) {
+                    uint16_t* own_bf16 = reinterpret_cast<uint16_t*>(t.p2p_own[r][ph] + bf16_off_);
+                    const size_t groups = std::clamp((count + 1023u) / 1024u, size_t{1}, size_t{32});
+                    q.parallel_for(sycl::nd_range<1>(groups * TP_P2P_REDUCE_WG, TP_P2P_REDUCE_WG),
+                                   TpP2pPackBf16GpuBarrier{mailbox, t.p2p_src[r][r][ph], own_bf16, count});
+                    const uint16_t* peers[TP_MAX_RANKS]{};
+                    for (int k = 0; k < t.tp; ++k)
+                        peers[k] = reinterpret_cast<const uint16_t*>(t.p2p_src[r][k][ph] + bf16_off_);
+                    launch_tp_p2p_reduce<uint16_t>(q, t.tp, peers, dst, count);
+                } else {
+                    q.single_task(mailbox);
+                    const float* srcs[TP_MAX_RANKS]{};
+                    for (int k = 0; k < t.tp; ++k) srcs[k] = t.p2p_src[r][k][ph];
+                    launch_tp_p2p_reduce_f32(q, t.tp, srcs, dst, count);
+                }
+                buffers_[r].flip();
+                t.barrier.arrive("FP32 allreduce aborted during mailbox submission");
+                return;
+            }
+            t.allreduce_p2p_rank_custom(r, q, buffers_[r].phase, count, []() noexcept {},
+                [&](const float* const* src, float*) {
+                    return launch_tp_p2p_reduce_f32(q, t.tp, src, dst, count);
+                });
+            buffers_[r].flip();
+        } else {
+            if (count > rows_.size()) throw std::invalid_argument("FP32 allreduce host storage too small");
+            float* tmp = t.partials_for_phase(0)[r].data();
+            // Drain the producer before any pageable transfers (NEO 26.44).
+            q.wait_and_throw();
+            q.memcpy(tmp, partial(r), count * sizeof(float)).wait_and_throw();
+            t.barrier.arrive("FP32 allreduce aborted during host gather");
+            if (r == 0) {
+                const float* p0 = t.partials_for_phase(0)[0].data();
+                const float* p1 = t.partials_for_phase(0)[1].data();
+                if (t.tp == 2) {
+                    for (size_t i = 0; i < count; ++i) rows_[i] = p0[i] + p1[i];
+                } else {
+                    const float* p2 = t.partials_for_phase(0)[2].data();
+                    const float* p3 = t.partials_for_phase(0)[3].data();
+                    for (size_t i = 0; i < count; ++i) rows_[i] = (p0[i] + p1[i]) + (p2[i] + p3[i]);
+                }
+            }
+            t.barrier.arrive("FP32 allreduce aborted during host sum");
+            q.memcpy(dst, rows_.data(), count * sizeof(float)).wait_and_throw();
+            t.barrier.arrive("FP32 allreduce aborted during host upload");
         }
     }
 
