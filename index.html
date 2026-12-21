@@ -570,6 +570,10 @@ Style genome (duotone-hixffp):
   footer .lab-stamp { flex-basis: 100%; }
   footer .lab-stamp a { color: var(--spot-dark); border-bottom: 1px solid currentColor; }
 
+  @media (min-width: 761px) {
+    .chart-gallery-featured { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .chart-gallery-featured .chart-image img { aspect-ratio: 1.15 / 1; }
+  }
   @media (max-width: 940px) {
     .site-nav { position: static; }
     .site-nav .wrap { flex-direction: column; align-items: center; padding: 0 8px; }
@@ -906,6 +910,28 @@ b70 run inkling-2-mini</pre></div>
   <section class="chart-set" id="charts" aria-labelledby="charts-title">
     <h2 id="charts-title">Arcane benchmark charts</h2>
     <p class="chart-note">Open any chart at full size. Lossless uses FP16 KV. Balanced and Speed can change answers.</p>
+    <div class="chart-gallery chart-gallery-featured">
+      <figure>
+        <a class="chart-image" href="docs/assets/arcane-v2.4-b70-6card-code-swarm-chart.png" aria-label="Open full-size chart for six-card aggregate code-swarm decode and prefill">
+          <b>6× B70 aggregate code-swarm</b>
+          <img src="docs/assets/arcane-v2.4-b70-6card-code-swarm-chart.png" width="3000" height="2112" alt="Six-card Intel Arc Pro B70 aggregate decode and prompt-processing throughput across Qwen4, Inkling-2-Mini and DeepSeek-V4.1-Flash-1214" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          High-concurrency 6× B70 (192 GiB) lab runs reach up to 2,637.2 tok/s aggregate decode (1,165.2 Lossless) and 54,972 tok/s shared-prefix prefill (22,669 uncached).
+          <a href="results/code-swarm-wave25k.json">Code-swarm data →</a>
+        </figcaption>
+      </figure>
+      <figure>
+        <a class="chart-image" href="docs/assets/arcane-v2.4-b70-single-decode-prefill-chart.png" aria-label="Open full-size chart for single-user decode and uncached prefill">
+          <b>Decode &amp; uncached prefill</b>
+          <img src="docs/assets/arcane-v2.4-b70-single-decode-prefill-chart.png" width="3000" height="2736" alt="Single-user decode and uncached prompt-processing rates across Qwen4, Inkling-2-Mini, Muse Glimmer 1.5, Gemma 4, Qwen3.8, DeepSeek-V4.1-Flash-1214 and Ternary-Bonsai-2.5" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          Compare single-stream decode (up to 473.1 Lossless / 574.0 Speed) and uncached prompt processing (up to 6,804 tok/s at P2048) across 1× to 6× B70 setups.
+          <a href="downloads.html#lab-results">Lab measurements →</a>
+        </figcaption>
+      </figure>
+    </div>
     <div class="chart-gallery">
       <figure>
         <a class="chart-image" href="docs/assets/arcane-v2.0-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">

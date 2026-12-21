@@ -9,7 +9,7 @@ one port. This lab also keeps the source code, test inputs and results behind ea
 | Try a model | [Quickstart](#60-second-quickstart) · [CLI guide](cli/README.md) · [FAQ](docs/faq.md) |
 | Check my hardware | [Intel GPU support matrix](docs/intel-gpu-support-matrix.md) · [Windows port and validation plan](docs/windows-port-and-validation-plan.md) · [Multiple GPUs](cli/README.md#multiple-gpus) |
 | Connect an app | [API examples](#try-the-apis) · [Open WebUI](#connect-open-webui) · [Constrained JSON](docs/faq.md#constrained-json) · [Images, video and audio](#multimodal-inputs) |
-| Compare models | [Supported architectures](#supported-architectures) · [Quality modes](#choose-a-quality-mode) · [Glimmer and DeepSeek](#glimmer-15-and-deepseek-flash-1214) · [Release results](#earlier-release-measurements) |
+| Compare models | [Supported architectures](#supported-architectures) · [Quality modes](#choose-a-quality-mode) · [Code-swarm & prefill](#code-swarm-charts) · [Glimmer and DeepSeek](#glimmer-15-and-deepseek-flash-1214) · [Release results](#earlier-release-measurements) |
 | Work on the engine | [Directory map](DIRECTORY_MAP.md) · [Architecture](#how-arcane-uses-xe2) · [Build](arcane/README.md#from-this-checkout) · [Contribute](CONTRIBUTING.md) |
 
 ## 60-second quickstart
@@ -133,6 +133,19 @@ Use `--strict-quality` to reject a fallback. Check `mode` and `kv` at `/health` 
 Rates are in tokens/s. **Read 512** and **First token** cover a separate 512-token prompt with the draft loaded. Reply speeds count generated reasoning and control tokens: **1st 100** uses the 99 intervals between tokens 1 and 100 (median of six task-class medians averaged across two runs), and **Full reply** pools every generated token interval across all twelve tasks. The timer excludes model loading, tokenization and HTTP. Model names link to raw response records. Prompt rates link to the separate checks.
 
 [Commands and full results](results/2026-12-19-glimmer-deepseek.md) · [What the optimizations changed](results/2026-12-19-glimmer-deepseek.md#what-the-optimizations-changed) · [Build from source](arcane/README.md#from-this-checkout)
+
+<a id="code-swarm-charts"></a>
+
+### 6× B70 code-swarm and multi-model prefill + decode
+
+Separate lab runs across Waves 20–25K cover high-concurrency `6×` B70 (`192 GiB` VRAM) multi-replica / `EP=6` serving alongside single-stream decode and uncached prompt processing across the model stack (`0` new GPU faults):
+
+- **6× B70 aggregate code-swarm ([Wave-25K report](results/code-swarm-wave25k.md) · [JSON](results/code-swarm-wave25k.json) · [Wave-25A baseline](results/code-swarm-baseline-wave25a.md)):** `Qwen4-35B-A3B XeBit4` (`6×1`, `s8..s32`) reaches **`1,165.2 tok/s`** Lossless / **`2,637.2 tok/s`** Balanced aggregate output (`+688%` vs `334.5` baseline; `2,698.4` steady) and **`22,669 tok/s`** uncached / **`54,972 tok/s`** shared-repo LCP prefill; `Inkling-2-Mini` (`6×1`, `s16..s32`) reaches **`680.9`** Lossless / **`1,371.0 tok/s`** Balanced output and **`28,412 tok/s`** LCP prefill; `Qwen4 UD-Q4_K_XL` (`6×1`, `s8 + DF2`) reaches **`1,182.1 tok/s`** output and **`21,377 tok/s`** LCP prefill; `DeepSeek-V4.1-Flash-1214 748B` (`1×EP6`, `s32`) reaches **`73.5`** Lossless / **`246.4 tok/s`** Balanced HTTP output (`475 tok/s` `M=32` kernel) and **`6,245 tok/s`** `8K` LCP prefill.
+- **Single-user decode & uncached prefill:** Up to **`473.1` / `533.0` / `574.0 tok/s`** decode (`4×` Qwen4 XeBit4 Lossless / Balanced / Speed) and **`6,804.0 tok/s`** uncached `P2048` prefill (`2×` Qwen4 XeBit4), plus `Muse Glimmer 1.5 30B`, `Inkling-2-Mini`, `Gemma-4 26B-A4B`, `Qwen3.8-27B`, `DeepSeek-V4.1-Flash-1214 748B`, and `Ternary-Bonsai-2.5-27B`.
+
+![6× Intel Arc Pro B70 aggregate code-swarm decode and prompt-processing throughput across Qwen4, Inkling-2-Mini and DeepSeek-V4.1-Flash-1214](docs/assets/arcane-v2.4-b70-6card-code-swarm-chart.png)
+
+![Single-user decode and uncached prompt-processing throughput across the Arcane Intel Arc Pro B70 model stack](docs/assets/arcane-v2.4-b70-single-decode-prefill-chart.png)
 
 ### DeepSeek V4.1 Flash 1214 (1×–6× B70 · Lossless & Balanced)
 
