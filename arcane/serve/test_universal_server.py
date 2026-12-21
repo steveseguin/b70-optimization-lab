@@ -1423,8 +1423,9 @@ class WideMaskAndChunkTest(unittest.TestCase):
 
     def scheduler(self, worker, env=None):
         with patch.dict(os.environ, {"B70_WIDE_PACK_SLOTS": "0", **(env or {})}):
-            if "B70_WIDE_MAX_LEADER_STREAK" not in (env or {}):
-                os.environ.pop("B70_WIDE_MAX_LEADER_STREAK", None)
+            for key in ("B70_WIDE_MAX_LEADER_STREAK", "B70_WIDE_PREFILL_CHUNK"):
+                if key not in (env or {}):
+                    os.environ.pop(key, None)
             sched = server.ContinuousBatchScheduler(worker)
         self.addCleanup(sched.close)
         return sched
@@ -1551,8 +1552,9 @@ class WideMaskAndChunkTest(unittest.TestCase):
         worker.on_wide = None
         self.assertEqual(self.result(sched.submit([70], 1, [])), ([71], "length"))
 
-    def test_wc_default_chunk_is_256(self):
+    def test_other_arch_wc_default_chunk_is_256(self):
         worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
+        worker.arch = "gemma4"
         sched = self.scheduler(worker, {})
         self.assertEqual(sched._prefill_chunk, 256)
         self.assertEqual(sched.stats()["wide_prefill_chunk"], 256)
@@ -1603,7 +1605,7 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertEqual(chunks[:4], [(0, 0), (0, 64), (0, 128), (1, 0)])
 
     def test_wide_cache_streak_env(self):
-        for raw, expected in ((None, 24), ("", 24), ("bad", 24), ("-4", 1), ("0", 1), ("2", 2), ("65", 64)):
+        for raw, expected in ((None, 32), ("", 32), ("bad", 32), ("-4", 1), ("0", 1), ("2", 2), ("65", 64)):
             with self.subTest(raw=raw):
                 env = {} if raw is None else {"B70_WIDE_MAX_LEADER_STREAK": raw}
                 self.assertEqual(self.scheduler(WidePipe(), env)._max_leader_streak, expected)
@@ -1680,16 +1682,54 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertFalse(sched2._chunk_only_prefill)
         self.assertFalse(sched2.wide_cache_enabled)
 
-    def test_deepseek41_default_wide_prefill_chunk_is_512(self):
-        dsv = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
-        dsv.arch = "deepseek41"
-        other = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
-        other.arch = "qwen4exp"
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("B70_WIDE_PREFILL_CHUNK", None)
-            self.assertEqual(self.scheduler(dsv, {})._prefill_chunk, 512)
-            self.assertEqual(self.scheduler(other, {})._prefill_chunk, 256)
-            self.assertEqual(self.scheduler(dsv, {"B70_WIDE_PREFILL_CHUNK": "256"})._prefill_chunk, 256)
+    def test_qwen4_and_deepseek_default_chunk_and_override(self):
+        for arch in ("qwen4exp", "deepseek41"):
+            worker = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
+            worker.arch = arch
+            for raw, expected in ((None, 512), ("bad", 512), ("256", 256), ("0", 0)):
+                with self.subTest(arch=arch, raw=raw):
+                    env = {} if raw is None else {"B70_WIDE_PREFILL_CHUNK": raw}
+                    self.assertEqual(self.scheduler(worker, env)._prefill_chunk, expected)
+
+    def test_wide_cache_late_peers_elect_leader_before_revisiting_checked_slots(self):
+        worker = WidePipe(mtp=0, ctx=17000, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
+        worker.slots = 4
+        worker._wide_prefix_cache = {}
+        worker._wide_slot_hist = {}
+        sched = self.scheduler(worker)
+        shared = list(range(16384))
+        late = []
+
+        def admit_during_chunk(cmd):
+            if cmd == "WC":
+                count = sum(c == "WC" for c, _ in worker.commands)
+                if count == 0:  # Slot 0 ran WR alone. Slot 1 shares nothing.
+                    late.append(sched.submit([20] * 4096, 1, []))
+                elif count == 2:  # Both older slots already ran WR with no hint.
+                    late.extend(sched.submit(shared + [tok] * 32, 1, []) for tok in (30, 40))
+
+        worker.on_wide = admit_during_chunk
+        first = sched.submit(shared + [10] * 32, 1, [])
+        self.assertEqual(self.drain_wide_cache(first), ([11], "length", [0]))
+        self.assertEqual([self.drain_wide_cache(req) for req in late],
+                         [([21], "length", [0]), ([31], "length", [0]), ([41], "length", [16384])])
+        self.assertEqual([(p[0], p[1]) for cmd, p in worker.commands if cmd == "WR"],
+                         [(0, 0), (1, 0), (2, 16384), (3, 16384)])
+        chunks = [(p[0], p[1], len(p[3])) for cmd, p in worker.commands if cmd == "WC"]
+        self.assertEqual(chunks[3:35], [(2, pos, 512) for pos in range(0, 16384, 512)])
+
+    def test_wide_cache_continuous_wr_misses_yield_to_checked_slots(self):
+        worker = WidePipe(mtp=0, ctx=1024, caps="slot_chunk=1 wide_cache=1")
+        worker.slots = 3
+        sched = self.scheduler(worker, {"B70_WIDE_MAX_LEADER_STREAK": "2"})
+        checked = [server._BatchRequest([1, 2], 1, set(), slot=s, wr_checked=True) for s in (0, 1)]
+        # Replace the third slot with a fresh prompt every time it gets a turn.
+        picks = []
+        for _ in range(6):
+            fresh = server._BatchRequest([3, 4], 1, set(), slot=2)
+            picks.append(sched._pick_chunk(checked + [fresh]).slot)
+        self.assertEqual(picks, [2, 2, 0, 2, 2, 1])
+        self.assertEqual([sched._pick_chunk(checked).slot for _ in range(4)], [0, 1, 0, 1])
 
 
 class ChatContentTest(unittest.TestCase):

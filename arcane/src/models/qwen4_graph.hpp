@@ -152,6 +152,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
+#include "qwen4_wide_qsa.hpp"
 #include "xe2_gdn_fused.hpp"
 #include "xe2_gdn_ba_fused.hpp"
 #include "xe2_gdn_replay_esimd.hpp"
@@ -1305,6 +1306,8 @@ public:
         float* d_k = nullptr;
         float* d_v = nullptr;
         float* d_attn = nullptr;
+        float* d_wide_qsa_part = nullptr; // DeviceContext owns and frees this after queue drain.
+        int wide_max_len = 0;
         float* d_idx_q = nullptr;         // [MAX_PREFILL_CHUNK, idx_n_head * idx_dim]
         float* d_idx_k_raw = nullptr;     // [MAX_PREFILL_CHUNK, idx_dim]
         float* d_idx_scores = nullptr;    // [MAX_PREFILL_CHUNK, max_blocks] (only when max_ctx > top_k)
@@ -1731,6 +1734,7 @@ public:
 #endif
     // Wide grouping and one-plane HC default on together. B70_QWEN4_WIDE_HC_B32=0 keeps grouping alone.
     const bool wide_hc_b32 = wide_fast_b32 && env_flag("B70_QWEN4_WIDE_HC_B32", true);
+    const bool wide_qsa_splitk = env_flag("B70_QWEN4_WIDE_QSA_SPLITK", true);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
     bool in_prefill_chunk = false;   // Wave-8G: short/tail prefill chunks (M <= 8) stay FP32
@@ -7542,34 +7546,44 @@ private:
                 else attend.template operator()<false>(first, rows, pos, base);
             });
         } else if (wide) {
-            if (!q8_kv) {
-                {
-                    ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 12.0);
-                    launch_qsa_kv_write_wide<false>(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16,
-                                                    nullptr, nullptr, nullptr, nullptr,
-                                                    M, rk.d_slots, rk.d_pos, slot_ctx, kv_loc, cfg.head_dim);
-                }
-                {
-                    ScopedProfSink _(pr, l_attn, attn_kv_bytes);
-                    launch_qsa_attn_wide<false>(q, rk.d_q, lw.k_f16, lw.v_f16,
-                                                nullptr, nullptr, nullptr, nullptr,
-                                                rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx,
-                                                h_loc, kv_loc, attn_scale);
-                }
-            } else {
-                {
-                    ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
+            {
+                ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * (q8_kv ? 10.0 : 12.0));
+                if (q8_kv)
                     launch_qsa_kv_write_wide<true>(q, rk.d_k, rk.d_v, nullptr, nullptr,
                                                    lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                    M, rk.d_slots, rk.d_pos, slot_ctx, kv_loc, cfg.head_dim);
-                }
-                {
-                    ScopedProfSink _(pr, l_attn, attn_kv_bytes);
-                    launch_qsa_attn_wide<true>(q, rk.d_q, nullptr, nullptr,
-                                               lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                               rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx,
-                                               h_loc, kv_loc, attn_scale);
-                }
+                else
+                    launch_qsa_kv_write_wide<false>(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16,
+                                                    nullptr, nullptr, nullptr, nullptr,
+                                                    M, rk.d_slots, rk.d_pos, slot_ctx, kv_loc, cfg.head_dim);
+            }
+            ScopedProfSink _(pr, l_attn, attn_kv_bytes);
+            // Match the rank's d_q/d_attn head capacity, including replicated MTP.
+            // Speculative slot spans are handled above. Check live O mode every call.
+            const int head_cap = tp_local_mtp ? cfg.n_heads : h_local;
+            int splits = 1;
+            if (wide_qsa_splitk && quality_mode != QualityMode::Lossless && q.is_in_order() &&
+                cfg.head_dim == qwen4_wide::kHeadDim && M > 0 && M <= wide_slots && M <= prefill_mb_cap &&
+                h_loc <= head_cap && kv_loc > 0 && (h_loc == 8 * kv_loc || h_loc == 4 * kv_loc))
+                splits = qwen4_wide::split_count(M, h_loc, kv_loc, rk.wide_max_len);
+            if (splits > 1) {
+                if (!rk.d_wide_qsa_part)
+                    rk.d_wide_qsa_part = devs[r].alloc_dev<float>(qwen4_wide::partial_floats(wide_slots, head_cap));
+                const qwen4_wide::WideQsaArgs args{
+                    rk.d_q, lw.k_f16, lw.v_f16, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                    rk.d_slots, rk.d_pos, slot_ctx, kv_loc, splits, attn_scale, rk.d_wide_qsa_part};
+                if (q8_kv) qwen4_wide::launch_split_qsa<true>(q, M, h_loc, args, rk.d_attn);
+                else       qwen4_wide::launch_split_qsa<false>(q, M, h_loc, args, rk.d_attn);
+            } else if (q8_kv) {
+                launch_qsa_attn_wide<true>(q, rk.d_q, nullptr, nullptr,
+                                           lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                           rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx,
+                                           h_loc, kv_loc, attn_scale);
+            } else {
+                launch_qsa_attn_wide<false>(q, rk.d_q, lw.k_f16, lw.v_f16,
+                                            nullptr, nullptr, nullptr, nullptr,
+                                            rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx,
+                                            h_loc, kv_loc, attn_scale);
             }
         } else if (!q8_kv) {
             if (!fuse_qsa_pre_qkv) {
@@ -9982,6 +9996,9 @@ private:
         std::memcpy(h_slot_stage[r].data(), slots, bytes);
         std::memcpy(h_pos_stage[r].data(), positions, bytes);
         if (wide_spec_layout()) return;
+        // Same validated host positions as d_pos. Reuse the maximum across QSA layers.
+        const int last = rows > 0 ? *std::max_element(positions, positions + rows) : -1;
+        ranks[r].wide_max_len = std::min(last, slot_ctx - 1) + 1;
         enqueue_upload_slot(r, slot_upload_evs[r], ranks[r].d_slots, h_slot_stage[r].data(), bytes, &slot_ev_valid[r]);
         enqueue_upload_slot(r, pos_upload_evs[r], ranks[r].d_pos, h_pos_stage[r].data(), bytes, &pos_ev_valid[r]);
         if (auto* pr = prof_for_rank(r); pr == &prof_wide_decode) {

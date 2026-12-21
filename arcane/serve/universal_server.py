@@ -6214,7 +6214,7 @@ class ContinuousBatchScheduler:
     _BURST_LCP_MIN_PREFIX = 64
     _BURST_LCP_MIN_TAIL = 16
     _BURST_LCP_MAX_PEERS = 32
-    _MAX_LEADER_STREAK = 24
+    _MAX_LEADER_STREAK = 32
 
     def __init__(self, worker: EngineWorker) -> None:
         self.worker = worker
@@ -6233,7 +6233,7 @@ class ContinuousBatchScheduler:
         # Wave-14A (#128): engine capabilities for masked W (WN) and one-slot prompt chunks (WC).
         caps = getattr(worker, "capabilities", None) or {}
         self._wide_mask = caps.get("wide_mask") == "1"
-        default_chunk = 512 if getattr(worker, "arch", None) == "deepseek41" else 256
+        default_chunk = 512 if getattr(worker, "arch", None) in ("deepseek41", "qwen4exp") else 256
         try:
             chunk = int(os.environ.get("B70_WIDE_PREFILL_CHUNK", str(default_chunk)))
         except ValueError:
@@ -6663,23 +6663,35 @@ class ContinuousBatchScheduler:
         return best if best >= self._BURST_LCP_MIN_PREFIX else 0
 
     def _pick_chunk(self, plain: list[_BatchRequest]) -> _BatchRequest | None:
-        """Pick the active LCP leader first (if wide_cache on), else round-robin WC slots with >= 2 tokens left."""
+        """Give LCP leaders and late WR probes bounded priority over round-robin WC."""
         if self._prefill_chunk <= 0:
             return None
         candidates = [req for req in plain
                       if req.phase == "prefill" and not req.cancel_event.is_set()
                       and len(req.prompt_ids) - req.prompt_idx >= 2 and req.pos < self.worker.ctx]
         if not candidates:
+            self._leader_streak = 0
             return None
-        if self._wide_cache:
+
+        def round_robin(req: _BatchRequest) -> tuple[bool, int]:
+            return req.slot <= self._chunk_cursor, req.slot
+
+        priority = self._wide_cache and self._leader_streak < self._max_leader_streak
+        if priority:
             leaders = [req for req in candidates if req.wr_checked and req.lcp_target > req.pos]
-            if leaders and self._leader_streak < self._max_leader_streak:
-                # Advance the furthest LCP leader first (bounded streak so unrelated prefillers never starve).
+            if leaders:
                 self._leader_streak += 1
                 return min(leaders, key=lambda req: (-req.pos, req.slot))
+        pick = min(candidates, key=round_robin)
+        # A WR run before peers arrived cannot discover their shared prefix.
+        # Let a new slot probe it. Charge only actual bypasses and leave the
+        # cursor in place so continuous misses cannot starve a checked slot.
+        if priority and pick.wr_checked and any(req.wr_checked and req.lcp_target == 0 for req in candidates):
+            probe = min((req for req in candidates if not req.wr_checked), key=round_robin, default=None)
+            if probe is not None:
+                self._leader_streak += 1
+                return probe
         self._leader_streak = 0
-        candidates.sort(key=lambda req: req.slot)
-        pick = next((req for req in candidates if req.slot > self._chunk_cursor), candidates[0])
         self._chunk_cursor = pick.slot
         return pick
 
