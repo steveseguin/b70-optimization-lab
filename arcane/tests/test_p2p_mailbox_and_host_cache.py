@@ -37,7 +37,8 @@ def harness():
     assert dispatch.index("p2p_gpu_pending[r] = true") < dispatch.index("q.single_task(mailbox)")
     assert method(graph, "void run_lm_head_argmax_rank_overlap(").count("read_head_rank(") == 2
     assert "read_head_rank(" in method(graph, "void run_lm_head_argmax_prob_rank_overlap(")
-    assert "reset_p2p_status()" in method(graph, "void reset() override")
+    assert "reset_for_layout(ssm_bytes())" in method(graph, "void reset() override")
+    assert "allreduce.reset_p2p_status()" in method(graph, "void reset_for_layout(")
     cpp = CPP
     for name, body in parts.items():
         cpp = cpp.replace(f"@{name}@", body)
