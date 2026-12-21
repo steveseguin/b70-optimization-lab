@@ -154,6 +154,9 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "xe2_ops.hpp"
 #include "qwen4_wide_qsa.hpp"
 #include "qwen4_wide_fast.hpp"
+#ifndef B70_XE_LPG
+#include "qwen4_xebit4_moe_fast.hpp"
+#endif
 #include "xe2_gdn_fused.hpp"
 #include "xe2_gdn_ba_fused.hpp"
 #include "xe2_gdn_replay_esimd.hpp"
@@ -8924,9 +8927,16 @@ private:
                 if (batch.grouped(wide_fast_b32, quality_mode, q8_kv, tp, cfg.n_embd, l_ff,
                                   cfg.expert_count, eff_top_k) && q.is_in_order()) {
                     ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
-                    launch_moe_ffn_xebit4_xmx(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
-                        rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, p_out,
-                        M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count, wide_rot);
+#ifndef B70_XE_LPG
+                    if (!qwen4_wide::try_grouped_mt1(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
+                            rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, p_out,
+                            M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, cfg.expert_count, wide_rot))
+#endif
+                    {
+                        launch_moe_ffn_xebit4_xmx(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
+                            rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, p_out,
+                            M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count, wide_rot);
+                    }
                 } else {
                     // Same two calls as launch_moe_ffn(exact_fp32=true), with separate
                     // event sinks so the control and Lossless have comparable buckets.
