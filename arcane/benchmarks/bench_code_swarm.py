@@ -428,8 +428,8 @@ def build_server_cmd(
 
     dkind = cfg["drafter_kind"]
     if cfg["arch"] == "deepseek41":
-        if slots != 1:
-            raise ValueError(f"Preset {preset!r} requires --slots 1 (got {slots})")
+        if not 1 <= slots <= 16:
+            raise ValueError(f"Preset {preset!r} supports --slots 1..16 (got {slots})")
         if kv in ("q8", "q8_0"):
             raise ValueError(f"Preset {preset!r} supports FP16 KV only (got --kv {kv})")
     if drafter == "none":

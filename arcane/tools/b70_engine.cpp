@@ -19,6 +19,7 @@
 #include "../src/models/model_factories.hpp"
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "../src/models/qwen4_wide_cache_api.hpp"
+#include "../src/models/dsv41_wide_cache_api.hpp"
 #include "../include/runtime/muse_spec_policy.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
@@ -274,7 +275,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     auto wide_cache_ok = [&]() {
 #ifndef B70_XE_LPG
         if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
-            return wide_ok && eng.graph->supports_slot_prefill() && b70::qwen4_supports_wide_prefix_cache(eng.graph.get());
+            return wide_ok && eng.graph->supports_slot_prefill() &&
+                   (b70::qwen4_supports_wide_prefix_cache(eng.graph.get()) ||
+                    b70::dsv41_supports_wide_prefix_cache(eng.graph.get()));
 #endif
         return false;
     };
@@ -547,13 +550,23 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
                 try {
                     const auto t0 = std::chrono::steady_clock::now();
-                    const auto res = b70::qwen4_restore_wide_slot_prefix(
+                    auto res = b70::qwen4_restore_wide_slot_prefix(
                         eng.graph.get(), slot, toks.data(), static_cast<int>(toks.size()), lcp_hint);
+                    if (!res.supported) {
+                        int dsv_restored = 0, dsv_lcp_target = 0;
+                        if (b70::dsv41_restore_wide_slot_prefix(
+                                eng.graph.get(), slot, toks.data(), static_cast<int>(toks.size()), lcp_hint,
+                                dsv_restored, dsv_lcp_target)) {
+                            res.restored = dsv_restored;
+                            res.lcp_target = dsv_lcp_target;
+                            res.supported = true;
+                        }
+                    }
                     if (!res.supported) {
                         reply("@@ERR no_wide_cache");
                         continue;
                     }
-                    if (wide_mtp_session && slot == 0 && res.restored > 0) {
+                    if (slot == 0 && res.restored > 0) {
                         eng.cur_pos = eng.graph->current_pos();
                         pending_tok = -1;
                     }
@@ -697,11 +710,13 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 }
                 else
                     eng.decode_wide(toks, slots, pos_arr, out_next);
-                if (wide_mtp_session) {
-                    eng.cur_pos = eng.graph->current_pos();
-                    for (size_t i = 0; i < slots.size(); ++i)
-                        if (slots[i] == 0) pending_tok = speculative ? output[i].back() : out_next[i];
-                }
+                bool touched_slot0 = false;
+                for (size_t i = 0; i < slots.size(); ++i)
+                    if (slots[i] == 0) {
+                        touched_slot0 = true;
+                        pending_tok = wide_mtp_session ? (speculative ? output[i].back() : out_next[i]) : -1;
+                    }
+                if (wide_mtp_session || touched_slot0) eng.cur_pos = eng.graph->current_pos();
                 auto t1 = std::chrono::steady_clock::now();
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 if (speculative) {
@@ -1565,7 +1580,7 @@ int main(int argc, char** argv) {
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
                 "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1, FP16 KV default),\n"
-                "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1,\n"
+                "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..16,\n"
                 "                 lossless, balanced or speed, FP16 KV only)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
@@ -1575,7 +1590,7 @@ int main(int argc, char** argv) {
                 "                  [--moe-host-gb auto|N] (deepseek41: host RAM for experts, 0..4096 GiB)\n"
                 "                  [--xeh <auto|off|PATH>] (deepseek41: expert usage profile)\n"
                 "                  [--prefill-borrow | --no-prefill-borrow] (deepseek41: enable or disable borrowing during prefill)\n"
-                "                  [--draft <dspark-DeepSeek-V4.1-*.gguf> [--spec 1..5]]   (deepseek41 DSpark; default k=5;\n"
+                "                  [--draft <dspark-DeepSeek-V4.1-*.gguf> [--spec 1..5]]   (deepseek41 DSpark; --slots 1; default k=5;\n"
                 "                    lossless: the target verifies every draft; B70_DSV41_DSPARK_PMIN=0..1 confidence cut)\n"
                 "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (--slots 1; 0..5 on deepseek41)\n"
                 "                    Supported GGUF architectures: deepseek2, deepseek41, glm4moelite, llama, qwen2, qwen3,\n"
@@ -2330,7 +2345,7 @@ int main(int argc, char** argv) {
 
     int speed_topk_cfg = speed_topk_cli;
     float speed_delta_cfg = speed_delta_set ? speed_delta_cli : b70::kSpeedDeltaDefault;
-    // DeepSeek-V4.1-Flash runs expert-parallel over 1..8 cards, one sequence, FP16 KV in every mode. Checked before
+    // DeepSeek-V4.1-Flash runs expert-parallel over 1..8 cards, 1..16 sequences, FP16 KV in every mode. Checked before
     // --print-dispatch so a wrong topology exits 2 without touching 154 GiB of weights.
     int dsv41_spec_k = 0;   // deepseek41 DSpark depth (0 = no drafter)
     if (detected_arch == "deepseek41") {
@@ -2339,8 +2354,16 @@ int main(int argc, char** argv) {
                          cards.size());
             return 2;
         }
-        if (slots != 1 || wide_bench > 0) {
-            std::fprintf(stderr, "ERROR: deepseek41 runs one sequence (--slots 1, no --wide-bench)\n");
+        if (slots < 1 || slots > 16) {
+            std::fprintf(stderr, "ERROR: deepseek41 supports --slots 1..16 (got %d)\n", slots);
+            return 2;
+        }
+        if (wide_bench > 0 && slots < 2) {
+            std::fprintf(stderr, "ERROR: deepseek41 --wide-bench requires --slots 2..16 (got %d)\n", slots);
+            return 2;
+        }
+        if (slots > 1 && !draft_path.empty()) {
+            std::fprintf(stderr, "ERROR: deepseek41 --draft requires --slots 1\n");
             return 2;
         }
         if (kv_explicit && q8_kv) {

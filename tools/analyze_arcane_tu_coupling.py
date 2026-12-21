@@ -28,7 +28,7 @@ OWNERS = {
     "qwen4": ("qwen4",),
     "qwen35": ("qwen35", "ptq10"),
     "other_models": ("dense", "gemma4"),
-    "mla_moe": ("mla_moe", "deepseek41"),
+    "mla_moe": ("mla_moe", "deepseek41", "dsv41"),
     "lfm3": ("lfm3",),
     "muse": ("muse",),
 }
@@ -48,6 +48,8 @@ KNOWN = {
         "Keep the DFlash host helpers free of graph and device includes.",
     (MAIN, MAIN, MODELS + "qwen4_wide_cache_api.hpp"):
         "Keep the Qwen4 wide prefix-cache bridge header host-only (<cstdint> only).",
+    (MAIN, MAIN, MODELS + "dsv41_wide_cache_api.hpp"):
+        "Keep the DeepSeek-V4.1 wide prefix-cache bridge header host-only (<cstdint> only).",
 }
 
 # Preserve quoted include operands and protect comment markers in literals.

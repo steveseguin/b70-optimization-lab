@@ -64,6 +64,9 @@
 
 #include "platform.hpp"
 #include "dispatch_m.hpp"
+#include "prefix_lcp_tracker.hpp"
+#include <string>
+#include <vector>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -77,7 +80,6 @@
 #include "prompt_lookup.hpp"
 #include "device.hpp"
 #include "hc_glue.hpp"
-#include "prefix_lcp_tracker.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_q8p_dpas_m8.hpp"
@@ -131,11 +133,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
-#include <vector>
 #endif
 
 namespace b70 {
@@ -143,6 +143,54 @@ namespace b70 {
 namespace dsv41_graph_detail {
 
 inline constexpr int kExperts = 384, kTopK = 6, kVerifyMax = 8;
+
+inline constexpr int kMaxWideSlots = 16;
+
+inline std::string dsv41_wide_args_error(int wide_slots, const int32_t* tokens, const int32_t* slots,
+                                         const int32_t* pos_arr, int B, const std::vector<int>& slot_pos,
+                                         int max_ctx, int vocab) {
+    if (wide_slots <= 1 || wide_slots > kMaxWideSlots || B < 1 || B > wide_slots)
+        return "DeepSeek41: invalid wide batch size or slot count";
+    if (!tokens || !slots || !pos_arr || slot_pos.size() < size_t(wide_slots))
+        return "DeepSeek41: invalid wide batch buffers";
+    std::array<bool, kMaxWideSlots> seen{};
+    for (int m = 0; m < B; ++m) {
+        const int s = slots[m], p = pos_arr[m];
+        if (s < 0 || s >= wide_slots || seen[s]) return "DeepSeek41: invalid or duplicate slot";
+        seen[s] = true;
+        if (p < 0 || p >= max_ctx || (p && p != slot_pos[s])) return "DeepSeek41: invalid slot position";
+        if (tokens[m] < 0 || tokens[m] >= vocab) return "DeepSeek41: token outside vocabulary";
+    }
+    return {};
+}
+
+inline size_t dsv41_wide_lcp_target(size_t planned, size_t saved, size_t len, size_t min_tokens,
+                                    int lcp_hint, int slot_ctx, bool lcp_on) noexcept {
+    if (!lcp_on) return 0;
+    if (lcp_hint <= 0 || lcp_hint >= slot_ctx) return planned;
+    const size_t hint = size_t(lcp_hint);
+    if (hint >= min_tokens && hint >= saved && hint - saved >= PrefixLcpTracker::kMinGainTokens &&
+        hint <= len && len - hint >= PrefixLcpTracker::kMinTailTokens)
+        return std::max(planned, hint);
+    return planned;
+}
+
+inline constexpr bool dsv41_should_clear_slot_lcp_on_pos0(bool armed, size_t saved) noexcept {
+    return !(armed && saved == 0);
+}
+
+// W samples before committing its input. WC and the single-sequence sampler already include that token.
+inline void dsv41_repetition_history(std::vector<int32_t>& out, const std::vector<int32_t>& history,
+                                     int last_n, int32_t cur_tok) {
+    const bool append = cur_tok >= 0 && last_n != 0;
+    const size_t keep = last_n < 0 ? history.size() : std::min(history.size(), size_t(last_n) - size_t(append));
+    out.assign(history.end() - std::ptrdiff_t(keep), history.end());
+    if (append) out.push_back(cur_tok);
+}
+
+inline constexpr size_t dsv41_wide_cache_bytes_estimate(size_t per_slot, int wide_slots) noexcept {
+    return per_slot * size_t(wide_slots);
+}
 
 // SafeHighK (lxe/inference-optimization 95f3da63). Parse once per graph, but
 // use the currently committed mode and actual verification width on every pass.
@@ -315,6 +363,27 @@ inline void project_dense_bf16(sycl::queue& q, uint32_t type, const uint8_t* w, 
 #ifndef B70_SHARED_HOST_ONLY
 namespace b70 {
 namespace dsv41_graph_detail {
+
+struct WidePositions {
+    int32_t* dst;
+    std::array<int32_t, kMaxWideSlots> pos;
+    int B;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()() const {
+#pragma unroll
+        for (int m = 0; m < kMaxWideSlots; ++m)
+            if (m < B) dst[m] = pos[m];
+    }
+};
+
+inline void set_wide_positions(sycl::queue& q, int32_t* pos_dev, std::array<int32_t, kMaxWideSlots> pos, int B) {
+    q.single_task(WidePositions{pos_dev, pos, B});
+}
 
 inline constexpr int kLayers = 40, kVocab = 129280;
 inline constexpr int kFf = 2304, kRanks = 6, kLocalExperts = kExperts / kRanks;
@@ -1357,7 +1426,31 @@ class DeepSeek41Graph final : public ModelGraph {
 
     // ---- configuration --------------------------------------------------------------------------------------------
     ModelConfig cfg;
-    int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
+    int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk;
+    static int checked_slot_count(int n) {
+        if (n < 1 || n > dsv41_graph_detail::kMaxWideSlots)
+            throw std::invalid_argument("DeepSeek41: --slots must be in 1..16");
+        return n;
+    }
+    // Allocate the outer vectors once. The legacy single-sequence paths alias slot zero for their lifetime.
+    int wide_slots_ = 1;
+    bool wide_host_cache_on_ = env_flag("B70_DSV41_WIDE_HOST_CACHE", true);
+    int active_slot_ = 0;
+    std::vector<int> slot_pos_, slot_lcp_target_;
+    std::vector<size_t> slot_lcp_saved_;
+    std::vector<bool> slot_lcp_armed_;
+    std::vector<std::vector<int32_t>> slot_token_history_;
+    int& cur_pos = slot_pos_[0];
+
+    static constexpr int kWide = dsv41_graph_detail::kMaxWideSlots;
+    bool wide_step_active_ = false;
+    int wide_B_ = 0;
+    std::array<int32_t, kWide> wide_row_slots_{}, wide_row_pos_{};
+    std::array<size_t, kWide> wide_hist0_{};
+    std::array<dsv41_attn::CommitRange, kWide> wide_commit20_{};
+    std::array<int, kWide> wide_k_blk_{};
+    std::array<std::array<int, kWide>, dsv41_graph_detail::kLayers> wide_k_sel_{};
+    std::vector<int32_t> wide_engram_row_;
     bool explicit_max_chunk_ = false;
     int prefill_chunk_env_ = env_int("B70_DSV41_PREFILL_CHUNK", 0);
     bool vram_log_ = env_flag("B70_DSV41_VRAM_LOG", false);
@@ -1488,7 +1581,8 @@ class DeepSeek41Graph final : public ModelGraph {
     std::array<dsv41_fast::Dsv41GlobalGroupedPlan, dsv41_graph_detail::kMaxRanks> global_moe_plans_{};
 
     // ---- Engram (host) --------------------------------------------------------------------------------------------
-    std::unique_ptr<dsv41_engram::EngramHistoryState> engram_hist;
+    std::vector<std::unique_ptr<dsv41_engram::EngramHistoryState>> slot_engram_hist_;
+    std::unique_ptr<dsv41_engram::EngramHistoryState>& engram_hist = slot_engram_hist_[0];
     std::unique_ptr<dsv41_engram::DeepSeek41EngramReader> engram_reader;
     std::vector<int32_t> engram_rows;                     // [M, 2, 24]
     std::array<std::vector<int32_t>, 2> module_rows;      // [M, 24] per module
@@ -1514,7 +1608,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // Engram stores mapped IDs, the sampler can truncate its history and HostCache is optional.
     // Keep raw committed inputs even at depth zero so O lookup can change between decode steps.
     RuntimePromptLookup lookup_;
-    std::vector<int32_t> lookup_hist_;
+    std::vector<int32_t>& lookup_hist_ = slot_token_history_[0];
     int lookup_draft_k_ = 0;
     bool copy_first_ = false;
 
@@ -1644,12 +1738,16 @@ class DeepSeek41Graph final : public ModelGraph {
     size_t packed_head_bytes_ = 0;
     DevWeight raw_head_;
     float* output_norm = nullptr;
-    std::array<dsv41_attn::RawWindowCache, dsv41_graph_detail::kLayers> windows{};
-    std::array<dsv41_attn::CompressedSourceCache, dsv41_graph_detail::kLayers> sources{};  // KV sources only
-    // Source-20 mirrors, slot i on mirror_ranks_[i] (ranks 4, 5 on EP6).
-    std::array<dsv41_attn::CompressedSourceCache, dsv41_graph_detail::kMaxRanks> mirrors{};
-    std::array<bool, dsv41_graph_detail::kLayers> window_live{}, source_live{};
-    std::array<bool, dsv41_graph_detail::kMaxRanks> mirror_live{};
+    using Windows = std::array<dsv41_attn::RawWindowCache, dsv41_graph_detail::kLayers>;
+    using Sources = std::array<dsv41_attn::CompressedSourceCache, dsv41_graph_detail::kLayers>;
+    using Mirrors = std::array<dsv41_attn::CompressedSourceCache, dsv41_graph_detail::kMaxRanks>;
+    std::vector<Windows> slot_windows_;
+    std::vector<Sources> slot_sources_;
+    std::vector<Mirrors> slot_mirrors_;
+    std::vector<std::array<bool, dsv41_graph_detail::kLayers>> slot_window_live_, slot_source_live_;
+    std::vector<std::array<bool, dsv41_graph_detail::kMaxRanks>> slot_mirror_live_;
+    Windows& windows = slot_windows_[0];
+    Sources& sources = slot_sources_[0];
     std::array<int32_t*, dsv41_graph_detail::kLayers> topk_rows{};  // [M, 512] on the source's owner
     std::array<int, dsv41_graph_detail::kLayers> k_sel{};
     int last_k_blk = 0;
@@ -1762,14 +1860,13 @@ class DeepSeek41Graph final : public ModelGraph {
     // =================================================================================================================
     // Configuration
     // =================================================================================================================
-    void validate_and_plan(const GGUFFile& g, size_t n_cards, bool use_q8_kv, int num_slots) {
+    void validate_and_plan(const GGUFFile& g, size_t n_cards, bool use_q8_kv) {
         using namespace dsv41_graph_detail;
         const std::string p = "deepseek41.";
         if (cfg.arch != "deepseek41") throw std::invalid_argument("DeepSeek41: architecture is " + cfg.arch);
         if (n_cards < 1 || n_cards > size_t(kMaxRanks))
             throw std::invalid_argument("DeepSeek41 runs on 1..8 cards (--cards 0,1,...), got " +
                                         std::to_string(n_cards));
-        if (num_slots != 1) throw std::invalid_argument("DeepSeek41 runs one sequence slot (--slots 1)");
         if (use_q8_kv) throw std::invalid_argument("DeepSeek41 requires FP16 KV (no --kv q8_0)");
         if (cfg.n_layers != kLayers || cfg.nextn_predict_layers != 0 || cfg.n_embd != kEmbd ||
             cfg.n_heads != kHeads || cfg.head_dim != kHeadDim || cfg.rope_dim != kRope || cfg.vocab_size != kVocab ||
@@ -2677,7 +2774,7 @@ class DeepSeek41Graph final : public ModelGraph {
         rk.scratch_comp = F(M * kHeadDim);    // a chunk of M tokens completes at most M rows
         rk.scratch_ik = F(M * kIdxDim);
         rk.scratch_pos = I(M);
-        rk.tree_pos_dev = I(kVerifyMax);
+        rk.tree_pos_dev = I(std::max(kVerifyMax, wide_slots_));
         rk.iq = F(M * kIdxQ);
         rk.iw = F(M * kIdxHeads);
         if (holds_cand(r)) rk.cand = I(M * kCandTopKBlocks);
@@ -2762,10 +2859,11 @@ class DeepSeek41Graph final : public ModelGraph {
         }
         if (r == head_rank_) {
             // Lookup can be enabled after load. Budget logits and rollback buffers in the same preflight.
-            const size_t rows = std::min(M, size_t(kVerifyMax));
+            const size_t head_cap = std::max(size_t(kVerifyMax), size_t(wide_slots_));
+            const size_t rows = std::min(M, head_cap);
             rk.head_in = F(rows * kEmbd);
             rk.logits = F(rows * kVocab);
-            rk.argmax = I(16);
+            rk.argmax = I(std::max(16, wide_slots_));
         }
         for (const Block& bl : blocks) {
             if (bl.owner != r || !bl.topk_source) continue;
@@ -2811,8 +2909,8 @@ class DeepSeek41Graph final : public ModelGraph {
 
     void init_prompt_lookup() {
         copy_first_ = dspark_on() && env_flag("B70_DSV41_COPY_FIRST", false);
+        lookup_hist_.reserve(size_t(max_ctx));  // also the committed slot-zero history
         if (dspark_on() && !copy_first_) return;
-        lookup_hist_.reserve(size_t(max_ctx));
         if (!dspark_on())
             lookup_draft_k_ = std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, dsv41_graph_detail::kLinearVerifyMax - 1);
         lookup_.configure(copy_first_ ? dspark_verify_cap_ : lookup_draft_k_, 3, max_ctx);
@@ -2821,16 +2919,20 @@ class DeepSeek41Graph final : public ModelGraph {
     // Track A caches and the EP6 exchange region, estimated for the preflight (both are allocated outside alloc_dev).
     size_t cache_and_comm_estimate(int r) const {
         using namespace dsv41_graph_detail;
-        size_t b = 0;
+        // Match RawWindowCache::init and CompressedSourceCache::init, including odd contexts.
+        const auto source_bytes = [&](int ratio) {
+            const size_t rows = (size_t(max_ctx) + ratio - 1) / ratio;
+            return rows * dsv41_attn::kCompRowHalfs * sizeof(sycl::half) +
+                   (ratio == 2 ? 2 * kHeadDim * sizeof(float) : 0);
+        };
+        size_t per_slot = 0;
         for (const Block& bl : blocks) {
             if (bl.owner != r) continue;
-            b += size_t(kSwa) * kHeadDim * sizeof(sycl::half) * 2;
-            if (bl.kv_source)
-                b += (size_t(max_ctx) / size_t(bl.ratio) + 1) * (kHeadDim + kIdxDim) * sizeof(sycl::half) +
-                     4 * size_t(bl.ratio) * kHeadDim * sizeof(float);
+            per_slot += size_t(kSwa) * kHeadDim * sizeof(sycl::half);
+            if (bl.kv_source) per_slot += source_bytes(bl.ratio);
         }
-        if (mirror_slot_of_rank_[size_t(r)] >= 0)
-            b += (size_t(max_ctx) + 1) * (kHeadDim + kIdxDim) * sizeof(sycl::half);
+        if (mirror_slot_of_rank_[size_t(r)] >= 0) per_slot += source_bytes(blocks[kCandSource].ratio);
+        size_t b = dsv41_wide_cache_bytes_estimate(per_slot, wide_slots_);
         const size_t M = size_t(max_chunk), hit = size_t(kTopK) * M * kEmbd * sizeof(float);
         // Budget staged receive phases until the communicator verifies all 30 imports.
         b += 2 * (2 * M * kEmbd * sizeof(float) + M * kStream * sizeof(float) + M * kHc * sizeof(float) + 3 * hit +
@@ -2887,23 +2989,25 @@ class DeepSeek41Graph final : public ModelGraph {
 
     void init_caches() {
         using namespace dsv41_graph_detail;
-        // Track A's init() zeroes what it allocates (ring, rows, pending pair state).
-        for (const Block& bl : blocks) {
-            const size_t il = size_t(bl.il), r = size_t(bl.owner);
-            auto& q = devs[r].q;
-            windows[il].init(q);
-            window_live[il] = true;
-            ranks[r].extra_vram += windows[il].vram_bytes;
-            if (!bl.kv_source) continue;
-            sources[il].init(q, bl.ratio, max_ctx);
-            source_live[il] = true;
-            ranks[r].extra_vram += sources[il].vram_bytes;
-        }
-        for (size_t i = 0; i < mirror_ranks_.size(); ++i) {
-            const size_t r = size_t(mirror_ranks_[i]);
-            mirrors[i].init(devs[r].q, blocks[kCandSource].ratio, max_ctx);
-            mirror_live[i] = true;
-            ranks[r].extra_vram += mirrors[i].vram_bytes;
+        for (int s = 0; s < wide_slots_; ++s) {
+            // Track A's init() zeroes what it allocates (ring, rows, pending pair state).
+            for (const Block& bl : blocks) {
+                const size_t il = size_t(bl.il), r = size_t(bl.owner);
+                auto& q = devs[r].q;
+                slot_windows_[s][il].init(q);
+                slot_window_live_[s][il] = true;
+                ranks[r].extra_vram += slot_windows_[s][il].vram_bytes;
+                if (!bl.kv_source) continue;
+                slot_sources_[s][il].init(q, bl.ratio, max_ctx);
+                slot_source_live_[s][il] = true;
+                ranks[r].extra_vram += slot_sources_[s][il].vram_bytes;
+            }
+            for (size_t i = 0; i < mirror_ranks_.size(); ++i) {
+                const size_t r = size_t(mirror_ranks_[i]);
+                slot_mirrors_[s][i].init(devs[r].q, blocks[kCandSource].ratio, max_ctx);
+                slot_mirror_live_[s][i] = true;
+                ranks[r].extra_vram += slot_mirrors_[s][i].vram_bytes;
+            }
         }
         for (auto& d : devs) d.q.wait_and_throw();
     }
@@ -2935,17 +3039,20 @@ class DeepSeek41Graph final : public ModelGraph {
             off.pinned_bounce.clear();
         }
         if (n_ranks_ > 0 && devs.size() == size_t(n_ranks_)) {
-            for (const Block& bl : blocks) {
-                auto& q = devs[size_t(bl.owner)].q;
-                if (window_live[bl.il]) windows[bl.il].free(q);
-                if (source_live[bl.il]) sources[bl.il].free(q);
-                window_live[bl.il] = source_live[bl.il] = false;
-            }
-            for (size_t i = 0; i < mirror_ranks_.size(); ++i)
-                if (mirror_live[i]) {
-                    mirrors[i].free(devs[size_t(mirror_ranks_[i])].q);
-                    mirror_live[i] = false;
+            for (int s = 0; s < wide_slots_; ++s) {
+                for (const Block& bl : blocks) {
+                    auto& q = devs[size_t(bl.owner)].q;
+                    if (slot_window_live_[s][bl.il]) slot_windows_[s][bl.il].free(q);
+                    if (slot_source_live_[s][bl.il]) slot_sources_[s][bl.il].free(q);
+                    slot_window_live_[s][bl.il] = slot_source_live_[s][bl.il] = false;
                 }
+                for (size_t i = 0; i < mirror_ranks_.size(); ++i)
+                    if (slot_mirror_live_[s][i]) {
+                        slot_mirrors_[s][i].free(devs[size_t(mirror_ranks_[i])].q);
+                        slot_mirror_live_[s][i] = false;
+                    }
+            }
+            for (auto& rk : ranks) rk.extra_vram = 0;
         }
         try { engram_reader.reset(); } catch (...) {}
         tok_embd_host_ = {};
@@ -3466,6 +3573,7 @@ class DeepSeek41Graph final : public ModelGraph {
             placements_.fill(dsv41_ep::make_identity_placement());
         }
         if (const char* path = std::getenv("B70_DSV41_SERIAL_TRACE"); path && *path) {
+            if (wide_slots_ > 1) throw std::invalid_argument("DeepSeek41: serial tracing requires --slots 1");
             if (dspark_header_ || lookup_draft_k_)
                 throw std::invalid_argument("DeepSeek41: serial tracing requires target-only decoding");
             serial_trace_.reset(std::fopen(path, "wbx"));
@@ -3616,7 +3724,8 @@ class DeepSeek41Graph final : public ModelGraph {
                 ? std::filesystem::path(ple_ti->file_ptr->path)
                 : std::filesystem::path{};
         auto em = dsv41_engram::EngramModel::open(gguf.file.path, shard6_override);
-        engram_hist = std::make_unique<dsv41_engram::EngramHistoryState>(em.metadata);
+        for (auto& hist : slot_engram_hist_)
+            hist = std::make_unique<dsv41_engram::EngramHistoryState>(em.metadata);
         const auto clamps = dsv41_engram::load_swiglu_clamp_limits(gguf.file.path, size_t(kLayers));
         for (int il = 0; il < kLayers; ++il) {
             const float e = clamps.exp[size_t(il)], s = clamps.shexp[size_t(il)];
@@ -3691,7 +3800,7 @@ class DeepSeek41Graph final : public ModelGraph {
         host_w.resize(M * kTopK);
         host_route_packet.resize(dsv41_ep::ep6_router_packet_bytes(M * kTopK));
         if (pinned_readback_) {
-            const size_t bytes = std::max(host_route_packet.size(), size_t(kVerifyMax) * sizeof(int32_t));
+            const size_t bytes = std::max(host_route_packet.size(), size_t(std::max(kVerifyMax, wide_slots_)) * sizeof(int32_t));
             const size_t aligned = (bytes + 3) & ~size_t(3);
             for (size_t r = 0; r < devs.size(); ++r) {
                 auto& q = devs[r].q;
@@ -3767,13 +3876,17 @@ class DeepSeek41Graph final : public ModelGraph {
                      dspark ? int(dspark->fast_dense_enabled()) : 0,
                      int(ddtree_ && dspark), int(ddtree_env_override_ < 0), double(ddtree_max_conf_),
                      double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()), int(tier2_slice_par_));
-        hc.init("DeepSeek41", 1);
+        hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
 public:
     DeepSeek41Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots,
                     std::optional<QualityMode> initial_mode = std::nullopt)
-        : cfg(gguf.cfg) {
+        : cfg(gguf.cfg), wide_slots_(checked_slot_count(num_slots)),
+          slot_pos_(wide_slots_), slot_lcp_target_(wide_slots_), slot_lcp_saved_(wide_slots_),
+          slot_lcp_armed_(wide_slots_), slot_token_history_(wide_slots_), slot_engram_hist_(wide_slots_),
+          slot_windows_(wide_slots_), slot_sources_(wide_slots_), slot_mirrors_(wide_slots_),
+          slot_window_live_(wide_slots_), slot_source_live_(wide_slots_), slot_mirror_live_(wide_slots_) {
         using namespace dsv41_graph_detail;
         // Issue #505: resolve the EP transport first, with the b70_engine preflight's resolver (b70_engine exports an
         // explicit --p2p / --no-p2p as B70_TP_P2P + B70_DSV41_EP_P2P), so a typo fails before any rank buffer,
@@ -3787,14 +3900,14 @@ public:
             (void)dsv41_attn::dpas_detail::resolve_variant(
                 static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_), 1);
         }
-        validate_and_plan(gguf, cards.size(), use_q8_kv, num_slots);
+        validate_and_plan(gguf, cards.size(), use_q8_kv);
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         if (max_ctx <= 0) throw std::invalid_argument("DeepSeek41: invalid context limit");
         const char* mc_env = std::getenv("B70_DSV41_MAX_CHUNK");
         explicit_max_chunk_ = mc_env && *mc_env != '\0';
         // Preserve the 512-row cap everywhere except an explicit EP2/4 cold-offload trial.
         const char* xeh = std::getenv("B70_DSV41_XEH_PATH");
-        row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
+        row_invariant = wide_slots_ > 1 || env_flag("B70_DSV41_ROW_INVARIANT", true);
         const char* load = std::getenv("B70_DSV41_XEH_LOAD");
         const char* save = std::getenv("B70_DSV41_XEH_SAVE");
         const bool wide = (cards.size() == 2 || cards.size() == 4) && xeh && std::string_view(xeh) == "off" &&
@@ -3802,7 +3915,10 @@ public:
                           initial_mode.value_or(QualityMode::Lossless) == QualityMode::Lossless &&
                           row_invariant && env_flag("B70_DSV41_OFFLOAD_WIDE", false);
         max_chunk = std::clamp(env_int("B70_DSV41_MAX_CHUNK", kDefaultChunk), 1, wide ? kMaxChunk : kDefaultChunk);
-        max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
+        max_chunk = std::min({std::max(max_chunk, wide_slots_), max_ctx,
+                              int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
+        if (wide_slots_ > 1 && max_chunk < wide_slots_)
+            throw std::invalid_argument("DeepSeek41: context too small for --slots");
         lossless_dual_shexp_ = env_flag("B70_DSV41_LOSSLESS_DUAL_SHEXP", true);
         balanced_fused_hits = env_flag("B70_DSV41_BALANCED_FUSED_HITS", true);
         balanced_moe_dpas_ = env_flag("B70_DSV41_BALANCED_MOE_DPAS", true);
@@ -3817,6 +3933,7 @@ public:
         packed_router_readback = env_flag("B70_DSV41_PACKED_ROUTER_READBACK", true);
         // DSpark: validate the whole draft file before any target weight is read.
         if (const char* draft = std::getenv("B70_DSV41_DSPARK_DRAFT"); draft && *draft) {
+            if (wide_slots_ > 1) throw std::invalid_argument("DeepSeek41: DSpark --draft requires --slots 1");
             dspark_k_ = env_int("B70_DSV41_DSPARK_K", DeepSeek41DsparkDrafter::kBlockMax);
             if (dspark_k_ < 1 || dspark_k_ > DeepSeek41DsparkDrafter::kBlockMax)
                 throw std::invalid_argument("DeepSeek41: B70_DSV41_DSPARK_K must be 1..5, got " +
@@ -3848,7 +3965,7 @@ public:
             // context.
             max_chunk = std::max(max_chunk, kVerifyMax);
         }
-        init_prompt_lookup();
+        if (wide_slots_ == 1) init_prompt_lookup();
         try {
             construct(gguf, cards, initial_mode);
         } catch (...) {
@@ -4435,10 +4552,17 @@ private:
 
     void start_engram(const int32_t* tokens, int M) {
         using namespace dsv41_graph_detail;
-        if (verify_tree_active_)
+        if (wide_step_active_) {
+            constexpr size_t stride = 2 * kEngramCols;
+            engram_rows.resize(size_t(M) * stride);
+            for (int m = 0; m < M; ++m) {
+                slot_engram_hist_[wide_row_slots_[m]]->push_batch(tokens + m, nullptr, 1, wide_engram_row_);
+                std::copy_n(wide_engram_row_.data(), stride, engram_rows.data() + size_t(m) * stride);
+            }
+        } else if (verify_tree_active_)
             engram_hist->push_tree(tokens, verify_tree_proposal_.parent_idx, size_t(M), engram_rows);
         else
-            engram_hist->push_batch(tokens, nullptr, size_t(M), engram_rows);  // [M, 2, 24]
+            slot_engram_hist_[active_slot_]->push_batch(tokens, nullptr, size_t(M), engram_rows);  // [M, 2, 24]
         for (size_t e = 0; e < 2; ++e) {
             auto& rows = module_rows[e];
             rows.resize(size_t(M) * kEngramCols);
@@ -4520,9 +4644,9 @@ private:
                                           kEmbd, rms_eps);
     }
 
-    const sycl::half* comp_rows_for(const Block& b) const {
-        if (blocks[size_t(b.kv_src)].owner == b.owner) return sources[size_t(b.kv_src)].rows_f16;
-        return mirrors[size_t(mirror_slot_of_rank_[size_t(b.owner)])].rows_f16;  // validated at load
+    const sycl::half* comp_rows_for_slot(const Block& b, int slot) const {
+        if (blocks[size_t(b.kv_src)].owner == b.owner) return slot_sources_[slot][size_t(b.kv_src)].rows_f16;
+        return slot_mirrors_[slot][size_t(mirror_slot_of_rank_[size_t(b.owner)])].rows_f16;  // validated at load
     }
 
     const sycl::half* tree_comp_for(const Block& b) const {
@@ -4566,8 +4690,19 @@ private:
                 rms_eps, rk.scratch_comp, rk.scratch_ik, rk.scratch_pos, idx_k, tree_comp_f16[size_t(b.il)]);
             return;
         }
+        if (wide_step_active_) {
+            for (int m = 0; m < M; ++m) {
+                const size_t off = size_t(m) * kHeadDim;
+                const auto cr = dsv41_attn::commit_compressed_source(
+                    q, slot_sources_[wide_row_slots_[m]][b.il], rk.state_kv + off, gate ? gate + off : nullptr,
+                    b.comp_norm, b.idx_k_norm, wide_row_pos_[m], 1, rms_eps,
+                    rk.scratch_comp, rk.scratch_ik, rk.scratch_pos, idx_k);
+                if (b.cand_source) wide_commit20_[m] = cr;
+            }
+            return;
+        }
         const dsv41_attn::CommitRange cr = dsv41_attn::commit_compressed_source(
-            q, sources[size_t(b.il)], rk.state_kv, gate, b.comp_norm, b.idx_k_norm, pos0, M, rms_eps,
+            q, slot_sources_[active_slot_][b.il], rk.state_kv, gate, b.comp_norm, b.idx_k_norm, pos0, M, rms_eps,
             rk.scratch_comp, rk.scratch_ik, rk.scratch_pos, idx_k);
         if (b.cand_source) last_commit20 = cr;
     }
@@ -4580,17 +4715,52 @@ private:
         dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora, nullptr, fast_f32_matmul_,
                                       fast_f32_gemm_, f32_dpas, f32_dpas_slm_);
         dsv41_attn::rope_last64_inplace_f32(
-            q, rk.iq, pos0, verify_tree_active_ ? rk.tree_pos_dev : nullptr, M, kIdxHeads, kIdxDim, b.ratio, true,
+            q, rk.iq, pos0, (verify_tree_active_ || wide_step_active_) ? rk.tree_pos_dev : nullptr, M, kIdxHeads, kIdxDim, b.ratio, true,
             fast_rope_);
         dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd, nullptr, fast_f32_matmul_,
                                       fast_f32_gemm_, f32_dpas, f32_dpas_slm_);
         dsv41_attn::scale_f32(q, rk.iw, size_t(M) * kIdxHeads, 1.0f / std::sqrt(float(kIdxDim * kIdxHeads)));
         const bool pick = b.cand_source;
+        if (wide_step_active_) {
+            bool any_candidates = false;
+            for (int m = 0; m < M; ++m) {
+                const int s = wide_row_slots_[m];
+                const bool use = !pick && b.il > kCandSource && wide_k_blk_[m] > 0;
+                int32_t* cand = (pick || use) ? rk.cand + size_t(m) * kCandTopKBlocks : nullptr;
+                int k_blk_out = 0, ks = 0;
+                dsv41_attn::select_lightning_topk(
+                    q, comp_rows_for_slot(b, s), rk.iq + size_t(m) * kIdxQ, rk.iw + size_t(m) * kIdxHeads,
+                    wide_row_pos_[m], 1, b.ratio, pick, use ? cand : nullptr, use ? wide_k_blk_[m] : 0,
+                    pick ? cand : nullptr, k_blk_out, topk_rows[b.il] + size_t(m) * kTopKRows, ks,
+                    rk.sel_scores, rk.sel_cap, rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks,
+                    fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_);
+                if (ks < 0 || ks > kTopKRows || k_blk_out < 0 || k_blk_out > kCandTopKBlocks)
+                    throw std::runtime_error("DeepSeek41: invalid wide lightning selection width");
+                wide_k_sel_[b.il][m] = ks;
+                if (pick) {
+                    wide_k_blk_[m] = k_blk_out;
+                    any_candidates |= k_blk_out > 0;
+                }
+            }
+            if (!pick) return;
+            for (int m = 0; m < M; ++m) {
+                const int s = wide_row_slots_[m];
+                const auto cr = wide_commit20_[m];
+                if (cr.num_rows)
+                    mirror_source20(slot_sources_[s][b.il].rows_f16, mirror_rows_for_slot(s),
+                                    cr.first_row, cr.num_rows, nullptr, 0);
+            }
+            // EP6 validates row pointers even for a candidate-only transfer. Each consumer uses its own width.
+            if (any_candidates)
+                mirror_source20(slot_sources_[0][b.il].rows_f16, mirror_rows_for_slot(0),
+                                0, 0, rk.cand, M * kCandTopKBlocks);
+            return;
+        }
         const bool use = !pick && b.il > kCandSource && last_k_blk > 0;  // level two: score inside source 20's blocks
         int k_blk_out = 0, ks = 0;
         if (verify_tree_active_) {
             dsv41_attn::select_lightning_topk_tree(
-                q, comp_rows_for(b), tree_comp_for(b), rk.iq, rk.iw, pos0, verify_tree_mask_, b.ratio, pick,
+                q, comp_rows_for_slot(b, active_slot_), tree_comp_for(b), rk.iq, rk.iw, pos0, verify_tree_mask_, b.ratio, pick,
                 use ? rk.cand : nullptr, use ? last_k_blk : 0, pick ? rk.cand : nullptr,
                 k_blk_out, topk_rows[size_t(b.il)], ks, rk.sel_scores, rk.sel_cap, rk.sel_idx, rk.sel_cap,
                 kTopKRows, kCandBlock, kCandTopKBlocks);
@@ -4604,7 +4774,7 @@ private:
                             k_blk_out > 0 ? rk.cand : nullptr, M * k_blk_out);
             return;
         }
-        dsv41_attn::select_lightning_topk(q, comp_rows_for(b), rk.iq, rk.iw, pos0, M, b.ratio, pick,
+        dsv41_attn::select_lightning_topk(q, comp_rows_for_slot(b, active_slot_), rk.iq, rk.iw, pos0, M, b.ratio, pick,
                                           use ? rk.cand : nullptr, use ? last_k_blk : 0, pick ? rk.cand : nullptr,
                                           k_blk_out, topk_rows[size_t(b.il)], ks, rk.sel_scores, rk.sel_cap,
                                           rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks,
@@ -4617,7 +4787,8 @@ private:
         last_k_blk = k_blk_out;
         // Newly committed source-20 rows and this chunk's candidate blocks go to the mirrors on ranks 4 and 5.
         if (last_commit20.num_rows > 0 || k_blk_out > 0)
-            mirror_source20(sources[size_t(b.il)].rows_f16, mirror_rows(), last_commit20.first_row,
+            mirror_source20(slot_sources_[active_slot_][b.il].rows_f16, mirror_rows_for_slot(active_slot_),
+                            last_commit20.first_row,
                             last_commit20.num_rows, rk.cand, M * k_blk_out);
     }
 
@@ -4785,12 +4956,12 @@ private:
         const bool qb_q5k = can_project_q5k(b.wq_b, M);
         const bool qb_q6k = can_project_q6k_v6(q, b.wq_b, rk.q5k_hf, rk.q, M);
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
-        const bool wqb_rope_eligible = balanced_mode_ && q5k_prefill_v6_ && q5k_wqb_rope_v6_ &&
+        const bool wqb_rope_eligible = !wide_step_active_ && balanced_mode_ && q5k_prefill_v6_ && q5k_wqb_rope_v6_ &&
             qb_q5k && !verify_mode_on() && b.wq_b.K == kQLora && b.wq_b.N == kQDim &&
             b.wq_b.row_bytes == ggml_row_bytes(GGML_Q5_K, kQLora) && dsv41_qkv_v6::cfg_wqb_rope(M) != 0 &&
             dsv41_qkv_v6::valid_rope_args(pos0, M, b.ratio) && q.is_in_order() &&
             dsv41_qkv_v6::valid_wqb_rope_io(b.wq_b.ptr, rk.q5k_hf, rk.q, rk.cat, M);
-        const bool wqb_rope_q6k_eligible = balanced_mode_ && q6k_prefill_v6_ && q6k_wqb_rope_v6_ &&
+        const bool wqb_rope_q6k_eligible = !wide_step_active_ && balanced_mode_ && q6k_prefill_v6_ && q6k_wqb_rope_v6_ &&
             qb_q6k && !verify_mode_on() && b.wq_b.K == kQLora && b.wq_b.N == kQDim &&
             dsv41_q6k_qkv_v6::cfg_wqb_rope(M) != 0 &&
             dsv41_q6k_qkv_v6::valid_rope_args(pos0, M, b.ratio) && q.is_in_order() &&
@@ -4807,7 +4978,7 @@ private:
         constexpr bool qb_v6_only = false;
 #endif
         auto* qr_p = (fast_q8p(M) && balanced_moe_dpas_ && !pack_q5k && !pack_q6k) ? p_cur_hf : p;
-        const bool wqb_q8p_pf_rope = !verify_tree_active_ && q8p_pf_fast_ && qr_p && b.wq_b.type == GGML_Q8_0_P &&
+        const bool wqb_q8p_pf_rope = !wide_step_active_ && !verify_tree_active_ && q8p_pf_fast_ && qr_p && b.wq_b.type == GGML_Q8_0_P &&
             dsv41_q8p_pf::can_launch_q8p_fp16_wqb_rope(
                 q, b.wq_b.ptr, qr_p, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K);
         const bool wqb_q8p_half = !wqb_q8p_pf_rope && qr_p && can_project_half(b.wq_b, qr_p, rk.q, M);
@@ -4815,7 +4986,7 @@ private:
                           : ((q8p_pf_fast_ && (wqb_q8p_pf_rope || wqb_q8p_half)) ? qr_p : nullptr);
         auto* qr_sx_out = (qb_q5k && !qb_v6_only) ? rk.q5k_sx : nullptr;
         // Wave-22E: a DDTree verify passes the node positions (pos0 + depth[m]) to the fused RoPE kernels.
-        const int32_t* tree_pos = verify_tree_active_ ? rk.tree_pos_dev : nullptr;
+        const int32_t* tree_pos = (verify_tree_active_ || wide_step_active_) ? rk.tree_pos_dev : nullptr;
         const bool qkv_fused = qkv_norm_rope_fuse_ && kv_done &&
             dsv41_attn::detail::valid_qkv_norm_rope_io(
                 rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio, rms_eps, qr_hf_out, qr_sx_out,
@@ -4903,7 +5074,7 @@ private:
             select_topk(b, M, pos0);
             profile_end(q, bp_.select_topk_s);
         }
-        const sycl::half* comp = b.ratio ? comp_rows_for(b) : nullptr;
+        const sycl::half* comp = b.ratio ? comp_rows_for_slot(b, active_slot_) : nullptr;
         const int32_t* topk = b.ratio ? topk_rows[size_t(b.topk_src)] : nullptr;
         const int ks = b.ratio ? k_sel[size_t(b.topk_src)] : 0;
         if (verify_rows_ > 1 && !verify_tree_active_)
@@ -4926,14 +5097,35 @@ private:
         const bool tree_dpas = verify_tree_active_ && bal_mla_dpas && ddtree_dpas_ &&
                                dsv41_attn::dpas_detail::tree_dpas_supported(
                                    dsv41_attn::dpas_detail::resolve_variant(mla_variant, M));
-        if (tree_dpas) {
+        if (wide_step_active_) {
+            // Only the attention operation is per sequence. Keep FP32 output contiguous for the batched wo.
+            for (int m = 0; m < M; ++m) {
+                const int s = wide_row_slots_[m], p = wide_row_pos_[m];
+                auto& win = slot_windows_[s][b.il];
+                const auto* rows = b.ratio ? comp_rows_for_slot(b, s) : nullptr;
+                const auto* selected = topk ? topk + size_t(m) * kTopKRows : nullptr;
+                const int count = b.ratio ? wide_k_sel_[b.topk_src][m] : 0;
+                auto* query = rk.q + size_t(m) * kQDim;
+                auto* kv = rk.kv + size_t(m) * kHeadDim;
+                auto* out = rk.attn + size_t(m) * kQDim;
+                if (bal_mla_dpas)
+                    dsv41_attn::attend_and_update_window_dpas(
+                        q, win, query, kv, b.attn_sinks, rows, selected, count, p, 1, b.ratio,
+                        rk.win_scratch, out, mla_variant, nullptr, nullptr, &rk.mla_splitk_ws, mla_splitk_);
+                else
+                    dsv41_attn::attend_and_update_window_tiled(
+                        q, win, query, kv, b.attn_sinks, rows, selected, count, p, 1, b.ratio,
+                        rk.win_scratch, out, lossless_mla_hgroup_ && !dense_xmx_packed_ && row_invariant,
+                        fast_rope_, lossless_fuse_derope_);
+            }
+        } else if (tree_dpas) {
             const sycl::half* tree_comp = b.ratio ? tree_comp_for(b) : nullptr;
             mla_packed = pick_mla_packed();
             auto* packed_hf = mla_packed ? reinterpret_cast<sycl::half*>(rk.attn) : nullptr;
             float* packed_sx = mla_packed ? (rk.attn + size_t(M) * (kQDim / 2)) : nullptr;
             // Split-K S = min(8, 64 / M, tiles / 4) is the linear verify's for every M <= 8.
             dsv41_attn::attend_window_tree_dpas(
-                q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, verify_tree_mask_, b.ratio,
+                q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, verify_tree_mask_, b.ratio,
                 rk.win_scratch, tree_win_f16[size_t(b.il)], mla_packed ? nullptr : rk.attn, mla_variant, packed_hf,
                 packed_sx, &rk.mla_splitk_ws, mla_splitk_, tree_comp);
         } else if (verify_tree_active_) {
@@ -4941,7 +5133,7 @@ private:
             const int fuse_max =
                 balanced_mode_ ? dsv41_attn::kTreeFuseDeropeMaxM : (lossless_fuse_derope_ ? kVerifyMax : 0);
             dsv41_attn::attend_window_tree(
-                q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, verify_tree_mask_,
+                q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, verify_tree_mask_,
                 b.ratio, tree_win_f16[size_t(b.il)], rk.attn, fuse_max, tree_comp);
         } else if (bal_mla_dpas) {
             const auto variant = mla_variant;
@@ -4952,18 +5144,18 @@ private:
             const bool qtile_done = mla_packed && mla_qtile_ && !mla_h64_split_ &&
                                     (M == 256 || M == 512) && verify_rows_ == 0 &&
                                     dsv41_attn::attend_and_update_window_qtile(
-                                        q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M,
+                                        q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M,
                                         b.ratio, rk.win_scratch, packed_hf, packed_sx,
                                         dsv41_attn::qtile_detail::QTileArm::QM8_BLOCK);
             if (!qtile_done) {
                 dsv41_attn::attend_and_update_window_dpas(
-                    q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
+                    q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
                     rk.win_scratch, mla_packed ? nullptr : rk.attn, variant, packed_hf, packed_sx,
                     &rk.mla_splitk_ws, use_splitk);
             }
         } else {
             dsv41_attn::attend_and_update_window_tiled(
-                q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
+                q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
                 rk.win_scratch, rk.attn, lossless_mla_hgroup_ && !dense_xmx_packed_ && row_invariant && verify_rows_ == 0,
                 fast_rope_, lossless_fuse_derope_);
         }
@@ -6175,9 +6367,9 @@ private:
             dsts.push_back({mirror_ranks_[i], dst_rows[i], cand_src ? ranks[size_t(mirror_ranks_[i])].cand : nullptr});
         epn_comm_->mirror_kv_source(kv20_rank_, src, cand_src, dsts, row_off, n_rows, cand_src ? cand_elems : 0);
     }
-    std::array<sycl::half*, dsv41_graph_detail::kMaxRanks> mirror_rows() const {
+    std::array<sycl::half*, dsv41_graph_detail::kMaxRanks> mirror_rows_for_slot(int slot) const {
         std::array<sycl::half*, dsv41_graph_detail::kMaxRanks> rows{};
-        for (size_t i = 0; i < rows.size(); ++i) rows[i] = mirrors[i].rows_f16;
+        for (size_t i = 0; i < rows.size(); ++i) rows[i] = slot_mirrors_[slot][i].rows_f16;
         return rows;
     }
 
@@ -6277,7 +6469,7 @@ private:
     }
 
     // Sampled / JSON-masked pick from logits row `row` (absolute position pos). A verify row passes its plan row.
-    int32_t sample_row(int row, int pos, const JsonVerifyPlan* plan) {
+    int32_t sample_row(int row, int pos, const JsonVerifyPlan* plan, int slot = -1, int32_t cur_tok = -1) {
         using namespace dsv41_graph_detail;
         const int hr = head_rank_;
         auto& q = devs[size_t(hr)].q;
@@ -6286,9 +6478,8 @@ private:
         auto& h = sample_histories_.front();
         h.clear();
         if (sampling_.has_rep()) {
-            const int n = sampling_.repetition_last_n;
-            const size_t keep = n < 0 ? sampling_history.size() : std::min(sampling_history.size(), size_t(n));
-            h.assign(sampling_history.end() - std::ptrdiff_t(keep), sampling_history.end());
+            const auto& hist = slot < 0 ? sampling_history : slot_token_history_[slot];
+            dsv41_repetition_history(h, hist, sampling_.repetition_last_n, cur_tok);
         }
         const uint64_t position = uint64_t(pos);
         uint32_t pick = sampler::kNoToken;
@@ -6298,7 +6489,7 @@ private:
     }
 
     void read_tokens(int hr, int32_t* dst, const int32_t* src, int M) {
-        if (M < 1 || M > dsv41_graph_detail::kVerifyMax)
+        if (M < 1 || M > std::max(dsv41_graph_detail::kVerifyMax, wide_slots_))
             throw std::invalid_argument("DeepSeek41: invalid chosen-token count");
         auto& q = devs[size_t(hr)].q;
         const size_t bytes = size_t(M) * sizeof(int32_t);
@@ -6320,7 +6511,18 @@ private:
         return sample_row(0, pos, nullptr);
     }
 
+    int32_t sample_row_slot(int row, int pos, int slot, int32_t cur_tok) {
+        return sample_row(row, pos, nullptr, slot, cur_tok);
+    }
+
+    int32_t select_token_slot(int slot, int pos) {
+        return logits_selection_active() ? sample_row(0, pos, nullptr, slot) : select_token(pos);
+    }
+
     void check_chunk(const int32_t* tokens, int M) const {
+#ifndef B70_SHARED_HOST_ONLY
+        if (wide_slots_ > 1) throw std::invalid_argument("DeepSeek41: use WC or W for multiple slots");
+#endif
         using namespace dsv41_graph_detail;
         if (!dense_layout_valid_)
             throw std::runtime_error("DeepSeek41: dense-projection layout is unknown after a failed XMX repack; "
@@ -6361,13 +6563,42 @@ private:
             }
 #endif
         }
-        try {
-            engram_reader->invalidate_pending();
-            engram_hist->rewind_to(hist0);
-        } catch (...) {}
+        try { engram_reader->invalidate_pending(); } catch (...) {}
+        if (wide_step_active_) {
+            fail_closed_wide();
+        } else {
+            try { slot_engram_hist_[active_slot_]->rewind_to(hist0); } catch (...) {}
+        }
         engram_gen = {};
         next_prefill_ready_ = false;
     }
+
+    // fail_closed has already invalidated the graph and drained the shared queues.
+    void fail_closed_wide() noexcept {
+        for (int m = 0; m < wide_B_; ++m) {
+            try { slot_engram_hist_[wide_row_slots_[m]]->rewind_to(wide_hist0_[m]); } catch (...) {}
+        }
+    }
+
+    struct WideStepGuard {
+        DeepSeek41Graph& g;
+        WideStepGuard(DeepSeek41Graph& graph, const int32_t* slots, const int32_t* pos, int B) : g(graph) {
+            g.wide_commit20_ = {};
+            g.wide_k_blk_ = {};
+            g.wide_k_sel_ = {};
+            for (int m = 0; m < B; ++m) {
+                g.wide_row_slots_[m] = slots[m];
+                g.wide_row_pos_[m] = pos[m];
+                g.wide_hist0_[m] = g.slot_engram_hist_[slots[m]]->commit_pos();
+            }
+            g.wide_B_ = B;
+            g.wide_step_active_ = true;
+        }
+        ~WideStepGuard() {
+            g.wide_step_active_ = false;
+            g.wide_B_ = 0;
+        }
+    };
 
     // Skipping visits changes replacement counters. Keep both reading and
     // recording expert profiles on the previous schedule.
@@ -6421,13 +6652,13 @@ private:
         if (head_rows) append(head_rank_, ranks[size_t(head_rank_)].logits, size_t(kVocab) * sizeof(float));
     }
 
-    // One target pass over tokens[0, M) at positions cur_pos .. cur_pos + M - 1; cur_pos is advanced by the caller.
-    // head_rows: 0, 1 (last row) or M (verify). A verify pass forces row-invariant kernels, saves rollback state and leaves the
+    // One target pass over a contiguous chunk or one row per active slot. Callers commit the positions.
+    // head_rows: 0, 1 (last row) or M (verify or wide). A verify pass forces row-invariant kernels, saves rollback state and leaves the
     // DSpark rings to the caller (only the accepted prefix is injected). Fails closed.
     void run_forward(const int32_t* tokens, int M, int head_rows, bool verify) {
         using namespace dsv41_graph_detail;
-        const size_t hist0 = engram_hist->commit_pos();
-        const int pos0 = cur_pos;
+        const size_t hist0 = wide_step_active_ ? 0 : slot_engram_hist_[active_slot_]->commit_pos();
+        const int pos0 = wide_step_active_ ? 0 : slot_pos_[active_slot_];
         // Taps: every verify row; otherwise the rows that can still sit in the drafter's 128-slot ring after the rest
         // of the prompt (prefill_future_tokens_) has been fed.
         tap_first_ = tap_rows_ = 0;
@@ -6449,7 +6680,7 @@ private:
                 ~LookaheadScope() { ready = false; }
             } lookahead_scope{next_prefill_ready_};
             start_engram(tokens, M);  // NVMe reads for both modules overlap the embedding and blocks 0 / 0-13
-            if (engram_lookahead_ && !verify && next_prefill_tokens_ && next_prefill_M_ > 0) {
+            if (wide_slots_ == 1 && engram_lookahead_ && !verify && next_prefill_tokens_ && next_prefill_M_ > 0) {
                 engram_hist->peek_batch(next_prefill_tokens_, nullptr, size_t(next_prefill_M_), next_engram_rows_);
                 for (size_t e = 0; e < 2; ++e) {
                     auto& rows = next_module_rows_[e];
@@ -6460,14 +6691,18 @@ private:
                 }
                 next_prefill_ready_ = true;
             }
-            if (verify_tree_active_) {
+            if (wide_step_active_) {
+                for (int r = 0; r < n_ranks_; ++r)
+                    set_wide_positions(devs[r].q, ranks[r].tree_pos_dev, wide_row_pos_, M);
+            } else if (verify_tree_active_) {
                 for (int r = 0; r < n_ranks_; ++r)
                     dsv41_attn::set_tree_positions(devs[size_t(r)].q, ranks[size_t(r)].tree_pos_dev, pos0,
                                                    verify_tree_mask_);
             }
             embed(tokens, M);
             bool attn_collapsed = false;
-            const int n_blocks = cone_blocks(M, head_rows, verify);
+            // Every WC boundary can be snapshotted or followed immediately by a decode.
+            const int n_blocks = wide_slots_ > 1 ? kLayers : cone_blocks(M, head_rows, verify);
             const bool post_only_at_cut = cone_post_only_candidate(
                 row_cone_post_only_, ep6_fast_ && !speed_mode_ && use_row_cone(),
                 M, n_blocks, head_rows, tap_rows_, verify);
@@ -6496,7 +6731,7 @@ private:
     }
 
     void commit_inputs(const int32_t* tokens, int M, double t0) {
-        if (!dspark || copy_first_) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + M);
+        lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + M);
         hc.on_tokens(1, tokens, M);
         cur_pos += M;
         ++n_chunks;
@@ -6556,7 +6791,7 @@ private:
                 const auto cr = dsv41_attn::commit_compressed_tree_path(
                     q, sources[size_t(b.il)], tree_comp_f16[size_t(b.il)], skv, sg, mask, acc_nodes, n_keep, pos0);
                 if (b.cand_source && cr.num_rows > 0) {
-                    mirror_source20(sources[size_t(b.il)].rows_f16, mirror_rows(), cr.first_row, cr.num_rows,
+                    mirror_source20(sources[size_t(b.il)].rows_f16, mirror_rows_for_slot(0), cr.first_row, cr.num_rows,
                                     nullptr, 0);
                 }
             }
@@ -6834,7 +7069,6 @@ private:
         // Fail closed until every cache is cleared or restored.
         state_valid = false;
         hc.invalidate();
-        last_lcp_snapshot_len_ = 0;
         for (auto& d : devs) d.q.wait_and_throw();
         // Wave-22V: drain the staging copies. Probation slots stay resident across sequences; their hit counts
         // halve, so the next prompt's traffic takes over quickly.
@@ -6854,6 +7088,7 @@ private:
     }
 
     void finish_reset() {
+        last_lcp_snapshot_len_ = 0;
         for (auto& d : devs) d.q.wait_and_throw();
         if (ep_comm) ep_comm->reset_gpu_route_state();
         k_sel.fill(0);
@@ -6863,30 +7098,61 @@ private:
         verify_tree_active_ = false;
     }
 
-    void reset_for_restore(int pos) {
+    void clear_slot_history(int slot) {
+        slot_engram_hist_[slot]->reset();
+        slot_pos_[slot] = 0;
+        slot_token_history_[slot].clear();
+    }
+
+    void clear_slot_lcp(int slot) noexcept {
+        slot_lcp_target_[slot] = 0;
+        slot_lcp_saved_[slot] = 0;
+        slot_lcp_armed_[slot] = false;
+    }
+
+    void reset_single_slot(int slot, bool wait = true) {
+        clear_slot_history(slot);
+        for (const Block& b : blocks) {
+            auto& q = devs[b.owner].q;
+            slot_windows_[slot][b.il].reset(q);
+            if (b.kv_source) slot_sources_[slot][b.il].reset(q);
+        }
+        for (size_t i = 0; i < mirror_ranks_.size(); ++i)
+            slot_mirrors_[slot][i].reset(devs[mirror_ranks_[i]].q);
+        if (wait)
+            for (auto& d : devs) d.q.wait_and_throw();
+    }
+
+    void reset_slot_for_restore(int slot, int pos) {
         using namespace dsv41_graph_detail;
         const double t0 = hc_profile_ ? now_s() : 0.0;
         if (hc_profile_) hc_prof_cleared_bytes_ = 0;
         if (!fast_restore_reset_ || pos <= 0 || pos > max_ctx) {
-            clear_all_caches();
+            if (wide_slots_ == 1) clear_all_caches();
+            else reset_single_slot(slot);
             if (hc_profile_) {
-                for (const auto& rk : ranks) hc_prof_cleared_bytes_ += rk.extra_vram;
+                for (const auto& rk : ranks) hc_prof_cleared_bytes_ += rk.extra_vram / size_t(wide_slots_);
                 if (dspark)
                     hc_prof_cleared_bytes_ += size_t(DeepSeek41DsparkDrafter::kStages) *
                                               DeepSeek41DsparkDrafter::kInjectMax * kHeadDim * sizeof(sycl::half);
             }
         } else {
-            begin_reset();
+            if (wide_slots_ == 1) begin_reset();
+            else clear_slot_history(slot);
             // Every window and DSpark ring is restored in full, including the unused slots.
             auto clear_tail = [&](int rank, const dsv41_attn::CompressedSourceCache& src, int ratio) {
                 const size_t bytes = clear_restore_tail(devs[size_t(rank)].q, src, pos, ratio);
                 if (hc_profile_) hc_prof_cleared_bytes_ += bytes;
             };
             for (const Block& b : blocks)
-                if (b.kv_source) clear_tail(b.owner, sources[size_t(b.il)], b.ratio);
+                if (b.kv_source) clear_tail(b.owner, slot_sources_[slot][b.il], b.ratio);
             for (size_t i = 0; i < mirror_ranks_.size(); ++i)
-                clear_tail(mirror_ranks_[i], mirrors[i], blocks[size_t(kCandSource)].ratio);
-            finish_reset();
+                clear_tail(mirror_ranks_[i], slot_mirrors_[slot][i], blocks[size_t(kCandSource)].ratio);
+            if (wide_slots_ == 1) {
+                finish_reset();
+            } else {
+                for (auto& d : devs) d.q.wait_and_throw();
+            }
         }
         // Both paths stay invalid until every rank has drained and Engram history has been rebuilt.
         if (hc_profile_) hc_prof_reset_ms_ = (now_s() - t0) * 1e3;
@@ -6894,18 +7160,203 @@ private:
 
     void clear_all_caches() {
         begin_reset();
-        for (const Block& b : blocks) {
-            auto& q = devs[size_t(b.owner)].q;
-            windows[size_t(b.il)].reset(q);
-            if (b.kv_source) sources[size_t(b.il)].reset(q);
+        for (int s = 0; s < wide_slots_; ++s) {
+            reset_single_slot(s, false);
+            clear_slot_lcp(s);
         }
-        for (size_t i = 0; i < mirror_ranks_.size(); ++i)
-            mirrors[i].reset(devs[size_t(mirror_ranks_[i])].q);
         if (dspark) dspark->reset(devs[size_t(head_rank_)].q);
         finish_reset();
     }
 
+    void validate_wide_state() const {
+        if (!dense_layout_valid_ || !moe_layout_valid_ || !state_valid)
+            throw std::invalid_argument("DeepSeek41: invalid layout or wide sequence state");
+        if (wide_slots_ <= 1 || json_active())
+            throw std::invalid_argument("DeepSeek41: wide requests require multiple slots and no JSON schema");
+    }
+
+    void validate_slot_tokens(int slot, const int32_t* tokens, int n) const {
+        validate_wide_state();
+        if (slot < 0 || slot >= wide_slots_ || !tokens || n <= 0 || n > max_ctx)
+            throw std::invalid_argument("DeepSeek41: invalid slot or token span");
+        for (int i = 0; i < n; ++i)
+            if (tokens[i] < 0 || tokens[i] >= dsv41_graph_detail::kVocab)
+                throw std::out_of_range("DeepSeek41: token outside vocabulary");
+    }
+
+    bool wide_host_cache_active() const noexcept {
+        return wide_slots_ > 1 && wide_host_cache_on_ && hc.cache.enabled() && !serial_trace_;
+    }
+
+    struct SlotGuard {
+        DeepSeek41Graph& g;
+        int previous, width;
+        SlotGuard(DeepSeek41Graph& graph, int slot)
+            : g(graph), previous(g.active_slot_), width(g.cone_width_) {
+            g.active_slot_ = slot;
+            g.cone_width_ = 0;
+        }
+        ~SlotGuard() {
+            g.active_slot_ = previous;
+            g.cone_width_ = width;
+        }
+    };
+
 public:
+    bool supports_wide_prefix_cache() const noexcept { return wide_host_cache_active(); }
+
+    bool restore_wide_slot_prefix(int slot, const int32_t* tokens, int n, int lcp_hint,
+                                  int& out_restored, int& out_lcp_target) {
+        if (!wide_host_cache_active()) return false;
+        if (n < 2 || lcp_hint < 0) throw std::invalid_argument("DeepSeek41: invalid wide prefix request");
+        validate_slot_tokens(slot, tokens, n);
+        check_cache_speed_delta();
+        int restored = 0;
+        // WR always leaves at least one input to evaluate, including for an exact greedy hit.
+        if (const auto* hit = hc.cache.find_longest_prefix(hc_key(), tokens, size_t(n - 1), true, true)) {
+            restored = int(hit->tokens.size());
+            state_valid = false;
+            reset_slot_for_restore(slot, restored);
+            hc_copy_ranks_slot(slot, *hit, restored, true, hc_prof_restore_timings_);
+            slot_engram_hist_[slot]->restore_text_prefix(tokens, size_t(restored));
+            slot_token_history_[slot].assign(tokens, tokens + restored);
+            slot_pos_[slot] = restored;
+            state_valid = true;
+        }
+        const bool lcp_on = host_cache_lcp_enabled();
+        const size_t minimum = hc.cache.min_tokens();
+        const size_t planned = prefix_lcp_.plan_checkpoint(tokens, size_t(n), size_t(restored), minimum, lcp_on);
+        const int target = int(dsv41_graph_detail::dsv41_wide_lcp_target(
+            planned, size_t(restored), size_t(n), minimum, lcp_hint, max_ctx, lcp_on));
+        if (lcp_on) prefix_lcp_.record(tokens, size_t(n));
+        slot_lcp_target_[slot] = target;
+        slot_lcp_saved_[slot] = size_t(restored);
+        slot_lcp_armed_[slot] = true;
+        out_restored = restored;
+        out_lcp_target = target;
+        return true;
+    }
+
+    int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
+        using namespace dsv41_graph_detail;
+        if (pos0 < 0 || M > max_ctx - pos0)
+            throw std::invalid_argument("DeepSeek41: slot prefill exceeds context");
+        validate_slot_tokens(slot, tokens, M);
+        if (pos0 != 0 && pos0 != slot_pos_[slot])
+            throw std::invalid_argument("DeepSeek41: non-contiguous slot prefill");
+
+        SlotGuard guard(*this, slot);
+        if (pos0 == 0) {
+            if (dsv41_should_clear_slot_lcp_on_pos0(slot_lcp_armed_[slot], slot_lcp_saved_[slot]))
+                clear_slot_lcp(slot);
+            state_valid = false;
+            reset_single_slot(slot);
+            state_valid = true;
+        }
+        slot_lcp_armed_[slot] = false;
+        int32_t last_tok = -1;
+        auto& history = slot_token_history_[slot];
+        for (int done = 0; done < M;) {
+            const int rows = std::min(effective_prefill_chunk(), M - done);
+            const bool want = compute_logits && done + rows == M;
+            const double t0 = now_s();
+            run_forward(tokens + done, rows, want ? 1 : 0, false);
+            state_valid = false;
+            history.insert(history.end(), tokens + done, tokens + done + rows);
+            slot_pos_[slot] += rows;
+            state_valid = true;
+            ++n_chunks;
+            if (block_profile_) ++bp_.chunks;
+            n_tokens += uint64_t(rows);
+            forward_s += now_s() - t0;
+            done += rows;
+            if (want) {
+                try {
+                    last_tok = select_token_slot(slot, slot_pos_[slot] - 1);
+                } catch (...) {
+                    fail_closed(slot_engram_hist_[slot]->commit_pos());
+                    throw;
+                }
+            }
+        }
+        if (wide_host_cache_active()) {
+            const int target = slot_lcp_target_[slot];
+            const bool save_final = compute_logits && !logits_selection_active();
+            if (target > 0 && slot_pos_[slot] >= target) {
+                if (slot_pos_[slot] == target && !save_final && dsv41_save_slot_snapshot(slot, -1, 0))
+                    slot_lcp_saved_[slot] = size_t(target);
+                slot_lcp_target_[slot] = 0;
+                slot_lcp_armed_[slot] = false;
+            }
+            if (save_final && dsv41_save_slot_snapshot(slot, last_tok, slot_lcp_saved_[slot]) &&
+                target > 0 && slot_pos_[slot] == target)
+                slot_lcp_saved_[slot] = size_t(target);
+        }
+        return last_tok;
+    }
+
+    void forward_wide_batch(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
+                            int B, int32_t* out_tokens) override {
+        forward_wide_batch_masked(tokens, slots, pos_arr, B, nullptr, out_tokens);
+    }
+
+    void forward_wide_batch_masked(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
+                                   int B, const uint8_t* needs_logits, int32_t* out_tokens) override {
+        using namespace dsv41_graph_detail;
+        validate_wide_state();
+        if (!out_tokens) throw std::invalid_argument("DeepSeek41: missing wide output buffer");
+        const auto error = dsv41_wide_args_error(wide_slots_, tokens, slots, pos_arr, B, slot_pos_, max_ctx, kVocab);
+        if (!error.empty()) throw std::invalid_argument(error);
+        const bool any_needed = !needs_logits ||
+            std::any_of(needs_logits, needs_logits + B, [](uint8_t v) { return v != 0; });
+        const int head_rows = any_needed ? B : 0;
+
+        for (int m = 0; m < B; ++m) {
+            if (pos_arr[m] != 0) continue;
+            state_valid = false;
+            reset_single_slot(slots[m], false);
+            clear_slot_lcp(slots[m]);
+        }
+        if (!state_valid) {
+            for (auto& d : devs) d.q.wait_and_throw();
+            state_valid = true;
+        }
+
+        WideStepGuard guard(*this, slots, pos_arr, B);
+        const double t0 = now_s();
+        run_forward(tokens, B, head_rows, false);
+        // Stage picks until the entire batch commits. The caller may reuse its input buffer for outputs.
+        std::array<int32_t, kMaxWideSlots> picks;
+        try {
+            if (!any_needed) {
+                std::fill_n(picks.data(), B, -1);
+            } else if (!logits_selection_active()) {
+                read_tokens(head_rank_, picks.data(), ranks[head_rank_].argmax, B);
+                if (needs_logits)
+                    for (int m = 0; m < B; ++m)
+                        if (!needs_logits[m]) picks[m] = -1;
+            } else {
+                for (int m = 0; m < B; ++m)
+                    picks[m] = needs_logits && !needs_logits[m] ? -1 :
+                               sample_row_slot(m, pos_arr[m], slots[m], tokens[m]);
+            }
+            for (int m = 0; m < B; ++m)
+                slot_token_history_[slots[m]].reserve(slot_token_history_[slots[m]].size() + 1);
+            for (int m = 0; m < B; ++m) {
+                slot_token_history_[slots[m]].push_back(tokens[m]);
+                slot_pos_[slots[m]] = pos_arr[m] + 1;
+            }
+        } catch (...) {
+            fail_closed(0);
+            throw;
+        }
+        ++n_chunks;
+        if (block_profile_) ++bp_.chunks;
+        n_tokens += uint64_t(B);
+        forward_s += now_s() - t0;
+        std::copy_n(picks.data(), B, out_tokens);
+    }
+
     void reset() override {
         clear_all_caches();
         cur_pos = 0;
@@ -6916,11 +7367,21 @@ public:
     void set_prefill_future_tokens(int n_future_tokens) override { prefill_future_tokens_ = std::max(0, n_future_tokens); }
     int mtp_draft_count() const override { return dspark ? dspark_k_ : lookup_draft_k_; }
     const char* spec_kind() const override { return dspark ? "dspark" : (lookup_draft_k_ ? "lookup" : "none"); }
-    bool supports_prompt_lookup() const override { return !dspark && !serial_trace_; }
+    bool supports_wide_batch() const override { return true; }
+    int max_wide_slots() const override { return wide_slots_; }
+    bool supports_wide_mask() const override { return wide_slots_ > 1; }
+    bool supports_slot_prefill() const noexcept override { return wide_slots_ > 1; }
+    bool supports_prompt_lookup() const override {
+        // The host-only lookup fixture extracts this method into its single-sequence graph.
+#ifndef B70_SHARED_HOST_ONLY
+        if (wide_slots_ != 1) return false;
+#endif
+        return !dspark && !serial_trace_;
+    }
     bool set_runtime_option(const std::string& key, int val) override {
         if ((key != "lookup" && key != "prompt_lookup") || val < 0 || val >= dsv41_graph_detail::kLinearVerifyMax)
             return false;
-        if (dspark || serial_trace_) return val == 0;  // copy-first stays attached to DSpark
+        if (!supports_prompt_lookup()) return val == 0;  // copy-first stays attached to DSpark
         if (val != lookup_draft_k_) {
             lookup_.configure(val, 3, max_ctx);  // rebuild lazily from the committed prefix
             lookup_draft_k_ = val;
@@ -6945,7 +7406,8 @@ public:
     float active_speed_delta() const override { return speed_mode_ ? speed_delta_ : 0.0f; }
     // UniversalEngine supplies the startup mode just after construction. Later changes require an empty sequence.
     bool set_quality_mode(int mode, int speed_topk, float speed_delta) override {
-        if (cur_pos != 0 || !moe_layout_valid_ || !dense_layout_valid_) return false;
+        if (cur_pos != 0 || !moe_layout_valid_ || !dense_layout_valid_ ||
+            std::any_of(slot_pos_.begin(), slot_pos_.end(), [](int p) { return p != 0; })) return false;
         if (mode != static_cast<int>(QualityMode::Lossless) && mode != static_cast<int>(QualityMode::Balanced) &&
             mode != static_cast<int>(QualityMode::Speed))
             return false;
@@ -6984,6 +7446,8 @@ public:
         speed_mode_ = want_speed;
         speed_topk_ = next_topk;
         speed_delta_ = next_delta;
+        if (changed)
+            for (int s = 0; s < wide_slots_; ++s) clear_slot_lcp(s);
         // Wave-23K: auto DDTree follows the committed mode (Balanced / Speed only); cur_pos == 0 here, so no tree
         // verify is in flight.
         ddtree_ = dsv41_graph_detail::resolve_dsv41_ddtree_enabled(
@@ -7010,9 +7474,9 @@ public:
 
     void set_serve_mode(bool serve) override {
         hc.serve_mode = serve;
-        hc.init("DeepSeek41", 1);
+        hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
-    bool supports_host_prefill() const override { return true; }
+    bool supports_host_prefill() const override { return wide_slots_ == 1; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk_in) override {
         // dsv41_prefill restores only an entry whose tokens equal tokens[0, pos): hc_after_restore replays the
@@ -7029,6 +7493,7 @@ public:
         return dsv41_prefill(tokens, n, max_chunk_in, effective_prefill_chunk());
     }
     void finish_request() override {
+        if (wide_slots_ > 1) return;
         if (hc.active(1)) (void)dsv41_save_snapshot(-1, last_lcp_snapshot_len_);
     }
 
@@ -7058,8 +7523,19 @@ public:
         return last_tok;
     }
 
+    void check_cache_speed_delta() {
+        if (speed_mode_) {
+            if (cached_speed_delta_ && *cached_speed_delta_ != speed_delta_) {
+                hc.invalidate();
+                hc.cache.clear();
+            }
+            cached_speed_delta_ = speed_delta_;
+        }
+    }
+
     // Keep the shared cache's prefix and sampling rules. Only the rank-copy schedule is model-specific.
     int32_t dsv41_prefill(const int32_t* tokens, size_t n, int max_chunk_in, int chunk_cap) {
+        if (wide_slots_ > 1) throw std::invalid_argument("DeepSeek41: use WC for multiple slots");
         hc.last = {};
         if (!tokens || n == 0) return -1;
         const bool cur_pos_was_zero = (cur_pos == 0);
@@ -7071,13 +7547,7 @@ public:
         const size_t lookup_n = sampling ? n - 1 : n;  // recompute the last row with the current sampler/schema
         if (serial_trace_ && hc.active(1))
             throw std::invalid_argument("DeepSeek41: disable prefix caching for complete serial traces");
-        if (speed_mode_) {
-            if (cached_speed_delta_ && *cached_speed_delta_ != speed_delta_) {
-                hc.invalidate();
-                hc.cache.clear();
-            }
-            cached_speed_delta_ = speed_delta_;
-        }
+        check_cache_speed_delta();
         const bool lcp_on = b70::host_cache_lcp_enabled();
         size_t restored = 0;
         int32_t next_tok = -1;
@@ -7236,7 +7706,7 @@ public:
     // position, the pending pair row; the source-20 mirror rows on ranks 4 / 5; the three DSpark rings on rank 5.
     // Per-chunk state (top-k rows, candidate blocks, taps, verify rollback saves) is rebuilt by the next pass.
     template <class Fn>
-    size_t hc_visit(int r, int pos, Fn&& fn) {
+    size_t hc_visit(int r, int pos, int slot, Fn&& fn) {
         using namespace dsv41_graph_detail;
         size_t off = 0;
         auto emit = [&](void* p, size_t bytes) {
@@ -7248,17 +7718,17 @@ public:
         constexpr size_t row_bytes = size_t(dsv41_attn::kCompRowHalfs) * sizeof(sycl::half);
         for (const Block& b : blocks) {
             if (b.owner != r) continue;
-            emit(windows[size_t(b.il)].ring_f16, size_t(kSwa) * kHeadDim * sizeof(sycl::half));
+            emit(slot_windows_[slot][b.il].ring_f16, size_t(kSwa) * kHeadDim * sizeof(sycl::half));
             if (!b.kv_source) continue;
-            const auto& src = sources[size_t(b.il)];
+            const auto& src = slot_sources_[slot][b.il];
             emit(src.rows_f16, P / size_t(b.ratio) * row_bytes);
             if (b.ratio == 2 && P % 2 != 0) {
                 emit(src.pending_kv, size_t(kHeadDim) * sizeof(float));
                 emit(src.pending_gate, size_t(kHeadDim) * sizeof(float));
             }
         }
-        if (const int slot = mirror_slot_of_rank_[size_t(r)]; slot >= 0)
-            emit(mirrors[size_t(slot)].rows_f16, P / size_t(blocks[size_t(kCandSource)].ratio) * row_bytes);
+        if (const int i = mirror_slot_of_rank_[size_t(r)]; i >= 0)
+            emit(slot_mirrors_[slot][i].rows_f16, P / size_t(blocks[size_t(kCandSource)].ratio) * row_bytes);
         if (dspark && r == head_rank_)
             for (int s = 0; s < DeepSeek41DsparkDrafter::kStages; ++s)
                 emit(dspark->stage_ring(s),
@@ -7266,22 +7736,22 @@ public:
         return off;
     }
 
-    size_t hc_rank_bytes(int r, int pos) {
-        return hc_visit(r, pos, [](void*, size_t, size_t, bool) noexcept {});
+    size_t hc_rank_bytes(int r, int pos, int slot) {
+        return hc_visit(r, pos, slot, [](void*, size_t, size_t, bool) noexcept {});
     }
 
-    void hc_copy_ranks(const HostCacheEntry& entry, int pos, bool to_dev, CopyTimings& timings) {
+    void hc_copy_ranks_slot(int slot, const HostCacheEntry& entry, int pos, bool to_dev, CopyTimings& timings) {
         const int width = to_dev ? hc_restore_conc_ : hc_save_conc_;
         if (entry.rank_blobs.size() != size_t(hc_ranks())) throw std::runtime_error("host cache: rank count drift");
         auto validate = [&](int r) {
             const auto& blob = entry.rank_blobs[size_t(r)];
-            if (!blob.data() || blob.count != hc_rank_bytes(r, pos))
+            if (!blob.data() || blob.count != hc_rank_bytes(r, pos, slot))
                 throw std::runtime_error("host cache: snapshot layout mismatch");
         };
         auto submit = [&](int r) {
             if (hc_profile_ && r == 0) hc_prof_copy_t0_ = now_s();
             const auto& blob = entry.rank_blobs[size_t(r)];
-            const size_t got = hc_visit(r, pos, [&](void* dev, size_t off, size_t bytes, bool) {
+            const size_t got = hc_visit(r, pos, slot, [&](void* dev, size_t off, size_t bytes, bool) {
                 if (off > blob.count || bytes > blob.count - off) throw std::logic_error("host cache: slice overflow");
                 // copy_slice's host parameter is mutable in both directions. Restore only reads the blob.
                 auto* host = const_cast<uint8_t*>(blob.data()) + off;
@@ -7317,24 +7787,36 @@ public:
 
     // protected_prefix_len > 0 names a saved prefix of this sequence that eviction for this save must not remove.
     bool dsv41_save_snapshot(int32_t next_tok, size_t protected_prefix_len = 0) {
+        if (wide_slots_ != 1 || !hc.active(1) || !hc.hist_ok) return false;
+        return save_snapshot_impl(0, hc.hist, next_tok, protected_prefix_len);
+    }
+
+    bool dsv41_save_slot_snapshot(int slot, int32_t next_tok, size_t protected_prefix_len) {
+        if (!wide_host_cache_active()) return false;
+        check_cache_speed_delta();
+        return save_snapshot_impl(slot, slot_token_history_[slot], next_tok, protected_prefix_len);
+    }
+
+    bool save_snapshot_impl(int slot, const std::vector<int32_t>& history, int32_t next_tok,
+                            size_t protected_prefix_len) {
         using namespace dsv41_graph_detail;
-        const int pos = current_pos();
-        if (!hc.active(1) || !hc.hist_ok || !state_valid || pos <= 0 || pos > max_ctx ||
-            size_t(pos) < hc.cache.min_tokens() || hc.hist.size() != size_t(pos)) return false;
+        const int pos = slot_pos_[slot];
+        if (!state_valid || pos <= 0 || pos > max_ctx ||
+            size_t(pos) < hc.cache.min_tokens() || history.size() != size_t(pos)) return false;
         const double t0 = hc_profile_ ? now_s() : 0.0;
         HostCacheEntry entry;
         std::array<size_t, kMaxRanks> sizes{};
         size_t total = 0;
         try {
             for (int r = 0; r < n_ranks_; ++r) {
-                sizes[r] = hc_rank_bytes(r, pos);
+                sizes[r] = hc_rank_bytes(r, pos, slot);
                 if (sizes[r] > SIZE_MAX - total) return false;
                 total += sizes[r];
             }
             entry.key = hc_key();
-            if (!hc.cache.prepare_slot(entry.key, hc.hist.data(), hc.hist.size(), total, next_tok,
+            if (!hc.cache.prepare_slot(entry.key, history.data(), history.size(), total, next_tok,
                                        protected_prefix_len)) return false;
-            entry.tokens = hc.hist;
+            entry.tokens = history;
             entry.next_tok = next_tok;
             entry.rank_blobs.resize(size_t(n_ranks_));
             for (int r = 0; r < n_ranks_; ++r) entry.rank_blobs[size_t(r)].resize(sizes[size_t(r)]);
@@ -7343,7 +7825,7 @@ public:
         }
         const double alloc_ms = hc_profile_ ? (now_s() - t0) * 1e3 : 0.0;
         CopyTimings timings{};
-        hc_copy_ranks(entry, pos, false, timings);
+        hc_copy_ranks_slot(slot, entry, pos, false, timings);
         try {
             if (!hc.cache.insert(std::move(entry), protected_prefix_len)) return false;
         } catch (const std::bad_alloc&) {
@@ -7365,8 +7847,8 @@ public:
             throw std::runtime_error("host cache: invalid cached prefix length");
         const int pos = int(entry.tokens.size());
         hc.hist.reserve(entry.tokens.size());
-        reset_for_restore(pos);
-        hc_copy_ranks(entry, pos, true, hc_prof_restore_timings_);
+        reset_slot_for_restore(0, pos);
+        hc_copy_ranks_slot(0, entry, pos, true, hc_prof_restore_timings_);
         hc_after_restore(pos);
         hc.hist = entry.tokens;
         hc.hist_ok = true;
@@ -7378,7 +7860,7 @@ public:
             throw std::runtime_error("DeepSeek41: host-cache restore without the matching prompt tokens");
         // The cache restored the KV rows. Rebuild mapped Engram history and raw lookup inputs from the same prefix.
         engram_hist->restore_text_prefix(restore_tokens_ptr_, size_t(pos));
-        if (!dspark || copy_first_) lookup_hist_.assign(restore_tokens_ptr_, restore_tokens_ptr_ + pos);
+        lookup_hist_.assign(restore_tokens_ptr_, restore_tokens_ptr_ + pos);
         cur_pos = pos;
         state_valid = true;
         hc.on_reset();

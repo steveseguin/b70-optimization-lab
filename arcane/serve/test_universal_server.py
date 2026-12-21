@@ -3114,7 +3114,9 @@ class DeepSeek41ServingTest(unittest.TestCase):
             (["--cards", "0,01,1"], "Duplicate card"),
             (["--replica-cards", "0,1,2;2,3,4"], "must use disjoint cards"),
             (["--card", "-1"], "nonnegative card index"),
-            ([*self.SIX, "--slots", "2"], "one sequence"),
+            ([*self.SIX, "--slots", "17"], "supports --slots 1..16"),
+            ([*self.SIX, "--slots", "2", "--draft", draft], "--draft requires --slots 1"),
+            ([*self.SIX, "--slots", "2", "--lookup", "2"], "requires --slots 1"),
             ([*self.SIX, "--mtp", "2"], "no --dflash or --mtp"),
             ([*self.SIX, "--lookup", "6"], "--lookup 1..5"),
             ([*self.SIX, "--lookup", "7"], "--lookup 1..5"),
@@ -3192,9 +3194,16 @@ class DeepSeek41ServingTest(unittest.TestCase):
                               ((six, 1, "", 0, 3, "", 3), "--spec needs --draft"),
                               ((six, 1, "", 2, 3, "", None), "no --dflash or --mtp"),
                               ((["0,1,2,3,4,5,6,7,8"], 1, "", 0, 3, "", None), r"requires 1\.\.8 distinct"),
-                              ((six, 2, "", 0, 3, "", None), "one sequence")):
+                              ((six, 2, "", 0, 3, "", None), "--lookup requires --slots 1"),
+                              ((six, 2, "", 0, 0, str(self.draft), None), "--draft requires --slots 1"),
+                              ((six, 0, "", 0, 0, "", None), r"supports --slots 1\.\.16"),
+                              ((six, 17, "", 0, 0, "", None), r"supports --slots 1\.\.16")):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
                 server.validate_deepseek41_args(*args)
+        for wide_slots in (2, 4, 8, 16):
+            with self.subTest(wide_slots=wide_slots):
+                server.validate_deepseek41_args(six, wide_slots, "", 0, 0, "", None)
+                server.validate_deepseek41_args(six, wide_slots, "", -1, None, "", None)
         for lookup in ("1", "2", "3", "4", "5"):
             with self.subTest(main_lookup=lookup):
                 kwargs, _ = self._spawn_kwargs(*self.SIX, "--lookup", lookup)

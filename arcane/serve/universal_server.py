@@ -3620,6 +3620,7 @@ FP16_KV_ONLY_ARCHS = ("deepseek41",)
 # or speed (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
 DEEPSEEK41_MAX_CARDS = 8
 DEEPSEEK41_EP_RANGE = (1, DEEPSEEK41_MAX_CARDS)
+DEEPSEEK41_MAX_SLOTS = 16
 DEEPSEEK41_MODES = ("lossless", "balanced", "speed")
 DSPARK_SPEC_MAX = 5
 # Wave-21X: prompt-lookup n-gram drafting (--lookup K, verified by the unchanged target) instead of a DSpark --draft.
@@ -3704,8 +3705,10 @@ def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mt
                 or len(set(map(int, ids))) != len(ids)):
             raise ValueError(f"deepseek41 requires 1..{DEEPSEEK41_MAX_CARDS} distinct non-negative card indices "
                              f"per replica, got {group!r}")
-    if slots != 1:
-        raise ValueError(f"deepseek41 runs one sequence (--slots 1, got {slots})")
+    if not 1 <= slots <= DEEPSEEK41_MAX_SLOTS:
+        raise ValueError(f"deepseek41 supports --slots 1..{DEEPSEEK41_MAX_SLOTS} (got {slots})")
+    if slots > 1 and draft:
+        raise ValueError("deepseek41 --draft requires --slots 1")
     if dflash or mtp > 0:
         raise ValueError(f"deepseek41 has no --dflash or --mtp drafter; use --draft <dspark.gguf> "
                          f"[--spec 1..{DSPARK_SPEC_MAX}] or --lookup 1..{DEEPSEEK41_LOOKUP_MAX}")
@@ -3713,6 +3716,8 @@ def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mt
         if isinstance(lookup, bool) or not isinstance(lookup, int) or not 1 <= lookup <= DEEPSEEK41_LOOKUP_MAX:
             raise ValueError(f"deepseek41 prompt lookup is --lookup 1..{DEEPSEEK41_LOOKUP_MAX} (0 turns it off); "
                              f"got {lookup!r}")
+        if slots > 1:
+            raise ValueError("deepseek41 --lookup requires --slots 1")
         if draft:
             raise ValueError(f"deepseek41 drafts with either --draft <dspark.gguf> or --lookup 1..{DEEPSEEK41_LOOKUP_MAX},"
                              " not both")

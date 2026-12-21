@@ -173,6 +173,9 @@ class TestBenchCodeSwarm(unittest.TestCase):
             ("inkling2", "6x1", 32, "balanced"),
             ("deepseek41-iq2", "1x6", 1, "lossless"),
             ("deepseek41-iq2", "1x6", 1, "balanced"),
+            ("deepseek41-iq2", "1x6", 8, "lossless"),
+            ("deepseek41-iq2", "1x6", 8, "balanced"),
+            ("deepseek41-iq2", "1x6", 16, "balanced"),
             ("deepseek41-q3kxl", "1x6", 1, "balanced"),
         ]
         for preset, topo, slots, mode in cases:
@@ -204,8 +207,17 @@ class TestBenchCodeSwarm(unittest.TestCase):
         )
         self.assertIn("--mtp", cmd_none)
         self.assertEqual(cmd_none[cmd_none.index("--mtp") + 1], "0")
+        cmd_ds_wide, _ = bcs.build_server_cmd(
+            preset="deepseek41-iq2", topology="1x6", slots=8, mode="balanced", port=9999,
+        )
+        self.assertNotIn("--draft", cmd_ds_wide)
+        self.assertNotIn("--spec", cmd_ds_wide)
         with self.assertRaises(ValueError):
-            bcs.build_server_cmd(preset="deepseek41-iq2", topology="1x6", slots=2, mode="balanced")
+            bcs.build_server_cmd(preset="deepseek41-iq2", topology="1x6", slots=17, mode="balanced")
+        with self.assertRaises(ValueError):
+            bcs.build_server_cmd(
+                preset="deepseek41-iq2", topology="1x6", slots=8, mode="balanced", drafter="dspark",
+            )
         with self.assertRaises(ValueError):
             bcs.build_server_cmd(preset="deepseek41-iq2", topology="1x6", slots=1, mode="balanced", kv="q8_0")
         self.assertEqual(
