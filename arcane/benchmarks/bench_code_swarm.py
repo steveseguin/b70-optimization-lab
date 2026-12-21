@@ -1079,7 +1079,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"- **Peak VRAM/card (GiB):** `{meta.get('vram_max_gib', '-')}`",
         f"- **Total new GPU faults:** `{report.get('total_new_gpu_faults', 0)}`",
         "",
-        "| Workload | Prompt | C | N | Out tok/s | Steady tok/s | Prefill tok/s | Cache Hit % | Hit tok/s | Tasks/min | TTFT p50/p95 ms | ITL p50/p95 ms | Err | Faults |",
+        "| Workload | Prompt | C | N | Out tok/s | Steady tok/s | Prefill tok/s | Cache Hit % | Hit tok/s | Completed requests/min | TTFT p50/p95 ms | ITL p50/p95 ms | Err | Faults |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for c in report.get("cells") or []:
