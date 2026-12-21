@@ -1559,6 +1559,17 @@ class DeepSeek41Graph final : public ModelGraph {
     bool moe_dpas_m16_ = env_flag("B70_DSV41_MOE_DPAS_M16", true);
     bool moe_dpas_rc4_ = env_flag("B70_DSV41_MOE_DPAS_RC4", false);
     bool moe_m16_rc4_ = env_flag("B70_DSV41_MOE_DPAS_RC4", true);
+    // Wave-25K Track A. Card 4 cold-DRAM ABBA (test_w25k_dsv41_s32_ep_moe_gpu, 16 hits / 14 tiles per rank):
+    // IQ2_XS gate+down at M == 16 runs non-SLM-A RC4 at 1.144-1.145x on two runs, 0-ULP. Every other
+    // format and M = 32 / 64 tied or lost, so nothing else changes. Off in Lossless; 0 restores Wave-25J.
+    bool moe_s32_fast_ = env_flag("B70_DSV41_MOE_S32_FAST", true);
+    bool moe_s32_fast_iq2xs(uint32_t gu, uint32_t dn, int M) const noexcept {
+        return moe_s32_fast_ && (balanced_mode_ || speed_mode_) && M == 16 &&
+               gu == GGML_IQ2_XS && dn == GGML_IQ2_XS;
+    }
+    bool moe_use_slm_a(uint32_t gu, uint32_t dn, int M) const noexcept {
+        return moe_dpas_slm_a_ && M >= 16 && !moe_s32_fast_iq2xs(gu, dn, M);
+    }
     bool fast_rope_ = env_flag("B70_DSV41_FAST_ROPE", true);
     bool lossless_fuse_derope_ = env_flag("B70_DSV41_LOSSLESS_FUSE_DEROPE", true);
     bool block_profile_ = env_flag("B70_DSV41_BLOCK_PROFILE", false);
@@ -5675,13 +5686,13 @@ private:
                 prepared = *slot;
                 slot.reset();
             }
-            const bool use_slm_a = moe_dpas_slm_a_ && (M >= 16);
+            const bool use_slm_a = moe_use_slm_a(e.gate.type, e.down.type, M);
             const bool m16_ok = dsv41_moe_dpas::supports_m16(
                 e.gate.type, e.down.type, use_slm_a, ranks[size_t(rank)].dpas_ws.m16_all);
             const bool iq1_rc4_ok = use_slm_a && iq1_packed_lut_ && dsv41_moe_dpas::is_iq1(e.gate.type) &&
                                     dsv41_moe_dpas::is_iq1(e.down.type);
-            const bool use_rc4 = (iq1_rc4_ok || (ranks[size_t(rank)].dpas_ws.m16_all && m16_ok)) ? moe_m16_rc4_
-                                                                                                   : moe_dpas_rc4_;
+            const bool use_rc4 = (moe_s32_fast_iq2xs(e.gate.type, e.down.type, M) && moe_m16_rc4_) ||
+                ((iq1_rc4_ok || (ranks[size_t(rank)].dpas_ws.m16_all && m16_ok)) ? moe_m16_rc4_ : moe_dpas_rc4_);
             const bool down_done = prepared.has_value()
                 ? dsv41_moe_dpas::launch_dsv41_routed_moe_dpas_prepared(
                       q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, out, rk.ex_a_batch,
@@ -6647,7 +6658,7 @@ private:
             dpas_prepared_plans_[size_t(rank)] = dsv41_moe_dpas::prepare_dsv41_routed_moe_dpas_meta(
                 devs[size_t(rank)].q, hits, n, M, e.gate.n_experts,
                 ranks[size_t(rank)].dpas_ws, ranks[size_t(rank)].dpas_host_stage, async_up,
-                dsv41_moe_dpas::supports_m16(e.gate.type, e.down.type, moe_dpas_slm_a_ && M >= 16,
+                dsv41_moe_dpas::supports_m16(e.gate.type, e.down.type, moe_use_slm_a(e.gate.type, e.down.type, M),
                                              ranks[size_t(rank)].dpas_ws.m16_all));
         };
         const auto plan = ep_comm->exchange_moe_ep6_prepared(
