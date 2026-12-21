@@ -68,11 +68,15 @@ class ServerTest(unittest.TestCase):
         cmd = self.worker("--no-embed-host")
         self.assertIn("--no-embed-host", cmd)
         self.assertNotIn("--embed-host", cmd)
+        for slots in ("2", "32"):
+            with self.subTest(slots=slots):
+                cmd = self.worker("--slots", slots)
+                self.assertEqual(cmd[cmd.index("--slots") + 1], slots)
 
     def refused(self, arch, *args):
         err = io.StringIO()
         with (mock.patch.object(server, "gguf_architecture", return_value=arch),
-              mock.patch.object(server, "_spawn_replicas") as spawn,
+              mock.patch.object(server, "_spawn_replicas", side_effect=AssertionError("unexpected worker launch")) as spawn,
               contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as exc):
             server.main([*self.base, *args])
         self.assertEqual(exc.exception.code, 2)
@@ -87,7 +91,7 @@ class ServerTest(unittest.TestCase):
                 self.assertIn("--moe-host-gb", self.refused("deepseek41", "--moe-host-gb", value))
         self.assertIn("--moe-host-gb", self.refused("deepseek41", "--moe-host-gb"))
         self.assertIn("1..8", self.refused("deepseek41", "--cards", "0,1,2,3,4,5,6,7,8"))
-        self.assertIn("--slots", self.refused("deepseek41", "--slots", "2"))
+        self.assertIn("--slots 1..32", self.refused("deepseek41", "--slots", "33"))
 
 
 class EngineTest(unittest.TestCase):
