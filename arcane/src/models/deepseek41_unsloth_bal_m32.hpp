@@ -214,11 +214,33 @@ struct EsimdQ8PDualShexpSwigluM32HfKernel : Props {
     }
 };
 
+// Wave-25P: load_g through one 2D message header per work-item. Base, extents and pitch are written once before the K
+// loop and each load only updates block x / y; load_g rebuilds the whole header per load. Rows 8g..8g+7 are addressed
+// on the full-height surface, so rows >= M still read as zero.
+template <bool XHF>
+using XMsg = esx::config_2d_mem_access<std::conditional_t<XHF, uint16_t, float>, 16, RC, 1>;
+template <bool XHF>
+ESIMD_INLINE XMsg<XHF> x_msg(const void* X, unsigned w, unsigned h, unsigned pitch) SYCL_ESIMD_FUNCTION {
+    return XMsg<XHF>(static_cast<const std::conditional_t<XHF, uint16_t, float>*>(X), w, h, pitch, 0, 0);
+}
+template <bool XHF>
+ESIMD_INLINE es::simd<hf, RC * 16> load_g_msg(XMsg<XHF>& msg, int g, int k) SYCL_ESIMD_FUNCTION {
+    msg.set_x(k);
+    msg.set_y(8 * g);
+    if constexpr (XHF) {
+        es::simd<uint16_t, RC * 16> raw = esx::lsc_load_2d<uint16_t, 16, RC, 1, false, false>(msg);
+        return raw.template bit_cast_view<hf>();
+    } else {
+        const es::simd<float, RC * 16> xf = esx::lsc_load_2d<float, 16, RC, 1, false, false>(msg);
+        return es::simd<hf, RC * 16>(es::min(es::max(xf, -65504.0f), 65504.0f));
+    }
+}
+
 // One XMX-Q6_K 128-K half for all live row groups: M16's q6k_half2 per row group (the same tile loads, VNNI unpack,
 // one DPAS from zero per 16 K and one FMA by int8 scale * d into acc, in the same quarter / j order).
 template <bool XHF>
-ESIMD_INLINE void q6k_half4(const uint8_t* tile, int h, const void* x, unsigned w, unsigned height, unsigned pitch,
-                            int kh, bool g3, es::simd<float, RC * 16>& a0, es::simd<float, RC * 16>& a1,
+ESIMD_INLINE void q6k_half4(const uint8_t* tile, int h, XMsg<XHF>& msg, int kh, bool g3,
+                            es::simd<float, RC * 16>& a0, es::simd<float, RC * 16>& a1,
                             es::simd<float, RC * 16>& a2, es::simd<float, RC * 16>& a3) SYCL_ESIMD_FUNCTION {
     namespace dk = ::b70::dense_kquant_iq4xs_dpas;
     namespace q8 = ::b70::q8p_dpas;
@@ -241,7 +263,7 @@ ESIMD_INLINE void q6k_half4(const uint8_t* tile, int h, const void* x, unsigned 
                                    qh_w.template select<16, 1>(i + 32), qh_w.template select<16, 1>(i + 48), ls, hs, bw);
             const es::simd<float, 16> scale = es::simd<float, 16>(scb.template select<16, 4>(sc + j)) * dv;
             auto group = [&](int g, es::simd<float, RC * 16>& acc) SYCL_ESIMD_FUNCTION {
-                const es::simd<hf, RC * 16> xa = load_g<XHF>(x, w, height, pitch, g, k);
+                const es::simd<hf, RC * 16> xa = load_g_msg<XHF>(msg, g, k);
                 const auto d = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, xa);
                 q8::scale_acc_rc<RC>(acc, d, scale);
             };
@@ -273,12 +295,13 @@ struct EsimdQ6KXmxDualQkvM32Kernel : Props {
         const unsigned xw = unsigned(K) * v3::kXBytes<XHF> - 1u, xh = unsigned(M) - 1u;
         const bool g3 = M > 24;
         es::simd<float, RC * 16> a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        XMsg<XHF> msg = x_msg<XHF>(X, xw, xh, xw);
+        const uint8_t* wt = band + size_t(tid) * bd::kQ6KTileBytes;
         #pragma nounroll
-        for (int b = tid; b < nb; b += WK) {
+        for (int b = tid; b < nb; b += WK, wt += WK * bd::kQ6KTileBytes) {
             #pragma nounroll
             for (int h = 0; h < 2; ++h)
-                q6k_half4<XHF>(band + size_t(b) * bd::kQ6KTileBytes, h, X, xw, xh, xw, b * 256 + h * 128, g3,
-                               a0, a1, a2, a3);
+                q6k_half4<XHF>(wt, h, msg, b * 256 + h * 128, g3, a0, a1, a2, a3);
         }
         park4<WK>(tid, a0, a1, a2, a3, 0u);
         es::barrier();
@@ -308,12 +331,13 @@ struct EsimdQ6KXmxWqbRopeM32Kernel : Props {
         const unsigned xw = unsigned(K) * v3::kXBytes<XHF> - 1u, xh = unsigned(M) - 1u;
         const bool g3 = M > 24;
         es::simd<float, RC * 16> a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        XMsg<XHF> msg = x_msg<XHF>(X, xw, xh, xw);
+        const uint8_t* wt = band + size_t(tid) * bd::kQ6KTileBytes;
         #pragma nounroll
-        for (int b = tid; b < nb; b += WG_K) {
+        for (int b = tid; b < nb; b += WG_K, wt += WG_K * bd::kQ6KTileBytes) {
             #pragma nounroll
             for (int h = 0; h < 2; ++h)
-                q6k_half4<XHF>(band + size_t(b) * bd::kQ6KTileBytes, h, X, xw, xh, xw, b * 256 + h * 128, g3,
-                               a0, a1, a2, a3);
+                q6k_half4<XHF>(wt, h, msg, b * 256 + h * 128, g3, a0, a1, a2, a3);
         }
         park4<WG_K>(tid, a0, a1, a2, a3, 0u);
         es::barrier();
