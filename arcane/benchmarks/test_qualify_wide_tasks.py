@@ -219,6 +219,8 @@ class Native(unittest.TestCase):
                          [("retrieval-0", "early")])
         with self.assertRaisesRegex(ValueError, "missing retrieval positions"):
             q.select_ring_inputs({}, smoke=True)
+        with self.assertRaisesRegex(ValueError, "invalid ring retrieval key"):
+            q.select_ring_inputs({"retrieval-01": None}, smoke=True)
 
     def test_ring_qualification_requires_three_positions_not_partial_load(self):
         base = ["--profile", q.INK, "--mock-url", "http://offline",
@@ -228,6 +230,15 @@ class Native(unittest.TestCase):
                 q.parse(base + args)
         self.assertEqual(q.parse(base + ["--tasks-per-cat", "3", "--max-tasks", "11"]).max_tasks, 11)
         self.assertTrue(q.parse(base + ["--smoke"]).smoke)
+
+    def test_ring_result_label_must_match_original_task(self):
+        task = q.Task("retrieval-2", "retrieval", "", "RX12345678", "late")
+        row = dict(position="middle", text=task.expected)
+        run = {"native": [{"ring": {task.key: row}}]}
+        args = q.argparse.Namespace(mock_url=None, ring_check=True)
+        self.assertEqual(q.check_native(run, [task], args),
+                         ["ring replay retrieval position mismatch: retrieval-2"])
+        self.assertIsNone(row["error"])
 
     def test_ring(self):
         w = RingFixture([0] * 33)

@@ -336,7 +336,7 @@ def select_ring_inputs(inputs, smoke=False):
     by_position = {}
     numbered = []
     for key in inputs:
-        match = re.fullmatch(r"retrieval-([0-9]+)", key)
+        match = re.fullmatch(r"retrieval-(0|[1-9][0-9]*)", key)
         if match is None:
             raise ValueError(f"invalid ring retrieval key {key!r}")
         numbered.append((int(match[1]), key))
