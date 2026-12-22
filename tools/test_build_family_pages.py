@@ -1741,9 +1741,11 @@ class FamilyCoverageTest(unittest.TestCase):
         ):
             with self.subTest(slug=slug, wave=wave):
                 _, notes = MODULE.family_intro({"id": slug})
-                links = re.findall(re.escape(MODULE.ARCANE_TRACKER) + r"#L(\d+)", notes)
-                rows = [tracker[int(line) - 1] for line in links]
-                row, = [row for row in rows if row.startswith(f"| **{wave}** |")]
+                href = MODULE.arcane_wave_href(wave)
+                self.assertIn(f'href="{href}"', notes)
+                self.assertIn(f"/blob/{MODULE.ARCANE_TRACKER_REV}/", href)
+                self.assertNotIn(f"/blob/main/{MODULE.ARCANE_TRACKER}#L", notes)
+                row, = [row for row in tracker if row.startswith(f"| **{wave}** |")]
                 self.assertIn(model, row)
                 for value in values:
                     self.assertIn(value, row)
