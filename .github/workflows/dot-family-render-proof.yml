@@ -1,0 +1,42 @@
+name: Arcane family page drift proof (one-off)
+on:
+  push:
+    branches: [dot/arcane-family-render-proof]
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a795b19f3001bc9bfe3684b3710036cd28d4733c
+          persist-credentials: false
+      - name: Render checked-in family pages and emit independently verifiable edits
+        run: |
+          python3 - <<'PY'
+          import base64
+          import difflib
+          import hashlib
+          import json
+          import pathlib
+          import runpy
+          import subprocess
+          m = runpy.run_path("tools/build-family-pages.py")
+          assert m["generate"](False) == 0
+          expected = {"models/deepseek-coder-v2.html", "models/glm-4-7.html", "models/inkling-2-mini.html", "models/ornith-1-5.html"}
+          changed = set(subprocess.check_output(["git", "diff", "--name-only"], text=True).splitlines())
+          assert changed == expected, changed
+          for path in sorted(changed):
+              old = subprocess.check_output(["git", "show", "HEAD:" + path])
+              new = pathlib.Path(path).read_bytes()
+              a, b = old.decode().split("\n"), new.decode().split("\n")
+              ops = [[i1, i2, b[j1:j2]] for kind, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if kind != "equal"]
+              data = json.dumps({"path": path, "ops": ops, "old": hashlib.sha256(old).hexdigest(), "new": hashlib.sha256(new).hexdigest()}, ensure_ascii=True, separators=(",", ":"))
+              encoded = base64.b64encode(data.encode()).decode()
+              for i in range(0, len(encoded), 2048):
+                  print("FAMILY_PATCH", path, i // 2048, encoded[i:i+2048])
+          PY
+          python3 tools/build-family-pages.py --check
+          git diff --stat
