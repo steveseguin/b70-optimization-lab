@@ -8,49 +8,41 @@ permissions:
   contents: read
 
 jobs:
-  inventory:
+  fresh-windows-checkout:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Fresh normal Windows checkout of the exact draft
+        shell: bash
+        run: |
+          git version
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin a2a28efb8129cfba3dc4d5b2dea2da0c75be4da1
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "a2a28efb8129cfba3dc4d5b2dea2da0c75be4da1"
+          git diff --quiet HEAD --
+          echo "WINDOWS_CHECKOUT_PASS"
+  capture-filename:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Inventory Windows-incompatible tracked paths
+      - name: Check Bash syntax and actual filename expression with synthetic addresses
         run: |
           git init -q
           git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
-          git fetch --no-tags --depth=1 --filter=blob:none origin 48ef2ef1213599350e1a1acea41d727571de772b
-          python3 - <<'PY'
-          from collections import Counter
+          git fetch --no-tags --depth=1 --filter=blob:none origin a2a28efb8129cfba3dc4d5b2dea2da0c75be4da1
+          git show FETCH_HEAD:experiments/qwen38-27b-b70/scripts/hang-capture.sh > "$RUNNER_TEMP/hang-capture.sh"
+          git ls-tree FETCH_HEAD experiments/qwen38-27b-b70/scripts/hang-capture.sh
+          bash -n "$RUNNER_TEMP/hang-capture.sh"
+          python3 - "$RUNNER_TEMP/hang-capture.sh" <<'PY'
+          import pathlib
           import subprocess
-          records = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "-z", "FETCH_HEAD"])
-          paths = [p.decode("utf-8", "surrogateescape") for p in records.split(b"\0") if p]
-          entries = subprocess.check_output(["git", "ls-tree", "-r", "-z", "FETCH_HEAD"])
-          blobs = {}
-          for entry in entries.split(b"\0"):
-              if entry:
-                  meta, filename = entry.split(b"\t", 1)
-                  blobs[filename.decode("utf-8", "surrogateescape")] = meta.decode().split()
-          existing = {path.casefold() for path in paths}
-          destinations = set()
-          for source in (path for path in paths if ":" in path):
-              destination = source.replace(":", "-")
-              folded = destination.casefold()
-              if folded in existing or folded in destinations:
-                  raise AssertionError(f"rename collision: {destination!r}")
-              destinations.add(folded)
-              print("RENAME", *blobs[source], source, destination, sep="\t")
-          print(f"COLLISION_FREE={len(destinations)}")
-          counts = Counter()
-          for path in paths:
-              reasons = set()
-              for part in path.split("/"):
-                  if any(c in '<>:"\\|?*' or ord(c) < 32 for c in part):
-                      reasons.add("invalid-char")
-                  if part.endswith((" ", ".")):
-                      reasons.add("trailing-dot-or-space")
-                  stem = part.split(".", 1)[0].upper()
-                  if stem in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in "123456789¹²³"), *(f"LPT{i}" for i in "123456789¹²³")}:
-                      reasons.add("reserved-name")
-              if reasons:
-                  counts.update(reasons)
-                  print(f"INVALID {sorted(reasons)} {path!r}")
-          print(f"TRACKED={len(paths)} REASONS={dict(sorted(counts.items()))}")
+          import sys
+          text = pathlib.Path(sys.argv[1]).read_text()
+          expression = next(line.strip() for line in text.splitlines() if 'hw-' in line and 'cat "$g"' in line)
+          for address in ("0000:03:00.0", "0000:e3:00.0"):
+              actual = subprocess.check_output(["bash", "-ec", "bdf=$1; printf '%s' " + '"' + expression.split(' > "$o/', 1)[1].split('" 2>', 1)[0] + '"', "test", address], text=True)
+              assert actual == "hw-" + address.replace(":", "-") + ".txt", actual
+          print("CAPTURE_FILENAMES_PASS")
           PY
