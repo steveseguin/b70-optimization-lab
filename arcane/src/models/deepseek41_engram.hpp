@@ -6,6 +6,15 @@
 #include "../../include/runtime/platform.hpp"
 #endif
 
+#if defined(__linux__) && defined(O_DIRECT) && __has_include(<linux/io_uring.h>)
+#include <linux/io_uring.h>
+#include <poll.h>
+#include <sys/syscall.h>
+#if defined(SYS_io_uring_setup) && defined(SYS_io_uring_enter) && defined(IORING_FEAT_FAST_POLL)
+#define B70_DSV41_HAS_URING 1
+#endif
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -855,6 +864,171 @@ inline void engram_dequant_row(uint32_t tensor_type, const uint8_t* row, float* 
 }
 
 namespace detail {
+#ifdef B70_DSV41_HAS_URING
+// Linux direct-read batching inspired by steveseguin/b70-soft-mxfp4
+// 63b3d0be, csrc/dsv41_direct.hpp. Each worker owns its SQ/CQ. Only
+// private staging pages are submitted, never cache or decoder storage.
+class DirectRows {
+    static constexpr unsigned page = 4096, stride = 2 * page;
+    static_assert(kRowBytesBf16 <= page);
+    struct Mapping {
+        Mapping() = default;
+        Mapping(const Mapping&) = delete;
+        Mapping& operator=(const Mapping&) = delete;
+        uint8_t* base = nullptr;
+        size_t bytes = 0;
+        bool map(int fd, size_t n, off_t offset) {
+            void* p = ::mmap(nullptr, n, PROT_READ | PROT_WRITE,
+                             MAP_SHARED | (fd < 0 ? MAP_ANONYMOUS : 0), fd, offset);
+            if (p == MAP_FAILED) return false;
+            base = static_cast<uint8_t*>(p);
+            bytes = n;
+            return true;
+        }
+        ~Mapping() { if (base) ::munmap(base, bytes); }
+        std::atomic_ref<unsigned> word(unsigned off) {
+            return std::atomic_ref<unsigned>(*reinterpret_cast<unsigned*>(base + off));
+        }
+    };
+
+    struct Ring {
+        io_uring_params p{};
+        int fd = -1;
+        Mapping sq, cq, entries;
+        ~Ring() { if (fd >= 0) ::close(fd); }
+
+        bool setup(unsigned depth) {
+            do { fd = ::syscall(SYS_io_uring_setup, depth, &p); } while (fd < 0 && errno == EINTR);
+            if (fd < 0) return false;
+            // Separate mappings also work when SINGLE_MMAP is advertised.
+            return sq.map(fd, p.sq_off.array + p.sq_entries * sizeof(unsigned), IORING_OFF_SQ_RING) &&
+                   cq.map(fd, p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe), IORING_OFF_CQ_RING) &&
+                   entries.map(fd, p.sq_entries * sizeof(io_uring_sqe), IORING_OFF_SQES);
+        }
+
+        int enter(unsigned submit, unsigned wait) const {
+            int rc;
+            do {
+                rc = ::syscall(SYS_io_uring_enter, fd, submit, wait,
+                               wait ? IORING_ENTER_GETEVENTS : 0, nullptr, 0);
+            } while (rc < 0 && errno == EINTR);
+            return rc;
+        }
+
+        // One bounded wave. No allocation, cache lock, callback or exception
+        // until every submitted request (including failures) is accounted for.
+        bool read(int file, uint8_t* pages, const uint64_t* offsets, unsigned count, size_t rb) {
+            auto tail = sq.word(p.sq_off.tail);
+            unsigned pos = tail.load(std::memory_order_relaxed);
+            if (pos != sq.word(p.sq_off.head).load(std::memory_order_acquire)) return false;
+            auto* array = reinterpret_cast<unsigned*>(sq.base + p.sq_off.array);
+            auto* requests = reinterpret_cast<io_uring_sqe*>(entries.base);
+            for (unsigned i = 0; i < count; ++i) {
+                const unsigned index = pos++ & (p.sq_entries - 1);
+                array[index] = index;
+                auto& r = requests[index];
+                r = {};
+                r.opcode = IORING_OP_READ;
+                r.fd = file;
+                r.off = offsets[i] & ~uint64_t(page - 1);
+                r.addr = uintptr_t(pages + i * stride);
+                r.user_data = offsets[i] % page + rb; // minimum complete result, even at EOF
+                r.len = r.user_data <= page ? page : stride;
+            }
+            tail.store(pos, std::memory_order_release);
+            unsigned sent = 0;
+            while (sent < count) {
+                const int n = enter(count - sent, 0);
+                if (n <= 0) break;
+                sent += unsigned(n);
+            }
+            bool ok = sent == count;
+            auto head = cq.word(p.cq_off.head);
+            unsigned cursor = head.load(std::memory_order_relaxed);
+            auto ready = cq.word(p.cq_off.tail);
+            auto* results = reinterpret_cast<io_uring_cqe*>(cq.base + p.cq_off.cqes);
+            while (sent) {
+                if (ready.load(std::memory_order_acquire) - cursor < sent && enter(0, sent) < 0) {
+                    // Failed waits do not cancel submitted reads. Drain via poll
+                    // before retiring this ring, including on partial submission.
+                    ok = false;
+                    pollfd event{fd, POLLIN, 0};
+                    ::poll(&event, 1, -1);
+                }
+                const unsigned end = ready.load(std::memory_order_acquire);
+                sent -= end - cursor;
+                while (cursor != end) {
+                    const auto& result = results[cursor++ & (p.cq_entries - 1)];
+                    if (result.res < int(result.user_data)) ok = false;
+                }
+                head.store(cursor, std::memory_order_release);
+            }
+            return ok;
+        }
+    };
+
+public:
+    static constexpr unsigned max_depth = (2u << 20) / stride;
+    DirectRows() = default;
+    DirectRows(const DirectRows&) = delete;
+    DirectRows& operator=(const DirectRows&) = delete;
+    ~DirectRows() {
+        rings_.reset();
+        if (file_ >= 0) ::close(file_);
+    }
+
+    bool setup(const MappedFile& source, unsigned workers) {
+        do { file_ = ::open(source.path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC); }
+        while (file_ < 0 && errno == EINTR);
+        struct stat a{}, b{};
+        if (file_ < 0 || ::fstat(source.fd, &a) || ::fstat(file_, &b) ||
+            a.st_dev != b.st_dev || a.st_ino != b.st_ino || !S_ISREG(b.st_mode)) return false;
+        if (!workers || workers > max_depth) return false;
+        depth_ = std::clamp(env_int("B70_DSV41_ENGRAM_URING_QD", int(max_depth)), 1, int(max_depth / workers));
+        if (!budget_.reserve(workers * depth_)) return false;
+        rings_ = std::make_unique<Ring[]>(workers);
+        for (unsigned i = 0; i < workers; ++i)
+            if (!rings_[i].setup(depth_)) return false;
+        return pages_.map(-1, workers * depth_ * stride, 0);
+    }
+
+    unsigned depth() const { return enabled_ ? depth_ : 0; }
+    const uint8_t* row(size_t worker, unsigned i, uint64_t offset) const {
+        return pages_.base + (worker * depth_ + i) * stride + offset % page;
+    }
+    bool read(size_t worker, const uint64_t* offsets, unsigned count, size_t rb) {
+        if (!enabled_ || count > depth_ || rb > page) return false;
+        if (rings_[worker].read(file_, pages_.base + worker * depth_ * stride, offsets, count, rb)) return true;
+        // Unsupported direct I/O, short data or failed submission. Never
+        // resubmit leftover SQEs. Re-read the entire wave via read_at().
+        enabled_ = false;
+        return false;
+    }
+
+private:
+    int file_ = -1;
+    unsigned depth_ = 0;
+    std::atomic<bool> enabled_{true};
+    // Bound staging across both modules and concurrent readers. Destroy
+    // the mapping before releasing its share, including on setup failure.
+    struct Budget {
+        inline static std::atomic<unsigned> used{0};
+        unsigned slots = 0;
+        bool reserve(unsigned n) {
+            unsigned old = used.load();
+            do {
+                if (n > max_depth - old) return false;
+            } while (!used.compare_exchange_weak(old, old + n));
+            slots = n;
+            return true;
+        }
+        ~Budget() { used -= slots; }
+    } budget_;
+    Mapping pages_;
+    std::unique_ptr<Ring[]> rings_;
+};
+#endif
+
 // launch() numbers unique rows in order of first appearance. A repeated
 // index therefore always names an already expanded destination in this batch.
 template<class Index, class Decode>
@@ -901,6 +1075,9 @@ inline void expand_duplicate_iq4_nl_rows(const uint8_t* slab, const size_t* indi
 // NVMe still scales with queue depth there and idle readers cost no host memory. B70_DSV41_ENGRAM_FAST=0 keeps the
 // earlier reader: four (WORKERS) readers bound to each module, first-appearance dedup, raw slab and serial expansion
 // on the consumer thread.
+// Linux: B70_DSV41_ENGRAM_URING_DIRECT=0 forces buffered reads. The default
+// batches cache misses per worker, up to B70_DSV41_ENGRAM_URING_QD reads
+// each (8 at 32 workers), always within a shared 2 MiB staging budget.
 class DeepSeek41EngramReader {
 public:
     static constexpr size_t kMaxPositions = 4096;
@@ -995,41 +1172,35 @@ private:
               data_(count_ ? std::make_unique_for_overwrite<uint8_t[]>(count_ * ways * rb) : nullptr),
               bytes_(count_ ? sizeof(RowCache) + count_ * (sizeof(Set) + ways * rb) : 0) {}
 
-        void read(const EngramTable& table, size_t module, uint32_t version, uint32_t row, uint8_t* dst) {
-            // Version starts at one, leaving tag zero empty even for module 0, row 0.
+        // No lock across I/O. Each module has only one active batch and
+        // launch() deduplicates keys. Publish only complete rows.
+        bool access(size_t module, uint32_t version, uint32_t row, uint8_t* raw, size_t rb, bool publish) {
             static_assert(kModules == 2 && kRows <= INT32_MAX);
-            const size_t rb = table.row_bytes;
-            if (!count_) {
-                table.file->read_at(dst, rb, table.table_base_off + uint64_t(row) * rb);
-                return;
-            }
             const uint32_t key = (uint32_t(module) << 31) | row;
             const uint64_t tag = (uint64_t(version) << 32) | key;
             const size_t i = (row ^ (module * 0x9e3779b9u)) & (count_ - 1);
             auto& set = sets_[i];
             auto& stripe = locks_[i % stripes];
             uint8_t* base = data_.get() + i * ways * rb;
-            {
-                std::lock_guard lock(stripe.mu);
+            std::lock_guard lock(stripe.mu);
+            if (!publish) {
                 for (size_t w = 0; w < ways; ++w) {
                     if (set.tags[w] == tag) {
-                        std::memcpy(dst, base + w * rb, rb);
+                        std::memcpy(raw, base + w * rb, rb);
                         set.touch(w);
                         ++stripe.hits;
-                        return;
+                        return true;
                     }
                 }
                 ++stripe.misses;
+                return false;
             }
-            // No lock across I/O. launch() deduplicates keys within the only
-            // active batch for this module. Publish only a complete read.
-            table.file->read_at(dst, rb, table.table_base_off + uint64_t(row) * rb);
-            std::lock_guard lock(stripe.mu);
             const size_t w = set.order[ways - 1];
             if (set.tags[w]) ++stripe.evictions;
-            std::memcpy(base + w * rb, dst, rb);
+            std::memcpy(base + w * rb, raw, rb);
             set.tags[w] = tag;
             set.touch(w);
+            return true;
         }
 
         CacheStats stats() {
@@ -1070,6 +1241,9 @@ private:
     };
     const EngramTable table_;
     std::unique_ptr<RowCache> cache_;
+#ifdef B70_DSV41_HAS_URING
+    std::unique_ptr<detail::DirectRows> direct_;
+#endif
     const bool draft_prefetch_ = env_flag("B70_DSV41_ENGRAM_DRAFT_PREFETCH",
                                           env_flag("B70_DSV41_ENGRAM_DRAFT_OVERLAP", true));
     bool fast_ = true;
@@ -1119,28 +1293,65 @@ private:
         return best;
     }
 
-    void read_row(const Slot& s, size_t j, uint8_t* dst) {
-        const auto row = uint32_t(s.unique[j]);
-        if (cache_) cache_->read(table_, size_t(&s - slots_), s.table.version, row, dst);
-        else table_.file->read_at(dst, table_.row_bytes, table_.table_base_off + uint64_t(row) * table_.row_bytes);
-    }
-
-    // Worker `id` of n_workers_ reads rows [id * U / n, (id + 1) * U / n): ascending offsets, and at least one row
-    // each whenever U >= n.
+    // Fast workers own contiguous sorted slices. Legacy workers stride
+    // through first appearances and leave decoding to the consumer.
     template<class Decode>
-    void fast_rows(Slot& s, size_t id, size_t& done, Decode decode) {
+    void read_rows(Slot& s, size_t id, size_t& done, Decode decode) {
+        const size_t module = size_t(&s - slots_), rb = table_.row_bytes;
         const size_t n = s.unique.size();
-        const size_t j1 = (id + 1) * n / n_workers_;
+        const size_t begin = fast_ ? id * n / n_workers_ : id;
+        const size_t end = fast_ ? (id + 1) * n / n_workers_ : n;
+        const size_t step = fast_ ? 1 : n_workers_;
         alignas(64) uint8_t raw[kMaxRowBytes];
-        for (size_t j = id * n / n_workers_; j < j1 && !s.cancel.load(); ++j) {
-            if (!s.done[j]) {
-                read_row(s, j, raw);
+        auto finish = [&](size_t j, bool miss) {
+            if (miss && cache_) cache_->access(module, s.table.version, s.unique[j], raw, rb, true);
+            if (fast_) {
                 decode(raw, s.dequant.data() + j * kWidth);
-                // The worker publishes both writes by taking mu_ before decrementing active.
                 s.done[j] = 1;
+            } else {
+                std::memcpy(s.slab.data() + j * rb, raw, rb);
             }
             ++done;
+        };
+#ifdef B70_DSV41_HAS_URING
+        const size_t worker = fast_ ? id : module * n_workers_ + id;
+        const unsigned depth = direct_ ? direct_->depth() : 0;
+        uint64_t offsets[detail::DirectRows::max_depth];
+        size_t indices[detail::DirectRows::max_depth];
+        unsigned pending = 0;
+        auto flush = [&] {
+            if (!pending || s.cancel.load()) return;
+            const bool direct = direct_->read(worker, offsets, pending, rb);
+            for (unsigned i = 0; i < pending && !s.cancel.load(); ++i) {
+                if (direct) std::memcpy(raw, direct_->row(worker, i, offsets[i]), rb);
+                else table_.file->read_at(raw, rb, offsets[i]);
+                finish(indices[i], true);
+            }
+            pending = 0;
+        };
+#endif
+        for (size_t j = begin; j < end && !s.cancel.load(); j += step) {
+            if (fast_ && s.done[j]) { ++done; continue; }
+            const uint32_t row = uint32_t(s.unique[j]);
+            if (cache_ && cache_->access(module, s.table.version, row, raw, rb, false)) {
+                finish(j, false);
+                continue;
+            }
+            const uint64_t offset = table_.table_base_off + uint64_t(row) * rb;
+#ifdef B70_DSV41_HAS_URING
+            if (depth) {
+                offsets[pending] = offset;
+                indices[pending++] = j;
+                if (pending == depth) flush();
+                continue;
+            }
+#endif
+            table_.file->read_at(raw, rb, offset);
+            finish(j, true);
         }
+#ifdef B70_DSV41_HAS_URING
+        flush();
+#endif
     }
 
     // only < 0: a shared fast-pool worker serving both modules; otherwise a legacy reader bound to module `only`.
@@ -1157,14 +1368,7 @@ private:
             lock.unlock();
             size_t done = 0;
             try {
-                if (fast_) {
-                    with_decoder([&](auto decode) { fast_rows(s, id, done, decode); });
-                } else {
-                    for (size_t j = id; j < s.unique.size() && !s.cancel.load(); j += n_workers_) {
-                        read_row(s, j, s.slab.data() + j * table_.row_bytes);
-                        ++done;
-                    }
-                }
+                with_decoder([&](auto decode) { read_rows(s, id, done, decode); });
                 lock.lock();
             } catch (...) {
                 lock.lock();
@@ -1287,7 +1491,7 @@ private:
         ++s.epoch;
         s.queued = ++launches_;
         if (all_done) {
-            // No worker will see this epoch. Report the same logical slices as fast_rows().
+            // No worker will see this epoch. Report the same logical slices as read_rows().
             const size_t n = s.unique.size();
             for (size_t i = 0; i < n_workers_; ++i)
                 s.reads[i] = (i + 1) * n / n_workers_ - i * n / n_workers_;
@@ -1337,6 +1541,13 @@ public:
         if (workers <= 0)
             workers = env_int("B70_DSV41_ENGRAM_WORKERS", int(fast_ ? kDefaultFastWorkers : kWorkers));
         n_workers_ = size_t(std::clamp(workers, 1, int(kMaxWorkers)));
+#ifdef B70_DSV41_HAS_URING
+        if (env_flag("B70_DSV41_ENGRAM_URING_DIRECT", true)) {
+            auto direct = std::make_unique<detail::DirectRows>();
+            if (direct->setup(*table_.file, unsigned(fast_ ? n_workers_ : kModules * n_workers_)))
+                direct_ = std::move(direct);
+        }
+#endif
         for (auto& s : slots_) s.reads.assign(n_workers_, 0);
         try {
             if (fast_) {
@@ -1363,6 +1574,13 @@ public:
         }
     }
 
+    unsigned direct_depth() const noexcept {
+#ifdef B70_DSV41_HAS_URING
+        return direct_ ? direct_->depth() : 0;
+#else
+        return 0;
+#endif
+    }
     bool fast_mode() const noexcept { return fast_; }
     size_t workers() const noexcept { return n_workers_; }
     size_t thread_count() const noexcept { return threads_.size(); }
@@ -1520,3 +1738,7 @@ public:
 };
 
 } // namespace b70::dsv41_engram
+
+#ifdef B70_DSV41_HAS_URING
+#undef B70_DSV41_HAS_URING
+#endif
