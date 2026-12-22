@@ -9,17 +9,16 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
-      - name: Check out current Arcane source without legacy archive
+      - name: Check out #555 Arcane source without legacy archive
         shell: bash
         run: |
           git init -q
           git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
-          git fetch --no-tags --depth=1 --filter=blob:none origin 203a92d33616e1bdf768803cf89f38ad19949250
+          git fetch --no-tags --depth=1 --filter=blob:none origin a2a28efb8129cfba3dc4d5b2dea2da0c75be4da1
           git sparse-checkout init --cone
           git sparse-checkout set arcane scripts tools
           git checkout --detach FETCH_HEAD
           git sparse-checkout list
-          test -f arcane/include/runtime/l0_kernel_dispatch.hpp
           test -f arcane/src/models/qwen4_graph.hpp
           test -f arcane/scripts/build.sh
           test ! -e archive
