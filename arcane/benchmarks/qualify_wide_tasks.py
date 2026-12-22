@@ -455,7 +455,8 @@ def complete(url, arm, task, settings, timeout, start):
     body = dict(settings, messages=[{"role": "user", "content": task.prompt}])
     data = dict(key=task.key, family=task.family, position=task.position, request_sha256=digest(body),
                 dispatch_ms=(time.monotonic()-start)*1000)
-    chunks, stamps, usage = [], [], {}
+    chunks, stamps, usage = [], [], None
+    finish = None
     with request(url, "/v1/chat/completions", arm, timeout, body, task.key) as response:
         for line in response:
             now = time.monotonic()
@@ -467,25 +468,47 @@ def complete(url, arm, task, settings, timeout, start):
             if raw == b"[DONE]":
                 break
             event = json.loads(raw)
-            usage = event.get("usage") or usage
+            if event.get("error") is not None:
+                raise ValueError(f"SSE error for {task.key}: {event['error']!r}")
             for choice in event.get("choices", []):
                 delta = choice.get("delta", {})
-                if delta.get("content") or delta.get("reasoning_content"):
+                has_text = bool(delta.get("content") or delta.get("reasoning_content"))
+                reason = choice.get("finish_reason")
+                if finish is not None and (has_text or reason is not None):
+                    raise ValueError(f"content or second finish after terminal event for {task.key}")
+                if has_text:
                     stamps.append(now)
                 chunks.append(delta.get("content") or "")
-                if choice.get("finish_reason"):
-                    data["finish"] = choice["finish_reason"]
+                if reason is not None:
+                    if reason not in ("stop", "length"):
+                        raise ValueError(f"unexpected finish reason for {task.key}: {reason!r}")
+                    finish = reason
+            if event.get("usage") is not None:
+                if finish is None or usage is not None:
+                    raise ValueError(f"missing terminal or duplicate usage for {task.key}")
+                usage = event["usage"]
         else:
             raise ValueError(f"truncated SSE response {task.key}")
-    if not usage or not stamps:
+    if finish is None:
+        raise ValueError(f"missing finish reason for {task.key}")
+    if not isinstance(usage, dict) or not stamps:
         raise ValueError(f"no token timing/usage for {task.key}")
-    completion = usage["completion_tokens"]
-    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-    return dict(data, text="".join(chunks), prompt_tokens=usage["prompt_tokens"], cached_tokens=cached,
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    total = usage.get("total_tokens")
+    if (type(prompt) is not int or prompt <= 0 or type(completion) is not int or completion <= 0
+            or type(total) is not int or total != prompt + completion):
+        raise ValueError(f"invalid reported token totals for {task.key}")
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    # Arcane omits prompt_tokens_details when its prefill observer cannot
+    # establish the restored count. Missing is unknown, not an uncached run.
+    if type(cached) is not int or not 0 <= cached <= prompt:
+        raise ValueError(f"missing or invalid reported cached tokens for {task.key}")
+    return dict(data, finish=finish, text="".join(chunks), prompt_tokens=prompt, cached_tokens=cached,
                 output_tokens=completion, ttft_ms=1000*(stamps[0]-start),
                 itl_ms=1000*(stamps[-1]-stamps[0])/(completion-1) if completion > 1 and len(stamps)>1 else None,
                 elapsed_ms=1000*(time.monotonic()-start))
-
 
 def measure(url, arm, tasks, concurrency, settings, timeout):
     # Synchronized bursts, bounded by slots. No judge CPU time in the interval.
