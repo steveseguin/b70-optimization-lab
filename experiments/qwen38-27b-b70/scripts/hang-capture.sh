@@ -36,8 +36,10 @@ capture() {  # dir
       head -12 $t/stack 2>/dev/null | sed 's/^/    /'
     done > "$o/tasks-$p.txt"
   done
+  local bdf
   for g in /sys/kernel/debug/dri/0000:*/gt0/hw_engines; do
-    [[ -e $g ]] && cat "$g" > "$o/hw-$(echo "$g" | cut -d/ -f6).txt" 2>/dev/null
+    bdf=$(echo "$g" | cut -d/ -f6)
+    [[ -e $g ]] && cat "$g" > "$o/hw-${bdf//:/-}.txt" 2>/dev/null
   done
   journalctl -k --since "-3 min" --no-pager -o short-precise > "$o/kernel.txt" 2>/dev/null
   date '+%F %T.%N' > "$o/time"
