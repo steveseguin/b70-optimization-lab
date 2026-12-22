@@ -757,6 +757,18 @@ jobs:
         working-directory: arcane
         timeout-minutes: 2
         run: python3 -B tests/test_lfm3_vmm_growth_clear.py
+      - name: Test Inkling asymmetric Q4 KV format isolation on CPU
+        timeout-minutes: 3
+        run: |
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dir"' EXIT
+          for target in bmg xe_lpg; do
+            flags=()
+            if [ "$target" = xe_lpg ]; then flags=(-DB70_XE_LPG); fi
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all "${flags[@]}" arcane/tests/test_w25z_inkling_q4_kv_cpu.cpp -o "$test_dir/q4_kv"
+            echo "==> Host-only $target Q4 format gate"
+            timeout 45 "$test_dir/q4_kv"
+          done
       - name: Test Inkling verifier cost override on CPU
         working-directory: arcane
         run: |
