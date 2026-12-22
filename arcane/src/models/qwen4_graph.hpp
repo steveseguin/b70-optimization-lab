@@ -6873,6 +6873,8 @@ private:
             return rot ? CurPack::xebit_rotated : CurPack::none;
         }
         sycl::half* wide_lo = nullptr;
+        // Wave-25S: single-read XMX kernels for 16..32 plain wide rows.
+        [[maybe_unused]] const bool fast_ops = use_wide_fast_ops(q, M, wide, wide_mtp) && M <= 32;
         auto down_xmx = [&](const DevWeight& weight, float* inject, bool emit_lo) {
             if (wide_p1) {
 #ifndef B70_XE_LPG
@@ -6885,6 +6887,11 @@ private:
                     xmx_scratch_pool().acquire(q, 32u * hc_dim, 0, p, sx);
                     if (!reuse_xn_p) launch_xmx_split_x<1>(q, hc_xn, p, nullptr, M, 32, hc_dim);
                     wide_lo = reinterpret_cast<sycl::half*>(rk.d_hc_lo_inj);
+                    if (fast_ops) {
+                        qwen4_wide::xmx_wide::launch_hc_down(q, weight.ptr, reinterpret_cast<const sycl::half*>(p),
+                                                             rk.d_hc_lo, inject, wide_lo, M);
+                        return;
+                    }
                     qwen4_wide::launch_wide_hc(q, weight.ptr, reinterpret_cast<const sycl::half*>(p),
                                               rk.d_hc_lo, inject, wide_lo, M);
                     return;
@@ -7037,6 +7044,20 @@ private:
                     }
                 }
             }
+#ifndef B70_XE_LPG
+            if (wide_lo && fast_ops && hc == 4 && (!want_xe_rot || xmx_prefill_on)) {
+                ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
+                                           static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0);
+                const int8_t* signs = nullptr;
+                sycl::half* rot = nullptr;
+                if (want_xe_rot) {
+                    signs = xebit4_scratch_pool().get_signs(q, cfg.had_seed, cfg.n_embd);
+                    rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(xebit4_xmx_mpad(M)) * cfg.n_embd);
+                }
+                qwen4_wide::xmx_wide::launch_hc_up_mean(q, hw.up.ptr, wide_lo, hc_xn, signs, cur_out, rot, M);
+                return want_xe_rot ? CurPack::xebit_rotated : CurPack::none;
+            }
+#endif
             {
                 ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
                 if (wide_lo) {
@@ -8715,13 +8736,20 @@ private:
                 use_wide_fast_ops(q, M, wide, wide_mtp)) {
                 ScopedProfSink _(pr, l_rtr, static_cast<double>(lw.w_router.nbytes) +
                                             static_cast<double>(M) * cfg.expert_count * 4.0);
-                // The original final 1..4 rows use a different summation order.
-                // Keep that dispatch intact even when ESIMD decode is disabled.
-                const int tail = M % 8 <= 4 ? M % 8 : 0;
-                const int bulk = M - tail;
-                qwen4_wide::launch_router_logits(q, lw.w_router.ptr, rk.d_cur, rk.d_router_logits, bulk);
-                if (tail) launch_gemv_kpar<GGML_BF16>(q, lw.w_router.ptr, rk.d_cur + bulk * 2048,
-                                                      rk.d_router_logits + bulk * 256, 256, 2048, tail);
+#ifndef B70_XE_LPG
+                if (M <= 32) {
+                    qwen4_wide::xmx_wide::launch_router(q, lw.w_router.ptr, rk.d_cur, rk.d_router_logits, M);
+                } else
+#endif
+                {
+                    // The original final 1..4 rows use a different summation order.
+                    // Keep that dispatch intact even when ESIMD decode is disabled.
+                    const int tail = M % 8 <= 4 ? M % 8 : 0;
+                    const int bulk = M - tail;
+                    qwen4_wide::launch_router_logits(q, lw.w_router.ptr, rk.d_cur, rk.d_router_logits, bulk);
+                    if (tail) launch_gemv_kpar<GGML_BF16>(q, lw.w_router.ptr, rk.d_cur + bulk * 2048,
+                                                          rk.d_router_logits + bulk * 256, 256, 2048, tail);
+                }
                 const sycl::nd_range<1> range(M * 16, 16);
                 if (eff_top_k == 6)
                     prof_emit(q.parallel_for(range, qwen4_wide::WideTop6{rk.d_router_logits, rk.d_exp_ids, rk.d_exp_wts}));
@@ -9261,6 +9289,14 @@ private:
             if (lm_w.type == GGML_XEBIT4) {
                 launch_xebit4_gemm(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out, nullptr, false, lm_rot_ready == CurPack::xebit_rotated);
             } else {
+#ifndef B70_XE_LPG
+                // Wave-25S: one FP16 plane (GRF 128) instead of two BF16 planes. No gain at 16 rows, so keep that path.
+                if (!use_mtp_res && B_out >= 24 && B_out <= 32 && lm_w.type == GGML_Q8_0_P && !lm_w.dense_dpas_repacked &&
+                    lm_w.N == v_cnt && lm_w.K == cfg.n_embd && aligned_hc(lm_w.ptr) && aligned_hc(rk.d_logits) &&
+                    use_wide_fast_ops(q, B_out, wide)) {
+                    launch_gemm_xmx_dpas<GGML_Q8_0_P, 2, 8, true>(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
+                } else
+#endif
                 launch_gemm(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
             }
         }

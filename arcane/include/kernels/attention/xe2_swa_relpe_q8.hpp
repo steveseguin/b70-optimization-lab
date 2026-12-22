@@ -24,6 +24,7 @@
 #include "xe2_swa_relpe.hpp"
 
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <limits>
 
@@ -509,6 +510,150 @@ struct WideWinQ8K {
         for (int g = 0; g < G; ++g) part[(g * NB + bi) * CH + lc] = acc[g];
     }
 };
+
+#ifndef B70_XE_LPG
+// Inkling wide Ring9 decode. One work-group owns all three queries of a KV head.
+// Keep the W25G dot, softmax sum tree and 128-position P.V block order. Only the
+// maxima are regrouped. Q storage becomes the subgroup sums after the score barrier,
+// and V scales share storage with the later P.V partials.
+template <int WGS>
+struct WideWinTiledQ8K {
+    // Short batches start at key zero. A sliding window may span a ninth partial block.
+    static constexpr bool Short = WGS < 1024;
+    static constexpr int G = 3, NS = WGS / SG, NB = WGS / PVB + (Short ? 0 : 1), SUMS = HD / SG;
+    static_assert(WGS >= G * HD && WGS % PVB == 0 && PVB == HD);
+    WideAttnQ8Args a;
+    sycl::local_accessor<float, 1> qs, scores, part, maxima;
+    int kd, qld, sld;
+    B70_SWA_Q8_PROPS
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto &h = a.h;
+        const auto sg = it.get_sub_group();
+        const int lane = (int)sg.get_local_linear_id(), sgi = (int)sg.get_group_linear_id();
+        const int l = sgi * SG + lane, grp = (int)it.get_group(0), t = grp / h.nkvh, kvh = grp % h.nkvh;
+        const WideRow rw = gptr(h.rows)[t];
+        const int p = rw.pos, lo = Short ? 0 : sycl::max(0, p - h.win + 1), nk = p - lo + 1;
+        const size_t row = (size_t)t * h.nh + kvh * G, offset = (size_t)rw.slot * a.kv.slot_elems;
+        const size_t scales = (size_t)rw.slot * a.kv.slot_scales;
+        const bool in = l < nk;
+        const int cp = Short ? sycl::min(l, p) : ring9_slot(in ? lo + l : p);
+        part[l] = in ? gptr(a.kv.V_sc)[scales + kvh * RING9 + cp] : 0.0f;
+        if (l < G * HD) qs[l] = gptr(h.Q)[(size_t)t * qld + kvh * G * HD + l];
+        lbar(it);
+
+        float sc[G] = {};
+        if (sycl::any_of_group(sg, in)) {
+            const auto *kr = gptr(a.kv.K_q8) + offset + (size_t)cp * kd + kvh * HD;
+            const float ks = gptr(a.kv.K_sc)[scales + (size_t)cp * h.nkvh + kvh] * h.scale;
+#pragma unroll
+            for (int d = 0; d < HD; d += SG) {
+                const auto k = ldq16(kr + d);
+                float qv[G];
+#pragma unroll
+                for (int g = 0; g < G; ++g) qv[g] = qs[g * HD + d + lane];
+#pragma unroll
+                for (int u = 0; u < SG; ++u) {
+                    const float x = (float)k[u];
+#pragma unroll
+                    for (int g = 0; g < G; ++g) sc[g] = mac(sc[g], sycl::select_from_group(sg, qv[g], u), x);
+                }
+            }
+#pragma unroll
+            for (int g = 0; g < G; ++g) sc[g] *= ks;
+            const int dist = nk - 1 - l;
+            if (in && dist < h.ext) {
+                const auto bias = sr::detail::rel_row(gptr(h.rel_bias), dist);
+#pragma unroll
+                for (int g = 0; g < G; ++g) sc[g] += sr::detail::rel_dot(bias, gptr(h.Rc) + (row + g) * NR_MAX);
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float v = in ? sc[g] : -INFINITY;
+            scores[g * WGS + l] = v;
+            const float m = sg_max(sg, v);
+            if (lane == 0) maxima[g * NS + sgi] = m;
+        }
+        lbar(it);
+
+        // Each of the eight subgroups per head finds the same maximum and
+        // keeps its exponentials in registers until the denominator is ready.
+        const int g = l / HD, c = l % HD;
+        float e[WGS / HD], sk = 0.0f;
+        if (g < G) {
+            const float sink = gptr(h.sink)[(size_t)t * sld + kvh * G + g];
+            float mx = sink;
+#pragma unroll
+            for (int i = 0; i < NS; i += SG)
+                if (i + lane < NS) mx = sycl::fmax(mx, maxima[g * NS + i + lane]);
+            mx = sg_max(sg, mx);
+            sk = sycl::exp(sink - mx);
+            float acc = 0.0f;
+#pragma unroll
+            for (int i = 0; i < WGS / HD; ++i) {
+                e[i] = sycl::exp(scores[g * WGS + i * HD + c] - mx);
+                acc += e[i];
+            }
+            acc = sg_sum(sg, acc);
+            if (lane == 0) qs[g * SUMS + c / SG] = acc;
+        }
+        lbar(it);
+        if (g < G) {
+            const float r = qs[g * SUMS + lane % SUMS];
+            float tt = 0.0f;
+#pragma unroll
+            for (int i = 0; i < SUMS; ++i) tt += sycl::select_from_group(sg, r, i);
+            const float iv = 1.0f / (tt + sk);
+#pragma unroll
+            for (int i = 0; i < WGS / HD; ++i)
+                scores[g * WGS + i * HD + c] = (e[i] * iv) * part[i * HD + c];
+        }
+        lbar(it);
+
+        const int nb = p / PVB - lo / PVB + 1;
+        const auto *vr = gptr(a.kv.Vt_q8) + offset + (size_t)(kvh * HD + c) * RING9;
+        if (g < nb) pv_block(sg, lane, vr, g, c, lo, p);
+        if constexpr (!Short) {
+            if (nb == NB && g == 0) pv_block(sg, lane, vr, NB - 1, c, lo, p);
+        }
+        lbar(it);
+        if (g < G) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int bi = 0; bi < NB; ++bi)
+                if (bi < nb) acc += part[(g * NB + bi) * HD + c];
+            const size_t i = (row + g) * HD + c;
+            gptr(h.out)[i] = acc * sigmoid_gate(gptr(h.gate)[i]);
+        }
+    }
+
+    // Ring9 keeps each 128-position block contiguous within a V row.
+    // Mask inactive keys in the probabilities so both ends use vector loads.
+    [[gnu::always_inline]] void pv_block(sycl::sub_group sg, int lane, const int8_t *vr, int bi, int c,
+                                         int lo, int p) const {
+        const int kb = (lo / PVB + bi) * PVB, base = Short ? kb : ring9_slot(kb);
+        float acc[G] = {};
+#pragma unroll
+        for (int j = 0; j < PVB; j += SG) {
+            if (kb + j > p) break;
+            const auto vv = ldq16(vr + base + j);
+            const int rel = kb - lo + j + lane;
+            float pv[G];
+#pragma unroll
+            for (int g = 0; g < G; ++g) pv[g] = (Short || (rel >= 0 && rel <= p - lo)) ? scores[g * WGS + rel] : 0.0f;
+#pragma unroll
+            for (int u = 0; u < SG; ++u) {
+                const float x = (float)vv[u];
+#pragma unroll
+                for (int g = 0; g < G; ++g) acc[g] = mac(acc[g], sycl::select_from_group(sg, pv[g], u), x);
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) part[(g * NB + bi) * HD + c] = acc[g];
+    }
+};
+#endif
 
 // ---- wide full attention, parts, on a Q8 cache: WideFlashPartK with the K / V scales; the fold is WideFlashFoldK ----
 template <int G, bool R9>
@@ -1150,6 +1295,27 @@ inline void launch_wide_attn_window_q8(sycl::queue &q, const WideAttnQ8Args &qa,
     need(a.win > 0 && a.win <= 1024, who, "win must be 1..1024");
     const int kd = a.nkvh * HD, qld = a.q_ld > 0 ? a.q_ld : a.nh * HD, sld = a.sink_ld > 0 ? a.sink_ld : a.nh;
     const int nkmax = std::min(a.win, max_pos + 1);
+#ifndef B70_XE_LPG
+    if constexpr (G == 3) {
+        // Wave-25S. Keep the W25G path for shorter histories and for live A/B with FAST=0.
+        const char *fast = std::getenv("B70_INK_Q8_ATTN_FAST");
+        if ((!fast || *fast != '0') && qa.kv.ring9 && a.win == 1024 && a.nkvh == 8 && a.nr == NR_MAX &&
+            a.nrows >= 16 && a.nrows <= 32 && nkmax > 512) {
+            auto tiled = [&]<int WGS>() {
+                using K = WideWinTiledQ8K<WGS>;
+                const size_t ng = mul_ck((size_t)a.nrows, a.nkvh, who);
+                ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+                    K k{qa, sycl::local_accessor<float, 1>(G * HD, h), sycl::local_accessor<float, 1>(G * WGS, h),
+                        sycl::local_accessor<float, 1>(G * K::NB * HD, h), sycl::local_accessor<float, 1>(G * K::NS, h),
+                        kd, qld, sld};
+                    h.parallel_for(sycl::nd_range<1>(ng * WGS, WGS), k);
+                }));
+            };
+            if (nkmax <= 640) return tiled.template operator()<640>();
+            return tiled.template operator()<1024>();
+        }
+    }
+#endif
     auto run = [&]<int CS, int WGS>() {
         auto go = [&]<bool R9>() {
             using K = WideWinQ8K<G, CS, WGS, R9>;
