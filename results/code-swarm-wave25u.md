@@ -81,8 +81,8 @@ Files: `arcane/src/models/qwen4_wide_fast.hpp`, `arcane/src/models/qwen4_graph.h
 | NEO 26.44 | 1 | 0.899 | 0.806 | **0.621** | 805k | 1.45× |
 | NEO 26.44 | 2 | 1.126 | 1.040 | **0.758** | 1,319k | 1.48× |
 | NEO 26.44 | 4 | 1.158 | 1.031 | **0.735** | **2,722k** | **1.58×** |
-| NEO 26.44 | 6 | 1.299 | 1.267 | `1.322` (`0.775` submit) | 2,269k | `1.55×` submit |
+| NEO 26.44 | 6 | 1.299 | 1.267 | `1.322` (`0.775` submit only) | 2,269k | `0.98×` wall |
 | System L0 | 4 | 1.086 | 0.904 | **0.692** | **2,889k** | **1.57×** |
 | System L0 | 6 | 1.949 | 1.286 | **1.246** | **2,407k** | **1.56×** |
 
-*Confirms the Wave-25T single-card 6-thread bottleneck was purely NEO's per-device lock: across separate physical cards (`TP=4`/`EP=6`), both `nd_launch` and `L0Kernel::launch` scale nearly linearly up to 4–6 cards!*
+*Separate physical cards relieve the single-card contention seen in Wave-25T through four cards. At six cards, aggregate L0 launch rate falls by 16.6% (NEO) / 16.7% (System L0) relative to four cards. NEO's six-card submit-only time is not comparable to the queue wall time; the matched wall ratio is 1.299 / 1.322 = 0.98×. System L0 retains its 1.56× six-card wall-time improvement over `queue::submit`. This is a microbenchmark, not model-serving throughput or proof of the sole cause of contention. Recheck six-card wall time and per-card completion spread before assuming the four-card gain carries over to EP6.*
