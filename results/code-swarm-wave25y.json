@@ -1,0 +1,65 @@
+{
+  "wave": "25Y",
+  "date": "2026-12-22",
+  "base_commit": "bd83eb4144",
+  "static_binary": {
+    "sha256": "4a29a680e2f3fb07ba3f3415143211558d765bf643bb1c0f4ea219daca906680",
+    "build_sec": 908,
+    "tu_reused": "6/8",
+    "images": 61,
+    "kernels": 4987,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "w25y_bad_offenders": []
+  },
+  "total_new_gpu_faults": 0,
+  "audits": {
+    "trackA": {"agent": "91295185", "verdict": "CLEAN", "p0": 0, "p1": 0, "p2_applied": 2},
+    "trackB": {"agent": "a201cbf7", "verdict": "NEEDS_FIX_APPLIED", "p0": 0, "p1_fixed": 1, "p2_fixed": 2}
+  },
+  "trackA_qwen4_m8_fast": {
+    "worker": "claude-opus-5-6 high (10-for-10)",
+    "parity_spec0_match": true,
+    "parity_df2_7_match": true,
+    "s32_1x_sanity": {"w25x_ms": 22.345, "w25y_ms": 22.275, "ratio": 1.0031, "exact_rows": true},
+    "abba": {
+      "4x_ll_f16": {"w25x_avg": 423.12, "y0_avg": 428.63, "y1_avg": 435.39, "y1_peak": 438.92, "y1_vs_y0_pct": 1.58, "y1_vs_w25x_pct": 2.90, "exact_toks": true},
+      "2x_ll_f16": {"w25x_avg": 339.68, "y0_avg": 344.04, "y1_avg": 349.85, "y1_vs_y0_pct": 1.69, "y1_vs_w25x_pct": 2.99, "exact_toks": true},
+      "1x_ll_f16": {"w25x_avg": 272.09, "y0_avg": 275.60, "y1_avg": 275.70, "y1_vs_y0_pct": 0.04, "y1_vs_w25x_pct": 1.33, "exact_toks": true},
+      "4x_bal_q8_initial": {"w25x_avg": 357.57, "y0_avg": 360.32, "y1_runs": [363.90, 344.17], "exact_toks": true},
+      "4x_bal_q8_tiebreaker": {"y0_runs": [360.58, 360.23], "y0_avg": 360.40, "y1_runs": [363.87, 364.16], "y1_avg": 364.01, "y1_vs_y0_pct": 1.00}
+    },
+    "prof_4x_ll": {
+      "m8_0": {"wall_ms": 7.544, "gpu_busy_ms": 5.587, "launches": 947.5, "shexp_gu_ms": 0.289, "shexp_dn_ms": 0.181, "shexp_dn_lnch": 49.4, "hc_up_ms": 0.641},
+      "m8_1": {"wall_ms": 7.420, "gpu_busy_ms": 5.465, "launches": 938.1, "shexp_gu_ms": 0.175, "shexp_dn_ms": 0.138, "shexp_dn_lnch": 40.0, "hc_up_ms": 0.636}
+    }
+  },
+  "trackB_phase3b_packs": {
+    "worker": "codex gpt-6.3-astra high",
+    "build_sec": 1218,
+    "host_cli_mib": 1.3,
+    "total_mib_before": 509.789,
+    "total_mib_after": 242.137,
+    "saved_mib": 267.652,
+    "saved_pct": 52.5,
+    "images_before": 115,
+    "images_after": 82,
+    "kernels_before": 14496,
+    "kernels_after": 4990,
+    "extra_spills_all_8": [],
+    "lfm3_extra_spills_before": 4,
+    "lfm3_extra_spills_after": 0,
+    "origin_runpath_removed": true,
+    "warm_0of7_ms": 6331,
+    "relink_1of7_qwen4_ms": 58842,
+    "relink_1of7_qwen4_prev_ms": 200544,
+    "no_setvars_strict_env_i_pass": true,
+    "qwen4_4x_pss_static_mib": 1068.3,
+    "qwen4_4x_pss_dyn_mib": 835.0,
+    "qwen4_4x_pss_saved_mib": 233.3,
+    "qwen4_s32_dyn_over_static": 0.9982,
+    "inkling_s32_dyn_over_static": 1.0023,
+    "deepseek_6x_dyn_0ulp": true
+  }
+}

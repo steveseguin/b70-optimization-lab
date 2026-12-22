@@ -43,14 +43,16 @@ namespace fs = std::filesystem;
 #define ARCANE_LIB(name) "libarcane_" #name ".so"
 #endif
 // Indexed by the fixed ABI family number, never by a model-supplied path.
-inline constexpr std::array<std::string_view, 7> filenames{
+// The final entry registers shared device images only. It is never a Family.
+inline constexpr size_t common_index = 7;
+inline constexpr std::array<std::string_view, common_index + 1> filenames{
     ARCANE_LIB(qwen4), ARCANE_LIB(qwen35), ARCANE_LIB(lfm3), ARCANE_LIB(muse),
-    ARCANE_LIB(other_models), ARCANE_LIB(mla_moe), ARCANE_LIB(inkling2)};
+    ARCANE_LIB(other_models), ARCANE_LIB(mla_moe), ARCANE_LIB(inkling2), ARCANE_LIB(common)};
 #undef ARCANE_LIB
 
 inline size_t index(Family family) {
     const auto i = static_cast<uint32_t>(family) - 1u;
-    if (i >= filenames.size()) throw std::runtime_error("unknown Arcane pack family");
+    if (i >= common_index) throw std::runtime_error("unknown Arcane pack family");
     return i;
 }
 
@@ -140,8 +142,7 @@ struct VerifiedPack {
 #endif
 };
 
-inline VerifiedPack verify_pack(const fs::path& dir, Family family, std::string_view expected_id) {
-    const size_t i = index(family);
+inline Manifest read_manifest(const fs::path& dir, std::string_view expected_id) {
     const auto manifest = checked_file(dir, "packs.manifest");
     if (fs::file_size(manifest) > 1024) throw std::runtime_error("packs.manifest: oversized");
     std::ifstream in(manifest);
@@ -149,8 +150,12 @@ inline VerifiedPack verify_pack(const fs::path& dir, Family family, std::string_
     const auto m = parse_manifest(in);
     if (expected_id.empty() || m.abi_id != expected_id)
         throw std::runtime_error("packs.manifest: ABI ID mismatch");
+    return m;
+}
+
+inline VerifiedPack verify_file(const fs::path& dir, const Manifest& m, size_t i) {
     VerifiedPack pack;
-    pack.file = checked_file(dir, filenames[i]);
+    pack.file = checked_file(dir, filenames.at(i));
 #ifdef _WIN32
     pack.load_path = pack.file;
 #else
@@ -185,26 +190,48 @@ inline const PackV1* load_pack(Family family) {
     };
     static std::mutex mutex;
     static std::array<Binding, packs::filenames.size()> bindings{};
+    static std::string common_hash;
     std::lock_guard lock(mutex);
     auto& slot = bindings[packs::index(family)];
     if (slot.table) return slot.table;
     if (slot.handle) throw std::runtime_error("previous Arcane pack binding failed");
     constexpr std::string_view id = ARCANE_PACK_ABI_ID;
-    auto pack = packs::verify_pack(packs::pack_directory(std::getenv("B70_PACK_DIR")), family, id);
-    // Never unload, including on a bad getter. SYCL may retain registered images until process exit.
+    auto dir = packs::pack_directory(std::getenv("B70_PACK_DIR"));
+    const auto manifest = packs::read_manifest(dir, id);
+    auto pack = packs::verify_file(dir, manifest, packs::index(family));
+
+    // No DT_NEEDED lookup for common. Pin and hash both files from one manifest before
+    // either constructor runs. Both register into the CLI's single resident libsycl.
+    auto bind = [](Binding& dest, packs::VerifiedPack& file) {
 #ifdef _WIN32
-    slot.handle = LoadLibraryExW(pack.load_path.c_str(), nullptr,
-                                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!slot.handle) throw std::runtime_error("LoadLibraryExW failed: " + pack.file.string());
+        dest.handle = LoadLibraryExW(file.load_path.c_str(), nullptr,
+                                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dest.handle) throw std::runtime_error("LoadLibraryExW failed: " + file.file.string());
+#else
+        ::dlerror();
+        dest.handle = ::dlopen(file.load_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!dest.handle) {
+            const char* error = ::dlerror();
+            throw std::runtime_error("dlopen " + file.file.string() + ": " + (error ? error : "unknown error"));
+        }
+        dest.pin = std::move(file.pin);
+#endif
+    };
+    // Never unload, including on a bad getter. Reject a subsequent family from a
+    // different publication if it would use the wrong resident device images.
+    auto& common = bindings[packs::common_index];
+    const auto& digest = manifest.hashes[packs::common_index];
+    if (!common.handle) {
+        auto images = packs::verify_file(dir, manifest, packs::common_index);
+        bind(common, images);
+        common_hash = digest;
+    } else if (common_hash != digest) {
+        throw std::runtime_error("packs.manifest: loaded common pack SHA-256 mismatch");
+    }
+    bind(slot, pack);
+#ifdef _WIN32
     auto get = reinterpret_cast<ArcaneGetPack>(GetProcAddress(slot.handle, "arcane_get_pack_v1"));
 #else
-    ::dlerror();
-    slot.handle = ::dlopen(pack.load_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!slot.handle) {
-        const char* error = ::dlerror();
-        throw std::runtime_error("dlopen " + pack.file.string() + ": " + (error ? error : "unknown error"));
-    }
-    slot.pin = std::move(pack.pin);
     ::dlerror();
     auto get = reinterpret_cast<ArcaneGetPack>(::dlsym(slot.handle, "arcane_get_pack_v1"));
     if (const char* error = ::dlerror()) throw std::runtime_error("dlsym " + pack.file.string() + ": " + error);

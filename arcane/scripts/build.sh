@@ -9,7 +9,7 @@
 #   - mla_moe_tu.o        : MLA + sparse MoE (deepseek2 / glm4moelite: DeepSeek-Coder-V2-Lite, GLM-4.7-Flash; Wave-16B)
 #   - muse_tu.o           : Muse Glimmer 1.5 (text)
 #   - b70_engine_main.o   : unified CLI / --serve loop / tokenizer / UniversalEngine dispatch (host only, no kernels)
-# B70_DYNAMIC_PACKS=1 links seven independent libraries under packs/ and a host-only executable.
+# B70_DYNAMIC_PACKS=1 links shared device images, seven family libraries and a host-only executable.
 # B70_STATIC_PACKS=1 forces the original unified build even if dynamic packs were requested.
 # B70_REUSE_OBJ=1 reuses an object whose source and every header it included (the compiler's own -MMD list, kept
 # beside the object as <obj>.d) are older than it AND whose <obj>.stamp (compiler + ocloc identity, flags incl.
@@ -294,12 +294,10 @@ LOG_DIR="$OBJ_DIR/logs"
 mkdir -p "$LOG_DIR"
 LINK_OBJS=()
 STARTED=()
-declare -A REUSED=()
 for spec in "${TUS[@]}"; do
   IFS='|' read -r name src obj label <<< "$spec"
   LINK_OBJS+=("$obj")
   if obj_is_fresh "$src" "$obj"; then
-    REUSED["$obj"]=1
     echo "==> Reusing cached $(basename "$obj") ($label)"
     continue
   fi
@@ -339,19 +337,36 @@ if [ "$DYNAMIC_PACKS" = 1 ]; then
   printf '%s\n' '{ global: arcane_get_pack_v1; local: *; };' > "$map.tmp.$$"
   # Keep the map mtime stable for incremental links.
   if cmp -s "$map.tmp.$$" "$map"; then rm -f "$map.tmp.$$"; else mv -f "$map.tmp.$$" "$map"; fi
-  PACK_LINK_FLAGS=("${COMMON_FLAGS[@]}" -shared -fPIC -fsycl-device-code-split=per_source
-                   -fsycl-max-parallel-link-jobs="$LINK_JOBS" "-Wl,-rpath,$ONEAPI_LIB" "-Wl,-z,defs" "-Wl,--version-script=$map")
-  printf 'abi_id=%s\n' "$ABI_ID" > "$manifest.tmp.$$"
+  # Resolve duplicate device definitions once, before IGC runs. Keep the original
+  # objects intact for dependency tracking and the main TU entirely host-only.
+  PARTS="$OBJ_DIR/partitioned"
+  PACK_INPUTS=()
   for obj in "${LINK_OBJS[@]}"; do
-    [ "$obj" != "$OBJ_DIR/b70_engine_main.o" ] || continue
-    family="$(basename "$obj" _tu.o)"
+    if [ "$obj" != "$OBJ_DIR/b70_engine_main.o" ]; then PACK_INPUTS+=("$obj"); fi
+  done
+  python3 "$HERE/scripts/partition_pack_images.py" "$ONEAPI_ROOT" "$PARTS" "${PACK_INPUTS[@]}"
+  RUNPATH="$ONEAPI_LIB"
+  UMF_LIB="$ONEAPI_ROOT/../../umf/latest/lib"
+  HOST_RUNTIME=(-lsycl)
+  # DT_RUNPATH is not transitive. Load the adapter's UMF dependency with
+  # libsycl so a clean environment needs neither setvars nor LD_LIBRARY_PATH.
+  if [ -f "$UMF_LIB/libumf.so.1" ]; then
+    RUNPATH+=":$(readlink -f "$UMF_LIB")"
+    HOST_RUNTIME+=("-L$UMF_LIB" -l:libumf.so.1)
+  fi
+  PACK_LINK_FLAGS=("${COMMON_FLAGS[@]}" -shared -fPIC -fsycl-device-code-split=per_source
+                   "-Wl,-rpath,$RUNPATH" "-Wl,-z,defs" "-Wl,--version-script=$map")
+  printf 'abi_id=%s\n' "$ABI_ID" > "$manifest.tmp.$$"
+  for input in "$PARTS/common_tu.o" "${PACK_INPUTS[@]}"; do
+    family="$(basename "$input" _tu.o)"
+    obj="$PARTS/${family}_tu.o"
     filename="libarcane_${family}.so"
     so="$PACK_DIR/$filename"
     stamp="$obj.link.stamp"
     # Check both input and output bytes. Never bless a stale or damaged DSO with a fresh manifest.
     key="$ABI_ID ${PACK_LINK_FLAGS[*]} $(sha256sum "$obj" "$map")"
     digest=
-    if [[ ${REUSED["$obj"]:-0} == 1 && -f "$so" && -s "$so" && ! -L "$so" &&
+    if [[ ${B70_REUSE_OBJ:-0} == 1 && -f "$so" && -s "$so" && ! -L "$so" &&
           "$so" -nt "$obj" && "$so" -nt "$map" && -f "$stamp" ]]; then
       digest="$(sha256sum < "$so")"
       if [ "$(cat "$stamp")" != "$key $digest" ]; then digest=; fi
@@ -361,7 +376,8 @@ if [ "$DYNAMIC_PACKS" = 1 ]; then
     else
       echo "==> Linking $filename ($SYCL_TARGETS, per_source split, jobs=$LINK_JOBS)..."
       staged+=("$so.tmp.$$" "$stamp.tmp.$$")
-      icpx "${PACK_LINK_FLAGS[@]}" "$obj" -o "$so.tmp.$$"
+      # Scheduler concurrency follows available RAM and is not an input to code generation.
+      icpx "${PACK_LINK_FLAGS[@]}" -fsycl-max-parallel-link-jobs="$LINK_JOBS" "$obj" -o "$so.tmp.$$"
       [ -s "$so.tmp.$$" ] || { echo "ERROR: link produced no library for $so" >&2; exit 1; }
       digest="$(sha256sum < "$so.tmp.$$")"
       printf '%s\n' "$key $digest" > "$stamp.tmp.$$"
@@ -370,8 +386,8 @@ if [ "$DYNAMIC_PACKS" = 1 ]; then
   done
   echo "==> Linking host-only b70_engine -> $OUT (pack ABI $ABI_ID)..."
   # Keep a single SYCL runtime resident even if the CLI has no direct references.
-  icpx -fno-sycl "$OBJ_DIR/b70_engine_main.o" -L"$ONEAPI_LIB" -Wl,-rpath,"$ONEAPI_LIB" \
-    -Wl,--push-state,--no-as-needed -lsycl -Wl,--pop-state -ldl -lpthread -o "$OUT.tmp.$$"
+  icpx -fno-sycl "$OBJ_DIR/b70_engine_main.o" -L"$ONEAPI_LIB" -Wl,-rpath,"$RUNPATH" \
+    -Wl,--push-state,--no-as-needed "${HOST_RUNTIME[@]}" -Wl,--pop-state -ldl -lpthread -o "$OUT.tmp.$$"
 else
   echo "==> Linking unified b70_engine -> $OUT ($AOT_TARGET, targets=$SYCL_TARGETS, per_source split, jobs=$LINK_JOBS)..."
   set +e

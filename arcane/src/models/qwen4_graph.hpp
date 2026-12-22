@@ -155,6 +155,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_wide_qsa.hpp"
 #include "qwen4_wide_fast.hpp"
 #ifndef B70_XE_LPG
+#include "qwen4_m8_fast.hpp"
 #include "qwen4_xebit4_moe_fast.hpp"
 #endif
 #include "xe2_gdn_fused.hpp"
@@ -7041,6 +7042,12 @@ private:
         if (can_fuse_up) {
             ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
             if (want_xe_rot && hw.up.type == GGML_Q8_0_P && hc_lr == 256 && Md <= 6) {
+#ifndef B70_XE_LPG
+                // Wave-25Y: M = 5 on all Xe cores, same bits.
+                if (qwen4_m8::try_hc_up_fwht(q, hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, cfg.n_embd, M, cfg.had_seed)) {
+                    return CurPack::xebit_rotated;
+                }
+#endif
                 if (launch_xebit4_hc_up_pre_mean_fwht_q8p(q, hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, cfg.n_embd, M, cfg.had_seed)) {
                     return CurPack::xebit_rotated;
                 }
@@ -9123,6 +9130,10 @@ private:
                     lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_gate_shexp.type == GGML_XEBIT4) {
                     const int sff = lw.w_gate_shexp.N / 2;
                     ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
+#ifndef B70_XE_LPG
+                    // Wave-25Y: same bits, rows spread over work-groups. The rotation is the one the routed gate/up left.
+                    if (!qwen4_m8::try_shexp_gate_up(q, lw.w_gate_shexp.ptr, rk.d_act, sff, cfg.n_embd, M))
+#endif
                     launch_xebit4_shexp_gate_up_swiglu(q, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act,
                                                        sff, cfg.n_embd, M, /*reuse_rot=*/true);
                     shexp_gu_done = true;
@@ -9267,6 +9278,12 @@ private:
                 } else if ((!wide || vmode) && lw.w_down_shexp.type == GGML_XEBIT4 && Md <= 8 &&
                     (sff == 512 || sff == 256 || sff == 128) && cfg.n_embd == 2048) {
                     ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
+#ifndef B70_XE_LPG
+                    // Wave-25Y: one launch for every M = 1..8 (M = 7..8 ran a prep and a down launch), same bits.
+                    shexp_down_fused = qwen4_m8::try_shexp_down(q, lw.w_down_shexp.ptr, rk.d_act, rk.d_cur,
+                                                                lw.w_gate_inp_shexp, p_out, cfg.n_embd, sff, M);
+                    if (!shexp_down_fused)
+#endif
                     shexp_down_fused = launch_xebit4_shexp_down_gate_add_esimd(
                         q, lw.w_down_shexp.ptr, rk.d_act, rk.d_cur, lw.w_gate_inp_shexp, p_out, cfg.n_embd, sff, M);
                 }

@@ -166,6 +166,11 @@ void test_files() {
     rejects([&] { parse(corrupt); }, "sha256");
     rejects([&] { parse(manifest.substr(0, manifest.size() - 2)); }, "sha256");
     rejects([&] { packs::index(static_cast<Family>(0)); });
+    rejects([&] { packs::index(static_cast<Family>(common_index + 1)); });
+    const auto common_row = std::string(filenames[common_index]) + " " + abc + "\n";
+    rejects([&] { parse(manifest.substr(0, manifest.size() - common_row.size())); }, "missing");
+    rejects([&] { parse(manifest + common_row); }, "duplicate");
+    rejects([&] { parse(header + "../" + common_row + rows); }, "unknown");
 
     const auto root = fs::temp_directory_path() / ("arcane-pack-test-" + std::to_string(std::random_device{}()));
     check(fs::create_directory(root));
@@ -184,7 +189,7 @@ void test_files() {
     rejects([&] { pack_directory((dir / ".." / "packs").string().c_str()); }, "absolute");
     const auto path = dir / filenames.front();
     const auto list = dir / "packs.manifest";
-    auto verify = [&] { return verify_pack(dir, Family::qwen4, id); };
+    auto verify = [&] { return verify_file(dir, read_manifest(dir, id), packs::index(Family::qwen4)); };
     rejects(verify); // Missing manifest.
     std::ofstream(list) << std::string(1025, 'x');
     rejects(verify, "oversized");
@@ -195,6 +200,17 @@ void test_files() {
     fs::remove(path);
     std::ofstream(path) << "abc";
     check(verify().file == path);
+    const auto common = dir / filenames[common_index];
+    auto verify_common = [&] { return verify_file(dir, read_manifest(dir, id), common_index); };
+    rejects(verify_common);
+    fs::create_symlink(path, common);
+    rejects(verify_common, "symlink");
+    fs::remove(common);
+    std::ofstream(common) << "abc";
+    check(verify_common().file == common);
+    std::ofstream(common) << "abd";
+    rejects(verify_common, "SHA-256");
+    std::ofstream(common) << "abc";
     rejects([&] { checked_file(dir, "../packs/" + path.filename().string()); }, "filename");
     rejects([&] { pack_directory(path.string().c_str()); }, "directory");
 #ifndef _WIN32
@@ -209,7 +225,7 @@ void test_files() {
         std::ofstream(path) << "abc";
     }
 #endif
-    rejects([&] { verify_pack(dir, Family::qwen4, ""); }, "ABI ID");
+    rejects([&] { read_manifest(dir, ""); }, "ABI ID");
     std::ofstream(list) << "abi_id=" << std::string(64, 'f') << "\n" << rows;
     rejects(verify, "ABI ID");
     std::ofstream(list) << manifest;

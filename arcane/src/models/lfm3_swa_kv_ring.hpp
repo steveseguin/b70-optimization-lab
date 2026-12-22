@@ -190,7 +190,15 @@ struct Lfm3SwaRing512GqaAttnKernel {
     sycl::local_accessor<float, 1> smax, ssum, sout;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+#if defined(ARCANE_BUILD_PACK) && !defined(B70_XE_LPG)
+        // Leave room for the scalarized Q, accumulator and reduction weights below.
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+#else
         return lfm3_swa_kv_ring_kernel_properties();
+#endif
     }
     void operator()(sycl::nd_item<1> it) const {
         const int kv_dim = n_kv_heads * head_dim;
@@ -210,10 +218,21 @@ struct Lfm3SwaRing512GqaAttnKernel {
         float q_reg[MAX_HD_PER_LANE];
         float acc[MAX_HD_PER_LANE];
         const int n_per_lane = head_dim / SG;
-        for (int j = 0; j < n_per_lane; ++j) {
+        auto each_element = [n_per_lane](auto body) {
+#ifdef ARCANE_BUILD_PACK
+            // Runtime subscripts forced q_reg and acc into private memory in the
+            // standalone AOT image. Keep constant subscripts, in the same order.
+#pragma unroll
+            for (int j = 0; j < MAX_HD_PER_LANE; ++j)
+                if (j < n_per_lane) body(j);
+#else
+            for (int j = 0; j < n_per_lane; ++j) body(j);
+#endif
+        };
+        each_element([&](int j) {
             q_reg[j] = qptr[lane + j * SG];
             acc[j] = 0.0f;
-        }
+        });
         float max_s = -1e38f;
         float sum_e = 0.0f;
         // Logical key order and subgroup reduction order are identical to launch_gqa_attn_kernel.
@@ -223,15 +242,16 @@ struct Lfm3SwaRing512GqaAttnKernel {
             float dot = 0.0f;
             if constexpr (!Q8_KV) {
                 const sycl::half* kp = k_f16 + kv_off;
-                for (int j = 0; j < n_per_lane; ++j)
+                each_element([&](int j) {
                     dot += q_reg[j] * static_cast<float>(kp[lane + j * SG]);
+                });
             } else {
                 const int8_t* kp = k_q8 + kv_off;
                 const sycl::half* ksp = k_sc + tg * kv_blks + size_t(kvh) * head_blocks;
-                for (int j = 0; j < n_per_lane; ++j) {
+                each_element([&](int j) {
                     const int d = lane + j * SG;
                     dot += q_reg[j] * (static_cast<float>(ksp[d >> 5]) * static_cast<float>(kp[d]));
-                }
+                });
             }
             const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
             const float new_max = (score > max_s) ? score : max_s;
@@ -241,36 +261,43 @@ struct Lfm3SwaRing512GqaAttnKernel {
             max_s = new_max;
             if constexpr (!Q8_KV) {
                 const sycl::half* vp = v_f16 + kv_off;
-                for (int j = 0; j < n_per_lane; ++j)
+                each_element([&](int j) {
                     acc[j] = acc[j] * alpha + beta * static_cast<float>(vp[lane + j * SG]);
+                });
             } else {
                 const int8_t* vp = v_q8 + kv_off;
                 const sycl::half* vsp = v_sc + tg * kv_blks + size_t(kvh) * head_blocks;
-                for (int j = 0; j < n_per_lane; ++j) {
+                each_element([&](int j) {
                     const int d = lane + j * SG;
                     acc[j] = acc[j] * alpha + beta * (static_cast<float>(vsp[d >> 5]) * static_cast<float>(vp[d]));
-                }
+                });
             }
         }
         if (lane == 0) { smax[sg_id] = max_s; ssum[sg_id] = sum_e; }
-        for (int j = 0; j < n_per_lane; ++j) sout[sg_id * head_dim + lane + j * SG] = acc[j];
+        each_element([&](int j) { sout[sg_id * head_dim + lane + j * SG] = acc[j]; });
         it.barrier(sycl::access::fence_space::local_space);
         if (sg_id == 0) {
             float g_max = -1e38f;
             for (int s = 0; s < NSG; ++s) if (ssum[s] > 0.0f && smax[s] > g_max) g_max = smax[s];
             float g_sum = 0.0f, w[NSG];
+#ifdef ARCANE_BUILD_PACK
+#pragma unroll
+#endif
             for (int s = 0; s < NSG; ++s) {
                 w[s] = (ssum[s] > 0.0f) ? sycl::exp(smax[s] - g_max) : 0.0f;
                 g_sum += ssum[s] * w[s];
             }
             const float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
             float* optr = out + (size_t(m) * n_heads + qh) * head_dim;
-            for (int j = 0; j < n_per_lane; ++j) {
+            each_element([&](int j) {
                 const int d = lane + j * SG;
                 float val = 0.0f;
+#ifdef ARCANE_BUILD_PACK
+#pragma unroll
+#endif
                 for (int s = 0; s < NSG; ++s) val += sout[s * head_dim + d] * w[s];
                 optr[d] = val * inv_sum;
-            }
+            });
         }
     }
 };
