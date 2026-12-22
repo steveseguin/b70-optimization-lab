@@ -2,6 +2,7 @@
 """Offline tests. No engine binary, external network or GPU required."""
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -10,10 +11,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
 import qualify_wide_tasks as q
+
+sys.path.insert(0, str(q.ROOT / "serve"))
+import universal_server as server
 
 
 def fenced(code):
@@ -72,6 +77,76 @@ class Validators(unittest.TestCase):
             self.assertFalse(path.exists())
 
 
+class ExactEvidence(unittest.TestCase):
+    def runs(self):
+        row = dict(key="x", family="exact", request_sha256=q.digest("same"),
+                   input_ids_sha256=q.digest([1, 2, 3]), text="7", error=None,
+                   prompt_tokens=20, output_tokens=1, cached_tokens=0,
+                   ttft_ms=5, itl_ms=None, output_ids=[7])
+        return [dict(arm=arm, seed=2, seconds=1, rows=[dict(row)]) for arm in "AB"]
+
+    def args(self, mock=False):
+        return q.argparse.Namespace(slo_ms=200, itl_slo_ms=50,
+                                    mock_url="http://offline" if mock else None)
+
+    def test_exact_pass_uses_token_ids_not_text(self):
+        runs = self.runs()
+        score = q.compare(runs, self.args(), True)["all"]
+        self.assertEqual(score["exact_token_id_check"], "native output IDs")
+        self.assertEqual(score["exact_mismatches"], [])
+        runs[1]["rows"][0]["output_ids"] = [8]
+        self.assertEqual(q.compare(runs, self.args(), True)["all"]["exact_mismatches"], [(2, "x")])
+
+    def test_missing_or_malformed_native_evidence_fails_closed(self):
+        cases = [
+            ("request_sha256", None, "request_sha256"),
+            ("request_sha256", "not-a-digest", "request_sha256"),
+            ("input_ids_sha256", None, "input_ids_sha256"),
+            ("input_ids_sha256", "not-a-digest", "input_ids_sha256"),
+            ("output_ids", None, "output IDs"),
+            ("output_ids", "7", "output IDs"),
+            ("output_ids", [True], "output IDs"),
+            ("output_ids", [-1], "output IDs"),
+            ("output_ids", [7.0], "output IDs"),
+            ("output_ids", [], "output IDs"),
+            ("output_ids", [7, 8], "output IDs"),
+            ("output_tokens", 2, "output IDs"),
+            ("output_tokens", True, "output IDs"),
+        ]
+        for field, value, message in cases:
+            with self.subTest(field=field, value=value):
+                runs = self.runs()
+                for run in runs:
+                    if value is None:
+                        run["rows"][0].pop(field)
+                    else:
+                        run["rows"][0][field] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    q.compare(runs, self.args(), True)
+        runs = self.runs()
+        for run in runs:
+            run["rows"][0].pop("input_ids_sha256")
+        with self.assertRaisesRegex(ValueError, "input_ids_sha256"):
+            q.compare(runs, self.args(), False)
+
+    def test_mock_exact_never_claims_native_token_parity(self):
+        runs = self.runs()
+        for run in runs:
+            run["rows"][0].pop("input_ids_sha256")
+            run["rows"][0].pop("output_ids")
+        score = q.compare(runs, self.args(mock=True), True)["all"]
+        self.assertEqual(score["paired"]["both_pass"], 1)
+        self.assertIn("SKIPPED mock", score["exact_token_id_check"])
+        self.assertNotIn("exact_mismatches", score)
+        self.assertEqual(score["mock_visible_mismatches"], [])
+        runs[1]["rows"][0]["text"] = "8"
+        score = q.compare(runs, self.args(mock=True), True)["all"]
+        self.assertEqual(score["mock_visible_mismatches"], [(2, "x")])
+        runs[0]["rows"][0]["input_ids_sha256"] = q.digest([1, 2, 3])
+        with self.assertRaisesRegex(ValueError, "input_ids_sha256"):
+            q.compare(runs, self.args(mock=True), True)
+
+
 class Statistics(unittest.TestCase):
     def test_intervals_and_exact(self):
         self.assertEqual(q.mcnemar(0, 0), 1)
@@ -93,7 +168,7 @@ class Statistics(unittest.TestCase):
 
     def test_exact_token_guard(self):
         args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
-        row = dict(key="x", family="exact", request_sha256="same", input_ids_sha256="prompt",
+        row = dict(key="x", family="exact", request_sha256=q.digest("same"), input_ids_sha256=q.digest([1]),
                    text="7", error=None, prompt_tokens=20, output_tokens=1, cached_tokens=0,
                    ttft_ms=5, itl_ms=None)
         runs = [dict(arm=arm, seed=2, seconds=1, rows=[dict(row, output_ids=[i])])
@@ -101,9 +176,31 @@ class Statistics(unittest.TestCase):
         scores = q.compare(runs, args, True)["all"]
         self.assertEqual(scores["paired"]["both_pass"], 1)
         self.assertEqual(scores["exact_mismatches"], [(2, "x")])
-        runs[1]["rows"][0]["input_ids_sha256"] = "different"
+        runs[1]["rows"][0]["input_ids_sha256"] = q.digest([2])
         with self.assertRaises(ValueError):
             q.compare(runs, args, False)
+
+    def test_ring_pair_rejects_different_stop_ids(self):
+        args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
+        row = dict(error=None, input_ids_sha256=q.digest([1]), output_ids=[1, 2], stop_ids=[0, 909], position="early")
+        runs = [dict(arm=arm, seed=2, seconds=1, rows=[],
+                     native=[{"ring": {"retrieval-0": dict(row)}}]) for arm in "AB"]
+        self.assertEqual(q.compare(runs, args, True)["ring_replay"]["paired"]["both_pass"], 1)
+        runs[1]["native"][0]["ring"]["retrieval-0"]["position"] = "middle"
+        with self.assertRaisesRegex(RuntimeError, "position mismatch"):
+            q.compare(runs, args, False)
+        runs[1]["native"][0]["ring"]["retrieval-0"]["position"] = "early"
+        runs[1]["native"][0]["ring"]["retrieval-0"]["stop_ids"] = [0]
+        with self.assertRaisesRegex(RuntimeError, "stop IDs mismatch"):
+            q.compare(runs, args, False)
+        runs[1]["native"][0]["ring"]["retrieval-0"]["stop_ids"] = [0, 909]
+        runs[1]["native"][0]["ring"]["retrieval-0"]["input_ids_sha256"] = "bad"
+        with self.assertRaisesRegex(ValueError, "input_ids_sha256"):
+            q.compare(runs, args, False)
+        runs[1]["native"][0]["ring"]["retrieval-0"]["input_ids_sha256"] = q.digest([1])
+        runs[1]["native"][0]["ring"]["retrieval-0"]["output_ids"] = []
+        with self.assertRaisesRegex(ValueError, "output_ids"):
+            q.compare(runs, args, True)
 
     def test_schedule(self):
         self.assertEqual(q.schedule("abba", 0), "ABBA")
@@ -141,6 +238,46 @@ class Worker:
         return out
 
 
+RING_MARKERS = {
+    "<|content_thinking|>": 100,
+    "<|end_message|>": 101,
+    "<|message_model|>": 102,
+    "<|content_text|>": 103,
+    "<|content_model_end_sampling|>": 909,
+}
+RING_OUTPUT = [100, 200, 101, 102, 201, 103, 202, 203, 909, 204] + [0] * 23
+
+
+class RingFixture(Worker):
+    ctx, eos_id, eot_id = 4096, 0, 2
+
+    def __init__(self, output):
+        self.output = output
+
+    def encode_text(self, *args):
+        return [1]
+
+    def encode(self, text, parse_special=True):
+        return [RING_MARKERS[text]] if text in RING_MARKERS else []
+
+    def wide_chunk_step(self, slot, pos, ids, need):
+        super().wide_step([(slot, pos+j, t) for j, t in enumerate(ids)])
+        if need:
+            self.boundary = pos + len(ids)
+            return self.output[0]
+        return -1
+
+    def wide_step(self, entries):
+        super().wide_step(entries)
+        return [self.output[pos-self.boundary+1] for _, pos, _ in entries]
+
+    def piece_bytes(self, tid):
+        # Native marker pieces may be empty. 909 is a request-specific stop
+        # distinct from the engine's EOS/EOT, and 204 is after that stop.
+        return {3: b"\n", 200: b"misleading reasoning", 201: b"Assistant",
+                202: b"RX1234", 203: b"5678", 204: b"post-stop"}.get(tid, b"")
+
+
 class Native(unittest.TestCase):
     def test_ragged(self):
         for n in (16, 32):
@@ -151,25 +288,69 @@ class Native(unittest.TestCase):
             w.corrupt = True
             self.assertEqual(q.ragged(w, n)["mismatches"], [[0, 0], [1, 0]])
 
+    def test_ring_selection_covers_all_positions_with_two_digit_ids(self):
+        inputs = {f"retrieval-{i}": None for i in reversed(range(16))}
+        self.assertEqual(sorted(inputs)[:3], ["retrieval-0", "retrieval-1", "retrieval-10"])
+        self.assertEqual(q.select_ring_inputs(inputs), [
+            ("retrieval-0", "early"), ("retrieval-1", "middle"), ("retrieval-2", "late")])
+        with self.assertRaisesRegex(ValueError, "missing retrieval positions: late"):
+            q.select_ring_inputs({"retrieval-0": None, "retrieval-10": None})
+        self.assertEqual(q.select_ring_inputs({"retrieval-0": None}, smoke=True),
+                         [("retrieval-0", "early")])
+        with self.assertRaisesRegex(ValueError, "missing retrieval positions"):
+            q.select_ring_inputs({}, smoke=True)
+        with self.assertRaisesRegex(ValueError, "invalid ring retrieval key"):
+            q.select_ring_inputs({"retrieval-01": None}, smoke=True)
+
+    def test_ring_qualification_requires_three_positions_not_partial_load(self):
+        base = ["--profile", q.INK, "--mock-url", "http://offline",
+                "--ring-check", "--out-json", "a.json", "--out-md", "a.md"]
+        for args in (["--tasks-per-cat", "2"], ["--max-tasks", "10"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                q.parse(base + args)
+        self.assertEqual(q.parse(base + ["--tasks-per-cat", "3", "--max-tasks", "11"]).max_tasks, 11)
+        self.assertTrue(q.parse(base + ["--smoke"]).smoke)
+
+    def test_ring_result_label_must_match_original_task(self):
+        task = q.Task("retrieval-2", "retrieval", "", "RX12345678", "late")
+        row = dict(position="middle", text=task.expected)
+        run = {"native": [{"ring": {task.key: row}}]}
+        args = q.argparse.Namespace(mock_url=None, ring_check=True, smoke=True)
+        self.assertEqual(q.check_native(run, [task], args),
+                         ["ring replay retrieval position mismatch: retrieval-2"])
+        self.assertIsNone(row["error"])
+        args.smoke = False
+        self.assertIn("incomplete ring replay positions: ['middle']", q.check_native(run, [task], args))
+
     def test_ring(self):
-        class Ring(Worker):
-            ctx, eos_id, eot_id = 4096, 0, 2
-
-            def encode_text(self, *a):
-                return [1]
-
-            def wide_chunk_step(self, slot, pos, ids, need):
-                self.wide_step([(slot, pos+j, t) for j, t in enumerate(ids)])
-                return 0 if need else -1
-
-            def piece_bytes(self, tid):
-                return b"\n"
-
-        w = Ring()
-        row = q.ring_probe(w, w, [3]*2048)
+        w = RingFixture([0] * 33)
+        row = q.ring_probe(w, w, [3]*2048, [0, 2], server)
         self.assertEqual(row["boundary"], 2304)
         self.assertEqual(len(w.state[0]), 2304+32)
         self.assertEqual(row["text"], "")
+        self.assertEqual(row["stop_token_id"], 0)
+
+    def test_ring_scores_http_visible_content_not_raw_pieces(self):
+        w = RingFixture(RING_OUTPUT)
+        row = q.ring_probe(w, w, [3]*2048, [0, 909], server)
+        self.assertEqual(row["boundary"], 2304)
+        self.assertEqual(row["last_position"], 2335)
+        self.assertEqual(len(w.state[0]), 2304+32)
+        self.assertEqual(row["output_ids"], RING_OUTPUT)
+        self.assertEqual(row["stop_ids"], [0, 909])
+        self.assertEqual(row["stop_token_id"], 909)
+        self.assertEqual(row["raw_piece_text"], "misleading reasoningAssistantRX12345678")
+        self.assertEqual(row["reasoning_text"], "misleading reasoning")
+        self.assertEqual(row["text"], "RX12345678")
+        task = q.Task("retrieval-0", "retrieval", "", "RX12345678")
+        self.assertIsNone(q.validate(task, row["text"]))
+        self.assertEqual(q.validate(task, row["raw_piece_text"]), "wrong_answer")
+
+    def test_ring_empty_padding_cannot_fake_boundary(self):
+        w = RingFixture(RING_OUTPUT)
+        with patch.object(w, "encode_text", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "padding did not reach"):
+                q.ring_probe(w, w, [3]*2048, [0, 909], server)
 
     def test_evidence(self):
         h = {"kv": "q8_0"}
@@ -257,7 +438,7 @@ def stub():
             self.end_headers()
             for part in (answer[:1], answer[1:]):
                 self.wfile.write(b"data: " + json.dumps({"choices":[{"delta":{"content":part}}]}).encode()+b"\n\n")
-            self.wfile.write(b'data: {"choices":[],"usage":{"completion_tokens":2,"prompt_tokens":500}}\n\ndata: [DONE]\n\n')
+            self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":2,"prompt_tokens":500,"total_tokens":502,"prompt_tokens_details":{"cached_tokens":0}}}\n\ndata: [DONE]\n\n')
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as httpd:
         thread = threading.Thread(target=httpd.serve_forever)
@@ -267,6 +448,71 @@ def stub():
         finally:
             httpd.shutdown()
             thread.join(2)
+
+
+class DeliveryReceipt(unittest.TestCase):
+    CONTENT = {"choices": [{"delta": {"content": "RX12345678"}}]}
+    TERMINAL = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+    USAGE = {"prompt_tokens": 100, "completion_tokens": 2, "total_tokens": 102,
+             "prompt_tokens_details": {"cached_tokens": 0}}
+
+    def read(self, events, done=True):
+        wire = b"".join(b"data: " + json.dumps(ev).encode() + b"\n\n" for ev in events)
+        if done:
+            wire += b"data: [DONE]\n\n"
+        task = q.Task("retrieval-0", "retrieval", "", "RX12345678")
+        with patch.object(q, "request", return_value=io.BytesIO(wire)):
+            return q.complete("http://offline", "A", task, {}, 2, time.monotonic())
+
+    def test_valid_terminal_and_usage(self):
+        for cached in (0, 100):
+            usage = dict(self.USAGE, prompt_tokens_details={"cached_tokens": cached})
+            for events in ([self.CONTENT, dict(self.TERMINAL, usage=usage)],
+                           [self.CONTENT, self.TERMINAL, {"choices": [], "usage": usage}]):
+                with self.subTest(cached=cached, events=events):
+                    row = self.read(events)
+                    self.assertEqual(row["text"], "RX12345678")
+                    self.assertEqual(row["finish"], "stop")
+                    self.assertEqual(row["cached_tokens"], cached)
+                    self.assertEqual(row["prompt_tokens"], 100)
+                    self.assertEqual(row["output_tokens"], 2)
+
+    def test_unknown_and_invalid_cache_counts_are_not_zero(self):
+        missing = {k: v for k, v in self.USAGE.items() if k != "prompt_tokens_details"}
+        for usage in [missing, *[dict(self.USAGE, prompt_tokens_details=details)
+                                  for details in (None, {}, [], {"cached_tokens": None},
+                                                  {"cached_tokens": False}, {"cached_tokens": "0"},
+                                                  {"cached_tokens": -1}, {"cached_tokens": 101})]]:
+            with self.subTest(usage=usage), self.assertRaisesRegex(ValueError, "cached tokens"):
+                self.read([self.CONTENT, dict(self.TERMINAL, usage=usage)])
+
+    def test_reported_counts_must_be_integers_and_consistent(self):
+        missing_total = {k: v for k, v in self.USAGE.items() if k != "total_tokens"}
+        for usage in [missing_total, *[dict(self.USAGE, **bad) for bad in
+                                       ({"prompt_tokens": 0}, {"prompt_tokens": -1},
+                                        {"prompt_tokens": True}, {"prompt_tokens": "100"},
+                                        {"completion_tokens": 0}, {"completion_tokens": 2.0},
+                                        {"completion_tokens": False}, {"total_tokens": 101})]]:
+            with self.subTest(usage=usage), self.assertRaisesRegex(ValueError, "token totals"):
+                self.read([self.CONTENT, dict(self.TERMINAL, usage=usage)])
+
+    def test_missing_duplicate_or_bad_terminal_and_error_events_rejected(self):
+        valid = dict(self.TERMINAL, usage=self.USAGE)
+        cases = [
+            ([self.CONTENT, {"usage": self.USAGE, "choices": []}], "terminal"),
+            ([self.CONTENT, self.TERMINAL, self.TERMINAL, {"usage": self.USAGE}], "second finish"),
+            ([self.CONTENT, {"choices": [{"delta": {}, "finish_reason": "error"}], "usage": self.USAGE}], "finish reason"),
+            ([self.CONTENT, valid, self.CONTENT], "after terminal"),
+            ([self.CONTENT, valid, {"error": {"message": "worker lost"}}], "SSE error"),
+            ([self.CONTENT, valid, {"usage": self.USAGE}], "duplicate usage"),
+            ([self.CONTENT, self.TERMINAL], "timing/usage"),
+            ([self.CONTENT], "missing finish reason"),
+        ]
+        for events, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.read(events)
+        with self.assertRaisesRegex(ValueError, "truncated SSE"):
+            self.read([self.CONTENT, valid], done=False)
 
 
 class Offline(unittest.TestCase):

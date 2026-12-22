@@ -13,8 +13,8 @@
 //
 // Cache layout (launch_kv_write_q8), kv_dim = n_kv_heads * 256: element (t, kvh, d) at q8[t * kv_dim + kvh * 256 + d],
 // its scale at sc[t * kv_dim / 32 + kvh * 8 + d / 32].
-// B70_QSA_SPARSE_Q8_FAST=0 restores the legacy kernel. The same kernel reads the FP16 cache when
-// B70_QSA_SPARSE_F16_FAST=1 (default off; never in Lossless).
+// B70_QSA_SPARSE_Q8_FAST=0 restores the legacy kernel. The same kernel reads the FP16 cache (default since
+// Wave-26F, B70_QSA_SPARSE_F16_FAST=0 restores the legacy kernel). The caller never uses it in Lossless, tree or wide.
 #include "device.hpp"
 #include "platform.hpp"
 #include <cstdint>
@@ -363,8 +363,7 @@ inline void launch(sycl::queue& q, const Args& a) {
 
 template <bool Q8_KV>
 inline bool enabled() {
-    // The FP16 cache keeps its shipped kernel unless asked: B70_QSA_SPARSE_F16_FAST=1.
-    static const bool on = Q8_KV ? env_flag("B70_QSA_SPARSE_Q8_FAST", true) : env_flag("B70_QSA_SPARSE_F16_FAST", false);
+    static const bool on = Q8_KV ? env_flag("B70_QSA_SPARSE_Q8_FAST", true) : env_flag("B70_QSA_SPARSE_F16_FAST", true);
     return on;
 }
 

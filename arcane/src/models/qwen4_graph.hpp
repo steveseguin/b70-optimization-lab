@@ -158,6 +158,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #ifndef B70_XE_LPG
 #include "qwen4_m8_fast.hpp"
 #include "qwen4_xebit4_moe_fast.hpp"
+#include "qwen4_xebit4_prefill_fast.hpp"
 #endif
 #include "xe2_gdn_fused.hpp"
 #include "xe2_gdn_ba_fused.hpp"
@@ -1800,6 +1801,9 @@ public:
 #ifndef B70_XE_LPG
     const bool prefill_fast_on = env_flag("B70_QWEN4_PREFILL_FAST", true) && env_flag("B70_XMX_PREFILL", true) &&
                                  env_flag("B70_MOE_XMX", true);
+    // Wave-26F: the same for the fused XeBit4 experts. 0 restores launch_moe_ffn_xebit4_xmx.
+    const bool xebit4_prefill_fast_on = env_flag("B70_QWEN4_XEBIT4_PREFILL_FAST", true) && env_flag("B70_XMX_PREFILL", true) &&
+                                        env_flag("B70_MOE_XMX", true);
 #endif
     const bool wide_qsa_splitk = env_flag("B70_QWEN4_WIDE_QSA_SPLITK", true);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
@@ -7875,7 +7879,7 @@ private:
                            qwen4_qsa_q8::try_launch<false>(q, {rk.d_q, k_f16, nullptr, v_f16, nullptr, rk.d_top_blocks,
                                                                rk.d_attn, M, pos0, n_top_pool, h_loc, kv_loc, attn_scale},
                                                            cfg.head_dim, kpool)) {
-                    // Wave-26E: opt-in (B70_QSA_SPARSE_F16_FAST=1).
+                    // Wave-26F: on by default (B70_QSA_SPARSE_F16_FAST=0 restores the kernel below).
                 } else if (do_sparse) {
                     launch_qsa_sparse_attn_256<false>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
                                                       rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
@@ -9347,6 +9351,32 @@ private:
                     }
                     launch_iq_down(iq_plan);
                 } else {
+#ifndef B70_XE_LPG
+                bool xb_pf_done = false;
+                // Wave-26F. The shared-expert gate/up above has already read the HC rotation, or rebuilds its own below.
+                if (xebit4_prefill_fast_on && quality_mode != QualityMode::Lossless && !wide && !wide_mtp && !vmode && tp == 1 &&
+                    cfg.is_xebit4_hf && lw.fused_moe_gu && lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_down_exps.type == GGML_XEBIT4 &&
+                    cfg.expert_count == 256 && e_lo == 0 && e_hi == 256 && l_ff == 512 && cfg.n_embd == 2048 && hc_dim == 8192 &&
+                    M <= prefill_mb_cap && eff_top_k <= cfg.expert_used_count) {
+                    namespace xw = qwen4_wide::xmx_wide;
+                    // Scratch: d_moe_act [M * top_k, 512] FP32, and d_hc_gate [M, 4 * E] FP32, which HC pre has consumed.
+                    const xw::XbPfArgs args{lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_exp_wts,
+                                            reinterpret_cast<sycl::half*>(rk.d_moe_act), reinterpret_cast<sycl::half*>(rk.d_hc_gate),
+                                            p_out, M, eff_top_k, cur_pack == CurPack::xebit_rotated};
+                    if (xw::xb_pf_ok(q, args)) {
+                        MoeGroupPlan plan;
+                        {
+                            ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
+                            plan = xw::launch_xb_pf_gate_up(q, args);
+                        }
+                        ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
+                        xw::launch_xb_pf_down(q, args, plan);
+                        xb_pf_done = true;
+                    }
+                }
+                if (!xb_pf_done)
+#endif
+                {
                 ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
                 launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
                                lw.w_gate_exps.ptr, up_exps, lw.w_down_exps.ptr,
@@ -9354,6 +9384,7 @@ private:
                                M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count,
                                /*exact_fp32=*/(wide || iq1s_exact),
                                /*reuse_rot_f16=*/(cur_pack == CurPack::xebit_rotated && !wide));
+                }
                 }
             }
             if (cfg.expert_weights_scale != 1.0f) {

@@ -41,6 +41,7 @@ CHECKPOINT = {
 WIDE, PREFILL, Q4 = "B70_QWEN4_WIDE_FAST", "B70_QWEN4_PREFILL_FAST", "B70_INK_WIDE_KV_Q4"
 FAMILIES = ("json", "code", "retrieval", "exact")
 RING = 1152
+RING_POSITIONS = ("early", "middle", "late")
 
 
 def digest(value):
@@ -102,7 +103,7 @@ def battery(seed, length, workload, per_cat=10, limit=None):
                 question, expected = code_fixture(i, rng)
             elif family == "retrieval":
                 label, expected = facts[i]
-                position = ("early", "middle", "late")[i % 3]
+                position = RING_POSITIONS[i % len(RING_POSITIONS)]
                 question = f"Return only the exact value of {label} in the log."
             else:
                 question, expected = [
@@ -330,29 +331,73 @@ def prefix_probe(worker, ink):
     return result
 
 
-def ring_probe(worker, tokenizer, ids):
+def select_ring_inputs(inputs, smoke=False):
+    """Select one retrieval from each intended log distance, independent of ID width."""
+    by_position = {}
+    numbered = []
+    for key in inputs:
+        match = re.fullmatch(r"retrieval-(0|[1-9][0-9]*)", key)
+        if match is None:
+            raise ValueError(f"invalid ring retrieval key {key!r}")
+        numbered.append((int(match[1]), key))
+    for index, key in sorted(numbered):
+        position = RING_POSITIONS[index % len(RING_POSITIONS)]
+        by_position.setdefault(position, key)
+    missing = [position for position in RING_POSITIONS if position not in by_position]
+    if not by_position or (missing and not smoke):
+        raise ValueError(f"ring replay missing retrieval positions: {', '.join(missing)}")
+    return [(by_position[position], position) for position in RING_POSITIONS if position in by_position]
+
+
+def ring_probe(worker, tokenizer, ids, stop_ids, server):
     # Replay a real retrieval prompt, extending a log line so that the very
-    # first decode row wraps. Continue fixed steps even if EOS arrives early.
+    # first decode row wraps. Continue fixed steps even if a chat stop arrives.
     end = math.ceil(len(ids)/RING)*RING
     if end + 32 > worker.ctx:
         raise ValueError("increase --ctx for ring replay")
     cut = next(j for j in range(20, len(ids)) if b"\n" in tokenizer.piece_bytes(ids[j]))
     padding = worker.encode_text(" pending", False)
     prompt = ids[:cut] + (padding*(end-len(ids)))[:end-len(ids)] + ids[cut:]
+    if len(prompt) != end:
+        raise ValueError("ring replay padding did not reach the boundary")
+    # The original HTTP handler maps structural marker IDs even when their
+    # native vocab pieces are empty, and separates reasoning from content.
+    # Obtain the same markers before starting the replay.
+    markers = server.inkling_marker_ids(tokenizer, worker=worker)
     worker.reset()
     for pos in range(0, end, 512):
         next_id = worker.wide_chunk_step(0, pos, prompt[pos:pos+512], pos+512 >= end)
     output = [next_id]
     for pos in range(end, end+32):
         output += worker.wide_step([(0, pos, output[-1])])
-    visible = []
-    for token in output:
-        if token in (worker.eot_id, worker.eos_id):
-            break
-        visible.append(tokenizer.piece_bytes(token))
-    return dict(input_ids_sha256=digest(prompt), boundary=end, last_position=pos, output_ids=output,
-                text=b"".join(visible).decode(errors="replace").strip())
+    decoder = server.Utf8StreamDecoder()
+    splitter = server.InklingStreamSplitter()
+    raw, reasoning, visible = [], [], []
+    stop_token = None
+    stops = set(stop_ids)
 
+    def emit(piece):
+        r, v = splitter.push(piece)
+        reasoning.append(r)
+        visible.append(v)
+
+    # The fixed-horizon ID trace is intentionally never shortened. Only
+    # the judged answer ends at the original HTTP request's stop IDs.
+    for token in output:
+        if token in stops:
+            stop_token = token
+            break
+        piece = tokenizer.piece_bytes(token)
+        raw.append(piece)
+        marker = markers.get(token)
+        emit(decoder.flush() + marker if marker is not None else decoder.push(piece))
+    emit(decoder.flush())
+    r, v = splitter.flush()
+    reasoning.append(r)
+    visible.append(v)
+    return dict(input_ids_sha256=digest(prompt), boundary=end, last_position=pos, output_ids=output,
+                stop_ids=sorted(stops), stop_token_id=stop_token, raw_piece_text=b"".join(raw).decode(errors="replace"),
+                reasoning_text="".join(reasoning), text="".join(visible).strip())
 
 def worker_server(trace, profile, smoke, ring, argv):
     """Instrument only this server process. No alternate inference or routing path."""
@@ -380,7 +425,7 @@ def worker_server(trace, profile, smoke, ring, argv):
         key = state.key
         if ring and key.startswith("retrieval-"):
             with lock:
-                inputs[key] = prompt_ids
+                inputs[key] = (list(prompt_ids), list(stop_ids))
         emit(key=key, input_ids_sha256=digest(prompt_ids), output_ids=output, replica=replica.index)
         return result
 
@@ -414,8 +459,9 @@ def worker_server(trace, profile, smoke, ring, argv):
                 if not smoke:
                     probe["prefix"] = prefix_probe(w, profile == INK)
                 if ring and replica.index == 0:
-                    probe["ring"] = {key: ring_probe(w, self.tokenizer, inputs[key])
-                                     for key in sorted(inputs)[:3]}
+                    probe["ring"] = {key: dict(ring_probe(w, self.tokenizer, *inputs[key], server),
+                                               position=position)
+                                     for key, position in select_ring_inputs(inputs, smoke)}
                 emit(native=probe)
 
     server.ReplicaWorker.generate_with_reason = observed
@@ -455,7 +501,8 @@ def complete(url, arm, task, settings, timeout, start):
     body = dict(settings, messages=[{"role": "user", "content": task.prompt}])
     data = dict(key=task.key, family=task.family, position=task.position, request_sha256=digest(body),
                 dispatch_ms=(time.monotonic()-start)*1000)
-    chunks, stamps, usage = [], [], {}
+    chunks, stamps, usage = [], [], None
+    finish = None
     with request(url, "/v1/chat/completions", arm, timeout, body, task.key) as response:
         for line in response:
             now = time.monotonic()
@@ -467,25 +514,47 @@ def complete(url, arm, task, settings, timeout, start):
             if raw == b"[DONE]":
                 break
             event = json.loads(raw)
-            usage = event.get("usage") or usage
+            if event.get("error") is not None:
+                raise ValueError(f"SSE error for {task.key}: {event['error']!r}")
             for choice in event.get("choices", []):
                 delta = choice.get("delta", {})
-                if delta.get("content") or delta.get("reasoning_content"):
+                has_text = bool(delta.get("content") or delta.get("reasoning_content"))
+                reason = choice.get("finish_reason")
+                if finish is not None and (has_text or reason is not None):
+                    raise ValueError(f"content or second finish after terminal event for {task.key}")
+                if has_text:
                     stamps.append(now)
                 chunks.append(delta.get("content") or "")
-                if choice.get("finish_reason"):
-                    data["finish"] = choice["finish_reason"]
+                if reason is not None:
+                    if reason not in ("stop", "length"):
+                        raise ValueError(f"unexpected finish reason for {task.key}: {reason!r}")
+                    finish = reason
+            if event.get("usage") is not None:
+                if finish is None or usage is not None:
+                    raise ValueError(f"missing terminal or duplicate usage for {task.key}")
+                usage = event["usage"]
         else:
             raise ValueError(f"truncated SSE response {task.key}")
-    if not usage or not stamps:
+    if finish is None:
+        raise ValueError(f"missing finish reason for {task.key}")
+    if not isinstance(usage, dict) or not stamps:
         raise ValueError(f"no token timing/usage for {task.key}")
-    completion = usage["completion_tokens"]
-    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-    return dict(data, text="".join(chunks), prompt_tokens=usage["prompt_tokens"], cached_tokens=cached,
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    total = usage.get("total_tokens")
+    if (type(prompt) is not int or prompt <= 0 or type(completion) is not int or completion <= 0
+            or type(total) is not int or total != prompt + completion):
+        raise ValueError(f"invalid reported token totals for {task.key}")
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    # Arcane omits prompt_tokens_details when its prefill observer cannot
+    # establish the restored count. Missing is unknown, not an uncached run.
+    if type(cached) is not int or not 0 <= cached <= prompt:
+        raise ValueError(f"missing or invalid reported cached tokens for {task.key}")
+    return dict(data, finish=finish, text="".join(chunks), prompt_tokens=prompt, cached_tokens=cached,
                 output_tokens=completion, ttft_ms=1000*(stamps[0]-start),
                 itl_ms=1000*(stamps[-1]-stamps[0])/(completion-1) if completion > 1 and len(stamps)>1 else None,
                 elapsed_ms=1000*(time.monotonic()-start))
-
 
 def measure(url, arm, tasks, concurrency, settings, timeout):
     # Synchronized bursts, bounded by slots. No judge CPU time in the interval.
@@ -713,13 +782,36 @@ def compare(runs, args, exact):
         if len(sets) == 2:
             a, b = sets["A"], sets["B"]
             scores["paired"] = paired(*({k: not v["error"] for k, v in rows.items()} for rows in (a, b)))
+            mock = bool(getattr(args, "mock_url", None))
             for key in a:
-                for field in ("request_sha256", "input_ids_sha256", "prompt_tokens"):
-                    if a[key].get(field) != b[key].get(field):
+                fields = ("request_sha256",)
+                if not mock or any(row.get("input_ids_sha256") is not None for row in (a[key], b[key])):
+                    fields += ("input_ids_sha256",)
+                for field in fields:
+                    for row in (a[key], b[key]):
+                        value = row.get(field)
+                        if type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value):
+                            raise ValueError(f"missing or invalid {field} for {key}")
+                    if a[key][field] != b[key][field]:
                         raise ValueError(f"unmatched {field} for {key}")
+                if type(a[key]["prompt_tokens"]) is not int or type(b[key]["prompt_tokens"]) is not int or a[key]["prompt_tokens"] <= 0:
+                    raise ValueError(f"invalid prompt_tokens for {key}")
+                if a[key]["prompt_tokens"] != b[key]["prompt_tokens"]:
+                    raise ValueError(f"unmatched prompt_tokens for {key}")
             if exact:
-                scores["exact_mismatches"] = [k for k in a if a[k].get("output_ids", a[k]["text"])
-                                              != b[k].get("output_ids", b[k]["text"])]
+                if mock:
+                    scores["exact_token_id_check"] = "SKIPPED mock endpoint; no native token-ID evidence"
+                    scores["mock_visible_mismatches"] = [k for k in a if a[k]["text"] != b[k]["text"]]
+                else:
+                    for key in a:
+                        for row in (a[key], b[key]):
+                            ids = row.get("output_ids")
+                            count = row["output_tokens"]
+                            if (not isinstance(ids, list) or type(count) is not int or count <= 0
+                                    or len(ids) != count or any(type(t) is not int or t < 0 for t in ids)):
+                                raise ValueError(f"missing, invalid or incomplete output IDs for {key}")
+                    scores["exact_token_id_check"] = "native output IDs"
+                    scores["exact_mismatches"] = [k for k in a if a[k]["output_ids"] != b[k]["output_ids"]]
         if scores:
             result[family] = scores
     # Ring replays are additional correctness probes, never timed HTTP work.
@@ -740,8 +832,23 @@ def compare(runs, args, exact):
                                          for items in ring.values()))
             for key, item in ring["A"].items():
                 other = ring["B"][key]
+                for row in (item, other):
+                    sha = row.get("input_ids_sha256")
+                    if type(sha) is not str or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                        raise ValueError(f"missing or invalid ring input_ids_sha256 for {key}")
+                    sids = row.get("stop_ids")
+                    if not isinstance(sids, list) or any(type(t) is not int or t < 0 for t in sids):
+                        raise ValueError(f"missing or invalid ring stop_ids for {key}")
+                    if exact:
+                        oids = row.get("output_ids")
+                        if not isinstance(oids, list) or not oids or any(type(t) is not int or t < 0 for t in oids):
+                            raise ValueError(f"missing, invalid or empty ring output_ids for {key}")
                 if item["input_ids_sha256"] != other["input_ids_sha256"]:
                     raise RuntimeError("ring replay input mismatch")
+                if item.get("position") not in RING_POSITIONS or item["position"] != other.get("position"):
+                    raise RuntimeError("ring replay retrieval position mismatch")
+                if item["stop_ids"] != other["stop_ids"]:
+                    raise RuntimeError("ring replay stop IDs mismatch")
                 if exact and item["output_ids"] != other["output_ids"]:
                     scores.setdefault("exact_mismatches", []).append(key)
         result["ring_replay"] = scores
@@ -788,10 +895,25 @@ def check_native(run, tasks, args):
         if "cache" in prefix:
             failures.append(prefix["cache"])
         if args.ring_check and probe is run["native"][0]:
-            if not probe.get("ring"):
+            ring_map = probe.get("ring")
+            if not ring_map:
                 failures.append("missing ring check")
-            for key, row in probe.get("ring", {}).items():
-                row["error"] = validate(next(t for t in tasks if t.key == key), row["text"])
+            else:
+                seen_positions = set()
+                task_by_key = {t.key: t for t in tasks}
+                for key, row in ring_map.items():
+                    task = task_by_key.get(key)
+                    if task is None:
+                        failures.append(f"unexpected ring replay key: {key}")
+                        row["error"] = "unexpected ring key"
+                        continue
+                    pos = row.get("position")
+                    if pos != task.position:
+                        failures.append(f"ring replay retrieval position mismatch: {key}")
+                    seen_positions.add(pos)
+                    row["error"] = validate(task, row["text"])
+                if not getattr(args, "smoke", False) and seen_positions != set(RING_POSITIONS):
+                    failures.append(f"incomplete ring replay positions: {sorted(str(p) for p in seen_positions)}")
     return failures
 
 
@@ -917,6 +1039,12 @@ def save(args, report):
             lines.append(f"|{arm}|{r['requested_kv']} → {r['effective_kv']}|{s['correct']}/{s['n']} "
                          f"({lo:.1%}–{hi:.1%})|{s['correct_per_min']:.2f}|{pct('ttft_ms')}|{pct('itl_ms')}|"
                          f"{s['output_tps']:.2f}|{s['prefill_tps']:.2f}|{peaks}|")
+        if status := c["scores"]["all"].get("exact_token_id_check"):
+            mismatches = c["scores"]["all"].get("exact_mismatches")
+            lines.append(f"- Exact token-ID check: {status}" +
+                         (f"; {len(mismatches)} mismatched requests." if mismatches is not None else "."))
+            if "mock_visible_mismatches" in c["scores"]["all"]:
+                lines.append(f"- Mock visible-text differences: {len(c['scores']['all']['mock_visible_mismatches'])}; diagnostic only.")
         if "paired" in c["scores"]["all"]:
             lines += ["", "|Family|Both pass|A only|B only|Both fail|McNemar p|", "|---|---|---|---|---|---|"]
             for family, stats in c["scores"].items():
@@ -941,6 +1069,10 @@ def save(args, report):
                     if rag := probe.get("ragged"):
                         lines.append(f"- {run['arm']} card {probe['card']} widths {rag['widths']}, "
                                      f"{len(rag['mismatches'])} differing token IDs.")
+                    if ring := probe.get("ring"):
+                        coverage = {f"{k}({v.get('position', '?')})": v.get("error", "unvalidated") or "pass"
+                                    for k, v in ring.items()}
+                        lines.append(f"- {run['arm']} card {probe['card']} ring retrieval positions `{coverage}`.")
         lines.append("")
     lines += ["- "+s for s in report["failures"]]
     args.out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)+"\n")
@@ -1003,8 +1135,11 @@ def parse(argv):
             or a.max_tasks is not None and a.max_tasks < 1 or not 0 <= a.seed < 2**64
             or a.ctx < max(a.lengths)+a.max_tokens or a.out_json.resolve() == a.out_md.resolve()):
         ap.error("invalid size, seed, SLO, timeout, context or output paths")
-    if a.ring_check and a.max_tasks and a.max_tasks < 3:
-        ap.error("ring check requires a retrieval fixture")
+    min_ring_tasks = (len(RING_POSITIONS)-1) * len(FAMILIES) + FAMILIES.index("retrieval") + 1
+    if (a.ring_check and not a.smoke and
+            (a.tasks_per_cat < len(RING_POSITIONS) or a.max_tasks is not None and a.max_tasks < min_ring_tasks)):
+        ap.error(f"ring qualification requires early, middle and late retrieval fixtures "
+                 f"({len(RING_POSITIONS)} tasks/category, max-tasks >= {min_ring_tasks}); use --smoke for a diagnostic")
     return a
 
 
