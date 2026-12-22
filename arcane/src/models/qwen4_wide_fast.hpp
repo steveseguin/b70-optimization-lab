@@ -535,6 +535,228 @@ inline void launch_router(sycl::queue& q, const uint8_t* w, const float* x, floa
     if (rows <= 16) prof_emit(q.parallel_for(range, Router<2>(w, x, y, rows)));
     else prof_emit(q.parallel_for(range, Router<4>(w, x, y, rows)));
 }
+
+// Wave-25U: XeBit4 projections in one launch. The K splits of a 16-column tile meet in SLM.
+// Weights: q [K/8, N] nibbles, u [K/64, N] four 4-bit scales, d [N] FP32. The split count of each
+// kernel is fixed, so a row has the same bits at any width.
+struct XbW {
+    const uint32_t* q = nullptr; const uint16_t* u = nullptr; const float* d = nullptr;
+    int n = 0, k = 0;
+    static XbW of(const uint8_t* w, int n, int k) {
+        return {reinterpret_cast<const uint32_t*>(w), reinterpret_cast<const uint16_t*>(w + xebit4_u_offset(n, k)),
+                reinterpret_cast<const float*>(w + xebit4_d_offset(n, k)), n, k};
+    }
+};
+
+// 16 columns x 16 K, VNNI. 0x6400 | q is FP16 1024 + q, so the FMA gives the exact (q - 8) * (s + 1).
+SYCL_ESIMD_FUNCTION inline es::simd<hf, 256> xb_vnni(es::simd<uint32_t, 32> w, es::simd<uint16_t, 16> u, int g) {
+    const es::simd<hf, 16> s = es::simd<hf, 16>((u >> uint16_t(4 * g)) & uint16_t(15)) + hf(1);
+    es::simd<hf, 32> s2;
+    s2.template select<16, 2>(0) = s;
+    s2.template select<16, 2>(1) = s;
+    const es::simd<hf, 32> bias = s2 * hf(-1032);
+    es::simd<hf, 256> b;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const es::simd<uint32_t, 16> v = w.template select<16, 1>(i / 2 * 16);
+        const es::simd<uint32_t, 16> x = (v >> uint32_t(4 * (i & 1))) & 0x0F0F0F0Fu;
+        es::simd<uint32_t, 16> lo = (x & 0xFFu) | ((x & 0xFF00u) << 8u) | 0x64006400u;
+        es::simd<uint32_t, 16> hi = ((x >> 16u) & 0xFFu) | ((x >> 8u) & 0xFF0000u) | 0x64006400u;
+        b.template select<32, 1>(i * 64) = esx::fma(es::simd<hf, 32>(lo.template bit_cast_view<hf>()), s2, bias);
+        b.template select<32, 1>(i * 64 + 32) = esx::fma(es::simd<hf, 32>(hi.template bit_cast_view<hf>()), s2, bias);
+    }
+    return b;
+}
+
+// Sum K in [k0, k0 + C) for MT * 8 rows from m0 and NT 16-column tiles, `gap` columns apart. FP16 activations
+// come from the plane p [rows, K], or for p == null from SLM tiles [K / 16][SR rows][16] at byte 0.
+template<int NT, int MT, int C, int SR>
+SYCL_ESIMD_FUNCTION inline void xb_acc(es::simd<float, 128> (&acc)[NT][MT], const XbW& w, const hf* p, int rows,
+                                       int col, int gap, int k0, int m0) {
+    #pragma unroll
+    for (int n = 0; n < NT; ++n)
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) acc[n][i] = 0.f;
+    for (int k = k0; k < k0 + C; k += 64) {
+        es::simd<uint32_t, 128> q[NT];
+        es::simd<uint16_t, 16> u[NT];
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            q[n] = esx::lsc_load_2d<uint32_t, 16, 8, 1, false, false>(w.q, w.n * 4 - 1, w.k / 8 - 1, w.n * 4 - 1, col + n * gap, k / 8);
+            u[n] = es::block_load<uint16_t, 16>(w.u + size_t(k / 64) * w.n + col + n * gap);
+        }
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            es::simd<hf, 128> a[MT];
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                if constexpr (SR > 0) a[i] = es::slm_block_load<hf, 128>(uint32_t(((k / 16 + g) * SR + m0 + i * 8) * 32));
+                else a[i] = esx::lsc_load_2d<hf, 16, 8, 1, false, false>(p, w.k * 2 - 1, rows - 1, w.k * 2 - 1, k + g * 16, m0 + i * 8);
+            }
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const es::simd<hf, 256> b = xb_vnni(q[n].template select<32, 1>(g * 32), u[n], g);
+                #pragma unroll
+                for (int i = 0; i < MT; ++i) acc[n][i] = es::xmx::dpas<8, 8, float>(acc[n][i], b, a[i]);
+            }
+        }
+    }
+}
+
+// SLM partials [row][S splits][W columns] at byte base.
+template<int W, int S, int NT, int MT>
+SYCL_ESIMD_FUNCTION inline void xb_put(es::simd<float, 128> (&acc)[NT][MT], uint32_t base, int split, int col, int m0) {
+    #pragma unroll
+    for (int i = 0; i < MT; ++i)
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            es::simd<float, NT * 16> v;
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) v.template select<16, 1>(n * 16) = acc[n][i].template select<16, 1>(r * 16);
+            es::slm_block_store<float, NT * 16>(base + uint32_t((((m0 + i * 8 + r) * S + split) * W + col) * 4), v);
+        }
+}
+template<int W, int S>
+SYCL_ESIMD_FUNCTION inline es::simd<float, W> xb_sum(uint32_t base, int row) {
+    constexpr int F = W * S < 64 ? W * S : 64;
+    static_assert(F == W || F == 2 * W || F == 4 * W);
+    base += uint32_t(row * S * W * 4);
+    es::simd<float, F> v = es::slm_block_load<float, F>(base);
+    #pragma unroll
+    for (int i = F; i < W * S; i += F) v += es::slm_block_load<float, F>(base + uint32_t(i * 4));
+    if constexpr (F == 4 * W) v.template select<F / 2, 1>(0) += v.template select<F / 2, 1>(F / 2);
+    if constexpr (F >= 2 * W) v.template select<W, 1>(0) += v.template select<W, 1>(W);
+    return v.template select<W, 1>(0);
+}
+
+// Up to three projections of one rotated FP16 input [rows, K]. One group per 16 columns, S threads.
+template<int MT, int S, int K>
+struct XbDense : Grf128 {
+    // Separate members: indexing an array of them would put the arguments in scratch memory.
+    XbW w0, w1, w2; float *y0, *y1, *y2; const hf* p; int rows, g1, g2;
+    XbDense(const XbW (&w)[3], float* const (&y)[3], const hf* pp, int m)
+        : w0(w[0]), w1(w[1]), w2(w[2]), y0(y[0]), y1(y[1]), y2(y[2]), p(pp), rows(m), g1(w0.n / 16), g2(g1 + w1.n / 16) {}
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<MT * 8 * S * 64>();
+        const int g = int(it.get_group(0)), t = int(it.get_local_id(0));
+        const bool b = g >= g1, c = g >= g2;
+        const int col = (g - (c ? g2 : b ? g1 : 0)) * 16;
+        XbW a;
+        a.q = c ? w2.q : b ? w1.q : w0.q;
+        a.u = c ? w2.u : b ? w1.u : w0.u;
+        a.d = c ? w2.d : b ? w1.d : w0.d;
+        a.n = c ? w2.n : b ? w1.n : w0.n;
+        a.k = K;
+        float* const y = c ? y2 : b ? y1 : y0;
+        es::simd<float, 128> acc[1][MT];
+        xb_acc<1, MT, K / S, 0>(acc, a, p, rows, col, 16, t * (K / S), 0);
+        xb_put<16, S>(acc, 0, t, 0, 0);
+        es::barrier();
+        const es::simd<float, 16> d = es::block_load<float, 16>(a.d + col);
+        for (int r = t; r < MT * 8 && r < rows; r += S)
+            es::block_store<float, 16>(y + size_t(r) * a.n + col, es::simd<float, 16>(xb_sum<16, S>(0, r) * d));
+    }
+};
+// rows <= 32, every N a multiple of 16.
+template<int S, int K>
+inline void launch_xb_dense(sycl::queue& q, const XbW (&w)[3], float* const (&y)[3], const hf* p, int rows) {
+    const sycl::nd_range<1> range(size_t(w[0].n + w[1].n + w[2].n) / 16 * S, S);
+    if (rows <= 16) prof_emit(q.parallel_for(range, XbDense<2, S, K>(w, y, p, rows)));
+    else prof_emit(q.parallel_for(range, XbDense<4, S, K>(w, y, p, rows)));
+}
+
+// Shared-expert gate + up + SwiGLU: act [rows, 512] FP32. 32 groups of 16 + 16 columns, 16 K splits x WM
+// halves of 16 rows. Group g also computes gate[g] = sigmoid(cur[g] . w_gate) in 32 fixed parts.
+template<int WM>
+struct XbShexpGateUp : Grf128 {
+    XbW w; const hf* p; const float *cur, *w_gate; float *act, *gate; int rows;
+    XbShexpGateUp(const XbW& ww, const hf* pp, const float* c, const float* wg, float* a, float* g, int m)
+        : w(ww), p(pp), cur(c), w_gate(wg), act(a), gate(g), rows(m) {}
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int MT = 2, S = 16, T = S * WM, K = 2048, FF = 512, D = 2 / WM;
+        constexpr uint32_t G = T * S * 32 * 4;
+        es::slm_init<G + 32 * 4>();
+        const int g = int(it.get_group(0)), t = int(it.get_local_id(0)), col = g * 16, split = t % S, m0 = t / S * 16;
+        es::simd<float, 64> x[D], z[D];
+        if (g < rows) {
+            #pragma unroll
+            for (int i = 0; i < D; ++i) {
+                x[i] = es::block_load<float, 64>(cur + g * K + (t * D + i) * 64);
+                z[i] = es::block_load<float, 64>(w_gate + (t * D + i) * 64);
+            }
+        }
+        es::simd<float, 128> acc[2][MT];
+        xb_acc<2, MT, K / S, 0>(acc, w, p, rows, col, FF, split * (K / S), m0);
+        xb_put<32, S>(acc, 0, split, 0, m0);
+        if (g < rows) {
+            #pragma unroll
+            for (int i = 0; i < D; ++i)
+                es::slm_scalar_store<float>(G + uint32_t((t * D + i) * 4), es::reduce<float>(es::simd<float, 64>(x[i] * z[i]), std::plus<>()));
+        }
+        es::barrier();
+        if (t < rows) {
+            es::simd<float, 32> v = xb_sum<32, S>(0, t);
+            const es::simd<float, 16> a = v.template select<16, 1>(0) * es::block_load<float, 16>(w.d + col);
+            const es::simd<float, 16> b = v.template select<16, 1>(16) * es::block_load<float, 16>(w.d + FF + col);
+            es::block_store<float, 16>(act + t * FF + col, es::simd<float, 16>(a / (1.f + es::exp(-a)) * b));
+        }
+        if (t == T - 1 && g < rows) {
+            const float sum = es::reduce<float>(es::slm_block_load<float, 32>(G), std::plus<>());
+            es::block_store<float, 1>(gate + g, es::simd<float, 1>(1.f / (1.f + es::exp(es::simd<float, 1>(-sum)))));
+        }
+    }
+};
+
+// Shared-expert down [2048, 512]: signed FWHT-128 of act into SLM, product, out += gate * y.
+// 32 groups of 64 columns, four 16-column tiles x 8 K splits.
+template<int MT>
+struct XbShexpDown : Grf128 {
+    XbW w; const float *act, *gate; const int8_t* signs; float* out; int rows;
+    XbShexpDown(const XbW& ww, const float* a, const float* g, const int8_t* s, float* o, int m)
+        : w(ww), act(a), gate(g), signs(s), out(o), rows(m) {}
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int K = 512, R = MT * 8, S = 8, T = 32;
+        constexpr uint32_t P = R * K * 2;
+        es::slm_init<P + R * S * 256>();
+        const int t = int(it.get_local_id(0)), base = int(it.get_group(0)) * 64;
+        for (int j = t; j < R * 4; j += T) {
+            const int r = j / 4, k = j % 4 * 128;
+            es::simd<hf, 128> h = hf(0);
+            if (r < rows) {
+                es::simd<float, 128> v = es::block_load<float, 128>(act + r * K + k, es::properties{es::alignment<16>});
+                ::b70::detail::fwht_inplace_esimd<128>(v, es::block_load<int8_t, 128>(signs + k));
+                h = es::min<float>(es::max<float>(v, -65504.f), 65504.f);
+            }
+            #pragma unroll
+            for (int c = 0; c < 8; ++c)
+                es::slm_block_store<hf, 16>(uint32_t(((k / 16 + c) * R + r) * 32), h.template select<16, 1>(c * 16));
+        }
+        es::barrier();
+        const int split = t % S, c = t / S * 16;
+        es::simd<float, 128> acc[1][MT];
+        xb_acc<1, MT, K / S, R>(acc, w, nullptr, rows, base + c, 16, split * (K / S), 0);
+        xb_put<64, S>(acc, P, split, c, 0);
+        es::barrier();
+        if (t >= R || t >= rows) return;
+        const es::simd<float, 1> gv = es::block_load<float, 1>(gate + t);
+        float* o = out + t * w.n + base;
+        es::simd<float, 64> v = es::block_load<float, 64>(o);
+        v += xb_sum<64, S>(P, t) * es::block_load<float, 64>(w.d + base) * float(gv[0]);
+        es::block_store<float, 64>(o, v);
+    }
+};
+// rows <= 32. gate [rows] and act [rows, 512] are scratch between the two launches.
+inline void launch_xb_shexp_gate_up(sycl::queue& q, const uint8_t* w, const hf* p, const float* cur, const float* w_gate, float* act, float* gate, int rows) {
+    const XbW ww = XbW::of(w, 1024, 2048);
+    if (rows <= 16) prof_emit(q.parallel_for(sycl::nd_range<1>(32 * 16, 16), XbShexpGateUp<1>(ww, p, cur, w_gate, act, gate, rows)));
+    else prof_emit(q.parallel_for(sycl::nd_range<1>(32 * 32, 32), XbShexpGateUp<2>(ww, p, cur, w_gate, act, gate, rows)));
+}
+inline void launch_xb_shexp_down(sycl::queue& q, const uint8_t* w, const float* act, const float* gate, const int8_t* signs, float* out, int rows) {
+    const XbW ww = XbW::of(w, 2048, 512);
+    const sycl::nd_range<1> range(32 * 32, 32);
+    if (rows <= 16) prof_emit(q.parallel_for(range, XbShexpDown<2>(ww, act, gate, signs, out, rows)));
+    else prof_emit(q.parallel_for(range, XbShexpDown<4>(ww, act, gate, signs, out, rows)));
+}
 } // namespace xmx_wide
 #endif
 

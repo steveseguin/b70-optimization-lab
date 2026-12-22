@@ -6772,6 +6772,23 @@ private:
             wide_mtp || wide_spec_layout() || ::b70::verify_mode_on()}.plain();
     }
 
+#ifndef B70_XE_LPG
+    // Wave-25U: a dense XeBit4 weight the one-launch wide projection can read.
+    static bool wide_xb_weight(const DevWeight& w, int n, int k) {
+        return w.type == GGML_XEBIT4 && aligned_hc(w.ptr) && w.N == n && w.K == k && n % 16 == 0;
+    }
+
+    // Same FP16 rotation scratch as launch_xebit4_gemm: borrow it when the producer already rotated x.
+    static const sycl::half* wide_xb_rotation(sycl::queue& q, const DevWeight& w, const float* x, int M, bool reuse) {
+        const int rows = xebit4_xmx_mpad(M);
+        const size_t cap = static_cast<size_t>(rows) * w.K;
+        if (reuse) return xebit4_scratch_pool().borrow_rot_f16(q, cap);
+        sycl::half* rot = xebit4_scratch_pool().acquire_rot_f16(q, cap);
+        launch_xebit4_fwht_f16(q, x, rot, M, rows, w.K, XeBit4MetaRegistry::instance().get(w.ptr, w.K));
+        return rot;
+    }
+#endif
+
     static bool aligned_hc(const void* p) {
         return p && (reinterpret_cast<uintptr_t>(p) & 63u) == 0;
     }
@@ -7447,6 +7464,18 @@ private:
                     lw.wk.ptr, rk.d_k, kv_dim_loc,
                     lw.wv.ptr, rk.d_v, kv_dim_loc,
                     rk.d_cur, cfg.n_embd, M, /*reuse_rot=*/xe_reuse);
+#ifndef B70_XE_LPG
+            } else if (!kv_only && M <= 32 && use_wide_fast_ops(q, M, wide) && xe_reuse &&
+                       wide_xb_weight(lw.wq, 2 * q_dim_loc, 2048) && wide_xb_weight(lw.wk, kv_dim_loc, 2048) &&
+                       wide_xb_weight(lw.wv, kv_dim_loc, 2048)) {
+                namespace xw = qwen4_wide::xmx_wide;
+                ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
+                const auto* p = wide_xb_rotation(q, lw.wq, rk.d_cur, M, true);
+                xw::launch_xb_dense<2, 2048>(q, {xw::XbW::of(lw.wq.ptr, 2 * q_dim_loc, 2048),
+                                                 xw::XbW::of(lw.wk.ptr, kv_dim_loc, 2048),
+                                                 xw::XbW::of(lw.wv.ptr, kv_dim_loc, 2048)},
+                                             {rk.d_qfull, rk.d_k, rk.d_v}, p, M);
+#endif
             } else {
                 if (!kv_only) {
                     ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));
@@ -8052,6 +8081,14 @@ private:
         if (lw.fused_qkv_z) {
             ScopedProfSink _(pr, "gdn_qkv_gate", static_cast<double>(lw.wqkv_z.nbytes));
             float* rot = dpas_m8_rotation(q, M, cfg.n_embd, wide, {{lw.wqkv_z, qkvz_stride}}, nullptr, false);
+#ifndef B70_XE_LPG
+            if (M <= 32 && use_wide_fast_ops(q, M, wide) && wide_xb_weight(lw.wqkv_z, qkvz_stride, 2048)) {
+                namespace xw = qwen4_wide::xmx_wide;
+                const auto* p = wide_xb_rotation(q, lw.wqkv_z, rk.d_cur, M, can_reuse_cur(cur_pack, GGML_XEBIT4));
+                xw::launch_xb_dense<2, 2048>(q, {xw::XbW::of(lw.wqkv_z.ptr, qkvz_stride, 2048), {}, {}},
+                                             {rk.d_qkvz, nullptr, nullptr}, p, M);
+            } else
+#endif
             launch_cur_projection(q, lw.wqkv_z, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide,
                                   can_reuse_cur(cur_pack, lw.wqkv_z.type), rot, cur_rot_ready);
             z_ptr = rk.d_qkvz;
@@ -8360,6 +8397,14 @@ private:
                     launch_xebit4_gemm(q, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M,
                                        nullptr, false, /*reuse_rot=*/env_flag("B70_XMX_PREFILL", true));
                 }
+#ifndef B70_XE_LPG
+            } else if (M <= 32 && use_wide_fast_ops(q, M, wide) && v_dim_loc == 4096 &&
+                       wide_xb_weight(lw.ssm_out, cfg.n_embd, 4096)) {
+                namespace xw = qwen4_wide::xmx_wide;
+                const auto* p = wide_xb_rotation(q, lw.ssm_out, rk.d_gdn_norm, M, false);
+                xw::launch_xb_dense<8, 4096>(q, {xw::XbW::of(lw.ssm_out.ptr, cfg.n_embd, 4096), {}, {}},
+                                             {p_out, nullptr, nullptr}, p, M);
+#endif
             } else {
                 launch_output_projection(q, lw.ssm_out, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M, wide, nullptr, false);
             }
@@ -8690,6 +8735,26 @@ private:
             // Plain wide only emits this pack for matching fused XeBit4 shared
             // and routed gates. Read it before MoE down can overwrite scratch.
             const bool wide_rot = cur_pack == CurPack::xebit_rotated && fast_wide_hc(q, M, wide, wide_mtp);
+#ifndef B70_XE_LPG
+            // Wave-25U: gate + up + SwiGLU in one launch. It leaves FP32 d_act and the sigmoid gates in d_up,
+            // which the routed experts do not touch, for the fused down launch below.
+            std::decay_t<decltype(XeBit4MetaRegistry::instance().get(nullptr, 0))> wide_shexp_meta{};
+            const bool wide_shexp = wide_rot && M <= 32 && use_wide_fast_ops(q, M, wide, wide_mtp) && lw.has_shexp &&
+                lw.fused_shexp_gu && lw.w_gate_inp_shexp && M <= prefill_mb_cap && shexp_ff >= 512 &&
+                wide_xb_weight(lw.w_gate_shexp, 1024, 2048) && wide_xb_weight(lw.w_down_shexp, 2048, 512) &&
+                [&]() {
+                    wide_shexp_meta = XeBit4MetaRegistry::instance().get(lw.w_down_shexp.ptr, 512);
+                    return shexp_dpas_m8::valid_sign_slice(wide_shexp_meta.had_block, wide_shexp_meta.had_k_global,
+                                                           wide_shexp_meta.had_k_off, 512);
+                }();
+            if (wide_shexp) {
+                ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
+                const auto* p = wide_xb_rotation(q, lw.w_gate_shexp, rk.d_cur, M, true);
+                qwen4_wide::xmx_wide::launch_xb_shexp_gate_up(q, lw.w_gate_shexp.ptr, p, rk.d_cur, lw.w_gate_inp_shexp,
+                                                             rk.d_act, rk.d_up, M);
+                shexp_gu_done = true;
+            } else
+#endif
             if (lw.has_shexp && ((!wide && Md >= 33) || wide_rot) && can_reuse_cur(cur_pack, lw.w_gate_shexp.type)) {
                 const int sff = lw.fused_shexp_gu ? (lw.w_gate_shexp.N / 2) : lw.w_gate_shexp.N;
                 if (lw.w_gate_shexp.type == GGML_BF16 && (lw.fused_shexp_gu || lw.w_up_shexp.type == GGML_BF16) &&
@@ -9162,6 +9227,15 @@ private:
                     }
                 }
                 bool shexp_down_fused = false;
+#ifndef B70_XE_LPG
+                if (wide_shexp) {
+                    ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
+                    const int8_t* signs = xebit4_scratch_pool().get_signs(q, wide_shexp_meta.had_seed, wide_shexp_meta.had_k_global);
+                    qwen4_wide::xmx_wide::launch_xb_shexp_down(q, lw.w_down_shexp.ptr, rk.d_act, rk.d_up,
+                                                              signs + wide_shexp_meta.had_k_off, p_out, M);
+                    shexp_down_fused = true;
+                } else
+#endif
                 if (q8p_shexp_dpas) {
                     ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
                     prof_emit(q80p_shexp_dpas_m8::launch_down(q, *q8p_shexp_dpas));
