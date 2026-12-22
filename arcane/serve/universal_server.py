@@ -4083,6 +4083,10 @@ class _PipeWriter:
 
     def close(self) -> None:
         self._stopping.set()
+        # Drop an abandoned command if its caller timed out before the
+        # writer ever took it. No further submit can occur under the lock.
+        with suppress(queue.Empty):
+            self._requests.get_nowait()
         with suppress(queue.Full):
             self._requests.put_nowait(None)
         # The owner reaps the direct child first. Never let an inherited

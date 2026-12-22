@@ -302,6 +302,57 @@ time.sleep(5)
         self.assertFalse(writer._thread.is_alive())
 
 
+    def test_concurrent_close_waits_for_failed_transaction_then_reaps(self):
+        child, pool = self.spawn_child("""
+import time
+print("@@READY ctx=65536 slots=1")
+time.sleep(5)
+""", .15)
+        engine = pool.primary.engine
+        writer = engine._pipe_writer
+        writing = threading.Event()
+
+        def blocked():
+            with engine.lock:
+                writing.set()
+                engine._write_all(b"F " + b"12345 " * 50000 + b"\n")
+
+        with concurrent.futures.ThreadPoolExecutor(2) as executor:
+            request = executor.submit(blocked)
+            self.assertTrue(writing.wait(2))
+            close = executor.submit(engine.close)
+            with self.assertRaisesRegex(server.WorkerPipeError, "stdin write timed out"):
+                request.result(timeout=2)
+            close.result(timeout=2)
+        self.assertFalse(engine.lock.locked())
+        self.assertTrue(engine.broken)
+        self.assertIsNotNone(child.returncode)
+        self.assertFalse(writer._thread.is_alive())
+
+    def test_partial_write_error_and_repeated_new_workers(self):
+        for attempt in range(3):
+            with self.subTest(attempt=attempt):
+                child, pool = self.spawn_child("""
+import sys
+print("@@READY ctx=65536 slots=1")
+sys.stdin.buffer.read(128)
+sys.exit(0)
+""", 3)
+                engine = pool.primary.engine
+                writer = engine._pipe_writer
+                self.assertTrue(writer._thread.is_alive())
+                with engine.lock:
+                    with self.assertRaisesRegex(server.WorkerPipeError, "stdin write failed"):
+                        engine._write_all(b"F " + b"12345 " * 50000 + b"\n")
+                    self.assertTrue(engine.broken)
+                    self.assertFalse(engine.ready)
+                    with self.assertRaisesRegex(server.WorkerPipeError, "lost synchronization"):
+                        engine._write_all(b"R\n")
+                pool.close()
+                self.assertIsNotNone(child.returncode)
+                self.assertFalse(writer._thread.is_alive())
+
+
 class PipeWriterOwnershipTest(unittest.TestCase):
     def test_pending_write_does_not_hold_close_or_reuse_parent_descriptor(self):
         # Keep the read end open without consuming it, like a descendant that
