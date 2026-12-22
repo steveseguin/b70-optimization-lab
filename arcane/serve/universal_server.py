@@ -4017,6 +4017,77 @@ class _PipeReaders:
             thread.join()
 
 
+class _PipeWriter:
+    """One Windows blocking writer per worker; caller keeps the wire lock.
+
+    The writer owns a duplicate descriptor until it exits. Even if a child
+    fails to release the pipe during retirement, closing the parent's stream
+    cannot recycle the descriptor under a pending write.
+    """
+
+    def __init__(self, fd: int):
+        self._fd = os.dup(fd)
+        self._requests = queue.Queue(maxsize=1)
+        self._stopping = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="arcane-engine-stdin")
+        try:
+            self._thread.start()
+        except BaseException:
+            os.close(self._fd)
+            raise
+
+    def _run(self) -> None:
+        try:
+            while not self._stopping.is_set():
+                item = self._requests.get()
+                if item is None or self._stopping.is_set():
+                    break
+                data, reply = item
+                try:
+                    remaining = memoryview(data)
+                    while remaining:
+                        if self._stopping.is_set():
+                            raise BrokenPipeError("engine writer stopped")
+                        written = os.write(self._fd, remaining)
+                        if written <= 0:
+                            raise BrokenPipeError("engine stdin closed")
+                        remaining = remaining[written:]
+                except Exception as exc:
+                    reply.set_exception(exc)
+                else:
+                    reply.set_result(None)
+                finally:
+                    # Do not retain a cold long-context command while idle.
+                    del item, data, reply, remaining
+        finally:
+            os.close(self._fd)
+
+    def write(self, data: bytes, deadline: float | None) -> None:
+        if self._stopping.is_set():
+            raise BrokenPipeError("engine writer stopped")
+        if deadline is not None and deadline <= time.monotonic():
+            raise TimeoutError("engine stdin write timed out")
+        reply = concurrent.futures.Future()
+        # EngineWorker's lock serializes every call. A full queue signals
+        # that the wire is already unusable; do not wait for queue capacity.
+        try:
+            self._requests.put_nowait((data, reply))
+        except queue.Full:
+            raise BrokenPipeError("engine stdin writer already busy") from None
+        timeout = None if deadline is None else max(0, deadline - time.monotonic())
+        reply.result(timeout=timeout)
+
+    def close(self) -> None:
+        self._stopping.set()
+        with suppress(queue.Full):
+            self._requests.put_nowait(None)
+        # The owner reaps the direct child first. Never let an inherited
+        # handle keep the transaction lock held indefinitely. The daemon
+        # retains its own fd until the outstanding OS write actually ends.
+        self._thread.join(timeout=0.2)
+
+
 def _video_pipe(command: list[str], output: Any, limit: int) -> bytes:
     """Drain both pipes under one deadline, bounding the spool and the side channel."""
     meta = bytearray()
@@ -5207,6 +5278,7 @@ class EngineWorker:
     _reply_deadline: float | None = None
     _startup_cancel: threading.Event | None = None
     _pipe_readers: _PipeReaders | None = None
+    _pipe_writer: _PipeWriter | None = None
     _pipe_tail: bytes | None = b""
 
     def __init__(
@@ -5394,7 +5466,9 @@ class EngineWorker:
             if self.slots == 1:
                 # A long F can exceed the pipe capacity. A writable fd alone
                 # does not bound a blocking write of the entire command.
-                if not _use_non_select_pipes() and isinstance(self.proc.stdin, io.FileIO):
+                if os.name == "nt":
+                    self._pipe_writer = _PipeWriter(self._in_fd)
+                elif not _use_non_select_pipes() and isinstance(self.proc.stdin, io.FileIO):
                     os.set_blocking(self._in_fd, False)
                 self._stall_timeout = stall_timeout
         except BaseException:
@@ -5552,6 +5626,18 @@ class EngineWorker:
         deadline = quit_deadline if quit_deadline is not None else self._drain_deadline
         if deadline is None and self._stall_timeout is not None:
             deadline = time.monotonic() + self._stall_timeout
+        if self._pipe_writer is not None:
+            try:
+                self._pipe_writer.write(data, deadline)
+            except TimeoutError:
+                if quit_deadline is not None:
+                    raise TimeoutError("b70_engine quit write timed out") from None
+                if self._drain_deadline is not None:
+                    raise TimeoutError("Engine drain timed out") from None
+                raise self._stalled("stdin write") from None
+            except OSError as exc:
+                raise self._pipe_error("b70_engine stdin write failed") from exc
+            return
         while total < n:
             try:
                 try:
@@ -6211,6 +6297,8 @@ class EngineWorker:
                     self.proc.kill()
                     self.proc.wait(timeout=3)
         finally:
+            if self._pipe_writer is not None:
+                self._pipe_writer.close()
             if self._pipe_readers is not None:
                 # A failed terminate/wait can leave a reader blocked in os.read.
                 # Only join after reaping, or we'd hold the transaction lock forever.
