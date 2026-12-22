@@ -300,3 +300,40 @@ time.sleep(5)
         self.assertEqual(close.call_count, 1)
         self.assertIsNotNone(child.returncode)
         self.assertFalse(writer._thread.is_alive())
+
+
+class PipeWriterOwnershipTest(unittest.TestCase):
+    def test_pending_write_does_not_hold_close_or_reuse_parent_descriptor(self):
+        # Keep the read end open without consuming it, like a descendant that
+        # inherited stdin. The parent must be able to retire without waiting
+        # for that unrelated reader or closing the writer's private descriptor.
+        rd, fd = os.pipe()
+        writer = server._PipeWriter(fd)
+        try:
+            with self.assertRaises(TimeoutError):
+                writer.write(b"x" * (1024 * 1024), time.monotonic() + .15)
+            started = time.monotonic()
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                writer.close()
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertTrue(writer._thread.is_alive())
+            self.assertIn("retaining its private pipe descriptor", log.getvalue())
+            os.close(fd)
+            fd = None
+            os.fstat(writer._fd)  # Still owned exclusively by the blocked writer.
+            new_rd, new_fd = os.pipe()
+            try:
+                os.write(new_fd, b"safe")
+                self.assertEqual(os.read(new_rd, 4), b"safe")
+            finally:
+                os.close(new_fd)
+                os.close(new_rd)
+        finally:
+            if fd is not None:
+                os.close(fd)
+            os.close(rd)
+            writer._thread.join(timeout=2)
+            writer.close()
+        self.assertFalse(writer._thread.is_alive())
+        with self.assertRaises(OSError):
+            os.fstat(writer._fd)

@@ -4089,6 +4089,9 @@ class _PipeWriter:
         # handle keep the transaction lock held indefinitely. The daemon
         # retains its own fd until the outstanding OS write actually ends.
         self._thread.join(timeout=0.2)
+        if self._thread.is_alive():
+            print("[universal_server] ERROR retired engine stdin writer still blocked; "
+                  "retaining its private pipe descriptor", file=sys.stderr, flush=True)
 
 
 def _video_pipe(command: list[str], output: Any, limit: int) -> bytes:
