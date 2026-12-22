@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shlex
 import unittest
 from unittest.mock import patch
 
@@ -68,6 +69,47 @@ class SyntheticTree(unittest.TestCase):
         self.assertEqual(report["includes"][Q4],
                          ["include/loaders/x.h", "include/runtime/x.h", "src/models/x.h"])
         self.assertFalse(report["unresolved"])
+
+    def test_pack_lookup_appends_src_only_for_pack_headers(self):
+        self.files.update({
+            Q4: '#include "pack_adapter.hpp"',
+            "src/models/pack_adapter.hpp": '#include "runtime/pack_abi.hpp"',
+            "include/runtime/pack_abi.hpp": '#include "models/model_factories.hpp"\n#include <x.h>',
+            "src/models/model_factories.hpp": "",
+            "src/x.h": "",
+            "include/kernels/sampling/x.h": "",
+        })
+        report = self.scan()
+        self.assertFalse(report["unresolved"])
+        self.assertEqual(report["includes"]["include/runtime/pack_abi.hpp"],
+                         ["include/kernels/sampling/x.h", "src/models/model_factories.hpp"])
+        self.files[Q4] += '\n#include "models/model_factories.hpp"'
+        self.assertEqual(self.scan()["unresolved"][0]["source"], Q4)
+        del self.files["src/models/model_factories.hpp"]
+        self.assertEqual(self.cli("--check")[0], 1)
+        self.assertIn("include/runtime/pack_abi.hpp", {u["source"] for u in self.scan()["unresolved"]})
+
+    def test_pack_abi_exemption_is_edge_specific(self):
+        adapter = "src/models/pack_adapter.hpp"
+        abi = "include/runtime/pack_abi.hpp"
+        api = "src/models/inkling2_wide_cache_api.hpp"
+        graph = "src/models/inkling2_graph.hpp"
+        self.files.update({
+            Q4: '#include "pack_adapter.hpp"',
+            adapter: '#include "runtime/pack_abi.hpp"',
+            abi: '#include "models/inkling2_wide_cache_api.hpp"',
+            api: "", graph: "",
+        })
+        self.assertEqual(self.cli("--strict")[0], 0)
+        for parent, child in ((Q4, graph), (Q4, api), (adapter, graph), (abi, graph), (api, graph)):
+            with self.subTest(parent=parent, child=child):
+                operand = child.removeprefix("src/" if parent == abi else "src/models/")
+                with patch.dict(self.files, {parent: self.files[parent] + f'\n#include "{operand}"'}):
+                    status, output = self.cli("--check", "--json")
+                    self.assertEqual(status, 1)
+                    issue, = json.loads(output)["violations"]
+                    self.assertEqual(issue["path"][-2:], [parent, child])
+                    self.assertIn(INK, issue["reason"])
 
     def test_indented_directives_comments_raw_strings_and_splicing(self):
         self.files[Q4] = (
@@ -227,17 +269,33 @@ class ArcaneTree(unittest.TestCase):
         for script in ("build.sh", "build_dev.sh"):
             with self.subTest(script=script):
                 source = (analyzer.DEFAULT_ROOT / "scripts" / script).read_text(encoding="utf-8")
-                sources = re.findall(r'\$HERE/([^\s"|]+\.cpp)(?:\||")', source)
-                self.assertCountEqual([p for p in sources if p != "tools/arcane_tokenizer.cpp"], analyzer.TUS)
+                # obj_stamp and compile_one also compare against the main
+                # path. Count manifest entries only, preserving real duplicates.
+                name = "TUS" if script == "build.sh" else "SRCS"
+                manifest = re.search(rf"^{name}=\((.*?)^\)", source, re.M | re.S)[1]
+                entries = shlex.split(manifest, comments=True)
+                sources = [e.split("|")[1] if name == "TUS" else e for e in entries]
+                self.assertCountEqual(sources, ["$HERE/" + p for p in analyzer.TUS])
                 dirs = re.findall(r'"-I\$HERE/(include[^"$]*)"', source.split("for sub in")[0])
                 kernels = re.search(r'for sub in ([^;]+); do INCLUDE_FLAGS', source)[1].split()
                 dirs.extend("include/kernels/" + k for k in kernels)
                 self.assertEqual(tuple(dirs), analyzer.INCLUDE_DIRS)
+                extras = re.findall(r'INCLUDE_FLAGS\+=\("-I\$HERE/([^"$]+)"\)', source)
+                expected = analyzer.PACK_INCLUDE_DIRS if script == "build.sh" else analyzer.INCLUDE_DIRS
+                self.assertEqual(tuple(dirs + extras), expected)
 
     def test_factory_cli_and_shared_kernels(self):
         report = self.report
         self.assertFalse(report["unresolved"])
         self.assertFalse(report["violations"])
+        self.assertEqual(report["headers"]["src/models/pack_adapter.hpp"]["tus"],
+                         [tu for tu in analyzer.TUS if tu != MAIN])
+        self.assertEqual(report["headers"]["include/runtime/pack_abi.hpp"]["tus"], list(analyzer.TUS))
+        self.assertEqual(set(report["includes"]["include/runtime/pack_abi.hpp"]), {
+            "src/models/model_factories.hpp", "include/runtime/dense_prefix_ckpt.hpp",
+            "src/models/qwen4_wide_cache_api.hpp", "src/models/dsv41_wide_cache_api.hpp",
+            "src/models/inkling2_wide_cache_api.hpp",
+        })
         self.assertEqual(report["headers"]["src/models/model_factories.hpp"]["fanout"], len(analyzer.TUS))
         self.assertEqual(report["headers"]["src/models/qwen4_graph.hpp"]["tus"], [Q4])
         muse = "src/models/muse_tu.cpp"

@@ -36,8 +36,17 @@ TUS = (*(f"{MODELS}{name}_tu.cpp" for name in OWNERS), MAIN)
 KERNEL_DIRS = ("dpas", "moe", "attention", "ssm", "norm_hc", "quant", "sampling")
 INCLUDE_DIRS = ("include", "include/runtime", "include/loaders",
                 *(f"include/kernels/{name}" for name in KERNEL_DIRS))
+# Only build.sh's dynamic configuration appends -Isrc. Follow its guarded
+# headers without making missing includes in common/dev code silently resolve.
+PACK_INCLUDE_DIRS = (*INCLUDE_DIRS, "src")
+PACK_ABI = "include/runtime/pack_abi.hpp"
+PACK_INTERFACES = {PACK_ABI, MODELS + "pack_adapter.hpp"}
+PACK_ONLY = PACK_INTERFACES | {"src/pack_registry.hpp"}
+PACK_CACHE_APIS = {MODELS + name + "_wide_cache_api.hpp" for name in ("qwen4", "dsv41", "inkling2")}
 HOT = 3
-SHARED_MODELS = {MODELS + name for name in ("model_graph.hpp", "model_sampling.hpp", "model_factories.hpp")}
+SHARED_MODELS = PACK_INTERFACES | {
+    MODELS + name for name in ("model_graph.hpp", "model_sampling.hpp", "model_factories.hpp")
+}
 
 # Exceptions apply to a single (consumer TU, direct includer, dependency)
 # triple. The same header reached through a second edge must still be reviewed.
@@ -106,6 +115,10 @@ def directives(source: str) -> Iterator[tuple[str, str]]:
 def boundary(tu: str, parent: str, child: str) -> str | None:
     """Check ownership of a reachable edge, including indirect dependencies."""
     name = posixpath.basename(child)
+    # PackV1 names these three host callback signatures. Continue traversing
+    # each API and check every other incoming edge against normal ownership.
+    if parent == PACK_ABI and child in PACK_CACHE_APIS:
+        return None
     # The Muse graph shares only these standalone layout and kernel headers with Dense/Gemma.
     if (tu == MODELS + "muse_tu.cpp" and parent == MODELS + "muse_glimmer_graph.hpp"
             and child in {MODELS + h for h in ("dense_tp_layout.hpp", "gemma4_swa_kv_ring.hpp",
@@ -182,7 +195,7 @@ def analyze_tree(read: Callable[[str], str | None]) -> dict:
         loc[path] = len(source.splitlines())
         children = set()
         for kind, name in directives(source):
-            dirs = INCLUDE_DIRS
+            dirs = PACK_INCLUDE_DIRS if path in PACK_ONLY else INCLUDE_DIRS
             if kind == "quoted":
                 dirs = (posixpath.dirname(path), *dirs)
             if kind == "unsupported":
@@ -196,7 +209,7 @@ def analyze_tree(read: Callable[[str], str | None]) -> dict:
                     children.add(target)
                     break
             else:
-                if kind == "quoted" or name.startswith(("kernels/", "runtime/", "loaders/", "xe2_", "tp_")):
+                if kind == "quoted" or name.startswith(("models/", "kernels/", "runtime/", "loaders/", "xe2_", "tp_")):
                     unresolved.append({"source": path, "include": name, "reason": "missing local include"})
         graph[path] = sorted(children)
         pending.extend(graph[path])

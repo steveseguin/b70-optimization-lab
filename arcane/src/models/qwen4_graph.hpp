@@ -1795,6 +1795,11 @@ public:
     const bool wide_fast_ops = wide_fast_b32 && env_flag("B70_QWEN4_WIDE_FAST_OPS", true);
     // Wave-26B: GGUF (Q8_0_P / Q6_K) counterpart, Balanced / Speed only. 0 restores the previous dispatch.
     const bool wide_gguf_on = wide_fast_b32 && env_flag("B70_QWEN4_WIDE_FAST", true);
+    // Wave-26D: 32-row expert tiles for K-quant MoE prefill, Balanced / Speed only. 0 restores the 8-row tiles.
+#ifndef B70_XE_LPG
+    const bool prefill_fast_on = env_flag("B70_QWEN4_PREFILL_FAST", true) && env_flag("B70_XMX_PREFILL", true) &&
+                                 env_flag("B70_MOE_XMX", true);
+#endif
     const bool wide_qsa_splitk = env_flag("B70_QWEN4_WIDE_QSA_SPLITK", true);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
@@ -9079,7 +9084,35 @@ private:
                     layout.gu == MoeReader::Kquant && layout.down == MoeReader::Kquant &&
                     lw.w_down_exps.type != GGML_Q8_0;
                 const int batch = grouped ? M : KquantMoeStorage::rows;
-                for (int m0 = 0; m0 < M; m0 += batch) {
+                bool prefill_done = false;
+#ifndef B70_XE_LPG
+                if (grouped && prefill_fast_on && !wide && !wide_mtp && !vmode && tp == 1 &&
+                    !cfg.is_xebit4_hf && up && cfg.expert_count == 256 && e_lo == 0 && e_hi == 256 && l_ff == 512 &&
+                    cfg.n_embd == 2048 && hc_dim == 8192 && M <= prefill_mb_cap && eff_top_k <= cfg.expert_used_count &&
+                    lw.w_up_exps.type == lw.w_gate_exps.type &&
+                    rk.d_exp_ids && rk.d_exp_wts &&
+                    !(reinterpret_cast<uintptr_t>(rk.d_exp_ids) & 3u) &&
+                    !(reinterpret_cast<uintptr_t>(rk.d_exp_wts) & 3u) &&
+                    qwen4_wide::xmx_wide::pf_moe_ok(q, lw.w_gate_exps.type, lw.w_down_exps.type,
+                        {lw.w_gate_exps.ptr, up, lw.w_down_exps.ptr, rk.d_cur, rk.d_moe_act, rk.d_hc_gate, p_out}, M, eff_top_k)) {
+                    // The FP16 slots [M * top_k, E] fit d_hc_gate [prefill_mb_cap, 4 * E] FP32, which HC pre has consumed.
+                    namespace xw = qwen4_wide::xmx_wide;
+                    auto plan = KquantMoeStorage::grouped_plan(storage, M * eff_top_k, 0, 256);
+                    plan.m_tile = 32;
+                    plan.max_tiles = moe_max_tiles_bound(M * eff_top_k, 32, 0, 256);
+                    auto* act = reinterpret_cast<sycl::half*>(rk.d_moe_act);
+                    {
+                        ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
+                        launch_moe_group_plan(q, rk.d_exp_ids, M, eff_top_k, 0, 256, plan.m_tile, plan);
+                        xw::launch_pf_moe_gate_up(q, lw.w_gate_exps.type, lw.w_gate_exps.ptr, up, rk.d_cur, act, plan, M * eff_top_k);
+                    }
+                    ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
+                    xw::launch_pf_moe_down(q, lw.w_down_exps.type, lw.w_down_exps.ptr, act, reinterpret_cast<sycl::half*>(rk.d_hc_gate),
+                                           rk.d_exp_ids, rk.d_exp_wts, p_out, plan, M, eff_top_k);
+                    prefill_done = true;
+                }
+#endif
+                for (int m0 = prefill_done ? M : 0; m0 < M; m0 += batch) {
                     const int rows = std::min(batch, M - m0);
                     const size_t row = size_t(m0) * cfg.n_embd, pair = size_t(m0) * eff_top_k;
                     const auto* ids = rk.d_exp_ids + pair;

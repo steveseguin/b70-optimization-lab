@@ -1105,6 +1105,335 @@ inline void launch_route_plan(sycl::queue& q, const int32_t* ids, int rows, int 
         throw std::invalid_argument("route plan shape");
     prof_emit(q.parallel_for(sycl::nd_range<1>(16, 16), RoutePlan(ids, plan, rows * top_k, top_k)));
 }
+
+// Wave-26D: grouped K-quant MoE for prefill (>= kPfMoeMinRoutes = 3584 routes; >= 448 rows at top-8, >= 598 at top-6). Routes are grouped into tiles of up to 32 rows of one
+// expert, so an expert is read and decoded once per 32 rows instead of once per 8. Weights become one FP16 plane with
+// the block scale and minimum already applied, so DPAS sums straight into the result.
+// Every 4 K elements are stored as (0, 2, 1, 3): then a masked dword of packed weights is already a VNNI pair.
+template<int N>
+SYCL_ESIMD_FUNCTION inline es::simd<hf, N> pf_swap(es::simd<hf, N> v) {
+    const es::simd<hf, N / 4> t = v.template select<N / 4, 4>(1);
+    v.template select<N / 4, 4>(1) = v.template select<N / 4, 4>(2).read();
+    v.template select<N / 4, 4>(2) = t;
+    return v;
+}
+
+// The rows of one tile in SLM as [K step of 16][8-row group][8][16], 512 K at a time (32 KB). Thread t stages row t.
+inline constexpr int kPfSlm = 32 * 512 * 2;
+SYCL_ESIMD_FUNCTION inline void pf_stage(es::simd<hf, 128> v, int row, int k) {   // K elements [k, k + 128) of the chunk
+    #pragma unroll
+    for (int s = 0; s < 8; ++s)
+        es::slm_block_store<hf, 16>(uint32_t(((k / 16 + s) * 32 + row) * 32), v.template select<16, 1>(s * 16));
+}
+SYCL_ESIMD_FUNCTION inline es::simd<hf, 128> pf_tile(int step, int i) {
+    return es::slm_block_load<hf, 128>(uint32_t((step * 32 + i * 8) * 32), es::properties{es::alignment<16>});
+}
+struct PfActX {   // FP32 token rows
+    const float* x; const int32_t* tok; int t, cnt;
+    SYCL_ESIMD_FUNCTION void begin(int b) const {
+        if (b & 1) return;
+        if (b) es::barrier();   // the previous chunk has been read by all threads
+        if (t < cnt) {
+            const float* s = x + size_t(int(es::block_load<int32_t, 1>(tok + t)[0])) * 2048 + b * 256;
+            #pragma unroll 1
+            for (int k = 0; k < 512; k += 128) {
+                es::simd<float, 128> v;
+                v.template select<64, 1>(0) = es::block_load<float, 64>(s + k, es::properties{es::alignment<16>});
+                v.template select<64, 1>(64) = es::block_load<float, 64>(s + k + 64, es::properties{es::alignment<16>});
+                pf_stage(pf_swap<128>(es::simd<hf, 128>(es::min<float>(es::max<float>(v, -65504.f), 65504.f))), t, k);
+            }
+        }
+        es::barrier();
+    }
+    SYCL_ESIMD_FUNCTION es::simd<hf, 128> operator()(int step, int i) const { return pf_tile(step & 31, i); }
+};
+struct PfActH {   // FP16 rows of the tile, already in K order
+    const hf* a; int t, cnt;
+    SYCL_ESIMD_FUNCTION void begin(int b) const {
+        if (b) return;
+        if (t < cnt)
+            #pragma unroll 1
+            for (int k = 0; k < 512; k += 128)
+                pf_stage(es::block_load<hf, 128>(a + size_t(t) * 512 + k, es::properties{es::alignment<16>}), t, k);
+        es::barrier();
+    }
+    SYCL_ESIMD_FUNCTION es::simd<hf, 128> operator()(int step, int i) const { return pf_tile(step, i); }
+};
+
+// acc[t] += a[m0 .. m0 + 8 MT][K] . w[t][16 columns], for NT tiles of a repacked Q4_K (12), Q5_K (13) or Q6_K (14) tensor.
+// Weights are held as w * unit, so that small scales stay normal FP16 and large ones do not overflow. Returns 1 / unit.
+template<uint32_t T, int NT, int MT, int K, class Act>
+SYCL_ESIMD_FUNCTION inline float pf_kq_acc(es::simd<float, 128> (&acc)[NT][MT], const uint32_t* const (&w)[NT], const Act& act) {
+    static_assert(T >= 12 && T <= 14 && K % 256 == 0);
+    constexpr auto al = es::properties{es::alignment<16>};
+    constexpr int DW = T == 12 ? 576 : T == 13 ? 704 : 840, QS = T == 12 ? 64 : T == 13 ? 192 : 0;
+    #pragma unroll
+    for (int n = 0; n < NT; ++n)
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) acc[n][i] = 0.f;
+    // |w| <= 4096 * max(|d|, |dmin|) for all three types. The scales of a Q6_K tile sit behind its 8-bit sub-scales.
+    es::simd<hf, 32> top = hf(0);
+    #pragma unroll 1
+    for (int b = 0; b < K / 256; ++b)
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            const auto* d = reinterpret_cast<const hf*>(w[n] + b * DW + (T == 14 ? 832 : 0));
+            if constexpr (T == 14) top.template select<16, 1>(0) = es::max<hf>(top.template select<16, 1>(0).read(), es::abs<hf>(es::block_load<hf, 16>(d, al)));
+            else top = es::max<hf>(top, es::abs<hf>(es::block_load<hf, 32>(d, al)));
+        }
+    const float unit = (top > hf(15.9f)).any() ? 1.f / 8192.f : (top > hf(0.06f)).any() ? 1.f : 256.f;
+    #pragma unroll 1
+    for (int b = 0; b < K / 256; ++b) {
+        act.begin(b);
+        // One 16-element K step si (of 16): activations once, then one VNNI tile per weight tile.
+        auto step = [&](int si, auto&& decode) SYCL_ESIMD_FUNCTION {
+            es::simd<hf, 128> a[MT];
+            #pragma unroll
+            for (int i = 0; i < MT; ++i)
+                a[i] = act(b * 16 + si, i);
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                es::simd<hf, 256> bv;
+                decode(n, bv);
+                #pragma unroll
+                for (int i = 0; i < MT; ++i) acc[n][i] = es::xmx::dpas<8, 8, float>(acc[n][i], bv, a[i]);
+            }
+        };
+        auto two = [](es::simd<float, 16> v) SYCL_ESIMD_FUNCTION {
+            const es::simd<hf, 16> h = v;
+            es::simd<hf, 32> r;
+            r.template select<16, 2>(0) = h;
+            r.template select<16, 2>(1) = h;
+            return r;
+        };
+        #pragma unroll 1
+        for (int s = 0; s < 2; ++s) {
+            // Block headers are reloaded close to their use on purpose: kept live, they spill.
+            if constexpr (T == 14) {
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    es::simd<uint32_t, 64> qh[NT];
+                    es::simd<uint32_t, 32> hd[NT];   // 8-bit sub-scales
+                    es::simd<hf, 16> d6[NT];
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        hd[n] = es::block_load<uint32_t, 32>(w[n] + b * DW + 768 + h * 32, al);
+                        d6[n] = es::block_load<hf, 16>(reinterpret_cast<const hf*>(w[n] + b * DW + 832), al);
+                    }
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) qh[n] = es::block_load<uint32_t, 64>(w[n] + b * DW + 512 + h * 128 + s * 64, al);
+                    #pragma unroll
+                    for (int l = 0; l < 2; ++l) {
+                        es::simd<uint32_t, 64> ql[NT];
+                        #pragma unroll
+                        for (int n = 0; n < NT; ++n) ql[n] = es::block_load<uint32_t, 64>(w[n] + b * DW + h * 256 + l * 128 + s * 64, al);
+                        #pragma unroll
+                        for (int hi = 0; hi < 2; ++hi) {
+                            const int part = hi * 2 + l, si = h * 8 + part * 2 + s;
+                            step(si, [&](int n, es::simd<hf, 256>& bv) SYCL_ESIMD_FUNCTION {
+                                const es::simd<uint32_t, 16> sd = hd[n].template select<16, 1>(part / 2 * 16);
+                                const es::simd<int32_t, 16> sb = es::simd<int32_t, 16>(sd << uint32_t(24 - part % 2 * 16 - s * 8)) >> 24;
+                                const es::simd<hf, 32> sc = two(es::simd<float, 16>(sb) * es::simd<float, 16>(d6[n]) * unit);
+                                #pragma unroll
+                                for (int i = 0; i < 4; ++i)
+                                    #pragma unroll
+                                    for (int z = 0; z < 2; ++z) {
+                                        es::simd<uint32_t, 16> v =
+                                            ((ql[n].template select<16, 1>(i * 16) >> uint32_t(hi * 4 + z * 8)) & 0x000F000Fu) |
+                                            (((qh[n].template select<16, 1>(i * 16) >> uint32_t(part * 2 + z * 8)) & 0x00030003u) << 4u) | 0x64006400u;
+                                        const es::simd<hf, 32> e = v.template bit_cast_view<hf>() + hf(-1056);   // 1024 + q
+                                        bv.template select<32, 1>(i * 64 + z * 32) = e * sc;
+                                    }
+                            });
+                        }
+                    }
+                }
+            } else {
+                es::simd<uint32_t, 64> qh[NT];
+                if constexpr (T == 13)
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) qh[n] = es::block_load<uint32_t, 64>(w[n] + b * DW + 64 + s * 64, al);
+                #pragma unroll 1   // unrolled, loads and scales of later blocks are hoisted and spill
+                for (int g = 0; g < 4; ++g) {
+                    es::simd<uint32_t, 64> qs[NT];
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) qs[n] = es::block_load<uint32_t, 64>(w[n] + b * DW + QS + g * 128 + s * 64, al);
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int sb = g * 2 + j;
+                        step(sb * 2 + s, [&](int n, es::simd<hf, 256>& bv) SYCL_ESIMD_FUNCTION {
+                            es::simd<uint32_t, 64> hd = es::block_load<uint32_t, 64>(w[n] + b * DW, al);   // {d, dmin}, then 6-bit scales and minimums
+                            es::simd<uint32_t, 16> h0 = hd.template select<16, 1>(0);
+                            const es::simd<uint32_t, 16> s1 = hd.template select<16, 1>(16),
+                                                         s2 = hd.template select<16, 1>(32), s3 = hd.template select<16, 1>(48);
+                            es::simd<uint32_t, 16> qd, qm;
+                            if (sb < 4) {
+                                qd = (s1 >> uint32_t(sb * 8)) & 63u;
+                                qm = (s2 >> uint32_t(sb * 8)) & 63u;
+                            } else {
+                                const uint32_t o = uint32_t(sb - 4) * 8u;
+                                qd = ((s3 >> o) & 15u) | (((s1 >> (o + 6u)) & 3u) << 4u);
+                                qm = ((s3 >> (o + 4u)) & 15u) | (((s2 >> (o + 6u)) & 3u) << 4u);
+                            }
+                            es::simd<hf, 32> hv = h0.template bit_cast_view<hf>();
+                            const es::simd<hf, 32> sc = two(es::simd<float, 16>(es::simd<hf, 16>(hv.template select<16, 2>(0))) * es::simd<float, 16>(qd) * unit);
+                            const es::simd<hf, 32> mn = two(es::simd<float, 16>(es::simd<hf, 16>(hv.template select<16, 2>(1))) * es::simd<float, 16>(qm) * unit);
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                #pragma unroll
+                                for (int z = 0; z < 2; ++z) {
+                                    es::simd<uint32_t, 16> v = ((qs[n].template select<16, 1>(i * 16) >> uint32_t(j * 4 + z * 8)) & 0x000F000Fu) | 0x64006400u;
+                                    if constexpr (T == 13) v |= ((qh[n].template select<16, 1>(i * 16) >> uint32_t(sb + z * 8)) & 0x00010001u) << 4u;
+                                    const es::simd<hf, 32> e = v.template bit_cast_view<hf>() + hf(-1024);
+                                    bv.template select<32, 1>(i * 64 + z * 32) = e * sc - mn;
+                                }
+                        });
+                    }
+                }
+            }
+        }
+    }
+    return 1.f / unit;
+}
+
+// act [routes, 512] = FP16(silu(gate) * up) in tile order, K order as above. 32 threads per tile, 16 columns each.
+template<uint32_t T>
+struct PfMoeGateUp : Grf128 {
+    static constexpr int K = 2048, FF = 512;
+    const uint32_t *wg, *wu; const float* x; const int32_t *n_tiles, *exp, *start, *len, *tok; hf* act; size_t stride; int routes;
+    template<class Plan>
+    PfMoeGateUp(const uint8_t* g, const uint8_t* u, size_t st, const float* xx, hf* a, const Plan& s, int n)
+        : wg(reinterpret_cast<const uint32_t*>(g)), wu(reinterpret_cast<const uint32_t*>(u)), x(xx), n_tiles(s.d_num_tiles),
+          exp(s.d_tile_exp), start(s.d_tile_start), len(s.d_tile_len), tok(s.d_sorted_tok), act(a), stride(st / 4), routes(n) {}
+    template<int MT>
+    SYCL_ESIMD_FUNCTION void run(int e, int m0, int cnt, int c) const {
+        constexpr int DW = T == 12 ? 576 : 704;
+        const size_t o = size_t(e) * stride + size_t(c) * (K / 256) * DW;
+        const uint32_t* const w[2] = {wg + o, wu + o};
+        es::simd<float, 128> acc[2][MT];
+        const float f = pf_kq_acc<T, 2, MT, K>(acc, w, PfActX{x, tok + m0, c, cnt});
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            es::simd<float, 128> g = acc[0][i] * f;
+            es::simd<float, 128> v = g / (1.f + es::exp(es::simd<float, 128>(-g))) * (acc[1][i] * f);
+            es::simd<hf, 128> h = pf_swap<128>(es::simd<hf, 128>(es::min<float>(es::max<float>(v, -65504.f), 65504.f)));
+            if (i * 8 + 8 <= cnt) {
+                esx::lsc_store_2d<hf, 16, 8>(act, FF * 2 - 1, routes - 1, FF * 2 - 1, c * 16, m0 + i * 8, h);
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    if (i * 8 + r < cnt) es::block_store<hf, 16>(act + size_t(m0 + i * 8 + r) * FF + c * 16, h.template select<16, 1>(r * 16));
+            }
+        }
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<kPfSlm>();
+        const int t = int(it.get_group(0)), c = int(it.get_local_id(0));
+        const es::simd<int32_t, 1> nt = es::block_load<int32_t, 1>(n_tiles);
+        if (t >= int(nt[0])) return;
+        const int e = es::block_load<int32_t, 1>(exp + t)[0], m0 = es::block_load<int32_t, 1>(start + t)[0], cnt = es::block_load<int32_t, 1>(len + t)[0];
+        if (cnt > 24) run<4>(e, m0, cnt, c);
+        else if (cnt > 16) run<3>(e, m0, cnt, c);
+        else if (cnt > 8) run<2>(e, m0, cnt, c);
+        else run<1>(e, m0, cnt, c);
+    }
+};
+
+// slots [routes, 2048] = FP16(act . down) at the route's own slot. 64 threads per tile, 32 columns each.
+template<uint32_t T>
+struct PfMoeDown : Grf128 {
+    static constexpr int K = 512, E = 2048;
+    const uint32_t* wd; const hf* act; const int32_t *n_tiles, *exp, *start, *len, *slot; hf* out; size_t stride;
+    template<class Plan>
+    PfMoeDown(const uint8_t* d, size_t st, const hf* a, hf* o, const Plan& s)
+        : wd(reinterpret_cast<const uint32_t*>(d)), act(a), n_tiles(s.d_num_tiles), exp(s.d_tile_exp), start(s.d_tile_start),
+          len(s.d_tile_len), slot(s.d_sorted_slot), out(o), stride(st / 4) {}
+    template<int MT>
+    SYCL_ESIMD_FUNCTION void run(int e, int m0, int cnt, int c) const {
+        constexpr int DW = T == 12 ? 576 : T == 13 ? 704 : 840;
+        const uint32_t* w0 = wd + size_t(e) * stride + size_t(c) * 2 * (K / 256) * DW;
+        const uint32_t* const w[2] = {w0, w0 + (K / 256) * DW};
+        es::simd<float, 128> acc[2][MT];
+        const float f = pf_kq_acc<T, 2, MT, K>(acc, w, PfActH{act + size_t(m0) * K, c, cnt});
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            const es::simd<int32_t, 8> s = es::gather<int32_t, 8>(slot + m0 + i * 8, es::simd<uint32_t, 8>(0u, 4u),
+                                                                  es::simd<int32_t, 8>(i * 8, 1) < cnt, es::simd<int32_t, 8>(0));
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (i * 8 + r >= cnt) continue;
+                es::simd<float, 32> v;
+                v.template select<16, 1>(0) = acc[0][i].template select<16, 1>(r * 16) * f;
+                v.template select<16, 1>(16) = acc[1][i].template select<16, 1>(r * 16) * f;
+                es::block_store<hf, 32>(out + size_t(int(s[r])) * E + c * 32, es::simd<hf, 32>(es::min<float>(es::max<float>(v, -65504.f), 65504.f)));
+            }
+        }
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<kPfSlm>();
+        const int t = int(it.get_group(0)), c = int(it.get_local_id(0));
+        const es::simd<int32_t, 1> nt = es::block_load<int32_t, 1>(n_tiles);
+        if (t >= int(nt[0])) return;
+        const int e = es::block_load<int32_t, 1>(exp + t)[0], m0 = es::block_load<int32_t, 1>(start + t)[0], cnt = es::block_load<int32_t, 1>(len + t)[0];
+        if (cnt > 24) run<4>(e, m0, cnt, c);
+        else if (cnt > 16) run<3>(e, m0, cnt, c);
+        else if (cnt > 8) run<2>(e, m0, cnt, c);
+        else run<1>(e, m0, cnt, c);
+    }
+};
+
+// out [rows, 2048] = sum over the top_k slots, in route order, of weight * slot.
+struct PfMoeReduce : Grf128 {
+    static constexpr int E = 2048;
+    const hf* slots; const int32_t* ids; const float* wts; float* out; int top_k;
+    PfMoeReduce(const hf* s, const int32_t* e, const float* w, float* o, int k) : slots(s), ids(e), wts(w), out(o), top_k(k) {}
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto al = es::properties{es::alignment<16>};
+        const int id = int(it.get_global_id(0)), m = id / 16, c = id % 16 * 128;
+        es::simd<float, 128> sum = 0.f;
+        #pragma unroll 1
+        for (int k = 0; k < top_k; ++k) {
+            const size_t s = size_t(m) * top_k + k;
+            if (uint32_t(int(es::block_load<int32_t, 1>(ids + s)[0])) >= 256u) continue;   // not in the plan: no slot was written
+            const es::simd<float, 1> w = es::block_load<float, 1>(wts + s);
+            sum += es::simd<float, 128>(es::block_load<hf, 128>(slots + s * E + c, al)) * float(w[0]);
+        }
+        es::block_store<float, 128>(out + size_t(m) * E + c, sum, al);
+    }
+};
+
+// Routed experts of one prefill chunk: gate/up [256, 512, 2048] and down [256, 2048, 512], repacked K-quants of one card.
+// `slots` holds rows * top_k * 2048 halves, `act` rows * top_k * 512. The plan must be built with m_tile = 32.
+// Below 3584 routes (14 per expert: 448 rows at top-8, 598 at top-6) the gain over the 8-row tiles of the general path
+// falls under 1.15x.
+inline constexpr int64_t kPfMoeMinRoutes = 3584;
+inline bool pf_moe_ok(const sycl::queue& q, uint32_t gu, uint32_t dn, std::initializer_list<const void*> ptrs, int rows, int top_k) {
+    if (!q.is_in_order() || top_k < 1 || top_k > 8 || int64_t(rows) * top_k < kPfMoeMinRoutes || int64_t(rows) * top_k * 2048 > INT32_MAX ||
+        (gu != 12 && gu != 13) || (dn != 13 && dn != 14)) return false;
+    for (const void* p : ptrs)
+        if (!p || (reinterpret_cast<uintptr_t>(p) & 63u)) return false;
+    return true;
+}
+template<class Plan>
+inline void launch_pf_moe_gate_up(sycl::queue& q, uint32_t type, const uint8_t* g, const uint8_t* u, const float* x, hf* act, const Plan& p, int routes) {
+    if (p.m_tile != 32 || p.max_tiles <= 0 || (type != 12 && type != 13))
+        throw std::invalid_argument("pf_moe_gate_up preconditions");
+    const sycl::nd_range<1> range(size_t(p.max_tiles) * 32, 32);
+    const size_t stride = size_t(512) * 8 * (type == 12 ? 144 : 176);
+    if (type == 12) prof_emit(q.parallel_for(range, PfMoeGateUp<12>(g, u, stride, x, act, p, routes)));
+    else prof_emit(q.parallel_for(range, PfMoeGateUp<13>(g, u, stride, x, act, p, routes)));
+}
+template<class Plan>
+inline void launch_pf_moe_down(sycl::queue& q, uint32_t type, const uint8_t* d, const hf* act, hf* slots, const int32_t* ids, const float* wts, float* out,
+                               const Plan& p, int rows, int top_k) {
+    if (p.m_tile != 32 || p.max_tiles <= 0 || (type != 13 && type != 14))
+        throw std::invalid_argument("pf_moe_down preconditions");
+    const sycl::nd_range<1> range(size_t(p.max_tiles) * 64, 64);
+    const size_t stride = size_t(2048) * 2 * (type == 13 ? 176 : 210);
+    if (type == 13) prof_emit(q.parallel_for(range, PfMoeDown<13>(d, stride, act, slots, p)));
+    else prof_emit(q.parallel_for(range, PfMoeDown<14>(d, stride, act, slots, p)));
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(rows) * 16, 16), PfMoeReduce(slots, ids, wts, out, top_k)));
+}
 } // namespace xmx_wide
 #endif
 
