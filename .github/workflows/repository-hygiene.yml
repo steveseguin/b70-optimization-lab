@@ -20,6 +20,9 @@ jobs:
         run: python3 -B arcane/tests/test_w22y_quant_compat.py W22YQuantCompat.test_iquant_tables_match_upstream
       - name: Test staged artifacts, closeouts and Pages
         run: python3 -B -m unittest tools/test_repository_hygiene.py tools/test_stage_pages.py
+      - name: Test dynamic pack partition cache controls on CPU
+        timeout-minutes: 1
+        run: python3 -B arcane/tests/test_pack_partition_cache.py
       - name: Test fresh OpenAI concurrency warmups and cache evidence on CPU (issue 177)
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_bench_openai_concurrency_fresh_177_cpu.py
