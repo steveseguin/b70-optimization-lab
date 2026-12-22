@@ -15,10 +15,12 @@ jobs:
           git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
           git config remote.origin.promisor true
           git config remote.origin.partialclonefilter blob:none
-          git fetch --no-tags --depth=2 --filter=blob:none origin 43dc47151889ff442452a55995722ab782e5e8e7 ee6fbd0591c881b6dc661bef54c7e57cd1956e8d 9c76db4b54a02bdca2e8aa10de645cd552a2975a
+          git fetch --no-tags --depth=3 --filter=blob:none origin 43dc47151889ff442452a55995722ab782e5e8e7 ee6fbd0591c881b6dc661bef54c7e57cd1956e8d 9c76db4b54a02bdca2e8aa10de645cd552a2975a
+          echo TWO_DRAFT_TREE_START
           tree=$(git merge-tree --write-tree 43dc47151889ff442452a55995722ab782e5e8e7 ee6fbd0591c881b6dc661bef54c7e57cd1956e8d)
           test "$(git cat-file -t "$tree")" = tree
           temp=$(git -c user.name=ci -c user.email=ci@example.invalid commit-tree "$tree" -p 43dc47151889ff442452a55995722ab782e5e8e7 -p ee6fbd0591c881b6dc661bef54c7e57cd1956e8d -m 'unreferenced CI-only combination')
+          echo THREE_DRAFT_TREE_START
           combined=$(git merge-tree --write-tree "$temp" 9c76db4b54a02bdca2e8aa10de645cd552a2975a)
           echo "THREE_DRAFT_TREE=$combined"
           test "$(git cat-file -t "$combined")" = tree
