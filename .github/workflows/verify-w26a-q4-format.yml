@@ -1,0 +1,29 @@
+name: Verify Wave26A revised Q4 format CPU gate
+on:
+  push:
+    branches: [dot/verify-w26a-q4-format]
+permissions:
+  contents: read
+jobs:
+  q4-format:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: arcane
+      - name: Exact revised Wave26A test in both host configurations
+        run: |
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dir"' EXIT
+          for target in bmg xe_lpg; do
+            flags=()
+            if [ "$target" = xe_lpg ]; then flags=(-DB70_XE_LPG); fi
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all "${flags[@]}" arcane/tests/test_w25z_inkling_q4_kv_cpu.cpp -o "$test_dir/q4_kv"
+            echo "==> Host-only $target Q4 format gate"
+            timeout 45 "$test_dir/q4_kv"
+          done
+      - name: Existing wide cache and LCP regression
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all arcane/tests/test_w25f_inkling_wide_cache_cpu.cpp -o "$RUNNER_TEMP/wide_cache"
+          timeout 30 "$RUNNER_TEMP/wide_cache"
