@@ -72,6 +72,72 @@ class Validators(unittest.TestCase):
             self.assertFalse(path.exists())
 
 
+class ExactEvidence(unittest.TestCase):
+    def runs(self):
+        row = dict(key="x", family="exact", request_sha256=q.digest("same"),
+                   input_ids_sha256=q.digest([1, 2, 3]), text="7", error=None,
+                   prompt_tokens=20, output_tokens=1, cached_tokens=0,
+                   ttft_ms=5, itl_ms=None, output_ids=[7])
+        return [dict(arm=arm, seed=2, seconds=1, rows=[dict(row)]) for arm in "AB"]
+
+    def args(self, mock=False):
+        return q.argparse.Namespace(slo_ms=200, itl_slo_ms=50,
+                                    mock_url="http://offline" if mock else None)
+
+    def test_exact_pass_uses_token_ids_not_text(self):
+        runs = self.runs()
+        score = q.compare(runs, self.args(), True)["all"]
+        self.assertEqual(score["exact_token_id_check"], "native output IDs")
+        self.assertEqual(score["exact_mismatches"], [])
+        runs[1]["rows"][0]["output_ids"] = [8]
+        self.assertEqual(q.compare(runs, self.args(), True)["all"]["exact_mismatches"], [(2, "x")])
+
+    def test_missing_or_malformed_native_evidence_fails_closed(self):
+        cases = [
+            ("request_sha256", None, "request_sha256"),
+            ("request_sha256", "not-a-digest", "request_sha256"),
+            ("input_ids_sha256", None, "input_ids_sha256"),
+            ("input_ids_sha256", "not-a-digest", "input_ids_sha256"),
+            ("output_ids", None, "output IDs"),
+            ("output_ids", "7", "output IDs"),
+            ("output_ids", [True], "output IDs"),
+            ("output_ids", [-1], "output IDs"),
+            ("output_ids", [7.0], "output IDs"),
+        ]
+        for field, value, message in cases:
+            with self.subTest(field=field, value=value):
+                runs = self.runs()
+                for run in runs:
+                    if value is None:
+                        run["rows"][0].pop(field)
+                    else:
+                        run["rows"][0][field] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    q.compare(runs, self.args(), True)
+        runs = self.runs()
+        for run in runs:
+            run["rows"][0].pop("input_ids_sha256")
+        with self.assertRaisesRegex(ValueError, "input_ids_sha256"):
+            q.compare(runs, self.args(), False)
+
+    def test_mock_exact_never_claims_native_token_parity(self):
+        runs = self.runs()
+        for run in runs:
+            run["rows"][0].pop("input_ids_sha256")
+            run["rows"][0].pop("output_ids")
+        score = q.compare(runs, self.args(mock=True), True)["all"]
+        self.assertEqual(score["paired"]["both_pass"], 1)
+        self.assertIn("SKIPPED mock", score["exact_token_id_check"])
+        self.assertNotIn("exact_mismatches", score)
+        self.assertEqual(score["mock_visible_mismatches"], [])
+        runs[1]["rows"][0]["text"] = "8"
+        score = q.compare(runs, self.args(mock=True), True)["all"]
+        self.assertEqual(score["mock_visible_mismatches"], [(2, "x")])
+        runs[0]["rows"][0]["input_ids_sha256"] = q.digest([1, 2, 3])
+        with self.assertRaisesRegex(ValueError, "input_ids_sha256"):
+            q.compare(runs, self.args(mock=True), True)
+
+
 class Statistics(unittest.TestCase):
     def test_intervals_and_exact(self):
         self.assertEqual(q.mcnemar(0, 0), 1)
@@ -93,7 +159,7 @@ class Statistics(unittest.TestCase):
 
     def test_exact_token_guard(self):
         args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
-        row = dict(key="x", family="exact", request_sha256="same", input_ids_sha256="prompt",
+        row = dict(key="x", family="exact", request_sha256=q.digest("same"), input_ids_sha256=q.digest([1]),
                    text="7", error=None, prompt_tokens=20, output_tokens=1, cached_tokens=0,
                    ttft_ms=5, itl_ms=None)
         runs = [dict(arm=arm, seed=2, seconds=1, rows=[dict(row, output_ids=[i])])
@@ -101,7 +167,7 @@ class Statistics(unittest.TestCase):
         scores = q.compare(runs, args, True)["all"]
         self.assertEqual(scores["paired"]["both_pass"], 1)
         self.assertEqual(scores["exact_mismatches"], [(2, "x")])
-        runs[1]["rows"][0]["input_ids_sha256"] = "different"
+        runs[1]["rows"][0]["input_ids_sha256"] = q.digest([2])
         with self.assertRaises(ValueError):
             q.compare(runs, args, False)
 

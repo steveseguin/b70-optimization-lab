@@ -713,13 +713,32 @@ def compare(runs, args, exact):
         if len(sets) == 2:
             a, b = sets["A"], sets["B"]
             scores["paired"] = paired(*({k: not v["error"] for k, v in rows.items()} for rows in (a, b)))
+            mock = bool(getattr(args, "mock_url", None))
             for key in a:
-                for field in ("request_sha256", "input_ids_sha256", "prompt_tokens"):
-                    if a[key].get(field) != b[key].get(field):
+                fields = ("request_sha256",)
+                if not mock or any(row.get("input_ids_sha256") is not None for row in (a[key], b[key])):
+                    fields += ("input_ids_sha256",)
+                for field in fields:
+                    for row in (a[key], b[key]):
+                        value = row.get(field)
+                        if type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value):
+                            raise ValueError(f"missing or invalid {field} for {key}")
+                    if a[key][field] != b[key][field]:
                         raise ValueError(f"unmatched {field} for {key}")
+                if a[key]["prompt_tokens"] != b[key]["prompt_tokens"]:
+                    raise ValueError(f"unmatched prompt_tokens for {key}")
             if exact:
-                scores["exact_mismatches"] = [k for k in a if a[k].get("output_ids", a[k]["text"])
-                                              != b[k].get("output_ids", b[k]["text"])]
+                if mock:
+                    scores["exact_token_id_check"] = "SKIPPED mock endpoint; no native token-ID evidence"
+                    scores["mock_visible_mismatches"] = [k for k in a if a[k]["text"] != b[k]["text"]]
+                else:
+                    for key in a:
+                        for row in (a[key], b[key]):
+                            ids = row.get("output_ids")
+                            if not isinstance(ids, list) or any(type(t) is not int or t < 0 for t in ids):
+                                raise ValueError(f"missing or invalid output IDs for {key}")
+                    scores["exact_token_id_check"] = "native output IDs"
+                    scores["exact_mismatches"] = [k for k in a if a[k]["output_ids"] != b[k]["output_ids"]]
         if scores:
             result[family] = scores
     # Ring replays are additional correctness probes, never timed HTTP work.
@@ -917,6 +936,12 @@ def save(args, report):
             lines.append(f"|{arm}|{r['requested_kv']} → {r['effective_kv']}|{s['correct']}/{s['n']} "
                          f"({lo:.1%}–{hi:.1%})|{s['correct_per_min']:.2f}|{pct('ttft_ms')}|{pct('itl_ms')}|"
                          f"{s['output_tps']:.2f}|{s['prefill_tps']:.2f}|{peaks}|")
+        if status := c["scores"]["all"].get("exact_token_id_check"):
+            mismatches = c["scores"]["all"].get("exact_mismatches")
+            lines.append(f"- Exact token-ID check: {status}" +
+                         (f"; {len(mismatches)} mismatched requests." if mismatches is not None else "."))
+            if "mock_visible_mismatches" in c["scores"]["all"]:
+                lines.append(f"- Mock visible-text differences: {len(c['scores']['all']['mock_visible_mismatches'])}; diagnostic only.")
         if "paired" in c["scores"]["all"]:
             lines += ["", "|Family|Both pass|A only|B only|Both fail|McNemar p|", "|---|---|---|---|---|---|"]
             for family, stats in c["scores"].items():
