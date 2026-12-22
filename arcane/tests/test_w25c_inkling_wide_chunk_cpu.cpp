@@ -130,8 +130,23 @@ void source_contract(const std::string &src) {
     CHECK(has(src, "return std::min({ctx, chunk, max_prompt_chunk});"));
     CHECK(has(src, "const int read_lo = std::max(0, plan.pos0 - (window - 1)) & ~15;"));
     CHECK(has(src, "swa_relpe::launch_cache_copy(q, own, stage, read_lo, plan.pos0, kv_width);"));
-    CHECK(has(src, "swa_relpe::launch_cache_copy(q, stage, own, std::max(plan.pos0, end - swa_relpe::RING9), end, "
-                   "kv_width);"));
+    const std::string end_decl = "const int end = plan.pos0 + m;";
+    const std::string lo_decl = "const int lo = std::max(plan.pos0, end - swa_relpe::RING9);";
+    const std::string q4_commit = "swa_relpe_q4::commit_f16_to_q4(q, stage, h.q4, plan.slot, lo, end);";
+    const std::string q8_commit = "swa_relpe_q8::launch_cache_commit_f16_to_q8(q, stage, wide_cache_q8(il), plan.slot, kv_heads, lo, end);";
+    const std::string f16_copy = "swa_relpe::launch_cache_copy(q, stage, own, lo, end, kv_width);";
+    CHECK(has(src, end_decl));
+    CHECK(has(src, lo_decl));
+    CHECK(has(src, "swa_relpe_q4::gather_q4_to_f16(q, h.q4, plan.slot, stage, read_lo, plan.pos0);"));
+    CHECK(has(src, q4_commit));
+    CHECK(has(src, "swa_relpe_q8::launch_cache_gather_q8_to_f16(q, wide_cache_q8(il), plan.slot, kv_heads,\n"
+                   "                                                               stage, read_lo, plan.pos0);"));
+    CHECK(has(src, q8_commit));
+    CHECK(has(src, f16_copy));
+    CHECK(before(src, end_decl, lo_decl));
+    CHECK(before(src, lo_decl, q4_commit));
+    CHECK(before(src, lo_decl, q8_commit));
+    CHECK(before(src, lo_decl, f16_copy));
     CHECK(has(src, "h.ring9 = il % 6 != 5;"));
     CHECK(has(src, "h.vld = h.ring9 ? swa_relpe::RING9 : int(linear);"));
     // a prompt step addresses only its own slot (history offset, state blocks)

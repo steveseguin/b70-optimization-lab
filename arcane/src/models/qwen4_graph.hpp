@@ -154,6 +154,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "xe2_ops.hpp"
 #include "qwen4_wide_qsa.hpp"
 #include "qwen4_wide_fast.hpp"
+#include "qwen4_qsa_sparse_q8.hpp"
 #ifndef B70_XE_LPG
 #include "qwen4_m8_fast.hpp"
 #include "qwen4_xebit4_moe_fast.hpp"
@@ -7870,6 +7871,11 @@ private:
                     launch_gqa_flash_decode_256_tree<false>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
                                                             rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
                                                             pos0, h_loc, kv_loc, attn_scale, rk.tree);
+                } else if (do_sparse && quality_mode != QualityMode::Lossless &&
+                           qwen4_qsa_q8::try_launch<false>(q, {rk.d_q, k_f16, nullptr, v_f16, nullptr, rk.d_top_blocks,
+                                                               rk.d_attn, M, pos0, n_top_pool, h_loc, kv_loc, attn_scale},
+                                                           cfg.head_dim, kpool)) {
+                    // Wave-26E: opt-in (B70_QSA_SPARSE_F16_FAST=1).
                 } else if (do_sparse) {
                     launch_qsa_sparse_attn_256<false>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
                                                       rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
@@ -7911,6 +7917,11 @@ private:
                     launch_gqa_flash_decode_256_tree<true>(q, rk.d_q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
                                                            rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
                                                            pos0, h_loc, kv_loc, attn_scale, rk.tree);
+                } else if (do_sparse && quality_mode != QualityMode::Lossless &&
+                           qwen4_qsa_q8::try_launch<true>(q, {rk.d_q, k_q8, k_sc, v_q8, v_sc, rk.d_top_blocks, rk.d_attn,
+                                                              M, pos0, n_top_pool, h_loc, kv_loc, attn_scale},
+                                                          cfg.head_dim, kpool)) {
+                    // Wave-26E: XMX prefill, one K/V read per KV head (B70_QSA_SPARSE_Q8_FAST).
                 } else if (do_sparse) {
                     launch_qsa_sparse_attn_256<true>(q, rk.d_q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
                                                      rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
