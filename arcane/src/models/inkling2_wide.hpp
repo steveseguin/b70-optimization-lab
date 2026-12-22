@@ -16,6 +16,7 @@
 // p mod 1,152); full-attention histories are linear to the context. Prompt steps run the windowed applications on a
 // shared 2,048-position staging ring: the sequence's last window is gathered there, the step's K / V are written and
 // read there, and the step's positions are committed back to the sequence's ring (bit copies for FP16, quantized for Q8).
+// Opt-in Q4 reads Ring9 directly, advancing the prompt in batches that fit the spare 128 positions.
 //
 // Clean-room: built only from shared/ primitives and this engine's model loader conventions (no inkling2/ sources).
 // One dedicated SYCL context; device allocations keep a 512 MiB reserve; host staging is ordinary 4 KiB-aligned
@@ -38,6 +39,7 @@
 #include "xe2_swa_relpe_q8.hpp"
 #include "xe2_swa_relpe_q8_xmx.hpp"
 #endif
+#include "../../include/kernels/attention/xe2_swa_relpe_q4.hpp"
 
 #include <algorithm>
 #include <array>
@@ -46,6 +48,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
@@ -94,9 +97,27 @@ inline size_t snapshot_protection(HostPrefixCache& cache, const HostCacheKey& ke
     return protect;
 }
 
+// The TU passes use_q8_kv only for non-Lossless wide mode without an FP16 override.
+inline bool use_q4(bool use_q8_kv, const char *flag) {
+    if (!use_q8_kv || !flag || std::string_view(flag) != "1") return false;
+#ifdef B70_XE_LPG
+    throw std::invalid_argument("B70_INK_WIDE_KV_Q4=1 requires BMG XMX");
+#else
+    return true;
+#endif
+}
+
+// The shared key has only a Boolean for compressed KV. Reserve a bit in
+// this graph's private arithmetic fingerprint to distinguish Q4 at lookup.
+inline constexpr int q4_tag = 4;
+inline int cache_format(const HostCacheKey& key) {
+    if (key.quality_mode & q4_tag) return key.q8_kv ? 2 : -1;
+    return key.q8_kv ? 1 : 0;
+}
+
 struct SnapshotHeader {
     uint32_t magic = 0x494e4b57;
-    uint16_t version = 1, kv_format = 0;  // old version word's high half: 0 = FP16, 1 = Q8 + FP32 scales
+    uint16_t version = 1, kv_format = 0;  // 0 = FP16, 1 = Q8 + FP32 scales, 2 = asymmetric Q4
     uint32_t pos = 0, conv_bytes = 0;
     uint64_t kv_bytes = 0;
     std::array<uint32_t, 48> keep{};
@@ -106,16 +127,18 @@ static_assert(sizeof(SnapshotHeader) == 216);
 
 // Each application stores consecutive chunks of K rows followed by the same chunk of V rows.
 inline size_t snapshot_layout(SnapshotHeader& hdr, int pos, int tail, size_t conv_bytes, size_t kv_width,
-                              bool q8_kv = false) {
+                              int format = 0) {
     if (pos <= 0 || conv_bytes > UINT32_MAX || conv_bytes > SIZE_MAX - sizeof(hdr) ||
         kv_width == 0 || kv_width > SIZE_MAX / (2 * sizeof(uint16_t))) return 0;
     // PackLayout aligns scales to 256 bytes. Inkling rows already meet that alignment for every chunk.
-    if (q8_kv && kv_width % 256 != 0) return 0;
+    if (format < 0 || format > 2 || (format == 1 && kv_width % 256 != 0) ||
+        (format == 2 && kv_width != swa_relpe_q4::heads * 128)) return 0;
     hdr = {};
-    hdr.kv_format = q8_kv;
+    hdr.kv_format = uint16_t(format);
     hdr.pos = uint32_t(pos);
     hdr.conv_bytes = uint32_t(conv_bytes);
-    const size_t row = q8_kv ? 2 * (kv_width + kv_width / 128 * sizeof(float)) : kv_width * 2 * sizeof(uint16_t);
+    const size_t row = format == 2 ? 2 * swa_relpe_q4::side_bytes :
+                       format == 1 ? 2 * (kv_width + kv_width / 128 * sizeof(float)) : kv_width * 2 * sizeof(uint16_t);
     size_t bytes = sizeof(hdr) + conv_bytes;
     for (size_t il = 0; il < hdr.keep.size(); ++il) {
         const size_t keep = il % 6 == 5 ? pos : std::min(pos, tail);
@@ -132,7 +155,7 @@ inline bool valid_snapshot(const HostCacheEntry& entry, const SnapshotHeader& ex
         entry.rank_blobs[0].count != bytes || !entry.rank_blobs[0].data()) return false;
     SnapshotHeader actual;
     std::memcpy(&actual, entry.rank_blobs[0].data(), sizeof(actual));
-    return actual.kv_format == entry.key.q8_kv && actual == expected;
+    return actual.kv_format == cache_format(entry.key) && actual == expected;
 }
 
 #ifdef B70_SHARED_HOST_ONLY
@@ -278,6 +301,7 @@ private:
     DeviceContext dc;
     const int capacity, nslots, chunk, batch;
     const bool q8_kv = false;
+    const bool q4_kv = ink_wide_cache_detail::use_q4(q8_kv, std::getenv("B70_INK_WIDE_KV_Q4"));
     size_t memory_budget = 0;
     bool usable = false;
 
@@ -344,6 +368,7 @@ private:
     } bs;
     // Per application, every slot's history: K [slot][npos][kv_width], V transposed [slot][kv_width][vld].
     struct History {
+        swa_relpe_q4::Cache q4;
         sycl::half *key = nullptr, *value = nullptr;
         size_t slot_halves = 0;
         int8_t *key_q8 = nullptr, *val_q8 = nullptr;
@@ -737,7 +762,7 @@ private:
         bs.projected = matrix(block_width); bs.attn_out = matrix(block_width);
         bs.ffn_in = matrix(block_width); bs.ffn_out = matrix(block_width); bs.combined = matrix(block_width);
         bs.z = matrix(3 * depth_mix::RANK);
-        bs.table = alloc<float>(size_t(std::min(max_step, 15)) * query_heads * window);
+        if (!q4_kv) bs.table = alloc<float>(size_t(std::min(max_step, 15)) * query_heads * window);
         bs.tau = alloc<float>(size_t(capacity));
         {
             PageAlignedBuffer<float> tau;
@@ -756,6 +781,14 @@ private:
             auto &h = history[size_t(il)];
             h.ring9 = il % 6 != 5;
             h.vld = h.ring9 ? swa_relpe::RING9 : int(linear);
+            if (q4_kv) {
+                static_assert(head_width == 128 && kv_heads == swa_relpe_q4::heads);
+                const size_t words = size_t(nslots) * h.vld * kv_heads * swa_relpe_q4::words;
+                h.q4 = {alloc<uint32_t>(words), alloc<uint32_t>(words), h.vld, h.ring9};
+                dc.q.memset(h.q4.key, 0, words * sizeof(uint32_t));
+                dc.q.memset(h.q4.value, 0, words * sizeof(uint32_t));
+                continue;
+            }
             if (q8_kv) {
                 h.slot_elems = size_t(h.vld) * kv_width;
                 h.slot_scales = size_t(h.vld) * kv_heads;
@@ -776,10 +809,12 @@ private:
             dc.q.memset(h.key, 0, size_t(nslots) * h.slot_halves * sizeof(sycl::half));
             dc.q.memset(h.value, 0, size_t(nslots) * h.slot_halves * sizeof(sycl::half));
         }
-        stage_key = alloc<sycl::half>(size_t(stage_ring) * kv_width);
-        stage_value = alloc<sycl::half>(size_t(stage_ring) * kv_width);
-        dc.q.memset(stage_key, 0, size_t(stage_ring) * kv_width * sizeof(sycl::half));
-        dc.q.memset(stage_value, 0, size_t(stage_ring) * kv_width * sizeof(sycl::half));
+        // Q4 only stages raw snapshot bytes. Its prompt kernels never gather a half cache.
+        const size_t stage_bytes = size_t(stage_ring) * (q4_kv ? swa_relpe_q4::side_bytes : kv_width * sizeof(sycl::half));
+        stage_key = alloc<sycl::half>(stage_bytes / sizeof(sycl::half));
+        stage_value = alloc<sycl::half>(stage_bytes / sizeof(sycl::half));
+        dc.q.memset(stage_key, 0, stage_bytes);
+        dc.q.memset(stage_value, 0, stage_bytes);
         states = alloc<float>(2 * size_t(nslots) * conv_all);
         dc.q.wait_and_throw();
 
@@ -790,7 +825,7 @@ private:
         attn_workspace.pml = alloc<float>(attn_workspace.part_rows_blocks * 2);
         attn_workspace.st_rows = rows;
         attn_workspace.st = alloc<float>(rows * (head_width + 2));
-        if (max_step > 8) {
+        if (!q4_kv && max_step > 8) {
             attn_workspace.scr_floats = ((size_t(max_step) + 3) / 4 * 4) * query_heads * swa_relpe::win_tile_span(window);
             attn_workspace.scr = alloc<float>(attn_workspace.scr_floats);
         }
@@ -891,10 +926,10 @@ private:
     void init_tail_buffers() {
         init_mix_tables();
         logit_rows = nslots;
-        staged_rows.resize(size_t(nslots));
+        staged_rows.resize(size_t(q4_kv ? batch : nslots));
         staged_ids.resize(size_t(batch));
         pick_host.resize(size_t(logit_rows));
-        rows_dev = alloc<swa_relpe::WideRow>(size_t(nslots));
+        rows_dev = alloc<swa_relpe::WideRow>(size_t(q4_kv ? batch : nslots));
         input_ids = alloc<int32_t>(size_t(batch));
         embedding = alloc<float>(size_t(batch) * width);
         logits_buf = alloc<float>(size_t(padded_vocab) * logit_rows);
@@ -1179,7 +1214,7 @@ private:
         const float kv_scale = 1.0f / std::sqrt(full ? 9.0f : 5.0f);
         const float attn_scale = 1.0f / std::sqrt(float(head_width));
         std::optional<ScopedProfSink> attention_sink(std::in_place, prof, "attention");
-        if (plan.table) {
+        if (plan.table || q4_kv) {
             swa_relpe::WidePrepArgs prep{};
             prep.nrows = m; prep.nh = query_heads; prep.nkvh = kv_heads; prep.nr = rel_width; prep.slots = nslots;
             prep.full = full; prep.tau = bs.tau; prep.Q = bs.q; prep.q_clip = w.qclip; prep.qk_clip = std::sqrt(512.0f);
@@ -1192,6 +1227,19 @@ private:
             attn.win = full ? 0 : window; attn.ext = window; attn.scale = attn_scale;
             attn.Q = bs.q; attn.Rc = bs.rc; attn.rel_bias = w.bias; attn.nr = rel_width;
             attn.sink = bs.sink; attn.gate = bs.gate; attn.out = bs.att; attn.rows = rows_dev;
+#ifndef B70_XE_LPG
+            if (q4_kv) {
+                const auto kv = history[il].q4;
+                // Do not overwrite the first query's left edge with the end of a long prompt.
+                const int step = full ? m : swa_relpe::RING9 - window;
+                for (int first = 0; first < m; first += step) {
+                    const int n = std::min(step, m - first);
+                    const int last = plan.table ? plan.max_pos : plan.pos0 + first + n - 1;
+                    swa_relpe_q4::append_kv_q4(q, kv, prep, first, n, !plan.table);
+                    swa_relpe_q4::attention(q, kv, attn, attn_workspace, first, n, last);
+                }
+            } else
+#endif
             if (q8_kv) {
                 const auto kv = wide_cache_q8(il);
                 const swa_relpe_q8::WidePrepQ8Args qa{prep, kv};
@@ -1416,7 +1464,10 @@ private:
         fast_rows = plan.table && inkling_wide_fast::rows_ok(m);
         ScopedProfSink sink(prof, "depth mix and controls");
         const auto start = prof->on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        if (plan.table)
+        if (q4_kv && !plan.table)
+            for (int t = 0; t < m; ++t)
+                staged_rows[t] = swa_relpe::WideRow{plan.slot, plan.pos0 + t, plan.par, 0};
+        if (plan.table || q4_kv)
             q.memcpy(rows_dev, staged_rows.data(), size_t(m) * sizeof(swa_relpe::WideRow));
         std::copy_n(tokens, m, staged_ids.data());
         q.memcpy(input_ids, staged_ids.data(), size_t(m) * sizeof(int32_t));
@@ -1478,6 +1529,7 @@ private:
         HostCacheKey key{};
         key.quality_mode = active_quality_mode();
         key.q8_kv = q8_kv;
+        if (q4_kv) key.quality_mode |= ink_wide_cache_detail::q4_tag;
         key.moe_top_k = top_k;
         return key;
     }
@@ -1496,11 +1548,12 @@ private:
     size_t snapshot_bytes(SnapshotHeader& hdr, int pos) const {
         static_assert(applications == SnapshotHeader{}.keep.size());
         static_assert(sizeof(sycl::half) == sizeof(uint16_t) && head_width == swa_relpe::HD && kv_width % 256 == 0);
-        return ink_wide_cache_detail::snapshot_layout(hdr, pos, swa_snapshot_tail, conv_all * sizeof(float), kv_width, q8_kv);
+        return ink_wide_cache_detail::snapshot_layout(hdr, pos, swa_snapshot_tail, conv_all * sizeof(float), kv_width,
+                                                       ink_wide_cache_detail::cache_format(hc_key()));
     }
 
     // The in-order queue completes each pack and download (or upload and scatter) before reusing
-    // the prompt scratch. Both 4 MiB planes are dead between steps. No host pointer survives the wait.
+    // the staging buffers. Both planes are dead between steps. No host pointer survives the wait.
     template<bool Restore, typename Byte>
     void copy_slot_snapshot(int slot, const SnapshotHeader& hdr, Byte* blob) {
         using namespace ink_wide_cache_detail;
@@ -1517,6 +1570,24 @@ private:
                 const auto& h = history[il];
                 for (int p0 = int(hdr.pos - hdr.keep[il]); p0 < int(hdr.pos);) {
                     const int n = std::min(stage_ring, int(hdr.pos) - p0);
+#ifndef B70_XE_LPG
+                    if (q4_kv) {
+                        static_assert(swa_relpe_q4::side_bytes <= kv_width * sizeof(sycl::half));
+                        const size_t bytes = size_t(n) * swa_relpe_q4::side_bytes;
+                        if constexpr (Restore) {
+                            dc.q.memcpy(stage_key, cursor, bytes);
+                            dc.q.memcpy(stage_value, cursor + bytes, bytes);
+                            swa_relpe_q4::unpack_kv_q4(dc.q, h.q4, slot, p0, n, stage_key, stage_value);
+                        } else {
+                            swa_relpe_q4::pack_kv_q4(dc.q, h.q4, slot, p0, n, stage_key, stage_value);
+                            dc.q.memcpy(cursor, stage_key, bytes);
+                            dc.q.memcpy(cursor + bytes, stage_value, bytes);
+                        }
+                        cursor += 2 * bytes;
+                        p0 += n;
+                        continue;
+                    }
+#endif
                     if (q8_kv) {
                         const auto kv = wide_cache_q8(il);
                         const auto pack = stage_pack_q8(n);
@@ -1632,6 +1703,8 @@ public:
         if (available <= reserve_bytes) throw std::runtime_error("Insufficient free card memory");
         memory_budget = available - reserve_bytes;
         const auto model_weights = validate_model(gg);
+        if (q4_kv)
+            std::fprintf(stderr, "[Inkling wide] B70_INK_WIDE_KV_Q4=1 overrides q8_0 with asymmetric Q4 KV (lossy)\n");
         try {
             load_weights(model_weights);
             init_moe();

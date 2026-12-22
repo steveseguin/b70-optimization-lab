@@ -1,0 +1,125 @@
+{
+  "wave": "25Z",
+  "date": "2026-12-22",
+  "base_commit": "0e6ef447d4",
+  "static_binary": {
+    "sha256": "ded3997df9590ac8677ae9ef0eaa2bf5cf561ee82c5659a78c83cd719ac55657",
+    "size_mib": 211,
+    "build_sec": 863,
+    "reused_tus": 6,
+    "rebuilt_tus": ["inkling2_tu.o", "qwen4_tu.o"],
+    "ze_info": {
+      "images": 61,
+      "kernels": 5010,
+      "kernels_delta_vs_w25y": 23,
+      "spills": 6,
+      "spills_delta": 0,
+      "private_kernels": 21,
+      "private_delta": 0,
+      "thread_buffer_kernels": 33,
+      "thread_buffer_delta": 0,
+      "bad_offenders": []
+    }
+  },
+  "trackA_qwen4_df2_fast": {
+    "worker": "claude-opus-5-6 high (11-for-11)",
+    "audit_id": "fbd635e5",
+    "audit_verdict": "CLEAN",
+    "toggle": "B70_QWEN4_DF2_FAST=1",
+    "parity_0ulp": {
+      "dblaze_ft_1x_2x_4x": true,
+      "radixark_1x": true,
+      "multislot_wm_s4": {
+        "match_z0": true,
+        "match_z1": true,
+        "w25y_ms": 33.80,
+        "z0_ms": 33.67,
+        "z1_ms": 33.54,
+        "slot_lens": [99, 19, 63, 16]
+      }
+    },
+    "abba_prof0_dblaze_df2_7_gen256": {
+      "4x_ll_f16": {"w25y": [420.30, 439.72], "w25y_avg": 430.01, "z0": [439.80, 439.68], "z0_avg": 439.74, "z1": [438.93, 445.41], "z1_avg": 442.17, "vs_z0_pct": 0.55, "vs_w25y_pct": 2.83, "exact_toks": true},
+      "4x_bal_q8": {"w25y": [355.60, 365.27], "w25y_avg": 360.44, "z0": [366.90, 363.55], "z0_avg": 365.23, "z1": [367.18, 371.24], "z1_avg": 369.21, "vs_z0_pct": 1.09, "vs_w25y_pct": 2.43, "exact_toks": true},
+      "2x_ll_f16": {"w25y": [345.22, 349.25], "w25y_avg": 347.24, "z0": [350.59, 351.23], "z0_avg": 350.91, "z1": [353.27, 353.79], "z1_avg": 353.53, "vs_z0_pct": 0.75, "vs_w25y_pct": 1.81, "exact_toks": true},
+      "1x_ll_f16": {"w25y": [269.99, 280.95], "w25y_avg": 275.47, "z0": [280.86, 279.52], "z0_avg": 280.19, "z1": [282.83, 271.48], "z1_avg": 277.15, "vs_z0_pct": -1.08, "vs_w25y_pct": 0.61, "exact_toks": true, "note": "bimodal ~270 vs ~280 Card-0 jitter also hit w25y_1=269.99"},
+      "1x_ll_f16_tiebreaker": {"z0": [278.20, 278.21], "z0_avg": 278.20, "z1": [270.13, 279.95], "z1_avg": 275.04, "vs_z0_pct": -1.14, "exact_toks": true}
+    },
+    "b70_prof": {
+      "4x_ll_f16": {
+        "df2_trunk_ms": [0.491, 0.437],
+        "df2_trunk_launches": [61.8, 57.8],
+        "df2_inject_ms": [0.116, 0.094],
+        "df2_inject_launches": [12.0, 4.0],
+        "wall_ms": [7.383, 7.299],
+        "gpu_busy_ms": [5.434, 5.365],
+        "host_outside_gpu_ms": [0.106, 0.098],
+        "launches": [938.1, 926.1],
+        "profiled_tps": [207.20, 209.81]
+      },
+      "1x_ll_f16": {
+        "df2_trunk_ms": [0.512, 0.458],
+        "df2_trunk_launches": [60.6, 58.2],
+        "df2_inject_ms": [0.124, 0.104],
+        "df2_inject_launches": [12.0, 4.0],
+        "wall_ms": [11.101, 11.031],
+        "gpu_busy_ms": [10.818, 10.746],
+        "launches": [838.0, 827.7],
+        "profiled_tps": [166.13, 167.44]
+      }
+    }
+  },
+  "trackB_inkling_wide_q4_kv": {
+    "worker": "codex-astra-6.3 high",
+    "audit_id": "cc422c7b",
+    "audit_verdict": "CLEAN",
+    "toggle": "B70_INK_WIDE_KV_Q4",
+    "default": 0,
+    "bytes_per_tok_layer": {"q4": 1216, "q8_0": 2112, "fp16": 4096},
+    "safety_gates": {
+      "ll_f16_s16_default_off_0ulp": true,
+      "ll_f16_s32_default_off_0ulp": true,
+      "wr_q4_kv_format_2_pass": true,
+      "wr_result": [1600, 239],
+      "default_q8_s32_w25y_ms": 34.225,
+      "default_q8_s32_w25z_ms": 34.155,
+      "default_q8_s32_match": "512/512",
+      "coherence_q8_q4_rc0": true
+    },
+    "card0_abba_balanced": {
+      "s32_p2048_ctx8192": {"q8_ms": 34.200, "q4_ms": 32.640, "q8_tps": 935.7, "q4_tps": 980.4, "speedup": 1.0478, "tok_agree": "314/512 (61.3%)", "vram_gib": [24.93, 21.89]},
+      "s32_p4096_ctx8192": {"q8_ms": 37.060, "q4_ms": 35.375, "q8_tps": 863.5, "q4_tps": 904.6, "speedup": 1.0476, "tok_agree": "410/512 (80.1%)"},
+      "s16_p4096_ctx8192": {"q8_ms": 26.152, "q4_ms": 26.578, "q8_tps": 611.8, "q4_tps": 602.0, "speedup": 0.9840, "tok_agree": "209/256 (81.6%)", "vram_gib": [21.28, 19.73]},
+      "s16_p8192_ctx12288": {"status": "timeout_arm_4_of_4", "vram_gib": [22.31, 20.33]}
+    },
+    "b70_prof_inkling_wide": {
+      "s32_p2048": {"wall_ms": [32.461, 31.040], "attention_ms": [10.442, 8.436], "nvfp4_ms": [13.555, 14.042]},
+      "s32_p4096": {"wall_ms": [36.740, 34.576], "attention_ms": [12.495, 9.790], "nvfp4_ms": [15.181, 15.649]},
+      "s16_p4096": {"wall_ms": [26.443, 26.318], "attention_ms": [6.292, 5.829], "nvfp4_ms": [11.369, 11.722]}
+    },
+    "http_4x1_s32_q4_2k": {
+      "topology": "0;1;2;3",
+      "ctx": 8192,
+      "slots": 32,
+      "mode": "balanced",
+      "kv": "q8_0",
+      "server_env": {"B70_INK_WIDE_KV_Q4": "1", "B70_HOST_CACHE_MB": "256"},
+      "vram_loaded_gib_per_card": {"0": 22.102, "1": 22.031, "2": 22.031, "3": 22.038},
+      "peak_vram_gib": 22.185,
+      "run_gpu_fault_lines": [],
+      "shared_prefix_C64": {"prompt": 2267, "n": 64, "out_tok_s": 1049.4, "steady_tok_s": 1347.6, "prefill_tok_s": 20018.5, "hit_pct": 80.4, "hit_tok_s": 16093.5, "tasks_per_min": 245.9, "itl_p50_ms": 33.61, "itl_p95_ms": 36.75, "err": 0, "faults": 0},
+      "independent_C64": {"prompt": 2244, "n": 64, "out_tok_s": 466.9, "steady_tok_s": 997.0, "prefill_tok_s": 5443.9, "ttft_p50_ms": 23512, "ttft_p95_ms": 26070, "tasks_per_min": 109.4, "itl_p50_ms": 35.26, "itl_p95_ms": 37.76, "err": 0, "faults": 0}
+    }
+  },
+  "hygiene": {
+    "test_tu_decoupling": "2/2 OK",
+    "test_vit_fast_fp16": "PASS",
+    "lint_do_not_repeat": "OK",
+    "asan_ubsan_test_pack_abi_cpu": "PASS (checks=134)",
+    "asan_ubsan_test_w25f_inkling_wide_cache_cpu": "PASS (checks=14642298)",
+    "asan_ubsan_test_w25z_inkling_q4_kv_cpu": "PASS (W25Z_INKLING_Q4_WR_OK)"
+  },
+  "total_new_gpu_faults_completed_runs": 0,
+  "journalctl_matches_raw": 1,
+  "journalctl_note": "Single Engine reset at 09:10:43 matched exact timeout 1200 SIGTERM of task-101180 during Q8_0 baseline arm abba_s16_p8192_q8_2 (9s after q4_2 completed at 09:10:34.212); zero xe/drm faults across all completed runs."
+}

@@ -22,6 +22,7 @@
 // compile-time-unrolled loops only), per-row scratch in SLM.
 
 #include "qwen4_dflash2_host.hpp"
+#include "qwen4_df2_fast.hpp"
 #include "device.hpp"
 #include "safetensors.hpp"
 #include "tp_allreduce.hpp"
@@ -244,6 +245,38 @@ struct CtxKvK {
         V[o] = static_cast<sycl::half>(vv);
     }
 };
+
+// CtxKvK for all NL layers in one launch: kv is [NL][nc][KVS], groups run over layer, row, kv head.
+struct CtxKvAllK {
+    const float* kv;
+    const float *kn0, *kn1, *kn2, *kn3, *kn4;
+    const float* inv_freq;
+    sycl::half *K0, *K1, *K2, *K3, *K4;
+    sycl::half *V0, *V1, *V2, *V3, *V4;
+    int nc;
+    int p0;
+    float eps;
+    sycl::local_accessor<float, 1> slm;   // [HD/QSG + HD]
+    QDF2_KERNEL_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const int gi = static_cast<int>(it.get_group(0));
+        const int l = gi / (nc * HKV);
+        const int t = (gi % (nc * HKV)) / HKV;
+        const int h = gi % HKV;
+        const int dd = static_cast<int>(it.get_local_id(0));
+        const float* kn = l == 0 ? kn0 : l == 1 ? kn1 : l == 2 ? kn2 : l == 3 ? kn3 : kn4;
+        sycl::half* K = l == 0 ? K0 : l == 1 ? K1 : l == 2 ? K2 : l == 3 ? K3 : K4;
+        sycl::half* V = l == 0 ? V0 : l == 1 ? V1 : l == 2 ? V2 : l == 3 ? V3 : V4;
+        const float* row = kv + static_cast<size_t>(l * nc + t) * KVS;
+        const float xv = row[h * HD + dd];
+        const float vv = row[KVD + h * HD + dd];
+        const float ko = head_norm_rope(it, xv, kn, inv_freq, p0 + t, eps, &slm[0]);
+        const size_t o = static_cast<size_t>((p0 + t) & (RING - 1)) * KVD + static_cast<size_t>(h * HD + dd);
+        K[o] = static_cast<sycl::half>(ko);
+        V[o] = static_cast<sycl::half>(vv);
+    }
+};
+static_assert(NL == 5, "qdf2: CtxKvAllK carries five layers");
 
 // In-place block Q/K per-head RMSNorm + NeoX RoPE at P0 + slot (grid: rows * (HQ + HKV) groups of HD).
 struct QkNormRopeK {
@@ -1704,6 +1737,7 @@ public:
     // FP32 operation order (no H2D of the merged top-16, no score launch, no score D2H / second wait). Needs a
     // pageable host mirror of both Q8_0 codebooks (2 x 67.5 MB). =0 restores the device score path for A/B.
     bool fast_select_ = false;
+    bool df2_fast_ = ::b70::qdf2_fast::enabled();   // Wave-25Z fused launches (B70_QWEN4_DF2_FAST=0 = old dispatch)
     int attn_rh_ = (::b70::env_int("B70_DF2_ATTN_RH", 8) == 16) ? 16 : 8;   // fused-path query rows per attention group
     // Wave-8N: shared fast DFlash-2 attention (shared/xe2_df2_attn.hpp: Q in registers, no Q / running-state SLM,
     // vector K loads, one softmax sub-group per row) on the fused path. B70_DF2_ATTN_FAST:
@@ -1967,8 +2001,9 @@ public:
         const int c0 = (n > RING) ? (n - RING) : 0;   // only the newest RING positions can still be attended
         const int nc = n - c0;
         const float* f = b.fcat + static_cast<size_t>(row0 + c0) * FCAT;
-        project_context(q, b.fc, f, b.hfc, nc);
+        if (!try_context_fc(q, b.fc, f, b.hfc, nc)) project_context(q, b.fc, f, b.hfc, nc);
         ::b70::launch_rmsnorm(q, b.hfc, b.hidden_norm, b.hfc, nc, E, cfg.rms_eps);
+        if (try_context_kv_fused(q, b, pos0 + c0, nc, off)) return;
         for (int l = 0; l < NL; ++l) {
             auto& L = b.L[static_cast<size_t>(l)];
             project_context(q, L.wkv, b.hfc, b.kvc, nc);
@@ -2156,8 +2191,10 @@ public:
             for (int l = 0; l < NL; ++l) {
                 auto& L = b.L[static_cast<size_t>(l)];
                 cproj_conv0(q, L.attn_cproj, b.hh, b.dyn, L.attn_base, b.xc, Mb);
-                project_trunk(q, L.wq, b.xc, b.qb, Mb);
-                project_trunk_kv(q, L.wkv, b.xc, b.kvb, Mb);
+                if (!try_qkv_fused(q, L, b, Mb)) {
+                    project_trunk(q, L.wq, b.xc, b.qb, Mb);
+                    project_trunk_kv(q, L.wkv, b.xc, b.kvb, Mb);
+                }
                 {
                     float* qb = b.qb;
                     float* kvb = b.kvb;
@@ -2177,8 +2214,8 @@ public:
                 conv_res_norm(q, b.ao, b.dyn, L.attn_base, b.x, L.mlp_norm, b.hh, Mb, 0, eps);
 
                 cproj_conv0(q, L.mlp_cproj, b.hh, b.dyn, L.mlp_base, b.xc, Mb);
-                project_trunk(q, L.wgu, b.xc, b.gu, Mb);
-                {
+                if (!try_gate_up_silu(q, L.wgu, b.xc, b.act, Mb)) {
+                    project_trunk(q, L.wgu, b.xc, b.gu, Mb);
                     const size_t total = static_cast<size_t>(Mb) * F;
                     const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
                     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG), SiluMulK{b.gu, b.act, Mb}));
@@ -2680,6 +2717,28 @@ public:
             return ::b70::df2_attn::plan_for(nk, ATTN_NCH, ATTN_CH);   // AttnFusedK's spans: bit-identical
         return ::b70::df2_attn::plan_for(nk, attn_nch_cap_, attn_ch_, attn_span_);
     }
+    // Single-chunk CH = 128 spans through qdf2_fast::AttnK (+ the stock CombK when there are several spans).
+    bool try_attn_esimd([[maybe_unused]] sycl::queue& q, [[maybe_unused]] ::b70::df2_attn::Geom g,
+                        [[maybe_unused]] const ::b70::df2_attn::Plan& plan, [[maybe_unused]] int Mb) const {
+#ifndef B70_XE_LPG
+        using KT = ::b70::qdf2_fast::AttnK;
+        auto aligned = [](const void* p, size_t bytes) { return reinterpret_cast<uintptr_t>(p) % bytes == 0; };
+        if (!df2_fast_ || plan.ch != KT::CH || plan.multi || Mb < 1 || Mb > B || !q.is_in_order() || !aligned(g.K, 64) ||
+            !aligned(g.V, 64) || !aligned(g.kb, 64) || !aligned(g.q, 16) || !aligned(g.out, 16) || !aligned(g.pO, 16)) return false;
+        g.span = plan.span;
+        g.nch = plan.nch;
+        const size_t groups = static_cast<size_t>(HKV) * static_cast<size_t>(plan.nch) * static_cast<size_t>(Mb);
+        ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(groups * KT::WG, KT::WG),
+            KT{g.q, g.kb, g.K, g.V, g.out, g.pO, g.pM, g.pL, g.P0, g.lo, g.nctx, g.nk, plan.nch, Mb, g.nch_ld, g.nr, g.scale}));
+        if (plan.nch > 1)
+            ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(HKV) * static_cast<size_t>(Mb * GQ) * HD, HD),
+                                            ::b70::df2_attn::CombK<GQ>{g, Mb * GQ}));
+        return true;
+#else
+        return false;
+#endif
+    }
+
     void attn_fast(sycl::queue& q, RankBufs& b, const LayerW& L, int P0, int lo, int nctx, int nk, int Mb, float scale,
                    int slot = 0, int row_off = 0) const {
         const size_t off = ring_offset(slot);
@@ -2709,7 +2768,9 @@ public:
         g.out = b.ah + static_cast<size_t>(row_off) * QD;
         g.out_ld = QD;
         sycl::event es, ec;
-        const int nl = da::launch<GQ, true>(q, g, attn_fast_plan(nk), HKV, Mb * GQ, &es, &ec);
+        const da::Plan plan = attn_fast_plan(nk);
+        if (try_attn_esimd(q, g, plan, Mb)) return;
+        const int nl = da::launch<GQ, true>(q, g, plan, HKV, Mb * GQ, &es, &ec);
         ::b70::prof_emit(es);
         if (nl > 1) ::b70::prof_emit(ec);
     }
@@ -2963,6 +3024,100 @@ private:
         }
         if (counts) project_draft_batch(q, w.type, w.ptr, x, y, w.N, w.K, counts, n_items, rows);
         else        project_draft(q, w.type, w.ptr, x, y, w.N, w.K, rows);
+    }
+
+    // Wave-25Z fused launches (qwen4_df2_fast.hpp). Each returns false when the old launches would not have picked the
+    // kernels it reproduces, and the caller then runs those.
+    bool try_gate_up_silu([[maybe_unused]] sycl::queue& q, [[maybe_unused]] const ::b70::DevWeight& w,
+                          [[maybe_unused]] const float* x, [[maybe_unused]] float* act, [[maybe_unused]] int rows) const {
+#ifndef B70_XE_LPG
+        namespace dp = ::b70::q40p_dpas_m8;
+        if (!df2_fast_ || w.type != ::b70::GGML_Q4_0_P || w.N != GU || w.K != E || !trunk_dpas_m8_enabled(rows) ||
+            !dp::can_launch(dp::Format::q40p, q.is_in_order(), w.ptr, x, act, w.N, w.K, rows)) return false;
+        const auto* d = reinterpret_cast<const uint16_t*>(w.ptr + static_cast<size_t>(w.N) * static_cast<size_t>(w.K / 2));
+        using KT = ::b70::qdf2_fast::GateUpSiluK;
+        ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(F / 32) * KT::WG, KT::WG),
+                                        KT{reinterpret_cast<const uint32_t*>(w.ptr), d, x, act, rows}));
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    bool try_qkv_fused([[maybe_unused]] sycl::queue& q, [[maybe_unused]] const LayerW& L, [[maybe_unused]] RankBufs& b,
+                       [[maybe_unused]] int rows) const {
+#ifndef B70_XE_LPG
+        namespace dp = ::b70::q40p_dpas_m8;
+        const auto &wq = L.wq, &wkv = L.wkv;
+        if (!df2_fast_ || wq.type != ::b70::GGML_Q4_0_P || wkv.type != ::b70::GGML_Q8_0_P || wq.N != QD || wq.K != E ||
+            wkv.N != KVS || wkv.K != E || !trunk_dpas_m8_enabled(rows) ||
+            !dp::can_launch(dp::Format::q40p, q.is_in_order(), wq.ptr, b.xc, b.qb, wq.N, wq.K, rows) ||
+            !dp::can_launch(dp::Format::q80p, q.is_in_order(), wkv.ptr, b.xc, b.kvb, wkv.N, wkv.K, rows)) return false;
+        using KT = ::b70::qdf2_fast::QkvK;
+        const auto* d = reinterpret_cast<const uint16_t*>(wq.ptr + static_cast<size_t>(QD) * static_cast<size_t>(E / 2));
+        ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(KT::QG + KT::KG) * KT::WG, KT::WG),
+                                        KT{reinterpret_cast<const uint32_t*>(wq.ptr), d, wkv.ptr, b.xc, b.qb, b.kvb, rows}));
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    // fc over 1, 3, 4 or 5 committed rows (the widths that measured >= 1.15x); the arithmetic follows the kernel
+    // launch_gemm picks (ESIMD for 2..4 rows, else SIMT).
+    bool try_context_fc([[maybe_unused]] sycl::queue& q, [[maybe_unused]] const ::b70::DevWeight& w, [[maybe_unused]] const float* x,
+                        [[maybe_unused]] float* y, [[maybe_unused]] int nc) const {
+#ifndef B70_XE_LPG
+        static const bool esimd_dec = ::b70::env_flag("B70_ESIMD_DECODE", true);
+        auto a16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+        if (!df2_fast_ || !esimd_dec || nc < 1 || nc == 2 || nc > 5 || w.type != ::b70::GGML_Q8_0_P || w.N != E || w.K != FCAT ||
+            w.n_experts != 1 || ::b70::verify_mode_on() || ::b70::drafter_mode_on() || !a16(w.ptr) || !a16(x) || !a16(y)) return false;
+        ::b70::with_rows_1to8(nc, [&](auto mt) {
+            constexpr int M = decltype(mt)::value;
+            if constexpr (M <= 5 && M != 2) {
+                constexpr int LN = (M == 3 || M == 4) ? 32 : 16;
+                using KT = ::b70::qdf2_fast::FcK<LN, M, 1>;
+                ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(E / KT::ROWS), KT::WG), KT{w.ptr, x, y}));
+            }
+        });
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    // K|V projection + k_norm + RoPE + ring store of 1..7 committed rows for all layers: 2 launches instead of 2 * NL.
+    bool try_context_kv_fused([[maybe_unused]] sycl::queue& q, [[maybe_unused]] RankBufs& b, [[maybe_unused]] int p,
+                              [[maybe_unused]] int nc, [[maybe_unused]] size_t off) const {
+#ifndef B70_XE_LPG
+        static const bool esimd_dec = ::b70::env_flag("B70_ESIMD_DECODE", true);
+        static const int simd_wide_max = ::b70::env_int("B70_SIMD_WIDE_MAX", 32);
+        if (!df2_fast_ || !esimd_dec || !q.is_in_order() || simd_wide_max < 7 || nc < 1 || nc > MAX_DRAFT || fcat_rows < NL * nc ||
+            ::b70::verify_mode_on() || (reinterpret_cast<uintptr_t>(b.hfc) & 15u) != 0u) return false;
+        for (const auto& L : b.L)
+            if (L.wkv.type != ::b70::GGML_Q8_0_P || L.wkv.N != KVS || L.wkv.K != E || L.wkv.n_experts != 1 ||
+                (reinterpret_cast<uintptr_t>(L.wkv.ptr) & 15u) != 0u) return false;
+        const auto& L = b.L;
+        ::b70::with_rows_1to8(nc, [&](auto mt) {
+            constexpr int M = decltype(mt)::value;
+            if constexpr (M <= MAX_DRAFT) {
+                using KT = ::b70::qdf2_fast::CtxKvProjK<M>;
+                ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(NL * KVS / KT::R) * KT::WG, KT::WG),
+                    KT{L[0].wkv.ptr, L[1].wkv.ptr, L[2].wkv.ptr, L[3].wkv.ptr, L[4].wkv.ptr, b.hfc, b.kvc}));
+            }
+        });
+        ::b70::prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> slm(HD / QSG + HD, h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(NL) * static_cast<size_t>(nc) * HKV * HD, HD),
+                CtxKvAllK{b.kvc, L[0].k_norm, L[1].k_norm, L[2].k_norm, L[3].k_norm, L[4].k_norm, b.inv_freq,
+                          L[0].ring_k + off, L[1].ring_k + off, L[2].ring_k + off, L[3].ring_k + off, L[4].ring_k + off,
+                          L[0].ring_v + off, L[1].ring_v + off, L[2].ring_v + off, L[3].ring_v + off, L[4].ring_v + off,
+                          nc, p, cfg.rms_eps, slm});
+        }));
+        return true;
+#else
+        return false;
+#endif
     }
 
     // K and V are concatenated into one row-major Q8_0_P matrix in the quantized drafter.
