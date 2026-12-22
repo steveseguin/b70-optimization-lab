@@ -22,6 +22,22 @@ jobs:
           import subprocess
           records = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "-z", "FETCH_HEAD"])
           paths = [p.decode("utf-8", "surrogateescape") for p in records.split(b"\0") if p]
+          entries = subprocess.check_output(["git", "ls-tree", "-r", "-z", "FETCH_HEAD"])
+          blobs = {}
+          for entry in entries.split(b"\0"):
+              if entry:
+                  meta, filename = entry.split(b"\t", 1)
+                  blobs[filename.decode("utf-8", "surrogateescape")] = meta.decode().split()
+          existing = {path.casefold() for path in paths}
+          destinations = set()
+          for source in (path for path in paths if ":" in path):
+              destination = source.replace(":", "-")
+              folded = destination.casefold()
+              if folded in existing or folded in destinations:
+                  raise AssertionError(f"rename collision: {destination!r}")
+              destinations.add(folded)
+              print("RENAME", *blobs[source], source, destination, sep="\t")
+          print(f"COLLISION_FREE={len(destinations)}")
           counts = Counter()
           for path in paths:
               reasons = set()
