@@ -1,0 +1,106 @@
+{
+  "wave": "26C",
+  "date": "2026-12-22",
+  "base_commit": "2836256cde",
+  "static_binary": {
+    "sha256": "b4b17f4c57907bc82a0f71c0536a474d5e604281434c01128b779a8bbe4e6eb3",
+    "size_mib": 213,
+    "build_sec": 791,
+    "reused_tus": 7,
+    "rebuilt_tus": ["qwen4_tu.o"],
+    "ze_info": {
+      "images": 61,
+      "kernels": 5058,
+      "kernels_delta_vs_w26b": 3,
+      "spills": 6,
+      "spills_delta": 0,
+      "private_kernels": 21,
+      "private_delta": 0,
+      "thread_buffer_kernels": 33,
+      "thread_buffer_delta": 0,
+      "new_or_changed": 0
+    }
+  },
+  "trackA_qwen4_gdn_head_plan": {
+    "worker": "claude-opus-5-6 high (14-for-14)",
+    "audit_id": "7daf97a6",
+    "audit_verdict": "NEEDS_FIX -> FIXED (A1 CLEAN, A3 CLEAN + P2 guards, A2 P1 unit 1/8192 fixed & syntax-verified)",
+    "live_parity_0ulp": {
+      "q4g_spec0_ll": true,
+      "q4g_df2_ll": true,
+      "xeb_df2_ll": true,
+      "xeb_s32_bal": {"ok": true, "w26b_ms": 22.66, "w26c_ms": 22.46},
+      "q4g_ll_g0_vs_g1": {
+        "s4": {"ok": true, "g0_ms": 12.37, "g1_ms": 12.21, "ratio": 1.013},
+        "s8": {"ok": true, "g0_ms": 21.33, "g1_ms": 20.73, "ratio": 1.029},
+        "s12": {"ok": true, "g0_ms": 27.21, "g1_ms": 26.48, "ratio": 1.028},
+        "s16": {"ok": true, "g0_ms": 31.87, "g1_ms": 30.73, "ratio": 1.037},
+        "s24": {"ok": true, "g0_ms": 41.61, "g1_ms": 39.80, "ratio": 1.045},
+        "s32": {"ok": true, "g0_ms": 48.97, "g1_ms": 46.67, "ratio": 1.049}
+      },
+      "xeb_ll_g0_vs_g1": {
+        "s12": {"ok": true, "g0_ms": 24.59, "g1_ms": 23.69, "ratio": 1.038},
+        "s24": {"ok": true, "g0_ms": 39.23, "g1_ms": 37.55, "ratio": 1.045},
+        "s32": {"ok": true, "g0_ms": 50.94, "g1_ms": 48.73, "ratio": 1.045}
+      },
+      "coherence_s32_bal": {"rc": 0, "ok": true, "tokens": 96}
+    },
+    "abba_prof0_card0_q4kxl": {
+      "s32_bal_q8": {"w26b_ms": 28.12, "c0_ms": 27.13, "c1_ms": 25.34, "w26b_agg": 1138.2, "c0_agg": 1179.4, "c1_agg": 1262.6, "speedup_vs_w26b": 1.109, "gain_pct_vs_w26b": 10.93, "speedup_vs_c0": 1.071, "exact_rows": true},
+      "s16_bal_q8": {"w26b_ms": 20.12, "c0_ms": 19.48, "c1_ms": 18.73, "w26b_agg": 795.0, "c0_agg": 821.5, "c1_agg": 854.2, "speedup_vs_w26b": 1.074, "gain_pct_vs_w26b": 7.45, "speedup_vs_c0": 1.040, "exact_rows": true},
+      "s32_spd_q8": {"w26b_ms": 25.72, "c0_ms": 25.05, "c1_ms": 23.29, "w26b_agg": 1244.0, "c0_agg": 1277.7, "c1_agg": 1374.3, "speedup_vs_w26b": 1.105, "gain_pct_vs_w26b": 10.47, "speedup_vs_c0": 1.076, "exact_rows": true},
+      "s32_ll_f16": {"w26b_ms": 49.11, "c0_ms": 49.03, "c1_ms": 46.86, "w26b_agg": 651.6, "c0_agg": 652.6, "c1_agg": 683.0, "speedup_vs_w26b": 1.048, "gain_pct_vs_w26b": 4.81, "speedup_vs_c0": 1.046, "exact_rows": true}
+    },
+    "b70_prof_s32_bal_w26b_vs_w26c": {
+      "wall_ms": [27.812, 25.345],
+      "gpu_span_ms": [27.232, 24.791],
+      "gpu_busy_ms": [26.653, 24.155],
+      "launches": [889.0, 889.0],
+      "gdn_fused_ms": [5.393, 3.570],
+      "gdn_fused_gbps": [420.0, 634.4],
+      "moe_gate_up_ms": [7.603, 6.981],
+      "moe_down_ms": [4.026, 4.010]
+    },
+    "http_4x1_s32_bal_q8_2k": {
+      "topology": "0;1;2;3",
+      "ctx": 8192,
+      "slots": 32,
+      "mode": "balanced",
+      "kv": "q8_0",
+      "drafter": "none",
+      "peak_vram_gib": 26.493,
+      "shared_prefix_C64": {
+        "prompt": 2045, "n": 64, "out_tok_s": 1515.7, "steady_tok_s": 1596.1,
+        "prefill_tok_s": 26996.2, "hit_pct": 72.8, "tasks_per_min": 355.2,
+        "ttft_p50_ms": 1941, "ttft_p95_ms": 4465, "itl_p50_ms": 23.4, "itl_p95_ms": 28.9,
+        "err": 0, "faults": 0
+      },
+      "independent_C64": {
+        "prompt": 1945, "n": 64, "out_tok_s": 1019.4, "steady_tok_s": 1598.4,
+        "prefill_tok_s": 12630.9, "tasks_per_min": 238.9,
+        "ttft_p50_ms": 8256, "ttft_p95_ms": 9509, "itl_p50_ms": 24.1, "itl_p95_ms": 30.3,
+        "err": 0, "faults": 0
+      }
+    }
+  },
+  "trackB_issue_565_stall_hardening": {
+    "worker": "codex-astra-6.3 high",
+    "audit_id": "0a45c6ed",
+    "audit_verdict": "NEEDS_FIX -> FIXED (P1 non-recursive quit write deadline, P2 test relocated to arcane/serve/test_single_slot_stall_565.py + is not None checks)",
+    "native_field_trigger_reproduced": false,
+    "controlled_strand_reproduced_and_fixed": true,
+    "stall_timeout_default_sec": 300,
+    "card5_hammer_turns_ok": "200/200",
+    "card5_abort_drain": "12000 tokens over 48.39s under 15s idle limit, same worker survived",
+    "card0_installed_smoke": {"ok": "24/24", "err": 0, "wall_s": 45.1, "followup_ok": true}
+  },
+  "hygiene": {
+    "serve_unittest_discover": "589/589 OK (36.718s)",
+    "test_single_slot_stall_565": "8/8 OK (0.479s)",
+    "test_tu_decoupling": "2/2 OK",
+    "test_vit_fast_fp16": "PASS",
+    "lint_do_not_repeat": "OK",
+    "asan_ubsan_test_pack_abi_cpu": "PASS (checks=134)"
+  },
+  "total_new_gpu_faults": 0
+}

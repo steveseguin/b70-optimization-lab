@@ -5188,6 +5188,7 @@ def _check_startup(cancel: threading.Event | None) -> None:
 
 
 _DEFAULT_DRAIN_TIMEOUT = 30.0
+_DEFAULT_STALL_TIMEOUT = 300.0
 
 
 class EngineWorker:
@@ -5202,6 +5203,8 @@ class EngineWorker:
     broken = False
     _drain_deadline: float | None = None
     _drain_timeout = _DEFAULT_DRAIN_TIMEOUT
+    _stall_timeout: float | None = None
+    _reply_deadline: float | None = None
     _startup_cancel: threading.Event | None = None
     _pipe_readers: _PipeReaders | None = None
     _pipe_tail: bytes | None = b""
@@ -5241,7 +5244,10 @@ class EngineWorker:
         xeh: str | None = None,
         prefill_borrow: bool | None = None,
         extra_env: Mapping[str, str] | None = None,
+        stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
     ):
+        if not math.isfinite(stall_timeout) or stall_timeout <= 0:
+            raise ValueError("--stall-timeout must be finite and greater than zero")
         if not math.isfinite(drain_timeout) or drain_timeout <= 0:
             raise ValueError("--drain-timeout must be finite and greater than zero")
         self._drain_timeout = drain_timeout
@@ -5385,6 +5391,12 @@ class EngineWorker:
             self._out_fd = self.proc.stdout.fileno()
             self._wait_until_ready()
             self._startup_cancel = None
+            if self.slots == 1:
+                # A long F can exceed the pipe capacity. A writable fd alone
+                # does not bound a blocking write of the entire command.
+                if not _use_non_select_pipes() and isinstance(self.proc.stdin, io.FileIO):
+                    os.set_blocking(self._in_fd, False)
+                self._stall_timeout = stall_timeout
         except BaseException:
             # The replica pool cannot close a worker whose constructor failed.
             try:
@@ -5513,15 +5525,52 @@ class EngineWorker:
         self.ready, self.broken = False, True
         return WorkerPipeError(message)
 
+    def _retire_locked(self) -> None:
+        # Queued callers may already hold reservations. Close the untagged
+        # pipe before releasing the lock, even with supervisor exit disabled.
+        self.ready, self.broken = False, True
+        if getattr(self, "proc", None) is not None:
+            try:
+                self._close_locked(abort=True)
+            except Exception as cleanup:
+                print(f"[universal_server] ERROR failed to close retired worker ({type(cleanup).__name__})",
+                      file=sys.stderr, flush=True)
+
+    def _stalled(self, operation: str) -> WorkerPipeError:
+        print(f"[universal_server] ERROR engine {operation} stalled for {self._stall_timeout}s "
+              f"cards={self.card_spec} pid={self.proc.pid}, retiring worker", file=sys.stderr, flush=True)
+        self._retire_locked()
+        return WorkerPipeError(f"b70_engine {operation} timed out")
+
     def _write_all(self, data: bytes) -> None:
         if self.broken and data != b"Q\n":
             raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
         mv = memoryview(data)
         total = 0
         n = len(mv)
+        quit_deadline = getattr(self, "_quit_write_deadline", None) if data == b"Q\n" else None
+        deadline = quit_deadline if quit_deadline is not None else self._drain_deadline
+        if deadline is None and self._stall_timeout is not None:
+            deadline = time.monotonic() + self._stall_timeout
         while total < n:
             try:
-                written = os.write(self._in_fd, mv[total:])
+                try:
+                    written = os.write(self._in_fd, mv[total:])
+                except BlockingIOError:
+                    if deadline is None:
+                        raise
+                    with selectors.DefaultSelector() as sel:
+                        sel.register(self._in_fd, selectors.EVENT_WRITE)
+                        left = deadline - time.monotonic()
+                        if left > 0 and sel.select(left):
+                            continue
+                    if quit_deadline is not None:
+                        raise TimeoutError("b70_engine quit write timed out")
+                    if self._drain_deadline is not None:
+                        raise TimeoutError("Engine drain timed out")
+                    raise self._stalled("stdin write")
+            except TimeoutError:
+                raise
             except OSError as exc:
                 raise self._pipe_error("b70_engine stdin write failed") from exc
             if written <= 0:
@@ -5537,8 +5586,9 @@ class EngineWorker:
         while True:
             _check_startup(self._startup_cancel)
             timeout = None
-            if self._drain_deadline is not None:
-                timeout = self._drain_deadline - time.monotonic()
+            deadline = self._drain_deadline if self._drain_deadline is not None else self._reply_deadline
+            if deadline is not None:
+                timeout = deadline - time.monotonic()
                 if timeout <= 0:
                     raise TimeoutError("Engine drain timed out")
             if self._pipe_tail != b"":
@@ -5571,12 +5621,12 @@ class EngineWorker:
                 while not sel.select(0.2):
                     _check_startup(self._startup_cancel)
                 _check_startup(self._startup_cancel)
-        # Only recovery is timed. A partial line must not bypass the drain deadline.
-        if self._drain_deadline is not None:
+        deadline = self._drain_deadline if self._drain_deadline is not None else self._reply_deadline
+        if deadline is not None:
             try:
                 with selectors.DefaultSelector() as sel:
                     sel.register(self._out_fd, selectors.EVENT_READ)
-                    left = self._drain_deadline - time.monotonic()
+                    left = deadline - time.monotonic()
                     readable = left > 0 and sel.select(left)
             except OSError as exc:
                 raise self._pipe_error("b70_engine stdout wait failed") from exc
@@ -5590,10 +5640,21 @@ class EngineWorker:
     def _read_pipe(self, size: int) -> bytes:
         # A process-free caller can supply synchronous reads until it needs a timed wait.
         timed = self._startup_cancel is not None or self._drain_deadline is not None
-        if self._pipe_readers is not None or (_use_non_select_pipes() and (hasattr(self, "proc") or timed)):
-            chunk = self._read_threaded_pipe(size)
-        else:
-            chunk = self._read_direct_pipe(size)
+        # #565: the HTTP thread holds the only transaction lock even before
+        # recovery. Time one complete reply, never the queue or the whole G.
+        if self._stall_timeout is not None and not timed and self._reply_deadline is None:
+            self._reply_deadline = time.monotonic() + self._stall_timeout
+        try:
+            if self._pipe_readers is not None or (_use_non_select_pipes() and (hasattr(self, "proc") or timed)):
+                chunk = self._read_threaded_pipe(size)
+            else:
+                chunk = self._read_direct_pipe(size)
+        except TimeoutError as exc:
+            if self._drain_deadline is not None or self._reply_deadline is None:
+                raise
+            raise self._stalled("stdout reply") from exc
+        if b"\n" in chunk:
+            self._reply_deadline = None
         if not chunk:
             if self._drain_deadline is not None:
                 raise EOFError("Engine terminated during drain")
@@ -5826,7 +5887,7 @@ class EngineWorker:
             self._sampling_active = command is not None
 
     def _recover_request(self, *, f_pending: bool = False, g_pending: bool = False,
-                         batch: list[bytes] | None = None) -> None:
+                         batch: list[bytes] | None = None, remaining_tokens: int = 0) -> None:
         """Drain outstanding replies and reset a failed single-slot transaction under lock."""
         self._drain_deadline = time.monotonic() + self._drain_timeout
         try:
@@ -5839,6 +5900,13 @@ class EngineWorker:
                 batch = self._read_lines_batch()
                 if not batch:
                     raise EOFError("Missing generation reply")
+                # G/G2 has no interrupt command. A healthy long generation
+                # can outlast the drain interval after a client disconnect.
+                # Only complete tokens within the request budget buy time.
+                progress = sum(line.startswith(b"@@TOK ") and line[6:].isdigit() for line in batch)
+                if 0 < progress <= remaining_tokens:
+                    remaining_tokens -= progress
+                    self._drain_deadline = time.monotonic() + self._drain_timeout
             # The wide scheduler owns its own reset. For one slot, finish R
             # under the same lock and deadline, before even a queued E/TC.
             if getattr(self, "slots", 1) == 1:
@@ -5846,17 +5914,9 @@ class EngineWorker:
                 self.recovery_resets += 1
         except Exception as exc:
             # Preserve the original callback/request error. Never hand a partial reply to another client.
-            self.ready, self.broken = False, True
             print(f"[universal_server] ERROR engine drain failed ({type(exc).__name__}), worker needs restart",
                   file=sys.stderr, flush=True)
-            # A pool reservation may already be waiting for this lock. Reap
-            # both direct and threaded pipe workers before releasing it.
-            if getattr(self, "proc", None) is not None:
-                try:
-                    self._close_locked(abort=True)
-                except Exception as cleanup:
-                    print(f"[universal_server] ERROR failed to close retired worker ({type(cleanup).__name__})",
-                          file=sys.stderr, flush=True)
+            self._retire_locked()
         finally:
             self._drain_deadline = None
 
@@ -6006,6 +6066,10 @@ class EngineWorker:
         # transaction together through DONE so another request's E or TC
         # cannot consume its replies.
         with self.lock:
+            # Native tokenization and earlier generations can outlive the
+            # waiting client. Check once before committing any R/F/G bytes.
+            if isinstance(cancel_event, _StreamCancel):
+                cancel_event.poll_client()
             if cancel_event is not None and cancel_event.is_set():
                 raise concurrent.futures.CancelledError()
             if self.broken:
@@ -6092,7 +6156,7 @@ class EngineWorker:
                         self._reset_locked()
             except BaseException:
                 if not self.broken:
-                    self._recover_request(g_pending=True, batch=lines)
+                    self._recover_request(g_pending=True, batch=lines, remaining_tokens=max_tokens - gen_n)
                 raise
             if session_id and cancel_event is not None and cancel_event.is_set():
                 raise concurrent.futures.CancelledError()
@@ -6125,8 +6189,17 @@ class EngineWorker:
                              and self._startup_cancel.is_set())
                 if not (abort or cancelled):
                     try:
-                        self._write_all(b"Q\n")
                         quit_timeout = max(5.0, float(os.environ.get("B70_WORKER_QUIT_TIMEOUT") or 20.0))
+                        quit_write_budget = (
+                            min(quit_timeout, self._stall_timeout)
+                            if self._stall_timeout is not None
+                            else quit_timeout
+                        )
+                        self._quit_write_deadline = time.monotonic() + quit_write_budget
+                        try:
+                            self._write_all(b"Q\n")
+                        finally:
+                            self._quit_write_deadline = None
                         self.proc.wait(timeout=quit_timeout)
                         return
                     except Exception:
@@ -6156,9 +6229,10 @@ class EngineWorker:
 class _StreamCancel(threading.Event):
     """Check the fully read HTTP request for EOF without consuming any bytes."""
 
-    def __init__(self, client: socket.socket):
+    def __init__(self, client: socket.socket, server: Any = None):
         super().__init__()
         self.client = client
+        self.server = server
         self.disconnected = False
 
     def poll_client(self) -> None:
@@ -6169,6 +6243,8 @@ class _StreamCancel(threading.Event):
             return  # High descriptor numbers can exceed select's range.
         except OSError:
             pass
+        if getattr(self.server, "closing_clients", False):
+            return  # server_close uses SHUT_RD while active replies finish.
         self.disconnected = True
         self.set()
 
@@ -7154,6 +7230,7 @@ def _spawn_replicas(
     prefix_cache_dir: str | None = None,
     prefix_cache_max_bytes: int | None = None,
     drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
+    stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
     embed_host: bool | None = None,
     moe_host_gb: str | None = None,
     xeh: str | None = None,
@@ -7207,6 +7284,7 @@ def _spawn_replicas(
             prefix_cache_dir=prefix_cache_dir,
             prefix_cache_max_bytes=prefix_cache_max_bytes,
             drain_timeout=drain_timeout,
+            stall_timeout=stall_timeout,
             **({"extra_env": default_env} if default_env else {}),
         )
         try:
@@ -8340,8 +8418,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "(B70_SERVER_EXIT_ON_REPLICA_EXHAUSTION=1, default off)")
     ap.add_argument("--drain-timeout", type=_drain_seconds, metavar="SECONDS",
                     default=os.environ.get("B70_SERVER_DRAIN_TIMEOUT", _DEFAULT_DRAIN_TIMEOUT),
-                    help="Time allowed to drain and reset a failed request "
+                    help="Time allowed to drain and reset a failed request, renewed on generation progress "
                          "(B70_SERVER_DRAIN_TIMEOUT, default %(default)s seconds)")
+    ap.add_argument("--stall-timeout", type=_drain_seconds, metavar="SECONDS",
+                    default=os.environ.get("B70_SERVER_STALL_TIMEOUT", _DEFAULT_STALL_TIMEOUT),
+                    help="Single-slot worker timeout per reply (including prefill) or POSIX pipe write. "
+                         "Increase for slow long-context prefills "
+                         "(B70_SERVER_STALL_TIMEOUT, default %(default)s seconds)")
     ap.add_argument(
         "--replica-cards",
         default="",
@@ -9096,6 +9179,7 @@ class ThreadingHTTPServer(_ThreadingHTTPServer):
         if live is not None:
             live.close()
         with self._clients_lock:
+            self.closing_clients = True
             for client in self._clients:
                 try:
                     client.shutdown(socket.SHUT_RD)
@@ -9975,8 +10059,9 @@ def make_http_handler(
 
                 observer = _PrefillObserver(note_prefill)
                 client = getattr(self, "connection", None)
-                cancel_ev = (_StreamCancel(client) if stream and replica.scheduler is not None
-                             and isinstance(client, socket.socket) else threading.Event())
+                check_client = stream if replica.scheduler is not None else isinstance(eng, EngineWorker)
+                cancel_ev = (_StreamCancel(client, getattr(self, "server", None))
+                             if check_client and isinstance(client, socket.socket) else threading.Event())
 
                 def token_piece(tid: int) -> bytes:
                     marker = marker_ids.get(tid)
@@ -9997,7 +10082,7 @@ def make_http_handler(
                         visible = matcher.push(token_piece(tid))
                         if visible:
                             emit_bytes(visible)
-                        if matcher.matched:
+                        if matcher.matched and (replica.scheduler is not None or checkpoint_session):
                             cancel_ev.set()
 
                     deliver = filter_token if matcher.stops else on_token
@@ -10012,7 +10097,8 @@ def make_http_handler(
                         # Only Ollama reports per-token timings; OpenAI routes keep the direct callback.
                         count, reason = replica.generate_with_reason(
                             prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
-                            cancel_event=cancel_ev if replica.scheduler is not None or checkpoint_session else None,
+                            cancel_event=cancel_ev if (replica.scheduler is not None or checkpoint_session
+                                                       or isinstance(cancel_ev, _StreamCancel)) else None,
                             **({"session_id": checkpoint_key(session_id)} if checkpoint_session else {}),
                             on_flush=on_flush, on_prefill=observer if ollama else note_prefill,
                             sampling=sampling, requires_f=is_chat and bool(images), json_cmd=json_cmd,
@@ -10263,7 +10349,13 @@ def make_http_handler(
                     def collect(tid: int) -> None:
                         out_bytes.extend(token_piece(tid))
 
-                    gen_n, finish_reason = generate(collect, out_bytes.extend)
+                    try:
+                        gen_n, finish_reason = generate(collect, out_bytes.extend)
+                    except WorkerUnavailable:
+                        if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
+                            self.close_connection = True
+                            return
+                        raise
                     full_text = out_bytes.decode("utf-8", errors="replace")
                     usage_obj = usage_for(gen_n)
                     if is_chat:
@@ -10521,6 +10613,7 @@ def main(argv: list[str] | None = None) -> int:
             prefix_cache_dir=args.prefix_cache_dir,
             prefix_cache_max_bytes=args.prefix_cache_max_bytes,
             drain_timeout=args.drain_timeout,
+            stall_timeout=args.stall_timeout,
         )
         _register_close(resources, "replica pool", pool.close)
         _check_startup(stop)

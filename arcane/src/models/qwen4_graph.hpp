@@ -9091,6 +9091,14 @@ private:
                             const auto plan = KquantMoeStorage::grouped_plan(storage, M * eff_top_k, e_lo, e_hi);
                             {
                                 ScopedProfSink _(pr, l_gu, 0);
+#ifndef B70_XE_LPG
+                                // Wave-26C: the same tiles from a rank sort.
+                                if (use_wide_gguf_ops(q, M, wide, wide_mtp) && cfg.expert_count == 256 &&
+                                    e_lo == 0 && e_hi == 256 &&
+                                    M * eff_top_k <= qwen4_wide::xmx_wide::RoutePlan::MaxRoutes) {
+                                    qwen4_wide::xmx_wide::launch_route_plan(q, ids, M, eff_top_k, plan);
+                                } else
+#endif
                                 launch_moe_group_plan(q, ids, M, eff_top_k, e_lo, e_hi, plan.m_tile, plan);
                             }
                             // Shared-expert down has not yet written d_shexp_out. Its M*E floats fit

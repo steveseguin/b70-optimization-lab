@@ -936,7 +936,8 @@ inline void launch_q8_shexp_down(sycl::queue& q, const uint8_t* w, const float* 
 
 // lm_head [n, 2048], Q6_K repacked by dense_kquant_iq4xs_dpas: per 16 rows and 256 K, the 52 dwords of
 // {ql[128], qh[64], sc[16]} interleaved over the rows, then 16 FP16 d. One thread per 16 rows.
-// The sub-block scale is taken as sc * d * 256 so that small d stays a normal FP16.
+// The sub-block scale is taken as sc * d * 256 so that small d stays a normal FP16. A tile with a scale too large
+// for that (|sc * d| may reach 8) drops the factor from the first such block on.
 template<int MT>
 struct HeadQ6K : Grf128 {
     const uint8_t* w; const hf* p; float* y; int n, rows;
@@ -950,10 +951,24 @@ struct HeadQ6K : Grf128 {
         es::simd<float, 128> acc[MT];
         #pragma unroll
         for (int i = 0; i < MT; ++i) acc[i] = 0.f;
+        float unit = 256.f;
         for (int b = 0; b < NB; ++b) {
             const auto* t = reinterpret_cast<const uint32_t*>(w + (size_t(tile) * NB + b) * TB);
             es::simd<uint32_t, 64> sc = es::block_load<uint32_t, 64>(t + 48 * 16, al);
-            const es::simd<float, 16> d = es::simd<float, 16>(es::block_load<hf, 16>(reinterpret_cast<const hf*>(t + 52 * 16), al)) * 256.f;
+            es::simd<float, 16> d = es::simd<float, 16>(es::block_load<hf, 16>(reinterpret_cast<const hf*>(t + 52 * 16), al));
+            // 128 * 32 * unit * |d| must stay <= 65504 (FLT16_MAX) for every finite FP16 d.
+            // At unit = 1/8192, max |bv| = 128 * 32 * 65504 / 8192 = 32752 (2x headroom).
+            if (unit > 1.f / 8192.f && (es::abs(d) > 15.99f).any()) {
+                const float scale = (1.f / 8192.f) / unit;
+                #pragma unroll
+                for (int i = 0; i < MT; ++i) acc[i] *= scale;
+                unit = 1.f / 8192.f;
+            } else if (unit > 1.f && (es::abs(d) > 0.0624f).any()) {
+                #pragma unroll
+                for (int i = 0; i < MT; ++i) acc[i] *= 1.f / 256.f;
+                unit = 1.f;
+            }
+            d *= unit;
             #pragma unroll
             for (int g = 0; g < 2; ++g) {
                 es::simd<uint32_t, 128> qh = es::block_load<uint32_t, 128>(t + (32 + g * 8) * 16, al);
@@ -969,7 +984,6 @@ struct HeadQ6K : Grf128 {
                         es::simd<hf, 32> s2;
                         s2.template select<16, 2>(0) = sh;
                         s2.template select<16, 2>(1) = sh;
-                        const es::simd<hf, 32> bias = s2 * hf(-32);
                         es::simd<hf, 256> bv;
                         #pragma unroll
                         for (int i = 0; i < 4; ++i) {
@@ -981,7 +995,7 @@ struct HeadQ6K : Grf128 {
                                 es::simd<hf, 32> v;
                                 v.template select<16, 2>(0) = es::simd<hf, 16>(es::simd<uint16_t, 16>((x >> uint32_t(z * 16)) & 0xFFu));
                                 v.template select<16, 2>(1) = es::simd<hf, 16>(es::simd<uint16_t, 16>((x >> uint32_t(z * 16 + 8)) & 0xFFu));
-                                bv.template select<32, 1>(i * 64 + z * 32) = esx::fma(v, s2, bias);
+                                bv.template select<32, 1>(i * 64 + z * 32) = es::simd<hf, 32>(v - hf(32)) * s2;   // no 32 * s2 term to overflow
                             }
                         }
                         const int k = b * 256 + g * 128 + part * 32 + s * 16;
@@ -996,7 +1010,7 @@ struct HeadQ6K : Grf128 {
         }
         #pragma unroll
         for (int i = 0; i < MT; ++i) {
-            acc[i] *= 1.f / 256.f;
+            acc[i] *= 1.f / unit;
             #pragma unroll
             for (int r = 0; r < 8; ++r)
                 if (i * 8 + r < rows) es::block_store<float, 16>(y + size_t(i * 8 + r) * n + tile * 16, acc[i].template select<16, 1>(r * 16));
@@ -1007,6 +1021,89 @@ inline void launch_head_q6k(sycl::queue& q, const uint8_t* w, const hf* p, float
     const sycl::nd_range<1> range((size_t(n) / 16 + 7) / 8 * 8, 8);
     if (rows <= 16) prof_emit(q.parallel_for(range, HeadQ6K<2>(w, p, y, n, rows)));
     else prof_emit(q.parallel_for(range, HeadQ6K<4>(w, p, y, n, rows)));
+}
+
+// Wave-26C: launch_moe_group_plan for at most 256 routes and 256 experts, as a rank sort instead of a serial
+// scan over the experts. Thread t owns routes [16t, 16t + 16). key = expert * 256 + route is unique, so a route's
+// position is the number of smaller keys and every m_tile-th route of an expert heads a tile. Same tiles in the
+// same order; routes of one expert are always in route order. d_slot_to_pos is not written.
+struct RoutePlan : Grf128 {
+    static constexpr int MaxRoutes = 256;
+    const int32_t *ids; int32_t *n_tiles, *tile_exp, *tile_start, *tile_len, *tok, *slot; int routes, top_k, m_tile;
+    template<class Plan>   // MoeGroupPlan
+    RoutePlan(const int32_t* e, const Plan& p, int n, int k)
+        : ids(e), n_tiles(p.d_num_tiles), tile_exp(p.d_tile_exp), tile_start(p.d_tile_start), tile_len(p.d_tile_len),
+          tok(p.d_sorted_tok), slot(p.d_sorted_slot), routes(n), top_k(k), m_tile(p.m_tile) {}
+    SYCL_ESIMD_FUNCTION static int less(es::simd<uint16_t, MaxRoutes>& keys, uint32_t v) {
+        es::simd<uint32_t, 8> n;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) n[i] = es::pack_mask(es::simd<uint16_t, 32>(keys.template select<32, 1>(i * 32)) < uint16_t(v));
+        return es::reduce<int>(es::simd<int, 8>(es::cbit(n)), std::plus<>());
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<MaxRoutes * 2 + 16 * 4>();
+        const int t = int(it.get_local_id(0));
+        const es::simd<uint16_t, 32> ramp(0, 1);
+        es::simd<uint16_t, MaxRoutes> keys;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const es::simd<uint16_t, 32> r = ramp + uint16_t(i * 32);
+            const es::simd_mask<32> on = es::simd<int, 32>(r) < routes;
+            const es::simd<int32_t, 32> e = es::gather<int32_t, 32>(ids, es::simd<uint32_t, 32>(r) * 4u, on, es::simd<int32_t, 32>(0));
+            es::simd<uint16_t, 32> k = es::simd<uint16_t, 32>(es::simd<uint16_t, 32>(e & 255) << 8) | r;
+            k.merge(uint16_t(0xFFFF), !on);   // sorts last: a real route 255 leaves no padding
+            keys.template select<32, 1>(i * 32) = k;
+        }
+        es::simd<uint16_t, 16> head(uint16_t(0xFFFF));
+        es::simd<int32_t, 16> pos(0), len(0), own(t * 16, 1);
+        es::simd<uint32_t, 16> at4(0u);
+        int heads = 0;
+        #pragma unroll 1
+        for (int j = 0; j < 16; ++j) {
+            const int s = t * 16 + j;
+            if (s >= routes) break;
+            const uint32_t key = keys[s], e = key >> 8;
+            const int at = less(keys, key), first = less(keys, e << 8);
+            const int last = e == 255 ? routes : less(keys, (e + 1) << 8);
+            at4[j] = uint32_t(at) * 4u;
+            if ((at - first) % m_tile == 0) {
+                head[j] = uint16_t(key);
+                pos[j] = at;
+                len[j] = last - at < m_tile ? last - at : m_tile;
+                ++heads;
+            }
+        }
+        const es::simd_mask<16> mine = own < routes;
+        es::scatter<int32_t, 16>(slot, at4, own, mine);
+        es::scatter<int32_t, 16>(tok, at4, es::simd<int32_t, 16>(own / top_k), mine);
+        es::slm_block_store<uint16_t, 16>(uint32_t(t * 32), head);
+        es::slm_scalar_store<int32_t>(uint32_t(MaxRoutes * 2 + t * 4), heads);
+        es::barrier();
+        if (t == 0) {
+            const es::simd<int32_t, 16> n = es::slm_block_load<int32_t, 16>(uint32_t(MaxRoutes * 2));
+            es::simd<int32_t, 2> out;
+            out[0] = es::reduce<int32_t>(n, std::plus<>());
+            out[1] = routes;
+            es::block_store<int32_t, 2>(n_tiles, out);
+        }
+        if (!heads) return;
+        keys.template select<128, 1>(0) = es::slm_block_load<uint16_t, 128>(0u);
+        keys.template select<128, 1>(128) = es::slm_block_load<uint16_t, 128>(256u);
+        #pragma unroll 1
+        for (int j = 0; j < 16; ++j)
+            if (int(len[j])) at4[j] = uint32_t(less(keys, uint32_t(head[j]))) * 4u;
+        const es::simd_mask<16> is_head = len > 0;
+        es::scatter<int32_t, 16>(tile_exp, at4, es::simd<int32_t, 16>(head >> 8), is_head);
+        es::scatter<int32_t, 16>(tile_start, at4, pos, is_head);
+        es::scatter<int32_t, 16>(tile_len, at4, len, is_head);
+    }
+};
+// All 16 threads always run, so that thread 0 can sum the SLM head counts.
+template<class Plan>
+inline void launch_route_plan(sycl::queue& q, const int32_t* ids, int rows, int top_k, const Plan& plan) {
+    if (!q.is_in_order() || rows < 1 || top_k < 1 || int64_t(rows) * top_k > RoutePlan::MaxRoutes || plan.m_tile < 1)
+        throw std::invalid_argument("route plan shape");
+    prof_emit(q.parallel_for(sycl::nd_range<1>(16, 16), RoutePlan(ids, plan, rows * top_k, top_k)));
 }
 } // namespace xmx_wide
 #endif
