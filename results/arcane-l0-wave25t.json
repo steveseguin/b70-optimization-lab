@@ -1,0 +1,786 @@
+{
+  "wave": "25T",
+  "date": "2026-12-22",
+  "base_commit": "e0ed1a0f88",
+  "total_new_gpu_faults": 0,
+  "phase0": {
+    "timestamp": "2026-12-22T05:07:01Z",
+    "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+    "regime_a": {
+      "q4_1x_lossless_p0": {
+        "decode_toks": 128,
+        "decode_ms": 541.62,
+        "decode_tok_s": 234.48,
+        "vram_gib": 20.41,
+        "load_s": 13.21,
+        "decode_lines": [
+          "DECODE  128 tok in 541.62 ms (234.48 tok/s) [kv=f16, tp=1, slots=1, dflash2=7, steps=47, tok/step=2.70, accept=80/197 (40.6%), mode=lossless]"
+        ],
+        "rc": 0,
+        "wall_total_s": 14.1,
+        "log": "/tmp/w25t_p0_q4_1x_lossless_p0.log"
+      },
+      "q4_1x_lossless_p1": {
+        "decode_toks": 128,
+        "decode_ms": 773.26,
+        "decode_tok_s": 164.24,
+        "vram_gib": 20.41,
+        "load_s": 12.86,
+        "prof_summaries": [
+          {
+            "raw": "[B70_PROF:prefill] steps=1 tokens=34 (34.00 tok/step) | wall=34.062 ms/step (1.002 ms/tok) | gpu_span=33.531 ms/step | gpu_busy=33.120 ms/step (98.8% of span) | span-busy=0.411 ms/step (tp_sync=0.008 + idle_gaps=0.402) | host_outside_gpu=0.531 ms/step | launches=1369.0/step",
+            "tag": "prefill",
+            "steps": 1.0,
+            "tokens": 34.0,
+            "tok_per_step": 34.0,
+            "wall_ms_step": 34.062,
+            "gpu_span_ms_step": 33.531,
+            "gpu_busy_ms_step": 33.12,
+            "gpu_busy_pct": 98.8,
+            "span_minus_busy_ms": 0.411,
+            "tp_sync_ms": 0.008,
+            "idle_gaps_ms": 0.402,
+            "host_outside_gpu_ms": 0.531,
+            "launches_per_step": 1369.0
+          },
+          {
+            "raw": "[B70_PROF:decode] steps=47 tokens=127 (2.70 tok/step) | wall=11.254 ms/step (4.165 ms/tok) | gpu_span=11.186 ms/step | gpu_busy=10.920 ms/step (97.6% of span) | span-busy=0.266 ms/step (tp_sync=0.008 + idle_gaps=0.258) | host_outside_gpu=0.068 ms/step | launches=842.3/step",
+            "tag": "decode",
+            "steps": 47.0,
+            "tokens": 127.0,
+            "tok_per_step": 2.7,
+            "wall_ms_step": 11.254,
+            "gpu_span_ms_step": 11.186,
+            "gpu_busy_ms_step": 10.92,
+            "gpu_busy_pct": 97.6,
+            "span_minus_busy_ms": 0.266,
+            "tp_sync_ms": 0.008,
+            "idle_gaps_ms": 0.258,
+            "host_outside_gpu_ms": 0.068,
+            "launches_per_step": 842.3
+          }
+        ],
+        "top_gaps": [
+          "[B70_PROF:prefill:gaps]   embed_init -> embed_init                        0.095 ms/step (  1.0/step,   94.58 us avg)",
+          "[B70_PROF:prefill:gaps]   hc_combine -> ple_host_gather                   0.015 ms/step (  1.0/step,   14.69 us avg)",
+          "[B70_PROF:prefill:gaps]   df2_inject -> df2_inject                        0.014 ms/step ( 12.0/step,    1.18 us avg)",
+          "[B70_PROF:prefill:gaps]   argmax -> argmax                                0.012 ms/step (  1.0/step,   12.40 us avg)",
+          "[B70_PROF:prefill:gaps]   ple_host_gather -> ple_key_val                  0.009 ms/step (  1.0/step,    8.54 us avg)",
+          "[B70_PROF:prefill:gaps]   hc_up -> gdn_qkv_gate                           0.008 ms/step (  5.0/step,    1.60 us avg)"
+        ],
+        "decode_lines": [
+          "DECODE  128 tok in 773.26 ms (164.24 tok/s) [kv=f16, tp=1, slots=1, dflash2=7, steps=47, tok/step=2.70, accept=80/197 (40.6%), mode=lossless]",
+          "[B70_PROF:decode] steps=47 tokens=127 (2.70 tok/step) | wall=11.254 ms/step (4.165 ms/tok) | gpu_span=11.186 ms/step | gpu_busy=10.920 ms/step (97.6% of span) | span-busy=0.266 ms/step (tp_sync=0.008 + idle_gaps=0.258) | host_outside_gpu=0.068 ms/step | launches=842.3/step"
+        ],
+        "rc": 0,
+        "wall_total_s": 13.98,
+        "log": "/tmp/w25t_p0_q4_1x_lossless_p1.log"
+      },
+      "q4_1x_balanced_p0": {
+        "decode_toks": 128,
+        "decode_ms": 513.75,
+        "decode_tok_s": 247.2,
+        "vram_gib": 20.34,
+        "load_s": 12.99,
+        "decode_lines": [
+          "DECODE  128 tok in 513.75 ms (247.20 tok/s) [kv=q8_0, tp=1, slots=1, dflash2=7, steps=43, tok/step=2.95, accept=84/189 (44.4%), mode=balanced]"
+        ],
+        "rc": 0,
+        "wall_total_s": 13.83,
+        "log": "/tmp/w25t_p0_q4_1x_balanced_p0.log"
+      },
+      "q4_1x_balanced_p1": {
+        "decode_toks": 128,
+        "decode_ms": 732.13,
+        "decode_tok_s": 173.47,
+        "vram_gib": 20.34,
+        "load_s": 12.86,
+        "prof_summaries": [
+          {
+            "raw": "[B70_PROF:prefill] steps=1 tokens=34 (34.00 tok/step) | wall=32.794 ms/step (0.965 ms/tok) | gpu_span=32.738 ms/step | gpu_busy=31.955 ms/step (97.6% of span) | span-busy=0.783 ms/step (tp_sync=0.009 + idle_gaps=0.774) | host_outside_gpu=0.055 ms/step | launches=1619.0/step",
+            "tag": "prefill",
+            "steps": 1.0,
+            "tokens": 34.0,
+            "tok_per_step": 34.0,
+            "wall_ms_step": 32.794,
+            "gpu_span_ms_step": 32.738,
+            "gpu_busy_ms_step": 31.955,
+            "gpu_busy_pct": 97.6,
+            "span_minus_busy_ms": 0.783,
+            "tp_sync_ms": 0.009,
+            "idle_gaps_ms": 0.774,
+            "host_outside_gpu_ms": 0.055,
+            "launches_per_step": 1619.0
+          },
+          {
+            "raw": "[B70_PROF:decode] steps=43 tokens=127 (2.95 tok/step) | wall=11.351 ms/step (3.843 ms/tok) | gpu_span=11.278 ms/step | gpu_busy=11.000 ms/step (97.5% of span) | span-busy=0.278 ms/step (tp_sync=0.008 + idle_gaps=0.270) | host_outside_gpu=0.072 ms/step | launches=918.2/step",
+            "tag": "decode",
+            "steps": 43.0,
+            "tokens": 127.0,
+            "tok_per_step": 2.95,
+            "wall_ms_step": 11.351,
+            "gpu_span_ms_step": 11.278,
+            "gpu_busy_ms_step": 11.0,
+            "gpu_busy_pct": 97.5,
+            "span_minus_busy_ms": 0.278,
+            "tp_sync_ms": 0.008,
+            "idle_gaps_ms": 0.27,
+            "host_outside_gpu_ms": 0.072,
+            "launches_per_step": 918.2
+          }
+        ],
+        "top_gaps": [
+          "[B70_PROF:prefill:gaps]   hc_up -> gdn_qkv_gate                           0.360 ms/step (  6.0/step,   60.03 us avg)",
+          "[B70_PROF:prefill:gaps]   hc_down_inject -> hc_down_inject                0.037 ms/step (  2.0/step,   18.28 us avg)",
+          "[B70_PROF:prefill:gaps]   embed_init -> embed_init                        0.022 ms/step (  2.0/step,   11.12 us avg)",
+          "[B70_PROF:prefill:gaps]   df2_inject -> df2_inject                        0.014 ms/step ( 12.0/step,    1.17 us avg)",
+          "[B70_PROF:prefill:gaps]   argmax -> argmax                                0.009 ms/step (  1.0/step,    9.27 us avg)",
+          "[B70_PROF:prefill:gaps]   hc_combine -> ple_host_gather                   0.009 ms/step (  1.0/step,    9.17 us avg)"
+        ],
+        "decode_lines": [
+          "DECODE  128 tok in 732.13 ms (173.47 tok/s) [kv=q8_0, tp=1, slots=1, dflash2=7, steps=43, tok/step=2.95, accept=84/189 (44.4%), mode=balanced]",
+          "[B70_PROF:decode] steps=43 tokens=127 (2.95 tok/step) | wall=11.351 ms/step (3.843 ms/tok) | gpu_span=11.278 ms/step | gpu_busy=11.000 ms/step (97.5% of span) | span-busy=0.278 ms/step (tp_sync=0.008 + idle_gaps=0.270) | host_outside_gpu=0.072 ms/step | launches=918.2/step"
+        ],
+        "rc": 0,
+        "wall_total_s": 13.94,
+        "log": "/tmp/w25t_p0_q4_1x_balanced_p1.log"
+      },
+      "q4_4x_lossless_p0": {
+        "decode_toks": 128,
+        "decode_ms": 372.28,
+        "decode_tok_s": 341.14,
+        "vram_gib": 27.49,
+        "load_s": 22.94,
+        "decode_lines": [
+          "DECODE  128 tok in 372.28 ms (341.14 tok/s) [kv=f16, tp=4, slots=1, dflash2=7, steps=47, tok/step=2.70, accept=80/211 (37.9%), mode=lossless, wire=p2p-f32]"
+        ],
+        "rc": 0,
+        "wall_total_s": 23.95,
+        "log": "/tmp/w25t_p0_q4_4x_lossless_p0.log"
+      },
+      "q4_4x_lossless_p1": {
+        "decode_toks": 128,
+        "decode_ms": 637.41,
+        "decode_tok_s": 199.24,
+        "vram_gib": 27.49,
+        "load_s": 23.15,
+        "prof_summaries": [
+          {
+            "raw": "[B70_PROF:prefill] steps=1 tokens=34 (34.00 tok/step) | wall=36.949 ms/step (1.087 ms/tok) | gpu_span=36.346 ms/step | gpu_busy=24.909 ms/step (68.5% of span) | span-busy=11.437 ms/step (tp_sync=4.729 + idle_gaps=6.708) | host_outside_gpu=0.603 ms/step | launches=1489.0/step",
+            "tag": "prefill",
+            "steps": 1.0,
+            "tokens": 34.0,
+            "tok_per_step": 34.0,
+            "wall_ms_step": 36.949,
+            "gpu_span_ms_step": 36.346,
+            "gpu_busy_ms_step": 24.909,
+            "gpu_busy_pct": 68.5,
+            "span_minus_busy_ms": 11.437,
+            "tp_sync_ms": 4.729,
+            "idle_gaps_ms": 6.708,
+            "host_outside_gpu_ms": 0.603,
+            "launches_per_step": 1489.0
+          },
+          {
+            "raw": "[B70_PROF:decode] steps=47 tokens=127 (2.70 tok/step) | wall=7.856 ms/step (2.907 ms/tok) | gpu_span=7.753 ms/step | gpu_busy=5.594 ms/step (72.2% of span) | span-busy=2.159 ms/step (tp_sync=1.724 + idle_gaps=0.434) | host_outside_gpu=0.103 ms/step | launches=947.5/step",
+            "tag": "decode",
+            "steps": 47.0,
+            "tokens": 127.0,
+            "tok_per_step": 2.7,
+            "wall_ms_step": 7.856,
+            "gpu_span_ms_step": 7.753,
+            "gpu_busy_ms_step": 5.594,
+            "gpu_busy_pct": 72.2,
+            "span_minus_busy_ms": 2.159,
+            "tp_sync_ms": 1.724,
+            "idle_gaps_ms": 0.434,
+            "host_outside_gpu_ms": 0.103,
+            "launches_per_step": 947.5
+          }
+        ],
+        "top_gaps": [
+          "[B70_PROF:prefill:gaps]   gdn_out -> tp_allreduce_attn                    6.146 ms/step (  1.0/step, 6146.15 us avg)",
+          "[B70_PROF:prefill:gaps]   embed_init -> embed_init                        0.107 ms/step (  1.0/step,  107.19 us avg)",
+          "[B70_PROF:prefill:gaps]   df2_inject -> df2_inject                        0.032 ms/step ( 12.0/step,    2.70 us avg)",
+          "[B70_PROF:prefill:gaps]   tp_allreduce_moe -> ple_host_gather             0.022 ms/step (  1.0/step,   21.77 us avg)",
+          "[B70_PROF:prefill:gaps]   hc_down_inject -> hc_down_inject                0.018 ms/step (  1.0/step,   18.12 us avg)",
+          "[B70_PROF:prefill:gaps]   hc_up -> gdn_qkv_gate                           0.012 ms/step (  5.0/step,    2.46 us avg)"
+        ],
+        "decode_lines": [
+          "DECODE  128 tok in 637.41 ms (199.24 tok/s) [kv=f16, tp=4, slots=1, dflash2=7, steps=47, tok/step=2.70, accept=80/211 (37.9%), mode=lossless, wire=p2p-f32]",
+          "[B70_PROF:decode] steps=47 tokens=127 (2.70 tok/step) | wall=7.856 ms/step (2.907 ms/tok) | gpu_span=7.753 ms/step | gpu_busy=5.594 ms/step (72.2% of span) | span-busy=2.159 ms/step (tp_sync=1.724 + idle_gaps=0.434) | host_outside_gpu=0.103 ms/step | launches=947.5/step"
+        ],
+        "rc": 0,
+        "wall_total_s": 24.44,
+        "log": "/tmp/w25t_p0_q4_4x_lossless_p1.log"
+      },
+      "q4_4x_balanced_p0": {
+        "decode_toks": 128,
+        "decode_ms": 354.79,
+        "decode_tok_s": 357.96,
+        "vram_gib": 27.35,
+        "load_s": 23.13,
+        "decode_lines": [
+          "DECODE  128 tok in 354.79 ms (357.96 tok/s) [kv=q8_0, tp=4, slots=1, dflash2=7, steps=44, tok/step=2.89, accept=83/222 (37.4%), mode=balanced, wire=p2p-bf16]"
+        ],
+        "rc": 0,
+        "wall_total_s": 24.14,
+        "log": "/tmp/w25t_p0_q4_4x_balanced_p0.log"
+      },
+      "q4_4x_balanced_p1": {
+        "decode_toks": 128,
+        "decode_ms": 610.65,
+        "decode_tok_s": 207.98,
+        "vram_gib": 27.35,
+        "load_s": 23.62,
+        "prof_summaries": [
+          {
+            "raw": "[B70_PROF:prefill] steps=1 tokens=34 (34.00 tok/step) | wall=29.284 ms/step (0.861 ms/tok) | gpu_span=29.143 ms/step | gpu_busy=23.066 ms/step (79.1% of span) | span-busy=6.078 ms/step (tp_sync=5.121 + idle_gaps=0.957) | host_outside_gpu=0.141 ms/step | launches=1699.0/step",
+            "tag": "prefill",
+            "steps": 1.0,
+            "tokens": 34.0,
+            "tok_per_step": 34.0,
+            "wall_ms_step": 29.284,
+            "gpu_span_ms_step": 29.143,
+            "gpu_busy_ms_step": 23.066,
+            "gpu_busy_pct": 79.1,
+            "span_minus_busy_ms": 6.078,
+            "tp_sync_ms": 5.121,
+            "idle_gaps_ms": 0.957,
+            "host_outside_gpu_ms": 0.141,
+            "launches_per_step": 1699.0
+          },
+          {
+            "raw": "[B70_PROF:decode] steps=44 tokens=127 (2.89 tok/step) | wall=7.977 ms/step (2.764 ms/tok) | gpu_span=7.869 ms/step | gpu_busy=5.722 ms/step (72.7% of span) | span-busy=2.147 ms/step (tp_sync=1.695 + idle_gaps=0.453) | host_outside_gpu=0.107 ms/step | launches=979.8/step",
+            "tag": "decode",
+            "steps": 44.0,
+            "tokens": 127.0,
+            "tok_per_step": 2.89,
+            "wall_ms_step": 7.977,
+            "gpu_span_ms_step": 7.869,
+            "gpu_busy_ms_step": 5.722,
+            "gpu_busy_pct": 72.7,
+            "span_minus_busy_ms": 2.147,
+            "tp_sync_ms": 1.695,
+            "idle_gaps_ms": 0.453,
+            "host_outside_gpu_ms": 0.107,
+            "launches_per_step": 979.8
+          }
+        ],
+        "top_gaps": [
+          "[B70_PROF:prefill:gaps]   gdn_state_io -> gdn_out                         0.312 ms/step (  1.0/step,  311.56 us avg)",
+          "[B70_PROF:prefill:gaps]   hc_down_inject -> hc_down_inject                0.064 ms/step (  2.0/step,   32.03 us avg)",
+          "[B70_PROF:prefill:gaps]   tp_allreduce_moe -> hc_down_inject              0.053 ms/step (  1.0/step,   52.92 us avg)",
+          "[B70_PROF:prefill:gaps]   embed_init -> embed_init                        0.029 ms/step (  2.0/step,   14.51 us avg)",
+          "[B70_PROF:prefill:gaps]   tp_allreduce_moe -> ple_host_gather             0.021 ms/step (  1.0/step,   20.62 us avg)",
+          "[B70_PROF:prefill:gaps]   df2_inject -> df2_inject                        0.018 ms/step ( 12.0/step,    1.53 us avg)"
+        ],
+        "decode_lines": [
+          "DECODE  128 tok in 610.65 ms (207.98 tok/s) [kv=q8_0, tp=4, slots=1, dflash2=7, steps=44, tok/step=2.89, accept=83/222 (37.4%), mode=balanced, wire=p2p-bf16]",
+          "[B70_PROF:decode] steps=44 tokens=127 (2.89 tok/step) | wall=7.977 ms/step (2.764 ms/tok) | gpu_span=7.869 ms/step | gpu_busy=5.722 ms/step (72.7% of span) | span-busy=2.147 ms/step (tp_sync=1.695 + idle_gaps=0.453) | host_outside_gpu=0.107 ms/step | launches=979.8/step"
+        ],
+        "rc": 0,
+        "wall_total_s": 24.89,
+        "log": "/tmp/w25t_p0_q4_4x_balanced_p1.log"
+      },
+      "ink_1x_lossless_p0": {
+        "decode_toks": 128,
+        "decode_ms": 736.63,
+        "decode_tok_s": 172.41,
+        "vram_gib": 19.76,
+        "load_s": 58.61,
+        "decode_lines": [
+          "DECODE  128 tok in 736.63 ms (172.41 tok/s) [kv=f16, tp=1, slots=1, mtp=7(adapt), steps=39, avg_nd=3.62, tok/step=3.26, accept=88/141 (62.4%), mode=lossless]"
+        ],
+        "rc": 0,
+        "wall_total_s": 59.85,
+        "log": "/tmp/w25t_p0_ink_1x_lossless_p0.log"
+      },
+      "ink_1x_lossless_p1": {
+        "decode_toks": 128,
+        "decode_ms": 969.4,
+        "decode_tok_s": 131.01,
+        "vram_gib": 19.76,
+        "load_s": 59.42,
+        "tok_per_step_hint": 6.97,
+        "prof_summaries": [
+          {
+            "raw": "[B70_PROF:inkling-draft] steps=36 tokens=251 (6.97 tok/step) | wall=1.011 ms/step (0.145 ms/tok) | gpu_span=0.949 ms/step | gpu_busy=0.939 ms/step (98.9% of span) | span-busy=0.011 ms/step (tp_sync=0.000 + idle_gaps=0.011) | host_outside_gpu=0.062 ms/step | launches=81.0/step",
+            "tag": "inkling-draft",
+            "steps": 36.0,
+            "tokens": 251.0,
+            "tok_per_step": 6.97,
+            "wall_ms_step": 1.011,
+            "gpu_span_ms_step": 0.949,
+            "gpu_busy_ms_step": 0.939,
+            "gpu_busy_pct": 98.9,
+            "span_minus_busy_ms": 0.011,
+            "tp_sync_ms": 0.0,
+            "idle_gaps_ms": 0.011,
+            "host_outside_gpu_ms": 0.062,
+            "launches_per_step": 81.0
+          },
+          {
+            "raw": "[B70_PROF:inkling-accept] steps=34 tokens=122 (3.59 tok/step) | wall=0.199 ms/step (0.055 ms/tok) | gpu_span=0.178 ms/step | gpu_busy=0.176 ms/step (98.9% of span) | span-busy=0.002 ms/step (tp_sync=0.000 + idle_gaps=0.002) | host_outside_gpu=0.021 ms/step | launches=12.4/step",
+            "tag": "inkling-accept",
+            "steps": 34.0,
+            "tokens": 122.0,
+            "tok_per_step": 3.59,
+            "wall_ms_step": 0.199,
+            "gpu_span_ms_step": 0.178,
+            "gpu_busy_ms_step": 0.176,
+            "gpu_busy_pct": 98.9,
+            "span_minus_busy_ms": 0.002,
+            "tp_sync_ms": 0.0,
+            "idle_gaps_ms": 0.002,
+            "host_outside_gpu_ms": 0.021,
+            "launches_per_step": 12.4
+          },
+          {
+            "raw": "[B70_PROF:inkling-decode] steps=5 tokens=5 (1.00 tok/step) | wall=10.321 ms/step (10.321 ms/tok) | gpu_span=10.273 ms/step | gpu_busy=9.277 ms/step (90.3% of span) | span-busy=0.996 ms/step (tp_sync=0.000 + idle_gaps=0.996) | host_outside_gpu=0.049 ms/step | launches=676.0/step",
+            "tag": "inkling-decode",
+            "steps": 5.0,
+            "tokens": 5.0,
+            "tok_per_step": 1.0,
+            "wall_ms_step": 10.321,
+            "gpu_span_ms_step": 10.273,
+            "gpu_busy_ms_step": 9.277,
+            "gpu_busy_pct": 90.3,
+            "span_minus_busy_ms": 0.996,
+            "tp_sync_ms": 0.0,
+            "idle_gaps_ms": 0.996,
+            "host_outside_gpu_ms": 0.049,
+            "launches_per_step": 676.0
+          },
+          {
+            "raw": "[B70_PROF:inkling-prefill] steps=35 tokens=211 (6.03 tok/step) | wall=20.899 ms/step (3.467 ms/tok) | gpu_span=20.513 ms/step | gpu_busy=19.789 ms/step (96.5% of span) | span-busy=0.725 ms/step (tp_sync=0.000 + idle_gaps=0.725) | host_outside_gpu=0.386 ms/step | launches=964.8/step",
+            "tag": "inkling-prefill",
+            "steps": 35.0,
+            "tokens": 211.0,
+            "tok_per_step": 6.03,
+            "wall_ms_step": 20.899,
+            "gpu_span_ms_step": 20.513,
+            "gpu_busy_ms_step": 19.789,
+            "gpu_busy_pct": 96.5,
+            "span_minus_busy_ms": 0.725,
+            "tp_sync_ms": 0.0,
+            "idle_gaps_ms": 0.725,
+            "host_outside_gpu_ms": 0.386,
+            "launches_per_step": 964.8
+          }
+        ],
+        "top_gaps": [
+          "[B70_PROF:inkling-draft:gaps]   drafter norm+conv -> drafter norm+conv          0.000 ms/step (  0.1/step,    1.81 us avg)",
+          "[B70_PROF:inkling-draft:gaps]   drafter norm+conv -> drafter qkv                0.000 ms/step (  0.0/step,    3.75 us avg)",
+          "[B70_PROF:inkling-draft:gaps]   drafter wo -> drafter norm+conv                 0.000 ms/step (  0.1/step,    0.89 us avg)",
+          "[B70_PROF:inkling-draft:gaps]   drafter gate/up -> drafter gate/up              0.000 ms/step (  0.0/step,    1.25 us avg)",
+          "[B70_PROF:inkling-draft:gaps]   drafter select -> drafter select                0.000 ms/step (  0.0/step,    0.83 us avg)",
+          "[B70_PROF:inkling-draft:gaps]   drafter -> drafter norm+conv                    0.000 ms/step (  0.0/step,    0.52 us avg)"
+        ],
+        "decode_lines": [
+          "DECODE  128 tok in 969.40 ms (131.01 tok/s) [kv=f16, tp=1, slots=1, mtp=7(adapt), steps=39, avg_nd=3.62, tok/step=3.26, accept=88/141 (62.4%), mode=lossless]",
+          "[B70_PROF:inkling-decode] steps=5 tokens=5 (1.00 tok/step) | wall=10.321 ms/step (10.321 ms/tok) | gpu_span=10.273 ms/step | gpu_busy=9.277 ms/step (90.3% of span) | span-busy=0.996 ms/step (tp_sync=0.000 + idle_gaps=0.996) | host_outside_gpu=0.049 ms/step | launches=676.0/step"
+        ],
+        "rc": 0,
+        "wall_total_s": 60.9,
+        "log": "/tmp/w25t_p0_ink_1x_lossless_p1.log"
+      },
+      "q4_s32_wide_bal_p0": {
+        "wide_B": 32,
+        "wide_gen": 32,
+        "wide_ms": 991.88,
+        "wide_agg_tok_s": 1032.38,
+        "wide_ms_per_step": 31.0,
+        "vram_gib": 21.17,
+        "load_s": 11.15,
+        "decode_lines": [
+          "WIDE_DECODE  B=32 gen=32 (1024 tok) in 991.88 ms | 1032.38 agg tok/s | 32.26 tok/s/slot | 31.00 ms/step [kv=q8_0, tp=1, slots=32, ctx=16384, mtp=0]"
+        ],
+        "rc": 1,
+        "wall_total_s": 14.64,
+        "log": "/tmp/w25t_p0_q4_s32_wide_bal_p0.log"
+      },
+      "q4_s32_wide_bal_p1": {
+        "wide_B": 32,
+        "wide_gen": 32,
+        "wide_ms": 1216.04,
+        "wide_agg_tok_s": 842.08,
+        "wide_ms_per_step": 38.0,
+        "vram_gib": 21.17,
+        "load_s": 11.21,
+        "prof_summaries": [
+          {
+            "raw": "[B70_PROF:wide_decode] steps=36 tokens=1152 (32.00 tok/step) | wall=35.399 ms/step (1.106 ms/tok) | gpu_span=34.952 ms/step | gpu_busy=28.706 ms/step (82.1% of span) | span-busy=6.245 ms/step (tp_sync=0.009 + idle_gaps=6.237) | host_outside_gpu=0.447 ms/step | launches=1238.0/step",
+            "tag": "wide_decode",
+            "steps": 36.0,
+            "tokens": 1152.0,
+            "tok_per_step": 32.0,
+            "wall_ms_step": 35.399,
+            "gpu_span_ms_step": 34.952,
+            "gpu_busy_ms_step": 28.706,
+            "gpu_busy_pct": 82.1,
+            "span_minus_busy_ms": 6.245,
+            "tp_sync_ms": 0.009,
+            "idle_gaps_ms": 6.237,
+            "host_outside_gpu_ms": 0.447,
+            "launches_per_step": 1238.0
+          },
+          {
+            "raw": "[B70_PROF:prefill] steps=1 tokens=4 (4.00 tok/step) | wall=11.408 ms/step (2.852 ms/tok) | gpu_span=8.764 ms/step | gpu_busy=8.632 ms/step (98.5% of span) | span-busy=0.132 ms/step (tp_sync=0.009 + idle_gaps=0.123) | host_outside_gpu=2.644 ms/step | launches=666.0/step",
+            "tag": "prefill",
+            "steps": 1.0,
+            "tokens": 4.0,
+            "tok_per_step": 4.0,
+            "wall_ms_step": 11.408,
+            "gpu_span_ms_step": 8.764,
+            "gpu_busy_ms_step": 8.632,
+            "gpu_busy_pct": 98.5,
+            "span_minus_busy_ms": 0.132,
+            "tp_sync_ms": 0.009,
+            "idle_gaps_ms": 0.123,
+            "host_outside_gpu_ms": 2.644,
+            "launches_per_step": 666.0
+          },
+          {
+            "raw": "[B70_PROF:decode] steps=8 tokens=8 (1.00 tok/step) | wall=5.915 ms/step (5.915 ms/tok) | gpu_span=5.875 ms/step | gpu_busy=5.747 ms/step (97.8% of span) | span-busy=0.128 ms/step (tp_sync=0.009 + idle_gaps=0.119) | host_outside_gpu=0.040 ms/step | launches=671.0/step",
+            "tag": "decode",
+            "steps": 8.0,
+            "tokens": 8.0,
+            "tok_per_step": 1.0,
+            "wall_ms_step": 5.915,
+            "gpu_span_ms_step": 5.875,
+            "gpu_busy_ms_step": 5.747,
+            "gpu_busy_pct": 97.8,
+            "span_minus_busy_ms": 0.128,
+            "tp_sync_ms": 0.009,
+            "idle_gaps_ms": 0.119,
+            "host_outside_gpu_ms": 0.04,
+            "launches_per_step": 671.0
+          }
+        ],
+        "top_gaps": [
+          "[B70_PROF:wide_decode:gaps]   embed_init -> wide_rows                         2.430 ms/step (  1.0/step, 2430.15 us avg)",
+          "[B70_PROF:wide_decode:gaps]   gdn_qkv_gate -> gdn_beta_alpha                  1.459 ms/step (  0.1/step, 10506.77 us avg)",
+          "[B70_PROF:wide_decode:gaps]   gdn_qkv_gate -> gdn_qkv_gate                    0.593 ms/step (  0.4/step, 1642.00 us avg)",
+          "[B70_PROF:wide_decode:gaps]   hc_down_inject -> hc_down_inject                0.294 ms/step (  0.1/step, 5286.67 us avg)",
+          "[B70_PROF:wide_decode:gaps]   moe_gate_up -> moe_gate_up                      0.271 ms/step (  0.8/step,  361.63 us avg)",
+          "[B70_PROF:wide_decode:gaps]   moe_router -> moe_router                        0.190 ms/step (  0.0/step, 6840.21 us avg)"
+        ],
+        "decode_lines": [
+          "WIDE_DECODE  B=32 gen=32 (1024 tok) in 1216.04 ms | 842.08 agg tok/s | 26.32 tok/s/slot | 38.00 ms/step [kv=q8_0, tp=1, slots=32, ctx=16384, mtp=0]",
+          "[B70_PROF:wide_decode] steps=36 tokens=1152 (32.00 tok/step) | wall=35.399 ms/step (1.106 ms/tok) | gpu_span=34.952 ms/step | gpu_busy=28.706 ms/step (82.1% of span) | span-busy=6.245 ms/step (tp_sync=0.009 + idle_gaps=6.237) | host_outside_gpu=0.447 ms/step | launches=1238.0/step",
+          "[B70_PROF:decode] steps=8 tokens=8 (1.00 tok/step) | wall=5.915 ms/step (5.915 ms/tok) | gpu_span=5.875 ms/step | gpu_busy=5.747 ms/step (97.8% of span) | span-busy=0.128 ms/step (tp_sync=0.009 + idle_gaps=0.119) | host_outside_gpu=0.040 ms/step | launches=671.0/step"
+        ],
+        "rc": 1,
+        "wall_total_s": 16.1,
+        "log": "/tmp/w25t_p0_q4_s32_wide_bal_p1.log"
+      }
+    },
+    "regime_b": {
+      "dsv41_6x_balanced_p0": {
+        "decode_toks": 6,
+        "decode_ms": 157.11,
+        "decode_tok_s": 31.82,
+        "vram_gib": 165.94,
+        "load_s": 44.92,
+        "decode_lines": [
+          "DECODE  6 tok in 157.11 ms (31.82 tok/s) [kv=f16, tp=6, slots=1, dspark=5, steps=4, tok/step=1.25, accept=1/10 (10.0%), mode=balanced, wire=f32]"
+        ],
+        "rc": 0,
+        "wall_total_s": 46.69,
+        "log": "/tmp/w25t_p0_dsv41_6x_balanced_p0.log"
+      },
+      "dsv41_6x_balanced_p1": {
+        "decode_toks": 6,
+        "decode_ms": 181.84,
+        "decode_tok_s": 27.5,
+        "vram_gib": 165.94,
+        "load_s": 46.24,
+        "dsv_profile_lines": [
+          "[DeepSeek41] block_profile: chunks=5 tokens=48 forward_calls=5 handoff_engram_s=0.045888 hc_norm_s=0.041646 qkv_proj_s=0.166014 commit_src_s=0.002216 select_topk_s=0.016743 mla_attn_s=0.061840 wo_ab_s=0.130495 router_top6_s=0.010779 shexp_s=0.023196 ep_moe_s=0.579264 head_s=0.008059"
+        ],
+        "decode_lines": [
+          "DECODE  6 tok in 181.84 ms (27.50 tok/s) [kv=f16, tp=6, slots=1, dspark=5, steps=4, tok/step=1.25, accept=1/10 (10.0%), mode=balanced, wire=f32]"
+        ],
+        "rc": 0,
+        "wall_total_s": 48.18,
+        "log": "/tmp/w25t_p0_dsv41_6x_balanced_p1.log"
+      },
+      "dsv41_6x_lossless_p0": {
+        "decode_toks": 6,
+        "decode_ms": 271.41,
+        "decode_tok_s": 18.42,
+        "vram_gib": 165.94,
+        "load_s": 44.77,
+        "decode_lines": [
+          "DECODE  6 tok in 271.41 ms (18.42 tok/s) [kv=f16, tp=6, slots=1, dspark=5, steps=4, tok/step=1.25, accept=1/5 (20.0%), mode=lossless, wire=f32]"
+        ],
+        "rc": 0,
+        "wall_total_s": 46.54,
+        "log": "/tmp/w25t_p0_dsv41_6x_lossless_p0.log"
+      },
+      "dsv41_6x_lossless_p1": {
+        "decode_toks": 6,
+        "decode_ms": 290.95,
+        "decode_tok_s": 17.19,
+        "vram_gib": 165.94,
+        "load_s": 45.0,
+        "dsv_profile_lines": [
+          "[DeepSeek41] block_profile: chunks=5 tokens=43 forward_calls=5 handoff_engram_s=0.127112 hc_norm_s=0.035681 qkv_proj_s=0.202551 commit_src_s=0.018531 select_topk_s=0.017101 mla_attn_s=0.009051 wo_ab_s=0.074337 router_top6_s=0.013648 shexp_s=0.040415 ep_moe_s=0.398090 head_s=0.069269"
+        ],
+        "decode_lines": [
+          "DECODE  6 tok in 290.95 ms (17.19 tok/s) [kv=f16, tp=6, slots=1, dspark=5, steps=4, tok/step=1.25, accept=1/5 (20.0%), mode=lossless, wire=f32]"
+        ],
+        "rc": 0,
+        "wall_total_s": 46.85,
+        "log": "/tmp/w25t_p0_dsv41_6x_lossless_p1.log"
+      }
+    },
+    "regime_c": {
+      "elf_sections_ge_1mib": [
+        {
+          "name": ".text",
+          "type": "PROGBITS",
+          "mib": 13.52
+        },
+        {
+          "name": ".rodata",
+          "type": "PROGBITS",
+          "mib": 5.33
+        },
+        {
+          "name": "__CLANG_OFFLOAD_BUNDLE__sycl-spir64_gen",
+          "type": "PROGBITS",
+          "mib": 171.44
+        },
+        {
+          "name": ".eh_frame",
+          "type": "PROGBITS",
+          "mib": 1.32
+        },
+        {
+          "name": ".tgtsym",
+          "type": "PROGBITS",
+          "mib": 2.1
+        },
+        {
+          "name": ".symtab",
+          "type": "SYMTAB",
+          "mib": 2.29
+        },
+        {
+          "name": ".strtab",
+          "type": "STRTAB",
+          "mib": 9.44
+        }
+      ],
+      "binary_mib": 206.4,
+      "build_artifacts_mib": {
+        "/tmp/b70-engine-build/obj/mla_moe_tu.o": 67.85,
+        "/tmp/b70-engine-build/obj/mla_tap_tu.o": 64.21,
+        "/tmp/b70-engine-build/obj/qwen4_tu.o": 49.25,
+        "/tmp/b70-engine-build/obj/qwen35_tu.o": 32.88,
+        "/tmp/b70-engine-build/obj/muse_tu.o": 26.86,
+        "/tmp/b70-engine-build/obj/other_models_tu.o": 25.9,
+        "/tmp/b70-engine-build/obj/lfm3_tu.o": 23.02,
+        "/tmp/b70-engine-build/obj/mver3_tu.o": 19.28,
+        "/tmp/b70-engine-build/obj/inkling2_tu.o": 14.1,
+        "/tmp/b70-engine-build/obj/b70_engine_main.o": 1.77
+      },
+      "print_dispatch_1x_s": 0.018,
+      "q4_1x_s32_bal_mem": {
+        "pid": 819807,
+        "VmSize_mib": 12642125.8,
+        "VmHWM_mib": 857.74,
+        "VmRSS_mib": 388.3,
+        "RssAnon_mib": 227.3,
+        "RssFile_mib": 161.0,
+        "Pss_mib": 385.72,
+        "Shared_Clean_mib": 2.87,
+        "Shared_Dirty_mib": 0.0,
+        "Private_Dirty_mib": 227.3,
+        "Anonymous_mib": 227.3,
+        "ready_s": 11.65
+      },
+      "q4_6x1_s32_bal_mem": {
+        "ready": true,
+        "ready_s": 51.63,
+        "n_replicas": 6,
+        "total_VmRSS_mib": 2048.0,
+        "total_Pss_mib": 1242.4,
+        "total_RssAnon_mib": 1083.2,
+        "total_RssFile_mib": 964.8,
+        "replicas": [
+          {
+            "pid": 820694,
+            "VmSize_mib": 12642090.27,
+            "VmHWM_mib": 815.64,
+            "VmRSS_mib": 344.5,
+            "RssAnon_mib": 184.11,
+            "RssFile_mib": 160.39,
+            "Pss_mib": 210.59,
+            "Shared_Clean_mib": 160.31,
+            "Shared_Dirty_mib": 0.0,
+            "Private_Dirty_mib": 184.11,
+            "Anonymous_mib": 184.11
+          },
+          {
+            "pid": 820695,
+            "VmSize_mib": 12642074.99,
+            "VmHWM_mib": 807.1,
+            "VmRSS_mib": 338.25,
+            "RssAnon_mib": 177.77,
+            "RssFile_mib": 160.48,
+            "Pss_mib": 204.24,
+            "Shared_Clean_mib": 160.43,
+            "Shared_Dirty_mib": 0.0,
+            "Private_Dirty_mib": 177.77,
+            "Anonymous_mib": 177.77
+          },
+          {
+            "pid": 822456,
+            "VmSize_mib": 12642011.93,
+            "VmHWM_mib": 807.66,
+            "VmRSS_mib": 338.75,
+            "RssAnon_mib": 177.75,
+            "RssFile_mib": 161.0,
+            "Pss_mib": 204.32,
+            "Shared_Clean_mib": 160.95,
+            "Shared_Dirty_mib": 0.0,
+            "Private_Dirty_mib": 177.75,
+            "Anonymous_mib": 177.75
+          },
+          {
+            "pid": 822458,
+            "VmSize_mib": 12642076.6,
+            "VmHWM_mib": 808.18,
+            "VmRSS_mib": 338.81,
+            "RssAnon_mib": 177.81,
+            "RssFile_mib": 161.0,
+            "Pss_mib": 204.38,
+            "Shared_Clean_mib": 160.95,
+            "Shared_Dirty_mib": 0.0,
+            "Private_Dirty_mib": 177.81,
+            "Anonymous_mib": 177.81
+          },
+          {
+            "pid": 824221,
+            "VmSize_mib": 12642089.05,
+            "VmHWM_mib": 810.32,
+            "VmRSS_mib": 343.87,
+            "RssAnon_mib": 182.88,
+            "RssFile_mib": 160.98,
+            "Pss_mib": 209.46,
+            "Shared_Clean_mib": 160.93,
+            "Shared_Dirty_mib": 0.0,
+            "Private_Dirty_mib": 182.88,
+            "Anonymous_mib": 182.88
+          },
+          {
+            "pid": 824223,
+            "VmSize_mib": 12642081.55,
+            "VmHWM_mib": 810.57,
+            "VmRSS_mib": 343.85,
+            "RssAnon_mib": 182.88,
+            "RssFile_mib": 160.97,
+            "Pss_mib": 209.44,
+            "Shared_Clean_mib": 160.92,
+            "Shared_Dirty_mib": 0.0,
+            "Private_Dirty_mib": 182.88,
+            "Anonymous_mib": 182.88
+          }
+        ]
+      }
+    },
+    "journal_start_utc": "2026-12-22 05:07:01",
+    "total_new_gpu_faults": 0
+  },
+  "audits": {
+    "track_a_carbon_pro": {
+      "id": "9b719abd-c7e7-4d09-b191-63cff1a98aa3",
+      "verdict": "ISSUES_FOUND_FIXED",
+      "p0": 0,
+      "p1": 1,
+      "p1_fixed": "ze_group_size_t / decltype(&zeCommandListAppendLaunchKernelWithArguments)",
+      "p2": 8
+    },
+    "track_b_carbon_pro": {
+      "id": "441b9b7b-46d6-4576-93ee-99cd0f161658",
+      "verdict": "CLEAN_WITH_P2",
+      "p0": 0,
+      "p1": 0,
+      "p2": 6
+    }
+  },
+  "track_a_phase1": {
+    "author": "Claude Opus 5.6 high (5-for-5)",
+    "files": [
+      "arcane/include/runtime/l0_kernel_dispatch.hpp",
+      "arcane/tests/test_w25t_l0_kernel_dispatch_cpu.cpp"
+    ],
+    "spec_corrections": [
+      "zeCommandListAppendLaunchKernelWithArguments is NOT stateless (overwrites kernel args; confirmed live on Card 4)",
+      "Real build log APIs are zeModuleBuildLogGetString and zeModuleBuildLogDestroy"
+    ],
+    "verdicts": {
+      "1A_launch_overhead": "GO_HOST_COST_ONLY (1.860->1.314 us NEO 1.42x, 1.736->1.206 us sys 1.44x; 0.24 us free via SYCL nd_launch)",
+      "1B_zebin_sidecar": "GO_FOUNDATION_NEUTRAL_WALL (ocloc 0.15-0.31s, .zebin load 0.29ms vs SPIR-V 42.8-159.3ms, 0-ULP, 0 spill, 0.993x NEO wall)",
+      "1C_6thread_single_card": "NO_GO_FOR_UR_BYPASS_CLAIM (6t L0 679k/s vs SYCL 418k/s, 6 procs L0 1908k/s vs SYCL 1665k/s; driver-internal lock below UR)"
+    }
+  },
+  "track_b_phase2": {
+    "author": "Codex Astra 6.3 high",
+    "files": [
+      "arcane/include/runtime/l0_replay_graph.hpp",
+      "arcane/tests/test_w25t_l0_replay_graph_cpu.cpp"
+    ],
+    "driver_matrix": {
+      "immediate_append_exp_1_0": {
+        "neo": true,
+        "sys": true,
+        "lookup": "ZeDynLoader"
+      },
+      "mutable_command_list_1_1": {
+        "neo": true,
+        "sys": true,
+        "flags": "0x7f",
+        "lookup": "ZeDynLoader"
+      },
+      "record_replay_graph_1_0": {
+        "neo": true,
+        "sys": true,
+        "lookup": "zeDriverGetExtensionFunctionAddress"
+      }
+    },
+    "parity": "0-ULP across 20/80/200/600 kernels x 1/5/15 us x 64 steps (6144 comparisons/cell, 768 timed runs)",
+    "neo_600x1us": {
+      "sycl_submit_us": 1120.3,
+      "sycl_ms": 72.28,
+      "direct_l0_x": 1.3742,
+      "closed_cl_x": 1.8584,
+      "closed_submit_us": 13.5,
+      "mutable_cl_x": 1.5562,
+      "mutable_submit_us": 125.4,
+      "graph_x": 1.8292,
+      "graph_submit_us": 12.9
+    },
+    "sys_600x1us": {
+      "sycl_submit_us": 1166.7,
+      "sycl_ms": 77.6,
+      "direct_l0_x": 1.5267,
+      "closed_cl_x": 1.3284,
+      "closed_submit_us": 93.0,
+      "mutable_cl_x": 1.1969,
+      "mutable_submit_us": 186.2,
+      "graph_x": 1.368,
+      "graph_submit_us": 81.3
+    },
+    "verdict": "GO_GATED_LONG_LAUNCH_BOUND_CHAINS / NO_GO_BLANKET_DEFAULT_OR_MUTABLE_FIRST"
+  },
+  "wave25u_ranked_recommendations": [
+    "1. 4x B70 TP=4 tp_sync=1.72 ms/step (29% of step) + 1x idle_gaps + multi-card 1C (1 card/thread)",
+    "2. Phase 3 per-family .zebin packs (decouple 171.44 MiB / 83.1% offload bundle for 6x1 VmRSS/VmHWM & startup)",
+    "3. Gated Phase 2 trial (L0ExecutableGraph / closed CL + StepParams*) on real <3 us launch-bound chains",
+    "4. Use L0ZebinModule + ocloc (0.15-0.31s) for fast Card-4/5 kernel iteration"
+  ]
+}
