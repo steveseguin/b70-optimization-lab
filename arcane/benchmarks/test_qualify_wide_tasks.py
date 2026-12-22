@@ -2,6 +2,7 @@
 """Offline tests. No engine binary, external network or GPU required."""
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -257,7 +259,7 @@ def stub():
             self.end_headers()
             for part in (answer[:1], answer[1:]):
                 self.wfile.write(b"data: " + json.dumps({"choices":[{"delta":{"content":part}}]}).encode()+b"\n\n")
-            self.wfile.write(b'data: {"choices":[],"usage":{"completion_tokens":2,"prompt_tokens":500}}\n\ndata: [DONE]\n\n')
+            self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":2,"prompt_tokens":500,"total_tokens":502,"prompt_tokens_details":{"cached_tokens":0}}}\n\ndata: [DONE]\n\n')
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as httpd:
         thread = threading.Thread(target=httpd.serve_forever)
@@ -267,6 +269,71 @@ def stub():
         finally:
             httpd.shutdown()
             thread.join(2)
+
+
+class DeliveryReceipt(unittest.TestCase):
+    CONTENT = {"choices": [{"delta": {"content": "RX12345678"}}]}
+    TERMINAL = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+    USAGE = {"prompt_tokens": 100, "completion_tokens": 2, "total_tokens": 102,
+             "prompt_tokens_details": {"cached_tokens": 0}}
+
+    def read(self, events, done=True):
+        wire = b"".join(b"data: " + json.dumps(ev).encode() + b"\n\n" for ev in events)
+        if done:
+            wire += b"data: [DONE]\n\n"
+        task = q.Task("retrieval-0", "retrieval", "", "RX12345678")
+        with patch.object(q, "request", return_value=io.BytesIO(wire)):
+            return q.complete("http://offline", "A", task, {}, 2, time.monotonic())
+
+    def test_valid_terminal_and_usage(self):
+        for cached in (0, 100):
+            usage = dict(self.USAGE, prompt_tokens_details={"cached_tokens": cached})
+            for events in ([self.CONTENT, dict(self.TERMINAL, usage=usage)],
+                           [self.CONTENT, self.TERMINAL, {"choices": [], "usage": usage}]):
+                with self.subTest(cached=cached, events=events):
+                    row = self.read(events)
+                    self.assertEqual(row["text"], "RX12345678")
+                    self.assertEqual(row["finish"], "stop")
+                    self.assertEqual(row["cached_tokens"], cached)
+                    self.assertEqual(row["prompt_tokens"], 100)
+                    self.assertEqual(row["output_tokens"], 2)
+
+    def test_unknown_and_invalid_cache_counts_are_not_zero(self):
+        missing = {k: v for k, v in self.USAGE.items() if k != "prompt_tokens_details"}
+        for usage in [missing, *[dict(self.USAGE, prompt_tokens_details=details)
+                                  for details in (None, {}, [], {"cached_tokens": None},
+                                                  {"cached_tokens": False}, {"cached_tokens": "0"},
+                                                  {"cached_tokens": -1}, {"cached_tokens": 101})]]:
+            with self.subTest(usage=usage), self.assertRaisesRegex(ValueError, "cached tokens"):
+                self.read([self.CONTENT, dict(self.TERMINAL, usage=usage)])
+
+    def test_reported_counts_must_be_integers_and_consistent(self):
+        missing_total = {k: v for k, v in self.USAGE.items() if k != "total_tokens"}
+        for usage in [missing_total, *[dict(self.USAGE, **bad) for bad in
+                                       ({"prompt_tokens": 0}, {"prompt_tokens": -1},
+                                        {"prompt_tokens": True}, {"prompt_tokens": "100"},
+                                        {"completion_tokens": 0}, {"completion_tokens": 2.0},
+                                        {"completion_tokens": False}, {"total_tokens": 101})]]:
+            with self.subTest(usage=usage), self.assertRaisesRegex(ValueError, "token totals"):
+                self.read([self.CONTENT, dict(self.TERMINAL, usage=usage)])
+
+    def test_missing_duplicate_or_bad_terminal_and_error_events_rejected(self):
+        valid = dict(self.TERMINAL, usage=self.USAGE)
+        cases = [
+            ([self.CONTENT, {"usage": self.USAGE, "choices": []}], "terminal"),
+            ([self.CONTENT, self.TERMINAL, self.TERMINAL, {"usage": self.USAGE}], "second finish"),
+            ([self.CONTENT, {"choices": [{"delta": {}, "finish_reason": "error"}], "usage": self.USAGE}], "finish reason"),
+            ([self.CONTENT, valid, self.CONTENT], "after terminal"),
+            ([self.CONTENT, valid, {"error": {"message": "worker lost"}}], "SSE error"),
+            ([self.CONTENT, valid, {"usage": self.USAGE}], "duplicate usage"),
+            ([self.CONTENT, self.TERMINAL], "timing/usage"),
+            ([self.CONTENT], "missing finish reason"),
+        ]
+        for events, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.read(events)
+        with self.assertRaisesRegex(ValueError, "truncated SSE"):
+            self.read([self.CONTENT, valid], done=False)
 
 
 class Offline(unittest.TestCase):
