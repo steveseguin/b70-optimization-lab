@@ -5202,6 +5202,7 @@ class EngineWorker:
     broken = False
     _drain_deadline: float | None = None
     _drain_timeout = _DEFAULT_DRAIN_TIMEOUT
+    _engine_read_idle_timeout = 0.0  # Off by default; long prefill may be silent.
     _startup_cancel: threading.Event | None = None
     _pipe_readers: _PipeReaders | None = None
     _pipe_tail: bytes | None = b""
@@ -5241,10 +5242,14 @@ class EngineWorker:
         xeh: str | None = None,
         prefill_borrow: bool | None = None,
         extra_env: Mapping[str, str] | None = None,
+        engine_read_idle_timeout: float = 0.0,
     ):
         if not math.isfinite(drain_timeout) or drain_timeout <= 0:
             raise ValueError("--drain-timeout must be finite and greater than zero")
         self._drain_timeout = drain_timeout
+        if not math.isfinite(engine_read_idle_timeout) or engine_read_idle_timeout < 0:
+            raise ValueError("--engine-read-idle-timeout must be finite and nonnegative")
+        self._engine_read_idle_timeout = engine_read_idle_timeout
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
         if slots < 1 or slots > 64:
@@ -5528,6 +5533,28 @@ class EngineWorker:
                 raise self._pipe_error("b70_engine stdin closed")
             total += written
 
+    def _read_idle_limit(self) -> float | None:
+        # Only a ready worker, outside recovery: the operator chooses a silence
+        # budget that exceeds legitimate cold prefill/tokenizer/checkpoint waits.
+        if self._drain_deadline is None and self._startup_cancel is None and getattr(self, "ready", False):
+            return self._engine_read_idle_timeout or None
+        return None
+
+    def _retire_read_idle_locked(self) -> WorkerPipeError:
+        # A live child that never answers a normal read is not yet "retired".
+        # Fail the untagged transaction under its lock and reap the child so
+        # queued requests cannot consume its late reply. The existing optional
+        # all-replicas-retired exit can now hand recovery to the supervisor.
+        error = self._pipe_error("Engine read idle timeout, worker needs restart")
+        print(f"[universal_server] ERROR {error}", file=sys.stderr, flush=True)
+        if getattr(self, "proc", None) is not None:
+            try:
+                self._close_locked(abort=True)
+            except Exception as cleanup:
+                print(f"[universal_server] ERROR failed to close retired worker ({type(cleanup).__name__})",
+                      file=sys.stderr, flush=True)
+        return error
+
     def _read_threaded_pipe(self, size: int) -> bytes:
         # Start lazily under the transaction lock (or during construction).
         # Keep the same reader across startup, generation and recovery.
@@ -5536,7 +5563,8 @@ class EngineWorker:
             self._pipe_readers.start(self._out_fd)
         while True:
             _check_startup(self._startup_cancel)
-            timeout = None
+            idle_limit = self._read_idle_limit()
+            timeout = idle_limit
             if self._drain_deadline is not None:
                 timeout = self._drain_deadline - time.monotonic()
                 if timeout <= 0:
@@ -5550,6 +5578,8 @@ class EngineWorker:
             except queue.Empty:
                 if self._startup_cancel is not None:
                     continue
+                if idle_limit is not None:
+                    raise self._retire_read_idle_locked() from None
                 raise TimeoutError("Engine drain timed out") from None
             _check_startup(self._startup_cancel)
             if isinstance(chunk, Exception):
@@ -5571,16 +5601,20 @@ class EngineWorker:
                 while not sel.select(0.2):
                     _check_startup(self._startup_cancel)
                 _check_startup(self._startup_cancel)
-        # Only recovery is timed. A partial line must not bypass the drain deadline.
-        if self._drain_deadline is not None:
+        # Recovery has an absolute deadline; normal reads may opt into a
+        # separate per-read silence limit, but startup is still untimed.
+        idle_limit = self._read_idle_limit()
+        if self._drain_deadline is not None or idle_limit is not None:
             try:
                 with selectors.DefaultSelector() as sel:
                     sel.register(self._out_fd, selectors.EVENT_READ)
-                    left = self._drain_deadline - time.monotonic()
+                    left = self._drain_deadline - time.monotonic() if self._drain_deadline is not None else idle_limit
                     readable = left > 0 and sel.select(left)
             except OSError as exc:
                 raise self._pipe_error("b70_engine stdout wait failed") from exc
             if not readable:
+                if idle_limit is not None:
+                    raise self._retire_read_idle_locked()
                 raise TimeoutError("Engine drain timed out")
         try:
             return os.read(self._out_fd, size)
@@ -5589,7 +5623,7 @@ class EngineWorker:
 
     def _read_pipe(self, size: int) -> bytes:
         # A process-free caller can supply synchronous reads until it needs a timed wait.
-        timed = self._startup_cancel is not None or self._drain_deadline is not None
+        timed = self._startup_cancel is not None or self._drain_deadline is not None or self._read_idle_limit() is not None
         if self._pipe_readers is not None or (_use_non_select_pipes() and (hasattr(self, "proc") or timed)):
             chunk = self._read_threaded_pipe(size)
         else:
@@ -7159,6 +7193,7 @@ def _spawn_replicas(
     xeh: str | None = None,
     prefill_borrow: bool | None = None,
     expected_arch: str = "",
+    engine_read_idle_timeout: float = 0.0,
 ) -> ReplicaPool:
     default_env = _multi_replica_default_env(len(card_groups), slots, os.environ)
     if default_env:
@@ -7207,6 +7242,7 @@ def _spawn_replicas(
             prefix_cache_dir=prefix_cache_dir,
             prefix_cache_max_bytes=prefix_cache_max_bytes,
             drain_timeout=drain_timeout,
+            engine_read_idle_timeout=engine_read_idle_timeout,
             **({"extra_env": default_env} if default_env else {}),
         )
         try:
@@ -8316,6 +8352,16 @@ def _drain_seconds(value: str) -> float:
     return seconds
 
 
+def _engine_read_idle_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a number of seconds") from None
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("must be finite and nonnegative (0 disables)")
+    return seconds
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine (native GGUF tokenizer)")
     ap.add_argument("--engine-bin", required=True)
@@ -8342,6 +8388,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     default=os.environ.get("B70_SERVER_DRAIN_TIMEOUT", _DEFAULT_DRAIN_TIMEOUT),
                     help="Time allowed to drain and reset a failed request "
                          "(B70_SERVER_DRAIN_TIMEOUT, default %(default)s seconds)")
+    ap.add_argument("--engine-read-idle-timeout", type=_engine_read_idle_seconds, metavar="SECONDS",
+                    default=os.environ.get("B70_SERVER_ENGINE_READ_IDLE_TIMEOUT", 0.0),
+                    help="Retire a ready worker after this many seconds waiting for stdout bytes, "
+                         "outside recovery (B70_SERVER_ENGINE_READ_IDLE_TIMEOUT; 0 disables; "
+                         "set above the longest legitimate silent prefill)")
     ap.add_argument(
         "--replica-cards",
         default="",
@@ -10521,6 +10572,7 @@ def main(argv: list[str] | None = None) -> int:
             prefix_cache_dir=args.prefix_cache_dir,
             prefix_cache_max_bytes=args.prefix_cache_max_bytes,
             drain_timeout=args.drain_timeout,
+            engine_read_idle_timeout=args.engine_read_idle_timeout,
         )
         _register_close(resources, "replica pool", pool.close)
         _check_startup(stop)

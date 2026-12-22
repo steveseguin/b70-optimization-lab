@@ -1,5 +1,7 @@
 """Exercise the native Windows pipe path with real Python children on any host."""
 import io
+import contextlib
+import os
 import subprocess
 import sys
 import textwrap
@@ -276,6 +278,174 @@ class WindowsPipeServingTest(unittest.TestCase):
             server._video_pipe(self.command("raise SystemExit(3)"), io.BytesIO(), 10)
         self.assert_reaped(2)
 
+
+
+class EngineReadIdleTimeoutTest(unittest.TestCase):
+    """Real children, no model or GPU; drive both direct and threaded readers."""
+
+    @staticmethod
+    def modes():
+        return [True] if os.name == "nt" else [False, True]
+
+    def worker(self, script, threaded, timeout=0.0):
+        popen = subprocess.Popen
+        def launch(_command, **kwargs):
+            return popen([sys.executable, "-B", "-u", "-c", textwrap.dedent(script)], **kwargs)
+        with patch.object(server.subprocess, "Popen", side_effect=launch):
+            worker = server.EngineWorker("fixture-engine", None, 0, "", "fixture.gguf", 256, "f16",
+                                         engine_read_idle_timeout=timeout)
+        def cleanup():
+            if worker.proc.poll() is None:
+                worker.proc.kill()
+                worker.proc.wait(timeout=3)
+            worker.close()
+        self.addCleanup(cleanup)
+        return worker
+
+    def test_idle_config_default_env_override_and_invalid_values(self):
+        args = ["--engine-bin", "fake", "--model", "fake.gguf"]
+        key = "B70_SERVER_ENGINE_READ_IDLE_TIMEOUT"
+        with patch.dict(os.environ):
+            os.environ.pop(key, None)
+            self.assertEqual(server.build_arg_parser().parse_args(args).engine_read_idle_timeout, 0.0)
+            os.environ[key] = "120.5"
+            self.assertEqual(server.build_arg_parser().parse_args(args).engine_read_idle_timeout, 120.5)
+            self.assertEqual(server.build_arg_parser().parse_args(
+                args + ["--engine-read-idle-timeout", "0"]).engine_read_idle_timeout, 0.0)
+            for bad in ("", "-1", "nan", "inf", "bad"):
+                with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        server.build_arg_parser().parse_args(args + ["--engine-read-idle-timeout=" + bad])
+                    os.environ[key] = bad
+                    with self.assertRaises(SystemExit):
+                        server.build_arg_parser().parse_args(args)
+
+    def test_silent_prefill_retires_live_child_without_client_abort(self):
+        script = """
+            import sys, time
+            print("@@READY slots=1", flush=True)
+            assert sys.stdin.readline().strip() == "R"
+            print("@@OK", flush=True)
+            assert sys.stdin.readline().startswith("F ")
+            time.sleep(10)
+        """
+        for threaded in self.modes():
+            with self.subTest(threaded=threaded), patch.object(server, "_FORCE_NON_SELECT_PIPES", threaded):
+                worker = self.worker(script, threaded, timeout=0.3)
+                pool = server.ReplicaPool([server.ReplicaWorker(0, "0", worker, None)])
+                start = time.monotonic()
+                with self.assertRaisesRegex(server.WorkerPipeError, "Engine read idle timeout"):
+                    worker.generate_with_reason([7], 2, [], lambda _: None)
+                self.assertLess(time.monotonic() - start, 3.0)
+                self.assertTrue(worker.broken)
+                self.assertFalse(worker.ready)
+                self.assertIsNotNone(worker.proc.returncode)
+                self.assertTrue(pool.all_retired())
+                with self.assertRaises(server.WorkerPipeError):
+                    worker.encode_text("later request")
+
+    def test_silent_decode_releases_queued_request_and_does_not_drain(self):
+        script = """
+            import sys, time
+            print("@@READY slots=1", flush=True)
+            assert sys.stdin.readline().strip() == "R"
+            print("@@OK", flush=True)
+            assert sys.stdin.readline().startswith("F ")
+            print("@@FED 1", flush=True)
+            assert sys.stdin.readline().startswith("G ")
+            print("@@TOK 11", flush=True)
+            time.sleep(10)
+        """
+        for threaded in self.modes():
+            with self.subTest(threaded=threaded), patch.object(server, "_FORCE_NON_SELECT_PIPES", threaded):
+                worker = self.worker(script, threaded, timeout=0.3)
+                worker._drain_timeout = 5.0
+                token = threading.Event()
+                failures = {}
+                def run_generation():
+                    try:
+                        worker.generate_with_reason([7], 2, [], lambda _: token.set())
+                    except BaseException as error:
+                        failures["generation"] = error
+                def run_encode():
+                    try:
+                        worker.encode_text("queued")
+                    except BaseException as error:
+                        failures["queued"] = error
+                a = threading.Thread(target=run_generation, daemon=True)
+                b = threading.Thread(target=run_encode, daemon=True)
+                a.start()
+                try:
+                    self.assertTrue(token.wait(2))
+                    b.start()
+                    a.join(3)
+                    b.join(3)
+                    self.assertFalse(a.is_alive())
+                    self.assertFalse(b.is_alive())
+                    self.assertIsInstance(failures.get("generation"), server.WorkerPipeError)
+                    self.assertIn("Engine read idle timeout", str(failures["generation"]))
+                    self.assertIsInstance(failures.get("queued"), server.WorkerPipeError)
+                    self.assertIsNotNone(worker.proc.returncode)
+                    self.assertIsNone(worker._drain_deadline)
+                    self.assertEqual(worker.recovery_resets, 0)
+                finally:
+                    if worker.proc.poll() is None:
+                        worker.proc.kill()
+                        worker.proc.wait(timeout=3)
+                    a.join(3)
+                    if b.ident is not None:
+                        b.join(3)
+
+    def test_startup_exempt_and_each_read_has_a_fresh_idle_budget(self):
+        script = """
+            import sys, time
+            time.sleep(0.65)
+            print("@@READY slots=1", flush=True)
+            assert sys.stdin.readline().strip() == "R"
+            print("@@OK", flush=True)
+            assert sys.stdin.readline().startswith("F ")
+            print("@@FED 1", flush=True)
+            assert sys.stdin.readline().startswith("G ")
+            for i in range(6):
+                time.sleep(0.12)
+                print(f"@@TOK {10+i}", flush=True)
+            print("@@DONE 6 0", flush=True)
+            assert sys.stdin.readline().strip() == "Q"
+        """
+        for threaded in self.modes():
+            for timeout in (0.0, 0.5):
+                with self.subTest(threaded=threaded, timeout=timeout), patch.object(
+                        server, "_FORCE_NON_SELECT_PIPES", threaded):
+                    worker = self.worker(script, threaded, timeout=timeout)
+                    worker._drain_timeout = 0.01
+                    tokens = []
+                    self.assertEqual(worker.generate_with_reason([7], 6, [], tokens.append), (6, "length"))
+                    self.assertEqual(tokens, list(range(10, 16)))
+                    self.assertFalse(worker.broken)
+                    worker.close()
+                    self.assertEqual(worker.proc.returncode, 0)
+
+    def test_recovery_uses_its_own_deadline_not_normal_read_limit(self):
+        script = """
+            import sys, time
+            print("@@READY slots=1", flush=True)
+            time.sleep(0.55)
+            print("@@DONE 1 0", flush=True)
+            assert sys.stdin.readline().strip() == "R"
+            print("@@OK", flush=True)
+            assert sys.stdin.readline().strip() == "Q"
+        """
+        for threaded in self.modes():
+            with self.subTest(threaded=threaded), patch.object(server, "_FORCE_NON_SELECT_PIPES", threaded):
+                worker = self.worker(script, threaded, timeout=0.2)
+                worker._drain_timeout = 3.0
+                with worker.lock:
+                    worker._recover_request(g_pending=True)
+                self.assertEqual(worker.recovery_resets, 1)
+                self.assertFalse(worker.broken)
+                self.assertIsNone(worker._drain_deadline)
+                worker.close()
+                self.assertEqual(worker.proc.returncode, 0)
 
 if __name__ == "__main__":
     unittest.main()
