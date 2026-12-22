@@ -715,7 +715,9 @@ def compare(runs, args, exact):
             scores["paired"] = paired(*({k: not v["error"] for k, v in rows.items()} for rows in (a, b)))
             mock = bool(getattr(args, "mock_url", None))
             for key in a:
-                fields = ("request_sha256",) if mock else ("request_sha256", "input_ids_sha256")
+                fields = ("request_sha256",)
+                if not mock or any(row.get("input_ids_sha256") is not None for row in (a[key], b[key])):
+                    fields += ("input_ids_sha256",)
                 for field in fields:
                     for row in (a[key], b[key]):
                         value = row.get(field)
@@ -728,6 +730,7 @@ def compare(runs, args, exact):
             if exact:
                 if mock:
                     scores["exact_token_id_check"] = "SKIPPED mock endpoint; no native token-ID evidence"
+                    scores["mock_visible_mismatches"] = [k for k in a if a[k]["text"] != b[k]["text"]]
                 else:
                     for key in a:
                         for row in (a[key], b[key]):
@@ -937,6 +940,8 @@ def save(args, report):
             mismatches = c["scores"]["all"].get("exact_mismatches")
             lines.append(f"- Exact token-ID check: {status}" +
                          (f"; {len(mismatches)} mismatched requests." if mismatches is not None else "."))
+            if "mock_visible_mismatches" in c["scores"]["all"]:
+                lines.append(f"- Mock visible-text differences: {len(c['scores']['all']['mock_visible_mismatches'])}; diagnostic only.")
         if "paired" in c["scores"]["all"]:
             lines += ["", "|Family|Both pass|A only|B only|Both fail|McNemar p|", "|---|---|---|---|---|---|"]
             for family, stats in c["scores"].items():

@@ -129,6 +129,13 @@ class ExactEvidence(unittest.TestCase):
         self.assertEqual(score["paired"]["both_pass"], 1)
         self.assertIn("SKIPPED mock", score["exact_token_id_check"])
         self.assertNotIn("exact_mismatches", score)
+        self.assertEqual(score["mock_visible_mismatches"], [])
+        runs[1]["rows"][0]["text"] = "8"
+        score = q.compare(runs, self.args(mock=True), True)["all"]
+        self.assertEqual(score["mock_visible_mismatches"], [(2, "x")])
+        runs[0]["rows"][0]["input_ids_sha256"] = q.digest([1, 2, 3])
+        with self.assertRaisesRegex(ValueError, "input_ids_sha256"):
+            q.compare(runs, self.args(mock=True), True)
 
 
 class Statistics(unittest.TestCase):
