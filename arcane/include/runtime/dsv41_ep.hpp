@@ -25,7 +25,7 @@
 //   B70_DSV41_EP_PREPACK_META=0 prepares peer metadata after the phase and activation waits.
 //   B70_DSV41_EP_EARLY_SLOTMAP=0 uploads large direct slot maps after the experts.
 //   B70_DSV41_EP_SLOTMAP192=1 passes 97..192 slots as an inline 192-slot map instead of a pageable upload (default 0).
-//   B70_DSV41_EP6_PARALLEL_DISPATCH=0 disables the prepared all-P2P rank workers (default on).
+//   B70_DSV41_EP6_PARALLEL_DISPATCH=1 enables the prepared all-P2P rank workers (default 0; unprofiled W32 decode regressed 0.9904x in Wave-25R).
 //   B70_DSV41_EP_PARALLEL_PULL=0 pairs each pull with its local expert submission in sequential dispatch.
 //   B70_DSV41_EP_PREFILL_PEER_FIRST=0 disables peer-first sequential prepared dispatch at M >= 128
 //   unless B70_DSV41_EP_PEER_FIRST=1 explicitly requests it at every M.
@@ -3540,7 +3540,7 @@ private:
     const bool overlap_ = env_flag_on_default_true("B70_DSV41_EP_OVERLAP");
     // The graph's hits histogram accumulates non-atomic phase totals across ranks.
     // EP profiling is separate and accumulated here on the caller after joining.
-    bool parallel_dispatch_ = overlap_ && env_flag_on_default_true("B70_DSV41_EP6_PARALLEL_DISPATCH") &&
+    bool parallel_dispatch_ = overlap_ && env_flag("B70_DSV41_EP6_PARALLEL_DISPATCH", false) &&
                               !env_flag("B70_DSV41_HITS_HIST", false);
     EpRankWorkerPool rank_pool_;
     const bool prepack_meta_ = env_flag_on_default_true("B70_DSV41_EP_PREPACK_META");

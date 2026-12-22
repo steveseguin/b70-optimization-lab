@@ -1373,6 +1373,9 @@ class DeepSeek41Graph final : public ModelGraph {
         // 64 local experts each on EP6 (Wave-22U: target_experts(r), or the Tier-0 subset when offloading);
         // gate / up / down types are independent per block
         DevWeight gate, up, down;
+        // Wave-25R: every MXFP4 tensor of this bank holds the striped layout (repack_mxfp4_striped_inplace), else raw
+        // GGML rows. Set by sync_moe_xmx_layout for resident banks (Tier-0 and probation slots); staged banks stay raw.
+        bool mxfp4_striped = false;
     };
     struct Block {
         int il = 0, owner = 0, ratio = 0, kv_src = -1, topk_src = -1, engram = -1;
@@ -1472,6 +1475,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-22W: some block keeps an MXFP4 routed bank (UD-Q3_K_XL); sizes ex_a_batch and the MXFP4 plan buffers.
     bool has_mxfp4_experts_ = false;
     bool moe_xmx_packed_ = false;
+    const bool mxfp4_striped_ = dsv41_mxfp4_moe::mxfp4_striped_enabled();   // Wave-25R, Balanced resident banks
     bool moe_layout_valid_ = true;
     bool fast_lightning_topk_ = env_flag("B70_DSV41_FAST_LIGHTNING_TOPK", true);
     bool balanced_topk_dpas_ = env_flag("B70_DSV41_BALANCED_TOPK_DPAS", true);
@@ -2519,8 +2523,22 @@ class DeepSeek41Graph final : public ModelGraph {
         layout_valid = true;
     }
 
+    // Wave-25R: a bank with an MXFP4 tensor, all of whose MXFP4 tensors can be striped.
+    static bool can_stripe_mxfp4(const ExpertBank& e) {
+        bool any = false;
+        for (const DevWeight* w : {&e.gate, &e.up, &e.down}) {
+            if (w->type != GGML_MXFP4) continue;
+            any = true;
+            if (!dsv41_mxfp4_moe::mxfp4_striped_eligible(w->ptr, w->N, w->K) ||
+                w->expert_bytes != size_t(w->N) * dsv41_mxfp4::row_bytes(w->K))
+                return false;
+        }
+        return any;
+    }
+
     // Balanced XMX routed MoE: repack (want_packed) or unpack every I-quant routed bank in place, the six cards in
-    // parallel. Called by set_quality_mode on an empty sequence only. Every bank must be servable packed: I-quant gate
+    // parallel. Wave-25R: MXFP4 tensors are striped with them (B70_DSV41_MXFP4_STRIPED=0 keeps them raw).
+    // Called by set_quality_mode on an empty sequence only. Every bank must be servable packed: I-quant gate
     // and up of one type (down either I-quant or a fallback type such as block 0's Q2_K), or no I-quant tensor at all.
     // A failed conversion leaves banks in either layout: the layout stays unknown (check_chunk / reset() refuse)
     // and the sequence state invalid.
@@ -2558,7 +2576,20 @@ class DeepSeek41Graph final : public ModelGraph {
                         for (int s = 0; s < off.prob_slots[size_t(il)]; ++s) lfu->invalidate(size_t(s));
 #endif
                 }
+                // Wave-25R: one layout for all MXFP4 tensors of the bank, also when no Tier-0 expert is converted now:
+                // promoted probation slots follow the flag.
+                const bool was_striped = e.mxfp4_striped;
+                e.mxfp4_striped = want_packed && mxfp4_striped_ && can_stripe_mxfp4(e);
                 for (DevWeight* wp : {&e.gate, &e.up, &e.down}) {
+                    if (wp->type == GGML_MXFP4 && wp->n_experts != 0 && n_convert != 0 &&
+                        was_striped != e.mxfp4_striped) {
+                        const bool done = e.mxfp4_striped
+                            ? dsv41_mxfp4_moe::repack_mxfp4_striped_inplace(q, wp->ptr, n_convert, wp->N, wp->K)
+                            : dsv41_mxfp4_moe::unpack_mxfp4_striped_inplace(q, wp->ptr, n_convert, wp->N, wp->K);
+                        if (!done)
+                            throw std::runtime_error("DeepSeek41: MXFP4 striped repack failed at block " +
+                                                     std::to_string(il) + " rank " + std::to_string(r));
+                    }
                     // Wave-22U: an offloading rank may keep no Tier-0 expert of a block (staged banks are
                     // repacked per batch).
                     if (!dsv41_moe_dpas::is_dsv41_dpas_type(wp->type) || wp->n_experts == 0 || n_convert == 0)
@@ -6030,6 +6061,9 @@ private:
             !out)
             throw std::logic_error("DeepSeek41: MXFP4 routed experts at block " + std::to_string(b.il) +
                                    " without their buffers or formats");
+        if (e.mxfp4_striped && !dpas)
+            throw std::logic_error("DeepSeek41: striped MXFP4 bank on the scalar kernels at block " +
+                                   std::to_string(b.il));
         mxm::build_mxfp4_moe_sorted_plan_by(
             n_hits, n_local, M, rk.mxfp4_plan, [&](int j) { return hits[j].token_idx; },
             [&](int j) { return hits[j].local_expert; }, [&](int j) { return hits[j].weight; });
@@ -6039,14 +6073,14 @@ private:
             mxm::run_mxfp4_moe_bank_inline(q, dpas, gate_up_mxfp4, e.gate.ptr, e.gate.expert_bytes,
                                            e.up.ptr, e.up.expert_bytes, e.down.ptr, e.down.expert_bytes,
                                            x, rk.ex_a_batch, out, rk.mxfp4_plan, n_local, kFf, kEmbd, M,
-                                           b.clamp_exp);
+                                           b.clamp_exp, e.mxfp4_striped);
             return;
         }
         const auto d = mxm::upload_mxfp4_moe_plan(q, rk.mxfp4_plan, cap, rk.mxfp4_meta, rk.mxfp4_meta_bytes,
                                                   rk.mxfp4_stage.data(), rk.mxfp4_stage.count);
         mxm::run_mxfp4_moe_bank(q, dpas, gate_up_mxfp4, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
                                 e.down.ptr, e.down.expert_bytes, x, rk.ex_a_batch, out, d, n_local, kFf, kEmbd, M,
-                                b.clamp_exp);
+                                b.clamp_exp, e.mxfp4_striped);
     }
 
     // Wave-22U offload: Tier-0 hits run on the resident compact bank; misses are fetched (Tier 1 host RAM, Tier 2
@@ -6273,6 +6307,7 @@ private:
         std::vector<dsv41_tier::FetchSliceRequest> slice_reqs;
         const bool slice_par = tier2_slice_par_;
         ExpertBank staged = resident;
+        staged.mxfp4_striped = false;   // Wave-25R: staged MXFP4 experts are raw GGML rows and run zero-repack
         std::vector<dsv41_ep::EpRankHit> bh;
         std::vector<uint16_t> brows;
         std::vector<int> batch;
@@ -6369,6 +6404,11 @@ private:
                             !dsv41_moe_dpas::repack_dsv41_moe_to_xmx_gpu_inplace(q, w->type, dst, 1, w->N, w->K))
                             throw std::runtime_error("DeepSeek41: XMX repack of a probation expert failed at block " +
                                                      std::to_string(b.il));
+                        // Wave-25R: the staged MXFP4 copy is raw; its probation slot takes the resident layout.
+                        if (resident.mxfp4_striped && w->type == GGML_MXFP4 &&
+                            !dsv41_mxfp4_moe::repack_mxfp4_striped_inplace(q, dst, 1, w->N, w->K))
+                            throw std::runtime_error("DeepSeek41: MXFP4 striped repack of a probation expert failed "
+                                                     "at block " + std::to_string(b.il));
                     }
                     ++off.promotions;
                 }

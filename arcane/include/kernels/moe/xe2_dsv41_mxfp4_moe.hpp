@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace b70::dsv41_mxfp4_moe {
@@ -225,6 +226,34 @@ inline size_t pack_mxfp4_moe_meta(const Mxfp4MoeSortedPlan& p, size_t cap_hits, 
     std::memcpy(stage + l.perm, p.perm.data(), n * sizeof(int32_t));
     std::memcpy(stage + l.wt, p.wt.data(), n * sizeof(float));
     return l.wt + n * sizeof(float);   // bytes to copy
+}
+
+// Wave-25R: the striped layout, a byte permutation inside each tile of 16 rows (so a repack needs no VRAM scratch).
+// Tile = nb / 4 groups of 1088 bytes: 4 blocks x [4 dwords x 16 rows], then 4 blocks x [16 E8M0 bytes]. A group is
+// exactly 17 cache lines, so with a 64-byte aligned bank every load is aligned.
+inline constexpr int kStripedGroupBytes = 1088;
+inline constexpr int kStripedMaxTileBytes = 65536;   // SLM of one repack work-group
+
+inline bool mxfp4_striped_enabled() {   // Balanced only; 0 keeps the raw GGML rows (Wave-25Q kernels)
+    const char* v = std::getenv("B70_DSV41_MXFP4_STRIPED");
+    return !v || std::strcmp(v, "0") != 0;
+}
+// N rows of K values, experts N * row_bytes(K) apart.
+inline bool mxfp4_striped_eligible(const void* bank, int N, int K) {
+    return (reinterpret_cast<uintptr_t>(bank) & 63u) == 0 && N >= 32 && N % 32 == 0 && K >= 128 && K % 128 == 0 &&
+           K / 32 * 272 <= kStripedMaxTileBytes;
+}
+// Raw tile byte held by striped tile byte p, and the inverse. rb = K / 32 * 17.
+constexpr int mxfp4_striped_to_raw(int p, int rb) {
+    const int g = p / kStripedGroupBytes, o = p % kStripedGroupBytes;
+    if (o >= 1024) return ((o - 1024) & 15) * rb + (g * 4 + ((o - 1024) >> 4)) * 17;
+    return ((o & 63) >> 2) * rb + (g * 4 + (o >> 8)) * 17 + 1 + ((o & 255) >> 6) * 4 + (o & 3);
+}
+constexpr int mxfp4_raw_to_striped(int p, int rb) {
+    const int row = p / rb, b = (p % rb) / 17, k = (p % rb) % 17;
+    const int base = (b >> 2) * kStripedGroupBytes, j = b & 3;
+    if (k == 0) return base + 1024 + j * 16 + row;
+    return base + j * 256 + ((k - 1) >> 2) * 64 + row * 4 + ((k - 1) & 3);
 }
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -439,6 +468,43 @@ struct Mxfp4MoeInlineDecKernel : Properties {
     }
 };
 
+// One work-group per 16-row tile: copy the tile to SLM, barrier, write it back permuted.
+template<bool Pack>
+struct Mxfp4StripedRepackKernel : Properties {
+    uint8_t* w;
+    size_t stride;
+    int N, rb;
+    sycl::local_accessor<uint8_t, 1> slm;
+    void operator()(sycl::nd_item<1> it) const {
+        const int tiles = N / 16, bytes = 16 * rb, wg = int(it.get_group(0));
+        uint8_t* t = w + size_t(wg / tiles) * stride + size_t(wg % tiles) * size_t(bytes);
+        auto* words = reinterpret_cast<uint32_t*>(t);
+        uint8_t* s = slm.get_multi_ptr<sycl::access::decorated::no>().get();
+        const int id = int(it.get_local_id(0)), step = int(it.get_local_range(0)), n = bytes / 4;
+        for (int i = id; i < n; i += step) reinterpret_cast<uint32_t*>(s)[i] = words[i];
+        sycl::group_barrier(it.get_group());
+        for (int i = id; i < n; i += step) {
+            uint32_t v = 0;
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                v |= uint32_t(s[Pack ? mxfp4_striped_to_raw(i * 4 + c, rb) : mxfp4_raw_to_striped(i * 4 + c, rb)])
+                     << (8 * c);
+            words[i] = v;
+        }
+    }
+};
+template<bool Pack>
+inline bool striped_repack(sycl::queue& q, uint8_t* w, int n_experts, int N, int K) {
+    if (!w || n_experts < 1 || !q.is_in_order() || !mxfp4_striped_eligible(w, N, K)) return false;
+    const int rb = int(mx::row_bytes(K));
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint8_t, 1> slm(sycl::range<1>(size_t(rb) * 16), h);
+        h.parallel_for(sycl::nd_range<1>{size_t(n_experts) * size_t(N / 16) * 256, 256},
+                       Mxfp4StripedRepackKernel<Pack>{{}, w, size_t(N) * size_t(rb), N, rb, slm});
+    });
+    return true;
+}
+
 #ifndef B70_XE_LPG
 namespace es = sycl::ext::intel::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
@@ -565,10 +631,39 @@ ESIMD_INLINE void prefetch_group_2d(const uint8_t* base, unsigned pitch, int x) 
         reinterpret_cast<const uint32_t*>(base), pitch - 1, 15u, pitch - 1, x, 0);
 }
 
+// Wave-25R: a striped group is 17 aligned cache lines: 4 blocks of 4 lines, then one line with their 4 x 16 scales.
+ESIMD_INLINE Lanes load_striped_scales(const uint8_t* group) SYCL_ESIMD_FUNCTION {
+    return es::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(group + 1024),
+                                        es::properties{es::alignment<64>});
+}
+template<int J>
+ESIMD_INLINE void load_striped_block(const uint8_t* group, Lanes& scales, es::simd<uint32_t, 64>& q, Lanes& scale)
+    SYCL_ESIMD_FUNCTION {
+    q = es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(group + J * 256),
+                                     es::properties{es::alignment<64>});
+    scale = es::convert<uint32_t>(es::simd<uint8_t, 16>(
+        scales.template bit_cast_view<uint8_t>().template select<16, 1>(J * 16)));
+}
+ESIMD_INLINE void load_striped_group(const uint8_t* group, es::simd<uint32_t, 272>& w) SYCL_ESIMD_FUNCTION {
+    const es::properties line{es::alignment<64>};
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        w.template select<64, 1>(j * 64) =
+            es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(group + j * 256), line);
+    w.template select<16, 1>(256) = es::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(group + 1024), line);
+}
+template<int J>
+ESIMD_INLINE void pick_striped_block(es::simd<uint32_t, 272>& w, es::simd<uint32_t, 64>& q, Lanes& scale)
+    SYCL_ESIMD_FUNCTION {
+    q = w.template select<64, 1>(J * 64);
+    scale = es::convert<uint32_t>(es::simd<uint8_t, 16>(
+        w.template bit_cast_view<uint8_t>().template select<16, 1>(1024 + J * 16)));
+}
+
 // acc += (A . raw E2M1 tile) * E8M0 for one block.
 template<int RC>
-ESIMD_INLINE void dot_block(es::simd<uint32_t, 64>& q, Lanes scale, es::simd<hf, RC * 16>& a0,
-                            es::simd<hf, RC * 16>& a1, es::simd<float, RC * 16>& acc) SYCL_ESIMD_FUNCTION {
+ESIMD_INLINE es::simd<float, RC * 16> block_dot(es::simd<uint32_t, 64>& q, es::simd<hf, RC * 16>& a0,
+                                                es::simd<hf, RC * 16>& a1) SYCL_ESIMD_FUNCTION {
     es::simd<hf, 256> b0, b1;
     auto d0 = b0.template bit_cast_view<uint32_t>();
     auto d1 = b1.template bit_cast_view<uint32_t>();
@@ -582,6 +677,12 @@ ESIMD_INLINE void dot_block(es::simd<uint32_t, 64>& q, Lanes scale, es::simd<hf,
     }
     es::simd<float, RC * 16> dot = xmx::dpas<8, RC, float>(b0, a0);
     dot = xmx::dpas<8, RC, float>(dot, b1, a1);
+    return dot;
+}
+template<int RC>
+ESIMD_INLINE void dot_block(es::simd<uint32_t, 64>& q, Lanes scale, es::simd<hf, RC * 16>& a0,
+                            es::simd<hf, RC * 16>& a1, es::simd<float, RC * 16>& acc) SYCL_ESIMD_FUNCTION {
+    es::simd<float, RC * 16> dot = block_dot<RC>(q, a0, a1);
     const es::simd<float, 16> d = e8m0_to_float(scale);
 #pragma unroll
     for (int r = 0; r < RC; ++r)
@@ -597,7 +698,7 @@ struct DpasDestination {
 // variants follow the same barrier schedule. Down shares A through SLM; gate/up loads all valid rows per work-item.
 // Few: launches of a few tiles wait on load latency, so weights are prefetched two groups ahead.
 // Larger launches fill the card with threads, where the same prefetch evicts live lines (0.5x at 32 gate/up hits).
-template<bool Down, bool Wide, bool Few, int RC>
+template<bool Down, bool Wide, bool Few, int RC, bool Striped, bool Lazy = false>
 ESIMD_INLINE void dpas_blocks(const uint8_t* p0, const uint8_t* p1, size_t row_stride, int x0, bool active,
                               const float* x, int nb, int valid, int tid, const int32_t* in_rows, int32_t my_in_row,
                               es::simd<float, RC * 16>& acc0, es::simd<float, RC * 16>& acc1) SYCL_ESIMD_FUNCTION {
@@ -610,8 +711,16 @@ ESIMD_INLINE void dpas_blocks(const uint8_t* p0, const uint8_t* p1, size_t row_s
             es::barrier();
         }
         if (!active) continue;
-        es::simd<uint32_t, 272> w0, w1;
-        if constexpr (Wide) {
+        static_assert(!Lazy || (Striped && !Down));
+        std::conditional_t<Lazy, Lanes, es::simd<uint32_t, 272>> w0, w1;   // Lazy: the group's 4 x 16 scales
+        const size_t group = Striped ? size_t(b0 / kGroupBlocks) * kStripedGroupBytes : 0;
+        if constexpr (Lazy) {
+            w0 = load_striped_scales(p0 + group);
+            w1 = load_striped_scales(p1 + group);
+        } else if constexpr (Striped) {
+            load_striped_group(p0 + group, w0);
+            if constexpr (!Down) load_striped_group(p1 + group, w1);
+        } else if constexpr (Wide) {
             const int xg = x0 + b0 / kGroupBlocks * 17;
             if constexpr (Few) {
                 if (b0 + kPrefetchGroups * kGroupBlocks < nb) {
@@ -633,11 +742,15 @@ ESIMD_INLINE void dpas_blocks(const uint8_t* p0, const uint8_t* p1, size_t row_s
             }
             es::simd<uint32_t, 64> q;
             Lanes scale;
-            if constexpr (Wide) split_block<J, 17>(w0, 4 * J, q, scale);
+            if constexpr (Lazy) load_striped_block<J>(p0 + group, w0, q, scale);
+            else if constexpr (Striped) pick_striped_block<J>(w0, q, scale);
+            else if constexpr (Wide) split_block<J, 17>(w0, 4 * J, q, scale);
             else load_block_gather(p0, row_stride, b0 + J, q, scale);
             dot_block<RC>(q, scale, a0, a1, acc0);
             if constexpr (!Down) {
-                if constexpr (Wide) split_block<J, 17>(w1, 4 * J, q, scale);
+                if constexpr (Lazy) load_striped_block<J>(p1 + group, w1, q, scale);
+                else if constexpr (Striped) pick_striped_block<J>(w1, q, scale);
+                else if constexpr (Wide) split_block<J, 17>(w1, 4 * J, q, scale);
                 else load_block_gather(p1, row_stride, b0 + J, q, scale);
                 dot_block<RC>(q, scale, a0, a1, acc1);
             }
@@ -649,32 +762,12 @@ ESIMD_INLINE void dpas_blocks(const uint8_t* p0, const uint8_t* p1, size_t row_s
     }
 }
 
-// Both plan formats use the same K-block order, SLM barriers and epilogue. Raw GGML rows load as transposed 2D
-// blocks when the layout allows it (both DeepSeek shapes do): 2720-byte gate/up rows directly, 1224-byte down rows by
-// giving each lane every other row of a 32-row group, which makes the pitch 2448. Other layouts take gathers.
-template<bool Down, int RC, bool Few, class Kernel>
-ESIMD_INLINE void dpas_tile(const Kernel& k, int hit0, int valid, int expert, int tid, int n0,
-                            const int32_t* in_rows, int32_t my_in_row) SYCL_ESIMD_FUNCTION {
-    const int N = Down ? k.K : k.FF, NK = Down ? k.FF : k.K;
-    const bool active = n0 < N;
+// Applies 2^15, SwiGLU or the hit weight, and stores the tile's rows (every other output when `alternate`).
+template<bool Down, int RC, class Kernel>
+ESIMD_INLINE void store_tile(const Kernel& k, int hit0, int valid, int n0, bool alternate, int row0, int odd,
+                             es::simd<float, RC * 16>& acc0, es::simd<float, RC * 16>& acc1) SYCL_ESIMD_FUNCTION {
+    const int N = Down ? k.K : k.FF;
     const float clamp_limit = k.clamp_limit;
-    const int nb = NK / 32;
-    const size_t rb = mx::row_bytes(NK);
-    const uint8_t* e0 = k.w0 + size_t(expert) * k.stride0;
-    const uint8_t* e1 = Down ? e0 : k.w1 + size_t(expert) * k.stride1;
-    const bool wide = nb % 8 == 0 && ((reinterpret_cast<uintptr_t>(e0) | reinterpret_cast<uintptr_t>(e1)) & 63u) == 0;
-    const bool alternate = wide && nb % 16 != 0;   // N is a multiple of 32
-    const int row0 = alternate ? n0 & ~31 : n0, odd = alternate ? (n0 >> 4) & 1 : 0;
-    const uint8_t* p0 = active ? e0 + size_t(row0) * rb : e0;
-    const uint8_t* p1 = active ? e1 + size_t(row0) * rb : e1;
-    es::simd<float, RC * 16> acc0 = 0.0f, acc1 = 0.0f;
-    if (wide)
-        dpas_blocks<Down, true, Few, RC>(p0, p1, alternate ? 2 * rb : rb, odd * int(rb / 4), active, k.x, nb,
-                                              valid, tid, in_rows, my_in_row, acc0, acc1);
-    else
-        dpas_blocks<Down, false, false, RC>(p0, p1, rb, 0, active, k.x, nb, valid, tid, in_rows, my_in_row, acc0,
-                                            acc1);
-    if (!active) return;
     for (int r = 0; r < RC; ++r) if (r < valid) {
         const auto dst_row = k.destination(hit0 + r);
         es::simd<float, 16> values = acc0.template select<16, 1>(r * 16) * kE2m1Scale;
@@ -705,7 +798,109 @@ ESIMD_INLINE void dpas_tile(const Kernel& k, int hit0, int valid, int expert, in
     }
 }
 
+// Both plan formats use the same K-block order, SLM barriers and epilogue. Raw GGML rows load as transposed 2D
+// blocks when the layout allows it (both DeepSeek shapes do): 2720-byte gate/up rows directly, 1224-byte down rows by
+// giving each lane every other row of a 32-row group, which makes the pitch 2448. Other layouts take gathers.
+template<bool Down, int RC, bool Few, class Kernel>
+ESIMD_INLINE void dpas_tile(const Kernel& k, int hit0, int valid, int expert, int tid, int n0,
+                            const int32_t* in_rows, int32_t my_in_row) SYCL_ESIMD_FUNCTION {
+    const int N = Down ? k.K : k.FF, NK = Down ? k.FF : k.K;
+    const bool active = n0 < N;
+    const int nb = NK / 32;
+    const size_t rb = mx::row_bytes(NK);
+    const uint8_t* e0 = k.w0 + size_t(expert) * k.stride0;
+    const uint8_t* e1 = Down ? e0 : k.w1 + size_t(expert) * k.stride1;
+    const bool wide = nb % 8 == 0 && ((reinterpret_cast<uintptr_t>(e0) | reinterpret_cast<uintptr_t>(e1)) & 63u) == 0;
+    const bool alternate = wide && nb % 16 != 0;   // N is a multiple of 32
+    const int row0 = alternate ? n0 & ~31 : n0, odd = alternate ? (n0 >> 4) & 1 : 0;
+    const uint8_t* p0 = active ? e0 + size_t(row0) * rb : e0;
+    const uint8_t* p1 = active ? e1 + size_t(row0) * rb : e1;
+    es::simd<float, RC * 16> acc0 = 0.0f, acc1 = 0.0f;
+    if (wide)
+        dpas_blocks<Down, true, Few, RC, false>(p0, p1, alternate ? 2 * rb : rb, odd * int(rb / 4), active, k.x, nb,
+                                              valid, tid, in_rows, my_in_row, acc0, acc1);
+    else
+        dpas_blocks<Down, false, false, RC, false>(p0, p1, rb, 0, active, k.x, nb, valid, tid, in_rows, my_in_row, acc0,
+                                            acc1);
+    if (!active) return;
+    store_tile<Down, RC>(k, hit0, valid, n0, alternate, row0, odd, acc0, acc1);
+}
+
+// Wave-25R: the same tile from the striped layout (mxfp4_striped_eligible banks only). Lazy loads each block of a
+// gate/up group at its use instead of both weights' groups ahead: 0.5x for a few tiles, 1.04x once the card is full.
+template<bool Down, bool Lazy, int RC, class Kernel>
+ESIMD_INLINE void dpas_tile_striped(const Kernel& k, int hit0, int valid, int expert, int tid, int n0,
+                                    const int32_t* in_rows, int32_t my_in_row) SYCL_ESIMD_FUNCTION {
+    const int N = Down ? k.K : k.FF, NK = Down ? k.FF : k.K;
+    const bool active = n0 < N;
+    const size_t off = active ? size_t(n0) * mx::row_bytes(NK) : 0;
+    const uint8_t* p0 = k.w0 + size_t(expert) * k.stride0 + off;
+    const uint8_t* p1 = Down ? p0 : k.w1 + size_t(expert) * k.stride1 + off;
+    es::simd<float, RC * 16> acc0 = 0.0f, acc1 = 0.0f;
+    dpas_blocks<Down, true, false, RC, true, Lazy>(p0, p1, 0, 0, active, k.x, NK / 32, valid, tid, in_rows, my_in_row,
+                                             acc0, acc1);
+    if (active) store_tile<Down, RC>(k, hit0, valid, n0, false, n0, 0, acc0, acc1);
+}
+
+// Wave-25R small launches: one thread per tile leaves the card idle on load latency, and K cannot be split between
+// partial sums without changing the rounding. So kTermThreads threads compute the scaled block terms of one hit's
+// tile into SLM, and one of them adds the terms in block order: the bits of dpas_tile for any hit count.
+inline constexpr int kTermMaxBlocks = 160;   // K = 5120
+// Card-4 ABBA limits. Hits that share an expert go to the 8-row tiles, which read its weights once.
+template<bool Down> inline constexpr int kFewHits = Down ? 1 : 6;
+inline constexpr int kEagerTiles = 32;
 template<bool Down>
+inline bool one_hit_launch(int n_hits, int total_tiles, int NK) {
+    return n_hits <= kFewHits<Down> && (n_hits <= 2 || total_tiles == n_hits) && NK <= kTermMaxBlocks * 32;
+}
+inline constexpr int kTermThreads = 4;        // per weight tensor: 8 for gate + up, 4 for down
+template<bool Down, class Kernel>
+ESIMD_INLINE void one_hit_tile_striped(const Kernel& k, int hit, int expert, int32_t in_row, int tid, int n0)
+    SYCL_ESIMD_FUNCTION {
+    constexpr int kSides = Down ? 1 : 2, kPer = kTermThreads;
+    const int NK = Down ? k.FF : k.K, groups = NK / 128, side = tid % kSides, part = tid / kSides;
+    const uint8_t* w = side ? k.w1 + size_t(expert) * k.stride1 : k.w0 + size_t(expert) * k.stride0;
+    w += size_t(n0) * mx::row_bytes(NK);
+    const float* xr = k.x + size_t(in_row) * NK;
+    const int g1 = groups * (part + 1) / kPer;
+    const uint32_t slm = uint32_t(side * kTermMaxBlocks * 64);
+#pragma nounroll
+    for (int g = groups * part / kPer; g < g1; ++g) {
+        es::simd<uint32_t, 272> wg;
+        load_striped_group(w + size_t(g) * kStripedGroupBytes, wg);
+        es::simd<float, 64> terms;
+        const auto block = [&]<int J>() SYCL_ESIMD_FUNCTION {
+            es::simd<hf, 32> a = load_a_row(xr + (g * 4 + J) * 32);
+            es::simd<hf, 16> a0 = a.template select<16, 1>(0), a1 = a.template select<16, 1>(16);
+            es::simd<uint32_t, 64> q;
+            Lanes scale;
+            pick_striped_block<J>(wg, q, scale);
+            terms.template select<16, 1>(J * 16) = block_dot<1>(q, a0, a1) * e8m0_to_float(scale);
+        };
+        block.template operator()<0>();
+        block.template operator()<1>();
+        block.template operator()<2>();
+        block.template operator()<3>();
+        es::slm_block_store<float, 64>(slm + uint32_t(g) * 256, terms);
+    }
+    es::barrier();
+    if (tid != 0) return;
+    es::simd<float, 16> acc0 = 0.0f, acc1 = 0.0f;
+#pragma nounroll
+    for (int g = 0; g < groups; ++g) {
+        es::simd<float, 64> t0 = es::slm_block_load<float, 64>(uint32_t(g) * 256);
+        es::simd<float, 64> t1;
+        if constexpr (!Down) t1 = es::slm_block_load<float, 64>(uint32_t(kTermMaxBlocks * 64 + g * 256));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc0 += t0.template select<16, 1>(j * 16);
+            if constexpr (!Down) acc1 += t1.template select<16, 1>(j * 16);
+        }
+    }
+    store_tile<Down, 1>(k, hit, 1, n0, false, n0, 0, acc0, acc1);
+}
+
+template<bool Down, bool Striped = false, bool Lazy = false>
 struct DpasKernel {
     const uint8_t *w0, *w1;
     size_t stride0, stride1;
@@ -736,19 +931,23 @@ struct DpasKernel {
         if constexpr (Down) {
             const int h = hit0 + tid;
             const int32_t my_in_row = tid < valid ? (act_map ? act_map[h] : h) : 0;
-            dpas_tile<Down, RC, false>(*this, hit0, valid, gr.expert, tid, n0, nullptr, my_in_row);
+            if constexpr (Striped)
+                dpas_tile_striped<Down, Lazy, RC>(*this, hit0, valid, gr.expert, tid, n0, nullptr, my_in_row);
+            else dpas_tile<Down, RC, false>(*this, hit0, valid, gr.expert, tid, n0, nullptr, my_in_row);
         } else {
             if (n0 >= FF) return;
             int32_t in_rows[RC]{};   // read once: the K loop must not reload the plan
 #pragma unroll
             for (int r = 0; r < RC; ++r)
                 if (r < valid) in_rows[r] = tok[hit0 + r];
-            dpas_tile<Down, RC, false>(*this, hit0, valid, gr.expert, tid, n0, in_rows, 0);
+            if constexpr (Striped)
+                dpas_tile_striped<Down, Lazy, RC>(*this, hit0, valid, gr.expert, tid, n0, in_rows, 0);
+            else dpas_tile<Down, RC, false>(*this, hit0, valid, gr.expert, tid, n0, in_rows, 0);
         }
     }
 };
 
-template<bool Down>
+template<bool Down, bool Striped = false>
 struct Mxfp4MoeInlineDpasKernel {
     const uint8_t *w0, *w1;
     size_t stride0, stride1;
@@ -778,17 +977,77 @@ struct Mxfp4MoeInlineDpasKernel {
         const int n0 = (int(it.get_group(1)) * 8 + tid) * 16;
         if constexpr (Down) {
             const int32_t my_in_row = tid < valid ? plan.hit(hit0 + tid).tok_or_act : 0;
-            dpas_tile<Down, RC, true>(*this, hit0, valid, expert, tid, n0, nullptr, my_in_row);
+            if constexpr (Striped)
+                dpas_tile_striped<Down, false, RC>(*this, hit0, valid, expert, tid, n0, nullptr, my_in_row);
+            else dpas_tile<Down, RC, true>(*this, hit0, valid, expert, tid, n0, nullptr, my_in_row);
         } else {
             if (n0 >= FF) return;
             int32_t in_rows[RC]{};
 #pragma unroll
             for (int r = 0; r < RC; ++r)
                 if (r < valid) in_rows[r] = plan.hit(hit0 + r).tok_or_act;
-            dpas_tile<Down, RC, true>(*this, hit0, valid, expert, tid, n0, in_rows, 0);
+            if constexpr (Striped)
+                dpas_tile_striped<Down, false, RC>(*this, hit0, valid, expert, tid, n0, in_rows, 0);
+            else dpas_tile<Down, RC, true>(*this, hit0, valid, expert, tid, n0, in_rows, 0);
         }
     }
 };
+
+// Wave-25R: one work-group per (hit, 16-output tile) of a striped bank, for launches of which one_hit_launch() holds.
+template<bool Down>
+struct Mxfp4MoeStripedOneHitKernel {
+    const uint8_t *w0, *w1;
+    size_t stride0, stride1;
+    const float* x;
+    float* out;
+    const int32_t *tok, *expert;
+    const float* wt;
+    int n_hits, FF, K;
+    float clamp_limit;
+    const int32_t *act_map, *out_map;
+    ESIMD_INLINE DpasDestination destination(int h) const SYCL_ESIMD_FUNCTION {
+        return {out_map ? size_t(out_map[h]) : size_t(h), Down ? wt[h] : 0.0f};
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<(Down ? 1 : 2) * kTermMaxBlocks * 64>();
+        const int h = int(it.get_group(0));
+        const int32_t in_row = Down ? (act_map ? act_map[h] : h) : tok[h];
+        one_hit_tile_striped<Down>(*this, h, expert[h], in_row, int(it.get_local_id(1)), int(it.get_group(1)) * 16);
+    }
+};
+template<bool Down>
+struct Mxfp4MoeInlineStripedOneHitKernel {
+    const uint8_t *w0, *w1;
+    size_t stride0, stride1;
+    const float* x;
+    float* out;
+    Mxfp4MoeInlinePlan36 plan;
+    int FF, K;
+    float clamp_limit;
+    ESIMD_INLINE DpasDestination destination(int h) const SYCL_ESIMD_FUNCTION {
+        const auto hit = plan.hit(h);
+        return {size_t(hit.out_row), Down ? hit.wt : 0.0f};
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<(Down ? 1 : 2) * kTermMaxBlocks * 64>();
+        const int h = int(it.get_group(0));
+        const auto hit = plan.hit(h);
+        one_hit_tile_striped<Down>(*this, h, hit.expert, hit.tok_or_act, int(it.get_local_id(1)),
+                                   int(it.get_group(1)) * 16);
+    }
+};
+inline void validate_striped(const uint8_t* w0, size_t s0, const uint8_t* w1, size_t s1, int N, int NK) {
+    const size_t bytes = size_t(N) * mx::row_bytes(NK);
+    if (!mxfp4_striped_eligible(w0, N, NK) || s0 != bytes ||
+        (w1 && (!mxfp4_striped_eligible(w1, N, NK) || s1 != bytes)))
+        throw std::invalid_argument("mxfp4_moe: bank cannot be in the striped layout");
+}
 #endif
 
 template<bool Down, bool Dpas>
@@ -796,7 +1055,7 @@ sycl::event launch(sycl::queue& q, const uint8_t* w0, size_t s0, const uint8_t* 
                    const float* x, float* out, const int32_t* tok, const int32_t* expert,
                    const float* wt, int n_hits, const Mxfp4MoeGroup* groups, int n_groups,
                    int total_tiles, int E, int FF, int K, int M, float clamp,
-                   const int32_t* act_map = nullptr, const int32_t* out_map = nullptr) {
+                   const int32_t* act_map = nullptr, const int32_t* out_map = nullptr, bool striped = false) {
     validate(n_hits, n_groups, total_tiles, E, FF, K, M, groups, tok, expert, wt);
     if (!Down && act_map)
         throw std::invalid_argument("mxfp4_moe: gate/up reads x[hit_tok[h]]; act_row_map must be null");
@@ -815,12 +1074,30 @@ sycl::event launch(sycl::queue& q, const uint8_t* w0, size_t s0, const uint8_t* 
     if constexpr (Dpas) {
         const int N = Down ? K : FF;
         const int nt = (N + 15) / 16;
-        return q.parallel_for(sycl::nd_range<2>{{size_t(total_tiles), size_t(((nt + 7) / 8) * 8)}, {1, 8}},
+        const sycl::nd_range<2> range{{size_t(total_tiles), size_t(((nt + 7) / 8) * 8)}, {1, 8}};
+        if (striped) {
+            validate_striped(w0, s0, w1, s1, N, Down ? FF : K);
+            constexpr int T = kTermThreads * (Down ? 1 : 2);
+            if (one_hit_launch<Down>(n_hits, total_tiles, Down ? FF : K))
+                return q.parallel_for(sycl::nd_range<2>{{size_t(n_hits), size_t(nt * T)}, {1, size_t(T)}},
+                    Mxfp4MoeStripedOneHitKernel<Down>{w0,w1,s0,s1,x,out,tok,expert,wt,n_hits,FF,K,clamp,act_map,
+                                                      out_map});
+            if constexpr (!Down)
+                if (total_tiles > kEagerTiles)
+                    return q.parallel_for(range,
+                        DpasKernel<Down, true, true>{w0,w1,s0,s1,x,out,tok,expert,wt,groups,n_hits,n_groups,FF,K,
+                                                     total_tiles,clamp,act_map,out_map});
+            return q.parallel_for(range,
+                DpasKernel<Down, true>{w0,w1,s0,s1,x,out,tok,expert,wt,groups,n_hits,n_groups,FF,K,total_tiles,clamp,
+                                       act_map,out_map});
+        }
+        return q.parallel_for(range,
             DpasKernel<Down>{w0,w1,s0,s1,x,out,tok,expert,wt,groups,n_hits,n_groups,FF,K,total_tiles,clamp,
                              act_map,out_map});
     } else
 #endif
     {
+        if (striped) throw std::invalid_argument("mxfp4_moe: the scalar kernels read the raw GGML layout only");
         constexpr int RC = 8;
         const int N = Down ? K : FF;
         const int rgs = (N + 7) / 8;
@@ -833,7 +1110,7 @@ sycl::event launch(sycl::queue& q, const uint8_t* w0, size_t s0, const uint8_t* 
 template<bool Down, bool Dpas>
 sycl::event launch_inline(sycl::queue& q, const uint8_t* w0, size_t s0, const uint8_t* w1, size_t s1,
                           const float* x, float* out, const Mxfp4MoeInlinePlan36& plan, int E, int FF, int K,
-                          int M, float clamp) {
+                          int M, float clamp, bool striped = false) {
     mx::validate_shape(FF, K, M);
     const int n_hits = plan.n_hits;
     if (FF % 32 || n_hits < 1 || n_hits > 36 || n_hits > M * 64 || E < 1 || !(clamp >= 0.0f) || !std::isfinite(clamp) ||
@@ -860,10 +1137,21 @@ sycl::event launch_inline(sycl::queue& q, const uint8_t* w0, size_t s0, const ui
 #ifndef B70_XE_LPG
     if constexpr (Dpas) {
         const int nt = (N + 15) / 16;
-        return q.parallel_for(sycl::nd_range<2>{{size_t(n_hits), size_t(((nt + 7) / 8) * 8)}, {1, 8}},
-            Mxfp4MoeInlineDpasKernel<Down>{w0,w1,s0,s1,x,out,plan,FF,K,clamp});
+        const sycl::nd_range<2> range{{size_t(n_hits), size_t(((nt + 7) / 8) * 8)}, {1, 8}};
+        if (striped) {
+            validate_striped(w0, s0, w1, s1, N, NK);
+            constexpr int T = kTermThreads * (Down ? 1 : 2);
+            int tiles = 0;
+            for (int h = 0; h < n_hits; ++h) tiles += (plan.word(h) >> 56) != 0;
+            if (one_hit_launch<Down>(n_hits, tiles, NK))
+                return q.parallel_for(sycl::nd_range<2>{{size_t(n_hits), size_t(nt * T)}, {1, size_t(T)}},
+                    Mxfp4MoeInlineStripedOneHitKernel<Down>{w0,w1,s0,s1,x,out,plan,FF,K,clamp});
+            return q.parallel_for(range, Mxfp4MoeInlineDpasKernel<Down, true>{w0,w1,s0,s1,x,out,plan,FF,K,clamp});
+        }
+        return q.parallel_for(range, Mxfp4MoeInlineDpasKernel<Down>{w0,w1,s0,s1,x,out,plan,FF,K,clamp});
     }
 #endif
+    if (striped) throw std::invalid_argument("mxfp4_moe: the scalar kernels read the raw GGML layout only");
     const int rgs = (N + 7) / 8;
     const auto range = sycl::nd_range<1>{size_t(n_hits) * size_t(rgs) * 128, 128};
     const auto launch_rc = [&]<int RC>() {
@@ -877,6 +1165,15 @@ sycl::event launch_inline(sycl::queue& q, const uint8_t* w0, size_t s0, const ui
     return last;
 }
 } // namespace detail
+
+// Wave-25R: raw GGML rows <-> striped tiles in place (experts N * row_bytes(K) apart, no VRAM scratch: a tile's
+// permutation runs in SLM). Queued on q; false (nothing queued) when the bank is not mxfp4_striped_eligible.
+inline bool repack_mxfp4_striped_inplace(sycl::queue& q, uint8_t* bank, int n_experts, int N, int K) {
+    return detail::striped_repack<true>(q, bank, n_experts, N, K);
+}
+inline bool unpack_mxfp4_striped_inplace(sycl::queue& q, uint8_t* bank, int n_experts, int N, int K) {
+    return detail::striped_repack<false>(q, bank, n_experts, N, K);
+}
 
 inline sycl::event launch_mxfp4_moe_gate_up_lossless(
     sycl::queue& q, const uint8_t* wg, size_t sg, const uint8_t* wu, size_t su,
@@ -952,10 +1249,21 @@ inline Mxfp4MoeDevicePlan upload_mxfp4_moe_plan(sycl::queue& q, const Mxfp4MoeSo
 //   otherwise:     act already holds the clamped SwiGLU row of hit j at act[j * FF] (I-quant gate / up);
 //                  down reads act[perm[h]] and writes out[perm[h]].
 // dpas selects the Balanced XMX kernels (M-invariant), else the Lossless scalar GGML order.
+// striped: every MXFP4 bank passed here is in the striped layout (dpas only; 0-ULP vs the raw rows).
 inline void run_mxfp4_moe_bank(sycl::queue& q, bool dpas, bool gate_up_mxfp4, const uint8_t* wg, size_t sg,
                                const uint8_t* wu, size_t su, const uint8_t* wd, size_t sd, const float* x,
                                float* act, float* out, const Mxfp4MoeDevicePlan& d, int n_local, int FF, int K,
-                               int M, float clamp_limit) {
+                               int M, float clamp_limit, bool striped = false) {
+    if (striped) {
+        if (!dpas) throw std::invalid_argument("mxfp4_moe: the scalar kernels read the raw GGML layout only");
+        if (gate_up_mxfp4)
+            detail::launch<false, true>(q, wg, sg, wu, su, x, act, d.tok, d.expert, d.wt, d.n_hits, d.groups, d.n_groups,
+                                        d.total_tiles, n_local, FF, K, M, clamp_limit, nullptr, nullptr, true);
+        const int32_t* act_rows = gate_up_mxfp4 ? nullptr : d.perm;
+        detail::launch<true, true>(q, wd, sd, nullptr, 0, act, out, d.tok, d.expert, d.wt, d.n_hits, d.groups,
+                                   d.n_groups, d.total_tiles, n_local, FF, K, M, 0.0f, act_rows, d.perm, true);
+        return;
+    }
     if (gate_up_mxfp4) {
         (dpas ? launch_mxfp4_moe_gate_up_dpas : launch_mxfp4_moe_gate_up_lossless)(
             q, wg, sg, wu, su, x, act, d.tok, d.expert, d.wt, d.n_hits, d.groups, d.n_groups, d.total_tiles,
@@ -973,17 +1281,17 @@ inline void run_mxfp4_moe_bank(sycl::queue& q, bool dpas, bool gate_up_mxfp4, co
 inline void run_mxfp4_moe_bank_inline(sycl::queue& q, bool dpas, bool gate_up_mxfp4, const uint8_t* wg, size_t sg,
                                       const uint8_t* wu, size_t su, const uint8_t* wd, size_t sd, const float* x,
                                       float* act, float* out, const Mxfp4MoeSortedPlan& p, int n_local, int FF, int K,
-                                      int M, float clamp_limit) {
+                                      int M, float clamp_limit, bool striped = false) {
     if (!fast_mxfp4_dec_enabled() || M < 1 || M >= 8 || p.n_hits < 1 || p.n_hits > 36)
         throw std::invalid_argument("mxfp4_moe: inline decode requires the fast switch, M=1..7, and 1..36 hits");
     if (gate_up_mxfp4) {
         const auto gu = build_mxfp4_moe_inline_plan36(p, true, false);
         (dpas ? detail::launch_inline<false, true> : detail::launch_inline<false, false>)(
-            q, wg, sg, wu, su, x, act, gu, n_local, FF, K, M, clamp_limit);
+            q, wg, sg, wu, su, x, act, gu, n_local, FF, K, M, clamp_limit, striped);
     }
     const auto down = build_mxfp4_moe_inline_plan36(p, gate_up_mxfp4, true);
     (dpas ? detail::launch_inline<true, true> : detail::launch_inline<true, false>)(
-        q, wd, sd, nullptr, 0, act, out, down, n_local, FF, K, M, 0.0f);
+        q, wd, sd, nullptr, 0, act, out, down, n_local, FF, K, M, 0.0f, striped);
 }
 #endif
 } // namespace b70::dsv41_mxfp4_moe
