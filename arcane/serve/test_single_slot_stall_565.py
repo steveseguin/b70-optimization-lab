@@ -289,8 +289,8 @@ time.sleep(5)
         writer = engine._pipe_writer
         # Simulate the exact same timed-out writer result on the Q path; the
         # other tests exercise a real full pipe and real clean Q delivery.
-        with patch.object(writer, "write", side_effect=TimeoutError), \\
-                patch.object(engine, "_close_locked", wraps=engine._close_locked) as close, \\
+        with patch.object(writer, "write", side_effect=TimeoutError), \
+                patch.object(engine, "_close_locked", wraps=engine._close_locked) as close, \
                 patch.object(engine, "_stalled", side_effect=AssertionError("recursive close")):
             pool.close()
         self.assertEqual(close.call_count, 1)
