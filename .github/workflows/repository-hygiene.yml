@@ -953,7 +953,8 @@ jobs:
           import os
           import subprocess
 
-          for name in ("universal_server.py", "test_windows_pipe_serving.py"):
+          for name in ("universal_server.py", "test_windows_pipe_serving.py",
+                       "test_single_slot_stall_565.py", "test_universal_server.py", "audio_helper_server.py"):
               path = Path("arcane/serve") / name
               path.parent.mkdir(parents=True, exist_ok=True)
               path.write_bytes(subprocess.check_output(
@@ -962,4 +963,4 @@ jobs:
           '@ | python -
       - name: Test serving worker against real Windows subprocess pipes
         working-directory: arcane/serve
-        run: python -B -m unittest -v test_windows_pipe_serving
+        run: python -B -m unittest -v test_windows_pipe_serving test_single_slot_stall_565

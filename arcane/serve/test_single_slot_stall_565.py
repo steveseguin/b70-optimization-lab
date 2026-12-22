@@ -1,6 +1,7 @@
 """Single-slot queue regressions for #565. No GPU or weights required."""
 import concurrent.futures
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -8,6 +9,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -125,8 +127,6 @@ class SingleSlotStallTest(unittest.TestCase):
 
     def test_unresponsive_worker_releases_queued_tokenizer(self):
         for phase, threaded in (("prefill", False), ("decode", True), ("write", False)):
-            if phase == "write" and os.name == "nt":
-                continue  # Windows anonymous pipes do not support selectors.
             with self.subTest(phase=phase), patch.object(server, "_FORCE_NON_SELECT_PIPES", threaded):
                 self.check_stall(phase)
 
@@ -165,11 +165,15 @@ time.sleep(5)
                     write(data)
 
                 with patch.object(engine, "_write_all", send):
+                    started = time.monotonic()
                     peer = executor.submit(waiter)
                     with self.assertRaisesRegex(server.WorkerPipeError, "timed out"):
                         engine.generate([12345] * 50000 if phase == "write" else [65], 2, [], lambda _: None)
                     with self.assertRaises(server.WorkerPipeError):
                         peer.result(timeout=2)
+                elapsed = time.monotonic() - started
+                print(f"stall phase={phase} budget=0.15s elapsed={elapsed:.3f}s")
+                self.assertLess(elapsed, 3.0)
                 self.assertTrue(pool.all_retired())
                 self.assertFalse(engine.lock.locked())
                 self.assertIsNotNone(child.returncode)
@@ -202,3 +206,185 @@ class CloseQuitTimeoutTest(unittest.TestCase):
             engine._close_locked(abort=False)
         self.assertEqual(spy_close.call_count, 1)
         proc.terminate.assert_called_once()
+
+
+@unittest.skipUnless(os.name == "nt", "real Windows anonymous pipes")
+class WindowsStdinDeadlineTest(unittest.TestCase):
+    def spawn_child(self, program, timeout):
+        child = subprocess.Popen([sys.executable, "-u", "-c", program],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        self.addCleanup(self.reap_child, child)
+        with patch.object(server.subprocess, "Popen", return_value=child):
+            pool = fixtures.spawn(["0"], stall_timeout=timeout)
+        self.addCleanup(pool.close)
+        return child, pool
+
+    @staticmethod
+    def reap_child(child):
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=3)
+        child.stdin.close()
+        child.stdout.close()
+
+    def test_large_fragmented_commands_and_repeated_small_writes(self):
+        child, pool = self.spawn_child("""
+import hashlib, sys, time
+print("@@READY ctx=65536 slots=1")
+pending = bytearray()
+while True:
+    part = sys.stdin.buffer.read1(4096)
+    if not part:
+        break
+    pending.extend(part)
+    while b"\\n" in pending:
+        line, _, tail = pending.partition(b"\\n")
+        pending = bytearray(tail)
+        if line == b"Q":
+            sys.exit(0)
+        print("@@HASH " + hashlib.sha256(line).hexdigest(), flush=True)
+    if pending:
+        time.sleep(.001)
+""", 3)
+        engine = pool.primary.engine
+        writer = engine._pipe_writer
+        self.assertIsNotNone(writer)
+        with engine.lock:
+            commands = [b"F " + b"12345 " * 50000 + b"\n"] + [
+                f"E {i}\n".encode("ascii") for i in range(100)
+            ]
+            for wire in commands:
+                engine._write_all(wire)
+                self.assertEqual(engine._readline_bytes().strip(),
+                                 b"@@HASH " + hashlib.sha256(wire[:-1]).hexdigest().encode())
+                self.assertIs(engine._pipe_writer, writer)
+        pool.close()
+        self.assertEqual(child.returncode, 0)
+        self.assertFalse(writer._thread.is_alive())
+
+    def test_slow_partial_progress_cannot_renew_write_deadline(self):
+        child, pool = self.spawn_child("""
+import sys, time
+print("@@READY ctx=65536 slots=1")
+while sys.stdin.buffer.read1(512):
+    time.sleep(.05)
+""", .15)
+        engine = pool.primary.engine
+        writer = engine._pipe_writer
+        started = time.monotonic()
+        with contextlib.redirect_stderr(io.StringIO()) as log, engine.lock:
+            with self.assertRaisesRegex(server.WorkerPipeError, "stdin write timed out"):
+                engine._write_all(b"F " + b"12345 " * 50000 + b"\n")
+        elapsed = time.monotonic() - started
+        print(f"slow reader budget=0.15s elapsed={elapsed:.3f}s")
+        self.assertLess(elapsed, 3.0)
+        self.assertIn("stdin write stalled", log.getvalue())
+        self.assertTrue(pool.all_retired())
+        self.assertIsNotNone(child.returncode)
+        self.assertFalse(writer._thread.is_alive())
+
+    def test_quit_write_timeout_does_not_recurse(self):
+        child, pool = self.spawn_child("""
+import time
+print("@@READY ctx=65536 slots=1")
+time.sleep(5)
+""", .15)
+        engine = pool.primary.engine
+        writer = engine._pipe_writer
+        # Simulate the exact same timed-out writer result on the Q path; the
+        # other tests exercise a real full pipe and real clean Q delivery.
+        with patch.object(writer, "write", side_effect=TimeoutError), \
+                patch.object(engine, "_close_locked", wraps=engine._close_locked) as close, \
+                patch.object(engine, "_stalled", side_effect=AssertionError("recursive close")):
+            pool.close()
+        self.assertEqual(close.call_count, 1)
+        self.assertIsNotNone(child.returncode)
+        self.assertFalse(writer._thread.is_alive())
+
+
+    def test_concurrent_close_waits_for_failed_transaction_then_reaps(self):
+        child, pool = self.spawn_child("""
+import time
+print("@@READY ctx=65536 slots=1")
+time.sleep(5)
+""", .15)
+        engine = pool.primary.engine
+        writer = engine._pipe_writer
+        writing = threading.Event()
+
+        def blocked():
+            with engine.lock:
+                writing.set()
+                engine._write_all(b"F " + b"12345 " * 50000 + b"\n")
+
+        with concurrent.futures.ThreadPoolExecutor(2) as executor:
+            request = executor.submit(blocked)
+            self.assertTrue(writing.wait(2))
+            close = executor.submit(engine.close)
+            with self.assertRaisesRegex(server.WorkerPipeError, "stdin write timed out"):
+                request.result(timeout=2)
+            close.result(timeout=2)
+        self.assertFalse(engine.lock.locked())
+        self.assertTrue(engine.broken)
+        self.assertIsNotNone(child.returncode)
+        self.assertFalse(writer._thread.is_alive())
+
+    def test_partial_write_error_and_repeated_new_workers(self):
+        for attempt in range(3):
+            with self.subTest(attempt=attempt):
+                child, pool = self.spawn_child("""
+import sys
+print("@@READY ctx=65536 slots=1")
+sys.stdin.buffer.read(128)
+sys.exit(0)
+""", 3)
+                engine = pool.primary.engine
+                writer = engine._pipe_writer
+                self.assertTrue(writer._thread.is_alive())
+                with engine.lock:
+                    with self.assertRaisesRegex(server.WorkerPipeError, "stdin write failed"):
+                        engine._write_all(b"F " + b"12345 " * 50000 + b"\n")
+                    self.assertTrue(engine.broken)
+                    self.assertFalse(engine.ready)
+                    with self.assertRaisesRegex(server.WorkerPipeError, "lost synchronization"):
+                        engine._write_all(b"R\n")
+                pool.close()
+                self.assertIsNotNone(child.returncode)
+                self.assertFalse(writer._thread.is_alive())
+
+
+class PipeWriterOwnershipTest(unittest.TestCase):
+    def test_pending_write_does_not_hold_close_or_reuse_parent_descriptor(self):
+        # Keep the read end open without consuming it, like a descendant that
+        # inherited stdin. The parent must be able to retire without waiting
+        # for that unrelated reader or closing the writer's private descriptor.
+        rd, fd = os.pipe()
+        writer = server._PipeWriter(fd)
+        try:
+            with self.assertRaises(TimeoutError):
+                writer.write(b"x" * (1024 * 1024), time.monotonic() + .15)
+            started = time.monotonic()
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                writer.close()
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertTrue(writer._thread.is_alive())
+            self.assertIn("retaining its private pipe descriptor", log.getvalue())
+            os.close(fd)
+            fd = None
+            os.fstat(writer._fd)  # Still owned exclusively by the blocked writer.
+            new_rd, new_fd = os.pipe()
+            try:
+                os.write(new_fd, b"safe")
+                self.assertEqual(os.read(new_rd, 4), b"safe")
+            finally:
+                os.close(new_fd)
+                os.close(new_rd)
+        finally:
+            if fd is not None:
+                os.close(fd)
+            os.close(rd)
+            writer._thread.join(timeout=2)
+            writer.close()
+        self.assertFalse(writer._thread.is_alive())
+        with self.assertRaises(OSError):
+            os.fstat(writer._fd)
