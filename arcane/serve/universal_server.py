@@ -1677,10 +1677,20 @@ class TokHelper:
             self.p.stdin.write(command)
             self.p.stdin.flush()
             reply = self.p.stdout.readline()
+        # EOF after a partial token list is not a complete protocol reply.
+        # Never forward a truncated prompt or IDs outside the vocabulary.
+        if not reply.endswith(b"\n"):
+            raise RuntimeError("tokhelper encode reply ended before newline")
         r = reply.split()
         if not r or r[0] != b"I":
             raise RuntimeError("tokhelper encode failed")
-        return [int(x) for x in r[1:]]
+        try:
+            ids = [int(x) for x in r[1:]]
+        except ValueError as exc:
+            raise RuntimeError("tokhelper encode reply contains non-integer IDs") from exc
+        if any(tid < 0 or tid >= len(self.pieces) for tid in ids):
+            raise RuntimeError("tokhelper encode reply ID outside vocabulary")
+        return ids
 
     def piece_bytes(self, tid: int) -> bytes:
         return self.pieces[tid] if 0 <= tid < len(self.pieces) else b""
