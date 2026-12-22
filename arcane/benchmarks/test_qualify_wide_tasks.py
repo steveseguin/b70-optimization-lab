@@ -182,7 +182,8 @@ class Statistics(unittest.TestCase):
 
     def test_ring_pair_rejects_different_stop_ids(self):
         args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
-        row = dict(error=None, input_ids_sha256=q.digest([1]), output_ids=[1, 2], stop_ids=[0, 909], position="early")
+        row = dict(error=None, input_ids_sha256=q.digest([1]), output_ids=[1, 2] + [0]*31,
+                   stop_ids=[0, 909], position="early", boundary=2304, last_position=2335)
         runs = [dict(arm=arm, seed=2, seconds=1, rows=[],
                      native=[{"ring": {"retrieval-0": dict(row)}}]) for arm in "AB"]
         self.assertEqual(q.compare(runs, args, True)["ring_replay"]["paired"]["both_pass"], 1)
@@ -201,6 +202,34 @@ class Statistics(unittest.TestCase):
         runs[1]["native"][0]["ring"]["retrieval-0"]["output_ids"] = []
         with self.assertRaisesRegex(ValueError, "output_ids"):
             q.compare(runs, args, True)
+
+    def test_ring_pair_rejects_equal_truncated_traces(self):
+        args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
+        row = dict(error=None, input_ids_sha256=q.digest([1]), output_ids=[1]*32,
+                   stop_ids=[0], position="early", boundary=2304, last_position=2335)
+        runs = [dict(arm=arm, seed=2, seconds=1, rows=[],
+                     native=[{"ring": {"retrieval-0": dict(row)}}]) for arm in "AB"]
+        for exact in (False, True):
+            with self.subTest(exact=exact), self.assertRaisesRegex(ValueError, "incomplete ring output_ids"):
+                q.compare(runs, args, exact)
+
+    def test_ring_pair_rejects_nonwrapping_receipt(self):
+        args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
+        row = dict(error=None, input_ids_sha256=q.digest([1]), output_ids=[1]*33,
+                   stop_ids=[0], position="early", boundary=2303, last_position=2334)
+        runs = [dict(arm=arm, seed=2, seconds=1, rows=[],
+                     native=[{"ring": {"retrieval-0": dict(row)}}]) for arm in "AB"]
+        with self.assertRaisesRegex(ValueError, "boundary/last_position"):
+            q.compare(runs, args, True)
+
+    def test_ring_pair_rejects_inconsistent_last_position(self):
+        args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
+        row = dict(error=None, input_ids_sha256=q.digest([1]), output_ids=[1]*33,
+                   stop_ids=[0], position="early", boundary=2304, last_position=2334)
+        runs = [dict(arm=arm, seed=2, seconds=1, rows=[],
+                     native=[{"ring": {"retrieval-0": dict(row)}}]) for arm in "AB"]
+        with self.assertRaisesRegex(ValueError, "boundary/last_position"):
+            q.compare(runs, args, False)
 
     def test_schedule(self):
         self.assertEqual(q.schedule("abba", 0), "ABBA")
@@ -345,6 +374,12 @@ class Native(unittest.TestCase):
         task = q.Task("retrieval-0", "retrieval", "", "RX12345678")
         self.assertIsNone(q.validate(task, row["text"]))
         self.assertEqual(q.validate(task, row["raw_piece_text"]), "wrong_answer")
+
+    def test_ring_probe_rejects_missing_step_output(self):
+        w = RingFixture(RING_OUTPUT)
+        with patch.object(w, "wide_step", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "invalid ring output ID"):
+                q.ring_probe(w, w, [3]*2048, [0, 909], server)
 
     def test_ring_empty_padding_cannot_fake_boundary(self):
         w = RingFixture(RING_OUTPUT)
