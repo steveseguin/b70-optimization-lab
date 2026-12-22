@@ -26,9 +26,11 @@
 //   B70_DSV41_EP_EARLY_SLOTMAP=0 uploads large direct slot maps after the experts.
 //   B70_DSV41_EP_SLOTMAP192=1 passes 97..192 slots as an inline 192-slot map instead of a pageable upload (default 0).
 //   B70_DSV41_EP6_PARALLEL_DISPATCH=1 enables the prepared all-P2P rank workers (default 0; unprofiled W32 decode regressed 0.9904x in Wave-25R).
+//   B70_DSV41_EP6_SPIN_ITERS sets the rank worker spin budget before sleeping (default 8192, 0 parks immediately).
 //   B70_DSV41_EP_PARALLEL_PULL=0 pairs each pull with its local expert submission in sequential dispatch.
 //   B70_DSV41_EP_PREFILL_PEER_FIRST=0 disables peer-first sequential prepared dispatch at M >= 128
 //   unless B70_DSV41_EP_PEER_FIRST=1 explicitly requests it at every M.
+//   B70_DSV41_EP_FUSED_HC_COMBINE=0 restores separate EP and HC launches at M=6 and M=32.
 //   B70_DSV41_EP_VEC4_COMBINE=0 forces scalar loads in the device slot-table combine.
 //   B70_DSV41_EP_LARGE_DIRECT_COMBINE=0 restores the gather above 96 slots.
 //   Queues sharing one SYCL context (the --single-card 6-queue test) use direct device copies unless mode 0.
@@ -76,6 +78,7 @@
 #endif
 
 #ifndef B70_SHARED_HOST_ONLY
+  #include "../kernels/norm_hc/xe2_dsv41_hc.hpp"
   #include "pci_bdf.hpp"
   #include "ze_dyn_loader.hpp"
   #include <sycl/sycl.hpp>
@@ -663,6 +666,24 @@ inline void pack_ep6_direct_slots(const Plan& plan, Set set) {
     }
 }
 
+// Optional prepared EP6 continuation. Only the graph knows when the next
+// attention can consume the collapsed streams directly. A staged exchange
+// or an unqualified shape leaves submitted false and produces moe_out.
+struct EpHcCombine {
+    float* streams;
+    const float *post, *comb, *pre, *norm;
+    float* cur;
+    float eps;
+    bool submitted = false;
+
+    // Checked only for the two fixed-width fused shapes. The rank spans are
+    // already known during direct-map validation, before queue submission.
+    bool overlaps_output(const void* p, size_t span, size_t matrix_bytes) const noexcept {
+        return ranges_overlap_bytes(p, span, streams, 4 * matrix_bytes) ||
+               ranges_overlap_bytes(p, span, cur, matrix_bytes);
+    }
+};
+
 namespace detail {
 // Diagnostic gathers need only token/slot coordinates. Host routing appends
 // hits in slot order, so replaying the large map recovers their rank-local order.
@@ -686,7 +707,7 @@ inline Ep6RoutePlan ep6_gather_plan_from_slots(const uint16_t* map, int M, int t
 template <class Wire>
 inline bool check_ep6_ptr_inputs(const Wire* const (&ptrs)[kEpRanks], const uint16_t* map, size_t slots,
                                  const uint16_t* device_map, const float* shexp, float* out,
-                                 int D, size_t bytes, bool allow_vec4) {
+                                 int D, size_t bytes, bool allow_vec4, const EpHcCombine* hc = nullptr) {
     std::array<size_t, kEpRanks> rows{};
     for (size_t s = 0; s < slots; ++s) {
         const uint16_t e = map[s];
@@ -703,7 +724,8 @@ inline bool check_ep6_ptr_inputs(const Wire* const (&ptrs)[kEpRanks], const uint
         if (!rows[r]) continue;
         const size_t span = checked_mul(rows[r], row_bytes, "EP6 pointer combine span overflow");
         if (!ptrs[r] || ranges_overlap_bytes(ptrs[r], span, out, bytes) ||
-            ranges_overlap_bytes(ptrs[r], span, device_map, slots * sizeof(uint16_t)))
+            ranges_overlap_bytes(ptrs[r], span, device_map, slots * sizeof(uint16_t)) ||
+            (hc && hc->overlaps_output(ptrs[r], span, bytes)))
             throw std::invalid_argument("EP6 pointer combine: missing or overlapping active rank buffer");
         vec4 &= aligned16(ptrs[r]);
     }
@@ -1338,125 +1360,151 @@ inline EpDirectSlotMap96 build_direct_slot_map96(const Plan& plan, size_t slots)
     return map;
 }
 
-// Wave-22V: persistent rank workers for Dsv41EpComm's parallel expert phase (B70_DSV41_EPN_PARALLEL_RANKS,
-// default 1). run() hands rank ranks[i] to worker i, runs `caller` on the calling thread meanwhile, waits for every
-// dispatched worker and then rethrows the caller's exception, else the lowest dispatch index's. Each rank's work
-// touches only its own queue, so a rank queue is used by exactly one thread during the phase. Host only: no SYCL.
+// Single dispatcher. Each worker owns its queue until done_seq publishes the result.
+// run(), start() and stop() are serialized by the owner. Workers only take a
+// mutex when parking, and the owner only takes it to wake a parked worker.
 class EpRankWorkerPool {
+    struct alignas(64) Slot {
+        std::atomic<uint32_t> req_seq{0}, done_seq{0};
+        std::atomic<bool> parked{false}, stop{false}, joining{false};
+        int rank = 0;
+        void* ctx = nullptr;
+        void (*invoke)(void*, int) = nullptr;
+        std::exception_ptr error;
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::thread thread;
+    };
+
+    std::array<Slot, kMaxEpRanks - 1> slots_{};
+    int size_ = 0;
+    static constexpr uint32_t kDefaultSpinIters = 8192;
+    uint32_t spin_iters_ = kDefaultSpinIters;
+
+    static void signal(Slot& s) {
+        // SC pairs the request and parked checks with the reverse order
+        // under the lock. Either the worker sees the request or we wake it.
+        s.req_seq.store(s.req_seq.load(std::memory_order_relaxed) + 1, std::memory_order_seq_cst);
+        if (s.parked.load(std::memory_order_seq_cst)) {
+            std::lock_guard lock(s.mutex);
+            s.cv.notify_one();
+        }
+    }
+
+    void worker(Slot& s) {
+        uint32_t seen = 0;
+        for (;;) {
+            auto ready = [&] { return s.req_seq.load(std::memory_order_acquire) != seen; };
+            if (!spin(ready)) {
+                std::unique_lock lock(s.mutex);
+                s.parked.store(true, std::memory_order_seq_cst);
+                if (s.req_seq.load(std::memory_order_seq_cst) == seen) s.cv.wait(lock, ready);
+                s.parked.store(false, std::memory_order_relaxed);
+            }
+            if (s.stop.load(std::memory_order_relaxed)) return;
+            ++seen;
+            try {
+                s.invoke(s.ctx, s.rank);
+            } catch (...) {
+                s.error = std::current_exception();
+            }
+            // As for req_seq/parked, never miss a dispatcher switching
+            // from spinning to a blocking wait on this completion.
+            s.done_seq.store(seen, std::memory_order_seq_cst);
+            if (s.joining.load(std::memory_order_seq_cst)) s.done_seq.notify_one();
+        }
+    }
+
 public:
     EpRankWorkerPool() = default;
     EpRankWorkerPool(const EpRankWorkerPool&) = delete;
     EpRankWorkerPool& operator=(const EpRankWorkerPool&) = delete;
     ~EpRankWorkerPool() { stop(); }
 
-    // Spawns n workers (0 <= n < kMaxEpRanks). On a thread-creation failure the started workers are joined
-    // and the exception propagates, leaving an empty pool.
     void start(int n) {
         if (n < 0 || n >= kMaxEpRanks) throw std::invalid_argument("EpRankWorkerPool: worker count outside [0, 7]");
         stop();
-        {
-            std::lock_guard lock(mutex_);
-            stopping_ = false;
+        spin_iters_ = kDefaultSpinIters;
+        if (const char* p = std::getenv("B70_DSV41_EP6_SPIN_ITERS")) {
+            const char* end = p + std::strlen(p);
+            uint32_t iters;
+            auto result = std::from_chars(p, end, iters);
+            if (result.ec == std::errc{} && result.ptr == end) spin_iters_ = std::min<uint32_t>(iters, 1000000u);
         }
         try {
-            for (int i = 0; i < n; ++i) workers_.emplace_back([this, i] { worker(i); });
+            for (; size_ < n; ++size_) {
+                Slot& s = slots_[size_];
+                s.req_seq = s.done_seq = 0;
+                s.stop = false;
+                s.thread = std::thread([this, &s] { worker(s); });
+            }
         } catch (...) {
             stop();
             throw;
         }
     }
 
-    // Joins every worker. Idempotent; never called while run() is in progress (run() returns only after its
-    // dispatched workers finished).
     void stop() noexcept {
-        {
-            std::lock_guard lock(mutex_);
-            stopping_ = true;
+        for (int i = 0; i < size_; ++i) {
+            slots_[i].stop.store(true, std::memory_order_relaxed);
+            signal(slots_[i]);
         }
-        start_cv_.notify_all();
-        for (auto& t : workers_)
-            if (t.joinable()) t.join();
-        workers_.clear();
+        for (int i = 0; i < size_; ++i) slots_[i].thread.join();
+        size_ = 0;
     }
 
-    int size() const noexcept { return static_cast<int>(workers_.size()); }
+    int size() const noexcept { return size_; }
+    int parked_count() const noexcept {
+        int n = 0;
+        for (int i = 0; i < size_; ++i) n += slots_[i].parked.load(std::memory_order_acquire);
+        return n;
+    }
+
+    template <class Ready>
+    bool spin(Ready ready) const noexcept {
+        for (uint32_t i = 0; i < spin_iters_; ++i) {
+            if (ready()) return true;
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
+        return ready();
+    }
 
     template <class RankFn, class CallerFn>
     void run(const int* ranks, int count, RankFn& fn, CallerFn&& caller) {
         if (count < 0 || count > size() || (count && !ranks))
             throw std::invalid_argument("EpRankWorkerPool: more ranks than workers");
-        if (!count) {
-            caller();
-            return;
+        for (int i = 0; i < count; ++i) {
+            Slot& s = slots_[i];
+            s.ctx = &fn;
+            s.invoke = [](void* ctx, int rank) { (*static_cast<RankFn*>(ctx))(rank); };
+            s.rank = ranks[i];
+            signal(s);
         }
-        {
-            std::lock_guard lock(mutex_);
-            task_ctx_ = static_cast<void*>(&fn);
-            task_fn_ = +[](void* ctx, int rank) { (*static_cast<RankFn*>(ctx))(rank); };
-            task_count_ = count;
-            for (int i = 0; i < count; ++i) {
-                task_rank_[static_cast<size_t>(i)] = ranks[i];
-                errors_[static_cast<size_t>(i)] = nullptr;
-            }
-            pending_ = count;
-            ++generation_;
-        }
-        start_cv_.notify_all();
-        std::exception_ptr caller_error;
+        std::exception_ptr error;
         try {
             caller();
         } catch (...) {
-            caller_error = std::current_exception();
+            error = std::current_exception();
         }
-        std::array<std::exception_ptr, kMaxEpRanks> errors{};
-        {
-            std::unique_lock lock(mutex_);
-            done_cv_.wait(lock, [&] { return pending_ == 0; });
-            task_fn_ = nullptr;
-            task_ctx_ = nullptr;
-            task_count_ = 0;
-            for (int i = 0; i < count; ++i) errors[static_cast<size_t>(i)].swap(errors_[static_cast<size_t>(i)]);
-        }
-        if (caller_error) std::rethrow_exception(caller_error);
-        for (int i = 0; i < count; ++i)
-            if (errors[static_cast<size_t>(i)]) std::rethrow_exception(errors[static_cast<size_t>(i)]);
-    }
-
-private:
-    std::vector<std::thread> workers_;
-    std::mutex mutex_;
-    std::condition_variable start_cv_, done_cv_;
-    uint64_t generation_ = 0;
-    int pending_ = 0;
-    bool stopping_ = false;
-    void* task_ctx_ = nullptr;
-    void (*task_fn_)(void*, int) = nullptr;
-    int task_count_ = 0;
-    std::array<int, kMaxEpRanks> task_rank_{};
-    std::array<std::exception_ptr, kMaxEpRanks> errors_{};
-
-    void worker(int id) {
-        uint64_t seen = 0;
-        std::unique_lock lock(mutex_);
-        for (;;) {
-            start_cv_.wait(lock, [&] { return stopping_ || generation_ != seen; });
-            if (stopping_) return;
-            seen = generation_;
-            if (id >= task_count_) continue;  // not dispatched in this generation
-            const int rank = task_rank_[static_cast<size_t>(id)];
-            void (*fn)(void*, int) = task_fn_;
-            void* ctx = task_ctx_;
-            lock.unlock();
-            std::exception_ptr error;
-            try {
-                fn(ctx, rank);
-            } catch (...) {
-                error = std::current_exception();
+        // Drain every rank before unwinding the caller's stack. Caller
+        // exceptions take priority, then the first failing dispatch index.
+        for (int i = 0; i < count; ++i) {
+            Slot& s = slots_[i];
+            const uint32_t seq = s.req_seq.load(std::memory_order_relaxed);
+            if (!spin([&] { return s.done_seq.load(std::memory_order_acquire) == seq; })) {
+                s.joining.store(true, std::memory_order_seq_cst);
+                if (s.done_seq.load(std::memory_order_seq_cst) != seq)
+                    s.done_seq.wait(seq - 1, std::memory_order_acquire);
+                s.joining.store(false, std::memory_order_relaxed);
             }
-            lock.lock();
-            errors_[static_cast<size_t>(id)] = std::move(error);
-            if (--pending_ == 0) done_cv_.notify_all();
+            if (!error) error.swap(s.error);
+            else s.error = nullptr;
         }
+        if (error) std::rethrow_exception(error);
     }
 };
 
@@ -1487,30 +1535,52 @@ struct ThreadModeScope {
     ThreadModeScope& operator=(const ThreadModeScope&) = delete;
 };
 
-// Only peer metadata may overlap the owner export. The first run() joins
-// before any pull, even on an exception. With prepacking disabled there is
-// just one worker wave and each peer prepares its metadata after the fence.
-template <class Prepare, class Export, class Peer, class Owner>
-inline double ep6_parallel_dispatch(EpRankWorkerPool& pool, const Ep6DispatchPeers& peers,
+// One dispatch per layer. Overlap metadata with export, then let the same
+// workers pull and run their experts in place. No pull may start on a
+// failed export or metadata upload, even when another peer is already ready.
+template <class Pool, class Prepare, class Export, class Peer, class Owner>
+inline double ep6_parallel_dispatch(Pool& pool, const Ep6DispatchPeers& peers,
                                     bool prepack, bool profile, Prepare&& prepare, Export&& export_x,
                                     Peer&& peer_work, Owner&& owner_work) {
     const ThreadModes modes{};
-    if (prepack) {
-        auto prepack_rank = [&](int r) {
-            const ThreadModeScope scope(modes);
-            prepare(r);
-        };
-        pool.run(peers.ranks.data(), peers.count, prepack_rank, export_x);
-    } else {
-        export_x();
-    }
-    const double dispatch_start = profile ? now_s() : 0.0;
+    if (!prepack) export_x();
+    double dispatch_start = !prepack && profile ? now_s() : 0.0;
+    std::atomic<int> remaining{peers.count + 1};
+    std::atomic<bool> failed{false};
+    auto arrive = [&] {
+        // The last arrival publishes every preparation (including any
+        // failure) through the release sequence, without a second pool.run.
+        if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) remaining.notify_all();
+    };
+    auto prepare_and_wait = [&](auto&& fn) {
+        try {
+            fn();
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+            arrive();
+            throw;
+        }
+        arrive();
+        if (!pool.spin([&] { return remaining.load(std::memory_order_acquire) == 0; })) {
+            while (int n = remaining.load(std::memory_order_acquire))
+                remaining.wait(n, std::memory_order_acquire);
+        }
+        return !failed.load(std::memory_order_relaxed);
+    };
     auto work = [&](int r) {
         const ThreadModeScope scope(modes);
-        if (!prepack) prepare(r);
+        if (prepack) {
+            if (!prepare_and_wait([&] { prepare(r); })) return;
+        } else {
+            prepare(r);
+        }
         peer_work(r);
     };
-    pool.run(peers.ranks.data(), peers.count, work, owner_work);
+    pool.run(peers.ranks.data(), peers.count, work, [&] {
+        if (prepack && !prepare_and_wait([&] { export_x(); })) return;
+        if (prepack && profile) dispatch_start = now_s();
+        owner_work();
+    });
     return dispatch_start;
 }
 }  // namespace detail
@@ -1682,6 +1752,106 @@ template <bool Vec4, class Wire>
 }
 }  // namespace detail
 
+namespace detail {
+// For short rows the HC launcher normally uses separate post and collapse
+// kernels. Fold the six slots into post and store the collapsed value in
+// cur, saving the moe_out round trip and the reread of four streams.
+template <class Wire, class Map>
+struct EpHcPostCollapse : dsv41_hc::detail::Properties {
+    const Wire *p0, *p1, *p2, *p3, *p4, *p5;
+    Map map;
+    const float* shexp;
+    float* streams;
+    const float *post, *comb, *pre;
+    float* cur;
+
+    void operator()(sycl::nd_item<1> it) const {
+        using V = sycl::float4;
+        constexpr uint32_t stride = kEmbd / 4;
+        const uint32_t i = it.get_global_linear_id(), m = i / stride, d = i % stride;
+        const auto load = [&](int k) -> V {
+            const int slot = int(m) * kTopK + k;
+            uint16_t e;
+            if constexpr (std::is_pointer_v<Map>) e = map[slot];
+            else e = map.get(slot);
+            if (e == kEmptyDirectSlot) return V(0.0f);
+            const int r = int(e & 7u);
+            const Wire* pr = r == 0 ? p0 : r == 1 ? p1 : r == 2 ? p2 : r == 3 ? p3 : r == 4 ? p4 : p5;
+            return load_ep_hit<true>(pr, (e >> 3) * stride + d);
+        };
+        V y = load(0);
+#pragma unroll
+        for (int k = 1; k < kTopK; ++k) y = y + load(k);
+        y = y + reinterpret_cast<const V*>(shexp)[i];
+
+        // All four residuals must be read before the first in-place store.
+        V* x = reinterpret_cast<V*>(streams) + m * 4 * stride + d;
+        const V x0 = x[0], x1 = x[stride], x2 = x[2 * stride], x3 = x[3 * stride];
+        const float* c = comb + m * 16;
+        V h;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const V r = c[j] * x0 + c[4 + j] * x1 + c[8 + j] * x2 + c[12 + j] * x3;
+            const V o = post[m * 4 + j] * y + r;
+            x[j * stride] = o;
+            if (j == 0) h = pre[m * 4] * o;
+            else h = h + pre[m * 4 + j] * o;
+        }
+        reinterpret_cast<V*>(cur)[i] = h;
+    }
+};
+
+// Same lane order, SG16 butterflies and final multiplies as CollapseNormCached.
+struct EpHcRmsNorm : dsv41_hc::detail::Properties {
+    float* cur;
+    const float* norm;
+    float eps;
+    dsv41_hc::detail::Partials partials;
+
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr uint32_t wg = dsv41_hc::detail::WG;
+        const uint32_t l = it.get_local_linear_id();
+        float* row = cur + it.get_group(0) * kEmbd;
+        // Issue the independent weight loads before the subgroup reduction.
+        float h[kEmbd / wg], weight[kEmbd / wg];
+        float ss = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < kEmbd / wg; ++i) {
+            h[i] = row[l + wg * i];
+            weight[i] = norm[l + wg * i];
+            ss += h[i] * h[i];
+        }
+        const float r = sycl::rsqrt(dsv41_hc::detail::sum256(it, partials, ss) / kEmbd + eps);
+#pragma unroll
+        for (uint32_t i = 0; i < kEmbd / wg; ++i) {
+            const uint32_t d = l + wg * i;
+            row[d] = (h[i] * r) * weight[i];
+        }
+    }
+};
+
+template <class Wire, class Map>
+inline sycl::event launch_ep_hc(sycl::queue& q, const Wire* const* p, Map map, const float* shexp,
+                                EpHcCombine& hc, int M) {
+    static_assert(kEmbd == dsv41_hc::D && dsv41_hc::S == 4);
+    require(q.is_in_order(), "EP6 HC combine: queue must be in-order");
+    dsv41_hc::detail::validate_rms_eps(hc.eps);
+    dsv41_hc::detail::validate_post_combine_collapse_io(
+        shexp, hc.streams, hc.post, hc.comb, hc.pre, hc.norm, hc.streams, hc.cur, M);
+    q.parallel_for(sycl::nd_range<1>{size_t(M) * kEmbd / 4, 64},
+                   EpHcPostCollapse<Wire, Map>{{}, p[0], p[1], p[2], p[3], p[4], p[5], map, shexp,
+                                               hc.streams, hc.post, hc.comb, hc.pre, hc.cur});
+    auto done = q.submit([&](sycl::handler& h) {
+        constexpr size_t wg = dsv41_hc::detail::WG;
+        dsv41_hc::detail::Partials partials(dsv41_hc::detail::SG, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(M) * wg, wg},
+                       EpHcRmsNorm{{}, hc.cur, hc.norm, hc.eps, partials});
+    });
+    hc.submitted = true;
+    return done;
+}
+}  // namespace detail
+
 // Direct P2P EP6 combine: reads pre-weighted hit rows straight from each rank's IPC import/local
 // hit buffer and reduces in exact left-to-right FP32 order, eliminating owner-queue gather memcpys.
 template <int TopK, bool HasShexp, bool Vec4, bool HalfWire = false, class SlotMap = EpDirectSlotMap96>
@@ -1728,7 +1898,7 @@ inline sycl::event launch_direct_combine(
     sycl::queue& q, const detail::EpWire<HalfWire>* p0, const detail::EpWire<HalfWire>* p1,
     const detail::EpWire<HalfWire>* p2, const detail::EpWire<HalfWire>* p3,
     const detail::EpWire<HalfWire>* p4, const detail::EpWire<HalfWire>* p5, const float* shexp,
-    float* out, const SlotMap& slot_map, int M, int D) {
+    float* out, const SlotMap& slot_map, int M, int D, EpHcCombine* hc = nullptr) {
     static_assert(TopK == kTopK || TopK == kDsparkTopK);
     static_assert(std::is_same_v<SlotMap, EpDirectSlotMap96> || std::is_same_v<SlotMap, EpDirectSlotMap192>);
     detail::require(q.is_in_order(), "EP6 direct combine: queue must be in-order");
@@ -1741,6 +1911,11 @@ inline sycl::event launch_direct_combine(
     const detail::EpWire<HalfWire>* rank_ptrs[kEpRanks] = {p0, p1, p2, p3, p4, p5};
     auto aligned16 = [](const void* p) noexcept { return !p || (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
     bool vec4 = (D % 4 == 0) && aligned16(shexp) && aligned16(out);
+    if (hc) {
+        hc->submitted = false;
+        if (M != 6 || D != kEmbd || !vec4 || !shexp || !aligned16(hc->streams) || !aligned16(hc->cur))
+            hc = nullptr;
+    }
     const int n_slots = M * TopK;
     for (int s = 0; s < n_slots; ++s) {
         const uint16_t e = slot_map.get(s);
@@ -1753,9 +1928,14 @@ inline sycl::event launch_direct_combine(
         // Verify the referenced row (at least through h+1 rows) does not overlap out.
         const size_t row_bytes = checked_mul(static_cast<size_t>(D), sizeof(*pr), "EP6 direct combine row overflow");
         const size_t need_bytes = checked_mul(h + 1, row_bytes, "EP6 direct combine span overflow");
-        detail::require(!ranges_overlap_bytes(pr, need_bytes, out, bytes),
+        detail::require(!ranges_overlap_bytes(pr, need_bytes, out, bytes) &&
+                            (!hc || !hc->overlaps_output(pr, need_bytes, bytes)),
                         "EP6 direct combine: active rank buffer overlaps out");
         vec4 &= (reinterpret_cast<uintptr_t>(pr) & (4 * sizeof(*pr) - 1)) == 0;
+    }
+    if constexpr (TopK == kTopK && std::is_same_v<SlotMap, EpDirectSlotMap96>) {
+        if (hc && vec4)
+            return detail::launch_ep_hc(q, rank_ptrs, slot_map, shexp, *hc, M);
     }
     const size_t n_items = vec4 ? (total >> 2) : total;
     constexpr size_t wg = 256;
@@ -1818,7 +1998,8 @@ inline sycl::event launch_direct_combine_ptr(
     const detail::EpWire<HalfWire>* p2, const detail::EpWire<HalfWire>* p3,
     const detail::EpWire<HalfWire>* p4, const detail::EpWire<HalfWire>* p5, const float* shexp,
     float* out, const uint16_t* d_slot_map, const uint16_t* host_slot_map,
-    int M, int D, int max_M, bool allow_vec4 = env_flag_on_default_true("B70_DSV41_EP_VEC4_COMBINE")) {
+    int M, int D, int max_M, bool allow_vec4 = env_flag_on_default_true("B70_DSV41_EP_VEC4_COMBINE"),
+    EpHcCombine* hc = nullptr) {
     static_assert(TopK == kTopK || TopK == kDsparkTopK);
     detail::require(q.is_in_order(), "EP6 pointer combine: queue must be in-order");
     detail::require(M >= 1 && M <= max_M && D >= 1 && out && d_slot_map && host_slot_map,
@@ -1832,8 +2013,20 @@ inline sycl::event launch_direct_combine_ptr(
                     !ranges_overlap_bytes(d_slot_map, slot_bytes, out, bytes),
                     "EP6 pointer combine: overlapping shexp, slot map or output");
     const detail::EpWire<HalfWire>* rank_ptrs[kEpRanks] = {p0, p1, p2, p3, p4, p5};
+    if (hc) {
+        hc->submitted = false;
+        if (M != 32 || D != kEmbd || !allow_vec4 || !shexp || !dsv41_hc::detail::aligned16(hc->streams) ||
+            !dsv41_hc::detail::aligned16(hc->cur))
+            hc = nullptr;
+    }
     const bool vec4 = detail::check_ep6_ptr_inputs(rank_ptrs, host_slot_map, slots, d_slot_map,
-                                                   shexp, out, D, bytes, allow_vec4);
+                                                   shexp, out, D, bytes, allow_vec4, hc);
+    if constexpr (TopK == kTopK) {
+        if (hc && vec4) {
+            detail::require(!hc->overlaps_output(d_slot_map, slot_bytes, bytes), "EP6 HC: slot map overlaps output");
+            return detail::launch_ep_hc(q, rank_ptrs, d_slot_map, shexp, *hc, M);
+        }
+    }
     const size_t n_items = bytes / sizeof(float) / (vec4 ? 4 : 1);
     constexpr size_t wg = 256;
     detail::require(n_items <= SIZE_MAX - (wg - 1), "EP6 pointer combine: grid overflow");
@@ -2803,10 +2996,10 @@ public:
                                            float* owner_out_dev, OnOwnerReady&& on_owner_ready,
                                            PrepareRank&& prepare_local_experts, const Ep6BlockPlacement* place = nullptr,
                                            bool fp16_x_pull = false, bool fp16_out_combine = false,
-                                           bool skip_zero_weights = false) {
+                                           bool skip_zero_weights = false, EpHcCombine* hc = nullptr) {
         return exchange_impl<kTopK, true>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
                                     owner_shexp_dev, owner_out_dev, on_owner_ready, prepare_local_experts, place,
-                                    fp16_x_pull, fp16_out_combine, skip_zero_weights);
+                                    fp16_x_pull, fp16_out_combine, skip_zero_weights, hc);
     }
 
     // With B70_DSV41_DRAFT_ACTIVATION_SPAN=1 / B70_DSV41_EP_ACTIVATION_SPAN=1, a direct peer callback must not read x rows
@@ -3189,8 +3382,9 @@ private:
                                PrepareRank& prepare_local_experts,
                                const Ep6BlockPlacement* place = nullptr,
                                bool fp16_x_pull = false, bool fp16_out_combine = false,
-                               bool skip_zero_weights = false) {
+                               bool skip_zero_weights = false, EpHcCombine* hc = nullptr) {
         static_assert(TopK == kTopK || TopK == kDsparkTopK);
+        if (hc) hc->submitted = false;
         wait_gpu_route_pending();
         const bool pre_match = overlap_ && preexport_x_ && (preexported_phase_ == (ex_phase_ ^ 1)) &&
                                (preexported_owner_ == owner_rank) && (preexported_src_ == owner_norm_x_dev) &&
@@ -3333,7 +3527,7 @@ private:
         try {
             const double tp_pre0 = profile_ep_ ? now_s() : 0.0;
             // Previous experts have drained. Peer metadata uses only q(r) and
-            // its own persistent host stage. No worker reads x in this wave.
+            // its own persistent host stage. Workers cannot pull x until export succeeds.
             const auto prepare_export = [&] {
                 if (early_map) pack_host_map();
                 wait_phase_combine(ph);
@@ -3445,14 +3639,14 @@ private:
                         pack_ep6_direct_slots<TopK>(plan, [&](int slot, uint16_t e) { slot_map.set(slot, e); });
                         return launch_direct_combine<TopK, HalfWire, SlotMap>(
                             qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3), ptr_for(4), ptr_for(5),
-                            owner_shexp_dev, owner_out_dev, slot_map, M, kEmbd);
+                            owner_shexp_dev, owner_out_dev, slot_map, M, kEmbd, hc);
                     };
                     if (inline192) return inline_combine.template operator()<EpDirectSlotMap192>();
                     if (!large) return inline_combine.template operator()<EpDirectSlotMap96>();
                     return launch_direct_combine_ptr<TopK, HalfWire>(
                         qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3), ptr_for(4), ptr_for(5),
                         owner_shexp_dev, owner_out_dev, d_slot_map, host_slot_map_.data(), M, kEmbd, max_M_,
-                        vec4_combine_);
+                        vec4_combine_, hc);
                 };
                 const sycl::event cev = use_fp16_out ? launch.template operator()<true>()
                                                     : launch.template operator()<false>();
@@ -4702,7 +4896,7 @@ private:
                 // is enqueued on its in-order q(r) without a wait, before any rank work. Each peer's routed experts
                 // queue behind its own pull, so all pulls run concurrently with the owner's shared/routed work and
                 // the peers' host-side prep. q(r) is touched here before rank_pool_.run hands rank r to its worker
-                // (the pool's mutex orders the two). The export region is reused only after the q(r) drains below.
+                // (request publication orders the two). The export region is reused only after the q(r) drains below.
                 bool fast_x = epn_fast_ && nb <= cap_embd_;
                 for (int i = 0; fast_x && i < n_peers; ++i) fast_x = peer_ok_[peers[size_t(i)]][owner];
                 if (n_peers > 0) ++(fast_x ? epn_stats_.fast_x : epn_stats_.fanout_x);

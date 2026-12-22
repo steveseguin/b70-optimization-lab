@@ -1483,6 +1483,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool f32_dpas_ = env_flag("B70_DSV41_F32_DPAS", true);
     bool f32_dpas_slm_ = env_flag("B70_DSV41_F32_DPAS_SLM", true);
     bool fast_hc_ = env_flag("B70_DSV41_FAST_HC", true);
+    bool ep_fused_hc_combine_ = env_flag("B70_DSV41_EP_FUSED_HC_COMBINE", true);
     bool hc_fuse_post_collapse_ = env_flag("B70_DSV41_HC_FUSE_POST_COLLAPSE", true);
     bool fast_f32_gemm_ = env_flag("B70_DSV41_FAST_F32_GEMM", true);
     bool preupload_moe_meta_ = env_flag("B70_DSV41_PREUPLOAD_MOE_META", true);
@@ -3888,7 +3889,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d q5k_pf_v4=%d ll_strided_woa=%d dual_sh_pf=%d moe_w20w_pf=%d fuse_derope=%d topk_dpas=%d hc_fuse=%d "
                      "mla_splitk=%d mla_h64=%d w21a_gu_nt2=%d ep_prepack=%d ep_early_sm=%d "
                      "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d f32_dpas_slm=%d q5k_v5=%d ep_pf_peer_first=%d ep_vec4_comb=%d "
-                     "hc_dpas_mix=%d ll_woa_1l=%d lossless_dual_shexp=%d "
+                     "ep6_parallel_dispatch=%d ep_fused_hc_combine=%d hc_dpas_mix=%d ll_woa_1l=%d lossless_dual_shexp=%d "
                      "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d q5k_v6=%d q5k_dual_sh_v6=%d lossless_hits_mr=%d "
                      "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d "
                      "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d "
@@ -3923,7 +3924,10 @@ class DeepSeek41Graph final : public ModelGraph {
                      (ep_comm ? int(ep_comm->prepack_meta_enabled()) : 0), (ep_comm ? int(ep_comm->early_slotmap_enabled()) : 0),
                      int(q5k_dual_sh_v4_), int(rms_pack_fuse_), int(f32_dpas_), int(f32_dpas_slm_),
                      int(q5k_prefill_v5_), (ep_comm ? int(ep_comm->prefill_peer_first_enabled()) : 0),
-                     (ep_comm ? int(ep_comm->vec4_combine_enabled()) : 0), int(hc_dpas_mix_), int(lossless_strided_woa_1l_),
+                     (ep_comm ? int(ep_comm->vec4_combine_enabled()) : 0),
+                     int(ep_comm && ep_comm->parallel_dispatch_enabled()),
+                     int(ep_comm && ep_fused_hc_combine_ && fast_hc_ && hc_fuse_post_collapse_),
+                     int(hc_dpas_mix_), int(lossless_strided_woa_1l_),
                      int(lossless_dual_shexp_), int(mla_qtile_), int(lossless_dual_qkv_), int(lossless_q5k_mr_),
                      int(q5k_prefill_v6_), int(q5k_dual_sh_v6_), int(lossless_hits_mr_),
                      int(q5k_dual_qkv_v6_), int(q5k_wqb_rope_v6_), int(qkv_norm_rope_fuse_),
@@ -6475,7 +6479,7 @@ private:
         return highk;
     }
 
-    void ffn(const Block& b, int M) {
+    void ffn(const Block& b, int M, dsv41_ep::EpHcCombine* hc) {
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
@@ -6796,7 +6800,7 @@ private:
                 const sycl::half* x_hf, sycl::half* out_hf) {
                 run_local_experts(b, M, rank, hits, n, x, out, x_hf, out_hf);
             },
-            rk.sh_out, rk.moe_out, shared, prepare_rank, place, fp16_pull, fp16_combine, speed_mode_ || highk);
+            rk.sh_out, rk.moe_out, shared, prepare_rank, place, fp16_pull, fp16_combine, speed_mode_ || highk, hc);
         if (hits_hist) {
             HitsPhaseHist& hp = hist_for(M);
             ++hp.moe_layers;
@@ -6956,13 +6960,19 @@ private:
                                                        rms_eps, fast_hc_);
         }
         profile_end(q, bp_.hc_norm_s);
-        ffn(b, M);
-        profile_end(q, bp_.ep_moe_s);
         const int next_il = b.il + 1;
         const bool next_has_tap = tap_rows_ > 0 && next_il >= kTapLayer0 && next_il < kTapLayer0 + 3;
         const bool fuse_next_attn = allow_next_attn_fusion && hc_fuse_post_collapse_ && (next_il < kLayers) &&
                                     (blocks[size_t(next_il)].owner == b.owner) &&
                                     (blocks[size_t(next_il)].engram < 0) && !next_has_tap;
+        // Only the prepared, direct EP6 path may consume the HC continuation.
+        // Other exchanges still materialize moe_out for the normal HC launcher.
+        dsv41_ep::EpHcCombine hc{rk.streams, rk.post_f, rk.comb_f, rk.pre_prev,
+                                 fuse_next_attn ? blocks[size_t(next_il)].attn_norm : nullptr, rk.cur, rms_eps};
+        const bool try_ep_hc = fuse_next_attn && ep_fused_hc_combine_ && fast_hc_ && (M == 6 || M == 32);
+        ffn(b, M, try_ep_hc ? &hc : nullptr);
+        profile_end(q, bp_.ep_moe_s);
+        if (hc.submitted) return true;
         if (fuse_next_attn) {
             dsv41_hc::launch_dsv41_hc_post_combine_collapse_rmsnorm(
                 q, rk.moe_out, rk.streams, rk.post_f, rk.comb_f, rk.pre_prev, blocks[size_t(next_il)].attn_norm,

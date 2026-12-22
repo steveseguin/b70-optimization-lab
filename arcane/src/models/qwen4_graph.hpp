@@ -6474,6 +6474,7 @@ private:
         decltype(acquire_xn_p()) xn_p{};
         const bool bf16 = use_p2p_bf16(x_elems, q);
         bool used_fused = false;
+        const TpP2pGpuBarrier* mailbox = nullptr;  // set when the fused kernel runs the peer rendezvous itself
         auto do_reduce = [&](const auto* const* srcs, float* dst) -> sycl::event {
             xn_p = acquire_xn_p();
             out_xn_p_ready = xn_p.ready();
@@ -6486,10 +6487,11 @@ private:
             if (launch_tp_p2p_hc_combine_and_norm(q, tp, srcs, res, inj,
                                                   next_w_norm, xn, rows, hc, cfg.n_embd, cfg.rms_eps,
                                                   xn_p.fp16, xn_p.bf16, xn_p.bf16_plane,
-                                                  pr ? &ev : nullptr)) {
+                                                  pr ? &ev : nullptr, mailbox)) {
                 used_fused = true;
                 return ev;
             }
+            if (mailbox) launch_tp_p2p_mailbox(q, *mailbox);  // not fused after all: rendezvous on its own first
             sycl::event ev_f = launch_tp_p2p_reduce(q, tp, srcs, dst, static_cast<size_t>(rows) * cfg.n_embd);
             const double extra_b = xn_p.bf16 ? (static_cast<double>(rows) * hc_dim * 4.0)
                                  : (xn_p.fp16 ? (static_cast<double>(rows) * hc_dim * 2.0) : 0.0);
@@ -6499,10 +6501,18 @@ private:
                                             xn_p.fp16, xn_p.bf16, xn_p.bf16_plane);
             return ev_f;
         };
-        float* out = allreduce.allreduce_p2p_rank_custom(
-            r, q, rk.p2p_partial.phase, x_elems,
-            std::forward<PreWaitFn>(while_inflight), do_reduce,
-            pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr, dtag, bf16);
+        float* out = nullptr;
+        if (tp_p2p_fused_barrier_would_run(allreduce, x_elems, q, bf16)) {
+            out = allreduce_p2p_rank_fused_barrier(
+                allreduce, r, q, rk.p2p_partial.phase, x_elems, bf16,
+                std::forward<PreWaitFn>(while_inflight), do_reduce, mailbox,
+                pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr);
+        } else {
+            out = allreduce.allreduce_p2p_rank_custom(
+                r, q, rk.p2p_partial.phase, x_elems,
+                std::forward<PreWaitFn>(while_inflight), do_reduce,
+                pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr, dtag, bf16);
+        }
         rk.p2p_partial.flip();
         rk.d_partial = rk.p2p_partial.cur();
         if (pr) {
@@ -6550,6 +6560,7 @@ private:
         const double t0 = pr ? now_s() : 0.0;
         const bool bf16 = use_p2p_bf16(x_elems, q);
         bool used_fused = false;
+        const TpP2pGpuBarrier* mailbox = nullptr;
         auto do_reduce = [&](const auto* const* srcs, float* dst) -> sycl::event {
             decltype(srcs[0] + offset) slice[TP_MAX_RANKS]{};
             if (offset) {
@@ -6558,19 +6569,28 @@ private:
             }
             sycl::event ev;
             if (launch_tp_p2p_hc_combine(q, tp, srcs, res, inj,
-                                         rows, hc, cfg.n_embd, pr ? &ev : nullptr)) {
+                                         rows, hc, cfg.n_embd, pr ? &ev : nullptr, mailbox)) {
                 used_fused = true;
                 return ev;
             }
+            if (mailbox) launch_tp_p2p_mailbox(q, *mailbox);  // not fused after all: rendezvous on its own first
             sycl::event ev_f = launch_tp_p2p_reduce(q, tp, srcs, dst, static_cast<size_t>(rows) * cfg.n_embd);
             ScopedProfSink _(pr, "hc_combine", static_cast<double>(rows) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
             launch_hc_post_combine(q, res, dst, inj, rows, hc, cfg.n_embd);
             return ev_f;
         };
-        float* out = allreduce.allreduce_p2p_rank_custom(
-            r, q, rk.p2p_partial.phase, x_elems,
-            std::forward<PreWaitFn>(while_inflight), do_reduce,
-            pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr, dtag, bf16);
+        float* out = nullptr;
+        if (tp_p2p_fused_barrier_would_run(allreduce, x_elems, q, bf16)) {
+            out = allreduce_p2p_rank_fused_barrier(
+                allreduce, r, q, rk.p2p_partial.phase, x_elems, bf16,
+                std::forward<PreWaitFn>(while_inflight), do_reduce, mailbox,
+                pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr);
+        } else {
+            out = allreduce.allreduce_p2p_rank_custom(
+                r, q, rk.p2p_partial.phase, x_elems,
+                std::forward<PreWaitFn>(while_inflight), do_reduce,
+                pr ? &ev_mark : nullptr, pr ? &ev_red : nullptr, dtag, bf16);
+        }
         rk.p2p_partial.flip();
         rk.d_partial = rk.p2p_partial.cur();
         if (pr) {

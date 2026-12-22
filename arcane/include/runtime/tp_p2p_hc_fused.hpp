@@ -17,6 +17,12 @@ inline bool tp_p2p_hc_per_stream_enabled() noexcept {
     return on;
 }
 
+// Wave-25X: run the FP32 peer rendezvous inside the fused reduce kernel. 0 restores the separate mailbox launch.
+inline bool tp_p2p_fused_barrier_enabled() noexcept {
+    static const bool on = env_flag("B70_TP_P2P_FUSED_BARRIER", true);
+    return on;
+}
+
 namespace detail {
 
 inline sycl::float4 ld_f4(const float* base, size_t idx4) noexcept {
@@ -441,6 +447,201 @@ struct TpP2pHcCombineNormStream2048Kernel {
     }
 };
 
+// Wave-25X: the TpP2pGpuBarrier rendezvous, run by each work-group ahead of its peer reads.
+// This rank's payload was written by earlier kernels on the in-order queue, so it is complete before any
+// group starts and whichever group arrives first may publish it.
+// No deadlock, for any group count or dispatch order: a group waits only for the peers' signals. On each
+// peer that signal comes from the first group to run, which sends it before it waits for anything. No
+// group ever waits for another group on its own GPU. A missing peer ends at TpP2pGpuBarrier::poll_limit.
+// Peers overwrite the phase read here only after the next collective's signal from this rank, and the
+// in-order queue sends that after this kernel has finished.
+struct TpP2pInlineBarrier {
+    TpP2pGpuBarrier mailbox;
+
+    // Call from one work item per group, then cross a group barrier before reading peer memory.
+    void arrive(bool many_groups) const {
+        constexpr auto system = sycl::memory_scope::system;
+        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, system,
+                                      sycl::access::address_space::global_space>;
+        using Claim = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                       sycl::access::address_space::global_space>;
+        constexpr unsigned stride = TpP2pGpuBarrier::stride;
+        const uint32_t seq = mailbox.seq;
+        Slot timeout(mailbox.own[TpP2pGpuBarrier::timeout_slot]);
+        const uint32_t failed = timeout.load(sycl::memory_order::relaxed);
+        if (failed) return;
+        // Peers never write this rank's own slot, so it holds the last claimed sequence.
+        // Always update it (even for !many_groups) to prevent a 2^32 - 1 wrap match on the next many_groups call.
+        Claim own_claim(mailbox.own[mailbox.rank * stride]);
+        const bool first = !many_groups ? (own_claim.store(seq), true) : (own_claim.exchange(seq) != seq);
+        if (first) {
+            sycl::atomic_fence(sycl::memory_order::release, system);
+#pragma unroll
+            for (int k = 0; k < TP_MAX_RANKS; ++k) {
+                if (k < mailbox.world && k != mailbox.rank)
+                    Slot(mailbox.boxes[k][mailbox.rank * stride]).store(seq, sycl::memory_order::relaxed);
+            }
+        }
+        unsigned polls = 0;
+        for (int k = 0; k < mailbox.world; ++k) {
+            if (k == mailbox.rank) continue;
+            Slot slot(mailbox.own[k * stride]);
+            while (static_cast<int32_t>(slot.load(sycl::memory_order::acquire) - seq) < 0) {
+                if (++polls == TpP2pGpuBarrier::poll_limit) {
+                    timeout.store(seq, sycl::memory_order::relaxed);
+                    return;
+                }
+            }
+        }
+        sycl::atomic_fence(sycl::memory_order::acquire, system);
+    }
+};
+
+template <class Kernel>
+struct TpP2pWithBarrier {
+    Kernel body;
+    TpP2pInlineBarrier rendezvous;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag tag) const { return body.get(tag); }
+
+    void operator()(sycl::nd_item<1> it) const {
+        if (it.get_local_linear_id() == 0) rendezvous.arrive(it.get_group_range(0) > 1);
+        // Formally emit CrossWorkgroupMemory so peer loads in body(it) cannot hoist across the barrier.
+        it.barrier(sycl::access::fence_space::global_space);
+        body(it);
+    }
+};
+
+// TpP2pPackBf16GpuBarrier with the same arrival counting (only the last group signals and waits), but a
+// work-group fence per thread instead of a system one: the group shares an L1, and the last group's
+// leader acquires every other group's writes before its system-scope release.
+struct TpP2pPackBf16InlineBarrier {
+    TpP2pInlineBarrier rendezvous;
+    const float* src;
+    uint16_t* packed;
+    size_t n4;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        for (size_t i = it.get_global_linear_id(); i < n4; i += it.get_global_range(0)) {
+            const auto v = reinterpret_cast<const sycl::float4*>(src)[i];
+            reinterpret_cast<sycl::ushort4*>(packed)[i] = tp_p2p_pack_bf16x4(v);
+        }
+        sycl::group_barrier(it.get_group(), sycl::memory_scope::system);
+        if (it.get_local_linear_id() != 0) return;
+        const uint32_t groups = static_cast<uint32_t>(it.get_group_range(0));
+        if (groups > 1) {
+            using Arrivals = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                              sycl::access::address_space::global_space>;
+            Arrivals arrived(rendezvous.mailbox.own[TpP2pGpuBarrier::pack_arrivals_slot]);
+            if (arrived.fetch_add(1u, sycl::memory_order::acq_rel) + 1u != groups) return;
+            arrived.store(0u);
+        }
+        rendezvous.arrive(false);
+    }
+};
+
+namespace detail {
+template <class Kernel>
+inline void tp_p2p_hc_parallel_for(sycl::handler& h, const sycl::nd_range<1>& nr, const Kernel& kernel,
+                                   const TpP2pGpuBarrier* mailbox) {
+    if constexpr (std::is_same_v<typename Kernel::Wire, float>) {
+        if (mailbox) {
+            h.parallel_for(nr, TpP2pWithBarrier<Kernel>{kernel, {*mailbox}});
+            return;
+        }
+    } else if (mailbox) {
+        throw std::logic_error("Qwen4: the in-kernel P2P barrier needs an FP32 payload");
+    }
+    h.parallel_for(nr, kernel);
+}
+} // namespace detail
+
+// The GPU-mailbox branch of TPAllReduce::allreduce_p2p_rank_custom, with the mailbox handed to the reduce
+// kernel (FP32) or run at the end of the pack kernel (BF16). Call only when tp_p2p_fused_barrier_would_run()
+// holds. launch(srcs, dst) submits one reduce kernel, which must run the rendezvous when handed_over is set
+// (it is, during an FP32 launch only). All ranks take the same branch in the same order.
+// Row limits are where the saving stops being clear: FP32 is a tie at 16 rows, BF16 still gains there.
+inline constexpr size_t TP_P2P_FUSED_BARRIER_MAX_F32 = 8u * 2048u;
+inline constexpr size_t TP_P2P_FUSED_BARRIER_MAX_BF16 = 16u * 2048u;
+
+inline bool tp_p2p_fused_barrier_would_run(const TPAllReduce& ar, size_t count, const sycl::queue& q, bool bf16) {
+    return tp_p2p_fused_barrier_enabled() && tp_p2p_hc_fused_enabled() && (ar.tp == 2 || ar.tp == 4) &&
+           count <= (bf16 ? TP_P2P_FUSED_BARRIER_MAX_BF16 : TP_P2P_FUSED_BARRIER_MAX_F32) && (count & 3u) == 0u &&
+           (bf16 ? ar.p2p_bf16_would_run(count, q) : ar.p2p_gpu_barrier_would_run(count, q));
+}
+
+// For a caller whose fused kernel refused the launch after the mailbox was handed over.
+inline void launch_tp_p2p_mailbox(sycl::queue& q, const TpP2pGpuBarrier& box) {
+    if (!q.is_in_order()) throw std::logic_error("Qwen4: P2P mailbox needs an in-order queue");
+    const TpP2pGpuBarrier mailbox = box;
+    q.single_task(mailbox);
+}
+
+template <class PreWaitFn, class LaunchFn>
+inline float* allreduce_p2p_rank_fused_barrier(TPAllReduce& ar, int r, sycl::queue& q, uint32_t in_phase, size_t count,
+                                               bool bf16, PreWaitFn&& while_inflight, LaunchFn&& launch,
+                                               const TpP2pGpuBarrier*& handed_over,
+                                               sycl::event* out_mark = nullptr, sycl::event* out_reduce = nullptr) {
+    if (!ar.p2p_ready || (ar.tp != 2 && ar.tp != 4) || ar.diag_on || r < 0 || r >= ar.tp ||
+        count > ar.p2p_cap || count > ar.p2p_gpu_max_elems || (count & 3u) != 0u ||
+        (bf16 && !ar.p2p_bf16_storage) || !q.is_in_order())
+        throw std::logic_error("Qwen4: fused P2P barrier called outside its contract");
+    while_inflight();
+    const uint32_t ph = in_phase & 1u;
+    const float* srcs[TP_MAX_RANKS]{};
+    for (int k = 0; k < ar.tp; ++k) srcs[k] = ar.p2p_src[r][k][ph];
+    if (out_mark) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        const bool discard = q.has_property<sycl::ext::oneapi::property::queue::discard_events>();
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+        if (discard) throw std::invalid_argument("Qwen4: fused P2P barrier requested events on a discard_events queue");
+        *out_mark = q.ext_oneapi_submit_barrier();
+    }
+    // Same host rendezvous while kernels load as the separate mailbox: module creation must not use up
+    // a peer's poll budget.
+    const size_t warm_bkt = ::b70::verify_mode_on() ? 3u : (count <= 8192u ? 0u : (count <= 32768u ? 1u : 2u));
+    if (ar.p2p_gpu_warm_cnt[warm_bkt][r] < TPAllReduce::kP2pGpuWarmCollectives) {
+        q.wait_and_throw();
+        ar.barrier.arrive("Qwen4: peer aborted during fused P2P barrier warmup");
+        ++ar.p2p_gpu_warm_cnt[warm_bkt][r];
+    }
+    if (ar.p2p_gpu_seq[r] == UINT32_MAX) ar.p2p_gpu_seq[r] = 0;
+    const uint32_t seq = ++ar.p2p_gpu_seq[r];
+    ar.p2p_gpu_pending[r] = true;
+    const TpP2pGpuBarrier mailbox{ar.p2p_inbox[r], ar.p2p_inbox[r][r], r, ar.tp, seq};
+    float* dst = ar.p2p_own[r][ph ^ 1u];
+    sycl::event ev;
+    if (bf16) {
+        const uint16_t* peers[TP_MAX_RANKS]{};
+        for (int k = 0; k < ar.tp; ++k) peers[k] = ar.p2p_bf16_phase(r, k, ph);
+        const size_t groups = std::clamp((count + 1023u) / 1024u, size_t{1}, size_t{16});
+        q.parallel_for(sycl::nd_range<1>(groups * TP_P2P_REDUCE_WG, TP_P2P_REDUCE_WG),
+                       TpP2pPackBf16InlineBarrier{{mailbox}, srcs[r], ar.p2p_bf16_phase(r, r, ph), count / 4u});
+        ev = launch(peers, dst);
+    } else {
+        struct ResetHandover {
+            const TpP2pGpuBarrier*& ref;
+            ~ResetHandover() { ref = nullptr; }
+        } reset{handed_over};
+        handed_over = &mailbox;
+        ev = launch(srcs, dst);
+    }
+    if (out_reduce) *out_reduce = std::move(ev);
+    return dst;
+}
+
 // Returns false when disabled or when the fixed HC=4, E=2048/alignment contract is not met.
 // No event dependencies are created; safe on discard-events queues.
 inline bool can_launch_tp_p2p_hc_combine_and_norm(
@@ -478,7 +679,8 @@ inline bool launch_tp_p2p_hc_combine_and_norm(
     sycl::half* next_xn_fp16 = nullptr,
     sycl::ext::oneapi::bfloat16* next_xn_bf16 = nullptr,
     size_t next_xn_bf16_plane = 0,
-    sycl::event* out_ev = nullptr
+    sycl::event* out_ev = nullptr,
+    const TpP2pGpuBarrier* mailbox = nullptr
 ) {
     if (!detail::tp_p2p_hc_common_can_launch(tp, srcs, res_hc, inject, M, hc, E) ||
         !can_launch_tp_p2p_hc_combine_and_norm(tp, res_hc, inject, next_w_norm, next_xn, M, hc, E,
@@ -496,13 +698,13 @@ inline bool launch_tp_p2p_hc_combine_and_norm(
         ev = q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> ssum(TpP2pHcCombineNormStream2048Kernel<2>::NSG, h);
             if (tp == 2) {
-                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<2, P2P_BF16>{
+                detail::tp_p2p_hc_parallel_for(h, nr, TpP2pHcCombineNormStream2048Kernel<2, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
-                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
+                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum}, mailbox);
             } else {
-                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<4, P2P_BF16>{
+                detail::tp_p2p_hc_parallel_for(h, nr, TpP2pHcCombineNormStream2048Kernel<4, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
-                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
+                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum}, mailbox);
             }
         });
     } else {
@@ -511,13 +713,13 @@ inline bool launch_tp_p2p_hc_combine_and_norm(
         ev = q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> ssum(TpP2pHcCombineNorm2048Kernel<2>::NSG, h);
             if (tp == 2) {
-                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<2, P2P_BF16>{
+                detail::tp_p2p_hc_parallel_for(h, nr, TpP2pHcCombineNorm2048Kernel<2, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
-                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
+                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum}, mailbox);
             } else {
-                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<4, P2P_BF16>{
+                detail::tp_p2p_hc_parallel_for(h, nr, TpP2pHcCombineNorm2048Kernel<4, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
-                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
+                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum}, mailbox);
             }
         });
     }
@@ -529,7 +731,7 @@ template <class Wire>
 inline bool launch_tp_p2p_hc_combine(
     sycl::queue& q, int tp, const Wire* const* srcs,
     float* res_hc, const float* inject, int M, int hc, int E,
-    sycl::event* out_ev = nullptr
+    sycl::event* out_ev = nullptr, const TpP2pGpuBarrier* mailbox = nullptr
 ) {
     if (!detail::tp_p2p_hc_common_can_launch(tp, srcs, res_hc, inject, M, hc, E)) return false;
     constexpr bool P2P_BF16 = std::is_same_v<Wire, uint16_t>;
@@ -539,9 +741,9 @@ inline bool launch_tp_p2p_hc_combine(
                                TpP2pHcCombine2048Kernel<2>::WG);
     sycl::event ev = q.submit([&](sycl::handler& h) {
         if (tp == 2) {
-            h.parallel_for(nr, TpP2pHcCombine2048Kernel<2, P2P_BF16>{srcs[0], srcs[1], s2, s3, res_hc, inject});
+            detail::tp_p2p_hc_parallel_for(h, nr, TpP2pHcCombine2048Kernel<2, P2P_BF16>{srcs[0], srcs[1], s2, s3, res_hc, inject}, mailbox);
         } else {
-            h.parallel_for(nr, TpP2pHcCombine2048Kernel<4, P2P_BF16>{srcs[0], srcs[1], s2, s3, res_hc, inject});
+            detail::tp_p2p_hc_parallel_for(h, nr, TpP2pHcCombine2048Kernel<4, P2P_BF16>{srcs[0], srcs[1], s2, s3, res_hc, inject}, mailbox);
         }
     });
     if (out_ev) *out_ev = std::move(ev);
