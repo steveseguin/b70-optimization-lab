@@ -102,7 +102,7 @@ inline Workspace alloc_workspace(sycl::queue& q, int cap) {
 // arcane/tests/test_w25f_inkling_nvfp4_dpas_wide_gpu.cpp.
 struct Config {
     int grp = 8;     // rows per group: 8 or 16 (16 shares each unpacked weight tile between two DPAS)
-    int gu_wg = 3;   // GateUp threads per work-group splitting the 9 K segments: 1 or 3
+    int gu_wg = 3;   // GateUp threads per work-group splitting the 9 K segments: 1, 3 or 9
     int dn_wg = 5;   // Down threads per work-group splitting the 5 K segments: 1 or 5
     int minr = 4;    // smallest DPAS repeat count branch: 2 or 4
 };
@@ -301,7 +301,7 @@ ESIMD_INLINE void slm_store_tile(uint32_t at, es::simd<float, N> v) SYCL_ESIMD_F
 template <int GRP, int WG_TH, int MINR>
 struct EsimdNvf4WideGateUpDpasKernel : EsimdProps {
     static_assert(GRP == 8 || GRP == 16);
-    static_assert(WG_TH == 1 || WG_TH == 3);
+    static_assert(WG_TH == 1 || WG_TH == 3 || WG_TH == 9);
     static_assert(MINR == 2 || MINR == 4 || MINR == 8);
     static constexpr uint32_t part_bytes = GRP * 16 * sizeof(float);
     static constexpr uint32_t slm_half = WG_TH * part_bytes;
@@ -607,7 +607,13 @@ inline void launch_cfg(sycl::queue& q, const Workspace& ws, const uint32_t* W_gu
 template <class RecordEvent>
 inline void launch(sycl::queue& q, const Workspace& ws, const uint32_t* W_gu, const uint32_t* W_dn,
                    const float* gs, const float* ds, const float* x, const int32_t* ids, const float* route_weights,
-                   float* down_slot, float* out, int m, int n_local_experts, RecordEvent record) {
+                   float* down_slot, float* out, int m, int n_local_experts, RecordEvent record, bool fast_small = false) {
+    // Wave-25W (Card-4 cold ABBA, M = 16 / 32, Zipf and uniform): one K segment per GateUp thread and 2-row groups at R = 2.
+    // The K split changes the FP32 summation order only.
+    if (fast_small && m >= 9 && m <= small_tokens) {
+        launch_cfg<8, 9, 5, 2>(q, ws, W_gu, W_dn, gs, ds, x, ids, route_weights, down_slot, out, m, n_local_experts, record);
+        return;
+    }
     const Config c = default_config(m);
     if (c.grp == 8) launch_cfg<8, 3, 5, 4>(q, ws, W_gu, W_dn, gs, ds, x, ids, route_weights, down_slot, out, m, n_local_experts, record);
     else if (c.gu_wg == 3) launch_cfg<16, 3, 5, 4>(q, ws, W_gu, W_dn, gs, ds, x, ids, route_weights, down_slot, out, m, n_local_experts, record);
@@ -620,7 +626,7 @@ inline constexpr bool supported = false;
 inline Config default_config(int) { return Config{}; }
 template <class RecordEvent>
 inline void launch(sycl::queue&, const Workspace&, const uint32_t*, const uint32_t*, const float*, const float*,
-                   const float*, const int32_t*, const float*, float*, float*, int, int, RecordEvent) {
+                   const float*, const int32_t*, const float*, float*, float*, int, int, RecordEvent, bool = false) {
     throw std::logic_error("nvfp4_dpas_wide: Xe2 XMX DPAS is not available on Xe-LPG");
 }
 

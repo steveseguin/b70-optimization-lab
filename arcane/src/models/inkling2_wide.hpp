@@ -36,6 +36,7 @@
 #include "xe2_nvfp4_moe_dpas_wide.hpp"
 #include "xe2_swa_relpe.hpp"
 #include "xe2_swa_relpe_q8.hpp"
+#include "xe2_swa_relpe_q8_xmx.hpp"
 #endif
 
 #include <algorithm>
@@ -301,6 +302,9 @@ private:
     const bool wide_fast_head_on = fast_group("B70_INK_WIDE_FAST_HEAD");
     const bool wide_fast_tail_on = fast_group("B70_INK_WIDE_FAST_TAIL");
     const bool wide_fast_ctl_on = fast_group("B70_INK_WIDE_FAST_CTL");
+    // Wave-25W: finer GateUp K split for the blk.0..19 experts; XMX windowed attention and prep on the Q8 KV cache.
+    const bool wide_fast_nvf4_on = fast_group("B70_INK_WIDE_FAST_NVF4");
+    const bool wide_fast_attn_on = fast_group("B70_INK_WIDE_FAST_ATTN");
     bool fast_rows = false;   // the running step is a wide step inside the fast kernels' row range
     nvfp4_dpas_wide::Workspace dpas_wide_ws{};
     int32_t *group_offsets = nullptr;
@@ -961,7 +965,7 @@ private:
         if (nvfp4_dpas_on && physical < 20 && m >= 2 && m <= dpas_wide_ws.max_tokens_cap) {
             nvfp4_dpas_wide::launch(dc.q, dpas_wide_ws, reinterpret_cast<const uint32_t*>(g),
                                     reinterpret_cast<const uint32_t*>(d), gs, ds, x, route_ids, route_weights,
-                                    nv_ws.y, combined, m, experts_per_layer, prof_emit);
+                                    nv_ws.y, combined, m, experts_per_layer, prof_emit, wide_fast_nvf4_on);
             return;
         }
         if (compact_nv && physical < 20 && m > 8) {
@@ -1192,8 +1196,10 @@ private:
                 const auto kv = wide_cache_q8(il);
                 const swa_relpe_q8::WidePrepQ8Args qa{prep, kv};
                 const swa_relpe_q8::WideAttnQ8Args aa{attn, kv};
-                swa_relpe_q8::launch_wide_prep_q8(q, qa);
+                if (wide_fast_attn_on) swa_relpe_q8::launch_wide_prep_q8_fast(q, qa);
+                else swa_relpe_q8::launch_wide_prep_q8(q, qa);
                 if (full) swa_relpe_q8::launch_wide_attn_full_q8<3>(q, aa, attn_workspace, plan.max_pos);
+                else if (wide_fast_attn_on) swa_relpe_q8::launch_wide_attn_window_q8_fast(q, aa, plan.max_pos);
                 else swa_relpe_q8::launch_wide_attn_window_q8<3>(q, aa, plan.max_pos);
             } else {
                 prep.kv = attn.kv = wide_cache(il);

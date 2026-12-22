@@ -175,7 +175,7 @@ def check_sources():
     engine = (ARCANE / "src/engine.hpp").read_text(encoding="utf-8")
     apply = engine[engine.index("bool apply_quality_mode(QualityMode m"):]
     apply = apply[:apply.index("\n    }\n")]
-    assert "::b70::set_vit_fast_fp16(m != QualityMode::Lossless);" in apply
+    assert "ARCANE_ENGINE_OP(set_vit_fast_fp16)(m != QualityMode::Lossless);" in apply
 
     for name, member in (("qwen35_vision.hpp", "use_xmx"), ("inkling2_vision.hpp", "xmx"),
                          ("lfm3_vision.hpp", "use_xmx")):

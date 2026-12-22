@@ -21,6 +21,9 @@
 #include "loopres_guard.hpp"
 #include "models/model_factories.hpp"
 #include "models/model_graph.hpp"
+#ifdef ARCANE_DYNAMIC_PACKS
+#include "pack_registry.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -123,8 +126,19 @@ public:
     }
 };
 
+// Keep static builds on direct calls, including Xe-LPG's smaller factory set.
+// Dynamic mode must also read/write the inline quality flags in the model DSO.
+#ifdef ARCANE_DYNAMIC_PACKS
+#define ARCANE_ENGINE_OP(name) active_pack_->name
+#else
+#define ARCANE_ENGINE_OP(name) ::b70::name
+#endif
+
 class UniversalEngine {
 public:
+#ifdef ARCANE_DYNAMIC_PACKS
+    const arcane::PackV1* active_pack_ = nullptr;
+#endif
 #ifdef B70_XE_LPG
     // Issue #385 (text-only dense Gemma 4) and #417 (dense LFM2 / LFM2-VL) join the Dense SIMD families.
     static void check_xe_lpg_target(const std::string& arch, size_t card_count) {
@@ -229,8 +243,11 @@ public:
             cfg = sf.cfg;
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch == "qwen4exp") {
-                graph = make_qwen4_graph_safetensors(sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
-                                                     dflash_dir, df2_spec);
+#ifdef ARCANE_DYNAMIC_PACKS
+                active_pack_ = arcane::load_pack(arcane::family_for_arch(cfg.arch));
+#endif
+                graph = ARCANE_ENGINE_OP(make_qwen4_graph_safetensors)(
+                    sf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive, dflash_dir, df2_spec);
             } else {
                 throw std::runtime_error("Unsupported safetensors architecture for b70_engine: " + cfg.arch);
             }
@@ -246,33 +263,51 @@ public:
                 cfg.arch == "deepseek41" || cfg.arch == "muse-glimmer")
                 setenv("ZES_ENABLE_SYSMAN", "1", 0);
 #endif
+            const bool dense = cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
+                               cfg.arch == "phi3" || cfg.arch == "qwen3moe" || cfg.arch == "minicpm5";
+#ifdef ARCANE_DYNAMIC_PACKS
+            const auto family = arcane::family_for_arch(cfg.arch);
+            if (family == arcane::Family::inkling2 ||
+                (family == arcane::Family::other_models && !dense && cfg.arch != "gemma4"))
+                throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
+            active_pack_ = arcane::load_pack(family);
+#endif
             // Qwen4 configures its own TP kernels in both standalone loaders.
             // The other graphs share the BF16 decode launchers as well.
-            if (cfg.arch != "qwen4exp") engine_set_shared_multi_gpu(cards);   // other_models_tu.cpp
+            if (cfg.arch != "qwen4exp") ARCANE_ENGINE_OP(engine_set_shared_multi_gpu)(cards);
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch != "qwen4exp" && cfg.arch != "muse-glimmer") reject_dflash(cfg.arch);
 
-            if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
-                cfg.arch == "phi3"  || cfg.arch == "qwen3moe" || cfg.arch == "minicpm5" ||
-                cfg.arch == "lfm3"  || cfg.arch == "lfm2"  || cfg.arch == "lfm2moe") {
+#ifdef ARCANE_DYNAMIC_PACKS
+            // LFM has its own factory and never participates in Dense checkpoint hashing.
+            if (family == arcane::Family::lfm3) {
+                graph = active_pack_->make_lfm3_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+            } else if (dense) {
+#else
+            if (dense || cfg.arch == "lfm3" || cfg.arch == "lfm2" || cfg.arch == "lfm2moe") {
+#endif
                 build_dense_graph(gguf, want_prefix_ckpt, quality);
             } else if (cfg.arch == "gemma4") {
                 // Wave-13B: TP over cards.size() ranks; Gemma4Graph validates slots / head / FFN / expert divisibility.
-                graph = make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+                graph = ARCANE_ENGINE_OP(make_gemma4_graph)(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "muse-glimmer") {
                 if (mtp_draft < -1 || mtp_draft > 0 || mtp_adaptive.enabled || !mtp_weights.empty())
                     throw std::invalid_argument("Muse Glimmer has no MTP head. Use a DFlash-2 GGUF and --spec.");
-                graph = make_muse_glimmer_graph(gguf, cards, max_ctx, q8_kv, wide_slots, dflash_dir, spec_k);
+#ifdef ARCANE_DYNAMIC_PACKS
+                if (!dflash_dir.empty()) active_pack_->check_muse_dflash_file(dflash_dir);
+#endif
+                graph = ARCANE_ENGINE_OP(make_muse_glimmer_graph)(
+                    gguf, cards, max_ctx, q8_kv, wide_slots, dflash_dir, spec_k);
             } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
-                graph = make_qwen35_graph(gguf, cards, max_ctx, q8_kv);
+                graph = ARCANE_ENGINE_OP(make_qwen35_graph)(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "deepseek2" || cfg.arch == "glm4moelite") {
-                graph = make_mla_moe_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+                graph = ARCANE_ENGINE_OP(make_mla_moe_graph)(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "deepseek41") {
                 // Wave-17H: exactly six cards, one slot, FP16 KV; DeepSeek41Graph validates and preflights them.
-                graph = make_deepseek41_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+                graph = ARCANE_ENGINE_OP(make_deepseek41_graph)(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "qwen4exp") {
-                graph = make_qwen4_graph_gguf(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
-                                              dflash_dir, df2_spec);
+                graph = ARCANE_ENGINE_OP(make_qwen4_graph_gguf)(
+                    gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive, dflash_dir, df2_spec);
             } else {
                 throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
             }
@@ -313,7 +348,7 @@ public:
         double load_s = std::chrono::duration<double>(t1 - t0).count();
 
 #ifndef B70_XE_LPG
-        pci_bdfs = engine_card_bdfs(cards);
+        pci_bdfs = ARCANE_ENGINE_OP(engine_card_bdfs)(cards);
 #endif
         std::string mtp_s = std::to_string(graph->mtp_draft_count());
         if (std::string(graph->spec_kind()) == "dflash2") {
@@ -349,7 +384,7 @@ private:
     // profile line (load + digest wall time, storage bytes read, peak RSS) for comparing the two.
     void build_dense_graph(const GGUFFile& gguf, bool want_prefix_ckpt, QualityMode quality) {
         if (!want_prefix_ckpt) {
-            graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+            graph = ARCANE_ENGINE_OP(make_dense_graph)(gguf, cards, max_ctx, q8_kv, wide_slots);
             return;
         }
         const QualityMode ckpt_eff_quality = (q8_kv && quality == QualityMode::Lossless) ? QualityMode::Balanced : quality;
@@ -374,8 +409,8 @@ private:
             pckpt::StreamedWeightsDigest streamer;
             std::string init_err;
             const bool init_ok = streamer.init_from_gguf(gguf, init_err);
-            graph = make_dense_graph_with_ckpt_digest(gguf, cards, max_ctx, q8_kv, wide_slots,
-                                                      init_ok ? &streamer : nullptr);
+            graph = ARCANE_ENGINE_OP(make_dense_graph_with_ckpt_digest)(
+                gguf, cards, max_ctx, q8_kv, wide_slots, init_ok ? &streamer : nullptr);
             if (streamer.started()) {
                 if (graph->supports_vision() || graph->mtp_draft_count() != 0) return;   // ~streamer aborts it
                 has_weights_digest = streamer.finish(gguf, weights_total_bytes, weights_shard_count,
@@ -409,7 +444,7 @@ private:
                              "hashing after the load\n", init_err.c_str());
             }
         } else {
-            graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+            graph = ARCANE_ENGINE_OP(make_dense_graph)(gguf, cards, max_ctx, q8_kv, wide_slots);
         }
         digest_weights_for_prefix_ckpt(gguf, quality);
         if (has_weights_digest) report("post_load", 0.0);
@@ -442,7 +477,7 @@ public:
     void set_spec_stats(bool on) { if (graph) graph->set_spec_stats(on); }
     bool set_runtime_option(const std::string& key, int val) {
         if (key == "verify_chunk") {
-            ::b70::set_verify_chunk_width(val);
+            ARCANE_ENGINE_OP(set_verify_chunk_width)(val);
             return true;
         }
         // Wave-8E: `O mode 0|1|2` (lossless|balanced|speed; KV format stays as allocated),
@@ -466,7 +501,7 @@ public:
                 if (!graph->set_quality_mode(static_cast<int>(QualityMode::Balanced), -1, -1.0f)) return false;
                 mode = QualityMode::Balanced;
             }
-            ::b70::set_esimd_hc_up_enabled(on);
+            ARCANE_ENGINE_OP(set_esimd_hc_up_enabled)(on);
             return true;
         }
         if (!graph || !graph->set_runtime_option(key, val)) return false;
@@ -482,13 +517,13 @@ public:
     // run the mode.
     bool apply_quality_mode(QualityMode m, int speed_topk_cfg, float speed_delta_cfg) {
         if (!graph || !graph->set_quality_mode(static_cast<int>(m), speed_topk_cfg, speed_delta_cfg)) return false;
-        ::b70::set_esimd_hc_up_enabled(esimd_hc_up_for_mode(m));
-        ::b70::engine_apply_xebit4_int8_prefill(m);   // other_models_tu.cpp (xe2_xebit4.hpp stays out of this TU)
+        ARCANE_ENGINE_OP(set_esimd_hc_up_enabled)(esimd_hc_up_for_mode(m));
+        ARCANE_ENGINE_OP(engine_apply_xebit4_int8_prefill)(m);
         // Wave-16U: 1-pass BF16/FP16 ViT XMX GEMM in balanced / speed; lossless keeps the exact 2-pass split.
         // The vision encoders tag their picture-cache identity with it, so a mode switch never reuses rows.
-        ::b70::set_vit_fast_fp16(m != QualityMode::Lossless);
+        ARCANE_ENGINE_OP(set_vit_fast_fp16)(m != QualityMode::Lossless);
 #ifndef B70_XE_LPG   // Xe-LPG encoders run SIMT FP32 only (Issue #417): there is no 1-pass GEMM to warn about
-        if (m == QualityMode::Lossless && ::b70::vit_fast_fp16_enabled())
+        if (m == QualityMode::Lossless && ARCANE_ENGINE_OP(vit_fast_fp16_enabled)())
             std::fprintf(stderr, "[b70_engine] WARN: B70_VIT_FAST_FP16 forces the 1-pass ViT GEMM under --mode "
                                  "lossless; picture rows are not bit-exact\n");
 #endif
@@ -664,5 +699,7 @@ public:
         cur_pos = graph->current_pos();
     }
 };
+
+#undef ARCANE_ENGINE_OP
 
 } // namespace b70

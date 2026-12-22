@@ -43,3 +43,16 @@ std::unique_ptr<ModelGraphBase> make_lfm3_graph(const GGUFFile& gguf, const std:
 }
 
 } // namespace b70
+
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(ARCANE_BUILD_PACK)
+#include "pack_adapter.hpp"
+
+static const arcane::PackV1 kPack = with_common_hooks({
+    .family = arcane::Family::lfm3,
+    .make_lfm3_graph = b70::make_lfm3_graph,
+});
+
+extern "C" ARCANE_EXPORT const arcane::PackV1* arcane_get_pack_v1(uint32_t requested_abi) noexcept {
+    return requested_abi == ARCANE_PACK_ABI_VERSION ? &kPack : nullptr;
+}
+#endif

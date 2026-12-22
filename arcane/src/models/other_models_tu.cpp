@@ -28,6 +28,7 @@ void clear_env_var(const char* key) noexcept {
 
 std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                              bool use_q8_kv, int num_slots) {
+#ifndef ARCANE_DYNAMIC_PACKS
 #ifdef B70_XE_LPG
     // Issue #417: dense LFM2 / LFM2-VL only (Lfm3Graph rejects lfm3, lfm2moe and non-SIMD weight types itself).
     if (gguf.cfg.arch == "lfm2") return make_lfm3_graph(gguf, cards, ctx_limit, use_q8_kv, num_slots);
@@ -36,6 +37,7 @@ std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std
     if (gguf.cfg.arch == "lfm3" || gguf.cfg.arch == "lfm2" || gguf.cfg.arch == "lfm2moe") {
         return make_lfm3_graph(gguf, cards, ctx_limit, use_q8_kv, num_slots);
     }
+#endif
 #endif
     return std::make_unique<DenseGraph>(gguf, cards, ctx_limit, use_q8_kv, num_slots);
 }
@@ -47,6 +49,10 @@ std::unique_ptr<ModelGraphBase> make_dense_graph_with_ckpt_digest(const GGUFFile
                                                                   int ctx_limit, bool use_q8_kv, int num_slots,
                                                                   pckpt::StreamedWeightsDigest* ckpt_digest) {
     const std::string& arch = gguf.cfg.arch;
+#ifdef ARCANE_DYNAMIC_PACKS
+    if (arch == "lfm3" || arch == "lfm2" || arch == "lfm2moe")
+        throw std::invalid_argument("LFM architecture must be routed to libarcane_lfm3.so, not other_models");
+#endif
     if (!ckpt_digest || arch == "lfm3" || arch == "lfm2" || arch == "lfm2moe")
         return make_dense_graph(gguf, cards, ctx_limit, use_q8_kv, num_slots);
     return std::make_unique<DenseGraph>(gguf, cards, ctx_limit, use_q8_kv, num_slots, ckpt_digest);
@@ -108,6 +114,7 @@ std::unique_ptr<ModelGraphBase> make_gemma4_graph(const GGUFFile& gguf, const st
 #endif
 }
 
+#ifndef ARCANE_DYNAMIC_PACKS
 #ifndef B70_XE_LPG
 void engine_set_shared_multi_gpu(const std::vector<int>& cards) {
     bool all_neo_2644 = false;
@@ -132,6 +139,7 @@ void engine_set_shared_multi_gpu(const std::vector<int>& cards) {
 void engine_apply_xebit4_int8_prefill(QualityMode m) {
     set_xebit4_int8_prefill_enabled(xebit4_int8_prefill_for_mode(m));
 }
+#endif
 
 // ---- Wave-18N (Issue #416): the DenseGraph behind b70_engine's PC save|load (runtime/dense_prefix_ckpt.hpp).
 static_assert(DenseGraph::kCkptFlagEsimdHcUp == pckpt::kFlagEsimdHcUp &&
@@ -213,3 +221,19 @@ std::unique_ptr<pckpt::GraphOps> pckpt::make_dense_graph_ops(ModelGraphBase& gra
 }
 
 } // namespace b70
+
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(ARCANE_BUILD_PACK)
+#include "pack_adapter.hpp"
+
+static const arcane::PackV1 kPack = with_common_hooks({
+    .family = arcane::Family::other_models,
+    .make_dense_graph = b70::make_dense_graph,
+    .make_dense_graph_with_ckpt_digest = b70::make_dense_graph_with_ckpt_digest,
+    .make_gemma4_graph = b70::make_gemma4_graph,
+    .make_dense_graph_ops = b70::pckpt::make_dense_graph_ops,
+});
+
+extern "C" ARCANE_EXPORT const arcane::PackV1* arcane_get_pack_v1(uint32_t requested_abi) noexcept {
+    return requested_abi == ARCANE_PACK_ABI_VERSION ? &kPack : nullptr;
+}
+#endif

@@ -259,6 +259,7 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
 
 NativeInklingEngine::~NativeInklingEngine() = default;
 
+#ifndef ARCANE_DYNAMIC_PACKS
 std::vector<std::string> engine_card_bdfs(const std::vector<int>& cards) noexcept {
     try {
         const auto gpus = enumerate_intel_gpus();
@@ -269,6 +270,7 @@ std::vector<std::string> engine_card_bdfs(const std::vector<int>& cards) noexcep
         return bdfs;
     } catch (...) { return {}; }
 }
+#endif
 
 bool NativeInklingEngine::host_cache_active() const {
     return !graph->logits_selection_active() && (impl->snapshots || impl->held.held());
@@ -474,3 +476,52 @@ void NativeInklingEngine::decode_wide_masked(const std::vector<int32_t>& tokens,
 }
 
 } // namespace b70
+
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(ARCANE_BUILD_PACK)
+#include "xe2_xebit4.hpp"
+#include "pack_adapter.hpp"
+
+namespace {
+using Ink = b70::NativeInklingEngine;
+using Rows = std::vector<int32_t>;
+
+static const arcane::InkOps kInkOps = {
+    .create = [](const std::string& path, const std::vector<int>& cards, int ctx, int slots, bool wide,
+                 const std::string& draft, int spec, b70::QualityMode mode, const std::string& vision,
+                 const std::string& load, const std::string& save, bool serve) {
+        return new Ink(path, cards, ctx, slots, wide, draft, spec, mode, vision, load, save, serve);
+    },
+    .destroy = [](Ink* e) noexcept { delete e; },
+    .host_cache_active = [](const Ink& e) { return e.host_cache_active(); },
+    .finish_request = [](Ink& e) { e.finish_request(); },
+    .is_picture = [](const Ink& e, int32_t id) { return e.is_picture(id); },
+    .add_picture = [](Ink& e, int key, int w, int h, const std::string& path, std::string& reply) {
+        e.add_picture(key, w, h, path, reply);
+    },
+    .image_test = [](Ink& e, const std::string& spec) { return e.image_test(spec); },
+    .prefill = [](Ink& e, const Rows& tokens) { return e.prefill(tokens); },
+    .feed = [](Ink& e, const Rows& tokens, size_t from) { return e.feed(tokens, from); },
+    .wide_request_error = [](const Ink& e, const Rows& tokens, const Rows& slots, const Rows& pos) {
+        return e.wide_request_error(tokens, slots, pos);
+    },
+    .decode_wide = [](Ink& e, const Rows& tokens, const Rows& slots, const Rows& pos, Rows& out) {
+        e.decode_wide(tokens, slots, pos, out);
+    },
+    .decode_wide_masked = [](Ink& e, const Rows& tokens, const Rows& slots, const Rows& pos,
+                             const std::vector<uint8_t>& needs_logits, Rows& out) {
+        e.decode_wide_masked(tokens, slots, pos, needs_logits, out);
+    },
+};
+} // namespace
+
+static const arcane::PackV1 kPack = with_common_hooks({
+    .family = arcane::Family::inkling2,
+    .inkling2_supports_wide_prefix_cache = b70::inkling2_supports_wide_prefix_cache,
+    .inkling2_restore_wide_slot_prefix = b70::inkling2_restore_wide_slot_prefix,
+    .ink = &kInkOps,
+});
+
+extern "C" ARCANE_EXPORT const arcane::PackV1* arcane_get_pack_v1(uint32_t requested_abi) noexcept {
+    return requested_abi == ARCANE_PACK_ABI_VERSION ? &kPack : nullptr;
+}
+#endif

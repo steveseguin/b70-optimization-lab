@@ -15,11 +15,18 @@
 //
 // Do NOT include device.hpp, xe2_*.hpp, tp_*.hpp or any *_graph.hpp / inkling2_*.hpp here.
 
+// Standalone pack inspectors need the declarations only. Production builds
+// supply the sampling include path for the inline graph methods below.
+#if __has_include("sampler_params.hpp")
 #include "model_graph.hpp"
+#endif
 #include "dispatch_m.hpp"
 #include "gguf.hpp"
 
+#include <cctype>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -27,6 +34,7 @@
 
 namespace b70 {
 
+class ModelGraphBase;
 class GGUFFile;
 class SafetensorsSet;
 struct AdaptiveMtpConfig;
@@ -42,7 +50,23 @@ std::unique_ptr<ModelGraphBase> make_qwen4_graph_gguf(const GGUFFile& gguf, cons
                                                   const AdaptiveMtpConfig& mtp_adaptive, const std::string& dflash_dir,
                                                   int spec_k);
 // R3 --ple-vram: B70_PLE_VRAM parses to something other than off (ple_vram_mode_from_env(), with its warning).
+#ifdef ARCANE_DYNAMIC_PACKS
+// Preflight runs before any pack is loaded. Match ple_vram_mode_from_env()
+// including case folding, numeric aliases and the warning for unknown values.
+inline bool qwen4_ple_vram_requested() {
+    const char* v = std::getenv("B70_PLE_VRAM");
+    if (!v || !*v) return false;
+    std::string s(v);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "partial" || s == "2" || s == "1" || s == "on" || s == "true" || s == "yes" || s == "full")
+        return true;
+    if (s != "0" && s != "off" && s != "false" && s != "no")
+        std::fprintf(stderr, "[qwen4] B70_PLE_VRAM=%s not understood (1|full|partial|0); --ple-vram stays off\n", v);
+    return false;
+}
+#else
 bool qwen4_ple_vram_requested();
+#endif
 
 // ---- qwen35_tu.cpp ------------------------------------------------------------------------------------------------
 std::unique_ptr<ModelGraphBase> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
@@ -136,18 +160,15 @@ public:
 
     bool host_cache_active() const;
     const char* kv_name() const { return "f16"; }
-    int mtp_draft_count() const { return graph->mtp_draft_count(); }
-    bool mtp_is_adaptive() const { return graph->mtp_is_adaptive(); }
-    const char* spec_kind() const { return graph->spec_kind(); }
-    void set_spec_stats(bool on) { graph->set_spec_stats(on); }
+    int mtp_draft_count() const;
+    bool mtp_is_adaptive() const;
+    const char* spec_kind() const;
+    void set_spec_stats(bool on);
     // The serve loop's end of a G request: the request's DFlash-2 summary (set_spec_stats) while its counters remain.
     void finish_request();
     // No other quality levers: `O mode <m>` is accepted only for the mode this engine runs (lossless, or the mode that
     // admitted partial TP sums) on an empty sequence; every other mode is refused.
-    bool set_runtime_option(const std::string& key, int val) {
-        if (key == "mode") return val == static_cast<int>(mode) && graph->current_pos() == 0 && cur_pos == 0;
-        return graph->set_runtime_option(key, val);
-    }
+    bool set_runtime_option(const std::string& key, int val);
     std::string quality_desc(const char* sep) const {
         std::string d = std::string("mode=") + quality_mode_name(mode);
         if (partial_sums) d += std::string(sep) + "tp_sums=partial";
@@ -157,17 +178,8 @@ public:
         return cards.size() > 1 ? std::string(sep) + "wire=f32" : std::string();   // FP32 partial sums
     }
 
-    void reset() {
-        graph->reset();
-        graph->sampling_history.clear();
-        cur_pos = 0;
-    }
-    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) {
-        if (M > 0) graph->sampling_history_append(tokens, static_cast<size_t>(M));
-        const int32_t tok = graph->forward_chunk(tokens, M, compute_logits);
-        cur_pos = graph->current_pos();
-        return tok;
-    }
+    void reset();
+    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits);
     // ---- Pictures and prefix state (one-sequence Inkling2Graph) ----
     bool is_picture(int32_t id) const;
     // Encode an 8-bit RGB picture file (w x h, rows top first) and register its rows (serve: I). Geometry, key range
@@ -182,13 +194,7 @@ public:
     int32_t decode_step(int32_t tok) { return forward_chunk(&tok, 1, true); }
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
                          int* out_drafted = nullptr, int* out_accepted = nullptr,
-                         const std::vector<int32_t>* stop_ids = nullptr) {
-        if (max_new > 0) graph->sampling_history_append(&cur_tok, 1);
-        graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
-        // The final prediction is the next input. Only its accepted predecessors have been fed.
-        if (out_tokens.size() > 1) graph->sampling_history_append(out_tokens.data(), out_tokens.size() - 1);
-        cur_pos = graph->current_pos();
-    }
+                         const std::vector<int32_t>* stop_ids = nullptr);
     // "" or why a wide step cannot run, checked before anything changes: sizes, slots in range and distinct, tokens in
     // the vocabulary, and (native wide graph) each position either the slot's next one or 0. Position 0 on a slot that
     // holds a sequence starts a new one there: universal_server's scheduler hands a finished request's slot to the
@@ -204,5 +210,36 @@ public:
                             const std::vector<int32_t>& pos_arr, const std::vector<uint8_t>& needs_logits,
                             std::vector<int32_t>& out_next);
 };
+
+#if __has_include("sampler_params.hpp")
+inline int NativeInklingEngine::mtp_draft_count() const { return graph->mtp_draft_count(); }
+inline bool NativeInklingEngine::mtp_is_adaptive() const { return graph->mtp_is_adaptive(); }
+inline const char* NativeInklingEngine::spec_kind() const { return graph->spec_kind(); }
+inline void NativeInklingEngine::set_spec_stats(bool on) { graph->set_spec_stats(on); }
+inline bool NativeInklingEngine::set_runtime_option(const std::string& key, int val) {
+    if (key == "mode") return val == static_cast<int>(mode) && graph->current_pos() == 0 && cur_pos == 0;
+    return graph->set_runtime_option(key, val);
+}
+inline void NativeInklingEngine::reset() {
+    graph->reset();
+    graph->sampling_history.clear();
+    cur_pos = 0;
+}
+inline int32_t NativeInklingEngine::forward_chunk(const int32_t* tokens, int M, bool compute_logits) {
+    if (M > 0) graph->sampling_history_append(tokens, static_cast<size_t>(M));
+    const int32_t tok = graph->forward_chunk(tokens, M, compute_logits);
+    cur_pos = graph->current_pos();
+    return tok;
+}
+inline void NativeInklingEngine::decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+                     int* out_drafted, int* out_accepted,
+                     const std::vector<int32_t>* stop_ids) {
+    if (max_new > 0) graph->sampling_history_append(&cur_tok, 1);
+    graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
+    // The final prediction is the next input. Only its accepted predecessors have been fed.
+    if (out_tokens.size() > 1) graph->sampling_history_append(out_tokens.data(), out_tokens.size() - 1);
+    cur_pos = graph->current_pos();
+}
+#endif
 
 } // namespace b70

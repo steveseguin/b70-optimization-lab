@@ -9,6 +9,8 @@
 #   - mla_moe_tu.o        : MLA + sparse MoE (deepseek2 / glm4moelite: DeepSeek-Coder-V2-Lite, GLM-4.7-Flash; Wave-16B)
 #   - muse_tu.o           : Muse Glimmer 1.5 (text)
 #   - b70_engine_main.o   : unified CLI / --serve loop / tokenizer / UniversalEngine dispatch (host only, no kernels)
+# B70_DYNAMIC_PACKS=1 links seven independent libraries under packs/ and a host-only executable.
+# B70_STATIC_PACKS=1 forces the original unified build even if dynamic packs were requested.
 # B70_REUSE_OBJ=1 reuses an object whose source and every header it included (the compiler's own -MMD list, kept
 # beside the object as <obj>.d) are older than it AND whose <obj>.stamp (compiler + ocloc identity, flags incl.
 # B70_CFLAGS, source path) matches this build exactly, so editing one family's graph header recompiles only that
@@ -20,6 +22,16 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AOT_TARGET="${B70_AOT_TARGET:-intel_gpu_bmg_g31}"
+DYNAMIC_PACKS="${B70_DYNAMIC_PACKS:-0}"
+if [ "${B70_STATIC_PACKS:-0}" = "1" ]; then DYNAMIC_PACKS=0; fi
+case "$DYNAMIC_PACKS" in
+  0|1) ;;
+  *) echo "build: B70_DYNAMIC_PACKS must be 0 or 1 (got '$DYNAMIC_PACKS')" >&2; exit 2 ;;
+esac
+if [ "$DYNAMIC_PACKS" = 1 ] && [ "$AOT_TARGET" = spir64 ]; then
+  echo "build: spir64 (Xe-LPG) requires static packs, set B70_STATIC_PACKS=1" >&2
+  exit 2
+fi
 # The resolved target list feeds compilation, the object stamp and the final link.
 SYCL_TARGETS="$AOT_TARGET"
 NEO_DEFAULT=0
@@ -62,6 +74,9 @@ for flag in ${B70_CFLAGS:-}; do
 done
 OUT="${1:-$DEFAULT_OUT}"
 OBJ_DIR="${B70_OBJ_DIR:-$(dirname "$OUT")/$OBJ_SUBDIR}"
+if [ "$DYNAMIC_PACKS" = 1 ]; then
+  OBJ_DIR="${B70_OBJ_DIR:-$(dirname "$OUT")/${OBJ_SUBDIR}-packs}"
+fi
 mkdir -p "$(dirname "$OUT")" "$OBJ_DIR"
 
 # One build per object directory at a time: overlapping builds would clobber each other's .o/.d.tmp/.rc/.stamp.
@@ -146,10 +161,43 @@ ld_library_path=${LD_LIBRARY_PATH:-}
 CPATH=${CPATH:-}
 CPLUS_INCLUDE_PATH=${CPLUS_INCLUDE_PATH:-}"
 
+if [ "$DYNAMIC_PACKS" = 1 ]; then
+  ONEAPI_ROOT="$(dirname "$(dirname "$(readlink -f "$ICPX_BIN")")")"
+  ONEAPI_LIB="$ONEAPI_ROOT/lib"
+  INCLUDE_FLAGS+=("-I$HERE/src")
+  HOST_FLAGS=(-fno-sycl -O2 -std=c++20 -Wall -Wextra -fp-model=precise -ffp-contract=off -Wno-overriding-option
+              -isystem "$ONEAPI_ROOT/include" -DSYCL_DISABLE_FSYCL_SYCLHPP_WARNING)
+  # The C entry point returns C++ objects. A layout, toolchain or flags change invalidates all eight TUs.
+  ABI_ID="$(
+    {
+      printf '%s\n' "$SYCL_TARGETS" "${COMMON_FLAGS[*]}" "${HOST_FLAGS[*]}" "${B70_CFLAGS:-}" "$TOOLCHAIN_ID"
+      cd "$HERE" && sha256sum "$ONEAPI_LIB/libsycl.so" \
+        include/runtime/{pack_abi,dense_prefix_ckpt,dispatch_m,platform,adaptive_mtp_config}.hpp \
+        include/loaders/{gguf,safetensors}.hpp \
+        include/kernels/sampling/{sampler_params,json_schema_mask}.hpp \
+        src/models/{model_factories,model_graph,qwen4_wide_cache_api,dsv41_wide_cache_api,inkling2_wide_cache_api}.hpp
+    } | sha256sum
+  )"
+  ABI_ID="${ABI_ID%% *}"
+  ABI_FLAGS=(-DARCANE_DYNAMIC_PACKS=1 "-DARCANE_PACK_ABI_ID=\"$ABI_ID\"")
+  HOST_FLAGS+=("${ABI_FLAGS[@]}")
+  PACK_FLAGS=("${COMMON_FLAGS[@]}" -fPIC -DARCANE_BUILD_PACK=1 "${ABI_FLAGS[@]}")
+fi
+
 # obj_stamp <src> <obj>: everything besides the dependency files that decides what the object contains.
 obj_stamp() {
+  local flags="${COMMON_FLAGS[*]}"
+  if [ "$DYNAMIC_PACKS" = 1 ]; then
+    printf 'dynamic_packs=1\nabi_id=%s\n' "$ABI_ID"
+    if [ "$1" = "$HERE/tools/b70_engine.cpp" ]; then
+      flags="${HOST_FLAGS[*]}"
+    else
+      printf 'pic=1\n'
+      flags="${PACK_FLAGS[*]}"
+    fi
+  fi
   printf 'b70-obj-stamp v1\nsrc=%s\nobj=%s\nflags=%s\nincludes=%s\nb70_cflags=%s\n%s\n' \
-    "$1" "$2" "${COMMON_FLAGS[*]}" "${INCLUDE_FLAGS[*]}" "${B70_CFLAGS:-}" "$TOOLCHAIN_ID"
+    "$1" "$2" "$flags" "${INCLUDE_FLAGS[*]}" "${B70_CFLAGS:-}" "$TOOLCHAIN_ID"
 }
 
 # Accept one -MMD rule for this object and source. Decode Make escapes on both sides of the colon (-MQ target).
@@ -210,9 +258,17 @@ obj_is_fresh() {
 compile_one() {
   set +e   # runs as a background job: always record the exit code instead of dying under set -e
   local label="$1" src="$2" obj="$3" log="$4"
+  local flags=("${COMMON_FLAGS[@]}")
+  if [ "$DYNAMIC_PACKS" = 1 ]; then
+    if [ "$src" = "$HERE/tools/b70_engine.cpp" ]; then
+      flags=("${HOST_FLAGS[@]}")
+    else
+      flags=("${PACK_FLAGS[@]}")
+    fi
+  fi
   # Invalidate first, publish the stamp last. Any failed step must prevent linking.
   rm -f "$obj.d.tmp" "$obj.tmp" "$obj.stamp.tmp" "$obj.stamp" &&
-    icpx "${COMMON_FLAGS[@]}" "${INCLUDE_FLAGS[@]}" ${B70_CFLAGS:-} -MMD -MF "$obj.d.tmp" -MQ "$obj" -c "$src" -o "$obj.tmp" > "$log" 2>&1 &&
+    icpx "${flags[@]}" "${INCLUDE_FLAGS[@]}" ${B70_CFLAGS:-} -MMD -MF "$obj.d.tmp" -MQ "$obj" -c "$src" -o "$obj.tmp" > "$log" 2>&1 &&
     [ -s "$obj.tmp" ] && [ -s "$obj.d.tmp" ] &&
     mv -f "$obj.tmp" "$obj" &&
     mv -f "$obj.d.tmp" "$obj.d" &&
@@ -238,10 +294,12 @@ LOG_DIR="$OBJ_DIR/logs"
 mkdir -p "$LOG_DIR"
 LINK_OBJS=()
 STARTED=()
+declare -A REUSED=()
 for spec in "${TUS[@]}"; do
   IFS='|' read -r name src obj label <<< "$spec"
   LINK_OBJS+=("$obj")
   if obj_is_fresh "$src" "$obj"; then
+    REUSED["$obj"]=1
     echo "==> Reusing cached $(basename "$obj") ($label)"
     continue
   fi
@@ -266,20 +324,72 @@ for entry in "${STARTED[@]}"; do
 done
 [ "$fail" -eq 0 ] || exit "$fail"
 
-echo "==> Linking unified b70_engine -> $OUT ($AOT_TARGET, targets=$SYCL_TARGETS, per_source split, jobs=$LINK_JOBS)..."
 trap 'rm -f "$OUT.tmp.$$"' EXIT
 rm -f "$OUT.tmp.$$"
-set +e
-icpx "${COMMON_FLAGS[@]}" \
-  -fsycl-device-code-split=per_source \
-  -fsycl-max-parallel-link-jobs="$LINK_JOBS" \
-  "${LINK_OBJS[@]}" -o "$OUT.tmp.$$" 2>&1 \
-  | grep -vE "Compilation from IR|Build succeeded|^$"
-rc=${PIPESTATUS[0]}
-set -e
-[ "$rc" -eq 0 ] || { echo "ERROR: link failed (exit $rc)" >&2; exit "$rc"; }
+if [ "$DYNAMIC_PACKS" = 1 ]; then
+  PACK_DIR="$(dirname "$OUT")/packs"
+  mkdir -p "$PACK_DIR"
+  # Different object directories can target the same pack set. Serialize publication too.
+  exec 8>"$(dirname "$OUT")/.packs.lock"
+  flock 8
+  map="$OBJ_DIR/pack.map"
+  manifest="$PACK_DIR/packs.manifest"
+  staged=()
+  trap 'rm -f "$OUT.tmp.$$" "$manifest.tmp.$$" "$map.tmp.$$" "${staged[@]}"' EXIT
+  printf '%s\n' '{ global: arcane_get_pack_v1; local: *; };' > "$map.tmp.$$"
+  # Keep the map mtime stable for incremental links.
+  if cmp -s "$map.tmp.$$" "$map"; then rm -f "$map.tmp.$$"; else mv -f "$map.tmp.$$" "$map"; fi
+  PACK_LINK_FLAGS=("${COMMON_FLAGS[@]}" -shared -fPIC -fsycl-device-code-split=per_source
+                   -fsycl-max-parallel-link-jobs="$LINK_JOBS" "-Wl,-rpath,$ONEAPI_LIB" "-Wl,-z,defs" "-Wl,--version-script=$map")
+  printf 'abi_id=%s\n' "$ABI_ID" > "$manifest.tmp.$$"
+  for obj in "${LINK_OBJS[@]}"; do
+    [ "$obj" != "$OBJ_DIR/b70_engine_main.o" ] || continue
+    family="$(basename "$obj" _tu.o)"
+    filename="libarcane_${family}.so"
+    so="$PACK_DIR/$filename"
+    stamp="$obj.link.stamp"
+    # Check both input and output bytes. Never bless a stale or damaged DSO with a fresh manifest.
+    key="$ABI_ID ${PACK_LINK_FLAGS[*]} $(sha256sum "$obj" "$map")"
+    digest=
+    if [[ ${REUSED["$obj"]:-0} == 1 && -f "$so" && -s "$so" && ! -L "$so" &&
+          "$so" -nt "$obj" && "$so" -nt "$map" && -f "$stamp" ]]; then
+      digest="$(sha256sum < "$so")"
+      if [ "$(cat "$stamp")" != "$key $digest" ]; then digest=; fi
+    fi
+    if [ -n "$digest" ]; then
+      echo "==> Reusing cached $filename"
+    else
+      echo "==> Linking $filename ($SYCL_TARGETS, per_source split, jobs=$LINK_JOBS)..."
+      staged+=("$so.tmp.$$" "$stamp.tmp.$$")
+      icpx "${PACK_LINK_FLAGS[@]}" "$obj" -o "$so.tmp.$$"
+      [ -s "$so.tmp.$$" ] || { echo "ERROR: link produced no library for $so" >&2; exit 1; }
+      digest="$(sha256sum < "$so.tmp.$$")"
+      printf '%s\n' "$key $digest" > "$stamp.tmp.$$"
+    fi
+    printf '%s %s\n' "$filename" "${digest%% *}" >> "$manifest.tmp.$$"
+  done
+  echo "==> Linking host-only b70_engine -> $OUT (pack ABI $ABI_ID)..."
+  # Keep a single SYCL runtime resident even if the CLI has no direct references.
+  icpx -fno-sycl "$OBJ_DIR/b70_engine_main.o" -L"$ONEAPI_LIB" -Wl,-rpath,"$ONEAPI_LIB" \
+    -Wl,--push-state,--no-as-needed -lsycl -Wl,--pop-state -ldl -lpthread -o "$OUT.tmp.$$"
+else
+  echo "==> Linking unified b70_engine -> $OUT ($AOT_TARGET, targets=$SYCL_TARGETS, per_source split, jobs=$LINK_JOBS)..."
+  set +e
+  icpx "${COMMON_FLAGS[@]}" \
+    -fsycl-device-code-split=per_source \
+    -fsycl-max-parallel-link-jobs="$LINK_JOBS" \
+    "${LINK_OBJS[@]}" -o "$OUT.tmp.$$" 2>&1 \
+    | grep -vE "Compilation from IR|Build succeeded|^$"
+  rc=${PIPESTATUS[0]}
+  set -e
+  [ "$rc" -eq 0 ] || { echo "ERROR: link failed (exit $rc)" >&2; exit "$rc"; }
+fi
 
 [ -s "$OUT.tmp.$$" ] && [ -x "$OUT.tmp.$$" ] || { echo "ERROR: link produced no executable for $OUT" >&2; exit 1; }
+if [ "$DYNAMIC_PACKS" = 1 ]; then
+  # A failed pack or CLI link leaves the previous set usable. Publish the manifest last.
+  for tmp in "${staged[@]}" "$manifest.tmp.$$"; do mv -f "$tmp" "${tmp%.tmp.$$}"; done
+fi
 mv -f "$OUT.tmp.$$" "$OUT"
 trap - EXIT
 if [ "$(basename "$OUT")" = "b70_engine" ]; then

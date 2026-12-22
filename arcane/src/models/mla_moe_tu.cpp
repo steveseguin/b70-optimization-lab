@@ -24,3 +24,19 @@ std::unique_ptr<ModelGraphBase> make_deepseek41_graph(const GGUFFile& gguf, cons
     return std::make_unique<DeepSeek41Graph>(gguf, cards, ctx_limit, use_q8_kv, num_slots);
 }
 } // namespace b70
+
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(ARCANE_BUILD_PACK)
+#include "pack_adapter.hpp"
+
+static const arcane::PackV1 kPack = with_common_hooks({
+    .family = arcane::Family::mla_moe,
+    .make_mla_moe_graph = b70::make_mla_moe_graph,
+    .make_deepseek41_graph = b70::make_deepseek41_graph,
+    .dsv41_supports_wide_prefix_cache = b70::dsv41_supports_wide_prefix_cache,
+    .dsv41_restore_wide_slot_prefix = b70::dsv41_restore_wide_slot_prefix,
+});
+
+extern "C" ARCANE_EXPORT const arcane::PackV1* arcane_get_pack_v1(uint32_t requested_abi) noexcept {
+    return requested_abi == ARCANE_PACK_ABI_VERSION ? &kPack : nullptr;
+}
+#endif

@@ -26,3 +26,17 @@ std::unique_ptr<ModelGraphBase> make_muse_glimmer_graph(const GGUFFile& gguf, co
 }
 
 } // namespace b70
+
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(ARCANE_BUILD_PACK)
+#include "pack_adapter.hpp"
+
+static const arcane::PackV1 kPack = with_common_hooks({
+    .family = arcane::Family::muse,
+    .check_muse_dflash_file = b70::check_muse_dflash_file,
+    .make_muse_glimmer_graph = b70::make_muse_glimmer_graph,
+});
+
+extern "C" ARCANE_EXPORT const arcane::PackV1* arcane_get_pack_v1(uint32_t requested_abi) noexcept {
+    return requested_abi == ARCANE_PACK_ABI_VERSION ? &kPack : nullptr;
+}
+#endif

@@ -159,6 +159,25 @@ std::unique_ptr<ModelGraphBase> make_qwen4_graph_gguf(const GGUFFile& gguf, cons
     return g;
 }
 
+#ifndef ARCANE_DYNAMIC_PACKS
 bool qwen4_ple_vram_requested() { return ple_vram_mode_from_env() != PleVramMode::Off; }
+#endif
 
 } // namespace b70
+
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(ARCANE_BUILD_PACK)
+#include "pack_adapter.hpp"
+
+static const arcane::PackV1 kPack = with_common_hooks({
+    .family = arcane::Family::qwen4,
+    .make_qwen4_graph_safetensors = b70::make_qwen4_graph_safetensors,
+    .make_qwen4_graph_gguf = b70::make_qwen4_graph_gguf,
+    .validate_qwen4_mtp_layer = b70::validate_qwen4_mtp_layer,
+    .qwen4_supports_wide_prefix_cache = b70::qwen4_supports_wide_prefix_cache,
+    .qwen4_restore_wide_slot_prefix = b70::qwen4_restore_wide_slot_prefix,
+});
+
+extern "C" ARCANE_EXPORT const arcane::PackV1* arcane_get_pack_v1(uint32_t requested_abi) noexcept {
+    return requested_abi == ARCANE_PACK_ABI_VERSION ? &kPack : nullptr;
+}
+#endif

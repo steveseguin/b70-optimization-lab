@@ -46,6 +46,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #include <sys/stat.h>
 #include <stdlib.h>   // setenv / unsetenv (POSIX), _putenv_s (Windows CRT)
@@ -98,7 +99,7 @@ static std::string parse_csv_tokens(const std::string& s, std::vector<int32_t>& 
 // A serve reply never spans lines: newlines in an exception message become spaces.
 using b70::tokenizer_pipe::one_line;
 
-// Engine: b70::UniversalEngine or b70::NativeInklingEngine (same members and methods).
+// Engine: b70::UniversalEngine or CliInklingEngine (same members and methods).
 // Requests are checked completely before anything changes: a malformed or out-of-range request is answered
 // "@@ERR bad_request <reason>" (W: "@@ERR bad_wide_args <reason>") and changes nothing. A failure inside the engine
 // (an exception from a forward, prefill or reset) is answered "@@ERR failed <command>: <message>" (G after its @@TOK
@@ -197,11 +198,88 @@ static void set_json_command(const std::vector<std::string_view>& fields, b70::E
     }
 }
 
+#ifdef ARCANE_DYNAMIC_PACKS
+// The DSO owns the concrete engine (including its private snapshots). Borrow
+// its live fields so CLI cursor updates and the graph always see the same state.
+class CliInklingEngine {
+    using Ink = b70::NativeInklingEngine;
+    using Rows = std::vector<int32_t>;
+
+public:
+    const arcane::PackV1* const active_pack_ = arcane::load_pack(arcane::Family::inkling2);
+
+private:
+    const arcane::InkOps* const ops = active_pack_->ink;
+    std::unique_ptr<Ink, decltype(arcane::InkOps::destroy)> raw;
+    static Ink* require_engine(Ink* engine) {
+        if (!engine) throw std::runtime_error("Inkling pack returned a null engine");
+        return engine;
+    }
+
+public:
+    template <class... Args>
+    explicit CliInklingEngine(Args&&... args)
+        : raw(require_engine(ops->create(std::forward<Args>(args)...)), ops->destroy) {}
+    CliInklingEngine(const CliInklingEngine&) = delete;
+    CliInklingEngine& operator=(const CliInklingEngine&) = delete;
+
+    b70::ModelConfig& cfg = raw->cfg;
+    std::vector<int>& cards = raw->cards;
+    std::vector<std::string>& pci_bdfs = raw->pci_bdfs;
+    int& max_ctx = raw->max_ctx;
+    int& wide_slots = raw->wide_slots;
+    bool& q8_kv = raw->q8_kv;
+    int& cur_pos = raw->cur_pos;
+    b70::QualityMode& mode = raw->mode;
+    bool& partial_sums = raw->partial_sums;
+    std::unique_ptr<b70::ModelGraphBase>& graph = raw->graph;
+    Ink::PrefillStats& last_prefill = raw->last_prefill;
+
+    bool host_cache_active() const { return ops->host_cache_active(*raw); }
+    void finish_request() { ops->finish_request(*raw); }
+    bool is_picture(int32_t id) const { return ops->is_picture(*raw, id); }
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply) {
+        ops->add_picture(*raw, key, w, h, path, reply);
+    }
+    int image_test(const std::string& spec) { return ops->image_test(*raw, spec); }
+    int32_t prefill(const Rows& tokens) { return ops->prefill(*raw, tokens); }
+    int32_t feed(const Rows& tokens, size_t from) { return ops->feed(*raw, tokens, from); }
+    std::string wide_request_error(const Rows& tokens, const Rows& slots, const Rows& pos) const {
+        return ops->wide_request_error(*raw, tokens, slots, pos);
+    }
+    void decode_wide(const Rows& tokens, const Rows& slots, const Rows& pos, Rows& out) {
+        ops->decode_wide(*raw, tokens, slots, pos, out);
+    }
+    void decode_wide_masked(const Rows& tokens, const Rows& slots, const Rows& pos,
+                            const std::vector<uint8_t>& mask, Rows& out) {
+        ops->decode_wide_masked(*raw, tokens, slots, pos, mask, out);
+    }
+
+    // Inline host methods only. All graph calls use the pack's virtual dispatch.
+    const char* kv_name() const { return raw->kv_name(); }
+    int mtp_draft_count() const { return raw->mtp_draft_count(); }
+    bool mtp_is_adaptive() const { return raw->mtp_is_adaptive(); }
+    const char* spec_kind() const { return raw->spec_kind(); }
+    void set_spec_stats(bool on) { raw->set_spec_stats(on); }
+    bool set_runtime_option(const std::string& key, int val) { return raw->set_runtime_option(key, val); }
+    std::string quality_desc(const char* sep) const { return raw->quality_desc(sep); }
+    std::string wire_desc(const char* sep) const { return raw->wire_desc(sep); }
+    void reset() { raw->reset(); }
+    int32_t forward_chunk(const int32_t* ids, int n, bool logits) { return raw->forward_chunk(ids, n, logits); }
+    int32_t decode_step(int32_t tok) { return raw->decode_step(tok); }
+    void decode_step_mtp(int32_t tok, int n, Rows& out, int* drafted, int* accepted, const Rows* stops) {
+        raw->decode_step_mtp(tok, n, out, drafted, accepted, stops);
+    }
+};
+#else
+using CliInklingEngine = b70::NativeInklingEngine;
+#endif
+
 static bool serve_host_cache_active(const b70::UniversalEngine& eng) {
     return eng.graph->supports_host_prefill() && b70::parse_host_cache_env(eng.wide_slots, true).enabled;
 }
 
-static bool serve_host_cache_active(const b70::NativeInklingEngine& eng) {
+static bool serve_host_cache_active(const CliInklingEngine& eng) {
     return eng.host_cache_active();
 }
 
@@ -237,7 +315,12 @@ static std::unique_ptr<b70::pckpt::Session> open_prefix_ckpt(b70::UniversalEngin
     }
     id.tokenizer.has_gguf_meta = pc::gguf_metadata_digest(model_path, id.tokenizer.gguf_meta) ? 1 : 0;
     std::string why;
-    auto ops = pc::make_dense_graph_ops(*eng.graph, why);   // other_models_tu.cpp
+#ifdef ARCANE_DYNAMIC_PACKS
+    if (eng.active_pack_->family != arcane::Family::other_models) return off("requires a Dense graph");
+    auto ops = eng.active_pack_->make_dense_graph_ops(*eng.graph, why);
+#else
+    auto ops = pc::make_dense_graph_ops(*eng.graph, why);
+#endif
     if (!ops) return off(why);
     auto session = std::make_unique<pc::Session>(pc::StoreConfig{dir, max_bytes}, std::move(id), std::move(ops));
     std::fprintf(stderr, "[b70_engine] prefix checkpoints on: dir=%s max_bytes=%llu (PC save|load|delete <id>, PC purge)\n",
@@ -274,12 +357,21 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     const bool wide_ok = eng.graph->supports_wide_batch() && eng.wide_slots > 1;
     // The Xe-LPG worker excludes these model bridges.
     auto wide_cache_ok = [&]() {
-#ifndef B70_XE_LPG
+#ifdef ARCANE_DYNAMIC_PACKS
+        if (!wide_ok || !eng.graph->supports_slot_prefill()) return false;
+        const auto& pack = *eng.active_pack_;
+        switch (pack.family) {
+            case arcane::Family::qwen4: return pack.qwen4_supports_wide_prefix_cache(eng.graph.get());
+            case arcane::Family::mla_moe: return pack.dsv41_supports_wide_prefix_cache(eng.graph.get());
+            case arcane::Family::inkling2: return pack.inkling2_supports_wide_prefix_cache(eng.graph.get());
+            default: return false;
+        }
+#elif !defined(B70_XE_LPG)
         if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
             return wide_ok && eng.graph->supports_slot_prefill() &&
                    (b70::qwen4_supports_wide_prefix_cache(eng.graph.get()) ||
                     b70::dsv41_supports_wide_prefix_cache(eng.graph.get()));
-        else if constexpr (std::is_same_v<Engine, b70::NativeInklingEngine>)
+        else if constexpr (std::is_same_v<Engine, CliInklingEngine>)
             return wide_ok && eng.graph->supports_slot_prefill() &&
                    b70::inkling2_supports_wide_prefix_cache(eng.graph.get());
 #endif
@@ -302,7 +394,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     const bool wide_df2 = wide_mtp_session && std::string_view(eng.spec_kind()) == "dflash2";
     const char* kv_str = eng.kv_name();
 #ifndef B70_XE_LPG
-    if constexpr (std::is_same_v<Engine, b70::NativeInklingEngine>) kv_str = eng.q8_kv ? "q8_0" : "f16";
+    if constexpr (std::is_same_v<Engine, CliInklingEngine>) kv_str = eng.q8_kv ? "q8_0" : "f16";
 #endif
     std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s wide_mtp=%d",
                 eng.cfg.arch.c_str(), eng.max_ctx, kv_str,
@@ -555,56 +647,44 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 continue;
             }
 #ifndef B70_XE_LPG
-            if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
-                try {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    auto res = b70::qwen4_restore_wide_slot_prefix(
-                        eng.graph.get(), slot, toks.data(), static_cast<int>(toks.size()), lcp_hint);
-                    if (!res.supported) {
-                        int dsv_restored = 0, dsv_lcp_target = 0;
-                        if (b70::dsv41_restore_wide_slot_prefix(
-                                eng.graph.get(), slot, toks.data(), static_cast<int>(toks.size()), lcp_hint,
-                                dsv_restored, dsv_lcp_target)) {
-                            res.restored = dsv_restored;
-                            res.lcp_target = dsv_lcp_target;
-                            res.supported = true;
-                        }
-                    }
-                    if (!res.supported) {
-                        reply("@@ERR no_wide_cache");
-                        continue;
-                    }
-                    if (slot == 0 && res.restored > 0) {
-                        eng.cur_pos = eng.graph->current_pos();
-                        pending_tok = -1;
-                    }
-                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                    std::printf("@@WROK %d %d %.2f\n", res.restored, res.lcp_target, ms);
-                    std::fflush(stdout);
-                } catch (const std::exception& e) {
-                    failed(e);
+            try {
+                const auto t0 = std::chrono::steady_clock::now();
+                auto* graph = eng.graph.get();
+                const int n = static_cast<int>(toks.size());
+                b70::WidePrefixRestoreResult res;
+                auto restore = [&](auto fn) {
+                    res.supported = fn(graph, slot, toks.data(), n, lcp_hint, res.restored, res.lcp_target);
+                };
+#ifdef ARCANE_DYNAMIC_PACKS
+                const auto& pack = *eng.active_pack_;
+                if (pack.family == arcane::Family::qwen4)
+                    res = pack.qwen4_restore_wide_slot_prefix(graph, slot, toks.data(), n, lcp_hint);
+                else if (pack.family == arcane::Family::mla_moe)
+                    restore(pack.dsv41_restore_wide_slot_prefix);
+                else if (pack.family == arcane::Family::inkling2)
+                    restore(pack.inkling2_restore_wide_slot_prefix);
+#else
+                if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
+                    res = b70::qwen4_restore_wide_slot_prefix(graph, slot, toks.data(), n, lcp_hint);
+                    if (!res.supported) restore(b70::dsv41_restore_wide_slot_prefix);
+                } else if constexpr (std::is_same_v<Engine, CliInklingEngine>) {
+                    restore(b70::inkling2_restore_wide_slot_prefix);
                 }
-            } else if constexpr (std::is_same_v<Engine, b70::NativeInklingEngine>) {
-                try {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    int restored = 0, lcp_target = 0;
-                    if (!b70::inkling2_restore_wide_slot_prefix(
-                            eng.graph.get(), slot, toks.data(), static_cast<int>(toks.size()),
-                            lcp_hint, restored, lcp_target)) {
-                        reply("@@ERR no_wide_cache");
-                        continue;
-                    }
-                    if (slot == 0 && restored > 0) {
-                        eng.cur_pos = eng.graph->current_pos();
-                        pending_tok = -1;
-                    }
-                    const double ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - t0).count();
-                    std::printf("@@WROK %d %d %.2f\n", restored, lcp_target, ms);
-                    std::fflush(stdout);
-                } catch (const std::exception& e) {
-                    failed(e);
+#endif
+                if (!res.supported) {
+                    reply("@@ERR no_wide_cache");
+                    continue;
                 }
+                if (slot == 0 && res.restored > 0) {
+                    eng.cur_pos = eng.graph->current_pos();
+                    pending_tok = -1;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                std::printf("@@WROK %d %d %.2f\n", res.restored, res.lcp_target, ms);
+                std::fflush(stdout);
+            } catch (const std::exception& e) {
+                failed(e);
             }
 #endif
         } else if (cmd == "WC") {
@@ -1764,7 +1844,7 @@ int main(int argc, char** argv) {
     if (!ple_vram_mode.empty()) {
         setenv("B70_PLE_VRAM", ple_vram_mode.c_str(), 1);
     }
-    if (b70::qwen4_ple_vram_requested()) {   // ple_vram_mode_from_env() != off (src/models/qwen4_tu.cpp)
+    if (b70::qwen4_ple_vram_requested()) {
         setenv("ZES_ENABLE_SYSMAN", "1", 0);
     }
 #endif
@@ -1904,8 +1984,13 @@ int main(int argc, char** argv) {
     auto run_loaded = [&](auto& eng, const b70::GGUFTokenizer* tok) -> int {
         // The CLI owns one graph per process. Stock verify kernels with 5..8 rows
         // request 256 GRFs; use their 128-GRF tiles on the wide MTP track.
-        if (eng.graph->supports_wide_mtp() && b70::verify_wide_grf(5, 4) > 128)
+        if (eng.graph->supports_wide_mtp() && b70::verify_wide_grf(5, 4) > 128) {
+#ifdef ARCANE_DYNAMIC_PACKS
+            eng.active_pack_->set_verify_chunk_width(std::min(4, eng.active_pack_->verify_chunk_width()));
+#else
             b70::set_verify_chunk_width(std::min(4, b70::verify_chunk_width()));
+#endif
+        }
         if (b70::ModelGraphBase::sampling_needed(cli_sampling)) {
             if (!eng.graph->supports_sampling()) {
                 std::fprintf(stderr, "ERROR: sampling flags given, but the %s graph supports greedy only\n",
@@ -2032,7 +2117,7 @@ int main(int argc, char** argv) {
         const std::string mode_s = eng.quality_desc(", ") + eng.wire_desc(", ");
         const char* kv_str = [](auto& e) -> const char* {
 #ifndef B70_XE_LPG
-            if constexpr (std::is_same_v<std::decay_t<decltype(e)>, b70::NativeInklingEngine>)
+            if constexpr (std::is_same_v<std::decay_t<decltype(e)>, CliInklingEngine>)
                 return e.q8_kv ? "q8_0" : "f16";
 #endif
             return e.kv_name();
@@ -2254,8 +2339,8 @@ int main(int argc, char** argv) {
 #endif
         try {
             auto tok = load_tokenizer();
-            b70::NativeInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path,
-                                         ink_spec, ink_mode, vision_path, cache_load, cache_save, serve);
+            CliInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path,
+                                 ink_spec, ink_mode, vision_path, cache_load, cache_save, serve);
             if (use_wide && eng.q8_kv)
                 std::fprintf(stderr, "[b70_engine] mode=%s kv=q8_0; Q8_0 KV enabled for wide Inkling-2 (can change tokens)\n",
                              b70::quality_mode_name(eng.mode));
@@ -2377,7 +2462,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "ERROR: --draft %s is not a readable, non-empty regular file\n", draft_path.c_str());
                 return 2;
             }
-#ifndef B70_XE_LPG
+            // Dynamic dispatch inspection never loads a DSO. UniversalEngine
+            // validates the draft through the Muse pack on an actual launch.
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
             if (print_dispatch) {
                 try {
                     b70::check_muse_dflash_file(draft_path);

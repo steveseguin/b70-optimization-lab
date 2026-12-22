@@ -59,7 +59,7 @@ void contracts() {
     CHECK(tu.find("#include \"inkling2_wide_cache_api.hpp\"") != std::string::npos);
     CHECK(cli.find("#include \"../src/models/inkling2_wide_cache_api.hpp\"") != std::string::npos);
     const auto cap = cli.find("auto wide_cache_ok");
-    const auto native = "std::is_same_v<Engine, b70::NativeInklingEngine>";
+    const auto native = "std::is_same_v<Engine, CliInklingEngine>";
     CHECK(cli.find(native, cap) < cli.find("b70::inkling2_supports_wide_prefix_cache", cap));
     CHECK(cli.find("b70::inkling2_supports_wide_prefix_cache", cap) < cli.find("#endif", cap));
     const auto wr = cli.find("else if (cmd == \"WR\")");

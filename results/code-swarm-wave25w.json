@@ -1,0 +1,113 @@
+{
+  "wave": "25W",
+  "date": "2026-12-22",
+  "base_commit": "203a92d336",
+  "static_binary": {
+    "sha256": "26013c09e69a47589b7547fe343b6d644ed519637676ac8fd172865e03b898af",
+    "build_sec": 1677,
+    "images": 61,
+    "kernels": 4948,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "bad_trackA": []
+  },
+  "trackA_inkling_wide": {
+    "worker": "claude-opus-5-6 high (8-for-8)",
+    "card0_ll_s16_0ulp": true,
+    "card0_ll_s32_0ulp": true,
+    "s16_abba_ms": [25.32, 24.93, 24.94, 25.31],
+    "s16_old_ms": 25.315,
+    "s16_new_ms": 24.935,
+    "s16_old_tok_s": 632.0,
+    "s16_new_tok_s": 641.7,
+    "s16_speedup": 1.0152,
+    "s16_match": "243/256",
+    "s32_abba_ms": [35.23, 34.69, 34.74, 35.23],
+    "s32_old_ms": 35.23,
+    "s32_new_ms": 34.715,
+    "s32_old_tok_s": 908.3,
+    "s32_new_tok_s": 921.8,
+    "s32_speedup": 1.0148,
+    "s32_match": "495/512",
+    "prof_s32_wall_ms": 32.679,
+    "prof_s32_attention_ms": 10.287,
+    "prof_s32_nvfp4_ms": 13.881,
+    "http_4x1_s32_q8_2k": {
+      "independent_C64_out_tok_s": 519.3,
+      "independent_C64_steady_tok_s": 1055.7,
+      "independent_C64_prefill_tok_s": 6170.2,
+      "independent_C64_itl_p50_ms": 35.3,
+      "independent_C64_itl_p95_ms": 38.7,
+      "shared_C64_out_tok_s": 1018.5,
+      "shared_C64_steady_tok_s": 1311.8,
+      "shared_C64_prefill_tok_s": 18057.7,
+      "shared_C64_hit_pct": 78.9,
+      "shared_C64_itl_p50_ms": 33.4,
+      "shared_C64_itl_p95_ms": 36.2,
+      "peak_vram_gib": 29.394,
+      "err": 0,
+      "faults": 0
+    }
+  },
+  "trackB_phase3_packs": {
+    "worker": "codex gpt-6.3-astra high",
+    "abi_id": "ed1719c90b4e5cf73651550621c16ffbf4a7d1c4d5588c130f0fc864d466b6b1",
+    "host_cli_mib": 1.3,
+    "zero_offload_bundle": true,
+    "packs_total_mib": 510,
+    "packs_mib": {
+      "libarcane_inkling2.so": 50,
+      "libarcane_lfm3.so": 57,
+      "libarcane_other_models.so": 61,
+      "libarcane_muse.so": 64,
+      "libarcane_qwen35.so": 67,
+      "libarcane_qwen4.so": 92,
+      "libarcane_mla_moe.so": 123
+    },
+    "extra_spills_vs_static": {
+      "libarcane_inkling2.so": 0,
+      "libarcane_qwen4.so": 0,
+      "libarcane_mla_moe.so": 0,
+      "libarcane_muse.so": 0,
+      "libarcane_qwen35.so": 0,
+      "libarcane_other_models.so": 0,
+      "libarcane_lfm3.so": 4
+    },
+    "warm_0of7_ms": 6038,
+    "relink_1of7_qwen4_ms": 200544,
+    "neg_tests_pass": true,
+    "no_setvars_real_load_pass": true,
+    "no_setvars_required_ld": "/opt/intel/oneapi/compiler/2026.1/lib:/opt/intel/oneapi/umf/1.1/lib",
+    "qwen4": {
+      "ll_0ulp_pass": true,
+      "s32_abba_ms": [22.44, 22.34, 22.32, 22.35],
+      "dyn_over_static": 0.9971,
+      "mem4_static_pss_mib": 1067.1,
+      "mem4_dyn_pss_mib": 860.1,
+      "mem4_pss_delta_mib": -207.0,
+      "mem4_static_vmrss_mib": 1548.5,
+      "mem4_dyn_vmrss_mib": 1304.9,
+      "mem4_static_sum_hwm_mib": 3423.5,
+      "mem4_dyn_sum_hwm_mib": 3151.2
+    },
+    "inkling": {
+      "ll_wr_0ulp_pass": true,
+      "wr": [1600, 239],
+      "s32_abba_ms": [32.88, 32.87, 32.87, 32.92],
+      "dyn_over_static": 0.9991,
+      "mem4_static_pss_mib": 3070.2,
+      "mem4_dyn_pss_mib": 3062.1,
+      "mem4_pss_delta_mib": -8.1,
+      "mem4_static_vmrss_mib": 3546.3,
+      "mem4_dyn_vmrss_mib": 3548.8
+    },
+    "dsv41_6x_ep6": {
+      "ll_0ulp_pass": true,
+      "packs": ["libarcane_mla_moe.so"],
+      "next": 201,
+      "gen16_exact": "16/16"
+    }
+  },
+  "total_new_gpu_faults": 0
+}
