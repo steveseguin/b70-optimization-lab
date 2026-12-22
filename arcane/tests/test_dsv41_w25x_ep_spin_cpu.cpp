@@ -158,14 +158,27 @@ int main() try {
     aborts(pool);
     pool.stop();
     pool.stop();
-    for (const char* iters : {"0", "1", "8192", "-1", "4294967296"}) {
-        CHECK(setenv("B70_DSV41_EP6_SPIN_ITERS", iters, 1) == 0);
+    struct SpinCase { const char* value; unsigned expected_polls; };
+    for (const auto& test : std::array<SpinCase, 10>{{
+        {"0", 1u}, {"1", 2u}, {"8192", 8193u},
+        {"999999", 1000000u}, {"1000000", 1000001u},
+        {"1000001", 1000001u}, {"4294967295", 1000001u},
+        {"-1", 8193u}, {"4294967296", 8193u}, {"1x", 8193u}
+    }}) {
+        CHECK(setenv("B70_DSV41_EP6_SPIN_ITERS", test.value, 1) == 0);
         pool.start(5);
         unsigned polls = 0;
         CHECK(!pool.spin([&] { ++polls; return false; }));
-        CHECK(polls == (*iters == '0' ? 1u : *iters == '1' ? 2u : 8193u));
+        CHECK(polls == test.expected_polls);
         aborts(pool);
     }
+    // Restarting without an override restores the default rather than the last budget.
+    CHECK(unsetenv("B70_DSV41_EP6_SPIN_ITERS") == 0);
+    pool.start(5);
+    unsigned default_polls = 0;
+    CHECK(!pool.spin([&] { ++default_polls; return false; }));
+    CHECK(default_polls == 8193u);
+    pool.stop();
     // Immediate destruction races the initial spin-to-park transition.
     for (int i = 0; i < 32; ++i) {
         EpRankWorkerPool temporary;

@@ -1,0 +1,32 @@
+name: Wave25Y exact draft gate replay
+on:
+  push:
+    branches: [dot/verify-w25y-pack-gates]
+permissions:
+  contents: read
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            arcane
+            tools
+      - name: Pack ABI and registry (current Wave25Y)
+        run: |
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dir"' EXIT
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -Iarcane/src -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders arcane/tests/test_pack_abi_cpu.cpp -ldl -o "$test_dir/pack_abi"
+          TMPDIR="$test_dir" timeout 60 "$test_dir/pack_abi"
+      - name: EP6 dispatch and budget boundaries
+        run: |
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dir"' EXIT
+          g++ -std=c++20 -O2 -g -Wall -Wextra -pthread -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all arcane/tests/test_dsv41_w25x_ep_spin_cpu.cpp -o "$test_dir/ep_spin"
+          timeout 90 "$test_dir/ep_spin"
+      - name: TU dependency boundaries and analyzer tests
+        run: |
+          python3 -B tools/analyze_arcane_tu_coupling.py --check
+          python3 -B tools/test_analyze_arcane_tu_coupling.py
