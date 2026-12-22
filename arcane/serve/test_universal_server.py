@@ -1821,6 +1821,7 @@ class HttpTokenizerLockTest(unittest.TestCase):
         helper.lock = threading.Lock()
         helper.p = Mock()
         helper.p.stdout.readline.return_value = b"I 11\n"
+        helper.pieces = [b""] * 12
         handler = server.make_http_handler(pool, helper, "tokhelper", "mock", ["0"], 0)
         ready_to_decode = threading.Event()
 
@@ -1901,11 +1902,47 @@ class VocabularyHandshakeTest(unittest.TestCase):
             popen.return_value.stdout.close.assert_called_once()
 
 
+    def legacy_reply(self, reply):
+        program = (
+            "import sys\n"
+            "assert sys.stdin.buffer.readline() == b'V\\n'\n"
+            "sys.stdout.buffer.write(b'V 3\\n41\\n42\\n43\\n'); sys.stdout.buffer.flush()\n"
+            "assert sys.stdin.buffer.readline().startswith(b'T ')\n"
+            f"sys.stdout.buffer.write({reply!r}); sys.stdout.buffer.flush()\n"
+        )
+        popen = subprocess.Popen
+        with patch.object(server.subprocess, "Popen", side_effect=lambda _cmd, **kw:
+                          popen([sys.executable, "-B", "-u", "-c", program], **kw)):
+            helper = server.TokHelper("fixture", "fixture.gguf")
+        try:
+            self.assertEqual(helper.pieces, [b"A", b"B", b"C"])
+            return helper.encode("test")
+        finally:
+            helper.close()
+
+    def test_legacy_helper_rejects_partial_id_reply(self):
+        # A helper dies after writing a plausible prefix of its token list.
+        with self.assertRaisesRegex(RuntimeError, "reply ended before newline"):
+            self.legacy_reply(b"I 1")
+
+    def test_legacy_helper_rejects_negative_id(self):
+        with self.assertRaisesRegex(RuntimeError, "outside vocabulary"):
+            self.legacy_reply(b"I -1\n")
+
+    def test_legacy_helper_rejects_past_end_id(self):
+        with self.assertRaisesRegex(RuntimeError, "outside vocabulary"):
+            self.legacy_reply(b"I 3\n")
+
+    def test_legacy_helper_accepts_complete_valid_and_empty_id_replies(self):
+        self.assertEqual(self.legacy_reply(b"I 0 2\n"), [0, 2])
+        self.assertEqual(self.legacy_reply(b"I\n"), [])
+
+
 class HttpRequestFailureTraceTest(unittest.TestCase):
     WIRE_SIZE = len(b"R\nF 11\nG 42\n")
 
     def _post(self, *, stream=False, prefill=False, fail=True, encode_fail=False, invalid=False,
-              disconnect=None, native=False):
+              disconnect=None, native=False, encode_reply=b"I 11\n"):
         worker = server.EngineWorker.__new__(server.EngineWorker)
         worker.arch, worker.eos_id = "phi3", -1
         replica = server.ReplicaWorker(0, "0", worker, None)
@@ -1913,7 +1950,8 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
         helper = server.TokHelper.__new__(server.TokHelper)
         helper.lock = threading.Lock()
         helper.p = Mock()
-        helper.p.stdout.readline.return_value = b"I 11\n"
+        helper.p.stdout.readline.return_value = encode_reply
+        helper.pieces = [b""] * 12
         if encode_fail:
             helper.p.stdout.readline.side_effect = RuntimeError("private encoder detail")
         handler = server.make_http_handler(self.pool, helper, "tokhelper", "mock", ["0"], 0)
@@ -1929,7 +1967,7 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
         if native:
             worker.lock, worker.ready = threading.Lock(), True
             worker._in_fd, worker._out_fd, worker._rx_buf = 101, 102, bytearray()
-            helper.pieces = [b"A"]
+            helper.pieces = [b"A"] + [b""] * 11
         else:
             worker.generate_with_reason = generate
         h = handler.__new__(handler)
@@ -2033,6 +2071,11 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
         self.assertIsNone(self.pool.primary.engine._drain_deadline)
         with self.assertRaisesRegex(RuntimeError, "restart"):
             self.pool.acquire()
+
+    def test_truncated_legacy_reply_is_rejected_during_http_preparation(self):
+        h, log = self._post(encode_reply=b"I 11", stream=True)
+        h.send_response.assert_called_once_with(500)
+        self._assert_trace(h, log, "prepare", None, None)
 
     def test_preparation_failure_has_trace_without_inventing_token_counts(self):
         h, log = self._post(encode_fail=True, stream=True)

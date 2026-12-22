@@ -259,6 +259,7 @@ class OffLockPromptPreparationTest(unittest.TestCase):
     def test_tokhelper_serializes_concurrent_callers_on_its_own_lock(self):
         helper = server.TokHelper.__new__(server.TokHelper)
         helper.lock = threading.Lock()
+        helper.pieces = [b"A", b"B"]
         helper.p = Mock()
         inside = threading.Lock()
         overlaps = []
