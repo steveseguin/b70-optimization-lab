@@ -138,6 +138,8 @@ def boundary(tu: str, parent: str, child: str) -> str | None:
         else:
             return "unassigned model header"
     if tu == MAIN:
+        if child == MODELS + "pack_adapter.hpp":
+            return "model TU adapter reachable from host CLI"
         if child in ("include/runtime/xe2_host_cache.hpp", "include/runtime/tp_p2p_ink_host.hpp",
                      "include/kernels/sampling/json_schema_mask.hpp", "include/kernels/sampling/sampler_params.hpp"):
             return None

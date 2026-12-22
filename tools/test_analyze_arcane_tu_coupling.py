@@ -111,6 +111,30 @@ class SyntheticTree(unittest.TestCase):
                     self.assertEqual(issue["path"][-2:], [parent, child])
                     self.assertIn(INK, issue["reason"])
 
+    def test_model_pack_adapter_must_not_reach_host_cli(self):
+        adapter = "src/models/pack_adapter.hpp"
+        abi = "include/runtime/pack_abi.hpp"
+        self.files.update({
+            Q4: '#include "pack_adapter.hpp"',
+            MAIN: '#include "runtime/pack_abi.hpp"',
+            adapter: '#include "runtime/pack_abi.hpp"',
+            abi: "",
+            "include/host_bridge.hpp": '#include "../src/models/pack_adapter.hpp"',
+        })
+        self.assertEqual(self.cli("--strict")[0], 0)
+        for extra, parent in (
+            ('#include "../src/models/pack_adapter.hpp"', MAIN),
+            ('#include "host_bridge.hpp"', "include/host_bridge.hpp"),
+        ):
+            with self.subTest(parent=parent), patch.dict(
+                self.files, {MAIN: self.files[MAIN] + "\n" + extra}
+            ):
+                status, output = self.cli("--check", "--json")
+                self.assertEqual(status, 1)
+                issue, = json.loads(output)["violations"]
+                self.assertEqual(issue["path"][-2:], [parent, adapter])
+                self.assertIn("model TU adapter reachable from host CLI", issue["reason"])
+
     def test_indented_directives_comments_raw_strings_and_splicing(self):
         self.files[Q4] = (
             '/* #include "ghost.h"\n#include "ghost.h" */\n'
