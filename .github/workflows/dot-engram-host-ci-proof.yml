@@ -1,0 +1,23 @@
+name: Arcane Engram CPU CI proof (one-off)
+on:
+  push:
+    branches: [dot/arcane-engram-host-ci-proof]
+permissions:
+  contents: read
+jobs:
+  engram-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e0ed1a0f88b85b3e61825553100d894e4c0c2c71
+          persist-credentials: false
+          sparse-checkout: |
+            arcane
+      - name: Run the existing Wave 25Q test against synthetic sparse files
+        run: |
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dir"' EXIT
+          g++ -std=c++20 -O1 -g -pthread -DB70_SHARED_HOST_ONLY=1 -ffp-contract=off -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -DW25Q_INJECT -Wl,--wrap=syscall arcane/tests/test_w25q_engram_uring_cpu.cpp -o "$test_dir/engram"
+          TMPDIR="$test_dir" ASAN_OPTIONS=detect_leaks=0 timeout 60 "$test_dir/engram"
