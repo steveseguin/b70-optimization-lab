@@ -735,8 +735,10 @@ def compare(runs, args, exact):
                     for key in a:
                         for row in (a[key], b[key]):
                             ids = row.get("output_ids")
-                            if not isinstance(ids, list) or any(type(t) is not int or t < 0 for t in ids):
-                                raise ValueError(f"missing or invalid output IDs for {key}")
+                            count = row["output_tokens"]
+                            if (not isinstance(ids, list) or type(count) is not int or count <= 0
+                                    or len(ids) != count or any(type(t) is not int or t < 0 for t in ids)):
+                                raise ValueError(f"missing, invalid or incomplete output IDs for {key}")
                     scores["exact_token_id_check"] = "native output IDs"
                     scores["exact_mismatches"] = [k for k in a if a[k]["output_ids"] != b[k]["output_ids"]]
         if scores:

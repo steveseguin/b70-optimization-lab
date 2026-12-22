@@ -103,6 +103,10 @@ class ExactEvidence(unittest.TestCase):
             ("output_ids", [True], "output IDs"),
             ("output_ids", [-1], "output IDs"),
             ("output_ids", [7.0], "output IDs"),
+            ("output_ids", [], "output IDs"),
+            ("output_ids", [7, 8], "output IDs"),
+            ("output_tokens", 2, "output IDs"),
+            ("output_tokens", True, "output IDs"),
         ]
         for field, value, message in cases:
             with self.subTest(field=field, value=value):
