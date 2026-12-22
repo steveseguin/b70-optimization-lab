@@ -47,7 +47,9 @@ jobs:
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_issue301_runtime_caps
       - name: Set up Arcane serving test dependencies
-        timeout-minutes: 5
+        # The distro ffmpeg install can download 66+ MB on a fresh runner.
+        # Keep a bounded setup budget without conflating mirror latency with test failure.
+        timeout-minutes: 15
         run: |
           # The SVG/RGB smoke test needs Pillow and the distro ffmpeg's librsvg decoder.
           sudo apt-get update
