@@ -62,7 +62,7 @@ jobs:
         run: |
           test_dir="$(mktemp -d)"
           trap 'rm -rf "$test_dir"' EXIT
-          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -Iarcane/src -Iarcane/include arcane/tests/test_pack_abi_cpu.cpp -ldl -o "$test_dir/pack_abi"
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -Iarcane/src -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders arcane/tests/test_pack_abi_cpu.cpp -ldl -o "$test_dir/pack_abi"
           TMPDIR="$test_dir" timeout 60 "$test_dir/pack_abi"
       - name: Test PCI card labels and Level Zero property formatting on CPU
         run: |
