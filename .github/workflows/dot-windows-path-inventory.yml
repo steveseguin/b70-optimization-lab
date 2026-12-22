@@ -1,36 +1,32 @@
-name: Arcane Windows path-length inventory (one-off)
+name: Arcane Windows source-only checkout (one-off)
 on:
   push:
     branches: [dot/arcane-windows-path-inventory]
 permissions:
   contents: read
 jobs:
-  inventory:
-    runs-on: ubuntu-latest
-    timeout-minutes: 6
+  source-only:
+    runs-on: windows-latest
+    timeout-minutes: 8
     steps:
-      - name: Count tracked UTF-16 path lengths on the exact renamed draft
+      - name: Check out current Arcane source without legacy archive
+        shell: bash
         run: |
           git init -q
           git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
-          git fetch --no-tags --depth=1 --filter=blob:none origin a2a28efb8129cfba3dc4d5b2dea2da0c75be4da1
-          git ls-tree -r --name-only -z FETCH_HEAD > /tmp/paths.z
-          python3 - <<'PY'
-          from collections import Counter, defaultdict
-          from pathlib import Path
-          paths = [x.decode("utf-8", "surrogateescape") for x in Path("/tmp/paths.z").read_bytes().split(b"\0") if x]
-          lengths = [(len(p.encode("utf-16-le","surrogatepass"))//2,p) for p in paths]
-          print("TREE", len(paths), "MAX_REL_UTF16", max(n for n,p in lengths))
-          for budget in (220, 240, 250, 256, 259):
-              oversized = [(n,p) for n,p in lengths if n > budget]
-              print("BUDGET", budget, "OVER", len(oversized), "TOP", dict(Counter(p.split("/")[0] for n,p in oversized)))
-          by_root = defaultdict(list)
-          for n,p in lengths:
-              by_root[p.split("/")[0]].append(n)
-          for root in sorted(by_root):
-              ns = by_root[root]
-              if max(ns) > 220 or root in ("arcane", "ctxkeeper", "experiments"):
-                  print("ROOT", root, "COUNT", len(ns), "MAX", max(ns))
-          for n,p in sorted(lengths, reverse=True)[:5]:
-              print("LONGEST", n,p)
-          PY
+          git fetch --no-tags --depth=1 --filter=blob:none origin 203a92d33616e1bdf768803cf89f38ad19949250
+          git sparse-checkout init --cone
+          git sparse-checkout set arcane scripts tools
+          git checkout --detach FETCH_HEAD
+          git sparse-checkout list
+          test -f arcane/include/runtime/l0_kernel_dispatch.hpp
+          test -f arcane/src/models/qwen4_graph.hpp
+          test -f arcane/scripts/build.sh
+          test ! -e archive
+          test ! -e experiments
+          git diff --exit-code
+          n=$(git ls-files arcane/ | wc -l)
+          echo "ARCANE_TRACKED_PATHS=$n"
+          test "$n" -gt 700
+          git ls-files -v arcane/ | awk '$1 == "S" {n++} END { print "ARCANE_SKIPPED_PATHS=" n+0; exit (n != 0) }'
+          echo SOURCE_ONLY_WINDOWS_CHECKOUT_PASS
