@@ -1677,10 +1677,24 @@ class TokHelper:
             self.p.stdin.write(command)
             self.p.stdin.flush()
             reply = self.p.stdout.readline()
+        # EOF after a partial token list is not a complete protocol reply.
+        # Never forward a truncated prompt or IDs outside the vocabulary.
+        if not reply.endswith(b"\n"):
+            raise RuntimeError("tokhelper encode reply ended before newline")
         r = reply.split()
         if not r or r[0] != b"I":
             raise RuntimeError("tokhelper encode failed")
-        return [int(x) for x in r[1:]]
+        ids = []
+        for x in r[1:]:
+            if x.startswith(b"-") and len(x) > 1 and x[1:].isascii() and x[1:].isdigit():
+                raise RuntimeError("tokhelper encode reply ID outside vocabulary")
+            if not (x.isascii() and x.isdigit()):
+                raise RuntimeError("tokhelper encode reply contains non-integer IDs")
+            tid = int(x)
+            if tid >= len(self.pieces):
+                raise RuntimeError("tokhelper encode reply ID outside vocabulary")
+            ids.append(tid)
+        return ids
 
     def piece_bytes(self, tid: int) -> bytes:
         return self.pieces[tid] if 0 <= tid < len(self.pieces) else b""
@@ -3982,7 +3996,12 @@ class _RGBFrame:
 
 
 class _PipeReaders:
-    """One blocking reader per subprocess pipe. Only the owner consumes the queue."""
+    """One blocking reader per subprocess pipe; only the owner consumes the queue.
+
+    Each reader owns a duplicate descriptor until its OS read returns. A
+    descendant can keep a write handle open after the direct child is reaped.
+    Retiring the parent must not wait indefinitely for that unrelated handle.
+    """
 
     def __init__(self):
         self.chunks: queue.Queue[tuple[int, bytes | None | Exception]] = queue.Queue(maxsize=256)
@@ -3990,31 +4009,50 @@ class _PipeReaders:
         self.threads: list[threading.Thread] = []
 
     def start(self, fd: int) -> None:
-        thread = threading.Thread(target=self._read, args=(fd,), daemon=True)
-        thread.start()
+        owned = os.dup(fd)
+        try:
+            thread = threading.Thread(target=self._read, args=(fd, owned), daemon=True,
+                                      name="arcane-subprocess-reader")
+            thread.start()
+        except BaseException:
+            os.close(owned)
+            raise
         self.threads.append(thread)
 
-    def _read(self, fd: int) -> None:
-        while not self.stopping.is_set():
-            try:
-                chunk = os.read(fd, 65536) or None
-            except Exception as exc:
-                chunk = exc
-            # A consumer can abandon a full queue on cancellation or overflow.
+    def _read(self, fd: int, owned: int) -> None:
+        try:
             while not self.stopping.is_set():
                 try:
-                    self.chunks.put((fd, chunk), timeout=0.1)
-                    break
-                except queue.Full:
-                    continue
-            if not isinstance(chunk, bytes):
-                return
+                    chunk = os.read(owned, 65536) or None
+                except Exception as exc:
+                    chunk = exc
+                # Keep the original descriptor as the queue label for the
+                # consumer, not as a live descriptor to read or close.
+                while not self.stopping.is_set():
+                    try:
+                        self.chunks.put((fd, chunk), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                if not isinstance(chunk, bytes):
+                    return
+        finally:
+            os.close(owned)
 
     def close(self) -> None:
-        # The owner has reaped the child, releasing any outstanding os.read.
         self.stopping.set()
+        # Reaping the direct child normally releases every blocked reader.
+        # Use one shared deadline: an inherited pipe handle need not produce EOF.
+        deadline = time.monotonic() + 0.25
         for thread in self.threads:
-            thread.join()
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in self.threads):
+            try:
+                print("[universal_server] ERROR retired subprocess reader still blocked; "
+                      "retaining private pipe descriptor until OS read returns",
+                      file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
 
 
 class _PipeWriter:

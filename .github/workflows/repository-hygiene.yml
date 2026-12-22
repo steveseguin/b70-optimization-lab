@@ -20,6 +20,9 @@ jobs:
         run: python3 -B arcane/tests/test_w22y_quant_compat.py W22YQuantCompat.test_iquant_tables_match_upstream
       - name: Test staged artifacts, closeouts and Pages
         run: python3 -B -m unittest tools/test_repository_hygiene.py tools/test_stage_pages.py
+      - name: Test dynamic pack partition cache controls on CPU
+        timeout-minutes: 1
+        run: python3 -B arcane/tests/test_pack_partition_cache.py
       - name: Test fresh OpenAI concurrency warmups and cache evidence on CPU (issue 177)
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_bench_openai_concurrency_fresh_177_cpu.py
@@ -57,6 +60,13 @@ jobs:
         timeout-minutes: 2
         run: |
           "$RUNNER_TEMP/arcane-serve-tests/bin/python" -B -m unittest discover -v -p 'test_*.py'
+      - name: Test Arcane dynamic pack ABI and routing on CPU
+        timeout-minutes: 2
+        run: |
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dir"' EXIT
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -Iarcane/src -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders arcane/tests/test_pack_abi_cpu.cpp -ldl -o "$test_dir/pack_abi"
+          TMPDIR="$test_dir" timeout 60 "$test_dir/pack_abi"
       - name: Test PCI card labels and Level Zero property formatting on CPU
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off arcane/tests/test_pci_bdf.cpp -o "$RUNNER_TEMP/test_pci_bdf"
@@ -73,6 +83,13 @@ jobs:
       - name: Test DeepSeek-V4.1-Flash expert parallelism on CPU
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -pthread -DB70_SHARED_HOST_ONLY arcane/tests/test_dsv41_ep_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_ep_cpu" && "$RUNNER_TEMP/test_dsv41_ep_cpu"
+      - name: Test DeepSeek-V4.1-Flash EP6 single-wave worker pool on CPU
+        timeout-minutes: 3
+        run: |
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dir"' EXIT
+          g++ -std=c++20 -O2 -g -Wall -Wextra -pthread -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all arcane/tests/test_dsv41_w25x_ep_spin_cpu.cpp -o "$test_dir/ep_spin"
+          timeout 90 "$test_dir/ep_spin"
       - name: Test DeepSeek-V4.1-Flash attention oracles on CPU
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY -I arcane/include/runtime arcane/tests/test_dsv41_attn_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_attn_cpu" && "$RUNNER_TEMP/test_dsv41_attn_cpu"
@@ -948,6 +965,20 @@ jobs:
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined arcane/tests/test_w25f_inkling_wide_cache_cpu.cpp -o /tmp/test_w25f_inkling_wide_cache_cpu
           ASAN_OPTIONS=detect_leaks=0 timeout 30 /tmp/test_w25f_inkling_wide_cache_cpu
+
+      - name: Test Wave-25Q Engram direct reads and buffered fallback on CPU
+        timeout-minutes: 2
+        run: |
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dir"' EXIT
+          g++ -std=c++20 -O1 -g -pthread -DB70_SHARED_HOST_ONLY=1 -ffp-contract=off -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -DW25Q_INJECT -Wl,--wrap=syscall arcane/tests/test_w25q_engram_uring_cpu.cpp -o "$test_dir/engram"
+          TMPDIR="$test_dir" ASAN_OPTIONS=detect_leaks=0 timeout 60 "$test_dir/engram"
+
+      - name: Test Wave-25P Qwen4 grouped XeBit4 MT1 dispatch and address math on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined arcane/tests/test_w25p_qwen4_xebit4_moe_cpu.cpp -o /tmp/test_w25p_qwen4_xebit4_moe_cpu
+          ASAN_OPTIONS=detect_leaks=0 timeout 30 /tmp/test_w25p_qwen4_xebit4_moe_cpu
 
   windows-engine-pipe:
     runs-on: windows-latest

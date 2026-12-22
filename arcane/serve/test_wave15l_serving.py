@@ -260,6 +260,7 @@ class OffLockPromptPreparationTest(unittest.TestCase):
         helper = server.TokHelper.__new__(server.TokHelper)
         helper.lock = threading.Lock()
         helper.p = Mock()
+        helper.pieces = [b""] * 256
         inside = threading.Lock()
         overlaps = []
 

@@ -10,10 +10,16 @@ exports nothing, but icpx still emits its normal SYCL registration constructor.
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
 import tempfile
+
+
+def reuse_enabled():
+    # Match build.sh's opt-in object/link reuse, including fresh toolchain A/B.
+    return os.environ.get("B70_REUSE_OBJ", "0") == "1"
 
 
 def digest(path):
@@ -38,7 +44,7 @@ def inventory(run, bc, cache):
     if not names or any(not re.fullmatch(r"_ZTS[A-Za-z0-9_.$]+", n) for n in names):
         raise ValueError(f"unsupported SYCL kernel names in {bc}")
     key = digest(bc) + " " + sha256("\n".join(sorted(names)).encode()).hexdigest()
-    if not cache.is_file() or cache.read_text() != key:
+    if not reuse_enabled() or not cache.is_file() or cache.read_text() != key:
         table = bc.with_suffix(".table")
         run("sycl-post-link", "-symbols", "-emit-only-kernels-as-entry-points", "-o", table, bc)
         header, *rows = table.read_text().splitlines()
@@ -131,7 +137,7 @@ def main():
     key = [digest(Path(__file__)), str(compiler), *(f"{p.name} {digest(p)}" for p in paths)]
     def state():
         return "\n".join([*key, *map(digest, outputs)])
-    if (stamp.is_file() and all(p.is_file() and not p.is_symlink() for p in outputs)
+    if (reuse_enabled() and stamp.is_file() and all(p.is_file() and not p.is_symlink() for p in outputs)
             and stamp.read_text() == state()):
         print("==> Reusing cached device partitions")
         return
