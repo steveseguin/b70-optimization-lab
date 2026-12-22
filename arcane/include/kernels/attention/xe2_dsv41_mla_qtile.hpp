@@ -18,6 +18,7 @@
 #include "xe2_dsv41_mla_dpas.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace b70::dsv41_attn {
 namespace qtile_detail {
@@ -27,6 +28,15 @@ enum class QTileArm : int { QM8_GATHER = 1, QM8_BLOCK = 2, QM16_GATHER = 3 };
 constexpr int arm_qm(QTileArm a) { return a == QTileArm::QM16_GATHER ? 16 : 8; }
 constexpr bool arm_gather(QTileArm a) { return a != QTileArm::QM8_BLOCK; }
 constexpr bool valid_arm(int a) { return a >= 1 && a <= 3; }
+
+// The graph requests QM8_BLOCK. Keep explicit requests intact in auto mode
+// so direct callers can still compare all three arms in one process.
+inline QTileArm resolve_qtile_arm(QTileArm requested) noexcept {
+    const char* value = std::getenv("B70_DSV41_MLA_QTILE_ARM");
+    if (value && value[0] && !value[1] && valid_arm(value[0] - '0'))
+        return static_cast<QTileArm>(value[0] - '0');
+    return requested;
+}
 
 // Work-groups for M tokens: M / QM query blocks x 2 halves of 64 heads.
 constexpr int qtile_work_groups(int M, int QM) { return (M / QM) * 2; }
@@ -367,9 +377,10 @@ inline bool attend_and_update_window_qtile(
     sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
     const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev, int k_sel,
     int pos0, int M, int ratio, sycl::half* scratch_win_f16, sycl::half* attn_out_hf_dev, float* attn_out_sx_dev,
-    qtile_detail::QTileArm arm = qtile_detail::QTileArm::QM8_GATHER) {
+    qtile_detail::QTileArm arm = qtile_detail::QTileArm::QM8_BLOCK) {
     using namespace qtile_detail;
     detail::require(valid_arm(int(arm)), "DSV41 MLA qtile invalid arm");
+    arm = resolve_qtile_arm(arm);
     const int QM = arm_qm(arm);
     const int selected = ratio ? k_sel : 0;
     if (const char* why = qtile_invalid_reason(M, QM, pos0, ratio, k_sel, q.is_in_order(), q_rot_dev, kv_rot_dev,
