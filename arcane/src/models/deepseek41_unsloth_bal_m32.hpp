@@ -236,6 +236,82 @@ ESIMD_INLINE es::simd<hf, RC * 16> load_g_msg(XMsg<XHF>& msg, int g, int k) SYCL
     }
 }
 
+// Wave-25V: dual QKV only. Adjacent 16-column tiles share each X load and conversion.
+// Both planes have a whole number of 32-column pairs. Keep the original 20-way K
+// split and reuse the same 40 KiB SLM for the two reductions, in worker order.
+template <bool XHF>
+struct EsimdQ8PDualQkvM32Nt2Kernel : Props {
+    const uint8_t *W0, *W1;
+    const void* X;
+    float *Y0, *Y1;
+    int N0, N1, K, M;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace q8 = ::b70::q8p_dpas;
+        constexpr int WK = 20;
+        constexpr uint32_t group_bytes = WK * kAccBytes;
+        es::slm_init<4u * group_bytes>();
+        const int tid = int(it.get_local_id(1)), tile = 2 * int(it.get_group(0)), t0 = N0 / 16;
+        const bool first = tile < t0;
+        const int N = first ? N0 : N1, n0 = (first ? tile : tile - t0) * 16;
+        const bd::Q8Plane pl = bd::q8_plane(first ? W0 : W1, N, K);
+        const unsigned xw = unsigned(K) * v3::kXBytes<XHF> - 1u;
+        XMsg<XHF> msg = x_msg<XHF>(X, xw, unsigned(M) - 1u, xw);
+        using Acc = es::simd<float, RC * 16>;
+        Acc a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        #pragma nounroll
+        for (int p = tid; p < K / 64; p += WK) {
+            auto scales = [&](int col) SYCL_ESIMD_FUNCTION {
+                return esx::lsc_load_2d<uint32_t, 1, 16, 1, true, false>(pl.d, pl.d_w, pl.w_h, pl.d_w, p, col);
+            };
+            const auto da = scales(n0), db = scales(n0 + 16);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int k = p * 64 + j * 32;
+                auto unpack = [&](int col, es::simd<uint32_t, 16> dp, es::simd<hf, 256>& lo,
+                                  es::simd<hf, 256>& hi) SYCL_ESIMD_FUNCTION {
+                    auto wt = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                        pl.w, pl.w_w, pl.w_h, pl.w_w, k / 4, col);
+                    es::simd<uint16_t, 16> d = dp >> unsigned(16 * j);
+                    q8::unpack_q8_vnni_16(wt.template select<64, 1>(0), lo);
+                    q8::unpack_q8_vnni_16(wt.template select<64, 1>(64), hi);
+                    return es::simd<float, 16>(d.template bit_cast_view<hf>());
+                };
+                es::simd<hf, 256> al, ah, bl, bh;
+                const auto sa = unpack(n0, da, al, ah), sb = unpack(n0 + 16, db, bl, bh);
+                auto group = [&](int g, Acc& a, Acc& b) SYCL_ESIMD_FUNCTION {
+                    const auto x0 = load_g_msg<XHF>(msg, g, k), x1 = load_g_msg<XHF>(msg, g, k + 16);
+                    auto va = xmx::dpas<8, RC, float>(Acc(0.0f), al, x0);
+                    va = xmx::dpas<8, RC, float>(va, ah, x1);
+                    q8::scale_acc_rc<RC>(a, va, sa);
+                    auto vb = xmx::dpas<8, RC, float>(Acc(0.0f), bl, x0);
+                    vb = xmx::dpas<8, RC, float>(vb, bh, x1);
+                    q8::scale_acc_rc<RC>(b, vb, sb);
+                };
+                group(0, a0, b0);
+                group(1, a1, b1);
+                group(2, a2, b2);
+                if (M > 24) group(3, a3, b3);
+            }
+        }
+        auto store = [&](int col) SYCL_ESIMD_FUNCTION {
+            float* y = (first ? Y0 : Y1) + col;
+            for (int g = 0; g < 4; ++g) {
+                const int rows = M - 8 * g < 8 ? M - 8 * g : 8;
+                for (int m = tid; m < rows; m += WK)
+                    v3::store_row<RC, WK>(m, uint32_t(g) * group_bytes, y + size_t(8 * g) * N, nullptr, N);
+            }
+        };
+        park4<WK>(tid, a0, a1, a2, a3, 0u);
+        es::barrier();
+        store(n0);
+        es::barrier();
+        park4<WK>(tid, b0, b1, b2, b3, 0u);
+        es::barrier();
+        store(n0 + 16);
+    }
+};
+
 // One XMX-Q6_K 128-K half for all live row groups: M16's q6k_half2 per row group (the same tile loads, VNNI unpack,
 // one DPAS from zero per 16 K and one FMA by int8 scale * d into acc, in the same quarter / j order).
 template <bool XHF>
@@ -418,9 +494,18 @@ inline bool can_launch_q8p_dual_qkv_m32(sycl::queue& q, uint32_t t0, uint32_t t1
 [[nodiscard]] inline bool try_launch_q8p_dual_qkv_m32(sycl::queue& q, uint32_t t0, uint32_t t1, const void* W0,
                                                        const void* W1, const float* xf, const hf* xh, float* Y0,
                                                        float* Y1, int M, int N0 = kQLora, int N1 = kKvDim,
-                                                       int K = kEmbd) {
-    return can_launch_q8p_dual_qkv_m32(q, t0, t1, W0, W1, xf, xh, Y0, Y1, M, N0, N1, K) &&
-           try_launch_q8p_gemm_m32(q, t0, W0, t1, W1, xf, xh, Y0, Y1, M, N0, N1, K);
+                                                       int K = kEmbd, bool nt2 = false) {
+    if (!can_launch_q8p_dual_qkv_m32(q, t0, t1, W0, W1, xf, xh, Y0, Y1, M, N0, N1, K)) return false;
+    if (!nt2 || N0 != kQLora || N1 != kKvDim || K != kEmbd)
+        return try_launch_q8p_gemm_m32(q, t0, W0, t1, W1, xf, xh, Y0, Y1, M, N0, N1, K);
+    auto launch = [&]<bool XHF>() {
+        const void* x = XHF ? static_cast<const void*>(xh) : static_cast<const void*>(xf);
+        return q.parallel_for(detail::m16::tile_range<20>((kQLora + kKvDim) / 32),
+            detail::EsimdQ8PDualQkvM32Nt2Kernel<XHF>{{}, static_cast<const uint8_t*>(W0),
+                static_cast<const uint8_t*>(W1), x, Y0, Y1, N0, N1, K, M});
+    };
+    ::b70::prof_emit(xh ? launch.template operator()<true>() : launch.template operator()<false>());
+    return true;
 }
 
 inline bool can_launch_q8p_dual_shexp_swiglu_m32_hf(sycl::queue& q, uint32_t tg, uint32_t tu, const void* Wg,

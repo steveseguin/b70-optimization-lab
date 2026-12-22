@@ -32,6 +32,7 @@
 #include "device.hpp"
 #include "xe2_depth_mix.hpp"
 #include "xe2_inkling_ops.hpp"
+#include "xe2_inkling_wide_fast.hpp"
 #include "xe2_nvfp4_moe_dpas_wide.hpp"
 #include "xe2_swa_relpe.hpp"
 #include "xe2_swa_relpe_q8.hpp"
@@ -291,6 +292,16 @@ private:
         const char* v = std::getenv("INK_NVFP4_DPAS_NONLOSSLESS");
         return nvfp4_dpas_wide::supported && compact_nv && batch >= 2 && v && std::string_view(v) == "1";
     }();
+    // Wave-25V: single-plane kernels for wide steps of 9..32 rows, non-lossless mode only. Each group has an opt-out
+    // ("0" restores the lossless kernels): projections, output head, blk.20..23 experts, controllers + router.
+    bool fast_group(const char* name) const {
+        return inkling_wide_fast::supported && nvfp4_dpas_on && ink_wide_cache_detail::enabled_by_default(std::getenv(name));
+    }
+    const bool wide_fast_proj_on = fast_group("B70_INK_WIDE_FAST_PROJ");
+    const bool wide_fast_head_on = fast_group("B70_INK_WIDE_FAST_HEAD");
+    const bool wide_fast_tail_on = fast_group("B70_INK_WIDE_FAST_TAIL");
+    const bool wide_fast_ctl_on = fast_group("B70_INK_WIDE_FAST_CTL");
+    bool fast_rows = false;   // the running step is a wide step inside the fast kernels' row range
     nvfp4_dpas_wide::Workspace dpas_wide_ws{};
     int32_t *group_offsets = nullptr;
     uint16_t *grouped_hidden = nullptr;
@@ -926,9 +937,12 @@ private:
         ScopedProfSink sink(prof, key.ends_with("ffn_gate_inp.weight") ? "router projection" : "dense projection");
         const auto& t = gg.require(key);
         const auto* addr = weights.at(key);
-        if (auto it = scalar_layout.find(addr); it != scalar_layout.end())
-            inkling_ops::packed_scalar(dc.q, addr, it->second, int(t.ne[1]), int(t.ne[0]), x, m, y, expert_hidden);
-        else inkling_ops::dense(dc.q, t.type, addr, int(t.ne[1]), int(t.ne[0]), x, m, y);
+        if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
+            if (wide_fast_ctl_on && fast_rows && it->second &&
+                inkling_wide_fast::rows_supported(addr, int(t.ne[1]), int(t.ne[0]), x, m, y))
+                inkling_wide_fast::launch_router(dc.q, addr, int(t.ne[1]), int(t.ne[0]), x, m, y, prof_emit);
+            else inkling_ops::packed_scalar(dc.q, addr, it->second, int(t.ne[1]), int(t.ne[0]), x, m, y, expert_hidden);
+        } else inkling_ops::dense(dc.q, t.type, addr, int(t.ne[1]), int(t.ne[0]), x, m, y);
     }
     void moe(int physical, const float* x, float* combined, int m, const inkling_ops::compact_decode::Convolution &tail) {
         const auto prefix = "blk." + std::to_string(physical) + ".";
@@ -954,6 +968,14 @@ private:
             inkling_ops::compact_prefill(dc.q, nv_ws, g, d, gs, ds, x, route_ids, route_weights, grouped_hidden, combined, m,
                                          raw_scales[size_t(physical)].gu, raw_scales[size_t(physical)].dn, group_offsets);
             return;
+        }
+        if (wide_fast_tail_on && fast_rows && physical >= 20) {
+            const auto gt = gg.require(gu + ".weight").type, dt = gg.require(down + ".weight").type;
+            if (inkling_wide_fast::tail_supported(int(gt), int(dt), m, dpas_wide_ws)) {
+                inkling_wide_fast::launch_tail(dc.q, dpas_wide_ws, g, int(gt), d, int(dt), gs, ds, x, route_ids, route_weights,
+                                               nv_ws.y, combined, m, prof_emit);
+                return;
+            }
         }
         const auto fmt = physical < 20 && compact_nv ? nvfp4::WeightFormat::COMPACT : nvfp4::WeightFormat::NVT;
         inkling_ops::experts(dc.q, nv_ws, g, gg.require(gu + ".weight").type, d, gg.require(down + ".weight").type,
@@ -1010,6 +1032,13 @@ private:
                             bs.loop_messages, bs.decode_messages, m);
     }
 
+    void control(const depth_mix::CtlArgs &ctl) {
+        ScopedProfSink sink(prof, "feedback control");
+        if (wide_fast_ctl_on && fast_rows && inkling_wide_fast::control_supported(ctl))
+            inkling_wide_fast::launch_control(dc.q, ctl, prof_emit);
+        else depth_mix::launch_control(dc.q, ctl);
+    }
+
     void attention_inputs(const BlockList &saved, const VisitWeights &w, const float *cur, bool full,
                           const float *messages, int m, const float *(&inputs)[3]) {
         const size_t cells = size_t(m) * block_width;
@@ -1041,8 +1070,7 @@ private:
                 ctl.down[j] = w.down[j]; ctl.gain[j] = w.gain[j]; ctl.forget[j] = w.forget[j];
                 ctl.y[j] = bs.controlled + size_t(j) * cells;
             }
-            ScopedProfSink control(prof, "feedback control");
-            depth_mix::launch_control(dc.q, ctl);
+            control(ctl);
         }
         for (int j = 0; j < norm.nj; ++j) {
             const float *x = feedback ? bs.controlled + size_t(j) * cells : cur;
@@ -1097,8 +1125,13 @@ private:
                 const auto addr = weights.at(name);
                 if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
                     ScopedProfSink scalar(prof, "scalar attention projection");
-                    inkling_ops::packed_scalar(q, addr, it->second, int(t.ne[1]), block_width, inputs[j], m, dst,
-                                               expert_hidden);
+                    if (wide_fast_proj_on && fast_rows && !it->second &&
+                        inkling_wide_fast::rows_supported(addr, int(t.ne[1]), block_width, inputs[j], m, dst))
+                        inkling_wide_fast::launch_rows(q, addr, int(t.ne[1]), block_width, inputs[j], m, dst,
+                                                       reinterpret_cast<uint16_t*>(expert_hidden),
+                                                       size_t(batch) * top_k * expert_width * 2, prof_emit);
+                    else inkling_ops::packed_scalar(q, addr, it->second, int(t.ne[1]), block_width, inputs[j], m, dst,
+                                                    expert_hidden);
                     return;
                 }
                 const auto it = expanded.find(addr);
@@ -1111,10 +1144,14 @@ private:
             add("attn_gate", 0, bs.gate); add("attn_rel", 0, bs.r); add("attn_sink_proj", 0, bs.sink);
             if (full) { add("attn_k_conv_proj", 1, bs.kdyn); add("attn_v_conv_proj", 2, bs.vdyn); }
             const bool split = m > 1 && (m <= verify_max || needs_parts(jobs, m));
+            const bool use_fast = wide_fast_proj_on && fast_rows && inkling_wide_fast::dense_pays(jobs, m, false) &&
+                                  inkling_wide_fast::dense_supported(jobs, m, block_width);
             // Decide on the whole request before splitting: PE parts are only readable by the PE kernels.
-            const bool use_dense_esimd = m > 8 && m <= 32 && !std::getenv("B70_DISABLE_DENSE_ESIMD") &&
+            const bool use_dense_esimd = !use_fast && m > 8 && m <= 32 && !std::getenv("B70_DISABLE_DENSE_ESIMD") &&
                                          inkling_ops::pe_projection_supported(jobs, m, block_width);
-            if (use_dense_esimd) {
+            if (use_fast) {
+                inkling_wide_fast::launch_dense(q, jobs, m, block_width, bs.proj_parts, bs.proj_parts_elems, {}, prof_emit);
+            } else if (use_dense_esimd) {
                 const size_t pe_stride = inkling_ops::dense_detail::pe_part_cells(m, block_width);
                 for (int i = 0; i < jobs.n; ++i) {
                     const int plane = jobs.jobs[i].x == inputs[0] ? 0 : jobs.jobs[i].x == inputs[1] ? 1 : 2;
@@ -1132,7 +1169,7 @@ private:
             }
             if (use_dense_esimd)
                 inkling_ops::project_attention_pe(q, jobs, m, block_width, {}, false);
-            else
+            else if (!use_fast)
                 inkling_ops::project_attention(q, jobs, m, block_width, {}, split && m <= verify_max);
         }
         const float kv_scale = 1.0f / std::sqrt(full ? 9.0f : 5.0f);
@@ -1255,6 +1292,11 @@ private:
             tail.y = boundary ? bs.attn_out : nullptr;
             if (!boundary) { tail.residual = residual; tail.out = bs.ffn_in; }
         }
+        if (wide_fast_proj_on && fast_rows && inkling_wide_fast::dense_pays(jobs, m, true) && tail.wide_rows &&
+            inkling_wide_fast::dense_supported(jobs, m, query_width, tail)) {
+            inkling_wide_fast::launch_dense(q, jobs, m, query_width, bs.proj_parts, bs.proj_parts_elems, tail, prof_emit);
+            return true;
+        }
         // Decide on the whole request (operand, tail, build mode) before splitting into the PE layout.
         const bool use_wo_esimd = m > 8 && m <= 32 && !std::getenv("B70_DISABLE_WO_ESIMD") && plan.table &&
                                   inkling_ops::pe_projection_supported(jobs, m, query_width, tail);
@@ -1332,7 +1374,7 @@ private:
                 ctl.n = block_width; ctl.ntok = m; ctl.half = w.packed_control; ctl.z = bs.z;
                 ctl.cur[0] = bs.mixed; ctl.msg[0] = messages + cells; ctl.y[0] = bs.controlled;
                 ctl.down[0] = w.down[3]; ctl.gain[0] = w.gain[3]; ctl.forget[0] = w.forget[3];
-                { ScopedProfSink control(prof, "feedback control"); depth_mix::launch_control(dc.q, ctl); }
+                control(ctl);
                 depth_mix::NormArgs norm{};
                 norm.n = block_width; norm.nrows = m; norm.nj = 1; norm.eps = norm_epsilon;
                 norm.j[0] = {bs.controlled, block_width, w.ffn_norm, bs.normalized, block_width};
@@ -1365,6 +1407,7 @@ private:
         auto &q = dc.q;
         const int m = plan.m;
         prof = plan.wide ? &wide_prof : &prompt_prof;
+        fast_rows = plan.table && inkling_wide_fast::rows_ok(m);
         ScopedProfSink sink(prof, "depth mix and controls");
         const auto start = prof->on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (plan.table)
@@ -1380,8 +1423,13 @@ private:
         if (plan.rows) {
             ScopedProfSink head(prof, "output head");
             const auto* head_w = reinterpret_cast<const uint32_t*>(weights.at("output.weight"));
-            inkling_ops::output_q6(q, head_w, padded_vocab, width, final + size_t(m - plan.rows) * width, plan.rows,
-                                   logits_buf, inkling_ops::head_lanes_for(head_lanes, head_lanes_cap, plan.rows, width));
+            const float* head_x = final + size_t(m - plan.rows) * width;
+            if (wide_fast_head_on && fast_rows &&
+                inkling_wide_fast::head_supported(head_w, padded_vocab, width, head_x, plan.rows, logits_buf, head_lanes, head_lanes_cap))
+                inkling_wide_fast::launch_head(q, head_w, padded_vocab, width, head_x, plan.rows, logits_buf, head_lanes,
+                                               head_lanes_cap, prof_emit);
+            else inkling_ops::output_q6(q, head_w, padded_vocab, width, head_x, plan.rows, logits_buf,
+                                        inkling_ops::head_lanes_for(head_lanes, head_lanes_cap, plan.rows, width));
             inkling_ops::softcap_argmax(q, logits_buf, plan.rows, padded_vocab, vocab, 30.0f, next_ids, head_part_ids);
             q.memcpy(pick_host.data(), next_ids, size_t(plan.rows) * sizeof(int32_t));
         }

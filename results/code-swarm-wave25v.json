@@ -1,0 +1,104 @@
+{
+  "wave": "25V",
+  "date": "2026-12-22",
+  "base_commit": "70e73c41db",
+  "binary": {
+    "sha256": "5e963b3c55696bf14935baa50abfe2425b588d7dceb5e6a60d22cf2a35c269dd",
+    "bytes": 217645600,
+    "reused_tus_initial": "6/8",
+    "reused_tus_final": "7/8",
+    "ze_info": {
+      "images": 61,
+      "raw_entries": 8297,
+      "thread_buffer_kernels": 33,
+      "w25v_kernels": 25,
+      "w25v_bad_spills": 0,
+      "densek_private_space_fix": "328 B -> 136 B -> 0 B (branchless uintptr_t bitmask)"
+    }
+  },
+  "audits": {
+    "track_a_carbon_pro": {"id": "c0f25e44", "p0": 0, "p1": 1, "p2": 2, "note": "Applied #include <stdexcept> and q.is_in_order() checks; extreme synthetic FP16 overflow/NaN notes logged."},
+    "track_b_carbon_pro": {"id": "e2b19b7c", "verdict": "CLEAN", "p0": 0, "p1": 0, "p2": 4, "note": "Applied size_t pitch cast in deepseek41_q8p_prefill_fast.hpp:88."}
+  },
+  "hygiene": {
+    "test_tu_decoupling": "2/2 OK",
+    "lint_do_not_repeat": "OK",
+    "total_new_gpu_faults": 0
+  },
+  "track_a_inkling2": {
+    "author": "Claude Opus 5.6 high (7-for-7)",
+    "files": ["arcane/include/kernels/quant/xe2_inkling_wide_fast.hpp", "arcane/src/models/inkling2_wide.hpp"],
+    "toggles": ["B70_INK_WIDE_FAST_PROJ", "B70_INK_WIDE_FAST_HEAD", "B70_INK_WIDE_FAST_TAIL", "B70_INK_WIDE_FAST_CTL"],
+    "standalone_neo_speedup": {
+      "v1_dense_l5_full_m32": 1.356,
+      "v1_dense_l20_m32": 1.367,
+      "v1_dense_l23_full_m32": 1.436,
+      "v1_attn_output_m32": 1.303,
+      "v1_scalar_attn_q": {"M16": 1.916, "M32": 3.100},
+      "v2_head_q6k": {"M16": 2.491, "M24": 3.291, "M32": 3.300, "top1": "32/32"},
+      "v3_tail_pool128": {"L20_M16": 1.160, "L20_M32": 1.189, "L22_M16": 1.185, "L22_M32": 1.223, "L23_M16": 1.244, "L23_M32": 1.270},
+      "v3_tail_pool40": {"L20_M16": 1.256, "L20_M32": 1.395, "L22_M16": 1.287, "L22_M32": 1.475, "L23_M16": 1.346, "L23_M32": 1.502},
+      "v4_control_nm3": {"M16": 1.605, "M32": 2.859},
+      "v4_control_nm1": {"M16": 1.154, "M32": 1.711},
+      "v4_router": {"M16": 1.785, "M32": 2.109, "top8": "32/32"}
+    },
+    "live_card0": {
+      "lossless_s16": "PASS (ctx=16384, restored=1600, next=296, gen32=32/32)",
+      "lossless_s32": "PASS (ctx=8192, restored=1600, next=296, gen32=32/32)",
+      "s16_bal_q8_abba": {"old_ms": 27.340, "new_ms": 25.285, "old_tok_s": 585.2, "new_tok_s": 632.8, "speedup": 1.0813, "match": "256/256", "abba_ms": [27.25, 25.28, 25.29, 27.43]},
+      "s32_bal_q8_abba": {"old_ms": 42.065, "new_ms": 35.195, "old_tok_s": 760.7, "new_tok_s": 909.2, "speedup": 1.1952, "match": "492/512", "abba_ms": [42.07, 35.19, 35.20, 42.06]}
+    },
+    "prof_s32_ms_per_step": {
+      "wall": {"w25s": 39.454, "w25v": 33.063},
+      "launches": {"w25s": 901.0, "w25v": 891.0},
+      "dense_projection": {"w25s": 3.988, "w25v": 2.136},
+      "output_head": {"w25s": 2.881, "w25v": 1.114},
+      "tail_experts": {"w25s": 2.906, "w25v": 1.792},
+      "feedback_control": {"w25s": 1.764, "w25v": 0.925},
+      "attention_output_projection": {"w25s": 1.664, "w25v": 1.107},
+      "router_projection": {"w25s": 0.501, "w25v": 0.252},
+      "target_6_total": {"w25s": 13.704, "w25v": 7.326, "delta_ms": -6.378, "speedup": 1.871}
+    },
+    "showcase_4x1_s32_bal_q8_2k": {
+      "cards": "0;1;2;3",
+      "host_cache_mb": 256,
+      "peak_vram_gib": 29.394,
+      "earlyoom": "clean",
+      "independent": {"C": 64, "out_tok_s": 510.8, "steady_tok_s": 1064.9, "prefill_tok_s": 6176.2, "itl_p50_ms": 35.8, "itl_p95_ms": 38.3, "err": 0, "faults": 0},
+      "shared_prefix": {"C": 64, "out_tok_s": 925.9, "steady_tok_s": 1159.8, "prefill_tok_s": 15433.2, "hit_pct": 77.6, "itl_p50_ms": 33.7, "itl_p95_ms": 37.0, "err": 0, "faults": 0},
+      "note_6x1": "6x1 s32 hit earlyoom SIGTERM on universal_server.py because Antigravity language_server PID 753621 held 5.99 GiB of 15.5 GiB host RAM (0 GPU faults)."
+    }
+  },
+  "track_b_deepseek41": {
+    "author": "Codex Astra 6.3 high",
+    "files": ["arcane/src/models/deepseek41_unsloth_bal_m32.hpp", "arcane/src/models/deepseek41_q8p_prefill_fast.hpp", "arcane/src/models/deepseek41_graph.hpp"],
+    "toggle": "B70_DSV41_M32_V2",
+    "standalone_card5_speedup": {
+      "dual_qkv_fp16_m32": {"neo": 1.238, "sys": 1.201},
+      "grouped_wo_a_m32": {"neo": 1.169, "sys": 1.190},
+      "grouped_wo_a_m512": {"neo": 1.148, "sys": 1.145},
+      "wqb_rope_m32": {"neo": 1.020, "sys": 1.017},
+      "wqb_rope_m512": {"neo": 1.105, "sys": 1.106}
+    },
+    "live_6x_ep6": {
+      "lossless_s32": "PASS (DSV41_W25V_S32_LOSSLESS_0ULP_PASS=1)",
+      "exact_dec": true,
+      "exact_pf": true,
+      "w32_old_ms": 70.519,
+      "w32_new_ms": 70.537,
+      "w32_ratio": 0.9997,
+      "wc512_old_tok_s": 1304.94,
+      "wc512_new_tok_s": 1305.12,
+      "wc512_ratio": 1.0001,
+      "abba_w32_ms": [70.550, 70.277, 70.796, 70.488],
+      "abba_wc512_tok_s": [1304.64, 1302.26, 1307.99, 1305.24],
+      "block_profile_wc512_vs_w25p": {"qkv_proj_s": [0.6325, 0.6171], "wo_ab_s": [0.8661, 0.8468]},
+      "block_profile_w32_vs_w25p": {"wo_ab_s": [1.0010, 0.9900], "qkv_proj_s": [0.7321, 0.7321]}
+    },
+    "no_gos": [
+      "All .st.uc weight-load arms on DeepSeek Q8_0_P (0.15-0.25x), Q6_K (0.46-0.76x), IQ2_XXS (0.43-0.51x), IQ1_M (0.83-0.89x), IQ1_S (0.38-0.47x), IQ2_XS (0.40-0.51x)",
+      "shexp dual-DPAS X-dedup fusion & dpmsg (0.90-0.99x)",
+      "wo_b/down nt2 (0.73-0.91x), mt2/pack (0.67-1.09x)"
+    ]
+  }
+}

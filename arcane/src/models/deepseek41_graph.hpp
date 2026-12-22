@@ -1532,6 +1532,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // 132 -> 92 us at M = 32) ahead of the 2xM16 wo_b. Never in Lossless (balanced_mode_ gates use_bal_m16).
     // Wave-25N: the same flag runs wo_b, dual QKV, the shared expert and XMX-Q6_K wq_b as single-pass M32 launches.
     bool bal_m32_fast_q8p_ = env_flag("B70_DSV41_BAL_M32_FAST_Q8P", true);
+    bool m32_v2_ = env_flag("B70_DSV41_M32_V2", true);
     bool unsloth_bal_decode_ = env_flag("B70_DSV41_UNSLOTH_BAL_DECODE", true);
     bool unsloth_bal_dec_v2_ = env_flag("B70_DSV41_UNSLOTH_BAL_DEC_V2", true);
     bool q8p_wqb_rope_dec_ = env_flag("B70_DSV41_Q8P_WQB_ROPE_DEC", false);
@@ -4247,6 +4248,11 @@ private:
         return fast_q8p_prefill_ && dense_xmx_packed_ && balanced_q8p_fp16_prefill_ && M >= 33 && !verify_mode_on();
     }
 
+    // The second partial 32-row tile at M=33 erased the descriptor-reuse gain.
+    bool use_q8p_v2(int M) const {
+        return m32_v2_ && balanced_mode_ && !verify_mode_on() && ((M >= 17 && M <= 32) || M >= 64);
+    }
+
     bool fast_q5k(int M) const noexcept {
         // A VRAM preflight skip can leave Balanced projections in raw GGUF layout.
         return balanced_mode_ && balanced_dense_dpas_ && fast_q5k_wg1_ && M >= 16 && dense_xmx_packed_;
@@ -4491,7 +4497,8 @@ private:
         auto* ch = reinterpret_cast<sycl::half*>(rk.cat);
         const bool fast_a = can_wo_a_fast_m32(a, rk, M);
         const bool m32_b = can_wo_b_m32(q, b, rk, M);
-        if (fast_a) dsv41_fast::launch_dsv41_q8p_fp16_grouped_wo_a(q, a.ptr, xh, ch, M);
+        if (fast_a && !(use_q8p_v2(M) && dsv41_q8p_pf::try_grouped_wo_a_v2(q, a.ptr, xh, ch, M)))
+            dsv41_fast::launch_dsv41_q8p_fp16_grouped_wo_a(q, a.ptr, xh, ch, M);
         const bool ok = (fast_a || for_wo_chunks(M, [&](int off, int n) {
             const auto* x = xh + size_t(off) * kQDim;
             auto* c = ch + size_t(off) * kOCat;
@@ -4662,7 +4669,8 @@ private:
             wo_b.K == kOCat && wo_b.N == kEmbd && can_project_half(wo_b, cat_hf, out, M) &&
             dsv41_fast::valid_q8p_gemm(wo_a.ptr, attn_hf, cat_hf, kOLora, kOGroupIn, M, kQDim, kOCat, true, kOGroups)) {
             if (!mla_packed) dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, attn, attn_hf, size_t(M) * kQDim);
-            dsv41_fast::launch_dsv41_q8p_fp16_grouped_wo_a(q, wo_a.ptr, attn_hf, cat_hf, M);
+            if (!(use_q8p_v2(M) && dsv41_q8p_pf::try_grouped_wo_a_v2(q, wo_a.ptr, attn_hf, cat_hf, M)))
+                dsv41_fast::launch_dsv41_q8p_fp16_grouped_wo_a(q, wo_a.ptr, attn_hf, cat_hf, M);
             project_half(q, wo_b, cat_hf, out, M);
             return;
         }
@@ -5152,7 +5160,7 @@ private:
             dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, xh, size_t(M) * kEmbd);
             const bool done = q8
                 ? m32::try_launch_q8p_dual_qkv_m32(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, nullptr, xh,
-                                                   rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd)
+                                                   rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd, use_q8p_v2(M))
                 : m32::try_launch_q6k_xmx_dual_qkv_m32(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, nullptr, xh,
                                                        rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd);
             if (!done) throw std::logic_error("DeepSeek41: validated M32 dual QKV declined");
@@ -5417,9 +5425,7 @@ private:
             if (!dsv41_unsloth_bal::try_launch_rope_cs_table(q, rk.cat, pos0, M, b.ratio, tree_pos))
                 throw std::logic_error("DeepSeek41: validated fast M32 wq_b RoPE table declined");
             namespace qpf = dsv41_q8p_pf::detail;
-            ::b70::prof_emit(q.parallel_for(qpf::grid<4>(b.wq_b.N, M), qpf::EsimdQ8PFp16WqbRopeKernel<4>{
-                {}, static_cast<const uint8_t*>(static_cast<const void*>(b.wq_b.ptr)), qr_p, rk.q, rk.cat,
-                b.wq_b.N, b.wq_b.K, M, 0u}));
+            qpf::submit_wqb_rope(q, b.wq_b.ptr, qr_p, rk.q, rk.cat, b.wq_b.N, b.wq_b.K, M, use_q8p_v2(M));
             return true;
 #endif
         };
@@ -5448,7 +5454,8 @@ private:
             if (!qkv_fused || !qr_hf_out)
                 dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, qr_p, size_t(M) * kQLora);
             if (!dsv41_q8p_pf::try_launch_q8p_fp16_wqb_rope(
-                    q, b.wq_b.ptr, qr_p, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K))
+                    q, b.wq_b.ptr, qr_p, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K,
+                    use_q8p_v2(M)))
                 throw std::logic_error("DeepSeek41: Q8_0_P wq_b+RoPE prefill rejected after validation");
         } else {
             if (qb_q5k) {

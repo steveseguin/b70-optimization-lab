@@ -71,7 +71,8 @@ inline constexpr int kWgN = 8;
 
 // One output tile column n0 of a Q8_0_P plane [N, K]: the EsimdXmxQ8PFp16Kernel main loop over all K / 32 blocks.
 // NW weights share every A tile (NW = 2: gate and up of the same columns).
-template <int MT, int NW>
+// Groups > 0 selects the reusable activation descriptor, with Groups planes per row.
+template <int MT, int NW, int Groups = 0>
 ESIMD_INLINE void q8p_fp16_chain(const uint8_t* const (&Wp)[NW], int N, int K, const hf* P, int M, int n0, int m0,
                                  es::simd<float, 128> (&acc)[NW][MT]) SYCL_ESIMD_FUNCTION {
     const int n_blocks = K / 32;
@@ -83,12 +84,18 @@ ESIMD_INLINE void q8p_fp16_chain(const uint8_t* const (&Wp)[NW], int N, int K, c
         #pragma unroll
         for (int mi = 0; mi < MT; ++mi) acc[w][mi] = 0.0f;
     }
+    esx::config_2d_mem_access<uint16_t, 16, 8, 1> xmsg(
+        reinterpret_cast<const uint16_t*>(P), p_surf_w, p_surf_h,
+        unsigned(size_t(Groups ? Groups : 1) * size_t(K) * 2u) - 1u, 0, 0);
+    const uint32_t* scales[NW];
+    #pragma unroll
+    for (int w = 0; w < NW; ++w)
+        scales[w] = reinterpret_cast<const uint32_t*>(Wp[w] + size_t(N) * size_t(K));
     for (int b0 = 0; b0 < n_blocks; b0 += 8) {
         es::simd<uint32_t, 64> d_tr[NW];
         #pragma unroll
         for (int w = 0; w < NW; ++w) {
-            const auto* D32 = reinterpret_cast<const uint32_t*>(Wp[w] + size_t(N) * size_t(K));
-            d_tr[w] = esx::lsc_load_2d<uint32_t, 4, 16, 1, true, false>(D32, d_surf_w, w_surf_h, d_surf_w, b0 >> 1, n0);
+            d_tr[w] = esx::lsc_load_2d<uint32_t, 4, 16, 1, true, false>(scales[w], d_surf_w, w_surf_h, d_surf_w, b0 >> 1, n0);
         }
         for (int bj = 0; bj < 8; ++bj) {
             const int b = b0 + bj;
@@ -103,8 +110,15 @@ ESIMD_INLINE void q8p_fp16_chain(const uint8_t* const (&Wp)[NW], int N, int K, c
                 es::simd<hf, 128> a_tiles[MT];
                 #pragma unroll
                 for (int mi = 0; mi < MT; ++mi) {
-                    a_tiles[mi] = esx::lsc_load_2d<hf, 16, 8, 1, false, false>(
-                        P, p_surf_w, p_surf_h, p_surf_w, b * 32 + h * 16, m0 + mi * 8);
+                    if constexpr (Groups > 0) {
+                        xmsg.set_x(b * 32 + h * 16);
+                        xmsg.set_y(m0 + mi * 8);
+                        auto raw = esx::lsc_load_2d<uint16_t, 16, 8>(xmsg);
+                        a_tiles[mi] = raw.template bit_cast_view<hf>();
+                    } else {
+                        a_tiles[mi] = esx::lsc_load_2d<hf, 16, 8, 1, false, false>(
+                            P, p_surf_w, p_surf_h, p_surf_w, b * 32 + h * 16, m0 + mi * 8);
+                    }
                 }
                 #pragma unroll
                 for (int w = 0; w < NW; ++w) {
@@ -214,9 +228,46 @@ struct EsimdQ8PFp16DualShexpSwigluF16Kernel : Props {
     }
 };
 
+// Same FP16 chain as wq_b, with eight independently packed planes and an
+// interleaved row pitch. The 2D surface zero-fills loads past the last row.
+struct EsimdQ8PFp16GroupedWoAV2Kernel : Props {
+    const uint8_t* W;
+    const hf* P;
+    hf* Y;
+    int M;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr int N = 1024, K = 4096, G = 8, MT = 4;
+        const int tile = int(it.get_group(0)) * kWgN + int(it.get_local_id(0));
+        const int g = tile / (N / 16), n0 = tile % (N / 16) * 16;
+        const int m0 = int(it.get_group(1)) * (MT * 8);
+        const uint8_t* const Wp[1] = {W + g * q8p_bytes(N, K)};
+        es::simd<float, 128> acc[1][MT];
+        q8p_fp16_chain<MT, 1, G>(Wp, N, K, P + g * K, M, n0, m0, acc);
+        hf* y = Y + g * N;
+        #pragma unroll
+        for (int mi = 0; mi < MT; ++mi) {
+            const int row = m0 + mi * 8;
+            if (row >= M) continue;
+            if (row + 8 <= M) {
+                es::simd<hf, 128> v = es::min(es::max(acc[0][mi], -65504.0f), 65504.0f);
+                esx::lsc_store_2d<hf, 16, 8>(y, N * 2 - 1, M - 1, G * N * 2 - 1, n0, row, v);
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    if (row + r >= M) continue;
+                    const auto v = acc[0][mi].template select<16, 1>(r * 16).read();
+                    es::block_store<hf, 16>(y + size_t(row + r) * (G * N) + n0,
+                                            es::simd<hf, 16>(es::min(es::max(v, -65504.0f), 65504.0f)));
+                }
+            }
+        }
+    }
+};
+
 // 3. wq_b + RoPE: tiles 28..31 of every 32-tile head rotate pair 8 r + j (lanes 2j, 2j + 1) of each row with
 // cs [M, 64] (c | s), every product rounded on its own (dsv41_unsloth_bal::detail::rope16 with an opaque zero).
-template <int MT>
+template <int MT, bool Reuse = false>
 struct EsimdQ8PFp16WqbRopeKernel : Props {
     const uint8_t* W;
     const hf* P;
@@ -235,7 +286,7 @@ struct EsimdQ8PFp16WqbRopeKernel : Props {
         if (n0 >= N || m0 >= M) return;
         const uint8_t* const Wp[1] = {W};
         es::simd<float, 128> acc[1][MT];
-        q8p_fp16_chain<MT, 1>(Wp, N, K, P, M, n0, m0, acc);
+        q8p_fp16_chain<MT, 1, Reuse ? 1 : 0>(Wp, N, K, P, M, n0, m0, acc);
         const int r = (n0 / 16) % (bal::kHeadDim / 16) - (bal::kHeadDim - bal::kRopeDim) / 16;
         if (r >= 0) {
             // Row by row through the decode epilogue's rope16 (bit-identical to rope_last64_inplace_f32 on Card 4).
@@ -259,8 +310,30 @@ inline sycl::nd_range<2> grid(int N, int M) {
     return sycl::nd_range<2>(sycl::range<2>(size_t(N / (16 * kWgN)) * kWgN, size_t((M + MT * 8 - 1) / (MT * 8))),
                              sycl::range<2>(size_t(kWgN), 1u));
 }
+
+inline void submit_wqb_rope(sycl::queue& q, const uint8_t* w, const hf* p, float* out, const float* cs,
+                            int N, int K, int M, bool reuse) {
+    const auto range = grid<4>(N, M);
+    if (reuse && N == kQDim && K == kQLora)
+        ::b70::prof_emit(q.parallel_for(range, EsimdQ8PFp16WqbRopeKernel<4, true>{{}, w, p, out, cs, N, K, M, 0u}));
+    else
+        ::b70::prof_emit(q.parallel_for(range, EsimdQ8PFp16WqbRopeKernel<4>{{}, w, p, out, cs, N, K, M, 0u}));
+}
 } // namespace detail
 #endif
+
+// Both graph entry points have validated the 8 x [1024, 4096] shape and buffers.
+template <class Queue>
+[[nodiscard]] inline bool try_grouped_wo_a_v2(Queue& q, const uint8_t* w, const half_t* p, half_t* y, int M) {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+    (void)q; (void)w; (void)p; (void)y; (void)M;
+    return false;
+#else
+    if (!q.is_in_order() || M < kMinRows || !al64(w) || !al64(p) || !al64(y)) return false;
+    ::b70::prof_emit(q.parallel_for(detail::grid<4>(8192, M), detail::EsimdQ8PFp16GroupedWoAV2Kernel{{}, w, p, y, M}));
+    return true;
+#endif
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // 1. Dual QKV. Wq [N0, K] / Wkv [N1, K] Q8_0_P planes, P [M, K] FP16, Yq [M, N0] / Ykv [M, N1] FP32.
@@ -363,15 +436,16 @@ inline bool can_launch_q8p_fp16_wqb_rope(const Queue& q, const void* Wqb, const 
 template <class Queue>
 [[nodiscard]] inline bool try_launch_q8p_fp16_wqb_rope(Queue& q, const void* Wqb, const half_t* P_qr, float* Q_out,
                                                        float* rope_cs, int M, int pos0, int ratio, int N = kQDim,
-                                                       int K = kQLora) {
+                                                       int K = kQLora, bool reuse = false) {
     if (!can_launch_q8p_fp16_wqb_rope(q, Wqb, P_qr, Q_out, rope_cs, M, pos0, ratio, N, K)) return false;
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+    (void)reuse;
     return false;
 #else
     using namespace detail;
     if (!::b70::dsv41_unsloth_bal::try_launch_rope_cs_table(q, rope_cs, pos0, M, ratio)) return false;
     const auto* w = static_cast<const uint8_t*>(Wqb);
-    ::b70::prof_emit(q.parallel_for(grid<4>(N, M), EsimdQ8PFp16WqbRopeKernel<4>{{}, w, P_qr, Q_out, rope_cs, N, K, M, 0u}));
+    submit_wqb_rope(q, w, P_qr, Q_out, rope_cs, N, K, M, reuse);
     return true;
 #endif
 }
