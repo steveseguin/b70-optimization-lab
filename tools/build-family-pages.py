@@ -35,6 +35,8 @@ SITE = "https://neural.download/"
 GITHUB = "https://github.com/steveseguin/b70-optimization-lab/blob/main/"
 ARCANE_SWEEP = "docs/release-notes/arcane-v2.0-sweep-receipts.json"
 ARCANE_TRACKER = "notes/2026-12-06-master-tracker-and-north-star.md"
+ARCANE_TRACKER_REV = "a795b19f3001bc9bfe3684b3710036cd28d4733c"
+ARCANE_TRACKER_LINES = {"16F-A": 597, "16G-B": 605, "16U-A": 701, "16W-A": 715, "16X-B": 723}
 
 METRICS = {
     "decode_tok_s": ("Decode", "tok/s"),
@@ -3167,12 +3169,12 @@ def packet_cards(family: dict[str, Any]) -> str:
 
 
 def arcane_wave_href(wave: str) -> str:
-    """The tracker grows over time. Link the named experiment, not a fixed line."""
-    with (ROOT / ARCANE_TRACKER).open(encoding="utf-8") as tracker:
-        for line, row in enumerate(tracker, 1):
-            if row.startswith(f"| **{wave}** |"):
-                return f"{evidence_href(ARCANE_TRACKER)}#L{line}"
-    raise ValueError(f"{ARCANE_TRACKER}: missing {wave}")
+    """Link to the exact historical row, even when the live tracker grows."""
+    try:
+        line = ARCANE_TRACKER_LINES[wave]
+    except KeyError as exc:
+        raise ValueError(f"{ARCANE_TRACKER}: missing pinned row for {wave}") from exc
+    return f"{GITHUB.removesuffix('main/')}{ARCANE_TRACKER_REV}/{ARCANE_TRACKER}#L{line}"
 
 
 def family_intro(family: dict[str, Any]) -> tuple[str, str]:
