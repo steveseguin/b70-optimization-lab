@@ -1,0 +1,60 @@
+name: Arcane Windows source paths (one-off)
+
+on:
+  push:
+    branches: [dot/arcane-windows-path-inventory]
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 48ef2ef1213599350e1a1acea41d727571de772b
+          persist-credentials: false
+          filter: blob:none
+      - name: Inventory Windows-incompatible tracked paths
+        run: |
+          python3 - <<'PY'
+          from collections import Counter
+          import subprocess
+          records = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "-z", "HEAD"])
+          paths = [p.decode("utf-8", "surrogateescape") for p in records.split(b"\0") if p]
+          counts = Counter()
+          for path in paths:
+              reasons = set()
+              for part in path.split("/"):
+                  if any(c in '<>:"\\|?*' or ord(c) < 32 for c in part):
+                      reasons.add("invalid-char")
+                  if part.endswith((" ", ".")):
+                      reasons.add("trailing-dot-or-space")
+                  stem = part.split(".", 1)[0].upper()
+                  if stem in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in "123456789¹²³"), *(f"LPT{i}" for i in "123456789¹²³")}:
+                      reasons.add("reserved-name")
+              if reasons:
+                  counts.update(reasons)
+                  print(f"INVALID {sorted(reasons)} {path!r}")
+          print(f"TRACKED={len(paths)} REASONS={dict(sorted(counts.items()))}")
+          PY
+  fresh-windows-checkout:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - name: Fetch exact commit and attempt default Windows Git checkout
+        shell: bash
+        run: |
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 --filter=blob:none origin 48ef2ef1213599350e1a1acea41d727571de772b
+          if git checkout --detach FETCH_HEAD >checkout.log 2>&1; then
+            cat checkout.log
+            echo 'WINDOWS_CHECKOUT_PASS'
+          else
+            cat checkout.log
+            grep -F 'error: invalid path' checkout.log
+            echo 'WINDOWS_INVALID_PATH_REPRODUCED'
+          fi
