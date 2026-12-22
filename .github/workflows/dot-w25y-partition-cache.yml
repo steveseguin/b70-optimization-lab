@@ -1,0 +1,33 @@
+name: Wave25Y partition cache before and after
+on:
+  push:
+    branches: [dot/verify-w25y-partition-cache]
+permissions:
+  contents: read
+jobs:
+  cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          sparse-checkout: arcane
+      - name: Reproduce on exact Wave25Y script
+        run: |
+          script=arcane/scripts/partition_pack_images.py
+          trap 'git restore --source=HEAD -- "$script"' EXIT
+          git show 0e6ef447d471ad8c85be636a880f4ab409e03041:"$script" > "$script"
+          if python3 -B arcane/tests/test_pack_partition_cache.py > "$RUNNER_TEMP/before.log" 2>&1; then
+            cat "$RUNNER_TEMP/before.log"
+            echo "Unexpected pass on baseline"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/before.log"
+          grep -F "FAIL: test_no_reuse_recomputes_compiler_inventory" "$RUNNER_TEMP/before.log"
+          grep -F "FAIL: test_no_reuse_recomputes_partition_and_warm_reuse_still_works" "$RUNNER_TEMP/before.log"
+          grep -F "FAILED (failures=2)" "$RUNNER_TEMP/before.log"
+      - name: Verify candidate
+        run: |
+          git diff --exit-code
+          python3 -B arcane/tests/test_pack_partition_cache.py -v
