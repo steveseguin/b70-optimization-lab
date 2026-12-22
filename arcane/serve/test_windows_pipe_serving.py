@@ -1,5 +1,7 @@
 """Exercise the native Windows pipe path with real Python children on any host."""
+import contextlib
 import io
+import os
 import subprocess
 import sys
 import textwrap
@@ -275,6 +277,111 @@ class WindowsPipeServingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Video decoder failed"):
             server._video_pipe(self.command("raise SystemExit(3)"), io.BytesIO(), 10)
         self.assert_reaped(2)
+
+    def test_worker_close_is_bounded_when_descendant_inherits_stdout(self):
+        # The direct child can exit successfully while a descendant still
+        # owns the write end. Reaping the engine does not imply pipe EOF.
+        worker = self.worker(r"""
+            import subprocess, sys
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"],
+                             stdin=subprocess.DEVNULL, stdout=sys.stdout,
+                             stderr=subprocess.DEVNULL)
+            print("@@READY", flush=True)
+            sys.stdin.readline()
+        """)
+        started = time.monotonic()
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                worker.close()
+            elapsed = time.monotonic() - started
+            print(f"inherited engine stdout retirement: {elapsed:.3f}s")
+            self.assertLess(elapsed, 1.5)
+            self.assertIn("retaining private pipe descriptor", log.getvalue())
+            self.assertIsNotNone(worker.proc.returncode)
+            self.assertTrue(worker.proc.stdout.closed)
+            self.assertFalse(worker.lock.locked())
+        finally:
+            # The harmless fixture descendant exits on its own; do not leave
+            # even this synthetic reader running when the test ends.
+            for thread in self.readers[0].threads:
+                thread.join(timeout=6)
+        self.assert_reaped(1)
+
+    def test_video_timeout_is_bounded_when_descendant_inherits_both_pipes(self):
+        command = self.command(r"""
+            import subprocess, sys
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"],
+                             stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr)
+        """)
+        started = time.monotonic()
+        try:
+            with patch.object(server, "_VIDEO_TIMEOUT", 1.0), \
+                    contextlib.redirect_stderr(io.StringIO()) as log, \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                server._video_pipe(command, io.BytesIO(), 10)
+            elapsed = time.monotonic() - started
+            print(f"inherited video stdout/stderr timeout: {elapsed:.3f}s")
+            self.assertLess(elapsed, 2.4)
+            self.assertIn("retaining private pipe descriptor", log.getvalue())
+        finally:
+            for thread in self.readers[0].threads:
+                thread.join(timeout=6)
+        self.assert_reaped(2)
+
+
+class PipeReaderOwnershipTest(unittest.TestCase):
+    def test_abandoned_reader_owns_its_descriptor_until_read_returns(self):
+        # Keep the writer open, like an inherited stdout handle. Prove close
+        # returns while the OS read remains blocked, not just after EOF.
+        rd, wr = os.pipe()
+        readers = server._PipeReaders()
+        entered, closed = threading.Event(), threading.Event()
+        observed = []
+        real_read = os.read
+
+        def observe(fd, size):
+            observed.append(fd)
+            entered.set()
+            return real_read(fd, size)
+
+        def close():
+            readers.close()
+            closed.set()
+
+        closer = threading.Thread(target=close, daemon=True)
+        try:
+            with patch.object(server.os, "read", side_effect=observe):
+                readers.start(rd)
+                self.assertTrue(entered.wait(2))
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    closer.start()
+                    self.assertTrue(closed.wait(1.5), "retirement waited for unrelated writer")
+                self.assertIn("retaining private pipe descriptor", log.getvalue())
+                self.assertTrue(readers.threads[0].is_alive())
+                owned = observed[0]
+                self.assertNotEqual(owned, rd)
+                os.close(rd)
+                rd = None
+                os.fstat(owned)
+                fresh_rd, fresh_wr = os.pipe()
+                try:
+                    os.write(fresh_wr, b"safe")
+                    self.assertEqual(real_read(fresh_rd, 4), b"safe")
+                finally:
+                    os.close(fresh_rd)
+                    os.close(fresh_wr)
+        finally:
+            os.close(wr)
+            if rd is not None:
+                os.close(rd)
+            for thread in readers.threads:
+                thread.join(timeout=3)
+            if closer.ident is not None:
+                closer.join(timeout=3)
+        self.assertFalse(readers.threads[0].is_alive())
+        self.assertTrue(readers.chunks.empty())
+        with self.assertRaises(OSError):
+            os.fstat(owned)
 
 
 if __name__ == "__main__":
