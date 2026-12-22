@@ -41,6 +41,7 @@ CHECKPOINT = {
 WIDE, PREFILL, Q4 = "B70_QWEN4_WIDE_FAST", "B70_QWEN4_PREFILL_FAST", "B70_INK_WIDE_KV_Q4"
 FAMILIES = ("json", "code", "retrieval", "exact")
 RING = 1152
+RING_POSITIONS = ("early", "middle", "late")
 
 
 def digest(value):
@@ -102,7 +103,7 @@ def battery(seed, length, workload, per_cat=10, limit=None):
                 question, expected = code_fixture(i, rng)
             elif family == "retrieval":
                 label, expected = facts[i]
-                position = ("early", "middle", "late")[i % 3]
+                position = RING_POSITIONS[i % len(RING_POSITIONS)]
                 question = f"Return only the exact value of {label} in the log."
             else:
                 question, expected = [
@@ -330,6 +331,24 @@ def prefix_probe(worker, ink):
     return result
 
 
+def select_ring_inputs(inputs, smoke=False):
+    """Select one retrieval from each intended log distance, independent of ID width."""
+    by_position = {}
+    numbered = []
+    for key in inputs:
+        match = re.fullmatch(r"retrieval-(0|[1-9][0-9]*)", key)
+        if match is None:
+            raise ValueError(f"invalid ring retrieval key {key!r}")
+        numbered.append((int(match[1]), key))
+    for index, key in sorted(numbered):
+        position = RING_POSITIONS[index % len(RING_POSITIONS)]
+        by_position.setdefault(position, key)
+    missing = [position for position in RING_POSITIONS if position not in by_position]
+    if not by_position or (missing and not smoke):
+        raise ValueError(f"ring replay missing retrieval positions: {', '.join(missing)}")
+    return [(by_position[position], position) for position in RING_POSITIONS if position in by_position]
+
+
 def ring_probe(worker, tokenizer, ids, stop_ids, server):
     # Replay a real retrieval prompt, extending a log line so that the very
     # first decode row wraps. Continue fixed steps even if a chat stop arrives.
@@ -440,8 +459,9 @@ def worker_server(trace, profile, smoke, ring, argv):
                 if not smoke:
                     probe["prefix"] = prefix_probe(w, profile == INK)
                 if ring and replica.index == 0:
-                    probe["ring"] = {key: ring_probe(w, self.tokenizer, *inputs[key], server)
-                                     for key in sorted(inputs)[:3]}
+                    probe["ring"] = {key: dict(ring_probe(w, self.tokenizer, *inputs[key], server),
+                                               position=position)
+                                     for key, position in select_ring_inputs(inputs, smoke)}
                 emit(native=probe)
 
     server.ReplicaWorker.generate_with_reason = observed
@@ -768,6 +788,8 @@ def compare(runs, args, exact):
                 other = ring["B"][key]
                 if item["input_ids_sha256"] != other["input_ids_sha256"]:
                     raise RuntimeError("ring replay input mismatch")
+                if item.get("position") not in RING_POSITIONS or item["position"] != other.get("position"):
+                    raise RuntimeError("ring replay retrieval position mismatch")
                 if item["stop_ids"] != other["stop_ids"]:
                     raise RuntimeError("ring replay stop IDs mismatch")
                 if exact and item["output_ids"] != other["output_ids"]:
@@ -819,7 +841,10 @@ def check_native(run, tasks, args):
             if not probe.get("ring"):
                 failures.append("missing ring check")
             for key, row in probe.get("ring", {}).items():
-                row["error"] = validate(next(t for t in tasks if t.key == key), row["text"])
+                task = next(t for t in tasks if t.key == key)
+                if row.get("position") != task.position:
+                    failures.append(f"ring replay retrieval position mismatch: {key}")
+                row["error"] = validate(task, row["text"])
     return failures
 
 
@@ -969,6 +994,9 @@ def save(args, report):
                     if rag := probe.get("ragged"):
                         lines.append(f"- {run['arm']} card {probe['card']} widths {rag['widths']}, "
                                      f"{len(rag['mismatches'])} differing token IDs.")
+                    if ring := probe.get("ring"):
+                        coverage = {v["position"]: v["error"] or "pass" for v in ring.values()}
+                        lines.append(f"- {run['arm']} card {probe['card']} ring retrieval positions `{coverage}`.")
         lines.append("")
     lines += ["- "+s for s in report["failures"]]
     args.out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)+"\n")
@@ -1031,8 +1059,11 @@ def parse(argv):
             or a.max_tasks is not None and a.max_tasks < 1 or not 0 <= a.seed < 2**64
             or a.ctx < max(a.lengths)+a.max_tokens or a.out_json.resolve() == a.out_md.resolve()):
         ap.error("invalid size, seed, SLO, timeout, context or output paths")
-    if a.ring_check and a.max_tasks and a.max_tasks < 3:
-        ap.error("ring check requires a retrieval fixture")
+    min_ring_tasks = (len(RING_POSITIONS)-1) * len(FAMILIES) + FAMILIES.index("retrieval") + 1
+    if (a.ring_check and not a.smoke and
+            (a.tasks_per_cat < len(RING_POSITIONS) or a.max_tasks is not None and a.max_tasks < min_ring_tasks)):
+        ap.error(f"ring qualification requires early, middle and late retrieval fixtures "
+                 f"({len(RING_POSITIONS)} tasks/category, max-tasks >= {min_ring_tasks}); use --smoke for a diagnostic")
     return a
 
 

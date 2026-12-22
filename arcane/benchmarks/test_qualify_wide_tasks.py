@@ -110,10 +110,14 @@ class Statistics(unittest.TestCase):
 
     def test_ring_pair_rejects_different_stop_ids(self):
         args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
-        row = dict(error=None, input_ids_sha256="prompt", output_ids=[1, 2], stop_ids=[0, 909])
+        row = dict(error=None, input_ids_sha256="prompt", output_ids=[1, 2], stop_ids=[0, 909], position="early")
         runs = [dict(arm=arm, seed=2, seconds=1, rows=[],
                      native=[{"ring": {"retrieval-0": dict(row)}}]) for arm in "AB"]
         self.assertEqual(q.compare(runs, args, True)["ring_replay"]["paired"]["both_pass"], 1)
+        runs[1]["native"][0]["ring"]["retrieval-0"]["position"] = "middle"
+        with self.assertRaisesRegex(RuntimeError, "position mismatch"):
+            q.compare(runs, args, False)
+        runs[1]["native"][0]["ring"]["retrieval-0"]["position"] = "early"
         runs[1]["native"][0]["ring"]["retrieval-0"]["stop_ids"] = [0]
         with self.assertRaisesRegex(RuntimeError, "stop IDs mismatch"):
             q.compare(runs, args, False)
@@ -203,6 +207,38 @@ class Native(unittest.TestCase):
             self.assertFalse(result["mismatches"])
             w.corrupt = True
             self.assertEqual(q.ragged(w, n)["mismatches"], [[0, 0], [1, 0]])
+
+    def test_ring_selection_covers_all_positions_with_two_digit_ids(self):
+        inputs = {f"retrieval-{i}": None for i in reversed(range(16))}
+        self.assertEqual(sorted(inputs)[:3], ["retrieval-0", "retrieval-1", "retrieval-10"])
+        self.assertEqual(q.select_ring_inputs(inputs), [
+            ("retrieval-0", "early"), ("retrieval-1", "middle"), ("retrieval-2", "late")])
+        with self.assertRaisesRegex(ValueError, "missing retrieval positions: late"):
+            q.select_ring_inputs({"retrieval-0": None, "retrieval-10": None})
+        self.assertEqual(q.select_ring_inputs({"retrieval-0": None}, smoke=True),
+                         [("retrieval-0", "early")])
+        with self.assertRaisesRegex(ValueError, "missing retrieval positions"):
+            q.select_ring_inputs({}, smoke=True)
+        with self.assertRaisesRegex(ValueError, "invalid ring retrieval key"):
+            q.select_ring_inputs({"retrieval-01": None}, smoke=True)
+
+    def test_ring_qualification_requires_three_positions_not_partial_load(self):
+        base = ["--profile", q.INK, "--mock-url", "http://offline",
+                "--ring-check", "--out-json", "a.json", "--out-md", "a.md"]
+        for args in (["--tasks-per-cat", "2"], ["--max-tasks", "10"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                q.parse(base + args)
+        self.assertEqual(q.parse(base + ["--tasks-per-cat", "3", "--max-tasks", "11"]).max_tasks, 11)
+        self.assertTrue(q.parse(base + ["--smoke"]).smoke)
+
+    def test_ring_result_label_must_match_original_task(self):
+        task = q.Task("retrieval-2", "retrieval", "", "RX12345678", "late")
+        row = dict(position="middle", text=task.expected)
+        run = {"native": [{"ring": {task.key: row}}]}
+        args = q.argparse.Namespace(mock_url=None, ring_check=True)
+        self.assertEqual(q.check_native(run, [task], args),
+                         ["ring replay retrieval position mismatch: retrieval-2"])
+        self.assertIsNone(row["error"])
 
     def test_ring(self):
         w = RingFixture([0] * 33)
