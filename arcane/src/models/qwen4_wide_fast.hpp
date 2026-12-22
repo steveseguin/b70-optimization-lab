@@ -418,7 +418,8 @@ inline void launch_hc_down(sycl::queue& q, const uint8_t* w, const hf* p, float*
 // hc_up [8192, 256] Q8_0_P + sigmoid gate + mean of the four streams + signed FWHT-128.
 // One group per 128 output columns and MT * 8 rows, 4 streams x 8 tiles = 32 threads.
 // Same K order, sigmoid and stream order as the two launches it replaces.
-template<int MT>
+// FWHT = false packs the unrotated mean to FP16 instead (Wave-26B, Q8_0_P consumers).
+template<int MT, bool FWHT = true>
 struct HcUpMean : Grf128 {
     const uint8_t* weights; const hf* lo; const float* xn; const int8_t* signs;
     float* cur; hf* rot; int rows;
@@ -481,8 +482,10 @@ struct HcUpMean : Grf128 {
             sum *= 0.25f;
             es::block_store<float, 128>(cur + row * E + base, sum, al);
             if (rot) {
-                const es::simd<int8_t, 128> s8 = es::block_load<int8_t, 128>(signs + base);
-                ::b70::detail::fwht_inplace_esimd<128>(sum, s8);
+                if constexpr (FWHT) {
+                    const es::simd<int8_t, 128> s8 = es::block_load<int8_t, 128>(signs + base);
+                    ::b70::detail::fwht_inplace_esimd<128>(sum, s8);
+                }
                 const es::simd<hf, 128> h = es::min<float>(es::max<float>(sum, -65504.f), 65504.f);
                 es::block_store<hf, 128>(rot + row * E + base, h, al);
             }
@@ -492,10 +495,11 @@ struct HcUpMean : Grf128 {
     }
 };
 // 9..32 rows, 32 groups either way. rot (optional) is [32, 2048], zero beyond rows.
+template<bool FWHT = true>
 inline void launch_hc_up_mean(sycl::queue& q, const uint8_t* w, const hf* lo, const float* xn, const int8_t* signs, float* cur, hf* rot, int rows) {
     const sycl::nd_range<1> range(32 * 32, 32);
-    if (rows <= 16) prof_emit(q.parallel_for(range, HcUpMean<1>(w, lo, xn, signs, cur, rot, rows)));
-    else prof_emit(q.parallel_for(range, HcUpMean<2>(w, lo, xn, signs, cur, rot, rows)));
+    if (rows <= 16) prof_emit(q.parallel_for(range, HcUpMean<1, FWHT>(w, lo, xn, signs, cur, rot, rows)));
+    else prof_emit(q.parallel_for(range, HcUpMean<2, FWHT>(w, lo, xn, signs, cur, rot, rows)));
 }
 
 // Router [256, 2048] BF16 x FP32 rows, as two BF16 planes made in registers.
@@ -756,6 +760,253 @@ inline void launch_xb_shexp_down(sycl::queue& q, const uint8_t* w, const float* 
     const sycl::nd_range<1> range(32 * 32, 32);
     if (rows <= 16) prof_emit(q.parallel_for(range, XbShexpDown<2>(ww, act, gate, signs, out, rows)));
     else prof_emit(q.parallel_for(range, XbShexpDown<4>(ww, act, gate, signs, out, rows)));
+}
+// Wave-26B: GGUF UD-Q4_K_XL wide decode (Balanced / Speed, 16..32 rows). FP16 activations, every weight read once.
+// Q8_0_P tensor [n, K]: int8 [n][K], FP16 scales [n][K/32]. `row` selects a part of a fused tensor.
+struct Q8W { const uint8_t* p = nullptr; int n = 0, row = 0; };
+
+// FP16 activation tile [8 rows, 16 K] from a packed plane, or from FP32 rows. Rows past the surface read as zero.
+struct ActF16 {
+    const hf* p; int rows, k;
+    SYCL_ESIMD_FUNCTION es::simd<hf, 128> operator()(int x, int m) const {
+        return esx::lsc_load_2d<hf, 16, 8, 1, false, false>(p, k * 2 - 1, rows - 1, k * 2 - 1, x, m);
+    }
+};
+struct ActF32 {
+    const float* p; int rows, k;
+    SYCL_ESIMD_FUNCTION es::simd<hf, 128> operator()(int x, int m) const {
+        const es::simd<float, 128> v = esx::lsc_load_2d<float, 16, 8, 1, false, false>(p, k * 4 - 1, rows - 1, k * 4 - 1, x, m);
+        return es::simd<hf, 128>(es::min<float>(es::max<float>(v, -65504.f), 65504.f));
+    }
+};
+
+// Sum K in [k0, k0 + C) for MT * 8 rows from m0 and 16 columns from col.
+template<int MT, int K, int C, class Act>
+SYCL_ESIMD_FUNCTION inline void q8_acc(es::simd<float, 128> (&acc)[MT], const Q8W& w, const Act& act, int col, int k0, int m0) {
+    constexpr int D = C / 64 < 4 ? C / 64 : 4;
+    const auto* w32 = reinterpret_cast<const uint32_t*>(w.p);
+    const uint8_t* scales = w.p + size_t(w.n) * K;
+    #pragma unroll
+    for (int i = 0; i < MT; ++i) acc[i] = 0.f;
+    for (int k1 = k0; k1 < k0 + C; k1 += D * 64) {
+        es::simd<uint32_t, D * 16> d;
+        if constexpr (K >= 1024) {
+            d = esx::lsc_load_2d<uint32_t, D, 16, 1, true, false>(reinterpret_cast<const uint32_t*>(scales), K / 16 - 1, w.n - 1,
+                                                                 K / 16 - 1, k1 / 64, w.row + col);
+        } else {   // a 2D surface needs a pitch of 64 bytes
+            static_assert(K == 512);
+            es::simd<uint32_t, 128> all = es::block_load<uint32_t, 128>(
+                reinterpret_cast<const uint32_t*>(scales + size_t(w.row + col) * (K / 16)), es::properties{es::alignment<16>});
+            #pragma unroll
+            for (int i = 0; i < D; ++i) d.template select<16, 1>(i * 16) = all.template select<16, 8>(k1 / 64 + i);
+        }
+        #pragma unroll
+        for (int b = 0; b < D * 2; ++b) {
+            const int k = k1 + b * 32;
+            es::simd<uint32_t, 128> v = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(w32, K - 1, w.n - 1, K - 1, k / 4, w.row + col);
+            const es::simd<uint32_t, 16> dp = d.template select<16, 1>((b >> 1) * 16);
+            es::simd<uint16_t, 16> d16 = (dp >> ((b & 1) * 16)) & 0xFFFFu;
+            const es::simd<hf, 16> scale = d16.template bit_cast_view<hf>();
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                es::simd<hf, 128> a[MT];
+                #pragma unroll
+                for (int i = 0; i < MT; ++i) a[i] = act(k + h * 16, m0 + i * 8);
+                const es::simd<hf, 256> bv = q8p_vnni(v.template select<64, 1>(h * 64), scale);
+                #pragma unroll
+                for (int i = 0; i < MT; ++i) acc[i] = es::xmx::dpas<8, 8, float>(acc[i], bv, a[i]);
+            }
+        }
+    }
+}
+
+// Up to three projections of one FP16 input [rows, K]. One group per 16 columns; its S threads split K and meet in SLM.
+template<int MT, int S, int K>
+struct Q8Dense : Grf128 {
+    Q8W w0, w1, w2; float *y0, *y1, *y2; const hf* p; int rows, g1, g2;
+    Q8Dense(const Q8W (&w)[3], float* const (&y)[3], const hf* pp, int m)
+        : w0(w[0]), w1(w[1]), w2(w[2]), y0(y[0]), y1(y[1]), y2(y[2]), p(pp), rows(m), g1(w0.n / 16), g2(g1 + w1.n / 16) {}
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<MT * 8 * S * 64>();
+        const int g = int(it.get_group(0)), t = int(it.get_local_id(0));
+        const bool b = g >= g1, c = g >= g2;
+        const int col = (g - (c ? g2 : b ? g1 : 0)) * 16;
+        Q8W w;
+        w.p = c ? w2.p : b ? w1.p : w0.p;
+        w.n = c ? w2.n : b ? w1.n : w0.n;
+        float* const y = c ? y2 : b ? y1 : y0;
+        es::simd<float, 128> acc[1][MT];
+        q8_acc<MT, K, K / S>(acc[0], w, ActF16{p, rows, K}, col, t * (K / S), 0);
+        xb_put<16, S>(acc, 0, t, 0, 0);
+        es::barrier();
+        for (int r = t; r < MT * 8 && r < rows; r += S)
+            es::block_store<float, 16>(y + size_t(r) * w.n + col, xb_sum<16, S>(0, r));
+    }
+};
+// rows <= 32, every N a multiple of 16.
+template<int S, int K>
+inline void launch_q8_dense(sycl::queue& q, const Q8W (&w)[3], float* const (&y)[3], const hf* p, int rows) {
+    const sycl::nd_range<1> range(size_t(w[0].n + w[1].n + w[2].n) / 16 * S, S);
+    if (rows <= 16) prof_emit(q.parallel_for(range, Q8Dense<2, S, K>(w, y, p, rows)));
+    else prof_emit(q.parallel_for(range, Q8Dense<4, S, K>(w, y, p, rows)));
+}
+
+// p [rows, K] = FP16(x * sigmoid(gate)), or FP16(x) without a gate. K is a multiple of 128.
+struct GatePack : Grf128 {
+    const float *x, *gate; hf* p;
+    GatePack(const float* xx, const float* g, hf* pp) : x(xx), gate(g), p(pp) {}
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto al = es::properties{es::alignment<16>};
+        const size_t o = it.get_global_id(0) * 128;
+        es::simd<float, 128> v = es::block_load<float, 128>(x + o, al);
+        if (gate) v *= es::inv(es::simd<float, 128>(1.f + es::exp(es::simd<float, 128>(-es::block_load<float, 128>(gate + o, al)))));
+        es::block_store<hf, 128>(p + o, es::simd<hf, 128>(es::min<float>(es::max<float>(v, -65504.f), 65504.f)), al);
+    }
+};
+inline void launch_gate_pack(sycl::queue& q, const float* x, const float* gate, hf* p, int rows, int k) {
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(rows) * k / 128, 16), GatePack(x, gate, p)));
+}
+
+// Q8_0_P shared expert, gate rows then up rows in one tensor [1024, 2048]. Same shape and outputs as XbShexpGateUp.
+template<int WM>
+struct Q8ShexpGateUp : Grf128 {
+    const uint8_t* w; const hf* p; const float *cur, *w_gate; float *act, *gate; int rows;
+    Q8ShexpGateUp(const uint8_t* ww, const hf* pp, const float* c, const float* wg, float* a, float* g, int m)
+        : w(ww), p(pp), cur(c), w_gate(wg), act(a), gate(g), rows(m) {}
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int MT = 2, S = 16, T = S * WM, K = 2048, FF = 512, D = 2 / WM;
+        constexpr uint32_t G = T * S * 32 * 4;
+        es::slm_init<G + 32 * 4>();
+        const int g = int(it.get_group(0)), t = int(it.get_local_id(0)), col = g * 16, split = t % S, m0 = t / S * 16;
+        if (g < rows) {
+            #pragma unroll
+            for (int i = 0; i < D; ++i) {
+                const es::simd<float, 64> x = es::block_load<float, 64>(cur + g * K + (t * D + i) * 64);
+                const es::simd<float, 64> z = es::block_load<float, 64>(w_gate + (t * D + i) * 64);
+                es::slm_scalar_store<float>(G + uint32_t((t * D + i) * 4), es::reduce<float>(es::simd<float, 64>(x * z), std::plus<>()));
+            }
+        }
+        const ActF16 a{p, rows, K};
+        es::simd<float, 128> acc[2][MT];
+        q8_acc<MT, K, K / S>(acc[0], Q8W{w, 2 * FF, 0}, a, col, split * (K / S), m0);
+        q8_acc<MT, K, K / S>(acc[1], Q8W{w, 2 * FF, FF}, a, col, split * (K / S), m0);
+        xb_put<32, S>(acc, 0, split, 0, m0);
+        es::barrier();
+        if (t < rows) {
+            es::simd<float, 32> v = xb_sum<32, S>(0, t);
+            const es::simd<float, 16> u = v.template select<16, 1>(0);
+            es::block_store<float, 16>(act + t * FF + col, es::simd<float, 16>(u / (1.f + es::exp(-u)) * v.template select<16, 1>(16)));
+        }
+        if (t == T - 1 && g < rows) {
+            const float sum = es::reduce<float>(es::slm_block_load<float, 32>(G), std::plus<>());
+            es::block_store<float, 1>(gate + g, es::simd<float, 1>(1.f / (1.f + es::exp(es::simd<float, 1>(-sum)))));
+        }
+    }
+};
+// Q8_0_P shared-expert down [2048, 512]: out += gate * (act . w). 32 groups of 64 columns, 8 K splits.
+template<int MT>
+struct Q8ShexpDown : Grf128 {
+    const uint8_t* w; const float *act, *gate; float* out; int rows;
+    Q8ShexpDown(const uint8_t* ww, const float* a, const float* g, float* o, int m) : w(ww), act(a), gate(g), out(o), rows(m) {}
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int N = 2048, K = 512, S = 8;
+        es::slm_init<MT * 8 * S * 256>();
+        const int t = int(it.get_local_id(0)), base = int(it.get_group(0)) * 64, c = t / S * 16;
+        es::simd<float, 128> acc[1][MT];
+        q8_acc<MT, K, K / S>(acc[0], Q8W{w, N, 0}, ActF32{act, rows, K}, base + c, t % S * (K / S), 0);
+        xb_put<64, S>(acc, 0, t % S, c, 0);
+        es::barrier();
+        if (t >= MT * 8 || t >= rows) return;
+        const es::simd<float, 1> gv = es::block_load<float, 1>(gate + t);
+        float* o = out + t * N + base;
+        es::simd<float, 64> v = es::block_load<float, 64>(o);
+        v += xb_sum<64, S>(0, t) * float(gv[0]);
+        es::block_store<float, 64>(o, v);
+    }
+};
+inline void launch_q8_shexp_gate_up(sycl::queue& q, const uint8_t* w, const hf* p, const float* cur, const float* w_gate, float* act, float* gate, int rows) {
+    if (rows <= 16) prof_emit(q.parallel_for(sycl::nd_range<1>(32 * 16, 16), Q8ShexpGateUp<1>(w, p, cur, w_gate, act, gate, rows)));
+    else prof_emit(q.parallel_for(sycl::nd_range<1>(32 * 32, 32), Q8ShexpGateUp<2>(w, p, cur, w_gate, act, gate, rows)));
+}
+inline void launch_q8_shexp_down(sycl::queue& q, const uint8_t* w, const float* act, const float* gate, float* out, int rows) {
+    const sycl::nd_range<1> range(32 * 32, 32);
+    if (rows <= 16) prof_emit(q.parallel_for(range, Q8ShexpDown<2>(w, act, gate, out, rows)));
+    else prof_emit(q.parallel_for(range, Q8ShexpDown<4>(w, act, gate, out, rows)));
+}
+
+// lm_head [n, 2048], Q6_K repacked by dense_kquant_iq4xs_dpas: per 16 rows and 256 K, the 52 dwords of
+// {ql[128], qh[64], sc[16]} interleaved over the rows, then 16 FP16 d. One thread per 16 rows.
+// The sub-block scale is taken as sc * d * 256 so that small d stays a normal FP16.
+template<int MT>
+struct HeadQ6K : Grf128 {
+    const uint8_t* w; const hf* p; float* y; int n, rows;
+    HeadQ6K(const uint8_t* ww, const hf* pp, float* yy, int nn, int m) : w(ww), p(pp), y(yy), n(nn), rows(m) {}
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int K = 2048, NB = K / 256, TB = 16 * 210;
+        constexpr auto al = es::properties{es::alignment<16>};
+        const int tile = int(it.get_global_id(0));
+        if (tile * 16 >= n) return;
+        const ActF16 act{p, rows, K};
+        es::simd<float, 128> acc[MT];
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) acc[i] = 0.f;
+        for (int b = 0; b < NB; ++b) {
+            const auto* t = reinterpret_cast<const uint32_t*>(w + (size_t(tile) * NB + b) * TB);
+            es::simd<uint32_t, 64> sc = es::block_load<uint32_t, 64>(t + 48 * 16, al);
+            const es::simd<float, 16> d = es::simd<float, 16>(es::block_load<hf, 16>(reinterpret_cast<const hf*>(t + 52 * 16), al)) * 256.f;
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                es::simd<uint32_t, 128> qh = es::block_load<uint32_t, 128>(t + (32 + g * 8) * 16, al);
+                #pragma unroll
+                for (int l = 0; l < 2; ++l) {
+                    es::simd<uint32_t, 128> ql = es::block_load<uint32_t, 128>(t + (g * 16 + l * 8) * 16, al);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int hi = j >> 1, s = j & 1, part = hi * 2 + l, si = g * 8 + part * 2 + s;
+                        const es::simd<uint32_t, 16> sd = sc.template select<16, 1>(si / 4 * 16);
+                        const es::simd<int32_t, 16> sb = es::simd<int32_t, 16>(sd << uint32_t(24 - si % 4 * 8)) >> 24;
+                        const es::simd<hf, 16> sh = es::simd<hf, 16>(es::simd<float, 16>(sb) * d);
+                        es::simd<hf, 32> s2;
+                        s2.template select<16, 2>(0) = sh;
+                        s2.template select<16, 2>(1) = sh;
+                        const es::simd<hf, 32> bias = s2 * hf(-32);
+                        es::simd<hf, 256> bv;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int e = (s * 4 + i) * 16;
+                            const es::simd<uint32_t, 16> x = ((ql.template select<16, 1>(e) >> uint32_t(4 * hi)) & 0x0F0F0F0Fu) |
+                                                             (((qh.template select<16, 1>(e) >> uint32_t(2 * part)) & 0x03030303u) << 4u);
+                            #pragma unroll
+                            for (int z = 0; z < 2; ++z) {
+                                es::simd<hf, 32> v;
+                                v.template select<16, 2>(0) = es::simd<hf, 16>(es::simd<uint16_t, 16>((x >> uint32_t(z * 16)) & 0xFFu));
+                                v.template select<16, 2>(1) = es::simd<hf, 16>(es::simd<uint16_t, 16>((x >> uint32_t(z * 16 + 8)) & 0xFFu));
+                                bv.template select<32, 1>(i * 64 + z * 32) = esx::fma(v, s2, bias);
+                            }
+                        }
+                        const int k = b * 256 + g * 128 + part * 32 + s * 16;
+                        es::simd<hf, 128> a[MT];
+                        #pragma unroll
+                        for (int i = 0; i < MT; ++i) a[i] = act(k, i * 8);
+                        #pragma unroll
+                        for (int i = 0; i < MT; ++i) acc[i] = es::xmx::dpas<8, 8, float>(acc[i], bv, a[i]);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            acc[i] *= 1.f / 256.f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r)
+                if (i * 8 + r < rows) es::block_store<float, 16>(y + size_t(i * 8 + r) * n + tile * 16, acc[i].template select<16, 1>(r * 16));
+        }
+    }
+};
+inline void launch_head_q6k(sycl::queue& q, const uint8_t* w, const hf* p, float* y, int n, int rows) {
+    const sycl::nd_range<1> range((size_t(n) / 16 + 7) / 8 * 8, 8);
+    if (rows <= 16) prof_emit(q.parallel_for(range, HeadQ6K<2>(w, p, y, n, rows)));
+    else prof_emit(q.parallel_for(range, HeadQ6K<4>(w, p, y, n, rows)));
 }
 } // namespace xmx_wide
 #endif

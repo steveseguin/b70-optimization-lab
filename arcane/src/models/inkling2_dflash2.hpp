@@ -33,6 +33,7 @@
 #include <functional>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -247,11 +248,15 @@ inline void q4_quantize_block(const float w[32], uint8_t q16[16], uint16_t& d_bi
     d_bits = best_db;
     for (int i = 0; i < 16; ++i) q16[i] = uint8_t((best_q[2 * i] & 15u) | ((best_q[2 * i + 1] & 15u) << 4));
 }
-inline void q4_pack_q8(const uint8_t* raw, int rows, int cols, uint8_t* dst) {
+inline void q4_pack_q8(const uint8_t* raw, int rows, int cols, uint8_t* dst, bool planar = false) {
     const int kb = cols / 32;
     for (int nt = 0; nt < rows / 16; ++nt)
         for (int b = 0; b < kb; ++b) {
-            uint8_t* tile = dst + (size_t(nt) * kb + b) * 288;
+            // Same 288 bytes per block in both layouts. ESIMD streams all codes of
+            // a 16-row tile contiguously, then indexes its separate plane of scales.
+            uint8_t* row = dst + size_t(nt) * kb * 288;
+            uint8_t* tile = row + size_t(b) * (planar ? 256 : 288);
+            uint8_t* scales = planar ? row + size_t(kb) * 256 + b * 32 : tile + 256;
             for (int ln = 0; ln < 16; ++ln) {
                 const uint8_t* blk = raw + (size_t(nt * 16 + ln) * kb + b) * 34;
                 uint16_t d8_bits;
@@ -264,7 +269,7 @@ inline void q4_pack_q8(const uint8_t* raw, int rows, int cols, uint8_t* dst) {
                 for (int s = 0; s < 2; ++s)
                     for (int g = 0; g < 2; ++g)
                         for (int j = 0; j < 4; ++j) tile[s * 128 + g * 64 + ln * 4 + j] = q16[s * 8 + g * 4 + j];
-                std::memcpy(tile + 256 + 2 * ln, &d4, 2);
+                std::memcpy(scales + 2 * ln, &d4, 2);
             }
         }
 }
@@ -794,6 +799,12 @@ struct Q4GemmK {
 
 }  // namespace detail
 
+#ifndef B70_XE_LPG
+}  // namespace b70::ink_df2
+#include "inkling2_df2_fast.hpp"
+namespace b70::ink_df2 {
+#endif
+
 // Greedy lattice walk: step s takes the best finite candidate after the previous choice (predecessor index 0 at step 0;
 // strict > keeps the lowest index on ties); its probability is 1 / sum_k exp(score_k - best). Stops at an empty step.
 inline int walk_lattice(const int32_t* cand, const float* scores, int n, int32_t* out, float* probs) {
@@ -930,6 +941,12 @@ public:
         taps += static_cast<size_t>(skip) * FCAT;
         pos0 = write_pos0;
         n -= skip;
+#ifndef B70_XE_LPG
+        if (inject_fast(taps, pos0, n)) {
+            next_pos = valid_to = end_pos;
+            return;
+        }
+#endif
         mm(fc, taps, n, inp);
         rms(inp, enc_norm, inp, n);
         for (int l = 0; l < NL; ++l) {
@@ -1104,10 +1121,15 @@ public:
         for (int l = 0; l < NL; ++l) {
             const Layer& L = layers[l];
             ScopedProfSink s0(acc, "drafter norm+conv");
-            mm(L.attn_cproj, hh, B, dyn, true);
+            conv_projection(L.attn_cproj);
             conv0(hh, L.attn_base, q8_mode ? xc : nullptr, q4_half());
             ScopedProfSink s1(acc, "drafter qkv");
-            mm_jobs({job(L.wq, xc, qb), job(L.wk, xc, kb), job(L.wv, xc, vb)}, E, B, true, true);
+#ifndef B70_XE_LPG
+            if (planar_q4)
+                fast::launch<fast::Kind::Qkv>(q, {L.wq.plane, L.wk.plane, L.wv.plane, half_x, nullptr, qb, kb, vb, nullptr});
+            else
+#endif
+                mm_jobs({job(L.wq, xc, qb), job(L.wk, xc, kb), job(L.wv, xc, vb)}, E, B, true, true);
             ScopedProfSink s2(acc, "drafter attention");
             submit_hd(static_cast<size_t>(B) * (HQ + HKV), [&](sycl::handler& h, sycl::nd_range<1> nr) {
                 sycl::local_accessor<float, 1> slm(HD / SG + HD, h);
@@ -1119,20 +1141,40 @@ public:
             geo.P0 = P0; geo.win = WIN; geo.lo = lo; geo.nctx = nctx; geo.nk = nk;
             geo.nr = B * G; geo.nch_ld = ATTN_NCH_CAP; geo.scale = 1.0f / std::sqrt(static_cast<float>(HD));
             geo.pO = pO; geo.pM = pM; geo.pL = pL; geo.out = ah; geo.out_ld = QD;
-            sycl::event ev_span, ev_comb;
-            const int launches = df2_attn::launch<G, false>(q, geo, plan, HKV, B * G, &ev_span, &ev_comb);
-            prof_emit(ev_span);
-            if (launches > 1) prof_emit(ev_comb);
+#ifndef B70_XE_LPG
+            if (!fast::attention(q, geo, plan))
+#endif
+            {
+                sycl::event ev_span, ev_comb;
+                const int launches = df2_attn::launch<G, false>(q, geo, plan, HKV, B * G, &ev_span, &ev_comb);
+                prof_emit(ev_span);
+                if (launches > 1) prof_emit(ev_comb);
+            }
             ScopedProfSink s3(acc, "drafter wo");
-            mm(L.wo, ah, B, ao);
+#ifndef B70_XE_LPG
+            if (planar_q4)
+                fast::launch<fast::Kind::Out>(q, {L.wo.plane, nullptr, nullptr, nullptr, ah, ao, nullptr, nullptr, nullptr});
+            else
+#endif
+                mm(L.wo, ah, B, ao);
             ScopedProfSink s4(acc, "drafter norm+conv");
             conv_res_norm(ao, L.attn_base, L.ffn_norm, hh, q4_half());
-            mm(L.ffn_cproj, hh, B, dyn, true);
-            conv0(hh, L.ffn_base, q8_mode ? xc : nullptr, q4_half());
+            conv_projection(L.ffn_cproj);
+            // Fused SiLU writes half_x for down. Feed it from the idle parts
+            // buffer so no work-group overwrites another group's input.
+            conv0(hh, L.ffn_base, q8_mode ? xc : nullptr, planar_q4 ? parts : q4_half());
             ScopedProfSink s5(acc, "drafter gate/up");
-            mm_jobs({job(L.gate, xc, gt), job(L.up, xc, up)}, E, B, true, true);
-            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(B) * F, 256),
-                                     detail::SiluMulK{gt, up, q8_mode ? gt : nullptr, q4_half()}));
+#ifndef B70_XE_LPG
+            if (planar_q4) {
+                fast::launch<fast::Kind::GateUp>(q, {L.gate.plane, L.up.plane, nullptr, parts, nullptr,
+                                                     nullptr, nullptr, nullptr, half_x});
+            } else
+#endif
+            {
+                mm_jobs({job(L.gate, xc, gt), job(L.up, xc, up)}, E, B, true, true);
+                prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(B) * F, 256),
+                                         detail::SiluMulK{gt, up, q8_mode ? gt : nullptr, q4_half()}));
+            }
             ScopedProfSink s6(acc, "drafter down");
             mm(L.down, gt, B, ao, true);
             if (l + 1 < NL) {
@@ -1211,6 +1253,7 @@ private:
         const uint8_t* p = nullptr;
         int rows = 0, cols = 0;
         const uint32_t* q4 = nullptr;  // draft-only 288 B / 16 x 32 tiles
+        const uint32_t* plane = nullptr;  // same codes and scales, ESIMD layout
     };
     struct Layer {
         const float *attn_norm = nullptr, *attn_base = nullptr, *q_norm = nullptr, *k_norm = nullptr;
@@ -1227,6 +1270,12 @@ private:
         const char* v = std::getenv("INK_DF2_Q8");
         return v && std::string(v) == "1";
     }();
+    // Bind packing and dispatch together for the lifetime of the drafter.
+#ifndef B70_XE_LPG
+    const bool planar_q4 = !q8_mode && fast::enabled(q);
+#else
+    static constexpr bool planar_q4 = false;
+#endif
     Layer layers[NL];
     QMat fc, sel_hidden;
     const float *enc_norm = nullptr, *out_norm = nullptr, *inv_freq = nullptr;
@@ -1273,6 +1322,54 @@ private:
     std::vector<float> h_scores = std::vector<float>(static_cast<size_t>(MAX_DRAFT) * TOPK * TOPK);
 
     template <class T> T* dalloc(size_t count) { return static_cast<T*>(dev_alloc(count * sizeof(T))); }
+
+    // 2D reads require a 64-byte base. Keep the allocator's original pointer
+    // in its ownership list, and align within the allocation even for subarenas.
+    template<class T> T* projection_alloc(size_t count) {
+        if (!planar_q4) return dalloc<T>(count);
+        size_t bytes = count * sizeof(T) + 63;
+        void* raw = dev_alloc(bytes);
+        if (!raw || !std::align(64, count * sizeof(T), raw, bytes)) throw std::bad_alloc();
+        return static_cast<T*>(raw);
+    }
+
+#ifndef B70_XE_LPG
+    bool inject_fast(const float* taps, int pos, int m) {
+        if (!fast::enabled(q) || m < 1 || m > B || m > cap_rows || pos < 0 ||
+            pos > std::numeric_limits<int>::max() - m || fc.rows != E || fc.cols != FCAT ||
+            !fast::aligned(taps) || !fast::aligned(fc.compact) || !fast::aligned(inp) ||
+            !fast::aligned(enc_norm) || !fast::aligned(inv_freq) || !fast::aligned(parts) ||
+            !fast::aligned(gt) || !fast::aligned(up)) return false;
+        fast::Context ctx{};
+        for (int l = 0; l < NL; ++l) {
+            const Layer& L = layers[l];
+            if (L.wk.rows != KVD || L.wv.rows != KVD || L.wk.cols != E || L.wv.cols != E ||
+                !fast::aligned(L.wk.compact) || !fast::aligned(L.wv.compact) || !fast::aligned(L.k_norm) ||
+                !fast::aligned(L.K) || !fast::aligned(L.V)) return false;
+            ctx.w[2 * l] = L.wk.compact;
+            ctx.w[2 * l + 1] = L.wv.compact;
+            ctx.norm[l] = L.k_norm;
+            ctx.k[l] = L.K;
+            ctx.v[l] = L.V;
+        }
+        // gt and up are idle during injection. Each holds NL * B * KVD floats.
+        fast::project<true>(q, taps, &fc.compact, parts, inp, nullptr, m);
+        rms(inp, enc_norm, inp, m);
+        fast::project<false>(q, inp, ctx.w, parts, gt, up, m);
+        fast::store(q, ctx, inv_freq, gt, up, pos, m);
+        return true;
+    }
+#endif
+
+    void conv_projection(const QMat& w) {
+#ifndef B70_XE_LPG
+        if (planar_q4) {
+            fast::launch<fast::Kind::Conv>(q, {w.plane, nullptr, nullptr, half_x, nullptr, dyn, nullptr, nullptr, nullptr});
+            return;
+        }
+#endif
+        mm(w, hh, B, dyn, true);
+    }
 
     template <class Fn> void submit_rows(size_t rows, Fn&& fn) {
         prof_emit(q.submit([&](sycl::handler& h) { fn(h, sycl::nd_range<1>(rows * NORM_WG, NORM_WG)); }));
@@ -1444,11 +1541,15 @@ private:
         const bool make_q4 = quantize && !q8_mode;
         if (make_q4) {
             std::vector<uint8_t> packed(size_t(rows / 16) * (cols / 32) * 288);
-            detail::q4_pack_q8(t.host_ptr, rows, cols, packed.data());
-            uint32_t* d = dalloc<uint32_t>(packed.size() / 4);
+            // validate() has checked every tensor against the fixed B=8 geometry.
+            // Down retains Q4GemmK and its original interleaved layout.
+            const bool planar = planar_q4 && cols != F;
+            detail::q4_pack_q8(t.host_ptr, rows, cols, packed.data(), planar);
+            uint32_t* d = planar ? projection_alloc<uint32_t>(packed.size() / 4) : dalloc<uint32_t>(packed.size() / 4);
             q.memcpy(d, packed.data(), packed.size());
             q.wait_and_throw();   // a queue wait: rank queues may discard events
-            out.q4 = d;
+            if (planar) out.plane = d;
+            else out.q4 = d;
         }
         if (q8_mode || prompt || !make_q4) {
             std::vector<uint32_t> words(inkling_ops::projection_decode_bytes(GGML_Q8_0, rows, cols) / 4);
@@ -1564,7 +1665,7 @@ private:
         x = f(static_cast<size_t>(B) * E); hh = f(static_cast<size_t>(B) * E); xc = f(static_cast<size_t>(B) * E);
         dyn = f(static_cast<size_t>(B) * CPROJ);
         qb = f(static_cast<size_t>(B) * QD); kb = f(static_cast<size_t>(B) * KVD); vb = f(static_cast<size_t>(B) * KVD);
-        ah = f(static_cast<size_t>(B) * QD); ao = f(static_cast<size_t>(B) * E);
+        ah = projection_alloc<float>(static_cast<size_t>(B) * QD); ao = f(static_cast<size_t>(B) * E);
         gt = f(static_cast<size_t>(B) * F); up = f(static_cast<size_t>(B) * F); y = f(static_cast<size_t>(B) * E);
         pO = f(static_cast<size_t>(HKV) * B * G * ATTN_NCH_CAP * HD);
         pM = f(static_cast<size_t>(HKV) * B * G * ATTN_NCH_CAP);
@@ -1578,8 +1679,8 @@ private:
         unary = f(static_cast<size_t>(MAX_DRAFT) * TOPK);
         gate = f(static_cast<size_t>(MAX_DRAFT) * R);
         scores = f(static_cast<size_t>(MAX_DRAFT) * TOPK * TOPK);
-        parts = dalloc<uint16_t>(inkling_ops::projection_part_cells(B, PARTS_COLS));
-        if (!q8_mode) half_x = dalloc<uint16_t>(static_cast<size_t>(B) * PARTS_COLS);
+        parts = projection_alloc<uint16_t>(inkling_ops::projection_part_cells(B, PARTS_COLS));
+        if (!q8_mode) half_x = projection_alloc<uint16_t>(static_cast<size_t>(B) * PARTS_COLS);
     }
 };
 
