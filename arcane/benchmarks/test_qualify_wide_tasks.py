@@ -15,6 +15,9 @@ from unittest.mock import patch
 
 import qualify_wide_tasks as q
 
+sys.path.insert(0, str(q.ROOT / "serve"))
+import universal_server as server
+
 
 def fenced(code):
     return f"```python\ndef solve(xs):\n    {code}\n```"
@@ -105,6 +108,16 @@ class Statistics(unittest.TestCase):
         with self.assertRaises(ValueError):
             q.compare(runs, args, False)
 
+    def test_ring_pair_rejects_different_stop_ids(self):
+        args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
+        row = dict(error=None, input_ids_sha256="prompt", output_ids=[1, 2], stop_ids=[0, 909])
+        runs = [dict(arm=arm, seed=2, seconds=1, rows=[],
+                     native=[{"ring": {"retrieval-0": dict(row)}}]) for arm in "AB"]
+        self.assertEqual(q.compare(runs, args, True)["ring_replay"]["paired"]["both_pass"], 1)
+        runs[1]["native"][0]["ring"]["retrieval-0"]["stop_ids"] = [0]
+        with self.assertRaisesRegex(RuntimeError, "stop IDs mismatch"):
+            q.compare(runs, args, False)
+
     def test_schedule(self):
         self.assertEqual(q.schedule("abba", 0), "ABBA")
         self.assertEqual({q.schedule("auto", i) for i in range(32)}, {"ABBA", "BAAB"})
@@ -141,6 +154,46 @@ class Worker:
         return out
 
 
+RING_MARKERS = {
+    "<|content_thinking|>": 100,
+    "<|end_message|>": 101,
+    "<|message_model|>": 102,
+    "<|content_text|>": 103,
+    "<|content_model_end_sampling|>": 909,
+}
+RING_OUTPUT = [100, 200, 101, 102, 201, 103, 202, 203, 909, 204] + [0] * 23
+
+
+class RingFixture(Worker):
+    ctx, eos_id, eot_id = 4096, 0, 2
+
+    def __init__(self, output):
+        self.output = output
+
+    def encode_text(self, *args):
+        return [1]
+
+    def encode(self, text, parse_special=True):
+        return [RING_MARKERS[text]] if text in RING_MARKERS else []
+
+    def wide_chunk_step(self, slot, pos, ids, need):
+        super().wide_step([(slot, pos+j, t) for j, t in enumerate(ids)])
+        if need:
+            self.boundary = pos + len(ids)
+            return self.output[0]
+        return -1
+
+    def wide_step(self, entries):
+        super().wide_step(entries)
+        return [self.output[pos-self.boundary+1] for _, pos, _ in entries]
+
+    def piece_bytes(self, tid):
+        # Native marker pieces may be empty. 909 is a request-specific stop
+        # distinct from the engine's EOS/EOT, and 204 is after that stop.
+        return {3: b"\n", 200: b"misleading reasoning", 201: b"Assistant",
+                202: b"RX1234", 203: b"5678", 204: b"post-stop"}.get(tid, b"")
+
+
 class Native(unittest.TestCase):
     def test_ragged(self):
         for n in (16, 32):
@@ -152,24 +205,34 @@ class Native(unittest.TestCase):
             self.assertEqual(q.ragged(w, n)["mismatches"], [[0, 0], [1, 0]])
 
     def test_ring(self):
-        class Ring(Worker):
-            ctx, eos_id, eot_id = 4096, 0, 2
-
-            def encode_text(self, *a):
-                return [1]
-
-            def wide_chunk_step(self, slot, pos, ids, need):
-                self.wide_step([(slot, pos+j, t) for j, t in enumerate(ids)])
-                return 0 if need else -1
-
-            def piece_bytes(self, tid):
-                return b"\n"
-
-        w = Ring()
-        row = q.ring_probe(w, w, [3]*2048)
+        w = RingFixture([0] * 33)
+        row = q.ring_probe(w, w, [3]*2048, [0, 2], server)
         self.assertEqual(row["boundary"], 2304)
         self.assertEqual(len(w.state[0]), 2304+32)
         self.assertEqual(row["text"], "")
+        self.assertEqual(row["stop_token_id"], 0)
+
+    def test_ring_scores_http_visible_content_not_raw_pieces(self):
+        w = RingFixture(RING_OUTPUT)
+        row = q.ring_probe(w, w, [3]*2048, [0, 909], server)
+        self.assertEqual(row["boundary"], 2304)
+        self.assertEqual(row["last_position"], 2335)
+        self.assertEqual(len(w.state[0]), 2304+32)
+        self.assertEqual(row["output_ids"], RING_OUTPUT)
+        self.assertEqual(row["stop_ids"], [0, 909])
+        self.assertEqual(row["stop_token_id"], 909)
+        self.assertEqual(row["raw_piece_text"], "misleading reasoningAssistantRX12345678")
+        self.assertEqual(row["reasoning_text"], "misleading reasoning")
+        self.assertEqual(row["text"], "RX12345678")
+        task = q.Task("retrieval-0", "retrieval", "", "RX12345678")
+        self.assertIsNone(q.validate(task, row["text"]))
+        self.assertEqual(q.validate(task, row["raw_piece_text"]), "wrong_answer")
+
+    def test_ring_empty_padding_cannot_fake_boundary(self):
+        w = RingFixture(RING_OUTPUT)
+        with patch.object(w, "encode_text", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "padding did not reach"):
+                q.ring_probe(w, w, [3]*2048, [0, 909], server)
 
     def test_evidence(self):
         h = {"kv": "q8_0"}
