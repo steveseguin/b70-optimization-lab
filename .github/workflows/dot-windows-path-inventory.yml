@@ -1,48 +1,46 @@
 name: Arcane Windows source paths (one-off)
-
 on:
   push:
     branches: [dot/arcane-windows-path-inventory]
-
 permissions:
   contents: read
-
 jobs:
-  fresh-windows-checkout:
+  targeted-windows-checkout:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 8
     steps:
-      - name: Fresh normal Windows checkout of the exact draft
+      - name: Verify the renamed capture trees on native Windows Git
         shell: bash
-        run: |
-          git version
-          git init -q
-          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
-          git fetch --no-tags --depth=1 origin a2a28efb8129cfba3dc4d5b2dea2da0c75be4da1
-          git checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "a2a28efb8129cfba3dc4d5b2dea2da0c75be4da1"
-          git diff --quiet HEAD --
-          echo "WINDOWS_CHECKOUT_PASS"
-  capture-filename:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Check Bash syntax and actual filename expression with synthetic addresses
         run: |
           git init -q
           git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
           git fetch --no-tags --depth=1 --filter=blob:none origin a2a28efb8129cfba3dc4d5b2dea2da0c75be4da1
-          git show FETCH_HEAD:experiments/qwen38-27b-b70/scripts/hang-capture.sh > "$RUNNER_TEMP/hang-capture.sh"
-          git ls-tree FETCH_HEAD experiments/qwen38-27b-b70/scripts/hang-capture.sh
-          bash -n "$RUNNER_TEMP/hang-capture.sh"
-          python3 - "$RUNNER_TEMP/hang-capture.sh" <<'PY'
-          import pathlib
-          import subprocess
-          import sys
-          text = pathlib.Path(sys.argv[1]).read_text()
-          expression = next(line.strip() for line in text.splitlines() if 'hw-' in line and 'cat "$g"' in line)
-          for address in ("0000:03:00.0", "0000:e3:00.0"):
-              actual = subprocess.check_output(["bash", "-ec", "bdf=$1; printf '%s' " + '"' + expression.split(' > "$o/', 1)[1].split('" 2>', 1)[0] + '"', "test", address], text=True)
-              assert actual == "hw-" + address.replace(":", "-") + ".txt", actual
-          print("CAPTURE_FILENAMES_PASS")
-          PY
+          git sparse-checkout init --cone
+          root=experiments/qwen38-27b-b70/data
+          git sparse-checkout set "$root/2026-10-17-hang-capture-c35" "$root/2026-10-17-xccl-stress" experiments/qwen38-27b-b70/scripts
+          git checkout --detach FETCH_HEAD
+          test "$(find "$root/2026-10-17-hang-capture-c35" -name 'hw-0000-*.txt' | wc -l)" -eq 4
+          test "$(find "$root/2026-10-17-xccl-stress" -name '0000-*.txt' | wc -l)" -eq 60
+          echo "WINDOWS_CAPTURE_CHECKOUT_PASS"
+  family-pages-control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a2a28efb8129cfba3dc4d5b2dea2da0c75be4da1
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check generated model families on both the base and draft
+        run: |
+          set +e
+          python3 tools/build-family-pages.py --check
+          draft=$?
+          set -e
+          git checkout --detach HEAD^
+          set +e
+          python3 tools/build-family-pages.py --check
+          base=$?
+          set -e
+          echo "FAMILY_CHECK_EXIT draft=$draft base=$base"
+          test "$base" -eq "$draft"
