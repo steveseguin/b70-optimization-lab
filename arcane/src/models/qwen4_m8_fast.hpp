@@ -1,5 +1,5 @@
 #pragma once
-// Wave-25Y: Qwen4 XeBit4 M = 1..8 decode / verify kernels (HC up + FWHT, shared-expert gate/up and down).
+// Wave-25Y/26A: Qwen4 XeBit4 M = 1..8 decode / verify kernels (HC up + FWHT, shared expert, GDN and QSA projections).
 // Every kernel reproduces the bits of the production kernel it replaces: same per-row accumulation, reduction order
 // and lane mapping; only the work split, load order and launch count differ. B70_QWEN4_M8_FAST=0 = old dispatch.
 // Include after xe2_xebit4.hpp (detail::fwht_inplace_esimd) and gguf.hpp (xebit4_u_offset / xebit4_d_offset).
@@ -228,6 +228,159 @@ inline sycl::event launch_shexp_down(sycl::queue& q, const uint8_t* w, const flo
           reinterpret_cast<const float*>(w + b70::xebit4_d_offset(2048, SFF)), act, signs, x, gate, dst});
 }
 
+// ---- 3. Dense XeBit4 projections: GDN Q/K/V/Z, GDN out, QSA Q+K+V, QSA gate + out ------------------------------
+// Per output column the live kernels fix KL partial sums over the 64-K units and one addition tree; the tile width (NT),
+// the row split (G) and the load order are free, so only those change. What pays: 64 inputs per load, weight loads that
+// skip L1, and one thread per output row in the final sum. AHEAD also fetches the next unit's first words early.
+enum class Tree { seq, pair, quad };   // KL = 4 ascending; KL = 16: (p + p+8) ascending; KL = 16: 4 x 4
+
+struct XbTile { const uint32_t* qp; const uint16_t* up; const float* dr; float* y; int n, n0; };
+
+template <int NT, class T>
+ESIMD_INLINE es::simd<T, NT> xb_load(const T* p) SYCL_ESIMD_FUNCTION {
+    return es::block_load<T, NT>(p, es::properties{es::cache_hint_L1<es::cache_hint::uncached>,
+                                                   es::cache_hint_L2<es::cache_hint::cached>});
+}
+
+template <int ROWS, int NT, int KL, Tree TR, bool ADD0, bool AHEAD>
+ESIMD_INLINE void xb_dense_rows(const XbTile& t, const float* x, int K, int first, uint32_t part, int ks, float zero) SYCL_ESIMD_FUNCTION {
+    const int units = K / 64;
+    const uint32_t row_b = KL * NT * 4;
+    const size_t n = size_t(t.n);
+    const uint32_t* qp = t.qp + t.n0;
+    const uint16_t* up = t.up + t.n0;
+    es::simd<float, NT> acc[ROWS];
+    #pragma unroll
+    for (int m = 0; m < ROWS; ++m) acc[m] = 0.0f;
+    es::simd<uint32_t, NT> qw0, qw1;
+    es::simd<uint16_t, NT> uw;
+    if constexpr (AHEAD) {
+        uw = xb_load<NT>(up + size_t(ks) * n);
+        qw0 = xb_load<NT>(qp + size_t(ks * 8) * n);
+        qw1 = xb_load<NT>(qp + size_t(ks * 8 + 1) * n);
+    }
+    for (int ur = ks; ur < units; ur += KL) {
+        const int r_ur = ur * 8;
+        if constexpr (!AHEAD) {
+            uw = xb_load<NT>(up + size_t(ur) * n);
+            qw0 = xb_load<NT>(qp + size_t(r_ur) * n);
+            qw1 = xb_load<NT>(qp + size_t(r_ur + 1) * n);
+        }
+        es::simd<float, 64> xu[ROWS];
+        #pragma unroll
+        for (int m = 0; m < ROWS; ++m) xu[m] = es::block_load<float, 64>(x + size_t(first + m) * K + ur * 64);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const es::simd<float, NT> ug = es::simd<float, NT>((uw >> uint16_t(4 * g)) & uint16_t(0xFu)) + 1.0f;
+            es::simd<float, 16> xv[ROWS];
+            float sx[ROWS];
+            #pragma unroll
+            for (int m = 0; m < ROWS; ++m) {
+                xv[m] = xu[m].template select<16, 1>(g * 16);
+                sx[m] = es::reduce<float>(xv[m], std::plus<>{});
+            }
+            es::simd<uint32_t, NT> n0 = 0u, n1 = 0u;
+            if (g < 3) {
+                n0 = xb_load<NT>(qp + size_t(r_ur + 2 * g + 2) * n);
+                n1 = xb_load<NT>(qp + size_t(r_ur + 2 * g + 3) * n);
+            } else if constexpr (AHEAD) if (ur + KL < units) {
+                uw = xb_load<NT>(up + size_t(ur + KL) * n);
+                n0 = xb_load<NT>(qp + size_t(r_ur + 8 * KL) * n);
+                n1 = xb_load<NT>(qp + size_t(r_ur + 8 * KL + 1) * n);
+            }
+            es::simd<float, NT> ga[ROWS];
+            #pragma unroll
+            for (int m = 0; m < ROWS; ++m) ga[m] = 0.0f;
+            const auto half = [&](es::simd<uint32_t, NT>& w, auto off) SYCL_ESIMD_FUNCTION {
+                constexpr int o = decltype(off)::value;
+                es::simd<uint32_t, NT> lo4 = w & 0x0F0F0F0Fu;
+                es::simd<uint32_t, NT> hi4 = (w >> 4u) & 0x0F0F0F0Fu;
+                auto lb = lo4.template bit_cast_view<uint8_t>();
+                auto hb = hi4.template bit_cast_view<uint8_t>();
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const es::simd<float, NT> ql = es::simd<float, NT>(lb.template select<NT, 4>(b));
+                    const es::simd<float, NT> qh = es::simd<float, NT>(hb.template select<NT, 4>(b));
+                    #pragma unroll
+                    for (int m = 0; m < ROWS; ++m) {
+                        ga[m] += ql * float(xv[m][o + b]);
+                        ga[m] += qh * float(xv[m][o + 4 + b]);
+                    }
+                }
+            };
+            half(qw0, std::integral_constant<int, 0>{});
+            half(qw1, std::integral_constant<int, 8>{});
+            #pragma unroll
+            for (int m = 0; m < ROWS; ++m) acc[m] += (ga[m] - 8.0f * sx[m]) * ug;
+            qw0 = n0;
+            qw1 = n1;
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < ROWS; ++m) es::slm_block_store<float, NT>(part + m * row_b + ks * NT * 4, acc[m]);
+    es::barrier();
+    if (ks >= ROWS) return;
+    const es::simd<float, NT> dv = es::block_load<float, NT>(t.dr + t.n0);
+    for (int m = ks; m < ROWS; m += KL) {          // one thread per output row
+        const auto part_at = [&](int j) SYCL_ESIMD_FUNCTION { return es::slm_block_load<float, NT>(part + m * row_b + j * NT * 4); };
+        es::simd<float, NT> s;
+        #pragma unroll
+        for (int i = 0; i < (TR == Tree::seq ? KL : TR == Tree::pair ? 8 : 4); ++i) {
+            es::simd<float, NT> v;
+            if constexpr (TR == Tree::seq) v = part_at(i);
+            else if constexpr (TR == Tree::pair) v = part_at(i) + part_at(i + 8);
+            else v = ((part_at(4 * i) + part_at(4 * i + 1)) + part_at(4 * i + 2)) + part_at(4 * i + 3);
+            if (i == 0) s = v;
+            else        s += v;
+        }
+        // The live kernel adds a run-time zero bias (-0 becomes +0); a literal 0.0f would be folded away.
+        if constexpr (ADD0) s = s * dv + es::simd<float, NT>(zero);
+        else                s = s * dv;
+        es::block_store<float, NT>(t.y + size_t(first + m) * t.n + t.n0, s);
+    }
+}
+
+struct XbMat { const uint32_t* qp; const uint16_t* up; const float* dr; float* y; int n; };
+inline XbMat xb_mat(const uint8_t* w, float* y, int n, int k) {
+    return {reinterpret_cast<const uint32_t*>(w), reinterpret_cast<const uint16_t*>(w + b70::xebit4_u_offset(n, k)),
+            reinterpret_cast<const float*>(w + b70::xebit4_d_offset(n, k)), y, n};
+}
+
+// SEG = 3: Q, K and V tiles in one launch.
+template <int M, int G, int NT, int KL, int TPW, Tree TR, bool ADD0, bool AHEAD, int SEG = 1>
+struct XbDenseKernel {
+    static constexpr int R0 = rows_of<M>(G, 0), R1 = M - R0, WG = TPW * KL;
+    static constexpr uint32_t SLM = uint32_t(R0 * 4 * TPW * KL * NT);
+    static_assert(M >= G && (G == 1 || G == 2) && (KL == 16 || TR == Tree::seq));
+    XbMat a, b, c;
+    const float* x;
+    int K;
+    float zero;
+    auto get(ex::properties_tag) const { return ex::properties{sycl::ext::intel::experimental::grf_size<128>}; }
+    template <int ROWS> ESIMD_INLINE void rows(int first, int tile, int lid) const SYCL_ESIMD_FUNCTION {
+        XbTile t;
+        const int ta = a.n / NT, tb = ta + b.n / NT;
+        if (SEG == 1 || tile < ta) t = {a.qp, a.up, a.dr, a.y, a.n, tile * NT};
+        else if (tile < tb)        t = {b.qp, b.up, b.dr, b.y, b.n, (tile - ta) * NT};
+        else                       t = {c.qp, c.up, c.dr, c.y, c.n, (tile - tb) * NT};
+        const uint32_t part = uint32_t(lid / KL * ROWS * KL * NT * 4);
+        xb_dense_rows<ROWS, NT, KL, TR, ADD0, AHEAD>(t, x, K, first, part, lid % KL, zero);
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init(SLM);
+        const int wg = int(it.get_group(0)), lid = int(it.get_local_id(0)), tile = wg / G * TPW + lid / KL;
+        if (wg % G == 0) rows<R0>(0, tile, lid);
+        else if constexpr (G == 2) rows<R1>(R0, tile, lid);
+    }
+};
+
+template <int M, int G, int NT, int KL, int TPW, Tree TR, bool ADD0, bool AHEAD, int SEG = 1>
+inline sycl::event launch_xb_dense(sycl::queue& q, XbMat a, XbMat b, XbMat c, const float* x, int K) {
+    using Kn = XbDenseKernel<M, G, NT, KL, TPW, TR, ADD0, AHEAD, SEG>;
+    const int tiles = (a.n + (SEG == 3 ? b.n + c.n : 0)) / NT;
+    return q.parallel_for(sycl::nd_range<1>(size_t(tiles / TPW) * G * Kn::WG, Kn::WG), Kn{a, b, c, x, K, 0.0f});
+}
+
 // ---- Runtime dispatch. false = nothing launched, the caller runs the original path. ------------------------------
 template <class F> inline void with_rows(int m, F&& f) {
     switch (m) {
@@ -297,5 +450,67 @@ inline bool try_shexp_down(sycl::queue& q, const uint8_t* w, const float* act, c
     else if (sff == 512) go(std::integral_constant<int, 512>{});
     else return false;
     return true;
+}
+
+// The dense projections below replace the M = 1..7 / verify kernels only (never
+// the M >= 8 XMX prefill path). Only shapes and widths with a measured gain on both drivers are listed.
+template <class F> inline bool with_wide_rows(int m, F&& f) {
+    if (m < 3 || m > 8) return false;
+    with_rows(m, [&](auto mt) { if constexpr (decltype(mt)::value >= 3) f(mt); });
+    return true;
+}
+
+// Rotated cur rows in the pool's FP32 scratch, as launch_xebit4_gemm makes them; reuse = the producer already did.
+inline const float* rotated_cur(sycl::queue& q, const uint8_t* w, const float* cur, int k, int m, bool reuse) {
+    float* x = b70::xebit4_scratch_pool().acquire_rot_f32(q, size_t(m) * k);
+    if (!reuse) b70::launch_xebit4_fwht_f32(q, cur, x, m, k, b70::XeBit4MetaRegistry::instance().get(w, k));
+    return x;
+}
+
+// GDN Q/K/V/Z: N = 6144 (2 cards), 3072 (4 cards). N = 12288 already runs at memory speed.
+inline bool try_gdn_qkv(sycl::queue& q, const uint8_t* w, const float* cur, float* y, int n, int k, int m, bool reuse) {
+    if (!usable(q, m) || k != 2048 || !aligned16(w, cur, y) || !((n == 6144 && m >= 3) || (n == 3072 && m >= 7))) return false;
+    const float* rot = rotated_cur(q, w, cur, k, m, reuse);
+    const XbMat a = xb_mat(w, y, n, k);
+    return with_wide_rows(m, [&](auto mt) {
+        constexpr int M = decltype(mt)::value;
+        if (n == 6144) {
+            constexpr bool split = M == 3 || M >= 7;
+            b70::prof_emit(launch_xb_dense<M, split ? 2 : 1, split ? 32 : 16, 4, 4, Tree::seq, true, true>(q, a, a, a, rot, k));
+        } else if constexpr (M >= 7) {
+            b70::prof_emit(launch_xb_dense<M, 1, 32, 16, 1, Tree::pair, true, true>(q, a, a, a, rot, k));
+        }
+    });
+}
+
+// GDN out and QSA out: N = 2048, K = 4096 / 2048 / 1024.
+// after_gate = QSA: the unchanged gate launch before it leaves a few widths below 1.10x for the pair.
+inline bool try_out(sycl::queue& q, const uint8_t* w, const float* rot, float* y, int n, int k, int m, bool after_gate) {
+    if (after_gate && ((k == 1024 && (m == 6 || m == 7)) || (k == 2048 && m == 6) || (k == 4096 && m == 5))) return false;
+    if (!usable(q, m) || n != 2048 || (k != 4096 && k != 2048 && k != 1024) || m < 4 || (m == 5 && k != 4096) ||
+        !aligned16(w, rot, y)) return false;
+    const XbMat a = xb_mat(w, y, n, k);
+    return with_wide_rows(m, [&](auto mt) {
+        constexpr int M = decltype(mt)::value;
+        if constexpr (M == 6 || M == 8) if (k == 1024) {
+            b70::prof_emit(launch_xb_dense<M, 1, 32, 16, 1, Tree::pair, true, false>(q, a, a, a, rot, k));
+            return;
+        }
+        if constexpr (M >= 4) b70::prof_emit(launch_xb_dense<M, 1, 32, 16, 1, Tree::pair, true, true>(q, a, a, a, rot, k));
+    });
+}
+
+// QSA Q + K + V in one launch, 4 x 4 addition tree of the live fused kernel.
+inline bool try_qsa_qkv(sycl::queue& q, const uint8_t* wq, float* yq, int nq, const uint8_t* wk, float* yk, int nk,
+                        const uint8_t* wv, float* yv, int nv, const float* cur, int k, int m, bool reuse) {
+    const bool shape = (nq == 8192 && nk == 512 && m >= 7) || (nq == 4096 && nk == 256 && m >= 6);
+    if (!usable(q, m) || k != 2048 || nv != nk || !shape || !aligned16(wq, wk, wv, yq, yk, yv, cur)) return false;
+    const float* rot = rotated_cur(q, wq, cur, k, m, reuse);
+    return with_wide_rows(m, [&](auto mt) {
+        constexpr int M = decltype(mt)::value;
+        if constexpr (M >= 6)
+            b70::prof_emit(launch_xb_dense<M, 1, 32, 16, 1, Tree::quad, false, false, 3>(
+                q, xb_mat(wq, yq, nq, k), xb_mat(wk, yk, nk, k), xb_mat(wv, yv, nv, k), rot, k));
+    });
 }
 } // namespace b70::qwen4_m8

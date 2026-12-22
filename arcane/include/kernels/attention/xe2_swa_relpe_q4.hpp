@@ -52,6 +52,9 @@ struct Transfer {
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
 #include <algorithm>
+#include <cmath>
+#include <functional>
+#include <sycl/ext/intel/esimd.hpp>
 #include "xe2_swa_relpe_q8_xmx.hpp"
 
 namespace b70::swa_relpe_q4 {
@@ -84,9 +87,18 @@ inline void transfer(sycl::queue &q, Cache kv, int slot, int pos, int n, void *k
         CopyK<Pack>{{}, {kv, static_cast<uint32_t*>(k), static_cast<uint32_t*>(v), slot, pos}}));
 }
 
+// For prompt storage x is a rounded half, s is a positive step with
+// at most five significant bits. One reciprocal serves both divisions.
+// Correct the rounded product with its FMA residual before grid rounding.
+inline float quotient(float x, float s, float inv) {
+    const float y = x * inv;
+    return sycl::fma(sycl::fma(-y, s, x), inv, y);
+}
+
 // One subgroup per head. Each lane supplies one channel in each group.
 // Search the nearby representable steps for least squared reconstruction
 // error. Use the stored (rounded) step when encoding, also for a flat row.
+template<bool FastGrid = false>
 inline void store(sycl::sub_group sg, int lane, const float (&x)[8], uint32_t *dst) {
     uint32_t scales = 0, zeros = 0;
 #pragma unroll 1
@@ -101,9 +113,12 @@ inline void store(sycl::sub_group sg, int lane, const float (&x)[8], uint32_t *d
         for (int j = -3; j <= 2; ++j) {
             const int d = sycl::clamp(base + j, 1, 255);
             const float s = float(sycl::bit_cast<hf>(uint16_t(d << 6)));
+            const float inv = FastGrid ? quotient(1.f, s, sycl::native::recip(s)) : 0.f;
             const float shift = d & 1 ? 0.25f : -0.25f;
-            const float z = sycl::clamp(sycl::rint(7.5f - (hi + lo) * (0.5f / s) - shift), 4.f, 11.f) + shift;
-            const float u = sycl::clamp(sycl::rint(x[g] / s + z), 0.f, 15.f);
+            const float half_inv = FastGrid ? 0.5f * inv : 0.5f / s;
+            const float z = sycl::clamp(sycl::rint(7.5f - (hi + lo) * half_inv - shift), 4.f, 11.f) + shift;
+            const float scaled = FastGrid ? quotient(x[g], s, inv) : x[g] / s;
+            const float u = sycl::clamp(sycl::rint(scaled + z), 0.f, 15.f);
             const float e = (u - z) * s - x[g];
             const float loss = sr::detail::sg_sum(sg, e * e);
             if (loss < best) {
@@ -120,7 +135,8 @@ inline void store(sycl::sub_group sg, int lane, const float (&x)[8], uint32_t *d
                 const float s = float(sycl::bit_cast<hf>(uint16_t(d << 6)));
                 const float val = neg ? -x[g] : x[g];
                 const bool high = val > s * ((level + 7) * 0.5f);
-                const float u = high ? level : sycl::clamp(sycl::rint(val / s), -7.f, 7.f);
+                const float u = high ? level : sycl::clamp(sycl::rint(
+                    FastGrid ? quotient(val, s, sycl::native::recip(s)) : val / s), -7.f, 7.f);
                 const float e = u * s - val;
                 const float loss = sr::detail::sg_sum(sg, e * e);
                 if (loss < best) {
@@ -472,6 +488,303 @@ inline void attention(sycl::queue &q, Cache kv, const sr::WideAttnArgs &a, const
             }));
         }
     }
+}
+
+namespace detail {
+// Each subgroup handles one (position, head, K/V) row. The two grids
+// below decode to exact FP16 values (the step has only four mantissa bits).
+template<bool Commit>
+struct RingK {
+    Cache kv;
+    sr::CacheView stage;
+    int slot, lo;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>, sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id()), id = int(it.get_global_id(0)) / 16;
+        const int p = lo + id / (2 * heads), h = id % heads, cp = p & (stage.vld - 1);
+        const bool v = id / heads % 2;
+        uint32_t *row = (v ? kv.value : kv.key) + kv.offset(slot, h, p);
+        hf *base = v ? stage.Vt + cp : stage.K + size_t(cp) * heads * HD;
+        const int stride = v ? stage.vld : 1;
+        float x[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            hf &elem = base[(h * HD + g * 16 + lane) * stride];
+            if constexpr (Commit) x[g] = float(elem);
+            else {
+                const int d = (row[(16 + g / 4) * tile] >> (8 * (g % 4))) & 255;
+                const int z = (row[18 * tile] >> (4 * g)) & 15;
+                const int shift = (lane & 1) * 16 + (lane % 8 / 2) * 4;
+                const int u = (row[(2 * g + lane / 8) * tile] >> shift) & 15;
+                const float step = float(sycl::bit_cast<hf>(uint16_t(d << 6)));
+                const int level = z < 4 ? 3 + (9 << z) : -(3 + (9 << (15 - z)));
+                const float val = z >= 4 && z <= 11 ? float(u - z) - (d & 1 ? 0.25f : -0.25f)
+                                                    : float(u == 15 ? level : u - 7);
+                elem = hf(val * step);
+            }
+        }
+        if constexpr (Commit) store<true>(sg, lane, x, row);
+    }
+};
+
+template<bool Commit>
+inline void ring_transfer(sycl::queue &q, Cache kv, int slot, sr::CacheView stage, int lo, int hi) {
+    check(q, kv);
+    need(kv.ring9 && slot >= 0 && stage.K && stage.Vt && stage.map == sr::CacheMap::mask &&
+         stage.vld == 2048 && stage.K != stage.Vt && lo >= 0 && hi >= lo && hi - lo <= sr::RING9,
+         "Inkling Q4 ring transfer", "invalid ring or positions");
+    if (lo == hi) return;
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(hi - lo) * 2 * heads * 16, 128),
+                                    RingK<Commit>{kv, stage, slot, lo}));
+}
+
+// Same Q/R rows as FP16 prep. The four-tap convolution uses the entry
+// state for negative indices only. Quantize after rounding to FP16, just
+// as AppendK does, directly into the selected slot's linear history.
+struct PrepFullK : sr::detail::PrepK<8, 4> {
+    Cache kv;
+    int slot;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id()), row = int(it.get_global_id(0)) / 16;
+        if (row < nq) { q_row(sg, lane, row); return; }
+        if (row >= nq + 2 * nk) { r_row(sg, lane, row - nq - 2 * nk); return; }
+        const bool v = row >= nq + nk;
+        const int t = (row - nq - (v ? nk : 0)) / heads, h = row % heads;
+        const float *raw = v ? a.Vr : a.Kr, *conv = v ? a.v_conv : a.k_conv;
+        const float *dyn = (v ? a.dynV : a.dynK) + (t * heads + h) * 4;
+        float x[8], tot = 0;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const int c = h * HD + 16 * g + lane, off = ((v ? kd : 0) + c) * 3;
+            float w[4], s = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int j = t + i - 3;
+                w[i] = j < 0 ? a.st_in[off + j + 3] : raw[size_t(j) * kvld + c];
+                s = sr::detail::mac(s, w[i], conv[c * 4 + i]);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s += w[3 - i] * dyn[i];
+            if (t == a.ntok - 1)
+#pragma unroll
+                for (int i = 0; i < 3; ++i) a.st_out[off + i] = w[i + 1];
+            x[g] = (w[3] + s) * a.kv_scale;
+            tot += sr::detail::sg_sum(sg, x[g] * x[g]);
+        }
+        const float f = v ? 1.f / sycl::sqrt(tot / HD + a.eps) : sr::detail::clip_factor(tot, a.qk_clip);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) x[g] = float(hf(x[g] * f));
+        store<true>(sg, lane, x, (v ? kv.value : kv.key) + kv.offset(slot, h, a.pos0 + t));
+    }
+};
+
+// Convert sixteen rows of sixteen halves to the right operand of DPAS.
+ESIMD_INLINE es::simd<hf, 256> transpose_pairs(es::simd<hf, 256> rows) SYCL_ESIMD_FUNCTION {
+    es::simd<uint32_t, 128> pairs;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        pairs.select<16, 1>(16 * k) = rows.bit_cast_view<uint32_t>().select<16, 8>(k);
+    return pairs.bit_cast_view<hf>();
+}
+
+// One thread scores 16 queries against 16 keys. Their 31 distinct
+// distances fit two DPAS tiles. Shift each row to its causal diagonal.
+ESIMD_INLINE es::simd<float, 256> prompt_bias(uint32_t rc_off, const float *bias, int dist)
+    SYCL_ESIMD_FUNCTION {
+    es::simd<float, 512> rel;
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        es::simd<hf, 256> rows = hf(0);
+        const int first = dist - b * 16;
+        if (first >= 0 && first <= 1024 - 16) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                es::simd<hf, 64> v = es::block_load<float, 64>(bias + (first + j * 4) * 16);
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    rows.select<16, 1>((15 - j * 4 - k) * 16) = v.select<16, 1>(k * 16);
+            }
+        } else {
+#pragma unroll 1
+            for (int j = 0; j < 16; ++j) {
+                const int d = first + 15 - j;
+                if (d >= 0 && d < 1024)
+                    rows.select<16, 1>(16 * j) = es::simd<hf, 16>(es::block_load<float, 16>(bias + d * 16));
+            }
+        }
+        auto packed = transpose_pairs(rows);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            auto dots = es::xmx::dpas<8, 8, float>(es::simd<float, 128>(0.f), packed,
+                                                  es::slm_block_load<hf, 128>(rc_off + i * 256));
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+                rel.select<16, 1>((i * 8 + r) * 32 + b * 16) = dots.select<16, 1>(r * 16);
+        }
+    }
+    es::simd<float, 256> result;
+#pragma unroll
+    for (int r = 0; r < 16; ++r) result.select<16, 1>(r * 16) = rel.select<16, 1>(r * 32 + 15 - r);
+    return result;
+}
+
+// Eight threads per (16 queries, query head). In each 128-key block
+// a thread owns 16 positions for Q.K, two rows for online softmax, then
+// 16 output channels for P.V. Keep the unnormalized result in registers.
+struct FlashTileK : swa_relpe_q8::xmxd::Props {
+    sr::AttnArgs a;
+    Cache kv;
+    int slot;
+    static constexpr uint32_t rc_off = 16 * HD * 2, score_off = rc_off + 16 * 16 * 2;
+    static constexpr uint32_t prob_off = score_off + 16 * 128 * 4, scale_off = prob_off + 16 * 128 * 2;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<scale_off + 64>();
+        const int tid = int(it.get_local_id(0)), wg = int(it.get_group(0));
+        const int head = wg % 24, t0 = wg / 24 * 16, left = a.ntok - t0;
+        const int pf = a.pos0 + t0, pl = pf + (left < 16 ? left : 16) - 1;
+        es::simd<float, 2> mx, den = 1.f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int r = tid + i * 8;
+            const int row = (t0 + (r < left ? r : left - 1)) * 24 + head;
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+                es::slm_block_store<hf, 16>((g * 16 + r) * 32,
+                    es::simd<hf, 16>(es::block_load<float, 16>(a.Q + row * HD + g * 16)));
+            es::slm_block_store<hf, 16>(rc_off + r * 32,
+                es::simd<hf, 16>(es::block_load<float, 16>(a.Rc + row * 16)));
+            mx[i] = a.sink[row];
+        }
+        es::simd<float, 256> acc = 0.f;
+        es::barrier();
+        for (int base = 0; base <= pl; base += 128) {
+            const int kb = base + tid * tile;
+            const size_t offset = kv.offset(slot, head / 3, base);
+            es::simd<float, 256> score = -INFINITY;
+            if (kb <= pl) {
+                const uint32_t *k = kv.key + offset + tid * tile * words;
+                auto meta = es::block_load<uint32_t, 48>(k + 16 * tile);
+                score = 0.f;
+#pragma unroll 2
+                for (int g = 0; g < 8; ++g) {
+                    auto codes = es::block_load<uint32_t, 32>(k + g * 32);
+                    es::simd<uint32_t, 16> scales = meta.select<16, 1>((g / 4) * tile);
+                    es::simd<uint32_t, 16> zeros = meta.select<16, 1>(32);
+                    auto keys = expand<true>(codes, scales >> (8 * (g % 4)), zeros >> (4 * g));
+#pragma unroll
+                    for (int i = 0; i < 2; ++i)
+                        score.select<128, 1>(i * 128) = es::xmx::dpas<8, 8, float>(
+                            es::simd<float, 128>(score.select<128, 1>(i * 128)), keys,
+                            es::slm_block_load<hf, 128>((g * 2 + i) * 256));
+                }
+                score *= a.scale;
+                if (pf - kb < 1024 + 15)
+                    score += prompt_bias(rc_off, a.rel_bias, pf - kb);
+#pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    es::simd<float, 16> v = score.select<16, 1>(r * 16);
+                    v.merge(-INFINITY, es::simd<int, 16>(kb, 1) > pf + r);
+                    score.select<16, 1>(r * 16) = v;
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 16; ++r)
+                es::slm_block_store<float, 16>(score_off + (r * 8 + tid) * 64,
+                    es::simd<float, 16>(score.select<16, 1>(r * 16)));
+            es::barrier();
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int r = tid + i * 8;
+                auto s = es::slm_block_load<float, 128>(score_off + r * 512);
+                const float mb = es::hmax<float>(s), prev = mx[i], next = mb > prev ? mb : prev;
+                const float alpha = es::exp(es::simd<float, 1>(prev - next))[0];
+                mx[i] = next;
+                // The sink initializes (mx, den). A fully masked block thus
+                // contributes zero even for queries before this block.
+                auto e = es::exp(s - next);
+                den[i] = float(den[i]) * alpha + es::reduce<float>(e, std::plus<>());
+                es::slm_block_store<float, 1>(scale_off + r * 4, es::simd<float, 1>(alpha));
+                // As in decode, scale the FP16 probabilities by 2^14.
+                // Cancel it once at normalization.
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    es::slm_block_store<hf, 16>(prob_off + (j * 16 + r) * 32,
+                        es::simd<hf, 16>(es::simd<float, 16>(e.select<16, 1>(j * 16)) * 16384.f));
+            }
+            es::barrier();
+            auto al = es::slm_block_load<float, 16>(scale_off);
+#pragma unroll
+            for (int r = 0; r < 16; ++r) acc.select<16, 1>(r * 16) *= float(al[r]);
+#pragma unroll 2
+            for (int j = 0; j < 8 && base + j * tile <= pl; ++j) {
+                const uint32_t *v = kv.value + offset + j * tile * words;
+                auto codes = es::block_load<uint32_t, 32>(v + tid * 32);
+                auto scales = es::block_load<uint32_t, 16>(v + (16 + tid / 4) * tile);
+                auto zeros = es::block_load<uint32_t, 16>(v + 18 * tile);
+                auto vals = expand<false>(codes, scales >> (8 * (tid % 4)), zeros >> (4 * tid));
+                auto packed = transpose_pairs(vals);
+#pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    acc.select<128, 1>(i * 128) = es::xmx::dpas<8, 8, float>(
+                        es::simd<float, 128>(acc.select<128, 1>(i * 128)), packed,
+                        es::slm_block_load<hf, 128>(prob_off + (j * 2 + i) * 256));
+            }
+            es::barrier();
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+            es::slm_block_store<float, 1>(scale_off + (tid + i * 8) * 4, es::simd<float, 1>(float(den[i]) * 16384.f));
+        es::barrier();
+        const auto norm = es::slm_block_load<float, 16>(scale_off);
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            if (r < left) {
+                const int o = ((t0 + r) * 24 + head) * HD + tid * 16;
+                es::simd<float, 16> y = acc.select<16, 1>(r * 16);
+                y /= float(norm[r]) * (1.f + es::exp(-es::block_load<float, 16>(a.gate + o)));
+                es::block_store<float, 16>(a.out + o, y);
+            }
+        }
+    }
+};
+} // namespace detail
+
+inline void gather_q4_to_f16(sycl::queue &q, Cache kv, int slot, sr::CacheView stage, int lo, int hi) {
+    detail::ring_transfer<false>(q, kv, slot, stage, lo, hi);
+}
+inline void commit_f16_to_q4(sycl::queue &q, sr::CacheView stage, Cache kv, int slot, int lo, int hi) {
+    detail::ring_transfer<true>(q, kv, slot, stage, lo, hi);
+}
+
+inline void prep_full_q4(sycl::queue &q, Cache kv, int slot, const sr::PrepArgs &a) {
+    detail::check(q, kv);
+    need(!kv.ring9 && slot >= 0 && a.full && a.pos0 >= 0 && a.ntok > 0 && a.ntok <= 2048 &&
+         a.pos0 <= kv.vld - a.ntok && a.nh == 24 && a.nkvh == heads && a.nr == 16 && a.ktaps == 4 &&
+         !a.q0 && !a.q_ld && !a.r_ld && !a.kv_ld && !a.st_tok && !a.Kx && !a.Vx && !a.tab &&
+         a.st_in && a.st_out && a.st_in != a.st_out && a.Q && a.q_clip && a.R && a.Rc && a.rel_clip &&
+         a.Kr && a.Vr && a.k_conv && a.v_conv && a.dynK && a.dynV && a.tau,
+         "prep_full_q4", "invalid Inkling prompt geometry or tensors");
+    const int nr = a.ntok * 64;
+    detail::PrepFullK k{{a, a.ntok * 24, a.ntok * heads, nr, nr / 8, 0, 24 * HD, heads * HD, 24 * 16, heads * HD},
+                        kv, slot};
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(nr) * 16, 128), k));
+}
+
+inline void attn_full_q4(sycl::queue &q, Cache kv, int slot, const sr::AttnArgs &a) {
+    detail::check(q, kv);
+    need(!kv.ring9 && slot >= 0 && !a.win && a.pos0 >= 0 && a.ntok > 0 && a.ntok <= 2048 &&
+         a.pos0 <= kv.vld - a.ntok && a.pos0 <= INT_MAX - 128 - a.ntok &&
+         a.nh == 24 && a.nkvh == heads && a.nr == 16 && a.ext == 1024 && !a.q_ld && !a.sink_ld && !a.tab &&
+         a.Q && a.Rc && a.rel_bias && a.sink && a.gate && a.out && aligned_to(a.Q, 16) && aligned_to(a.Rc, 16) &&
+         aligned_to(a.rel_bias, 16) && aligned_to(a.gate, 16) && aligned_to(a.out, 16),
+         "attn_full_q4", "invalid Inkling prompt geometry or tensors");
+    const size_t groups = size_t((a.ntok + 15) / 16) * 24;
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(groups * 8, 8), detail::FlashTileK{{}, a, kv, slot}));
 }
 } // namespace b70::swa_relpe_q4
 #endif

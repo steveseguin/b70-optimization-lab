@@ -15,8 +15,7 @@
 // Windowed (SWA) histories keep 1,152 positions per sequence (the Ring9 map: nine 128-position blocks, position p at
 // p mod 1,152); full-attention histories are linear to the context. Prompt steps run the windowed applications on a
 // shared 2,048-position staging ring: the sequence's last window is gathered there, the step's K / V are written and
-// read there, and the step's positions are committed back to the sequence's ring (bit copies for FP16, quantized for Q8).
-// Opt-in Q4 reads Ring9 directly, advancing the prompt in batches that fit the spare 128 positions.
+// read there, and the step's positions are committed back to the sequence's ring (bit copies for FP16, quantized for Q8/Q4).
 //
 // Clean-room: built only from shared/ primitives and this engine's model loader conventions (no inkling2/ sources).
 // One dedicated SYCL context; device allocations keep a 512 MiB reserve; host staging is ordinary 4 KiB-aligned
@@ -762,7 +761,7 @@ private:
         bs.projected = matrix(block_width); bs.attn_out = matrix(block_width);
         bs.ffn_in = matrix(block_width); bs.ffn_out = matrix(block_width); bs.combined = matrix(block_width);
         bs.z = matrix(3 * depth_mix::RANK);
-        if (!q4_kv) bs.table = alloc<float>(size_t(std::min(max_step, 15)) * query_heads * window);
+        bs.table = alloc<float>(size_t(std::min(max_step, 15)) * query_heads * window);
         bs.tau = alloc<float>(size_t(capacity));
         {
             PageAlignedBuffer<float> tau;
@@ -809,8 +808,8 @@ private:
             dc.q.memset(h.key, 0, size_t(nslots) * h.slot_halves * sizeof(sycl::half));
             dc.q.memset(h.value, 0, size_t(nslots) * h.slot_halves * sizeof(sycl::half));
         }
-        // Q4 only stages raw snapshot bytes. Its prompt kernels never gather a half cache.
-        const size_t stage_bytes = size_t(stage_ring) * (q4_kv ? swa_relpe_q4::side_bytes : kv_width * sizeof(sycl::half));
+        // The FP16 prompt ring doubles as scratch for packed snapshots.
+        const size_t stage_bytes = size_t(stage_ring) * kv_width * sizeof(sycl::half);
         stage_key = alloc<sycl::half>(stage_bytes / sizeof(sycl::half));
         stage_value = alloc<sycl::half>(stage_bytes / sizeof(sycl::half));
         dc.q.memset(stage_key, 0, stage_bytes);
@@ -825,7 +824,7 @@ private:
         attn_workspace.pml = alloc<float>(attn_workspace.part_rows_blocks * 2);
         attn_workspace.st_rows = rows;
         attn_workspace.st = alloc<float>(rows * (head_width + 2));
-        if (!q4_kv && max_step > 8) {
+        if (max_step > 8) {
             attn_workspace.scr_floats = ((size_t(max_step) + 3) / 4 * 4) * query_heads * swa_relpe::win_tile_span(window);
             attn_workspace.scr = alloc<float>(attn_workspace.scr_floats);
         }
@@ -926,10 +925,10 @@ private:
     void init_tail_buffers() {
         init_mix_tables();
         logit_rows = nslots;
-        staged_rows.resize(size_t(q4_kv ? batch : nslots));
+        staged_rows.resize(size_t(nslots));
         staged_ids.resize(size_t(batch));
         pick_host.resize(size_t(logit_rows));
-        rows_dev = alloc<swa_relpe::WideRow>(size_t(q4_kv ? batch : nslots));
+        rows_dev = alloc<swa_relpe::WideRow>(size_t(nslots));
         input_ids = alloc<int32_t>(size_t(batch));
         embedding = alloc<float>(size_t(batch) * width);
         logits_buf = alloc<float>(size_t(padded_vocab) * logit_rows);
@@ -1214,7 +1213,7 @@ private:
         const float kv_scale = 1.0f / std::sqrt(full ? 9.0f : 5.0f);
         const float attn_scale = 1.0f / std::sqrt(float(head_width));
         std::optional<ScopedProfSink> attention_sink(std::in_place, prof, "attention");
-        if (plan.table || q4_kv) {
+        if (plan.table) {
             swa_relpe::WidePrepArgs prep{};
             prep.nrows = m; prep.nh = query_heads; prep.nkvh = kv_heads; prep.nr = rel_width; prep.slots = nslots;
             prep.full = full; prep.tau = bs.tau; prep.Q = bs.q; prep.q_clip = w.qclip; prep.qk_clip = std::sqrt(512.0f);
@@ -1230,14 +1229,8 @@ private:
 #ifndef B70_XE_LPG
             if (q4_kv) {
                 const auto kv = history[il].q4;
-                // Do not overwrite the first query's left edge with the end of a long prompt.
-                const int step = full ? m : swa_relpe::RING9 - window;
-                for (int first = 0; first < m; first += step) {
-                    const int n = std::min(step, m - first);
-                    const int last = plan.table ? plan.max_pos : plan.pos0 + first + n - 1;
-                    swa_relpe_q4::append_kv_q4(q, kv, prep, first, n, !plan.table);
-                    swa_relpe_q4::attention(q, kv, attn, attn_workspace, first, n, last);
-                }
+                swa_relpe_q4::append_kv_q4(q, kv, prep, 0, m, false);
+                swa_relpe_q4::attention(q, kv, attn, attn_workspace, 0, m, plan.max_pos);
             } else
 #endif
             if (q8_kv) {
@@ -1267,6 +1260,10 @@ private:
             int vld = h.vld, km = std::numeric_limits<int>::max();
             if (!full) {  // the window before the step, from the sequence's ring to the staging ring
                 const int read_lo = std::max(0, plan.pos0 - (window - 1)) & ~15;
+#ifndef B70_XE_LPG
+                if (q4_kv) swa_relpe_q4::gather_q4_to_f16(q, h.q4, plan.slot, stage, read_lo, plan.pos0);
+                else
+#endif
                 if (q8_kv)
                     swa_relpe_q8::launch_cache_gather_q8_to_f16(q, wide_cache_q8(il), plan.slot, kv_heads,
                                                                stage, read_lo, plan.pos0);
@@ -1284,7 +1281,13 @@ private:
             prep.st_out = state_block(plan.par ^ 1, plan.slot) + size_t(il) * conv_stride;
             prep.Kc = source.K; prep.Vc = source.Vt; prep.vld = vld; prep.km = km;
             prep.R = bs.r; prep.Rc = bs.rc; prep.rel_clip = w.rclip; prep.rel_clip_thr = 8.0f;
-            prep.rel_bias = w.bias; prep.tab = m < 16 ? bs.table : nullptr; prep.tab_live = std::min(window, plan.pos0 + m);
+            // Full Q4 tiles consume Rc directly, including ragged final tiles.
+            prep.rel_bias = w.bias; prep.tab = m < 16 && !(q4_kv && full) ? bs.table : nullptr;
+            prep.tab_live = std::min(window, plan.pos0 + m);
+#ifndef B70_XE_LPG
+            if (q4_kv && full) swa_relpe_q4::prep_full_q4(q, h.q4, plan.slot, prep);
+            else
+#endif
             if (q8_kv && full) {
                 const swa_relpe_q8::PrepFullQ8Args pqa{prep, wide_cache_q8(il), plan.slot};
                 swa_relpe_q8::launch_prep_full_q8(q, pqa);
@@ -1295,6 +1298,10 @@ private:
             attn.Q = bs.q; attn.K = source.K; attn.Vt = source.Vt; attn.vld = vld; attn.km = km;
             attn.tab = prep.tab; attn.Rc = bs.rc; attn.rel_bias = w.bias;
             attn.sink = bs.sink; attn.gate = bs.gate; attn.out = bs.att;
+#ifndef B70_XE_LPG
+            if (q4_kv && full) swa_relpe_q4::attn_full_q4(q, h.q4, plan.slot, attn);
+            else
+#endif
             if (q8_kv && full) {
                 const swa_relpe_q8::AttnQ8Args aqa{attn, wide_cache_q8(il), plan.slot};
                 swa_relpe_q8::launch_attn_full_q8<3>(q, aqa, attn_workspace);
@@ -1302,10 +1309,14 @@ private:
             else {
                 swa_relpe::launch_attn_window<3>(q, attn, attn_workspace);
                 const int end = plan.pos0 + m;  // the step's positions back to the sequence's ring
+                const int lo = std::max(plan.pos0, end - swa_relpe::RING9);
+#ifndef B70_XE_LPG
+                if (q4_kv) swa_relpe_q4::commit_f16_to_q4(q, stage, h.q4, plan.slot, lo, end);
+                else
+#endif
                 if (q8_kv)
-                    swa_relpe_q8::launch_cache_commit_f16_to_q8(q, stage, wide_cache_q8(il), plan.slot, kv_heads,
-                                                               std::max(plan.pos0, end - swa_relpe::RING9), end);
-                else swa_relpe::launch_cache_copy(q, stage, own, std::max(plan.pos0, end - swa_relpe::RING9), end, kv_width);
+                    swa_relpe_q8::launch_cache_commit_f16_to_q8(q, stage, wide_cache_q8(il), plan.slot, kv_heads, lo, end);
+                else swa_relpe::launch_cache_copy(q, stage, own, lo, end, kv_width);
             }
         }
         attention_sink.reset();
@@ -1464,10 +1475,7 @@ private:
         fast_rows = plan.table && inkling_wide_fast::rows_ok(m);
         ScopedProfSink sink(prof, "depth mix and controls");
         const auto start = prof->on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        if (q4_kv && !plan.table)
-            for (int t = 0; t < m; ++t)
-                staged_rows[t] = swa_relpe::WideRow{plan.slot, plan.pos0 + t, plan.par, 0};
-        if (plan.table || q4_kv)
+        if (plan.table)
             q.memcpy(rows_dev, staged_rows.data(), size_t(m) * sizeof(swa_relpe::WideRow));
         std::copy_n(tokens, m, staged_ids.data());
         q.memcpy(input_ids, staged_ids.data(), size_t(m) * sizeof(int32_t));

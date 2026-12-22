@@ -12,6 +12,8 @@ using namespace b70::ink_wide_cache_detail;
 namespace q4 = b70::swa_relpe_q4;
 
 void formats() {
+    static_assert(q4_tag == 4 && q4::side_bytes == 608);
+    std::vector<uint8_t> q4_blob;
     assert(!use_q4(false, "1") && !use_q4(true, nullptr));
     for (auto raw : {"", "0", "on", "01", "1 ", "true"}) assert(!use_q4(true, raw));
 #ifdef B70_XE_LPG
@@ -51,6 +53,13 @@ void formats() {
             assert(valid_snapshot(entry, hdr, n) == (tag == fmt));
         }
         std::memcpy(entry.rank_blobs[0].data(), &hdr, sizeof(hdr));
+        if (fmt == 2) {
+            q4_blob.resize(n);
+            std::mt19937 rng(26);
+            for (size_t i = sizeof(hdr); i < n; ++i) q4_blob[i] = uint8_t(rng());
+            std::memcpy(q4_blob.data(), &hdr, sizeof(hdr));
+            std::memcpy(entry.rank_blobs[0].data(), q4_blob.data(), n);
+        }
         assert(cache.insert(std::move(entry)));
     }
     for (int fmt = 0; fmt < 3; ++fmt) {
@@ -60,14 +69,15 @@ void formats() {
         auto *p = cache.find_longest_prefix(key, ids.data(), ids.size(), true, true);
         const size_t n = snapshot_layout(hdr, 17, 1040, conv, 1024, fmt);
         assert(p && valid_snapshot(*p, hdr, n));
+        if (fmt == 2) assert(n == q4_blob.size() && !std::memcmp(p->rank_blobs[0].data(), q4_blob.data(), n));
     }
 }
 
 // Pack all possible bit patterns without interpreting the scales. Check the
 // physical layout independently so inverse indexing errors can't cancel.
-void round_trip(bool ring) {
-    constexpr int slot = 1, end = 6151;
-    const int vld = ring ? 1152 : 6160, start = ring ? end - 1040 : 0;
+void round_trip(bool ring, int end) {
+    constexpr int slot = 1;
+    const int vld = ring ? 1152 : (end + 15) & ~15, start = ring ? std::max(0, end - 1040) : 0;
     const size_t count = size_t(vld) * 8 * 19 * 2;
     std::vector<uint32_t> k(count), v(count), refk(count), refv(count);
     q4::Cache kv{k.data(), v.data(), vld, ring};
@@ -94,7 +104,8 @@ void round_trip(bool ring) {
 
 int main() {
     formats();
-    round_trip(false);
-    round_trip(true);
+    round_trip(false, 6151);
+    for (int end : {1, 7, 15, 16, 128, 512, 1151, 1152, 1153, 1600, 2048, 2049, 4096, 6151})
+        round_trip(true, end);
     std::puts("W25Z_INKLING_Q4_WR_OK");
 }
