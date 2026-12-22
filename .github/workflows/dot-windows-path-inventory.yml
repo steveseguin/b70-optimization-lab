@@ -1,46 +1,36 @@
-name: Arcane Windows source paths (one-off)
+name: Arcane Windows path-length inventory (one-off)
 on:
   push:
     branches: [dot/arcane-windows-path-inventory]
 permissions:
   contents: read
 jobs:
-  targeted-windows-checkout:
-    runs-on: windows-latest
-    timeout-minutes: 8
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
     steps:
-      - name: Verify the renamed capture trees on native Windows Git
-        shell: bash
+      - name: Count tracked UTF-16 path lengths on the exact renamed draft
         run: |
           git init -q
           git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
           git fetch --no-tags --depth=1 --filter=blob:none origin a2a28efb8129cfba3dc4d5b2dea2da0c75be4da1
-          git sparse-checkout init --cone
-          root=experiments/qwen38-27b-b70/data
-          git sparse-checkout set "$root/2026-10-17-hang-capture-c35" "$root/2026-10-17-xccl-stress" experiments/qwen38-27b-b70/scripts
-          git checkout --detach FETCH_HEAD
-          test "$(find "$root/2026-10-17-hang-capture-c35" -name 'hw-0000-*.txt' | wc -l)" -eq 4
-          test "$(find "$root/2026-10-17-xccl-stress" -name '0000-*.txt' | wc -l)" -eq 60
-          echo "WINDOWS_CAPTURE_CHECKOUT_PASS"
-  family-pages-control:
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: a2a28efb8129cfba3dc4d5b2dea2da0c75be4da1
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Check generated model families on both the base and draft
-        run: |
-          set +e
-          python3 tools/build-family-pages.py --check
-          draft=$?
-          set -e
-          git checkout --detach HEAD^
-          set +e
-          python3 tools/build-family-pages.py --check
-          base=$?
-          set -e
-          echo "FAMILY_CHECK_EXIT draft=$draft base=$base"
-          test "$base" -eq "$draft"
+          git ls-tree -r --name-only -z FETCH_HEAD > /tmp/paths.z
+          python3 - <<'PY'
+          from collections import Counter, defaultdict
+          from pathlib import Path
+          paths = [x.decode("utf-8", "surrogateescape") for x in Path("/tmp/paths.z").read_bytes().split(b"\0") if x]
+          lengths = [(len(p.encode("utf-16-le","surrogatepass"))//2,p) for p in paths]
+          print("TREE", len(paths), "MAX_REL_UTF16", max(n for n,p in lengths))
+          for budget in (220, 240, 250, 256, 259):
+              oversized = [(n,p) for n,p in lengths if n > budget]
+              print("BUDGET", budget, "OVER", len(oversized), "TOP", dict(Counter(p.split("/")[0] for n,p in oversized)))
+          by_root = defaultdict(list)
+          for n,p in lengths:
+              by_root[p.split("/")[0]].append(n)
+          for root in sorted(by_root):
+              ns = by_root[root]
+              if max(ns) > 220 or root in ("arcane", "ctxkeeper", "experiments"):
+                  print("ROOT", root, "COUNT", len(ns), "MAX", max(ns))
+          for n,p in sorted(lengths, reverse=True)[:5]:
+              print("LONGEST", n,p)
+          PY
