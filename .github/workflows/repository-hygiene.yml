@@ -933,6 +933,12 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined arcane/tests/test_w25f_inkling_wide_cache_cpu.cpp -o /tmp/test_w25f_inkling_wide_cache_cpu
           ASAN_OPTIONS=detect_leaks=0 timeout 30 /tmp/test_w25f_inkling_wide_cache_cpu
 
+      - name: Test Wave-25P Qwen4 grouped XeBit4 MT1 dispatch and address math on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined arcane/tests/test_w25p_qwen4_xebit4_moe_cpu.cpp -o /tmp/test_w25p_qwen4_xebit4_moe_cpu
+          ASAN_OPTIONS=detect_leaks=0 timeout 30 /tmp/test_w25p_qwen4_xebit4_moe_cpu
+
   windows-engine-pipe:
     runs-on: windows-latest
     timeout-minutes: 5
