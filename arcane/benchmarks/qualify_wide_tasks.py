@@ -330,29 +330,55 @@ def prefix_probe(worker, ink):
     return result
 
 
-def ring_probe(worker, tokenizer, ids):
+def ring_probe(worker, tokenizer, ids, stop_ids, server):
     # Replay a real retrieval prompt, extending a log line so that the very
-    # first decode row wraps. Continue fixed steps even if EOS arrives early.
+    # first decode row wraps. Continue fixed steps even if a chat stop arrives.
     end = math.ceil(len(ids)/RING)*RING
     if end + 32 > worker.ctx:
         raise ValueError("increase --ctx for ring replay")
     cut = next(j for j in range(20, len(ids)) if b"\n" in tokenizer.piece_bytes(ids[j]))
     padding = worker.encode_text(" pending", False)
     prompt = ids[:cut] + (padding*(end-len(ids)))[:end-len(ids)] + ids[cut:]
+    if len(prompt) != end:
+        raise ValueError("ring replay padding did not reach the boundary")
+    # The original HTTP handler maps structural marker IDs even when their
+    # native vocab pieces are empty, and separates reasoning from content.
+    # Obtain the same markers before starting the replay.
+    markers = server.inkling_marker_ids(tokenizer, worker=worker)
     worker.reset()
     for pos in range(0, end, 512):
         next_id = worker.wide_chunk_step(0, pos, prompt[pos:pos+512], pos+512 >= end)
     output = [next_id]
     for pos in range(end, end+32):
         output += worker.wide_step([(0, pos, output[-1])])
-    visible = []
-    for token in output:
-        if token in (worker.eot_id, worker.eos_id):
-            break
-        visible.append(tokenizer.piece_bytes(token))
-    return dict(input_ids_sha256=digest(prompt), boundary=end, last_position=pos, output_ids=output,
-                text=b"".join(visible).decode(errors="replace").strip())
+    decoder = server.Utf8StreamDecoder()
+    splitter = server.InklingStreamSplitter()
+    raw, reasoning, visible = [], [], []
+    stop_token = None
+    stops = set(stop_ids)
 
+    def emit(piece):
+        r, v = splitter.push(piece)
+        reasoning.append(r)
+        visible.append(v)
+
+    # The fixed-horizon ID trace is intentionally never shortened. Only
+    # the judged answer ends at the original HTTP request's stop IDs.
+    for token in output:
+        if token in stops:
+            stop_token = token
+            break
+        piece = tokenizer.piece_bytes(token)
+        raw.append(piece)
+        marker = markers.get(token)
+        emit(decoder.flush() + marker if marker is not None else decoder.push(piece))
+    emit(decoder.flush())
+    r, v = splitter.flush()
+    reasoning.append(r)
+    visible.append(v)
+    return dict(input_ids_sha256=digest(prompt), boundary=end, last_position=pos, output_ids=output,
+                stop_ids=sorted(stops), stop_token_id=stop_token, raw_piece_text=b"".join(raw).decode(errors="replace"),
+                reasoning_text="".join(reasoning), text="".join(visible).strip())
 
 def worker_server(trace, profile, smoke, ring, argv):
     """Instrument only this server process. No alternate inference or routing path."""
@@ -380,7 +406,7 @@ def worker_server(trace, profile, smoke, ring, argv):
         key = state.key
         if ring and key.startswith("retrieval-"):
             with lock:
-                inputs[key] = prompt_ids
+                inputs[key] = (list(prompt_ids), list(stop_ids))
         emit(key=key, input_ids_sha256=digest(prompt_ids), output_ids=output, replica=replica.index)
         return result
 
@@ -414,7 +440,7 @@ def worker_server(trace, profile, smoke, ring, argv):
                 if not smoke:
                     probe["prefix"] = prefix_probe(w, profile == INK)
                 if ring and replica.index == 0:
-                    probe["ring"] = {key: ring_probe(w, self.tokenizer, inputs[key])
+                    probe["ring"] = {key: ring_probe(w, self.tokenizer, *inputs[key], server)
                                      for key in sorted(inputs)[:3]}
                 emit(native=probe)
 
@@ -742,6 +768,8 @@ def compare(runs, args, exact):
                 other = ring["B"][key]
                 if item["input_ids_sha256"] != other["input_ids_sha256"]:
                     raise RuntimeError("ring replay input mismatch")
+                if item["stop_ids"] != other["stop_ids"]:
+                    raise RuntimeError("ring replay stop IDs mismatch")
                 if exact and item["output_ids"] != other["output_ids"]:
                     scores.setdefault("exact_mismatches", []).append(key)
         result["ring_replay"] = scores

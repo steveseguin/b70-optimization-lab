@@ -907,6 +907,10 @@ jobs:
       - name: Test Wave-25A code-swarm benchmark harness on mock SSE server
         timeout-minutes: 2
         run: python3 -B -m unittest -v arcane/benchmarks/test_bench_code_swarm.py
+      - name: Test wide task qualification and Inkling ring replay on CPU
+        working-directory: arcane/benchmarks
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v test_qualify_wide_tasks
       - name: Test Wave-25B online LCP shared-prefix tracker on CPU
         timeout-minutes: 2
         run: |
