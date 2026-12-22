@@ -3982,7 +3982,12 @@ class _RGBFrame:
 
 
 class _PipeReaders:
-    """One blocking reader per subprocess pipe. Only the owner consumes the queue."""
+    """One blocking reader per subprocess pipe; only the owner consumes the queue.
+
+    Each reader owns a duplicate descriptor until its OS read returns. A
+    descendant can keep a write handle open after the direct child is reaped.
+    Retiring the parent must not wait indefinitely for that unrelated handle.
+    """
 
     def __init__(self):
         self.chunks: queue.Queue[tuple[int, bytes | None | Exception]] = queue.Queue(maxsize=256)
@@ -3990,31 +3995,47 @@ class _PipeReaders:
         self.threads: list[threading.Thread] = []
 
     def start(self, fd: int) -> None:
-        thread = threading.Thread(target=self._read, args=(fd,), daemon=True)
-        thread.start()
+        owned = os.dup(fd)
+        try:
+            thread = threading.Thread(target=self._read, args=(fd, owned), daemon=True,
+                                      name="arcane-subprocess-reader")
+            thread.start()
+        except BaseException:
+            os.close(owned)
+            raise
         self.threads.append(thread)
 
-    def _read(self, fd: int) -> None:
-        while not self.stopping.is_set():
-            try:
-                chunk = os.read(fd, 65536) or None
-            except Exception as exc:
-                chunk = exc
-            # A consumer can abandon a full queue on cancellation or overflow.
+    def _read(self, fd: int, owned: int) -> None:
+        try:
             while not self.stopping.is_set():
                 try:
-                    self.chunks.put((fd, chunk), timeout=0.1)
-                    break
-                except queue.Full:
-                    continue
-            if not isinstance(chunk, bytes):
-                return
+                    chunk = os.read(owned, 65536) or None
+                except Exception as exc:
+                    chunk = exc
+                # Keep the original descriptor as the queue label for the
+                # consumer, not as a live descriptor to read or close.
+                while not self.stopping.is_set():
+                    try:
+                        self.chunks.put((fd, chunk), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                if not isinstance(chunk, bytes):
+                    return
+        finally:
+            os.close(owned)
 
     def close(self) -> None:
-        # The owner has reaped the child, releasing any outstanding os.read.
         self.stopping.set()
+        # Reaping the direct child normally releases every blocked reader.
+        # Use one shared deadline: an inherited pipe handle need not produce EOF.
+        deadline = time.monotonic() + 0.25
         for thread in self.threads:
-            thread.join()
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in self.threads):
+            print("[universal_server] ERROR retired subprocess reader still blocked; "
+                  "retaining private pipe descriptor until OS read returns",
+                  file=sys.stderr, flush=True)
 
 
 def _video_pipe(command: list[str], output: Any, limit: int) -> bytes:
