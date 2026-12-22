@@ -933,6 +933,14 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined arcane/tests/test_w25f_inkling_wide_cache_cpu.cpp -o /tmp/test_w25f_inkling_wide_cache_cpu
           ASAN_OPTIONS=detect_leaks=0 timeout 30 /tmp/test_w25f_inkling_wide_cache_cpu
 
+      - name: Test Wave-25Q Engram direct reads and buffered fallback on CPU
+        timeout-minutes: 2
+        run: |
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dir"' EXIT
+          g++ -std=c++20 -O1 -g -pthread -DB70_SHARED_HOST_ONLY=1 -ffp-contract=off -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -DW25Q_INJECT -Wl,--wrap=syscall arcane/tests/test_w25q_engram_uring_cpu.cpp -o "$test_dir/engram"
+          TMPDIR="$test_dir" ASAN_OPTIONS=detect_leaks=0 timeout 60 "$test_dir/engram"
+
   windows-engine-pipe:
     runs-on: windows-latest
     timeout-minutes: 5
