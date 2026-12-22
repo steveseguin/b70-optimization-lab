@@ -174,6 +174,30 @@ class SyntheticTree(unittest.TestCase):
         self.assertTrue(any("shared header" in v["reason"] for v in issues))
         self.assertTrue(any("host CLI" in v["reason"] for v in issues))
 
+    def test_pack_contract_resolves_source_root_and_keeps_boundaries(self):
+        adapter = "src/models/pack_adapter.hpp"
+        abi = analyzer.PACK_ABI
+        bridge = "src/models/inkling2_wide_cache_api.hpp"
+        self.files.update({
+            Q4: '#include "pack_adapter.hpp"',
+            Q35: '#include "pack_adapter.hpp"',
+            MAIN: '#include "runtime/pack_abi.hpp"',
+            adapter: '#include "runtime/pack_abi.hpp"',
+            abi: '#include "models/inkling2_wide_cache_api.hpp"',
+            bridge: "#include <cstdint>",
+        })
+        report = self.scan()
+        self.assertFalse(report["unresolved"])
+        self.assertFalse(report["violations"])
+        self.assertEqual(report["headers"][bridge]["tus"], [Q4, Q35, MAIN])
+        self.files[Q4] += '\n#include "inkling2_wide_cache_api.hpp"'
+        self.assertTrue(any(v["path"] == [Q4, bridge] for v in self.scan()["violations"]))
+        self.files[adapter] += '\n#include "qwen4_graph.hpp"'
+        self.files["src/models/qwen4_graph.hpp"] = ""
+        self.assertTrue(any("shared header" in v["reason"] for v in self.scan()["violations"]))
+        self.files[MAIN] += '\n#include "models/pack_adapter.hpp"'
+        self.assertTrue(any("host CLI" in v["reason"] for v in self.scan()["violations"]))
+
     def test_other_models_and_ptq10_ownership(self):
         other = "src/models/other_models_tu.cpp"
         self.files[other] = '#include "dense_graph.hpp"\n#include "gemma4_graph.hpp"'
@@ -227,12 +251,21 @@ class ArcaneTree(unittest.TestCase):
         for script in ("build.sh", "build_dev.sh"):
             with self.subTest(script=script):
                 source = (analyzer.DEFAULT_ROOT / "scripts" / script).read_text(encoding="utf-8")
-                sources = re.findall(r'\$HERE/([^\s"|]+\.cpp)(?:\||")', source)
-                self.assertCountEqual([p for p in sources if p != "tools/arcane_tokenizer.cpp"], analyzer.TUS)
+                # Only count entries in the real compile list. Dynamic builds
+                # also compare the CLI source path while determining flags.
+                array_name = "TUS" if script == "build.sh" else "SRCS"
+                compile_list = re.search(r"^" + array_name + r"=\(\n(.*?)^\)",
+                                         source, re.MULTILINE | re.DOTALL)
+                self.assertIsNotNone(compile_list)
+                sources = re.findall(r'\$HERE/([^\s"|]+\.cpp)(?:\||")', compile_list[1])
+                self.assertCountEqual(sources, analyzer.TUS)
                 dirs = re.findall(r'"-I\$HERE/(include[^"$]*)"', source.split("for sub in")[0])
                 kernels = re.search(r'for sub in ([^;]+); do INCLUDE_FLAGS', source)[1].split()
                 dirs.extend("include/kernels/" + k for k in kernels)
                 self.assertEqual(tuple(dirs), analyzer.INCLUDE_DIRS)
+        production = (analyzer.DEFAULT_ROOT / "scripts" / "build.sh").read_text(encoding="utf-8")
+        self.assertEqual(tuple(re.findall(r'INCLUDE_FLAGS\+=\("-I\$HERE/(src)"\)', production)),
+                         analyzer.DYNAMIC_INCLUDE_DIRS)
 
     def test_factory_cli_and_shared_kernels(self):
         report = self.report
