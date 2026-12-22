@@ -36,8 +36,15 @@ TUS = (*(f"{MODELS}{name}_tu.cpp" for name in OWNERS), MAIN)
 KERNEL_DIRS = ("dpas", "moe", "attention", "ssm", "norm_hc", "quant", "sampling")
 INCLUDE_DIRS = ("include", "include/runtime", "include/loaders",
                 *(f"include/kernels/{name}" for name in KERNEL_DIRS))
+# The optional pack build appends -I$HERE/src; the analysis follows both build arms.
+DYNAMIC_INCLUDE_DIRS = ("src",)
 HOT = 3
-SHARED_MODELS = {MODELS + name for name in ("model_graph.hpp", "model_sampling.hpp", "model_factories.hpp")}
+SHARED_MODELS = {MODELS + name for name in ("model_graph.hpp", "model_sampling.hpp", "model_factories.hpp",
+                                          "pack_adapter.hpp")}
+PACK_ABI = "include/runtime/pack_abi.hpp"
+PACK_CACHE_APIS = {MODELS + name for name in ("qwen4_wide_cache_api.hpp",
+                                            "dsv41_wide_cache_api.hpp",
+                                            "inkling2_wide_cache_api.hpp")}
 
 # Exceptions apply to a single (consumer TU, direct includer, dependency)
 # triple. The same header reached through a second edge must still be reviewed.
@@ -113,6 +120,12 @@ def boundary(tu: str, parent: str, child: str) -> str | None:
         return None
     if child.endswith(".cpp"):
         return "included implementation file"
+    # Pack callbacks are compiled into model TUs only. The ABI may reference
+    # these declaration-only bridges, but other cross-family edges stay checked.
+    if tu == MAIN and child == MODELS + "pack_adapter.hpp":
+        return "device pack adapter reachable from host CLI"
+    if parent == PACK_ABI and child in PACK_CACHE_APIS:
+        return None
     if (child.startswith(MODELS) or name.endswith("_graph.hpp")) and child not in SHARED_MODELS:
         for family, prefixes in OWNERS.items():
             if any(name.startswith(prefix + "_") or name == prefix + ".hpp" for prefix in prefixes):
@@ -182,7 +195,7 @@ def analyze_tree(read: Callable[[str], str | None]) -> dict:
         loc[path] = len(source.splitlines())
         children = set()
         for kind, name in directives(source):
-            dirs = INCLUDE_DIRS
+            dirs = (*INCLUDE_DIRS, *DYNAMIC_INCLUDE_DIRS)
             if kind == "quoted":
                 dirs = (posixpath.dirname(path), *dirs)
             if kind == "unsupported":
