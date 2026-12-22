@@ -171,7 +171,9 @@ time.sleep(5)
                         engine.generate([12345] * 50000 if phase == "write" else [65], 2, [], lambda _: None)
                     with self.assertRaises(server.WorkerPipeError):
                         peer.result(timeout=2)
-                self.assertLess(time.monotonic() - started, 3.0)
+                elapsed = time.monotonic() - started
+                print(f"stall phase={phase} budget=0.15s elapsed={elapsed:.3f}s")
+                self.assertLess(elapsed, 3.0)
                 self.assertTrue(pool.all_retired())
                 self.assertFalse(engine.lock.locked())
                 self.assertIsNotNone(child.returncode)
@@ -273,7 +275,9 @@ while sys.stdin.buffer.read1(512):
         with contextlib.redirect_stderr(io.StringIO()) as log, engine.lock:
             with self.assertRaisesRegex(server.WorkerPipeError, "stdin write timed out"):
                 engine._write_all(b"F " + b"12345 " * 50000 + b"\n")
-        self.assertLess(time.monotonic() - started, 3.0)
+        elapsed = time.monotonic() - started
+        print(f"slow reader budget=0.15s elapsed={elapsed:.3f}s")
+        self.assertLess(elapsed, 3.0)
         self.assertIn("stdin write stalled", log.getvalue())
         self.assertTrue(pool.all_retired())
         self.assertIsNotNone(child.returncode)

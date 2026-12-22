@@ -4076,7 +4076,10 @@ class _PipeWriter:
         except queue.Full:
             raise BrokenPipeError("engine stdin writer already busy") from None
         timeout = None if deadline is None else max(0, deadline - time.monotonic())
-        reply.result(timeout=timeout)
+        try:
+            reply.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            raise TimeoutError("engine stdin write timed out") from None
 
     def close(self) -> None:
         self._stopping.set()
