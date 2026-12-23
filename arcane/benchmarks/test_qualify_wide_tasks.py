@@ -12,9 +12,11 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qualify_wide_tasks as q
 
 sys.path.insert(0, str(q.ROOT / "serve"))
@@ -621,6 +623,59 @@ class Offline(unittest.TestCase):
             self.assertEqual(cell["scores"]["code"]["B"]["errors"], {"code_format": 2})
             self.assertIn("McNemar", md.read_text())
             self.assertIn("q8_0 → q4", md.read_text())
+
+
+class InheritedEnvSecretFilter(unittest.TestCase):
+    def test_secret_env_never_written_even_on_early_journal_failure(self):
+        secrets = {
+            "B70_API_KEY": "sk-live-608-secret",
+            "B70_APIKEY": "sk-live-608-apikey",
+            "B70_API-KEY": "sk-live-608-hyphen",
+            "B70_AUTH_TOKEN": "bearer-tok-608-secret",
+            "INK_SECRET_KEY": "ink-key-608-secret",
+            "B70_DB_PASSWORD": "db-pass-608-secret",
+            "B70_PASS": "pass-608-secret",
+            "B70_PRIVATE_KEY": "priv-608-secret",
+            "B70_COOKIE": "cookie-608-secret",
+            "B70_AUTHORIZATION": "auth-608-secret",
+            "B70_SECRETS": "secrets-608-secret",
+            "B70_CREDENTIALS": "creds-608-secret",
+            "B70_PROXY_URL": "http://user:pw608@proxy.local:8080",
+        }
+        tuning = {"B70_QWEN4_WIDE_QSA_ESIMD": "1", "INK_SPEC_COST": "0.75", "B70_MAX_TOKENS": "256"}
+        for name in ("B70_MAX_TOKENS", "B70_QWEN4_WIDE_QSA_ESIMD", "B70_HOST_CACHE_MB",
+                     "B70_WIDE_BURST_COALESCE_MS", "INK_SPEC_COST"):
+            self.assertFalse(q._is_secret_env_name(name), name)
+        for name in secrets:
+            if name != "B70_PROXY_URL":
+                self.assertTrue(q._is_secret_env_name(name), name)
+        self.assertTrue(q._is_secret_env_value(secrets["B70_PROXY_URL"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = Path(tmp) / "out.json"
+            args = SimpleNamespace(
+                mock_url=None, out_json=out_json, out_md=Path(tmp) / "out.md",
+                profile=q.QWEN, mode="lossless", cards=["0"], replicas=1, ctx=8192,
+                smoke=True, slo_ms=500.0, itl_slo_ms=0.05, ring_check=False,
+                engine_bin=Path("engine"), model=Path("model"),
+            )
+            run = dict(arm="A", seed=1, slots=1, env={}, requested_kv="f16")
+            cell = dict(axis="B70_X", slots=1, target=512, workload="independent", order="abba", runs=[run])
+            report = dict(kind="smoke", profile=q.QWEN, mode="lossless", cells=[cell], failures=[])
+            with patch.dict(os.environ, {**secrets, **tuning}), \
+                    patch.object(q, "journal", side_effect=RuntimeError("journal unavailable")):
+                with self.assertRaises(RuntimeError):
+                    with q.endpoint(args, run):
+                        pass
+            q.save(args, report)
+
+            saved = out_json.read_text()
+            for value in secrets.values():
+                self.assertNotIn(value, saved)
+            saved_env = json.loads(saved)["cells"][0]["runs"][0]["inherited_engine_env"]
+            for name in secrets:
+                self.assertNotIn(name, saved_env)
+            self.assertEqual({k: saved_env.get(k) for k in tuning}, tuning)
 
 
 if __name__ == "__main__":

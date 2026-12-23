@@ -1933,15 +1933,21 @@ class BurstCoalesceWindowTest(unittest.TestCase):
         self.assertEqual(len(wr), 1)
         self.assertEqual(wr[0][1], 0)  # lcp_hint == 0
 
-        for raw, expected in (("bad", 0.004), ("", 0.004), ("nan", 0.004), ("-2.5", 0.0), ("80", 0.05), ("0", 0.0)):
+        for raw, expected in (("bad", 0.006), ("", 0.006), ("nan", 0.006), ("inf", 0.006),
+                              ("-inf", 0.006), ("-2.5", 0.0), ("80", 0.05), ("0", 0.0)):
             with self.subTest(ms=raw):
                 s, _ = self.make_sched({"B70_WIDE_BURST_COALESCE_MS": raw})
                 self.assertAlmostEqual(s._burst_coalesce_s, expected)
-        for raw, expected in ((None, 4), ("bad", 4), ("0", 1), ("-3", 1), ("64", 32)):
+        for raw, expected in ((None, 6), ("bad", 6), ("0", 1), ("-3", 1), ("64", 32)):
             with self.subTest(peers=raw):
                 env = {} if raw is None else {"B70_WIDE_BURST_COALESCE_PEERS": raw}
                 s, _ = self.make_sched(env)
                 self.assertEqual(s._burst_coalesce_peers, expected)
+
+    def test_unset_coalesce_env_uses_wave26m_defaults(self):
+        sched, _ = self.make_sched({})
+        self.assertAlmostEqual(sched._burst_coalesce_s, 0.006)
+        self.assertEqual(sched._burst_coalesce_peers, 6)
 
     def test_skips_short_prompt_or_already_started_active_slot(self):
         for label in ("short_prompt", "wr_checked", "pos_gt_zero", "phase_decode"):

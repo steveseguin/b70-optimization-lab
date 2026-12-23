@@ -6459,16 +6459,16 @@ class ContinuousBatchScheduler:
             streak = self._MAX_LEADER_STREAK
         self._max_leader_streak = max(1, min(64, streak))
         try:
-            coalesce_ms = float(os.environ.get("B70_WIDE_BURST_COALESCE_MS", "4.0"))
+            coalesce_ms = float(os.environ.get("B70_WIDE_BURST_COALESCE_MS", "6.0"))
         except ValueError:
-            coalesce_ms = 4.0
+            coalesce_ms = 6.0
         if not math.isfinite(coalesce_ms):
-            coalesce_ms = 4.0
+            coalesce_ms = 6.0
         self._burst_coalesce_s = max(0.0, min(50.0, coalesce_ms)) / 1000.0
         try:
-            coalesce_peers = int(os.environ.get("B70_WIDE_BURST_COALESCE_PEERS", "4"))
+            coalesce_peers = int(os.environ.get("B70_WIDE_BURST_COALESCE_PEERS", "6"))
         except ValueError:
-            coalesce_peers = 4
+            coalesce_peers = 6
         self._burst_coalesce_peers = max(1, min(32, coalesce_peers))
         chunk_only_raw = os.environ.get("B70_WIDE_PREFILL_CHUNK_ONLY", "1").strip().lower()
         self._chunk_only_prefill = (

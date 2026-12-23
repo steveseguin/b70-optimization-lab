@@ -687,6 +687,27 @@ def attach_native_evidence(records, run, cards):
     run["native"] = native
 
 
+_SECRET_ENV_SEGMENTS = frozenset({
+    "TOKEN", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASS", "PWD", "PASSPHRASE",
+    "AUTH", "AUTHORIZATION", "CREDENTIAL", "CREDENTIALS", "BEARER", "COOKIE", "COOKIES",
+    "PRIVATE", "KEY", "APIKEY", "ACCESSKEY", "AUTHTOKEN", "PRIVATEKEY", "JWT", "OAUTH",
+    "SIGNING", "HMAC",
+})
+_SECRET_VALUE_RE = re.compile(r"://[^/\s@]+:[^/\s@]+@|(?i:\bbearer\s+\S+)")
+
+
+def _is_secret_env_name(name: str) -> bool:
+    upper = name.upper()
+    if "API_KEY" in upper or "APIKEY" in upper or "PRIVATE_KEY" in upper or "ACCESS_KEY" in upper:
+        return True
+    parts = [p for p in re.split(r"[^A-Z0-9]+", upper) if p]
+    return any(part in _SECRET_ENV_SEGMENTS for part in parts)
+
+
+def _is_secret_env_value(value: str) -> bool:
+    return bool(_SECRET_VALUE_RE.search(value))
+
+
 @contextmanager
 def endpoint(args, run):
     arm = run["arm"]
@@ -712,6 +733,7 @@ def endpoint(args, run):
         run["inherited_engine_env"] = {
             k: v for k, v in sorted(os.environ.items())
             if (k.startswith("B70_") or k.startswith("INK_")) and k not in run["env"]
+            and not _is_secret_env_name(k) and not _is_secret_env_value(v)
         }
         if any(env.get(k) for k in ("ONEAPI_DEVICE_SELECTOR", "SYCL_DEVICE_FILTER", "ZE_AFFINITY_MASK")):
             raise RuntimeError("ambiguous card indices with inherited device filter")

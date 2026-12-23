@@ -6899,7 +6899,8 @@ private:
 #endif
     }
 
-    // Wave-26H: may qwen4_q8p run y [M, n] = x [M, k] . w^T? Same bits as the former FP16 path. Prefill only.
+    // Wave-26H: may qwen4_q8p run y [M, n] = x [M, k] . w^T? Prefill only. Its FP16 kernel keeps the bits of the former
+    // path; q8p_int8_ok() decides about the INT8 one.
     bool q8p_prefill_ok(const sycl::queue& q, bool tree, const DenseWeight& w, const float* x, const float* y,
                         int n, int k, int M, bool wide) const {
 #ifndef B70_XE_LPG
@@ -6921,11 +6922,56 @@ private:
     static const sycl::half* q8p_prefill_plane(sycl::queue& q, const float* x, int M, int k, bool ready) {
         sycl::ext::oneapi::bfloat16* p = nullptr;
         float* sx = nullptr;
-        xmx_scratch_pool().acquire(q, static_cast<size_t>((M + 31) / 32 * 32) * k, 0, p, sx);
+        const size_t plane = qwen4_q8p::int8_rows(M) * k;
+        // Without a producer nobody has reserved room for the INT8 rows of q8p_int8_plane() yet.
+        xmx_scratch_pool().acquire(q, ready ? plane : plane + qwen4_q8p::int8_elems(k, M), 0, p, sx);
         if (!aligned_hc(p)) return nullptr;
         auto* h = reinterpret_cast<sycl::half*>(p);
         if (!ready) prof_emit(qwen4_q8p::launch_pack(q, x, h, M, k));
         return h;
+    }
+
+    // Wave-26M: may a projection that passed q8p_prefill_ok() run on INT8 rows? Not bit-identical to the FP16 kernel.
+    static bool q8p_int8_ok(int n, int k, int M) {
+        static const bool on = env_flag("B70_QWEN4_Q8P_INT8_PREFILL", true);
+        return on && !::b70::verify_mode_on() && qwen4_q8p::int8_shape_ok(n, k, M);
+    }
+    // INT8 rows [M, k] of a dense Q8_0_P input and their scales, in the XMX scratch: launch every consumer before the next
+    // user of the scratch. x == null: not usable, take the FP16 kernel.
+    struct Q8pRows { int8_t* x = nullptr; float* scale = nullptr; };
+    static Q8pRows q8p_rows_at(sycl::half* h, int k, int M) {
+        return {reinterpret_cast<int8_t*>(h), reinterpret_cast<float*>(h + qwen4_q8p::int8_rows(M) * k / 2)};
+    }
+    // Quantize the FP16 plane [M, k] at the start of the scratch into the room behind it. The plane stays: beta/alpha and
+    // the shared expert read it too. Growing the scratch would drop it, so a scratch that is too small gives null rows
+    // (the prefill hyper-connection reserves four planes).
+    static Q8pRows q8p_int8_plane(sycl::queue& q, const sycl::half* plane, int M, int k) {
+        const size_t off = qwen4_q8p::int8_rows(M) * k, need = off + qwen4_q8p::int8_elems(k, M);
+        auto& pool = xmx_scratch_pool();
+        {
+            std::lock_guard<std::mutex> lk(pool.mu);
+            const auto dev = q.get_device();
+            const auto e = std::find_if(pool.entries.begin(), pool.entries.end(), [&](const auto& v) { return v.dev == dev; });
+            if (e == pool.entries.end() || reinterpret_cast<const sycl::half*>(e->p_buf) != plane || e->p_cap < need) return {};
+        }
+        const Q8pRows a = q8p_rows_at(const_cast<sycl::half*>(plane) + off, k, M);
+        prof_emit(qwen4_q8p::launch_quant(q, plane, a.x, a.scale, k, M));
+        return a;
+    }
+    // The same from FP32 rows, at the start of the scratch.
+    static Q8pRows q8p_int8_f32(sycl::queue& q, const float* x, int M, int k) {
+        sycl::ext::oneapi::bfloat16* p = nullptr;
+        float* sx = nullptr;
+        xmx_scratch_pool().acquire(q, qwen4_q8p::int8_elems(k, M), 0, p, sx);
+        if (!aligned_hc(p)) return {};
+        const Q8pRows a = q8p_rows_at(reinterpret_cast<sycl::half*>(p), k, M);
+        prof_emit(qwen4_q8p::launch_quant(q, x, a.x, a.scale, k, M));
+        return a;
+    }
+    // y [M, w.N] = cur . w^T from the INT8 rows if there are any, else from the FP16 plane.
+    static void q8p_project(sycl::queue& q, const DenseWeight& w, const sycl::half* plane, const Q8pRows& a, float* y, int M) {
+        prof_emit(a.x ? qwen4_q8p::launch_int8(q, w.ptr, a.x, a.scale, y, w.N, w.K, M)
+                      : qwen4_q8p::launch_f16(q, w.ptr, plane, y, w.N, w.K, M));
     }
 #endif
 
@@ -6934,6 +6980,10 @@ private:
                          int n, int k, int M, bool wide) const {
         if (!q8p_prefill_ok(q, tree, w, x, y, n, k, M, wide)) return false;
 #ifndef B70_XE_LPG
+        if (const Q8pRows a = q8p_int8_ok(n, k, M) ? q8p_int8_f32(q, x, M, k) : Q8pRows{}; a.x) {
+            q8p_project(q, w, nullptr, a, y, M);
+            return true;
+        }
         sycl::ext::oneapi::bfloat16* p = nullptr;
         float* sx = nullptr;
         xmx_scratch_pool().acquire(q, qwen4_q8p::pack_elems(k, M), 0, p, sx);
@@ -7720,9 +7770,11 @@ private:
                        q8p_prefill_ok(q, rk.tree_active, lw.wv, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, wide)
                        ? q8p_prefill_plane(q, rk.d_cur, M, cfg.n_embd, q_reuse) : nullptr) {
             ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
-            prof_emit(qwen4_q8p::launch_f16(q, lw.wq.ptr, p, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M));
-            prof_emit(qwen4_q8p::launch_f16(q, lw.wk.ptr, p, rk.d_k, kv_dim_loc, cfg.n_embd, M));
-            prof_emit(qwen4_q8p::launch_f16(q, lw.wv.ptr, p, rk.d_v, kv_dim_loc, cfg.n_embd, M));
+            const Q8pRows a = q8p_int8_ok(2 * q_dim_loc, cfg.n_embd, M) && q8p_int8_ok(kv_dim_loc, cfg.n_embd, M)
+                              ? q8p_int8_plane(q, p, M, cfg.n_embd) : Q8pRows{};
+            q8p_project(q, lw.wq, p, a, rk.d_qfull, M);
+            q8p_project(q, lw.wk, p, a, rk.d_k, M);
+            q8p_project(q, lw.wv, p, a, rk.d_v, M);
         } else
 #endif
         if (can_fuse_qkv_bf16_esimd) {
@@ -8440,7 +8492,8 @@ private:
             } else if (const sycl::half* p =
                            q8p_prefill_ok(q, rk.tree_active, lw.wqkv_z, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide)
                            ? q8p_prefill_plane(q, rk.d_cur, M, cfg.n_embd, can_reuse_cur(cur_pack, GGML_Q8_0_P)) : nullptr) {
-                prof_emit(qwen4_q8p::launch_f16(q, lw.wqkv_z.ptr, p, rk.d_qkvz, qkvz_stride, cfg.n_embd, M));
+                q8p_project(q, lw.wqkv_z, p, q8p_int8_ok(qkvz_stride, cfg.n_embd, M) ? q8p_int8_plane(q, p, M, cfg.n_embd) : Q8pRows{},
+                            rk.d_qkvz, M);
                 cur_plane = p;
             } else if (const XbRows a = xb_prefill_ok(q, rk.tree_active, lw.wqkv_z, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide)
                                         ? xb_rows(q, cfg.n_embd, M) : XbRows{}; a.x) {
@@ -9221,7 +9274,9 @@ private:
                         if (const sycl::half* p =
                                 q8p_prefill_ok(q, rk.tree_active, lw.w_gate_shexp, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, wide)
                                 ? q8p_prefill_plane(q, rk.d_cur, M, cfg.n_embd, true) : nullptr)
-                            prof_emit(qwen4_q8p::launch_f16(q, lw.w_gate_shexp.ptr, p, rk.d_gate, 2 * sff, cfg.n_embd, M));
+                            q8p_project(q, lw.w_gate_shexp, p,
+                                        !wide_mtp && q8p_int8_ok(2 * sff, cfg.n_embd, M) ? q8p_int8_plane(q, p, M, cfg.n_embd) : Q8pRows{},
+                                        rk.d_gate, M);
                         else if (const XbRows a = xb_prefill_ok(q, rk.tree_active, lw.w_gate_shexp, rk.d_gate, 2 * sff, cfg.n_embd, M, wide || wide_mtp)
                                                   ? xb_rows(q, cfg.n_embd, M) : XbRows{}; a.x) {
                             xb_quantize_cur(q, lw.w_gate_shexp, rk.d_cur, a, M, true);
@@ -9805,6 +9860,12 @@ private:
                         prof_emit(qwen4_pf::launch_down<true>(q, lw.w_down_shexp.ptr, reinterpret_cast<const sycl::half*>(rk.d_act),
                                                               rk.d_router_logits, p_out, M));
                         shexp_down_fused = true;
+                    } else if (const Q8pRows a = lw.w_down_shexp.type == GGML_Q8_0_P && q8p_int8_ok(cfg.n_embd, sff, M) &&
+                                   q8p_prefill_ok(q, rk.tree_active, lw.w_down_shexp, rk.d_act, p_out, cfg.n_embd, sff, M, wide || wide_mtp)
+                                   ? q8p_int8_f32(q, rk.d_act, M, sff) : Q8pRows{}; a.x) {
+                        ScopedProfSink _(pr, l_sdn, bytes);
+                        prof_emit(qwen4_q8p::launch_int8_add(q, lw.w_down_shexp.ptr, a.x, a.scale, rk.d_router_logits, p_out, cfg.n_embd, sff, M));
+                        shexp_down_fused = true;
                     } else if (lw.w_down_shexp.type == GGML_Q8_0_P) {
                         sycl::ext::oneapi::bfloat16* p = nullptr;
                         float* sx = nullptr;
@@ -9831,7 +9892,7 @@ private:
                 if (!shexp_down_fused) {
                     {
                         ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
-                        if (try_q8p_prefill(q, rk.tree_active, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, wide)) {
+                        if (try_q8p_prefill(q, rk.tree_active, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, wide || wide_mtp)) {
                         } else if (!wide && Md >= 64) {
                             launch_gemm_normed_xmx(q, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, false, nullptr, false, true);
                         } else {
