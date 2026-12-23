@@ -1,4481 +1,11023 @@
-"""CPU-only tests for Arcane replica startup and wide serving."""
+#!/usr/bin/env python3
+"""universal_server.py — Zero-dependency (Python 3 stdlib only!) OpenAI-compatible HTTP server
+wrapping b70_engine --serve (with native built-in GGUF BPE tokenizer — zero llama.cpp/tokhelper required!)
+for qwen4exp / qwen35 / qwen35moe / gemma4 / llama / qwen2 / qwen3 / phi3 GGUF models on Intel Arc Pro B70.
+
+Supports:
+  - Single-slot ultra-low-latency MTP fast path (--slots 1, --mtp 0..7, --mtp-adaptive, --mtp-tau, --mtp-tau-cum)
+  - Continuous wide batching with W prompt steps and verified multi-token WM decode on capable engines
+  - Multi-Replica Data-Parallel Proxy (--replicas N / --replica-cards "0;1;2;3;4;5" or "0,1;2,3;4,5")
+    with prefix affinity among idle workers and least-in-flight routing under load
+"""
+from __future__ import annotations
+
+import argparse
+from array import array
+import ast
 import base64
+import bisect
+import codecs
+import collections
 import concurrent.futures
-import contextlib
+from contextlib import ExitStack, closing, contextmanager, suppress
+from datetime import datetime, timezone
+from fractions import Fraction
+import hashlib
+import html
+import math
 import http.client
 import io
+import ipaddress
 import json
+import json.encoder
+import mmap
+import operator
 import os
-from pathlib import Path
-import signal
+import queue
+import re
+import secrets
 import select
+import selectors
+import signal
 import socket
+import ssl
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
-import unittest
-from unittest.mock import Mock, patch
-from urllib.error import HTTPError, URLError
-from urllib.parse import quote
-
-if __package__:
-    from . import audio_helper_server as audio_server
-    from . import universal_server as server
-else:
-    import audio_helper_server as audio_server
-    import universal_server as server
+import uuid
+from urllib.parse import parse_qs, unquote_to_bytes, urljoin, urlsplit, urlunsplit
+from urllib.request import url2pathname
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Mapping
 
 
-def spawn(groups, slots=1, *, startup_cancel=None, **kwargs):
-    return server._spawn_replicas(
-        engine_bin="fake", on_card=None, card_groups=groups, gguf="fake.gguf",
-        ctx=8192, kv="f16", mtp=0, slots=slots, ple="", mtp_adaptive=False,
-        mtp_tau=None, mtp_tau_cum=None, startup_cancel=startup_cancel, **kwargs,
-    )
+_FORCE_NON_SELECT_PIPES = False
 
 
-class FakeEngine:
-    def __init__(self, slots=1, fail_on_close=False):
-        self.slots = slots
-        self.close_count = 0
-        self.fail_on_close = fail_on_close
-
-    def close(self):
-        self.close_count += 1
-        if self.fail_on_close:
-            raise RuntimeError("synthetic shutdown error")
+def _use_non_select_pipes() -> bool:
+    return os.name == "nt" or _FORCE_NON_SELECT_PIPES
 
 
-class ReplicaSupervisorExitTest(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch.dict(os.environ))
-        os.environ.pop("B70_SERVER_EXIT_ON_REPLICA_EXHAUSTION", None)
-        os.environ.pop("B70_SERVER_DRAIN_TIMEOUT", None)
-
-    def test_drain_timeout_defaults_validation_and_precedence(self):
-        args = ["--engine-bin", "fake", "--model", "fake.gguf"]
-        defaults = server.build_arg_parser().parse_args(args)
-        self.assertEqual(defaults.drain_timeout, 30.0)
-        self.assertFalse(defaults.exit_on_replica_exhaustion)
-        os.environ["B70_SERVER_EXIT_ON_REPLICA_EXHAUSTION"] = "1"
-        os.environ["B70_SERVER_DRAIN_TIMEOUT"] = "65.5"
-        valid_env = server.build_arg_parser()
-        configured = valid_env.parse_args(args)
-        self.assertEqual(configured.drain_timeout, 65.5)
-        self.assertTrue(configured.exit_on_replica_exhaustion)
-        for value in ("", "bad", "0", "-1", "nan", "inf", "-inf", "1e309"):
-            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as error:
-                    valid_env.parse_args([*args, "--drain-timeout=" + value])
-                self.assertEqual(error.exception.code, 2)
-                os.environ["B70_SERVER_DRAIN_TIMEOUT"] = value
-                parser = server.build_arg_parser()
-                with self.assertRaises(SystemExit) as error:
-                    parser.parse_args(args)
-                self.assertEqual(error.exception.code, 2)
-                self.assertEqual(parser.parse_args([*args, "--drain-timeout", "75"]).drain_timeout, 75)
-
-    @staticmethod
-    def engine(*, broken=False, ready=True, exit_code=None):
-        return SimpleNamespace(arch="qwen4", has_native_tok=True, slots=1, mode="lossless",
-                               kv="f16", wire="auto", spec_kind="", mtp=0, mtp_adaptive=False,
-                               dflash_spec=0, broken=broken, ready=ready, close=Mock(),
-                               proc=SimpleNamespace(poll=Mock(return_value=exit_code)))
-
-    def test_standalone_supervisor_recovery(self):
-        listener_class = server.ThreadingHTTPServer
-        os.environ["B70_SERVER_DRAIN_TIMEOUT"] = "65.5"
-        for name, opt_in, second, expected in (
-            ("terminal exit", True, self.engine(exit_code=0), 1),
-            ("all broken", True, self.engine(broken=True), 1),
-            ("SIGTERM during retirement", True, self.engine(exit_code=-15), 0),
-            ("one usable", True, self.engine(), 0),
-            ("temporarily not ready", True, self.engine(ready=False), 0),
-            ("default behavior", False, self.engine(exit_code=2), 0),
-        ):
-            with self.subTest(name=name):
-                first = self.engine(broken=True)
-                pool = server.ReplicaPool([server.ReplicaWorker(0, "0", first, None),
-                                           server.ReplicaWorker(1, "1", second, None)])
-                listeners = []
-
-                class Listener(listener_class):
-                    def serve_forever(self, poll_interval):
-                        super().serve_forever(poll_interval=0.01)
-
-                    def service_actions(self):
-                        if name == "SIGTERM during retirement":
-                            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
-                            return super().service_actions()
-                        super().service_actions()
-                        # Run a normal SIGTERM stop only if the real poll did not exit.
-                        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
-
-                def bind(address, handler):
-                    listener = Listener(address, handler)
-                    listeners.append(listener)
-                    return listener
-
-                args = ["--engine-bin", "fake", "--model", "fake.gguf", "--host", "127.0.0.1",
-                        "--port", "0", "--replica-cards", "0;1"]
-                if opt_in:
-                    args += ["--exit-on-replica-exhaustion", "--drain-timeout", "75"]
-                with (patch.object(server, "_spawn_replicas", return_value=pool) as launch,
-                      patch.object(server, "NativeEngineTokenizer") as tok,
-                      patch.object(server, "make_http_handler", return_value=server.BaseHTTPRequestHandler),
-                      patch.object(server, "ThreadingHTTPServer", side_effect=bind),
-                      contextlib.redirect_stderr(io.StringIO()) as err):
-                    self.assertEqual(server.main(args), expected)
-                self.assertEqual(launch.call_args.kwargs["drain_timeout"], 75 if opt_in else 65.5)
-                self.assertEqual("all replicas retired; exiting" in err.getvalue(), expected == 1)
-                tok.return_value.close.assert_called_once_with()
-                first.close.assert_called_once_with()
-                second.close.assert_called_once_with()
-                self.assertEqual(len(listeners), 1)
-                self.assertEqual(listeners[0].socket.fileno(), -1)
+_TOOL_FRAMES = {
+    "chatml_qwen": ("<tool_call>", "</tool_call>"),
+    "gemma4": ("<|tool_call>", "<tool_call|>"),
+    "inkling2": ("<|content_invoke_tool_json|>", "<|end_message|>"),
+    "lfm3": ("<|tool_call_start|>", "<|tool_call_end|>"),
+    "muse_atem": ("<atem:function_calls>", "</atem:function_calls>"),
+    "mistral_deepseek": ("[TOOL_CALLS]", ""),
+    "generic_json": ("", ""),
+}
+_DEEPSEEK_FRAME = ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>")
+_DEEPSEEK_GROUP = ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>")
+# DeepSeek-V4.1 DSML grammar, verbatim from its chat_template.jinja: fullwidth U+FF5C bars, then one ASCII space
+# before the tag word. ｜DSML｜ is a single vocabulary token.
+_DSML = "｜DSML｜"
+_DSML_CALLS = ("<｜DSML｜ calls>", "</｜DSML｜ calls>")
+_DSML_INVOKE = ('<｜DSML｜ invoke name="', "</｜DSML｜ invoke>")
+_DSML_PARAMETER = ('<｜DSML｜ parameter name="', "</｜DSML｜ parameter>")
+_TOOL_FRAMES["deepseek_dsml"] = _DSML_CALLS
 
 
-class ReplicaAbortTest(unittest.TestCase):
-    # Require the recovery reset before the queued request's native encode.
-    ENGINE = r"""
-import sys
-print("@@READY ctx=128 slots=1")
-for command, reply in (("R", "@@OK"), ("F 65", "@@FED 1"), ("G 2", "@@TOK 65"),
-                       ("R", "@@OK"), ("E 42", "@@IDS 66"), ("R", "@@OK"),
-                       ("F 66", "@@FED 1"), ("G 1", "@@TOK 66\n@@DONE 1 0")):
-    if sys.stdin.readline().strip() != command:
-        sys.exit(2)
-    print(reply)
-    if command == "G 2":
-        sys.stdout.write(sys.argv[1])
-        sys.stdout.flush()
-sys.exit(0 if sys.stdin.readline().strip() == "Q" else 3)
+_ATEM_INVOKE = ("<atem:invoke", "</atem:invoke>")
+
+
+def detect_tool_dialect(template: str, arch: str = "") -> str:
+    """Use the template grammar, including native Muse bundles without a template."""
+    if arch == "muse-glimmer" or _TOOL_FRAMES["muse_atem"][0] in template or _ATEM_INVOKE[0] in template:
+        return "muse_atem"
+    if _DSML in template:
+        return "deepseek_dsml"
+    if "<|content_invoke_tool_json|>" in template or "<|message_system|>tool_declare" in template:
+        return "inkling2"
+    if "<|tool_call_start|>" in template:
+        return "lfm3"
+    if "[TOOL_CALLS]" in template or _DEEPSEEK_FRAME[0] in template:
+        return "mistral_deepseek"
+    if "<|tool_call>" in template or "<|call>" in template:
+        return "gemma4"
+    if "<tool_call>" in template or ("<|im_start|>" in template and re.search(r"\btools\b", template)):
+        return "chatml_qwen"
+    if re.search(r"(?<!\w)call:", template):
+        return "gemma4"
+    return "none"
+
+
+ARCANE_API_VERSION = "0.5.0-arcane"  # reported by /api/version and /health
+
+_GGUF_INTEGER_KINDS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
+
+
+def _gguf_metadata(path: Path, keys: tuple[str, ...]) -> dict[str, str | int]:
+    """Walk GGUF v2/v3 metadata for scalar string/integer keys; stop once all are found.
+
+    Skips all weight data and avoids copying the vocabulary. A malformed or
+    oversized (>4 MiB) wanted string ends the walk with what was found so far.
+    """
+    scalar_sizes = (1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8)
+    read_length = struct.Struct("<Q").unpack_from
+    short_words = None
+    wanted_keys = {key.encode(): key for key in keys}
+    found: dict[str, str | int] = {}
+    with path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if data[:4] != b"GGUF":
+            return found
+        version, _, fields = struct.unpack_from("<IQQ", data, 4)
+        if version not in (2, 3):
+            return found
+        pos = 24
+        for _ in range(fields):
+            if len(found) == len(wanted_keys):
+                return found
+            size, = read_length(data, pos)
+            pos += 8
+            wanted = wanted_keys.get(data[pos:pos + size]) if size <= 64 else None
+            pos += size
+            kind, = struct.unpack_from("<I", data, pos)
+            pos += 4
+            count = 1
+            if kind == 9:  # array of a scalar type or variable-length strings
+                kind, count = struct.unpack_from("<IQ", data, pos)
+                pos += 12
+                wanted = None
+            if wanted is not None and kind in _GGUF_INTEGER_KINDS:
+                found[wanted], = struct.unpack_from(_GGUF_INTEGER_KINDS[kind], data, pos)
+            if kind == 8:
+                if wanted is not None:
+                    length, = read_length(data, pos)
+                    pos += 8
+                    if length > 4 * 1024 * 1024 or length > len(data) - pos:
+                        return found
+                    found[wanted] = data[pos:pos + length].decode("utf-8")
+                    pos += length
+                    continue
+                # Large vocabulary/merge arrays usually contain short words.
+                # Match 256 complete length-prefixed strings in C at a time.
+                # Bound header scanning to 64 MiB and 2M entries so corrupt GGUF counts never walk tensor pages.
+                max_meta_end = min(len(data), 64 * 1024 * 1024)
+                if count > 2_000_000:
+                    return found
+                while count:
+                    if pos >= max_meta_end:
+                        return found
+                    batch = min(count, 256)
+                    if batch == 256:
+                        if short_words is None:
+                            forms = [re.escape(struct.pack("<Q", n)) + b".{%d}" % n for n in range(101)]
+                            short_words = re.compile(b"(?:" + b"|".join(forms) + b"){256}", re.S)
+                        block = short_words.match(data, pos)
+                        if block and block.end() <= max_meta_end:
+                            pos = block.end()
+                            count -= batch
+                            continue
+                    for _ in range(batch):
+                        if pos + 8 > max_meta_end:
+                            return found
+                        length, = read_length(data, pos)
+                        if length > max_meta_end - (pos + 8):
+                            return found
+                        pos += 8 + length
+                    count -= batch
+            elif kind < len(scalar_sizes) and scalar_sizes[kind]:
+                pos += count * scalar_sizes[kind]
+            else:
+                return found
+    return found
+
+
+def _gguf_chat_template(path: Path) -> str:
+    value = _gguf_metadata(path, ("tokenizer.chat_template",)).get("tokenizer.chat_template", "")
+    return value if isinstance(value, str) else ""
+
+
+def _checkpoint_eot_id(model_path: str | Path) -> int:
+    """Recover a distinct end-of-turn ID when @@READY only reports EOS."""
+    if not model_path:
+        return -1
+    path = Path(model_path)
+    try:
+        if path.suffix.lower() == ".gguf":
+            key = "tokenizer.ggml.eot_token_id"
+            value = _gguf_metadata(path, (key,)).get(key)
+        elif path.is_dir():
+            # The safetensors loader prefers the tokenizer's endoftext ID over
+            # the second generation_config EOS. The template also supplies it.
+            tokenizer = path / "tokenizer_config.json"
+            if tokenizer.is_file():
+                added = json.loads(tokenizer.read_text(encoding="utf-8")).get("added_tokens_decoder", {})
+                for tid, entry in added.items():
+                    if isinstance(entry, dict) and entry.get("content") == "<|endoftext|>":
+                        return int(tid)
+            config = json.loads((path / "generation_config.json").read_text(encoding="utf-8"))
+            ids = config.get("eos_token_id")
+            value = ids[1] if isinstance(ids, list) and len(ids) > 1 else None
+        else:
+            return -1
+        return value if type(value) is int else -1
+    except (OSError, ValueError, TypeError, AttributeError, struct.error, OverflowError):
+        return -1
+
+
+# llama.cpp llama_ftype -> Ollama-style quantization label (general.file_type).
+_GGUF_FILE_TYPES = {
+    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K",
+    11: "Q3_K_S", 12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S",
+    17: "Q5_K_M", 18: "Q6_K", 19: "IQ2_XXS", 20: "IQ2_XS", 21: "Q2_K_S", 22: "IQ3_XS",
+    23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL", 26: "IQ3_S", 27: "IQ3_M", 28: "IQ2_S",
+    29: "IQ2_M", 30: "IQ4_XS", 31: "IQ1_M", 32: "BF16", 36: "TQ1_0", 37: "TQ2_0", 38: "MXFP4",
+}
+# A quant tag in the file name is more specific than general.file_type
+# (Unsloth's UD-Q4_K_XL reports file_type Q4_K_M).
+_QUANT_NAME = re.compile(
+    r"(?<![A-Za-z0-9])((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32|FP8|MXFP4|NVFP4|INT[48]))(?![A-Za-z0-9])",
+    re.I)
+_PARAM_NAME = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?[BM])(?![A-Za-z0-9])", re.I)
+
+
+_GGUF_SHARD = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.I)
+
+
+def _checkpoint_weight_files(path: Path) -> tuple[list[Path], str]:
+    """Return the sorted weight files belonging to one checkpoint and its format label."""
+    if path.is_dir():
+        idx = path / "model.safetensors.index.json"
+        if idx.is_file():
+            try:
+                wmap = json.loads(idx.read_text(encoding="utf-8")).get("weight_map")
+                if isinstance(wmap, dict) and wmap:
+                    names = sorted({v for v in wmap.values() if isinstance(v, str)})
+                    files = [path / n for n in names if (path / n).is_file()]
+                    if files:
+                        return files, "safetensors"
+            except (OSError, ValueError, TypeError):
+                pass
+        st_files = sorted(f for f in path.iterdir() if f.is_file() and f.suffix.lower() == ".safetensors")
+        if st_files:
+            return st_files, "safetensors"
+        bin_files = sorted(f for f in path.iterdir() if f.is_file() and f.suffix.lower() in (".bin", ".gguf"))
+        if bin_files:
+            fmt = "gguf" if bin_files[0].suffix.lower() == ".gguf" else "bin"
+            return bin_files, fmt
+        return sorted(f for f in path.iterdir() if f.is_file()), "safetensors"
+    m = _GGUF_SHARD.match(path.name)
+    if m:
+        prefix, total = m.group(1), m.group(3)
+        pat = re.compile(r"^" + re.escape(prefix) + r"-(\d{5})-of-" + re.escape(total) + r"\.gguf$", re.I)
+        siblings = sorted(f for f in path.parent.iterdir() if f.is_file() and pat.match(f.name))
+        if siblings:
+            return siblings, "gguf"
+    fmt = "gguf" if path.suffix.lower() == ".gguf" else (path.suffix.lower().lstrip(".") or "gguf")
+    return [path], fmt
+
+
+def _model_native_context_length(model_path: str | Path, arch: str) -> int | None:
+    """Read the checkpoint's native context length without substituting runtime --ctx."""
+    if not model_path:
+        return None
+    path = Path(model_path)
+    try:
+        if path.is_file() and path.suffix.lower() == ".gguf":
+            keys = [f"{arch}.context_length", "general.architecture"]
+            meta = _gguf_metadata(path, tuple(keys))
+            val = meta.get(f"{arch}.context_length")
+            if isinstance(val, int) and val > 0:
+                return val
+            ga = meta.get("general.architecture")
+            if isinstance(ga, str) and ga and ga != arch:
+                val2 = _gguf_metadata(path, (f"{ga}.context_length",)).get(f"{ga}.context_length")
+                if isinstance(val2, int) and val2 > 0:
+                    return val2
+        elif path.is_dir():
+            cfg_p = path / "config.json"
+            if cfg_p.is_file():
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                for key in ("max_position_embeddings", "max_seq_len", "n_positions"):
+                    v = cfg.get(key)
+                    if isinstance(v, int) and v > 0:
+                        return v
+                tc = cfg.get("text_config")
+                if isinstance(tc, dict):
+                    v = tc.get("max_position_embeddings")
+                    if isinstance(v, int) and v > 0:
+                        return v
+    except (OSError, ValueError, TypeError, struct.error, OverflowError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def ollama_model_details(model_path: str | Path, arch: str) -> tuple[dict[str, Any], int, str]:
+    """Ollama /api/tags `details`, the on-disk size and a stable digest for one served model.
+
+    The digest is a SHA-256 of the resolved checkpoint file paths, byte sizes and mtimes:
+    a cheap identity that changes when any shard changes, not a content hash of the weights.
+    """
+    details: dict[str, Any] = {"format": "gguf", "family": arch, "families": [arch],
+                               "parameter_size": "", "quantization_level": ""}
+    path = Path(model_path) if model_path else None
+    size = 0
+    file_entries: list[tuple[Path, int, int]] = []
+    try:
+        if path is None or not path.exists():
+            raise OSError("no model path")
+        files, fmt = _checkpoint_weight_files(path)
+        details["format"] = fmt
+        for f in files:
+            st = f.stat()
+            size += st.st_size
+            file_entries.append((f.resolve(), st.st_size, st.st_mtime_ns))
+    except OSError:
+        path = None
+        size = 0
+        file_entries = []
+    meta: dict[str, str | int] = {}
+    if path is not None and path.suffix.lower() == ".gguf":
+        try:
+            meta = _gguf_metadata(path, ("general.size_label", "general.file_type"))
+        except (OSError, ValueError, struct.error, OverflowError, UnicodeDecodeError):
+            meta = {}
+    name = path.name if path is not None else ""
+    quant = _QUANT_NAME.search(name)
+    file_type = meta.get("general.file_type")
+    details["quantization_level"] = (quant.group(1).upper() if quant
+                                     else _GGUF_FILE_TYPES.get(file_type, "") if isinstance(file_type, int) else "")
+    label = meta.get("general.size_label")
+    params = _PARAM_NAME.search(name)
+    details["parameter_size"] = (label if isinstance(label, str) and label
+                                 else params.group(1).upper() if params else "")
+    digest = ""
+    if path is not None:
+        h = hashlib.sha256()
+        h.update(os.fsencode(path.resolve()))
+        for fpath, fsz, fmtime in file_entries:
+            h.update(b"\0")
+            h.update(os.fsencode(fpath))
+            h.update(f"\0{fsz}\0{fmtime}".encode("ascii"))
+        digest = h.hexdigest()
+    return details, size, digest
+
+
+def read_model_chat_template(model_path: str | Path) -> str:
+    path = Path(model_path)
+    try:
+        if path.suffix.lower() == ".gguf":
+            return _gguf_chat_template(path)
+        directory = path if path.is_dir() else path.parent
+        config = directory / "tokenizer_config.json"
+        if config.is_file():
+            template = json.loads(config.read_text(encoding="utf-8")).get("chat_template")
+            if isinstance(template, list):
+                template = {entry["name"]: entry["template"] for entry in template}
+            if isinstance(template, dict):
+                template = template.get("tool_use") or template.get("default")
+            if isinstance(template, str) and template:
+                return template
+        return (directory / "chat_template.jinja").read_text(encoding="utf-8")
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, struct.error, OverflowError):
+        return ""
+
+
+# Issue #327: a Qwen safetensors pack (e.g. xebit4-qwen4, arch=qwen4exp) may ship without
+# chat_template.jinja or tokenizer_config.json["chat_template"]. Prompts for these archs are always
+# encoded by format_chat_segments; the template text decides tool-dialect detection
+# (chatml_qwen + <function=...> XML calls) and what /api/show reports, so an empty one silently
+# disabled tools. These built-ins follow the official templates' text-only grammar.
+_QWEN_CHATML_MACROS = r"""{%- macro render_content(content) -%}
+    {%- if content is string -%}{{- content -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is string -%}{{- item -}}
+            {%- elif item.get('type') == 'text' -%}{{- item.get('text', '') | default('', true) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is not none -%}{{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_tools(tools) -%}
+    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}{{- (tool | tojson) ~ '\n' -}}{%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
+    {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endmacro -%}
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- set fn = tool_call.function if tool_call.function is mapping else tool_call -%}
+        {{- '<tool_call>\n<function=' ~ fn.get('name', '') ~ '>\n' -}}
+        {%- if fn.get('arguments') is mapping -%}
+            {%- for arg_name, arg_value in fn.get('arguments') | items -%}
+                {{- '<parameter=' ~ arg_name ~ '>\n' ~ (arg_value if arg_value is string else arg_value | tojson) ~ '\n</parameter>\n' -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '</function>\n</tool_call>' -}}
+    {%- endfor -%}
+{%- endmacro -%}
 """
 
-    def test_failed_reap_does_not_join_blocked_reader_or_reuse_closed_pipe(self):
-        engine = server.EngineWorker.__new__(server.EngineWorker)
-        engine.lock = threading.Lock()
-        engine._pipe_readers = Mock()
-        engine.proc = Mock(poll=Mock(return_value=None), returncode=None)
-        engine.proc.wait.side_effect = subprocess.TimeoutExpired("fake", 3)
-        engine._read_lines_batch = Mock(side_effect=TimeoutError)
-        engine._write_all = Mock()
-        with engine.lock, contextlib.redirect_stderr(io.StringIO()) as log:
-            engine._recover_request(g_pending=True)
-        self.assertIn("failed to close retired worker", log.getvalue())
-        self.assertTrue(engine.broken)
-        engine._pipe_readers.stopping.set.assert_called_once_with()
-        engine._pipe_readers.close.assert_not_called()
-        engine.proc.wait.side_effect = None
-        engine.close()
-        engine._write_all.assert_not_called()
+BUILTIN_QWEN4_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen4 ChatML template (issue #327 fallback; the model shipped none). -#}
+""" + _QWEN_CHATML_MACROS + r"""{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'off' -%}
+{%- elif enable_thinking -%}
+    {%- set effort = reasoning_effort if reasoning_effort not in (none, 'off') else 'high' -%}
+{%- else -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.' -}}
+{%- if tools -%}{{- '\n\n' ~ render_tools(tools) -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- for message in messages -%}
+    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
+    {%- if role in ('system', 'user') -%}
+        {{- '<|im_start|>' ~ role ~ '\n' ~ render_content(message.get('content')) ~ '<|im_end|>\n' -}}
+    {%- elif role == 'assistant' -%}
+        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') or '' -%}
+        {{- '<|im_start|>assistant\n<think>' ~ (reasoning | trim) ~ '</think>' ~ (render_content(message.get('content')) | trim) -}}
+        {%- if message.get('tool_calls') -%}{{- render_tool_calls(message['tool_calls']) -}}{%- endif -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif role == 'tool' -%}
+        {{- '<|im_start|>tool\n' ~ render_content(message.get('content')) ~ '\n<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' -}}
+    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}
+"""
 
-    def test_queued_encode_waits_for_stream_recovery_or_retirement(self):
-        for abort, tail, failure in (
-            (BrokenPipeError, "@@DONE 1 0\n", None),
-            (ConnectionResetError, "@@ERR cancelled\n", None),
-            (ConnectionResetError, "@@DO", TimeoutError),
-            (BrokenPipeError, "", server.WorkerPipeError),
-        ):
-            with self.subTest(abort=abort, tail=tail):
-                self.check_handoff(abort, tail, failure)
+BUILTIN_QWEN35_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen3.5 ChatML template (issue #327 fallback; the model shipped none). -#}
+""" + _QWEN_CHATML_MACROS + r"""{%- if tools -%}
+    {{- '<|im_start|>system\n' ~ render_tools(tools) ~ '<|im_end|>\n' -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
+    {{- '<|im_start|>' ~ role ~ '\n' ~ render_content(message.get('content')) -}}
+    {%- if role == 'assistant' and message.get('tool_calls') -%}{{- render_tool_calls(message['tool_calls']) -}}{%- endif -%}
+    {{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {%- set effort = reasoning_effort | default('') | string | trim | lower -%}
+    {%- if enable_thinking | default(effort in ('low', 'medium', 'high', 'on', 'true', '1')) -%}{{- '<think>\n' -}}
+    {%- else -%}{{- '<think>\n\n</think>\n\n' -}}{%- endif -%}
+{%- endif -%}
+"""
 
-    def check_handoff(self, abort, tail, failure):
-        popen = subprocess.Popen
-
-        def launch(_cmd, **kwargs):
-            return popen([sys.executable, "-B", "-u", "-c", self.ENGINE, tail], **kwargs)
-
-        timeout = 0.1 if failure is TimeoutError else 2.0
-        with patch.object(server.subprocess, "Popen", side_effect=launch):
-            pool = spawn(["0"], drain_timeout=timeout)
-        self.addCleanup(pool.close)
-        engine = pool.primary.engine
-        self.assertEqual(engine._drain_timeout, timeout)
-        streaming, queued = threading.Event(), threading.Event()
-        read_batch = engine._read_lines_batch
-
-        def read():
-            # Split the first token from the terminal line even on pipe read-ahead.
-            if not streaming.is_set():
-                return [engine._readline_bytes().strip()]
-            if engine._drain_deadline is not None and failure is server.WorkerPipeError:
-                raise engine._pipe_error("synthetic read failure")
-            return read_batch()
-
-        def disconnect():
-            streaming.set()
-            self.assertTrue(queued.wait(2))
-            raise abort("client left")
-
-        def next_request():
-            self.assertTrue(streaming.wait(2))
-            replica = pool.acquire()
-            try:
-                self.assertEqual(replica.in_flight, 2)
-                self.assertTrue(engine.lock.locked())
-                queued.set()
-                try:
-                    ids = replica.engine.encode_text("B")
-                except server.WorkerPipeError:
-                    # Check before pool.close or poll can reap the child.
-                    self.assertIsNotNone(engine.proc.returncode)
-                    self.assertTrue(engine.proc.stdin.closed and engine.proc.stdout.closed)
-                    raise
-                tokens = []
-                replica.generate_with_reason(ids, 1, [], tokens.append)
-                return tokens
-            finally:
-                pool.release(replica)
-
-        with (patch.object(engine, "_read_lines_batch", side_effect=read),
-              contextlib.redirect_stderr(io.StringIO()) as log,
-              concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor):
-            first = pool.acquire()
-            peer = executor.submit(next_request)
-            try:
-                with self.assertRaisesRegex(abort, "client left"):
-                    first.generate_with_reason([65], 2, [], lambda tid: None, on_flush=disconnect)
-            finally:
-                pool.release(first)
-            if failure:
-                self.assertIn(f"engine drain failed ({failure.__name__})", log.getvalue())
-                with self.assertRaises(server.WorkerPipeError):
-                    peer.result(timeout=3)
-                with self.assertRaises(server.WorkerUnavailable):
-                    pool.acquire()
-            else:
-                self.assertEqual(peer.result(timeout=3), [66])
-                self.assertEqual(engine.recovery_resets, 1)
-                self.assertFalse(engine._rx_buf)
-        self.assertEqual(pool.all_retired(), failure is not None)
-        self.assertIsNone(engine._drain_deadline)
-        self.assertFalse(engine.lock.locked())
-        self.assertEqual(pool.primary.in_flight, 0)
+_BUILTIN_CHAT_TEMPLATES = {
+    "qwen4exp": ("Qwen4 ChatML", BUILTIN_QWEN4_CHAT_TEMPLATE),
+    "qwen35": ("Qwen3.5 ChatML", BUILTIN_QWEN35_CHAT_TEMPLATE),
+    "qwen35moe": ("Qwen3.5 ChatML", BUILTIN_QWEN35_CHAT_TEMPLATE),
+}
 
 
-class ReplicaStartupTest(unittest.TestCase):
-    def test_interrupt_during_parallel_startup_closes_successful_peers(self):
-        good = FakeEngine()
+def resolve_chat_template(model_path: str | Path, arch: str) -> tuple[str, str]:
+    """(template, source): the model's own chat template, else the built-in for a Qwen ChatML arch.
 
-        def engine(_bin, _on_card, _card, group, *args, **kwargs):
-            if group == "1":
-                raise KeyboardInterrupt()
-            return good
-
-        with patch.object(server, "EngineWorker", side_effect=engine), self.assertRaises(KeyboardInterrupt):
-            spawn(["0", "1"])
-        self.assertEqual(good.close_count, 1)
-
-    def test_stop_during_replica_launch_unwinds_before_tokenizer_or_bind(self):
-        args = ["--engine-bin", "fake", "--model", "fake.gguf", "--replica-cards", "0;1"]
-        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
-        for sig in previous:
-            pool = Mock()
-
-            def launch(**kwargs):
-                handler = signal.getsignal(sig)
-                self.assertIsNot(handler, previous[sig])
-                handler(sig, None)
-                return pool
-
-            with (self.subTest(sig=sig), patch.object(server, "_spawn_replicas", side_effect=launch),
-                  patch.object(server, "NativeEngineTokenizer") as tok,
-                  patch.object(server, "ThreadingHTTPServer") as listener):
-                self.assertEqual(server.main(args), 0)
-                pool.close.assert_called_once_with()
-                tok.assert_not_called()
-                listener.assert_not_called()
-                for number, before in previous.items():
-                    self.assertIs(signal.getsignal(number), before)
-
-    @unittest.skipUnless(os.name == "posix", "POSIX pipe readiness")
-    def test_cancel_interrupts_blocked_parallel_ready_reads(self):
-        # Neither process prints READY. Both must receive Q and exit normally.
-        real_popen = subprocess.Popen
-        children = []
-        both_launched = threading.Event()
-        cancel = threading.Event()
-
-        def launch(*args, **kwargs):
-            process = real_popen([sys.executable, "-c",
-                                  "import sys; sys.exit(0 if sys.stdin.readline().strip() == 'Q' else 1)"],
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            children.append(process)
-            if len(children) == 2:
-                both_launched.set()
-            return process
-
-        with (patch.object(server.subprocess, "Popen", side_effect=launch),
-              concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor):
-            future = executor.submit(spawn, ["0", "1"], startup_cancel=cancel)
-            try:
-                self.assertTrue(both_launched.wait(3))
-                cancel.set()
-                with self.assertRaises(server._StartupCancelled):
-                    future.result(timeout=4)
-                for child in children:
-                    self.assertEqual(child.returncode, 0)
-                    self.assertTrue(child.stdin.closed and child.stdout.closed)
-            finally:
-                cancel.set()
-                for child in children:
-                    if child.poll() is None:
-                        child.terminate()
-                        child.wait(timeout=2)
-
-    def test_signal_while_starting_managed_helper_reaps_it_and_pool(self):
-        engine = SimpleNamespace(arch="qwen4", has_native_tok=True)
-        pool = SimpleNamespace(primary=SimpleNamespace(engine=engine), close=Mock())
-        child = Mock(poll=Mock(return_value=None))
-        from_spec = server.AudioHelper.from_spec
-
-        def launch(*args, **kwargs):
-            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
-            return child
-
-        def managed(*args, **kwargs):
-            return from_spec(*args, popen=launch, **kwargs)
-
-        with (patch.object(server, "_spawn_replicas", return_value=pool),
-              patch.object(server, "NativeEngineTokenizer") as tok,
-              patch.object(server.AudioHelper, "from_spec", side_effect=managed),
-              patch.object(server, "ThreadingHTTPServer") as listener):
-            self.assertEqual(server.main(["--engine-bin", "fake", "--model", "fake.gguf",
-                                          "--audio-helper", "asr", "--audio-helper-idle-ttl", "0"]), 0)
-        child.terminate.assert_called_once_with()
-        child.wait.assert_called_once()
-        tok.return_value.close.assert_called_once_with()
-        pool.close.assert_called_once_with()
-        listener.assert_not_called()
-
-    def test_managed_child_has_grace_before_escalation(self):
-        for graceful in (True, False):
-            with self.subTest(graceful=graceful):
-                child = Mock(spec=subprocess.Popen)
-                child.poll.return_value = None
-                child.wait.side_effect = [0] if graceful else [subprocess.TimeoutExpired("helper", 3), 0]
-                server.VisionHelper._reap(child)
-                self.assertEqual([c[0] for c in child.method_calls],
-                                 ["poll", "send_signal", "wait"] + ([] if graceful else ["terminate", "wait"]))
-                child.send_signal.assert_called_once_with(signal.SIGINT)
-                self.assertGreater(child.wait.call_args_list[0].kwargs["timeout"], 0)
-                child.kill.assert_not_called()
-
-    def test_card_groups_use_disjoint_integer_indices(self):
-        parse = server.parse_replica_card_groups
-        self.assertEqual(parse(replica_cards="00, 01; 02,3"), ["0,1", "2,3"])
-        for args in (dict(replica_cards="1;01"), dict(replica_cards="0,01;1,2"),
-                     dict(cards="01,1", replicas=2), dict(cards="1,001")):
-            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "Duplicate card '1'"):
-                parse(**args)
-
-    def test_duplicate_replica_cli_error_precedes_worker_launch(self):
-        with (patch.object(server, "_spawn_replicas", side_effect=AssertionError) as spawn,
-              contextlib.redirect_stderr(io.StringIO()) as err,
-              self.assertRaises(SystemExit) as exit_code):
-            server.main(["--engine-bin", "fake", "--model", "fake.gguf", "--replica-cards", "1;01"])
-        self.assertEqual(exit_code.exception.code, 2)
-        self.assertIn("Duplicate card '1'", err.getvalue())
-        spawn.assert_not_called()
-
-    def test_closes_workers_that_finish_after_a_failure(self):
-        early = FakeEngine(fail_on_close=True)
-        late = FakeEngine()
-        failure = RuntimeError("synthetic load error")
-        allow_late_success = threading.Event()
-
-        class Executor(concurrent.futures.ThreadPoolExecutor):
-            def __exit__(self, *args):
-                allow_late_success.set()
-                return super().__exit__(*args)
-
-        def engine(_bin, _on_card, _card, card_spec, *_args, **_kwargs):
-            if card_spec == "0":
-                return early
-            if card_spec == "1":
-                raise failure
-            self.assertTrue(allow_late_success.wait(timeout=3))
-            return late
-
-        # Consume a success before the failure, with another worker still loading.
-        def order(futures):
-            return iter(futures)
-
-        stderr = io.StringIO()
-        with (patch.object(server, "EngineWorker", side_effect=engine),
-              patch.object(server.concurrent.futures, "ThreadPoolExecutor", Executor),
-              patch.object(server.concurrent.futures, "as_completed", side_effect=order),
-              contextlib.redirect_stderr(stderr)):
-            with self.assertRaises(RuntimeError) as received:
-                spawn(["0", "1", "2"])
-        self.assertIs(received.exception, failure)
-        self.assertEqual((early.close_count, late.close_count), (1, 1))
-        self.assertIn("synthetic shutdown error", stderr.getvalue())
-
-    def test_closes_accepted_worker_if_a_later_submission_fails(self):
-        first = FakeEngine()
-        failure = RuntimeError("synthetic submit failure")
-
-        class Executor(concurrent.futures.ThreadPoolExecutor):
-            def submit(self, fn, idx, group):
-                if idx == 1:
-                    raise failure
-                return super().submit(fn, idx, group)
-
-        with (patch.object(server, "EngineWorker", return_value=first),
-              patch.object(server.concurrent.futures, "ThreadPoolExecutor", Executor)):
-            with self.assertRaises(RuntimeError) as received:
-                spawn(["0", "1"])
-        self.assertIs(received.exception, failure)
-        self.assertEqual(first.close_count, 1)
-
-    def test_successful_pool_keeps_configured_order(self):
-        engines = {s: FakeEngine() for s in ("0,1", "2,3", "4,5")}
-
-        def engine(_bin, _on_card, _card, card_spec, *_args, **_kwargs):
-            return engines[card_spec]
-
-        with (patch.object(server, "EngineWorker", side_effect=engine),
-              patch.object(server.concurrent.futures, "as_completed", side_effect=lambda fs: reversed(list(fs)))):
-            pool = spawn(["0,1", "2,3", "4,5"])
-        self.assertEqual([r.card_spec for r in pool.replicas], ["0,1", "2,3", "4,5"])
-        self.assertEqual([e.close_count for e in engines.values()], [0, 0, 0])
-        pool.close()
-        self.assertEqual([e.close_count for e in engines.values()], [1, 1, 1])
-
-    def test_closes_engine_when_scheduler_construction_fails(self):
-        for groups in (["0"], ["0", "1"]):
-            with self.subTest(groups=groups):
-                failed = FakeEngine(slots=2, fail_on_close=True)
-                healthy = FakeEngine(slots=2)
-                failure = RuntimeError("synthetic scheduler startup error")
-
-                def engine(_bin, _on_card, _card, card_spec, *_args, **_kwargs):
-                    return failed if card_spec == "0" else healthy
-
-                def scheduler(eng):
-                    if eng is failed:
-                        raise failure
-                    return healthy_scheduler
-
-                stderr = io.StringIO()
-                with (patch.object(server, "EngineWorker", side_effect=engine),
-                      patch.object(server, "ContinuousBatchScheduler", side_effect=scheduler) as create_scheduler,
-                      contextlib.redirect_stderr(stderr)):
-                    healthy_scheduler = Mock()
-                    with self.assertRaises(RuntimeError) as received:
-                        spawn(groups, slots=2)
-                self.assertIs(received.exception, failure)
-                self.assertEqual(failed.close_count, 1)
-                self.assertIn("synthetic shutdown error", stderr.getvalue())
-                self.assertEqual(create_scheduler.call_count, len(groups))
-                self.assertEqual(healthy.close_count, len(groups) - 1)
-                self.assertEqual(healthy_scheduler.close.call_count, len(groups) - 1)
-
-    def test_closes_engine_when_wide_thread_cannot_start(self):
-        engine = FakeEngine(slots=2)
-        engine.card_spec = "0"
-        failure = RuntimeError("can't start new thread")
-        with (patch.object(server, "EngineWorker", return_value=engine),
-              patch.object(server.threading.Thread, "start", side_effect=failure)):
-            with self.assertRaises(RuntimeError) as received:
-                spawn(["0"], slots=2)
-        self.assertIs(received.exception, failure)
-        self.assertEqual(engine.close_count, 1)
-
-    def test_single_replica_remains_synchronous(self):
-        engine = FakeEngine()
-        with (patch.object(server, "EngineWorker", return_value=engine),
-              patch.object(server.concurrent.futures, "ThreadPoolExecutor", side_effect=AssertionError)):
-            pool = spawn(["0"])
-        self.assertIs(pool.primary.engine, engine)
-        pool.close()
-        self.assertEqual(engine.close_count, 1)
+    source is "model" for a template read from the GGUF / tokenizer_config.json / chat_template.jinja,
+    "builtin:<name>" for the #327 fallback, and "" when neither exists.
+    """
+    template = read_model_chat_template(model_path)
+    if template:
+        return template, "model"
+    builtin = _BUILTIN_CHAT_TEMPLATES.get(arch)
+    if builtin is None:
+        return "", ""
+    return builtin[1], "builtin:" + builtin[0]
 
 
-class P2pArgTest(unittest.TestCase):
-    def test_health_p2p_policy_uses_native_integer_prefix(self):
-        cases = (
-            (None, "auto"),
-            ("", "auto"),
-            (" ", "off"),
-            ("0", "off"),
-            ("00", "off"),
-            ("1", "auto"),
-            (" -002tail", "auto"),
-            ("+000tail", "off"),
-            ("yes", "off"),
-            ("off", "off"),
-            ("1e2", "auto"),
-            ("+ 1", "off"),
-            ("٠١", "off"),
-        )
-        eng = server.EngineWorker.__new__(server.EngineWorker)
-        eng.__dict__.update(
-            ready=True, arch="qwen4exp", mode="lossless", kv="f16", ctx=4096,
-            tp=2, p2p=None, mtp=0, mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None,
-            spec_kind="none", dflash_spec=0, observed_spec_kind=None,
-            observed_spec_depth=None, slots=1, card_spec="0,1",
-        )
-        replica = server.ReplicaWorker(index=0, engine=eng, scheduler=None, card_spec="0,1")
-        handler = server.make_http_handler(server.ReplicaPool([replica]), None, "mock", "qwen4", ["0,1"], 0)
-
-        def get_mode():
-            with contextlib.closing(http.client.HTTPConnection(*httpd.server_address, timeout=2)) as conn:
-                conn.request("GET", "/health")
-                response = conn.getresponse()
-                self.assertEqual(response.status, 200)
-                return json.load(response)["p2p"]
-
-        with server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as httpd:
-            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01})
-            thread.start()
-            try:
-                for raw, expected in cases:
-                    with self.subTest(raw=raw), patch.dict(os.environ):
-                        if raw is None:
-                            os.environ.pop("B70_TP_P2P", None)
-                        else:
-                            os.environ["B70_TP_P2P"] = raw
-                        self.assertEqual(get_mode(), expected)
-                for explicit, raw in (("auto", "0"), ("off", "1")):
-                    with self.subTest(explicit=explicit), patch.dict(os.environ, {"B70_TP_P2P": raw}):
-                        eng.p2p = explicit
-                        self.assertEqual(get_mode(), explicit)
-            finally:
-                httpd.shutdown()
-                thread.join()
-
-    def test_validate_and_parse_p2p_flags(self):
-        server.validate_p2p_mode(None)
-        server.validate_p2p_mode("auto")
-        server.validate_p2p_mode("off")
-        with self.assertRaises(ValueError):
-            server.validate_p2p_mode("bogus")
-
-        ap = server.build_arg_parser()
-        base = ["--engine-bin", "/bin/true", "--model", "/tmp/m.gguf"]
-        self.assertIsNone(ap.parse_args(base).p2p)
-        self.assertEqual(ap.parse_args(base + ["--no-p2p"]).p2p, "off")
-        self.assertEqual(ap.parse_args(base + ["--p2p", "off"]).p2p, "off")
-        self.assertEqual(ap.parse_args(base + ["--p2p", "auto"]).p2p, "auto")
-        self.assertEqual(ap.parse_args(base + ["--no-p2p", "--p2p", "auto"]).p2p, "auto")
-
-    def test_engine_worker_forwards_p2p_flag_and_env(self):
-        captured = {}
-
-        class FakeProc:
-            def __init__(self, cmd, **kwargs):
-                captured["cmd"] = list(cmd)
-                captured["env"] = dict(kwargs.get("env") or {})
-                self.stdin = Mock(fileno=lambda: 0)
-                self.stdout = Mock(fileno=lambda: 1)
-
-            def poll(self):
-                return None
-
-        with (patch.object(server.subprocess, "Popen", side_effect=FakeProc),
-              patch.object(server.EngineWorker, "_wait_until_ready", return_value=None)):
-            w = server.EngineWorker("/bin/b70_engine", None, 0, "0,1", "/tmp/m.gguf", 4096, "f16", p2p="off")
-        self.assertIn("--p2p", captured["cmd"])
-        self.assertEqual(captured["cmd"][captured["cmd"].index("--p2p") + 1], "off")
-        self.assertEqual(captured["env"].get("B70_TP_P2P"), "0")
-        self.assertEqual(w.p2p, "off")
+def tool_markers(dialect: str, template: str = "") -> tuple[str, str]:
+    if dialect == "mistral_deepseek" and _DEEPSEEK_FRAME[0] in template:
+        return _DEEPSEEK_FRAME
+    if dialect == "gemma4" and "<|call>" in template and "<|tool_call>" not in template:
+        return "<|call>", "<call|>"
+    return _TOOL_FRAMES.get(dialect, ("", ""))
 
 
-class WidePipe(server.EngineWorker):
-    """Exercise the real READY/command/reply parser with a deterministic greedy model."""
+_XML_FUNCTION = re.compile(r"<function=[ \t]*([^<>\s]+)[ \t]*>")
+_XML_PARAMETER = re.compile(r"<parameter=[ \t]*([^<>\s]+)[ \t]*>")
+_JSON_DECODER = json.JSONDecoder()
 
-    def __init__(self, *, mtp=2, advertised=True, ctx=32, dflash_spec=0, prefill_window=0, caps=None):
-        # caps: optional @@CAP tokens (e.g. "wide_mask=1 slot_chunk=1"); None = a legacy bundle without @@CAP.
-        self._cap_line = f"@@CAP g2=1 {caps}\n".encode() if caps is not None else None
-        self.on_wide = None
-        flag = "" if advertised is None else f" wide_mtp={int(advertised)}"
-        kind = "dflash2" if dflash_spec else "mtp"
-        self.reply = (f"@@READY arch=qwen4exp ctx={ctx} eos=999 slots=2 "
-                      f"mtp={mtp} spec={kind}{flag} wide_df2_prefill_window={prefill_window}\n").encode()
-        self.commands = []
-        self.on_wm = None
-        self.accept_limit = {}
-        self.cur_pos = 0
-        with patch.object(server.subprocess, "Popen"):
-            super().__init__("fake", None, 0, "0", "fake.gguf", ctx, "f16", mtp=0 if dflash_spec else 2,
-                             slots=2, dflash="drafter" if dflash_spec else "", dflash_spec=dflash_spec)
 
-    def _readline_bytes(self):
-        if self._cap_line is not None:
-            line, self._cap_line = self._cap_line, None
-            return line
-        reply, self.reply = self.reply, None
-        return reply
+def _skip_space(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    return pos
 
-    def _write_all(self, data):
-        fields = data.decode("ascii").split()
-        cmd = fields[0]
-        if cmd in ("WN", "WC", "WR") and self.on_wide:
-            override = self.on_wide(cmd)
-            if override is not None:
-                self.commands.append((cmd, fields[1:]))
-                self.reply = override
-                return
-        if cmd == "WR":
-            slot, lcp_hint = int(fields[1]), int(fields[2])
-            toks = [int(t) for t in fields[3].split(",")]
-            self.commands.append((cmd, (slot, lcp_hint, toks)))
-            cache = getattr(self, "_wide_prefix_cache", {})
-            restored = 0
-            for key in cache:
-                n = min(len(toks) - 1, len(key))
-                if n > restored and toks[:n] == list(key[:n]):
-                    restored = n
-            lcp_target = lcp_hint if (lcp_hint > restored and lcp_hint < len(toks)) else 0
-            self._wide_lcp_targets = getattr(self, "_wide_lcp_targets", {})
-            self._wide_lcp_targets[slot] = lcp_target
-            self.reply = f"@@WROK {restored} {lcp_target} 0.25\n".encode()
-            return
-        if cmd == "WC":
-            slot, pos0, need = int(fields[1]), int(fields[2]), int(fields[3])
-            toks = [int(t) for t in fields[4].split(",")]
-            self.commands.append((cmd, (slot, pos0, need, toks)))
-            targets = getattr(self, "_wide_lcp_targets", None)
-            if targets and targets.get(slot) == pos0 + len(toks):
-                cache = getattr(self, "_wide_prefix_cache", None)
-                if cache is not None:
-                    hist = getattr(self, "_wide_slot_hist", {})
-                    prefix = tuple(hist.get(slot, [])[:pos0] + toks)
-                    cache[prefix] = True
-                targets[slot] = 0
-            hist = getattr(self, "_wide_slot_hist", None)
-            if hist is not None:
-                cur = hist.get(slot, [])[:pos0]
-                hist[slot] = cur + toks
-            self.reply = f"@@WCOK {toks[-1] + 1 if need else -1} 0.50\n".encode()
-            return
-        if cmd == "S":
-            self.commands.append((cmd, fields[1:]))
-            self.reply = (b"@@ERR bad_sampling reset sequence before changing sampling\n"
-                          if self.cur_pos else b"@@OK\n")
-            return
-        if cmd == "F":
-            prefill, generate = data.decode("ascii").splitlines()
-            prompt = prefill.split()[1:]
-            self.commands.append(("F", prompt))
-            self.commands.append((generate.split()[0], generate.split()[1:]))
-            self.cur_pos += len(prompt)
-            self.reply = f"@@FED {len(prompt)}\n".encode()
-            self.next_token = int(prefill.split()[-1]) + 1
-            return
-        if cmd == "R":
-            self.cur_pos = 0
-            self.reply = b"@@OK\n"
-            self.commands.append((cmd, []))
-            return
-        if cmd == "O":
-            self.commands.append((cmd, fields[1:]))
-            self.reply = b"@@OK\n"
-            return
-        rows = [tuple(map(int, field.split(":"))) for field in fields[2:]]
-        if int(fields[1]) != len(rows):
-            raise AssertionError(f"Wrong row count in {data!r}")
-        self.commands.append((cmd, rows))
-        if cmd == "W":
-            tokens = [str(tok + 1) for _, _, tok in rows]
-            label = "@@WTOK"
-        elif cmd == "WN":
-            # A real engine skips the head (all -1) only when no row needs logits.
-            skip = not any(need for *_, need in rows)
-            toks = ",".join("-1" if skip else str(tok + 1) for _, _, tok, _ in rows)
-            self.reply = f"@@WOK {toks} 0.25\n".encode()
-            return
-        elif cmd == "WM":
-            if self.on_wm:
-                override = self.on_wm()
-                if override is not None:
-                    self.reply = override
-                    return
-            tokens = []
-            for slot, _, tok, cap in rows:
-                n = min((self.dflash_spec or self.mtp) + 1, cap, self.accept_limit.get(slot, cap))
-                tokens.append(",".join(str(tok + i + 1) for i in range(n)))
-            label = "@@WMTOK"
+
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError("non-finite JSON constant " + name)
+
+
+def _schema_is_string(schema: Any, depth: int = 0) -> bool:
+    """True when a JSON schema admits a string: "type" "string" (alone or in a list), or an
+    anyOf/oneOf/allOf branch that does (e.g. a nullable string). Such a value stays literal text."""
+    if not isinstance(schema, dict) or depth > 8:
+        return False
+    kinds = schema.get("type")
+    if kinds == "string" or (isinstance(kinds, list) and "string" in kinds):
+        return True
+    return any(_schema_is_string(branch, depth + 1)
+               for key in ("anyOf", "oneOf", "allOf") if isinstance(schema.get(key), list)
+               for branch in schema[key])
+
+
+def _xml_parameter_value(raw: str, schema: Any = None) -> Any:
+    """Decode one <parameter=...> body.
+
+    Only the single framing newline on each side belongs to the markup, so code
+    indentation and inner blank lines survive. A parameter that its declared
+    schema types as a string stays the literal text; otherwise a complete,
+    finite JSON value is decoded and anything else stays a string.
+    """
+    for newline in ("\r\n", "\n"):
+        if raw.startswith(newline):
+            raw = raw[len(newline):]
+            break
+    for newline in ("\r\n", "\n"):
+        if raw.endswith(newline):
+            raw = raw[:-len(newline)]
+            break
+    if _schema_is_string(schema):
+        return raw
+    try:
+        value = json.loads(raw, parse_constant=_reject_json_constant)
+        json.dumps(value, allow_nan=False)  # 1e999 decodes to inf
+    except (ValueError, RecursionError):
+        return raw
+    return value
+
+
+def _xml_function_call(body: str, pos: int = 0, schemas: dict | None = None,
+                       closed: bool = True) -> tuple[dict, int]:
+    """Decode one <function=name> block starting at pos; return the call and the end offset.
+
+    Arguments are either <parameter=key>value</parameter> blocks or one JSON
+    object. When the enclosing frame was explicitly closed (closed=True), the
+    body end also ends a last block whose </function> or </parameter> was
+    omitted, and a </parameter> missing before the next <parameter= or
+    </function> is tolerated. A frame the model never closed (closed=False,
+    natural-stop recovery) needs every </parameter> and </function> written
+    out. Everything else is rejected.
+    """
+    head = _XML_FUNCTION.match(body, pos)
+    if not head:
+        raise ValueError("invalid function tag")
+    name, pos = head[1], head.end()
+    params = (schemas or {}).get(name) or {}
+    args: dict[str, Any] = {}
+    json_args = False
+    while True:
+        pos = _skip_space(body, pos)
+        if body.startswith("</function>", pos):
+            return {"name": name, "arguments": args}, pos + len("</function>")
+        if pos == len(body):
+            if closed:
+                return {"name": name, "arguments": args}, pos
+            raise ValueError("unterminated function block")
+        if json_args:
+            raise ValueError("text after JSON function arguments")
+        if not args and body[pos] == "{":
+            args, pos = _JSON_DECODER.raw_decode(body, pos)
+            if not isinstance(args, dict):
+                raise ValueError("function arguments must be an object")
+            json_args = True
+            continue
+        param = _XML_PARAMETER.match(body, pos)
+        if not param:
+            raise ValueError("invalid parameter block")
+        key, start = param[1], param.end()
+        if key in args:
+            raise ValueError("duplicate parameter " + key)
+        close = body.find("</parameter>", start)
+        following = _XML_PARAMETER.search(body, start)
+        if close >= 0 and (following is None or close < following.start()):
+            value, pos = body[start:close], close + len("</parameter>")
         else:
-            raise AssertionError(f"Unexpected wire command {data!r}")
-        self.reply = (" ".join([label, *tokens, "0.25"]) + "\n").encode()
-
-    def _read_lines_batch(self):
-        return [f"@@TOK {self.next_token}".encode(), b"@@DONE"]
-
-
-class ReplicaAffinityTest(unittest.TestCase):
-    def setUp(self):
-        self.a, self.b = [server.ReplicaWorker(i, str(i), FakeEngine(), None) for i in range(2)]
-        self.pool = server.ReplicaPool([self.a, self.b])
-
-    def test_longest_prefix_including_partial_block_and_busy_fallback(self):
-        ids = list(range(100))
-        self.pool.remember_prompt(self.a, ids[:64])
-        self.pool.remember_prompt(self.b, ids[:71])
-        self.b.requests_total = 20
-        for prompt in (ids[:71], ids[:72], ids):
-            with self.subTest(length=len(prompt)):
-                warm = self.pool.acquire(prompt)
-                self.assertIs(warm, self.b)
-                fallback = self.pool.acquire(prompt)
-                self.assertIs(fallback, self.a)
-                self.pool.release(fallback)
-                self.pool.release(warm)
-        self.b.engine.broken = True
-        self.assertIs(self.pool.acquire(ids), self.a)
-
-    def test_block_match_requires_the_whole_prefix(self):
-        ids = list(range(99))
-        self.pool.remember_prompt(self.b, ids)
-        # A divergent tail still shares two blocks. A divergent first token
-        # invalidates all subsequent block hashes, even with the same suffix.
-        chosen = self.pool.acquire(ids[:64] + [500])
-        self.assertIs(chosen, self.b)
-        self.pool.release(chosen)
-        self.assertIs(self.pool.acquire([500] + ids[1:]), self.a)
-
-    def test_lru_is_bounded_and_refreshes_a_match(self):
-        self.pool._PREFIX_LIMIT = 2
-        for ids in ([1], [2]):
-            self.pool.remember_prompt(self.b, ids)
-        self.assertIs(self.pool.acquire([1, 9]), self.b)
-        self.pool.release(self.b)
-        self.pool.remember_prompt(self.b, [3])
-        self.assertEqual(len(self.b.prefixes), 2)
-        self.assertIs(self.pool.acquire([2]), self.a)
-        self.pool.release(self.a)
-        self.assertIs(self.pool.acquire([1]), self.b)
-
-    def test_busy_replicas_still_balance_by_load_then_request_count(self):
-        self.pool.remember_prompt(self.b, [1, 2])
-        self.assertIs(self.pool.acquire(), self.a)
-        self.assertIs(self.pool.acquire(), self.b)
-        # Equal in-flight load (1 vs 1) tie-breaks by cached prefix match, then load wins again.
-        self.assertIs(self.pool.acquire([1, 2]), self.b)
-        self.assertIs(self.pool.acquire([1, 2]), self.a)
-
-    def test_affinity_works_for_wide_replicas_and_request_queue_size(self):
-        self.assertGreaterEqual(server.ThreadingHTTPServer.request_queue_size, 256)
-        self.a.scheduler = object()
-        self.b.scheduler = object()
-        ids = list(range(80))
-        self.pool.remember_prompt(self.b, ids)
-        chosen = self.pool.acquire(ids)
-        self.assertIs(chosen, self.b)
-        self.assertEqual(self.b.in_flight, 1)
-        self.pool.release(chosen)
-
-    def test_multi_replica_default_env_scaling(self):
-        self.assertEqual(server._multi_replica_default_env(1, 1, {}, mem_total_mib=16384), {})
-        self.assertEqual(server._multi_replica_default_env(6, 1, {}, mem_total_mib=65536), {})
-        scaled = server._multi_replica_default_env(6, 1, {}, mem_total_mib=16384)
-        self.assertEqual(scaled, {"B70_PLE_CACHE_ROWS": "43690", "B70_HOST_CACHE_MB": "448"})
-        wide_scaled = server._multi_replica_default_env(6, 8, {}, mem_total_mib=16384)
-        self.assertEqual(wide_scaled, {"B70_PLE_CACHE_ROWS": "43690", "B70_HOST_CACHE_MB": "448"})
-        many_scaled = server._multi_replica_default_env(12, 1, {}, mem_total_mib=16384)
-        self.assertEqual(many_scaled, {"B70_PLE_CACHE_ROWS": "32768", "B70_HOST_CACHE_MB": "273"})
-        explicit = server._multi_replica_default_env(
-            6, 1, {"B70_PLE_CACHE_ROWS": "99999", "B70_HOST_CACHE_MB": "512"}, mem_total_mib=16384
-        )
-        self.assertEqual(explicit, {})
-        partial = server._multi_replica_default_env(
-            12, 1, {"B70_HOST_CACHE_MB": "64"}, mem_total_mib=16384
-        )
-        self.assertEqual(partial, {"B70_PLE_CACHE_ROWS": "32768"})
-        with patch.object(server, "_read_mem_total_mib", return_value=None):
-            self.assertEqual(server._multi_replica_default_env(6, 1, {}), {})
-
-    def test_wide_slot_ctx_default_env(self):
-        # Propagates for qwen4exp GGUF when slots > 1 and ctx > 2048
-        self.assertEqual(
-            server._wide_slot_ctx_default_env("qwen4exp", 8, 16384, {}),
-            {"B70_WIDE_SLOT_CTX": "16384"},
-        )
-        # Respects explicit override
-        self.assertEqual(
-            server._wide_slot_ctx_default_env("qwen4exp", 8, 16384, {"B70_WIDE_SLOT_CTX": "4096"}),
-            {},
-        )
-        # No-op for slots == 1, ctx <= 2048, or non-qwen4exp
-        self.assertEqual(server._wide_slot_ctx_default_env("qwen4exp", 1, 16384, {}), {})
-        self.assertEqual(server._wide_slot_ctx_default_env("qwen4exp", 8, 2048, {}), {})
-        self.assertEqual(server._wide_slot_ctx_default_env("deepseek41", 16, 16384, {}), {})
-        self.assertEqual(server._wide_slot_ctx_default_env("inkling2", 16, 16384, {}), {})
-        # Detects safetensors HF dirs (e.g. Qwen4-35B-A3B-XeBit4) via config.json
-        with tempfile.TemporaryDirectory() as td:
-            cfg_p = Path(td) / "config.json"
-            cfg_p.write_text(json.dumps({"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text"}}))
-            self.assertEqual(
-                server._wide_slot_ctx_default_env("", 32, 16384, {}, model_path=td),
-                {"B70_WIDE_SLOT_CTX": "16384"},
-            )
-            cfg_p.write_text(json.dumps({"model_type": "llama"}))
-            self.assertEqual(server._wide_slot_ctx_default_env("", 32, 16384, {}, model_path=td), {})
-            cfg_p.write_text("{bad json")
-            self.assertEqual(server._wide_slot_ctx_default_env("", 32, 16384, {}, model_path=td), {})
-            # Real XeBit4 dir if present? Covered via synthetic dir above; explicit arch overrides dir.
-            cfg_p.write_text(json.dumps({"model_type": "qwen4_moe"}))
-            self.assertEqual(server._wide_slot_ctx_default_env("llama", 32, 16384, {}, model_path=td), {})
-
-
-
-class ReplicaHealthTest(unittest.TestCase):
-    def setUp(self):
-        self.first, self.second = WidePipe(), WidePipe()
-        self.first.proc.poll.return_value = self.second.proc.poll.return_value = None
-        self.pool = server.ReplicaPool([server.ReplicaWorker(0, "0", self.first, None),
-                                        server.ReplicaWorker(1, "1", self.second, None)])
-        handler = server.make_http_handler(self.pool, None, "mock", "model", ["0", "1"], 0)
-        self.request = handler.__new__(handler)
-        self.request.path = "/health"
-        self.request._json = Mock()
-
-    def health(self):
-        self.request.do_GET()
-        return self.request._json.call_args.args
-
-    def test_health_without_pool_counts_checks_primary_liveness(self):
-        replica = SimpleNamespace(engine=self.first)
-        pool = SimpleNamespace(primary=replica, replicas=[replica], health_summary=lambda: {})
-        handler = server.make_http_handler(pool, None, "native", "model", ["0"], 0)
-        self.request = handler.__new__(handler)
-        self.request.path = "/health"
-        self.request._json = Mock()
-        code, health = self.health()
-        self.assertEqual((code, health["status"]), (200, "ready"))
-        self.first.proc.poll.return_value = 0
-        code, health = self.health()
-        self.assertEqual((code, health["status"]), (503, "error"))
-
-    def test_acquire_skips_clean_exit_and_broken_peer(self):
-        self.first.proc.poll.return_value = 0
-        chosen = self.pool.acquire()
-        self.assertIs(chosen.engine, self.second)
-        self.assertFalse(self.first.ready)
-        self.assertTrue(self.first.broken)
-        self.assertEqual(self.pool.primary.requests_total, 0)
-        self.pool.release(chosen)
-        self.second.broken = True
-        with self.assertRaisesRegex(RuntimeError, "restart"):
-            self.pool.acquire()
-        self.assertEqual(self.health()[0], 503)
-
-    def test_health_detects_failures_even_without_traffic(self):
-        code, health = self.health()
-        self.assertEqual((code, health["status"]), (200, "ready"))
-        self.first.broken = True
-        code, health = self.health()
-        self.assertEqual((code, health["status"]), (200, "degraded"))
-        self.assertEqual([r["ready"] for r in health["replica_status"]], [False, True])
-        self.assertEqual(health["total_slots"], self.second.slots)
-        self.second.proc.poll.return_value = -9
-        code, health = self.health()
-        self.assertEqual((code, health["status"]), (503, "error"))
-        self.assertEqual(health["total_slots"], 0)
-        self.assertFalse(any(r["ready"] for r in health["replica_status"]))
-        with self.assertRaisesRegex(RuntimeError, "restart"):
-            self.pool.acquire()
-
-
-class WideMtpServingTest(unittest.TestCase):
-    def setUp(self):
-        self.worker = WidePipe()
-        with patch.dict(os.environ, {"B70_WIDE_PACK_SLOTS": "0"}):
-            self.sched = server.ContinuousBatchScheduler(self.worker)
-        self.addCleanup(self.sched.close)
-
-    def result(self, req):
-        tokens = []
-        while True:
-            kind, value = req.out_queue.get(timeout=2)
-            if kind == "err":
-                raise value
-            if kind == "done":
-                self.assertEqual(value[1], len(tokens))
-                return tokens, value[0]
-            self.assertEqual(kind, "tok")
-            tokens.append(value)
-
-    def http(self, path, body=None, *, pieces=None, tokenizer=None, status=200,
-             strict_params=False, response_headers=None, chat_template=""):
-        class Tokenizer:
-            def encode(self, text, parse_special=True):
-                return [999] if text.startswith("<|") else list(text.encode())
-
-            def piece_bytes(self, tid):
-                return (pieces or {}).get(tid, bytes([tid]))
-
-        pool = server.ReplicaPool([server.ReplicaWorker(0, "0", self.worker, self.sched)])
-        handler = server.make_http_handler(pool, tokenizer or Tokenizer(), "mock", "fake-model", ["0"], 0,
-                                           strict_params=strict_params, chat_template=chat_template)
-        h = handler.__new__(handler)
-        h.path = path
-        h.wfile = io.BytesIO()
-        h.send_response = Mock()
-        h.send_header = Mock()
-        h.end_headers = Mock()
-        if body is None:
-            h.do_GET()
-        else:
-            raw = json.dumps(body).encode()
-            h.rfile = io.BytesIO(raw)
-            h.headers = {"Content-Length": str(len(raw))}
-            h.do_POST()
-        h.send_response.assert_called_once_with(status)
-        if response_headers is not None:
-            response_headers.update(call.args for call in h.send_header.call_args_list)
-        return h.wfile.getvalue()
-
-    def test_api_show_qwen_fallback_defaults_match_chat_prompt(self):
-        try:
-            import jinja2
-        except ImportError:
-            self.skipTest("jinja2 not installed")
-        messages = [{"role": "user", "content": "Hello"}]
-        for arch in ("qwen4exp", "qwen35", "qwen35moe"):
-            with self.subTest(arch=arch):
-                self.worker.arch = arch
-                template, _ = server.resolve_chat_template(self.worker.model_path, arch)
-                show = json.loads(self.http("/api/show", {}, chat_template=template))
-                rendered = jinja2.Template(show["template"]).render(messages=messages, add_generation_prompt=True)
-                segments, _, _ = server.format_chat_segments(arch, messages, "fake-model")
-                self.assertEqual(rendered, "".join(text for text, _ in segments))
-
-    def test_image_chat_vision_delimiters(self):
-        pic_ids = [9002, 9003]
-        wrapped = [248053, *pic_ids, 248054]
-        markers = {"<|vision_start|>": [248053], "<|vision_end|>": [248054]}
-        tokenizer = Mock(spec=["encode", "piece_bytes"])
-        tokenizer.encode.side_effect = lambda text, parse_special: (
-            markers[text] if parse_special and text in markers else list(text.encode()))
-        tokenizer.piece_bytes.side_effect = lambda tid: bytes([tid])
-        self.worker.ctx = 8192
-        self.worker.capabilities = {"vision": "1"}
-        image = {"type": "image_url", "image_url": {"url": "test-picture"}}
-        body = {"messages": [{"role": "user", "content": [image]}], "max_tokens": 1}
-        for arch, native, expected in (("qwen35", False, wrapped), ("qwen35moe", True, wrapped),
-                                       ("inkling2", False, pic_ids)):
-            decoded = (2, 1, b"\x00" * 6)
-            # Wave-16N: images are fetched/decoded before the image lock; I receives the decoded RGB.
-            with (self.subTest(arch=arch, native=native),
-                  patch.object(server, "_read_image", return_value=decoded) as read,
-                  patch.object(server, "_register_image", return_value=pic_ids) as register,
-                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")) as generate):
-                self.worker.arch = arch
-                self.worker.native_text_chat = arch if native else ""
-                self.worker.encode_native_text_chat = lambda messages, _: (
-                    list(messages[0]["content"][0]["text"].encode()), [])
-                self.http("/v1/chat/completions", body, tokenizer=tokenizer)
-                read.assert_called_once_with("test-picture")
-                register.assert_called_once_with(self.worker, decoded)
-                prompt = generate.call_args.args[0]
-                start = prompt.index(expected[0])
-                self.assertEqual(prompt[start:start + len(expected)], expected)
-                if arch == "inkling2":
-                    self.assertNotIn(248053, prompt)
-                    self.assertNotIn(248054, prompt)
-
-    def test_lfm2_native_chat_follows_template_think(self):
-        # Wave-16C: lfm2 / lfm2moe use the engine's native LFM chat encoder; the LFM2.5 template
-        # always opens <think>, so the request starts inside the reasoning block either way.
-        forced = '{{- "<|im_start|>assistant\\n<think>" -}}'
-        plain = '{{- "<|im_start|>assistant\\n" -}}'
-        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
-        for arch, template, req_extra, expected in (
-            ("lfm2", forced, {}, True),
-            ("lfm2moe", forced, {"chat_template_kwargs": {"enable_thinking": False}}, True),
-            ("lfm2", plain, {}, False),
-            ("lfm2moe", plain, {"chat_template_kwargs": {"enable_thinking": True}}, True),
-        ):
-            seen = []
-
-            def encode(messages, thinking):
-                seen.append(thinking)
-                return [1, 2, 3], []
-
-            with (self.subTest(arch=arch, template=template, req=req_extra),
-                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop"))):
-                self.worker.arch = arch
-                self.worker.native_text_chat = "lfm2"
-                self.worker.encode_native_text_chat = encode
-                self.http("/v1/chat/completions", {**body, **req_extra}, chat_template=template)
-                self.assertEqual(seen, [expected])
-
-    def test_lfm2_chat_requires_native_encoder(self):
-        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
-        for arch, family in (("lfm2", b"LFM2"), ("lfm2moe", b"LFM2"), ("lfm3", b"LFM3")):
-            with self.subTest(arch=arch):
-                self.worker.arch = arch
-                self.worker.native_text_chat = ""
-                self.assertIn(b"native " + family + b" chat encoding",
-                              self.http("/v1/chat/completions", body, status=400))
-
-    def test_lfm2_template_detection_and_ready_family(self):
-        self.assertTrue(server.lfm2_template_opens_think('"<|im_start|>assistant\\n<think>"'))
-        self.assertTrue(server.lfm2_template_opens_think("<|im_start|>assistant\n<think>"))
-        self.assertFalse(server.lfm2_template_opens_think('"<|im_start|>assistant\\n"'))
-        self.assertIn("lfm2", server.NATIVE_TEXT_CHAT_FAMILIES)
-        self.assertEqual(set(server.LFM_NATIVE_ARCHS), {"lfm3", "lfm2", "lfm2moe"})
-
-    def test_gemma4_image_spans_openai_and_ollama(self):
-        self.worker.arch = "gemma4"
-        self.worker.ctx = 8192
-        self.worker.capabilities = {"vision": "1"}
-        # These are the delimiter IDs in the Gemma-4 12B IT GGUF. The chat
-        # template's <|image|> placeholder (258880) is replaced in full.
-        markers = {"<|image>": 255999, "<image|>": 258882, "<|image|>": 258880}
-        tokenizer = Mock(spec=["encode", "piece_bytes"])
-        tokenizer.encode.side_effect = lambda text, parse_special: (
-            [markers[text]] if parse_special and text in markers else list(text.encode()))
-        tokenizer.piece_bytes.side_effect = lambda tid: bytes([tid]) if tid < 256 else b""
-        data = "data:image/png;base64,AQ=="
-        image = {"type": "image_url", "image_url": {"url": data}}
-        text = {"type": "text", "text": "X"}
-        first, second = [300000, 300001], [300002]
-        a, b = [255999, *first, 258882], [255999, *second, 258882]
-        for path, body, expected in (
-            ("/v1/chat/completions",
-             {"messages": [{"role": "user", "content": [image, text, image]}], "max_tokens": 1},
-             [*a, ord("X"), *b]),
-            ("/api/chat",
-             {"messages": [{"role": "user", "content": "X", "images": [data, data]}],
-              "options": {"num_predict": 1}, "stream": False},
-             [*a, *b, ord("X")]),
-        ):
-            pixels = [(1, 1, b"\x01\x02\x03")] * 2
-            with (self.subTest(path=path),
-                  patch.object(server, "_read_image", return_value=pixels[0]) as read,
-                  patch.object(server, "_register_image", side_effect=[first, second]) as register,
-                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")) as generate):
-                self.http(path, body, tokenizer=tokenizer)
-                self.assertEqual([call.args for call in read.call_args_list], [(data,), (data,)])
-                self.assertEqual([call.args for call in register.call_args_list],
-                                 [(self.worker, pixels[0]), (self.worker, pixels[1])])
-                prompt = generate.call_args.args[0]
-                start = prompt.index(a[0])
-                self.assertEqual(prompt[start:start + len(expected)], expected)
-                self.assertEqual(prompt.count(255999), 2)
-                self.assertEqual(prompt.count(258882), 2)
-                self.assertNotIn(258880, prompt)
-
-    def test_gemma4_image_delimiter_errors(self):
-        self.worker.arch = "gemma4"
-        self.worker.ctx = 3
-        tokenizer = Mock(spec=["encode"])
-        tokenizer.encode.side_effect = [[255999], [258882]]
-        with self.assertRaisesRegex(server.ChatRequestError, "context"):
-            server._wrap_vision_ids(tokenizer, self.worker, [300000, 300001])
-        tokenizer.encode.side_effect = [[1, 2], [258882]]
-        with self.assertRaisesRegex(server.ChatRequestError, "single-token"):
-            server._wrap_vision_ids(tokenizer, self.worker, [300000])
-
-    def test_partial_accepts_unequal_budgets_and_per_slot_stop(self):
-        # Slot 0 gets two verified tokens including its stop. Slot 1 accepts only one
-        # on the very same tick and must resume at its own position.
-        self.worker.accept_limit[1] = 1
-        with self.sched._cond:
-            stopped = self.sched.submit([10], 3, [13])
-            limited = self.sched.submit([50], 5, [])
-        self.assertEqual(self.result(stopped), ([11, 12], "stop"))
-        self.assertEqual(self.result(limited), ([51, 52, 53, 54, 55], "length"))
-        self.assertEqual(self.worker.commands, [
-            ("W", [(0, 0, 10), (1, 0, 50)]),
-            ("WM", [(0, 1, 11, 2), (1, 1, 51, 3)]),
-            ("WM", [(1, 2, 52, 3)]),
-            ("WM", [(1, 3, 53, 2)]),
-            ("W", [(1, 4, 54)]),
-        ])
-        self.sched.close()  # account for the last dispatch before inspecting /health
-        health = json.loads(self.http("/health"))
-        replica = health["replica_status"][0]
-        self.assertTrue(health["wide_mtp"])
-        self.assertTrue(replica["wide_mtp"])
-        self.assertEqual(health["mtp"], 2)
-        self.assertEqual(replica["wide_mtp_steps"], 3)
-        self.assertEqual(replica["wide_mtp_rows"], 4)
-        self.assertEqual(replica["wide_mtp_tokens"], 5)
-        for counter in ("wide_mtp_steps", "wide_mtp_rows", "wide_mtp_tokens"):
-            self.assertEqual(health[counter], replica[counter])
-        self.assertEqual(replica["wide_prefill_positions"], 2)
-        self.assertEqual(replica["wide_output_tokens"], 7)
-        self.assertEqual(replica["max_batch_seen"], 2)
-        self.assertFalse(replica["wide_slot_packing"])
-        self.assertEqual(replica["max_wide_slot_id_seen"], 1)
-
-    def test_dflash_slot_range_and_exclusions(self):
-        for slots in (1, 2, 8):
-            server.validate_dflash_args("drafter", 7, 0, slots)
-        for slots in (0, 9):
-            with self.subTest(slots=slots), self.assertRaisesRegex(ValueError, "--slots 1..8"):
-                server.validate_dflash_args("drafter", 7, 0, slots)
-        for mtp, weights in ((1, None), (0, "weights.gguf")):
-            with self.subTest(mtp=mtp, weights=weights), self.assertRaisesRegex(ValueError, "mutually exclusive"):
-                server.validate_dflash_args("drafter", 7, mtp, 2, weights)
-        with self.assertRaisesRegex(ValueError, "--draft requires --slots 1"):
-            server.validate_inkling_args("inkling.gguf", "", "", 7, 0, 2)
-
-    def test_draft_mtp_depth_for_qwen35_and_gemma4(self):
-        # Wave-13A: b70_engine takes --draft <mtp.gguf> with --mtp 0..4 or --spec 1..4 (gemma4 / qwen35).
-        for mtp in (-1, 0, 1, 2, 3, 4):
-            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", None, mtp, 1)
-        for spec in (1, 2, 3, 4):
-            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", spec, -1, 1)
-            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", spec, 0, 1)
-        with self.assertRaisesRegex(ValueError, "expected 0..4"):
-            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", None, 5, 1)
-        with self.assertRaisesRegex(ValueError, "pass only one"):
-            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", 3, 2, 1)
-        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
-            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "Qwen4-DFlash2", None, 2, 1)
-        with self.assertRaisesRegex(ValueError, "--draft requires --slots 1"):
-            server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", None, 2, 2)
-        server.validate_draft_arch("mtp-Qwen3.8-27B-Q8_0.gguf", "qwen35")
-        server.validate_draft_arch("dense-nextn.gguf", "qwen35moe")
-        for arch in ("deepseek2", "glm4moelite"):
-            with self.subTest(arch=arch), self.assertRaisesRegex(ValueError, "--draft"):
-                server.validate_draft_arch("dense-nextn.gguf", arch)
-        server.validate_draft_arch("gemma-4-26B-A4B-it-Q4_0-MTP.gguf", "gemma4")
-
-    def test_deepseek41_dspark_draft(self):
-        # Wave-17J: deepseek41 takes --draft <dspark.gguf> [--spec 1..5]; b70_engine checks the 1..5 range.
-        server.validate_draft_arch("dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "deepseek41")
-        for spec in (None, 1, 3, 5):
-            with self.subTest(spec=spec):
-                server.validate_inkling_args("dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "", "", spec, 0, 1)
-        with self.assertRaisesRegex(ValueError, "--draft requires --slots 1"):
-            server.validate_inkling_args("dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "", "", 5, 0, 2)
-        self.assertIn("deepseek41", server.DRAFT_ARCHS)
-        with self.assertRaisesRegex(ValueError, "DeepSeek-V4.1"):
-            server.validate_draft_arch("dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "deepseek2")
-        # @@READY reports mtp=<k> spec=dspark; the Ready line names the method and depth.
-        self.assertEqual(server.spec_label("dspark", 5), "dspark(k=5)")
-        self.assertEqual(server.spec_label("dspark", 3, dflash_spec=3), "dspark(k=3)")
-        self.assertEqual(server.spec_label("dflash2", 7, dflash_spec=7), "dflash2(k=7)")
-        self.assertEqual(server.spec_label("lookup", 4), "lookup(k=4)")
-        self.assertEqual(server.spec_label("mtp", 3, True), "3+adaptive")
-        self.assertEqual(server.spec_label("none", 0), "0")
-
-    def test_draft_mtp_and_spec_reach_the_engine_command(self):
-        # The spawn path forwards --draft with --mtp (or --spec) unchanged; b70_engine validates the arch range.
-        for kwargs, flag, value in (({"mtp": 2, "dflash_spec": None}, "--mtp", "2"),
-                                    ({"mtp": -1, "dflash_spec": 3}, "--spec", "3")):
-            captured = {}
-
-            def fake_popen(cmd, **_kw):
-                captured["cmd"] = list(cmd)
-                return Mock(stdin=Mock(fileno=lambda: 0), stdout=Mock(fileno=lambda: 1), poll=lambda: None)
-
-            with (self.subTest(flag=flag),
-                  patch.object(server.subprocess, "Popen", side_effect=fake_popen),
-                  patch.object(server.EngineWorker, "_wait_until_ready", return_value=None)):
-                server.EngineWorker("/bin/b70_engine", None, 0, "0,1", "/tmp/Qwen3.8-27B-Q4_K_M.gguf", 4096, "f16",
-                                    draft="/tmp/mtp-Qwen3.8-27B-Q8_0.gguf", **kwargs)
-                cmd = captured["cmd"]
-                self.assertEqual(cmd[cmd.index("--draft") + 1], "/tmp/mtp-Qwen3.8-27B-Q8_0.gguf")
-                self.assertEqual(cmd[cmd.index(flag) + 1], value)
-        with (patch.object(server.subprocess, "Popen") as popen,
-              self.assertRaisesRegex(ValueError, "pass only one")):
-            server.EngineWorker("/bin/b70_engine", None, 0, "0,1", "/tmp/m.gguf", 4096, "f16",
-                                draft="/tmp/mtp.gguf", mtp=2, dflash_spec=3)
-        popen.assert_not_called()
-
-    def test_dflash_wm_uses_spec_depth_and_remaining_budget(self):
-        # The WM capability and --spec suffice even if the engine reports zero blk.40 depth.
-        worker = WidePipe(mtp=0, dflash_spec=5)
-        sched = server.ContinuousBatchScheduler(worker)
-        self.addCleanup(sched.close)
-        with sched._cond:
-            first = sched.submit([10], 8, [])
-            second = sched.submit([50], 4, [])
-        self.assertEqual(self.result(first), (list(range(11, 19)), "length"))
-        self.assertEqual(self.result(second), ([51, 52, 53, 54], "length"))
-        self.assertEqual(worker.commands, [
-            ("W", [(0, 0, 10), (1, 0, 50)]),
-            ("WM", [(0, 1, 11, 6), (1, 1, 51, 3)]),
-            ("W", [(0, 7, 17)]),
-        ])
-        self.assertEqual(worker.spec_kind, "dflash2")
-        self.assertFalse(WidePipe(mtp=5, dflash_spec=5, advertised=False).wide_mtp)
-
-    def test_dflash_hints_only_long_prompts_before_first_w(self):
-        worker = WidePipe(mtp=3, dflash_spec=3, prefill_window=2)
-        sched = server.ContinuousBatchScheduler(worker)
-        self.addCleanup(sched.close)
-        with sched._cond:
-            long = sched.submit([10, 11, 12], 1, [])
-            short = sched.submit([50, 51], 1, [])
-        self.assertEqual(self.result(long), ([13], "length"))
-        self.assertEqual(self.result(short), ([52], "length"))
-        self.assertEqual(worker.commands[0], ("O", ["wide_prefill_end_0", "3"]))
-        self.assertEqual([cmd for cmd, _ in worker.commands], ["O", "W", "W", "W"])
-
-    def test_strict_wide_dflash_rejects_sampling_before_tokenization(self):
-        self.sched.close()
-        self.worker = WidePipe(mtp=3, dflash_spec=3)
-        self.sched = server.ContinuousBatchScheduler(self.worker)
-        self.addCleanup(self.sched.close)
-        tokenizer = Mock()
-        for path, body in (
-            ("/v1/completions", {"prompt": "Hi"}),
-            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}], "stream": True}),
-        ):
-            with self.subTest(path=path):
-                raw = self.http(path, dict(body, temperature=0.7, top_p=0.95, seed=0),
-                                tokenizer=tokenizer, status=400, strict_params=True)
-                error = json.loads(raw)["error"]
-                self.assertEqual(error["type"], "invalid_request_error")
-                self.assertIn("temperature, top_p, seed", error["message"])
-        tokenizer.encode.assert_not_called()
-        self.assertEqual(self.worker.commands, [])
-        headers = {}
-        raw = self.http("/v1/completions", {"prompt": "@", "temperature": 0.7, "max_tokens": 3},
-                        response_headers=headers)
-        self.assertIn("X-Arcane-Warning", headers)
-        self.assertEqual(json.loads(raw)["choices"][0]["text"], "ABC")
-
-    def test_sampling_warnings_for_json_and_sse_on_both_endpoints(self):
-        params = dict(temperature=0.7, top_p=0.95, top_k=40, min_p=0.1,
-                      repetition_penalty=1.01, presence_penalty=-0.1, frequency_penalty=0.2, seed=0)
-        warning = "non-greedy sampling parameters ignored (engine sampling=0): " + ", ".join(params)
-        tokenizer = Mock(spec=["encode", "piece_bytes"])
-        tokenizer.encode.return_value = [65]
-        tokenizer.piece_bytes.return_value = b"B"
-        for path, prompt in (
-            ("/v1/completions", {"prompt": "A"}),
-            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "A"}]}),
-        ):
-            for stream in (False, True):
-                with self.subTest(path=path, stream=stream):
-                    headers = {}
-                    raw = self.http(path, dict(prompt, **params, stream=stream, max_tokens=1),
-                                    response_headers=headers, tokenizer=tokenizer)
-                    self.assertEqual(headers.get("X-Arcane-Warning"), warning)
-                    if stream:
-                        self.assertTrue(raw.endswith(b"data: [DONE]\n\n"))
-                    else:
-                        self.assertEqual(json.loads(raw)["usage"]["completion_tokens"], 1)
-
-    def test_no_warning_for_neutral_params_or_sampling_capable_worker(self):
-        neutral = dict(temperature=0, top_p=1, top_k=0, min_p=0, repetition_penalty=1,
-                       presence_penalty=0, frequency_penalty=0, seed=17)
-        for supports_sampling, params in ((False, neutral), (True, dict(temperature=0.7, seed=3))):
-            with self.subTest(supports_sampling=supports_sampling):
-                with patch.object(self.worker, "_readline_bytes", side_effect=[
-                    f"@@CAP sampling={int(supports_sampling)}\n".encode(),
-                    b"@@READY arch=qwen4exp wide_mtp=1\n",
-                ]):
-                    self.worker._wait_until_ready()
-                headers = {}
-                raw = self.http("/v1/completions", dict(prompt="@", max_tokens=1, **params),
-                                strict_params=True, response_headers=headers)
-                self.assertNotIn("X-Arcane-Warning", headers)
-                self.assertEqual(json.loads(raw)["choices"][0]["text"], "A")
-
-    def test_each_non_greedy_setting_triggers_independently(self):
-        for name, value in (("temperature", 0.1), ("top_p", 0.5), ("top_k", 1),
-                            ("min_p", 0.2), ("repetition_penalty", 0.9),
-                            ("presence_penalty", -1), ("frequency_penalty", 1)):
-            with self.subTest(name=name):
-                self.assertEqual(server._non_greedy_params({name: value}), [name])
-                self.assertEqual(server._non_greedy_params({name: value, "seed": 0}), [name, "seed"])
-        self.assertEqual(server._non_greedy_params({"temperature": None, "seed": 0}), [])
-
-    def test_strict_params_flag_is_opt_in(self):
-        parser = server.build_arg_parser()
-        required = ["--engine-bin", "engine", "--model", "model"]
-        self.assertFalse(parser.parse_args(required).strict_params)
-        self.assertTrue(parser.parse_args([*required, "--strict-params"]).strict_params)
-
-    def test_stop_in_middle_of_verified_row_drops_suffix_and_reuses_slot(self):
-        with self.sched._cond:
-            first = self.sched.submit([10], 8, [13])
-            peer = self.sched.submit([50], 4, [])
-            next_req = self.sched.submit([70], 2, [])
-        self.assertEqual(self.result(first), ([11, 12], "stop"))
-        self.assertEqual(self.result(peer), ([51, 52, 53, 54], "length"))
-        self.assertEqual(self.result(next_req), ([71, 72], "length"))
-        self.assertEqual(next_req.slot, first.slot)
-        self.assertIn(("W", [(first.slot, 0, 70)]), self.worker.commands)
-
-    def test_prefill_and_context_boundary_use_plain_w(self):
-        self.worker.ctx = 4
-        with self.sched._cond:
-            first = self.sched.submit([1, 2, 3], 20, [])
-            peer = self.sched.submit([50], 20, [])
-        self.assertEqual(self.result(first), ([4, 5], "length"))
-        self.assertEqual(self.result(peer), ([51, 52, 53, 54], "length"))
-        for cmd, rows in self.worker.commands:
-            for slot, pos, _tok, *cap in rows:
-                self.assertLess(pos, self.worker.ctx)
-                if slot == first.slot:
-                    self.assertEqual(cmd, "W")
-                if cap:
-                    self.assertLessEqual(cap[0], self.worker.ctx - pos)
-
-    def test_cancel_in_flight_keeps_peer_and_reclaims_slot(self):
-        cancelled = threading.Event()
-        self.worker.on_wm = cancelled.set
-        with self.sched._cond:
-            interrupted = self.sched.submit([10], 7, [], cancel_event=cancelled)
-            peer = self.sched.submit([50], 4, [])
-            next_req = self.sched.submit([70], 1, [])
-        self.assertEqual(self.result(peer), ([51, 52, 53, 54], "length"))
-        self.assertEqual(self.result(next_req), ([71], "length"))
-        self.assertTrue(cancelled.is_set())
-        self.assertEqual(interrupted.out_queue.get(timeout=2), ("tok", 11))
-        kind, error = interrupted.out_queue.get(timeout=2)
-        self.assertEqual(kind, "err")
-        self.assertIsInstance(error, concurrent.futures.CancelledError)
-        self.assertTrue(interrupted.out_queue.empty())
-        self.assertEqual(next_req.slot, interrupted.slot)
-
-    def test_disabled_wide_mtp_uses_w(self):
-        for options in ({"advertised": False}, {"mtp": 0}):
-            with self.subTest(options=options):
-                worker = WidePipe(**options)
-                sched = server.ContinuousBatchScheduler(worker)
-                try:
-                    self.assertEqual(self.result(sched.submit([40], 4, [])), ([41, 42, 43, 44], "length"))
-                    self.assertEqual([cmd for cmd, _ in worker.commands], ["W"] * 4)
-                finally:
-                    sched.close()
-
-    def test_legacy_ready_reports_effective_depth(self):
-        self.assertTrue(WidePipe(advertised=None, mtp=2).wide_mtp)
-        self.assertFalse(WidePipe(advertised=None, mtp=0).wide_mtp)
-
-    def test_explicit_unsupported_reply_falls_back_at_same_position(self):
-        self.worker.on_wm = lambda: b"@@ERR no_wide_mtp\n"
-        self.assertEqual(self.result(self.sched.submit([40], 4, [])), ([41, 42, 43, 44], "length"))
-        self.assertEqual(self.worker.commands, [
-            ("W", [(0, 0, 40)]),
-            ("WM", [(0, 1, 41, 3)]),
-            ("W", [(0, 1, 41)]), ("W", [(0, 2, 42)]), ("W", [(0, 3, 43)]),
-        ])
-
-    def test_rejects_bad_wm_responses(self):
-        for reply in (b"@@WTOK 1 2 0.1", b"@@WMTOK 2 0.1", b"@@WMTOK 2, 5 0.1",
-                      b"@@WMTOK 1,2,3 4 0.1", b"@@WMTOK -1 3 0.1",
-                      b"@@WMTOK 1 2,3", b"@@ERR needs_reset"):
-            with self.subTest(reply=reply):
-                self.worker.on_wm = lambda: reply
-                with self.assertRaises(RuntimeError):
-                    self.worker.wide_mtp_step([(0, 1, 10, 2), (1, 2, 40, 2)])
-                self.assertTrue(self.worker.wide_mtp)
-
-    def test_failed_wm_fails_other_active_slots_before_reuse(self):
-        self.worker.on_wm = lambda: b"@@ERR failed WM: synthetic error"
-        with self.sched._cond:
-            decode = self.sched.submit([10], 7, [])
-            prefill = self.sched.submit([20, 21, 22], 4, [])
-        for req in (decode, prefill):
-            with self.assertRaisesRegex(RuntimeError, "synthetic error"):
-                self.result(req)
-        self.assertEqual(self.result(self.sched.submit([70], 1, [])), ([71], "length"))
-        commands = [cmd for cmd, _ in self.worker.commands]
-        self.assertEqual(commands[commands.index("WM"):], ["WM", "R", "W"])
-
-    def test_streams_all_verified_tokens_and_stops_across_pieces(self):
-        for stop, expected, reason in ((None, "ABCD", "length"), (["CD"], "AB", "stop")):
-            with self.subTest(stop=stop):
-                body = {"prompt": "@", "stream": True, "max_tokens": 4}
-                if stop:
-                    body["stop"] = stop
-                raw = self.http("/v1/completions", body)
-                frames = [line.removeprefix(b"data: ") for line in raw.splitlines() if line]
-                self.assertEqual(frames.pop(), b"[DONE]")
-                choices = [json.loads(frame)["choices"][0] for frame in frames]
-                self.assertEqual("".join(c["text"] for c in choices), expected)
-                if stop is None:
-                    self.assertEqual([c["text"] for c in choices[:-1]], list(expected))
-                self.assertEqual(choices[-1]["finish_reason"], reason)
-        self.assertEqual(sum(cmd == "WM" for cmd, _ in self.worker.commands), 2)
-
-    def test_nonstream_stop_inside_token_and_zero_budget(self):
-        body = {"prompt": "@", "max_tokens": 8, "stop": "CD"}
-        raw = self.http("/v1/completions", body, pieces={66: b"bC", 67: b"Dtail"})
-        choice = json.loads(raw)["choices"][0]
-        self.assertEqual((choice["text"], choice["finish_reason"]), ("Ab", "stop"))
-        self.assertIn("WM", [cmd for cmd, _ in self.worker.commands])
-        self.worker.commands.clear()
-        raw = self.http("/v1/completions", {"prompt": "@", "max_tokens": 0})
-        obj = json.loads(raw)
-        self.assertEqual(obj["choices"][0]["text"], "")
-        self.assertEqual(obj["choices"][0]["finish_reason"], "length")
-        self.assertEqual(obj["usage"]["completion_tokens"], 0)
-        self.assertEqual(self.worker.commands, [])
-
-    def test_http_stop_token_ids_drop_verified_suffix(self):
-        raw = self.http("/v1/completions", {"prompt": "@", "max_tokens": 4, "stop_token_ids": [67]})
-        obj = json.loads(raw)
-        self.assertEqual(obj["choices"][0]["text"], "AB")
-        self.assertEqual(obj["choices"][0]["finish_reason"], "stop")
-        self.assertEqual(obj["usage"]["completion_tokens"], 2)
-
-
-class WideMaskAndChunkTest(unittest.TestCase):
-    """Wave-14A (#128): WN zero-demand head skip, WC one-slot prompt chunks, legacy fallback."""
-
-    def scheduler(self, worker, env=None):
-        with patch.dict(os.environ, {"B70_WIDE_PACK_SLOTS": "0", **(env or {})}):
-            for key in ("B70_WIDE_MAX_LEADER_STREAK", "B70_WIDE_PREFILL_CHUNK",
-                        "B70_WIDE_PREFILL_BURST_CHUNK"):
-                if key not in (env or {}):
-                    os.environ.pop(key, None)
-            sched = server.ContinuousBatchScheduler(worker)
-        self.addCleanup(sched.close)
-        return sched
-
-    def result(self, req):
-        return WideMtpServingTest.result(self, req)
-
-    def test_sampled_sequence_resets_before_first_greedy_wide_command(self):
-        sampling = server._sampling_command({"temperature": 0.7, "seed": 3})
-        for chunk, budget, wide in ((0, 3, ["WN", "WN", "WM"]), (1, 1, ["WC"])):
-            with self.subTest(chunk=chunk):
-                worker = WidePipe(caps=f"sampling=1 wide_mask=1 slot_chunk={chunk}")
-                sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "64"})
-                sampled = sched.submit([10], 1, [], sampling=sampling)
-                self.assertEqual(sampled.out_queue.get(timeout=2)[0], "prefill")
-                self.assertEqual(self.result(sampled), ([11], "length"))
-                self.assertGreater(worker.cur_pos, 0)
-
-                greedy = sched.submit([20, 21], budget, [])
-                self.assertEqual(self.result(greedy), (list(range(22, 22 + budget)), "length"))
-                sched.close()  # Wait for the final telemetry update.
-                self.assertEqual([cmd for cmd, _ in worker.commands],
-                                 ["R", "S", "F", "G2", "R", "S", *wide])
-                self.assertEqual(worker.commands[5], ("S", ["reset"]))
-                self.assertEqual(sched.stats()["max_batch_seen"], 1)
-
-    def test_wn_marks_only_final_prompt_and_decode_rows(self):
-        worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=0")
-        sched = self.scheduler(worker)
-        self.assertEqual(self.result(sched.submit([1, 2, 3], 2, [])), ([4, 5], "length"))
-        self.assertEqual(worker.commands, [
-            ("WN", [(0, 0, 1, 0)]), ("WN", [(0, 1, 2, 0)]), ("WN", [(0, 2, 3, 1)]), ("WN", [(0, 3, 4, 1)]),
-        ])
-        self.assertTrue(sched.stats()["wide_mask"])
-        self.assertEqual(sched.stats()["wide_chunk_steps"], 0)
-
-    def test_wn_mixed_rows_keep_decoder_tokens(self):
-        worker = WidePipe(mtp=0, caps="wide_mask=1")
-        sched = self.scheduler(worker)
-        with sched._cond:
-            decode = sched.submit([10], 4, [])
-            prefill = sched.submit([20, 21, 22], 2, [])
-        self.assertEqual(self.result(decode), ([11, 12, 13, 14], "length"))
-        self.assertEqual(self.result(prefill), ([23, 24], "length"))
-        mixed = [rows for cmd, rows in worker.commands if cmd == "WN" and len(rows) == 2]
-        self.assertTrue(mixed)
-        first = mixed[0]
-        self.assertEqual(first[0][3], 1)                 # slot 0 prompt [10] is final -> need 1
-        self.assertEqual(first[1], (prefill.slot, 0, 20, 0))
-        self.assertEqual({cmd for cmd, _ in worker.commands}, {"WN"})
-
-    def test_wc_chunks_interleave_with_live_decoder(self):
-        worker = WidePipe(mtp=2, caps="wide_mask=1 slot_chunk=1")
-        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "3"})
-        long_prompt = list(range(100, 108))                # 8 prompt tokens
-        with sched._cond:
-            decode = sched.submit([50], 9, [])
-            prefill = sched.submit(long_prompt, 2, [])
-        self.assertEqual(self.result(decode), (list(range(51, 60)), "length"))
-        self.assertEqual(self.result(prefill), ([108, 109], "length"))
-        chunks = [rows for cmd, rows in worker.commands if cmd == "WC"]
-        # 3 + 3 rows by WC, then fewer than two prompt tokens left: the last two go through WC final / WN.
-        self.assertEqual([(s, p, len(t)) for s, p, _, t in chunks][:2], [(prefill.slot, 0, 3), (prefill.slot, 3, 3)])
-        fed = [tok for _, _, _, toks in chunks for tok in toks]
-        self.assertEqual(fed, long_prompt[:len(fed)])
-        for slot, pos0, need, toks in chunks:
-            self.assertEqual(need, int(pos0 + len(toks) == len(long_prompt)))
-        # The decoder kept moving between the prompt chunks.
-        order = [cmd for cmd, _ in worker.commands]
-        first_wc, second_wc = [i for i, cmd in enumerate(order) if cmd == "WC"][:2]
-        self.assertIn("WM", order[first_wc + 1:second_wc])
-        stats = sched.stats()
-        self.assertGreaterEqual(stats["wide_chunk_steps"], 2)
-        self.assertEqual(stats["wide_prefill_positions"], len(long_prompt) + 1)
-
-    def test_wc_final_chunk_emits_first_token_and_honours_stop(self):
-        worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
-        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "64"})
-        self.assertEqual(self.result(sched.submit([5, 6, 7, 8], 3, [])), ([9, 10, 11], "length"))
-        self.assertEqual(worker.commands[0], ("WC", (0, 0, 1, [5, 6, 7, 8])))
-        self.assertEqual([cmd for cmd, _ in worker.commands[1:]], ["WN", "WN"])
-        stopped = sched.submit([5, 6, 7, 8], 3, [9])
-        self.assertEqual(self.result(stopped), ([], "stop"))
-
-    def test_chunk_disabled_or_unadvertised_falls_back(self):
-        cases = (
-            ({"caps": "wide_mask=1 slot_chunk=1"}, {"B70_WIDE_PREFILL_CHUNK": "0"}, {"WN"}),
-            ({"caps": "wide_mask=1 slot_chunk=0"}, {}, {"WN"}),
-            ({"caps": "sampling=0"}, {}, {"W"}),
-            ({}, {}, {"W"}),
-        )
-        for options, env, expected in cases:
-            with self.subTest(options=options, env=env):
-                worker = WidePipe(mtp=0, **options)
-                sched = self.scheduler(worker, env)
-                self.assertEqual(self.result(sched.submit([1, 2, 3, 4], 2, [])), ([5, 6], "length"))
-                self.assertEqual({cmd for cmd, _ in worker.commands}, expected)
-
-    def test_rejects_bad_wn_and_wc_replies(self):
-        worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
-        for reply in (b"@@WTOK 1 0.1", b"@@WOK 1,2 0.1", b"@@WOK -1 0.1", b"@@WOK 1", b"@@WOK x 0.1",
-                      b"@@ERR needs_reset"):
-            with self.subTest(reply=reply):
-                worker.on_wide = lambda _cmd, r=reply: r
-                with self.assertRaises(RuntimeError):
-                    worker.wide_step_masked([(0, 3, 10, 1)])
-        for reply in (b"@@WCOK -1 0.1", b"@@WCOK 5", b"@@WOK 5 0.1", b"@@WCOK -2 0.1", b"@@ERR no_slot_chunk"):
-            with self.subTest(reply=reply):
-                worker.on_wide = lambda _cmd, r=reply: r
-                with self.assertRaises(RuntimeError):
-                    worker.wide_chunk_step(0, 0, [1, 2], True)
-        worker.on_wide = lambda _cmd: b"@@WCOK -1 0.1\n"
-        self.assertEqual(worker.wide_chunk_step(0, 0, [1, 2], False), -1)
-        worker.on_wide = lambda _cmd: b"@@WOK -1,7 0.1\n"
-        self.assertEqual(worker.wide_step_masked([(0, 3, 10, 0), (1, 0, 6, 1)]), [-1, 7])
-
-    def test_failed_chunk_fails_all_active_slots_and_resets(self):
-        worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
-        worker.on_wide = lambda cmd: b"@@ERR failed WC: synthetic\n" if cmd == "WC" else None
-        sched = self.scheduler(worker)
-        with self.assertRaisesRegex(RuntimeError, "synthetic"):
-            self.result(sched.submit([1, 2, 3], 2, []))
-        self.assertIn(("R", []), worker.commands)
-        worker.on_wide = None
-        self.assertEqual(self.result(sched.submit([70], 1, [])), ([71], "length"))
-
-    def test_other_arch_wc_default_chunk_is_256(self):
-        worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
-        worker.arch = "gemma4"
-        sched = self.scheduler(worker, {})
-        self.assertEqual(sched._prefill_chunk, 256)
-        self.assertEqual(sched.stats()["wide_prefill_chunk"], 256)
-        self.assertTrue(sched._chunk_only_prefill)
-        self.assertFalse(sched.wide_cache_enabled)
-
-    def drain_wide_cache(self, req):
-        toks, prefills = [], []
-        while True:
-            kind, payload = req.out_queue.get(timeout=5)
-            if kind == "prefill":
-                prefills.append(payload)
-            elif kind == "tok":
-                toks.append(payload)
-            elif kind == "done":
-                return toks, payload[0], prefills
-            else:
-                raise payload
-
-    def test_wide_cache_default_streak_reaches_15_chunk_lcp_before_follower_wr(self):
-        worker = WidePipe(mtp=0, ctx=8192, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
-        worker._wide_prefix_cache = {}
-        worker._wide_slot_hist = {}
-        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "512"})
-        shared = list(range(7285))
-        with sched._cond:
-            leader = sched.submit(shared + [10] * 32, 1, [])
-            follower = sched.submit(shared + [20] * 32, 1, [])
-        self.assertEqual(self.drain_wide_cache(leader), ([11], "length", [0]))
-        self.assertEqual(self.drain_wide_cache(follower), ([21], "length", [7285]))
-        follower_wr = next(i for i, (cmd, p) in enumerate(worker.commands) if cmd == "WR" and p[0] == 1)
-        chunks = [(p[0], p[1], len(p[3])) for cmd, p in worker.commands[:follower_wr] if cmd == "WC"]
-        self.assertEqual(chunks, [(0, pos, min(512, 7285 - pos)) for pos in range(0, 7285, 512)])
-
-    def test_wide_cache_streak_yields_to_unrelated_prefill(self):
-        worker = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
-        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "64", "B70_WIDE_MAX_LEADER_STREAK": "2"})
-        shared = list(range(640))
-        with sched._cond:
-            leader = sched.submit(shared + [10] * 32, 1, [])
-            unrelated = sched.submit([20] * 672, 1, [])
-            # The waiting peer supplies the leader's LCP hint while both slots are busy.
-            peer = sched.submit(shared + [30] * 32, 1, [])
-        for req, token in ((leader, 11), (unrelated, 21), (peer, 31)):
-            self.assertEqual(self.drain_wide_cache(req)[0], [token])
-        chunks = [(p[0], p[1]) for cmd, p in worker.commands if cmd == "WC"]
-        # Initial round-robin chunk, two priority chunks, then slot 1 gets a turn.
-        self.assertEqual(chunks[:4], [(0, 0), (0, 64), (0, 128), (1, 0)])
-
-    def test_wide_cache_streak_env(self):
-        for raw, expected in ((None, 32), ("", 32), ("bad", 32), ("-4", 1), ("0", 1), ("2", 2), ("65", 64)):
-            with self.subTest(raw=raw):
-                env = {} if raw is None else {"B70_WIDE_MAX_LEADER_STREAK": raw}
-                self.assertEqual(self.scheduler(WidePipe(), env)._max_leader_streak, expected)
-
-    def test_wide_cache_leader_first_lcp_and_clamp(self):
-        worker = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
-        worker._wide_prefix_cache = {}
-        worker._wide_slot_hist = {}
-        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "256"})
-        self.assertTrue(sched.wide_cache_enabled)
-        shared = list(range(10, 610))          # 600-token shared prefix
-        p1 = shared + list(range(1000, 1040))  # 640 tokens
-        p2 = shared + list(range(2000, 2040))  # 640 tokens
-        with sched._cond:
-            r1 = sched.submit(p1, 2, [])
-            r2 = sched.submit(p2, 2, [])
-
-        toks1, reason1, pf1 = self.drain_wide_cache(r1)
-        toks2, reason2, pf2 = self.drain_wide_cache(r2)
-        self.assertEqual((toks1, reason1, pf1), ([1040, 1041], "length", [0]))
-        self.assertEqual((toks2, reason2, pf2), ([2040, 2041], "length", [600]))
-        wr_cmds = [payload for cmd, payload in worker.commands if cmd == "WR"]
-        wc_cmds = [payload for cmd, payload in worker.commands if cmd == "WC"]
-        self.assertEqual(len(wr_cmds), 2)
-        self.assertEqual(wr_cmds[0][1], 600)
-        # Leader (slot 0) must finish 256 + 256 + 88 (clamped to 600!) before slot 1 runs WR.
-        first_wr2 = [i for i, (cmd, _) in enumerate(worker.commands) if cmd == "WR"][1]
-        leader_chunks_before_wr2 = [
-            payload for cmd, payload in worker.commands[:first_wr2]
-            if cmd == "WC" and payload[0] == wr_cmds[0][0]
-        ]
-        self.assertEqual([(p[1], len(p[3])) for p in leader_chunks_before_wr2], [(0, 256), (256, 256), (512, 88)])
-        # Follower (slot 1) starts at restored pos=600 with only the 40-token tail.
-        follower_chunks = [p for p in wc_cmds if p[0] == wr_cmds[1][0]]
-        self.assertEqual([(p[1], len(p[3])) for p in follower_chunks], [(600, 40)])
-        self.assertEqual(sched.stats()["wide_cache_restored_tokens"], 600)
-        self.assertNotIn("WN", [cmd for cmd, _ in worker.commands[:first_wr2]])
-
-        # Verify malformed @@WROK replies fail cleanly.
-        for bad in (b"@@WROK 1 0.1", b"@@WROK 5 0 0.1", b"@@WROK 0 5 0.1", b"@@WROK 2 2 0.1",
-                    b"@@WROK 0 1 -0.5", b"@@WROK 0 1 nan", b"@@ERR no_wide_cache"):
-            with self.subTest(reply=bad):
-                worker.on_wide = lambda _cmd, r=bad: r
-                with self.assertRaises(RuntimeError):
-                    worker.wide_restore_prefix(0, [1, 2, 3, 4], 0)
-
-    def test_wide_cache_one_token_prompt_and_chunk_only_toggle(self):
-        worker = WidePipe(mtp=0, ctx=64, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
-        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_CHUNK": "4"})
-        events = []
-        r = sched.submit([7], 2, [])
-        seen = []
-        while True:
-            kind, payload = r.out_queue.get(timeout=2)
-            events.append((kind, payload))
-            if kind == "tok":
-                seen.append(payload)
-            elif kind == "done":
+            if not closed:
+                raise ValueError("unterminated parameter block")
+            stops = [i for i in (following.start() if following else -1, body.find("</function>", start)) if i >= 0]
+            pos = min(stops) if stops else len(body)
+            value = body[start:pos]
+        args[key] = _xml_parameter_value(value, params.get(key) if isinstance(params, dict) else None)
+
+
+def _chatml_calls(body: str, schemas: dict | None = None, closed: bool = True) -> list:
+    """Decode a chatml_qwen <tool_call> body: any sequence of Hermes JSON payloads and
+    <function=name> blocks. A stray repeated <tool_call>/</tool_call> marker between
+    whole calls is markup, not content, and is skipped."""
+    items: list = []
+    pos = 0
+    while True:
+        pos = _skip_space(body, pos)
+        if pos == len(body):
+            return items
+        for marker in ("<tool_call>", "</tool_call>"):
+            if body.startswith(marker, pos):
+                pos += len(marker)
                 break
-        self.assertEqual(seen, [8, 9])
-        self.assertIn(("prefill", 0), events)
-        self.assertNotIn("WR", [cmd for cmd, _ in worker.commands])
+        else:
+            if body.startswith("<function=", pos):
+                call, pos = _xml_function_call(body, pos, schemas, closed)
+                items.append(call)
+                continue
+            value, pos = _JSON_DECODER.raw_decode(body, pos)
+            if isinstance(value, dict) and "tool_calls" in value:
+                value = value["tool_calls"]
+            items.extend(value if isinstance(value, list) else [value])
 
-        # Verify ReplicaWorker skips eager on_prefill(0) when scheduler has wide_cache_enabled=True
-        rep = server.ReplicaWorker(0, "0", worker, sched)
-        got_prefill = []
-        with patch.object(sched, "generate_with_reason", return_value=(1, "length")):
-            rep.generate_with_reason([1, 2, 3], 1, [], lambda _t: None, on_prefill=got_prefill.append)
-        self.assertEqual(got_prefill, [])
 
-        # B70_WIDE_PREFILL_CHUNK_ONLY=0 disables chunk-only mode when wide_cache is off.
-        worker2 = WidePipe(mtp=0, ctx=64, caps="wide_mask=1 slot_chunk=1")
-        sched2 = self.scheduler(worker2, {"B70_WIDE_PREFILL_CHUNK": "3", "B70_WIDE_PREFILL_CHUNK_ONLY": "0"})
-        self.assertFalse(sched2._chunk_only_prefill)
-        self.assertFalse(sched2.wide_cache_enabled)
+_DSML_INVOKE_HEAD = re.compile(re.escape(_DSML_INVOKE[0]) + r'([^"<>\s]+)">')
+_DSML_PARAMETER_HEAD = re.compile(re.escape(_DSML_PARAMETER[0]) + r'([^"]+)"(?: string="(true|false)")?>')
 
-    def test_qwen4_and_deepseek_default_chunk_and_override(self):
-        for arch, default in (("qwen4exp", 512), ("deepseek41", 512)):
-            worker = WidePipe(mtp=0, ctx=1024, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
-            worker.arch = arch
-            for raw, expected in ((None, default), ("bad", default), ("256", 256), ("512", 512), ("0", 0)):
-                with self.subTest(arch=arch, raw=raw):
-                    env = {} if raw is None else {"B70_WIDE_PREFILL_CHUNK": raw}
-                    self.assertEqual(self.scheduler(worker, env)._prefill_chunk, expected)
 
-    def test_wide_cache_late_peers_elect_leader_before_revisiting_checked_slots(self):
-        self.check_late_peers({}, 512)
+def _dsml_parameter_value(raw: str, string: str | None, schema: Any = None) -> Any:
+    """Decode one DSML parameter body as chat_template.jinja wrote it.
 
-    def test_burst_chunk_qwen4exp_optin_decoder_drop_and_cancel_ignore(self):
-        worker = WidePipe(mtp=0, ctx=32768, caps="wide_mask=1 slot_chunk=1")
-        worker.arch = "qwen4exp"
-        decoder = server._BatchRequest([1, 2], 50, set(), slot=1)
-        decoder.phase = "decode"
+    string="true": the literal text, byte for byte. string="false": one complete, finite JSON value (numbers,
+    booleans, null, arrays, objects); text that is not one stays a string rather than failing the call. A parameter
+    without the attribute follows the declared schema like a <parameter=...> body.
+    """
+    if string == "true":
+        return raw
+    if string is None:
+        return _xml_parameter_value(raw, schema)
+    try:
+        value = json.loads(raw, parse_constant=_reject_json_constant)
+        json.dumps(value, allow_nan=False)  # 1e999 decodes to inf
+    except (ValueError, RecursionError):
+        return raw
+    return value
 
-        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_BURST_CHUNK": "1024"})
-        sched.close()
-        self.assertEqual(sched._prefill_chunk, 512)
-        self.assertEqual(sched._prefill_burst_chunk, 1024)
-        self.assertEqual(sched.stats()["wide_prefill_burst_chunk"], 1024)
 
-        req = server._BatchRequest(list(range(20000)), 100, set(), slot=0, wr_checked=True)
-        with sched._cond:
-            sched._active[1] = decoder
-        # An active prefill slot (not decoding) still permits burst chunks.
-        decoder.phase = "prefill"
-        sched._chunk_step(req)
-        decoder.phase = "decode"
-        sched._chunk_step(req)
-        # Cancelled decode slot is ignored -> burst resumes.
-        decoder.cancel_event.set()
-        sched._chunk_step(req)
-        # Uncancelled decode slot drops back to the base 512 chunk.
-        decoder.cancel_event.clear()
-        sched._chunk_step(req)
-        wc = [p for cmd, p in worker.commands if cmd == "WC"]
-        self.assertEqual([(p[1], len(p[3])) for p in wc],
-                         [(0, 1024), (1024, 512), (1536, 1024), (2560, 512)])
-        self.assertEqual(sched.stats()["wide_prefill_chunk"], 512)
-        self.assertEqual(sched.stats()["wide_prefill_burst_chunk"], 1024)
+def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
+    """Decode the inside of one <｜DSML｜ calls> frame.
 
-    def test_burst_chunk_lcp_target_precedence(self):
-        worker = WidePipe(mtp=0, ctx=32768, caps="wide_mask=1 slot_chunk=1")
-        worker.arch = "qwen4exp"
-        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_BURST_CHUNK": "1024"})
-        sched.close()
-        req = server._BatchRequest(list(range(20000)), 100, set(), slot=0, wr_checked=True)
-        req.lcp_target = 700
-        sched._chunk_step(req)
-        self.assertEqual(req.pos, 700)
-        self.assertEqual(req.lcp_target, 700)
-        wc = [p for cmd, p in worker.commands if cmd == "WC"]
-        self.assertEqual([(p[1], len(p[3])) for p in wc], [(0, 700)])
+    The frame holds whitespace-separated <｜DSML｜ invoke name="..."> blocks, each holding whitespace-separated
+    <｜DSML｜ parameter name="..." string="true|false">value</｜DSML｜ parameter> blocks. Every invoke and parameter
+    must be closed, a parameter name may appear once per call, and nothing but whitespace may sit between blocks;
+    anything else rejects the whole frame (it is then returned as text).
+    """
+    calls: list[dict] = []
+    pos = 0
+    while True:
+        pos = _skip_space(body, pos)
+        if pos == len(body):
+            if not calls:
+                raise ValueError("empty DSML calls block")
+            return calls
+        head = _DSML_INVOKE_HEAD.match(body, pos)
+        if not head:
+            raise ValueError("invalid DSML invoke tag")
+        name, pos = head[1], head.end()
+        params = (schemas or {}).get(name) or {}
+        args: dict[str, Any] = {}
+        while True:
+            pos = _skip_space(body, pos)
+            if body.startswith(_DSML_INVOKE[1], pos):
+                pos += len(_DSML_INVOKE[1])
+                break
+            param = _DSML_PARAMETER_HEAD.match(body, pos)
+            if not param:
+                raise ValueError("invalid or unterminated DSML invoke block")
+            key = param[1]
+            if key in args:
+                raise ValueError("duplicate parameter " + key)
+            close = body.find(_DSML_PARAMETER[1], param.end())
+            if close < 0:
+                raise ValueError("unterminated DSML parameter")
+            args[key] = _dsml_parameter_value(body[param.end():close], param[2],
+                                              params.get(key) if isinstance(params, dict) else None)
+            pos = close + len(_DSML_PARAMETER[1])
+        calls.append({"name": name, "arguments": args})
 
-    def test_burst_chunk_env_overrides_fallbacks_and_arch_defaults(self):
-        cases = (
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {}, 512, 512, 512),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 512, 1024, 1024),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "512"}, 512, 512, 512),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "", "B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 512, 1024, 1024),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "   ", "B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 512, 1024, 1024),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "bad", "B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 512, 1024, 1024),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": ""}, 512, 512, 512),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "256", "B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 256, 1024, 1024),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "256", "B70_WIDE_PREFILL_BURST_CHUNK": "bad"}, 256, 256, 256),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "0"}, 512, 512, 512),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "-4"}, 512, 512, 512),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "511"}, 512, 512, 512),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "bad"}, 512, 512, 512),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": ""}, 512, 512, 512),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "2048"}, 512, 2048, 2048),
-            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "0"}, 0, 0, 0),
-            ("qwen4exp", "wide_mask=1 slot_chunk=0", {}, 0, 0, 0),
-            ("deepseek41", "wide_mask=1 slot_chunk=1", {}, 512, 512, 512),
-            ("deepseek41", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 512, 1024, 1024),
-            ("inkling2", "wide_mask=1 slot_chunk=1", {}, 256, 256, 256),
-            ("gemma4", "wide_mask=1 slot_chunk=1", {}, 256, 256, 256),
-        )
-        for arch, caps, env, chunk, burst, expected_step in cases:
-            with self.subTest(arch=arch, env=env):
-                worker = WidePipe(mtp=0, ctx=32768, caps=caps)
-                worker.arch = arch
-                sched = self.scheduler(worker, env)
-                self.assertEqual(sched._prefill_chunk, chunk)
-                self.assertEqual(sched.stats()["wide_prefill_chunk"], chunk)
-                self.assertEqual(sched.stats()["wide_prefill_burst_chunk"], burst)
-                if chunk <= 0:
-                    sched.close()
+
+def _schema_json_types(schema: Any) -> set[str]:
+    """Collect declared JSON type names, including anyOf/oneOf/allOf nullable wrappers."""
+    if not isinstance(schema, dict):
+        return set()
+    out: set[str] = set()
+    t = schema.get("type")
+    if isinstance(t, str):
+        out.add(t)
+    elif isinstance(t, list):
+        out.update(k for k in t if isinstance(k, str))
+    for comb in ("anyOf", "oneOf", "allOf"):
+        items = schema.get(comb)
+        if isinstance(items, list):
+            for sub in items:
+                out.update(_schema_json_types(sub))
+    return out
+
+
+def _atem_value(raw: str, schema: Any) -> Any:
+    """ATEM has no framing newlines or string flag. Only convert a declared, matching JSON type."""
+    if not isinstance(schema, dict) or _schema_is_string(schema):
+        return raw
+    kinds = _schema_json_types(schema)
+    if not kinds:
+        return raw
+    try:
+        value = json.loads(raw, parse_constant=_reject_json_constant)
+        json.dumps(value, allow_nan=False)
+    except (ValueError, RecursionError):
+        return raw
+    # bool is an int subclass, but JSON booleans are never numbers.
+    kind = {int: "integer", float: "number", bool: "boolean", type(None): "null",
+            list: "array", dict: "object"}.get(type(value))
+    if kind in kinds or (kind == "integer" and "number" in kinds):
+        return value
+    return raw
+
+
+_ATEM_INVOKE_HEAD = re.compile(r'<atem:invoke\s+name="([^"<>]+)"\s*>')
+_ATEM_PARAM_HEAD = re.compile(r'<atem:parameter\s+name="([^"<>]*)"\s*>')
+_ATEM_PARAM_END = "</atem:parameter>"
+
+
+def _atem_call(body: str, schemas: dict | None) -> dict:
+    """One complete invoke per ATEM message. Attribute escaping does not apply to values."""
+    head = _ATEM_INVOKE_HEAD.match(body)
+    if not head:
+        raise ValueError("invalid ATEM invoke")
+    name = html.unescape(head[1])
+    props = (schemas or {}).get(name, {})
+    args = {}
+    pos = _skip_space(body, head.end())
+    while not body.startswith(_ATEM_INVOKE[1], pos):
+        param = _ATEM_PARAM_HEAD.match(body, pos)
+        if not param:
+            raise ValueError("invalid ATEM parameter")
+        key = html.unescape(param[1])
+        end = body.find(_ATEM_PARAM_END, param.end())
+        if end < 0 or key in args:
+            raise ValueError("unterminated or duplicate ATEM parameter")
+        raw = body[param.end():end]
+        if "<atem:parameter" in raw or _ATEM_INVOKE[1] in raw:
+            raise ValueError("nested ATEM markup")
+        args[key] = _atem_value(raw, props.get(key))
+        pos = _skip_space(body, end + len(_ATEM_PARAM_END))
+    if pos + len(_ATEM_INVOKE[1]) != len(body):
+        raise ValueError("unexpected text after ATEM invoke")
+    return {"name": name, "arguments": args}
+
+
+def _gemma_function_call(body: str) -> dict:
+    match = re.fullmatch(r"call:\s*([\w.-]+)\s*(\{.*\})", body, re.S)
+    if not match:
+        raise ValueError("invalid Gemma call")
+    # Convert Gemma's delimited strings and bare dictionary keys. Leave JSON
+    # string contents untouched, even when they include commas or colons.
+    def json_token(token):
+        if token[1] is not None:
+            return json.dumps(token[1], ensure_ascii=False)
+        return token[0] if token[0].startswith('"') else json.dumps(token[0])
+
+    args = re.sub(r'<\|"\|>(.*?)<\|"\|>|"(?:\\.|[^"\\])*"|[\w.-]+(?=\s*:)',
+                  json_token, match[2], flags=re.S)
+    return {"name": match[1], "arguments": json.loads(args)}
+
+
+def _lfm_function_calls(body: str) -> list:
+    # The native form is [fn(key=literal), ...]. Interpret literals only.
+    expr = ast.parse(body, mode="eval").body
+    nodes = expr.elts if isinstance(expr, ast.List) else [expr]
+    calls = []
+    for node in nodes:
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)) or node.args:
+            raise ValueError("expected a named call with keyword arguments")
+        args = {}
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                raise ValueError("expanded arguments are unsupported")
+            args[keyword.arg] = ast.literal_eval(keyword.value)
+        calls.append({"name": node.func.id, "arguments": args})
+    return calls
+
+
+def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
+                        closed: bool = True) -> list[dict]:
+    """Decode one complete native payload; reject the whole block if any call is invalid."""
+    raw, body = body, body.strip()
+    if dialect == "chatml_qwen":
+        # Unstripped: _chatml_calls skips the whitespace between items itself, and the
+        # trailing whitespace of a last, implicitly closed parameter is part of its value.
+        payload = _chatml_calls(raw, schemas, closed)
+    elif dialect == "deepseek_dsml":
+        payload = _dsml_calls(body, schemas)
+    elif dialect == "muse_atem":
+        payload = _atem_call(body, schemas)
+    elif dialect == "gemma4" and body.startswith("call:"):
+        payload = _gemma_function_call(body)
+    elif dialect == "mistral_deepseek" and body.startswith(_DEEPSEEK_FRAME[0]):
+        functions = []
+        while body:
+            begin, end = _DEEPSEEK_FRAME
+            part, found, tail = body[len(begin):].partition(end)
+            if not body.startswith(begin) or not found:
+                raise ValueError("incomplete DeepSeek tool group")
+            functions.extend(_tool_call_functions(dialect, part))
+            body = tail.strip()
+        return functions
+    elif dialect == "mistral_deepseek" and "<｜tool▁sep｜>" in body:
+        match = re.fullmatch(r"function<｜tool▁sep｜>([\w.-]+)\s*```json\s*(.*?)\s*```", body, re.S)
+        if not match:
+            raise ValueError("invalid DeepSeek function call")
+        payload = {"name": match[1], "arguments": json.loads(match[2])}
+    else:
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            if dialect != "lfm3":
+                raise
+            payload = _lfm_function_calls(body)
+    if isinstance(payload, dict) and "tool_calls" in payload:
+        payload = payload["tool_calls"]
+    result = []
+    for item in payload if isinstance(payload, list) else [payload]:
+        fn = item.get("function", item) if isinstance(item, dict) else None
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+            raise ValueError("tool call needs a function name")
+        # Hermes/Llama-style JSON calls name the object "arguments", "args" or "parameters".
+        args = next((fn[key] for key in ("arguments", "args", "parameters") if key in fn), {})
+        if isinstance(args, str):
+            args = json.loads(args)
+        if not isinstance(args, dict):
+            raise ValueError("tool arguments must be an object")
+        result.append({"name": fn["name"], "arguments": json.dumps(args, ensure_ascii=False,
+                                                                   separators=(",", ":"), allow_nan=False)})
+    if not result:
+        raise ValueError("empty tool call list")
+    return result
+
+
+_BARE_FUNCTION = ("<function=", "</function>")
+_BARE_FUNCTION_NAME = re.compile(r"[\w.-]+>")
+_BARE_NAME_CHARS = re.compile(r"[\w.-]*")
+_BARE_NAME_LIMIT = 256
+# What may follow a bare <function=name> head (after whitespace) for it to be a call.
+_BARE_ARGS_STARTS = ("<parameter=", "</function>", "{")
+_BARE_ARGS_SPACE_LIMIT = 4096
+_MD_SPECIAL = re.compile(r"[`~\n]")
+_PARAMETER_BOUNDARIES = ("</parameter>", "</function>", "<tool_call>", "<function=")
+_PARAMETER_BOUNDARY = re.compile("|".join(map(re.escape, _PARAMETER_BOUNDARIES)))
+
+
+class MarkdownCodeTracker:
+    """Incremental Markdown code-context tracker over emitted prose: O(1) state, O(n) total work.
+
+    Fenced blocks: a line that starts (after optional spaces/tabs) with a run of three or more
+    backticks or tildes opens one; a line holding a run of the same character at least as long,
+    and nothing else, closes it. Backticks inside a backtick fence's info string mean the line was
+    an inline span after all. Inline code spans: a backtick run of length n opens one and the next
+    run of exactly n closes it. A blank line or a fence line ends an open inline span (a paragraph
+    or block break, as in CommonMark). An unmatched span counts as code: a bare call is never
+    recognized inside ambiguous markup. Runs split across chunks are carried over.
+    """
+
+    def __init__(self) -> None:
+        self.bol = True          # only spaces/tabs so far on this line
+        self.run_char = ""       # pending run of ` or ~ (may continue in the next chunk)
+        self.run_len = 0
+        self.run_bol = False
+        self.fence: tuple[str, int] | None = None
+        self.fence_line = False  # still on the opening line (info string) of the open fence
+        self.closing = False     # a closing run was seen at line start; the fence closes at end of line
+        self.span = 0            # backtick length of the open inline span; 0 = none
+
+    def _span_run(self, n: int) -> None:
+        if not self.span:
+            self.span = n
+        elif self.span == n:
+            self.span = 0
+
+    def _end_run(self) -> None:
+        c, n, at_bol = self.run_char, self.run_len, self.run_bol
+        self.run_char, self.run_len = "", 0
+        if self.fence:
+            fc, fl = self.fence
+            if self.fence_line:
+                if fc == "`" and c == "`":
+                    self.fence, self.fence_line, self.span = None, False, fl
+                    self._span_run(n)
+            elif at_bol and c == fc and n >= fl:
+                self.closing = True
+        elif at_bol and n >= 3:
+            self.fence, self.fence_line, self.span = (c, n), True, 0
+        elif c == "`":
+            self._span_run(n)
+
+    def feed(self, text: str) -> None:
+        i, size = 0, len(text)
+        while i < size:
+            ch = text[i]
+            if self.run_char:
+                if ch == self.run_char:
+                    j = i + 1
+                    while j < size and text[j] == ch:
+                        j += 1
+                    self.run_len += j - i
+                    i = j
                     continue
-                sched.close()
-                req = server._BatchRequest(list(range(20000)), 100, set(), slot=0, wr_checked=True)
-                sched._chunk_step(req)
-                wc = [p for cmd, p in worker.commands if cmd == "WC"]
-                self.assertEqual(len(wc[0][3]), expected_step)
-
-        # Verify burst chunk clamps cleanly when worker.ctx < burst ceiling.
-        worker = WidePipe(mtp=0, ctx=768, caps="wide_mask=1 slot_chunk=1")
-        worker.arch = "qwen4exp"
-        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_BURST_CHUNK": "1024"})
-        sched.close()
-        req = server._BatchRequest(list(range(2000)), 100, set(), slot=0, wr_checked=True)
-        sched._chunk_step(req)
-        wc = [p for cmd, p in worker.commands if cmd == "WC"]
-        self.assertEqual(len(wc[0][3]), 768)
-
-    def test_wide_cache_late_peers_with_256_override(self):
-        self.check_late_peers({"B70_WIDE_PREFILL_CHUNK": "256"}, 256)
-
-    def check_late_peers(self, env, chunk):
-        prefix = 32 * chunk
-        worker = WidePipe(mtp=0, ctx=17000, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
-        worker.slots = 4
-        worker._wide_prefix_cache = {}
-        worker._wide_slot_hist = {}
-        worker.arch = "qwen4exp"
-        sched = self.scheduler(worker, env)
-        shared = list(range(prefix))
-        late = []
-
-        def admit_during_chunk(cmd):
-            if cmd == "WC":
-                count = sum(c == "WC" for c, _ in worker.commands)
-                if count == 0:  # Slot 0 ran WR alone. Slot 1 shares nothing.
-                    late.append(sched.submit([20] * 4096, 1, []))
-                elif count == 2:  # Both older slots already ran WR with no hint.
-                    late.extend(sched.submit(shared + [tok] * 32, 1, []) for tok in (30, 40))
-
-        worker.on_wide = admit_during_chunk
-        first = sched.submit(shared + [10] * 32, 1, [])
-        self.assertEqual(self.drain_wide_cache(first), ([11], "length", [0]))
-        self.assertEqual([self.drain_wide_cache(req) for req in late],
-                         [([21], "length", [0]), ([31], "length", [0]), ([41], "length", [prefix])])
-        self.assertEqual([(p[0], p[1]) for cmd, p in worker.commands if cmd == "WR"],
-                         [(0, 0), (1, 0), (2, prefix), (3, prefix)])
-        chunks = [(p[0], p[1], len(p[3])) for cmd, p in worker.commands if cmd == "WC"]
-        self.assertEqual(chunks[3:35], [(2, pos, chunk) for pos in range(0, prefix, chunk)])
-
-    def test_wide_cache_continuous_wr_misses_yield_to_checked_slots(self):
-        worker = WidePipe(mtp=0, ctx=1024, caps="slot_chunk=1 wide_cache=1")
-        worker.slots = 3
-        sched = self.scheduler(worker, {"B70_WIDE_MAX_LEADER_STREAK": "2"})
-        checked = [server._BatchRequest([1, 2], 1, set(), slot=s, wr_checked=True) for s in (0, 1)]
-        # Replace the third slot with a fresh prompt every time it gets a turn.
-        picks = []
-        for _ in range(6):
-            fresh = server._BatchRequest([3, 4], 1, set(), slot=2)
-            picks.append(sched._pick_chunk(checked + [fresh]).slot)
-        self.assertEqual(picks, [2, 2, 0, 2, 2, 1])
-        self.assertEqual([sched._pick_chunk(checked).slot for _ in range(4)], [0, 1, 0, 1])
-
-
-class BurstLcpConsensusTest(unittest.TestCase):
-    """Gain-optimal burst LCP hint (#602): L * count(lcp >= L), not max LCP."""
-
-    def hint(self, mine, peer_specs, ctx=65536, in_waiting=False):
-        # peer_specs: list of (lcp_len, sentinel_token) pairs.
-        sched = object.__new__(server.ContinuousBatchScheduler)
-        sched.worker = SimpleNamespace(ctx=ctx)
-        sched._cond = threading.Condition()
-        sched._active = {}
-        sched._waiting = []
-        for idx, (lcp_len, sentinel) in enumerate(peer_specs):
-            prompt = mine[:lcp_len] + [sentinel] + list(range(900000, 900100))
-            peer = server._BatchRequest(prompt, 1, set(), slot=idx + 1)
-            if in_waiting:
-                sched._waiting.append(peer)
+                self._end_run()
+            if ch == "\n":
+                if self.closing:
+                    self.fence = None
+                elif self.bol and not self.fence:
+                    self.span = 0  # blank line
+                self.closing = self.fence_line = False
+                self.bol = True
+                i += 1
+            elif ch in "`~":
+                self.closing = False
+                self.run_char, self.run_len, self.run_bol = ch, 1, self.bol
+                self.bol = False
+                i += 1
+            elif ch in " \t\r":
+                i += 1
             else:
-                sched._active[idx + 1] = peer
-        req = server._BatchRequest(mine, 1, set(), slot=0)
-        return sched._compute_burst_lcp_hint(req)
+                self.bol = self.closing = False
+                match = _MD_SPECIAL.search(text, i + 1)
+                i = match.start() if match else size
 
-    def test_outlier_pair_does_not_pull_hint_past_majority_prefix(self):
-        mine = list(range(10_000, 17_000))
-        specs = [(6289, 800_000 + k) for k in range(15)] + [(6291, 800_100)]
-        self.assertEqual(self.hint(mine, specs), 6289)
-
-    def test_bimodal_cohort_choices(self):
-        mine = list(range(10_000, 20_000))
-        cases = [
-            ([(4000, 800_000 + k) for k in range(8)] + [(7000, 810_000 + k) for k in range(4)], 4000),
-            ([(4000, 800_000 + k) for k in range(3)] + [(7000, 810_000 + k) for k in range(2)], 4000),
-            ([(4000, 800_000)] + [(7000, 810_000 + k) for k in range(2)], 7000),
-        ]
-        for specs, expected in cases:
-            with self.subTest(expected=expected, count=len(specs)):
-                self.assertEqual(self.hint(mine, specs), expected)
-
-    def test_single_peer_burst_returns_exact_lcp(self):
-        mine = list(range(10_000, 12_000))
-        self.assertEqual(self.hint(mine, [(500, 700_000)]), 500)
-        self.assertEqual(self.hint(mine, [(500, 700_000)], in_waiting=True), 500)
-
-    def test_all_peers_below_min_prefix_returns_zero(self):
-        min_prefix = server.ContinuousBatchScheduler._BURST_LCP_MIN_PREFIX
-        mine = list(range(10_000, 12_000))
-        self.assertEqual(self.hint(mine, []), 0)
-        self.assertEqual(
-            self.hint(mine, [(min_prefix - 1, 700_000 + k) for k in range(4)]),
-            0,
-        )
-
-    def test_max_hint_tail_cap_and_no_early_break(self):
-        min_tail = server.ContinuousBatchScheduler._BURST_LCP_MIN_TAIL
-        # Full-prefix match with a peer is capped at limit - MIN_TAIL.
-        mine = list(range(10_000, 10_500))
-        full_lcp = len(mine)
-        self.assertEqual(self.hint(mine, [(full_lcp, 700_000)]), len(mine) - min_tail)
-        # Prompt too short to leave MIN_TAIL after MIN_PREFIX returns 0.
-        short = mine[:79]
-        self.assertEqual(self.hint(short, [(79, 700_000)]), 0)
-        # A peer reaching max_hint must not stop us from finding a better cohort L.
-        long_mine = list(range(10_000, 12_000))  # max_hint = 1984
-        specs = [(1984, 700_000 + k) for k in range(2)] + [(1900, 710_000 + k) for k in range(15)]
-        self.assertEqual(self.hint(long_mine, specs), 1900)
-
-    def test_tie_break_prefers_larger_l(self):
-        # Tie on L * count(lcp >= L): 200 * 4 == 100 * (4 + 4) -> larger L wins.
-        mine = list(range(10_000, 20_000))
-        specs = [(200, 700_000 + k) for k in range(4)] + [(100, 710_000 + k) for k in range(4)]
-        self.assertEqual(self.hint(mine, specs), 200)
-
-    def test_peer_cap_respects_active_then_waiting_order(self):
-        # _BURST_LCP_MAX_PEERS (32) peers in _active fill the peer budget before
-        # _waiting is consulted, so 10 deeper peers in _waiting are not counted.
-        mine = list(range(10_000, 20_000))
-        max_peers = server.ContinuousBatchScheduler._BURST_LCP_MAX_PEERS
-        sched = object.__new__(server.ContinuousBatchScheduler)
-        sched.worker = SimpleNamespace(ctx=65536)
-        sched._cond = threading.Condition()
-        sched._active = {
-            idx + 1: server._BatchRequest(mine[:300] + [700_000 + idx] + [1] * 100, 1, set())
-            for idx in range(max_peers)
-        }
-        sched._waiting = [
-            server._BatchRequest(mine[:6000] + [800_000 + idx] + [1] * 100, 1, set())
-            for idx in range(10)
-        ]
-        req = server._BatchRequest(mine, 1, set(), slot=0)
-        self.assertEqual(sched._compute_burst_lcp_hint(req), 300)
+    def in_code(self) -> bool:
+        """Whether the next (non-backtick, non-tilde) character lands inside a code span or fence."""
+        if self.run_char:
+            self._end_run()
+        return self.fence is not None or self.span > 0
 
 
-class BurstCoalesceWindowTest(unittest.TestCase):
-    """Wave-26L: cold-replica WR burst-coalesce window."""
+class ToolCallParser:
+    """Incremental framing shared by both HTTP response modes. Invalid frames round-trip as text.
 
-    def make_sched(self, env=None, slots=8, ctx=8192, start_thread=False):
-        worker = WidePipe(mtp=0, ctx=ctx, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
-        worker.slots = slots
-        worker._wide_prefix_cache = {}
-        worker._wide_slot_hist = {}
-        full_env = {"B70_WIDE_PACK_SLOTS": "0", "B70_WIDE_PREFILL_CHUNK": "64", **(env or {})}
-        with patch.dict(os.environ, full_env):
-            for key in ("B70_WIDE_BURST_COALESCE_MS", "B70_WIDE_BURST_COALESCE_PEERS"):
-                if key not in (env or {}):
-                    os.environ.pop(key, None)
-            if start_thread:
-                sched = server.ContinuousBatchScheduler(worker)
-                self.addCleanup(sched.close)
-            else:
-                with patch.object(threading.Thread, "start"):
-                    sched = server.ContinuousBatchScheduler(worker)
-        return sched, worker
+    chatml_qwen also accepts a bare <function=name>...</function> block outside
+    <tool_call> markers. Such a block is a call only when it is not inside a
+    Markdown code span or fence, names a declared tool (when the tool list is
+    known), is followed by arguments or </function>, and decodes completely.
+    The name and the start of the arguments are checked as soon as they arrive,
+    so an opener that fails either is released as text at once and never
+    swallows a later call. An empty marker pair immediately before a bare
+    function is framing only if that function actually decodes and is allowed.
+    A stray </tool_call> that follows a decoded call,
+    separated only by whitespace, is dropped as markup. Inside a name-tag
+    <tool_call>, a </tool_call> met while a <parameter=...> value is still open
+    is taken as value text when that value later closes (</parameter> or
+    </function>) before another call opens;
+    otherwise that </tool_call> was the close (at the natural end of the
+    turn, or when the next <tool_call> shows up), and the text after it is
+    parsed again.
+    """
+
+    def __init__(self, dialect: str, template: str = "", tools: list | None = None, *,
+                 parallel_tool_calls: bool = True):
+        self.dialect = dialect
+        self.parallel_tool_calls = parallel_tool_calls
+        self.count = 0
+        self.rejected = 0
+        self.filtered = 0
+        self.frames = {}
+        if dialect == "generic_json":
+            self.frames = {"{": "", "[": ""}
+        elif dialect in _TOOL_FRAMES:
+            self.frames = dict([tool_markers(dialect, template)])
+        if dialect == "muse_atem":
+            self.frames.update([_ATEM_INVOKE])
+            if tools is not None:
+                tools = _muse_call_tools(tools)
+        if dialect == "mistral_deepseek":
+            self.frames.update([_TOOL_FRAMES[dialect], _DEEPSEEK_FRAME, _DEEPSEEK_GROUP])
+        if dialect == "gemma4":
+            self.frames.update([_TOOL_FRAMES[dialect], ("<|call>", "<call|>")])
+        self.stray_close = ""
+        self.markdown: MarkdownCodeTracker | None = None
+        if dialect == "chatml_qwen":
+            self.frames.update([_BARE_FUNCTION])
+            self.stray_close = _TOOL_FRAMES[dialect][1]
+            self.markdown = MarkdownCodeTracker()
+        self.starts = [*self.frames, *filter(None, [self.stray_close])]
+        # The selected schemas also define the allowed names for every dialect.
+        # Standalone parsing without a tool list has no name restriction.
+        self.restrict_names = tools is not None
+        self.schemas: dict[str, dict] = {}
+        for tool in tools or []:
+            fn = tool.get("function") if isinstance(tool, dict) else None
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+                params = fn.get("parameters")
+                props = params.get("properties") if isinstance(params, dict) else None
+                self.schemas[fn["name"]] = props if isinstance(props, dict) else {}
+        # None before the first decoded call; afterwards True while only whitespace followed it.
+        self.after_call: bool | None = None
+        self.empty_marker = ""
+        self.qwen_tag = ""
+        self.pending = ""
+        self.start = ""
+        self.bare = ""         # bare <function= frame phase: "name", "args" or "body"
+        self.deferred = None   # index in parts of an ambiguous </tool_call>
+        self.parameter_scan = 0  # skip text through the last resolved parameter boundary
+        self.parts = []
+        self.depth = 0
+        self.quoted = self.escaped = False
+        self.json_frame = None
 
     @staticmethod
-    def track_first_wait(sched):
-        entered = threading.Event()
-        cond = sched._cond
-        orig_wait = cond.wait
+    def _suffix(text: str, markers) -> int:
+        """Length of longest proper marker prefix at the end of text."""
+        size = 0
+        for marker in markers:
+            for n in range(min(len(text), len(marker) - 1), size, -1):
+                if text.endswith(marker[:n]):
+                    size = n
+                    break
+        return size
 
-        def recording_wait(timeout=None):
-            entered.set()
-            return orig_wait(timeout)
+    def _content(self, text: str) -> dict:
+        if self.empty_marker:
+            self.rejected += 1
+            text = self.empty_marker + text
+            self.empty_marker = ""
+        if self.markdown is not None:
+            self.markdown.feed(text)
+        if self.after_call and text and not text.isspace():
+            self.after_call = False
+        return {"content": text}
 
-        cond.wait = recording_wait
-        return entered
+    def warning(self) -> str | None:
+        if self.rejected:
+            return f"{self.rejected} tool-call frame(s) could not be decoded and were returned as text"
+        if self.filtered:
+            return f"{self.filtered} tool call(s) excluded by tools or tool_choice"
+        return None
 
-    def test_delayed_peer_burst_gives_consensus_lcp_on_first_wr(self):
-        sched, worker = self.make_sched(
-            {"B70_WIDE_BURST_COALESCE_MS": "50", "B70_WIDE_BURST_COALESCE_PEERS": "4"},
-            start_thread=True,
-        )
-        shared = list(range(10_000, 10_300))  # 300-token shared prefix
-        p1 = shared + [11] * 40
+    def _json_end(self, text: str) -> int | None:
+        """Find the end of one untagged JSON object/list across arbitrary chunks."""
+        for index, ch in enumerate(text):
+            if self.quoted:
+                if self.escaped:
+                    self.escaped = False
+                elif ch == "\\":
+                    self.escaped = True
+                elif ch == '"':
+                    self.quoted = False
+            elif ch == '"':
+                self.quoted = True
+            elif ch in "[{":
+                self.depth += 1
+            elif ch in "]}":
+                self.depth -= 1
+                if self.depth <= 0:
+                    return index + 1
+            elif not self.depth and not ch.isspace():
+                return index + 1  # malformed opening, release immediately
+        return None
 
-        def submit_peers():
-            for k in range(4):
-                sched.submit(shared + [20 + k] * 40, 1, [])
+    def _inside_string(self, fragment: str) -> bool:
+        # A closing marker inside a JSON string is argument data. In a Qwen
+        # group, JSON can also begin after a name tag or a complete XML call.
+        qwen = self.dialect == "chatml_qwen"
+        if not qwen and self.json_frame is None:
+            first = fragment.lstrip()
+            if not first:
+                return False
+            self.json_frame = first[0] in "{["
+        if not qwen and not self.json_frame:
+            return False
+        for char in fragment:
+            if qwen and self.depth == 0:
+                if char == "<":
+                    self.qwen_tag = "<"
+                    continue
+                if self.qwen_tag:
+                    # Remember only the tag prefix across chunks. Never interpret
+                    # quotes or braces in a raw XML parameter as JSON framing.
+                    if char == ">":
+                        can_start = self.qwen_tag == "</function" or (
+                            self.json_frame is not False and self.qwen_tag in ("<function=", "<tool_call"))
+                        self.json_frame = None if can_start else False
+                        self.qwen_tag = ""
+                    elif len(self.qwen_tag) < len("<function="):
+                        self.qwen_tag += char
+                    continue
+                if self.json_frame is False or char.isspace():
+                    continue
+                self.json_frame = char in "{["
+                if not self.json_frame:
+                    continue
+            if self.escaped:
+                self.escaped = False
+            elif self.quoted and char == "\\":
+                self.escaped = True
+            elif char == '"':
+                self.quoted = not self.quoted
+            elif qwen and not self.quoted:
+                if char in "{[":
+                    self.depth += 1
+                elif char in "}]":
+                    self.depth -= 1
+        return self.quoted
 
-        timer = threading.Timer(0.01, submit_peers)
-        timer.start()
-        self.addCleanup(timer.cancel)
-        req1 = sched.submit(p1, 1, [])
-        while True:
-            kind, payload = req1.out_queue.get(timeout=5)
-            if kind == "done":
+    @staticmethod
+    def _open_parameter(body: str) -> bool:
+        """True when a name-tag body ends inside a <parameter=...> value (no </parameter> or </function> since)."""
+        last = None
+        for last in _XML_PARAMETER.finditer(body):
+            pass
+        if last is None:
+            return False
+        return max(body.rfind("</parameter>"), body.rfind("</function>")) < last.start()
+
+    def _decode(self, prefix: str, body: str, end: str, closed: bool) -> list[dict]:
+        if self.dialect == "muse_atem" and prefix == _ATEM_INVOKE[0]:
+            body = prefix + body + end
+        if self.dialect == "generic_json":
+            return _tool_call_functions(self.dialect, prefix + body)
+        if self.dialect == "chatml_qwen" and prefix == _BARE_FUNCTION[0]:
+            if not _BARE_FUNCTION_NAME.match(body):
+                raise ValueError("invalid bare function name")
+            return _tool_call_functions(self.dialect, prefix + body + end, self.schemas, True)
+        return _tool_call_functions(self.dialect, body, self.schemas, closed)
+
+    def _complete(self, end: str, closed: bool = True) -> list[dict]:
+        prefix = self.start
+        body = "".join(self.parts)
+        self.start = self.bare = ""
+        self.deferred = None
+        self.parts.clear()
+        if (self.dialect == "chatml_qwen" and prefix == "<tool_call>" and closed
+                and len(body) <= _BARE_ARGS_SPACE_LIMIT and not body.strip()):
+            self.empty_marker = prefix + body + end
+            return []
+        try:
+            functions = self._decode(prefix, body, end, closed)
+        except (ValueError, TypeError, SyntaxError, RecursionError, OverflowError):
+            if prefix != _BARE_FUNCTION[0] or self.dialect != "chatml_qwen":
+                self.rejected += 1
+            return [self._content(prefix + body + end)]
+        if self.restrict_names:
+            selected = [fn for fn in functions if fn["name"] in self.schemas]
+            self.filtered += len(functions) - len(selected)
+            if not selected:
+                return [self._content(prefix + body + end)]
+            functions = selected
+        self.empty_marker = ""
+        self.after_call = True
+        # Apply the limit across frames, before assigning IDs or emitting any SSE delta.
+        if not self.parallel_tool_calls:
+            if self.count:
+                return []
+            functions = functions[:1]
+        calls = []
+        for fn in functions:
+            calls.append({"index": self.count, "id": "call_" + uuid.uuid4().hex,
+                          "type": "function", "function": fn})
+            self.count += 1
+        return [{"tool_calls": calls}]
+
+    def _release_bare(self, text: str) -> dict:
+        """A bare <function= opener that is not a call: return what was held as text."""
+        held = self.start + "".join(self.parts) + text
+        self.start = self.bare = ""
+        self.parts.clear()
+        return self._content(held)
+
+    def feed(self, text: str) -> list[dict]:
+        text, self.pending = self.pending + text, ""
+        events = []
+        while text:
+            if not self.start:
+                if self.empty_marker:
+                    # Hold only a bounded gap and partial opener. If the bare
+                    # call fails, _content restores the pair and gap verbatim.
+                    gap = _skip_space(text, 0)
+                    opener = _BARE_FUNCTION[0]
+                    if len(self.empty_marker) + gap <= _BARE_ARGS_SPACE_LIMIT:
+                        self.empty_marker += text[:gap]
+                        text = text[gap:]
+                        if len(text) < len(opener) and opener.startswith(text):
+                            self.pending = text
+                            break
+                    if not text.startswith(opener):
+                        events.append(self._content(""))
+                matches = [(text.find(m), m) for m in self.starts]
+                pos, start = min(((i, m) for i, m in matches if i >= 0), default=(-1, ""))
+                if pos < 0:
+                    keep = self._suffix(text, self.starts)
+                    if len(text) > keep:
+                        events.append(self._content(text[:len(text) - keep]))
+                    self.pending = text[len(text) - keep:]
+                    break
+                if pos:
+                    events.append(self._content(text[:pos]))
+                text = text[pos + len(start):]
+                if start == self.stray_close:
+                    if not self.after_call:
+                        events.append(self._content(start))
+                    continue
+                if self.markdown is not None and self.markdown.in_code():
+                    events.append(self._content(start))
+                    continue
+                if self.dialect == "chatml_qwen" and start == _BARE_FUNCTION[0]:
+                    self.bare = "name"
+                self.start = start
+                self.depth = int(self.dialect == "generic_json")
+                self.quoted = self.escaped = False
+                self.json_frame = None
+                self.qwen_tag = ""
+                self.deferred = None
+                self.parameter_scan = 0
+                continue
+            if self.bare == "name":
+                # Judge the name as soon as its terminator arrives; parts holds at most the name so far.
+                text = "".join(self.parts) + text
+                self.parts.clear()
+                size = _BARE_NAME_CHARS.match(text).end()
+                if size == len(text) and size <= _BARE_NAME_LIMIT:
+                    self.parts.append(text)
+                    break
+                name = text[:size]
+                if (0 < size <= _BARE_NAME_LIMIT and text[size:size + 1] == ">"
+                        and (not self.restrict_names or name in self.schemas)):
+                    self.parts.append(text[:size + 1])
+                    self.bare = "args"
+                    text = text[size + 1:]
+                    continue
+                size += size < len(text) and text[size] == ">"  # an undeclared <function=NAME> is text in full
+                events.append(self._release_bare(text[:size]))
+                text = text[size:]
+                continue
+            if self.bare == "args":
+                # The head must be followed by arguments or </function>; otherwise it is text.
+                text = "".join(self.parts[1:]) + text
+                del self.parts[1:]
+                rest = text.lstrip()
+                if len(text) - len(rest) > _BARE_ARGS_SPACE_LIMIT:
+                    events.append(self._release_bare(""))
+                    continue
+                if not rest and len(text) <= _BARE_ARGS_SPACE_LIMIT:
+                    self.parts.append(text)
+                    break
+                if rest.startswith(_BARE_ARGS_STARTS):
+                    self.bare = "body"
+                    continue
+                if rest and any(s.startswith(rest) for s in _BARE_ARGS_STARTS):
+                    self.parts.append(text)
+                    break
+                events.append(self._release_bare(""))
+                continue  # rescan what followed the head
+            if self.dialect == "muse_atem" and self.start == _ATEM_INVOKE[0] and not self.parts and text:
+                if not text[0].isspace():
+                    start = self.start
+                    self.start = ""
+                    events.append(self._content(start))
+                    continue
+            end = self.frames[self.start]
+            if self.deferred is not None:
+                # The preceding </tool_call> could be either data or an implicit parameter
+                # close. Inspect only new text until an inner closer or a new frame decides.
+                boundary = _PARAMETER_BOUNDARY.search(text)
+                if boundary is None:
+                    keep = self._suffix(text, _PARAMETER_BOUNDARIES)
+                    self.parts.append(text[:len(text) - keep])
+                    self.pending = text[len(text) - keep:]
+                    break
+                if boundary[0] in ("<tool_call>", "<function="):
+                    tail = "".join(self.parts[self.deferred + 1:])
+                    del self.parts[self.deferred:]
+                    events.extend(self._complete(end))
+                    text = tail + text
+                    continue
+                self.parts.append(text[:boundary.end()])
+                self.parameter_scan = len(self.parts)
+                self.deferred = None
+                text = text[boundary.end():]
+                continue
+            if end:
+                pos = text.find(end)
+                if pos < 0:
+                    keep = self._suffix(text, (end,))
+                    fragment = text[:len(text) - keep]
+                    self._inside_string(fragment)
+                    self.parts.append(fragment)
+                    self.pending = text[len(text) - keep:]
+                    break
+                if self._inside_string(text[:pos]):
+                    self.parts.append(text[:pos + len(end)])
+                    text = text[pos + len(end):]
+                    continue
+                if self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0] \
+                        and not self.json_frame:
+                    body = "".join(self.parts[self.parameter_scan:]) + text[:pos]
+                    if self._open_parameter(body):
+                        self.parts.append(text[:pos])
+                        self.deferred = len(self.parts)
+                        self.parts.append(end)
+                        text = text[pos + len(end):]
+                        continue
+            else:
+                pos = self._json_end(text)
+                if pos is None:
+                    self.parts.append(text)
+                    break
+            self.parts.append(text[:pos])
+            events.extend(self._complete(end))
+            text = text[pos + len(end):]
+        return events
+
+    def finish(self, finish_reason: str | None = None) -> list[dict]:
+        """Flush at end of generation.
+
+        A chatml_qwen <tool_call> or deepseek_dsml <｜DSML｜ calls> left open when
+        the model stopped on its own (not on the length limit) is decoded if its
+        body is complete: every function/invoke and parameter block explicitly
+        closed. An ambiguous </tool_call>
+        still awaiting an inner closer ends the frame, and the following text is
+        parsed again. Anything else is returned as text.
+        """
+        events = []
+        if self.dialect == "deepseek_dsml" and self.start == _DSML_CALLS[0] and finish_reason != "length":
+            # A natural stop right after the last </｜DSML｜ invoke>: decode only when every block closed.
+            self.parts.append(self.pending)
+            self.pending = ""
+            events.extend(self._complete("", closed=False))
+            return events
+        close = _TOOL_FRAMES["chatml_qwen"][1]
+        while (self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0]
+               and finish_reason != "length"):
+            if self.deferred is None:
+                self.parts.append(self.pending)
+                self.pending = ""
+                events.extend(self._complete("", closed=False))
+                return events
+            tail = "".join(self.parts[self.deferred + 1:]) + self.pending
+            del self.parts[self.deferred:]
+            self.pending = ""
+            events.extend(self._complete(close))
+            events.extend(self.feed(tail))
+        tail = self.start + "".join(self.parts) + self.pending
+        self.parts.clear()
+        self.pending = self.start = self.bare = ""
+        self.deferred = None
+        if tail or self.empty_marker:
+            events.append(self._content(tail))
+        return events
+
+
+class Utf8StreamDecoder:
+    """Incremental UTF-8 byte-stream decoder (cleanly buffers split multi-byte chars across tokens)."""
+
+    def __init__(self) -> None:
+        self._dec = codecs.getincrementaldecoder("utf-8")("replace")
+        self._clean = True
+
+    def is_clean(self) -> bool:
+        return self._clean
+
+    def push(self, raw: bytes) -> str:
+        if not raw:
+            return ""
+        out = self._dec.decode(raw, final=False)
+        self._clean = not self._dec.getstate()[0]
+        return out
+
+    def flush(self) -> str:
+        self._clean = True
+        return self._dec.decode(b"", final=True)
+
+
+class _StopStrings:
+    """Hold a possible stop prefix until the following token resolves it."""
+
+    def __init__(self, stops: list[str]) -> None:
+        self.stops: list[tuple[bytes, str | None]] = [(s.encode("utf-8"), s) for s in stops]
+        self.pending = b""
+        self.matched = False
+        self.stop_sequence: str | None = None
+
+    def add_delimiter(self, text: str) -> None:
+        # Template delimiters end the turn without reporting a client stop sequence.
+        self.stops.append((text.encode("utf-8"), None))
+
+    def push(self, piece: bytes) -> bytes:
+        data = self.pending + piece
+        keep_from = len(data)
+        for stop, sequence in self.stops:
+            pos = data.find(stop)
+            if 0 <= pos < keep_from:
+                keep_from = pos
+                self.matched = True
+                self.stop_sequence = sequence
+        if self.matched:
+            self.pending = b""
+            return data[:keep_from]
+
+        for stop, _ in self.stops:
+            # Only a proper prefix at the end can complete in a later token.
+            start = max(0, len(data) - len(stop) + 1)
+            pos = data.find(stop[:1], start, keep_from)
+            while pos >= 0:
+                if stop.startswith(data[pos:]):
+                    keep_from = pos
+                    break
+                pos = data.find(stop[:1], pos + 1, keep_from)
+        self.pending = data[keep_from:]
+        return data[:keep_from]
+
+
+class ThinkStreamSplitter:
+    """Splits streaming assistant output around </think> into (reasoning_content, content) deltas."""
+
+    def __init__(self, in_think: bool) -> None:
+        self.in_think = in_think
+        self._buf = ""
+        self._end_tag = "</think>"
+        self._trim_answer_start = False
+
+    def can_emit_plain_piece(self) -> bool:
+        return not self.in_think and not self._trim_answer_start
+
+    def _answer(self, text: str) -> str:
+        if self._trim_answer_start:
+            text = text.lstrip("\n")
+            if text:
+                self._trim_answer_start = False
+        return text
+
+    def push(self, chunk: str) -> tuple[str, str]:
+        if not chunk:
+            return "", ""
+        if not self.in_think:
+            return "", self._answer(chunk)
+        self._buf += chunk
+        idx = self._buf.find(self._end_tag)
+        if idx != -1:
+            rc = self._buf[:idx]
+            rest = self._buf[idx + len(self._end_tag):]
+            self._buf = ""
+            self.in_think = False
+            # Match the non-streaming split even when the separator spans tokens.
+            self._trim_answer_start = True
+            return rc, self._answer(rest)
+        # Keep up to len("</think>") - 1 trailing chars in case the tag spans two tokens
+        keep = len(self._end_tag) - 1
+        if len(self._buf) > keep:
+            emit = self._buf[:-keep]
+            self._buf = self._buf[-keep:]
+            return emit, ""
+        return "", ""
+
+    def flush(self) -> tuple[str, str]:
+        if not self._buf:
+            return "", ""
+        rem = self._buf
+        self._buf = ""
+        return (rem, "") if self.in_think else ("", rem)
+
+
+INKLING_MARKERS = (
+    "<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|end_message|>",
+    "<|content_model_end_sampling|>", "<|content_invoke_tool_json|>",
+)
+
+
+class InklingStreamSplitter:
+    """Routes Inkling-2-Mini output by its structural markers, like the pre-M9 server.py Parts parser:
+    <|message_model|>[name]<|content_thinking|>...<|end_message|> -> reasoning_content and
+    <|content_text|>...<|end_message|> -> content. No <|...|> marker ever reaches either field; the role head
+    (optional name after <|message_model|>) and text between parts are dropped; text written before the first marker
+    is kept as content so no output is lost. Markers are matched in the decoded text (the handler maps the marker
+    token ids to their marker strings) and may span pieces."""
+
+    _MARKER_RE = re.compile(r"<\|[A-Za-z0-9_]+\|>")
+    _PARTIAL_RE = re.compile(r"<(\|[A-Za-z0-9_]*\|?)?$")
+
+    def __init__(self, tool_calls: bool = False) -> None:
+        self.kind: str | None = "lead"  # "lead" (before any marker), None (between parts), "head", "think", "text", "other"
+        self.tool_calls = tool_calls
+        self._buf = ""
+
+    def can_emit_plain_piece(self) -> bool:
+        return False  # every piece goes through marker routing
+
+    def _route(self, text: str) -> tuple[str, str]:
+        if self.kind == "think":
+            return text, ""
+        if self.kind in ("text", "other", "lead", "invoke"):
+            return "", text
+        return "", ""
+
+    def _marker(self, m: str) -> None:
+        if m == "<|message_model|>":
+            self.kind = "head"
+        elif m == "<|content_thinking|>":
+            self.kind = "think"
+        elif m == "<|content_text|>":
+            self.kind = "text"
+        elif m in ("<|end_message|>", "<|content_model_end_sampling|>") or m.startswith("<|message_"):
+            self.kind = None
+        elif m.startswith("<|content_"):
+            # Other parts (e.g. tool calls) are not parsed here yet: keep their text visible, never the marker.
+            self.kind = "other"
+        # Any other <|...|> special token is dropped without changing state.
+
+    def _scan(self, chunk: str):
+        """Yield text and the marker immediately following it, holding partial markers."""
+        self._buf += chunk
+        pos = 0
+        for m in self._MARKER_RE.finditer(self._buf):
+            yield self._buf[pos:m.start()], m.group(0)
+            pos = m.end()
+        rest = self._buf[pos:]
+        pm = self._PARTIAL_RE.search(rest)
+        self._buf = rest[pm.start():] if pm else ""
+        yield rest[:len(rest) - len(self._buf)], ""
+
+    def push(self, chunk: str) -> tuple[str, str]:
+        rc, txt = [], []
+        for text, marker in self._scan(chunk):
+            r, t = self._route(text)
+            rc.append(r)
+            txt.append(t)
+            if not marker:
                 break
-            if kind == "err":
-                raise payload
-        first_wr = next(p for cmd, p in worker.commands if cmd == "WR" and p[0] == req1.slot)
-        self.assertEqual(first_wr[1], 300)
+            if self.tool_calls and marker == "<|content_invoke_tool_json|>":
+                self.kind = "invoke"
+                txt.append(marker)
+            elif self.kind == "invoke" and marker != "<|end_message|>":
+                txt.append(marker)
+            else:
+                if self.kind == "invoke":
+                    txt.append(marker)
+                self._marker(marker)
+        return "".join(rc), "".join(txt)
 
-    def test_early_wake_when_coalesce_peers_arrive(self):
-        sched, worker = self.make_sched(
-            {"B70_WIDE_BURST_COALESCE_MS": "50", "B70_WIDE_BURST_COALESCE_PEERS": "2"}
-        )
-        req = server._BatchRequest(list(range(1000, 1512)), 1, set(), slot=0)
-        sched._active[0] = req
-        entered = self.track_first_wait(sched)
-        t = threading.Thread(target=sched._chunk_step, args=(req,))
-        t.start()
-        self.addCleanup(t.join, 2.0)
-        self.assertTrue(entered.wait(timeout=2.0))
-
-        # One peer is below the threshold of 2 and must not release the wait.
-        with sched._cond:
-            sched._waiting.append(server._BatchRequest(list(range(1000, 1512)), 1, set()))
-            sched._cond.notify_all()
-        t.join(timeout=0.015)
-        self.assertTrue(t.is_alive())
-
-        # Second peer reaches the threshold: wake immediately, well below 50 ms.
-        t0 = time.monotonic()
-        with sched._cond:
-            sched._waiting.append(server._BatchRequest(list(range(1000, 1512)), 1, set()))
-            sched._cond.notify_all()
-        t.join(timeout=1.0)
-        elapsed = time.monotonic() - t0
-        self.assertFalse(t.is_alive())
-        self.assertLess(elapsed, 0.03)
-        self.assertTrue(req.wr_checked)
-        self.assertTrue(any(cmd == "WR" for cmd, _ in worker.commands))
-
-    def test_zero_coalesce_ms_disables_wait_and_env_clamps(self):
-        sched, worker = self.make_sched({"B70_WIDE_BURST_COALESCE_MS": "0"})
-        self.assertEqual(sched._burst_coalesce_s, 0.0)
-        req = server._BatchRequest(list(range(1000, 1512)), 1, set(), slot=0)
-        sched._active[0] = req
-        with patch.object(sched._cond, "wait", wraps=sched._cond.wait) as wait_spy:
-            sched._chunk_step(req)
-        wait_spy.assert_not_called()
-        wr = [p for cmd, p in worker.commands if cmd == "WR"]
-        self.assertEqual(len(wr), 1)
-        self.assertEqual(wr[0][1], 0)  # lcp_hint == 0
-
-        for raw, expected in (("bad", 0.010), ("", 0.010), ("nan", 0.010), ("inf", 0.010),
-                              ("-inf", 0.010), ("-2.5", 0.0), ("80", 0.05), ("0", 0.0)):
-            with self.subTest(ms=raw):
-                s, _ = self.make_sched({"B70_WIDE_BURST_COALESCE_MS": raw})
-                self.assertAlmostEqual(s._burst_coalesce_s, expected)
-        for raw, expected in ((None, 6), ("bad", 6), ("0", 1), ("-3", 1), ("64", 32)):
-            with self.subTest(peers=raw):
-                env = {} if raw is None else {"B70_WIDE_BURST_COALESCE_PEERS": raw}
-                s, _ = self.make_sched(env)
-                self.assertEqual(s._burst_coalesce_peers, expected)
-
-    def test_unset_coalesce_env_uses_default_window(self):
-        sched, _ = self.make_sched({})
-        self.assertAlmostEqual(sched._burst_coalesce_s, 0.010)
-        self.assertEqual(sched._burst_coalesce_peers, 6)
-
-    def test_skips_short_prompt_or_already_started_active_slot(self):
-        for label in ("short_prompt", "wr_checked", "pos_gt_zero", "phase_decode"):
-            with self.subTest(case=label):
-                sched, _ = self.make_sched(
-                    {"B70_WIDE_BURST_COALESCE_MS": "50", "B70_WIDE_BURST_COALESCE_PEERS": "4"}
-                )
-                n = 200 if label == "short_prompt" else 512
-                req = server._BatchRequest(list(range(1000, 1000 + n)), 1, set(), slot=0)
-                sched._active[0] = req
-                if label != "short_prompt":
-                    other = server._BatchRequest(list(range(5000, 5512)), 1, set(), slot=1)
-                    if label == "wr_checked":
-                        other.wr_checked = True
-                    elif label == "pos_gt_zero":
-                        other.pos = 16
-                    elif label == "phase_decode":
-                        other.phase = "decode"
-                    sched._active[1] = other
-                with patch.object(sched._cond, "wait", wraps=sched._cond.wait) as wait_spy:
-                    sched._chunk_step(req)
-                wait_spy.assert_not_called()
-                self.assertTrue(req.wr_checked)
-
-    def test_cancel_or_stop_during_wait_exits_without_wr_or_wc(self):
-        for mode in ("cancel", "stop"):
-            with self.subTest(mode=mode):
-                sched, worker = self.make_sched({"B70_WIDE_BURST_COALESCE_MS": "50"})
-                req = server._BatchRequest(list(range(1000, 1512)), 1, set(), slot=0)
-                sched._active[0] = req
-                entered = self.track_first_wait(sched)
-                t = threading.Thread(target=sched._chunk_step, args=(req,))
-                t.start()
-                self.addCleanup(t.join, 2.0)
-                self.assertTrue(entered.wait(timeout=2.0))
-
-                t0 = time.monotonic()
-                with sched._cond:
-                    if mode == "cancel":
-                        req.cancel_event.set()
-                    else:
-                        sched._stopped = True
-                    sched._cond.notify_all()
-                t.join(timeout=1.0)
-                elapsed = time.monotonic() - t0
-                self.assertFalse(t.is_alive())
-                self.assertLess(elapsed, 0.03)
-                self.assertEqual([cmd for cmd, _ in worker.commands if cmd in ("WR", "WC")], [])
-                self.assertFalse(req.wr_checked)
-                if mode == "cancel":
-                    self.assertNotIn(0, sched._active)
-                    kind, err = req.out_queue.get(timeout=1)
-                    self.assertEqual(kind, "err")
-                    self.assertIsInstance(err, concurrent.futures.CancelledError)
+    def flush(self) -> tuple[str, str]:
+        rem, self._buf = self._buf, ""
+        return self._route(rem)
 
 
-class ChatContentTest(unittest.TestCase):
-    def test_input_text_and_text_preserve_turn_order(self):
-        parts = [{"type": "input_text", "text": "Look "}, {"type": "text", "text": "here"},
-                 {"type": "input_image", "text": "ignored"}, {"type": "input_text", "text": " café"}]
-        for arch in ("qwen35", "qwen4exp", "gemma4"):
-            with self.subTest(arch=arch):
-                actual = server.format_chat_segments(arch, [{"role": "user", "content": parts}])
-                expected = server.format_chat_segments(arch, [{"role": "user", "content": "Look here café"}])
-                self.assertEqual(actual, expected)
+class MuseStreamSplitter(InklingStreamSplitter):
+    """Reuse the streaming marker scanner for ATEM's per-message recipients."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kind = "head"  # The prompt already includes <|start|>assistant.
+        self.header: list[str] = []
+
+    def _route(self, text: str) -> tuple[str, str]:
+        if self.kind == "head" and text:
+            # The scanner holds a lone '<' until it can distinguish ATEM from a control token.
+            if not self.header:
+                text = text.lstrip()
+            if not self.header and text.startswith("<"):
+                self.kind = "text"  # Headerless ATEM.
+            elif text:
+                if sum(len(p) for p in self.header) + len(text) > 512:
+                    self.header.clear()
+                    self.kind = None
+                else:
+                    self.header.append(text)
+        return (text if self.kind == "think" else "", text if self.kind == "text" else "")
+
+    def _marker(self, m: str) -> None:
+        if m == "<|start|>":
+            self.header.clear()
+            self.kind = "head"
+        elif m == "<|message|>" and self.kind == "head":
+            recipient = "".join(self.header).strip().removeprefix("assistant").strip()
+            self.header.clear()
+            self.kind = "think" if recipient == "to=self" else "text"
+        elif m in ("<|eom|>", "<|eot|>", "<|end_of_text|>"):
+            self.kind = None
+
+    def tool_deltas(self, chunk: str, parser: ToolCallParser) -> list[dict]:
+        """Keep reasoning out of ATEM and never join partial frames across messages.
+
+        finish() releases incomplete markup but preserves call indices and the parallel limit.
+        """
+        events = []
+        for text, marker in self._scan(chunk):
+            reasoning, visible = self._route(text)
+            if reasoning:
+                events.append({"reasoning_content": reasoning})
+            if visible:
+                events.extend(parser.feed(visible))
+            if marker:
+                if marker in ("<|start|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"):
+                    events.extend(parser.finish())
+                self._marker(marker)
+        return events
 
 
-class ToolRequestValidationTest(unittest.TestCase):
-    def test_ollama_preserves_explicit_parallel_indexes_and_ids(self):
-        calls = [{"index": i, "id": f"call_{i}", "function": {"name": "weather", "arguments": "{}"}}
-                 for i in (4, 7)]
-        message = server._ollama_event("mock", {"tool_calls": calls})["message"]
-        self.assertEqual([(c["id"], c["function"]["index"]) for c in message["tool_calls"]],
-                         [("call_4", 4), ("call_7", 7)])
-
-    def assert_rejected_before_routing(self, dialect, path, fields):
-        pool = Mock()
-        pool.primary.engine = FakeEngine()
-        pool.primary.engine.arch = "qwen4exp"
-        handler = server.make_http_handler(pool, Mock(), "mock", "mock", ["0"], 0, tool_dialect=dialect)
-        h = handler.__new__(handler)
-        body = json.dumps({"stream": True, **fields}).encode()
-        h.path, h.rfile, h.wfile = path, io.BytesIO(body), io.BytesIO()
-        h.headers = {"Content-Length": str(len(body)), "X-Request-Id": "tool-test"}
-        h.send_response, h.send_header, h.end_headers = Mock(), Mock(), Mock()
-        h.do_POST()
-        h.send_response.assert_called_once_with(400)
-        h.send_header.assert_any_call("Content-Type", "application/json")
-        h.send_header.assert_any_call("X-Request-Id", "tool-test")
-        error = json.loads(h.wfile.getvalue())["error"]
-        if path == "/api/chat":
-            self.assertIsInstance(error, str)
-        else:
-            self.assertEqual(error["type"], "invalid_request_error")
-        pool.acquire.assert_not_called()
-        pool.release.assert_not_called()
-
-    def test_disabled_dialect_rejects_tool_history_without_tool_definitions(self):
-        for dialect in ("auto", "off", None):
-            for path in ("/v1/chat/completions", "/api/chat"):
-                for message in ({"role": "tool", "content": "sunny"},
-                                {"role": "assistant", "tool_calls": [
-                                    {"type": "function", "function": {"name": "weather", "arguments": {}}}]}):
-                    with self.subTest(dialect=dialect, path=path, message=message):
-                        self.assert_rejected_before_routing(dialect, path, {"messages": [message]})
-
-    def test_active_dialect_rejects_legacy_or_malformed_turns(self):
-        for fields in ({"functions": [{"name": "weather"}]}, {"function_call": "auto"},
-                       {"messages": [{"role": "function", "content": "sunny"}]},
-                       {"messages": [{"role": "assistant", "function_call": {"name": "weather"}}]},
-                       {"messages": [{"role": "assistant", "tool_calls": {}}]},
-                       {"messages": [{"role": "user", "tool_call_id": "id", "content": "hello"}]},
-                       {"messages": [{"role": "tool", "tool_call_id": [], "content": "sunny"}]},
-                       {"messages": [{"role": "tool", "tool_call_id": "id"}]}):
-            with self.subTest(fields=fields):
-                self.assert_rejected_before_routing("chatml_qwen", "/v1/chat/completions", fields)
-        self.assert_rejected_before_routing("chatml_qwen", "/api/chat", {
-            "messages": [{"role": "tool", "tool_name": [], "content": "sunny"}]})
-
-    def test_text_only_request_accepts_disabled_tool_options(self):
-        messages = [{"role": "user", "content": "hello"}]
-        req = {"tools": [], "tool_choice": "none", "functions": [], "function_call": "none"}
-        self.assertEqual(server.ToolPrompt("off", "").prepare(req, messages, native=False, arch="qwen4exp"),
-                         messages)
-
-
-class HttpTokenizerLockTest(unittest.TestCase):
-    def test_helper_prepares_both_endpoints_while_worker_lock_is_held(self):
-        worker = server.EngineWorker.__new__(server.EngineWorker)
-        worker.arch, worker.eos_id = "phi3", -1
-        worker.lock = threading.Lock()
-        replica = server.ReplicaWorker(0, "0", worker, None)
-        pool = server.ReplicaPool([replica])
-        helper = server.TokHelper.__new__(server.TokHelper)
-        helper.lock = threading.Lock()
-        helper.p = Mock()
-        helper.p.stdout.readline.return_value = b"I 11\n"
-        helper.pieces = [b""] * 12
-        handler = server.make_http_handler(pool, helper, "tokhelper", "mock", ["0"], 0)
-        ready_to_decode = threading.Event()
-
-        def generate(prompt_ids, *_args, **_kwargs):
-            ready_to_decode.set()
-            with worker.lock:
-                self.assertTrue(prompt_ids)
-                return 0, "stop"
-
-        worker.generate_with_reason = generate
-        for path, body, expected_count in (
-            ("/v1/completions", {"prompt": "hello"}, 1),
-            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hello"}]}, 4),
-        ):
-            with self.subTest(path=path):
-                ready_to_decode.clear()
-                helper.p.stdin.write.reset_mock()
-                h = handler.__new__(handler)
-                raw = json.dumps(body).encode()
-                h.path, h.rfile, h.wfile = path, io.BytesIO(raw), io.BytesIO()
-                h.headers = {"Content-Length": str(len(raw))}
-                h.send_response = Mock()
-                h.send_header = h.end_headers = Mock()
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                    with worker.lock:
-                        response = executor.submit(h.do_POST)
-                        self.assertTrue(ready_to_decode.wait(2), "prompt preparation waited for decode")
-                        helper.p.stdin.write.assert_any_call(b"T 68656c6c6f\n")
-                    response.result(timeout=2)
-                h.send_response.assert_called_once_with(200)
-                self.assertEqual(json.loads(h.wfile.getvalue())["usage"]["prompt_tokens"], expected_count)
-
-    def test_native_tokenizer_owns_pipe_only_until_reply_is_read(self):
-        worker = server.EngineWorker.__new__(server.EngineWorker)
-        worker.lock = threading.Lock()
-        lock_states = []
-
-        class Reply(bytes):
-            def split(self):
-                lock_states.append(("parse", worker.lock.locked()))
-                return super().split()
-
-        def write(command):
-            self.assertEqual(command, b"E0 c3a9\n")
-            lock_states.append(("write", worker.lock.locked()))
-
-        def read():
-            lock_states.append(("read", worker.lock.locked()))
-            return Reply(b"@@IDS 8 9\n")
-
-        worker._write_all, worker._readline_bytes = write, read
-        self.assertEqual(worker.encode_text("é", parse_special=False), [8, 9])
-        self.assertEqual(lock_states, [("write", True), ("read", True), ("parse", False)])
-
-
-
-class VocabularyHandshakeTest(unittest.TestCase):
-    def load(self, reply):
-        worker = server.EngineWorker.__new__(server.EngineWorker)
-        worker.lock, worker._rx_buf, worker._out_fd = threading.Lock(), bytearray(reply), 101
-        worker._write_all = Mock()
-        with patch.object(server.os, "read", return_value=b""):
-            return worker.load_vocab_pieces()
-
-    def test_blank_line_is_a_valid_empty_piece(self):
-        self.assertEqual(self.load(b"@@VOCAB 3\n41\n\nc3a9\n"), [b"A", b"", "é".encode()])
-
-    def test_eof_and_unterminated_hex_are_truncated_entries(self):
-        for tail in (b"", b"42"):
-            with self.subTest(tail=tail), self.assertRaisesRegex(RuntimeError, "vocab.*piece 1 of 2"):
-                self.load(b"@@VOCAB 2\n41\n" + tail)
-
-    def test_legacy_helper_also_requires_a_complete_piece(self):
-        with patch.object(server.subprocess, "Popen") as popen:
-            popen.return_value.stdout.readline.side_effect = [b"V 2\n", b"41\n", b"42"]
-            with self.assertRaisesRegex(RuntimeError, "vocabulary ended before piece 1 of 2"):
-                server.TokHelper("fake", "fake.gguf")
-            popen.return_value.stdout.close.assert_called_once()
-
-
-    def legacy_reply(self, reply):
-        program = (
-            "import sys\n"
-            "assert sys.stdin.buffer.readline() == b'V\\n'\n"
-            "sys.stdout.buffer.write(b'V 3\\n41\\n42\\n43\\n'); sys.stdout.buffer.flush()\n"
-            "assert sys.stdin.buffer.readline().startswith(b'T ')\n"
-            f"sys.stdout.buffer.write({reply!r}); sys.stdout.buffer.flush()\n"
-        )
-        popen = subprocess.Popen
-        with patch.object(server.subprocess, "Popen", side_effect=lambda _cmd, **kw:
-                          popen([sys.executable, "-B", "-u", "-c", program], **kw)):
-            helper = server.TokHelper("fixture", "fixture.gguf")
+def inkling_marker_ids(tok: Any, worker: Any = None) -> dict[int, str]:
+    """Token id -> marker string for the Inkling structural markers that encode to one special token."""
+    out: dict[int, str] = {}
+    for mk in INKLING_MARKERS:
         try:
-            self.assertEqual(helper.pieces, [b"A", b"B", b"C"])
-            return helper.encode("test")
+            if isinstance(tok, NativeEngineTokenizer):
+                ids = tok.encode(mk, parse_special=True, worker=worker)
+            else:
+                ids = tok.encode(mk, parse_special=True)
+        except Exception:
+            continue
+        if len(ids) == 1:
+            out[ids[0]] = mk
+    return out
+
+
+def split_inkling_output(text: str, tool_calls: bool = False) -> tuple[str, str]:
+    """Non-streaming Inkling split: (reasoning_content, content) with every marker removed."""
+    sp = InklingStreamSplitter(tool_calls)
+    r1, t1 = sp.push(text)
+    r2, t2 = sp.flush()
+    return r1 + r2, t1 + t2
+
+
+class TokHelper:
+    """Optional legacy tokenizer subprocess wrapper (only used when explicitly requested)."""
+
+    def __init__(self, tok_bin: str, gguf_path: str):
+        self.p = subprocess.Popen(
+            [tok_bin, gguf_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        self.lock = threading.Lock()
+        try:
+            assert self.p.stdin and self.p.stdout
+            self.p.stdin.write(b"V\n")
+            self.p.stdin.flush()
+            hdr = self.p.stdout.readline().split()
+            if len(hdr) < 2 or hdr[0] not in (b"N", b"V"):
+                raise RuntimeError(f"tokhelper failed to initialize vocabulary (got {hdr!r})")
+            n = int(hdr[1])
+            self.pieces = []
+            for tid in range(n):
+                line = self.p.stdout.readline()
+                if not line.endswith(b"\n"):
+                    raise RuntimeError(f"tokhelper vocabulary ended before piece {tid} of {n}")
+                self.pieces.append(bytes.fromhex(line.strip().decode()))
+        except BaseException:
+            # A caller may fall back to native tokenization. The helper is
+            # not yet available to that caller's shutdown code.
+            try:
+                self.close()
+            except Exception:
+                pass  # Keep the original startup failure.
+            raise
+
+    def encode(self, text: str, parse_special: bool = True, worker: Any = None) -> list[int]:
+        del parse_special, worker
+        command = b"T " + text.encode("utf-8").hex().encode("ascii") + b"\n"
+        # This lock only owns the helper's pipes, independent of every decode worker.
+        with self.lock:
+            assert self.p.stdin and self.p.stdout
+            self.p.stdin.write(command)
+            self.p.stdin.flush()
+            reply = self.p.stdout.readline()
+        # EOF after a partial token list is not a complete protocol reply.
+        # Never forward a truncated prompt or IDs outside the vocabulary.
+        if not reply.endswith(b"\n"):
+            raise RuntimeError("tokhelper encode reply ended before newline")
+        r = reply.split()
+        if not r or r[0] != b"I":
+            raise RuntimeError("tokhelper encode failed")
+        ids = []
+        for x in r[1:]:
+            if x.startswith(b"-") and len(x) > 1 and x[1:].isascii() and x[1:].isdigit():
+                raise RuntimeError("tokhelper encode reply ID outside vocabulary")
+            if not (x.isascii() and x.isdigit()):
+                raise RuntimeError("tokhelper encode reply contains non-integer IDs")
+            tid = int(x)
+            if tid >= len(self.pieces):
+                raise RuntimeError("tokhelper encode reply ID outside vocabulary")
+            ids.append(tid)
+        return ids
+
+    def piece_bytes(self, tid: int) -> bytes:
+        return self.pieces[tid] if 0 <= tid < len(self.pieces) else b""
+
+    def close(self) -> None:
+        try:
+            if self.p.poll() is None:
+                self.p.terminate()
+                try:
+                    self.p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.p.kill()
+                    self.p.wait()
         finally:
-            helper.close()
-
-    def test_legacy_helper_rejects_partial_id_reply(self):
-        # A helper dies after writing a plausible prefix of its token list.
-        with self.assertRaisesRegex(RuntimeError, "reply ended before newline"):
-            self.legacy_reply(b"I 1")
-
-    def test_legacy_helper_rejects_negative_id(self):
-        with self.assertRaisesRegex(RuntimeError, "outside vocabulary"):
-            self.legacy_reply(b"I -1\n")
-
-    def test_legacy_helper_rejects_past_end_id(self):
-        with self.assertRaisesRegex(RuntimeError, "outside vocabulary"):
-            self.legacy_reply(b"I 3\n")
-
-    def test_legacy_helper_accepts_complete_valid_and_empty_id_replies(self):
-        self.assertEqual(self.legacy_reply(b"I 0 2\n"), [0, 2])
-        self.assertEqual(self.legacy_reply(b"I\n"), [])
-
-
-class HttpRequestFailureTraceTest(unittest.TestCase):
-    WIRE_SIZE = len(b"R\nF 11\nG 42\n")
-
-    def _post(self, *, stream=False, prefill=False, fail=True, encode_fail=False, invalid=False,
-              disconnect=None, native=False, encode_reply=b"I 11\n"):
-        worker = server.EngineWorker.__new__(server.EngineWorker)
-        worker.arch, worker.eos_id = "phi3", -1
-        replica = server.ReplicaWorker(0, "0", worker, None)
-        self.pool = server.ReplicaPool([replica])
-        helper = server.TokHelper.__new__(server.TokHelper)
-        helper.lock = threading.Lock()
-        helper.p = Mock()
-        helper.p.stdout.readline.return_value = encode_reply
-        helper.pieces = [b""] * 12
-        if encode_fail:
-            helper.p.stdout.readline.side_effect = RuntimeError("private encoder detail")
-        handler = server.make_http_handler(self.pool, helper, "tokhelper", "mock", ["0"], 0)
-
-        def generate(prompt_ids, *_args, on_prefill, **_kwargs):
-            self.assertEqual(prompt_ids, [11])
-            if prefill:
-                on_prefill(0)
-            if fail:
-                raise RuntimeError("private worker detail")
-            return 0, "stop"
-
-        if native:
-            # Real pipe descriptors: Windows recovery duplicates _out_fd via os.dup().
-            r_fd, w_fd = os.pipe()
-            worker.lock, worker.ready = threading.Lock(), True
-            worker._in_fd, worker._out_fd, worker._rx_buf = w_fd, r_fd, bytearray()
-
-            def close_pipe():
-                # Close write end first so Windows _PipeReaders gets immediate EOF.
-                try:
-                    os.close(w_fd)
-                except OSError:
-                    pass
-                readers = worker._pipe_readers
-                if readers is not None:
-                    readers.close()
-                try:
-                    os.close(r_fd)
-                except OSError:
-                    pass
-
-            self.addCleanup(close_pipe)
-            helper.pieces = [b"A"] + [b""] * 11
-        else:
-            worker.generate_with_reason = generate
-        h = handler.__new__(handler)
-        req = {"prompt": "private prompt", "max_tokens": 42, "stream": stream}
-        if invalid:
-            req["stop"] = [0]
-        raw = json.dumps(req).encode()
-        h.path, h.rfile, h.wfile = "/v1/completions", io.BytesIO(raw), io.BytesIO()
-        if disconnect:
-            h.wfile.write = Mock(side_effect=disconnect)
-        h.headers = {"Content-Length": str(len(raw)), "X-Request-Id": "private header"}
-        h.send_response = Mock()
-        h.send_header, h.end_headers = Mock(), Mock()
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            h.do_POST()
-        self.assertEqual(replica.in_flight, 0)
-        return h, stderr.getvalue()
-
-    def _assert_trace(self, h, log, phase, prompt, output, error="RuntimeError"):
-        headers = dict(call.args for call in h.send_header.call_args_list)
-        trace_id = headers["X-Arcane-Trace-Id"]
-        self.assertIn(f"request_failure id={trace_id} api=openai", log)
-        self.assertIn(f"phase={phase} replica=0 prompt_tokens={prompt} max_tokens={output}", log)
-        self.assertIn(f"error={error}", log)
-        self.assertEqual(len(log.splitlines()), 1)
-        self.assertEqual(headers["X-Request-Id"], "private header")
-        self.assertNotIn("private", log)
-
-    def test_nonstream_failure_before_prefill_marker_has_trace_and_keeps_body(self):
-        h, log = self._post()
-        h.send_response.assert_called_once_with(500)
-        self.assertEqual(json.loads(h.wfile.getvalue()), {"error": {"message": "private worker detail"}})
-        self._assert_trace(h, log, "generate-before-prefill-marker", 1, 42)
-
-    def test_stream_failure_after_prefill_before_flush_keeps_http_error_status(self):
-        h, log = self._post(stream=True, prefill=True)
-        h.send_response.assert_called_once_with(500)
-        self.assertIn("error", json.loads(h.wfile.getvalue()))
-        self._assert_trace(h, log, "generate-after-prefill-marker", 1, 42)
-
-    def test_native_pipe_failure_before_first_flush_returns_http_error(self):
-        for op, writes, reads, phase in (
-            ("partial write", [2, BrokenPipeError("private detail")], [], "before"),
-            ("closed stdin", [0], [], "before"),
-            ("reset read", [self.WIRE_SIZE], [OSError("private detail")], "before"),
-            ("reset EOF", [self.WIRE_SIZE], [b""], "before"),
-            ("prefill EOF", [self.WIRE_SIZE], [b"@@OK\n@@FED 1", b""], "before"),
-            ("first batch", [self.WIRE_SIZE], [b"@@OK\n@@FED 1\n", ConnectionResetError("private detail")], "after"),
-            ("generation EOF", [self.WIRE_SIZE], [b"@@OK\n@@FED 1\n", b""], "after"),
-        ):
-            with (self.subTest(op=op),
-                  patch.object(server.os, "write", side_effect=writes),
-                  patch.object(server.os, "read", side_effect=reads)):
-                h, log = self._post(stream=True, native=True)
-                h.send_response.assert_called_once_with(502)
-                body = h.wfile.getvalue()
-                self.assertEqual(json.loads(body)["error"]["type"], "server_error")
-                self.assertNotIn(b"private", body)
-                self._assert_trace(h, log, f"generate-{phase}-prefill-marker", 1, 42, "WorkerPipeError")
-                self.assertFalse(self.pool.primary.engine.ready)
-                with self.assertRaisesRegex(RuntimeError, "restart"):
-                    self.pool.acquire()
-
-    def test_native_pipe_failure_after_token_sends_one_sse_error(self):
-        with (patch.object(server.os, "write", return_value=self.WIRE_SIZE),
-              patch.object(server.os, "read", side_effect=[
-                  b"@@OK\n@@FED 1\n@@TOK 0\n", OSError("private detail")])):
-            h, log = self._post(stream=True, native=True)
-        h.send_response.assert_called_once_with(200)
-        token, error, done, trailing = h.wfile.getvalue().split(b"\n\n")
-        self.assertEqual(json.loads(token.removeprefix(b"data: "))["choices"][0]["text"], "A")
-        self.assertEqual(json.loads(error.removeprefix(b"data: "))["error"]["type"], "server_error")
-        self.assertNotIn(b"private", error)
-        self.assertEqual((done, trailing), (b"data: [DONE]", b""))
-        self._assert_trace(h, log, "generate-after-prefill-marker", 1, 42, "WorkerPipeError")
-        self.assertTrue(self.pool.primary.engine.broken)
-
-    def test_stream_client_disconnect_logs_and_recovers_worker(self):
-        for error in (BrokenPipeError, ConnectionResetError, OSError):
-            with (self.subTest(error=error), patch.object(server.os, "write", return_value=self.WIRE_SIZE),
-                  patch.object(server.selectors, "DefaultSelector"),
-                  patch.object(server.os, "read", side_effect=[b"@@OK\n@@FED 1\n@@TOK 0\n@@DONE 1 0\n", b"@@OK\n"])):
-                h, log = self._post(stream=True, native=True, disconnect=error)
-                h.send_response.assert_called_once_with(200)
-                h.wfile.write.assert_called_once()
-                self._assert_trace(h, log, "generate-after-prefill-marker", 1, 42, error.__name__)
-                self.assertEqual(self.pool.primary.engine.recovery_resets, 1)
-                self.assertFalse(self.pool.primary.engine.broken)
-
-    def test_client_disconnect_with_failed_drain_retires_worker(self):
-        with (patch.object(server.os, "write", return_value=self.WIRE_SIZE),
-              patch.object(server.selectors, "DefaultSelector"),
-              patch.object(server.os, "read", side_effect=[
-                  b"@@OK\n@@FED 1\n@@TOK 0\n", OSError("private detail")])):
-            h, log = self._post(stream=True, native=True, disconnect=BrokenPipeError)
-        h.send_response.assert_called_once_with(200)
-        h.wfile.write.assert_called_once()
-        self.assertIn("engine drain failed (WorkerPipeError)", log)
-        self.assertNotIn("private", log)
-        self.assertIsNone(self.pool.primary.engine._drain_deadline)
-        with self.assertRaisesRegex(RuntimeError, "restart"):
-            self.pool.acquire()
-
-    def test_truncated_legacy_reply_is_rejected_during_http_preparation(self):
-        h, log = self._post(encode_reply=b"I 11", stream=True)
-        h.send_response.assert_called_once_with(500)
-        self._assert_trace(h, log, "prepare", None, None)
-
-    def test_preparation_failure_has_trace_without_inventing_token_counts(self):
-        h, log = self._post(encode_fail=True, stream=True)
-        h.send_response.assert_called_once_with(500)
-        self._assert_trace(h, log, "prepare", None, None)
-
-    def test_success_and_invalid_request_are_not_logged_as_server_failures(self):
-        for invalid, status in ((False, 200), (True, 400)):
-            with self.subTest(status=status):
-                h, log = self._post(fail=False, invalid=invalid)
-                h.send_response.assert_called_once_with(status)
-                self.assertEqual(log, "")
-
-    def test_nonstream_client_disconnect_logs_once_without_a_second_response(self):
-        for error in (BrokenPipeError, ConnectionResetError):
-            with self.subTest(error=error):
-                h, log = self._post(fail=False, disconnect=error)
-                h.send_response.assert_called_once_with(200)
-                h.wfile.write.assert_called_once()
-                self.assertEqual(log.count("[universal_server] ERROR client disconnected"), 1)
-                self.assertTrue(h.close_connection)
-
-
-class SingleSlotServerTest(unittest.TestCase):
-    """Real HTTP threads and native pipe codec with synthetic engine replies."""
-
-    def setUp(self):
-        engine = self.engine = server.EngineWorker.__new__(server.EngineWorker)
-        engine.arch, engine.eos_id, engine.ctx, engine.slots = "phi3", -1, 1024, 1
-        engine.has_g2 = engine.supports_sampling = engine.ready = True
-        engine.capabilities = {"vision": "0"}
-        engine.lock, engine._rx_buf = threading.Lock(), bytearray()
-        engine.load_vocab_pieces = lambda: [bytes([i]) for i in range(256)]
-        engine._write_all = self._reply
-        self.commands, self.overrides = [], {}
-        self.tok = server.NativeEngineTokenizer(engine)
-        self.replica = server.ReplicaWorker(0, "0", engine, None)
-        self.pool = server.ReplicaPool([self.replica])
-
-    def _reply(self, wire):
-        self.assertTrue(self.engine.lock.locked())
-        self.assertEqual(self.engine._rx_buf, b"", "previous transaction left unread replies")
-        for line in wire.splitlines():
-            self.commands.append(line)
-            cmd, *args = line.split()
-            if cmd in self.overrides and line != b"S reset":
-                reply = self.overrides[cmd]
-            elif cmd in (b"E", b"E0"):
-                reply = b"@@IDS " + b" ".join(str(i).encode() for i in bytes.fromhex(args[0].decode()))
-            elif cmd in (b"R", b"S"):
-                reply = b"@@OK"
-            elif cmd == b"I":
-                key, width, height, filename = args
-                self.image = int(width), int(height), Path(os.fsdecode(filename)).read_bytes()
-                reply = b"@@IMG " + key + b" 1 9000"
-            elif cmd == b"F":
-                self.prompt = args
-                reply = b"@@FED 1"
-            elif cmd == b"G2":
-                reply = b"@@TOK " + (b"66" if b"66" in self.prompt else b"65") + b"\n@@DONE 1 0"
-            else:
-                self.fail(f"Unexpected command {cmd!r}")
-            self.engine._rx_buf.extend(reply + b"\n")
-
-    def _start_http(self, **kwargs):
-        groups = [r.card_spec for r in self.pool.replicas]
-        handler = server.make_http_handler(self.pool, self.tok, "native", "mock", groups, 0, **kwargs)
-        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.addCleanup(httpd.server_close)
-        thread = threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True)
-        thread.start()
-        self.addCleanup(thread.join, 2)
-        self.addCleanup(httpd.shutdown)
-        self.address = httpd.server_address
-        return httpd
-
-    def _request(self, path, body, content_type="application/json", method="POST", **headers):
-        if isinstance(body, dict):
-            body = json.dumps(body).encode()
-        with contextlib.closing(http.client.HTTPConnection(*self.address, timeout=5)) as conn:
-            conn.request(method, path, body, {"Content-Type": content_type, **headers})
-            response = conn.getresponse()
-            return response.status, response.read(), response.headers
-
-    def _generate_text(self, text):
-        output = text.encode()
-        self.overrides[b"G2"] = b"".join(b"@@TOK %d\n" % t for t in output) + b"@@DONE %d 0" % len(output)
-
-    def test_http_affinity_moves_tokenizer_reservation_and_reports_actual_replica(self):
-        peer = SimpleNamespace(arch="phi3", slots=1, eos_id=-1, supports_sampling=True,
-                               encode_text=Mock(side_effect=lambda text, **kw: list(text.encode())),
-                               generate_with_reason=Mock(return_value=(0, "stop")))
-        other = server.ReplicaWorker(1, "1", peer, None)
-        self.pool.replicas.append(other)
-        released = threading.Event()
-        release = self.pool.release
-
-        def release_and_signal(replica, gen_tokens=0):
-            release(replica, gen_tokens=gen_tokens)
-            released.set()
-
-        self.pool.release = release_and_signal
-        self._start_http()
-
-        def request(prompt, stream=False):
-            released.clear()
-            response = self._request("/v1/completions", {"prompt": prompt, "stream": stream})
-            # The client can read the final bytes before the handler updates live counters.
-            self.assertTrue(released.wait(3), "HTTP handler did not release the replica")
-            return response
-
-        prompt = "A" * 37
-        for text, stream in ((prompt, False), (prompt, True), (prompt + " longer", False)):
-            status, raw, headers = request(text, stream)
-            self.assertEqual(status, 200, raw)
-            self.assertEqual(headers["X-Arcane-Replica"], "0")
-            if stream:
-                self.assertIn(b"[DONE]", raw)
-            else:
-                self.assertEqual(json.loads(raw)["choices"][0]["text"], "A")
-        peer.encode_text.assert_called_once_with(prompt + " longer", parse_special=True)
-        peer.generate_with_reason.assert_not_called()
-        self.assertEqual([r.requests_total for r in self.pool.replicas], [3, 0])
-        self.assertEqual([r.tokens_generated for r in self.pool.replicas], [3, 0])
-        self.assertEqual(self.pool.health_summary()["in_flight"], 0)
-        status, _, headers = request("unrelated")
-        self.assertEqual((status, headers["X-Arcane-Replica"]), (200, "1"))
-
-    def test_engine_quit_and_pipe_close_wait_for_active_generation(self):
-        worker = self.engine
-        worker.proc = Mock(poll=Mock(return_value=None))
-        entered, resume, closing = threading.Event(), threading.Event(), threading.Event()
-        observed = []
-
-        def write(wire):
-            if wire == b"Q\n":
-                observed.append(("quit", worker.lock.locked()))
-            else:
-                self._reply(wire)
-
-        def on_token(_tid):
-            entered.set()
-            self.assertTrue(resume.wait(3))
-            observed.append(("token", worker.lock.locked()))
-
-        def close():
-            closing.set()
-            worker.close()
-
-        worker._write_all = write
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            generation = executor.submit(worker.generate, [65], 1, [], on_token)
-            try:
-                self.assertTrue(entered.wait(2))
-                shutdown = executor.submit(close)
-                self.assertTrue(closing.wait(2))
-                worker.proc.stdin.close.assert_not_called()
-                worker.proc.stdout.close.assert_not_called()
-            finally:
-                resume.set()
-            self.assertEqual(generation.result(timeout=2), 1)
-            shutdown.result(timeout=2)
-        self.assertEqual(observed, [("token", True), ("quit", True)])
-        worker.proc.stdin.close.assert_called_once_with()
-        worker.proc.stdout.close.assert_called_once_with()
-        with self.assertRaises(server.WorkerPipeError):
-            worker.generate([65], 1, [], on_token)
-
-    def test_http_close_drains_active_response_and_wakes_idle_client(self):
-        entered, resume = threading.Event(), threading.Event()
-        read_batch = self.engine._read_lines_batch
-
-        def pause():
-            entered.set()
-            self.assertTrue(resume.wait(4))
-            return read_batch()
-
-        self.engine._read_lines_batch = pause
-        httpd = self._start_http()
-        with (socket.create_connection(self.address, timeout=2) as idle,
-              concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor):
-            pending = executor.submit(self._request, "/v1/completions", {"prompt": "A"})
-            try:
-                self.assertTrue(entered.wait(2))
-                httpd.shutdown()
-                closing = executor.submit(httpd.server_close)
-                self.assertEqual(idle.recv(1), b"")
-                self.assertFalse(closing.done())
-                self.assertEqual(self.replica.in_flight, 1)
-            finally:
-                resume.set()
-            closing.result(timeout=2)
-            status, raw, _ = pending.result(timeout=2)
-        self.assertEqual(status, 200, raw)
-        self.assertEqual(json.loads(raw)["choices"][0]["text"], "A")
-        self.assertEqual(self.replica.in_flight, 0)
-
-    def test_half_close_single_slot_receives_same_http_200_as_open_client(self):
-        # #609: SHUT_WR after a complete POST must not look like a peer disconnect.
-        def post(stream, half_close):
-            data = json.dumps({"prompt": "A", "max_tokens": 1, "stream": stream}).encode()
-            headers = (b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
-                       b"Connection: close\r\nContent-Type: application/json\r\n"
-                       b"Content-Length: %d\r\n\r\n" % len(data))
-            self.commands.clear()
-            with socket.create_connection(self.address, timeout=5) as s:
-                with self.engine.lock:
-                    s.sendall(headers + data)
-                    if half_close:
-                        s.shutdown(socket.SHUT_WR)
-                    time.sleep(0.03)
-                response = b"".join(iter(lambda: s.recv(65536), b""))
-            head, _, body = response.partition(b"\r\n\r\n")
-            status = head.split(b"\r\n", 1)[0]
-            if not stream:
-                payload = json.loads(body)
-                result = (status, payload["choices"])
-            else:
-                events = [json.loads(line[6:]) for line in body.splitlines()
-                          if line.startswith(b"data: ") and line[6:] != b"[DONE]"]
-                self.assertIn(b"data: [DONE]\n\n", body)
-                result = (status, [ev["choices"] for ev in events])
-            return result
-
-        self._start_http()
-        for stream in (False, True):
-            with self.subTest(stream=stream):
-                open_result = post(stream, False)
-                self.assertEqual(open_result[0].split()[1], b"200")
-                self.assertEqual(self.commands[-3:], [b"R", b"F 65", b"G2 1"])
-                half_result = post(stream, True)
-                self.assertEqual(half_result, open_result)
-                self.assertEqual(self.commands[-3:], [b"R", b"F 65", b"G2 1"])
-
-    def test_stream_cancel_half_close_vs_real_disconnect(self):
-        def loopback_pair():
-            listener = socket.socket()
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(1)
-            self.addCleanup(listener.close)
-            client = socket.create_connection(listener.getsockname(), timeout=2)
-            server_side, _ = listener.accept()
-            self.addCleanup(client.close)
-            self.addCleanup(server_side.close)
-            return client, server_side
-
-        # Real loopback SHUT_WR (TCP, so no POLLHUP on Linux): half-close is not a disconnect.
-        client, server_side = loopback_pair()
-        client.shutdown(socket.SHUT_WR)
-        cancel = server._StreamCancel(server_side, allow_half_close=True)
-        cancel.poll_client()
-        self.assertFalse(cancel.disconnected)
-        self.assertFalse(cancel.is_set())
-
-        # Real loopback RST: socket error flags/SO_ERROR mark the peer disconnected.
-        client, server_side = loopback_pair()
-        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
-        client.close()
-        cancel = server._StreamCancel(server_side, allow_half_close=True)
-        deadline = time.monotonic() + 2
-        while not cancel.disconnected and time.monotonic() < deadline:
-            cancel.poll_client()
-            time.sleep(0.01)
-        self.assertTrue(cancel.disconnected)
-        self.assertTrue(cancel.is_set())
-
-        # Real loopback TCP urgent/OOB byte (POLLPRI without POLLIN): must not block!
-        client, server_side = loopback_pair()
-        server_side.settimeout(0.5)
-        client.send(b"!", socket.MSG_OOB)
-        self.assertTrue(select.select([], [], [server_side], 2)[2])
-        cancel = server._StreamCancel(server_side, allow_half_close=True)
-        cancel.poll_client()
-        self.assertFalse(cancel.disconnected)
-        self.assertFalse(cancel.is_set())
-
-        # Exceptional readiness alone may indicate OOB data; avoid a blocking peek.
-        for error in (0, 10054):
-            with self.subTest(exceptional_socket_error=error):
-                exceptional_client = Mock()
-                exceptional_client.getsockopt.return_value = error
-                exceptional_select = SimpleNamespace(
-                    select=Mock(return_value=([], [], [exceptional_client])))
-                with patch.object(server, "select", exceptional_select):
-                    cancel = server._StreamCancel(exceptional_client, allow_half_close=True)
-                    cancel.poll_client()
-                self.assertEqual(cancel.disconnected, bool(error))
-                self.assertEqual(cancel.is_set(), bool(error))
-                exceptional_client.recv.assert_not_called()
-
-        # Portable select fallback (no select.poll, as on Windows).
-        fake_client = Mock()
-        fake_client.recv.return_value = b""
-        fake_client.getsockopt.return_value = 0
-        fake_select = SimpleNamespace(select=Mock(return_value=([fake_client], [], [])))
-        with patch.object(server, "select", fake_select):
-            cancel = server._StreamCancel(fake_client, allow_half_close=True)
-            cancel.poll_client()
-            self.assertFalse(cancel.disconnected)
-            fake_client.getsockopt.return_value = 104
-            cancel.poll_client()
-            self.assertTrue(cancel.disconnected)
-
-        fake_client = Mock()
-        fake_client.recv.side_effect = OSError("connection reset")
-        fake_select = SimpleNamespace(select=Mock(return_value=([fake_client], [], [])))
-        with patch.object(server, "select", fake_select):
-            cancel = server._StreamCancel(fake_client, allow_half_close=True)
-            cancel.poll_client()
-            self.assertTrue(cancel.disconnected)
-            self.assertTrue(cancel.is_set())
-
-    def test_tool_selection_filters_before_indexing_and_limiting(self):
-        self._start_http(tool_dialect="chatml_qwen")
-        tools = [{"type": "function", "function": {"name": name}} for name in ("weather", "clock")]
-        grouped = ('<tool_call>[{"name":"unknown"},{"name":"weather"},'
-                   '{"name":"clock","arguments":{"zone":"UTC"}}]</tool_call>')
-        bare = "<function=clock></function>"
-        wrong = '<tool_call>{"name":"weather"}</tool_call><function=weather></function>'
-        cases = [
-            (grouped + bare, {}, ["weather", "clock", "clock"]),
-            (grouped + bare, {"parallel_tool_calls": False}, ["weather"]),
-            (grouped + bare, {"tool_choice": tools[1], "parallel_tool_calls": False}, ["clock"]),
-            (wrong, {"tool_choice": tools[1]}, []),
-            ('<tool_call>{"name":"unknown"}</tool_call><function=unknown></function>', {}, []),
-        ]
-        for output, fields, expected in cases:
-            self._generate_text(output)
-            for stream in (False, True):
-                with self.subTest(output=output, fields=fields, stream=stream):
-                    status, raw, _ = self._request("/v1/chat/completions", {
-                        "messages": [{"role": "user", "content": "Check"}], "tools": tools,
-                        "stream": stream, **fields})
-                    self.assertEqual(status, 200, raw)
-                    if stream:
-                        choices = [json.loads(line[6:])["choices"][0] for line in raw.splitlines()
-                                   if line.startswith(b"data: {")]
-                        parts = [choice["delta"] for choice in choices]
-                    else:
-                        choices = json.loads(raw)["choices"]
-                        parts = [choices[0]["message"]]
-                    calls = [call for part in parts for call in part.get("tool_calls", [])]
-                    self.assertEqual([c["function"]["name"] for c in calls], expected)
-                    self.assertEqual(choices[-1]["finish_reason"], "tool_calls" if expected else "stop")
-                    self.assertEqual("".join(p.get("content") or "" for p in parts), "" if expected else output)
-                    if stream:
-                        self.assertEqual([c["index"] for c in calls], list(range(len(expected))))
-                    if expected == ["clock"]:
-                        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"zone": "UTC"})
-
-    def test_named_single_call_through_anthropic_and_ollama_adapters(self):
-        self._start_http(tool_dialect="generic_json")
-        self._generate_text('[{"name":"other"},{"name":"weather"},{"name":"clock"},{"name":"clock"}]')
-        messages = [{"role": "user", "content": "Check"}]
-        tools = [{"name": "weather"}, {"name": "clock"}]
-        status, raw, _ = self._request("/v1/messages", {
-            "messages": messages, "max_tokens": 128, "tools": tools,
-            "tool_choice": {"type": "tool", "name": "clock", "disable_parallel_tool_use": True}})
-        self.assertEqual(status, 200, raw)
-        reply = json.loads(raw)
-        self.assertEqual(reply["stop_reason"], "tool_use")
-        self.assertEqual([(b["type"], b["name"]) for b in reply["content"]], [("tool_use", "clock")])
-
-        functions = [{"type": "function", "function": tool} for tool in tools]
-        status, raw, _ = self._request("/api/chat", {
-            "messages": messages, "tools": functions, "tool_choice": functions[1], "parallel_tool_calls": False})
-        self.assertEqual(status, 200, raw)
-        rows = [json.loads(line) for line in raw.splitlines()]
-        calls = [c for row in rows for c in row["message"].get("tool_calls", [])]
-        self.assertEqual([c["function"]["name"] for c in calls], ["clock"])
-
-    def test_openai_completion_limits_and_single_choice_only(self):
-        self._start_http()
-        for path, body in (("/v1/completions", {"prompt": "hi"}),
-                           ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})):
-            before = self.replica.requests_total
-            for field, values in (("n", [0, 2, True, "1", None]),
-                                  ("max_completion_tokens", [-1, 2**31, 1.5, False, "3"])):
-                for value in values:
-                    with self.subTest(path=path, field=field, value=value):
-                        status, raw, headers = self._request(path, {**body, field: value, "stream": True})
-                        self.assertEqual(status, 400, raw)
-                        self.assertEqual(headers.get_content_type(), "application/json")
-                        self.assertIn(field, json.loads(raw)["error"]["message"])
-            self.assertEqual(self.replica.requests_total, before)
-            for limits, expected in (({"max_completion_tokens": 7}, 7),
-                                     ({"max_completion_tokens": 3, "max_tokens": 9}, 3),
-                                     ({"max_completion_tokens": None, "max_tokens": 5}, 5)):
-                status, raw, _ = self._request(path, {**body, "n": 1, **limits})
-                self.assertEqual(status, 200, raw)
-                self.assertEqual(self.commands[-1].split()[:2], [b"G2", str(expected).encode()])
-            status, raw, _ = self._request(path, {**body, "max_completion_tokens": 0, "max_tokens": 9})
-            self.assertEqual(status, 200, raw)
-            self.assertEqual(json.loads(raw)["usage"]["completion_tokens"], 0)
-
-    def test_stream_values_on_all_generation_routes(self):
-        self._start_http()
-        chat = {"messages": [{"role": "user", "content": "hi"}]}
-        for path, body in (("/v1/completions", {"prompt": "hi"}), ("/v1/chat/completions", chat),
-                           ("/v1/messages", {**chat, "max_tokens": 3}), ("/api/chat", chat),
-                           ("/api/generate", {"prompt": "hi"})):
-            for value in ("false", "0", "true", "maybe", 2, [], None):
-                with self.subTest(path=path, stream=value):
-                    before = self.replica.requests_total
-                    status, raw, headers = self._request(path, {**body, "stream": value})
-                    if value == "true":
-                        self.assertEqual(status, 200, raw)
-                        expected = "application/x-ndjson" if path.startswith("/api/") else "text/event-stream"
-                        self.assertEqual(headers.get_content_type(), expected)
-                    else:
-                        self.assertEqual(headers.get_content_type(), "application/json")
-                        if value in ("false", "0"):
-                            self.assertEqual(status, 200, raw)
-                            self.assertNotIn("error", json.loads(raw))
-                        else:
-                            self.assertEqual(status, 400, raw)
-                            self.assertIn("stream", str(json.loads(raw)["error"]))
-                            self.assertEqual(self.replica.requests_total, before)
-
-    def test_ollama_lifecycle_probes_skip_worker_but_image_only_prompts_generate(self):
-        self.engine.capabilities["vision"] = "1"
-        self._start_http()
-        for path, empty in (("/api/chat", {"messages": []}), ("/api/generate", {"prompt": ""})):
-            for body, reason in (({}, "load"), ({**empty, "keep_alive": "5m"}, "load"),
-                                 ({"keep_alive": 0}, "unload"), ({**empty, "keep_alive": "0s"}, "unload")):
-                for stream in (False, True):
-                    with self.subTest(path=path, body=body, stream=stream):
-                        status, raw, headers = self._request(path, {"model": "mock", "stream": stream, **body})
-                        self.assertEqual(status, 200, raw)
-                        self.assertEqual(headers.get_content_type(),
-                                         "application/x-ndjson" if stream else "application/json")
-                        event = json.loads(raw)
-                        self.assertEqual((event["done"], event["done_reason"], event["eval_count"]), (True, reason, 0))
-                        self.assertEqual(event["message"]["content"] if path == "/api/chat" else event["response"], "")
-            self.assertEqual(self._request(path, {"model": "missing", **empty})[0], 404)
-            self.assertEqual(self._request(path, {"stream": "invalid", **empty})[0], 400)
-        self.assertEqual(self.replica.requests_total, 0)
-        self.assertFalse(self.commands)
-        image = base64.b64encode(b"P6\n1 1\n255\n\xff\x00\x00").decode()
-        status, raw, _ = self._request("/api/generate", {"images": [image], "stream": False, "keep_alive": 0})
-        self.assertEqual(status, 200, raw)
-        self.assertEqual(json.loads(raw)["eval_count"], 1)
-        self.assertIn(b"9000", self.prompt)
-
-    def test_anthropic_stop_sequence_or_internal_delimiter(self):
-        self._start_http()
-        body = {"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}],
-                "stop_sequences": ["later", "éEND"]}
-        for delimiter, reason, sequence in (("éEND", "stop_sequence", "éEND"), ("<|end|>", "end_turn", None)):
-            self._generate_text("hello" + delimiter + "later")
-            for stream in (False, True):
-                with self.subTest(delimiter=delimiter, stream=stream):
-                    status, raw, _ = self._request("/v1/messages", {**body, "stream": stream})
-                    self.assertEqual(status, 200, raw)
-                    if stream:
-                        events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: ")]
-                        self.assertEqual([e["type"] for e in events[-2:]], ["message_delta", "message_stop"])
-                        text = "".join(e["delta"]["text"] for e in events if e["type"] == "content_block_delta")
-                        final = events[-2]["delta"]
-                    else:
-                        final = json.loads(raw)
-                        text = final["content"][0]["text"]
-                    self.assertEqual(text, "hello")
-                    self.assertEqual((final["stop_reason"], final["stop_sequence"]), (reason, sequence))
-
-    def test_anthropic_schema_rejected_before_routing(self):
-        self._start_http()
-        for stream in (False, True):
-            status, raw, headers = self._request("/v1/messages", {
-                "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "stream": stream,
-                "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}})
-            self.assertEqual(status, 400, raw)
-            self.assertEqual(headers.get_content_type(), "application/json")
-            error = json.loads(raw)["error"]
-            self.assertEqual(error["type"], "invalid_request_error")
-            self.assertIn("output_config.format", error["message"])
-        self.assertEqual(self.replica.requests_total, 0)
-
-    def test_anthropic_multimodal_tool_result_keeps_error_prefix(self):
-        image = {"type": "image", "source": {"type": "url", "url": "https://example.test/error.png"}}
-        text = {"type": "text", "text": "failure"}
-        for content in ([image], [text, image], [image, text]):
-            result = {"type": "tool_result", "tool_use_id": "id1", "content": content}
-            parts = server._anthropic_tool_result(result)["content"]
-            self.assertIn({"type": "image_url", "image_url": {"url": image["source"]["url"]}}, parts)
-            failed = server._anthropic_tool_result({**result, "is_error": True})
-            self.assertEqual(failed["content"], [{"type": "text", "text": "Error: "}, *parts])
-        for content in ("failure", [text]):
-            failed = server._anthropic_tool_result({"tool_use_id": "id1", "is_error": True, "content": content})
-            self.assertEqual(failed["content"], "Error: failure")
-
-    def test_ollama_parallel_tool_calls_have_distinct_indexes_and_ids(self):
-        self._start_http(tool_dialect="chatml_qwen", chat_template="<tool_call>")
-        output = b''.join(b'<tool_call>{"name":"weather","arguments":{"city":"' + city + b'"}}</tool_call>'
-                          for city in (b"Paris", b"Rome"))
-        self.overrides[b"G2"] = b"".join(b"@@TOK %d\n" % t for t in output) + b"@@DONE %d 0" % len(output)
-        for stream in (False, True):
-            with self.subTest(stream=stream):
-                status, raw, _ = self._request("/api/chat", {
-                    "model": "mock", "messages": [{"role": "user", "content": "Check both cities"}],
-                    "tools": [{"type": "function", "function": {"name": "weather"}}], "stream": stream})
-                self.assertEqual(status, 200, raw)
-                rows = [json.loads(line) for line in raw.splitlines()] if stream else [json.loads(raw)]
-                calls = [c for row in rows for c in row["message"].get("tool_calls", [])]
-                self.assertEqual([c["function"] for c in calls], [
-                    {"index": 0, "name": "weather", "arguments": {"city": "Paris"}},
-                    {"index": 1, "name": "weather", "arguments": {"city": "Rome"}}])
-                self.assertEqual(len({c["id"] for c in calls}), 2)
-                self.assertTrue(all(c["id"].startswith("call_") for c in calls))
-
-    def test_greedy_repetition_penalty_reaches_worker_and_resets(self):
-        self._start_http()
-        for penalty in (1.15, 1.0):
-            status, raw, _ = self._request("/v1/completions", {
-                "prompt": "A", "temperature": 0, "repetition_penalty": penalty,
-                "repetition_last_n": 12, "seed": 42})
-            self.assertEqual(status, 200, raw)
-        self.assertEqual([cmd for cmd in self.commands if cmd.startswith(b"S ")], [
-            b"S temp=0.0 top_p=1.0 top_k=0 min_p=0.0 rep=1.15 rep_n=12 seed=42", b"S reset"])
-
-    def test_overlapping_chat_and_completion_share_one_slot_and_locked_cache(self):
-        first_decoding, both_routed = threading.Event(), threading.Event()
-        read_batch = self.engine._read_lines_batch
-        acquire = self.pool.acquire
-        cache_lock = self.tok._short_cache_lock
-
-        class CheckedCache(dict):
-            def get(self, key):
-                if not cache_lock.locked():
-                    raise AssertionError("unlocked cache lookup")
-                return super().get(key)
-
-        def acquire_replica():
-            replica = acquire()
-            if replica.in_flight == 2:
-                both_routed.set()
-            return replica
-
-        def read_after_overlap():
-            first_decoding.set()
-            self.assertTrue(both_routed.wait(2))
-            return read_batch()
-
-        self.tok._short_cache = CheckedCache()
-        self.engine._read_lines_batch = read_after_overlap
-        self.pool.acquire = acquire_replica
-        self._start_http()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            first = executor.submit(self._request, "/v1/completions", {"prompt": "A"})
-            self.assertTrue(first_decoding.wait(2))
-            second = executor.submit(self._request, "/v1/chat/completions",
-                                     {"messages": [{"role": "user", "content": "B"}]})
-            for request, expected in ((first, "A"), (second, "B")):
-                status, body, _ = request.result(timeout=5)
-                self.assertEqual(status, 200, body)
-                choice = json.loads(body)["choices"][0]
-                self.assertEqual(choice.get("text") or choice["message"]["content"], expected)
-        self.assertTrue(both_routed.is_set())
-        self.assertFalse(self.engine._rx_buf)
-
-    def test_bounds_before_routing_and_ollama_remaining_context(self):
-        self._start_http()
-        for value in (-1, -0.5, 2**31, 2**63):
-            status, raw, _ = self._request("/v1/completions", {"prompt": "A", "max_tokens": value, "stream": True})
-            self.assertEqual(status, 400)
-            self.assertIn("max_tokens", json.loads(raw)["error"]["message"])
-        self.assertEqual(self.replica.requests_total, 0)
-        self.assertFalse(self.commands)
-        self.assertEqual(self._request("/v1/completions", {"prompt": "A", "max_tokens": 2**31 - 1})[0], 200)
-        self.assertEqual(self.commands[-1], b"G2 1023")
-        for path in ("/api/chat", "/api/generate"):
-            body = {"stream": False, "prompt": "A", "messages": [{"role": "user", "content": "A"}]}
-            for value in (-2, 2**31):
-                self.assertEqual(self._request(path, {**body, "options": {"num_predict": value}})[0], 400)
-            self.assertEqual(self._request(path, {**body, "options": {"num_predict": -1}})[0], 200)
-            self.assertEqual(int(self.commands[-1].split()[1]), self.engine.ctx - len(self.prompt))
-
-    def test_request_rejections_do_not_poison_next_stream_or_return_500(self):
-        self._start_http()
-        for cmd, reason in ((b"S", b"bad_sampling"), (b"F", b"bad_request"), (b"G2", b"bad_request")):
-            for stream in (True, False):
-                with self.subTest(cmd=cmd, stream=stream):
-                    self.overrides[cmd] = b"@@ERR " + reason + b" rejected"
-                    status, raw, _ = self._request("/v1/completions",
-                                                   {"prompt": "A", "temperature": 0.7, "stream": stream})
-                    self.assertEqual(status, 400, raw)
-                    self.assertEqual(json.loads(raw)["error"]["type"], "invalid_request_error")
-                    self.assertIn(reason, raw)
-                    self.overrides.clear()
-                    self.assertEqual(self._request("/v1/completions", {"prompt": "B"})[0], 200)
-
-    def test_callback_failure_drains_current_and_later_batches_before_reuse(self):
-        for same_batch in (False, True):
-            with self.subTest(same_batch=same_batch):
-                tail = b"@@TOK 3\n@@DONE 3 0"
-                self.overrides[b"G2"] = b"@@TOK 1\n@@TOK 2" + (b"\n" + tail if same_batch else b"")
-                callback = Mock(side_effect=ValueError("client callback failed"))
-                with patch.object(self.engine, "_read_pipe", return_value=tail + b"\n") as read:
-                    with self.assertRaisesRegex(ValueError, "client callback failed"):
-                        self.engine.generate_with_reason([65], 3, [], callback)
-                self.assertEqual(read.call_count, 0 if same_batch else 1)
-                callback.assert_called_once_with(1)
-                self.overrides.clear()
-                tokens = []
-                self.engine.generate_with_reason([66], 1, [], tokens.append)
-                self.assertEqual(tokens, [66])
-
-    def test_callback_drain_eof_or_partial_line_timeout_disables_worker(self):
-        read_fd, write_fd = os.pipe()
-        self.addCleanup(os.close, read_fd)
-        self.engine._out_fd = read_fd
-        self.engine._drain_timeout = 0.05
-        self.overrides[b"G2"] = b"@@TOK 65"
-        with os.fdopen(write_fd, "wb", buffering=0) as writer:
-            for eof in (False, True):
-                self.engine.ready, self.engine.broken = True, False
-                if eof:
-                    writer.close()
-                else:
-                    writer.write(b"@@DO")
-                with contextlib.redirect_stderr(io.StringIO()) as log, self.assertRaisesRegex(ValueError, "callback"):
-                    self.engine.generate_with_reason([65], 2, [], Mock(side_effect=ValueError("callback")))
-                self.assertIn("EOFError" if eof else "TimeoutError", log.getvalue())
-                self.assertFalse(self.engine.ready)
-                with self.assertRaisesRegex(RuntimeError, "restart"):
-                    self.pool.acquire()
-                self.engine._rx_buf.clear()
-
-    def test_main_port_transcriptions_and_preflight(self):
-        helper = Mock()
-        helper.transcribe.return_value = "café"
-        self._start_http(audio_helper=helper)
-        audio = b"RIFF\x00\xff\r\nWAVE\r\n--not-a-delimiter\r\n"
-        for path in ("/v1/audio/transcriptions", "/audio/transcriptions"):
-            status, _, headers = self._request(path, b"", method="OPTIONS")
-            self.assertEqual(status, 204)
-            self.assertEqual(headers["Access-Control-Allow-Origin"], "*")
-            self.assertIn("POST", headers["Access-Control-Allow-Methods"])
-            for fmt in (None, "json", "text", "verbose_json"):
-                fields = (("model", "whisper-1"),) + ((("response_format", fmt),) if fmt else ())
-                payload, mime = server._audio_multipart(fields, audio, "wav")
-                status, raw, headers = self._request(path, payload, mime)
-                self.assertEqual(status, 200, raw)
-                helper.transcribe.assert_called_with(audio, "wav")
-                if fmt == "text":
-                    self.assertEqual(headers.get_content_type(), "text/plain")
-                    self.assertEqual(raw.decode(), "café")
-                else:
-                    self.assertEqual(headers.get_content_type(), "application/json")
-                    expected = {"text": "café"}
-                    if fmt == "verbose_json":
-                        expected["task"] = "transcribe"
-                    self.assertEqual(json.loads(raw), expected)
-        self.assertEqual(self.replica.requests_total, 0)
-
-    def test_upload_mime_fallback_size_and_format_errors(self):
-        helper = Mock()
-        helper.transcribe.return_value = "ok"
-        self._start_http(audio_helper=helper)
-        path = "/v1/audio/transcriptions"
-        body, mime = server._audio_multipart((), b"\x1aE\xdf\xa3clip", "webm")
-        self.assertEqual(self._request(path, body.replace(b"audio.webm", b"blob"), mime)[0], 200)
-        helper.transcribe.assert_called_once_with(b"\x1aE\xdf\xa3clip", "webm")
-        bad = server._audio_multipart((("response_format", "srt"),), b"clip", "wav")
-        for payload, ctype in (bad, (body, "application/json"), (body[:-6], mime),
-                               (body.replace(b'name="file"', b'name="other"'), mime)):
-            self.assertEqual(self._request(path, payload, ctype)[0], 400)
-        status, _, _ = self._request(path, b"", mime, **{"Content-Length": str(64 * 1024**2 + 1)})
-        self.assertEqual(status, 413)
-        helper.transcribe.assert_called_once()
-
-    def _chat_part(self, kind, value):
-        msg = {"role": "user", "content": [{"type": kind, kind: value}]}
-        return self._request("/v1/chat/completions", {"messages": [msg], "max_tokens": 1})
-
-    def test_audio_helper_full_endpoint_and_whisper_fallback_paths(self):
-        root = "https://helper.invalid/speech"
-        endpoint = root + "/v1/audio/transcriptions"
-        for suffix in ("", "/v1/", "/v1/audio/transcriptions", "/audio/transcriptions/"):
-            with self.subTest(suffix=suffix), patch.object(server, "_helper_opener") as opener:
-                self.assertEqual(server._helper_base(root + suffix), root + "/v1")
-                send = opener.return_value.open
-                send.side_effect = [HTTPError(endpoint, 405, "Method Not Allowed", {}, None),
-                                    io.BytesIO(b'{"text":" hello "}')]
-                self.assertEqual(server._audio_helper_transcribe(root + suffix, b"clip", "wav"), "hello")
-                self.assertEqual([call.args[0].full_url for call in send.call_args_list],
-                                 [endpoint, root + "/inference"])
-
-    def test_transcription_helper_failures_and_chat_compatibility(self):
-        path = "/v1/audio/transcriptions"
-        endpoint = "https://helper.invalid" + path
-        self._start_http(audio_helper=endpoint)
-        audio = b"RIFF0000WAVE"
-        upload = server._audio_multipart((), audio, "wav")
-        with (patch.object(server, "_normalize_audio_wav", return_value=(audio, "wav")),
-              patch.object(server, "_helper_opener") as opener):
-            send = opener.return_value.open
-            for failure, expected in ((URLError("connection refused"), 502),
-                                      (HTTPError(endpoint, 503, "Unavailable", {}, None), 502),
-                                      (HTTPError(endpoint, 400, "Invalid audio", {}, None), 400)):
-                with self.subTest(failure=str(failure)):
-                    send.side_effect = failure
-                    status, raw, _ = self._request(path, *upload)
-                    self.assertEqual(status, expected, raw)
-                    self.assertEqual(json.loads(raw)["error"]["type"],
-                                     "server_error" if expected == 502 else "invalid_request_error")
-            send.side_effect = [HTTPError(endpoint, 404, "Not Found", {}, None), TimeoutError()]
-            self.assertEqual(self._request(path, *upload)[0], 502)
-            send.side_effect = URLError("connection refused")
-            part = {"data": base64.b64encode(audio).decode(), "format": "wav"}
-            status, raw, _ = self._chat_part("input_audio", part)
-            self.assertEqual(status, 400, raw)
-            self.assertEqual(json.loads(raw)["error"]["type"], "invalid_request_error")
-        self.assertEqual(self.replica.requests_total, 0)
-
-    def test_audio_helper_json_errors_are_never_cached_as_transcripts(self):
-        self._start_http(audio_helper="https://helper.invalid")
-        upload = server._audio_multipart((), b"clip", "wav")
-        with (patch.object(server, "_normalize_audio_wav", return_value=(b"clip", "wav")),
-              patch.object(server, "_helper_opener") as opener):
-            opener.return_value.open.side_effect = [
-                io.BytesIO(b'{"error":{"message":"failed"}}'),
-                io.BytesIO(b'{"error":"failed","text":"ignore"}'),
-                io.BytesIO(b" plain transcript\n"),
-            ]
-            for expected in (502, 502, 200):
-                status, raw, _ = self._request("/v1/audio/transcriptions", *upload)
-                self.assertEqual(status, expected, raw)
-            self.assertEqual(json.loads(raw), {"text": "plain transcript"})
-
-    def test_command_audio_helper_rejects_json_errors_but_preserves_stdout(self):
-        process = Mock(returncode=0)
-        process.communicate.side_effect = [(b'{"error":"failed"}', b""), (b" 123\n", b"")]
-        helper = server.AudioHelper("cmd", ["transcribe", "{wav}"], popen=Mock(return_value=process))
-        with self.assertRaises(server.ChatRequestError):
-            helper._run_command(b"clip", "wav")
-        self.assertEqual(helper._run_command(b"clip", "wav"), "123")
-
-    def test_missing_audio_helper_suggestions(self):
-        self._start_http()
-        upload = server._audio_multipart((), b"clip", "mp3")
-        for status, raw, _ in (self._request("/v1/audio/transcriptions", *upload),
-                               self._chat_part("audio_url", "clip.wav"), self._chat_part("input_audio", {})):
-            self.assertEqual(status, 400)
-            error = json.loads(raw)["error"]
-            self.assertEqual(error["type"], "invalid_request_error")
-            for hint in ("--audio-helper asr", "--audio-helper whisper:<model.bin>", "/v1/audio/transcriptions"):
-                self.assertIn(hint, error["message"])
-        self.assertEqual(self.replica.requests_total, 0)
-
-    def test_sibling_projector_hint_before_image_or_video_load(self):
-        with tempfile.TemporaryDirectory() as root:
-            self.engine.model_path = str(Path(root) / "mock.gguf")
-            self._start_http()
-            status, raw, _ = self._chat_part("image_url", "unused.png")
-            self.assertEqual(status, 400)
-            self.assertIn(b"--vision-helper qwen3.5-4b", raw)
-            projector = Path(root) / "mock-mmproj-f16.gguf"
-            projector.touch()
-            for kind in ("image_url", "video_url"):
-                status, raw, _ = self._chat_part(kind, "unused")
-                self.assertEqual(status, 400)
-                self.assertIn(f"--vision {projector}", json.loads(raw)["error"]["message"])
-            self.assertEqual(self.replica.requests_total, 0)
-
-    def test_svg_forms_render_through_the_rgb_vision_path(self):
-        self.engine.capabilities["vision"] = "1"
-        self._start_http()
-        svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 1">'
-               '<rect width="2" height="1" fill="red"/></svg>')
-        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"ARCANE_IMAGE_ROOT": root}):
-            (Path(root) / "sample.svg").write_text(svg, encoding="utf-8")
-            for source in ("data:image/svg+xml," + quote(svg), "sample.svg",
-                           "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()):
-                status, raw, _ = self._chat_part("image_url", {"url": source})
-                self.assertEqual(status, 200, raw)
-                self.assertEqual(self.image, (4, 1, bytes.fromhex("ff0000 ff0000 ffffff ffffff")))
-                self.assertIn(b"9000", self.prompt)
-        big = svg.replace('viewBox=', 'width="8192" height="2048" viewBox=')
-        self.assertEqual(server._read_image("data:image/svg+xml," + quote(big))[:2], (2048, 512))
-
-    def test_unsafe_svg_is_400_before_ffmpeg_or_engine(self):
-        self.engine.capabilities["vision"] = "1"
-        self._start_http()
-        with patch.object(server.subprocess, "run") as render:
-            for svg in ('<!ENTITY name "text"><svg/>', '<!DOCTYPE svg><svg/>',
-                        '<svg><image href="file:///etc/passwd"/></svg>',
-                        '<svg xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="https://example.org/"/></svg>',
-                        '<svg><image href="&#104;ttp://example.org/"/></svg>',
-                        '<svg><style>rect {fill:url(file:///tmp/a)}</style></svg>',
-                        r'<svg><rect fill="\75rl(https://example.org/)"/></svg>',
-                        '<svg><g id="a&#92;b"/></svg>',
-                        '<svg><script/></svg>', '<svg><foreignObject/></svg>',
-                        '<svg xmlns:s="http://www.w3.org/2000/svg"><g><s:SCRIPT/></g></svg>',
-                        '<svg onload="x"/>', '<svg xmlns:e="urn:test"><rect e:OnClick="x"/></svg>'):
-                with self.subTest(svg=svg):
-                    status, raw, _ = self._chat_part("image_url", "data:image/svg+xml," + quote(svg))
-                    self.assertEqual(status, 400, raw)
-                    self.assertEqual(json.loads(raw)["error"]["type"], "invalid_request_error")
-            with self.assertRaisesRegex(server.ChatRequestError, "4 MiB"):
-                server._read_image("data:image/svg+xml,<svg/>" + " " * (4 * 1024**2))
-            render.assert_not_called()
-        self.assertEqual(self.replica.requests_total, 0)
-
-
-class AudioDecodeTest(unittest.TestCase):
-    def test_verbose_ffmpeg_drains_stderr_and_keeps_only_last_64_kib(self):
-        # Use real pipes. The child must finish writing stderr before it can emit PCM.
-        popen = audio_server.subprocess.Popen
-        noisy = "import sys\nsys.stderr.buffer.write(b'x' * (2 * 1024 * 1024))\n"
-
-        def decode(script):
-            def start(_cmd, **kwargs):
-                return popen([sys.executable, "-c", noisy + script], **kwargs)
-
-            with (patch.object(audio_server.subprocess, "Popen", side_effect=start),
-                  patch.object(audio_server, "FFMPEG_TIMEOUT", 3)):
-                return audio_server.ffmpeg_pcm16(b"audio", ffmpeg="fake")
-
-        self.assertEqual(decode("sys.stdout.buffer.write(b'pcm!')"), b"pcm!")
-        # Put the diagnostic exactly at the tail boundary without a preceding newline.
-        with self.assertRaisesRegex(audio_server.AudioError, "unreadable audio: final diagnostic$"):
-            decode("sys.stderr.buffer.write(b'final diagnostic'.ljust(65536))\nsys.exit(1)")
-
-
-@unittest.skipUnless(os.name == "posix", "POSIX process groups")
-class AudioCommandGroupTest(unittest.TestCase):
-    def _exited_wrapper(self, shutdown):
-        # The leader exits successfully. A child ignoring TERM keeps stdout
-        # open, so communicate() can finish only after the group is stopped.
-        script = ("import os, signal, time\n"
-                  "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                  "if os.fork() == 0: time.sleep(10)\n")
-        launched = threading.Event()
-        children = []
-
-        def launch(argv, **kwargs):
-            self.assertTrue(kwargs.get("start_new_session"))
-            child = subprocess.Popen(argv, **kwargs)
-            children.append(child)
-            self.assertEqual(child.wait(timeout=3), 0)
-            launched.set()
-            return child
-
-        helper = server.AudioHelper("cmd", [sys.executable, "-c", script, "{wav}"],
-                                    timeout=6 if shutdown else 0.1, popen=launch)
-        with (patch.object(os, "killpg", wraps=os.killpg) as killpg,
-              concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor):
-            running = executor.submit(helper._run_command, b"clip", "wav")
-            try:
-                self.assertTrue(launched.wait(4))
-                child = children[0]
-                if shutdown:
-                    helper.close()
-                    with self.assertRaisesRegex(RuntimeError, "closed"):
-                        running.result(timeout=3)
-                else:
-                    with self.assertRaisesRegex(server.ChatRequestError, "timed out"):
-                        running.result(timeout=3)
-                killpg.assert_any_call(child.pid, signal.SIGTERM)
-                killpg.assert_any_call(child.pid, signal.SIGKILL)
-                self.assertTrue(child.stdout.closed and child.stderr.closed)
-                self.assertFalse(helper._commands)
-                self.assertFalse(Path(child.args[-1]).exists())
-            finally:
-                helper.close()
-                for child in children:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGKILL)
-        with self.assertRaisesRegex(RuntimeError, "closed"):
-            helper._run_command(b"later", "wav")
-        self.assertEqual(len(children), 1)
-
-    def test_timeout_kills_descendants_of_exited_wrapper(self):
-        self._exited_wrapper(shutdown=False)
-
-    def test_close_kills_descendants_of_exited_wrapper(self):
-        self._exited_wrapper(shutdown=True)
-
-
-class AudioIdleTest(unittest.TestCase):
-    def test_ttl_configuration_and_spec_validation_before_launch(self):
-        args = ["--engine-bin", "engine", "--model", "model"]
-        with patch.dict(os.environ, {"ARCANE_AUDIO_HELPER_IDLE_TTL": "1.5"}):
-            parser = server.build_arg_parser()
-            self.assertEqual(parser.parse_args(args).audio_helper_idle_ttl, 1.5)
-            self.assertEqual(parser.parse_args(args + ["--audio-helper-idle-ttl", "0"]).audio_helper_idle_ttl, 0)
-            popen = Mock()
-            with self.assertRaisesRegex(ValueError, "model file not found"):
-                server.AudioHelper.from_spec("whisper:/nonexistent/model.bin", popen=popen)
-            popen.assert_not_called()
-            for value in ("-1", "inf", "nan"):
-                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    parser.parse_args(args + ["--audio-helper-idle-ttl", value])
-
-    def test_lazy_start_idle_reap_and_restart_after_concurrent_use(self):
-        entered, release, reaped = threading.Event(), threading.Event(), threading.Event()
-        first, second = (Mock(poll=Mock(return_value=None)) for _ in range(2))
-        first.wait.side_effect = lambda **kwargs: reaped.set()
-        popen = Mock(side_effect=[first, second])
-
-        def transcribe(target, data, fmt):
-            if data == b"first":
-                entered.set()
-                self.assertTrue(release.wait(3))
-            return data.decode()
-
-        with (patch.object(server.AudioHelper, "wait_ready") as ready,
-              patch.object(server, "_normalize_audio_wav", side_effect=lambda data, fmt: (data, fmt)),
-              patch.object(server, "_audio_helper_transcribe", side_effect=transcribe)):
-            helper = server.AudioHelper.from_spec("asr", idle_ttl=0.05, popen=popen)
-            self.addCleanup(helper.close)
-            popen.assert_not_called()
-            ready.assert_not_called()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                ongoing = executor.submit(helper.transcribe, b"first", "wav")
-                try:
-                    self.assertTrue(entered.wait(2))
-                    self.assertEqual(helper.transcribe(b"second", "wav"), "second")
-                    self.assertFalse(reaped.wait(0.12), "idle timer interrupted an active request")
-                finally:
-                    release.set()
-                self.assertEqual(ongoing.result(timeout=2), "first")
-            self.assertTrue(reaped.wait(2))
-            self.assertIsNone(helper.process)
-            first.terminate.assert_called_once()
-            self.assertEqual(helper.transcribe(b"first", "wav"), "first")
-            popen.assert_called_once()
-            self.assertEqual(helper.transcribe(b"third", "wav"), "third")
-            self.assertEqual((popen.call_count, ready.call_count), (2, 2))
-            helper.close()
-            second.terminate.assert_called_once()
-
-
-class PromptLookupWorkerTest(unittest.TestCase):
-    """Wave-16K: --lookup K forwarding, validation and the older-binary fail-closed handshake."""
-
-    def _worker(self, lines, **kwargs):
-        with (patch.object(server.subprocess, "Popen") as popen,
-              patch.object(server.EngineWorker, "_readline_bytes", side_effect=list(lines))):
-            worker = server.EngineWorker("fake", None, 0, "", "fake.gguf", 4096, "f16", **kwargs)
-        return worker, popen.call_args.args[0]
-
-    def test_cap_lookup_confirms_and_forwards_depth(self):
-        worker, cmd = self._worker([b"@@CAP lookup=1\n", b"@@READY arch=llama slots=1 mtp=4 spec=lookup\n"], lookup=4)
-        self.assertEqual(cmd[cmd.index("--lookup") + 1], "4")
-        self.assertEqual(worker.spec_kind, "lookup")
-        self.assertEqual(worker.lookup, 4)
-        self.assertTrue(worker.ready)
-        self.assertIs(server._health_capabilities(worker.capabilities)["lookup"], True)
-
-    def test_ready_spec_lookup_confirms_without_cap(self):
-        worker, _ = self._worker([b"@@READY arch=deepseek2 slots=1 mtp=3 spec=lookup\n"], lookup=3)
-        self.assertTrue(worker.ready)
-        self.assertEqual(worker.observed_spec_kind, "lookup")
-        self.assertEqual(worker.observed_spec_depth, 3)
-
-    def test_older_binary_fails_closed_and_cleans_up(self):
-        for lines in ([b"@@READY arch=llama slots=1\n"],
-                      [b"@@CAP g2=1\n", b"@@READY arch=llama slots=1 mtp=0 spec=none\n"],
-                      [b"@@READY arch=llama slots=1 mtp=2 spec=lookup\n"]):
-            with self.subTest(lines=lines), patch.object(server.EngineWorker, "close") as close:
-                with self.assertRaisesRegex(RuntimeError, "did not confirm --lookup 4"):
-                    self._worker(lines, lookup=4)
-                close.assert_called_once()
-
-    def test_cap_lookup_does_not_mask_ready_mismatch(self):
-        for ready in (b"@@READY arch=llama slots=1\n",
-                      b"@@READY arch=llama slots=1 mtp=0 spec=none\n",
-                      b"@@READY arch=llama slots=1 mtp=2 spec=lookup\n",
-                      b"@@READY arch=llama slots=1 mtp=4 spec=mtp\n"):
-            with self.subTest(ready=ready), patch.object(server.EngineWorker, "close") as close:
-                with self.assertRaisesRegex(RuntimeError, "did not confirm --lookup 4"):
-                    self._worker([b"@@CAP lookup=1\n", ready], lookup=4)
-                close.assert_called_once()
-
-    def test_lookup_zero_and_omitted(self):
-        worker, cmd = self._worker([b"@@READY arch=llama slots=1\n"], lookup=0)
-        self.assertEqual(cmd[cmd.index("--lookup") + 1], "0")
-        self.assertEqual(worker.spec_kind, "none")
-        self.assertTrue(worker.ready)
-        worker, cmd = self._worker([b"@@READY arch=llama slots=1\n"])
-        self.assertNotIn("--lookup", cmd)
-        self.assertIsNone(worker.lookup)
-        self.assertNotIn("lookup", server._health_capabilities(worker.capabilities))
-
-    def test_validation(self):
-        server.validate_lookup_args(None, 8, "dir", "d.gguf", 3)
-        server.validate_lookup_args(0, 8, "dir", "", 3)
-        server.validate_lookup_args(7, 1, "", "", 0)
-        for args, msg in [((8, 1, "", "", 0), "0..7"), ((-1, 1, "", "", 0), "0..7"), ((True, 1, "", "", 0), "integer"),
-                          (("2", 1, "", "", 0), "integer"), ((2, 2, "", "", 0), "--slots 1"),
-                          ((2, 1, "dir", "", 0), "--dflash"), ((2, 1, "", "d.gguf", 0), "--draft"),
-                          ((2, 1, "", "", 1), "--mtp 1")]:
-            with self.subTest(args=args), self.assertRaisesRegex(ValueError, msg):
-                server.validate_lookup_args(*args)
-        with patch.object(server.subprocess, "Popen") as popen, self.assertRaisesRegex(ValueError, "--slots 1"):
-            server.EngineWorker("fake", None, 0, "", "fake.gguf", 4096, "f16", slots=4, lookup=2)
-        popen.assert_not_called()
-
-    def test_argparser_aliases(self):
-        ap = server.build_arg_parser()
-        base = ["--engine-bin", "b", "--model", "m.gguf"]
-        self.assertIsNone(ap.parse_args(base).lookup)
-        self.assertEqual(ap.parse_args([*base, "--lookup", "0"]).lookup, 0)
-        self.assertEqual(ap.parse_args([*base, "--prompt-lookup", "5"]).lookup, 5)
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            server.main([*base, "--lookup", "3", "--slots", "2"])
-
-
-
-class MultimodalServingTest(unittest.TestCase):
-    """Wave-16N Track B: health advertisement, CLI flags and the wide-worker API shapes."""
-
-    setUp = WideMtpServingTest.setUp
-    http = WideMtpServingTest.http
-
-    def test_health_reports_multimodal_apis_and_helper_state(self):
-        health = json.loads(self.http("/health"))
-        self.assertIs(health["vision_helper"], False)
-        self.assertEqual(health["multimodal_apis"], ["openai", "anthropic", "ollama"])
-
-    def test_anthropic_and_ollama_generate_on_wide_worker(self):
-        self.worker.ctx = 8192
-        body = {"model": "x", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}
-        with patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")):
-            reply = json.loads(self.http("/v1/messages", body))
-            self.assertEqual((reply["type"], reply["stop_reason"]), ("message", "end_turn"))
-            reply = json.loads(self.http("/api/generate", {"model": "fake-model", "prompt": "hi", "stream": False}))
-            self.assertEqual((reply["response"], reply["done"], reply["done_reason"]), ("", True, "stop"))
-        self.http("/api/generate", {"model": "other", "prompt": "hi"}, status=404)
-
-    def test_wide_ollama_rate_counts_only_tokens_after_prefill(self):
-        self.worker.ctx = 8192
-        chat = {"messages": [{"role": "user", "content": "hi"}]}
-        for path, body in (("/api/chat", chat), ("/api/generate", {"prompt": "hi"})):
-            for stream in (False, True):
-                with self.subTest(path=path, stream=stream):
-                    # Request, generation, pre-submit notice, three tokens 10 ms apart, finish.
-                    times = [t * 1_000_000 for t in (0, 1, 2, 51, 61, 71, 75)]
-                    with patch.object(server.time, "perf_counter_ns", side_effect=times):
-                        raw = self.http(path, {**body, "stream": stream, "options": {"num_predict": 3}})
-                    rows = [json.loads(line) for line in raw.splitlines()]
-                    content = "".join(r["message"]["content"] if path == "/api/chat" else r["response"]
-                                      for r in rows)
-                    self.assertEqual(len(content), 3)
-                    final = rows[-1]
-                    self.assertEqual(final["prompt_eval_duration"], 50_000_000)
-                    self.assertEqual((final["eval_count"], final["eval_duration"]), (2, 20_000_000))
-                    self.assertEqual(final["eval_count"] * 1e9 / final["eval_duration"], 100)
-        single = json.loads(self.http("/api/chat", {**chat, "stream": False, "options": {"num_predict": 1}}))
-        self.assertNotIn("eval_duration", single)
-        usage = json.loads(self.http("/v1/chat/completions", {**chat, "max_completion_tokens": 3}))["usage"]
-        self.assertEqual(usage["completion_tokens"], 3)
-
-    def test_wide_anthropic_stop_uses_first_match_in_piece_on_cancellation(self):
-        tok = Mock(piece_json_bytes=None)
-        tok.encode.return_value = [64]
-        tok.piece_bytes.side_effect = {65: b"okST", 66: b"OP later", 67: b"ignored"}.__getitem__
-        body = {"max_tokens": 3, "messages": [{"role": "user", "content": "hi"}],
-                "stop_sequences": ["later", "STOP"]}
-        for stream in (False, True):
-            with self.subTest(stream=stream):
-                raw = self.http("/v1/messages", {**body, "stream": stream}, tokenizer=tok)
-                if stream:
-                    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: ")]
-                    final = events[-2]["delta"]
-                    self.assertEqual(events[-2]["usage"]["output_tokens"], 2)
-                    self.assertEqual(events[2]["delta"]["text"], "ok")
-                else:
-                    final = json.loads(raw)
-                    self.assertEqual(final["usage"]["output_tokens"], 2)
-                    self.assertEqual(final["content"], [{"type": "text", "text": "ok"}])
-                self.assertEqual((final["stop_reason"], final["stop_sequence"]), ("stop_sequence", "STOP"))
-
-    def test_helper_flags_parse_and_validate(self):
-        ap = server.build_arg_parser()
-        base = ["--engine-bin", "b", "--model", "m.gguf"]
-        args = ap.parse_args([*base, "--vision-helper", "http://127.0.0.1:8012/v1", "--vision-helper-card", "5",
-                              "--vision-helper-mode", "ocr", "--audio-helper", "http://127.0.0.1:9000"])
-        self.assertEqual((args.vision_helper, args.vision_helper_card, args.vision_helper_mode, args.audio_helper),
-                         ("http://127.0.0.1:8012/v1", 5, "ocr", "http://127.0.0.1:9000"))
-        self.assertEqual(ap.parse_args(base).vision_helper_mode, "auto")
-        for bad in (["--audio-helper", "whisper-cli"], ["--vision-helper", "missing.gguf::missing-mmproj.gguf"],
-                    ["--vision-helper-card", "-1"], ["--vision-helper-mode", "fast"]):
-            with (self.subTest(bad=bad), patch.object(server, "_spawn_replicas") as spawn,
-                  contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
-                server.main([*base, *bad])
-            spawn.assert_not_called()
-        with self.assertRaisesRegex(ValueError, "mode"):
-            server.VisionHelper("http://127.0.0.1:1", mode="fast")
-        with self.assertRaisesRegex(ValueError, "URL"):
-            server.VisionHelper("ftp://127.0.0.1:1")
-
-
-class BuiltinChatTemplateFallbackTest(unittest.TestCase):
-    """Issue #327: a qwen4exp safetensors pack without a chat template keeps Qwen ChatML + tools."""
-
-    MESSAGES = [
-        {"role": "system", "content": "Be brief."},
-        {"role": "user", "content": "What is 2+2?"},
-        {"role": "assistant", "content": " 4 ", "reasoning_content": " add "},
-        {"role": "tool", "content": "sunny"},
-        {"role": "user", "content": [{"type": "text", "text": "And 3+3?"}]},
-    ]
-
-    def make_pack(self, root, *, template=None, config_template=None):
-        pack = os.path.join(root, "xebit4-qwen4")
-        os.makedirs(pack)
-        with open(os.path.join(pack, "config.json"), "w", encoding="utf-8") as fh:
-            json.dump({"architectures": ["Qwen4ForConditionalGeneration"], "model_type": "qwen4"}, fh)
-        tokenizer_config = {"eos_token": "<|im_end|>"}
-        if config_template is not None:
-            tokenizer_config["chat_template"] = config_template
-        with open(os.path.join(pack, "tokenizer_config.json"), "w", encoding="utf-8") as fh:
-            json.dump(tokenizer_config, fh)
-        with open(os.path.join(pack, "model.safetensors.index.json"), "w", encoding="utf-8") as fh:
-            json.dump({"weight_map": {}}, fh)
-        if template is not None:
-            with open(os.path.join(pack, "chat_template.jinja"), "w", encoding="utf-8") as fh:
-                fh.write(template)
-        return pack
-
-    def test_qwen4exp_safetensors_pack_without_template_uses_builtin_chatml(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as root:
-            pack = self.make_pack(root)
-            self.assertEqual(server.read_model_chat_template(pack), "")
-            for model_path in (pack, os.path.join(pack, "model.safetensors.index.json")):
-                template, source = server.resolve_chat_template(model_path, "qwen4exp")
-                self.assertEqual(source, "builtin:Qwen4 ChatML")
-                self.assertIs(template, server.BUILTIN_QWEN4_CHAT_TEMPLATE)
-        for needle in ("<|im_start|>", "<|im_end|>", "<think>", "</think>", "enable_thinking",
-                       "Reasoning effort is set to", "<tool_call>", "<function="):
-            self.assertIn(needle, template)
-        # Tools are no longer silently disabled: auto detection picks the Qwen XML tool grammar.
-        self.assertEqual(server.detect_tool_dialect(template), "chatml_qwen")
-        call = server.ToolPrompt("chatml_qwen", template).call("weather", {"city": "Paris"}, example=True)
-        self.assertIn("<function=weather>", call)
-        self.assertIn("<parameter=city>\nParis\n</parameter>", call)
-
-    def test_qwen35_archs_get_builtin_and_model_template_wins(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as root:
-            pack = self.make_pack(root)
-            for arch in ("qwen35", "qwen35moe"):
-                template, source = server.resolve_chat_template(pack, arch)
-                self.assertEqual(source, "builtin:Qwen3.5 ChatML")
-                self.assertEqual(server.detect_tool_dialect(template), "chatml_qwen")
-            for arch in ("gemma4", "llama", "inkling2", "lfm2"):
-                self.assertEqual(server.resolve_chat_template(pack, arch), ("", ""))
-        with tempfile.TemporaryDirectory() as root:
-            pack = self.make_pack(root, template="{{ messages }}custom-jinja")
-            self.assertEqual(server.resolve_chat_template(pack, "qwen4exp"), ("{{ messages }}custom-jinja", "model"))
-        with tempfile.TemporaryDirectory() as root:
-            pack = self.make_pack(root, template="ignored", config_template="tokcfg-template")
-            self.assertEqual(server.resolve_chat_template(pack, "qwen4exp"), ("tokcfg-template", "model"))
-
-    def flat(self, arch, **kwargs):
-        segs, _, _ = server.format_chat_segments(arch, self.MESSAGES, "xebit4-qwen4", **kwargs)
-        return "".join(text for text, _ in segs)
-
-    def test_builtin_templates_render_what_the_server_encodes(self):
+            for pipe in (self.p.stdin, self.p.stdout):
+                if pipe is not None:
+                    pipe.close()
+
+
+class NativeTokenizerSidecar:
+    """Optional local Arcane tokenizer process; a failed helper is retired for this server lifetime."""
+
+    def __init__(self, binary: str, model: str, pieces: list[bytes], timeout: float = 15.0):
+        # This experiment uses nonblocking Unix pipes. Never start a child on an unsupported host.
+        if os.name != "posix":
+            raise OSError("native tokenizer helper requires POSIX pipes")
+        self.timeout = timeout
+        self.pieces_count = len(pieces)
+        self.lock = threading.Lock()
+        self.buf = bytearray()
+        self.proc = subprocess.Popen([str(Path(binary).resolve()), model], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         try:
-            import jinja2
-        except ImportError:
-            self.skipTest("jinja2 not installed")
-        env = jinja2.Environment()
-        qwen4 = env.from_string(server.BUILTIN_QWEN4_CHAT_TEMPLATE)
-        for kwargs, effort in (({"enable_thinking": False}, "off"),
-                               ({"enable_thinking": True}, "high"),
-                               ({"reasoning_effort": "low"}, "low"),
-                               ({"enable_thinking": True, "reasoning_effort": "xhigh"}, "xhigh")):
-            with self.subTest(arch="qwen4exp", **kwargs):
-                rendered = qwen4.render(messages=self.MESSAGES, add_generation_prompt=True, **kwargs)
-                expected = self.flat("qwen4exp", enable_thinking=effort != "off", reasoning_effort=effort)
-                self.assertEqual(rendered, expected)
-                self.assertTrue(rendered.startswith("<|im_start|>system\nReasoning effort is set to "))
-                self.assertEqual(rendered.endswith("<think></think>"), effort == "off")
-        qwen35 = env.from_string(server.BUILTIN_QWEN35_CHAT_TEMPLATE)
-        msgs35 = [m for m in self.MESSAGES if m["role"] != "assistant"]
-        for kwargs in ({"enable_thinking": False}, {"enable_thinking": True}, {"reasoning_effort": "high"},
-                       {"reasoning_effort": "off"}, {"enable_thinking": False, "reasoning_effort": "high"}):
-            with self.subTest(arch="qwen35", **kwargs):
-                rendered = qwen35.render(messages=msgs35, add_generation_prompt=True, **kwargs)
-                enable_thinking = server._resolve_thinking("qwen35", kwargs, "q")
-                segs, _, _ = server.format_chat_segments("qwen35", msgs35, "q", enable_thinking=enable_thinking)
-                self.assertEqual(rendered, "".join(text for text, _ in segs))
-        tools = [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]
-        with_tools = qwen4.render(messages=self.MESSAGES[:2], tools=tools, add_generation_prompt=True)
-        self.assertIn("<tools>\n{", with_tools)
-        self.assertIn("<tool_call>\n<function={function-name}>", with_tools)
+            self.in_fd = self.proc.stdin.fileno()
+            self.out_fd = self.proc.stdout.fileno()
+            os.set_blocking(self.in_fd, False)
+            os.set_blocking(self.out_fd, False)
+            deadline = time.monotonic() + self.timeout
+            with selectors.DefaultSelector() as sel:
+                if self._readline(sel, deadline) != b"@@READY tokenizer":
+                    raise ValueError("unexpected tokenizer readiness marker")
+                self._write(sel, b"V\n", deadline)
+                if self._readline(sel, deadline) != f"@@VOCAB {len(pieces)}".encode():
+                    raise ValueError("different tokenizer vocabulary size")
+                for piece in pieces:
+                    if bytes.fromhex(self._readline(sel, deadline).decode("ascii")) != piece:
+                        raise ValueError("different tokenizer vocabulary piece")
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def active(self):
+        # Health reports a liveness snapshot, not tokenizer-pipe availability.
+        # Encoding or shutdown owns pipe cleanup and may hold the lock for seconds.
+        proc = self.proc
+        return proc is not None and proc.poll() is None
+
+    @staticmethod
+    def _wait(sel, fd, event, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("tokenizer pipe timed out")
+        sel.register(fd, event)
+        try:
+            if not sel.select(remaining):
+                raise TimeoutError("tokenizer pipe timed out")
+        finally:
+            sel.unregister(fd)
+
+    def _write(self, sel, wire, deadline):
+        data = memoryview(wire)
+        while data:
+            self._wait(sel, self.in_fd, selectors.EVENT_WRITE, deadline)
+            try:
+                n = os.write(self.in_fd, data)
+            except BlockingIOError:
+                continue
+            if not n:
+                raise EOFError("tokenizer input closed")
+            data = data[n:]
+
+    def _readline(self, sel, deadline):
+        scanned = 0
+        while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("tokenizer reply timed out")
+            nl = self.buf.find(b"\n", scanned)
+            if nl >= 0:
+                out = bytes(self.buf[:nl])
+                del self.buf[:nl + 1]
+                return out
+            if len(self.buf) >= 16 * 1024 * 1024:
+                raise ValueError("tokenizer reply is too long")
+            self._wait(sel, self.out_fd, selectors.EVENT_READ, deadline)
+            try:
+                c = os.read(self.out_fd, 65536)
+            except BlockingIOError:
+                continue
+            if not c:
+                raise EOFError("tokenizer reply ended early")
+            scanned = len(self.buf)
+            self.buf.extend(c)
+
+    def encode_texts(self, items: list[tuple[str, bool]]) -> list[list[int]] | None:
+        wires = [((b"E " if special else b"E0 ") + text.encode("utf-8").hex().encode("ascii") + b"\n")
+                 for text, special in items]
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                if self.proc is not None:
+                    self._close_locked()
+                return None
+            deadline = time.monotonic() + self.timeout
+            try:
+                with selectors.DefaultSelector() as sel:
+                    out = []
+                    for wire in wires:
+                        self._write(sel, wire, deadline)
+                        row = self._readline(sel, deadline).split()
+                        if not row or row[0] != b"@@IDS":
+                            raise ValueError("unexpected tokenizer reply")
+                        ids = [int(i) for i in row[1:]]
+                        if any(i < 0 or i >= self.pieces_count for i in ids):
+                            raise ValueError("unexpected tokenizer ID")
+                        out.append(ids)
+                    return out
+            except (OSError, EOFError, ValueError):
+                self._close_locked()
+                print("[universal_server] native CPU tokenizer stopped; reverting to worker tokenizer",
+                      file=sys.stderr, flush=True)
+                return None
+
+    def encode_chat_wire(self, command: bytes) -> tuple[list[int], list[int]] | None:
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                if self.proc is not None:
+                    self._close_locked()
+                return None
+            deadline = time.monotonic() + self.timeout
+            try:
+                with selectors.DefaultSelector() as sel:
+                    self._write(sel, command, deadline)
+                    parts = self._readline(sel, deadline).split()
+                    if len(parts) < 2 or parts[0] != b"@@CHAT":
+                        raise ValueError("unexpected tokenizer chat reply")
+                    stops = [] if parts[1] == b"-" else [int(t) for t in parts[1].split(b",")]
+                    ids = [int(t) for t in parts[2:]]
+                    if any(i < 0 or i >= self.pieces_count for i in ids) or any(
+                            s < 0 or s >= self.pieces_count for s in stops):
+                        raise ValueError("unexpected tokenizer chat ID")
+                    return ids, stops
+            except (OSError, EOFError, ValueError):
+                self._close_locked()
+                print("[universal_server] native CPU tokenizer stopped; reverting to worker tokenizer",
+                      file=sys.stderr, flush=True)
+                return None
+
+    def _close_locked(self):
+        proc, self.proc = self.proc, None
+        self.buf.clear()
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+
+    def close(self):
+        with self.lock:
+            self._close_locked()
 
 
-def _write_arch_gguf(path: Path, arch: str, chat_template: str | None = None) -> Path:
-    """A metadata-only GGUF v3 header carrying general.architecture (no tensors, no weights)."""
-    def pack_str(text: str) -> bytes:
-        raw = text.encode("utf-8")
-        return len(raw).to_bytes(8, "little") + raw
+class NativeEngineTokenizer:
+    """Zero-dependency tokenizer backed directly by b70_engine --serve (V / E / E0 commands)."""
 
-    kvs = [("general.architecture", pack_str(arch)), ("general.name", pack_str(f"Synthetic {arch}"))]
-    if chat_template is not None:
-        kvs.append(("tokenizer.chat_template", pack_str(chat_template)))
-    body = b"GGUF" + (3).to_bytes(4, "little") + (0).to_bytes(8, "little") + len(kvs).to_bytes(8, "little")
-    for key, value in kvs:
-        body += pack_str(key) + (8).to_bytes(4, "little") + value
-    path.write_bytes(body)
-    return path
+    def __init__(self, worker: "EngineWorker"):
+        self.worker = worker
+        self.cpu_helper: NativeTokenizerSidecar | None = None
+        self.pieces: list[bytes] = worker.load_vocab_pieces()
+        self._short_cache: dict[tuple[str, bool, str | None], tuple[int, ...]] = {}
+        self._short_cache_lock = threading.Lock()
+        # Pre-encode standalone UTF-8 pieces as JSON strings once at startup (zero per-token json.dumps!).
+        _enc_str = json.encoder.encode_basestring
+        json_pieces: list[bytes | None] = [None] * len(self.pieces)
+        for tid, raw in enumerate(self.pieces):
+            if not raw:
+                continue
+            try:
+                s = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if s:
+                json_pieces[tid] = _enc_str(s).encode("utf-8")
+        self.piece_json_bytes: list[bytes | None] = json_pieces
 
+    def encode(
+        self,
+        text: str,
+        parse_special: bool = True,
+        worker: "EngineWorker | None" = None,
+        *, framing: str | None = None,
+    ) -> list[int]:
+        if not text:
+            return []
+        if len(text) <= 64:
+            key = (text, parse_special, framing)
+            with self._short_cache_lock:
+                cached = self._short_cache.get(key)
+            if cached is not None:
+                return list(cached)
+            target = worker if worker is not None else self.worker
+            ids = self._encode_one(target, text, parse_special)
+            with self._short_cache_lock:
+                if len(self._short_cache) < 4096:
+                    self._short_cache[key] = tuple(ids)
+            return ids
+        target = worker if worker is not None else self.worker
+        return self._encode_one(target, text, parse_special)
 
-class DeepSeek41ServingTest(unittest.TestCase):
-    """DeepSeek 4.1 keeps FP16 KV and validates 1..8 cards per replica before any worker starts."""
+    def _encode_one(self, target, text: str, parse_special: bool) -> list[int]:
+        helper = getattr(self, "cpu_helper", None)
+        rows = helper.encode_texts([(text, parse_special)]) if helper is not None else None
+        return rows[0] if rows is not None else target.encode_text(text, parse_special=parse_special)
 
-    SIX = ["--cards", "0,1,2,3,4,5"]
+    @property
+    def on_cpu_helper(self) -> bool:
+        helper = getattr(self, "cpu_helper", None)
+        return helper is not None and helper.active
 
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
-        self.model = _write_arch_gguf(
-            self.dir / "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf", "deepseek41")
-        self.draft = _write_arch_gguf(self.dir / "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "dflash")
+    def encode_many(
+        self,
+        items: list[tuple[str, bool]],
+        worker: "EngineWorker | None" = None,
+        *, framing: str | None = None,
+    ) -> list[list[int]]:
+        """Encode several (text, parse_special) pieces with ONE hold of the engine pipe (#130).
 
-    def _spawn_kwargs(self, *extra):
-        """Run main() up to the replica spawn and return the arguments the workers would be started with."""
-        captured = {}
+        Per-piece E commands each re-acquire worker.lock. A single-slot worker holds that lock for a whole
+        generation and the wide scheduler re-takes it every step, so a chat prompt of N segments could wait behind
+        up to N other generations or step convoys before its first token. Short pieces still come from the cache."""
+        out: list[list[int] | None] = [None] * len(items)
+        misses: list[int] = []
+        for i, (text, parse_special) in enumerate(items):
+            if not text:
+                out[i] = []
+                continue
+            cached = None
+            if len(text) <= 64:
+                with self._short_cache_lock:
+                    cached = self._short_cache.get((text, parse_special, framing))
+            if cached is not None:
+                out[i] = list(cached)
+            else:
+                misses.append(i)
+        if misses:
+            target = worker if worker is not None else self.worker
+            batch = [items[i] for i in misses]
+            helper = getattr(self, "cpu_helper", None)
+            encoded = helper.encode_texts(batch) if helper is not None else None
+            if encoded is None:
+                # Retry the whole batch before publishing any IDs or caching any short piece.
+                encoded = target.encode_texts(batch)
+            new_short = {}
+            for i, ids in zip(misses, encoded):
+                out[i] = ids
+                if len(items[i][0]) <= 64:
+                    new_short[(*items[i], framing)] = tuple(ids)
+            if new_short:
+                with self._short_cache_lock:
+                    for key, ids in new_short.items():
+                        if len(self._short_cache) >= 4096:
+                            break
+                        self._short_cache[key] = ids
+        return [ids if ids is not None else [] for ids in out]
 
-        def spawn(**kwargs):
-            captured.update(kwargs)
-            raise RuntimeError("stop after spawn arguments")
+    def piece_bytes(self, tid: int) -> bytes:
+        return self.pieces[tid] if 0 <= tid < len(self.pieces) else b""
 
-        with (patch.object(server, "_spawn_replicas", side_effect=spawn),
-              contextlib.redirect_stderr(io.StringIO()) as err,
-              self.assertRaisesRegex(RuntimeError, "stop after spawn")):
-            server.main(["--engine-bin", "fake", "--model", str(self.model), *extra])
-        return captured, err.getvalue()
-
-    def test_gguf_architecture_reads_only_the_header(self):
-        self.assertEqual(server.gguf_architecture(self.model), "deepseek41")
-        self.assertEqual(server.gguf_architecture(str(self.draft)), "dflash")
-        empty = self.dir / "empty.gguf"
-        empty.write_bytes(b"")
-        not_gguf = self.dir / "text.gguf"
-        not_gguf.write_bytes(b"not a gguf file at all")
-        for path in (self.dir / "missing.gguf", empty, not_gguf, self.dir, "fake.gguf"):
-            with self.subTest(path=path):
-                self.assertEqual(server.gguf_architecture(path), "")
-
-    def test_resolve_mode_kv_keeps_generic_defaults(self):
-        for mode, kv, expected in ((None, None, ("lossless", "f16")), ("lossless", None, ("lossless", "f16")),
-                                   ("balanced", None, ("balanced", "q8")), ("speed", None, ("speed", "q8")),
-                                   (None, "q8_0", ("balanced", "q8")), (None, "q8", ("balanced", "q8")),
-                                   ("balanced", "f16", ("balanced", "f16")), ("lossless", "q8_0", ("lossless", "q8"))):
-            for arch in ("", "qwen35", "inkling2", "deepseek2"):
-                with self.subTest(mode=mode, kv=kv, arch=arch):
-                    self.assertEqual(server.resolve_mode_kv(mode, kv, arch), expected)
-
-    def test_resolve_mode_kv_muse_glimmer_explicit_q8(self):
-        self.assertNotIn("muse-glimmer", server.FP16_KV_ONLY_ARCHS)
-        for mode, kv, expected in ((None, None, ("lossless", "f16")), ("lossless", None, ("lossless", "f16")),
-                                   ("lossless", "f16", ("lossless", "f16")), ("balanced", None, ("balanced", "f16")),
-                                   ("balanced", "f16", ("balanced", "f16")), ("balanced", "q8_0", ("balanced", "q8")),
-                                   ("speed", None, ("speed", "f16")), ("speed", "q8", ("speed", "q8")),
-                                   (None, "q8_0", ("balanced", "q8")), (None, "q8", ("balanced", "q8"))):
-            with self.subTest(mode=mode, kv=kv):
-                self.assertEqual(server.resolve_mode_kv(mode, kv, "muse-glimmer"), expected)
-        for kv in ("q8", "q8_0"):
-            with self.subTest(kv=kv), self.assertRaisesRegex(ValueError, "requires --kv f16"):
-                server.resolve_mode_kv("lossless", kv, "muse-glimmer")
-
-    def test_resolve_mode_kv_deepseek41_is_fp16_in_every_mode(self):
-        self.assertIn("deepseek41", server.FP16_KV_ONLY_ARCHS)
-        for mode, kv, expected in ((None, None, ("lossless", "f16")), ("lossless", None, ("lossless", "f16")),
-                                   ("balanced", None, ("balanced", "f16")), ("balanced", "f16", ("balanced", "f16")),
-                                   ("speed", None, ("speed", "f16")), ("speed", "f16", ("speed", "f16")),
-                                   (None, "f16", ("lossless", "f16"))):
-            with self.subTest(mode=mode, kv=kv):
-                self.assertEqual(server.resolve_mode_kv(mode, kv, "deepseek41"), expected)
-        for mode, kv, message in (("balanced", "q8_0", "refuses --kv q8_0"), ("lossless", "q8", "refuses --kv q8"),
-                                  ("speed", "q8", "refuses --kv q8"), (None, "q8_0", "16-bit KV"),
-                                  ("ultra", None, "is not implemented")):
-            with self.subTest(mode=mode, kv=kv), self.assertRaisesRegex(ValueError, message):
-                server.resolve_mode_kv(mode, kv, "deepseek41")
-
-    def test_balanced_spawns_engine_with_f16_kv(self):
-        kwargs, err = self._spawn_kwargs(*self.SIX, "--mode", "balanced")
-        self.assertEqual((kwargs["mode"], kwargs["kv"]), ("balanced", "f16"))
-        self.assertEqual(kwargs["card_groups"], ["0,1,2,3,4,5"])
-        self.assertIn("deepseek41: --mode balanced keeps FP16 KV", err)
-        kwargs, err = self._spawn_kwargs(*self.SIX, "--mode", "speed")
-        self.assertEqual((kwargs["mode"], kwargs["kv"]), ("speed", "f16"))
-        self.assertIn("deepseek41: --mode speed keeps FP16 KV", err)
-        kwargs, _ = self._spawn_kwargs(*self.SIX, "--quality", "balanced", "--kv", "f16")
-        self.assertEqual((kwargs["mode"], kwargs["kv"]), ("balanced", "f16"))
-        kwargs, err = self._spawn_kwargs(*self.SIX)
-        self.assertEqual((kwargs["mode"], kwargs["kv"]), ("lossless", "f16"))
-        self.assertNotIn("keeps FP16 KV", err)
-        kwargs, _ = self._spawn_kwargs(*self.SIX, "--mode", "balanced", "--draft", str(self.draft), "--spec", "3")
-        self.assertEqual((kwargs["mode"], kwargs["kv"], kwargs["draft"], kwargs["dflash_spec"]),
-                         ("balanced", "f16", str(self.draft), 3))
-        kwargs, _ = self._spawn_kwargs(*self.SIX, "--draft", str(self.draft))
-        self.assertIsNone(kwargs["dflash_spec"])  # b70_engine applies the DSpark default depth (5)
-
-    def test_wave22u_topologies_reach_spawn_with_fp16(self):
-        for args, expected_groups in (
-            (("--card", "0"), ["0"]),
-            (("--cards", "0,1,2,3"), ["0,1,2,3"]),
-            (("--cards", "0,1,2,3,4,5,6,7"), ["0,1,2,3,4,5,6,7"]),
-            (("--replica-cards", "0,1,2;3,4,5"), ["0,1,2", "3,4,5"]),
-        ):
-            with self.subTest(args=args):
-                kwargs, _ = self._spawn_kwargs(*args)
-                self.assertEqual(kwargs["card_groups"], expected_groups)
-                self.assertEqual(kwargs["kv"], "f16")
-
-    def test_q8_kv_speed_and_wrong_topology_fail_before_spawn(self):
-        draft = str(self.draft)
-        for bad, message in (
-            ([*self.SIX, "--mode", "balanced", "--kv", "q8_0"], "refuses --kv q8_0"),
-            ([*self.SIX, "--kv", "q8"], "refuses --kv q8"),
-            ([*self.SIX, "--mode", "speed", "--kv", "q8"], "refuses --kv q8"),
-            (["--cards", "0,1,2,3,4,5,6,7,8"], "requires 1..8 distinct"),
-            (["--cards", "0,01,1"], "Duplicate card"),
-            (["--replica-cards", "0,1,2;2,3,4"], "must use disjoint cards"),
-            (["--card", "-1"], "nonnegative card index"),
-            ([*self.SIX, "--slots", "33"], "supports --slots 1..32"),
-            ([*self.SIX, "--slots", "2", "--draft", draft], "--draft requires --slots 1"),
-            ([*self.SIX, "--slots", "2", "--lookup", "2"], "requires --slots 1"),
-            ([*self.SIX, "--mtp", "2"], "no --dflash or --mtp"),
-            ([*self.SIX, "--lookup", "6"], "--lookup 1..5"),
-            ([*self.SIX, "--lookup", "7"], "--lookup 1..5"),
-            ([*self.SIX, "--lookup", "2", "--draft", draft], "mutually exclusive"),
-            ([*self.SIX, "--lookup", "2", "--spec", "3"], "--spec needs --draft"),
-            ([*self.SIX, "--spec", "3"], "--spec needs --draft"),
-            ([*self.SIX, "--draft", draft, "--spec", "6"], "--spec must be 1..5"),
-        ):
-            with (self.subTest(bad=bad), patch.object(server, "_spawn_replicas") as spawn,
-                  contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as code):
-                server.main(["--engine-bin", "fake", "--model", str(self.model), *bad])
-            self.assertEqual(code.exception.code, 2)
-            self.assertIn(message, err.getvalue())
-            spawn.assert_not_called()
-
-    def test_other_archs_keep_q8_default_for_balanced(self):
-        qwen = _write_arch_gguf(self.dir / "Qwen3.8-27B-Q4_K_M.gguf", "qwen35")
-        captured = {}
-
-        def spawn(**kwargs):
-            captured.update(kwargs)
-            raise RuntimeError("stop after spawn arguments")
-
-        for model in (str(qwen), "fake.gguf"):
-            with (self.subTest(model=model), patch.object(server, "_spawn_replicas", side_effect=spawn),
-                  contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "stop after")):
-                server.main(["--engine-bin", "fake", "--model", model, "--mode", "balanced"])
-            self.assertEqual((captured["mode"], captured["kv"]), ("balanced", "q8"))
-
-    def test_worker_command_and_health_report_f16_kv(self):
-        ready = (b"@@READY arch=deepseek41 ctx=8192 kv=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=5 mtp_adaptive=0 "
-                 b"tok=1 spec=dspark wide_mtp=0 mode=balanced\n")
-        with (patch.object(server.subprocess, "Popen") as popen,
-              patch.object(server.EngineWorker, "_readline_bytes", side_effect=[b"@@CAP g2=1 sampling=1\n", ready])):
-            worker = server.EngineWorker("/bin/b70_engine", None, 0, "0,1,2,3,4,5", str(self.model), 8192, "f16",
-                                         mode="balanced", draft=str(self.draft))
-        cmd = popen.call_args.args[0]
-        self.assertEqual(cmd[cmd.index("--kv") + 1], "f16")
-        self.assertEqual(cmd[cmd.index("--mode") + 1], "balanced")
-        self.assertEqual(cmd[cmd.index("--cards") + 1], "0,1,2,3,4,5")
-        self.assertEqual(cmd[cmd.index("--draft") + 1], str(self.draft))
-        self.assertNotIn("--spec", cmd)
-        self.assertNotIn("q8", cmd)
-        self.assertNotIn("q8_0", cmd)
-        self.assertEqual((worker.arch, worker.kv, worker.mode, worker.spec_kind, worker.tp), ("deepseek41", "f16",
-                                                                                              "balanced", "dspark", 6))
-        self.assertEqual(server.spec_label(worker.spec_kind, worker.mtp), "dspark(k=5)")
-        worker.proc.poll.return_value = None
-        pool = server.ReplicaPool([server.ReplicaWorker(0, "0,1,2,3,4,5", worker, None)])
-        handler = server.make_http_handler(pool, None, "native", "deepseek-v4.1-flash", ["0,1,2,3,4,5"], 0)
-        request = handler.__new__(handler)
-        request.path = "/health"
-        request._json = Mock()
-        request.do_GET()
-        code, health = request._json.call_args.args
-        self.assertEqual(code, 200)
-        self.assertEqual((health["arch"], health["mode"], health["kv"], health["spec"], health["tp"], health["cards"]),
-                         ("deepseek41", "balanced", "f16", "dspark", 6, "0,1,2,3,4,5"))
-        self.assertEqual(health["draft"], self.draft.name)
-        self.assertEqual((health["observed_spec_kind"], health["observed_spec_depth"]), ("dspark", 5))
-
-    def test_lookup_one_to_five_without_draft(self):
-        # Wave-21X: prompt lookup is the alternative to a DSpark --draft; 0 or omitted leaves it off.
-        for count in range(1, 9):
-            groups = [",".join(map(str, range(count)))]
-            for lookup in (None, 0, 1, 2, 3, 4, 5):
-                with self.subTest(count=count, lookup=lookup):
-                    server.validate_deepseek41_args(groups, 1, "", 0, lookup, "", None)
-                    server.validate_deepseek41_args(groups, 1, "", -1, lookup, "", None)
-        six = ["0,1,2,3,4,5"]
-        for lookup in (6, 7, -1, True, "3"):
-            with self.subTest(lookup=lookup), self.assertRaisesRegex(ValueError, r"--lookup 1\.\.5"):
-                server.validate_deepseek41_args(six, 1, "", 0, lookup, "", None)
-        for args, message in (((six, 1, "", 0, 3, str(self.draft), None), "not both"),
-                              ((six, 1, "", 0, 3, "", 3), "--spec needs --draft"),
-                              ((six, 1, "", 2, 3, "", None), "no --dflash or --mtp"),
-                              ((["0,1,2,3,4,5,6,7,8"], 1, "", 0, 3, "", None), r"requires 1\.\.8 distinct"),
-                              ((six, 2, "", 0, 3, "", None), "--lookup requires --slots 1"),
-                              ((six, 2, "", 0, 0, str(self.draft), None), "--draft requires --slots 1"),
-                              ((six, 0, "", 0, 0, "", None), r"supports --slots 1\.\.32"),
-                              ((six, 33, "", 0, 0, "", None), r"supports --slots 1\.\.32")):
-            with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
-                server.validate_deepseek41_args(*args)
-        for wide_slots in (2, 4, 8, 16, 32):
-            with self.subTest(wide_slots=wide_slots):
-                server.validate_deepseek41_args(six, wide_slots, "", 0, 0, "", None)
-                server.validate_deepseek41_args(six, wide_slots, "", -1, None, "", None)
-        for lookup in ("1", "2", "3", "4", "5"):
-            with self.subTest(main_lookup=lookup):
-                kwargs, _ = self._spawn_kwargs(*self.SIX, "--lookup", lookup)
-                self.assertEqual((kwargs["lookup"], kwargs["draft"], kwargs["dflash_spec"], kwargs["kv"]),
-                                 (int(lookup), "", None, "f16"))
-        kwargs, _ = self._spawn_kwargs(*self.SIX, "--mode", "balanced", "--prompt-lookup", "3")
-        self.assertEqual((kwargs["mode"], kwargs["lookup"], kwargs["draft"]), ("balanced", 3, ""))
-
-    def test_lookup_reaches_engine_and_must_be_confirmed(self):
-        ready = (b"@@READY arch=deepseek41 ctx=8192 kv=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=4 mtp_adaptive=0 "
-                 b"tok=1 spec=lookup wide_mtp=0 mode=lossless\n")
-        with (patch.object(server.subprocess, "Popen") as popen,
-              patch.object(server.EngineWorker, "_readline_bytes", side_effect=[b"@@CAP g2=1 lookup=1\n", ready])):
-            worker = server.EngineWorker("/bin/b70_engine", None, 0, "0,1,2,3,4,5", str(self.model), 8192, "f16",
-                                         lookup=4)
-        cmd = popen.call_args.args[0]
-        self.assertEqual(cmd[cmd.index("--lookup") + 1], "4")
-        self.assertEqual(cmd[cmd.index("--cards") + 1], "0,1,2,3,4,5")
-        for absent in ("--draft", "--spec", "--mtp", "--dflash"):
-            self.assertNotIn(absent, cmd)
-        self.assertEqual((worker.arch, worker.spec_kind, worker.observed_spec_depth, worker.lookup),
-                         ("deepseek41", "lookup", 4, 4))
-        self.assertEqual(server.spec_label(worker.spec_kind, worker.mtp), "lookup(k=4)")
-        older = b"@@READY arch=deepseek41 ctx=8192 kv=f16 tp=6 slots=1 mtp=0 spec=none mode=lossless\n"
-        with (patch.object(server.subprocess, "Popen"), patch.object(server.EngineWorker, "close") as close,
-              patch.object(server.EngineWorker, "_readline_bytes", side_effect=[older]),
-              self.assertRaisesRegex(RuntimeError, "did not confirm --lookup 4")):
-            server.EngineWorker("/bin/b70_engine", None, 0, "0,1,2,3,4,5", str(self.model), 8192, "f16", lookup=4)
-        close.assert_called_once()
+    def close(self) -> None:
+        helper = getattr(self, "cpu_helper", None)
+        if helper is not None:
+            helper.close()
 
 
-# Wave-21X Track C: DeepSeek-V4.1 DSML tool calling and reasoning effort, checked against its chat_template.jinja.
-# The golden strings below were rendered by that template (jinja2, transformers filters, add_generation_prompt=True).
-_DSML_TEMPLATE = ('{%- set DSML = "｜DSML｜" -%}{{- "<" ~ DSML ~ " calls>" -}}'
-                  '{{- "<tool_result>" ~ tc ~ "</tool_result>" -}}{%- set effort_map = {"max": 100} -%}')
-_DS_TOOLS_HEADER = (
+def parse_replica_card_groups(
+    card: int = 0,
+    cards: str = "",
+    replicas: int = 1,
+    replica_cards: str = "",
+) -> list[str]:
+    """Resolve replica card assignments into disjoint comma-separated card specs.
+
+    Examples:
+      - replica_cards="0;1;2;3;4;5" -> ["0", "1", "2", "3", "4", "5"]
+      - replica_cards="0,1;2,3;4,5" -> ["0,1", "2,3", "4,5"]
+      - cards="0,1,2,3,4,5", replicas=3 -> ["0,1", "2,3", "4,5"]
+      - card=0, replicas=2 -> ["0", "1"]
+      - card=0, cards="", replicas=1 -> ["0"]
+    """
+    if replicas < 1:
+        raise ValueError(f"--replicas must be >= 1 (got {replicas})")
+
+    rc_clean = replica_cards.strip()
+    if rc_clean:
+        groups: list[str] = []
+        for raw_grp in rc_clean.split(";"):
+            parts = [c.strip() for c in raw_grp.split(",") if c.strip()]
+            if parts:
+                groups.append(",".join(parts))
+        if not groups:
+            raise ValueError(f"Empty --replica-cards specification: {replica_cards!r}")
+        if replicas > 1 and len(groups) != replicas:
+            raise ValueError(
+                f"--replicas ({replicas}) does not match --replica-cards group count ({len(groups)})"
+            )
+    elif replicas > 1:
+        card_list = [c.strip() for c in cards.split(",") if c.strip()]
+        if card_list:
+            if len(card_list) < replicas:
+                raise ValueError(
+                    f"--replicas {replicas} requires at least {replicas} cards in --cards (got {card_list}); "
+                    "or pass explicit --replica-cards"
+                )
+            if len(card_list) % replicas != 0:
+                raise ValueError(
+                    f"--cards count ({len(card_list)}) must be divisible by --replicas ({replicas}); "
+                    "or pass explicit --replica-cards"
+                )
+            tp = len(card_list) // replicas
+            groups = [",".join(card_list[i * tp : (i + 1) * tp]) for i in range(replicas)]
+        else:
+            groups = [str(card + i) for i in range(replicas)]
+    else:
+        spec = cards.strip() if cards.strip() else str(card)
+        parts = [c.strip() for c in spec.split(",") if c.strip()]
+        groups = [",".join(parts) if parts else str(card)]
+
+    # Compare the indices the engine will use, so e.g. 1 and 01 cannot overlap.
+    seen: set[int] = set()
+    canonical = []
+    for group in groups:
+        indices = []
+        for raw in group.split(","):
+            if not raw.isascii() or not raw.isdecimal():
+                raise ValueError(f"Expected a nonnegative card index, got {raw!r}")
+            index = int(raw)
+            if index in seen:
+                raise ValueError(
+                    f"Duplicate card '{index}' across replica groups {groups}; each replica must use disjoint cards"
+                )
+            seen.add(index)
+            indices.append(str(index))
+        canonical.append(",".join(indices))
+    return canonical
+
+
+# Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) GGUFs run the native LFM3 graph (one card, one slot)
+# and the engine's native text-chat encoder (@@READY native_text_chat=lfm2).
+LFM_NATIVE_ARCHS = ("lfm3", "lfm2", "lfm2moe")
+NATIVE_THINKING_FAMILIES = ("lfm3", "lfm2", "minicpm5")
+NATIVE_TEXT_CHAT_FAMILIES = NATIVE_THINKING_FAMILIES + ("smollm", "muse-glimmer")
+
+
+def lfm2_template_opens_think(template: str) -> bool:
+    """True when the LFM2 template's generation prompt always opens <think> (LFM2.5); mirrors tokenizer.hpp."""
+    return "<|im_start|>assistant\\n<think>" in template or "<|im_start|>assistant\n<think>" in template
+
+
+def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str) -> bool:
+    """Determine whether the optional thinking template should be active."""
+    native = arch in NATIVE_THINKING_FAMILIES
+    if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe"):
+        return False
+    ctk = req.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and "enable_thinking" in ctk:
+        value = ctk["enable_thinking"]
+        return _parse_strict_bool(value, "enable_thinking") if native else bool(value)
+    if "enable_thinking" in req:
+        value = req["enable_thinking"]
+        return _parse_strict_bool(value, "enable_thinking") if native else bool(value)
+    effort = str(req.get("reasoning_effort") or "").strip().lower()
+    if effort in ("none", "off", "disabled", "false", "0"):
+        return False
+    if effort in ("low", "medium", "high", "on", "true", "1"):
+        return True
+    req_model = str(req.get("model") or model_name).lower()
+    if req_model.endswith("-chat"):
+        return False
+    return False
+
+
+class ChatRequestError(ValueError):
+    """A malformed chat request (unknown reasoning effort or message role): answered with HTTP 400."""
+
+
+class UnsupportedInput(ChatRequestError):
+    """A valid input type or option that the selected worker cannot serve."""
+
+
+class ContextLengthExceeded(ChatRequestError):
+    """The encoded prompt leaves no room for a completion."""
+
+
+def _generation_room(engine: Any, prompt_tokens: int, *, wide: bool = False) -> int | None:
+    # Legacy READY lines can omit ctx. Their requested launch size is only a hint.
+    ctx = getattr(engine, "ctx", None)
+    if not isinstance(ctx, int) or ctx <= 0 or (not wide and not getattr(engine, "has_native_ctx", True)):
+        return None
+    # F substitutes a single seed for an empty raw prompt. G/G2 already bound
+    # MTP verification (including the draft rows) to the remaining output budget.
+    room = ctx - max(1, prompt_tokens)
+    if room <= 0:
+        raise ContextLengthExceeded(
+            f"Encoded prompt has {prompt_tokens} tokens, leaving no generation room "
+            f"in this replica's effective context of {ctx} tokens."
+        )
+    return room
+
+
+_MAX_GENERATION_TOKENS = (1 << 31) - 1
+
+
+def _check_request_error(reply: bytes) -> None:
+    fields = reply.split(None, 2)
+    if len(fields) < 2 or fields[0] != b"@@ERR":
+        return
+    # Older engines may reject a prompt in F, or hit a graph guard in G/G2.
+    lower = reply.lower()
+    if any(marker in lower for marker in (
+        b"context_length_exceeded", b"context limit exceeded", b"does not fit the context",
+        b"exceeds slot context", b"rows exceed the context", b"kv exceeds context",
+        b"context overflow", b"qwen35 kv context exceeded", b"is outside the context",
+    )):
+        raise ContextLengthExceeded("The request exceeds the worker's effective context length.")
+    if fields[1] in (b"bad_request", b"bad_sampling", b"json_dead_end", b"prefix_ckpt_too_large"):
+        raise ChatRequestError(reply.decode("utf-8", errors="replace").strip())
+
+
+TOOL_DIALECT_CHOICES = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3", "muse_atem",
+                        "mistral_deepseek", "deepseek_dsml", "generic_json", "off")
+
+# DeepSeek-V4.1 chat_template.jinja render_tools text, verbatim. It is template text, so it is encoded with special
+# tokens (｜DSML｜, <think>, </think>) recognized; the request's own schema JSON between them never is.
+_DSML_TOOLS_HEADER = (
     "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by "
     'writing a "<｜DSML｜ calls>" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="$TOOL_NAME">\n'
     '<｜DSML｜ parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n'
     '</｜DSML｜ invoke>\n<｜DSML｜ invoke name="$TOOL_NAME2">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\n'
     'String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, '
-    'arrays, objects), pass the value in JSON format and set `string="false"`.\n\nIf thinking_mode is enabled '
-    "(triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls "
-    "or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n"
-    "### Available Tool Schemas\n\n")
-_DS_TOOLS_FOOTER = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
-_DS_EFFORT = "Reasoning Effort: {} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
-_DS_WEATHER = {"type": "function", "function": {
-    "name": "get_weather", "description": "Weather by city",
-    "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}}
-_DS_WEATHER_JSON = ('{"name": "get_weather", "description": "Weather by city", "parameters": {"type": "object", '
-                    '"properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}')
-_DS_HISTORY = [
-    {"role": "system", "content": "Be brief."}, {"role": "user", "content": "Weather in Paris?"},
-    {"role": "assistant", "content": "", "reasoning_content": "Use the tool.", "tool_calls": [
-        {"id": "c1", "type": "function", "function": {"name": "get_weather",
-                                                      "arguments": '{"city": "Paris", "days": 2}'}},
-        {"id": "c2", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Nice"}}}]},
-    {"role": "tool", "tool_call_id": "c2", "content": "rain"},
-    {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
-]
-_DS_HISTORY_PROMPT = (
-    "<｜begin▁of▁sentence｜><｜System｜>" + _DS_EFFORT.format(100) + "Be brief.\n\n" + _DS_TOOLS_HEADER
-    + _DS_WEATHER_JSON + _DS_TOOLS_FOOTER
-    + "<｜User｜>Weather in Paris?<｜Assistant｜><think>Use the tool.</think>\n\n<｜DSML｜ calls>\n"
-    '<｜DSML｜ invoke name="get_weather">\n<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>\n'
-    '<｜DSML｜ parameter name="days" string="false">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
-    '<｜DSML｜ invoke name="get_weather">\n<｜DSML｜ parameter name="city" string="true">Nice</｜DSML｜ parameter>\n'
-    "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>"
-    "<｜User｜><tool_result>sunny</tool_result>\n\n<tool_result>rain</tool_result><｜Assistant｜><think>")
-_DS_CALL_TEXT = (
-    "<｜DSML｜ calls>\n"
-    '<｜DSML｜ invoke name="get_weather">\n'
-    '<｜DSML｜ parameter name="city" string="true">Zürich</｜DSML｜ parameter>\n'
-    '<｜DSML｜ parameter name="days" string="false">2</｜DSML｜ parameter>\n'
-    "</｜DSML｜ invoke>\n"
-    "</｜DSML｜ calls>")
+    'arrays, objects), pass the value in JSON format and set `string="false"`.\n\n'
+    "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside "
+    "<think>...</think> BEFORE any tool calls or final response.\n\n"
+    "Otherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n")
+_DSML_TOOLS_FOOTER = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
 
 
-def _ds41_prompt(messages, req, dialect="deepseek_dsml", arch="deepseek41"):
-    """The serving path for one chat request: ToolPrompt, then the DeepSeek-V4.1 formatter, then marker splicing."""
-    tool_prompt = server.ToolPrompt(dialect, _DSML_TEMPLATE)
-    prepared = tool_prompt.prepare(req, messages, native=False, arch=arch)
-    thinking, budget, drop = server._resolve_deepseek41_thinking(req)
-    segs, stops, started = server._format_deepseek41_segments(
-        prepared, thinking=thinking, budget=budget, drop_thinking=drop, tools=tool_prompt.dsml_tools,
-        has_tools=bool(req.get("tools")))
-    return tool_prompt.segments(segs), stops, started, tool_prompt
+def _template_tojson(value: Any) -> str:
+    """The chat-template tojson filter (transformers / llama.cpp): ", " and ": " separators, no ASCII escaping."""
+    return json.dumps(value, ensure_ascii=False)
 
 
-def _dsml_run(chunks, finish_reason="stop", tools=(_DS_WEATHER,)):
-    """Feed text chunks through one ToolCallParser; return (content deltas, decoded calls, warning)."""
-    parser = server.ToolCallParser("deepseek_dsml", _DSML_TEMPLATE, list(tools) if tools is not None else None)
-    deltas = [d for chunk in chunks for d in parser.feed(chunk)] + parser.finish(finish_reason)
-    content = [d["content"] for d in deltas if "content" in d]
-    calls = [c for d in deltas for c in d.get("tool_calls", [])]
-    return content, calls, parser.warning()
+def _dsml_tools_segments(tools: list) -> list[tuple[str, bool]]:
+    """render_tools as it follows the system text: "\\n\\n" + header, schemas joined by "\\n", footer.
+
+    Each schema is the function object as given (key order kept) without "namespace"; namespaced tool names
+    ("ns::name") are not supported by this server and are rejected rather than renamed.
+    """
+    segs: list[tuple[str, bool]] = [("\n\n" + _DSML_TOOLS_HEADER, True)]
+    for index, tool in enumerate(tools):
+        fn = tool.get("function") if isinstance(tool, dict) and "function" in tool else tool
+        if not isinstance(fn, dict):
+            raise ChatRequestError("A function tool needs a function object")
+        if (isinstance(tool, dict) and tool.get("namespace") is not None) or fn.get("namespace") is not None:
+            raise ChatRequestError("Tool namespaces are not supported with the deepseek_dsml tool dialect")
+        if index:
+            segs.append(("\n", True))
+        segs.append((_template_tojson({key: value for key, value in fn.items() if key != "namespace"}), False))
+    segs.append((_DSML_TOOLS_FOOTER, True))
+    return segs
 
 
-class DeepSeekDsmlDialectTest(unittest.TestCase):
-    def test_auto_detects_dsml_from_template_gguf_and_cli(self):
-        self.assertEqual(server._DSML, "｜DSML｜")  # fullwidth vertical bars, not ASCII |
-        self.assertEqual(server.detect_tool_dialect(_DSML_TEMPLATE), "deepseek_dsml")
-        # DSML wins over any other grammar the same template happens to mention.
-        for extra in ("<tool_call>", "[TOOL_CALLS]", "<｜tool▁call▁begin｜>", "<|im_start|> tools"):
-            with self.subTest(extra=extra):
-                self.assertEqual(server.detect_tool_dialect(_DSML_TEMPLATE + extra), "deepseek_dsml")
-        for template, dialect in (("<｜tool▁call▁begin｜>function<｜tool▁sep｜>", "mistral_deepseek"),
-                                  ("<tool_call>", "chatml_qwen"), ("|DSML|", "none"), ("", "none")):
-            with self.subTest(template=template):
-                self.assertEqual(server.detect_tool_dialect(template), dialect)
-        self.assertEqual(server.tool_markers("deepseek_dsml", _DSML_TEMPLATE),
-                         ("<｜DSML｜ calls>", "</｜DSML｜ calls>"))
-        self.assertIn("deepseek_dsml", server.TOOL_DIALECT_CHOICES)
-        args = server.build_arg_parser().parse_args(
-            ["--engine-bin", "fake", "--model", "m.gguf", "--tool-dialect", "deepseek_dsml"])
-        self.assertEqual(args.tool_dialect, "deepseek_dsml")
-        with tempfile.TemporaryDirectory() as tmp:
-            gguf = _write_arch_gguf(Path(tmp) / "DeepSeek-V4.1-Flash.gguf", "deepseek41", _DSML_TEMPLATE)
-            template = server.read_model_chat_template(gguf)
-            self.assertEqual(template, _DSML_TEMPLATE)
-            self.assertEqual(server.detect_tool_dialect(template), "deepseek_dsml")
-
-    def test_tool_schema_history_and_tool_results_render_exactly(self):
-        req = {"messages": _DS_HISTORY, "tools": [_DS_WEATHER], "reasoning_effort": "max"}
-        segs, stops, started, tool_prompt = _ds41_prompt(_DS_HISTORY, req)
-        self.assertEqual("".join(text for text, _ in segs), _DS_HISTORY_PROMPT)
-        self.assertEqual((stops, started), (["<｜end▁of▁sentence｜>"], True))
-        self.assertEqual(tool_prompt.dsml_tools, [_DS_WEATHER])
-        self.assertEqual([t["function"]["name"] for t in tool_prompt.call_tools], ["get_weather"])
-        # Request text (messages, schema JSON, parameter names and values) is never encoded with special tokens;
-        # the template's own text (DSML framing, tool instructions, role tokens) always is.
-        self.assertEqual([text for text, special in segs if not special],
-                         ["Be brief.", _DS_WEATHER_JSON, "Weather in Paris?", "Use the tool.", "city", "Paris",
-                          "days", "2", "city", "Nice", "sunny", "\n\n", "rain"])
-        self.assertIn(("\n\n" + _DS_TOOLS_HEADER, True), segs)
-        self.assertIn(('<｜DSML｜ invoke name="get_weather">\n', True), segs)
-        # Every value type of the template's tojson, and an assistant answer with no tool list declared.
-        args = {"s": "x y", "n": -3, "f": 1.5, "b": False, "z": None, "l": [1, "é"], "o": {"k": [True]}}
-        history = [{"role": "user", "content": "Go"},
-                   {"role": "assistant", "content": "Done.", "tool_calls": [
-                       {"type": "function", "function": {"name": "act", "arguments": json.dumps(args)}}]},
-                   {"role": "tool", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]
-        segs, _, started, _ = _ds41_prompt(history, {"chat_template_kwargs": {"thinking_mode": "chat"}})
-        self.assertEqual("".join(t for t, _ in segs), (
-            "<｜begin▁of▁sentence｜><｜User｜>Go<｜Assistant｜></think>Done.\n\n<｜DSML｜ calls>\n"
-            '<｜DSML｜ invoke name="act">\n'
-            '<｜DSML｜ parameter name="s" string="true">x y</｜DSML｜ parameter>\n'
-            '<｜DSML｜ parameter name="n" string="false">-3</｜DSML｜ parameter>\n'
-            '<｜DSML｜ parameter name="f" string="false">1.5</｜DSML｜ parameter>\n'
-            '<｜DSML｜ parameter name="b" string="false">false</｜DSML｜ parameter>\n'
-            '<｜DSML｜ parameter name="z" string="false">null</｜DSML｜ parameter>\n'
-            '<｜DSML｜ parameter name="l" string="false">[1, "é"]</｜DSML｜ parameter>\n'
-            '<｜DSML｜ parameter name="o" string="false">{"k": [true]}</｜DSML｜ parameter>\n'
-            "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>a\n\nb</tool_result>"
-            "<｜Assistant｜></think>"))
-        self.assertFalse(started)
-
-    def test_tools_without_system_message_and_tool_choice(self):
-        user = [{"role": "user", "content": "Hi"}]
-        segs, _, _, tool_prompt = _ds41_prompt(user, {"tools": [_DS_WEATHER]})
-        self.assertEqual("".join(t for t, _ in segs), (
-            "<｜begin▁of▁sentence｜><｜System｜>" + _DS_EFFORT.format(75) + "\n\n" + _DS_TOOLS_HEADER
-            + _DS_WEATHER_JSON + _DS_TOOLS_FOOTER + "<｜User｜>Hi<｜Assistant｜><think>"))
-        # The template has no tool_choice. auto (the default) adds nothing; other choices add one sentence.
-        for choice, sentence, callable_names in (
-                ("required", "Call at least one of the listed functions.", ["get_weather"]),
-                (_DS_WEATHER, "Call the function get_weather.", ["get_weather"]),
-                ("none", "Answer directly without calling a function.", [])):
-            for system in ([], [{"role": "system", "content": "Be brief."}]):
-                with self.subTest(choice=choice, system=system):
-                    req = {"tools": [_DS_WEATHER], "tool_choice": choice, "reasoning_effort": "none"}
-                    segs, _, started, tool_prompt = _ds41_prompt(system + user, req)
-                    lead = "Be brief.\n\n" if system else ""
-                    self.assertEqual("".join(t for t, _ in segs), (
-                        "<｜begin▁of▁sentence｜><｜System｜>" + lead + sentence + "\n\n" + _DS_TOOLS_HEADER
-                        + _DS_WEATHER_JSON + _DS_TOOLS_FOOTER + "<｜User｜>Hi<｜Assistant｜></think>"))
-                    self.assertFalse(started)
-                    self.assertEqual([t["function"]["name"] for t in tool_prompt.call_tools], callable_names)
-        with self.assertRaisesRegex(server.ChatRequestError, "namespaces"):
-            _ds41_prompt(user, {"tools": [{**_DS_WEATHER, "namespace": "weather"}]})
-
-    def test_other_architectures_get_dsml_text_as_markers(self):
-        req = {"messages": _DS_HISTORY, "tools": [_DS_WEATHER]}
-        tool_prompt = server.ToolPrompt("deepseek_dsml", _DSML_TEMPLATE)
-        prepared = tool_prompt.prepare(req, _DS_HISTORY, native=False, arch="qwen35")
-        self.assertEqual([m["role"] for m in prepared], ["system", "user", "assistant", "user", "user"])
-        self.assertFalse(tool_prompt.dsml_tools)
-        segs, _, _ = server.format_chat_segments("qwen35", prepared)
-        segs = tool_prompt.segments(segs)
-        text = "".join(t for t, _ in segs)
-        self.assertIn("Be brief.\n\n" + _DS_TOOLS_HEADER + _DS_WEATHER_JSON + _DS_TOOLS_FOOTER, text)
-        self.assertIn('\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n'
-                      '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>', text)
-        self.assertIn("<tool_result>rain</tool_result>", text)
-        self.assertIn("<tool_result>sunny</tool_result>", text)
-        self.assertNotIn('"tool_call_id"', text)  # the template's bare tool_result, no JSON envelope
-        self.assertIn(("<tool_result>", True), segs)
-        self.assertIn(("\n\n" + _DS_TOOLS_HEADER, True), segs)
-        self.assertFalse(any("Paris" in t for t, special in segs if special))
-
-    def test_parser_decodes_string_true_raw_and_string_false_json(self):
-        def param(name, value, string="true"):
-            attr = "" if string is None else f' string="{string}"'
-            return f'<｜DSML｜ parameter name="{name}"{attr}>{value}</｜DSML｜ parameter>'
-
-        params = [param("s1", "  007 "), param("s2", "true"), param("s3", "line1\n<b>x</b>\n"), param("s4", ""),
-                  param("n", "3", "false"), param("f", " 2.5 ", "false"), param("b", "false", "false"),
-                  param("z", "null", "false"), param("l", '[1, "a"]', "false"), param("o", '{"k": {"v": 1}}', "false"),
-                  param("bad", "{oops", "false"), param("nan", "NaN", "false"), param("inf", "1e999", "false"),
-                  param("days", "7", None), param("city", "7", None)]
-        body = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n' + "\n".join(params) + \
-               "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
-        content, calls, warning = _dsml_run([body])
-        self.assertEqual((content, warning), ([], None))
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["function"]["name"], "get_weather")
-        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {
-            "s1": "  007 ", "s2": "true", "s3": "line1\n<b>x</b>\n", "s4": "", "n": 3, "f": 2.5, "b": False,
-            "z": None, "l": [1, "a"], "o": {"k": {"v": 1}}, "bad": "{oops", "nan": "NaN", "inf": "1e999",
-            "days": 7, "city": "7"})  # no attribute: the declared schema (integer / string) decides
-        # Several invokes in one frame, an empty argument list, and unicode names of parameters.
-        two = ('<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n\n</｜DSML｜ invoke>\n'
-               '<｜DSML｜ invoke name="get_weather">\n' + param("città", "Zürich") + "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>")
-        _, calls, _ = _dsml_run([two])
-        self.assertEqual([json.loads(c["function"]["arguments"]) for c in calls], [{}, {"città": "Zürich"}])
-        self.assertEqual([c["index"] for c in calls], [0, 1])
-        self.assertEqual(len({c["id"] for c in calls}), 2)
-
-    def test_malformed_frames_return_as_text_with_warning(self):
-        head, tail = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n', "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
-        ok = '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>'
-        body_ascii = (head + ok + tail).replace("｜", "|")
-        for name, body in (
-                ("duplicate", head + ok + "\n" + ok + tail),
-                ("unclosed parameter", head + '<｜DSML｜ parameter name="city" string="true">Paris' + tail),
-                ("text between", head + ok + "\nstray" + tail),
-                ("unknown string flag", head + ok.replace('"true"', '"maybe"') + tail),
-                ("unclosed invoke", head + ok + "\n</｜DSML｜ calls>"),
-                ("empty frame", "<｜DSML｜ calls>\n</｜DSML｜ calls>"),
-                ("bad invoke", '<｜DSML｜ calls>\n<｜DSML｜ invoke nam="x">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'),
-                ("ascii bars", body_ascii)):
-            with self.subTest(name=name):
-                content, calls, warning = _dsml_run([body])
-                self.assertEqual(calls, [])
-                self.assertEqual("".join(content), body)
-                if name != "ascii bars":  # not a DSML frame at all: plain text, nothing to warn about
-                    self.assertIn("could not be decoded", warning)
-        self.assertNotIn("｜", body_ascii)
-        # An undeclared function is filtered, a declared one in the same frame survives.
-        other = head.replace("get_weather", "rm_rf") + ok + tail
-        content, calls, warning = _dsml_run([other])
-        self.assertEqual((calls, "".join(content)), ([], other))
-        self.assertIn("excluded", warning)
-
-    def test_streaming_splits_leave_no_partial_tag_residue(self):
-        text = "Sure.\n\n" + _DS_CALL_TEXT
-        expected = {"city": "Zürich", "days": 2}
-        splits = [[text[:i], text[i:]] for i in range(1, len(text))]
-        splits += [list(text), [text[i:i + 3] for i in range(0, len(text), 3)], [text]]
-        for chunks in splits:
-            content, calls, warning = _dsml_run(chunks)
-            self.assertEqual("".join(content), "Sure.\n\n", chunks)
-            self.assertFalse(any("<" in piece or "｜" in piece for piece in content), chunks)
-            self.assertEqual([json.loads(c["function"]["arguments"]) for c in calls], [expected], chunks)
-            self.assertIsNone(warning)
-        # A lookalike prefix that never becomes a frame is released verbatim at the end.
-        for chunks in (["x <｜DSML｜ call"], list("x <｜DSML｜ call"), ["a < b </｜DSML｜ calls> c"]):
-            content, calls, _ = _dsml_run(chunks)
-            self.assertEqual(("".join(content), calls), ("".join(chunks), []))
-
-    def test_unclosed_frame_decodes_only_on_a_natural_stop(self):
-        open_frame = _DS_CALL_TEXT[:-len("</｜DSML｜ calls>")]
-        for finish in ("stop", None):
-            content, calls, warning = _dsml_run(list(open_frame), finish)
-            self.assertEqual((content, warning), ([], None))
-            self.assertEqual([json.loads(c["function"]["arguments"]) for c in calls], [{"city": "Zürich", "days": 2}])
-        content, calls, _ = _dsml_run(list(open_frame), "length")
-        self.assertEqual((calls, "".join(content)), ([], open_frame))
-        cut = open_frame[:-len("</｜DSML｜ invoke>\n")]
-        content, calls, warning = _dsml_run([cut], "stop")
-        self.assertEqual((calls, "".join(content)), ([], cut))
-        self.assertIn("could not be decoded", warning)
-
-    def test_think_split_then_dsml_parse_in_every_chunking(self):
-        # The streaming handler's order: ThinkStreamSplitter first, then the tool parser on the answer part.
-        text = "Weather needs a lookup.</think>\n\n" + _DS_CALL_TEXT
-        for size in (1, 2, 3, 5, 8, len(text)):
-            splitter = server.ThinkStreamSplitter(True)
-            parser = server.ToolCallParser("deepseek_dsml", _DSML_TEMPLATE, [_DS_WEATHER])
-            reasoning, deltas = [], []
-            for i in range(0, len(text), size):
-                rc, answer = splitter.push(text[i:i + size])
-                reasoning.append(rc)
-                deltas += parser.feed(answer)
-            rc, answer = splitter.flush()
-            reasoning.append(rc)
-            deltas += parser.feed(answer) + parser.finish("stop")
-            with self.subTest(size=size):
-                self.assertEqual("".join(reasoning), "Weather needs a lookup.")
-                self.assertEqual("".join(d.get("content", "") for d in deltas), "")
-                calls = [c for d in deltas for c in d.get("tool_calls", [])]
-                self.assertEqual([json.loads(c["function"]["arguments"]) for c in calls],
-                                 [{"city": "Zürich", "days": 2}])
+def _dsml_calls_segments(calls: list[tuple[str, dict]]) -> list[tuple[str, bool]]:
+    """An assistant turn's tool calls as chat_template.jinja appends them after its content:
+    \\n\\n<｜DSML｜ calls>\\n<invoke>...</invoke>\\n...\\n</｜DSML｜ calls>. Strings are written as is with
+    string="true"; every other value as template JSON with string="false". Names and values are never special."""
+    segs: list[tuple[str, bool]] = [("\n\n" + _DSML_CALLS[0] + "\n", True)]
+    for index, (name, args) in enumerate(calls):
+        if index:
+            segs.append(("\n", True))
+        # The name passed _tool_function ([\w.-]+), so it cannot spell a control token.
+        segs.append((_DSML_INVOKE[0] + name + '">\n', True))
+        for position, (key, value) in enumerate(args.items()):
+            literal = isinstance(value, str)
+            if position:
+                segs.append(("\n", True))
+            segs += [(_DSML_PARAMETER[0], True), (str(key), False),
+                     ('" string="' + ("true" if literal else "false") + '">', True),
+                     (value if literal else _template_tojson(value), False), (_DSML_PARAMETER[1], True)]
+        segs.append(("\n" + _DSML_INVOKE[1], True))
+    segs.append(("\n" + _DSML_CALLS[1], True))
+    return segs
 
 
-class DeepSeek41ReasoningEffortTest(unittest.TestCase):
-    """chat_template.jinja: effort_map none/minimal/low/medium/high/xhigh/max -> 75/50/50/75/75/75/100, or 1..100."""
-
-    def test_named_levels_and_integers_follow_the_template_map(self):
-        expected = {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
-        self.assertEqual(server.DEEPSEEK41_EFFORT_MAP, expected)
-        for name, budget in expected.items():
-            for raw in (name, name.upper(), f" {name} "):
-                with self.subTest(raw=raw):
-                    self.assertEqual(server._deepseek41_effort(raw), (name, budget))
-        for n in range(1, 101):
-            self.assertEqual(server._deepseek41_effort(n), (None, n))
-            self.assertEqual(server._deepseek41_effort(str(n)), (None, n))
-        for raw in (None, "", "  "):
-            self.assertEqual(server._deepseek41_effort(raw), ("high", 75))
-        for raw in ("off", "disabled"):
-            self.assertEqual(server._deepseek41_effort(raw), ("none", 75))
-        for raw in (0, 101, -5, 50.5, 75.0, True, False, "ultra", "0", "101", "1e2", "0x10", "٣", "1" * 5000, [], {}):
-            with self.subTest(raw=raw if not isinstance(raw, str) or len(raw) < 10 else "long"), \
-                    self.assertRaisesRegex(server.ChatRequestError, "integer 1..100"):
-                server._deepseek41_effort(raw)
-
-    def test_thinking_switch_precedence(self):
-        ctk = lambda **kw: {"chat_template_kwargs": kw}  # noqa: E731
-        for req, expected in (
-                ({}, (True, 75, True)),
-                ({"reasoning_effort": "none"}, (False, 75, True)),
-                ({"reasoning_effort": "minimal"}, (True, 50, True)),
-                ({"reasoning_effort": "max"}, (True, 100, True)),
-                ({"reasoning_effort": 7}, (True, 7, True)),
-                ({"reasoning": {"effort": "low"}}, (True, 50, True)),
-                ({"reasoning_effort": "max", "reasoning": {"effort": "low"}}, (True, 100, True)),
-                ({**ctk(reasoning_effort=20), "reasoning_effort": "max"}, (True, 20, True)),
-                (ctk(thinking_mode="chat"), (False, 75, True)),
-                ({**ctk(thinking_mode="thinking", thinking=False), "reasoning_effort": "none"}, (True, 75, True)),
-                ({**ctk(thinking=True), "reasoning_effort": "none"}, (True, 75, True)),
-                ({**ctk(thinking=False, enable_thinking=True)}, (False, 75, True)),
-                ({**ctk(enable_thinking="false"), "enable_thinking": True}, (False, 75, True)),
-                ({"thinking": {"type": "disabled"}}, (False, 75, True)),
-                ({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}, (True, 75, True)),
-                ({"thinking": False, "enable_thinking": True}, (False, 75, True)),
-                ({"enable_thinking": False, "reasoning_effort": "max"}, (False, 100, True)),
-                ({"enable_thinking": True, "reasoning_effort": "none"}, (True, 75, True)),
-                (ctk(drop_thinking=False), (True, 75, False)),
-                (ctk(drop_thinking="true", reasoning_effort="xhigh"), (True, 75, True)),
-        ):
-            with self.subTest(req=req):
-                self.assertEqual(server._resolve_deepseek41_thinking(req), expected)
-        for req, message in ((ctk(thinking_mode="fast"), "thinking_mode"), (ctk(thinking="maybe"), "boolean"),
-                             ({"thinking": {"type": "on"}}, "thinking.type"), (ctk(drop_thinking=2), "boolean"),
-                             ({"reasoning_effort": 0}, "integer 1..100"), ({"reasoning": {"effort": 101}}, "1..100")):
-            with self.subTest(req=req), self.assertRaisesRegex(server.ChatRequestError, message):
-                server._resolve_deepseek41_thinking(req)
-
-    def test_prompts_for_effort_thinking_and_dropped_reasoning(self):
-        user = [{"role": "user", "content": "Hi"}]
-        bos = "<｜begin▁of▁sentence｜>"
-        for req, prompt in (
-                ({"reasoning_effort": 42}, bos + "<｜System｜>" + _DS_EFFORT.format(42) + "<｜User｜>Hi<｜Assistant｜><think>"),
-                ({"reasoning_effort": "none"}, bos + "<｜User｜>Hi<｜Assistant｜></think>"),
-                ({}, bos + "<｜System｜>" + _DS_EFFORT.format(75) + "<｜User｜>Hi<｜Assistant｜><think>")):
-            segs, _, started, _ = _ds41_prompt(user, req, dialect="off")
-            self.assertEqual(("".join(t for t, _ in segs), started), (prompt, prompt.endswith("<think>")))
-        turns = [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1", "reasoning_content": "r1"},
-                 {"role": "user", "content": "q2"}]
-        head = bos + "<｜System｜>" + _DS_EFFORT.format(75)
-        for req, prompt in (
-                ({}, head + "<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>"),
-                ({"chat_template_kwargs": {"drop_thinking": False}},
-                 head + "<｜User｜>q1<｜Assistant｜><think>r1</think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>"),
-                ({"enable_thinking": False},
-                 bos + "<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜></think>")):
-            with self.subTest(req=req):
-                segs, _, _, _ = _ds41_prompt(turns, req, dialect="off")
-                self.assertEqual("".join(t for t, _ in segs), prompt)
-        # format_chat_segments: reasoning_effort wins over enable_thinking, as for qwen4exp.
-        for kwargs, prompt in (({}, bos + "<｜User｜>Hi<｜Assistant｜></think>"),
-                               ({"enable_thinking": True}, head + "<｜User｜>Hi<｜Assistant｜><think>"),
-                               ({"reasoning_effort": "max"},
-                                bos + "<｜System｜>" + _DS_EFFORT.format(100) + "<｜User｜>Hi<｜Assistant｜><think>"),
-                               ({"enable_thinking": True, "reasoning_effort": "none"},
-                                bos + "<｜User｜>Hi<｜Assistant｜></think>")):
-            with self.subTest(kwargs=kwargs):
-                segs, stops, _ = server.format_chat_segments("deepseek41", user, "DeepSeek-V4.1-Flash", **kwargs)
-                self.assertEqual(("".join(t for t, _ in segs), stops), (prompt, ["<｜end▁of▁sentence｜>"]))
-
-    def test_other_templates_keep_their_effort_rules(self):
-        user = [{"role": "user", "content": "Hi"}]
-        segs, _, started = server.format_chat_segments("qwen4exp", user, reasoning_effort="max")
-        self.assertIn("system\nReasoning effort is set to xhigh.", "".join(t for t, _ in segs))
-        self.assertTrue(started)
-        self.assertEqual(server._resolve_reasoning_effort({"reasoning_effort": "medium"}), "high")
-        self.assertEqual(server._resolve_reasoning_effort({}), "off")
-        self.assertEqual(server._resolve_inkling_effort({"reasoning_effort": "max"}), 0.99)
-        self.assertEqual(server._resolve_inkling_effort({"reasoning_effort": 0.5}), 0.5)
-        self.assertFalse(server._resolve_thinking("deepseek41", {"reasoning_effort": "high"}, "m"))
-        segs, _, _ = server.format_chat_segments("qwen35", user, enable_thinking=False)
-        self.assertEqual(segs[-2:], [("</think>", True), ("\n\n", False)])
-        segs, stops, _ = server.format_chat_segments("qwen2", user, "DeepSeek-R1-Distill-Qwen-7B")
-        self.assertEqual((segs[0], stops), (("<｜User｜>", True), ["<｜end▁of▁sentence｜>"]))
-        self.assertEqual(server.format_chat_segments("gemma4", user)[0][0], ("<bos>", True))
+def _tool_json(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
-class DeepSeek41HttpTest(unittest.TestCase):
-    """deepseek41 over real HTTP with a byte vocabulary: every UTF-8 byte (｜ is three) is its own token."""
+def _tool_function(tool: Any) -> dict:
+    if not isinstance(tool, dict) or tool.get("type") != "function":
+        raise ChatRequestError("Only function tools are supported")
+    fn = tool.get("function")
+    if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not re.fullmatch(r"[\w.-]+", fn["name"]):
+        raise ChatRequestError("A function tool needs a valid name")
+    return fn
 
-    setUp_base = SingleSlotServerTest.setUp
-    _reply = SingleSlotServerTest._reply
-    _start_http = SingleSlotServerTest._start_http
-    _request = SingleSlotServerTest._request
-    _generate_text = SingleSlotServerTest._generate_text
 
-    def setUp(self):
-        self.setUp_base()
-        self.engine.arch, self.engine.ctx = "deepseek41", 8192  # byte tokens: the tool list alone is ~1.3K
-        for key, value in (("mode", "lossless"), ("kv", "f16"), ("tp", 6), ("mtp", 0), ("mtp_adaptive", False),
-                           ("mtp_tau", None), ("mtp_tau_cum", None), ("spec_kind", "none"), ("dflash_spec", None),
-                           ("observed_spec_kind", "none"), ("observed_spec_depth", 0)):
-            setattr(self.engine, key, value)
-        self._start_http(chat_template=_DSML_TEMPLATE)
+def _history_arguments(fn: dict) -> dict:
+    args = fn.get("arguments", {})
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError as exc:
+            raise ChatRequestError("Tool call arguments must be a JSON object") from exc
+    if not isinstance(args, dict):
+        raise ChatRequestError("Tool call arguments must be a JSON object")
+    return args
 
-    def _chat(self, body, stream):
-        self.prompt = None
-        status, raw, _ = self._request("/v1/chat/completions", {**body, "stream": stream})
-        self.assertEqual(status, 200, raw)
-        prompt = bytes(int(i) for i in self.prompt).decode("utf-8")
-        if not stream:
-            choice = json.loads(raw)["choices"][0]
-            return prompt, [choice["message"]], choice["finish_reason"]
-        choices = [json.loads(line[6:])["choices"][0] for line in raw.splitlines() if line.startswith(b"data: {")]
-        self.assertTrue(raw.endswith(b"data: [DONE]\n\n"))
-        return prompt, [c["delta"] for c in choices], choices[-1]["finish_reason"]
 
-    def test_think_and_dsml_tool_call_stream_and_nonstream(self):
-        self._generate_text("Weather needs a lookup.</think>\n\n" + _DS_CALL_TEXT)
-        body = {"messages": [{"role": "user", "content": "Weather in Zürich?"}], "tools": [_DS_WEATHER],
-                "reasoning_effort": "low"}
-        for stream in (False, True):
-            with self.subTest(stream=stream):
-                prompt, parts, finish = self._chat(body, stream)
-                self.assertEqual(prompt, "<｜begin▁of▁sentence｜><｜System｜>" + _DS_EFFORT.format(50) + "\n\n"
-                                 + _DS_TOOLS_HEADER + _DS_WEATHER_JSON + _DS_TOOLS_FOOTER
-                                 + "<｜User｜>Weather in Zürich?<｜Assistant｜><think>")
-                self.assertEqual(finish, "tool_calls")
-                self.assertEqual("".join(p.get("reasoning_content") or "" for p in parts), "Weather needs a lookup.")
-                self.assertEqual("".join(p.get("content") or "" for p in parts), "")
-                for part in parts:
-                    for key in ("reasoning_content", "content"):
-                        self.assertFalse(any(mark in (part.get(key) or "") for mark in ("<", "｜", "think>")), part)
-                calls = [c for p in parts for c in p.get("tool_calls", [])]
-                self.assertEqual([(c["type"], c["function"]["name"]) for c in calls], [("function", "get_weather")])
-                self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Zürich", "days": 2})
-                if stream:
-                    self.assertEqual(calls[0]["index"], 0)
+# Literal instructions from the Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf tokenizer.chat_template.
+_MUSE_TOOL_INTRO = """In this environment you have access to a set of tools you can use to answer the user's question.
+
+You can invoke a function by writing a "<atem:function_calls>" block like the following:
+<atem:function_calls>
+<atem:invoke name="$FUNCTION_NAME">
+<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>
+...
+</atem:invoke>
+</atem:function_calls>
+
+String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.
+Here are the functions available in JSONSchema format:"""
+
+_MUSE_TOOL_EXAMPLES = """Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
+(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)
+
+to=example_tool_name_1.example_function_name_1
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_1.example_function_name_1">
+<atem:parameter name="example_parameter_1">value_1</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+to=example_tool_name_2.example_function_name_2
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_2.example_function_name_2">
+<atem:parameter name="example_parameter_2">This is the value for the second parameter
+that can span
+"multiple" lines
+</atem:parameter>
+<atem:parameter name="example_parameter_3">value_3</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+Tool Use Constraints:
+You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message."""
+
+
+def _muse_function(tool: Any) -> dict:
+    """ATEM also accepts unwrapped functions and escapes names in headers and attributes."""
+    if not isinstance(tool, dict) or tool.get("type", "function") != "function":
+        raise ChatRequestError("Expected a Muse function")
+    fn = tool.get("function", tool)
+    if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+        raise ChatRequestError("A Muse function needs a nonempty name")
+    if fn.get("description") is not None and not isinstance(fn["description"], str):
+        raise ChatRequestError("A Muse function description must be text")
+    return fn
+
+
+def _muse_groups(tools: list):
+    """Yield the original namespace (if any) and its fully qualified function definitions."""
+    for tool in tools:
+        if isinstance(tool, dict) and tool.get("type") == "namespace":
+            name, members = tool.get("name"), tool.get("tools", [])
+            if not isinstance(name, str) or not name.strip() or not isinstance(members, list):
+                raise ChatRequestError("A Muse namespace needs a name and a list of functions")
+            if tool.get("description") is not None and not isinstance(tool["description"], str):
+                raise ChatRequestError("A Muse namespace description must be text")
+            yield tool, [{**fn, "name": name + "." + fn["name"]} for fn in map(_muse_function, members)]
+        else:
+            yield None, [_muse_function(tool)]
+
+
+def _muse_call_tools(tools: list) -> list[dict]:
+    return [{"type": "function", "function": fn} for _, group in _muse_groups(tools) for fn in group]
+
+
+def _muse_esc(value: str) -> str:
+    # Picture markers are opaque NUL-delimited strings. Only escape literal placeholders.
+    return value.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+
+
+def _muse_header(value: str) -> str:
+    return _muse_esc(value).replace("\r", " ").replace("\n", " ")
+
+
+def _muse_attr(value: str) -> str:
+    return html.escape(_muse_header(value)).replace("&#x27;", "&#39;")
+
+
+def _muse_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return _muse_esc(content)
+    if not isinstance(content, list):
+        raise ChatRequestError("Muse content must be text or a list of parts")
+    parts = []
+    for part in content:
+        if (not isinstance(part, dict) or part.get("type") not in ("text", "input_text", "output_text")
+                or not isinstance(part.get("text"), str)):
+            raise ChatRequestError("Muse expects text parts after image registration")
+        parts.append(_muse_esc(part["text"]))
+    return "".join(parts)
+
+
+def _muse_invoke(name: str, args: dict) -> str:
+    lines = ["<atem:function_calls>", f'<atem:invoke name="{_muse_attr(name)}">']
+    for key, value in args.items():
+        raw = value if isinstance(value, str) else _template_tojson(value)
+        lines.append(f'<atem:parameter name="{_muse_attr(key)}">{_muse_esc(raw)}</atem:parameter>')
+    return "\n".join([*lines, "</atem:invoke>", "</atem:function_calls>"])
+
+
+def _muse_tool_defs(tools: list) -> tuple[str, list[str]]:
+    """Render metadata and schemas in declaration order, recipient patterns in code point order."""
+    metadata, schemas = [], []
+    recipients = set()
+    loose = False
+    for namespace, functions in _muse_groups(tools):
+        deferred = bool(namespace and namespace.get("defer_loading"))
+        if namespace:
+            desc = namespace.get("description") or ""
+            row = {"name": namespace["name"], "description": desc}
+            if deferred:
+                row["description"] = (f"{desc} " if desc else "") + "[deferred: use tool_search to discover functions]"
+                row["has_deferred_functions"] = True
+            metadata.append(_template_tojson(row))
+            recipients.add(namespace["name"] + ".*")
+        elif not loose:
+            loose = True
+            metadata.append('{"name": "", "description": ""}')
+            recipients.add(f'[func_name] (e.g., {functions[0]["name"]})')
+        # Only a mixed deferred namespace exposes its explicitly eager members.
+        mixed = {fn.get("defer_loading") is False for fn in functions} == {True, False}
+        for fn in functions:
+            if deferred and not (mixed and fn.get("defer_loading") is False):
+                continue
+            row = {"name": fn["name"], "description": fn.get("description") or ""}
+            if fn.get("defer_loading"):
+                row["description"] += " [deferred: use tool_search to load full schema]"
+                row["defer_loading"] = True
+            else:
+                params = dict(fn.get("parameters") or {"type": "object", "properties": {}})
+                params.setdefault("additionalProperties", False)
+                row["parameters"] = params
+            schemas.append(_template_tojson(row))
+    lines = [_MUSE_TOOL_INTRO, "// Tool metadata", *metadata, "// Function schemas", *schemas]
+    return _muse_esc("\n".join(lines)) + "\n\n" + _MUSE_TOOL_EXAMPLES, sorted(recipients)
+
+
+def _muse_recipients(names: list[str]) -> str:
+    lines = [
+        "Use the appropriate recipient for each message:\n",
+        '- "self": private reasoning and tool planning.',
+        '- "commentary": user-visible intermediate updates while the assistant will continue working, '
+        'including messages sent to the user before or between tool calls.',
+    ]
+    if names:
+        lines.append('- "tool" or "[tool name]": the name of the tool to call.')
+    lines.append('- "user": messages that end the assistant turn, such as a completed response or clarification '
+                 "question that waits for the user's reply; do not use for pre-tool updates or partial responses.")
+    recipients = ", ".join(f'"{_muse_header(n)}"' for n in ["self", "commentary", *names, "user"])
+    return "\n".join(lines) + "\n\n# Valid recipients: " + recipients + "."
+
+
+def _needs_muse_segments(req: dict, messages: list[dict]) -> bool:
+    """Plain text and images can use TC. ATEM declarations and recipient history need the full template."""
+    if req.get("tools") is not None or req.get("tool_choice") is not None:
+        return True
+    for msg in messages:
+        if msg.get("role") == "tool" or msg.get("tool_calls") is not None:
+            return True
+        if msg.get("role") == "assistant" and any(
+                msg.get(key) is not None for key in ("reasoning_content", "reasoning", "recipient")):
+            return True
+    return False
+
+
+def _format_muse_segments(messages: list[dict], tools: list | None = None, tool_choice: Any = None,
+                          effort: str = "xhigh") -> list[tuple[str, bool]]:
+    """Muse Glimmer 1.5 ATEM template. Only protocol delimiters may encode as special tokens."""
+    segs = [("<|begin_of_text|>", True)]
+
+    def turn(header: str, body: str, end: str = "<|eot|>") -> None:
+        segs.extend([("<|start|>", True), (header, False), ("<|message|>", True), (body, False), (end, True)])
+
+    parts = ["You are an open source large language model trained by Meta Superintelligence Labs",
+             "Knowledge cutoff: 2026-02-28."]
+    instructions = ""
+    if messages and messages[0].get("role") in ("system", "developer"):
+        instructions = _muse_content(messages[0].get("content"))
+        messages = messages[1:]
+        for old, new in (("Reasoning effort", "Reasoning strength"), ("Reasoning Effort", "Reasoning Strength"),
+                         ("reasoning effort", "reasoning strength"), ("REASONING EFFORT", "REASONING STRENGTH")):
+            instructions = instructions.replace(old, new)
+        if instructions:
+            parts.append(instructions)
+    recipients = []
+    if tools:
+        definitions, recipients = _muse_tool_defs(tools)
+        parts.append(definitions)
+    if tool_choice == "required":
+        parts.append("Call at least one of the listed functions.")
+    elif tool_choice == "none":
+        parts.append("Answer directly without calling a function.")
+    elif isinstance(tool_choice, dict):
+        parts.append("Call the function " + _muse_header(_muse_function(tool_choice)["name"]) + ".")
+    if "reasoning strength:" not in instructions.lower():
+        strength = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}[effort]
+        parts.append(f"Reasoning strength: {strength}.")
+    parts.append(_muse_recipients(recipients))
+    turn("system", "\n\n".join(parts))
+
+    id_names = {}
+    for i, msg in enumerate(messages):
+        role = msg.get("role")
+        body = _muse_content(msg.get("content"))
+        if role in ("system", "developer", "user"):
+            turn(role, body)
+        elif role == "tool":
+            cid = msg.get("tool_call_id")
+            name = msg.get("name") or id_names.get(cid) or cid
+            if not name:
+                raise ChatRequestError("A Muse tool result needs a name or tool_call_id")
+            turn("tool " + _muse_header(name), f'<tool_output name="{_muse_attr(name)}">\n{body}\n</tool_output>')
+        elif role == "assistant":
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+            if reasoning:
+                if not isinstance(reasoning, str):
+                    raise ChatRequestError("Muse reasoning must be text")
+                turn("assistant to=self", _muse_esc(reasoning), "<|eom|>")
+            calls = msg.get("tool_calls")
+            if calls:
+                if body:
+                    turn("assistant to=commentary", body, "<|eom|>")
+                continues = i + 1 < len(messages) and messages[i + 1].get("role") == role
+                for j, call in enumerate(calls):
+                    fn = _muse_function(call)
+                    name = fn["name"]
+                    if call.get("id"):
+                        id_names[call["id"]] = name
+                    end = "<|eom|>" if continues or j + 1 < len(calls) else "<|eot|>"
+                    turn("assistant to=" + _muse_header(name), _muse_invoke(name, _history_arguments(fn)), end)
+            elif body or not reasoning:
+                recipient = msg.get("recipient") or "user"
+                if not isinstance(recipient, str):
+                    raise ChatRequestError("Muse recipient must be text")
+                done = recipient == "user" or (recipient not in ("self", "commentary") and msg.get("end_turn"))
+                turn("assistant to=" + _muse_header(recipient), body, "<|eot|>" if done else "<|eom|>")
+        else:
+            raise ChatRequestError("Unsupported Muse message role")
+    segs.extend([("<|start|>", True), ("assistant", False)])
+    return segs
+
+
+class ToolPrompt:
+    """Keep generated protocol delimiters separate from untrusted message and schema text."""
+
+    def __init__(self, dialect: str, template: str):
+        self.dialect = dialect
+        self.template = template
+        self.markers: dict[str, str] = {}
+        self.call_tools: list[dict] = []
+        self.inkling_tools = []
+        self.muse_tools: list[dict] = []
+        # deepseek_dsml on a deepseek41 worker: the declared tools that _format_deepseek41_segments renders itself.
+        self.dsml_tools: list[dict] = []
+
+    def marker(self, text: str) -> str:
+        if not text:
+            return ""
+        key = "\x00ARCANEMARK" + uuid.uuid4().hex + "\x00"
+        self.markers[key] = text
+        return key
+
+    def marked(self, segments: list[tuple[str, bool]]) -> str:
+        """Flatten (text, allow_special) pairs into message text, keeping the special parts as protocol markers."""
+        return "".join(self.marker(text) if special else text for text, special in segments)
+
+    def segments(self, segments: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
+        if not self.markers:
+            return segments
+        pattern = re.compile("(" + "|".join(self.markers) + ")")
+        return [(self.markers.get(part, part), part in self.markers or special)
+                for text, special in segments for part in pattern.split(text) if part]
+
+    def gemma_value(self, value: Any, mark: Callable[[str], str]) -> str:
+        if isinstance(value, str):
+            return mark('<|"|>') + value + mark('<|"|>')
+        if isinstance(value, dict):
+            return "{" + ",".join(key + ":" + self.gemma_value(v, mark) for key, v in value.items()) + "}"
+        if isinstance(value, list):
+            return "[" + ",".join(self.gemma_value(v, mark) for v in value) + "]"
+        return _tool_json(value)
+
+    def call(self, name: str, args: dict, *, example: bool = False) -> str:
+        if self.dialect == "muse_atem":
+            return _muse_invoke(name, args)
+        left, right = tool_markers(self.dialect, self.template)
+        mark = (lambda text: text) if example else self.marker
+        body = _tool_json({"name": name, "arguments": args})
+        if self.dialect == "gemma4":
+            body = "call:" + name + self.gemma_value(args, mark)
+        elif self.dialect == "lfm3":
+            body = "[" + name + "(" + ", ".join(f"{k}={v!r}" for k, v in args.items()) + ")]"
+        elif self.dialect == "inkling2":
+            body = _tool_json({"name": name, "args": args})
+        elif left == "[TOOL_CALLS]":
+            body = "[" + body + "]"
+        elif left == "<｜tool▁call▁begin｜>":
+            body = "function" + mark("<｜tool▁sep｜>") + name + "\n```json\n" + _tool_json(args) + "\n```"
+        elif self.dialect == "chatml_qwen" and "<function=" in self.template:
+            params = "".join("\n<parameter=" + k + ">\n" + (v if isinstance(v, str) else _tool_json(v)) +
+                             "\n</parameter>" for k, v in args.items())
+            body = "\n<function=" + name + ">" + params + "\n</function>\n"
+        return mark(left) + body + mark(right)
+
+    def prepare(self, req: dict, messages: list[dict], *, native: bool, arch: str) -> list[dict]:
+        tools = req.get("tools")
+        choice = req.get("tool_choice")
+        if req.get("functions") not in (None, []) or req.get("function_call") not in (None, "none"):
+            raise ChatRequestError("Legacy functions/function_call is not supported; "
+                                   "use tools and tool_choice for chat function calls")
+        history = False
+        for m in messages:
+            role = m.get("role")
+            if role == "function" or m.get("function_call") is not None:
+                raise ChatRequestError("Legacy function call history is not supported; use tool_calls and tool results")
+            calls = m.get("tool_calls")
+            if calls is not None and (role != "assistant" or not isinstance(calls, list)):
+                raise ChatRequestError("tool_calls must be a list on an assistant message")
+            if m.get("tool_call_id") is not None and role != "tool":
+                raise ChatRequestError("tool_call_id belongs on a tool message")
+            if calls or role == "tool":
+                history = True
+        if tools in (None, []) and choice in (None, "none") and not history:
+            return messages
+        if self.dialect in ("none", "off"):
+            raise ChatRequestError("Tool calling is not supported: this model template has no recognized "
+                                   "tool dialect or tool calling is off. "
+                                   "Use --tool-dialect generic_json to enable JSON function calls.")
+        if tools is not None and not isinstance(tools, list):
+            raise ChatRequestError("tools must be a list of function definitions")
+        atem = self.dialect == "muse_atem"
+        muse_native = atem and arch == "muse-glimmer"
+        function = _muse_function if atem else _tool_function
+        if atem:
+            self.muse_tools = list(tools or [])
+            tools = _muse_call_tools(self.muse_tools)
+        names = [function(t)["name"] for t in tools or []]
+        if len(set(names)) != len(names):
+            raise ChatRequestError("Tool names must be unique")
+        for tool in tools or []:
+            if not isinstance(tool["function"].get("parameters", {}), dict):
+                raise ChatRequestError("Tool parameters must be a JSON schema object")
+        if choice is None:
+            choice = "auto" if names else "none"
+        if isinstance(choice, dict):
+            name = function(choice)["name"]
+            if name not in names:
+                raise ChatRequestError("tool_choice names an undeclared function")
+            # Keep the original declaration, including its argument schema.
+            tools = [tool for tool in tools if tool["function"]["name"] == name]
+            instruction = "Call the function " + name + "."
+        elif choice == "required" and names:
+            instruction = "Call at least one of the listed functions."
+        elif choice == "auto" and (names or muse_native):
+            instruction = "Call a listed function when needed."
+        elif choice == "none":
+            instruction = "Answer directly without calling a function."
+        else:
+            raise ChatRequestError("tool_choice must select an available function, auto, required or none")
+        self.call_tools = tools if choice != "none" else []
+        inkling_native = self.dialect == "inkling2" and arch in INKLING2_ARCHS
+        # DeepSeek-V4.1 renders tool calls, tool results and the tool list itself, exactly as chat_template.jinja
+        # (merging and reordering tool results, see _format_deepseek41_segments). Other architectures driven with
+        # --tool-dialect deepseek_dsml get the same DSML text inside their own turns.
+        dsml = self.dialect == "deepseek_dsml"
+        dsml_native = dsml and arch == "deepseek41"
+        out = []
+        id_names = {}
+        for msg in messages:
+            m = dict(msg)
+            calls = m.get("tool_calls")
+            if calls is not None:
+                rendered = []
+                mistral_calls = []
+                dsml_calls = []
+                for call in calls:
+                    fn = function(call)
+                    args = _history_arguments(fn)
+                    cid = call.get("id")
+                    if cid is not None:
+                        if not isinstance(cid, str):
+                            raise ChatRequestError("Tool call IDs must be strings")
+                        id_names[cid] = fn["name"]
+                    if self.dialect == "mistral_deepseek" and tool_markers(self.dialect, self.template)[0] == "[TOOL_CALLS]":
+                        entry = {"name": fn["name"], "arguments": args}
+                        if cid is not None:
+                            entry["id"] = cid
+                        mistral_calls.append(entry)
+                    elif dsml:
+                        dsml_calls.append((fn["name"], args))
+                    elif not inkling_native and not muse_native:
+                        rendered.append(self.call(fn["name"], args))
+                if not inkling_native and not dsml_native and not muse_native:
+                    m.pop("tool_calls")
+                    if mistral_calls:
+                        rendered = [self.marker("[TOOL_CALLS]"), _tool_json(mistral_calls)]
+                    elif dsml_calls:
+                        rendered = [self.marked(_dsml_calls_segments(dsml_calls))]
+                    elif rendered and self.dialect == "mistral_deepseek":
+                        rendered = [self.marker(_DEEPSEEK_GROUP[0]), *rendered, self.marker(_DEEPSEEK_GROUP[1])]
+                    content = m.get("content") or ""
+                    if isinstance(content, list):
+                        m["content"] = [*content, {"type": "text", "text": "".join(rendered)}]
+                    elif isinstance(content, str):
+                        m["content"] = content + "".join(rendered)
+                    else:
+                        raise ChatRequestError("Assistant tool call history requires text or content parts")
+            if m.get("role") == "tool":
+                if m.get("content") is None:
+                    raise ChatRequestError("A tool result needs content")
+                cid = m.get("tool_call_id")
+                if cid is not None and (not isinstance(cid, str) or not cid):
+                    raise ChatRequestError("tool_call_id must be a nonempty string")
+                name = m.get("name")
+                if name is not None and not isinstance(name, str):
+                    raise ChatRequestError("Tool result name must be a string")
+                name = name or id_names.get(cid)
+                if muse_native:
+                    if not (name or cid):
+                        raise ChatRequestError("A Muse tool result needs a name or tool_call_id")
+                    if not isinstance(m["content"], (str, list)):
+                        raise ChatRequestError("A Muse tool result needs text or content parts")
+                elif inkling_native:
+                    m["name"] = name
+                elif dsml_native:
+                    pass  # a <tool_result> block of the merged user turn
+                elif dsml:
+                    # The template's bare <tool_result>...</tool_result>, with no JSON envelope.
+                    content = m.get("content")
+                    left, right = self.marker("<tool_result>"), self.marker("</tool_result>")
+                    if isinstance(content, list):
+                        content = [{"type": "text", "text": left}, *content, {"type": "text", "text": right}]
+                    else:
+                        content = left + (content if isinstance(content, str) else _template_tojson(content)) + right
+                    m = {"role": "user", "content": content}
+                elif self.dialect == "gemma4" and arch == "gemma4" and not isinstance(m.get("content"), list):
+                    content = m.get("content")
+                    if isinstance(content, str):
+                        try:
+                            content = json.loads(content)
+                        except ValueError:
+                            pass
+                    value = content if isinstance(content, dict) else {"value": content}
+                    m = {"role": "tool", "content": self.marker("<|tool_response>") + "response:" +
+                         (name or "") + self.gemma_value(value, self.marker) + self.marker("<tool_response|>")}
                 else:
-                    self.assertIsNone(parts[0]["content"])
+                    # Native TC and several architecture templates accept only user/assistant turns.
+                    role = "tool" if (not native and arch.startswith("qwen") and self.dialect == "chatml_qwen") else "user"
+                    tags = {"chatml_qwen": ("<tool_response>", "</tool_response>"),
+                            "lfm3": ("<|tool_response_start|>", "<|tool_response_end|>"),
+                            "gemma4": ("<|tool_response>", "<tool_response|>"),
+                            "mistral_deepseek": ("[TOOL_RESULTS]", "[/TOOL_RESULTS]")}
+                    left, right = tags.get(self.dialect, ("", ""))
+                    if self.dialect == "mistral_deepseek" and "tool▁call▁begin" in self.template:
+                        left, right = "<｜tool▁output▁begin｜>", "<｜tool▁output▁end｜>"
+                    result = {"tool_call_id": cid, "name": name}
+                    content = m.get("content")
+                    if isinstance(content, list):
+                        # Keep image parts intact for vision registration and place
+                        # each returned token range alongside the text it belongs to.
+                        content = [{"type": "text", "text": self.marker(left) + _tool_json(result) + "\n"},
+                                   *content, {"type": "text", "text": self.marker(right)}]
+                    else:
+                        content = self.marker(left) + _tool_json({**result, "content": content}) + self.marker(right)
+                    m = {"role": role, "content": content}
+            out.append(m)
+        if muse_native:
+            return out  # Keep ATEM history and multimodal results structured until image marking.
+        if names and dsml:
+            # The template has no tool_choice; the default (auto) renders the tool list alone.
+            note = "" if choice == "auto" else instruction
+            head = out[0] if out and out[0].get("role") in ("system", "developer") else None
+            if dsml_native:
+                self.dsml_tools = list(tools or [])
+                text, extra = note, ("\n\n" + note if note else "")
+            else:
+                text = self.marked(_dsml_tools_segments(tools or [])) + ("\n\n" + note if note else "")
+                extra = text
+            if not text:
+                return out
+            if head is None:
+                out.insert(0, {"role": "system", "content": text})
+            elif isinstance(head.get("content"), list):
+                out[0] = {**head, "content": [*head["content"], {"type": "text", "text": text}]}
+            elif dsml_native and not head.get("content"):
+                out[0] = {**head, "content": text}
+            else:
+                out[0] = {**head, "content": (head.get("content") or "") + extra}
+            return out
+        if names:
+            if inkling_native:
+                self.inkling_tools = tools
+                system = instruction
+            else:
+                schemas = _tool_json(tools)
+                if self.dialect == "chatml_qwen":
+                    schemas = "<tools>\n" + schemas + "\n</tools>"
+                elif self.dialect == "gemma4":
+                    declarations = []
+                    for tool in tools:
+                        fn = tool["function"]
+                        schema = {"description": fn.get("description", ""), "parameters": fn.get("parameters", {})}
+                        declarations.append(self.marker("<|tool>") + "declaration:" + fn["name"] +
+                                            self.gemma_value(schema, self.marker) + self.marker("<tool|>"))
+                    schemas = "\n".join(declarations)
+                elif self.dialect == "mistral_deepseek" and "tool▁call▁begin" not in self.template:
+                    schemas = self.marker("[AVAILABLE_TOOLS]") + schemas + self.marker("[/AVAILABLE_TOOLS]")
+                system = "Available functions:\n" + schemas + "\n" + instruction
+            if self.call_tools:
+                example_name = self.call_tools[0]["function"]["name"]
+                system += "\nFunction call format:\n" + self.call(example_name, {}, example=True)
+            if out and out[0].get("role") == "system" and isinstance(out[0].get("content"), str):
+                out[0] = {**out[0], "content": out[0]["content"] + "\n\n" + system}
+            else:
+                out.insert(0, {"role": "system", "content": system})
+        return out
 
-    def test_tool_history_round_trip_and_plain_answer(self):
-        self._generate_text("It is sunny.")
-        body = {"messages": _DS_HISTORY, "tools": [_DS_WEATHER], "reasoning_effort": "max",
-                "chat_template_kwargs": {"thinking_mode": "chat"}}
-        for stream in (False, True):
-            with self.subTest(stream=stream):
-                prompt, parts, finish = self._chat(body, stream)
-                expected = _DS_HISTORY_PROMPT.replace(_DS_EFFORT.format(100), "").replace(
-                    "<think>Use the tool.</think>", "</think>")
-                self.assertEqual(prompt, expected[:-len("<think>")] + "</think>")
-                self.assertEqual(finish, "stop")
-                self.assertEqual("".join(p.get("content") or "" for p in parts), "It is sunny.")
-                self.assertFalse(any(p.get("reasoning_content") for p in parts))
-                self.assertFalse(any(p.get("tool_calls") for p in parts))
 
-    def test_reasoning_effort_levels_reach_the_prompt(self):
-        self._generate_text("ok</think>Hello")
-        bos, think = "<｜begin▁of▁sentence｜>", "<｜User｜>Hi<｜Assistant｜><think>"
-        cases = [({"reasoning_effort": level}, budget) for level, budget in server.DEEPSEEK41_EFFORT_MAP.items()
-                 if level != "none"]
-        cases += [({"reasoning_effort": n}, n) for n in (1, 37, 100)]
-        cases += [({}, 75), ({"reasoning": {"effort": "max"}}, 100),
-                  ({"reasoning_effort": "none", "chat_template_kwargs": {"thinking": True}}, 75)]
-        for fields, budget in cases:
-            with self.subTest(fields=fields):
-                prompt, parts, _ = self._chat({"messages": [{"role": "user", "content": "Hi"}], **fields}, False)
-                self.assertEqual(prompt, bos + "<｜System｜>" + _DS_EFFORT.format(budget) + think)
-                self.assertEqual((parts[0]["reasoning_content"], parts[0]["content"]), ("ok", "Hello"))
-        self._generate_text("Hello")
-        for fields in ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"thinking_mode": "chat"}},
-                       {"enable_thinking": False, "reasoning_effort": "high"}, {"thinking": {"type": "disabled"}}):
-            for stream in (False, True):
-                with self.subTest(fields=fields, stream=stream):
-                    prompt, parts, _ = self._chat({"messages": [{"role": "user", "content": "Hi"}], **fields}, stream)
-                    self.assertEqual(prompt, bos + "<｜User｜>Hi<｜Assistant｜></think>")
-                    self.assertEqual("".join(p.get("content") or "" for p in parts), "Hello")
-                    self.assertFalse(any(p.get("reasoning_content") for p in parts))
-        before = len(self.commands)
-        for bad in (0, 101, 50.5, True, "ultra"):
-            with self.subTest(bad=bad):
-                status, raw, _ = self._request("/v1/chat/completions", {
-                    "messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": bad})
-                self.assertEqual(status, 400, raw)
-                self.assertEqual(json.loads(raw)["error"]["type"], "invalid_request_error")
-        status, hraw, _ = self._request("/health", b"", method="GET")
-        self.assertEqual(status, 200, hraw)
-        health = json.loads(hraw)
-        self.assertTrue(health["client_capabilities"]["thinking_control"], health["client_capabilities"])
-        self.assertEqual(health["tool_dialect"], "deepseek_dsml")
-        status, jraw, _ = self._request("/v1/chat/completions", {
-            "messages": [{"role": "user", "content": "Hi"}],
-            "response_format": {"type": "json_object"},
-            "chat_template_kwargs": {"thinking_mode": "thinking"},
-        })
-        self.assertEqual(status, 400, jraw)
-        self.assertEqual(json.loads(jraw)["error"]["type"], "invalid_request_error")
-        self.assertFalse(any(c.startswith((b"F", b"G")) for c in self.commands[before:]))
+def _non_greedy_params(req: dict[str, Any]) -> list[str]:
+    requested = []
+    for name, compare, neutral in (
+        ("temperature", operator.gt, 0), ("top_p", operator.lt, 1),
+        ("top_k", operator.gt, 0), ("min_p", operator.gt, 0),
+        ("repetition_penalty", operator.ne, 1), ("presence_penalty", operator.ne, 0),
+        ("frequency_penalty", operator.ne, 0),
+    ):
+        value = req.get(name)
+        if value is None:
+            continue
+        if type(value) not in (int, float):
+            raise ChatRequestError(f"{name} must be a number")
+        if compare(value, neutral):
+            requested.append(name)
+    if requested and req.get("seed") is not None:
+        requested.append("seed")
+    return requested
 
-    def test_deepseek41_ep_range_and_requested_ep_p2p_health(self):
-        self.assertEqual(server.DEEPSEEK41_EP_RANGE, (1, server.DEEPSEEK41_MAX_CARDS))
-        self.assertEqual(server.DEEPSEEK41_EP_RANGE, (1, 8))
-        tmpdir = tempfile.TemporaryDirectory()
-        self.addCleanup(tmpdir.cleanup)
-        exe_path = Path(tmpdir.name) / "fake_b70_engine.py"
-        exe_path.write_text(
-            f"#!{sys.executable}\n"
-            "import os, sys\n"
-            "arch = os.environ['FAKE_ARCH']\n"
-            "emit_ep = os.environ['FAKE_EMIT_EP'] == '1'\n"
-            "args = sys.argv[1:]\n"
-            "cli_p2p = args[args.index('--p2p') + 1] if '--p2p' in args else None\n"
-            "if cli_p2p is not None:\n"
-            "    ep_val = '0' if cli_p2p == 'off' else 'auto'\n"
-            "elif os.environ.get('B70_TP_P2P', '1') in ('0', 'off', 'false', 'no'):\n"
-            "    ep_val = '0'\n"
-            "else:\n"
-            "    raw = os.environ.get('B70_DSV41_EP_P2P', 'auto')\n"
-            "    ep_val = '0' if raw == 'off' else raw\n"
-            "extra = f' ep_p2p={ep_val}' if (arch == 'deepseek41' and emit_ep) else ''\n"
-            "print('@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 lookup=1 video=0 json_schema=0 prefix_ckpt=0', flush=True)\n"
-            "print(f'@@READY arch={arch} ctx=8192 kv=f16 vocab=100 eos=1 tp=6 slots=1 mtp=0 mtp_adaptive=0 tok=0 spec=none wide_mtp=0{extra} mode=lossless wire=f32', flush=True)\n"
-            "for line in sys.stdin:\n"
-            "    if line.strip() == 'Q': break\n",
-            encoding="utf-8",
+
+def _sampling_command(req: dict[str, Any]) -> bytes | None:
+    """Validate a capable worker's request before sending HTTP/SSE headers."""
+    def number(name: str, default: float) -> float:
+        value = req.get(name)
+        if value is None:
+            return default
+        max_float32 = float.fromhex("0x1.fffffep+127")
+        if type(value) not in (float, int) or not -max_float32 <= value <= max_float32:
+            raise ChatRequestError(f"{name} must be a finite float32 number")
+        # strtof in the native command parser rejects underflow (ERANGE).
+        if value and abs(value) < 2**-126:
+            raise ChatRequestError(f"{name} is too small for the native sampler")
+        return float(value)
+
+    def integer(name: str, default: int, low: int, high: int) -> int:
+        value = req.get(name)
+        if value is None:
+            return default
+        if type(value) is not int or not low <= value <= high:
+            raise ChatRequestError(f"{name} must be an integer between {low} and {high}")
+        return value
+
+    top_p = number("top_p", 1.0)
+    top_k = integer("top_k", 0, -1, 2**31 - 1)
+    min_p = number("min_p", 0.0)
+    rep = number("repetition_penalty", 1.0)
+    rep_n = integer("rep_n", 64, -1, 2**31 - 1)
+    rep_n = integer("repetition_last_n", rep_n, -1, 2**31 - 1)
+    if req.get("rep_n") is not None and req["rep_n"] != rep_n:
+        raise ChatRequestError("rep_n and repetition_last_n must agree")
+    seed = integer("seed", 0, 0, 2**64 - 1)
+    if not 0 < top_p <= 1:
+        raise ChatRequestError("top_p must be in (0, 1]")
+    if not 0 <= min_p < 1 or struct.unpack("f", struct.pack("f", min_p))[0] == 1.0:
+        raise ChatRequestError("min_p must be in [0, 1)")
+    if rep <= 0:
+        raise ChatRequestError("repetition_penalty must be positive")
+    filters = top_p < 1 or top_k > 0 or min_p > 0 or rep != 1
+    temp = number("temperature", 1.0 if filters else 0.0)
+    if temp < 0:
+        raise ChatRequestError("temperature must be nonnegative")
+    if temp == 0 and rep == 1.0:
+        return None
+    if temp > 0 and req.get("seed") is None:
+        seed = secrets.randbits(63)
+    return (f"S temp={temp} top_p={top_p} top_k={top_k} min_p={min_p} "
+            f"rep={rep} rep_n={rep_n} seed={seed}\n").encode("ascii")
+
+
+# Qwen4 official reasoning efforts (chat_template.jinja: off | low | high | xhigh) and accepted aliases.
+QWEN4_EFFORTS = ("off", "low", "high", "xhigh")
+_QWEN4_EFFORT_ALIASES = {
+    "none": "off", "off": "off", "disabled": "off", "false": "off", "0": "off", "no": "off",
+    "minimal": "low", "low": "low",
+    "medium": "high", "high": "high", "on": "high", "true": "high", "1": "high", "yes": "high", "enabled": "high",
+    "xhigh": "xhigh", "max": "xhigh", "ultra": "xhigh",
+}
+
+
+def normalize_reasoning_effort(value: Any) -> str | None:
+    """Map an OpenAI/HF reasoning_effort value onto off|low|high|xhigh (None = unset, ValueError = unknown)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "high" if value else "off"
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    eff = _QWEN4_EFFORT_ALIASES.get(s)
+    if eff is None:
+        raise ChatRequestError(
+            f"Unsupported reasoning_effort {value!r}; expected one of off, low, high, xhigh "
+            "(aliases: none/disabled, minimal, medium, max/ultra)"
         )
-        exe_path.chmod(0o755)
-        gguf_path = Path(tmpdir.name) / "dummy.gguf"
-        gguf_path.write_bytes(b"GGUF")
+    return eff
 
-        def run_case(arch: str, *, emit_ep: bool = True, p2p_arg: str | None = None,
-                     env_patch: dict[str, str] | None = None) -> dict:
-            env = {k: v for k, v in os.environ.items() if k not in ("B70_TP_P2P", "B70_DSV41_EP_P2P")}
-            env.update({"FAKE_ARCH": arch, "FAKE_EMIT_EP": "1" if emit_ep else "0"})
-            if env_patch:
-                env.update(env_patch)
-            with patch.dict(os.environ, env, clear=True):
-                worker = server.EngineWorker(
-                    str(exe_path), None, 0, "0,1,2,3,4,5" if arch == "deepseek41" else "0",
-                    str(gguf_path), 8192, "f16", p2p=p2p_arg,
+
+def _parse_strict_bool(value: Any, field: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "on", "yes"):
+            return True
+        if low in ("false", "0", "off", "no"):
+            return False
+    raise ChatRequestError(f"Unsupported boolean value for {field!r}: {value!r}")
+
+
+def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str:
+    """Wave-8G Qwen4 (qwen4exp) effort: off | low | high | xhigh, rendered as the official system turn.
+
+    enable_thinking=False -> off; enable_thinking=True -> the explicit effort if it is not off, else high;
+    reasoning_effort (chat_template_kwargs, top level, or OpenAI `reasoning.effort`) otherwise.
+    Unspecified -> off, the same default as _resolve_thinking (never silently raised).
+    """
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    raw_effort: Any = None
+    for src in (ctk.get("reasoning_effort"), req.get("reasoning_effort")):
+        if src is not None and str(src).strip():
+            raw_effort = src
+            break
+    if raw_effort is None:
+        reasoning = req.get("reasoning")
+        if isinstance(reasoning, dict) and reasoning.get("effort") is not None:
+            raw_effort = reasoning.get("effort")
+    # ATEM keeps medium distinct and defaults to xhigh. Its lowest strength is low.
+    effort = "medium" if muse and str(raw_effort).strip().lower() == "medium" else normalize_reasoning_effort(raw_effort)
+
+    thinking: Any = None
+    if "enable_thinking" in ctk:
+        thinking = ctk["enable_thinking"]
+    elif "enable_thinking" in req:
+        thinking = req["enable_thinking"]
+    if thinking is not None:
+        # An explicit enable_thinking wins on conflict (as _resolve_thinking always let it).
+        if not _parse_strict_bool(thinking, "enable_thinking"):
+            return "low" if muse else "off"
+        return effort if effort not in (None, "off") else "high"
+    if muse:
+        return "low" if effort == "off" else effort or "xhigh"
+    if effort is not None:
+        return effort
+    return "off"
+
+
+def _resolve_preserve_thinking(req: dict[str, Any]) -> bool:
+    ctk = req.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and ctk.get("preserve_thinking") is not None:
+        return _parse_strict_bool(ctk["preserve_thinking"], "preserve_thinking")
+    return True
+
+
+def _render_reasoning(value: Any) -> str:
+    """chat_template.jinja render_reasoning: string, list of strings/{type: text} parts, else JSON."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in (None, "text"):
+                parts.append(str(item.get("text") or ""))
+            else:
+                parts.append(json.dumps(item, ensure_ascii=False))
+        return "".join(parts)
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _format_qwen4_segments(
+    messages: list[dict[str, Any]],
+    effort: str,
+    preserve_thinking: bool,
+    msg_text: Any,
+) -> tuple[list[tuple[str, bool]], list[str], bool]:
+    """Official Qwen4 chat_template.jinja (text-only subset) as (segment_text, allow_special) pairs.
+
+    <|im_start|>system\\nReasoning effort is set to {effort}.<|im_end|>\\n, then system/developer/user turns
+    verbatim, assistant turns as <think>{reasoning}</think>{content} (both trimmed), tool turns with the
+    template's trailing newline, and the generation prompt <|im_start|>assistant\\n<think> (+ </think> when
+    effort is off). Role header + body share one allow_special=False segment so the ids equal the
+    tokenization of the flat template string.
+    """
+    if effort not in QWEN4_EFFORTS:
+        raise ChatRequestError(f"Unsupported Qwen4 reasoning effort {effort!r}")
+    segs: list[tuple[str, bool]] = []
+
+    def turn(body: str) -> None:
+        segs.append(("<|im_start|>", True))
+        segs.append((body, False))
+        segs.append(("<|im_end|>", True))
+        segs.append(("\n", False))
+
+    turn(f"system\nReasoning effort is set to {effort}.")
+    for m in messages:
+        if not isinstance(m, dict):
+            raise ChatRequestError("Each message must be a JSON object")
+        raw_role = m.get("role")
+        if not isinstance(raw_role, str) or not raw_role.strip():
+            raise ChatRequestError(f"Unsupported or missing message role {raw_role!r}")
+    last_user = -1
+    if not preserve_thinking:
+        for i, m in enumerate(messages):
+            if m.get("role") == "user":
+                last_user = i
+    for i, m in enumerate(messages):
+        role = m["role"]
+        if role == "developer":
+            role = "system"
+        if role in ("system", "user"):
+            turn(f"{role}\n{msg_text(m)}")
+        elif role == "assistant":
+            if not preserve_thinking and i < last_user:
+                reasoning = ""
+            elif "reasoning_content" in m:
+                reasoning = _render_reasoning(m.get("reasoning_content")).strip()
+            elif "reasoning" in m:
+                reasoning = _render_reasoning(m.get("reasoning")).strip()
+            else:
+                reasoning = ""
+            content = msg_text(m).strip()
+            segs.append(("<|im_start|>", True))
+            segs.append(("assistant\n", False))
+            segs.append(("<think>", True))
+            if reasoning:
+                segs.append((reasoning, False))
+            segs.append(("</think>", True))
+            if content:
+                segs.append((content, False))
+            segs.append(("<|im_end|>", True))
+            segs.append(("\n", False))
+        elif role == "tool":
+            turn(f"tool\n{msg_text(m)}\n")
+        else:
+            raise ChatRequestError(
+                f"Unexpected message role {role!r}; supported roles are system, developer, user, assistant and tool"
+            )
+    segs.append(("<|im_start|>", True))
+    segs.append(("assistant\n", False))
+    segs.append(("<think>", True))
+    started_in_think = effort != "off"
+    if not started_in_think:
+        segs.append(("</think>", True))
+    return segs, ["<|im_end|>", "<|endoftext|>"], started_in_think
+
+
+INKLING2_ARCHS = ("inkling2", "inkling2_loop")
+# Inkling-2-Mini chat_template.jinja effort_map (the GGUF's tokenizer.chat_template); unset -> 0.9.
+_INKLING_EFFORT_MAP = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
+_INKLING_EFFORT_ALIASES = {"off": "none", "disabled": "none", "false": "none", "no": "none", "0": "none"}
+_INKLING_ROLE_TOKEN = {"user": "<|message_user|>", "assistant": "<|message_model|>",
+                       "system": "<|message_system|>", "tool": "<|message_tool|>"}
+
+
+def _resolve_inkling_effort(req: dict[str, Any]) -> float:
+    """Inkling-2 thinking effort in [0, 0.99], with the pre-M9 server.py precedence: thinking switched off
+    (enable_thinking/thinking false, thinking.type=disabled) or a "<model>-chat" name -> none; else reasoning_effort
+    (named or numeric; chat_template_kwargs, top level, or reasoning.effort); else the template default 0.9."""
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    thinking = req.get("thinking")
+    off = False
+    for val, name in ((req.get("enable_thinking"), "enable_thinking"), (ctk.get("enable_thinking"), "enable_thinking"),
+                      (thinking if not isinstance(thinking, dict) else None, "thinking")):
+        if val is not None and not _parse_strict_bool(val, name):
+            off = True
+    if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+        off = True
+    if off or str(req.get("model") or "").endswith("-chat"):
+        return 0.0
+    raw: Any = ctk.get("reasoning_effort", req.get("reasoning_effort"))
+    if isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort") is not None:
+        raw = req["reasoning"]["effort"]
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return 0.9
+    if isinstance(raw, bool):
+        raise ChatRequestError(f"Unsupported reasoning_effort {raw!r} for Inkling-2")
+    if isinstance(raw, (int, float)):
+        num = float(raw)
+    else:
+        key = str(raw).strip().lower()
+        key = _INKLING_EFFORT_ALIASES.get(key, key)
+        if key not in _INKLING_EFFORT_MAP:
+            raise ChatRequestError(
+                f"Unknown reasoning_effort {raw!r}; expected one of {', '.join(_INKLING_EFFORT_MAP)} or a number in [0, 0.99]"
+            )
+        num = _INKLING_EFFORT_MAP[key]
+    if not (0.0 <= num <= 0.99):
+        raise ChatRequestError("reasoning_effort must be in [0.0, 0.99]")
+    return num
+
+
+def _format_inkling2_segments(
+    messages: list[dict[str, Any]], effort: float, tools: Any = None, *, tool_dialect: str = "none",
+) -> tuple[list[tuple[str, bool]], list[str], bool]:
+    """Inkling turns have no generation prompt. The model writes its own message head."""
+    segs: list[tuple[str, bool]] = []
+    if tools:
+        if tool_dialect != "inkling2":
+            raise ChatRequestError("Inkling tool declarations require an active Inkling tool dialect")
+        specs = [{"description": fn.get("description", ""), "name": fn["name"],
+                  "parameters": fn.get("parameters", {}), "type": "function"}
+                 for fn in map(_tool_function, tools)]
+        segs += [("<|message_system|>", True), ("tool_declare", False), ("<|content_xml|>", True),
+                 (json.dumps(specs, sort_keys=True, separators=(",", ":")), False), ("<|end_message|>", True)]
+    eff_txt = "0" if effort == 0.0 else repr(float(effort))
+
+    def emit_effort() -> None:
+        segs.append(("<|message_system|><|content_text|>", True))
+        segs.append((f"Thinking effort level: {eff_txt}", False))
+        segs.append(("<|end_message|>", True))
+
+    effort_emitted = False
+    for m in messages:
+        role = str(m.get("role") or "")
+        if role not in _INKLING_ROLE_TOKEN:
+            raise ChatRequestError(f"Unknown message role: {role}")
+        if not effort_emitted and role != "system":
+            emit_effort()
+            effort_emitted = True
+        calls = m.get("tool_calls") if role == "assistant" else None
+        if calls and tool_dialect != "inkling2":
+            raise ChatRequestError("Assistant tool_calls require an active tool dialect")
+        name = str(m.get("name") or "") if role in ("tool", "assistant") else ""
+        if role == "tool" and not name and m.get("tool_call_id"):
+            raise ChatRequestError("tool messages need a name for Inkling-2 in universal_server")
+
+        def head(kind: str) -> None:
+            segs.append((_INKLING_ROLE_TOKEN[role], True))
+            if name:
+                segs.append((name, False))
+            segs.append((kind, True))
+
+        rc = m.get("reasoning_content") if role == "assistant" else None
+        if rc:
+            head("<|content_thinking|>")
+            segs.append((str(rc), False))
+            segs.append(("<|end_message|>", True))
+        content = m.get("content")
+        if content is None:
+            pass  # The template renders no text part for a missing/null content.
+        elif isinstance(content, str):
+            text = content
+            if text or not (role == "assistant" and (rc or calls)):
+                head("<|content_text|>")
+                segs.append((text, False))
+                segs.append(("<|end_message|>", True))
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, str):
+                    text = part
+                elif isinstance(part, dict) and part.get("type", "text") in ("text", "input_text"):
+                    text = part.get("text") if isinstance(part.get("text"), str) else ""
+                elif isinstance(part, dict) and part.get("type") in ("image", "input_image", "image_url"):
+                    raise ChatRequestError("Image parts must be prepared by a vision-enabled worker")
+                else:
+                    ptype = part.get("type") if isinstance(part, dict) else type(part).__name__
+                    raise UnsupportedInput(f"Unsupported content part type: {ptype}")
+                if isinstance(text, _PictureMarker) and role not in ("user", "tool"):
+                    raise ChatRequestError("This chat template accepts images only in user and tool turns")
+                head("<|content_image|>" if isinstance(text, _PictureMarker) else "<|content_text|>")
+                segs.append((text, False))
+                segs.append(("<|end_message|>", True))
+        else:
+            raise ChatRequestError("message content must be a string or a list of parts")
+        for call in calls or []:
+            fn = _tool_function(call)
+            segs += [("<|message_model|>", True), (fn["name"], False), ("<|content_invoke_tool_json|>", True),
+                     (_tool_json({"name": fn["name"], "args": _history_arguments(fn)}), False),
+                     ("<|end_message|>", True)]
+        if role == "assistant":
+            segs.append(("<|content_model_end_sampling|>", True))
+    if not effort_emitted:
+        emit_effort()
+    return segs, ["<|content_model_end_sampling|>"], False
+
+
+# DeepSeek-V4.1 chat_template.jinja effort_map: the named OpenAI levels map like DeepSeek's Chat Completions adapter;
+# an integer 1..100 is used as is; unset is "high". "none" also turns thinking off unless thinking is set explicitly.
+DEEPSEEK41_EFFORT_MAP = {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
+_DEEPSEEK41_EFFORT_ALIASES = {"off": "none", "disabled": "none"}
+_DS41_BOS, _DS41_EOS = "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"
+_DS41_IMAGE_TYPES = ("image", "image_url", "input_image")
+
+
+def _deepseek41_effort(raw: Any) -> tuple[str | None, int]:
+    """(named level or None, budget 1..100) for one reasoning_effort value; None or blank is high (75)."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "high", DEEPSEEK41_EFFORT_MAP["high"]
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        key = _DEEPSEEK41_EFFORT_ALIASES.get(key, key)
+        if key in DEEPSEEK41_EFFORT_MAP:
+            return key, DEEPSEEK41_EFFORT_MAP[key]
+        if key.isascii() and key.isdecimal() and len(key) <= 3 and 1 <= int(key) <= 100:
+            return None, int(key)
+    elif type(raw) is int and 1 <= raw <= 100:
+        return None, raw
+    raise ChatRequestError(
+        f"Unsupported reasoning_effort {raw!r} for DeepSeek-V4.1; expected none, minimal, low, medium, high, "
+        "xhigh, max or an integer 1..100")
+
+
+def _resolve_deepseek41_thinking(req: dict[str, Any]) -> tuple[bool, int, bool]:
+    """(thinking, budget, drop_thinking) for one DeepSeek-V4.1 chat request, as its chat_template.jinja decides.
+
+    Thinking: chat_template_kwargs thinking_mode ("thinking" | "chat"), else its thinking, else its enable_thinking;
+    then the request's thinking (a boolean, or DeepSeek/Anthropic {"type": "enabled" | "disabled"}) and
+    enable_thinking (also set by the Ollama think and Anthropic thinking adapters). Unset: on, unless the effort is
+    "none". Effort: chat_template_kwargs reasoning_effort, else the request's reasoning_effort, else OpenAI
+    reasoning.effort (see DEEPSEEK41_EFFORT_MAP). drop_thinking (chat_template_kwargs, default true) drops the
+    reasoning of turns before the last user turn when no tools are declared.
+    """
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    raw: Any = None
+    for src in (ctk.get("reasoning_effort"), req.get("reasoning_effort")):
+        if src is not None and not (isinstance(src, str) and not src.strip()):
+            raw = src
+            break
+    reasoning = req.get("reasoning")
+    if raw is None and isinstance(reasoning, dict):
+        raw = reasoning.get("effort")
+    effort, budget = _deepseek41_effort(raw)
+    thinking: bool | None = None
+    mode = ctk.get("thinking_mode")
+    if mode is not None:
+        if mode not in ("thinking", "chat"):
+            raise ChatRequestError(f'Invalid thinking_mode {mode!r}; expected "thinking" or "chat"')
+        thinking = mode == "thinking"
+    else:
+        for source, key in ((ctk, "thinking"), (ctk, "enable_thinking"), (req, "thinking"), (req, "enable_thinking")):
+            value = source.get(key)
+            if value is None:
+                continue
+            if isinstance(value, dict):
+                kind = value.get("type")
+                if kind not in ("enabled", "disabled", "adaptive"):
+                    raise ChatRequestError("thinking.type must be enabled, disabled or adaptive")
+                thinking = kind != "disabled"
+            else:
+                thinking = _parse_strict_bool(value, key)
+            break
+    if thinking is None:
+        thinking = effort != "none"
+    drop = ctk.get("drop_thinking")
+    return thinking, budget, (True if drop is None else _parse_strict_bool(drop, "drop_thinking"))
+
+
+def _deepseek41_blocks(content: Any) -> list[tuple[str, str]]:
+    """Message content as the template's content blocks: [(kind, text)] with kind text or other.
+
+    A string (or null) is one text block. Image parts must already be placeholders from the vision path;
+    other part types render as the template's "[Unsupported <type>]".
+    """
+    if content is None or isinstance(content, str):
+        return [("text", content or "")]
+    if not isinstance(content, list):
+        raise ChatRequestError("message content must be a string or a list of parts")
+    blocks = []
+    for part in content:
+        if isinstance(part, str):
+            blocks.append(("text", part))
+            continue
+        kind = part.get("type", "text") if isinstance(part, dict) else type(part).__name__
+        if kind in ("text", "input_text"):
+            blocks.append(("text", str(part.get("text") or "")))
+        elif kind in _DS41_IMAGE_TYPES:
+            raise ChatRequestError("Image parts must be prepared by a vision-enabled worker")
+        else:
+            blocks.append(("other", f"[Unsupported {kind}]"))
+    return blocks
+
+
+def _deepseek41_joined_text(content: Any) -> str:
+    """joined_text: the text blocks of a system/assistant message joined by blank lines (others dropped)."""
+    return "\n\n".join(text for kind, text in _deepseek41_blocks(content) if kind == "text")
+
+
+def _deepseek41_tool_result(content: Any) -> str:
+    """A tool result body: a string as is, parts joined by blank lines, any other JSON value as template JSON."""
+    if content is None or isinstance(content, (str, list)):
+        return "\n\n".join(text for _, text in _deepseek41_blocks(content))
+    return _template_tojson(content)
+
+
+def _format_deepseek41_segments(
+    messages: list[dict[str, Any]], *, thinking: bool = True, budget: int = DEEPSEEK41_EFFORT_MAP["high"],
+    drop_thinking: bool = True, tools: list | None = None, has_tools: bool | None = None,
+) -> tuple[list[tuple[str, bool]], list[str], bool]:
+    """DeepSeek-V4.1 chat_template.jinja with add_generation_prompt, as (segment_text, allow_special) pairs.
+
+    1. Tool results become <tool_result> blocks of a user turn; consecutive user turns and tool results merge into
+       one user turn whose blocks are joined by blank lines. Declared tools attach to a leading system message (an
+       empty one is created when absent) and render after its text. A developer message counts as system.
+    2. Tool results in one merged turn follow the tool_calls order of the latest assistant message.
+    3. <｜begin▁of▁sentence｜>; before the first message <｜System｜> (thinking or a system first message) and, when
+       thinking, "Reasoning Effort: <budget> (...)\\n\\n"; user turns <｜User｜>; assistant turns
+       [reasoning</think>]content[DSML calls]<｜end▁of▁sentence｜>. Assistant reasoning (reasoning_content, else
+       thinking) is kept only when thinking and either drop_thinking is off, tools are declared, or the turn follows
+       the last user turn. A user (or later system) turn followed by an assistant turn or the end gets
+       <｜Assistant｜> then <think> (thinking) or </think> (chat).
+    Template text (including the tool list and DSML framing) is special; message text, names of parameters, values
+    and schema JSON never are. Returns (segments, stop strings, started_in_think).
+    """
+    if type(budget) is not int or not 1 <= budget <= 100:
+        raise ChatRequestError("DeepSeek-V4.1 reasoning effort must be an integer 1..100")
+    msgs: list[dict[str, Any]] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            raise ChatRequestError("Each message must be a JSON object")
+        role = m.get("role")
+        if role == "developer":
+            role = "system"
+        if role in ("tool", "user"):
+            if role == "tool":
+                blocks = [{"kind": "tool_result", "id": m.get("tool_call_id") or "",
+                           "text": _deepseek41_tool_result(m.get("content"))}]
+            else:
+                blocks = [{"kind": kind, "text": text} for kind, text in _deepseek41_blocks(m.get("content"))]
+            if msgs and msgs[-1]["role"] == "user":
+                msgs[-1]["blocks"].extend(blocks)
+            else:
+                msgs.append({"role": "user", "blocks": blocks})
+        elif role in ("system", "assistant", "latest_reminder"):
+            msgs.append({**m, "role": role})
+        else:
+            raise ChatRequestError(f"Unexpected message role {role!r}; supported roles are system, developer, "
+                                   "user, assistant and tool")
+    if tools:
+        if msgs and msgs[0]["role"] == "system":
+            msgs[0] = {**msgs[0], "_tools": tools}
+        else:
+            msgs.insert(0, {"role": "system", "content": "", "_tools": tools})
+    ids: list[Any] = []
+    for m in msgs:
+        if m["role"] == "assistant" and m.get("tool_calls"):
+            ids = []
+            for call in m["tool_calls"] if isinstance(m["tool_calls"], list) else []:
+                call = call if isinstance(call, dict) else {}
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                ids.append(call.get("id") or fn.get("id", ""))
+        elif m["role"] == "user" and sum(b["kind"] == "tool_result" for b in m["blocks"]) > 1:
+            def order(block: dict, ids: list = ids) -> int:
+                index = 0
+                for i, call_id in enumerate(ids):
+                    if call_id and call_id == block["id"]:
+                        index = i
+                return index
+            ordered = iter(sorted((b for b in m["blocks"] if b["kind"] == "tool_result"), key=order))
+            m["blocks"] = [next(ordered) if b["kind"] == "tool_result" else b for b in m["blocks"]]
+    last_user = -1
+    for i, m in enumerate(msgs):
+        starts = m["role"] == "system" and i > 0
+        if m["role"] == "user":
+            starts = not m["blocks"] or any(b["kind"] == "text" for b in m["blocks"])
+        if starts:
+            last_user = i
+    effective_drop = drop_thinking and not (bool(tools) if has_tools is None else has_tools)
+
+    segs: list[tuple[str, bool]] = [(_DS41_BOS, True)]
+    started_in_think = False
+    for idx, m in enumerate(msgs):
+        role = m["role"]
+        if idx == 0:
+            if thinking or role == "system":
+                segs.append(("<｜System｜>", True))
+            if thinking:
+                segs.append((f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough "
+                             "the reasoning)\n\n", True))
+        if role == "system":
+            if idx > 0:
+                segs.append(("<｜System｜>", True))
+            segs.append((_deepseek41_joined_text(m.get("content")), False))
+            if m.get("_tools"):
+                segs += _dsml_tools_segments(m["_tools"])
+        elif role == "user":
+            segs.append(("<｜User｜>", True))
+            for i, block in enumerate(m["blocks"]):
+                if i:
+                    segs.append(("\n\n", False))
+                if block["kind"] == "tool_result":
+                    segs += [("<tool_result>", True), (block["text"], False), ("</tool_result>", True)]
+                else:
+                    segs.append((block["text"], False))
+        elif role == "latest_reminder":
+            segs.append(("<｜latest_reminder｜>", True))
+            segs.append((_deepseek41_joined_text(m.get("content")), False))
+        else:
+            if thinking and (not effective_drop or idx > last_user):
+                rc = m.get("reasoning_content")
+                segs.append((_render_reasoning(rc if rc is not None else m.get("thinking")), False))
+                segs.append(("</think>", True))
+            segs.append((_deepseek41_joined_text(m.get("content")), False))
+            calls = m.get("tool_calls")
+            if calls:
+                if not isinstance(calls, list):
+                    raise ChatRequestError("tool_calls must be a list on an assistant message")
+                pairs = []
+                for call in calls:
+                    fn = _tool_function(call)
+                    pairs.append((fn["name"], _history_arguments(fn)))
+                segs += _dsml_calls_segments(pairs)
+            if not m.get("wo_eos", False):
+                segs.append((_DS41_EOS, True))
+        last = idx == len(msgs) - 1
+        if (last or msgs[idx + 1]["role"] in ("assistant", "latest_reminder")) and (
+                role == "user" or (role == "system" and idx > 0)):
+            think = thinking and (not effective_drop or idx >= last_user)
+            segs.append(("<｜Assistant｜>" + ("<think>" if think else "</think>"), True))
+            started_in_think = think and last
+    return [s for s in segs if s[0]], [_DS41_EOS], started_in_think
+
+
+QWEN35_ARCHS = ("qwen35", "qwen35moe")
+QWEN35_CHAT_FRAMINGS = ("preserve", "official_trim")
+
+
+def _qwen35_chat_framing(value: str) -> str:
+    # argparse checks choices on CLI options, but only applies type to string defaults from the environment.
+    if value not in QWEN35_CHAT_FRAMINGS:
+        raise argparse.ArgumentTypeError(
+            f"invalid framing {value!r}, expected preserve or official_trim (env B70_QWEN35_CHAT_FRAMING)")
+    return value
+
+
+def format_chat_segments(
+    arch: str,
+    messages: list[dict[str, Any]],
+    model_name: str = "",
+    enable_thinking: bool = False,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool = True,
+    qwen35_chat_framing: str = "preserve",
+) -> tuple[list[tuple[str, bool]], list[str], bool]:
+    """Build architecture-accurate (segment_text, allow_special) pairs + stop strings + started_in_think.
+
+    Keeping structural markers (allow_special=True) separate from message bodies (allow_special=False)
+    prevents prompt injection via control tokens inside user content.
+    qwen4exp follows the official Qwen4 chat_template.jinja; reasoning_effort (off|low|high|xhigh) wins over
+    enable_thinking (True -> high, False -> off) there. Only the Qwen3.5 fallback uses qwen35_chat_framing.
+    """
+    low = f"{arch} {model_name}".lower()
+    segs: list[tuple[str, bool]] = []
+
+    def _msg_text(m: dict[str, Any]) -> str:
+        c = m.get("content")
+        if isinstance(c, list):
+            parts = []
+            for item in c:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and item.get("type") in ("text", "input_text"):
+                    parts.append(str(item.get("text") or ""))
+            return "".join(parts)
+        return str(c or "")
+
+    if arch == "qwen4exp" and "deepseek" not in low:
+        effort = normalize_reasoning_effort(reasoning_effort)
+        if effort is None:
+            effort = "high" if enable_thinking else "off"
+        return _format_qwen4_segments(messages, effort, preserve_thinking, _msg_text)
+
+    if arch in INKLING2_ARCHS:
+        if reasoning_effort is None:
+            num = 0.9 if enable_thinking else 0.0
+        else:
+            num = _resolve_inkling_effort({"reasoning_effort": reasoning_effort})
+        return _format_inkling2_segments(messages, num)
+
+    if arch == "deepseek41":
+        # reasoning_effort wins over enable_thinking, as for qwen4exp; drop_thinking keeps the template default.
+        thinking, budget, _ = _resolve_deepseek41_thinking(
+            {"reasoning_effort": reasoning_effort} if reasoning_effort is not None
+            else {"enable_thinking": bool(enable_thinking)})
+        return _format_deepseek41_segments(messages, thinking=thinking, budget=budget)
+
+    if arch == "phi3":
+        for m in messages:
+            role = str(m.get("role") or "user")
+            segs.append((f"<|{role}|>", True))
+            segs.append((_msg_text(m), False))
+            segs.append(("<|end|>", True))
+        segs.append(("<|assistant|>", True))
+        return segs, ["<|end|>", "<|endoftext|>"], False
+
+    if arch == "gemma4":
+        segs.append(("<bos>", True))
+        sys_txt = ""
+        for m in messages:
+            role = str(m.get("role") or "user")
+            content = _msg_text(m)
+            if role in ("system", "developer"):
+                sys_txt += content + "\n\n"
+            elif role == "user":
+                segs.append(("<|turn>", True))
+                segs.append((f"user\n{sys_txt}{content}", False))
+                segs.append(("<turn|>", True))
+                segs.append(("\n", False))
+                sys_txt = ""
+            elif role == "assistant":
+                segs.append(("<|turn>", True))
+                segs.append((f"model\n{content}", False))
+                segs.append(("<turn|>", True))
+                segs.append(("\n", False))
+            elif role == "tool":
+                # Tool responses continue the model turn that requested them.
+                if segs[-2:] == [("<turn|>", True), ("\n", False)]:
+                    del segs[-2:]
+                segs.append((content, False))
+                segs.extend([("<turn|>", True), ("\n", False)])
+        if messages and messages[-1].get("role") == "tool":
+            del segs[-2:]
+            return segs, ["<turn|>", "<eos>"], False
+        segs.append(("<|turn>", True))
+        segs.append(("model\n", False))
+        return segs, ["<turn|>", "<eos>"], False
+
+    if arch in ("qwen2", "qwen3", "qwen3moe", *QWEN35_ARCHS) and "deepseek" not in low:
+        trim = arch in QWEN35_ARCHS and _qwen35_chat_framing(qwen35_chat_framing) == "official_trim"
+        for m in messages:
+            role = str(m.get("role") or "user")
+            if role == "developer":
+                role = "system"
+            content = _msg_text(m)
+            # Trim the rendered body once, leaving internal image/tool placeholders and payloads intact.
+            # Keep the role and body as distinct E0 records: BPE can merge adjacent newlines (#284).
+            if trim and role in ("system", "user", "assistant"):
+                content = content.strip()
+            segs.append(("<|im_start|>", True))
+            segs.append((f"{role}\n", False))
+            segs.append((content, False))
+            segs.append(("<|im_end|>", True))
+            segs.append(("\n", False))
+        segs.append(("<|im_start|>", True))
+        segs.append(("assistant\n", False))
+        started_in_think = False
+        if arch in QWEN35_ARCHS:
+            if enable_thinking:
+                segs.append(("<think>", True))
+                segs.append(("\n", False))
+                started_in_think = True
+            else:
+                segs.append(("<think>", True))
+                segs.append(("\n\n", False))
+                segs.append(("</think>", True))
+                segs.append(("\n\n", False))
+        return segs, ["<|im_end|>", "<|endoftext|>"], started_in_think
+
+    if "deepseek" in low:
+        for m in messages:
+            role = str(m.get("role") or "user")
+            content = _msg_text(m)
+            if role in ("system", "developer"):
+                segs.append((content + "\n", False))
+            elif role == "user":
+                segs.append(("<｜User｜>", True))
+                segs.append((content, False))
+            elif role == "assistant":
+                segs.append(("<｜Assistant｜>", True))
+                segs.append((content, False))
+                segs.append(("<｜end▁of▁sentence｜>", True))
+        segs.append(("<｜Assistant｜>", True))
+        return segs, ["<｜end▁of▁sentence｜>"], False
+
+    if "mistral" in low:
+        sys_txt = ""
+        for m in messages:
+            role = str(m.get("role") or "user")
+            content = _msg_text(m)
+            if role in ("system", "developer"):
+                sys_txt += ("\n" if sys_txt else "") + content
+            elif role == "user":
+                if sys_txt:
+                    segs.extend([("[SYSTEM_PROMPT]", True), (sys_txt, False), ("[/SYSTEM_PROMPT]", True)])
+                    sys_txt = ""
+                segs.append(("[INST]", True))
+                segs.append((content, False))
+                segs.append(("[/INST]", True))
+            elif role == "assistant":
+                segs.append((content, False))
+                segs.append(("</s>", True))
+        return segs, ["</s>"], False
+
+    # Default Llama-3 style
+    segs.append(("<|begin_of_text|>", True))
+    for m in messages:
+        role = str(m.get("role") or "user")
+        content = _msg_text(m)
+        segs.append(("<|start_header_id|>", True))
+        segs.append((role, False))
+        segs.append(("<|end_header_id|>", True))
+        segs.append((f"\n\n{content}", False))
+        segs.append(("<|eot_id|>", True))
+    segs.append(("<|start_header_id|>", True))
+    segs.append(("assistant", False))
+    segs.append(("<|end_header_id|>", True))
+    segs.append(("\n\n", False))
+    return segs, ["<|eot_id|>", "<|end_of_text|>"], False
+
+
+def format_chat_prompt(
+    arch: str,
+    messages: list[dict[str, Any]],
+    model_name: str = "",
+    enable_thinking: bool = False,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool = True,
+    qwen35_chat_framing: str = "preserve",
+) -> tuple[str, list[str]]:
+    """Clean, architecture-accurate flat chat prompt formatter (zero jinja2 dependency)."""
+    segs, stops, _ = format_chat_segments(arch, messages, model_name, enable_thinking=enable_thinking,
+                                          reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
+                                          qwen35_chat_framing=qwen35_chat_framing)
+    return "".join(t for t, _ in segs), stops
+
+
+def encode_chat_segments(tok: Any, segs: list[tuple[str, bool]], worker: Any = None, *,
+                         framing: str | None = None) -> list[int]:
+    ids: list[int] = []
+    if (worker is not None and isinstance(tok, NativeEngineTokenizer)
+            and callable(getattr(worker, "encode_texts", None))):
+        # One engine-pipe transaction for the whole prompt (#130), in segment order.
+        for part in tok.encode_many([(text, allow_special) for text, allow_special in segs if text],
+                                    worker=worker, framing=framing):
+            ids.extend(part)
+        return ids
+    for text, allow_special in segs:
+        if text:
+            if isinstance(tok, NativeEngineTokenizer):
+                ids.extend(tok.encode(text, parse_special=allow_special, worker=worker, framing=framing))
+            else:
+                ids.extend(tok.encode(text, parse_special=allow_special))
+    return ids
+
+
+def validate_decode_wire(decode_wire: str | None, mode: str) -> None:
+    """Wave-8G TP decode wire: auto|f32|bf16; bf16 rounds the TP partial sums, so it never runs lossless."""
+    if decode_wire is None:
+        return
+    if decode_wire not in ("auto", "f32", "bf16"):
+        raise ValueError(f"Invalid --decode-wire {decode_wire!r}; expected auto, f32, or bf16")
+    if decode_wire == "bf16" and mode == "lossless":
+        raise ValueError("--decode-wire bf16 is lossy and cannot run --mode lossless; use --mode balanced or speed")
+
+
+def _env_flag_enabled(name: str, default: bool = True) -> bool:
+    """Mirror b70::env_flag's atoi-style prefix for ordinary integer values."""
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    # Nonempty whitespace or a non-numeric prefix converts to zero.
+    # Unlike int(), atoi accepts a numeric prefix and only ASCII digits.
+    match = re.match(r"[ \t\n\r\v\f]*[+-]?([0-9]+)", raw)
+    return bool(match and match[1].lstrip("0"))
+
+
+def validate_p2p_mode(p2p: str | None) -> None:
+    """Direct GPU P2P toggle: auto|off (None = defer to B70_TP_P2P / engine default auto)."""
+    if p2p is None:
+        return
+    if p2p not in ("auto", "off"):
+        raise ValueError(f"Invalid --p2p {p2p!r}; expected auto or off")
+
+
+# Wave-18H: architectures whose b70_engine keeps a 16-bit KV cache in every mode. A balanced launch without --kv must
+# not default them to Q8_0 (b70_engine refuses an explicit Q8_0 KV for them), and /health must report f16.
+FP16_KV_ONLY_ARCHS = ("deepseek41",)
+# DeepSeek-V4.1-Flash: one engine expert-parallel over 1..8 cards, one sequence, lossless, balanced,
+# or speed (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
+DEEPSEEK41_MAX_CARDS = 8
+DEEPSEEK41_EP_RANGE = (1, DEEPSEEK41_MAX_CARDS)
+DEEPSEEK41_MAX_SLOTS = 32
+DEEPSEEK41_MODES = ("lossless", "balanced", "speed")
+DSPARK_SPEC_MAX = 5
+# Wave-21X: prompt-lookup n-gram drafting (--lookup K, verified by the unchanged target) instead of a DSpark --draft.
+DEEPSEEK41_LOOKUP_MAX = 5
+
+
+def gguf_architecture(model_path: str | Path) -> str:
+    """general.architecture of a GGUF file (lowercase), or "" when the path is not a readable GGUF file."""
+    try:
+        path = Path(model_path)
+        if not path.is_file():
+            return ""
+        value = _gguf_metadata(path, ("general.architecture",)).get("general.architecture", "")
+    except (OSError, ValueError, struct.error, UnicodeError):
+        return ""
+    return value.lower() if isinstance(value, str) else ""
+
+
+def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[str, str]:
+    """Effective (--mode, --kv) for b70_engine: f16 for lossless, q8 for balanced/speed, and --kv q8 alone means
+    balanced. An FP16-KV-only architecture keeps f16 in every mode and refuses an explicit Q8_0 KV; DeepSeek-V4.1
+    runs lossless, balanced, or speed."""
+    eff_kv = "q8" if kv == "q8_0" else kv
+    if arch in FP16_KV_ONLY_ARCHS:
+        if eff_kv == "q8":
+            raise ValueError(f"arch={arch} keeps a 16-bit KV cache in every mode; b70_engine refuses --kv {kv} "
+                             "(drop --kv or pass --kv f16)")
+        eff_mode = mode or "lossless"
+        if arch == "deepseek41" and eff_mode not in DEEPSEEK41_MODES:
+            raise ValueError(f"deepseek41 (DeepSeek-V4.1-Flash) runs --mode lossless, balanced, or speed with FP16 KV; "
+                             f"--mode {eff_mode} is not implemented")
+        return eff_mode, "f16"
+    if arch == "muse-glimmer":
+        eff_mode = mode if mode is not None else ("balanced" if eff_kv == "q8" else "lossless")
+        if eff_mode == "lossless" and eff_kv == "q8":
+            raise ValueError("arch=muse-glimmer --mode lossless requires --kv f16")
+        return eff_mode, ("f16" if eff_kv is None else eff_kv)
+    eff_mode = mode if mode is not None else ("balanced" if eff_kv == "q8" else "lossless")
+    if eff_kv is None:
+        eff_kv = "f16" if eff_mode == "lossless" else "q8"
+    return eff_mode, eff_kv
+
+
+def _moe_host_gb(value: str) -> str:
+    if value == "auto":
+        return value
+    if re.fullmatch(r"\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value):
+        gib = float(value)
+        if math.isfinite(gib) and 0 <= gib <= 4096:
+            return value
+    raise argparse.ArgumentTypeError("expected 'auto' or a non-negative number of GiB (0..4096)")
+
+
+def _xeh_path(value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise argparse.ArgumentTypeError("expected a non-empty value ('auto', 'off', or file path)")
+    if value in ("auto", "off"):
+        return value
+    return os.path.abspath(os.path.expanduser(value))
+
+
+def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mtp: int, lookup: int | None,
+                             draft: str, spec: int | None, xeh: str | None = None,
+                             prefill_borrow: bool | None = None) -> None:
+    """b70_engine's deepseek41 launch rules, checked before any worker starts loading 154 GiB of weights.
+
+    Drafting is a DSpark --draft <dspark.gguf> [--spec 1..5], or prompt lookup --lookup 1..5 without --draft
+    (--lookup 0 or omitted leaves it off); never both."""
+    if xeh is not None:
+        try:
+            _xeh_path(xeh)
+        except argparse.ArgumentTypeError as exc:
+            raise ValueError(f"--xeh: {exc}") from exc
+    if prefill_borrow is not None and not isinstance(prefill_borrow, bool):
+        raise ValueError("--prefill-borrow must be a boolean")
+    if not card_groups:
+        raise ValueError("deepseek41 requires at least one card group")
+    for group in card_groups:
+        ids = [c.strip() for c in group.split(",")]
+        if (not DEEPSEEK41_EP_RANGE[0] <= len(ids) <= DEEPSEEK41_EP_RANGE[1]
+                or not all(c.isascii() and c.isdecimal() for c in ids)
+                or len(set(map(int, ids))) != len(ids)):
+            raise ValueError(f"deepseek41 requires 1..{DEEPSEEK41_MAX_CARDS} distinct non-negative card indices "
+                             f"per replica, got {group!r}")
+    if not 1 <= slots <= DEEPSEEK41_MAX_SLOTS:
+        raise ValueError(f"deepseek41 supports --slots 1..{DEEPSEEK41_MAX_SLOTS} (got {slots})")
+    if slots > 1 and draft:
+        raise ValueError("deepseek41 --draft requires --slots 1")
+    if dflash or mtp > 0:
+        raise ValueError(f"deepseek41 has no --dflash or --mtp drafter; use --draft <dspark.gguf> "
+                         f"[--spec 1..{DSPARK_SPEC_MAX}] or --lookup 1..{DEEPSEEK41_LOOKUP_MAX}")
+    if lookup:
+        if isinstance(lookup, bool) or not isinstance(lookup, int) or not 1 <= lookup <= DEEPSEEK41_LOOKUP_MAX:
+            raise ValueError(f"deepseek41 prompt lookup is --lookup 1..{DEEPSEEK41_LOOKUP_MAX} (0 turns it off); "
+                             f"got {lookup!r}")
+        if slots > 1:
+            raise ValueError("deepseek41 --lookup requires --slots 1")
+        if draft:
+            raise ValueError(f"deepseek41 drafts with either --draft <dspark.gguf> or --lookup 1..{DEEPSEEK41_LOOKUP_MAX},"
+                             " not both")
+    if spec is not None:
+        if not draft:
+            raise ValueError("--spec needs --draft <dspark.gguf> with deepseek41")
+        if not 1 <= spec <= DSPARK_SPEC_MAX:
+            raise ValueError(f"--spec must be 1..{DSPARK_SPEC_MAX} with a deepseek41 DSpark --draft (got {spec})")
+
+
+def _deepseek41_offload_args(embed_host: bool | None, moe_host_gb: str | None,
+                             xeh: str | None, prefill_borrow: bool | None) -> list[str]:
+    """Only explicit options override the worker's inherited environment."""
+    flags = []
+    if embed_host is not None:
+        flags.append("--embed-host" if embed_host else "--no-embed-host")
+    if moe_host_gb is not None:
+        flags.extend(["--moe-host-gb", moe_host_gb])
+    if xeh is not None:
+        flags.extend([f"--xeh={xeh}"] if xeh.startswith("-") else ["--xeh", xeh])
+    if prefill_borrow is not None:
+        flags.append("--prefill-borrow" if prefill_borrow else "--no-prefill-borrow")
+    return flags
+
+
+def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int, mtp_weights: str | None = None) -> None:
+    """Qwen4 DFlash-2 supports up to eight slots and one to seven drafts per slot."""
+    if mtp_weights is not None and (not mtp_weights or mtp_weights.startswith("-")):
+        raise ValueError("--mtp-weights needs a path that does not start with '-'")
+    if not dflash:
+        return
+    if mtp_weights or os.environ.get("B70_MTP_WEIGHTS"):
+        raise ValueError("--mtp-weights and --dflash are mutually exclusive")
+    if not 1 <= slots <= 8:
+        raise ValueError(f"--dflash requires --slots 1..8 (got {slots})")
+    if mtp > 0:
+        raise ValueError(f"--dflash and --mtp {mtp} are mutually exclusive (DFlash-2 replaces blk.40 MTP)")
+    if dflash_spec is not None and (dflash_spec < 1 or dflash_spec > 7):
+        raise ValueError(f"Invalid --dflash-spec {dflash_spec}; expected 1..7")
+
+
+PROMPT_LOOKUP_MAX = 7  # b70_engine --lookup/--prompt-lookup K (0 disables)
+
+
+def validate_lookup_args(lookup: Any, slots: int, dflash: str, draft: str, mtp: int) -> None:
+    """--lookup K (prompt-lookup n-gram drafting, Wave-16F): None defers to B70_PROMPT_LOOKUP, 0 disables,
+    1..7 is the draft depth. Verified by the unchanged target model; one sequence only and no other drafter."""
+    if lookup is None:
+        return
+    if isinstance(lookup, bool) or not isinstance(lookup, int):
+        raise ValueError(f"Invalid --lookup {lookup!r}; expected an integer 0..{PROMPT_LOOKUP_MAX}")
+    if lookup < 0 or lookup > PROMPT_LOOKUP_MAX:
+        raise ValueError(f"Invalid --lookup {lookup}; expected 0..{PROMPT_LOOKUP_MAX}")
+    if lookup == 0:
+        return
+    if slots > 1:
+        raise ValueError(f"--lookup {lookup} requires --slots 1 (got {slots})")
+    if dflash:
+        raise ValueError(f"--lookup {lookup} and --dflash are mutually exclusive")
+    if draft:
+        raise ValueError(f"--lookup {lookup} and --draft are mutually exclusive")
+    if mtp > 0:
+        raise ValueError(f"--lookup {lookup} and --mtp {mtp} are mutually exclusive")
+
+
+DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP --draft depth (b70_engine: --mtp 0..4 or --spec 1..4)
+MUSE_DFLASH_SPEC_MAX = 15  # Muse Glimmer DFlash-2 --draft depth (dflash.block_size=16, 1..15)
+
+
+def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int, mtp_adaptive: bool,
+                       draft: str, spec: int | None, *, mtp_tau: float | None = None,
+                       mtp_tau_cum: float | None = None, mtp_weights: str | None = None) -> None:
+    """Admit one Muse target per replica and only the GGUF form of DFlash-2."""
+    if slots != 1 or not card_groups or any(len(group.split(",")) not in (1, 2, 4) for group in card_groups):
+        raise ValueError("Muse Glimmer needs 1, 2 or 4 cards per replica and --slots 1")
+    if dflash or mtp not in (-1, 0) or mtp_adaptive or mtp_tau is not None or mtp_tau_cum is not None or mtp_weights:
+        raise ValueError("Muse Glimmer uses --draft <DFlash-2.gguf>. Omit --dflash and MTP options.")
+    if spec is not None and (not draft or type(spec) is not int or not 1 <= spec <= MUSE_DFLASH_SPEC_MAX):
+        raise ValueError(f"Muse Glimmer --spec needs --draft and a depth in 1..{MUSE_DFLASH_SPEC_MAX}")
+
+
+def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None, mtp: int, slots: int,
+                          *, spec_max: int = 7) -> None:
+    """--draft <drafter.gguf> [--spec N | --mtp N] and --vision <mmproj.gguf>, one sequence only.
+
+    --draft is the Inkling-2 DFlash-2 drafter (--spec 1..7), the Muse Glimmer DFlash-2 drafter (--spec 1..15), the
+    Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4) or the
+    DeepSeek-V4.1 DSpark drafter (--spec 1..5, no --mtp). The depth is given once; b70_engine applies the
+    arch-specific range (and ignores --mtp for Inkling-2, which has no MTP head)."""
+    if draft:
+        if dflash:
+            raise ValueError("--draft (GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
+        if slots != 1:
+            raise ValueError(f"--draft requires --slots 1 (got {slots})")
+        if mtp < -1 or mtp > DRAFT_MTP_MAX:
+            raise ValueError(f"Invalid --mtp {mtp} with --draft; expected 0..{DRAFT_MTP_MAX} (or -1 auto) for MTP drafter depth")
+        if spec is not None and mtp > 0:
+            raise ValueError(f"--spec {spec} and --mtp {mtp} both set the --draft depth; pass only one")
+        if spec is not None and (spec < 1 or spec > spec_max):
+            raise ValueError(f"Invalid --spec {spec}; expected 1..{spec_max} with --draft")
+    if vision and slots > 1:
+        raise ValueError(f"--vision requires --slots 1 (got {slots}); the wide worker protocol has no image command")
+
+
+class _PictureMarker(str):
+    """An internal image position, distinguishable from text supplied by the client."""
+
+
+class _ImageSource(str):
+    """An image URL carrying its OpenAI ``detail`` level (low | high | auto)."""
+
+    detail: str = "auto"
+
+    def __new__(cls, url: str, detail: str = "auto") -> "_ImageSource":
+        obj = super().__new__(cls, url)
+        obj.detail = detail
+        return obj
+
+
+# OpenAI image_url.detail caps on the longest side. auto/high keep 1080p browser screenshots crisp.
+_DETAIL_MAX_SIDE = {"low": 512, "high": 1920, "auto": 1920}
+_VIDEO_EXTENSIONS = (".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v")
+_VIDEO_SUBTYPES = {"mp4": ".mp4", "webm": ".webm", "x-matroska": ".mkv", "mkv": ".mkv",
+                   "quicktime": ".mov", "mov": ".mov", "x-msvideo": ".avi", "avi": ".avi",
+                   "x-m4v": ".m4v", "m4v": ".m4v"}
+# Restrict ffmpeg/ffprobe strictly to self-contained container demuxers (blocks hls/m3u8/concat/dash/sdp playlist LFI).
+_FFMPEG_VIDEO_FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
+_AUDIO_FORMATS = ("wav", "mp3", "ogg", "flac", "m4a", "webm", "aac")
+_AUDIO_BYTES = 32 * 1024 * 1024
+_TRANSCRIPTION_BODY_BYTES = 64 * 1024 * 1024
+_AUDIO_HELPER_HINT = (
+    "Audio input requires --audio-helper asr (managed XPU/CPU Whisper or Qwen3-ASR), "
+    "--audio-helper whisper:<model.bin>, or --audio-helper http://HOST:PORT/v1/audio/transcriptions"
+)
+# data:audio/<subtype> and URL suffixes -> the input_audio format name the helper receives.
+_AUDIO_SUBTYPES = {"wav": "wav", "x-wav": "wav", "wave": "wav", "vnd.wave": "wav", "mpeg": "mp3", "mp3": "mp3",
+                   "ogg": "ogg", "opus": "ogg", "flac": "flac", "x-flac": "flac", "mp4": "m4a", "m4a": "m4a",
+                   "x-m4a": "m4a", "aac": "aac", "webm": "webm"}
+_AUDIO_MIME = {"mp3": "audio/mpeg", "m4a": "audio/mp4", "wav": "audio/wav"}
+_AUDIO_CACHE_SIZE = 128
+_WAV_RATE = 16000
+
+
+class _VideoSource(list):
+    """Frame image URLs or private RGB views of one video that the worker encodes as a single native V temporal block."""
+
+
+class _DecodedVideo(tuple):
+    """(n_frames, width, height, concatenated RGB8 bytes or ordered RGB8 views) for one V command."""
+
+    def __new__(cls, n_frames: int, width: int, height: int,
+                pixels: bytes | tuple[memoryview, ...]) -> "_DecodedVideo":
+        return super().__new__(cls, (n_frames, width, height, pixels))
+
+
+def _vision_enabled(engine: Any) -> bool:
+    # Pre-capability bundles supported I when started with a projector. An
+    # explicit capability always takes precedence over the launch argument.
+    caps = getattr(engine, "capabilities", {})
+    return caps["vision"] == "1" if "vision" in caps else bool(getattr(engine, "vision", ""))
+
+
+def _vision_hint(engine: Any) -> str:
+    import shlex
+
+    message = "Image input requires a worker with vision=1. "
+    model = getattr(engine, "model_path", None)
+    if model:
+        path = Path(model).expanduser()
+        folder = path if path.is_dir() else path.parent
+        try:
+            projector = min((p for p in folder.glob("*mmproj*.gguf") if p != path and p.is_file()), default=None)
+        except OSError:
+            projector = None
+        if projector:
+            return message + f"Pass --vision {shlex.quote(str(projector))} or launch via 'b70 serve <model>'."
+    return message + "Run 'b70 pull <model> --vision' or pass --vision-helper qwen3.5-4b."
+
+
+def _native_video_enabled(engine: Any) -> bool:
+    """@@CAP video=1 (Track A: qwen4exp, qwen35, qwen35moe) on a vision worker; ARCANE_VIDEO_NATIVE=0 opts out."""
+    caps = getattr(engine, "capabilities", {}) or {}
+    return (caps.get("video") == "1" and _vision_enabled(engine)
+            and os.environ.get("ARCANE_VIDEO_NATIVE", "1") != "0")
+
+
+def _image_detail(part: dict) -> str:
+    image_url = part.get("image_url")
+    detail = image_url.get("detail") if isinstance(image_url, dict) else None
+    if detail is None:
+        detail = part.get("detail")
+    if detail is None:
+        return "auto"
+    if detail not in _DETAIL_MAX_SIDE:
+        raise ChatRequestError("image_url.detail must be one of low, high or auto")
+    return detail
+
+
+def _video_max_frames() -> int:
+    try:
+        value = int(os.environ.get("ARCANE_VIDEO_MAX_FRAMES", "8"))
+    except ValueError:
+        value = 8
+    return max(1, min(value, 64))
+
+
+def _uniform_sample(items: list, limit: int) -> list:
+    if len(items) <= limit:
+        return list(items)
+    return [items[(2 * i + 1) * len(items) // (2 * limit)] for i in range(limit)]
+
+
+def _read_video_bytes(url: str) -> tuple[bytes, str]:
+    if url.startswith("data:"):
+        header, comma, body = url.partition(",")
+        low = header.lower()
+        if not comma or not low.startswith("data:video/") or not low.endswith(";base64") \
+                or len(body) > 4 * ((_IMAGE_BYTES + 2) // 3):
+            raise ChatRequestError("Expected a base64 video data URL of at most 32 MiB")
+        subtype = low[len("data:video/"):-len(";base64")].split(";")[0]
+        suffix = _VIDEO_SUBTYPES.get(subtype) if subtype else ".mp4"
+        if suffix is None:
+            raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
+        try:
+            data = base64.b64decode(body, validate=True)
+        except ValueError as exc:
+            raise ChatRequestError("Video data URL is not valid base64") from exc
+        return data, suffix
+    parsed = urlsplit(url)
+    suffix = Path(parsed.path).suffix.lower() or ".mp4"
+    if suffix not in _VIDEO_EXTENSIONS:
+        raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
+    try:
+        if parsed.scheme in ("http", "https"):
+            data = _fetch_image(url)
+        elif not parsed.scheme or (parsed.scheme == "file" and parsed.netloc in ("", "localhost")):
+            data = _read_local_image(url2pathname(parsed.path) if parsed.scheme else url)
+        else:
+            raise ChatRequestError("Expected a video data URL, HTTP(S) URL or local video file")
+    except ChatRequestError:
+        raise
+    except (OSError, ValueError, OverflowError, http.client.HTTPException) as exc:
+        raise ChatRequestError("Could not read video") from exc
+    if len(data) > _IMAGE_BYTES:
+        raise ChatRequestError("Video exceeds 32 MiB")
+    return data, suffix
+
+
+# Opt in while the single-pass path is qualified on more codecs and containers.
+# 64 1080p RGB frames occupy just under 380 MiB. Budget the repeated frames too.
+_VIDEO_RGB_BYTES = 384 * 1024 * 1024
+_VIDEO_METADATA_BYTES = 64 * 1024
+_VIDEO_TIMEOUT = 30
+
+
+@dataclass(frozen=True)
+class _RGBFrame:
+    """A view into a private, unlinked RGB spool. Never accepted from the wire."""
+    width: int
+    height: int
+    pixels: memoryview
+
+
+class _PipeReaders:
+    """One blocking reader per subprocess pipe; only the owner consumes the queue.
+
+    Each reader owns a duplicate descriptor until its OS read returns. A
+    descendant can keep a write handle open after the direct child is reaped.
+    Retiring the parent must not wait indefinitely for that unrelated handle.
+    """
+
+    def __init__(self):
+        self.chunks: queue.Queue[tuple[int, bytes | None | Exception]] = queue.Queue(maxsize=256)
+        self.stopping = threading.Event()
+        self.threads: list[threading.Thread] = []
+
+    def start(self, fd: int) -> None:
+        owned = os.dup(fd)
+        try:
+            thread = threading.Thread(target=self._read, args=(fd, owned), daemon=True,
+                                      name="arcane-subprocess-reader")
+            thread.start()
+        except BaseException:
+            os.close(owned)
+            raise
+        self.threads.append(thread)
+
+    def _read(self, fd: int, owned: int) -> None:
+        try:
+            while not self.stopping.is_set():
+                try:
+                    chunk = os.read(owned, 65536) or None
+                except Exception as exc:
+                    chunk = exc
+                # Keep the original descriptor as the queue label for the
+                # consumer, not as a live descriptor to read or close.
+                while not self.stopping.is_set():
+                    try:
+                        self.chunks.put((fd, chunk), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                if not isinstance(chunk, bytes):
+                    return
+        finally:
+            os.close(owned)
+
+    def close(self) -> None:
+        self.stopping.set()
+        # Reaping the direct child normally releases every blocked reader.
+        # Use one shared deadline: an inherited pipe handle need not produce EOF.
+        deadline = time.monotonic() + 0.25
+        for thread in self.threads:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in self.threads):
+            try:
+                print("[universal_server] ERROR retired subprocess reader still blocked; "
+                      "retaining private pipe descriptor until OS read returns",
+                      file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+
+
+class _PipeWriter:
+    """One Windows blocking writer per worker; caller keeps the wire lock.
+
+    The writer owns a duplicate descriptor until it exits. Even if a child
+    fails to release the pipe during retirement, closing the parent's stream
+    cannot recycle the descriptor under a pending write.
+    """
+
+    def __init__(self, fd: int):
+        self._fd = os.dup(fd)
+        self._requests = queue.Queue(maxsize=1)
+        self._stopping = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="arcane-engine-stdin")
+        try:
+            self._thread.start()
+        except BaseException:
+            os.close(self._fd)
+            raise
+
+    def _run(self) -> None:
+        try:
+            while not self._stopping.is_set():
+                item = self._requests.get()
+                if item is None or self._stopping.is_set():
+                    break
+                data, reply = item
+                remaining = None
+                try:
+                    remaining = memoryview(data)
+                    while remaining:
+                        if self._stopping.is_set():
+                            raise BrokenPipeError("engine writer stopped")
+                        written = os.write(self._fd, remaining)
+                        if written <= 0:
+                            raise BrokenPipeError("engine stdin closed")
+                        remaining = remaining[written:]
+                except Exception as exc:
+                    reply.set_exception(exc)
+                else:
+                    reply.set_result(None)
+                finally:
+                    # Do not retain a cold long-context command while idle.
+                    del item, data, reply, remaining
+        finally:
+            os.close(self._fd)
+
+    def write(self, data: bytes, deadline: float | None) -> None:
+        if self._stopping.is_set():
+            raise BrokenPipeError("engine writer stopped")
+        if deadline is not None and deadline <= time.monotonic():
+            raise TimeoutError("engine stdin write timed out")
+        reply = concurrent.futures.Future()
+        # EngineWorker's lock serializes every call. A full queue signals
+        # that the wire is already unusable; do not wait for queue capacity.
+        try:
+            self._requests.put_nowait((data, reply))
+        except queue.Full:
+            raise BrokenPipeError("engine stdin writer already busy") from None
+        timeout = None if deadline is None else max(0, deadline - time.monotonic())
+        try:
+            reply.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            raise TimeoutError("engine stdin write timed out") from None
+
+    def close(self) -> None:
+        self._stopping.set()
+        # Drop an abandoned command if its caller timed out before the
+        # writer ever took it. No further submit can occur under the lock.
+        with suppress(queue.Empty):
+            self._requests.get_nowait()
+        with suppress(queue.Full):
+            self._requests.put_nowait(None)
+        # The owner reaps the direct child first. Never let an inherited
+        # handle keep the transaction lock held indefinitely. The daemon
+        # retains its own fd until the outstanding OS write actually ends.
+        self._thread.join(timeout=0.2)
+        if self._thread.is_alive():
+            print("[universal_server] ERROR retired engine stdin writer still blocked; "
+                  "retaining its private pipe descriptor", file=sys.stderr, flush=True)
+
+
+def _video_pipe(command: list[str], output: Any, limit: int) -> bytes:
+    """Drain both pipes under one deadline, bounding the spool and the side channel."""
+    meta = bytearray()
+    deadline = time.monotonic() + _VIDEO_TIMEOUT
+
+    def consume(stderr: bool, chunk: bytes) -> None:
+        nonlocal limit
+        if stderr:
+            if len(meta) + len(chunk) > _VIDEO_METADATA_BYTES:
+                raise ValueError("Excess video metadata")
+            meta.extend(chunk)
+        else:
+            if len(chunk) > limit:
+                raise ValueError("Excess video data")
+            limit -= len(chunk)
+            output.write(chunk)
+
+    readers = _PipeReaders() if _use_non_select_pipes() else None
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, bufsize=0) as child:
+        try:
+            if readers is not None:
+                stderr_fd = child.stderr.fileno()
+                readers.start(child.stdout.fileno())
+                readers.start(stderr_fd)
+                pending = 2
+                while pending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, _VIDEO_TIMEOUT)
+                    try:
+                        fd, chunk = readers.chunks.get(timeout=remaining)
+                    except queue.Empty:
+                        raise subprocess.TimeoutExpired(command, _VIDEO_TIMEOUT) from None
+                    if chunk is None:
+                        pending -= 1
+                    elif isinstance(chunk, Exception):
+                        raise chunk
+                    else:
+                        consume(fd == stderr_fd, chunk)
+            else:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(child.stdout, selectors.EVENT_READ)
+                    sel.register(child.stderr, selectors.EVENT_READ)
+                    while sel.get_map():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not (events := sel.select(remaining)):
+                            raise subprocess.TimeoutExpired(command, _VIDEO_TIMEOUT)
+                        for key, _ in events:
+                            chunk = os.read(key.fd, 65536)
+                            if not chunk:
+                                sel.unregister(key.fd)
+                            else:
+                                consume(key.fileobj is child.stderr, chunk)
+            if child.wait(timeout=max(0, deadline - time.monotonic())):
+                raise ValueError("Video decoder failed")
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+        finally:
+            if readers is not None:
+                readers.close()
+    return bytes(meta)
+
+
+def _video_rgb_stream(probe: dict) -> tuple[int, int, Fraction] | None:
+    """Only fixed, unrotated, zero-origin H.264. Preserve PNG color handling elsewhere."""
+    if not isinstance(probe, dict):
+        return None
+    streams = probe.get("streams")
+    fmt = probe.get("format")
+    if not isinstance(streams, list) or not isinstance(fmt, dict):
+        return None
+    if len(streams) != 1 or fmt.get("start_time") != "0.000000":
+        return None
+    stream = streams[0]
+    if not isinstance(stream, dict):
+        return None
+    tags = stream.get("tags")
+    if (stream.get("codec_name") != "h264" or stream.get("pix_fmt") != "yuv420p"
+            or stream.get("start_pts") != 0 or stream.get("side_data_list")
+            or (isinstance(tags, dict) and tags.get("rotate"))):
+        return None
+    w, h = stream.get("width"), stream.get("height")
+    if (not isinstance(w, int) or isinstance(w, bool) or not isinstance(h, int) or isinstance(h, bool)
+            or min(w, h) <= 0 or max(w, h) > _DETAIL_MAX_SIDE["auto"] or w * h > _IMAGE_PIXELS):
+        return None
+    tb_raw = stream.get("time_base")
+    if not isinstance(tb_raw, str):
+        return None
+    try:
+        tb = Fraction(tb_raw)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return (w, h, tb) if tb > 0 else None
+
+
+def _sample_rgb(ffmpeg: str, inputs: list[str], path: str, geometry: tuple[int, int, Fraction],
+                labels: list[float]) -> list[tuple[_RGBFrame, float]]:
+    width, height, tb = geometry
+    stride = width * height * 3
+    budget = stride * len(labels)
+    if budget > _VIDEO_RGB_BYTES:
+        raise ValueError("Video RGB budget exceeded")
+    # Match the original input -ss strings, including their millisecond rounding.
+    # t=pts*TB can be just below the target at equality, e.g. 56832/15360.
+    cuts = [math.ceil(Fraction(f"{at:.3f}") / tb) for at in labels]
+    if cuts[-1] >= 2**53:
+        raise ValueError("Video timestamps exceed exact integer range")
+    crosses = "+".join(f"gte(pts,{c})*if(isnan(prev_pts),1,lt(prev_pts,{c}))" for c in dict.fromkeys(cuts))
+    scale = f"{tb.numerator}/{tb.denominator}"
+    # mux_pre is a packet receipt, not a human-readable showinfo log. Pin both
+    # clocks and reject any diagnostics interleaved with the packet records.
+    command = [ffmpeg, "-nostdin", "-v", "error", "-xerror", *inputs, "-i", path, "-map", "0:v:0",
+               "-vf", f"settb={scale},select='gt({crosses},0)'", "-fps_mode", "passthrough",
+               "-enc_time_base", scale, "-threads:v", "1", "-pix_fmt", "rgb24", "-c:v", "rawvideo",
+               "-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "{n} {tb} {pts} {size}",
+               "-f", "rawvideo", "pipe:1"]
+    with tempfile.TemporaryFile() as spool:
+        records = _video_pipe(command, spool, budget).splitlines()
+        if not records or len(records) > len(labels) or spool.tell() != stride * len(records):
+            raise ValueError("Missing or partial video frames")
+        spool.flush()
+        pixels = memoryview(mmap.mmap(spool.fileno(), 0, access=mmap.ACCESS_READ))
+    frames = []
+    previous = -1
+    for i, record in enumerate(records):
+        number, base, stamp, size = record.split()
+        pts = int(stamp)
+        if (int(number) != i or base != scale.encode() or int(size) != stride
+                or not previous < pts < 2**53 or len(frames) >= len(cuts) or pts < cuts[len(frames)]):
+            raise ValueError("Inconsistent video timestamp or frame size")
+        previous = pts
+        frame = _RGBFrame(width, height, pixels[i * stride:(i + 1) * stride])
+        # Multiple midpoints can land on one frame. An unreached tail stays absent.
+        while len(frames) < len(cuts) and cuts[len(frames)] <= pts:
+            frames.append((frame, labels[len(frames)]))
+    return frames
+
+
+@contextmanager
+def _staged_video_clip(data: bytes, suffix: str):
+    """Keep a private path until the child exits, closing the writer before launch."""
+    with tempfile.TemporaryDirectory(prefix="arcane-clip-", dir=_rgb_staging_dir()) as directory:
+        clip_path = Path(directory) / ("input" + suffix)
+        clip_path.write_bytes(data)
+        yield str(clip_path)
+
+
+def _extract_video_frames(url: str, limit: int,
+                          clip: tuple[bytes, str] | None = None) -> list[tuple[str | _RGBFrame, float]]:
+    """Uniformly sample (image URL or private RGB frame, original midpoint in seconds)."""
+    import shutil
+
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        raise ChatRequestError("Video input requires ffmpeg/ffprobe on the server; "
+                               "or send the video as a list of frame images")
+    data, suffix = clip if clip is not None else _read_video_bytes(url)
+    if suffix not in _VIDEO_EXTENSIONS:
+        raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
+    if len(data) > _IMAGE_BYTES or not 1 <= limit <= 64:
+        raise ChatRequestError("Video exceeds 32 MiB or invalid frame count")
+    inputs = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST]
+    with _staged_video_clip(data, suffix) as clip_path:
+        try:
+            info = io.BytesIO()
+            _video_pipe([ffprobe, "-v", "error", *inputs, "-show_entries",
+                         "format=duration,start_time:stream=codec_name,width,height,pix_fmt,time_base,start_pts"
+                         ":stream_side_data=rotation:stream_tags=rotate", "-of", "json", clip_path],
+                        info, _VIDEO_METADATA_BYTES)
+            probe = json.loads(info.getvalue())
+            duration = float(probe["format"]["duration"])
+        except (subprocess.SubprocessError, KeyError, ValueError, OSError) as exc:
+            raise ChatRequestError("Unsupported or unreadable video format") from exc
+        if not 0 < duration < math.inf:
+            raise ChatRequestError("Unsupported or unreadable video format")
+        labels = [duration * (2 * i + 1) / (2 * limit) for i in range(limit)]
+        if os.environ.get("ARCANE_VIDEO_SINGLE_DECODE") == "1" and suffix in (".mp4", ".m4v"):
+            geometry = _video_rgb_stream(probe)
+            if geometry is not None:
+                try:
+                    return _sample_rgb(ffmpeg, inputs, clip_path, geometry, labels)
+                except (subprocess.SubprocessError, ValueError, OSError) as exc:
+                    raise ChatRequestError("Could not extract frames from the video") from exc
+        frames = []
+        for at in labels:
+            try:
+                out = subprocess.run([ffmpeg, "-nostdin", "-v", "error", *inputs, "-ss", f"{at:.3f}",
+                                      "-i", clip_path, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=_VIDEO_TIMEOUT,
+                                     check=True).stdout
+            except (subprocess.SubprocessError, OSError) as exc:
+                raise ChatRequestError("Could not extract frames from the video") from exc
+            if out:
+                frames.append(("data:image/png;base64," + base64.b64encode(out).decode(), at))
+        if not frames:
+            raise ChatRequestError("Could not extract frames from the video")
+        return frames
+
+
+def _fix_wav_sizes(wav: bytes) -> bytes:
+    """ffmpeg cannot seek a pipe, so its RIFF/data sizes are placeholders; write the real ones."""
+    if wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
+        return wav
+    out = bytearray(wav)
+    out[4:8] = (len(out) - 8).to_bytes(4, "little")
+    pos = 12
+    while pos + 8 <= len(out):
+        size = int.from_bytes(out[pos + 4:pos + 8], "little")
+        if out[pos:pos + 4] == b"data":
+            out[pos + 4:pos + 8] = (len(out) - pos - 8).to_bytes(4, "little")
+            break
+        pos += 8 + size + (size & 1)
+    return bytes(out)
+
+
+def _extract_video_audio(data: bytes, suffix: str) -> bytes | None:
+    """The clip's soundtrack as 16 kHz mono PCM16 WAV, or None when it has no audio track."""
+    import shutil
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ChatRequestError("--video-audio requires ffmpeg on the server")
+    if suffix not in _VIDEO_EXTENSIONS:
+        raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
+    with _staged_video_clip(data, suffix) as clip_path:
+        try:
+            out = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
+                                  "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST,
+                                  "-i", clip_path, "-vn", "-ar", str(_WAV_RATE),
+                                  "-ac", "1", "-f", "wav", "pipe:1"],
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=True).stdout
+        except (subprocess.SubprocessError, OSError):
+            return None  # ffmpeg exits nonzero when the clip has no audio stream to map
+    wav = _fix_wav_sizes(out)
+    # A 44-byte header with no samples is a silent/empty track.
+    return wav if len(wav) > 64 and wav[:4] == b"RIFF" else None
+
+
+def _video_frames_and_audio(part: dict, want_audio: bool = False
+                            ) -> tuple[list[tuple[str | _RGBFrame, float | None]], bytes | None]:
+    """Sampled frames of a video part, plus its 16 kHz WAV soundtrack when ``want_audio`` (video files only)."""
+    video = part.get("video_url", part.get("video"))
+    if isinstance(video, dict):
+        video = video.get("frames", video.get("url"))
+    if not want_audio or not isinstance(video, str) or not video or video.lower().startswith("data:image/"):
+        return _video_frames(part), None
+    low = video.lower()
+    if not (low.startswith("data:video/") or Path(urlsplit(video).path).suffix.lower() in _VIDEO_EXTENSIONS):
+        return _video_frames(part), None
+    clip = _read_video_bytes(video)
+    frames = [(frame, at) for frame, at in _extract_video_frames(video, _video_max_frames(), clip=clip)]
+    return frames, _extract_video_audio(*clip)
+
+
+def _video_frames(part: dict) -> list[tuple[str | _RGBFrame, float | None]]:
+    video = part.get("video_url", part.get("video"))
+    if isinstance(video, dict):
+        video = video.get("frames", video.get("url"))
+    limit = _video_max_frames()
+    if isinstance(video, list):
+        if not video or any(not isinstance(f, str) or not f for f in video):
+            raise ChatRequestError("video frames must be a nonempty list of image URLs")
+        return [(frame, None) for frame in _uniform_sample(video, limit)]
+    if not isinstance(video, str) or not video:
+        raise ChatRequestError("video_url must contain a video URL, local path or a list of frame images")
+    low = video.lower()
+    if low.startswith("data:image/"):
+        return [(video, None)]
+    is_video = low.startswith("data:video/") or Path(urlsplit(video).path).suffix.lower() in _VIDEO_EXTENSIONS
+    if not is_video:
+        raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
+    return [(frame, at) for frame, at in _extract_video_frames(video, limit)]
+
+
+def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = None,
+                      audio_helper: Any = None, video_audio: bool = False) -> tuple[list[dict], dict[str, _ImageSource | _RGBFrame | _VideoSource]]:
+    images = {}
+    marked = []
+    # One native V block per video only when the worker encodes video itself; a --vision-helper or a
+    # video=0 worker keeps the per-frame [Frame i/N] I-burst.
+    native_video = vision_helper is None and _native_video_enabled(engine)
+    owned_audio_helper = None
+    if isinstance(audio_helper, str):
+        audio_helper = AudioHelper.from_spec(audio_helper) if audio_helper else None
+        owned_audio_helper = audio_helper
+    try:
+        for message in messages:
+            content = message.get("content")
+            if not isinstance(content, list):
+                marked.append(message)
+                continue
+            parts = []
+            for part in content:
+                kind = part.get("type") if isinstance(part, dict) else None
+                if kind in ("input_audio", "audio_url", "audio"):
+                    raise UnsupportedInput(_AUDIO_HELPER_HINT)
+                if kind not in ("image_url", "input_image", "image", "video_url", "video"):
+                    parts.append(part)
+                    continue
+                if not _vision_enabled(engine) and vision_helper is None:
+                    raise UnsupportedInput(_vision_hint(engine))
+                if kind in ("video_url", "video"):
+                    frames, soundtrack = _video_frames_and_audio(part, want_audio=bool(video_audio and audio_helper))
+                    if soundtrack is not None:
+                        parts.append({"type": "text",
+                                      "text": f"[Video Audio]: {audio_helper.transcribe(soundtrack, 'wav')}\n"})
+                    frames = [(url if isinstance(url, _RGBFrame) else _ImageSource(url, "auto"), at)
+                              for url, at in frames]
+                    if native_video:
+                        marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
+                        images[marker] = _VideoSource(url for url, _ in frames)
+                        parts.append({"type": "text", "text": marker})
+                        continue
+                    for index, (url, at) in enumerate(frames, 1):
+                        label = f"[Frame {index}/{len(frames)}" + (f" t={at:.2f}s]" if at is not None else "]")
+                        parts.append({"type": "text", "text": label})
+                        marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
+                        images[marker] = url
+                        parts.append({"type": "text", "text": marker})
+                    continue
+                url = part.get("image_url", part.get("url"))
+                if isinstance(url, dict):
+                    url = url.get("url")
+                if not isinstance(url, str) or not url:
+                    raise ChatRequestError("image_url must contain an image URL or local path")
+                marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
+                images[marker] = _ImageSource(url, _image_detail(part))
+                parts.append({"type": "text", "text": marker})
+            marked.append({**message, "content": parts})
+        return marked, images
+    finally:
+        if owned_audio_helper is not None:
+            owned_audio_helper.close()
+
+
+def _audio_magic_ok(data: bytes, fmt: str) -> bool:
+    if fmt == "wav":
+        return data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+    if fmt == "flac":
+        return data[:4] == b"fLaC"
+    if fmt == "ogg":
+        return data[:4] == b"OggS"
+    if fmt == "m4a":
+        return data[4:8] == b"ftyp"
+    if fmt == "webm":
+        return data[:4] == b"\x1aE\xdf\xa3"
+    if fmt == "aac":
+        return data[:3] == b"ID3" or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xF6 == 0xF0)
+    return data[:3] == b"ID3" or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0)
+
+
+def _sniff_audio_format(data: bytes) -> str | None:
+    for fmt in ("wav", "flac", "ogg", "m4a", "webm", "aac", "mp3"):
+        if _audio_magic_ok(data, fmt):
+            return fmt
+    return None
+
+
+def _is_wav_16k_mono_pcm16(data: bytes) -> bool:
+    import wave
+
+    try:
+        with wave.open(io.BytesIO(data)) as wav:
+            return wav.getframerate() == _WAV_RATE and wav.getnchannels() == 1 and wav.getsampwidth() == 2
+    except (wave.Error, EOFError, ValueError, OSError):
+        return False
+
+
+def _normalize_audio_wav(data: bytes, fmt: str) -> tuple[bytes, str]:
+    """16 kHz mono PCM16 WAV via ffmpeg; valid 16 kHz PCM16 WAV (or no ffmpeg) passes through unchanged."""
+    import shutil
+
+    if fmt == "wav" and _is_wav_16k_mono_pcm16(data):
+        return data, "wav"
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return data, fmt
+    try:
+        out = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
+                              "-i", "pipe:0", "-ar", str(_WAV_RATE), "-ac", "1",
+                              "-f", "wav", "pipe:1"], input=data, capture_output=True, timeout=120, check=True).stdout
+    except (subprocess.SubprocessError, OSError):
+        # The helper may still understand a stream ffmpeg could not; it decides, the bytes are never dropped.
+        return data, fmt
+    wav = _fix_wav_sizes(out)
+    if len(wav) > _AUDIO_BYTES or wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
+        return data, fmt
+    return wav, "wav"
+
+
+def _read_audio_part(part: dict) -> tuple[bytes, str]:
+    """Decode an OpenAI input_audio part or an audio_url (data:audio/... or public HTTP(S)) part."""
+    if part.get("type") == "input_audio":
+        audio = part.get("input_audio")
+        if not isinstance(audio, dict) or not isinstance(audio.get("data"), str):
+            raise ChatRequestError("input_audio must contain base64 data and a format")
+        fmt = str(audio.get("format") or "").lower()
+        if fmt not in _AUDIO_FORMATS:
+            raise ChatRequestError("input_audio.format must be one of " + ", ".join(_AUDIO_FORMATS))
+        if len(audio["data"]) > 4 * ((_AUDIO_BYTES + 2) // 3):
+            raise ChatRequestError("Audio exceeds 32 MiB")
+        try:
+            data = base64.b64decode(audio["data"], validate=True)
+        except ValueError as exc:
+            raise ChatRequestError("input_audio.data is not valid base64") from exc
+        if not _audio_magic_ok(data, fmt):
+            raise ChatRequestError(f"input_audio data is not a valid {fmt} stream")
+        return data, fmt
+    url = part.get("audio_url", part.get("audio"))
+    if isinstance(url, dict):
+        url = url.get("url")
+    if not isinstance(url, str) or not url:
+        raise ChatRequestError("audio_url must contain a base64 audio data URL or a public HTTP(S) URL")
+    fmt = None
+    if url.startswith("data:"):
+        header, comma, body = url.partition(",")
+        low = header.lower()
+        if (not comma or not low.startswith("data:audio/") or not low.endswith(";base64")
+                or len(body) > 4 * ((_AUDIO_BYTES + 2) // 3)):
+            raise ChatRequestError("Expected a base64 audio data URL of at most 32 MiB")
+        fmt = _AUDIO_SUBTYPES.get(low[len("data:audio/"):-len(";base64")].split(";")[0])
+        try:
+            data = base64.b64decode(body, validate=True)
+        except ValueError as exc:
+            raise ChatRequestError("Audio data URL is not valid base64") from exc
+    elif urlsplit(url).scheme in ("http", "https"):
+        try:
+            # Same SSRF policy as images: public addresses only, DNS pinned per redirect hop.
+            data = _fetch_image(url)
+        except ChatRequestError:
+            raise
+        except (OSError, ValueError, OverflowError, http.client.HTTPException) as exc:
+            raise ChatRequestError("Could not read audio") from exc
+        fmt = _AUDIO_SUBTYPES.get(Path(urlsplit(url).path).suffix.lower().lstrip("."))
+    else:
+        raise ChatRequestError("audio_url must be a base64 audio data URL or a public HTTP(S) URL")
+    if len(data) > _AUDIO_BYTES:
+        raise ChatRequestError("Audio exceeds 32 MiB")
+    sniffed = _sniff_audio_format(data)
+    if fmt is None or not _audio_magic_ok(data, fmt):
+        fmt = sniffed
+    if fmt is None:
+        raise ChatRequestError("audio_url is not a recognized " + "/".join(_AUDIO_FORMATS) + " stream")
+    return data, fmt
+
+
+def _transcribe_chat_audio(messages: list[dict], audio_helper: Any) -> list[dict]:
+    """Replace input_audio/audio_url parts with [Audio Transcript] text via --audio-helper; never drop audio silently."""
+    out = []
+    owned_audio_helper = None
+    try:
+        for message in messages:
+            content = message.get("content")
+            if not isinstance(content, list) or not any(
+                    isinstance(p, dict) and p.get("type") in ("input_audio", "audio_url", "audio") for p in content):
+                out.append(message)
+                continue
+            if isinstance(audio_helper, str):
+                audio_helper = AudioHelper.from_spec(audio_helper) if audio_helper else None
+                owned_audio_helper = audio_helper
+            parts = []
+            for part in content:
+                kind = part.get("type") if isinstance(part, dict) else None
+                if kind not in ("input_audio", "audio_url", "audio"):
+                    parts.append(part)
+                    continue
+                if not audio_helper:
+                    raise UnsupportedInput(_AUDIO_HELPER_HINT)
+                data, fmt = _read_audio_part(part)
+                parts.append({"type": "text", "text": f"[Audio Transcript]: {audio_helper.transcribe(data, fmt)}"})
+            out.append({**message, "content": parts})
+        return out
+    finally:
+        if owned_audio_helper is not None:
+            owned_audio_helper.close()
+
+
+def _helper_base(url: str) -> str:
+    base = url.rstrip("/").removesuffix("/audio/transcriptions")
+    return base if base.endswith("/v1") else base + "/v1"
+
+
+def _helper_opener():
+    import urllib.request
+
+    # Operator-configured helper endpoints are contacted directly, never through an environment proxy.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _audio_multipart(fields: tuple[tuple[str, str], ...], data: bytes, fmt: str) -> tuple[bytes, str]:
+    boundary = "arcane-" + uuid.uuid4().hex
+    body = io.BytesIO()
+    for name, value in fields:
+        body.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+    body.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.{fmt}\"\r\n"
+               f"Content-Type: {_AUDIO_MIME.get(fmt, 'audio/' + fmt)}\r\n\r\n".encode())
+    body.write(data)
+    body.write(f"\r\n--{boundary}--\r\n".encode())
+    return body.getvalue(), f"multipart/form-data; boundary={boundary}"
+
+
+def _transcription_upload(body: bytes, content_type: str) -> tuple[bytes, str, str]:
+    """Parse MIME headers only, keeping the uploaded audio binary and the filename off disk."""
+    from email.message import Message
+    from email.parser import BytesHeaderParser
+
+    form = Message()
+    form["Content-Type"] = content_type
+    boundary = form.get_boundary()
+    if (form.get_content_type() != "multipart/form-data" or not boundary
+            or not re.fullmatch(r"[ -~]{1,70}", boundary)):
+        raise ChatRequestError("Expected multipart/form-data with a boundary")
+    delimiter = rb"(?:\A|\r\n)--" + re.escape(boundary.encode("ascii")) + rb"(--)?[ \t]*(?:\r\n|\Z)"
+    start = None
+    data = None
+    fmt = None
+    response_format = "json"
+    for marker in re.finditer(delimiter, body):
+        if start is not None:
+            end = marker.start()
+            split = body.find(b"\r\n\r\n", start, min(end, start + 16384))
+            if split < 0:
+                raise ChatRequestError("Malformed multipart headers")
+            headers = BytesHeaderParser().parsebytes(body[start:split])
+            name = headers.get_param("name", header="content-disposition")
+            if name == "file":
+                if data is not None:
+                    raise ChatRequestError("Expected a single file upload")
+                data = body[split + 4:end]
+                suffix = Path(headers.get_filename() or "").suffix.lower().lstrip(".")
+                fmt = (_AUDIO_SUBTYPES.get(suffix) or _AUDIO_SUBTYPES.get(headers.get_content_subtype())
+                       or _sniff_audio_format(data))
+            elif name == "response_format":
+                response_format = body[split + 4:end].decode("utf-8").strip()
+                if response_format not in ("json", "text", "verbose_json"):
+                    raise ChatRequestError("response_format must be json, text or verbose_json")
+        if marker.group(1):
+            break
+        start = marker.end()
+    else:
+        raise ChatRequestError("Missing multipart closing boundary")
+    if not data:
+        raise ChatRequestError("Expected a nonempty multipart 'file' upload")
+    if not fmt:
+        raise ChatRequestError("Unsupported audio format, expected " + ", ".join(_AUDIO_FORMATS))
+    return data, fmt, response_format
+
+
+class _AudioHelperUpstreamError(ChatRequestError):
+    """HTTP 502 for transcription uploads, retaining HTTP 400 for chat audio."""
+
+
+def _audio_request_error(exc: Exception) -> ChatRequestError:
+    import urllib.error
+
+    message = f"Audio helper request failed: {exc}"
+    if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
+        return ChatRequestError(message)
+    return _AudioHelperUpstreamError(message)
+
+
+def _transcript_text(raw: bytes, *, command_stdout: bool = False, require_json: bool = False) -> str:
+    text = raw.decode("utf-8-sig", errors="replace").strip()
+    try:
+        reply = json.loads(text)
+    except json.JSONDecodeError:
+        if require_json:
+            raise
+        return text
+    if isinstance(reply, dict) and "error" in reply:
+        raise _AudioHelperUpstreamError("Audio helper returned an error")
+    if command_stdout:  # A command's stdout is the transcript, even if it looks like a JSON value.
+        return text
+    if not isinstance(reply, dict) or not isinstance(reply.get("text"), str):
+        raise _AudioHelperUpstreamError("Audio helper returned no transcript")
+    return reply["text"].strip()
+
+
+def _whisper_inference(helper: str, data: bytes, fmt: str, timeout: float = 300.0) -> str:
+    """whisper.cpp ``whisper-server``: POST /inference (multipart file) -> {"text": "..."}."""
+    import urllib.request
+
+    base = _helper_base(helper).removesuffix("/v1")
+    body, ctype = _audio_multipart((("temperature", "0.0"), ("response_format", "json")), data, fmt)
+    request = urllib.request.Request(base + "/inference", data=body, headers={"Content-Type": ctype})
+    try:
+        with _helper_opener().open(request, timeout=timeout) as response:
+            raw = response.read(_AUDIO_BYTES)
+    except (OSError, http.client.HTTPException) as exc:
+        raise _audio_request_error(exc) from exc
+    return _transcript_text(raw)
+
+
+def _audio_helper_transcribe(helper: str, data: bytes, fmt: str, timeout: float = 300.0) -> str:
+    """OpenAI /v1/audio/transcriptions; a 404/405 there falls back to whisper-server's /inference."""
+    import urllib.error
+    import urllib.request
+
+    body, ctype = _audio_multipart((("model", "whisper-1"), ("response_format", "json")), data, fmt)
+    request = urllib.request.Request(_helper_base(helper) + "/audio/transcriptions", data=body,
+                                     headers={"Content-Type": ctype})
+    try:
+        with _helper_opener().open(request, timeout=timeout) as response:
+            raw = response.read(_AUDIO_BYTES)
+    except (OSError, http.client.HTTPException) as exc:
+        if isinstance(exc, urllib.error.HTTPError) and exc.code in (404, 405):
+            return _whisper_inference(helper, data, fmt, timeout=timeout)
+        raise _audio_request_error(exc) from exc
+    return _transcript_text(raw)
+
+
+_IMAGE_BYTES = 32 * 1024 * 1024
+_IMAGE_PIXELS = 16 * 1024 * 1024
+_SVG_BYTES = 4 * 1024 * 1024
+
+
+def _fetch_image(url: str) -> bytes:
+    """Fetch an uncredentialed public URL, pinning DNS results for each redirect hop."""
+    for _ in range(4):
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+            raise ChatRequestError("Expected a public HTTP(S) image URL without credentials")
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        addresses = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+        for _, _, _, _, address in addresses:
+            ip = ipaddress.ip_address(address[0])
+            if not ip.is_global or ip.is_multicast or ip.is_reserved:
+                raise ChatRequestError("Image URLs must resolve to public Internet addresses")
+        # Connect to the inspected numeric address. Never resolve the name
+        # a second time or delegate the request to a proxy.
+        last_error = None
+        for family, socktype, proto, _, address in addresses:
+            sock = socket.socket(family, socktype, proto)
+            try:
+                sock.settimeout(10)
+                sock.connect(address)
+                break
+            except OSError as exc:
+                last_error = exc
+                sock.close()
+        else:
+            raise ChatRequestError("Could not connect to the remote image host") from last_error
+        with sock, closing(http.client.HTTPConnection(parsed.hostname, port, timeout=10)) as conn:
+            conn.sock = (ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
+                         if parsed.scheme == "https" else sock)
+            path = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+            conn.request("GET", path, headers={"Accept": "image/*", "Connection": "close"})
+            with conn.getresponse() as response:
+                if response.status in (301, 302, 303, 307, 308) and response.getheader("Location"):
+                    url = urljoin(url, response.getheader("Location"))
+                    continue
+                if response.status != 200:
+                    raise ChatRequestError(f"Image server returned HTTP {response.status}")
+                return response.read(_IMAGE_BYTES + 1)
+    raise ChatRequestError("Too many redirects fetching the image")
+
+
+def _supports_local_image_open() -> bool:
+    return (os.open in os.supports_dir_fd and
+            all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")))
+
+
+def _read_local_image(name: str) -> bytes:
+    if not _supports_local_image_open():
+        raise ChatRequestError("Local image files are unsupported on this platform. Use an inline image data URL.")
+    root = Path(os.environ.get("ARCANE_IMAGE_ROOT", ".")).resolve()
+    path = (root / name).resolve()
+    if not path.is_relative_to(root):
+        raise ChatRequestError("Local image paths must be under ARCANE_IMAGE_ROOT (default: server working directory)")
+    parts = path.relative_to(root).parts
+    if not parts:
+        raise ChatRequestError("Image path must name a regular file")
+    # Pin each directory while opening its child. A concurrent symlink swap
+    # in a writable image directory must not escape the configured root.
+    with ExitStack() as stack:
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        directory = os.open(root, flags | os.O_DIRECTORY)
+        stack.callback(os.close, directory)
+        for part in parts[:-1]:
+            directory = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+            stack.callback(os.close, directory)
+        fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=directory)
+        stack.callback(os.close, fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ChatRequestError("Image path must name a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read(_IMAGE_BYTES + 1)
+
+
+def _resize_rgb_nearest(width: int, height: int, pixels: bytes, new_w: int, new_h: int) -> bytes:
+    """Stdlib-only nearest-neighbour downscale for the Pillow-less P6 path."""
+    out = bytearray()
+    cols = [(x * width // new_w) * 3 for x in range(new_w)]
+    for y in range(new_h):
+        row = (y * height // new_h) * width * 3
+        for col in cols:
+            out += pixels[row + col:row + col + 3]
+    return bytes(out)
+
+
+def _fit_side(width: int, height: int, max_side: int) -> tuple[int, int]:
+    scale = max_side / max(width, height)
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def _rasterize_svg(data: bytes, max_side: int = 2048):
+    """Render a self-contained UTF-8 SVG into a bounded white RGB canvas."""
+    from xml.etree import ElementTree
+    from PIL import Image
+
+    if len(data) > _SVG_BYTES:
+        raise ChatRequestError("SVG exceeds 4 MiB")
+    text = data.decode("utf-8-sig")
+    if re.search(r"<!\s*(?:ENTITY|DOCTYPE)|<\?xml-stylesheet|\x00", text, re.I):
+        raise ChatRequestError("SVG entities, document types and external stylesheets are not allowed")
+    # Give both XML readers the same UTF-8 document, regardless of a declared encoding.
+    text = re.sub(r"\A<\?xml\s+.*?\?>", "", text, count=1, flags=re.S)
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError as exc:
+        raise ChatRequestError("Invalid SVG document") from exc
+    if root.tag.rsplit("}", 1)[-1] != "svg":
+        raise ChatRequestError("Expected an SVG document")
+    # Inspect parsed values so character references and alternate namespace prefixes cannot hide a link.
+    external_css = re.compile(r"""@import|url\s*\((?!\s*['"]?#)""", re.I)
+    for node in root.iter():
+        tag = node.tag.rsplit("}", 1)[-1].lower()
+        if tag in {"script", "foreignobject"}:
+            raise ChatRequestError("SVG scripts and foreign objects are not allowed")
+        for name, value in node.items():
+            attr = name.rsplit("}", 1)[-1].lower()
+            if attr.startswith("on"):
+                raise ChatRequestError("SVG event handlers are not allowed")
+            # librsvg also interprets CSS escapes in presentation attributes such as fill.
+            if (attr == "base" or (attr == "href" and not value.strip().startswith("#"))
+                    or "\\" in value or external_css.search(value)):
+                raise ChatRequestError("External SVG references are not allowed")
+        if tag == "style":
+            css = "".join(node.itertext())
+            if external_css.search(css) or "\\" in css:
+                raise ChatRequestError("External SVG references are not allowed")
+
+    # Bound the decoder itself, before it allocates pixels. Use viewBox for scalable documents.
+    box = re.split(r"[\s,]+", root.get("viewBox", "").strip())
+    size = []
+    for i, key in enumerate(("width", "height")):
+        value = root.get(key, "").strip().removesuffix("px")
+        if not value or value.endswith("%"):
+            value = box[i + 2] if len(box) == 4 else "512"
+        length = float(value)
+        if not 0 < length < float("inf"):
+            raise ChatRequestError("Invalid SVG dimensions")
+        size.append(max(1, round(length)))
+    width, height = size
+    limit = min(2048, max_side)
+    if max(size) > limit:
+        width, height = _fit_side(width, height, limit)
+    data = text.encode("utf-8")
+    cmd = ["/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
+           "-f", "svg_pipe", "-frame_size", str(len(data)), "-c:v", "librsvg",
+           "-width", str(width), "-height", str(height), "-keep_ar", "0", "-i", "pipe:0",
+           "-frames:v", "1", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]
+    try:
+        pixels = subprocess.run(cmd, input=data, capture_output=True, timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ChatRequestError("Could not render SVG with ffmpeg/librsvg") from exc
+    if len(pixels) != width * height * 4:
+        raise ChatRequestError("Invalid SVG raster dimensions")
+    # librsvg's Cairo output is premultiplied. Undo that before applying the alpha mask.
+    layer = Image.frombytes("RGBa", (width, height), pixels).convert("RGBA")
+    rgb = Image.new("RGB", layer.size, "white")
+    rgb.paste(layer, mask=layer.getchannel("A"))
+    return rgb
+
+
+def _read_image(url: str, detail: str | None = None) -> tuple[int, int, bytes]:
+    """Decode a bounded raster to packed 8-bit RGB, with P6 support on stdlib-only installs.
+
+    ``detail`` (low | high | auto) caps the longest side per OpenAI image_url.detail; the
+    default comes from a ``_ImageSource`` URL, else the image is returned at native size.
+    """
+    if detail is None:
+        detail = getattr(url, "detail", None)
+    max_side = _DETAIL_MAX_SIDE.get(detail) if detail else None
+    try:
+        if url.startswith("data:"):
+            header, comma, body = url.partition(",")
+            header = header.lower()
+            svg = header.split(";", 1)[0] == "data:image/svg+xml"
+            if svg and comma:
+                if len(body) > 3 * _SVG_BYTES:
+                    raise ChatRequestError("SVG exceeds 4 MiB")
+                data = base64.b64decode(body, validate=True) if header.endswith(";base64") else unquote_to_bytes(body)
+            elif (not comma or not header.startswith("data:image/") or not header.endswith(";base64")
+                  or len(body) > 4 * ((_IMAGE_BYTES + 2) // 3)):
+                raise ChatRequestError("Expected a base64 image data URL of at most 32 MiB")
+            else:
+                data = base64.b64decode(body, validate=True)
+        else:
+            parsed = urlsplit(url)
+            svg = parsed.path.lower().endswith(".svg")
+            if parsed.scheme in ("http", "https"):
+                data = _fetch_image(url)
+            elif not parsed.scheme or (parsed.scheme == "file" and parsed.netloc in ("", "localhost")):
+                data = _read_local_image(url2pathname(parsed.path) if parsed.scheme else url)
+            else:
+                raise ChatRequestError("Expected an image data URL, HTTP(S) URL or local image file")
+        if len(data) > _IMAGE_BYTES:
+            raise ChatRequestError("Image exceeds 32 MiB")
+        try:
+            from PIL import Image
+        except ImportError:
+            header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255(?:\r\n|\s)", data)
+            if not header:
+                raise ChatRequestError("This image format requires Pillow, or supply an 8-bit P6 PPM")
+            width, height = map(int, header.groups())
+            pixels = data[header.end():]
+            if (width < 1 or height < 1 or width * height > _IMAGE_PIXELS
+                    or len(pixels) != width * height * 3):
+                raise ChatRequestError("Invalid PPM dimensions or pixel data")
+            if max_side and max(width, height) > max_side:
+                new_w, new_h = _fit_side(width, height, max_side)
+                return new_w, new_h, _resize_rgb_nearest(width, height, pixels, new_w, new_h)
+            return width, height, pixels
+        try:
+            if svg or data[:256].lstrip(b"\xef\xbb\xbf \r\n\t").startswith(b"<"):
+                rgb = _rasterize_svg(data, max_side or 2048)
+                return rgb.width, rgb.height, rgb.tobytes()
+            with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "PPM", "GIF", "BMP", "WEBP", "TIFF")) as image:
+                width, height = image.size
+                if width * height > _IMAGE_PIXELS:
+                    raise ChatRequestError("Image exceeds 16 megapixels")
+                rgb = image.convert("RGB")
+                if max_side and max(width, height) > max_side:
+                    rgb = rgb.resize(_fit_side(width, height, max_side), getattr(Image, "Resampling", Image).BICUBIC)
+                return rgb.width, rgb.height, rgb.tobytes()
+        except Image.DecompressionBombError as exc:
+            raise ChatRequestError("Image exceeds 16 megapixels") from exc
+    except ChatRequestError:
+        raise
+    except (OSError, ValueError, OverflowError, http.client.HTTPException) as exc:
+        raise ChatRequestError("Could not read or decode the image") from exc
+
+
+def _rgb_staging_dir() -> str:
+    """RAM-backed /dev/shm when writable, so a 6.2 MB 1080p RGB handoff never waits on disk."""
+    shm = "/dev/shm"
+    if os.path.isdir(shm) and os.access(shm, os.W_OK | os.X_OK):
+        return shm
+    return tempfile.gettempdir()
+
+
+_DECODE_WORKERS = 4
+
+
+def _resize_rgb(width: int, height: int, pixels: bytes, new_w: int, new_h: int) -> bytes:
+    try:
+        from PIL import Image
+    except ImportError:
+        return _resize_rgb_nearest(width, height, pixels, new_w, new_h)
+    image = Image.frombytes("RGB", (width, height), pixels)
+    return image.resize((new_w, new_h), getattr(Image, "Resampling", Image).BICUBIC).tobytes()
+
+
+def _uniform_video(frames: list[tuple[int, int, bytes]]) -> _DecodedVideo:
+    """Resize every frame to the first frame's (w, h) and concatenate RGB8 (n * w * h * 3 bytes)."""
+    if not frames:
+        raise ChatRequestError("A video needs at least one frame")
+    width, height = frames[0][0], frames[0][1]
+    # Join directly into immutable bytes instead of building a second full clip.
+    pixels = b"".join(
+        rgb if (w, h) == (width, height) else _resize_rgb(w, h, rgb, width, height)
+        for w, h, rgb in frames
+    )
+    return _DecodedVideo(len(frames), width, height, pixels)
+
+
+def _decode_source(source: Any) -> tuple[int, int, bytes] | _DecodedVideo:
+    if isinstance(source, _RGBFrame):
+        return source.width, source.height, bytes(source.pixels)
+    if isinstance(source, _VideoSource):
+        if source and isinstance(source[0], _RGBFrame):
+            # All views come from one fixed-size stream. Keep repeats as references.
+            return _DecodedVideo(len(source), source[0].width, source[0].height, tuple(f.pixels for f in source))
+        return _uniform_video([_read_image(frame) for frame in source])
+    return _read_image(source)
+
+
+def _decode_images(images: dict[str, _ImageSource | _RGBFrame | _VideoSource]
+                   ) -> dict[str, tuple[int, int, bytes] | _DecodedVideo]:
+    """Fetch, decode and resize every request image (and video frame) concurrently, before any GPU lock is taken."""
+    if not images:
+        return {}
+    keys = list(images)
+    if len(keys) == 1:
+        return {keys[0]: _decode_source(images[keys[0]])}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(_DECODE_WORKERS, len(keys))) as pool:
+        decoded = list(pool.map(lambda k: _decode_source(images[k]), keys))
+    return dict(zip(keys, decoded))
+
+
+def _stage_rgb_command(engine: Any, pixels: bytes | tuple[memoryview, ...], prefix: str,
+                       wire: Callable[[str], str]) -> list[bytes]:
+    # The engine opens this file itself. Keep its private pathname alive
+    # through @@IMG and unlink it even if the command or reply fails.
+    fd, name = tempfile.mkstemp(suffix=".rgb", prefix=prefix, dir=_rgb_staging_dir())
+    try:
+        with os.fdopen(fd, "wb") as rgb:
+            if isinstance(pixels, tuple):
+                rgb.writelines(pixels)
+            else:
+                rgb.write(pixels)
+        return _exchange_line(engine, wire(name).encode()).split()
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
+def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[int]:
+    """One native V temporal block: ``V <key> <n_frames> <w> <h> <concat_rgb_path>`` -> @@IMG rows."""
+    n_frames, width, height, pixels = video if isinstance(video, _DecodedVideo) else _decode_source(video)
+    digest = hashlib.sha256(f"video:{n_frames}:{width}x{height}:".encode())
+    for block in pixels if isinstance(pixels, tuple) else (pixels,):
+        digest.update(block)
+    key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
+    reply = _stage_rgb_command(engine, pixels, "arcane-vid-",
+                               lambda name: f"V {key} {n_frames} {width} {height} {name}\n")
+    if reply[:1] == [b"@@ERR"]:
+        raise ChatRequestError("Video encoder rejected the clip: " + b" ".join(reply[1:]).decode(errors="replace"))
+    return _picture_ids(engine, reply, key, "video")
+
+
+def _register_image(engine: Any, source: str | tuple[int, int, bytes]) -> list[int]:
+    if isinstance(source, (_DecodedVideo, _VideoSource)):
+        return _register_video(engine, source)
+    width, height, pixels = _read_image(source) if isinstance(source, str) else source
+    digest = hashlib.sha256(f"{width}x{height}:".encode())
+    digest.update(pixels)
+    key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
+    reply = _stage_rgb_command(engine, pixels, "arcane-img-", lambda name: f"I {key} {width} {height} {name}\n")
+    if reply[:1] == [b"@@ERR"]:
+        raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
+    return _picture_ids(engine, reply, key, "picture")
+
+
+def _picture_ids(engine: Any, reply: list[bytes], key: int, what: str) -> list[int]:
+    if len(reply) < 4 or reply[0] != b"@@IMG" or int(reply[1]) != key:
+        raise RuntimeError(f"Unexpected {what} encoder reply")
+    rows, first = map(int, reply[2:4])
+    if rows <= 0 or first < 0 or first + rows > 1 << 31:
+        raise RuntimeError(f"Invalid {what} token range")
+    if rows > engine.ctx:
+        raise ContextLengthExceeded(f"Encoded {what} exceeds the worker context")
+    return list(range(first, first + rows))
+
+
+def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int], *, framing: str | None = None) -> list[int]:
+    arch = getattr(engine, "arch", "")
+    if arch == "gemma4":
+        begin, finish = "<|image>", "<image|>"
+    elif arch in ("qwen35", "qwen35moe", "qwen4exp"):
+        begin, finish = "<|vision_start|>", "<|vision_end|>"
+    elif arch in ("lfm2", "lfm2moe", "lfm3", "muse-glimmer"):
+        # Both families wrap registered image rows in single-token delimiters.
+        begin, finish = "<|image_start|>", "<|image_end|>"
+    else:
+        return pic_ids
+    start = encode_chat_segments(tok, [(begin, True)], worker=engine, framing=framing)
+    end = encode_chat_segments(tok, [(finish, True)], worker=engine, framing=framing)
+    if len(start) != 1 or len(end) != 1:
+        if arch in ("lfm2", "lfm2moe", "lfm3"):
+            # A future LFM3 vocab without single-ID image delimiters takes the bare picture rows.
+            if len(pic_ids) > engine.ctx:
+                raise ContextLengthExceeded("Encoded picture exceeds the worker context")
+            return pic_ids
+        raise ChatRequestError(f"{arch} vision requires single-token {begin} and {finish} delimiters")
+    if len(pic_ids) + 2 > engine.ctx:
+        raise ContextLengthExceeded("Encoded picture with vision delimiters exceeds the worker context")
+    return start + pic_ids + end
+
+
+def _encode_image_segments(tok, segs, engine, images, *, framing: str | None = None):
+    marker_pattern = re.compile("(" + "|".join(map(re.escape, images)) + ")")
+    ids = []
+    seen = set()
+    for text, special in segs:
+        for fragment in marker_pattern.split(text):
+            if fragment in images:
+                ids.extend(_wrap_vision_ids(tok, engine, _register_image(engine, images[fragment]), framing=framing))
+                seen.add(fragment)
+            elif fragment:
+                ids.extend(encode_chat_segments(tok, [(fragment, special)], worker=engine, framing=framing))
+    if len(seen) != len(images):
+        raise ChatRequestError("The chat template did not preserve every image position")
+    return ids
+
+
+def _splice_native_markers(tok, ids, engine, markers, resolve):
+    """Replace internal placeholders in TC's encoded prompt, preserving adjacent model control IDs."""
+    for marker, value in markers.items():
+        pieces = [tok.piece_bytes(tid) for tid in ids]
+        raw = b"".join(pieces)
+        needle = marker.encode("utf-8")
+        pos = raw.find(needle)
+        if pos < 0 or raw.find(needle, pos + len(needle)) >= 0:
+            raise ChatRequestError("The native chat template did not preserve a unique placeholder")
+        offsets = [0]
+        for piece in pieces:
+            offsets.append(offsets[-1] + len(piece))
+        end = pos + len(needle)
+        left = bisect.bisect_right(offsets, pos) - 1
+        right = bisect.bisect_left(offsets, end)
+        # A BPE token may straddle a placeholder boundary. Recover just the
+        # surrounding literal bytes, including any split UTF-8 characters.
+        while left > 0 and raw[offsets[left]] & 0xc0 == 0x80:
+            left -= 1
+        while right < len(ids) and offsets[right] < len(raw) and raw[offsets[right]] & 0xc0 == 0x80:
+            right += 1
+        prefix = raw[offsets[left]:pos].decode("utf-8")
+        suffix = raw[end:offsets[right]].decode("utf-8")
+        before = encode_chat_segments(tok, [(prefix, False)], worker=engine)
+        after = encode_chat_segments(tok, [(suffix, False)], worker=engine)
+        ids[left:right] = before + resolve(value) + after
+    return ids
+
+
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer")
+
+
+def validate_draft_arch(draft: str, arch: str) -> None:
+    """--draft is the Inkling-2 or Muse DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8
+    nextn MTP GGUF (--spec 1..4) or the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot)."""
+    if draft and arch not in DRAFT_ARCHS:
+        raise ValueError(
+            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 DSpark drafter) requires an"
+            f" Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8 or DeepSeek-V4.1 model, but the engine loaded arch={arch!r}"
+            f" (use --dflash for Qwen4)"
+        )
+
+
+def spec_label(spec_kind: str, mtp: int, mtp_adaptive: bool = False, dflash_spec: int = 0) -> str:
+    """The mtp= field of the Ready line: the speculative method and its depth."""
+    if spec_kind == "dflash2":
+        return f"dflash2(k={dflash_spec})"
+    if spec_kind == "dspark":
+        return f"dspark(k={mtp})"
+    if spec_kind == "lookup":
+        return f"lookup(k={mtp})"
+    return f"{mtp}{'+adaptive' if mtp_adaptive else ''}"
+
+
+def fed_cached_tokens(fed: str, submitted_tokens: int) -> int | None:
+    """Old workers do not reuse prefixes. New workers report restored and evaluated rows."""
+    words = fed.split()
+    if len(words) < 4 or words[0] != "@@FED":
+        return None
+    counts: dict[str, int] = {}
+    for field in words[4:]:
+        name, sep, value = field.partition("=")
+        if name not in ("restored", "eval"):
+            continue
+        if not sep or name in counts or not value.isascii() or not value.isdecimal():
+            return None
+        # Counts cannot exceed the number of submitted tokens. Check length
+        # before int() so even an invalid oversized count leaves the pipe usable.
+        if len(value) > len(str(submitted_tokens)):
+            return None
+        counts[name] = int(value)
+    if not counts:
+        return None if any(x.partition("=")[0] == "restore_ms" for x in words[4:]) else 0
+    if (words[1] != str(submitted_tokens) or counts.keys() != {"restored", "eval"}
+            or counts["restored"] + counts["eval"] != submitted_tokens):
+        return None
+    return counts["restored"]
+
+
+@dataclass
+class _PrefillObserver:
+    """Preserve the one-argument callback contract. Only this request sees its F/G receipt."""
+    notify: Callable[[int | None], None]
+    receipt: tuple[bytes, int | None, list[bytes]] | None = None
+
+    def __call__(self, restored: int | None) -> None:
+        self.notify(restored)
+
+
+def _worker_ns(value: bytes) -> int:
+    """Worker prints milliseconds. Reject missing, non-finite and sub-ns measurements."""
+    if not re.fullmatch(rb"[0-9]{1,12}(?:\.[0-9]{1,6})?", value):
+        return 0
+    whole, _, frac = value.partition(b".")
+    return int(whole) * 1_000_000 + int(frac.ljust(6, b"0"))
+
+
+class WideMtpUnavailable(RuntimeError):
+    """The engine rejected WM before advancing any slot."""
+
+
+_BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
+
+
+# Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
+_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt")
+
+_PREFIX_CACHE_DEFAULT_BYTES = 536870912
+
+
+def _validate_prefix_cache(directory: str | None, budget: int | None) -> None:
+    if directory is not None:
+        if not directory.strip() or "\x00" in directory or (Path(directory).exists() and not Path(directory).is_dir()):
+            raise ValueError("--prefix-cache-dir needs a non-empty directory path")
+    if budget is not None:
+        if directory is None:
+            raise ValueError("--prefix-cache-max-bytes requires --prefix-cache-dir")
+        if type(budget) is not int or not 0 < budget < 2**64:
+            raise ValueError("--prefix-cache-max-bytes must be a positive unsigned 64-bit integer")
+
+
+def _session_id(value: Any) -> str:
+    if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)
+            or value.endswith(".lock")):
+        raise ChatRequestError("Invalid session id. Use 1–64 ASCII letters, digits, dots, underscores or "
+                               "hyphens, starting with a letter or digit and without a .lock suffix.")
+    return value
+
+
+def _health_capabilities(caps: dict[str, str]) -> dict[str, str | bool]:
+    out: dict[str, str | bool] = {**caps, **{name: caps.get(name) == "1" for name in _BOOLEAN_CAPABILITIES}}
+    for name in _OPTIONAL_BOOLEAN_CAPABILITIES:
+        if name in caps:
+            out[name] = caps[name] == "1"
+    return out
+
+
+def _exchange_line(worker: "EngineWorker", command: bytes) -> bytes:
+    """Own the shared engine pipes from the first command byte through its one-line reply."""
+    with worker.lock:
+        worker._write_all(command)
+        reply = worker._readline_bytes()
+        if reply.startswith(b"@@ERR"):
+            _check_request_error(reply)
+        return reply
+
+
+class WorkerError(RuntimeError):
+    """The engine rejected or failed a command independently of request validation."""
+
+
+class WorkerUnavailable(WorkerError):
+    """No healthy replica can accept this request."""
+
+
+class WorkerPipeError(WorkerError):
+    """A native engine pipe failed independently of the HTTP client socket."""
+
+
+class _StartupCancelled(BaseException):
+    """Unwind at a point where every launched child has a cleanup owner."""
+
+
+def _check_startup(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise _StartupCancelled()
+
+
+_DEFAULT_DRAIN_TIMEOUT = 30.0
+_DEFAULT_STALL_TIMEOUT = 300.0
+
+
+class EngineWorker:
+    recovery_resets = 0
+    has_g2 = False
+    supports_sampling = False
+    _sampling_active = False
+    supports_json_schema = False
+    supports_prefix_ckpt = False
+    _json_active = False
+    _json_command: bytes | None = None
+    broken = False
+    _drain_deadline: float | None = None
+    _drain_timeout = _DEFAULT_DRAIN_TIMEOUT
+    _stall_timeout: float | None = None
+    _reply_deadline: float | None = None
+    _startup_cancel: threading.Event | None = None
+    _pipe_readers: _PipeReaders | None = None
+    _pipe_writer: _PipeWriter | None = None
+    _pipe_tail: bytes | None = b""
+
+    def __init__(
+        self,
+        engine_bin: str,
+        on_card: str | None,
+        card: int,
+        cards: str,
+        gguf: str,
+        ctx: int,
+        kv: str,
+        mtp: int = -1,
+        slots: int = 1,
+        ple: str = "",
+        mtp_adaptive: bool = False,
+        mtp_tau: float | None = None,
+        mtp_tau_cum: float | None = None,
+        dflash: str = "",
+        dflash_spec: int | None = None,
+        mode: str = "lossless",
+        speed_topk: int | None = None,
+        speed_delta: float | None = None,
+        decode_wire: str | None = None,
+        p2p: str | None = None,
+        draft: str = "",
+        vision: str = "",
+        mtp_weights: str | None = None,
+        lookup: int | None = None,
+        startup_cancel: threading.Event | None = None,
+        prefix_cache_dir: str | None = None,
+        prefix_cache_max_bytes: int | None = None,
+        drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
+        embed_host: bool | None = None,
+        moe_host_gb: str | None = None,
+        xeh: str | None = None,
+        prefill_borrow: bool | None = None,
+        extra_env: Mapping[str, str] | None = None,
+        stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
+    ):
+        if not math.isfinite(stall_timeout) or stall_timeout <= 0:
+            raise ValueError("--stall-timeout must be finite and greater than zero")
+        if not math.isfinite(drain_timeout) or drain_timeout <= 0:
+            raise ValueError("--drain-timeout must be finite and greater than zero")
+        self._drain_timeout = drain_timeout
+        if mtp < -1 or mtp > 7:
+            raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
+        if slots < 1 or slots > 64:
+            raise ValueError(f"Invalid --slots {slots}; expected 1..64")
+        if mode not in ("lossless", "balanced", "speed"):
+            raise ValueError(f"Invalid --mode {mode!r}; expected lossless, balanced, or speed")
+        validate_decode_wire(decode_wire, mode)
+        validate_p2p_mode(p2p)
+        validate_dflash_args(dflash, dflash_spec, mtp, slots, mtp_weights)
+        spec_max = MUSE_DFLASH_SPEC_MAX if gguf_architecture(gguf) == "muse-glimmer" else 7
+        validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots, spec_max=spec_max)
+        validate_lookup_args(lookup, slots, dflash, draft, mtp)
+
+        card_spec = cards.strip() if cards.strip() else str(card)
+        card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
+        is_multi = len(card_list) > 1
+        extra: list[str] = []
+        _validate_prefix_cache(prefix_cache_dir, prefix_cache_max_bytes)
+        if prefix_cache_dir is not None:
+            extra.extend(["--prefix-cache-dir", prefix_cache_dir])
+        if prefix_cache_max_bytes is not None:
+            extra.extend(["--prefix-cache-max-bytes", str(prefix_cache_max_bytes)])
+        if ple:
+            extra.extend(["--ple", ple])
+        if mtp_weights:
+            extra.extend(["--mtp-weights", mtp_weights])
+        extra.extend(["--mode", mode])
+        if speed_topk is not None:
+            extra.extend(["--speed-topk", str(speed_topk)])
+        if speed_delta is not None:
+            extra.extend(["--speed-delta", str(speed_delta)])
+        if decode_wire is not None:
+            extra.extend(["--decode-wire", decode_wire])
+        if p2p is not None:
+            extra.extend(["--p2p", p2p])
+        extra.extend(_deepseek41_offload_args(embed_host, moe_host_gb, xeh, prefill_borrow))
+        if mtp >= 0:
+            extra.extend(["--mtp", str(mtp)])
+        if lookup is not None:
+            extra.extend(["--lookup", str(lookup)])
+        if mtp_adaptive:
+            extra.append("--mtp-adaptive")
+        if mtp_tau is not None:
+            extra.extend(["--mtp-tau", str(mtp_tau)])
+        if mtp_tau_cum is not None:
+            extra.extend(["--mtp-tau-cum", str(mtp_tau_cum)])
+        if slots > 1:
+            extra.extend(["--slots", str(slots)])
+        if dflash:
+            extra.extend(["--dflash", dflash, "--spec", str(7 if dflash_spec is None else dflash_spec)])
+        if draft:
+            extra.extend(["--draft", draft])
+            if dflash_spec is not None:
+                extra.extend(["--spec", str(dflash_spec)])
+        if vision:
+            extra.extend(["--vision", vision])
+
+        if on_card and Path(on_card).is_file():
+            if is_multi:
+                # on-card.sh sets ONEAPI_DEVICE_SELECTOR="level_zero:c0;level_zero:c1;...", exposing 0..k-1 inside
+                local_cards = ",".join(str(i) for i in range(len(card_list)))
+                cmd = [on_card, card_spec, engine_bin, "--model", gguf, "--cards", local_cards, "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
+            else:
+                # on-card.sh isolates ONEAPI_DEVICE_SELECTOR=level_zero:<card>, so device index inside is 0
+                cmd = [on_card, card_spec, engine_bin, "--model", gguf, "--card", "0", "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
+        else:
+            if is_multi:
+                cmd = [engine_bin, "--model", gguf, "--cards", card_spec, "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
+            else:
+                cmd = [engine_bin, "--model", gguf, "--card", card_spec, "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
+
+        proc_env = dict(os.environ)
+        if extra_env:
+            for k, v in extra_env.items():
+                proc_env.setdefault(k, v)
+        # Forward adaptive MTP hints via env too for graceful compatibility with Wave-4A builds
+        if mtp_adaptive:
+            proc_env.setdefault("B70_MTP_ADAPTIVE", "1")
+        if mtp_tau is not None:
+            proc_env.setdefault("B70_MTP_TAU", str(mtp_tau))
+        if mtp_tau_cum is not None:
+            proc_env.setdefault("B70_MTP_TAU_CUM", str(mtp_tau_cum))
+        if p2p is not None:
+            proc_env["B70_TP_P2P"] = "0" if p2p == "off" else "1"
+
+        self.cmd = cmd
+        self.model_path = gguf
+        self.card_spec = card_spec
+        self._rx_buf = bytearray()
+        self.lock = threading.Lock()
+        self.arch = "llama"
+        self.ctx = ctx
+        self.has_native_ctx = False
+        self.native_text_chat = ""
+        self.kv = kv
+        self.mode = mode
+        self.wire = "f32"
+        self.p2p = p2p
+        self.eos_id = -1
+        self.eot_id = -1
+        self.mtp = max(0, mtp)
+        self.wide_mtp = False
+        self.wide_df2_prefill_window = 0
+        self.mtp_adaptive = bool(mtp_adaptive)
+        self.mtp_tau = mtp_tau
+        self.mtp_tau_cum = mtp_tau_cum
+        self.slots = max(1, slots)
+        self.requested_tp = len(card_list) or 1
+        self.observed_tp: int | None = None
+        self.tp = self.requested_tp
+        self.dflash = dflash
+        self.draft = draft
+        self.vision = vision
+        self.dflash_spec = (7 if (dflash and dflash_spec is None) else (dflash_spec or 0)) if (dflash or draft) else 0
+        self.lookup = lookup
+        self.spec_kind = ("dflash2" if (dflash or draft)
+                          else ("lookup" if (lookup or 0) > 0 else ("mtp" if mtp > 0 else "none")))
+        # Compatibility fields can fall back to requested settings. Keep native evidence separate.
+        self.observed_spec_kind: str | None = None
+        self.observed_spec_depth: int | None = None
+        self.ep_p2p: str | None = None
+        self.has_native_tok = False
+        self.ready = False
+        self._startup_cancel = startup_cancel
+        _check_startup(startup_cancel)
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            env=proc_env,
+            text=False,
+            bufsize=0,
+        )
+        try:
+            assert self.proc.stdin and self.proc.stdout
+            self._in_fd = self.proc.stdin.fileno()
+            self._out_fd = self.proc.stdout.fileno()
+            self._wait_until_ready()
+            self._startup_cancel = None
+            if self.slots == 1:
+                # A long F can exceed the pipe capacity. A writable fd alone
+                # does not bound a blocking write of the entire command.
+                if os.name == "nt":
+                    self._pipe_writer = _PipeWriter(self._in_fd)
+                elif not _use_non_select_pipes() and isinstance(self.proc.stdin, io.FileIO):
+                    os.set_blocking(self._in_fd, False)
+                self._stall_timeout = stall_timeout
+        except BaseException:
+            # The replica pool cannot close a worker whose constructor failed.
+            try:
+                self.close()
+            except Exception as exc:
+                print(f"[universal_server] engine startup cleanup failed: {exc}", file=sys.stderr, flush=True)
+            raise
+
+    def _wait_until_ready(self) -> None:
+        self.capabilities: dict[str, str] = {}
+        while True:
+            raw_line = self._readline_bytes()
+            if not raw_line:
+                raise RuntimeError(f"b70_engine exited before @@READY (rc={self.proc.poll()})")
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            fields = line.split()
+            if fields and fields[0] == "@@CAP":
+                for field in fields[1:]:
+                    key, sep, value = field.partition("=")
+                    if key and sep:
+                        self.capabilities[key] = value
+                continue
+            if line.startswith("@@READY"):
+                self.supports_g2 = self.has_g2 = self.capabilities.get("g2") == "1"
+                self.supports_sampling = self.capabilities.get("sampling") == "1"
+                self.supports_json_schema = self.capabilities.get("json_schema") == "1"
+                self.supports_prefix_ckpt = self.capabilities.get("prefix_ckpt") == "1"
+                self.supports_vision = _vision_enabled(self)
+                self.supports_host_cache = self.capabilities.get("host_cache") == "1"
+                reported_wide_mtp = None
+                for tok in fields[1:]:
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        if k == "arch":
+                            self.arch = v
+                        elif k == "ctx":
+                            self.ctx = int(v)
+                            self.has_native_ctx = self.ctx > 0
+                        elif k == "kv":
+                            self.kv = v
+                        elif k == "mode":
+                            self.mode = v
+                        elif k == "wire":
+                            self.wire = v
+                        elif k == "eos":
+                            self.eos_id = int(v)
+                        elif k == "eot":
+                            self.eot_id = int(v)
+                        elif k == "mtp":
+                            self.mtp = int(v)
+                            # @@READY uses mtp= for the effective depth of either draft method.
+                            self.observed_spec_depth = self.mtp
+                            if self.draft and not self.dflash_spec:
+                                self.dflash_spec = self.mtp
+                        elif k == "mtp_adaptive":
+                            self.mtp_adaptive = v in ("1", "true", "True")
+                        elif k == "native_text_chat" and v in NATIVE_TEXT_CHAT_FAMILIES:
+                            self.native_text_chat = v
+                        elif k == "wide_mtp":
+                            reported_wide_mtp = v in ("1", "true", "True")
+                        elif k == "wide_df2_prefill_window":
+                            self.wide_df2_prefill_window = int(v)
+                        elif k == "slots":
+                            self.slots = int(v)
+                        elif k == "tp":
+                            self.observed_tp = self.tp = int(v)
+                        elif k == "tok":
+                            self.has_native_tok = (v == "1")
+                        elif k == "spec":
+                            self.spec_kind = v
+                            self.observed_spec_kind = v or None
+                        elif k == "ep_p2p" and v in ("auto", "1", "0", "require"):
+                            self.ep_p2p = v
+                # Wave-9D advertised the effective Qwen4 MTP depth before it had a
+                # separate WM capability field. An explicit capability takes precedence.
+                if reported_wide_mtp is None:
+                    reported_wide_mtp = (self.arch == "qwen4exp" and self.slots <= 8
+                                         and self.observed_spec_kind in (None, "mtp")
+                                         and 0 < (self.observed_spec_depth or 0) <= 3)
+                self.wide_mtp = self.slots > 1 and (self.mtp > 0 or bool(self.dflash)) and reported_wide_mtp
+                # Called via the class: duck-typed test pipes reuse this loop without the helper.
+                EngineWorker._require_lookup_support(self)
+                EngineWorker._require_muse_support(self)
+                if bdfs := self.capabilities.get("pci_bdfs"):
+                    print(f"[universal_server] cards={self.card_spec} pci_bdfs={bdfs}",
+                          file=sys.stderr, flush=True)
+                self.ready = True
+                break
+
+    def _require_muse_support(self) -> None:
+        """Confirm the requested Muse topology and companions before serving."""
+        if getattr(self, "arch", "") != "muse-glimmer":
+            return
+        if self.observed_tp != self.requested_tp:
+            raise RuntimeError(f"b70_engine did not confirm Muse card count "
+                               f"(@@READY reported tp={self.observed_tp!r}, requested {self.requested_tp}).")
+        if getattr(self, "vision", "") and self.capabilities.get("vision") != "1":
+            raise RuntimeError("b70_engine did not confirm Muse vision (@@CAP vision=1). "
+                               "Rebuild with Muse vision support or omit --vision.")
+        if not getattr(self, "draft", ""):
+            return
+        depth = self.observed_spec_depth
+        if self.observed_spec_kind == "dflash2" and depth and 1 <= depth <= 7 and depth == self.dflash_spec:
+            return
+        raise RuntimeError(
+            f"b70_engine did not confirm Muse DFlash-2 (@@READY reported "
+            f"spec={self.observed_spec_kind!r} mtp={depth!r}, requested {self.dflash_spec}). Rebuild the worker.")
+
+    def _require_lookup_support(self) -> None:
+        """Fail closed when --lookup K>0 was asked for but the engine never confirmed it.
+
+        Pre-Wave-16F b70_engine builds ignore an unknown --lookup and serve plain decode; the request must
+        not silently degrade. @@CAP advertises support; @@READY confirms the active mode and depth."""
+        want = getattr(self, "lookup", None)
+        if not want or want <= 0:
+            return
+        if self.observed_spec_kind == "lookup" and self.observed_spec_depth == want:
+            return
+        raise RuntimeError(
+            f"b70_engine did not confirm --lookup {want} (@@READY reported "
+            f"spec={self.observed_spec_kind!r} mtp={self.observed_spec_depth!r}); rebuild b70_engine with "
+            "prompt-lookup support or drop --lookup")
+
+    def _pipe_error(self, message: str) -> WorkerPipeError:
+        # A partial command or reply leaves the untagged pipe unsafe for reuse.
+        self.ready, self.broken = False, True
+        return WorkerPipeError(message)
+
+    def _retire_locked(self) -> None:
+        # Queued callers may already hold reservations. Close the untagged
+        # pipe before releasing the lock, even with supervisor exit disabled.
+        self.ready, self.broken = False, True
+        if getattr(self, "proc", None) is not None:
+            try:
+                self._close_locked(abort=True)
+            except Exception as cleanup:
+                print(f"[universal_server] ERROR failed to close retired worker ({type(cleanup).__name__})",
+                      file=sys.stderr, flush=True)
+
+    def _stalled(self, operation: str) -> WorkerPipeError:
+        print(f"[universal_server] ERROR engine {operation} stalled for {self._stall_timeout}s "
+              f"cards={self.card_spec} pid={self.proc.pid}, retiring worker", file=sys.stderr, flush=True)
+        self._retire_locked()
+        return WorkerPipeError(f"b70_engine {operation} timed out")
+
+    def _write_all(self, data: bytes) -> None:
+        if self.broken and data != b"Q\n":
+            raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
+        mv = memoryview(data)
+        total = 0
+        n = len(mv)
+        quit_deadline = getattr(self, "_quit_write_deadline", None) if data == b"Q\n" else None
+        deadline = quit_deadline if quit_deadline is not None else self._drain_deadline
+        if deadline is None and self._stall_timeout is not None:
+            deadline = time.monotonic() + self._stall_timeout
+        if self._pipe_writer is not None:
+            try:
+                self._pipe_writer.write(data, deadline)
+            except TimeoutError:
+                if quit_deadline is not None:
+                    raise TimeoutError("b70_engine quit write timed out") from None
+                if self._drain_deadline is not None:
+                    raise TimeoutError("Engine drain timed out") from None
+                raise self._stalled("stdin write") from None
+            except OSError as exc:
+                raise self._pipe_error("b70_engine stdin write failed") from exc
+            return
+        while total < n:
+            try:
+                try:
+                    written = os.write(self._in_fd, mv[total:])
+                except BlockingIOError:
+                    if deadline is None:
+                        raise
+                    with selectors.DefaultSelector() as sel:
+                        sel.register(self._in_fd, selectors.EVENT_WRITE)
+                        left = deadline - time.monotonic()
+                        if left > 0 and sel.select(left):
+                            continue
+                    if quit_deadline is not None:
+                        raise TimeoutError("b70_engine quit write timed out")
+                    if self._drain_deadline is not None:
+                        raise TimeoutError("Engine drain timed out")
+                    raise self._stalled("stdin write")
+            except TimeoutError:
+                raise
+            except OSError as exc:
+                raise self._pipe_error("b70_engine stdin write failed") from exc
+            if written <= 0:
+                raise self._pipe_error("b70_engine stdin closed")
+            total += written
+
+    def _read_threaded_pipe(self, size: int) -> bytes:
+        # Start lazily under the transaction lock (or during construction).
+        # Keep the same reader across startup, generation and recovery.
+        if self._pipe_readers is None:
+            self._pipe_readers = _PipeReaders()
+            self._pipe_readers.start(self._out_fd)
+        while True:
+            _check_startup(self._startup_cancel)
+            timeout = None
+            deadline = self._drain_deadline if self._drain_deadline is not None else self._reply_deadline
+            if deadline is not None:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    raise TimeoutError("Engine drain timed out")
+            if self._pipe_tail != b"":
+                break
+            if self._startup_cancel is not None:
+                timeout = min(0.2, timeout) if timeout is not None else 0.2
+            try:
+                _, chunk = self._pipe_readers.chunks.get(timeout=timeout)
+            except queue.Empty:
+                if self._startup_cancel is not None:
+                    continue
+                raise TimeoutError("Engine drain timed out") from None
+            _check_startup(self._startup_cancel)
+            if isinstance(chunk, Exception):
+                raise self._pipe_error("b70_engine stdout read failed") from chunk
+            self._pipe_tail = chunk
+            break
+        # EOF is sticky, including after a partial final startup line.
+        if self._pipe_tail is None:
+            return b""
+        data, self._pipe_tail = self._pipe_tail[:size], self._pipe_tail[size:]
+        return data
+
+    def _read_direct_pipe(self, size: int) -> bytes:
+        # A signal is delivered to the main thread, even when a replica is
+        # waiting for @@READY in a ThreadPoolExecutor thread.
+        if self._startup_cancel is not None:
+            with selectors.DefaultSelector() as sel:
+                sel.register(self._out_fd, selectors.EVENT_READ)
+                while not sel.select(0.2):
+                    _check_startup(self._startup_cancel)
+                _check_startup(self._startup_cancel)
+        deadline = self._drain_deadline if self._drain_deadline is not None else self._reply_deadline
+        if deadline is not None:
+            try:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(self._out_fd, selectors.EVENT_READ)
+                    left = deadline - time.monotonic()
+                    readable = left > 0 and sel.select(left)
+            except OSError as exc:
+                raise self._pipe_error("b70_engine stdout wait failed") from exc
+            if not readable:
+                raise TimeoutError("Engine drain timed out")
+        try:
+            return os.read(self._out_fd, size)
+        except OSError as exc:
+            raise self._pipe_error("b70_engine stdout read failed") from exc
+
+    def _read_pipe(self, size: int) -> bytes:
+        # A process-free caller can supply synchronous reads until it needs a timed wait.
+        timed = self._startup_cancel is not None or self._drain_deadline is not None
+        # #565: the HTTP thread holds the only transaction lock even before
+        # recovery. Time one complete reply, never the queue or the whole G.
+        if self._stall_timeout is not None and not timed and self._reply_deadline is None:
+            self._reply_deadline = time.monotonic() + self._stall_timeout
+        try:
+            if self._pipe_readers is not None or (_use_non_select_pipes() and (hasattr(self, "proc") or timed)):
+                chunk = self._read_threaded_pipe(size)
+            else:
+                chunk = self._read_direct_pipe(size)
+        except TimeoutError as exc:
+            if self._drain_deadline is not None or self._reply_deadline is None:
+                raise
+            raise self._stalled("stdout reply") from exc
+        if b"\n" in chunk:
+            self._reply_deadline = None
+        if not chunk:
+            if self._drain_deadline is not None:
+                raise EOFError("Engine terminated during drain")
+            # Startup reports the exit code itself. Once ready, even a partial
+            # final line (e.g. @@FED without a newline) is a lost reply.
+            if getattr(self, "ready", False):
+                raise self._pipe_error("b70_engine stdout closed")
+        return chunk
+
+    def _readline_bytes(self) -> bytes:
+        buf = self._rx_buf
+        # Long native tokenizer replies put every ID on one line. Do not
+        # rescan the prefix we already know has no newline after each read.
+        scanned = 0
+        while True:
+            nl = buf.find(b"\n", scanned)
+            if nl != -1:
+                line = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                return line
+            chunk = self._read_pipe(65536)
+            if not chunk:
+                if buf:
+                    line = bytes(buf)
+                    buf.clear()
+                    return line
+                return b""
+            scanned = len(buf)
+            buf.extend(chunk)
+
+    def _read_lines_batch(self) -> list[bytes]:
+        """Read at least one newline-terminated line, draining all lines currently in the OS pipe."""
+        buf = self._rx_buf
+        scanned = 0
+        while True:
+            nl = buf.rfind(b"\n", scanned)
+            if nl != -1:
+                block = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                return block.splitlines()
+            chunk = self._read_pipe(4096)
+            if not chunk:
+                if buf:
+                    rem = bytes(buf)
+                    buf.clear()
+                    return rem.splitlines()
+                return []
+            scanned = len(buf)
+            buf.extend(chunk)
+
+    def load_vocab_pieces(self) -> list[bytes]:
+        with self.lock:
+            self._write_all(b"V\n")
+            hdr = self._readline_bytes().decode("ascii", errors="replace").strip().split()
+            if not hdr or hdr[0] != "@@VOCAB":
+                raise RuntimeError(f"b70_engine native vocab dump failed: {hdr!r}")
+            n = int(hdr[1])
+            pieces = []
+            for tid in range(n):
+                line = self._readline_bytes()
+                # Blank lines encode empty special tokens. EOF is never a piece.
+                if not line.endswith(b"\n"):
+                    raise self._pipe_error(f"b70_engine native vocab truncated at piece {tid} of {n}")
+                pieces.append(bytes.fromhex(line.decode("ascii")))
+            return pieces
+
+    def encode_text(self, text: str, parse_special: bool = True) -> list[int]:
+        try:
+            hx = text.encode("utf-8").hex()
+        except UnicodeEncodeError as exc:
+            raise ChatRequestError("Text contains invalid Unicode surrogates") from exc
+        cmd = "E" if parse_special else "E0"
+        command = f"{cmd} {hx}\n".encode("ascii")
+        # Native tokenization shares R/F/G and W/WM stdin/stdout. Keep each
+        # command and reply atomic, but prepare the wire and unpack IDs off-lock.
+        reply = _exchange_line(self, command)
+        parts = reply.split()
+        if not parts or parts[0] != b"@@IDS":
+            raise WorkerError(f"b70_engine native encode failed: {reply!r}")
+        return [int(x) for x in parts[1:]]
+
+    def encode_texts(self, items: list[tuple[str, bool]]) -> list[list[int]]:
+        """Native E/E0 for several texts under one worker.lock hold (#130).
+
+        Each command's reply is read before the next command is written, exactly like encode_text, so a long
+        reply can never fill the stdout pipe while this side is still writing. All replies are read before any is
+        parsed, so a rejected piece cannot leave a reply behind for the next request."""
+        if not items:
+            return []
+        # Hex wires are prepared and replies parsed off-lock; only the pipe exchange is serialized.
+        try:
+            wires = [f"{'E' if special else 'E0'} {text.encode('utf-8').hex()}\n".encode("ascii")
+                     for text, special in items]
+        except UnicodeEncodeError as exc:
+            raise ChatRequestError("Text contains invalid Unicode surrogates") from exc
+        replies: list[bytes] = []
+        with self.lock:
+            for wire in wires:
+                self._write_all(wire)
+                replies.append(self._readline_bytes())
+        out = []
+        for reply in replies:
+            if not reply.endswith(b"\n"):
+                raise WorkerError(f"b70_engine native encode truncated: {reply!r}")
+            parts = reply.split()
+            if not parts or parts[0] != b"@@IDS":
+                raise WorkerError(f"b70_engine native encode failed: {reply!r}")
+            out.append([int(x) for x in parts[1:]])
+        return out
+
+    def encode_native_text_chat(
+        self, messages: list[dict[str, Any]], thinking: bool, helper: Any = None, *, effort: str | None = None
+    ) -> tuple[list[int], list[int]]:
+        can_think = self.native_text_chat in NATIVE_THINKING_FAMILIES
+        fields = ["TC", str(int(can_think and thinking))]
+        if self.native_text_chat == "muse-glimmer" and effort is not None:
+            if effort not in ("low", "medium", "high", "xhigh"):
+                raise ChatRequestError("Invalid Muse reasoning effort")
+            fields[1] = effort
+        roles = ("system", "user", "assistant")
+        if self.native_text_chat in ("minicpm5", "muse-glimmer"):
+            roles += ("developer",)
+        for message in messages:
+            if not isinstance(message, dict) or message.get("role") not in roles:
+                raise ChatRequestError("Native chat received an unsupported text turn role")
+            role = message["role"]
+            if message.get("tool_calls") or message.get("function_call") or message.get("tool_call_id"):
+                raise ChatRequestError("Structured tool call history is not supported by the native text-only chat endpoint")
+            content = message.get("content")
+            if isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                        parts.append(part["text"])
+                    else:
+                        raise ChatRequestError("Native chat only supports text content")
+                content = "".join(parts)
+            if content is None:
+                content = ""
+            if not isinstance(content, str):
+                raise ChatRequestError("Native chat only supports text content")
+            reasoning = message.get("reasoning_content")
+            if can_think and role == "assistant" and reasoning:
+                if not isinstance(reasoning, str):
+                    raise ChatRequestError("reasoning_content must be text")
+                if not content.startswith("<think>"):
+                    content = "<think>" + reasoning + "</think>" + content
+            try:
+                encoded_content = content.encode("utf-8").hex()
+            except UnicodeEncodeError as exc:
+                raise ChatRequestError("Native chat text contains invalid Unicode surrogates") from exc
+            fields.append(role + ":" + encoded_content)
+        command = (" ".join(fields) + "\n").encode("ascii")
+        if helper is not None and callable(getattr(helper, "encode_chat_wire", None)):
+            via_helper = helper.encode_chat_wire(command)
+            if via_helper is not None:
+                return via_helper
+        reply = _exchange_line(self, command)
+        parts = reply.split()
+        if len(parts) < 3 or parts[0] != b"@@CHAT":
+            raise WorkerError(f"b70_engine native text chat encode failed: {reply!r}")
+        stops = [] if parts[1] == b"-" else [int(t) for t in parts[1].split(b",")]
+        return [int(t) for t in parts[2:]], stops
+
+    def pc_command(self, verb: str, session_id: str = "") -> dict:
+        """One PC exchange. The caller owns self.lock across the entire transaction."""
+        if verb not in ("save", "load", "delete", "purge") or (verb == "purge" and session_id):
+            raise ChatRequestError("Expected save, load, delete or purge")
+        if self.broken:
+            raise WorkerUnavailable("Checkpoint worker unavailable")
+        args = [verb] if verb == "purge" else [verb, _session_id(session_id)]
+        self._write_all(("PC " + " ".join(args) + "\n").encode("ascii"))
+        reply = self._readline_bytes().strip()
+        _check_request_error(reply)
+        fields = reply.decode("utf-8", errors="replace").split()
+        result = {"action": verb, "ok": True}
+        if session_id:
+            result["id"] = session_id
+        try:
+            if verb == "load" and len(fields) == 3 and fields[0] == "@@PCMISS":
+                return {**result, "ok": False, "miss": fields[1], "ms": float(fields[2])}
+            if fields[:1 + len(args)] == ["@@PCOK", *args]:
+                for field in fields[1 + len(args):]:
+                    key, value = field.split("=", 1)
+                    if key in ("positions", "bytes", "evicted", "removed", "ms"):
+                        result[key] = float(value) if key == "ms" else int(value)
+                return result
+        except ValueError as exc:
+            raise WorkerError("Malformed checkpoint reply") from exc
+        raise WorkerError(f"Checkpoint command failed: {reply.decode('utf-8', errors='replace')}")
+
+    def reset(self) -> None:
+        """Clear all sequences and restore unconstrained greedy decoding for wide slots."""
+        with self.lock:
+            self._reset_locked()
+
+    def _reset_locked(self) -> None:
+        self._write_all(b"R\n")
+        reply = self._readline_bytes().strip()
+        if reply != b"@@OK":
+            raise WorkerError(f"b70_engine reset failed: {reply!r}")
+        self._set_json_locked(None)
+        self._set_sampling_locked(None)
+
+    def _set_json_locked(self, command: bytes | None) -> None:
+        # R rewinds the JSON cursor but retains the compiled schema and its stop IDs.
+        if command == self._json_command and self._json_active == (command is not None):
+            return
+        # A rejected change may have left the previous constraint installed. Do
+        # not reuse its cached command or let text/wide decoding skip J reset.
+        self._json_active, self._json_command = True, None
+        self._write_all(command or b"J reset\n")
+        reply = self._readline_bytes().strip()
+        if reply != b"@@OK":
+            if command is not None and reply.startswith(b"@@ERR"):
+                raise ChatRequestError(reply.decode("utf-8", errors="replace"))
+            raise WorkerError(f"b70_engine structured output configuration failed: {reply!r}")
+        self._json_active, self._json_command = command is not None, command
+
+    def _set_sampling_locked(self, command: bytes | None) -> None:
+        if self.supports_sampling and (command is not None or self._sampling_active):
+            # An error reply might have partially applied a change. Retry the reset
+            # before any subsequent greedy request in that case.
+            self._sampling_active = True
+            self._write_all(command or b"S reset\n")
+            reply = self._readline_bytes().strip()
+            if reply != b"@@OK":
+                _check_request_error(reply)
+                raise WorkerError(f"b70_engine sampling configuration failed: {reply!r}")
+            self._sampling_active = command is not None
+
+    def _recover_request(self, *, f_pending: bool = False, g_pending: bool = False,
+                         batch: list[bytes] | None = None, remaining_tokens: int = 0) -> None:
+        """Drain outstanding replies and reset a failed single-slot transaction under lock."""
+        self._drain_deadline = time.monotonic() + self._drain_timeout
+        try:
+            if f_pending and not self._readline_bytes():
+                raise EOFError("Missing prefill reply")
+            # A callback can fail in a batch that already includes the terminal line.
+            while g_pending and not any(line.startswith((b"@@DONE", b"@@ERR")) for line in batch or ()):
+                if time.monotonic() >= self._drain_deadline:
+                    raise TimeoutError("Engine drain timed out")
+                batch = self._read_lines_batch()
+                if not batch:
+                    raise EOFError("Missing generation reply")
+                # G/G2 has no interrupt command. A healthy long generation
+                # can outlast the drain interval after a client disconnect.
+                # Only complete tokens within the request budget buy time.
+                progress = sum(line.startswith(b"@@TOK ") and line[6:].isdigit() for line in batch)
+                if 0 < progress <= remaining_tokens:
+                    remaining_tokens -= progress
+                    self._drain_deadline = time.monotonic() + self._drain_timeout
+            # The wide scheduler owns its own reset. For one slot, finish R
+            # under the same lock and deadline, before even a queued E/TC.
+            if getattr(self, "slots", 1) == 1:
+                self._reset_locked()
+                self.recovery_resets += 1
+        except Exception as exc:
+            # Preserve the original callback/request error. Never hand a partial reply to another client.
+            print(f"[universal_server] ERROR engine drain failed ({type(exc).__name__}), worker needs restart",
+                  file=sys.stderr, flush=True)
+            self._retire_locked()
+        finally:
+            self._drain_deadline = None
+
+    def hint_wide_prefill_end(self, slot: int, end: int) -> None:
+        """Let the DFlash-2 graph skip prompt taps older than its attention window."""
+        reply = _exchange_line(self, f"O wide_prefill_end_{slot} {end}\n".encode("ascii")).strip()
+        if reply != b"@@OK":
+            raise WorkerError(f"Unexpected wide prefill hint reply: {reply!r}")
+
+    def wide_step(self, slot_pos_toks: list[tuple[int, int, int]]) -> list[int]:
+        if not slot_pos_toks:
+            return []
+        tup_s = " ".join(f"{s}:{p}:{t}" for s, p, t in slot_pos_toks)
+        reply = _exchange_line(self, f"W {len(slot_pos_toks)} {tup_s}\n".encode("ascii"))
+        line = reply.decode("ascii", errors="replace").strip()
+        if not line.startswith("@@WTOK"):
+            raise WorkerError(f"Unexpected wide-batch reply: {line!r}")
+        parts = line.split()[1:]
+        if len(parts) < len(slot_pos_toks):
+            raise WorkerError(f"Truncated wide-batch reply (expected {len(slot_pos_toks)} toks): {line!r}")
+        # Trailing field is elapsed ms
+        return [int(x) for x in parts[: len(slot_pos_toks)]]
+
+    def wide_step_masked(self, entries: list[tuple[int, int, int, int]]) -> list[int]:
+        """WN (Wave-14A #128 arm A): slot:pos:tok:need rows; a row with need 0 may come back as -1."""
+        if not entries:
+            return []
+        args = " ".join(f"{slot}:{pos}:{tok}:{int(bool(need))}" for slot, pos, tok, need in entries)
+        reply = _exchange_line(self, f"WN {len(entries)} {args}\n".encode("ascii"))
+        line = reply.decode("ascii", errors="replace").strip()
+        fields = line.split()
+        if len(fields) != 3 or fields[0] != "@@WOK":
+            raise WorkerError(f"Unexpected masked wide-batch reply: {line!r}")
+        try:
+            float(fields[2])  # elapsed milliseconds
+            tokens = [int(t) for t in fields[1].split(",")]
+        except ValueError as exc:
+            raise WorkerError(f"Malformed masked wide-batch reply: {line!r}") from exc
+        if len(tokens) != len(entries) or any(
+                tok < -1 or (need and tok < 0) for tok, (_, _, _, need) in zip(tokens, entries)):
+            raise WorkerError(f"Invalid masked wide-batch reply: {line!r}")
+        return tokens
+
+    def wide_chunk_step(self, slot: int, pos0: int, tokens: list[int], need: bool) -> int:
+        """WC (Wave-14A #128 arm B): contiguous prompt rows [pos0, pos0 + n) of one slot; -1 unless need."""
+        if not tokens:
+            raise ValueError("WC needs at least one token")
+        toks = ",".join(str(int(t)) for t in tokens)
+        reply = _exchange_line(self, f"WC {slot} {pos0} {int(bool(need))} {toks}\n".encode("ascii"))
+        line = reply.decode("ascii", errors="replace").strip()
+        fields = line.split()
+        if len(fields) != 3 or fields[0] != "@@WCOK":
+            raise WorkerError(f"Unexpected slot-chunk reply: {line!r}")
+        try:
+            next_tok = int(fields[1])
+            float(fields[2])  # elapsed milliseconds
+        except ValueError as exc:
+            raise WorkerError(f"Malformed slot-chunk reply: {line!r}") from exc
+        if next_tok < -1 or (need and next_tok < 0):
+            raise WorkerError(f"Invalid slot-chunk reply: {line!r}")
+        return next_tok
+
+    def wide_restore_prefix(self, slot: int, tokens: list[int], lcp_hint: int = 0) -> tuple[int, int]:
+        """WR (Wave-25C): restore a wide slot's longest cached prefix and arm LCP checkpointing."""
+        if len(tokens) < 2:
+            raise ValueError("WR needs at least two tokens")
+        toks = ",".join(str(int(t)) for t in tokens)
+        hint = max(0, int(lcp_hint))
+        reply = _exchange_line(self, f"WR {slot} {hint} {toks}\n".encode("ascii"))
+        line = reply.decode("ascii", errors="replace").strip()
+        fields = line.split()
+        if len(fields) != 4 or fields[0] != "@@WROK":
+            raise WorkerError(f"Unexpected wide-restore reply: {line!r}")
+        try:
+            restored = int(fields[1])
+            lcp_target = int(fields[2])
+            elapsed_ms = float(fields[3])
+        except ValueError as exc:
+            raise WorkerError(f"Malformed wide-restore reply: {line!r}") from exc
+        if (not math.isfinite(elapsed_ms) or elapsed_ms < 0.0
+                or restored < 0 or restored >= len(tokens)
+                or lcp_target < 0 or lcp_target >= len(tokens)
+                or (lcp_target > 0 and lcp_target <= restored)):
+            raise WorkerError(f"Invalid wide-restore reply: {line!r}")
+        return restored, lcp_target
+
+    def wide_mtp_step(self, entries: list[tuple[int, int, int, int]]) -> list[list[int]]:
+        if not entries:
+            return []
+        args = " ".join(f"{slot}:{pos}:{tok}:{cap}" for slot, pos, tok, cap in entries)
+        reply = _exchange_line(self, f"WM {len(entries)} {args}\n".encode("ascii"))
+        line = reply.decode("ascii", errors="replace").strip()
+        if line in ("@@ERR no_wide_mtp", "@@ERR unknown_cmd"):
+            self.wide_mtp = False
+            raise WideMtpUnavailable(line)
+        fields = line.split()
+        if len(fields) != len(entries) + 2 or fields[0] != "@@WMTOK":
+            raise WorkerError(f"Unexpected wide MTP reply: {line!r}")
+        try:
+            float(fields[-1])  # elapsed milliseconds
+            rows = [[int(t) for t in field.split(",")] for field in fields[1:-1]]
+        except ValueError as exc:
+            raise WorkerError(f"Malformed wide MTP reply: {line!r}") from exc
+        if any(len(row) > cap or min(row) < 0 for row, (_, _, _, cap) in zip(rows, entries)):
+            raise WorkerError(f"Invalid wide MTP token row: {line!r}")
+        return rows
+
+    def generate_with_reason(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        stop_ids: list[int],
+        on_token: Callable[[int], None],
+        on_flush: Callable[[], None] | None = None,
+        on_prefill: Callable[[int | None], None] | None = None,
+        sampling: bytes | None = None,
+        json_cmd: bytes | None = None,
+        cancel_event: threading.Event | None = None,
+        session_id: str = "",
+    ) -> tuple[int, str]:
+        if not 0 <= max_tokens <= _MAX_GENERATION_TOKENS:
+            raise ChatRequestError(f"max_tokens must be between 0 and {_MAX_GENERATION_TOKENS}")
+        room = _generation_room(self, len(prompt_ids))
+        if room is not None:
+            max_tokens = min(max_tokens, room)
+        if max_tokens == 0 and json_cmd is None:
+            return 0, "length"
+        if not prompt_ids:
+            prompt_ids = [0]
+        stop_s = " ".join(str(s) for s in stop_ids)
+        if json_cmd is not None:
+            if not self.supports_json_schema:
+                raise ChatRequestError("JSON constrained decoding is not supported by this worker (json_schema=0)")
+            # Use the final G/G2 list, including any scheduler deduplication.
+            if stop_s:
+                json_cmd += b" stops=" + stop_s.replace(" ", ",").encode("ascii")
+            json_cmd += b"\n"
+        # Pipeline R + F + G in ONE single pipe write (zero intermediate IPC round-trips before TTFT!).
+        req_wire = (
+            "R\nF "
+            + " ".join(str(t) for t in prompt_ids)
+            + f"\n{'G2' if self.has_g2 else 'G'} {max_tokens}"
+            + (f" {stop_s}" if stop_s else "")
+            + "\n"
+        ).encode("ascii")
+        # The engine has one untagged reply stream. Keep this entire R/F/G
+        # transaction together through DONE so another request's E or TC
+        # cannot consume its replies.
+        with self.lock:
+            # Native tokenization and earlier generations can outlive the
+            # waiting client. Check once before committing any R/F/G bytes.
+            if isinstance(cancel_event, _StreamCancel):
+                cancel_event.poll_client()
+            if cancel_event is not None and cancel_event.is_set():
+                raise concurrent.futures.CancelledError()
+            if self.broken:
+                raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
+            # Acknowledge engine-wide changes after R and before submitting F/G.
+            configure = (bool(session_id) or json_cmd is not None or self._json_active or
+                         (self.supports_sampling and (sampling is not None or self._sampling_active)))
+            self._write_all(b"R\n" if configure else req_wire)
+            ok = self._readline_bytes().decode("ascii", errors="replace").strip()
+            if ok != "@@OK":
+                self._recover_request(f_pending=not configure, g_pending=not configure)
+                raise WorkerError(f"b70_engine reset failed: {ok!r}")
+            if configure:
+                try:
+                    self._set_json_locked(json_cmd)
+                    if max_tokens == 0:
+                        return 0, "length"  # Validate the schema even for a zero-token request.
+                    self._set_sampling_locked(sampling)
+                    if session_id:
+                        # R and J both disarm a staged file. Only F can confirm reuse.
+                        self.pc_command("load", session_id)
+                except Exception:
+                    if not self.broken:
+                        self._recover_request()
+                    raise
+                self._write_all(req_wire[2:])
+            fed = self._readline_bytes().strip()
+            if not fed.startswith(b"@@FED"):
+                self._recover_request(g_pending=True)
+                _check_request_error(fed)
+                raise WorkerError(f"Unexpected prefill reply: {fed!r}")
+
+            gen_n = 0
+            first_id = None
+            saw_eos = False
+            context_limit = False
+            json_incomplete = False
+            done = False
+            lines = []
+            try:
+                if on_prefill is not None:
+                    on_prefill(fed_cached_tokens(fed.decode("ascii", errors="replace"), len(prompt_ids)))
+                while not done:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise concurrent.futures.CancelledError()
+                    lines = self._read_lines_batch()
+                    if not lines:
+                        raise self._pipe_error("b70_engine stdout closed during generation")
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise concurrent.futures.CancelledError()
+                    batch_emitted = False
+                    for raw in lines:
+                        if raw.startswith(b"@@TOK "):
+                            tid = int(raw[6:])
+                            if not gen_n:
+                                first_id = tid
+                            gen_n += 1
+                            on_token(tid)
+                            batch_emitted = True
+                        elif raw.startswith(b"@@EOS"):
+                            saw_eos = True
+                        elif raw.startswith(b"@@DONE"):
+                            fields = raw.split()
+                            if isinstance(on_prefill, _PrefillObserver):
+                                on_prefill.receipt = fed, first_id, fields
+                            context_limit = self.has_g2 and b"reason=context" in fields
+                            json_incomplete = json_cmd is not None and b"json_complete=0" in fields
+                            done = True
+                            break
+                        elif raw.startswith(b"@@ERR"):
+                            _check_request_error(raw)
+                            raise WorkerError(raw.decode("utf-8", errors="replace"))
+                    if batch_emitted and on_flush is not None:
+                        on_flush()
+                if session_id:
+                    try:
+                        if cancel_event is None or not cancel_event.is_set():
+                            self.pc_command("save", session_id)
+                    except ChatRequestError:
+                        # 1-token turns (cur_pos < 2), entries > --prefix-cache-max-bytes, or runtime
+                        # mode blocks skip opportunistic session caching without failing the reply.
+                        pass
+                    finally:
+                        self._reset_locked()
+            except BaseException:
+                if not self.broken:
+                    self._recover_request(g_pending=True, batch=lines, remaining_tokens=max_tokens - gen_n)
+                raise
+            if session_id and cancel_event is not None and cancel_event.is_set():
+                raise concurrent.futures.CancelledError()
+            truncated = json_incomplete or (not saw_eos and (context_limit or gen_n >= max_tokens))
+            return gen_n, "length" if truncated else "stop"
+
+    def generate(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        stop_ids: list[int],
+        on_token: Callable[[int], None],
+    ) -> int:
+        gen_n, _ = self.generate_with_reason(prompt_ids, max_tokens, stop_ids, on_token)
+        return gen_n
+
+    def close(self) -> None:
+        # The pipe is untagged. Let the current transaction consume DONE before
+        # sending Q, and prevent queued callers from using recycled descriptors.
+        with self.lock:
+            # A failed drain may have closed the pipes even if wait timed out.
+            abort = self.broken
+            self.ready, self.broken = False, True
+            self._close_locked(abort=abort)
+
+    def _close_locked(self, *, abort: bool = False) -> None:
+        try:
+            if self.proc.poll() is None:
+                cancelled = (self._pipe_readers is not None and self._startup_cancel is not None
+                             and self._startup_cancel.is_set())
+                if not (abort or cancelled):
+                    try:
+                        quit_timeout = max(5.0, float(os.environ.get("B70_WORKER_QUIT_TIMEOUT") or 20.0))
+                        quit_write_budget = (
+                            min(quit_timeout, self._stall_timeout)
+                            if self._stall_timeout is not None
+                            else quit_timeout
+                        )
+                        self._quit_write_deadline = time.monotonic() + quit_write_budget
+                        try:
+                            self._write_all(b"Q\n")
+                        finally:
+                            self._quit_write_deadline = None
+                        self.proc.wait(timeout=quit_timeout)
+                        return
+                    except Exception:
+                        pass
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=3)
+        finally:
+            if self._pipe_writer is not None:
+                self._pipe_writer.close()
+            if self._pipe_readers is not None:
+                # A failed terminate/wait can leave a reader blocked in os.read.
+                # Only join after reaping, or we'd hold the transaction lock forever.
+                if self.proc.returncode is None:
+                    self._pipe_readers.stopping.set()
+                else:
+                    self._pipe_readers.close()
+            for pipe in (self.proc.stdin, self.proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+
+
+class _StreamCancel(threading.Event):
+    """Check the fully read HTTP request for EOF without consuming any bytes."""
+
+    def __init__(self, client: socket.socket, server: Any = None, *, allow_half_close: bool = False):
+        super().__init__()
+        self.client = client
+        self.server = server
+        self.allow_half_close = allow_half_close
+        self.disconnected = False
+
+    def poll_client(self) -> None:
+        # #609: a client that sent Content-Length bytes and called SHUT_WR has a read-side
+        # EOF (POLLIN/POLLRDHUP) but still expects the HTTP response. Only single-slot
+        # HTTP opts into half-close tolerance; wide slots, speech and live keep treating
+        # clean EOF as a disconnect. Full closes surface as POLLERR/POLLHUP (AF_UNIX close
+        # or TCP RST), nonzero SO_ERROR, OSError, or the HTTP write path itself.
+        try:
+            if self.allow_half_close and hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(
+                    self.client,
+                    select.POLLIN | select.POLLERR | select.POLLHUP
+                    | select.POLLNVAL | getattr(select, "POLLRDHUP", 0),
                 )
-                self.addCleanup(worker.close)
-                pool = server.ReplicaPool([server.ReplicaWorker(0, worker.card_spec, worker, None)])
-                handler = server.make_http_handler(pool, self.tok, "native", "mock", [worker.card_spec], 0)
-                httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-                self.addCleanup(httpd.server_close)
-                t = threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True)
-                t.start()
-                self.addCleanup(t.join, 2)
-                self.addCleanup(httpd.shutdown)
-                with contextlib.closing(http.client.HTTPConnection(*httpd.server_address, timeout=5)) as conn:
-                    conn.request("GET", "/health")
-                    resp = conn.getresponse()
-                    raw = resp.read()
-                self.assertEqual(resp.status, 200, raw)
-                return json.loads(raw)
+                events = poller.poll(0)
+                flags = events[0][1] if events else 0
+                if not flags & (select.POLLERR | select.POLLNVAL | select.POLLHUP):
+                    if not flags & select.POLLIN or self.client.recv(1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)):
+                        return
+                    if self.client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                        return
+            elif self.allow_half_close:
+                # Windows has no select.poll. The exceptional fd set can also mean
+                # TCP urgent data, not a disconnect. Check SO_ERROR before treating
+                # exceptional readiness as failure, and only peek on normal readability.
+                # A clean EOF still permits SHUT_WR; writes detect full graceful closes.
+                r, _, x = select.select([self.client], [], [self.client], 0)
+                if x and self.client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                    pass  # Confirmed socket failure.
+                elif not r or self.client.recv(1, socket.MSG_PEEK):
+                    return
+                elif self.client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                    return
+            elif not select.select([self.client], [], [], 0)[0] or self.client.recv(1, socket.MSG_PEEK):
+                return
+        except BlockingIOError:
+            return
+        except ValueError:
+            return  # High descriptor numbers can exceed select's range.
+        except OSError:
+            pass
+        if getattr(self.server, "closing_clients", False):
+            return  # server_close uses SHUT_RD while active replies finish.
+        self.disconnected = True
+        self.set()
 
-        # 1. Omitted override -> p2p='auto', requested_ep_p2p='auto'
-        h = run_case("deepseek41")
-        self.assertEqual((h["p2p"], h["requested_ep_p2p"]), ("auto", "auto"))
-        # 2. Explicit CLI --p2p off / auto (auto overrides B70_DSV41_EP_P2P=off just like b70_engine)
-        h_off = run_case("deepseek41", p2p_arg="off")
-        self.assertEqual((h_off["p2p"], h_off["requested_ep_p2p"]), ("off", "0"))
-        h_auto = run_case("deepseek41", p2p_arg="auto", env_patch={"B70_DSV41_EP_P2P": "off"})
-        self.assertEqual((h_auto["p2p"], h_auto["requested_ep_p2p"]), ("auto", "auto"))
-        # 3. Generic global B70_TP_P2P=0 -> worker gets B70_TP_P2P=0, health reports p2p='off'
-        h_tp0 = run_case("deepseek41", env_patch={"B70_TP_P2P": "0"})
-        self.assertEqual((h_tp0["p2p"], h_tp0["requested_ep_p2p"]), ("off", "0"))
-        # 4. Inherited B70_DSV41_EP_P2P=auto|1|0|off|require without --p2p (p2p stays auto)
-        for env_val, want in (("auto", "auto"), ("1", "1"), ("0", "0"), ("off", "0"), ("require", "require")):
-            with self.subTest(env_val=env_val):
-                h_env = run_case("deepseek41", env_patch={"B70_DSV41_EP_P2P": env_val})
-                self.assertEqual((h_env["p2p"], h_env["requested_ep_p2p"]), ("auto", want))
-        # 5. Older DeepSeek worker without ep_p2p= in @@READY -> requested_ep_p2p is None
-        h_old = run_case("deepseek41", emit_ep=False)
-        self.assertIn("requested_ep_p2p", h_old)
-        self.assertEqual((h_old["p2p"], h_old["requested_ep_p2p"]), ("auto", None))
-        # 6. Non-DeepSeek architecture -> requested_ep_p2p omitted completely
-        for arch in ("qwen4exp", "llama"):
-            h_other = run_case(arch, emit_ep=False, p2p_arg="off")
-            self.assertNotIn("requested_ep_p2p", h_other)
+    def watch_speech(self, upstream: socket.socket) -> None:
+        # The helper can be silent between sentences. Wake the blocking read
+        # without waiting for another PCM chunk or draining the rest.
+        while not self.wait(0.05):
+            self.poll_client()
+            if self.disconnected:
+                with suppress(OSError):
+                    upstream.shutdown(socket.SHUT_RDWR)
+                return
+
+
+@dataclass(eq=False)
+class _BatchRequest:
+    prompt_ids: list[int]
+    max_tokens: int
+    stop_ids: set[int]
+    sampling: bytes | None = None
+    requires_f: bool = False
+    json_cmd: bytes | None = None
+    out_queue: "queue.Queue[tuple[str, Any]]" = field(default_factory=queue.Queue)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    slot: int = -1
+    pos: int = 0
+    prompt_idx: int = 0
+    cur_tok: int = -1
+    gen_count: int = 0
+    phase: str = "prefill"
+    observer: _PrefillObserver | None = None
+    wr_checked: bool = False
+    lcp_target: int = 0
+    restored_tokens: int = 0
+
+
+class ContinuousBatchScheduler:
+    """Advance prompt and single-token rows with W and eligible speculative decode rows with WM."""
+
+    _MAX_ADMISSION_BYPASSES = 7
+    _SHORT_PROMPT = 128
+    _LONG_PROMPT = 256
+    _BURST_LCP_MIN_PREFIX = 64
+    _BURST_LCP_MIN_TAIL = 16
+    _BURST_LCP_MAX_PEERS = 32
+    _MAX_LEADER_STREAK = 32
+
+    def __init__(self, worker: EngineWorker) -> None:
+        self.worker = worker
+        self.max_slots = max(1, worker.slots)
+        self.recovery_resets = 0
+        self._cond = threading.Condition()
+        self._waiting: collections.deque[_BatchRequest] = collections.deque()
+        self._admission_bypasses = 0
+        self._contended_prefill_ticks = 0
+        self._free_slots: collections.deque[int] = collections.deque(range(self.max_slots))
+        # Experimental: avoid touching cold high-ID KV slots during sparse traffic.
+        self._pack_slots = (getattr(worker, "arch", None) == "qwen4exp"
+                            and os.environ.get("B70_WIDE_PACK_SLOTS") == "1")
+        self._active: dict[int, _BatchRequest] = {}
+        self._stopped = False
+        # Wave-14A (#128): engine capabilities for masked W (WN) and one-slot prompt chunks (WC).
+        caps = getattr(worker, "capabilities", None) or {}
+        self._wide_mask = caps.get("wide_mask") == "1"
+        explicit_chunk = False
+        default_chunk = 512 if getattr(worker, "arch", None) in ("qwen4exp", "deepseek41") else 256
+        raw_chunk = os.environ.get("B70_WIDE_PREFILL_CHUNK")
+        if raw_chunk is None:
+            chunk = default_chunk
+        else:
+            try:
+                chunk = int(raw_chunk)
+                explicit_chunk = True
+            except ValueError:
+                chunk = default_chunk
+        self._prefill_chunk = max(0, chunk) if caps.get("slot_chunk") == "1" else 0
+        raw_burst = os.environ.get("B70_WIDE_PREFILL_BURST_CHUNK")
+        if self._prefill_chunk <= 0 or (explicit_chunk and raw_burst is None):
+            self._prefill_burst_chunk = self._prefill_chunk
+        else:
+            # Opt-in only: 1024-token bursts lift solo WC 8K by +17-20%, while 512 keeps 6x1 multi-replica indep/ITL peak.
+            default_burst = self._prefill_chunk
+            try:
+                burst_chunk = int(raw_burst) if raw_burst is not None else default_burst
+            except ValueError:
+                burst_chunk = self._prefill_chunk
+            if burst_chunk < self._prefill_chunk:
+                burst_chunk = self._prefill_chunk
+            self._prefill_burst_chunk = burst_chunk
+        self._wide_cache = caps.get("wide_cache") == "1" and self._prefill_chunk > 0
+        try:
+            streak = int(os.environ.get("B70_WIDE_MAX_LEADER_STREAK", str(self._MAX_LEADER_STREAK)))
+        except ValueError:
+            streak = self._MAX_LEADER_STREAK
+        self._max_leader_streak = max(1, min(64, streak))
+        try:
+            coalesce_ms = float(os.environ.get("B70_WIDE_BURST_COALESCE_MS", "10.0"))
+        except ValueError:
+            coalesce_ms = 10.0
+        if not math.isfinite(coalesce_ms):
+            coalesce_ms = 10.0
+        self._burst_coalesce_s = max(0.0, min(50.0, coalesce_ms)) / 1000.0
+        try:
+            coalesce_peers = int(os.environ.get("B70_WIDE_BURST_COALESCE_PEERS", "6"))
+        except ValueError:
+            coalesce_peers = 6
+        self._burst_coalesce_peers = max(1, min(32, coalesce_peers))
+        chunk_only_raw = os.environ.get("B70_WIDE_PREFILL_CHUNK_ONLY", "1").strip().lower()
+        self._chunk_only_prefill = (
+            self._prefill_chunk > 0 and chunk_only_raw not in ("0", "false", "off", "no")
+        )
+        self._chunk_cursor = -1
+        self._leader_streak = 0
+
+        # Live telemetry (updated by scheduler thread, read under _cond)
+        self.total_wide_steps = 0
+        self.total_wide_tokens = 0
+        self.total_wide_prefill_positions = 0
+        self.total_wide_output_tokens = 0
+        self.total_wide_mtp_steps = 0
+        self.total_wide_mtp_rows = 0
+        self.total_wide_mtp_tokens = 0
+        self.total_wide_chunk_steps = 0
+        self.total_wide_chunk_tokens = 0
+        self.total_wide_cache_restored_tokens = 0
+        self.max_batch_seen = 0
+        self.max_wide_slot_id_seen = -1
+        self.active_count = 0
+        self.waiting_count = 0
+
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"wide-sched-{worker.card_spec}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def wide_cache_enabled(self) -> bool:
+        return self._wide_cache
+
+    def submit(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        stop_ids: list[int],
+        cancel_event: threading.Event | None = None,
+        sampling: bytes | None = None,
+        requires_f: bool = False,
+        json_cmd: bytes | None = None,
+    ) -> _BatchRequest:
+        req = _BatchRequest(
+            prompt_ids=list(prompt_ids) if prompt_ids else [0],
+            max_tokens=max(0, int(max_tokens)),
+            stop_ids=set(stop_ids),
+            sampling=sampling,
+            json_cmd=json_cmd,
+            requires_f=requires_f or sampling is not None or json_cmd is not None,
+            cancel_event=cancel_event if cancel_event is not None else threading.Event(),
+        )
+        if req.max_tokens <= 0 and json_cmd is None:
+            req.out_queue.put(("done", ("length", 0)))
+            return req
+        with self._cond:
+            if self._stopped:
+                req.out_queue.put(("err", WorkerUnavailable("Continuous batch scheduler is stopped")))
+                return req
+            self._waiting.append(req)
+            self.waiting_count = len(self._waiting)
+            self._cond.notify_all()
+        return req
+
+    def generate_with_reason(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        stop_ids: list[int],
+        on_token: Callable[[int], None],
+        cancel_event: threading.Event | None = None,
+        sampling: bytes | None = None,
+        on_prefill: Callable[[int | None], None] | None = None,
+        requires_f: bool = False,
+        json_cmd: bytes | None = None,
+    ) -> tuple[int, str]:
+        cancel = cancel_event if cancel_event is not None else threading.Event()
+        req = self.submit(prompt_ids, max_tokens, stop_ids, cancel_event=cancel,
+                          sampling=sampling, requires_f=requires_f, json_cmd=json_cmd)
+        gen_n = 0
+        try:
+            while True:
+                if cancel.is_set():
+                    raise concurrent.futures.CancelledError()
+                try:
+                    # An external event can fire while the scheduler is inside a native step.
+                    kind, payload = req.out_queue.get(timeout=0.1 if cancel_event is not None else None)
+                except queue.Empty:
+                    # Poll only on the HTTP thread's existing idle wakeups,
+                    # never in the scheduler or on the token delivery path.
+                    if isinstance(cancel, _StreamCancel):
+                        cancel.poll_client()
+                    continue
+                if kind == "tok":
+                    if cancel.is_set():
+                        raise concurrent.futures.CancelledError()
+                    gen_n += 1
+                    on_token(int(payload))
+                elif kind == "prefill" and on_prefill is not None:
+                    on_prefill(payload)
+                elif kind == "done":
+                    if req.observer is not None and isinstance(on_prefill, _PrefillObserver):
+                        on_prefill.receipt = req.observer.receipt
+                    finish_reason, _ = payload
+                    return gen_n, finish_reason
+                elif kind == "err":
+                    raise payload
+        except BaseException:
+            cancel.set()
+            with self._cond:
+                self._cond.notify_all()
+            raise
+        finally:
+            cancel.set()
+
+    def _release_slot(self, slot: int) -> None:
+        self._active.pop(slot, None)
+        self._free_slots.append(slot)
+
+    @staticmethod
+    def _notify_cancelled(req: _BatchRequest) -> None:
+        req.out_queue.put(("err", concurrent.futures.CancelledError()))
+
+    def _cancel_active(self, slot: int) -> None:
+        req = self._active[slot]
+        self._release_slot(slot)
+        self._notify_cancelled(req)
+        with self._cond:
+            self._cond.notify_all()
+
+    def _next_waiting(self) -> _BatchRequest:
+        # Preserve FIFO when everyone fits. Under contention the oldest request
+        # can lose at most seven admissions, even if short requests keep arriving.
+        if (len(self._waiting) > len(self._free_slots)
+                and self._admission_bypasses < self._MAX_ADMISSION_BYPASSES):
+            shortest = min(self._waiting, key=lambda req: len(req.prompt_ids))
+            if shortest is not self._waiting[0] and not shortest.requires_f:
+                self._waiting.remove(shortest)
+                self._admission_bypasses += 1
+                return shortest
+        self._admission_bypasses = 0
+        return self._waiting.popleft()
+
+    def _prioritize_plain(self, plain: list[_BatchRequest]) -> list[_BatchRequest]:
+        # Each W row advances just one position. Let latency-sensitive slots run
+        # narrower batches, then include every long prefill on the shared tick.
+        priority = [req for req in plain if req.phase == "decode" or len(req.prompt_ids) <= self._LONG_PROMPT]
+        interval = 1
+        if priority and len(priority) < len(plain):
+            if any(req.phase == "prefill" and len(req.prompt_ids) <= self._SHORT_PROMPT for req in priority):
+                interval = 4
+            elif any(req.phase == "decode" for req in priority):
+                interval = 2
+        if interval == 1:
+            self._contended_prefill_ticks = 0
+            return plain
+        self._contended_prefill_ticks += 1
+        return priority if self._contended_prefill_ticks % interval else plain
+
+    def _run_loop(self) -> None:
+        while True:
+            single = None
+            # 1. Reap any cancelled active slots before building the batch
+            for s in list(self._active.keys()):
+                if self._active[s].cancel_event.is_set():
+                    self._cancel_active(s)
+
+            # 2. Wait for work when idle and admit waiting requests into any free slots
+            with self._cond:
+                while not self._active and not self._waiting and not self._stopped:
+                    self.active_count = 0
+                    self.waiting_count = 0
+                    self._cond.wait(timeout=0.5)
+                if self._stopped:
+                    # Fail any remaining requests cleanly
+                    while self._waiting:
+                        w = self._waiting.popleft()
+                        w.out_queue.put(("err", WorkerUnavailable("Server shutting down")))
+                    for req in self._active.values():
+                        req.out_queue.put(("err", WorkerUnavailable("Server shutting down")))
+                    self._active.clear()
+                    self.active_count = 0
+                    self.waiting_count = 0
+                    return
+
+                while self._free_slots and self._waiting:
+                    # J and S address the whole engine and only F accepts picture
+                    # tokens. Drain all W/WM slots before an exclusive R/F/G.
+                    if self._waiting[0].requires_f:
+                        if not self._active:
+                            single = self._waiting.popleft()
+                        break
+                    req = self._next_waiting()
+                    if req.cancel_event.is_set():
+                        self._notify_cancelled(req)
+                        continue
+                    if self._pack_slots:
+                        slot = min(self._free_slots)
+                        self._free_slots.remove(slot)
+                    else:
+                        slot = self._free_slots.popleft()
+                    req.slot = slot
+                    req.pos = 0
+                    req.prompt_idx = 0
+                    req.cur_tok = -1
+                    req.gen_count = 0
+                    req.phase = "prefill"
+                    self._active[slot] = req
+
+                self._cond.notify_all()
+                self.active_count = len(self._active) + int(single is not None)
+                self.waiting_count = len(self._waiting)
+
+            if single is not None:
+                self._run_single(single)
+                continue
+            if not self._active:
+                continue
+
+            plain: list[_BatchRequest] = []
+            speculative: list[_BatchRequest] = []
+            for slot in sorted(self._active.keys()):
+                req = self._active[slot]
+                if req.cancel_event.is_set():
+                    self._cancel_active(slot)
+                    continue
+                if req.pos >= self.worker.ctx:
+                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    self._release_slot(slot)
+                    continue
+                if (getattr(self.worker, "wide_mtp", False) and req.phase == "decode"
+                        and min(req.max_tokens - req.gen_count, self.worker.ctx - req.pos) > 1):
+                    speculative.append(req)
+                else:
+                    plain.append(req)
+
+            chunk_req = self._pick_chunk(plain)
+            if chunk_req is not None:
+                plain.remove(chunk_req)
+            if self._chunk_only_prefill or self._wide_cache:
+                # Keep multi-token prefillers on WC so they do not waste 1-token WN ticks or advance past pos=0 before WR.
+                plain = [req for req in plain
+                         if not (req.phase == "prefill" and len(req.prompt_ids) - req.prompt_idx >= 2)]
+
+            try:
+                # R must succeed before J/S reset and the first wide command.
+                if getattr(self.worker, "_sampling_active", False) or getattr(self.worker, "_json_active", False):
+                    self.worker.reset()
+                # All eligible decoders share one WM, then at most one slot's prompt
+                # chunk (WC), then at most one W/WN before the next admission round.
+                if speculative:
+                    batch = [req for req in speculative if not req.cancel_event.is_set()]
+                    if batch:
+                        self._step(batch, True)
+                if chunk_req is not None and not chunk_req.cancel_event.is_set():
+                    self._chunk_step(chunk_req)
+                if plain:
+                    batch = [req for req in self._prioritize_plain(plain) if not req.cancel_event.is_set()]
+                    if batch:
+                        self._step(batch, False)
+            except Exception as exc:
+                # All slots share one engine reset, including a cohort that did not run yet.
+                for slot, req in list(self._active.items()):
+                    req.out_queue.put(("err", exc))
+                    self._release_slot(slot)
+                self._recover_worker()
+
+    def _recover_worker(self) -> None:
+        try:
+            self.worker.reset()
+            self.recovery_resets += 1
+        except Exception as exc:
+            self.worker.ready = False
+            self.worker.broken = True
+            print(f"[universal_server] ERROR wide worker reset failed ({type(exc).__name__})",
+                  file=sys.stderr, flush=True)
+
+    def _run_single(self, req: _BatchRequest) -> None:
+        if req.cancel_event.is_set():
+            self._notify_cancelled(req)
+            return
+        def on_token(token: int) -> None:
+            if not req.cancel_event.is_set():
+                req.out_queue.put(("tok", token))
+
+        try:
+            req.observer = _PrefillObserver(lambda restored: req.out_queue.put(("prefill", restored)))
+            count, reason = self.worker.generate_with_reason(
+                req.prompt_ids, req.max_tokens, sorted(req.stop_ids), on_token,
+                sampling=req.sampling,
+                **({"json_cmd": req.json_cmd} if req.json_cmd is not None else {}),
+                on_prefill=req.observer,
+            )
+            req.out_queue.put(("done", (reason, count)))
+            if self._wide_cache or _vision_enabled(self.worker):
+                # Clear prompt_had_picture_ (or any single-sequence state) before returning to wide WR/WC.
+                try:
+                    self.worker.reset()
+                except Exception as reset_exc:
+                    self.worker.ready = False
+                    self.worker.broken = True
+                    print(f"[universal_server] ERROR post-single reset failed ({type(reset_exc).__name__})",
+                          file=sys.stderr, flush=True)
+        except Exception as exc:
+            # A failed native F/G marks the sequence unusable until R. Wide
+            # peers have already drained, so recovery cannot erase their KV.
+            self._recover_worker()
+            req.out_queue.put(("err", exc))
+
+    def _step(self, batch: list[_BatchRequest], use_mtp: bool) -> None:
+        args = [(req.slot, req.pos, req.prompt_ids[req.prompt_idx] if req.phase == "prefill" else req.cur_tok)
+                for req in batch]
+        if use_mtp:
+            draft_k = self.worker.dflash_spec if getattr(self.worker, "dflash", "") else self.worker.mtp
+            entries = [(*arg, min(draft_k + 1, req.max_tokens - req.gen_count, self.worker.ctx - req.pos))
+                       for arg, req in zip(args, batch)]
+            try:
+                rows = self.worker.wide_mtp_step(entries)
+            except WideMtpUnavailable:
+                # These replies explicitly guarantee that WM never advanced the engine.
+                use_mtp = False
+        if not use_mtp:
+            if self._wide_cache:
+                for req in batch:
+                    if req.phase == "prefill" and not req.wr_checked:
+                        req.wr_checked = True
+                        req.out_queue.put(("prefill", 0))
+            window = getattr(self.worker, "wide_df2_prefill_window", 0)
+            if window > 0:
+                for req in batch:
+                    end = min(len(req.prompt_ids), self.worker.ctx)
+                    if req.pos == 0 and end > window:
+                        self.worker.hint_wide_prefill_end(req.slot, end)
+            if self._wide_mask:
+                # A non-final prompt row's next token is discarded: need 0 lets the engine skip its head.
+                entries = [(*arg, int(req.phase != "prefill" or req.prompt_idx + 1 >= len(req.prompt_ids)))
+                           for arg, req in zip(args, batch)]
+                rows = [[token] for token in self.worker.wide_step_masked(entries)]
+            else:
+                rows = [[token] for token in self.worker.wide_step(args)]
+
+        prefill_positions = sum(req.phase == "prefill" for req in batch)
+        positions = sum(len(row) for row in rows)
+        output_tokens = 0
+        max_slot_id = -1
+        for req, row in zip(batch, rows):
+            max_slot_id = max(max_slot_id, req.slot)
+            for next_tok in row:
+                if req.cancel_event.is_set():
+                    self._cancel_active(req.slot)
+                    break
+                req.pos += 1
+                if req.phase == "prefill":
+                    req.prompt_idx += 1
+                    if req.prompt_idx < len(req.prompt_ids):
+                        if req.pos >= self.worker.ctx:
+                            req.out_queue.put(("done", ("length", req.gen_count)))
+                            self._release_slot(req.slot)
+                        break
+                    req.phase = "decode"
+                if next_tok in req.stop_ids:
+                    req.out_queue.put(("done", ("stop", req.gen_count)))
+                    self._release_slot(req.slot)
+                    break
+                req.cur_tok = next_tok
+                req.gen_count += 1
+                req.out_queue.put(("tok", next_tok))
+                output_tokens += 1
+                if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
+                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    self._release_slot(req.slot)
+                    break
+
+        # Engine positions include verified suffixes discarded at a stop or disconnect.
+        with self._cond:
+            self.total_wide_steps += 1
+            self.total_wide_tokens += positions
+            self.total_wide_prefill_positions += prefill_positions
+            self.total_wide_output_tokens += output_tokens
+            self.max_batch_seen = max(self.max_batch_seen, len(batch))
+            self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, max_slot_id)
+            if use_mtp:
+                self.total_wide_mtp_steps += 1
+                self.total_wide_mtp_rows += len(batch)
+                self.total_wide_mtp_tokens += positions
+
+    def _eligible_lcp_peer_count(self, req: _BatchRequest) -> int:
+        # Called under self._cond; peers in _active and _waiting both share the burst.
+        min_len = self._BURST_LCP_MIN_PREFIX
+        count = 0
+        for other in self._active.values():
+            if (other is not req and not other.requires_f and not other.cancel_event.is_set()
+                    and len(other.prompt_ids) >= min_len):
+                count += 1
+        for other in self._waiting:
+            if (other is not req and not other.requires_f and not other.cancel_event.is_set()
+                    and len(other.prompt_ids) >= min_len):
+                count += 1
+        return count
+
+    def _has_started_active_slot(self, req: _BatchRequest) -> bool:
+        # Called under self._cond; once any slot has started WR/prefill/decode, stop waiting.
+        return any(
+            other is not req and (other.wr_checked or other.pos > 0 or other.phase == "decode")
+            for other in self._active.values()
+        )
+
+    def _compute_burst_lcp_hint(self, req: _BatchRequest) -> int:
+        limit = min(len(req.prompt_ids), self.worker.ctx)
+        max_hint = limit - self._BURST_LCP_MIN_TAIL
+        if max_hint < self._BURST_LCP_MIN_PREFIX:
+            return 0
+        with self._cond:
+            peers: list[list[int]] = []
+            for other in self._active.values():
+                if other is not req and not other.requires_f and not other.cancel_event.is_set():
+                    peers.append(other.prompt_ids)
+                    if len(peers) >= self._BURST_LCP_MAX_PEERS:
+                        break
+            if len(peers) < self._BURST_LCP_MAX_PEERS:
+                for other in self._waiting:
+                    if other is not req and not other.requires_f and not other.cancel_event.is_set():
+                        peers.append(other.prompt_ids)
+                        if len(peers) >= self._BURST_LCP_MAX_PEERS:
+                            break
+        mine = req.prompt_ids
+        lcps: list[int] = []
+        for peer in peers:
+            n = min(max_hint, len(peer))
+            if n < self._BURST_LCP_MIN_PREFIX:
+                continue
+            lcp = 0
+            while lcp < n and mine[lcp] == peer[lcp]:
+                lcp += 1
+            if lcp >= self._BURST_LCP_MIN_PREFIX:
+                lcps.append(lcp)
+        if not lcps:
+            return 0
+        # Maximize L * count(lcp >= L) so a 1-2 token outlier tail cannot
+        # checkpoint deeper than the prefix the whole burst can restore.
+        lcps.sort(reverse=True)
+        best_l = 0
+        best_score = 0
+        i = 0
+        while i < len(lcps):
+            length = lcps[i]
+            j = i + 1
+            while j < len(lcps) and lcps[j] == length:
+                j += 1
+            score = length * j
+            if score > best_score or (score == best_score and length > best_l):
+                best_score = score
+                best_l = length
+            i = j
+        return min(best_l, max_hint) if best_l >= self._BURST_LCP_MIN_PREFIX else 0
+
+    def _pick_chunk(self, plain: list[_BatchRequest]) -> _BatchRequest | None:
+        """Give LCP leaders and late WR probes bounded priority over round-robin WC."""
+        if self._prefill_chunk <= 0:
+            return None
+        candidates = [req for req in plain
+                      if req.phase == "prefill" and not req.cancel_event.is_set()
+                      and len(req.prompt_ids) - req.prompt_idx >= 2 and req.pos < self.worker.ctx]
+        if not candidates:
+            self._leader_streak = 0
+            return None
+
+        def round_robin(req: _BatchRequest) -> tuple[bool, int]:
+            return req.slot <= self._chunk_cursor, req.slot
+
+        priority = self._wide_cache and self._leader_streak < self._max_leader_streak
+        if priority:
+            leaders = [req for req in candidates if req.wr_checked and req.lcp_target > req.pos]
+            if leaders:
+                self._leader_streak += 1
+                return min(leaders, key=lambda req: (-req.pos, req.slot))
+        pick = min(candidates, key=round_robin)
+        # A WR run before peers arrived cannot discover their shared prefix.
+        # Let a new slot probe it. Charge only actual bypasses and leave the
+        # cursor in place so continuous misses cannot starve a checked slot.
+        if priority and pick.wr_checked and any(req.wr_checked and req.lcp_target == 0 for req in candidates):
+            probe = min((req for req in candidates if not req.wr_checked), key=round_robin, default=None)
+            if probe is not None:
+                self._leader_streak += 1
+                return probe
+        self._leader_streak = 0
+        self._chunk_cursor = pick.slot
+        return pick
+
+    def _chunk_step(self, req: _BatchRequest) -> None:
+        if self._wide_cache and not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2:
+            wr_tokens = req.prompt_ids[:self.worker.ctx]
+            if len(wr_tokens) >= 2:
+                if (len(req.prompt_ids) >= self._LONG_PROMPT
+                        and self._burst_coalesce_s > 0.0
+                        and not req.cancel_event.is_set() and not self._stopped):
+                    with self._cond:
+                        if (not self._has_started_active_slot(req)
+                                and self._eligible_lcp_peer_count(req) < self._burst_coalesce_peers):
+                            deadline = time.monotonic() + self._burst_coalesce_s
+                            while True:
+                                if (self._stopped or req.cancel_event.is_set()
+                                        or self._has_started_active_slot(req)
+                                        or self._eligible_lcp_peer_count(req) >= self._burst_coalesce_peers):
+                                    break
+                                rem = deadline - time.monotonic()
+                                if rem <= 0:
+                                    break
+                                self._cond.wait(timeout=rem)
+                if self._stopped:
+                    return
+                if req.cancel_event.is_set():
+                    self._cancel_active(req.slot)
+                    return
+                lcp_hint = self._compute_burst_lcp_hint(req)
+                restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+            else:
+                restored, lcp_target = 0, 0
+            req.wr_checked = True
+            req.pos = restored
+            req.prompt_idx = restored
+            req.restored_tokens = restored
+            req.lcp_target = lcp_target
+            req.out_queue.put(("prefill", restored))
+            if restored > 0:
+                with self._cond:
+                    self.total_wide_cache_restored_tokens += restored
+        remaining = len(req.prompt_ids) - req.prompt_idx
+        with self._cond:
+            has_active_decoder = any(
+                r.phase == "decode" and not r.cancel_event.is_set()
+                for r in self._active.values()
+            )
+        chunk_limit = self._prefill_chunk if has_active_decoder else self._prefill_burst_chunk
+        n = min(chunk_limit, remaining, self.worker.ctx - req.pos)
+        if req.lcp_target > req.pos:
+            n = min(n, req.lcp_target - req.pos)
+        if n < 1:
+            return
+        final = req.prompt_idx + n >= len(req.prompt_ids)
+        window = getattr(self.worker, "wide_df2_prefill_window", 0)
+        if window > 0 and req.pos == req.restored_tokens:
+            end = min(len(req.prompt_ids), self.worker.ctx)
+            if end > window:
+                self.worker.hint_wide_prefill_end(req.slot, end)
+        tokens = req.prompt_ids[req.prompt_idx:req.prompt_idx + n]
+        next_tok = self.worker.wide_chunk_step(req.slot, req.pos, tokens, final)
+        req.pos += n
+        req.prompt_idx += n
+        output_tokens = 0
+        if req.cancel_event.is_set():
+            self._cancel_active(req.slot)
+        elif not final:
+            if req.pos >= self.worker.ctx:
+                req.out_queue.put(("done", ("length", req.gen_count)))
+                self._release_slot(req.slot)
+        else:
+            req.phase = "decode"
+            if next_tok in req.stop_ids:
+                req.out_queue.put(("done", ("stop", req.gen_count)))
+                self._release_slot(req.slot)
+            else:
+                req.cur_tok = next_tok
+                req.gen_count += 1
+                req.out_queue.put(("tok", next_tok))
+                output_tokens = 1
+                if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
+                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    self._release_slot(req.slot)
+        with self._cond:
+            self.total_wide_steps += 1
+            self.total_wide_tokens += n
+            self.total_wide_prefill_positions += n
+            self.total_wide_output_tokens += output_tokens
+            self.total_wide_chunk_steps += 1
+            self.total_wide_chunk_tokens += n
+            self.max_batch_seen = max(self.max_batch_seen, 1)
+            self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, req.slot)
+
+    def stats(self) -> dict[str, int]:
+        with self._cond:
+            return {
+                "active_slots": self.active_count,
+                "waiting_requests": self.waiting_count,
+                "wide_steps": self.total_wide_steps,
+                # Legacy name: successful engine input positions, not completions.
+                "wide_tokens": self.total_wide_tokens,
+                "wide_prefill_positions": self.total_wide_prefill_positions,
+                "wide_decode_positions": self.total_wide_tokens - self.total_wide_prefill_positions,
+                "wide_output_tokens": self.total_wide_output_tokens,
+                "wide_mtp": getattr(self.worker, "wide_mtp", False),
+                "wide_mtp_steps": self.total_wide_mtp_steps,
+                "wide_mtp_rows": self.total_wide_mtp_rows,
+                "wide_mtp_tokens": self.total_wide_mtp_tokens,
+                "wide_chunk_steps": self.total_wide_chunk_steps,
+                "wide_chunk_tokens": self.total_wide_chunk_tokens,
+                "wide_prefill_chunk": self._prefill_chunk,
+                "wide_prefill_burst_chunk": self._prefill_burst_chunk,
+                "wide_cache": self._wide_cache,
+                "wide_cache_restored_tokens": self.total_wide_cache_restored_tokens,
+                "wide_mask": self._wide_mask,
+                "max_batch_seen": self.max_batch_seen,
+                "wide_slot_packing": self._pack_slots,
+                "max_wide_slot_id_seen": self.max_wide_slot_id_seen,
+            }
+
+    def close(self) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+        self._thread.join(timeout=5.0)
+
+
+@dataclass
+class ReplicaWorker:
+    index: int
+    card_spec: str
+    engine: EngineWorker
+    scheduler: ContinuousBatchScheduler | None
+    in_flight: int = 0
+    requests_total: int = 0
+    tokens_generated: int = 0
+    # A second image request can evict this one's registered picture rows.
+    image_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    # Routing hints only. The engine alone decides whether a snapshot can be reused.
+    prefixes: collections.OrderedDict[tuple[int, bytes], None] = field(
+        default_factory=collections.OrderedDict, init=False, repr=False)
+
+    def generate_with_reason(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        stop_ids: list[int],
+        on_token: Callable[[int], None],
+        cancel_event: threading.Event | None = None,
+        on_flush: Callable[[], None] | None = None,
+        on_prefill: Callable[[int | None], None] | None = None,
+        sampling: bytes | None = None,
+        requires_f: bool = False,
+        json_cmd: bytes | None = None,
+        session_id: str = "",
+    ) -> tuple[int, str]:
+        if self.scheduler is not None:
+            # When wide_cache is enabled, ContinuousBatchScheduler emits ("prefill", restored) once WR runs.
+            if (sampling is None and json_cmd is None and not requires_f and on_prefill is not None
+                    and not getattr(self.scheduler, "wide_cache_enabled", False)):
+                on_prefill(0)
+
+            def _tok_and_flush(tid: int) -> None:
+                on_token(tid)
+                if on_flush is not None:
+                    on_flush()
+            return self.scheduler.generate_with_reason(
+                prompt_ids, max_tokens, stop_ids, _tok_and_flush, cancel_event=cancel_event,
+                sampling=sampling, on_prefill=on_prefill, requires_f=requires_f, json_cmd=json_cmd,
+            )
+        # Single-slot ultra-low-latency MTP fast path (batched pipe read + batched socket flush!)
+        return self.engine.generate_with_reason(
+            prompt_ids, max_tokens, stop_ids, on_token, on_flush=on_flush, on_prefill=on_prefill,
+            **({"session_id": session_id} if session_id else {}),
+            **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+            **({"sampling": sampling} if sampling is not None else {}),
+            **({"json_cmd": json_cmd} if json_cmd is not None else {}),
+        )
+
+    def close(self) -> None:
+        if self.scheduler is not None:
+            self.scheduler.close()
+        self.engine.close()
+
+
+class ReplicaPool:
+    """Prefer a warm idle worker. Never queue behind one for the sake of affinity."""
+
+    _PREFIX_LIMIT = 256
+    _BLOCK_TOKENS = 32
+
+    def __init__(self, replicas: list[ReplicaWorker]) -> None:
+        if not replicas:
+            raise ValueError("ReplicaPool requires at least one replica")
+        self.replicas = replicas
+        self.lock = threading.Lock()
+
+    @property
+    def primary(self) -> ReplicaWorker:
+        return self.replicas[0]
+
+    @staticmethod
+    def _retired(replica: ReplicaWorker) -> bool:
+        engine = replica.engine
+        proc = getattr(engine, "proc", None)
+        # Popen returns an integer for every exit, including success and signals.
+        return getattr(engine, "broken", False) is True or (
+            proc is not None and isinstance(proc.poll(), int)
+        )
+
+    @staticmethod
+    def _usable(replica: ReplicaWorker) -> bool:
+        """Poll under the pool lock. Keep retired workers for diagnostics and shutdown."""
+        if ReplicaPool._retired(replica):
+            replica.engine.ready, replica.engine.broken = False, True
+            return False
+        return bool(getattr(replica.engine, "ready", True))
+
+    def all_retired(self) -> bool:
+        """Not-ready alone is not terminal; an idle or recovering child may still become ready."""
+        with self.lock:
+            return all(self._retired(replica) for replica in self.replicas)
+
+    @staticmethod
+    def _prefix_keys(ids: list[int], ends: set[int], framing: str | None = None) -> list[tuple[int, bytes]]:
+        """Hash cumulative token blocks in one pass, outside the pool lock."""
+        if not ends:
+            return []
+        tokens = memoryview(array("i", ids))
+        digest = hashlib.blake2b(digest_size=16, person=(framing or "").encode("ascii"))
+        keys = []
+        start = 0
+        for end in sorted(ends):
+            digest.update(tokens[start:end])
+            keys.append((end, digest.digest()))
+            start = end
+        return keys
+
+    def remember_prompt(self, replica: ReplicaWorker, prompt_ids: list[int], *, framing: str | None = None) -> None:
+        if not prompt_ids or len(self.replicas) == 1:
+            return
+        # Keep the exact end even for a partial block. Sample longer prompts at
+        # coarser block boundaries so one large context cannot evict the whole LRU.
+        step = self._BLOCK_TOKENS
+        while step * 64 < len(prompt_ids):
+            step *= 2
+        keys = self._prefix_keys(prompt_ids, {*range(step, len(prompt_ids), step), len(prompt_ids)}, framing)
+        with self.lock:
+            for key in keys:
+                replica.prefixes[key] = None
+                replica.prefixes.move_to_end(key)
+                if len(replica.prefixes) > self._PREFIX_LIMIT:
+                    replica.prefixes.popitem(last=False)
+
+    def acquire(self, prompt_ids: list[int] | None = None, *,
+                current: ReplicaWorker | None = None, framing: str | None = None) -> ReplicaWorker:
+        """Acquire or atomically transfer the reservation used for native tokenization."""
+        keys = []
+        if prompt_ids and len(self.replicas) > 1:
+            # Include previous partial blocks so a growing turn can match them.
+            with self.lock:
+                ends = {n for r in self.replicas for n, _ in r.prefixes if n <= len(prompt_ids)}
+            keys = self._prefix_keys(prompt_ids, ends, framing)
+
+        def rank(r: ReplicaWorker) -> tuple[int, int, int, int]:
+            load = r.in_flight - int(r is current)
+            match = next((k[0] for k in reversed(keys) if k in r.prefixes), 0)
+            return load, -match, r.requests_total - int(r is current), r.index
+
+        with self.lock:
+            chosen = min(
+                (r for r in self.replicas if self._usable(r)),
+                key=rank,
+                default=None,
+            )
+            if chosen is None:
+                raise WorkerUnavailable("No usable replicas remain, restart the worker")
+            if current is not None:
+                current.in_flight -= 1
+                current.requests_total -= 1
+            for key in reversed(keys):
+                if key in chosen.prefixes:
+                    chosen.prefixes.move_to_end(key)
+                    break
+            chosen.in_flight += 1
+            chosen.requests_total += 1
+            return chosen
+
+    def release(self, replica: ReplicaWorker, gen_tokens: int = 0) -> None:
+        with self.lock:
+            replica.in_flight = max(0, replica.in_flight - 1)
+            replica.tokens_generated += max(0, gen_tokens)
+
+    def health_summary(self) -> dict[str, Any]:
+        # A routed request can land on any replica. Advertise shared values
+        # here and retain each worker's full advertisement in replica_status.
+        with self.lock:
+            rep_status = []
+            live_caps = []
+            total_in_flight = 0
+            total_slots = 0
+            for r in self.replicas:
+                ready = self._usable(r)
+                caps = getattr(r.engine, "capabilities", {})
+                if ready:
+                    live_caps.append(caps)
+                    total_slots += r.engine.slots
+                total_in_flight += r.in_flight
+                st: dict[str, Any] = {
+                    "index": r.index,
+                    "cards": r.card_spec,
+                    "ready": ready,
+                    "capabilities": _health_capabilities(caps),
+                    "slots": r.engine.slots,
+                    "in_flight": r.in_flight,
+                    "requests_total": r.requests_total,
+                    "tokens_generated": r.tokens_generated,
+                    "continuous_batching": r.scheduler is not None,
+                }
+                if r.scheduler is not None:
+                    st.update(r.scheduler.stats())
+                rep_status.append(st)
+        common_caps = {k: v for k, v in live_caps[0].items()
+                       if all(caps.get(k) == v for caps in live_caps[1:])} if live_caps else {}
+        return {
+            "capabilities": _health_capabilities(common_caps),
+            "replicas": len(self.replicas),
+            "ready_replicas": len(live_caps),
+            "total_slots": total_slots,
+            "in_flight": total_in_flight,
+            "continuous_batching": any(st["ready"] and st["continuous_batching"] for st in rep_status),
+            "wide_mtp": any(st["ready"] and st.get("wide_mtp", False) for st in rep_status),
+            "wide_mtp_steps": sum(st.get("wide_mtp_steps", 0) for st in rep_status),
+            "wide_mtp_rows": sum(st.get("wide_mtp_rows", 0) for st in rep_status),
+            "wide_mtp_tokens": sum(st.get("wide_mtp_tokens", 0) for st in rep_status),
+            "replica_status": rep_status,
+        }
+
+    def close(self) -> None:
+        for r in self.replicas:
+            r.close()
+
+
+def _read_mem_total_mib() -> int | None:
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return max(1, int(parts[1]) // 1024)
+    except (OSError, ValueError):
+        pass
+    if hasattr(os, "sysconf"):
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_sz = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_sz > 0:
+                return max(1, (pages * page_sz) // (1024 * 1024))
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _is_qwen4_checkpoint(expected_arch: str, model_path: str | Path = "") -> bool:
+    if expected_arch == "qwen4exp":
+        return True
+    if expected_arch or not model_path:
+        return False
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    top = str(cfg.get("model_type") or "").strip().lower()
+    if top in ("qwen4exp", "qwen4_moe", "qwen4_moe_text"):
+        return True
+    tc = cfg.get("text_config")
+    if isinstance(tc, dict):
+        sub = str(tc.get("model_type") or "").strip().lower()
+        if sub in ("qwen4exp", "qwen4_moe", "qwen4_moe_text"):
+            return True
+    return False
+
+
+def _wide_slot_ctx_default_env(
+    expected_arch: str,
+    slots: int,
+    ctx: int,
+    environ: Mapping[str, str],
+    model_path: str | Path = "",
+) -> dict[str, str]:
+    """Propagate --ctx as B70_WIDE_SLOT_CTX for wide Qwen4 replicas unless set explicitly."""
+    if slots <= 1 or ctx <= 2048 or "B70_WIDE_SLOT_CTX" in environ:
+        return {}
+    if not _is_qwen4_checkpoint(expected_arch, model_path):
+        return {}
+    return {"B70_WIDE_SLOT_CTX": str(ctx)}
+
+
+def _multi_replica_default_env(
+    num_replicas: int,
+    slots: int,
+    environ: Mapping[str, str],
+    mem_total_mib: int | None = None,
+) -> dict[str, str]:
+    """Scale unset per-replica host-RAM caches on <32 GiB hosts to avoid earlyoom kills."""
+    if num_replicas < 2:
+        return {}
+    total_mib = _read_mem_total_mib() if mem_total_mib is None else mem_total_mib
+    if total_mib is None or total_mib >= 32768:
+        return {}
+    out: dict[str, str] = {}
+    if "B70_PLE_CACHE_ROWS" not in environ:
+        out["B70_PLE_CACHE_ROWS"] = str(max(32768, 262144 // num_replicas))
+    if "B70_HOST_CACHE_MB" not in environ:
+        out["B70_HOST_CACHE_MB"] = str(min(448, max(256, (total_mib // 5) // num_replicas)))
+    return out
+
+
+def _read_mem_available_gib() -> float | None:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) / (1024.0 * 1024.0)
+    except OSError:
+        return None
+    return None
+
+
+def _replica_load_workers(num_replicas: int, mem_available_gib: float | None = None) -> int:
+    """Bound concurrent replica startup to prevent host RAM spikes / earlyoom."""
+    if num_replicas <= 1:
+        return 1
+    raw = os.environ.get("B70_REPLICA_LOAD_WORKERS", "").strip()
+    if raw:
+        try:
+            n = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"B70_REPLICA_LOAD_WORKERS must be a positive integer (got {raw!r})") from exc
+        if n < 1:
+            raise ValueError(f"B70_REPLICA_LOAD_WORKERS must be a positive integer (got {raw!r})")
+        return min(num_replicas, n)
+    if num_replicas <= 2:
+        return num_replicas
+    avail = _read_mem_available_gib() if mem_available_gib is None else mem_available_gib
+    if avail is not None:
+        if avail < 6.0:
+            return 1
+        if avail < 12.0:
+            return 2
+    return num_replicas
+
+
+def _spawn_replicas(
+    *,
+    engine_bin: str,
+    on_card: str | None,
+    card_groups: list[str],
+    gguf: str,
+    ctx: int,
+    kv: str,
+    mtp: int,
+    slots: int,
+    ple: str,
+    mtp_adaptive: bool,
+    mtp_tau: float | None,
+    mtp_tau_cum: float | None,
+    dflash: str = "",
+    dflash_spec: int = 7,
+    mode: str = "lossless",
+    speed_topk: int | None = None,
+    speed_delta: float | None = None,
+    decode_wire: str | None = None,
+    p2p: str | None = None,
+    draft: str = "",
+    vision: str = "",
+    mtp_weights: str | None = None,
+    lookup: int | None = None,
+    startup_cancel: threading.Event | None = None,
+    prefix_cache_dir: str | None = None,
+    prefix_cache_max_bytes: int | None = None,
+    drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
+    stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
+    embed_host: bool | None = None,
+    moe_host_gb: str | None = None,
+    xeh: str | None = None,
+    prefill_borrow: bool | None = None,
+    expected_arch: str = "",
+) -> ReplicaPool:
+    default_env = _multi_replica_default_env(len(card_groups), slots, os.environ)
+    if default_env:
+        summary = " ".join(f"{k}={v}" for k, v in sorted(default_env.items()))
+        print(f"[universal_server] Multi-replica low-RAM defaults ({len(card_groups)} replicas): {summary}",
+              file=sys.stderr, flush=True)
+    wide_ctx_env = _wide_slot_ctx_default_env(expected_arch, slots, ctx, os.environ, model_path=gguf)
+    if wide_ctx_env:
+        default_env.update(wide_ctx_env)
+        print(f"[universal_server] Wide Qwen4 default: B70_WIDE_SLOT_CTX={wide_ctx_env['B70_WIDE_SLOT_CTX']} "
+              f"(slots={slots}, ctx={ctx}; set B70_WIDE_SLOT_CTX explicitly to override)",
+              file=sys.stderr, flush=True)
+
+    def _build_one(idx: int, cspec: str) -> ReplicaWorker:
+        first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
+        eng = EngineWorker(
+            engine_bin,
+            on_card,
+            first_card,
+            cspec,
+            gguf,
+            ctx,
+            kv,
+            mtp=mtp,
+            slots=slots,
+            ple=ple,
+            mtp_weights=mtp_weights,
+            mtp_adaptive=mtp_adaptive,
+            mtp_tau=mtp_tau,
+            mtp_tau_cum=mtp_tau_cum,
+            dflash=dflash,
+            dflash_spec=dflash_spec,
+            mode=mode,
+            speed_topk=speed_topk,
+            speed_delta=speed_delta,
+            decode_wire=decode_wire,
+            p2p=p2p,
+            embed_host=embed_host,
+            moe_host_gb=moe_host_gb,
+            xeh=xeh,
+            prefill_borrow=prefill_borrow,
+            draft=draft,
+            vision=vision,
+            lookup=lookup,
+            startup_cancel=startup_cancel,
+            prefix_cache_dir=prefix_cache_dir,
+            prefix_cache_max_bytes=prefix_cache_max_bytes,
+            drain_timeout=drain_timeout,
+            stall_timeout=stall_timeout,
+            **({"extra_env": default_env} if default_env else {}),
+        )
+        try:
+            # The GGUF determined the FP16 KV and draft options before
+            # launch. Check each worker, including non-primary replicas.
+            if expected_arch in ("deepseek41", "muse-glimmer") and eng.arch != expected_arch:
+                raise RuntimeError(f"Replica {idx} on cards {cspec} did not confirm arch={expected_arch} "
+                                   f"(@@READY reported {eng.arch!r}). Rebuild the worker.")
+            sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
+        except BaseException:
+            # A worker that never returned cannot be recovered from its future.
+            try:
+                eng.close()
+            except Exception as exc:
+                print(f"[universal_server] replica cleanup failed: {exc}", file=sys.stderr, flush=True)
+            raise
+        return ReplicaWorker(index=idx, card_spec=cspec, engine=eng, scheduler=sched)
+
+    if len(card_groups) == 1:
+        return ReplicaPool([_build_one(0, card_groups[0])])
+
+    replicas: list[ReplicaWorker | None] = [None] * len(card_groups)
+    futs: dict[concurrent.futures.Future[ReplicaWorker], int] = {}
+    load_workers = _replica_load_workers(len(card_groups))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=load_workers) as ex:
+            for idx, group in enumerate(card_groups):
+                futs[ex.submit(_build_one, idx, group)] = idx
+            for fut in concurrent.futures.as_completed(futs):
+                replicas[futs[fut]] = fut.result()
+    except BaseException:
+        # The executor has joined its threads. Some successful workers may
+        # have completed after as_completed() stopped at the first failure.
+        for fut in futs:
+            if fut.cancelled() or fut.exception() is not None:
+                continue
+            try:
+                fut.result().close()
+            except Exception as exc:
+                print(f"[universal_server] replica cleanup failed: {exc}", file=sys.stderr, flush=True)
+        raise
+    return ReplicaPool([r for r in replicas if r is not None])
+
+
+VISION_HELPER_MODES = ("auto", "ocr", "ui", "describe")
+_HELPER_PROMPTS = {
+    "ocr": ("Transcribe all visible text in this image verbatim, in reading order, preserving line breaks "
+            "and table structure. Output only the transcribed text."),
+    "ui": ("You are the eyes of a text-only assistant controlling a browser or desktop UI. This image is "
+           "{w}x{h} pixels.\n1. OCR: transcribe all visible text verbatim in reading order.\n"
+           "2. UI elements: list every interactive element (button, link, input, checkbox, tab, menu, icon) "
+           "as `- <role> \"<label>\" at [x, y]`, where x, y is the element centre in image pixels.\n"
+           "3. Summary: one sentence describing the screen and its state."),
+    "describe": ("Describe this image in detail: subjects, objects, layout, colours, any visible text "
+                 "(quoted verbatim) and anything notable."),
+}
+
+
+def _encode_helper_image(width: int, height: int, pixels: bytes) -> str:
+    try:
+        from PIL import Image
+    except ImportError:
+        ppm = f"P6\n{width} {height}\n255\n".encode() + pixels
+        return "data:image/x-portable-pixmap;base64," + base64.b64encode(ppm).decode()
+    buf = io.BytesIO()
+    Image.frombytes("RGB", (width, height), pixels).save(buf, format="PNG", compress_level=1)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _visible_card_count() -> int:
+    raw = os.environ.get("ARCANE_B70_CARD_COUNT", "")
+    if raw.isdigit():
+        return int(raw)
+    try:
+        return len([n for n in os.listdir("/dev/dri") if n.startswith("renderD")])
+    except OSError:
+        return 0
+
+
+def default_helper_card(card_groups: list[str]) -> int:
+    """The lowest card index no primary replica uses (an explicit --vision-helper-card always wins)."""
+    used = {int(c) for group in card_groups for c in group.split(",") if c.strip().isdigit()}
+    count = _visible_card_count()
+    for card in range(max(count, max(used, default=-1) + 2)):
+        if card not in used and (count == 0 or card < count):
+            return card
+    raise ValueError("No unused card for the managed --vision-helper; pass --vision-helper-card")
+
+
+def resolve_helper_spec(spec: str) -> tuple[str, str]:
+    """Resolve '<model.gguf>::<mmproj.gguf>' or a b70 catalog ID (with a local mmproj) to two paths."""
+    if "::" in spec:
+        model, mmproj = (part.strip() for part in spec.split("::", 1))
+    else:
+        cli_dir = Path(__file__).resolve().parents[2] / "cli"
+        try:
+            if cli_dir.is_dir() and str(cli_dir) not in sys.path:
+                sys.path.append(str(cli_dir))
+            from b70_cli.catalog import discover_models  # type: ignore
+        except ImportError as exc:
+            raise ValueError(f"--vision-helper {spec!r}: pass <model.gguf>::<mmproj.gguf> or a helper URL") from exc
+        low = spec.lower()
+        entry = next((e for e in discover_models() if e.id == low or low in [a.lower() for a in e.aliases]), None)
+        if entry is None or not entry.local_path or not entry.vision_path:
+            raise ValueError(f"--vision-helper {spec!r}: catalog model with a local mmproj not found "
+                             f"(run 'b70 pull {spec} --vision')")
+        model, mmproj = entry.local_path, entry.vision_path
+    for label, path in (("model", model), ("mmproj", mmproj)):
+        if not path or not Path(path).expanduser().is_file():
+            raise ValueError(f"--vision-helper {label} file not found: {path}")
+    return str(Path(model).expanduser().resolve()), str(Path(mmproj).expanduser().resolve())
+
+
+class VisionHelper:
+    """A secondary OpenAI-compatible vision model that turns images into text for a text-only primary.
+
+    ``url`` is an existing endpoint, or the loopback port of a managed child server (``process``) that
+    this object owns: ``close()`` always reaps it.
+    """
+
+    def __init__(self, url: str, mode: str = "auto", model: str = "vision-helper",
+                 process: subprocess.Popen | None = None, cache_size: int = 64,
+                 max_tokens: int = 2048, timeout: float = 600.0) -> None:
+        if mode not in VISION_HELPER_MODES:
+            raise ValueError(f"--vision-helper-mode must be one of {', '.join(VISION_HELPER_MODES)}")
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("--vision-helper URL must be http(s)://host:port[/v1]")
+        self.base = _helper_base(url)
+        self.mode, self.model, self.process = mode, model, process
+        self.cache_size, self.max_tokens, self.timeout = cache_size, max_tokens, timeout
+        self._cache: collections.OrderedDict[tuple, str] = collections.OrderedDict()
+        self._cache_lock = threading.Lock()
+        self.hits = self.misses = 0
+
+    @classmethod
+    def managed(cls, spec: str, card: int, mode: str, *, engine_bin: str, on_card: str = "",
+                tokhelper: str = "", native_tokenizer_helper: str = "", ctx: int = 8192,
+                start_timeout: float | None = None, popen: Callable[..., Any] = subprocess.Popen,
+                startup_cancel: threading.Event | None = None) -> "VisionHelper":
+        model, mmproj = resolve_helper_spec(spec)
+        port = _free_local_port()
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--engine-bin", engine_bin, "--model", model,
+               "--vision", mmproj, "--card", str(card), "--ctx", str(ctx), "--host", "127.0.0.1",
+               "--port", str(port), "--model-name", "vision-helper"]
+        if on_card:
+            cmd += ["--on-card", on_card]
+        if tokhelper:
+            cmd += ["--tokhelper", tokhelper]
+        if native_tokenizer_helper:
+            cmd += ["--native-tokenizer-helper", native_tokenizer_helper]
+        # 2048 vision tokens keep a 1920x1080 browser screenshot at full OCR detail.
+        env = {**os.environ, "B70_QWEN35_VISION_MAX_TOKENS": "2048"}
+        _check_startup(startup_cancel)
+        process = popen(cmd, env=env, stdin=subprocess.DEVNULL)
+        helper = None
+        try:
+            helper = cls(f"http://127.0.0.1:{port}", mode=mode, process=process)
+            helper.wait_ready(start_timeout if start_timeout is not None
+                              else float(os.environ.get("ARCANE_VISION_HELPER_START_TIMEOUT", "900")),
+                              startup_cancel)
+            return helper
+        except BaseException:
+            if helper is not None:
+                helper.close()
+            else:
+                cls._reap(process)
+            raise
+
+    def wait_ready(self, timeout: float, startup_cancel: threading.Event | None = None) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            _check_startup(startup_cancel)
+            if self.process is not None and self.process.poll() is not None:
+                raise RuntimeError(f"vision helper exited during startup (code {self.process.returncode})")
+            try:
+                with _helper_opener().open(self.base[:-len("/v1")] + "/health", timeout=5) as response:
+                    if json.loads(response.read().decode("utf-8")).get("status") == "ready":
+                        return
+            except Exception:
+                pass
+            time.sleep(0.5)
+        raise RuntimeError("vision helper did not become ready before the startup timeout")
+
+    @staticmethod
+    def _reap(process: Any) -> None:
+        if process is None or process.poll() is not None:
+            return
+        # Give Python helpers a chance to unwind their own workers and flush
+        # before escalating. A second signal can interrupt that cleanup.
+        # Windows Popen rejects SIGINT and our children are not console groups.
+        if os.name != "nt" and isinstance(process, subprocess.Popen):
+            try:
+                process.send_signal(signal.SIGINT)
+                process.wait(timeout=3)
+                return
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        process.terminate()
+        try:
+            process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=30)
+
+    def close(self) -> None:
+        process, self.process = self.process, None
+        self._reap(process)
+
+    def _query(self, width: int, height: int, pixels: bytes, mode: str) -> str:
+        import urllib.request
+
+        prompt = _HELPER_PROMPTS["ui" if mode == "auto" else mode].format(w=width, h=height)
+        payload = {"model": self.model, "max_tokens": self.max_tokens, "temperature": 0, "stream": False,
+                   "messages": [{"role": "user", "content": [
+                       {"type": "text", "text": prompt},
+                       {"type": "image_url", "image_url": {"url": _encode_helper_image(width, height, pixels),
+                                                           "detail": "high"}}]}]}
+        request = urllib.request.Request(self.base + "/chat/completions", data=json.dumps(payload).encode(),
+                                         headers={"Content-Type": "application/json"})
+        try:
+            with _helper_opener().open(request, timeout=self.timeout) as response:
+                reply = json.loads(response.read().decode("utf-8"))
+            text = reply["choices"][0]["message"].get("content") or ""
+        except Exception as exc:
+            raise RuntimeError(f"Vision helper request failed: {exc}") from exc
+        return str(text).strip()
+
+    def describe(self, images: dict[str, str], decoded: dict[str, tuple[int, int, bytes]]) -> dict[str, str]:
+        """Helper text per marker; concurrent per unique (sha256, detail, mode), LRU-cached across requests."""
+        keys: dict[str, tuple] = {}
+        for marker, (width, height, pixels) in decoded.items():
+            digest = hashlib.sha256(f"{width}x{height}:".encode())
+            digest.update(pixels)
+            keys[marker] = (digest.hexdigest(), getattr(images[marker], "detail", "auto"), self.mode)
+        results: dict[tuple, str] = {}
+        todo: dict[tuple, str] = {}
+        with self._cache_lock:
+            for marker, key in keys.items():
+                if key in self._cache:
+                    self._cache.move_to_end(key)
+                    results[key] = self._cache[key]
+                    self.hits += 1
+                elif key not in todo:
+                    todo[key] = marker
+                    self.misses += 1
+        if todo:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(_DECODE_WORKERS, len(todo))) as pool:
+                futures = {key: pool.submit(self._query, *decoded[marker], self.mode) for key, marker in todo.items()}
+                fresh = {key: future.result() for key, future in futures.items()}
+            with self._cache_lock:
+                for key, text in fresh.items():
+                    self._cache[key] = text
+                    self._cache.move_to_end(key)
+                while len(self._cache) > self.cache_size:
+                    self._cache.popitem(last=False)
+            results.update(fresh)
+        return {marker: results[key] for marker, key in keys.items()}
+
+    def splice(self, messages: list[dict], images: dict[str, str],
+               decoded: dict[str, tuple[int, int, bytes]]) -> list[dict]:
+        texts = self.describe(images, decoded)
+        order = 0
+        out = []
+        for message in messages:
+            content = message.get("content")
+            if not isinstance(content, list):
+                out.append(message)
+                continue
+            parts = []
+            for part in content:
+                text = part.get("text") if isinstance(part, dict) and part.get("type") == "text" else None
+                if isinstance(text, _PictureMarker) and text in texts:
+                    order += 1
+                    width, height, _ = decoded[text]
+                    part = {"type": "text", "text": (
+                        f"\n[Image {order} ({width}x{height}) — Vision Helper OCR & UI Layout]\n"
+                        f"{texts[text]}\n[/Image {order}]\n")}
+                parts.append(part)
+            out.append({**message, "content": parts})
+        return out
+
+
+_ASR_DEFAULT_MODEL = "whisper-tiny.en"
+_ASR_PYTHON_CANDIDATES = ("/mnt/fast-ai/venvs/minimax-h3/bin/python3", "/home/steve/.venvs/vllm-xpu/bin/python3")
+
+
+def _asr_python() -> str:
+    """Interpreter for the managed ASR helper: $ARCANE_ASR_PYTHON, then the XPU venvs, then this Python."""
+    import shutil
+
+    override = os.environ.get("ARCANE_ASR_PYTHON", "").strip()
+    if override:
+        resolved = shutil.which(override) or override
+        if not Path(resolved).is_file() or not os.access(resolved, os.X_OK):
+            raise ValueError(f"ARCANE_ASR_PYTHON is not an executable Python: {override}")
+        return resolved
+    for candidate in _ASR_PYTHON_CANDIDATES:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return sys.executable
+
+
+def parse_audio_helper_spec(spec: str) -> tuple[str, Any]:
+    """Classify --audio-helper [live:]: ('http', url) | ('asr', (python, script, model, card)) |
+    ('whisper', (server_bin, model)) | ('cmd', argv template)."""
+    import shlex
+    import shutil
+
+    spec = (spec or "").strip().removeprefix("live:").strip()
+    if not spec:
+        raise ValueError("--audio-helper must not be empty")
+    parsed = urlsplit(spec)
+    if parsed.scheme in ("http", "https"):
+        if not parsed.hostname:
+            raise ValueError("--audio-helper URL must be http(s)://host:port[/v1]")
+        return "http", spec
+    if spec.lower() == "asr" or spec[:4].lower() == "asr:":
+        model = spec[4:].strip() or _ASR_DEFAULT_MODEL
+        local = Path(model).expanduser()
+        if model.startswith(("/", "~", "./", "../")) or local.is_dir():
+            if not local.is_dir():
+                raise ValueError(f"--audio-helper asr model directory not found: {model}")
+            model = str(local.resolve())
+        script = Path(__file__).with_name("audio_helper_server.py")
+        if not script.is_file():
+            raise ValueError(f"--audio-helper asr needs {script.name} beside {Path(__file__).name}")
+        card = os.environ.get("ARCANE_AUDIO_HELPER_CARD", "").strip()
+        if card and not card.isdigit():
+            raise ValueError(f"ARCANE_AUDIO_HELPER_CARD must be a card index (got {card!r})")
+        return "asr", (_asr_python(), str(script), model, card)
+    if spec.startswith("whisper:"):
+        rest = spec[len("whisper:"):].strip()
+        server_bin, sep, model = rest.partition("::")
+        if not sep:
+            server_bin, model = os.environ.get("ARCANE_WHISPER_SERVER", "") or shutil.which("whisper-server") or "", rest
+        server_bin = shutil.which(server_bin) or server_bin if server_bin else ""
+        if not model or not Path(model).expanduser().is_file():
+            raise ValueError(f"--audio-helper whisper model file not found: {model or '(empty)'}")
+        if not server_bin or not Path(server_bin).is_file() or not os.access(server_bin, os.X_OK):
+            raise ValueError("--audio-helper whisper: needs whisper.cpp 'whisper-server' on PATH, "
+                             "ARCANE_WHISPER_SERVER, or whisper:<server-bin>::<model.bin>")
+        return "whisper", (server_bin, str(Path(model).expanduser().resolve()))
+    template = spec[len("cmd:"):].strip() if spec.startswith("cmd:") else spec
+    if spec.startswith("cmd:") or "{wav}" in template:
+        try:
+            argv = shlex.split(template)
+        except ValueError as exc:
+            raise ValueError(f"--audio-helper command template does not parse: {exc}") from exc
+        if not argv:
+            raise ValueError("--audio-helper cmd: template is empty")
+        if not any("{wav}" in arg for arg in argv):
+            argv.append("{wav}")
+        return "cmd", argv
+    path = Path(spec).expanduser()
+    if path.is_file() and os.access(path, os.X_OK):
+        return "cmd", [str(path.resolve()), "{wav}"]
+    raise ValueError("--audio-helper must be an http(s) transcription URL, asr[:<model>], whisper:<model.bin>, "
+                     "cmd:<template with {wav}> or an executable taking a WAV path")
+
+
+def _audio_idle_ttl(value: str | float) -> float:
+    seconds = float(value)
+    if not 0 <= seconds <= threading.TIMEOUT_MAX:
+        raise ValueError("Helper idle TTL must be a finite, nonnegative duration")
+    return seconds
+
+
+class _LiveCancel(threading.Event):
+    """Interrupt only the current request, never a shared helper or a later turn."""
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._abort: Callable[[], None] | None = None
+
+    def check(self) -> None:
+        if self.is_set():
+            raise RuntimeError("Live audio turn cancelled")
+
+    @contextmanager
+    def interruptible(self, abort: Callable[[], None]):
+        with self._lock:
+            self.check()
+            self._abort = abort
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._abort = None
+
+    def set(self) -> None:
+        with self._lock:
+            super().set()
+            if self._abort is not None:
+                with suppress(OSError):
+                    self._abort()
+
+
+class _AudioProcess:
+    """Common child, idle timer and per-request command ownership for ASR and TTS."""
+
+    def __init__(self, kind: str, target: Any, *, process: Any, timeout: float,
+                 popen: Callable[..., Any]) -> None:
+        self.kind, self.target, self.process = kind, target, process
+        self.timeout, self._popen = timeout, popen
+        self.idle_ttl = 0.0
+        self._child_lock = threading.Lock()
+        self._commands: set[subprocess.Popen] = set()
+        self._idle_timer: threading.Timer | None = None
+        self._active = 0
+        self._closed = False
+
+    def _start_child(self, startup_cancel: threading.Event | None = None) -> None:
+        port = _free_local_port()
+        if self.kind in ("asr", "tts"):
+            py_bin, script, model, device = self._launch_target
+            cmd = [py_bin, script, "--host", "127.0.0.1", "--port", str(port), "--model", model]
+            if device:
+                cmd += ["--device" if self.kind == "tts" else "--card", device]
+        else:
+            server_bin, model = self._launch_target
+            cmd = [server_bin, "-m", model, "--host", "127.0.0.1", "--port", str(port)]
+        self.target = f"http://127.0.0.1:{port}"
+        _check_startup(startup_cancel)
+        self.process = self._popen(cmd, stdin=subprocess.DEVNULL)
+        try:
+            self.wait_ready(self._start_timeout, startup_cancel)
+        except BaseException:
+            self._stop_child()
+            raise
+
+    def wait_ready(self, timeout: float, startup_cancel: threading.Event | None = None) -> None:
+        """whisper-server: the port accepts connections. asr/tts: GET /health reports status "ready"."""
+        parsed = urlsplit(self.target)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            _check_startup(startup_cancel)
+            if self.process is not None and self.process.poll() is not None:
+                raise RuntimeError(f"audio helper exited during startup (code {self.process.returncode})")
+            if self.kind in ("asr", "tts"):
+                try:
+                    with _helper_opener().open(f"http://127.0.0.1:{parsed.port}/health", timeout=5) as response:
+                        health = json.loads(response.read().decode("utf-8"))
+                        if health.get("status") == "ready":
+                            self._ready_health = health
+                            return
+                except Exception:
+                    pass
+                time.sleep(0.5)
+                continue
+            try:
+                with socket.create_connection(("127.0.0.1", parsed.port), timeout=1):
+                    return
+            except OSError:
+                time.sleep(0.25)
+        raise RuntimeError("audio helper did not become ready before the startup timeout")
+
+    def _stop_child(self) -> None:
+        process, self.process = self.process, None
+        VisionHelper._reap(process)
+
+    def close(self) -> None:
+        with self._child_lock:
+            self._closed = True
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            self._stop_child()
+            while self._commands:
+                self._reap_command(self._commands.pop(), owns_pg=os.name == "posix")
+
+    def _reap_idle(self) -> None:
+        with self._child_lock:
+            # A cancelled timer may already be waiting on this lock when the next clip arrives.
+            if self._idle_timer is threading.current_thread():
+                self._idle_timer = None
+                self._stop_child()
+
+    @contextmanager
+    def _use_child(self):
+        with self._child_lock:
+            if self._closed:
+                raise RuntimeError("Audio helper is closed")
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            if self.process is None:
+                self._start_child()
+            self._active += 1
+        try:
+            yield
+        finally:
+            with self._child_lock:
+                self._active -= 1
+                if self.idle_ttl and not self._active and not self._closed:
+                    self._idle_timer = threading.Timer(self.idle_ttl, self._reap_idle)
+                    self._idle_timer.daemon = True
+                    self._idle_timer.start()
+
+    @staticmethod
+    def _reap_command(process: Any, owns_pg: bool = False) -> None:
+        if process is None:
+            return
+        if owns_pg:
+            # The session leader may already have exited while a grandchild
+            # still owns the output pipes. Its PID remains the group's ID.
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                deadline = time.monotonic() + 0.5
+                while True:
+                    process.poll()  # Collect the leader if it exited.
+                    os.killpg(process.pid, 0)
+                    if time.monotonic() >= deadline:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        break
+                    time.sleep(0.02)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=2)
+        elif process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+
+    def _run_argv(self, argv: list[str], *, cancel: _LiveCancel | None = None,
+                  env: dict[str, str] | None = None) -> bytes:
+        owns_pg = os.name == "posix"
+        with self._child_lock:
+            if self._closed:
+                raise RuntimeError("Audio helper is closed")
+            if cancel is not None:
+                cancel.check()
+            try:
+                process = self._popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, start_new_session=owns_pg,
+                                      **({"env": env} if env is not None else {}))
+            except OSError as exc:
+                raise ChatRequestError(f"Audio helper command failed to start: {exc}") from exc
+            self._commands.add(process)
+        completed = False
+        try:
+            if cancel is None:
+                out, err = process.communicate(timeout=self.timeout)
+            else:
+                def abort():
+                    if owns_pg:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    else:
+                        process.terminate()
+
+                # A wrapper or its descendants can ignore TERM and hold a pipe.
+                # Fall through to the ordinary group reaper in that case.
+                with cancel.interruptible(abort):
+                    deadline = time.monotonic() + self.timeout
+                    while True:
+                        try:
+                            out, err = process.communicate(timeout=min(0.1, deadline - time.monotonic()))
+                            break
+                        except subprocess.TimeoutExpired:
+                            cancel.check()
+                            if time.monotonic() >= deadline:
+                                raise
+            completed = True
+        except subprocess.TimeoutExpired as exc:
+            raise ChatRequestError("Audio helper command timed out") from exc
+        finally:
+            reap_live = False
+            with self._child_lock:
+                if process in self._commands:
+                    self._commands.remove(process)
+                    reap_live = not completed and cancel is not None
+                    if not completed and not reap_live:
+                        self._reap_command(process, owns_pg=owns_pg)
+            if reap_live:
+                # A slow-to-exit cancelled group must not block the next turn's launch.
+                self._reap_command(process, owns_pg=owns_pg)
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+        if self._closed:
+            raise RuntimeError("Audio helper is closed")
+        if process.returncode != 0:
+            detail = (err or b"").decode("utf-8", errors="replace").strip()[-200:]
+            raise ChatRequestError(f"Audio helper command exited {process.returncode}: {detail}")
+        return out or b""
+
+
+class AudioHelper(_AudioProcess):
+    """Transcribes audio for every Arcane model: 16 kHz mono WAV normalization + SHA-256 LRU transcript cache.
+
+    Kinds: ``http`` (OpenAI /v1/audio/transcriptions, falling back to whisper-server /inference), ``asr`` (a
+    managed loopback ``audio_helper_server.py`` child: Whisper / Qwen3-ASR on XPU/CPU, ready once ``/health``
+    says so), ``whisper`` (a managed loopback whisper.cpp ``whisper-server`` child) and ``cmd`` (an argv
+    template run once per clip with ``{wav}`` replaced by a private 16 kHz WAV path; stdout is the transcript).
+    Prefix the spec with ``live:`` to also decode bounded turn snapshots without using the upload cache.
+    Managed children are owned by this object: ``close()`` always reaps them.
+    """
+
+    def __init__(self, kind: str, target: Any, *, process: Any = None, cache_size: int = _AUDIO_CACHE_SIZE,
+                 timeout: float = 300.0, popen: Callable[..., Any] = subprocess.Popen) -> None:
+        if kind not in ("http", "asr", "whisper", "cmd"):
+            raise ValueError(f"unknown audio helper kind {kind!r}")
+        super().__init__(kind, target, process=process, timeout=timeout, popen=popen)
+        self.supports_live_input = False
+        self.cache_size = cache_size
+        self._cache: collections.OrderedDict[str, str] = collections.OrderedDict()
+        self._cache_lock = threading.Lock()
+        self.hits = self.misses = 0
+
+    @classmethod
+    def from_spec(cls, spec: str, *, popen: Callable[..., Any] = subprocess.Popen,
+                  start_timeout: float | None = None, idle_ttl: float | None = None,
+                  startup_cancel: threading.Event | None = None) -> "AudioHelper":
+        kind, target = parse_audio_helper_spec(spec)
+        helper = cls(kind, target, popen=popen)
+        helper.supports_live_input = spec.strip().startswith("live:")
+        if kind not in ("whisper", "asr"):
+            return helper
+        helper._launch_target = target
+        helper.idle_ttl = _audio_idle_ttl(os.environ.get("ARCANE_AUDIO_HELPER_IDLE_TTL", "0")
+                                          if idle_ttl is None else idle_ttl)
+        default_timeout = "900" if kind == "asr" else "300"
+        helper._start_timeout = (start_timeout if start_timeout is not None
+                                 else float(os.environ.get("ARCANE_AUDIO_HELPER_START_TIMEOUT", default_timeout)))
+        if not helper.idle_ttl:
+            helper._start_child(startup_cancel)
+        return helper
+
+    def __bool__(self) -> bool:
+        return True
+
+    def transcribe(self, data: bytes, fmt: str) -> str:
+        """Transcript for raw audio bytes; a repeat of the same bytes is a 0 ms SHA-256 cache hit."""
+        key = hashlib.sha256(data).hexdigest()
+        with self._cache_lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                self.hits += 1
+                return self._cache[key]
+            self.misses += 1
+        wav, wav_fmt = _normalize_audio_wav(data, fmt)
+        if self.idle_ttl:
+            with self._use_child():
+                text = self._run(wav, wav_fmt)
+        else:
+            text = self._run(wav, wav_fmt)
+        with self._cache_lock:
+            self._cache[key] = text
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
+        return text
+
+    def _run(self, data: bytes, fmt: str) -> str:
+        if self.kind in ("http", "asr"):
+            if self.timeout == 300.0:
+                return _audio_helper_transcribe(self.target, data, fmt)
+            return _audio_helper_transcribe(self.target, data, fmt, timeout=self.timeout)
+        if self.kind == "whisper":
+            return _whisper_inference(self.target, data, fmt, timeout=self.timeout)
+        return self._run_command(data, fmt)
+
+    def transcribe_live(self, pcm: bytes, *, language: str | None, final: bool, cancel: _LiveCancel) -> str:
+        """Decode the complete turn so a later partial can replace earlier words."""
+        import wave
+
+        cancel.check()
+        clip = io.BytesIO()
+        with wave.open(clip, "wb") as wav:
+            wav.setparams((1, 2, _WAV_RATE, 0, "NONE", ""))
+            wav.writeframes(pcm)
+        if self.kind == "cmd":
+            env = dict(os.environ, ARCANE_AUDIO_LANGUAGE=language or "", ARCANE_AUDIO_FINAL=str(int(final)))
+            return self._run_command(clip.getvalue(), "wav", cancel=cancel, env=env)
+        with ExitStack() as stack:
+            if self.idle_ttl:
+                stack.enter_context(self._use_child())
+            # Retain the actual socket even when getresponse detaches a Connection: close reply.
+            url = urlsplit(self.target)
+            client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+            base = _helper_base(url.path).removesuffix("/v1")
+            endpoints = [("/inference", ("temperature", "0.0"))]
+            if self.kind != "whisper":
+                endpoints.insert(0, ("/v1/audio/transcriptions", ("model", "whisper-1")))
+            for endpoint, option in endpoints:
+                cancel.check()
+                fields = (option, ("response_format", "json"))
+                if language:
+                    fields += (("language", language),)
+                body, ctype = _audio_multipart(fields, clip.getvalue(), "wav")
+                path = base + endpoint + ("?" + url.query if url.query else "")
+                # TCP/TLS setup has no cancellable socket yet. Bound that phase separately.
+                with closing(client(url.hostname, url.port, timeout=min(5, self.timeout))) as conn:
+                    conn.connect()
+                    sock = conn.sock
+                    sock.settimeout(self.timeout)
+                    with cancel.interruptible(lambda: sock.shutdown(socket.SHUT_RDWR)):
+                        conn.request("POST", path, body, {"Content-Type": ctype,
+                                                        "X-Arcane-Audio-Final": str(int(final))})
+                        with conn.getresponse() as resp:
+                            if resp.status in (404, 405) and endpoint != "/inference":
+                                continue
+                            if resp.status in (429, 503):
+                                raise _LiveError(503, "Live audio helper busy")
+                            if resp.status != 200:
+                                raise _AudioHelperUpstreamError(f"Audio helper returned HTTP {resp.status}")
+                            # Sized reads can return a truncated 200 without raising IncompleteRead.
+                            raw = resp.read(65537)
+                            if resp.length or len(raw) > 65536:
+                                raise _AudioHelperUpstreamError("Invalid live transcript length")
+                            strict = resp.headers.get_content_type() == "application/json"
+                            return _transcript_text(raw, require_json=strict)
+
+    def _run_command(self, data: bytes, fmt: str, *, cancel: _LiveCancel | None = None,
+                     env: dict[str, str] | None = None) -> str:
+        fd, name = tempfile.mkstemp(suffix="." + fmt, prefix="arcane-audio-", dir=_rgb_staging_dir())
+        try:
+            with os.fdopen(fd, "wb") as clip:
+                clip.write(data)
+            argv = [arg.replace("{wav}", name) for arg in self.target]
+            return _transcript_text(self._run_argv(argv, cancel=cancel, env=env), command_stdout=True)
+        finally:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+
+
+_LIVE_PATH = "/v1/audio/live/sessions"
+_LIVE_FORMAT = {"sample_rate": _WAV_RATE, "channels": 1, "encoding": "pcm_s16le"}
+_LIVE_FRAME_BYTES = 2 * _WAV_RATE * 2
+_LIVE_TURN_BYTES = 2 * _WAV_RATE * 30
+_LIVE_IDLE_SECONDS = 60
+
+
+class _LiveError(Exception):
+    def __init__(self, status: int, message: str, **state):
+        super().__init__(message)
+        self.status = status
+        error = {"message": message}
+        if status == 503:
+            error["code"] = "server_busy"
+        elif status == 501:
+            error["type"] = "unsupported"
+        self.body = {"error": error, **state}
+
+
+@dataclass
+class _LiveTurn:
+    default_language: str | None
+    turn_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    seq: int = 0
+    language: str | None = None
+    pcm: bytearray = field(default_factory=bytearray)
+    cancel: _LiveCancel = field(default_factory=_LiveCancel)
+    decoding: threading.Lock = field(default_factory=threading.Lock)
+    touched: float = field(default_factory=time.monotonic)
+
+    def discard(self):
+        self.pcm.clear()
+        self.cancel.set()
+
+
+class LiveAudioManager:
+    """One current turn per session. Never wait for a helper under the session map lock."""
+
+    def __init__(self, helper: AudioHelper, max_sessions: int):
+        self.helper = helper
+        # One spare permit lets a new turn start while an interrupted call unwinds.
+        self.limits = {**_LIVE_FORMAT, "max_sessions": max_sessions, "max_decodes": max_sessions + 1,
+                       "max_frame_bytes": _LIVE_FRAME_BYTES, "max_turn_bytes": _LIVE_TURN_BYTES,
+                       "idle_seconds": _LIVE_IDLE_SECONDS}
+        self._turns: dict[str, _LiveTurn] = {}
+        self._lock = threading.Lock()
+        self._active = 0
+        self._closed = False
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            for turn in self._turns.values():
+                turn.discard()
+            self._turns.clear()
+
+    def _sweep(self):
+        cutoff = time.monotonic() - self.limits["idle_seconds"]
+        for sid, turn in list(self._turns.items()):
+            if not turn.decoding.locked() and turn.touched <= cutoff:
+                self._turns.pop(sid).discard()
+
+    def create(self, options: dict) -> dict:
+        for key, value in _LIVE_FORMAT.items():
+            supplied = options.get(key, value)
+            if type(supplied) is not type(value) or supplied != value:
+                raise _LiveError(400, f"{key} must be {value}")
+        with self._lock:
+            self._sweep()
+            if self._closed or len(self._turns) >= self.limits["max_sessions"]:
+                raise _LiveError(503, "Live audio session capacity is full")
+            sid = uuid.uuid4().hex
+            turn = self._turns[sid] = _LiveTurn(options.get("language"))
+            return {"session_id": sid, "turn_id": turn.turn_id, "seq": 0,
+                    **_LIVE_FORMAT, "limits": self.limits}
+
+    def _current(self, sid: str, turn_id: str | None = None) -> _LiveTurn:
+        turn = self._turns.get(sid)
+        if turn is None:
+            raise _LiveError(404, "Unknown live audio session")
+        if turn_id is not None and turn.turn_id != turn_id:
+            raise _LiveError(409, "Stale live audio turn", turn_id=turn.turn_id, seq=turn.seq)
+        return turn
+
+    def turn_id(self, sid: str) -> str:
+        # Bind even an untagged request to the turn current before reading its body.
+        with self._lock:
+            self._sweep()
+            return self._current(sid).turn_id
+
+    def delete(self, sid: str) -> dict:
+        with self._lock:
+            self._sweep()
+            self._current(sid)
+            self._turns.pop(sid).discard()
+            return {"session_id": sid, "closed": True}
+
+    def cancel(self, sid: str, turn_id: str) -> dict:
+        with self._lock:
+            turn = self._current(sid, turn_id)
+            cleared = len(turn.pcm)
+            turn.discard()
+            fresh = self._turns[sid] = _LiveTurn(turn.default_language)
+            return {"session_id": sid, "cancelled_turn_id": turn.turn_id, "turn_id": fresh.turn_id,
+                    "seq": 0, "type": "cancelled", "cleared_bytes": cleared}
+
+    def _transcribe(self, sid: str, turn: _LiveTurn, pcm: bytes, language: str | None,
+                    final: bool, client: _StreamCancel) -> str:
+        def check_disconnect():
+            client.poll_client()
+            if client.disconnected:
+                with self._lock:
+                    if self._turns.get(sid) is turn:
+                        self._turns.pop(sid).discard()
+
+        def watch_disconnect():
+            while not client.wait(0.05):
+                check_disconnect()
+
+        if not pcm.strip(b"\0"):  # Digital silence must never prompt a guess from the ASR.
+            check_disconnect()
+            return ""
+        # Only a bounded, active live decode needs a watcher. No idle timers or work queue.
+        watcher = threading.Thread(target=watch_disconnect, daemon=True)
+        watcher.start()
+        try:
+            turn.cancel.check()
+            return self.helper.transcribe_live(pcm, language=language, final=final, cancel=turn.cancel)
+        finally:
+            client.set()
+            watcher.join()
+            if not client.disconnected:
+                check_disconnect()  # Even a fast decode may have lost its client.
+
+    def decode(self, sid: str, turn_id: str, frame: bytes, language: str | None,
+               final: bool, client: _StreamCancel) -> dict:
+        with self._lock:
+            turn = self._current(sid, turn_id)
+            before = len(turn.pcm)
+            if len(frame) > self.limits["max_frame_bytes"] or before + len(frame) > self.limits["max_turn_bytes"]:
+                raise _LiveError(413, "Live audio frame or turn exceeds the byte limit")
+            if len(frame) % 2 or (not frame and not final):
+                raise _LiveError(400, "Supply whole, nonempty PCM16 samples")
+            if final and not before and not frame:
+                raise _LiveError(409, "No audio to commit", turn_id=turn.turn_id, seq=turn.seq)
+            if self._active >= self.limits["max_decodes"] or not turn.decoding.acquire(blocking=False):
+                raise _LiveError(503, "Live audio decode busy")
+            self._active += 1
+            turn.pcm.extend(frame)
+            pcm = bytes(turn.pcm)
+            language = language or turn.language or turn.default_language
+        try:
+            try:
+                text = self._transcribe(sid, turn, pcm, language, final, client)
+                if not isinstance(text, str):
+                    raise ValueError("Expected a transcript")
+            except Exception as exc:
+                with self._lock:
+                    self._current(sid, turn_id)  # An abort supersedes an upstream error.
+                    del turn.pcm[before:]  # Retrying this frame must not duplicate it.
+                if isinstance(exc, _LiveError):
+                    raise
+                raise _LiveError(502, "Live audio helper failed") from exc
+            with self._lock:
+                self._current(sid, turn_id)
+                turn.cancel.check()
+                turn.seq += 1
+                turn.language = language
+                result = {"session_id": sid, "turn_id": turn_id, "seq": turn.seq, "language": language,
+                          "type": "final" if final else "partial", "text": text}
+                if final:
+                    turn.pcm.clear()
+                    fresh = self._turns[sid] = _LiveTurn(turn.default_language)
+                    result["next_turn_id"] = fresh.turn_id
+                return result
+        finally:
+            with self._lock:
+                turn.touched = time.monotonic()
+                turn.decoding.release()
+                self._active -= 1
+
+
+_TTS_HELPER_HINT = ("Speech output requires --tts-helper tts[:<model>[@<device>]], "
+                    "--tts-helper http://HOST:PORT/v1 or --tts-helper 'cmd:program {text} {wav}'")
+_TTS_BODY_BYTES = 512 * 1024
+_TTS_METADATA = ("sample_rate", "channels", "sample_format", "voices", "formats", "streaming",
+                 "backend", "model", "device", "loaded", "load_ms", "vram_bytes")
+
+
+def _tts_python() -> str:
+    import shutil
+
+    override = os.environ.get("ARCANE_TTS_PYTHON", "").strip()
+    if override:
+        resolved = shutil.which(override) or override
+        if not Path(resolved).is_file() or not os.access(resolved, os.X_OK):
+            raise ValueError(f"ARCANE_TTS_PYTHON is not an executable Python: {override}")
+        return resolved
+    candidates = ["/mnt/fast-ai/venvs/arcane-tts/bin/python3", *_ASR_PYTHON_CANDIDATES]
+    if sys.platform == "win32" and (local := os.environ.get("LOCALAPPDATA")):
+        candidates.append(str(Path(local) / "Programs/Arcane/tts-venv/Scripts/python.exe"))
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return sys.executable
+
+
+def parse_tts_helper_spec(spec: str) -> tuple[str, Any]:
+    spec = spec.strip()
+    if spec == "tts" or spec.startswith("tts:"):
+        model, sep, device = ("auto" if spec == "tts" else spec[4:]).partition("@")
+        if not model.strip() or (sep and (not device.strip() or "@" in device)):
+            raise ValueError("--tts-helper expects tts or tts:<model>[@<device>]")
+        script = Path(__file__).with_name("tts_helper_server.py")
+        return "tts", (_tts_python(), str(script), model.strip(), device.strip())
+    if spec.startswith("cmd:"):
+        import shlex
+
+        argv = shlex.split(spec[4:])
+        if not argv or not all(any(key in arg for arg in argv) for key in ("{text}", "{wav}")):
+            raise ValueError("--tts-helper cmd: needs both {text} and {wav}")
+        return "cmd", argv
+    parsed = urlsplit(spec)
+    if parsed.scheme in ("http", "https") and parsed.hostname and parsed.port != 0:
+        return "http", spec
+    raise ValueError(_TTS_HELPER_HINT)
+
+
+class TtsHelper(_AudioProcess):
+    """Speech synthesis on an independent HTTP connection per request."""
+
+    def __init__(self, kind: str, target: Any, *, process: Any = None, timeout: float = 300.0,
+                 popen: Callable[..., Any] = subprocess.Popen) -> None:
+        if kind not in ("http", "tts", "cmd"):
+            raise ValueError(f"unknown TTS helper kind {kind!r}")
+        super().__init__(kind, target, process=process, timeout=timeout, popen=popen)
+        self._ready_health: dict = {}
+        if kind == "cmd":
+            self._ready_health = {"backend": "cmd", "voices": [], "formats": ["wav"], "streaming": False}
+
+    @classmethod
+    def from_spec(cls, spec: str, *, popen: Callable[..., Any] = subprocess.Popen,
+                  start_timeout: float = 900.0, idle_ttl: float = 0,
+                  startup_cancel: threading.Event | None = None) -> "TtsHelper":
+        kind, target = parse_tts_helper_spec(spec)
+        helper = cls(kind, target, popen=popen)
+        if kind == "tts":
+            import atexit
+
+            helper._launch_target = target
+            helper._start_timeout = start_timeout
+            helper.idle_ttl = _audio_idle_ttl(idle_ttl)
+            # A lazy bundled helper accepts these formats before loading any voice weights.
+            helper._ready_health = {"model": target[2], "device": target[3] or "auto", "loaded": False,
+                                    "formats": ["wav", "pcm"], "streaming": True}
+            if not helper.idle_ttl:
+                helper._start_child(startup_cancel)
+            atexit.register(helper.close)
+        return helper
+
+    def close(self) -> None:
+        if self.kind == "tts":
+            import atexit
+
+            atexit.unregister(self.close)
+        super().close()
+
+    @contextmanager
+    def _request(self, endpoint: str, body: bytes | None = None, *, timeout: float | None = None,
+                 cancel: _StreamCancel | None = None):
+        with ExitStack() as stack:
+            if self.kind == "tts" and endpoint != "/health":
+                stack.enter_context(self._use_child())
+            url = urlsplit(self.target)
+            root = url.path.rstrip("/").removesuffix("/audio/speech").removesuffix("/v1")
+            path = root + endpoint + ("?" + url.query if url.query else "")
+            client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+            conn = client(url.hostname, url.port, timeout=timeout or self.timeout)
+            try:
+                conn.request("GET" if body is None else "POST", path, body,
+                             {"Content-Type": "application/json"} if body is not None else {})
+                if cancel is not None:
+                    threading.Thread(target=cancel.watch_speech, args=(conn.sock,), daemon=True).start()
+                # Also close the response's socket file on abort, even when the upstream sent Connection: close.
+                with conn.getresponse() as response:
+                    yield response
+            finally:
+                if cancel is not None:
+                    cancel.set()
+                conn.close()
+
+    def metadata(self) -> dict:
+        # Device choice can change on first synthesis. Polls must neither wake an idle child nor extend its TTL.
+        process = self.process
+        if self.kind == "http" or (process is not None and process.poll() is None):
+            try:
+                with self._request("/health", timeout=1) as response:
+                    if response.status == 200:
+                        data = json.load(response)
+                        if (isinstance(data, dict) and data.get("status", "ready") == "ready"
+                                and self.process is process):
+                            self._ready_health = data
+            except (OSError, http.client.HTTPException, ValueError, RecursionError):
+                pass
+        health = self._ready_health
+        out = {"enabled": True, **{key: health[key] for key in _TTS_METADATA if key in health}}
+        if self.kind == "tts" and (process is None or process.poll() is not None):
+            out["loaded"] = False
+            out.pop("vram_bytes", None)
+        return out
+
+    def voices(self) -> Any:
+        if self.kind == "cmd":
+            return {"voices": []}
+        with self._request("/v1/audio/voices") as response:
+            if response.status != 200:
+                raise RuntimeError(f"voices returned HTTP {response.status}")
+            return json.load(response)
+
+    def speech(self, body: bytes, cancel: _StreamCancel | None = None):
+        return self._request("/v1/audio/speech", body, cancel=cancel)
+
+    def synthesize(self, request: dict) -> bytes:
+        text = request.get("input")
+        if not isinstance(text, str) or not text.strip() or "\0" in text:
+            raise ChatRequestError("Speech input must be a nonempty string")
+        if len(text.encode("utf-8")) > 65536:
+            raise ChatRequestError("Command helper speech input exceeds 64 KiB")
+        if request.get("stream") is True:
+            raise UnsupportedInput("Command helpers do not support streaming")
+        raw_fmt = request.get("response_format")
+        fmt = ("wav" if raw_fmt in (None, "") else
+               (raw_fmt.strip().lower() if isinstance(raw_fmt, str) else ""))
+        if fmt != "wav":
+            raise UnsupportedInput("Command helpers produce WAV only")
+        with tempfile.TemporaryDirectory(prefix="arcane-tts-") as directory:
+            wav = Path(directory) / "speech.wav"
+            argv = []
+            for idx, arg in enumerate(self.target):
+                if arg == "{text}":
+                    safe_text = (" " + text) if (text.startswith("-") and "--" not in self.target[:idx]) else text
+                    argv.append(safe_text)
+                else:
+                    argv.append(arg.replace("{wav}", str(wav)).replace("{text}", text))
+            try:
+                self._run_argv(argv)
+            except ChatRequestError as exc:
+                raise RuntimeError("Speech command failed") from exc
+            data = wav.read_bytes()
+            if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+                raise RuntimeError("Speech command did not produce WAV audio")
+            return data
+
+
+def _nonnegative_int(value: str) -> int:
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer (0 disables the limit)")
+    return n
+
+
+def _drain_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a number of seconds") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("must be finite and greater than zero")
+    return seconds
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine (native GGUF tokenizer)")
+    ap.add_argument("--engine-bin", required=True)
+    ap.add_argument("--native-tokenizer-helper", default="", metavar="PATH",
+                    help="Opt in to the local arcane_tokenizer CPU helper; falls back to worker tokenizer")
+    ap.add_argument("--tokhelper", default="", help="Optional legacy tokhelper path; omit or pass 'native' for built-in GGUF tokenizer")
+    ap.add_argument("--on-card", default="")
+    ap.add_argument("--model", required=True, help="Path to GGUF file")
+    ap.add_argument("--ple", default="", help="Optional secondary shard / PLE GGUF path")
+    ap.add_argument("--mtp-weights", help="Qwen4 layer 40 drafter override (GGUF, safetensors file, or shard directory; defaults to B70_MTP_WEIGHTS)")
+    ap.add_argument("--model-name", default="b70-model")
+    ap.add_argument("--qwen35-chat-framing", choices=QWEN35_CHAT_FRAMINGS, type=_qwen35_chat_framing,
+                    default=os.environ.get("B70_QWEN35_CHAT_FRAMING", "preserve"),
+                    help="Qwen3.5 Python fallback only: preserve whitespace or trim rendered message bodies "
+                         "(B70_QWEN35_CHAT_FRAMING, default preserve)")
+    ap.add_argument("--card", type=int, default=0)
+    ap.add_argument("--cards", default="", help="Comma-separated card indices for TP or deepseek41 EP (1..8 cards)")
+    ap.add_argument("--replicas", type=int, default=1, help="Number of independent data-parallel b70_engine replicas")
+    ap.add_argument("--exit-on-replica-exhaustion", action="store_true",
+                    default=os.environ.get("B70_SERVER_EXIT_ON_REPLICA_EXHAUSTION") == "1",
+                    help="Exit 1 when all workers retire for an external supervisor "
+                         "(B70_SERVER_EXIT_ON_REPLICA_EXHAUSTION=1, default off)")
+    ap.add_argument("--drain-timeout", type=_drain_seconds, metavar="SECONDS",
+                    default=os.environ.get("B70_SERVER_DRAIN_TIMEOUT", _DEFAULT_DRAIN_TIMEOUT),
+                    help="Time allowed to drain and reset a failed request, renewed on generation progress "
+                         "(B70_SERVER_DRAIN_TIMEOUT, default %(default)s seconds)")
+    ap.add_argument("--stall-timeout", type=_drain_seconds, metavar="SECONDS",
+                    default=os.environ.get("B70_SERVER_STALL_TIMEOUT", _DEFAULT_STALL_TIMEOUT),
+                    help="Single-slot worker timeout per reply (including prefill) or POSIX pipe write. "
+                         "Increase for slow long-context prefills "
+                         "(B70_SERVER_STALL_TIMEOUT, default %(default)s seconds)")
+    ap.add_argument(
+        "--replica-cards",
+        default="",
+        help="Semicolon-separated disjoint card groups per replica (e.g. '0;1;2;3;4;5' or '0,1;2,3;4,5')",
+    )
+    ap.add_argument("--ctx", type=int, default=8192)
+    ap.add_argument("--prefix-cache-dir", help="Enable Dense exact-prefix checkpoints in this directory")
+    ap.add_argument("--prefix-cache-max-bytes", type=int, help="Checkpoint directory budget (default 536870912)")
+    ap.add_argument("--kv", choices=("f16", "q8", "q8_0"), default=None, help="KV cache precision (default: f16 for lossless, q8_0 for balanced/speed; "
+                    "f16 in every mode for deepseek41, which refuses q8_0; muse-glimmer defaults to f16 and accepts explicit q8_0 for balanced/speed)")
+    ap.add_argument("--mode", "--quality", dest="mode", choices=("lossless", "balanced", "speed"), default=None,
+                    help="Quality/speed mode: lossless (FP16 KV, bit-exact), balanced (Q8_0 KV, near-lossless), speed (Q8_0 KV + MoE top-k + relaxed spec)")
+    ap.add_argument("--speed-topk", type=int, default=None, help="Active MoE experts in speed mode (e.g. 6)")
+    ap.add_argument("--speed-delta", type=float, default=None, help="Relaxed speculative logit margin in speed mode (e.g. 0.35)")
+    ap.add_argument("--decode-wire", choices=("auto", "f32", "bf16"), default=None,
+                    help="TP>1 decode allreduce wire (default auto: f32 in lossless, bf16 in balanced/speed; bf16 is lossy)")
+    ap.add_argument("--p2p", choices=("auto", "off"), default=None,
+                    help="Direct GPU P2P on TP>1: auto (default, with host fallback) or off (host-staging AllReduce)")
+    ap.add_argument("--no-p2p", dest="p2p", action="store_const", const="off",
+                    help="Disable direct GPU P2P on TP>1 (alias for --p2p off)")
+    ap.add_argument("--embed-host", action=argparse.BooleanOptionalAction, default=None,
+                    help="Enable or disable host embeddings (deepseek41 only)")
+    ap.add_argument("--moe-host-gb", type=_moe_host_gb, default=None, metavar="auto|GiB",
+                    help="Host RAM for expert offload, auto or 0..4096 GiB (deepseek41 only)")
+    ap.add_argument("--xeh", type=_xeh_path, default=None, metavar="auto|off|PATH",
+                    help="Expert usage profile (deepseek41 only)")
+    ap.add_argument("--prefill-borrow", action=argparse.BooleanOptionalAction, default=None,
+                    help="Enable or disable borrowing during prefill (deepseek41 only)")
+    ap.add_argument("--mtp", type=int, default=-1,
+                    help="MTP speculative draft depth 0..7 (-1 = auto); Qwen4 wide MTP uses depths 1..3 with 2..8 slots")
+    ap.add_argument("--lookup", "--prompt-lookup", dest="lookup", type=int, default=None,
+                    help="Prompt-lookup n-gram draft depth 0..7 verified by the target model (--slots 1; no --mtp, "
+                         "--dflash or --draft; DeepSeek-V4.1 takes 1..5 instead of a DSpark --draft). "
+                         "Omitted defers to B70_PROMPT_LOOKUP; 0 disables explicitly")
+    ap.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A)")
+    ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
+    ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
+    ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64 (>1 enables continuous wide-batching)")
+    ap.add_argument("--max-in-flight", type=_nonnegative_int, default=0, metavar="N",
+                    help="Limit running plus queued generation requests across all replicas (default 0: unlimited)")
+    ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1..8, no --mtp > 0)")
+    ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=None,
+                    help="Maximum drafts per step (1..7 for Qwen4, Inkling-2 or Muse Glimmer DFlash-2 [Muse default 3], "
+                    "1..4 for Gemma-4 or Qwen3.5-family MTP, "
+                    "1..5 for DeepSeek-V4.1 DSpark; default 5)")
+    ap.add_argument("--draft", default="", help="Single-slot Inkling-2-Mini or Muse Glimmer DFlash-2 drafter, Gemma-4 assistant, "
+                    "compatible Qwen3.5-family dense nextn drafter, or DeepSeek-V4.1 DSpark drafter GGUF")
+    ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1, compatible with muse-glimmer "
+                    "--draft). Image inputs accept base64, "
+                    "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--tool-dialect", choices=TOOL_DIALECT_CHOICES, default="auto",
+                    help="Function call format (auto reads the model's tokenizer chat template)")
+    ap.add_argument("--strict-params", action="store_true",
+                    help="Reject non-greedy sampling parameters when the engine lacks sampling support")
+    ap.add_argument("--port", type=int, default=8001)
+    ap.add_argument("--cors-origins", default=os.environ.get("ARCANE_CORS_ORIGINS", "*"),
+                    help="Comma-separated browser origins or * (default ARCANE_CORS_ORIGINS or *)")
+    ap.add_argument("--tts-helper", metavar="URL_OR_SPEC",
+                    help="Speech synthesis via tts[:model[@device]], http(s)://host[:port][/v1] "
+                         "or cmd:program {text} {wav}")
+    ap.add_argument("--tts-helper-idle-ttl", type=_audio_idle_ttl, default=0, metavar="SECONDS",
+                    help="Load managed TTS on demand and reap after this many idle seconds (0 keeps it loaded)")
+    ap.add_argument("--vision-helper", default="", metavar="URL_OR_SPEC",
+                    help="Secondary vision model for text-only primaries: an OpenAI-compatible URL "
+                         "(http://127.0.0.1:PORT[/v1]) or a managed '<model.gguf>::<mmproj.gguf>' / catalog ID")
+    ap.add_argument("--vision-helper-card", type=int, default=None,
+                    help="Card for a managed --vision-helper (default: the lowest card no replica uses)")
+    ap.add_argument("--vision-helper-mode", choices=VISION_HELPER_MODES, default="auto",
+                    help="Helper prompt: auto/ui (OCR + UI elements with [x, y]), ocr, or describe")
+    ap.add_argument("--audio-helper", default="", metavar="URL_OR_SPEC",
+                    help="Transcriber for input_audio/audio_url parts: an OpenAI-compatible "
+                         "/v1/audio/transcriptions URL (whisper-server /inference fallback), a managed "
+                         "'asr[:<model>]' XPU/CPU helper (Whisper / Qwen3-ASR; aliases whisper-tiny.en, "
+                         "whisper-base.en, whisper-small, qwen3-asr-0.6b; $ARCANE_ASR_PYTHON, "
+                         "$ARCANE_AUDIO_HELPER_CARD), a managed 'whisper:[<server-bin>::]<model.bin>', "
+                         "or 'cmd:<template with {wav}>'. Prefix the spec with 'live:' for live PCM turns.")
+    ap.add_argument("--max-live-audio-sessions", type=_nonnegative_int, default=2, metavar="N",
+                    help="Concurrent sessions per live: audio helper (default 2, 0 disables live input)")
+    ap.add_argument("--audio-helper-idle-ttl", type=_audio_idle_ttl, metavar="SECONDS",
+                    default=os.environ.get("ARCANE_AUDIO_HELPER_IDLE_TTL", "0"),
+                    help="Start managed ASR/Whisper on demand and unload after this many idle seconds "
+                         "(ARCANE_AUDIO_HELPER_IDLE_TTL, default 0 starts immediately and stays loaded)")
+    ap.add_argument("--video-audio", action="store_true",
+                    help="Transcribe each video_url soundtrack via --audio-helper and prepend [Video Audio]")
+    return ap
+
+
+def _ollama_chat_request(body: dict) -> dict:
+    options = body.get("options", {})
+    if not isinstance(options, dict):
+        raise ChatRequestError("options must be an object")
+    req = {"stream": _parse_strict_bool(body.get("stream", True), "stream")}
+    if "format" in body:
+        req["format"] = body["format"]
+    # Ollama's boolean thinking switch (#290) maps onto the existing architecture-specific
+    # enable_thinking flag. Omitted/null and named levels ("low"/"medium"/"high") keep the
+    # model's default path; any other JSON type is a client error, not a silent drop.
+    think = body.get("think")
+    if isinstance(think, bool):
+        req["enable_thinking"] = think
+    elif think is not None and not isinstance(think, str):
+        raise ChatRequestError("think must be a boolean or a thinking level string")
+    for name in ("temperature", "top_p", "top_k", "min_p", "seed", "stop"):
+        if name in options:
+            req[name] = options[name]
+    for name, target in (("repeat_penalty", "repetition_penalty"), ("repeat_last_n", "repetition_last_n"),
+                         ("num_predict", "max_tokens")):
+        if name in options:
+            req[target] = options[name]
+    if "max_tokens" in req and (type(req["max_tokens"]) is not int
+                                or not -1 <= req["max_tokens"] <= _MAX_GENERATION_TOKENS):
+        raise ChatRequestError(f"num_predict must be an integer between -1 and {_MAX_GENERATION_TOKENS}")
+    if req.get("seed") == -1:
+        req.pop("seed")  # Ollama's random seed convention
+    messages = body.get("messages", [])
+    if not isinstance(messages, list) or any(not isinstance(msg, dict) for msg in messages):
+        raise ChatRequestError("messages must be a list of message objects")
+    converted = []
+    for msg in messages:
+        msg = dict(msg)
+        if msg.get("role") == "assistant" and "thinking" in msg:
+            msg["reasoning_content"] = msg["thinking"]
+        if msg.get("role") == "tool" and "tool_name" in msg:
+            msg["name"] = msg["tool_name"]
+        if isinstance(msg.get("tool_calls"), list):
+            msg["tool_calls"] = [
+                {"type": "function", **call} if isinstance(call, dict) else call
+                for call in msg["tool_calls"]
+            ]
+        if msg.get("images"):
+            images = msg["images"]
+            if not isinstance(images, list) or any(not isinstance(data, str) for data in images):
+                raise ChatRequestError("images must be a list of base64 strings")
+            parts = []
+            for data in images:
+                url = data if data.startswith("data:image/") else f"data:{_sniff_image_mime(data)};base64," + data
+                parts.append({"type": "image_url", "image_url": {"url": url}})
+            text = msg.get("content", "")
+            if text:
+                parts.append({"type": "text", "text": text})
+            msg["content"] = parts
+        converted.append(msg)
+    req["messages"] = converted
+    if body.get("tools") is not None and body["tools"] != []:
+        req["tools"] = body["tools"]
+        for field in ("tool_choice", "parallel_tool_calls"):
+            if field in body:
+                req[field] = body[field]
+    return req
+
+
+_IMAGE_MAGIC = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"P6", "image/x-portable-pixmap"),
+    (b"BM", "image/bmp"),
+    (b"II*\x00", "image/tiff"),
+    (b"MM\x00*", "image/tiff"),
+)
+
+
+def _sniff_image_mime(data_b64: str) -> str:
+    """MIME type from an image's magic bytes (Ollama sends bare base64 without a media type)."""
+    try:
+        head = base64.b64decode(data_b64[:24], validate=False)
+    except ValueError:
+        return "image/unknown"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    for magic, mime in _IMAGE_MAGIC:
+        if head.startswith(magic):
+            return mime
+    return "image/unknown"
+
+
+def _ollama_generate_request(body: dict) -> dict:
+    """Map Ollama /api/generate (prompt, images, system) onto the /api/chat request path."""
+    if body.get("raw"):
+        raise ChatRequestError("raw /api/generate is not supported; omit raw to use the model chat template")
+    prompt = body.get("prompt", "")
+    system = body.get("system")
+    if not isinstance(prompt, str):
+        raise ChatRequestError("prompt must be a string")
+    if system is not None and not isinstance(system, str):
+        raise ChatRequestError("system must be a string")
+    user: dict[str, Any] = {"role": "user", "content": prompt}
+    if body.get("images") is not None:
+        user["images"] = body["images"]
+    messages = ([{"role": "system", "content": system}] if system else []) + [user]
+    if not prompt and not user.get("images"):
+        messages = []  # Same lifecycle probe as /api/chat with no messages.
+    chat = {k: v for k, v in body.items() if k in ("options", "stream", "think", "model", "format")}
+    return _ollama_chat_request({**chat, "messages": messages})
+
+
+def _ollama_generate_event(event: dict) -> dict:
+    message = event.pop("message", {})
+    out = {"model": event.pop("model"), "created_at": event.pop("created_at"),
+           "response": message.get("content") or ""}
+    if message.get("thinking"):
+        out["thinking"] = message["thinking"]
+    out.update(event)
+    return out
+
+
+_ANTHROPIC_STOP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use"}
+
+
+def _anthropic_text_blocks(value: Any, field: str) -> str:
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list) or any(not isinstance(b, dict) or b.get("type") != "text" for b in value):
+        raise ChatRequestError(f"{field} must be a string or a list of text blocks")
+    return "\n\n".join(str(b.get("text") or "") for b in value)
+
+
+def _anthropic_image_part(block: dict) -> dict:
+    source = block.get("source")
+    if not isinstance(source, dict):
+        raise ChatRequestError("image blocks need a source object")
+    if source.get("type") == "base64":
+        media, data = source.get("media_type"), source.get("data")
+        if not isinstance(media, str) or not media.startswith("image/") or not isinstance(data, str):
+            raise ChatRequestError("base64 image sources need an image/* media_type and data")
+        url = f"data:{media};base64,{data}"
+    elif source.get("type") == "url" and isinstance(source.get("url"), str) and source["url"]:
+        url = source["url"]
+    else:
+        raise ChatRequestError("image source.type must be base64 or url")
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def _anthropic_tool_result(block: dict) -> dict:
+    content = block.get("content", "")
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append({"type": "text", "text": str(item.get("text") or "")})
+            elif isinstance(item, dict) and item.get("type") == "image":
+                parts.append(_anthropic_image_part(item))
+            else:
+                raise ChatRequestError("tool_result content must be text or image blocks")
+        if all(p["type"] == "text" for p in parts):
+            content = "".join(p["text"] for p in parts)
+        else:
+            content = parts
+    elif not isinstance(content, str):
+        raise ChatRequestError("tool_result content must be a string or a list of blocks")
+    if block.get("is_error"):
+        if isinstance(content, str):
+            content = "Error: " + content
+        else:
+            content.insert(0, {"type": "text", "text": "Error: "})
+    tool_id = block.get("tool_use_id")
+    if not isinstance(tool_id, str) or not tool_id:
+        raise ChatRequestError("tool_result blocks need a tool_use_id")
+    return {"role": "tool", "tool_call_id": tool_id, "content": content}
+
+
+def _anthropic_chat_request(body: dict) -> dict:
+    """Map an Anthropic Messages API request onto Arcane's chat pipeline."""
+    config = body.get("output_config")
+    if config is not None:
+        if not isinstance(config, dict):
+            raise ChatRequestError("output_config must be an object")
+        if config.keys() - {"format"}:
+            raise ChatRequestError("Only format is supported in output_config")
+    max_tokens = body.get("max_tokens")
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ChatRequestError("max_tokens must be a positive integer")
+    stream = _parse_strict_bool(body.get("stream", False), "stream")
+    req: dict[str, Any] = {"max_tokens": max_tokens, "stream": stream}
+    if config is not None:
+        req["output_config"] = config
+    for name in ("temperature", "top_p", "top_k"):
+        if body.get(name) is not None:
+            req[name] = body[name]
+    stops = body.get("stop_sequences")
+    if stops is not None:
+        if not isinstance(stops, list) or any(not isinstance(s, str) or not s for s in stops):
+            raise ChatRequestError("stop_sequences must be a list of nonempty strings")
+        if stops:
+            req["stop"] = stops
+    thinking = body.get("thinking")
+    if thinking is not None:
+        kind = thinking.get("type") if isinstance(thinking, dict) else None
+        if kind not in ("enabled", "disabled", "adaptive"):
+            raise ChatRequestError("thinking.type must be enabled, disabled or adaptive")
+        req["enable_thinking"] = kind != "disabled"
+    messages: list[dict] = []
+    system = body.get("system")
+    if system not in (None, "", []):
+        messages.append({"role": "system", "content": _anthropic_text_blocks(system, "system")})
+    raw = body.get("messages")
+    if not isinstance(raw, list) or not raw or any(not isinstance(m, dict) for m in raw):
+        raise ChatRequestError("messages must be a nonempty list of message objects")
+    for m in raw:
+        role, content = m.get("role"), m.get("content")
+        if role not in ("user", "assistant"):
+            raise ChatRequestError("message role must be user or assistant")
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list) or not content or any(not isinstance(b, dict) for b in content):
+            raise ChatRequestError("message content must be a string or a nonempty list of content blocks")
+        parts: list[dict] = []
+        calls: list[dict] = []
+        reasoning: list[str] = []
+        for block in content:
+            kind = block.get("type")
+            if kind == "text":
+                parts.append({"type": "text", "text": str(block.get("text") or "")})
+            elif kind == "image" and role == "user":
+                parts.append(_anthropic_image_part(block))
+            elif kind == "tool_use" and role == "assistant":
+                name, args = block.get("name"), block.get("input", {})
+                if not isinstance(name, str) or not isinstance(args, dict):
+                    raise ChatRequestError("tool_use blocks need a name and an input object")
+                calls.append({"id": str(block.get("id") or "toolu_" + uuid.uuid4().hex), "type": "function",
+                              "function": {"name": name, "arguments": _tool_json(args)}})
+            elif kind == "tool_result" and role == "user":
+                messages.append(_anthropic_tool_result(block))
+            elif kind in ("thinking", "redacted_thinking") and role == "assistant":
+                if isinstance(block.get("thinking"), str):
+                    reasoning.append(block["thinking"])
+            else:
+                raise ChatRequestError(f"Unsupported {role} content block type {kind!r}")
+        if role == "assistant":
+            msg: dict[str, Any] = {"role": "assistant", "content": "".join(p["text"] for p in parts)}
+            if calls:
+                msg["tool_calls"] = calls
+            if reasoning:
+                msg["reasoning_content"] = "".join(reasoning)
+            messages.append(msg)
+        elif parts:
+            messages.append({"role": "user", "content": parts})
+    tools = body.get("tools")
+    if tools not in (None, []):
+        if not isinstance(tools, list):
+            raise ChatRequestError("tools must be a list")
+        converted = []
+        for tool in tools:
+            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or \
+                    tool.get("type") not in (None, "custom"):
+                raise ChatRequestError("Only custom client tools (name, description, input_schema) are supported")
+            fn = {"name": tool["name"], "parameters": tool.get("input_schema") or {"type": "object", "properties": {}}}
+            if tool.get("description"):
+                fn["description"] = tool["description"]
+            converted.append({"type": "function", "function": fn})
+        req["tools"] = converted
+    choice = body.get("tool_choice")
+    if choice is not None:
+        kind = choice.get("type") if isinstance(choice, dict) else None
+        if kind == "tool" and isinstance(choice.get("name"), str):
+            req["tool_choice"] = {"type": "function", "function": {"name": choice["name"]}}
+        elif kind in ("auto", "any", "none"):
+            req["tool_choice"] = {"auto": "auto", "any": "required", "none": "none"}[kind]
+        else:
+            raise ChatRequestError("tool_choice.type must be auto, any, tool or none")
+        if choice.get("disable_parallel_tool_use") is True:
+            req["parallel_tool_calls"] = False
+    req["messages"] = messages
+    return req
+
+
+def _anthropic_stop(finish_reason: str, stop_sequence: str | None) -> dict:
+    reason = "stop_sequence" if stop_sequence is not None else _ANTHROPIC_STOP.get(finish_reason, "end_turn")
+    return {"stop_reason": reason, "stop_sequence": stop_sequence}
+
+
+def _anthropic_message(msg_id: str, model: str, msg: dict, finish_reason: str, usage: dict,
+                       stop_sequence: str | None = None) -> dict:
+    content: list[dict] = []
+    if msg.get("reasoning_content"):
+        content.append({"type": "thinking", "thinking": msg["reasoning_content"], "signature": ""})
+    if msg.get("content"):
+        content.append({"type": "text", "text": msg["content"]})
+    for call in msg.get("tool_calls") or []:
+        try:
+            args = _history_arguments(call["function"])
+        except ChatRequestError:
+            args = {}
+        content.append({"type": "tool_use", "id": call.get("id") or "toolu_" + uuid.uuid4().hex,
+                        "name": call["function"]["name"], "input": args})
+    return {"id": msg_id, "type": "message", "role": "assistant", "model": model, "content": content,
+            **_anthropic_stop(finish_reason, stop_sequence),
+            "usage": {"input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"]}}
+
+
+class _AnthropicStream:
+    """Anthropic Messages SSE events: message_start, content blocks, message_delta, message_stop."""
+
+    def __init__(self, write: Callable[[bytes], Any], msg_id: str, model: str, input_tokens: int) -> None:
+        self.write, self.msg_id, self.model, self.input_tokens = write, msg_id, model, input_tokens
+        self.block: str | None = None
+        self.index = -1
+
+    def event(self, name: str, data: dict) -> None:
+        self.write(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode("utf-8"))
+
+    def start(self) -> None:
+        self.event("message_start", {"type": "message_start", "message": {
+            "id": self.msg_id, "type": "message", "role": "assistant", "model": self.model, "content": [],
+            "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": self.input_tokens, "output_tokens": 0}}})
+
+    def _open(self, kind: str, block: dict) -> None:
+        self.close_block()
+        self.index += 1
+        self.block = kind
+        self.event("content_block_start", {"type": "content_block_start", "index": self.index,
+                                           "content_block": block})
+
+    def close_block(self) -> None:
+        if self.block is not None:
+            self.event("content_block_stop", {"type": "content_block_stop", "index": self.index})
+            self.block = None
+
+    def thinking(self, text: str) -> None:
+        if text:
+            if self.block != "thinking":
+                self._open("thinking", {"type": "thinking", "thinking": ""})
+            self.event("content_block_delta", {"type": "content_block_delta", "index": self.index,
+                                               "delta": {"type": "thinking_delta", "thinking": text}})
+
+    def text(self, text: str) -> None:
+        if text:
+            if self.block != "text":
+                self._open("text", {"type": "text", "text": ""})
+            self.event("content_block_delta", {"type": "content_block_delta", "index": self.index,
+                                               "delta": {"type": "text_delta", "text": text}})
+
+    def tool_calls(self, calls: list[dict]) -> None:
+        for call in calls:
+            fn = call.get("function") or {}
+            self._open("tool_use", {"type": "tool_use", "id": call.get("id") or "toolu_" + uuid.uuid4().hex,
+                                    "name": fn.get("name", ""), "input": {}})
+            args = fn.get("arguments", "")
+            partial = args if isinstance(args, str) else _tool_json(args)
+            if partial:
+                self.event("content_block_delta", {"type": "content_block_delta", "index": self.index,
+                                                   "delta": {"type": "input_json_delta", "partial_json": partial}})
+            self.close_block()
+
+    def finish(self, finish_reason: str, output_tokens: int, warning: str | None = None,
+               stop_sequence: str | None = None) -> None:
+        self.close_block()
+        delta = {"type": "message_delta",
+                 "delta": _anthropic_stop(finish_reason, stop_sequence),
+                 "usage": {"output_tokens": output_tokens}}
+        if warning:
+            delta["x_arcane_warning"] = warning
+        self.event("message_delta", delta)
+        self.event("message_stop", {"type": "message_stop"})
+
+
+_JSON_TYPES = {"object", "array", "string", "integer", "number", "boolean", "null"}
+_SCHEMA_METADATA = {"title", "description", "$comment", "default", "examples", "$schema", "$id"}
+
+
+def _validate_json_schema(schema: Any, *, root: bool = True) -> None:
+    """Check the native compiler's keyword subset. The worker decides satisfiability."""
+    if not root and isinstance(schema, bool):
+        return
+    if not isinstance(schema, dict) or (root and not schema.keys() - _SCHEMA_METADATA):
+        raise ChatRequestError("JSON schema must be a nonempty schema object")
+    for key, value in schema.items():
+        if key in _SCHEMA_METADATA or key == "const":
+            continue
+        if key == "type":
+            types = value if isinstance(value, list) else [value]
+            if (not types or any(not isinstance(t, str) or t not in _JSON_TYPES for t in types)
+                    or len(set(types)) != len(types)):
+                raise ChatRequestError("Invalid JSON schema type")
+        elif key == "properties":
+            if not isinstance(value, dict):
+                raise ChatRequestError("JSON schema properties must be an object")
+            for child in value.values():
+                _validate_json_schema(child, root=False)
+        elif key == "required":
+            if (not isinstance(value, list) or any(not isinstance(k, str) for k in value)
+                    or len(set(value)) != len(value)):
+                raise ChatRequestError("JSON schema required must be a list of unique strings")
+        elif key == "additionalProperties":
+            if not isinstance(value, bool):
+                raise ChatRequestError("JSON schema additionalProperties must be a boolean")
+        elif key == "items":
+            _validate_json_schema(value, root=False)
+        elif key in ("enum", "anyOf", "oneOf"):
+            if not isinstance(value, list) or not value:
+                raise ChatRequestError(f"JSON schema {key} must be a nonempty list")
+            if key != "enum":
+                for child in value:
+                    _validate_json_schema(child, root=False)
+        else:
+            raise ChatRequestError(f"Unsupported JSON schema keyword {key!r}")
+
+
+def _parse_structured_output(req: dict, ollama: bool, anthropic: bool = False) -> bytes | None:
+    """Return a J command prefix. The worker adds the final stop IDs and newline."""
+    if ollama:
+        fmt = req.get("format")
+        if fmt is None or fmt == "":
+            return None
+        if fmt == "json":
+            return b"J json_object"
+        if not isinstance(fmt, dict):
+            raise ChatRequestError("Ollama format must be 'json' or a JSON schema object")
+        schema = fmt
+    else:
+        field = "output_config.format" if anthropic else "response_format"
+        fmt = req.get("output_config", {}).get("format") if anthropic else req.get(field)
+        if fmt is None:
+            return None
+        kind = fmt.get("type") if isinstance(fmt, dict) else None
+        if not anthropic and kind == "text":
+            return None
+        if not anthropic and kind == "json_object":
+            return b"J json_object"
+        if kind != "json_schema":
+            raise ChatRequestError(f"{field} type {kind!r} is not supported for constrained decoding")
+        spec = fmt if anthropic else fmt.get("json_schema")
+        if not isinstance(spec, dict):
+            raise ChatRequestError("response_format.json_schema must be an object")
+        if not anthropic and (not isinstance(spec.get("name"), str) or not spec["name"].strip()):
+            raise ChatRequestError("response_format.json_schema.name must be a nonempty string")
+        if not _parse_strict_bool(spec.get("strict", True), "strict"):
+            raise ChatRequestError(f"{field} requires strict JSON schema decoding (strict=false is unsupported)")
+        schema = spec.get("schema")
+    _validate_json_schema(schema)
+    payload = json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return b"J schema_hex " + payload.encode("utf-8").hex().encode("ascii")
+
+
+def _check_json_thinking(body: dict) -> None:
+    """Check the original switches, including named Ollama levels the text adapter ignores."""
+    for source in (body, body.get("chat_template_kwargs")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("enable_thinking", "thinking", "think", "reasoning_effort", "reasoning"):
+            value = source.get(key)
+            switches = (value,)
+            if key in ("thinking", "reasoning") and isinstance(value, dict):
+                switches = (value.get("type"), value.get("effort"), value.get("enabled"))
+            for switch in switches:
+                if switch is None or switch == 0:
+                    continue
+                label = str(switch).strip().lower()
+                if label and _QWEN4_EFFORT_ALIASES.get(label) != "off":
+                    raise ChatRequestError(f"Explicit thinking ({key}) is incompatible with structured JSON output")
+        if source.get("thinking_mode") == "thinking":
+            raise ChatRequestError("Explicit thinking (thinking_mode) is incompatible with structured JSON output")
+
+
+class _GenerationClock:
+    """Per-request Ollama receipts (#291). Never divide N outputs by N-1 intervals.
+
+    F chooses the first ID. G includes stdout and possibly a terminal stop step.
+    W/WM has no per-request device timer, so its rate is callback wall throughput.
+    ARCANE_OLLAMA_TIMING=usage preserves full counts on both paths and omits
+    incompatible standard durations. post_first opts into a matched count/time
+    pair for stock WebUI. By default retain the existing wide pair and native N.
+    """
+
+    def __init__(self, request_start_ns: int) -> None:
+        self.request_start = request_start_ns
+        self.gen_start: int | None = None
+        self.prefill_end: int | None = None
+        self.first_token: int | None = None
+        self.last_token: int | None = None
+        self.timed_tokens = 0
+        self.end: int | None = None
+
+    def start(self) -> None:
+        self.gen_start = time.perf_counter_ns()
+        self.prefill_end = self.first_token = self.last_token = self.end = None
+        self.timed_tokens = 0
+
+    def prefill(self) -> None:
+        self.prefill_end = time.perf_counter_ns()
+
+    def token(self, counted: bool) -> None:
+        now = time.perf_counter_ns()
+        if self.first_token is None:
+            self.first_token = now
+        if counted:
+            self.last_token = now
+            self.timed_tokens += 1
+
+    def finish(self) -> None:
+        self.end = time.perf_counter_ns()
+
+    def fields(self, prompt_tokens: int, eval_count: int, cached_tokens: int | None,
+               native_prefill: bool, observer: _PrefillObserver | None = None) -> dict[str, Any]:
+        end = self.end if self.end is not None else time.perf_counter_ns()
+        out = {"total_duration": max(0, end - self.request_start), "load_duration": 0}
+        if self.gen_start is None:
+            return out
+        boundary = self.prefill_end if native_prefill and self.prefill_end is not None else self.first_token
+        if boundary is None or not self.gen_start <= boundary <= end:
+            return out
+        mode = os.environ.get("ARCANE_OLLAMA_TIMING", "")
+        receipt = observer.receipt if observer is not None else None
+        detail = {"completion_tokens": eval_count}
+        out["x_arcane_timing"] = detail
+        prompt_ns = boundary - self.gen_start
+        if receipt is not None:
+            fed, pending, done = receipt
+            words = fed.split()
+            if len(words) < 4 or words[:2] != [b"@@FED", str(prompt_tokens).encode()]:
+                return out
+            prompt_ns = _worker_ns(words[3])
+            detail["worker_prefill_wall_ns"] = prompt_ns
+        if cached_tokens == 0 and prompt_tokens > 0 and prompt_ns > 0:
+            out["prompt_eval_duration"] = prompt_ns
+            detail["prompt_tokens_per_second"] = prompt_tokens * 1_000_000_000 / prompt_ns
+        if (eval_count <= 1 or self.timed_tokens != eval_count or self.first_token is None
+                or self.last_token is None or not boundary <= self.first_token <= self.last_token <= end):
+            return out
+
+        if receipt is not None:
+            # The first emitted ID must be the prediction already paid for in F.
+            # A text stop can leave extra worker IDs in the pipe. Reject that interval.
+            if (pending is None or words[2] != str(pending).encode() or len(done) < 3
+                    or done[:2] != [b"@@DONE", str(eval_count).encode()]):
+                return out
+            elapsed = _worker_ns(done[2])
+            detail["basis"] = "worker_generation_wall_including_stdout"
+        else:
+            elapsed = self.last_token - self.first_token
+            detail["basis"] = "first_to_last_callback_wall"
+        if elapsed <= 0:
+            return out
+        count = eval_count - 1
+        detail.update(post_first_tokens=count, post_first_duration_ns=elapsed,
+                      post_first_tokens_per_second=count * 1_000_000_000 / elapsed)
+        if mode == "post_first" or (not mode and not native_prefill):
+            out.update(eval_count=count, eval_duration=elapsed)
+        elif not mode and receipt is None:
+            # Compatibility for callback-only adapters that report no pending ID.
+            out["eval_duration"] = self.last_token - boundary
+        return out
+
+
+def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict | None = None,
+                  timings: dict[str, Any] | None = None) -> dict:
+    message = {"role": "assistant", "content": msg.get("content") or ""}
+    if msg.get("reasoning_content"):
+        message["thinking"] = msg["reasoning_content"]
+    calls = msg.get("tool_calls")
+    if calls:
+        message["tool_calls"] = []
+        for i, call in enumerate(calls):
+            fn = call["function"]
+            entry = {"function": {"name": fn["name"], "arguments": _history_arguments(fn)}}
+            # Keep the single-call shape. Open WebUI groups parallel calls by function.index.
+            if len(calls) > 1:
+                entry["function"]["index"] = call.get("index", i)
+                if "id" in call:
+                    entry["id"] = call["id"]
+            message["tool_calls"].append(entry)
+    event = {"model": model, "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+             "message": message, "done": finish is not None}
+    if finish is not None:
+        event["done_reason"] = finish if finish in ("length", "load", "unload") else "stop"
+        event["prompt_eval_count"] = usage["prompt_tokens"]
+        event["eval_count"] = usage["completion_tokens"]
+        if timings:
+            # An explicitly timed post-first interval carries its own matching count.
+            event.update(timings)
+    return event
+
+
+_GENERATION_PATHS = frozenset({
+    "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages",
+    "/api/chat", "/api/generate",
+})
+
+
+class AdmissionLimiter:
+    """One permit per HTTP request, independent of replica selection and transfers."""
+
+    def __init__(self, limit: int) -> None:
+        if limit <= 0:
+            raise ValueError("Admission limit must be positive")
+        self.limit = limit
+        self._in_flight = 0
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def admit(self):
+        with self._lock:
+            accepted = self._in_flight < self.limit
+            if accepted:
+                self._in_flight += 1
+        try:
+            yield accepted
+        finally:
+            if accepted:
+                with self._lock:
+                    self._in_flight -= 1
+
+    def health_summary(self) -> dict[str, Any]:
+        with self._lock:
+            current = self._in_flight
+        return {
+            "max_in_flight": self.limit,
+            "in_flight_admitted": current,
+            "admission": {"enabled": True, "max_in_flight": self.limit, "in_flight": current},
+        }
+
+
+class _ReplicaPoolExhausted(Exception):
+    """Unwind the standalone serve loop so its registered cleanup can run."""
+
+
+class ThreadingHTTPServer(_ThreadingHTTPServer):
+    # ThreadingMixIn tracks non-daemon threads and joins them in server_close.
+    daemon_threads = False
+    block_on_close = True
+    request_queue_size = 256
+
+    def __init__(self, *args, **kwargs):
+        self.replica_exhausted: Callable[[], bool] | None = None
+        self._clients: set[socket.socket] = set()
+        self._clients_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def service_actions(self) -> None:
+        super().service_actions()
+        if self.replica_exhausted is not None and self.replica_exhausted():
+            raise _ReplicaPoolExhausted
+
+    def process_request(self, request, client_address):
+        with self._clients_lock:
+            self._clients.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        with self._clients_lock:
+            self._clients.discard(request)
+        super().shutdown_request(request)
+
+    def server_close(self):
+        # serve_forever has stopped accepting. Unblock idle/partial reads,
+        # leaving the write side available to finish active responses.
+        live = getattr(self.RequestHandlerClass, "live_audio", None)
+        if live is not None:
+            live.close()
+        with self._clients_lock:
+            self.closing_clients = True
+            for client in self._clients:
+                try:
+                    client.shutdown(socket.SHUT_RD)
+                except OSError:
+                    pass
+        super().server_close()
+
+
+def make_http_handler(
+    pool: ReplicaPool,
+    tok: Any,
+    tok_mode: str,
+    model_name: str,
+    card_groups: list[str],
+    default_card: int,
+    strict_params: bool = False,
+    tool_dialect: str | None = "auto",
+    chat_template: str = "",
+    vision_helper: Any = None,
+    audio_helper: Any = None,
+    video_audio: bool = False,
+    tts_helper: Any = None,
+    cors_origins: str | None = None,
+    prefix_cache_dir: str | None = None,
+    prefix_cache_max_bytes: int | None = None,
+    max_in_flight: int = 0,
+    max_live_audio_sessions: int = 2,
+    qwen35_chat_framing: str = "preserve",
+) -> type[BaseHTTPRequestHandler]:
+    admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
+    primary_eng = pool.primary.engine
+    active_framing = (_qwen35_chat_framing(qwen35_chat_framing)
+                      if primary_eng.arch in QWEN35_ARCHS and "deepseek" not in model_name.lower()
+                      and not getattr(primary_eng, "native_text_chat", "") else None)
+
+    def checkpoint_key(session_id: str) -> str:
+        # Keep existing filenames for preserve. The opt-in namespace must fit even a 64-byte session ID.
+        if not session_id or active_framing != "official_trim":
+            return session_id
+        return hashlib.blake2b(session_id.encode("ascii"), digest_size=32,
+                               person=active_framing.encode("ascii")).hexdigest()
+
+    if isinstance(tts_helper, str):
+        tts_helper = TtsHelper.from_spec(tts_helper) if tts_helper else None
+    if cors_origins is None:
+        cors_origins = os.environ.get("ARCANE_CORS_ORIGINS", "*")
+    origins = {origin.strip() for origin in cors_origins.split(",") if origin.strip()}
+    wildcard = origins == {"*"}
+    if isinstance(audio_helper, str):
+        audio_helper = AudioHelper.from_spec(audio_helper) if audio_helper else None
+        if audio_helper is not None and audio_helper.kind in ("asr", "whisper"):
+            import atexit
+            atexit.register(audio_helper.close)
+    live_manager = None
+    if (max_live_audio_sessions > 0 and audio_helper
+            and getattr(audio_helper, "supports_live_input", False) is True
+            and callable(getattr(audio_helper, "transcribe_live", None))):
+        live_manager = LiveAudioManager(audio_helper, max_live_audio_sessions)
+    active_dialect = (detect_tool_dialect(chat_template, primary_eng.arch)
+                      if tool_dialect == "auto" else (tool_dialect or "none"))
+    try:
+        modified_at = datetime.fromtimestamp(os.path.getmtime(primary_eng.model_path), timezone.utc)
+    except (AttributeError, OSError):
+        modified_at = datetime.now(timezone.utc)
+    tag_details, tag_size, tag_digest = ollama_model_details(getattr(primary_eng, "model_path", ""),
+                                                             primary_eng.arch)
+    native_ctx_len = _model_native_context_length(getattr(primary_eng, "model_path", ""), primary_eng.arch)
+    checkpoint_eot = -1
+    if getattr(primary_eng, "supports_json_schema", False) and getattr(primary_eng, "eot_id", -1) < 0:
+        checkpoint_eot = _checkpoint_eot_id(getattr(primary_eng, "model_path", ""))
+
+    # One bounded snapshot per listener. Never retain prompts, exception text,
+    # client-supplied request IDs or paths in the public health endpoint.
+    errors_lock = threading.Lock()
+    errors = {"http_400": 0, "http_500": 0, "http_502_503": 0,
+              "context_length_exceeded": 0, "last_error": None}
+
+    def error_counts() -> dict:
+        with errors_lock:
+            snapshot = errors.copy()
+        # On wide replicas the scheduler owns recovery, including exclusive
+        # requests. Older single-worker adapters have no scheduler attribute.
+        snapshot["worker_resets"] = sum(
+            getattr(getattr(r, "scheduler", None) or r.engine, "recovery_resets", 0)
+            for r in getattr(pool, "replicas", (pool.primary,))
+        )
+        return snapshot
+
+    def client_features(health: dict, ready: int) -> dict:
+        # Preserve the native @@CAP view. The HTTP layer can add vision via
+        # a helper, and only scheduled replicas can actually use wide slots.
+        states = health.get("replica_status")
+        live = ([r for r, st in zip(pool.replicas, states) if st["ready"]]
+                if states is not None else [pool.primary] if ready else [])
+        native = getattr(primary_eng, "native_text_chat", "")
+        arch = primary_eng.arch
+        chat = bool(live) and (arch not in LFM_NATIVE_ARCHS or bool(native))
+        if native:
+            thinking = native == "muse-glimmer" or (native in NATIVE_THINKING_FAMILIES and
+                        not (native == "lfm2" and lfm2_template_opens_think(chat_template or "")))
+        else:
+            thinking = arch in INKLING2_ARCHS or arch == "deepseek41" or (
+                arch in ("qwen35", "qwen35moe", "qwen4exp") and "deepseek" not in model_name.lower())
+        # Images are either converted to text on the primary's helper path
+        # or registered on the destination engine. A mixed pool must be safe
+        # whichever live replica the scheduler picks.
+        vision = (all(_vision_enabled(r.engine) for r in live) if _vision_enabled(primary_eng)
+                  else vision_helper is not None)
+        return {
+            "max_concurrent_generations": sum(
+                r.engine.slots if getattr(r, "scheduler", None) is not None else 1 for r in live),
+            "client_capabilities": {
+                "chat": chat,
+                "text_parts": chat,
+                "sampling": chat and all(getattr(r.engine, "supports_sampling", False) for r in live),
+                "thinking_control": chat and thinking,
+                "vision": chat and vision,
+                "audio_input": chat and bool(audio_helper),
+                "json_schema": chat and getattr(primary_eng, "supports_json_schema", False)
+                               and all(getattr(r.engine, "supports_json_schema", False) for r in live),
+                "tts": bool(tts_helper),
+                "audio_transcriptions": bool(audio_helper),
+                "audio_live_input": live_manager is not None,
+            },
+        }
+
+    class Handler(BaseHTTPRequestHandler):
+        live_audio = live_manager
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+        timeout = 60  # Bound stalled socket I/O, independent of generation time.
+
+        def log_message(self, *a):
+            pass
+
+        def end_headers(self) -> None:
+            request_headers = getattr(self, "headers", {})
+            origin = "*" if wildcard else request_headers.get("Origin")
+            if not wildcard:
+                self.send_header("Vary", "Origin")
+            if origin in origins:
+                req_path = urlsplit(getattr(self, "path", "")).path
+                live_route = req_path == _LIVE_PATH or req_path.startswith(_LIVE_PATH + "/")
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
+                                 + (", DELETE" if live_route else ""))
+                allowed = "Content-Type, Authorization"
+                if (self.command == "POST" or prefix_cache_dir
+                        or getattr(self, "path", "").startswith(("/v1/audio/", "/audio/"))
+                        or "x-arcane-session" in request_headers.get("Access-Control-Request-Headers", "").lower()):
+                    allowed += ", X-Arcane-Session"
+                if live_route:
+                    allowed += ", X-Turn-Id, X-Audio-Language"
+                self.send_header("Access-Control-Allow-Headers", allowed)
+                self.send_header("Access-Control-Expose-Headers",
+                                 "X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
+                                 "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, "
+                                 "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
+                                 + (", Retry-After" if admission or live_route else "")
+                                 + (", X-Arcane-Admission" if admission else ""))
+            super().end_headers()
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self.end_headers()
+
+        def _json(self, code: int, obj: Any, extra_headers: dict[str, str] | None = None,
+                  *, failure: str | None = None) -> None:
+            if code in (400, 500, 502, 503) and self.path != "/health":
+                with errors_lock:
+                    errors["http_502_503" if code in (502, 503) else f"http_{code}"] += 1
+                    if failure == "context_length_exceeded":
+                        errors["context_length_exceeded"] += 1
+                    errors["last_error"] = f"HTTP {code} {failure or 'request_error'}"
+            raw = (json.dumps(obj, separators=(",", ":")) if failure == "server_busy"
+                   else json.dumps(obj) + "\n").encode("utf-8")
+            self._send_body(code, raw, "application/json", extra_headers)
+
+        def _send_body(self, code: int, raw: bytes, content_type: str,
+                       extra_headers: dict[str, str] | None = None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.send_header("Connection", "close")
+            try:
+                self.end_headers()
+                self.wfile.write(raw)
+            except OSError as exc:
+                print(f"[universal_server] ERROR client disconnected during response ({type(exc).__name__})",
+                      file=sys.stderr, flush=True)
+                self.close_connection = True
+
+        def do_GET(self) -> None:
+            if urlsplit(self.path).path in ("/v1/audio/voices", "/audio/voices"):
+                if not tts_helper:
+                    self._json(400, {"error": {"message": _TTS_HELPER_HINT, "type": "invalid_request_error",
+                                               "code": "unsupported_input"}})
+                    return
+                try:
+                    self._json(200, tts_helper.voices())
+                except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
+                    self._json(502, {"error": {"message": f"TTS helper unavailable: {exc}", "type": "server_error"}})
+                return
+            if self.path == "/api/version":
+                self._json(200, {"version": ARCANE_API_VERSION})
+                return
+            if self.path == "/api/tags":
+                self._json(200, {"models": [{
+                    "name": model_name, "model": model_name,
+                    "modified_at": modified_at.isoformat().replace("+00:00", "Z"), "size": tag_size,
+                    "digest": tag_digest, "details": tag_details,
+                }]})
+                return
+            if self.path not in ("/health", "/v1/models"):
+                self._json(404, {"error": {"message": "Not found"}})
+                return
+            phealth = pool.health_summary()
+            ready = phealth.get("ready_replicas")
+            if ready is None:
+                # Older single-worker adapters omit pool counts.
+                ready = int(ReplicaPool._usable(pool.primary))
+            features = client_features(phealth, ready)
+            if self.path == "/health":
+                status = "error" if not ready else "ready" if ready == phealth.get("replicas", 1) else "degraded"
+                cards_display = ";".join(card_groups) if len(card_groups) > 1 else card_groups[0]
+                self._json(200 if ready else 503, {
+                    "status": status,
+                    "error_counts": error_counts(),
+                    "model": model_name,
+                    "version": ARCANE_API_VERSION,
+                    "arch": primary_eng.arch,
+                    "mode": primary_eng.mode,
+                    "kv": primary_eng.kv,
+                    "effective_kv": primary_eng.kv,
+                    "max_context": primary_eng.ctx,
+                    "card": default_card,
+                    "cards": cards_display,
+                    "tp": primary_eng.tp,
+                    "p2p": getattr(primary_eng, "p2p", None) or ("auto" if _env_flag_enabled("B70_TP_P2P", True) else "off"),
+                    **({"requested_ep_p2p": getattr(primary_eng, "ep_p2p", None)}
+                       if primary_eng.arch == "deepseek41" else {}),
+                    "mtp": primary_eng.mtp,
+                    "mtp_adaptive": primary_eng.mtp_adaptive,
+                    "mtp_tau": primary_eng.mtp_tau,
+                    "mtp_tau_cum": primary_eng.mtp_tau_cum,
+                    "spec": primary_eng.spec_kind,
+                    "dflash_spec": primary_eng.dflash_spec,
+                    "draft": Path(primary_eng.draft).name if getattr(primary_eng, "draft", "") else None,
+                    "vision": Path(primary_eng.vision).name if getattr(primary_eng, "vision", "") else None,
+                    "observed_spec_kind": primary_eng.observed_spec_kind,
+                    "observed_spec_depth": primary_eng.observed_spec_depth,
+                    "slots": primary_eng.slots,
+                    "tokenizer": "native-cpu" if tok_mode == "native" and getattr(tok, "on_cpu_helper", False) is True else tok_mode,
+                    "tool_dialect": active_dialect,
+                    "qwen35_chat_framing": active_framing,
+                    "vision_helper": vision_helper is not None,
+                    "audio_helper": bool(audio_helper),
+                    "audio_transcription": bool(audio_helper),
+                    "audio_live_input": live_manager is not None,
+                    "features": {"audio_transcription": bool(audio_helper), "audio_live_input": live_manager is not None},
+                    **({"audio_live_limits": live_manager.limits} if live_manager else {}),
+                    "tts_helper": bool(tts_helper),
+                    "tts": tts_helper.metadata() if tts_helper else {"enabled": False},
+                    "prefix_checkpoint": {
+                        "enabled": bool(getattr(primary_eng, "supports_prefix_ckpt", False)),
+                        "dir_configured": bool(prefix_cache_dir),
+                        "max_bytes": prefix_cache_max_bytes if prefix_cache_max_bytes is not None else _PREFIX_CACHE_DEFAULT_BYTES,
+                    },
+                    "video_audio": bool(video_audio and audio_helper),
+                    "native_video": vision_helper is None and _native_video_enabled(primary_eng),
+                    "multimodal_apis": ["openai", "anthropic", "ollama"],
+                    **phealth,
+                    **(admission.health_summary() if admission else {}),
+                    **features,
+                })
+                return
+            caps = features["client_capabilities"]
+            inputs = ["text"]
+            if caps["vision"]:
+                inputs.append("image")
+            if caps["audio_input"]:
+                inputs.append("audio")
+            self._json(200, {
+                "object": "list",
+                "data": [{
+                    "id": model_name,
+                    "object": "model",
+                    "created": int(time.time()),
+                    "owned_by": f"b70_engine:{primary_eng.arch}",
+                    "input_modalities": inputs,
+                    "output_modalities": ["text"],
+                }],
+            })
+
+        def _speech(self, req: dict, raw: bytes) -> None:
+            if tts_helper.kind == "cmd":
+                self._send_body(200, tts_helper.synthesize(req), "audio/wav", {"X-Arcane-Audio-Backend": "cmd"})
+                return
+            cancel = _StreamCancel(self.connection) if req.get("stream") is True else None
+            with tts_helper.speech(raw, cancel) as response:
+                headers = {k: v for k, v in response.getheaders() if k.lower().startswith("x-arcane-audio-")}
+                content_type = response.getheader("Content-Type", "application/octet-stream")
+                raw_fmt = req.get("response_format")
+                fmt = (("pcm" if req.get("stream") is True else "wav") if raw_fmt in (None, "") else
+                       (raw_fmt.strip().lower() if isinstance(raw_fmt, str) else ""))
+                if response.status != 200 or req.get("stream") is not True or fmt != "pcm":
+                    self._send_body(response.status, response.read(), content_type, headers)
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Transfer-Encoding", "chunked")
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Connection", "close")
+                try:
+                    self.end_headers()
+                    while chunk := response.read1(16384):
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (OSError, http.client.HTTPException):
+                    # Headers are committed. Leave the stream truncated and immediately exit
+                    # the upstream context without draining any more synthesized sentences.
+                    self.close_connection = True
+
+        def _checkpoint(self, req: dict) -> None:
+            action = req.get("action")
+            if action not in ("load", "save", "delete", "purge"):
+                raise ChatRequestError("Checkpoint action must be load, save, delete or purge")
+            if action == "purge" and "id" in req:
+                raise ChatRequestError("purge takes no id")
+            key = "" if action == "purge" else _session_id(req.get("id"))
+            if not prefix_cache_dir or not getattr(primary_eng, "supports_prefix_ckpt", False):
+                self._json(501, {"error": {"message": "Prefix checkpoints require a compatible worker "
+                                                     "with --prefix-cache-dir"}})
+                return
+            try:
+                with primary_eng.lock:
+                    if action == "load":
+                        primary_eng._reset_locked()
+                    result = primary_eng.pc_command(action, checkpoint_key(key))
+                    if key:
+                        result["id"] = key
+            except WorkerError as exc:
+                self._json(503 if isinstance(exc, WorkerUnavailable) else 502,
+                           {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            self._json(200, result)
+
+        def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            if admission is None or path not in _GENERATION_PATHS:
+                return self._post(path)
+
+            # _post writes the entire response synchronously, including stream
+            # callbacks and the final flush. Cover early validation and cleanup too.
+            with admission.admit() as accepted:
+                if accepted:
+                    return self._post(path)
+                message = "Generation capacity is full."
+                if path == "/v1/messages":
+                    error = {"type": "error", "error": {"type": "overloaded_error", "message": message}}
+                elif path.startswith("/api/"):
+                    error = {"error": message}
+                else:
+                    error = {"error": {"code": "server_busy", "message": message}}
+                self._json(503, error, {"Retry-After": "1", "X-Arcane-Admission": "rejected"},
+                           failure="server_busy")
+                self._discard_upload()
+
+        def _discard_upload(self) -> None:
+            # The 503 is already on the wire. Closing with unread data can reset
+            # a large POST before a send-then-read client sees that response.
+            # Discard in small chunks with a deadline so a stalled sender cannot
+            # keep the request thread around for the full socket timeout.
+            if not isinstance(getattr(self, "connection", None), socket.socket):
+                return
+            with suppress(OSError, ValueError):
+                remaining = int(self.headers.get("Content-Length") or 0)
+                deadline = time.monotonic() + 1
+                while remaining > 0:
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        break
+                    self.connection.settimeout(timeout)
+                    chunk = self.rfile.read1(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+
+        def do_DELETE(self) -> None:
+            self._live_request(urlsplit(self.path).path, delete=True)
+
+        def _live_request(self, path: str, *, delete: bool = False) -> None:
+            unread = True
+            client = None
+            try:
+                if delete:
+                    match = re.fullmatch(_LIVE_PATH + r"/([^/]+)", path)
+                else:
+                    match = re.fullmatch(_LIVE_PATH + r"(?:/([^/]+)/(frames|commit|cancel))?", path)
+                if not match:
+                    raise _LiveError(404, "Unsupported endpoint")
+                if live_manager is None:
+                    raise _LiveError(501, "Live input requires --audio-helper live:<spec> and a positive session limit")
+                if delete:
+                    self._json(200, live_manager.delete(match[1]))
+                    return
+                sid, action = match.groups()
+                lengths = self.headers.get_all("Content-Length", [])
+                value = lengths[0].strip() if lengths else "0"
+                if ("Transfer-Encoding" in self.headers or len(lengths) > 1
+                        or not value.isascii() or not value.isdecimal()):
+                    raise _LiveError(400, "Expected a single nonnegative Content-Length")
+                binary = self.headers.get_content_type() == "application/octet-stream"
+                if binary and action != "frames":
+                    raise _LiveError(400, "Raw PCM is only accepted by /frames")
+                max_bytes = _LIVE_FRAME_BYTES if binary else 4096
+                if not binary and action in ("frames", "commit"):
+                    max_bytes += 4 * ((_LIVE_FRAME_BYTES + 2) // 3)
+                if len(value) > 12 or int(value) > max_bytes:
+                    raise _LiveError(413, "Live audio request too large")
+                turn_id = live_manager.turn_id(sid) if sid else None
+                length = int(value)
+                raw = self.rfile.read(length)
+                unread = False
+                if len(raw) != length:
+                    raise _LiveError(400, "Truncated live audio request")
+                options = {} if binary or not raw else json.loads(raw.decode("utf-8"))
+                if not isinstance(options, dict):
+                    raise _LiveError(400, "Expected a JSON object")
+                params = parse_qs(urlsplit(self.path).query, keep_blank_values=True, max_num_fields=16)
+                for key, header in (("turn_id", "X-Turn-Id"), ("language", "X-Audio-Language")):
+                    values = params.get(key, []) + self.headers.get_all(header, [])
+                    if key in options:
+                        values.append(options[key])
+                    if values:
+                        if not isinstance(values[0], str) or any(v != values[0] for v in values):
+                            raise _LiveError(400, f"Invalid or conflicting {key}")
+                        options[key] = values[0]
+                language = options.get("language")
+                if language is not None and not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,34}", language):
+                    raise _LiveError(400, "Invalid audio language")
+                if not sid:
+                    result = live_manager.create(options)
+                elif action == "cancel":
+                    result = live_manager.cancel(sid, options.get("turn_id", turn_id))
+                else:
+                    frame = raw if binary else base64.b64decode(options.get("audio_b64", ""), validate=True)
+                    client = _StreamCancel(self.connection)
+                    result = live_manager.decode(sid, options.get("turn_id", turn_id), frame, language,
+                                                 action == "commit", client)
+                self._json(200, result)
+            except _LiveError as exc:
+                if client is not None and client.disconnected:
+                    self.close_connection = True
+                    return
+                self._json(exc.status, exc.body, {"Retry-After": "1"} if exc.status == 503 else None)
+                if unread:
+                    self._discard_upload()
+            except (ValueError, TypeError, RecursionError):
+                self._json(400, {"error": {"message": "Invalid live audio JSON, query or base64"}})
+
+        def _post(self, path: str) -> None:
+            if path == _LIVE_PATH or path.startswith(_LIVE_PATH + "/"):
+                return self._live_request(path)
+            clock = _GenerationClock(time.perf_counter_ns())
+            ollama = path in ("/api/chat", "/api/show", "/api/generate")
+            ollama_generate = path == "/api/generate"
+            anthropic = path == "/v1/messages"
+            transcription = path in ("/v1/audio/transcriptions", "/audio/transcriptions")
+            speech = path in ("/v1/audio/speech", "/audio/speech")
+            checkpoint = path == "/v1/sessions/checkpoints"
+            if not (ollama or anthropic or transcription or speech or checkpoint
+                    or path in ("/v1/chat/completions", "/v1/completions")):
+                self._json(404, {"error": {"message": "Unsupported endpoint"}})
+                return
+
+            def error_body(message: str, kind: str = "invalid_request_error") -> dict:
+                if anthropic:
+                    return {"type": "error", "error": {"type": kind, "message": message}}
+                return {"error": message if ollama else {"message": message, "type": kind}}
+
+            def ollama_event(*args, **kwargs) -> dict:
+                event = _ollama_event(*args, **kwargs)
+                return _ollama_generate_event(event) if ollama_generate else event
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 0:
+                    raise ChatRequestError("Content-Length must be nonnegative")
+                if speech:
+                    if not tts_helper:
+                        raise UnsupportedInput(_TTS_HELPER_HINT)
+                    if length > _TTS_BODY_BYTES:
+                        self._json(413, error_body("Speech request exceeds 512 KiB"))
+                        return
+                    raw = self.rfile.read(length)
+                    req = json.loads(raw.decode("utf-8"))
+                    if not isinstance(req, dict):
+                        raise ChatRequestError("Speech request must be a JSON object")
+                    try:
+                        self._speech(req, raw)
+                    except (OSError, RuntimeError, http.client.HTTPException) as exc:
+                        self._json(502, error_body(f"TTS helper unavailable: {exc}", "server_error"))
+                    return
+                if transcription:
+                    if length > _TRANSCRIPTION_BODY_BYTES:
+                        self._json(413, error_body("Transcription upload exceeds 64 MiB"))
+                        return
+                    if not audio_helper:
+                        raise UnsupportedInput(_AUDIO_HELPER_HINT)
+                    data, fmt, response_format = _transcription_upload(
+                        self.rfile.read(length), self.headers.get("Content-Type", ""))
+                    try:
+                        text = audio_helper.transcribe(data, fmt)
+                    except (_AudioHelperUpstreamError, OSError, RuntimeError) as exc:
+                        self._json(502, error_body(f"Audio helper unavailable: {exc}", "server_error"))
+                        return
+                    if response_format == "text":
+                        self._send_body(200, text.encode("utf-8"), "text/plain; charset=utf-8")
+                    elif response_format == "verbose_json":
+                        self._json(200, {"text": text, "task": "transcribe"})
+                    else:
+                        self._json(200, {"text": text})
+                    return
+                raw = self.rfile.read(length)
+                if admission and path in _GENERATION_PATHS and len(raw) != length:
+                    # An early EOF can leave a valid JSON prefix, even an empty
+                    # prompt. Release admission without launching abandoned work.
+                    raise ChatRequestError("Truncated request body")
+                req = json.loads(raw.decode("utf-8") or "{}")
+                del raw
+                if not isinstance(req, dict):
+                    raise ChatRequestError("Request must be a JSON object")
+                if checkpoint:
+                    self._checkpoint(req)
+                    return
+                session_id = ""
+                if "X-Arcane-Session" in self.headers:
+                    if len(self.headers.get_all("X-Arcane-Session")) != 1:
+                        raise ChatRequestError("Expected one X-Arcane-Session header")
+                    session_id = _session_id(self.headers["X-Arcane-Session"])
+                if "arcane_session" in req:
+                    key = _session_id(req["arcane_session"])
+                    if session_id and session_id != key:
+                        raise ChatRequestError("X-Arcane-Session and arcane_session disagree")
+                    session_id = key
+                if ollama:
+                    requested = req.get("model", req.get("name", model_name))
+                    if not isinstance(requested, str) or requested.removesuffix(":latest") != model_name.removesuffix(":latest"):
+                        self._json(404, {"error": f"model '{requested}' not found"})
+                        return
+                    if path == "/api/show":
+                        caps = ["completion"]
+                        if active_dialect not in ("none", "off"):
+                            caps.append("tools")
+                        if pool.health_summary()["capabilities"]["vision"] or vision_helper is not None:
+                            caps.append("vision")
+                        parameters = f"num_ctx {primary_eng.ctx}"
+                        model_info: dict[str, Any] = {"general.architecture": primary_eng.arch}
+                        if native_ctx_len is not None:
+                            model_info[f"{primary_eng.arch}.context_length"] = native_ctx_len
+                        self._json(200, {"modelfile": f"FROM {model_name}\nPARAMETER {parameters}",
+                                         "parameters": parameters, "template": chat_template,
+                                         "details": tag_details,
+                                         "model_info": model_info,
+                                         "modified_at": modified_at.isoformat().replace("+00:00", "Z"),
+                                         "capabilities": caps})
+                        return
+                body = req
+                if ollama:
+                    keep_alive = req.get("keep_alive")
+                    req = _ollama_generate_request(req) if ollama_generate else _ollama_chat_request(req)
+                elif anthropic:
+                    req = _anthropic_chat_request(req)
+                else:
+                    if "n" in req and (type(req["n"]) is not int or req["n"] != 1):
+                        raise ChatRequestError("Only n=1 is supported")
+                    req["stream"] = _parse_strict_bool(req.get("stream", False), "stream")
+                json_cmd = _parse_structured_output(req, ollama, anthropic)
+                if json_cmd is not None:
+                    if not getattr(primary_eng, "supports_json_schema", False):
+                        field = "format" if ollama else "output_config.format" if anthropic else "response_format"
+                        raise UnsupportedInput(f"{field} is not supported by this model or engine "
+                                               "(JSON constrained decoding requires json_schema=1)")
+                    _check_json_thinking(body)
+                    if "stop_token_ids" in body:
+                        req["stop_token_ids"] = body["stop_token_ids"]
+                    elif ollama and "stop_token_ids" in body.get("options", {}):
+                        req["stop_token_ids"] = body["options"]["stop_token_ids"]
+                limit_field = "max_completion_tokens" if req.get("max_completion_tokens") is not None else "max_tokens"
+                # Omitted or null limits mean generate until EOS or context room (#631), not 512.
+                max_tokens = _MAX_GENERATION_TOKENS if req.get(limit_field) is None else req[limit_field]
+                if not ollama and (type(max_tokens) is not int or not 0 <= max_tokens <= _MAX_GENERATION_TOKENS):
+                    raise ChatRequestError(f"{limit_field} must be an integer between 0 and {_MAX_GENERATION_TOKENS}")
+            except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+                error = error_body(str(exc))
+                if isinstance(exc, UnsupportedInput) and not (ollama or anthropic):
+                    error["error"]["code"] = "unsupported_input"
+                self._json(400, error)
+                return
+            stream = req["stream"]
+            stream_opts = req.get("stream_options")
+            include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage", False))
+            req_id = self.headers.get("X-Request-Id")
+            extra_hdrs = {"X-Request-Id": req_id} if req_id else {}
+
+            if ollama and not req["messages"]:
+                # Arcane's workers live for the server's lifetime. Acknowledge Ollama
+                # load/unload probes without acquiring a replica or generating a turn.
+                unload = re.fullmatch(r"0+(?:\.0+)?(?:ns|us|µs|ms|s|m|h)?", str(keep_alive).strip())
+                event = ollama_event(model_name, {}, "unload" if unload else "load",
+                                     {"prompt_tokens": 0, "completion_tokens": 0})
+                if stream:
+                    self._send_body(200, (json.dumps(event) + "\n").encode(), "application/x-ndjson", extra_hdrs)
+                else:
+                    self._json(200, event, extra_hdrs)
+                return
+
+            replica = None
+            gen_n = 0
+            cid = None
+            prompt_count = None
+            requested_output = None
+            phase = "prepare"
+            image_request = ExitStack()
+
+            def log_request_failure(exc: Exception) -> str:
+                # Do not log prompts, request headers, token IDs, or raw exception text.
+                trace_id = cid or f"req-{uuid.uuid4().hex[:12]}"
+                api = "ollama" if ollama else "anthropic" if anthropic else "openai"
+                replica_index = replica.index if replica is not None else None
+                elapsed_ms = (time.perf_counter_ns() - clock.request_start) // 1_000_000
+                print(f"[universal_server] ERROR request_failure id={trace_id} api={api} stream={int(stream)} "
+                      f"phase={phase} replica={replica_index} prompt_tokens={prompt_count} "
+                      f"max_tokens={requested_output} ctx={getattr(replica.engine, 'ctx', None) if replica else None} "
+                      f"elapsed_ms={elapsed_ms} error={type(exc).__name__}",
+                      file=sys.stderr, flush=True)
+                return trace_id
+
+            try:
+                is_chat = ollama or anthropic or path == "/v1/chat/completions"
+                framing = active_framing if is_chat else None
+                images: dict[str, Any] = {}
+                if is_chat:
+                    messages = req.get("messages", [])
+                    if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
+                        raise ChatRequestError("messages must be a list of message objects")
+                    muse_segments = primary_eng.arch == "muse-glimmer" and _needs_muse_segments(req, messages)
+                    # All replicas serve the same model and template. Validate tool
+                    # history before counting this request against a replica.
+                    tool_prompt = ToolPrompt(active_dialect, chat_template)
+                    messages = tool_prompt.prepare(req, messages, arch=primary_eng.arch,
+                                                   native=bool(getattr(primary_eng, "native_text_chat", "")))
+                    # Audio transcription, image fetch/decode/resize and helper OCR all run here: before a
+                    # replica is counted and before any GPU image lock is held.
+                    messages = _transcribe_chat_audio(messages, audio_helper)
+                    messages, image_urls = _mark_chat_images(messages, primary_eng, vision_helper,
+                                                             audio_helper=audio_helper, video_audio=video_audio)
+                    images = _decode_images(image_urls)
+                    if images and not _vision_enabled(primary_eng):
+                        messages = vision_helper.splice(messages, image_urls, images)
+                        images = {}
+                replica = pool.acquire()
+                eng = replica.engine
+                sampling = None
+                if getattr(eng, "supports_sampling", False):
+                    sampling = _sampling_command(req)
+                    unsupported = [p for p in _non_greedy_params(req)
+                                   if p in ("presence_penalty", "frequency_penalty")]
+                    if unsupported:
+                        issue = "unsupported sampling parameters: " + ", ".join(unsupported)
+                        if strict_params:
+                            raise UnsupportedInput(issue)
+                        extra_hdrs["X-Arcane-Warning"] = issue
+                else:
+                    unsupported = _non_greedy_params(req)
+                    if unsupported:
+                        names = ", ".join(unsupported)
+                        if strict_params:
+                            raise UnsupportedInput(
+                                f"This engine build does not support non-greedy sampling (sampling=0): {names}"
+                            )
+                        extra_hdrs["X-Arcane-Warning"] = (
+                            f"non-greedy sampling parameters ignored (engine sampling=0): {names}"
+                        )
+                tool_parser = None
+                # Constrained output is literal JSON. Even a complete tool call or
+                # reasoning delimiter inside a string is ordinary answer content.
+                inkling_chat = is_chat and eng.arch in INKLING2_ARCHS and json_cmd is None
+                muse_chat = is_chat and eng.arch == "muse-glimmer" and json_cmd is None
+                started_in_think = False
+                native_stops: list[int] = []
+                native_chat = getattr(eng, "native_text_chat", "")
+                # Reject malformed stops before a native tokenizer would have
+                # to wait for the shared engine pipe.
+                text_stops = req.get("stop")
+                if text_stops is None:
+                    text_stops = []
+                elif isinstance(text_stops, str):
+                    text_stops = [text_stops]
+                if not isinstance(text_stops, list) or any(not isinstance(s, str) or not s for s in text_stops):
+                    raise ChatRequestError("stop must be a nonempty string or a list of nonempty strings")
+                matcher = _StopStrings(text_stops)
+                extra_ids = req.get("stop_token_ids", [])
+                if not isinstance(extra_ids, list) or any(type(t) is not int or t < 0 for t in extra_ids):
+                    raise ChatRequestError("stop_token_ids must be a list of nonnegative token IDs")
+                if is_chat:
+                    if tool_prompt.call_tools and json_cmd is None:
+                        tool_parser = ToolCallParser(active_dialect, chat_template, tool_prompt.call_tools,
+                                                     parallel_tool_calls=req.get("parallel_tool_calls") is not False)
+                    if muse_segments:
+                        native_chat = ""
+                    if images:
+                        image_request.enter_context(replica.image_lock)
+                    if eng.arch in LFM_NATIVE_ARCHS and not native_chat:
+                        family = "LFM3" if eng.arch == "lfm3" else "LFM2"
+                        raise UnsupportedInput(f"{family} chat requires an Arcane bundle with native {family} chat encoding")
+                    if native_chat:
+                        opens_think = native_chat == "lfm2" and lfm2_template_opens_think(chat_template or "")
+                        if json_cmd is None:
+                            started_in_think = _resolve_thinking(native_chat, req, model_name) or opens_think
+                        cpu_helper = getattr(tok, "cpu_helper", None)
+                        chat_options = {"helper": cpu_helper} if cpu_helper is not None else {}
+                        if native_chat == "muse-glimmer":
+                            chat_options["effort"] = _resolve_reasoning_effort(req, muse=True)
+                        prompt_ids, native_stops = eng.encode_native_text_chat(messages, started_in_think, **chat_options)
+                        if json_cmd is not None and opens_think:
+                            # LFM2.5 appends <think> even with TC 0. Close it in the
+                            # prompt so the first constrained token starts the answer.
+                            prompt_ids += encode_chat_segments(tok, [("</think>", True), ("\n", False)], worker=eng)
+                        if tool_prompt.markers:
+                            prompt_ids = _splice_native_markers(
+                                tok, prompt_ids, eng, tool_prompt.markers,
+                                lambda marker: encode_chat_segments(tok, [(marker, True)], worker=eng))
+                        if images:
+                            prompt_ids = _splice_native_markers(
+                                tok, prompt_ids, eng, images,
+                                lambda image: _wrap_vision_ids(tok, eng, _register_image(eng, image)))
+                        stop_strs = []
+                    elif eng.arch == "muse-glimmer":
+                        segs = _format_muse_segments(
+                            messages, tools=tool_prompt.muse_tools,
+                            tool_choice=req.get("tool_choice") if active_dialect == "muse_atem" else None,
+                            effort=_resolve_reasoning_effort(req, muse=True))
+                        stop_strs = ["<|eot|>", "<|end_of_text|>"]
+                    elif eng.arch in INKLING2_ARCHS:
+                        segs, stop_strs, started_in_think = _format_inkling2_segments(
+                            messages, 0.0 if json_cmd is not None else _resolve_inkling_effort(req),
+                            tools=tool_prompt.inkling_tools,
+                            tool_dialect=active_dialect,
+                        )
+                    elif eng.arch == "deepseek41":
+                        # Constrained output starts the answer at once: the template's chat mode (</think>).
+                        thinking, budget, drop = ((False, DEEPSEEK41_EFFORT_MAP["high"], True) if json_cmd is not None
+                                                  else _resolve_deepseek41_thinking(req))
+                        segs, stop_strs, started_in_think = _format_deepseek41_segments(
+                            messages, thinking=thinking, budget=budget, drop_thinking=drop,
+                            tools=tool_prompt.dsml_tools, has_tools=bool(req.get("tools")),
+                        )
+                    elif eng.arch == "qwen4exp":
+                        effort = "off" if json_cmd is not None else _resolve_reasoning_effort(req)
+                        segs, stop_strs, started_in_think = format_chat_segments(
+                            eng.arch, messages, model_name, enable_thinking=(effort != "off"),
+                            reasoning_effort=effort, preserve_thinking=_resolve_preserve_thinking(req),
+                        )
+                    else:
+                        enable_thinking = json_cmd is None and _resolve_thinking(eng.arch, req, model_name)
+                        segs, stop_strs, started_in_think = format_chat_segments(
+                            eng.arch, messages, model_name, enable_thinking=enable_thinking,
+                            qwen35_chat_framing=qwen35_chat_framing,
+                        )
+                    if not native_chat:
+                        segs = tool_prompt.segments(segs)
+                        prompt_ids = (_encode_image_segments(tok, segs, eng, images, framing=framing) if images
+                                      else encode_chat_segments(tok, segs, worker=eng, framing=framing))
+                else:
+                    prompt_str = str(req.get("prompt") or "")
+                    if isinstance(tok, NativeEngineTokenizer):
+                        prompt_ids = tok.encode(prompt_str, parse_special=True, worker=eng)
+                    else:
+                        prompt_ids = tok.encode(prompt_str, parse_special=True)
+                    if eng.arch == "muse-glimmer":
+                        prompt_ids.insert(0, 200000)  # The E pipe encodes fragments without BOS.
+                        stop_strs = ["<|eot|>", "<|end_of_text|>"]
+                    elif eng.arch.startswith("qwen") or (json_cmd is not None and native_chat):
+                        stop_strs = ["<|im_end|>", "<|endoftext|>"]
+                    elif json_cmd is not None:
+                        # Raw completions have no chat prompt to supply end-of-turn IDs.
+                        _, stop_strs, _ = format_chat_segments(eng.arch, [], model_name)
+                    else:
+                        stop_strs = []
+
+                # E/TC may need an idle engine before we know the tokens. Only
+                # text can move after encoding. Picture IDs belong to one worker.
+                affinity = len(card_groups) > 1 and not images
+                if affinity and prompt_ids:
+                    replica = pool.acquire(prompt_ids, current=replica, framing=framing)
+                    eng = replica.engine
+                if json_cmd is not None and not getattr(eng, "supports_json_schema", False):
+                    raise UnsupportedInput("JSON constrained decoding is not supported by this replica (json_schema=0)")
+                extra_hdrs["X-Arcane-Replica"] = str(replica.index)
+                checkpoint_session = (session_id and replica.scheduler is None and eng.slots == 1
+                                      and getattr(eng, "supports_prefix_ckpt", False))
+                if session_id:
+                    extra_hdrs["X-Arcane-Session"] = session_id
+                    extra_hdrs["X-Arcane-Prefix-Restored"] = "0"
+                    if checkpoint_session and json_cmd is not None:
+                        raise ChatRequestError("Prefix checkpoints require unconstrained output")
+
+                # Budget the final, expanded prompt on the actual destination
+                # before committing headers for any of the five generation APIs.
+                prompt_count = len(prompt_ids)
+                requested_output = max_tokens
+                room = _generation_room(eng, prompt_count, wide=replica.scheduler is not None)
+                if ollama and max_tokens == -1:
+                    max_tokens = min(_MAX_GENERATION_TOKENS, max(0, eng.ctx - prompt_count))
+                if room is not None:
+                    max_tokens = min(max_tokens, room)
+
+                stop_ids = [*extra_ids, *native_stops]
+                if eng.eos_id >= 0:
+                    stop_ids.append(eng.eos_id)
+                if json_cmd is not None:
+                    eot_id = getattr(eng, "eot_id", -1)
+                    if eot_id < 0:
+                        eot_id = checkpoint_eot
+                    if eot_id >= 0:
+                        stop_ids.append(eot_id)
+                    if eng.arch in INKLING2_ARCHS:
+                        stop_strs.append("<|endoftext|>")
+                    stop_ids = list(dict.fromkeys(stop_ids))
+                for ss in stop_strs:
+                    if isinstance(tok, NativeEngineTokenizer):
+                        enc = tok.encode(ss, parse_special=True, worker=eng, framing=framing)
+                    else:
+                        enc = tok.encode(ss, parse_special=True)
+                    if len(enc) == 1 and enc[0] not in stop_ids:
+                        stop_ids.append(enc[0])
+                    elif len(enc) > 1:
+                        matcher.add_delimiter(ss)
+
+                marker_ids = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
+                muse_atem = muse_chat and tool_parser is not None and active_dialect == "muse_atem"
+                if tool_parser is not None or muse_chat:
+                    # Native vocab exports may leave special-token pieces empty. Muse still needs
+                    # recipient markers when tool_choice disables structured calls.
+                    markers = list(tool_markers(active_dialect, chat_template)) if tool_parser else []
+                    if muse_chat:
+                        markers += ["<|start|>", "<|message|>", "<|eom|>"]
+                    if active_dialect == "gemma4":
+                        markers += ['<|"|>', "<|tool_call>", "<tool_call|>", "<|call>", "<call|>"]
+                    elif active_dialect == "mistral_deepseek":
+                        markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>"]
+                    elif active_dialect == "deepseek_dsml":
+                        markers.append(_DSML)  # each DSML tag is "<" / "</", this token, then plain text
+                    for marker in filter(None, markers):
+                        ids = encode_chat_segments(tok, [(marker, True)], worker=eng, framing=framing)
+                        if len(ids) == 1 and not tok.piece_bytes(ids[0]):
+                            marker_ids[ids[0]] = marker
+                cid = (f"msg_{uuid.uuid4().hex[:24]}" if anthropic
+                       else f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}")
+                created = int(time.time())
+
+                cached_tokens: int | None = 0
+
+                def note_prefill(restored: int | None) -> None:
+                    nonlocal cached_tokens, phase
+                    clock.prefill()
+                    phase = "generate-after-prefill-marker"
+                    cached_tokens = restored if restored is None or restored <= len(prompt_ids) else None
+                    if session_id:
+                        extra_hdrs["X-Arcane-Prefix-Restored"] = str(cached_tokens or 0)
+
+                observer = _PrefillObserver(note_prefill)
+                client = getattr(self, "connection", None)
+                single_slot = replica.scheduler is None and isinstance(eng, EngineWorker)
+                check_client = stream if replica.scheduler is not None else single_slot
+                cancel_ev = (_StreamCancel(client, getattr(self, "server", None), allow_half_close=single_slot)
+                             if check_client and isinstance(client, socket.socket) else threading.Event())
+
+                def token_piece(tid: int) -> bytes:
+                    marker = marker_ids.get(tid)
+                    return marker.encode("utf-8") if marker is not None else tok.piece_bytes(tid)
+
+                def generate(on_token: Callable[[int], None], emit_bytes: Callable[[bytes], None],
+                             on_flush: Callable[[], None] | None = None) -> tuple[int, str]:
+                    nonlocal phase
+                    phase = "generate-before-prefill-marker"
+                    # Match decoded pieces so a stop can begin inside one token and end in a later WM reply.
+                    consumed = 0
+
+                    def filter_token(tid: int) -> None:
+                        nonlocal consumed
+                        if matcher.matched:
+                            return
+                        consumed += 1
+                        visible = matcher.push(token_piece(tid))
+                        if visible:
+                            emit_bytes(visible)
+                        if matcher.matched and (replica.scheduler is not None or checkpoint_session):
+                            cancel_ev.set()
+
+                    deliver = filter_token if matcher.stops else on_token
+
+                    def timed_token(tid: int) -> None:
+                        # A token counts unless an earlier one already completed a stop string.
+                        clock.token(not matcher.matched)
+                        deliver(tid)
+
+                    clock.start()
+                    try:
+                        # Only Ollama reports per-token timings; OpenAI routes keep the direct callback.
+                        count, reason = replica.generate_with_reason(
+                            prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
+                            cancel_event=cancel_ev if (replica.scheduler is not None or checkpoint_session
+                                                       or isinstance(cancel_ev, _StreamCancel)) else None,
+                            **({"session_id": checkpoint_key(session_id)} if checkpoint_session else {}),
+                            on_flush=on_flush, on_prefill=observer if ollama else note_prefill,
+                            sampling=sampling, requires_f=is_chat and bool(images), json_cmd=json_cmd,
+                        )
+                    except concurrent.futures.CancelledError as exc:
+                        clock.finish()
+                        if matcher.matched:
+                            phase = "respond"
+                            return consumed, "stop"
+                        raise WorkerUnavailable("Generation cancelled") from exc
+                    clock.finish()
+                    phase = "respond"
+                    if affinity and max_tokens > 0 and sampling is None:
+                        pool.remember_prompt(replica, prompt_ids, framing=framing)
+                    if matcher.matched:
+                        return consumed, "stop"
+                    if matcher.pending:
+                        emit_bytes(matcher.pending)
+                    if room is not None and count >= room:
+                        reason = "length"
+                    return count, reason
+
+                def ollama_timings(completed: int) -> dict[str, Any]:
+                    # Sampled, constrained and image requests use F/G even on wide replicas.
+                    native_prefill = replica.scheduler is None or sampling is not None or json_cmd is not None or bool(images)
+                    return clock.fields(len(prompt_ids), completed, cached_tokens, native_prefill, observer)
+
+                def usage_for(completed: int) -> dict[str, Any]:
+                    usage: dict[str, Any] = {
+                        "prompt_tokens": len(prompt_ids),
+                        "completion_tokens": completed,
+                        "total_tokens": len(prompt_ids) + completed,
+                    }
+                    if cached_tokens is not None:
+                        usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
+                    return usage
+
+                if stream:
+                    # Keep the status open until the first flush. J, S, F or G2 can still reject the request.
+                    stream_started = False
+
+                    def start_stream() -> None:
+                        nonlocal stream_started
+                        if stream_started:
+                            return
+                        stream_started = True
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/x-ndjson" if ollama else "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("X-Arcane-Trace-Id", cid)
+                        for name, value in extra_hdrs.items():
+                            self.send_header(name, value)
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+
+                    utf8_dec = Utf8StreamDecoder()
+                    think_split: Any = (
+                        MuseStreamSplitter() if muse_chat else
+                        InklingStreamSplitter(tool_parser is not None) if inkling_chat else ThinkStreamSplitter(started_in_think)
+                    )
+                    frame_buf: list[bytes] = []
+                    anth = _AnthropicStream(frame_buf.append, cid, model_name, len(prompt_ids)) if anthropic else None
+                    if anth is not None:
+                        anth.start()
+                    ollama_calls: list[dict] = []
+                    piece_json_tbl = getattr(tok, "piece_json_bytes", None)
+                    piece_json_len = len(piece_json_tbl) if piece_json_tbl is not None else 0
+                    _enc_str = json.encoder.encode_basestring
+                    cid_j = _enc_str(cid)
+                    model_j = _enc_str(model_name)
+                    if is_chat:
+                        sse_pre_c = (
+                            f'data: {{"id":{cid_j},"object":"chat.completion.chunk","created":{created},'
+                            f'"model":{model_j},"choices":[{{"index":0,"delta":{{"content":'
+                        ).encode("utf-8")
+                        sse_pre_rc = (
+                            f'data: {{"id":{cid_j},"object":"chat.completion.chunk","created":{created},'
+                            f'"model":{model_j},"choices":[{{"index":0,"delta":{{"reasoning_content":'
+                        ).encode("utf-8")
+                        sse_suf = b'},"finish_reason":null}]}\n\n'
+                    else:
+                        sse_pre_c = (
+                            f'data: {{"id":{cid_j},"object":"text_completion","created":{created},'
+                            f'"model":{model_j},"choices":[{{"index":0,"text":'
+                        ).encode("utf-8")
+                        sse_pre_rc = sse_pre_c
+                        sse_suf = b',"finish_reason":null}]}\n\n'
+
+                    def _flush_frames() -> None:
+                        start_stream()
+                        if frame_buf:
+                            self.wfile.write(b"".join(frame_buf))
+                            self.wfile.flush()
+                            frame_buf.clear()
+
+                    def _emit_tool_delta(delta: dict) -> None:
+                        if anth is not None:
+                            if "tool_calls" in delta:
+                                anth.tool_calls(delta["tool_calls"])
+                            else:
+                                anth.thinking(delta.get("reasoning_content") or "")
+                                anth.text(delta.get("content") or "")
+                            return
+                        if ollama:
+                            if "tool_calls" in delta:
+                                ollama_calls.extend(delta["tool_calls"])
+                            else:
+                                frame_buf.append((json.dumps(ollama_event(model_name, delta)) + "\n").encode())
+                            return
+                        event = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                                 "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                        frame_buf.append(("data: " + json.dumps(event) + "\n\n").encode())
+
+                    def _emit(rc: str, txt: str) -> None:
+                        if tool_parser is not None:
+                            if rc:
+                                _emit_tool_delta({"reasoning_content": rc})
+                            for delta in tool_parser.feed(txt):
+                                _emit_tool_delta(delta)
+                            return
+                        if ollama or anth is not None:
+                            if rc or txt:
+                                _emit_tool_delta({"reasoning_content": rc, "content": txt})
+                            return
+                        if rc and txt and is_chat:
+                            frame_buf.append(
+                                sse_pre_rc
+                                + _enc_str(rc).encode("utf-8")
+                                + b',"content":'
+                                + _enc_str(txt).encode("utf-8")
+                                + sse_suf
+                            )
+                        elif txt:
+                            frame_buf.append(sse_pre_c + _enc_str(txt).encode("utf-8") + sse_suf)
+                        elif rc:
+                            frame_buf.append(sse_pre_rc + _enc_str(rc).encode("utf-8") + sse_suf)
+
+                    def emit_piece(piece: str) -> None:
+                        if not piece:
+                            return
+                        if muse_atem:
+                            for delta in think_split.tool_deltas(piece, tool_parser):
+                                _emit_tool_delta(delta)
+                        else:
+                            _emit(*think_split.push(piece))
+
+                    def emit_bytes(raw: bytes) -> None:
+                        emit_piece(utf8_dec.push(raw))
+
+                    def on_tok(tid: int) -> None:
+                        if marker_ids or tool_parser is not None:
+                            mk = marker_ids.get(tid)
+                            piece = utf8_dec.flush() + mk if mk is not None else utf8_dec.push(tok.piece_bytes(tid))
+                            emit_piece(piece)
+                            return
+                        if (
+                            not ollama
+                            and anth is None
+                            and think_split.can_emit_plain_piece()
+                            and utf8_dec.is_clean()
+                            and piece_json_tbl is not None
+                            and 0 <= tid < piece_json_len
+                        ):
+                            jb = piece_json_tbl[tid]
+                            if jb is not None:
+                                frame_buf.append(sse_pre_c + jb + sse_suf)
+                                return
+                        emit_bytes(tok.piece_bytes(tid))
+
+                    try:
+                        gen_n, finish_reason = generate(on_tok, emit_bytes, _flush_frames)
+                        emit_piece(utf8_dec.flush())
+                        rc, txt = think_split.flush()
+                        _emit(rc, txt)
+                        stream_warning = None
+                        if tool_parser is not None:
+                            for delta in tool_parser.finish(finish_reason):
+                                _emit_tool_delta(delta)
+                            # A length cut stays visible even after an earlier call decoded.
+                            if tool_parser.count and finish_reason != "length":
+                                finish_reason = "tool_calls"
+                            # Headers are already sent: the final event carries the warning instead.
+                            stream_warning = tool_parser.warning()
+                        _flush_frames()
+                        usage_obj = usage_for(gen_n)
+                        if anth is not None:
+                            anth.write = self.wfile.write
+                            anth.finish(finish_reason, gen_n, stream_warning, matcher.stop_sequence)
+                            self.wfile.flush()
+                            return
+                        if ollama:
+                            event = ollama_event(model_name, {"tool_calls": ollama_calls}, finish_reason, usage_obj,
+                                                 ollama_timings(gen_n))
+                            if stream_warning:
+                                event["x_arcane_warning"] = stream_warning
+                            self.wfile.write((json.dumps(event) + "\n").encode())
+                            self.wfile.flush()
+                            return
+                        if is_chat:
+                            end_ev: dict[str, Any] = {
+                                "id": cid, "object": "chat.completion.chunk", "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                            }
+                        else:
+                            end_ev = {
+                                "id": cid, "object": "text_completion", "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
+                            }
+                        if include_usage:
+                            end_ev["usage"] = usage_obj
+                        if stream_warning:
+                            end_ev["x_arcane_warning"] = stream_warning
+                        self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except OSError as exc:
+                        if not stream_started:
+                            raise
+                        log_request_failure(exc)
+                        self.close_connection = True
+                        cancel_ev.set()
+                    except Exception as exc:
+                        cancel_ev.set()
+                        if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
+                            self.close_connection = True
+                            return
+                        invalid = isinstance(exc, ChatRequestError)
+                        if not stream_started:
+                            raise
+                        log_request_failure(exc)
+                        error = error_body(str(exc), "invalid_request_error" if invalid else "server_error")
+                        try:
+                            start_stream()
+                            if anth is not None:
+                                anth.write = self.wfile.write
+                                anth.event("error", error if invalid else error_body(str(exc), "api_error"))
+                            elif ollama:
+                                self.wfile.write((json.dumps({"error": str(exc)}) + "\n").encode())
+                            else:
+                                self.wfile.write(("data: " + json.dumps(error) + "\n\ndata: [DONE]\n\n").encode())
+                            self.wfile.flush()
+                        except OSError:
+                            pass
+                else:
+                    out_bytes = bytearray()
+
+                    def collect(tid: int) -> None:
+                        out_bytes.extend(token_piece(tid))
+
+                    try:
+                        gen_n, finish_reason = generate(collect, out_bytes.extend)
+                    except WorkerUnavailable:
+                        if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
+                            self.close_connection = True
+                            return
+                        raise
+                    full_text = out_bytes.decode("utf-8", errors="replace")
+                    usage_obj = usage_for(gen_n)
+                    if is_chat:
+                        msg: dict[str, Any] = {"role": "assistant", "content": full_text}
+                        deltas = None
+                        if muse_atem:
+                            splitter = MuseStreamSplitter()
+                            deltas = splitter.tool_deltas(full_text, tool_parser)
+                            r_tail, c_tail = splitter.flush()
+                            deltas.extend(tool_parser.feed(c_tail))
+                            reasoning = "".join(d.get("reasoning_content", "") for d in deltas) + r_tail
+                            if reasoning:
+                                msg["reasoning_content"] = reasoning
+                        elif inkling_chat or muse_chat:
+                            if muse_chat:
+                                splitter = MuseStreamSplitter()
+                                reasoning, content = splitter.push(full_text)
+                                r_tail, c_tail = splitter.flush()
+                                reasoning += r_tail
+                                content += c_tail
+                            else:
+                                reasoning, content = split_inkling_output(full_text, tool_parser is not None)
+                            msg["content"] = content
+                            if reasoning:
+                                msg["reasoning_content"] = reasoning
+                        elif started_in_think:
+                            idx = full_text.find("</think>")
+                            if idx != -1:
+                                msg["reasoning_content"] = full_text[:idx]
+                                msg["content"] = full_text[idx + len("</think>"):].lstrip("\n")
+                            else:
+                                msg["reasoning_content"] = full_text
+                                msg["content"] = ""
+                        if tool_parser is not None:
+                            if deltas is None:
+                                deltas = tool_parser.feed(msg["content"])
+                            deltas.extend(tool_parser.finish(finish_reason))
+                            calls = [call if ollama else {k: v for k, v in call.items() if k != "index"}
+                                     for delta in deltas for call in delta.get("tool_calls", [])]
+                            if calls or muse_atem:
+                                prose = "".join(delta.get("content", "") for delta in deltas)
+                                msg["content"] = None if calls and not prose.strip() else prose
+                            if calls:
+                                msg["tool_calls"] = calls
+                                if finish_reason != "length":
+                                    finish_reason = "tool_calls"
+                            issue = tool_parser.warning()
+                            if issue:
+                                # Fail visible: the markup stays in content, and the client is told why.
+                                warning = extra_hdrs.get("X-Arcane-Warning")
+                                extra_hdrs["X-Arcane-Warning"] = f"{warning}; {issue}" if warning else issue
+                        if ollama:
+                            self._json(200, ollama_event(model_name, msg, finish_reason, usage_obj,
+                                                         ollama_timings(gen_n)), extra_hdrs)
+                            return
+                        if anthropic:
+                            self._json(200, _anthropic_message(cid, model_name, msg, finish_reason, usage_obj,
+                                                               matcher.stop_sequence),
+                                       extra_headers=extra_hdrs)
+                            return
+                        self._json(200, {
+                            "id": cid,
+                            "object": "chat.completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "message": msg,
+                                "finish_reason": finish_reason,
+                            }],
+                            "usage": usage_obj,
+                        }, extra_headers=extra_hdrs)
+                    else:
+                        self._json(200, {
+                            "id": cid,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "text": full_text,
+                                "finish_reason": finish_reason,
+                            }],
+                            "usage": usage_obj,
+                        }, extra_headers=extra_hdrs)
+            except ChatRequestError as exc:
+                error = error_body(str(exc))
+                if isinstance(exc, UnsupportedInput) and not (ollama or anthropic):
+                    error["error"]["code"] = "unsupported_input"
+                failure = "invalid_request_error"
+                if isinstance(exc, ContextLengthExceeded):
+                    failure = "context_length_exceeded"
+                    # Ollama expects a string in error. Keep its code alongside.
+                    (error if ollama else error["error"])["code"] = failure
+                    extra_hdrs["X-Arcane-Trace-Id"] = log_request_failure(exc)
+                elif phase.startswith("generate-"):
+                    extra_hdrs["X-Arcane-Trace-Id"] = log_request_failure(exc)
+                self._json(400, error, extra_headers=extra_hdrs, failure=failure)
+            except Exception as exc:
+                trace_id = log_request_failure(exc)
+                headers = {**extra_hdrs, "X-Arcane-Trace-Id": trace_id}
+                if isinstance(exc, WorkerError):
+                    status = 503 if isinstance(exc, WorkerUnavailable) else 502
+                    error = error_body(str(exc), "api_error" if anthropic else "server_error")
+                else:
+                    status = 500
+                    error = (error_body(str(exc), "api_error") if anthropic
+                             else {"error": str(exc) if ollama else {"message": str(exc)}})
+                self._json(status, error, extra_headers=headers, failure=f"{type(exc).__name__} id={trace_id}")
+            finally:
+                image_request.close()
+                if replica is not None:
+                    pool.release(replica, gen_tokens=gen_n)
+
+    return Handler
+
+
+def _register_close(stack: ExitStack, label: str, close: Callable[[], None]) -> None:
+    def cleanup(_exc_type, error, _traceback) -> None:
+        try:
+            close()
+        except Exception as exc:
+            if error is None:
+                raise
+            print(f"[universal_server] {label} cleanup failed: {exc}", file=sys.stderr, flush=True)
+
+    stack.push(cleanup)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    if args.native_tokenizer_helper and args.tokhelper and args.tokhelper.lower() != "native":
+        ap.error("--native-tokenizer-helper cannot be combined with a legacy --tokhelper")
+
+    if args.mtp < -1 or args.mtp > 7:
+        ap.error(f"--mtp must be -1 (auto) or 0..7 (got {args.mtp})")
+    if args.slots < 1 or args.slots > 64:
+        ap.error(f"--slots must be 1..64 (got {args.slots})")
+    # The engine reports its arch only after loading; read the GGUF header so FP16-KV-only models never get Q8_0 KV.
+    model_arch = gguf_architecture(args.model)
+    try:
+        validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
+        validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots,
+                              spec_max=MUSE_DFLASH_SPEC_MAX if model_arch == "muse-glimmer" else 7)
+        validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
+        _validate_prefix_cache(args.prefix_cache_dir, args.prefix_cache_max_bytes)
+        if args.tts_helper is not None:
+            kind, target = parse_tts_helper_spec(args.tts_helper)
+            if kind == "tts" and not Path(target[1]).is_file():
+                raise ValueError("--tts-helper tts requires tts_helper_server.py beside universal_server.py")
+        card_groups = parse_replica_card_groups(
+            card=args.card, cards=args.cards, replicas=args.replicas, replica_cards=args.replica_cards,
+        )
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.audio_helper:
+        try:
+            parse_audio_helper_spec(args.audio_helper)
+        except ValueError as exc:
+            ap.error(str(exc))
+    if args.video_audio and not args.audio_helper:
+        ap.error("--video-audio requires --audio-helper")
+    for flag, value in (("--vision-helper", args.vision_helper),):
+        scheme = urlsplit(value).scheme if value else ""
+        if flag == "--vision-helper" and value and scheme not in ("http", "https") and "::" in value:
+            try:
+                resolve_helper_spec(value)
+            except ValueError as exc:
+                ap.error(str(exc))
+    if args.vision_helper_card is not None and args.vision_helper_card < 0:
+        ap.error("--vision-helper-card must be a nonnegative card index")
+
+    try:
+        eff_mode, eff_kv = resolve_mode_kv(args.mode, args.kv, model_arch)
+        if model_arch == "muse-glimmer":
+            validate_muse_args(card_groups, args.slots, args.dflash, args.mtp, args.mtp_adaptive,
+                               args.draft, args.dflash_spec, mtp_tau=args.mtp_tau, mtp_tau_cum=args.mtp_tau_cum,
+                               mtp_weights=args.mtp_weights)
+        if model_arch == "deepseek41":
+            validate_deepseek41_args(card_groups, args.slots, args.dflash, args.mtp, args.lookup, args.draft,
+                                     args.dflash_spec, xeh=args.xeh, prefill_borrow=args.prefill_borrow)
+        elif args.embed_host is not None or args.moe_host_gb is not None:
+            raise ValueError("--embed-host / --no-embed-host / --moe-host-gb are supported for deepseek41 only")
+        elif args.xeh is not None or args.prefill_borrow is not None:
+            raise ValueError("--xeh / --prefill-borrow / --no-prefill-borrow are supported for deepseek41 only")
+        validate_decode_wire(args.decode_wire, eff_mode)
+        validate_p2p_mode(args.p2p)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if model_arch in FP16_KV_ONLY_ARCHS and eff_mode != "lossless" and args.kv is None:
+        print(f"[universal_server] {model_arch}: --mode {eff_mode} keeps FP16 KV (no Q8_0 KV for this arch)",
+              file=sys.stderr, flush=True)
+    elif model_arch == "muse-glimmer" and eff_mode != "lossless" and args.kv is None:
+        print(f"[universal_server] {model_arch}: --mode {eff_mode} keeps FP16 KV by default (pass --kv q8_0 to opt in)",
+              file=sys.stderr, flush=True)
+
+    with suppress(_StartupCancelled), ExitStack() as resources:
+        stop = threading.Event()
+        srv = None
+
+        def _sig(*_a):
+            # Do not raise asynchronously between Popen and cleanup registration.
+            if stop.is_set():
+                return
+            stop.set()
+            if srv is not None:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+
+        def install_signals():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous = signal.signal(sig, _sig)
+                resources.callback(signal.signal, sig, previous)
+
+        try:
+            install_signals()
+        except ValueError as exc:
+            # Embedded callers may lack signal support. Retain the mandatory
+            # pre-serve registration check even if early registration failed.
+            print(f"[universal_server] startup signal handlers unavailable: {exc}", file=sys.stderr, flush=True)
+            retry_signals = True
+        else:
+            retry_signals = False
+
+        pool = _spawn_replicas(
+            engine_bin=args.engine_bin,
+            on_card=args.on_card or None,
+            card_groups=card_groups,
+            gguf=args.model,
+            expected_arch=model_arch,
+            ctx=args.ctx,
+            kv=eff_kv,
+            mtp=args.mtp,
+            slots=args.slots,
+            ple=args.ple,
+            mtp_weights=args.mtp_weights,
+            mtp_adaptive=args.mtp_adaptive,
+            mtp_tau=args.mtp_tau,
+            mtp_tau_cum=args.mtp_tau_cum,
+            dflash=args.dflash,
+            dflash_spec=args.dflash_spec,
+            mode=eff_mode,
+            speed_topk=args.speed_topk,
+            speed_delta=args.speed_delta,
+            decode_wire=args.decode_wire,
+            p2p=args.p2p,
+            embed_host=args.embed_host,
+            moe_host_gb=args.moe_host_gb,
+            xeh=args.xeh,
+            prefill_borrow=args.prefill_borrow,
+            draft=args.draft,
+            vision=args.vision,
+            lookup=args.lookup,
+            startup_cancel=stop,
+            prefix_cache_dir=args.prefix_cache_dir,
+            prefix_cache_max_bytes=args.prefix_cache_max_bytes,
+            drain_timeout=args.drain_timeout,
+            stall_timeout=args.stall_timeout,
+        )
+        _register_close(resources, "replica pool", pool.close)
+        _check_startup(stop)
+        eng = pool.primary.engine
+        try:
+            validate_draft_arch(args.draft, eng.arch)
+        except ValueError as exc:
+            print(f"[universal_server] error: {exc}", file=sys.stderr, flush=True)
+            return 2
+        tok_mode = "native"
+        tok: Any = None
+        want_legacy = bool(args.tokhelper and args.tokhelper.lower() != "native" and Path(args.tokhelper).is_file())
+        if eng.has_native_tok and (not want_legacy or eng.arch == "qwen4exp" or eng.native_text_chat):
+            tok = NativeEngineTokenizer(eng)
+        elif want_legacy:
+            try:
+                tok = TokHelper(args.tokhelper, args.model)
+                tok_mode = "tokhelper"
+            except Exception as exc:
+                if eng.has_native_tok:
+                    print(f"[universal_server] tokhelper failed ({exc}); using native b70_engine GGUF tokenizer", file=sys.stderr, flush=True)
+                    tok = NativeEngineTokenizer(eng)
+                else:
+                    raise
+        elif eng.has_native_tok:
+            tok = NativeEngineTokenizer(eng)
+        else:
+            raise RuntimeError("Neither native b70_engine tokenizer nor --tokhelper is available")
+
+        _register_close(resources, "tokenizer", tok.close)
+        _check_startup(stop)
+        if args.native_tokenizer_helper and isinstance(tok, NativeEngineTokenizer):
+            try:
+                tok.cpu_helper = NativeTokenizerSidecar(args.native_tokenizer_helper, args.model, tok.pieces)
+                print("[universal_server] native CPU tokenizer helper enabled", file=sys.stderr, flush=True)
+            except (OSError, EOFError, ValueError):
+                print("[universal_server] native CPU tokenizer unavailable; using worker tokenizer",
+                      file=sys.stderr, flush=True)
+        _check_startup(stop)
+        vision_helper = None
+        if args.vision_helper:
+            if _vision_enabled(eng):
+                print("[universal_server] primary worker has vision=1: images use the native encoder; "
+                      "--vision-helper not started", file=sys.stderr, flush=True)
+            elif urlsplit(args.vision_helper).scheme in ("http", "https"):
+                vision_helper = VisionHelper(args.vision_helper, mode=args.vision_helper_mode)
+            else:
+                helper_card = (args.vision_helper_card if args.vision_helper_card is not None
+                               else default_helper_card(card_groups))
+                print(f"[universal_server] starting managed vision helper on card {helper_card}",
+                      file=sys.stderr, flush=True)
+                vision_helper = VisionHelper.managed(
+                    args.vision_helper, helper_card, args.vision_helper_mode, engine_bin=args.engine_bin,
+                    on_card=args.on_card, tokhelper=args.tokhelper,
+                    native_tokenizer_helper=args.native_tokenizer_helper, startup_cancel=stop)
+            if vision_helper is not None:
+                _register_close(resources, "vision helper", vision_helper.close)
+        _check_startup(stop)
+        audio_helper = None
+        if args.audio_helper:
+            audio_helper = AudioHelper.from_spec(args.audio_helper, idle_ttl=args.audio_helper_idle_ttl,
+                                                 startup_cancel=stop)
+            if audio_helper.kind != "cmd":
+                _register_close(resources, "audio helper", audio_helper.close)
+        _check_startup(stop)
+        tts_helper = None
+        if args.tts_helper:
+            tts_helper = TtsHelper.from_spec(args.tts_helper, idle_ttl=args.tts_helper_idle_ttl,
+                                             startup_cancel=stop)
+            if tts_helper.kind != "cmd":
+                _register_close(resources, "TTS helper", tts_helper.close)
+            _check_startup(stop)
+        chat_template, template_source = resolve_chat_template(args.model, eng.arch)
+        if template_source.startswith("builtin:"):
+            print(f"[universal_server] model ships no chat_template (chat_template.jinja / tokenizer_config.json); "
+                  f"using built-in {template_source[8:]} template for arch={eng.arch}", file=sys.stderr, flush=True)
+        handler_cls = make_http_handler(
+            pool=pool,
+            tok=tok,
+            tok_mode=tok_mode,
+            model_name=args.model_name,
+            card_groups=card_groups,
+            default_card=args.card,
+            strict_params=args.strict_params,
+            tool_dialect=args.tool_dialect,
+            qwen35_chat_framing=args.qwen35_chat_framing,
+            chat_template=chat_template,
+            vision_helper=vision_helper,
+            audio_helper=audio_helper,
+            max_live_audio_sessions=args.max_live_audio_sessions,
+            video_audio=args.video_audio,
+            tts_helper=tts_helper,
+            cors_origins=args.cors_origins,
+            max_in_flight=args.max_in_flight,
+            prefix_cache_dir=args.prefix_cache_dir,
+            prefix_cache_max_bytes=args.prefix_cache_max_bytes,
+        )
+        listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
+        if args.exit_on_replica_exhaustion:
+            listener.replica_exhausted = lambda: not stop.is_set() and pool.all_retired()
+        _register_close(resources, "HTTP listener", listener.server_close)
+        # A command can hold a handler in communicate() until its timeout.
+        # Reap it before server_close joins handlers. Other resources follow.
+        if audio_helper is not None and audio_helper.kind == "cmd":
+            _register_close(resources, "audio commands", audio_helper.close)
+        if tts_helper is not None and tts_helper.kind == "cmd":
+            _register_close(resources, "TTS commands", tts_helper.close)
+        if retry_signals:
+            install_signals()
+        _check_startup(stop)
+        cb_lbl = "continuous-wide" if any(r.scheduler is not None for r in pool.replicas) else "single-slot"
+        mtp_lbl = spec_label(eng.spec_kind, eng.mtp, eng.mtp_adaptive, eng.dflash_spec)
+        print(
+            f"[universal_server] Ready: {args.model_name} "
+            f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, wire={eng.wire}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
+            f"replicas={len(pool.replicas)} [{';'.join(card_groups)}], tok={tok_mode}) "
+            f"on http://{args.host}:{args.port}",
+            file=sys.stderr,
+            flush=True,
+        )
+        srv = listener
+        if not stop.is_set():
+            try:
+                srv.serve_forever(poll_interval=0.5)
+            except _ReplicaPoolExhausted:
+                if not stop.is_set():
+                    print("[universal_server] ERROR all replicas retired; exiting for supervisor restart",
+                          file=sys.stderr, flush=True)
+                    return 1
+    return 0
 
 
 if __name__ == "__main__":
-    unittest.main()
+    raise SystemExit(main())
