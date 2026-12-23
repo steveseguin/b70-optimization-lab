@@ -297,7 +297,8 @@ static const char* engine_kv_name(const CliInklingEngine& eng) {
 #ifdef B70_XE_LPG
     return eng.kv_name();
 #elif defined(ARCANE_DYNAMIC_PACKS)
-    return ink_kv_fmt_name(eng.q8_kv, eng.wide_slots > 1 && ink_wide_q4_kv_env(eng.q8_kv));
+    // NativeInklingEngine sets q8_kv only on the wide graph, which also supports one forced-wide slot.
+    return ink_kv_fmt_name(eng.q8_kv, ink_wide_q4_kv_env(eng.q8_kv));
 #else
     return b70::inkling2_kv_name(eng.graph.get(), eng.q8_kv);
 #endif
