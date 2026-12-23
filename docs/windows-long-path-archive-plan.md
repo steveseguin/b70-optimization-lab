@@ -203,6 +203,20 @@ Why old links and history are not erased:
 
 ### Reproducing the Phase 1 report and dry-run manifest
 
+When `--plan-manifest-out` is requested, both the manifest and any accompanying
+JSON audit use a single committed HEAD tree captured at command start, identified
+by the same commit hash. Paths, existing destinations, blob IDs, sizes, and
+literal live references are read from that tree; local edits, staged changes,
+and sparse checkout omissions do not change the snapshot. References are
+scanned from regular committed files (symlinks are not dereferenced); unreadable
+required Git blobs fail the audit instead of counting as zero references.
+The report identifies this scope as `source: commit_tree`. Without a manifest,
+the ordinary checkout audit retains the index inventory and working-tree
+reference scan (`source: index_and_worktree`); its HEAD hash is context only.
+In particular, the standalone `--check-live-only` CI gate still checks staged
+paths, whereas a combined manifest and live-only check evaluates the pinned tree.
+
+
 Both output paths below point outside the repo (or any untracked scratch path)
 so the worktree stays clean:
 

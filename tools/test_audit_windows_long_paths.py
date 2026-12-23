@@ -341,6 +341,97 @@ class ShallowPlanTests(unittest.TestCase):
         # Empty plan needs no destination at all.
         self.assertEqual(mod.build_shallow_plan([], occupied_paths=["archive/r"])["file_count"], 0)
 
+    def _snapshot_fixture(self, repo):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(repo), *args])
+        git("init", "-q")
+        old_path = "archive/legacy/deep/packet_inventory.hpp"
+        source = repo / old_path
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"committed archive bytes")
+        readme = repo / "README.md"
+        readme.write_bytes(f"intro\r\n{old_path}\n".encode())
+        (repo / "docs").mkdir()
+        for n in range(34):
+            (repo / "docs" / f"{n:02}.md").write_bytes(
+                old_path.encode() if n == 33 else b"no reference"
+            )
+        git("add", ".")
+        git("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+            "commit", "-qm", "fixture")
+        return git, old_path
+
+    def _snapshot_audit(self, repo, manifest=True):
+        audit_out = repo / "audit.json"
+        plan_out = repo / "plan.json"
+        args = ["--repo-root", str(repo), "--win-root", r"D:\fixture",
+                "--limit", "45", "--json-out", str(audit_out)]
+        if manifest:
+            args += ["--plan-manifest-out", str(plan_out)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mod.main(args), 0)
+        report = json.loads(audit_out.read_text(encoding="utf-8"))
+        plan = json.loads(plan_out.read_text(encoding="utf-8")) if manifest else None
+        return report, plan
+
+    def test_manifest_snapshot_ignores_index_and_worktree_drift(self):
+        for scenario in ("staged removal", "staged addition", "dirty reference",
+                         "missing reference", "changed archive bytes"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                git, old_path = self._snapshot_fixture(repo)
+                before_report, before_plan = self._snapshot_audit(repo)
+                self.assertEqual(before_plan["file_count"], 1)
+                self.assertEqual(before_report["archive_ref_count"], 2)
+                self.assertEqual(before_report["archive_refs"][0]["line"], 2)
+                if scenario == "staged removal":
+                    git("rm", "--cached", "--", old_path)
+                elif scenario == "staged addition":
+                    added = repo / "archive/legacy/deep/second_inventory.hpp"
+                    added.write_bytes(b"new file")
+                    git("add", str(added))
+                elif scenario == "dirty reference":
+                    (repo / "README.md").write_bytes(b"no reference")
+                elif scenario == "missing reference":
+                    git("update-index", "--skip-worktree", "docs/33.md")
+                    (repo / "docs/33.md").unlink()
+                else:
+                    (repo / old_path).write_bytes(b"dirty archive bytes")
+                    git("add", old_path)
+                report, plan = self._snapshot_audit(repo)
+                self.assertEqual(report, before_report)
+                self.assertEqual(plan, before_plan)
+                self.assertEqual(report["source"], "commit_tree")
+                # Ordinary working-copy audits retain their prior staged-path and
+                # local-reference semantics, not the manifest's committed view.
+                live, _ = self._snapshot_audit(repo, manifest=False)
+                self.assertEqual(live["source"], "index_and_worktree")
+                if scenario == "staged removal":
+                    self.assertEqual(live["over_limit_archive_paths"], [])
+                elif scenario == "staged addition":
+                    self.assertEqual(len(live["over_limit_archive_paths"]), 2)
+                elif scenario in ("dirty reference", "missing reference"):
+                    self.assertEqual(live["archive_ref_count"], 1)
+
+    def test_manifest_snapshot_uses_one_head_even_if_new_commit_arrives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git, old_path = self._snapshot_fixture(repo)
+            before_report, before_plan = self._snapshot_audit(repo)
+            actual_head = mod.git_head_commit
+            def move_head_after_read(root):
+                commit = actual_head(root)
+                git("rm", "--", old_path)
+                git("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "concurrent update")
+                return commit
+            with mock.patch.object(mod, "git_head_commit", side_effect=move_head_after_read) as read_head:
+                report, plan = self._snapshot_audit(repo)
+            self.assertEqual(read_head.call_count, 1)
+            self.assertNotEqual(actual_head(repo), before_plan["commit"])
+            self.assertEqual(report, before_report)
+            self.assertEqual(plan, before_plan)
+
     def test_cli_plan_manifest_uses_real_git_blob_shas_in_temp_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
