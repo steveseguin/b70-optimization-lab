@@ -1,0 +1,42 @@
+name: Verify Win32 path planner corrections
+on:
+  push:
+    branches: [dot/verify-windows-path-units]
+permissions:
+  contents: read
+jobs:
+  path_math:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch exact source blobs
+        shell: bash
+        run: |
+          git init -q
+          git remote add origin https://github.com/steveseguin/b70-optimization-lab.git
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git fetch --no-tags --depth=1 --filter=blob:none origin dfdc16b3de888ea9dcb57823348e585a83e56593 117e2f7994b2227c9116b8be50ddb8f350c60661
+          mkdir -p tools
+          git cat-file blob "dfdc16b3de888ea9dcb57823348e585a83e56593:tools/audit_windows_long_paths.py" > tools/audit_windows_long_paths.py
+          git cat-file blob "117e2f7994b2227c9116b8be50ddb8f350c60661:tools/audit_windows_long_paths.py" > tools/after.py
+          git cat-file blob "117e2f7994b2227c9116b8be50ddb8f350c60661:tools/test_audit_windows_long_paths.py" > tools/test_audit_windows_long_paths.py
+      - name: Before and after path math (no reserved device paths opened)
+        shell: bash
+        working-directory: tools
+        run: |
+          cases="test_audit_windows_long_paths.WindowsPathMathTests test_audit_windows_long_paths.ClassificationAndGateTests test_audit_windows_long_paths.ArchiveReferenceScanTests test_audit_windows_long_paths.ShallowPlanTests.test_duplicate_basenames_and_very_long_names_preserve_ext_and_blob_sha test_audit_windows_long_paths.ShallowPlanTests.test_auditor_b_edge_cases test_audit_windows_long_paths.ShallowPlanTests.test_device_names_escaped_before_first_dot_and_after_truncation test_audit_windows_long_paths.ShallowPlanTests.test_unicode_target_respects_utf16_ceiling_and_keeps_extension test_audit_windows_long_paths.ShallowPlanTests.test_custom_win_root_still_respects_180_char_ceiling"
+          if python -B -m unittest -v $cases > before.log 2>&1; then cat before.log; exit 1; fi
+          cat before.log
+          grep -F "FAIL:" before.log
+          cp after.py audit_windows_long_paths.py
+          python -B -m unittest -v $cases
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            python -B -m unittest -v test_audit_windows_long_paths.ShallowPlanTests.test_cli_plan_manifest_uses_real_git_blob_shas_in_temp_repo
+          fi
