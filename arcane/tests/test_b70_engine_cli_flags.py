@@ -41,6 +41,10 @@ def host_source():
     ep_default = src[ep_start:src.index(";", ep_start) + 1]
     mode_start = src.index("const b70::QualityMode mode_requested =")
     mode_default = src[mode_start:src.index(";", mode_start) + 1]
+    ink_arch_start = src.index("    if (is_inkling2_arch(detected_arch)) {")
+    ink_pd = src.index("        if (print_dispatch) {", ink_arch_start)
+    ink_pd_end = src.index("            return 0;\n        }", ink_pd) + len("            return 0;\n        }")
+    ink_dispatch = src[ink_arch_start:ink_pd_end] + "\n    return 2;\n    }\n"
     lookup_check = src[src.index("const bool lfm ="):src.index("\n#ifndef B70_XE_LPG\n    if (is_inkling2_arch")]
     muse_start = src.index('    if (detected_arch == "muse-glimmer") {')
     muse_check = src[muse_start:src.index("    // Wave-13B: Gemma-4 tensor parallel", muse_start)]
@@ -53,7 +57,8 @@ def host_source():
     if (const char* ta = std::getenv("TEST_DETECTED_ARCH"); ta && *ta) {
         const std::string detected_arch(ta);
         const std::string cards_joined = "0";
-        """ + speed_defaults + "\n" + lookup_check + "\n" + muse_check + "\n" + dsv41_check + "\n" + dispatch_check + r"""
+        """ + speed_defaults + "\n" + lookup_check + "\n" + muse_check + "\n" + dsv41_check + "\n" + r"""    if (print_dispatch && is_inkling2_arch(detected_arch)) {
+""" + ink_dispatch + "}\n" + dispatch_check + r"""
     }
     if (cli_tokens.empty()) return 0;
     const auto& prompt = cli_tokens;
@@ -70,10 +75,11 @@ def host_source():
         int mtp_draft_count() { return 0; }
         bool mtp_is_adaptive() { return false; }
         const char* spec_kind() { return "none"; }
-        const char* kv_name() { return "f16"; }
+        const char* kv_name() const { return "f16"; }
         std::string quality_desc(const char*) { return "mode=lossless"; }
         std::string wire_desc(const char*) { return ""; }
     } eng;
+    auto engine_kv_name = [](const auto& e) { return e.kv_name(); };
     auto now = [tick = 0]() mutable { return std::chrono::milliseconds(10 * ++tick); };
     """ + generation.replace("std::chrono::steady_clock::now()", "now()") + "\n}\n"
 
@@ -249,6 +255,31 @@ class EngineCliTest(unittest.TestCase):
             proc = self.cli("--replica-cards", groups, code=2)
             self.assertIn("--replica-cards", proc.stderr)
             self.assertIn("card 1 is listed twice", proc.stderr)
+
+    def test_inkling_q4_kv_dispatch_and_labels(self):
+        """Issue #612: B70_INK_WIDE_KV_Q4=1 must report q4 on wide Q8 KV only, never on lossless or f16."""
+        base = {"TEST_DETECTED_ARCH": "inkling2"}
+        cases = [
+            (("B70_INK_WIDE_KV_Q4", "0"), ("--slots", "4", "--mode", "balanced", "--kv", "q8_0"), "q8_0"),
+            (("B70_INK_WIDE_KV_Q4", "1"), ("--slots", "4", "--mode", "balanced", "--kv", "q8_0"), "q4"),
+            (("B70_INK_WIDE_KV_Q4", "1"), ("--slots", "4", "--mode", "balanced"), "q4"),
+            (("B70_INK_WIDE_KV_Q4", "0"), ("--slots", "4", "--mode", "lossless"), "f16"),
+            (("B70_INK_WIDE_KV_Q4", "1"), ("--slots", "4", "--mode", "lossless"), "f16"),
+            (("B70_INK_WIDE_KV_Q4", "1"), ("--slots", "4", "--mode", "balanced", "--kv", "f16"), "f16"),
+            (("B70_INK_WIDE_KV_Q4", "1"), ("--mode", "balanced", "--kv", "q8_0"), "f16"),
+            (("B70_INK_WIDE_KV_Q4", "1"), ("--slots", "4", "--mode", "speed", "--kv", "q8_0"), "q4"),
+            (("B70_INK_WIDE_KV_Q4", "true"), ("--slots", "4", "--mode", "balanced", "--kv", "q8_0"), "q8_0"),
+        ]
+        for (ek, ev), flags, expected in cases:
+            with self.subTest(env=(ek, ev), flags=flags):
+                p = self.cli(*flags, "--print-dispatch", env={**base, ek: ev})
+                self.assertIn(f" kv={expected} ", p.stdout)
+        # Handshake, WIDE_DECODE and single-stream reports all read the effective engine_kv_name().
+        engine_src = (ARCANE / "tools/b70_engine.cpp").read_text()
+        self.assertIn('const char* kv_str = engine_kv_name(eng);', engine_src)
+        self.assertIn('engine_kv_name(eng), eng.cards.size()', engine_src)
+        self.assertNotIn('if constexpr (std::is_same_v<Engine, CliInklingEngine>) kv_str =', engine_src)
+        self.assertNotIn('return e.q8_kv ? "q8_0" : "f16";', engine_src)
 
     def test_decode_rate(self):
         for count, first, emitted, rate in [(0, 7, 0, "0.00"), (1, 7, 1, "0.00"),

@@ -276,8 +276,31 @@ public:
 using CliInklingEngine = b70::NativeInklingEngine;
 #endif
 
+#ifndef B70_XE_LPG
+// Effective KV label shared by the Inkling graph, handshake and benchmark reports. Q4 is opt-in via
+// B70_INK_WIDE_KV_Q4=1 on non-LPG wide Q8 KV only (lossless and explicit --kv f16 keep q8_kv == false).
+static const char* ink_kv_fmt_name(bool q8_kv, bool q4_kv) noexcept {
+    return q4_kv ? "q4" : (q8_kv ? "q8_0" : "f16");
+}
+static bool ink_wide_q4_kv_env(bool q8_kv) {
+    const char* flag = std::getenv("B70_INK_WIDE_KV_Q4");
+    return q8_kv && flag && std::string_view(flag) == "1";
+}
+#endif
+
 static bool serve_host_cache_active(const b70::UniversalEngine& eng) {
     return eng.graph->supports_host_prefill() && b70::parse_host_cache_env(eng.wide_slots, true).enabled;
+}
+
+static const char* engine_kv_name(const b70::UniversalEngine& eng) { return eng.kv_name(); }
+static const char* engine_kv_name(const CliInklingEngine& eng) {
+#ifdef B70_XE_LPG
+    return eng.kv_name();
+#elif defined(ARCANE_DYNAMIC_PACKS)
+    return ink_kv_fmt_name(eng.q8_kv, eng.wide_slots > 1 && ink_wide_q4_kv_env(eng.q8_kv));
+#else
+    return b70::inkling2_kv_name(eng.graph.get(), eng.q8_kv);
+#endif
 }
 
 static bool serve_host_cache_active(const CliInklingEngine& eng) {
@@ -390,13 +413,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
                 json.supported() ? 1 : 0, ckpt ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
-    // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
+    // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
     const bool wide_df2 = wide_mtp_session && std::string_view(eng.spec_kind()) == "dflash2";
-    const char* kv_str = eng.kv_name();
-#ifndef B70_XE_LPG
-    if constexpr (std::is_same_v<Engine, CliInklingEngine>) kv_str = eng.q8_kv ? "q8_0" : "f16";
-#endif
+    const char* kv_str = engine_kv_name(eng);
     std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s wide_mtp=%d",
                 eng.cfg.arch.c_str(), eng.max_ctx, kv_str,
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
@@ -1110,7 +1130,7 @@ static int run_wide_bench(
                 B, P, pref_toks, pref_ms, pref_agg_tps);
     std::printf("WIDE_DECODE  B=%d gen=%d (%d tok) in %.2f ms | %.2f agg tok/s | %.2f tok/s/slot | %.2f ms/step [kv=%s, tp=%zu, slots=%d, ctx=%d, mtp=%d]",
                 B, gen_n, dec_toks, dec_ms, dec_agg_tps, dec_slot_tps, step_ms,
-                eng.q8_kv ? "q8_0" : "f16", eng.cards.size(), eng.wide_slots, eng.max_ctx, draft_k);
+                engine_kv_name(eng), eng.cards.size(), eng.wide_slots, eng.max_ctx, draft_k);
     if (wide_spec) {
         std::printf(" | spec_kind=%s accept=%d/%d (%.2f%%)", eng.spec_kind(), total_accepted, total_drafted,
                     100.0 * total_accepted / std::max(1, total_drafted));
@@ -2116,13 +2136,7 @@ int main(int argc, char** argv) {
         }
         // Wave-8E: "mode=..." (+ ", topk=.., delta=.." in speed); Wave-8G: + ", wire=f32|bf16" on TP > 1.
         const std::string mode_s = eng.quality_desc(", ") + eng.wire_desc(", ");
-        const char* kv_str = [](auto& e) -> const char* {
-#ifndef B70_XE_LPG
-            if constexpr (std::is_same_v<std::decay_t<decltype(e)>, CliInklingEngine>)
-                return e.q8_kv ? "q8_0" : "f16";
-#endif
-            return e.kv_name();
-        }(eng);
+        const char* kv_str = engine_kv_name(eng);
         if (eng.mtp_draft_count() > 0 && (total_drafted > 0 || mtp_steps > 0)) {
             if (eng.mtp_is_adaptive()) {
                 const double avg_nd = static_cast<double>(total_drafted) / std::max(mtp_steps, 1);
@@ -2252,6 +2266,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         const bool ink_q8_kv = use_wide && ink_requested != b70::QualityMode::Lossless && (!kv_explicit || q8_kv);
+        const char* ink_kv_fmt = ink_kv_fmt_name(ink_q8_kv, ink_wide_q4_kv_env(ink_q8_kv));
         const bool ink_dpas_requested = ink_requested != b70::QualityMode::Lossless && dpas_override != "0";
         const b70::QualityMode ink_mode = (ink_partial || ink_dpas_requested || ink_q8_kv)
                                               ? ink_requested : b70::QualityMode::Lossless;
@@ -2287,7 +2302,7 @@ int main(int argc, char** argv) {
                         b70::cli::backend_name(backend), detected_arch.c_str(), model_path.c_str(), cards_joined.c_str(),
                         max_ctx, eff_seqs, draft_path.empty() ? "none" : draft_path.c_str(), serve ? 1 : 0, ink_spec,
                         b70::quality_mode_name(ink_mode), ink_partial ? "partial" : "exact", ink_dpas ? "on" : "off", p2p_str,
-                        ink_q8_kv ? "q8_0" : "f16", vision_path.empty() ? "none" : vision_path.c_str(),
+                        ink_kv_fmt, vision_path.empty() ? "none" : vision_path.c_str(),
                         cache_load.empty() ? "none" : cache_load.c_str(),
                         cache_save.empty() ? "none" : cache_save.c_str());
             return 0;
@@ -2342,16 +2357,21 @@ int main(int argc, char** argv) {
             auto tok = load_tokenizer();
             CliInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path,
                                  ink_spec, ink_mode, vision_path, cache_load, cache_save, serve);
-            if (use_wide && eng.q8_kv)
-                std::fprintf(stderr, "[b70_engine] mode=%s kv=q8_0; Q8_0 KV enabled for wide Inkling-2 (can change tokens)\n",
-                             b70::quality_mode_name(eng.mode));
+            if (use_wide && eng.q8_kv) {
+                if (std::string_view(engine_kv_name(eng)) == "q4")
+                    std::fprintf(stderr, "[b70_engine] mode=%s kv=q4; asymmetric Q4 KV overrides q8_0 for wide Inkling-2 (B70_INK_WIDE_KV_Q4=1, can change tokens)\n",
+                                 b70::quality_mode_name(eng.mode));
+                else
+                    std::fprintf(stderr, "[b70_engine] mode=%s kv=q8_0; Q8_0 KV enabled for wide Inkling-2 (can change tokens)\n",
+                                 b70::quality_mode_name(eng.mode));
+            }
             if (ink_dpas && eng.mode != b70::QualityMode::Lossless)
                 std::fprintf(stderr,
                              use_wide ? "[b70_engine] mode=%s kv=%s; FP16 DPAS enabled for wide NVFP4 experts at 2..512 rows "
                                         "(can change tokens)\n"
                                       : "[b70_engine] mode=%s kv=%s; FP16 DPAS enabled for eligible compact NVFP4 "
                                         "experts at 4..8 rows (can change tokens)\n",
-                             b70::quality_mode_name(eng.mode), eng.q8_kv ? "q8_0" : "f16");
+                             b70::quality_mode_name(eng.mode), engine_kv_name(eng));
             if (const char* it = std::getenv("INK_IMAGE_TEST"); it && *it) return eng.image_test(it);
             return run_loaded(eng, tok.get());
         } catch (const std::exception& e) {

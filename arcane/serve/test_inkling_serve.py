@@ -103,6 +103,47 @@ class InklingWorkerCommandTest(unittest.TestCase):
             w._wait_until_ready()
         self.assertEqual((w.arch, w.eos_id, w.observed_spec_kind, w.observed_spec_depth), ("inkling2", 200006, "dflash2", 7))
 
+    def test_effective_kv_health_matches_wide_ready(self):
+        """Issue #612: /health kv and effective_kv reflect @@READY q4 / q8_0 / f16 and satisfy qualify_wide_tasks."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "qualify_wide_tasks", Path(__file__).resolve().parents[1] / "benchmarks/qualify_wide_tasks.py")
+        qw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(qw)
+
+        marker = "[Inkling wide] B70_INK_WIDE_KV_Q4=1 overrides q8_0 with asymmetric Q4 KV (lossy)\n"
+        cases = [
+            # (env flag, requested --kv, mode, @@READY kv=, expected effective kv, Q4 active)
+            ("0", "q8_0", "balanced", "q8_0", "q8_0", False),
+            ("1", "q8_0", "balanced", "q4", "q4", True),
+            ("1", "f16", "lossless", "f16", "f16", False),
+            ("1", "f16", "balanced", "f16", "f16", False),
+        ]
+        for flag, req_kv, mode, ready_kv, expected, q4_on in cases:
+            with self.subTest(flag=flag, req_kv=req_kv, mode=mode):
+                args: dict[str, Any] = dict(engine_bin="b70_engine", on_card=None, card=0, cards="",
+                                           gguf="ink.gguf", ctx=65536, kv=req_kv, mode=mode, slots=4)
+                ready = (f"@@READY arch=inkling2 ctx=65536 kv={ready_kv} vocab=200064 eos=200006 tp=1 slots=4 "
+                         f"mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 mode={mode}\n").encode()
+                lines = ([marker.encode()] if q4_on else []) + [ready]
+                with patch.object(server.subprocess, "Popen", return_value=MagicMock()), \
+                        patch.object(server.EngineWorker, "_readline_bytes", side_effect=lines):
+                    w = server.EngineWorker(**args)
+                w.proc.poll.return_value = None
+                self.assertEqual(w.kv, ready_kv)
+                pool = server.ReplicaPool([server.ReplicaWorker(0, "0", w, None)])
+                handler = server.make_http_handler(pool, None, "native", "inkling-test", ["0"], 0)
+                req = handler.__new__(handler)
+                req.path = "/health"
+                req._json = MagicMock()
+                req.do_GET()
+                code, health = req._json.call_args.args
+                self.assertEqual(code, 200)
+                self.assertEqual((health["kv"], health["effective_kv"]), (expected, expected))
+                log = marker if q4_on else ""
+                observed = qw.effective_kv(req_kv, health, log, q4_on, 1)
+                self.assertEqual(observed, expected)
+
 
 class InklingChatFormatTest(unittest.TestCase):
     def render(self, messages, effort):

@@ -9684,6 +9684,7 @@ def make_http_handler(
                     "arch": primary_eng.arch,
                     "mode": primary_eng.mode,
                     "kv": primary_eng.kv,
+                    "effective_kv": primary_eng.kv,
                     "max_context": primary_eng.ctx,
                     "card": default_card,
                     "cards": cards_display,

@@ -106,6 +106,11 @@ inline bool use_q4(bool use_q8_kv, const char *flag) {
 #endif
 }
 
+// Canonical KV format string reported by the graph and CLI ("q4" matches qualify_wide_tasks.py).
+inline const char* kv_fmt_name(bool q8_kv, bool q4_kv) noexcept {
+    return q4_kv ? "q4" : (q8_kv ? "q8_0" : "f16");
+}
+
 // The shared key has only a Boolean for compressed KV. Reserve a bit in
 // this graph's private arithmetic fingerprint to distinguish Q4 at lookup.
 inline constexpr int q4_tag = 4;
@@ -1883,6 +1888,8 @@ public:
     int max_prefill_chunk() const override { return chunk; }
     bool nvfp4_dpas_active() const noexcept { return nvfp4_dpas_on; }
     bool q8_kv_active() const noexcept { return q8_kv; }
+    bool q4_kv_active() const noexcept { return q4_kv; }
+    const char* kv_fmt() const noexcept { return ink_wide_cache_detail::kv_fmt_name(q8_kv, q4_kv); }
 
     bool supports_wide_prefix_cache() const noexcept {
         return nslots > 1 && wide_xmx_prefill_on && wide_host_cache_on && hc_.enabled();

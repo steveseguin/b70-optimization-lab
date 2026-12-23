@@ -167,6 +167,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_hc_int8_prefill_fast.hpp"
 #include "qwen4_hc_res_fp16.hpp"
 #include "qwen4_q8p_prefill_fast.hpp"
+#include "qwen4_q5k_prefill_fast.hpp"
 #include "qwen4_prefill_fusion_fast.hpp"
 #include "qwen4_xb_prefill_fast.hpp"
 #endif
@@ -7035,6 +7036,36 @@ private:
 #endif
     }
 
+    // Wave-26T: may qwen4_q5k run y [M, n] = x [M, k] . w^T? Prefill only, for a dense Q5_K matrix in the DPAS tile layout
+    // (blk.40 of UD-Q4_K_XL), which launch_packed_dense() would read 8 rows at a time. Not bit-identical to it.
+    bool q5k_prefill_ok(const sycl::queue& q, bool tree, const DenseWeight& w, const float* x, const float* y,
+                        int n, int k, int M, bool wide) const {
+#ifndef B70_XE_LPG
+        static const bool on = env_flag("B70_XMX_PREFILL", true) && env_flag("B70_ESIMD_XMX", true);
+        return on && quality_mode != QualityMode::Lossless && tp == 1 && !wide && !tree && w.type == GGML_Q5_K &&
+               w.dense_dpas_repacked && w.N == n && w.K == k && qwen4_q5k::applicable(q, w.ptr, x, y, n, k, M);
+#else
+        (void)q; (void)tree; (void)w; (void)x; (void)y; (void)n; (void)k; (void)M; (void)wide;
+        return false;
+#endif
+    }
+    // One such projection. It overwrites the XMX scratch: x must not be there for a later reader. False: nothing was launched.
+    bool try_q5k_prefill(sycl::queue& q, bool tree, const DenseWeight& w, const float* x, float* y,
+                         int n, int k, int M, bool wide) const {
+        if (!q5k_prefill_ok(q, tree, w, x, y, n, k, M, wide)) return false;
+#ifndef B70_XE_LPG
+        sycl::ext::oneapi::bfloat16* p = nullptr;
+        float* sx = nullptr;
+        xmx_scratch_pool().acquire(q, qwen4_q5k::scratch_elems(k, M), 0, p, sx);
+        if (!aligned_hc(p)) return false;
+        const auto emit = [](sycl::event e) { prof_emit(std::move(e)); };
+        emit(qwen4_q5k::launch_f32(q, w.ptr, x, reinterpret_cast<sycl::half*>(p), y, n, k, M, emit));
+        return true;
+#else
+        return false;
+#endif
+    }
+
 #ifndef B70_XE_LPG
     // Wave-26K: may qwen4_xb run y [M, n] = x [M, k] . w^T? Flat prefill INT8 XMX fast path (non-Lossless; minor
     // numerical differences vs legacy on FromNorm/mpad/small-grid boundaries, same INT8 precision regime).
@@ -7447,6 +7478,7 @@ private:
                     // Mpad<=32, one plane. Acquiring this smaller P cannot grow it.
                     launch_gemm_xmx_dpas<GGML_Q8_0_P, 2, 4, true>(
                         q, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, nullptr, false, true);
+                } else if (try_q5k_prefill(q, rk.tree_active, hw.up, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, wide || wide_mtp)) {
                 } else if (!wide && Md >= 33) {
                     const bool reuse_lo_p = up_p1_ready && (hw.up.type != GGML_BF16);
                     launch_gemm_normed_xmx(q, hw.up, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, reuse_lo_p, nullptr, false, true);
@@ -7819,6 +7851,18 @@ private:
             q8p_project(q, lw.wq, p, a, rk.d_qfull, M);
             q8p_project(q, lw.wk, p, a, rk.d_k, M);
             q8p_project(q, lw.wv, p, a, rk.d_v, M);
+        } else if (cur_pack == CurPack::none &&
+                   (kv_only || q5k_prefill_ok(q, rk.tree_active, lw.wq, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, wide)) &&
+                   q5k_prefill_ok(q, rk.tree_active, lw.wk, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, wide) &&
+                   q5k_prefill_ok(q, rk.tree_active, lw.wv, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, wide)) {
+            const auto project = [&](const DenseWeight& w, float* out, int n) {
+                ScopedProfSink _(pr, l_qkv, static_cast<double>(w.nbytes));
+                if (!try_q5k_prefill(q, rk.tree_active, w, rk.d_cur, out, n, cfg.n_embd, M, wide))
+                    launch_gemm(q, w, rk.d_cur, out, n, cfg.n_embd, M);
+            };
+            if (!kv_only) project(lw.wq, rk.d_qfull, 2 * q_dim_loc);
+            project(lw.wk, rk.d_k, kv_dim_loc);
+            project(lw.wv, rk.d_v, kv_dim_loc);
         } else
 #endif
         if (can_fuse_qkv_bf16_esimd) {
@@ -8309,7 +8353,8 @@ private:
             {
                 ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
                 float* p_out = partial_override ? partial_override : rk.d_partial;
-                if (!try_q8p_prefill(q, rk.tree_active, lw.wo, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, wide))
+                if (!try_q8p_prefill(q, rk.tree_active, lw.wo, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, wide) &&
+                    !try_q5k_prefill(q, rk.tree_active, lw.wo, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, wide))
                     launch_output_projection(q, lw.wo, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, wide, nullptr, false);
             }
         }
@@ -9865,7 +9910,9 @@ private:
                 } else if (!shexp_gu_done && lw.fused_shexp_gu) {
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
-                        launch_gemm_normed_xmx(q, lw.w_gate_shexp, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, /*reuse_p=*/false, nullptr, false, !wide);
+                        if (cur_pack != CurPack::none ||
+                            !try_q5k_prefill(q, rk.tree_active, lw.w_gate_shexp, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, wide || wide_mtp))
+                            launch_gemm_normed_xmx(q, lw.w_gate_shexp, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, /*reuse_p=*/false, nullptr, false, !wide);
                     }
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(M) * sff * 12.0);
@@ -9960,7 +10007,8 @@ private:
                 if (!shexp_down_fused) {
                     {
                         ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
-                        if (try_q8p_prefill(q, rk.tree_active, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, wide || wide_mtp)) {
+                        if (try_q8p_prefill(q, rk.tree_active, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, wide || wide_mtp) ||
+                            try_q5k_prefill(q, rk.tree_active, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, wide || wide_mtp)) {
                         } else if (!wide && Md >= 64) {
                             launch_gemm_normed_xmx(q, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, false, nullptr, false, true);
                         } else {
@@ -11021,8 +11069,10 @@ private:
             }
             {
                 ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
-                launch_gemm(q, lw.mtp_eh_proj,
-                            rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, M * hc);
+                if (!try_q5k_prefill(q, rk.tree_active, lw.mtp_eh_proj, rk.d_mtp_eh_cat, rk.d_mtp_res_hc,
+                                     cfg.n_embd, 2 * cfg.n_embd, M * hc, wide))
+                    launch_gemm(q, lw.mtp_eh_proj,
+                                rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, M * hc);
             }
         }
 

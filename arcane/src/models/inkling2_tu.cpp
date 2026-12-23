@@ -39,6 +39,11 @@ bool inkling2_restore_wide_slot_prefix(ModelGraphBase* g, int slot, const int32_
     return graph && graph->restore_wide_slot_prefix(slot, tokens, n, lcp_hint, out_restored, out_lcp_target);
 }
 
+const char* inkling2_kv_name(const ModelGraphBase* g, bool q8_kv) noexcept {
+    if (const auto* w = dynamic_cast<const Inkling2WideGraph*>(g)) return w->kv_fmt();
+    return q8_kv ? "q8_0" : "f16";
+}
+
 namespace {
 // ---- Native Inkling-2-Mini (Wave-8V) -----------------------------------------------------------------------------
 // Directory of this executable ("" if unknown).
@@ -253,7 +258,7 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
                  "kv=%s %s spec=%s | VRAM=%.2f GiB%s | %.2fs\n",
                  cfg.name.c_str(), cfg.arch.c_str(), wide ? "Wide" : "", extra.c_str(),
                  format_card_load_tag(cards, pci_bdfs).c_str(), cards.size(),
-                 max_ctx, wide_slots, q8_kv ? "q8_0" : "f16", quality_desc(" ").c_str(), graph->spec_kind(),
+                 max_ctx, wide_slots, inkling2_kv_name(graph.get(), q8_kv), quality_desc(" ").c_str(), graph->spec_kind(),
                  double(graph->total_vram_bytes()) / double(1u << 30), per_card.c_str(), load_s);
 }
 

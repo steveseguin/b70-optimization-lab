@@ -23,6 +23,11 @@ void formats() {
 #else
     assert(use_q4(true, "1"));
 #endif
+    // Effective KV label reported by Inkling2WideGraph::kv_fmt(), @@READY, WIDE_DECODE and --print-dispatch.
+    assert(std::string(kv_fmt_name(false, false)) == "f16");
+    assert(std::string(kv_fmt_name(true, false)) == "q8_0");
+    assert(std::string(kv_fmt_name(true, true)) == "q4");
+    assert(std::string(kv_fmt_name(false, use_q4(false, "1"))) == "f16");
     SnapshotHeader hdr;
     constexpr size_t conv = 48 * 3 * (2048 + 4608) * sizeof(float);
     for (int pos : {1, 1023, 1040, 1152, 2048, 8192, 32768}) {
