@@ -1,0 +1,49 @@
+name: Verify JSON protocol worker contract
+on:
+  push:
+    branches: [dot/verify-w17b-kv-contract]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            arcane
+            tools
+            cli
+      - name: Exact baseline then candidate JSON protocol
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git fetch --depth=1 --filter=blob:none origin c1f3a6c32434882d2d935cfe6b8250e06b0a5abb
+          git checkout c1f3a6c32434882d2d935cfe6b8250e06b0a5abb -- arcane/tests/test_w17b_json_protocol.py
+          set +e
+          python3 -B arcane/tests/test_w17b_json_protocol.py -v > "$RUNNER_TEMP/baseline.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/baseline.log"
+          test "$rc" = 1
+          grep -F 'no matching function for call to' "$RUNNER_TEMP/baseline.log" | grep -F 'engine_kv_name(Worker&)'
+          git checkout HEAD -- arcane/tests/test_w17b_json_protocol.py
+          git diff --exit-code HEAD -- arcane
+          python3 -B arcane/tests/test_w17b_json_protocol.py -v
+      - name: Exact composition on W26U with drafts 625 and 626
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git fetch --depth=1 --filter=blob:none origin 0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb 765c76ed39296a7aa79f7a252fb8f4221d61e908 b67a93752c8c16d6cc4db0833370df8ff0418a7f
+          for head in 765c76ed39296a7aa79f7a252fb8f4221d61e908 b67a93752c8c16d6cc4db0833370df8ff0418a7f; do
+            git diff --binary 0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb "$head" > "$RUNNER_TEMP/$head.patch"
+            git apply --check "$RUNNER_TEMP/$head.patch"
+            git apply "$RUNNER_TEMP/$head.patch"
+          done
+          python3 -B tools/analyze_arcane_tu_coupling.py --check > /dev/null
+          python3 -B tools/test_analyze_arcane_tu_coupling.py -v
+          python3 -B arcane/tests/test_w17b_json_protocol.py -v
+          python3 -B arcane/tests/test_b70_engine_cli_flags.py -v
+          (cd arcane/serve && python3 -B test_inkling_serve.py -v)
