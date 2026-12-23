@@ -161,6 +161,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_xebit4_prefill_fast.hpp"
 #include "qwen4_hc_prefill_fast.hpp"
 #include "qwen4_q8p_prefill_fast.hpp"
+#include "qwen4_prefill_fusion_fast.hpp"
 #endif
 #include "xe2_gdn_fused.hpp"
 #include "xe2_gdn_ba_fused.hpp"
@@ -6944,6 +6945,27 @@ private:
 #endif
     }
 
+    // Wave-26I: fused launches of the flat prefill (qwen4_prefill_fusion_fast.hpp). Shapes and pointers are checked at the call.
+    struct PrefillFuse { bool conv1d, router, ba, shexp; };
+    static const PrefillFuse& prefill_fuse() {
+        static const PrefillFuse f = [] {
+            const bool on = env_flag("B70_QWEN4_PREFILL_FUSE_FAST", true);
+            const bool dpas = env_flag("B70_XMX_PREFILL", true) && env_flag("B70_ESIMD_XMX", true);
+            return PrefillFuse{env_flag("B70_QWEN4_PF_CONV1D", on), env_flag("B70_QWEN4_PF_ROUTER", on) && dpas,
+                               env_flag("B70_QWEN4_PF_BA", on) && dpas, env_flag("B70_QWEN4_PF_SHEXP", on) && dpas};
+        }();
+        return f;
+    }
+    bool prefill_fuse_ok(const sycl::queue& q, bool tree, int M, bool wide) const {
+#ifndef B70_XE_LPG
+        return quality_mode != QualityMode::Lossless && tp == 1 && !wide && !tree && q.is_in_order() &&
+               !::b70::verify_mode_on() && M >= qwen4_pf::kMinRows && M <= prefill_mb_cap;
+#else
+        (void)q; (void)tree; (void)M; (void)wide;
+        return false;
+#endif
+    }
+
     // xn_is_fp16: hc_xn holds [M, hc_dim] halves written by a qwen4_hc producer, and hc_prefill_fast() was true.
     CurPack run_hc_mix_rank(int r, const float* x_hc, const HCWeights& hw, int M, bool want_inject,
                          const char* prof_override = nullptr, bool skip_norm = false,
@@ -8323,6 +8345,7 @@ private:
         const int Md = ::b70::dispatch_m(M);  // Wave-8B VerifyScope: kernel-family selection only
 
         bool cur_rot_ready = cur_pack == CurPack::xebit_rotated && Md < 8;
+        [[maybe_unused]] const sycl::half* cur_plane = nullptr;   // FP16(d_cur) left in the XMX scratch by the projection below
         if (lw.fused_qkv_z) {
             ScopedProfSink _(pr, "gdn_qkv_gate", static_cast<double>(lw.wqkv_z.nbytes));
             float* rot = dpas_m8_rotation(q, M, cfg.n_embd, wide, {{lw.wqkv_z, qkvz_stride}}, nullptr, false);
@@ -8343,6 +8366,7 @@ private:
                            q8p_prefill_ok(q, rk.tree_active, lw.wqkv_z, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide)
                            ? q8p_prefill_plane(q, rk.d_cur, M, cfg.n_embd, can_reuse_cur(cur_pack, GGML_Q8_0_P)) : nullptr) {
                 prof_emit(qwen4_q8p::launch_f16(q, lw.wqkv_z.ptr, p, rk.d_qkvz, qkvz_stride, cfg.n_embd, M));
+                cur_plane = p;
             } else
 #endif
             launch_cur_projection(q, lw.wqkv_z, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide,
@@ -8378,7 +8402,20 @@ private:
         const bool gdn_xe_fuse_prf = xe_gdn_out && !gdn_xe_fuse_dec && xmx_prefill_gdn;
         const bool fuse_step = !wide && can_gdn_fused_rank(r, M, save_snaps, use_dc, gdn_xe_fuse_dec, gdn_xe_fuse_prf);
         bool fuse_ba_step = false;
-        if (lw.fused_ba) {
+        bool ba_done = false;
+#ifndef B70_XE_LPG
+        if (prefill_fuse().ba && prefill_fuse_ok(q, rk.tree_active, M, wide) && lw.fused_ba && hv_local == qwen4_pf::kHeads &&
+            cfg.n_embd == qwen4_pf::kE && (lw.w_ba.type == GGML_Q8_0_P || lw.w_ba.type == GGML_BF16) &&
+            !lw.w_ba.dense_dpas_repacked && lw.w_ba.N == 2 * hv_local && lw.w_ba.K == cfg.n_embd &&
+            aligned_hc(lw.w_ba.ptr) && aligned_hc(rk.d_cur) && lw.ssm_dt_bias && lw.ssm_a) {
+            ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes) + static_cast<double>(M) * cfg.n_embd * (cur_plane ? 2.0 : 4.0));
+            prof_emit(qwen4_pf::launch_beta_g(q, {lw.w_ba.ptr, lw.w_ba.type == GGML_Q8_0_P, rk.d_cur, cur_plane,
+                                                  lw.ssm_dt_bias, lw.ssm_a, beta_buf, g_buf, M}));
+            ba_done = true;
+        }
+#endif
+        if (ba_done) {
+        } else if (lw.fused_ba) {
             static const int simd_wide_max = env_int("B70_SIMD_WIDE_MAX", 32);
             static const bool esimd_decode_on = env_flag("B70_ESIMD_DECODE", true);
             static const bool xmx_prefill_on = env_flag("B70_XMX_PREFILL", true);
@@ -8524,6 +8561,14 @@ private:
                             q_buf, k_buf, v_buf, M, hk_local, hv_local, cfg.rms_eps,
                             conv_snap_stride, n_state_slabs, rk.active_conv_slab, rk.tree);
                     }
+#ifndef B70_XE_LPG
+                } else if (prefill_fuse().conv1d && prefill_fuse_ok(q, rk.tree_active, M, wide) && S == 128 && !conv_ring &&
+                           in_stride % 16 == 0 && in_stride >= conv_dim_loc && conv_dim_loc == (2 * hk_local + hv_local) * S &&
+                           aligned_hc(rk.d_qkvz) && aligned_hc(lw.ssm_conv1d) && aligned_hc(q_buf) && aligned_hc(k_buf) && aligned_hc(v_buf)) {
+                    const qwen4_pf::Conv<8> conv{rk.d_qkvz, lw.ssm_conv1d, conv_ptr, q_buf, k_buf, v_buf,
+                                                 in_stride, M, hk_local, hv_local, cfg.rms_eps};
+                    prof_emit(qwen4_pf::launch_conv(q, conv, conv_ptr, [](sycl::event e) { prof_emit(std::move(e)); }));
+#endif
                 } else if (S == 128) {
                     launch_conv1d_silu_l2norm_split_strided<128>(
                         q, rk.d_qkvz, in_stride, lw.ssm_conv1d, conv_ptr,
@@ -9082,7 +9127,26 @@ private:
             // have stride eff_top_k throughout (buffers are sized for cfg.expert_used_count).
             const int eff_top_k = moe_top_k();
             static const bool use_fused_rtr = env_flag("B70_ESIMD_DECODE", true) && env_flag("B70_FUSED_ROUTER", false);
-            if (cfg.expert_count == 256 && (eff_top_k == 6 || eff_top_k == 8) && lw.w_router.type == GGML_BF16 &&
+            // Set when the router left sigmoid(d_cur . w_gate_inp_shexp) in d_router_logits[0..M-1]. Only the fused
+            // shared-expert down launch reads it; nothing in between writes d_router_logits.
+            [[maybe_unused]] bool router_emitted_shexp_sig = false;
+            bool router_done = false;
+#ifndef B70_XE_LPG
+            if (prefill_fuse().router && prefill_fuse_ok(q, rk.tree_active, M, wide || wide_mtp) && M >= qwen4_pf::kRouterMinRows &&
+                cfg.expert_count == qwen4_pf::kExperts && cfg.n_embd == qwen4_pf::kE && (eff_top_k == 6 || eff_top_k == 8) &&
+                eff_top_k <= cfg.expert_used_count && lw.w_router.type == GGML_BF16 && !lw.w_router.dense_dpas_repacked &&
+                lw.w_router.N == cfg.expert_count && lw.w_router.K == cfg.n_embd && aligned_hc(lw.w_router.ptr) &&
+                aligned_hc(rk.d_cur) && aligned_hc(rk.d_router_logits)) {
+                ScopedProfSink _(pr, l_rtr, static_cast<double>(lw.w_router.nbytes) + static_cast<double>(M) * cfg.n_embd * 4.0);
+                const float* gate = prefill_fuse().shexp && lw.has_shexp && aligned_hc(lw.w_gate_inp_shexp) ? lw.w_gate_inp_shexp : nullptr;
+                prof_emit(qwen4_pf::launch_router(q, {lw.w_router.ptr, rk.d_cur, gate, rk.d_exp_ids, rk.d_exp_wts,
+                                                      rk.d_router_logits, M, eff_top_k}));
+                router_emitted_shexp_sig = gate != nullptr;
+                router_done = true;
+            }
+#endif
+            if (router_done) {
+            } else if (cfg.expert_count == 256 && (eff_top_k == 6 || eff_top_k == 8) && lw.w_router.type == GGML_BF16 &&
                 !lw.w_router.dense_dpas_repacked && aligned_hc(lw.w_router.ptr) && aligned_hc(rk.d_cur) &&
                 (use_wide_fast_ops(q, M, wide, wide_mtp) || use_wide_gguf_ops(q, M, wide, wide_mtp))) {
                 ScopedProfSink _(pr, l_rtr, static_cast<double>(lw.w_router.nbytes) +
@@ -9613,6 +9677,35 @@ private:
                     shexp_down_fused = launch_xebit4_shexp_down_gate_add_esimd(
                         q, lw.w_down_shexp.ptr, rk.d_act, rk.d_cur, lw.w_gate_inp_shexp, p_out, cfg.n_embd, sff, M);
                 }
+#ifndef B70_XE_LPG
+                if (!shexp_down_fused && router_emitted_shexp_sig && prefill_fuse_ok(q, rk.tree_active, M, wide || wide_mtp) &&
+                    sff == qwen4_pf::kSff && cfg.n_embd == qwen4_pf::kE && !lw.w_down_shexp.dense_dpas_repacked &&
+                    lw.w_down_shexp.N == cfg.n_embd && lw.w_down_shexp.K == sff && aligned_hc(lw.w_down_shexp.ptr) &&
+                    aligned_hc(rk.d_act) && aligned_hc(p_out)) {
+                    const double bytes = static_cast<double>(lw.w_down_shexp.nbytes) + static_cast<double>(M) * cfg.n_embd * 8.0;
+                    if (lw.w_down_shexp.type == GGML_Q8_0_P) {
+                        sycl::ext::oneapi::bfloat16* p = nullptr;
+                        float* sx = nullptr;
+                        xmx_scratch_pool().acquire(q, static_cast<size_t>(M) * sff, 0, p, sx);
+                        if (aligned_hc(p)) {
+                            ScopedProfSink _(pr, l_sdn, bytes);
+                            auto* x = reinterpret_cast<sycl::half*>(p);
+                            prof_emit(qwen4_q8p::launch_pack(q, rk.d_act, x, M, sff));
+                            prof_emit(qwen4_pf::launch_down<false>(q, lw.w_down_shexp.ptr, x, rk.d_router_logits, p_out, M));
+                            shexp_down_fused = true;
+                        }
+                    } else if (lw.w_down_shexp.type == GGML_XEBIT4) {
+                        const int mpad = xebit4_xmx_mpad(M);
+                        sycl::half* x = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(mpad) * sff);
+                        if (aligned_hc(x)) {
+                            ScopedProfSink _(pr, l_sdn, bytes);
+                            launch_xebit4_fwht_f16(q, rk.d_act, x, M, mpad, sff, XeBit4MetaRegistry::instance().get(lw.w_down_shexp.ptr, sff));
+                            prof_emit(qwen4_pf::launch_down<true>(q, lw.w_down_shexp.ptr, x, rk.d_router_logits, p_out, M));
+                            shexp_down_fused = true;
+                        }
+                    }
+                }
+#endif
                 if (!shexp_down_fused) {
                     {
                         ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));

@@ -77,7 +77,7 @@ b70 pull muse15 --vision
 b70 serve muse15 --cards 0,1 --ctx 8192 --quality balanced --vision --port 8001
 ```
 
-For standalone `universal_server.py`, pass `--vision <mmproj-Muse-Glimmer-1.5-30B-INT4.gguf>` and `--tool-dialect muse_atem` (auto-detected when omitted). Use `--draft <dflash.gguf>` for speculative decoding (`Lossless` defaults to depth 3, `Balanced` adapts 3..7/15, `Speed` defaults to 15). Use `--reasoning-effort low` for short replies (Glimmer defaults to `xhigh`). See the [v2.4 release notes](../docs/release-notes/arcane-v2.4-universal.md) and [card comparisons and exactness tests](../notes/2026-12-19-muse-glimmer-15-tp.md).
+For standalone `universal_server.py`, pass `--vision <mmproj-Muse-Glimmer-1.5-30B-INT4.gguf>` and `--tool-dialect muse_atem` (auto-detected when omitted). Use `--draft <dflash.gguf>` for speculative decoding (`Lossless` defaults to depth 3, `Balanced` adapts 3..7/15, `Speed` defaults to 15). For shorter replies, set `"reasoning_effort": "low"` in the JSON body of `POST /v1/chat/completions` (Glimmer defaults to `xhigh`). This is a request option, not a server startup flag. See the [v2.4 release notes](../docs/release-notes/arcane-v2.4-universal.md) and [card comparisons and exactness tests](../notes/2026-12-19-muse-glimmer-15-tp.md).
 
 ### DeepSeek 1214 with streamed experts
 

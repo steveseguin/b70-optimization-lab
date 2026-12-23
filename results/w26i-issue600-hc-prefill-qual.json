@@ -1,0 +1,1004 @@
+{
+  "issue": 600,
+  "binary_sha256": "b4e5624d4e9cdacc313f7fcc7587b06076d6046b0385cbc795d93fcdc1af5e13",
+  "lossless_boundary_exact": {
+    "xeb_192": true,
+    "xeb_256": true,
+    "q4g_192": true,
+    "q4g_256": true
+  },
+  "boundaries": {
+    "xeb": {
+      "bad_h1": 0,
+      "same_sha": 3,
+      "total": 12,
+      "h0": {
+        "191": {
+          "bad": false,
+          "ms": 53.93,
+          "sha": "94d900ff08ca543320568025562e5131dfbc2b3952ebdddb7a99ed799ec6b42b",
+          "next": 248044
+        },
+        "192": {
+          "bad": false,
+          "ms": 53.32,
+          "sha": "94d900ff08ca543320568025562e5131dfbc2b3952ebdddb7a99ed799ec6b42b",
+          "next": 248044
+        },
+        "193": {
+          "bad": false,
+          "ms": 53.07,
+          "sha": "e3ac753775d77a03c90fa07548df3b4856204e8c29d9c32d018cd2e1e7c981fc",
+          "next": 4071
+        },
+        "255": {
+          "bad": false,
+          "ms": 60.99,
+          "sha": "604c350eeb718808ccc0a877421996294cea67b736ab8a7b88ab56628df1b976",
+          "next": 279
+        },
+        "256": {
+          "bad": false,
+          "ms": 61.84,
+          "sha": "94d900ff08ca543320568025562e5131dfbc2b3952ebdddb7a99ed799ec6b42b",
+          "next": 248044
+        },
+        "257": {
+          "bad": false,
+          "ms": 67.42,
+          "sha": "a14d02b910e5b70e163053f243840fa7781028e86cf0601386b4e6a2dc2e6807",
+          "next": 271
+        },
+        "511": {
+          "bad": false,
+          "ms": 72.59,
+          "sha": "a7bb6b0315bb5f45aac63d638beda4173234f820039a4f4d4010eb784506aaba",
+          "next": 220
+        },
+        "512": {
+          "bad": true,
+          "ms": 72.21,
+          "sha": "6fd44876153766fba61eb1d52143cf36775139aa0a78c41b8c30ef9903e98c25",
+          "next": 2166
+        },
+        "513": {
+          "bad": false,
+          "ms": 81.74,
+          "sha": "94d900ff08ca543320568025562e5131dfbc2b3952ebdddb7a99ed799ec6b42b",
+          "next": 248044
+        },
+        "1023": {
+          "bad": false,
+          "ms": 125.94,
+          "sha": "251b60d80c1c2171b1008182a83a3fe96f4a2cf02c7731b65f8a10add1996750",
+          "next": 4479
+        },
+        "1024": {
+          "bad": false,
+          "ms": 118.9,
+          "sha": "cb8cc8f5be250778117ac535953db7987a1c9cb5ae9604f40a9739b6e885c18d",
+          "next": 889
+        },
+        "1025": {
+          "bad": false,
+          "ms": 135.81,
+          "sha": "660e3387c74af8c83beb7bedfbc8e489dd1008dad004e17abde93b84a2047fa7",
+          "next": 198
+        }
+      },
+      "h1": {
+        "191": {
+          "bad": false,
+          "ms": 53.96,
+          "sha": "94d900ff08ca543320568025562e5131dfbc2b3952ebdddb7a99ed799ec6b42b",
+          "next": 248044
+        },
+        "192": {
+          "bad": false,
+          "ms": 53.01,
+          "sha": "94d900ff08ca543320568025562e5131dfbc2b3952ebdddb7a99ed799ec6b42b",
+          "next": 248044
+        },
+        "193": {
+          "bad": false,
+          "ms": 53.15,
+          "sha": "7a05d47598f328576c5538bb1a44e52fb6cfd17fb11dc710a14273cf64524051",
+          "next": 4071
+        },
+        "255": {
+          "bad": false,
+          "ms": 59.85,
+          "sha": "94d900ff08ca543320568025562e5131dfbc2b3952ebdddb7a99ed799ec6b42b",
+          "next": 248044
+        },
+        "256": {
+          "bad": false,
+          "ms": 61.04,
+          "sha": "94d900ff08ca543320568025562e5131dfbc2b3952ebdddb7a99ed799ec6b42b",
+          "next": 248044
+        },
+        "257": {
+          "bad": false,
+          "ms": 66.91,
+          "sha": "df7ce686921035709fd9d2437d2ccb93fe8e7a8c1402143a89b70ac841de630a",
+          "next": 271
+        },
+        "511": {
+          "bad": false,
+          "ms": 67.25,
+          "sha": "f1575765bfe183adb999a0259178ba59e03a271953dbd8d45369764a6565c1c0",
+          "next": 2446
+        },
+        "512": {
+          "bad": false,
+          "ms": 66.95,
+          "sha": "94d900ff08ca543320568025562e5131dfbc2b3952ebdddb7a99ed799ec6b42b",
+          "next": 248044
+        },
+        "513": {
+          "bad": false,
+          "ms": 75.75,
+          "sha": "a83999914a594164665e5f741befb1ee2db4000a4f1146c22f30a82eec25075f",
+          "next": 271
+        },
+        "1023": {
+          "bad": false,
+          "ms": 109.18,
+          "sha": "dbca24da5403caa962b71cc604e7e7816e57e280fc4859f694d312c092763485",
+          "next": 4479
+        },
+        "1024": {
+          "bad": false,
+          "ms": 108.56,
+          "sha": "94d900ff08ca543320568025562e5131dfbc2b3952ebdddb7a99ed799ec6b42b",
+          "next": 248044
+        },
+        "1025": {
+          "bad": false,
+          "ms": 128.31,
+          "sha": "ff51f421421de162bbe566cf35891975bc029e97bd7ce5acea7cedeb27fcc844",
+          "next": 321
+        }
+      }
+    },
+    "q4g": {
+      "bad_h1": 0,
+      "same_sha": 2,
+      "total": 12,
+      "h0": {
+        "191": {
+          "bad": false,
+          "ms": 58.71,
+          "sha": "dbdddcea7aad283af86e170d6d7e73568b509b81236cb3453db4eee230152fcc",
+          "next": 248044
+        },
+        "192": {
+          "bad": false,
+          "ms": 55.89,
+          "sha": "dbdddcea7aad283af86e170d6d7e73568b509b81236cb3453db4eee230152fcc",
+          "next": 248044
+        },
+        "193": {
+          "bad": false,
+          "ms": 56.75,
+          "sha": "9f60ebcea011637952e4a1a3358d7e75f09d9acd9d46916341bdc6060d7669ae",
+          "next": 248044
+        },
+        "255": {
+          "bad": false,
+          "ms": 66.67,
+          "sha": "dbdddcea7aad283af86e170d6d7e73568b509b81236cb3453db4eee230152fcc",
+          "next": 248044
+        },
+        "256": {
+          "bad": false,
+          "ms": 66.36,
+          "sha": "758a0ca606eb3bb1332af4a0859340f0e0de24a78de4168cb99e9b44ddc0e025",
+          "next": 248044
+        },
+        "257": {
+          "bad": false,
+          "ms": 69.03,
+          "sha": "93685dbb84e12d31de924f57451e86a18723d52055d9f4fae54fe5bff1e6f44c",
+          "next": 271
+        },
+        "511": {
+          "bad": false,
+          "ms": 86.42,
+          "sha": "7dbb57fa00baa10bff64b4c0ab611bd0a406ed4d10370961243cb46058a40d89",
+          "next": 248044
+        },
+        "512": {
+          "bad": false,
+          "ms": 86.03,
+          "sha": "414931f96db16cb82d0660f79b9074bdecfdae7199e71baeae5c14989fdef554",
+          "next": 248044
+        },
+        "513": {
+          "bad": true,
+          "ms": 91.23,
+          "sha": "4d15721c27b5931ad5b1f84a7ca84965bb2946e30f3295e25e46f99f4d66dbcb",
+          "next": 271
+        },
+        "1023": {
+          "bad": false,
+          "ms": 151.99,
+          "sha": "fbd442d608f3bcae0921083e7f3d023f841d67b462c9862b2ea5751c0daf3754",
+          "next": 4479
+        },
+        "1024": {
+          "bad": false,
+          "ms": 146.7,
+          "sha": "14a306df7b1d8041a2d342ae5ac01ca821806f75b3dad7aa7c1e98a5f4f57ecb",
+          "next": 889
+        },
+        "1025": {
+          "bad": false,
+          "ms": 154.4,
+          "sha": "01d20b6ad2790f9faa2912dce37a215b226cf3b7a1060ae27305a77ae5f73e64",
+          "next": 248044
+        }
+      },
+      "h1": {
+        "191": {
+          "bad": false,
+          "ms": 56.71,
+          "sha": "dbdddcea7aad283af86e170d6d7e73568b509b81236cb3453db4eee230152fcc",
+          "next": 248044
+        },
+        "192": {
+          "bad": false,
+          "ms": 55.86,
+          "sha": "b93d8539a8ce119d36c2def970deb782db599aff6a3c21241167188de97c3987",
+          "next": 248044
+        },
+        "193": {
+          "bad": false,
+          "ms": 56.86,
+          "sha": "493032a8eb7f8152e9c269de04bcfc64f11389ede8fe9f2d0a2e2d8790655fd7",
+          "next": 248044
+        },
+        "255": {
+          "bad": false,
+          "ms": 65.6,
+          "sha": "dbdddcea7aad283af86e170d6d7e73568b509b81236cb3453db4eee230152fcc",
+          "next": 248044
+        },
+        "256": {
+          "bad": false,
+          "ms": 64.86,
+          "sha": "53f1c58a0bc8156ff558c143eab7886cd5b6dae428f66ee7d9c6152cad1a798d",
+          "next": 248044
+        },
+        "257": {
+          "bad": false,
+          "ms": 68.27,
+          "sha": "9e47bbcbaf6d01c18e8cc8c7db38b577eed8a78cb7db90396955bba4a5cb56c5",
+          "next": 271
+        },
+        "511": {
+          "bad": false,
+          "ms": 81.79,
+          "sha": "43af8154ec9c59e4002e280990a779c0396b3e9362a9d07964212dad97f49557",
+          "next": 248044
+        },
+        "512": {
+          "bad": false,
+          "ms": 81.47,
+          "sha": "7dbb57fa00baa10bff64b4c0ab611bd0a406ed4d10370961243cb46058a40d89",
+          "next": 248044
+        },
+        "513": {
+          "bad": false,
+          "ms": 86.45,
+          "sha": "1fb8f6f06eb5ebe771704ae121e1ca8ffc6d70dc45ad88b09beaf63654d75aab",
+          "next": 271
+        },
+        "1023": {
+          "bad": false,
+          "ms": 135.39,
+          "sha": "1a96cf5cf6cba875308d20f446089f601540bca20e44c592a7bb9cd6b172f1c8",
+          "next": 4479
+        },
+        "1024": {
+          "bad": false,
+          "ms": 135.21,
+          "sha": "36f9a060799652f8e1395057e6967bf06c8d7b6fe184f125635078d79228e9fa",
+          "next": 248044
+        },
+        "1025": {
+          "bad": false,
+          "ms": 143.72,
+          "sha": "6ffebbaf2a9c4a6a3f63b54af4929015aee8dcb84a29b7597c2a518e59421ec1",
+          "next": 321
+        }
+      }
+    }
+  },
+  "prefix_transitions": {
+    "xeb": {
+      "h0": {
+        "short_match_cold": true,
+        "long_match_cold": true,
+        "short_sha_same": true,
+        "long_sha_same": true,
+        "w_1088_restored": 1024,
+        "w_full_restored": 1089
+      },
+      "h1": {
+        "short_match_cold": true,
+        "long_match_cold": true,
+        "short_sha_same": true,
+        "long_sha_same": false,
+        "w_1088_restored": 1024,
+        "w_full_restored": 1089
+      }
+    },
+    "q4g": {
+      "h0": {
+        "short_match_cold": true,
+        "long_match_cold": false,
+        "short_sha_same": false,
+        "long_sha_same": false,
+        "w_1088_restored": 1024,
+        "w_full_restored": 1088
+      },
+      "h1": {
+        "short_match_cold": true,
+        "long_match_cold": true,
+        "short_sha_same": false,
+        "long_sha_same": false,
+        "w_1088_restored": 1024,
+        "w_full_restored": 1088
+      }
+    }
+  },
+  "scored_tasks": {
+    "total": 60,
+    "both_pass": 60,
+    "legacy_only_fail": 0,
+    "new_only_fail": 0,
+    "both_fail": 0,
+    "same_sha": 57,
+    "cells": {
+      "xeb_bal_q8": {
+        "4k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 548.65,
+          "h1_ms": 471.07,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "4k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 535.85,
+          "h1_ms": 461.2,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "4k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 538.22,
+          "h1_ms": 463.66,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "4k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": false,
+          "h0_ms": 555.5,
+          "h1_ms": 466.42,
+          "v0": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}",
+          "v1": "{\n  \"service\": \"metrics-gw\",\n  \"port\": 9418,\n  \"mode\": \"strict\",\n  \"retries\": 3\n"
+        },
+        "4k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 544.13,
+          "h1_ms": 461.33,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        },
+        "8k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1045.85,
+          "h1_ms": 923.86,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "8k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1026.29,
+          "h1_ms": 923.33,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "8k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1030.44,
+          "h1_ms": 923.6,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "8k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1014.4,
+          "h1_ms": 909.56,
+          "v0": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}",
+          "v1": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}"
+        },
+        "8k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1027.64,
+          "h1_ms": 924.66,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        }
+      },
+      "xeb_spd_q8": {
+        "4k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 505.02,
+          "h1_ms": 449.58,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "4k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 492.68,
+          "h1_ms": 438.93,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "4k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 494.34,
+          "h1_ms": 440.82,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "4k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 497.5,
+          "h1_ms": 443.09,
+          "v0": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}",
+          "v1": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}"
+        },
+        "4k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 493.31,
+          "h1_ms": 439.11,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        },
+        "8k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 983.24,
+          "h1_ms": 876.93,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "8k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 988.56,
+          "h1_ms": 882.04,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "8k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 988.58,
+          "h1_ms": 884.54,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "8k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 973.73,
+          "h1_ms": 868.58,
+          "v0": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}",
+          "v1": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}"
+        },
+        "8k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 988.93,
+          "h1_ms": 883.26,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        }
+      },
+      "xeb_bal_f16": {
+        "4k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 515.44,
+          "h1_ms": 460.2,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "4k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 505.04,
+          "h1_ms": 450.51,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "4k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 507.4,
+          "h1_ms": 453.87,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "4k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 510.32,
+          "h1_ms": 455.38,
+          "v0": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}",
+          "v1": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}"
+        },
+        "4k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 504.51,
+          "h1_ms": 450.53,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        },
+        "8k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 998.46,
+          "h1_ms": 893.47,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "8k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1003.86,
+          "h1_ms": 898.45,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "8k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1004.21,
+          "h1_ms": 900.17,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "8k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 987.15,
+          "h1_ms": 884.71,
+          "v0": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}",
+          "v1": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}"
+        },
+        "8k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1003.41,
+          "h1_ms": 898.61,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        }
+      },
+      "q4g_bal_q8": {
+        "4k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 635.8,
+          "h1_ms": 579.35,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "4k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 631.05,
+          "h1_ms": 574.94,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "4k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 632.51,
+          "h1_ms": 576.8,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "4k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 636.17,
+          "h1_ms": 580.75,
+          "v0": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}",
+          "v1": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}"
+        },
+        "4k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 631.58,
+          "h1_ms": 575.52,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        },
+        "8k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1230.04,
+          "h1_ms": 1120.21,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "8k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1232.75,
+          "h1_ms": 1124.85,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "8k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1234.63,
+          "h1_ms": 1125.2,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "8k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1237.24,
+          "h1_ms": 1128.86,
+          "v0": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}",
+          "v1": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}"
+        },
+        "8k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1235.63,
+          "h1_ms": 1125.34,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        }
+      },
+      "q4g_spd_q8": {
+        "4k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 604.65,
+          "h1_ms": 549.4,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "4k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 601.5,
+          "h1_ms": 544.25,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "4k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 602.61,
+          "h1_ms": 545.87,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "4k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 605.0,
+          "h1_ms": 549.19,
+          "v0": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}",
+          "v1": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}"
+        },
+        "4k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": false,
+          "h0_ms": 601.5,
+          "h1_ms": 545.47,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        },
+        "8k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1172.3,
+          "h1_ms": 1061.68,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "8k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1175.61,
+          "h1_ms": 1065.73,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "8k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1175.79,
+          "h1_ms": 1068.86,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "8k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": false,
+          "h0_ms": 1178.1,
+          "h1_ms": 1069.38,
+          "v0": "{\n  \"service\": \"metrics-gw\",\n  \"port\": 9418,\n  \"mode\": \"strict\",\n  \"retries\": 3\n",
+          "v1": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}"
+        },
+        "8k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1178.0,
+          "h1_ms": 1068.78,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        }
+      },
+      "q4g_bal_f16": {
+        "4k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 626.81,
+          "h1_ms": 569.91,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "4k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 619.83,
+          "h1_ms": 564.6,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "4k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 622.7,
+          "h1_ms": 565.47,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "4k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 625.29,
+          "h1_ms": 569.97,
+          "v0": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}",
+          "v1": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}"
+        },
+        "4k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 621.55,
+          "h1_ms": 564.81,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        },
+        "8k_needle_early": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1202.59,
+          "h1_ms": 1091.26,
+          "v0": "CEDAR-4812-LARK",
+          "v1": "CEDAR-4812-LARK"
+        },
+        "8k_needle_mid": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1206.72,
+          "h1_ms": 1097.18,
+          "v0": "BIRCH-7391-WREN",
+          "v1": "BIRCH-7391-WREN"
+        },
+        "8k_needle_late": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1208.19,
+          "h1_ms": 1099.51,
+          "v0": "MAPLE-6025-HAWK",
+          "v1": "MAPLE-6025-HAWK"
+        },
+        "8k_tool_json": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1211.53,
+          "h1_ms": 1102.51,
+          "v0": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}",
+          "v1": "{\"service\": \"metrics-gw\", \"port\": 9418, \"mode\": \"strict\", \"retries\": 3}"
+        },
+        "8k_py_code": {
+          "p0": true,
+          "p1": true,
+          "same": true,
+          "h0_ms": 1208.72,
+          "h1_ms": 1098.76,
+          "v0": "def fib_n(n):",
+          "v1": "def fib_n(n):"
+        }
+      }
+    }
+  },
+  "hc_prof": {
+    "xeb": {
+      "h0": {
+        "wall_ms": 241.962,
+        "buckets": {
+          "hc_combine": {
+            "ms": 36.993,
+            "lnch": 80.0,
+            "gbps": 538.8
+          },
+          "hc_down_inject": {
+            "ms": 24.119,
+            "lnch": 162.5,
+            "gbps": 7.6
+          },
+          "hc_up": {
+            "ms": 18.519,
+            "lnch": 80.5,
+            "gbps": 408.3
+          }
+        }
+      },
+      "h1": {
+        "wall_ms": 214.137,
+        "buckets": {
+          "hc_combine": {
+            "ms": 27.095,
+            "lnch": 80.0,
+            "gbps": 542.4
+          },
+          "hc_down_inject": {
+            "ms": 10.591,
+            "lnch": 80.5,
+            "gbps": 270.7
+          },
+          "hc_up": {
+            "ms": 13.333,
+            "lnch": 80.5,
+            "gbps": 365.8
+          }
+        }
+      }
+    },
+    "q4g": {
+      "h0": {
+        "wall_ms": 293.686,
+        "buckets": {
+          "hc_combine": {
+            "ms": 36.503,
+            "lnch": 80.0,
+            "gbps": 546.0
+          },
+          "hc_down_inject": {
+            "ms": 24.514,
+            "lnch": 162.5,
+            "gbps": 7.4
+          },
+          "hc_up": {
+            "ms": 21.233,
+            "lnch": 160.5,
+            "gbps": 324.5
+          }
+        }
+      },
+      "h1": {
+        "wall_ms": 265.185,
+        "buckets": {
+          "hc_combine": {
+            "ms": 26.659,
+            "lnch": 80.0,
+            "gbps": 551.3
+          },
+          "hc_down_inject": {
+            "ms": 10.821,
+            "lnch": 80.5,
+            "gbps": 264.9
+          },
+          "hc_up": {
+            "ms": 14.685,
+            "lnch": 80.5,
+            "gbps": 332.1
+          }
+        }
+      }
+    }
+  }
+}
