@@ -1,0 +1,37 @@
+name: Verify Code-Swarm request receipts
+on:
+  push:
+    branches: [dot/verify-swarm-request-work-receipts]
+permissions:
+  contents: read
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Exact before and after source against candidate tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init repo
+          cd repo
+          git remote add origin https://github.com/steveseguin/b70-optimization-lab.git
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git -c protocol.version=2 fetch --no-tags --depth=1 --filter=blob:none origin 24aae416b5cf73504ab2d368aff80eee66a8f0cc a44385823edca90df894a9b60c62391910ce63bd
+          mkdir -p arcane/benchmarks arcane/serve
+          git cat-file blob "24aae416b5cf73504ab2d368aff80eee66a8f0cc:arcane/serve/universal_server.py" > arcane/serve/universal_server.py
+          git cat-file blob "a44385823edca90df894a9b60c62391910ce63bd:arcane/benchmarks/test_bench_code_swarm.py" > arcane/benchmarks/test_bench_code_swarm.py
+          git cat-file blob "24aae416b5cf73504ab2d368aff80eee66a8f0cc:arcane/benchmarks/bench_code_swarm.py" > arcane/benchmarks/bench_code_swarm.py
+          if python3 -B -m unittest discover -s arcane/benchmarks -p test_bench_code_swarm.py -v > /tmp/before.log 2>&1; then
+            cat /tmp/before.log
+            echo "Stock unexpectedly passed" >&2
+            exit 1
+          fi
+          cat /tmp/before.log
+          grep -F "KeyError: 'request_timing'" /tmp/before.log
+          grep -F "KeyError: 'workload_seed'" /tmp/before.log
+          grep -F "KeyError: 'prime_replica'" /tmp/before.log
+          grep -F "has no attribute '_prompt_messages_sha256'" /tmp/before.log
+          git cat-file blob "a44385823edca90df894a9b60c62391910ce63bd:arcane/benchmarks/bench_code_swarm.py" > arcane/benchmarks/bench_code_swarm.py
+          python3 -B -m unittest discover -s arcane/benchmarks -p test_bench_code_swarm.py -v
