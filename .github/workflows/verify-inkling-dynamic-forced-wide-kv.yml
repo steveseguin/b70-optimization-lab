@@ -1,0 +1,34 @@
+name: Verify dynamic Inkling forced-wide KV label
+on:
+  push:
+    branches:
+      - dot/verify-inkling-dynamic-forced-wide-kv
+permissions:
+  contents: read
+jobs:
+  exact-cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            arcane
+            cli
+      - name: Run exact-source negative and positive controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 --filter=blob:none origin 0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb
+          git cat-file blob '0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb:arcane/tools/b70_engine.cpp' > arcane/tools/b70_engine.cpp
+          if python3 -B arcane/tests/test_b70_engine_cli_flags.py EngineCliTest.test_inkling_dynamic_forced_wide_effective_kv -v > stock.log 2>&1; then
+            cat stock.log
+            echo "Expected one-slot Q4 dynamic reporting regressions"
+            exit 1
+          fi
+          cat stock.log
+          grep -q 'FAILED (failures=2)' stock.log
+          grep -q "'q8_0' != 'q4'" stock.log
+          git cat-file blob HEAD:arcane/tools/b70_engine.cpp > arcane/tools/b70_engine.cpp
+          python3 -B arcane/tests/test_b70_engine_cli_flags.py -v
