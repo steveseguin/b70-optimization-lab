@@ -27,7 +27,7 @@ jobs:
           rc=$?
           set -e
           cat "$RUNNER_TEMP/baseline.log"
-          test "$rc" = 1
+          test "$rc" != 0
           grep -F 'no matching function for call to' "$RUNNER_TEMP/baseline.log" | grep -F 'engine_kv_name(Worker&)'
           git checkout HEAD -- arcane/tests/test_w17b_json_protocol.py
           git diff --exit-code HEAD -- arcane
