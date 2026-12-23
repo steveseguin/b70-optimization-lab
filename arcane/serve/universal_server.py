@@ -6458,6 +6458,18 @@ class ContinuousBatchScheduler:
         except ValueError:
             streak = self._MAX_LEADER_STREAK
         self._max_leader_streak = max(1, min(64, streak))
+        try:
+            coalesce_ms = float(os.environ.get("B70_WIDE_BURST_COALESCE_MS", "4.0"))
+        except ValueError:
+            coalesce_ms = 4.0
+        if not math.isfinite(coalesce_ms):
+            coalesce_ms = 4.0
+        self._burst_coalesce_s = max(0.0, min(50.0, coalesce_ms)) / 1000.0
+        try:
+            coalesce_peers = int(os.environ.get("B70_WIDE_BURST_COALESCE_PEERS", "4"))
+        except ValueError:
+            coalesce_peers = 4
+        self._burst_coalesce_peers = max(1, min(32, coalesce_peers))
         chunk_only_raw = os.environ.get("B70_WIDE_PREFILL_CHUNK_ONLY", "1").strip().lower()
         self._chunk_only_prefill = (
             self._prefill_chunk > 0 and chunk_only_raw not in ("0", "false", "off", "no")
@@ -6520,7 +6532,7 @@ class ContinuousBatchScheduler:
                 return req
             self._waiting.append(req)
             self.waiting_count = len(self._waiting)
-            self._cond.notify()
+            self._cond.notify_all()
         return req
 
     def generate_with_reason(
@@ -6569,7 +6581,7 @@ class ContinuousBatchScheduler:
         except BaseException:
             cancel.set()
             with self._cond:
-                self._cond.notify()
+                self._cond.notify_all()
             raise
         finally:
             cancel.set()
@@ -6586,6 +6598,8 @@ class ContinuousBatchScheduler:
         req = self._active[slot]
         self._release_slot(slot)
         self._notify_cancelled(req)
+        with self._cond:
+            self._cond.notify_all()
 
     def _next_waiting(self) -> _BatchRequest:
         # Preserve FIFO when everyone fits. Under contention the oldest request
@@ -6666,6 +6680,7 @@ class ContinuousBatchScheduler:
                     req.phase = "prefill"
                     self._active[slot] = req
 
+                self._cond.notify_all()
                 self.active_count = len(self._active) + int(single is not None)
                 self.waiting_count = len(self._waiting)
 
@@ -6842,6 +6857,27 @@ class ContinuousBatchScheduler:
                 self.total_wide_mtp_rows += len(batch)
                 self.total_wide_mtp_tokens += positions
 
+    def _eligible_lcp_peer_count(self, req: _BatchRequest) -> int:
+        # Called under self._cond; peers in _active and _waiting both share the burst.
+        min_len = self._BURST_LCP_MIN_PREFIX
+        count = 0
+        for other in self._active.values():
+            if (other is not req and not other.requires_f and not other.cancel_event.is_set()
+                    and len(other.prompt_ids) >= min_len):
+                count += 1
+        for other in self._waiting:
+            if (other is not req and not other.requires_f and not other.cancel_event.is_set()
+                    and len(other.prompt_ids) >= min_len):
+                count += 1
+        return count
+
+    def _has_started_active_slot(self, req: _BatchRequest) -> bool:
+        # Called under self._cond; once any slot has started WR/prefill/decode, stop waiting.
+        return any(
+            other is not req and (other.wr_checked or other.pos > 0 or other.phase == "decode")
+            for other in self._active.values()
+        )
+
     def _compute_burst_lcp_hint(self, req: _BatchRequest) -> int:
         limit = min(len(req.prompt_ids), self.worker.ctx)
         max_hint = limit - self._BURST_LCP_MIN_TAIL
@@ -6928,6 +6964,27 @@ class ContinuousBatchScheduler:
         if self._wide_cache and not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2:
             wr_tokens = req.prompt_ids[:self.worker.ctx]
             if len(wr_tokens) >= 2:
+                if (len(req.prompt_ids) >= self._LONG_PROMPT
+                        and self._burst_coalesce_s > 0.0
+                        and not req.cancel_event.is_set() and not self._stopped):
+                    with self._cond:
+                        if (not self._has_started_active_slot(req)
+                                and self._eligible_lcp_peer_count(req) < self._burst_coalesce_peers):
+                            deadline = time.monotonic() + self._burst_coalesce_s
+                            while True:
+                                if (self._stopped or req.cancel_event.is_set()
+                                        or self._has_started_active_slot(req)
+                                        or self._eligible_lcp_peer_count(req) >= self._burst_coalesce_peers):
+                                    break
+                                rem = deadline - time.monotonic()
+                                if rem <= 0:
+                                    break
+                                self._cond.wait(timeout=rem)
+                if self._stopped:
+                    return
+                if req.cancel_event.is_set():
+                    self._cancel_active(req.slot)
+                    return
                 lcp_hint = self._compute_burst_lcp_hint(req)
                 restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
             else:

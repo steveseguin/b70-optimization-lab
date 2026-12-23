@@ -27,10 +27,12 @@ int main() {
                             for (auto mode : {QualityMode::Lossless, QualityMode::Balanced,
                                               QualityMode::Speed, QualityMode::Lossless}) {
                                 const bool fast = batch.grouped(enabled, mode, q8, 1, 2048, 512, 256, 8);
-                                assert(fast == (plain && enabled && q8 && mode != QualityMode::Lossless &&
-                                                rows >= 16));
+                                // Neither path reads the KV cache, so its precision does not matter.
+                                assert(fast == (plain && enabled && mode != QualityMode::Lossless && rows >= 16));
                                 const bool fast6 = batch.grouped(enabled, mode, q8, 1, 2048, 512, 256, 6);
                                 assert(fast6 == fast);
+                                const bool hc = batch.fast_hc(enabled, mode, q8, 1, true, true, 32, 2048, 4, 256);
+                                assert(hc == fast);
                                 ++cases;
                             }
                         }

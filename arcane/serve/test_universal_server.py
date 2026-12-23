@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -1828,6 +1829,173 @@ class BurstLcpConsensusTest(unittest.TestCase):
         ]
         req = server._BatchRequest(mine, 1, set(), slot=0)
         self.assertEqual(sched._compute_burst_lcp_hint(req), 300)
+
+
+class BurstCoalesceWindowTest(unittest.TestCase):
+    """Wave-26L: cold-replica WR burst-coalesce window."""
+
+    def make_sched(self, env=None, slots=8, ctx=8192, start_thread=False):
+        worker = WidePipe(mtp=0, ctx=ctx, caps="wide_mask=1 slot_chunk=1 wide_cache=1")
+        worker.slots = slots
+        worker._wide_prefix_cache = {}
+        worker._wide_slot_hist = {}
+        full_env = {"B70_WIDE_PACK_SLOTS": "0", "B70_WIDE_PREFILL_CHUNK": "64", **(env or {})}
+        with patch.dict(os.environ, full_env):
+            for key in ("B70_WIDE_BURST_COALESCE_MS", "B70_WIDE_BURST_COALESCE_PEERS"):
+                if key not in (env or {}):
+                    os.environ.pop(key, None)
+            if start_thread:
+                sched = server.ContinuousBatchScheduler(worker)
+                self.addCleanup(sched.close)
+            else:
+                with patch.object(threading.Thread, "start"):
+                    sched = server.ContinuousBatchScheduler(worker)
+        return sched, worker
+
+    @staticmethod
+    def track_first_wait(sched):
+        entered = threading.Event()
+        cond = sched._cond
+        orig_wait = cond.wait
+
+        def recording_wait(timeout=None):
+            entered.set()
+            return orig_wait(timeout)
+
+        cond.wait = recording_wait
+        return entered
+
+    def test_delayed_peer_burst_gives_consensus_lcp_on_first_wr(self):
+        sched, worker = self.make_sched(
+            {"B70_WIDE_BURST_COALESCE_MS": "50", "B70_WIDE_BURST_COALESCE_PEERS": "4"},
+            start_thread=True,
+        )
+        shared = list(range(10_000, 10_300))  # 300-token shared prefix
+        p1 = shared + [11] * 40
+
+        def submit_peers():
+            for k in range(4):
+                sched.submit(shared + [20 + k] * 40, 1, [])
+
+        timer = threading.Timer(0.01, submit_peers)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        req1 = sched.submit(p1, 1, [])
+        while True:
+            kind, payload = req1.out_queue.get(timeout=5)
+            if kind == "done":
+                break
+            if kind == "err":
+                raise payload
+        first_wr = next(p for cmd, p in worker.commands if cmd == "WR" and p[0] == req1.slot)
+        self.assertEqual(first_wr[1], 300)
+
+    def test_early_wake_when_coalesce_peers_arrive(self):
+        sched, worker = self.make_sched(
+            {"B70_WIDE_BURST_COALESCE_MS": "50", "B70_WIDE_BURST_COALESCE_PEERS": "2"}
+        )
+        req = server._BatchRequest(list(range(1000, 1512)), 1, set(), slot=0)
+        sched._active[0] = req
+        entered = self.track_first_wait(sched)
+        t = threading.Thread(target=sched._chunk_step, args=(req,))
+        t.start()
+        self.addCleanup(t.join, 2.0)
+        self.assertTrue(entered.wait(timeout=2.0))
+
+        # One peer is below the threshold of 2 and must not release the wait.
+        with sched._cond:
+            sched._waiting.append(server._BatchRequest(list(range(1000, 1512)), 1, set()))
+            sched._cond.notify_all()
+        t.join(timeout=0.015)
+        self.assertTrue(t.is_alive())
+
+        # Second peer reaches the threshold: wake immediately, well below 50 ms.
+        t0 = time.monotonic()
+        with sched._cond:
+            sched._waiting.append(server._BatchRequest(list(range(1000, 1512)), 1, set()))
+            sched._cond.notify_all()
+        t.join(timeout=1.0)
+        elapsed = time.monotonic() - t0
+        self.assertFalse(t.is_alive())
+        self.assertLess(elapsed, 0.03)
+        self.assertTrue(req.wr_checked)
+        self.assertTrue(any(cmd == "WR" for cmd, _ in worker.commands))
+
+    def test_zero_coalesce_ms_disables_wait_and_env_clamps(self):
+        sched, worker = self.make_sched({"B70_WIDE_BURST_COALESCE_MS": "0"})
+        self.assertEqual(sched._burst_coalesce_s, 0.0)
+        req = server._BatchRequest(list(range(1000, 1512)), 1, set(), slot=0)
+        sched._active[0] = req
+        with patch.object(sched._cond, "wait", wraps=sched._cond.wait) as wait_spy:
+            sched._chunk_step(req)
+        wait_spy.assert_not_called()
+        wr = [p for cmd, p in worker.commands if cmd == "WR"]
+        self.assertEqual(len(wr), 1)
+        self.assertEqual(wr[0][1], 0)  # lcp_hint == 0
+
+        for raw, expected in (("bad", 0.004), ("", 0.004), ("nan", 0.004), ("-2.5", 0.0), ("80", 0.05), ("0", 0.0)):
+            with self.subTest(ms=raw):
+                s, _ = self.make_sched({"B70_WIDE_BURST_COALESCE_MS": raw})
+                self.assertAlmostEqual(s._burst_coalesce_s, expected)
+        for raw, expected in ((None, 4), ("bad", 4), ("0", 1), ("-3", 1), ("64", 32)):
+            with self.subTest(peers=raw):
+                env = {} if raw is None else {"B70_WIDE_BURST_COALESCE_PEERS": raw}
+                s, _ = self.make_sched(env)
+                self.assertEqual(s._burst_coalesce_peers, expected)
+
+    def test_skips_short_prompt_or_already_started_active_slot(self):
+        for label in ("short_prompt", "wr_checked", "pos_gt_zero", "phase_decode"):
+            with self.subTest(case=label):
+                sched, _ = self.make_sched(
+                    {"B70_WIDE_BURST_COALESCE_MS": "50", "B70_WIDE_BURST_COALESCE_PEERS": "4"}
+                )
+                n = 200 if label == "short_prompt" else 512
+                req = server._BatchRequest(list(range(1000, 1000 + n)), 1, set(), slot=0)
+                sched._active[0] = req
+                if label != "short_prompt":
+                    other = server._BatchRequest(list(range(5000, 5512)), 1, set(), slot=1)
+                    if label == "wr_checked":
+                        other.wr_checked = True
+                    elif label == "pos_gt_zero":
+                        other.pos = 16
+                    elif label == "phase_decode":
+                        other.phase = "decode"
+                    sched._active[1] = other
+                with patch.object(sched._cond, "wait", wraps=sched._cond.wait) as wait_spy:
+                    sched._chunk_step(req)
+                wait_spy.assert_not_called()
+                self.assertTrue(req.wr_checked)
+
+    def test_cancel_or_stop_during_wait_exits_without_wr_or_wc(self):
+        for mode in ("cancel", "stop"):
+            with self.subTest(mode=mode):
+                sched, worker = self.make_sched({"B70_WIDE_BURST_COALESCE_MS": "50"})
+                req = server._BatchRequest(list(range(1000, 1512)), 1, set(), slot=0)
+                sched._active[0] = req
+                entered = self.track_first_wait(sched)
+                t = threading.Thread(target=sched._chunk_step, args=(req,))
+                t.start()
+                self.addCleanup(t.join, 2.0)
+                self.assertTrue(entered.wait(timeout=2.0))
+
+                t0 = time.monotonic()
+                with sched._cond:
+                    if mode == "cancel":
+                        req.cancel_event.set()
+                    else:
+                        sched._stopped = True
+                    sched._cond.notify_all()
+                t.join(timeout=1.0)
+                elapsed = time.monotonic() - t0
+                self.assertFalse(t.is_alive())
+                self.assertLess(elapsed, 0.03)
+                self.assertEqual([cmd for cmd, _ in worker.commands if cmd in ("WR", "WC")], [])
+                self.assertFalse(req.wr_checked)
+                if mode == "cancel":
+                    self.assertNotIn(0, sched._active)
+                    kind, err = req.out_queue.get(timeout=1)
+                    self.assertEqual(kind, "err")
+                    self.assertIsInstance(err, concurrent.futures.CancelledError)
 
 
 class ChatContentTest(unittest.TestCase):

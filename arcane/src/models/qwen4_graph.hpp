@@ -56,9 +56,9 @@ struct MoeBatch {
         return plain() && rows >= 16 && xebit4 && tp == 1 && mode == QualityMode::Lossless;
     }
 
-    constexpr bool fast_hc(bool enabled, QualityMode mode, bool q8_kv, int tp, bool xebit4,
+    constexpr bool fast_hc(bool enabled, QualityMode mode, bool /*q8_kv*/, int tp, bool xebit4,
                            bool in_order, int capacity, int emb, int streams, int rank) const noexcept {
-        return plain() && rows >= 16 && enabled && mode != QualityMode::Lossless && q8_kv &&
+        return plain() && rows >= 16 && enabled && mode != QualityMode::Lossless &&
                tp == 1 && xebit4 && in_order && rows <= capacity &&
                emb == 2048 && streams == 4 && rank == 256;
     }
@@ -71,9 +71,9 @@ struct MoeBatch {
 
     // Grouping packs activations to FP16. Check the live mode and keep the
     // FP32 path for short batches where the grouping cost dominates.
-    constexpr bool grouped(bool enabled, QualityMode mode, bool q8_kv, int tp,
+    constexpr bool grouped(bool enabled, QualityMode mode, bool /*q8_kv*/, int tp,
                            int emb, int ff, int experts, int top_k) const noexcept {
-        return plain() && enabled && mode != QualityMode::Lossless && q8_kv && tp == 1 &&
+        return plain() && enabled && mode != QualityMode::Lossless && tp == 1 &&
                rows >= 16 && emb == 2048 && ff == 512 && experts == 256 && (top_k == 6 || top_k == 8);
     }
 };
@@ -9664,16 +9664,19 @@ private:
                 } else {
 #ifndef B70_XE_LPG
                 bool xb_pf_done = false;
-                // Wave-26F. The shared-expert gate/up above has already read the HC rotation, or rebuilds its own below.
-                if (xebit4_prefill_fast_on && quality_mode != QualityMode::Lossless && !wide && !wide_mtp && !vmode && tp == 1 &&
+                // Wave-26L. The shared-expert gate/up above has already read the HC rotation, or rebuilds its own below.
+                if (xebit4_prefill_fast_on && ::b70::xebit4_int8_prefill_enabled() && quality_mode != QualityMode::Lossless &&
+                    !wide && !wide_mtp && !vmode && tp == 1 &&
                     cfg.is_xebit4_hf && lw.fused_moe_gu && lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_down_exps.type == GGML_XEBIT4 &&
                     cfg.expert_count == 256 && e_lo == 0 && e_hi == 256 && l_ff == 512 && cfg.n_embd == 2048 && hc_dim == 8192 &&
                     M <= prefill_mb_cap && eff_top_k <= cfg.expert_used_count) {
                     namespace xw = qwen4_wide::xmx_wide;
-                    // Scratch: d_moe_act [M * top_k, 512] FP32, and d_hc_gate [M, 4 * E] FP32, which HC pre has consumed.
+                    // Scratch: d_moe_act [M * top_k, 512] FP32, d_hc_gate [M, 4 * E] FP32, which HC pre has consumed, and the
+                    // pool's INT8 rows, whose earlier consumers have been launched.
+                    const XbRows xr = int64_t(M) * eff_top_k >= xw::kXbPfMinRoutes ? xb_rows(q, 2048, M) : XbRows{};
                     const xw::XbPfArgs args{lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_exp_wts,
-                                            reinterpret_cast<sycl::half*>(rk.d_moe_act), reinterpret_cast<sycl::half*>(rk.d_hc_gate),
-                                            p_out, M, eff_top_k, cur_pack == CurPack::xebit_rotated};
+                                            reinterpret_cast<int8_t*>(rk.d_moe_act), reinterpret_cast<sycl::half*>(rk.d_hc_gate),
+                                            p_out, M, eff_top_k, cur_pack == CurPack::xebit_rotated && wide_rot_consumer(lw.w_gate_exps), xr.x, xr.scale};
                     if (xw::xb_pf_ok(q, args)) {
                         MoeGroupPlan plan;
                         {

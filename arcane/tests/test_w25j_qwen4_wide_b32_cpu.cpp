@@ -35,7 +35,7 @@ int main() {
                                     for (bool q8 : {false, true}) {
                                         const bool fast = batch.fast_hc(enabled, mode, q8, tp, xe, true,
                                                                         m, 2048, 4, 256);
-                                        assert(fast == (eligible && enabled && q8 && mode != lossless));
+                                        assert(fast == (eligible && enabled && mode != lossless));
                                         assert(!(fast && exact));
                                         if (fast) {
                                             assert(batch.grouped(enabled, mode, q8, tp, 2048, 512, 256, 8));
