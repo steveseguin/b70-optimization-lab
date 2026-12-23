@@ -971,6 +971,31 @@ def summarize_cell(
             "e2e_p95_ms": round(percentile(e2e, 95.0), 2) if e2e else None,
         }
 
+    # Keep the measured requests individually attributable. Equal replica
+    # totals cannot tell whether the same prompt landed on the same worker
+    # across runs. Do not store prompt or response text or raw errors here.
+    request_timing = [
+        {
+            "idx": r.idx,
+            "replica": r.replica or "unknown",
+            "ok": r.ok,
+            "prompt_tokens": r.prompt_tokens if r.ok else 0,
+            "cached_tokens": min(r.cached_tokens, r.prompt_tokens) if r.ok else 0,
+            "completion_tokens": r.completion_tokens if r.ok else 0,
+            # Preserve protocol termination as bounded diagnostic evidence,
+            # never arbitrary server-provided strings or inferred EOS.
+            "finish_reason": (
+                None if not r.finish_reason else r.finish_reason
+                if r.finish_reason in ("stop", "length", "tool_calls", "content_filter", "function_call", "error")
+                else "other"
+            ),
+            "start_offset_ms": round((r.start_t - origin) * 1000, 2),
+            "first_token_offset_ms": round((r.first_tok_t - origin) * 1000, 2) if r.first_tok_t is not None else None,
+            "end_offset_ms": round((r.end_t - origin) * 1000, 2),
+        }
+        for r in sorted(results, key=lambda row: row.idx)
+    ]
+
     eff_wall = max(1e-6, wall_s)
     vram_map = vram_gib_per_card or {}
     return {
@@ -1005,6 +1030,7 @@ def summarize_cell(
         "prime_ok": prime_ok,
         "replica_request_dist": dict(sorted(replica_dist.items())),
         "replica_timing": replica_timing,
+        "request_timing": request_timing,
         "health_delta": health_delta or {},
         "vram_gib_per_card": vram_map,
         "vram_max_gib": round(max(vram_map.values()), 3) if vram_map else None,
@@ -1012,6 +1038,14 @@ def summarize_cell(
         "fault_probe_available": fault_probe_available,
         "gpu_fault_lines": gpu_fault_lines or [],
     }
+
+
+def _prompt_messages_sha256(messages: list[dict[str, str]]) -> str:
+    # A stable fingerprint of generated chat messages, not native tokenizer
+    # IDs or output parity evidence. Compute only outside measured intervals.
+    return hashlib.sha256(json.dumps(
+        messages, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
 
 
 def run_swarm_cell(
@@ -1043,6 +1077,8 @@ def run_swarm_cell(
     prime_ttft_ms: float | None = None
     prime_prompt_tokens: int | None = None
     prime_ok: bool | None = None
+    prime_prompt = None
+    prime_replica = None
     if workload == "shared_prefix" and prime_shared:
         prime_prompt = prompts.pop()
         prime_res = run_streaming_request(
@@ -1056,6 +1092,7 @@ def run_swarm_cell(
             timeout_s=timeout_s,
         )
         prime_ok = prime_res.ok
+        prime_replica = prime_res.replica or "unknown"
         if not prime_ok:
             print(f"[bench_code_swarm] WARN shared-prefix prime failed: {prime_res.error}", file=sys.stderr, flush=True)
         prime_ttft_ms = prime_res.ttft_ms
@@ -1097,7 +1134,7 @@ def run_swarm_cell(
     vram_map = probe_vram_gib(card_ids) if (probe_vram and card_ids) else {}
     n_faults, fault_lines, probe_ok = _count_new_gpu_faults(cursor) if probe_faults else (0, [], True)
 
-    return summarize_cell(
+    cell = summarize_cell(
         results,
         wall_s=wall_s,
         concurrency=concurrency,
@@ -1113,6 +1150,12 @@ def run_swarm_cell(
         fault_probe_available=probe_ok,
         gpu_fault_lines=fault_lines,
     )
+    cell["workload_seed"] = seed
+    cell["prime_replica"] = prime_replica
+    cell["prime_prompt_sha256"] = _prompt_messages_sha256(prime_prompt) if prime_prompt is not None else None
+    for row in cell["request_timing"]:
+        row["prompt_sha256"] = _prompt_messages_sha256(prompts[row["idx"]])
+    return cell
 
 
 def render_markdown_report(report: dict[str, Any]) -> str:

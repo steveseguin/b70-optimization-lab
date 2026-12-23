@@ -154,6 +154,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "xe2_ops.hpp"
 #include "qwen4_wide_qsa.hpp"
 #include "qwen4_wide_fast.hpp"
+#include "qwen4_wide_verify_fast.hpp"
 #include "qwen4_qsa_sparse_q8.hpp"
 #include "qwen4_qsa_sparse_int8.hpp"
 #include "qwen4_qsa_dense_int8.hpp"
@@ -6769,11 +6770,23 @@ private:
                !wide && M >= 5 && M <= 8;
     }
 
+    // Wave-27C: 9..64 rows of a multi-slot verify step (VerifyScope), Balanced / Speed on one card. qwen4_wv has the bits of
+    // the 8-row chunks it replaces: those of an M = 1 step.
+    bool wide_verify_fast(const sycl::queue& q, int M, bool wide) const {
+        return wide && qwen4_wv::enabled() && quality_mode != QualityMode::Lossless && ::b70::verify_mode_on() && tp == 1 &&
+               q.is_in_order() && M >= qwen4_wv::kMinRows && M <= qwen4_wv::kMaxRows;
+    }
+    bool try_wide_verify_dense(sycl::queue& q, const DenseWeight& w, const float* x, float* y, int n, int k, int M, bool wide) const {
+        return wide_verify_fast(q, M, wide) && w.type == GGML_Q8_0_P && !w.dense_dpas_repacked && w.N == n && w.K == k &&
+               qwen4_wv::launch_dense(q, w.ptr, x, y, n, k, M);
+    }
+
     // Carbon consumes FP32 activations directly. The fallback owns its usual
     // normalized-input scratch and decides whether it can reuse a prior pack.
     void launch_q8p_or_normed(sycl::queue& q, const DenseWeight& w, const float* x, float* y,
                               int n, int k, int M, bool wide, bool reuse,
                               const float* bias = nullptr, bool add = false) const {
+        if (!bias && !add && try_wide_verify_dense(q, w, x, y, n, k, M, wide)) return;
         if (w.type == GGML_Q8_0_P && use_q8p_m8(M, wide) && n == w.N && k == w.K &&
             q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, n, k, M, bias, add)) return;
         launch_gemm_normed_xmx(q, w, x, y, n, k, M, reuse, bias, add, !wide);
@@ -7266,6 +7279,27 @@ private:
             reuse_xn_p = false;
         }
         const bool want_xe_rot = emit_cur_fp16 && cfg.is_xebit4_hf && (cfg.had_block == 128) && ((cfg.n_embd % 128) == 0);
+#ifndef B70_XE_LPG
+        if (!full_rows && hc == 4 && cfg.n_embd == qwen4_wv::HcUp::E && wide_verify_fast(q, M, wide) && wide_hc_weights(hw, want_inject) &&
+            aligned_hc(hc_xn) && aligned_hc(rk.d_hc_lo) && aligned_hc(cur_out) && (!want_inject || aligned_hc(hc_inj))) {
+            const DevWeight& dn = want_inject ? hw.down_inject : hw.down;
+            bool ok;
+            {
+                ScopedProfSink _(pr, l_di, static_cast<double>(dn.nbytes));
+                ok = qwen4_wv::launch_hc_down(q, dn.ptr, dn.N, hc_xn, rk.d_hc_lo, want_inject ? hc_inj : nullptr, M);
+            }
+            ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
+            if (!ok || !qwen4_wv::launch_hc_up(q, hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, M))
+                throw std::logic_error("Qwen4: wide verify HC kernels declined a checked shape");
+            if (!want_xe_rot) return CurPack::none;
+            // The FP32 rotation of launch_hcup_fwht_split_w8f, for all rows at once.
+            const int8_t* signs = xebit4_scratch_pool().get_signs(q, cfg.had_seed, cfg.n_embd);
+            float* rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * cfg.n_embd);
+            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * (hcup_w8f::E / 128), hcup_w8f::WG),
+                                     HcUpFwhtOnlyQ8PEsimdKernel<8>{cur_out, signs, rot}));
+            return CurPack::xebit_rotated;
+        }
+#endif
         // Test the live quality mode and the actual row count, including inside VerifyScope.
         const DevWeight& down = hw.fused_down_inject ? hw.down_inject : hw.down;
         const auto surface_aligned = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) == 0; };
@@ -10256,6 +10290,7 @@ private:
                     // Wave-26B: one pass over the repacked head for all rows, not one per eight.
                     const auto* p = wide_q8_input(q, rk.d_cur, nullptr, B_out, 2048, false);
                     qwen4_wide::xmx_wide::launch_head_q6k(q, lm_w.ptr, p, rk.d_logits, v_cnt, B_out);
+                } else if (!use_mtp_res && try_wide_verify_dense(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out, wide)) {
                 } else
 #endif
                 launch_gemm(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
