@@ -1,0 +1,244 @@
+name: W26U integrated hygiene continuation
+on:
+  push:
+    branches: [dot/verify-wave26u-hygiene-tail]
+permissions:
+  contents: read
+jobs:
+  hygiene-tail:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: dc3323fb5836519d9ec1d7077877fd263a124793
+      - name: Verify exact combined checkout and intended comparison base
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = dc3323fb5836519d9ec1d7077877fd263a124793
+          test "$(git rev-parse HEAD^)" = c1f3a6c32434882d2d935cfe6b8250e06b0a5abb
+          test "$(git merge-base HEAD c1f3a6c32434882d2d935cfe6b8250e06b0a5abb)" = c1f3a6c32434882d2d935cfe6b8250e06b0a5abb
+          test -z "$(git status --porcelain)"
+          git diff --name-status c1f3a6c32434882d2d935cfe6b8250e06b0a5abb HEAD
+          test "$(git diff --name-only c1f3a6c32434882d2d935cfe6b8250e06b0a5abb HEAD | wc -l)" -eq 17
+      - name: Flag large artifacts and reject generated caches or incomplete closeouts
+        run: python3 -B tools/check-repository-hygiene.py --base c1f3a6c32434882d2d935cfe6b8250e06b0a5abb
+      - name: Lint Arcane / Inkling2 DO-NOT-REPEAT schema
+        run: python3 -B arcane/scripts/lint-do-not-repeat.py
+      - name: Test LFM3 paged-KV growth on CPU
+        working-directory: arcane
+        timeout-minutes: 2
+        run: python3 -B tests/test_lfm3_vmm_growth_clear.py
+      - name: Test Inkling asymmetric Q4 KV format isolation on CPU
+        timeout-minutes: 3
+        run: |
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dir"' EXIT
+          for target in bmg xe_lpg; do
+            flags=()
+            if [ "$target" = xe_lpg ]; then flags=(-DB70_XE_LPG); fi
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all "${flags[@]}" arcane/tests/test_w25z_inkling_q4_kv_cpu.cpp -o "$test_dir/q4_kv"
+            echo "==> Host-only $target Q4 format gate"
+            timeout 45 "$test_dir/q4_kv"
+          done
+      - name: Test Inkling verifier cost override on CPU
+        working-directory: arcane
+        run: |
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iinclude/runtime -Iinclude/loaders -Iinclude/kernels/dpas -Iinclude/kernels/moe -Iinclude/kernels/attention -Iinclude/kernels/ssm -Iinclude/kernels/norm_hc -Iinclude/kernels/quant -Iinclude/kernels/sampling tests/test_inkling2_spec_cost.cpp -o "$RUNNER_TEMP/test-inkling-spec-cost"
+          "$RUNNER_TEMP/test-inkling-spec-cost"
+      - name: Test Gemma4 exact-prefix cache on CPU
+        working-directory: arcane
+        timeout-minutes: 2
+        run: python3 -B tests/test_gemma4_w23c_exact_prefix_257.py
+      - name: Test Gemma4 E4B SWA ring and batched VMM reset on CPU
+        working-directory: arcane
+        timeout-minutes: 3
+        run: python3 -B tests/test_gemma4_w23e_e4b_swa_ring_242.py
+      - name: Test Inkling snapshot and cache behavior on CPU
+        working-directory: arcane
+        timeout-minutes: 3
+        run: |
+          python3 -B tests/test_inkling2_short_context_ring.py
+          python3 -B tests/test_inkling2_snapshot_capture.py
+          python3 -B tests/test_inkling_cache_prefix.py
+          python3 -B tests/test_inkling2_w23c_232_187.py
+          python3 -B tests/test_inkling2_w23d_swa_tail_191.py
+          python3 -B tests/test_inkling2_w23e_v_waits_184.py
+      - name: Test Qwen4 PLE owner and shard behavior on CPU
+        working-directory: arcane
+        timeout-minutes: 2
+        run: |
+          python3 -B tests/test_ple_owner_classification.py
+          for test in test_ple_shard_order test_ple_cached_sort; do
+            c++ -std=c++20 -O2 -Wall -Wextra -Werror -DB70_SHARED_HOST_ONLY -Iinclude -Iinclude/runtime -Iinclude/loaders -Iinclude/kernels/dpas -Iinclude/kernels/moe -Iinclude/kernels/attention -Iinclude/kernels/ssm -Iinclude/kernels/norm_hc -Iinclude/kernels/quant -Iinclude/kernels/sampling "tests/$test.cpp" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
+      - name: Test LFM3 paged-KV reset on CPU
+        working-directory: arcane
+        timeout-minutes: 3
+        run: |
+          python3 -B tests/test_lfm3_vmm_reset.py
+          python3 -B tests/test_lfm3_w23e_vmm_231_227.py
+      - name: Test Qwen4 host snapshot copy cleanup on CPU
+        working-directory: arcane
+        timeout-minutes: 2
+        run: |
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iinclude/runtime -Iinclude/loaders -Iinclude/kernels/dpas -Iinclude/kernels/moe -Iinclude/kernels/attention -Iinclude/kernels/ssm -Iinclude/kernels/norm_hc -Iinclude/kernels/quant -Iinclude/kernels/sampling tests/test_qwen4_host_cache_copy.cpp -o "$RUNNER_TEMP/test-qwen4-host-cache-copy"
+          "$RUNNER_TEMP/test-qwen4-host-cache-copy"
+      - name: Test Wave-17A loader, 7-TU build, GPU-MTP, K18, ShortConv, P2P mailbox and NFC gates on CPU
+        working-directory: arcane
+        timeout-minutes: 3
+        run: |
+          python3 -B tests/test_loader_and_build_safety.py
+          python3 -B tests/test_build_aot_target.py
+          python3 -B tests/test_p2p_mailbox_and_host_cache.py
+          python3 -B tests/test_qwen35_gpu_mtp_and_router.py
+          python3 -B tests/test_inkling_k18_and_vram_cleanup.py
+          python3 -B tests/test_lfm3_shortconv_and_dense_safety.py
+          python3 -B tests/test_b70_engine_cli_flags.py
+          python3 -B tests/test_tokenizer_nfc.py
+          python3 -B tests/test_tokenizer_qwen35_profile.py
+      - name: Test Wave-17B JSON schema, MoE Q6_K, Dense DPAS and Windows portability on CPU
+        working-directory: arcane
+        timeout-minutes: 5
+        run: |
+          # Shared runners are not a stable gate for sub-microsecond host timings.
+          python3 -B tests/test_json_schema_mask_unit.py --report-only-latency
+          python3 -B tests/test_w17b_json_protocol.py
+          python3 -B tests/test_w17b_qwen4_json_cpu.py
+          python3 -B tests/test_w17b_moe_q6k_cpu.py
+          python3 -B tests/test_w17b_dense_dpas_cpu.py
+          python3 -B tests/test_q8p_qkv_grouped_cpu.py
+          python3 -B tests/test_q8p_gate_up_r2_cpu.py
+          python3 -B tests/test_windows_portability_cpu.py
+      - name: Test TP sampler penalty queue ordering on CPU
+        working-directory: arcane
+        timeout-minutes: 2
+        run: python3 -B tests/test_tp_sampler_penalty_wait_cpu.py
+      - name: Test Wave-17C KV growth, PTQ1, lookup and host CLI isolation on CPU
+        working-directory: arcane
+        timeout-minutes: 5
+        run: |
+          python3 -B tests/test_qwen35_vmm_kv_cpu.py
+          python3 -B tests/test_ptq10_336_cpu.py
+          python3 -B tests/test_w17c_lookup_polish_cpu.py
+          python3 -B tests/test_tu_decoupling.py
+      - name: Test CLI Intel GPU profiles, Windows mocks, offline preflight and site/TU tooling
+        timeout-minutes: 2
+        run: |
+          python3 -B cli/test_intel_gpu_profiles.py
+          python3 -B cli/test_win_cli_mock.py
+          python3 -B cli/test_w17x_qwen4_dflash_cli.py
+          python3 -B tools/test_intel_gpu_preflight.py
+          python3 -B tools/analyze_arcane_tu_coupling.py --check
+          python3 -B tools/test_arcane_site_freshness.py
+          python3 -B tools/test_analyze_arcane_tu_coupling.py
+          python3 -B tools/check_site_freshness.py
+      - name: Test Wave-24H Muse Glimmer K-split BF16x2 DPAS policy and guards on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24h_bf16x2_ksplit_gpu.py
+      - name: Test Wave-24H Muse Glimmer 1.5 vision host foundation on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24h_vision_host_cpu.py
+      - name: Test Wave-24I Muse Glimmer 1.5 native vision ViT contracts on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24i_vision_gpu.py
+      - name: Test Wave-24I Muse Glimmer 1.5 vision CLI and server contracts on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24i_vision_cli_server_cpu.py
+      - name: Test Wave-24J Muse Glimmer 1.5 DDTree host and syntax contracts on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24j_ddtree_gpu.py
+      - name: Test Wave-24J Qwen4 wide MTP warning on CPU (issue 529)
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_qwen4_wide_mtp_warning_cpu.py
+      - name: Test Wave-24J Gemma 4 KV ring wide-decode guard on CPU (issue 526)
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_gemma4_w24j_ring_wide_reject_cpu.py
+      - name: Test Wave-24K Muse Glimmer 1.5 VNNI ViT contracts on CPU
+        timeout-minutes: 5
+        run: python3 -B arcane/tests/test_muse_w24k_vision_fast_gpu.py
+      - name: Test Wave-24K Qwen4 VMM boot preflight on CPU (issue 528)
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_qwen4_w24k_vmm_preflight_cpu.py
+      - name: Test Wave-24L Muse Glimmer 1.5 VNNI Q4_K XMX contracts on CPU
+        timeout-minutes: 5
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24l_vnni_1plane_gpu.py
+      - name: Test Wave-24L Muse Glimmer 1.5 native ATEM tool calling and multimodal tool results
+        timeout-minutes: 2
+        run: python3 -B -m unittest arcane/serve/test_muse_atem_tools.py
+      - name: Test Wave-24M Muse Glimmer 1.5 host prefix cache contracts on CPU
+        timeout-minutes: 5
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24m_host_cache_cpu.py
+      - name: Test Wave-24N fail-closed LoopRes refusal guard on CPU (issue 524)
+        timeout-minutes: 2
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_loopres_refusal_524_cpu.py
+      - name: Test Wave-24N Muse Glimmer 1.5 DFlash-2 and VNNI unpack contracts on CPU
+        timeout-minutes: 5
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24n_prefill_df2_vnni_gpu.py
+      - name: Test Wave-24O Muse Glimmer 1.5 16-row DFlash-2 and Dpas2M contracts on CPU
+        timeout-minutes: 5
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24o_deep_draft_m16_gpu.py
+      - name: Test Wave-24P Muse Glimmer 1.5 mode-aware spec policy and 2-gear DDTree hysteresis on CPU
+        timeout-minutes: 2
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24p_mode_policy_cpu.py
+      - name: Test Wave-24Q Muse Glimmer 1.5 uncapped mailbox and BF16x8 TpRowGather contracts on CPU
+        timeout-minutes: 3
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24q_tp_gather_gpu.py
+      - name: Test Wave-24R Muse Glimmer 1.5 Megatron K-sharded wo/down and P2P allreduce_sum contracts on CPU
+        timeout-minutes: 3
+        run: ASAN_OPTIONS=detect_leaks=0 python3 -B arcane/tests/test_muse_w24r_tp_megatron_gpu.py
+      - name: Test Wave-25A code-swarm benchmark harness on mock SSE server
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v arcane/benchmarks/test_bench_code_swarm.py
+      - name: Test wide task qualification and Inkling ring replay on CPU
+        working-directory: arcane/benchmarks
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v test_qualify_wide_tasks
+      - name: Test prefill JSON strict quality gate on CPU
+        working-directory: arcane/benchmarks
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v test_prefill_quality_gate
+      - name: Test Windows long-path audit and shallow archive plan on CPU
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v tools/test_audit_windows_long_paths.py
+      - name: Test Wave-25B online LCP shared-prefix tracker on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Iarcane/include/runtime arcane/tests/test_w25b_prefix_lcp_cpu.cpp -o /tmp/test_w25b_prefix_lcp_cpu
+          ASAN_OPTIONS=detect_leaks=0 /tmp/test_w25b_prefix_lcp_cpu
+      - name: Test Wave-25B DeepSeek-V4.1 2-phase causal-cone LCP split on CPU
+        timeout-minutes: 3
+        run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror arcane/tests/test_dsv41_w25b_lcp_split_cpu.cpp -o /tmp/test_dsv41_w25b_lcp_split_cpu
+          ASAN_OPTIONS=detect_leaks=0 /tmp/test_dsv41_w25b_lcp_split_cpu
+      - name: Test Wave-25C Inkling-2-Mini wide slot-chunk prefill (WC) on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror arcane/tests/test_w25c_inkling_wide_chunk_cpu.cpp -o /tmp/test_w25c_inkling_wide_chunk_cpu
+          ASAN_OPTIONS=detect_leaks=0 /tmp/test_w25c_inkling_wide_chunk_cpu
+      - name: Test Wave-25C Qwen4 wide prefix cache and PLE overlap policy on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror arcane/tests/test_w25c_qwen4_wide_cache_cpu.cpp -o /tmp/test_w25c_qwen4_wide_cache_cpu
+          ASAN_OPTIONS=detect_leaks=0 /tmp/test_w25c_qwen4_wide_cache_cpu
+      - name: Test Wave-25F Inkling-2-Mini wide prefix cache and LCP checkpoints on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined arcane/tests/test_w25f_inkling_wide_cache_cpu.cpp -o /tmp/test_w25f_inkling_wide_cache_cpu
+          ASAN_OPTIONS=detect_leaks=0 timeout 30 /tmp/test_w25f_inkling_wide_cache_cpu
+
+      - name: Test Wave-25Q Engram direct reads and buffered fallback on CPU
+        timeout-minutes: 2
+        run: |
+          test_dir="$(mktemp -d)"
+          trap 'rm -rf "$test_dir"' EXIT
+          g++ -std=c++20 -O1 -g -pthread -DB70_SHARED_HOST_ONLY=1 -ffp-contract=off -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -DW25Q_INJECT -Wl,--wrap=syscall arcane/tests/test_w25q_engram_uring_cpu.cpp -o "$test_dir/engram"
+          TMPDIR="$test_dir" ASAN_OPTIONS=detect_leaks=0 timeout 60 "$test_dir/engram"
+
+      - name: Test Wave-25P Qwen4 grouped XeBit4 MT1 dispatch and address math on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined arcane/tests/test_w25p_qwen4_xebit4_moe_cpu.cpp -o /tmp/test_w25p_qwen4_xebit4_moe_cpu
+          ASAN_OPTIONS=detect_leaks=0 timeout 30 /tmp/test_w25p_qwen4_xebit4_moe_cpu
+
