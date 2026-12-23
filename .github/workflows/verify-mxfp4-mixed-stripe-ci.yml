@@ -1,0 +1,42 @@
+name: Verify mixed MXFP4 CPU hygiene step
+on:
+  push:
+    branches: [dot/verify-mxfp4-mixed-stripe-ci]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            arcane
+            .github/workflows
+      - name: Prove test unchanged and extract new normal workflow command
+        run: |
+          set -euxo pipefail
+          git fetch --depth=1 --filter=blob:none origin 1bfbcc004932ac4f9a1213427ee3c6bac412d4fb
+          test "$(git rev-parse HEAD:arcane/tests/test_dsv41_mxfp4_mixed_stripe_cpu.cpp)" = "$(git rev-parse 1bfbcc004932ac4f9a1213427ee3c6bac412d4fb:arcane/tests/test_dsv41_mxfp4_mixed_stripe_cpu.cpp)"
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          path = '.github/workflows/repository-hygiene.yml'
+          old = subprocess.check_output(['git','show','1bfbcc004932ac4f9a1213427ee3c6bac412d4fb:' + path], text=True)
+          new = pathlib.Path(path).read_text()
+          test = 'arcane/tests/test_dsv41_mxfp4_mixed_stripe_cpu.cpp'
+          assert test not in old and new.count(test) == 1
+          title = '      - name: Test DeepSeek-V4.1 mixed MXFP4 bank striping on CPU (issue 611)\n'
+          start = new.index(title)
+          end = new.index('      - name:', start + len(title))
+          block = new[start:end]
+          assert new[:start] + new[end:] == old
+          run = block.split('        run: |\n', 1)[1]
+          command = '\n'.join(line[10:] for line in run.splitlines()) + '\n'
+          target = pathlib.Path(os.environ['RUNNER_TEMP']) / 'mixed-stripe-command.sh'
+          target.write_text(command)
+          print(command)
+          PY
+      - name: Execute exact selected CPU hygiene command
+        run: bash -e -o pipefail "$RUNNER_TEMP/mixed-stripe-command.sh"
