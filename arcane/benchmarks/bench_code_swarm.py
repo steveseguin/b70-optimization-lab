@@ -807,13 +807,27 @@ def run_streaming_request(
                     error=json.dumps(ev["error"])[:300],
                 )
             usage = ev.get("usage")
-            if isinstance(usage, dict):
-                saw_usage = True
-                prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
-                completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
+            if usage is not None:
+                if not isinstance(usage, dict):
+                    raise ValueError("invalid SSE usage: expected object")
+                prompt = usage.get("prompt_tokens")
+                completion = usage.get("completion_tokens")
+                if type(prompt) is not int or prompt < 0 or type(completion) is not int or completion < 0:
+                    raise ValueError("invalid SSE usage: prompt_tokens and completion_tokens must be nonnegative integers")
+                if "total_tokens" in usage:
+                    total = usage["total_tokens"]
+                    if type(total) is not int or total != prompt + completion:
+                        raise ValueError("invalid SSE usage: total_tokens does not equal prompt + completion")
                 ptd = usage.get("prompt_tokens_details")
-                if isinstance(ptd, dict) and ptd.get("cached_tokens") is not None:
-                    cached_tokens = int(ptd["cached_tokens"])
+                if ptd is not None and not isinstance(ptd, dict):
+                    raise ValueError("invalid SSE usage: prompt_tokens_details must be an object")
+                cached = ptd.get("cached_tokens") if ptd is not None else None
+                if cached is not None and (type(cached) is not int or not 0 <= cached <= prompt):
+                    raise ValueError("invalid SSE usage: cached_tokens must be an integer between zero and prompt_tokens")
+                # Commit the counters together; zero is a real count, not a fallback.
+                prompt_tokens, completion_tokens = prompt, completion
+                cached_tokens = cached if cached is not None else 0
+                saw_usage = True
             choices = ev.get("choices") or []
             if choices:
                 ch0 = choices[0]

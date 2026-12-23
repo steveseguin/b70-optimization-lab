@@ -318,6 +318,74 @@ class TestBenchCodeSwarm(unittest.TestCase):
             t.join(timeout=2.0)
 
 
+    def test_stream_usage_requires_exact_consistent_counters(self) -> None:
+        class UsageHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            usage = None
+
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                events = [
+                    {"choices": [{"delta": {"role": "assistant"}}], "usage": None},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}],
+                     "usage": type(self).usage},
+                ]
+                self.wfile.write(("".join(f"data: {json.dumps(e)}\n\n" for e in events)
+                                  + "data: [DONE]\n\n").encode("utf-8"))
+
+        valid = {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}
+        cases = [
+            ("valid cached", {**valid, "prompt_tokens_details": {"cached_tokens": 5}}, True, (12, 4, 5)),
+            ("valid no cache details", valid, True, (12, 4, 0)),
+            ("valid zero completion", {"prompt_tokens": 12, "completion_tokens": 0}, True, (12, 0, 0)),
+            ("valid zero cache", {**valid, "prompt_tokens_details": {"cached_tokens": 0}}, True, (12, 4, 0)),
+            ("missing usage", None, False, None),
+            ("empty usage", {}, False, None),
+            ("missing completion", {"prompt_tokens": 12}, False, None),
+            ("missing prompt", {"completion_tokens": 4}, False, None),
+            ("boolean prompt", {**valid, "prompt_tokens": True}, False, None),
+            ("string completion", {**valid, "completion_tokens": "4"}, False, None),
+            ("fraction completion", {**valid, "completion_tokens": 4.5}, False, None),
+            ("negative completion", {"prompt_tokens": 12, "completion_tokens": -1}, False, None),
+            ("bad total", {**valid, "total_tokens": 17}, False, None),
+            ("bad details", {**valid, "prompt_tokens_details": []}, False, None),
+            ("boolean cache", {**valid, "prompt_tokens_details": {"cached_tokens": False}}, False, None),
+            ("negative cache", {**valid, "prompt_tokens_details": {"cached_tokens": -1}}, False, None),
+            ("overcount cache", {**valid, "prompt_tokens_details": {"cached_tokens": 13}}, False, None),
+        ]
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), UsageHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            for name, usage, ok, counts in cases:
+                with self.subTest(name=name):
+                    UsageHandler.usage = usage
+                    row = bcs.run_streaming_request(
+                        base_url=f"http://127.0.0.1:{srv.server_address[1]}",
+                        model_name="mock-model", idx=0,
+                        messages=[{"role": "user", "content": "test"}],
+                        max_tokens=4, temperature=0.0, reasoning_effort="off", timeout_s=3.0)
+                    self.assertEqual(row.ok, ok, row.error)
+                    if counts is not None:
+                        self.assertEqual((row.prompt_tokens, row.completion_tokens, row.cached_tokens), counts)
+                    else:
+                        self.assertIn("usage", row.error)
+                        cell = bcs.summarize_cell([row], wall_s=1.0, concurrency=1,
+                                                  workload="independent", prompt_tokens_target=12, max_tokens=4)
+                        self.assertEqual((cell["requests_ok"], cell["errors"], cell["completion_tokens_sum"]),
+                                         (0, 1, 0))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
     def test_failed_prime_is_visible_without_counting_as_measured_request(self) -> None:
         class FailedPrimeHandler(_MockSwarmHandler):
             fail_shared_prime = True
