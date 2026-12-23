@@ -160,6 +160,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_xebit4_moe_fast.hpp"
 #include "qwen4_xebit4_prefill_fast.hpp"
 #include "qwen4_hc_prefill_fast.hpp"
+#include "qwen4_q8p_prefill_fast.hpp"
 #endif
 #include "xe2_gdn_fused.hpp"
 #include "xe2_gdn_ba_fused.hpp"
@@ -6896,6 +6897,53 @@ private:
 #endif
     }
 
+    // Wave-26H: may qwen4_q8p run y [M, n] = x [M, k] . w^T? Same bits as the former FP16 path. Prefill only.
+    bool q8p_prefill_ok(const sycl::queue& q, bool tree, const DenseWeight& w, const float* x, const float* y,
+                        int n, int k, int M, bool wide) const {
+#ifndef B70_XE_LPG
+        static const bool on = env_flag("B70_QWEN4_Q8P_PREFILL_FAST", true) && env_flag("B70_XMX_PREFILL", true) &&
+                               env_flag("B70_ESIMD_XMX", true);
+        return on && quality_mode != QualityMode::Lossless && tp == 1 && !wide && !tree && q.is_in_order() &&
+               w.type == GGML_Q8_0_P && !w.dense_dpas_repacked && w.N == n && w.K == k && qwen4_q8p::shape_ok(n, k, M) &&
+               aligned_hc(w.ptr) && aligned_hc(w.ptr + static_cast<size_t>(n) * k) && aligned_hc(x) && aligned_hc(y);
+#else
+        (void)q; (void)tree; (void)w; (void)x; (void)y; (void)n; (void)k; (void)M; (void)wide;
+        return false;
+#endif
+    }
+
+#ifndef B70_XE_LPG
+    // FP16(x) [M, k] in the shared XMX scratch, or null. ready: a producer left it there (CurPack::xmx_fp16).
+    // Nothing between the projections of one group may write the scratch, so check the whole group with
+    // q8p_prefill_ok() first. Reserve what the former path reserved: a sibling must not grow the buffer.
+    static const sycl::half* q8p_prefill_plane(sycl::queue& q, const float* x, int M, int k, bool ready) {
+        sycl::ext::oneapi::bfloat16* p = nullptr;
+        float* sx = nullptr;
+        xmx_scratch_pool().acquire(q, static_cast<size_t>((M + 31) / 32 * 32) * k, 0, p, sx);
+        if (!aligned_hc(p)) return nullptr;
+        auto* h = reinterpret_cast<sycl::half*>(p);
+        if (!ready) prof_emit(qwen4_q8p::launch_pack(q, x, h, M, k));
+        return h;
+    }
+#endif
+
+    // One projection of an FP32 x that no sibling reads. False: nothing was launched.
+    bool try_q8p_prefill(sycl::queue& q, bool tree, const DenseWeight& w, const float* x, float* y,
+                         int n, int k, int M, bool wide) const {
+        if (!q8p_prefill_ok(q, tree, w, x, y, n, k, M, wide)) return false;
+#ifndef B70_XE_LPG
+        sycl::ext::oneapi::bfloat16* p = nullptr;
+        float* sx = nullptr;
+        xmx_scratch_pool().acquire(q, qwen4_q8p::pack_elems(k, M), 0, p, sx);
+        if (!aligned_hc(p)) return false;
+        const auto emit = [](sycl::event e) { prof_emit(std::move(e)); };
+        emit(qwen4_q8p::launch_f32(q, w.ptr, x, reinterpret_cast<sycl::half*>(p), y, n, k, M, emit));
+        return true;
+#else
+        return false;
+#endif
+    }
+
     // xn_is_fp16: hc_xn holds [M, hc_dim] halves written by a qwen4_hc producer, and hc_prefill_fast() was true.
     CurPack run_hc_mix_rank(int r, const float* x_hc, const HCWeights& hw, int M, bool want_inject,
                          const char* prof_override = nullptr, bool skip_norm = false,
@@ -7594,6 +7642,15 @@ private:
             const auto* p = wide_q8_input(q, rk.d_cur, nullptr, M, 2048, cur_pack == CurPack::wide_fp16);
             xw::launch_q8_dense<2, 2048>(q, {xw::Q8W{lw.wq.ptr, lw.wq.N}, xw::Q8W{lw.wk.ptr, lw.wk.N}, xw::Q8W{lw.wv.ptr, lw.wv.N}},
                                          {rk.d_qfull, rk.d_k, rk.d_v}, p, M);
+        } else if (const sycl::half* p = !kv_only &&
+                       q8p_prefill_ok(q, rk.tree_active, lw.wq, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, wide) &&
+                       q8p_prefill_ok(q, rk.tree_active, lw.wk, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, wide) &&
+                       q8p_prefill_ok(q, rk.tree_active, lw.wv, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, wide)
+                       ? q8p_prefill_plane(q, rk.d_cur, M, cfg.n_embd, q_reuse) : nullptr) {
+            ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
+            prof_emit(qwen4_q8p::launch_f16(q, lw.wq.ptr, p, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M));
+            prof_emit(qwen4_q8p::launch_f16(q, lw.wk.ptr, p, rk.d_k, kv_dim_loc, cfg.n_embd, M));
+            prof_emit(qwen4_q8p::launch_f16(q, lw.wv.ptr, p, rk.d_v, kv_dim_loc, cfg.n_embd, M));
         } else
 #endif
         if (can_fuse_qkv_bf16_esimd) {
@@ -8049,7 +8106,8 @@ private:
             {
                 ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
                 float* p_out = partial_override ? partial_override : rk.d_partial;
-                launch_output_projection(q, lw.wo, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, wide, nullptr, false);
+                if (!try_q8p_prefill(q, rk.tree_active, lw.wo, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, wide))
+                    launch_output_projection(q, lw.wo, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, wide, nullptr, false);
             }
         }
     }
@@ -8281,6 +8339,10 @@ private:
             } else if (!rot && !wide && Md < 8 && xb_shape(lw.wqkv_z, qkvz_stride, cfg.n_embd) &&
                        qwen4_m8::try_gdn_qkv(q, lw.wqkv_z.ptr, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M,
                                              can_reuse_cur(cur_pack, GGML_XEBIT4))) {
+            } else if (const sycl::half* p =
+                           q8p_prefill_ok(q, rk.tree_active, lw.wqkv_z, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide)
+                           ? q8p_prefill_plane(q, rk.d_cur, M, cfg.n_embd, can_reuse_cur(cur_pack, GGML_Q8_0_P)) : nullptr) {
+                prof_emit(qwen4_q8p::launch_f16(q, lw.wqkv_z.ptr, p, rk.d_qkvz, qkvz_stride, cfg.n_embd, M));
             } else
 #endif
             launch_cur_projection(q, lw.wqkv_z, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide,
@@ -8611,7 +8673,8 @@ private:
                 xw::launch_q8_dense<4, 4096>(q, {xw::Q8W{lw.ssm_out.ptr, lw.ssm_out.N}, {}, {}}, {p_out, nullptr, nullptr}, p, M);
 #endif
             } else {
-                launch_output_projection(q, lw.ssm_out, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M, wide, nullptr, false);
+                if (!try_q8p_prefill(q, rk.tree_active, lw.ssm_out, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M, wide))
+                    launch_output_projection(q, lw.ssm_out, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M, wide, nullptr, false);
             }
         }
     }
@@ -8984,6 +9047,14 @@ private:
                 } else if (lw.fused_shexp_gu) {
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
+#ifndef B70_XE_LPG
+                        // can_reuse_cur() above: the FP16 cur is still in the scratch.
+                        if (const sycl::half* p =
+                                q8p_prefill_ok(q, rk.tree_active, lw.w_gate_shexp, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, wide)
+                                ? q8p_prefill_plane(q, rk.d_cur, M, cfg.n_embd, true) : nullptr)
+                            prof_emit(qwen4_q8p::launch_f16(q, lw.w_gate_shexp.ptr, p, rk.d_gate, 2 * sff, cfg.n_embd, M));
+                        else
+#endif
                         launch_gemm_normed_xmx(q, lw.w_gate_shexp, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, true);
                     }
                     {
@@ -9545,7 +9616,8 @@ private:
                 if (!shexp_down_fused) {
                     {
                         ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
-                        if (!wide && Md >= 64) {
+                        if (try_q8p_prefill(q, rk.tree_active, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, wide)) {
+                        } else if (!wide && Md >= 64) {
                             launch_gemm_normed_xmx(q, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, false, nullptr, false, true);
                         } else {
                             launch_gemm(q, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, nullptr, false, false, wide);

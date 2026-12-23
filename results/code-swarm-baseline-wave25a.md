@@ -5,9 +5,11 @@
 - **JSON data:** [code-swarm-baseline-wave25a.json](code-swarm-baseline-wave25a.json)
 - **Workload:** OpenAI SSE streaming code-swarm (`independent` & `shared_prefix`, 2K & 8K prompts, `max_tokens=256`, `arcane/benchmarks/bench_code_swarm.py`)
 
+**Completed requests/min** counts successful SSE responses per wall-clock minute, including responses that stop at the token limit. It does not measure code correctness or verified tasks solved. The JSON key `tasks_per_min` is retained for compatibility.
+
 ## 1. Executive Summary (Best Aggregate Output per Model × Mode × Prompt Bucket)
 
-| Model | Mode | Prompt | Best Config | Topo | Slots | KV | Workload | C | OK/Tot | Err | Agg Out (tok/s) | Steady Dec (tok/s) | Agg Prefill (tok/s) | Hit % | Tasks/min | TTFT p50/p95 (ms) | VRAM/card (GiB) |
+| Model | Mode | Prompt | Best Config | Topo | Slots | KV | Workload | C | OK/Tot | Err | Agg Out (tok/s) | Steady Dec (tok/s) | Agg Prefill (tok/s) | Hit % | Completed requests/min | TTFT p50/p95 (ms) | VRAM/card (GiB) |
 |---|---|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS | `lossless` | 2K | `dsv41_iq2_1x6_s1_lossless` | `1x6` | 1 | `f16` | independent | 1 | 2/2 | 0 | **23.7** | 31.5 | 315.8 | 0.0% | 5.6 | 5719/5993 | 28.70 |
 | DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS | `balanced` | 2K | `dsv41_iq2_1x6_s1_balanced` | `1x6` | 1 | `f16` | independent | 16 | 16/16 | 0 | **60.4** | 61.7 | 453.6 | 0.0% | 14.2 | 32706/61878 | 28.70 |
@@ -170,7 +172,7 @@ Top GPU idle gaps:
 ### `dsv41_iq2_1x6_s1_balanced`
 - topo=`1x6`, slots=`1`, mode=`balanced`, kv=`f16`, drafter=`auto`, ctx=`32768`, vram_max=`28.70 GiB`, faults=`0`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 1806 | 1 | 2/2 | 0 | **59.1** | 69.6 | 1225.4 | 0.0% | 13.8 | 1474/1602 | 40.5 |
 | independent | 1955 | 6 | 6/6 | 0 | **57.5** | 60.7 | 494.6 | 0.0% | 13.5 | 12545/22635 | 40.5 |
@@ -182,7 +184,7 @@ Top GPU idle gaps:
 ### `dsv41_iq2_1x6_s1_balanced_8k`
 - topo=`1x6`, slots=`1`, mode=`balanced`, kv=`f16`, drafter=`auto`, ctx=`32768`, vram_max=`28.70 GiB`, faults=`0`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 7045 | 1 | 2/2 | 0 | **35.6** | 50.1 | 1550.7 | 0.0% | 8.3 | 4543/4837 | 41.6 |
 | independent | 7568 | 6 | 6/6 | 0 | **33.1** | 37.3 | 1044.8 | 0.0% | 7.8 | 24406/41642 | 42.5 |
@@ -192,7 +194,7 @@ Top GPU idle gaps:
 ### `dsv41_iq2_1x6_s1_lossless`
 - topo=`1x6`, slots=`1`, mode=`lossless`, kv=`f16`, drafter=`auto`, ctx=`32768`, vram_max=`28.70 GiB`, faults=`0`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 1806 | 1 | 2/2 | 0 | **23.7** | 31.5 | 315.8 | 0.0% | 5.6 | 5719/5993 | 75.5 |
 | independent | 1955 | 6 | 6/6 | 0 | **22.7** | 24.5 | 188.8 | 0.0% | 5.3 | 33795/59487 | 75.8 |
@@ -202,7 +204,7 @@ Top GPU idle gaps:
 ### `dsv41_iq2_1x6_s1_lossless_8k`
 - topo=`1x6`, slots=`1`, mode=`lossless`, kv=`f16`, drafter=`auto`, ctx=`32768`, vram_max=`28.70 GiB`, faults=`0`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 7045 | 1 | 2/2 | 0 | **11.9** | 18.5 | 428.1 | 0.0% | 2.8 | 16458/17463 | 77.9 |
 | independent | 7568 | 6 | 6/6 | 0 | **11.3** | 13.1 | 348.0 | 0.0% | 2.6 | 73816/125026 | 78.2 |
@@ -213,7 +215,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`16`, mode=`lossless`, kv=`f16`, drafter=`auto`, ctx=`16384`, vram_max=`30.06 GiB`, faults=`0`
 - env: `{'B70_HOST_CACHE_MB': '128'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 2228 | 16 | 16/16 | 0 | **84.6** | 244.3 | 790.5 | 0.0% | 19.8 | 38179/44858 | 19.6 |
 | independent | 2211 | 32 | 30/32 | 2 | **115.1** | 332.6 | 1051.6 | 0.0% | 27.0 | 56229/61900 | 26.2 |
@@ -224,7 +226,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`1`, mode=`balanced`, kv=`f16`, drafter=`auto`, ctx=`16384`, vram_max=`20.27 GiB`, faults=`0`
 - env: `{'B70_HOST_CACHE_MB': '128'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 2315 | 1 | 2/2 | 0 | **78.9** | 109.4 | 1272.1 | 0.0% | 18.5 | 1820/1828 | 23.8 |
 | independent | 2376 | 6 | 6/6 | 0 | **386.0** | 711.8 | 6324.7 | 0.0% | 90.5 | 1995/2200 | 23.6 |
@@ -237,7 +239,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`1`, mode=`lossless`, kv=`f16`, drafter=`auto`, ctx=`16384`, vram_max=`20.27 GiB`, faults=`0`
 - env: `{'B70_HOST_CACHE_MB': '128'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 2315 | 1 | 2/2 | 0 | **75.9** | 103.7 | 1272.7 | 0.0% | 17.8 | 1819/1827 | 25.8 |
 | independent | 2376 | 6 | 6/6 | 0 | **375.9** | 672.2 | 6486.8 | 0.0% | 88.1 | 2071/2183 | 26.8 |
@@ -250,7 +252,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`8`, mode=`lossless`, kv=`f16`, drafter=`auto`, ctx=`16384`, vram_max=`24.57 GiB`, faults=`0`
 - env: `{'B70_HOST_CACHE_MB': '128'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 2228 | 16 | 16/16 | 0 | **85.8** | 257.1 | 790.2 | 0.0% | 20.1 | 36959/44126 | 19.5 |
 | independent | 2232 | 32 | 25/32 | 7 | **92.9** | 215.2 | 842.1 | 0.0% | 21.8 | 47512/60196 | 23.2 |
@@ -260,7 +262,7 @@ Top GPU idle gaps:
 - topo=`3x2`, slots=`8`, mode=`balanced`, kv=`q8_0`, drafter=`auto`, ctx=`16384`, vram_max=`14.96 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '65536', 'B70_HOST_CACHE_MB': '256', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 2072 | 6 | 6/6 | 0 | **167.3** | 393.4 | 1670.3 | 0.0% | 39.2 | 6353/7359 | 25.8 |
 | independent | 1964 | 16 | 16/16 | 0 | **162.0** | 333.6 | 1431.6 | 0.0% | 38.0 | 17548/21835 | 44.1 |
@@ -270,7 +272,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`8`, mode=`balanced`, kv=`q8_0`, drafter=`auto`, ctx=`16384`, vram_max=`27.98 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 2072 | 6 | 6/6 | 0 | **242.1** | 527.4 | 2478.0 | 0.0% | 56.7 | 4159/4939 | 16.2 |
 | independent | 1964 | 16 | 16/16 | 0 | **239.8** | 416.5 | 2216.9 | 0.0% | 56.2 | 10512/13971 | 39.3 |
@@ -285,7 +287,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`8`, mode=`lossless`, kv=`f16`, drafter=`auto`, ctx=`16384`, vram_max=`28.21 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 2072 | 6 | 6/6 | 0 | **207.9** | 446.2 | 2110.8 | 0.0% | 48.7 | 4798/5792 | 18.5 |
 | independent | 1964 | 16 | 16/16 | 0 | **213.3** | 363.1 | 2014.2 | 0.0% | 50.0 | 12196/15503 | 49.3 |
@@ -300,7 +302,7 @@ Top GPU idle gaps:
 - topo=`3x2`, slots=`8`, mode=`balanced`, kv=`q8_0`, drafter=`auto`, ctx=`16384`, vram_max=`13.46 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '65536', 'B70_HOST_CACHE_MB': '256', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 2072 | 6 | 6/6 | 0 | **152.3** | 338.3 | 1499.1 | 0.0% | 35.7 | 6896/8143 | 25.3 |
 | independent | 1964 | 16 | 16/16 | 0 | **174.3** | 375.8 | 1543.2 | 0.0% | 40.9 | 18157/19804 | 48.3 |
@@ -313,7 +315,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`16`, mode=`balanced`, kv=`q8_0`, drafter=`none`, ctx=`16384`, vram_max=`20.94 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 1964 | 16 | 16/16 | 0 | **152.9** | 332.4 | 1286.4 | 0.0% | 35.8 | 20054/24208 | 11.6 |
 | independent | 1931 | 32 | 30/32 | 2 | **200.2** | 412.9 | 1601.7 | 0.0% | 46.9 | 27485/35635 | 16.4 |
@@ -324,7 +326,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`16`, mode=`speed`, kv=`q8_0`, drafter=`none`, ctx=`16384`, vram_max=`20.94 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 1964 | 16 | 16/16 | 0 | **158.9** | 341.6 | 1337.6 | 0.0% | 37.2 | 18031/23154 | 11.3 |
 | independent | 1932 | 32 | 31/32 | 1 | **212.2** | 410.2 | 1700.0 | 0.0% | 49.8 | 25896/33200 | 15.3 |
@@ -335,7 +337,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`1`, mode=`balanced`, kv=`q8_0`, drafter=`auto`, ctx=`16384`, vram_max=`21.14 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 2416 | 1 | 2/2 | 0 | **155.8** | 186.1 | 3926.9 | 0.0% | 36.5 | 615/678 | 14.2 |
 | independent | 2362 | 6 | 6/6 | 0 | **862.9** | 1077.2 | 19506.0 | 0.0% | 202.2 | 518/719 | 13.2 |
@@ -350,7 +352,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`1`, mode=`balanced`, kv=`q8_0`, drafter=`auto`, ctx=`16384`, vram_max=`21.14 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 7901 | 6 | 6/6 | 0 | **343.5** | 704.0 | 14234.6 | 0.0% | 80.5 | 2987/3293 | 13.2 |
 | independent | 7588 | 16 | 16/16 | 0 | **320.5** | 380.9 | 10423.0 | 0.0% | 75.1 | 6111/10676 | 13.5 |
@@ -361,7 +363,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`1`, mode=`lossless`, kv=`f16`, drafter=`auto`, ctx=`16384`, vram_max=`21.04 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 2416 | 1 | 2/2 | 0 | **145.9** | 181.2 | 3325.2 | 0.0% | 34.2 | 727/757 | 15.4 |
 | independent | 2362 | 6 | 6/6 | 0 | **742.0** | 1065.2 | 15168.8 | 0.0% | 173.9 | 823/922 | 14.2 |
@@ -376,7 +378,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`1`, mode=`lossless`, kv=`f16`, drafter=`auto`, ctx=`16384`, vram_max=`21.16 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 7901 | 6 | 6/6 | 0 | **382.4** | 750.3 | 16215.5 | 0.0% | 89.6 | 2718/2892 | 14.2 |
 | independent | 7588 | 16 | 16/16 | 0 | **357.1** | 425.9 | 11496.5 | 0.0% | 83.7 | 5793/10395 | 14.1 |
@@ -387,7 +389,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`8`, mode=`balanced`, kv=`q8_0`, drafter=`auto`, ctx=`16384`, vram_max=`24.14 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 1854 | 1 | 2/2 | 0 | **56.7** | 85.7 | 549.1 | 0.0% | 13.3 | 3378/3647 | 15.1 |
 | independent | 2072 | 6 | 6/6 | 0 | **277.4** | 574.9 | 2819.6 | 0.0% | 65.0 | 3709/4334 | 15.7 |
@@ -404,7 +406,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`8`, mode=`balanced`, kv=`q8_0`, drafter=`auto`, ctx=`16384`, vram_max=`24.46 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | shared_prefix | 8809 | 6 | 6/6 | 0 | **78.5** | 573.8 | 2944.0 | 0.0% | 18.4 | 17222/17924 | 17.7 |
 | shared_prefix | 7212 | 16 | 16/16 | 0 | **87.9** | 220.9 | 2682.5 | 0.0% | 20.6 | 41990/42967 | 38.9 |
@@ -414,7 +416,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`8`, mode=`lossless`, kv=`f16`, drafter=`auto`, ctx=`16384`, vram_max=`24.34 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 1854 | 1 | 2/2 | 0 | **57.1** | 86.4 | 555.0 | 0.0% | 13.4 | 3341/3596 | 14.8 |
 | independent | 2072 | 6 | 6/6 | 0 | **271.7** | 555.5 | 2846.8 | 0.0% | 63.7 | 3671/4279 | 14.6 |
@@ -431,7 +433,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`8`, mode=`lossless`, kv=`f16`, drafter=`auto`, ctx=`16384`, vram_max=`25.00 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | shared_prefix | 8809 | 6 | 6/6 | 0 | **82.8** | 582.4 | 3098.0 | 0.0% | 19.4 | 16269/16992 | 17.3 |
 | shared_prefix | 7212 | 16 | 16/16 | 0 | **92.1** | 239.0 | 2812.1 | 0.0% | 21.6 | 39963/40977 | 40.1 |
@@ -441,7 +443,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`8`, mode=`speed`, kv=`q8_0`, drafter=`auto`, ctx=`16384`, vram_max=`24.14 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | independent | 1854 | 1 | 2/2 | 0 | **56.7** | 85.8 | 549.5 | 0.0% | 13.3 | 3375/3641 | 15.1 |
 | independent | 2072 | 6 | 6/6 | 0 | **277.2** | 574.8 | 2827.9 | 0.0% | 65.0 | 3685/4325 | 15.4 |
@@ -458,7 +460,7 @@ Top GPU idle gaps:
 - topo=`6x1`, slots=`8`, mode=`speed`, kv=`q8_0`, drafter=`auto`, ctx=`16384`, vram_max=`24.46 GiB`, faults=`0`
 - env: `{'B70_PLE_CACHE_ROWS': '32768', 'B70_HOST_CACHE_MB': '128', 'B70_WIDE_SLOT_CTX': '16384'}`
 
-| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Tasks/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
+| Workload | Prompt Avg | C | OK/Tot | Err | Agg Out | Steady Dec | Agg Prefill | Hit % | Completed requests/min | TTFT p50/p95 (ms) | ITL p95 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | shared_prefix | 8809 | 6 | 6/6 | 0 | **78.4** | 555.5 | 2940.0 | 0.0% | 18.4 | 17290/17934 | 17.9 |
 | shared_prefix | 7212 | 16 | 16/16 | 0 | **88.1** | 219.5 | 2672.4 | 0.0% | 20.6 | 42056/42868 | 39.8 |

@@ -18,15 +18,17 @@
 
 ## Executive Before-vs-After Headline Table (W25A → W25C → W25F)
 
+Earlier results are shown only for the same workload, prompt bucket, concurrency and topology. Wave 25C’s 16-slot baseline ran in Lossless; comparisons against Wave 25F Balanced or Speed also change quality mode and are not isolated kernel gains. See the [Wave 25C per-cell table](code-swarm-wave25c.md) for earlier independent-prompt runs without a matching shared-prefix cell.
+
 | Config | Cell (wl / prompt / C) | Out tok/s (W25A → W25C → W25F) | vs W25A | vs W25C | Steady W25F | Prefill (W25C → W25F) | Hit % (W25C → W25F) | TTFT p50 ms (W25C → W25F) | VRAM GiB | Err |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `inkling2_6x1_s16_speed_2k` | `shared_prefix / 2K / C=96` | 148.5 → 587.7 → **946.0** | **6.37×** | **+61.0%** | 1562.2 | 6,420.8 → **13,307.5** | 0.0% → **38.4%** | 27,556 → **13,107** | 28.90 | 0 |
-| `inkling2_6x1_s16_balanced_2k` | `shared_prefix / 2K / C=96` | 148.5 → 587.7 → **873.2** | **5.88×** | **+48.6%** | 1431.7 | 6,420.8 → **11,783.8** | 0.0% → **33.7%** | 27,556 → **14,288** | 28.90 | 0 |
+| `inkling2_6x1_s16_speed_2k` | `shared_prefix / 2K / C=96` | n/a → 587.7 → **946.0** | n/a | **+61.0%** | 1562.2 | 6,420.8 → **13,307.5** | 0.0% → **38.4%** | 27,556 → **13,107** | 28.90 | 0 |
+| `inkling2_6x1_s16_balanced_2k` | `shared_prefix / 2K / C=96` | n/a → 587.7 → **873.2** | n/a | **+48.6%** | 1431.7 | 6,420.8 → **11,783.8** | 0.0% → **33.7%** | 27,556 → **14,288** | 28.90 | 0 |
 | `inkling2_6x1_s16_balanced_2k` | `independent / 2K / C=96` | 148.5 → 544.8 → **774.7** | **5.22×** | **+42.2%** | 1407.1 | 6,331.2 → **9,916.1** | 0.0% → **0.0%** | 30,283 → **19,495** | 28.90 | 0 |
-| `inkling2_6x1_s16_lossless_2k` | `shared_prefix / 2K / C=96` | 148.5 → 587.7 → **680.9** | **4.59×** | **+15.9%** | 1161.8 | 6,420.8 → **8,769.5** | 0.0% → **33.7%** | 27,556 → **19,083** | 30.07 | 0 |
-| `inkling2_6x1_s16_balanced_8k` | `shared_prefix / 8K / C=48` | n/a → 149.3 → **285.4** | n/a | **+91.2%** | 645.5 | 6,088.6 → **12,398.3** | 0.0% → **29.1%** | 67,441 → **28,920** | 28.90 | 0 |
-| `inkling2_6x1_s16_lossless_8k` | `shared_prefix / 8K / C=48` | n/a → 149.3 → **220.0** | n/a | **+47.4%** | 513.3 | 6,088.6 → **9,360.8** | 0.0% → **30.9%** | 67,441 → **35,799** | 30.07 | 0 |
-| `inkling2_6x1_s8_balanced_2k` | `shared_prefix / 2K / C=48` | 128.2 → 486.9 → **784.5** | **6.12×** | **+61.1%** | 1252.3 | 6,262.4 → **11,913.5** | 0.0% → **31.8%** | 15,492 → **7,234** | 23.41 | 0 |
+| `inkling2_6x1_s16_lossless_2k` | `shared_prefix / 2K / C=96` | n/a → 587.7 → **680.9** | n/a | **+15.9%** | 1161.8 | 6,420.8 → **8,769.5** | 0.0% → **33.7%** | 27,556 → **19,083** | 30.07 | 0 |
+| `inkling2_6x1_s16_balanced_8k` | `shared_prefix / 8K / C=48` | n/a → n/a → **285.4** | n/a | n/a | 645.5 | n/a → **12,398.3** | n/a → **29.1%** | n/a → **28,920** | 28.90 | 0 |
+| `inkling2_6x1_s16_lossless_8k` | `shared_prefix / 8K / C=48` | n/a → n/a → **220.0** | n/a | n/a | 513.3 | n/a → **9,360.8** | n/a → **30.9%** | n/a → **35,799** | 30.07 | 0 |
+| `inkling2_6x1_s8_balanced_2k` | `shared_prefix / 2K / C=48` | n/a → n/a → **784.5** | n/a | n/a | 1252.3 | n/a → **11,913.5** | n/a → **31.8%** | n/a → **7,234** | 23.41 | 0 |
 
 ## Card-0 `B70_PROF=1` Profile (`s16 ctx=16384`, 2,048-tok Prompt + 16×16 Decode)
 
