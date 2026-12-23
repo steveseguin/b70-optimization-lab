@@ -367,6 +367,283 @@ class SummarizePairedArmsTests(unittest.TestCase):
         })
 
 
+class _ByteTokenCodec:
+    """Reversible byte-chunk token codec so single tokens can split UTF-8."""
+
+    def __init__(self, chunks):
+        self.chunks = [c.encode("utf-8") if isinstance(c, str) else c for c in chunks]
+        self.to_id = {}
+        for i, ch in enumerate(self.chunks):
+            self.to_id.setdefault(ch, i)
+        self.eos_id = len(self.chunks) + 999
+
+    def id_of(self, chunk):
+        key = chunk.encode("utf-8") if isinstance(chunk, str) else chunk
+        return self.to_id[key]
+
+    def decode(self, ids):
+        return b"".join(self.chunks[i] for i in ids).decode("utf-8")
+
+
+class _MockServeEngine:
+    """CPU stand-in mirroring b70_engine.cpp F / WC / G token semantics.
+
+    `continuation` is the model's scripted next-token sequence. prefill()
+    returns the first continuation token as pending_tok without consuming it
+    into a separate feed reply list; G() then emits pending_tok itself first.
+    """
+
+    def __init__(self, codec, continuation, eos_id, max_ctx=32768):
+        self.codec = codec
+        self.continuation = list(continuation)
+        self.eos_id = eos_id
+        self.max_ctx = max_ctx
+        self.pending_tok = -1
+        self.cur_pos = 0
+
+    def handle_f(self, prompt_ids):
+        self.cur_pos += len(prompt_ids)
+        self.pending_tok = self.continuation[0] if self.continuation else -1
+        return f"@@FED {len(prompt_ids)} {self.pending_tok} 1.00 restored=0 eval={len(prompt_ids)} restore_ms=0.00"
+
+    def handle_wc(self, slot, pos0, compute_logits, prompt_ids):
+        n = len(prompt_ids)
+        nxt = -1
+        if compute_logits:
+            nxt = self.continuation[0] if self.continuation else -1
+        if slot == 0:
+            self.cur_pos = pos0 + n
+            self.pending_tok = nxt
+        return f"@@WCOK {nxt} 0.50"
+
+    def handle_g(self, max_gen, stops=()):
+        stop_set = set(stops) | {self.eos_id}
+        lines = []
+        gen_n = 0
+        cur = self.pending_tok
+        self.pending_tok = -1
+        script = list(self.continuation)
+        idx = 0
+        if max_gen >= 1 and cur >= 0:
+            if cur in stop_set:
+                lines.append(f"@@EOS {cur}")
+                cur = -1
+            else:
+                lines.append(f"@@TOK {cur}")
+                gen_n += 1
+                idx = 1
+        while gen_n < max_gen and cur >= 0 and self.cur_pos < self.max_ctx and idx < len(script):
+            t = script[idx]
+            idx += 1
+            if t in stop_set:
+                lines.append(f"@@EOS {t}")
+                break
+            lines.append(f"@@TOK {t}")
+            gen_n += 1
+            cur = t
+        lines.append(f"@@DONE {gen_n} 1.25")
+        return lines
+
+
+def _drive_mock_generation(mode, continuation, max_gen=96, eos_id=151645):
+    codec = _ByteTokenCodec(continuation)
+    prompt_ids = [7001, 7002, 7003]
+    continuation_ids = list(range(len(continuation)))
+    eng = _MockServeEngine(codec, continuation_ids, eos_id)
+    if mode == "flat":
+        fed = eng.handle_f(prompt_ids)
+        first_tok = int(fed.split()[2])  # @@FED <count> <next> <ms> ...
+    elif mode == "wc":
+        wcok = eng.handle_wc(0, 0, 1, prompt_ids)
+        first_tok = int(wcok.split()[1])  # @@WCOK <next> <ms>
+    else:
+        raise ValueError(mode)
+    g_lines = eng.handle_g(max_gen)
+    native_tok_lines = [ln for ln in g_lines if ln.startswith("@@TOK ")]
+    gen_ids = gate.parse_g_transcript(g_lines, mode=mode, first_tok=first_tok)
+    assert gen_ids == [int(ln.split()[1]) for ln in native_tok_lines]
+    return gen_ids, first_tok, codec
+
+
+class TokenAssemblyContractTests(unittest.TestCase):
+    def test_first_token_brace_quote_flat_and_wc_exact_once(self):
+        # First token is literally '{"' (single token) or split '{' + '"'.
+        for chunks in (
+            ['{"', 'record_id": 8821, "owner": "alex", "region": "us-west"}'],
+            ['{', '"', 'record_id": 8821, "owner": "alex", "region": "us-west"}'],
+            ['{"', 'record_id": ', '8821, ', '"owner": ', '"alex", ', '"region": "us-west"}'],
+        ):
+            full = "".join(chunks)
+            for mode in ("flat", "wc"):
+                with self.subTest(mode=mode, chunks=chunks):
+                    gen_ids, first_tok, codec = _drive_mock_generation(mode, chunks)
+                    # Native G stream already starts with first_tok; no prepend/dedup.
+                    self.assertEqual(first_tok, codec.id_of(chunks[0]))
+                    self.assertEqual(gen_ids[0], first_tok)
+                    self.assertEqual(gen_ids, list(range(len(chunks))))
+                    text = codec.decode(gen_ids)
+                    self.assertEqual(text, full)
+                    self.assertFalse(text.startswith('{"{"'))
+                    r = gate.validate_json_answer(text, EXPECTED, retrieval_needles=NEEDLES)
+                    self.assertTrue(r["strict_pass"], r)
+                    self.assertEqual(r["final_content"], full)
+
+                    # Historical Wave-26U bug ([nt] + G 96) reproduces doubled first token and fails gate.
+                    buggy_text = codec.decode([first_tok] + gen_ids)
+                    self.assertTrue(buggy_text.startswith(chunks[0] + chunks[0]))
+                    rb = gate.validate_json_answer(buggy_text, EXPECTED, retrieval_needles=NEEDLES)
+                    self.assertFalse(rb["strict_pass"])
+                    self.assertEqual(rb["error_class"], "json_parse")
+                    self.assertTrue(rb["retrieval_pass"])
+
+    def test_split_utf8_and_json_prefix_across_tokens(self):
+        # Rocket emoji U+1F680 is 4 UTF-8 bytes split across 3 separate tokens.
+        # Each partial token alone is invalid UTF-8, proving byte-level concat first.
+        chunks = [
+            b'{"', b'owner": "', b'\xf0\x9f', b'\x9a', b'\x80',
+            b'", "record_id": 88', b'21, "region": "us-west"}',
+        ]
+        expected = {"record_id": 8821, "owner": "🚀", "region": "us-west"}
+        cont_ids = list(range(len(chunks)))
+        prompt_ids = [10, 20]
+        for mode in ("flat", "wc"):
+            with self.subTest(mode=mode):
+                eng = _MockServeEngine(None, cont_ids, 151645)
+                if mode == "flat":
+                    first_tok = int(eng.handle_f(prompt_ids).split()[2])
+                else:
+                    first_tok = int(eng.handle_wc(0, 0, 1, prompt_ids).split()[1])
+                g_lines = eng.handle_g(96)
+                gen_ids = gate.parse_g_transcript(g_lines, mode=mode, first_tok=first_tok)
+                self.assertEqual(gen_ids, cont_ids)
+                self.assertEqual(gen_ids[0], 0)  # first token is b'{"'
+                raw_bytes = b"".join(chunks[i] for i in gen_ids)
+                text = raw_bytes.decode("utf-8")
+                self.assertEqual(text, '{"owner": "🚀", "record_id": 8821, "region": "us-west"}')
+                r = gate.validate_json_answer(text, expected, retrieval_needles=("8821", "🚀", "us-west"))
+                self.assertTrue(r["strict_pass"], r)
+
+    def test_general_non_json_text_and_genuine_repeats_not_deduped(self):
+        chunks = ["The", " answer", " is", " 42", ".\n"]
+        for mode in ("flat", "wc"):
+            gen_ids, first_tok, codec = _drive_mock_generation(mode, chunks)
+            self.assertEqual(gen_ids, [0, 1, 2, 3, 4])
+            self.assertEqual(codec.decode(gen_ids), "The answer is 42.\n")
+
+        # Model genuinely emits the opening token twice in its native G stream:
+        # assembly (and parse_g_transcript) must NOT silently strip or deduplicate it,
+        # and the strict JSON evaluator must NOT repair it either.
+        dup_chunks = ['{"', '{"', 'record_id": 8821, "owner": "alex", "region": "us-west"}']
+        for mode in ("flat", "wc"):
+            gen_ids, first_tok, codec = _drive_mock_generation(mode, dup_chunks)
+            self.assertEqual(gen_ids, [0, 1, 2])
+            self.assertEqual(gate.assemble_generated_tokens([0, 0, 1, 2], mode=mode, first_tok=0), [0, 0, 1, 2])
+            dup_text = codec.decode(gen_ids)
+            r = gate.validate_json_answer(dup_text, EXPECTED, retrieval_needles=NEEDLES)
+            self.assertFalse(r["strict_pass"])
+            self.assertEqual(r["error_class"], "json_parse")
+
+    def test_exact_final_suffix_hash_stays_unnormalized(self):
+        # Trailing/leading whitespace and think prefix must not be normalized (#620).
+        chunks = [gate._THINK_OPEN + "plan" + gate._THINK_CLOSE + "\n", '{"',
+                  'record_id": 8821, "owner": "alex", "region": "us-west"}', "\n"]
+        for mode in ("flat", "wc"):
+            gen_ids, first_tok, codec = _drive_mock_generation(mode, chunks)
+            text = codec.decode(gen_ids)
+            r = gate.validate_json_answer(text, EXPECTED, retrieval_needles=NEEDLES)
+            expected_final = "\n" + VALID_RAW + "\n"
+            self.assertTrue(r["strict_pass"])
+            self.assertEqual(r["final_content"], expected_final)
+            expected_hash = hashlib.sha256(expected_final.encode("utf-8")).hexdigest()
+            self.assertEqual(r["content_sha256"], expected_hash)
+            self.assertEqual(r["raw_sha256"], hashlib.sha256(text.encode("utf-8")).hexdigest())
+
+    def test_prepend_and_mismatch_protocol_violations_raise(self):
+        for mode in ("flat", "wc"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, "prepending first_tok"):
+                    gate.assemble_generated_tokens([5, 6], mode=mode, first_tok=5, prepend_first_tok=True)
+                with self.assertRaisesRegex(ValueError, "does not match gen_ids\\[0\\]"):
+                    gate.assemble_generated_tokens([6, 5], mode=mode, first_tok=5)
+                with self.assertRaisesRegex(ValueError, "no pending prediction"):
+                    gate.assemble_generated_tokens([5], mode=mode, first_tok=-1)
+                self.assertEqual(gate.assemble_generated_tokens([], mode=mode, first_tok=-1), [])
+                # Empty gen_ids with valid first_tok is immediate EOS / G 0 (no @@TOK).
+                self.assertEqual(gate.assemble_generated_tokens([], mode=mode, first_tok=5), [])
+                with self.assertRaises(ValueError):
+                    gate.assemble_generated_tokens([-1], mode=mode, first_tok=-1)
+                with self.assertRaises(ValueError):
+                    gate.assemble_generated_tokens([True], mode=mode)
+                with self.assertRaises(ValueError):
+                    gate.assemble_generated_tokens([5], mode=mode, first_tok=True)
+        with self.assertRaisesRegex(ValueError, "mode must be"):
+            gate.assemble_generated_tokens([5], mode="chat", first_tok=5)
+
+    def test_mocked_wcok_without_logits_and_immediate_eos(self):
+        # WC with compute_logits=0 returns @@WCOK -1 and sets pending_tok=-1 on slot 0.
+        eng = _MockServeEngine(None, [101, 102], eos_id=99)
+        wcok = eng.handle_wc(0, 0, 0, [1, 2, 3])
+        self.assertEqual(wcok, "@@WCOK -1 0.50")
+        first_tok = int(wcok.split()[1])
+        self.assertEqual(gate.parse_g_transcript(eng.handle_g(96), mode="wc", first_tok=first_tok), [])
+        # Slot 1 WC must not pretend to populate slot-0 pending_tok.
+        wcok_s1 = eng.handle_wc(1, 0, 1, [4, 5])
+        self.assertEqual(wcok_s1, "@@WCOK 101 0.50")
+        self.assertEqual(eng.pending_tok, -1)
+        self.assertEqual(gate.parse_g_transcript(eng.handle_g(96), mode="wc", first_tok=-1), [])
+
+        # G 0 via mock serve engine + parse_g_transcript emits zero @@TOK lines.
+        eng_g0 = _MockServeEngine(None, [101, 102], eos_id=99)
+        fed_g0 = eng_g0.handle_f([1, 2])
+        self.assertEqual(
+            gate.parse_g_transcript(eng_g0.handle_g(0), mode="flat", first_tok=int(fed_g0.split()[2])),
+            [],
+        )
+
+        # Immediate EOS as pending_tok -> @@EOS line (not @@TOK), @@DONE 0.
+        eng_eos = _MockServeEngine(None, [99, 102], eos_id=99)
+        fed = eng_eos.handle_f([1, 2])
+        first_tok = int(fed.split()[2])
+        self.assertEqual(first_tok, 99)
+        g_lines = eng_eos.handle_g(96)
+        self.assertIn("@@EOS 99", g_lines)
+        self.assertNotIn("@@TOK 99", g_lines)
+        self.assertEqual(
+            gate.parse_g_transcript(g_lines, mode="flat", first_tok=first_tok), [])
+        # Mismatched immediate @@EOS vs first_tok (including first_tok=-1) must raise.
+        for bad_first in (5, -1):
+            with self.subTest(bad_first=bad_first):
+                with self.assertRaisesRegex(ValueError, "immediate @@EOS id 99"):
+                    gate.parse_g_transcript(
+                        ["@@EOS 99\n", "@@DONE 0 1.00\n"], mode="flat", first_tok=bad_first
+                    )
+
+    def test_parse_g_transcript_rejects_malformed_streams(self):
+        bad_transcripts = [
+            (["@@TOK 5\n", "@@DONE 2 1.00\n"], "reports 2"),
+            (["@@TOK 5\n"], "before @@DONE"),
+            (["@@TOK 5\n", "@@ERR failed G: boom\n"], "engine error"),
+            (["@@EOS 9\n", "@@TOK 5\n", "@@DONE 1 1.0\n"], "after @@EOS"),
+            (["@@TOK -3\n", "@@DONE 1 1.0\n"], "negative @@TOK"),
+            (["@@TOK +5\n", "@@DONE 1 1.0\n"], "non-integer @@TOK"),
+            (["@@TOK 1_0\n", "@@DONE 1 1.0\n"], "non-integer @@TOK"),
+            (["@@EOS -1\n", "@@DONE 0 1.0\n"], "non-integer or negative @@EOS"),
+            (["@@TOK 5\n", "@@DONE 1 nan\n"], "elapsed_ms"),
+            (["@@TOK 5\n", "@@DONE 1 -0.5\n"], "elapsed_ms"),
+            (["@@TOK 5\n", "@@DONE 1 1.0\n", "@@TOK 6\n"], "after @@DONE"),
+            (["@@FED 3 5 1.0\n", "@@TOK 5\n", "@@DONE 1 1.0\n"], "unexpected protocol"),
+            (["@@TOK abc\n", "@@DONE 1 1.0\n"], "non-integer @@TOK"),
+        ]
+        for lines, msg in bad_transcripts:
+            with self.subTest(lines=lines):
+                with self.assertRaisesRegex(ValueError, msg):
+                    gate.parse_g_transcript(lines, mode="flat", first_tok=5)
+        # Valid CRLF / blank line handling with G2-style DONE suffix (flat-only) and EOS tail.
+        ok = ["@@TOK 5\r\n", "@@TOK 6\r\n", "@@EOS 99\r\n", "\r\n",
+              "@@DONE 2 1.00 json_complete=1\r\n"]
+        self.assertEqual(gate.parse_g_transcript(ok, mode="flat", first_tok=5), [5, 6])
+
+
 class ImportFormsTests(unittest.TestCase):
     def test_package_and_path_import_forms(self):
         self.assertTrue(hasattr(gate, "validate_json_answer"))
@@ -384,6 +661,8 @@ class ImportFormsTests(unittest.TestCase):
             sys.path.insert(0, repo_root)
         pkg_mod = importlib.import_module("arcane.benchmarks.prefill_quality_gate")
         self.assertTrue(pkg_mod.validate_json_answer(VALID_RAW, EXPECTED)["strict_pass"])
+        self.assertTrue(hasattr(pkg_mod, "assemble_generated_tokens"))
+        self.assertTrue(hasattr(pkg_mod, "parse_g_transcript"))
 
 
 if __name__ == "__main__":

@@ -1819,6 +1819,8 @@ public:
     // Wave-26F: the same for the fused XeBit4 experts. 0 restores launch_moe_ffn_xebit4_xmx.
     const bool xebit4_prefill_fast_on = env_flag("B70_QWEN4_XEBIT4_PREFILL_FAST", true) && env_flag("B70_XMX_PREFILL", true) &&
                                         env_flag("B70_MOE_XMX", true);
+    // Wave-26Y: KqPlan (Wave-26U) also groups the routes of those tiles. Same results, bit for bit. 0 restores launch_moe_group_plan.
+    const bool xebit4_plan_v2 = env_flag("B70_QWEN4_XB_PLAN_V2", true);
 #endif
     const bool wide_qsa_splitk = env_flag("B70_QWEN4_WIDE_QSA_SPLITK", true);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
@@ -9928,7 +9930,9 @@ private:
                         MoeGroupPlan plan;
                         {
                             ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
-                            plan = xw::launch_xb_pf_gate_up(q, args);
+                            plan = xebit4_plan_v2 && !::b70::verify_mode_on() && xw::KqBufs::fits(eff_top_k)
+                                ? xw::launch_xb_pf_gate_up(q, args, [&](const MoeGroupPlan& p) { xw::launch_kq_pf_plan(q, args.ids, p, M, eff_top_k); })
+                                : xw::launch_xb_pf_gate_up(q, args);
                         }
                         ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
                         xw::launch_xb_pf_down(q, args, plan);

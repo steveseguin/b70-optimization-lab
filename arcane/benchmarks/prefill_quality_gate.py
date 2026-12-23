@@ -5,7 +5,9 @@ Scores strict parse/schema/value compliance separately from loose retrieval
 (field/needle presence) and final-content hashing. Pure stdlib, CPU only, and
 never executes model output. Fences are rejected unless the caller explicitly
 sets ``allow_single_fence=True`` for a prompt that sanctions a single Markdown
-fence.
+fence. Token assembly for ``b70_engine --serve`` prefill/generation replies is
+pinned separately in ``assemble_generated_tokens`` and ``parse_g_transcript``
+(#627).
 """
 from __future__ import annotations
 
@@ -13,7 +15,7 @@ import hashlib
 import json
 import math
 import re
-from typing import Sequence
+from typing import Iterable, Sequence
 
 if __package__:
     from .qualify_wide_tasks import reject_constant, unique_object
@@ -236,3 +238,149 @@ def summarize_paired_arms(cases: Sequence[dict]) -> dict:
         })
     summary["per_case"] = per_case
     return summary
+
+
+def assemble_generated_tokens(gen_ids: Sequence[int], *, mode: str,
+                              first_tok: int | None = None,
+                              prepend_first_tok: bool = False) -> list[int]:
+    """Return the native ``G <n>`` token sequence without prepending or deduping.
+
+    Engine contract verified in ``arcane/tools/b70_engine.cpp`` (``F``, ``WC``
+    and ``G`` handlers):
+
+    - ``F <ids...>`` sets ``pending_tok = eng.prefill(toks)`` and replies
+      ``@@FED <count> <pending_tok> <ms> ...`` (``first_tok`` is field index 2).
+    - ``WC <slot> <pos0> <compute_logits> <tok,tok,...>`` replies
+      ``@@WCOK <next> <ms>`` (``first_tok`` is field index 1). Only ``slot == 0``
+      updates ``pending_tok`` (to ``next``); with ``compute_logits == 0``,
+      ``next`` is ``-1`` and ``pending_tok`` becomes ``-1`` on slot 0.
+    - ``G <n>`` on BOTH ``"flat"`` (``F`` -> ``G``) and ``"wc"`` (slot-0 ``WC``
+      with logits -> ``G``) consumes ``pending_tok`` as ``cur``. When
+      ``first_tok >= 0`` and ``max_gen >= 1``, ``G`` emits ``pending_tok`` itself
+      as the **first ``@@TOK``** (or ``@@EOS <pending_tok>`` instead if it is a
+      stop token, producing zero ``@@TOK`` lines and ``@@DONE 0``). With
+      ``first_tok == -1``, ``G`` emits zero ``@@TOK`` lines.
+
+    Therefore ``gen_ids`` (the native non-negative IDs from ``@@TOK`` lines)
+    already contains ``first_tok`` at ``gen_ids[0]`` whenever a non-stop first
+    token was generated. This helper returns ``list(gen_ids)`` unchanged in both
+    modes — never prepending ``first_tok`` and never stripping/deduping genuine
+    repeated tokens.
+
+    Raises ``ValueError`` on protocol violations instead of silently repairing:
+    ``prepend_first_tok=True`` (the Wave-26U ``nt`` prepend bug), ``mode`` not in
+    ``{"flat", "wc"}``, ``first_tok`` mismatching ``gen_ids[0]`` for non-empty
+    ``gen_ids``, non-empty ``gen_ids`` when ``first_tok == -1``, or invalid token
+    IDs. An empty ``gen_ids`` with ``first_tok >= 0`` is valid (immediate
+    ``@@EOS`` stop or ``G 0``).
+    """
+    if mode not in ("flat", "wc"):
+        raise ValueError(f"mode must be 'flat' or 'wc', got {mode!r}")
+    if prepend_first_tok:
+        raise ValueError(
+            "prepending first_tok is forbidden in both 'flat' and 'wc' modes: "
+            "G <n> already emits pending_tok (from @@FED/@@WCOK) as its first "
+            "@@TOK, so prepending duplicates it (#627)"
+        )
+    ids = list(gen_ids)
+    for tok in ids:
+        if isinstance(tok, bool) or not isinstance(tok, int) or tok < 0:
+            raise ValueError(
+                f"native @@TOK IDs must be non-negative ints (stop tokens use @@EOS), got {tok!r}"
+            )
+    if first_tok is None:
+        return ids
+    if isinstance(first_tok, bool) or not isinstance(first_tok, int) or first_tok < -1:
+        raise ValueError(f"first_tok must be None, -1, or a non-negative int, got {first_tok!r}")
+    if first_tok == -1:
+        if ids:
+            raise ValueError(
+                "first_tok is -1 (no pending prediction in @@FED/@@WCOK), so G emits "
+                f"no @@TOK tokens, but received {len(ids)} token IDs"
+            )
+        return ids
+    if ids and ids[0] != first_tok:
+        raise ValueError(
+            f"first_tok {first_tok} does not match gen_ids[0] {ids[0]} in {mode!r} mode: "
+            "G already emits pending_tok as the first @@TOK. Check for dropped tokens or "
+            "a corrupted stream; never strip/prepend tokens to repair output."
+        )
+    return ids
+
+
+def parse_g_transcript(lines: Iterable[str], *, mode: str,
+                       first_tok: int | None = None) -> list[int]:
+    """Parse one ``G`` reply from ``b70_engine --serve`` and return its token IDs.
+
+    Reads only the lines belonging to the ``G`` reply: zero or more
+    ``@@TOK <id>`` lines, optionally terminated by one ``@@EOS <id>`` line,
+    followed by ``@@DONE <gen_n> <ms> ...``. ``@@EOS`` IDs are stop tokens and
+    are never part of ``gen_ids`` (matching ``b70_engine.cpp`` and its ``gen_n``
+    counter). Returns ``assemble_generated_tokens`` applied to the collected
+    ``@@TOK`` IDs.
+
+    Raises ``ValueError`` on ``@@ERR``, missing ``@@DONE``, a ``@@DONE`` token
+    count that disagrees with the number of ``@@TOK`` lines, ``@@TOK`` after
+    ``@@EOS``, or any unrecognized non-empty line, so a truncated/failed stream
+    is never silently scored as model output.
+    """
+    tok_ids: list[int] = []
+    saw_eos = False
+    eos_id: int | None = None
+    saw_done = False
+    done_n: int | None = None
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if saw_done:
+            raise ValueError(f"unexpected line after @@DONE: {line!r}")
+        parts = line.split()
+        tag = parts[0]
+        if tag == "@@TOK":
+            if saw_eos:
+                raise ValueError(f"@@TOK emitted after @@EOS: {line!r}")
+            if len(parts) != 2:
+                raise ValueError(f"malformed @@TOK line: {line!r}")
+            if not parts[1].isascii() or not parts[1].isdigit():
+                if parts[1].startswith("-") and parts[1][1:].isascii() and parts[1][1:].isdigit():
+                    raise ValueError(f"negative @@TOK id: {line!r}")
+                raise ValueError(f"non-integer @@TOK id: {line!r}")
+            tok = int(parts[1])
+            tok_ids.append(tok)
+        elif tag == "@@EOS":
+            if saw_eos or len(parts) != 2:
+                raise ValueError(f"malformed or duplicate @@EOS line: {line!r}")
+            if not parts[1].isascii() or not parts[1].isdigit():
+                raise ValueError(f"non-integer or negative @@EOS id: {line!r}")
+            eos_id = int(parts[1])
+            saw_eos = True
+        elif tag == "@@DONE":
+            if len(parts) < 3:
+                raise ValueError(f"malformed @@DONE line: {line!r}")
+            if not parts[1].isascii() or not parts[1].isdigit():
+                raise ValueError(f"malformed @@DONE fields: {line!r}")
+            done_n = int(parts[1])
+            try:
+                elapsed_ms = float(parts[2])
+            except ValueError:
+                raise ValueError(f"malformed @@DONE fields: {line!r}") from None
+            if not math.isfinite(elapsed_ms) or elapsed_ms < 0:
+                raise ValueError(f"malformed @@DONE elapsed_ms: {line!r}")
+            saw_done = True
+        elif tag == "@@ERR":
+            raise ValueError(f"engine error during G generation: {line}")
+        else:
+            raise ValueError(f"unexpected protocol line in G transcript: {line!r}")
+    if not saw_done:
+        raise ValueError("G transcript ended before @@DONE")
+    if done_n != len(tok_ids):
+        raise ValueError(
+            f"@@DONE reports {done_n} tokens but transcript contains {len(tok_ids)} @@TOK lines"
+        )
+    if saw_eos and not tok_ids and first_tok is not None and eos_id != first_tok:
+        raise ValueError(
+            f"immediate @@EOS id {eos_id} does not match first_tok {first_tok} in {mode!r} mode: "
+            "b70_engine.cpp emits @@EOS <pending_tok> when stopping before the first @@TOK."
+        )
+    return assemble_generated_tokens(tok_ids, mode=mode, first_tok=first_tok)

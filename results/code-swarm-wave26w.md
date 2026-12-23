@@ -25,7 +25,19 @@
 
 ## 3. Card-0 (`0000:43:00.0`) Verification Suite (`B70_HOST_CACHE_MB=0`)
 - **Lossless `0-ULP` Parity (`--mode lossless --kv f16`):** **`3/3 EXACT=True`** (`q4g_flat`, `xeb_flat`, `q4g_wide_s16`).
-- **Paired Strict `#619` Quality Gate (`30` rows: `Q4G` & `XEB` × `18` chat-JSON + `12` code/math@384, `0` vs `1`):** `json strict 17->17/18` (`new_only_fail=1` markdown-fenced exact JSON on `xeb_flat_spd_q8/json_4k`, `legacy_only_fail=1` `"17"` string→int `17` fix on `q4g_flat_spd_q8/json_4k`), `exact_hash=13/18`, `coh_bad=0`.
+- **Paired Strict `#619` Quality Gate (`30` rows: `Q4G` & `XEB` × `18` chat-JSON + `12` code/math@384, `0` vs `1`):** `json strict 17->17/18` (`both_pass=16`, `new_only_fail=1`, `legacy_only_fail=1`, `both_fail=0`), `retrieval 18/18 -> 18/18`, `exact_hash=13/18`, `text same=0/12` (`coh_bad=0`).
+  - **Case-label reconciliation for `#630` (labels below corrected against retained `results/code-swarm-wave26w.json` — `card0_verify.quality.json_summary.per_case` and `rows`, which agree — without modifying that historical JSON):**
+
+    | Test | FP16 QKV off (`0`) | FP16 QKV on (`1`) | Exact hash | Aggregate role |
+    |---|---|---|---|---|
+    | `q4g_flat_spd_q8/json_4k` | pass | pass | same (`True`) | `both_pass` (**not** the legacy-only failure; this report previously mislabelled it here as a `"17"` string→integer fix) |
+    | `xeb_flat_spd_q8/json_4k` | pass | fail `json_parse` | different (`False`) | `new_only_fail=1` |
+    | `xeb_flat_spd_q8/json_8k` | fail `json_parse` | pass | different (`False`) | `legacy_only_fail=1` |
+
+  - **Unverified causes:** `code-swarm-wave26w.json` did not retain raw final text for these cases, so both the previous markdown-fence cause description and the `"17"` string-to-integer fix description are **unverified against the retained 26W raw JSON**. The retained receipt establishes only the pass/fail flags, `json_parse` error classes, and hash equality shown above.
+  - **Explicit metric distinction:** `18/18` retrieval gates pass in both arms; strict JSON passes `17/18` in both arms but the failing request changes (`new_only_fail=1` and `legacy_only_fail=1` are separate `xeb_flat_spd_q8` cases, not a tie on the same case); `13/18` JSON cases have exact final-content hashes (the 5 mismatches are the 2 failing rows above plus `q4g_flat_spd_q8/needle_8k_late`, `q4g_wc_bal_q8/needle_8k_late`, and `xeb_flat_spd_q8/needle_8k_late`); the `12` code/math text cases are `12/12` coherent (`coh_bad=0`) with `0/12` exact text hashes; and `3/3` separately tested Lossless controls (`card0_verify.parity`: `q4g_flat`, `xeb_flat`, `q4g_wide_s16`, `--mode lossless --kv f16`) remain `EXACT=True`.
+  - **Interpretation and fallback:** this is a non-Lossless FP16 QKV quality tradeoff in the default-enabled non-Lossless path — coherent output and passing retrieval do not imply exact or strictly JSON-valid output — **not** an across-the-board regression and **not** a Lossless failure (FP16 QKV is excluded from Lossless and `verify_mode_on()`). The `B70_QWEN4_GDN_QKV_FP16=0` fallback remains preserved for strict-output users; this is not a request to change global defaults before qualification.
+  - **Raw output retention going forward:** Wave-26X recorded raw failing text in `results/code-swarm-wave26x.md`, and starting with Wave-26Y full raw final outputs and token IDs are retained directly inside `results/code-swarm-wave26y.json`, so future label reconciliations do not depend on inference from error classes alone.
 
 ### 3.1 Uncached Warm-PLE `PROF=0` ABBA (`0→1→1→0` on `B70_QWEN4_GDN_QKV_FP16`, `--spec 0`, **`7/7` ATHs!**)
 | Cell | `L` | `OFF` ms (`tok/s`) | **`ON` ms (`tok/s`)** | Speedup | VRAM |

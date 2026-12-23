@@ -277,14 +277,16 @@ inline bool xb_pf_ok(const sycl::queue& q, const XbPfArgs& a) {
 }
 
 // Plan, rotation (unless reused), INT8 rows, gate, up, SwiGLU and the down-side rotation. The rotation of x stays in the pool.
-inline ::b70::MoeGroupPlan launch_xb_pf_gate_up(sycl::queue& q, const XbPfArgs& a) {
+// group(plan) launches the kernel that fills the plan.
+template<class Group>
+inline ::b70::MoeGroupPlan launch_xb_pf_gate_up(sycl::queue& q, const XbPfArgs& a, const Group& group) {
     if (!xb_pf_ok(q, a)) throw std::invalid_argument("xb_pf_gate_up preconditions");
     const int routes = a.rows * a.top_k;
     ::b70::MoeGroupPlan plan;
     plan.m_tile = kXbPfRows;
     float* unused = nullptr;
     ::b70::moe_scratch_pool().acquire(q, ::b70::moe_max_tiles_bound(routes, kXbPfRows, 0, 256), routes, 0, plan, unused);
-    ::b70::launch_moe_group_plan(q, a.ids, a.rows, a.top_k, 0, 256, kXbPfRows, plan);
+    group(plan);
     auto& pool = ::b70::xebit4_scratch_pool();
     const int padded = ::b70::xebit4_xmx_mpad(a.rows);
     const size_t need = size_t(padded) * 2048;
@@ -296,6 +298,11 @@ inline ::b70::MoeGroupPlan launch_xb_pf_gate_up(sycl::queue& q, const XbPfArgs& 
     const int8_t* signs = pool.get_signs(q, dn.had_seed, dn.had_k_global > 0 ? dn.had_k_global : 512) + dn.had_k_off;
     prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(plan.max_tiles) * 32, 32), XbPfGateUp(a.gate_up, a.xq, a.xs, signs, a.act, plan)));
     return plan;
+}
+inline ::b70::MoeGroupPlan launch_xb_pf_gate_up(sycl::queue& q, const XbPfArgs& a) {
+    return launch_xb_pf_gate_up(q, a, [&](const ::b70::MoeGroupPlan& p) {
+        ::b70::launch_moe_group_plan(q, a.ids, a.rows, a.top_k, 0, 256, kXbPfRows, p);
+    });
 }
 
 inline void launch_xb_pf_down(sycl::queue& q, const XbPfArgs& a, const ::b70::MoeGroupPlan& plan) {
