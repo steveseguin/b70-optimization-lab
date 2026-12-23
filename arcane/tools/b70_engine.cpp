@@ -17,7 +17,7 @@
 #include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "../include/runtime/dsv41_ep_p2p_policy.hpp"   // SYCL-free (Issue #505)
 #include "../src/models/model_factories.hpp"
-#include "../src/models/muse_glimmer_dflash_host.hpp"   // pure-CPU DFlash-2 GGUF admission (gguf.hpp already host-only)
+#include "../include/runtime/muse_glimmer_dflash_admission.hpp"
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "../src/models/qwen4_wide_cache_api.hpp"
 #include "../src/models/dsv41_wide_cache_api.hpp"
