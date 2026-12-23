@@ -268,14 +268,14 @@ class TestBenchCodeSwarm(unittest.TestCase):
         self.assertEqual([r["idx"] for r in trace], [0, 1, 2, 3, 4])
         self.assertEqual(trace[0], {
             "idx": 0, "replica": "0", "ok": True, "prompt_tokens": 100,
-            "cached_tokens": 50, "completion_tokens": 4, "start_offset_ms": 0,
+            "cached_tokens": 50, "completion_tokens": 4, "finish_reason": "length", "start_offset_ms": 0,
             "first_token_offset_ms": 500, "end_offset_ms": 2000,
         })
         self.assertEqual(trace[2]["replica"], "1")
         self.assertEqual(trace[2]["first_token_offset_ms"], 3000)
         self.assertEqual(trace[4], {
             "idx": 4, "replica": "unknown", "ok": False, "prompt_tokens": 0,
-            "cached_tokens": 0, "completion_tokens": 0, "start_offset_ms": 0,
+            "cached_tokens": 0, "completion_tokens": 0, "finish_reason": None, "start_offset_ms": 0,
             "first_token_offset_ms": None, "end_offset_ms": 8000,
         })
         for field in ("prompt_tokens", "cached_tokens", "completion_tokens"):
@@ -451,6 +451,79 @@ class TestBenchCodeSwarm(unittest.TestCase):
                                                   workload="independent", prompt_tokens_target=12, max_tokens=4)
                         self.assertEqual((cell["requests_ok"], cell["errors"], cell["completion_tokens_sum"]),
                                          (0, 1, 0))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_sse_request_receipts_keep_bounded_finish_reason(self) -> None:
+        class FinishHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            reason = "stop"
+            completion = 1
+
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                completion = type(self).completion
+                events = [
+                    {"choices": [{"delta": {"content": "token "}, "finish_reason": None}]}
+                    for _ in range(completion)
+                ]
+                events.append({"choices": [{"delta": {}, "finish_reason": type(self).reason}],
+                               "usage": {"prompt_tokens": 12, "completion_tokens": completion,
+                                         "total_tokens": 12 + completion}})
+                self.wfile.write(("".join(f"data: {json.dumps(e)}\n\n" for e in events)
+                                  + "data: [DONE]\n\n").encode("utf-8"))
+
+        arbitrary = "unexpected server string: " + "x" * 4096
+        cases = [
+            ("stop", 1, True, "stop"),
+            ("length", 4, True, "length"),
+            ("tool_calls", 2, True, "tool_calls"),
+            ("content_filter", 2, True, "content_filter"),
+            ("function_call", 2, True, "function_call"),
+            ("error", 3, False, "error"),
+            (None, 1, False, None),
+            ("", 1, False, None),
+            (arbitrary, 2, True, "other"),
+        ]
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), FinishHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            results = []
+            for idx, (reason, completion, ok, expected) in enumerate(cases):
+                with self.subTest(reason=expected):
+                    FinishHandler.reason = reason
+                    FinishHandler.completion = completion
+                    row = bcs.run_streaming_request(
+                        base_url=f"http://127.0.0.1:{srv.server_address[1]}",
+                        model_name="mock-model", idx=idx,
+                        messages=[{"role": "user", "content": "test"}],
+                        max_tokens=4, temperature=0.0, reasoning_effort="off", timeout_s=3.0)
+                    results.append(row)
+                    self.assertEqual(row.ok, ok, row.error)
+                    cell = bcs.summarize_cell([row], wall_s=2.0, concurrency=1,
+                                              workload="independent", prompt_tokens_target=12, max_tokens=4)
+                    trace = cell["request_timing"][0]
+                    self.assertEqual(trace["finish_reason"], expected)
+                    self.assertNotIn(arbitrary, json.dumps(trace))
+                    self.assertEqual(trace["completion_tokens"], completion if ok else 0)
+                    self.assertEqual((cell["requests_ok"], cell["errors"], cell["completion_tokens_sum"]),
+                                     (int(ok), int(not ok), completion if ok else 0))
+            cell = bcs.summarize_cell(results, wall_s=2.0, concurrency=1,
+                                      workload="independent", prompt_tokens_target=12, max_tokens=4)
+            self.assertEqual([r["finish_reason"] for r in cell["request_timing"]],
+                             [case[3] for case in cases])
+            self.assertEqual((cell["requests_ok"], cell["errors"], cell["completion_tokens_sum"],
+                              cell["agg_output_tok_s"]), (6, 3, 13, 6.5))
         finally:
             srv.shutdown()
             srv.server_close()

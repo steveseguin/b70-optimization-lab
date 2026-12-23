@@ -982,6 +982,13 @@ def summarize_cell(
             "prompt_tokens": r.prompt_tokens if r.ok else 0,
             "cached_tokens": min(r.cached_tokens, r.prompt_tokens) if r.ok else 0,
             "completion_tokens": r.completion_tokens if r.ok else 0,
+            # Preserve protocol termination as bounded diagnostic evidence,
+            # never arbitrary server-provided strings or inferred EOS.
+            "finish_reason": (
+                None if not r.finish_reason else r.finish_reason
+                if r.finish_reason in ("stop", "length", "tool_calls", "content_filter", "function_call", "error")
+                else "other"
+            ),
             "start_offset_ms": round((r.start_t - origin) * 1000, 2),
             "first_token_offset_ms": round((r.first_tok_t - origin) * 1000, 2) if r.first_tok_t is not None else None,
             "end_offset_ms": round((r.end_t - origin) * 1000, 2),
