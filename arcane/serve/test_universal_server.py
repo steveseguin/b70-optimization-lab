@@ -1425,7 +1425,8 @@ class WideMaskAndChunkTest(unittest.TestCase):
 
     def scheduler(self, worker, env=None):
         with patch.dict(os.environ, {"B70_WIDE_PACK_SLOTS": "0", **(env or {})}):
-            for key in ("B70_WIDE_MAX_LEADER_STREAK", "B70_WIDE_PREFILL_CHUNK"):
+            for key in ("B70_WIDE_MAX_LEADER_STREAK", "B70_WIDE_PREFILL_CHUNK",
+                        "B70_WIDE_PREFILL_BURST_CHUNK"):
                 if key not in (env or {}):
                     os.environ.pop(key, None)
             sched = server.ContinuousBatchScheduler(worker)
@@ -1695,6 +1696,102 @@ class WideMaskAndChunkTest(unittest.TestCase):
 
     def test_wide_cache_late_peers_elect_leader_before_revisiting_checked_slots(self):
         self.check_late_peers({}, 512)
+
+    def test_burst_chunk_qwen4exp_optin_decoder_drop_and_cancel_ignore(self):
+        worker = WidePipe(mtp=0, ctx=32768, caps="wide_mask=1 slot_chunk=1")
+        worker.arch = "qwen4exp"
+        decoder = server._BatchRequest([1, 2], 50, set(), slot=1)
+        decoder.phase = "decode"
+
+        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_BURST_CHUNK": "1024"})
+        sched.close()
+        self.assertEqual(sched._prefill_chunk, 512)
+        self.assertEqual(sched._prefill_burst_chunk, 1024)
+        self.assertEqual(sched.stats()["wide_prefill_burst_chunk"], 1024)
+
+        req = server._BatchRequest(list(range(20000)), 100, set(), slot=0, wr_checked=True)
+        with sched._cond:
+            sched._active[1] = decoder
+        # An active prefill slot (not decoding) still permits burst chunks.
+        decoder.phase = "prefill"
+        sched._chunk_step(req)
+        decoder.phase = "decode"
+        sched._chunk_step(req)
+        # Cancelled decode slot is ignored -> burst resumes.
+        decoder.cancel_event.set()
+        sched._chunk_step(req)
+        # Uncancelled decode slot drops back to the base 512 chunk.
+        decoder.cancel_event.clear()
+        sched._chunk_step(req)
+        wc = [p for cmd, p in worker.commands if cmd == "WC"]
+        self.assertEqual([(p[1], len(p[3])) for p in wc],
+                         [(0, 1024), (1024, 512), (1536, 1024), (2560, 512)])
+        self.assertEqual(sched.stats()["wide_prefill_chunk"], 512)
+        self.assertEqual(sched.stats()["wide_prefill_burst_chunk"], 1024)
+
+    def test_burst_chunk_lcp_target_precedence(self):
+        worker = WidePipe(mtp=0, ctx=32768, caps="wide_mask=1 slot_chunk=1")
+        worker.arch = "qwen4exp"
+        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_BURST_CHUNK": "1024"})
+        sched.close()
+        req = server._BatchRequest(list(range(20000)), 100, set(), slot=0, wr_checked=True)
+        req.lcp_target = 700
+        sched._chunk_step(req)
+        self.assertEqual(req.pos, 700)
+        self.assertEqual(req.lcp_target, 700)
+        wc = [p for cmd, p in worker.commands if cmd == "WC"]
+        self.assertEqual([(p[1], len(p[3])) for p in wc], [(0, 700)])
+
+    def test_burst_chunk_env_overrides_fallbacks_and_arch_defaults(self):
+        cases = (
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {}, 512, 512, 512),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 512, 1024, 1024),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "512"}, 512, 512, 512),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "", "B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 512, 1024, 1024),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "   ", "B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 512, 1024, 1024),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "bad", "B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 512, 1024, 1024),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": ""}, 512, 512, 512),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "256", "B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 256, 1024, 1024),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "256", "B70_WIDE_PREFILL_BURST_CHUNK": "bad"}, 256, 256, 256),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "0"}, 512, 512, 512),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "-4"}, 512, 512, 512),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "511"}, 512, 512, 512),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "bad"}, 512, 512, 512),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": ""}, 512, 512, 512),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "2048"}, 512, 2048, 2048),
+            ("qwen4exp", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_CHUNK": "0"}, 0, 0, 0),
+            ("qwen4exp", "wide_mask=1 slot_chunk=0", {}, 0, 0, 0),
+            ("deepseek41", "wide_mask=1 slot_chunk=1", {}, 512, 512, 512),
+            ("deepseek41", "wide_mask=1 slot_chunk=1", {"B70_WIDE_PREFILL_BURST_CHUNK": "1024"}, 512, 1024, 1024),
+            ("inkling2", "wide_mask=1 slot_chunk=1", {}, 256, 256, 256),
+            ("gemma4", "wide_mask=1 slot_chunk=1", {}, 256, 256, 256),
+        )
+        for arch, caps, env, chunk, burst, expected_step in cases:
+            with self.subTest(arch=arch, env=env):
+                worker = WidePipe(mtp=0, ctx=32768, caps=caps)
+                worker.arch = arch
+                sched = self.scheduler(worker, env)
+                self.assertEqual(sched._prefill_chunk, chunk)
+                self.assertEqual(sched.stats()["wide_prefill_chunk"], chunk)
+                self.assertEqual(sched.stats()["wide_prefill_burst_chunk"], burst)
+                if chunk <= 0:
+                    sched.close()
+                    continue
+                sched.close()
+                req = server._BatchRequest(list(range(20000)), 100, set(), slot=0, wr_checked=True)
+                sched._chunk_step(req)
+                wc = [p for cmd, p in worker.commands if cmd == "WC"]
+                self.assertEqual(len(wc[0][3]), expected_step)
+
+        # Verify burst chunk clamps cleanly when worker.ctx < burst ceiling.
+        worker = WidePipe(mtp=0, ctx=768, caps="wide_mask=1 slot_chunk=1")
+        worker.arch = "qwen4exp"
+        sched = self.scheduler(worker, {"B70_WIDE_PREFILL_BURST_CHUNK": "1024"})
+        sched.close()
+        req = server._BatchRequest(list(range(2000)), 100, set(), slot=0, wr_checked=True)
+        sched._chunk_step(req)
+        wc = [p for cmd, p in worker.commands if cmd == "WC"]
+        self.assertEqual(len(wc[0][3]), 768)
 
     def test_wide_cache_late_peers_with_256_override(self):
         self.check_late_peers({"B70_WIDE_PREFILL_CHUNK": "256"}, 256)

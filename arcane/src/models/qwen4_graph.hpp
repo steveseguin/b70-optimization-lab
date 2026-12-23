@@ -157,6 +157,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_qsa_sparse_q8.hpp"
 #include "qwen4_qsa_sparse_int8.hpp"
 #include "qwen4_qsa_dense_int8.hpp"
+#include "qwen4_gdn_prefill_fast.hpp"
 #ifndef B70_XE_LPG
 #include "qwen4_m8_fast.hpp"
 #include "qwen4_xebit4_moe_fast.hpp"
@@ -2399,6 +2400,7 @@ public:
             }
             devs.emplace_back(gpus[c], c, want_discard_ev);
         }
+        reconfigure_prefill_caps_for_devices();
         if (tp > 1) {
             // Bind secondary copy queues directly to each card's hardware Blitter Copy Engine (BCS)
             // via Level Zero immediate-command-list interop while primary devs[r].q stays on pure CCS
@@ -3528,6 +3530,7 @@ public:
             }
             devs.emplace_back(gpus[c], c, want_discard_ev);
         }
+        reconfigure_prefill_caps_for_devices();
         if (is_xe) {
             bool all_neo_2644 = !devs.empty();
             for (const auto& dc : devs) {
@@ -6294,13 +6297,29 @@ private:
             prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped, std::max(MAX_PREFILL_CHUNK, max_ctx)));
             prefill_mb_cap = prefill_chunk_cap;
         } else if (tp == 1 && wide_slots > 1) {
-            const int requested = env_int("B70_WIDE_PREFILL_CHUNK_CAP", 512);
-            const int ceiling = std::max(MAX_PREFILL_CHUNK, std::min(1024, max_ctx));
+            const int default_cap = (!devs.empty() && devs[0].total_mem() >= (20ULL << 30)) ? 1024 : 512;
+            const int requested = env_int("B70_WIDE_PREFILL_CHUNK_CAP", default_cap);
+            const int ceiling = std::max(MAX_PREFILL_CHUNK, std::min(2048, max_ctx));
             prefill_chunk_cap = std::clamp(requested, MAX_PREFILL_CHUNK, ceiling);
             prefill_mb_cap = prefill_chunk_cap;  // WC runs one flat trunk pass.
         } else {
             prefill_chunk_cap = MAX_PREFILL_CHUNK;
             prefill_mb_cap = MAX_PREFILL_CHUNK;
+        }
+    }
+
+    // Re-evaluate prefill caps once devs[] is populated so >= 20 GiB GPUs get the 1024 wide cap default.
+    void reconfigure_prefill_caps_for_devices() {
+        const int old_chunk = prefill_chunk_cap;
+        const int old_mb = prefill_mb_cap;
+        configure_prefill_caps();
+        if (prefill_chunk_cap != old_chunk || prefill_mb_cap != old_mb) {
+            raw_ring_cap = std::max(RAW_RING, prefill_mb_cap + kpool + MAX_MTP_DRAFT + 64);
+            if (has_ple) {
+                ple_rows_buf.resize(static_cast<size_t>(prefill_chunk_cap) * cfg.ple_n_heads);
+                ple_host_buf.resize(static_cast<size_t>(prefill_chunk_cap) * ple_emb_dim);
+            }
+            for (auto& v : h_tok_stage) v.resize(prefill_chunk_cap);
         }
     }
 
@@ -8319,6 +8338,14 @@ private:
         }();
         const bool enabled = policy == 2 || (policy == 1 && quality_mode != QualityMode::Lossless);
         float* dst = final_dst ? final_dst : state;
+#ifndef B70_XE_LPG
+        if (enabled && M <= prefill_mb_cap && !ssm_ring && quality_mode != QualityMode::Lossless && !::b70::verify_mode_on() &&
+            std::getenv("B70_GDN_XMX_PREC") == nullptr &&
+            qwen4_gdn_fast::try_launch(q, {Q, K, V, g, beta, state, dst, rk.d_gdn_out,
+                                           M, hk_local, hv_local, hv_off, hf_v_per_k})) {
+            return;
+        }
+#endif
         auto aligned = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) == 0; };
         static_assert(MAX_PREFILL_CHUNK_1X <= 4096 && MAX_PREFILL_CHUNK_TP <= 4096);
         if (enabled && M >= 32 && M <= prefill_mb_cap && !ssm_ring && q.is_in_order() &&

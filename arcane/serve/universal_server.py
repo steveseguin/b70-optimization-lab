@@ -6478,12 +6478,31 @@ class ContinuousBatchScheduler:
         # Wave-14A (#128): engine capabilities for masked W (WN) and one-slot prompt chunks (WC).
         caps = getattr(worker, "capabilities", None) or {}
         self._wide_mask = caps.get("wide_mask") == "1"
+        explicit_chunk = False
         default_chunk = 512 if getattr(worker, "arch", None) in ("qwen4exp", "deepseek41") else 256
-        try:
-            chunk = int(os.environ.get("B70_WIDE_PREFILL_CHUNK", str(default_chunk)))
-        except ValueError:
+        raw_chunk = os.environ.get("B70_WIDE_PREFILL_CHUNK")
+        if raw_chunk is None:
             chunk = default_chunk
+        else:
+            try:
+                chunk = int(raw_chunk)
+                explicit_chunk = True
+            except ValueError:
+                chunk = default_chunk
         self._prefill_chunk = max(0, chunk) if caps.get("slot_chunk") == "1" else 0
+        raw_burst = os.environ.get("B70_WIDE_PREFILL_BURST_CHUNK")
+        if self._prefill_chunk <= 0 or (explicit_chunk and raw_burst is None):
+            self._prefill_burst_chunk = self._prefill_chunk
+        else:
+            # Opt-in only: 1024-token bursts lift solo WC 8K by +17-20%, while 512 keeps 6x1 multi-replica indep/ITL peak.
+            default_burst = self._prefill_chunk
+            try:
+                burst_chunk = int(raw_burst) if raw_burst is not None else default_burst
+            except ValueError:
+                burst_chunk = self._prefill_chunk
+            if burst_chunk < self._prefill_chunk:
+                burst_chunk = self._prefill_chunk
+            self._prefill_burst_chunk = burst_chunk
         self._wide_cache = caps.get("wide_cache") == "1" and self._prefill_chunk > 0
         try:
             streak = int(os.environ.get("B70_WIDE_MAX_LEADER_STREAK", str(self._MAX_LEADER_STREAK)))
@@ -7031,7 +7050,13 @@ class ContinuousBatchScheduler:
                 with self._cond:
                     self.total_wide_cache_restored_tokens += restored
         remaining = len(req.prompt_ids) - req.prompt_idx
-        n = min(self._prefill_chunk, remaining, self.worker.ctx - req.pos)
+        with self._cond:
+            has_active_decoder = any(
+                r.phase == "decode" and not r.cancel_event.is_set()
+                for r in self._active.values()
+            )
+        chunk_limit = self._prefill_chunk if has_active_decoder else self._prefill_burst_chunk
+        n = min(chunk_limit, remaining, self.worker.ctx - req.pos)
         if req.lcp_target > req.pos:
             n = min(n, req.lcp_target - req.pos)
         if n < 1:
@@ -7094,6 +7119,7 @@ class ContinuousBatchScheduler:
                 "wide_chunk_steps": self.total_wide_chunk_steps,
                 "wide_chunk_tokens": self.total_wide_chunk_tokens,
                 "wide_prefill_chunk": self._prefill_chunk,
+                "wide_prefill_burst_chunk": self._prefill_burst_chunk,
                 "wide_cache": self._wide_cache,
                 "wide_cache_restored_tokens": self.total_wide_cache_restored_tokens,
                 "wide_mask": self._wide_mask,

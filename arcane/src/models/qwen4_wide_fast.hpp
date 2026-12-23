@@ -1106,7 +1106,7 @@ inline void launch_route_plan(sycl::queue& q, const int32_t* ids, int rows, int 
     prof_emit(q.parallel_for(sycl::nd_range<1>(16, 16), RoutePlan(ids, plan, rows * top_k, top_k)));
 }
 
-// Wave-26D: grouped K-quant MoE for prefill (>= kPfMoeMinRoutes = 3584 routes; >= 448 rows at top-8, >= 598 at top-6). Routes are grouped into tiles of up to 32 rows of one
+// Wave-26D: grouped K-quant MoE for prefill (>= kPfMoeMinRoutes = 3072 routes; >= 384 rows at top-8, >= 512 at top-6). Routes are grouped into tiles of up to 32 rows of one
 // expert, so an expert is read and decoded once per 32 rows instead of once per 8. Weights become one FP16 plane with
 // the block scale and minimum already applied, so DPAS sums straight into the result.
 // Every 4 K elements are stored as (0, 2, 1, 3): then a masked dword of packed weights is already a VNNI pair.
@@ -1404,9 +1404,9 @@ struct PfMoeReduce : Grf128 {
 
 // Routed experts of one prefill chunk: gate/up [256, 512, 2048] and down [256, 2048, 512], repacked K-quants of one card.
 // `slots` holds rows * top_k * 2048 halves, `act` rows * top_k * 512. The plan must be built with m_tile = 32.
-// Below 3584 routes (14 per expert: 448 rows at top-8, 598 at top-6) the gain over the 8-row tiles of the general path
-// falls under 1.15x.
-inline constexpr int64_t kPfMoeMinRoutes = 3584;
+// Below 3072 routes (12 per expert: 384 rows at top-8, 512 at top-6) the gain over the 8-row tiles of the general path
+// falls under 1.15x. Matching kXbPfMinRoutes avoids the M=512, top-6 Speed-mode WC fallback cliff.
+inline constexpr int64_t kPfMoeMinRoutes = 3072;
 inline bool pf_moe_ok(const sycl::queue& q, uint32_t gu, uint32_t dn, std::initializer_list<const void*> ptrs, int rows, int top_k) {
     if (!q.is_in_order() || top_k < 1 || top_k > 8 || int64_t(rows) * top_k < kPfMoeMinRoutes || int64_t(rows) * top_k * 2048 > INT32_MAX ||
         (gu != 12 && gu != 13) || (dn != 13 && dn != 14)) return false;
