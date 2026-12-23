@@ -264,6 +264,26 @@ class TestBenchCodeSwarm(unittest.TestCase):
         self.assertIsNone(stats["unknown"]["last_success_end_offset_ms"])
         self.assertIsNone(stats["unknown"]["ttft_p95_ms"])
         self.assertIsNone(stats["unknown"]["e2e_p95_ms"])
+        trace = cell["request_timing"]
+        self.assertEqual([r["idx"] for r in trace], [0, 1, 2, 3, 4])
+        self.assertEqual(trace[0], {
+            "idx": 0, "replica": "0", "ok": True, "prompt_tokens": 100,
+            "cached_tokens": 50, "completion_tokens": 4, "start_offset_ms": 0,
+            "first_token_offset_ms": 500, "end_offset_ms": 2000,
+        })
+        self.assertEqual(trace[2]["replica"], "1")
+        self.assertEqual(trace[2]["first_token_offset_ms"], 3000)
+        self.assertEqual(trace[4], {
+            "idx": 4, "replica": "unknown", "ok": False, "prompt_tokens": 0,
+            "cached_tokens": 0, "completion_tokens": 0, "start_offset_ms": 0,
+            "first_token_offset_ms": None, "end_offset_ms": 8000,
+        })
+        for field in ("prompt_tokens", "cached_tokens", "completion_tokens"):
+            self.assertEqual(sum(r[field] for r in trace), cell[field + "_sum"])
+            for replica in ("0", "1"):
+                self.assertEqual(sum(r[field] for r in trace if r["replica"] == replica), stats[replica][field])
+        self.assertEqual(bcs.summarize_cell([], wall_s=1, concurrency=1, workload="independent",
+                                            prompt_tokens_target=100, max_tokens=4)["request_timing"], [])
         self.assertEqual(bcs.summarize_cell([], wall_s=1, concurrency=1, workload="independent",
                                             prompt_tokens_target=100, max_tokens=4)["replica_timing"], {})
 
@@ -308,6 +328,16 @@ class TestBenchCodeSwarm(unittest.TestCase):
             self.assertEqual(indep_cell["replica_request_dist"], {"0": 2, "1": 2})
             self.assertEqual(sum(v["requests_ok"] for v in indep_cell["replica_timing"].values()), 4)
             self.assertEqual(sum(v["completion_tokens"] for v in indep_cell["replica_timing"].values()), 16)
+            self.assertEqual(indep_cell["workload_seed"], 0)
+            self.assertIsNone(indep_cell["prime_replica"])
+            self.assertIsNone(indep_cell["prime_prompt_sha256"])
+            prompts = bcs.build_prompt_messages(workload="independent", count=4, prompt_tokens=2048, corpus=corpus, seed=0)
+            trace = indep_cell["request_timing"]
+            self.assertEqual([r["idx"] for r in trace], list(range(4)))
+            self.assertEqual([r["prompt_sha256"] for r in trace], [bcs._prompt_messages_sha256(m) for m in prompts])
+            self.assertEqual(len({r["prompt_sha256"] for r in trace}), 4)
+            self.assertEqual({r["replica"] for r in trace}, {"0", "1"})
+            self.assertNotIn("messages", json.dumps(trace))
 
             shared_cell = bcs.run_swarm_cell(
                 base_url=url,
@@ -332,6 +362,13 @@ class TestBenchCodeSwarm(unittest.TestCase):
             self.assertGreater(shared_cell["prefix_cache_hit_tok_s"], 0.0)
             self.assertIsNotNone(shared_cell["prime_ttft_ms"])
             self.assertIs(shared_cell["prime_ok"], True)
+            self.assertEqual(shared_cell["workload_seed"], 1)
+            self.assertIn(shared_cell["prime_replica"], ("0", "1"))
+            shared_prompts = bcs.build_prompt_messages(workload="shared_prefix", count=5, prompt_tokens=2048, corpus=corpus, seed=1)
+            self.assertEqual(shared_cell["prime_prompt_sha256"], bcs._prompt_messages_sha256(shared_prompts[-1]))
+            self.assertEqual([r["prompt_sha256"] for r in shared_cell["request_timing"]],
+                             [bcs._prompt_messages_sha256(m) for m in shared_prompts[:-1]])
+            self.assertTrue(all(r["cached_tokens"] == 1600 for r in shared_cell["request_timing"]))
             self.assertEqual(sum(v["requests_ok"] for v in shared_cell["replica_timing"].values()), 4)
             self.assertIsNone(indep_cell["prime_ok"])
             self.assertGreater(shared_cell["health_delta"]["totals"]["wide_steps"], 0)
@@ -419,6 +456,14 @@ class TestBenchCodeSwarm(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2.0)
 
+    def test_prompt_fingerprint_stable_and_content_sensitive(self) -> None:
+        first = [{"role": "user", "content": "Grüße"}]
+        reordered = [{"content": "Grüße", "role": "user"}]
+        self.assertEqual(bcs._prompt_messages_sha256(first), bcs._prompt_messages_sha256(reordered))
+        self.assertEqual(len(bcs._prompt_messages_sha256(first)), 64)
+        self.assertNotEqual(bcs._prompt_messages_sha256(first), bcs._prompt_messages_sha256([{"role": "user", "content": "Grusse"}]))
+        self.assertNotEqual(bcs._prompt_messages_sha256(first), bcs._prompt_messages_sha256([{"role": "system", "content": "Grüße"}]))
+
     def test_failed_prime_is_visible_without_counting_as_measured_request(self) -> None:
         class FailedPrimeHandler(_MockSwarmHandler):
             fail_shared_prime = True
@@ -434,6 +479,9 @@ class TestBenchCodeSwarm(unittest.TestCase):
                           seed=0, probe_faults=False, probe_vram=False)
             failed = bcs.run_swarm_cell(**kwargs, prime_shared=True)
             self.assertIs(failed["prime_ok"], False)
+            self.assertEqual(failed["prime_replica"], "unknown")
+            self.assertEqual(len(failed["prime_prompt_sha256"]), 64)
+            self.assertEqual([r["idx"] for r in failed["request_timing"]], [0])
             self.assertEqual((failed["requests_ok"], failed["requests_total"], failed["errors"]), (1, 1, 0))
             disabled = bcs.run_swarm_cell(**kwargs, prime_shared=False)
             self.assertIsNone(disabled["prime_ok"])
