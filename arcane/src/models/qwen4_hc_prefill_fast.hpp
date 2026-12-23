@@ -115,6 +115,27 @@ SYCL_ESIMD_FUNCTION inline void store_tile(T* y, int width, int M, int m, int c,
             es::block_store<T, 16>(y + static_cast<size_t>(m + r) * width + c, es::simd<T, 16>(v.template select<16, 1>(r * 16)));
 }
 
+// Two such FP16 tiles side by side, a at column c and b at c + 16. c is a multiple of 32, so every store covers whole
+// cache lines: a store of one 16-column tile is half a line, and two threads that share lines this way lose more than
+// FP16 saves.
+SYCL_ESIMD_FUNCTION inline void store_tile2(hf* y, int width, int M, int m, int c, es::simd<hf, 128> a, es::simd<hf, 128> b) {
+    es::simd<hf, 256> v;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        v.template select<16, 1>(r * 32)      = a.template select<16, 1>(r * 16);
+        v.template select<16, 1>(r * 32 + 16) = b.template select<16, 1>(r * 16);
+    }
+    if (m + 8 <= M) {
+        const unsigned w = static_cast<unsigned>(width * sizeof(hf)) - 1u;
+        esx::lsc_store_2d<hf, 32, 8>(y, w, static_cast<unsigned>(M) - 1u, w, c, m, v);
+        return;
+    }
+    #pragma unroll 1
+    for (int r = 0; r < 8; ++r)
+        if (m + r < M)
+            es::block_store<hf, 32>(y + static_cast<size_t>(m + r) * width + c, es::simd<hf, 32>(v.template select<32, 1>(r * 32)));
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // res[m, s] += block[m] * 2 sigmoid(inject[m, s]); xn[m, s] = rmsnorm(res[m, s]) * w[s]. Same arithmetic as
 // HcPostCombineAndNorm2048Kernel (COMBINE) and launch_hc_grouped_rmsnorm (!COMBINE), so res keeps its bits.

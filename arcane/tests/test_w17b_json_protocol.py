@@ -361,6 +361,7 @@ struct Worker {
     }
 };
 bool serve_host_cache_active(const Worker&) { return false; }
+const char* engine_kv_name(const Worker& w) { return w.kv_name(); }
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
@@ -434,6 +435,7 @@ class JsonProtocol(unittest.TestCase):
         self.assertEqual(fields["json_schema"], "1" if mode == "supported" else "0")
         self.assertEqual(fields["pci_bdfs"], "0000:34:00.0,?")
         self.assertTrue(ready.startswith("@@READY "))
+        self.assertIn("kv=f16", ready.split())
         self.assertEqual(bye, "@@BYE")
         # Check the timing fields, then compare the entire deterministic transcript.
         for i, line in enumerate(lines):

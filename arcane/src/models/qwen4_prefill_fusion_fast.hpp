@@ -11,6 +11,7 @@
 // Not bit-identical to the former path: K is summed in another grouping, ESIMD fuses multiply-add, and es::exp is not
 // sycl::exp. The accumulators, the softmax, the convolution and the residual stay FP32.
 // Launchers take raw pointers and return the last event; the caller checks the shapes and the 64-byte alignment.
+// Wave-26W: Conv also reads the projection as FP16 (T = half); the convolution itself stays FP32.
 // B70_QWEN4_PREFILL_FUSE_FAST=0 restores the former paths; B70_QWEN4_PF_{CONV1D,ROUTER,BA,SHEXP} do so one by one.
 #include "qwen4_q8p_prefill_fast.hpp"
 #include "qwen4_wide_fast.hpp"
@@ -29,11 +30,12 @@ inline constexpr auto kAl64 = es::properties{es::alignment<64>};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Same recurrence as Conv1dSiluL2NormSplitPrefillKernel<128>. Reads conv_state only; ConvState writes it afterwards.
-template <int R>
+template <int R, class T = float>
 struct Conv {
     static_assert(R % 4 == 0);
     static constexpr int S = 128;
-    const float *x, *w, *st;
+    const T* x;
+    const float *w, *st;
     float *q, *k, *v;
     int stride, M, hk, hv;
     float eps;
@@ -41,7 +43,7 @@ struct Conv {
     auto get(sycl::ext::oneapi::experimental::properties_tag) const { return qwen4_hc::grf128(); }
 
     SYCL_ESIMD_FUNCTION es::simd<float, S> row(int m, int c) const {
-        return es::block_load<float, S>(x + static_cast<size_t>(m) * stride + c, kAl64);
+        return es::simd<float, S>(es::block_load<T, S>(x + static_cast<size_t>(m) * stride + c, kAl64));
     }
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
@@ -96,8 +98,9 @@ struct Conv {
 };
 
 // conv_state[c] = the last three input rows. A separate launch: row tile 0 of Conv reads the old state.
+template <class T>
 struct ConvState {
-    const float* x;
+    const T* x;
     float* st;
     int stride, M, dim;
     auto get(sycl::ext::oneapi::experimental::properties_tag) const { return qwen4_hc::grf128(); }
@@ -106,8 +109,12 @@ struct ConvState {
         if (c >= dim) return;
         es::simd<float, 192> t;
         #pragma unroll
-        for (int i = 0; i < 3; ++i)
-            t.template select<64, 3>(i) = es::block_load<float, 64>(x + static_cast<size_t>(M - 3 + i) * stride + c, kAl64);
+        for (int i = 0; i < 3; ++i) {
+            if constexpr (std::is_same_v<T, float>)
+                t.template select<64, 3>(i) = es::block_load<float, 64>(x + static_cast<size_t>(M - 3 + i) * stride + c, kAl64);
+            else
+                t.template select<64, 3>(i) = es::simd<float, 64>(es::block_load<T, 64>(x + static_cast<size_t>(M - 3 + i) * stride + c, kAl64));
+        }
         #pragma unroll
         for (int i = 0; i < 3; ++i)
             es::block_store<float, 64>(st + static_cast<size_t>(c) * 3 + i * 64, es::simd<float, 64>(t.template select<64, 1>(i * 64)));
@@ -115,12 +122,12 @@ struct ConvState {
 };
 
 // `emit` gets the first event.
-template <int R = 8, class Emit>
-inline sycl::event launch_conv(sycl::queue& q, const Conv<R>& k, float* conv_state, Emit&& emit) {
+template <int R = 8, class T = float, class Emit>
+inline sycl::event launch_conv(sycl::queue& q, const Conv<R, T>& k, float* conv_state, Emit&& emit) {
     const size_t rows = static_cast<size_t>((k.M + R - 1) / R), heads = static_cast<size_t>(2 * k.hk + k.hv);
     emit(q.parallel_for(sycl::nd_range<2>({rows, (heads + 7) / 8 * 8}, {1, 8}), k));
-    const int dim = static_cast<int>(heads) * Conv<R>::S;
-    return q.parallel_for(sycl::nd_range<1>((dim / 64 + 7) / 8 * 8, 8), ConvState{k.x, conv_state, k.stride, k.M, dim});
+    const int dim = static_cast<int>(heads) * Conv<R, T>::S;
+    return q.parallel_for(sycl::nd_range<1>((dim / 64 + 7) / 8 * 8, 8), ConvState<T>{k.x, conv_state, k.stride, k.M, dim});
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

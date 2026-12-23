@@ -291,16 +291,21 @@ inline sycl::event launch_quant(sycl::queue& q, const T* x, int8_t* y, float* sc
 // neighbour is a whole step behind. The columns are the fast dimension of the nd_range: work-groups that share a core
 // then read the same rows, which is 1.1-1.2x at 2048 rows.
 // ADD: Y[m] += sig[m] * (X . W^T)[m], the shared expert's output; else Y = X . W^T.
-template <int WN, bool ADD>
+// T: float, or half (Wave-26W) with the clamp of qwen4_hc::to_half. Two threads then swap tiles through SLM, so that
+// each of them stores 16 rows x 32 columns: see qwen4_hc::store_tile2.
+template <int WN, bool ADD, class T = float>
 struct Int8Kernel {
+    static constexpr bool HALF = !std::is_same_v<T, float>;
+    static_assert(!HALF || (WN == 2 && !ADD));
     static constexpr int MT = 4, WM = 16, WG = WM * WN, ROWS = MT * 8 * WM, COLS = 16 * WN, KC = 256, NB = 3;
-    static constexpr uint32_t DOFF = COLS * KC, BUF = DOFF + WN * (KC / 32) * 64, SLM = NB * BUF;
+    static constexpr uint32_t DOFF = COLS * KC, BUF = DOFF + WN * (KC / 32) * 64;
+    static constexpr uint32_t SWAP = NB * BUF, SLM = SWAP + (HALF ? WG * MT * 256 : 0);
     static_assert(SLM <= 2048 * WG);   // every hardware thread of an Xe core can be resident
     const uint8_t* W;
     const int8_t* X;
     const float* scale;   // [M], readable up to a multiple of 32; so is sig
     const float* sig;
-    float* Y;
+    T* Y;
     int N, K, M;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const { return qwen4_hc::grf128(); }
@@ -387,30 +392,44 @@ struct Int8Kernel {
             }
             esx::split_barrier<esx::split_barrier_action::wait>();
         }
-        if (!live) return;
-        es::simd<float, MT * 8> s = es::block_load<float, MT * 8>(scale + m0);
-        if constexpr (ADD) s *= es::block_load<float, MT * 8>(sig + m0);
-        const es::simd<float, 16> neg = -sycl::bit_cast<float>(kFloatOneAndHalf23);
-        #pragma unroll
-        for (int mi = 0; mi < MT; ++mi) {
-            const int m = m0 + mi * 8;
-            es::simd<float, 128> y;
+        if (live) {
+            es::simd<float, MT * 8> s = es::block_load<float, MT * 8>(scale + m0);
+            if constexpr (ADD) s *= es::block_load<float, MT * 8>(sig + m0);
+            const es::simd<float, 16> neg = -sycl::bit_cast<float>(kFloatOneAndHalf23);
             #pragma unroll
-            for (int r = 0; r < 8; ++r)
-                y.template select<16, 1>(r * 16) = esx::fma<float, 16>(dsum, neg, acc[mi].template select<16, 1>(r * 16)) * float(s[mi * 8 + r]);
-            if constexpr (ADD) {
-                const unsigned op = static_cast<unsigned>(N) * 4u - 1u;
-                y += esx::lsc_load_2d<float, 16, 8, 1, false, false>(Y, op, mh, op, n0, m);
+            for (int mi = 0; mi < MT; ++mi) {
+                const int m = m0 + mi * 8;
+                es::simd<float, 128> y;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    y.template select<16, 1>(r * 16) = esx::fma<float, 16>(dsum, neg, acc[mi].template select<16, 1>(r * 16)) * float(s[mi * 8 + r]);
+                if constexpr (ADD) {
+                    const unsigned op = static_cast<unsigned>(N) * 4u - 1u;
+                    y += esx::lsc_load_2d<float, 16, 8, 1, false, false>(Y, op, mh, op, n0, m);
+                }
+                if constexpr (HALF) es::slm_block_store<hf, 128>(SWAP + static_cast<uint32_t>((lm * MT + mi) * 2 + ln) * 256u, qwen4_hc::to_half<128>(y), al);
+                else qwen4_hc::store_tile<float>(Y, N, M, m, n0, y);
             }
-            qwen4_hc::store_tile<float>(Y, N, M, m, n0, y);
+        }
+        if constexpr (HALF) {
+            es::barrier();
+            if (live) {
+                #pragma unroll
+                for (int i = 0; i < MT / 2; ++i) {
+                    const int mi = ln * (MT / 2) + i;
+                    const uint32_t o = SWAP + static_cast<uint32_t>(lm * MT + mi) * 512u;
+                    const es::simd<hf, 128> a = es::slm_block_load<hf, 128>(o, al), b = es::slm_block_load<hf, 128>(o + 256u, al);
+                    qwen4_hc::store_tile2(Y, N, M, m0 + mi * 8, gn0, a, b);
+                }
+            }
         }
     }
 };
 
-template <int WN, bool ADD>
-inline sycl::event launch_int8_tiled(sycl::queue& q, const uint8_t* W, const int8_t* X, const float* scale, const float* sig, float* Y,
+template <int WN, bool ADD, class T>
+inline sycl::event launch_int8_tiled(sycl::queue& q, const uint8_t* W, const int8_t* X, const float* scale, const float* sig, T* Y,
                                      int N, int K, int M) {
-    using Kr = Int8Kernel<WN, ADD>;
+    using Kr = Int8Kernel<WN, ADD, T>;
     const size_t gn = static_cast<size_t>(N / Kr::COLS), gm = static_cast<size_t>((M + Kr::ROWS - 1) / Kr::ROWS);
     return q.parallel_for(sycl::nd_range<2>({gm * Kr::WM, gn * WN}, {Kr::WM, WN}), Kr{W, X, scale, sig, Y, N, K, M});
 }
@@ -423,6 +442,10 @@ inline bool int8_shape_ok(int N, int K, int M) { return shape_ok(N, K, M) && K %
 inline sycl::event launch_int8(sycl::queue& q, const uint8_t* W, const int8_t* X, const float* scale, float* Y, int N, int K, int M) {
     return N >= 4096 ? launch_int8_tiled<1, false>(q, W, X, scale, nullptr, Y, N, K, M)
                      : launch_int8_tiled<2, false>(q, W, X, scale, nullptr, Y, N, K, M);
+}
+// The same with FP16 results, for N >= 4096.
+inline sycl::event launch_int8_f16out(sycl::queue& q, const uint8_t* W, const int8_t* X, const float* scale, hf* Y, int N, int K, int M) {
+    return launch_int8_tiled<2, false>(q, W, X, scale, nullptr, Y, N, K, M);
 }
 // Y[m] += sig[m] * (X . W^T)[m], the INT8 twin of qwen4_pf::launch_down.
 inline sycl::event launch_int8_add(sycl::queue& q, const uint8_t* W, const int8_t* X, const float* scale, const float* sig, float* Y,

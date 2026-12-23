@@ -56,9 +56,11 @@ struct FromGate {    // x * sigmoid(gate), then the FWHT: MulSigmoidGateFwhtEsim
     }
 };
 
+template <class Z = float>   // the type of z: float, or half (Wave-26W)
 struct FromNorm {    // per head: rmsnorm(x) * weight * sigmoid(z), then the FWHT: launch_gated_rmsnorm_sigmoid_fwht_f16_strided
     static constexpr int CH = 512;
-    const float *x, *z;       // [M, K]; z starts at its first column of row 0 and has its own row stride
+    const float* x;
+    const Z* z;               // x, z [M, K]; z starts at its first column of row 0 and has its own row stride
     int z_stride, K;
     const float* weight;      // [128]
     const int8_t* signs;
@@ -68,7 +70,7 @@ struct FromNorm {    // per head: rmsnorm(x) * weight * sigmoid(z), then the FWH
     template <bool EXACT>
     SYCL_ESIMD_FUNCTION es::simd<float, 128> gated(size_t o, int k) const {
         es::simd<float, 128> v = es::block_load<float, 128>(x + o, kAl64);
-        const es::simd<float, 128> zv = es::block_load<float, 128>(z + (o - k) / K * z_stride + k, kAl64);
+        const es::simd<float, 128> zv = es::block_load<Z, 128>(z + (o - k) / K * z_stride + k, kAl64);
         es::simd<float, 16> s = 0.0f;
         #pragma unroll
         for (int p = 0; p < 8; ++p) {
@@ -145,9 +147,10 @@ inline sycl::event launch_gate_quant(sycl::queue& q, const float* x, const float
 }
 
 // And from the gated GDN norm.
-inline sycl::event launch_gdn_norm_quant(sycl::queue& q, const float* x, const float* z, int z_stride, const float* weight,
+template <class Z>
+inline sycl::event launch_gdn_norm_quant(sycl::queue& q, const float* x, const Z* z, int z_stride, const float* weight,
                                          const int8_t* signs, int8_t* y, float* scale, int K, int M, float eps) {
-    return launch_quant_from(q, FromNorm{x, z, z_stride, K, weight, signs, eps}, y, scale, K, M);
+    return launch_quant_from(q, FromNorm<Z>{x, z, z_stride, K, weight, signs, eps}, y, scale, K, M);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -155,10 +158,11 @@ inline sycl::event launch_gdn_norm_quant(sycl::queue& q, const float* x, const f
 // INT8 rows and scales of qwen4_q8p::launch_quant directly. The former path wrote FP32 rows (33 MB at 2048 x 4096) in one
 // launch and read them back in the next. The values are the same ones, so the INT8 rows keep their bits.
 
+template <class Z>
 struct NormRows {   // launch_gated_rmsnorm_sigmoid_strided for 128-wide heads
     using T = float;
-    FromNorm n;     // without signs
-    SYCL_ESIMD_FUNCTION es::simd<float, 128> load(size_t o, int k) const { return n.gated<true>(o, k); }
+    FromNorm<Z> n;  // without signs
+    SYCL_ESIMD_FUNCTION es::simd<float, 128> load(size_t o, int k) const { return n.template gated<true>(o, k); }
 };
 struct GateRows {   // launch_mul_sigmoid_gate, but x stays as it is
     using T = float;
@@ -169,12 +173,29 @@ struct GateRows {   // launch_mul_sigmoid_gate, but x stays as it is
     }
 };
 // x, z and gate are 64-byte aligned, z_stride is a multiple of 16, K of 512 and at most 8192.
-inline sycl::event launch_gdn_norm_quant_q8p(sycl::queue& q, const float* x, const float* z, int z_stride, const float* weight,
+template <class Z>
+inline sycl::event launch_gdn_norm_quant_q8p(sycl::queue& q, const float* x, const Z* z, int z_stride, const float* weight,
                                              int8_t* y, float* scale, int K, int M, float eps) {
-    return qwen4_q8p::launch_quant_from<512>(q, NormRows{{x, z, z_stride, K, weight, nullptr, eps}}, y, scale, K, M);
+    return qwen4_q8p::launch_quant_from<512>(q, NormRows<Z>{{x, z, z_stride, K, weight, nullptr, eps}}, y, scale, K, M);
 }
 inline sycl::event launch_gate_quant_q8p(sycl::queue& q, const float* x, const float* gate, int8_t* y, float* scale, int K, int M) {
     return qwen4_q8p::launch_quant_from<512>(q, GateRows{x, gate}, y, scale, K, M);
+}
+
+// Wave-26W: y [M, width] FP32 = the FP16 columns z [M, width] with a row stride of z_stride, for a gated norm that has no
+// FP16 reader. width is a multiple of 128; z and y do not overlap.
+struct WidenRows {
+    const hf* z;
+    float* y;
+    int z_stride, width;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return qwen4_hc::grf128(); }
+    void operator()(sycl::item<1> it) const SYCL_ESIMD_KERNEL {
+        const size_t i = it.get_id(0), n = static_cast<size_t>(width / 128), m = i / n, k = i % n * 128;
+        es::block_store<float, 128>(y + m * width + k, es::simd<float, 128>(es::block_load<hf, 128>(z + m * z_stride + k, kAl64)), kAl64);
+    }
+};
+inline sycl::event launch_widen(sycl::queue& q, const hf* z, int z_stride, float* y, int width, int M) {
+    return q.parallel_for(sycl::range<1>(static_cast<size_t>(width / 128) * M), WidenRows{z, y, z_stride, width});
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -287,12 +308,12 @@ struct Core {
     }
 };
 
-template <int WM, int WN, int KC>
+template <int WM, int WN, int KC, class T>   // T: float, or half with the clamp of qwen4_hc::to_half (Wave-26W)
 struct Gemm {
     using C = Core<WM, WN, KC, false>;
     static constexpr int COLS = 32 * WN;
     C core;
-    float* Y;
+    T* Y;
     auto get(sycl::ext::oneapi::experimental::properties_tag) const { return qwen4_hc::grf128(); }
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         es::slm_init<C::SLM>();
@@ -301,10 +322,20 @@ struct Gemm {
         es::simd<int32_t, 128> acc[C::MT * C::NT];
         core.run(acc, lm * WN + ln, ln, n0, m0);
         if (m0 >= core.M) return;
-        #pragma unroll
-        for (int i = 0; i < C::MT * C::NT; ++i) {
-            const int m = m0 + i % C::MT * 8, n = n0 + ln * 32 + i / C::MT * 16;
-            qwen4_hc::store_tile<float>(Y, core.N, core.M, m, n, core.scaled(acc[i], m, n));
+        if constexpr (std::is_same_v<T, float>) {
+            #pragma unroll
+            for (int i = 0; i < C::MT * C::NT; ++i) {
+                const int m = m0 + i % C::MT * 8, n = n0 + ln * 32 + i / C::MT * 16;
+                qwen4_hc::store_tile<float>(Y, core.N, core.M, m, n, core.scaled(acc[i], m, n));
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < C::MT; ++i) {
+                const int m = m0 + i * 8, n = n0 + ln * 32;
+                const es::simd<hf, 128> a = qwen4_hc::to_half<128>(core.scaled(acc[i], m, n));
+                const es::simd<hf, 128> b = qwen4_hc::to_half<128>(core.scaled(acc[C::MT + i], m, n + 16));
+                qwen4_hc::store_tile2(Y, core.N, core.M, m, n, a, b);
+            }
         }
     }
 };
@@ -354,9 +385,9 @@ struct ShexpGateUp {
     }
 };
 
-template <int WM, int WN, int KC>
-inline sycl::event launch_gemm_tiled(sycl::queue& q, const uint8_t* W, const int8_t* X, const float* scale, float* Y, int N, int K, int M) {
-    using G = Gemm<WM, WN, KC>;
+template <int WM, int WN, int KC, class T>
+inline sycl::event launch_gemm_tiled(sycl::queue& q, const uint8_t* W, const int8_t* X, const float* scale, T* Y, int N, int K, int M) {
+    using G = Gemm<WM, WN, KC, T>;
     const size_t gn = static_cast<size_t>(N / G::COLS), gm = static_cast<size_t>((M + G::C::ROWS - 1) / G::C::ROWS);
     return q.parallel_for(sycl::nd_range<2>({gn * WN, gm * WM}, {WN, WM}), G{{W, X, scale, N, K, M}, Y});
 }
@@ -370,6 +401,12 @@ inline bool shape_ok(int N, int K, int M) {
 // Y [M, N] = (scale . X) [M, K] . W^T. Pointers are 64-byte aligned; scale is readable up to a multiple of 32 rows.
 inline sycl::event launch_gemm(sycl::queue& q, const uint8_t* W, const int8_t* X, const float* scale, float* Y, int N, int K, int M) {
     if (N >= 4096 && M <= 256) return launch_gemm_tiled<8, 1, 128>(q, W, X, scale, Y, N, K, M);
+    return launch_gemm_tiled<16, 1, 256>(q, W, X, scale, Y, N, K, M);
+}
+
+// The same with FP16 results, for N >= 4096.
+inline sycl::event launch_gemm_f16out(sycl::queue& q, const uint8_t* W, const int8_t* X, const float* scale, hf* Y, int N, int K, int M) {
+    if (M <= 256) return launch_gemm_tiled<8, 1, 128>(q, W, X, scale, Y, N, K, M);
     return launch_gemm_tiled<16, 1, 256>(q, W, X, scale, Y, N, K, M);
 }
 

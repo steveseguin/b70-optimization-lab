@@ -331,6 +331,24 @@ class ArcaneTree(unittest.TestCase):
             self.assertIn(path, report["high_fanout"])
             self.assertTrue(any(path in tip for tip in report["recommendations"]))
 
+    def test_muse_df2_shared_validator_boundary(self):
+        muse = "src/models/muse_tu.cpp"
+        shared = "include/runtime/muse_df2_validate.hpp"
+        private = "src/models/muse_glimmer_dflash_host.hpp"
+        headers = self.report["headers"]
+        # The host-only DF2 geometry/validator header is shared by exactly the CLI and Muse TU.
+        self.assertEqual(headers[shared]["tus"], [muse, MAIN])
+        # The model-private DFlash host header must no longer reach the CLI (directly or transitively).
+        self.assertEqual(headers[private]["tus"], [muse])
+        self.assertNotIn(private, self.report["tus"][MAIN]["headers"])
+        # The shared validator pulls only runtime/loader dependencies, never model-private code.
+        self.assertTrue(self.report["includes"][shared])
+        for child in self.report["includes"][shared]:
+            self.assertTrue(child.startswith("include/"), child)
+        self.assertIsNone(analyzer.boundary(MAIN, MAIN, shared))
+        self.assertIsNotNone(analyzer.boundary(MAIN, MAIN, private))
+        self.assertIsNotNone(analyzer.boundary(MAIN, shared, private))
+
     def test_host_sampler_and_qwen_repack_boundaries(self):
         headers = self.report["headers"]
         self.assertEqual(headers["include/kernels/sampling/sampler_params.hpp"]["fanout"], len(analyzer.TUS))

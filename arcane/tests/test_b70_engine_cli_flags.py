@@ -31,7 +31,21 @@ def host_source():
     src = (ARCANE / "tools/b70_engine.cpp").read_text()
     # Omit the serve/benchmark functions and stop before model or device setup.
     end = src.index("#if defined(__linux__)", src.index("std::vector<int32_t> cli_tokens"))
-    parser = src[:src.index("static bool serve_host_cache_active")] + src[src.index("static std::string path_basename"):end]
+    # Keep the production dynamic-pack engine_kv_name overload compiled against a test-local engine stand-in.
+    kv_start = src.index("static const char* engine_kv_name(const CliInklingEngine& eng)")
+    kv_end = src.index("static bool serve_host_cache_active", kv_start)
+    kv_probe = (
+        "#ifdef ARCANE_DYNAMIC_PACKS\n"
+        "struct TestInklingEngine {\n"
+        "    bool q8_kv = false;\n"
+        "    int wide_slots = 1;\n"
+        "    const char* kv_name() const { return q8_kv ? \"q8_0\" : \"f16\"; }\n"
+        "};\n"
+        + src[kv_start:kv_end].replace("const CliInklingEngine&", "const TestInklingEngine&")
+        + "\n#endif\n"
+    )
+    parser = (src[:src.index("static bool serve_host_cache_active")] + kv_probe
+              + src[src.index("static std::string path_basename"):end])
     # Keep the real Speed defaults that the dispatch report references, without loading a model.
     speed_start = src.index("int speed_topk_cfg =")
     speed_end = src.index(";", src.index("float speed_delta_cfg =", speed_start)) + 1
@@ -58,9 +72,26 @@ def host_source():
         const std::string detected_arch(ta);
         const std::string cards_joined = "0";
         """ + speed_defaults + "\n" + lookup_check + "\n" + muse_check + "\n" + dsv41_check + "\n" + r"""    if (print_dispatch && is_inkling2_arch(detected_arch)) {
-""" + ink_dispatch + "}\n" + dispatch_check + r"""
+    """ + ink_dispatch + "}\n" + dispatch_check + r"""
     }
     if (cli_tokens.empty()) return 0;
+#ifdef ARCANE_DYNAMIC_PACKS
+    const char* probe_arch = std::getenv("TEST_DETECTED_ARCH");
+    if (probe_arch && std::string_view(probe_arch) == "inkling2" && (serve || wide_bench > 0) && !print_dispatch) {
+        // Mirror NativeInklingEngine's live borrowed fields for wide vs flat launches (inkling2_tu.cpp).
+        const bool probe_wide = force_wide || (wide_bench > 0) || (slots > 1);
+        const b70::QualityMode probe_req = mode_explicit ? mode_requested : b70::QualityMode::Lossless;
+        TestInklingEngine probe;
+        probe.q8_kv = probe_wide && probe_req != b70::QualityMode::Lossless && (!kv_explicit || q8_kv);
+        probe.wide_slots = probe_wide ? std::max(slots, wide_bench) : 1;
+        if (serve) {
+            std::printf("@@READY arch=inkling2 kv=%s slots=%d\n", engine_kv_name(probe), probe.wide_slots);
+            return 0;
+        }
+        std::printf("WIDE_DECODE B=%d [kv=%s, slots=%d]\n", wide_bench, engine_kv_name(probe), probe.wide_slots);
+        return 0;
+    }
+#endif
     const auto& prompt = cli_tokens;
     const std::vector<int32_t> chat_stops;
     struct {
@@ -280,6 +311,50 @@ class EngineCliTest(unittest.TestCase):
         self.assertIn('engine_kv_name(eng), eng.cards.size()', engine_src)
         self.assertNotIn('if constexpr (std::is_same_v<Engine, CliInklingEngine>) kv_str =', engine_src)
         self.assertNotIn('return e.q8_kv ? "q8_0" : "f16";', engine_src)
+
+    def test_inkling_forced_wide_1slot_kv_labels(self):
+        """Issue #625: forced-wide 1-slot dynamic workers report Q4 KV from live q8_kv, not wide_slots > 1."""
+        base = {"TEST_DETECTED_ARCH": "inkling2"}
+        serve_cases = [
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--wide", "--slots", "1", "--mode", "balanced", "--kv", "q8_0"), "q4"),
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--wide", "--slots", "1", "--mode", "balanced"), "q4"),
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--wide", "--slots", "1", "--mode", "speed", "--kv", "q8_0"), "q4"),
+            ({"B70_INK_WIDE_KV_Q4": "0"}, ("--wide", "--slots", "1", "--mode", "balanced", "--kv", "q8_0"), "q8_0"),
+            ({"B70_INK_WIDE_KV_Q4": "true"}, ("--wide", "--slots", "1", "--mode", "balanced", "--kv", "q8_0"), "q8_0"),
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--wide", "--slots", "1", "--mode", "balanced", "--kv", "f16"), "f16"),
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--wide", "--slots", "1", "--mode", "lossless", "--kv", "q8_0"), "f16"),
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--wide", "--slots", "1", "--mode", "lossless"), "f16"),
+            # Ordinary flat single-sequence (--slots 1 without --wide) keeps FP16 KV.
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--slots", "1", "--mode", "balanced", "--kv", "q8_0"), "f16"),
+        ]
+        for extra_env, flags, expected in serve_cases:
+            with self.subTest(kind="serve", env=extra_env, flags=flags):
+                p = self.cli(*flags, "--serve", "--tokens", "2",
+                             env={**base, **extra_env}, binary=self.dynamic_exe)
+                ready = [line for line in p.stdout.splitlines() if line.startswith("@@READY ")]
+                self.assertEqual(len(ready), 1, p.stdout)
+                self.assertIn(f" kv={expected} ", ready[0] + " ")
+                self.assertIn(" slots=1 ", ready[0] + " ")
+
+        bench_cases = [
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--wide-bench", "1", "--mode", "balanced", "--kv", "q8_0"), "q4"),
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--wide", "--wide-bench", "1", "--slots", "1", "--mode", "balanced"), "q4"),
+            ({"B70_INK_WIDE_KV_Q4": "0"}, ("--wide-bench", "1", "--mode", "balanced", "--kv", "q8_0"), "q8_0"),
+            ({"B70_INK_WIDE_KV_Q4": "yes"}, ("--wide-bench", "1", "--mode", "balanced", "--kv", "q8_0"), "q8_0"),
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--wide-bench", "1", "--mode", "balanced", "--kv", "f16"), "f16"),
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--wide-bench", "1", "--mode", "lossless"), "f16"),
+            ({"B70_INK_WIDE_KV_Q4": "1"}, ("--wide-bench", "4", "--mode", "balanced", "--kv", "q8_0"), "q4"),
+        ]
+        for extra_env, flags, expected in bench_cases:
+            with self.subTest(kind="wide-bench", env=extra_env, flags=flags):
+                p = self.cli(*flags, "--tokens", "2", env={**base, **extra_env}, binary=self.dynamic_exe)
+                lines = [line for line in p.stdout.splitlines() if line.startswith("WIDE_DECODE ")]
+                self.assertEqual(len(lines), 1, p.stdout)
+                self.assertIn(f"[kv={expected},", lines[0])
+
+        # Source guard: the dynamic overload keys off live q8_kv and env, never wide_slots > 1.
+        engine_src = (ARCANE / "tools/b70_engine.cpp").read_text()
+        self.assertNotIn("eng.wide_slots > 1 && ink_wide_q4_kv_env", engine_src)
 
     def test_decode_rate(self):
         for count, first, emitted, rate in [(0, 7, 0, "0.00"), (1, 7, 1, "0.00"),

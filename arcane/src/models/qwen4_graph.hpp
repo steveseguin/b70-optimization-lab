@@ -7019,6 +7019,16 @@ private:
         static const bool on = env_flag("B70_QWEN4_Q8P_FUSED_OUT", true);
         return on && q8p_prefill_ok(q, tree, w, x, y, n, k, M, wide) && q8p_int8_ok(n, k, M) && aligned_hc(gate) && gate_stride % 16 == 0;
     }
+    // Wave-26W: may a fused GDN projection leave [M, n] in d_qkvz as FP16 (rows of n halves, in the first half of the buffer)?
+    // Its readers are the fused conv1d, whose conditions these are, and the gated norm. The FP16 values are the FP32 ones
+    // rounded once and clamped to +-65504; NaN stays NaN. Both projections that write FP16 are INT8 ones already.
+    bool gdn_qkv_f16_ok(const sycl::queue& q, const RankState& rk, const LayerShard& lw, int n, int M, bool wide, bool conv_ring,
+                        const float* q_buf, const float* k_buf, const float* v_buf) const {
+        static const bool on = env_flag("B70_QWEN4_GDN_QKV_FP16", true);
+        return on && prefill_fuse().conv1d && prefill_fuse_ok(q, rk.tree_active, M, wide) && S == 128 && !conv_ring && M >= 256 &&
+               conv_dim_loc == (2 * hk_local + hv_local) * S && v_dim_loc == hv_local * S && n == conv_dim_loc + v_dim_loc && n >= 4096 &&
+               aligned_hc(rk.d_qkvz) && aligned_hc(lw.ssm_conv1d) && aligned_hc(q_buf) && aligned_hc(k_buf) && aligned_hc(v_buf);
+    }
     // y [M, w.N] = cur . w^T from the INT8 rows if there are any, else from the FP16 plane.
     static void q8p_project(sycl::queue& q, const DenseWeight& w, const sycl::half* plane, const Q8pRows& a, float* y, int M) {
         prof_emit(a.x ? qwen4_q8p::launch_int8(q, w.ptr, a.x, a.scale, y, w.N, w.K, M)
@@ -8600,10 +8610,13 @@ private:
 
         bool cur_rot_ready = cur_pack == CurPack::xebit_rotated && Md < 8;
         [[maybe_unused]] const sycl::half* cur_plane = nullptr;   // FP16(d_cur) left in the XMX scratch by the projection below
+        [[maybe_unused]] const sycl::half* qkvz_f16 = nullptr;    // d_qkvz if the projection below wrote it as FP16
         if (lw.fused_qkv_z) {
             ScopedProfSink _(pr, "gdn_qkv_gate", static_cast<double>(lw.wqkv_z.nbytes));
             float* rot = dpas_m8_rotation(q, M, cfg.n_embd, wide, {{lw.wqkv_z, qkvz_stride}}, nullptr, false);
 #ifndef B70_XE_LPG
+            const bool f16_ok = gdn_qkv_f16_ok(q, rk, lw, qkvz_stride, M, wide, save_snaps && n_state_slabs > 1, q_buf, k_buf, v_buf);
+            auto* const qkvz_h = reinterpret_cast<sycl::half*>(rk.d_qkvz);
             if (M <= 32 && use_wide_fast_ops(q, M, wide) && wide_xb_weight(lw.wqkv_z, qkvz_stride, 2048)) {
                 namespace xw = qwen4_wide::xmx_wide;
                 const auto* p = wide_xb_rotation(q, lw.wqkv_z, rk.d_cur, M, can_reuse_cur(cur_pack, GGML_XEBIT4));
@@ -8619,13 +8632,23 @@ private:
             } else if (const sycl::half* p =
                            q8p_prefill_ok(q, rk.tree_active, lw.wqkv_z, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide)
                            ? q8p_prefill_plane(q, rk.d_cur, M, cfg.n_embd, can_reuse_cur(cur_pack, GGML_Q8_0_P)) : nullptr) {
-                q8p_project(q, lw.wqkv_z, p, q8p_int8_ok(qkvz_stride, cfg.n_embd, M) ? q8p_int8_plane(q, p, M, cfg.n_embd) : Q8pRows{},
-                            rk.d_qkvz, M);
+                const Q8pRows a = q8p_int8_ok(qkvz_stride, cfg.n_embd, M) ? q8p_int8_plane(q, p, M, cfg.n_embd) : Q8pRows{};
+                if (a.x && f16_ok) {
+                    prof_emit(qwen4_q8p::launch_int8_f16out(q, lw.wqkv_z.ptr, a.x, a.scale, qkvz_h, qkvz_stride, cfg.n_embd, M));
+                    qkvz_f16 = qkvz_h;
+                } else {
+                    q8p_project(q, lw.wqkv_z, p, a, rk.d_qkvz, M);
+                }
                 cur_plane = p;
             } else if (const XbRows a = xb_prefill_ok(q, rk.tree_active, lw.wqkv_z, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide)
                                         ? xb_rows(q, cfg.n_embd, M) : XbRows{}; a.x) {
                 xb_quantize_cur(q, lw.wqkv_z, rk.d_cur, a, M, can_reuse_cur(cur_pack, GGML_XEBIT4));
-                xb_project(q, lw.wqkv_z, a, rk.d_qkvz, M);
+                if (f16_ok) {
+                    prof_emit(qwen4_xb::launch_gemm_f16out(q, lw.wqkv_z.ptr, a.x, a.scale, qkvz_h, qkvz_stride, cfg.n_embd, M));
+                    qkvz_f16 = qkvz_h;
+                } else {
+                    xb_project(q, lw.wqkv_z, a, rk.d_qkvz, M);
+                }
             } else
 #endif
             launch_cur_projection(q, lw.wqkv_z, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide,
@@ -8828,9 +8851,13 @@ private:
                            aligned_hc(rk.d_qkvz) && aligned_hc(lw.ssm_conv1d) && aligned_hc(q_buf) && aligned_hc(k_buf) && aligned_hc(v_buf)) {
                     const qwen4_pf::Conv<8> conv{rk.d_qkvz, lw.ssm_conv1d, conv_ptr, q_buf, k_buf, v_buf,
                                                  in_stride, M, hk_local, hv_local, cfg.rms_eps};
-                    prof_emit(qwen4_pf::launch_conv(q, conv, conv_ptr, [](sycl::event e) { prof_emit(std::move(e)); }));
+                    const qwen4_pf::Conv<8, sycl::half> conv16{qkvz_f16, lw.ssm_conv1d, conv_ptr, q_buf, k_buf, v_buf,
+                                                               in_stride, M, hk_local, hv_local, cfg.rms_eps};
+                    if (qkvz_f16) prof_emit(qwen4_pf::launch_conv(q, conv16, conv_ptr, [](sycl::event e) { prof_emit(std::move(e)); }));
+                    else          prof_emit(qwen4_pf::launch_conv(q, conv, conv_ptr, [](sycl::event e) { prof_emit(std::move(e)); }));
 #endif
                 } else if (S == 128) {
+                    if (qkvz_f16) throw std::logic_error("Qwen4: an FP16 GDN projection needs the fused conv1d");
                     launch_conv1d_silu_l2norm_split_strided<128>(
                         q, rk.d_qkvz, in_stride, lw.ssm_conv1d, conv_ptr,
                         q_buf, k_buf, v_buf, M, hk_local, hv_local, cfg.rms_eps,
@@ -8923,22 +8950,38 @@ private:
                         }
                     }
 #ifndef B70_XE_LPG
-                    if (gdn_xe_fuse_prf && hv_local * S == v_dim_loc && z_stride % 16 == 0 && aligned_hc(z_ptr + z_off) && aligned_hc(rk.d_gdn_out) &&
+                    const sycl::half* z_f16 = qkvz_f16 ? qkvz_f16 + z_off : nullptr;
+                    if (gdn_xe_fuse_prf && hv_local * S == v_dim_loc && z_stride % 16 == 0 && (z_f16 ? aligned_hc(z_f16) : aligned_hc(z_ptr + z_off)) && aligned_hc(rk.d_gdn_out) &&
                         xb_prefill_ok(q, rk.tree_active, lw.ssm_out, partial_override ? partial_override : rk.d_partial,
                                       cfg.n_embd, v_dim_loc, M, wide))
                         gdn_out_rows = xb_rows(q, v_dim_loc, M);
                     if (gdn_out_rows.x) {
-                        ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 9.0);
-                        prof_emit(qwen4_xb::launch_gdn_norm_quant(q, rk.d_gdn_out, z_ptr + z_off, z_stride, lw.ssm_norm,
-                                                                  xb_signs(q, lw.ssm_out.ptr, v_dim_loc), gdn_out_rows.x, gdn_out_rows.scale,
-                                                                  v_dim_loc, M, cfg.rms_eps));
-                    } else if (S == 128 && hv_local * S == v_dim_loc &&
+                        ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * (z_f16 ? 7.0 : 9.0));
+                        const auto norm = [&](const auto* z) {
+                            prof_emit(qwen4_xb::launch_gdn_norm_quant(q, rk.d_gdn_out, z, z_stride, lw.ssm_norm,
+                                                                      xb_signs(q, lw.ssm_out.ptr, v_dim_loc), gdn_out_rows.x, gdn_out_rows.scale,
+                                                                      v_dim_loc, M, cfg.rms_eps));
+                        };
+                        if (z_f16) norm(z_f16); else norm(z_ptr + z_off);
+                    } else if (S == 128 && hv_local * S == v_dim_loc && (!z_f16 || aligned_hc(z_f16)) &&
                                q8p_fused_out_ok(q, rk.tree_active, lw.ssm_out, rk.d_gdn_out, z_ptr + z_off, z_stride,
                                                 partial_override ? partial_override : rk.d_partial, cfg.n_embd, v_dim_loc, M, wide) &&
                                (gdn_out_q8p = q8p_int8_room(q, M, v_dim_loc)).x) {
-                        ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 9.0);
-                        prof_emit(qwen4_xb::launch_gdn_norm_quant_q8p(q, rk.d_gdn_out, z_ptr + z_off, z_stride, lw.ssm_norm,
-                                                                      gdn_out_q8p.x, gdn_out_q8p.scale, v_dim_loc, M, cfg.rms_eps));
+                        ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * (z_f16 ? 7.0 : 9.0));
+                        const auto norm = [&](const auto* z) {
+                            prof_emit(qwen4_xb::launch_gdn_norm_quant_q8p(q, rk.d_gdn_out, z, z_stride, lw.ssm_norm,
+                                                                          gdn_out_q8p.x, gdn_out_q8p.scale, v_dim_loc, M, cfg.rms_eps));
+                        };
+                        if (z_f16) norm(z_f16); else norm(z_ptr + z_off);
+                    } else if (z_f16) {   // the kernels below read FP32 gates: put them in the free half of d_qkvz
+                        ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 6.0);
+                        float* z32 = rk.d_qkvz + static_cast<size_t>(M) * qkvz_stride / 2;
+                        prof_emit(qwen4_xb::launch_widen(q, z_f16, z_stride, z32, v_dim_loc, M));
+                        z_ptr = z32;
+                        z_stride = v_dim_loc;
+                        z_off = 0;
+                    }
+                    if (gdn_out_rows.x || gdn_out_q8p.x) {
                     } else
 #endif
                     if (gdn_xe_fuse_prf) {
