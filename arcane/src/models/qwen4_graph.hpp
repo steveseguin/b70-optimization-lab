@@ -171,6 +171,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_q5k_prefill_fast.hpp"
 #include "qwen4_prefill_fusion_fast.hpp"
 #include "qwen4_xb_prefill_fast.hpp"
+#include "qwen4_gdn_step_fast.hpp"
 #endif
 #include "xe2_gdn_fused.hpp"
 #include "xe2_gdn_ba_fused.hpp"
@@ -7032,6 +7033,20 @@ private:
                conv_dim_loc == (2 * hk_local + hv_local) * S && v_dim_loc == hv_local * S && n == conv_dim_loc + v_dim_loc && n >= 4096 &&
                aligned_hc(rk.d_qkvz) && aligned_hc(lw.ssm_conv1d) && aligned_hc(q_buf) && aligned_hc(k_buf) && aligned_hc(v_buf);
     }
+    // Wave-26Z: may q, k, v and the recurrence output of that prefill be FP16 as well (in the first half of their buffers)?
+    // Asked before the conv1d, so it covers gdn_step and the gated norm too. z: the FP16 gate columns in d_qkvz.
+    bool gdn_step_f16_ok(const sycl::queue& q, const RankState& rk, const LayerShard& lw, const sycl::half* z, int z_stride,
+                         const float* p_out, const qwen4_gdn_v2::Step& a, bool wide) const {
+        static const bool on = env_flag("B70_QWEN4_GDN_STEP_V2", true) && std::getenv("B70_GDN_XMX_PREC") == nullptr && [] {
+            const char* s = std::getenv("B70_GDN_XMX_PREFILL");   // as in run_gdn_prefill_rank_128
+            return !s || std::strcmp(s, "1") == 0 || std::strcmp(s, "2") == 0;
+        }();
+        return on && qwen4_gdn_fast::enabled() && quality_mode != QualityMode::Lossless && !::b70::verify_mode_on() && !wide &&
+               !rk.tree_active && a.M <= prefill_mb_cap && qwen4_gdn_fast::applicable(q, a) && aligned_hc(z) && z_stride % 16 == 0 &&
+               (xb_prefill_ok(q, rk.tree_active, lw.ssm_out, p_out, cfg.n_embd, v_dim_loc, a.M, wide) ||
+                q8p_fused_out_ok(q, rk.tree_active, lw.ssm_out, rk.d_gdn_out, reinterpret_cast<const float*>(z), z_stride, p_out,
+                                 cfg.n_embd, v_dim_loc, a.M, wide));
+    }
     // y [M, w.N] = cur . w^T from the INT8 rows if there are any, else from the FP16 plane.
     static void q8p_project(sycl::queue& q, const DenseWeight& w, const sycl::half* plane, const Q8pRows& a, float* y, int M) {
         prof_emit(a.x ? qwen4_q8p::launch_int8(q, w.ptr, a.x, a.scale, y, w.N, w.K, M)
@@ -8832,6 +8847,15 @@ private:
             launch_gdn_fused_rank(r, lw, M, save_snaps, use_dc, gdn_xe_fuse_dec, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                   z_ptr, z_stride, z_off, in_stride, fuse_ba_step, target);
         } else {
+#ifndef B70_XE_LPG
+            const auto half_of = [](float* p) { return reinterpret_cast<sycl::half*>(p); };
+            // The state pointer is set below; its slab only has whole, 64-byte aligned layers.
+            qwen4_gdn_v2::Step step16{half_of(q_buf), half_of(k_buf), half_of(v_buf), g_buf, beta_buf, rk.d_ssm_state_slab, rk.d_ssm_state_slab,
+                                      half_of(rk.d_gdn_out), M, hk_local, hv_local, gdn_shard_qk ? 0 : (r * hv_local),
+                                      cfg.hf_gdn_grouped ? (H_v / H_k) : 0};
+            const bool step_f16 = qkvz_f16 && !save_snaps && !use_dc &&
+                                  gdn_step_f16_ok(q, rk, lw, qkvz_f16 + z_off, z_stride, partial_override ? partial_override : rk.d_partial, step16, wide);
+#endif
             {
                 double conv_bytes = static_cast<double>(conv_dim_loc) * (6.0 + 2.0 * M + (conv_ring && M > 1 ? 3.0 * (M - 1) : 0.0)) * 4.0;
                 ScopedProfSink _(pr, "gdn_conv1d", conv_bytes);
@@ -8860,7 +8884,10 @@ private:
                                                  in_stride, M, hk_local, hv_local, cfg.rms_eps};
                     const qwen4_pf::Conv<8, sycl::half> conv16{qkvz_f16, lw.ssm_conv1d, conv_ptr, q_buf, k_buf, v_buf,
                                                                in_stride, M, hk_local, hv_local, cfg.rms_eps};
-                    if (qkvz_f16) prof_emit(qwen4_pf::launch_conv(q, conv16, conv_ptr, [](sycl::event e) { prof_emit(std::move(e)); }));
+                    const qwen4_gdn_v2::ConvF16<8> conv_v2{qkvz_f16, lw.ssm_conv1d, conv_ptr, half_of(q_buf), half_of(k_buf), half_of(v_buf),
+                                                           in_stride, M, hk_local, hv_local, cfg.rms_eps};
+                    if (step_f16) prof_emit(qwen4_gdn_v2::launch_conv(q, conv_v2, conv_ptr, [](sycl::event e) { prof_emit(std::move(e)); }));
+                    else if (qkvz_f16) prof_emit(qwen4_pf::launch_conv(q, conv16, conv_ptr, [](sycl::event e) { prof_emit(std::move(e)); }));
                     else          prof_emit(qwen4_pf::launch_conv(q, conv, conv_ptr, [](sycl::event e) { prof_emit(std::move(e)); }));
 #endif
                 } else if (S == 128) {
@@ -8945,6 +8972,13 @@ private:
                     if (rk.tree_active) throw std::logic_error("Qwen4: DDTree verify reached the prefill GDN path");
                     {
                         ScopedProfSink _(pr, "gdn_step", gdn_step_bytes);
+#ifndef B70_XE_LPG
+                        if (step_f16) {
+                            step16.state = ssm_in_ptr;
+                            step16.dst = final_dst ? final_dst : ssm_in_ptr;
+                            prof_emit(qwen4_gdn_fast::submit(q, step16));
+                        } else
+#endif
                         if (S == 128) {
                             run_gdn_prefill_rank_128(r, M, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                                      ssm_in_ptr, final_dst, hv_off, hf_v_per_k, ssm_ring, work.stride);
@@ -8965,7 +8999,9 @@ private:
                     if (gdn_out_rows.x) {
                         ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * (z_f16 ? 7.0 : 9.0));
                         const auto norm = [&](const auto* z) {
-                            prof_emit(qwen4_xb::launch_gdn_norm_quant(q, rk.d_gdn_out, z, z_stride, lw.ssm_norm,
+                            prof_emit(step_f16 ? qwen4_gdn_v2::launch_norm_quant(q, step16.out, z_f16, z_stride, lw.ssm_norm,
+                                                     xb_signs(q, lw.ssm_out.ptr, v_dim_loc), gdn_out_rows.x, gdn_out_rows.scale, v_dim_loc, M, cfg.rms_eps)
+                                               : qwen4_xb::launch_gdn_norm_quant(q, rk.d_gdn_out, z, z_stride, lw.ssm_norm,
                                                                       xb_signs(q, lw.ssm_out.ptr, v_dim_loc), gdn_out_rows.x, gdn_out_rows.scale,
                                                                       v_dim_loc, M, cfg.rms_eps));
                         };
@@ -8976,7 +9012,9 @@ private:
                                (gdn_out_q8p = q8p_int8_room(q, M, v_dim_loc)).x) {
                         ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * (z_f16 ? 7.0 : 9.0));
                         const auto norm = [&](const auto* z) {
-                            prof_emit(qwen4_xb::launch_gdn_norm_quant_q8p(q, rk.d_gdn_out, z, z_stride, lw.ssm_norm,
+                            prof_emit(step_f16 ? qwen4_gdn_v2::launch_norm_quant(q, step16.out, z_f16, z_stride, lw.ssm_norm, nullptr,
+                                                     gdn_out_q8p.x, gdn_out_q8p.scale, v_dim_loc, M, cfg.rms_eps)
+                                               : qwen4_xb::launch_gdn_norm_quant_q8p(q, rk.d_gdn_out, z, z_stride, lw.ssm_norm,
                                                                           gdn_out_q8p.x, gdn_out_q8p.scale, v_dim_loc, M, cfg.rms_eps));
                         };
                         if (z_f16) norm(z_f16); else norm(z_ptr + z_off);
@@ -8984,6 +9022,10 @@ private:
                         ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 6.0);
                         float* z32 = rk.d_qkvz + static_cast<size_t>(M) * qkvz_stride / 2;
                         prof_emit(qwen4_xb::launch_widen(q, z_f16, z_stride, z32, v_dim_loc, M));
+                        if (step_f16) {   // and FP32 rows in d_gdn_out; v is free by now
+                            prof_emit(qwen4_xb::launch_widen(q, step16.out, v_dim_loc, v_buf, v_dim_loc, M));
+                            prof_emit(q.memcpy(rk.d_gdn_out, v_buf, static_cast<size_t>(M) * v_dim_loc * sizeof(float)));
+                        }
                         z_ptr = z32;
                         z_stride = v_dim_loc;
                         z_off = 0;

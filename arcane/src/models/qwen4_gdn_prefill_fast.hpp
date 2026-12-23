@@ -17,6 +17,9 @@
 //   strictly disabled in Lossless and verify modes.
 // - Runtime toggle: B70_QWEN4_GDN_FAST (default 1; =0 restores exact GdnXmxChunkPrepKernel + GdnXmxSeqKernel).
 //   Explicit B70_GDN_XMX_PREC overrides this path in qwen4_graph.hpp.
+// - Wave-26Z: Q, K, V and out may be FP16 (T = half). At 2048 rows the FP32 ones are 100 MB per launch, whose bare copy
+//   already takes 3/4 of the kernel's time. Q and K were rounded to FP16 here anyway, so only V and out lose bits.
+//   The state and all accumulators stay FP32. See qwen4_gdn_step_fast.hpp for the producer and the readers.
 #include "device.hpp"
 #include <cctype>
 #include <cstdint>
@@ -38,21 +41,33 @@ namespace esx = sycl::ext::intel::experimental::esimd;
 using hf = sycl::half;
 using f16v = es::simd<float, 16>;
 
-struct Args {
-    const float* Q = nullptr;      // [M][H_k][128]
-    const float* K = nullptr;      // [M][H_k][128]
-    const float* V = nullptr;      // [M][H_v][128]
+template <class T>                 // float, or half (Wave-26Z)
+struct ArgsT {
+    const T* Q = nullptr;          // [M][H_k][128]
+    const T* K = nullptr;          // [M][H_k][128]
+    const T* V = nullptr;          // [M][H_v][128]
     const float* g = nullptr;      // [M][H_v] (decay gate <= 0)
     const float* beta = nullptr;   // [M][H_v]
     const float* state = nullptr;  // [H_v][128 v][128 k]
     float* dst = nullptr;          // same shape, may alias state
-    float* out = nullptr;          // [M][H_v][128]
+    T* out = nullptr;              // [M][H_v][128]
     int M = 0;
     int H_k = 0;
     int H_v = 0;
     int hv_off = 0;
     int hf_v_per_k = 0;
 };
+using Args = ArgsT<float>;
+
+// FP32 -> FP16. Finite values beyond the FP16 range become +-65504; Inf and NaN stay what they are.
+template <int N>
+SYCL_ESIMD_FUNCTION inline es::simd<hf, N> to_half(es::simd<float, N> v) {
+    es::simd<uint32_t, N> u = v.template bit_cast_view<uint32_t>();
+    const es::simd<uint32_t, N> a = u & 0x7fffffffu, top = (u & 0x80000000u) | 0x477fe000u;
+    u.merge(top, (a > 0x477fe000u) & (a < 0x7f800000u));
+    const es::simd<float, N> c = u.template bit_cast_view<float>();
+    return es::simd<hf, N>(c);
+}
 
 inline bool enabled() {
     static const bool on = [] {
@@ -95,8 +110,9 @@ SYCL_ESIMD_FUNCTION inline __attribute__((always_inline)) void each(const F& f) 
     if constexpr (I < N) { f(std::integral_constant<int, I>{}); each<I + 1, N>(f); }
 }
 
-template <int kBlocks = 32>        // 4-row state blocks per work-group: 32 = whole 128-row head
+template <int kBlocks = 32, class Io = float>   // 4-row state blocks per work-group: 32 = whole 128-row head
 struct Kernel {
+    static constexpr bool kHalf = std::is_same_v<Io, hf>;
     static_assert(kBlocks == 32, "kOut/flush assume one work-group owns the full 128-row head");
     static constexpr int kChunk = 32;
     static constexpr int kBuild = 16, kPrep = 8, kLead = 3, kPf = 1, kPfV = 1;
@@ -119,25 +135,36 @@ struct Kernel {
     static constexpr auto kC = esx::cache_hint::cached;
     static constexpr auto kU = esx::cache_hint::uncached;
 
-    Args a;
+    ArgsT<Io> a;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
     }
 
-    struct Surf { const float* p; unsigned h, pitch; };
-    static constexpr unsigned kW = 128u * 4u - 1u;
+    struct Surf { const Io* p; unsigned h, pitch; };
+    static constexpr unsigned kW = 128u * 4u - 1u, kWio = 128u * sizeof(Io) - 1u;   // of the state, and of Q, K, V, out
 
     // [8 k][16 t] of a [t][k] surface; rows past the end read as zero.
     static SYCL_ESIMD_FUNCTION inline es::simd<float, 128> load_t(const Surf& s, int k, int t) {
         es::simd<uint32_t, 128> u = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
-            reinterpret_cast<const uint32_t*>(s.p), kW, s.h, s.pitch, k, t);
+            reinterpret_cast<const uint32_t*>(s.p), kWio, s.h, s.pitch, k, t);
         return u.bit_cast_view<float>().read();
     }
     static SYCL_ESIMD_FUNCTION inline es::simd<float, 128> load_v(const Surf& s, int row, int c) {
-        es::simd<uint32_t, 128> u = esx::lsc_load_2d<uint32_t, 4, 32, 1, true, false>(
-            reinterpret_cast<const uint32_t*>(s.p), kW, s.h, s.pitch, row, c * kChunk);
-        return u.bit_cast_view<float>().read();
+        if constexpr (kHalf) {   // two columns per dword
+            es::simd<uint32_t, 64> u = esx::lsc_load_2d<uint32_t, 2, 32, 1, true, false>(
+                reinterpret_cast<const uint32_t*>(s.p), kWio, s.h, s.pitch, row / 2, c * kChunk);
+            auto x = u.template bit_cast_view<hf>();
+            es::simd<float, 128> v;
+            each<0, 4>([&](auto J) SYCL_ESIMD_FUNCTION {
+                v.template select<32, 1>(J * 32) = es::simd<float, 32>(x.template select<32, 2>((J >> 1) * 64 + (J & 1)));
+            });
+            return v;
+        } else {
+            es::simd<uint32_t, 128> u = esx::lsc_load_2d<uint32_t, 4, 32, 1, true, false>(
+                reinterpret_cast<const uint32_t*>(s.p), kWio, s.h, s.pitch, row, c * kChunk);
+            return u.bit_cast_view<float>().read();
+        }
     }
     // rows (2i, 2i + 1) -> VNNI pairs.
     template <int R>
@@ -174,6 +201,16 @@ struct Kernel {
     SYCL_ESIMD_FUNCTION void build(int b, int c, const Surf& Ks, const Surf& Qs) const {
         const int k = (b >> 1) * 16, t = c * kChunk + (b & 1) * 16;
         const uint32_t at = tiles(c) + uint32_t(b) * kTile;
+        if constexpr (kHalf) {   // the transposed dwords of FP16 rows are the tile
+            const auto load = [&](const Surf& s) SYCL_ESIMD_FUNCTION {
+                return es::simd<uint32_t, 128>(esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                    reinterpret_cast<const uint32_t*>(s.p), kWio, s.h, s.pitch, k / 2, t));
+            };
+            const es::simd<uint32_t, 128> kt = load(Ks), qt = load(Qs);
+            es::slm_block_store<uint32_t, 128>(at + kKT, kt);
+            es::slm_block_store<uint32_t, 128>(at + kQT, qt);
+            return;
+        }
         es::simd<float, 128> k0 = load_t(Ks, k, t), k1 = load_t(Ks, k + 8, t), q0 = load_t(Qs, k, t), q1 = load_t(Qs, k + 8, t);
         es::slm_block_store<hf, 128>(at + kKT, vnni<8>(k0));
         es::slm_block_store<hf, 128>(at + kKT + 256, vnni<8>(k1));
@@ -238,6 +275,16 @@ struct Kernel {
         return v;
     }
     SYCL_ESIMD_FUNCTION void flush(int b, int c, int h, const Surf& Vs) const {
+        if constexpr (kHalf) {   // 8 rows x 32 columns: whole cache lines
+            const int k = (b >> 2) * 32, t = (b & 3) * 8;
+            es::simd<hf, 256> v;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                v.template select<32, 1>(i * 32) = to_half<32>(es::slm_block_load<float, 32>(
+                    kOut + uint32_t(c & 1) * kOutSlot + uint32_t(t + i) * 512u + uint32_t(k) * 4u));
+            esx::lsc_store_2d<hf, 32, 8>(a.out + size_t(h) * 128, kWio, Vs.h, Vs.pitch, k, c * kChunk + t, v);
+            return;
+        } else {
         const int k = (b >> 1) * 16, t = (b & 1) * 16;
         #pragma unroll
         for (int r = 0; r < 16; r += 8) {
@@ -246,7 +293,8 @@ struct Kernel {
             for (int i = 0; i < 8; ++i)
                 v.template select<16, 1>(i * 16) = es::slm_block_load<float, 16>(
                     kOut + uint32_t(c & 1) * kOutSlot + uint32_t(t + r + i) * 512u + uint32_t(k) * 4u);
-            esx::lsc_store_2d<float, 16, 8>(a.out + size_t(h) * 128, kW, Vs.h, Vs.pitch, k, c * kChunk + t + r, v);
+            esx::lsc_store_2d<float, 16, 8>(a.out + size_t(h) * 128, kWio, Vs.h, Vs.pitch, k, c * kChunk + t + r, v);
+        }
         }
     }
     SYCL_ESIMD_FUNCTION void warm(int c, int h) const {
@@ -349,9 +397,9 @@ struct Kernel {
         const int tid = int(it.get_local_id(0)), wg = int(it.get_group(0));
         const int h = wg;
         const int hk = (a.hf_v_per_k > 0 ? (a.hv_off + h) / a.hf_v_per_k : a.hv_off + h) % a.H_k;
-        const Surf Ks{a.K + size_t(hk) * 128, unsigned(a.M) - 1u, unsigned(a.H_k) * 512u - 1u};
-        const Surf Qs{a.Q + size_t(hk) * 128, unsigned(a.M) - 1u, unsigned(a.H_k) * 512u - 1u};
-        const Surf Vs{a.V + size_t(h) * 128, unsigned(a.M) - 1u, unsigned(a.H_v) * 512u - 1u};
+        const Surf Ks{a.K + size_t(hk) * 128, unsigned(a.M) - 1u, unsigned(a.H_k) * (kWio + 1u) - 1u};
+        const Surf Qs{a.Q + size_t(hk) * 128, unsigned(a.M) - 1u, unsigned(a.H_k) * (kWio + 1u) - 1u};
+        const Surf Vs{a.V + size_t(h) * 128, unsigned(a.M) - 1u, unsigned(a.H_v) * (kWio + 1u) - 1u};
         const int nc = (a.M + kChunk - 1) / kChunk;
         // Interval n = -kLead .. nc (the last only stores), one barrier between them.
         if (tid < kBlocks) {
@@ -449,11 +497,15 @@ struct Kernel {
     // 16 threads: 128 dims in 8 columns of 64 B, two 16-row halves.
     template <esx::cache_hint L1>
     static SYCL_ESIMD_FUNCTION inline void fetch(int b, int c, const Surf& s) {
-        esx::lsc_prefetch_2d<float, 16, 16, 1, L1, kC>(s.p, kW, s.h, s.pitch, (b >> 1) * 16, c * kChunk + (b & 1) * 16);
+        if constexpr (kHalf)
+            esx::lsc_prefetch_2d<uint32_t, 16, 8, 1, L1, kC>(reinterpret_cast<const uint32_t*>(s.p), kWio, s.h, s.pitch, (b >> 2) * 16, c * kChunk + (b & 3) * 8);
+        else
+            esx::lsc_prefetch_2d<float, 16, 16, 1, L1, kC>(s.p, kWio, s.h, s.pitch, (b >> 1) * 16, c * kChunk + (b & 1) * 16);
     }
 };
 
-inline bool applicable(const sycl::queue& q, const Args& a) {
+template <class T>
+inline bool applicable(const sycl::queue& q, const ArgsT<T>& a) {
     const auto aligned = [](const void* p, uintptr_t n) {
         return p != nullptr && (reinterpret_cast<uintptr_t>(p) & (n - 1)) == 0;
     };
@@ -469,8 +521,9 @@ inline bool applicable(const sycl::queue& q, const Args& a) {
            q.get_device().get_info<sycl::info::device::local_mem_size>() >= Kernel<32>::kSlm;
 }
 
-inline sycl::event submit(sycl::queue& q, const Args& a) {
-    using K = Kernel<32>;
+template <class T>
+inline sycl::event submit(sycl::queue& q, const ArgsT<T>& a) {
+    using K = Kernel<32, T>;
     return q.parallel_for(sycl::nd_range<1>(size_t(a.H_v) * K::kGroups * K::kThreads, K::kThreads), K{a});
 }
 

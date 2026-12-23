@@ -10044,7 +10044,8 @@ def make_http_handler(
                     elif ollama and "stop_token_ids" in body.get("options", {}):
                         req["stop_token_ids"] = body["options"]["stop_token_ids"]
                 limit_field = "max_completion_tokens" if req.get("max_completion_tokens") is not None else "max_tokens"
-                max_tokens = 512 if req.get(limit_field) is None else req[limit_field]
+                # Omitted or null limits mean generate until EOS or context room (#631), not 512.
+                max_tokens = _MAX_GENERATION_TOKENS if req.get(limit_field) is None else req[limit_field]
                 if not ollama and (type(max_tokens) is not int or not 0 <= max_tokens <= _MAX_GENERATION_TOKENS):
                     raise ChatRequestError(f"{limit_field} must be an integer between 0 and {_MAX_GENERATION_TOKENS}")
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
