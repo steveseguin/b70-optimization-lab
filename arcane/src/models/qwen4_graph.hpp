@@ -155,6 +155,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_wide_qsa.hpp"
 #include "qwen4_wide_fast.hpp"
 #include "qwen4_qsa_sparse_q8.hpp"
+#include "qwen4_qsa_sparse_int8.hpp"
 #ifndef B70_XE_LPG
 #include "qwen4_m8_fast.hpp"
 #include "qwen4_xebit4_moe_fast.hpp"
@@ -8196,6 +8197,11 @@ private:
                     launch_gqa_flash_decode_256_tree<true>(q, rk.d_q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
                                                            rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
                                                            pos0, h_loc, kv_loc, attn_scale, rk.tree);
+                } else if (do_sparse && quality_mode != QualityMode::Lossless &&
+                           qwen4_qsa_int8::try_launch(q, {rk.d_q, k_q8, k_sc, v_q8, v_sc, rk.d_top_blocks, rk.d_attn,
+                                                          M, pos0, n_top_pool, h_loc, kv_loc, attn_scale},
+                                                      cfg.head_dim, kpool)) {
+                    // Wave-26P: INT8 XMX Q8_0 sparse prefill (B70_QSA_SPARSE_Q8_INT8=0 restores Wave-26E FP16).
                 } else if (do_sparse && quality_mode != QualityMode::Lossless &&
                            qwen4_qsa_q8::try_launch<true>(q, {rk.d_q, k_q8, k_sc, v_q8, v_sc, rk.d_top_blocks, rk.d_attn,
                                                               M, pos0, n_top_pool, h_loc, kv_loc, attn_scale},

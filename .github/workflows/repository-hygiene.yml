@@ -942,6 +942,10 @@ jobs:
         working-directory: arcane/benchmarks
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_qualify_wide_tasks
+      - name: Test prefill JSON strict quality gate on CPU
+        working-directory: arcane/benchmarks
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v test_prefill_quality_gate
       - name: Test Wave-25B online LCP shared-prefix tracker on CPU
         timeout-minutes: 2
         run: |
