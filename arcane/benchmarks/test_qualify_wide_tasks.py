@@ -147,6 +147,56 @@ class ExactEvidence(unittest.TestCase):
             q.compare(runs, self.args(mock=True), True)
 
 
+class NativeTraceEvidence(unittest.TestCase):
+    def fixture(self):
+        run = {"rows": [{"key": "x", "text": "answer"}, {"key": "y", "text": "other"}]}
+        x = dict(key="x", input_ids_sha256=q.digest([1]), output_ids=[7], replica=0)
+        y = dict(key="y", input_ids_sha256=q.digest([2]), output_ids=[8], replica=1)
+        records = [{"pid": 5, "card": "2"}, {"pid": 6, "card": "4"}, y, x,
+                   {"native": {"card": "2", "prefix": {}}},
+                   {"native": {"card": "4", "prefix": {}}}]
+        return run, records
+
+    def test_complete_receipts_join_independent_of_http_completion_order(self):
+        run, records = self.fixture()
+        q.attach_native_evidence(records, run, ["2", "4"])
+        self.assertEqual([row["output_ids"] for row in run["rows"]], [[7], [8]])
+        self.assertEqual([row["text"] for row in run["rows"]], ["answer", "other"])
+        self.assertEqual([p["card"] for p in run["native"]], ["2", "4"])
+
+    def test_duplicate_request_receipt_cannot_overwrite_output(self):
+        run, records = self.fixture()
+        records.insert(4, dict(records[3], output_ids=[999]))
+        with self.assertRaisesRegex(RuntimeError, "duplicate native request"):
+            q.attach_native_evidence(records, run, ["2", "4"])
+        self.assertNotIn("output_ids", run["rows"][0])
+
+    def test_unexpected_or_missing_native_request_receipt(self):
+        for mutation in ("extra", "missing"):
+            with self.subTest(mutation=mutation):
+                run, records = self.fixture()
+                if mutation == "extra":
+                    records.insert(4, dict(records[3], key="z"))
+                else:
+                    records.pop(3)
+                with self.assertRaisesRegex(RuntimeError, "missing or unexpected"):
+                    q.attach_native_evidence(records, run, ["2", "4"])
+
+    def test_duplicate_native_card_does_not_mask_missing_replica(self):
+        run, records = self.fixture()
+        records[-1] = {"native": {"card": "2"}}
+        with self.assertRaisesRegex(RuntimeError, "diagnostic topology"):
+            q.attach_native_evidence(records, run, ["2", "4"])
+
+    def test_native_record_cannot_overwrite_http_fields_or_invent_replica(self):
+        for field, value in (("text", "forged"), ("replica", 2), ("replica", True)):
+            with self.subTest(field=field, value=value):
+                run, records = self.fixture()
+                records[3][field] = value
+                with self.assertRaisesRegex(RuntimeError, "invalid native request receipt"):
+                    q.attach_native_evidence(records, run, ["2", "4"])
+
+
 class Statistics(unittest.TestCase):
     def test_intervals_and_exact(self):
         self.assertEqual(q.mcnemar(0, 0), 1)
@@ -182,7 +232,8 @@ class Statistics(unittest.TestCase):
 
     def test_ring_pair_rejects_different_stop_ids(self):
         args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
-        row = dict(error=None, input_ids_sha256=q.digest([1]), output_ids=[1, 2], stop_ids=[0, 909], position="early")
+        row = dict(error=None, input_ids_sha256=q.digest([1]), output_ids=[1, 2] + [0]*31,
+                   stop_ids=[0, 909], position="early", boundary=2304, last_position=2335)
         runs = [dict(arm=arm, seed=2, seconds=1, rows=[],
                      native=[{"ring": {"retrieval-0": dict(row)}}]) for arm in "AB"]
         self.assertEqual(q.compare(runs, args, True)["ring_replay"]["paired"]["both_pass"], 1)
@@ -201,6 +252,34 @@ class Statistics(unittest.TestCase):
         runs[1]["native"][0]["ring"]["retrieval-0"]["output_ids"] = []
         with self.assertRaisesRegex(ValueError, "output_ids"):
             q.compare(runs, args, True)
+
+    def test_ring_pair_rejects_equal_truncated_traces(self):
+        args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
+        row = dict(error=None, input_ids_sha256=q.digest([1]), output_ids=[1]*32,
+                   stop_ids=[0], position="early", boundary=2304, last_position=2335)
+        runs = [dict(arm=arm, seed=2, seconds=1, rows=[],
+                     native=[{"ring": {"retrieval-0": dict(row)}}]) for arm in "AB"]
+        for exact in (False, True):
+            with self.subTest(exact=exact), self.assertRaisesRegex(ValueError, "incomplete ring output_ids"):
+                q.compare(runs, args, exact)
+
+    def test_ring_pair_rejects_nonwrapping_receipt(self):
+        args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
+        row = dict(error=None, input_ids_sha256=q.digest([1]), output_ids=[1]*33,
+                   stop_ids=[0], position="early", boundary=2303, last_position=2334)
+        runs = [dict(arm=arm, seed=2, seconds=1, rows=[],
+                     native=[{"ring": {"retrieval-0": dict(row)}}]) for arm in "AB"]
+        with self.assertRaisesRegex(ValueError, "boundary/last_position"):
+            q.compare(runs, args, True)
+
+    def test_ring_pair_rejects_inconsistent_last_position(self):
+        args = q.argparse.Namespace(slo_ms=200, itl_slo_ms=50)
+        row = dict(error=None, input_ids_sha256=q.digest([1]), output_ids=[1]*33,
+                   stop_ids=[0], position="early", boundary=2304, last_position=2334)
+        runs = [dict(arm=arm, seed=2, seconds=1, rows=[],
+                     native=[{"ring": {"retrieval-0": dict(row)}}]) for arm in "AB"]
+        with self.assertRaisesRegex(ValueError, "boundary/last_position"):
+            q.compare(runs, args, False)
 
     def test_schedule(self):
         self.assertEqual(q.schedule("abba", 0), "ABBA")
@@ -345,6 +424,12 @@ class Native(unittest.TestCase):
         task = q.Task("retrieval-0", "retrieval", "", "RX12345678")
         self.assertIsNone(q.validate(task, row["text"]))
         self.assertEqual(q.validate(task, row["raw_piece_text"]), "wrong_answer")
+
+    def test_ring_probe_rejects_missing_step_output(self):
+        w = RingFixture(RING_OUTPUT)
+        with patch.object(w, "wide_step", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "invalid ring output ID"):
+                q.ring_probe(w, w, [3]*2048, [0, 909], server)
 
     def test_ring_empty_padding_cannot_fake_boundary(self):
         w = RingFixture(RING_OUTPUT)

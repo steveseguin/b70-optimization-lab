@@ -41,6 +41,8 @@ CHECKPOINT = {
 WIDE, PREFILL, Q4 = "B70_QWEN4_WIDE_FAST", "B70_QWEN4_PREFILL_FAST", "B70_INK_WIDE_KV_Q4"
 FAMILIES = ("json", "code", "retrieval", "exact")
 RING = 1152
+RING_DECODE_STEPS = 32
+RING_OUTPUT_TOKENS = 1 + RING_DECODE_STEPS
 RING_POSITIONS = ("early", "middle", "late")
 
 
@@ -353,7 +355,7 @@ def ring_probe(worker, tokenizer, ids, stop_ids, server):
     # Replay a real retrieval prompt, extending a log line so that the very
     # first decode row wraps. Continue fixed steps even if a chat stop arrives.
     end = math.ceil(len(ids)/RING)*RING
-    if end + 32 > worker.ctx:
+    if end + RING_DECODE_STEPS > worker.ctx:
         raise ValueError("increase --ctx for ring replay")
     cut = next(j for j in range(20, len(ids)) if b"\n" in tokenizer.piece_bytes(ids[j]))
     padding = worker.encode_text(" pending", False)
@@ -367,9 +369,14 @@ def ring_probe(worker, tokenizer, ids, stop_ids, server):
     worker.reset()
     for pos in range(0, end, 512):
         next_id = worker.wide_chunk_step(0, pos, prompt[pos:pos+512], pos+512 >= end)
+    if type(next_id) is not int or next_id < 0:
+        raise ValueError("invalid initial ring output ID")
     output = [next_id]
-    for pos in range(end, end+32):
-        output += worker.wide_step([(0, pos, output[-1])])
+    for pos in range(end, end+RING_DECODE_STEPS):
+        step = worker.wide_step([(0, pos, output[-1])])
+        if len(step) != 1 or type(step[0]) is not int or step[0] < 0:
+            raise ValueError(f"invalid ring output ID at position {pos}")
+        output.extend(step)
     decoder = server.Utf8StreamDecoder()
     splitter = server.InklingStreamSplitter()
     raw, reasoning, visible = [], [], []
@@ -651,6 +658,35 @@ def check_health(h, args, run, log):
                 raise RuntimeError(f"health {key}={h.get(key)!r}, expected {value!r}")
 
 
+def attach_native_evidence(records, run, cards):
+    """Join exactly one native receipt to each completed HTTP request."""
+    keys = [row["key"] for row in run["rows"]]
+    if len(set(keys)) != len(keys):
+        raise RuntimeError("duplicate HTTP request key")
+    tokens = {}
+    native = []
+    for record in records:
+        if "key" in record:
+            key = record["key"]
+            if type(key) is not str or key in tokens:
+                raise RuntimeError(f"invalid or duplicate native request key: {key!r}")
+            if (set(record) != {"key", "input_ids_sha256", "output_ids", "replica"}
+                    or type(record["replica"]) is not int or not 0 <= record["replica"] < len(cards)):
+                raise RuntimeError(f"invalid native request receipt: {key!r}")
+            tokens[key] = record
+        if "native" in record:
+            native.append(record["native"])
+    if set(tokens) != set(keys):
+        raise RuntimeError("missing or unexpected native request keys")
+    # The worker emits diagnostics in replica order. A duplicate card must
+    # not stand in for the missing diagnostics of another replica.
+    if ([probe.get("card") for probe in native] != list(cards)):
+        raise RuntimeError("native diagnostic topology mismatch")
+    for row in run["rows"]:
+        row.update(tokens[row["key"]])
+    run["native"] = native
+
+
 @contextmanager
 def endpoint(args, run):
     arm = run["arm"]
@@ -734,12 +770,7 @@ def endpoint(args, run):
                 if run["gpu_faults"] or errors or proc.returncode:
                     raise RuntimeError(f"server rc={proc.returncode}, monitor={errors}, faults={run['gpu_faults']}")
             records = [json.loads(line) for line in trace.read_text().splitlines()]
-            tokens = {r["key"]: r for r in records if "key" in r}
-            for row in run["rows"]:
-                row.update(tokens[row["key"]])
-            run["native"] = [r["native"] for r in records if "native" in r]
-            if len(run["native"]) != args.replicas:
-                raise RuntimeError("missing native diagnostics")
+            attach_native_evidence(records, run, [w["card"] for w in workers])
         except BaseException:
             run["stderr"] = log.read_text(errors="replace")[-6000:]
             print(run["stderr"], file=sys.stderr)
@@ -839,12 +870,22 @@ def compare(runs, args, exact):
                     sids = row.get("stop_ids")
                     if not isinstance(sids, list) or any(type(t) is not int or t < 0 for t in sids):
                         raise ValueError(f"missing or invalid ring stop_ids for {key}")
-                    if exact:
-                        oids = row.get("output_ids")
-                        if not isinstance(oids, list) or not oids or any(type(t) is not int or t < 0 for t in oids):
-                            raise ValueError(f"missing, invalid or empty ring output_ids for {key}")
+                    # Ring replays always retain the initial prediction plus
+                    # all fixed decode steps, even after a visible stop.
+                    # Matching truncated traces cannot qualify as exact (or
+                    # support a scored fixed-horizon answer in another mode).
+                    oids = row.get("output_ids")
+                    if (not isinstance(oids, list) or len(oids) != RING_OUTPUT_TOKENS
+                            or any(type(t) is not int or t < 0 for t in oids)):
+                        raise ValueError(f"missing, invalid or incomplete ring output_ids for {key}")
+                    boundary, last = row.get("boundary"), row.get("last_position")
+                    if (type(boundary) is not int or boundary <= 0 or boundary % RING
+                            or type(last) is not int or last != boundary + RING_DECODE_STEPS - 1):
+                        raise ValueError(f"invalid ring replay boundary/last_position for {key}")
                 if item["input_ids_sha256"] != other["input_ids_sha256"]:
                     raise RuntimeError("ring replay input mismatch")
+                if item["boundary"] != other["boundary"]:
+                    raise RuntimeError("ring replay boundary mismatch")
                 if item.get("position") not in RING_POSITIONS or item["position"] != other.get("position"):
                     raise RuntimeError("ring replay retrieval position mismatch")
                 if item["stop_ids"] != other["stop_ids"]:
