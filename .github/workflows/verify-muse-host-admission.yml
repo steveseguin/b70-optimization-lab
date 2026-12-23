@@ -1,0 +1,63 @@
+name: Verify Muse host admission separation
+on:
+  push:
+    branches: [dot/verify-muse-host-admission]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            arcane
+            cli
+            tools
+      - name: Exact baseline and candidate analyzer
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git fetch --depth=1 --filter=blob:none origin 0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb
+          git checkout 0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb -- arcane/tools/b70_engine.cpp arcane/src/models/muse_glimmer_dflash_host.hpp tools/test_analyze_arcane_tu_coupling.py
+          rm arcane/include/runtime/muse_glimmer_dflash_admission.hpp
+          set +e
+          python3 -B tools/analyze_arcane_tu_coupling.py --check --json > "$RUNNER_TEMP/baseline.json"
+          rc=$?
+          set -e
+          test "$rc" = 1
+          python3 - "$RUNNER_TEMP/baseline.json" <<'PY'
+          import json, sys
+          r=json.load(open(sys.argv[1]))
+          print('BASELINE VIOLATIONS:', r['violations'])
+          assert not r['unresolved']
+          assert len(r['violations']) == 1
+          assert r['violations'][0]['path'] == ['tools/b70_engine.cpp', 'src/models/muse_glimmer_dflash_host.hpp']
+          PY
+          git checkout HEAD -- arcane/tools/b70_engine.cpp arcane/src/models/muse_glimmer_dflash_host.hpp tools/test_analyze_arcane_tu_coupling.py arcane/include/runtime/muse_glimmer_dflash_admission.hpp
+          git diff --exit-code HEAD -- arcane tools
+          python3 -B tools/analyze_arcane_tu_coupling.py --check --json > "$RUNNER_TEMP/candidate.json"
+          python3 - "$RUNNER_TEMP/candidate.json" <<'PY'
+          import json,sys
+          r=json.load(open(sys.argv[1]))
+          assert not r['violations'] and not r['unresolved']
+          for p in ['include/runtime/muse_glimmer_dflash_admission.hpp','src/models/muse_glimmer_dflash_host.hpp']:
+              print(p, r['headers'][p]['tus'])
+          PY
+          python3 -B tools/test_analyze_arcane_tu_coupling.py -v
+      - name: CPU admission and CLI static/dynamic parser
+        run: |
+          python3 -B arcane/tests/test_b70_engine_cli_flags.py -v
+          python3 -B arcane/tests/test_muse_glimmer_dflash_cpu.py -v
+          python3 -B arcane/tests/test_muse_w24p_mode_policy_cpu.py -v
+      - name: Disposable composition with draft 625
+        run: |
+          set -euxo pipefail
+          git fetch --depth=1 --filter=blob:none origin 765c76ed39296a7aa79f7a252fb8f4221d61e908
+          git diff --binary 0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb 765c76ed39296a7aa79f7a252fb8f4221d61e908 -- arcane/tools/b70_engine.cpp arcane/tests/test_b70_engine_cli_flags.py > "$RUNNER_TEMP/625.patch"
+          git apply --check "$RUNNER_TEMP/625.patch"
+          git apply "$RUNNER_TEMP/625.patch"
+          python3 -B tools/analyze_arcane_tu_coupling.py --check > /dev/null
+          python3 -B arcane/tests/test_b70_engine_cli_flags.py -v
