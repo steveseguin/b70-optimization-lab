@@ -140,6 +140,12 @@ archive/r/<hash12>/<basename_truncated_with_ext>
   while keeping the file extension (`.hpp`, `.json`, `.gz`, etc.). A rare
   12-hex hash-prefix collision is resolved deterministically by extending the
   hex prefix by 4 chars (in sorted `old_path` order).
+  The dry run also reserves every existing `archive/r/` bucket in the pinned
+  source tree (including retained files, directories inferred from descendants,
+  symlinks and submodule gitlinks), case-insensitively. A blocked bucket uses
+  a longer digest; a blocked parent or exhaustion fails the plan rather than
+  proposing an overwrite. This is a preventative check, not a claim of
+  occupied targets in the historical inventory.
 - Only over-limit `archive/` files move. Short archive files stay at their
   original paths, so existing broad `archive/...` references and non-long
   archive contents keep working unchanged.

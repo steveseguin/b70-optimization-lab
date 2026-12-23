@@ -259,6 +259,88 @@ class ShallowPlanTests(unittest.TestCase):
         self.assertLessEqual(mod.windows_path_length(new_p, deep_win_root), 180)
         self.assertTrue(new_p.endswith(".json"))
 
+    def test_repo_plan_reserves_retained_files_directories_and_gitlinks(self):
+        import hashlib
+
+        old_path = "archive/legacy/" + "deep/" * 15 + "leaf.hpp"
+        digest = hashlib.sha256(old_path.encode("utf-8")).hexdigest()
+        normal = mod.propose_shallow_target(old_path)
+        bucket = posixpath.dirname(normal)
+        cases = (
+            ("exact file", normal, False),
+            ("case variant", normal.upper(), False),
+            ("existing directory", normal + "/kept.txt", False),
+            ("bucket file", bucket, False),
+            ("unrelated bucket member", bucket + "/kept.txt", False),
+            ("gitlink", bucket, True),
+        )
+        for label, occupied, gitlink in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(repo), *args])
+                def commit():
+                    git("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "fixture")
+                git("init", "-q")
+                source = repo / old_path
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b"original bytes")
+                git("add", ".")
+                commit()
+                if gitlink:
+                    sha = mod.git_head_commit(repo)
+                    git("update-index", "--add", "--cacheinfo", f"160000,{sha},{occupied}")
+                else:
+                    kept = repo / occupied
+                    kept.parent.mkdir(parents=True, exist_ok=True)
+                    kept.write_bytes(b"already retained")
+                    git("add", ".")
+                commit()
+                head_before = mod.git_head_commit(repo)
+                plan = mod.build_repo_shallow_plan(repo, [old_path], limit=100)
+                expected = f"archive/r/{digest[:16]}/leaf.hpp"
+                self.assertEqual(plan["entries"][0]["new_path"], expected)
+                self.assertEqual(plan["entries"][0]["blob_sha"], hashlib_sha1_git_blob(b"original bytes"))
+                self.assertEqual(plan["entries"][0]["size"], 14)
+                self.assertEqual(plan["commit"], head_before)
+                self.assertEqual(mod.git_head_commit(repo), head_before)
+                self.assertEqual(source.read_bytes(), b"original bytes")
+                self.assertEqual(mod.build_repo_shallow_plan(repo, [old_path], limit=100), plan)
+                if not gitlink:
+                    self.assertEqual(kept.read_bytes(), b"already retained")
+
+    def test_repo_plan_rejects_tracked_file_at_archive_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            old_path = "archive/legacy/leaf.hpp"
+            source = repo / old_path
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"original bytes")
+            blocker = repo / "archive/r"
+            blocker.write_bytes(b"retained")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=test",
+                            "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "fixture"], check=True)
+            with self.assertRaises(ValueError):
+                mod.build_repo_shallow_plan(repo, [old_path])
+            self.assertEqual(blocker.read_bytes(), b"retained")
+
+    def test_plan_fails_closed_if_archive_root_or_all_hash_buckets_blocked(self):
+        import hashlib
+
+        old_path = "archive/legacy/" + "deep/" * 15 + "leaf.hpp"
+        items = [{"path": old_path, "blob_sha": "a" * 40, "size": 14}]
+        digest = hashlib.sha256(old_path.encode("utf-8")).hexdigest()
+        for reserved in (["archive/r"], ["ARCHIVE/R. "], ["ARCHIVE"],
+                         [f"archive/r/{digest[:length]}" for length in range(12, 65, 4)]):
+            with self.subTest(reserved=reserved), self.assertRaises(ValueError):
+                mod.build_shallow_plan(items, occupied_paths=reserved)
+        # Empty plan needs no destination at all.
+        self.assertEqual(mod.build_shallow_plan([], occupied_paths=["archive/r"])["file_count"], 0)
+
     def test_cli_plan_manifest_uses_real_git_blob_shas_in_temp_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
