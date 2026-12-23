@@ -165,6 +165,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_kq_prefill_fast.hpp"
 #include "qwen4_hc_prefill_fast.hpp"
 #include "qwen4_hc_int8_prefill_fast.hpp"
+#include "qwen4_hc_res_fp16.hpp"
 #include "qwen4_q8p_prefill_fast.hpp"
 #include "qwen4_prefill_fusion_fast.hpp"
 #include "qwen4_xb_prefill_fast.hpp"
@@ -11730,14 +11731,53 @@ private:
             }
             return out;
         };
+        // Wave-26S: between two INT8 mixes the residual may stay packed as FP16 (qwen4_hc_res_fp16.hpp). Only
+        // norm_fast(combine) and combine_last() read it so; every other reader of d_res_hc calls res_as_fp32() first,
+        // and the last layer and the layer before a PLE layer leave it as FP32 through combine_last().
+        bool res_packed = false;
+        auto res_as_fp32 = [&](const char* label) {
+            if (!res_packed) return;
+#ifndef B70_XE_LPG
+            ScopedProfSink _(pr, label, static_cast<double>(sp_m) * 6.0 * hc_dim);
+            prof_emit(qwen4_hc::res16::launch_unpack(q, res, sp_m));
+#else
+            (void)label;
+#endif
+            res_packed = false;
+        };
+        // res += block output, FP32 afterwards, no norm.
+        auto combine_last = [&]() {
+#ifndef B70_XE_LPG
+            if (res_packed) {
+                ScopedProfSink _(pr, "hc_combine", static_cast<double>(sp_m) * (6.0 * hc_dim + 4.0 * cfg.n_embd));
+                prof_emit(qwen4_hc::res16::launch_combine_unpack(q, res, rk.d_partial + x_offset, inj, sp_m));
+                res_packed = false;
+                return;
+            }
+#endif
+            ScopedProfSink _(pr, "hc_combine", static_cast<double>(sp_m) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
+            launch_hc_post_combine(q, res, rk.d_partial + x_offset, inj, sp_m, hc, cfg.n_embd);
+        };
         // Wave-26G / 26O: the residual, normed, as an FP16-only or INT8-only Xn (COMBINE adds the block output first).
         // fp32, with nothing launched, when `weights` cannot take it; then Xn must be written by the FP32 path.
         auto norm_fast = [&](const HCWeights& weights, bool combine) -> HcXn {
-            if (!hc_prefill_fast(q, r, weights, sp_m, true, wide, false, sp_hc_active)) return HcXn::fp32;
+            if (!hc_prefill_fast(q, r, weights, sp_m, true, wide, false, sp_hc_active)) {
+                res_as_fp32(combine ? "hc_combine" : "hc_norm");
+                return HcXn::fp32;
+            }
             const HcXn format = hc_prefill_format();
 #ifndef B70_XE_LPG
             const bool int8 = format == HcXn::int8;
             const float* block = rk.d_partial + x_offset;
+            // hc_prefill_fast() has checked one card, not wide, not Lossless; the INT8 format, no verify mode.
+            if (combine && int8 && qwen4_hc::res16::applicable(q, res, block, inj, xn, sp_m, prefill_mb_cap)) {
+                ScopedProfSink _(pr, "hc_combine",
+                                 static_cast<double>(sp_m) * ((res_packed ? 4.0 : 6.0) * hc_dim + 4.0 * cfg.n_embd + hc_dim));
+                prof_emit(qwen4_hc::res16::launch_combine_norm(q, res, res_packed, block, inj, weights.norm, xn, sp_m, cfg.rms_eps));
+                res_packed = true;
+                return format;
+            }
+            res_as_fp32(combine ? "hc_combine" : "hc_norm");
             auto* xh = reinterpret_cast<sycl::half*>(xn);
             ScopedProfSink _(pr, combine ? "hc_combine" : "hc_norm",
                              static_cast<double>(sp_m) * ((combine ? 8.0 * hc_dim + 4.0 * cfg.n_embd : 4.0 * hc_dim) + (int8 ? 1.0 : 2.0) * hc_dim));
@@ -11767,6 +11807,7 @@ private:
             const auto& lw = rk.layers[l];
 
             if (lw.is_ple) {
+                res_as_fp32("ple_gate_norm");   // combine_last() has done it already
                 if (sp_hc_active && l > 0) gather_hc_residual_rank(r, M, sp_m0, sp_m);
                 {
                     ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_key.nbytes));
@@ -11933,8 +11974,7 @@ private:
                         r, "tp_allreduce_moe", x_elems, M, on_overlap, sp_m0, sp_m);
                     if (!moe_hc_fused) {
                         if (tp > 1) prof_allreduce_rank_overlap(r, "tp_allreduce_moe", rk.d_partial, x_elems, on_overlap);
-                        ScopedProfSink _(pr, "hc_combine", static_cast<double>(sp_m) * (2.0 * hc_dim + cfg.n_embd) * 4.0);
-                        launch_hc_post_combine(q, res, rk.d_partial + x_offset, inj, sp_m, hc, cfg.n_embd);
+                        combine_last();
                     }
                     attn_xn_p_ready = false;
                     attn_xn_format = HcXn::fp32;
@@ -12002,6 +12042,7 @@ private:
                 }
             }
         }
+        res_as_fp32("hc_combine");   // lm_head, MTP and DFlash read FP32; combine_last() has done it already
         if (sp_hc_active) gather_hc_residual_rank(r, M, sp_m0, sp_m);
     }
 

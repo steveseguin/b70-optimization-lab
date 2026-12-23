@@ -17,6 +17,7 @@
 #include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "../include/runtime/dsv41_ep_p2p_policy.hpp"   // SYCL-free (Issue #505)
 #include "../src/models/model_factories.hpp"
+#include "../src/models/muse_glimmer_dflash_host.hpp"   // pure-CPU DFlash-2 GGUF admission (gguf.hpp already host-only)
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "../src/models/qwen4_wide_cache_api.hpp"
 #include "../src/models/dsv41_wide_cache_api.hpp"
@@ -2462,12 +2463,14 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "ERROR: --draft %s is not a readable, non-empty regular file\n", draft_path.c_str());
                 return 2;
             }
-            // Dynamic dispatch inspection never loads a DSO. UniversalEngine
-            // validates the draft through the Muse pack on an actual launch.
-#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+            // Static and dynamic --print-dispatch both run the pure-CPU DFlash-2
+            // check here; UniversalEngine revalidates on an actual launch. Never
+            // load a Muse pack DSO just to inspect dispatch.
+#ifndef B70_XE_LPG
             if (print_dispatch) {
                 try {
-                    b70::check_muse_dflash_file(draft_path);
+                    b70::GGUFFile draft(draft_path, b70::GGUFFile::SingleFileOnly{});
+                    b70::muse::df2::validate(draft);
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "ERROR: muse-glimmer --draft: %s\n", e.what());
                     return 2;

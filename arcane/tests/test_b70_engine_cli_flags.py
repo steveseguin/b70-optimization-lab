@@ -5,10 +5,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arcane_include import ARCANE, include_flags
+from test_muse_glimmer_dflash_cpu import fixture as muse_draft_fixture
+from test_muse_glimmer_stage1_cpu import fixture as muse_target_fixture
 
 
 def flags_in(tree, *names):
@@ -35,17 +39,21 @@ def host_source():
     # Dispatch also uses the EP policy state declared before the omitted serve lambda.
     ep_start = src.index("b70::dsv41_ep::EpP2pMode dsv41_ep_mode =")
     ep_default = src[ep_start:src.index(";", ep_start) + 1]
+    mode_start = src.index("const b70::QualityMode mode_requested =")
+    mode_default = src[mode_start:src.index(";", mode_start) + 1]
     lookup_check = src[src.index("const bool lfm ="):src.index("\n#ifndef B70_XE_LPG\n    if (is_inkling2_arch")]
+    muse_start = src.index('    if (detected_arch == "muse-glimmer") {')
+    muse_check = src[muse_start:src.index("    // Wave-13B: Gemma-4 tensor parallel", muse_start)]
     dsv41_check = src[src.index("int dsv41_spec_k = 0;"):src.index("#if defined(__linux__)\n        // Live free VRAM")] + "    }\n"
     dispatch_check = src[src.index("int gemma_mtp_k = 0;"):src.index("#if defined(__linux__)\n    if (mtp_min_nd_cli > 0)")]
     start = src.index("auto t0 =", src.index("auto run_loaded ="))
     generation = src[start:src.index('std::printf("TOKENS ', start)]
     # Echo the prompt's first token so a prompt of 2 gives immediate EOS. Each timed interval is 10 ms.
-    return parser + "\n    " + ep_default + r"""
+    return parser + "\n    " + ep_default + "\n    " + mode_default + r"""
     if (const char* ta = std::getenv("TEST_DETECTED_ARCH"); ta && *ta) {
         const std::string detected_arch(ta);
         const std::string cards_joined = "0";
-        """ + speed_defaults + "\n" + lookup_check + "\n" + dsv41_check + "\n" + dispatch_check + r"""
+        """ + speed_defaults + "\n" + lookup_check + "\n" + muse_check + "\n" + dsv41_check + "\n" + dispatch_check + r"""
     }
     if (cli_tokens.empty()) return 0;
     const auto& prompt = cli_tokens;
@@ -75,14 +83,20 @@ class EngineCliTest(unittest.TestCase):
     def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
+        cxx = os.environ.get("CXX_HOST", "c++")
+        common = [cxx, "-std=c++20", "-DB70_SHARED_HOST_ONLY", *include_flags(),
+                  f"-I{ARCANE / 'src'}", f"-I{ARCANE / 'tools'}", "-x", "c++", "-"]
         cls.exe = Path(tmp.name) / "engine-cli"
-        subprocess.run([os.environ.get("CXX_HOST", "c++"), "-std=c++20", "-DB70_SHARED_HOST_ONLY",
-                        *include_flags(), f"-I{ARCANE / 'tools'}", "-x", "c++", "-", "-o", str(cls.exe)],
-                       input=host_source(), text=True, check=True)
+        subprocess.run([*common, "-o", str(cls.exe)], input=host_source(), text=True, check=True)
+        # Issue #614: the ARCANE_DYNAMIC_PACKS host CLI must validate Muse drafts itself, with no pack DSO.
+        cls.dynamic_exe = Path(tmp.name) / "engine-cli-dynamic"
+        subprocess.run([*common, "-DARCANE_DYNAMIC_PACKS=1",
+                        '-DARCANE_PACK_ABI_ID="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"',
+                        "-o", str(cls.dynamic_exe)], input=host_source(), text=True, check=True)
 
-    def cli(self, *args, code=0, env=None):
-        proc = subprocess.run([self.exe, "--model", "fake.gguf", *args], env=env or {}, capture_output=True,
-                              text=True, timeout=5)
+    def cli(self, *args, code=0, env=None, binary=None):
+        proc = subprocess.run([str(binary or self.exe), "--model", "fake.gguf", *args],
+                              env=env or {}, capture_output=True, text=True, timeout=5)
         self.assertEqual(proc.returncode, code, proc.stderr)
         return proc
 
@@ -155,6 +169,39 @@ class EngineCliTest(unittest.TestCase):
                          env={"TEST_DETECTED_ARCH": "qwen35", "B70_DSV41_EP_P2P": "of"})
         self.assertIn("p2p=auto", other.stdout.split())
         self.assertNotIn("ep_p2p=", other.stdout)
+
+    def test_muse_print_dispatch_rejects_target_as_draft(self):
+        """Issue #614: a Muse target GGUF is not a DFlash-2 assistant, in static or dynamic builds."""
+        env = {"TEST_DETECTED_ARCH": "muse-glimmer"}
+        with tempfile.TemporaryDirectory() as work:
+            target = Path(work) / "muse-target.gguf"
+            muse_target_fixture(target)
+            for binary in (self.exe, self.dynamic_exe):
+                with self.subTest(binary=binary.name):
+                    proc = self.cli("--draft", str(target), "--print-dispatch", code=2,
+                                    env=env, binary=binary)
+                    self.assertNotIn("DISPATCH", proc.stdout)
+                    self.assertIn("ERROR: muse-glimmer --draft:", proc.stderr)
+                    self.assertIn("Muse DFlash-2: incompatible architecture", proc.stderr)
+
+            # A non-GGUF file and a corrupt draft header also fail closed with exit 2, not a crash.
+            bad = Path(work) / "not-a-draft.bin"
+            bad.write_bytes(b"GGUF" + b"\x00" * 4)
+            proc = self.cli("--draft", str(bad), "--print-dispatch", code=2, env=env, binary=self.dynamic_exe)
+            self.assertNotIn("DISPATCH", proc.stdout)
+            self.assertIn("ERROR: muse-glimmer --draft:", proc.stderr)
+
+    def test_muse_print_dispatch_accepts_valid_dflash_draft(self):
+        env = {"TEST_DETECTED_ARCH": "muse-glimmer"}
+        with tempfile.TemporaryDirectory() as work:
+            draft = Path(work) / "dflash-draft.gguf"
+            muse_draft_fixture(draft)
+            for binary in (self.exe, self.dynamic_exe):
+                with self.subTest(binary=binary.name):
+                    proc = self.cli("--draft", str(draft), "--print-dispatch", env=env, binary=binary)
+                    self.assertIn("DISPATCH ", proc.stdout)
+                    self.assertIn(f"dflash={draft} ", proc.stdout)
+                    self.assertNotIn("ERROR", proc.stderr)
 
     def test_caller_flags(self):
         planner = ast.parse((ARCANE.parent / "cli/b70_cli/planner.py").read_text())
