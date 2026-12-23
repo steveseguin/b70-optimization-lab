@@ -51,6 +51,15 @@ class WindowsPathMathTests(unittest.TestCase):
         self.assertEqual(report["absolute_260_plus"], 1)
         self.assertEqual(report["over_limit_archive_paths"], [rel_260])
 
+    def test_utf16_units_at_default_boundary(self):
+        root = mod.DEFAULT_WIN_ROOT
+        rel_259 = "archive/" + "a" * (259 - len(root) - 1 - len("archive/") - 2) + "😀"
+        rel_260 = rel_259 + "a"
+        self.assertEqual(mod.windows_path_length(rel_259, root), 259)
+        self.assertEqual(mod.windows_path_length(rel_260, root), 260)
+        report = mod.audit_paths([rel_259, rel_260], win_root=root)
+        self.assertEqual(report["over_limit_archive_paths"], [rel_260])
+
     def test_colon_detection(self):
         self.assertTrue(mod.has_colon("archive/a/b:c.txt"))
         self.assertTrue(mod.has_colon("docs/x:y.md"))
@@ -190,7 +199,7 @@ class ShallowPlanTests(unittest.TestCase):
     def test_auditor_b_edge_cases(self):
         # Multi-dot reserved stem and trailing dot/space extension sanitization.
         stem, ext = mod._clean_stem_and_ext("CON.test.hpp")
-        self.assertTrue(stem.startswith("CON.test_"))
+        self.assertEqual(stem, "CON_.test")
         self.assertEqual(ext, ".hpp")
         stem2, ext2 = mod._clean_stem_and_ext("foo.bar ")
         self.assertEqual((stem2, ext2), ("foo", ".bar"))
@@ -214,6 +223,32 @@ class ShallowPlanTests(unittest.TestCase):
         self.assertEqual(refs[0]["match_type"], "path")
         self.assertEqual(refs[0]["archive_ref"], over)
 
+    def test_device_names_escaped_before_first_dot_and_after_truncation(self):
+        reserved = ("CON.test.hpp", "NUL.tar.gz", "aux .backup.txt",
+                    "COM¹.a.txt", "lpt³.ext", "PRN", "LPT9.foo.bar")
+        for name in reserved:
+            with self.subTest(name=name):
+                target = mod.propose_shallow_target("archive/deep/" + name)
+                leaf = posixpath.basename(target)
+                self.assertNotIn(leaf.split(".", 1)[0].rstrip(" ").upper(),
+                                 {"CON", "NUL", "AUX", "COM¹", "LPT³", "PRN", "LPT9"})
+        # Eight units remain for the basename, of which five belong to .long.
+        root = "D:\\" + "w" * (180 - len("D:\\") - 1 - len("archive/r/" + "a" * 12 + "/") - 8)
+        leaf = posixpath.basename(mod.propose_shallow_target("archive/deep/CONSOLE.long", root))
+        self.assertNotEqual(leaf, "CON.long")
+        self.assertTrue(leaf.endswith(".long"))
+
+    def test_unicode_target_respects_utf16_ceiling_and_keeps_extension(self):
+        for root in (mod.DEFAULT_WIN_ROOT, "D:\\" + "😀" * 20):
+            for name in ("😀" * 140 + ".hpp", "file." + "😀" * 140):
+                with self.subTest(root=root, name=name):
+                    target = mod.propose_shallow_target("archive/deep/" + name, root)
+                    absolute = mod.windows_abs_path(target, root)
+                    self.assertLessEqual(len(absolute.encode("utf-16-le")) // 2, 180)
+                    self.assertLessEqual(mod.windows_path_length(target, root), 180)
+                    if name.endswith(".hpp"):
+                        self.assertTrue(target.endswith(".hpp"))
+
     def test_custom_win_root_still_respects_180_char_ceiling(self):
         deep_win_root = "D:\\" + "w" * 90
         items = [
@@ -223,6 +258,179 @@ class ShallowPlanTests(unittest.TestCase):
         new_p = plan["entries"][0]["new_path"]
         self.assertLessEqual(mod.windows_path_length(new_p, deep_win_root), 180)
         self.assertTrue(new_p.endswith(".json"))
+
+    def test_repo_plan_reserves_retained_files_directories_and_gitlinks(self):
+        import hashlib
+
+        old_path = "archive/legacy/" + "deep/" * 15 + "leaf.hpp"
+        digest = hashlib.sha256(old_path.encode("utf-8")).hexdigest()
+        normal = mod.propose_shallow_target(old_path)
+        bucket = posixpath.dirname(normal)
+        cases = (
+            ("exact file", normal, False),
+            ("case variant", normal.upper(), False),
+            ("existing directory", normal + "/kept.txt", False),
+            ("bucket file", bucket, False),
+            ("unrelated bucket member", bucket + "/kept.txt", False),
+            ("gitlink", bucket, True),
+        )
+        for label, occupied, gitlink in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(repo), *args])
+                def commit():
+                    git("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "fixture")
+                git("init", "-q")
+                source = repo / old_path
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b"original bytes")
+                git("add", ".")
+                commit()
+                if gitlink:
+                    sha = mod.git_head_commit(repo)
+                    git("update-index", "--add", "--cacheinfo", f"160000,{sha},{occupied}")
+                else:
+                    kept = repo / occupied
+                    kept.parent.mkdir(parents=True, exist_ok=True)
+                    kept.write_bytes(b"already retained")
+                    git("add", ".")
+                commit()
+                head_before = mod.git_head_commit(repo)
+                plan = mod.build_repo_shallow_plan(repo, [old_path], limit=100)
+                expected = f"archive/r/{digest[:16]}/leaf.hpp"
+                self.assertEqual(plan["entries"][0]["new_path"], expected)
+                self.assertEqual(plan["entries"][0]["blob_sha"], hashlib_sha1_git_blob(b"original bytes"))
+                self.assertEqual(plan["entries"][0]["size"], 14)
+                self.assertEqual(plan["commit"], head_before)
+                self.assertEqual(mod.git_head_commit(repo), head_before)
+                self.assertEqual(source.read_bytes(), b"original bytes")
+                self.assertEqual(mod.build_repo_shallow_plan(repo, [old_path], limit=100), plan)
+                if not gitlink:
+                    self.assertEqual(kept.read_bytes(), b"already retained")
+
+    def test_repo_plan_rejects_tracked_file_at_archive_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            old_path = "archive/legacy/leaf.hpp"
+            source = repo / old_path
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"original bytes")
+            blocker = repo / "archive/r"
+            blocker.write_bytes(b"retained")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=test",
+                            "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "fixture"], check=True)
+            with self.assertRaises(ValueError):
+                mod.build_repo_shallow_plan(repo, [old_path])
+            self.assertEqual(blocker.read_bytes(), b"retained")
+
+    def test_plan_fails_closed_if_archive_root_or_all_hash_buckets_blocked(self):
+        import hashlib
+
+        old_path = "archive/legacy/" + "deep/" * 15 + "leaf.hpp"
+        items = [{"path": old_path, "blob_sha": "a" * 40, "size": 14}]
+        digest = hashlib.sha256(old_path.encode("utf-8")).hexdigest()
+        for reserved in (["archive/r"], ["ARCHIVE/R. "], ["ARCHIVE"],
+                         [f"archive/r/{digest[:length]}" for length in range(12, 65, 4)]):
+            with self.subTest(reserved=reserved), self.assertRaises(ValueError):
+                mod.build_shallow_plan(items, occupied_paths=reserved)
+        # Empty plan needs no destination at all.
+        self.assertEqual(mod.build_shallow_plan([], occupied_paths=["archive/r"])["file_count"], 0)
+
+    def _snapshot_fixture(self, repo):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(repo), *args])
+        git("init", "-q")
+        old_path = "archive/legacy/deep/packet_inventory.hpp"
+        source = repo / old_path
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"committed archive bytes")
+        readme = repo / "README.md"
+        readme.write_bytes(f"intro\r\n{old_path}\n".encode())
+        (repo / "docs").mkdir()
+        for n in range(34):
+            (repo / "docs" / f"{n:02}.md").write_bytes(
+                old_path.encode() if n == 33 else b"no reference"
+            )
+        git("add", ".")
+        git("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+            "commit", "-qm", "fixture")
+        return git, old_path
+
+    def _snapshot_audit(self, repo, manifest=True):
+        audit_out = repo / "audit.json"
+        plan_out = repo / "plan.json"
+        args = ["--repo-root", str(repo), "--win-root", r"D:\fixture",
+                "--limit", "45", "--json-out", str(audit_out)]
+        if manifest:
+            args += ["--plan-manifest-out", str(plan_out)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mod.main(args), 0)
+        report = json.loads(audit_out.read_text(encoding="utf-8"))
+        plan = json.loads(plan_out.read_text(encoding="utf-8")) if manifest else None
+        return report, plan
+
+    def test_manifest_snapshot_ignores_index_and_worktree_drift(self):
+        for scenario in ("staged removal", "staged addition", "dirty reference",
+                         "missing reference", "changed archive bytes"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                git, old_path = self._snapshot_fixture(repo)
+                before_report, before_plan = self._snapshot_audit(repo)
+                self.assertEqual(before_plan["file_count"], 1)
+                self.assertEqual(before_report["archive_ref_count"], 2)
+                self.assertEqual(before_report["archive_refs"][0]["line"], 2)
+                if scenario == "staged removal":
+                    git("rm", "--cached", "--", old_path)
+                elif scenario == "staged addition":
+                    added = repo / "archive/legacy/deep/second_inventory.hpp"
+                    added.write_bytes(b"new file")
+                    git("add", str(added))
+                elif scenario == "dirty reference":
+                    (repo / "README.md").write_bytes(b"no reference")
+                elif scenario == "missing reference":
+                    git("update-index", "--skip-worktree", "docs/33.md")
+                    (repo / "docs/33.md").unlink()
+                else:
+                    (repo / old_path).write_bytes(b"dirty archive bytes")
+                    git("add", old_path)
+                report, plan = self._snapshot_audit(repo)
+                self.assertEqual(report, before_report)
+                self.assertEqual(plan, before_plan)
+                self.assertEqual(report["source"], "commit_tree")
+                # Ordinary working-copy audits retain their prior staged-path and
+                # local-reference semantics, not the manifest's committed view.
+                live, _ = self._snapshot_audit(repo, manifest=False)
+                self.assertEqual(live["source"], "index_and_worktree")
+                if scenario == "staged removal":
+                    self.assertEqual(live["over_limit_archive_paths"], [])
+                elif scenario == "staged addition":
+                    self.assertEqual(len(live["over_limit_archive_paths"]), 2)
+                elif scenario in ("dirty reference", "missing reference"):
+                    self.assertEqual(live["archive_ref_count"], 1)
+
+    def test_manifest_snapshot_uses_one_head_even_if_new_commit_arrives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git, old_path = self._snapshot_fixture(repo)
+            before_report, before_plan = self._snapshot_audit(repo)
+            actual_head = mod.git_head_commit
+            def move_head_after_read(root):
+                commit = actual_head(root)
+                git("rm", "--", old_path)
+                git("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "concurrent update")
+                return commit
+            with mock.patch.object(mod, "git_head_commit", side_effect=move_head_after_read) as read_head:
+                report, plan = self._snapshot_audit(repo)
+            self.assertEqual(read_head.call_count, 1)
+            self.assertNotEqual(actual_head(repo), before_plan["commit"])
+            self.assertEqual(report, before_report)
+            self.assertEqual(plan, before_plan)
 
     def test_cli_plan_manifest_uses_real_git_blob_shas_in_temp_repo(self):
         with tempfile.TemporaryDirectory() as tmp:

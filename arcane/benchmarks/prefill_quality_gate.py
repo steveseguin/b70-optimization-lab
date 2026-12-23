@@ -146,11 +146,13 @@ def validate_json_answer(text: str, expected: dict, *, allow_single_fence: bool 
     if err is not None:
         return _result(err, False, "", raw_sha256, allow_single_fence)
 
-    final_content = final_raw.strip()
+    # JSON accepts only space, tab, CR and LF outside the value. Preserve
+    # the exact post-thought text for its receipt and hash.
+    final_content = final_raw
     retrieval_pass = (all(str(n) in final_content for n in retrieval_needles)
                       if retrieval_needles else True)
 
-    payload = final_content
+    payload = final_content.strip(" \t\r\n")
     error_class = None
     if payload.startswith("```"):
         if not allow_single_fence:

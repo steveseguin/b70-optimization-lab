@@ -331,6 +331,18 @@ class ArcaneTree(unittest.TestCase):
             self.assertIn(path, report["high_fanout"])
             self.assertTrue(any(path in tip for tip in report["recommendations"]))
 
+    def test_muse_admission_is_shared_but_tree_planning_is_private(self):
+        report = self.report
+        shared = "include/runtime/muse_glimmer_dflash_admission.hpp"
+        private = "src/models/muse_glimmer_dflash_host.hpp"
+        muse = "src/models/muse_tu.cpp"
+        self.assertCountEqual(report["headers"][shared]["tus"], [MAIN, muse])
+        self.assertEqual(report["headers"][private]["tus"], [muse])
+        self.assertIn(shared, report["includes"][MAIN])
+        self.assertIn(shared, report["includes"][private])
+        self.assertNotIn(private, report["tus"][MAIN]["headers"])
+        self.assertTrue(analyzer.boundary(MAIN, shared, private))
+
     def test_host_sampler_and_qwen_repack_boundaries(self):
         headers = self.report["headers"]
         self.assertEqual(headers["include/kernels/sampling/sampler_params.hpp"]["fanout"], len(analyzer.TUS))

@@ -264,6 +264,26 @@ class TestBenchCodeSwarm(unittest.TestCase):
         self.assertIsNone(stats["unknown"]["last_success_end_offset_ms"])
         self.assertIsNone(stats["unknown"]["ttft_p95_ms"])
         self.assertIsNone(stats["unknown"]["e2e_p95_ms"])
+        trace = cell["request_timing"]
+        self.assertEqual([r["idx"] for r in trace], [0, 1, 2, 3, 4])
+        self.assertEqual(trace[0], {
+            "idx": 0, "replica": "0", "ok": True, "prompt_tokens": 100,
+            "cached_tokens": 50, "completion_tokens": 4, "finish_reason": "length", "start_offset_ms": 0,
+            "first_token_offset_ms": 500, "end_offset_ms": 2000,
+        })
+        self.assertEqual(trace[2]["replica"], "1")
+        self.assertEqual(trace[2]["first_token_offset_ms"], 3000)
+        self.assertEqual(trace[4], {
+            "idx": 4, "replica": "unknown", "ok": False, "prompt_tokens": 0,
+            "cached_tokens": 0, "completion_tokens": 0, "finish_reason": None, "start_offset_ms": 0,
+            "first_token_offset_ms": None, "end_offset_ms": 8000,
+        })
+        for field in ("prompt_tokens", "cached_tokens", "completion_tokens"):
+            self.assertEqual(sum(r[field] for r in trace), cell[field + "_sum"])
+            for replica in ("0", "1"):
+                self.assertEqual(sum(r[field] for r in trace if r["replica"] == replica), stats[replica][field])
+        self.assertEqual(bcs.summarize_cell([], wall_s=1, concurrency=1, workload="independent",
+                                            prompt_tokens_target=100, max_tokens=4)["request_timing"], [])
         self.assertEqual(bcs.summarize_cell([], wall_s=1, concurrency=1, workload="independent",
                                             prompt_tokens_target=100, max_tokens=4)["replica_timing"], {})
 
@@ -308,6 +328,16 @@ class TestBenchCodeSwarm(unittest.TestCase):
             self.assertEqual(indep_cell["replica_request_dist"], {"0": 2, "1": 2})
             self.assertEqual(sum(v["requests_ok"] for v in indep_cell["replica_timing"].values()), 4)
             self.assertEqual(sum(v["completion_tokens"] for v in indep_cell["replica_timing"].values()), 16)
+            self.assertEqual(indep_cell["workload_seed"], 0)
+            self.assertIsNone(indep_cell["prime_replica"])
+            self.assertIsNone(indep_cell["prime_prompt_sha256"])
+            prompts = bcs.build_prompt_messages(workload="independent", count=4, prompt_tokens=2048, corpus=corpus, seed=0)
+            trace = indep_cell["request_timing"]
+            self.assertEqual([r["idx"] for r in trace], list(range(4)))
+            self.assertEqual([r["prompt_sha256"] for r in trace], [bcs._prompt_messages_sha256(m) for m in prompts])
+            self.assertEqual(len({r["prompt_sha256"] for r in trace}), 4)
+            self.assertEqual({r["replica"] for r in trace}, {"0", "1"})
+            self.assertNotIn("messages", json.dumps(trace))
 
             shared_cell = bcs.run_swarm_cell(
                 base_url=url,
@@ -332,6 +362,13 @@ class TestBenchCodeSwarm(unittest.TestCase):
             self.assertGreater(shared_cell["prefix_cache_hit_tok_s"], 0.0)
             self.assertIsNotNone(shared_cell["prime_ttft_ms"])
             self.assertIs(shared_cell["prime_ok"], True)
+            self.assertEqual(shared_cell["workload_seed"], 1)
+            self.assertIn(shared_cell["prime_replica"], ("0", "1"))
+            shared_prompts = bcs.build_prompt_messages(workload="shared_prefix", count=5, prompt_tokens=2048, corpus=corpus, seed=1)
+            self.assertEqual(shared_cell["prime_prompt_sha256"], bcs._prompt_messages_sha256(shared_prompts[-1]))
+            self.assertEqual([r["prompt_sha256"] for r in shared_cell["request_timing"]],
+                             [bcs._prompt_messages_sha256(m) for m in shared_prompts[:-1]])
+            self.assertTrue(all(r["cached_tokens"] == 1600 for r in shared_cell["request_timing"]))
             self.assertEqual(sum(v["requests_ok"] for v in shared_cell["replica_timing"].values()), 4)
             self.assertIsNone(indep_cell["prime_ok"])
             self.assertGreater(shared_cell["health_delta"]["totals"]["wide_steps"], 0)
@@ -419,6 +456,87 @@ class TestBenchCodeSwarm(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2.0)
 
+    def test_sse_request_receipts_keep_bounded_finish_reason(self) -> None:
+        class FinishHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            reason = "stop"
+            completion = 1
+
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                completion = type(self).completion
+                events = [
+                    {"choices": [{"delta": {"content": "token "}, "finish_reason": None}]}
+                    for _ in range(completion)
+                ]
+                events.append({"choices": [{"delta": {}, "finish_reason": type(self).reason}],
+                               "usage": {"prompt_tokens": 12, "completion_tokens": completion,
+                                         "total_tokens": 12 + completion}})
+                self.wfile.write(("".join(f"data: {json.dumps(e)}\n\n" for e in events)
+                                  + "data: [DONE]\n\n").encode("utf-8"))
+
+        arbitrary = "unexpected server string: " + "x" * 4096
+        cases = [
+            ("stop", 1, True, "stop"),
+            ("length", 4, True, "length"),
+            ("tool_calls", 2, True, "tool_calls"),
+            ("content_filter", 2, True, "content_filter"),
+            ("function_call", 2, True, "function_call"),
+            ("error", 3, False, "error"),
+            (None, 1, False, None),
+            ("", 1, False, None),
+            (arbitrary, 2, True, "other"),
+        ]
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), FinishHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            results = []
+            for idx, (reason, completion, ok, expected) in enumerate(cases):
+                with self.subTest(reason=expected):
+                    FinishHandler.reason = reason
+                    FinishHandler.completion = completion
+                    row = bcs.run_streaming_request(
+                        base_url=f"http://127.0.0.1:{srv.server_address[1]}",
+                        model_name="mock-model", idx=idx,
+                        messages=[{"role": "user", "content": "test"}],
+                        max_tokens=4, temperature=0.0, reasoning_effort="off", timeout_s=3.0)
+                    results.append(row)
+                    self.assertEqual(row.ok, ok, row.error)
+                    cell = bcs.summarize_cell([row], wall_s=2.0, concurrency=1,
+                                              workload="independent", prompt_tokens_target=12, max_tokens=4)
+                    trace = cell["request_timing"][0]
+                    self.assertEqual(trace["finish_reason"], expected)
+                    self.assertNotIn(arbitrary, json.dumps(trace))
+                    self.assertEqual(trace["completion_tokens"], completion if ok else 0)
+                    self.assertEqual((cell["requests_ok"], cell["errors"], cell["completion_tokens_sum"]),
+                                     (int(ok), int(not ok), completion if ok else 0))
+            cell = bcs.summarize_cell(results, wall_s=2.0, concurrency=1,
+                                      workload="independent", prompt_tokens_target=12, max_tokens=4)
+            self.assertEqual([r["finish_reason"] for r in cell["request_timing"]],
+                             [case[3] for case in cases])
+            self.assertEqual((cell["requests_ok"], cell["errors"], cell["completion_tokens_sum"],
+                              cell["agg_output_tok_s"]), (6, 3, 13, 6.5))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_prompt_fingerprint_stable_and_content_sensitive(self) -> None:
+        first = [{"role": "user", "content": "Grüße"}]
+        reordered = [{"content": "Grüße", "role": "user"}]
+        self.assertEqual(bcs._prompt_messages_sha256(first), bcs._prompt_messages_sha256(reordered))
+        self.assertEqual(len(bcs._prompt_messages_sha256(first)), 64)
+        self.assertNotEqual(bcs._prompt_messages_sha256(first), bcs._prompt_messages_sha256([{"role": "user", "content": "Grusse"}]))
+        self.assertNotEqual(bcs._prompt_messages_sha256(first), bcs._prompt_messages_sha256([{"role": "system", "content": "Grüße"}]))
+
     def test_failed_prime_is_visible_without_counting_as_measured_request(self) -> None:
         class FailedPrimeHandler(_MockSwarmHandler):
             fail_shared_prime = True
@@ -434,6 +552,9 @@ class TestBenchCodeSwarm(unittest.TestCase):
                           seed=0, probe_faults=False, probe_vram=False)
             failed = bcs.run_swarm_cell(**kwargs, prime_shared=True)
             self.assertIs(failed["prime_ok"], False)
+            self.assertEqual(failed["prime_replica"], "unknown")
+            self.assertEqual(len(failed["prime_prompt_sha256"]), 64)
+            self.assertEqual([r["idx"] for r in failed["request_timing"]], [0])
             self.assertEqual((failed["requests_ok"], failed["requests_total"], failed["errors"]), (1, 1, 0))
             disabled = bcs.run_swarm_cell(**kwargs, prime_shared=False)
             self.assertIsNone(disabled["prime_ok"])

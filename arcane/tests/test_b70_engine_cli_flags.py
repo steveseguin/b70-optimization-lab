@@ -281,6 +281,67 @@ class EngineCliTest(unittest.TestCase):
         self.assertNotIn('if constexpr (std::is_same_v<Engine, CliInklingEngine>) kv_str =', engine_src)
         self.assertNotIn('return e.q8_kv ? "q8_0" : "f16";', engine_src)
 
+    def test_inkling_dynamic_forced_wide_effective_kv(self):
+        """The native wide graph supports one slot; dynamic reports must agree with its KV format."""
+        engine = (ARCANE / "tools/b70_engine.cpp").read_text()
+        graph = (ARCANE / "src/models/inkling2_wide.hpp").read_text()
+        # Compile the exact post-load dynamic helper, not a duplicate of its logic.
+        start = engine.index("static const char* ink_kv_fmt_name(")
+        cli_formats = engine[start:engine.index("#endif", start)]
+        start = engine.index("static const char* engine_kv_name(const CliInklingEngine& eng)")
+        dynamic_label = engine[start:engine.index("static bool serve_host_cache_active(const CliInklingEngine& eng)", start)]
+        start = graph.index("inline bool use_q4(")
+        graph_formats = graph[start:graph.index("// The shared key", start)]
+        helper_src = r"""
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+#include <string_view>
+#define ARCANE_DYNAMIC_PACKS 1
+// Only the two borrowed live fields read by the dynamic CLI.
+struct CliInklingEngine { bool q8_kv; int wide_slots; };
+""" + cli_formats + dynamic_label + graph_formats + r"""
+int main(int argc, char** argv) {
+    if (argc != 3) return 2;
+    const CliInklingEngine eng{std::atoi(argv[1]) != 0, std::atoi(argv[2])};
+    const bool packed = use_q4(eng.q8_kv, std::getenv("B70_INK_WIDE_KV_Q4"));
+    std::printf("%s %s\n", engine_kv_name(eng), kv_fmt_name(eng.q8_kv, packed));
+}
+"""
+        # Match the native constructor fields: q8_kv is false for the ordinary
+        # flat graph and lossless/explicit-F16 wide graphs, true on wide Q8.
+        cases = [
+            ("1", ("--wide", "--slots", "1", "--serve", "--mode", "balanced", "--kv", "q8_0"), True, 1, "q4"),
+            ("1", ("--wide-bench", "1", "--mode", "balanced", "--kv", "q8_0"), True, 1, "q4"),
+            ("0", ("--wide", "--slots", "1", "--mode", "balanced", "--kv", "q8_0"), True, 1, "q8_0"),
+            ("true", ("--wide", "--slots", "1", "--mode", "balanced"), True, 1, "q8_0"),
+            ("", ("--wide", "--slots", "1", "--mode", "balanced"), True, 1, "q8_0"),
+            (None, ("--wide", "--slots", "1", "--mode", "balanced"), True, 1, "q8_0"),
+            ("1", ("--wide", "--slots", "1", "--mode", "lossless"), False, 1, "f16"),
+            ("1", ("--wide", "--slots", "1", "--mode", "balanced", "--kv", "f16"), False, 1, "f16"),
+            ("1", ("--slots", "1", "--mode", "balanced", "--kv", "q8_0"), False, 1, "f16"),
+            ("1", ("--slots", "4", "--mode", "speed", "--kv", "q8_0"), True, 4, "q4"),
+            ("0", ("--slots", "4", "--mode", "balanced", "--kv", "q8_0"), True, 4, "q8_0"),
+            ("unknown", ("--slots", "4", "--mode", "balanced"), True, 4, "q8_0"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "effective-kv"
+            subprocess.run([os.environ.get("CXX_HOST", "c++"), "-std=c++20", "-x", "c++", "-", "-o", str(helper)],
+                           input=helper_src, text=True, check=True)
+            for flag, flags, q8, slots, expected in cases:
+                with self.subTest(flag=flag, flags=flags):
+                    env = {"TEST_DETECTED_ARCH": "inkling2"}
+                    if flag is not None:
+                        env["B70_INK_WIDE_KV_Q4"] = flag
+                    for binary in (self.exe, self.dynamic_exe):
+                        disp = self.cli(*flags, "--print-dispatch", env=env, binary=binary)
+                        self.assertIn(f" kv={expected} ", disp.stdout)
+                    proc = subprocess.run([str(helper), str(int(q8)), str(slots)], env=env,
+                                          text=True, capture_output=True, check=True, timeout=5)
+                    actual, native = proc.stdout.split()
+                    self.assertEqual(native, expected)
+                    self.assertEqual(actual, native)
+
     def test_decode_rate(self):
         for count, first, emitted, rate in [(0, 7, 0, "0.00"), (1, 7, 1, "0.00"),
                                             (8, 2, 1, "0.00"), (4, 7, 4, "300.00")]:
