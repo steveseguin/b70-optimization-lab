@@ -156,13 +156,15 @@ def propose_shallow_target(
     win_root: str = DEFAULT_WIN_ROOT,
     max_win_len: int = PROPOSED_MAX_WIN_LEN,
     used_lower: set[str] | None = None,
+    occupied_buckets: set[str] | None = None,
 ) -> str:
     """Map one archive path to archive/r/<sha256_12>/<basename_with_ext>.
 
     <hash12> is the first 12 hex chars of SHA-256 of the full repo-relative
     original path. Iterating callers pass `used_lower` (lowercase target paths
     already assigned) so rare hash-prefix collisions are resolved
-    deterministically by extending the hex prefix.
+    deterministically by extending the hex prefix. Existing archive/r buckets
+    are reserved in their entirety, including non-directory entries.
     """
     if not is_archive_path(rel):
         raise ValueError(f"refusing to relocate non-archive path: {rel}")
@@ -172,6 +174,11 @@ def propose_shallow_target(
     hex_len = PROPOSED_HASH_HEX_LEN
     while True:
         prefix_rel = f"archive/r/{digest[:hex_len]}/"
+        if occupied_buckets is not None and digest[:hex_len] in occupied_buckets:
+            if hex_len == len(digest):
+                raise ValueError(f"all archive/r hash buckets occupied for {rel!r}")
+            hex_len = min(len(digest), hex_len + 4)
+            continue
         prefix_win_len = windows_path_length(prefix_rel, win_root)
         budget = max_win_len - prefix_win_len
         if budget < 8:
@@ -370,19 +377,32 @@ def build_shallow_plan(
     limit: int = DEFAULT_LIMIT,
     max_win_len: int = PROPOSED_MAX_WIN_LEN,
     commit: str | None = None,
+    occupied_paths: Iterable[str] = (),
 ) -> dict:
-    """Build deterministic dry-run manifest from {path, blob_sha, size} items."""
+    """Build a deterministic plan without reusing any existing archive/r bucket."""
     rows = sorted(items, key=lambda row: str(row["path"]))
     entries: list[dict] = []
     used_lower: set[str] = set()
     max_proposed_len = 0
+    occupied_buckets: set[str] = set()
+    for path in occupied_paths:
+        # Win32 ignores case and trailing dots/spaces in ordinary names.
+        parts = [part.rstrip(". ").lower() for part in path.split("/")]
+        if parts[0] != "archive":
+            continue
+        if len(parts) == 1 or (len(parts) == 2 and parts[1] == "r"):
+            if rows:
+                raise ValueError(f"archive/r parent is an occupied tracked path: {path!r}")
+        if len(parts) >= 3 and parts[1] == "r":
+            occupied_buckets.add(parts[2])
 
     for row in rows:
         old_path = str(row["path"])
         if not is_archive_path(old_path):
             raise ValueError(f"plan only relocates archive/ paths, got {old_path}")
         new_path = propose_shallow_target(
-            old_path, win_root=win_root, max_win_len=max_win_len, used_lower=used_lower
+            old_path, win_root=win_root, max_win_len=max_win_len, used_lower=used_lower,
+            occupied_buckets=occupied_buckets,
         )
         used_lower.add(new_path.lower())
         new_win_len = windows_path_length(new_path, win_root)
@@ -450,18 +470,23 @@ def git_head_commit(repo_root: Path) -> str | None:
         return None
 
 
-def git_head_blob_entries(repo_root: Path) -> dict[str, tuple[str, str]]:
-    """Return {repo_relative_path: (git_mode, git_blob_sha)} from `git ls-tree -r -z HEAD`."""
-    raw = _git_out(repo_root, ["ls-tree", "-r", "-z", "HEAD"])
+def git_tree_entries(repo_root: Path, ref: str = "HEAD") -> dict[str, tuple[str, str]]:
+    """Return tracked blob and gitlink paths with their mode and object ID."""
+    raw = _git_out(repo_root, ["ls-tree", "-r", "-z", ref])
     blobs: dict[str, tuple[str, str]] = {}
     for entry in raw.split(b"\0"):
         if not entry or b"\t" not in entry:
             continue
         meta, path_b = entry.split(b"\t", 1)
         parts = meta.decode("ascii").split()
-        if len(parts) >= 3 and parts[1] == "blob":
+        if len(parts) >= 3 and parts[1] in ("blob", "commit"):
             blobs[path_b.decode("utf-8")] = (parts[0], parts[2])
     return blobs
+
+
+def git_head_blob_entries(repo_root: Path) -> dict[str, tuple[str, str]]:
+    """Return only Git blobs (including symlinks), not submodule gitlinks."""
+    return {path: entry for path, entry in git_tree_entries(repo_root).items() if entry[0] != "160000"}
 
 
 def git_head_blob_shas(repo_root: Path) -> dict[str, str]:
@@ -486,6 +511,53 @@ def git_blob_sizes(repo_root: Path, blob_shas: Iterable[str]) -> dict[str, int]:
     return sizes
 
 
+def scan_tree_archive_refs(
+    repo_root: Path,
+    tree_entries: Mapping[str, tuple[str, str]],
+    over_limit_archive_paths: Iterable[str],
+) -> list[dict]:
+    """Scan regular blobs from the already-pinned tree, never the working tree.
+
+    Read small batches to avoid one Git process per source or materializing the
+    entire reference corpus at once. Missing blobs fail the audit rather than
+    silently becoming a report of zero references.
+    """
+    over_set = set(over_limit_archive_paths)
+    if not over_set:
+        return []
+    sources = sorted(
+        (path, sha) for path, (mode, sha) in tree_entries.items()
+        if mode in ("100644", "100755") and should_scan_for_refs(path)
+    )
+    refs: list[dict] = []
+    for start in range(0, len(sources), 32):
+        batch = sources[start : start + 32]
+        data = _git_out(
+            repo_root, ["cat-file", "--batch"],
+            input_bytes=("\n".join(sha for _, sha in batch) + "\n").encode("ascii"),
+        )
+        offset = 0
+        texts: dict[str, str] = {}
+        for path, sha in batch:
+            end_header = data.find(b"\n", offset)
+            if end_header < 0:
+                raise RuntimeError(f"missing committed blob header for {path!r}")
+            header = data[offset:end_header].decode("ascii").split()
+            if len(header) != 3 or header[:2] != [sha, "blob"]:
+                raise RuntimeError(f"cannot read committed blob for {path!r}: {header}")
+            size = int(header[2])
+            start_body = end_header + 1
+            end_body = start_body + size
+            if size < 0 or data[end_body:end_body + 1] != b"\n":
+                raise RuntimeError(f"truncated committed blob for {path!r}")
+            texts[path] = data[start_body:end_body].decode("utf-8", errors="replace")
+            offset = end_body + 1
+        if offset != len(data):
+            raise RuntimeError("unexpected trailing committed blob data")
+        refs.extend(find_archive_references(texts, over_set))
+    return refs
+
+
 def build_repo_shallow_plan(
     repo_root: Path,
     over_limit_archive_paths: Iterable[str],
@@ -493,9 +565,24 @@ def build_repo_shallow_plan(
     limit: int = DEFAULT_LIMIT,
 ) -> dict:
     commit = git_head_commit(repo_root)
-    blob_map = git_head_blob_entries(repo_root)
+    if commit is None:
+        raise RuntimeError("cannot plan archive relocation without a HEAD commit")
+    return _build_pinned_shallow_plan(
+        repo_root, over_limit_archive_paths, win_root, limit, commit,
+        git_tree_entries(repo_root, commit),
+    )
+
+
+def _build_pinned_shallow_plan(
+    repo_root: Path,
+    over_limit_archive_paths: Iterable[str],
+    win_root: str,
+    limit: int,
+    commit: str,
+    blob_map: Mapping[str, tuple[str, str]],
+) -> dict:
     wanted = sorted(set(over_limit_archive_paths))
-    missing = [p for p in wanted if p not in blob_map]
+    missing = [p for p in wanted if p not in blob_map or blob_map[p][0] == "160000"]
     if missing:
         raise RuntimeError(f"{len(missing)} over-limit paths are not blobs in HEAD, e.g. {missing[:3]}")
     sizes = git_blob_sizes(repo_root, [blob_map[p][1] for p in wanted])
@@ -503,7 +590,9 @@ def build_repo_shallow_plan(
         {"path": p, "mode": blob_map[p][0], "blob_sha": blob_map[p][1], "size": sizes[blob_map[p][1]]}
         for p in wanted
     ]
-    return build_shallow_plan(items, win_root=win_root, limit=limit, commit=commit)
+    return build_shallow_plan(
+        items, win_root=win_root, limit=limit, commit=commit, occupied_paths=blob_map,
+    )
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -530,30 +619,41 @@ def main(argv: Sequence[str] | None = None, repo_root: Path | None = None) -> in
     parser.add_argument(
         "--plan-manifest-out",
         type=Path,
-        help="write dry-run shallow archive layout manifest (no files moved)",
+        help="write dry-run shallow archive manifest and audit from pinned HEAD (no files moved)",
     )
     args = parser.parse_args(argv)
 
     root = args.repo_root.resolve()
-    tracked = git_tracked_paths(root)
+    commit = git_head_commit(root)
+    tree_entries = None
+    if args.plan_manifest_out:
+        if commit is None:
+            raise RuntimeError("cannot plan archive relocation without a HEAD commit")
+        tree_entries = git_tree_entries(root, commit)
+        tracked = list(tree_entries)
+    else:
+        # Keep the live-only checkout gate sensitive to staged paths.
+        tracked = git_tracked_paths(root)
+
     # First pass without refs to find the over-limit archive set for ref scanning.
     prelim = audit_paths(tracked, win_root=args.win_root, limit=args.limit)
-    refs = scan_repo_archive_refs(root, tracked, prelim["over_limit_archive_paths"])
+    if tree_entries is not None:
+        refs = scan_tree_archive_refs(root, tree_entries, prelim["over_limit_archive_paths"])
+    else:
+        refs = scan_repo_archive_refs(root, tracked, prelim["over_limit_archive_paths"])
     report = audit_paths(tracked, win_root=args.win_root, limit=args.limit, archive_refs=refs)
-    report["commit"] = git_head_commit(root)
-
-    if args.json_out:
-        _write_json(args.json_out, report)
+    report["commit"] = commit
+    report["source"] = "commit_tree" if tree_entries is not None else "index_and_worktree"
 
     plan = None
-    if args.plan_manifest_out:
-        plan = build_repo_shallow_plan(
-            root,
-            report["over_limit_archive_paths"],
-            win_root=args.win_root,
-            limit=args.limit,
+    if tree_entries is not None:
+        plan = _build_pinned_shallow_plan(
+            root, report["over_limit_archive_paths"], args.win_root, args.limit,
+            commit, tree_entries,
         )
         _write_json(args.plan_manifest_out, plan)
+    if args.json_out:
+        _write_json(args.json_out, report)
 
     longest = report["longest_path"]
     longest_desc = f"{longest['length']} chars, {longest['path']}" if longest else "none"
