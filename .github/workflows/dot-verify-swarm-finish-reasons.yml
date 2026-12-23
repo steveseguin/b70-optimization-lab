@@ -1,0 +1,34 @@
+name: Verify bounded swarm finish reasons
+on:
+  push:
+    branches: [dot/verify-swarm-finish-reasons]
+permissions:
+  contents: read
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Exact before and after source against candidate tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init repo
+          cd repo
+          git remote add origin https://github.com/steveseguin/b70-optimization-lab.git
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git -c protocol.version=2 fetch --no-tags --depth=1 --filter=blob:none origin a44385823edca90df894a9b60c62391910ce63bd 4a8d98eb25dfec8f7d97598e6b74c5fcf14c457f
+          mkdir -p arcane/benchmarks arcane/serve
+          git cat-file blob "a44385823edca90df894a9b60c62391910ce63bd:arcane/serve/universal_server.py" > arcane/serve/universal_server.py
+          git cat-file blob "4a8d98eb25dfec8f7d97598e6b74c5fcf14c457f:arcane/benchmarks/test_bench_code_swarm.py" > arcane/benchmarks/test_bench_code_swarm.py
+          git cat-file blob "a44385823edca90df894a9b60c62391910ce63bd:arcane/benchmarks/bench_code_swarm.py" > arcane/benchmarks/bench_code_swarm.py
+          if python3 -B -m unittest discover -s arcane/benchmarks -p test_bench_code_swarm.py -v > /tmp/before.log 2>&1; then
+            cat /tmp/before.log
+            echo "Prior PR unexpectedly passed" >&2
+            exit 1
+          fi
+          cat /tmp/before.log
+          grep -F "KeyError: 'finish_reason'" /tmp/before.log
+          grep -F "FAIL: test_replica_timing_distinguishes_equal_counts_from_completion_tail" /tmp/before.log
+          git cat-file blob "4a8d98eb25dfec8f7d97598e6b74c5fcf14c457f:arcane/benchmarks/bench_code_swarm.py" > arcane/benchmarks/bench_code_swarm.py
+          python3 -B -m unittest discover -s arcane/benchmarks -p test_bench_code_swarm.py -v
