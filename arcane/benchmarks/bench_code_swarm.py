@@ -807,13 +807,27 @@ def run_streaming_request(
                     error=json.dumps(ev["error"])[:300],
                 )
             usage = ev.get("usage")
-            if isinstance(usage, dict):
-                saw_usage = True
-                prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
-                completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
+            if usage is not None:
+                if not isinstance(usage, dict):
+                    raise ValueError("invalid SSE usage: expected object")
+                prompt = usage.get("prompt_tokens")
+                completion = usage.get("completion_tokens")
+                if type(prompt) is not int or prompt < 0 or type(completion) is not int or completion < 0:
+                    raise ValueError("invalid SSE usage: prompt_tokens and completion_tokens must be nonnegative integers")
+                if "total_tokens" in usage:
+                    total = usage["total_tokens"]
+                    if type(total) is not int or total != prompt + completion:
+                        raise ValueError("invalid SSE usage: total_tokens does not equal prompt + completion")
                 ptd = usage.get("prompt_tokens_details")
-                if isinstance(ptd, dict) and ptd.get("cached_tokens") is not None:
-                    cached_tokens = int(ptd["cached_tokens"])
+                if ptd is not None and not isinstance(ptd, dict):
+                    raise ValueError("invalid SSE usage: prompt_tokens_details must be an object")
+                cached = ptd.get("cached_tokens") if ptd is not None else None
+                if cached is not None and (type(cached) is not int or not 0 <= cached <= prompt):
+                    raise ValueError("invalid SSE usage: cached_tokens must be an integer between zero and prompt_tokens")
+                # Commit the counters together; zero is a real count, not a fallback.
+                prompt_tokens, completion_tokens = prompt, completion
+                cached_tokens = cached if cached is not None else 0
+                saw_usage = True
             choices = ev.get("choices") or []
             if choices:
                 ch0 = choices[0]
@@ -931,6 +945,32 @@ def summarize_cell(
         key = r.replica if r.replica else "unknown"
         replica_dist[key] = replica_dist.get(key, 0) + 1
 
+    # Request counts can be perfectly balanced while one replica finishes much
+    # later. Use the existing client-side monotonic timestamps, not inferred
+    # GPU completion or server-side queue timing. First measured start is zero.
+    replica_rows: dict[str, list[RequestResult]] = {}
+    for r in results:
+        replica_rows.setdefault(r.replica or "unknown", []).append(r)
+    origin = min((r.start_t for r in results), default=0.0)
+    replica_timing = {}
+    for key, rows in sorted(replica_rows.items()):
+        good = [r for r in rows if r.ok]
+        ttft = [r.ttft_ms for r in good if r.ttft_ms is not None]
+        e2e = [r.e2e_ms for r in good]
+        replica_timing[key] = {
+            "requests_ok": len(good),
+            "errors": len(rows) - len(good),
+            "prompt_tokens": sum(r.prompt_tokens for r in good),
+            "cached_tokens": sum(min(r.cached_tokens, r.prompt_tokens) for r in good),
+            "completion_tokens": sum(r.completion_tokens for r in good),
+            "first_start_offset_ms": round((min(r.start_t for r in rows) - origin) * 1000, 2),
+            "last_end_offset_ms": round((max(r.end_t for r in rows) - origin) * 1000, 2),
+            "last_success_end_offset_ms": round((max(r.end_t for r in good) - origin) * 1000, 2) if good else None,
+            "ttft_p50_ms": round(percentile(ttft, 50.0), 2) if ttft else None,
+            "ttft_p95_ms": round(percentile(ttft, 95.0), 2) if ttft else None,
+            "e2e_p95_ms": round(percentile(e2e, 95.0), 2) if e2e else None,
+        }
+
     eff_wall = max(1e-6, wall_s)
     vram_map = vram_gib_per_card or {}
     return {
@@ -964,6 +1004,7 @@ def summarize_cell(
         "prime_prompt_tokens": prime_prompt_tokens,
         "prime_ok": prime_ok,
         "replica_request_dist": dict(sorted(replica_dist.items())),
+        "replica_timing": replica_timing,
         "health_delta": health_delta or {},
         "vram_gib_per_card": vram_map,
         "vram_max_gib": round(max(vram_map.values()), 3) if vram_map else None,
