@@ -15,6 +15,11 @@
 // Card 4, quantizer + gate/up + down + reduce against the FP16 kernels, top-8: 1.22-1.30x at 2048 rows, 1.09x at 1024,
 // 1.04-1.07x at 448..512, where reading the weights is the limit.
 // B70_QWEN4_KQ_INT8_PREFILL=0 restores the FP16 kernels; a Q6_K down always uses them.
+// Wave-26U, B70_QWEN4_KQ_FAST_V2 (Card 4, cold DRAM, top-8, 512..2048 rows):
+//   0: Wave-26N. 1 (default): KqPlan groups the routes in 7-21 us instead of 49-84 us. Same results, bit for bit.
+//      Also used by the layers that keep the FP16 kernels.
+//   2: also byte slots between down and reduce, which halves the reduce time. LOSSY against 1: relative L2 error against
+//      FP64 grows by about a tenth (1.2% -> 1.35% on random data), so it is opt-in.
 #include "qwen4_xebit4_prefill_fast.hpp"
 
 #ifndef B70_XE_LPG
@@ -307,10 +312,10 @@ struct KqGateUp : Grf128 {
     static constexpr int WG = 64, K = kKqX, FF = kKqFF;
     using S = KqSlm<KqRowX, K>;
     static_assert(32 * FF * 4 <= S::kSums);   // the activations as FP32 fit where the bytes of x were
-    const uint32_t *wg, *wu; KqTile tile; const int32_t* tok; KqBufs buf; size_t stride;
+    const uint32_t *wg, *wu; KqTile tile; const int32_t* tok; KqBufs buf; size_t stride; bool byte_slots;
     template<class Plan>
-    KqGateUp(const uint8_t* g, const uint8_t* u, size_t st, const KqBufs& b, const Plan& p)
-        : wg(reinterpret_cast<const uint32_t*>(g)), wu(reinterpret_cast<const uint32_t*>(u)), tile(p), tok(p.d_sorted_tok), buf(b), stride(st / 4) {}
+    KqGateUp(const uint8_t* g, const uint8_t* u, size_t st, const KqBufs& b, const Plan& p, bool bs)
+        : wg(reinterpret_cast<const uint32_t*>(g)), wu(reinterpret_cast<const uint32_t*>(u)), tile(p), tok(p.d_sorted_tok), buf(b), stride(st / 4), byte_slots(bs) {}
     SYCL_ESIMD_FUNCTION static uint32_t at(int row, int col) { return uint32_t((row * FF + col) * 4); }
     template<int MT>
     SYCL_ESIMD_FUNCTION void product(int e, int t) const {
@@ -373,12 +378,13 @@ struct KqGateUp : Grf128 {
         side.template select<8, 1>(0).template bit_cast_view<hf>() = sums;
         side.template select<KqRowAct::kMul, 1>(8) = mul;
         es::block_store<float, 16>(reinterpret_cast<float*>(buf.act_side + r * KqRowAct::kSide), side, al);
-        es::block_store<float, 64>(buf.slot + r * 64, es::simd<float, 64>(0.f), al);
+        if (!byte_slots) es::block_store<float, 64>(buf.slot + r * 64, es::simd<float, 64>(0.f), al);
     }
 };
 
-// slots [routes, 2048] = FP16(act . down) at the route's own slot. 64 threads per tile, 32 columns each.
-template<uint32_t T>
+// slots [routes, 2048] = act . down at the route's own slot. 64 threads per tile, 32 columns each.
+// BYTES: int8, each group of 32 with its multiplier in buf.slot (NaN: non-finite). Otherwise FP16.
+template<uint32_t T, bool BYTES>
 struct KqDown : Grf128 {
     static constexpr int WG = 64, K = kKqFF, E = 2048;
     using S = KqSlm<KqRowAct, K>;
@@ -396,12 +402,23 @@ struct KqDown : Grf128 {
         for (int i = 0; i < MT; ++i) {
             const es::simd<int32_t, 8> s = es::gather<int32_t, 8>(slot + m0 + i * 8, es::simd<uint32_t, 8>(0u, 4u),
                                                                   es::simd<int32_t, 8>(i * 8, 1) < cnt, es::simd<int32_t, 8>(0));
+            es::simd<float, 8> f8 = 0.f;
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 if (i * 8 + r >= cnt) continue;
                 es::simd<float, 32> v;
                 v.template select<16, 1>(0) = lo[i].template select<16, 1>(r * 16);
                 v.template select<16, 1>(16) = hi[i].template select<16, 1>(r * 16);
+                if constexpr (BYTES) {
+                    const uint32_t bits = kq_top_bits<32>(v);
+                    const float top = sycl::bit_cast<float>(bits);
+                    const bool bad = bits >= 0x7f800000u, none = bad || top < 1e-30f;
+                    f8[r] = bad ? sycl::bit_cast<float>(0x7fc00000u) : none ? 0.f : top * (1.f / 127.f);
+                    es::simd<int8_t, 32> y = int8_t(0);
+                    if (!none) y = es::simd<int8_t, 32>(es::simd<float, 32>(es::rnde<float>(es::simd<float, 32>(v * (127.f / top)))));
+                    es::block_store<int8_t, 32>(reinterpret_cast<int8_t*>(out) + size_t(int(s[r])) * E + c * 32, y, es::properties{es::alignment<32>});
+                    continue;
+                }
                 const float f = xb_pf_mul(es::hmax<float>(es::abs<float>(v)));
                 if (f != 1.f) {
                     v *= 1.f / f;
@@ -409,6 +426,8 @@ struct KqDown : Grf128 {
                 }
                 es::block_store<hf, 32>(out + size_t(int(s[r])) * E + c * 32, es::simd<hf, 32>(v));
             }
+            if constexpr (BYTES)
+                es::scatter<float, 8>(buf.slot + size_t(m0 + i * 8) * 64 + c, es::simd<uint32_t, 8>(0u, 256u), f8, es::simd<int32_t, 8>(i * 8, 1) < cnt);
         }
     }
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
@@ -428,6 +447,100 @@ struct KqDown : Grf128 {
     }
 };
 
+// out [rows, 2048] = sum over the routes of weight * slot, for the byte slots of KqDown<T, true>.
+struct KqReduce : Grf128 {
+    static constexpr int WG = 16, E = 2048;
+    const int8_t* slots; const float* mul; const int32_t* pos; const float* wts; float* out; int top_k;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto al = es::properties{es::alignment<64>};
+        const int id = int(it.get_global_id(0)), m = id / WG, c = id % WG;
+        es::simd<float, 128> sum = 0.f;
+        #pragma unroll 1
+        for (int k = 0; k < top_k; ++k) {
+            const size_t s = size_t(m) * top_k + k;
+            const int p = es::block_load<int32_t, 1>(pos + s)[0];
+            if (p < 0) continue;   // not in the plan: no slot was written
+            const float w = es::block_load<float, 1>(wts + s)[0];
+            const es::simd<float, 4> f = es::block_load<float, 4>(mul + size_t(p) * 64 + c * 4) * w;
+            es::simd<float, 128> v = es::block_load<int8_t, 128>(slots + s * E + c * 128, al);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) sum.template select<32, 1>(i * 32) += v.template select<32, 1>(i * 32) * float(f[i]);
+        }
+        es::block_store<float, 128>(out + size_t(m) * E + c * 128, sum, al);
+    }
+};
+
+// The plan of launch_moe_group_plan for experts [0, 256) and 32-row tiles, with vector loads instead of one dependent load
+// per route. The order of the routes inside an expert is unspecified in both, and no result depends on it.
+struct KqPlan : Grf128 {
+    static constexpr int WG = 64, N = 32, E = 256;
+    const int32_t* ids; int32_t *n_tiles, *exp, *start, *len, *tok, *slot, *pos; int total, top_k;
+    template<class Plan>
+    KqPlan(const int32_t* i, const Plan& p, int rows, int k)
+        : ids(i), n_tiles(p.d_num_tiles), exp(p.d_tile_exp), start(p.d_tile_start), len(p.d_tile_len), tok(p.d_sorted_tok),
+          slot(p.d_sorted_slot), pos(p.d_slot_to_pos), total(rows * k), top_k(k) {}
+    template<int D = 1>
+    SYCL_ESIMD_FUNCTION static void prefix(es::simd<int32_t, E>& v) {   // inclusive prefix sums
+        if constexpr (D < E) {
+            const es::simd<int32_t, E - D> low = v.template select<E - D, 1>(0);
+            v.template select<E - D, 1>(D) += low;
+            prefix<D * 2>(v);
+        }
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<E * 12>();   // per expert: routes, first route (then cursor), first tile
+        const int t = int(it.get_local_id(0));
+        es::slm_block_store<int32_t, 8>(uint32_t(t * 32), es::simd<int32_t, 8>(0));
+        es::barrier();
+        const es::simd<int32_t, N> lane(0, 1);
+        #pragma unroll 1
+        for (int s = t * N; s < total; s += WG * N) {
+            const es::simd<uint32_t, N> e = es::gather<int32_t, N>(ids + s, es::simd<uint32_t, N>(0u, 4u), lane + s < total, es::simd<int32_t, N>(-1));
+            es::slm_atomic_update<es::atomic_op::inc, int32_t, N>(es::simd<uint32_t, N>((e & 255u) * 4u), e < uint32_t(E));
+        }
+        es::barrier();
+        if (t < 2) {   // thread 0: first route of every expert, thread 1: first tile
+            es::simd<int32_t, E> n;
+            #pragma unroll
+            for (int i = 0; i < E; i += 64) n.template select<64, 1>(i) = es::slm_block_load<int32_t, 64>(uint32_t(i * 4));
+            if (t) n = (n + 31) >> 5;
+            const int all = es::reduce<int32_t>(n, std::plus<>());
+            es::block_store<int32_t, 1>(n_tiles + 1 - t, es::simd<int32_t, 1>(all));
+            const es::simd<int32_t, E> own = n;
+            prefix(n);
+            n -= own;
+            #pragma unroll
+            for (int i = 0; i < E; i += 64) es::slm_block_store<int32_t, 64>(uint32_t((E * (1 + t) + i) * 4), n.template select<64, 1>(i));
+        }
+        es::barrier();
+        const es::simd<int32_t, 4> n = es::slm_block_load<int32_t, 4>(uint32_t(t * 16)), p0 = es::slm_block_load<int32_t, 4>(uint32_t(E * 4 + t * 16)),
+                                   t0 = es::slm_block_load<int32_t, 4>(uint32_t(E * 8 + t * 16));
+        es::barrier();   // the first positions become cursors
+        #pragma unroll 1
+        for (int i = 0; i < 4; ++i)
+            #pragma unroll 1
+            for (int r = 0, o = t0[i]; r < n[i]; r += 32, ++o) {
+                es::block_store<int32_t, 1>(exp + o, es::simd<int32_t, 1>(t * 4 + i));
+                es::block_store<int32_t, 1>(start + o, es::simd<int32_t, 1>(p0[i] + r));
+                es::block_store<int32_t, 1>(len + o, es::simd<int32_t, 1>(n[i] - r < 32 ? n[i] - r : 32));
+            }
+        #pragma unroll 1
+        for (int s = t * N; s < total; s += WG * N) {
+            const es::simd<uint32_t, N> at(0u, 4u);
+            const es::simd<int32_t, N> id = lane + s;
+            const es::simd_mask<N> in = id < total;
+            const es::simd<uint32_t, N> e = es::gather<int32_t, N>(ids + s, at, in, es::simd<int32_t, N>(-1));
+            const es::simd_mask<N> ok = e < uint32_t(E);
+            es::simd<int32_t, N> o = es::slm_atomic_update<es::atomic_op::add, int32_t, N>(es::simd<uint32_t, N>((e & 255u) * 4u + uint32_t(E * 4)), es::simd<int32_t, N>(1), ok);
+            o.merge(es::simd<int32_t, N>(-1), !ok);
+            const es::simd<uint32_t, N> to = o * 4;
+            es::scatter<int32_t, N>(tok + 0, to, es::simd<int32_t, N>(id / top_k), ok);
+            es::scatter<int32_t, N>(slot + 0, to, id, ok);
+            es::scatter<int32_t, N>(pos + s, at, o, in);
+        }
+    }
+};
+
 // On top of pf_moe_ok(). act must hold rows * top_k * 512 FP32. A Q6_K down reads FP16 activations: both launches or neither.
 inline bool kq_pf_ok(uint32_t gu, uint32_t dn, int top_k) { return (gu == 12 || gu == 13) && dn == 13 && KqBufs::fits(top_k); }
 
@@ -437,21 +550,34 @@ inline void kq_pf_check(const Plan& p, uint32_t gu, uint32_t dn, int rows, int t
         throw std::invalid_argument("kq_pf preconditions");
 }
 template<class Plan>
-inline void launch_kq_pf_gate_up(sycl::queue& q, uint32_t type, const uint8_t* g, const uint8_t* u, const float* x, float* act, const Plan& p, int rows, int top_k) {
+inline void launch_kq_pf_plan(sycl::queue& q, const int32_t* ids, const Plan& p, int rows, int top_k) {
+    kq_pf_check(p, 12, 13, rows, top_k);
+    prof_emit(q.parallel_for(sycl::nd_range<1>(KqPlan::WG, KqPlan::WG), KqPlan(ids, p, rows, top_k)));
+}
+// byte_slots must be the same for both launches: with it, launch_kq_pf_down writes the slots as bytes and all of their multipliers.
+template<class Plan>
+inline void launch_kq_pf_gate_up(sycl::queue& q, uint32_t type, const uint8_t* g, const uint8_t* u, const float* x, float* act, const Plan& p, int rows, int top_k, bool byte_slots) {
     kq_pf_check(p, type, 13, rows, top_k);
     const KqBufs b(act, rows, top_k);
     const size_t stride = size_t(kKqFF) * 8 * (type == 12 ? 144 : 176);
     prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(rows) * KqQuantX::WG, KqQuantX::WG), KqQuantX(x, b)));
     const sycl::nd_range<1> range(size_t(p.max_tiles) * 64, 64);
-    if (type == 12) prof_emit(q.parallel_for(range, KqGateUp<12>(g, u, stride, b, p)));
-    else prof_emit(q.parallel_for(range, KqGateUp<13>(g, u, stride, b, p)));
+    if (type == 12) prof_emit(q.parallel_for(range, KqGateUp<12>(g, u, stride, b, p, byte_slots)));
+    else prof_emit(q.parallel_for(range, KqGateUp<13>(g, u, stride, b, p, byte_slots)));
 }
 template<class Plan>
-inline void launch_kq_pf_down(sycl::queue& q, uint32_t type, const uint8_t* d, float* act, hf* slots, const float* wts, float* out, const Plan& p, int rows, int top_k) {
+inline void launch_kq_pf_down(sycl::queue& q, uint32_t type, const uint8_t* d, float* act, hf* slots, const float* wts, float* out, const Plan& p, int rows, int top_k, bool byte_slots) {
     kq_pf_check(p, 12, type, rows, top_k);
     const KqBufs b(act, rows, top_k);
-    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(p.max_tiles) * 64, 64), KqDown<13>(d, size_t(2048) * 2 * 176, slots, b, p)));
-    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(rows) * 16, 16), XbPfReduce(slots, b.slot, p.d_slot_to_pos, wts, out, top_k)));
+    const sycl::nd_range<1> tiles(size_t(p.max_tiles) * 64, 64), sums(size_t(rows) * 16, 16);
+    const size_t stride = size_t(2048) * 2 * 176;
+    if (byte_slots) {
+        prof_emit(q.parallel_for(tiles, KqDown<13, true>(d, stride, slots, b, p)));
+        prof_emit(q.parallel_for(sums, KqReduce{{}, reinterpret_cast<const int8_t*>(slots), b.slot, p.d_slot_to_pos, wts, out, top_k}));
+    } else {
+        prof_emit(q.parallel_for(tiles, KqDown<13, false>(d, stride, slots, b, p)));
+        prof_emit(q.parallel_for(sums, XbPfReduce(slots, b.slot, p.d_slot_to_pos, wts, out, top_k)));
+    }
 }
 
 } // namespace b70::qwen4_wide::xmx_wide
