@@ -27,8 +27,11 @@ performance and model qualification remain separate.
 ## 1. Get the Windows build sources
 
 If you already have the repository, work from its root. For a new source
-snapshot, export just the Arcane tree with Git for Windows. This avoids
-unrelated lab captures with colons in their filenames. Run from a fresh folder.
+snapshot, export just the Arcane tree with Git for Windows. The current tree
+no longer has colon-named captures, but an ordinary Windows checkout can still
+fail on deeply nested historical archive paths ([#604](https://github.com/steveseguin/b70-optimization-lab/issues/604)).
+The targeted export avoids those archives without changing Git or Windows
+path settings. Run from a fresh folder.
 
 ```powershell
 git clone --bare --depth 1 --filter=blob:none --branch main https://github.com/steveseguin/b70-optimization-lab.git arcane-source.git
