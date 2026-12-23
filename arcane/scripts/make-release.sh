@@ -29,6 +29,95 @@ done
 for f in "$ENGINE_BIN" "$ENG_ROOT/serve/universal_server.py"; do
   [[ -f "$f" ]] || { echo "ERROR: missing $f" >&2; exit 1; }
 done
+# Bundle and verify dynamic-pack model libraries (#613); static builds are a no-op.
+# Marker: pack_registry.hpp's pack_directory() throw string is only compiled under ARCANE_DYNAMIC_PACKS.
+arcane_packs() {
+  python3 - "$@" <<'PY'
+import hashlib, shutil, sys
+from pathlib import Path
+
+mode, bin_arg, pack_arg = sys.argv[1:4]
+dst_arg = sys.argv[4] if len(sys.argv) > 4 else ""
+MARKER = b"B70_PACK_DIR must be an absolute directory without '..'"
+NAMES = [
+    "libarcane_qwen4.so", "libarcane_qwen35.so", "libarcane_lfm3.so",
+    "libarcane_muse.so", "libarcane_other_models.so", "libarcane_mla_moe.so",
+    "libarcane_inkling2.so", "libarcane_common.so",
+]
+
+def contains(path, needle):
+    tail = b""
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            data = tail + chunk
+            if needle in data:
+                return True
+            tail = data[-(len(needle) - 1):]
+    return False
+
+binary = Path(bin_arg)
+if not contains(binary, MARKER):
+    sys.exit(0)  # Static build: leave packaging unchanged.
+
+pack_dir = Path(pack_arg)
+def fail(msg):
+    sys.exit(f"ERROR: dynamic-pack release pack check failed for {pack_dir}: {msg}")
+
+hex64 = lambda s: len(s) == 64 and all(c in "0123456789abcdef" for c in s)
+if pack_dir.is_symlink() or not pack_dir.is_dir():
+    fail("missing packs/ directory beside the dynamic-pack engine binary")
+manifest = pack_dir / "packs.manifest"
+if manifest.is_symlink() or not manifest.is_file():
+    fail("missing regular packs.manifest")
+with manifest.open("rb") as f:
+    raw = f.read(1025)
+if len(raw) > 1024:
+    fail("packs.manifest oversized")
+try:
+    text = raw.decode("ascii")
+except UnicodeDecodeError:
+    fail("packs.manifest is not ASCII")
+lines = text.split("\n")
+if lines and lines[-1] == "":
+    lines.pop()
+if not lines or not lines[0].startswith("abi_id=") or not hex64(lines[0][7:]):
+    fail("packs.manifest has invalid abi_id")
+abi_id = lines[0][7:]
+if not contains(binary, abi_id.encode("ascii")):
+    fail(f"packs.manifest abi_id {abi_id} does not match the engine binary")
+hashes = {}
+for line in lines[1:]:
+    name, sep, digest = line.partition(" ")
+    if not sep or name not in NAMES or name in hashes or not hex64(digest):
+        fail(f"invalid packs.manifest entry: {line!r}")
+    hashes[name] = digest
+if len(hashes) != len(NAMES):
+    fail("packs.manifest must list all 8 pack libraries")
+for name in NAMES:
+    p = pack_dir / name
+    if p.is_symlink() or not p.is_file():
+        fail(f"missing regular pack library {name}")
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    if h.hexdigest() != hashes[name]:
+        fail(f"pack SHA-256 mismatch: {name}")
+if mode == "verify":
+    extras = sorted(p.name for p in pack_dir.iterdir() if p.name not in {"packs.manifest", *NAMES})
+    if extras:
+        fail(f"unexpected extra entries in packs/: {extras}")
+if mode == "copy":
+    if not dst_arg:
+        fail("internal error: missing destination pack directory")
+    dst = Path(dst_arg)
+    dst.mkdir(parents=True, exist_ok=True)
+    for name in ["packs.manifest", *NAMES]:
+        shutil.copy2(pack_dir / name, dst / name)
+        (dst / name).chmod(0o644 if name == "packs.manifest" else 0o755)
+print(f"==> Dynamic packs verified ({pack_dir}, abi_id={abi_id[:12]}...)")
+PY
+}
 
 STAGE_BASE="$(mktemp -d /tmp/b70-univ-stage-XXXXXX)"
 trap 'rm -rf "$STAGE_BASE"' EXIT
@@ -40,6 +129,7 @@ mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/serve" "$STAGE/scripts" "$OUT_DIR"
 cp -p "$ENGINE_BIN" "$STAGE/bin/b70_engine"
 cp -p "$ENG_ROOT/serve/universal_server.py" "$STAGE/serve/universal_server.py"
 chmod 0755 "$STAGE/bin/b70_engine" "$STAGE/serve/universal_server.py"
+arcane_packs copy "$STAGE/bin/b70_engine" "$(dirname "$(readlink -f "$ENGINE_BIN")")/packs" "$STAGE/bin/packs"
 if [[ -f "$ENG_ROOT/serve/audio_helper_server.py" ]]; then
   cp -p "$ENG_ROOT/serve/audio_helper_server.py" "$STAGE/serve/audio_helper_server.py"
   chmod 0755 "$STAGE/serve/audio_helper_server.py"
@@ -182,6 +272,7 @@ trap 'rm -rf "$STAGE_BASE" "$VDIR"' EXIT
 tar -C "$VDIR" -xzf "$TARBALL"
 UNP="$VDIR/$PKG"
 (cd "$UNP" && sha256sum -c SHA256SUMS.txt >/dev/null)
+arcane_packs verify "$UNP/bin/b70_engine" "$UNP/bin/packs"
 bash -n "$UNP/scripts/on-card.sh"
 python3 -m py_compile "$UNP/serve/universal_server.py"
 if [[ -f "$UNP/serve/audio_helper_server.py" ]]; then

@@ -161,6 +161,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_xebit4_prefill_fast.hpp"
 #include "qwen4_kq_prefill_fast.hpp"
 #include "qwen4_hc_prefill_fast.hpp"
+#include "qwen4_hc_int8_prefill_fast.hpp"
 #include "qwen4_q8p_prefill_fast.hpp"
 #include "qwen4_prefill_fusion_fast.hpp"
 #include "qwen4_xb_prefill_fast.hpp"
@@ -6881,8 +6882,15 @@ private:
                                                       meta.had_k_global, meta.had_k_off, w.K, w.N);
     }
 
-    // Wave-26G: may the flat one-card prefill keep Xn as FP16 only for the mix `hw`? True also means that
-    // run_hc_mix_rank(xn_is_fp16) can run it, so a producer that asked never needs an FP32 Xn.
+    // What a hyper-connection Xn buffer holds. The producer picks it once and passes it to run_hc_mix_rank().
+    enum class HcXn : uint8_t {
+        fp32,
+        fp16,   // Wave-26G, qwen4_hc
+        int8,   // Wave-26O, qwen4_hc::int8: bytes, then their scales
+    };
+
+    // Wave-26G: may the flat one-card prefill keep Xn as FP16 or INT8 only for the mix `hw`? True also means that
+    // run_hc_mix_rank() can run it, so a producer that asked never needs an FP32 Xn.
     bool hc_prefill_fast(const sycl::queue& q, int r, const HCWeights& hw, int M, bool want_inject,
                          bool wide = false, bool wide_mtp = false, bool sp_hc_active = false) const {
 #ifndef B70_XE_LPG
@@ -6900,6 +6908,12 @@ private:
         (void)q; (void)r; (void)hw; (void)M; (void)want_inject; (void)wide; (void)wide_mtp; (void)sp_hc_active;
         return false;
 #endif
+    }
+
+    // The format of a producer that passed hc_prefill_fast(). INT8 is not bit-identical to the FP16 chain.
+    static HcXn hc_prefill_format() {
+        static const bool int8 = env_flag("B70_QWEN4_HC_INT8_PREFILL", true);
+        return int8 && !::b70::verify_mode_on() ? HcXn::int8 : HcXn::fp16;
     }
 
     // Wave-26H: may qwen4_q8p run y [M, n] = x [M, k] . w^T? Prefill only. Its FP16 kernel keeps the bits of the former
@@ -7069,13 +7083,13 @@ private:
 #endif
     }
 
-    // xn_is_fp16: hc_xn holds [M, hc_dim] halves written by a qwen4_hc producer, and hc_prefill_fast() was true.
+    // xn_format: other than fp32, hc_xn was written by the qwen4_hc producer of that format, and hc_prefill_fast() was true.
     CurPack run_hc_mix_rank(int r, const float* x_hc, const HCWeights& hw, int M, bool want_inject,
                          const char* prof_override = nullptr, bool skip_norm = false,
                          bool reuse_xn_p = false, bool emit_cur_fp16 = false,
                          float* xn_override = nullptr, float* inj_override = nullptr,
                          bool wide = false, bool wide_mtp = false, float* cur_override = nullptr,
-                         int full_rows = 0, bool skip_split_inject = false, bool xn_is_fp16 = false) {
+                         int full_rows = 0, bool skip_split_inject = false, HcXn xn_format = HcXn::fp32) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         float* cur_out = cur_override ? cur_override : rk.d_cur;
@@ -7088,28 +7102,32 @@ private:
         const char* l_up   = prof_override ? prof_override : "hc_up";
         const char* l_mean = prof_override ? prof_override : "hc_pre_mean";
 
-        if (xn_is_fp16) {
+        if (xn_format != HcXn::fp32) {
+            const bool int8 = xn_format == HcXn::int8;
             // Every other path below reads an FP32 Xn: never fall through.
             if (!skip_norm || full_rows || !hc_prefill_fast(q, r, hw, M, want_inject, wide, wide_mtp) ||
-                !aligned_hc(hc_xn) || !aligned_hc(cur_out) || (want_inject && !aligned_hc(hc_inj)))
-                throw std::logic_error("Qwen4: FP16 HC input without its prefill path");
+                (int8 && !want_inject) || !aligned_hc(hc_xn) || !aligned_hc(cur_out) || (want_inject && !aligned_hc(hc_inj)))
+                throw std::logic_error("Qwen4: FP16 / INT8 HC input without its prefill path");
 #ifndef B70_XE_LPG
             const auto* xh = reinterpret_cast<const sycl::half*>(hc_xn);
             auto* lo = reinterpret_cast<sycl::half*>(rk.d_hc_lo);
             const DevWeight& dn = want_inject ? hw.down_inject : hw.down;
             const bool rotate = emit_cur_fp16 && cfg.is_xebit4_hf && cfg.had_block == 128;
+            const double xn_bytes = static_cast<double>(M) * hc_dim * (int8 ? 1.0 : 2.0);
             {
-                ScopedProfSink _(pr, l_di, static_cast<double>(dn.nbytes) + static_cast<double>(M) * hc_dim * 2.0);
-                prof_emit(qwen4_hc::launch_down(q, dn.ptr, xh, lo, want_inject ? hc_inj : nullptr, M));
+                ScopedProfSink _(pr, l_di, static_cast<double>(dn.nbytes) + xn_bytes);
+                prof_emit(int8 ? qwen4_hc::int8::launch_down(q, dn.ptr, hc_xn, rk.d_hc_lo, hc_inj, M)
+                               : qwen4_hc::launch_down(q, dn.ptr, xh, lo, want_inject ? hc_inj : nullptr, M));
             }
-            ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) + static_cast<double>(M) * hc_dim * 2.0 +
+            ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) + xn_bytes +
                                        static_cast<double>(M) * cfg.n_embd * (emit_cur_fp16 ? 6.0 : 4.0));
             if (rotate) {
                 const int mpad = xebit4_xmx_mpad(M);
                 const int8_t* signs = xebit4_scratch_pool().get_signs(q, cfg.had_seed, cfg.n_embd);
                 sycl::half* rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(mpad) * cfg.n_embd);
                 if (!aligned_hc(rot)) throw std::runtime_error("Qwen4: unaligned XeBit4 rotation scratch");
-                prof_emit(qwen4_hc::launch_up<true>(q, hw.up.ptr, lo, xh, signs, cur_out, rot, M, mpad));
+                prof_emit(int8 ? qwen4_hc::int8::launch_up<true>(q, hw.up.ptr, rk.d_hc_lo, hc_xn, signs, cur_out, rot, M, mpad)
+                               : qwen4_hc::launch_up<true>(q, hw.up.ptr, lo, xh, signs, cur_out, rot, M, mpad));
                 return CurPack::xebit_rotated;
             }
             const int mpad = ((M + 31) / 32) * 32;
@@ -7119,8 +7137,9 @@ private:
             // so replace) the buffer.
             if (emit_cur_fp16 && !cfg.is_xebit4_hf) xmx_scratch_pool().acquire(q, static_cast<size_t>(mpad) * hc_dim, 0, p, sx);
             if (!aligned_hc(p)) p = nullptr;
-            prof_emit(qwen4_hc::launch_up<false>(q, hw.up.ptr, lo, xh, nullptr, cur_out,
-                                                 reinterpret_cast<sycl::half*>(p), M, mpad));
+            auto* cur16 = reinterpret_cast<sycl::half*>(p);
+            prof_emit(int8 ? qwen4_hc::int8::launch_up<false>(q, hw.up.ptr, rk.d_hc_lo, hc_xn, nullptr, cur_out, cur16, M, mpad)
+                           : qwen4_hc::launch_up<false>(q, hw.up.ptr, lo, xh, nullptr, cur_out, cur16, M, mpad));
             return p ? CurPack::xmx_fp16 : CurPack::none;
 #endif
         }
@@ -11638,7 +11657,7 @@ private:
         if (M > prefill_mb_cap) throw std::length_error("Qwen4: flat trunk exceeds scratch capacity");
         bool attn_norm_done = false;
         bool attn_xn_p_ready = false;
-        bool attn_xn_is_fp16 = false;
+        HcXn attn_xn_format = HcXn::fp32;
         struct HcXnScratchFlat {
             sycl::half* fp16 = nullptr;
             sycl::ext::oneapi::bfloat16* bf16 = nullptr;
@@ -11672,25 +11691,35 @@ private:
             }
             return out;
         };
-        // Wave-26G: the residual, normed, as an FP16-only Xn (COMBINE adds the block output first). False, with nothing
-        // launched, when `weights` cannot take it; then Xn must be written by the FP32 path.
-        auto norm_fp16 = [&](const HCWeights& weights, bool combine) -> bool {
-            if (!hc_prefill_fast(q, r, weights, sp_m, true, wide, false, sp_hc_active)) return false;
+        // Wave-26G / 26O: the residual, normed, as an FP16-only or INT8-only Xn (COMBINE adds the block output first).
+        // fp32, with nothing launched, when `weights` cannot take it; then Xn must be written by the FP32 path.
+        auto norm_fast = [&](const HCWeights& weights, bool combine) -> HcXn {
+            if (!hc_prefill_fast(q, r, weights, sp_m, true, wide, false, sp_hc_active)) return HcXn::fp32;
+            const HcXn format = hc_prefill_format();
 #ifndef B70_XE_LPG
+            const bool int8 = format == HcXn::int8;
+            const float* block = rk.d_partial + x_offset;
             auto* xh = reinterpret_cast<sycl::half*>(xn);
             ScopedProfSink _(pr, combine ? "hc_combine" : "hc_norm",
-                             static_cast<double>(sp_m) * (combine ? 10.0 * hc_dim + 4.0 * cfg.n_embd : 6.0 * hc_dim));
-            prof_emit(combine ? qwen4_hc::launch_combine_norm(q, res, rk.d_partial + x_offset, inj, weights.norm, xh, sp_m, cfg.rms_eps)
-                              : qwen4_hc::launch_norm(q, res, weights.norm, xh, sp_m, cfg.rms_eps));
+                             static_cast<double>(sp_m) * ((combine ? 8.0 * hc_dim + 4.0 * cfg.n_embd : 4.0 * hc_dim) + (int8 ? 1.0 : 2.0) * hc_dim));
+            if (int8)
+                prof_emit(combine ? qwen4_hc::int8::launch_combine_norm(q, res, block, inj, weights.norm, xn, sp_m, cfg.rms_eps)
+                                  : qwen4_hc::int8::launch_norm(q, res, weights.norm, xn, sp_m, cfg.rms_eps));
+            else
+                prof_emit(combine ? qwen4_hc::launch_combine_norm(q, res, block, inj, weights.norm, xh, sp_m, cfg.rms_eps)
+                                  : qwen4_hc::launch_norm(q, res, weights.norm, xh, sp_m, cfg.rms_eps));
 #endif
-            return true;
+            return format;
         };
-        auto mix = [&](const HCWeights& weights, bool norm_done, bool packed_xn, bool emit_cur, bool xn_fp16) {
-            if (!norm_done) norm_done = xn_fp16 = norm_fp16(weights, false);
+        auto mix = [&](const HCWeights& weights, bool norm_done, bool packed_xn, bool emit_cur, HcXn xn_format) {
+            if (!norm_done) {
+                xn_format = norm_fast(weights, false);
+                norm_done = xn_format != HcXn::fp32;
+            }
             const CurPack pack = run_hc_mix_rank(r, res, weights, sp_m, true, nullptr, norm_done, packed_xn,
                                                  emit_cur, xn, inj, wide, false,
                                                  sp_hc_active ? rk.d_partial + x_offset : nullptr,
-                                                 sp_hc_active ? M : 0, false, xn_fp16);
+                                                 sp_hc_active ? M : 0, false, xn_format);
             if (!sp_hc_active) return pack;
             gather_hc_rows_rank(r, rk.d_cur, M, 0, M, cfg.n_embd);
             return repack_gathered_hc_cur(r, M, pack);
@@ -11751,7 +11780,7 @@ private:
                 }
                 attn_norm_done = false;
                 attn_xn_p_ready = false;
-                attn_xn_is_fp16 = false;
+                attn_xn_format = HcXn::fp32;
             }
 
             // These XeBit4 projections already read one FP16 plane at M>=8.
@@ -11762,10 +11791,10 @@ private:
                 : lw.wq.N == 2 * h_local * cfg.head_dim && lw.wk.N == kv_local * cfg.head_dim &&
                   lw.wv.N == lw.wk.N && wide_rot_consumer(lw.wq) && wide_rot_consumer(lw.wk) && wide_rot_consumer(lw.wv));
             const CurPack attn_cur_p_ready = mix(lw.hc_attn, attn_norm_done, attn_xn_p_ready,
-                                                 decode_hc || rotate_attn || gguf_ops, attn_xn_is_fp16);
+                                                 decode_hc || rotate_attn || gguf_ops, attn_xn_format);
             attn_norm_done = false;
             attn_xn_p_ready = false;
-            attn_xn_is_fp16 = false;
+            attn_xn_format = HcXn::fp32;
             // Wave-8B DFlash-2 tap: layer target+1's attention-mix input is the hidden state layer `target` produced.
             if (df2 && (!wide || wide_spec_layout()) && !skip_df2_tap) {
                 const int tj = df2_tap_of_layer[static_cast<size_t>(l)];
@@ -11805,8 +11834,8 @@ private:
                 }
             }
 
-            const bool ffn_xn_is_fp16 = !attn_hc_fused && norm_fp16(lw.hc_ffn, true);
-            if (!attn_hc_fused && !ffn_xn_is_fp16) {
+            const HcXn ffn_xn_format = attn_hc_fused ? HcXn::fp32 : norm_fast(lw.hc_ffn, true);
+            if (!attn_hc_fused && ffn_xn_format == HcXn::fp32) {
                 const HcXnScratchFlat ffn_p = get_ffn_p();
                 ffn_xn_p_ready = ffn_p.ready();
                 const double extra_b = ffn_p.bf16 ? (static_cast<double>(sp_m) * hc_dim * 4.0)
@@ -11827,7 +11856,7 @@ private:
                 lw.w_gate_exps.N == 2 * lw.moe_ff_loc && lw.w_gate_shexp.N <= 2 * shexp_ff &&
                 wide_rot_consumer(lw.w_gate_exps) && wide_rot_consumer(lw.w_gate_shexp);
             const CurPack ffn_cur_p_ready = mix(lw.hc_ffn, true, ffn_xn_p_ready,
-                                               ((decode_hc || gguf_ops) && lw.has_shexp) || rotate_ffn, ffn_xn_is_fp16);
+                                               ((decode_hc || gguf_ops) && lw.has_shexp) || rotate_ffn, ffn_xn_format);
             run_ffn_block_rank(r, lw, M, nullptr, ffn_cur_p_ready, nullptr, wide);
 
             const bool defer_l0_inline_tp = (l == ple_wait_layer) && defer_ple_to_l0 && (tp > 1) && !async_ple_inflight && (ple_rows != nullptr);
@@ -11847,9 +11876,9 @@ private:
                         r, "tp_allreduce_moe", x_elems, M, rk.layers[l + 1].hc_attn.norm, get_next_p, attn_xn_p_ready, on_overlap, sp_m0, sp_m);
                     if (!moe_hc_fused) {
                         if (tp > 1) prof_allreduce_rank_overlap(r, "tp_allreduce_moe", rk.d_partial, x_elems, on_overlap);
-                        attn_xn_is_fp16 = norm_fp16(rk.layers[l + 1].hc_attn, true);
+                        attn_xn_format = norm_fast(rk.layers[l + 1].hc_attn, true);
                     }
-                    if (!moe_hc_fused && !attn_xn_is_fp16) {
+                    if (!moe_hc_fused && attn_xn_format == HcXn::fp32) {
                         const HcXnScratchFlat next_p = get_next_p();
                         attn_xn_p_ready = next_p.ready();
                         const double extra_b = next_p.bf16 ? (static_cast<double>(sp_m) * hc_dim * 4.0)
@@ -11869,7 +11898,7 @@ private:
                         launch_hc_post_combine(q, res, rk.d_partial + x_offset, inj, sp_m, hc, cfg.n_embd);
                     }
                     attn_xn_p_ready = false;
-                    attn_xn_is_fp16 = false;
+                    attn_xn_format = HcXn::fp32;
                 }
             };
             if (defer_l0_inline_tp && !moe_gpu_barrier) {

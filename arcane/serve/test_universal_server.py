@@ -1934,8 +1934,8 @@ class BurstCoalesceWindowTest(unittest.TestCase):
         self.assertEqual(len(wr), 1)
         self.assertEqual(wr[0][1], 0)  # lcp_hint == 0
 
-        for raw, expected in (("bad", 0.006), ("", 0.006), ("nan", 0.006), ("inf", 0.006),
-                              ("-inf", 0.006), ("-2.5", 0.0), ("80", 0.05), ("0", 0.0)):
+        for raw, expected in (("bad", 0.010), ("", 0.010), ("nan", 0.010), ("inf", 0.010),
+                              ("-inf", 0.010), ("-2.5", 0.0), ("80", 0.05), ("0", 0.0)):
             with self.subTest(ms=raw):
                 s, _ = self.make_sched({"B70_WIDE_BURST_COALESCE_MS": raw})
                 self.assertAlmostEqual(s._burst_coalesce_s, expected)
@@ -1945,9 +1945,9 @@ class BurstCoalesceWindowTest(unittest.TestCase):
                 s, _ = self.make_sched(env)
                 self.assertEqual(s._burst_coalesce_peers, expected)
 
-    def test_unset_coalesce_env_uses_wave26m_defaults(self):
+    def test_unset_coalesce_env_uses_default_window(self):
         sched, _ = self.make_sched({})
-        self.assertAlmostEqual(sched._burst_coalesce_s, 0.006)
+        self.assertAlmostEqual(sched._burst_coalesce_s, 0.010)
         self.assertEqual(sched._burst_coalesce_peers, 6)
 
     def test_skips_short_prompt_or_already_started_active_slot(self):
@@ -2230,8 +2230,26 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
             return 0, "stop"
 
         if native:
+            # Real pipe descriptors: Windows recovery duplicates _out_fd via os.dup().
+            r_fd, w_fd = os.pipe()
             worker.lock, worker.ready = threading.Lock(), True
-            worker._in_fd, worker._out_fd, worker._rx_buf = 101, 102, bytearray()
+            worker._in_fd, worker._out_fd, worker._rx_buf = w_fd, r_fd, bytearray()
+
+            def close_pipe():
+                # Close write end first so Windows _PipeReaders gets immediate EOF.
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+                readers = worker._pipe_readers
+                if readers is not None:
+                    readers.close()
+                try:
+                    os.close(r_fd)
+                except OSError:
+                    pass
+
+            self.addCleanup(close_pipe)
             helper.pieces = [b"A"] + [b""] * 11
         else:
             worker.generate_with_reason = generate
