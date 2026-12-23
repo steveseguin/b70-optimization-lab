@@ -210,12 +210,21 @@ inline constexpr int kFloatOneAndHalf23 = 0x4b400000;   // 12582912.0f
 // Rows of FP32 or FP16 (T) -> int8 [rows, K], odd K blocks negated, and scale [rows]. As in the FP16 pack, +-Inf and
 // values beyond 65504 count as 65504. A row with a NaN gets the scale NaN, so its outputs are NaN; a row below 1e-30
 // becomes zero.
-template <class T, int CH>
+template <class S>
+struct FromRows {   // rows [M, K] in memory
+    using T = S;
+    const T* x;
+    SYCL_ESIMD_FUNCTION es::simd<T, 128> load(size_t o, int) const { return es::block_load<T, 128>(x + o, es::properties{es::alignment<64>}); }
+};
+
+// Src: load(o, k) computes or reads the 128 values at element o = m * K + k. qwen4_xb::NormRows and GateRows compute them.
+template <class Src, int CH>
 struct QuantKernel {
     static constexpr int B = 128;
+    using T = typename Src::T;
     using U = std::conditional_t<sizeof(T) == 2, uint16_t, uint32_t>;
     static constexpr U kAbs = static_cast<U>(~U(0)) >> 1, kInf = sizeof(T) == 2 ? U(0x7c00u) : U(0x7f800000u);
-    const T* x;
+    Src src;
     int8_t* y;
     float* scale;
     int K;
@@ -229,7 +238,7 @@ struct QuantKernel {
         es::simd<U, B> a = U(0);   // the largest |x| as bits: NaN > Inf > every number, whatever the FP mode
         #pragma unroll
         for (int k = 0; k < CH; k += B) {
-            es::simd<T, B> v = es::block_load<T, B>(x + o + k, al);
+            es::simd<T, B> v = src.load(o + k, t * CH + k);
             h.template select<B, 1>(k) = v;
             const es::simd<U, B> u = v.template bit_cast_view<U>();
             a = es::max<U>(a, es::simd<U, B>(u & kAbs));
@@ -264,16 +273,17 @@ struct QuantKernel {
     }
 };
 
+template <int CH, class Src>
+inline sycl::event launch_quant_from(sycl::queue& q, const Src& src, int8_t* y, float* scale, int K, int M) {
+    const size_t wg = static_cast<size_t>(K / CH);
+    return q.parallel_for(sycl::nd_range<1>(wg * M, wg), QuantKernel<Src, CH>{src, y, scale, K});
+}
+
 template <class T>
 inline sycl::event launch_quant(sycl::queue& q, const T* x, int8_t* y, float* scale, int K, int M) {
-    const auto go = [&](auto ch) {
-        constexpr int CH = decltype(ch)::value;
-        const size_t wg = static_cast<size_t>(K / CH);
-        return q.parallel_for(sycl::nd_range<1>(wg * M, wg), QuantKernel<T, CH>{x, y, scale, K});
-    };
     if constexpr (sizeof(T) == 2)
-        if (K % 2048 == 0) return go(std::integral_constant<int, 2048>{});
-    return go(std::integral_constant<int, 512>{});
+        if (K % 2048 == 0) return launch_quant_from<2048>(q, FromRows<T>{x}, y, scale, K, M);
+    return launch_quant_from<512>(q, FromRows<T>{x}, y, scale, K, M);
 }
 
 // A thread owns 32 rows x 16 columns, a work-group 512 rows x 16 WN columns. Its threads share the weights and the FP32 d

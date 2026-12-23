@@ -63,14 +63,23 @@ struct FromNorm {    // per head: rmsnorm(x) * weight * sigmoid(z), then the FWH
     const float* weight;      // [128]
     const int8_t* signs;
     float eps;
-    SYCL_ESIMD_FUNCTION es::simd<hf, 128> load(size_t o, int k) const {
+    // EXACT: round every square before it is added, as launch_gated_rmsnorm_sigmoid_strided does. The compiler otherwise
+    // contracts the pair to a mad whatever -ffp-contract says; it cannot see that the sign bit of eps is 0.
+    template <bool EXACT>
+    SYCL_ESIMD_FUNCTION es::simd<float, 128> gated(size_t o, int k) const {
         es::simd<float, 128> v = es::block_load<float, 128>(x + o, kAl64);
         const es::simd<float, 128> zv = es::block_load<float, 128>(z + (o - k) / K * z_stride + k, kAl64);
         es::simd<float, 16> s = 0.0f;
         #pragma unroll
         for (int p = 0; p < 8; ++p) {
             const es::simd<float, 16> a = v.template select<16, 1>(p * 16);
-            s += a * a;
+            if constexpr (EXACT) {
+                es::simd<float, 16> aa = a * a;
+                aa.template bit_cast_view<uint32_t>() ^= sycl::bit_cast<uint32_t>(eps) >> 31;
+                s += aa;
+            } else {
+                s += a * a;
+            }
         }
         // The order of reduce_over_group; es::reduce adds in another one.
         es::simd<float, 8> s8 = s.template select<8, 1>(0) + s.template select<8, 1>(8);
@@ -78,7 +87,10 @@ struct FromNorm {    // per head: rmsnorm(x) * weight * sigmoid(z), then the FWH
         es::simd<float, 2> s2 = s4.template select<2, 1>(0) + s4.template select<2, 1>(2);
         const es::simd<float, 1> inv = es::rsqrt(es::simd<float, 1>((float(s2[0]) + float(s2[1])) * (1.0f / 128.0f) + eps));
         const es::simd<float, 128> den = 1.0f + qdf2_fast::exp_simt<128>(-zv);
-        v = v * float(inv[0]) * es::block_load<float, 128>(weight) * es::div_ieee(es::simd<float, 128>(1.0f), den);
+        return v * float(inv[0]) * es::block_load<float, 128>(weight) * es::div_ieee(es::simd<float, 128>(1.0f), den);
+    }
+    SYCL_ESIMD_FUNCTION es::simd<hf, 128> load(size_t o, int k) const {
+        es::simd<float, 128> v = gated<false>(o, k);
         ::b70::detail::fwht_inplace_esimd<128>(v, es::block_load<int8_t, 128>(signs + k));
         return es::simd<hf, 128>(es::min(es::max(v, -65504.0f), 65504.0f));
     }
@@ -136,6 +148,33 @@ inline sycl::event launch_gate_quant(sycl::queue& q, const float* x, const float
 inline sycl::event launch_gdn_norm_quant(sycl::queue& q, const float* x, const float* z, int z_stride, const float* weight,
                                          const int8_t* signs, int8_t* y, float* scale, int K, int M, float eps) {
     return launch_quant_from(q, FromNorm{x, z, z_stride, K, weight, signs, eps}, y, scale, K, M);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave-26V: the same two producers for a Q8_0_P output projection (GDN out, QSA out), which has no FWHT. They write the
+// INT8 rows and scales of qwen4_q8p::launch_quant directly. The former path wrote FP32 rows (33 MB at 2048 x 4096) in one
+// launch and read them back in the next. The values are the same ones, so the INT8 rows keep their bits.
+
+struct NormRows {   // launch_gated_rmsnorm_sigmoid_strided for 128-wide heads
+    using T = float;
+    FromNorm n;     // without signs
+    SYCL_ESIMD_FUNCTION es::simd<float, 128> load(size_t o, int k) const { return n.gated<true>(o, k); }
+};
+struct GateRows {   // launch_mul_sigmoid_gate, but x stays as it is
+    using T = float;
+    const float *x, *gate;
+    SYCL_ESIMD_FUNCTION es::simd<float, 128> load(size_t o, int) const {
+        const es::simd<float, 128> den = 1.0f + qdf2_fast::exp_simt<128>(-es::block_load<float, 128>(gate + o, kAl64));
+        return es::block_load<float, 128>(x + o, kAl64) * es::div_ieee(es::simd<float, 128>(1.0f), den);
+    }
+};
+// x, z and gate are 64-byte aligned, z_stride is a multiple of 16, K of 512 and at most 8192.
+inline sycl::event launch_gdn_norm_quant_q8p(sycl::queue& q, const float* x, const float* z, int z_stride, const float* weight,
+                                             int8_t* y, float* scale, int K, int M, float eps) {
+    return qwen4_q8p::launch_quant_from<512>(q, NormRows{{x, z, z_stride, K, weight, nullptr, eps}}, y, scale, K, M);
+}
+inline sycl::event launch_gate_quant_q8p(sycl::queue& q, const float* x, const float* gate, int8_t* y, float* scale, int K, int M) {
+    return qwen4_q8p::launch_quant_from<512>(q, GateRows{x, gate}, y, scale, K, M);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

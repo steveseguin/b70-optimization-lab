@@ -6999,15 +6999,25 @@ private:
         prof_emit(qwen4_q8p::launch_quant(q, plane, a.x, a.scale, k, M));
         return a;
     }
-    // The same from FP32 rows, at the start of the scratch.
-    static Q8pRows q8p_int8_f32(sycl::queue& q, const float* x, int M, int k) {
+    // Room for such rows at the start of the scratch.
+    static Q8pRows q8p_int8_room(sycl::queue& q, int M, int k) {
         sycl::ext::oneapi::bfloat16* p = nullptr;
         float* sx = nullptr;
         xmx_scratch_pool().acquire(q, qwen4_q8p::int8_elems(k, M), 0, p, sx);
-        if (!aligned_hc(p)) return {};
-        const Q8pRows a = q8p_rows_at(reinterpret_cast<sycl::half*>(p), k, M);
-        prof_emit(qwen4_q8p::launch_quant(q, x, a.x, a.scale, k, M));
+        return aligned_hc(p) ? q8p_rows_at(reinterpret_cast<sycl::half*>(p), k, M) : Q8pRows{};
+    }
+    // The same from FP32 rows.
+    static Q8pRows q8p_int8_f32(sycl::queue& q, const float* x, int M, int k) {
+        const Q8pRows a = q8p_int8_room(q, M, k);
+        if (a.x) prof_emit(qwen4_q8p::launch_quant(q, x, a.x, a.scale, k, M));
         return a;
+    }
+    // Wave-26V: may the producer of the FP32 rows x (GDN norm, QSA gate) quantize them itself for y = rows . w^T? Only where
+    // try_q8p_prefill() would take its INT8 path; the INT8 rows are bit-identical to it.
+    bool q8p_fused_out_ok(const sycl::queue& q, bool tree, const DenseWeight& w, const float* x, const float* gate, int gate_stride,
+                          const float* y, int n, int k, int M, bool wide) const {
+        static const bool on = env_flag("B70_QWEN4_Q8P_FUSED_OUT", true);
+        return on && q8p_prefill_ok(q, tree, w, x, y, n, k, M, wide) && q8p_int8_ok(n, k, M) && aligned_hc(gate) && gate_stride % 16 == 0;
     }
     // y [M, w.N] = cur . w^T from the INT8 rows if there are any, else from the FP16 plane.
     static void q8p_project(sycl::queue& q, const DenseWeight& w, const sycl::half* plane, const Q8pRows& a, float* y, int M) {
@@ -8302,6 +8312,15 @@ private:
             }
             ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
             xb_project(q, lw.wo, a, partial_override ? partial_override : rk.d_partial, M);
+        } else if (const Q8pRows rows = q8p_fused_out_ok(q, rk.tree_active, lw.wo, rk.d_attn, rk.d_qgate, q_dim_loc,
+                                                      partial_override ? partial_override : rk.d_partial, cfg.n_embd, q_dim_loc, M, wide)
+                                     ? q8p_int8_room(q, M, q_dim_loc) : Q8pRows{}; rows.x) {
+            {
+                ScopedProfSink _(pr, l_out, static_cast<double>(M) * q_dim_loc * 9.0);
+                prof_emit(qwen4_xb::launch_gate_quant_q8p(q, rk.d_attn, rk.d_qgate, rows.x, rows.scale, q_dim_loc, M));
+            }
+            ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
+            q8p_project(q, lw.wo, nullptr, rows, partial_override ? partial_override : rk.d_partial, M);
         } else
 #endif
         if (fuse_qsa_gate_fwht) {
@@ -8645,6 +8664,7 @@ private:
         bool ba_done = false;
 #ifndef B70_XE_LPG
         XbRows gdn_out_rows;   // set when the norm below has quantized the rows of the output projection
+        Q8pRows gdn_out_q8p;   // the same for a Q8_0_P one
         if (prefill_fuse().ba && prefill_fuse_ok(q, rk.tree_active, M, wide) && lw.fused_ba && hv_local == qwen4_pf::kHeads &&
             cfg.n_embd == qwen4_pf::kE && (lw.w_ba.type == GGML_Q8_0_P || lw.w_ba.type == GGML_BF16) &&
             !lw.w_ba.dense_dpas_repacked && lw.w_ba.N == 2 * hv_local && lw.w_ba.K == cfg.n_embd &&
@@ -8912,6 +8932,13 @@ private:
                         prof_emit(qwen4_xb::launch_gdn_norm_quant(q, rk.d_gdn_out, z_ptr + z_off, z_stride, lw.ssm_norm,
                                                                   xb_signs(q, lw.ssm_out.ptr, v_dim_loc), gdn_out_rows.x, gdn_out_rows.scale,
                                                                   v_dim_loc, M, cfg.rms_eps));
+                    } else if (S == 128 && hv_local * S == v_dim_loc &&
+                               q8p_fused_out_ok(q, rk.tree_active, lw.ssm_out, rk.d_gdn_out, z_ptr + z_off, z_stride,
+                                                partial_override ? partial_override : rk.d_partial, cfg.n_embd, v_dim_loc, M, wide) &&
+                               (gdn_out_q8p = q8p_int8_room(q, M, v_dim_loc)).x) {
+                        ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 9.0);
+                        prof_emit(qwen4_xb::launch_gdn_norm_quant_q8p(q, rk.d_gdn_out, z_ptr + z_off, z_stride, lw.ssm_norm,
+                                                                      gdn_out_q8p.x, gdn_out_q8p.scale, v_dim_loc, M, cfg.rms_eps));
                     } else
 #endif
                     if (gdn_xe_fuse_prf) {
@@ -8945,6 +8972,8 @@ private:
 #ifndef B70_XE_LPG
             if (gdn_out_rows.x) {
                 xb_project(q, lw.ssm_out, gdn_out_rows, p_out, M);
+            } else if (gdn_out_q8p.x) {
+                q8p_project(q, lw.ssm_out, nullptr, gdn_out_q8p, p_out, M);
             } else
 #endif
             if (out_rot) {
@@ -9994,7 +10023,7 @@ private:
                             prof_emit(qwen4_pf::launch_down<false>(q, lw.w_down_shexp.ptr, x, rk.d_router_logits, p_out, M));
                             shexp_down_fused = true;
                         }
-                    } else if (lw.w_down_shexp.type == GGML_XEBIT4) {
+                    } else if (lw.w_down_shexp.type == GGML_XEBIT4 && xb_rotation_ok(lw.w_down_shexp.ptr, sff)) {
                         const int mpad = xebit4_xmx_mpad(M);
                         sycl::half* x = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(mpad) * sff);
                         if (aligned_hc(x)) {

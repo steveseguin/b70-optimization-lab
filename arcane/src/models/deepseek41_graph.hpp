@@ -361,6 +361,23 @@ inline void project_dense_bf16(sycl::queue& q, uint32_t type, const uint8_t* w, 
 #endif
 // W22W-BF16-DENSE-END
 
+// Issue #611 (Wave-26V): resident bank layout decision for ExpertBank::mxfp4_striped. Matches every path that
+// calls run_mxfp4_experts(..., dpas = bank_xmx_packed): all-MXFP4 banks (gate == up == down == MXFP4) and
+// symmetric DPAS IQ gate/up + MXFP4 down (UD-Q3_K_XL's IQ3_XXS/IQ2_S + MXFP4 blocks, Wave-25R). Non-DPAS
+// gate/up + MXFP4 down (e.g. Q4_K/Q3_K gate/up + MXFP4 down) and asymmetric banks reach run_mxfp4_experts with
+// dpas=false (scalar raw-row kernels) and must never stripe.
+// Raw GGML IDs avoid pulling gguf.hpp into standalone B70_SHARED_HOST_ONLY -Iarcane/include/runtime builds.
+constexpr bool dsv41_is_dpas_quant_type_id(uint32_t t) noexcept {
+    return t == 16u || t == 17u || t == 18u || t == 19u || t == 21u || t == 22u || t == 29u;
+}
+constexpr bool dsv41_mxfp4_bank_striped(uint32_t gate_type, uint32_t up_type, uint32_t down_type, bool want_packed,
+                                        bool striped_enabled, bool mxfp4_tensors_eligible) noexcept {
+    constexpr uint32_t kMxfp4 = 39u;
+    const bool gate_up_ok = (gate_type == kMxfp4 && up_type == kMxfp4) ||
+                            (up_type == gate_type && dsv41_is_dpas_quant_type_id(gate_type));
+    return want_packed && striped_enabled && mxfp4_tensors_eligible && down_type == kMxfp4 && gate_up_ok;
+}
+
 } // namespace dsv41_graph_detail
 } // namespace b70
 
@@ -2525,8 +2542,19 @@ class DeepSeek41Graph final : public ModelGraph {
         layout_valid = true;
     }
 
-    // Wave-25R: a bank with an MXFP4 tensor, all of whose MXFP4 tensors can be striped.
+    // Wave-25R: every MXFP4 tensor of the bank can be striped. Combined with dsv41_mxfp4_bank_striped (issue #611):
+    // all-MXFP4 and symmetric DPAS IQ + MXFP4 down stripe; non-DPAS gate/up + MXFP4 down stay raw.
     static bool can_stripe_mxfp4(const ExpertBank& e) {
+        static_assert(dsv41_graph_detail::dsv41_is_dpas_quant_type_id(GGML_IQ1_S) &&
+                      dsv41_graph_detail::dsv41_is_dpas_quant_type_id(GGML_IQ1_M) &&
+                      dsv41_graph_detail::dsv41_is_dpas_quant_type_id(GGML_IQ2_XXS) &&
+                      dsv41_graph_detail::dsv41_is_dpas_quant_type_id(GGML_IQ2_XS) &&
+                      dsv41_graph_detail::dsv41_is_dpas_quant_type_id(GGML_IQ2_S) &&
+                      dsv41_graph_detail::dsv41_is_dpas_quant_type_id(GGML_IQ3_XXS) &&
+                      dsv41_graph_detail::dsv41_is_dpas_quant_type_id(GGML_IQ3_S) &&
+                      !dsv41_graph_detail::dsv41_is_dpas_quant_type_id(GGML_MXFP4) &&
+                      !dsv41_graph_detail::dsv41_is_dpas_quant_type_id(GGML_Q4_K) &&
+                      static_cast<uint32_t>(GGML_MXFP4) == 39u);
         bool any = false;
         for (const DevWeight* w : {&e.gate, &e.up, &e.down}) {
             if (w->type != GGML_MXFP4) continue;
@@ -2581,7 +2609,8 @@ class DeepSeek41Graph final : public ModelGraph {
                 // Wave-25R: one layout for all MXFP4 tensors of the bank, also when no Tier-0 expert is converted now:
                 // promoted probation slots follow the flag.
                 const bool was_striped = e.mxfp4_striped;
-                e.mxfp4_striped = want_packed && mxfp4_striped_ && can_stripe_mxfp4(e);
+                e.mxfp4_striped = dsv41_graph_detail::dsv41_mxfp4_bank_striped(
+                    e.gate.type, e.up.type, e.down.type, want_packed, mxfp4_striped_, can_stripe_mxfp4(e));
                 for (DevWeight* wp : {&e.gate, &e.up, &e.down}) {
                     if (wp->type == GGML_MXFP4 && wp->n_experts != 0 && n_convert != 0 &&
                         was_striped != e.mxfp4_striped) {
