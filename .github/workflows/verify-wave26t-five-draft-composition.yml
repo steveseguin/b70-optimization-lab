@@ -1,0 +1,110 @@
+name: W26T five-draft CPU composition
+on:
+  push:
+    branches:
+      - dot/verify-wave26t-five-draft-composition
+permissions:
+  contents: read
+jobs:
+  targeted:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v4
+        if: runner.os == 'Linux'
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            arcane
+            cli
+      - name: Compose exact drafts on pinned main
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            git init -q
+            git remote add origin https://github.com/steveseguin/b70-optimization-lab.git
+          fi
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git fetch --no-tags --depth=1 --filter=blob:none origin 0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb 24aae416b5cf73504ab2d368aff80eee66a8f0cc 4a8d98eb25dfec8f7d97598e6b74c5fcf14c457f 769bcbaa6dfe4ede8ca5f9fec21a4d4b774fa45d ee1534502a9a282a4bed6701e222d06746160238 a649d6c5799895be77d2cd86c39aeffe62e52f49 dfdc16b3de888ea9dcb57823348e585a83e56593 5c107e5778cf5167fb8d08336d8fe48e20638a6f 765c76ed39296a7aa79f7a252fb8f4221d61e908
+          for path in arcane/benchmarks/bench_code_swarm.py arcane/benchmarks/test_bench_code_swarm.py arcane/benchmarks/prefill_quality_gate.py arcane/benchmarks/test_prefill_quality_gate.py .github/workflows/repository-hygiene.yml arcane/serve/test_single_slot_stall_565.py arcane/serve/test_universal_server.py arcane/serve/universal_server.py docs/windows-long-path-archive-plan.md tools/audit_windows_long_paths.py tools/test_audit_windows_long_paths.py arcane/tests/test_b70_engine_cli_flags.py arcane/tools/b70_engine.cpp arcane/serve/test_windows_pipe_serving.py arcane/serve/audio_helper_server.py arcane/serve/test_wide_telemetry.py arcane/benchmarks/qualify_wide_tasks.py arcane/serve/test_inkling_serve.py; do
+            mkdir -p "$(dirname "$path")"
+            git cat-file blob "0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb:$path" > "$path"
+          done
+          echo 'Apply #617: 24aae416b5cf73504ab2d368aff80eee66a8f0cc -> 4a8d98eb25dfec8f7d97598e6b74c5fcf14c457f'
+          git diff --no-ext-diff --binary 24aae416b5cf73504ab2d368aff80eee66a8f0cc 4a8d98eb25dfec8f7d97598e6b74c5fcf14c457f -- arcane/benchmarks/bench_code_swarm.py arcane/benchmarks/test_bench_code_swarm.py > pr-617.patch
+          git apply --check pr-617.patch
+          git apply pr-617.patch
+          for path in arcane/benchmarks/bench_code_swarm.py arcane/benchmarks/test_bench_code_swarm.py; do
+            if [[ "$(git rev-parse '24aae416b5cf73504ab2d368aff80eee66a8f0cc:'"$path")" == "$(git rev-parse '0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb:'"$path")" ]]; then
+              test "$(git hash-object "$path")" = "$(git rev-parse '4a8d98eb25dfec8f7d97598e6b74c5fcf14c457f:'"$path")"
+            fi
+          done
+          echo 'Apply #620: 769bcbaa6dfe4ede8ca5f9fec21a4d4b774fa45d -> ee1534502a9a282a4bed6701e222d06746160238'
+          git diff --no-ext-diff --binary 769bcbaa6dfe4ede8ca5f9fec21a4d4b774fa45d ee1534502a9a282a4bed6701e222d06746160238 -- arcane/benchmarks/prefill_quality_gate.py arcane/benchmarks/test_prefill_quality_gate.py > pr-620.patch
+          git apply --check pr-620.patch
+          git apply pr-620.patch
+          for path in arcane/benchmarks/prefill_quality_gate.py arcane/benchmarks/test_prefill_quality_gate.py; do
+            if [[ "$(git rev-parse '769bcbaa6dfe4ede8ca5f9fec21a4d4b774fa45d:'"$path")" == "$(git rev-parse '0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb:'"$path")" ]]; then
+              test "$(git hash-object "$path")" = "$(git rev-parse 'ee1534502a9a282a4bed6701e222d06746160238:'"$path")"
+            fi
+          done
+          echo 'Apply #621: 769bcbaa6dfe4ede8ca5f9fec21a4d4b774fa45d -> a649d6c5799895be77d2cd86c39aeffe62e52f49'
+          git diff --no-ext-diff --binary 769bcbaa6dfe4ede8ca5f9fec21a4d4b774fa45d a649d6c5799895be77d2cd86c39aeffe62e52f49 -- .github/workflows/repository-hygiene.yml arcane/serve/test_single_slot_stall_565.py arcane/serve/test_universal_server.py arcane/serve/universal_server.py > pr-621.patch
+          git apply --check pr-621.patch
+          git apply pr-621.patch
+          for path in .github/workflows/repository-hygiene.yml arcane/serve/test_single_slot_stall_565.py arcane/serve/test_universal_server.py arcane/serve/universal_server.py; do
+            if [[ "$(git rev-parse '769bcbaa6dfe4ede8ca5f9fec21a4d4b774fa45d:'"$path")" == "$(git rev-parse '0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb:'"$path")" ]]; then
+              test "$(git hash-object "$path")" = "$(git rev-parse 'a649d6c5799895be77d2cd86c39aeffe62e52f49:'"$path")"
+            fi
+          done
+          echo 'Apply #622: dfdc16b3de888ea9dcb57823348e585a83e56593 -> 5c107e5778cf5167fb8d08336d8fe48e20638a6f'
+          git diff --no-ext-diff --binary dfdc16b3de888ea9dcb57823348e585a83e56593 5c107e5778cf5167fb8d08336d8fe48e20638a6f -- docs/windows-long-path-archive-plan.md tools/audit_windows_long_paths.py tools/test_audit_windows_long_paths.py > pr-622.patch
+          git apply --check pr-622.patch
+          git apply pr-622.patch
+          for path in docs/windows-long-path-archive-plan.md tools/audit_windows_long_paths.py tools/test_audit_windows_long_paths.py; do
+            if [[ "$(git rev-parse 'dfdc16b3de888ea9dcb57823348e585a83e56593:'"$path")" == "$(git rev-parse '0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb:'"$path")" ]]; then
+              test "$(git hash-object "$path")" = "$(git rev-parse '5c107e5778cf5167fb8d08336d8fe48e20638a6f:'"$path")"
+            fi
+          done
+          echo 'Apply #625: 0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb -> 765c76ed39296a7aa79f7a252fb8f4221d61e908'
+          git diff --no-ext-diff --binary 0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb 765c76ed39296a7aa79f7a252fb8f4221d61e908 -- arcane/tests/test_b70_engine_cli_flags.py arcane/tools/b70_engine.cpp > pr-625.patch
+          git apply --check pr-625.patch
+          git apply pr-625.patch
+          for path in arcane/tests/test_b70_engine_cli_flags.py arcane/tools/b70_engine.cpp; do
+            if [[ "$(git rev-parse '0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb:'"$path")" == "$(git rev-parse '0b01cf21fd2456fca26cf98bfc9dfdb8d4267bdb:'"$path")" ]]; then
+              test "$(git hash-object "$path")" = "$(git rev-parse '765c76ed39296a7aa79f7a252fb8f4221d61e908:'"$path")"
+            fi
+          done
+          grep -F 'B70_WIDE_PREFILL_BURST_CHUNK' arcane/serve/universal_server.py >/dev/null
+          grep -F '"effective_kv": primary_eng.kv' arcane/serve/universal_server.py >/dev/null
+      - name: Benchmark and strict JSON checks
+        shell: bash
+        run: python -B -m unittest -v arcane/benchmarks/test_bench_code_swarm.py arcane/benchmarks/test_prefill_quality_gate.py
+      - name: Pipe reset, burst scheduling, wide telemetry and effective KV
+        working-directory: arcane/serve
+        shell: bash
+        run: |
+          python -B -m unittest -v test_windows_pipe_serving test_single_slot_stall_565 test_universal_server.WideMaskAndChunkTest test_wide_telemetry test_inkling_serve.InklingWorkerCommandTest
+          python -B -m unittest -v test_universal_server.SingleSlotServerTest.test_half_close_single_slot_receives_same_http_200_as_open_client test_universal_server.SingleSlotServerTest.test_stream_cancel_half_close_vs_real_disconnect
+      - name: Archive plan fixture checks (no real migration)
+        working-directory: tools
+        shell: bash
+        run: |
+          python -B -m unittest -v test_audit_windows_long_paths.WindowsPathMathTests test_audit_windows_long_paths.ClassificationAndGateTests test_audit_windows_long_paths.ArchiveReferenceScanTests test_audit_windows_long_paths.ShallowPlanTests.test_duplicate_basenames_and_very_long_names_preserve_ext_and_blob_sha test_audit_windows_long_paths.ShallowPlanTests.test_auditor_b_edge_cases test_audit_windows_long_paths.ShallowPlanTests.test_device_names_escaped_before_first_dot_and_after_truncation test_audit_windows_long_paths.ShallowPlanTests.test_unicode_target_respects_utf16_ceiling_and_keeps_extension test_audit_windows_long_paths.ShallowPlanTests.test_custom_win_root_still_respects_180_char_ceiling test_audit_windows_long_paths.ShallowPlanTests.test_repo_plan_reserves_retained_files_directories_and_gitlinks test_audit_windows_long_paths.ShallowPlanTests.test_repo_plan_rejects_tracked_file_at_archive_root test_audit_windows_long_paths.ShallowPlanTests.test_plan_fails_closed_if_archive_root_or_all_hash_buckets_blocked test_audit_windows_long_paths.ShallowPlanTests.test_manifest_snapshot_ignores_index_and_worktree_drift test_audit_windows_long_paths.ShallowPlanTests.test_manifest_snapshot_uses_one_head_even_if_new_commit_arrives
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            python -B -m unittest -v test_audit_windows_long_paths.ShallowPlanTests.test_cli_plan_manifest_uses_real_git_blob_shas_in_temp_repo
+          else
+            echo 'SKIPPED physical long-path fixture on Windows; virtual path/temporary Git checks above.'
+          fi
+      - name: Actual CLI parser and exact dynamic label helper (Linux host C++)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python -B arcane/tests/test_b70_engine_cli_flags.py -v
