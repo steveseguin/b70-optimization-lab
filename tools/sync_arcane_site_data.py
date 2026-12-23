@@ -198,6 +198,13 @@ def lab_profiles(row, pointer, checks=None, model=None, declared_cards=frozenset
         mode = row.get("mode") or next((m for m in ("lossless", "balanced", "speed")
                                        if m in name or m in label.lower()
                                        or all(k.startswith(m + "_") for k in metrics)), None)
+        # A row can report a reference measurement in another quality mode,
+        # even when its own mode or track name declares a single mode.
+        # Keep the named metrics but do not expose mixed rows as single-mode.
+        named_modes = {m for m in ("lossless", "balanced", "speed")
+                       if any(re.search(rf"(?:^|_){m}(?:_|$)", k) for k in metrics)}
+        if mode in ("lossless", "balanced", "speed") and named_modes - {mode}:
+            mode = None
         if mode == "balanced":
             checks = {k: v for k, v in checks.items() if not k.startswith("lossless")}
         shape = {k: row[k] for k in ("input_tokens", "prefill_tokens", "max_tokens") if k in row}

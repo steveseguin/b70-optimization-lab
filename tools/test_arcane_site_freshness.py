@@ -148,6 +148,52 @@ class RepositoryTests(unittest.TestCase):
             "/declared/different_selector/nested": None,
         })
 
+    def test_lab_mode_does_not_label_mixed_metrics_as_one_mode(self):
+        fixture = {
+            "balanced_prefill": {
+                "lossless_vs_balanced_abba": {
+                    "p2048_lossless_tok_s": 87.61,
+                    "p2048_balanced_tok_s": 116.77,
+                    "lossless_parity": True,
+                },
+                "canon_smoke": {"lossless_code_tok_s": 51.16, "balanced_code_tok_s": 52.18},
+                "pure_balanced": {"balanced_code_tok_s": 52.18},
+            },
+            "explicit_lossless": {"mode": "lossless", "decode_tok_s": 84.58,
+                                  "balanced_code_tok_s": 92.88, "lossless_parity": True},
+            "pure_lossless": {"mode": "lossless", "lossless_code_tok_s": 51.16,
+                              "lossless_parity": True},
+            "speed_with_reference": {"mode": "speed", "decode_tok_s": 12,
+                                     "balanced_code_tok_s": 10},
+            "roundtrip": {"mode": "lossless->balanced", "lossless_tok_s": 1, "balanced_tok_s": 2},
+        }
+        rows = {r["source"].split("#")[1]: r for r in sync.lab_profiles(fixture, "receipt.json#/track")}
+        expected = {
+            "/track/balanced_prefill/lossless_vs_balanced_abba": None,
+            "/track/balanced_prefill/canon_smoke": None,
+            "/track/balanced_prefill/pure_balanced": "balanced",
+            "/track/explicit_lossless": None,
+            "/track/pure_lossless": "lossless",
+            "/track/speed_with_reference": None,
+            "/track/roundtrip": "lossless->balanced",
+        }
+        self.assertEqual({k: v["mode"] for k, v in rows.items()}, expected)
+        self.assertTrue(rows["/track/explicit_lossless"]["checks"]["lossless_parity"])
+        self.assertEqual(rows["/track/explicit_lossless"]["metrics"]["balanced_code_tok_s"], 92.88)
+
+    def test_manifest_mixed_mode_receipts_remain_unqualified(self):
+        pointers = (
+            "/track_a_bonsai_27b_xmx_t8/balanced_xmx_abba",
+            "/track_b2_bonsai_ptq1_pair_budget_386",
+            "/track_a1_deepseek41_balanced_prefill/lossless_vs_balanced_abba",
+            "/track_a1_deepseek41_balanced_prefill/canon_256_smoke",
+        )
+        for pointer in pointers:
+            row = next(r for r in self.manifest["lab"] if r["source"].endswith("#" + pointer))
+            with self.subTest(pointer=pointer):
+                self.assertIsNone(row["mode"])
+                self.assertTrue(any("balanced_" in k or "lossless_" in k for k in row["metrics"]))
+
     def test_multimodal_latency_and_quality(self):
         media = self.manifest["multimodal"]
         for group in media.values():
