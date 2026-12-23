@@ -4,12 +4,19 @@
 // order inside a split and the ascending sum over splits are those of the M <= 8 DPAS kernels, so every row gets the bits
 // that EsimdQ40PDpasKernel / GateUpSiluK give it alone: a slot's rows never depend on the other slots.
 // B70_QWEN4_DF2_WIDE_DPAS=0 = the grouped <= 8-row launches. The caller keeps Lossless on those too.
+// Wave-27B: the planar Q8_0_P LM head for 9+ rows (WideQ8PK), with the bits of Q8PBatchEsimdKernel<8>. Card 4, 40,960
+// weight rows, cold: 1.8-1.9x at 16 to 56 rows. B70_QWEN4_DF2_WIDE_LMHEAD=0 = the <= 8-row tiles.
 #include "qwen4_df2_fast.hpp"
 
 namespace b70::qdf2_wide {
 
 inline bool enabled() {
     static const bool v = ::b70::env_flag("B70_QWEN4_DF2_WIDE_DPAS", true);
+    return v;
+}
+
+inline bool lmhead_enabled() {
+    static const bool v = ::b70::env_flag("B70_QWEN4_DF2_WIDE_LMHEAD", true);
     return v;
 }
 
@@ -159,8 +166,103 @@ inline bool launch(sycl::queue& q, const uint8_t* w, const float* X, float* Y, i
     return true;
 }
 
+// Y[m][r] = the row sums of Q8PBatchEsimdKernel for NR weight rows x 8 activation rows per thread. Same FP32 products and
+// the same 32 running sums (one per K mod 32, K ascending) reduced in the same way, so the bits are equal. The threads of a
+// work-group read the same weight rows for up to MAX_ROWS activation rows; nothing is shared through SLM.
+struct WideQ8PK {
+    static constexpr int NR = 4, MR = 8, WIN = 4;   // WIN: 16-column activation tiles in flight
+    const uint8_t* W;    // [r][K] int8
+    const uint16_t* D;   // [r][K/32] FP16
+    const float* X;      // [M][K]
+    float* Y;            // [M][nv]
+    int nv, K, M;        // 8 <= M <= MAX_ROWS
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int r = static_cast<int>(it.get_global_id(0)) * NR, own = static_cast<int>(it.get_global_id(1)) * MR;
+        if (own >= M) return;
+        const int m0 = own + MR <= M ? own : M - MR;   // a short last tile reruns rows of its neighbour, without storing them
+        const int nb = K / 32;
+        const uint8_t* w = W + static_cast<size_t>(r) * static_cast<size_t>(K);
+        const uint16_t* d = D + static_cast<size_t>(r) * static_cast<size_t>(nb);
+        const unsigned p = static_cast<unsigned>(K) * 4u - 1u, xh = static_cast<unsigned>(M) - 1u;
+        es::simd<float, 128> acc[NR * 2], xf[WIN];     // [8 rows][16 columns]; acc[n * 2 + half]
+#pragma unroll
+        for (int i = 0; i < NR * 2; ++i) acc[i] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < WIN; ++i) xf[i] = esx::lsc_load_2d<float, 16, 8, 1, false, false>(X, p, xh, p, i * 16, m0);
+#pragma unroll 1
+        for (int b0 = 0; b0 < nb; b0 += 4) {
+            es::simd<float, 4> df[NR];
+            es::simd<uint32_t, 32> qw[NR];
+#pragma unroll
+            for (int n = 0; n < NR; ++n) {
+                qw[n] = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(w + n * K + b0 * 32),
+                                                     es::properties{es::alignment<16>});
+                es::simd<uint32_t, 2> u = es::block_load<uint32_t, 2>(reinterpret_cast<const uint32_t*>(d + n * nb + b0),
+                                                                      es::properties{es::alignment<4>});
+                df[n] = es::simd<sycl::half, 4>(u.bit_cast_view<sycl::half>());
+            }
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+#pragma unroll
+                for (int n = 0; n < NR; ++n) {
+                    const float dj = df[n][t / 2];
+                    const es::simd<float, 16> wf =
+                        es::simd<float, 16>(qw[n].template bit_cast_view<int8_t>().template select<16, 1>(t * 16)) * dj;
+#pragma unroll
+                    for (int m = 0; m < MR; ++m)
+                        acc[n * 2 + t % 2].template select<16, 1>(m * 16) += wf * xf[t % WIN].template select<16, 1>(m * 16);
+                }
+                // The last WIN tiles lie past column K: they load as zero and are never used.
+                xf[t % WIN] = esx::lsc_load_2d<float, 16, 8, 1, false, false>(X, p, xh, p, b0 * 32 + (t + WIN) * 16, m0);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            es::simd<float, NR> y;
+#pragma unroll
+            for (int n = 0; n < NR; ++n) {
+                es::simd<float, 32> a;
+                a.template select<16, 1>(0) = acc[n * 2].template select<16, 1>(m * 16);
+                a.template select<16, 1>(16) = acc[n * 2 + 1].template select<16, 1>(m * 16);
+                y[n] = es::reduce<float>(a, std::plus<>{}) + 0.0f;
+            }
+            if (m0 + m >= own)
+                es::block_store<float, NR>(Y + static_cast<size_t>(m0 + m) * static_cast<size_t>(nv) + r, y,
+                                           es::properties{es::alignment<4>});
+        }
+    }
+};
+
+// Weight rows [r0, r0 + cnt) of a planar Q8_0_P [N][K] head; row m lands at Y[m * q8p_row_view_n(N, K, r0)].
+// Returns false (nothing launched) for M <= 8 and for any other shape, alignment or queue.
+inline bool launch_q8p_rows(sycl::queue& q, const uint8_t* W, int N, int K, int r0, int cnt, const float* X, float* Y, int M) {
+    const int nv = ::b70::qdf2::q8p_row_view_n(N, K, r0);
+    if (M < 9 || !q.is_in_order() || W == nullptr || X == nullptr || Y == nullptr || nv < cnt || cnt <= 0 || cnt > N - r0 ||
+        (cnt % 32) != 0 || (K % 256) != 0 || (reinterpret_cast<uintptr_t>(W) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(X) & 63u) != 0u || (reinterpret_cast<uintptr_t>(Y) & 15u) != 0u) return false;
+    const uint8_t* w = W + static_cast<size_t>(r0) * static_cast<size_t>(K);
+    const auto* d = reinterpret_cast<const uint16_t*>(w + static_cast<size_t>(nv) * static_cast<size_t>(K));
+    for (int off = 0; off < M;) {
+        const int left = M - off;                      // no chunk may have fewer than MR rows
+        const int m = left <= MAX_ROWS ? left : left < MAX_ROWS + WideQ8PK::MR ? MAX_ROWS - WideQ8PK::MR : MAX_ROWS;
+        const size_t tiles = static_cast<size_t>((m + WideQ8PK::MR - 1) / WideQ8PK::MR);
+        ::b70::prof_emit(q.parallel_for(
+            sycl::nd_range<2>({static_cast<size_t>(cnt / WideQ8PK::NR), tiles}, {4, tiles}),
+            WideQ8PK{w, d, X + static_cast<size_t>(off) * static_cast<size_t>(K),
+                     Y + static_cast<size_t>(off) * static_cast<size_t>(nv), nv, K, m}));
+        off += m;
+    }
+    return true;
+}
+
 #else
 
+inline bool launch_q8p_rows(sycl::queue&, const uint8_t*, int, int, int, int, const float*, float*, int) { return false; }
 inline bool launch(sycl::queue&, const uint8_t*, const float*, float*, int, int, int, bool) { return false; }
 
 #endif  // !B70_XE_LPG

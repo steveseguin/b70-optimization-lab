@@ -2429,7 +2429,7 @@ public:
     }
 
     // Batched multi-slot DFlash-2 trunk + LM head + per-row top-16 across n_act active slots.
-    // wide_dpas (Wave-27A): 9+ total rows may use the shared-weight-tile DPAS projections; Lossless passes false.
+    // wide_dpas (Wave-27A): 9+ total rows may use the shared-weight-tile projections and LM head; Lossless passes false.
     void forward_topk_batch_rank(int r, sycl::queue& q, const BatchSlotDesc* items, int n_act,
                                  const ::b70::DevWeight& tok_embd, const LmSlice* lms,
                                  ::b70::ProfAccum* pr = nullptr, bool wide_dpas = false) {
@@ -2629,10 +2629,11 @@ public:
             launch_kpar_runs(q, b.sel_hidden, y1, b.gate, R, E, ns.data(), n_act, MAX_DRAFT);
         }
 
+        const bool wide_lm = wide_dpas && ::b70::qdf2_wide::lmhead_enabled() && wide_esimd_enabled() && !::b70::verify_mode_on();
         for (int j0 = 0; j0 < n_act;) {
             int j1 = j0 + 1;
             while (j1 < n_act && same_lm_slice(lms[j0], lms[j1])) ++j1;
-            run_lm_head_topk_group(q, b, lms[j0], y1, ns.data(), args.mask_off, j0, j1, pr);
+            run_lm_head_topk_group(q, b, lms[j0], y1, ns.data(), args.mask_off, j0, j1, pr, wide_lm);
             j0 = j1;
         }
         if (r == 0) b.gate_n = n_tot;
@@ -3431,9 +3432,13 @@ private:
     // A compact head already contains its selected rows. Its id_map is consumed by top-k only.
     // The optional shortlist of a full head instead projects two contiguous row ranges.
     void project_lm_head(sycl::queue& q, const LmSlice& lm, bool use_sl, const Df2ShortlistLayout& lay,
-                         const float* x, float* logits, int m, const int* counts = nullptr, int n_items = 0) const {
+                         const float* x, float* logits, int m, const int* counts = nullptr, int n_items = 0,
+                         bool wide_lm = false) const {
         const auto& w = *lm.w;
         auto project_rows = [&](int first, int rows, float* y) {
+            // Heads below 4096 rows keep the per-slot grouping of project_draft_batch.
+            if (wide_lm && !lm.dense_dpas_repacked && w.type == ::b70::GGML_Q8_0_P && (use_sl || rows >= 4096) &&
+                ::b70::qdf2_wide::launch_q8p_rows(q, w.ptr, lm.v_cnt, E, first, rows, x, y, m)) return;
             if (use_sl && !lm.dense_dpas_repacked && w.type == ::b70::GGML_Q8_0_P) {
                 launch_q8p_rows(q, w.ptr, lm.v_cnt, E, first, rows, x, y, m, counts != nullptr);
                 return;
@@ -3476,7 +3481,7 @@ private:
 
     void run_lm_head_topk_group(sycl::queue& q, RankBufs& b, const LmSlice& lm, const float* y1_base,
                                 const int* ns, const int32_t* mask_off, int j0, int j1,
-                                ::b70::ProfAccum* pr) const {
+                                ::b70::ProfAccum* pr, bool wide_lm = false) const {
         const Df2Shortlist sl{lm.prefix_n, lm.tail_start, lm.tail_n};
         const bool planar = (lm.w->type == ::b70::GGML_Q8_0_P);
         Df2ShortlistLayout lay0{};
@@ -3537,7 +3542,7 @@ private:
                 const double lm_bytes = (lm.w->nbytes > 0)
                     ? static_cast<double>(lm.w->nbytes) * static_cast<double>(eff_rows) / static_cast<double>(lm.v_cnt) : 0.0;
                 ::b70::ScopedProfSink lm_sink(pr, "df2_lm_head", lm_bytes);
-                project_lm_head(q, lm, use_sl, lay, y_ptr, b.logits, cn, ns + jc, j_end - jc);
+                project_lm_head(q, lm, use_sl, lay, y_ptr, b.logits, cn, ns + jc, j_end - jc, wide_lm);
             }
 
             {

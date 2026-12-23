@@ -1,0 +1,950 @@
+{
+  "wave": "27B",
+  "base_commit": "604d32ee0a",
+  "binary_sha256": "c97f569d08bd8bb1dd05f2a58c9737785fc43d100e9b815c17c530cbef713644",
+  "binary_size_mib": 218,
+  "build_sec": 828,
+  "tu_rebuilt": [
+    "qwen4_tu.o"
+  ],
+  "driver": "NEO 26.44.40734.8 + IGC 2.43.9",
+  "colon_paths_count": 0,
+  "model_factories_untouched": true,
+  "closed_issues": {
+    "634": "not_planned (measured NO-GO)"
+  },
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5173,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "new_or_changed": []
+  },
+  "unit_tests": {
+    "test_w26k_xb_selector_guards": "37/37 OK",
+    "test_w26i_prefill_fusion_guards": "37/37 OK",
+    "lint_do_not_repeat": "OK",
+    "check_doc_links": "320 docs, 0 new broken"
+  },
+  "stage1_issue_634_nogo": [
+    {
+      "topk": 6,
+      "m": 384,
+      "full_us": "25.4-25.7",
+      "no_sel_us": "24.4-24.8",
+      "sel_us": "0.94-1.04",
+      "share": "3.6-4.1%"
+    },
+    {
+      "topk": 6,
+      "m": 512,
+      "full_us": "29.1-29.7",
+      "no_sel_us": "28.0-28.7",
+      "sel_us": "1.04",
+      "share": "3.5-3.6%"
+    },
+    {
+      "topk": 6,
+      "m": 1024,
+      "full_us": "44.6-45.0",
+      "no_sel_us": "43.8-44.3",
+      "sel_us": "0.73-0.83",
+      "share": "1.6-1.9%"
+    },
+    {
+      "topk": 6,
+      "m": 1838,
+      "full_us": "70.8-71.3",
+      "no_sel_us": "69.2-69.8",
+      "sel_us": "1.46-1.67",
+      "share": "2.0-2.4%"
+    },
+    {
+      "topk": 6,
+      "m": 2048,
+      "full_us": "72.1-72.3",
+      "no_sel_us": "70.4-70.6",
+      "sel_us": "1.67",
+      "share": "2.3%"
+    },
+    {
+      "topk": 8,
+      "m": 384,
+      "full_us": "25.6-25.8",
+      "no_sel_us": "24.3-24.4",
+      "sel_us": "1.35-1.46",
+      "share": "5.3-5.6%"
+    },
+    {
+      "topk": 8,
+      "m": 512,
+      "full_us": "29.3-29.4",
+      "no_sel_us": "27.8",
+      "sel_us": "1.46-1.56",
+      "share": "5.0-5.3%"
+    },
+    {
+      "topk": 8,
+      "m": 1024,
+      "full_us": "44.5-44.7",
+      "no_sel_us": "43.5-43.7",
+      "sel_us": "0.94-1.04",
+      "share": "2.1-2.3%"
+    },
+    {
+      "topk": 8,
+      "m": 1838,
+      "full_us": "71.3",
+      "no_sel_us": "68.9-69.0",
+      "sel_us": "2.29-2.40",
+      "share": "3.2-3.4%"
+    },
+    {
+      "topk": 8,
+      "m": 2048,
+      "full_us": "72.4-72.6",
+      "no_sel_us": "70.1-70.3",
+      "sel_us": "2.29",
+      "share": "3.2%"
+    }
+  ],
+  "card0_default_shortlist": {
+    "parity": {
+      "q4g_flat": {
+        "exact": true,
+        "len0": 48,
+        "len1": 48
+      },
+      "xeb_flat": {
+        "exact": true,
+        "len0": 48,
+        "len1": 48
+      },
+      "xeb_wide_s8_df2": {
+        "exact": true,
+        "steps": 6
+      },
+      "q4g_wide_s8_df2": {
+        "exact": true,
+        "steps": 6
+      }
+    },
+    "abba": {
+      "xeb_c1_bal_q8": {
+        "n_slots": 1,
+        "off_ms": 14.4025,
+        "on_ms": 14.2625,
+        "off_p95_ms": 19.009999999999998,
+        "on_p95_ms": 15.17,
+        "step_speedup": 1.0098159509202453,
+        "off_tps": 408.44052607743635,
+        "on_tps": 419.4909296499701,
+        "tps_speedup": 1.0270551105167236,
+        "off_acc": 5.9375,
+        "on_acc": 5.9375,
+        "vram_on": "23.72 GiB",
+        "off_runs_ms": [
+          14.36,
+          14.445
+        ],
+        "on_runs_ms": [
+          14.295,
+          14.23
+        ],
+        "off_runs_p95_ms": [
+          15.27,
+          22.75
+        ],
+        "on_runs_p95_ms": [
+          15.17,
+          15.17
+        ],
+        "same_first_row": true
+      },
+      "xeb_c2_bal_q8": {
+        "n_slots": 2,
+        "off_ms": 24.064999999999998,
+        "on_ms": 24.1575,
+        "off_p95_ms": 27.11,
+        "on_p95_ms": 29.380000000000003,
+        "step_speedup": 0.9961709613991514,
+        "off_tps": 369.2991185197658,
+        "on_tps": 366.46355516483646,
+        "tps_speedup": 0.99232177058452,
+        "off_acc": 4.46875,
+        "on_acc": 4.46875,
+        "vram_on": "23.72 GiB",
+        "off_runs_ms": [
+          24.105,
+          24.025
+        ],
+        "on_runs_ms": [
+          24.049999999999997,
+          24.265
+        ],
+        "off_runs_p95_ms": [
+          27.09,
+          27.13
+        ],
+        "on_runs_p95_ms": [
+          27.07,
+          31.69
+        ],
+        "same_first_row": true
+      },
+      "xeb_c4_bal_q8": {
+        "n_slots": 4,
+        "off_ms": 37.082499999999996,
+        "on_ms": 37.199999999999996,
+        "off_p95_ms": 45.415,
+        "on_p95_ms": 45.224999999999994,
+        "step_speedup": 0.9968413978494624,
+        "off_tps": 332.4551402468739,
+        "on_tps": 328.4620440273859,
+        "tps_speedup": 0.9879890675881179,
+        "off_acc": 3.125,
+        "on_acc": 3.125,
+        "vram_on": "23.72 GiB",
+        "off_runs_ms": [
+          37.055,
+          37.11
+        ],
+        "on_runs_ms": [
+          37.035,
+          37.364999999999995
+        ],
+        "off_runs_p95_ms": [
+          45.48,
+          45.35
+        ],
+        "on_runs_p95_ms": [
+          45.23,
+          45.22
+        ],
+        "same_first_row": true
+      },
+      "xeb_c8_bal_q8": {
+        "n_slots": 8,
+        "off_ms": 71.5,
+        "on_ms": 71.3975,
+        "off_p95_ms": 85.89500000000001,
+        "on_p95_ms": 88.13499999999999,
+        "step_speedup": 1.0014356244966562,
+        "off_tps": 347.22460340515886,
+        "on_tps": 346.8461382778932,
+        "tps_speedup": 0.998910027908293,
+        "off_acc": 3.125,
+        "on_acc": 3.125,
+        "vram_on": "23.72 GiB",
+        "off_runs_ms": [
+          71.33500000000001,
+          71.66499999999999
+        ],
+        "on_runs_ms": [
+          71.75,
+          71.04499999999999
+        ],
+        "off_runs_p95_ms": [
+          85.89,
+          85.9
+        ],
+        "on_runs_p95_ms": [
+          90.21,
+          86.06
+        ],
+        "same_first_row": true
+      },
+      "xeb_c4_bal_f16": {
+        "n_slots": 4,
+        "off_ms": 37.447500000000005,
+        "on_ms": 37.3625,
+        "off_p95_ms": 45.275000000000006,
+        "on_p95_ms": 45.269999999999996,
+        "step_speedup": 1.0022750083640015,
+        "off_tps": 352.27541596559644,
+        "on_tps": 353.0244440236231,
+        "tps_speedup": 1.002126256968496,
+        "off_acc": 3.3125,
+        "on_acc": 3.3125,
+        "vram_on": "23.70 GiB",
+        "off_runs_ms": [
+          37.525000000000006,
+          37.370000000000005
+        ],
+        "on_runs_ms": [
+          37.335,
+          37.39
+        ],
+        "off_runs_p95_ms": [
+          45.27,
+          45.28
+        ],
+        "on_runs_p95_ms": [
+          45.24,
+          45.3
+        ],
+        "same_first_row": true
+      },
+      "xeb_c8_bal_f16": {
+        "n_slots": 8,
+        "off_ms": 71.9125,
+        "on_ms": 71.92500000000001,
+        "off_p95_ms": 85.6,
+        "on_p95_ms": 85.56,
+        "step_speedup": 0.9998262078554047,
+        "off_tps": 372.2187839450111,
+        "on_tps": 372.2385858676784,
+        "tps_speedup": 1.0000531996866397,
+        "off_acc": 3.3125,
+        "on_acc": 3.3125,
+        "vram_on": "23.70 GiB",
+        "off_runs_ms": [
+          71.9,
+          71.925
+        ],
+        "on_runs_ms": [
+          71.92,
+          71.93
+        ],
+        "off_runs_p95_ms": [
+          85.54,
+          85.66
+        ],
+        "on_runs_p95_ms": [
+          85.64,
+          85.48
+        ],
+        "same_first_row": true
+      },
+      "q4g_c8_bal_q8": {
+        "n_slots": 8,
+        "off_ms": 81.0,
+        "on_ms": 80.8875,
+        "off_p95_ms": 85.58500000000001,
+        "on_p95_ms": 85.58500000000001,
+        "step_speedup": 1.0013908205841446,
+        "off_tps": 411.4565542344489,
+        "on_tps": 411.3029645710114,
+        "tps_speedup": 0.9996267171786258,
+        "off_acc": 4.125,
+        "on_acc": 4.125,
+        "vram_on": "27.53 GiB",
+        "off_runs_ms": [
+          80.91,
+          81.09
+        ],
+        "on_runs_ms": [
+          80.815,
+          80.96000000000001
+        ],
+        "off_runs_p95_ms": [
+          85.56,
+          85.61
+        ],
+        "on_runs_p95_ms": [
+          85.55,
+          85.62
+        ],
+        "same_first_row": true
+      }
+    },
+    "prof": {
+      "xeb_c8_0": {
+        "med_step_ms": 91.58,
+        "agg_tps": 256.1557426915565,
+        "lines": [
+          "[B70_PROF:wide_mtp] steps=12 tokens=294 (24.50 tok/step) | wall=73.357 ms/step (2.994 ms/tok) | gpu_span=72.922 ms/step | gpu_busy=70.896 ms/step (97.2% of span) | span-busy=2.026 ms/step (tp_sync=0.009 + idle_gaps=2.018) | host_outside_gpu=0.435 ms/step | launches=4016.4/step",
+          "[B70_PROF:wide_mtp] bucket                     ms/step    ms/tok   %wall lnch/stp   us/lnch      GB/s",
+          "[B70_PROF:wide_mtp] moe_gate_up                 16.901     0.690  23.04%     40.0    422.53     677.5",
+          "[B70_PROF:wide_mtp] moe_down                     9.710     0.396  13.24%     40.0    242.75     596.1",
+          "[B70_PROF:wide_mtp] lm_head                      6.229     0.254   8.49%      5.9   1052.83      86.7",
+          "[B70_PROF:wide_mtp] gdn_step                     6.164     0.252   8.40%    240.0     25.68     504.2",
+          "[B70_PROF:wide_mtp] gdn_qkv_gate                 5.776     0.236   7.87%    177.5     32.54      69.7",
+          "[B70_PROF:wide_mtp] hc_up                        3.866     0.158   5.27%    932.6      4.15      46.7",
+          "[B70_PROF:wide_mtp] hc_down_inject               3.570     0.146   4.87%    479.2      7.45      51.3",
+          "[B70_PROF:wide_mtp] gdn_out                      2.482     0.101   3.38%    177.5     13.98      54.0",
+          "[B70_PROF:wide_mtp] shexp_down                   2.053     0.084   2.80%    450.0      4.56      11.0",
+          "[B70_PROF:wide_mtp] qsa_qkv                      1.851     0.076   2.52%     59.2     31.28      54.4",
+          "[B70_PROF:wide_mtp] df2_trunk                    1.847     0.075   2.52%    227.2      8.13       0.0",
+          "[B70_PROF:wide_mtp] shexp_gate_up                1.805     0.074   2.46%    236.7      7.63      24.8",
+          "[B70_PROF:wide_mtp] df2_lm_head                  1.789     0.073   2.44%     18.7     95.85      50.0",
+          "[B70_PROF:wide_mtp] moe_router                   1.279     0.052   1.74%    276.7      4.62      34.2",
+          "[B70_PROF:wide_mtp] gdn_beta_alpha               0.949     0.039   1.29%    177.5      5.35       4.4",
+          "[B70_PROF:wide_mtp] qsa_gate_out                 0.815     0.033   1.11%     69.2     11.78      82.0",
+          "[B70_PROF:wide_mtp] ple_key_val                  0.784     0.032   1.07%     11.8     66.24      53.5",
+          "[B70_PROF:wide_mtp] qsa_attn                     0.777     0.032   1.06%    160.0      4.86      34.7",
+          "[B70_PROF:wide_mtp] df2_inject                   0.571     0.023   0.78%     45.4     12.56       0.0",
+          "[B70_PROF:wide_mtp] hc_combine                   0.535     0.022   0.73%     80.0      6.69     713.9",
+          "[B70_PROF:wide_mtp] qsa_rope_kv                  0.525     0.021   0.72%     80.0      6.57      61.6",
+          "[B70_PROF:wide_mtp] df2_topk                     0.228     0.009   0.31%      2.0    113.76       0.0",
+          "[B70_PROF:wide_mtp] argmax                       0.157     0.006   0.21%      3.0     52.21     286.4",
+          "[B70_PROF:wide_mtp] ple_conv_add                 0.091     0.004   0.12%      8.0     11.34     358.8",
+          "[B70_PROF:wide_mtp] df2_select                   0.083     0.003   0.11%     10.4      8.01       0.0",
+          "[B70_PROF:wide_mtp] ple_host_gather              0.027     0.001   0.04%      1.0     26.87      13.8",
+          "[B70_PROF:wide_mtp] embed_init                   0.016     0.001   0.02%      3.0      5.43     124.9",
+          "[B70_PROF:wide_mtp] ple_gate_norm                0.015     0.001   0.02%      1.0     15.40     384.4",
+          "[B70_PROF:wide_mtp] hc_norm                      0.009     0.000   0.01%      3.0      2.85    1050.1",
+          "[B70_PROF:wide_mtp:host] host_bucket                ms/step    ms/tok call/stp   us/call",
+          "[B70_PROF:wide_mtp:host] df2_verify                  68.338     2.789      1.0  68337.69",
+          "[B70_PROF:wide_mtp:host] df2_draft                    4.296     0.175      1.0   4295.73",
+          "[B70_PROF:wide_mtp:host] ple_host_gather              1.568     0.064      1.0   1567.66",
+          "[B70_PROF:wide_mtp:host] ple_anchor_wait              1.141     0.047      1.0   1140.89",
+          "[B70_PROF:wide_mtp:host] df2_commit                   0.722     0.029      1.0    722.00",
+          "[B70_PROF:wide_mtp:host] argmax_wait                  0.000     0.000      1.0      0.38",
+          "[B70_PROF:wide_mtp:host] wide_vmm_hit                 0.000     0.000      1.0      0.07",
+          "[B70_PROF:wide_mtp:gaps] Top GPU idle gaps between consecutive events:",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> embed_init                        1.300 ms/step (  1.0/step, 1300.09 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_combine -> ple_host_gather                   0.055 ms/step (  1.0/step,   55.10 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_down_inject -> hc_up                         0.024 ms/step (  1.2/step,   20.31 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> df2_select                        0.021 ms/step (  2.0/step,   10.65 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   qsa_attn -> qsa_gate_out                        0.014 ms/step (  0.6/step,   24.48 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> argmax                                0.013 ms/step (  1.0/step,   12.60 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> gdn_qkv_gate                           0.009 ms/step (  5.8/step,    1.50 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   embed_init -> embed_init                        0.008 ms/step (  1.2/step,    6.23 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> df2_inject                            0.007 ms/step (  1.0/step,    7.33 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   ple_host_gather -> ple_key_val                  0.007 ms/step (  1.0/step,    6.87 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> hc_up                                  0.006 ms/step (  6.6/step,    0.91 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   shexp_down -> shexp_down                        0.004 ms/step (  4.5/step,    0.92 us avg)"
+        ]
+      },
+      "xeb_c8_1": {
+        "med_step_ms": 89.60499999999999,
+        "agg_tps": 257.80117084698423,
+        "lines": [
+          "[B70_PROF:wide_mtp] steps=12 tokens=294 (24.50 tok/step) | wall=72.743 ms/step (2.969 ms/tok) | gpu_span=72.325 ms/step | gpu_busy=70.920 ms/step (98.1% of span) | span-busy=1.405 ms/step (tp_sync=0.009 + idle_gaps=1.396) | host_outside_gpu=0.418 ms/step | launches=4016.4/step",
+          "[B70_PROF:wide_mtp] bucket                     ms/step    ms/tok   %wall lnch/stp   us/lnch      GB/s",
+          "[B70_PROF:wide_mtp] moe_gate_up                 16.917     0.690  23.26%     40.0    422.91     676.9",
+          "[B70_PROF:wide_mtp] moe_down                     9.699     0.396  13.33%     40.0    242.47     596.8",
+          "[B70_PROF:wide_mtp] lm_head                      6.225     0.254   8.56%      5.9   1052.20      86.8",
+          "[B70_PROF:wide_mtp] gdn_step                     6.172     0.252   8.48%    240.0     25.72     503.6",
+          "[B70_PROF:wide_mtp] gdn_qkv_gate                 5.798     0.237   7.97%    177.5     32.66      69.4",
+          "[B70_PROF:wide_mtp] hc_up                        3.873     0.158   5.32%    932.6      4.15      46.6",
+          "[B70_PROF:wide_mtp] hc_down_inject               3.560     0.145   4.89%    479.2      7.43      51.5",
+          "[B70_PROF:wide_mtp] gdn_out                      2.475     0.101   3.40%    177.5     13.94      54.1",
+          "[B70_PROF:wide_mtp] shexp_down                   2.064     0.084   2.84%    450.0      4.59      11.0",
+          "[B70_PROF:wide_mtp] qsa_qkv                      1.854     0.076   2.55%     59.2     31.34      54.3",
+          "[B70_PROF:wide_mtp] df2_trunk                    1.851     0.076   2.54%    227.2      8.15       0.0",
+          "[B70_PROF:wide_mtp] shexp_gate_up                1.801     0.074   2.48%    236.7      7.61      24.8",
+          "[B70_PROF:wide_mtp] df2_lm_head                  1.790     0.073   2.46%     18.7     95.89      50.0",
+          "[B70_PROF:wide_mtp] moe_router                   1.277     0.052   1.76%    276.7      4.62      34.3",
+          "[B70_PROF:wide_mtp] gdn_beta_alpha               0.955     0.039   1.31%    177.5      5.38       4.4",
+          "[B70_PROF:wide_mtp] qsa_gate_out                 0.805     0.033   1.11%     69.2     11.64      83.1",
+          "[B70_PROF:wide_mtp] ple_key_val                  0.779     0.032   1.07%     11.8     65.86      53.8",
+          "[B70_PROF:wide_mtp] qsa_attn                     0.775     0.032   1.07%    160.0      4.84      34.8",
+          "[B70_PROF:wide_mtp] df2_inject                   0.568     0.023   0.78%     45.4     12.51       0.0",
+          "[B70_PROF:wide_mtp] hc_combine                   0.537     0.022   0.74%     80.0      6.71     711.5",
+          "[B70_PROF:wide_mtp] qsa_rope_kv                  0.533     0.022   0.73%     80.0      6.66      60.8",
+          "[B70_PROF:wide_mtp] df2_topk                     0.227     0.009   0.31%      2.0    113.45       0.0",
+          "[B70_PROF:wide_mtp] argmax                       0.157     0.006   0.22%      3.0     52.26     286.2",
+          "[B70_PROF:wide_mtp] ple_conv_add                 0.091     0.004   0.12%      8.0     11.33     359.2",
+          "[B70_PROF:wide_mtp] df2_select                   0.081     0.003   0.11%     10.4      7.79       0.0",
+          "[B70_PROF:wide_mtp] ple_host_gather              0.024     0.001   0.03%      1.0     24.41      15.2",
+          "[B70_PROF:wide_mtp] embed_init                   0.016     0.001   0.02%      3.0      5.41     125.3",
+          "[B70_PROF:wide_mtp] ple_gate_norm                0.015     0.001   0.02%      1.0     15.21     389.3",
+          "[B70_PROF:wide_mtp] hc_norm                      0.009     0.000   0.01%      3.0      2.89    1034.3",
+          "[B70_PROF:wide_mtp:host] host_bucket                ms/step    ms/tok call/stp   us/call",
+          "[B70_PROF:wide_mtp:host] df2_verify                  67.742     2.765      1.0  67741.71",
+          "[B70_PROF:wide_mtp:host] df2_draft                    4.282     0.175      1.0   4282.42",
+          "[B70_PROF:wide_mtp:host] ple_host_gather              2.113     0.086      1.0   2113.01",
+          "[B70_PROF:wide_mtp:host] df2_commit                   0.718     0.029      1.0    717.63",
+          "[B70_PROF:wide_mtp:host] ple_anchor_wait              0.020     0.001      1.0     20.48",
+          "[B70_PROF:wide_mtp:host] argmax_wait                  0.001     0.000      1.0      0.53",
+          "[B70_PROF:wide_mtp:host] wide_vmm_hit                 0.000     0.000      1.0      0.08",
+          "[B70_PROF:wide_mtp:gaps] Top GPU idle gaps between consecutive events:",
+          "[B70_PROF:wide_mtp:gaps]   hc_combine -> ple_host_gather                   0.601 ms/step (  1.0/step,  600.92 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> embed_init                        0.146 ms/step (  1.0/step,  146.05 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_down_inject -> hc_up                         0.021 ms/step (  1.3/step,   15.86 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> df2_select                        0.018 ms/step (  2.0/step,    9.01 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   qsa_attn -> qsa_gate_out                        0.012 ms/step (  0.6/step,   21.38 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   ple_host_gather -> ple_key_val                  0.011 ms/step (  1.0/step,   10.80 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> argmax                                0.009 ms/step (  1.0/step,    9.19 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> gdn_qkv_gate                           0.009 ms/step (  5.8/step,    1.50 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> df2_inject                            0.008 ms/step (  1.0/step,    8.00 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   embed_init -> embed_init                        0.006 ms/step (  1.4/step,    4.58 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> hc_up                                  0.006 ms/step (  6.3/step,    0.92 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   df2_inject -> df2_inject                        0.004 ms/step (  1.8/step,    2.46 us avg)"
+        ]
+      },
+      "xeb_c4_0": {
+        "med_step_ms": 48.6,
+        "agg_tps": 235.4002785569963,
+        "lines": [
+          "[B70_PROF:wide_mtp] steps=12 tokens=147 (12.25 tok/step) | wall=39.362 ms/step (3.213 ms/tok) | gpu_span=39.021 ms/step | gpu_busy=37.195 ms/step (95.3% of span) | span-busy=1.826 ms/step (tp_sync=0.009 + idle_gaps=1.817) | host_outside_gpu=0.341 ms/step | launches=2207.8/step",
+          "[B70_PROF:wide_mtp] bucket                     ms/step    ms/tok   %wall lnch/stp   us/lnch      GB/s",
+          "[B70_PROF:wide_mtp] moe_gate_up                  9.214     0.752  23.41%     40.0    230.35     877.0",
+          "[B70_PROF:wide_mtp] moe_down                     5.110     0.417  12.98%     40.0    127.74     799.4",
+          "[B70_PROF:wide_mtp] lm_head                      3.371     0.275   8.56%      3.2   1037.32     160.3",
+          "[B70_PROF:wide_mtp] gdn_qkv_gate                 2.865     0.234   7.28%     97.5     29.38     140.5",
+          "[B70_PROF:wide_mtp] gdn_step                     2.654     0.217   6.74%    120.0     22.12     585.6",
+          "[B70_PROF:wide_mtp] hc_up                        2.182     0.178   5.54%    456.6      4.78      82.7",
+          "[B70_PROF:wide_mtp] hc_down_inject               1.872     0.153   4.76%    263.2      7.11      97.9",
+          "[B70_PROF:wide_mtp] gdn_out                      1.263     0.103   3.21%     97.5     12.95     106.1",
+          "[B70_PROF:wide_mtp] shexp_down                   1.085     0.089   2.76%    226.7      4.79      20.8",
+          "[B70_PROF:wide_mtp] df2_trunk                    1.065     0.087   2.71%    123.0      8.66       0.0",
+          "[B70_PROF:wide_mtp] shexp_gate_up                0.993     0.081   2.52%    130.0      7.64      45.0",
+          "[B70_PROF:wide_mtp] qsa_qkv                      0.934     0.076   2.37%     32.5     28.74     107.8",
+          "[B70_PROF:wide_mtp] df2_lm_head                  0.886     0.072   2.25%      9.3     94.91     101.0",
+          "[B70_PROF:wide_mtp] moe_router                   0.784     0.064   1.99%    170.0      4.61      54.7",
+          "[B70_PROF:wide_mtp] gdn_beta_alpha               0.512     0.042   1.30%     97.5      5.25       8.2",
+          "[B70_PROF:wide_mtp] qsa_gate_out                 0.434     0.035   1.10%     42.5     10.22     128.3",
+          "[B70_PROF:wide_mtp] ple_key_val                  0.410     0.033   1.04%      6.5     63.04     102.4",
+          "[B70_PROF:wide_mtp] qsa_attn                     0.408     0.033   1.04%     80.0      5.11      33.0",
+          "[B70_PROF:wide_mtp] qsa_rope_kv                  0.277     0.023   0.70%     40.0      6.92      58.4",
+          "[B70_PROF:wide_mtp] df2_inject                   0.274     0.022   0.69%     27.9      9.80       0.0",
+          "[B70_PROF:wide_mtp] hc_combine                   0.265     0.022   0.67%     80.0      3.32     719.5",
+          "[B70_PROF:wide_mtp] df2_topk                     0.115     0.009   0.29%      2.0     57.33       0.0",
+          "[B70_PROF:wide_mtp] argmax                       0.084     0.007   0.21%      3.0     28.07     266.4",
+          "[B70_PROF:wide_mtp] df2_select                   0.055     0.004   0.14%      6.8      8.14       0.0",
+          "[B70_PROF:wide_mtp] ple_conv_add                 0.044     0.004   0.11%      4.0     10.90     373.5",
+          "[B70_PROF:wide_mtp] embed_init                   0.016     0.001   0.04%      3.0      5.37      63.1",
+          "[B70_PROF:wide_mtp] ple_host_gather              0.015     0.001   0.04%      1.0     14.75      12.5",
+          "[B70_PROF:wide_mtp] ple_gate_norm                0.013     0.001   0.03%      1.0     13.18     224.6",
+          "[B70_PROF:wide_mtp] hc_norm                      0.005     0.000   0.01%      3.0      1.76     857.1",
+          "[B70_PROF:wide_mtp:host] host_bucket                ms/step    ms/tok call/stp   us/call",
+          "[B70_PROF:wide_mtp:host] df2_verify                  36.561     2.985      1.0  36560.81",
+          "[B70_PROF:wide_mtp:host] df2_draft                    2.420     0.198      1.0   2420.35",
+          "[B70_PROF:wide_mtp:host] ple_anchor_wait              1.067     0.087      1.0   1067.03",
+          "[B70_PROF:wide_mtp:host] ple_host_gather              0.752     0.061      1.0    752.06",
+          "[B70_PROF:wide_mtp:host] df2_commit                   0.379     0.031      1.0    379.42",
+          "[B70_PROF:wide_mtp:host] argmax_wait                  0.000     0.000      1.0      0.35",
+          "[B70_PROF:wide_mtp:host] wide_vmm_hit                 0.000     0.000      1.0      0.06",
+          "[B70_PROF:wide_mtp:gaps] Top GPU idle gaps between consecutive events:",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> embed_init                        1.393 ms/step (  1.0/step, 1393.20 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> df2_select                        0.020 ms/step (  2.1/step,    9.77 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   df2_inject -> df2_inject                        0.019 ms/step (  1.8/step,   10.43 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> argmax                                0.012 ms/step (  1.0/step,   12.17 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   qsa_attn -> qsa_gate_out                        0.012 ms/step (  0.8/step,   14.23 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_combine -> ple_host_gather                   0.012 ms/step (  1.0/step,   11.82 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   ple_host_gather -> ple_key_val                  0.009 ms/step (  1.0/step,    8.89 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   embed_init -> embed_init                        0.007 ms/step (  1.4/step,    5.16 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> df2_inject                            0.007 ms/step (  1.0/step,    6.81 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> gdn_qkv_gate                           0.007 ms/step (  5.6/step,    1.20 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> hc_up                                  0.006 ms/step (  6.0/step,    0.93 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_norm -> hc_down_inject                       0.005 ms/step (  1.0/step,    4.77 us avg)"
+        ]
+      },
+      "xeb_c4_1": {
+        "med_step_ms": 48.004999999999995,
+        "agg_tps": 241.25452352231605,
+        "lines": [
+          "[B70_PROF:wide_mtp] steps=12 tokens=147 (12.25 tok/step) | wall=38.245 ms/step (3.122 ms/tok) | gpu_span=37.922 ms/step | gpu_busy=37.227 ms/step (98.2% of span) | span-busy=0.695 ms/step (tp_sync=0.009 + idle_gaps=0.686) | host_outside_gpu=0.323 ms/step | launches=2207.8/step",
+          "[B70_PROF:wide_mtp] bucket                     ms/step    ms/tok   %wall lnch/stp   us/lnch      GB/s",
+          "[B70_PROF:wide_mtp] moe_gate_up                  9.207     0.752  24.07%     40.0    230.17     877.7",
+          "[B70_PROF:wide_mtp] moe_down                     5.114     0.417  13.37%     40.0    127.85     798.7",
+          "[B70_PROF:wide_mtp] lm_head                      3.372     0.275   8.82%      3.2   1037.53     160.2",
+          "[B70_PROF:wide_mtp] gdn_qkv_gate                 2.868     0.234   7.50%     97.5     29.42     140.4",
+          "[B70_PROF:wide_mtp] gdn_step                     2.665     0.218   6.97%    120.0     22.21     583.2",
+          "[B70_PROF:wide_mtp] hc_up                        2.182     0.178   5.71%    456.6      4.78      82.7",
+          "[B70_PROF:wide_mtp] hc_down_inject               1.880     0.153   4.92%    263.2      7.14      97.5",
+          "[B70_PROF:wide_mtp] gdn_out                      1.258     0.103   3.29%     97.5     12.91     106.4",
+          "[B70_PROF:wide_mtp] shexp_down                   1.087     0.089   2.84%    226.7      4.80      20.8",
+          "[B70_PROF:wide_mtp] df2_trunk                    1.063     0.087   2.78%    123.0      8.64       0.0",
+          "[B70_PROF:wide_mtp] shexp_gate_up                1.002     0.082   2.62%    130.0      7.71      44.6",
+          "[B70_PROF:wide_mtp] qsa_qkv                      0.932     0.076   2.44%     32.5     28.69     107.9",
+          "[B70_PROF:wide_mtp] df2_lm_head                  0.887     0.072   2.32%      9.3     95.00     100.9",
+          "[B70_PROF:wide_mtp] moe_router                   0.784     0.064   2.05%    170.0      4.61      54.6",
+          "[B70_PROF:wide_mtp] gdn_beta_alpha               0.513     0.042   1.34%     97.5      5.26       8.2",
+          "[B70_PROF:wide_mtp] qsa_gate_out                 0.438     0.036   1.15%     42.5     10.31     127.2",
+          "[B70_PROF:wide_mtp] ple_key_val                  0.410     0.033   1.07%      6.5     63.07     102.3",
+          "[B70_PROF:wide_mtp] qsa_attn                     0.410     0.033   1.07%     80.0      5.12      32.9",
+          "[B70_PROF:wide_mtp] qsa_rope_kv                  0.280     0.023   0.73%     40.0      6.99      57.9",
+          "[B70_PROF:wide_mtp] df2_inject                   0.273     0.022   0.71%     27.9      9.79       0.0",
+          "[B70_PROF:wide_mtp] hc_combine                   0.265     0.022   0.69%     80.0      3.31     720.2",
+          "[B70_PROF:wide_mtp] df2_topk                     0.115     0.009   0.30%      2.0     57.27       0.0",
+          "[B70_PROF:wide_mtp] argmax                       0.085     0.007   0.22%      3.0     28.21     265.0",
+          "[B70_PROF:wide_mtp] df2_select                   0.056     0.005   0.15%      6.8      8.29       0.0",
+          "[B70_PROF:wide_mtp] ple_conv_add                 0.044     0.004   0.11%      4.0     10.90     373.3",
+          "[B70_PROF:wide_mtp] ple_host_gather              0.015     0.001   0.04%      1.0     14.79      12.5",
+          "[B70_PROF:wide_mtp] embed_init                   0.014     0.001   0.04%      3.0      4.55      74.5",
+          "[B70_PROF:wide_mtp] ple_gate_norm                0.013     0.001   0.03%      1.0     13.12     225.7",
+          "[B70_PROF:wide_mtp] hc_norm                      0.005     0.000   0.01%      3.0      1.75     864.2",
+          "[B70_PROF:wide_mtp:host] host_bucket                ms/step    ms/tok call/stp   us/call",
+          "[B70_PROF:wide_mtp:host] df2_verify                  35.477     2.896      1.0  35476.99",
+          "[B70_PROF:wide_mtp:host] df2_draft                    2.404     0.196      1.0   2404.10",
+          "[B70_PROF:wide_mtp:host] ple_host_gather              0.754     0.062      1.0    753.88",
+          "[B70_PROF:wide_mtp:host] df2_commit                   0.363     0.030      1.0    362.94",
+          "[B70_PROF:wide_mtp:host] ple_anchor_wait              0.016     0.001      1.0     15.87",
+          "[B70_PROF:wide_mtp:host] argmax_wait                  0.000     0.000      1.0      0.37",
+          "[B70_PROF:wide_mtp:host] wide_vmm_hit                 0.000     0.000      1.0      0.07",
+          "[B70_PROF:wide_mtp:gaps] Top GPU idle gaps between consecutive events:",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> embed_init                        0.288 ms/step (  1.0/step,  288.14 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> df2_select                        0.017 ms/step (  2.1/step,    8.31 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   qsa_attn -> qsa_gate_out                        0.013 ms/step (  0.8/step,   15.75 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> argmax                                0.009 ms/step (  1.0/step,    9.01 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_combine -> ple_host_gather                   0.008 ms/step (  1.0/step,    8.21 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   ple_host_gather -> ple_key_val                  0.007 ms/step (  1.0/step,    7.48 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> df2_inject                            0.007 ms/step (  1.0/step,    7.42 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> gdn_qkv_gate                           0.007 ms/step (  5.6/step,    1.21 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   embed_init -> embed_init                        0.006 ms/step (  1.3/step,    4.79 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> hc_up                                  0.006 ms/step (  6.1/step,    0.93 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   df2_inject -> df2_inject                        0.005 ms/step (  1.9/step,    2.73 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_norm -> hc_down_inject                       0.003 ms/step (  1.0/step,    2.97 us avg)"
+        ]
+      }
+    },
+    "elapsed_s": 582.7
+  },
+  "card0_b70_mtp_shortlist_0": {
+    "parity": {
+      "xeb_wide_s8_df2_fullhead": {
+        "exact": true,
+        "steps": 6
+      }
+    },
+    "abba": {
+      "xeb_c4_bal_q8_fullhead": {
+        "n_slots": 4,
+        "off_ms": 38.28,
+        "on_ms": 38.2825,
+        "off_p95_ms": 49.475,
+        "on_p95_ms": 47.435,
+        "step_speedup": 0.9999346960099262,
+        "off_tps": 318.09306080391,
+        "on_tps": 319.5018773937874,
+        "tps_speedup": 1.0044289447443995,
+        "off_acc": 3.109375,
+        "on_acc": 3.109375,
+        "vram_on": "23.89 GiB",
+        "off_runs_ms": [
+          38.205,
+          38.355000000000004
+        ],
+        "on_runs_ms": [
+          38.225,
+          38.34
+        ],
+        "same_first_row": true
+      },
+      "xeb_c8_bal_q8_fullhead": {
+        "n_slots": 8,
+        "off_ms": 72.73249999999999,
+        "on_ms": 72.64,
+        "off_p95_ms": 90.42,
+        "on_p95_ms": 90.265,
+        "step_speedup": 1.0012734030837003,
+        "off_tps": 336.5397933229914,
+        "on_tps": 336.6294221477433,
+        "tps_speedup": 1.0002663245967645,
+        "off_acc": 3.109375,
+        "on_acc": 3.109375,
+        "vram_on": "23.89 GiB",
+        "off_runs_ms": [
+          72.61,
+          72.85499999999999
+        ],
+        "on_runs_ms": [
+          72.5,
+          72.78
+        ],
+        "same_first_row": true
+      }
+    },
+    "prof": {
+      "xeb_c8_fh_0": {
+        "med_step_ms": 91.465,
+        "agg_tps": 250.27340792462354,
+        "lines": [
+          "[B70_PROF:wide_mtp] steps=12 tokens=292 (24.33 tok/step) | wall=75.504 ms/step (3.103 ms/tok) | gpu_span=75.104 ms/step | gpu_busy=74.281 ms/step (98.9% of span) | span-busy=0.823 ms/step (tp_sync=0.009 + idle_gaps=0.814) | host_outside_gpu=0.400 ms/step | launches=3984.4/step",
+          "[B70_PROF:wide_mtp] bucket                     ms/step    ms/tok   %wall lnch/stp   us/lnch      GB/s",
+          "[B70_PROF:wide_mtp] moe_gate_up                 16.931     0.696  22.42%     40.0    423.26     676.3",
+          "[B70_PROF:wide_mtp] moe_down                     9.705     0.399  12.85%     40.0    242.63     596.4",
+          "[B70_PROF:wide_mtp] gdn_step                     6.178     0.254   8.18%    240.0     25.74     501.3",
+          "[B70_PROF:wide_mtp] lm_head                      6.125     0.252   8.11%      5.8   1050.00      88.2",
+          "[B70_PROF:wide_mtp] gdn_qkv_gate                 5.744     0.236   7.61%    175.0     32.82      70.1",
+          "[B70_PROF:wide_mtp] df2_lm_head                  5.281     0.217   6.99%     18.7    282.92      77.0",
+          "[B70_PROF:wide_mtp] hc_up                        3.874     0.159   5.13%    925.8      4.18      46.6",
+          "[B70_PROF:wide_mtp] hc_down_inject               3.307     0.136   4.38%    472.5      7.00      55.4",
+          "[B70_PROF:wide_mtp] gdn_out                      2.479     0.102   3.28%    175.0     14.16      54.0",
+          "[B70_PROF:wide_mtp] shexp_down                   2.050     0.084   2.72%    446.7      4.59      11.0",
+          "[B70_PROF:wide_mtp] qsa_qkv                      1.842     0.076   2.44%     58.3     31.57      54.6",
+          "[B70_PROF:wide_mtp] df2_trunk                    1.829     0.075   2.42%    227.2      8.05       0.0",
+          "[B70_PROF:wide_mtp] shexp_gate_up                1.787     0.073   2.37%    233.3      7.66      25.0",
+          "[B70_PROF:wide_mtp] moe_router                   1.266     0.052   1.68%    273.3      4.63      34.6",
+          "[B70_PROF:wide_mtp] gdn_beta_alpha               0.940     0.039   1.25%    175.0      5.37       4.4",
+          "[B70_PROF:wide_mtp] qsa_gate_out                 0.805     0.033   1.07%     68.3     11.79      82.9",
+          "[B70_PROF:wide_mtp] qsa_attn                     0.780     0.032   1.03%    160.0      4.87      34.4",
+          "[B70_PROF:wide_mtp] ple_key_val                  0.752     0.031   1.00%     11.7     64.49      55.7",
+          "[B70_PROF:wide_mtp] df2_inject                   0.655     0.027   0.87%     45.5     14.40       0.0",
+          "[B70_PROF:wide_mtp] hc_combine                   0.541     0.022   0.72%     80.0      6.76     703.2",
+          "[B70_PROF:wide_mtp] qsa_rope_kv                  0.525     0.022   0.69%     80.0      6.56      61.5",
+          "[B70_PROF:wide_mtp] df2_topk                     0.499     0.021   0.66%      3.0    166.45       0.0",
+          "[B70_PROF:wide_mtp] argmax                       0.156     0.006   0.21%      3.0     51.89     287.2",
+          "[B70_PROF:wide_mtp] ple_conv_add                 0.090     0.004   0.12%      8.0     11.24     360.8",
+          "[B70_PROF:wide_mtp] df2_select                   0.085     0.003   0.11%     10.2      8.30       0.0",
+          "[B70_PROF:wide_mtp] ple_host_gather              0.024     0.001   0.03%      1.0     24.31      15.2",
+          "[B70_PROF:wide_mtp] embed_init                   0.016     0.001   0.02%      3.0      5.29     127.7",
+          "[B70_PROF:wide_mtp] ple_gate_norm                0.015     0.001   0.02%      1.0     15.14     389.6",
+          "[B70_PROF:wide_mtp] hc_norm                      0.008     0.000   0.01%      3.0      2.64    1131.2",
+          "[B70_PROF:wide_mtp:host] host_bucket                ms/step    ms/tok call/stp   us/call",
+          "[B70_PROF:wide_mtp:host] df2_verify                  66.681     2.740      1.0  66680.62",
+          "[B70_PROF:wide_mtp:host] df2_draft                    8.021     0.330      1.0   8021.15",
+          "[B70_PROF:wide_mtp:host] ple_host_gather              1.519     0.062      1.0   1519.41",
+          "[B70_PROF:wide_mtp:host] df2_commit                   0.801     0.033      1.0    800.88",
+          "[B70_PROF:wide_mtp:host] ple_anchor_wait              0.018     0.001      1.0     17.93",
+          "[B70_PROF:wide_mtp:host] argmax_wait                  0.000     0.000      1.0      0.25",
+          "[B70_PROF:wide_mtp:host] wide_vmm_hit                 0.000     0.000      1.0      0.07",
+          "[B70_PROF:wide_mtp:gaps] Top GPU idle gaps between consecutive events:",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> embed_init                        0.156 ms/step (  1.0/step,  155.96 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_down_inject -> hc_up                         0.025 ms/step (  1.7/step,   14.88 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> df2_select                        0.017 ms/step (  2.0/step,    8.27 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   qsa_attn -> qsa_gate_out                        0.012 ms/step (  0.5/step,   24.79 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> gdn_qkv_gate                           0.010 ms/step (  5.8/step,    1.80 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> hc_up                                  0.010 ms/step (  7.3/step,    1.43 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> argmax                                0.009 ms/step (  1.0/step,    8.60 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_combine -> ple_host_gather                   0.008 ms/step (  1.0/step,    8.18 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   ple_host_gather -> ple_key_val                  0.007 ms/step (  1.0/step,    6.93 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> df2_inject                            0.006 ms/step (  1.0/step,    6.46 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   embed_init -> embed_init                        0.005 ms/step (  1.2/step,    4.68 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   df2_inject -> df2_inject                        0.003 ms/step (  1.6/step,    2.04 us avg)"
+        ]
+      },
+      "xeb_c8_fh_1": {
+        "med_step_ms": 91.65,
+        "agg_tps": 249.84253621667017,
+        "lines": [
+          "[B70_PROF:wide_mtp] steps=12 tokens=292 (24.33 tok/step) | wall=75.576 ms/step (3.106 ms/tok) | gpu_span=75.176 ms/step | gpu_busy=74.354 ms/step (98.9% of span) | span-busy=0.823 ms/step (tp_sync=0.009 + idle_gaps=0.814) | host_outside_gpu=0.399 ms/step | launches=3984.4/step",
+          "[B70_PROF:wide_mtp] bucket                     ms/step    ms/tok   %wall lnch/stp   us/lnch      GB/s",
+          "[B70_PROF:wide_mtp] moe_gate_up                 16.918     0.695  22.39%     40.0    422.95     676.8",
+          "[B70_PROF:wide_mtp] moe_down                     9.709     0.399  12.85%     40.0    242.73     596.2",
+          "[B70_PROF:wide_mtp] gdn_step                     6.181     0.254   8.18%    240.0     25.75     501.0",
+          "[B70_PROF:wide_mtp] lm_head                      6.138     0.252   8.12%      5.8   1052.28      88.0",
+          "[B70_PROF:wide_mtp] gdn_qkv_gate                 5.750     0.236   7.61%    175.0     32.86      70.0",
+          "[B70_PROF:wide_mtp] df2_lm_head                  5.293     0.218   7.00%     18.7    283.58      76.8",
+          "[B70_PROF:wide_mtp] hc_up                        3.871     0.159   5.12%    925.8      4.18      46.6",
+          "[B70_PROF:wide_mtp] hc_down_inject               3.318     0.136   4.39%    472.5      7.02      55.2",
+          "[B70_PROF:wide_mtp] gdn_out                      2.482     0.102   3.28%    175.0     14.18      54.0",
+          "[B70_PROF:wide_mtp] shexp_down                   2.058     0.085   2.72%    446.7      4.61      11.0",
+          "[B70_PROF:wide_mtp] qsa_qkv                      1.859     0.076   2.46%     58.3     31.86      54.1",
+          "[B70_PROF:wide_mtp] df2_trunk                    1.818     0.075   2.41%    227.2      8.00       0.0",
+          "[B70_PROF:wide_mtp] shexp_gate_up                1.789     0.074   2.37%    233.3      7.67      25.0",
+          "[B70_PROF:wide_mtp] moe_router                   1.269     0.052   1.68%    273.3      4.64      34.5",
+          "[B70_PROF:wide_mtp] gdn_beta_alpha               0.943     0.039   1.25%    175.0      5.39       4.4",
+          "[B70_PROF:wide_mtp] qsa_gate_out                 0.807     0.033   1.07%     68.3     11.81      82.8",
+          "[B70_PROF:wide_mtp] qsa_attn                     0.780     0.032   1.03%    160.0      4.87      34.4",
+          "[B70_PROF:wide_mtp] ple_key_val                  0.756     0.031   1.00%     11.7     64.78      55.5",
+          "[B70_PROF:wide_mtp] df2_inject                   0.654     0.027   0.86%     45.5     14.37       0.0",
+          "[B70_PROF:wide_mtp] hc_combine                   0.544     0.022   0.72%     80.0      6.80     699.3",
+          "[B70_PROF:wide_mtp] qsa_rope_kv                  0.529     0.022   0.70%     80.0      6.62      60.9",
+          "[B70_PROF:wide_mtp] df2_topk                     0.506     0.021   0.67%      3.0    168.56       0.0",
+          "[B70_PROF:wide_mtp] argmax                       0.156     0.006   0.21%      3.0     51.91     287.0",
+          "[B70_PROF:wide_mtp] ple_conv_add                 0.090     0.004   0.12%      8.0     11.24     360.7",
+          "[B70_PROF:wide_mtp] df2_select                   0.079     0.003   0.11%     10.2      7.75       0.0",
+          "[B70_PROF:wide_mtp] ple_host_gather              0.025     0.001   0.03%      1.0     24.56      15.0",
+          "[B70_PROF:wide_mtp] embed_init                   0.016     0.001   0.02%      3.0      5.37     125.8",
+          "[B70_PROF:wide_mtp] ple_gate_norm                0.015     0.001   0.02%      1.0     15.09     391.0",
+          "[B70_PROF:wide_mtp] hc_norm                      0.008     0.000   0.01%      3.0      2.66    1121.4",
+          "[B70_PROF:wide_mtp:host] host_bucket                ms/step    ms/tok call/stp   us/call",
+          "[B70_PROF:wide_mtp:host] df2_verify                  66.751     2.743      1.0  66750.74",
+          "[B70_PROF:wide_mtp:host] df2_draft                    8.023     0.330      1.0   8023.24",
+          "[B70_PROF:wide_mtp:host] ple_host_gather              1.507     0.062      1.0   1507.43",
+          "[B70_PROF:wide_mtp:host] df2_commit                   0.800     0.033      1.0    800.42",
+          "[B70_PROF:wide_mtp:host] ple_anchor_wait              0.021     0.001      1.0     21.05",
+          "[B70_PROF:wide_mtp:host] argmax_wait                  0.000     0.000      1.0      0.37",
+          "[B70_PROF:wide_mtp:host] wide_vmm_hit                 0.000     0.000      1.0      0.08",
+          "[B70_PROF:wide_mtp:gaps] Top GPU idle gaps between consecutive events:",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> embed_init                        0.160 ms/step (  1.0/step,  160.35 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_down_inject -> hc_up                         0.023 ms/step (  1.7/step,   13.73 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   df2_select -> df2_select                        0.017 ms/step (  2.0/step,    8.57 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   qsa_attn -> qsa_gate_out                        0.012 ms/step (  0.5/step,   24.36 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> argmax                                0.009 ms/step (  1.1/step,    8.19 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> gdn_qkv_gate                           0.009 ms/step (  5.8/step,    1.54 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_combine -> ple_host_gather                   0.008 ms/step (  1.0/step,    8.22 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   ple_host_gather -> ple_key_val                  0.008 ms/step (  1.0/step,    7.58 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   argmax -> df2_inject                            0.007 ms/step (  1.0/step,    6.99 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   hc_up -> hc_up                                  0.007 ms/step (  7.1/step,    0.92 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   embed_init -> embed_init                        0.006 ms/step (  1.2/step,    4.97 us avg)",
+          "[B70_PROF:wide_mtp:gaps]   moe_router -> moe_router                        0.004 ms/step (  3.3/step,    1.30 us avg)"
+        ]
+      }
+    },
+    "elapsed_s": 174.4
+  },
+  "card0_cjk_widened_q8p": {
+    "cjk_c8_0": {
+      "med_step_ms": 104.50999999999999,
+      "agg_tps": 253.31516628605422,
+      "acc": 3.3,
+      "first_row": [
+        [
+          96402
+        ],
+        [
+          351
+        ],
+        [
+          27792
+        ],
+        [
+          10838
+        ],
+        [
+          96402
+        ],
+        [
+          351
+        ],
+        [
+          27792
+        ],
+        [
+          10838
+        ]
+      ],
+      "widen": [
+        "[b70_engine] DFlash-2 wide interval: steps=96 drafted=478 accepted=210 emitted=306 AL=3.188 accept=0.439 avg_drafted=4.979 slot_accept=[0.73,0.56,0.44,0.29,0.28,0.09,0.00] | session steps=96 AL=3.188 | mtp_shortlist passes=0 widened_passes=96"
+      ],
+      "lines": [
+        "[B70_PROF:wide_mtp] steps=12 tokens=306 (25.50 tok/step) | wall=81.061 ms/step (3.179 ms/tok) | gpu_span=80.581 ms/step | gpu_busy=78.741 ms/step (97.7% of span) | span-busy=1.839 ms/step (tp_sync=0.009 + idle_gaps=1.830) | host_outside_gpu=0.481 ms/step | launches=4158.2/step",
+        "[B70_PROF:wide_mtp] bucket                     ms/step    ms/tok   %wall lnch/stp   us/lnch      GB/s",
+        "[B70_PROF:wide_mtp] moe_gate_up                 16.341     0.641  20.16%     40.0    408.52     700.7",
+        "[B70_PROF:wide_mtp] moe_down                     9.786     0.384  12.07%     40.0    244.65     591.5",
+        "[B70_PROF:wide_mtp] df2_lm_head                  7.051     0.277   8.70%      6.6   1071.01     153.3",
+        "[B70_PROF:wide_mtp] gdn_step                     6.601     0.259   8.14%    240.0     27.50     498.6",
+        "[B70_PROF:wide_mtp] lm_head                      6.532     0.256   8.06%      6.2   1045.08      82.7",
+        "[B70_PROF:wide_mtp] gdn_qkv_gate                 6.201     0.243   7.65%    187.5     33.07      64.9",
+        "[B70_PROF:wide_mtp] hc_up                        4.140     0.162   5.11%    979.6      4.23      43.6",
+        "[B70_PROF:wide_mtp] hc_down_inject               3.801     0.149   4.69%    506.2      7.51      48.2",
+        "[B70_PROF:wide_mtp] gdn_out                      2.664     0.104   3.29%    187.5     14.21      50.3",
+        "[B70_PROF:wide_mtp] shexp_down                   2.179     0.085   2.69%    480.0      4.54      10.4",
+        "[B70_PROF:wide_mtp] qsa_qkv                      1.984     0.078   2.45%     62.5     31.74      50.7",
+        "[B70_PROF:wide_mtp] shexp_gate_up                1.936     0.076   2.39%    250.0      7.74      23.1",
+        "[B70_PROF:wide_mtp] df2_trunk                    1.887     0.074   2.33%    209.2      9.02       0.0",
+        "[B70_PROF:wide_mtp] moe_router                   1.361     0.053   1.68%    290.0      4.69      32.2",
+        "[B70_PROF:wide_mtp] gdn_beta_alpha               1.037     0.041   1.28%    187.5      5.53       4.0",
+        "[B70_PROF:wide_mtp] ple_key_val                  0.869     0.034   1.07%     12.5     69.49      48.3",
+        "[B70_PROF:wide_mtp] qsa_gate_out                 0.863     0.034   1.06%     72.5     11.90      79.0",
+        "[B70_PROF:wide_mtp] qsa_attn                     0.821     0.032   1.01%    160.0      5.13      38.8",
+        "[B70_PROF:wide_mtp] df2_topk                     0.612     0.024   0.76%      4.0    153.09       0.0",
+        "[B70_PROF:wide_mtp] df2_inject                   0.567     0.022   0.70%     46.5     12.19       0.0",
+        "[B70_PROF:wide_mtp] hc_combine                   0.553     0.022   0.68%     80.0      6.92     730.6",
+        "[B70_PROF:wide_mtp] qsa_rope_kv                  0.519     0.020   0.64%     80.0      6.49      66.0",
+        "[B70_PROF:wide_mtp] argmax                       0.165     0.006   0.20%      3.0     54.94     288.3",
+        "[B70_PROF:wide_mtp] df2_select                   0.108     0.004   0.13%     10.8      9.98       0.0",
+        "[B70_PROF:wide_mtp] ple_conv_add                 0.102     0.004   0.13%      8.0     12.74     338.3",
+        "[B70_PROF:wide_mtp] ple_host_gather              0.025     0.001   0.03%      1.0     25.04      15.6",
+        "[B70_PROF:wide_mtp] embed_init                   0.017     0.001   0.02%      3.0      5.83     123.3",
+        "[B70_PROF:wide_mtp] ple_gate_norm                0.017     0.001   0.02%      1.0     16.91     370.8",
+        "[B70_PROF:wide_mtp] hc_norm                      0.010     0.000   0.01%      3.0      3.45     919.1",
+        "[B70_PROF:wide_mtp:host] host_bucket                ms/step    ms/tok call/stp   us/call",
+        "[B70_PROF:wide_mtp:host] df2_verify                  70.283     2.756      1.0  70283.13",
+        "[B70_PROF:wide_mtp:host] df2_draft                   10.055     0.394      1.0  10055.25",
+        "[B70_PROF:wide_mtp:host] ple_host_gather              2.688     0.105      1.0   2688.38",
+        "[B70_PROF:wide_mtp:host] df2_commit                   0.721     0.028      1.0    721.28",
+        "[B70_PROF:wide_mtp:host] ple_anchor_wait              0.017     0.001      1.0     16.56",
+        "[B70_PROF:wide_mtp:host] argmax_wait                  0.000     0.000      1.0      0.39",
+        "[B70_PROF:wide_mtp:host] wide_vmm_hit                 0.000     0.000      1.0      0.07",
+        "[B70_PROF:wide_mtp:gaps] Top GPU idle gaps between consecutive events:",
+        "[B70_PROF:wide_mtp:gaps]   hc_combine -> ple_host_gather                   1.112 ms/step (  1.0/step, 1111.77 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   df2_select -> embed_init                        0.049 ms/step (  1.0/step,   49.16 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   df2_select -> df2_select                        0.018 ms/step (  2.0/step,    8.83 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   qsa_attn -> qsa_gate_out                        0.012 ms/step (  0.6/step,   21.18 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   hc_down_inject -> hc_up                         0.012 ms/step (  1.1/step,   10.93 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   embed_init -> embed_init                        0.009 ms/step (  1.2/step,    7.19 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   hc_up -> gdn_qkv_gate                           0.009 ms/step (  5.6/step,    1.56 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   argmax -> argmax                                0.009 ms/step (  1.0/step,    8.65 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   hc_up -> hc_up                                  0.008 ms/step (  8.3/step,    1.01 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   ple_host_gather -> ple_key_val                  0.007 ms/step (  1.0/step,    7.30 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   argmax -> df2_inject                            0.007 ms/step (  1.0/step,    6.98 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   shexp_down -> shexp_down                        0.006 ms/step (  5.0/step,    1.19 us avg)"
+      ]
+    },
+    "cjk_c8_1": {
+      "med_step_ms": 100.03999999999999,
+      "agg_tps": 264.25103848656227,
+      "acc": 3.3,
+      "first_row": [
+        [
+          96402
+        ],
+        [
+          351
+        ],
+        [
+          27792
+        ],
+        [
+          10838
+        ],
+        [
+          96402
+        ],
+        [
+          351
+        ],
+        [
+          27792
+        ],
+        [
+          10838
+        ]
+      ],
+      "widen": [
+        "[b70_engine] DFlash-2 wide interval: steps=96 drafted=478 accepted=210 emitted=306 AL=3.188 accept=0.439 avg_drafted=4.979 slot_accept=[0.73,0.56,0.44,0.29,0.28,0.09,0.00] | session steps=96 AL=3.188 | mtp_shortlist passes=0 widened_passes=96"
+      ],
+      "lines": [
+        "[B70_PROF:wide_mtp] steps=12 tokens=306 (25.50 tok/step) | wall=76.719 ms/step (3.009 ms/tok) | gpu_span=76.316 ms/step | gpu_busy=75.579 ms/step (99.0% of span) | span-busy=0.737 ms/step (tp_sync=0.009 + idle_gaps=0.728) | host_outside_gpu=0.403 ms/step | launches=4153.7/step",
+        "[B70_PROF:wide_mtp] bucket                     ms/step    ms/tok   %wall lnch/stp   us/lnch      GB/s",
+        "[B70_PROF:wide_mtp] moe_gate_up                 16.352     0.641  21.31%     40.0    408.81     700.2",
+        "[B70_PROF:wide_mtp] moe_down                     9.811     0.385  12.79%     40.0    245.27     590.0",
+        "[B70_PROF:wide_mtp] gdn_step                     6.585     0.258   8.58%    240.0     27.44     499.9",
+        "[B70_PROF:wide_mtp] lm_head                      6.551     0.257   8.54%      6.2   1048.10      82.5",
+        "[B70_PROF:wide_mtp] gdn_qkv_gate                 6.262     0.246   8.16%    187.5     33.40      64.3",
+        "[B70_PROF:wide_mtp] hc_up                        4.142     0.162   5.40%    979.6      4.23      43.6",
+        "[B70_PROF:wide_mtp] hc_down_inject               3.805     0.149   4.96%    506.2      7.52      48.2",
+        "[B70_PROF:wide_mtp] df2_lm_head                  3.755     0.147   4.89%      2.0   1877.57     287.8",
+        "[B70_PROF:wide_mtp] gdn_out                      2.667     0.105   3.48%    187.5     14.23      50.2",
+        "[B70_PROF:wide_mtp] shexp_down                   2.163     0.085   2.82%    480.0      4.51      10.5",
+        "[B70_PROF:wide_mtp] qsa_qkv                      1.995     0.078   2.60%     62.5     31.92      50.4",
+        "[B70_PROF:wide_mtp] shexp_gate_up                1.975     0.077   2.57%    250.0      7.90      22.6",
+        "[B70_PROF:wide_mtp] df2_trunk                    1.893     0.074   2.47%    209.2      9.05       0.0",
+        "[B70_PROF:wide_mtp] moe_router                   1.368     0.054   1.78%    290.0      4.72      32.1",
+        "[B70_PROF:wide_mtp] gdn_beta_alpha               1.045     0.041   1.36%    187.5      5.57       4.0",
+        "[B70_PROF:wide_mtp] qsa_gate_out                 0.864     0.034   1.13%     72.5     11.92      78.8",
+        "[B70_PROF:wide_mtp] ple_key_val                  0.861     0.034   1.12%     12.5     68.91      48.7",
+        "[B70_PROF:wide_mtp] qsa_attn                     0.819     0.032   1.07%    160.0      5.12      38.9",
+        "[B70_PROF:wide_mtp] df2_topk                     0.606     0.024   0.79%      4.0    151.52       0.0",
+        "[B70_PROF:wide_mtp] df2_inject                   0.570     0.022   0.74%     46.5     12.25       0.0",
+        "[B70_PROF:wide_mtp] hc_combine                   0.558     0.022   0.73%     80.0      6.98     724.6",
+        "[B70_PROF:wide_mtp] qsa_rope_kv                  0.518     0.020   0.67%     80.0      6.47      66.2",
+        "[B70_PROF:wide_mtp] argmax                       0.165     0.006   0.22%      3.0     55.09     287.5",
+        "[B70_PROF:wide_mtp] ple_conv_add                 0.101     0.004   0.13%      8.0     12.57     342.8",
+        "[B70_PROF:wide_mtp] df2_select                   0.086     0.003   0.11%     10.8      7.90       0.0",
+        "[B70_PROF:wide_mtp] ple_host_gather              0.025     0.001   0.03%      1.0     25.07      15.6",
+        "[B70_PROF:wide_mtp] embed_init                   0.017     0.001   0.02%      3.0      5.80     123.8",
+        "[B70_PROF:wide_mtp] ple_gate_norm                0.017     0.001   0.02%      1.0     16.63     377.0",
+        "[B70_PROF:wide_mtp] hc_norm                      0.012     0.000   0.02%      3.0      4.14     764.5",
+        "[B70_PROF:wide_mtp:host] host_bucket                ms/step    ms/tok call/stp   us/call",
+        "[B70_PROF:wide_mtp:host] df2_verify                  69.336     2.719      1.0  69336.31",
+        "[B70_PROF:wide_mtp:host] df2_draft                    6.657     0.261      1.0   6656.61",
+        "[B70_PROF:wide_mtp:host] ple_host_gather              1.578     0.062      1.0   1577.74",
+        "[B70_PROF:wide_mtp:host] df2_commit                   0.725     0.028      1.0    725.06",
+        "[B70_PROF:wide_mtp:host] ple_anchor_wait              0.016     0.001      1.0     16.18",
+        "[B70_PROF:wide_mtp:host] argmax_wait                  0.000     0.000      1.0      0.28",
+        "[B70_PROF:wide_mtp:host] wide_vmm_hit                 0.000     0.000      1.0      0.07",
+        "[B70_PROF:wide_mtp:gaps] Top GPU idle gaps between consecutive events:",
+        "[B70_PROF:wide_mtp:gaps]   df2_select -> embed_init                        0.047 ms/step (  1.0/step,   46.65 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   hc_down_inject -> hc_up                         0.020 ms/step (  1.2/step,   17.37 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   df2_select -> df2_select                        0.017 ms/step (  2.0/step,    8.35 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   qsa_attn -> qsa_gate_out                        0.011 ms/step (  0.3/step,   33.20 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   argmax -> argmax                                0.009 ms/step (  1.0/step,    8.91 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   hc_up -> gdn_qkv_gate                           0.008 ms/step (  5.2/step,    1.60 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   hc_up -> hc_up                                  0.008 ms/step (  6.2/step,    1.33 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   hc_combine -> ple_host_gather                   0.008 ms/step (  1.0/step,    8.20 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   ple_host_gather -> ple_key_val                  0.007 ms/step (  1.0/step,    7.00 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   argmax -> df2_inject                            0.007 ms/step (  1.0/step,    6.91 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   df2_inject -> df2_inject                        0.006 ms/step (  1.8/step,    3.52 us avg)",
+        "[B70_PROF:wide_mtp:gaps]   embed_init -> embed_init                        0.005 ms/step (  1.1/step,    4.77 us avg)"
+      ]
+    },
+    "same_first_row": true,
+    "same_all_rows": true
+  },
+  "pr_reviews": {
+    "629": "clean & conflict-free; cherry-pick in Wave-27C",
+    "617": "clean & conflict-free (8/8 tests OK on main); cherry-pick in Wave-27C"
+  },
+  "http_6x1_note": "Skipped redundant slots=32 6x1 HTTP run (qwen4_graph.hpp untouched; slots=32 does not run DF2).",
+  "faults_since": "2026-12-23 17:23:51",
+  "total_new_gpu_faults": 0
+}
