@@ -48,6 +48,35 @@ git --git-dir=arcane-source.git archive -o host-checks.zip main cli docs/windows
 Expand-Archive -LiteralPath .\host-checks.zip -DestinationPath .
 ```
 
+### Working on the source with Git
+
+For contributions, create a sparse working copy instead of extracting ZIPs.
+This retains Git metadata and intentionally leaves the nested archival trees
+outside the working directory. Run in a new, empty folder:
+
+```powershell
+git init
+git remote add origin https://github.com/steveseguin/b70-optimization-lab.git
+git config remote.origin.promisor true
+git config remote.origin.partialclonefilter blob:none
+git fetch --no-tags --depth=1 --filter=blob:none origin main
+git sparse-checkout init --cone
+git sparse-checkout set arcane cli docs tools
+git checkout --detach FETCH_HEAD
+git status --short
+```
+
+The two Git configuration entries are local to this new repository. Replace
+`main` with a specific commit in the fetch command if reproducing a result.
+Create a local branch before editing (for example, `git switch -c my-change`).
+Do not expand the sparse checkout to the whole archive on Windows while #604
+is unresolved. This restricted checkout is not a full lab checkout.
+
+On [Wave26I's exact Windows runner check](https://github.com/steveseguin/b70-optimization-lab/actions/runs/51229298473/job/158238369356)
+the selected directories and root files materialized cleanly without
+long-path settings changes; 19 Windows Python serving smoke tests passed.
+This does not establish a Windows compiler build or native GPU inference.
+
 ## 2. Check the Windows host
 
 | Prerequisite | Required setup |
