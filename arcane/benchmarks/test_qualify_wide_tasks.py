@@ -147,6 +147,56 @@ class ExactEvidence(unittest.TestCase):
             q.compare(runs, self.args(mock=True), True)
 
 
+class NativeTraceEvidence(unittest.TestCase):
+    def fixture(self):
+        run = {"rows": [{"key": "x", "text": "answer"}, {"key": "y", "text": "other"}]}
+        x = dict(key="x", input_ids_sha256=q.digest([1]), output_ids=[7], replica=0)
+        y = dict(key="y", input_ids_sha256=q.digest([2]), output_ids=[8], replica=1)
+        records = [{"pid": 5, "card": "2"}, {"pid": 6, "card": "4"}, y, x,
+                   {"native": {"card": "2", "prefix": {}}},
+                   {"native": {"card": "4", "prefix": {}}}]
+        return run, records
+
+    def test_complete_receipts_join_independent_of_http_completion_order(self):
+        run, records = self.fixture()
+        q.attach_native_evidence(records, run, ["2", "4"])
+        self.assertEqual([row["output_ids"] for row in run["rows"]], [[7], [8]])
+        self.assertEqual([row["text"] for row in run["rows"]], ["answer", "other"])
+        self.assertEqual([p["card"] for p in run["native"]], ["2", "4"])
+
+    def test_duplicate_request_receipt_cannot_overwrite_output(self):
+        run, records = self.fixture()
+        records.insert(4, dict(records[3], output_ids=[999]))
+        with self.assertRaisesRegex(RuntimeError, "duplicate native request"):
+            q.attach_native_evidence(records, run, ["2", "4"])
+        self.assertNotIn("output_ids", run["rows"][0])
+
+    def test_unexpected_or_missing_native_request_receipt(self):
+        for mutation in ("extra", "missing"):
+            with self.subTest(mutation=mutation):
+                run, records = self.fixture()
+                if mutation == "extra":
+                    records.insert(4, dict(records[3], key="z"))
+                else:
+                    records.pop(3)
+                with self.assertRaisesRegex(RuntimeError, "missing or unexpected"):
+                    q.attach_native_evidence(records, run, ["2", "4"])
+
+    def test_duplicate_native_card_does_not_mask_missing_replica(self):
+        run, records = self.fixture()
+        records[-1] = {"native": {"card": "2"}}
+        with self.assertRaisesRegex(RuntimeError, "diagnostic topology"):
+            q.attach_native_evidence(records, run, ["2", "4"])
+
+    def test_native_record_cannot_overwrite_http_fields_or_invent_replica(self):
+        for field, value in (("text", "forged"), ("replica", 2), ("replica", True)):
+            with self.subTest(field=field, value=value):
+                run, records = self.fixture()
+                records[3][field] = value
+                with self.assertRaisesRegex(RuntimeError, "invalid native request receipt"):
+                    q.attach_native_evidence(records, run, ["2", "4"])
+
+
 class Statistics(unittest.TestCase):
     def test_intervals_and_exact(self):
         self.assertEqual(q.mcnemar(0, 0), 1)

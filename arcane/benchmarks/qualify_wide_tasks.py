@@ -651,6 +651,35 @@ def check_health(h, args, run, log):
                 raise RuntimeError(f"health {key}={h.get(key)!r}, expected {value!r}")
 
 
+def attach_native_evidence(records, run, cards):
+    """Join exactly one native receipt to each completed HTTP request."""
+    keys = [row["key"] for row in run["rows"]]
+    if len(set(keys)) != len(keys):
+        raise RuntimeError("duplicate HTTP request key")
+    tokens = {}
+    native = []
+    for record in records:
+        if "key" in record:
+            key = record["key"]
+            if type(key) is not str or key in tokens:
+                raise RuntimeError(f"invalid or duplicate native request key: {key!r}")
+            if (set(record) != {"key", "input_ids_sha256", "output_ids", "replica"}
+                    or type(record["replica"]) is not int or not 0 <= record["replica"] < len(cards)):
+                raise RuntimeError(f"invalid native request receipt: {key!r}")
+            tokens[key] = record
+        if "native" in record:
+            native.append(record["native"])
+    if set(tokens) != set(keys):
+        raise RuntimeError("missing or unexpected native request keys")
+    # The worker emits diagnostics in replica order. A duplicate card must
+    # not stand in for the missing diagnostics of another replica.
+    if ([probe.get("card") for probe in native] != list(cards)):
+        raise RuntimeError("native diagnostic topology mismatch")
+    for row in run["rows"]:
+        row.update(tokens[row["key"]])
+    run["native"] = native
+
+
 @contextmanager
 def endpoint(args, run):
     arm = run["arm"]
@@ -734,12 +763,7 @@ def endpoint(args, run):
                 if run["gpu_faults"] or errors or proc.returncode:
                     raise RuntimeError(f"server rc={proc.returncode}, monitor={errors}, faults={run['gpu_faults']}")
             records = [json.loads(line) for line in trace.read_text().splitlines()]
-            tokens = {r["key"]: r for r in records if "key" in r}
-            for row in run["rows"]:
-                row.update(tokens[row["key"]])
-            run["native"] = [r["native"] for r in records if "native" in r]
-            if len(run["native"]) != args.replicas:
-                raise RuntimeError("missing native diagnostics")
+            attach_native_evidence(records, run, [w["card"] for w in workers])
         except BaseException:
             run["stderr"] = log.read_text(errors="replace")[-6000:]
             print(run["stderr"], file=sys.stderr)
