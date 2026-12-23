@@ -169,7 +169,7 @@ class ValidateJsonAnswerTests(unittest.TestCase):
         fenced = f"<think>a</think>\n<think>b</think>\n```json\n{VALID_RAW}\n```"
         rf = gate.validate_json_answer(fenced, EXPECTED, allow_single_fence=True)
         self.assertTrue(rf["strict_pass"])
-        self.assertEqual(rf["final_content"], f"```json\n{VALID_RAW}\n```")
+        self.assertEqual(rf["final_content"], f"\n```json\n{VALID_RAW}\n```")
         self.assertNotEqual(rf["raw_sha256"], rf["content_sha256"])
 
         bad = gate.validate_json_answer("<think>still thinking about 8821 alex us-west",
@@ -239,6 +239,92 @@ class ValidateJsonAnswerTests(unittest.TestCase):
         r = gate.validate_json_answer("bad json", EXPECTED)
         self.assertFalse(r["strict_pass"])
         self.assertTrue(r["retrieval_pass"])
+
+    def test_normal_json_whitespace_preserved_and_hashed_exactly(self):
+        for text in (
+            f" {VALID_RAW} ",
+            f"\t{VALID_RAW}\r\n",
+            f" \t\r\n{VALID_RAW}\n\t ",
+        ):
+            with self.subTest(text=text):
+                r = gate.validate_json_answer(text, EXPECTED, retrieval_needles=NEEDLES)
+                self.assertTrue(r["strict_pass"])
+                self.assertIsNone(r["error_class"])
+                self.assertTrue(r["retrieval_pass"])
+                self.assertEqual(r["final_content"], text)
+                expected_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                self.assertEqual(r["content_sha256"], expected_hash)
+                self.assertEqual(r["raw_sha256"], expected_hash)
+
+    def test_allowed_fence_with_json_whitespace_and_exact_hash(self):
+        inner = f"```json\n{VALID_RAW}\n```"
+        text = f" \t<think>draft</think>\r\n  {inner}\n "
+        r = gate.validate_json_answer(text, EXPECTED, allow_single_fence=True,
+                                      retrieval_needles=NEEDLES)
+        self.assertTrue(r["strict_pass"])
+        self.assertIsNone(r["error_class"])
+        self.assertEqual(r["final_content"], f"\r\n  {inner}\n ")
+        self.assertEqual(
+            r["content_sha256"],
+            hashlib.sha256(r["final_content"].encode("utf-8")).hexdigest(),
+        )
+        self.assertNotEqual(r["raw_sha256"], r["content_sha256"])
+        r0 = gate.validate_json_answer(text, EXPECTED, allow_single_fence=False)
+        self.assertFalse(r0["strict_pass"])
+        self.assertEqual(r0["error_class"], "json_parse")
+
+    def test_invalid_unicode_and_control_whitespace_rejected(self):
+        bad_ws = ("\u00a0", "\v", "\f", "\u2000", "\ufeff", "\u2028", "\u0085")
+        for ch in bad_ws:
+            for text in (ch + VALID_RAW, VALID_RAW + ch, ch + VALID_RAW + ch):
+                with self.subTest(ch=repr(ch), pos="json"):
+                    r = gate.validate_json_answer(text, EXPECTED, retrieval_needles=NEEDLES)
+                    self.assertFalse(r["strict_pass"])
+                    self.assertEqual(r["error_class"], "json_parse")
+                    self.assertEqual(r["final_content"], text)
+                    self.assertEqual(r["retrieval_pass"], True)
+            # Also rejected around a sanctioned fence when fences are allowed.
+            fence = f"```json\n{VALID_RAW}\n```"
+            for text in (ch + fence, fence + ch):
+                with self.subTest(ch=repr(ch), pos="fence"):
+                    r = gate.validate_json_answer(text, EXPECTED, allow_single_fence=True,
+                                                  retrieval_needles=NEEDLES)
+                    self.assertFalse(r["strict_pass"])
+
+    def test_exact_post_thought_suffix_and_whitespace_change_hash(self):
+        raw_body = VALID_RAW
+        t1 = "<think>draft one</think>" + raw_body
+        t2 = "<think>draft one</think>\n" + raw_body
+        t3 = "<think>draft one</think>\n" + raw_body + "\n"
+        results = [gate.validate_json_answer(t, EXPECTED, retrieval_needles=NEEDLES)
+                   for t in (t1, t2, t3)]
+        for r in results:
+            self.assertTrue(r["strict_pass"])
+        self.assertEqual(results[0]["final_content"], raw_body)
+        self.assertEqual(results[1]["final_content"], "\n" + raw_body)
+        self.assertEqual(results[2]["final_content"], "\n" + raw_body + "\n")
+        hashes = {r["content_sha256"] for r in results}
+        self.assertEqual(len(hashes), 3)
+        summary = gate.summarize_paired_arms([
+            {"name": "ws0", "arm0": results[0], "arm1": results[1]},
+            {"name": "ws1", "arm0": results[1], "arm1": results[2]},
+        ])
+        self.assertEqual(summary["both_pass"], 2)
+        self.assertEqual(summary["exact_hash_matches"], 0)
+
+    def test_same_payload_with_different_reasoning_same_content_hash(self):
+        a = gate.validate_json_answer("<think>first chain of thought</think>\n" + VALID_RAW,
+                                      EXPECTED, retrieval_needles=NEEDLES)
+        b = gate.validate_json_answer("  <think>completely different reasoning</think>\n" + VALID_RAW,
+                                      EXPECTED, retrieval_needles=NEEDLES)
+        for r in (a, b):
+            self.assertTrue(r["strict_pass"])
+        self.assertEqual(a["final_content"], "\n" + VALID_RAW)
+        self.assertEqual(a["final_content"], b["final_content"])
+        self.assertEqual(a["content_sha256"], b["content_sha256"])
+        self.assertNotEqual(a["raw_sha256"], b["raw_sha256"])
+        s = gate.summarize_paired_arms([{"name": "reasoning", "arm0": a, "arm1": b}])
+        self.assertEqual(s["exact_hash_matches"], 1)
 
 
 class SummarizePairedArmsTests(unittest.TestCase):

@@ -146,11 +146,15 @@ def validate_json_answer(text: str, expected: dict, *, allow_single_fence: bool 
     if err is not None:
         return _result(err, False, "", raw_sha256, allow_single_fence)
 
-    final_content = final_raw.strip()
+    # Preserve the exact post-thought suffix verbatim for hashing and reporting.
+    # Only RFC 8259 JSON whitespace (' ', '\t', '\n', '\r') is trimmed for parsing
+    # and sanctioned single-fence detection; non-JSON whitespace stays on payload
+    # and fails strict parsing.
+    final_content = final_raw
     retrieval_pass = (all(str(n) in final_content for n in retrieval_needles)
                       if retrieval_needles else True)
 
-    payload = final_content
+    payload = final_content.strip(" \t\n\r")
     error_class = None
     if payload.startswith("```"):
         if not allow_single_fence:

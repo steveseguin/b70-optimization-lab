@@ -52,7 +52,34 @@ WINDOWS_RESERVED_STEMS = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
+    | {f"COM{sup}" for sup in ("¹", "²", "³")}
+    | {f"LPT{sup}" for sup in ("¹", "²", "³")}
 )
+
+
+def _utf16_len(text: str) -> int:
+    """Number of UTF-16 code units (WCHARs), excluding the NUL terminator."""
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _truncate_utf16(text: str, max_units: int) -> str:
+    """Longest prefix of ``text`` using at most ``max_units`` UTF-16 code units.
+
+    Never splits a non-BMP character (surrogate pair).
+    """
+    if max_units <= 0:
+        return ""
+    if _utf16_len(text) <= max_units:
+        return text
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        units = 2 if ord(ch) > 0xFFFF else 1
+        if used + units > max_units:
+            break
+        out.append(ch)
+        used += units
+    return "".join(out)
 
 
 def windows_abs_path(rel: str, win_root: str = DEFAULT_WIN_ROOT) -> str:
@@ -61,8 +88,8 @@ def windows_abs_path(rel: str, win_root: str = DEFAULT_WIN_ROOT) -> str:
 
 
 def windows_path_length(rel: str, win_root: str = DEFAULT_WIN_ROOT) -> int:
-    """Length of the Windows absolute path (backslash separators)."""
-    return len(windows_abs_path(rel, win_root))
+    """Length of the Windows absolute path in UTF-16 code units (WCHARs)."""
+    return _utf16_len(windows_abs_path(rel, win_root))
 
 
 def has_colon(rel: str) -> bool:
@@ -91,12 +118,34 @@ def should_scan_for_refs(rel: str) -> bool:
     return rel.startswith(LIVE_REF_SCAN_PREFIXES)
 
 
+def _is_reserved_stem(stem: str) -> bool:
+    """Win32 reserved device check on the base name before the first dot."""
+    return stem.split(".", 1)[0].rstrip(" ").upper() in WINDOWS_RESERVED_STEMS
+
+
+def _avoid_reserved_stem(stem: str) -> str:
+    """Insert '_' before the first dot so the device stem is no longer reserved."""
+    if not _is_reserved_stem(stem):
+        return stem
+    head, sep, tail = stem.partition(".")
+    return head.rstrip(" ") + "_" + sep + tail
+
+
+def _fit_stem(stem: str, max_units: int) -> str:
+    """Truncate stem to UTF-16 budget, ensuring a non-reserved first-dot stem."""
+    base = _truncate_utf16(stem, max_units).rstrip(". ")
+    if _is_reserved_stem(base):
+        base = _truncate_utf16(stem, max(1, max_units - 1)).rstrip(". ")
+    if not base:
+        base = "f"
+    return _avoid_reserved_stem(base)
+
+
 def _clean_stem_and_ext(basename: str) -> tuple[str, str]:
     stem, ext = posixpath.splitext(basename)
     stem = WINDOWS_INVALID_CHARS_RE.sub("_", stem).rstrip(". ")
     ext = WINDOWS_INVALID_CHARS_RE.sub("_", ext).rstrip(". ")
-    if stem.split(".", 1)[0].rstrip(" ").upper() in WINDOWS_RESERVED_STEMS:
-        stem += "_"
+    stem = _avoid_reserved_stem(stem)
     if not stem:
         stem = "file"
     return stem, ext
@@ -129,14 +178,14 @@ def propose_shallow_target(
             raise ValueError(
                 f"win_root {win_root!r} leaves too little room for a <= {max_win_len}-char path"
             )
-        if len(ext) >= budget:
-            trimmed_ext = ext[: max(1, budget // 3)].rstrip(". ")
-            trimmed_stem = stem[: budget - len(trimmed_ext)].rstrip(". ") or "f"
+        if _utf16_len(ext) >= budget:
+            trimmed_ext = _truncate_utf16(ext, max(1, budget // 3)).rstrip(". ")
         else:
             trimmed_ext = ext
-            trimmed_stem = stem[: budget - len(trimmed_ext)].rstrip(". ") or "f"
+        stem_budget = budget - _utf16_len(trimmed_ext)
+        trimmed_stem = _fit_stem(stem, stem_budget)
         target = prefix_rel + trimmed_stem + trimmed_ext
-        if len(windows_abs_path(target, win_root)) > max_win_len:
+        if windows_path_length(target, win_root) > max_win_len:
             raise AssertionError(f"proposed path exceeds {max_win_len}: {target}")
         if used_lower is None or target.lower() not in used_lower:
             return target
@@ -147,13 +196,13 @@ def propose_shallow_target(
         counter = 1
         while True:
             suffix = f"-{counter}"
-            stem_room = budget - len(trimmed_ext) - len(suffix)
+            stem_room = budget - _utf16_len(trimmed_ext) - _utf16_len(suffix)
             if stem_room < 1:
                 raise ValueError(
                     f"win_root {win_root!r} leaves too little room to disambiguate {rel!r}"
                 )
-            cand_stem = trimmed_stem[:stem_room]
-            candidate = prefix_rel + cand_stem.rstrip(". ") + suffix + trimmed_ext
+            cand_stem = _fit_stem(trimmed_stem, stem_room)
+            candidate = prefix_rel + cand_stem + suffix + trimmed_ext
             if candidate.lower() not in used_lower and windows_path_length(candidate, win_root) <= max_win_len:
                 return candidate
             counter += 1

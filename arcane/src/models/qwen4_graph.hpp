@@ -166,6 +166,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_hc_prefill_fast.hpp"
 #include "qwen4_hc_int8_prefill_fast.hpp"
 #include "qwen4_hc_res_fp16.hpp"
+#include "qwen4_hc_swap_fast.hpp"
 #include "qwen4_q8p_prefill_fast.hpp"
 #include "qwen4_q5k_prefill_fast.hpp"
 #include "qwen4_prefill_fusion_fast.hpp"
@@ -7188,10 +7189,12 @@ private:
             const DevWeight& dn = want_inject ? hw.down_inject : hw.down;
             const bool rotate = emit_cur_fp16 && cfg.is_xebit4_hf && cfg.had_block == 128;
             const double xn_bytes = static_cast<double>(M) * hc_dim * (int8 ? 1.0 : 2.0);
+            const bool swap = int8 && qwen4_hc::swap::enabled();   // Wave-26X; INT8 is never Lossless or VerifyScope
             {
                 ScopedProfSink _(pr, l_di, static_cast<double>(dn.nbytes) + xn_bytes);
-                prof_emit(int8 ? qwen4_hc::int8::launch_down(q, dn.ptr, hc_xn, rk.d_hc_lo, hc_inj, M)
-                               : qwen4_hc::launch_down(q, dn.ptr, xh, lo, want_inject ? hc_inj : nullptr, M));
+                prof_emit(swap ? qwen4_hc::swap::launch_down(q, dn.ptr, hc_xn, rk.d_hc_lo, hc_inj, M)
+                        : int8 ? qwen4_hc::int8::launch_down(q, dn.ptr, hc_xn, rk.d_hc_lo, hc_inj, M)
+                        : qwen4_hc::launch_down(q, dn.ptr, xh, lo, want_inject ? hc_inj : nullptr, M));
             }
             ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) + xn_bytes +
                                        static_cast<double>(M) * cfg.n_embd * (emit_cur_fp16 ? 6.0 : 4.0));
@@ -7200,8 +7203,9 @@ private:
                 const int8_t* signs = xebit4_scratch_pool().get_signs(q, cfg.had_seed, cfg.n_embd);
                 sycl::half* rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(mpad) * cfg.n_embd);
                 if (!aligned_hc(rot)) throw std::runtime_error("Qwen4: unaligned XeBit4 rotation scratch");
-                prof_emit(int8 ? qwen4_hc::int8::launch_up<true>(q, hw.up.ptr, rk.d_hc_lo, hc_xn, signs, cur_out, rot, M, mpad)
-                               : qwen4_hc::launch_up<true>(q, hw.up.ptr, lo, xh, signs, cur_out, rot, M, mpad));
+                prof_emit(swap ? qwen4_hc::swap::launch_up<true>(q, hw.up.ptr, rk.d_hc_lo, hc_xn, signs, cur_out, rot, M, mpad)
+                        : int8 ? qwen4_hc::int8::launch_up<true>(q, hw.up.ptr, rk.d_hc_lo, hc_xn, signs, cur_out, rot, M, mpad)
+                        : qwen4_hc::launch_up<true>(q, hw.up.ptr, lo, xh, signs, cur_out, rot, M, mpad));
                 return CurPack::xebit_rotated;
             }
             const int mpad = ((M + 31) / 32) * 32;
@@ -7212,8 +7216,9 @@ private:
             if (emit_cur_fp16 && !cfg.is_xebit4_hf) xmx_scratch_pool().acquire(q, static_cast<size_t>(mpad) * hc_dim, 0, p, sx);
             if (!aligned_hc(p)) p = nullptr;
             auto* cur16 = reinterpret_cast<sycl::half*>(p);
-            prof_emit(int8 ? qwen4_hc::int8::launch_up<false>(q, hw.up.ptr, rk.d_hc_lo, hc_xn, nullptr, cur_out, cur16, M, mpad)
-                           : qwen4_hc::launch_up<false>(q, hw.up.ptr, lo, xh, nullptr, cur_out, cur16, M, mpad));
+            prof_emit(swap ? qwen4_hc::swap::launch_up<false>(q, hw.up.ptr, rk.d_hc_lo, hc_xn, nullptr, cur_out, cur16, M, mpad)
+                    : int8 ? qwen4_hc::int8::launch_up<false>(q, hw.up.ptr, rk.d_hc_lo, hc_xn, nullptr, cur_out, cur16, M, mpad)
+                    : qwen4_hc::launch_up<false>(q, hw.up.ptr, lo, xh, nullptr, cur_out, cur16, M, mpad));
             return p ? CurPack::xmx_fp16 : CurPack::none;
 #endif
         }

@@ -190,7 +190,7 @@ class ShallowPlanTests(unittest.TestCase):
     def test_auditor_b_edge_cases(self):
         # Multi-dot reserved stem and trailing dot/space extension sanitization.
         stem, ext = mod._clean_stem_and_ext("CON.test.hpp")
-        self.assertTrue(stem.startswith("CON.test_"))
+        self.assertEqual(stem, "CON_.test")
         self.assertEqual(ext, ".hpp")
         stem2, ext2 = mod._clean_stem_and_ext("foo.bar ")
         self.assertEqual((stem2, ext2), ("foo", ".bar"))
@@ -276,6 +276,145 @@ def hashlib_sha1_git_blob(content: bytes) -> str:
 
     header = f"blob {len(content)}\0".encode("ascii")
     return hashlib.sha1(header + content).hexdigest()
+
+
+class WindowsUtf16AndReservedNameTests(unittest.TestCase):
+    @staticmethod
+    def _u16(s: str) -> int:
+        return len(s.encode("utf-16-le")) // 2
+
+    def test_exact_259_260_utf16_boundaries_with_non_bmp(self):
+        u16 = self._u16
+        root = r"D:\根目录"  # BMP non-ASCII root
+        base_rel = "archive/"
+        overhead = u16(root.rstrip("\\/")) + 1 + u16(base_rel)
+        # Non-BMP chars count as 1 Python code point but 2 UTF-16 WCHARs.
+        n_nonbmp_259 = (259 - overhead) // 2
+        rem_259 = (259 - overhead) - 2 * n_nonbmp_259
+        rel_259 = base_rel + "\U0001f600" * n_nonbmp_259 + "a" * rem_259
+        n_nonbmp_260 = (260 - overhead) // 2
+        rem_260 = (260 - overhead) - 2 * n_nonbmp_260
+        rel_260 = base_rel + "\U0001f600" * n_nonbmp_260 + "a" * rem_260
+
+        self.assertEqual(mod.windows_path_length(rel_259, root), 259)
+        self.assertEqual(mod.windows_path_length(rel_260, root), 260)
+        self.assertLess(len(mod.windows_abs_path(rel_260, root)), 260)
+
+        report = mod.audit_paths([rel_259, rel_260], win_root=root, limit=260)
+        self.assertEqual(report["absolute_260_plus"], 1)
+        self.assertEqual(report["over_limit_archive_paths"], [rel_260])
+        self.assertEqual(report["longest_path"]["length"], 260)
+
+        # Non-BMP root as well: parity shifts by 1 WCHAR per emoji.
+        root_emoji = "D:\\😀😀😀"
+        overhead_e = u16(root_emoji) + 1 + u16(base_rel)
+        n259 = (259 - overhead_e) // 2
+        rel259_e = base_rel + "\U0001f680" * n259 + "b" * ((259 - overhead_e) - 2 * n259)
+        rel260_e = rel259_e + "c"
+        self.assertEqual(mod.windows_path_length(rel259_e, root_emoji), 259)
+        self.assertEqual(mod.windows_path_length(rel260_e, root_emoji), 260)
+        report_e = mod.audit_paths([rel259_e, rel260_e], win_root=root_emoji, limit=260)
+        self.assertEqual(report_e["over_limit_archive_paths"], [rel260_e])
+
+    def test_reserved_names_multidot_and_superscripts(self):
+        reserved_inputs = [
+            "CON.test.hpp",
+            "con.foo.bar.txt",
+            "PRN.a.hpp",
+            "AUX.md",
+            "NUL.test",
+            "COM1.test.cpp",
+            "com9.x",
+            "LPT3.hpp",
+            "COM¹.test.hpp",
+            "COM².foo.cpp",
+            "COM³.hpp",
+            "LPT¹.a.b",
+            "LPT².test",
+            "LPT³.ext",
+        ]
+        for name in reserved_inputs:
+            with self.subTest(name=name):
+                stem, ext = mod._clean_stem_and_ext(name)
+                self.assertFalse(mod._is_reserved_stem(stem), (name, stem, ext))
+                base_before_dot = stem.split(".", 1)[0].rstrip(" ").upper()
+                self.assertNotIn(base_before_dot, mod.WINDOWS_RESERVED_STEMS)
+                target = mod.propose_shallow_target(f"archive/deep/{name}", max_win_len=180)
+                base_name = target.rsplit("/", 1)[-1]
+                self.assertFalse(mod._is_reserved_stem(base_name), (name, target))
+
+        # Non-reserved lookalikes stay untouched in stem cleaning.
+        for ok_name in ("CONSOLE.hpp", "COM0.test", "LPT10.txt", "COM¹⁰.hpp", "conso.le"):
+            stem, _ = mod._clean_stem_and_ext(ok_name)
+            self.assertEqual(stem, ok_name.rsplit(".", 1)[0])
+
+    def test_truncation_does_not_create_reserved_stem(self):
+        for budget in range(40, 100):
+            target = mod.propose_shallow_target(
+                "archive/a/CONSOLE.long", win_root=r"D:\r", max_win_len=budget
+            )
+            base_name = target.rsplit("/", 1)[-1]
+            self.assertLessEqual(mod.windows_path_length(target, r"D:\r"), budget)
+            self.assertFalse(mod._is_reserved_stem(base_name), (budget, target))
+            self.assertNotEqual(base_name, "CON.long")
+
+        self.assertFalse(mod._is_reserved_stem(mod._fit_stem("CONSOLE", 3)))
+        self.assertFalse(mod._is_reserved_stem(mod._fit_stem("CON.test", 7)))
+        self.assertLessEqual(mod._utf16_len(mod._fit_stem("CON.test", 7)), 7)
+        self.assertFalse(mod._is_reserved_stem(mod._fit_stem("COM¹abc", 4)))
+
+        # Collision-suffix fallback with tight budget and non-BMP basename.
+        rel = "archive/a/" + "CON" + "😀" * 40 + "SOLE.long"
+        with mock.patch.object(mod, "PROPOSED_HASH_HEX_LEN", 64):
+            first = mod.propose_shallow_target(rel, win_root="D:\\", max_win_len=86)
+            used_lower = {first.lower()}
+            second = mod.propose_shallow_target(
+                rel, win_root="D:\\", max_win_len=86, used_lower=used_lower
+            )
+        self.assertNotEqual(first, second)
+        for t in (first, second):
+            self.assertLessEqual(mod.windows_path_length(t, "D:\\"), 86)
+            base_name = t.rsplit("/", 1)[-1]
+            self.assertFalse(mod._is_reserved_stem(base_name), t)
+            self.assertFalse(mod._is_reserved_stem(t.split("/")[-1].split(".", 1)[0]), t)
+            self.assertFalse(any(0xD800 <= ord(c) <= 0xDFFF for c in t), t)
+
+    def test_unicode_roots_and_long_unicode_basenames_extensions(self):
+        u16 = self._u16
+        roots = [
+            r"D:\用户\checkout",
+            "D:/работа/проверка/",
+            r"D:\😀😀\根",
+        ]
+        names = [
+            "😀" * 150 + ".test.hpp",
+            "数据" * 100 + ".配置",
+            "CON." + "😀" * 120 + ".hpp",
+            "COM²" + "é" * 200 + ".json",
+            "x" * 250 + "." + "😀" * 100,
+        ]
+        items = []
+        for i, name in enumerate(names):
+            rel = f"archive/lane/{'подкаталог/' * 8}{i}-{name}"
+            items.append({"path": rel, "blob_sha": f"{i}" * 40, "size": 10 + i})
+
+        for root in roots:
+            for max_len in (180, 120, 90):
+                with self.subTest(root=root, max_len=max_len):
+                    plan = mod.build_shallow_plan(items, win_root=root, max_win_len=max_len)
+                    self.assertEqual(plan["collisions"], 0)
+                    self.assertEqual(plan["case_insensitive_collisions"], 0)
+                    for entry in plan["entries"]:
+                        target = entry["new_path"]
+                        wlen = mod.windows_path_length(target, root)
+                        self.assertLessEqual(wlen, max_len)
+                        self.assertEqual(u16(entry["new_windows_path"]), wlen)
+                        base_name = target.rsplit("/", 1)[-1]
+                        self.assertFalse(mod._is_reserved_stem(base_name), target)
+                        self.assertEqual(target.encode("utf-16-le").decode("utf-16-le"), target)
+                        self.assertFalse(any(0xD800 <= ord(ch) <= 0xDFFF for ch in target), target)
+                        self.assertEqual(entry["mode"], "100644")
+                        self.assertIn("blob_sha", entry)
 
 
 class RealRepoTests(unittest.TestCase):
