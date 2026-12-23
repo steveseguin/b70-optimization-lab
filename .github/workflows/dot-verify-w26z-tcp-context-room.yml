@@ -1,0 +1,36 @@
+name: Verify W26Z context cap and Windows TCP composition
+on:
+  push:
+    branches: [dot/verify-w26z-tcp-context-room]
+permissions:
+  contents: read
+jobs:
+  serving_contract:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch exact composed source and tests
+        shell: bash
+        run: |
+          git init -q
+          git remote add origin https://github.com/steveseguin/b70-optimization-lab.git
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git fetch --no-tags --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git restore --source="$GITHUB_SHA" --worktree -- arcane/serve
+          test "$(git hash-object arcane/serve/universal_server.py)" = "a73fe3c81275d8cb38c6d0ac73e8dfc7b9e12cfc"
+          test "$(git hash-object arcane/serve/test_single_slot_stall_565.py)" = "c9b052eb7d73a162be8b6db1218b01e69bb16b7a"
+          test "$(git hash-object arcane/serve/test_universal_server.py)" = "a73fe3c81275d8cb38c6d0ac73e8dfc7b9e12cfc"
+          git fetch --no-tags --depth=1 --filter=blob:none origin 595b463776ca0ab17a281b0f087b1c36f846a664
+          test "$(git hash-object arcane/serve/test_generation_default_631.py)" = "$(git rev-parse 595b463776ca0ab17a281b0f087b1c36f846a664:arcane/serve/test_generation_default_631.py)"
+      - name: Run native TCP and mocked HTTP context-room gates
+        shell: bash
+        working-directory: arcane/serve
+        run: |
+          python -B -m unittest -v test_windows_pipe_serving test_single_slot_stall_565 test_universal_server.SingleSlotServerTest.test_half_close_single_slot_receives_same_http_200_as_open_client test_universal_server.SingleSlotServerTest.test_stream_cancel_half_close_vs_real_disconnect test_generation_default_631
