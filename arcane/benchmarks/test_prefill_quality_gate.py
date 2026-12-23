@@ -98,6 +98,35 @@ class ValidateJsonAnswerTests(unittest.TestCase):
             self.assertFalse(r0["strict_pass"])
             self.assertEqual(r0["error_class"], "json_parse")
 
+    def test_json_outer_whitespace_is_strict(self):
+        # json.loads accepts only SP, TAB, CR and LF around a JSON value.
+        for whitespace in ("\u00a0", "\u2003", "\u2028", "\x85", "\v", "\f", "\x1c"):
+            for invalid in (whitespace + VALID_RAW, VALID_RAW + whitespace):
+                with self.subTest(invalid=repr(invalid)):
+                    for allow in (False, True):
+                        r = gate.validate_json_answer(invalid, EXPECTED, allow_single_fence=allow)
+                        self.assertFalse(r["strict_pass"])
+                        self.assertEqual(r["error_class"], "json_parse")
+        valid = " \t\r\n" + VALID_RAW + "\r\n\t "
+        self.assertTrue(gate.validate_json_answer(valid, EXPECTED)["strict_pass"])
+        fenced = f"\t\r\n```json\n{VALID_RAW}\n```\t "
+        self.assertTrue(gate.validate_json_answer(fenced, EXPECTED, allow_single_fence=True)["strict_pass"])
+
+    def test_exact_final_content_hash_includes_outer_whitespace(self):
+        final = "\n " + VALID_RAW + "\r\n"
+        r0 = gate.validate_json_answer(VALID_RAW, EXPECTED)
+        r1 = gate.validate_json_answer("<think>draft</think>" + final, EXPECTED)
+        self.assertTrue(r0["strict_pass"] and r1["strict_pass"])
+        self.assertEqual(r1["final_content"], final)
+        self.assertEqual(r1["content_sha256"], hashlib.sha256(final.encode()).hexdigest())
+        self.assertNotEqual(r0["content_sha256"], r1["content_sha256"])
+        summary = gate.summarize_paired_arms([{"name": "whitespace", "arm0": r0, "arm1": r1}])
+        self.assertEqual(summary["both_pass"], 1)
+        self.assertEqual(summary["exact_hash_matches"], 0)
+        r2 = gate.validate_json_answer("<think>different draft</think>" + final, EXPECTED)
+        self.assertNotEqual(r1["raw_sha256"], r2["raw_sha256"])
+        self.assertEqual(r1["content_sha256"], r2["content_sha256"])
+
     def test_duplicate_keys(self):
         dup = '{"record_id": 8821, "record_id": 8821, "owner": "alex", "region": "us-west"}'
         r = gate.validate_json_answer(dup, EXPECTED)
@@ -169,7 +198,7 @@ class ValidateJsonAnswerTests(unittest.TestCase):
         fenced = f"<think>a</think>\n<think>b</think>\n```json\n{VALID_RAW}\n```"
         rf = gate.validate_json_answer(fenced, EXPECTED, allow_single_fence=True)
         self.assertTrue(rf["strict_pass"])
-        self.assertEqual(rf["final_content"], f"```json\n{VALID_RAW}\n```")
+        self.assertEqual(rf["final_content"], f"\n```json\n{VALID_RAW}\n```")
         self.assertNotEqual(rf["raw_sha256"], rf["content_sha256"])
 
         bad = gate.validate_json_answer("<think>still thinking about 8821 alex us-west",
