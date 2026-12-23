@@ -6861,19 +6861,35 @@ class ContinuousBatchScheduler:
                         if len(peers) >= self._BURST_LCP_MAX_PEERS:
                             break
         mine = req.prompt_ids
-        best = 0
+        lcps: list[int] = []
         for peer in peers:
             n = min(max_hint, len(peer))
-            if n <= best:
+            if n < self._BURST_LCP_MIN_PREFIX:
                 continue
             lcp = 0
             while lcp < n and mine[lcp] == peer[lcp]:
                 lcp += 1
-            if lcp > best:
-                best = lcp
-                if best == max_hint:
-                    break
-        return best if best >= self._BURST_LCP_MIN_PREFIX else 0
+            if lcp >= self._BURST_LCP_MIN_PREFIX:
+                lcps.append(lcp)
+        if not lcps:
+            return 0
+        # Maximize L * count(lcp >= L) so a 1-2 token outlier tail cannot
+        # checkpoint deeper than the prefix the whole burst can restore.
+        lcps.sort(reverse=True)
+        best_l = 0
+        best_score = 0
+        i = 0
+        while i < len(lcps):
+            length = lcps[i]
+            j = i + 1
+            while j < len(lcps) and lcps[j] == length:
+                j += 1
+            score = length * j
+            if score > best_score or (score == best_score and length > best_l):
+                best_score = score
+                best_l = length
+            i = j
+        return min(best_l, max_hint) if best_l >= self._BURST_LCP_MIN_PREFIX else 0
 
     def _pick_chunk(self, plain: list[_BatchRequest]) -> _BatchRequest | None:
         """Give LCP leaders and late WR probes bounded priority over round-robin WC."""

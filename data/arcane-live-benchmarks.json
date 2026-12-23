@@ -3381,7 +3381,7 @@
       "source": "docs/release-notes/arcane-v1.6y-ptq1-xmx-serving-receipts.json#/track_a_bonsai_27b_xmx_t8/balanced_xmx_abba",
       "model": "Bonsai",
       "cards": null,
-      "mode": "balanced",
+      "mode": null,
       "metrics": {
         "p256_t16_ms": 3136.32,
         "p256_xmx_ms": 377.39,
@@ -6964,7 +6964,7 @@
       "source": "docs/release-notes/arcane-v1.7y-qwen35-p2p-norm-fuse-ptq1-pair386-dflash388-receipts.json#/track_b2_bonsai_ptq1_pair_budget_386",
       "model": "Ternary-Bonsai-2.5-27B-PTQ1_0 (embedded nextn MTP, spec=3)",
       "cards": null,
-      "mode": "lossless",
+      "mode": null,
       "metrics": {
         "unconstrained_decode_tok_s": 84.58,
         "unconstrained_hmean_tok_s": 79.55,
@@ -8208,7 +8208,7 @@
       "source": "docs/release-notes/arcane-v1.8h-deepseek41-balanced-ep6-cli-bpe402-receipts.json#/track_a1_deepseek41_balanced_prefill/lossless_vs_balanced_abba",
       "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
       "cards": null,
-      "mode": "lossless",
+      "mode": null,
       "metrics": {
         "p256_lossless_ms": 2407.95,
         "p256_balanced_ms": 1664.18,
@@ -8235,7 +8235,7 @@
       "source": "docs/release-notes/arcane-v1.8h-deepseek41-balanced-ep6-cli-bpe402-receipts.json#/track_a1_deepseek41_balanced_prefill/canon_256_smoke",
       "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
       "cards": null,
-      "mode": "balanced",
+      "mode": null,
       "metrics": {
         "lossless_code_tok_s": 51.16,
         "lossless_math_tok_s": 49.51,

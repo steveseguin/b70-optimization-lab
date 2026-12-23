@@ -1740,6 +1740,96 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertEqual([sched._pick_chunk(checked).slot for _ in range(4)], [0, 1, 0, 1])
 
 
+class BurstLcpConsensusTest(unittest.TestCase):
+    """Gain-optimal burst LCP hint (#602): L * count(lcp >= L), not max LCP."""
+
+    def hint(self, mine, peer_specs, ctx=65536, in_waiting=False):
+        # peer_specs: list of (lcp_len, sentinel_token) pairs.
+        sched = object.__new__(server.ContinuousBatchScheduler)
+        sched.worker = SimpleNamespace(ctx=ctx)
+        sched._cond = threading.Condition()
+        sched._active = {}
+        sched._waiting = []
+        for idx, (lcp_len, sentinel) in enumerate(peer_specs):
+            prompt = mine[:lcp_len] + [sentinel] + list(range(900000, 900100))
+            peer = server._BatchRequest(prompt, 1, set(), slot=idx + 1)
+            if in_waiting:
+                sched._waiting.append(peer)
+            else:
+                sched._active[idx + 1] = peer
+        req = server._BatchRequest(mine, 1, set(), slot=0)
+        return sched._compute_burst_lcp_hint(req)
+
+    def test_outlier_pair_does_not_pull_hint_past_majority_prefix(self):
+        mine = list(range(10_000, 17_000))
+        specs = [(6289, 800_000 + k) for k in range(15)] + [(6291, 800_100)]
+        self.assertEqual(self.hint(mine, specs), 6289)
+
+    def test_bimodal_cohort_choices(self):
+        mine = list(range(10_000, 20_000))
+        cases = [
+            ([(4000, 800_000 + k) for k in range(8)] + [(7000, 810_000 + k) for k in range(4)], 4000),
+            ([(4000, 800_000 + k) for k in range(3)] + [(7000, 810_000 + k) for k in range(2)], 4000),
+            ([(4000, 800_000)] + [(7000, 810_000 + k) for k in range(2)], 7000),
+        ]
+        for specs, expected in cases:
+            with self.subTest(expected=expected, count=len(specs)):
+                self.assertEqual(self.hint(mine, specs), expected)
+
+    def test_single_peer_burst_returns_exact_lcp(self):
+        mine = list(range(10_000, 12_000))
+        self.assertEqual(self.hint(mine, [(500, 700_000)]), 500)
+        self.assertEqual(self.hint(mine, [(500, 700_000)], in_waiting=True), 500)
+
+    def test_all_peers_below_min_prefix_returns_zero(self):
+        min_prefix = server.ContinuousBatchScheduler._BURST_LCP_MIN_PREFIX
+        mine = list(range(10_000, 12_000))
+        self.assertEqual(self.hint(mine, []), 0)
+        self.assertEqual(
+            self.hint(mine, [(min_prefix - 1, 700_000 + k) for k in range(4)]),
+            0,
+        )
+
+    def test_max_hint_tail_cap_and_no_early_break(self):
+        min_tail = server.ContinuousBatchScheduler._BURST_LCP_MIN_TAIL
+        # Full-prefix match with a peer is capped at limit - MIN_TAIL.
+        mine = list(range(10_000, 10_500))
+        full_lcp = len(mine)
+        self.assertEqual(self.hint(mine, [(full_lcp, 700_000)]), len(mine) - min_tail)
+        # Prompt too short to leave MIN_TAIL after MIN_PREFIX returns 0.
+        short = mine[:79]
+        self.assertEqual(self.hint(short, [(79, 700_000)]), 0)
+        # A peer reaching max_hint must not stop us from finding a better cohort L.
+        long_mine = list(range(10_000, 12_000))  # max_hint = 1984
+        specs = [(1984, 700_000 + k) for k in range(2)] + [(1900, 710_000 + k) for k in range(15)]
+        self.assertEqual(self.hint(long_mine, specs), 1900)
+
+    def test_tie_break_prefers_larger_l(self):
+        # Tie on L * count(lcp >= L): 200 * 4 == 100 * (4 + 4) -> larger L wins.
+        mine = list(range(10_000, 20_000))
+        specs = [(200, 700_000 + k) for k in range(4)] + [(100, 710_000 + k) for k in range(4)]
+        self.assertEqual(self.hint(mine, specs), 200)
+
+    def test_peer_cap_respects_active_then_waiting_order(self):
+        # _BURST_LCP_MAX_PEERS (32) peers in _active fill the peer budget before
+        # _waiting is consulted, so 10 deeper peers in _waiting are not counted.
+        mine = list(range(10_000, 20_000))
+        max_peers = server.ContinuousBatchScheduler._BURST_LCP_MAX_PEERS
+        sched = object.__new__(server.ContinuousBatchScheduler)
+        sched.worker = SimpleNamespace(ctx=65536)
+        sched._cond = threading.Condition()
+        sched._active = {
+            idx + 1: server._BatchRequest(mine[:300] + [700_000 + idx] + [1] * 100, 1, set())
+            for idx in range(max_peers)
+        }
+        sched._waiting = [
+            server._BatchRequest(mine[:6000] + [800_000 + idx] + [1] * 100, 1, set())
+            for idx in range(10)
+        ]
+        req = server._BatchRequest(mine, 1, set(), slot=0)
+        self.assertEqual(sched._compute_burst_lcp_hint(req), 300)
+
+
 class ChatContentTest(unittest.TestCase):
     def test_input_text_and_text_preserve_turn_order(self):
         parts = [{"type": "input_text", "text": "Look "}, {"type": "text", "text": "here"},

@@ -92,8 +92,13 @@ if [ "${SETVARS_COMPLETED:-0}" != "1" ]; then
 fi
 set -u
 
+MIN_MEM_GB="${B70_MIN_MEM_GB:-5}"
+if ! [[ "$MIN_MEM_GB" =~ ^[0-9]{1,6}$ ]] || (( 10#$MIN_MEM_GB < 1 )); then
+  echo "build: B70_MIN_MEM_GB must be a positive integer (got '$MIN_MEM_GB')" >&2; exit 2
+fi
+MIN_MEM_GB=$((10#$MIN_MEM_GB))
 avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
-[ "$avail" -ge 5 ] || { echo "build: only $avail GiB host memory available (need >=5)" >&2; exit 3; }
+[ "$avail" -ge "$MIN_MEM_GB" ] || { echo "build: only $avail GiB host memory available (need >=$MIN_MEM_GB)" >&2; exit 3; }
 
 # Compiler scratch on the fast disk (the root disk fills up): /mnt/fast-ai/arcane-cache/tmp when /mnt/fast-ai is
 # writable, else an existing /mnt/fast-ai/inkling-cache/tmp, else the system default (/tmp).
@@ -143,9 +148,10 @@ fi
 COMPILE_JOBS=$((10#$COMPILE_JOBS))   # normalize "02" -> 2
 # 15 GiB host: about 5 GiB per concurrent heavy icpx -c. Fewer parallel jobs (never fewer than 1) when memory is short.
 if [ "$COMPILE_JOBS" -gt 1 ] && [ $((avail / 5)) -lt "$COMPILE_JOBS" ]; then
-  echo "==> Only $avail GiB host memory available: compiling with $((avail / 5)) job(s) instead of $COMPILE_JOBS"
-  COMPILE_JOBS=$((avail / 5))
-  [ "$COMPILE_JOBS" -ge 1 ] || COMPILE_JOBS=1
+  new_jobs=$((avail / 5))
+  [ "$new_jobs" -ge 1 ] || new_jobs=1
+  echo "==> Only $avail GiB host memory available: compiling with $new_jobs job(s) instead of $COMPILE_JOBS"
+  COMPILE_JOBS="$new_jobs"
 fi
 
 # Toolchain identity for the per-object stamp: resolved icpx and ocloc (which one is on PATH depends on

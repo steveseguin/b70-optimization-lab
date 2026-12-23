@@ -162,6 +162,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_hc_prefill_fast.hpp"
 #include "qwen4_q8p_prefill_fast.hpp"
 #include "qwen4_prefill_fusion_fast.hpp"
+#include "qwen4_xb_prefill_fast.hpp"
 #endif
 #include "xe2_gdn_fused.hpp"
 #include "xe2_gdn_ba_fused.hpp"
@@ -5672,7 +5673,7 @@ public:
             const size_t floor = std::max(host_cache.min_tokens(), saved + PrefixLcpTracker::kMinGainTokens);
             if (hint >= floor && len >= PrefixLcpTracker::kMinTailTokens &&
                 hint <= len - PrefixLcpTracker::kMinTailTokens)
-                target = std::max(target, hint);
+                target = (target >= floor) ? std::min(target, hint) : hint;
         }
         if (lcp_on) prefix_lcp_.record(tokens, len);
         slot_lcp_target[slot] = static_cast<int>(target);
@@ -6945,6 +6946,55 @@ private:
 #endif
     }
 
+#ifndef B70_XE_LPG
+    // Wave-26K: may qwen4_xb run y [M, n] = x [M, k] . w^T? Flat prefill INT8 XMX fast path (non-Lossless; minor
+    // numerical differences vs legacy on FromNorm/mpad/small-grid boundaries, same INT8 precision regime).
+    bool xb_prefill_ok(const sycl::queue& q, bool tree, const DevWeight& w, const float* y, int n, int k, int M, bool wide) const {
+        static const bool on = env_flag("B70_QWEN4_XB_PREFILL_FAST", true) && env_flag("B70_XMX_PREFILL", true) &&
+                               env_flag("B70_XEBIT4_ESIMD_XMX", true);
+        return on && ::b70::xebit4_int8_prefill_enabled() && quality_mode != QualityMode::Lossless && tp == 1 && !wide && !tree &&
+               !::b70::verify_mode_on() && q.is_in_order() && M <= prefill_mb_cap && w.type == GGML_XEBIT4 && w.N == n && w.K == k &&
+               qwen4_xb::shape_ok(n, k, M) && aligned_hc(w.ptr) && aligned_hc(y) && xb_rotation_ok(w.ptr, k);
+    }
+    // The K columns of a weight cover whole FWHT-128 blocks inside the sign vector.
+    static bool xb_rotation_ok(const uint8_t* w, int k) {
+        const auto m = XeBit4MetaRegistry::instance().get(w, k);
+        const int64_t kg = m.had_k_global > 0 ? m.had_k_global : k;
+        return m.had_block == 128 && m.had_k_off >= 0 && m.had_k_off % 128 == 0 && kg % 64 == 0 && int64_t(m.had_k_off) + k <= kg;
+    }
+    static bool xb_rotation_same(const uint8_t* a, const uint8_t* b, int k) {
+        const auto ma = XeBit4MetaRegistry::instance().get(a, k);
+        const auto mb = XeBit4MetaRegistry::instance().get(b, k);
+        const int64_t ka = ma.had_k_global > 0 ? ma.had_k_global : k;
+        const int64_t kb = mb.had_k_global > 0 ? mb.had_k_global : k;
+        return ma.had_seed == mb.had_seed && ma.had_block == mb.had_block && ka == kb && ma.had_k_off == mb.had_k_off;
+    }
+    static const int8_t* xb_signs(sycl::queue& q, const uint8_t* w, int k) {
+        const auto m = XeBit4MetaRegistry::instance().get(w, k);
+        return xebit4_scratch_pool().get_signs(q, m.had_seed, m.had_k_global > 0 ? m.had_k_global : k) + m.had_k_off;
+    }
+
+    // The pool's quantized rows [M, k] and their scales. One set per card: the next xb_rows() call, or an INT8 projection
+    // of launch_xebit4_gemm, overwrites it, so launch every consumer first. x == null: not usable.
+    struct XbRows { int8_t* x = nullptr; float* scale = nullptr; };
+    static XbRows xb_rows(sycl::queue& q, int k, int M) {
+        auto& pool = xebit4_scratch_pool();
+        const size_t rows = static_cast<size_t>(xebit4_xmx_mpad(M));
+        // launch_xebit4_gemm would otherwise take these rows for its own quantization of the FP16 plane.
+        pool.fast_entry(q)->q8_rot_gen.store(0, std::memory_order_release);
+        const XbRows a{pool.acquire_rot_q8(q, rows * k), pool.acquire_rot_q8_scale(q, rows)};
+        return (aligned_hc(a.x) && aligned_hc(a.scale)) ? a : XbRows{};
+    }
+    // Quantize d_cur for `w` and its siblings. ready: the hyper-connection left its rotation in the pool.
+    void xb_quantize_cur(sycl::queue& q, const DevWeight& w, const float* cur, const XbRows& a, int M, bool ready) const {
+        const bool borrow = ready && wide_rot_consumer(w);
+        prof_emit(qwen4_xb::launch_quant(q, wide_xb_rotation(q, w, cur, M, borrow), a.x, a.scale, w.K, M));
+    }
+    static void xb_project(sycl::queue& q, const DevWeight& w, const XbRows& a, float* y, int M) {
+        prof_emit(qwen4_xb::launch_gemm(q, w.ptr, a.x, a.scale, y, w.N, w.K, M));
+    }
+#endif
+
     // Wave-26I: fused launches of the flat prefill (qwen4_prefill_fusion_fast.hpp). Shapes and pointers are checked at the call.
     struct PrefillFuse { bool conv1d, router, ba, shexp; };
     static const PrefillFuse& prefill_fuse() {
@@ -7716,6 +7766,18 @@ private:
                                                  xw::XbW::of(lw.wk.ptr, kv_dim_loc, 2048),
                                                  xw::XbW::of(lw.wv.ptr, kv_dim_loc, 2048)},
                                              {rk.d_qfull, rk.d_k, rk.d_v}, p, M);
+            } else if (const XbRows a = !kv_only &&
+                           xb_prefill_ok(q, rk.tree_active, lw.wq, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, wide) &&
+                           xb_prefill_ok(q, rk.tree_active, lw.wk, rk.d_k, kv_dim_loc, cfg.n_embd, M, wide) &&
+                           xb_prefill_ok(q, rk.tree_active, lw.wv, rk.d_v, kv_dim_loc, cfg.n_embd, M, wide) &&
+                           xb_rotation_same(lw.wq.ptr, lw.wk.ptr, cfg.n_embd) &&
+                           xb_rotation_same(lw.wq.ptr, lw.wv.ptr, cfg.n_embd)
+                           ? xb_rows(q, cfg.n_embd, M) : XbRows{}; a.x) {
+                ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
+                xb_quantize_cur(q, lw.wq, rk.d_cur, a, M, xe_reuse);
+                xb_project(q, lw.wq, a, rk.d_qfull, M);
+                xb_project(q, lw.wk, a, rk.d_k, M);
+                xb_project(q, lw.wv, a, rk.d_v, M);
 #endif
             } else {
                 if (!kv_only) {
@@ -8078,6 +8140,19 @@ private:
         }
 
         const bool fuse_qsa_gate_fwht = (lw.wo.type == GGML_XEBIT4) && (cfg.had_block == 128) && ((q_dim_loc % 128) == 0);
+#ifndef B70_XE_LPG
+        if (const XbRows a = fuse_qsa_gate_fwht && aligned_hc(rk.d_attn) && aligned_hc(rk.d_qgate) &&
+                             xb_prefill_ok(q, rk.tree_active, lw.wo, partial_override ? partial_override : rk.d_partial,
+                                           cfg.n_embd, q_dim_loc, M, wide)
+                             ? xb_rows(q, q_dim_loc, M) : XbRows{}; a.x) {
+            {
+                ScopedProfSink _(pr, l_out, static_cast<double>(M) * q_dim_loc * 9.0);
+                prof_emit(qwen4_xb::launch_gate_quant(q, rk.d_attn, rk.d_qgate, xb_signs(q, lw.wo.ptr, q_dim_loc), a.x, a.scale, q_dim_loc, M));
+            }
+            ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
+            xb_project(q, lw.wo, a, partial_override ? partial_override : rk.d_partial, M);
+        } else
+#endif
         if (fuse_qsa_gate_fwht) {
             float* rot = dpas_m8_rotation(q, M, q_dim_loc, wide, {{lw.wo, cfg.n_embd}}, nullptr, false);
             {
@@ -8367,6 +8442,10 @@ private:
                            ? q8p_prefill_plane(q, rk.d_cur, M, cfg.n_embd, can_reuse_cur(cur_pack, GGML_Q8_0_P)) : nullptr) {
                 prof_emit(qwen4_q8p::launch_f16(q, lw.wqkv_z.ptr, p, rk.d_qkvz, qkvz_stride, cfg.n_embd, M));
                 cur_plane = p;
+            } else if (const XbRows a = xb_prefill_ok(q, rk.tree_active, lw.wqkv_z, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide)
+                                        ? xb_rows(q, cfg.n_embd, M) : XbRows{}; a.x) {
+                xb_quantize_cur(q, lw.wqkv_z, rk.d_cur, a, M, can_reuse_cur(cur_pack, GGML_XEBIT4));
+                xb_project(q, lw.wqkv_z, a, rk.d_qkvz, M);
             } else
 #endif
             launch_cur_projection(q, lw.wqkv_z, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide,
@@ -8404,6 +8483,7 @@ private:
         bool fuse_ba_step = false;
         bool ba_done = false;
 #ifndef B70_XE_LPG
+        XbRows gdn_out_rows;   // set when the norm below has quantized the rows of the output projection
         if (prefill_fuse().ba && prefill_fuse_ok(q, rk.tree_active, M, wide) && lw.fused_ba && hv_local == qwen4_pf::kHeads &&
             cfg.n_embd == qwen4_pf::kE && (lw.w_ba.type == GGML_Q8_0_P || lw.w_ba.type == GGML_BF16) &&
             !lw.w_ba.dense_dpas_repacked && lw.w_ba.N == 2 * hv_local && lw.w_ba.K == cfg.n_embd &&
@@ -8661,6 +8741,18 @@ private:
                                 ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
                         }
                     }
+#ifndef B70_XE_LPG
+                    if (gdn_xe_fuse_prf && hv_local * S == v_dim_loc && z_stride % 16 == 0 && aligned_hc(z_ptr + z_off) && aligned_hc(rk.d_gdn_out) &&
+                        xb_prefill_ok(q, rk.tree_active, lw.ssm_out, partial_override ? partial_override : rk.d_partial,
+                                      cfg.n_embd, v_dim_loc, M, wide))
+                        gdn_out_rows = xb_rows(q, v_dim_loc, M);
+                    if (gdn_out_rows.x) {
+                        ScopedProfSink _(pr, "gdn_norm_sig", static_cast<double>(M) * v_dim_loc * 9.0);
+                        prof_emit(qwen4_xb::launch_gdn_norm_quant(q, rk.d_gdn_out, z_ptr + z_off, z_stride, lw.ssm_norm,
+                                                                  xb_signs(q, lw.ssm_out.ptr, v_dim_loc), gdn_out_rows.x, gdn_out_rows.scale,
+                                                                  v_dim_loc, M, cfg.rms_eps));
+                    } else
+#endif
                     if (gdn_xe_fuse_prf) {
                         const XeBit4PtrMeta meta_out = XeBit4MetaRegistry::instance().get(lw.ssm_out.ptr, v_dim_loc);
                         const int8_t* xe_signs = xebit4_scratch_pool().get_signs(q, meta_out.had_seed, meta_out.had_k_global > 0 ? meta_out.had_k_global : v_dim_loc);
@@ -8689,6 +8781,11 @@ private:
                 if (out_rot) launch_xebit4_fwht_f32(q, rk.d_gdn_norm, out_rot, M, v_dim_loc,
                                                    XeBit4MetaRegistry::instance().get(lw.ssm_out.ptr, v_dim_loc));
             }
+#ifndef B70_XE_LPG
+            if (gdn_out_rows.x) {
+                xb_project(q, lw.ssm_out, gdn_out_rows, p_out, M);
+            } else
+#endif
             if (out_rot) {
                 prof_emit(xebit4_dpas_m8::launch(q, lw.ssm_out.ptr, out_rot, p_out, cfg.n_embd, v_dim_loc, M));
             } else if ((!wide || wide_ring) && xe_gdn_out) {
@@ -9045,6 +9142,24 @@ private:
                 shexp_gu_done = true;
                 shexp_dpas = args;
             };
+            // Wave-8E speed mode: active experts per token (cfg.expert_used_count unless pruned). Every
+            // router/gate-up/down call of this layer uses the same value, so d_exp_ids / d_exp_wts rows
+            // have stride eff_top_k throughout (buffers are sized for cfg.expert_used_count).
+            const int eff_top_k = moe_top_k();
+#ifndef B70_XE_LPG
+            // Wave-26I: the fused router, and the shared-expert down launch that needs the sigmoids it leaves in
+            // d_router_logits[0..M-1]. Nothing in between writes d_router_logits.
+            const bool pf_router = prefill_fuse().router && prefill_fuse_ok(q, rk.tree_active, M, wide || wide_mtp) && M >= qwen4_pf::kRouterMinRows &&
+                cfg.expert_count == qwen4_pf::kExperts && cfg.n_embd == qwen4_pf::kE && (eff_top_k == 6 || eff_top_k == 8) &&
+                eff_top_k <= cfg.expert_used_count && lw.w_router.type == GGML_BF16 && !lw.w_router.dense_dpas_repacked &&
+                lw.w_router.N == cfg.expert_count && lw.w_router.K == cfg.n_embd && aligned_hc(lw.w_router.ptr) &&
+                aligned_hc(rk.d_cur) && aligned_hc(rk.d_router_logits);
+            const bool pf_shexp_down = pf_router && prefill_fuse().shexp && lw.has_shexp && aligned_hc(lw.w_gate_inp_shexp) &&
+                !lw.w_down_shexp.dense_dpas_repacked && lw.w_down_shexp.N == cfg.n_embd && lw.w_down_shexp.K == qwen4_pf::kSff &&
+                lw.w_gate_shexp.N == (lw.fused_shexp_gu ? 2 : 1) * qwen4_pf::kSff && aligned_hc(lw.w_down_shexp.ptr) &&
+                aligned_hc(rk.d_act) && aligned_hc(p_out);
+            bool shexp_act_rotated = false;   // Wave-26K: d_act holds the FP16 rotated rows of the down projection
+#endif
             // Plain wide only emits this pack for matching fused XeBit4 shared
             // and routed gates. Read it before MoE down can overwrite scratch.
             const bool wide_rot = cur_pack == CurPack::xebit_rotated && fast_wide_hc(q, M, wide, wide_mtp);
@@ -9076,6 +9191,15 @@ private:
                 qwen4_wide::xmx_wide::launch_q8_shexp_gate_up(q, lw.w_gate_shexp.ptr, p, rk.d_cur, lw.w_gate_inp_shexp,
                                                              rk.d_act, rk.d_up, M);
                 shexp_gu_done = true;
+            } else if (const XbRows a = pf_shexp_down && M >= 1024 && lw.fused_shexp_gu && can_reuse_cur(cur_pack, GGML_XEBIT4) &&
+                           lw.w_down_shexp.type == GGML_XEBIT4 && xb_rotation_ok(lw.w_down_shexp.ptr, qwen4_xb::kSff) &&
+                           xb_prefill_ok(q, rk.tree_active, lw.w_gate_shexp, rk.d_act, 2 * qwen4_xb::kSff, 2048, M, wide || wide_mtp)
+                           ? xb_rows(q, 2048, M) : XbRows{}; a.x) {
+                ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
+                xb_quantize_cur(q, lw.w_gate_shexp, rk.d_cur, a, M, true);
+                prof_emit(qwen4_xb::launch_shexp_gate_up(q, lw.w_gate_shexp.ptr, a.x, a.scale, xb_signs(q, lw.w_down_shexp.ptr, qwen4_xb::kSff),
+                                                         reinterpret_cast<sycl::half*>(rk.d_act), M));
+                shexp_act_rotated = shexp_gu_done = true;
             } else
 #endif
             if (lw.has_shexp && ((!wide && Md >= 33) || wide_rot) && can_reuse_cur(cur_pack, lw.w_gate_shexp.type)) {
@@ -9098,7 +9222,11 @@ private:
                                 q8p_prefill_ok(q, rk.tree_active, lw.w_gate_shexp, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, wide)
                                 ? q8p_prefill_plane(q, rk.d_cur, M, cfg.n_embd, true) : nullptr)
                             prof_emit(qwen4_q8p::launch_f16(q, lw.w_gate_shexp.ptr, p, rk.d_gate, 2 * sff, cfg.n_embd, M));
-                        else
+                        else if (const XbRows a = xb_prefill_ok(q, rk.tree_active, lw.w_gate_shexp, rk.d_gate, 2 * sff, cfg.n_embd, M, wide || wide_mtp)
+                                                  ? xb_rows(q, cfg.n_embd, M) : XbRows{}; a.x) {
+                            xb_quantize_cur(q, lw.w_gate_shexp, rk.d_cur, a, M, true);
+                            xb_project(q, lw.w_gate_shexp, a, rk.d_gate, M);
+                        } else
 #endif
                         launch_gemm_normed_xmx(q, lw.w_gate_shexp, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, true);
                     }
@@ -9122,26 +9250,14 @@ private:
                 }
                 shexp_gu_done = true;
             }
-            // Wave-8E speed mode: active experts per token (cfg.expert_used_count unless pruned). Every
-            // router/gate-up/down call of this layer uses the same value, so d_exp_ids / d_exp_wts rows
-            // have stride eff_top_k throughout (buffers are sized for cfg.expert_used_count).
-            const int eff_top_k = moe_top_k();
             static const bool use_fused_rtr = env_flag("B70_ESIMD_DECODE", true) && env_flag("B70_FUSED_ROUTER", false);
-            // Set when the router left sigmoid(d_cur . w_gate_inp_shexp) in d_router_logits[0..M-1]. Only the fused
-            // shared-expert down launch reads it; nothing in between writes d_router_logits.
-            [[maybe_unused]] bool router_emitted_shexp_sig = false;
             bool router_done = false;
 #ifndef B70_XE_LPG
-            if (prefill_fuse().router && prefill_fuse_ok(q, rk.tree_active, M, wide || wide_mtp) && M >= qwen4_pf::kRouterMinRows &&
-                cfg.expert_count == qwen4_pf::kExperts && cfg.n_embd == qwen4_pf::kE && (eff_top_k == 6 || eff_top_k == 8) &&
-                eff_top_k <= cfg.expert_used_count && lw.w_router.type == GGML_BF16 && !lw.w_router.dense_dpas_repacked &&
-                lw.w_router.N == cfg.expert_count && lw.w_router.K == cfg.n_embd && aligned_hc(lw.w_router.ptr) &&
-                aligned_hc(rk.d_cur) && aligned_hc(rk.d_router_logits)) {
+            if (pf_router) {
                 ScopedProfSink _(pr, l_rtr, static_cast<double>(lw.w_router.nbytes) + static_cast<double>(M) * cfg.n_embd * 4.0);
-                const float* gate = prefill_fuse().shexp && lw.has_shexp && aligned_hc(lw.w_gate_inp_shexp) ? lw.w_gate_inp_shexp : nullptr;
+                const float* gate = pf_shexp_down ? lw.w_gate_inp_shexp : nullptr;
                 prof_emit(qwen4_pf::launch_router(q, {lw.w_router.ptr, rk.d_cur, gate, rk.d_exp_ids, rk.d_exp_wts,
                                                       rk.d_router_logits, M, eff_top_k}));
-                router_emitted_shexp_sig = gate != nullptr;
                 router_done = true;
             }
 #endif
@@ -9678,12 +9794,15 @@ private:
                         q, lw.w_down_shexp.ptr, rk.d_act, rk.d_cur, lw.w_gate_inp_shexp, p_out, cfg.n_embd, sff, M);
                 }
 #ifndef B70_XE_LPG
-                if (!shexp_down_fused && router_emitted_shexp_sig && prefill_fuse_ok(q, rk.tree_active, M, wide || wide_mtp) &&
-                    sff == qwen4_pf::kSff && cfg.n_embd == qwen4_pf::kE && !lw.w_down_shexp.dense_dpas_repacked &&
-                    lw.w_down_shexp.N == cfg.n_embd && lw.w_down_shexp.K == sff && aligned_hc(lw.w_down_shexp.ptr) &&
-                    aligned_hc(rk.d_act) && aligned_hc(p_out)) {
+                if (shexp_act_rotated && shexp_down_fused) throw std::logic_error("Qwen4: rotated shared-expert rows reached another down path");
+                if (!shexp_down_fused && pf_shexp_down) {
                     const double bytes = static_cast<double>(lw.w_down_shexp.nbytes) + static_cast<double>(M) * cfg.n_embd * 8.0;
-                    if (lw.w_down_shexp.type == GGML_Q8_0_P) {
+                    if (shexp_act_rotated) {
+                        ScopedProfSink _(pr, l_sdn, bytes);
+                        prof_emit(qwen4_pf::launch_down<true>(q, lw.w_down_shexp.ptr, reinterpret_cast<const sycl::half*>(rk.d_act),
+                                                              rk.d_router_logits, p_out, M));
+                        shexp_down_fused = true;
+                    } else if (lw.w_down_shexp.type == GGML_Q8_0_P) {
                         sycl::ext::oneapi::bfloat16* p = nullptr;
                         float* sx = nullptr;
                         xmx_scratch_pool().acquire(q, static_cast<size_t>(M) * sff, 0, p, sx);

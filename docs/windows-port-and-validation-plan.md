@@ -27,8 +27,11 @@ performance and model qualification remain separate.
 ## 1. Get the Windows build sources
 
 If you already have the repository, work from its root. For a new source
-snapshot, export just the Arcane tree with Git for Windows. This avoids
-unrelated lab captures with colons in their filenames. Run from a fresh folder.
+snapshot, export just the Arcane tree with Git for Windows. The current tree
+no longer has colon-named captures, but an ordinary Windows checkout can still
+fail on deeply nested historical archive paths ([#604](https://github.com/steveseguin/b70-optimization-lab/issues/604)).
+The targeted export avoids those archives without changing Git or Windows
+path settings. Run from a fresh folder.
 
 ```powershell
 git clone --bare --depth 1 --filter=blob:none --branch main https://github.com/steveseguin/b70-optimization-lab.git arcane-source.git
@@ -44,6 +47,35 @@ documents checked by the portability suite.
 git --git-dir=arcane-source.git archive -o host-checks.zip main cli docs/windows-port-and-validation-plan.md docs/intel-gpu-support-matrix.md
 Expand-Archive -LiteralPath .\host-checks.zip -DestinationPath .
 ```
+
+### Working on the source with Git
+
+For contributions, create a sparse working copy instead of extracting ZIPs.
+This retains Git metadata and intentionally leaves the nested archival trees
+outside the working directory. Run in a new, empty folder:
+
+```powershell
+git init
+git remote add origin https://github.com/steveseguin/b70-optimization-lab.git
+git config remote.origin.promisor true
+git config remote.origin.partialclonefilter blob:none
+git fetch --no-tags --depth=1 --filter=blob:none origin main
+git sparse-checkout init --cone
+git sparse-checkout set arcane cli docs tools
+git checkout --detach FETCH_HEAD
+git status --short
+```
+
+The two Git configuration entries are local to this new repository. Replace
+`main` with a specific commit in the fetch command if reproducing a result.
+Create a local branch before editing (for example, `git switch -c my-change`).
+Do not expand the sparse checkout to the whole archive on Windows while #604
+is unresolved. This restricted checkout is not a full lab checkout.
+
+On [Wave26I's exact Windows runner check](https://github.com/steveseguin/b70-optimization-lab/actions/runs/51229298473/job/158238369356)
+the selected directories and root files materialized cleanly without
+long-path settings changes; 19 Windows Python serving smoke tests passed.
+This does not establish a Windows compiler build or native GPU inference.
 
 ## 2. Check the Windows host
 
