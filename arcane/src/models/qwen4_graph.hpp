@@ -156,6 +156,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_wide_fast.hpp"
 #include "qwen4_qsa_sparse_q8.hpp"
 #include "qwen4_qsa_sparse_int8.hpp"
+#include "qwen4_qsa_dense_int8.hpp"
 #ifndef B70_XE_LPG
 #include "qwen4_m8_fast.hpp"
 #include "qwen4_xebit4_moe_fast.hpp"
@@ -8211,6 +8212,11 @@ private:
                     launch_qsa_sparse_attn_256<true>(q, rk.d_q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
                                                      rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
                                                      h_loc, kv_loc, attn_scale);
+                } else if (quality_mode != QualityMode::Lossless &&
+                           qwen4_qsa_dense_int8::try_launch(q, {rk.d_q, k_q8, k_sc, v_q8, v_sc, rk.d_attn,
+                                                                M, pos0, h_loc, kv_loc, attn_scale},
+                                                            cfg.head_dim)) {
+                    // Wave-26Q: 0-spill ESIMD XMX dense Q8_0 prefill (B70_QSA_DENSE_Q8_INT8=0 restores the FA2 path below).
                 } else {
                     launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
                                                rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0,
