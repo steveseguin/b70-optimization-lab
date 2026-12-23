@@ -237,6 +237,36 @@ class TestBenchCodeSwarm(unittest.TestCase):
         with self.assertRaises(ValueError):
             bcs.parse_env_overrides(["=empty_key"])
 
+    def test_replica_timing_distinguishes_equal_counts_from_completion_tail(self) -> None:
+        def result(idx, replica, start, first, end, ok=True):
+            return bcs.RequestResult(idx=idx, ok=ok, start_t=start, first_tok_t=first,
+                                     end_t=end, ttft_ms=(first-start)*1000 if first is not None else None,
+                                     itl_ms=[], e2e_ms=(end-start)*1000, prompt_tokens=100 if ok else 0,
+                                     completion_tokens=4 if ok else 0, cached_tokens=50 if ok else 0,
+                                     replica=replica, finish_reason="length" if ok else "",
+                                     error="" if ok else "no header")
+        rows = [result(3, "1", 11, 12, 15), result(0, "0", 10, 10.5, 12),
+                result(2, "1", 10.5, 13, 17), result(1, "0", 10, 11, 13),
+                result(4, "", 10, None, 18, ok=False)]
+        cell = bcs.summarize_cell(rows, wall_s=8, concurrency=5, workload="shared_prefix",
+                                  prompt_tokens_target=100, max_tokens=4)
+        self.assertEqual(cell["replica_request_dist"], {"0": 2, "1": 2})
+        stats = cell["replica_timing"]
+        self.assertEqual(stats["0"]["last_success_end_offset_ms"], 3000)
+        self.assertEqual(stats["1"]["last_success_end_offset_ms"], 7000)
+        self.assertEqual(stats["1"]["first_start_offset_ms"], 500)
+        self.assertGreater(stats["1"]["e2e_p95_ms"], stats["0"]["e2e_p95_ms"])
+        self.assertEqual(stats["0"]["completion_tokens"], 8)
+        self.assertEqual(sum(v["prompt_tokens"] for v in stats.values()), cell["prompt_tokens_sum"])
+        self.assertEqual(sum(v["cached_tokens"] for v in stats.values()), cell["cached_tokens_sum"])
+        self.assertEqual(stats["unknown"]["errors"], 1)
+        self.assertEqual(stats["unknown"]["last_end_offset_ms"], 8000)
+        self.assertIsNone(stats["unknown"]["last_success_end_offset_ms"])
+        self.assertIsNone(stats["unknown"]["ttft_p95_ms"])
+        self.assertIsNone(stats["unknown"]["e2e_p95_ms"])
+        self.assertEqual(bcs.summarize_cell([], wall_s=1, concurrency=1, workload="independent",
+                                            prompt_tokens_target=100, max_tokens=4)["replica_timing"], {})
+
     def test_mock_sse_metrics_and_markdown(self) -> None:
         _MockSwarmHandler.counter = 0
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockSwarmHandler)
@@ -276,6 +306,8 @@ class TestBenchCodeSwarm(unittest.TestCase):
             self.assertGreaterEqual(indep_cell["ttft_p95_ms"], indep_cell["ttft_p50_ms"])
             self.assertGreater(indep_cell["itl_p50_ms"], 2.0)
             self.assertEqual(indep_cell["replica_request_dist"], {"0": 2, "1": 2})
+            self.assertEqual(sum(v["requests_ok"] for v in indep_cell["replica_timing"].values()), 4)
+            self.assertEqual(sum(v["completion_tokens"] for v in indep_cell["replica_timing"].values()), 16)
 
             shared_cell = bcs.run_swarm_cell(
                 base_url=url,
@@ -300,6 +332,7 @@ class TestBenchCodeSwarm(unittest.TestCase):
             self.assertGreater(shared_cell["prefix_cache_hit_tok_s"], 0.0)
             self.assertIsNotNone(shared_cell["prime_ttft_ms"])
             self.assertIs(shared_cell["prime_ok"], True)
+            self.assertEqual(sum(v["requests_ok"] for v in shared_cell["replica_timing"].values()), 4)
             self.assertIsNone(indep_cell["prime_ok"])
             self.assertGreater(shared_cell["health_delta"]["totals"]["wide_steps"], 0)
 
