@@ -23,6 +23,7 @@
 
 #include "qwen4_dflash2_host.hpp"
 #include "qwen4_df2_fast.hpp"
+#include "qwen4_df2_wide.hpp"
 #include "device.hpp"
 #include "safetensors.hpp"
 #include "tp_allreduce.hpp"
@@ -2428,9 +2429,10 @@ public:
     }
 
     // Batched multi-slot DFlash-2 trunk + LM head + per-row top-16 across n_act active slots.
+    // wide_dpas (Wave-27A): 9+ total rows may use the shared-weight-tile DPAS projections; Lossless passes false.
     void forward_topk_batch_rank(int r, sycl::queue& q, const BatchSlotDesc* items, int n_act,
                                  const ::b70::DevWeight& tok_embd, const LmSlice* lms,
-                                 ::b70::ProfAccum* pr = nullptr) {
+                                 ::b70::ProfAccum* pr = nullptr, bool wide_dpas = false) {
         if (!items || !lms || n_act < 1 || n_act > num_slots || n_act > MAX_BATCH_SLOTS)
             throw std::invalid_argument("qdf2: invalid batched forward slot count");
         auto& b = rb[static_cast<size_t>(r)];
@@ -2486,13 +2488,14 @@ public:
 
         float* y1 = b.y;
         if (fused) {
+            const bool wide = wide_dpas && ::b70::qdf2_wide::enabled() && !::b70::verify_mode_on();
             conv_res_norm_batch(q, nullptr, nullptr, nullptr, b.x, b.L[0].attn_norm, b.hh,
                                 b.batch_row_local, b.batch_row_mask, m_tot, false, eps, false);
             for (int l = 0; l < NL; ++l) {
                 auto& L = b.L[static_cast<size_t>(l)];
                 cproj_conv0_batch(q, L.attn_cproj, b.hh, b.dyn, L.attn_base, b.xc, b.batch_row_local,
                                   mbs.data(), args.row_off, n_act, m_tot);
-                project_trunk(q, L.wq, b.xc, b.qb, m_tot, mbs.data(), n_act);
+                project_trunk(q, L.wq, b.xc, b.qb, m_tot, mbs.data(), n_act, wide);
                 project_trunk_kv(q, L.wkv, b.xc, b.kvb, m_tot, mbs.data(), n_act);
                 {
                     float* qb = b.qb;
@@ -2523,20 +2526,21 @@ public:
                         else                attn_fused<ATTN_RH>(q, b, L, items[j].P0, sp.lo, sp.nctx, nk, span, nch, mb, scale, ring_off, roff);
                     }
                 }
-                project_trunk(q, L.wo, b.ah, b.ao, m_tot, mbs.data(), n_act);
+                project_trunk(q, L.wo, b.ah, b.ao, m_tot, mbs.data(), n_act, wide);
                 conv_res_norm_batch(q, b.ao, b.dyn, L.attn_base, b.x, L.mlp_norm, b.hh,
                                     b.batch_row_local, b.batch_row_mask, m_tot, false, eps, true);
 
                 cproj_conv0_batch(q, L.mlp_cproj, b.hh, b.dyn, L.mlp_base, b.xc, b.batch_row_local,
                                   mbs.data(), args.row_off, n_act, m_tot);
-                project_trunk(q, L.wgu, b.xc, b.gu, m_tot, mbs.data(), n_act);
-                {
+                if (!wide || L.wgu.type != ::b70::GGML_Q4_0_P ||
+                    !::b70::qdf2_wide::launch(q, L.wgu.ptr, b.xc, b.act, L.wgu.N, L.wgu.K, m_tot, true)) {
+                    project_trunk(q, L.wgu, b.xc, b.gu, m_tot, mbs.data(), n_act);
                     const size_t total = static_cast<size_t>(m_tot) * F;
                     const size_t nwg = (total + SiluMulK::WG - 1) / SiluMulK::WG;
                     ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(nwg * SiluMulK::WG, SiluMulK::WG),
                                                     SiluMulK{b.gu, b.act, m_tot}));
                 }
-                project_trunk(q, L.wdown, b.act, b.ao, m_tot, mbs.data(), n_act);
+                project_trunk(q, L.wdown, b.act, b.ao, m_tot, mbs.data(), n_act, wide);
                 if (l + 1 < NL) {
                     conv_res_norm_batch(q, b.ao, b.dyn, L.mlp_base, b.x, b.L[static_cast<size_t>(l + 1)].attn_norm,
                                         b.hh, b.batch_row_local, b.batch_row_mask, m_tot, false, eps, true);
@@ -3015,7 +3019,8 @@ public:
 private:
     // Test the full projection before the legacy batched path splits rows by slot.
     void project_trunk(sycl::queue& q, const ::b70::DevWeight& w, const float* x, float* y,
-                       int rows, const int* counts = nullptr, int n_items = 0) const {
+                       int rows, const int* counts = nullptr, int n_items = 0, bool wide = false) const {
+        if (wide && w.type == ::b70::GGML_Q4_0_P && ::b70::qdf2_wide::launch(q, w.ptr, x, y, w.N, w.K, rows, false)) return;
         if (w.type == ::b70::GGML_Q4_0_P && trunk_dpas_m8_enabled(rows)) {
             if (auto ev = ::b70::q40p_dpas_m8::launch_q40p(q, w.ptr, x, y, w.N, w.K, rows)) {
                 ::b70::prof_emit(std::move(*ev));

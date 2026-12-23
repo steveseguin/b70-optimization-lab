@@ -13,6 +13,7 @@ NOT replace the native Card-0 A/B and continuation gate listed in #606.
 import itertools
 import math
 import re
+import struct
 import unittest
 from pathlib import Path
 
@@ -959,6 +960,77 @@ class TestBetaGAndConvShapeAlignmentGuards(unittest.TestCase):
                 eval_path(env, target)[attr] = bad_val
             self.assertFalse(eval_ast(GUARDS.conv_ast, env), msg=f"{key}={bad_val} did not disable conv fusion")
 
+    def test_beta_g_softplus_extremes_and_cur_planes(self):
+        # #606: both supported weight types, both FP32 cur and FP16 plane producer modes, and
+        # extreme finite preactivation / softplus values yielding finite results near reference.
+        fn = norm_ws(GUARDS.fusion)
+        for m in (64, 256, 257, 512):
+            for wt in ("GGML_Q8_0_P", "GGML_BF16"):
+                for plane_ptr in (None, 0x200000):
+                    env = GUARDS.base_env(M=m)
+                    env["lw"]["w_ba"]["type"] = wt
+                    env["cur_plane"] = plane_ptr
+                    self.assertTrue(eval_ast(GUARDS.ba_ast, env), msg=(m, wt, plane_ptr))
+
+        # PLANE=true reads FP16 plane; PLANE=false reads FP32 cur and converts via to_half.
+        for s in (
+            "if constexpr (PLANE) a[i] = load_f16(plane, M, m0 + i / 2 * 8, k + i % 2 * 16);",
+            "else a[i] = qwen4_hc::to_half<128>(load_f32(cur, M, m0 + i / 2 * 8, k + i % 2 * 16));",
+            "return esx::lsc_load_2d<float, 16, 8, 1, false, false>(x, p, static_cast<unsigned>(M) - 1u, p, k, m);",
+            "return esx::lsc_load_2d<hf, 16, 8, 1, false, false>(x, p, static_cast<unsigned>(M) - 1u, p, k, m);",
+            "1.0f / (1.0f + es::exp(es::simd<float, 32>(-b)))",
+            "es::exp(es::simd<float, 32>(-es::abs<float>(al)))",
+            "const es::simd<float, 32> z = e / (2.0f + e), z2 = z * z;",
+            "2.0f * z * (1.0f + z2 * (1.f / 3",
+            "1.f / 11 + z2 * (1.f / 13))",
+            "pos.merge(al, al > 0.0f);",
+            "(pos + l) * es::block_load<float, 32>(ssm_a)",
+        ):
+            self.assertIn(norm_ws(s), fn, msg=s)
+
+        # Bind qwen4_hc::to_half saturation clamp (kHalfMaxBits = 0x477fe000 = 65504.0f).
+        hc_n = norm_ws(strip_comments_keep_lines(HC_PATH.read_text()))
+        self.assertIn("kHalfMaxBits=0x477fe000u", hc_n)
+        self.assertIn(norm_ws("(a > kHalfMaxBits) & (a <= 0x7f800000u)"), hc_n)
+
+        def to_half_replica(v: float) -> float:
+            if abs(v) > 65504.0 and math.isfinite(v):
+                v = math.copysign(65504.0, v)
+            return struct.unpack("e", struct.pack("e", v))[0]
+
+        for v in (0.0, -0.0, 5.96e-8, -5.96e-8, 1e-4, -1e-4, 60000.0, -60000.0,
+                  65504.0, -65504.0, 65505.0, -65505.0, 1e6, -1e6, 3.0e38, -3.0e38):
+            h = to_half_replica(v)
+            self.assertTrue(math.isfinite(h), msg=v)
+            self.assertLessEqual(abs(h), 65504.0, msg=v)
+
+        # Softplus series replica from the kernel (exp argument is always -|al| <= 0, never overflows).
+        def kernel_softplus(a: float) -> float:
+            e = math.exp(-abs(a))
+            z = e / (2.0 + e)
+            z2 = z * z
+            l = 2.0 * z * (1.0 + z2 * (1.0 / 3 + z2 * (1.0 / 5 + z2 * (1.0 / 7 + z2 * (
+                1.0 / 9 + z2 * (1.0 / 11 + z2 * (1.0 / 13)))))))
+            pos = a if a > 0.0 else 0.0
+            return pos + l
+
+        for a in (-3.0e38, -65504.0, -1000.0, -100.0, -20.0, -10.0, -1.0, -0.5, -1e-3, -1e-7,
+                  0.0, 1e-7, 1e-3, 0.5, 1.0, 10.0, 20.0, 100.0, 1000.0, 65504.0, 3.0e38):
+            for dt in (-1.0, 0.0, 1.0):
+                for ssm_a in (0.25, 1.0, 2.0):
+                    al = a + dt
+                    g = kernel_softplus(al) * ssm_a
+                    ref = (max(al, 0.0) + math.log1p(math.exp(-abs(al)))) * ssm_a
+                    self.assertTrue(math.isfinite(g), msg=(a, dt, ssm_a))
+                    self.assertAlmostEqual(g, ref, delta=1e-6 * max(1.0, abs(ref)))
+
+        for b in (-80.0, -20.0, -1.0, 0.0, 1.0, 20.0, 80.0):
+            beta = 1.0 / (1.0 + math.exp(-b))
+            # Saturates to 1.0 in float64 for large positive b; finite and in [0, 1] always.
+            self.assertTrue(math.isfinite(beta) and 0.0 <= beta <= 1.0)
+            if abs(b) <= 20.0:
+                self.assertTrue(0.0 < beta < 1.0)
+
 
 def eval_path(env: dict, dotted: str):
     cur = env
@@ -1322,6 +1394,138 @@ class TestRouterAndSharedExpertCoupling(unittest.TestCase):
             "M": "M",
         }
         self.assertEqual(bargs, [beta_arg_for_field[f] for f in beta_fields])
+
+    def test_down_consumer_row_sigmoid_and_residual_ragged_tail(self):
+        # #606: shared residual row m multiplies sig[m] (not a neighbor row's sigmoid) and ragged
+        # tail rows m >= M never store into out. Bound to the live Down epilogue and store_tile.
+        fn = norm_ws(GUARDS.fusion)
+        for s in (
+            "static constexpr int N = kE, K = kSff, MT = 4, ROWS = MT * 8 * WM",
+            "const bool live = m0 < M;",
+            "if (!live) return;",
+            "const int m0 = static_cast<int>(it.get_group(1)) * ROWS + t * MT * 8;",
+            "const es::simd<float, 32> s = es::block_load<float, 32>(sig + m0);",
+            "const int m = m0 + i % MT * 8, n = n0 + i / MT * 16;",
+            "y.template select<16, 1>(r * 16) *= float(s[i % MT * 8 + r]);",
+            "y += esx::lsc_load_2d<float, 16, 8, 1, false, false>(out, op, mh, op, n, m);",
+            "qwen4_hc::store_tile<float>(out, N, M, m, n, y);",
+            "return M > 256 ? launch_down_tiled<XB, 2, 8, 128>(q, W, X, sig, out, M) : launch_down_tiled<XB, 1, 8, 256>(q, W, X, sig, out, M);",
+        ):
+            self.assertIn(norm_ws(s), fn, msg=s)
+
+        hc = strip_comments_keep_lines(HC_PATH.read_text())
+        st_n = norm_ws(extract_block_after(hc, "SYCL_ESIMD_FUNCTION inline void store_tile("))
+        for s in ("if (m + 8 <= M)", "if (m + r < M)",
+                  "es::block_store<T, 16>(y + static_cast<size_t>(m + r) * width + c"):
+            self.assertIn(norm_ws(s), st_n, msg=s)
+
+        N = GUARDS.k["kE"]
+        MT = 4
+        for NT, WM in ((2, 8), (1, 8)):  # launch_down instantiations for M > 256 and M <= 256
+            COLS = NT * 16
+            ROWS = MT * 8 * WM
+            gn = N // COLS
+            # Column tiles cover 0..N-1 exactly once (residual n = n0 + i / MT * 16 matches y lanes).
+            col_hits = [0] * N
+            for g_n in range(gn):
+                n0 = g_n * COLS
+                for nt_idx in range(NT):
+                    for c in range(16):
+                        col_hits[n0 + nt_idx * 16 + c] += 1
+            self.assertEqual(col_hits, [1] * N)
+
+            for M in (384, 385, 511, 512, 513, 1023, 1024, 1025):
+                self.assertGreaterEqual(4096 * GUARDS.k["kExperts"], M + 32)  # sig load headroom in alloc
+                sig = [0.25 + 3.0 * m for m in range(M)]  # distinct per row -> cross-row aliasing fails
+                row_hits = [0] * M
+                out_of_bounds = 0
+                sig_alloc = sig + ["pad"] * 32  # d_router_logits allocation is prefill_mb_cap * kExperts floats
+                for g_m in range((M + ROWS - 1) // ROWS):
+                    for t in range(WM):
+                        m0 = g_m * ROWS + t * MT * 8
+                        if m0 >= M:
+                            continue  # if (!live) return before loading s
+                        self.assertLessEqual(m0 + 32, len(sig_alloc))
+                        s_vec = sig_alloc[m0:m0 + 32]  # block_load<float, 32>(sig + m0)
+                        for i in range(MT * NT):
+                            for r in range(8):
+                                s_lane = (i % MT) * 8 + r
+                                self.assertLess(s_lane, 32)
+                                row = m0 + (i % MT) * 8 + r
+                                sig_val = s_vec[s_lane]
+                                if row < M:  # store_tile bounds guard (m + r < M)
+                                    row_hits[row] += 1
+                                    self.assertEqual(sig_val, sig[row], msg=(NT, M, row))
+                                else:
+                                    out_of_bounds += 1
+                # Each live thread covers 32 rows from 32-aligned m0: overhang iff M % 32 != 0.
+                self.assertEqual(out_of_bounds == 0, M % 32 == 0, msg=(NT, M))
+                self.assertEqual(row_hits, [NT] * M, msg=(NT, M))
+
+    def test_shared_sigmoid_gate_wiring_and_fp32_reference(self):
+        # #606: shared sigmoid producer runs only when pf_shexp_down consumes sig, and matches
+        # the unfused FP32 reference sigmoid(cur . w_gate) gating; router off -> down off fallback.
+        gn = norm_ws(GUARDS.graph)
+        self.assertEqual(norm_ws(GUARDS.gate_expr), norm_ws("pf_shexp_down ? lw.w_gate_inp_shexp : nullptr"))
+        self.assertIn(norm_ws("aligned_hc(lw.w_gate_inp_shexp)"), norm_ws(GUARDS.pf_shexp_down_expr))
+        gate_ast = CppExprParser(GUARDS.gate_expr).parse()
+        for pf_down, expected_gate in ((True, "gate_ptr"), (False, None)):
+            env = GUARDS.base_env()
+            env["pf_shexp_down"] = pf_down
+            env["lw"]["w_gate_inp_shexp"] = "gate_ptr"
+            self.assertEqual(eval_ast(gate_ast, env), expected_gate)
+
+        for rtr_f, sh_f in itertools.product((False, True), repeat=2):
+            flags = {"conv1d": True, "router": rtr_f, "ba": True, "shexp": sh_f}
+            r = GUARDS.eval_pf_router(flags=flags)
+            d = GUARDS.eval_pf_shexp_down(flags=flags)
+            self.assertEqual(r, rtr_f)
+            self.assertEqual(d, rtr_f and sh_f)  # router off => down never on (no unproduced sig)
+            if d:
+                self.assertTrue(r)
+
+        fn = norm_ws(GUARDS.fusion)
+        self.assertIn(norm_ws("dot += x * es::simd<float, 128>(g.template replicate<8>());"), fn)
+        self.assertIn(norm_ws("es::slm_scatter<float, 8>(es::simd<uint32_t, 8>(SIG + static_cast<uint32_t>(cn % MT * 8 * PER_ROW + lid / MT) * 4u, PER_ROW * 4u), h1);"), fn)
+        self.assertIn(norm_ws("1.0f / (1.0f + es::exp(es::simd<float, 1>(-d)))"), fn)
+        self.assertIn(norm_ws("const float d = es::reduce<float>(es::slm_block_load<float, PER_ROW>(SIG +"), fn)
+        ops = strip_comments_keep_lines(OPS_PATH.read_text())
+        add_body = extract_block_after(ops, "inline void launch_add_sigmoid_gated_shexp(")
+        an = norm_ws(add_body)
+        for s in ("if (w_gate)", "g = 1.0f / (1.0f + sycl::exp(-tot));", "dm[i] += g * sm[i];"):
+            self.assertIn(norm_ws(s), an, msg=s)
+
+        # Model Router::stage FP32 dot + 16->8->4->2->1 binary-tree fold + SIG scatter vs sequential FP32 ref.
+        k = GUARDS.k["kE"]
+        w_gate = [0.5] * k  # |d| <= 0.5 * 0.075 * k = 76.8 < 80 -> float32 exp(-d) never overflows
+        for row_scale in (1.0, 1.5, -1.5):
+            cur = [math.sin(m * 1.7 + j * 0.13) * 0.05 * row_scale for m in range(5) for j in range(k)]
+            for m in range(5):
+                # Emulate Router::stage accumulation across 16-col chunks then pairwise tree fold 16->8->4->2->1.
+                lanes = [0.0] * 16
+                for j0 in range(0, k, 16):
+                    for lane in range(16):
+                        lanes[lane] += cur[m * k + j0 + lane] * w_gate[j0 + lane]
+                h8 = [lanes[i] + lanes[i + 8] for i in range(8)]
+                h4 = [h8[i] + h8[i + 4] for i in range(4)]
+                h2 = [h4[i] + h4[i + 2] for i in range(2)]
+                d_tree = h2[0] + h2[1]
+                d_seq = sum(cur[m * k + j] * w_gate[j] for j in range(k))
+                self.assertLessEqual(abs(d_tree), 80.0)
+                g_prod = 1.0 / (1.0 + math.exp(-d_tree))
+                g_ref = 1.0 / (1.0 + math.exp(-d_seq))
+                self.assertTrue(math.isfinite(g_prod) and 0.0 < g_prod < 1.0)
+                self.assertAlmostEqual(g_prod, g_ref, places=12)
+                for col in (0, 17, 511, k - 1):
+                    residual = math.sin(col * 0.05 + m)
+                    down_row = math.cos(col * 0.13 - m)
+                    self.assertAlmostEqual(residual + g_prod * down_row,
+                                           residual + g_ref * down_row, places=12)
+        for d in (-80.0, -20.0, -1.0, 0.0, 1.0, 20.0, 80.0):
+            g = 1.0 / (1.0 + math.exp(-d))
+            self.assertTrue(math.isfinite(g) and 0.0 <= g <= 1.0)
+            if abs(d) <= 20.0:
+                self.assertTrue(0.0 < g < 1.0)
 
 
 class TestProfilingAndFallbackPreservation(unittest.TestCase):
@@ -1697,6 +1901,108 @@ class TestOfflineKernelBoundaryMath(unittest.TestCase):
             ref_order = sorted(range(256), key=lambda i: (-math.exp(logits[i] - max(logits)), i))[:top_k]
             self.assertEqual(pe, ref_order)
             self.assertEqual(len(set(pe)), top_k)
+
+    def test_conv_alternating_fused_fallback_consumes_prior_state(self):
+        # #606: old three-row conv state is consumed before last-three write across alternating
+        # fused and fallback chunks with prior nonzero state, sharing the same conv_ptr buffer.
+        lc = extract_block_after(GUARDS.fusion, "inline sycl::event launch_conv(")
+        self.assertLess(lc.index("emit(q.parallel_for("), lc.index("ConvState<T>{"))
+
+        conv_m = re.search(r"\bstruct Conv\s*\{", GUARDS.fusion)
+        cb = GUARDS.fusion.index("{", conv_m.start())
+        conv_body = GUARDS.fusion[cb + 1:matching_delim(GUARDS.fusion, cb, "{", "}")]
+        conv_stores = list(re.finditer(r"block_store[^;]*;", conv_body))
+        self.assertTrue(conv_stores)
+        for m in conv_stores:
+            self.assertIsNone(re.search(r"\bst\b", m.group(0)), msg="Conv must not write conv_state")
+
+        gn = norm_ws(GUARDS.graph)
+        self.assertIn(norm_ws("const qwen4_pf::Conv<8> conv{rk.d_qkvz, lw.ssm_conv1d, conv_ptr,"), gn)
+        self.assertIn(norm_ws(
+            "launch_conv1d_silu_l2norm_split_strided<128>(q, rk.d_qkvz, in_stride, lw.ssm_conv1d, conv_ptr,"), gn)
+
+        # Wave-26Z default FP16 conv path (qwen4_gdn_v2::ConvF16) must also preserve read-only st before ConvState<hf>.
+        step_hdr = strip_comments_keep_lines((FUSION_PATH.parent / "qwen4_gdn_step_fast.hpp").read_text())
+        lc16 = extract_block_after(step_hdr, "inline sycl::event launch_conv(")
+        self.assertLess(lc16.index("emit(q.parallel_for("), lc16.index("ConvState<hf>{"))
+        conv16_m = re.search(r"\bstruct ConvF16\s*\{", step_hdr)
+        self.assertIsNotNone(conv16_m)
+        c16b = step_hdr.index("{", conv16_m.start())
+        conv16_body = step_hdr[c16b + 1:matching_delim(step_hdr, c16b, "{", "}")]
+        conv16_stores = list(re.finditer(r"block_store[^;]*;", conv16_body))
+        self.assertTrue(conv16_stores)
+        for m in conv16_stores:
+            self.assertIsNone(re.search(r"\bst\b", m.group(0)), msg="ConvF16 must not write conv_state")
+        self.assertIn(norm_ws("qwen4_gdn_v2::launch_conv(q, conv_v2, conv_ptr,"), gn)
+
+        ops = strip_comments_keep_lines(OPS_PATH.read_text())
+        ref_launch = extract_block_after(ops, "void launch_conv1d_silu_l2norm_split_strided(")
+        ref_n = norm_ws(ref_launch)
+        self.assertIn(norm_ws("if (M >= 16 && ring_n_slabs <= 1 && state_snaps == nullptr)"), ref_n)
+        # Fallback main kernel also finishes before the st[0..2] tail overwrite on the in-order queue.
+        self.assertLess(ref_n.index("Conv1dSiluL2NormSplitPrefillKernel<S_CONST>{"), ref_n.index("st[0]="))
+        for i in range(3):
+            self.assertIn(norm_ws(
+                f"st[{i}] = qkvz_in[static_cast<size_t>(M - {3 - i}) * in_row_stride + c];"), ref_n)
+        kern_n = norm_ws(extract_block_after(ops, "struct Conv1dSiluL2NormSplitPrefillKernel"))
+        for s in ("if (m >= 3)", "s0 = st[0]; s1 = st[1]; s2 = st[2];",
+                  "s0 = st[2]; s1 = qkvz_in[static_cast<size_t>(0) * in_row_stride + c];"):
+            self.assertIn(norm_ws(s), kern_n, msg=s)
+
+        # Basis-exact row-identity chain: negative indices -3, -2, -1 denote prior state[0..2].
+        state = [("nonzero_prior_state", tap) for tap in range(3)]
+        initial_state = list(state)
+        base = 0
+        schedule = [
+            (63, "fallback"), (64, "fused"), (65, "fused"), (71, "fallback"),
+            (72, "fused"), (73, "fallback"), (17, "fallback"), (128, "fused"),
+            (129, "fused"), (33, "fallback"), (72, "fused"), (71, "fused"),
+        ]
+        modes_seen = set()
+        for M, mode in schedule:
+            rows = [("row", base + m) for m in range(M)]
+            tap_row = lambda k: state[k + 3] if k < 0 else rows[k]
+            modes_seen.add(mode)
+
+            if mode == "fused":
+                self.assertGreaterEqual(M, 64)
+                R = 8
+                for m0 in range(0, M, R):
+                    # m0 == 0 loads st via select<32,3>; m0 > 0 reads rows m0-3..m0-1 from qkvz_in.
+                    s = ([None, state[0], state[1], state[2]] if m0 == 0
+                         else [None, rows[m0 - 3], rows[m0 - 2], rows[m0 - 1]])
+                    for b in range(0, R, 4):
+                        for j in range(4):
+                            m = m0 + b + j
+                            if m >= M:
+                                continue
+                            s[j] = rows[m]
+                            ops_src = [s[(j + 1) & 3], s[(j + 2) & 3], s[(j + 3) & 3], s[j]]
+                            expected = [tap_row(m - 3), tap_row(m - 2), tap_row(m - 1), rows[m]]
+                            self.assertEqual(ops_src, expected, msg=(mode, M, m0, m))
+            else:
+                # M >= 16 branch of launch_conv1d_silu_l2norm_split_strided (conv_ring is False here).
+                self.assertGreaterEqual(M, 16)
+                for m in range(M):
+                    if m >= 3:
+                        src = [rows[m - 3], rows[m - 2], rows[m - 1]]
+                    elif m == 2:
+                        src = [state[2], rows[0], rows[1]]
+                    elif m == 1:
+                        src = [state[1], state[2], rows[0]]
+                    else:
+                        src = [state[0], state[1], state[2]]
+                    self.assertEqual(src + [rows[m]],
+                                     [tap_row(m - 3), tap_row(m - 2), tap_row(m - 1), rows[m]],
+                                     msg=(mode, M, m))
+
+            # State write happens only after every row m of the chunk consumed the prior state.
+            state = [rows[M - 3], rows[M - 2], rows[M - 1]]
+            base += M
+
+        self.assertEqual(modes_seen, {"fused", "fallback"})
+        self.assertNotEqual(state, initial_state)
+        self.assertEqual(state, [("row", base - 3), ("row", base - 2), ("row", base - 1)])
 
 
 if __name__ == "__main__":

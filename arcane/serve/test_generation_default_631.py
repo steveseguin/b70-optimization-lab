@@ -3,6 +3,8 @@ import contextlib
 import io
 import json
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import universal_server as server
 from test_wave15l_serving import make_request, run
@@ -70,6 +72,13 @@ class OmittedGenerationLimitTests(unittest.TestCase):
         self.assertGreater(expected, 512, "fixture prompt must leave more than 512 tokens of room")
         self.assertEqual(budget, expected)
         self.assertNotEqual(budget, 512)
+
+    @staticmethod
+    def _probe_limit_payload(path, payload):
+        # Ollama adapters read options.num_predict and drop top-level max_tokens.
+        if path.startswith("/api/"):
+            return {**payload, "options": {**payload.get("options", {}), "num_predict": 1}}
+        return {**payload, "max_tokens": 1}
 
     def test_chat_completions_omitted_and_null_limits_stream_and_non_stream(self):
         variants = (
@@ -162,12 +171,13 @@ class OmittedGenerationLimitTests(unittest.TestCase):
                 ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
                 ("/api/chat", {"model": "fixture", "messages": [{"role": "user", "content": "hi"}],
                                "options": {"num_predict": -1}}),
+                ("/api/generate", {"model": "fixture", "prompt": "hi", "options": {"num_predict": -1}}),
             ):
                 with self.subTest(path=path, room_left=room_left):
                     # Measure prompt length once with an explicit tiny budget, then size ctx to it.
                     self.calls.clear()
                     self.engine.ctx = 4096
-                    self.assertEqual(self.post(path, {**payload, "max_tokens": 1})[0], 200)
+                    self.assertEqual(self.post(path, self._probe_limit_payload(path, payload))[0], 200)
                     prompt_len = self.calls[-1][0]
                     self.engine.ctx = prompt_len + room_left
                     self.calls.clear()
@@ -175,6 +185,143 @@ class OmittedGenerationLimitTests(unittest.TestCase):
                     self.assertEqual(status, 200, body)
                     self.assertEqual(self.calls[-1][1], room_left)
                     self.assertLess(self.calls[-1][1], 512)
+
+    def test_ollama_generate_num_predict_minus_one_uses_room(self):
+        for stream in (False, True):
+            for room_left in (None, 5, 1):
+                with self.subTest(stream=stream, room_left=room_left):
+                    payload = {"model": "fixture", "prompt": "hi",
+                               "options": {"num_predict": -1}, "stream": stream}
+                    self.engine.ctx = 4096
+                    self.calls.clear()
+                    self.assertEqual(self.post("/api/generate", self._probe_limit_payload("/api/generate", payload))[0], 200)
+                    prompt_len = self.calls[-1][0]
+                    self.engine.ctx = prompt_len + room_left if room_left is not None else 4096
+                    self.calls.clear()
+                    status, _, body = self.post("/api/generate", payload)
+                    self.assertEqual(status, 200, body)
+                    if room_left is None:
+                        self.assert_context_room_budget()
+                        expected_reason = "stop"
+                    else:
+                        self.assertEqual(self.calls[-1][1], room_left)
+                        expected_reason = "length" if room_left == 1 else "stop"
+                    last = body[-1] if stream else body
+                    self.assertTrue(last["done"])
+                    self.assertEqual(last["done_reason"], expected_reason)
+
+    def test_scheduler_replica_uses_wide_context_room(self):
+        # A non-None scheduler makes _post pass wide=True, which honors ctx room even without has_native_ctx.
+        self.replica.scheduler = SimpleNamespace(wide_cache_enabled=False)
+        self.engine.has_native_ctx = False
+        with mock.patch.object(server, "_generation_room", wraps=server._generation_room) as room_fn:
+            for path, payload in (
+                ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+                ("/api/chat", {"model": "fixture", "messages": [{"role": "user", "content": "hi"}],
+                               "options": {"num_predict": -1}}),
+                ("/api/generate", {"model": "fixture", "prompt": "hi", "options": {"num_predict": -1}}),
+            ):
+                with self.subTest(path=path):
+                    self.engine.ctx = 4096
+                    self.calls.clear()
+                    self.assertEqual(self.post(path, self._probe_limit_payload(path, payload))[0], 200)
+                    prompt_len = self.calls[-1][0]
+                    room = 77
+                    self.engine.ctx = prompt_len + room
+                    self.calls.clear()
+                    status, _, body = self.post(path, payload)
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(self.calls[-1][1], room)
+            self.assertTrue(room_fn.called)
+            self.assertTrue(all(call.kwargs.get("wide") is True for call in room_fn.call_args_list))
+
+        # Control: without scheduler and has_native_ctx=False, room is None -> unbounded _MAX_GENERATION_TOKENS.
+        self.replica.scheduler = None
+        self.engine.ctx = 4096
+        self.calls.clear()
+        status, _, body = self.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.calls[-1][1], server._MAX_GENERATION_TOKENS)
+
+    def test_negative_room_prompt_exceeding_ctx_returns_400(self):
+        routes = (
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "stream": True}),
+            ("/api/chat", {"model": "fixture", "messages": [{"role": "user", "content": "hi"}],
+                           "options": {"num_predict": -1}}),
+            ("/api/generate", {"model": "fixture", "prompt": "hi", "options": {"num_predict": -1}}),
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            for path, payload in routes:
+                self.engine.ctx = 4096
+                self.calls.clear()
+                self.assertEqual(self.post(path, self._probe_limit_payload(path, payload))[0], 200)
+                prompt_len = self.calls[-1][0]
+                self.assertGreater(prompt_len, 2)
+                for overhang in (1, prompt_len - 1):
+                    ctx = prompt_len - overhang  # 1 <= ctx < prompt_count -> room < 0
+                    self.assertGreaterEqual(ctx, 1)
+                    self.assertLess(ctx, prompt_len)
+                    with self.subTest(path=path, stream=payload.get("stream"), overhang=overhang):
+                        self.engine.ctx = ctx
+                        self.calls.clear()
+                        status, _, body = self.post(path, payload)
+                        self.assertEqual(status, 400, body)
+                        self.assertEqual(body["error"]["code"] if isinstance(body["error"], dict)
+                                         else body["code"], "context_length_exceeded")
+                        self.assertEqual(self.calls, [])
+
+    def test_count_equal_to_room_reports_length_finish_reason(self):
+        state = {"emit": 0}
+
+        def fake_gen(prompt_ids, max_tokens, stop_ids, on_token, on_flush=None,
+                     on_prefill=None, **_kwargs):
+            self.calls.append((len(prompt_ids), max_tokens))
+            if on_prefill is not None:
+                on_prefill(0)
+            n = min(state["emit"], max_tokens)
+            for _ in range(n):
+                on_token(65)
+            if on_flush is not None:
+                on_flush()
+            return n, "stop"  # worker reports EOS even when it emitted the full budget
+
+        routes = (
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, False),
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, True),
+            ("/api/chat", {"model": "fixture", "messages": [{"role": "user", "content": "hi"}],
+                           "options": {"num_predict": -1}}, False),
+            ("/api/chat", {"model": "fixture", "messages": [{"role": "user", "content": "hi"}],
+                           "options": {"num_predict": -1}}, True),
+            ("/api/generate", {"model": "fixture", "prompt": "hi", "options": {"num_predict": -1}}, False),
+            ("/api/generate", {"model": "fixture", "prompt": "hi", "options": {"num_predict": -1}}, True),
+        )
+        room = 20
+        try:
+            for path, base, stream in routes:
+                payload = {**base, "stream": stream}
+                self.engine.ctx = 4096
+                self.replica.generate_with_reason = self._fake_generate
+                self.calls.clear()
+                self.assertEqual(self.post(path, self._probe_limit_payload(path, payload))[0], 200)
+                prompt_len = self.calls[-1][0]
+                self.engine.ctx = prompt_len + room
+                self.replica.generate_with_reason = fake_gen
+                for emit, expected_reason in ((room, "length"), (room - 1, "stop")):
+                    with self.subTest(path=path, stream=stream, emit=emit):
+                        state["emit"] = emit
+                        self.calls.clear()
+                        status, _, body = self.post(path, payload)
+                        self.assertEqual(status, 200, body)
+                        self.assertEqual(self.calls[-1][1], room)
+                        if path.startswith("/api/"):
+                            last = body[-1] if stream else body
+                            self.assertEqual(last["done_reason"], expected_reason)
+                        else:
+                            last = body[-1] if stream else body
+                            self.assertEqual(last["choices"][0]["finish_reason"], expected_reason)
+        finally:
+            self.replica.generate_with_reason = self._fake_generate
 
     def test_prompt_leaving_no_room_returns_context_length_exceeded_without_generating(self):
         self.calls.clear()

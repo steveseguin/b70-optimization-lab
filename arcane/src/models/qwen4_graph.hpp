@@ -13919,7 +13919,8 @@ private:
             for (int j = 0; j < n_act; ++j) lms[j] = df2_lm_slice(r, descs[j].slot);
             {
                 ::b70::DrafterScope ds;
-                df2->forward_topk_batch_rank(r, q, descs.data(), n_act, ranks[r].tok_embd, lms.data(), pr);
+                df2->forward_topk_batch_rank(r, q, descs.data(), n_act, ranks[r].tok_embd, lms.data(), pr,
+                                             quality_mode != QualityMode::Lossless);
             }
             if (tp == 1) {
                 std::array<qdf2::WalkResult, MAX_WIDE_MTP_SLOTS> wrs{};
