@@ -1,0 +1,35 @@
+name: Verify strict JSON whitespace and hash receipts
+on:
+  push:
+    branches: ['dot/verify-prefill-json-exact']
+permissions:
+  contents: read
+jobs:
+  exact-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Compare pinned baseline and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init repo
+          cd repo
+          git remote add origin https://github.com/steveseguin/b70-optimization-lab.git
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git -c protocol.version=2 fetch --no-tags --depth=1 --filter=blob:none origin 769bcbaa6dfe4ede8ca5f9fec21a4d4b774fa45d ee1534502a9a282a4bed6701e222d06746160238
+          mkdir -p arcane/benchmarks
+          for f in qualify_wide_tasks.py test_prefill_quality_gate.py; do git cat-file blob "ee1534502a9a282a4bed6701e222d06746160238:arcane/benchmarks/$f" > "arcane/benchmarks/$f"; done
+          git cat-file blob "769bcbaa6dfe4ede8ca5f9fec21a4d4b774fa45d:arcane/benchmarks/prefill_quality_gate.py" > arcane/benchmarks/prefill_quality_gate.py
+          set +e
+          python3 -B -m unittest arcane.benchmarks.test_prefill_quality_gate -v > baseline.log 2>&1
+          status=$?
+          set -e
+          cat baseline.log
+          test "$status" -ne 0
+          grep -q 'FAIL: test_json_outer_whitespace_is_strict' baseline.log
+          grep -q 'FAIL: test_exact_final_content_hash_includes_outer_whitespace' baseline.log
+          git cat-file blob "ee1534502a9a282a4bed6701e222d06746160238:arcane/benchmarks/prefill_quality_gate.py" > arcane/benchmarks/prefill_quality_gate.py
+          python3 -B -m unittest arcane.benchmarks.test_prefill_quality_gate -v
+          (cd arcane/benchmarks && python3 -B -m unittest test_prefill_quality_gate -v)
