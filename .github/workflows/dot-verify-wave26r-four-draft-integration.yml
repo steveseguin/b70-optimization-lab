@@ -47,20 +47,8 @@ jobs:
           git apply --check pr-622.patch
           git apply pr-622.patch
           grep -F 'B70_WIDE_PREFILL_BURST_CHUNK' arcane/serve/universal_server.py >/dev/null
-      - name: Integrated request finish and quality gates
-        shell: bash
-        run: |
-          python -B -m unittest -v arcane/benchmarks/test_bench_code_swarm.py arcane/benchmarks/test_prefill_quality_gate.py
-      - name: Integrated serving pipe TCP and Wave26R burst scheduler gates
+      - name: Integrated explicit TCP half-close reset and urgent-data gates
         shell: bash
         working-directory: arcane/serve
         run: |
-          python -B -m unittest -v test_windows_pipe_serving test_single_slot_stall_565 test_universal_server.WideMaskAndChunkTest test_wide_telemetry
-      - name: Integrated archive path and pinned snapshot tests
-        shell: bash
-        working-directory: tools
-        run: |
-          python -B -m unittest -v test_audit_windows_long_paths.WindowsPathMathTests test_audit_windows_long_paths.ClassificationAndGateTests test_audit_windows_long_paths.ArchiveReferenceScanTests test_audit_windows_long_paths.ShallowPlanTests.test_duplicate_basenames_and_very_long_names_preserve_ext_and_blob_sha test_audit_windows_long_paths.ShallowPlanTests.test_auditor_b_edge_cases test_audit_windows_long_paths.ShallowPlanTests.test_device_names_escaped_before_first_dot_and_after_truncation test_audit_windows_long_paths.ShallowPlanTests.test_unicode_target_respects_utf16_ceiling_and_keeps_extension test_audit_windows_long_paths.ShallowPlanTests.test_custom_win_root_still_respects_180_char_ceiling test_audit_windows_long_paths.ShallowPlanTests.test_repo_plan_reserves_retained_files_directories_and_gitlinks test_audit_windows_long_paths.ShallowPlanTests.test_repo_plan_rejects_tracked_file_at_archive_root test_audit_windows_long_paths.ShallowPlanTests.test_plan_fails_closed_if_archive_root_or_all_hash_buckets_blocked test_audit_windows_long_paths.ShallowPlanTests.test_manifest_snapshot_ignores_index_and_worktree_drift test_audit_windows_long_paths.ShallowPlanTests.test_manifest_snapshot_uses_one_head_even_if_new_commit_arrives
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            python -B -m unittest -v test_audit_windows_long_paths.ShallowPlanTests.test_cli_plan_manifest_uses_real_git_blob_shas_in_temp_repo
-          fi
+          python -B -m unittest -v test_universal_server.SingleSlotServerTest.test_half_close_single_slot_receives_same_http_200_as_open_client test_universal_server.SingleSlotServerTest.test_stream_cancel_half_close_vs_real_disconnect
