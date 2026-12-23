@@ -14,9 +14,11 @@ Measured with `git ls-files -z` on commit `769bcbaa6dfe4ede8ca5f9fec21a4d4b774fa
 using the default GitHub Actions runner checkout root
 `D:\a\b70-optimization-lab\b70-optimization-lab` (length 46) and limit `260`.
 
+The counts below are the historical Phase 1 inventory. Subsequent audits count UTF-16 units rather than Python code points, which can differ for non-BMP characters.
+
 A Windows absolute path for a tracked repo-relative path `rel` is computed as
 `win_root.rstrip("\\/") + "\\" + rel.replace("/", "\\")`. A path is counted as
-over limit when its Windows absolute length is **>= 260** (Windows `MAX_PATH`
+over limit when its Windows absolute length in UTF-16 code units is **>= 260** (Windows `MAX_PATH`
 allows 259 usable characters plus the NUL terminator), matching the issue's
 `ABSOLUTE_260_PLUS` metric. This is a static path-length count, not an observed
 per-file checkout error count.
@@ -133,8 +135,8 @@ archive/r/<hash12>/<basename_truncated_with_ext>
   or identical basenames land in different `archive/r/<hash12>/` buckets.
 - `<basename_truncated_with_ext>`: original basename with Windows-invalid
   characters replaced by `_`, Windows reserved stems (`CON`, `NUL`, `COM1`, …)
-  escaped with a trailing `_`, trailing dots/spaces stripped, and the stem
-  truncated as needed so the full Windows absolute path is **<= 180 chars**
+  escaped with an `_` before the first extension, trailing dots/spaces stripped,
+  and the stem rechecked after truncation so the full Windows absolute path is **<= 180 UTF-16 code units**
   while keeping the file extension (`.hpp`, `.json`, `.gz`, etc.). A rare
   12-hex hash-prefix collision is resolved deterministically by extending the
   hex prefix by 4 chars (in sorted `old_path` order).

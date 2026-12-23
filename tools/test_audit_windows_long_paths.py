@@ -51,6 +51,15 @@ class WindowsPathMathTests(unittest.TestCase):
         self.assertEqual(report["absolute_260_plus"], 1)
         self.assertEqual(report["over_limit_archive_paths"], [rel_260])
 
+    def test_utf16_units_at_default_boundary(self):
+        root = mod.DEFAULT_WIN_ROOT
+        rel_259 = "archive/" + "a" * (259 - len(root) - 1 - len("archive/") - 2) + "😀"
+        rel_260 = rel_259 + "a"
+        self.assertEqual(mod.windows_path_length(rel_259, root), 259)
+        self.assertEqual(mod.windows_path_length(rel_260, root), 260)
+        report = mod.audit_paths([rel_259, rel_260], win_root=root)
+        self.assertEqual(report["over_limit_archive_paths"], [rel_260])
+
     def test_colon_detection(self):
         self.assertTrue(mod.has_colon("archive/a/b:c.txt"))
         self.assertTrue(mod.has_colon("docs/x:y.md"))
@@ -190,7 +199,7 @@ class ShallowPlanTests(unittest.TestCase):
     def test_auditor_b_edge_cases(self):
         # Multi-dot reserved stem and trailing dot/space extension sanitization.
         stem, ext = mod._clean_stem_and_ext("CON.test.hpp")
-        self.assertTrue(stem.startswith("CON.test_"))
+        self.assertEqual(stem, "CON_.test")
         self.assertEqual(ext, ".hpp")
         stem2, ext2 = mod._clean_stem_and_ext("foo.bar ")
         self.assertEqual((stem2, ext2), ("foo", ".bar"))
@@ -213,6 +222,32 @@ class ShallowPlanTests(unittest.TestCase):
         self.assertEqual(refs[0]["line"], 2)
         self.assertEqual(refs[0]["match_type"], "path")
         self.assertEqual(refs[0]["archive_ref"], over)
+
+    def test_device_names_escaped_before_first_dot_and_after_truncation(self):
+        reserved = ("CON.test.hpp", "NUL.tar.gz", "aux .backup.txt",
+                    "COM¹.a.txt", "lpt³.ext", "PRN", "LPT9.foo.bar")
+        for name in reserved:
+            with self.subTest(name=name):
+                target = mod.propose_shallow_target("archive/deep/" + name)
+                leaf = posixpath.basename(target)
+                self.assertNotIn(leaf.split(".", 1)[0].rstrip(" ").upper(),
+                                 {"CON", "NUL", "AUX", "COM¹", "LPT³", "PRN", "LPT9"})
+        # Eight units remain for the basename, of which five belong to .long.
+        root = "D:\\" + "w" * (180 - len("D:\\") - 1 - len("archive/r/" + "a" * 12 + "/") - 8)
+        leaf = posixpath.basename(mod.propose_shallow_target("archive/deep/CONSOLE.long", root))
+        self.assertNotEqual(leaf, "CON.long")
+        self.assertTrue(leaf.endswith(".long"))
+
+    def test_unicode_target_respects_utf16_ceiling_and_keeps_extension(self):
+        for root in (mod.DEFAULT_WIN_ROOT, "D:\\" + "😀" * 20):
+            for name in ("😀" * 140 + ".hpp", "file." + "😀" * 140):
+                with self.subTest(root=root, name=name):
+                    target = mod.propose_shallow_target("archive/deep/" + name, root)
+                    absolute = mod.windows_abs_path(target, root)
+                    self.assertLessEqual(len(absolute.encode("utf-16-le")) // 2, 180)
+                    self.assertLessEqual(mod.windows_path_length(target, root), 180)
+                    if name.endswith(".hpp"):
+                        self.assertTrue(target.endswith(".hpp"))
 
     def test_custom_win_root_still_respects_180_char_ceiling(self):
         deep_win_root = "D:\\" + "w" * 90
