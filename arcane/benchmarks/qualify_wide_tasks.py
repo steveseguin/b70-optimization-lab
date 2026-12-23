@@ -16,6 +16,7 @@ from fractions import Fraction
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import platform
@@ -23,6 +24,7 @@ import random
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -927,6 +929,74 @@ def identity(path, hash_file=True):
     return result
 
 
+_PACK_STEMS = ("qwen4", "qwen35", "lfm3", "muse", "other_models", "mla_moe", "inkling2", "common")
+PACK_FILENAMES = tuple(
+    f"arcane_{s}.dll" if os.name == "nt" else f"libarcane_{s}.so" for s in _PACK_STEMS
+)
+QWEN_PACK_LIB = PACK_FILENAMES[0]
+
+
+def _pack_directory(engine_bin):
+    """Resolve the dynamic pack directory like arcane/src/pack_registry.hpp, or None."""
+    raw = os.environ.get("B70_PACK_DIR")
+    if raw is not None:
+        path = Path(raw)
+        if not path.is_absolute() or ".." in path.parts:
+            raise RuntimeError("B70_PACK_DIR must be an absolute directory without '..'")
+        try:
+            path = path.resolve(strict=True)
+        except OSError as exc:
+            raise RuntimeError(f"cannot resolve pack directory {raw}: {exc}") from exc
+        if not path.is_dir():
+            raise RuntimeError(f"not a pack directory: {path}")
+        return path
+    path = (engine_bin.resolve().parent / "packs").resolve()
+    return path if path.is_dir() else None
+
+
+def _checked_pack_file(directory, name):
+    """Reject direct symlinks and non-regular files; stay directly inside canonical directory."""
+    if not name or Path(name).name != name or name in (".", ".."):
+        raise RuntimeError(f"invalid pack filename: {name}")
+    raw = directory / name
+    st = raw.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"symlinks are not allowed directly inside the pack directory: {raw}")
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"expected a regular file directly inside the pack directory: {raw}")
+    resolved = raw.resolve()
+    if resolved.parent != directory or not resolved.is_file():
+        raise RuntimeError(f"expected a regular file directly inside the pack directory: {resolved}")
+    return resolved
+
+
+def _pack_library_names(directory):
+    return sorted(name for name in PACK_FILENAMES if (directory / name).exists() or (directory / name).is_symlink())
+
+
+def _file_contains(path, needle):
+    with path.open("rb") as f:
+        if os.fstat(f.fileno()).st_size == 0:
+            return False
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return data.find(needle) >= 0
+
+
+def _pack_identities(engine_bin, hash_file=True):
+    directory = _pack_directory(engine_bin)
+    if directory is None:
+        return []
+    try:
+        manifest = _checked_pack_file(directory, "packs.manifest")
+    except FileNotFoundError:
+        manifest = None
+    libs = [_checked_pack_file(directory, name) for name in _pack_library_names(directory)]
+    if manifest is None and not libs:
+        return []
+    records = [identity(manifest, hash_file)] if manifest is not None else []
+    return records + [identity(lib, hash_file) for lib in libs]
+
+
 def provenance(args):
     files = [args.model]
     if args.model.is_dir():
@@ -938,6 +1008,7 @@ def provenance(args):
     shards = [identity(p, not args.smoke) for p in files]
     driver = os.getenv("ZE_ENABLE_ALT_DRIVERS")
     return dict(binary=engine, server=identity(ROOT/"serve/universal_server.py"), checkpoint=shards,
+                packs=_pack_identities(args.engine_bin),
                 model_bytes=sum(p["bytes"] for p in shards), model_path=str(args.model), kernel=platform.release(),
                 driver=identity(Path(driver)) if driver and Path(driver).is_file() else "system Level Zero",
                 host=platform.node(), tokenizer="native (checkpoint and engine)", host_cache_mb=256)
@@ -1002,11 +1073,19 @@ def campaign(args, report):
         axes.append(PREFILL)
     for axis in axes:
         if axis == PREFILL and not args.mock_url:
-            import mmap
-            with args.engine_bin.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as binary:
-                if binary.find(PREFILL.encode()) < 0:
-                    report["failures"].append(f"SKIPPED {PREFILL} absent from binary")
-                    continue
+            supported = _file_contains(args.engine_bin, PREFILL.encode())
+            if not supported:
+                directory = _pack_directory(args.engine_bin)
+                if directory is not None:
+                    try:
+                        lib = _checked_pack_file(directory, QWEN_PACK_LIB)
+                    except FileNotFoundError:
+                        lib = None
+                    if lib is not None:
+                        supported = _file_contains(lib, PREFILL.encode())
+            if not supported:
+                report["failures"].append(f"SKIPPED {PREFILL} absent from binary")
+                continue
         for slots in args.slots:
             for length in args.lengths:
                 for workload in args.workloads:
@@ -1030,6 +1109,9 @@ def campaign(args, report):
                             for record in [meta["binary"], meta["server"], *meta["checkpoint"]]:
                                 if identity(Path(record["path"]), False) != {k: v for k, v in record.items() if k != "sha256"}:
                                     raise RuntimeError("input changed during campaign: " + record["path"])
+                            expected_packs = [{k: v for k, v in r.items() if k != "sha256"} for r in meta.get("packs", [])]
+                            if _pack_identities(args.engine_bin, False) != expected_packs:
+                                raise RuntimeError("input changed during campaign: packs")
                         print(f"{axis} {arm} slots={slots} target={length} {workload} tasks={len(tasks)}", flush=True)
                         with endpoint(args, run) as url:
                             rows, seconds = measure(url, arm, tasks, concurrency, report["sampler"], args.timeout)

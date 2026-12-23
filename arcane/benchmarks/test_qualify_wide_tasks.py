@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests. No engine binary, external network or GPU required."""
 from contextlib import contextmanager
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -676,6 +677,196 @@ class InheritedEnvSecretFilter(unittest.TestCase):
             for name in secrets:
                 self.assertNotIn(name, saved_env)
             self.assertEqual({k: saved_env.get(k) for k in tuning}, tuning)
+
+
+class DynamicPackTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("B70_PACK_DIR", None)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.engine = self.root / "b70_engine"
+        self.model = self.root / "model.gguf"
+        self.engine.write_bytes(b"host only")
+        self.model.write_bytes(b"fixture")
+
+    def args(self, *, smoke=False):
+        args = q.parse(["--profile", q.QWEN, "--cards", "0", "--prefill-fast-ab",
+                        "--engine-bin", str(self.engine), "--model", str(self.model),
+                        "--out-json", str(self.root / "out.json"), "--out-md", str(self.root / "out.md")])
+        args.slots = []
+        args.smoke = smoke
+        return args
+
+    def test_prefill_fast_finds_flag_in_sibling_and_override_pack(self):
+        lib = self.root / "packs" / q.QWEN_PACK_LIB
+        lib.parent.mkdir()
+        lib.write_bytes(q.PREFILL.encode())
+        args = self.args()
+        report = {"failures": [], "cells": []}
+        q.campaign(args, report)
+        self.assertEqual(report["failures"], [])
+
+        # Control: marker absent from both host and pack still skips.
+        lib.write_bytes(b"no prefill flag")
+        skipped = {"failures": [], "cells": []}
+        q.campaign(args, skipped)
+        self.assertEqual(skipped["failures"], [f"SKIPPED {q.PREFILL} absent from binary"])
+
+        # B70_PACK_DIR override pointing away from the host sibling is consulted too.
+        override = self.root / "override-packs"
+        override.mkdir()
+        (override / q.QWEN_PACK_LIB).write_bytes(b"x" + q.PREFILL.encode() + b"y")
+        with patch.dict(os.environ, {"B70_PACK_DIR": str(override)}):
+            q.campaign(args, report)
+        self.assertEqual(report["failures"], [])
+
+    def test_pack_path_and_symlink_safety(self):
+        pack_dir = self.root / "packs"
+        pack_dir.mkdir()
+        real_lib = self.root / "real_qwen4.so"
+        real_lib.write_bytes(q.PREFILL.encode())
+        lib = pack_dir / q.QWEN_PACK_LIB
+
+        for bad in ("relative/packs", str(pack_dir / ".." / "packs"), ""):
+            with self.subTest(B70_PACK_DIR=bad), patch.dict(os.environ, {"B70_PACK_DIR": bad}):
+                with self.assertRaisesRegex(RuntimeError, "absolute directory without"):
+                    q.provenance(self.args())
+
+        with patch.dict(os.environ, {"B70_PACK_DIR": str(self.root / "missing-packs")}):
+            with self.assertRaises(RuntimeError):
+                q.provenance(self.args())
+
+        # A directory or non-regular file named like the pack library is rejected.
+        lib.mkdir()
+        args = self.args()
+        with self.assertRaisesRegex(RuntimeError, "regular file"):
+            q.campaign(args, {"failures": [], "cells": []})
+        lib.rmdir()
+
+        # Direct symlinks inside the pack directory are rejected for both preflight and provenance.
+        try:
+            lib.symlink_to(real_lib)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        with self.assertRaisesRegex(RuntimeError, "symlinks are not allowed"):
+            q.campaign(self.args(), {"failures": [], "cells": []})
+        with self.assertRaisesRegex(RuntimeError, "symlinks are not allowed"):
+            q.provenance(self.args())
+        lib.unlink()
+
+        manifest = pack_dir / "packs.manifest"
+        manifest.symlink_to(real_lib)
+        with self.assertRaisesRegex(RuntimeError, "symlinks are not allowed"):
+            q.provenance(self.args())
+
+    def test_provenance_records_and_distinguishes_dynamic_packs(self):
+        packs = self.root / "packs"
+        packs.mkdir()
+        for name in "qwen4 qwen35 lfm3 muse other_models mla_moe inkling2 common".split():
+            (packs / f"libarcane_{name}.so").write_bytes(name.encode())
+
+        def publish(tag):
+            (packs / "libarcane_qwen4.so").write_bytes(tag + q.PREFILL.encode())
+            (packs / "packs.manifest").write_text(
+                "abi_id=" + "0" * 64 + "\n" + "".join(
+                    f"{p.name} {sha256(p.read_bytes()).hexdigest()}\n" for p in sorted(packs.glob("*.so"))))
+
+        publish(b"first ")
+        args = SimpleNamespace(engine_bin=self.engine, model=self.model, smoke=True)
+        before = q.provenance(args)
+        old_manifest = (packs / "packs.manifest").read_bytes()
+        publish(b"second ")
+        after = q.provenance(args)
+        self.assertNotEqual(old_manifest, (packs / "packs.manifest").read_bytes())
+        self.assertNotEqual(before, after)
+        paths = [rec["path"] for rec in after["packs"]]
+        self.assertEqual(paths[0], str(packs / "packs.manifest"))
+        self.assertEqual(len(after["packs"]), 9)  # manifest + 8 family/common libraries
+        self.assertTrue(all("sha256" in rec for rec in after["packs"]))  # hashed even in smoke
+        self.assertNotIn("sha256", next(c for c in after["checkpoint"] if c["path"] == str(self.model)))
+
+        # Empty sibling packs/ is not an active dynamic pack directory.
+        for old in packs.iterdir():
+            old.unlink()
+        self.assertEqual(q.provenance(args)["packs"], [])
+
+    def test_pack_mutation_between_arms_fails_input_drift_check(self):
+        packs = self.root / "packs"
+        packs.mkdir()
+        lib = packs / "libarcane_qwen4.so"
+        lib.write_bytes(b"first pack build " + q.PREFILL.encode())
+        args = self.args(smoke=True)
+        args.mode, args.lengths, args.workloads = "lossless", [512], ["independent"]
+        args.slots = [16]
+        seen = []
+
+        @contextmanager
+        def fake_endpoint(_args, run):
+            seen.append(run["arm"])
+            if run["arm"] == "A":
+                lib.write_bytes(b"second pack build with different size " + q.PREFILL.encode())
+            yield "http://127.0.0.1:9"
+
+        with (patch.object(q, "endpoint", fake_endpoint),
+              patch.object(q, "measure", return_value=([], 1.0)),
+              patch.object(q, "summarize", return_value={}),
+              patch.object(q, "health", return_value={}),
+              patch.object(q, "check_native", return_value=[]),
+              patch.object(q, "compare", return_value={})):
+            report = {"failures": [], "cells": [], "sampler": {}}
+            with self.assertRaisesRegex(RuntimeError, "input changed during campaign"):
+                q.campaign(args, report)
+        self.assertEqual(seen, ["A"])
+        self.assertEqual([r["path"] for r in report["identity"]["packs"]], [str(lib.resolve())])
+
+    def test_symlinked_engine_resolves_real_packs_and_catches_new_pack_file(self):
+        real_dir = self.root / "real"
+        real_packs = real_dir / "packs"
+        real_packs.mkdir(parents=True)
+        real_engine = real_dir / "arcane"
+        real_engine.write_bytes(b"host only")
+        lib = real_packs / q.QWEN_PACK_LIB
+        lib.write_bytes(q.PREFILL.encode())
+        link_engine = self.root / "linked_b70_engine"
+        try:
+            link_engine.symlink_to(real_engine)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        args = self.args(smoke=True)
+        args.engine_bin = link_engine
+        report = {"failures": [], "cells": []}
+        q.campaign(args, report)
+        self.assertEqual(report["failures"], [])
+        prov = q.provenance(args)
+        self.assertEqual([r["path"] for r in prov["packs"]], [str(lib.resolve())])
+
+        # Unrelated non-Arcane .so files are ignored, while adding a real pack mid-campaign fails drift.
+        (real_packs / "unrelated.so").write_bytes(b"ignore")
+        self.assertEqual([r["path"] for r in q.provenance(args)["packs"]], [str(lib.resolve())])
+
+        args.mode, args.lengths, args.workloads = "lossless", [512], ["independent"]
+        args.slots = [16]
+        seen = []
+
+        @contextmanager
+        def fake_endpoint(_args, run):
+            seen.append(run["arm"])
+            if run["arm"] == "A":
+                (real_packs / "packs.manifest").write_text("abi_id=new\n")
+            yield "http://127.0.0.1:9"
+
+        with (patch.object(q, "endpoint", fake_endpoint),
+              patch.object(q, "measure", return_value=([], 1.0)),
+              patch.object(q, "summarize", return_value={}),
+              patch.object(q, "health", return_value={}),
+              patch.object(q, "check_native", return_value=[]),
+              patch.object(q, "compare", return_value={})):
+            report = {"failures": [], "cells": [], "sampler": {}}
+            with self.assertRaisesRegex(RuntimeError, "input changed during campaign: packs"):
+                q.campaign(args, report)
+        self.assertEqual(seen, ["A"])
 
 
 if __name__ == "__main__":

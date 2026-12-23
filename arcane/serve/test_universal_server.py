@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2536,6 +2537,107 @@ class SingleSlotServerTest(unittest.TestCase):
         self.assertEqual(status, 200, raw)
         self.assertEqual(json.loads(raw)["choices"][0]["text"], "A")
         self.assertEqual(self.replica.in_flight, 0)
+
+    def test_half_close_single_slot_receives_same_http_200_as_open_client(self):
+        # #609: SHUT_WR after a complete POST must not look like a peer disconnect.
+        def post(stream, half_close):
+            data = json.dumps({"prompt": "A", "max_tokens": 1, "stream": stream}).encode()
+            headers = (b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                       b"Connection: close\r\nContent-Type: application/json\r\n"
+                       b"Content-Length: %d\r\n\r\n" % len(data))
+            self.commands.clear()
+            with socket.create_connection(self.address, timeout=5) as s:
+                with self.engine.lock:
+                    s.sendall(headers + data)
+                    if half_close:
+                        s.shutdown(socket.SHUT_WR)
+                    time.sleep(0.03)
+                response = b"".join(iter(lambda: s.recv(65536), b""))
+            head, _, body = response.partition(b"\r\n\r\n")
+            status = head.split(b"\r\n", 1)[0]
+            if not stream:
+                payload = json.loads(body)
+                result = (status, payload["choices"])
+            else:
+                events = [json.loads(line[6:]) for line in body.splitlines()
+                          if line.startswith(b"data: ") and line[6:] != b"[DONE]"]
+                self.assertIn(b"data: [DONE]\n\n", body)
+                result = (status, [ev["choices"] for ev in events])
+            return result
+
+        self._start_http()
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                open_result = post(stream, False)
+                self.assertEqual(open_result[0].split()[1], b"200")
+                self.assertEqual(self.commands[-3:], [b"R", b"F 65", b"G2 1"])
+                half_result = post(stream, True)
+                self.assertEqual(half_result, open_result)
+                self.assertEqual(self.commands[-3:], [b"R", b"F 65", b"G2 1"])
+
+    def test_stream_cancel_half_close_vs_real_disconnect(self):
+        def loopback_pair():
+            listener = socket.socket()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            self.addCleanup(listener.close)
+            client = socket.create_connection(listener.getsockname(), timeout=2)
+            server_side, _ = listener.accept()
+            self.addCleanup(client.close)
+            self.addCleanup(server_side.close)
+            return client, server_side
+
+        # Real loopback SHUT_WR (TCP, so no POLLHUP on Linux): half-close is not a disconnect.
+        client, server_side = loopback_pair()
+        client.shutdown(socket.SHUT_WR)
+        cancel = server._StreamCancel(server_side, allow_half_close=True)
+        cancel.poll_client()
+        self.assertFalse(cancel.disconnected)
+        self.assertFalse(cancel.is_set())
+
+        # Real loopback RST: socket error flags/SO_ERROR mark the peer disconnected.
+        client, server_side = loopback_pair()
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
+        client.close()
+        cancel = server._StreamCancel(server_side, allow_half_close=True)
+        deadline = time.monotonic() + 2
+        while not cancel.disconnected and time.monotonic() < deadline:
+            cancel.poll_client()
+            time.sleep(0.01)
+        self.assertTrue(cancel.disconnected)
+        self.assertTrue(cancel.is_set())
+
+        # Real loopback TCP urgent/OOB byte (POLLPRI without POLLIN): must not block!
+        client, server_side = loopback_pair()
+        server_side.settimeout(0.5)
+        client.send(b"!", socket.MSG_OOB)
+        time.sleep(0.01)
+        cancel = server._StreamCancel(server_side, allow_half_close=True)
+        cancel.poll_client()
+        self.assertFalse(cancel.disconnected)
+        self.assertFalse(cancel.is_set())
+
+        # Portable select fallback (no select.poll, as on Windows).
+        fake_client = Mock()
+        fake_client.recv.return_value = b""
+        fake_client.getsockopt.return_value = 0
+        fake_select = SimpleNamespace(select=Mock(return_value=([fake_client], [], [])))
+        with patch.object(server, "select", fake_select):
+            cancel = server._StreamCancel(fake_client, allow_half_close=True)
+            cancel.poll_client()
+            self.assertFalse(cancel.disconnected)
+            fake_client.getsockopt.return_value = 104
+            cancel.poll_client()
+            self.assertTrue(cancel.disconnected)
+
+        fake_client = Mock()
+        fake_client.recv.side_effect = OSError("connection reset")
+        fake_select = SimpleNamespace(select=Mock(return_value=([fake_client], [], [])))
+        with patch.object(server, "select", fake_select):
+            cancel = server._StreamCancel(fake_client, allow_half_close=True)
+            cancel.poll_client()
+            self.assertTrue(cancel.disconnected)
+            self.assertTrue(cancel.is_set())
 
     def test_tool_selection_filters_before_indexing_and_limiting(self):
         self._start_http(tool_dialect="chatml_qwen")

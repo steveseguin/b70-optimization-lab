@@ -159,6 +159,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_m8_fast.hpp"
 #include "qwen4_xebit4_moe_fast.hpp"
 #include "qwen4_xebit4_prefill_fast.hpp"
+#include "qwen4_kq_prefill_fast.hpp"
 #include "qwen4_hc_prefill_fast.hpp"
 #include "qwen4_q8p_prefill_fast.hpp"
 #include "qwen4_prefill_fusion_fast.hpp"
@@ -1805,6 +1806,8 @@ public:
 #ifndef B70_XE_LPG
     const bool prefill_fast_on = env_flag("B70_QWEN4_PREFILL_FAST", true) && env_flag("B70_XMX_PREFILL", true) &&
                                  env_flag("B70_MOE_XMX", true);
+    // Wave-26N: INT8 DPAS for those tiles (Q4_K / Q5_K gate and up with a Q5_K down). 0 restores the FP16 kernels.
+    const bool kq_int8_prefill_on = env_flag("B70_QWEN4_KQ_INT8_PREFILL", true);
     // Wave-26F: the same for the fused XeBit4 experts. 0 restores launch_moe_ffn_xebit4_xmx.
     const bool xebit4_prefill_fast_on = env_flag("B70_QWEN4_XEBIT4_PREFILL_FAST", true) && env_flag("B70_XMX_PREFILL", true) &&
                                         env_flag("B70_MOE_XMX", true);
@@ -9482,14 +9485,20 @@ private:
                     plan.m_tile = 32;
                     plan.max_tiles = moe_max_tiles_bound(M * eff_top_k, 32, 0, 256);
                     auto* act = reinterpret_cast<sycl::half*>(rk.d_moe_act);
+                    // Gate/up and down must agree on the format of the activations, so one flag decides for both.
+                    const bool kq_i8 = kq_int8_prefill_on && quality_mode != QualityMode::Lossless && !::b70::verify_mode_on() &&
+                                       xw::kq_pf_ok(lw.w_gate_exps.type, lw.w_down_exps.type, eff_top_k);
                     {
                         ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
                         launch_moe_group_plan(q, rk.d_exp_ids, M, eff_top_k, 0, 256, plan.m_tile, plan);
-                        xw::launch_pf_moe_gate_up(q, lw.w_gate_exps.type, lw.w_gate_exps.ptr, up, rk.d_cur, act, plan, M * eff_top_k);
+                        if (kq_i8) xw::launch_kq_pf_gate_up(q, lw.w_gate_exps.type, lw.w_gate_exps.ptr, up, rk.d_cur, rk.d_moe_act, plan, M, eff_top_k);
+                        else xw::launch_pf_moe_gate_up(q, lw.w_gate_exps.type, lw.w_gate_exps.ptr, up, rk.d_cur, act, plan, M * eff_top_k);
                     }
                     ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
-                    xw::launch_pf_moe_down(q, lw.w_down_exps.type, lw.w_down_exps.ptr, act, reinterpret_cast<sycl::half*>(rk.d_hc_gate),
-                                           rk.d_exp_ids, rk.d_exp_wts, p_out, plan, M, eff_top_k);
+                    if (kq_i8) xw::launch_kq_pf_down(q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act, reinterpret_cast<sycl::half*>(rk.d_hc_gate),
+                                                     rk.d_exp_wts, p_out, plan, M, eff_top_k);
+                    else xw::launch_pf_moe_down(q, lw.w_down_exps.type, lw.w_down_exps.ptr, act, reinterpret_cast<sycl::half*>(rk.d_hc_gate),
+                                                rk.d_exp_ids, rk.d_exp_wts, p_out, plan, M, eff_top_k);
                     prefill_done = true;
                 }
 #endif

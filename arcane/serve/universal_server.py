@@ -6366,16 +6366,48 @@ class EngineWorker:
 class _StreamCancel(threading.Event):
     """Check the fully read HTTP request for EOF without consuming any bytes."""
 
-    def __init__(self, client: socket.socket, server: Any = None):
+    def __init__(self, client: socket.socket, server: Any = None, *, allow_half_close: bool = False):
         super().__init__()
         self.client = client
         self.server = server
+        self.allow_half_close = allow_half_close
         self.disconnected = False
 
     def poll_client(self) -> None:
+        # #609: a client that sent Content-Length bytes and called SHUT_WR has a read-side
+        # EOF (POLLIN/POLLRDHUP) but still expects the HTTP response. Only single-slot
+        # HTTP opts into half-close tolerance; wide slots, speech and live keep treating
+        # clean EOF as a disconnect. Full closes surface as POLLERR/POLLHUP (AF_UNIX close
+        # or TCP RST), nonzero SO_ERROR, OSError, or the HTTP write path itself.
         try:
-            if not select.select([self.client], [], [], 0)[0] or self.client.recv(1, socket.MSG_PEEK):
+            if self.allow_half_close and hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(
+                    self.client,
+                    select.POLLIN | select.POLLERR | select.POLLHUP
+                    | select.POLLNVAL | getattr(select, "POLLRDHUP", 0),
+                )
+                events = poller.poll(0)
+                flags = events[0][1] if events else 0
+                if not flags & (select.POLLERR | select.POLLNVAL | select.POLLHUP):
+                    if not flags & select.POLLIN or self.client.recv(1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)):
+                        return
+                    if self.client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                        return
+            elif self.allow_half_close:
+                # Windows has no select.poll. SO_ERROR and the exceptional fd set catch
+                # socket failures; otherwise EOF is treated as SHUT_WR and full closes
+                # are caught by BrokenPipeError/ConnectionResetError when writing.
+                r, _, x = select.select([self.client], [], [self.client], 0)
+                if not x:
+                    if not r or self.client.recv(1, socket.MSG_PEEK):
+                        return
+                    if self.client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                        return
+            elif not select.select([self.client], [], [], 0)[0] or self.client.recv(1, socket.MSG_PEEK):
                 return
+        except BlockingIOError:
+            return
         except ValueError:
             return  # High descriptor numbers can exceed select's range.
         except OSError:
@@ -10269,8 +10301,9 @@ def make_http_handler(
 
                 observer = _PrefillObserver(note_prefill)
                 client = getattr(self, "connection", None)
-                check_client = stream if replica.scheduler is not None else isinstance(eng, EngineWorker)
-                cancel_ev = (_StreamCancel(client, getattr(self, "server", None))
+                single_slot = replica.scheduler is None and isinstance(eng, EngineWorker)
+                check_client = stream if replica.scheduler is not None else single_slot
+                cancel_ev = (_StreamCancel(client, getattr(self, "server", None), allow_half_close=single_slot)
                              if check_client and isinstance(client, socket.socket) else threading.Event())
 
                 def token_piece(tid: int) -> bytes:
