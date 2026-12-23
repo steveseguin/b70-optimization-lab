@@ -1,4 +1,4 @@
-name: Verify W26Z context cap and Windows TCP composition
+name: Verify W27A context cap and Windows TCP composition
 on:
   push:
     branches: [dot/verify-w26z-tcp-context-room]
@@ -22,15 +22,20 @@ jobs:
           git remote add origin https://github.com/steveseguin/b70-optimization-lab.git
           git config remote.origin.promisor true
           git config remote.origin.partialclonefilter blob:none
-          git fetch --no-tags --depth=1 --filter=blob:none origin "$GITHUB_SHA" 595b463776ca0ab17a281b0f087b1c36f846a664
+          git fetch --no-tags --depth=1 --filter=blob:none origin "$GITHUB_SHA" 595b463776ca0ab17a281b0f087b1c36f846a664 604d32ee0a87677f5d95045e10087ccb91c9f2a8
+          # Owner runtime and other serving fixtures are unchanged from the previously verified composition.
+          for f in universal_server.py test_windows_pipe_serving.py test_single_slot_stall_565.py test_universal_server.py audio_helper_server.py test_wave15l_serving.py test_worker_capabilities.py; do
+            test "$(git rev-parse 595b463776ca0ab17a281b0f087b1c36f846a664:arcane/serve/$f)" = "$(git rev-parse 604d32ee0a87677f5d95045e10087ccb91c9f2a8:arcane/serve/$f)"
+          done
           mkdir -p arcane/serve
           for f in universal_server.py test_windows_pipe_serving.py test_single_slot_stall_565.py test_universal_server.py audio_helper_server.py test_generation_default_631.py test_wave15l_serving.py test_worker_capabilities.py; do
             git cat-file blob "$GITHUB_SHA:arcane/serve/$f" > "arcane/serve/$f"
           done
+          git cat-file blob 604d32ee0a87677f5d95045e10087ccb91c9f2a8:arcane/serve/test_generation_default_631.py > arcane/serve/test_generation_default_631.py
           test "$(git hash-object arcane/serve/universal_server.py)" = "1f354b54322fb65aa3a8df520ee118fa0b2189f6"
           test "$(git hash-object arcane/serve/test_single_slot_stall_565.py)" = "c9b052eb7d73a162be8b6db1218b01e69bb16b7a"
           test "$(git hash-object arcane/serve/test_universal_server.py)" = "a73fe3c81275d8cb38c6d0ac73e8dfc7b9e12cfc"
-          test "$(git hash-object arcane/serve/test_generation_default_631.py)" = "$(git rev-parse 595b463776ca0ab17a281b0f087b1c36f846a664:arcane/serve/test_generation_default_631.py)"
+          test "$(git hash-object arcane/serve/test_generation_default_631.py)" = "$(git rev-parse 604d32ee0a87677f5d95045e10087ccb91c9f2a8:arcane/serve/test_generation_default_631.py)"
           grep -F "Omitted or null limits mean generate until EOS or context room" arcane/serve/universal_server.py
           grep -F "TCP urgent data, not a disconnect" arcane/serve/universal_server.py
       - name: Run native TCP and mocked HTTP context-room gates
