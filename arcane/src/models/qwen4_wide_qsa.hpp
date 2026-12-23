@@ -1,6 +1,7 @@
 #pragma once
 
 #include "device.hpp"
+#include "qwen4_wide_qsa_fast.hpp"
 #include <algorithm>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -15,12 +16,21 @@ constexpr size_t partial_floats(int slots, int heads) {
     return size_t(slots) * heads * kMaxSplits * (kHeadDim + 2);
 }
 
-constexpr int split_count(int rows, int heads, int kv_heads, int max_len) {
+constexpr int simt_split_count(int rows, int heads, int kv_heads, int max_len) {
     // Below the old flash dispatch threshold, its generic kernel already
     // distributes each head over 16 subgroups. Keep it for short prompts.
     if (rows * (heads / 4) < 40 && max_len < 1024) return 1;
     const int groups = rows * kv_heads;
     return std::max(1, std::min({kMaxSplits, max_len / 128, (256 + groups - 1) / groups}));
+}
+
+// The ESIMD kernels also beat the generic kernel on short prompts (1.4-10x on B70), so they take every length: at least two
+// splits (the caller runs the generic kernel for one). Short splits fill the card best at about half its threads.
+inline int split_count(int rows, int heads, int kv_heads, int max_len) {
+    if (!fast::enabled()) return simt_split_count(rows, heads, kv_heads, max_len);
+    const int groups = rows * kv_heads;
+    const int workgroups = max_len < 1024 ? 128 : 256;
+    return std::max(2, std::min({kMaxSplits, max_len / 64, (workgroups + groups - 1) / groups}));
 }
 
 struct WideQsaArgs {
@@ -171,6 +181,13 @@ inline void launch_split_qsa(sycl::queue& q, int rows, int heads, WideQsaArgs a,
     const size_t total = size_t(rows) * heads;
     const size_t work = total * a.splits * 16;
     a.stats = reinterpret_cast<sycl::float2*>(a.vectors + total * a.splits * kHeadDim);
+    static_assert(kMaxSplits <= fast::kSplitLimit && kHeadDim == fast::kHD);
+    const void* k = Q8_KV ? static_cast<const void*>(a.k_q8) : a.k_f16;
+    const void* v = Q8_KV ? static_cast<const void*>(a.v_q8) : a.v_f16;
+    if (fast::try_launch<Q8_KV>(q, rows, heads,
+                                {a.query, k, a.k_sc, v, a.v_sc, a.slots, a.positions, a.slot_ctx, a.kv_heads, a.splits,
+                                 a.scale, a.vectors, reinterpret_cast<float*>(a.stats), out}))
+        return;
     const auto submit = [&]<int NSG>() {
         prof_emit(q.submit([&](sycl::handler& h) {
             sycl::local_accessor<sycl::float8, 1> cache(NSG * 64, h);
