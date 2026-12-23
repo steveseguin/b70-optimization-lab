@@ -1,0 +1,56 @@
+name: Verify both W26 CPU hygiene additions
+on:
+  push:
+    branches: [dot/verify-w26-fusion-and-stripe-ci]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            arcane
+            .github/workflows
+      - name: Verify unchanged tests and extract exact new normal commands
+        run: |
+          set -euxo pipefail
+          git fetch --depth=1 --filter=blob:none origin 1bfbcc004932ac4f9a1213427ee3c6bac412d4fb 606a64e2b075fbd8f8382df75278614318511fdc
+          for path in arcane/tests/test_dsv41_mxfp4_mixed_stripe_cpu.cpp arcane/tests/test_w26i_prefill_fusion_guards.py; do
+            test "$(git rev-parse HEAD:$path)" = "$(git rev-parse 1bfbcc004932ac4f9a1213427ee3c6bac412d4fb:$path)"
+          done
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          p = '.github/workflows/repository-hygiene.yml'
+          owner = subprocess.check_output(['git','show','1bfbcc004932ac4f9a1213427ee3c6bac412d4fb:' + p], text=True)
+          prior = subprocess.check_output(['git','show','606a64e2b075fbd8f8382df75278614318511fdc:' + p], text=True)
+          candidate = pathlib.Path(p).read_text()
+          names = [
+            ('Qwen4 prefill fusion dispatch guards on CPU (issue 606)', 'test_w26i_prefill_fusion_guards.py', 'fusion'),
+            ('DeepSeek-V4.1 mixed MXFP4 bank striping on CPU (issue 611)', 'test_dsv41_mxfp4_mixed_stripe_cpu.cpp', 'stripe'),
+          ]
+          result = candidate
+          for name, test, filename in names:
+              assert test not in owner and candidate.count(test) == 1
+              start = result.index('      - name: Test ' + name + '\n')
+              end = result.index('      - name:', start + 1)
+              block = result[start:end]
+              result = result[:start] + result[end:]
+              if filename == 'fusion':
+                  assert result == prior
+              run = block.split('        run: ', 1)[1]
+              if run.startswith('|\n'):
+                  command = '\n'.join(line[10:] for line in run[2:].splitlines()) + '\n'
+              else:
+                  command = run
+              (pathlib.Path(os.environ['RUNNER_TEMP']) / (filename + '.sh')).write_text(command)
+              print(command)
+          assert result == owner
+          PY
+      - name: Execute exact normal fusion guard command
+        run: bash -e -o pipefail "$RUNNER_TEMP/fusion.sh"
+      - name: Execute exact normal mixed stripe command
+        run: bash -e -o pipefail "$RUNNER_TEMP/stripe.sh"
