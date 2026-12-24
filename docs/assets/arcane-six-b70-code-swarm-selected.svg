@@ -1,48 +1,48 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1165" viewBox="0 0 1600 1165" role="img" aria-labelledby="title desc">
 <title id="title">Selected six-B70 Arcane code-swarm throughput measurements</title>
-<desc id="desc">Raw measurements from different waves, modes, request counts and cache conditions. They are not a matched speedup comparison. The 2,637.2 aggregate output result used 32 slots per replica, Balanced mode, shared 2K prefixes, and concurrency 192 (Wave 25K). Newer Wave 26Z–27C Balanced 8K HTTP runs lifted Qwen4 XeBit4 to 37,774 uncached / 119,663 shared-prefix prefill tok/s and Qwen4 UD-Q4_K_XL to 1,903.0 output / 33,047 uncached / 105,028 shared-prefix prefill tok/s.</desc>
+<desc id="desc">Raw measurements from different waves, modes, request counts and cache conditions. They are not a matched speedup comparison. Qwen4 XeBit4 reached 3,330.8 aggregate output tok/s (3,430.1 steady, Wave 25N, 32 slots/replica, Balanced, shared 2K prefixes, C=192) and 37,774 uncached / 119,663 shared-prefix prefill tok/s (Waves 26Z–27A). Qwen4 UD-Q4_K_XL hit 1,903.0 output / 33,047 uncached / 105,028 shared-prefix prefill (Wave 26Z). Wave 27E s8+DFlash-2 independent hit 1,432.6 (XeBit4) and 1,399.8 tok/s (UD-Q4_K_XL). DeepSeek-V4.1-Flash-1214 (1xEP6) reached 262.4 Balanced output and 1,161.7 uncached / 6,405.7 shared-prefix prefill (Wave 25N).</desc>
 <style>text{font:18px system-ui,sans-serif;fill:#152334}.small{font-size:16px}.panel{font-weight:700;font-size:26px}.title{font-size:34px;font-weight:700}.subtitle{font-size:20px}</style>
 <rect width="1600" height="1165" fill="#fff"/>
-<text x="50" y="57" class="title">Arcane on six Intel Arc Pro B70 cards (192 GiB)</text>
-<text x="50" y="92" class="subtitle">Selected measured rates across Waves 25A–27C · different workloads, modes and concurrency; not a matched speedup</text>
+<text x="50" y="57" class="title">Arcane v2.5 on six Intel Arc Pro B70 cards (192 GiB)</text>
+<text x="50" y="92" class="subtitle">Selected measured rates across Waves 25A–27E · different workloads, modes and concurrency; not a matched speedup</text>
 <text x="450" y="155" class="panel">Aggregate output (tok/s)</text>
 <rect x="450" y="187" width="24" height="15" fill="#64748b"/><text x="486" y="201" class="small">Selected Wave 25A</text>
 <rect x="757" y="187" width="24" height="15" fill="#1d6da2"/><text x="793" y="201" class="small">Selected Lossless</text>
 <rect x="1064" y="187" width="24" height="15" fill="#21833a"/><text x="1100" y="201" class="small">Selected Balanced / Speed</text>
-<path d="M450 229V559" stroke="#d5dbe3"/><text x="450" y="589" text-anchor="middle" class="small">0</text>
-<path d="M620 229V559" stroke="#d5dbe3"/><text x="620" y="589" text-anchor="middle" class="small">500</text>
-<path d="M790 229V559" stroke="#d5dbe3"/><text x="790" y="589" text-anchor="middle" class="small">1,000</text>
-<path d="M960 229V559" stroke="#d5dbe3"/><text x="960" y="589" text-anchor="middle" class="small">1,500</text>
-<path d="M1130 229V559" stroke="#d5dbe3"/><text x="1130" y="589" text-anchor="middle" class="small">2,000</text>
-<path d="M1300 229V559" stroke="#d5dbe3"/><text x="1300" y="589" text-anchor="middle" class="small">2,500</text>
-<path d="M1470 229V559" stroke="#d5dbe3"/><text x="1470" y="589" text-anchor="middle" class="small">3,000</text>
+<path d="M450.0 229V559" stroke="#d5dbe3"/><text x="450.0" y="589" text-anchor="middle" class="small">0</text>
+<path d="M595.7 229V559" stroke="#d5dbe3"/><text x="595.7" y="589" text-anchor="middle" class="small">500</text>
+<path d="M741.4 229V559" stroke="#d5dbe3"/><text x="741.4" y="589" text-anchor="middle" class="small">1,000</text>
+<path d="M887.1 229V559" stroke="#d5dbe3"/><text x="887.1" y="589" text-anchor="middle" class="small">1,500</text>
+<path d="M1032.9 229V559" stroke="#d5dbe3"/><text x="1032.9" y="589" text-anchor="middle" class="small">2,000</text>
+<path d="M1178.6 229V559" stroke="#d5dbe3"/><text x="1178.6" y="589" text-anchor="middle" class="small">2,500</text>
+<path d="M1324.3 229V559" stroke="#d5dbe3"/><text x="1324.3" y="589" text-anchor="middle" class="small">3,000</text>
+<path d="M1470.0 229V559" stroke="#d5dbe3"/><text x="1470.0" y="589" text-anchor="middle" class="small">3,500</text>
 <text x="420" y="265" text-anchor="end">Qwen4-35B-A3B · XeBit4</text><text x="420" y="292" text-anchor="end" class="small">6×1 replicas</text>
-<rect x="450" y="245" width="113.7" height="15" rx="2" fill="#64748b"/><text x="573.7" y="259" class="small">334.5</text>
-<rect x="450" y="266" width="396.2" height="15" rx="2" fill="#1d6da2"/><text x="856.2" y="280" class="small">1,165.2</text>
-<rect x="450" y="287" width="896.6" height="15" rx="2" fill="#21833a"/><text x="1356.6" y="301" class="small">2,637.2</text>
+<rect x="450" y="245" width="97.5" height="15" rx="2" fill="#64748b"/><text x="557.5" y="259" class="small">334.5</text>
+<rect x="450" y="266" width="339.6" height="15" rx="2" fill="#1d6da2"/><text x="799.6" y="280" class="small">1,165.2</text>
+<rect x="450" y="287" width="970.7" height="15" rx="2" fill="#21833a"/><text x="1430.7" y="301" class="small">3,330.8</text>
 <text x="420" y="346" text-anchor="end">Inkling-2-Mini · NVFP4/IQ4_XS</text><text x="420" y="373" text-anchor="end" class="small">6×1 replicas</text>
-<rect x="450" y="326" width="50.5" height="15" rx="2" fill="#64748b"/><text x="510.5" y="340" class="small">148.5</text>
-<rect x="450" y="347" width="231.5" height="15" rx="2" fill="#1d6da2"/><text x="691.5" y="361" class="small">680.9</text>
-<rect x="450" y="368" width="466.1" height="15" rx="2" fill="#21833a"/><text x="926.1" y="382" class="small">1,371</text>
+<rect x="450" y="326" width="43.3" height="15" rx="2" fill="#64748b"/><text x="503.3" y="340" class="small">148.5</text>
+<rect x="450" y="347" width="198.4" height="15" rx="2" fill="#1d6da2"/><text x="658.4" y="361" class="small">680.9</text>
+<rect x="450" y="368" width="399.5" height="15" rx="2" fill="#21833a"/><text x="859.5" y="382" class="small">1,371.0</text>
 <text x="420" y="427" text-anchor="end">Qwen4-35B-A3B · UD-Q4_K_XL</text><text x="420" y="454" text-anchor="end" class="small">6×1 replicas</text>
-<rect x="450" y="407" width="102.1" height="15" rx="2" fill="#64748b"/><text x="562.1" y="421" class="small">300.2</text>
-
-<rect x="450" y="449" width="647.0" height="15" rx="2" fill="#21833a"/><text x="1107.0" y="463" class="small">1,903.0</text>
+<rect x="450" y="407" width="87.5" height="15" rx="2" fill="#64748b"/><text x="547.5" y="421" class="small">300.2</text>
+<rect x="450" y="449" width="554.6" height="15" rx="2" fill="#21833a"/><text x="1014.6" y="463" class="small">1,903.0</text>
 <text x="420" y="508" text-anchor="end">DeepSeek-V4.1-Flash-1214 · UD-IQ2_XXS</text><text x="420" y="535" text-anchor="end" class="small">6 GPUs, expert parallel</text>
-<rect x="450" y="488" width="20.5" height="15" rx="2" fill="#64748b"/><text x="480.5" y="502" class="small">60.4</text>
-<rect x="450" y="509" width="25.0" height="15" rx="2" fill="#1d6da2"/><text x="485.0" y="523" class="small">73.5</text>
-<rect x="450" y="530" width="83.8" height="15" rx="2" fill="#21833a"/><text x="543.8" y="544" class="small">246.4</text>
+<rect x="450" y="488" width="17.6" height="15" rx="2" fill="#64748b"/><text x="477.6" y="502" class="small">60.4</text>
+<rect x="450" y="509" width="21.4" height="15" rx="2" fill="#1d6da2"/><text x="481.4" y="523" class="small">73.5</text>
+<rect x="450" y="530" width="76.5" height="15" rx="2" fill="#21833a"/><text x="536.5" y="544" class="small">262.4</text>
 <text x="450" y="644" class="panel">Aggregate prompt processing (tok/s)</text>
 <rect x="450" y="676" width="24" height="15" fill="#64748b"/><text x="486" y="690" class="small">Selected Wave 25A</text>
 <rect x="757" y="676" width="24" height="15" fill="#a34f08"/><text x="793" y="690" class="small">Selected 0% cache hit</text>
 <rect x="1064" y="676" width="24" height="15" fill="#1d6da2"/><text x="1100" y="690" class="small">Selected shared-prefix prefill</text>
-<path d="M450 718V1048" stroke="#d5dbe3"/><text x="450" y="1078" text-anchor="middle" class="small">0</text>
-<path d="M620 718V1048" stroke="#d5dbe3"/><text x="620" y="1078" text-anchor="middle" class="small">20,000</text>
-<path d="M790 718V1048" stroke="#d5dbe3"/><text x="790" y="1078" text-anchor="middle" class="small">40,000</text>
-<path d="M960 718V1048" stroke="#d5dbe3"/><text x="960" y="1078" text-anchor="middle" class="small">60,000</text>
-<path d="M1130 718V1048" stroke="#d5dbe3"/><text x="1130" y="1078" text-anchor="middle" class="small">80,000</text>
-<path d="M1300 718V1048" stroke="#d5dbe3"/><text x="1300" y="1078" text-anchor="middle" class="small">100,000</text>
-<path d="M1470 718V1048" stroke="#d5dbe3"/><text x="1470" y="1078" text-anchor="middle" class="small">120,000</text>
+<path d="M450.0 718V1048" stroke="#d5dbe3"/><text x="450.0" y="1078" text-anchor="middle" class="small">0</text>
+<path d="M620.0 718V1048" stroke="#d5dbe3"/><text x="620.0" y="1078" text-anchor="middle" class="small">20,000</text>
+<path d="M790.0 718V1048" stroke="#d5dbe3"/><text x="790.0" y="1078" text-anchor="middle" class="small">40,000</text>
+<path d="M960.0 718V1048" stroke="#d5dbe3"/><text x="960.0" y="1078" text-anchor="middle" class="small">60,000</text>
+<path d="M1130.0 718V1048" stroke="#d5dbe3"/><text x="1130.0" y="1078" text-anchor="middle" class="small">80,000</text>
+<path d="M1300.0 718V1048" stroke="#d5dbe3"/><text x="1300.0" y="1078" text-anchor="middle" class="small">100,000</text>
+<path d="M1470.0 718V1048" stroke="#d5dbe3"/><text x="1470.0" y="1078" text-anchor="middle" class="small">120,000</text>
 <text x="420" y="754" text-anchor="end">Qwen4-35B-A3B · XeBit4</text><text x="420" y="781" text-anchor="end" class="small">6×1 replicas</text>
 <rect x="450" y="734" width="29.3" height="15" rx="2" fill="#64748b"/><text x="489.3" y="748" class="small">3,451.1</text>
 <rect x="450" y="755" width="321.1" height="15" rx="2" fill="#a34f08"/><text x="781.1" y="769" class="small">37,774</text>
@@ -57,8 +57,8 @@
 <rect x="450" y="938" width="892.7" height="15" rx="2" fill="#1d6da2"/><text x="1352.7" y="952" class="small">105,028</text>
 <text x="420" y="997" text-anchor="end">DeepSeek-V4.1-Flash-1214 · UD-IQ2_XXS</text><text x="420" y="1024" text-anchor="end" class="small">6 GPUs, expert parallel</text>
 <rect x="450" y="977" width="3.9" height="15" rx="2" fill="#64748b"/><text x="463.9" y="991" class="small">453.6</text>
-<rect x="450" y="998" width="9.7" height="15" rx="2" fill="#a34f08"/><text x="469.7" y="1012" class="small">1,139.5</text>
-<rect x="450" y="1019" width="53.1" height="15" rx="2" fill="#1d6da2"/><text x="513.1" y="1033" class="small">6,244.6</text>
-<text x="50" y="1126" class="small">Qwen4 2,637.2 tok/s: Wave 25K, 6×1, 32 slots, Balanced, shared 2K, C=192. Prefill 119,663 / 105,028: Waves 26Z–27A, 8K shared, C=96.</text>
-<text x="50" y="1152" class="small">Source: Arcane code-swarm reports, Waves 25A–27C (code-swarm-wave25k, wave26z, wave27a, wave27c). Missing bars indicate no selected result.</text>
+<rect x="450" y="998" width="9.9" height="15" rx="2" fill="#a34f08"/><text x="469.9" y="1012" class="small">1,161.7</text>
+<rect x="450" y="1019" width="54.4" height="15" rx="2" fill="#1d6da2"/><text x="514.4" y="1033" class="small">6,405.7</text>
+<text x="50" y="1126" class="small">Qwen4 3,330.8 tok/s &amp; DeepSeek 262.4 / 6,405.7: Wave 25N (s32, Balanced). Prefill 119,663 / 105,028: Waves 26Z–27A. Wave 27E s8+DF2 indep: 1,432.6 / 1,399.8.</text>
+<text x="50" y="1152" class="small">Source: Arcane code-swarm reports, Waves 25A–27E (code-swarm-wave25n, wave26z, wave27a, wave27e). Missing bars indicate no selected result.</text>
 </svg>
