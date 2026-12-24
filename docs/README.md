@@ -168,7 +168,7 @@ slot order, risers, airflow and cooling alongside a run.
 
 ### Community links
 
-[Maintainer](https://steveseguin.com) · [Build notes](https://x.com/xyster) · [LocalMaxxing profile](https://localmaxxing.com/user/steveseguin) · [Project timeline](../optimization-timeline.html)
+[Maintainer](https://steveseguin.com) · [Build notes](https://x.com/xyster) · [LocalMaxxing profile](https://localmaxxing.com/user/steveseguin)
 
 ## How to help
 
