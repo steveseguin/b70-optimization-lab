@@ -1,0 +1,89 @@
+{
+  "wave": "28E",
+  "date_utc": "2026-12-24",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS (00001..00005) + engram-MXFP8 + dspark-Q8_0",
+  "binary": {
+    "sha256": "e3c1ae0092e0b1f03fff1db20e8aff8d8d053650975af441ab9b028d0de1eb0c",
+    "baseline_sha256": "5ed2b6f9b7da0f0cc8efa57a7555f6c8370edb81466954e66c677eab5af46994",
+    "build_s": 845,
+    "tu_rebuilt": "mla_moe_tu.o",
+    "tus_reused": "7/8",
+    "size_mib": 221,
+    "toolchain": "NEO 26.44.40734.8 + IGC 2.43.9",
+    "ze_info": {
+      "images": 62,
+      "kernels": 5235,
+      "kernels_delta": 16,
+      "spills": 6,
+      "spills_delta": 0,
+      "private_kernels": 21,
+      "private_kernels_delta": 0,
+      "thread_buffer_kernels": 33,
+      "thread_buffer_kernels_delta": 0,
+      "new_or_changed": []
+    }
+  },
+  "flag": "B70_DSV41_Q6K5K_INT8_XMX",
+  "stacked_with": ["B70_DSV41_Q8P_INT8_XMX=1", "B70_DSV41_MOE_INT8_XMX=1"],
+  "slice1_p2_fixes_included": [
+    "deepseek41_q8p_int8_fast.hpp: zero ragged scale padding in final 32-row tile per group",
+    "deepseek41_graph.hpp: gate INT8 wo_b with m32_b",
+    "deepseek41_graph.hpp: track actual clamped chunk width hc_width_ in HostCacheKey (reassigned after restore, mixed sequences declined)"
+  ],
+  "card4_abba_summary_us": {
+    "wo_a": { "M17": "186->65 (2.89-3.38x)", "M32": "196->70 (2.80x)", "M64": "304->114 (2.67x)", "M128": "498->136 (3.65x)", "M256": "258->208 (1.24x)", "M512": "404->336 (1.20x)" },
+    "wo_b": { "M17": "270->87 (3.10x)", "M32": "324->78 (4.17x)", "M64": "390->104 (3.76x)", "M128": "602->113 (5.33x)", "M256": "293->248 (1.18x)", "M512": "508->317 (1.60x)" },
+    "wq_a_wkv": { "M17": "45->27 (1.66x)", "M32": "55->26 (2.13x)", "M64": "126->36 (3.46x)", "M128": "203->42 (4.80x)", "M256": "131->54 (2.40x)", "M512": "154->70 (2.19x)" },
+    "wq_b_rope": { "M17": "126->96 (1.31x)", "M32": "131->94 (1.39x)", "M64": "481->108 (4.47x)", "M128": "885->134 (6.62x)", "M256": "290->188 (1.54x)", "M512": "604->329 (1.83x)" },
+    "shexp_gu": { "M17": "230->62 (3.71x)", "M32": "197->51 (3.87x)", "M64": "191->111 (1.72x)", "M128": "130->68 (1.92x)", "M256": "242->171 (1.42x)", "M512": "398->224 (1.78x)" },
+    "layer_sum": { "M32": "903->319 (2.83x)", "M256": "1214->869 (1.40x)", "M512": "2068->1276 (1.62x)" }
+  },
+  "audits_and_prebuild_fixes": {
+    "codex_astra_6_3": "Initial NO-GO (0 P0, 2 P1, 3 P2) — all 5 fixed pre-build",
+    "carbon_pro": "Initial NO-GO (0 P0, 1 P1 same hc_width_, 3 P2) — all P1 + !b.ptr + guard fixed pre-build; deepseek41_q6k5k_int8_fast.hpp math clean",
+    "syntax_bmg_rc": 0,
+    "syntax_xelpg_rc": 0
+  },
+  "live_6x_b70_ep6": {
+    "lossless_parity": { "code": true, "math": true, "prose": true, "P2048": true },
+    "lossless_tps": {
+      "off": { "code": 63.27, "math": 85.69, "prose": 53.05, "P2048": 328.58 },
+      "on":  { "code": 63.20, "math": 85.52, "prose": 52.92, "P2048": 329.23 }
+    },
+    "balanced_abba_0110": {
+      "canon_mean": { "off": 90.62, "on": 96.27, "ratio": 1.0622 },
+      "P2048": { "off_ms": 1308.28, "on_ms": 1291.39, "off_tps": 1565.41, "on_tps": 1585.89, "speedup": 1.0131 },
+      "P4096": { "off_ms": 2421.24, "on_ms": 2404.36, "off_tps": 1691.70, "on_tps": 1703.57, "speedup": 1.0070 },
+      "P8192": { "off_ms": 4152.56, "on_ms": 4139.51, "off_tps": 1972.76, "on_tps": 1978.97, "speedup": 1.0032 }
+    },
+    "balanced_p4096_block_profile_s": {
+      "ep_moe_s": { "off": 1.125898, "on": 1.129876 },
+      "mla_attn_s": { "off": 0.406504, "on": 0.410774 },
+      "wo_ab_s": { "off": 0.198600, "on": 0.191633 },
+      "hc_norm_s": { "off": 0.167520, "on": 0.168288 },
+      "qkv_proj_s": { "off": 0.151671, "on": 0.135290 },
+      "handoff_engram_s": { "off": 0.135510, "on": 0.132876 },
+      "shexp_s": { "off": 0.134241, "on": 0.130048 }
+    },
+    "wide_1x6_s32_balanced_f16kv": {
+      "peak_vram_gib_per_card": 27.487,
+      "errors": 0,
+      "faults": 0,
+      "cells": {
+        "independent_C16": { "off_out": 117.5, "on_out": 120.6, "off_pf": 1341.4, "on_pf": 1401.0, "on_steady": 180.8, "off_ttft_p50_ms": 19339, "on_ttft_p50_ms": 18696 },
+        "independent_C32": { "off_out": 128.5, "on_out": 136.2, "off_pf": 1321.5, "on_pf": 1390.0, "on_steady": 210.5, "off_ttft_p50_ms": 39576, "on_ttft_p50_ms": 37831, "off_itl_p95_ms": 286.0, "on_itl_p95_ms": 244.9 },
+        "shared_prefix_C16": { "off_out": 218.3, "on_out": 227.1, "off_pf": 4846.3, "on_pf": 5618.4, "on_steady": 241.4, "off_ttft_p50_ms": 3165, "on_ttft_p50_ms": 2715 },
+        "shared_prefix_C32": { "off_out": 278.5, "on_out": 305.0, "off_pf": 4725.5, "on_pf": 5501.5, "on_steady": 316.3, "off_ttft_p50_ms": 5224, "on_ttft_p50_ms": 4461, "off_itl_p95_ms": 266.4, "on_itl_p95_ms": 229.0 }
+      }
+    },
+    "cumulative_vs_w28a": {
+      "shared_C32_out": "259.7 -> 305.0 (+17.4%, 316.3 steady ATH)",
+      "shared_C32_pf": "4279.4 -> 5501.5 (+28.6%)",
+      "indep_C32_out": "116.3 -> 136.2 (+17.1%)",
+      "indep_C32_pf": "1167.8 -> 1390.0 (+19.0%)",
+      "P8192_tps": "1666.2 -> 1979.0 (+18.8%)",
+      "dense_p4096_s": "0.789 -> 0.457 (-42.1%)"
+    },
+    "total_new_gpu_faults": 0
+  }
+}

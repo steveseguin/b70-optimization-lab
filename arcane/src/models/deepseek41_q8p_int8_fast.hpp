@@ -81,7 +81,7 @@ struct QuantKernel : Props {
     Src src;
     int8_t* y;
     float* scale;
-    int K, G, mp;   // mp = pad32(M)
+    int K, G, M, mp;   // mp = pad32(M)
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         es::slm_init<128>();
         constexpr auto al = es::properties{es::alignment<64>};
@@ -98,7 +98,8 @@ struct QuantKernel : Props {
         }
         uint32_t top = es::hmax<U>(a);
         if (n > 1) {
-            es::slm_block_store<uint32_t, 1>(uint32_t(t) * 4u, es::simd<uint32_t, 1>(top));
+            es::slm_block_store<uint32_t, 1>(uint32_t(t) * 4u, es::simd<uint32_t, 1>(top),
+                                             es::properties{es::alignment<4>});
             es::barrier();
             const es::simd<uint32_t, 16> all = es::slm_block_load<uint32_t, 16>(0, al);
             #pragma unroll 1
@@ -113,6 +114,11 @@ struct QuantKernel : Props {
         if (t == 0)
             scale[size_t(row % G) * mp + row / G] = nan ? sycl::bit_cast<float>(0x7fc00000u)
                                                         : zero ? 0.0f : mag * (1.0f / 127.0f);
+        // The last 32-row tile of a ragged M loads all 32 scales: the last row of every group clears the padding.
+        if (t == 0 && row / G == M - 1) {
+            #pragma unroll 1
+            for (int m = M; m < mp; ++m) scale[size_t(row % G) * mp + m] = 0.0f;
+        }
         es::simd<float, B> mul = inv;
         mul.template select<32, 1>(32) = -inv;
         mul.template select<32, 1>(96) = -inv;
@@ -133,7 +139,7 @@ inline void launch_quant(sycl::queue& q, const Src& src, const Rows& r, int M, i
     const auto go = [&]<int CH>() {
         const size_t wg = size_t(K / CH);
         ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(wg * M * G, wg),
-                                        QuantKernel<Src, CH>{{}, src, r.x, r.scale, K, G, int(pad32(M))}));
+                                        QuantKernel<Src, CH>{{}, src, r.x, r.scale, K, G, M, int(pad32(M))}));
     };
     if constexpr (sizeof(typename Src::T) == 2) {
         if (K % 2048 == 0) return go.template operator()<2048>();

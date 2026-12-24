@@ -107,6 +107,7 @@
 #include "deepseek41_unsloth_bal_m32.hpp"
 #include "deepseek41_q8p_prefill_fast.hpp"
 #include "deepseek41_q8p_int8_fast.hpp"
+#include "deepseek41_q6k5k_int8_fast.hpp"
 #include "deepseek41_moe_int8_fast.hpp"
 #include "deepseek41_bf16_dense.hpp"
 #include "deepseek41_lossless_prefill_slice.hpp"
@@ -1562,6 +1563,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q8p_int8_xmx_ = env_flag("B70_DSV41_Q8P_INT8_XMX", true);
     // Wave-28C: routed I-quant MoE with 8-bit activations (deepseek41_moe_int8_fast.hpp). 0 restores FP16.
     bool moe_int8_xmx_ = env_flag("B70_DSV41_MOE_INT8_XMX", true);
+    // Wave-28E: the Q6_K attention and Q5_K sh_gate / sh_up projections likewise (deepseek41_q6k5k_int8_fast.hpp).
+    bool q6k5k_int8_xmx_ = env_flag("B70_DSV41_Q6K5K_INT8_XMX", true);
     bool q6k_wo_hf_ = env_flag("B70_DSV41_Q6K_WO_HF", true);
     bool lossless_mla_hgroup_ = env_flag("B70_DSV41_LOSSLESS_MLA_HGROUP", true);
     bool lossless_pf_slice_ = env_flag("B70_DSV41_LOSSLESS_PF_SLICE", true);
@@ -3932,7 +3935,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
-                     "moe_int8_xmx=%d\n",
+                     "moe_int8_xmx=%d q6k5k_int8_xmx=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -3979,7 +3982,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      dspark ? int(dspark->fast_dense_enabled()) : 0,
                      int(ddtree_ && dspark), int(ddtree_env_override_ < 0), double(ddtree_max_conf_),
                      double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()), int(tier2_slice_par_),
-                     int(use_q8p_int8(17)), int(use_moe_int8(17)));
+                     int(use_q8p_int8(17)), int(use_moe_int8(17)), int(use_q6k5k_int8(17)));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4372,6 +4375,84 @@ private:
 #endif
     }
 
+    // Wave-28E: use_q8p_int8's scope for the XMX-packed Q6_K / Q5_K blocks, without offloading ranks. A wide step of
+    // 17..32 rows also follows B70_DSV41_BAL_M32_FAST_Q8P, like the other M32 launches.
+    bool use_q6k5k_int8(int M) const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)M;
+        return false;
+#else
+        return q6k5k_int8_xmx_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && M >= 17 &&
+               !offload_any() && verify_rows_ == 0 && !verify_tree_active_ && !verify_mode_on() &&
+               (M > 32 || !wide_step_active_ || use_bal_m32(M));
+#endif
+    }
+    static bool xmx_kquant(const DevWeight& w, uint32_t type, int N, int K) {
+        return w.type == type && w.N == N && w.K == K && w.row_bytes == ggml_row_bytes(type, K);
+    }
+    // The int8 rows take rk.attn, idle until the MLA writes it.
+    bool try_dual_qkv_q6k_int8(sycl::queue& q, const Block& b, Rank& rk, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        return use_q6k5k_int8(M) && xmx_kquant(b.wq_a, GGML_Q6_K, kQLora, kEmbd) &&
+               xmx_kquant(b.wkv, GGML_Q6_K, kHeadDim, kEmbd) &&
+               dsv41_q6k5k_int8::try_dual_qkv(q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.attn, rk.qa, rk.kv_raw, M);
+#endif
+    }
+    // qr_hf: the FP16 qr if the q_a norm left one, else null for the FP32 rk.qr. The RoPE table goes to rk.cat and the
+    // int8 rows to rk.attn; both are idle here.
+    bool try_wqb_rope_q6k_int8(sycl::queue& q, const Block& b, Rank& rk, const sycl::half* qr_hf, int pos0, int M,
+                               const int32_t* tree_pos) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)qr_hf; (void)pos0; (void)M; (void)tree_pos;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        namespace i8 = dsv41_q6k5k_int8;
+        if (!use_q6k5k_int8(M) || !i8::wqb_wins(M) || !xmx_kquant(b.wq_b, GGML_Q6_K, kQDim, kQLora) ||
+            !dsv41_unsloth_bal::try_launch_rope_cs_table(q, rk.cat, pos0, M, b.ratio, tree_pos))
+            return false;
+        return qr_hf ? i8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, rk.attn, rk.q, rk.cat, M)
+                     : i8::try_wqb_rope(q, b.wq_b.ptr, rk.qr, rk.attn, rk.q, rk.cat, M);
+#endif
+    }
+    // wo_a and wo_b of a Q6_K block. rk.attn is FP16 when the MLA packed it, else FP32. rk.q (its last reader was the MLA)
+    // and rk.cat hold the int8 rows, rk.q5k_hf the FP16 cat, as in the V6 path.
+    bool try_wo_q6k_int8(sycl::queue& q, const DevWeight& a, const DevWeight& b, Rank& rk, int M, bool mla_packed) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)a; (void)b; (void)rk; (void)M; (void)mla_packed;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        namespace i8 = dsv41_q6k5k_int8;
+        if (!use_q6k5k_int8(M) || !i8::wo_a_wins(M) || !i8::wo_b_wins(M) || !rk.q5k_hf || !b.ptr ||
+            (uintptr_t(b.ptr) & 63u) ||
+            !xmx_kquant(a, GGML_Q6_K, kOCat, kOGroupIn) || !xmx_kquant(b, GGML_Q6_K, kEmbd, kOCat) ||
+            !(mla_packed
+                  ? i8::try_wo_a(q, a.ptr, reinterpret_cast<const sycl::half*>(rk.attn), rk.q, rk.q5k_hf, M)
+                  : i8::try_wo_a(q, a.ptr, static_cast<const float*>(rk.attn), rk.q, rk.q5k_hf, M)))
+            return false;
+        if (!i8::try_wo_b(q, b.ptr, rk.q5k_hf, rk.cat, rk.attn_out, M))
+            throw std::logic_error("DeepSeek41: Q6_K INT8 wo_b declined after wo_a");
+        return true;
+#endif
+    }
+    // Q5_K sh_gate / sh_up into rk.sh_g / rk.sh_u; the int8 rows take rk.sh_a.
+    bool try_shexp_gate_up_q5k_int8(sycl::queue& q, const Block& b, Rank& rk, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        return use_q6k5k_int8(M) && xmx_kquant(b.sh_gate, GGML_Q5_K, kFf, kEmbd) &&
+               xmx_kquant(b.sh_up, GGML_Q5_K, kFf, kEmbd) &&
+               dsv41_q6k5k_int8::try_shexp_gate_up(q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a, rk.sh_g, rk.sh_u, M);
+#endif
+    }
+
     // The second partial 32-row tile at M=33 erased the descriptor-reuse gain.
     bool use_q8p_v2(int M) const {
         return m32_v2_ && balanced_mode_ && !verify_mode_on() && ((M >= 17 && M <= 32) || M >= 64);
@@ -4628,7 +4709,7 @@ private:
             auto* c = ch + size_t(off) * kOCat;
             return n >= 9 ? m16::try_launch_q8p_strided_wo_a_m16_hf(q, a.type, a.ptr, nullptr, x, nullptr, c, n)
                           : v3::try_launch_q8p_strided_wo_a_hf(q, a.type, a.ptr, x, nullptr, c, n);
-        })) && (try_wo_b_int8(q, b, ch, rk.attn_out, M) ||
+        })) && ((m32_b && try_wo_b_int8(q, b, ch, rk.attn_out, M)) ||
                 (m32_b ? dsv41_unsloth_bal_m32::try_launch_q8p_gemm_m32(q, b.type, b.ptr, 0u, nullptr, nullptr, ch,
                                                                        rk.attn_out, nullptr, M, kEmbd, 0, kOCat)
                       : for_wo_chunks(M, [&](int off, int n) {
@@ -4679,6 +4760,7 @@ private:
         // MLA is the last reader of rk.q on this in-order queue. Top-k reads rk.qr.
         auto* attn_hf = mla_packed ? reinterpret_cast<sycl::half*>(rk.attn) : reinterpret_cast<sycl::half*>(rk.q);
         static_assert(kOGroups == pf::kWoaGroups && kOGroupIn == pf::kWoaK && kOLora == pf::kWoaN);
+        if (try_wo_q6k_int8(q, wo_a, wo_b, rk, M, mla_packed)) return;
         if (const auto plan = plan_m16_wo(q, wo_a, wo_b, rk, M, mla_packed); plan != M16Wo::unavailable) {
             namespace m16 = dsv41_unsloth_bal_m16;
             auto* xf = mla_packed ? nullptr : attn;
@@ -5302,7 +5384,8 @@ private:
                            rk.kv_raw, M, kQLora, kHeadDim, kEmbd)
                      : bal_qkv_chunks && (qkv_m32(true) || qkv_chunks(true)));
         const bool bal_dual_qkv_q6k_xmx = b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
-            (bal_m16 ? m16::try_launch_q6k_xmx_dual_qkv_m16(
+            (try_dual_qkv_q6k_int8(q, b, rk, M) ? true
+             : bal_m16 ? m16::try_launch_q6k_xmx_dual_qkv_m16(
                            q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M)
                      : bal_m8 ? unsloth_bal_dec_v2_ && dsv41_unsloth_bal::try_launch_q6k_xmx_dual_qkv(
                            q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
@@ -5558,7 +5641,9 @@ private:
 #endif
         };
         const bool fast_m32_rope = wqb_fast_m32 && launch_wqb_fast_m32();
-        const bool m16_rope = !fast_m32_rope && ((bal_m16 &&
+        const bool q6k_int8_rope = !fast_m32_rope &&
+            try_wqb_rope_q6k_int8(q, b, rk, qb_q6k ? rk.q5k_hf : nullptr, pos0, M, tree_pos);
+        const bool m16_rope = !fast_m32_rope && !q6k_int8_rope && ((bal_m16 &&
             (m16::try_launch_q8p_wqb_rope_m16(
                  q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos) ||
              m16::try_launch_q6k_xmx_wqb_rope_m16(
@@ -5566,7 +5651,7 @@ private:
             (use_bal_m16_chunks(M) &&
              ((b.wq_b.type == GGML_Q8_0_P && wqb_rope_chunks(true)) ||
               (b.wq_b.type == GGML_Q6_K && (wqb_q6k_m32() || wqb_rope_chunks(false))))));
-        if (fast_m32_rope || m16_rope || bal_wqb_q6k_xmx_rope || bal_wqb_q8p_dec_rope) {
+        if (fast_m32_rope || q6k_int8_rope || m16_rope || bal_wqb_q6k_xmx_rope || bal_wqb_q8p_dec_rope) {
             // Fused wq_b + RoPE already wrote rotated rk.q.
         } else if (wqb_rope_eligible) {
             // rk.cat is idle until project_attn_out and holds the [M, 64] RoPE table.
@@ -6789,7 +6874,9 @@ private:
             const auto* x = ep_comm ? ep_comm->active_owner_x_hf() : nullptr;
             const bool gate_q5k = can_project_q5k(b.sh_gate, M);
             const bool up_q5k = can_project_q5k(b.sh_up, M);
-            if (gate_q5k || up_q5k) {
+            if (try_shexp_gate_up_q5k_int8(q, b, rk, M)) {
+                // rk.sh_g and rk.sh_u are done; the FP16 SwiGLU and sh_down follow.
+            } else if (gate_q5k || up_q5k) {
                 // Sums must come from the FP32 input, before EP's half rounding.
                 dsv41_prefill_fast::launch_pack_f32_to_fp16_sum(q, rk.cur, rk.q5k_hf, rk.q5k_sx, M, kEmbd);
                 auto* act_hf = reinterpret_cast<sycl::half*>(rk.sh_g);
@@ -7777,6 +7864,7 @@ private:
 
     void finish_reset() {
         last_lcp_snapshot_len_ = 0;
+        hc_width_ = 0;
         for (auto& d : devs) d.q.wait_and_throw();
         if (ep_comm) ep_comm->reset_gpu_route_state();
         k_sel.fill(0);
@@ -8235,6 +8323,8 @@ public:
         const size_t lookup_n = sampling ? n - 1 : n;  // recompute the last row with the current sampler/schema
         if (serial_trace_ && hc.active(1))
             throw std::invalid_argument("DeepSeek41: disable prefix caching for complete serial traces");
+        if (cur_pos_was_zero) hc_width_ = int(width);
+        else if (int(width) != (hc_width_ ? hc_width_ : effective_prefill_chunk())) hc_width_ = kMixedWidth;
         check_cache_speed_delta();
         const bool lcp_on = b70::host_cache_lcp_enabled();
         size_t restored = 0;
@@ -8248,6 +8338,7 @@ public:
                     try { reset(); } catch (...) {}
                     throw;
                 }
+                hc_width_ = int(width);  // finish_reset() inside restore cleared hc_width_
                 hc.last.restore_ms = (now_s() - t0) * 1e3;
                 restored = hit->tokens.size();
                 if (lcp_on && restored > 0) last_lcp_snapshot_len_ = restored;
@@ -8300,6 +8391,11 @@ public:
         return next_tok;
     }
 
+    // Chunk width of the live sequence for hc_key: 0 = effective_prefill_chunk(). A narrower request crosses the FP16 /
+    // INT8 thresholds, so its snapshots are its own. kMixedWidth (no request has it) marks a sequence of two widths.
+    static constexpr int kMixedWidth = 1023;
+    int hc_width_ = 0;
+
     HostCacheKey hc_key() const noexcept {
         HostCacheKey k = hc_glue::make_key(false);
         k.quality_mode = speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0);
@@ -8351,6 +8447,8 @@ public:
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
         // Wave-28C: the routed experts likewise. DeepSeek has no MTP head, so has_mtp is free.
         k.has_mtp = balanced_mode_ && moe_xmx_packed_ && moe_int8_xmx_ && !offload_any();
+        // Wave-28E: the DeepSeek KV is always FP16 (make_key(false)), so q8_kv is free.
+        k.q8_kv = q6k5k_int8_xmx_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && !offload_any();
 #endif
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
@@ -8361,7 +8459,7 @@ public:
         if (balanced_mode_ && !fast_q8p_prefill_) k.decode_wire_req |= 1 << 6;
         if (balanced_mode_ && !balanced_q8p_fp16_prefill_) k.decode_wire_req |= 1 << 7;
         if (balanced_mode_)
-            k.decode_wire_req |= effective_prefill_chunk() << 8;
+            k.decode_wire_req |= (hc_width_ ? hc_width_ : effective_prefill_chunk()) << 8;
         if (can_raw_q6k_decode(1))
             k.decode_wire_req |= 1 << 18;
         if (balanced_mode_ && dense_xmx_packed_ && unsloth_bal_decode_)
@@ -8481,7 +8579,8 @@ public:
 
     // protected_prefix_len > 0 names a saved prefix of this sequence that eviction for this save must not remove.
     bool dsv41_save_snapshot(int32_t next_tok, size_t protected_prefix_len = 0) {
-        if (wide_slots_ != 1 || !hc.active(1) || !hc.hist_ok) return false;
+        if (wide_slots_ != 1 || !hc.active(1) || !hc.hist_ok || (balanced_mode_ && hc_width_ == kMixedWidth))
+            return false;
         return save_snapshot_impl(0, hc.hist, next_tok, protected_prefix_len);
     }
 
