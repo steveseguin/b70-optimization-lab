@@ -25,12 +25,16 @@
 // instead of being launched for each. The split is the same for every tile height and M, so a row keeps its bits in every
 // batch; against v2 = false only the order of the FP32 sum changes. Tiles of one or two rows also skip the empty rows.
 //
+// Wave-28N (v3, B70_DSV41_MOE_V3): down IQ2_XS, one scale per 16 K like IQ2_S, with the split kernel; and for the plans with
+// tiles of 16 rows (512-row prefill) the *Wide kernels, where gate / up writes the 8-bit rows of the down pass itself.
+//
 // Lossy against the FP16 kernels, so only non-verify Balanced / Speed steps may use it. B70_DSV41_MOE_INT8_XMX=0
 // restores the FP16 path everywhere, B70_DSV41_MOE_IQ2S_INT8_XMX=0 only that of IQ2_S, B70_DSV41_MOE_V2=0 the kernels and
-// gates of Wave-28F. The *_wins gates hold the Card-4 cold-DRAM ABBA result per format.
+// gates of Wave-28F, B70_DSV41_MOE_V3=0 those of Wave-28L. The *_wins gates hold the Card-4 cold-DRAM ABBA result per format.
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -197,10 +201,11 @@ struct QuantKernel : Props {
 // ---------------------------------------------------------------------------------------------------------------------
 template <uint32_t WT> inline constexpr bool kIs1 = WT == GGML_IQ1_S;
 template <uint32_t WT> inline constexpr bool kIs2 = WT == GGML_IQ2_XXS;
-template <uint32_t WT> inline constexpr bool kIs2s = WT == GGML_IQ2_S;
-// IQ1_S: 2048 x eight s2 trits. IQ2_S / IQ2_XXS: 1024 / 256 x eight s8 magnitudes. IQ3_XXS: 256 x four.
+template <uint32_t WT> inline constexpr bool kIs2x = WT == GGML_IQ2_XS;
+template <uint32_t WT> inline constexpr bool kIs2s = WT == GGML_IQ2_S || kIs2x<WT>;   // one scale per 16 K
+// IQ1_S: 2048 x eight s2 trits. IQ2_S / IQ2_XS / IQ2_XXS: 1024 / 512 / 256 x eight s8 magnitudes. IQ3_XXS: 256 x four.
 template <uint32_t WT>
-inline constexpr uint32_t kSlm = kIs1<WT> ? 4096 : kIs2s<WT> ? 8192 : kIs2<WT> ? 2048 : 1024;
+inline constexpr uint32_t kSlm = kIs1<WT> ? 4096 : kIs2x<WT> ? 4096 : kIs2s<WT> ? 8192 : kIs2<WT> ? 2048 : 1024;
 
 // Builds the SLM table from the FP16 (IQ1_S: packed) table of the FP16 kernels, so there is no new device table.
 template <uint32_t WT>
@@ -282,6 +287,9 @@ consteval bool verify_grids() {   // every magnitude is an integer below 128, an
     for (uint64_t g : iquant_detail::iq2s_grid)
         for (int k = 0; k < 8; ++k)
             if (const uint32_t v = uint32_t(g >> (8 * k)) & 255u; v == 0 || v > 62) return false;
+    for (uint64_t g : iquant_detail::iq2xs_grid)
+        for (int k = 0; k < 8; ++k)
+            if (const uint32_t v = uint32_t(g >> (8 * k)) & 255u; v == 0 || v > 62) return false;
     return true;
 }
 static_assert(verify_grids(), "Wave-28C grids must fit the s8 operand and the 2^22 sum bound");
@@ -299,6 +307,19 @@ ESIMD_INLINE void decode_iq2s(es::simd<uint32_t, 128>& w, U16 qs, U16 sg, U16 qh
         #pragma unroll
         for (int h = 0; h < 2; ++h)
             w.template select<16, 1>(32 * g + 16 * h) = negate(v.template select<16, 1>(16 * h), s.template select<16, 1>(16 * h));
+    }
+}
+// All 32 K of a block of IQ2_XS: 9 index and 7 sign bits per group.
+ESIMD_INLINE void decode_iq2xs(es::simd<uint32_t, 128>& w, es::simd<uint32_t, 32> q) SYCL_ESIMD_FUNCTION {
+    auto f = q.template bit_cast_view<uint16_t>();
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        U16 v = U16(es::simd<uint16_t, 16>(f.template select<16, 2>(g / 2 * 32 + g % 2)));
+        es::simd<uint32_t, 32> s = signs(U16(v >> 9), 0);
+        es::simd<uint32_t, 32> r = es::slm_gather<uint32_t, 32, 2>(U16((v & 511u) << 3));
+        #pragma unroll
+        for (int h = 0; h < 2; ++h)
+            w.template select<16, 1>(32 * g + 16 * h) = negate(r.template select<16, 1>(16 * h), s.template select<16, 1>(16 * h));
     }
 }
 ESIMD_INLINE es::simd<int8_t, 512> decode_iq2xxs(U16 qv, U16 sv) SYCL_ESIMD_FUNCTION {
@@ -353,6 +374,19 @@ ESIMD_INLINE void mac(es::simd<float, RC * 16>& acc, const es::simd<int32_t, 128
     es::simd<int32_t, 16 * R> b0;
     if constexpr (R == 8) b0 = bias;
     else b0 = kBias;
+    if constexpr (RC == 12) {   // 8 + 4 rows
+        es::simd<float, 128> a8 = acc.template select<128, 1>(0);
+        es::simd<float, 64> a4 = acc.template select<64, 1>(128);
+        es::simd<int32_t, 64> i8 = a.template select<64, 1>(0);
+        es::simd<int32_t, 32> i4 = a.template select<32, 1>(64);
+        es::simd<float, 8> x8 = x.template select<8, 1>(0), c8 = c.template select<8, 1>(0);
+        es::simd<float, 4> x4 = x.template select<4, 1>(8), c4 = c.template select<4, 1>(8);
+        mac<8>(a8, bias, w, i8, x8, c8, d);
+        mac<4>(a4, bias, w, i4, x4, c4, d);
+        acc.template select<128, 1>(0) = a8;
+        acc.template select<64, 1>(128) = a4;
+        return;
+    }
     #pragma unroll
     for (int i = 0; i < RC / R; ++i) {
         es::simd<int32_t, 8 * R> ai = a.template select<8 * R, 1>(i * 64);
@@ -379,7 +413,9 @@ ESIMD_INLINE void block(const uint32_t* const (&t)[2], const TileRows<const int8
     const es::simd<int32_t, 128> bias = kBias;
     es::simd<float, 8 * ST> scale = es::block_load<float, 8 * ST>(in.scale + b * 8 * ST);
     const auto load_a = [&](int ib) SYCL_ESIMD_FUNCTION {
-        return es::block_load<int32_t, RC * 8>(reinterpret_cast<const int32_t*>(in.x + size_t(b * 8 + ib) * 32 * ST));
+        constexpr int N = RC == 12 ? 16 : RC;
+        es::simd<int32_t, N * 8> v = es::block_load<int32_t, N * 8>(reinterpret_cast<const int32_t*>(in.x + size_t(b * 8 + ib) * 32 * ST));
+        return es::simd<int32_t, RC * 8>(v.template select<RC * 8, 1>(0));
     };
     const auto load_d = [&](const uint32_t* p, size_t hw) SYCL_ESIMD_FUNCTION {
         es::simd<uint16_t, 16> u = load_stream_cached<uint16_t, 16>(reinterpret_cast<const uint16_t*>(p) + hw);
@@ -430,22 +466,26 @@ ESIMD_INLINE void block(const uint32_t* const (&t)[2], const TileRows<const int8
         #pragma unroll
         for (int p = 0; p < 2; ++p) acc[p] = dpd::dsv41_dpas<RC>(acc[p], shift[p], sums);
     } else if constexpr (kIs2s<WT>) {
+        constexpr bool XS = kIs2x<WT>;
+        static_assert(!XS || ONE_W);
+        constexpr int Q = XS ? 32 : 16;   // index dwords per 32-K block of 16 outputs
         es::simd<uint32_t, 32> sc[2], qh[2];
         es::simd<uint32_t, 128> w[ONE_W ? 1 : 2];   // w[i] keeps zeros in the half that is not i
         if constexpr (!ONE_W) w[0] = w[1] = 0u;
         #pragma unroll
         for (int p = 0; p < 2; ++p) {
-            d[p] = load_d(t[p], iq12_moe_dpas::kIq2sOffDHw) * 0.125f;
-            sc[p] = load_stream_cached<uint32_t, 32>(t[p] + iq12_moe_dpas::kIq2sOffScalesDw);
-            qh[p] = load_stream_cached<uint32_t, 32>(t[p] + iq12_moe_dpas::kIq2sOffQhDw);
+            d[p] = load_d(t[p], XS ? iq12_moe_dpas::kIq2xsOffDHw : iq12_moe_dpas::kIq2sOffDHw) * 0.125f;
+            sc[p] = load_stream_cached<uint32_t, 32>(t[p] + (XS ? iq12_moe_dpas::kIq2xsOffScalesDw : iq12_moe_dpas::kIq2sOffScalesDw));
+            if constexpr (!XS) qh[p] = load_stream_cached<uint32_t, 32>(t[p] + iq12_moe_dpas::kIq2sOffQhDw);
         }
         #pragma nounroll
         for (int h = h0; h < h1; ++h) {
-            es::simd<uint32_t, 64> qs[2], sg[2];
+            es::simd<uint32_t, 4 * Q> qs[2];
+            es::simd<uint32_t, 64> sg[2];
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
-                qs[p] = load_stream_cached<uint32_t, 64>(t[p] + h * 64);
-                sg[p] = load_stream_cached<uint32_t, 64>(t[p] + iq12_moe_dpas::kIq2sOffSignsDw + h * 64);
+                qs[p] = load_stream_cached<uint32_t, 4 * Q>(t[p] + h * 4 * Q);
+                if constexpr (!XS) sg[p] = load_stream_cached<uint32_t, 64>(t[p] + iq12_moe_dpas::kIq2sOffSignsDw + h * 64);
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -457,12 +497,16 @@ ESIMD_INLINE void block(const uint32_t* const (&t)[2], const TileRows<const int8
                     const auto field = [&](es::simd<uint32_t, 32>& f) SYCL_ESIMD_FUNCTION {   // byte j of the half's dwords
                         return U16((U16(f.template select<16, 1>(h * 16)) >> uint32_t(8 * j)) & 255u);
                     };
-                    const U16 m = field(sc[p]), hi = field(qh[p]);
+                    const U16 m = field(sc[p]);
+                    U16 hi = 0u;
+                    if constexpr (!XS) hi = field(qh[p]);
                     #pragma unroll
                     for (int i = 0; i < 2; ++i) {   // 1 + 2 * the low / high nibble
                         es::simd<float, 16> db = d[p] * es::simd<float, 16>(U16((i ? U16((m >> 3) & 30u) : U16((m & 15u) << 1)) | 1u));
                         if constexpr (ONE_W) {
-                            if (i == 0) {
+                            if constexpr (XS) {
+                                if (i == 0) decode_iq2xs(w[0], qs[p].template select<Q, 1>(j * Q));
+                            } else if (i == 0) {
                                 decode_iq2s(w[0], qs[p].template select<16, 1>(j * 16), sg[p].template select<16, 1>(j * 16), hi, 0);
                                 decode_iq2s(w[0], qs[p].template select<16, 1>(j * 16), sg[p].template select<16, 1>(j * 16), hi, 1);
                             }
@@ -511,7 +555,7 @@ ESIMD_INLINE void block(const uint32_t* const (&t)[2], const TileRows<const int8
     }
 }
 static_assert(iq12_moe_dpas::kIq2xxsOffQvDw == 0 && iq3_moe_dpas::kIq3xxsOffQsDw == 0 &&
-              iq12_moe_dpas::kIq2sOffQsDw == 0);
+              iq12_moe_dpas::kIq2sOffQsDw == 0 && iq12_moe_dpas::kIq2xsOffQsDw == 0);
 
 // Gate, up and the clamped SwiGLU: act[slot] [2304] FP16, the input of either down kernel.
 template <uint32_t WT>
@@ -752,9 +796,177 @@ struct DownSplitKernel : Props {
             [&]<int RC, int ST>(int u, int pair, int col, int part) SYCL_ESIMD_FUNCTION { run<RC, ST>(u, pair, col, part); });
     }
 };
+inline constexpr size_t split_units_count(int n, int cols, int parts) noexcept { return size_t(n) * size_t(cols * parts / kWG); }
 inline sycl::nd_range<1> split_range(int n, int cols, int parts) {
-    return {size_t(std::min(kGroups, n * (cols * parts / kWG))) * kWG, size_t(kWG)};
+    return {std::min(size_t(kGroups), split_units_count(n, cols, parts)) * kWG, size_t(kWG)};
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave-28N: plans with tiles of 16 rows
+// ---------------------------------------------------------------------------------------------------------------------
+// Runs f<RC, ST>(tile, column) for the units (tile, 16 columns) of this group, tall tiles first.
+template <uint32_t WT, class F>
+ESIMD_INLINE void wide_units(sycl::nd_item<1> it, const uint32_t* lut, const Meta& m, int n, int cols, F f) SYCL_ESIMD_FUNCTION {
+    const int t = int(it.get_local_id(0)), per = cols / kWG, total = n * per;
+    init_slm<WT>(lut, t);
+    es::barrier();
+    const int n16 = n - m.n8, n8 = n - m.n4;
+    #pragma nounroll
+    for (int i = int(it.get_group(0)); i < total; i += kGroups) {
+        const int g = i / per, col = i % per * kWG + t;
+        const int u = g < n16 ? m.n8 + g : g < n8 ? m.n4 + g - n16 : g - n8;
+        if (u >= m.n8) {
+            if (m.cnt[u] <= 12) f.template operator()<12, 16>(u, col);   // the skipped rows are empty
+            else f.template operator()<16, 16>(u, col);
+        } else if (u >= m.n4) {
+            f.template operator()<8, 8>(u, col);
+        } else {
+            const int cnt = m.cnt[u];
+            if (cnt == 1) f.template operator()<1, 4>(u, col);
+            else if (cnt == 2) f.template operator()<2, 4>(u, col);
+            else f.template operator()<4, 4>(u, col);
+        }
+        if (i + kGroups < total) es::barrier();   // the SLM slots of quant_act are free again
+    }
+}
+
+// The clamped SwiGLU as FP16. A finite row has the bits of GateUpKernel; a NaN in either sum stays a NaN.
+ESIMD_INLINE es::simd<hf, 16> swiglu(es::simd<float, 16> sg, es::simd<float, 16> su, float limit) SYCL_ESIMD_FUNCTION {
+    const es::simd<float, 16> hi = limit, lo = -limit;
+    const auto bad = ((sg.template bit_cast_view<uint32_t>() & 0x7fffffffu) > 0x7f800000u) |
+                     ((su.template bit_cast_view<uint32_t>() & 0x7fffffffu) > 0x7f800000u);
+    es::simd<float, 16> g = es::min(sg, hi), v = es::min(es::max(su, lo), hi);
+    g.merge(0.0f, g < -88.0f);   // -Inf / (1 + Inf) would be a NaN
+    es::simd<float, 16> y = (g / (1.0f + es::exp(-g))) * v;
+    es::simd<hf, 16> h = es::simd<hf, 16>(es::min(es::max(y, -65504.0f), 65504.0f));
+    es::simd<uint16_t, 16> bits = h.template bit_cast_view<uint16_t>();
+    bits.merge(uint16_t(0x7e00), bad);
+    return bits.template bit_cast_view<hf>();
+}
+
+// SwiGLU of column tile "tile" and, with its neighbour tile ^ 1 (the same 32-K block of the down pass), what QuantKernel
+// makes of it: the odd thread of a pair hands its half over in the 512 bytes of SLM at slot, the even one rounds and
+// stores. Every thread of the group must call it (barrier). A block with a NaN gets the scale NaN and zeros; a block below
+// 1e-30 and every row past cnt become zero.
+template <int RC, int ST>
+ESIMD_INLINE void quant_act(es::simd<float, RC * 16> (&acc)[2], const TileRows<int8_t>& t, int tile, int cnt, float limit,
+                            uint32_t slot) SYCL_ESIMD_FUNCTION {
+    constexpr int N = RC * 16, B = std::min(N, RC == 12 ? 64 : 128);
+    es::simd<hf, N> y, z;
+    #pragma unroll
+    for (int c = 0; c < RC; ++c)
+        y.template select<16, 1>(c * 16) = swiglu(acc[0].template select<16, 1>(c * 16), acc[1].template select<16, 1>(c * 16), limit);
+    if (tile & 1) {
+        #pragma unroll
+        for (int i = 0; i < N; i += B) es::slm_block_store<hf, B>(slot + i * 2, es::simd<hf, B>(y.template select<B, 1>(i)));
+    }
+    es::barrier();
+    if (tile & 1) return;
+    #pragma unroll
+    for (int i = 0; i < N; i += B) z.template select<B, 1>(i) = es::slm_block_load<hf, B>(slot + i * 2);
+    es::simd<int8_t, 32 * ST> q = int8_t(0);
+    es::simd<float, ST> scale = 0.0f;
+    #pragma unroll 1
+    for (int c = 0; c < cnt; ++c) {
+        es::simd<hf, 32> v;
+        v.template select<16, 1>(0) = y.template select<16, 1>(c * 16);
+        v.template select<16, 1>(16) = z.template select<16, 1>(c * 16);
+        es::simd<uint16_t, 32> a = v.template bit_cast_view<uint16_t>();
+        a &= uint16_t(0x7fff);
+        const uint16_t top = es::hmax<uint16_t>(a);
+        es::simd<uint16_t, 1> cap = std::min(top, uint16_t(0x7bff));   // 65504
+        const float mag = es::simd<float, 1>(es::simd<hf, 1>(cap.template bit_cast_view<hf>()))[0];
+        const float s = sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(mag * (1.0f / 127.0f)) & ~3u);
+        if (top > 0x7c00) {
+            scale.template select<1, 1>(c) = sycl::bit_cast<float>(0x7fc00000u);
+        } else if (!(mag < 1e-30f)) {
+            scale.template select<1, 1>(c) = s;
+            const es::simd<float, 1> inv = 1.0f / es::simd<float, 1>(s);
+            es::simd<float, 32> f = es::simd<float, 32>(v);
+            f = esx::fma<float, 32>(f, es::simd<float, 32>(float(inv[0])), es::simd<float, 32>(kBiasF));
+            f = es::min(es::max(f, es::simd<float, 32>(kBiasF - 127.0f)), es::simd<float, 32>(kBiasF + 127.0f));
+            q.template select<32, 1>(c * 32) = f.template bit_cast_view<int8_t>().template select<32, 4>(0);
+        }
+    }
+    es::block_store<int8_t, 32 * ST>(t.x + size_t(tile / 2) * 32 * ST, q);
+    es::block_store<float, ST>(t.scale + size_t(tile / 2) * ST, scale);
+}
+
+// Gate, up, SwiGLU and the 8-bit rows of the down pass; ws.d_act_hf is not written.
+template <uint32_t WT>
+struct GateUpWideKernel : Props {
+    const uint32_t *w_gate, *w_up;
+    const uint8_t* rows;
+    const uint32_t* lut;
+    Meta m;
+    uint8_t* act_rows;
+    float limit;
+    int n;    // tiles
+
+    template <int RC, int ST>
+    ESIMD_INLINE void run(int u, int tile) const SYCL_ESIMD_FUNCTION {
+        constexpr size_t dw = dpd::tile_dw<WT>(), nb = kE / 256;
+        const size_t off = (size_t(m.exp[u]) * (kFF / 16) + tile) * nb * dw;
+        const auto in = tile_rows<ST>(rows + tile_offset(m, u, kE), kE);
+        es::simd<float, RC * 16> acc[2];
+        acc[0] = 0.0f;
+        acc[1] = 0.0f;
+        #pragma nounroll
+        for (int b = 0; b < int(nb); ++b) {
+            const uint32_t* const t[2] = {w_gate + off + b * dw, w_up + off + b * dw};
+            block<WT, RC, ST, true>(t, in, b, acc);
+        }
+        quant_act<RC, ST>(acc, tile_rows<ST>(act_rows + tile_offset(m, u, kFF), kFF), tile, std::min(m.cnt[u], RC), limit,
+                          kSlm<WT> + uint32_t(tile % kWG / 2) * 512u);
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<kSlm<WT> + kWG / 2 * 512>();
+        wide_units<WT>(it, lut, m, n, kFF / 16, [&]<int RC, int ST>(int u, int tile) SYCL_ESIMD_FUNCTION { run<RC, ST>(u, tile); });
+    }
+};
+
+template <uint32_t WT, class T>
+struct DownWideKernel : Props {
+    const uint32_t* w;
+    const uint8_t* rows;
+    const uint32_t* lut;
+    Meta m;   // row = slot
+    T* out;
+    int n;    // tiles
+
+    template <int RC, int ST>
+    ESIMD_INLINE void run(int u, int pair) const SYCL_ESIMD_FUNCTION {
+        constexpr size_t dw = dpd::tile_dw<WT>(), nb = kFF / 256;
+        const int cnt = std::min(m.cnt[u], RC);
+        es::simd<int32_t, ST> slots = es::block_load<int32_t, ST>(m.row + size_t(u) * m.stride);
+        es::simd<float, ST> wts = es::block_load<float, ST>(m.wt + size_t(u) * m.stride);
+        const uint32_t* w0 = w + (size_t(m.exp[u]) * (kE / 16) + size_t(pair) * 2) * nb * dw;
+        const auto in = tile_rows<ST>(rows + tile_offset(m, u, kFF), kFF);
+        es::simd<float, RC * 16> acc[2];
+        acc[0] = 0.0f;
+        acc[1] = 0.0f;
+        #pragma nounroll
+        for (int b = 0; b < int(nb); ++b) {
+            const uint32_t* const t[2] = {w0 + b * dw, w0 + (nb + b) * dw};
+            block<WT, RC, ST, true>(t, in, b, acc);
+        }
+        #pragma unroll 1
+        for (int c = 0; c < cnt; ++c) {
+            es::simd<float, 32> y;
+            y.template select<16, 1>(0) = acc[0].template select<16, 1>(c * 16);
+            y.template select<16, 1>(16) = acc[1].template select<16, 1>(c * 16);
+            y *= float(wts[c]);
+            T* dst = out + size_t(slots[c]) * kE + pair * 32;
+            if constexpr (std::is_same_v<T, hf>)
+                es::block_store<hf, 32>(dst, es::simd<hf, 32>(es::min(es::max(y, -65504.0f), 65504.0f)));
+            else es::block_store<float, 32>(dst, y);
+        }
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<kSlm<WT>>();
+        wide_units<WT>(it, lut, m, n, kE / 32, [&]<int RC, int ST>(int u, int pair) SYCL_ESIMD_FUNCTION { run<RC, ST>(u, pair); });
+    }
+};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The FP16 pass next to an INT8 one: the shipped kernels and choices of launch_dsv41_routed_moe_dpas_prepared for
@@ -824,15 +1036,17 @@ inline void fp16_down(sycl::queue& q, uint32_t type, const uint8_t* w, const Met
 // Card-4 cold-DRAM ABBA, about M hits per rank. Below 48 rows an IQ2_XXS pass is 0.91x .. 1.04x, so it stays FP16; IQ1_S
 // gate / up and IQ3_XXS down win from 17 rows on.
 // IQ2_S (Wave-28F, only with iq2s): gate / up 1.01x .. 1.45x from 17 rows, down 0.99x at 17 and 1.05x .. 1.17x from 20.
-// IQ2_XS down stays FP16: the same kernel measured 0.96x .. 1.03x.
 inline constexpr int kMinRowsIq2 = 48, kMinRowsIq2sDown = 20;
 // With v2 (Wave-28L) every one of these passes wins from 17 rows on.
 inline bool gate_up_wins(uint32_t type, int M, bool iq2s, bool v2) noexcept {
     return (type == GGML_IQ1_S && M >= kMinRows) || (type == GGML_IQ2_XXS && M >= (v2 ? kMinRows : kMinRowsIq2)) ||
            (iq2s && type == GGML_IQ2_S && M >= kMinRows);
 }
-inline bool down_wins(uint32_t type, int M, bool iq2s, bool v2) noexcept {
-    return (type == GGML_IQ3_XXS && M >= kMinRows) || (type == GGML_IQ2_XXS && M >= (v2 ? kMinRows : kMinRowsIq2)) ||
+// IQ2_XS (v3): a whole IQ1_S / IQ2_XS layer against its FP16 down, 1.04x .. 1.09x at 17 .. 128 rows and about 1.02x above.
+inline constexpr int kMaxRowsIq2xsDown = 128;
+inline bool down_wins(uint32_t type, int M, bool iq2s, bool v2, bool v3) noexcept {
+    return (v3 && iq2s && type == GGML_IQ2_XS && M >= kMinRows && M <= kMaxRowsIq2xsDown) ||
+           (type == GGML_IQ3_XXS && M >= kMinRows) || (type == GGML_IQ2_XXS && M >= (v2 ? kMinRows : kMinRowsIq2)) ||
            (iq2s && type == GGML_IQ2_S && M >= (v2 ? kMinRows : kMinRowsIq2sDown));
 }
 // Which INT8 passes run the split kernels. With tiles of 16 rows (512-row prefill) they measured 0.94x .. 1.06x, IQ1_S gate /
@@ -840,6 +1054,19 @@ inline bool down_wins(uint32_t type, int M, bool iq2s, bool v2) noexcept {
 inline bool split_wins(uint32_t type, const dp::Dsv41MoEDpasPreparedPlan& p) noexcept {
     return p.n_tiles_9to16 == 0 && (type != GGML_IQ1_S || p.M <= 128);
 }
+// v3 with tiles of 16 rows and both passes INT8: 1.04x .. 1.08x at 384 .. 512 rows, with the bits of v2. IQ2_S and IQ1_S gate /
+// up measured 0.99x .. 1.03x and stay with v2, as do the plans without such tiles, where the same fusion gave 0.99x .. 1.02x:
+// they already read close to the DRAM limit.
+inline bool wide_wins(uint32_t gu_type, const dp::Dsv41MoEDpasPreparedPlan& p) noexcept {
+    return p.n_tiles_9to16 > 0 && gu_type == GGML_IQ2_XXS;
+}
+
+struct Options {
+    bool v2 = true;               // Wave-28L kernels and gates; false: Wave-28F
+    bool v3 = true;               // Wave-28N on top of v2
+    bool allow_gate_up = true;    // false keeps that pass FP16
+    bool allow_down = true;
+};
 
 // The contract of launch_dsv41_routed_moe_dpas_prepared for a down it can run (true: both passes are queued),
 // or false with nothing queued. x_hf: the rows as clamped FP16, else x is read. scratch: 64-byte aligned, idle
@@ -848,31 +1075,39 @@ inline bool split_wins(uint32_t type, const dp::Dsv41MoEDpasPreparedPlan& p) noe
                                      uint32_t dn_type, const uint8_t* w_down, const float* x, const hf* x_hf, float* out,
                                      hf* out_hf, const dp::Dsv41MoEDpasPreparedPlan& p, int n_local, int FF, int E, float limit,
                                      const dp::Dsv41MoeDpasWorkspace& ws, bool use_slm_a, bool use_rc4, void* scratch,
-                                     size_t scratch_bytes, bool iq2s, bool v2, bool allow_gate_up = true, bool allow_down = true) {
+                                     size_t scratch_bytes, bool iq2s, const Options& opt = {}) {
     const auto al64 = [](const void* v) { return v && (reinterpret_cast<uintptr_t>(v) & 63u) == 0; };
-    const bool gu8 = allow_gate_up && gate_up_wins(gu_type, p.M, iq2s, v2),
-               dn8 = allow_down && down_wins(dn_type, p.M, iq2s, v2);
+    const bool v2 = opt.v2, v3 = opt.v2 && opt.v3;
+    // IQ2_XS has only the split kernel, which has no tiles of 16 rows.
+    const bool gu8 = opt.allow_gate_up && gate_up_wins(gu_type, p.M, iq2s, v2),
+               dn8 = opt.allow_down && down_wins(dn_type, p.M, iq2s, v2, v3) &&
+                     (dn_type != GGML_IQ2_XS || p.n_tiles_9to16 == 0);
     const void* in = x_hf ? static_cast<const void*>(x_hf) : x;
     if (!(gu8 || dn8) || !q.is_in_order() || FF != kFF || E != kE || n_local < 1 || !(limit > 0.0f) || !std::isfinite(limit) ||
         !dp::is_dsv41_dpas_type(gu_type) || !dp::is_dsv41_dpas_type(dn_type) || ws.max_m < p.M || ws.max_hits < p.n_hits ||
         ws.alloc_e != E || ws.alloc_ff != FF || p.n_hits < 1 || p.n_tiles < 1 ||
         !al64(w_gate) || !al64(w_up) || !al64(w_down) || !al64(in) || !al64(out_hf ? static_cast<void*>(out_hf) : out) ||
-        !al64(scratch) || !al64(ws.d_act_hf) || !al64(ws.d_meta) || !al64(ws.d_luts))
+        !al64(scratch) || !al64(ws.d_act_hf) || !al64(ws.d_meta) || !al64(ws.d_luts) ||
+        ((dp::is_iq1(gu_type) || dp::is_iq1(dn_type)) && !al64(ws.d_packed2b)))
         return false;
     if (!(gu8 && dn8) && (!fp16_partner_ok(ws, use_slm_a) || (!gu8 && !x_hf))) return false;
     // At most 12 tiles: the metadata was not uploaded, and there is little to win.
     if (p.use_inline || !p.meta_uploaded || p.ws_meta != ws.d_meta || p.upload_gen == 0 || p.upload_gen != ws.meta_upload_gen)
         return false;
 
+    if (p.n_tiles_9to16 < 0 || p.n_tiles_le4 < 0 || p.n_tiles_le2 < 0 || p.n_tiles_9to16 > p.n_tiles || p.n_tiles > p.n_hits)
+        return false;
     const int n = p.n_tiles, n4 = p.n_tiles_le4, n8 = n - p.n_tiles_9to16, stride = p.stride();
-    if (p.n_tiles_9to16 < 0 || n4 < 0 || n4 > n8 || p.n_tiles_le2 < 0 || p.n_tiles_le2 > n4 || n > p.n_hits)
+    if (n4 > n8 || p.n_tiles_le2 > n4) return false;
+    // The kernels count their units in 32 bits.
+    if (std::max(split_units_count(n, kFF / 16, kGuParts), split_units_count(n, kE / 32, kDnParts)) > size_t(INT_MAX) - kGroups)
         return false;
     if (p.n_tiles_9to16 > 0 && (p.n_tiles_9to16 < dp::kMinM16Tiles || !ws.m16 || !ws.packed_lut))
         return false;
     const auto mo = dpd::compute_meta_offsets(n, stride);
     const size_t padded = padded_rows(n, n4, n8), x_bytes = gu8 ? padded * row_bytes(kE) : 0;
     const size_t act_q_bytes = dn8 ? padded * row_bytes(kFF) : 0;
-    if (mo.total != p.meta_bytes || x_bytes + act_q_bytes > scratch_bytes) return false;
+    if (mo.total != p.meta_bytes || mo.total > ws.meta_bytes || x_bytes + act_q_bytes > scratch_bytes) return false;
     // Disjointness contract mirroring launch_dsv41_routed_moe_dpas_prepared (plus scratch).
     const auto disjoint = [](const void* a, size_t na, const void* b, size_t nb) noexcept {
         if (!a || !b || na == 0 || nb == 0) return true;
@@ -905,11 +1140,20 @@ inline bool split_wins(uint32_t type, const dp::Dsv41MoEDpasPreparedPlan& p) noe
 
     const auto range = [&](int groups, int wg) { return sycl::nd_range<2>({size_t(n), size_t(groups) * wg}, {1, size_t(wg)}); };
     const auto dwords = [](const uint8_t* w) { return reinterpret_cast<const uint32_t*>(w); };
+    const bool wide = v3 && gu8 && dn8 && wide_wins(gu_type, p);
     if (gu8) {
         const auto go = [&]<uint32_t WT>() {
             if (x_hf) ::b70::prof_emit(q.parallel_for(range(kE / 256, 1), QuantKernel<hf, kIs1<WT>>{{}, x_hf, x_rows, tok, kE}));
             else ::b70::prof_emit(q.parallel_for(range(kE / 256, 1), QuantKernel<float, kIs1<WT>>{{}, x, x_rows, tok, kE}));
             const uint32_t* lut = kIs1<WT> ? ws.d_packed2b : ws.lut_for<WT>();
+            if constexpr (WT == GGML_IQ2_XXS) {
+                if (wide) {
+                    ::b70::prof_emit(q.parallel_for(split_range(n, kFF / 16, 1),
+                                                    GateUpWideKernel<WT>{{}, dwords(w_gate), dwords(w_up), x_rows, lut, slot,
+                                                                         act_rows, limit, n}));
+                    return;
+                }
+            }
             if (v2 && split_wins(WT, p))
                 ::b70::prof_emit(q.parallel_for(split_range(n, kFF / 16, kGuParts),
                                                 GateUpSplitKernel<WT>{{}, dwords(w_gate), dwords(w_up), x_rows, lut, slot,
@@ -926,18 +1170,34 @@ inline bool split_wins(uint32_t type, const dp::Dsv41MoEDpasPreparedPlan& p) noe
         fp16_gate_up(q, gu_type, w_gate, w_up, x_hf, tok, slot, p, limit, ws, use_rc4);
     }
     if (dn8) {
-        ::b70::prof_emit(q.parallel_for(range(kFF / 256, 1), QuantKernel<hf, false>{{}, ws.d_act_hf, act_rows, slot, kFF}));
+        if (!wide)
+            ::b70::prof_emit(q.parallel_for(range(kFF / 256, 1), QuantKernel<hf, false>{{}, ws.d_act_hf, act_rows, slot, kFF}));
         const auto go = [&]<uint32_t WT, class T>(T* y) {
-            if (v2 && split_wins(WT, p))
+            const auto split = [&] {
                 ::b70::prof_emit(q.parallel_for(split_range(n, kE / 32, kDnParts),
                                                 DownSplitKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y, n}));
-            else
-                ::b70::prof_emit(q.parallel_for(range(kE / 32 / kWG, kWG),
-                                                DownKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y}));
+            };
+            if constexpr (kIs2x<WT>) {
+                split();
+            } else {
+                if constexpr (WT != GGML_IQ3_XXS) {   // IQ3_XXS: 0.97x of DownKernel
+                    if (wide) {
+                        ::b70::prof_emit(q.parallel_for(split_range(n, kE / 32, 1),
+                                                        DownWideKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y, n}));
+                        return;
+                    }
+                }
+                if (v2 && split_wins(WT, p))
+                    split();
+                else
+                    ::b70::prof_emit(q.parallel_for(range(kE / 32 / kWG, kWG),
+                                                    DownKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y}));
+            }
         };
         const auto to = [&]<uint32_t WT>() { out_hf ? go.template operator()<WT>(out_hf) : go.template operator()<WT>(out); };
         if (dn_type == GGML_IQ2_XXS) to.template operator()<GGML_IQ2_XXS>();
         else if (dn_type == GGML_IQ2_S) to.template operator()<GGML_IQ2_S>();
+        else if (dn_type == GGML_IQ2_XS) to.template operator()<GGML_IQ2_XS>();
         else to.template operator()<GGML_IQ3_XXS>();
     } else {
         fp16_down(q, dn_type, w_down, slot, p, ws, use_rc4, out, out_hf);

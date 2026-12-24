@@ -1,0 +1,76 @@
+{
+  "wave": "28N",
+  "date_utc": "2026-12-24",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS (00001..00005) + --ple engram-MXFP8 + dspark-Q8_0",
+  "binary_sha256": "0a567542caf487d7272251c4adb3e7ab9c71877c6bdf4403031515e361c8c735",
+  "baseline_sha256": "6ed80787affd70b464bfee4c9e8b1c5a44ea128151d9f6351587417a82172fc6",
+  "binary_size_bytes": 234943664,
+  "binary_size_mib": 225,
+  "tu_rebuilt": "mla_moe_tu.o (7/8 reused)",
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5286,
+    "kernels_delta": 7,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "new_or_changed": []
+  },
+  "flags": {
+    "B70_DSV41_MOE_V3": "1 (default ON; =0 restores exact Wave-28L MOE_V2 path; k.quality_mode bit 12)"
+  },
+  "files": [
+    "arcane/src/models/deepseek41_graph.hpp",
+    "arcane/src/models/deepseek41_moe_int8_fast.hpp"
+  ],
+  "astra_xhigh_fixes_closed": [
+    "P1 #1: slot_hc_width_/slot_hc_short_ wide-slot chunk-width aliasing (+ forward_wide_batch_masked kMixedWidth + != cap check)",
+    "P1 #2: free_f32_shadows() bool return + f32_shadows_valid_ across build_f32_shadows/set_quality_mode/reset/dsv41_prefill",
+    "P2 #3: dedicated non-overlapping k.quality_mode bits 8..12 (eliminates 0x00c04300 XOR collision)",
+    "P2 #5: ws.d_packed2b alignment check for IQ1_S",
+    "P2 #6: non-negative tile counts validated before arithmetic + widened size_t split_units_count",
+    "P2 #7: Options struct replacing positional v2 booleans (+ mo.total > ws.meta_bytes check)"
+  ],
+  "card4_verification": {
+    "iq2_xs_down_unlock": {"M17": "1.330x vs FP16 / 1.064x vs W28L", "M24": "1.424x / 1.055x", "M32": "1.443x / 1.035x", "M48": "1.496x / 1.068x", "M64": "1.555x / 1.089x", "M128": "1.417x / 1.042x", "M200": "1.347x / 1.031x", "M274": "1.408x / 1.022x"},
+    "wide_m384_512_fused_split": {
+      "IQ2_XXS/IQ2_S": "M384 1.060x, M512 1.041x vs W28L (1.439x / 1.322x vs FP16)",
+      "IQ2_XXS/IQ3_XXS": "M384 1.066x, M512 1.030x vs W28L (1.514x / 1.381x vs FP16)",
+      "IQ2_XXS/IQ2_XXS": "M384 1.070x, M448 1.069x, M512 1.038x vs W28L",
+      "IQ1_S/IQ2_XXS": "M384 1.034x, M448 1.031x, M512 1.030x vs W28L"
+    },
+    "edge_and_accuracy": "quant_act 7168 blocks bad=0, 37/37 refusals, edge RESULT PASS, err RESULT PASS, 0 Card-4 faults"
+  },
+  "audits": {
+    "carbon_pro_a27adacf": "GO (0 P0, 0 P1, 4 minor P2; all 4 folded)",
+    "codex_astra_6_3_high": "FIX-FIRST on 2 remaining graph lines (P1 #1 forward_wide_batch_masked, P1 #2 want_bal + dsv41_prefill restore guard; 0 P0, 0 kernel defects; both fixed)",
+    "syntax_bmg_s": 76,
+    "syntax_xelpg_s": 56,
+    "warnings": 0
+  },
+  "lossless_parity": {"code": true, "math": true, "prose": true, "P2048": true},
+  "slots1_abba": {
+    "canon_mean": {"off": 86.28, "on": 94.50, "ratio": 1.0953},
+    "P2048": {"off_tps": 1681.16, "on_tps": 1684.82, "speedup": 1.0022},
+    "P4096": {"off_tps": 1815.45, "on_tps": 1822.47, "speedup": 1.0039, "ep_moe_s": "1.070125 -> 1.059813 (-10.3ms)"},
+    "P8192": {"off_tps": 2098.52, "on_tps": 2104.91, "speedup": 1.0031}
+  },
+  "wide_1x6_s32_ab": {
+    "vram_max_gib": 27.542,
+    "independent_C16": {"off_out": 129.7, "on_out": 130.2, "off_steady": 193.2, "on_steady": 197.0, "off_pf": 1500.3, "on_pf": 1509.2, "itl_off": "50.0/51.7", "itl_on": "50.0/51.7", "rpm_off": 30.4, "rpm_on": 30.5},
+    "independent_C32": {"off_out": 156.7, "on_out": 156.8, "off_steady": 254.4, "on_steady": 251.9, "off_pf": 1501.1, "on_pf": 1501.2, "itl_off": "54.9/207.8", "itl_on": "54.8/206.5", "rpm_off": 36.7, "rpm_on": 36.7},
+    "shared_prefix_C16": {"off_out": 249.4, "on_out": 249.1, "off_steady": 264.8, "on_steady": 264.6, "off_pf": 6510.2, "on_pf": 6450.9, "hit_pct": "81.8%", "itl_off": "49.7/51.1", "itl_on": "49.7/51.1", "rpm_off": 58.5, "rpm_on": 58.4},
+    "shared_prefix_C32": {"off_out": 392.5, "on_out": 393.3, "off_steady": 410.2, "on_steady": 411.0, "off_pf": 6478.4, "on_pf": 6475.9, "hit_pct": "83.7%", "itl_off": "53.7/191.7", "itl_on": "53.5/193.5", "rpm_off": 93.7, "rpm_on": 93.9}
+  },
+  "s32_block_profile": {
+    "chunks": 464,
+    "tokens": 66288,
+    "forward_calls": 464,
+    "total_s": 55.436,
+    "prev_w28m_total_s": 55.508,
+    "ep_moe_s_delta_vs_w28m": {"w28m": 24.211731, "w28n": 24.136231, "delta_ms": -75.5},
+    "experts_wait_delta_vs_w28m": {"w28m": 16.152, "w28n": 16.049, "delta_ms": -103.0},
+    "ep_profile": "calls=18560 router_d2h=1.511s pre_wait=0.272s dispatch_enq=5.608s experts_wait=16.049s combine=0.072s"
+  },
+  "total_new_gpu_faults": 0
+}

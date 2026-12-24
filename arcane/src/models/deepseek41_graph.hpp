@@ -1474,7 +1474,8 @@ class DeepSeek41Graph final : public ModelGraph {
     int wide_slots_ = 1;
     bool wide_host_cache_on_ = env_flag("B70_DSV41_WIDE_HOST_CACHE", true);
     int active_slot_ = 0;
-    std::vector<int> slot_pos_, slot_lcp_target_;
+    std::vector<int> slot_pos_, slot_lcp_target_, slot_hc_width_;
+    std::vector<uint8_t> slot_hc_short_;
     std::vector<size_t> slot_lcp_saved_;
     std::vector<bool> slot_lcp_armed_;
     std::vector<std::vector<int32_t>> slot_token_history_;
@@ -1574,6 +1575,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool moe_iq2s_int8_xmx_ = env_flag("B70_DSV41_MOE_IQ2S_INT8_XMX", true);
     // Wave-28L: K-split kernels for those passes, and INT8 IQ2_XXS / IQ2_S from 17 rows. 0 restores Wave-28F.
     bool moe_v2_ = env_flag("B70_DSV41_MOE_V2", true);
+    // Wave-28N, on top of moe_v2_: INT8 IQ2_XS down for 17 .. 128 rows and the fused 512-row kernels. 0 restores Wave-28L.
+    bool moe_v3_ = env_flag("B70_DSV41_MOE_V3", true);
     // Wave-28E: the Q6_K attention and Q5_K sh_gate / sh_up projections likewise (deepseek41_q6k5k_int8_fast.hpp).
     bool q6k5k_int8_xmx_ = env_flag("B70_DSV41_Q6K5K_INT8_XMX", true);
     // Wave-28M, both within the two INT8 switches above (M >= 17). WOA_FUSE: in wide steps the MLA writes the
@@ -1640,6 +1643,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-28I: router and Lightning indexer matmuls from BF16 VNNI shadows, M = 13 .. 512 (deepseek41_f32_fast.hpp).
     bool f32_fast_ = env_flag("B70_DSV41_F32_FAST", true);
     bool f32_shadows_ready_ = false;
+    bool f32_shadows_valid_ = true;
     // Wave-28K: the Q6_K output.weight for 9 .. 32 rows in one launch, bit-identical (deepseek41_head_fast.hpp).
     bool head_fast_ = env_flag("B70_DSV41_HEAD_FAST", true);
     int balanced_mla_variant_ = env_int("B70_DSV41_BALANCED_MLA_VARIANT",
@@ -2855,9 +2859,10 @@ class DeepSeek41Graph final : public ModelGraph {
         return true;
     }
 
-    void free_f32_shadows() noexcept {
+    bool free_f32_shadows() noexcept {
         f32_shadows_ready_ = false;
         for (Block& b : blocks) b.router_bf16 = b.idx_q_b_bf16 = b.idx_proj_bf16 = nullptr;
+        bool ok = true;
         for (size_t r = 0; r < f32_shadow_.size(); ++r) {
             if (!f32_shadow_[r]) continue;
             try {
@@ -2868,9 +2873,12 @@ class DeepSeek41Graph final : public ModelGraph {
                 f32_shadow_bytes_[r] = 0;
             } catch (...) {
                 // Retain ownership and accounting when queue drain or free fails; fail closed.
+                f32_shadows_valid_ = false;
                 state_valid = false;
+                ok = false;
             }
         }
+        return ok;
     }
 
     // Wave-28I: called by set_quality_mode for Balanced / Speed. The FP32 weights stay as they are. Short VRAM or a
@@ -2879,7 +2887,7 @@ class DeepSeek41Graph final : public ModelGraph {
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
         using namespace dsv41_graph_detail;
         namespace ff = dsv41_f32_fast;
-        if (!f32_fast_ || !f32_dpas_ || f32_shadows_ready_ || offload_any()) return;
+        if (!f32_fast_ || !f32_dpas_ || f32_shadows_ready_ || !f32_shadows_valid_ || offload_any()) return;
         const size_t router = ff::shadow_bytes(kExperts, kEmbd), idx_q = ff::shadow_bytes(kIdxQ, kQLora),
                      idx_proj = ff::shadow_bytes(kIdxHeads, kEmbd);   // all multiples of 64
         std::array<size_t, kMaxRanks> need{};
@@ -2899,6 +2907,11 @@ class DeepSeek41Graph final : public ModelGraph {
             for (int r = 0; r < n_ranks_; ++r) {
                 const size_t bytes = need[size_t(r)];
                 if (!bytes) continue;
+                if (f32_shadow_[size_t(r)]) {
+                    f32_shadows_valid_ = false;
+                    state_valid = false;
+                    return;
+                }
                 auto& q = devs[size_t(r)].q;
                 DenseBuffer buf(sycl::aligned_alloc_device<uint8_t>(64, bytes, q), DenseBufferFree{&q});
                 if (!buf) throw std::bad_alloc();
@@ -4079,7 +4092,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
-                     "woa_fuse=%d dense_v2=%d\n",
+                     "woa_fuse=%d dense_v2=%d moe_v3=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4129,7 +4142,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(use_q8p_int8(17)), int(use_moe_int8(17)),
                      int(use_moe_int8(17) && moe_iq2s_int8_xmx_), int(use_q6k5k_int8(17)),
                      int(use_mla_fast()), int(hc_fast_), int(f32_shadows_ready_), int(head_fast_),
-                     int(use_moe_int8(17) && moe_v2_), int(woa_fuse_ && use_mla_fast()), int(dense_v2_));
+                     int(use_moe_int8(17) && moe_v2_), int(woa_fuse_ && use_mla_fast()), int(dense_v2_),
+                     int(use_moe_int8(17) && moe_v2_ && moe_v3_));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4137,7 +4151,8 @@ public:
     DeepSeek41Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots,
                     std::optional<QualityMode> initial_mode = std::nullopt)
         : cfg(gguf.cfg), wide_slots_(checked_slot_count(num_slots)),
-          slot_pos_(wide_slots_), slot_lcp_target_(wide_slots_), slot_lcp_saved_(wide_slots_),
+          slot_pos_(wide_slots_), slot_lcp_target_(wide_slots_), slot_hc_width_(wide_slots_),
+          slot_hc_short_(wide_slots_), slot_lcp_saved_(wide_slots_),
           slot_lcp_armed_(wide_slots_), slot_token_history_(wide_slots_), slot_engram_hist_(wide_slots_),
           slot_windows_(wide_slots_), slot_sources_(wide_slots_), slot_mirrors_(wide_slots_),
           slot_window_live_(wide_slots_), slot_source_live_(wide_slots_), slot_mirror_live_(wide_slots_) {
@@ -6316,7 +6331,8 @@ private:
                 return dsv41_moe_int8::try_launch(
                     q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, prepacked_x_hf, out, out_hf,
                     *prepared, n_local, kFf, kEmbd, b.clamp_exp, rk.dpas_ws, use_slm_a, use_rc4, rk.ex_a_batch,
-                    rk.ex_a_batch_floats * sizeof(float), moe_iq2s_int8_xmx_, moe_v2_);
+                    rk.ex_a_batch_floats * sizeof(float), moe_iq2s_int8_xmx_,
+                    dsv41_moe_int8::Options{.v2 = moe_v2_, .v3 = moe_v3_});
             }();
 #else
             constexpr bool int8_done = false;
@@ -8225,6 +8241,8 @@ private:
 
     void reset_single_slot(int slot, bool wait = true) {
         clear_slot_history(slot);
+        slot_hc_width_[slot] = 0;
+        slot_hc_short_[slot] = 0;
         for (const Block& b : blocks) {
             auto& q = devs[b.owner].q;
             slot_windows_[slot][b.il].reset(q);
@@ -8334,6 +8352,8 @@ public:
             slot_engram_hist_[slot]->restore_text_prefix(tokens, size_t(restored));
             slot_token_history_[slot].assign(tokens, tokens + restored);
             slot_pos_[slot] = restored;
+            slot_hc_width_[slot] = effective_prefill_chunk();
+            slot_hc_short_[slot] = uint8_t(restored > 0 && (restored % effective_prefill_chunk()) != 0);
             state_valid = true;
         }
         const bool lcp_on = host_cache_lcp_enabled();
@@ -8364,13 +8384,20 @@ public:
                 clear_slot_lcp(slot);
             state_valid = false;
             reset_single_slot(slot);
+            slot_hc_width_[slot] = 0;
+            slot_hc_short_[slot] = 0;
             state_valid = true;
         }
         slot_lcp_armed_[slot] = false;
         int32_t last_tok = -1;
         auto& history = slot_token_history_[slot];
         for (int done = 0; done < M;) {
-            const int rows = std::min(effective_prefill_chunk(), M - done);
+            const int cap = effective_prefill_chunk();
+            const int rows = std::min(cap, M - done);
+            if (slot_hc_short_[slot]) slot_hc_width_[slot] = kMixedWidth;
+            else if (slot_hc_width_[slot] == 0) slot_hc_width_[slot] = cap;
+            else if (slot_hc_width_[slot] != cap) slot_hc_width_[slot] = kMixedWidth;
+            if (rows < cap) slot_hc_short_[slot] = 1;
             const bool want = compute_logits && done + rows == M;
             const double t0 = now_s();
             run_forward(tokens + done, rows, want ? 1 : 0, false);
@@ -8458,6 +8485,8 @@ public:
             for (int m = 0; m < B; ++m) {
                 slot_token_history_[slots[m]].push_back(tokens[m]);
                 slot_pos_[slots[m]] = pos_arr[m] + 1;
+                slot_hc_width_[slots[m]] = kMixedWidth;
+                slot_hc_short_[slots[m]] = 1;
             }
         } catch (...) {
             fail_closed(0);
@@ -8473,7 +8502,7 @@ public:
     void reset() override {
         clear_all_caches();
         cur_pos = 0;
-        state_valid = true;
+        state_valid = moe_layout_valid_ && dense_layout_valid_ && f32_shadows_valid_;
         hc.on_reset();
     }
 
@@ -8519,7 +8548,7 @@ public:
     float active_speed_delta() const override { return speed_mode_ ? speed_delta_ : 0.0f; }
     // UniversalEngine supplies the startup mode just after construction. Later changes require an empty sequence.
     bool set_quality_mode(int mode, int speed_topk, float speed_delta) override {
-        if (cur_pos != 0 || !moe_layout_valid_ || !dense_layout_valid_ ||
+        if (cur_pos != 0 || !moe_layout_valid_ || !dense_layout_valid_ || !f32_shadows_valid_ ||
             std::any_of(slot_pos_.begin(), slot_pos_.end(), [](int p) { return p != 0; })) return false;
         if (mode != static_cast<int>(QualityMode::Lossless) && mode != static_cast<int>(QualityMode::Balanced) &&
             mode != static_cast<int>(QualityMode::Speed))
@@ -8551,8 +8580,18 @@ public:
             }
             throw;
         }
-        if (want_bal) build_f32_shadows();
-        else free_f32_shadows();
+        if (want_bal) {
+            build_f32_shadows();
+            if (!f32_shadows_valid_) {
+                hc.invalidate();
+                last_lcp_snapshot_len_ = 0;
+                return false;
+            }
+        } else if (!free_f32_shadows()) {
+            hc.invalidate();
+            last_lcp_snapshot_len_ = 0;
+            return false;
+        }
         const int prev_mode = speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0);
         const int next_mode = want_speed ? 2 : (want_bal ? 1 : 0);
         const bool changed = (prev_mode != next_mode) ||
@@ -8674,7 +8713,7 @@ public:
         const bool lcp_on = b70::host_cache_lcp_enabled();
         size_t restored = 0;
         int32_t next_tok = -1;
-        if (hc.active(1) && cur_pos == 0 && lookup_n) {
+        if (hc.active(1) && cur_pos == 0 && lookup_n && f32_shadows_valid_) {
             if (const auto* hit = hc.cache.find_longest_prefix(hc_key(), tokens, lookup_n, true, sampling)) {
                 const double t0 = now_s();
                 try {
@@ -8837,14 +8876,13 @@ public:
             if (offload_active_ && balanced_mode_ && offload_raw_miss_) mix(0x5241574du);
             k.decode_wire_req ^= h | 1u;
         }
-        // Wave-28I: the router and indexer logits differ in the last bits.
-        if (balanced_mode_ && f32_shadows_ready_) k.decode_wire_req ^= 0x28f32fa5;
-        // Wave-28L: K-split reduction order and unlocked IQ2_XXS / IQ2_S widths differ from Wave-28F.
-        if (k.has_mtp && moe_v2_) k.decode_wire_req ^= 0x2810e200u;
-        // Wave-28M: fused wo_a rounding, and the reduction order of the wave-filling dense kernels.
+        // Wave-28I/L/M/N: dedicated non-overlapping bits 8..12 in k.quality_mode (bits 0..1 stay 0/1/2; Lossless == 0).
+        if (balanced_mode_ && f32_shadows_ready_) k.quality_mode |= (1 << 8);
+        if (k.has_mtp && moe_v2_) k.quality_mode |= (1 << 9);
         const bool dense_int8 = balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && (q8p_int8_xmx_ || q6k5k_int8_xmx_);
-        if (dense_int8 && woa_fuse_) k.decode_wire_req ^= 0x28d0a100u;
-        if (dense_int8 && dense_v2_) k.decode_wire_req ^= 0x5b00d200u;
+        if (dense_int8 && woa_fuse_) k.quality_mode |= (1 << 10);
+        if (dense_int8 && dense_v2_) k.quality_mode |= (1 << 11);
+        if (k.has_mtp && moe_v2_ && moe_v3_) k.quality_mode |= (1 << 12);
         return k;
     }
     int hc_ranks() const noexcept { return n_ranks_; }
@@ -8943,6 +8981,7 @@ public:
 
     bool dsv41_save_slot_snapshot(int slot, int32_t next_tok, size_t protected_prefix_len) {
         if (!wide_host_cache_active()) return false;
+        if (balanced_mode_ && slot_hc_width_[slot] == kMixedWidth) return false;
         check_cache_speed_delta();
         return save_snapshot_impl(slot, slot_token_history_[slot], next_tok, protected_prefix_len);
     }
@@ -8953,6 +8992,7 @@ public:
         const int pos = slot_pos_[slot];
         if (!state_valid || pos <= 0 || pos > max_ctx ||
             size_t(pos) < hc.cache.min_tokens() || history.size() != size_t(pos)) return false;
+        if (balanced_mode_ && slot == 0 && wide_slots_ == 1 && hc_width_ == kMixedWidth) return false;
         const double t0 = hc_profile_ ? now_s() : 0.0;
         HostCacheEntry entry;
         std::array<size_t, kMaxRanks> sizes{};
