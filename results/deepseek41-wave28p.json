@@ -1,0 +1,92 @@
+{
+  "wave": "28P",
+  "date_utc": "2026-12-24",
+  "status": "SHIPPED",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS (00001..00005) + engram-MXFP8 + dspark-Q8_0",
+  "flag": "B70_DSV41_MLA_PREFETCH=1",
+  "binary_sha256": "563cb8fd0db5845be993e1549ac20cc341e10d3710dd6cb40198a8451993055d",
+  "baseline_binary_sha256": "0a567542caf487d7272251c4adb3e7ab9c71877c6bdf4403031515e361c8c735",
+  "ze_info": {
+    "images": 62,
+    "kernels": 5291,
+    "kernel_delta_vs_w28n": 5,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "new_or_changed": []
+  },
+  "files": [
+    "arcane/src/models/deepseek41_mla_int8_fast.hpp",
+    "arcane/src/models/deepseek41_graph.hpp"
+  ],
+  "card4_abba_us": {
+    "woa_int8_m17": {"pos2048": [112, 98, 1.141], "pos7680": [111, 98, 1.128]},
+    "woa_int8_m24": {"pos2048": [118, 107, 1.104], "pos7680": [119, 108, 1.109]},
+    "woa_int8_m32": {"pos2048": [142, 120, 1.182], "pos7680": [144, 120, 1.195]},
+    "packed_m13": {"pos2048": [124, 81, 1.527], "pos7680": [124, 81, 1.530]},
+    "packed_m16": {"pos2048": [126, 82, 1.534], "pos7680": [126, 82, 1.529]},
+    "wide_memcmp_parity": "688/688",
+    "ragged_untouched": "all arms 0.84-0.99x (dropped)"
+  },
+  "audits": {
+    "astra_6_3_high": "0 P0, 1 P1 (offset before uint32_t cast at :446/:475 fixed), 1 P2 (conditional make_woa fixed)",
+    "carbon_pro_cb1c5db7": "GO (0 P0, 0 P1, 5 minor P2; find_rings M<=0 + kSwa power-of-2 static_assert folded)",
+    "syntax_bmg": "rc=0 77s 0 warnings",
+    "syntax_xelpg": "rc=0 56s 0 warnings"
+  },
+  "live_6x_ep6_gate": {
+    "total_new_gpu_faults": 0,
+    "warn_lines": 0,
+    "lossless_parity": {"code": true, "math": true, "prose": true, "P2048": true},
+    "balanced_0ulp_parity": {"code": true, "math": true, "prose": true, "P2048": true, "P4096": true, "P8192": true},
+    "canon_mean": {"off": 94.52, "on": 94.59, "ratio": 1.0007},
+    "P2048": {"off_ms": 1214.34, "on_ms": 1216.2, "off_tps": 1686.51, "on_tps": 1683.92, "speedup": 0.9985},
+    "P4096": {"off_ms": 2244.78, "on_ms": 2249.98, "off_tps": 1824.68, "on_tps": 1820.46, "speedup": 0.9977},
+    "P8192": {"off_ms": 3891.43, "on_ms": 3892.97, "off_tps": 2105.14, "on_tps": 2104.31, "speedup": 0.9996},
+    "c20_coherence": "20/20 ok (bad=[])"
+  },
+  "live_1x6_s32_swarm_ab": {
+    "peak_vram_gib_per_card": 27.542,
+    "total_new_gpu_faults": 0,
+    "errors": 0,
+    "off": {
+      "independent_c16": {"out": 130.22, "steady": 200.05, "pf": 1509.7, "hit_pct": 0.0, "rpm": 30.52, "itl_p50_ms": 50.02},
+      "independent_c32": {"out": 156.73, "steady": 251.66, "pf": 1500.74, "hit_pct": 0.0, "rpm": 36.74, "itl_p50_ms": 54.77},
+      "shared_prefix_c16": {"out": 248.96, "steady": 264.45, "pf": 6453.84, "hit_pct": 81.82, "rpm": 58.35, "itl_p50_ms": 49.75},
+      "shared_prefix_c32": {"out": 393.24, "steady": 410.98, "pf": 6467.27, "hit_pct": 83.65, "rpm": 93.89, "itl_p50_ms": 53.51}
+    },
+    "on": {
+      "independent_c16": {"out": 131.88, "steady": 197.83, "pf": 1503.9, "hit_pct": 0.0, "rpm": 30.91, "itl_p50_ms": 48.07},
+      "independent_c32": {"out": 157.8, "steady": 257.27, "pf": 1501.74, "hit_pct": 0.0, "rpm": 36.98, "itl_p50_ms": 53.33},
+      "shared_prefix_c16": {"out": 256.64, "steady": 273.07, "pf": 6461.45, "hit_pct": 81.82, "rpm": 60.15, "itl_p50_ms": 47.79},
+      "shared_prefix_c32": {"out": 403.73, "steady": 422.51, "pf": 6488.03, "hit_pct": 83.65, "rpm": 95.01, "itl_p50_ms": 52.72}
+    },
+    "s32_block_profile_on": {
+      "chunks": 464,
+      "tokens": 66288,
+      "forward_s": 55.076,
+      "w28n_forward_s": 55.436,
+      "mla_attn_s": 7.805225,
+      "w28n_mla_attn_s": 8.086,
+      "mla_attn_delta_s": -0.280775,
+      "ep_moe_s": 24.113659,
+      "wo_ab_s": 5.063104,
+      "hc_norm_s": 3.989625,
+      "qkv_proj_s": 3.905293,
+      "shexp_s": 3.68142,
+      "handoff_engram_s": 2.703103,
+      "select_topk_s": 1.427916,
+      "router_top6_s": 1.318729,
+      "commit_src_s": 0.601921,
+      "head_s": 0.461645
+    },
+    "s32_ep_profile_on": {
+      "calls": 18560,
+      "router_d2h_s": 1.512,
+      "pre_wait_s": 0.273,
+      "dispatch_enq_s": 5.564,
+      "experts_wait_s": 16.051,
+      "combine_s": 0.072
+    }
+  }
+}

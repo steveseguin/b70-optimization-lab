@@ -19,6 +19,10 @@
 // row. A work-group holds 4 whole groups, so its epilogue rounds them itself (dsv41_q8p_int8::Rows, lossy): a quarter of
 // the FP32 bytes and no second pass. The attention arithmetic and its full 16-bit K / V are unchanged. The same epilogue
 // in the ragged prefill kernel lost (MLA + wo_a 0.93-0.99x up to M = 256, 1.0x at 512), so prefill keeps FP16 rows.
+//
+// Wave-28P, wide steps: the attention reads the rings in place (WideDirectKernel), so 8 MiB of window copies per layer and
+// three of five launches go away. Equal bits; B70_DSV41_MLA_PREFETCH=0 restores the staged launches. Prefill is unchanged:
+// prefetch, cache hints, gather, a register tile mask and two barriers a tile instead of three all lost there (0.84-0.99x).
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "xe2_dsv41_wide_attn.hpp"
 #include "deepseek41_q8p_int8_fast.hpp"
@@ -30,8 +34,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <utility>
 
 namespace b70::dsv41_mla_fast {
@@ -419,13 +425,403 @@ struct WideWholeWoaInt8Kernel {
     }
 };
 
+// Wave-28P. The tile loop of WoaInt8Query::run on the ring itself, same arithmetic in the same order, so equal bits. Row p of
+// the window is ring row p % kSwa (read only here); the row of pos is not in the ring yet and comes from kv, rounded as
+// StageWindowWideEsimdKernel does. FETCH: one gather per tile in K-VNNI order, and L1 / L2 prefetch of the next tile. It wins
+// 1.05-1.2x at 13..16 and at 32 slots, loses up to 10% at 17..20 and ties in between.
+template <bool FETCH>
+struct DirectTiles {
+    using Base = at::dpas_detail::GroupedMlaDpasKernel<4, false, true, true, true>;
+    using hf = sycl::half;
+    static constexpr int RC = 8, BK = 16, D_SLICES = 8, RD = Base::ROW_DWORDS;
+    static_assert(RD == 8 && Base::WG_THREADS == 32);
+
+    const float *qp, *sinks, *kv;   // [64, 512] query; kv: the FP32 row of pos
+    const hf *ring, *comp;
+    const int32_t* topk;
+    int sel, pos, ratio;
+    float scale;
+
+    static ESIMD_INLINE at::es::simd<uint32_t, RD> load(const hf* row, int tid) {
+        return at::es::block_load<uint32_t, RD>(reinterpret_cast<const uint32_t*>(row + tid * 16),
+                                                at::es::properties{at::es::alignment<4>});
+    }
+
+    // Dims [tid * 16, tid * 16 + 16) of the row of pos.
+    ESIMD_INLINE at::es::simd<uint32_t, RD> newest(int tid) const {
+        at::es::simd<hf, 16> h(at::es::block_load<float, 16>(kv + tid * 16, at::es::properties{at::es::alignment<4>}));
+        return h.template bit_cast_view<uint32_t>();
+    }
+
+    // Thread tid fetches 256 of the 1024 K / V bytes of rows tid / 4 and tid / 4 + 8 of tile t. An address is formed only
+    // from an id inside the selection and the visible rows.
+    ESIMD_INLINE void prefetch(int t, int n_raw, int visible, int first, int len, int tid) const {
+        namespace xe = sycl::ext::intel::experimental::esimd;
+        const bool is_raw = t < n_raw;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int j = (is_raw ? t : t - n_raw) * BK + (tid >> 2) + i * 8;
+            const hf* row;
+            if (is_raw) {
+                if (j >= len - 1) continue;
+                row = ring + size_t((first + j) & (at::kSwa - 1)) * at::kHeadDim;
+            } else {
+                if (j >= sel) continue;
+                const int id = topk[j];
+                if (id < 0 || id >= visible) continue;
+                row = comp + size_t(id) * at::kCompRowHalfs;
+            }
+            static_assert((at::kSwa & (at::kSwa - 1)) == 0);
+            xe::lsc_prefetch<uint32_t, 64, xe::lsc_data_size::default_size, xe::cache_hint::cached, xe::cache_hint::cached>(
+                reinterpret_cast<const uint32_t*>(row + (tid & 3) * 128));
+        }
+    }
+
+    ESIMD_INLINE void run(int tid, int h0, at::es::simd<float, RC * 16> (&acc)[4], at::es::simd<float, 8>& inv_l) const {
+        namespace es = at::es;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        namespace dd = at::dpas_detail;
+        constexpr auto a4 = es::properties{es::alignment<4>};
+        const int qg = tid >> 3, ds = tid & 7;
+        const int visible = ratio ? (pos + 1) / ratio : 0;
+        const int len = (pos + 1 < at::kSwa) ? (pos + 1) : at::kSwa, first = pos + 1 - len;
+
+        es::simd<hf, RC * 16> q_hi[4], q_lo[4];
+        #pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            acc[dt] = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < RC; ++r) {
+                const es::simd<float, 16> qf =
+                    es::block_load<float, 16>(qp + size_t(h0 + r) * at::kHeadDim + ds * 64 + dt * 16, a4);
+                const es::simd<hf, 16> qh(qf);
+                q_hi[dt].template select<16, 1>(r * 16) = qh;
+                q_lo[dt].template select<16, 1>(r * 16) = es::simd<hf, 16>(qf - es::simd<float, 16>(qh));
+            }
+        }
+        const float sink = sinks[h0 + ds];
+        float m_run = sink;
+        float l_run = ((std::bit_cast<uint32_t>(sink) & 0x7f800000u) != 0x7f800000u) ? 1.0f : 0.0f;
+
+        const int n_raw = (len + BK - 1) / BK, tiles = n_raw + (sel + BK - 1) / BK;
+        const es::simd<int32_t, 16> lane(0, 1);
+        #pragma unroll 1
+        for (int t = 0; t < tiles; ++t) {
+            const bool is_raw = t < n_raw;
+            const int tb = (is_raw ? t : t - n_raw) * BK;
+            // Both load forms are written out: sharing the key / address code cost the block loads 10-20%.
+            uint32_t bits;                       // valid keys of the tile, the same in every thread
+            es::simd<uint32_t, RD> rows[16];
+            if constexpr (FETCH) {
+                es::simd<uint64_t, 16> off;
+                const int n = len - tb;
+                if (is_raw) {
+                    bits = n >= BK ? 0xffffu : (1u << n) - 1u;
+                    const es::simd<uint32_t, 16> j = (lane + (first + tb)) & (at::kSwa - 1);
+                    off = es::simd<uint64_t, 16>(j * uint32_t(at::kHeadDim * 2));
+                } else {
+                    es::simd<int32_t, 16> ids(-1);
+                    if (tb + 16 <= sel) ids = es::block_load<int32_t, 16>(topk + tb, a4);
+                    else for (int k = 0; k < sel - tb; ++k) ids[k] = topk[tb + k];
+                    const es::simd_mask<16> ok = (ids >= 0) & (ids < visible);
+                    bits = es::pack_mask(ok);
+                    if (!bits) continue;
+                    ids.merge(0, !ok);
+                    off = es::simd<uint64_t, 16>(es::simd<uint32_t, 16>(ids)) * uint32_t(at::kCompRowHalfs * 2);
+                }
+                off += uint32_t(tid * RD * 4);
+                const es::simd_mask<16> on = es::unpack_mask<16>(bits);
+                const auto* base = reinterpret_cast<const uint32_t*>(is_raw ? ring : comp);
+                es::simd<uint32_t, 16 * RD> kb = es::gather<uint32_t, 16 * RD, RD>(base, off, on);
+                if (bits != 0xffffu) {
+                    #pragma unroll
+                    for (int j = 0; j < RD; ++j) kb.template select<16, 1>(j * 16).merge(0u, !on);
+                }
+                if (is_raw && n <= BK) {
+                    const es::simd<uint32_t, RD> now = newest(tid);
+                    #pragma unroll
+                    for (int j = 0; j < RD; ++j) kb.template select<16, 1>(j * 16).merge(uint32_t(now[j]), lane == n - 1);
+                }
+                es::slm_block_store<uint32_t, 16 * RD>(Base::SLM_K_OFF + uint32_t(tid * 512), kb);
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) rows[k] = kb.template select<RD, 16>(k);
+            } else {
+            if (is_raw) {
+                const int n = len - tb;
+                bits = n >= BK ? 0xffffu : (1u << n) - 1u;
+                const auto at_key = [&](int k) SYCL_ESIMD_FUNCTION {
+                    return ring + size_t((first + tb + k) & (at::kSwa - 1)) * at::kHeadDim;
+                };
+                if (n >= BK) {
+                    #pragma unroll
+                    for (int k = 0; k < 16; ++k) rows[k] = load(at_key(k), tid);
+                } else {
+                    #pragma unroll
+                    for (int k = 0; k < 16; ++k) rows[k] = k < n ? load(at_key(k), tid) : es::simd<uint32_t, RD>(0u);
+                }
+                if (n <= BK) {
+                    const es::simd<uint32_t, RD> now = newest(tid);
+                    #pragma unroll
+                    for (int k = 0; k < 16; ++k) rows[k].merge(now, es::simd_mask<RD>(uint16_t(k == n - 1)));
+                }
+            } else {
+                es::simd<int32_t, 16> ids(-1);
+                if (tb + 16 <= sel) ids = es::block_load<int32_t, 16>(topk + tb, a4);
+                else for (int k = 0; k < sel - tb; ++k) ids[k] = topk[tb + k];
+                bits = es::pack_mask(es::simd_mask<16>((ids >= 0) & (ids < visible)));
+                if (!bits) continue;   // uniform across the work-group
+                if (bits == 0xffffu) {
+                    #pragma unroll
+                    for (int k = 0; k < 16; ++k) rows[k] = load(comp + size_t(int(ids[k])) * at::kCompRowHalfs, tid);
+                } else {
+                    #pragma unroll
+                    for (int k = 0; k < 16; ++k)
+                        rows[k] = (bits >> k & 1u) ? load(comp + size_t(int(ids[k])) * at::kCompRowHalfs, tid)
+                                                   : es::simd<uint32_t, RD>(0u);
+                }
+            }
+            }
+            if (tid == 0) {
+                es::simd<int32_t, 16> v = 0;
+                v.merge(1, es::unpack_mask<16>(bits));
+                es::slm_block_store<int32_t, 16>(Base::SLM_MASK_OFF, v);
+            }
+            if constexpr (!FETCH) dd::store_chunk_to_slm<true>(rows, tid, Base::SLM_K_OFF);
+            es::barrier();
+            dd::store_chunk_to_slm<false>(rows, tid, Base::SLM_V_OFF);
+            if constexpr (FETCH)
+                if (t + 1 < tiles) prefetch(t + 1, n_raw, visible, first, len, tid);
+            {
+                es::simd<float, RC * 16> sc = 0.0f;
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const es::simd<hf, 256> kb = es::slm_block_load<hf, 256>(Base::SLM_K_OFF + uint32_t((ds * 4 + dt) * 512));
+                    sc = xmx::dpas<8, RC, float>(sc, kb, q_hi[dt]);
+                    sc = xmx::dpas<8, RC, float>(sc, kb, q_lo[dt]);
+                }
+                #pragma unroll
+                for (int r = 0; r < RC; ++r)
+                    es::slm_block_store<float, 16>(Base::SLM_SCORE_OFF + uint32_t(((qg * RC + r) * D_SLICES + ds) * 64),
+                                                   sc.template select<16, 1>(r * 16));
+            }
+            es::barrier();
+            {
+                es::simd<float, 16> s = 0.0f;
+                const uint32_t so = Base::SLM_SCORE_OFF + uint32_t(tid * D_SLICES * 64);
+                #pragma unroll
+                for (int d = 0; d < D_SLICES; ++d) s += es::slm_block_load<float, 16>(so + uint32_t(d * 64));
+                s *= scale;
+                const es::simd_mask<16> off = es::slm_block_load<int32_t, 16>(Base::SLM_MASK_OFF) == 0;   // never all
+                s.merge(-std::numeric_limits<float>::infinity(), off);
+                const float bm = es::hmax<float>(s), nm = (bm > m_run) ? bm : m_run;
+                const float alpha = (l_run > 0.0f) ? ((m_run == nm) ? 1.0f : sycl::exp(m_run - nm)) : 0.0f;
+                es::simd<float, 16> diff = s - nm;
+                diff.merge(-88.0f, off);
+                es::simd<float, 16> p = es::exp(diff);
+                p.merge(0.0f, off);
+                l_run = l_run * alpha + es::reduce<float>(p, std::plus<>{});
+                m_run = nm;
+                const es::simd<hf, 16> p_hi(p), p_lo(p - es::simd<float, 16>(p_hi));
+                es::slm_block_store<hf, 16>(Base::SLM_PHI_OFF + uint32_t(tid * 32), p_hi);
+                es::slm_block_store<hf, 16>(Base::SLM_PLO_OFF + uint32_t(tid * 32), p_lo);
+                es::slm_scalar_store<float>(Base::SLM_ALPHA_OFF + uint32_t(tid * 4), alpha);
+            }
+            es::barrier();
+            {
+                const es::simd<float, 8> al = es::slm_block_load<float, 8>(Base::SLM_ALPHA_OFF + uint32_t(qg * 32));
+                const es::simd<hf, RC * 16> p_hi = es::slm_block_load<hf, RC * 16>(Base::SLM_PHI_OFF + uint32_t(qg * 256));
+                const es::simd<hf, RC * 16> p_lo = es::slm_block_load<hf, RC * 16>(Base::SLM_PLO_OFF + uint32_t(qg * 256));
+                #pragma unroll
+                for (int r = 0; r < RC; ++r) {
+                    const float a = al[r];
+                    if (a != 1.0f) {
+                        #pragma unroll
+                        for (int dt = 0; dt < 4; ++dt) acc[dt].template select<16, 1>(r * 16) *= a;
+                    }
+                }
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const es::simd<hf, 256> vb = es::slm_block_load<hf, 256>(Base::SLM_V_OFF + uint32_t((ds * 4 + dt) * 512));
+                    acc[dt] = xmx::dpas<8, RC, float>(acc[dt], vb, p_hi);
+                    acc[dt] = xmx::dpas<8, RC, float>(acc[dt], vb, p_lo);
+                }
+            }
+        }
+        es::barrier();
+        es::slm_scalar_store<float>(Base::SLM_ALPHA_OFF + uint32_t(tid * 4), (l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+        es::barrier();
+        inv_l = es::slm_block_load<float, 8>(Base::SLM_ALPHA_OFF + uint32_t(qg * 32));
+    }
+};
+
+// The epilogue of WoaInt8Query::run: normalize, inverse RoPE of dims 448..511, INT8 rows.
+ESIMD_INLINE void store_woa_int8(const WoaInt8Query& a, at::es::simd<float, 128> (&acc)[4],
+                                 const at::es::simd<float, 8>& inv_l, int m, int tid, int h0) SYCL_ESIMD_FUNCTION {
+    namespace es = at::es;
+    constexpr int RC = WoaInt8Query::RC;
+    constexpr uint32_t MAX_OFF = WoaInt8Query::MAX_OFF;
+    constexpr auto a4 = es::properties{es::alignment<4>};
+    constexpr auto a64 = es::properties{es::alignment<64>};
+    const int qg = tid >> 3, ds = tid & 7;
+    #pragma unroll
+    for (int dt = 0; dt < 4; ++dt)
+        #pragma unroll
+        for (int r = 0; r < RC; ++r) acc[dt].template select<16, 1>(r * 16) *= float(inv_l[r]);
+    if (ds == 7) {
+        const es::simd<float, 32> c = es::slm_block_load<float, 32>(WoaInt8Query::ROPE_OFF);
+        const es::simd<float, 32> s = es::slm_block_load<float, 32>(WoaInt8Query::ROPE_OFF + 128u);
+        #pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            const es::simd<float, 64> c8 = c.template replicate_vs_w_hs<8, 0, 8, 1>(dt * 8);
+            const es::simd<float, 64> s8 = s.template replicate_vs_w_hs<8, 0, 8, 1>(dt * 8);
+            const es::simd<float, 64> x = acc[dt].template select<64, 2>(0), y = acc[dt].template select<64, 2>(1);
+            acc[dt].template select<64, 2>(0) = x * c8 - y * s8;
+            acc[dt].template select<64, 2>(1) = x * s8 + y * c8;
+        }
+    }
+    es::simd<uint32_t, 128> u = 0u;
+    #pragma unroll
+    for (int dt = 0; dt < 4; ++dt) {
+        const es::simd<uint32_t, 128> b = acc[dt].template bit_cast_view<uint32_t>();
+        u = es::max<uint32_t>(u, es::simd<uint32_t, 128>(b & 0x7fffffffu));
+    }
+    es::slm_block_store<uint32_t, 1>(MAX_OFF + uint32_t(tid) * 4u, es::simd<uint32_t, 1>(es::hmax<uint32_t>(u)), a4);
+    es::barrier();
+    const uint32_t top = es::hmax<uint32_t>(es::slm_block_load<uint32_t, 8>(MAX_OFF + uint32_t(qg) * 32u, a4));
+    const bool nan = top > 0x7f800000u;
+    const float mag = sycl::bit_cast<float>(std::min(top, dsv41_q8p_int8::kHalfMaxBits));
+    const bool zero = nan || mag < 1e-30f;
+    const float inv = zero ? 0.0f : 127.0f / mag;
+    if (ds == 0) {
+        float* row = a.ys + size_t(h0 / RC) * a.mp;
+        row[m] = nan ? sycl::bit_cast<float>(0x7fc00000u) : zero ? 0.0f : mag * (1.0f / 127.0f);
+        if (m == a.M - 1) {   // the last 32-row tile of a ragged M loads all 32 scales
+            #pragma unroll 1
+            for (int i = a.M; i < a.mp; ++i) row[i] = 0.0f;
+        }
+    }
+    int8_t* out = a.y + (size_t(m) * at::kHeads + h0) * at::kHeadDim + ds * 64;
+    #pragma unroll
+    for (int r = 0; r < RC; ++r) {
+        es::simd<int8_t, 64> b = int8_t(0);
+        if (!zero) {
+            #pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                const es::simd<float, 16> f =
+                    es::rnde<float>(es::simd<float, 16>(acc[dt].template select<16, 1>(r * 16) * (dt < 2 ? inv : -inv)));
+                b.template select<16, 1>(dt * 16) = es::simd<int8_t, 16>(es::simd<float, 16>(es::min(es::max(f, -127.0f), 127.0f)));
+            }
+        }
+        es::block_store<int8_t, 64>(out + r * at::kHeadDim, b, a64);
+    }
+}
+
+// Every ring by one base address and 32-bit offsets in units of 64 bytes.
+struct WideRings {
+    uintptr_t base;
+    uint32_t off[WideWholeKernel::kSlots]{};
+    ESIMD_INLINE sycl::half* at_slot(int m) const {
+        return reinterpret_cast<sycl::half*>(
+            base + uintptr_t(WideWholeKernel::pick(off, m, std::make_index_sequence<WideWholeKernel::kSlots>{})) * 64);
+    }
+};
+
+// WideWholeKernel (INT8 = false) and WideWholeWoaInt8Kernel without the staged window copy: the rows before pos are read from
+// the ring itself and the row of pos from kv. WriteRingFromKvKernel stores that row afterwards.
+template <bool INT8, bool FETCH>
+struct WideDirectKernel {
+    using Pack = RaggedPrefillKernel::Base;
+    WoaInt8Query a;
+    WideWholeKernel k;
+    const float* kv;
+    WideRings rings;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    // The table of Pack::store_packed for query 0, as in RaggedPrefillKernel.
+    ESIMD_INLINE void rope_entry(int tid, int pos) const {
+        float theta = float(pos);
+        for (int j = 0; j < tid; ++j) theta *= k.rope.theta_step;
+        float x = theta;
+        if (k.rope.yarn) {
+            const float t = (float(tid) - k.rope.low) / (k.rope.high - k.rope.low);
+            const float ramp = 1.0f - (t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t));
+            x = (theta * (1.0f / 16.0f)) * (1.0f - ramp) + theta * ramp;
+        }
+        const uint32_t off = Pack::SLM_ROPE_OFF + uint32_t(tid * 4);
+        at::es::slm_scalar_store<float>(off, sycl::cos(x) * k.rope.magnitude);
+        at::es::slm_scalar_store<float>(off + kMaxQm * 128u, -sycl::sin(x) * k.rope.magnitude);
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es = at::es;
+        namespace w = at::wide_detail;
+        if constexpr (INT8) es::slm_init<WoaInt8Query::SLM>();
+        else es::slm_init<Pack::SLM_TOTAL_BYTES>();
+        constexpr auto all = std::make_index_sequence<WideWholeKernel::kSlots>{};
+        const int m = int(it.get_group(1)), tid = int(it.get_local_id(1));
+        const int h0 = int(it.get_group(0)) * 32 + (tid >> 3) * 8;
+        const int ps = int(WideWholeKernel::pick(k.pos_sel, m, all)), pos = ps >> 10, sel = ps & 1023;
+        const auto* comp = sel ? reinterpret_cast<const sycl::half*>(
+                                     k.comp_base + uintptr_t(WideWholeKernel::pick(k.comp_off, m, all)) * 64) : nullptr;
+        if constexpr (INT8) a.rope_entry(tid, pos);
+        else rope_entry(tid, pos);
+        es::barrier();
+        es::simd<float, 128> acc[4];
+        es::simd<float, 8> inv_l;
+        DirectTiles<FETCH>{k.queries + size_t(m) * w::width, k.sinks, kv + size_t(m) * at::kHeadDim, rings.at_slot(m), comp,
+                 sel ? k.topk + size_t(m) * at::kTopK : nullptr, sel, pos, k.ratio, k.scale}.run(tid, h0, acc, inv_l);
+        if constexpr (INT8) store_woa_int8(a, acc, inv_l, m, tid, h0);
+        else Pack{nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0.0f, k.rope, k.out_hf, k.out_sx}
+                 .store_packed(m, 0, h0, tid & 7, inv_l, acc);
+    }
+};
+
+struct WriteRingFromKvKernel {
+    const float* kv;
+    WideRings rings;
+    uint32_t pos_sel[WideWholeKernel::kSlots]{};
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = at::es;
+        constexpr auto a64 = es::properties{es::alignment<64>};
+        const int m = int(it.get_group(0)), d = int(it.get_local_id(0)) * 64;
+        const int pos = int(WideWholeKernel::pick(pos_sel, m, std::make_index_sequence<WideWholeKernel::kSlots>{}) >> 10);
+        const es::simd<sycl::half, 64> v(es::block_load<float, 64>(kv + size_t(m) * at::kHeadDim + d, a64));
+        es::block_store<sycl::half, 64>(rings.at_slot(m) + size_t(pos % at::kSwa) * at::kHeadDim + d, v, a64);
+    }
+};
+
 // Card-4 crossover against split-K S = 8; see the Wave-28G report.
 inline constexpr int kWideWholeMinM = 13;
+
+constexpr bool direct_fetch(int M) { return M <= at::kKernelMaxSlots || M == at::kMaxWideSlots; }   // Card-4 crossover
+
+// False: a ring or kv is not 64-byte aligned, or the rings are more than 256 GiB apart. The caller then stages the windows.
+inline bool find_rings(const at::WideAttnSlots& slots, int M, const float* kv, WideRings& r) {
+    if (M <= 0) return false;
+    uintptr_t lo = UINTPTR_MAX, hi = 0;
+    for (int m = 0; m < M; ++m) {
+        const auto p = reinterpret_cast<uintptr_t>(slots.ring_f16[m]);
+        if (p % 64) return false;
+        lo = std::min(lo, p);
+        hi = std::max(hi, p);
+    }
+    if (reinterpret_cast<uintptr_t>(kv) % 64 || (hi - lo) / 64 > UINT32_MAX) return false;
+    r.base = lo;
+    for (int m = 0; m < M; ++m) r.off[m] = uint32_t((reinterpret_cast<uintptr_t>(slots.ring_f16[m]) - lo) / 64);
+    return true;
+}
 
 // attend_and_update_window_dpas_wide(H32_SPLIT_SLM, fused pack, no split-K) in one attention launch.
 inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                             const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
-                            sycl::half* out_hf, float* out_sx, int min_m = kWideWholeMinM, bool woa_int8 = false) {
+                            sycl::half* out_hf, float* out_sx, int min_m = kWideWholeMinM, bool woa_int8 = false,
+                            bool direct = false) {
     namespace w = at::wide_detail;
     if (M < min_m || !out_hf) return false;
     w::check_shape(q, M, ratio);
@@ -447,6 +843,26 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
         if (slots.k_sel[m]) k.comp_off[m] = uint32_t((reinterpret_cast<uintptr_t>(slots.comp_rows_f16[m]) - lo) / 64);
         k.pos_sel[m] = uint32_t(slots.pos[m]) << 10 | uint32_t(slots.k_sel[m]);
     }
+    using B = WideWholeKernel::Base;
+    const sycl::nd_range<2> range{{B::WGs_PER_TOKEN, size_t(M) * B::WG_THREADS}, {1, B::WG_THREADS}};
+    const auto make_woa = [&]() {
+        const auto y = woa_rows(out_hf, M);
+        return WoaInt8Query{sinks, k.scale, k.rope, ratio, M, int(dsv41_q8p_int8::pad32(M)), y.x, y.scale};
+    };
+    WideRings rings{};
+    if (direct && find_rings(slots, M, kv, rings)) {
+        // The attention reads the rings and nothing writes them until it is done (in-order queue).
+        const auto go = [&]<bool FETCH>() {
+            if (woa_int8) q.parallel_for(range, WideDirectKernel<true, FETCH>{make_woa(), k, kv, rings});
+            else q.parallel_for(range, WideDirectKernel<false, FETCH>{WoaInt8Query{}, k, kv, rings});
+        };
+        if (direct_fetch(M)) go.template operator()<true>();
+        else go.template operator()<false>();
+        WriteRingFromKvKernel wr{kv, rings};
+        std::copy(std::begin(k.pos_sel), std::end(k.pos_sel), std::begin(wr.pos_sel));
+        q.parallel_for(sycl::nd_range<1>{size_t(M) * 8, 8}, wr);
+        return true;
+    }
     const auto each_slice = [&](const auto& f) {
         for (int i = 0; i < at::wide_slice_count(M); ++i) {
             const at::WideSlice x = at::wide_slice(M, i);
@@ -458,13 +874,8 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
         q.parallel_for(sycl::nd_range<2>{{size_t(x.count), size_t((rows + 3) / 4) * 32}, {1, 32}},
                        w::StageWindowWideEsimdKernel{s, kv + size_t(x.first) * at::kHeadDim, win});
     });
-    using B = WideWholeKernel::Base;
-    const sycl::nd_range<2> range{{B::WGs_PER_TOKEN, size_t(M) * B::WG_THREADS}, {1, B::WG_THREADS}};
-    if (woa_int8) {
-        const auto r = woa_rows(out_hf, M);
-        q.parallel_for(range, WideWholeWoaInt8Kernel{
-            {sinks, k.scale, k.rope, ratio, M, int(dsv41_q8p_int8::pad32(M)), r.x, r.scale}, k});
-    } else q.parallel_for(range, k);
+    if (woa_int8) q.parallel_for(range, WideWholeWoaInt8Kernel{make_woa(), k});
+    else q.parallel_for(range, k);
     each_slice([&](at::WideSlice x, const at::KernelWideAttnSlots& s, sycl::half* win) {
         q.parallel_for(sycl::nd_range<1>{size_t(x.count) * 8, 8}, w::UpdateRingWideEsimdKernel{s, win});
     });
@@ -474,12 +885,12 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
 // attn: the 64-byte aligned [M, 32768] FP32 attention buffer; it receives woa_rows(attn, M).
 inline bool try_attend_wide_woa_int8(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                                      const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
-                                     float* attn) {
+                                     float* attn, bool direct = false) {
     if (M < kMinRows || M > (1 << 20) || !dsv41_q8p_int8::al64(attn)) return false;
     if (size_t(M) * (at::kHeads * at::kHeadDim) * sizeof(float) > UINTPTR_MAX - reinterpret_cast<uintptr_t>(attn))
         return false;
     return try_attend_wide(q, slots, queries, kv, sinks, topk, M, ratio, scratch, reinterpret_cast<sycl::half*>(attn),
-                           attn + size_t(M) * (at::kHeads * at::kHeadDim / 2), kMinRows, true);
+                           attn + size_t(M) * (at::kHeads * at::kHeadDim / 2), kMinRows, true, direct);
 }
 
 } // namespace b70::dsv41_mla_fast

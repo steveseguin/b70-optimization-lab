@@ -1638,6 +1638,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool mla_qtile_ = env_flag("B70_DSV41_MLA_QTILE", true);
     // Wave-28G: one-wave MLA for every prefill M >= 17 and for wide steps of >= 13 slots (deepseek41_mla_int8_fast.hpp).
     bool mla_fast_ = env_flag("B70_DSV41_MLA_FAST", true);
+    // Wave-28P: wide MLA steps read the window rings in place, bit-identical; 0 stages the windows as before.
+    bool mla_direct_ = env_flag("B70_DSV41_MLA_PREFETCH", true);
     // Wave-28H: combine + norm + next mix in one pass over the HC streams, M = 13 .. 159 (deepseek41_hc_fast.hpp).
     bool hc_fast_ = env_flag("B70_DSV41_HC_FAST", true);
     // Wave-28I: router and Lightning indexer matmuls from BF16 VNNI shadows, M = 13 .. 512 (deepseek41_f32_fast.hpp).
@@ -6047,7 +6049,7 @@ private:
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
                 woa_int8 = can_fuse_woa_int8(q, b, rk, M) &&
                            dsv41_mla_fast::try_attend_wide_woa_int8(q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio,
-                                                                    rk.win_scratch, rk.attn);
+                                                                    rk.win_scratch, rk.attn, mla_direct_);
 #endif
                 if (woa_int8) {
                     batched = true;
@@ -6057,7 +6059,8 @@ private:
                     batched = pack && use_mla_fast() && verify_rows_ == 0 && !verify_mode_on() &&
                               dsv41_mla_fast::try_attend_wide(
                                   q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio, rk.win_scratch,
-                                  reinterpret_cast<sycl::half*>(rk.attn), rk.attn + size_t(M) * (kQDim / 2));
+                                  reinterpret_cast<sycl::half*>(rk.attn), rk.attn + size_t(M) * (kQDim / 2),
+                                  dsv41_mla_fast::kWideWholeMinM, false, mla_direct_);
 #endif
                     if (!batched) batched = dsv41_attn::attend_and_update_window_dpas_wide(
                         q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio, rk.win_scratch,
