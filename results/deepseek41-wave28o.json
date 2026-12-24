@@ -1,0 +1,77 @@
+{
+  "wave": "28O",
+  "date_utc": "2026-12-24",
+  "status": "NO-GO (reverted)",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS (00001..00005) + engram-MXFP8 + dspark-Q8_0",
+  "test_binary_sha256": "d4b5595628ff3f8a0981dc17746aa7dcefa1752d88f1af3c1c8bef515d223410",
+  "ze_info": {
+    "images": 62,
+    "kernels": 5298,
+    "kernel_delta": 12,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "new_or_changed": []
+  },
+  "card4_microbench": {
+    "q5k_speedup_range_m17_to_512": [1.301, 4.360],
+    "q5k_m32_us": {"fp16": 124.9, "int8": 30.1, "gain": 4.143},
+    "q8p_speedup_range_kept": [1.048, 1.844],
+    "q8p_prefill_tail_m17_to_32_gain": [1.266, 1.530],
+    "q8p_wide_m17_to_32_gated_gain": [0.812, 0.880],
+    "q8p_m129_to_143_gated_gain": [1.009, 1.028],
+    "heavy_tail_rel_l2_pct": {"q8p_int8": [0.28, 0.32], "q5k_int8": [0.47, 0.50], "fp16": [0.005, 0.06], "per_row_sim": [1.37, 1.52]},
+    "no_outlier_rel_l2_pct": {"q8p_int8": [0.78, 0.82], "q5k_int8": [0.86, 0.89], "fp16": [0.02, 0.06]},
+    "edge_cases": "PASS",
+    "bad_call_refusals": "20/20",
+    "aot_kernels_clean": "241/241 grf=128 spill=0 priv=0 tb=0"
+  },
+  "audits": {
+    "astra_6_3_high": "GO (0 P0, 0 P1, 1 P2 bit-13 fix folded)",
+    "carbon_pro_3cb0d2ba": "GO (0 P0, 0 P1, 3 minor P2; bit-13 fix folded)",
+    "syntax_bmg": "rc=0 76s 0 warnings",
+    "syntax_xelpg": "rc=0 56s 0 warnings"
+  },
+  "live_6x_ep6_gate": {
+    "total_new_gpu_faults": 0,
+    "warn_lines": 0,
+    "lossless_parity": {"code": true, "math": true, "prose": true, "P2048": true},
+    "bal_abba_summary": {
+      "canon_mean": {"off": 94.85, "on": 104.28, "ratio": 1.0994, "note": "INVALID: code degenerated to '| 1 | 0 | 0 | 0 | ...'"},
+      "P2048": {"off_ms": 1214.56, "on_ms": 1210.41, "off_tps": 1686.22, "on_tps": 1691.99, "speedup": 1.0034},
+      "P4096": {"off_ms": 2249.01, "on_ms": 2243.22, "off_tps": 1821.24, "on_tps": 1825.95, "speedup": 1.0026},
+      "P8192": {"off_ms": 3893.66, "on_ms": 3880.77, "off_tps": 2103.93, "on_tps": 2110.92, "speedup": 1.0033}
+    },
+    "p4096_block_profile": {
+      "off_shexp_s": 0.252310,
+      "on_shexp_s": 0.105274,
+      "shexp_delta_s": -0.147036,
+      "off_dispatch_enq_s": 0.876,
+      "on_dispatch_enq_s": 0.593,
+      "off_experts_wait_s": 0.753,
+      "on_experts_wait_s": 0.771,
+      "off_prof_p4096_tps": 1697.8,
+      "on_prof_p4096_tps": 1799.4
+    },
+    "coherence_regression": {
+      "code_off": "coherent C++20 LRU cache (gen 103.03 / 103.26)",
+      "code_on": "DEGENERATED in both on_b1 and on_b2: ' | 1 | 0 | 0 | 0 | ...' (fake gen 148.27 / 148.01)",
+      "math_off": "coherent problem parse (gen 111.64 / 111.09)",
+      "math_on": "degraded loop claiming typo x^2-2y^2=1 -> x^2-2y^2=1 (gen 96.29 / 96.29)",
+      "prose_off": "coherent (162 tok, gen 70.01 / 70.08)",
+      "prose_on": "coherent (83 tok, gen 68.42 / 68.40)"
+    }
+  },
+  "isolation_probe_w28o_iso": {
+    "total_new_gpu_faults": 0,
+    "q5k_only_q8p0_q6k5k1": {"code": "COHERENT", "math": "COHERENT", "prose": "COHERENT"},
+    "q8p_only_q8p1_q6k5k0": {"code": "COHERENT", "math": "COHERENT", "prose": "COHERENT"},
+    "no_warmup_both_q8p1_q6k5k1": {"code": "DEGENERATED ('| 1 | 0 | 0 | 0 | ...')", "math": "DEGRADED (same typo loop)", "prose": "COHERENT"}
+  },
+  "decision": "NO-GO: reverted all 3 model headers cleanly back to Wave-28N (ad57ebdc6b). Cumulative INT8 drift across 40 ffn_down_shexp layers stacked on Q8P+Q6K5K INT8 collapses Balanced [code] and degrades [math], while ~96% of shexp_s savings are overlapped behind ep_moe_s (+0.26-0.34% non-prof prefill only).",
+  "side_fix_kept": {
+    "file": "arcane/tests/test_dsv41_w21x_prompt_lookup_cpu.cpp",
+    "change": "Added missing bool f32_shadows_valid_ = true; stub field from Wave-28N",
+    "verification": "DSV41_PROMPT_LOOKUP_CPU_OK steps=1299 (4.418s)"
+  }
+}

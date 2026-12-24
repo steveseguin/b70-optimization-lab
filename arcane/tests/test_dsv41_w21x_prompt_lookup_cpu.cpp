@@ -105,7 +105,7 @@ struct Graph {
     sampler::SamplingParams sampling_;
     int max_ctx = 384, max_chunk = 6, cur_pos = 0, mismatch = -1, dead_end = -1;
     int forward_capacity() const noexcept { return max_chunk; }
-    bool dense_layout_valid_ = true, moe_layout_valid_ = true, state_valid = true;
+    bool dense_layout_valid_ = true, moe_layout_valid_ = true, f32_shadows_valid_ = true, state_valid = true;
     bool trace = false, block_profile_ = false, hc_profile_ = false;
     int n_chunks = 0, n_tokens = 0, spec_empty = 0, spec_steps = 0, spec_drafted = 0;
     int spec_accepted = 0, spec_tokens = 0, engram_gen = 0, engram_wait_ns[2]{};
