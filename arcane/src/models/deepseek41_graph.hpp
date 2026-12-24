@@ -1572,6 +1572,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool moe_int8_xmx_ = env_flag("B70_DSV41_MOE_INT8_XMX", true);
     // Wave-28F: the same for IQ2_S banks, within moe_int8_xmx_. 0 restores Wave-28C.
     bool moe_iq2s_int8_xmx_ = env_flag("B70_DSV41_MOE_IQ2S_INT8_XMX", true);
+    // Wave-28L: K-split kernels for those passes, and INT8 IQ2_XXS / IQ2_S from 17 rows. 0 restores Wave-28F.
+    bool moe_v2_ = env_flag("B70_DSV41_MOE_V2", true);
     // Wave-28E: the Q6_K attention and Q5_K sh_gate / sh_up projections likewise (deepseek41_q6k5k_int8_fast.hpp).
     bool q6k5k_int8_xmx_ = env_flag("B70_DSV41_Q6K5K_INT8_XMX", true);
     bool q6k_wo_hf_ = env_flag("B70_DSV41_Q6K_WO_HF", true);
@@ -4071,7 +4073,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
-                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d\n",
+                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4120,7 +4122,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()), int(tier2_slice_par_),
                      int(use_q8p_int8(17)), int(use_moe_int8(17)),
                      int(use_moe_int8(17) && moe_iq2s_int8_xmx_), int(use_q6k5k_int8(17)),
-                     int(use_mla_fast()), int(hc_fast_), int(f32_shadows_ready_), int(head_fast_));
+                     int(use_mla_fast()), int(hc_fast_), int(f32_shadows_ready_), int(head_fast_),
+                     int(use_moe_int8(17) && moe_v2_));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -6248,7 +6251,7 @@ private:
                 return dsv41_moe_int8::try_launch(
                     q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, prepacked_x_hf, out, out_hf,
                     *prepared, n_local, kFf, kEmbd, b.clamp_exp, rk.dpas_ws, use_slm_a, use_rc4, rk.ex_a_batch,
-                    rk.ex_a_batch_floats * sizeof(float), moe_iq2s_int8_xmx_);
+                    rk.ex_a_batch_floats * sizeof(float), moe_iq2s_int8_xmx_, moe_v2_);
             }();
 #else
             constexpr bool int8_done = false;
@@ -8771,6 +8774,8 @@ public:
         }
         // Wave-28I: the router and indexer logits differ in the last bits.
         if (balanced_mode_ && f32_shadows_ready_) k.decode_wire_req ^= 0x28f32fa5;
+        // Wave-28L: K-split reduction order and unlocked IQ2_XXS / IQ2_S widths differ from Wave-28F.
+        if (k.has_mtp && moe_v2_) k.decode_wire_req ^= 0x2810e200u;
         return k;
     }
     int hc_ranks() const noexcept { return n_ranks_; }

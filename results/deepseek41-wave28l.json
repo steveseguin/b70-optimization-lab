@@ -1,0 +1,84 @@
+{
+  "wave": "28L",
+  "date_utc": "2026-12-24",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS (00001..00005) + --ple engram-MXFP8 + dspark-Q8_0",
+  "binary_sha256": "eb3e9db70a8e6d3b8ec2fc646faddce69e411c93cf3efea384be1f97daf2a0cc",
+  "baseline_sha256": "292c1e33b2ef524d6837a33b16b11885acf63f1eb12b4a3dba54ff78da864dbb",
+  "build_seconds": 859,
+  "binary_size_mib": 223,
+  "tu_rebuilt": "mla_moe_tu.o (7/8 reused)",
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5269,
+    "kernels_delta": 9,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "new_or_changed": []
+  },
+  "flags": {
+    "B70_DSV41_MOE_V2": "1 (default ON; =0 restores exact pre-28L W28F path; 0 B extra VRAM)"
+  },
+  "files": [
+    "arcane/src/models/deepseek41_moe_int8_fast.hpp",
+    "arcane/src/models/deepseek41_graph.hpp"
+  ],
+  "card4_verification": {
+    "full_layer_vs_w28f": {
+      "IQ2_XXS/IQ2_S": {"M17": 1.261, "M24": 1.299, "M32": 1.191, "M48": 1.131, "M64": 1.101, "M274": 1.029, "M512": 1.000},
+      "IQ2_S/IQ3_XXS": {"M17": 1.254, "M24": 1.286, "M32": 1.111, "M48": 1.123, "M64": 1.089, "M274": 1.034, "M512": 1.000},
+      "IQ2_XXS/IQ3_XXS": {"M17": 1.269, "M24": 1.278, "M32": 1.154, "M48": 1.105, "M64": 1.071, "M274": 1.016, "M512": 1.000},
+      "IQ2_S/IQ2_S": {"M17": 1.282, "M24": 1.310, "M32": 1.140, "M48": 1.150, "M64": 1.113, "M274": 1.048, "M512": 0.999},
+      "IQ1_S/IQ2_XXS": {"M17": 1.206, "M24": 1.219, "M32": 1.097, "M48": 1.089, "M64": 1.057, "M274": 1.003, "M512": 0.999}
+    },
+    "full_layer_vs_fp16_range": "1.267x-1.653x (M17..64), 1.267x-1.460x (M274), 1.270x-1.495x (M512)",
+    "unlocked_iq2xxs_m17_47_vs_fp16": "1.216x-1.440x (gu 1.072x-1.230x, dn 1.056x-1.186x)",
+    "kernel_zeinfo": "22/22 grf=128, spill=0, priv=0, tb=0, BAD=[]",
+    "edge_and_accuracy": "RESULT PASS, 27/27 refusals, v2=false bit-identical to W28F, v2=true relL2 < 5e-4 vs W28F",
+    "early_prototype_fault_note": "Early x3 prototype OPT & 4 bank-boundary prefetch triggered 6 logged Card-4 CCS faults (06:22:47-06:24:04); completely removed in x4/final (0 faults since 06:24:10 and 0 live faults)."
+  },
+  "audits": {
+    "codex_astra_6_3_high": "GO (0 P0, 0 P1, 0 P2)",
+    "carbon_pro_ced67eaa": "GO (0 P0, 0 P1, 3 minor P2; HostCacheKey mix folded at deepseek41_graph.hpp:8777)",
+    "syntax_bmg_s": 74,
+    "syntax_xelpg_s": 57,
+    "warnings": 0
+  },
+  "lossless_parity": {"code": true, "math": true, "prose": true, "P2048": true},
+  "slots1_abba": {
+    "canon_mean": {"off": 84.31, "on": 82.77, "ratio": 0.9818, "note": "raw un-templated DSpark variance (prose 72 vs 99 tok); math pf 789->836 (+6.0%), math gen 95.1->99.8 (+4.9%), prose pf 449->464 (+3.1%)"},
+    "P2048": {"off_tps": 1681.52, "on_tps": 1679.73, "speedup": 0.9989},
+    "P4096": {"off_tps": 1811.70, "on_tps": 1813.00, "speedup": 1.0007},
+    "P8192": {"off_tps": 2095.48, "on_tps": 2097.06, "speedup": 1.0008}
+  },
+  "wide_1x6_s32_ab": {
+    "vram_max_gib_off": 27.542,
+    "vram_max_gib_on": 27.541,
+    "independent_C16": {"off_out": 129.3, "on_out": 129.6, "off_steady": 192.4, "on_steady": 199.1, "off_pf": 1493.6, "on_pf": 1498.8, "itl_off": "50.1/51.6", "itl_on": "50.1/51.5", "rpm_off": 30.3, "rpm_on": 30.4},
+    "independent_C32": {"off_out": 151.5, "on_out": 153.9, "off_steady": 238.8, "on_steady": 245.0, "off_pf": 1492.0, "on_pf": 1492.7, "itl_off": "61.5/215.6", "itl_on": "58.0/204.0", "rpm_off": 35.5, "rpm_on": 36.1},
+    "shared_prefix_C16": {"off_out": 247.0, "on_out": 247.6, "off_steady": 262.4, "on_steady": 263.1, "off_pf": 6251.4, "on_pf": 6277.6, "itl_off": "49.7/51.2", "itl_on": "49.7/51.0", "rpm_off": 57.9, "rpm_on": 58.0},
+    "shared_prefix_C32": {"off_out": 365.4, "on_out": 377.8, "off_steady": 380.3, "on_steady": 394.4, "off_pf": 6226.4, "on_pf": 6293.3, "itl_off": "60.7/201.0", "itl_on": "57.2/199.4", "rpm_off": 85.6, "rpm_on": 89.3}
+  },
+  "s32_block_profile": {
+    "chunks": 463,
+    "tokens": 66288,
+    "forward_calls": 463,
+    "total_s": 56.447,
+    "prev_w28k_total_s": 56.975,
+    "ep_moe_s_delta_vs_w28k": {"w28k": 24.922826, "w28l": 24.249098, "delta_ms": -673.7, "pct": -2.70},
+    "buckets_s": {
+      "ep_moe_s": 24.249098,
+      "mla_attn_s": 8.810291,
+      "wo_ab_s": 5.264880,
+      "hc_norm_s": 3.984076,
+      "qkv_proj_s": 3.936501,
+      "shexp_s": 3.694199,
+      "handoff_engram_s": 2.692709,
+      "select_topk_s": 1.428551,
+      "router_top6_s": 1.315478,
+      "commit_src_s": 0.602332,
+      "head_s": 0.469041
+    }
+  },
+  "total_new_gpu_faults": 0
+}
