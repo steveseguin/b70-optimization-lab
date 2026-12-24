@@ -655,7 +655,7 @@ def page(pkg, all_pkgs, family=None):
   <nav aria-label="Primary">
     <a href="../downloads.html">Download</a>
     <a href="index.html" aria-current="page">Models</a>
-    <a href="../own-runtime.html">Engines</a>
+    <a href="../own-runtime.html">Arcane</a>
     <a href="../learn.html">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>

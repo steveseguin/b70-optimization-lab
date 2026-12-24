@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Arcane v2.0 for Intel Arc Pro B70 — neural.download</title>
-<meta name="description" content="Explore the unified Arcane Xe2 runtime, Lossless release tests, long context, multi-card inference and multimodal builds. Browse earlier B70 engine results.">
+<title>Arcane v2.5 — How the Unified Xe2 Engine Works — neural.download</title>
+<meta name="description" content="See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding and multimodal support.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -17,8 +17,8 @@
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/own-runtime.html">
-<meta property="og:title" content="Arcane v2.0 for Intel Arc Pro B70 — neural.download">
-<meta property="og:description" content="Explore the unified Arcane Xe2 runtime, Lossless release tests, long context, multi-card inference and multimodal builds. Browse earlier B70 engine results.">
+<meta property="og:title" content="Arcane v2.5 — How the Unified Xe2 Engine Works — neural.download">
+<meta property="og:description" content="See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding and multimodal support.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -29,15 +29,15 @@
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/own-runtime.html">
-<meta name="twitter:title" content="Arcane v2.0 for Intel Arc Pro B70 — neural.download">
-<meta name="twitter:description" content="Explore the unified Arcane Xe2 runtime, Lossless release tests, long context, multi-card inference and multimodal builds. Browse earlier B70 engine results.">
+<meta name="twitter:title" content="Arcane v2.5 — How the Unified Xe2 Engine Works — neural.download">
+<meta name="twitter:description" content="See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding and multimodal support.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"Arcane v2.0 for Intel Arc Pro B70","description":"Explore the unified Arcane Xe2 runtime, Lossless release tests, long context, multi-card inference and multimodal builds. Browse earlier B70 engine results.","url":"https://neural.download/own-runtime.html","dateModified":"2026-12-14","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","Arcane v2.0","Inkling-2-Mini","DeepSeek V4.1 Flash","Qwen3.8 Flash-Next"]}
+{"@context":"https://schema.org","@type":"TechArticle","headline":"Arcane v2.5 — How the Unified Xe2 Engine Works","description":"See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding and multimodal support.","url":"https://neural.download/own-runtime.html","dateModified":"2026-12-23","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","Arcane v2.5","b70 CLI","Arcane Desktop","Qwen4-35B-A3B","DeepSeek V4.1 Flash"]}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Arcane v2.0","item":"https://neural.download/own-runtime.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Arcane v2.5","item":"https://neural.download/own-runtime.html"}]}
 </script>
 <link rel="stylesheet" href="site.css">
 <style>
@@ -49,16 +49,57 @@
   .prose section:first-child h2 { margin-top: 0; }
   .prose h2 { line-height: 1.2; letter-spacing: -.025em; }
   .prose li + li { margin-top: 12px; }
-  .prose .chart-set { margin: 36px 0; }
-  .prose .chart-set p { max-width: none; }
-  .prose #inkling ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; padding: 0; max-width: none; list-style: none; margin: 24px 0; }
-  #inkling li { margin: 0; padding: clamp(16px, 2vw, 24px); background: var(--card); border: 1px solid var(--line); font-size: 15px; }
-  #inkling li strong:first-child { display: block; margin-bottom: 8px; font-size: 18px; }
-  #inkling li strong:not(:first-child) { color: var(--spot-dark); white-space: nowrap; }
   .prose .callout { background: var(--card-soft); }
   .prose .tag { font-size: 12px; }
-  #deepseek-v41, #current-sc117, .related { margin-top: 40px; border-top: 1px solid var(--line); }
+  #modes, #b70-universal, #lab-update, #engine-archive { margin-top: 40px; padding-top: 26px; border-top: 1px solid var(--line); }
+  #deepseek-v41, #current-sc117, .related { margin-top: 32px; border-top: 1px solid var(--line); }
   details > summary { padding-block: 12px; font-weight: 700; cursor: pointer; color: var(--spot-dark); }
+
+  /* Theme-adaptive architecture diagram */
+  .arch-figure { margin: 22px 0 18px; padding: 16px; border: 2px solid var(--border-strong); background: var(--card); overflow-x: auto; }
+  .arch-svg { display: block; width: 100%; min-width: 680px; height: auto; font-family: var(--body); }
+  .arch-band-label { fill: var(--muted); font: 700 12px var(--mono); letter-spacing: .06em; text-transform: uppercase; }
+  .arch-box { fill: var(--surface); stroke: var(--border-strong); stroke-width: 2; }
+  .arch-engine { fill: var(--accent-tint); stroke: var(--spot); stroke-width: 3; }
+  .arch-pill { fill: var(--card); stroke: var(--border-strong); stroke-width: 1.5; }
+  .arch-hw { fill: var(--surface); stroke: var(--border-strong); stroke-width: 2; }
+  .arch-hw-exp { fill: var(--card-soft); stroke: var(--line); stroke-width: 2; stroke-dasharray: 6 4; }
+  .arch-arrow { stroke: var(--spot); stroke-width: 2.5; fill: none; }
+  .arch-arrow-head { fill: var(--spot); }
+  .arch-title { fill: var(--ink); font-size: 16px; font-weight: 800; }
+  .arch-title-lg { fill: var(--spot-dark); font-size: 20px; font-weight: 900; font-family: var(--display); text-transform: uppercase; }
+  .arch-sub { fill: var(--muted); font-size: 12.5px; }
+  .arch-mono { fill: var(--spot-dark); font: 700 11.5px var(--mono); }
+  .arch-pill-title { fill: var(--ink); font-size: 13px; font-weight: 800; }
+  .arch-pill-sub { fill: var(--muted); font-size: 11px; }
+  .arch-figure figcaption { margin-top: 12px; color: var(--muted); font-size: 13px; }
+
+  .arch-cards, .mode-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 18px 0 8px; }
+  .arch-card, .mode-card { padding: 18px 20px; border: 1px solid var(--line); border-top: 3px solid var(--spot); background: var(--card); }
+  .mode-card.lossless { border-top-color: var(--good); }
+  .mode-card.speed { border-top-color: var(--warn); }
+  .arch-card h3, .mode-card h3 { margin: 0 0 8px; font: 900 16px/1.2 var(--display); text-transform: uppercase; }
+  .arch-card p, .mode-card p { margin: 0; font-size: 14.5px; color: var(--muted); }
+  .arch-card p strong, .mode-card p strong { color: var(--ink); }
+  .mode-tag { display: inline-block; margin-bottom: 8px; font: 700 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--spot-dark); }
+  .mode-card.lossless .mode-tag { color: var(--good); }
+  .mode-card.speed .mode-tag { color: var(--warn); }
+
+  .archive-drawer { border: 1.5px solid var(--line); background: var(--card); }
+  .archive-drawer[open] { border-color: var(--border-strong); }
+  .archive-drawer > summary {
+    cursor: pointer; list-style: none; padding: 18px 20px;
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px;
+    background: var(--surface2); color: var(--ink);
+  }
+  .archive-drawer > summary::-webkit-details-marker { display: none; }
+  .archive-drawer > summary:hover { background: var(--surface-hover); }
+  .archive-drawer > summary .drawer-title { font: 900 16px/1.2 var(--display); text-transform: uppercase; color: var(--ink); }
+  .archive-drawer > summary .drawer-title::before { content: "+"; display: inline-block; width: 1.25em; color: var(--spot-dark); font-family: var(--mono); }
+  .archive-drawer[open] > summary .drawer-title::before { content: "\2212"; }
+  .archive-drawer > summary .drawer-sub { font-size: 13px; color: var(--muted); font-weight: 400; }
+  .archive-drawer .drawer-body { padding: 8px 20px 24px; }
+
   .scroller { border: 1px solid var(--line); }
   table.data { min-width: 850px; background: var(--card); font-size: 14px; }
   table.data :is(th, td), #current-sc117 .data :is(th, td) { padding: 12px 14px; white-space: normal; vertical-align: top; text-align: left; }
@@ -69,9 +110,12 @@
   .prose .related-grid a:hover { border-color: var(--spot); color: var(--spot-dark); }
   .prose .related-grid a b { font-size: 16px; }
   .prose .related-grid a span { color: var(--muted); font-size: 14px; }
+  @media (max-width: 860px) {
+    .arch-cards, .mode-grid { grid-template-columns: minmax(0, 1fr); }
+  }
   @media (max-width: 720px) {
-    .prose #inkling ul { grid-template-columns: 1fr; }
     .scroller::before { content: "Scroll for all columns →"; display: block; position: sticky; left: 0; padding: 8px 12px; font: 700 12px var(--mono); color: var(--spot-dark); }
+    .archive-drawer .drawer-body { padding: 6px 12px 18px; }
   }
 </style>
 </head>
@@ -82,7 +126,7 @@
   <nav aria-label="Primary">
     <a href="downloads.html">Download</a>
     <a href="models/">Models</a>
-    <a href="own-runtime.html" aria-current="page">Engines</a>
+    <a href="own-runtime.html" aria-current="page">Arcane</a>
     <a href="learn.html">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
@@ -98,123 +142,166 @@
     <g stroke="white" stroke-linecap="round"><path d="M150 47l49 24-49 24-49-24zM150 57l28 14-28 14-28-14z"/><path d="M110 60 96 53m29 0-14-7m29 0-14-7m64 21 14-7m-29 0 14-7m-29 0 14-7m16 43 14 7m-29 0 14 7m-29 0 14 7m-64-21-14 7m29 0-14 7m29 0-14 7"/></g>
     <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
   </svg>
-  <p class="eyebrow">Intel Arc Pro B70 · Xe2 runtime</p>
-  <h1>Arcane v2.0</h1>
-  <p>Run Qwen4, Inkling-2-Mini and Gemma 4 with one engine. The Linux bundle includes SYCL and Level Zero. Add your Intel GPU driver and model weights to get started.</p>
+  <p class="eyebrow">Intel Arc Pro B70 · Unified Xe2 Engine</p>
+  <h1>Arcane v2.5</h1>
+  <p>One inference engine for Intel Arc GPUs. See how the engine binary, the <code>b70</code> CLI, and the Windows app fit together — without duplicating the model list or benchmark tables.</p>
   <div class="run-links">
-    <a href="downloads.html#configurator">Build a command &rarr;</a>
-    <a href="downloads.html#cli-install">Install b70</a>
-    <a href="downloads.html#universal-release">Download Arcane</a>
-    <a href="#inkling">Benchmarks</a>
-    <a href="#charts">Charts</a>
+    <a href="downloads.html">Download &amp; install &rarr;</a>
+    <a href="#architecture">How it fits together</a>
+    <a href="#modes">Quality modes</a>
     <a href="#b70-universal">Engine features</a>
+    <a href="models/">Browse models</a>
   </div>
 </div></header>
 
 <main id="main"><div class="wrap"><div class="col prose">
 
-  <section id="inkling">
-    <h2>Lossless performance on B70</h2>
-    <p>The <a href="downloads.html#universal-release">current Arcane download</a> defaults to <strong>Lossless</strong>. It keeps full FP16 KV and targets bit-exact agreement (0-ULP) with plain decoding at the chosen weight precision. In the <a href="docs/release-notes/arcane-v2.0-sweep-receipts.json">release tests</a>, one user ran code, math and prose prompts, each in a fresh process. These are mean rates for reading the prompt and writing the answer in tokens per second, with 48–113 input tokens, an 8,192-token window, temperature zero and 256 output tokens.</p>
-    <ul>
-      <li><strong>Qwen4-35B-A3B XeBit4</strong> with DFlash-2 read at 1,199.9 tok/s and wrote at <strong>313.1 tok/s</strong> on one B70. On four cards it read at 1,633.9 tok/s and wrote at <strong>473.1 tok/s</strong>.</li>
-      <li><strong>Inkling-2-Mini UD-IQ4_XS</strong> with DFlash-2 read at 542.0 tok/s and wrote at <strong>162.8 tok/s</strong> on one B70, read at 624.6 tok/s and wrote at <strong>213.4 tok/s</strong> on two, and read at 562.9 tok/s and wrote at <strong>252.7 tok/s</strong> on four.</li>
-      <li><strong>Qwen3.8-27B Q4_K_M</strong> with multi-token prediction (MTP) at depth three read at 175.8 tok/s and wrote at <strong>53.9 tok/s</strong> on one B70.</li>
-      <li><strong>Gemma 4 26B-A4B UD-Q8_K_XL</strong> with MTP at depth three read at 310.1 tok/s and wrote at <strong>122.4 tok/s</strong> on one B70.</li>
-      <li><strong>Ternary-Bonsai-2.5-27B PTQ1_0</strong> with MTP at depth three read at 108.8 tok/s and wrote at <strong>83.4 tok/s</strong> on one B70.</li>
-      <li><strong>DeepSeek-V4.1-Flash 748B UD-IQ2_XXS</strong> on six B70s (<code>EP=6</code>) with DSpark depth 5 read at 78.7 tok/s and wrote at <strong>42.5 tok/s</strong> Lossless (<strong>69.5 tok/s</strong> Balanced).</li>
-    </ul>
-    <p><strong>Balanced</strong> and <strong>Speed</strong> are opt-in lossy modes. In these tests Balanced used Q8_0 KV on Qwen4, Qwen3.8, Gemma 4 and Ternary-Bonsai. Inkling and DeepSeek-V4.1 kept FP16 KV while enabling XMX DPAS / partial TP reductions. Speed adds further approximations. See the <a href="downloads.html#release-results">full mode comparison</a> and <a href="docs/release-notes/arcane-v2.0-universal.md">release notes</a> for tested combinations.</p>
+  <section id="architecture">
+    <h2>How the pieces fit together</h2>
+    <p>Everything on this site runs on one engine called <strong>Arcane</strong>. The other names — <code>b70</code> and <strong>Arcane Desktop</strong> — are just friendlier ways to install and talk to that same engine.</p>
+
+    <figure class="arch-figure">
+      <svg class="arch-svg" viewBox="0 0 960 410" role="img" aria-labelledby="arch-diagram-title arch-diagram-desc">
+        <title id="arch-diagram-title">Arcane architecture: clients and launchers on top, unified arcane engine binary in the middle, Intel Arc GPUs underneath</title>
+        <desc id="arch-diagram-desc">Three ways to use Arcane (b70 CLI on Linux, Arcane Desktop on Windows, or OpenAI/Ollama-compatible apps) all send requests to the single self-contained arcane C++20 SYCL ESIMD binary, which runs on one to six Intel Arc Pro B70 GPUs or experimentally on Xe-LPG and other Arc GPUs.</desc>
+
+        <!-- Layer 1: Clients / Launchers -->
+        <text x="20" y="24" class="arch-band-label">1. How you talk to it (pick one)</text>
+        <rect x="20" y="38" width="290" height="82" class="arch-box"/>
+        <text x="38" y="68" class="arch-title">b70 CLI (Linux)</text>
+        <text x="38" y="90" class="arch-sub">Downloads Arcane + models</text>
+        <text x="38" y="108" class="arch-mono">starts API server &amp; /ui</text>
+
+        <rect x="335" y="38" width="290" height="82" class="arch-box"/>
+        <text x="353" y="68" class="arch-title">Arcane Desktop (Windows)</text>
+        <text x="353" y="90" class="arch-sub">Point-and-click preview app</text>
+        <text x="353" y="108" class="arch-mono">chat, projects &amp; voice</text>
+
+        <rect x="650" y="38" width="290" height="82" class="arch-box"/>
+        <text x="668" y="68" class="arch-title">Your existing apps</text>
+        <text x="668" y="90" class="arch-sub">Open WebUI · Codex · Cursor</text>
+        <text x="668" y="108" class="arch-mono">OpenAI / Ollama / Anthropic API</text>
+
+        <!-- Arrows 1 -> 2 -->
+        <line x1="165" y1="120" x2="165" y2="152" class="arch-arrow"/>
+        <polygon points="159,150 171,150 165,162" class="arch-arrow-head"/>
+        <line x1="480" y1="120" x2="480" y2="152" class="arch-arrow"/>
+        <polygon points="474,150 486,150 480,162" class="arch-arrow-head"/>
+        <line x1="795" y1="120" x2="795" y2="152" class="arch-arrow"/>
+        <polygon points="789,150 801,150 795,162" class="arch-arrow-head"/>
+
+        <!-- Layer 2: Unified Engine Binary -->
+        <text x="20" y="182" class="arch-band-label">2. The inference engine (one self-contained binary)</text>
+        <rect x="20" y="194" width="920" height="122" class="arch-engine"/>
+        <text x="40" y="226" class="arch-title-lg">arcane</text>
+        <text x="150" y="224" class="arch-sub">C++20 / SYCL / ESIMD · bundles Intel SYCL + Level Zero runtimes (no oneAPI install needed)</text>
+
+        <rect x="40" y="244" width="208" height="56" class="arch-pill"/>
+        <text x="54" y="268" class="arch-pill-title">Quality Modes</text>
+        <text x="54" y="287" class="arch-pill-sub">Lossless 0-ULP · Balanced · Speed</text>
+
+        <rect x="264" y="244" width="212" height="56" class="arch-pill"/>
+        <text x="278" y="268" class="arch-pill-title">Speculative Decoding</text>
+        <text x="278" y="287" class="arch-pill-sub">DFlash-2 · DDTree · MTP · DSpark</text>
+
+        <rect x="492" y="244" width="216" height="56" class="arch-pill"/>
+        <text x="506" y="268" class="arch-pill-title">Memory &amp; Multi-GPU</text>
+        <text x="506" y="287" class="arch-pill-sub">2 MiB Paged KV · L0 P2P · TP / EP</text>
+
+        <rect x="724" y="244" width="196" height="56" class="arch-pill"/>
+        <text x="738" y="268" class="arch-pill-title">Multimodal</text>
+        <text x="738" y="287" class="arch-pill-sub">XMX ViT · 3D M-RoPE · ASR</text>
+
+        <!-- Arrows 2 -> 3 -->
+        <line x1="340" y1="316" x2="340" y2="338" class="arch-arrow"/>
+        <polygon points="334,336 346,336 340,348" class="arch-arrow-head"/>
+        <line x1="790" y1="316" x2="790" y2="338" class="arch-arrow"/>
+        <polygon points="784,336 796,336 790,348" class="arch-arrow-head"/>
+
+        <!-- Layer 3: Hardware -->
+        <rect x="20" y="348" width="605" height="54" class="arch-hw"/>
+        <text x="38" y="373" class="arch-title">1× to 6× Intel Arc Pro B70</text>
+        <text x="38" y="392" class="arch-sub">32 GiB GDDR6 each · Xe2 XMX DPAS · Linux GPU driver (or Windows Level Zero)</text>
+
+        <rect x="645" y="348" width="295" height="54" class="arch-hw-exp"/>
+        <text x="663" y="373" class="arch-pill-title">Experimental · Other Intel Arc</text>
+        <text x="663" y="392" class="arch-pill-sub">Xe-LPG iGPU &amp; B-series · driver only</text>
+      </svg>
+      <figcaption>One engine binary powers every interface. You only need the Intel GPU driver installed on your machine — Arcane ships its own SYCL and Level Zero libraries.</figcaption>
+    </figure>
+
+    <div class="arch-cards">
+      <div class="arch-card">
+        <h3>Arcane</h3>
+        <p>The <strong>engine binary</strong> (<code>bin/arcane</code>) that loads model weights and runs the AI math directly on your Intel GPU. You never need to install Intel oneAPI.</p>
+      </div>
+      <div class="arch-card">
+        <h3>b70 CLI</h3>
+        <p>An optional <strong>Linux helper command</strong> (like <code>ollama</code> for Arcane). Run <code>b70 run qwen4-35b-a3b</code> and it downloads Arcane, fetches the model, and starts the local API and web UI.</p>
+      </div>
+      <div class="arch-card">
+        <h3>Arcane Desktop</h3>
+        <p>The <strong>Windows preview app</strong> that wraps the same engine behind a native chat, voice, and projects interface so you don’t need to touch a terminal.</p>
+      </div>
+    </div>
   </section>
 
-  <section class="chart-set" id="charts" aria-labelledby="charts-title">
-    <h2 id="charts-title">Arcane benchmark charts</h2>
-    <p class="chart-note">Open any chart at full size. Lossless uses FP16 KV. Balanced and Speed can change answers.</p>
-    <div class="chart-gallery chart-gallery-featured">
-      <figure>
-        <a class="chart-image" href="docs/assets/arcane-six-b70-code-swarm-selected.svg" aria-label="Open full-size chart for six-card aggregate code-swarm decode and prefill">
-          <b>6× B70 aggregate code-swarm</b>
-          <img src="docs/assets/arcane-six-b70-code-swarm-selected.svg" width="1600" height="1165" alt="Six-card Intel Arc Pro B70 aggregate decode and prompt-processing throughput across Qwen4, Inkling-2-Mini and DeepSeek-V4.1-Flash-1214" loading="lazy" decoding="async">
-        </a>
-        <figcaption>
-          On six B70s, Qwen4 XeBit4 reached 3,330.8 tok/s output (Wave 25N, 2K shared, C=192) and 37,774 uncached / 119,663 shared-prefix prefill tok/s (Waves 26Z–27A). UD-Q4_K_XL hit 1,903.0 output / 105,028 prefill (Wave 26Z). Independent s8+DFlash-2 hit 1,399.8–1,432.6 tok/s (Wave 27E). DeepSeek-V4.1 reached 262.4 output / 6,406 prefill (Wave 25N). Bars span different workloads and modes, not a matched speedup.
-          <a href="results/code-swarm-wave27e.md">Latest code-swarm report →</a>
-        </figcaption>
-      </figure>
-      <figure>
-        <a class="chart-image" href="docs/assets/arcane-v2.5-b70-single-decode-prefill-chart.png" aria-label="Open full-size chart for single-user decode and uncached prefill">
-          <b>Decode &amp; uncached prefill</b>
-          <img src="docs/assets/arcane-v2.5-b70-single-decode-prefill-chart.png" width="3000" height="2940" alt="Single-user decode and uncached prompt-processing rates across Qwen4, Inkling-2-Mini, Muse Glimmer 1.5, Gemma 4, Qwen3.8, DeepSeek-V4.1-Flash-1214 and Ternary-Bonsai-2.5" loading="lazy" decoding="async">
-        </a>
-        <figcaption>
-          Includes Wave 26Z 1× uncached P4096 prefill (13,104 tok/s XeBit4 / 10,861 tok/s UD-Q4_K_XL), Wave 28A v2.5 DeepSeek P8192 (443.8 Lossless / 1,666.2 Balanced), and single-stream decode up to 473.1 Lossless / 574.0 Speed. Wide 1× c=8 DFlash-2 hit 530.4 tok/s XeBit4 / 518.6 tok/s UD-Q4_K_XL (Wave 27E).
-          <a href="downloads.html#lab-results">Lab measurements →</a>
-        </figcaption>
-      </figure>
-    </div>
-    <div class="chart-gallery">
-      <figure>
-        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">
-          <b>Single-user decode</b>
-          <img src="docs/assets/arcane-v2.0-b70-qwen4-chart.png" width="3150" height="3122" alt="Qwen4, Inkling, Qwen3.8, Gemma 4, Bonsai and DeepSeek-V4.1 decode rates by weight format, mode and card count" loading="lazy" decoding="async">
-        </a>
-        <figcaption>
-          The 8K panels average three short prompts across 16 runnable B70 configurations from Arcane v2.0.
-          <a href="downloads.html#release-results">8K release table →</a>
-        </figcaption>
-      </figure>
-      <figure>
-        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" aria-label="Open full-size chart for long context">
-          <b>Long context</b>
-          <img src="docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" width="3150" height="2801" alt="Qwen4 and Inkling decode rates after four different prompt lengths" loading="lazy" decoding="async">
-        </a>
-        <figcaption>
-          Compare reply speeds after 8,192, 32,768, 65,536 and 128,000 tokens of code. Each reply is 192 tokens long.
-          <a href="docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json">Long-context tests →</a>
-        </figcaption>
-      </figure>
-      <figure>
-        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png" aria-label="Open full-size chart for vision and OCR">
-          <b>Vision and OCR</b>
-          <img src="docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Image processing and reply speeds for OCR, tables and browser screenshots" loading="lazy" decoding="async">
-        </a>
-        <figcaption>
-          Compare image processing time and reply speed on invoices, tables and screenshots. The helper test includes a cached follow-up.
-          <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Vision results →</a>
-        </figcaption>
-      </figure>
-    </div>
-    <div id="lab-update">
-      <!-- ARCANE_LIVE_DATA:headline -->
-      <p class="lab-check">
-        <strong>Versioned lab test · Wave 27E</strong>
-        <a href="docs/release-notes/arcane-v2.5-universal-release-receipts.json">Lab measurements</a>
-      </p>
-      <!-- /ARCANE_LIVE_DATA:headline -->
+  <section id="modes">
+    <h2>Three quality modes</h2>
+    <p>Arcane lets you trade strict numerical exactness for speed and context capacity with a single flag:</p>
+    <div class="mode-grid">
+      <div class="mode-card lossless">
+        <span class="mode-tag">Default · 0-ULP</span>
+        <h3>Lossless</h3>
+        <p>Keeps the full <strong>FP16 KV cache</strong> and verifies every drafted token against exact decoding at your chosen weight precision. Same tokens, just faster.</p>
+      </div>
+      <div class="mode-card">
+        <span class="mode-tag">Opt-in · Higher speed</span>
+        <h3>Balanced</h3>
+        <p>Enables <strong>Q8_0 KV cache</strong> and/or XMX DPAS and partial TP reductions for faster prefill, faster decode, and longer contexts with minimal quality change.</p>
+      </div>
+      <div class="mode-card speed">
+        <span class="mode-tag">Opt-in · Max throughput</span>
+        <h3>Speed</h3>
+        <p>Turns on more aggressive low-precision paths for peak single-user and multi-slot throughput when raw speed matters more than bit-exactness.</p>
+      </div>
     </div>
   </section>
 
   <section id="b70-universal">
     <h2>Inside the unified Xe2 engine</h2>
-    <p>Each model has its own plan for running its layers. The plans share one <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md">C++20/SYCL/ESIMD runtime</a> and GPU kernels. The <a href="downloads.html#cli-install">b70 CLI</a> runs the same <code>bin/arcane</code> for terminal chat and the OpenAI-compatible server.</p>
+    <p>Each model family has its own layer execution plan, sharing one <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md">C++20/SYCL/ESIMD runtime</a> and GPU kernel library. All supported models and measured speeds live in one place each so nothing drifts out of sync:</p>
     <div class="callout key">
-      <span class="tag">Newer source build · FlashMLA</span>
-      <p>On one B70, GLM-4.7-Flash UD-Q4_K_XL read 256 tokens at <strong>2,573.1 tok/s</strong> and 1,024 tokens at <strong>2,465.4 tok/s</strong> in Lossless mode. PromptLookup at depth 5 decoded at <strong>231.3 tok/s</strong> and matched output with lookup off.</p>
-      <p><a href="downloads.html?model=glm&amp;cards=1#configurator">Build the GLM command</a> · <a href="docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json">Wave 16Z measurements</a> · <a href="downloads.html#lab-results">Compare lab builds</a></p>
+      <span class="tag">Where to look next</span>
+      <p><strong>Models &amp; card fit:</strong> <a href="models/">Browse the model library →</a><br>
+         <strong>Benchmarks &amp; charts:</strong> <a href="downloads.html#release-results">Release tables, lab results &amp; charts →</a></p>
     </div>
     <ul>
-      <li><strong>Drafting.</strong> DFlash-2 uses a separate drafter. MTP uses a prediction head, including the optional <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L169">Qwen4 “1207” weights</a>. Newer builds also offer <a href="docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json">PromptLookup</a> on models such as GLM-4.7-Flash. It proposes continuations from earlier in the request. The target verifies each draft.</li>
-      <li><strong>Repeatable sampling.</strong> With <a href="learn/speculative-methods.html">seeded Philox Gumbel-max sampling</a>, each random draw depends on the seed, token position and vocabulary ID. Rejecting a draft leaves later draws unchanged.</li>
-      <li><strong>Unified Paged KV.</strong> The GPU’s hardware MMU maps the cache in 2 MiB pages as it grows. The lab checked Qwen4 windows of 128K on four cards and 262,144 tokens (about 262K) on one. Inkling went further with 512K configured. A <a href="downloads.html#context">separate four-card Qwen4 run</a> read a full 128,000-token prompt.</li>
-      <li><strong>Direct Level Zero P2P.</strong> On compatible systems each GPU can read its peers’ memory. Qwen4’s <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/include/runtime/tp_p2p_hc_fused.hpp">fused HC combine</a> sums those results and updates four Hyper-Connection streams in one kernel. <a href="docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">Later tests</a> also checked direct transfers on Qwen4 and Inkling.</li>
-      <li><strong>Native images.</strong> For the full <a href="downloads.html#multimodal">multimodal setup</a>, use the current universal bundle (or a matching source build). With the model’s vision projector, the <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Xe2 XMX DPAS vision transformer (ViT)</a> encodes images on the GPU.</li>
-      <li><strong>Video.</strong> Supported Qwen4, Qwen3.5, Qwen3.8 and Ornith models process <a href="docs/release-notes/arcane-v1.6q-video-receipts.json">multiple frames together</a>. 3D M-RoPE tracks where each patch appears in the frame and when it appears in the clip.</li>
-      <li><strong>Speech.</strong> With <code>--audio-helper asr</code> enabled, the current server accepts <code>POST /v1/audio/transcriptions</code> on the main API port. A speech helper transcribes the audio and the model reads the text. See the <a href="docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json">Whisper and Qwen4 test</a>.</li>
-      <li><strong>Chat.</strong> Connect Open WebUI or use <code>b70 ui</code> to find the built-in dashboard at <code>GET /ui</code>. Check the loaded model’s capabilities before sending media.</li>
+      <li><strong>Speculative drafting.</strong> DFlash-2 (with tree verification via DDTree), MTP heads (including the optional Qwen4 “1207” weights), DSpark for DeepSeek-V4.1, and PromptLookup for copy-heavy coding and refactoring tasks.</li>
+      <li><strong>Repeatable sampling.</strong> With <a href="learn/speculative-methods.html">seeded Philox Gumbel-max sampling</a>, every random draw depends on <code>(seed, position, vocab_id)</code> — rejecting a draft never shifts later draws.</li>
+      <li><strong>Unified 2 MiB Paged KV.</strong> The GPU’s hardware MMU maps KV pages on demand as conversations grow (tested up to 262K on 1× Qwen4 and 512K configured on Inkling).</li>
+      <li><strong>Direct Level Zero P2P &amp; 3-tier offload.</strong> Cards read peers’ memory directly with fused HC combines, expert-parallel <code>EP=6</code> for DeepSeek-V4.1, and optional VRAM + host-RAM + NVMe <code>O_DIRECT</code> tiering when a model exceeds VRAM.</li>
+      <li><strong>Native multimodal.</strong> Xe2 XMX DPAS vision encoder (ViT) for images, 3D M-RoPE for multi-frame video, and optional speech transcription via <code>--audio-helper asr</code> on <code>POST /v1/audio/transcriptions</code>.</li>
+      <li><strong>Standard APIs &amp; built-in UI.</strong> OpenAI, Ollama, and Anthropic-compatible endpoints plus a built-in playground at <code>GET /ui</code> (<code>b70 ui</code>).</li>
     </ul>
-    <p><strong>Earlier engine tests.</strong> The previous single-card GGUF checks covered Phi-4-mini Q8_0, Qwen3-14B Q4_K_M, Mistral-Small-3.2-24B UD-Q4_K_XL and Gemma 4 12B Q8_0. Those short checks and the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/inkling2/SCOREBOARD.md">standalone Inkling results</a> used earlier binaries. See the <a href="models/inkling-2-mini.html">Inkling model page</a> for the original setups.</p>
   </section>
 
+  <section id="lab-update">
+    <!-- ARCANE_LIVE_DATA:headline -->
+    <p class="lab-check">
+      <strong>Versioned lab test · Wave 27E</strong>
+      <a href="docs/release-notes/arcane-v2.5-universal-release-receipts.json">Lab measurements</a>
+    </p>
+    <!-- /ARCANE_LIVE_DATA:headline -->
+  </section>
+
+  <section id="engine-archive">
+    <details class="archive-drawer">
+      <summary>
+        <span class="drawer-title">Historical engine archive</span>
+        <span class="drawer-sub">Oct–Nov 2026 standalone Flash-Next, SC117 &amp; pre-v1.6 DeepSeek logs</span>
+      </summary>
+      <div class="drawer-body">
   <section id="deepseek-v41">
     <h2>DeepSeek V4.1 Flash on six cards · November 2026</h2>
     <p>In a separate test before Arcane v1.6, the UD-IQ2_XXS build read a <strong>194,000-token prompt in 302 seconds</strong>, then generated 1,024 tokens at <strong>130.3 tok/s</strong> with DSpark. All 1,024 matched plain decoding on the same request. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt">Request timings and token comparison</a> · <a href="https://github.com/steveseguin/deepseek-v4.1-flash-b70">Six-card server and setup</a>.</p>
@@ -443,6 +530,9 @@
     <li><strong>Checkpoints.</strong> Append and re-save passed on one card. The separate two-card work remained experimental.</li>
     <li><strong>Installation.</strong> These archives reproduce research builds. For the unified runtime, use the <a href="downloads.html#universal-release">current universal bundle</a>.</li>
   </ul>
+      </div>
+    </details>
+  </section>
 
   <div class="related">
     <h2>Keep going</h2>

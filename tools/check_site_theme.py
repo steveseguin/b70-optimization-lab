@@ -57,7 +57,7 @@ FORBIDDEN_STYLE_PATTERNS = (
     (r"#aea99e\b", "#aea99e"),
 )
 
-EXPECTED_NAV = ["Download", "Models", "Engines", "Learn", "GitHub"]
+EXPECTED_NAV = ["Download", "Models", "Arcane", "Learn", "GitHub"]
 
 
 def extract_dark_block(css: str) -> str:
