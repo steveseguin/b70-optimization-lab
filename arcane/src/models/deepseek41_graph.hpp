@@ -107,6 +107,7 @@
 #include "deepseek41_unsloth_bal_m32.hpp"
 #include "deepseek41_q8p_prefill_fast.hpp"
 #include "deepseek41_q8p_int8_fast.hpp"
+#include "deepseek41_moe_int8_fast.hpp"
 #include "deepseek41_bf16_dense.hpp"
 #include "deepseek41_lossless_prefill_slice.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
@@ -1559,6 +1560,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q8p_mla_pack_ = env_flag("B70_DSV41_Q8P_MLA_PACK", true);
     // Wave-28B: Balanced/Speed M >= 17 runs the Q8_0_P dense projections as INT8 XMX DPAS (lossy). 0 = FP16 DPAS.
     bool q8p_int8_xmx_ = env_flag("B70_DSV41_Q8P_INT8_XMX", true);
+    // Wave-28C: routed I-quant MoE with 8-bit activations (deepseek41_moe_int8_fast.hpp). 0 restores FP16.
+    bool moe_int8_xmx_ = env_flag("B70_DSV41_MOE_INT8_XMX", true);
     bool q6k_wo_hf_ = env_flag("B70_DSV41_Q6K_WO_HF", true);
     bool lossless_mla_hgroup_ = env_flag("B70_DSV41_LOSSLESS_MLA_HGROUP", true);
     bool lossless_pf_slice_ = env_flag("B70_DSV41_LOSSLESS_PF_SLICE", true);
@@ -3928,7 +3931,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "wide_attn_batch=%d unsloth_bal_m16=%d "
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
-                     "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d\n",
+                     "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
+                     "moe_int8_xmx=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -3975,7 +3979,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      dspark ? int(dspark->fast_dense_enabled()) : 0,
                      int(ddtree_ && dspark), int(ddtree_env_override_ < 0), double(ddtree_max_conf_),
                      double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()), int(tier2_slice_par_),
-                     int(use_q8p_int8(17)));
+                     int(use_q8p_int8(17)), int(use_moe_int8(17)));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4294,6 +4298,22 @@ private:
 #else
         return q8p_int8_xmx_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && M >= 17 &&
                verify_rows_ == 0 && !verify_tree_active_ && !verify_mode_on();
+#endif
+    }
+    // Wave-28C: same scope as use_q8p_int8, for the routed experts. Exclude offloading ranks so probation
+    // promotions cannot merge inline FP16 subplans into one uploaded INT8 plan under the same HostCacheKey.
+    bool offload_any() const noexcept {
+        for (int r = 0; r < n_ranks_; ++r)
+            if (offload_[size_t(r)].active) return true;
+        return false;
+    }
+    bool use_moe_int8(int M) const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)M;
+        return false;
+#else
+        return moe_int8_xmx_ && balanced_mode_ && balanced_moe_dpas_ && !offload_any() &&
+               M >= dsv41_moe_int8::kMinRows && verify_rows_ == 0 && !verify_tree_active_ && !verify_mode_on();
 #endif
     }
     // cat_hf [M, kOCat] is the front half of the FP32 cat; the int8 rows go behind it.
@@ -5903,7 +5923,21 @@ private:
                                     dsv41_moe_dpas::is_iq1(e.down.type);
             const bool use_rc4 = (moe_s32_fast_iq2xs(e.gate.type, e.down.type, M) && moe_m16_rc4_) ||
                 ((iq1_rc4_ok || (ranks[size_t(rank)].dpas_ws.m16_all && m16_ok)) ? moe_m16_rc4_ : moe_dpas_rc4_);
-            const bool down_done = prepared.has_value()
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+            // Wave-28C. A DPAS down leaves ex_a_batch idle, so it holds the 8-bit rows.
+            const bool int8_done = dpas_down && use_moe_int8(M) && [&] {
+                if (!prepared.has_value())
+                    prepared = dsv41_moe_dpas::prepare_dsv41_routed_moe_dpas_meta(
+                        q, hits, n_hits, M, n_local, rk.dpas_ws, rk.dpas_host_stage, false, m16_ok);
+                return dsv41_moe_int8::try_launch(
+                    q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, prepacked_x_hf, out, out_hf,
+                    *prepared, n_local, kFf, kEmbd, b.clamp_exp, rk.dpas_ws, use_slm_a, use_rc4, rk.ex_a_batch,
+                    rk.ex_a_batch_floats * sizeof(float));
+            }();
+#else
+            constexpr bool int8_done = false;
+#endif
+            const bool down_done = int8_done ? true : prepared.has_value()
                 ? dsv41_moe_dpas::launch_dsv41_routed_moe_dpas_prepared(
                       q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, out, rk.ex_a_batch,
                       *prepared, n_local, kFf, kEmbd, b.clamp_exp, rk.dpas_ws,
@@ -8314,6 +8348,10 @@ public:
                       ((balanced_mode_ && q8p_mla_pack_ && mla_fused_q5k_pack_) ? (1u << 31) : 0u)));
         // Wave-28B: INT8 and FP16 dense prefill rows differ; no other key bit is free. DeepSeek has no XeBit4 weights.
         if (balanced_mode_) k.xebit4_int8 = q8p_int8_xmx_ && balanced_dense_dpas_ && dense_xmx_packed_;
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        // Wave-28C: the routed experts likewise. DeepSeek has no MTP head, so has_mtp is free.
+        k.has_mtp = balanced_mode_ && moe_xmx_packed_ && moe_int8_xmx_ && !offload_any();
+#endif
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.
