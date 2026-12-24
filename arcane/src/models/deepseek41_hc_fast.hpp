@@ -1,0 +1,261 @@
+#pragma once
+// Wave-28H: DeepSeek-V4.1 hyper-connection step in one pass over the streams. It replaces
+//   launch_dsv41_hc_post_combine_collapse_rmsnorm(f, ..) + launch_dsv41_hc_mix_sinkhorn(streams, ..)
+// (xe2_dsv41_hc.hpp), where the mix reads back from DRAM the streams that the combine has just written.
+//
+// Launch 1 (ESIMD): a thread owns 4 rows x one narrow slice of columns of all four streams. It combines them in place,
+// stores the collapsed value h in cur, and keeps the updated streams in registers for the 24 dots with w_fn and the sum of
+// squares. Launch 2 (SPMD, one group per row): the RMSNorm of cur, the fold of the slices, the sigmoids and Sinkhorn.
+// The shipped path needs four launches below M = 160 (three passes over the streams).
+//
+// Bits: streams and cur equal the shipped kernels. pre / post / comb do not: only the order of the additions in the dots
+// differs (relL2 about 2e-7). Every product that the shipped kernels round on its own passes through `^ zero`, because
+// the ESIMD compiler contracts a * b + c even under -ffp-contract=off; zero is a kernel argument so it cannot be folded.
+//
+// From M = 160 the shipped pair (with MixSinglePass) stays. The one-pass designs tried there, this one and two that keep
+// the MixSinglePass bits, tied or lost at M = 160 .. 512 on Card 4.
+//
+// B70_DSV41_HC_FAST=0 restores the shipped calls.
+#if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
+#include "xe2_dsv41_hc.hpp"
+#include <sycl/ext/intel/esimd.hpp>
+
+#include <cstdint>
+#include <stdexcept>
+
+namespace b70::dsv41_hc_fast {
+
+namespace hc = ::b70::dsv41_hc;
+namespace es = sycl::ext::intel::esimd;
+namespace esx = sycl::ext::intel::experimental::esimd;
+
+inline constexpr uint32_t D = hc::D, S = hc::S, D_FLAT = hc::D_FLAT, OUT = hc::MIX_OUT;
+inline constexpr uint32_t PART = 32;       // floats per partial record: 24 dots, the sum of squares, 7 unused
+inline constexpr uint32_t kMinM = 13, kMaxM = 159;
+
+struct Args {
+    const float *f, *post, *comb, *pre_next, *norm_w, *fn;
+    float *streams, *cur, *part;
+    uint32_t M, zero;
+};
+
+struct EsimdProps {
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+};
+
+inline constexpr auto kA4 = es::properties{es::alignment<4>};
+inline constexpr auto kA64 = es::properties{es::alignment<64>};
+
+template <int N>
+ESIMD_INLINE es::simd<float, N> rounded(es::simd<float, N> v, uint32_t zero) {
+    es::simd<uint32_t, N> u = v.template bit_cast_view<uint32_t>();
+    u ^= zero;
+    return u.template bit_cast_view<float>();
+}
+
+// Rows [m0, m0 + R), columns [d0, d0 + nd). Writes the updated streams, h into cur, and one partial record per row at
+// part + ((m0 + r) * slices + slice) * PART.
+template <int R>
+ESIMD_INLINE void combine_and_project(const Args& a, uint32_t m0, uint32_t d0, uint32_t nd, uint32_t slice,
+                                      uint32_t slices) {
+    es::simd<float, R * 16> c;
+    es::simd<float, R * 4> pj, p;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        c.template select<16, 1>(r * 16) = es::block_load<float, 16>(a.comb + size_t(m0 + r) * 16, kA4);
+        pj.template select<4, 1>(r * 4) = es::block_load<float, 4>(a.post + size_t(m0 + r) * 4, kA4);
+        p.template select<4, 1>(r * 4) = es::block_load<float, 4>(a.pre_next + size_t(m0 + r) * 4, kA4);
+    }
+    es::simd<float, S * R * PART> acc = 0.0f;
+    for (uint32_t d = d0; d < d0 + nd; d += 16) {
+        es::simd<float, S * R * 16> x;
+        es::simd<float, R * 16> y;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float* row = a.streams + size_t(m0 + r) * D_FLAT + d;
+#pragma unroll
+            for (int s = 0; s < int(S); ++s)
+                x.template select<16, 1>((s * R + r) * 16) = es::block_load<float, 16>(row + s * D, kA64);
+            y.template select<16, 1>(r * 16) = es::block_load<float, 16>(a.f + size_t(m0 + r) * D + d, kA64);
+        }
+        es::simd<float, S * R * 16> o;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const es::simd<float, 16> yr = y.template select<16, 1>(r * 16);
+            es::simd<float, 16> h;
+#pragma unroll
+            for (int j = 0; j < int(S); ++j) {
+                es::simd<float, 16> t;
+#pragma unroll
+                for (int s = 0; s < int(S); ++s) {
+                    const es::simd<float, 16> xs = x.template select<16, 1>((s * R + r) * 16);
+                    const es::simd<float, 1> cs = c.template select<1, 1>(r * 16 + s * 4 + j);
+                    const es::simd<float, 16> v = rounded<16>(xs * cs[0], a.zero);
+                    if (s == 0) t = v;
+                    else t = t + v;
+                }
+                const es::simd<float, 16> v = rounded<16>(yr * float(pj[r * 4 + j]), a.zero) + t;
+                o.template select<16, 1>((j * R + r) * 16) = v;
+                es::block_store<float, 16>(a.streams + size_t(m0 + r) * D_FLAT + j * D + d, v, kA64);
+                const es::simd<float, 16> w = rounded<16>(v * float(p[r * 4 + j]), a.zero);
+                if (j == 0) h = w;
+                else h = h + w;
+            }
+            es::block_store<float, 16>(a.cur + size_t(m0 + r) * D + d, h, kA64);
+        }
+#pragma unroll
+        for (int s = 0; s < int(S); ++s)
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                // Column j of the tile is w_fn[0 .. 23][j]. Rows 24 .. 31 are outside the surface and read as zero.
+                es::simd<float, 256> w = esx::lsc_load_2d<float, 8, 32, 1, true, false>(
+                    a.fn, D_FLAT * 4 - 1, OUT - 1, D_FLAT * 4 - 1, int(s * D + d) + half * 8, 0);
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int at = (s * R + r) * int(PART);
+                        const es::simd<float, 1> xj = o.template select<1, 1>((s * R + r) * 16 + half * 8 + j);
+                        const es::simd<float, 16> x16 = xj[0];
+                        const es::simd<float, 8> x8 = xj[0];
+                        acc.template select<16, 1>(at) = esx::fma<float, 16>(
+                            x16, w.template select<16, 1>(j * 32), acc.template select<16, 1>(at));
+                        acc.template select<8, 1>(at + 16) = esx::fma<float, 8>(
+                            x8, w.template select<8, 1>(j * 32 + 16), acc.template select<8, 1>(at + 16));
+                        acc.template select<1, 1>(at + 24) =
+                            esx::fma<float, 1>(xj, xj, acc.template select<1, 1>(at + 24));
+                    }
+            }
+    }
+    // One record per row and slice: the four streams fold here, the slices in SliceNormMix.
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const auto of = [&](int s) SYCL_ESIMD_FUNCTION {
+            return es::simd<float, PART>(acc.template select<PART, 1>((s * R + r) * int(PART)));
+        };
+        const es::simd<float, PART> even = of(0) + of(2), odd = of(1) + of(3), sum = even + odd;
+        es::block_store<float, PART>(a.part + (size_t(m0 + r) * slices + slice) * PART, sum, kA64);
+    }
+}
+
+struct SliceKernel : EsimdProps {
+    static constexpr uint32_t R = 4;
+    Args a;
+    uint32_t slices;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const uint32_t m0 = uint32_t(it.get_global_id(0)) * R, slice = uint32_t(it.get_global_id(1)), nd = D / slices;
+        if (m0 + R <= a.M) combine_and_project<R>(a, m0, slice * nd, nd, slice, slices);
+        else
+            for (uint32_t m = m0; m < a.M; ++m) combine_and_project<1>(a, m, slice * nd, nd, slice, slices);
+    }
+};
+
+struct MixOut {
+    const float *scale, *base;
+    float *pre, *post, *comb;
+    float eps;
+    int iters;
+};
+
+// The epilogue of MixSinglePass for one row, on one subgroup: lane l has dots l (sigmoids, l < 8) and 8 + l (Sinkhorn).
+inline void finish_mix(sycl::sub_group sg, const MixOut& o, size_t m, float sigmoid_dot, float comb_dot, float ss) {
+    const uint32_t lane = sg.get_local_linear_id();
+    const float r = sycl::rsqrt(ss / D_FLAT + hc::kMixRmsEps);
+    if (lane < 2 * S) {
+        const float mix = (sigmoid_dot * r) * o.scale[lane < S ? 0 : 1] + o.base[lane];
+        const float sigmoid = 1.0f / (1.0f + sycl::exp(-mix));
+        if (lane < S) o.pre[m * S + lane] = sigmoid + o.eps;
+        else o.post[m * S + lane - S] = 2.0f * sigmoid;
+    }
+    const float logit = (comb_dot * r) * o.scale[2] + o.base[2 * S + lane];
+    o.comb[m * S * S + lane] = hc::detail::sinkhorn16(sg, logit, o.eps, o.iters);
+}
+
+// CollapseNormCached on the h that launch 1 left in cur, plus the mix epilogue on subgroup 0.
+struct SliceNormMix : hc::detail::Properties {
+    static constexpr uint32_t WG = hc::detail::WG, SG = hc::detail::SG;
+    const float *part, *norm_w;
+    float* cur;
+    float rms_eps;
+    uint32_t slices; // a multiple of 16
+    MixOut o;
+    hc::detail::Partials slm;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const uint32_t lane = sg.get_local_linear_id(), sid = sg.get_group_linear_id();
+        const uint32_t l = it.get_local_linear_id();
+        const size_t m = it.get_group(0);
+        float* c = cur + m * D;
+        float h[D / WG];
+        float ss = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < D / WG; ++i) {
+            h[i] = c[l + WG * i];
+            ss += h[i] * h[i];
+        }
+        const float* p = part + m * slices * PART;
+        float lo = 0.0f, hi = 0.0f;
+        for (uint32_t k = sid; k < slices; k += SG) {
+            lo += p[k * PART + lane];
+            hi += p[k * PART + SG + lane];
+        }
+        slm[SG + sid * PART + lane] = lo;
+        slm[SG + sid * PART + SG + lane] = hi;
+        const float r = sycl::rsqrt(hc::detail::sum256(it, slm, ss) / D + rms_eps);
+#pragma unroll
+        for (uint32_t i = 0; i < D / WG; ++i) c[l + WG * i] = (h[i] * r) * norm_w[l + WG * i];
+        if (sid == 0) {
+            float a = 0.0f, b = 0.0f, q = 0.0f;
+#pragma unroll
+            for (uint32_t k = 0; k < SG; ++k) {
+                a += slm[SG + k * PART + lane];
+                b += slm[SG + k * PART + 2 * S + lane];
+                q += slm[SG + k * PART + OUT];
+            }
+            finish_mix(sg, o, m, a, b, q);
+        }
+    }
+};
+
+// Card 4 sweep: 32-column slices win up to 32 rows, 80-column slices from there.
+constexpr uint32_t slices_for(uint32_t M) { return M <= 32 ? 160 : 64; }
+constexpr size_t scratch_floats(uint32_t M) { return size_t(M) * slices_for(M) * PART; }
+
+// f: [M, D] (attn_out or moe_out). streams: [M, 4, D], updated in place. post / comb / pre_next: the inputs of the
+// combine and the collapse. fn / scale / base: the mix weights of the NEXT sublayer, whose coefficients go to out_pre /
+// out_post / out_comb. scratch: scratch_floats(M) floats whose contents may be lost. False: nothing was submitted.
+inline bool try_combine_norm_mix(sycl::queue& q, const float* f, float* streams, const float* post, const float* comb,
+                                 const float* pre_next, const float* norm_w, float* cur, const float* fn,
+                                 const float* scale, const float* base, float* out_pre, float* out_post, float* out_comb,
+                                 float* scratch, size_t scratch_len, uint32_t M, float rms_eps, float hc_eps, int iters) {
+    if (M < kMinM || M > kMaxM || !q.is_in_order() || scratch_len < scratch_floats(M)) return false;
+    for (const void* p : {(const void*)f, (const void*)streams, (const void*)cur, (const void*)fn, (const void*)scratch})
+        if (!p || reinterpret_cast<uintptr_t>(p) % 64) return false;
+    hc::detail::validate_rms_eps(rms_eps);
+    hc::detail::validate_sinkhorn_params(hc_eps, iters);
+    const size_t nd = size_t(M) * D, nc = size_t(M) * S;
+    hc::detail::validate_disjoint({{streams, nd * S}, {f, nd}, {cur, nd}, {post, nc}, {comb, nc * S}, {pre_next, nc},
+                                   {norm_w, D}, {fn, size_t(OUT) * D_FLAT}, {scale, 3}, {base, OUT}, {out_pre, nc},
+                                   {out_post, nc}, {out_comb, nc * S}, {scratch, scratch_floats(M)}});
+    const uint32_t slices = slices_for(M);
+    const Args a{f, post, comb, pre_next, norm_w, fn, streams, cur, scratch, M, 0u};
+    // The threads of a group own the same slice of different rows, so its w_fn columns come from L1.
+    size_t rows = (size_t(M) + SliceKernel::R - 1) / SliceKernel::R;
+    const size_t local = rows < 16 ? rows : 16;
+    rows = (rows + local - 1) / local * local;
+    q.parallel_for(sycl::nd_range<2>{{rows, slices}, {local, 1}}, SliceKernel{{}, a, slices});
+    q.submit([&](sycl::handler& h) {
+        hc::detail::Partials slm(hc::detail::SG * (PART + 1), h);
+        h.parallel_for(sycl::nd_range<1>{size_t(M) * hc::detail::WG, hc::detail::WG},
+                       SliceNormMix{{}, scratch, norm_w, cur, rms_eps, slices,
+                                    MixOut{scale, base, out_pre, out_post, out_comb, hc_eps, iters}, slm});
+    });
+    return true;
+}
+
+} // namespace b70::dsv41_hc_fast
+#endif

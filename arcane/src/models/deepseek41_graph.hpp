@@ -110,6 +110,7 @@
 #include "deepseek41_q6k5k_int8_fast.hpp"
 #include "deepseek41_moe_int8_fast.hpp"
 #include "deepseek41_mla_int8_fast.hpp"
+#include "deepseek41_hc_fast.hpp"
 #include "deepseek41_bf16_dense.hpp"
 #include "deepseek41_lossless_prefill_slice.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
@@ -1622,6 +1623,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool mla_qtile_ = env_flag("B70_DSV41_MLA_QTILE", true);
     // Wave-28G: one-wave MLA for every prefill M >= 17 and for wide steps of >= 13 slots (deepseek41_mla_int8_fast.hpp).
     bool mla_fast_ = env_flag("B70_DSV41_MLA_FAST", true);
+    // Wave-28H: combine + norm + next mix in one pass over the HC streams, M = 13 .. 159 (deepseek41_hc_fast.hpp).
+    bool hc_fast_ = env_flag("B70_DSV41_HC_FAST", true);
     int balanced_mla_variant_ = env_int("B70_DSV41_BALANCED_MLA_VARIANT",
                                         static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM));
     bool ep_place_active_ = false;
@@ -3940,7 +3943,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
-                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d\n",
+                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -3989,7 +3992,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()), int(tier2_slice_par_),
                      int(use_q8p_int8(17)), int(use_moe_int8(17)),
                      int(use_moe_int8(17) && moe_iq2s_int8_xmx_), int(use_q6k5k_int8(17)),
-                     int(use_mla_fast()));
+                     int(use_mla_fast()), int(hc_fast_));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4324,6 +4327,33 @@ private:
 #else
         return mla_fast_ && balanced_mode_ && balanced_mla_dpas_ && !mla_h64_split_ &&
                balanced_mla_variant_ == static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM) && !offload_any();
+#endif
+    }
+    // Wave-28H: rk.streams / rk.cur keep their bits; the next pre / post / comb move by rounding (relL2 about 2e-7).
+    // The partial dots go to rk.q, whose last reader is the attention sublayer. False: nothing was submitted.
+    bool try_hc_fast(sycl::queue& q, Rank& rk, int M, const float* f, const float* post, const float* comb,
+                     const float* pre_next, const float* norm_w, const float* fn, const float* scale, const float* base,
+                     float* out_pre, float* out_post, float* out_comb) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)rk; (void)M; (void)f; (void)post; (void)comb; (void)pre_next; (void)norm_w; (void)fn;
+        (void)scale; (void)base; (void)out_pre; (void)out_post; (void)out_comb;
+        return false;
+#else
+        return use_hc_fast(M) &&
+               dsv41_hc_fast::try_combine_norm_mix(q, f, rk.streams, post, comb, pre_next, norm_w, rk.cur, fn, scale, base,
+                                                   out_pre, out_post, out_comb, rk.q,
+                                                   size_t(max_chunk) * dsv41_graph_detail::kQDim, uint32_t(M), rms_eps,
+                                                   hc_eps, hc_iters);
+#endif
+    }
+    bool use_hc_fast(int M) const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)M;
+        return false;
+#else
+        return hc_fast_ && M >= int(dsv41_hc_fast::kMinM) && M <= int(dsv41_hc_fast::kMaxM) && balanced_mode_ &&
+               fast_hc_ && hc_dpas_mix_ && hc_fuse_post_collapse_ && !offload_any() && verify_rows_ == 0 &&
+               !verify_tree_active_ && !verify_mode_on();
 #endif
     }
     bool use_moe_int8(int M) const noexcept {
@@ -7171,7 +7201,8 @@ private:
         return rows;
     }
 
-    bool run_block(const Block& b, int M, int pos0, bool attn_collapsed, bool allow_next_attn_fusion) {
+    // attn_mixed: in, the previous block already ran this block's attention mix; out, the same for the next block.
+    bool run_block(const Block& b, int M, int pos0, bool attn_collapsed, bool allow_next_attn_fusion, bool& attn_mixed) {
         using namespace dsv41_graph_detail;
         if (b.il > 0 && !attn_collapsed) {
             const int prev = blocks[size_t(b.il - 1)].owner;
@@ -7193,9 +7224,10 @@ private:
         }
         // Attention sublayer: own mix, collapse with the lagged pre (identity at block 0), post with own post / C.
         const bool hc_single_pass = balanced_mode_ && fast_hc_ && hc_dpas_mix_;
-        dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, rk.pre_a,
-                                               rk.post_a, rk.comb_a, m, dsv41_hc::D, hc_eps, hc_iters, fast_hc_,
-                                               hc_single_pass);
+        if (!std::exchange(attn_mixed, false))
+            dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, rk.pre_a,
+                                                   rk.post_a, rk.comb_a, m, dsv41_hc::D, hc_eps, hc_iters, fast_hc_,
+                                                   hc_single_pass);
         if (!attn_collapsed) {
             dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_prev, b.attn_norm, rk.cur, m,
                                                        dsv41_hc::D, rms_eps, fast_hc_);
@@ -7204,7 +7236,10 @@ private:
         attention(b, M, pos0);
         profile_end(q, bp_.wo_ab_s);
         // FFN sublayer: post_combine on attn_out + mix_sinkhorn + collapse_rmsnorm (fused when hc_fuse_post_collapse_).
-        if (hc_fuse_post_collapse_) {
+        if (try_hc_fast(q, rk, M, rk.attn_out, rk.post_a, rk.comb_a, rk.pre_a, b.ffn_norm, b.hc_ffn_fn, b.hc_ffn_scale,
+                        b.hc_ffn_base, rk.pre_prev, rk.post_f, rk.comb_f)) {
+            // One pass over the streams did all of the branch below.
+        } else if (hc_fuse_post_collapse_) {
             dsv41_hc::launch_dsv41_hc_post_combine_collapse_rmsnorm(
                 q, rk.attn_out, rk.streams, rk.post_a, rk.comb_a, rk.pre_a, b.ffn_norm,
                 rk.streams, rk.cur, m, dsv41_hc::D, rms_eps, fast_hc_);
@@ -7231,11 +7266,20 @@ private:
         // Other exchanges still materialize moe_out for the normal HC launcher.
         dsv41_ep::EpHcCombine hc{rk.streams, rk.post_f, rk.comb_f, rk.pre_prev,
                                  fuse_next_attn ? blocks[size_t(next_il)].attn_norm : nullptr, rk.cur, rms_eps};
-        const bool try_ep_hc = fuse_next_attn && ep_fused_hc_combine_ && fast_hc_ && (M == 6 || M == 32);
+        // Wave-28H: at M = 32 the plain EP combine + hc_fast beats EpHcCombine + the separate mix (1.21x, Card 4).
+        const bool try_ep_hc = fuse_next_attn && ep_fused_hc_combine_ && fast_hc_ &&
+                               (M == 6 || (M == 32 && !use_hc_fast(M)));
         ffn(b, M, try_ep_hc ? &hc : nullptr);
         profile_end(q, bp_.ep_moe_s);
         if (hc.submitted) return true;
         if (fuse_next_attn) {
+            const Block& nb = blocks[size_t(next_il)];
+            if (try_hc_fast(q, rk, M, rk.moe_out, rk.post_f, rk.comb_f, rk.pre_prev, nb.attn_norm, nb.hc_attn_fn,
+                            nb.hc_attn_scale, nb.hc_attn_base, rk.pre_a, rk.post_a, rk.comb_a)) {
+                attn_mixed = true;
+                profile_end(q, bp_.hc_norm_s);
+                return true;
+            }
             dsv41_hc::launch_dsv41_hc_post_combine_collapse_rmsnorm(
                 q, rk.moe_out, rk.streams, rk.post_f, rk.comb_f, rk.pre_prev, blocks[size_t(next_il)].attn_norm,
                 rk.streams, rk.cur, m, dsv41_hc::D, rms_eps, fast_hc_);
@@ -7504,7 +7548,7 @@ private:
                                                    verify_tree_mask_);
             }
             embed(tokens, M);
-            bool attn_collapsed = false;
+            bool attn_collapsed = false, attn_mixed = false;
             // Every WC boundary can be snapshotted or followed immediately by a decode.
             const int n_blocks = wide_slots_ > 1 ? kLayers : cone_blocks(M, head_rows, verify);
             const bool post_only_at_cut = cone_post_only_candidate(
@@ -7513,7 +7557,8 @@ private:
             for (int il = 0; il < n_blocks; ++il) {
                 // The cut block still commits its post streams; only its dead next-attention scratch may be skipped.
                 const bool allow_next_attn_fusion = !post_only_at_cut || il + 1 < n_blocks;
-                attn_collapsed = run_block(blocks[size_t(il)], M, pos0, attn_collapsed, allow_next_attn_fusion);
+                attn_collapsed = run_block(blocks[size_t(il)], M, pos0, attn_collapsed, allow_next_attn_fusion,
+                                           attn_mixed);
             }
             cone_skipped_blocks_ += uint64_t(kLayers - n_blocks);
             cone_skipped_rows_ += uint64_t(kLayers - n_blocks) * uint64_t(M);
