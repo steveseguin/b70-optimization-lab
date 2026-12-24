@@ -679,7 +679,6 @@ def page(pkg, all_pkgs, family=None):
     <a href="../downloads.html">Download</a>
     <a href="index.html" aria-current="page">Models</a>
     <a href="../own-runtime.html">Engines</a>
-    <a href="../guides.html">Recipes</a>
     <a href="../learn.html">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
@@ -725,7 +724,7 @@ def page(pkg, all_pkgs, family=None):
 
 <footer><div class="wrap">
   <span>Unofficial lab, not affiliated with Intel. Measured numbers link to proof; projections are labeled.</span>
-  <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <span><a href="../learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
 </div></footer>
 <script defer src="../learn/assets/mlbottleneck-bridge.js?v={bridge_version()}"></script>
 <script>
