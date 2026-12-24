@@ -401,6 +401,8 @@ inline bool wo_b_wins(int M) noexcept { return rows_ok(M); }
 inline bool dual_qkv_wins(int M) noexcept { return rows_ok(M); }
 inline bool wqb_wins(int M) noexcept { return rows_ok(M); }
 inline bool shexp_wins(int M) noexcept { return rows_ok(M); }
+inline constexpr int kEngramN = 25600, kEngramK = 6144;
+inline bool engram_kv_wins(int M) noexcept { return rows_ok(M); }
 
 struct Span { const void* p; size_t n; };
 // Every span is 64-byte aligned; the first `out` ones are written and overlap no other span.
@@ -480,6 +482,20 @@ template <class X>
     const Rows r = rows_at(scratch, M, kQLora);
     launch_quant(q, FromRows<X>{x}, r, M, kQLora);
     gemm<Q6, true>(q, {W, nullptr, r.x, r.scale, y, nullptr, cs, kQDim, 0, kQLora, M, 1, 0u});
+    return true;
+}
+
+// Wave-28J: engram_kv, y [M, 25600] = x [M, 6144] . W^T, Q6_K. scratch: rows_bytes(M, 6144).
+[[nodiscard]] inline bool try_engram_kv(sycl::queue& q, const uint8_t* W, const float* x, void* scratch, float* y, int M) {
+    if (!engram_kv_wins(M)) return false;
+    const size_t m = size_t(M);
+    if (!io_ok(q, {{y, m * kEngramN * 4}, {scratch, rows_bytes(M, kEngramK)}, {x, m * kEngramK * 4},
+                   {W, weight_bytes<Q6>(kEngramN, kEngramK)}}, 2)) return false;
+    const Rows r = rows_at(scratch, M, kEngramK);
+    launch_quant(q, FromRows<float>{x}, r, M, kEngramK);
+    const Args<float> a{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kEngramN, 0, kEngramK, M, 1, 0u};
+    if (M <= 32) i8::submit<SplitKernel<Q6, 8, 1, float>>(q, a);   // 1.05x over the 4-way split
+    else gemm<Q6, false>(q, a);
     return true;
 }
 

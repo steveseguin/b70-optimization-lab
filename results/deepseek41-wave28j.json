@@ -1,0 +1,111 @@
+{
+  "wave": "28J",
+  "date_utc": "2026-12-24",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS (00001..00005) + --ple engram-MXFP8 + dspark-Q8_0",
+  "binary_sha256": "50c4cdba2fabd367704695b7793d711b33212f7e954a3c3edbdd05bbb1fe2bbf",
+  "baseline_sha256": "6dc77e942e8bb569e187d1450d5808b94864891da0dc93df501ff93019ac1ed9",
+  "build_seconds": 855,
+  "binary_size_mib": 222,
+  "tu_rebuilt": "mla_moe_tu.o (7/8 reused)",
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5256,
+    "kernels_delta": 1,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "new_or_changed": []
+  },
+  "flags": {
+    "B70_DSV41_ENGRAM_DEV_FAST": "1 (default ON; =0 restores exact pre-28J path without disabling Wave-20X reader/lookahead)",
+    "B70_DSV41_ENGRAM_FAST": "1 (existing Wave-20X reader/lookahead gate)"
+  },
+  "files": [
+    "arcane/src/models/deepseek41_engram_fast.hpp",
+    "arcane/src/models/deepseek41_q6k5k_int8_fast.hpp",
+    "arcane/src/models/deepseek41_graph.hpp"
+  ],
+  "card4_abba": {
+    "engram_kv_q6k_int8_speedup": {
+      "M17": 2.641,
+      "M21": 2.652,
+      "M32": 2.880,
+      "M64": 3.133,
+      "M128": 5.398,
+      "M256": 1.655,
+      "M275": 7.058,
+      "M512": 2.030
+    },
+    "engram_kv_relL2_vs_fp16_pct": "0.57-0.59",
+    "engram_inject_0ulp_speedup": {
+      "M1": 1.82,
+      "M16": 1.45,
+      "M32": 1.28,
+      "M64": 1.24,
+      "M256": "1.23-1.27",
+      "M512": "1.22-1.23"
+    },
+    "full_module_step_speedup": {
+      "M17": 2.497,
+      "M32": 2.584,
+      "M64": 2.706,
+      "M256": 1.509,
+      "M512": 1.459
+    },
+    "pinned_stage_bytes_total_m512": 25165824,
+    "pinned_stage_cap_bytes": 33554432
+  },
+  "audits": {
+    "codex_astra_6_3_high": "GO (0 P0, 0 P1, 1 P2: direct grf_size_properties.hpp include fixed)",
+    "carbon_pro_2b8070d5": "GO (0 P0, 0 P1, 5 minor P2s; direct include + overflow-safe apart() fixed)",
+    "syntax_bmg_s": 74,
+    "syntax_xelpg_s": 56,
+    "warnings": 0
+  },
+  "lossless_parity": {
+    "code": true,
+    "math": true,
+    "prose": true,
+    "P2048": true
+  },
+  "balanced_slots1_abba": {
+    "P2048": {"off_ms": 1231.39, "on_ms": 1220.09, "off_tps": 1663.15, "on_tps": 1678.58, "speedup": 1.0093},
+    "P4096": {"off_ms": 2279.18, "on_ms": 2257.41, "off_tps": 1797.13, "on_tps": 1814.46, "speedup": 1.0096},
+    "P8192": {"off_ms": 3950.48, "on_ms": 3911.73, "off_tps": 2073.68, "on_tps": 2094.22, "speedup": 1.0099},
+    "P4096_handoff_engram_s": {"off": 0.136355, "on": 0.113055, "delta_ms": -23.3, "pct": -17.09},
+    "rss_ready_mib": {"off_a": 320.8, "on_b1": 313.7, "on_b2": 320.8, "off_a2": 332.2},
+    "rss_end_mib": {"off_a": 2344.6, "on_b1": 2334.6, "on_b2": 2330.7, "off_a2": 2350.4},
+    "note_code_raw": "un-templated raw code prompt gave out=0 in off_a/a2 and 192 crisp tok @ 85.8-86.1 tok/s in on_b1/b2; math/prose coherent in both arms"
+  },
+  "wide_1x6_s32_ab": {
+    "vram_max_gib": 27.541,
+    "independent_C16": {"off_out": 127.5, "on_out": 128.3, "off_steady": 192.1, "on_steady": 190.1, "off_pf": 1479.8, "on_pf": 1494.7, "itl_off": "51.1/52.8", "itl_on": "51.2/52.9"},
+    "independent_C32": {"off_out": 147.4, "on_out": 149.9, "off_steady": 230.1, "on_steady": 237.0, "off_pf": 1470.0, "on_pf": 1493.8, "itl_off": "65.3/224.2", "itl_on": "64.2/209.7"},
+    "shared_prefix_C16": {"off_out": 241.6, "on_out": 230.6, "off_steady": 256.7, "on_steady": 244.0, "off_pf": 6089.5, "on_pf": 5071.8, "hit_off_pct": 81.8, "hit_on_pct": 76.4, "itl_off": "50.8/52.3", "itl_on": "50.7/52.1"},
+    "shared_prefix_C32": {"off_out": 341.9, "on_out": 353.1, "off_steady": 355.5, "on_steady": 367.3, "off_pf": 6012.8, "on_pf": 6182.7, "hit_off_pct": 83.7, "hit_on_pct": 83.7, "req_min_off": 81.8, "req_min_on": 83.0, "itl_off": "64.1/208.1", "itl_on": "63.5/203.1"}
+  },
+  "s32_block_profile": {
+    "chunks": 464,
+    "tokens": 66288,
+    "forward_calls": 464,
+    "total_s": 57.908,
+    "prev_w28i_total_s": 58.669,
+    "engram_wait_ms": "487.554 / 0.350",
+    "buckets_s": {
+      "ep_moe_s": 24.960865,
+      "mla_attn_s": 8.808182,
+      "wo_ab_s": 5.267981,
+      "hc_norm_s": 3.992547,
+      "qkv_proj_s": 3.955364,
+      "shexp_s": 3.696110,
+      "handoff_engram_s": 2.710581,
+      "select_topk_s": 1.423248,
+      "router_top6_s": 1.316819,
+      "head_s": 1.171290,
+      "commit_src_s": 0.601222
+    },
+    "handoff_engram_s_delta_vs_w28i": {"w28i": 3.498, "w28j": 2.710581, "delta_ms": -787.4, "pct": -22.51, "speedup": 1.290}
+  },
+  "total_new_gpu_faults": 0,
+  "warnings_count": 0
+}
