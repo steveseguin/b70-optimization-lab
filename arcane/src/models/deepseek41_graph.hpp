@@ -111,6 +111,7 @@
 #include "deepseek41_moe_int8_fast.hpp"
 #include "deepseek41_mla_int8_fast.hpp"
 #include "deepseek41_hc_fast.hpp"
+#include "deepseek41_f32_fast.hpp"
 #include "deepseek41_bf16_dense.hpp"
 #include "deepseek41_lossless_prefill_slice.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
@@ -1413,6 +1414,8 @@ class DeepSeek41Graph final : public ModelGraph {
         float *idx_attn_k = nullptr, *idx_k_norm = nullptr;                    // KV sources
         float *idx_q_b = nullptr, *idx_proj = nullptr;                         // top-k sources
         float* engram_gate = nullptr;                                          // Engram blocks
+        // Wave-28I: BF16 VNNI copies in f32_shadow_ (Balanced only); null = use the FP32 weights above.
+        const uint8_t *router_bf16 = nullptr, *idx_q_b_bf16 = nullptr, *idx_proj_bf16 = nullptr;
     };
     // Per-card runtime buffers, [max_chunk, ...] unless noted.
     struct Rank {
@@ -1625,6 +1628,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool mla_fast_ = env_flag("B70_DSV41_MLA_FAST", true);
     // Wave-28H: combine + norm + next mix in one pass over the HC streams, M = 13 .. 159 (deepseek41_hc_fast.hpp).
     bool hc_fast_ = env_flag("B70_DSV41_HC_FAST", true);
+    // Wave-28I: router and Lightning indexer matmuls from BF16 VNNI shadows, M = 13 .. 512 (deepseek41_f32_fast.hpp).
+    bool f32_fast_ = env_flag("B70_DSV41_F32_FAST", true);
+    bool f32_shadows_ready_ = false;
     int balanced_mla_variant_ = env_int("B70_DSV41_BALANCED_MLA_VARIANT",
                                         static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM));
     bool ep_place_active_ = false;
@@ -1804,6 +1810,9 @@ class DeepSeek41Graph final : public ModelGraph {
     // Only the raw-DSpark control needs a separate packed target head.
     DenseBuffer packed_head_{nullptr, DenseBufferFree{nullptr}};
     size_t packed_head_bytes_ = 0;
+    // Wave-28I: one allocation per rank for the BF16 shadows of its blocks (Balanced only, outside alloc_dev).
+    std::array<DenseBuffer, dsv41_graph_detail::kMaxRanks> f32_shadow_{};
+    std::array<size_t, dsv41_graph_detail::kMaxRanks> f32_shadow_bytes_{};
     DevWeight raw_head_;
     float* output_norm = nullptr;
     using Windows = std::array<dsv41_attn::RawWindowCache, dsv41_graph_detail::kLayers>;
@@ -2822,6 +2831,79 @@ class DeepSeek41Graph final : public ModelGraph {
         return true;
     }
 
+    void free_f32_shadows() noexcept {
+        f32_shadows_ready_ = false;
+        for (Block& b : blocks) b.router_bf16 = b.idx_q_b_bf16 = b.idx_proj_bf16 = nullptr;
+        for (auto& p : f32_shadow_) p.reset();   // waits for the queue first
+        f32_shadow_bytes_.fill(0);
+    }
+
+    // Wave-28I: called by set_quality_mode for Balanced / Speed. The FP32 weights stay as they are. Short VRAM or a
+    // failed allocation only skips the shadows.
+    void build_f32_shadows() {
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        using namespace dsv41_graph_detail;
+        namespace ff = dsv41_f32_fast;
+        if (!f32_fast_ || !f32_dpas_ || f32_shadows_ready_ || offload_any()) return;
+        const size_t router = ff::shadow_bytes(kExperts, kEmbd), idx_q = ff::shadow_bytes(kIdxQ, kQLora),
+                     idx_proj = ff::shadow_bytes(kIdxHeads, kEmbd);   // all multiples of 64
+        std::array<size_t, kMaxRanks> need{};
+        for (const Block& b : blocks) need[size_t(b.owner)] += router + (b.topk_source ? idx_q + idx_proj : 0);
+        const double t0 = now_s();
+        size_t total = 0, rejected = 0;
+        try {
+            for (int r = 0; r < n_ranks_; ++r) {
+                const auto& d = devs[size_t(r)];
+                const size_t want = need[size_t(r)] + std::max(reserve_bytes(d), size_t{512} << 20), avail = free_bytes(d);
+                if (avail < want) {
+                    std::fprintf(stderr, "[DeepSeek41] WARN: BF16 matmul shadows SKIPPED: rank %d has %zu MiB free, needs "
+                                 "%zu MiB including reserve\n", r, avail >> 20, want >> 20);
+                    return;
+                }
+            }
+            for (int r = 0; r < n_ranks_; ++r) {
+                const size_t bytes = need[size_t(r)];
+                if (!bytes) continue;
+                auto& q = devs[size_t(r)].q;
+                DenseBuffer buf(sycl::aligned_alloc_device<uint8_t>(64, bytes, q), DenseBufferFree{&q});
+                if (!buf) throw std::bad_alloc();
+                f32_shadow_[size_t(r)] = std::move(buf);
+                f32_shadow_bytes_[size_t(r)] = bytes;
+                total += bytes;
+            }
+            std::array<size_t, kMaxRanks> used{};
+            for (Block& b : blocks) {
+                const size_t r = size_t(b.owner);
+                auto& q = devs[r].q;
+                std::unique_ptr<uint32_t, DenseBufferFree> bad(sycl::malloc_device<uint32_t>(1, q), DenseBufferFree{&q});
+                if (!bad) throw std::bad_alloc();
+                const auto add = [&](const float* w, int N, int K, const uint8_t*& out) {
+                    uint8_t* dst = f32_shadow_[r].get() + used[r];
+                    used[r] += ff::shadow_bytes(N, K);
+                    uint32_t inexact = 0;
+                    q.memset(bad.get(), 0, sizeof(uint32_t));
+                    ff::launch_build_shadow(q, w, dst, N, K, bad.get());
+                    q.memcpy(&inexact, bad.get(), sizeof(uint32_t));
+                    q.wait_and_throw();
+                    if (inexact) ++rejected;   // not BF16 values: this tensor keeps the shipped FP32 path
+                    else out = dst;
+                };
+                add(b.router, kExperts, kEmbd, b.router_bf16);
+                if (!b.topk_source) continue;
+                add(b.idx_q_b, kIdxQ, kQLora, b.idx_q_b_bf16);
+                add(b.idx_proj, kIdxHeads, kEmbd, b.idx_proj_bf16);
+            }
+        } catch (const std::exception& e) {
+            free_f32_shadows();
+            std::fprintf(stderr, "[DeepSeek41] WARN: BF16 matmul shadows SKIPPED: %s\n", e.what());
+            return;
+        }
+        f32_shadows_ready_ = true;
+        std::fprintf(stderr, "[DeepSeek41] BF16 matmul shadows: %.2f MiB on %d cards in %.2f s, %zu tensors kept FP32 "
+                     "(values outside BF16)\n", total / 1048576.0, n_ranks_, now_s() - t0, rejected);
+#endif
+    }
+
     // =================================================================================================================
     // Runtime buffers (count mode with d == nullptr).
     // =================================================================================================================
@@ -3069,6 +3151,7 @@ class DeepSeek41Graph final : public ModelGraph {
                           (size_t{4} << 20);
             }
             if (int(r) == head_rank_ && packed_head_) usm[r] += packed_head_bytes_;
+            usm[r] += f32_shadow_bytes_[r];
             tracked += usm[r];
         }
         if (tracked != total_vram_bytes())
@@ -3134,6 +3217,7 @@ class DeepSeek41Graph final : public ModelGraph {
         if (dspark) dspark->free();   // its exchanges use ep_comm; its buffers live on devs
         dspark.reset();
         for (auto& buffer : readback_host_) buffer.reset();
+        free_f32_shadows();
         ep_comm.reset();
         epn_comm_.reset();
 #if defined(B70_DSV41_HAS_EXPERT_TIER)
@@ -3943,7 +4027,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
-                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d\n",
+                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -3992,7 +4076,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()), int(tier2_slice_par_),
                      int(use_q8p_int8(17)), int(use_moe_int8(17)),
                      int(use_moe_int8(17) && moe_iq2s_int8_xmx_), int(use_q6k5k_int8(17)),
-                     int(use_mla_fast()), int(hc_fast_));
+                     int(use_mla_fast()), int(hc_fast_), int(f32_shadows_ready_));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4353,6 +4437,14 @@ private:
 #else
         return hc_fast_ && M >= int(dsv41_hc_fast::kMinM) && M <= int(dsv41_hc_fast::kMaxM) && balanced_mode_ &&
                fast_hc_ && hc_dpas_mix_ && hc_fuse_post_collapse_ && !offload_any() && verify_rows_ == 0 &&
+               !verify_tree_active_ && !verify_mode_on();
+#endif
+    }
+    bool use_f32_fast() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        return false;
+#else
+        return f32_fast_ && f32_shadows_ready_ && balanced_mode_ && f32_dpas_ && !offload_any() && verify_rows_ == 0 &&
                !verify_tree_active_ && !verify_mode_on();
 #endif
     }
@@ -5208,13 +5300,23 @@ private:
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
         const bool f32_dpas = balanced_mode_ && f32_dpas_;
-        dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora, nullptr, fast_f32_matmul_,
-                                      fast_f32_gemm_, f32_dpas, f32_dpas_slm_);
+        bool q_done = false, proj_done = false;
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        const bool f32_fast = use_f32_fast();
+        q_done = f32_fast && dsv41_f32_fast::try_idx_q_b(q, b.idx_q_b_bf16, rk.qr, rk.iq, M);
+#endif
+        if (!q_done)
+            dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora, nullptr, fast_f32_matmul_,
+                                          fast_f32_gemm_, f32_dpas, f32_dpas_slm_);
         dsv41_attn::rope_last64_inplace_f32(
             q, rk.iq, pos0, (verify_tree_active_ || wide_step_active_) ? rk.tree_pos_dev : nullptr, M, kIdxHeads, kIdxDim, b.ratio, true,
             fast_rope_);
-        dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd, nullptr, fast_f32_matmul_,
-                                      fast_f32_gemm_, f32_dpas, f32_dpas_slm_);
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        proj_done = f32_fast && dsv41_f32_fast::try_idx_proj(q, b.idx_proj_bf16, rk.cur, rk.iw, M);
+#endif
+        if (!proj_done)
+            dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd, nullptr, fast_f32_matmul_,
+                                          fast_f32_gemm_, f32_dpas, f32_dpas_slm_);
         dsv41_attn::scale_f32(q, rk.iw, size_t(M) * kIdxHeads, 1.0f / std::sqrt(float(kIdxDim * kIdxHeads)));
         const bool pick = b.cand_source;
         if (wide_step_active_) {
@@ -6769,8 +6871,13 @@ private:
         Rank& rk = ranks[size_t(b.owner)];
         // FP32 router for every M (llama: ggml_prec_set_acc(logits, GGML_PREC_F32)).
         const double t_rt0 = ep_profile ? now_s() : 0.0;
-        dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd, nullptr,
-                                      fast_f32_matmul_, fast_f32_gemm_, balanced_mode_ && f32_dpas_, f32_dpas_slm_);
+        bool router_done = false;
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        router_done = use_f32_fast() && dsv41_f32_fast::try_router(q, b.router_bf16, rk.cur, rk.router_logits, M);
+#endif
+        if (!router_done)
+            dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd, nullptr,
+                                          fast_f32_matmul_, fast_f32_gemm_, balanced_mode_ && f32_dpas_, f32_dpas_slm_);
         const size_t slots = size_t(M) * kTopK;
         auto* route_ids = reinterpret_cast<int32_t*>(rk.route_packet);
         auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
@@ -8288,6 +8395,8 @@ public:
             }
             throw;
         }
+        if (want_bal) build_f32_shadows();
+        else free_f32_shadows();
         const int prev_mode = speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0);
         const int next_mode = want_speed ? 2 : (want_bal ? 1 : 0);
         const bool changed = (prev_mode != next_mode) ||
@@ -8315,7 +8424,13 @@ public:
                                  mname, double(dspark->effective_p_min()));
             }
         }
-        if (ready_ && changed) log_rank_vram(want_speed ? "mode_speed" : (want_bal ? "mode_balanced" : "mode_lossless"));
+        if (ready_ && changed) {
+            try {
+                log_rank_vram(want_speed ? "mode_speed" : (want_bal ? "mode_balanced" : "mode_lossless"));
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[DeepSeek41] WARN: VRAM log failed after mode switch: %s\n", e.what());
+            }
+        }
         return true;
     }
 
@@ -8566,6 +8681,8 @@ public:
             if (offload_active_ && balanced_mode_ && offload_raw_miss_) mix(0x5241574du);
             k.decode_wire_req ^= h | 1u;
         }
+        // Wave-28I: the router and indexer logits differ in the last bits.
+        if (balanced_mode_ && f32_shadows_ready_) k.decode_wire_req ^= 0x28f32fa5;
         return k;
     }
     int hc_ranks() const noexcept { return n_ranks_; }
@@ -8754,6 +8871,7 @@ public:
         for (const auto& r : ranks) bytes += r.extra_vram;
         if (dspark) bytes += dspark->vram_bytes();
         if (packed_head_) bytes += packed_head_bytes_;
+        for (const size_t b : f32_shadow_bytes_) bytes += b;
         return bytes;
     }
 };

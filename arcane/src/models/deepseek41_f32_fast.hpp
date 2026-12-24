@@ -1,0 +1,243 @@
+#pragma once
+// Wave-28I: DeepSeek-V4.1 FP32 matmuls (router, Lightning indexer query and head weights) from BF16 VNNI shadows.
+//
+// These weights are FP32 in memory but every value is a BF16 value: the indexer tensors are BF16 in the GGUF, and the 40
+// routers of the 1214 release are BF16 values stored as F32. So one BF16 plane is exact. launch_build_shadow checks each
+// value; a tensor that fails keeps the shipped path. The activations are real FP32 and are split into three BF16 parts,
+// x = p0 + p1 + p2, which hold all 24 bits. The shipped DPAS kernel reads FP32 weights, splits both operands into two
+// parts on every call and drops the third (relL2 against FP64 2.5e-6; three parts 1e-7 to 2e-7, the FP32 kernel 3e-7).
+//
+// A work-group shares the split activations in SLM (two banks, one barrier per step of K). Threads may split K as well: the
+// segments meet in SLM at the end, which keeps narrow outputs (N = 32, 384) on many threads.
+//
+// Balanced only. B70_DSV41_F32_FAST=0 allocates nothing and restores the shipped calls.
+#if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
+#include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace b70::dsv41_f32_fast {
+
+namespace es = sycl::ext::intel::esimd;
+namespace esx = sycl::ext::intel::experimental::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
+using bf = sycl::ext::oneapi::bfloat16;
+
+inline size_t shadow_bytes(int N, int K) { return size_t(N) * size_t(K) * sizeof(bf); }
+
+// W is [N][K] FP32, shadow [N / 16 tiles][K / 16][8 pairs][16 columns][2] BF16. Adds to *inexact (device memory) the number
+// of values that BF16 does not hold exactly; the shadow is usable only if that stays zero.
+inline void launch_build_shadow(sycl::queue& q, const float* W, void* shadow, int N, int K, uint32_t* inexact) {
+    auto* dst = static_cast<bf*>(shadow);
+    const size_t k_len = size_t(K);
+    q.submit([&](sycl::handler& h) {
+        auto bad = sycl::reduction(inexact, sycl::plus<uint32_t>());
+        h.parallel_for(sycl::range<1>(size_t(N) * k_len), bad, [=](sycl::id<1> i, auto& sum) {
+            const size_t n = i[0] / k_len, k = i[0] % k_len;
+            const uint32_t bits = sycl::bit_cast<uint32_t>(W[i[0]]);
+            dst[((n / 16) * (k_len / 16) + k / 16) * 256 + ((k % 16) / 2) * 32 + (n % 16) * 2 + k % 2] =
+                sycl::bit_cast<bf>(uint16_t(bits >> 16));
+            sum += uint32_t((bits & 0xffffu) != 0 || (bits & 0x7f800000u) == 0x7f800000u);
+        });
+    });
+}
+
+// A thread owns RB * 8 rows x CB * 16 columns x 1 / S of K; a group has RT row tiles x CT column tiles x S segments.
+// XP: parts of the activation. Two: the products of p0 and of the small parts use separate accumulators. A step is Q * 16
+// of K per segment; the weights of its first Pre blocks are requested before the barrier. L1: keep weights in L1.
+template <int RT_, int RB_, int CT_, int CB_, int S_, int XP_, bool Two_, int Q_ = 2, int Pre_ = 1, bool L1_ = false>
+struct Config {
+    static constexpr int RT = RT_, RB = RB_, CT = CT_, CB = CB_, S = S_, XP = XP_;
+    static constexpr int Q = Q_, Pre = Pre_;
+    static constexpr bool Two = Two_, L1 = L1_;
+    static constexpr int threads = RT * CT * S, rows = RT * RB * 8, cols = CT * CB * 16;
+    static constexpr uint32_t plane = uint32_t(rows) * S * Q * 16 * sizeof(bf);
+    // The segments of phase_tiles output tiles per thread meet in SLM at a time.
+    static constexpr int phase_tiles = RB * CB * threads > 256 ? RB * CB / 2 : RB * CB;
+    static constexpr uint32_t sums = S > 1 ? uint32_t(threads) * phase_tiles * 512 : 0;
+    static constexpr uint32_t slm = 2 * XP * plane > sums ? 2 * XP * plane : sums;
+    static_assert(threads <= 64 && slm <= 128 * 1024);
+};
+
+template <class C>
+struct Kernel {
+    static constexpr int w_len = 256 * C::CB;
+    const bf* W;
+    const float* X;
+    float* Y;
+    size_t M, N, K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr int RB = C::RB, CB = C::CB, S = C::S, Q = C::Q, rows = C::rows;
+        es::slm_init<C::slm>();
+        const uint32_t tid = it.get_local_id(1), s = tid % S, rt = tid / S % C::RT, ct = tid / S / C::RT;
+        const size_t m0 = it.get_group(0) * rows, m = m0 + rt * RB * 8;
+        const size_t n = it.get_group(1) * C::cols + ct * CB * 16;
+        const size_t seg = K / S;
+        const bool live = m < M && n < N;
+        const size_t w_step = 256, w_tile = K / 16 * w_step;
+        const bf* wp = W + n / 16 * w_tile + s * (seg / 16) * w_step;
+
+        es::simd<float, 128 * RB * CB> hi = 0.0f;
+        es::simd<float, C::Two ? 128 * RB * CB : 1> lo = 0.0f;
+        const uint32_t xw = uint32_t(K * sizeof(float) - 1), xh_last = uint32_t(M - 1);
+#pragma unroll 1
+        for (size_t k = 0; k < seg; k += Q * 16) {
+            const uint32_t bank = (k / (Q * 16) & 1) ? C::XP * C::plane : 0;
+            es::simd<bf, w_len> w[C::Pre];
+#pragma unroll
+            for (int b = 0; b < C::Pre; ++b) w[b] = load_w(wp + (k / 16 + b) * w_step, w_tile);
+            // Split 8 rows x 16 columns of X at a time. The 2D load returns zero below row M.
+#pragma unroll 1
+            for (uint32_t u = tid; u < uint32_t(rows / 8 * S * Q); u += C::threads) {
+                const uint32_t r = u % (rows / 8), kb = u / (rows / 8);
+                const uint32_t col = uint32_t(kb / Q * seg + k + kb % Q * 16), row = uint32_t(m0 + r * 8);
+                es::simd<float, 128> x = esx::lsc_load_2d<float, 16, 8, 1, false, false>(
+                    X, xw, xh_last, xw, col, row);
+                const uint32_t at = bank + (kb * rows + r * 8) * 32;
+#pragma unroll
+                for (int p = 0; p < C::XP; ++p) {
+                    const es::simd<bf, 128> part(x);
+                    x -= es::simd<float, 128>(part);
+                    es::slm_block_store<bf, 128>(at + p * C::plane, part);
+                }
+            }
+            es::barrier();  // Also retires the reads of the other bank.
+            if (!live) continue;
+#pragma unroll
+            for (int b = 0; b < Q; ++b) {
+                const uint32_t xa = bank + ((s * Q + b) * rows + rt * RB * 8) * 32;
+                if (b >= C::Pre) w[b % C::Pre] = load_w(wp + (k / 16 + b) * w_step, w_tile);
+                auto wv = w[b % C::Pre].template select<w_len, 1>(0);
+#pragma unroll
+                for (int r = 0; r < RB; ++r)
+#pragma unroll
+                    for (int p = 0; p < C::XP; ++p) {
+                        const es::simd<bf, 128> a = es::slm_block_load<bf, 128>(xa + r * 256 + p * C::plane);
+#pragma unroll
+                        for (int c = 0; c < CB; ++c) {
+                            const int at = (r * CB + c) * 128;
+                            const es::simd<bf, 256> wt = wv.template select<256, 1>(c * 256);
+                            if (C::Two && p > 0) add(lo, at, wt, a);
+                            else add(hi, at, wt, a);
+                        }
+                    }
+            }
+        }
+        if constexpr (C::Two) hi += lo;
+        if constexpr (S == 1) {
+            if (!live) return;
+#pragma unroll
+            for (int j = 0; j < RB * CB; ++j) store(m + j / CB * 8, n + j % CB * 16, hi.template select<128, 1>(j * 128));
+        } else {
+            constexpr int P = C::phase_tiles;
+            constexpr uint32_t bytes = uint32_t(P) * 512;
+#pragma unroll
+            for (int p = 0; p < RB * CB; p += P) {
+                es::barrier();  // The last bank, or the previous phase, is still being read.
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+                    es::slm_block_store<float, 128>(tid * bytes + j * 512, hi.template select<128, 1>((p + j) * 128));
+                es::barrier();
+                if (!live) continue;
+#pragma unroll 1
+                for (uint32_t j = s; j < uint32_t(P); j += S) {
+                    const uint32_t at = (tid - s) * bytes + j * 512, o = p + j;
+                    es::simd<float, 128> sum = es::slm_block_load<float, 128>(at);
+#pragma unroll
+                    for (int t = 1; t < S; ++t) sum += es::slm_block_load<float, 128>(at + t * bytes);
+                    store(m + o / CB * 8, n + o % CB * 16, sum);
+                }
+            }
+        }
+    }
+
+    template <int L>
+    static ESIMD_INLINE void add(es::simd<float, L>& acc, int at, es::simd<bf, 256> w, es::simd<bf, 128> a) {
+        if constexpr (L > 1) {
+            es::simd<float, 128> v = acc.template select<128, 1>(at);
+            v = xmx::dpas<8, 8, float>(v, w, a);
+            acc.template select<128, 1>(at) = v;
+        }
+    }
+
+    // One 16-wide K block of CB column tiles.
+    static ESIMD_INLINE es::simd<bf, w_len> load_w(const bf* wb, size_t w_tile) {
+        constexpr auto props = es::properties{
+            es::alignment<64>, es::cache_hint_L1<C::L1 ? es::cache_hint::cached : es::cache_hint::uncached>,
+            es::cache_hint_L2<es::cache_hint::cached>};
+        es::simd<bf, w_len> w;
+#pragma unroll
+        for (int c = 0; c < C::CB; ++c)
+            w.template select<256, 1>(c * 256) =
+                es::block_load<bf, 256>(wb + c * w_tile, props);
+        return w;
+    }
+
+    ESIMD_INLINE void store(size_t m, size_t n, es::simd<float, 128> v) const {
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+            if (m + r < M)
+                es::block_store<float, 16>(Y + (m + r) * N + n, v.template select<16, 1>(r * 16),
+                                           es::properties{es::alignment<4>});
+    }
+};
+
+template <class C>
+inline bool launch(sycl::queue& q, const void* shadow, const float* X, float* Y, int M, int N, int K) {
+    const auto disjoint = [&](const void* p, size_t bytes) {
+        const uintptr_t y0 = uintptr_t(Y), y1 = y0 + size_t(M) * N * sizeof(float), p0 = uintptr_t(p);
+        return y1 <= p0 || p0 + bytes <= y0;
+    };
+    if (!shadow || !X || !Y || !q.is_in_order() || M < 1 || N < 16 || N % C::cols || K % (16 * C::Q * C::S) || K < 16 ||
+        (uintptr_t(shadow) & 63u) || (uintptr_t(X) & 63u) || (uintptr_t(Y) & 63u) ||
+        !disjoint(shadow, shadow_bytes(N, K)) || !disjoint(X, size_t(M) * K * sizeof(float)))
+        return false;
+    const size_t mg = (size_t(M) + C::rows - 1) / C::rows, ng = (size_t(N) + C::cols - 1) / C::cols;
+    q.parallel_for(sycl::nd_range<2>{{mg, ng * C::threads}, {1, C::threads}},
+                   Kernel<C>{static_cast<const bf*>(shadow), X, Y, size_t(M), size_t(N), size_t(K)});
+    return true;
+}
+
+// Card 4 choices. Widths outside kMinM .. kMaxM were not measured and keep the shipped path. The indexer query keeps two
+// activation parts above M = 128 (the shipped products and error); everything else uses three.
+inline constexpr int kMinM = 13, kMaxM = 512;
+inline constexpr int kExperts = 384, kEmbd = 5120, kIdxQ = 4096, kQLora = 1280, kIdxHeads = 32;
+
+// Each returns false without launching when the width, a buffer's alignment or an overlap does not suit it.
+inline bool try_router(sycl::queue& q, const void* shadow, const float* X, float* Y, int M) {
+    if (M < kMinM || M > kMaxM) return false;
+    const auto go = [&]<class C>(C) { return launch<C>(q, shadow, X, Y, M, kExperts, kEmbd); };
+    if (M <= 32) return go(Config<1, 2, 2, 1, 32, 3, true, 1, 1, false>{});
+    if (M <= 64) return go(Config<2, 2, 1, 2, 16, 3, true, 1, 1, true>{});
+    if (M <= 128) return go(Config<2, 2, 2, 2, 8, 3, true, 2, 1, true>{});
+    if (M <= 256) return go(Config<2, 2, 3, 2, 8, 3, true, 2, 1, true>{});
+    if (M <= 320) return go(Config<2, 4, 4, 1, 8, 3, true, 1, 1, true>{});
+    return go(Config<2, 4, 6, 1, 5, 3, true, 2, 1, true>{});
+}
+
+inline bool try_idx_q_b(sycl::queue& q, const void* shadow, const float* X, float* Y, int M) {
+    if (M < kMinM || M > kMaxM) return false;
+    const auto go = [&]<class C>(C) { return launch<C>(q, shadow, X, Y, M, kIdxQ, kQLora); };
+    if (M <= 32) return go(Config<1, 4, 8, 1, 8, 3, true, 1, 1, false>{});
+    if (M <= 128) return go(Config<2, 2, 8, 2, 2, 3, true, 2, 2, true>{});
+    return go(Config<2, 4, 16, 2, 1, 2, false, 4, 1, true>{});
+}
+
+inline bool try_idx_proj(sycl::queue& q, const void* shadow, const float* X, float* Y, int M) {
+    if (M < kMinM || M > kMaxM) return false;
+    const auto go = [&]<class C>(C) { return launch<C>(q, shadow, X, Y, M, kIdxHeads, kEmbd); };
+    if (M <= 128) return go(Config<1, 1, 1, 1, 32, 3, true, 2, 2, false>{});
+    return go(Config<1, 1, 2, 1, 16, 3, true, 2, 2, false>{});
+}
+
+} // namespace b70::dsv41_f32_fast
+#endif // !B70_XE_LPG && !B70_SHARED_HOST_ONLY
