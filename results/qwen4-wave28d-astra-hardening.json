@@ -1,0 +1,76 @@
+{
+  "wave": "28D",
+  "date_utc": "2026-12-24",
+  "scope": "Codex Astra 6.3 Catch-Up Audit (3ff20da684..5e59139626, 31 files) + Qwen4 P1 Hardening (qwen4_tu.o)",
+  "binary": {
+    "sha256": "5ed2b6f9b7da0f0cc8efa57a7555f6c8370edb81466954e66c677eab5af46994",
+    "baseline_sha256": "f330aaa7314b4f7f81d1ad99cae680e9f44789eca14ecddebd30c3cea916f7d4",
+    "build_s": 846,
+    "tu_rebuilt": "qwen4_tu.o",
+    "tus_reused": "7/8",
+    "size_mib": 220,
+    "toolchain": "NEO 26.44.40734.8 + IGC 2.43.9",
+    "ze_info": {
+      "images": 62,
+      "kernels": 5219,
+      "kernels_delta": 0,
+      "spills": 6,
+      "spills_delta": 0,
+      "private_kernels": 21,
+      "private_kernels_delta": 0,
+      "thread_buffer_kernels": 33,
+      "thread_buffer_kernels_delta": 0,
+      "new_or_changed": []
+    }
+  },
+  "catchup_audit_3ff20da684_to_5e59139626": {
+    "slice1_dsv41_muse_ink": { "effort": "high", "p0": 0, "p1": 0, "p2": 3, "note": "3 DeepSeek P2s queued for Wave-28E" },
+    "slice2_qwen4_pf_attn": { "effort": "xhigh", "p0": 0, "p1": 3, "p2": 4, "note": "All 3 P1s + P2 #5 fixed in Wave-28D" },
+    "slice3_qwen4_moe_wide": { "effort": "xhigh", "p0": 0, "p1": 1, "p2": 3, "note": "P1 + P2 #3 fixed in Wave-28D" }
+  },
+  "fixes": [
+    "P1 qwen4_gdn_prefill_fast.hpp: uniform interval loop with converged ESIMD barriers outside role branches",
+    "P1 qwen4_qsa_sparse_q8.hpp: mask invalid V rows and scales with v.valid before reductions and DPAS",
+    "P1 qwen4_hc_int8_prefill_fast.hpp, qwen4_hc_swap_fast.hpp, qwen4_hc_res_fp16.hpp, qwen4_prefill_fusion_fast.hpp, qwen4_qsa_dense_int8.hpp: explicit es::alignment<4> / es::alignment<8> on sub-16B stores",
+    "P1 qwen4_wide_verify_fast.hpp: single unconditional work-group barrier in SplitK before inactive-thread return",
+    "P2 qwen4_wide_verify_p3.hpp: construct Q8 scale pointer d strictly inside if constexpr (GU)",
+    "P2 qwen4_graph.hpp, qwen4_qsa_sparse_q8.hpp, qwen4_qsa_sparse_int8.hpp: enforce B70_QSA_SPARSE_Q8_FAST=0 and B70_XMX_SPARSE_ATTN/PREFILL=0 precedence"
+  ],
+  "verification": {
+    "syntax_bmg_rc": 0,
+    "syntax_xelpg_rc": 0,
+    "carbon_pro_audit": "GO (0 P0, 0 P1, 3 minor P2 notes)",
+    "live_card0_level_zero_2": {
+      "xebit4": {
+        "lossless_parity_exact": true,
+        "bal_qsa_on_p4096_ms": 450.43,
+        "bal_qsa_on_p4096_tps": 9081,
+        "bal_qsa_on_dec128_tps": 218.6,
+        "bal_qsa_off_p4096_ms": 726.92,
+        "bal_qsa_off_p4096_tps": 5630,
+        "bal_qsa_off_dec128_tps": 219.5
+      },
+      "ud_q4_k_xl": {
+        "lossless_parity_exact": true,
+        "bal_qsa_on_p4096_ms": 382.86,
+        "bal_qsa_on_p4096_tps": 10680,
+        "bal_qsa_on_dec128_tps": 186.6,
+        "bal_qsa_off_p4096_ms": 799.36,
+        "bal_qsa_off_p4096_tps": 5120,
+        "bal_qsa_off_dec128_tps": 190.0
+      },
+      "xebit4_1x1_s8_balanced_q8kv": {
+        "prompt_tokens": 975,
+        "concurrency": 8,
+        "completed": "8/8",
+        "out_tps": 234.9,
+        "steady_tps": 281.9,
+        "prefill_tps": 4602.3,
+        "ttft_p50_ms": 1191,
+        "errors": 0,
+        "faults": 0
+      },
+      "total_new_gpu_faults": 0
+    }
+  }
+}

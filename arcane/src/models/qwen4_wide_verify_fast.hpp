@@ -68,15 +68,7 @@ struct SplitK : Grf128 {
     SplitK(const uint8_t* w, const uint16_t* d, const float* x, float* y, float* inj, int n, int k, int m)
         : W(w), D(d), X(x), Y(y), inject(inj), N(n), K(k), M(m) {}
 
-    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-        es::slm_init<T * KS * SLOT>();
-        const int lid = static_cast<int>(it.get_local_id(1)), ks = lid % KS;
-        const int r = (static_cast<int>(it.get_group(1)) * T + lid / KS) * NR, own = static_cast<int>(it.get_group(0)) * MR;
-        const int m0 = own + MR <= M ? own : M - MR;   // a short last tile reruns rows of its neighbour
-        if (r >= N) {
-            es::barrier();
-            return;
-        }
+    SYCL_ESIMD_FUNCTION void store_partial(int lid, int ks, int r, int m0) const {
         const int nb = K / 32, per = nb / KS, b1 = ks * per + per;
         const uint8_t* w = W + static_cast<size_t>(r) * static_cast<size_t>(K);
         const uint16_t* d = D + static_cast<size_t>(r) * static_cast<size_t>(nb);
@@ -122,8 +114,16 @@ struct SplitK : Grf128 {
                 part[m * NR + n] = es::reduce<float>(a, std::plus<>{});
             }
         es::slm_block_store<float, NR * MR>(static_cast<uint32_t>(lid) * SLOT, part);
-        es::barrier();
-        if (ks != 0) return;
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<T * KS * SLOT>();
+        const int lid = static_cast<int>(it.get_local_id(1)), ks = lid % KS;
+        const int r = (static_cast<int>(it.get_group(1)) * T + lid / KS) * NR, own = static_cast<int>(it.get_group(0)) * MR;
+        const int m0 = own + MR <= M ? own : M - MR;   // a short last tile reruns rows of its neighbour
+        if (r < N) store_partial(lid, ks, r, m0);
+        es::barrier();  // The last group may have unused weight tiles.
+        if (r >= N || ks != 0) return;
         es::simd<float, NR * MR> y = es::slm_block_load<float, NR * MR>(static_cast<uint32_t>(lid) * SLOT);
 #pragma unroll
         for (int t = 1; t < KS; ++t) y += es::slm_block_load<float, NR * MR>(static_cast<uint32_t>(lid + t) * SLOT);

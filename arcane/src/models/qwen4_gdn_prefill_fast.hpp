@@ -345,19 +345,16 @@ struct Kernel {
     // Prep of chunk c: Gram blocks in interval c - 2 (kept in registers), decays and solve in c - 1.
     // Roles: {K K^T, Q K^T} x {diagonal blocks, off-diagonal block}; two threads per role alternate chunks.
     template <bool kSolve, bool kOff>
-    SYCL_ESIMD_FUNCTION void prep(int lane, int nc, int h) const {
-        es::simd<float, 256> g0, g1;
-        int left = nc + kLead;
-        warm(lane, h); warm(lane + 2, h);
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) if (i <= lane) { es::barrier(); --left; }
-        #pragma unroll 1
-        for (int c = lane; c < nc; c += 2) {
+    SYCL_ESIMD_FUNCTION void prep(int c, bool start, int h, es::simd<float, 256>& g0,
+                                 es::simd<float, 256>& g1, es::simd<float, 128>& gates) const {
+        if (start) {
             warm(c + 4, h);
-            es::simd<float, 32> e = column(a.g, c, h), bt;
-            if constexpr (kSolve) bt = column(a.beta, c, h);
+            gates.template select<32, 1>(0) = column(a.g, c, h);
+            if constexpr (kSolve) gates.template select<32, 1>(32) = column(a.beta, c, h);
             gram<kSolve, kOff>(c, g0, g1);
-            es::barrier();
+        } else {
+            es::simd<float, 32> e = gates.template select<32, 1>(0), bt;
+            if constexpr (kSolve) bt = gates.template select<32, 1>(32);
             f16v d0, d1;
             e = exp32(e);
             decay<!kSolve, kOff>(e, g0, g1, d0, d1);
@@ -385,11 +382,7 @@ struct Kernel {
             }
             if constexpr (kOff) store_t(s + (kSolve ? kM10 : kP10), g0);
             else { store_t(s + (kSolve ? kN0 : kP0), g0); store_t(s + (kSolve ? kN1 : kP1), g1); }
-            es::barrier();
-            left -= 2;
         }
-        #pragma unroll 1
-        while (left-- > 0) es::barrier();
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
@@ -401,26 +394,55 @@ struct Kernel {
         const Surf Qs{a.Q + size_t(hk) * 128, unsigned(a.M) - 1u, unsigned(a.H_k) * (kWio + 1u) - 1u};
         const Surf Vs{a.V + size_t(h) * 128, unsigned(a.M) - 1u, unsigned(a.H_v) * (kWio + 1u) - 1u};
         const int nc = (a.M + kChunk - 1) / kChunk;
-        // Interval n = -kLead .. nc (the last only stores), one barrier between them.
+        const int row = tid * 4, b = tid - kBlocks;
+        // Mutually exclusive roles share the loop-carried registers: state/V or Gram blocks/gates.
+        es::simd<float, 256> st[2];
+        es::simd<float, 128> v;
         if (tid < kBlocks) {
-            const int row = tid * 4;
             const float* sin = a.state + size_t(h) * 16384;
-            es::simd<float, 512> st;
             #pragma unroll
             for (int k = 0; k < 8; ++k)
-                st.template select<64, 1>(k * 64) = esx::lsc_load_2d<float, 16, 4>(sin, kW, 127u, kW, k * 16, row);
-            #pragma unroll
-            for (int i = 0; i < kLead; ++i) es::barrier();
-            es::simd<float, 128> v = load_v(Vs, row, 0);   // [4 rows][32 t], always one chunk ahead
+                st[k / 4].template select<64, 1>((k % 4) * 64) = esx::lsc_load_2d<float, 16, 4>(sin, kW, 127u, kW, k * 16, row);
+        } else if (tid < kBlocks + kBuild) {
             #pragma unroll 1
-            for (int c = 0; c < nc; ++c) {
+            for (int c = 0; c < kPf && c < nc; ++c) { fetch<kU>(b, c, Ks); fetch<kU>(b, c, Qs); }
+        } else {
+            warm(tid & 1, h); warm((tid & 1) + 2, h);
+        }
+
+        // All threads advance together, including idle prep lanes during fill and drain.
+        #pragma unroll 1
+        for (int n = -kLead; n < nc; ++n) {
+            if (tid >= kBlocks + kBuild) {
+                // One lane starts chunk n+2 as its partner finishes chunk n+1.
+                const bool start = ((n + 2) & 1) == (tid & 1);
+                const int c = n + (start ? 2 : 1);
+                if (c >= 0 && c < nc) {
+                    const int role = (tid - kBlocks - kBuild) >> 1;
+                    if (role == 0) prep<true, false>(c, start, h, st[0], st[1], v);
+                    else if (role == 1) prep<true, true>(c, start, h, st[0], st[1], v);
+                    else if (role == 2) prep<false, false>(c, start, h, st[0], st[1], v);
+                    else prep<false, true>(c, start, h, st[0], st[1], v);
+                }
+            } else if (tid >= kBlocks) {
+                const int kq = n + kLead + kPf, pfv = n + 2 + kPfV, near = n + kLead + 1;
+                if (kq < nc) { fetch<kU>(b, kq, Ks); fetch<kU>(b, kq, Qs); }
+                if (pfv >= 0 && pfv < nc) fetch<kU>(b, pfv, Vs);
+                if (near < nc) { fetch<kC>(b, near, Ks); fetch<kC>(b, near, Qs); }
+                if (n + 2 >= 0 && n + 2 < nc) fetch<kC>(b, n + 2, Vs);
+                if (n + 1 >= 0 && n + 1 < nc) retile(b, n + 1);
+                if (n + kLead < nc) build(b, n + kLead, Ks, Qs);
+                if (n >= 1) flush(b, n - 1, h, Vs);
+            } else if (n >= 0) {
+                const int c = n;
+                if (c == 0) v = load_v(Vs, row, 0);
                 const uint32_t s = uint32_t(c & 1) * kSlot;
                 es::simd<float, 32> gam = es::slm_block_load<float, 32>(s + kGam);
                 es::simd<float, 32> bt = es::slm_block_load<float, 32>(s + kBeta);
                 es::simd<float, 64> y0 = 0.f, y1 = 0.f, o0 = 0.f, o1 = 0.f;
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    const es::simd<hf, 64> x = es::simd<float, 64>(st.template select<64, 1>(k * 64));
+                    const es::simd<hf, 64> x = es::simd<float, 64>(st[k / 4].template select<64, 1>((k % 4) * 64));
                     const uint32_t at = tiles(c) + uint32_t(k) * 1024u;
                     y0 = dpas<4>(y0, tile(at + kKT), x);
                     y1 = dpas<4>(y1, tile(at + kKT + kTile), x);
@@ -459,39 +481,21 @@ struct Kernel {
                 const es::simd<hf, 64> z0 = y0, z1 = y1;
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    es::simd<float, 64> t = st.template select<64, 1>(k * 64) * gl;
+                    es::simd<float, 64> t = st[k / 4].template select<64, 1>((k % 4) * 64) * gl;
                     t = dpas<4>(t, tile(s + uint32_t(k) * 1024u + kKD), z0);
                     t = dpas<4>(t, tile(s + uint32_t(k) * 1024u + kKD + kTile), z1);
-                    st.template select<64, 1>(k * 64) = t;
+                    st[k / 4].template select<64, 1>((k % 4) * 64) = t;
                 }
-                es::barrier();
             }
+            es::barrier();
+        }
+        if (tid < kBlocks) {
             float* sout = a.dst + size_t(h) * 16384;
             #pragma unroll
             for (int k = 0; k < 8; ++k)
-                esx::lsc_store_2d<float, 16, 4>(sout, kW, 127u, kW, k * 16, row, st.template select<64, 1>(k * 64).read());
+                esx::lsc_store_2d<float, 16, 4>(sout, kW, 127u, kW, k * 16, row, st[k / 4].template select<64, 1>((k % 4) * 64).read());
         } else if (tid < kBlocks + kBuild) {
-            const int b = tid - kBlocks;
-            #pragma unroll 1
-            for (int c = 0; c < kPf && c < nc; ++c) { fetch<kU>(b, c, Ks); fetch<kU>(b, c, Qs); }
-            #pragma unroll 1
-            for (int n = -kLead; n <= nc; ++n) {
-                const int kq = n + kLead + kPf, v = n + 2 + kPfV, near = n + kLead + 1;
-                if (kq < nc) { fetch<kU>(b, kq, Ks); fetch<kU>(b, kq, Qs); }
-                if (v >= 0 && v < nc) fetch<kU>(b, v, Vs);
-                if (near < nc) { fetch<kC>(b, near, Ks); fetch<kC>(b, near, Qs); }
-                if (n + 2 >= 0 && n + 2 < nc) fetch<kC>(b, n + 2, Vs);
-                if (n + 1 >= 0 && n + 1 < nc) retile(b, n + 1);
-                if (n + kLead < nc) build(b, n + kLead, Ks, Qs);
-                if (n >= 1) flush(b, n - 1, h, Vs);
-                if (n < nc) es::barrier();
-            }
-        } else {
-            const int role = (tid - kBlocks - kBuild) >> 1;
-            if (role == 0) prep<true, false>(tid & 1, nc, h);
-            else if (role == 1) prep<true, true>(tid & 1, nc, h);
-            else if (role == 2) prep<false, false>(tid & 1, nc, h);
-            else prep<false, true>(tid & 1, nc, h);
+            flush(b, nc - 1, h, Vs);
         }
     }
     // 16 threads: 128 dims in 8 columns of 64 B, two 16-row halves.

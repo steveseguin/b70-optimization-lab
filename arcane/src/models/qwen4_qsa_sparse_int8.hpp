@@ -10,7 +10,7 @@
 // Two barriers per chunk instead of three: a thread normalizes its keys to its own maximum and publishes that maximum
 // with the weights. Pool block rows and valid masks are computed once per chunk.
 // Lossy vs Wave-26E at the 1e-4 level (16-bit codes). A head whose query holds NaN/Inf returns zeros, as Wave-26E does.
-// B70_QSA_SPARSE_Q8_INT8=0 restores Wave-26E. The caller never uses it in Lossless, tree, wide or with the FP16 cache.
+// B70_QSA_SPARSE_Q8_INT8=0 selects Wave-26E when B70_QSA_SPARSE_Q8_FAST is enabled. Never used in Lossless, tree, wide or FP16 KV.
 #include "device.hpp"
 #include "platform.hpp"
 #include <cstdint>
@@ -327,7 +327,7 @@ inline void launch(sycl::queue& q, const Args& a) {
 #endif
 
 inline bool enabled() {
-    static const bool on = env_flag("B70_QSA_SPARSE_Q8_INT8", true);
+    static const bool on = env_flag("B70_QSA_SPARSE_Q8_FAST", true) && env_flag("B70_QSA_SPARSE_Q8_INT8", true);
     return on;
 }
 

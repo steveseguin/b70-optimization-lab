@@ -144,7 +144,7 @@ struct CombineNormPackedKernel {
             n = es::min<float>(es::max<float>(es::rnde<float>(es::simd<float, kCols>(n * mul)), -127.0f), 127.0f);
             es::block_store<int8_t, kCols>(xn.x + static_cast<size_t>(m) * kXnK + s * kE + c, es::simd<int8_t, kCols>(n), al);
             es::block_store<float, 1>(xn.scale + static_cast<size_t>(m) * int8::kXnGroups + s * kTeam + t,
-                                      es::simd<float, 1>(nan ? sycl::bit_cast<float>(int8::kNanBits) : mag * (1.0f / 127.0f)));
+                                      es::simd<float, 1>(nan ? sycl::bit_cast<float>(int8::kNanBits) : mag * (1.0f / 127.0f)), es::properties{es::alignment<4>});
         }
     }
 };

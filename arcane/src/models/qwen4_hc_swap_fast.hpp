@@ -80,7 +80,7 @@ SYCL_ESIMD_FUNCTION inline void round_lo_row(const LoRows& lo, int m, es::simd<f
     for (int g = 0; g < kLoGroups; ++g) {
         es::simd<float, 1> f = s.template select<1, 1>(g ? g - 1 : kLoGroups - 1);
         if (g) f = f / es::simd<float, 1>(s.template select<1, 1>(g));
-        es::block_store<float, 1>(lo.mul + static_cast<size_t>(g) * lo.rows + m, f);
+        es::block_store<float, 1>(lo.mul + static_cast<size_t>(g) * lo.rows + m, f, es::properties{es::alignment<4>});
     }
 }
 

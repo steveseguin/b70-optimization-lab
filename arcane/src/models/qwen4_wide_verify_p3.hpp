@@ -169,7 +169,6 @@ struct Split8 : Grf128 {
         const int own = static_cast<int>(it.get_group(0)) * MR, m0 = own + MR <= M ? own : M - MR;   // a short last tile reruns rows
         const unsigned p = K * 4u - 1u, xh = static_cast<unsigned>(M) - 1u;
         const uint8_t* wr = w + static_cast<size_t>(r) * (GU ? K : 2 * K);
-        const auto* d = reinterpret_cast<const uint16_t*>(w + size_t(1024) * K) + static_cast<size_t>(r) * (K / 32);
         const int k0 = ks * 256;
         es::simd<float, MR * 16> acc[NR * L], xf[WIN];   // [8 rows][16 columns]
 #pragma unroll
@@ -185,6 +184,7 @@ struct Split8 : Grf128 {
             for (int n = 0; n < NR; ++n) {
                 qw[n] = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(wr + static_cast<size_t>(n) * (GU ? K : 2 * K) + (GU ? k0 : 2 * k0) + s * 128), al);
                 if constexpr (GU) {
+                    const auto* d = reinterpret_cast<const uint16_t*>(w + size_t(1024) * K) + static_cast<size_t>(r) * (K / 32);
                     es::simd<uint32_t, 2> u = es::block_load<uint32_t, 2>(reinterpret_cast<const uint32_t*>(d + n * (K / 32) + k0 / 32 + s * 4), es::properties{es::alignment<4>});
                     df[n] = es::simd<hf, 4>(u.template bit_cast_view<hf>());
                 }

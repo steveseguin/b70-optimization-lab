@@ -269,8 +269,8 @@ struct Kernel {
                 }
                 es::slm_block_store<hf, 32>(weights + uint32_t(slice) * 64, w[0]);
                 es::slm_block_store<hf, 32>(weights + 256 + uint32_t(slice) * 64, w[1]);
-                es::slm_block_store<float, 2>(info + uint32_t(slice) * 8, alpha);
-                es::slm_block_store<float, 2>(info + 32 + uint32_t(slice) * 8, sum);
+                es::slm_block_store<float, 2>(info + uint32_t(slice) * 8, alpha, es::properties{es::alignment<8>});
+                es::slm_block_store<float, 2>(info + 32 + uint32_t(slice) * 8, sum, es::properties{es::alignment<8>});
             }
             if (block == 0) es::slm_scalar_store<float>(kUnits + uint32_t(tile) * 4, stage_v(k0, kvh, tile));
             if (block == kBlocks - 1 && k0 + kChunk < n_keys) stage_k(k0 + kChunk, kvh, tile);

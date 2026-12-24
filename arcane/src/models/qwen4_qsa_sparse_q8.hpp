@@ -13,8 +13,8 @@
 //
 // Cache layout (launch_kv_write_q8), kv_dim = n_kv_heads * 256: element (t, kvh, d) at q8[t * kv_dim + kvh * 256 + d],
 // its scale at sc[t * kv_dim / 32 + kvh * 8 + d / 32].
-// B70_QSA_SPARSE_Q8_FAST=0 restores the legacy kernel. The same kernel reads the FP16 cache (default since
-// Wave-26F, B70_QSA_SPARSE_F16_FAST=0 restores the legacy kernel). The caller never uses it in Lossless, tree or wide.
+// B70_QSA_SPARSE_Q8_FAST=0 disables both Q8 fast paths. For FP16, B70_QSA_SPARSE_F16_FAST also requires
+// B70_XMX_SPARSE_ATTN (defaults to B70_XMX_PREFILL). The caller never uses it in Lossless, tree or wide.
 #include "device.hpp"
 #include "platform.hpp"
 #include <cstdint>
@@ -133,6 +133,16 @@ struct Kernel {
             t.v.template select<4 * kCols, 1>(i * 4 * kCols) =
                 esx::lsc_load_2d<Elem, kCols, 4, 1, false, false, esx::cache_hint::uncached, esx::cache_hint::cached>(
                     static_cast<const Elem*>(src), pitch, height, pitch, kvh * kHD + slice * kDims + d0, int(t.y[i]));
+    }
+
+    ESIMD_INLINE void load_v(int kvh, int slice, int d0, Tile& v) const SYCL_ESIMD_FUNCTION {
+        load(a.v, kvh, slice, d0, v);
+        // A partial pool can read future rows. Zero their bits before DPAS (0 * Inf is NaN).
+        if (v.valid != 0xffffu) {
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                if (!(v.valid & (1u << i))) v.v.template select<kCols, 1>(i * kCols) = Elem(0);
+        }
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
@@ -279,7 +289,7 @@ struct Kernel {
             for (int t = 0; t < nt; ++t) {
                 Tile v;
                 open(a.v_sc, tb, c + t * 4, n_sel, n_blk, nv, tail, kvh, slice, v);
-                if constexpr (Q8_KV) load(a.v, kvh, slice, 0, v);
+                if constexpr (Q8_KV) load_v(kvh, slice, 0, v);
                 es::simd<float, 64> w0 = es::slm_block_load<float, 64>(kW + uint32_t(t) * 512u);
                 es::simd<float, 64> w1 = es::slm_block_load<float, 64>(kW + uint32_t(t) * 512u + 256u);
 #pragma unroll
@@ -289,7 +299,8 @@ struct Kernel {
                     float undo_scale = 1.0f;
                     if constexpr (Q8_KV) {
                         const es::simd<hf, 16> sh = v.s.template select<16, 2>(b);
-                        const es::simd<float, 16> shf = sh;
+                        es::simd<float, 16> shf = sh;
+                        shf.merge(0.0f, !es::unpack_mask<16>(v.valid));  // Only attended keys set the FP16 scale.
                         const float smax = es::hmax<float>(es::abs(shf));
                         if (smax > 0.0f && smax <= 65504.0f && (smax > kVFastMax || smax < kVFastMin)) {
                             // Keep weight * scale out of FP16 overflow (>= 1024.0h) and deep subnormals (tiny V).
@@ -300,7 +311,7 @@ struct Kernel {
                             sf *= shf;
                         }
                     } else {
-                        load(a.v, kvh, slice, b * 32, v);
+                        load_v(kvh, slice, b * 32, v);
                     }
                     es::simd<hf, 128> p;
 #pragma unroll
@@ -363,7 +374,9 @@ inline void launch(sycl::queue& q, const Args& a) {
 
 template <bool Q8_KV>
 inline bool enabled() {
-    static const bool on = Q8_KV ? env_flag("B70_QSA_SPARSE_Q8_FAST", true) : env_flag("B70_QSA_SPARSE_F16_FAST", true);
+    static const bool on = Q8_KV ? env_flag("B70_QSA_SPARSE_Q8_FAST", true)
+                                 : env_flag("B70_QSA_SPARSE_F16_FAST", true) &&
+                                   env_flag("B70_XMX_SPARSE_ATTN", env_flag("B70_XMX_PREFILL", true));
     return on;
 }
 

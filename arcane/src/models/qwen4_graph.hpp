@@ -8324,7 +8324,7 @@ private:
                            qwen4_qsa_q8::try_launch<false>(q, {rk.d_q, k_f16, nullptr, v_f16, nullptr, rk.d_top_blocks,
                                                                rk.d_attn, M, pos0, n_top_pool, h_loc, kv_loc, attn_scale},
                                                            cfg.head_dim, kpool)) {
-                    // Wave-26F: on by default (B70_QSA_SPARSE_F16_FAST=0 restores the kernel below).
+                    // Wave-26F: B70_QSA_SPARSE_F16_FAST also honors the legacy sparse XMX switch and its prefill fallback.
                 } else if (do_sparse) {
                     launch_qsa_sparse_attn_256<false>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
                                                       rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
@@ -8370,7 +8370,7 @@ private:
                            qwen4_qsa_int8::try_launch(q, {rk.d_q, k_q8, k_sc, v_q8, v_sc, rk.d_top_blocks, rk.d_attn,
                                                           M, pos0, n_top_pool, h_loc, kv_loc, attn_scale},
                                                       cfg.head_dim, kpool)) {
-                    // Wave-26P: INT8 XMX Q8_0 sparse prefill (B70_QSA_SPARSE_Q8_INT8=0 restores Wave-26E FP16).
+                    // Wave-26P: B70_QSA_SPARSE_Q8_FAST gates both variants. B70_QSA_SPARSE_Q8_INT8=0 alone selects Wave-26E.
                 } else if (do_sparse && quality_mode != QualityMode::Lossless &&
                            qwen4_qsa_q8::try_launch<true>(q, {rk.d_q, k_q8, k_sc, v_q8, v_sc, rk.d_top_blocks, rk.d_attn,
                                                               M, pos0, n_top_pool, h_loc, kv_loc, attn_scale},

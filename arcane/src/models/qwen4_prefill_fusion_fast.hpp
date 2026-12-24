@@ -309,14 +309,15 @@ struct Router {
             es::block_store<float, 8>(ow, pw);
         } else {
             static_assert(TOPK == 6);
-            es::block_store<int32_t, 4>(oi, es::simd<int32_t, 4>(pe.template select<4, 1>(0)));
-            es::block_store<int32_t, 2>(oi + 4, es::simd<int32_t, 2>(pe.template select<2, 1>(4)));
-            es::block_store<float, 4>(ow, es::simd<float, 4>(pw.template select<4, 1>(0)));
-            es::block_store<float, 2>(ow + 4, es::simd<float, 2>(pw.template select<2, 1>(4)));
+            constexpr auto al8 = es::properties{es::alignment<8>};  // 24-byte row stride
+            es::block_store<int32_t, 4>(oi, es::simd<int32_t, 4>(pe.template select<4, 1>(0)), al8);
+            es::block_store<int32_t, 2>(oi + 4, es::simd<int32_t, 2>(pe.template select<2, 1>(4)), al8);
+            es::block_store<float, 4>(ow, es::simd<float, 4>(pw.template select<4, 1>(0)), al8);
+            es::block_store<float, 2>(ow + 4, es::simd<float, 2>(pw.template select<2, 1>(4)), al8);
         }
         if (w_gate) {
             const float d = es::reduce<float>(es::slm_block_load<float, PER_ROW>(SIG + static_cast<uint32_t>(r * PER_ROW * 4)), std::plus<>{});
-            es::block_store<float, 1>(sig + m, es::simd<float, 1>(1.0f / (1.0f + es::exp(es::simd<float, 1>(-d)))));
+            es::block_store<float, 1>(sig + m, es::simd<float, 1>(1.0f / (1.0f + es::exp(es::simd<float, 1>(-d)))), es::properties{es::alignment<4>});
         }
     }
 };
