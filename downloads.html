@@ -714,8 +714,8 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
             <img src="docs/assets/arcane-six-b70-code-swarm-selected.svg" width="1600" height="1165" alt="Six-card Intel Arc Pro B70 aggregate decode and prompt-processing throughput across Qwen4, Inkling-2-Mini and DeepSeek-V4.1-Flash-1214" loading="lazy" decoding="async">
           </a>
           <figcaption>
-            Qwen4 reached 2,637.2 tok/s aggregate output in Wave 25K: Balanced, 32 slots per replica, shared 2K prompts, 192 concurrent requests on six B70s. The chart shows selected measurements from different workloads and modes, not a matched speedup.
-            <a href="results/code-swarm-wave25k.json">Code-swarm data →</a>
+            On six B70s, Qwen4 XeBit4 reached 2,637.2 tok/s output (Wave 25K, 2K shared, C=192) and 37,774 uncached / 119,663 shared-prefix prefill tok/s (Waves 26Z–27A). UD-Q4_K_XL hit 1,903.0 output / 105,028 prefill (Wave 26Z). Independent s8+DFlash-2 hit 1,351.5–1,376.1 tok/s (Wave 27C). Bars span different workloads and modes, not a matched speedup.
+            <a href="results/code-swarm-wave27c.md">Latest code-swarm report →</a>
           </figcaption>
         </figure>
         <figure>
@@ -724,7 +724,7 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
             <img src="docs/assets/arcane-v2.4-b70-single-decode-prefill-chart.png" width="3000" height="2736" alt="Single-user decode and uncached prompt-processing rates across Qwen4, Inkling-2-Mini, Muse Glimmer 1.5, Gemma 4, Qwen3.8, DeepSeek-V4.1-Flash-1214 and Ternary-Bonsai-2.5" loading="lazy" decoding="async">
           </a>
           <figcaption>
-            Compare single-stream decode (up to 473.1 Lossless / 574.0 Speed) and uncached prompt processing (up to 6,804 tok/s at P2048) across 1× to 6× B70 setups.
+            Chart shows single-stream decode (up to 473.1 Lossless / 574.0 Speed) and earlier prefill across 1×–6× B70s. Newer 1× runs reached 13,104 tok/s (XeBit4) / 10,861 tok/s (UD-Q4_K_XL) uncached P4096 prefill (Wave 26Z) and 509.0 tok/s c=8 wide DFlash-2 decode (Wave 27C).
             <a href="#lab-results">Lab measurements →</a>
           </figcaption>
         </figure>
@@ -787,6 +787,20 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
           </tr>
         </thead>
         <tbody>
+          <tr>
+            <th scope="row">Qwen4-35B-A3B<br><small>XeBit4 · Waves 26Z–27C</small></th>
+            <td>1× &amp; 6×1</td>
+            <td><strong>13,103.9 tok/s</strong> (1× P4096 Spd)<br><strong>119,663 tok/s</strong> (6×1 8K shared)</td>
+            <td><strong>398.3 tok/s</strong> (1× c=8 f16)<br><strong>2,112.9 tok/s</strong> (6×1 8K shared)<br><strong>1,351.5 tok/s</strong> (6×1 s8+DF2)</td>
+            <td>Balanced / Speed <a href="results/code-swarm-wave26z.json">W26Z</a>, <a href="results/code-swarm-wave27a.json">W27A</a> &amp; <a href="results/code-swarm-wave27c.json">W27C</a>. 1× P4096 Bal 12,543.2; 6×1 uncached 37,774.3 tok/s.</td>
+          </tr>
+          <tr>
+            <th scope="row">Qwen4-35B-A3B<br><small>UD-Q4_K_XL · Waves 26Z–27C</small></th>
+            <td>1× &amp; 6×1</td>
+            <td><strong>10,861.1 tok/s</strong> (1× P4096 Spd)<br><strong>105,028 tok/s</strong> (6×1 8K shared)</td>
+            <td><strong>509.0 tok/s</strong> (1× c=8 q8_0)<br><strong>1,903.0 tok/s</strong> (6×1 8K shared)<br><strong>1,376.1 tok/s</strong> (6×1 s8+DF2)</td>
+            <td>Balanced / Speed <a href="results/code-swarm-wave26z.json">W26Z</a> &amp; <a href="results/code-swarm-wave27c.json">W27C</a>. 1× P4096 Bal 10,045.2; 6×1 uncached 33,046.8 tok/s.</td>
+          </tr>
           <tr>
             <th scope="row">Qwen4-35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
             <td>2×</td>
