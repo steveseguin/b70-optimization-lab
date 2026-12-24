@@ -23,6 +23,10 @@
 // Wave-28P, wide steps: the attention reads the rings in place (WideDirectKernel), so 8 MiB of window copies per layer and
 // three of five launches go away. Equal bits; B70_DSV41_MLA_PREFETCH=0 restores the staged launches. Prefill is unchanged:
 // prefetch, cache hints, gather, a register tile mask and two barriers a tile instead of three all lost there (0.84-0.99x).
+//
+// Wave-28Q, prefill of 32 rows and more (use_h64): RaggedH64Kernel, equal bits. B70_DSV41_MLA_RAGGED_H64=0 restores
+// RaggedPrefillKernel everywhere. 16 heads x 32 dims per
+// thread (another sum order) was no faster at the same tile count, and a fourth barrier per step cost about 10%.
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "xe2_dsv41_wide_attn.hpp"
 #include "deepseek41_q8p_int8_fast.hpp"
@@ -53,6 +57,13 @@ constexpr int blocks_for(int M) {
 constexpr int block_begin(int M, int blocks, int b) { return int(int64_t(M) * b / blocks); }
 static_assert(blocks_for(17) == 17 && blocks_for(275) == 32 && blocks_for(512) == 32 && blocks_for(513) == 64);
 static_assert(block_begin(513, 64, 64) == 513 && block_begin(275, 32, 1) == 8);
+
+// Where RaggedH64Kernel beats RaggedPrefillKernel (cold L2). Below 32 rows it leaves cores idle; a lone row past a whole
+// round of 32 loses at 33 and 65; with few compressed keys the setup of a query needs 256 rows to pay off.
+constexpr bool use_h64(int M, int selected) {
+    return M >= 256 || (M >= 32 && selected >= 256 && (M % kWaveBlocks != 1 || M > 96));
+}
+static_assert(!use_h64(31, 512) && use_h64(32, 512) && !use_h64(33, 512) && !use_h64(65, 512) && use_h64(274, 0));
 
 // The INT8 wo_a input at the front of the [M, 32768] FP32 attention buffer, a quarter of it (rows_bytes(M, 4096, 8)).
 inline dsv41_q8p_int8::Rows woa_rows(void* attn, int M) noexcept {
@@ -92,6 +103,276 @@ struct RaggedPrefillKernel {
         }
         es::barrier();
         for (int q = 0; q < nq; ++q) b.run_query(m0 + q, q, tid, qg, ds, h0);
+    }
+};
+
+// Wave-28Q: the ragged prefill attention with all 64 heads of a query in one 64-thread work-group and two 16-key tiles
+// per step. A tile is loaded and packed once per query, not once per 32 heads, and the row loads per thread and the
+// barriers per key are halved. The two tiles of a step go through softmax and P * V one after the other, so the FP32
+// operations and their order are those of H32_SPLIT_SLM: equal bits.
+//
+// SLM (all 128 KiB): K[2], V[2], scores[head][8 dim slices][2][16]. Thread h is the only reader of the scores of head h,
+// so it writes P, alpha, then 1 / l and one inverse-RoPE pair over slices 0..3 of them without another barrier.
+struct RaggedH64Kernel {
+    static constexpr int TH = 64, DS = 8, BK = 16, NT = 2, LT = TH / NT, RD = 8;
+    static constexpr uint32_t TILE = 16384u, V_OFF = NT * TILE, S_OFF = 2 * V_OFF, CELL = NT * 64u, HEAD = DS * CELL;
+    static constexpr uint32_t SLM = S_OFF + TH * HEAD;
+    static_assert(at::kHeads == TH && at::kHeadDim == 512 && LT * RD * 2 == at::kHeadDim && SLM == 131072u);
+    static_assert(at::kHeadDim * 2 == 4 * 256 && at::kCompRowHalfs * 2 == 5 * 256);   // row units of 256 bytes
+    const float *q_rot, *sinks;
+    const sycl::half *win, *comp;
+    const int32_t* topk;
+    int pos0, prev, ratio, selected;
+    float scale;
+    at::detail::Rope rope;
+    sycl::half* out_hf;
+    float* out_sx;
+    int M, blocks;
+
+    struct Step {   // one pair of tiles; rows are the 16 rows of this thread's tile
+        at::es::simd<int32_t, 16> valid[NT];
+        bool any[NT];
+        at::es::simd<uint32_t, RD> rows[16];
+    };
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    static constexpr uint32_t cell(int head, int slice) { return S_OFF + uint32_t(head) * HEAD + uint32_t(slice) * CELL; }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        at::es::slm_init<SLM>();
+        const int block = int(it.get_group(0)), tid = int(it.get_local_id(1)), m1 = block_begin(M, blocks, block + 1);
+        #pragma unroll 1
+        for (int m = block_begin(M, blocks, block); m < m1; ++m) run_query(m, tid);
+    }
+
+    // First step at or after t with a visible key; tiles if there is none. Uniform across the work-group.
+    ESIMD_INLINE int fetch(Step& s, int t, int tiles, int n_raw, int len, int visible, const sycl::half* raw,
+                           const int32_t* ids_m, int tid) const SYCL_ESIMD_FUNCTION {
+        namespace es = at::es;
+        constexpr auto a4 = es::properties{es::alignment<4>};
+        const es::simd<int32_t, 16> lane(0, 1);
+        const int mine = tid / LT;
+        es::simd<int32_t, 16> ids[NT];
+        #pragma unroll 1
+        for (; t < tiles; t += NT) {
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const int u = t + n, tb = (u - n_raw) * BK;
+                if (u < n_raw) {
+                    s.valid[n] = es::simd<int32_t, 16>(lane < (len - u * BK));
+                    s.any[n] = true;
+                } else {
+                    ids[n] = -1;
+                    if (tb + 16 <= selected) ids[n] = es::block_load<int32_t, 16>(ids_m + tb, a4);
+                    else {
+                        #pragma unroll 1
+                        for (int k = 0; k < selected - tb; ++k) ids[n][k] = ids_m[tb + k];
+                    }
+                    const es::simd_mask<16> ok = (ids[n] >= 0) & (ids[n] < visible);
+                    s.valid[n] = es::simd<int32_t, 16>(ok);
+                    s.any[n] = ok.any();
+                }
+            }
+            if (s.any[0] | s.any[1]) break;
+        }
+        if (t >= tiles) return tiles;
+        const int u = t + mine;
+        const es::simd<int32_t, 16> vm = mine ? s.valid[1] : s.valid[0];
+        const bool is_comp = (u >= n_raw && (mine ? s.any[1] : s.any[0]));
+        const char* base;
+        es::simd<uint64_t, 16> offs;
+        if (is_comp) {
+            base = reinterpret_cast<const char*>(comp + size_t((tid % LT) * RD * 2));
+            offs = es::simd<uint64_t, 16>(es::simd<uint32_t, 16>(mine ? ids[1] : ids[0])) * uint64_t(at::kCompRowHalfs * 2);
+        } else {   // a tile without a visible key loads window row 0 and masks it
+            base = reinterpret_cast<const char*>(raw + size_t(u < n_raw ? u * BK : 0) * at::kHeadDim + size_t((tid % LT) * RD * 2));
+            offs = es::simd<uint64_t, 16>(es::simd<uint32_t, 16>(lane)) * uint64_t(at::kHeadDim * 2);
+        }
+        offs.merge(0ull, vm == 0);   // an invalid key loads row 0, which exists, and is masked
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const auto* cell = reinterpret_cast<const uint32_t*>(base + uint64_t(offs[k]));
+            s.rows[k] = es::block_load<uint32_t, RD>(cell, a4) & (0u - uint32_t(vm[k]));
+        }
+        return t;
+    }
+
+    ESIMD_INLINE void run_query(int m, int tid) const SYCL_ESIMD_FUNCTION {
+        namespace es = at::es;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        namespace dd = at::dpas_detail;
+        using hf = sycl::half;
+        constexpr auto a4 = es::properties{es::alignment<4>};
+        const int ds = tid % DS, h0 = tid - ds, lt = tid % LT;
+        const uint32_t load_off = uint32_t(tid / LT) * TILE;
+        const int pos = pos0 + m, visible = ratio ? (pos + 1) / ratio : 0;
+        const int len = (pos + 1 < at::kSwa) ? (pos + 1) : at::kSwa;
+        const hf* raw = win + size_t(prev + m + 1 - len) * at::kHeadDim;
+        const int32_t* ids_m = selected ? topk + size_t(m) * selected : nullptr;
+        const float* q_m = q_rot + size_t(m) * at::kHeads * at::kHeadDim;
+
+        es::simd<hf, 128> q_hi[4], q_lo[4];
+        es::simd<float, 128> acc[4];
+        #pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            acc[dt] = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const es::simd<float, 16> qf =
+                    es::block_load<float, 16>(q_m + size_t(h0 + r) * at::kHeadDim + ds * 64 + dt * 16, a4);
+                const es::simd<hf, 16> qh(qf);
+                q_hi[dt].template select<16, 1>(r * 16) = qh;
+                q_lo[dt].template select<16, 1>(r * 16) = es::simd<hf, 16>(qf - es::simd<float, 16>(qh));
+            }
+        }
+        const float sink = sinks[tid];
+        float m_run = sink;
+        float l_run = ((std::bit_cast<uint32_t>(sink) & 0x7f800000u) != 0x7f800000u) ? 1.0f : 0.0f;
+
+        const int n_raw = (len + BK - 1) / BK, tiles = n_raw + (selected + BK - 1) / BK;
+        Step s;
+        int t = fetch(s, 0, tiles, n_raw, len, visible, raw, ids_m, tid);
+        if (t < tiles) dd::store_chunk_to_slm<true>(s.rows, lt, load_off);
+        #pragma unroll 1
+        while (t < tiles) {
+            es::barrier();   // K is stored; P and V of the previous step are read
+            dd::store_chunk_to_slm<false>(s.rows, lt, V_OFF + load_off);
+            es::simd<int32_t, 16> valid[NT] = {s.valid[0], s.valid[1]};
+            const bool any[NT] = {s.any[0], s.any[1]};
+            {
+                es::simd<float, 128> sc[NT];
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    sc[n] = 0.0f;
+                    #pragma unroll
+                    for (int dt = 0; dt < 4; ++dt) {
+                        const es::simd<hf, 256> kb =
+                            es::slm_block_load<hf, 256>(uint32_t(n) * TILE + uint32_t(ds * 4 + dt) * 512u);
+                        sc[n] = xmx::dpas<8, 8, float>(sc[n], kb, q_hi[dt]);
+                        sc[n] = xmx::dpas<8, 8, float>(sc[n], kb, q_lo[dt]);
+                    }
+                }
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    es::simd<float, 32> x;
+                    x.template select<16, 1>(0) = sc[0].template select<16, 1>(r * 16);
+                    x.template select<16, 1>(16) = sc[1].template select<16, 1>(r * 16);
+                    es::slm_block_store<float, 32>(cell(h0 + r, ds), x);
+                }
+            }
+            es::barrier();   // scores are stored, K is read
+            {
+                es::simd<float, 32> sum = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < DS; ++d) sum += es::slm_block_load<float, 32>(cell(tid, d));
+                sum *= scale;
+                es::simd<hf, 64> p = hf(0.0f);   // [tile][hi, lo][16]
+                es::simd<float, NT> alpha = 1.0f;
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    if (!any[n]) continue;
+                    const es::simd<int32_t, 16> vm = valid[n];
+                    es::simd<float, 16> sn = sum.template select<16, 1>(n * 16);
+                    sn.merge(-std::numeric_limits<float>::infinity(), vm == 0);
+                    const float bm = es::hmax<float>(sn), nm = (bm > m_run) ? bm : m_run;
+                    const float al = (l_run > 0.0f) ? ((m_run == nm) ? 1.0f : sycl::exp(m_run - nm)) : 0.0f;
+                    es::simd<float, 16> diff = sn - nm;
+                    diff.merge(-88.0f, vm == 0);
+                    es::simd<float, 16> pf = es::exp(diff);
+                    pf.merge(0.0f, vm == 0);
+                    l_run = l_run * al + es::reduce<float>(pf, std::plus<>{});
+                    m_run = nm;
+                    alpha[n] = al;
+                    const es::simd<hf, 16> ph(pf);
+                    p.template select<16, 1>(n * 32) = ph;
+                    p.template select<16, 1>(n * 32 + 16) = es::simd<hf, 16>(pf - es::simd<float, 16>(ph));
+                }
+                es::slm_block_store<hf, 64>(cell(tid, 0), p);
+                es::slm_block_store<float, NT>(cell(tid, 1), alpha, a4);
+            }
+            es::barrier();   // P, alpha and V are stored
+            {
+                es::simd<hf, 128> p_hi[NT], p_lo[NT];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    es::simd<hf, 64> p = es::slm_block_load<hf, 64>(cell(h0 + r, 0));
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        p_hi[n].template select<16, 1>(r * 16) = p.template select<16, 1>(n * 32);
+                        p_lo[n].template select<16, 1>(r * 16) = p.template select<16, 1>(n * 32 + 16);
+                    }
+                }
+                const es::simd<uint32_t, 8> at8 = es::simd<uint32_t, 8>(0u, 1u) * HEAD + cell(h0, 1);
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    if (!any[n]) continue;
+                    const es::simd<float, 8> al = es::slm_gather<float, 8>(es::simd<uint32_t, 8>(at8 + uint32_t(n) * 4u));
+                    if ((al != 1.0f).any()) {
+                        #pragma unroll
+                        for (int dt = 0; dt < 4; ++dt)
+                            #pragma unroll
+                            for (int r = 0; r < 8; ++r) acc[dt].template select<16, 1>(r * 16) *= float(al[r]);
+                    }
+                    #pragma unroll
+                    for (int dt = 0; dt < 4; ++dt) {
+                        const es::simd<hf, 256> vb =
+                            es::slm_block_load<hf, 256>(V_OFF + uint32_t(n) * TILE + uint32_t(ds * 4 + dt) * 512u);
+                        acc[dt] = xmx::dpas<8, 8, float>(acc[dt], vb, p_hi[n]);
+                        acc[dt] = xmx::dpas<8, 8, float>(acc[dt], vb, p_lo[n]);
+                    }
+                }
+            }
+            t = fetch(s, t + NT, tiles, n_raw, len, visible, raw, ids_m, tid);
+            if (t < tiles) dd::store_chunk_to_slm<true>(s.rows, lt, load_off);
+        }
+
+        // 1 / l of head tid, and inverse-RoPE pair tid in the operation order of the H32 epilogue.
+        es::slm_scalar_store<float>(cell(tid, 2), (l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+        if (tid < 32) {
+            float theta = float(pos);
+            #pragma unroll 1
+            for (int j = 0; j < tid; ++j) theta *= rope.theta_step;
+            float a = theta;
+            if (rope.yarn) {
+                const float y = (float(tid) - rope.low) / (rope.high - rope.low);
+                const float ramp = 1.0f - (y < 0.0f ? 0.0f : (y > 1.0f ? 1.0f : y));
+                a = (theta * (1.0f / 16.0f)) * (1.0f - ramp) + theta * ramp;
+            }
+            es::simd<float, 2> cs;
+            cs[0] = sycl::cos(a) * rope.magnitude;
+            cs[1] = -sycl::sin(a) * rope.magnitude;
+            es::slm_block_store<float, 2>(cell(tid, 3), cs, a4);
+        }
+        es::barrier();
+
+        const es::simd<uint32_t, 32> pair(0u, 1u);
+        const es::simd<uint32_t, 8> head(0u, 1u);
+        const es::simd<float, 8> inv = es::slm_gather<float, 8>(es::simd<uint32_t, 8>(head * HEAD + cell(h0, 2)));
+        es::simd<float, 32> c, sn;
+        if (ds == DS - 1) {
+            c = es::slm_gather<float, 32>(es::simd<uint32_t, 32>(pair * HEAD + cell(0, 3)));
+            sn = es::slm_gather<float, 32>(es::simd<uint32_t, 32>(pair * HEAD + (cell(0, 3) + 4u)));
+        }
+        es::simd<float, 16> sums;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            es::simd<float, 64> v;
+            #pragma unroll
+            for (int dt = 0; dt < 4; ++dt)
+                v.template select<16, 1>(dt * 16) = acc[dt].template select<16, 1>(r * 16) * float(inv[r]);
+            if (ds == DS - 1) {
+                const es::simd<float, 32> x = v.template select<32, 2>(0), y = v.template select<32, 2>(1);
+                v.template select<32, 2>(0) = x * c - y * sn;
+                v.template select<32, 2>(1) = x * sn + y * c;
+            }
+            sums.template select<2, 1>(2 * r) = dd::pack_hf_sum64(
+                out_hf + (size_t(m) * at::kHeads + h0 + r) * at::kHeadDim + ds * 64, v);
+        }
+        const es::simd<uint32_t, 16> i(0u, 1u);
+        es::scatter<float, 16>(out_sx + (size_t(m) * at::kHeads + h0) * 16 + ds * 2,
+                               es::simd<uint32_t, 16>((i >> 1) * 64u + (i & 1u) * 4u), sums);
     }
 };
 
@@ -319,7 +600,7 @@ struct WoaInt8Query {
 inline bool try_attend_and_update_window(
     sycl::queue& q, at::RawWindowCache& raw_cache, const float* q_rot, const float* kv_rot, const float* sinks,
     const sycl::half* comp_rows, const int32_t* topk_sorted, int k_sel, int pos0, int M, int ratio,
-    sycl::half* scratch_win, sycl::half* out_hf, float* out_sx, int blocks = 0) {
+    sycl::half* scratch_win, sycl::half* out_hf, float* out_sx, int blocks = 0, bool h64 = true) {
     using namespace at::qtile_detail;
     if (M < kMinRows) return false;
     if (!blocks) blocks = blocks_for(M);
@@ -346,11 +627,22 @@ inline bool try_attend_and_update_window(
         q.parallel_for(sycl::nd_range<1>{(size_t(n_rows) * 8 + 31) / 32 * 32, 32}, kernel);
     };
     rows(prev + M, at::dpas_detail::StageWindowEsimdKernel{ring, kv_rot, scratch_win, pos0, prev, prev + M});
-    using K = RaggedPrefillKernel;
-    q.parallel_for(sycl::nd_range<2>{{size_t(blocks) * 2, K::Base::WG_THREADS}, {1, K::Base::WG_THREADS}},
-                   K{{q_rot, sinks, scratch_win, selected ? comp_rows : nullptr, selected ? topk_sorted : nullptr, pos0,
-                      prev, ratio, selected, 1.0f / std::sqrt(float(at::kHeadDim)), at::detail::resolve_rope(ratio),
-                      out_hf, out_sx}, M, blocks});
+    const float scale = 1.0f / std::sqrt(float(at::kHeadDim));
+    const auto rope = at::detail::resolve_rope(ratio);
+    const auto* comp = selected ? comp_rows : nullptr;
+    const auto* topk = selected ? topk_sorted : nullptr;
+    if (h64 && use_h64(M, selected) &&
+        q.get_device().get_info<sycl::info::device::local_mem_size>() >= RaggedH64Kernel::SLM) {
+        using K = RaggedH64Kernel;
+        q.parallel_for(sycl::nd_range<2>{{size_t(blocks), K::TH}, {1, K::TH}},
+                       K{q_rot, sinks, scratch_win, comp, topk, pos0, prev, ratio, selected, scale, rope, out_hf, out_sx,
+                         M, blocks});
+    } else {
+        using K = RaggedPrefillKernel;
+        q.parallel_for(sycl::nd_range<2>{{size_t(blocks) * 2, K::Base::WG_THREADS}, {1, K::Base::WG_THREADS}},
+                       K{{q_rot, sinks, scratch_win, comp, topk, pos0, prev, ratio, selected, scale, rope, out_hf, out_sx},
+                         M, blocks});
+    }
     rows(retained, at::dpas_detail::UpdateRingEsimdKernel{scratch_win, ring, pos0, prev, M, retained});
     return true;
 }

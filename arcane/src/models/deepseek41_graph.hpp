@@ -1638,6 +1638,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool mla_qtile_ = env_flag("B70_DSV41_MLA_QTILE", true);
     // Wave-28G: one-wave MLA for every prefill M >= 17 and for wide steps of >= 13 slots (deepseek41_mla_int8_fast.hpp).
     bool mla_fast_ = env_flag("B70_DSV41_MLA_FAST", true);
+    bool mla_ragged_h64_ = env_flag("B70_DSV41_MLA_RAGGED_H64", true);   // Wave-28Q: equal bits either way
     // Wave-28P: wide MLA steps read the window rings in place, bit-identical; 0 stages the windows as before.
     bool mla_direct_ = env_flag("B70_DSV41_MLA_PREFETCH", true);
     // Wave-28H: combine + norm + next mix in one pass over the HC streams, M = 13 .. 159 (deepseek41_hc_fast.hpp).
@@ -6120,7 +6121,7 @@ private:
             fast_done = mla_packed && use_mla_fast() && verify_rows_ == 0 && !verify_mode_on() &&
                         dsv41_mla_fast::try_attend_and_update_window(
                             q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M,
-                            b.ratio, rk.win_scratch, packed_hf, packed_sx);
+                            b.ratio, rk.win_scratch, packed_hf, packed_sx, 0, mla_ragged_h64_);
 #endif
             const bool qtile_done = !fast_done && mla_packed && mla_qtile_ && !mla_h64_split_ &&
                                     (M == 256 || M == 512) && verify_rows_ == 0 &&

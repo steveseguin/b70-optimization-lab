@@ -1,0 +1,95 @@
+{
+  "wave": "28Q",
+  "date_utc": "2026-12-24",
+  "status": "SHIPPED",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS (00001..00005) + engram-MXFP8 + dspark-Q8_0",
+  "flag": "B70_DSV41_MLA_RAGGED_H64=1",
+  "binary_sha256": "82b379c9ded66dbbe9549fe995935c69210c8588ea91691db7f1a766bdda9162",
+  "baseline_binary_sha256": "563cb8fd0db5845be993e1549ac20cc341e10d3710dd6cb40198a8451993055d",
+  "ze_info": {
+    "images": 62,
+    "kernels": 5292,
+    "kernel_delta_vs_w28p": 1,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "new_or_changed": []
+  },
+  "files": [
+    "arcane/src/models/deepseek41_mla_int8_fast.hpp",
+    "arcane/src/models/deepseek41_graph.hpp"
+  ],
+  "card4_abba_us": {
+    "note": "Final fetch() uses precomputed es::simd<uint64_t,16> offs + base+col_hf before single 16-iter loop (Astra P1+P2 compliant, tb=0, BAD [])",
+    "m32_pos4096_k512": [132, 126, 1.051],
+    "m274_pos4096_k512": [806, 760, 1.061],
+    "m512_pos4096_k512": [1467, 1367, 1.073],
+    "memcmp_parity": "103/103 (relL2 0.00e+00, cos 1.00000000)",
+    "misaligned_refusal": "8/8",
+    "card4_new_faults": 0
+  },
+  "audits": {
+    "astra_6_3_high": "0 P0, 1 P1 (offset before uint32_t* cast fixed), 2 P2 (uint64_t byte offsets without uint32_t*5 wrap fixed; bool h64 moved after int blocks)",
+    "carbon_pro_7064d484": "GO (0 P0, 0 P1, 3 theoretical P2)",
+    "astra_6_3_xhigh_sweep_w28n_28p": "GO (0 P0, 0 P1, 0 P2; 348598c280..8799135895)",
+    "syntax_bmg": "rc=0 76s 0 warnings",
+    "syntax_xelpg": "rc=0 57s 0 warnings"
+  },
+  "live_6x_ep6_gate": {
+    "total_new_gpu_faults": 0,
+    "warn_lines": 0,
+    "lossless_parity": {"code": true, "math": true, "prose": true, "P2048": true},
+    "balanced_0ulp_parity": {"code": true, "math": true, "prose": true, "P2048": true, "P4096": true, "P8192": true},
+    "ll_canon_mean": {"off": 67.43, "on": 67.37},
+    "canon_mean": {"off": 94.89, "on": 94.75, "ratio": 0.9985},
+    "P2048": {"off_ms": 1215.22, "on_ms": 1205.51, "off_tps": 1685.3, "on_tps": 1698.86, "speedup": 1.008},
+    "P4096": {"off_ms": 2245.68, "on_ms": 2228.69, "off_tps": 1823.95, "on_tps": 1837.85, "speedup": 1.0076},
+    "P8192": {"off_ms": 3891.45, "on_ms": 3858.49, "off_tps": 2105.12, "on_tps": 2123.11, "speedup": 1.0085},
+    "prof_P4096_tps": {"off": 1694.81, "on": 1718.02},
+    "prof_P4096_mla_attn_s": {"off": 0.395579, "on": 0.378294, "delta_s": -0.017285}
+  },
+  "live_1x6_s32_swarm_ab": {
+    "peak_vram_gib_per_card": 27.542,
+    "total_new_gpu_faults": 0,
+    "errors": 0,
+    "off": {
+      "independent_c16": {"out": 132.19, "steady": 201.46, "pf": 1508.34, "hit_pct": 0.0, "rpm": 30.98, "comp_tok": 4096, "ttft_p50_ms": 17458.54, "itl_p50_ms": 48.05},
+      "independent_c32": {"out": 158.25, "steady": 255.55, "pf": 1506.17, "hit_pct": 0.0, "rpm": 37.09, "comp_tok": 8192, "ttft_p50_ms": 35412.28, "itl_p50_ms": 53.26},
+      "shared_prefix_c16": {"out": 256.61, "steady": 272.92, "pf": 6458.12, "hit_pct": 81.82, "rpm": 60.14, "comp_tok": 4096, "ttft_p50_ms": 2409.75, "itl_p50_ms": 47.73},
+      "shared_prefix_c32": {"out": 401.46, "steady": 419.87, "pf": 6502.18, "hit_pct": 83.65, "rpm": 95.23, "comp_tok": 8094, "ttft_p50_ms": 3914.31, "itl_p50_ms": 52.51}
+    },
+    "on": {
+      "independent_c16": {"out": 132.53, "steady": 201.85, "pf": 1516.3, "hit_pct": 0.0, "rpm": 31.06, "comp_tok": 4096, "ttft_p50_ms": 17369.41, "itl_p50_ms": 48.03},
+      "independent_c32": {"out": 158.68, "steady": 258.62, "pf": 1512.45, "hit_pct": 0.0, "rpm": 37.19, "comp_tok": 8192, "ttft_p50_ms": 35273.67, "itl_p50_ms": 53.24},
+      "shared_prefix_c16": {"out": 257.17, "steady": 273.51, "pf": 6517.93, "hit_pct": 81.82, "rpm": 60.27, "comp_tok": 4096, "ttft_p50_ms": 2376.88, "itl_p50_ms": 47.7},
+      "shared_prefix_c32": {"out": 396.46, "steady": 414.7, "pf": 6510.6, "hit_pct": 83.65, "rpm": 95.68, "comp_tok": 7956, "ttft_p50_ms": 3914.03, "itl_p50_ms": 52.17}
+    },
+    "s32_block_profile_on": {
+      "chunks": 464,
+      "tokens": 66288,
+      "forward_s": 54.780,
+      "w28p_forward_s": 55.076,
+      "mla_attn_s": 7.568986,
+      "w28p_mla_attn_s": 7.805225,
+      "mla_attn_delta_s": -0.236239,
+      "ep_moe_s": 24.060574,
+      "wo_ab_s": 5.060791,
+      "hc_norm_s": 3.985839,
+      "qkv_proj_s": 3.905018,
+      "shexp_s": 3.675515,
+      "handoff_engram_s": 2.714794,
+      "select_topk_s": 1.425327,
+      "router_top6_s": 1.317436,
+      "commit_src_s": 0.6065,
+      "head_s": 0.459505,
+      "ep_profile": {
+        "calls": 18560,
+        "router_d2h_s": 1.510,
+        "pre_wait_s": 0.257,
+        "dispatch_enq_s": 5.537,
+        "experts_wait_s": 16.037,
+        "combine_s": 0.071
+      }
+    }
+  }
+}
