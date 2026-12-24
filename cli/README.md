@@ -8,7 +8,7 @@ weights.
 
 ## Install
 
-The [prebuilt Arcane v2.4 bundle](../docs/release-notes/arcane-v2.4-universal.md)
+The [prebuilt Arcane v2.5 bundle](../docs/release-notes/arcane-v2.5-universal.md)
 targets Intel Arc Pro B70 on Ubuntu 24.04 x86-64. Start with the Intel GPU
 driver, Level Zero, Python 3 and curl. The bundle supplies the runtime libraries.
 You only need the oneAPI compiler to [build from source](../arcane/README.md#from-this-checkout).
@@ -70,14 +70,14 @@ split GGUF, or the checkpoint directory for Qwen4 XeBit4 or BF16 safetensors.
 
 ### Muse Glimmer 1.5 with optional DFlash-2, `--vision`, and `muse_atem` tools
 
-The pinned [Arcane v2.4 bundle](../docs/release-notes/arcane-v2.4-universal.md) supports Muse Glimmer 1.5 natively (1, 2 or 4 B70s, FP16 KV, Megatron K-sharded TP in Balanced/Speed, 16-row DFlash-2/DDTree, `--vision`, and `--tool-dialect muse_atem`). This example downloads the 14.61 GiB INT4 Q4_K text model, its 1.75 GiB DFlash-2 drafter, and (with `--vision`) its 1.55 GiB `mmproj` projector:
+The pinned [Arcane v2.5 bundle](../docs/release-notes/arcane-v2.5-universal.md) supports Muse Glimmer 1.5 natively (1, 2 or 4 B70s, FP16 KV, Megatron K-sharded TP in Balanced/Speed, 16-row DFlash-2/DDTree, `--vision`, and `--tool-dialect muse_atem`). This example downloads the 14.61 GiB INT4 Q4_K text model, its 1.75 GiB DFlash-2 drafter, and (with `--vision`) its 1.55 GiB `mmproj` projector:
 
 ```bash
 b70 pull muse15 --vision
 b70 serve muse15 --cards 0,1 --ctx 8192 --quality balanced --vision --port 8001
 ```
 
-For standalone `universal_server.py`, pass `--vision <mmproj-Muse-Glimmer-1.5-30B-INT4.gguf>` and `--tool-dialect muse_atem` (auto-detected when omitted). Use `--draft <dflash.gguf>` for speculative decoding (`Lossless` defaults to depth 3, `Balanced` adapts 3..7/15, `Speed` defaults to 15). For shorter replies, set `"reasoning_effort": "low"` in the JSON body of `POST /v1/chat/completions` (Glimmer defaults to `xhigh`). This is a request option, not a server startup flag. See the [v2.4 release notes](../docs/release-notes/arcane-v2.4-universal.md) and [card comparisons and exactness tests](../notes/2026-12-19-muse-glimmer-15-tp.md).
+For standalone `universal_server.py`, pass `--vision <mmproj-Muse-Glimmer-1.5-30B-INT4.gguf>` and `--tool-dialect muse_atem` (auto-detected when omitted). Use `--draft <dflash.gguf>` for speculative decoding (`Lossless` defaults to depth 3, `Balanced` adapts 3..7/15, `Speed` defaults to 15). For shorter replies, set `"reasoning_effort": "low"` in the JSON body of `POST /v1/chat/completions` (Glimmer defaults to `xhigh`). This is a request option, not a server startup flag. See the [v2.5 release notes](../docs/release-notes/arcane-v2.5-universal.md) and [card comparisons and exactness tests](../notes/2026-12-19-muse-glimmer-15-tp.md).
 
 ### DeepSeek 1214 with streamed experts
 

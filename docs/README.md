@@ -34,8 +34,8 @@ alone does not tell you how many tokens the model read.
 | Question | Evidence | What to compare |
 | --- | --- | --- |
 | How fast did v2.0 generate text? | [Release table](../README.md#intel-arc-pro-b70-benchmarks) · [Per-prompt JSON](release-notes/arcane-v2.0-sweep-receipts.json) | One user, fresh process per prompt, three short inputs, 256-token output cap. Compare like weights and modes. |
-| How fast is 6× B70 high-concurrency serving? | [Wave-27C report](../results/code-swarm-wave27c.md) · [Wave-27A](../results/code-swarm-wave27a.md) · [Wave-26Z](../results/code-swarm-wave26z.md) · [Wave-25K](../results/code-swarm-wave25k.md) · [6× code-swarm chart](assets/arcane-six-b70-code-swarm-selected.svg) | Multi-slot / multi-replica `6×` B70 (`192 GiB`) aggregate output and uncached vs shared-repo LCP prompt processing across Waves 25A–27C. |
-| How do decode and uncached prefill compare across models? | [Multi-model decode & prefill chart](assets/arcane-v2.4-b70-single-decode-prefill-chart.png) · [Benchmarks overview](../README.md#code-swarm-charts) | Single-stream decode (Lossless / Balanced / Speed) and single-request uncached prefill across Waves 20–27C (up to `13,103.9 tok/s` `1×` `P4096` `XeBit4` and `509.0 tok/s` `1×` `c=8` `UD-Q4_K_XL` wide DFlash-2). |
+| How fast is 6× B70 high-concurrency serving? | [Wave-27E report](../results/code-swarm-wave27e.md) · [Wave-27C](../results/code-swarm-wave27c.md) · [Wave-27A](../results/code-swarm-wave27a.md) · [Wave-26Z](../results/code-swarm-wave26z.md) · [Wave-25K](../results/code-swarm-wave25k.md) · [6× code-swarm chart](assets/arcane-six-b70-code-swarm-selected.svg) | Multi-slot / multi-replica `6×` B70 (`192 GiB`) aggregate output and uncached vs shared-repo LCP prompt processing across Waves 25A–27E. |
+| How do decode and uncached prefill compare across models? | [Multi-model decode & prefill chart](assets/arcane-v2.4-b70-single-decode-prefill-chart.png) · [Benchmarks overview](../README.md#code-swarm-charts) | Single-stream decode (Lossless / Balanced / Speed) and single-request uncached prefill across Waves 20–27E (up to `13,103.9 tok/s` `1×` `P4096` `XeBit4` and `530.4 tok/s` `1×` `c=8` `XeBit4` FP16 / `518.6 tok/s` `UD-Q4_K_XL` wide DFlash-2). |
 | What happened with long inputs? | [128K filled-context JSON](release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json) · [Filled-context chart](assets/arcane-v2.0-b70-long-context-128k-chart.png) | Wave-17E & Wave-17Q measured `8,192 / 32,768 / 65,536 / 128,000` C++ code tokens cold (`B70_HOST_CACHE=0`, `INK_SNAP=0`, `restored=0`, `--ctx 131072`) across `192` decode steps. |
 | How did image processing work? | [Vision and OCR](release-notes/arcane-v1.6s-vit-gdn-receipts.json) · [Chart calculations](../scripts/render_arcane_vision_chart.py) | Match image size, encoder, number of replicas and cold or cached state. |
 | What about video and speech? | [Frame-pair checks](release-notes/arcane-v1.6q-video-receipts.json) · [Preprocessing and ASR](release-notes/arcane-v1.6r-preproc-audio-receipts.json) · [Local TTS](release-notes/arcane-v1.9a-local-xpu-tts406-session-ckpt-receipts.json) | Video frame order, image preprocessing, speech transcription and GPU TTS have separate tests. |
@@ -43,7 +43,7 @@ alone does not tell you how many tokens the model read.
 <details>
 <summary>6× B70 code-swarm and multi-model decode + prefill</summary>
 
-Separate lab runs across Waves 20–27C measure high-concurrency `6×` B70 (`192 GiB` VRAM) multi-replica / `EP=6` aggregate throughput, `1×` uncached `P4096` prefill, wide `c=8` DFlash-2 decode, and single-user decode (`0` new GPU faults).
+Separate lab runs across Waves 20–27E measure high-concurrency `6×` B70 (`192 GiB` VRAM) multi-replica / `EP=6` aggregate throughput, `1×` uncached `P4096` prefill, wide `c=8` DFlash-2 decode, and single-user decode (`0` new GPU faults).
 
 These six-card results span different workloads, modes, and concurrency; they are not a matched speedup comparison.
 
@@ -51,7 +51,7 @@ These six-card results span different workloads, modes, and concurrency; they ar
 
 ![Single-user decode and uncached prompt-processing throughput across the B70 model stack](assets/arcane-v2.4-b70-single-decode-prefill-chart.png)
 
-[Wave-27C report](../results/code-swarm-wave27c.md) · [Wave-27A](../results/code-swarm-wave27a.md) · [Wave-26Z](../results/code-swarm-wave26z.md) · [Wave-25K](../results/code-swarm-wave25k.md) · [Wave-25A baseline](../results/code-swarm-baseline-wave25a.md)
+[Wave-27E report](../results/code-swarm-wave27e.md) · [Wave-27C](../results/code-swarm-wave27c.md) · [Wave-27A](../results/code-swarm-wave27a.md) · [Wave-26Z](../results/code-swarm-wave26z.md) · [Wave-25K](../results/code-swarm-wave25k.md) · [Wave-25A baseline](../results/code-swarm-baseline-wave25a.md)
 
 </details>
 

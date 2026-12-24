@@ -1,0 +1,92 @@
+{
+  "wave": "Wave-27E",
+  "version": "v2.5-universal",
+  "timestamp_utc": "2026-12-24T01:34:21Z",
+  "status": "passed",
+  "total_new_gpu_faults": 0,
+  "tag": "arcane-v2.5-universal",
+  "commit": "30f809ca6b",
+  "wave_commit": "23c080ebee",
+  "asset": {
+    "name": "arcane-v2.5-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "bytes": 78199543,
+    "sha256": "2b49a33c7145a021a89a16f7620e238e44fecc9b9a3ed6c65630cf4ddcc33c63"
+  },
+  "manifest": {
+    "bytes": 6934,
+    "sha256": "04fb0db8d87505ae2dbbeddd0f14c5c7eed37fb577fe19d651805308b06e5f93"
+  },
+  "binaries": {
+    "arcane": {
+      "bytes": 228963936,
+      "sha256": "030b8306d924e8490d712b16f1dfafc10ac32baf1252253d71e11bffd6cba82f",
+      "zeinfo": {
+        "images": 62,
+        "kernels": 5193,
+        "spills": 6,
+        "private_kernels": 21,
+        "thread_buffer_kernels": 33,
+        "new_or_changed": []
+      }
+    },
+    "arcane_tokenizer": {
+      "bytes": 353376,
+      "sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24"
+    },
+    "universal_server_py": {
+      "bytes": 542131,
+      "sha256": "a914f1b86e2f3552207821ab9b733ce8cc2363375ea56487cc7facd8e433d726"
+    },
+    "tts_helper_server_py": {
+      "bytes": 95558,
+      "sha256": "883cf12d02538a8355fe37cfb1cdb096458368324f8bb879aaf9c2b9ac34536e"
+    },
+    "audio_helper_server_py": {
+      "bytes": 38569,
+      "sha256": "bcb0eddcf8a8c5bded2e3716036415490b6aeaa5059f5d627543e07fa0819b04"
+    }
+  },
+  "packaged_smoke": {
+    "env": "zero-oneAPI env -i",
+    "card": 0,
+    "pci_bdf": "0000:43:00.0",
+    "model": "Qwen4-35B-A3B-XeBit4",
+    "draft": "DBlaze-FT",
+    "mode": "balanced",
+    "kv": "q8_0",
+    "spec": "dflash2",
+    "dflash_spec": 7,
+    "ready_s": 15,
+    "chat_finish": "stop",
+    "chat_content": "ARCANE_V25_OK",
+    "prompt_tokens": 33,
+    "completion_tokens": 6,
+    "sigterm_rc": 0,
+    "new_gpu_faults": 0
+  },
+  "qwen4_wave27e_benchmarks": {
+    "lossless_parity_0ulp": "4/4 EXACT=True (q4g_flat, xeb_flat, xeb_wide_s8_df2, q4g_wide_s8_df2)",
+    "card0_wide_df2_abba": {
+      "q4g_c1_bal_q8": {"off_ms": 11.96, "on_ms": 11.92, "off_tps": 165.1, "on_tps": 165.6, "same_all_rows": true},
+      "q4g_c2_bal_q8": {"off_ms": 17.27, "on_ms": 17.27, "off_tps": 228.6, "on_tps": 233.9, "same_all_rows": true},
+      "q4g_c4_bal_q8": {"off_ms": 28.39, "on_ms": 26.67, "off_tps": 282.7, "on_tps": 302.1, "same_all_rows": true},
+      "q4g_c8_bal_q8": {"off_ms": 59.21, "on_ms": 53.12, "off_tps": 468.9, "on_tps": 518.6, "same_all_rows": true},
+      "xeb_c4_bal_q8": {"off_ms": 33.89, "on_ms": 33.35, "off_tps": 456.0, "on_tps": 463.6, "same_all_rows": true},
+      "xeb_c8_bal_q8": {"off_ms": 62.97, "on_ms": 61.79, "off_tps": 505.6, "on_tps": 516.8, "same_all_rows": true},
+      "xeb_c8_bal_f16": {"off_ms": 65.00, "on_ms": 63.18, "off_tps": 520.3, "on_tps": 530.4, "same_all_rows": true}
+    },
+    "six_x_one_http_code_swarm": {
+      "q4g_6x1_s8_df2_indep": {"out_tps": 1399.8, "steady_tps": 1715.2, "prefill_tps": 26594.4, "ttft_p50_ms": 2816, "ttft_p95_ms": 3291, "itl_p95_ms": 66.0, "peak_gib_card": 28.369, "errors": 0, "faults": 0},
+      "xeb_6x1_s8_df2_indep": {"out_tps": 1432.6, "steady_tps": 1688.2, "prefill_tps": 32056.5, "ttft_p50_ms": 2284, "ttft_p95_ms": 2713, "itl_p95_ms": 74.9, "peak_gib_card": 24.562, "errors": 0, "faults": 0},
+      "xeb_6x1_shared": {"out_tps": 1962.2, "steady_tps": 2430.0, "prefill_tps": 103945.4, "hit_pct": 76.1, "ttft_p50_ms": 4061, "ttft_p95_ms": 5534, "itl_p50_ms": 23.4, "itl_p95_ms": 74.1, "peak_gib_card": 23.176, "errors": 0, "faults": 0}
+    }
+  },
+  "qwen4_wave26z_prefill_aths": {
+    "xeb_p4k_bal_q8": 12543.2,
+    "xeb_p4k_spd_q8": 13103.9,
+    "xeb_wc8k_bal_q8": 10812.2,
+    "q4g_p4k_bal_q8": 10045.2,
+    "q4g_p4k_spd_q8": 10861.1,
+    "q4g_wc8k_bal_q8": 8908.5
+  }
+}
