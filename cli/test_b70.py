@@ -2449,7 +2449,6 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
                 (["--cards", "0,1,2,3"], None, "lossless", "off"),
                 (["--mode", "lossless", "--cards", "0,1,2,3"], None, "lossless", "off"),
                 (["--kv", "q8_0", "--cards", "0,1,2,3"], None, "lossless", "off"),
-                (["--mode", "lossless", "--kv", "q8_0", "--cards", "0,1,2,3"], None, "lossless", "off"),
                 (["--mode", "balanced", "--cards", "0,1,2,3"], {"INK_TP_EXACT": "1"}, "balanced", "off"),
                 (["--mode", "speed", "--cards", "0,1"], {"INK_TP_EXACT": "1"}, "speed", "off"),
                 (["--mode", "balanced", "--cards", "0,1"], {"INK_TP_PLACE": "2"}, "balanced", "off"),
@@ -2457,13 +2456,17 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
                  {"INK_TP_PLACE": str(Path(td) / "place.txt")}, "balanced", "off"),
                 (["--mode", "balanced", "--cards", "0,1,2,3"], {"INK_TP_REPLICATED": "1"}, "balanced", "off"),
                 (["--mode", "balanced", "--card", "0"], None, "balanced", "on"),
-                (["--mode", "balanced", "--slots", "4"], None, "lossless", "off"),
+                (["--mode", "balanced", "--slots", "4"], None, "balanced", "on"),
             )
             for args, env, mode, dpas in exact:
                 with self.subTest("exact", args=args, env=env):
                     r = self._dispatch(binary, gguf, *args, extra_env=env)
                     self.assertEqual(r.returncode, 0, f"{args} {env}: rc={r.returncode} stderr={r.stderr!r}")
                     self.assertIn(f"mode={mode} tp_sums=exact nvfp4_dpas={dpas}", r.stdout)
+            r = self._dispatch(binary, gguf, "--mode", "lossless", "--kv", "q8_0", "--cards", "0,1,2,3")
+            self.assertEqual(r.returncode, 2, f"rc={r.returncode} stdout={r.stdout!r}")
+            self.assertNotIn("DISPATCH", r.stdout)
+            self.assertIn("requires --kv f16", r.stderr)
             for args in (["--cards", "0,1,2,3"], ["--mode", "lossless", "--cards", "0,1"],
                          ["--mode", "lossless", "--kv", "q8_0", "--cards", "0,1,2,3"]):
                 with self.subTest("explicit INK_TP_EXACT=0 under lossless", args=args):
@@ -2486,7 +2489,7 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
                 (["--cards", "0,1", "--mode", "balanced"], {knob: "0"}, "balanced tp_sums=partial nvfp4_dpas=off"),
                 (["--cards", "0,1,2,3", "--mode", "speed"], {}, "speed tp_sums=partial nvfp4_dpas=on"),
                 (["--card", "0", "--mode", "speed"], {"B70_INKLING_NV_COMPACT": "0"}, "speed tp_sums=exact nvfp4_dpas=off"),
-                (["--wide", "--mode", "speed"], {knob: "1"}, "lossless tp_sums=exact nvfp4_dpas=off"),
+                (["--wide", "--mode", "speed"], {knob: "1"}, "speed tp_sums=exact nvfp4_dpas=on"),
             )
             for args, env, want in cases:
                 with self.subTest(args=args, env=env):
@@ -2574,7 +2577,7 @@ int main() {
         src = (CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "tools" / "b70_engine.cpp").read_text(
             encoding="utf-8")
         start = src.index("if (is_inkling2_arch(detected_arch)) {")
-        block = src[start:src.index("NativeInklingEngine eng(", start)]
+        block = src[start:src.index("CliInklingEngine eng(", start)]
         self.assertIn("ink_requested = mode_explicit ? mode_requested : b70::QualityMode::Lossless", block)
         resolve = block.index("resolve_sum_plan(")
         self.assertLess(block.index("ink_requested = mode_explicit"), resolve)
@@ -2660,7 +2663,8 @@ int main() {
                     refused(*args, msg="needs a file path")
             with self.subTest("non-VLM model --vision", args=["--vision", mmproj]):
                 refused("--vision", mmproj, model=other,
-                        msg="--vision requires Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4, lfm3, lfm2 or lfm2moe")
+                        msg="--vision requires Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4, lfm3, lfm2, "
+                            "lfm2moe or muse-glimmer")
             for args in (["--cache-load", state], ["--cache-save", state]):
                 with self.subTest("non-Inkling model", args=args):
                     refused(*args, model=other, msg="Inkling-2 options")

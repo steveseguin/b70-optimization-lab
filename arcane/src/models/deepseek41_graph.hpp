@@ -106,6 +106,7 @@
 #include "deepseek41_unsloth_bal_m16.hpp"
 #include "deepseek41_unsloth_bal_m32.hpp"
 #include "deepseek41_q8p_prefill_fast.hpp"
+#include "deepseek41_q8p_int8_fast.hpp"
 #include "deepseek41_bf16_dense.hpp"
 #include "deepseek41_lossless_prefill_slice.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
@@ -1556,6 +1557,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q8p_wqb_rope_dec_ = env_flag("B70_DSV41_Q8P_WQB_ROPE_DEC", false);
     bool q8p_pf_fast_ = env_flag("B70_DSV41_Q8P_PF_FAST", true);
     bool q8p_mla_pack_ = env_flag("B70_DSV41_Q8P_MLA_PACK", true);
+    // Wave-28B: Balanced/Speed M >= 17 runs the Q8_0_P dense projections as INT8 XMX DPAS (lossy). 0 = FP16 DPAS.
+    bool q8p_int8_xmx_ = env_flag("B70_DSV41_Q8P_INT8_XMX", true);
     bool q6k_wo_hf_ = env_flag("B70_DSV41_Q6K_WO_HF", true);
     bool lossless_mla_hgroup_ = env_flag("B70_DSV41_LOSSLESS_MLA_HGROUP", true);
     bool lossless_pf_slice_ = env_flag("B70_DSV41_LOSSLESS_PF_SLICE", true);
@@ -3925,7 +3928,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "wide_attn_batch=%d unsloth_bal_m16=%d "
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
-                     "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d\n",
+                     "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -3971,7 +3974,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(lossless_hits_mr_ && lossless_hits_mr_pf_ && lossless_hits_mr_pf_hybrid_),
                      dspark ? int(dspark->fast_dense_enabled()) : 0,
                      int(ddtree_ && dspark), int(ddtree_env_override_ < 0), double(ddtree_max_conf_),
-                     double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()), int(tier2_slice_par_));
+                     double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()), int(tier2_slice_par_),
+                     int(use_q8p_int8(17)));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4281,6 +4285,73 @@ private:
         return fast_q8p_prefill_ && dense_xmx_packed_ && balanced_q8p_fp16_prefill_ && M >= 33 && !verify_mode_on();
     }
 
+    // Wave-28B: deepseek41_q8p_int8_fast.hpp. Every caller sits inside the FP16 path it replaces, after that path's
+    // shape checks, and puts the int8 rows in scratch the FP16 path leaves idle. Never Lossless, never a verify pass.
+    bool use_q8p_int8(int M) const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)M;
+        return false;
+#else
+        return q8p_int8_xmx_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && M >= 17 &&
+               verify_rows_ == 0 && !verify_tree_active_ && !verify_mode_on();
+#endif
+    }
+    // cat_hf [M, kOCat] is the front half of the FP32 cat; the int8 rows go behind it.
+    bool try_wo_b_int8(sycl::queue& q, const DevWeight& b, sycl::half* cat_hf, float* out, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)cat_hf; (void)out; (void)M;
+        return false;
+#else
+        return use_q8p_int8(M) && b.type == GGML_Q8_0_P &&
+               dsv41_q8p_int8::try_wo_b(q, b.ptr, cat_hf, cat_hf + size_t(M) * dsv41_graph_detail::kOCat, out, M);
+#endif
+    }
+    // attn_hf [M, kQDim] is the front half of an FP32 [M, kQDim] buffer.
+    bool try_wo_a_int8(sycl::queue& q, const DevWeight& a, sycl::half* attn_hf, sycl::half* cat_hf, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)a; (void)attn_hf; (void)cat_hf; (void)M;
+        return false;
+#else
+        return use_q8p_int8(M) &&
+               dsv41_q8p_int8::try_wo_a(q, a.ptr, attn_hf, attn_hf + size_t(M) * dsv41_graph_detail::kQDim, cat_hf, M);
+#endif
+    }
+    // The int8 rows take rk.attn, idle until the q_a norm writes the FP16 qr there.
+    bool try_dual_qkv_int8(sycl::queue& q, const Block& b, Rank& rk, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M;
+        return false;
+#else
+        return use_q8p_int8(M) &&
+               dsv41_q8p_int8::try_dual_qkv(q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.attn, rk.qa, rk.kv_raw, M);
+#endif
+    }
+    // qr_hf [M, kQLora] with at least twice its size behind it; rk.cat holds the filled RoPE table.
+    bool try_wqb_rope_int8(sycl::queue& q, const Block& b, Rank& rk, sycl::half* qr_hf, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)qr_hf; (void)M;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        return use_q8p_int8(M) && b.wq_b.N == kQDim && b.wq_b.K == kQLora &&
+               dsv41_q8p_int8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, qr_hf + size_t(M) * kQLora, rk.q, rk.cat, M);
+#endif
+    }
+    // sh_gate / sh_up into rk.sh_g / rk.sh_u; the int8 rows take rk.sh_a, which the SwiGLU then overwrites.
+    bool try_shexp_gate_up_int8(sycl::queue& q, const Block& b, Rank& rk, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        const auto ok = [](const DevWeight& w, int N, int K) {
+            return w.type == GGML_Q8_0_P && w.N == N && w.K == K && w.row_bytes == size_t(K / 32 * 34);
+        };
+        return use_q8p_int8(M) && ok(b.sh_gate, kFf, kEmbd) && ok(b.sh_up, kFf, kEmbd) &&
+               dsv41_q8p_int8::try_shexp_gate_up(q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a, rk.sh_g, rk.sh_u, M);
+#endif
+    }
+
     // The second partial 32-row tile at M=33 erased the descriptor-reuse gain.
     bool use_q8p_v2(int M) const {
         return m32_v2_ && balanced_mode_ && !verify_mode_on() && ((M >= 17 && M <= 32) || M >= 64);
@@ -4537,14 +4608,15 @@ private:
             auto* c = ch + size_t(off) * kOCat;
             return n >= 9 ? m16::try_launch_q8p_strided_wo_a_m16_hf(q, a.type, a.ptr, nullptr, x, nullptr, c, n)
                           : v3::try_launch_q8p_strided_wo_a_hf(q, a.type, a.ptr, x, nullptr, c, n);
-        })) && (m32_b ? dsv41_unsloth_bal_m32::try_launch_q8p_gemm_m32(q, b.type, b.ptr, 0u, nullptr, nullptr, ch,
+        })) && (try_wo_b_int8(q, b, ch, rk.attn_out, M) ||
+                (m32_b ? dsv41_unsloth_bal_m32::try_launch_q8p_gemm_m32(q, b.type, b.ptr, 0u, nullptr, nullptr, ch,
                                                                        rk.attn_out, nullptr, M, kEmbd, 0, kOCat)
                       : for_wo_chunks(M, [&](int off, int n) {
             const auto* c = ch + size_t(off) * kOCat;
             float* y = rk.attn_out + size_t(off) * kEmbd;
             return n >= 9 ? m16::try_launch_q8p_gemm_m16_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat)
                           : v3::try_launch_q8p_gemm_m8_nt2(q, b.type, b.ptr, nullptr, c, y, nullptr, n, kEmbd, kOCat);
-        }));
+        })));
         if (!ok) throw std::logic_error("DeepSeek41: validated Balanced M16 wo chunk declined");
     }
 
@@ -4702,9 +4774,10 @@ private:
             wo_b.K == kOCat && wo_b.N == kEmbd && can_project_half(wo_b, cat_hf, out, M) &&
             dsv41_fast::valid_q8p_gemm(wo_a.ptr, attn_hf, cat_hf, kOLora, kOGroupIn, M, kQDim, kOCat, true, kOGroups)) {
             if (!mla_packed) dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, attn, attn_hf, size_t(M) * kQDim);
-            if (!(use_q8p_v2(M) && dsv41_q8p_pf::try_grouped_wo_a_v2(q, wo_a.ptr, attn_hf, cat_hf, M)))
+            if (!try_wo_a_int8(q, wo_a, attn_hf, cat_hf, M) &&
+                !(use_q8p_v2(M) && dsv41_q8p_pf::try_grouped_wo_a_v2(q, wo_a.ptr, attn_hf, cat_hf, M)))
                 dsv41_fast::launch_dsv41_q8p_fp16_grouped_wo_a(q, wo_a.ptr, attn_hf, cat_hf, M);
-            project_half(q, wo_b, cat_hf, out, M);
+            if (!try_wo_b_int8(q, wo_b, cat_hf, out, M)) project_half(q, wo_b, cat_hf, out, M);
             return;
         }
         if (mla_packed) throw std::logic_error("DeepSeek41: wo_a prefill rejected after fused MLA pack");
@@ -5190,6 +5263,7 @@ private:
             };
             if (!use_bal_m32(M) || !dsv41_fast::valid_half_pack(rk.cur, xh, size_t(M) * kEmbd) || !can())
                 return false;
+            if (q8 && try_dual_qkv_int8(q, b, rk, M)) return true;
             dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, xh, size_t(M) * kEmbd);
             const bool done = q8
                 ? m32::try_launch_q8p_dual_qkv_m32(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, nullptr, xh,
@@ -5274,7 +5348,7 @@ private:
             b.wq_a.type == GGML_Q8_0_P && b.wkv.type == GGML_Q8_0_P &&
             dsv41_q8p_pf::can_launch_q8p_fp16_dual_qkv(
                 q, b.wq_a.ptr, b.wkv.ptr, p_cur_hf, rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd);
-        if (bal_q8p_pf_dual_qkv) {
+        if (bal_q8p_pf_dual_qkv && !try_dual_qkv_int8(q, b, rk, M)) {
             dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, p_cur_hf, size_t(M) * kEmbd);
             if (!dsv41_q8p_pf::try_launch_q8p_fp16_dual_qkv(
                     q, b.wq_a.ptr, b.wkv.ptr, p_cur_hf, rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd))
@@ -5457,6 +5531,7 @@ private:
             if (!qkv_fused) dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, qr_p, size_t(M) * kQLora);
             if (!dsv41_unsloth_bal::try_launch_rope_cs_table(q, rk.cat, pos0, M, b.ratio, tree_pos))
                 throw std::logic_error("DeepSeek41: validated fast M32 wq_b RoPE table declined");
+            if (try_wqb_rope_int8(q, b, rk, qr_p, M)) return true;
             namespace qpf = dsv41_q8p_pf::detail;
             qpf::submit_wqb_rope(q, b.wq_b.ptr, qr_p, rk.q, rk.cat, b.wq_b.N, b.wq_b.K, M, use_q8p_v2(M));
             return true;
@@ -5486,7 +5561,9 @@ private:
         } else if (wqb_q8p_pf_rope) {
             if (!qkv_fused || !qr_hf_out)
                 dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, qr_p, size_t(M) * kQLora);
-            if (!dsv41_q8p_pf::try_launch_q8p_fp16_wqb_rope(
+            if (use_q8p_int8(M) && !dsv41_unsloth_bal::try_launch_rope_cs_table(q, rk.cat, pos0, M, b.ratio))
+                throw std::logic_error("DeepSeek41: validated INT8 wq_b RoPE table declined");
+            if (!try_wqb_rope_int8(q, b, rk, qr_p, M) && !dsv41_q8p_pf::try_launch_q8p_fp16_wqb_rope(
                     q, b.wq_b.ptr, qr_p, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K,
                     use_q8p_v2(M)))
                 throw std::logic_error("DeepSeek41: Q8_0_P wq_b+RoPE prefill rejected after validation");
@@ -6584,10 +6661,14 @@ private:
                                                              b.sh_up.ptr, nullptr, rk.q5k_hf, sh_hf, b.clamp_shexp, M) &&
                 m32::can_launch_q8p_gemm_m32(q, b.sh_down.type, b.sh_down.ptr, 0u, nullptr, nullptr, sh_hf,
                                              rk.sh_out, nullptr, M, kEmbd, 0, kFf)) {
-                dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, rk.q5k_hf, size_t(M) * kEmbd);
-                if (!m32::try_launch_q8p_dual_shexp_swiglu_m32_hf(q, b.sh_gate.type, b.sh_up.type, b.sh_gate.ptr,
+                const bool gu8 = try_shexp_gate_up_int8(q, b, rk, M);
+                if (gu8)
+                    dsv41_fast::launch_dsv41_swiglu_clamp_f16(q, rk.sh_g, rk.sh_u, sh_hf, size_t(M) * kFf, b.clamp_shexp);
+                else
+                    dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, rk.q5k_hf, size_t(M) * kEmbd);
+                if ((!gu8 && !m32::try_launch_q8p_dual_shexp_swiglu_m32_hf(q, b.sh_gate.type, b.sh_up.type, b.sh_gate.ptr,
                                                                   b.sh_up.ptr, nullptr, rk.q5k_hf, sh_hf,
-                                                                  b.clamp_shexp, M) ||
+                                                                  b.clamp_shexp, M)) ||
                     !m32::try_launch_q8p_gemm_m32(q, b.sh_down.type, b.sh_down.ptr, 0u, nullptr, nullptr, sh_hf,
                                                   rk.sh_out, nullptr, M, kEmbd, 0, kFf))
                     throw std::logic_error("DeepSeek41: validated M32 shared expert declined");
@@ -6709,6 +6790,8 @@ private:
                     project(q, b.sh_gate, rk.cur, rk.sh_g, M);
                 if (!up_q5k || !try_project_q5k(q, rk, b.sh_up, rk.sh_u, M))
                     project(q, b.sh_up, rk.cur, rk.sh_u, M);
+            } else if (fast && try_shexp_gate_up_int8(q, b, rk, M)) {
+                // rk.sh_g and rk.sh_u are done; the FP16 SwiGLU and sh_down follow.
             } else if (fast && x && can_project_half(b.sh_gate, x, rk.sh_g, M) && can_project_half(b.sh_up, x, rk.sh_u, M)) {
                 project_half(q, b.sh_gate, x, rk.sh_g, M);
                 project_half(q, b.sh_up, x, rk.sh_u, M);
@@ -8229,6 +8312,8 @@ public:
                       ((balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && fast_q5k_wg1_ &&
                         q6k_v6_scales_ok_.load(std::memory_order_relaxed) && q6k_prefill_v6_ && q6k_wqb_rope_v6_) ? (1u << 30) : 0u) |
                       ((balanced_mode_ && q8p_mla_pack_ && mla_fused_q5k_pack_) ? (1u << 31) : 0u)));
+        // Wave-28B: INT8 and FP16 dense prefill rows differ; no other key bit is free. DeepSeek has no XeBit4 weights.
+        if (balanced_mode_) k.xebit4_int8 = q8p_int8_xmx_ && balanced_dense_dpas_ && dense_xmx_packed_;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.
