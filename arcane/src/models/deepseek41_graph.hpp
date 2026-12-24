@@ -129,6 +129,7 @@
 #endif
 #include "deepseek41_engram.hpp"
 #include "deepseek41_engram_fast.hpp"
+#include "deepseek41_head_fast.hpp"
 #include "deepseek41_weight_upload.hpp"
 #include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "deepseek41_verify_width.hpp"
@@ -1632,6 +1633,8 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-28I: router and Lightning indexer matmuls from BF16 VNNI shadows, M = 13 .. 512 (deepseek41_f32_fast.hpp).
     bool f32_fast_ = env_flag("B70_DSV41_F32_FAST", true);
     bool f32_shadows_ready_ = false;
+    // Wave-28K: the Q6_K output.weight for 9 .. 32 rows in one launch, bit-identical (deepseek41_head_fast.hpp).
+    bool head_fast_ = env_flag("B70_DSV41_HEAD_FAST", true);
     int balanced_mla_variant_ = env_int("B70_DSV41_BALANCED_MLA_VARIANT",
                                         static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM));
     bool ep_place_active_ = false;
@@ -2848,8 +2851,19 @@ class DeepSeek41Graph final : public ModelGraph {
     void free_f32_shadows() noexcept {
         f32_shadows_ready_ = false;
         for (Block& b : blocks) b.router_bf16 = b.idx_q_b_bf16 = b.idx_proj_bf16 = nullptr;
-        for (auto& p : f32_shadow_) p.reset();   // waits for the queue first
-        f32_shadow_bytes_.fill(0);
+        for (size_t r = 0; r < f32_shadow_.size(); ++r) {
+            if (!f32_shadow_[r]) continue;
+            try {
+                sycl::queue* q = f32_shadow_[r].get_deleter().q;
+                q->wait();
+                sycl::free(f32_shadow_[r].get(), *q);
+                (void)f32_shadow_[r].release();
+                f32_shadow_bytes_[r] = 0;
+            } catch (...) {
+                // Retain ownership and accounting when queue drain or free fails; fail closed.
+                state_valid = false;
+            }
+        }
     }
 
     // Wave-28I: called by set_quality_mode for Balanced / Speed. The FP32 weights stay as they are. Short VRAM or a
@@ -4057,7 +4071,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
-                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d\n",
+                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4106,7 +4120,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()), int(tier2_slice_par_),
                      int(use_q8p_int8(17)), int(use_moe_int8(17)),
                      int(use_moe_int8(17) && moe_iq2s_int8_xmx_), int(use_q6k5k_int8(17)),
-                     int(use_mla_fast()), int(hc_fast_), int(f32_shadows_ready_));
+                     int(use_mla_fast()), int(hc_fast_), int(f32_shadows_ready_), int(head_fast_));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -7457,6 +7471,22 @@ private:
         return false;
     }
 
+    // Wave-28K: reads the head weight once for all rows. The FP16 rows take rk.q5k_hf (kOCat per row of max_chunk), idle
+    // after the last block. False: nothing was submitted.
+    bool try_head_q6k_fast(sycl::queue& q, const Rank& rk, int rows) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)rk; (void)rows;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        static_assert(dsv41_head_fast::kN == kVocab && dsv41_head_fast::kK == kEmbd && kOCat >= kEmbd);
+        return head_fast_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && verify_rows_ == 0 &&
+               !verify_tree_active_ && !verify_mode_on() && rows <= max_chunk &&
+               xmx_kquant(output_w, GGML_Q6_K, kVocab, kEmbd) &&
+               dsv41_head_fast::try_head(q, output_w.ptr, rk.head_in, rk.q5k_hf, rk.logits, rows, output_w.N, output_w.K);
+#endif
+    }
+
     // Collapse the last `rows` rows of the chunk with block 39's FFN pre, output RMSNorm, 129,280 logits per row on
     // rank 5 (rows = 1 for prompts and plain decode, every row for a verify pass).
     void head(int M, int rows) {
@@ -7468,7 +7498,9 @@ private:
         dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams + first * kStream, rk.pre_prev + first * kHc,
                                                    output_norm, rk.head_in, uint32_t(rows), dsv41_hc::D, rms_eps,
                                                    fast_hc_);
-        if (can_project_q6k_v6(q, output_w, rk.q5k_hf, rk.logits, rows)) {
+        if (try_head_q6k_fast(q, rk, rows)) {
+            // Every row of the logits is on its way.
+        } else if (can_project_q6k_v6(q, output_w, rk.q5k_hf, rk.logits, rows)) {
             dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.head_in, rk.q5k_hf, size_t(rows) * kEmbd);
             if (!try_project_q6k_v6_buf(q, output_w, rk.q5k_hf, rk.logits, rows))
                 project(q, output_w, rk.head_in, rk.logits, rows);

@@ -1,0 +1,82 @@
+{
+  "wave": "28K",
+  "date_utc": "2026-12-24",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS (00001..00005) + --ple engram-MXFP8 + dspark-Q8_0",
+  "binary_sha256": "292c1e33b2ef524d6837a33b16b11885acf63f1eb12b4a3dba54ff78da864dbb",
+  "baseline_sha256": "50c4cdba2fabd367704695b7793d711b33212f7e954a3c3edbdd05bbb1fe2bbf",
+  "build_seconds": 849,
+  "binary_size_mib": 222,
+  "tu_rebuilt": "mla_moe_tu.o (7/8 reused)",
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5260,
+    "kernels_delta": 4,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "new_or_changed": []
+  },
+  "flags": {
+    "B70_DSV41_HEAD_FAST": "1 (default ON; =0 restores exact pre-28K path)"
+  },
+  "files": [
+    "arcane/src/models/deepseek41_head_fast.hpp",
+    "arcane/src/models/deepseek41_graph.hpp"
+  ],
+  "card4_abba_real_output_weight_q6k": {
+    "weight_bytes": 542976000,
+    "M9":  {"shipped_us": 1879.6, "new_us": 967.2,  "gain": 1.94, "gbps": 561},
+    "M12": {"shipped_us": 1893.4, "new_us": 981.0,  "gain": 1.93, "gbps": 553},
+    "M16": {"shipped_us": 1919.8, "new_us": 982.4,  "gain": 1.95, "gbps": 553},
+    "M17": {"shipped_us": 2836.4, "new_us": 993.8,  "gain": 2.85, "gbps": 546},
+    "M21": {"shipped_us": 2863.8, "new_us": 1001.4, "gain": 2.86, "gbps": 542},
+    "M24": {"shipped_us": 2877.9, "new_us": 1007.9, "gain": 2.86, "gbps": 539},
+    "M25": {"shipped_us": 3793.1, "new_us": 1028.1, "gain": 3.69, "gbps": 528},
+    "M28": {"shipped_us": 3785.2, "new_us": 1027.4, "gain": 3.68, "gbps": 528},
+    "M32": {"shipped_us": 3810.5, "new_us": 1033.4, "gain": 3.69, "gbps": 525},
+    "accuracy": "0 differing words (0-ULP bit-exact, relL2=0, maxabs=0, argmax equal) across all 24 widths M=9..32 x 129,280 cols"
+  },
+  "audits": {
+    "codex_astra_6_3_high": "GO (0 P0, 0 P1, 0 P2)",
+    "carbon_pro_8d417b8a": "GO (0 P0, 0 P1, 3 minor P2; direct #include <type_traits> fixed)",
+    "w28i_p2_folded": "free_f32_shadows() drain-or-retain fail-closed guard",
+    "syntax_bmg_s": 73,
+    "syntax_xelpg_s": 56,
+    "warnings": 0
+  },
+  "lossless_parity": {"code": true, "math": true, "prose": true, "P2048": true},
+  "ep_peer_first_ab_nogo": {
+    "independent_C32": {"off": "149.8 / 1492.5 PF", "on": "148.5 / 1485.4 PF"},
+    "shared_prefix_C32": {"off": "352.4 / 6178.1 PF", "on": "347.2 / 6161.4 PF"}
+  },
+  "wide_1x6_s32_ab": {
+    "vram_max_gib": 27.541,
+    "independent_C16": {"off_out": 128.7, "on_out": 129.0, "off_steady": 196.7, "on_steady": 194.7, "off_pf": 1499.5, "on_pf": 1493.1, "itl_off": "51.1/52.5", "itl_on": "50.4/52.3", "rpm_off": 30.1, "rpm_on": 30.2},
+    "independent_C32": {"off_out": 149.7, "on_out": 150.0, "off_steady": 234.2, "on_steady": 238.1, "off_pf": 1491.3, "on_pf": 1471.9, "itl_off": "64.2/216.8", "itl_on": "61.6/216.5", "rpm_off": 35.1, "rpm_on": 35.1},
+    "shared_prefix_C16": {"off_out": 243.4, "on_out": 246.0, "off_steady": 258.4, "on_steady": 261.7, "off_pf": 6251.9, "on_pf": 6197.1, "itl_off": "50.7/52.2", "itl_on": "49.8/51.3", "rpm_off": 57.0, "rpm_on": 57.7},
+    "shared_prefix_C32": {"off_out": 354.7, "on_out": 364.3, "off_steady": 369.1, "on_steady": 379.5, "off_pf": 6226.2, "on_pf": 6190.8, "itl_off": "63.5/202.4", "itl_on": "60.9/202.0", "rpm_off": 83.1, "rpm_on": 85.4}
+  },
+  "s32_block_profile": {
+    "chunks": 464,
+    "tokens": 66288,
+    "forward_calls": 464,
+    "total_s": 56.975,
+    "prev_w28j_total_s": 57.904,
+    "engram_wait_ms": "374.019 / 0.389",
+    "head_s_delta_vs_w28j": {"w28j": 1.171290, "w28k": 0.455005, "delta_ms": -716.3, "pct": -61.15, "speedup": 2.574},
+    "buckets_s": {
+      "ep_moe_s": 24.922826,
+      "mla_attn_s": 8.811373,
+      "wo_ab_s": 5.269308,
+      "hc_norm_s": 3.984255,
+      "qkv_proj_s": 3.899850,
+      "shexp_s": 3.683988,
+      "handoff_engram_s": 2.601119,
+      "select_topk_s": 1.426106,
+      "router_top6_s": 1.317597,
+      "commit_src_s": 0.603279,
+      "head_s": 0.455005
+    }
+  },
+  "total_new_gpu_faults": 0
+}
