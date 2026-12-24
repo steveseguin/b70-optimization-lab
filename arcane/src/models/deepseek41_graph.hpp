@@ -1642,12 +1642,15 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-28G: one-wave MLA for every prefill M >= 17 and for wide steps of >= 13 slots (deepseek41_mla_int8_fast.hpp).
     bool mla_fast_ = env_flag("B70_DSV41_MLA_FAST", true);
     bool mla_ragged_h64_ = env_flag("B70_DSV41_MLA_RAGGED_H64", true);   // Wave-28Q: equal bits either way
+    bool mla_wide_h64_ = env_flag("B70_DSV41_MLA_WIDE_H64", true);       // Wave-28U: equal bits either way, needs mla_direct_
     // Wave-28P: wide MLA steps read the window rings in place, bit-identical; 0 stages the windows as before.
     bool mla_direct_ = env_flag("B70_DSV41_MLA_PREFETCH", true);
     // Wave-28H: combine + norm + next mix in one pass over the HC streams, M = 13 .. 159 (deepseek41_hc_fast.hpp).
     bool hc_fast_ = env_flag("B70_DSV41_HC_FAST", true);
     // Wave-28I: router and Lightning indexer matmuls from BF16 VNNI shadows, M = 13 .. 512 (deepseek41_f32_fast.hpp).
     bool f32_fast_ = env_flag("B70_DSV41_F32_FAST", true);
+    // Wave-28U: the router top-6 with one thread per token; equal bits either way (deepseek41_f32_fast.hpp).
+    bool route_topk_fast_ = env_flag("B70_DSV41_ROUTE_TOPK_FAST", true);
     bool f32_shadows_ready_ = false;
     bool f32_shadows_valid_ = true;
     // Wave-28K: the Q6_K output.weight for 9 .. 32 rows in one launch, bit-identical (deepseek41_head_fast.hpp).
@@ -4100,7 +4103,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
-                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d\n",
+                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4152,7 +4155,13 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(use_mla_fast()), int(hc_fast_), int(f32_shadows_ready_), int(head_fast_),
                      int(use_moe_int8(17) && moe_v2_), int(woa_fuse_ && use_mla_fast()), int(dense_v2_),
                      int(use_moe_int8(17) && moe_v2_ && moe_v3_), int(use_moe_int8(17) && moe_v2_ && moe_v3_ && moe_v4_),
-                     int(woab_v2_ && (use_q8p_int8(17) || use_q6k5k_int8(17))));
+                     int(woab_v2_ && (use_q8p_int8(17) || use_q6k5k_int8(17))),
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+                     int(route_topk_fast_),
+#else
+                     0,
+#endif
+                     int(use_mla_fast() && mla_direct_ && mla_wide_h64_));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -6066,7 +6075,7 @@ private:
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
                 woa_int8 = can_fuse_woa_int8(q, b, rk, M) &&
                            dsv41_mla_fast::try_attend_wide_woa_int8(q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio,
-                                                                    rk.win_scratch, rk.attn, mla_direct_);
+                                                                    rk.win_scratch, rk.attn, mla_direct_, mla_wide_h64_);
 #endif
                 if (woa_int8) {
                     batched = true;
@@ -7059,8 +7068,14 @@ private:
         const size_t slots = size_t(M) * kTopK;
         auto* route_ids = reinterpret_cast<int32_t*>(rk.route_packet);
         auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
-        dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, route_ids, route_w, M, kExperts, kTopK,
-                                       weights_scale, 1e-20f);
+        bool top6_done = false;
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        top6_done = route_topk_fast_ && dsv41_f32_fast::try_route_topk_fast(q, rk.router_logits, b.exp_probs_b, route_ids,
+                                                                            route_w, M, kExperts, kTopK, weights_scale, 1e-20f);
+#endif
+        if (!top6_done)
+            dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, route_ids, route_w, M, kExperts, kTopK,
+                                           weights_scale, 1e-20f);
         profile_end(q, bp_.router_top6_s);
         const auto shared = [&] {
             profile_end(q, bp_.ep_moe_s);

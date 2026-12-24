@@ -11,6 +11,9 @@
 // segments meet in SLM at the end, which keeps narrow outputs (N = 32, 384) on many threads.
 //
 // Balanced only. B70_DSV41_F32_FAST=0 allocates nothing and restores the shipped calls.
+//
+// Wave-28U: try_route_topk_fast, the top-6 of the router logits with one thread per token instead of a 384-item work-group
+// with seven barriers. Equal bits; B70_DSV41_ROUTE_TOPK_FAST=0 restores launch_dsv41_route_top6.
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -19,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace b70::dsv41_f32_fast {
 
@@ -194,8 +198,11 @@ struct Kernel {
 template <class C>
 inline bool launch(sycl::queue& q, const void* shadow, const float* X, float* Y, int M, int N, int K) {
     const auto disjoint = [&](const void* p, size_t bytes) {
-        const uintptr_t y0 = uintptr_t(Y), y1 = y0 + size_t(M) * N * sizeof(float), p0 = uintptr_t(p);
-        return y1 <= p0 || p0 + bytes <= y0;
+        const size_t ybytes = size_t(M) * N * sizeof(float);
+        const uintptr_t y0 = uintptr_t(Y), p0 = uintptr_t(p);
+        if (ybytes > UINTPTR_MAX - y0 || bytes > UINTPTR_MAX - p0) return false;
+        const uintptr_t y1 = y0 + ybytes, p1 = p0 + bytes;
+        return y1 <= p0 || p1 <= y0;
     };
     if (!shadow || !X || !Y || !q.is_in_order() || M < 1 || N < 16 || N % C::cols || K % (16 * C::Q * C::S) || K < 16 ||
         (uintptr_t(shadow) & 63u) || (uintptr_t(X) & 63u) || (uintptr_t(Y) & 63u) ||
@@ -212,14 +219,16 @@ inline bool launch(sycl::queue& q, const void* shadow, const float* X, float* Y,
 inline constexpr int kMinM = 13, kMaxM = 512;
 inline constexpr int kExperts = 384, kEmbd = 5120, kIdxQ = 4096, kQLora = 1280, kIdxHeads = 32;
 
+// Only S and Two fix the order of the sums. Wave-28U changed the other parameters of try_router: equal bits.
+//
 // Each returns false without launching when the width, a buffer's alignment or an overlap does not suit it.
 inline bool try_router(sycl::queue& q, const void* shadow, const float* X, float* Y, int M) {
     if (M < kMinM || M > kMaxM) return false;
     const auto go = [&]<class C>(C) { return launch<C>(q, shadow, X, Y, M, kExperts, kEmbd); };
-    if (M <= 32) return go(Config<1, 2, 2, 1, 32, 3, true, 1, 1, false>{});
+    if (M <= 32) return go(Config<1, 1, 2, 2, 32, 3, true, 2, 1, true>{});
     if (M <= 64) return go(Config<2, 2, 1, 2, 16, 3, true, 1, 1, true>{});
-    if (M <= 128) return go(Config<2, 2, 2, 2, 8, 3, true, 2, 1, true>{});
-    if (M <= 256) return go(Config<2, 2, 3, 2, 8, 3, true, 2, 1, true>{});
+    if (M <= 128) return go(Config<2, 2, 4, 1, 8, 3, true, 2, 1, true>{});
+    if (M <= 256) return go(Config<4, 1, 2, 3, 8, 3, true, 2, 1, true>{});
     if (M <= 320) return go(Config<2, 4, 4, 1, 8, 3, true, 1, 1, true>{});
     return go(Config<2, 4, 6, 1, 5, 3, true, 2, 1, true>{});
 }
@@ -237,6 +246,185 @@ inline bool try_idx_proj(sycl::queue& q, const void* shadow, const float* X, flo
     const auto go = [&]<class C>(C) { return launch<C>(q, shadow, X, Y, M, kIdxHeads, kEmbd); };
     if (M <= 128) return go(Config<1, 1, 1, 1, 32, 3, true, 2, 2, false>{});
     return go(Config<1, 1, 2, 1, 16, 3, true, 2, 2, false>{});
+}
+
+// launch_dsv41_route_topk for one token per sub-group, equal bits. log1p is a branch with a table load, 24 of them in a row
+// cost 10 us. So native math ranks the experts first; only those that can still be in the top K, seven or eight as a rule,
+// get the shipped expression, all in one pass. Lane l holds experts l, l + 16, ...
+//
+// Why no expert is lost: let A be the native selection value, S the shipped one, |A - S| <= e. T is the K-th largest of the
+// 16 per-lane maxima of A, so at least K experts have A >= T. An expert i of the true top K has S_i >= S_j for one of them,
+// so A_i >= T - 2e. e is kDelta plus the rounding of the bias sum. NaN, large values and more than 16 candidates take
+// all_exact().
+template <int N, int K>
+struct RouteTopkKernel {
+    static constexpr int SG = 16, V = N / SG;
+    static_assert(N % SG == 0 && V <= 32 && K <= SG);
+    static constexpr float kMaxLogit = 1024.0f, kMaxSel = 1024.0f;
+    static constexpr float kDelta = 1e-3f;   // |approx - score| <= 4e-4 for every FP32 x <= kMaxLogit
+    const float *logits, *bias;
+    int32_t* ids;
+    float* weights;
+    float w_scale, norm_eps;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>,
+                                                           sycl::ext::oneapi::experimental::sub_group_size<SG>};
+    }
+    static float score(float x) {
+        const float sp = x > 20.0f ? x : sycl::log1p(sycl::exp(x));
+        return sycl::sqrt(sp);
+    }
+    static float approx(float x) {
+        return sycl::native::sqrt(x > 20.0f ? x : sycl::native::log(1.0f + sycl::native::exp(x)));
+    }
+    // FP32 order as unsigned integers, -0 equal to +0.
+    static uint32_t rank_of(float sel) {
+        const uint32_t bits = sycl::bit_cast<uint32_t>(sel == 0.0f ? 0.0f : sel);
+        return bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const uint32_t lane = sg.get_local_linear_id();
+        const size_t m = it.get_group(0);
+        const float* x = logits + m * N;
+        float a[V], b[V];
+#pragma unroll
+        for (int j = 0; j < V; ++j) a[j] = x[uint32_t(j * SG) + lane];
+        if (bias) {
+#pragma unroll
+            for (int j = 0; j < V; ++j) b[j] = bias[uint32_t(j * SG) + lane];
+        } else {
+#pragma unroll
+            for (int j = 0; j < V; ++j) b[j] = 0.0f;
+        }
+        float top = -std::numeric_limits<float>::infinity();
+        uint32_t odd = 0;
+#pragma unroll
+        for (int j = 0; j < V; ++j) {
+            const float v = approx(a[j]) + b[j];
+            odd |= uint32_t(!(a[j] <= kMaxLogit)) | uint32_t(!(sycl::fabs(v) <= kMaxSel));
+            a[j] = v;
+            top = v > top ? v : top;
+        }
+        float t = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            t = sycl::reduce_over_group(sg, top, sycl::maximum<float>());
+            top = top >= t ? -std::numeric_limits<float>::infinity() : top;   // equal maxima leave together: T only drops
+        }
+        // Fewer than K distinct maxima leave t = -inf: every expert is a candidate, so all_exact() runs.
+        const float cut = t - (2.0f * kDelta + sycl::fabs(t) * 0x1p-20f);
+        uint32_t cand = 0;
+#pragma unroll
+        for (int j = 0; j < V; ++j) cand |= a[j] >= cut ? 1u << j : 0u;
+        const uint32_t n = sycl::reduce_over_group(sg, sycl::popcount(cand), sycl::plus<uint32_t>());
+        if (sycl::reduce_over_group(sg, odd, sycl::bit_or<uint32_t>()) || n > uint32_t(SG) || n < uint32_t(K)) {
+            all_exact(sg, lane, m);
+            return;
+        }
+        // Candidate c, in expert order, to lane c.
+        uint32_t mine = 0;
+#pragma unroll 1
+        for (uint32_t c = 0; c < n; ++c) {
+            const uint32_t own = cand ? sycl::ctz(cand) * SG + lane : ~0u;
+            const uint32_t id = sycl::reduce_over_group(sg, own, sycl::minimum<uint32_t>());
+            cand = own == id ? cand & (cand - 1u) : cand;
+            mine = lane == c ? id : mine;
+        }
+        const float s = score(x[mine]);
+        const uint32_t rank = rank_of(s + (bias ? bias[mine] : 0.0f));
+        uint64_t key = lane < n ? (uint64_t(rank) << 32) | uint32_t(~lane) : 0;
+        uint32_t id = 0;
+        float sum = 0.0f, own = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const uint64_t best = sycl::reduce_over_group(sg, key, sycl::maximum<uint64_t>());
+            key = key == best ? 0 : key;
+            const auto from = sycl::id<1>(~uint32_t(best));
+            const uint32_t id_k = sycl::select_from_group(sg, mine, from);
+            const float s_k = sycl::select_from_group(sg, s, from);
+            sum = k ? sum + s_k : s_k;
+            id = lane == uint32_t(k) ? id_k : id;
+            own = lane == uint32_t(k) ? s_k : own;
+        }
+        store(lane, m, id, own, sum);
+    }
+
+    void store(uint32_t lane, size_t m, uint32_t id, float s, float sum) const {
+        if (lane >= uint32_t(K)) return;
+        ids[m * K + lane] = int32_t(id);
+        weights[m * K + lane] = (s / (sum + norm_eps)) * w_scale;
+    }
+
+    // The shipped expression for every expert; each round takes the largest rank, the lower expert on a tie.
+    void all_exact(sycl::sub_group sg, uint32_t lane, size_t m) const {
+        const float* x = logits + m * N;
+        uint32_t rank[V];
+#pragma unroll
+        for (int j = 0; j < V; ++j) {
+            const uint32_t i = uint32_t(j * SG) + lane;
+            rank[j] = rank_of(score(x[i]) + (bias ? bias[i] : 0.0f));
+        }
+        uint32_t chosen[K]{}, mine = 0;
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            uint32_t top = rank[0], at = 0;
+#pragma unroll
+            for (int j = 1; j < V; ++j) {
+                at = rank[j] > top ? uint32_t(j) : at;
+                top = sycl::max(rank[j], top);
+            }
+            const uint64_t best = sycl::reduce_over_group(sg, (uint64_t(top) << 32) | uint32_t(~(at * SG + lane)),
+                                                          sycl::maximum<uint64_t>());
+            uint32_t id = ~uint32_t(best);
+            if (uint32_t(best >> 32) == 0) id = first_free(chosen, k);
+            chosen[k] = id;
+            mine = lane == uint32_t(k) ? id : mine;
+#pragma unroll
+            for (int j = 0; j < V; ++j) rank[j] = id == uint32_t(j * SG) + lane ? 0u : rank[j];
+        }
+        const float s = score(x[mine]);
+        float sum = sycl::group_broadcast(sg, s, 0);
+#pragma unroll
+        for (int k = 1; k < K; ++k) sum = sum + sycl::group_broadcast(sg, s, k);
+        store(lane, m, mine, s, sum);
+    }
+
+    // Rank 0 also marks the experts already taken. It is a real rank only for a NaN of all ones, the smallest key there is,
+    // so every expert left has it and the lowest free one is next.
+    static uint32_t first_free(const uint32_t (&chosen)[K], int n) {
+        uint32_t id = 0;
+        for (int r = 0; r < n; ++r)
+#pragma unroll
+            for (int k = 0; k < K; ++k) id += k < n && chosen[k] == id ? 1u : 0u;
+        return id;
+    }
+};
+
+// False without launching if the call is not one that launch_dsv41_route_topk would accept with these sizes.
+inline bool try_route_topk_fast(sycl::queue& q, const float* logits, const float* exp_probs_b, int32_t* out_ids,
+                                float* out_weights, int M, int n_expert, int top_k, float w_scale, float norm_eps) {
+    constexpr int N = 384, K = 6;
+    const auto positive = [](float x) { return x > 0.0f && x <= std::numeric_limits<float>::max(); };
+    if (n_expert != N || top_k != K || M < 1 || !q.is_in_order() || !logits || !out_ids || !out_weights ||
+        !positive(w_scale) || !positive(norm_eps))
+        return false;
+    struct Range { const void* p; size_t bytes; };
+    const size_t in = size_t(M) * N * 4, out = size_t(M) * K * 4;
+    const auto valid = [](Range r) { return uintptr_t(r.p) % 4 == 0 && r.bytes <= UINTPTR_MAX - uintptr_t(r.p); };
+    const auto apart = [](Range a, Range b) {
+        return uintptr_t(a.p) + a.bytes <= uintptr_t(b.p) || uintptr_t(b.p) + b.bytes <= uintptr_t(a.p);
+    };
+    const Range x{logits, in}, b{exp_probs_b, exp_probs_b ? N * sizeof(float) : 0}, i{out_ids, out}, w{out_weights, out};
+    if (!valid(x) || !valid(b) || !valid(i) || !valid(w) || !apart(i, w) || !apart(i, x) || !apart(w, x) ||
+        (exp_probs_b && (!apart(i, b) || !apart(w, b))))
+        return false;
+    using Kn = RouteTopkKernel<N, K>;
+    q.parallel_for(sycl::nd_range<1>{size_t(M) * Kn::SG, size_t(Kn::SG)},
+                   Kn{logits, exp_probs_b, out_ids, out_weights, w_scale, norm_eps});
+    return true;
 }
 
 } // namespace b70::dsv41_f32_fast
