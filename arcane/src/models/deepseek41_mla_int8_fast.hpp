@@ -14,14 +14,23 @@
 // values cannot reach 1.15x: the kernel without any P * V work is only 1.12x faster than QM8_BLOCK.
 //
 // B70_DSV41_MLA_FAST=0 restores QM8_BLOCK at M = 256 / 512, H32_SPLIT_SLM elsewhere, and split-K in every wide step.
+//
+// Wave-28M, wide steps of 17..32 slots: the only reader of the output is the INT8 wo_a, one group of 8 heads x 512 dims per
+// row. A work-group holds 4 whole groups, so its epilogue rounds them itself (dsv41_q8p_int8::Rows, lossy): a quarter of
+// the FP32 bytes and no second pass. The attention arithmetic and its full 16-bit K / V are unchanged. The same epilogue
+// in the ragged prefill kernel lost (MLA + wo_a 0.93-0.99x up to M = 256, 1.0x at 512), so prefill keeps FP16 rows.
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "xe2_dsv41_wide_attn.hpp"
+#include "deepseek41_q8p_int8_fast.hpp"
 
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -38,6 +47,11 @@ constexpr int blocks_for(int M) {
 constexpr int block_begin(int M, int blocks, int b) { return int(int64_t(M) * b / blocks); }
 static_assert(blocks_for(17) == 17 && blocks_for(275) == 32 && blocks_for(512) == 32 && blocks_for(513) == 64);
 static_assert(block_begin(513, 64, 64) == 513 && block_begin(275, 32, 1) == 8);
+
+// The INT8 wo_a input at the front of the [M, 32768] FP32 attention buffer, a quarter of it (rows_bytes(M, 4096, 8)).
+inline dsv41_q8p_int8::Rows woa_rows(void* attn, int M) noexcept {
+    return dsv41_q8p_int8::rows_at(attn, M, dsv41_q8p_int8::kOIn, dsv41_q8p_int8::kOGroups);
+}
 
 struct RaggedPrefillKernel {
     using Base = at::qtile_detail::Dsv41MlaQTilePrefillKernel<kMaxQm, false>;
@@ -72,6 +86,225 @@ struct RaggedPrefillKernel {
         }
         es::barrier();
         for (int q = 0; q < nq; ++q) b.run_query(m0 + q, q, tid, qg, ds, h0);
+    }
+};
+
+// One query of a 32-head work-group with INT8 wo_a rows as output. attend() is Dsv41MlaQTilePrefillKernel::run_query
+// <GATHER = false> up to the normalization; only the source addresses are arguments.
+struct WoaInt8Query {
+    using Base = at::dpas_detail::GroupedMlaDpasKernel<4, false, true, true, true>;
+    static constexpr int RC = 8, BK = 16, D_SLICES = 8, RD = Base::ROW_DWORDS;
+    static constexpr uint32_t ROPE_OFF = Base::SLM_TOTAL_BYTES, SLM = ROPE_OFF + 256u;   // [32] cos, then [32] -sin
+    static constexpr uint32_t MAX_OFF = Base::SLM_SCORE_OFF;   // 32 x |max|; the scores are dead after the last tile
+    static_assert(SLM <= 55488u && Base::WG_THREADS == 32 && RD == 8 && at::kHeads == 64 && at::kHeadDim == 512);
+    const float* sinks;
+    float scale;
+    at::detail::Rope rope;
+    int ratio, M, mp;    // mp = pad32(M)
+    int8_t* y;           // [M, 8 groups, 4096], odd K blocks negated
+    float* ys;           // [8, mp]
+
+    // Thread tid owns pair tid, in the operation order of the H32 epilogue.
+    ESIMD_INLINE void rope_entry(int tid, int pos) const SYCL_ESIMD_FUNCTION {
+        float theta = float(pos);
+        for (int j = 0; j < tid; ++j) theta *= rope.theta_step;
+        float a = theta;
+        if (rope.yarn) {
+            const float t = (float(tid) - rope.low) / (rope.high - rope.low);
+            const float ramp = 1.0f - (t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t));
+            a = (theta * (1.0f / 16.0f)) * (1.0f - ramp) + theta * ramp;
+        }
+        const uint32_t off = ROPE_OFF + uint32_t(tid * 4);
+        at::es::slm_scalar_store<float>(off, sycl::cos(a) * rope.magnitude);
+        at::es::slm_scalar_store<float>(off + 128u, -sycl::sin(a) * rope.magnitude);
+    }
+
+    // qp: [64, 512] FP32 query; raw: its len = min(pos + 1, kSwa) window rows; m: output row.
+    ESIMD_INLINE void run(const float* qp, const sycl::half* raw, const sycl::half* comp, const int32_t* topk, int sel,
+                          int pos, int m, int tid, int h_wg) const SYCL_ESIMD_FUNCTION {
+        namespace es = at::es;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        namespace dd = at::dpas_detail;
+        using hf = sycl::half;
+        constexpr auto a4 = es::properties{es::alignment<4>};
+        constexpr auto a64 = es::properties{es::alignment<64>};
+        const int qg = tid >> 3, ds = tid & 7, h0 = h_wg * 32 + qg * RC;
+        const int visible = ratio ? (pos + 1) / ratio : 0;
+        const int len = (pos + 1 < at::kSwa) ? (pos + 1) : at::kSwa;
+
+        es::simd<hf, RC * 16> q_hi[4], q_lo[4];
+        es::simd<float, RC * 16> acc[4];
+        #pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            acc[dt] = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < RC; ++r) {
+                const es::simd<float, 16> qf =
+                    es::block_load<float, 16>(qp + size_t(h0 + r) * at::kHeadDim + ds * 64 + dt * 16, a4);
+                const es::simd<hf, 16> qh(qf);
+                q_hi[dt].template select<16, 1>(r * 16) = qh;
+                q_lo[dt].template select<16, 1>(r * 16) = es::simd<hf, 16>(qf - es::simd<float, 16>(qh));
+            }
+        }
+        const float sink = sinks[h0 + ds];
+        float m_run = sink;
+        float l_run = ((std::bit_cast<uint32_t>(sink) & 0x7f800000u) != 0x7f800000u) ? 1.0f : 0.0f;
+
+        const int n_raw = (len + BK - 1) / BK, tiles = n_raw + (sel + BK - 1) / BK;
+        const es::simd<int32_t, 16> lane(0, 1);
+        #pragma unroll 1
+        for (int t = 0; t < tiles; ++t) {
+            const bool is_raw = t < n_raw;
+            const int tb = (is_raw ? t : t - n_raw) * BK;
+            es::simd<int32_t, 16> vmask;
+            es::simd<uint32_t, 16> byte_off;
+            const hf* base;
+            if (is_raw) {
+                vmask = es::simd<int32_t, 16>(lane < (len - tb));
+                base = raw + size_t(tb) * at::kHeadDim;
+                byte_off = es::simd<uint32_t, 16>(lane) * uint32_t(at::kHeadDim * 2);
+            } else {
+                es::simd<int32_t, 16> ids(-1);
+                if (tb + 16 <= sel) ids = es::block_load<int32_t, 16>(topk + tb, a4);
+                else for (int k = 0; k < sel - tb; ++k) ids[k] = topk[tb + k];
+                const es::simd_mask<16> ok = (ids >= 0) & (ids < visible);
+                if (!ok.any()) continue;   // uniform across the work-group
+                vmask = es::simd<int32_t, 16>(ok);
+                base = comp;
+                es::simd<int32_t, 16> safe = ids;
+                safe.merge(0, !ok);
+                byte_off = es::simd<uint32_t, 16>(safe) * uint32_t(at::kCompRowHalfs * 2);
+            }
+            if (tid == 0) es::slm_block_store<int32_t, 16>(Base::SLM_MASK_OFF, vmask);
+            es::simd<uint32_t, RD> rows[16];
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                const auto* row = reinterpret_cast<const uint32_t*>(reinterpret_cast<const char*>(base) + uint32_t(byte_off[k]));
+                rows[k] = vmask[k] ? es::block_load<uint32_t, RD>(row + tid * RD, a4) : es::simd<uint32_t, RD>(0u);
+            }
+            dd::store_chunk_to_slm<true>(rows, tid, Base::SLM_K_OFF);
+            es::barrier();
+            dd::store_chunk_to_slm<false>(rows, tid, Base::SLM_V_OFF);
+            {
+                es::simd<float, RC * 16> sc = 0.0f;
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const es::simd<hf, 256> kb = es::slm_block_load<hf, 256>(Base::SLM_K_OFF + uint32_t((ds * 4 + dt) * 512));
+                    sc = xmx::dpas<8, RC, float>(sc, kb, q_hi[dt]);
+                    sc = xmx::dpas<8, RC, float>(sc, kb, q_lo[dt]);
+                }
+                #pragma unroll
+                for (int r = 0; r < RC; ++r)
+                    es::slm_block_store<float, 16>(Base::SLM_SCORE_OFF + uint32_t(((qg * RC + r) * D_SLICES + ds) * 64),
+                                                   sc.template select<16, 1>(r * 16));
+            }
+            es::barrier();
+            {
+                es::simd<float, 16> s = 0.0f;
+                const uint32_t so = Base::SLM_SCORE_OFF + uint32_t(tid * D_SLICES * 64);
+                #pragma unroll
+                for (int d = 0; d < D_SLICES; ++d) s += es::slm_block_load<float, 16>(so + uint32_t(d * 64));
+                s *= scale;
+                const es::simd<int32_t, 16> vm = es::slm_block_load<int32_t, 16>(Base::SLM_MASK_OFF);
+                es::simd<hf, 16> p_hi(hf(0.0f)), p_lo(hf(0.0f));
+                float alpha = 1.0f;
+                if ((vm != 0).any()) {
+                    s.merge(-std::numeric_limits<float>::infinity(), vm == 0);
+                    const float bm = es::hmax<float>(s), nm = (bm > m_run) ? bm : m_run;
+                    alpha = (l_run > 0.0f) ? ((m_run == nm) ? 1.0f : sycl::exp(m_run - nm)) : 0.0f;
+                    es::simd<float, 16> diff = s - nm;
+                    diff.merge(-88.0f, vm == 0);
+                    es::simd<float, 16> p = es::exp(diff);
+                    p.merge(0.0f, vm == 0);
+                    l_run = l_run * alpha + es::reduce<float>(p, std::plus<>{});
+                    m_run = nm;
+                    p_hi = es::simd<hf, 16>(p);
+                    p_lo = es::simd<hf, 16>(p - es::simd<float, 16>(p_hi));
+                }
+                es::slm_block_store<hf, 16>(Base::SLM_PHI_OFF + uint32_t(tid * 32), p_hi);
+                es::slm_block_store<hf, 16>(Base::SLM_PLO_OFF + uint32_t(tid * 32), p_lo);
+                es::slm_scalar_store<float>(Base::SLM_ALPHA_OFF + uint32_t(tid * 4), alpha);
+            }
+            es::barrier();
+            {
+                const es::simd<float, 8> al = es::slm_block_load<float, 8>(Base::SLM_ALPHA_OFF + uint32_t(qg * 32));
+                const es::simd<hf, RC * 16> p_hi = es::slm_block_load<hf, RC * 16>(Base::SLM_PHI_OFF + uint32_t(qg * 256));
+                const es::simd<hf, RC * 16> p_lo = es::slm_block_load<hf, RC * 16>(Base::SLM_PLO_OFF + uint32_t(qg * 256));
+                #pragma unroll
+                for (int r = 0; r < RC; ++r) {
+                    const float a = al[r];
+                    if (a != 1.0f) {
+                        #pragma unroll
+                        for (int dt = 0; dt < 4; ++dt) acc[dt].template select<16, 1>(r * 16) *= a;
+                    }
+                }
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const es::simd<hf, 256> vb = es::slm_block_load<hf, 256>(Base::SLM_V_OFF + uint32_t((ds * 4 + dt) * 512));
+                    acc[dt] = xmx::dpas<8, RC, float>(acc[dt], vb, p_hi);
+                    acc[dt] = xmx::dpas<8, RC, float>(acc[dt], vb, p_lo);
+                }
+            }
+        }
+        es::barrier();
+        es::slm_scalar_store<float>(Base::SLM_ALPHA_OFF + uint32_t(tid * 4), (l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+        es::barrier();
+
+        // Normalize, inverse RoPE of dims 448..511, largest |x| as bits (NaN > Inf > every number).
+        const es::simd<float, 8> inv_l = es::slm_block_load<float, 8>(Base::SLM_ALPHA_OFF + uint32_t(qg * 32));
+        #pragma unroll
+        for (int dt = 0; dt < 4; ++dt)
+            #pragma unroll
+            for (int r = 0; r < RC; ++r) acc[dt].template select<16, 1>(r * 16) *= float(inv_l[r]);
+        if (ds == 7) {
+            const es::simd<float, 32> c = es::slm_block_load<float, 32>(ROPE_OFF);
+            const es::simd<float, 32> s = es::slm_block_load<float, 32>(ROPE_OFF + 128u);
+            #pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                const es::simd<float, 64> c8 = c.template replicate_vs_w_hs<8, 0, 8, 1>(dt * 8);
+                const es::simd<float, 64> s8 = s.template replicate_vs_w_hs<8, 0, 8, 1>(dt * 8);
+                const es::simd<float, 64> a = acc[dt].template select<64, 2>(0), b = acc[dt].template select<64, 2>(1);
+                acc[dt].template select<64, 2>(0) = a * c8 - b * s8;
+                acc[dt].template select<64, 2>(1) = a * s8 + b * c8;
+            }
+        }
+        es::simd<uint32_t, 128> u = 0u;
+        #pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            const es::simd<uint32_t, 128> b = acc[dt].template bit_cast_view<uint32_t>();
+            u = es::max<uint32_t>(u, es::simd<uint32_t, 128>(b & 0x7fffffffu));
+        }
+        es::slm_block_store<uint32_t, 1>(MAX_OFF + uint32_t(tid) * 4u, es::simd<uint32_t, 1>(es::hmax<uint32_t>(u)), a4);
+        es::barrier();
+        const uint32_t top = es::hmax<uint32_t>(es::slm_block_load<uint32_t, 8>(MAX_OFF + uint32_t(qg) * 32u, a4));
+
+        // The rounding rules of dsv41_q8p_int8::QuantKernel.
+        const bool nan = top > 0x7f800000u;
+        const float mag = sycl::bit_cast<float>(std::min(top, dsv41_q8p_int8::kHalfMaxBits));
+        const bool zero = nan || mag < 1e-30f;
+        const float inv = zero ? 0.0f : 127.0f / mag;
+        if (ds == 0) {
+            float* row = ys + size_t(h0 / RC) * mp;
+            row[m] = nan ? sycl::bit_cast<float>(0x7fc00000u) : zero ? 0.0f : mag * (1.0f / 127.0f);
+            if (m == M - 1) {   // the last 32-row tile of a ragged M loads all 32 scales
+                #pragma unroll 1
+                for (int i = M; i < mp; ++i) row[i] = 0.0f;
+            }
+        }
+        int8_t* out = y + (size_t(m) * at::kHeads + h0) * at::kHeadDim + ds * 64;
+        #pragma unroll
+        for (int r = 0; r < RC; ++r) {
+            es::simd<int8_t, 64> b = int8_t(0);
+            if (!zero) {
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const es::simd<float, 16> f =
+                        es::rnde<float>(es::simd<float, 16>(acc[dt].template select<16, 1>(r * 16) * (dt < 2 ? inv : -inv)));
+                    b.template select<16, 1>(dt * 16) = es::simd<int8_t, 16>(es::simd<float, 16>(es::min(es::max(f, -127.0f), 127.0f)));
+                }
+            }
+            es::block_store<int8_t, 64>(out + r * at::kHeadDim, b, a64);
+        }
     }
 };
 
@@ -161,13 +394,38 @@ struct WideWholeKernel {
     }
 };
 
+// The same launch with INT8 wo_a rows. Slot m writes row m.
+struct WideWholeWoaInt8Kernel {
+    WoaInt8Query a;
+    WideWholeKernel k;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        at::es::slm_init<WoaInt8Query::SLM>();
+        namespace w = at::wide_detail;
+        constexpr auto all = std::make_index_sequence<WideWholeKernel::kSlots>{};
+        const int m = int(it.get_group(1)), tid = int(it.get_local_id(1));
+        const int ps = int(WideWholeKernel::pick(k.pos_sel, m, all)), pos = ps >> 10, sel = ps & 1023;
+        const auto* comp = sel ? reinterpret_cast<const sycl::half*>(
+                                     k.comp_base + uintptr_t(WideWholeKernel::pick(k.comp_off, m, all)) * 64) : nullptr;
+        a.rope_entry(tid, pos);
+        at::es::barrier();
+        a.run(k.queries + size_t(m) * w::width, k.scratch + size_t(m) * w::window, comp,
+              sel ? k.topk + size_t(m) * at::kTopK : nullptr, sel,
+              pos, m, tid, int(it.get_group(0)));
+    }
+};
+
 // Card-4 crossover against split-K S = 8; see the Wave-28G report.
 inline constexpr int kWideWholeMinM = 13;
 
 // attend_and_update_window_dpas_wide(H32_SPLIT_SLM, fused pack, no split-K) in one attention launch.
 inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                             const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
-                            sycl::half* out_hf, float* out_sx, int min_m = kWideWholeMinM) {
+                            sycl::half* out_hf, float* out_sx, int min_m = kWideWholeMinM, bool woa_int8 = false) {
     namespace w = at::wide_detail;
     if (M < min_m || !out_hf) return false;
     w::check_shape(q, M, ratio);
@@ -201,11 +459,27 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
                        w::StageWindowWideEsimdKernel{s, kv + size_t(x.first) * at::kHeadDim, win});
     });
     using B = WideWholeKernel::Base;
-    q.parallel_for(sycl::nd_range<2>{{B::WGs_PER_TOKEN, size_t(M) * B::WG_THREADS}, {1, B::WG_THREADS}}, k);
+    const sycl::nd_range<2> range{{B::WGs_PER_TOKEN, size_t(M) * B::WG_THREADS}, {1, B::WG_THREADS}};
+    if (woa_int8) {
+        const auto r = woa_rows(out_hf, M);
+        q.parallel_for(range, WideWholeWoaInt8Kernel{
+            {sinks, k.scale, k.rope, ratio, M, int(dsv41_q8p_int8::pad32(M)), r.x, r.scale}, k});
+    } else q.parallel_for(range, k);
     each_slice([&](at::WideSlice x, const at::KernelWideAttnSlots& s, sycl::half* win) {
         q.parallel_for(sycl::nd_range<1>{size_t(x.count) * 8, 8}, w::UpdateRingWideEsimdKernel{s, win});
     });
     return true;
+}
+
+// attn: the 64-byte aligned [M, 32768] FP32 attention buffer; it receives woa_rows(attn, M).
+inline bool try_attend_wide_woa_int8(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
+                                     const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
+                                     float* attn) {
+    if (M < kMinRows || M > (1 << 20) || !dsv41_q8p_int8::al64(attn)) return false;
+    if (size_t(M) * (at::kHeads * at::kHeadDim) * sizeof(float) > UINTPTR_MAX - reinterpret_cast<uintptr_t>(attn))
+        return false;
+    return try_attend_wide(q, slots, queries, kv, sinks, topk, M, ratio, scratch, reinterpret_cast<sycl::half*>(attn),
+                           attn + size_t(M) * (at::kHeads * at::kHeadDim / 2), kMinRows, true);
 }
 
 } // namespace b70::dsv41_mla_fast

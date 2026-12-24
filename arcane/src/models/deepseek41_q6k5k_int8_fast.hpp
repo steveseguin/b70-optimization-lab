@@ -11,10 +11,15 @@
 //   Q5_K: q * ds - dm is rounded to 8 bits of its largest magnitude. The minimum is folded in, so no input sums.
 //
 // Lossy against the FP16 kernels, so only non-verify Balanced / Speed steps may use it. B70_DSV41_Q6K5K_INT8_XMX=0
-// restores the FP16 path. The *_wins gates hold the Card-4 cold-DRAM ABBA result per shape.
+// restores the FP16 path. v2 (Wave-28M, B70_DSV41_DENSE_V2, for wo_a B70_DSV41_WOA_FUSE) picks the shapes that fill a
+// hardware wave: folding the K-quant tiles is compute, so idle threads cost time here. The *_wins gates hold the Card-4 cold-DRAM ABBA result per shape.
 #include "deepseek41_q8p_int8_fast.hpp"
 
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
 namespace b70::dsv41_q6k5k_int8 {
 
 namespace i8  = ::b70::dsv41_q8p_int8;
@@ -24,7 +29,7 @@ namespace es  = sycl::ext::intel::esimd;
 namespace esx = sycl::ext::intel::experimental::esimd;
 using hf = sycl::half;
 using i8::Args, i8::Plane, i8::Rows, i8::FromRows, i8::kBias, i8::mac, i8::store_tile, i8::to_half, i8::rope_tile;
-using i8::rows_at, i8::rows_bytes, i8::rows_ok, i8::pad32, i8::launch_quant;
+using i8::rows_at, i8::rows_bytes, i8::rows_ok, i8::pad32, i8::launch_quant, i8::io_ok;
 using Props = bal::detail::Props;
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -187,7 +192,7 @@ struct TeamKernel : Props {
     static_assert((!HALF || WN == 2) && !(HALF && ROPE));
     static constexpr int kWM = WM, kWN = WN, MT = 4, WG = WM * WN, ROWS = 32 * WM, COLS = 16 * WN, NB = 3;
     // At most 2 KB of SLM per thread, so that every hardware thread of an Xe core can be resident.
-    static constexpr int KC = (WM >= 8 ? 256 : 128) / (HALF && WM < 16 ? 2 : 1);
+    static constexpr int KC = WM < 4 ? 64 : (WM >= 8 ? 256 : 128) / (HALF && WM < 16 ? 2 : 1);
     static constexpr uint32_t DOFF = COLS * KC, BUF = DOFF + WN * (KC / 32) * 64;
     static constexpr uint32_t SWAP = NB * BUF, SLM = SWAP + (HALF ? WG * MT * 256 : 0);
     static_assert(SLM <= 2048 * WG && WG <= 64);
@@ -404,20 +409,6 @@ inline bool shexp_wins(int M) noexcept { return rows_ok(M); }
 inline constexpr int kEngramN = 25600, kEngramK = 6144;
 inline bool engram_kv_wins(int M) noexcept { return rows_ok(M); }
 
-struct Span { const void* p; size_t n; };
-// Every span is 64-byte aligned; the first `out` ones are written and overlap no other span.
-template <size_t C>
-inline bool io_ok(const sycl::queue& q, const Span (&s)[C], size_t out) {
-    if (!q.is_in_order()) return false;
-    for (const auto& v : s)
-        if (!v.p || (uintptr_t(v.p) & 63u) || v.n > UINTPTR_MAX - uintptr_t(v.p)) return false;
-    for (size_t i = 0; i < out; ++i)
-        for (size_t j = 0; j < C; ++j)
-            if (i != j && uintptr_t(s[i].p) < uintptr_t(s[j].p) + s[j].n && uintptr_t(s[j].p) < uintptr_t(s[i].p) + s[i].n)
-                return false;
-    return true;
-}
-
 template <class Q, bool ROPE>
 inline void gemm(sycl::queue& q, const Args<float>& a) {
     if (a.M <= 32) i8::submit<SplitKernel<Q, 4, 1, float, ROPE>>(q, a);
@@ -426,37 +417,58 @@ inline void gemm(sycl::queue& q, const Args<float>& a) {
     else i8::submit<TeamKernel<Q, 16, 2, float, ROPE>>(q, a);
 }
 
+// v2: no idle threads at 33..128 rows, 1.36 / 1.31 / 1.14x at 33 / 48 / 64 and 1.07 / 1.11x at 96 / 128.
+inline void wo_a_q6k_gemm(sycl::queue& q, const uint8_t* W, const Rows& r, hf* y, int M, bool v2) {
+    const Args<hf> a{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kOLora, 0, kOIn, M, kOGroups, 0u};
+    if (M <= 32) i8::submit<SplitKernel<Q6, 4, 2, hf>>(q, a);
+    else if (v2 && M <= 64) i8::submit<SplitKernel<Q6, 2, 2, hf>>(q, a);
+    else if (v2 && M <= 128) i8::submit<TeamKernel<Q6, 4, 2, hf>>(q, a);
+    else if (M <= 256) i8::submit<TeamKernel<Q6, 8, 2, hf>>(q, a);
+    else i8::submit<TeamKernel<Q6, 16, 2, hf>>(q, a);
+}
+
+// Wave-28M: i8::try_wo_a_prequant for the Q6_K blocks.
+[[nodiscard]] inline bool try_wo_a_prequant(sycl::queue& q, const uint8_t* W, const Rows& r, hf* y, int M) {
+    if (!wo_a_wins(M) || M > 32) return false;
+    const size_t m = size_t(M);
+    if (!io_ok(q, {{y, m * kOCat * 2}, {r.x, m * kOIn * kOGroups}, {r.scale, pad32(M) * kOGroups * 4},
+                   {W, weight_bytes<Q6>(kOCat, kOIn)}}, 1)) return false;
+    wo_a_q6k_gemm(q, W, r, y, M, true);
+    return true;
+}
+
 // y [M, 8192] FP16 = eight Q6_K groups of x [M, 32768]. scratch: rows_bytes(M, 4096, 8).
 template <class X>
-[[nodiscard]] inline bool try_wo_a(sycl::queue& q, const uint8_t* W, const X* x, void* scratch, hf* y, int M) {
+[[nodiscard]] inline bool try_wo_a(sycl::queue& q, const uint8_t* W, const X* x, void* scratch, hf* y, int M,
+                                   bool v2 = true) {
     if (!wo_a_wins(M)) return false;
     const size_t m = size_t(M);
     if (!io_ok(q, {{y, m * kOCat * 2}, {scratch, rows_bytes(M, kOIn, kOGroups)}, {x, m * kQDim * sizeof(X)},
                    {W, weight_bytes<Q6>(kOCat, kOIn)}}, 2)) return false;
     const Rows r = rows_at(scratch, M, kOIn, kOGroups);
     launch_quant(q, FromRows<X>{x}, r, M, kOIn, kOGroups);
-    const Args<hf> a{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kOLora, 0, kOIn, M, kOGroups, 0u};
-    if (M <= 32) i8::submit<SplitKernel<Q6, 4, 2, hf>>(q, a);
-    else if (M <= 256) i8::submit<TeamKernel<Q6, 8, 2, hf>>(q, a);
-    else i8::submit<TeamKernel<Q6, 16, 2, hf>>(q, a);
+    wo_a_q6k_gemm(q, W, r, y, M, v2);
     return true;
 }
 
 // y [M, 5120] = x [M, 8192] FP16 . W^T, Q6_K. scratch: rows_bytes(M, 8192).
-[[nodiscard]] inline bool try_wo_b(sycl::queue& q, const uint8_t* W, const hf* x, void* scratch, float* y, int M) {
+[[nodiscard]] inline bool try_wo_b(sycl::queue& q, const uint8_t* W, const hf* x, void* scratch, float* y, int M,
+                                   bool v2 = true) {
     if (!wo_b_wins(M)) return false;
     const size_t m = size_t(M);
     if (!io_ok(q, {{y, m * kEmbd * 4}, {scratch, rows_bytes(M, kOCat)}, {x, m * kOCat * 2},
                    {W, weight_bytes<Q6>(kEmbd, kOCat)}}, 2)) return false;
     const Rows r = rows_at(scratch, M, kOCat);
     launch_quant(q, FromRows<hf>{x}, r, M, kOCat);
-    gemm<Q6, false>(q, {W, nullptr, r.x, r.scale, y, nullptr, nullptr, kEmbd, 0, kOCat, M, 1, 0u});
+    const Args<float> a{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kEmbd, 0, kOCat, M, 1, 0u};
+    if (v2 && M > 32 && M <= 64) i8::submit<SplitKernel<Q6, 3, 1, float>>(q, a);   // 1.04-1.17x
+    else gemm<Q6, false>(q, a);
     return true;
 }
 
 // yq [M, 1280] and ykv [M, 512] from one x [M, 5120], both Q6_K. scratch: rows_bytes(M, 5120).
 [[nodiscard]] inline bool try_dual_qkv(sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv, const float* x, void* scratch,
-                                       float* yq, float* ykv, int M) {
+                                       float* yq, float* ykv, int M, bool v2 = true) {
     if (!dual_qkv_wins(M)) return false;
     const size_t m = size_t(M);
     if (!io_ok(q, {{yq, m * kQLora * 4}, {ykv, m * kKv * 4}, {scratch, rows_bytes(M, kEmbd)}, {x, m * kEmbd * 4},
@@ -464,7 +476,8 @@ template <class X>
     const Rows r = rows_at(scratch, M, kEmbd);
     launch_quant(q, FromRows<float>{x}, r, M, kEmbd);
     const Args<float> a{Wq, Wkv, r.x, r.scale, yq, ykv, nullptr, kQLora, kKv, kEmbd, M, 1, 0u};
-    if (M <= 32) i8::submit<SplitKernel<Q6, 8, 1, float>>(q, a);
+    if (v2 && M <= 32) i8::submit<SplitKernel<Q6, 10, 1, float>>(q, a);        // 40 units of K split evenly, 1.04x
+    else if (M <= (v2 ? 64 : 32)) i8::submit<SplitKernel<Q6, 8, 1, float>>(q, a);   // 33..64 rows: 1.10-1.15x
     else if (M <= 128) i8::submit<SplitKernel<Q6, 4, 1, float>>(q, a);
     else i8::submit<TeamKernel<Q6, 16, 2, float>>(q, a);
     return true;
@@ -474,14 +487,17 @@ template <class X>
 // the caller has filled (dsv41_unsloth_bal::try_launch_rope_cs_table). scratch: rows_bytes(M, 1280).
 template <class X>
 [[nodiscard]] inline bool try_wqb_rope(sycl::queue& q, const uint8_t* W, const X* x, void* scratch, float* y,
-                                       const float* cs, int M) {
+                                       const float* cs, int M, bool v2 = true) {
     if (!wqb_wins(M)) return false;
     const size_t m = size_t(M);
     if (!io_ok(q, {{y, m * kQDim * 4}, {scratch, rows_bytes(M, kQLora)}, {x, m * kQLora * sizeof(X)}, {cs, m * bal::kCsPitch * 4},
                    {W, weight_bytes<Q6>(kQDim, kQLora)}}, 2)) return false;
     const Rows r = rows_at(scratch, M, kQLora);
     launch_quant(q, FromRows<X>{x}, r, M, kQLora);
-    gemm<Q6, true>(q, {W, nullptr, r.x, r.scale, y, nullptr, cs, kQDim, 0, kQLora, M, 1, 0u});
+    const Args<float> a{W, nullptr, r.x, r.scale, y, nullptr, cs, kQDim, 0, kQLora, M, 1, 0u};
+    if (v2 && M <= 32) i8::submit<SplitKernel<Q6, 2, 1, float, true>>(q, a);                 // 1.05-1.06x
+    else if (v2 && M > 32 && M <= 48) i8::submit<TeamKernel<Q6, 2, 2, float, true>>(q, a);   // 1.08-1.10x; 64 rows tie
+    else gemm<Q6, true>(q, a);
     return true;
 }
 
@@ -502,14 +518,17 @@ template <class X>
 // Q5_K ffn_gate_shexp and ffn_up_shexp: g and u [M, 2304] from one x [M, 5120]. scratch: rows_bytes(M, 5120).
 // ffn_down_shexp stays FP16: its SwiGLU rows are heavy-tailed (Wave-28B).
 [[nodiscard]] inline bool try_shexp_gate_up(sycl::queue& q, const uint8_t* Wg, const uint8_t* Wu, const float* x,
-                                            void* scratch, float* g, float* u, int M) {
+                                            void* scratch, float* g, float* u, int M, bool v2 = true) {
     if (!shexp_wins(M)) return false;
     const size_t m = size_t(M);
     if (!io_ok(q, {{g, m * kFf * 4}, {u, m * kFf * 4}, {scratch, rows_bytes(M, kEmbd)}, {x, m * kEmbd * 4},
                    {Wg, weight_bytes<Q5>(kFf, kEmbd)}, {Wu, weight_bytes<Q5>(kFf, kEmbd)}}, 3)) return false;
     const Rows r = rows_at(scratch, M, kEmbd);
     launch_quant(q, FromRows<float>{x}, r, M, kEmbd);
-    gemm<Q5, false>(q, {Wg, Wu, r.x, r.scale, g, u, nullptr, kFf, kFf, kEmbd, M, 1, 0u});
+    const Args<float> a{Wg, Wu, r.x, r.scale, g, u, nullptr, kFf, kFf, kEmbd, M, 1, 0u};
+    if (v2 && M <= 32) i8::submit<SplitKernel<Q5, 7, 1, float>>(q, a);        // 1.08-1.09x
+    else if (v2 && M <= 64) i8::submit<SplitKernel<Q5, 3, 1, float>>(q, a);   // 1.15-1.23x
+    else gemm<Q5, false>(q, a);
     return true;
 }
 

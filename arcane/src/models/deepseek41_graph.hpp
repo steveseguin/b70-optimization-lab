@@ -1576,6 +1576,11 @@ class DeepSeek41Graph final : public ModelGraph {
     bool moe_v2_ = env_flag("B70_DSV41_MOE_V2", true);
     // Wave-28E: the Q6_K attention and Q5_K sh_gate / sh_up projections likewise (deepseek41_q6k5k_int8_fast.hpp).
     bool q6k5k_int8_xmx_ = env_flag("B70_DSV41_Q6K5K_INT8_XMX", true);
+    // Wave-28M, both within the two INT8 switches above (M >= 17). WOA_FUSE: in wide steps the MLA writes the
+    // INT8 wo_a input itself, in prefill it packs FP16 for Q6_K blocks at any M, and Q6_K wo_a fills the wave at 33..128 rows.
+    // DENSE_V2: work-group shapes that fill a hardware wave, for the Q6_K / Q5_K projections of 17..64 rows. 0 restores the earlier kernels.
+    bool woa_fuse_ = env_flag("B70_DSV41_WOA_FUSE", true);
+    bool dense_v2_ = env_flag("B70_DSV41_DENSE_V2", true);
     bool q6k_wo_hf_ = env_flag("B70_DSV41_Q6K_WO_HF", true);
     bool lossless_mla_hgroup_ = env_flag("B70_DSV41_LOSSLESS_MLA_HGROUP", true);
     bool lossless_pf_slice_ = env_flag("B70_DSV41_LOSSLESS_PF_SLICE", true);
@@ -4073,7 +4078,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
-                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d\n",
+                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
+                     "woa_fuse=%d dense_v2=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4123,7 +4129,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(use_q8p_int8(17)), int(use_moe_int8(17)),
                      int(use_moe_int8(17) && moe_iq2s_int8_xmx_), int(use_q6k5k_int8(17)),
                      int(use_mla_fast()), int(hc_fast_), int(f32_shadows_ready_), int(head_fast_),
-                     int(use_moe_int8(17) && moe_v2_));
+                     int(use_moe_int8(17) && moe_v2_), int(woa_fuse_ && use_mla_fast()), int(dense_v2_));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4584,7 +4590,7 @@ private:
         using namespace dsv41_graph_detail;
         return use_q6k5k_int8(M) && xmx_kquant(b.wq_a, GGML_Q6_K, kQLora, kEmbd) &&
                xmx_kquant(b.wkv, GGML_Q6_K, kHeadDim, kEmbd) &&
-               dsv41_q6k5k_int8::try_dual_qkv(q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.attn, rk.qa, rk.kv_raw, M);
+               dsv41_q6k5k_int8::try_dual_qkv(q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.attn, rk.qa, rk.kv_raw, M, dense_v2_);
 #endif
     }
     // qr_hf: the FP16 qr if the q_a norm left one, else null for the FP32 rk.qr. The RoPE table goes to rk.cat and the
@@ -4600,8 +4606,8 @@ private:
         if (!use_q6k5k_int8(M) || !i8::wqb_wins(M) || !xmx_kquant(b.wq_b, GGML_Q6_K, kQDim, kQLora) ||
             !dsv41_unsloth_bal::try_launch_rope_cs_table(q, rk.cat, pos0, M, b.ratio, tree_pos))
             return false;
-        return qr_hf ? i8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, rk.attn, rk.q, rk.cat, M)
-                     : i8::try_wqb_rope(q, b.wq_b.ptr, rk.qr, rk.attn, rk.q, rk.cat, M);
+        return qr_hf ? i8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, rk.attn, rk.q, rk.cat, M, dense_v2_)
+                     : i8::try_wqb_rope(q, b.wq_b.ptr, rk.qr, rk.attn, rk.q, rk.cat, M, dense_v2_);
 #endif
     }
     // wo_a and wo_b of a Q6_K block. rk.attn is FP16 when the MLA packed it, else FP32. rk.q (its last reader was the MLA)
@@ -4617,12 +4623,63 @@ private:
             (uintptr_t(b.ptr) & 63u) ||
             !xmx_kquant(a, GGML_Q6_K, kOCat, kOGroupIn) || !xmx_kquant(b, GGML_Q6_K, kEmbd, kOCat) ||
             !(mla_packed
-                  ? i8::try_wo_a(q, a.ptr, reinterpret_cast<const sycl::half*>(rk.attn), rk.q, rk.q5k_hf, M)
-                  : i8::try_wo_a(q, a.ptr, static_cast<const float*>(rk.attn), rk.q, rk.q5k_hf, M)))
+                  ? i8::try_wo_a(q, a.ptr, reinterpret_cast<const sycl::half*>(rk.attn), rk.q, rk.q5k_hf, M, woa_fuse_)
+                  : i8::try_wo_a(q, a.ptr, static_cast<const float*>(rk.attn), rk.q, rk.q5k_hf, M, woa_fuse_)))
             return false;
-        if (!i8::try_wo_b(q, b.ptr, rk.q5k_hf, rk.cat, rk.attn_out, M))
+        if (!i8::try_wo_b(q, b.ptr, rk.q5k_hf, rk.cat, rk.attn_out, M, dense_v2_))
             throw std::logic_error("DeepSeek41: Q6_K INT8 wo_b declined after wo_a");
         return true;
+#endif
+    }
+    // Wave-28M: the MLA leaves INT8 wo_a rows at the front of rk.attn (dsv41_mla_fast::woa_rows) and project_woa_int8 runs
+    // both output projections. True only when that call cannot decline, since nothing else reads such rows.
+    bool can_fuse_woa_int8(const sycl::queue& q, const Block& b, const Rank& rk, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        namespace i8 = dsv41_q8p_int8;
+        if (!woa_fuse_ || !mla_fused_q5k_pack_ || !use_mla_fast() || !q.is_in_order() || !use_bal_m32(M)) return false;
+        const bool q6 = use_q6k5k_int8(M) && rk.q5k_hf && xmx_kquant(b.wo_a, GGML_Q6_K, kOCat, kOGroupIn) &&
+                        xmx_kquant(b.wo_b, GGML_Q6_K, kEmbd, kOCat);
+        const auto q8p = [](const DevWeight& w, int N, int K) {
+            return w.type == GGML_Q8_0_P && w.N == N && w.K == K && w.row_bytes == size_t(K / 32 * 34);
+        };
+        const bool q8 = !q6 && use_q8p_int8(M) && q8p_mla_pack_ && fast_q8p_prefill_ && balanced_q8p_fp16_prefill_ &&
+                        q8p(b.wo_a, kOCat, kOGroupIn) && q8p(b.wo_b, kEmbd, kOCat);
+        return (q6 || q8) && i8::al64(b.wo_a.ptr) && i8::al64(b.wo_b.ptr) && i8::al64(rk.attn) && i8::al64(rk.cat) &&
+               i8::al64(rk.attn_out) && (q8 || (i8::al64(rk.q5k_hf) && i8::al64(rk.q)));
+#endif
+    }
+    // Wave-28M: try_wo_q6k_int8 reads FP16 rows, so the MLA of a prefill chunk may pack them (only 256 and 512 rows did).
+    bool can_pack_woa_q6k_int8(const sycl::queue& q, const Block& b, const Rank& rk, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        namespace i8 = dsv41_q8p_int8;
+        return woa_fuse_ && !wide_step_active_ && use_mla_fast() && q.is_in_order() && M <= (1 << 20) &&
+               use_q6k5k_int8(M) && rk.q5k_hf &&
+               xmx_kquant(b.wo_a, GGML_Q6_K, kOCat, kOGroupIn) && xmx_kquant(b.wo_b, GGML_Q6_K, kEmbd, kOCat) &&
+               i8::al64(b.wo_a.ptr) && i8::al64(b.wo_b.ptr) && i8::al64(rk.attn) && i8::al64(rk.q) &&
+               i8::al64(rk.q5k_hf) && i8::al64(rk.cat) && i8::al64(rk.attn_out);
+#endif
+    }
+    void project_woa_int8(sycl::queue& q, const Block& b, Rank& rk, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M;
+        throw std::logic_error("DeepSeek41: fused INT8 wo_a without DPAS");
+#else
+        const auto rows = dsv41_mla_fast::woa_rows(rk.attn, M);
+        auto* cat_hf = reinterpret_cast<sycl::half*>(rk.cat);
+        const bool ok = b.wo_a.type == GGML_Q6_K
+            ? dsv41_q6k5k_int8::try_wo_a_prequant(q, b.wo_a.ptr, rows, rk.q5k_hf, M) &&
+                  dsv41_q6k5k_int8::try_wo_b(q, b.wo_b.ptr, rk.q5k_hf, rk.cat, rk.attn_out, M, dense_v2_)
+            : dsv41_q8p_int8::try_wo_a_prequant(q, b.wo_a.ptr, rows, cat_hf, M) &&
+                  try_wo_b_int8(q, b.wo_b, cat_hf, rk.attn_out, M);
+        if (!ok) throw std::logic_error("DeepSeek41: validated fused INT8 wo_a / wo_b declined");
 #endif
     }
     // Q5_K sh_gate / sh_up into rk.sh_g / rk.sh_u; the int8 rows take rk.sh_a.
@@ -4634,7 +4691,7 @@ private:
         using namespace dsv41_graph_detail;
         return use_q6k5k_int8(M) && xmx_kquant(b.sh_gate, GGML_Q5_K, kFf, kEmbd) &&
                xmx_kquant(b.sh_up, GGML_Q5_K, kFf, kEmbd) &&
-               dsv41_q6k5k_int8::try_shexp_gate_up(q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a, rk.sh_g, rk.sh_u, M);
+               dsv41_q6k5k_int8::try_shexp_gate_up(q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a, rk.sh_g, rk.sh_u, M, dense_v2_);
 #endif
     }
 
@@ -5936,7 +5993,7 @@ private:
         const int ks = b.ratio ? k_sel[size_t(b.topk_src)] : 0;
         if (verify_rows_ > 1 && !verify_tree_active_)
             copy_window_rows(b, pos0, 1, M, true);   // slots rows 1..M-1 overwrite (row 0 is kept)
-        bool mla_packed = false;
+        bool mla_packed = false, woa_int8 = false;
         auto mla_variant = static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_);
         if (mla_h64_split_ && M >= 32 && mla_variant == dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM)
             mla_variant = dsv41_attn::MlaDpasVariant::H64_SPLIT_SLM;
@@ -5951,7 +6008,7 @@ private:
                     can_woa_q5k_pf(b.wo_a, M) || can_woa_q5k_dec_hf(b.wo_a, M) ||
                     can_woa_q6k_v6_pf(q, b.wo_a, rk, true, M) ||
                     can_woa_q6k_bal_dec_hf(q, b.wo_a, b.wo_b, rk, M) ||
-                    can_woa_q8p_pf(b.wo_a, b.wo_b, rk, true, M));
+                    can_woa_q8p_pf(b.wo_a, b.wo_b, rk, true, M) || can_pack_woa_q6k_int8(q, b, rk, M));
         };
         // Wave-22E: Balanced DDTree verify on the XMX MLA, 0-ULP against linear DPAS verify of each branch. Lossless (and
         // any variant without a tree instantiation) keeps the scalar attend_window_tree.
@@ -5972,7 +6029,14 @@ private:
                     slots.k_sel[m] = b.ratio ? wide_k_sel_[b.topk_src][m] : 0;
                     slots.n_comp[m] = b.ratio ? (p + 1) / b.ratio : 0;
                 }
-                if (bal_mla_dpas) {
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+                woa_int8 = can_fuse_woa_int8(q, b, rk, M) &&
+                           dsv41_mla_fast::try_attend_wide_woa_int8(q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio,
+                                                                    rk.win_scratch, rk.attn);
+#endif
+                if (woa_int8) {
+                    batched = true;
+                } else if (bal_mla_dpas) {
                     const bool pack = pick_mla_packed();
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
                     batched = pack && use_mla_fast() && verify_rows_ == 0 && !verify_mode_on() &&
@@ -6059,7 +6123,8 @@ private:
                 fast_rope_, lossless_fuse_derope_);
         }
         profile_end(q, bp_.mla_attn_s);
-        project_attn_out(q, b.wo_a, b.wo_b, rk, M, mla_packed);
+        if (woa_int8) project_woa_int8(q, b, rk, M);
+        else project_attn_out(q, b.wo_a, b.wo_b, rk, M, mla_packed);
     }
 
     // Verify rows [m0, m1) (1 <= m0) <-> win_save rows m - 1 of block b: ring slots (pos0 + m) % 128, at most two runs.
@@ -8776,6 +8841,10 @@ public:
         if (balanced_mode_ && f32_shadows_ready_) k.decode_wire_req ^= 0x28f32fa5;
         // Wave-28L: K-split reduction order and unlocked IQ2_XXS / IQ2_S widths differ from Wave-28F.
         if (k.has_mtp && moe_v2_) k.decode_wire_req ^= 0x2810e200u;
+        // Wave-28M: fused wo_a rounding, and the reduction order of the wave-filling dense kernels.
+        const bool dense_int8 = balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && (q8p_int8_xmx_ || q6k5k_int8_xmx_);
+        if (dense_int8 && woa_fuse_) k.decode_wire_req ^= 0x28d0a100u;
+        if (dense_int8 && dense_v2_) k.decode_wire_req ^= 0x5b00d200u;
         return k;
     }
     int hc_ranks() const noexcept { return n_ranks_; }

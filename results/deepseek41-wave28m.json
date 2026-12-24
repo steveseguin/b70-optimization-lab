@@ -1,0 +1,95 @@
+{
+  "wave": "28M",
+  "date_utc": "2026-12-24",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS (00001..00005) + --ple engram-MXFP8 + dspark-Q8_0",
+  "binary_sha256": "6ed80787affd70b464bfee4c9e8b1c5a44ea128151d9f6351587417a82172fc6",
+  "baseline_sha256": "eb3e9db70a8e6d3b8ec2fc646faddce69e411c93cf3efea384be1f97daf2a0cc",
+  "binary_size_bytes": 233744960,
+  "binary_size_mib": 223,
+  "tu_rebuilt": "mla_moe_tu.o (7/8 reused)",
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5279,
+    "kernels_delta": 10,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "new_or_changed": []
+  },
+  "flags": {
+    "B70_DSV41_WOA_FUSE": "1 (default ON; wide M=17..32 fused MLA->INT8 wo_a + Split<4,2>, Q6_K ragged prefill FP16 one-wave MLA unlock, Q6_K wo_a shapes)",
+    "B70_DSV41_DENSE_V2": "1 (default ON; Q6_K wq_a+wkv/wo_b/wq_b+RoPE & Q5_K shexp_gu wave-fill shapes)"
+  },
+  "files": [
+    "arcane/src/models/deepseek41_graph.hpp",
+    "arcane/src/models/deepseek41_mla_int8_fast.hpp",
+    "arcane/src/models/deepseek41_q6k5k_int8_fast.hpp",
+    "arcane/src/models/deepseek41_q8p_int8_fast.hpp"
+  ],
+  "card4_abba": {
+    "q8_wide_mla_woa_M17_24_32": {"M17": "250.3->217.0 (1.154x, MLA 1.196x)", "M24": "220.0->192.3 (1.144x, MLA 1.219x)", "M32": "248.7->218.7 (1.137x, MLA 1.174x)"},
+    "q6_wide_mla_woa_M17_24_32": {"M17": "250.7->169.2 (1.481x, MLA 1.610x)", "M24": "289.3->180.1 (1.607x, MLA 1.771x)", "M32": "360.0->207.7 (1.733x, MLA 1.912x)"},
+    "q6_ragged_mla_woa_M17_to_274": "1.152x-1.349x (M274: 1450.8->1075.3 us)",
+    "dense_wave_fill": {
+      "Q6_dual_qkv": "1.035x-1.143x (M17..64)",
+      "Q6_wo_b": "1.037x-1.168x (M33..64)",
+      "Q6_wqb_rope": "1.038x-1.102x (M17..48)",
+      "Q5_shexp_gu": "1.077x-1.234x (M17..64)",
+      "Q6_wo_a": "1.067x-1.366x (M33..128)"
+    },
+    "dropped": [
+      "ragged prefill INT8 fusion (0.93-1.00x on Q8, slower/tied on Q6)",
+      "Q8_0_P dense wave-fill (bandwidth-bound)",
+      "Team<4,2> on Q8 wo_a (0.77-0.83x at M=33..128, 0.55-0.61x at M=274..384)"
+    ],
+    "edge_and_accuracy": "31/31 edge fails=0, err fails=0, denseerr fails=0; Q8 wo_a wide M=17..32 relL2 0.97-1.01% vs FP64 (was FP16 0.03%); 0 Card-4 faults"
+  },
+  "audits": {
+    "codex_astra_6_3_high": "FIX-FIRST -> fixed (0 P0, 1 P1 k.topk null-ptr UB, 2 P2: wrap check order + pre-existing Speed delta cache hazard logged for follow-up)",
+    "carbon_pro_a17c71ab": "FIX-FIRST -> fixed (0 P0, 1 P1 same k.topk UB, 7 minor P2 incl. M<=(1<<20) + direct #include hygiene)",
+    "syntax_bmg_s": 75,
+    "syntax_xelpg_s": 55,
+    "warnings": 0
+  },
+  "lossless_parity": {"code": true, "math": true, "prose": true, "P2048": true},
+  "wide_c20_coherence": {"ok": "20/20", "bad": []},
+  "slots1_abba": {
+    "canon_mean": {"off": 82.71, "on": 86.13, "ratio": 1.0414},
+    "P2048": {"off_tps": 1680.91, "on_tps": 1681.22, "speedup": 1.0002},
+    "P4096": {"off_tps": 1812.30, "on_tps": 1813.94, "speedup": 1.0009},
+    "P8192": {"off_tps": 2093.97, "on_tps": 2095.88, "speedup": 1.0009}
+  },
+  "wide_1x6_s32_ab": {
+    "vram_max_gib": 27.542,
+    "independent_C16": {"off_out": 129.7, "on_out": 129.6, "off_steady": 199.3, "on_steady": 195.8, "off_pf": 1500.6, "on_pf": 1500.1, "itl_off": "50.1/51.5", "itl_on": "50.2/51.7", "rpm_off": 30.4, "rpm_on": 30.4},
+    "independent_C32": {"off_out": 154.1, "on_out": 156.6, "off_steady": 247.9, "on_steady": 251.8, "off_pf": 1495.1, "on_pf": 1499.4, "itl_off": "57.9/211.4", "itl_on": "54.8/206.4", "rpm_off": 36.1, "rpm_on": 36.7},
+    "shared_prefix_C16": {"off_out": 247.1, "on_out": 247.9, "off_steady": 262.6, "on_steady": 263.4, "off_pf": 6273.7, "on_pf": 6372.2, "itl_off": "49.8/51.0", "itl_on": "49.8/51.3", "rpm_off": 57.9, "rpm_on": 58.1},
+    "shared_prefix_C32": {"off_out": 375.4, "on_out": 394.2, "off_steady": 391.9, "on_steady": 411.8, "off_pf": 6287.6, "on_pf": 6411.1, "itl_off": "57.1/198.8", "itl_on": "54.2/195.8", "rpm_off": 89.4, "rpm_on": 92.9}
+  },
+  "s32_block_profile": {
+    "chunks": 464,
+    "tokens": 66288,
+    "forward_calls": 464,
+    "total_s": 55.508,
+    "prev_w28l_total_s": 56.447,
+    "mla_plus_wo_ab_vs_w28l": {"w28l": 14.075171, "w28m": 13.205912, "delta_ms": -869.3, "pct": -6.18},
+    "buckets_s": {
+      "ep_moe_s": 24.211731,
+      "mla_attn_s": 8.082826,
+      "wo_ab_s": 5.123086,
+      "hc_norm_s": 3.991869,
+      "qkv_proj_s": 3.915021,
+      "shexp_s": 3.684810,
+      "handoff_engram_s": 2.735404,
+      "select_topk_s": 1.425013,
+      "router_top6_s": 1.319326,
+      "commit_src_s": 0.606633,
+      "head_s": 0.458569
+    }
+  },
+  "ep_profile": {
+    "s32": "calls=18560 router_d2h=1.511s pre_wait=0.271s dispatch_enq=5.592s experts_wait=16.152s combine=0.074s",
+    "p4096": "calls=663 router_d2h=0.117s pre_wait=0.013s dispatch_enq=0.838s experts_wait=0.748s combine=0.004s"
+  },
+  "total_new_gpu_faults": 0
+}

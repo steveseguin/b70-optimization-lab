@@ -11,7 +11,8 @@
 // and the rest is subtracted at the end.
 //
 // Lossy against the FP16 kernels, so only non-verify Balanced / Speed steps may use it. B70_DSV41_Q8P_INT8_XMX=0
-// restores the FP16 path everywhere. The *_wins gates hold the Card-4 cold-DRAM ABBA result per shape.
+// restores the FP16 path everywhere. Work-group shapes that fill a hardware wave (Wave-28M) do not help here: the weight
+// reads are the limit, unlike in deepseek41_q6k5k_int8_fast.hpp. The *_wins gates hold the Card-4 cold-DRAM ABBA result per shape.
 #include "deepseek41_unsloth_bal_decode.hpp"
 
 #include <algorithm>
@@ -244,7 +245,7 @@ struct TeamKernel : Props {
     static_assert((!HALF || WN == 2) && !(HALF && ROPE));
     static constexpr int kWM = WM, kWN = WN, MT = 4, WG = WM * WN, ROWS = 32 * WM, COLS = 16 * WN, NB = 3;
     // At most 2 KB of SLM per thread, so that every hardware thread of an Xe core can be resident.
-    static constexpr int KC = (WM >= 8 ? 256 : 128) / (HALF && WM < 16 ? 2 : 1);
+    static constexpr int KC = WM < 4 ? 64 : (WM >= 8 ? 256 : 128) / (HALF && WM < 16 ? 2 : 1);
     static constexpr uint32_t DOFF = COLS * KC, BUF = DOFF + WN * (KC / 32) * 64;
     static constexpr uint32_t SWAP = NB * BUF, SLM = SWAP + (HALF ? WG * MT * 256 : 0);
     static_assert(SLM <= 2048 * WG && WG <= 64);
@@ -480,6 +481,31 @@ inline void gemm(sycl::queue& q, const Args<float>& a) {
 
 template <class... P>
 inline bool io_ok(const sycl::queue& q, int M, const P*... p) { return q.is_in_order() && rows_ok(M) && (al64(p) && ...); }
+
+struct Span { const void* p; size_t n; };
+// Every span is 64-byte aligned; the first `out` ones are written and overlap no other span.
+template <size_t C>
+inline bool io_ok(const sycl::queue& q, const Span (&s)[C], size_t out) {
+    if (!q.is_in_order()) return false;
+    for (const auto& v : s)
+        if (!v.p || (uintptr_t(v.p) & 63u) || v.n > UINTPTR_MAX - uintptr_t(v.p)) return false;
+    for (size_t i = 0; i < out; ++i)
+        for (size_t j = 0; j < C; ++j)
+            if (i != j && uintptr_t(s[i].p) < uintptr_t(s[j].p) + s[j].n && uintptr_t(s[j].p) < uintptr_t(s[i].p) + s[i].n)
+                return false;
+    return true;
+}
+
+// Wave-28M: wo_a of a 17..32-row wide step on rows the MLA already rounded (dsv41_mla_fast::woa_rows); y [M, 8192] FP16.
+// The K split is 1.09-1.12x over the 8 x 2 team, which leaves 7 of 8 rows of threads idle here.
+[[nodiscard]] inline bool try_wo_a_prequant(sycl::queue& q, const uint8_t* W, const Rows& r, hf* y, int M) {
+    if (!rows_ok(M) || M > 32) return false;
+    const size_t m = size_t(M);
+    if (!io_ok(q, {{y, m * kOCat * 2}, {r.x, m * kOIn * kOGroups}, {r.scale, pad32(M) * kOGroups * 4},
+                   {W, size_t(kOCat) * kOIn / 32 * 34}}, 1)) return false;
+    submit<SplitKernel<4, 2, hf>>(q, Args<hf>{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kOLora, 0, kOIn, M, kOGroups, 0u});
+    return true;
+}
 
 // y [M, 8192] FP16 = eight groups of x [M, 32768] FP16. scratch: rows_bytes(M, 4096, 8).
 [[nodiscard]] inline bool try_wo_a(sycl::queue& q, const uint8_t* W, const hf* x, void* scratch, hf* y, int M) {
