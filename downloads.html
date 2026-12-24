@@ -320,14 +320,13 @@
     <g stroke="white" stroke-linecap="round"><path d="M150 24v64m-22-21 22 21 22-21M105 83l45 23 45-23" stroke-width="5"/></g>
     <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
   </svg>
-  <p class="eyebrow">Arcane · Linux and Windows</p>
+  <p class="eyebrow">Arcane v2.5 · Linux and Windows</p>
   <h1>Download &amp; run</h1>
-  <p>On Linux, use the <strong>b70 CLI</strong> or download Arcane for Intel Arc Pro B70. On Windows, try the <strong>Arcane Desktop</strong> preview. Offline starters and Windows voices work without a model. Local GPU chat needs an Intel driver and model weights.</p>
+  <p><strong>Arcane</strong> is the unified Intel Arc Pro B70 inference engine (one binary with bundled Intel runtime libraries — no oneAPI install needed). <strong><code>b70</code></strong> is the lightweight CLI manager that downloads Arcane and models for you, then runs the local server and dashboard. On Windows, try the <strong>Arcane Desktop</strong> preview.</p>
   <div class="run-links">
-    <a href="#configurator">Build a Linux command &darr;</a>
     <a class="windows-link" href="windows/">Windows Desktop · 0.12.0 preview →</a>
-    <a href="#cli-install">Install b70</a>
-    <a href="#universal-release">Download Arcane for Linux</a>
+    <a href="#cli-install">Quickstart (b70 CLI)</a>
+    <a href="#universal-release">Manual tarball download</a>
     <a href="#release-results">Benchmarks</a>
     <a href="#charts">Charts</a>
     <a href="#multimodal">Images &amp; audio</a>
@@ -463,62 +462,64 @@
     </div>
     <div class="dl-stat">
       <span class="k">Arcane v2.5 · BMG-G31</span>
-      <span class="v">67.4 MiB</span>
+      <span class="v">74.6 MiB</span>
       <span class="s">Engine and runtime libraries · <a href="#universal-release">Download &amp; verify</a></span>
     </div>
   </div>
 
   <section id="cli-install">
-    <h2>1. Install the b70 CLI</h2>
-    <p>Start with Python 3, an Intel Arc Pro B70 and a working Linux GPU driver. The installer puts <code>b70</code> in <code>~/.local/bin</code>. The first pull downloads the Inkling-2-Mini UD-IQ4_XS weights, its DFlash-2 drafter and the engine. Allow space for the 15.73 GB model plus the companion files.</p>
+    <h2>1. Quickstart with the b70 CLI (recommended)</h2>
+    <p><strong><code>b70</code></strong> is the CLI launcher and model manager for <strong>Arcane</strong> (similar to <code>ollama</code>). It requires only Ubuntu 24.04+ x86-64, an Intel Arc Pro B70 driver with Level Zero, <code>curl</code>, and Python 3 — <strong>no Intel oneAPI install is needed</strong>. When you run <code>b70 pull &lt;model&gt;</code> (or <code>b70 pull --engine-only</code>), it automatically downloads, verifies, and installs the <a href="#universal-release"><code>arcane-v2.5-universal</code></a> engine bundle along with whichever model you pick.</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-install">Copy</button>
       <pre id="cmd-install">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
 b70 doctor
-b70 pull inkling-2-mini</pre>
+b70 list
+b70 pull qwen4-35b-a3b</pre>
     </div>
-    <p>For terminal chat, use <code>b70 run inkling-2-mini</code>. For the dashboard and API, start a local server with the commands below. <code>b70 ui</code> prints the dashboard address, normally <code>http://127.0.0.1:8001/ui</code>.</p>
+    <p>Pick any model ID from <code>b70 list</code>: use <code>qwen3.5-4b</code> for a ~3&nbsp;GB starter, <code>qwen4-35b-a3b</code> for the flagship MoE model, or <code>b70 pull --engine-only</code> to install just the Arcane engine without model weights. For terminal chat, run <code>b70 run qwen4-35b-a3b</code>. For the browser dashboard and OpenAI/Anthropic/Ollama-compatible API, start a local server:</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-examples">Copy</button>
-      <pre id="cmd-examples">b70 serve inkling-2-mini --gpus 1 -d
+      <pre id="cmd-examples">b70 serve qwen4-35b-a3b --gpus 1 -d
 b70 ui
 b70 top --once</pre>
     </div>
-    <p>Point a local OpenAI client at <code>http://127.0.0.1:8001/v1</code>. Use <code>b70 ps</code> to check loaded models and <code>b70 stop</code> to free the cards before starting a different server. For images, video and microphone input, see <a href="#multimodal">multimodal setup</a>.</p>
+    <p>Point any OpenAI client at <code>http://127.0.0.1:8001/v1</code>. Use <code>b70 ps</code> to inspect loaded models and <code>b70 stop</code> to free the cards before starting a different server. For images, video and speech, see <a href="#multimodal">multimodal setup</a>.</p>
 
     <div class="axis-grid">
       <div class="axis-card">
         <h3>Quality</h3>
-        <p><code>--quality lossless</code> is the default. It keeps 16-bit KV and checks draft tokens against the target model at the chosen weight precision.</p>
-        <p><code>--quality balanced</code> and <code>--quality speed</code> can change answers. Inkling keeps FP16 KV even in Balanced. Some other models use Q8 KV.</p>
+        <p><code>--quality lossless</code> is the default. It keeps 16-bit KV and verifies draft tokens against the target model at the chosen weight precision.</p>
+        <p><code>--quality balanced</code> and <code>--quality speed</code> are opt-in lossy modes that unlock faster XMX kernels and (on supported models) Q8_0 KV.</p>
       </div>
       <div class="axis-card">
         <h3>Cards &amp; workload</h3>
-        <p>Pick a count with <code>--gpus 2</code> or specific cards with <code>--cards 0,1</code>. One chat uses <code>--profile single</code> by default.</p>
-        <p>For shared text chat, try <code>--profile concurrent --concurrency 4 --ctx-per-session 8k</code>. Wide Inkling batches run without a drafter.</p>
+        <p>Pick a card count with <code>--gpus 2</code> or specific cards with <code>--cards 0,1</code>. Single-user chat uses <code>--profile single</code> by default.</p>
+        <p>For multi-user serving, try <code>--profile concurrent --concurrency 4 --ctx-per-session 8k</code> or <code>--replicas N</code> for independent copies.</p>
       </div>
       <div class="axis-card">
         <h3>Models &amp; routing</h3>
-        <p>Use <code>b70 list</code> to find models. Use <code>b70 switch</code> to replace a model or <code>b70 load</code> to add one on free cards.</p>
-        <p>Inspect a local file with <code>b70 inspect /path/to/model.gguf</code>. Other architectures may need a separate <code>llama-server</code> installation.</p>
+        <p>Use <code>b70 list</code> to browse the catalog and local files. Use <code>b70 switch</code> to swap models or <code>b70 load</code> to fill free cards.</p>
+        <p>Inspect any local GGUF or safetensors folder with <code>b70 inspect /path/to/model</code> before launching.</p>
       </div>
     </div>
     <details>
-      <summary>Balance two Inkling replicas on separate cards</summary>
-      <p>Start with an empty daemon. Use two different aliases and request <code>inkling-2-mini</code> to reach the least busy replica. Requesting an alias pins that worker. A slot named exactly like the model ID takes priority over balancing.</p>
+      <summary>Balance two Qwen4 replicas on separate cards</summary>
+      <p>Start with an empty daemon. Load two replicas with different aliases and send requests to <code>qwen4-35b-a3b</code> to route to the least busy card. Requesting an alias pins that worker.</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-replicas">Copy</button>
         <pre id="cmd-replicas">b70 serve -d
-b70 load inkling-2-mini --cards 0 --alias inkling-a
-b70 load inkling-2-mini --cards 1 --alias inkling-b
+b70 load qwen4-35b-a3b --cards 0 --alias qwen4-a
+b70 load qwen4-35b-a3b --cards 1 --alias qwen4-b
 b70 ps</pre>
       </div>
     </details>
   </section>
 
   <section id="inkling-release">
-    <h2 id="universal-release">2. Download Arcane v2.5-universal</h2>
+    <h2 id="universal-release">2. Manual download: Arcane v2.5-universal tarball</h2>
+    <p style="margin-top:0;"><code>b70 pull</code> fetches and verifies this exact bundle automatically. Download it manually only if you want to run <code>bin/arcane</code> or <code>serve/universal_server.py</code> directly without the <code>b70</code> CLI.</p>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
@@ -919,7 +920,7 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
     <p>Download the model’s vision projector (<code>mmproj</code>) once with <code>--vision</code>. On compatible single-slot launches, <code>b70 run</code> and <code>b70 serve</code> attach the local file automatically. No launch flag is needed. Use <code>--no-vision</code> to opt out.</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-vision">Copy</button>
-      <pre id="cmd-vision">b70 pull qwen3.5-4b --vision --no-engine
+      <pre id="cmd-vision">b70 pull qwen3.5-4b --vision
 b70 serve qwen3.5-4b -d
 b70 ui</pre>
     </div>
@@ -934,22 +935,22 @@ b70 ui</pre>
   </section>
 
   <section id="other-tools">
-    <h2>5. Companion tools &amp; other B70 engines</h2>
+    <h2>5. Companion tools &amp; source builds</h2>
     <div class="axis-grid">
       <div class="axis-card">
         <h3>ctxkeeper v1.3.0</h3>
-        <p>Keep older turns searchable outside the active conversation. After installing ctxkeeper, start it with <code>b70 serve inkling-2-mini --ctxkeeper</code>.</p>
+        <p>Keep older turns searchable outside the active context window. After installing ctxkeeper, attach it with <code>b70 serve &lt;model&gt; --ctxkeeper</code>.</p>
         <p><a href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/ctxkeeper-v1.3.0">GitHub Release (v1.3.0)</a> · <a href="index.html#long-tasks">Measured results</a></p>
       </div>
       <div class="axis-card">
-        <h3>DeepSeek V4.1 Flash (6× B70)</h3>
-        <p>The six-card Xe2 engine read 194,000 tokens in 302 seconds and wrote <strong>130.3 tok/s</strong> with DSpark. All 1,024 output tokens matched plain decode.</p>
-        <p><a href="own-runtime.html#deepseek-v41">Six-card details</a> · <a href="https://github.com/steveseguin/deepseek-v4.1-flash-b70">Server repo</a></p>
+        <h3>Arcane Desktop (Windows preview)</h3>
+        <p>Standalone Windows desktop preview with bundled offline starters and Windows voices, plus optional local GPU model management.</p>
+        <p><a href="windows/">Windows Desktop · 0.12.0 preview →</a></p>
       </div>
       <div class="axis-card">
-        <h3>Qwen3.8 Flash-Next &amp; Recipes</h3>
-        <p>In the October 30 split-layer test, the SC117 IQ3_S engine wrote <strong>87.63–87.76 tok/s</strong> on four cards across two fresh servers. Browse other recipes for vLLM XPU and llama.cpp SYCL.</p>
-        <p><a href="own-runtime.html#current-sc117">Flash-Next engine</a> · <a href="guides.html">All recipes</a> · <a href="models/">Model catalog</a></p>
+        <h3>Build Arcane from source</h3>
+        <p>Compile the unified C++/SYCL/ESIMD binary directly from this checkout with Intel oneAPI when testing custom kernels or unreleased waves.</p>
+        <p><a href="arcane/README.md#from-this-checkout">Build instructions</a> · <a href="models/">Model catalog</a></p>
       </div>
     </div>
   </section>
@@ -973,10 +974,6 @@ b70 ui</pre>
   // GiB per copy, before sharding. Catalog file sizes are proxies, not allocations.
   // Local filenames also determine b70d's model ID when there is no catalog ID.
   const families = {
-    inkling: {name:'Inkling-2-Mini', media:images, weights:{
-      inkling:{label:'UD-IQ4_XS / NVFP4 experts', gib:14.65, id:'inkling-2-mini', file:'Inkling-2-Mini-UD-IQ4_XS.gguf',
-        basis:'One mixed GGUF contains NVFP4 experts and IQ4_XS weights.'}
-    }},
     qwen4: {name:'Qwen4-35B-A3B', media:video, weights:{
       ud4:{label:'UD-Q4_K_XL', gib:23.02, id:'qwen4-35b-a3b', file:'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
         basis:'The first shard is 23 GiB. The second holds a streamed embedding table.'},
@@ -987,6 +984,10 @@ b70 ui</pre>
       bf16:{label:'BF16', gib:66, file:'Qwen4-35B-A3B-BF16',
         basis:'The 105 GiB BF16 checkpoint includes roughly 39 GiB of streamed embeddings. Allow space for the full download.'}
     }},
+    inkling: {name:'Inkling-2-Mini', media:images, weights:{
+      inkling:{label:'UD-IQ4_XS / NVFP4 experts', gib:14.65, id:'inkling-2-mini', file:'Inkling-2-Mini-UD-IQ4_XS.gguf',
+        basis:'One mixed GGUF contains NVFP4 experts and IQ4_XS weights.'}
+    }},
     qwen38: {name:'Qwen3.8-27B', media:video, draft:'mtp-Qwen3.8-27B-Q4_0.gguf', weights:{
       qwen38:{label:'Q4_K_M', gib:17.67, id:'qwen3.8-27b-q4km', file:'Qwen3.8-27B-Q4_K_M.gguf'}
     }},
@@ -996,19 +997,19 @@ b70 ui</pre>
     'qwen35-9': {name:'Qwen3.5-9B', media:video, weights:{
       q8:{label:'Q8_0', gib:8.87, id:'qwen3.5-9b', file:'Qwen3.5-9B-Q8_0.gguf'}
     }},
-    glm: {name:'GLM-4.7-Flash · FlashMLA', source:true, lookup:true, weights:{
+    glm: {name:'GLM-4.7-Flash · FlashMLA', lookup:true, weights:{
       glm:{label:'UD-Q4_K_XL', gib:16.32, id:'glm-4.7-flash-ud-q4-k-xl', file:'GLM-4.7-Flash-UD-Q4_K_XL.gguf'}
     }},
-    coder: {name:'DeepSeek-Coder-V2-Lite', source:true, weights:{
+    coder: {name:'DeepSeek-Coder-V2-Lite', weights:{
       coder:{label:'Q4_K_M', gib:9.65, id:'deepseek-coder-v2-lite-q4-k-m', file:'DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf'}
     }},
-    lfm2: {name:'LFM2-VL-1.6B', media:images, source:true, single:true, weights:{
+    lfm2: {name:'LFM2-VL-1.6B', media:images, single:true, weights:{
       lfm2:{label:'Q8_0', gib:1.2, id:'lfm2-vl-1.6b', file:'LFM2-VL-1.6B-Q8_0.gguf'}
     }},
-    lfm3: {name:'LFM3-1.7B', source:true, lookup:true, single:true, weights:{
+    lfm3: {name:'LFM3-1.7B', lookup:true, single:true, weights:{
       lfm3:{label:'NVFP4', gib:1.19, file:'LFM3-1.7B-NVFP4.gguf'}
     }},
-    bonsai: {name:'Ternary-Bonsai-2.5-27B', source:true, single:true, weights:{
+    bonsai: {name:'Ternary-Bonsai-2.5-27B', single:true, weights:{
       bonsai:{label:'PTQ1_0', gib:5.8, file:'Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf'}
     }},
     gemma: {name:'Gemma-4-26B-A4B', draft:'gemma-4-26B-A4B-it-Q4_0-MTP.gguf', weights:{
@@ -1050,7 +1051,7 @@ b70 ui</pre>
         if (lossless) rate(release.cells[2].textContent, 'prefill');
         const draft = model === 'inkling' || model === 'qwen4' ? 'DFlash-2' : 'MTP depth 3';
         const difference = usingMTP ? ' The MTP command below uses a different drafter.' : '';
-        return source('v1.6 release ↗', notes + '-sweep-receipts.json',
+        return source('v2.0 release ↗', 'docs/release-notes/arcane-v2.0-sweep-receipts.json',
           `${draft} · Mean of three short prompts, 256 output tokens each.${difference}`);
       }
     }
@@ -1094,7 +1095,7 @@ b70 ui</pre>
     set('rates', 'No matching measurement');
     source('Browse tests →', '#release-results', replicas > 1
       ? 'Replica throughput is unmeasured. Single-copy results apply to a different layout.'
-      : quant === 'bf16' ? 'The v1.6 sweep skipped BF16 because the checkpoint was unavailable.'
+      : quant === 'bf16' ? 'The v2.0 sweep skipped BF16 because the checkpoint was unavailable.'
         : 'No rate is listed for this combination of weights, cards and quality.');
   }
 
@@ -1166,13 +1167,13 @@ claude --model ${id}`);
     const needs = [];
     const local = `"$HOME/models/${weight.file}"`;
     const id = weight.id || weight.file.replace(/\.gguf$/, '').toLowerCase().replaceAll('_', '-');
-    const source = family.source || client === 'anthropic' || client === 'claude';
+    const source = Boolean(family.source);
     if (source) {
-      set('build', 'Current build required.');
-      field('build').href = '#multimodal';
+      set('build', 'Source build required.');
+      field('build').href = '#other-tools';
       if (!direct) needs.push('Set B70_ENGINE_DIR to your local bundle.');
     } else {
-      set('build', direct ? 'Unpack Arcane v1.6.' : 'Install b70.');
+      set('build', direct ? 'Unpack Arcane v2.5.' : 'Install b70 (auto-downloads Arcane v2.5).');
       field('build').href = direct ? '#universal-release' : '#cli-install';
     }
     if (direct || !weight.id || flags.includes('$HOME/models/')) needs.push('Put the listed files or folders in ~/models.');
@@ -1241,7 +1242,7 @@ claude --model ${id}`);
       : ranks === 1 ? 'Single B70' : `${cards}× B70 · Tensor parallel`;
     const transfer = ranks > 1 ? 'P2P TP on compatible systems' : 'No P2P TP';
     set('layout', [layout, transfer, family.media || 'Text'].join(' · '));
-    const projector = weight.id ? `Run b70 pull ${weight.id} --vision --no-engine once.` : 'Keep a matching mmproj beside the GGUF.';
+    const projector = weight.id ? `Run b70 pull ${weight.id} --vision once.` : 'Keep a matching mmproj beside the GGUF.';
     if (!family.media) {
       set('vision', 'This configuration uses text input. Use a separate vision helper to describe pictures.');
     } else if (!weight.file.endsWith('.gguf')) {
