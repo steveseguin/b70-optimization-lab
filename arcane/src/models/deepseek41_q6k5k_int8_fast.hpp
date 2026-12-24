@@ -568,17 +568,28 @@ template <class X>
 }
 
 // Wave-28J: engram_kv, y [M, 25600] = x [M, 6144] . W^T, Q6_K. scratch: rows_bytes(M, 6144).
-[[nodiscard]] inline bool try_engram_kv(sycl::queue& q, const uint8_t* W, const float* x, void* scratch, float* y, int M) {
+template <class Src>
+[[nodiscard]] inline bool try_engram_kv_from(sycl::queue& q, const uint8_t* W, const Src& src, const i8::Span& x,
+                                             void* scratch, float* y, int M) {
     if (!engram_kv_wins(M)) return false;
     const size_t m = size_t(M);
-    if (!io_ok(q, {{y, m * kEngramN * 4}, {scratch, rows_bytes(M, kEngramK)}, {x, m * kEngramK * 4},
+    if (!io_ok(q, {{y, m * kEngramN * 4}, {scratch, rows_bytes(M, kEngramK)}, x,
                    {W, weight_bytes<Q6>(kEngramN, kEngramK)}}, 2)) return false;
     const Rows r = rows_at(scratch, M, kEngramK);
-    launch_quant(q, FromRows<float>{x}, r, M, kEngramK);
+    launch_quant(q, src, r, M, kEngramK);
     const Args<float> a{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kEngramN, 0, kEngramK, M, 1, 0u};
     if (M <= 32) i8::submit<SplitKernel<Q6, 8, 1, float>>(q, a);   // 1.05x over the 4-way split
     else gemm<Q6, false>(q, a);
     return true;
+}
+[[nodiscard]] inline bool try_engram_kv(sycl::queue& q, const uint8_t* W, const float* x, void* scratch, float* y, int M) {
+    return try_engram_kv_from(q, W, FromRows<float>{x}, {x, size_t(M) * kEngramK * 4}, scratch, y, M);
+}
+// Wave-28V: the same from the MXFP8 file rows raw_x [M, 24, 264], bit-identical to decoding them to FP32 first.
+inline constexpr size_t kEngramRawBytes = size_t(kEngramK) / 128 * i8::FromMxfp8::kGroup;   // 6336 per row
+[[nodiscard]] inline bool try_engram_kv_mxfp8(sycl::queue& q, const uint8_t* W, const uint8_t* raw_x, void* scratch,
+                                              float* y, int M) {
+    return try_engram_kv_from(q, W, i8::FromMxfp8{raw_x}, {raw_x, size_t(M) * kEngramRawBytes}, scratch, y, M);
 }
 
 // Q5_K ffn_gate_shexp and ffn_up_shexp: g and u [M, 2304] from one x [M, 5120]. scratch: rows_bytes(M, 5120).

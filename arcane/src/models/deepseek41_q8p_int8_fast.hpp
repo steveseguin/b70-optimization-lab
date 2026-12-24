@@ -72,6 +72,78 @@ struct FromRows {
     }
 };
 
+// Wave-28V: rows of MXFP8 file bytes (GGUF type 43), blocks of one E8M0 scale and 32 E4M3FN codes in 33 bytes. raw is
+// 4-byte aligned, o a multiple of 128 and K of 256. The FP32 bits are those of dsv41_engram::mxfp8_dequant_row. Every
+// product is exact (4 significant bits), so integer arithmetic gives them whatever the FTZ mode: the smallest is 2^-136.
+struct FromMxfp8 {
+    using T = float;
+    static constexpr int kBlock = 33, kGroup = 4 * kBlock;   // bytes per 32 and per 128 elements
+    const uint8_t* raw;
+    ESIMD_INLINE es::simd<float, 128> load(size_t o) const SYCL_ESIMD_FUNCTION {
+        const auto* p = reinterpret_cast<const uint32_t*>(raw + o / 128 * kGroup);   // 132 bytes: always whole dwords
+        constexpr auto al = es::properties{es::alignment<4>};
+        es::simd<uint32_t, 33> v;
+        v.template select<32, 1>(0) = es::block_load<uint32_t, 32>(p, al);
+        v.template select<1, 1>(32) = es::block_load<uint32_t, 1>(p + 32, al);
+        auto bytes = v.template bit_cast_view<uint8_t>();
+        es::simd<uint32_t, 128> out;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const uint32_t e = uint8_t(bytes[b * kBlock]);
+            const es::simd<uint32_t, 32> q = es::simd<uint8_t, 32>(bytes.template select<32, 1>(b * kBlock + 1));
+            const es::simd<uint32_t, 32> mag = q & 0x7fu, sign = (q & 0x80u) << 24;
+            // Codes below 8 are man * 2^-9: normalized through a normal FP32 number.
+            es::simd<uint32_t, 32> t = (mag << 20) + (120u << 23);
+            es::simd<float, 32> f = es::simd<float, 32>(mag) * 0x1p-9f;
+            t.merge(f.template bit_cast_view<uint32_t>(), mag < 8u);
+            // t * 2^(e - 127): a new exponent, a shifted subnormal, or Inf.
+            const es::simd<int32_t, 32> x = es::simd<int32_t, 32>(t >> 23) + (int32_t(e) - 127);
+            // The unsigned minimum is the Inf case. One more masked merge for it, or a branch on e, crashes ocloc
+            // (IGC 2.43.9).
+            es::simd<uint32_t, 32> r = es::min<uint32_t>(es::simd<uint32_t, 32>(t + ((e - 127u) << 23)),
+                                                         es::simd<uint32_t, 32>(0x7f800000u));
+            const es::simd<uint32_t, 32> sub = ((t & 0x7fffffu) | 0x800000u) >> es::simd<uint32_t, 32>((1 - x) & 31);
+            r.merge(sub, x <= 0);
+            r.merge(0u, mag == 0u);
+            r |= sign;
+            r.merge(0x7fc00000u, es::simd_mask<32>(e == 255u));
+            r.merge(sign | 0x7fc00000u, mag == 0x7fu);   // last: the CPU product keeps the code's NaN
+            out.template select<32, 1>(b * 32) = r;
+        }
+        return out.template bit_cast_view<float>();
+    }
+};
+
+// dst [M, K] FP32 = the decoded rows raw [M, K / 128 * 132]. K / 256 threads per row, disjoint buffers.
+struct Mxfp8Kernel : Props {
+    FromMxfp8 src;
+    float* y;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto al = es::properties{es::alignment<64>};
+        const size_t o = it.get_global_linear_id() * 256;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const es::simd<float, 128> v = src.load(o + size_t(i) * 128);
+            es::block_store<float, 128>(y + o + size_t(i) * 128, v, al);
+        }
+    }
+};
+inline void launch_mxfp8_to_f32(sycl::queue& q, const uint8_t* raw, float* dst, int M, int K) {
+    if (!q.is_in_order() || !raw || !dst || M <= 0 || K < 256 || (K & 255) || (uintptr_t(raw) & 3u) || !al64(dst))
+        throw std::invalid_argument("launch_mxfp8_to_f32: invalid queue, shape, pointer, or alignment");
+    const size_t rows = size_t(M), cols = size_t(K);
+    if (cols / 128 > SIZE_MAX / 132 || rows > SIZE_MAX / ((cols / 128) * 132) ||
+        cols > SIZE_MAX / sizeof(float) || rows > SIZE_MAX / (cols * sizeof(float)))
+        throw std::invalid_argument("launch_mxfp8_to_f32: byte size overflow");
+    const size_t raw_bytes = rows * (cols / 128) * 132;
+    const size_t dst_bytes = rows * cols * sizeof(float);
+    const uintptr_t r0 = uintptr_t(raw), d0 = uintptr_t(dst);
+    if (raw_bytes > UINTPTR_MAX - r0 || dst_bytes > UINTPTR_MAX - d0 || !(r0 + raw_bytes <= d0 || d0 + dst_bytes <= r0))
+        throw std::invalid_argument("launch_mxfp8_to_f32: address overflow or overlapping buffers");
+    const size_t wg = cols / 256;
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(wg * rows, wg), Mxfp8Kernel{{}, {raw}, dst}));
+}
+
 // A work-group owns one row of one group; its K / CH threads share the maximum through SLM.
 template <class Src, int CH>
 struct QuantKernel : Props {

@@ -1685,15 +1685,27 @@ class DeepSeek41Graph final : public ModelGraph {
     std::vector<int32_t> engram_rows;                     // [M, 2, 24]
     std::array<std::vector<int32_t>, 2> module_rows;      // [M, 24] per module
     std::array<uint64_t, 2> engram_gen{};
-    std::vector<float> engram_host;                       // [M, 6144] pageable FP32 rows, when a pinned stage is missing
-    // Wave-28J: the device side of the Engram blocks. INT8 engram_kv (scope of use_q6k5k_int8), one pinned FP32 stage
+    std::vector<float> engram_host;                       // [M] pageable Engram rows, when a pinned stage is missing
+    // Wave-28J: the device side of the Engram blocks. INT8 engram_kv (scope of use_q6k5k_int8), one pinned stage
     // per module in its owner's context (together at most 32 MiB, no wait after the copy) and the single-read inject
     // kernel; the last two are bit-exact. B70_DSV41_ENGRAM_FAST=0 also switches the Wave-20X reader back;
     // B70_DSV41_ENGRAM_DEV_FAST=0 restores exactly the path before Wave-28J.
     bool engram_fast_ = env_flag("B70_DSV41_ENGRAM_FAST", true) && env_flag("B70_DSV41_ENGRAM_DEV_FAST", true);
     static constexpr size_t kEngramStageBytes = size_t{32} << 20;
+    // Wave-28V: the reader hands over the MXFP8 file rows (6336 instead of 24576 B per token) and the card decodes them,
+    // bit-identical. B70_DSV41_ENGRAM_RAW_MXFP8=0, any other table type and the legacy reader decode on the CPU.
+    // Final once the reader exists.
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+    bool engram_raw_mxfp8_ = false;
+#else
+    bool engram_raw_mxfp8_ = engram_fast_ && env_flag("B70_DSV41_ENGRAM_RAW_MXFP8", true);
+#endif
+    size_t engram_row_bytes() const noexcept {   // host bytes per token and module
+        return engram_raw_mxfp8_ ? size_t(dsv41_graph_detail::kEngramCols) * dsv41_engram::kRowBytesMxfp8
+                                 : size_t(dsv41_graph_detail::kEngramIn) * sizeof(float);
+    }
     struct EngramStage {
-        float* p = nullptr;
+        uint8_t* p = nullptr;
         size_t rows = 0;
         int rank = 0;
         std::optional<sycl::event> copy;   // still reading p until it completes
@@ -4010,12 +4022,13 @@ class DeepSeek41Graph final : public ModelGraph {
                 check_reserve(devs[r], "after its weights");
             }
         }
-        engram_reader = std::make_unique<dsv41_engram::DeepSeek41EngramReader>(em.table);
+        engram_reader = std::make_unique<dsv41_engram::DeepSeek41EngramReader>(em.table, -1, 0, engram_raw_mxfp8_);
+        engram_raw_mxfp8_ = engram_reader->raw_out();
         engram_lookahead_ = engram_reader->fast_mode() && env_flag("B70_DSV41_ENGRAM_LOOKAHEAD", true);
         std::fprintf(stderr, "[DeepSeek41] Engram reader: fast=%d workers=%zu threads=%zu lookahead=%d "
-                             "(B70_DSV41_ENGRAM_FAST / _WORKERS / _LOOKAHEAD)\n",
+                             "engram_raw_mxfp8=%d (B70_DSV41_ENGRAM_FAST / _WORKERS / _LOOKAHEAD / _RAW_MXFP8)\n",
                      int(engram_reader->fast_mode()), engram_reader->workers(), engram_reader->thread_count(),
-                     int(engram_lookahead_));
+                     int(engram_lookahead_), int(engram_raw_mxfp8_));
 
         // ---- Runtime buffers, Track A caches, then the EP6 (or Wave-22U EP-N) communicator.
         for (int r = 0; r < n_ranks_; ++r) allocate_rank(r, &devs[size_t(r)]);
@@ -4057,12 +4070,12 @@ class DeepSeek41Graph final : public ModelGraph {
             if (!engram_fast_ || b.engram < 0) continue;
             EngramStage& st = engram_stage_[size_t(b.engram)];
             st.rank = b.owner;
-            st.rows = std::min(M, kEngramStageBytes / engram_stage_.size() / (kEngramIn * sizeof(float)));
-            try { st.p = sycl::malloc_host<float>(st.rows * kEngramIn, devs[size_t(b.owner)].q); } catch (const sycl::exception&) {}
+            st.rows = std::min(M, kEngramStageBytes / engram_stage_.size() / engram_row_bytes());
+            try { st.p = sycl::aligned_alloc_host<uint8_t>(64, st.rows * engram_row_bytes(), devs[size_t(b.owner)].q); } catch (const sycl::exception&) {}
             if (!st.p) st.rows = 0;
             engram_pinned &= st.rows == M;
         }
-        if (!engram_pinned) engram_host.resize(M * kEngramIn);
+        if (!engram_pinned) engram_host.resize(M * engram_row_bytes() / sizeof(float));
         host_ids.resize(M * kTopK);
         host_w.resize(M * kTopK);
         host_route_packet.resize(dsv41_ep::ep6_router_packet_bytes(M * kTopK));
@@ -4103,7 +4116,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
-                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d\n",
+                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4161,7 +4174,7 @@ class DeepSeek41Graph final : public ModelGraph {
 #else
                      0,
 #endif
-                     int(use_mla_fast() && mla_direct_ && mla_wide_h64_));
+                     int(use_mla_fast() && mla_direct_ && mla_wide_h64_), int(engram_raw_mxfp8_));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4740,6 +4753,43 @@ private:
 
     // Wave-28J: Q6_K engram_kv, before the attention of blocks 1 / 14. The int8 rows (6148 B per row) take rk.q5k_hf
     // (16 KiB per row) or rk.q; both are idle between two blocks.
+    static void* engram_scratch(const Rank& rk) {
+        return rk.q5k_hf ? static_cast<void*>(rk.q5k_hf) : static_cast<void*>(rk.q);
+    }
+    // Wave-28V: the same from the file rows in rk.engram_in. Asked before the upload, because every other route uploads
+    // them to rk.q and decodes into rk.engram_in.
+    bool can_engram_kv_mxfp8(const sycl::queue& q, const Block& b, const Rank& rk, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        namespace i8 = dsv41_q8p_int8;
+        static_assert(dsv41_q6k5k_int8::kEngramRawBytes == size_t(kEngramCols) * dsv41_engram::kRowBytesMxfp8);
+        return engram_raw_mxfp8_ && use_q6k5k_int8(M) && dsv41_q6k5k_int8::engram_kv_wins(M) && q.is_in_order() &&
+               xmx_kquant(b.engram_kv, GGML_Q6_K, kEngramOut, kEngramIn) && i8::al64(b.engram_kv.ptr) &&
+               i8::al64(rk.engram_in) && i8::al64(engram_scratch(rk)) && i8::al64(rk.q) && i8::al64(rk.engram_kv_out);
+#endif
+    }
+    // raw_int8: the uploaded file rows are in rk.engram_in, else in rk.q. True: engram_kv is done straight from them.
+    // False: rk.engram_in now holds the FP32 rows for the other routes.
+    bool engram_kv_from_mxfp8(sycl::queue& q, const Block& b, Rank& rk, int M, bool raw_int8) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M; (void)raw_int8;
+        throw std::logic_error("DeepSeek41: raw Engram rows without the ESIMD decoder");
+#else
+        using namespace dsv41_graph_detail;
+        auto* const raw = reinterpret_cast<uint8_t*>(rk.q);
+        if (raw_int8) {
+            const auto* in = reinterpret_cast<const uint8_t*>(rk.engram_in);
+            if (dsv41_q6k5k_int8::try_engram_kv_mxfp8(q, b.engram_kv.ptr, in, engram_scratch(rk), rk.engram_kv_out, M))
+                return true;
+            q.memcpy(raw, in, size_t(M) * engram_row_bytes());
+        }
+        dsv41_q8p_int8::launch_mxfp8_to_f32(q, raw, rk.engram_in, M, kEngramIn);
+        return false;
+#endif
+    }
     bool try_engram_kv_q6k_int8(sycl::queue& q, const Block& b, Rank& rk, int M) const {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
         (void)q; (void)b; (void)rk; (void)M;
@@ -4748,7 +4798,7 @@ private:
         using namespace dsv41_graph_detail;
         namespace i8 = dsv41_q6k5k_int8;
         static_assert(i8::kEngramN == kEngramOut && i8::kEngramK == kEngramIn);
-        void* const scratch = rk.q5k_hf ? static_cast<void*>(rk.q5k_hf) : static_cast<void*>(rk.q);
+        void* const scratch = engram_scratch(rk);
         return engram_fast_ && use_q6k5k_int8(M) && xmx_kquant(b.engram_kv, GGML_Q6_K, kEngramOut, kEngramIn) &&
                i8::try_engram_kv(q, b.engram_kv.ptr, rk.engram_in, scratch, rk.engram_kv_out, M);
 #endif
@@ -5379,18 +5429,26 @@ private:
             stage.copy->wait_and_throw();
             stage.copy.reset();
         }
-        float* const host_rows = pinned ? stage.p : engram_host.data();
-        engram_reader->consume_or_read(std::exchange(engram_gen[e], uint64_t{0}), int(e), module_rows[e].data(),
-                                       size_t(M), host_rows, &wait_ns);
+        void* const host_rows = pinned ? static_cast<void*>(stage.p) : static_cast<void*>(engram_host.data());
+        const uint64_t gen = std::exchange(engram_gen[e], uint64_t{0});
+        if (engram_raw_mxfp8_)
+            engram_reader->consume_or_read_raw(gen, int(e), module_rows[e].data(), size_t(M),
+                                               static_cast<uint8_t*>(host_rows), &wait_ns);
+        else
+            engram_reader->consume_or_read(gen, int(e), module_rows[e].data(), size_t(M),
+                                           static_cast<float*>(host_rows), &wait_ns);
         engram_wait_ns[e] += wait_ns;
-        sycl::event copied = q.memcpy(rk.engram_in, host_rows, size_t(M) * kEngramIn * sizeof(float));
+        const bool raw_int8 = can_engram_kv_mxfp8(q, b, rk, M);
+        sycl::event copied = q.memcpy(engram_raw_mxfp8_ && !raw_int8 ? rk.q : rk.engram_in, host_rows,
+                                      size_t(M) * engram_row_bytes());
         if (pinned) stage.copy = std::move(copied);
         // Lookahead: this module's slot is free again, so start the next chunk's read now. Its dedup sort overlaps
         // the copy above; the reads overlap the rest of this chunk.
         if (next_prefill_ready_)
             (void)engram_reader->start_prefetch(int(e), next_module_rows_[e].data(), size_t(next_prefill_M_));
         if (!pinned) q.wait_and_throw();   // the pageable buffer is shared by both modules
-        bool engram_done = try_engram_kv_q6k_int8(q, b, rk, M);
+        bool engram_done = engram_raw_mxfp8_ && engram_kv_from_mxfp8(q, b, rk, M, raw_int8);
+        if (!engram_done) engram_done = try_engram_kv_q6k_int8(q, b, rk, M);
         if (!engram_done && can_project_q5k(b.engram_kv, M)) {
             dsv41_prefill_fast::launch_pack_f32_to_fp16_sum(q, rk.engram_in, rk.q5k_hf, rk.q5k_sx, M, kEngramIn);
             engram_done = try_project_q5k(q, rk, b.engram_kv, rk.engram_kv_out, M);

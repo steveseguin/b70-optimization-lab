@@ -1078,6 +1078,10 @@ inline void expand_duplicate_iq4_nl_rows(const uint8_t* slab, const size_t* indi
 // Linux: B70_DSV41_ENGRAM_URING_DIRECT=0 forces buffered reads. The default
 // batches cache misses per worker, up to B70_DSV41_ENGRAM_URING_QD reads
 // each (8 at 32 workers), always within a shared 2 MiB staging budget.
+//
+// Wave-28V: raw_out keeps the file bytes of an MXFP8 table (264 instead of 1024 per row) through the fast pool, the
+// carry-forward and the gather; consume_or_read_raw() returns them and the device decodes. Other tables and the
+// legacy reader ignore the request, see raw_out().
 class DeepSeek41EngramReader {
 public:
     static constexpr size_t kMaxPositions = 4096;
@@ -1224,12 +1228,13 @@ private:
         std::vector<int32_t> rows, unique;
         std::vector<size_t> indices;
         std::vector<uint64_t> order;         // fast: (row << 32 | position) sort scratch, reused across launches
-        PageAlignedBuffer<uint8_t> slab;     // legacy: raw rows in first-appearance order
+        PageAlignedBuffer<uint8_t> slab;     // legacy: raw rows in first-appearance order; raw_out: ascending order
         PageAlignedBuffer<float> dequant;    // fast: FP32 rows in ascending row order, [unique, 256]
         // Fast workers own disjoint slices. Keep the previous buffers for the sorted merge.
         std::vector<uint8_t> done, carry_done;
         std::vector<int32_t> carry_unique;
         PageAlignedBuffer<float> carry_dequant;
+        PageAlignedBuffer<uint8_t> carry_slab;  // raw_out
         uint64_t epoch = 0;  // worker launch serial, distinct from the valid generation
         uint64_t draft_epoch = 0;  // survives cancellation until the draft workers drain
         uint64_t gen = 0;
@@ -1247,6 +1252,7 @@ private:
     const bool draft_prefetch_ = env_flag("B70_DSV41_ENGRAM_DRAFT_PREFETCH",
                                           env_flag("B70_DSV41_ENGRAM_DRAFT_OVERLAP", true));
     bool fast_ = true;
+    bool raw_out_ = false;  // fast MXFP8 only: rows stay encoded in Slot::slab, nothing is decoded here
     size_t n_workers_ = kDefaultFastWorkers;
     Slot slots_[kModules];
     std::mutex mu_;
@@ -1306,7 +1312,8 @@ private:
         auto finish = [&](size_t j, bool miss) {
             if (miss && cache_) cache_->access(module, s.table.version, s.unique[j], raw, rb, true);
             if (fast_) {
-                decode(raw, s.dequant.data() + j * kWidth);
+                if (raw_out_) std::memcpy(s.slab.data() + j * rb, raw, rb);
+                else decode(raw, s.dequant.data() + j * kWidth);
                 s.done[j] = 1;
             } else {
                 std::memcpy(s.slab.data() + j * rb, raw, rb);
@@ -1416,14 +1423,18 @@ private:
     }
 
     // Both sets are sorted by file row, independent of the gather order and duplicates.
-    static size_t carry_rows(Slot& s) {
+    size_t carry_rows(Slot& s) const {
+        const size_t rb = table_.row_bytes;
         size_t copied = 0, old = 0;
         for (size_t j = 0; j < s.unique.size(); ++j) {
             while (old < s.carry_unique.size() && s.carry_unique[old] < s.unique[j]) ++old;
             if (old == s.carry_unique.size()) break;
             if (s.carry_unique[old] != s.unique[j] || !s.carry_done[old]) continue;
-            std::memcpy(s.dequant.data() + j * kWidth, s.carry_dequant.data() + old * kWidth,
-                        kWidth * sizeof(float));
+            if (raw_out_)
+                std::memcpy(s.slab.data() + j * rb, s.carry_slab.data() + old * rb, rb);
+            else
+                std::memcpy(s.dequant.data() + j * kWidth, s.carry_dequant.data() + old * kWidth,
+                            kWidth * sizeof(float));
             s.done[j] = 1;
             ++copied;
         }
@@ -1456,7 +1467,8 @@ private:
         if (carry) {
             s.unique.swap(s.carry_unique);
             s.done.swap(s.carry_done);
-            std::swap(s.dequant, s.carry_dequant);
+            if (raw_out_) std::swap(s.slab, s.carry_slab);
+            else std::swap(s.dequant, s.carry_dequant);
         }
         s.rows.assign(rows, rows + count);
         s.indices.resize(count);
@@ -1464,8 +1476,13 @@ private:
         bool all_done = false;
         if (fast_) {
             dedup_sorted(s, count);
-            const size_t floats = s.unique.size() * kWidth;
-            if (floats > s.dequant.count) s.dequant.resize(floats);
+            if (raw_out_) {
+                const size_t bytes = s.unique.size() * table_.row_bytes;
+                if (bytes > s.slab.count) s.slab.resize(bytes);
+            } else {
+                const size_t floats = s.unique.size() * kWidth;
+                if (floats > s.dequant.count) s.dequant.resize(floats);
+            }
             s.done.assign(s.unique.size(), 0);
             all_done = carry && carry_rows(s) == s.unique.size();
         } else {
@@ -1528,7 +1545,9 @@ private:
 
 public:
     // fast < 0: B70_DSV41_ENGRAM_FAST (default 1). workers <= 0: B70_DSV41_ENGRAM_WORKERS (default 32 fast, 4 legacy).
-    explicit DeepSeek41EngramReader(EngramTable table, int fast = -1, int workers = 0) : table_(std::move(table)) {
+    // raw_out: see raw_out().
+    explicit DeepSeek41EngramReader(EngramTable table, int fast = -1, int workers = 0, bool raw_out = false)
+        : table_(std::move(table)) {
         if (!table_.file || !engram_row_bytes(table_.tensor_type) ||
             table_.row_bytes != engram_row_bytes(table_.tensor_type) || table_.table_base_off > table_.file->size ||
             kRows * table_.row_bytes > table_.file->size - table_.table_base_off)
@@ -1538,6 +1557,7 @@ public:
                 cache_ = std::make_unique<RowCache>(budget, table_.row_bytes);
         }
         fast_ = fast < 0 ? env_flag("B70_DSV41_ENGRAM_FAST", true) : fast != 0;
+        raw_out_ = raw_out && fast_ && table_.tensor_type == kTypeMxfp8;
         if (workers <= 0)
             workers = env_int("B70_DSV41_ENGRAM_WORKERS", int(fast_ ? kDefaultFastWorkers : kWorkers));
         n_workers_ = size_t(std::clamp(workers, 1, int(kMaxWorkers)));
@@ -1582,6 +1602,8 @@ public:
 #endif
     }
     bool fast_mode() const noexcept { return fast_; }
+    // True: only consume_or_read_raw() works. False (not requested, legacy reader or not MXFP8): only consume_or_read().
+    bool raw_out() const noexcept { return raw_out_; }
     size_t workers() const noexcept { return n_workers_; }
     size_t thread_count() const noexcept { return threads_.size(); }
     // Per unique worker lookup, including prefetches. bytes_used is allocated
@@ -1672,8 +1694,37 @@ public:
     // racing a waiting consumer aborts it before it can write partial output.
     void consume_or_read(uint64_t gen, int module_idx, const int32_t* rows_flat, size_t n_pos,
                          float* out_f32, uint64_t* out_wait_ns = nullptr) {
-        using Clock = std::chrono::steady_clock;
+        if (raw_out_) throw std::logic_error("Engram reader holds raw rows");
         if (!out_f32) throw std::invalid_argument("null Engram output");
+        consume(gen, module_idx, rows_flat, n_pos, out_wait_ns, [&](Slot& s, size_t count) {
+            if (fast_) {
+                const float* src = s.dequant.data();
+                for (size_t i = 0; i < count; ++i)
+                    std::memcpy(out_f32 + i * kWidth, src + s.indices[i] * kWidth, kWidth * sizeof(float));
+            } else {
+                with_decoder([&](auto decode) { expand(s, count, out_f32, decode); });
+            }
+        });
+    }
+
+    // The same rows as [n_pos, 24, 264] MXFP8 file bytes. Needs raw_out().
+    void consume_or_read_raw(uint64_t gen, int module_idx, const int32_t* rows_flat, size_t n_pos,
+                             uint8_t* out_raw, uint64_t* out_wait_ns = nullptr) {
+        if (!raw_out_) throw std::logic_error("Engram reader holds decoded rows");
+        if (!out_raw) throw std::invalid_argument("null Engram output");
+        consume(gen, module_idx, rows_flat, n_pos, out_wait_ns, [&](Slot& s, size_t count) {
+            const uint8_t* src = s.slab.data();
+            for (size_t i = 0; i < count; ++i)
+                std::memcpy(out_raw + i * kRowBytesMxfp8, src + s.indices[i] * kRowBytesMxfp8, kRowBytesMxfp8);
+        });
+    }
+
+private:
+    // Take the finished batch `gen` of these rows (or read them now), then gather(slot, rows) under the module's lock.
+    template<class Gather>
+    void consume(uint64_t gen, int module_idx, const int32_t* rows_flat, size_t n_pos, uint64_t* out_wait_ns,
+                 Gather&& gather) {
+        using Clock = std::chrono::steady_clock;
         auto& s = checked(module_idx, rows_flat, n_pos);
         const auto begin = Clock::now();
         std::lock_guard guard(s.api);
@@ -1695,15 +1746,10 @@ public:
         lock.unlock();
         if (out_wait_ns)
             *out_wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
-        if (fast_) {
-            const float* src = s.dequant.data();
-            for (size_t i = 0; i < count; ++i)
-                std::memcpy(out_f32 + i * kWidth, src + s.indices[i] * kWidth, kWidth * sizeof(float));
-        } else {
-            with_decoder([&](auto decode) { expand(s, count, out_f32, decode); });
-        }
+        gather(s, count);
     }
 
+public:
     // Logical rows served per worker slice, including cache hits and carried rows.
     std::vector<size_t> read_counts(int module_idx) {
         if (unsigned(module_idx) >= kModules) throw std::invalid_argument("invalid Engram module");
