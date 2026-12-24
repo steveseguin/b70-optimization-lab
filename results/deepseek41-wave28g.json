@@ -1,0 +1,109 @@
+{
+  "wave": "28G",
+  "date_utc": "2026-12-24",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS (00001..00005) + engram-MXFP8 + dspark-Q8_0",
+  "binary": {
+    "sha256": "ee7f079881f8040a9835be6aea320ac2ee6744043e003ec380b36f834528ecbd",
+    "baseline_sha256": "4b3e6a10b55c75848e6ab67f9aa5e95244da0c4932dab05f160a2256950d2184",
+    "build_s": 848,
+    "tu_rebuilt": "mla_moe_tu.o",
+    "tus_reused": "7/8",
+    "size_mib": 221,
+    "toolchain": "NEO 26.44.40734.8 + IGC 2.43.9",
+    "ze_info": {
+      "images": 62,
+      "kernels": 5240,
+      "kernels_delta": 2,
+      "spills": 6,
+      "spills_delta": 0,
+      "private_kernels": 21,
+      "private_kernels_delta": 0,
+      "thread_buffer_kernels": 33,
+      "thread_buffer_kernels_delta": 0,
+      "new_or_changed": []
+    }
+  },
+  "flag": "B70_DSV41_MLA_FAST",
+  "stacked_with": [
+    "B70_DSV41_Q8P_INT8_XMX=1",
+    "B70_DSV41_MOE_INT8_XMX=1",
+    "B70_DSV41_Q6K5K_INT8_XMX=1",
+    "B70_DSV41_MOE_IQ2S_INT8_XMX=1"
+  ],
+  "design": {
+    "int8_decision": "Closed honestly: INT8 keys failed |Q|=1e3 accuracy (cos 0.977, worst head 0.004); removing all P*V work from QM8_BLOCK gave only 1.10-1.12x (<1.15x gate).",
+    "shipped_fp16": "Persistent-wave ragged prefill M>=17 (32 blocks x up to 16 queries, memcmp-equal H32_SPLIT_SLM on 476/476 cases) + unsliced wide whole-token kernel M>=13 (memcmp-equal sliced whole-token on 96/96 cases; avoids 0.72-0.86x regression from 16-slot slicing at M=17..24).",
+    "host_cache_key": "Reserved invalid enum code mla_bits = 10 << 2 in k.moe_top_k (zero edits to xe2_host_cache.hpp or arcane/include/**).",
+    "extra_vram_bytes": 0
+  },
+  "card4_abba_us": {
+    "prefill_M275_pos2048_k512": "1184 -> 844 (1.40x vs H32_SPLIT_SLM)",
+    "prefill_ragged_M33_400_k512": "1.30-1.39x (M=17: 1.26x)",
+    "prefill_M512_k512_pos4096_7680": "1708/1722 -> 1579/1589 (1.08x vs QM8_BLOCK)",
+    "prefill_M256_k512_pos4096_7680": "834/842 -> 795/802 (1.05x vs QM8_BLOCK)",
+    "wide_M21_24": "194/201 -> 128/137 (1.52x/1.46x vs split-K S=8)",
+    "wide_M28_32": "237/268 -> 143/163 (1.65x/1.64x vs split-K S=8)",
+    "wide_M13_16_17_20": "1.08-1.12x / 1.31-1.35x",
+    "ze_info_standalone": "both new kernels grf=128 spill=0 priv=0 tb=0 (SLM 56320/52224 B)"
+  },
+  "audits_and_prebuild_fixes": {
+    "codex_astra_6_3": "Initial NO-GO (0 P0, 1 P1, 3 P2): fixed P1 cross-allocation pointer arithmetic (uintptr_t comp_base + explicit nullptr when sel==0), blocks>=1, mis64 fallback (returns false instead of throw); inherited xe2_dsv41_mla_qtile.hpp uint32_t offset at >=3.35M rows noted (not modified).",
+    "carbon_pro_5fafffff": "GO (0 P0, 0 P1, 4 P2): matching fixes + int64_t blocks_for + defensive verify_rows_==0 && !verify_mode_on() on wide call site.",
+    "syntax_bmg": "rc=0 (73s, 0 warnings)",
+    "syntax_xelpg": "rc=0 (56s, 0 warnings)"
+  },
+  "live_6x_b70_ep6": {
+    "lossless_parity": { "code": true, "math": true, "prose": true, "P2048": true },
+    "lossless_tps": {
+      "off": { "code": 63.33, "math": 85.78, "prose": 53.00, "P2048": 330.74 },
+      "on":  { "code": 63.22, "math": 85.57, "prose": 53.01, "P2048": 329.82 }
+    },
+    "balanced_abba_0110": {
+      "canon_mean": { "off": 89.84, "on": 89.86, "ratio": 1.0002 },
+      "P2048": { "off_ms": 1256.93, "on_ms": 1245.44, "off_tps": 1629.37, "on_tps": 1644.41, "speedup": 1.0092 },
+      "P2323_ragged": { "off_ms": 1440.08, "on_ms": 1420.78, "off_tps": 1613.12, "on_tps": 1635.01, "speedup": 1.0136 },
+      "P4096": { "off_ms": 2339.84, "on_ms": 2323.83, "off_tps": 1750.55, "on_tps": 1762.61, "speedup": 1.0069 },
+      "P8192": { "off_ms": 4056.52, "on_ms": 4012.78, "off_tps": 2019.47, "on_tps": 2041.48, "speedup": 1.0109 }
+    },
+    "balanced_p4096_block_profile_s": {
+      "fed_ms": { "off": 2376.09, "on": 2350.93 },
+      "mla_attn_s": { "off": 0.412148, "on": 0.395519 },
+      "ep_moe_s": { "off": 1.066899, "on": 1.063572 }
+    },
+    "wide_1x6_s32_balanced_f16kv": {
+      "peak_vram_gib_per_card": 27.487,
+      "errors": 0,
+      "faults": 0,
+      "cells": {
+        "independent_C16": { "off_out": 122.9, "on_out": 124.5, "off_steady": 183.1, "on_steady": 189.7, "off_pf": 1442.5, "on_pf": 1458.8, "off_ttft_p50_ms": 18145, "on_ttft_p50_ms": 17995, "off_itl_p50_p95_ms": "54.2/55.8", "on_itl_p50_p95_ms": "53.3/54.8" },
+        "independent_C32": { "off_out": 140.8, "on_out": 143.7, "off_steady": 219.4, "on_steady": 222.8, "off_pf": 1434.0, "on_pf": 1449.9, "off_ttft_p50_ms": 36871, "on_ttft_p50_ms": 36340, "off_itl_p50_p95_ms": "72.1/238.4", "on_itl_p50_p95_ms": "69.0/242.3" },
+        "shared_prefix_C16": { "off_out": 228.5, "on_out": 233.1, "off_steady": 242.3, "on_steady": 247.3, "off_pf": 5812.7, "on_pf": 5966.8, "off_ttft_p50_ms": 2632, "on_ttft_p50_ms": 2597, "off_itl_p50_p95_ms": "54.0/55.4", "on_itl_p50_p95_ms": "53.0/54.4" },
+        "shared_prefix_C32": { "off_out": 316.2, "on_out": 331.2, "off_steady": 328.0, "on_steady": 343.8, "off_pf": 5701.1, "on_pf": 5846.8, "off_ttft_p50_ms": 4326, "on_ttft_p50_ms": 4265, "off_itl_p50_p95_ms": "71.4/223.0", "on_itl_p50_p95_ms": "68.3/216.2", "off_rpm": 75.0, "on_rpm": 77.6 }
+      }
+    },
+    "s32_block_profile_on": {
+      "chunks": 463,
+      "tokens": 66288,
+      "forward_s": 60.134,
+      "ep_moe_s": 25.044500,
+      "mla_attn_s": 8.804491,
+      "wo_ab_s": 5.258121,
+      "hc_norm_s": 4.241682,
+      "qkv_proj_s": 3.876078,
+      "shexp_s": 3.661789,
+      "handoff_engram_s": 3.503628,
+      "router_top6_s": 2.119722,
+      "select_topk_s": 1.861155,
+      "head_s": 1.159413,
+      "commit_src_s": 0.599816
+    },
+    "cumulative_vs_w28a": {
+      "shared_C32_out": "259.7 -> 331.2 (+27.5%, 343.8 steady ATH)",
+      "shared_C32_pf": "4279.4 -> 5846.8 (+36.6%)",
+      "indep_C32_out": "116.3 -> 143.7 (+23.6%, 222.8 steady)",
+      "indep_C32_pf": "1167.8 -> 1449.9 (+24.2%)",
+      "P8192_tps": "1666.2 -> 2041.5 (+22.5%)"
+    },
+    "total_new_gpu_faults": 0
+  }
+}

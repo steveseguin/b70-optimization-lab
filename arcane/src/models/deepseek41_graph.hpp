@@ -109,6 +109,7 @@
 #include "deepseek41_q8p_int8_fast.hpp"
 #include "deepseek41_q6k5k_int8_fast.hpp"
 #include "deepseek41_moe_int8_fast.hpp"
+#include "deepseek41_mla_int8_fast.hpp"
 #include "deepseek41_bf16_dense.hpp"
 #include "deepseek41_lossless_prefill_slice.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
@@ -1619,6 +1620,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool mla_h64_split_ = env_flag("B70_DSV41_MLA_H64_SPLIT", false);
     bool mla_fused_q5k_pack_ = env_flag("B70_DSV41_MLA_FUSED_Q5K_PACK", true);
     bool mla_qtile_ = env_flag("B70_DSV41_MLA_QTILE", true);
+    // Wave-28G: one-wave MLA for every prefill M >= 17 and for wide steps of >= 13 slots (deepseek41_mla_int8_fast.hpp).
+    bool mla_fast_ = env_flag("B70_DSV41_MLA_FAST", true);
     int balanced_mla_variant_ = env_int("B70_DSV41_BALANCED_MLA_VARIANT",
                                         static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM));
     bool ep_place_active_ = false;
@@ -3937,7 +3940,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
-                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d\n",
+                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -3985,7 +3988,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(ddtree_ && dspark), int(ddtree_env_override_ < 0), double(ddtree_max_conf_),
                      double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()), int(tier2_slice_par_),
                      int(use_q8p_int8(17)), int(use_moe_int8(17)),
-                     int(use_moe_int8(17) && moe_iq2s_int8_xmx_), int(use_q6k5k_int8(17)));
+                     int(use_moe_int8(17) && moe_iq2s_int8_xmx_), int(use_q6k5k_int8(17)),
+                     int(use_mla_fast()));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4312,6 +4316,15 @@ private:
         for (int r = 0; r < n_ranks_; ++r)
             if (offload_[size_t(r)].active) return true;
         return false;
+    }
+    // Wave-28G: the scope in which deepseek41_mla_int8_fast.hpp may replace the shipped MLA launches.
+    bool use_mla_fast() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        return false;
+#else
+        return mla_fast_ && balanced_mode_ && balanced_mla_dpas_ && !mla_h64_split_ &&
+               balanced_mla_variant_ == static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM) && !offload_any();
+#endif
     }
     bool use_moe_int8(int M) const noexcept {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
@@ -5756,7 +5769,13 @@ private:
                 }
                 if (bal_mla_dpas) {
                     const bool pack = pick_mla_packed();
-                    batched = dsv41_attn::attend_and_update_window_dpas_wide(
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+                    batched = pack && use_mla_fast() && verify_rows_ == 0 && !verify_mode_on() &&
+                              dsv41_mla_fast::try_attend_wide(
+                                  q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio, rk.win_scratch,
+                                  reinterpret_cast<sycl::half*>(rk.attn), rk.attn + size_t(M) * (kQDim / 2));
+#endif
+                    if (!batched) batched = dsv41_attn::attend_and_update_window_dpas_wide(
                         q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio, rk.win_scratch,
                         pack ? nullptr : rk.attn, mla_variant, pack ? reinterpret_cast<sycl::half*>(rk.attn) : nullptr,
                         pack ? rk.attn + size_t(M) * (kQDim / 2) : nullptr, &rk.mla_splitk_ws, mla_splitk_);
@@ -5809,13 +5828,20 @@ private:
             mla_packed = pick_mla_packed();
             auto* packed_hf = mla_packed ? reinterpret_cast<sycl::half*>(rk.attn) : nullptr;
             float* packed_sx = mla_packed ? (rk.attn + size_t(M) * (kQDim / 2)) : nullptr;
-            const bool qtile_done = mla_packed && mla_qtile_ && !mla_h64_split_ &&
+            bool fast_done = false;
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+            fast_done = mla_packed && use_mla_fast() && verify_rows_ == 0 && !verify_mode_on() &&
+                        dsv41_mla_fast::try_attend_and_update_window(
+                            q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M,
+                            b.ratio, rk.win_scratch, packed_hf, packed_sx);
+#endif
+            const bool qtile_done = !fast_done && mla_packed && mla_qtile_ && !mla_h64_split_ &&
                                     (M == 256 || M == 512) && verify_rows_ == 0 &&
                                     dsv41_attn::attend_and_update_window_qtile(
                                         q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M,
                                         b.ratio, rk.win_scratch, packed_hf, packed_sx,
                                         dsv41_attn::qtile_detail::QTileArm::QM8_BLOCK);
-            if (!qtile_done) {
+            if (!fast_done && !qtile_done) {
                 dsv41_attn::attend_and_update_window_dpas(
                     q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
                     rk.win_scratch, mla_packed ? nullptr : rk.attn, variant, packed_hf, packed_sx,
@@ -8404,7 +8430,9 @@ public:
         k.quality_mode = speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0);
         k.bf16_wire = balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ &&
                       !mla_h64_split_ && q6k_wo_hf_ && mla_fused_q5k_pack_;
-        const int mla_bits = (balanced_mode_ && balanced_mla_dpas_) ? ((balanced_mla_variant_ & 15) << 2) : 0;
+        int mla_bits = (balanced_mode_ && balanced_mla_dpas_) ? ((balanced_mla_variant_ & 15) << 2) : 0;
+        // Wave-28G: wide steps differ in the last bits (no split-K). Code 10 is reserved in MlaDpasVariant.
+        if (use_mla_fast()) mla_bits = 10 << 2;
         const int dspark_bit = (dspark_on() && dspark_xmx_packed_) ? (1 << 6) : 0;
         const int q5k_dec_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
                                  fast_q5k_decode_ && !q5k_decode_exact_order_) ? (1 << 7) : 0;
