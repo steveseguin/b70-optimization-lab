@@ -1,0 +1,98 @@
+{
+  "wave": "28R",
+  "date_utc": "2026-12-24",
+  "status": "SHIPPED",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS (00001..00005) + engram-MXFP8 + dspark-Q8_0",
+  "flag": "B70_DSV41_MOE_V4=1",
+  "host_cache_key_bit": 13,
+  "binary_sha256": "29edc7fe50774924992f12d4ff24b6f98f5972bfcc2ebbd76d118ccf1bae05e0",
+  "baseline_binary_sha256": "82b379c9ded66dbbe9549fe995935c69210c8588ea91691db7f1a766bdda9162",
+  "ze_info": {
+    "images": 62,
+    "kernels": 5295,
+    "kernel_delta_vs_w28q": 3,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "new_or_changed": []
+  },
+  "files": [
+    "arcane/src/models/deepseek41_moe_int8_fast.hpp",
+    "arcane/src/models/deepseek41_graph.hpp"
+  ],
+  "card4_abba_vs_w28n_us": {
+    "iq2xxs_iq2s": {"M17": [295, 292, 1.011], "M32": [461, 457, 1.009], "M64": [733, 725, 1.011], "M128": [986, 978, 1.008]},
+    "iq2s_iq3xxs": {"M17": [355, 351, 1.010], "M32": [549, 544, 1.010], "M64": [879, 872, 1.009], "M128": [1175, 1167, 1.007]},
+    "iq2xxs_iq3xxs": {"M17": [322, 318, 1.010], "M32": [482, 478, 1.008], "M64": [766, 760, 1.008], "M128": [1020, 1012, 1.008]},
+    "iq2s_iq2s": {"M17": [346, 344, 1.008], "M32": [532, 526, 1.012], "M64": [850, 844, 1.008], "M128": [1149, 1141, 1.006]},
+    "iq1s_iq2xxs": {"M17": [231, 228, 1.014], "M32": [351, 347, 1.013], "M64": [558, 552, 1.010], "M128": [739, 735, 1.006]},
+    "iq1s_iq2xs": {"M17": [253, 250, 1.013], "M32": [375, 371, 1.011], "M64": [598, 592, 1.009], "M128": [795, 791, 1.005], "M160": [868, 845, 1.027], "M274": [1094, 1071, 1.022], "M300": [1117, 1094, 1.020]},
+    "dropped": ["wide IQ1_S/IQ2_XXS (1.005x at M=512)", "DownWideKernel<IQ2_XS> (0.984x at M=512)", "BAR=false (0.993-1.003x)", "ONE_W/RC=1,2,12 (0.956-1.002x)"],
+    "iq2xs_rel_l2_vs_fp16": "0.901% (same accuracy band as W28N M=17..128)",
+    "neo2644_harness_finding": "10/10 pass WITH q.wait() before q.memcpy (117,760 blocks, 0 bad, 0 changed); 5/10 stale reads WITHOUT q.wait() on tiny single-WG QK even with COPY_OFFLOAD=1 disabled"
+  },
+  "audits": {
+    "astra_6_3_high": "FIX-FIRST (1 P0 divergent barrier UB fixed, 2 P1 stale-read root-caused + lossy IQ2_XS default noted, 2 P2 harness)",
+    "carbon_pro_4681dd8d": "FIX-FIRST (0 P0, 2 P1 divergent barrier UB fixed + stale-read note, 3 P2)",
+    "syntax_bmg": "rc=0 76s 0 warnings",
+    "syntax_xelpg": "rc=0 56s 0 warnings"
+  },
+  "live_6x_ep6_gate": {
+    "total_new_gpu_faults": 0,
+    "warn_lines": 0,
+    "lossless_parity": {"code": true, "math": true, "prose": true, "P2048": true},
+    "balanced_exact_match": {"code": true, "math": true, "prose": true, "P2048": true, "P4096": true, "P8192": true},
+    "canon_mean": {"off": 94.46, "on": 94.66, "ratio": 1.0021},
+    "P2048": {"off_ms": 1204.55, "on_ms": 1204.43, "off_tps": 1700.24, "on_tps": 1700.39, "speedup": 1.0001},
+    "P4096": {"off_ms": 2226.69, "on_ms": 2228.2, "off_tps": 1839.51, "on_tps": 1838.26, "speedup": 0.9993},
+    "P8192": {"off_ms": 3850.11, "on_ms": 3853.53, "off_tps": 2127.73, "on_tps": 2125.84, "speedup": 0.9991},
+    "prof_P4096_tps": {"off": 1706.91, "on": 1722.48},
+    "c20_coherence": "20/20 ok (bad=[])"
+  },
+  "live_1x6_s32_swarm_ab": {
+    "peak_vram_gib_per_card": 27.543,
+    "total_new_gpu_faults": 0,
+    "errors": 0,
+    "off": {
+      "independent_c16": {"out": 132.44, "steady": 201.71, "pf": 1513.82, "hit_pct": 0.0, "rpm": 31.04, "comp_tok": 4096, "ttft_p50_ms": 17394.75, "itl_p50_ms": 48.12},
+      "independent_c32": {"out": 159.16, "steady": 259.74, "pf": 1518.25, "hit_pct": 0.0, "rpm": 37.3, "comp_tok": 8192, "ttft_p50_ms": 35140.08, "itl_p50_ms": 53.25},
+      "shared_prefix_c16": {"out": 257.14, "steady": 273.51, "pf": 6502.97, "hit_pct": 81.82, "rpm": 60.27, "comp_tok": 4096, "ttft_p50_ms": 2379.69, "itl_p50_ms": 47.67},
+      "shared_prefix_c32": {"out": 405.01, "steady": 423.51, "pf": 6512.68, "hit_pct": 83.65, "rpm": 95.07, "comp_tok": 8179, "ttft_p50_ms": 3902.14, "itl_p50_ms": 52.71}
+    },
+    "on": {
+      "independent_c16": {"out": 132.18, "steady": 198.13, "pf": 1510.36, "hit_pct": 0.0, "rpm": 30.98, "comp_tok": 4096, "ttft_p50_ms": 17433.58, "itl_p50_ms": 48.13},
+      "independent_c32": {"out": 158.82, "steady": 258.95, "pf": 1512.0, "hit_pct": 0.0, "rpm": 37.22, "comp_tok": 8192, "ttft_p50_ms": 35278.51, "itl_p50_ms": 53.05},
+      "shared_prefix_c16": {"out": 256.79, "steady": 273.11, "pf": 6511.07, "hit_pct": 81.82, "rpm": 60.18, "comp_tok": 4096, "ttft_p50_ms": 2379.14, "itl_p50_ms": 47.83},
+      "shared_prefix_c32": {"out": 399.54, "steady": 417.95, "pf": 6526.99, "hit_pct": 83.65, "rpm": 95.78, "comp_tok": 8009, "ttft_p50_ms": 3890.53, "itl_p50_ms": 52.06}
+    },
+    "s32_block_profile_on": {
+      "chunks": 464,
+      "tokens": 66288,
+      "forward_s": 54.679,
+      "w28q_forward_s": 54.780,
+      "ep_moe_s": 23.986915,
+      "w28q_ep_moe_s": 24.060574,
+      "ep_moe_delta_s": -0.073659,
+      "mla_attn_s": 7.550058,
+      "wo_ab_s": 5.059524,
+      "hc_norm_s": 3.990198,
+      "qkv_proj_s": 3.90803,
+      "shexp_s": 3.664284,
+      "handoff_engram_s": 2.711841,
+      "select_topk_s": 1.427276,
+      "router_top6_s": 1.318054,
+      "commit_src_s": 0.602146,
+      "head_s": 0.458884,
+      "ep_profile": {
+        "calls": 18560,
+        "router_d2h_s": 1.512,
+        "pre_wait_s": 0.260,
+        "dispatch_enq_s": 5.429,
+        "w28q_dispatch_enq_s": 5.537,
+        "dispatch_enq_delta_s": -0.108,
+        "experts_wait_s": 16.056,
+        "combine_s": 0.072
+      }
+    }
+  }
+}
