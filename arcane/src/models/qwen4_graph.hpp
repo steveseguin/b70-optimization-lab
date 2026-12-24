@@ -156,6 +156,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_wide_fast.hpp"
 #include "qwen4_wide_verify_fast.hpp"
 #include "qwen4_wide_verify_xb.hpp"
+#include "qwen4_wide_verify_p3.hpp"
 #include "qwen4_qsa_sparse_q8.hpp"
 #include "qwen4_qsa_sparse_int8.hpp"
 #include "qwen4_qsa_dense_int8.hpp"
@@ -6782,6 +6783,14 @@ private:
         return wide && qwen4_wvx::enabled() && quality_mode != QualityMode::Lossless && ::b70::verify_mode_on() && tp == 1 &&
                q.is_in_order() && M >= qwen4_wvx::kMinRows && M <= qwen4_wvx::kMaxRows;
     }
+    // Wave-27E: the same rows of the Q6_K head, the Q8_0_P shared expert, the BF16 router and GDN beta / alpha (qwen4_wvp).
+    bool wide_verify_p3(const sycl::queue& q, int M, bool wide) const {
+        return wide && qwen4_wvp::enabled() && quality_mode != QualityMode::Lossless && ::b70::verify_mode_on() && tp == 1 &&
+               q.is_in_order() && M >= qwen4_wvp::kMinRows && M <= qwen4_wvp::kMaxRows;
+    }
+    bool wide_verify_p3(const sycl::queue& q, int M, bool wide, const DenseWeight& w, uint32_t type, int n, int k) const {
+        return wide_verify_p3(q, M, wide) && w.type == type && !w.dense_dpas_repacked && w.N == n && w.K == k;
+    }
     bool try_wide_verify_dense(sycl::queue& q, const DenseWeight& w, const float* x, float* y, int n, int k, int M, bool wide) const {
         return wide_verify_fast(q, M, wide) && w.type == GGML_Q8_0_P && !w.dense_dpas_repacked && w.N == n && w.K == k &&
                qwen4_wv::launch_dense(q, w.ptr, x, y, n, k, M);
@@ -6880,6 +6889,14 @@ private:
         float* sx = nullptr;
         xmx_scratch_pool().acquire(q, size_t(32) * 8192, 0, p, sx);
         return aligned_hc(p);
+    }
+
+    // That plane, for a kernel that fills it itself.
+    static sycl::half* wide_q8_plane(sycl::queue& q) {
+        sycl::ext::oneapi::bfloat16* p = nullptr;
+        float* sx = nullptr;
+        xmx_scratch_pool().acquire(q, size_t(32) * 8192, 0, p, sx);
+        return reinterpret_cast<sycl::half*>(p);
     }
 
     // FP16 plane [32, k] in the shared XMX scratch. HC up leaves d_cur there (CurPack::wide_fp16);
@@ -8797,6 +8814,8 @@ private:
                                               beta_buf, g_buf, M);
                 } else if (!fuse_ba_step) {
                     ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
+                    if (!(hv_local == 32 && wide_verify_p3(q, M, wide, lw.w_ba, GGML_Q8_0_P, 64, 2048) && cfg.n_embd == 2048 &&
+                          qwen4_wvp::launch_beta_alpha(q, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a, beta_buf, g_buf, M)))
                     launch_gdn_beta_alpha_fused(q, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a,
                                                 beta_buf, g_buf, hv_local, cfg.n_embd, M, lw.w_ba.type);
                 }
@@ -9659,7 +9678,8 @@ private:
                             launch_gemm_normed_xmx(q, lw.w_router, rk.d_cur, rk.d_router_logits,
                                                    cfg.expert_count, cfg.n_embd, M, /*reuse_p=*/false, nullptr, false, true);
                         }
-                    } else {
+                    } else if (!(cfg.expert_count == 256 && cfg.n_embd == 2048 && wide_verify_p3(q, M, wide, lw.w_router, GGML_BF16, 256, 2048) &&
+                                 qwen4_wvp::launch_router(q, lw.w_router.ptr, rk.d_cur, rk.d_router_logits, M))) {
                         launch_gemm(q, lw.w_router, rk.d_cur, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M, nullptr, false, false, wide);
                     }
                 }
@@ -10077,6 +10097,8 @@ private:
                     : static_cast<double>(lw.w_gate_shexp.nbytes + lw.w_up_shexp.nbytes);
                 if (!shexp_gu_done && can_fuse_sgu) {
                     ScopedProfSink _(pr, l_sgu, sgu_bytes);
+                    if (!(lw.fused_shexp_gu && cfg.n_embd == 2048 && wide_verify_p3(q, M, wide, lw.w_gate_shexp, GGML_Q8_0_P, 1024, 2048) &&
+                          qwen4_wvp::launch_gate_up(q, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act, M)))
                     launch_shexp_gate_up_swiglu(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr,
                                                 lw.fused_shexp_gu ? nullptr : lw.w_up_shexp.ptr,
                                                 rk.d_cur, rk.d_act, sff, cfg.n_embd, M);
@@ -10197,6 +10219,8 @@ private:
                         ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
                         if (try_q8p_prefill(q, rk.tree_active, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, wide || wide_mtp) ||
                             try_q5k_prefill(q, rk.tree_active, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, wide || wide_mtp)) {
+                        } else if (sff == 512 && cfg.n_embd == 2048 && wide_verify_p3(q, M, wide, lw.w_down_shexp, GGML_Q8_0_P, 2048, 512) &&
+                                   qwen4_wvp::launch_down(q, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, M)) {
                         } else if (!wide && Md >= 64) {
                             launch_gemm_normed_xmx(q, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, false, nullptr, false, true);
                         } else {
@@ -10320,6 +10344,9 @@ private:
                     const auto* p = wide_q8_input(q, rk.d_cur, nullptr, B_out, 2048, false);
                     qwen4_wide::xmx_wide::launch_head_q6k(q, lm_w.ptr, p, rk.d_logits, v_cnt, B_out);
                 } else if (!use_mtp_res && try_wide_verify_dense(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out, wide)) {
+                } else if (!use_mtp_res && cfg.n_embd == 2048 && wide_verify_p3(q, B_out, wide) && lm_w.type == GGML_Q6_K &&
+                           lm_w.dense_dpas_repacked && lm_w.N == v_cnt && lm_w.K == 2048 &&
+                           qwen4_wvp::launch_head(q, lm_w.ptr, rk.d_cur, wide_q8_plane(q), rk.d_logits, v_cnt, B_out)) {
                 } else
 #endif
                 launch_gemm(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
