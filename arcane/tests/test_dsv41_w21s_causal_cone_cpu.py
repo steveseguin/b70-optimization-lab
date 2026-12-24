@@ -60,7 +60,7 @@ class DeepSeek41Wave21SCausalConeTests(unittest.TestCase):
         self.assertRegex(g, r"for \(int il = 0; il < n_blocks; \+\+il\) \{\s*"
                             r"//[^\n]*\n\s*const bool allow_next_attn_fusion = !post_only_at_cut \|\| "
                             r"il \+ 1 < n_blocks;\s*attn_collapsed = run_block\(blocks\[size_t\(il\)\], "
-                            r"M, pos0, attn_collapsed, allow_next_attn_fusion\);")
+                            r"M, pos0, attn_collapsed, allow_next_attn_fusion,\s*attn_mixed\);")
         self.assertIn('env_flag("B70_DSV41_ROW_CONE_POST_ONLY", false)', g)
         self.assertIn("row_cone_post_only_, ep6_fast_ && !speed_mode_ && use_row_cone(),", g)
         self.assertIn("M, n_blocks, head_rows, tap_rows_, verify);", g)
