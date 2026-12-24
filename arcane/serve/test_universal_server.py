@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import select
 import socket
 import struct
 import subprocess
@@ -2726,11 +2727,25 @@ class SingleSlotServerTest(unittest.TestCase):
         client, server_side = loopback_pair()
         server_side.settimeout(0.5)
         client.send(b"!", socket.MSG_OOB)
-        time.sleep(0.01)
+        self.assertTrue(select.select([], [], [server_side], 2)[2])
         cancel = server._StreamCancel(server_side, allow_half_close=True)
         cancel.poll_client()
         self.assertFalse(cancel.disconnected)
         self.assertFalse(cancel.is_set())
+
+        # Exceptional readiness alone may indicate OOB data; avoid a blocking peek.
+        for error in (0, 10054):
+            with self.subTest(exceptional_socket_error=error):
+                exceptional_client = Mock()
+                exceptional_client.getsockopt.return_value = error
+                exceptional_select = SimpleNamespace(
+                    select=Mock(return_value=([], [], [exceptional_client])))
+                with patch.object(server, "select", exceptional_select):
+                    cancel = server._StreamCancel(exceptional_client, allow_half_close=True)
+                    cancel.poll_client()
+                self.assertEqual(cancel.disconnected, bool(error))
+                self.assertEqual(cancel.is_set(), bool(error))
+                exceptional_client.recv.assert_not_called()
 
         # Portable select fallback (no select.poll, as on Windows).
         fake_client = Mock()

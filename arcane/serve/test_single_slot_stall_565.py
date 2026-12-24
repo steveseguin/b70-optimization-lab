@@ -5,7 +5,9 @@ import hashlib
 import io
 import json
 import os
+import select
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -68,7 +70,14 @@ class SingleSlotProgressTest(unittest.TestCase):
     def test_disconnected_http_waiter_skips_generation(self):
         handler = server.make_http_handler(self.fake.pool, self.fake.tok, "native", "mock", ["0"], 0)
         for stream in (False, True):
-            client, peer = socket.socketpair()
+            # socketpair() is TCP on Windows. A graceful FIN is indistinguishable
+            # from SHUT_WR there; #609 deliberately tolerates that EOF. Exercise
+            # a real abortive TCP close on both platforms instead.
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                peer = socket.create_connection(listener.getsockname(), timeout=2)
+                client, _ = listener.accept()
             with self.subTest(stream=stream), client, peer, concurrent.futures.ThreadPoolExecutor(1) as executor:
                 h = handler.__new__(handler)
                 raw = json.dumps({"prompt": "A", "stream": stream}).encode()
@@ -87,7 +96,12 @@ class SingleSlotProgressTest(unittest.TestCase):
                 with patch.object(self.fake.pool, "acquire", reserve), self.engine.lock:
                     pending = executor.submit(h.do_POST)
                     self.assertTrue(reserved.wait(2))
+                    peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                    struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
                     peer.close()
+                    # Wait for the RST to become observable without consuming it.
+                    readable, _, exceptional = select.select([client], [], [client], 2)
+                    self.assertTrue(readable or exceptional)
                 pending.result(timeout=2)
                 h.send_response.assert_not_called()
                 self.assertEqual(self.fake.replica.in_flight, 0)

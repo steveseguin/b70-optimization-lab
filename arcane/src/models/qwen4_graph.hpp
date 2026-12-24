@@ -155,6 +155,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_wide_qsa.hpp"
 #include "qwen4_wide_fast.hpp"
 #include "qwen4_wide_verify_fast.hpp"
+#include "qwen4_wide_verify_xb.hpp"
 #include "qwen4_qsa_sparse_q8.hpp"
 #include "qwen4_qsa_sparse_int8.hpp"
 #include "qwen4_qsa_dense_int8.hpp"
@@ -6776,6 +6777,11 @@ private:
         return wide && qwen4_wv::enabled() && quality_mode != QualityMode::Lossless && ::b70::verify_mode_on() && tp == 1 &&
                q.is_in_order() && M >= qwen4_wv::kMinRows && M <= qwen4_wv::kMaxRows;
     }
+    // Wave-27D: the same rows on the XeBit4 weights (qwen4_wvx).
+    bool wide_verify_xb(const sycl::queue& q, int M, bool wide) const {
+        return wide && qwen4_wvx::enabled() && quality_mode != QualityMode::Lossless && ::b70::verify_mode_on() && tp == 1 &&
+               q.is_in_order() && M >= qwen4_wvx::kMinRows && M <= qwen4_wvx::kMaxRows;
+    }
     bool try_wide_verify_dense(sycl::queue& q, const DenseWeight& w, const float* x, float* y, int n, int k, int M, bool wide) const {
         return wide_verify_fast(q, M, wide) && w.type == GGML_Q8_0_P && !w.dense_dpas_repacked && w.N == n && w.K == k &&
                qwen4_wv::launch_dense(q, w.ptr, x, y, n, k, M);
@@ -7965,6 +7971,10 @@ private:
                     xb_shape(lw.wv, kv_dim_loc, cfg.n_embd) &&
                     qwen4_m8::try_qsa_qkv(q, lw.wq.ptr, rk.d_qfull, 2 * q_dim_loc, lw.wk.ptr, rk.d_k, kv_dim_loc,
                                           lw.wv.ptr, rk.d_v, kv_dim_loc, rk.d_cur, cfg.n_embd, M, xe_reuse)) {
+                } else if (wide_verify_xb(q, M, wide) && 2 * q_dim_loc == 8192 && kv_dim_loc == 512 && cfg.n_embd == 2048 &&
+                           xb_shape(lw.wq, 8192, 2048) && xb_shape(lw.wk, 512, 2048) && xb_shape(lw.wv, 512, 2048) &&
+                           qwen4_wvx::launch_qsa_qkv(q, lw.wq.ptr, rk.d_qfull, lw.wk.ptr, rk.d_k, lw.wv.ptr, rk.d_v,
+                                                     qwen4_m8::rotated_cur(q, lw.wq.ptr, rk.d_cur, 2048, M, xe_reuse), M)) {
                 } else
 #endif
                 launch_xebit4_qkv_gemv_esimd(q,
@@ -8417,6 +8427,8 @@ private:
                 if (!rot && !wide && Md < 8 && xb_shape(lw.wo, cfg.n_embd, q_dim_loc) &&
                     qwen4_m8::try_out(q, lw.wo.ptr, xebit4_scratch_pool().acquire_rot_f32(q, size_t(M) * q_dim_loc),
                                       p_out, cfg.n_embd, q_dim_loc, M, /*after_gate=*/true)) {
+                } else if (!rot && wide_verify_xb(q, M, wide) && cfg.n_embd == 2048 && q_dim_loc == 4096 && xb_shape(lw.wo, 2048, 4096) &&
+                           qwen4_wvx::launch_out(q, lw.wo.ptr, xebit4_scratch_pool().acquire_rot_f32(q, size_t(M) * 4096), p_out, M)) {
                 } else
 #endif
                 if (rot) prof_emit(xebit4_dpas_m8::launch(q, lw.wo.ptr, rot, p_out, cfg.n_embd, q_dim_loc, M));
@@ -8685,6 +8697,9 @@ private:
             } else if (!rot && !wide && Md < 8 && xb_shape(lw.wqkv_z, qkvz_stride, cfg.n_embd) &&
                        qwen4_m8::try_gdn_qkv(q, lw.wqkv_z.ptr, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M,
                                              can_reuse_cur(cur_pack, GGML_XEBIT4))) {
+            } else if (M >= qwen4_wvx::kGdnQkvMinRows && wide_verify_xb(q, M, wide) && xb_shape(lw.wqkv_z, 12288, 2048) && qkvz_stride == 12288 && cfg.n_embd == 2048 &&
+                       qwen4_wvx::launch_gdn_qkv(q, lw.wqkv_z.ptr, qwen4_m8::rotated_cur(q, lw.wqkv_z.ptr, rk.d_cur, 2048, M, can_reuse_cur(cur_pack, GGML_XEBIT4)),
+                                                 rk.d_qkvz, M)) {
             } else if (const sycl::half* p =
                            q8p_prefill_ok(q, rk.tree_active, lw.wqkv_z, rk.d_cur, rk.d_qkvz, qkvz_stride, cfg.n_embd, M, wide)
                            ? q8p_prefill_plane(q, rk.d_cur, M, cfg.n_embd, can_reuse_cur(cur_pack, GGML_Q8_0_P)) : nullptr) {
@@ -9108,6 +9123,8 @@ private:
 #ifndef B70_XE_LPG
                 if (!wide && Md <= 7 && xb_shape(lw.ssm_out, cfg.n_embd, v_dim_loc) &&
                     qwen4_m8::try_out(q, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M, /*after_gate=*/false)) {
+                } else if (wide_verify_xb(q, M, wide) && cfg.n_embd == 2048 && v_dim_loc == 4096 && xb_shape(lw.ssm_out, 2048, 4096) &&
+                           qwen4_wvx::launch_out(q, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, M)) {
                 } else
 #endif
                 if (Md <= 7 || wide_ring) {  // the recurrence emitted FWHT-rotated rows
@@ -9932,7 +9949,9 @@ private:
                     ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
 #ifndef B70_XE_LPG
                     // Wave-25Y: same bits, rows spread over work-groups. The rotation is the one the routed gate/up left.
-                    if (!qwen4_m8::try_shexp_gate_up(q, lw.w_gate_shexp.ptr, rk.d_act, sff, cfg.n_embd, M))
+                    if (!qwen4_m8::try_shexp_gate_up(q, lw.w_gate_shexp.ptr, rk.d_act, sff, cfg.n_embd, M) &&
+                        !(wide_verify_xb(q, M, wide) && xb_shape(lw.w_gate_shexp, 1024, 2048) && cfg.n_embd == 2048 &&
+                          qwen4_wvx::launch_gate_up(q, lw.w_gate_shexp.ptr, xebit4_scratch_pool().acquire_rot_f32(q, size_t(M) * 2048), rk.d_act, M)))
 #endif
                     launch_xebit4_shexp_gate_up_swiglu(q, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act,
                                                        sff, cfg.n_embd, M, /*reuse_rot=*/true);
@@ -10120,6 +10139,16 @@ private:
                     // Wave-25Y: one launch for every M = 1..8 (M = 7..8 ran a prep and a down launch), same bits.
                     shexp_down_fused = qwen4_m8::try_shexp_down(q, lw.w_down_shexp.ptr, rk.d_act, rk.d_cur,
                                                                 lw.w_gate_inp_shexp, p_out, cfg.n_embd, sff, M);
+                    if (!shexp_down_fused && sff == 512 && wide_verify_xb(q, M, wide) && xb_shape(lw.w_down_shexp, 2048, 512)) {
+                        const auto meta = XeBit4MetaRegistry::instance().get(lw.w_down_shexp.ptr, sff);
+                        if (meta.had_block == 128) {
+                            auto& pool = xebit4_scratch_pool();
+                            // The last reader of the layer's rotated d_cur has been launched, so its scratch is free.
+                            shexp_down_fused = qwen4_wvx::launch_down(q, lw.w_down_shexp.ptr, rk.d_act, rk.d_cur, lw.w_gate_inp_shexp,
+                                pool.get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : sff) + meta.had_k_off,
+                                p_out, pool.acquire_rot_f32(q, qwen4_wvx::down_scratch(M)), M);
+                        }
+                    }
                     if (!shexp_down_fused)
 #endif
                     shexp_down_fused = launch_xebit4_shexp_down_gate_add_esimd(

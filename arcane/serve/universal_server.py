@@ -6395,15 +6395,17 @@ class _StreamCancel(threading.Event):
                     if self.client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
                         return
             elif self.allow_half_close:
-                # Windows has no select.poll. SO_ERROR and the exceptional fd set catch
-                # socket failures; otherwise EOF is treated as SHUT_WR and full closes
-                # are caught by BrokenPipeError/ConnectionResetError when writing.
+                # Windows has no select.poll. The exceptional fd set can also mean
+                # TCP urgent data, not a disconnect. Check SO_ERROR before treating
+                # exceptional readiness as failure, and only peek on normal readability.
+                # A clean EOF still permits SHUT_WR; writes detect full graceful closes.
                 r, _, x = select.select([self.client], [], [self.client], 0)
-                if not x:
-                    if not r or self.client.recv(1, socket.MSG_PEEK):
-                        return
-                    if self.client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
-                        return
+                if x and self.client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                    pass  # Confirmed socket failure.
+                elif not r or self.client.recv(1, socket.MSG_PEEK):
+                    return
+                elif self.client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                    return
             elif not select.select([self.client], [], [], 0)[0] or self.client.recv(1, socket.MSG_PEEK):
                 return
         except BlockingIOError:
