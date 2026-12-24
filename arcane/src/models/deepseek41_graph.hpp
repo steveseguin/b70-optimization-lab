@@ -1710,6 +1710,8 @@ class DeepSeek41Graph final : public ModelGraph {
     std::vector<int32_t> host_ids;                        // [M, 6]
     std::vector<float> host_w;                            // [M, 6]
     bool pinned_readback_ = env_flag("B70_DSV41_PINNED_READBACK", true);
+    // Wave-28T: 0 packs the FP16 EP activations before the route readback again (EP6 + FP16 pull only).
+    bool router_overlap_ = env_flag("B70_DSV41_ROUTER_OVERLAP", true);
     std::vector<std::byte> host_route_packet;             // pageable [M * 6 ids | M * 6 weights]
     std::vector<std::vector<int32_t>> sample_histories_;
 
@@ -6995,8 +6997,12 @@ private:
 #endif
     }
 
-    void read_route_packet(int owner, sycl::queue& q, const std::byte* packet, size_t slots) {
-        if (pinned_readback_) {
+    // stored: the pinned store of this packet when it is already queued (B70_DSV41_ROUTER_OVERLAP).
+    void read_route_packet(int owner, sycl::queue& q, const std::byte* packet, size_t slots, sycl::event* stored) {
+        if (stored) {
+            dsv41_ep::finish_ep6_router_packet_pinned(*stored, readback_host_[size_t(owner)].get(), host_ids.data(),
+                                                      host_w.data(), slots);
+        } else if (pinned_readback_) {
             dsv41_ep::read_ep6_router_packet_pinned(q, packet, readback_host_[size_t(owner)].get(),
                                                     host_ids.data(), host_w.data(), slots);
         } else {
@@ -7010,10 +7016,10 @@ private:
 
     // One host policy for both topologies and both readback paths. Trace the native router IDs.
     bool read_host_routes(const Block& b, int M, sycl::queue& q, Rank& rk, size_t slots,
-                          int32_t* route_ids, float* route_w, double t_rt0) {
+                          int32_t* route_ids, float* route_w, double t_rt0, sycl::event* stored = nullptr) {
         using namespace dsv41_graph_detail;
         if (packed_router_readback) {
-            read_route_packet(b.owner, q, rk.route_packet, slots);
+            read_route_packet(b.owner, q, rk.route_packet, slots, stored);
         } else {
             q.memcpy(host_ids.data(), route_ids, slots * sizeof(int32_t));
             q.wait_and_throw();
@@ -7335,12 +7341,22 @@ private:
         }
         const bool fp16_pull = ep_fp16_pull_ && all_ranks_dpas_bank;
         const bool fp16_combine = ep_fp16_combine_ && all_ranks_dpas_down;
+        // Wave-28T: queue the 8-byte-per-slot route store ahead of the FP16 x pack and wait for the store alone, so
+        // the host plans the routes while the pack runs. The pack reads rk.cur and writes only the exchange region;
+        // the exchange still fences it (pre_ev or a queue drain) before any peer pull or pageable upload.
+        sycl::event route_ev;
+        const bool route_overlap = router_overlap_ && fp16_pull && pinned_readback_ && packed_router_readback &&
+                                   verify_rows_ == 0 && !block_profile_;
+        if (route_overlap)
+            route_ev = dsv41_ep::enqueue_ep6_router_packet_pinned(q, rk.route_packet,
+                                                                  readback_host_[size_t(b.owner)].get(), slots);
         if (fp16_pull) {
             ep_comm->try_enqueue_preexport_x_half(b.owner, rk.cur, M);
         } else {
             ep_comm->try_enqueue_preexport_x(b.owner, rk.cur, M);
         }
-        const bool highk = read_host_routes(b, M, q, rk, slots, route_ids, route_w, t_rt0);
+        const bool highk = read_host_routes(b, M, q, rk, slots, route_ids, route_w, t_rt0,
+                                            route_overlap ? &route_ev : nullptr);
         if (hits_hist) {
             cur_rank_us_.fill(-1.0);
             cur_rank_hits_.fill(0);
@@ -7448,10 +7464,13 @@ private:
     }
 
     // Owner change between consecutive blocks: HC streams and the lagged pre move to the next owner.
-    void handoff_owner_state(int prev, int owner, int M) {
+    // direct_streams (or null): block prev's last post-combine wrote its streams there instead of its rank buffer.
+    // wait_dst = false lets the copies on the new owner stay queued (see Dsv41Ep6Comm::handoff_owner_state).
+    void handoff_owner_state(int prev, int owner, int M, const float* direct_streams, bool wait_dst) {
         if (ep6_fast_)
-            ep_comm->handoff_owner_state(prev, owner, ranks[size_t(prev)].streams, ranks[size_t(prev)].pre_prev,
-                                         ranks[size_t(owner)].streams, ranks[size_t(owner)].pre_prev, M);
+            ep_comm->handoff_owner_state(prev, owner, direct_streams ? direct_streams : ranks[size_t(prev)].streams,
+                                         ranks[size_t(prev)].pre_prev, ranks[size_t(owner)].streams,
+                                         ranks[size_t(owner)].pre_prev, M, wait_dst);
         else
             epn_comm_->handoff_owner_state(prev, owner, ranks[size_t(prev)].streams, ranks[size_t(prev)].pre_prev,
                                            ranks[size_t(owner)].streams, ranks[size_t(owner)].pre_prev, M);
@@ -7481,12 +7500,18 @@ private:
     }
 
     // attn_mixed: in, the previous block already ran this block's attention mix; out, the same for the next block.
-    bool run_block(const Block& b, int M, int pos0, bool attn_collapsed, bool allow_next_attn_fusion, bool& attn_mixed) {
+    // next_owner: the owner of the block that follows in this pass, or -1. direct_streams: in, see handoff_owner_state;
+    // out, the exchange slot this block's streams went to when the next block's owner reads them from there.
+    bool run_block(const Block& b, int M, int pos0, bool attn_collapsed, bool allow_next_attn_fusion, bool& attn_mixed,
+                   int next_owner, float*& direct_streams) {
         using namespace dsv41_graph_detail;
+        const float* const handed = std::exchange(direct_streams, nullptr);
         if (b.il > 0 && !attn_collapsed) {
             const int prev = blocks[size_t(b.il - 1)].owner;
             if (prev != b.owner) {
-                handoff_owner_state(prev, b.owner, M);
+                // Drain dst before Engram host uploads or pageable router D2H (never queue them behind a pending peer copy).
+                handoff_owner_state(prev, b.owner, M, handed,
+                                    b.engram >= 0 || !pinned_readback_ || !packed_router_readback);
                 ++n_handoffs;
             }
         }
@@ -7565,8 +7590,12 @@ private:
             profile_end(q, bp_.hc_norm_s);
             return true;
         }
-        dsv41_hc::launch_dsv41_hc_post_combine(q, rk.moe_out, rk.streams, rk.post_f, rk.comb_f, rk.streams, m,
-                                               dsv41_hc::D, fast_hc_);
+        // Wave-28T: at an owner change nothing on this rank reads the streams again, so write them where the next owner
+        // copies them from. Same kernel, same inputs; verify / DDTree passes keep the rank buffer.
+        if (ep6_fast_ && next_owner >= 0 && next_owner != b.owner && verify_rows_ == 0)
+            direct_streams = ep_comm->direct_handoff_streams(b.owner, next_owner, M);
+        dsv41_hc::launch_dsv41_hc_post_combine(q, rk.moe_out, rk.streams, rk.post_f, rk.comb_f,
+                                               direct_streams ? direct_streams : rk.streams, m, dsv41_hc::D, fast_hc_);
         if (!hc_fuse_post_collapse_)
             q.memcpy(rk.pre_prev, rk.pre_f, size_t(M) * kHc * sizeof(float));  // next attention (or the head) lags here
         profile_end(q, bp_.hc_norm_s);
@@ -7846,6 +7875,7 @@ private:
             }
             embed(tokens, M);
             bool attn_collapsed = false, attn_mixed = false;
+            float* direct_streams = nullptr;
             // Every WC boundary can be snapshotted or followed immediately by a decode.
             const int n_blocks = wide_slots_ > 1 ? kLayers : cone_blocks(M, head_rows, verify);
             const bool post_only_at_cut = cone_post_only_candidate(
@@ -7855,7 +7885,8 @@ private:
                 // The cut block still commits its post streams; only its dead next-attention scratch may be skipped.
                 const bool allow_next_attn_fusion = !post_only_at_cut || il + 1 < n_blocks;
                 attn_collapsed = run_block(blocks[size_t(il)], M, pos0, attn_collapsed, allow_next_attn_fusion,
-                                           attn_mixed);
+                                           attn_mixed, il + 1 < n_blocks ? blocks[size_t(il + 1)].owner : -1,
+                                           direct_streams);
             }
             cone_skipped_blocks_ += uint64_t(kLayers - n_blocks);
             cone_skipped_rows_ += uint64_t(kLayers - n_blocks) * uint64_t(M);

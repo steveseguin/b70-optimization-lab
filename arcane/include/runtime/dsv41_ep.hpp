@@ -30,6 +30,8 @@
 //   B70_DSV41_EP_PARALLEL_PULL=0 pairs each pull with its local expert submission in sequential dispatch.
 //   B70_DSV41_EP_PREFILL_PEER_FIRST=0 disables peer-first sequential prepared dispatch at M >= 128
 //   unless B70_DSV41_EP_PEER_FIRST=1 explicitly requests it at every M.
+//   B70_DSV41_EP_SORT_DISPATCH=0 restores ascending-rank peer pulls and launches (default: most hits first).
+//   B70_DSV41_SINGLE_HOP_HANDOFF=0 restores the owner-state copy into the exchange region and both host waits.
 //   B70_DSV41_EP_FUSED_HC_COMBINE=0 restores separate EP and HC launches at M=6 and M=32.
 //   B70_DSV41_EP_VEC4_COMBINE=0 forces scalar loads in the device slot-table combine.
 //   B70_DSV41_EP_LARGE_DIRECT_COMBINE=0 restores the gather above 96 slots.
@@ -246,6 +248,39 @@ void read_ep6_router_packet_pinned(Queue& q, const std::byte* device, std::byte*
                                    int32_t* ids, float* weights, size_t slots) {
     read_ep6_router_packet_impl<true>(q, device, pinned, ids, weights, slots);
 }
+
+#ifndef B70_SHARED_HOST_ONLY
+// Wave-28T: read_ep6_router_packet_pinned in two halves, so the caller can queue work that neither writes `device`
+// nor touches `pinned` behind the store and still wait only for the store. Same PinnedHostStoreWordsKernel launch.
+inline sycl::event enqueue_ep6_router_packet_pinned(sycl::queue& q, const std::byte* device, std::byte* pinned,
+                                                    size_t slots) {
+    if (!q.is_in_order()) throw std::invalid_argument("enqueue_ep6_router_packet_pinned: queue must be in-order");
+    if (!slots || slots > SIZE_MAX / (2 * (sizeof(int32_t) + sizeof(float))) || !device || !pinned)
+        throw std::invalid_argument("enqueue_ep6_router_packet_pinned: invalid slot count or null pointer");
+    const size_t bytes = ep6_router_packet_bytes(slots);
+    if (((reinterpret_cast<uintptr_t>(device) | reinterpret_cast<uintptr_t>(pinned)) & 3u) ||
+        ranges_overlap_bytes(device, bytes, pinned, bytes))
+        throw std::invalid_argument("enqueue_ep6_router_packet_pinned: unaligned or overlapping packet");
+    constexpr size_t wg = 64;
+    const size_t words = bytes / sizeof(uint32_t);
+    return q.parallel_for(sycl::nd_range<1>{sycl::range<1>{(words + wg - 1) / wg * wg}, sycl::range<1>{wg}},
+                          b70::PinnedHostStoreWordsKernel{device, pinned, words});
+}
+
+inline void finish_ep6_router_packet_pinned(sycl::event& stored, const std::byte* pinned, int32_t* ids,
+                                            float* weights, size_t slots) {
+    if (!slots || slots > SIZE_MAX / (2 * (sizeof(int32_t) + sizeof(float))))
+        throw std::invalid_argument("finish_ep6_router_packet_pinned: invalid slot count");
+    const size_t ids_bytes = ep6_router_id_bytes(slots), w_bytes = slots * sizeof(float);
+    if (!pinned || !ids || !weights || ranges_overlap_bytes(pinned, ids_bytes + w_bytes, ids, ids_bytes) ||
+        ranges_overlap_bytes(pinned, ids_bytes + w_bytes, weights, w_bytes) ||
+        ranges_overlap_bytes(ids, ids_bytes, weights, w_bytes))
+        throw std::invalid_argument("finish_ep6_router_packet_pinned: null or overlapping host buffers");
+    stored.wait_and_throw();
+    std::memcpy(ids, pinned, ids_bytes);
+    std::memcpy(weights, pinned + ids_bytes, w_bytes);
+}
+#endif
 
 // Caller serializes records. Native int32 header followed by global expert IDs
 // in token/slot order, before any rank-local remapping.
@@ -499,6 +534,37 @@ inline Ep6DispatchPeers ep6_dispatch_peers(const Ep6RoutePlan& plan, int owner, 
         if (!peer_ok(r)) peers.all_p2p = false;
     }
     return peers;
+}
+
+// Wave-28T: active remote ranks in submission order. By default the rank with the most hits goes first, so the
+// longest peer run overlaps the submission of the others; ties and sort = false keep ascending rank. Every rank
+// writes its own hit buffer and the combine folds by slot, so this order cannot change a bit of the output.
+template <int MaxRanks>
+struct EpDispatchOrder {
+    std::array<int, MaxRanks> ranks{};
+    int count = 0;
+    const int* begin() const noexcept { return ranks.data(); }
+    const int* end() const noexcept { return ranks.data() + count; }
+};
+
+template <int MaxRanks, class HitsOf>
+constexpr EpDispatchOrder<MaxRanks> ep_dispatch_order(int n_ranks, int owner, bool sort, HitsOf&& hits_of) {
+    if (n_ranks < 1 || n_ranks > MaxRanks || owner < 0 || owner >= n_ranks)
+        throw std::invalid_argument("EP dispatch order: invalid rank count or owner");
+    EpDispatchOrder<MaxRanks> o;
+    std::array<size_t, MaxRanks> load{};
+    for (int r = 0; r < n_ranks; ++r) {
+        const size_t n = r == owner ? 0 : static_cast<size_t>(hits_of(r));
+        if (!n) continue;
+        int i = o.count++;
+        for (; sort && i > 0 && load[size_t(i - 1)] < n; --i) {
+            load[size_t(i)] = load[size_t(i - 1)];
+            o.ranks[size_t(i)] = o.ranks[size_t(i - 1)];
+        }
+        load[size_t(i)] = n;
+        o.ranks[size_t(i)] = r;
+    }
+    return o;
 }
 
 // A DSpark rank reads only the token rows named by its ordered route hits (#360 / PR #362).
@@ -2785,9 +2851,26 @@ public:
         handoff_embedding(kEmbdOwnerRank, 0, src_rank4_dev, dst_rank0_dev, M);
     }
 
+    // Wave-28T: where the owner on src_rank may write [M, 20480] FP32 streams so that the next handoff_owner_state
+    // (src_rank -> dst_rank, this pointer as src_streams_dev) skips its first copy. Null: use the rank's own buffer.
+    // The slot belongs to the phase the next flip selects; nothing else that flips may run in between (a mismatch is
+    // still correct: the handoff then copies as usual).
+    float* direct_handoff_streams(int src_rank, int dst_rank, int M) {
+        if (!single_hop_handoff_ || src_rank < 0 || src_rank >= kEpRanks || dst_rank < 0 || dst_rank >= kEpRanks ||
+            src_rank == dst_rank || !peer_ok_[dst_rank][src_rank] || M < 1 || M > max_M_)
+            return nullptr;
+        const int ph = phase_ ^ 1;
+        wait_handoff_reader(ph);
+        return reinterpret_cast<float*>(own(src_rank) + off_streams_[ph]);
+    }
+    bool single_hop_handoff_enabled() const noexcept { return single_hop_handoff_; }
+
     // 2. Owner change: four FP32 HC streams [M, 20480] plus lagged pre-mix weights [M, 4] (pre is optional).
+    // Wave-28T: src_streams_dev may be the pointer direct_handoff_streams returned for this handoff; the streams then
+    // cross in one copy. wait_dst = false (single hop only) leaves the peer copies pending on the in-order
+    // q(dst_rank). The caller must then submit only device work there before its next wait on that queue.
     void handoff_owner_state(int src_rank, int dst_rank, const float* src_streams_dev, const float* src_pre_dev,
-                             float* dst_streams_dev, float* dst_pre_dev, int M) {
+                             float* dst_streams_dev, float* dst_pre_dev, int M, bool wait_dst = true) {
         check_rank(src_rank, "handoff_owner_state");
         check_rank(dst_rank, "handoff_owner_state");
         check_M(M, "handoff_owner_state");
@@ -2808,15 +2891,23 @@ public:
         detail::require(!detail::ranges_overlap(dst_streams_dev, sb, dst_pre_dev, with_pre ? pb : 0),
                         "handoff_owner_state: destination streams and pre overlap");
         const double t0 = now_s();
+        wait_handoff_reader(phase_ ^ 1);
         const int ph = flip();
-        if (src_rank != dst_rank && peer_ok_[dst_rank][src_rank] && with_pre &&
-            sb <= cap_streams_ && pb <= cap_pre_) {
-            q(src_rank).memcpy(own(src_rank) + off_streams_[ph], src_streams_dev, sb);
-            q(src_rank).memcpy(own(src_rank) + off_pre_[ph], src_pre_dev, pb);
-            q(src_rank).wait_and_throw();
-            q(dst_rank).memcpy(dst_streams_dev, peer(dst_rank, src_rank) + off_streams_[ph], sb);
-            q(dst_rank).memcpy(dst_pre_dev, peer(dst_rank, src_rank) + off_pre_[ph], pb);
-            q(dst_rank).wait_and_throw();
+        const bool p2p = src_rank != dst_rank && peer_ok_[dst_rank][src_rank] && sb <= cap_streams_ && pb <= cap_pre_;
+        // The producer already wrote this phase's exported slot. Any other pointer takes the copy below.
+        const bool direct = p2p && reinterpret_cast<const uint8_t*>(src_streams_dev) == own(src_rank) + off_streams_[ph];
+        if (p2p && (with_pre || direct)) {
+            if (!direct) q(src_rank).memcpy(own(src_rank) + off_streams_[ph], src_streams_dev, sb);
+            if (with_pre) q(src_rank).memcpy(own(src_rank) + off_pre_[ph], src_pre_dev, pb);
+            q(src_rank).wait_and_throw();  // producer-ready: no event crosses the two contexts
+            sycl::event read = q(dst_rank).memcpy(dst_streams_dev, peer(dst_rank, src_rank) + off_streams_[ph], sb);
+            if (with_pre) read = q(dst_rank).memcpy(dst_pre_dev, peer(dst_rank, src_rank) + off_pre_[ph], pb);
+            if (wait_dst || !direct || !overlap_) {
+                q(dst_rank).wait_and_throw();
+            } else {
+                handoff_read_ev_[size_t(ph)] = std::move(read);
+                handoff_read_pending_[size_t(ph)] = true;
+            }
         } else {
             copy_edge(src_rank, dst_rank, src_streams_dev, dst_streams_dev, sb, off_streams_[ph], cap_streams_);
             if (with_pre) copy_edge(src_rank, dst_rank, src_pre_dev, dst_pre_dev, pb, off_pre_[ph], cap_pre_);
@@ -2872,6 +2963,7 @@ public:
             const bool staged = !peer_ok_[a][s] && !peer_ok_[b][s] && cb <= stage_bytes_;
             if (share_cand_ && (direct || staged)) {
                 // #355: one immutable producer buffer until both readers have finished.
+                if (!direct) q(s).wait_and_throw();
                 q(s).memcpy(direct ? own(s) + off_cand_[ph] : stage(s), src3_cand_dev, cb);
                 q(s).wait_and_throw();
                 for (int d : kSource20MirrorRanks) {
@@ -2930,6 +3022,8 @@ public:
             q(r).memset(own(r) + off_mbox_, 0, gpu_route_detail::kMboxBytes);
         }
         for (int r = 0; r < kEpRanks; ++r) q(r).wait_and_throw();
+        handoff_read_pending_ = {false, false};
+        handoff_read_ev_ = {};
         gpu_seq_ = 0;
         prev_gpu_owner_ = -1;
         gpu_route_pending_ = false;
@@ -3596,13 +3690,15 @@ private:
                     if (!peers_first) owner_ready();
                     // A local expert can wait for pageable metadata on its in-order
                     // queue. Start every direct DMA before the first such wait.
+                    const auto order = ep_dispatch_order<kEpRanks>(
+                        kEpRanks, owner_rank, sort_dispatch_, [&](int r) { return plan.rank_hits[r].size(); });
                     if (parallel_pull_) {
-                        for (int r = 0; r < kEpRanks; ++r)
-                            if (r != owner_rank && active(r) && peer_ok_[r][owner_rank]) pull(r);
+                        for (int r : order)
+                            if (peer_ok_[r][owner_rank]) pull(r);
                     }
                     for (bool direct : {true, false}) {
-                        for (int r = 0; r < kEpRanks; ++r) {
-                            if (r == owner_rank || !active(r) || peer_ok_[r][owner_rank] != direct) continue;
+                        for (int r : order) {
+                            if (peer_ok_[r][owner_rank] != direct) continue;
                             if (!parallel_pull_ || !direct) pull(r);
                             run(r);
                         }
@@ -3746,6 +3842,8 @@ private:
     // Wave-20J 6x B70 ablation: peer_first=1 regressed decode -2.0% by delaying rank-0 shared_expert.
     const bool peer_first_ = env_flag("B70_DSV41_EP_PEER_FIRST", false);
     const bool prefill_peer_first_ = env_flag_on_default_true("B70_DSV41_EP_PREFILL_PEER_FIRST");
+    const bool sort_dispatch_ = env_flag_on_default_true("B70_DSV41_EP_SORT_DISPATCH");
+    const bool single_hop_handoff_ = env_flag_on_default_true("B70_DSV41_SINGLE_HOP_HANDOFF");
     const bool vec4_combine_ = env_flag_on_default_true("B70_DSV41_EP_VEC4_COMBINE");
     const sycl::half* active_owner_x_hf_ = nullptr;
     const bool parallel_pull_ = env_flag_on_default_true("B70_DSV41_EP_PARALLEL_PULL");
@@ -3814,6 +3912,8 @@ private:
     sycl::event preexported_ev_{};
     std::array<sycl::event, 2> phase_combine_ev_{};
     std::array<bool, 2> phase_combine_valid_{false, false};
+    std::array<sycl::event, 2> handoff_read_ev_{};
+    std::array<bool, 2> handoff_read_pending_{false, false};
     std::array<EpPrimitiveStats, 4> stats_{};
     EpSubProfile sub_prof_{};
 
@@ -3831,6 +3931,12 @@ private:
     const uint8_t* peer(int dst, int src) const { return import_[static_cast<size_t>(dst)][static_cast<size_t>(src)]; }
     uint8_t* stage(int r) { return host_stage_[static_cast<size_t>(r)].data(); }
     int flip() noexcept { return phase_ ^= 1; }
+    // A deferred reader of this phase's owner-state slot must finish before the slot is written again.
+    void wait_handoff_reader(int ph) {
+        if (!handoff_read_pending_[size_t(ph)]) return;
+        handoff_read_pending_[size_t(ph)] = false;
+        std::exchange(handoff_read_ev_[size_t(ph)], sycl::event{}).wait_and_throw();
+    }
     int flip_exchange() noexcept {
         reset_preexport_state();
         return ex_phase_ ^= 1;
@@ -4207,6 +4313,7 @@ private:
                     q(d).wait_and_throw();
                 } else {
                     if (!staged) {
+                        q(s).wait_and_throw();
                         q(s).memcpy(stage(s), sp + off, n);
                         q(s).wait_and_throw();
                         staged = true;
