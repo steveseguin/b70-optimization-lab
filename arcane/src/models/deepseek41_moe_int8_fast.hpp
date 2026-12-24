@@ -7,6 +7,9 @@
 //   IQ3_XXS  +-{4, 12, 20, 28, 36, 44, 52, 62} as s8, scale d (1 + 2 s) / 4
 //   IQ1_S    trits as s2 (a 32-K block of 16 outputs is 128 bytes), scale d (1 + 2 s); the +-1/8 shift of a block needs
 //            only the sum of its activations, so it is one FP16 DPAS per 256 K.
+// Wave-28F adds gate / up and down IQ2_S, also +-{8, 25, 43} but with a scale d (1 + 2 s) / 8 per 16 K. Each half of a
+// 32-K block is a DPAS of its own whose operand is zero in the other half. Decoding bounds these kernels, so that is
+// cheaper than rounding both halves to one scale (measured 0.81x .. 1.18x on IQ2_S / IQ2_XS), and it keeps the weights exact.
 // The signs come from arithmetic: random SLM reads are what bounds these kernels.
 //
 // Each pass first rounds its input rows to 8 bits, one scale per row and 32 K, stored tile by tile, so that a kernel
@@ -17,7 +20,8 @@
 // FMA takes the constant out while it applies the scale.
 //
 // Lossy against the FP16 kernels, so only non-verify Balanced / Speed steps may use it. B70_DSV41_MOE_INT8_XMX=0
-// restores the FP16 path everywhere. The *_wins gates hold the Card-4 cold-DRAM ABBA result per format.
+// restores the FP16 path everywhere, B70_DSV41_MOE_IQ2S_INT8_XMX=0 only that of IQ2_S. The *_wins gates hold the
+// Card-4 cold-DRAM ABBA result per format.
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
 
 #include <algorithm>
@@ -187,8 +191,10 @@ struct QuantKernel : Props {
 // ---------------------------------------------------------------------------------------------------------------------
 template <uint32_t WT> inline constexpr bool kIs1 = WT == GGML_IQ1_S;
 template <uint32_t WT> inline constexpr bool kIs2 = WT == GGML_IQ2_XXS;
-// IQ1_S: 2048 x eight s2 trits. IQ2_XXS / IQ3_XXS: 256 x eight / four s8 magnitudes.
-template <uint32_t WT> inline constexpr uint32_t kSlm = kIs1<WT> ? 4096 : kIs2<WT> ? 2048 : 1024;
+template <uint32_t WT> inline constexpr bool kIs2s = WT == GGML_IQ2_S;
+// IQ1_S: 2048 x eight s2 trits. IQ2_S / IQ2_XXS: 1024 / 256 x eight s8 magnitudes. IQ3_XXS: 256 x four.
+template <uint32_t WT>
+inline constexpr uint32_t kSlm = kIs1<WT> ? 4096 : kIs2s<WT> ? 8192 : kIs2<WT> ? 2048 : 1024;
 
 // Builds the SLM table from the FP16 (IQ1_S: packed) table of the FP16 kernels, so there is no new device table.
 template <uint32_t WT>
@@ -209,11 +215,14 @@ ESIMD_INLINE void init_slm(const uint32_t* lut, int t) SYCL_ESIMD_FUNCTION {
             es::slm_block_store<uint16_t, 64>(uint32_t(t * W + o) * 2u, r);
         }
     } else {
-        constexpr int W = int(kSlm<WT>) / kWG;
-        static_assert(W == 64 || W == 128);
-        es::simd<hf, W> h = es::block_load<hf, W>(reinterpret_cast<const hf*>(lut) + t * W);
-        es::simd<int16_t, W> v = es::simd<int16_t, W>(h);
-        es::slm_block_store<int8_t, W>(uint32_t(t * W), es::simd<int8_t, W>(v));
+        constexpr int W = int(kSlm<WT>) / kWG, S = std::min(W, 128);
+        static_assert((W == 64 || W % 128 == 0) && W * kWG == int(kSlm<WT>));
+        #pragma unroll
+        for (int o = 0; o < W; o += S) {
+            es::simd<hf, S> h = es::block_load<hf, S>(reinterpret_cast<const hf*>(lut) + t * W + o);
+            es::simd<int16_t, S> v = es::simd<int16_t, S>(h);
+            es::slm_block_store<int8_t, S>(uint32_t(t * W + o), es::simd<int8_t, S>(v));
+        }
     }
 }
 
@@ -226,6 +235,14 @@ ESIMD_INLINE es::simd<uint32_t, 32> signs(U16 sv, int g) SYCL_ESIMD_FUNCTION {
     es::simd<uint32_t, 32> r;
     r.template select<16, 1>(0) = z & 0x01010101u;
     r.template select<16, 1>(16) = dpd::dsv41_bfi(1u, 24u, es::cbit(s), U16((z >> 4) & 0x01010101u));
+    return r;
+}
+// The same for the eight explicit sign bits s (IQ2_S).
+ESIMD_INLINE es::simd<uint32_t, 32> signs8(U16 s) SYCL_ESIMD_FUNCTION {
+    U16 z = (s & 127u) * 0x00204081u;
+    es::simd<uint32_t, 32> r;
+    r.template select<16, 1>(0) = z & 0x01010101u;
+    r.template select<16, 1>(16) = ((z >> 4) & 0x01010101u) | ((s >> 7) << 24);
     return r;
 }
 ESIMD_INLINE U16 negate(U16 v, U16 s) SYCL_ESIMD_FUNCTION { return (v ^ U16(s * 255u)) + s; }   // no carries: v > 0
@@ -256,10 +273,28 @@ consteval bool verify_grids() {   // every magnitude is an integer below 128, an
     for (uint32_t g : iquant_detail::iq3xxs_grid)
         for (int k = 0; k < 4; ++k)
             if (const uint32_t v = (g >> (8 * k)) & 255u; v == 0 || v > 62) return false;
+    for (uint64_t g : iquant_detail::iq2s_grid)
+        for (int k = 0; k < 8; ++k)
+            if (const uint32_t v = uint32_t(g >> (8 * k)) & 255u; v == 0 || v > 62) return false;
     return true;
 }
 static_assert(verify_grids(), "Wave-28C grids must fit the s8 operand and the 2^22 sum bound");
 
+// Groups 2 half and 2 half + 1 (16 K) of a 32-K block of IQ2_S into their half of w. qs: index bytes, sg: sign bytes, qh:
+// the two high index bits of every group.
+ESIMD_INLINE void decode_iq2s(es::simd<uint32_t, 128>& w, U16 qs, U16 sg, U16 qh, int half) SYCL_ESIMD_FUNCTION {
+    auto idx = qs.template bit_cast_view<uint8_t>();
+    auto sb = sg.template bit_cast_view<uint8_t>();
+    #pragma unroll
+    for (int g = 2 * half; g < 2 * half + 2; ++g) {
+        U16 off = (U16(es::simd<uint8_t, 16>(idx.template select<16, 4>(g))) << 3) | (((qh >> uint32_t(2 * g)) & 3u) << 11);
+        es::simd<uint32_t, 32> s = signs8(U16(es::simd<uint8_t, 16>(sb.template select<16, 4>(g))));
+        es::simd<uint32_t, 32> v = es::slm_gather<uint32_t, 32, 2>(off);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h)
+            w.template select<16, 1>(32 * g + 16 * h) = negate(v.template select<16, 1>(16 * h), s.template select<16, 1>(16 * h));
+    }
+}
 ESIMD_INLINE es::simd<int8_t, 512> decode_iq2xxs(U16 qv, U16 sv) SYCL_ESIMD_FUNCTION {
     es::simd<uint32_t, 128> w;
     auto idx = qv.template bit_cast_view<uint8_t>();
@@ -386,6 +421,43 @@ ESIMD_INLINE void block(const uint32_t* const (&t)[2], const TileRows<const int8
         es::simd<hf, 16 * RC> sums = es::block_load<hf, 16 * RC>(in.sum + b * 16 * RC);
         #pragma unroll
         for (int p = 0; p < 2; ++p) acc[p] = dpd::dsv41_dpas<RC>(acc[p], shift[p], sums);
+    } else if constexpr (kIs2s<WT>) {
+        es::simd<uint32_t, 32> sc[2], qh[2];
+        es::simd<uint32_t, 128> w[2] = {0u, 0u};   // w[i] keeps zeros in the half that is not i
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            d[p] = load_d(t[p], iq12_moe_dpas::kIq2sOffDHw) * 0.125f;
+            sc[p] = load_stream_cached<uint32_t, 32>(t[p] + iq12_moe_dpas::kIq2sOffScalesDw);
+            qh[p] = load_stream_cached<uint32_t, 32>(t[p] + iq12_moe_dpas::kIq2sOffQhDw);
+        }
+        #pragma nounroll
+        for (int h = 0; h < 2; ++h) {
+            es::simd<uint32_t, 64> qs[2], sg[2];
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                qs[p] = load_stream_cached<uint32_t, 64>(t[p] + h * 64);
+                sg[p] = load_stream_cached<uint32_t, 64>(t[p] + iq12_moe_dpas::kIq2sOffSignsDw + h * 64);
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int ib = h * 4 + j;
+                es::simd<int32_t, RC * 8> a = load_a(ib);
+                es::simd<float, RC> x = scale.template select<RC, 1>(ib * RC), c = x * -kBiasF;
+                #pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const auto field = [&](es::simd<uint32_t, 32>& f) SYCL_ESIMD_FUNCTION {   // byte j of the half's dwords
+                        return U16((U16(f.template select<16, 1>(h * 16)) >> uint32_t(8 * j)) & 255u);
+                    };
+                    const U16 m = field(sc[p]), hi = field(qh[p]);
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {   // 1 + 2 * the low / high nibble
+                        decode_iq2s(w[i], qs[p].template select<16, 1>(j * 16), sg[p].template select<16, 1>(j * 16), hi, i);
+                        es::simd<float, 16> db = d[p] * es::simd<float, 16>(U16((i ? U16((m >> 3) & 30u) : U16((m & 15u) << 1)) | 1u));
+                        mac<RC>(acc[p], bias, es::simd<int8_t, 512>(w[i].template bit_cast_view<int8_t>()), a, x, c, db);
+                    }
+                }
+            }
+        }
     } else {
         constexpr bool two = kIs2<WT>;
         constexpr int Q = two ? 16 : 32;   // index dwords per 32-K block of 16 outputs
@@ -418,7 +490,8 @@ ESIMD_INLINE void block(const uint32_t* const (&t)[2], const TileRows<const int8
         }
     }
 }
-static_assert(iq12_moe_dpas::kIq2xxsOffQvDw == 0 && iq3_moe_dpas::kIq3xxsOffQsDw == 0);
+static_assert(iq12_moe_dpas::kIq2xxsOffQvDw == 0 && iq3_moe_dpas::kIq3xxsOffQsDw == 0 &&
+              iq12_moe_dpas::kIq2sOffQsDw == 0);
 
 // Gate, up and the clamped SwiGLU: act[slot] [2304] FP16, the input of either down kernel.
 template <uint32_t WT>
@@ -577,12 +650,16 @@ inline void fp16_down(sycl::queue& q, uint32_t type, const uint8_t* w, const Met
 // ---------------------------------------------------------------------------------------------------------------------
 // Card-4 cold-DRAM ABBA, about M hits per rank. Below 48 rows an IQ2_XXS pass is 0.91x .. 1.04x, so it stays FP16; IQ1_S
 // gate / up and IQ3_XXS down win from 17 rows on.
-inline constexpr int kMinRowsIq2 = 48;
-inline bool gate_up_wins(uint32_t type, int M) noexcept {
-    return (type == GGML_IQ1_S && M >= kMinRows) || (type == GGML_IQ2_XXS && M >= kMinRowsIq2);
+// IQ2_S (Wave-28F, only with iq2s): gate / up 1.01x .. 1.45x from 17 rows, down 0.99x at 17 and 1.05x .. 1.17x from 20.
+// IQ2_XS down stays FP16: the same kernel measured 0.96x .. 1.03x.
+inline constexpr int kMinRowsIq2 = 48, kMinRowsIq2sDown = 20;
+inline bool gate_up_wins(uint32_t type, int M, bool iq2s) noexcept {
+    return (type == GGML_IQ1_S && M >= kMinRows) || (type == GGML_IQ2_XXS && M >= kMinRowsIq2) ||
+           (iq2s && type == GGML_IQ2_S && M >= kMinRows);
 }
-inline bool down_wins(uint32_t type, int M) noexcept {
-    return (type == GGML_IQ3_XXS && M >= kMinRows) || (type == GGML_IQ2_XXS && M >= kMinRowsIq2);
+inline bool down_wins(uint32_t type, int M, bool iq2s) noexcept {
+    return (type == GGML_IQ3_XXS && M >= kMinRows) || (type == GGML_IQ2_XXS && M >= kMinRowsIq2) ||
+           (iq2s && type == GGML_IQ2_S && M >= kMinRowsIq2sDown);
 }
 
 // The contract of launch_dsv41_routed_moe_dpas_prepared for a down it can run (true: both passes are queued),
@@ -592,9 +669,9 @@ inline bool down_wins(uint32_t type, int M) noexcept {
                                      uint32_t dn_type, const uint8_t* w_down, const float* x, const hf* x_hf, float* out,
                                      hf* out_hf, const dp::Dsv41MoEDpasPreparedPlan& p, int n_local, int FF, int E, float limit,
                                      const dp::Dsv41MoeDpasWorkspace& ws, bool use_slm_a, bool use_rc4, void* scratch,
-                                     size_t scratch_bytes, bool allow_gate_up = true, bool allow_down = true) {
+                                     size_t scratch_bytes, bool iq2s, bool allow_gate_up = true, bool allow_down = true) {
     const auto al64 = [](const void* v) { return v && (reinterpret_cast<uintptr_t>(v) & 63u) == 0; };
-    const bool gu8 = allow_gate_up && gate_up_wins(gu_type, p.M), dn8 = allow_down && down_wins(dn_type, p.M);
+    const bool gu8 = allow_gate_up && gate_up_wins(gu_type, p.M, iq2s), dn8 = allow_down && down_wins(dn_type, p.M, iq2s);
     const void* in = x_hf ? static_cast<const void*>(x_hf) : x;
     if (!(gu8 || dn8) || !q.is_in_order() || FF != kFF || E != kE || n_local < 1 || !(limit > 0.0f) || !std::isfinite(limit) ||
         !dp::is_dsv41_dpas_type(gu_type) || !dp::is_dsv41_dpas_type(dn_type) || ws.max_m < p.M || ws.max_hits < p.n_hits ||
@@ -655,6 +732,7 @@ inline bool down_wins(uint32_t type, int M) noexcept {
                                                              kIs1<WT> ? ws.d_packed2b : ws.lut_for<WT>(), slot, ws.d_act_hf, limit}));
         };
         if (gu_type == GGML_IQ1_S) go.template operator()<GGML_IQ1_S>();
+        else if (gu_type == GGML_IQ2_S) go.template operator()<GGML_IQ2_S>();
         else go.template operator()<GGML_IQ2_XXS>();
     } else {
         fp16_gate_up(q, gu_type, w_gate, w_up, x_hf, tok, slot, p, limit, ws, use_rc4);
@@ -667,6 +745,7 @@ inline bool down_wins(uint32_t type, int M) noexcept {
         };
         const auto to = [&]<uint32_t WT>() { out_hf ? go.template operator()<WT>(out_hf) : go.template operator()<WT>(out); };
         if (dn_type == GGML_IQ2_XXS) to.template operator()<GGML_IQ2_XXS>();
+        else if (dn_type == GGML_IQ2_S) to.template operator()<GGML_IQ2_S>();
         else to.template operator()<GGML_IQ3_XXS>();
     } else {
         fp16_down(q, dn_type, w_down, slot, p, ws, use_rc4, out, out_hf);

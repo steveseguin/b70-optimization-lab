@@ -1563,6 +1563,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q8p_int8_xmx_ = env_flag("B70_DSV41_Q8P_INT8_XMX", true);
     // Wave-28C: routed I-quant MoE with 8-bit activations (deepseek41_moe_int8_fast.hpp). 0 restores FP16.
     bool moe_int8_xmx_ = env_flag("B70_DSV41_MOE_INT8_XMX", true);
+    // Wave-28F: the same for IQ2_S banks, within moe_int8_xmx_. 0 restores Wave-28C.
+    bool moe_iq2s_int8_xmx_ = env_flag("B70_DSV41_MOE_IQ2S_INT8_XMX", true);
     // Wave-28E: the Q6_K attention and Q5_K sh_gate / sh_up projections likewise (deepseek41_q6k5k_int8_fast.hpp).
     bool q6k5k_int8_xmx_ = env_flag("B70_DSV41_Q6K5K_INT8_XMX", true);
     bool q6k_wo_hf_ = env_flag("B70_DSV41_Q6K_WO_HF", true);
@@ -3935,7 +3937,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
-                     "moe_int8_xmx=%d q6k5k_int8_xmx=%d\n",
+                     "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -3982,7 +3984,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      dspark ? int(dspark->fast_dense_enabled()) : 0,
                      int(ddtree_ && dspark), int(ddtree_env_override_ < 0), double(ddtree_max_conf_),
                      double(ddtree_min_alt_prob_), int(bf16_dense_xmx_enabled()), int(tier2_slice_par_),
-                     int(use_q8p_int8(17)), int(use_moe_int8(17)), int(use_q6k5k_int8(17)));
+                     int(use_q8p_int8(17)), int(use_moe_int8(17)),
+                     int(use_moe_int8(17) && moe_iq2s_int8_xmx_), int(use_q6k5k_int8(17)));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -6017,7 +6020,7 @@ private:
                 return dsv41_moe_int8::try_launch(
                     q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, prepacked_x_hf, out, out_hf,
                     *prepared, n_local, kFf, kEmbd, b.clamp_exp, rk.dpas_ws, use_slm_a, use_rc4, rk.ex_a_batch,
-                    rk.ex_a_batch_floats * sizeof(float));
+                    rk.ex_a_batch_floats * sizeof(float), moe_iq2s_int8_xmx_);
             }();
 #else
             constexpr bool int8_done = false;
@@ -8447,6 +8450,8 @@ public:
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
         // Wave-28C: the routed experts likewise. DeepSeek has no MTP head, so has_mtp is free.
         k.has_mtp = balanced_mode_ && moe_xmx_packed_ && moe_int8_xmx_ && !offload_any();
+        // Wave-28F: IQ2_S on top of it. DeepSeek never reads the Qwen esimd_hc_up switch, so its field is free.
+        k.esimd_hc_up = k.has_mtp && moe_iq2s_int8_xmx_;
         // Wave-28E: the DeepSeek KV is always FP16 (make_key(false)), so q8_kv is free.
         k.q8_kv = q6k5k_int8_xmx_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && !offload_any();
 #endif
