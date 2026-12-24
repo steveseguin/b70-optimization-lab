@@ -424,7 +424,7 @@
     const body = rows.map((row, index) => {
       const y = 30 + index * rowH;
       const w = Math.max(2, (row.value / max) * (width - left - 90));
-      const fill = row.tag === 'lab' ? 'var(--spot)' : (row.tag === 'comm' ? '#8b3b14' : 'var(--ink)');
+      const fill = row.tag === 'lab' ? 'var(--spot)' : (row.tag === 'comm' ? 'var(--warn)' : 'var(--ink)');
       return '<text x="' + (left - 8) + '" y="' + (y + 16) + '" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">' + esc(row.label) + '</text>'
         + '<rect x="' + left + '" y="' + (y + 4) + '" width="' + w.toFixed(1) + '" height="16" fill="' + fill + '"' + (row.tag === 'spec' ? ' opacity="0.55"' : '') + '></rect>'
         + '<text x="' + (left + w + 6).toFixed(1) + '" y="' + (y + 16) + '" font-size="12" font-family="var(--mono)" fill="var(--ink)">' + esc(fmt(row.value)) + (row.extra ? ' ' + esc(row.extra) : '') + '</text>';

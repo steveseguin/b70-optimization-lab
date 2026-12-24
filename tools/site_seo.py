@@ -75,7 +75,9 @@ def seo_head(
     return f"""<meta name="description" content="{esc(description)}">
 {favicon_links(depth)}
 <link rel="canonical" href="{esc(url)}">
-<meta name="theme-color" content="#0f62e8">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1056cc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
 <meta property="og:type" content="{esc(og_type)}">
 <meta property="og:site_name" content="{SITE_NAME}">
 <meta property="og:locale" content="en_US">

@@ -10,7 +10,9 @@
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="manifest" href="../site.webmanifest">
 <link rel="canonical" href="https://neural.download/models/qwen38-27b-q4km-tp1-b70.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1056cc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
@@ -37,10 +39,10 @@
 <script type="application/ld+json">
 {"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "neural.download", "item": "https://neural.download/"}, {"@type": "ListItem", "position": 2, "name": "Models", "item": "https://neural.download/models/"}, {"@type": "ListItem", "position": 3, "name": "Qwen 27B · 3.6 → 3.8", "item": "https://neural.download/models/qwen-27b.html"}, {"@type": "ListItem", "position": 4, "name": "Qwen3.8 27B Q4_K_M on one Intel Arc Pro B70", "item": "https://neural.download/models/qwen38-27b-q4km-tp1-b70.html"}]}
 </script>
-<link rel="stylesheet" href="../learn/learn.css">
+<link rel="stylesheet" href="../site.css">
 <link rel="preconnect" href="https://mlbottleneck.com">
 <style>
-  .profile { margin: 10px 0; border: 1px solid var(--line); padding: 10px 14px; }
+  .profile { margin: 10px 0; border: 1px solid var(--line); padding: 10px 14px; background: var(--card); }
   .profile summary { cursor: pointer; font-weight: 700; }
   .profile small { color: var(--muted); font-weight: 400; }
   .table-scroll { overflow-x: auto; }
@@ -52,15 +54,15 @@
     .chart .dense-plot { min-width: 560px; }
     .graph-scroll-hint { display: block; font-size: 12px; }
   }
-  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 16px; margin: 14px 0 22px; padding: 14px 16px; border: 2px solid var(--ink); background: var(--paper); }
+  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 16px; margin: 14px 0 22px; padding: 14px 16px; border: 2px solid var(--border-strong); background: var(--card); }
   .facts div { min-width: 0; }
   .facts dt { font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
   .facts dd { margin: 2px 0 0; font-size: 13.5px; overflow-wrap: anywhere; }
-  .use-chip { display: inline-block; border: 1px solid var(--ink); padding: 1px 7px 0; font: 700 11px var(--mono); letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; margin: 0 4px 4px 0; }
+  .use-chip { display: inline-block; border: 1px solid var(--border-strong); padding: 1px 7px 0; font: 700 11px var(--mono); letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; margin: 0 4px 4px 0; }
   .placeholder { margin: 10px 0 22px; padding: 12px 16px; border: 2px solid var(--line); background: var(--surface); color: var(--muted); }
   .placeholder p { margin: 0; font-size: 13.5px; }
   .badge.todo { background: var(--surface); color: var(--muted); border-color: var(--muted); }
-  .missing { margin: 0 0 22px; padding: 12px 16px; border: 2px solid var(--ink); background: var(--surface); }
+  .missing { margin: 0 0 22px; padding: 12px 16px; border: 2px solid var(--border-strong); background: var(--surface); }
   .missing-tag { margin: 0 0 6px; font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--warn); }
   .missing ul { margin: 0; padding-left: 18px; font-size: 13px; }
   .limitations { margin: 0 0 22px; padding: 12px 16px; border: 2px solid var(--line); background: var(--surface); }
@@ -72,33 +74,10 @@
   .scope { margin: 0 0 6px; color: var(--muted); font-size: 13px; }
   .scope-gloss { margin: 0 0 12px; color: var(--muted); font-size: 11.5px; }
   .actions { display: flex; flex-wrap: wrap; gap: 9px 12px; margin: 14px 0 22px; align-items: center; }
-  .actions .button { display: inline-flex; align-items: center; min-height: 36px; padding: 7px 12px; border: 2px solid var(--ink); background: var(--ink); color: var(--paper); font: 700 11px var(--mono); text-transform: uppercase; letter-spacing: .05em; }
-  .actions .button:hover { background: var(--spot); border-color: var(--spot); color: #fff; }
-  .actions .button.secondary { background: transparent; color: var(--ink); }
-  .actions .button.secondary:hover { background: var(--ink); color: var(--paper); }
-  .copy-md { appearance: none; border: 2px solid var(--ink); border-radius: 0; background: transparent; color: var(--ink); min-height: 36px; padding: 6px 10px; font: 700 11px var(--mono); letter-spacing: .05em; text-transform: uppercase; cursor: pointer; }
-  .copy-md:hover { background: var(--ink); color: var(--paper); }
-  .copy-md.copied { background: var(--spot); border-color: var(--spot); color: #fff; }
-  .copy-md.failed { border-color: #a12820; color: #a12820; }
-  .hr-card { border: 2px solid var(--ink); background: var(--paper); padding: 13px 14px 11px; margin: 0 0 12px; }
-  .hr-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
-  .hr-card h3 { margin: 0; font: 900 15px var(--display); text-transform: uppercase; }
-  .hr-deploy { margin: 3px 0 0; color: var(--muted); font: 10.5px var(--mono); }
-  .hr-grade { flex: 0 0 auto; text-align: right; }
-  .hr-grade-letter { display: block; font: 900 26px/1 var(--display); color: var(--spot-dark); }
-  .hr-grade-note { display: block; margin-top: 3px; color: var(--muted); font: 700 9.5px var(--mono); text-transform: uppercase; letter-spacing: .05em; }
-  .hr-bar-row { display: grid; grid-template-columns: 108px 1fr 78px; align-items: center; gap: 8px; margin: 5px 0; font: 10.5px var(--mono); }
-  .hr-bar-label { color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-  .hr-bar-track { display: block; height: 9px; background: var(--surface); border: 1px solid var(--ink); }
-  .hr-bar { display: block; height: 100%; background: var(--ink); }
-  .hr-bar.is-measured { background: var(--spot); }
-  .hr-bar.is-stock { background: var(--ink); opacity: .45; }
-  .hr-bar.is-physical { background: var(--muted); opacity: .55; }
-  .hr-bar-value { text-align: right; font-weight: 700; white-space: nowrap; }
-  .hr-bar-value small { font-weight: 400; color: var(--muted); }
-  .hr-why { margin: 9px 0 0; color: var(--muted); font-size: 12px; }
-  .hr-links { margin: 7px 0 0; font: 10.5px var(--mono); text-transform: uppercase; letter-spacing: .05em; }
-  .hr-links a { border-bottom: 1px solid currentColor; }
+  .actions .button { min-height: 36px; padding: 7px 12px; }
+  .copy-md { min-height: 36px; padding: 6px 10px; font-size: 11px; }
+  .hr-card { margin: 0 0 12px; }
+  .hr-bar-row { grid-template-columns: 108px 1fr 78px; }
   @media (max-width: 520px) { .hr-bar-row { grid-template-columns: 92px 1fr 70px; } .measured .big { font-size: 36px; } }
 </style>
 </head>
@@ -165,7 +144,7 @@
   <span>Unofficial lab, not affiliated with Intel. Measured numbers link to proof; projections are labeled.</span>
   <span><a href="../learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
 </div></footer>
-<script defer src="../learn/assets/mlbottleneck-bridge.js?v=adb65af63e"></script>
+<script defer src="../learn/assets/mlbottleneck-bridge.js?v=e673c7640f"></script>
 <script>
 (() => {
   document.querySelectorAll("[data-copy-markdown]").forEach((button) => {
