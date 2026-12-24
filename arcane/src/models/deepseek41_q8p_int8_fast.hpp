@@ -233,6 +233,62 @@ ESIMD_INLINE void store_tile(const Plane<T>& p, int M, int m, int n, es::simd<T,
             es::block_store<T, C>(p.y + size_t(m + r) * p.yp + n, es::simd<T, C>(v.template select<C, 1>(r * C)));
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave-28S (B70_DSV41_WOAB_V2): the cat rows between wo_a and wo_b, rounded in the epilogue of wo_a. A wo_a work-group
+// holds whole 32-K blocks of wo_b, so every (row, block) has its own scale and no thread needs the maximum of the row.
+// Tile (32 rows, 32 K) = int8 [32][32], then 32 FP32 scales, at (row / 32 * 256 + K / 32) * kCatTile. The rows of the last
+// tile from M on are written too. The scales keep 22 significant bits, so that s * kBias is exact and mac_cat takes the
+// bias off exactly (one mad): blocks need no alternating sign here.
+// ---------------------------------------------------------------------------------------------------------------------
+inline constexpr int kCatK = 8192, kCatTile = 32 * 32 + 32 * 4, kCatBlocks = kCatK / 32;
+inline size_t cat_bytes(int M) noexcept { return pad32(M) * kCatBlocks * (kCatTile / 32); }
+template <class P>
+ESIMD_INLINE P* cat_tile(P* base, int m0, int block) SYCL_ESIMD_FUNCTION {
+    static_assert(sizeof(P) == 1);
+    return base + size_t(m0 / 32 * kCatBlocks + block) * kCatTile;
+}
+// R rows of 32 columns -> int8 rows and their scales, with the rules of QuantKernel (+-Inf was clamped by to_half).
+template <int R>
+ESIMD_INLINE void round_cat(const es::simd<hf, R * 32>& v, es::simd<int8_t, R * 32>& x,
+                            es::simd<float, R>& scale) SYCL_ESIMD_FUNCTION {
+    es::simd<hf, R * 32> h = v;
+    es::simd<uint16_t, R * 32> u = h.template bit_cast_view<uint16_t>() & uint16_t(0x7fff);
+    es::simd<uint16_t, R> top;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) top[r] = es::hmax<uint16_t>(es::simd<uint16_t, 32>(u.template select<32, 1>(r * 32)));
+    es::simd<uint16_t, R> fin = es::min<uint16_t>(top, es::simd<uint16_t, R>(uint16_t(0x7bff)));
+    es::simd<float, R> mag = es::simd<hf, R>(fin.template bit_cast_view<hf>());
+    const es::simd_mask<R> nan = top > uint16_t(0x7c00), none = nan | (mag < 1e-30f);
+    mag.merge(1.0f, none);
+    es::simd<float, R> inv = 127.0f / mag, s = mag * (1.0f / 127.0f);
+    es::simd<uint32_t, R> sb = s.template bit_cast_view<uint32_t>() & 0xfffffffcu;
+    sb.merge(0u, none);
+    sb.merge(0x7fc00000u, nan);
+    scale = sb.template bit_cast_view<float>();
+    inv.merge(0.0f, none);
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (none[r]) {
+            x.template select<32, 1>(r * 32) = int8_t(0);
+            continue;
+        }
+        const es::simd<float, 32> f = es::rnde<float>(es::simd<float, 32>(es::simd<float, 32>(h.template select<32, 1>(r * 32)) * float(inv[r])));
+        x.template select<32, 1>(r * 32) = es::simd<int8_t, 32>(es::simd<float, 32>(es::min(es::max(f, -127.0f), 127.0f)));
+    }
+}
+// acc += d * s[row] * dpas.
+ESIMD_INLINE void mac_cat(es::simd<float, 128>& acc, const es::simd<int32_t, 128>& bias, const es::simd<int8_t, 512>& w,
+                          const es::simd<int8_t, 256>& a, const es::simd<float, 16>& d,
+                          const es::simd<float, 8>& s, const es::simd<float, 8>& off) SYCL_ESIMD_FUNCTION {
+    es::simd<int32_t, 128> i = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(bias, w, a);
+    es::simd<float, 128> f = i.template bit_cast_view<float>();
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const es::simd<float, 16> g = esx::fma<float, 16>(f.template select<16, 1>(r * 16), s.template replicate_w<16, 1>(r), off.template replicate_w<16, 1>(r));
+        acc.template select<16, 1>(r * 16) = esx::fma<float, 16>(g, d, acc.template select<16, 1>(r * 16));
+    }
+}
+
 inline constexpr int rope_tile(int n) { return (n / 16) % (bal::kHeadDim / 16) - (bal::kHeadDim - bal::kRopeDim) / 16; }
 
 // Many rows. A thread owns 32 rows x 16 columns, a work-group 32 WM rows x 16 WN columns. Its threads share the weights
@@ -368,13 +424,29 @@ struct TeamKernel : Props {
 
 // Few rows. A work-group owns 32 rows x 16 WN columns; WK threads per 16 columns split K in pairs of blocks, read their
 // own weights, and add up through SLM.
-template <int WK, int WN, class T, bool ROPE = false>
+template <int WK, int WN, class T, bool ROPE = false, bool CAT = false>
 struct SplitKernel : Props {
     static constexpr int kWM = WK, kWN = WN, MT = 4, WG = WK * WN, ROWS = 32, COLS = 16 * WN;
-    static_assert(std::is_same_v<T, float> || WN == 2);
+    static_assert((std::is_same_v<T, float> || WN == 2) && !(CAT && ROPE));
     static constexpr uint32_t SLM = uint32_t(WG) * MT * 512u;
     static_assert(SLM <= 128 * 1024 && WG <= 64);
+    static constexpr bool CAT_IN = CAT && std::is_same_v<T, float>;   // CAT: wo_a writes, wo_b reads cat tiles
     Args<T> a;
+
+    ESIMD_INLINE void cat_block(int m0, int block, int live, es::simd<float, 128> (&acc)[MT], const es::simd<int32_t, 128>& bias,
+                                const es::simd<int8_t, 512>& w, const es::simd<float, 16>& d) const SYCL_ESIMD_FUNCTION {
+        constexpr auto al = es::properties{es::alignment<64>};
+        const int8_t* c = cat_tile(a.X, m0, block);
+        es::simd<float, 32> s = es::block_load<float, 32>(reinterpret_cast<const float*>(c + 1024), al);
+        es::simd<float, 32> off = s * -sycl::bit_cast<float>(kBias);
+        es::simd<int8_t, 256> x[MT];
+        #pragma unroll
+        for (int mi = 0; mi < MT; ++mi)
+            if (mi < live) x[mi] = es::block_load<int8_t, 256>(c + mi * 256, al);
+        #pragma unroll
+        for (int mi = 0; mi < MT; ++mi)
+            if (mi < live) mac_cat(acc[mi], bias, w, x[mi], d, s.template select<8, 1>(mi * 8), off.template select<8, 1>(mi * 8));
+    }
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         es::slm_init<SLM>();
@@ -397,6 +469,10 @@ struct SplitKernel : Props {
             for (int h = 0; h < 2; ++h) {
                 es::simd<uint32_t, 128> wu = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
                     p.w, p.ww, p.nh, p.ww, kp * 16 + h * 8, n0);
+                if constexpr (CAT_IN) {
+                    cat_block(m0, kp * 2 + h, live, acc, bias, wu.template bit_cast_view<int8_t>(), d2.template select<16, 1>(h * 16));
+                    continue;
+                }
                 es::simd<uint32_t, 64> x[MT];
                 #pragma unroll
                 for (int mi = 0; mi < MT; ++mi)
@@ -429,7 +505,8 @@ struct SplitKernel : Props {
             #pragma unroll
             for (int k = 1; k < WK; ++k)
                 v += es::slm_block_load<float, 16>(uint32_t((k * WN + c) * MT * 512 + m * 64), al);
-            return es::simd<float, 16>(v * float(es::block_load<float, 1>(p.scale + m0 + m)[0]));
+            if constexpr (CAT_IN) return v;
+            else return es::simd<float, 16>(v * float(es::block_load<float, 1>(p.scale + m0 + m)[0]));
         };
         if constexpr (std::is_same_v<T, float>) {
             #pragma unroll 1
@@ -441,6 +518,24 @@ struct SplitKernel : Props {
                 }
                 es::block_store<float, 16>(p.y + size_t(m0 + m) * p.yp + n0, v, al);
             }
+        } else if constexpr (CAT) {
+            // 32 / WG whole rows per thread: whole cache lines again.
+            constexpr int R = 32 / WG;
+            static_assert(R >= 2 && R * WG == 32);
+            int8_t* const ct = cat_tile(reinterpret_cast<int8_t*>(a.Y0), m0, int(it.get_group(1)));
+            es::simd<hf, R * 32> v;
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                es::simd<float, 32> f;
+                f.template select<16, 1>(0) = sum(t * R + r, 0);
+                f.template select<16, 1>(16) = sum(t * R + r, 1);
+                v.template select<32, 1>(r * 32) = to_half<32>(f);
+            }
+            es::simd<int8_t, R * 32> x;
+            es::simd<float, R> s;
+            round_cat<R>(v, x, s);
+            es::block_store<int8_t, R * 32>(ct + t * R * 32, x, al);
+            es::block_store<float, R>(reinterpret_cast<float*>(ct + 1024) + t * R, s, es::properties{es::alignment<R * 4>});
         } else {
             #pragma unroll 1
             for (int m = t; m < rows; m += WG) {
@@ -524,6 +619,23 @@ inline bool io_ok(const sycl::queue& q, const Span (&s)[C], size_t out) {
     const Rows r = rows_at(scratch, M, kOCat);
     launch_quant(q, FromRows<hf>{x}, r, M, kOCat);
     gemm<false>(q, {W, nullptr, r.x, r.scale, y, nullptr, nullptr, kEmbd, 0, kOCat, M, 1, 0u});
+    return true;
+}
+
+// Wave-28S: y [M, 5120] = wo_b . wo_a on attention rows r that are already rounded, without FP16 cat rows in between.
+// cat: cat_bytes(M). False: nothing was submitted. Only for the split kernels: in the teams above 32 rows the second
+// multiply per row of mac_cat costs more than the QuantKernel launch it saves (0.75-0.8x at 96..512 rows).
+inline bool wo_ab_wins(int M) noexcept { return rows_ok(M) && M <= 32; }
+[[nodiscard]] inline bool try_wo_ab_prequant(sycl::queue& q, const uint8_t* Wa, const uint8_t* Wb, const Rows& r, void* cat,
+                                             float* y, int M) {
+    if (!wo_ab_wins(M)) return false;
+    const size_t m = size_t(M);
+    if (!io_ok(q, {{y, m * kEmbd * 4}, {cat, cat_bytes(M)}, {r.x, m * kQDim}, {r.scale, pad32(M) * kOGroups * 4},
+                   {Wa, size_t(kOCat) * kOIn / 32 * 34}, {Wb, size_t(kEmbd) * kOCat / 32 * 34}}, 2)) return false;
+    submit<SplitKernel<4, 2, hf, false, true>>(
+        q, Args<hf>{Wa, nullptr, r.x, r.scale, static_cast<hf*>(cat), nullptr, nullptr, kOLora, 0, kOIn, M, kOGroups, 0u});
+    submit<SplitKernel<4, 1, float, false, true>>(
+        q, Args<float>{Wb, nullptr, static_cast<const int8_t*>(cat), nullptr, y, nullptr, nullptr, kEmbd, 0, kOCat, M, 1, 0u});
     return true;
 }
 

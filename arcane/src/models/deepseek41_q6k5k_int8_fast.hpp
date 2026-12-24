@@ -29,7 +29,7 @@ namespace es  = sycl::ext::intel::esimd;
 namespace esx = sycl::ext::intel::experimental::esimd;
 using hf = sycl::half;
 using i8::Args, i8::Plane, i8::Rows, i8::FromRows, i8::kBias, i8::mac, i8::store_tile, i8::to_half, i8::rope_tile;
-using i8::rows_at, i8::rows_bytes, i8::rows_ok, i8::pad32, i8::launch_quant, i8::io_ok;
+using i8::rows_at, i8::rows_bytes, i8::rows_ok, i8::cat_tile, i8::cat_bytes, i8::round_cat, i8::mac_cat, i8::kCatTile, i8::pad32, i8::launch_quant, i8::io_ok;
 using Props = bal::detail::Props;
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -314,13 +314,29 @@ struct TeamKernel : Props {
 
 // Few rows: i8::SplitKernel with folded tiles. A work-group owns 32 rows x 16 WN columns; WK threads per 16 columns split K
 // in units of Q::UNIT, read and fold their own weights, and add up through SLM.
-template <class Q, int WK, int WN, class T, bool ROPE = false>
+template <class Q, int WK, int WN, class T, bool ROPE = false, bool CAT = false>
 struct SplitKernel : Props {
     static constexpr int kWM = WK, kWN = WN, MT = 4, WG = WK * WN, ROWS = 32, COLS = 16 * WN;
-    static_assert(std::is_same_v<T, float> || WN == 2);
+    static_assert((std::is_same_v<T, float> || WN == 2) && !(CAT && ROPE));
     static constexpr uint32_t SLM = uint32_t(WG) * MT * 512u;
     static_assert(SLM <= 128 * 1024 && WG <= 64);
+    static constexpr bool CAT_IN = CAT && std::is_same_v<T, float>;   // CAT: wo_a writes, wo_b reads cat tiles
     Args<T> a;
+
+    ESIMD_INLINE void cat_block(int m0, int block, int live, es::simd<float, 128> (&acc)[MT], const es::simd<int32_t, 128>& bias,
+                                const es::simd<int8_t, 512>& w, const es::simd<float, 16>& d) const SYCL_ESIMD_FUNCTION {
+        constexpr auto al = es::properties{es::alignment<64>};
+        const int8_t* c = cat_tile(a.X, m0, block);
+        es::simd<float, 32> s = es::block_load<float, 32>(reinterpret_cast<const float*>(c + 1024), al);
+        es::simd<float, 32> off = s * -sycl::bit_cast<float>(kBias);
+        es::simd<int8_t, 256> x[MT];
+        #pragma unroll
+        for (int mi = 0; mi < MT; ++mi)
+            if (mi < live) x[mi] = es::block_load<int8_t, 256>(c + mi * 256, al);
+        #pragma unroll
+        for (int mi = 0; mi < MT; ++mi)
+            if (mi < live) mac_cat(acc[mi], bias, w, x[mi], d, s.template select<8, 1>(mi * 8), off.template select<8, 1>(mi * 8));
+    }
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         es::slm_init<SLM>();
@@ -341,6 +357,10 @@ struct SplitKernel : Props {
             const int k0 = u * Q::UNIT, kt = k0 / 256 * 256;
             Q::unit(tile_at<Q>(p, a.K, n0, k0), (k0 - kt) / Q::UNIT,
                     [&](int b, const es::simd<int8_t, 512>& w, es::simd<float, 16> d) SYCL_ESIMD_FUNCTION {
+                if constexpr (CAT_IN) {
+                    cat_block(m0, kt / 32 + b, live, acc, bias, w, d);
+                    return;
+                }
                 es::simd<uint32_t, 64> x[MT];
                 #pragma unroll
                 for (int mi = 0; mi < MT; ++mi)
@@ -371,7 +391,8 @@ struct SplitKernel : Props {
             #pragma unroll
             for (int k = 1; k < WK; ++k)
                 v += es::slm_block_load<float, 16>(uint32_t((k * WN + c) * MT * 512 + m * 64), al);
-            return es::simd<float, 16>(v * float(es::block_load<float, 1>(p.scale + m0 + m, es::properties{es::alignment<4>})[0]));
+            if constexpr (CAT_IN) return v;
+            else return es::simd<float, 16>(v * float(es::block_load<float, 1>(p.scale + m0 + m, es::properties{es::alignment<4>})[0]));
         };
         if constexpr (std::is_same_v<T, float>) {
             #pragma unroll 1
@@ -383,6 +404,24 @@ struct SplitKernel : Props {
                 }
                 es::block_store<float, 16>(p.y + size_t(m0 + m) * p.yp + n0, v, al);
             }
+        } else if constexpr (CAT) {
+            // 32 / WG whole rows per thread: whole cache lines again.
+            constexpr int R = 32 / WG;
+            static_assert(R >= 2 && R * WG == 32);
+            int8_t* const ct = cat_tile(reinterpret_cast<int8_t*>(a.Y0), m0, int(it.get_group(1)));
+            es::simd<hf, R * 32> v;
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                es::simd<float, 32> f;
+                f.template select<16, 1>(0) = sum(t * R + r, 0);
+                f.template select<16, 1>(16) = sum(t * R + r, 1);
+                v.template select<32, 1>(r * 32) = to_half<32>(f);
+            }
+            es::simd<int8_t, R * 32> x;
+            es::simd<float, R> s;
+            round_cat<R>(v, x, s);
+            es::block_store<int8_t, R * 32>(ct + t * R * 32, x, al);
+            es::block_store<float, R>(reinterpret_cast<float*>(ct + 1024) + t * R, s, es::properties{es::alignment<R * 4>});
         } else {
             #pragma unroll 1
             for (int m = t; m < rows; m += WG) {
@@ -464,6 +503,33 @@ template <class X>
     if (v2 && M > 32 && M <= 64) i8::submit<SplitKernel<Q6, 3, 1, float>>(q, a);   // 1.04-1.17x
     else gemm<Q6, false>(q, a);
     return true;
+}
+
+// Wave-28S: i8::try_wo_ab_prequant for the Q6_K blocks, and the same from FP16 or FP32 rows x [M, 32768]
+// (scratch: rows_bytes(M, 4096, 8)).
+inline bool wo_ab_wins(int M) noexcept { return i8::wo_ab_wins(M); }
+[[nodiscard]] inline bool try_wo_ab_prequant(sycl::queue& q, const uint8_t* Wa, const uint8_t* Wb, const Rows& r, void* cat,
+                                             float* y, int M) {
+    if (!wo_ab_wins(M)) return false;
+    const size_t m = size_t(M);
+    if (!io_ok(q, {{y, m * kEmbd * 4}, {cat, cat_bytes(M)}, {r.x, m * kQDim}, {r.scale, pad32(M) * kOGroups * 4},
+                   {Wa, weight_bytes<Q6>(kOCat, kOIn)}, {Wb, weight_bytes<Q6>(kEmbd, kOCat)}}, 2)) return false;
+    i8::submit<SplitKernel<Q6, 4, 2, hf, false, true>>(
+        q, Args<hf>{Wa, nullptr, r.x, r.scale, static_cast<hf*>(cat), nullptr, nullptr, kOLora, 0, kOIn, M, kOGroups, 0u});
+    i8::submit<SplitKernel<Q6, 6, 1, float, false, true>>(   // 1.18x over the 4-way split
+        q, Args<float>{Wb, nullptr, static_cast<const int8_t*>(cat), nullptr, y, nullptr, nullptr, kEmbd, 0, kOCat, M, 1, 0u});
+    return true;
+}
+template <class X>
+[[nodiscard]] inline bool try_wo_ab(sycl::queue& q, const uint8_t* Wa, const uint8_t* Wb, const X* x, void* scratch, void* cat,
+                                    float* y, int M) {
+    if (!wo_ab_wins(M)) return false;
+    const size_t m = size_t(M);
+    if (!io_ok(q, {{y, m * kEmbd * 4}, {cat, cat_bytes(M)}, {scratch, rows_bytes(M, kOIn, kOGroups)}, {x, m * kQDim * sizeof(X)},
+                   {Wa, weight_bytes<Q6>(kOCat, kOIn)}, {Wb, weight_bytes<Q6>(kEmbd, kOCat)}}, 3)) return false;
+    const Rows r = rows_at(scratch, M, kOIn, kOGroups);
+    launch_quant(q, FromRows<X>{x}, r, M, kOIn, kOGroups);
+    return dsv41_q6k5k_int8::try_wo_ab_prequant(q, Wa, Wb, r, cat, y, M);   // qualified: i8 has one too
 }
 
 // yq [M, 1280] and ykv [M, 512] from one x [M, 5120], both Q6_K. scratch: rows_bytes(M, 5120).

@@ -1585,6 +1585,8 @@ class DeepSeek41Graph final : public ModelGraph {
     // DENSE_V2: work-group shapes that fill a hardware wave, for the Q6_K / Q5_K projections of 17..64 rows. 0 restores the earlier kernels.
     bool woa_fuse_ = env_flag("B70_DSV41_WOA_FUSE", true);
     bool dense_v2_ = env_flag("B70_DSV41_DENSE_V2", true);
+    // Wave-28S: INT8 wo_a of 17..32 rows writes the rounded wo_b rows itself, one scale per row and 32 K. 0 restores Wave-28M.
+    bool woab_v2_ = env_flag("B70_DSV41_WOAB_V2", true);
     bool q6k_wo_hf_ = env_flag("B70_DSV41_Q6K_WO_HF", true);
     bool lossless_mla_hgroup_ = env_flag("B70_DSV41_LOSSLESS_MLA_HGROUP", true);
     bool lossless_pf_slice_ = env_flag("B70_DSV41_LOSSLESS_PF_SLICE", true);
@@ -4096,7 +4098,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
-                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d\n",
+                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4147,7 +4149,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(use_moe_int8(17) && moe_iq2s_int8_xmx_), int(use_q6k5k_int8(17)),
                      int(use_mla_fast()), int(hc_fast_), int(f32_shadows_ready_), int(head_fast_),
                      int(use_moe_int8(17) && moe_v2_), int(woa_fuse_ && use_mla_fast()), int(dense_v2_),
-                     int(use_moe_int8(17) && moe_v2_ && moe_v3_), int(use_moe_int8(17) && moe_v2_ && moe_v3_ && moe_v4_));
+                     int(use_moe_int8(17) && moe_v2_ && moe_v3_), int(use_moe_int8(17) && moe_v2_ && moe_v3_ && moe_v4_),
+                     int(woab_v2_ && (use_q8p_int8(17) || use_q6k5k_int8(17))));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4640,8 +4643,13 @@ private:
         namespace i8 = dsv41_q6k5k_int8;
         if (!use_q6k5k_int8(M) || !i8::wo_a_wins(M) || !i8::wo_b_wins(M) || !rk.q5k_hf || !b.ptr ||
             (uintptr_t(b.ptr) & 63u) ||
-            !xmx_kquant(a, GGML_Q6_K, kOCat, kOGroupIn) || !xmx_kquant(b, GGML_Q6_K, kEmbd, kOCat) ||
-            !(mla_packed
+            !xmx_kquant(a, GGML_Q6_K, kOCat, kOGroupIn) || !xmx_kquant(b, GGML_Q6_K, kEmbd, kOCat))
+            return false;
+        if (woab_v2_ && (mla_packed
+                ? i8::try_wo_ab(q, a.ptr, b.ptr, reinterpret_cast<const sycl::half*>(rk.attn), rk.q, rk.cat, rk.attn_out, M)
+                : i8::try_wo_ab(q, a.ptr, b.ptr, static_cast<const float*>(rk.attn), rk.q, rk.cat, rk.attn_out, M)))
+            return true;
+        if (!(mla_packed
                   ? i8::try_wo_a(q, a.ptr, reinterpret_cast<const sycl::half*>(rk.attn), rk.q, rk.q5k_hf, M, woa_fuse_)
                   : i8::try_wo_a(q, a.ptr, static_cast<const float*>(rk.attn), rk.q, rk.q5k_hf, M, woa_fuse_)))
             return false;
@@ -4693,6 +4701,11 @@ private:
 #else
         const auto rows = dsv41_mla_fast::woa_rows(rk.attn, M);
         auto* cat_hf = reinterpret_cast<sycl::half*>(rk.cat);
+        // can_fuse_woa_int8 has checked both formats and shapes. rk.cat holds M * 32 KiB >= cat_bytes(M).
+        if (woab_v2_ && (b.wo_a.type == GGML_Q6_K
+                ? dsv41_q6k5k_int8::try_wo_ab_prequant(q, b.wo_a.ptr, b.wo_b.ptr, rows, rk.cat, rk.attn_out, M)
+                : dsv41_q8p_int8::try_wo_ab_prequant(q, b.wo_a.ptr, b.wo_b.ptr, rows, rk.cat, rk.attn_out, M)))
+            return;
         const bool ok = b.wo_a.type == GGML_Q6_K
             ? dsv41_q6k5k_int8::try_wo_a_prequant(q, b.wo_a.ptr, rows, rk.q5k_hf, M) &&
                   dsv41_q6k5k_int8::try_wo_b(q, b.wo_b.ptr, rk.q5k_hf, rk.cat, rk.attn_out, M, dense_v2_)
@@ -8881,12 +8894,13 @@ public:
             if (offload_active_ && balanced_mode_ && offload_raw_miss_) mix(0x5241574du);
             k.decode_wire_req ^= h | 1u;
         }
-        // Wave-28I/L/M/N/R: dedicated non-overlapping bits 8..13 in k.quality_mode (bits 0..1 stay 0/1/2; Lossless == 0).
+        // Wave-28I/L/M/N/R/S: dedicated non-overlapping bits 8..14 in k.quality_mode (bits 0..1 stay 0/1/2; Lossless == 0).
         if (balanced_mode_ && f32_shadows_ready_) k.quality_mode |= (1 << 8);
         if (k.has_mtp && moe_v2_) k.quality_mode |= (1 << 9);
         const bool dense_int8 = balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && (q8p_int8_xmx_ || q6k5k_int8_xmx_);
         if (dense_int8 && woa_fuse_) k.quality_mode |= (1 << 10);
         if (dense_int8 && dense_v2_) k.quality_mode |= (1 << 11);
+        if (dense_int8 && woab_v2_) k.quality_mode |= (1 << 14);
         if (k.has_mtp && moe_v2_ && moe_v3_) k.quality_mode |= (1 << 12);
         if (k.has_mtp && moe_v2_ && moe_v3_ && moe_v4_) k.quality_mode |= (1 << 13);
         return k;
