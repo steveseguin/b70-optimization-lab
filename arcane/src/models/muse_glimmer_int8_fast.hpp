@@ -98,7 +98,7 @@ inline constexpr int select_ks(int width, int K) noexcept {
 // The split kernels run up to 32 rows (gate / up: 16), the team kernels above.
 inline constexpr bool split_rows(int M, bool gate_up) noexcept { return M <= (gate_up ? kSplitRowsGateUp : kSplitRows); }
 inline constexpr bool ks_ok(int ks, int K) noexcept {   // 0: select_ks
-    return ks == 0 || ((ks == 1 || ks == 2 || ks == 3 || ks == 4 || ks == 8) && K / 256 >= ks);
+    return ks == 0 || ((ks == 1 || ks == 2 || ks == 3 || ks == 4 || ks == 6 || ks == 8) && K / 256 >= ks);
 }
 
 // Three fused matrices keep the bits of three separate launches only with the split that each of those takes. 0: they differ.
@@ -107,9 +107,11 @@ inline constexpr int project3_ks(const int (&n)[3], int K) {
     return select_ks(n[1], K) == ks && select_ks(n[2], K) == ks ? ks : 0;
 }
 
-// Work-groups of the team kernels above 128 rows. gate / up has enough of them and always takes `whole`.
+// Work-groups of the team kernels above 128 rows.
 //   whole     TeamKernel: 32 columns.          down, wo 208, Q / K / V / gate 272
 //   balanced  TeamTileKernel: 16 columns.      down, wo 416, Q / K / V / gate 544
+//             gate / up above 256 rows with p256: 32 columns of both matrices, so that two threads share every activation. The
+//             bits of `whole`, and 1 to 2% faster. Everything else of gate / up is as `whole`.
 enum class Team { whole, balanced };
 inline constexpr int kBalancedMinRows = 129;
 
@@ -124,8 +126,17 @@ struct Config {
     std::optional<Mode> forced;
     int min_m = kMinRows;
     Team team = Team::whole;   // the graph sets it from B70_MUSE_PREFILL_TEAM_KS
+    bool tune = false;         // the graph sets it from B70_MUSE_INT8_BW_TUNE: the two below
 
     bool enabled(QualityMode q) const noexcept { return on && (q == QualityMode::Balanced || q == QualityMode::Speed); }
+    // Threads per 16 columns of the split kernels for the two largest matrices of the target, 0 = select_ks. Measured on card 0
+    // against select_ks at 16 and 3 rows: gate / up 6 instead of 1 (1.3% and 4%), down 3 instead of 4 (1.6 to 2.4% and 1.3%).
+    // The sums over K run in another order: other bits, relL2 below 1e-6. No M here either, see select_ks.
+    int split_ks(int N, int K, bool gate_up) const noexcept {
+        if (!tune) return 0;
+        return gate_up ? (N == 19968 && K == 6656 ? 6 : 0) : N == 6656 && K == 19968 ? 3 : 0;
+    }
+    Team gate_up_team() const noexcept { return tune ? Team::balanced : Team::whole; }
     Mode mode(QualityMode q) const noexcept { return forced.value_or(q == QualityMode::Speed ? Mode::p256 : Mode::p32); }
 };
 inline const char* mode_name(Mode m) noexcept { return m == Mode::p32 ? "p32" : "p256"; }
@@ -487,12 +498,27 @@ inline constexpr bool gate_quant_pays(int M) noexcept { return M > kGateByRow ||
 struct Head {   // d and neg_min of 16 columns
     es::simd<float, 16> d, neg;
 };
+// How the split kernels read the weights. The graph runs `streaming`; test_muse_1x_w1f_gpu.cpp times the others.
+//   ahead     streaming, and the words of the next 64-K group are on their way to registers during the products of this one
+enum class Read { streaming, plain, cached, uncached, ahead };
+template <Read R>
+ESIMD_INLINE Words load_words(const Tile* t, int grp) SYCL_ESIMD_FUNCTION {
+    using hint = esx::cache_hint;
+    const auto at = [&]<hint L1, hint L2>() SYCL_ESIMD_FUNCTION -> Words {
+        return esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false, L1, L2>(&t->q[0][0], 127u, 15u, 127u, grp * 8, 0);
+    };
+    if constexpr (R == Read::plain) return at.template operator()<hint::none, hint::none>();
+    else if constexpr (R == Read::cached) return at.template operator()<hint::cached, hint::cached>();
+    else if constexpr (R == Read::uncached) return at.template operator()<hint::uncached, hint::cached>();
+    else return vnni::load_q_grp_2d<true>(t, grp);
+}
 // Weights from the tiles themselves. Every byte is read once per launch, so nothing is kept in L1.
-template <int NP>
+template <int NP, Read R = Read::streaming>
 struct TileSource {
+    static constexpr Read kRead = R;
     const Tile *t0, *t1;
     ESIMD_INLINE const Tile* at(int p) const SYCL_ESIMD_FUNCTION { return NP == 2 && p ? t1 : t0; }
-    ESIMD_INLINE Words words(int p, int grp) const SYCL_ESIMD_FUNCTION { return vnni::load_q_grp_2d<true>(at(p), grp); }
+    ESIMD_INLINE Words words(int p, int grp) const SYCL_ESIMD_FUNCTION { return load_words<R>(at(p), grp); }
     ESIMD_INLINE Head head(int p) const SYCL_ESIMD_FUNCTION {
         es::simd<float, 32> h = es::block_load<float, 32>(at(p)->d, es::properties{es::alignment<64>});
         return {h.template select<16, 1>(0), h.template select<16, 1>(16)};
@@ -500,6 +526,7 @@ struct TileSource {
 };
 // Weights staged in SLM at base + p * kTileBytes: the head, then the transposed words of the four 64-K groups.
 struct SlmSource {
+    static constexpr Read kRead = Read::plain;
     uint32_t base;
     ESIMD_INLINE Words words(int p, int grp) const SYCL_ESIMD_FUNCTION {
         constexpr auto al = es::properties{es::alignment<64>};
@@ -554,11 +581,24 @@ ESIMD_INLINE void add_block(Acc (&tot)[NP][MT], const uint8_t* rec, const Source
             }
         }
     }
+    constexpr bool AHEAD = Source::kRead == Read::ahead;
+    Words next[AHEAD ? NP : 1];
+    if constexpr (AHEAD) {
+        #pragma unroll
+        for (int p = 0; p < NP; ++p) next[p] = src.words(p, 0);
+    }
     #pragma nounroll
     for (int grp = 0; grp < 4; ++grp) {
         Words raw[NP];
         #pragma unroll
-        for (int p = 0; p < NP; ++p) raw[p] = src.words(p, grp);
+        for (int p = 0; p < NP; ++p) {
+            if constexpr (AHEAD) {
+                raw[p] = next[p];
+                if (grp < 3) next[p] = src.words(p, grp + 1);
+            } else {
+                raw[p] = src.words(p, grp);
+            }
+        }
         es::simd<float, 16> s[MT];
         if constexpr (P32) {
             #pragma unroll
@@ -664,7 +704,7 @@ ESIMD_INLINE Plane plane(const Args& a, int g) SYCL_ESIMD_FUNCTION {
     return {a.w3, a.y3, a.n3, g - a.e3};
 }
 
-template <Mode MO, int MT, int KS, bool GU>
+template <Mode MO, int MT, int KS, bool GU, Read R = Read::streaming>
 struct SplitKernel : Props {
     static constexpr int NP = GU ? 2 : 1, kLocal = KS, kCols = 16;
     static constexpr uint32_t kPart = MT * 512, kSlm = KS * NP * kPart;
@@ -684,7 +724,7 @@ struct SplitKernel : Props {
         const int end = vnni::partition_start(blocks, part + 1, KS);
         #pragma unroll 1
         for (int b = vnni::partition_start(blocks, part, KS); b < end; ++b) {
-            const TileSource<NP> src{vnni::tile(pl.w, col, b, a.K), GU ? vnni::tile(a.w1, col, b, a.K) : nullptr};
+            const TileSource<NP, R> src{vnni::tile(pl.w, col, b, a.K), GU ? vnni::tile(a.w1, col, b, a.K) : nullptr};
             add_block<MO, MO == Mode::p32, MT, NP>(tot, a.rec + size_t(b) * a.mtiles * kRec<MO>, src);
         }
         if constexpr (KS == 1) {
@@ -784,17 +824,19 @@ struct TeamKernel : Props {
 //   KP    1: every thread takes all of K. 2: two teams, each with its own buffers, take half of K and meet in SLM at the
 //         end. Half as many steps in a row, but the sums over K run in two parts, so other bits.
 //   PAIR  a thread takes two column tiles by half the rows, like gate / up, and reads every activation once for both.
-// The graph runs NC = 16, KP = 1: a thread does what it does in TeamKernel, so the bits are the same.
-// test_muse_1x_w1d_gpu.cpp times the others.
-template <Mode MO, int ROWS, int NC, int KP = 1, bool PAIR = false>
+//   GU    gate / up: a thread takes 16 columns of both matrices, like TeamKernel<..., true>.
+// With KP = 1 every sum runs in the order of TeamKernel, so the bits are the same, whatever the rest.
+// test_muse_1x_w1d_gpu.cpp and test_muse_1x_w1f_gpu.cpp (GU) time the others.
+template <Mode MO, int ROWS, int NC, int KP = 1, bool PAIR = false, bool GU = false>
 struct TeamTileKernel : Props {
-    static constexpr int NP = PAIR ? 2 : 1, MT = (MO == Mode::p32 ? 2 : 4) / NP, kCols = NC, kRows = ROWS, NB = 3;
-    static constexpr int CT = NC / 16, kPart = ROWS / (8 * MT) * CT / NP, kLocal = kPart * KP, kUnits = 4 * CT;
+    static constexpr int NP = PAIR || GU ? 2 : 1, MT = (MO == Mode::p32 ? 2 : 4) / NP, kCols = NC, kRows = ROWS, NB = 3;
+    // CT: tiles of a buffer. CG: threads side by side, each on NP of them.
+    static constexpr int CT = NC / 16 * (GU ? 2 : 1), CG = CT / NP, kPart = ROWS / (8 * MT) * CG, kLocal = kPart * KP, kUnits = 4 * CT;
     static constexpr uint32_t kBuf = CT * vnni::kTileBytes, kSum = NP * MT * 512, kSums = KP * NB * kBuf;
     static constexpr uint32_t kSlm = kSums + (KP - 1) * kPart * kSum;
     static constexpr bool kFits = kPart >= kUnits && (kPart & (kPart - 1)) == 0 && kLocal <= 64 && kSlm <= 2048u * kLocal &&
-                                  kSlm <= 65536u;   // at most 2 KB of SLM per thread, as in TeamKernel
-    static_assert((NC == 16 || NC == 32) && (KP == 1 || KP == 2) && (!PAIR || NC == 32));
+                                  kSlm <= 65536u;   // at most 2 KB of SLM per thread , as in TeamKernel
+    static_assert((NC == 16 || NC == 32) && (KP == 1 || KP == 2) && (!PAIR || NC == 32) && !(PAIR && GU));
     Args a;
     int mg;
 
@@ -804,13 +846,13 @@ struct TeamTileKernel : Props {
         const int unit = (t - step * kUnits) & (kPart - 1);
         if (unit >= kUnits) return;
         const int raw_c = unit >> 2, grp = unit & 3;
-        int col = pl.g * NC + raw_c * 16;
+        int col = pl.g * NC + (GU ? raw_c >> 1 : raw_c) * 16;
         // For PAIR=true on an odd 16-col tail, mirror tile 0 into slot 1 so add_block<...,NP=2> never reads uninitialized SLM.
         if (col >= pl.N) {
             if constexpr (PAIR) col = pl.g * NC;
             else return;
         }
-        const Tile* tl = vnni::tile(pl.w, col, b, a.K);
+        const Tile* tl = vnni::tile(GU && (raw_c & 1) ? a.w1 : pl.w, col, b, a.K);
         const uint32_t o = buf + uint32_t(raw_c * vnni::kTileBytes);
         Words w = vnni::load_q_grp_2d<false>(tl, grp);
         if (grp == 0) es::slm_block_store<float, 32>(o, es::block_load<float, 32>(tl->d, al), al);
@@ -823,9 +865,9 @@ struct TeamTileKernel : Props {
         es::slm_init<kSlm>();
         constexpr auto al = es::properties{es::alignment<64>};
         const int g = int(it.get_group(0)), id = int(it.get_local_id(0));
-        const Plane pl = plane<false>(a, g / mg);
-        const int kp = id / kPart, t = id % kPart, c = PAIR ? 0 : t % CT;
-        const int m0 = (g % mg) * ROWS + (PAIR ? t : t / CT) * MT * 8, col = pl.g * NC + c * 16;
+        const Plane pl = plane<GU>(a, g / mg);
+        const int kp = id / kPart, t = id % kPart, c = t % CG;
+        const int m0 = (g % mg) * ROWS + t / CG * MT * 8, col = pl.g * NC + c * 16;
         const int blocks = a.K / 256, steps = (blocks + KP - 1) / KP, first = kp * steps, count = std::min(steps, blocks - first);
         const uint32_t base = uint32_t(kp * NB) * kBuf;
         const bool live = m0 < a.M && col < pl.N;   // the others still stage and meet every barrier
@@ -844,7 +886,7 @@ struct TeamTileKernel : Props {
             esx::split_barrier<esx::split_barrier_action::signal>();
             if (live && s < count)
                 add_block<MO, false, MT, NP>(tot, a.rec + (size_t(first + s) * a.mtiles + m0 / 8) * kRec<MO>,
-                                             SlmSource{base + uint32_t(s % NB) * kBuf + uint32_t(c * vnni::kTileBytes)});
+                                             SlmSource{base + uint32_t(s % NB) * kBuf + uint32_t(c * NP * vnni::kTileBytes)});
             esx::split_barrier<esx::split_barrier_action::wait>();
         }
         if constexpr (KP == 2) {
@@ -876,6 +918,11 @@ struct TeamTileKernel : Props {
             }
         }
         if (!live) return;
+        if constexpr (GU) {
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) store_rows(pl.y, pl.N, a.M, m0 + i * 8, col, swiglu<128>(tot[0][i], tot[1][i]));
+            return;
+        }
         #pragma unroll
         for (int p = 0; p < NP; ++p) {
             if (col + p * 16 >= pl.N) continue;   // PAIR: an odd number of column tiles
@@ -913,6 +960,7 @@ template <Mode MO, int MT, bool GU>
 inline void submit_split(sycl::queue& q, const Args& a, int ks) {
     switch (ks) {
         case 8: return submit<SplitKernel<MO, MT, 8, GU>>(q, a);
+        case 6: return submit<SplitKernel<MO, MT, 6, GU>>(q, a);
         case 4: return submit<SplitKernel<MO, MT, 4, GU>>(q, a);
         case 3: return submit<SplitKernel<MO, MT, 3, GU>>(q, a);
         case 2: return submit<SplitKernel<MO, MT, 2, GU>>(q, a);
@@ -928,6 +976,8 @@ inline void gemm(sycl::queue& q, const Args& a, int ks, [[maybe_unused]] Team te
         if (a.M <= kSplitRows) return submit_split<MO, 4, GU>(q, a, ks);
     if constexpr (MO == Mode::p32)
         if (a.M <= 64) return submit<TeamKernel<MO, 64, GU>>(q, a);
+    if constexpr (GU && MO == Mode::p256)
+        if (team == Team::balanced && a.M > 256) return submit_tile<TeamTileKernel<MO, 512, 32, 1, false, true>>(q, a);
     if constexpr (!GU)
         if (team == Team::balanced && a.M >= kBalancedMinRows) {
             const bool pair_ok = (a.n0 % 32 == 0) && (a.n1 % 32 == 0) && (a.n2 % 32 == 0) && (a.n3 % 32 == 0);
@@ -1023,11 +1073,11 @@ inline void launch_attn_gate_quant(sycl::queue& q, const float* x, const float* 
 // y [M, N] = SiLU(x . G^T) * (x . U^T)
 [[nodiscard]] inline bool try_gate_up_swiglu(sycl::queue& q, const uint8_t* g, const uint8_t* u, const float* x, void* scratch,
                                              size_t cap, float* y, int N, int K, int M, Mode mode, bool same_input = false,
-                                             int ks = 0) {
+                                             int ks = 0, Team team = Team::whole) {
     if (!q.is_in_order() || !gate_up_ok(g, u, x, scratch, cap, y, N, K, M, mode, same_input, ks)) return false;
     if (!same_input) launch_quant(q, x, scratch, M, K, mode);
     launch<true>(q, Args{g, u, nullptr, nullptr, y, nullptr, nullptr, nullptr, N, 0, 0, 0, 0, 0, 0,
-                         static_cast<const uint8_t*>(scratch), K, M, pad_rows(M) / 8}, mode, ks);
+                         static_cast<const uint8_t*>(scratch), K, M, pad_rows(M) / 8}, mode, ks, team);
     return true;
 }
 

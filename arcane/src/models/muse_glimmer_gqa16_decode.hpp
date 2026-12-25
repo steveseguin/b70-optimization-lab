@@ -14,6 +14,7 @@
 //   Schedule::Wide    one split count for all rows, chosen to fill the card and to fit the scratch in one launch. The FP32
 //                     sums run in another order, so not for Lossless.
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
+#include "muse_glimmer_fa2_128.hpp"
 #include "muse_glimmer_tree.hpp"
 #include "xe2_gqa_splitk.hpp"
 
@@ -248,6 +249,305 @@ template <bool Q8_KV>
         else submit.template operator()<false>();
     }
     if (short_mask) launch_muse_gqa_tree_short<Q8_KV>(q, a, out, M, short_mask);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The same attention on the XMX units, for Balanced and Speed with FP16 K/V: 32 heads of 128 on two K/V heads.
+//
+// The kernel above reads K and V once per row. Here a thread owns up to eight rows of one head, as in muse_glimmer_fa2_128.hpp,
+// and one part of the keys, as above. The keys of a call are cut into tiles of 16:
+//   prefix  [lo, kv_pos)            the history. The physical row is the key: a ring keeps the window of a call in one piece.
+//   tail    [kv_pos, kv_pos + M)    the rows of this call, one tile. A row sees its ancestors and itself: 16 bits per row.
+// So no key goes through TreeDeviceMeta::physical(), and only tiles at an edge of the window need a mask. A thread takes a run
+// of tiles. The partitions have the layout of the scratch above and go through the same GqaSplitKMergeKernel<128>.
+//
+// Lossy like FA2: Q and P are rounded to FP16, and the sums run in another order. Never for Lossless.
+// ---------------------------------------------------------------------------------------------------------------------
+inline constexpr int kXmxRows = 8, kXmxKeys = 16, kXmxHeads = 32, kXmxKvHeads = 2;
+
+// auto | 1 | 0 is B70_MUSE_GQA16_XMX. Prompt chunks of 16 rows and more belong to FA2.
+inline bool gqa16_xmx_policy_enabled(bool switch_on, bool lossless, bool q8_kv, bool verifying, int M) noexcept {
+    return switch_on && !lossless && !q8_kv && M >= 1 && (verifying ? M <= df2::max_rows : M < kFa2MinRows);
+}
+
+struct GqaXmxArgs {
+    const float* Q;              // [M, 32, 128]
+    const sycl::half *K, *V;     // [position, 2, 128]
+    float *out, *ms;             // splits > 1: partial outputs, and their maxima and sums. 1: the output, and null
+    int M, kv_pos, splits;
+    int lo, prefix;              // first key of the call, and tiles of the prefix
+    int window;                  // key 0 of the window of a row at depth 0; negative before the window is full
+    float scale;
+    uint64_t depth;              // four bits per row
+    uint64_t see0, see1, see2, see3;   // 16 bits per row: which rows of the tail it sees. No array, it would go to private memory
+};
+
+// Fills the geometry of a call. False if `meta` is not a tree in DFS order whose rows list their ancestors and themselves.
+inline bool gqa16_xmx_geometry(GqaXmxArgs& a, int swa_window, const TreeDeviceMeta* meta) noexcept {
+    uint16_t path[df2::max_rows]{}, see[df2::max_rows]{};
+    int lo_min = a.kv_pos;
+    a.depth = 0;
+    a.window = swa_window > 0 ? a.kv_pos + 1 - swa_window : -df2::max_rows;
+    for (int m = 0; m < a.M; ++m) {
+        const int d = meta ? meta->node_depth(m) : m;
+        if (d > m || (m && !d)) return false;
+        const uint64_t anc = meta ? meta->ancestors(m) : 0xfedcba9876543210ull;
+        const int lo = std::max(0, a.window + d);
+        int last = -1;
+        for (int j = 0; j <= d; ++j) {
+            const int row = int((anc >> (4 * j)) & 15u);
+            if (row <= last || row > m) return false;
+            last = row;
+            path[m] |= uint16_t(1u << row);
+            if (a.kv_pos + j >= lo) see[m] |= uint16_t(1u << row);   // a window below 16 also cuts the tail
+        }
+        if (last != m) return false;
+        if (m) {
+            const int parent = int((anc >> (4 * (d - 1))) & 15u);
+            if (!(path[m - 1] & uint16_t(1u << parent))) return false;
+            if (path[m] != (path[parent] | uint16_t(1u << m))) return false;
+        }
+        a.depth |= uint64_t(d) << (4 * m);
+        lo_min = std::min(lo_min, lo);
+    }
+    const auto four = [&](int m) { return uint64_t(see[m]) | uint64_t(see[m + 1]) << 16 | uint64_t(see[m + 2]) << 32 | uint64_t(see[m + 3]) << 48; };
+    a.see0 = four(0), a.see1 = four(4), a.see2 = four(8), a.see3 = four(12);
+    a.lo = lo_min;
+    a.prefix = (a.kv_pos - lo_min + kXmxKeys - 1) / kXmxKeys;
+    return true;
+}
+
+// H_WG heads of one K/V head by T_WG tiles of rows share a work-group, which puts them on one Xe core and its L1. A thread waits
+// for DRAM most of the time, so the heads fetch the tile AHEAD of the current one into that L1 together, an eighth each.
+// There is no barrier: a thread that comes early loads the rest itself. The graph runs <16, 1, 2, 1>, measured fastest on card 0
+// without a spill or thread buffer; four loads in flight need one. test_muse_1x_w1f_gpu.cpp times the others.
+template <int H_WG, int T_WG, int IN_FLIGHT, int AHEAD = 0>
+struct EsimdGqa16SplitK {
+    static constexpr int BQ = kXmxRows, BK = kXmxKeys, HD = 128, DT = HD / 16;
+    static_assert((H_WG == 8 || H_WG == 16) && (T_WG == 1 || T_WG == 2) && DT % IN_FLIGHT == 0);
+    GqaXmxArgs a;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        using hf = sycl::half;
+        constexpr float kNone = -1.0e38f;
+
+        const int rt = int(it.get_global_id(0)), sp = int(it.get_group(1)), qh = int(it.get_global_id(2));
+        const int m0 = rt * BQ, kvh = qh / (kXmxHeads / kXmxKvHeads);
+        if (m0 >= a.M) return;
+
+        const unsigned q_pitch = unsigned(kXmxHeads * HD * sizeof(float)) - 1u;
+        const unsigned kv_pitch = unsigned(kXmxKvHeads * HD * sizeof(hf)) - 1u;
+        const unsigned kv_rows = unsigned(a.kv_pos + a.M) - 1u;
+        // Rows outside a surface read as zero.
+        es::simd<hf, BQ * 16> q[DT];
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt)
+            q[dt] = es::convert<hf>(es::simd<float, BQ * 16>(esx::lsc_load_2d<float, 16, BQ>(
+                a.Q + size_t(qh) * HD, q_pitch, unsigned(a.M) - 1u, q_pitch, dt * 16, m0)));
+        const auto* k_base = reinterpret_cast<const uint32_t*>(a.K + size_t(kvh) * HD);
+        const hf* v_base = a.V + size_t(kvh) * HD;
+        const int tiles = a.prefix + 1, begin = sp * tiles / a.splits, end = (sp + 1) * tiles / a.splits;
+        // Eight threads bring K and V of one tile to their L1 together, 1 KB each.
+        const auto fetch = [&](int i) SYCL_ESIMD_FUNCTION {
+            if (i >= end) return;
+            const int k0 = i == a.prefix ? a.kv_pos : a.lo + i * BK;
+            const auto* base = (qh & 4) ? reinterpret_cast<const uint32_t*>(v_base) : k_base;
+            esx::lsc_prefetch_2d<uint32_t, 16, 16, 1, esx::cache_hint::cached, esx::cache_hint::cached>(
+                base, kv_pitch, kv_rows, kv_pitch, (qh & 3) * 16, k0);
+        };
+        #pragma unroll
+        for (int i = 0; i < AHEAD; ++i) fetch(begin + i);
+
+        es::simd<int32_t, BQ> lo;       // first key of each row
+        es::simd<uint32_t, BQ> tail;    // rows of the call that it sees
+        {
+            const es::simd<uint32_t, BQ> nibble(0u, 4u);
+            es::simd<uint32_t, BQ> d = es::simd<uint32_t, BQ>(uint32_t(a.depth >> (rt * 32))) >> nibble;
+            d &= 15u;
+            lo = es::max<int32_t>(es::simd<int32_t, BQ>(es::simd<int32_t, BQ>(d) + a.window), es::simd<int32_t, BQ>(0));
+            es::simd<uint64_t, 2> w;
+            w[0] = rt ? a.see2 : a.see0;
+            w[1] = rt ? a.see3 : a.see1;
+            tail = w.template bit_cast_view<uint16_t>();
+        }
+        const int lo_last = es::hmax<int32_t>(lo);
+
+        es::simd<float, BQ * 16> acc[DT];
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt) acc[dt] = 0.0f;
+        es::simd<float, BQ> top = kNone, sum = 0.0f;   // the maximum in units of ln 2
+        const float scale = a.scale * kLog2e;
+
+        #pragma unroll 1
+        for (int i = begin; i < end; ++i) {
+            if constexpr (AHEAD > 0) fetch(i + AHEAD);
+            const bool is_tail = i == a.prefix;
+            const int k0 = is_tail ? a.kv_pos : a.lo + i * BK;
+            es::simd<float, BQ * 16> s = 0.0f;
+            #pragma unroll
+            for (int d0 = 0; d0 < DT; d0 += IN_FLIGHT) {
+                es::simd<hf, 256> b[IN_FLIGHT];
+                #pragma unroll
+                for (int j = 0; j < IN_FLIGHT; ++j) {
+                    es::simd<uint32_t, 128> w = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                        k_base, kv_pitch, kv_rows, kv_pitch, (d0 + j) * 8, k0);
+                    b[j] = w.template bit_cast_view<hf>();
+                }
+                #pragma unroll
+                for (int j = 0; j < IN_FLIGHT; ++j) s = xmx::dpas<8, BQ, float>(s, b[j], q[d0 + j]);
+            }
+
+            s *= scale;
+            const bool whole = !is_tail && k0 >= lo_last && k0 + BK <= a.kv_pos;
+            es::simd<uint32_t, BQ> see;
+            if (!whole) {   // one bit per key
+                if (is_tail) {
+                    see = tail;
+                } else {
+                    es::simd<int32_t, BQ> skip = lo - k0;
+                    skip = es::min<int32_t>(es::max<int32_t>(skip, es::simd<int32_t, BQ>(0)), es::simd<int32_t, BQ>(BK));
+                    see = es::simd<uint32_t, BQ>(0xffffu) << es::simd<uint32_t, BQ>(skip);
+                    see &= (1u << std::min(BK, a.kv_pos - k0)) - 1u;
+                }
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r)
+                    s.template select<16, 1>(r * 16).merge(kNone, es::unpack_mask<16>(~uint32_t(see[r])));
+            }
+            // Online softmax. A row without a key in this tile keeps its maximum and sum, and P is zero there.
+            es::simd<float, BQ> new_top, mass;
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r) {
+                const float t = std::max(float(top[r]), es::hmax<float>(es::simd<float, 16>(s.template select<16, 1>(r * 16))));
+                s.template select<16, 1>(r * 16) -= t;
+                new_top[r] = t;
+            }
+            s = es::exp2(s);
+            if (!whole) {
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r)
+                    s.template select<16, 1>(r * 16).merge(0.0f, es::unpack_mask<16>(~uint32_t(see[r])));
+            }
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r)
+                mass[r] = es::reduce<float>(es::simd<float, 16>(s.template select<16, 1>(r * 16)), std::plus<>{});
+            const es::simd<hf, BQ * 16> p = es::convert<hf>(s);
+            const es::simd<float, BQ> alpha = es::exp2(es::simd<float, BQ>(top - new_top));
+            sum = sum * alpha + mass;
+            top = new_top;
+            if ((alpha != 1.0f).any()) {   // rare once the largest score is found
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r) {
+                    const float f = alpha[r];
+                    #pragma unroll
+                    for (int dt = 0; dt < DT; ++dt) acc[dt].template select<16, 1>(r * 16) *= f;
+                }
+            }
+
+            #pragma unroll
+            for (int d0 = 0; d0 < DT; d0 += IN_FLIGHT) {
+                es::simd<hf, 256> b[IN_FLIGHT];
+                #pragma unroll
+                for (int j = 0; j < IN_FLIGHT; ++j)
+                    b[j] = esx::lsc_load_2d<hf, 16, 16, 1, false, true>(v_base, kv_pitch, kv_rows, kv_pitch, (d0 + j) * 16, k0);
+                #pragma unroll
+                for (int j = 0; j < IN_FLIGHT; ++j) acc[d0 + j] = xmx::dpas<8, BQ, float>(acc[d0 + j], b[j], p);
+            }
+        }
+
+        if (a.splits == 1) {
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r) {
+                const float v = sum[r], f = (v != v) ? v : (v > 0.0f ? 1.0f / v : 0.0f);
+                #pragma unroll
+                for (int dt = 0; dt < DT; ++dt) acc[dt].template select<16, 1>(r * 16) *= f;
+            }
+        }
+        // [row][head][split][128], and [row][head][split][2]. Rows from M on lie outside the surface: nothing is written.
+        const unsigned o_pitch = unsigned(kXmxHeads * HD * sizeof(float)) * unsigned(a.splits) - 1u;
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt)
+            esx::lsc_store_2d<float, 16, BQ>(a.out + size_t(qh * a.splits + sp) * HD, o_pitch, unsigned(a.M) - 1u, o_pitch, dt * 16, m0, acc[dt]);
+        if (a.splits > 1) {
+            es::simd<float, BQ * 2> v;
+            v.template select<BQ, 2>(0) = top * kLn2;
+            v.template select<BQ, 2>(1) = sum;
+            const unsigned pitch = unsigned(kXmxHeads * 2 * sizeof(float)) * unsigned(a.splits) - 1u;
+            esx::lsc_store_2d<float, 2, BQ>(a.ms, pitch, unsigned(a.M) - 1u, pitch, (qh * a.splits + sp) * 2, m0, v);
+        }
+    }
+};
+
+template <int H_WG, int T_WG, int IN_FLIGHT, int AHEAD = 0>
+inline void submit_gqa16_xmx(sycl::queue& q, GqaXmxArgs a, float* out, float* pre_scratch = nullptr) {
+    const size_t rows = size_t(a.M), parts = rows * kXmxHeads * size_t(a.splits), tiles = (rows + kXmxRows - 1) / kXmxRows;
+    a.out = out;
+    a.ms = nullptr;
+    if (a.splits > 1) {
+        a.out = pre_scratch ? pre_scratch : detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
+        a.ms = a.out + parts * 128;
+    }
+    const size_t t_wg = tiles < size_t(T_WG) ? 1 : size_t(T_WG);
+    prof_emit(q.parallel_for(sycl::nd_range<3>({tiles, size_t(a.splits), size_t(kXmxHeads)}, {t_wg, 1, size_t(H_WG)}),
+                             EsimdGqa16SplitK<H_WG, T_WG, IN_FLIGHT, AHEAD>{a}));
+    if (a.splits > 1) {
+        constexpr int kMerge = detail::kGqaSplitkNsg;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(rows * kXmxHeads * 16, kMerge * 16),
+                                 detail::GqaSplitKMergeKernel<128>{a.out, a.ms, out, kXmxHeads, a.splits}));
+    }
+}
+
+// Splits for `tiles` tiles of keys. More splits shorten the run of tiles of a thread and lengthen that of the merge, so the best
+// count grows with the square root: floor(sqrt(2 tiles)) met the fastest of 1 .. 32 splits or came within 2% at 20, 65 and 129 tiles.
+inline constexpr int gqa16_xmx_splits(int M, int tiles) noexcept {
+    const int most = std::min(tiles, gqa16_max_splits(M, kXmxHeads));
+    int s = 1;
+    while (s < most && (s + 1) * (s + 1) <= 2 * tiles) ++s;
+    return s;
+}
+
+// The shape of Muse on one card, or false. Rows below 128 keys and calls at kv_pos 0 are as good as any other. force_splits > 0
+// replaces the count of gqa16_xmx_splits; one that does not fit the scratch or leaves a split without a tile is refused.
+[[nodiscard]] inline bool gqa16_xmx_prepare(GqaXmxArgs& a, const float* Q, const sycl::half* K, const sycl::half* V, const float* out,
+                                            int M, int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window,
+                                            const TreeDeviceMeta* meta, int force_splits = 0) noexcept {
+    // 2D blocks: 64-byte bases, and at most 2^24 rows.
+    const auto aligned = [](const void* p) { return p && (reinterpret_cast<uintptr_t>(p) & 63u) == 0; };
+    if (!aligned(Q) || !aligned(K) || !aligned(V) || !aligned(out) || M < 1 || M > df2::max_rows || kv_pos < 0 ||
+        kv_pos > (1 << 24) - 64 || swa_window < 0 || n_heads != kXmxHeads || n_kv_heads != kXmxKvHeads || head_dim != 128 || force_splits < 0)
+        return false;
+    a = {};
+    a.Q = Q, a.K = K, a.V = V;
+    a.M = M, a.kv_pos = kv_pos, a.scale = scale;
+    if (!gqa16_xmx_geometry(a, swa_window, meta)) return false;
+    a.splits = force_splits ? force_splits : gqa16_xmx_splits(M, a.prefix + 1);
+    return a.splits <= gqa16_max_splits(M, kXmxHeads) && a.splits <= a.prefix + 1;
+}
+
+// False: nothing was submitted, take try_launch_muse_gqa16 or what lies behind it.
+[[nodiscard]] inline bool try_launch_muse_gqa16_xmx(sycl::queue& q, const float* Q, const sycl::half* K, const sycl::half* V, float* out,
+                                                    int M, int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale,
+                                                    int swa_window, const TreeDeviceMeta* meta) {
+    GqaXmxArgs a;
+    if (!detail::gqa_splitk_enabled() || !q.is_in_order() ||
+        !gqa16_xmx_prepare(a, Q, K, V, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta))
+        return false;
+    float* scratch = nullptr;
+    if (a.splits > 1) {
+        const size_t parts = size_t(a.M) * kXmxHeads * size_t(a.splits);
+        scratch = detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
+        if (!scratch || (reinterpret_cast<uintptr_t>(scratch) & 63u) != 0) return false;
+    }
+    submit_gqa16_xmx<16, 1, 2, 1>(q, a, out, scratch);
     return true;
 }
 

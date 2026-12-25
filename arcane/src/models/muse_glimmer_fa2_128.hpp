@@ -43,7 +43,13 @@ struct Fa2Args {
     float scale;
 };
 
-template <int H_WG, int BK, int GRF>
+// The graph runs OPT = 0. test_muse_1x_w1f_gpu.cpp times the bits, over the four 512-row chunks of a 2048-token prompt:
+//            1  scores in units of ln 2 from the start, so exp2 needs no multiplication: 0.7% faster, other bits
+//            2  a tile that every row sees whole skips the masks: 2% slower, the same bits
+inline constexpr int kFa2Exp2 = 1, kFa2Skip = 2;
+inline constexpr float kLog2e = 1.44269504088896340736f, kLn2 = 0.69314718055994530942f;
+
+template <int H_WG, int BK, int GRF, int OPT = 0>
 struct EsimdFa2Attn128Kernel {
     static constexpr int HD = 128, BQ = 8, DT = HD / 16, KT = BK / 16;
     static constexpr int IN_FLIGHT = GRF == 256 ? DT : 1;   // K or V tiles loaded ahead of their products
@@ -119,6 +125,14 @@ struct EsimdFa2Attn128Kernel {
         for (int dt = 0; dt < DT; ++dt) acc[dt] = 0.0f;
         es::simd<float, BQ> top = kNone, sum = 0.0f;
         const es::simd<int32_t, BK> columns(0, 1);
+        constexpr bool EXP2 = (OPT & kFa2Exp2) != 0, SKIP = (OPT & kFa2Skip) != 0;
+        const float scale = EXP2 ? a.scale * kLog2e : a.scale;
+        const auto expo = [](auto v) SYCL_ESIMD_FUNCTION {
+            if constexpr (EXP2) return es::exp2(v);
+            else return es::exp(v);
+        };
+        // Without a hole the rows start and end in order: the last live row starts last, the first one ends first.
+        const int all_lo = lo[std::min(BQ, a.M - m0) - 1], all_hi = full ? int(hi[0]) : -1;
 
         #pragma unroll 1
         for (int k0 = min_k; k0 <= max_k; k0 += BK) {
@@ -139,6 +153,7 @@ struct EsimdFa2Attn128Kernel {
             // Online softmax. A row without a key in this tile keeps its maximum and sum, and P is zero there. Whether a key
             // counts depends on its position alone, so a NaN score reaches the output.
             const es::simd<int32_t, BK> keys = columns + k0;
+            const bool whole = SKIP && k0 >= all_lo && k0 + BK - 1 <= all_hi;
             es::simd<hf, BQ * 16> p[KT];
             es::simd<float, BQ> new_top, mass;
             #pragma unroll
@@ -146,20 +161,23 @@ struct EsimdFa2Attn128Kernel {
                 es::simd<float, BK> x;
                 #pragma unroll
                 for (int kt = 0; kt < KT; ++kt) x.template select<16, 1>(kt * 16) = s[kt].template select<16, 1>(r * 16);
-                x *= a.scale;
+                x *= scale;
                 const int32_t first = lo[r], last = hi[r];
-                const es::simd_mask<BK> off = (keys < first) | (keys > last);
-                x.merge(kNone, off);
+                es::simd_mask<BK> off = 0;
+                if (!whole) {
+                    off = (keys < first) | (keys > last);
+                    x.merge(kNone, off);
+                }
                 const float t = std::max(float(top[r]), es::hmax<float>(x));
-                es::simd<float, BK> e = es::exp(es::simd<float, BK>(x - t));
-                e.merge(0.0f, off);
+                es::simd<float, BK> e = expo(es::simd<float, BK>(x - t));
+                if (!whole) e.merge(0.0f, off);
                 new_top[r] = t;
                 mass[r] = es::reduce<float>(e, std::plus<>{});
                 #pragma unroll
                 for (int kt = 0; kt < KT; ++kt)
                     p[kt].template select<16, 1>(r * 16) = es::convert<hf>(es::simd<float, 16>(e.template select<16, 1>(kt * 16)));
             }
-            const es::simd<float, BQ> alpha = es::exp(es::simd<float, BQ>(top - new_top));
+            const es::simd<float, BQ> alpha = expo(es::simd<float, BQ>(top - new_top));
             sum = sum * alpha + mass;
             top = new_top;
             if ((alpha != 1.0f).any()) {   // rare once the largest score is found
@@ -226,9 +244,9 @@ inline bool fa2_128_ok(const Fa2Args& a, int head_dim) noexcept {
 }
 
 // The arguments must have passed fa2_128_ok, and n_heads / n_kv_heads must be a multiple of H_WG.
-template <int H_WG, int BK, int GRF>
+template <int H_WG, int BK, int GRF, int OPT = 0>
 inline void submit_fa2_128(sycl::queue& q, const Fa2Args& a) {
-    using Kernel = EsimdFa2Attn128Kernel<H_WG, BK, GRF>;
+    using Kernel = EsimdFa2Attn128Kernel<H_WG, BK, GRF, OPT>;
     const size_t blocks = size_t((a.M + Kernel::BQ - 1) / Kernel::BQ);
     ::b70::prof_emit(q.parallel_for(
         sycl::nd_range<2>({blocks * H_WG, size_t(a.n_heads / H_WG)}, {size_t(H_WG), 1}), Kernel{a}));

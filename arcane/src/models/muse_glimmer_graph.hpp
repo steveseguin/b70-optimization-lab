@@ -327,15 +327,21 @@ class MuseGlimmerGraph final : public ModelGraph {
                               env_flag("B70_MUSE_VNNI_Q4K", true);
     // Wave-1B: 8-bit activations on the packed Q4_K tiles, in Balanced and Speed. B70_MUSE_INT8_DPAS=0 turns them off.
     // Wave-1D: B70_MUSE_PREFILL_TEAM_KS, auto | 1 | 0: 16-column work-groups for their long prompt chunks, the same bits.
+    // Wave-1F: B70_MUSE_INT8_BW_TUNE, opt-in 1 | 0 (default off; live 1-knob isolation showed trajectory shift & -0.7% P2048):
+    // alternate splits of gate / up and down up to 16 and 32 rows (other bits) and gate / up team in Speed prompt chunks.
     const muse::i8fast::Config int8_ = [] {
         auto c = muse::i8fast::env_config();
         if (muse::env_auto_switch("B70_MUSE_PREFILL_TEAM_KS")) c.team = muse::i8fast::Team::balanced;
+        c.tune = env_flag("B70_MUSE_INT8_BW_TUNE", false);
         return c;
     }();
     // Wave-1C, auto | 1 | 0. FA2: prompt attention in Balanced and Speed with FP16 K/V. GQA16: decode and verification
     // attention in every mode; Lossless keeps the split schedule of the kernels it replaces, and with it their bits.
     const bool fa2_128_ = muse::env_auto_switch("B70_MUSE_FA2_128");
     const bool gqa16_decode_ = muse::env_auto_switch("B70_MUSE_GQA16_DECODE");
+    // Wave-1F, auto | 1 | 0: up to 16 rows on the XMX units in Balanced and Speed with FP16 K/V. Lossless keeps the kernels above.
+    // B70_MUSE_GQA16_DECODE=0 turns this one off too.
+    const bool gqa16_xmx_ = gqa16_decode_ && muse::env_auto_switch("B70_MUSE_GQA16_XMX");
     // Wave-1E, auto | 1 | 0. POST_NORM_FAST: the residual add and the next norm in ESIMD, with the bits of the SIMT kernel, in
     // every mode. The other two hand their result to the next int8 launch as its rounded rows, so they need one: Balanced and
     // Speed only.
@@ -419,8 +425,8 @@ class MuseGlimmerGraph final : public ModelGraph {
                          hc_cache_.max_bytes() >> 20, hc_cache_.min_tokens());
         }
     }
-    // The mode in the key also covers the int8 and FA2-128 kernels: Lossless never runs them, and the rest follows from the
-    // mode and from B70_MUSE_INT8_* and B70_MUSE_FA2_128, which are fixed for the life of the graph and of this cache in
+    // The mode in the key also covers the int8 and XMX attention kernels: Lossless never runs them, and the rest follows from the
+    // mode and from B70_MUSE_INT8_*, B70_MUSE_FA2_128 and B70_MUSE_GQA16_XMX, which are fixed for the life of the graph and of this cache in
     // its memory.
     HostCacheKey hc_key() const noexcept {
         HostCacheKey k{};
@@ -1087,8 +1093,9 @@ public:
                          muse::i8fast::mode_name(int8_.mode(QualityMode::Speed)), int8_.min_m, uniform_prefill_ ? "on" : "off");
         else
             std::fprintf(stderr, "[Muse] int8 DPAS: off\n");
-        std::fprintf(stderr, "[Muse] attention: FA2-128 prompt %s (lossless off), GQA16 decode %s\n",
-                     fa2_128_ && !quality_.q8_kv ? "on" : "off", gqa16_decode_ ? "on" : "off");
+        std::fprintf(stderr, "[Muse] attention: FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off)\n",
+                     fa2_128_ && !quality_.q8_kv ? "on" : "off", gqa16_decode_ ? "on" : "off",
+                     gqa16_xmx_ && !quality_.q8_kv && tp_ == 1 ? "on" : "off");
 #endif
         if (!vision_path.empty()) {
             vision_ = std::make_unique<muse::vision::MuseVisionEncoder>(devs_[0], vision_path);
@@ -1690,7 +1697,7 @@ private:
     bool gate_up_ready(int r, const Layer& w, const float* ff_gate, int M) {
         return gate_up_int8(w, r) && int8_ready(r, cfg_.n_embd, M, [&](const void* act, size_t cap, muse::i8fast::Mode mode) {
             return muse::i8fast::gate_up_ok(w.ff_gate.ptr, w.up.ptr, ranks_[r].norm, act, cap, ff_gate, w.ff_gate.N,
-                                            cfg_.n_embd, M, mode, true, 0);
+                                            cfg_.n_embd, M, mode, true, int8_.split_ks(w.ff_gate.N, cfg_.n_embd, true));
         });
     }
     // The launch behind such a kernel. Its float input is stale, so there is no other path to fall back to.
@@ -1728,7 +1735,8 @@ private:
 #ifndef B70_XE_LPG
         if (w.vnni_packed) {
             if (int8_launch(queue, src, w.K, M, same_input, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
-                    return muse::i8fast::try_project(queue, w.ptr, src, act, cap, dst, w.N, w.K, M, mode, same, 0, int8_.team);
+                    return muse::i8fast::try_project(queue, w.ptr, src, act, cap, dst, w.N, w.K, M, mode, same,
+                                                             int8_.split_ks(w.N, w.K, false), int8_.team);
                 })) return;
             if (use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, w.N, vnni_min_m_)) {
                 auto& scratch = bf16x2_scratch(queue, w.K);
@@ -1931,6 +1939,13 @@ private:
         auto attend = [&]<bool Q8>() {
 #ifndef B70_XE_LPG
             const bool lossless = quality_.mode == QualityMode::Lossless;
+            if constexpr (!Q8) {
+                if (quality_.xmx && (meta || !verify_mode_on() || muse::muse_verify_chunk_cap(M) == M) &&
+                    muse::gqa16_xmx_policy_enabled(gqa16_xmx_, lossless, false, verify_mode_on(), M) &&
+                    muse::try_launch_muse_gqa16_xmx(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                                                    scale, w.plan.window, meta))
+                    return;
+            }
             // Every row in one call, as the paths below do it: trees always, linear rows where B70_VERIFY_CHUNK allows it.
             if (M <= muse::df2::max_rows &&
                 muse::gqa16_decode_policy_enabled(gqa16_decode_, meta != nullptr, fused, verify_mode_on(),
@@ -2037,7 +2052,8 @@ private:
             int8_launch(queue, a.norm, E, M, ff_records, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
                 need_records(ff_records, same);
                 return muse::i8fast::try_gate_up_swiglu(queue, w.ff_gate.ptr, w.up.ptr, a.norm, act, cap, ff_gate,
-                                                        w.ff_gate.N, E, M, mode, same);
+                                                        w.ff_gate.N, E, M, mode, same,
+                                                        int8_.split_ks(w.ff_gate.N, E, true), int8_.gate_up_team());
             });
         need_records(ff_records, int8_ff);
 #else
