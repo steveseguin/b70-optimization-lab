@@ -2040,10 +2040,52 @@ inline sycl::event launch_ep_hc(sycl::queue& q, const Wire* const* p, Map map, c
 }
 }  // namespace detail
 
+namespace detail {
+// Wave-29J: B70_DSV41_EP_VEC8_COMBINE. Eight FP16 wire values (16 B) per lane, 256 contiguous bytes of one hit row per
+// sub-group, as block messages: lane l holds elements l + 16 j. The FP32 sums keep the k order of the Vec4 kernels, so the
+// bits match. Every row must be whole sub-groups: then all 16 lanes share one m and one slot entry, and M * D / 8 leaves no
+// sub-group that straddles n_items. (16 B scatter reads per lane instead lost 0.59-0.79x to Vec4 on Card 4.)
+inline constexpr bool direct_vec8_shape(int D) noexcept { return D >= 128 && D % 128 == 0; }
+
+template <int TopK, bool HasShexp, class Slot>
+[[gnu::always_inline]] inline void direct_combine_vec8(const sycl::nd_item<1>& it, const sycl::half* const (&p)[kEpRanks],
+                                                       const float* shexp, float* out, size_t n_items, int D,
+                                                       const Slot& slot) {
+    namespace sx = sycl::ext::oneapi::experimental;
+    constexpr sx::properties block{sx::data_placement_striped, sx::contiguous_memory, sx::full_group, sx::alignment<16>};
+    const auto global = [](auto* q) {
+        return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(q)
+            .get_decorated();
+    };
+    const auto sg = it.get_sub_group();
+    const size_t first = it.get_global_id(0) - sg.get_local_linear_id();   // uniform
+    if (first >= n_items) return;   // padding of the last work-group: whole sub-groups
+    const uint32_t g = sycl::group_broadcast(sg, uint32_t(first / 16)), row = uint32_t(D) / 128u;
+    const size_t m = g / row, d = size_t(g % row) * 128u, at = size_t(g) * 128u;
+    const auto load = [&](int k) {
+        const uint16_t e = slot(sg, m * TopK + size_t(k));
+        if (e == kEmptyDirectSlot) return sycl::float8(0.0f);
+        const int r = int(e & 7u);
+        const sycl::half* pr = r == 0 ? p[0] : r == 1 ? p[1] : r == 2 ? p[2] : r == 3 ? p[3] : r == 4 ? p[4] : p[5];
+        sycl::vec<sycl::half, 8> v;
+        sx::group_load(sg, global(pr + size_t(e >> 3) * size_t(D) + d), v, block);
+        return v.template convert<float>();
+    };
+    sycl::float8 acc = load(0);
+    #pragma unroll
+    for (int k = 1; k < TopK; ++k) acc = acc + load(k);
+    sycl::float8 sv(0.0f);
+    if constexpr (HasShexp) sx::group_load(sg, global(shexp + at), sv, block);
+    acc = acc + sv;
+    sx::group_store(sg, acc, global(out + at), block);
+}
+}  // namespace detail
+
 // Direct P2P EP6 combine: reads pre-weighted hit rows straight from each rank's IPC import/local
 // hit buffer and reduces in exact left-to-right FP32 order, eliminating owner-queue gather memcpys.
-template <int TopK, bool HasShexp, bool Vec4, bool HalfWire = false, class SlotMap = EpDirectSlotMap96>
+template <int TopK, bool HasShexp, bool Vec4, bool HalfWire = false, class SlotMap = EpDirectSlotMap96, bool Vec8 = false>
 struct Dsv41EpDirectCombineKernel {
+    static_assert(!Vec8 || (Vec4 && HalfWire));
     using Wire = detail::EpWire<HalfWire>;
     const Wire *p0, *p1, *p2, *p3, *p4, *p5;
     const float* shexp;
@@ -2059,6 +2101,16 @@ struct Dsv41EpDirectCombineKernel {
     }
 
     void operator()(sycl::nd_item<1> it) const {
+        if constexpr (Vec8) {
+            detail::direct_combine_vec8<TopK, HasShexp>(it, {p0, p1, p2, p3, p4, p5}, shexp, out, n_items, D,
+                                                        [&](auto, size_t s) { return slot_map.get(static_cast<int>(s)); });
+            return;
+        } else {
+            combine(it);
+        }
+    }
+
+    [[gnu::always_inline]] void combine(sycl::nd_item<1> it) const {
         using Value = std::conditional_t<Vec4, sycl::float4, float>;
         const size_t i = it.get_global_id(0);
         if (i >= n_items) return;
@@ -2097,7 +2149,9 @@ inline sycl::event launch_direct_combine(
     sycl::queue& q, const detail::EpWire<HalfWire>* p0, const detail::EpWire<HalfWire>* p1,
     const detail::EpWire<HalfWire>* p2, const detail::EpWire<HalfWire>* p3,
     const detail::EpWire<HalfWire>* p4, const detail::EpWire<HalfWire>* p5, const float* shexp,
-    float* out, const SlotMap& slot_map, int M, int D, EpHcCombine* hc = nullptr) {
+    float* out, const SlotMap& slot_map, int M, int D, EpHcCombine* hc = nullptr,
+    bool allow_vec8 = env_flag_on_default_true("B70_DSV41_EP_VEC4_COMBINE") &&
+                      env_flag_on_default_true("B70_DSV41_EP_VEC8_COMBINE")) {
     static_assert(TopK == kTopK || TopK == kDsparkTopK);
     static_assert(std::is_same_v<SlotMap, EpDirectSlotMap96> || std::is_same_v<SlotMap, EpDirectSlotMap192>);
     detail::require(q.is_in_order(), "EP6 direct combine: queue must be in-order");
@@ -2110,6 +2164,7 @@ inline sycl::event launch_direct_combine(
     const detail::EpWire<HalfWire>* rank_ptrs[kEpRanks] = {p0, p1, p2, p3, p4, p5};
     auto aligned16 = [](const void* p) noexcept { return !p || (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
     bool vec4 = (D % 4 == 0) && aligned16(shexp) && aligned16(out);
+    bool vec8 = HalfWire && allow_vec8 && detail::direct_vec8_shape(D);
     if (hc) {
         hc->submitted = false;
         if (M != 6 || D != kEmbd || !vec4 || !shexp || !aligned16(hc->streams) || !aligned16(hc->cur))
@@ -2131,19 +2186,25 @@ inline sycl::event launch_direct_combine(
                             (!hc || !hc->overlaps_output(pr, need_bytes, bytes)),
                         "EP6 direct combine: active rank buffer overlaps out");
         vec4 &= (reinterpret_cast<uintptr_t>(pr) & (4 * sizeof(*pr) - 1)) == 0;
+        vec8 &= aligned16(pr);   // vec4 takes FP16 rows from 8 bytes on
     }
     if constexpr (TopK == kTopK && std::is_same_v<SlotMap, EpDirectSlotMap96>) {
         if (hc && vec4)
             return detail::launch_ep_hc(q, rank_ptrs, slot_map, shexp, *hc, M);
     }
-    const size_t n_items = vec4 ? (total >> 2) : total;
+    vec8 &= vec4;
+    const size_t n_items = vec8 ? (total >> 3) : vec4 ? (total >> 2) : total;
     constexpr size_t wg = 256;
     detail::require(n_items <= SIZE_MAX - (wg - 1), "EP6 direct combine: grid overflow");
     const sycl::nd_range<1> range{sycl::range<1>{(n_items + wg - 1) / wg * wg}, sycl::range<1>{wg}};
-    auto launch = [&]<bool HasShexp, bool Vec4>() -> sycl::event {
-        return q.parallel_for(range, Dsv41EpDirectCombineKernel<TopK, HasShexp, Vec4, HalfWire, SlotMap>{
+    auto launch = [&]<bool HasShexp, bool Vec4, bool Vec8 = false>() -> sycl::event {
+        return q.parallel_for(range, Dsv41EpDirectCombineKernel<TopK, HasShexp, Vec4, HalfWire, SlotMap, Vec8>{
             p0, p1, p2, p3, p4, p5, shexp, out, slot_map, n_items, D});
     };
+    if constexpr (HalfWire) {
+        if (vec8) return shexp ? launch.template operator()<true, true, true>()
+                               : launch.template operator()<false, true, true>();
+    }
     if (shexp && vec4) return launch.template operator()<true, true>();
     else if (shexp) return launch.template operator()<true, false>();
     else if (vec4) return launch.template operator()<false, true>();
@@ -2152,8 +2213,9 @@ inline sycl::event launch_direct_combine(
 
 // Full chunks use the idle gather region for a device slot table. Keep the inline
 // map kernel above independent so decode and verify never need an upload.
-template <int TopK, bool HasShexp, bool Vec4, bool HalfWire = false>
+template <int TopK, bool HasShexp, bool Vec4, bool HalfWire = false, bool Vec8 = false>
 struct Dsv41EpDirectCombinePtrKernel {
+    static_assert(!Vec8 || (Vec4 && HalfWire));
     using Wire = detail::EpWire<HalfWire>;
     const Wire *p0, *p1, *p2, *p3, *p4, *p5;
     const float* shexp;
@@ -2169,6 +2231,19 @@ struct Dsv41EpDirectCombinePtrKernel {
     }
 
     void operator()(sycl::nd_item<1> it) const {
+        if constexpr (Vec8) {
+            detail::direct_combine_vec8<TopK, HasShexp>(it, {p0, p1, p2, p3, p4, p5}, shexp, out, n_items, D,
+                                                        [&](auto sg, size_t s) {
+                                                            return sycl::group_broadcast(
+                                                                sg, sg.leader() ? slot_map[s] : uint16_t{0});
+                                                        });
+            return;
+        } else {
+            combine(it);
+        }
+    }
+
+    [[gnu::always_inline]] void combine(sycl::nd_item<1> it) const {
         using Value = std::conditional_t<Vec4, sycl::float4, float>;
         const size_t i = it.get_global_id(0);
         if (i >= n_items) return;
@@ -2209,7 +2284,7 @@ inline sycl::event launch_direct_combine_ptr(
     const detail::EpWire<HalfWire>* p4, const detail::EpWire<HalfWire>* p5, const float* shexp,
     float* out, const uint16_t* d_slot_map, const uint16_t* host_slot_map,
     int M, int D, int max_M, bool allow_vec4 = env_flag_on_default_true("B70_DSV41_EP_VEC4_COMBINE"),
-    EpHcCombine* hc = nullptr) {
+    EpHcCombine* hc = nullptr, bool allow_vec8 = env_flag_on_default_true("B70_DSV41_EP_VEC8_COMBINE")) {
     static_assert(TopK == kTopK || TopK == kDsparkTopK);
     detail::require(q.is_in_order(), "EP6 pointer combine: queue must be in-order");
     detail::require(M >= 1 && M <= max_M && D >= 1 && out && d_slot_map && host_slot_map,
@@ -2237,14 +2312,20 @@ inline sycl::event launch_direct_combine_ptr(
             return detail::launch_ep_hc(q, rank_ptrs, d_slot_map, shexp, *hc, M);
         }
     }
-    const size_t n_items = bytes / sizeof(float) / (vec4 ? 4 : 1);
+    // vec4 already means that every active rank pointer, shexp and out are 16-byte aligned here.
+    const bool vec8 = HalfWire && allow_vec8 && vec4 && detail::direct_vec8_shape(D);
+    const size_t n_items = bytes / sizeof(float) / (vec8 ? 8 : vec4 ? 4 : 1);
     constexpr size_t wg = 256;
     detail::require(n_items <= SIZE_MAX - (wg - 1), "EP6 pointer combine: grid overflow");
     const sycl::nd_range<1> range{sycl::range<1>{(n_items + wg - 1) / wg * wg}, sycl::range<1>{wg}};
-    auto launch = [&]<bool HasShexp, bool Vec4>() -> sycl::event {
-        return q.parallel_for(range, Dsv41EpDirectCombinePtrKernel<TopK, HasShexp, Vec4, HalfWire>{
+    auto launch = [&]<bool HasShexp, bool Vec4, bool Vec8 = false>() -> sycl::event {
+        return q.parallel_for(range, Dsv41EpDirectCombinePtrKernel<TopK, HasShexp, Vec4, HalfWire, Vec8>{
             p0, p1, p2, p3, p4, p5, shexp, out, d_slot_map, n_items, D});
     };
+    if constexpr (HalfWire) {
+        if (vec8) return shexp ? launch.template operator()<true, true, true>()
+                               : launch.template operator()<false, true, true>();
+    }
     if (shexp && vec4) return launch.template operator()<true, true>();
     if (shexp) return launch.template operator()<true, false>();
     if (vec4) return launch.template operator()<false, true>();
@@ -2982,6 +3063,8 @@ public:
     bool parallel_pull_enabled() const noexcept { return parallel_pull_; }
     bool prefill_peer_first_enabled() const noexcept { return prefill_peer_first_; }
     bool vec4_combine_enabled() const noexcept { return vec4_combine_; }
+    bool vec8_combine_enabled() const noexcept { return vec8_combine_ && vec4_combine_; }
+    bool owner_ready_first_enabled() const noexcept { return owner_ready_first_; }
     bool large_direct_combine_enabled() const noexcept { return large_direct_combine_; }
     bool direct_combine_enabled() const noexcept { return direct_combine_; }
     bool async_combine_enabled() const noexcept { return async_combine_; }
@@ -3878,6 +3961,9 @@ private:
         // map are pinned, skip the owner queue drain before submitting the combine (peer queues still wait; staged
         // !can_direct keeps the drain so copy_staged never submits pageable H2D behind unfinished owner kernels).
         const bool skip_owner_wait = skip_owner_wait_ && can_direct && pin_map && owner_meta_pinned && !profile_ep_;
+        // Wave-29J: only with pinned metadata, as pageable metadata must not follow running kernels on qo (NEO 26.44).
+        // on_owner_ready reads the activations and writes the shared-expert buffers, never the metadata.
+        const bool owner_first = owner_ready_first_ && owner_meta_pinned;
         uint16_t* const host_map = pin_map ? host_slot_pin_[size_t(owner_rank)][size_t(ph)] : host_slot_map_.data();
         const auto pack_host_map = [&] {
             if (static_cast<size_t>(plan.total_hits()) < slots)
@@ -3938,8 +4024,10 @@ private:
                     q(r).wait_and_throw();
                 };
                 const auto owner_work = [&] {
+                    // Wave-29J: the shared experts start on the owner's queue while this thread packs its metadata.
+                    if (owner_first) owner_ready();
                     if (active(owner_rank)) prepare_rank(owner_rank);
-                    owner_ready();
+                    if (!owner_first) owner_ready();
                     if (active(owner_rank)) run(owner_rank);
                     if (needs_map && !early_map) pack_host_map();
                     if (profile_ep_) submitted[owner_rank] = now_s();
@@ -4016,14 +4104,14 @@ private:
                         pack_ep6_direct_slots<TopK>(plan, [&](int slot, uint16_t e) { slot_map.set(slot, e); });
                         return launch_direct_combine<TopK, HalfWire, SlotMap>(
                             qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3), ptr_for(4), ptr_for(5),
-                            owner_shexp_dev, owner_out_dev, slot_map, M, kEmbd, hc);
+                            owner_shexp_dev, owner_out_dev, slot_map, M, kEmbd, hc, vec8_combine_ && vec4_combine_);
                     };
                     if (inline192) return inline_combine.template operator()<EpDirectSlotMap192>();
                     if (!large) return inline_combine.template operator()<EpDirectSlotMap96>();
                     return launch_direct_combine_ptr<TopK, HalfWire>(
                         qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3), ptr_for(4), ptr_for(5),
                         owner_shexp_dev, owner_out_dev, d_slot_map, host_map, M, kEmbd, max_M_,
-                        vec4_combine_, hc);
+                        vec4_combine_, hc, vec8_combine_);
                 };
                 const sycl::event cev = use_fp16_out ? launch.template operator()<true>()
                                                     : launch.template operator()<false>();
@@ -4133,6 +4221,9 @@ private:
     const bool sort_dispatch_ = env_flag_on_default_true("B70_DSV41_EP_SORT_DISPATCH");
     const bool single_hop_handoff_ = env_flag_on_default_true("B70_DSV41_SINGLE_HOP_HANDOFF");
     const bool vec4_combine_ = env_flag_on_default_true("B70_DSV41_EP_VEC4_COMBINE");
+    // Wave-29J: 16 B wire reads in the direct combine; the owner's shared experts ahead of its metadata pack.
+    const bool vec8_combine_ = env_flag_on_default_true("B70_DSV41_EP_VEC8_COMBINE");
+    const bool owner_ready_first_ = env_flag_on_default_true("B70_DSV41_EP_OWNER_READY_FIRST");
     const sycl::half* active_owner_x_hf_ = nullptr;
     const bool parallel_pull_ = env_flag_on_default_true("B70_DSV41_EP_PARALLEL_PULL");
     const bool large_direct_combine_ = env_flag_on_default_true("B70_DSV41_EP_LARGE_DIRECT_COMBINE");

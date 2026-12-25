@@ -612,6 +612,7 @@ inline void dual_qkv_q6k_gemm(sycl::queue& q, const uint8_t* Wq, const uint8_t* 
     if (v2 && M <= 32) i8::submit<SplitKernel<Q6, 10, 1, float>>(q, a);        // 40 units of K split evenly, 1.04x
     else if (M <= (v2 ? 64 : 32)) i8::submit<SplitKernel<Q6, 8, 1, float>>(q, a);   // 33..64 rows: 1.10-1.15x
     else if (M <= 128) i8::submit<SplitKernel<Q6, 4, 1, float>>(q, a);
+    else if (M <= 256 && i8::dual_qkv_m256()) submit_team<Q6, 8, 2, float>(q, a);   // Wave-29J, the bits of the next line
     else submit_team<Q6, 16, 2, float>(q, a);
 }
 // yq [M, 1280] and ykv [M, 512] from one x [M, 5120], both Q6_K. scratch: rows_bytes(M, 5120).

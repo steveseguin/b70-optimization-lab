@@ -884,11 +884,24 @@ inline bool wo_ab_wins(int M) noexcept { return rows_ok(M) && M <= 32; }
     return true;
 }
 
+// Wave-29J, B70_DSV41_DUAL_QKV_M256: teams of 8 row tiles for 129..256 rows, where half of the 16-row-tile team has no rows.
+// Both stage 256 K and add blocks in K order, so the bits match. Also read by dsv41_q6k5k_int8. Off by default, only the
+// string "1" turns it on: cold DRAM on Card 4 gave 0.98-1.00x (Q8_0_P) and 0.95-0.97x (Q6_K; 0.98-1.01x when 128 K are folded
+// per thread). Writable in code, so that tests can compare both.
+inline bool& dual_qkv_m256() noexcept {
+    static bool on = [] {
+        const char* e = std::getenv("B70_DSV41_DUAL_QKV_M256");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
+
 inline void dual_qkv_gemm(sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv, const Rows& r, float* yq, float* ykv, int M) {
     const Args<float> a{Wq, Wkv, r.x, r.scale, yq, ykv, nullptr, kQLora, kKv, kEmbd, M, 1, 0u};
     // Only 56 column pairs: K stays split up to 128 rows.
     if (M <= 32) submit<SplitKernel<8, 1, float>>(q, a);
     else if (M <= 128) submit<SplitKernel<4, 1, float>>(q, a);
+    else if (M <= 256 && dual_qkv_m256()) submit<TeamKernel<8, 2, float>>(q, a);
     else submit<TeamKernel<16, 2, float>>(q, a);
 }
 // yq [M, 1280] and ykv [M, 512] from one x [M, 5120]. scratch: rows_bytes(M, 5120).
