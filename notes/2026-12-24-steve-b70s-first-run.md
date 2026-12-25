@@ -59,9 +59,9 @@ See `MODELS.md`, `models.json`, `package-changes.tsv`, `rollback/`,
   lists GuC 70.83.0. That version is untested here. Privileged XPU-SMI
   reported normal onboard GFX firmware BMG__31.1062. Refreshed fwupd
   metadata offered no update for this device. No firmware was written.
-- The internal SSD passed SMART with zero media errors. No USB storage
-  enumerated during this check. The owner's 8 TB drive remains untested.
-  The 26 unresolved model links are listed separately in the local inventory.
+- The internal SSD passed SMART with zero media errors. Before the USB
+  RAID attached, 26 model links were unresolved. See the December 25
+  update below for the results after mounting it.
   The local cache contains Qwen3.5-0.8B, Qwen3.8 Flash-Next FP8 (131 shards),
   five LTX components and several draft models. Inference compatibility remains
   untested for those files.
@@ -112,3 +112,26 @@ lock and worker exit. Recheck with a loaded model on the next run. Standalone
 hardware discovery still relies on locks. The CLI, dashboard and admission
 suites ran 241 tests with 3 skipped. All 47 guide workflow commands passed.
 The updated CLI is installed. No server remains running.
+
+## USB RAID follow-up, December 25 EST
+
+The JMicron H/W RAID1 enclosure appeared on USB at 5 Gb/s at 23:59:50
+and its 8 TB disk was ready at 00:00:04. The NTFS label was `RAID8TB`.
+The UUID matched the [September storage check](2026-09-13-ltx25-focus-and-storage-review.md).
+`ntfsfix -n` passed the MFT mirror and alternate boot sector checks.
+Mounted with NTFS-3G read-only, norecover, noexec, nodev and nosuid under
+`/mnt/raid-models` for this session. Available space was 3.15 TiB.
+No fstab change, repair or write test. The bridge returned incomplete
+SMART data. Individual drive health and mirror status remain unverified.
+
+Read headers and file tails of 51 GGUF and 55 safetensors files across
+the model directories. All seven safetensors indexes resolved. The full
+LFM2.5-2.6B Q8_0 SHA256 matched its November receipt. No new I/O errors
+appeared. Other small candidates include MiniCPM5-2B, Qwen3.5-4B and 9B
+in FP8 and W4A16, Qwen3.5-9B Q8_0 and Ornith-1.5-9B. The local inventory
+also covers Kimi K3, DeepSeek V4 Flash, Qwen3.8, LTX, YuE2 and draft models.
+See `MODELS.md` and `models.json` in the evidence directory.
+
+The Laguna S 2.1, Muse Glimmer draft and Muse target metadata links now
+resolve. Of the 23 remaining missing paths, 21 reference a different
+volume at `/mnt/usb-models` and two point to internal staging or cache paths.

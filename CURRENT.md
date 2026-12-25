@@ -9,7 +9,9 @@ the CPU reference in all 200 Q5_0 embedding cases. The release quickstart
 and a source build both generated text on Qwen3.5-4B Q4_K_M at 8K.
 The server exited cleanly. Memory blocks 53–57 were offline. Root had
 54.6 GiB free after cleanup and setup, close to the 50 GiB reserve.
-No USB storage appeared. Verify space before pulling more weights.
+The 8 TB USB RAID arrived at midnight on December 25. It is mounted
+read-only at `/mnt/raid-models` for this session. The separate historical
+`/mnt/usb-models` volume remains absent. Verify space before pulling weights.
 See the [first-run tests, driver and firmware checks](notes/2026-12-24-steve-b70s-first-run.md)
 and [single-card check and local work archive](notes/2026-12-24-steve-b70s-single-card.md).
 
