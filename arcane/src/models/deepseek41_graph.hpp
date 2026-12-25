@@ -1678,6 +1678,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool moe_v4_ = env_flag("B70_DSV41_MOE_V4", true);   // Wave-28R, on top of moe_v3_: fused all-format gate/up, IQ2_XS down to 300 rows
     // Wave-29F: IQ1_S / IQ2_S ranks also read the 8-bit token rows of the block's owner at 129 .. 300 rows; equal bits.
     bool tok_rows_300_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_TOK_ROWS_300");
+    // Wave-29K, on top of tok_rows_300_: the same (IQ1_S / IQ2_S) at 301 .. 512 rows and with 16-row tiles; HostCacheKey bit 23.
+    bool tok_rows_512_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_TOK_ROWS_512");
     // Wave-29G: the fused IQ2_S gate / up without a K split at 129 .. 300 rows; Balanced/Speed only, HostCacheKey bit 22.
     bool moe_v5_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_MOE_V5");
     // Wave-28E: the Q6_K attention and Q5_K sh_gate / sh_up projections likewise (deepseek41_q6k5k_int8_fast.hpp).
@@ -4283,7 +4285,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
-                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d "
+                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d "
                      "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
@@ -4366,6 +4368,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(ep_comm && ep_comm->slotmap192_enabled()),
                      int(mla_single_q_effective()),
                      int(moe_v5_effective()),
+                     int(tok_rows_512_effective()),
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()),
                      int(ep_early_shexp_ && balanced_mode_ && ep_early_shexp_max_m_ >= 17 && all_pinned_meta &&
                          ep_fp16_pull_ && preupload_moe_meta_ && router_overlap_ && pinned_readback_ &&
@@ -4375,7 +4378,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
                      ep_early_shexp_max_m_);
 #else
-                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0,
+                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0,
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta),
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
@@ -4808,7 +4811,7 @@ private:
     }
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
     dsv41_moe_int8::Options moe_int8_options() const noexcept {
-        return dsv41_moe_int8::Options{.v2 = moe_v2_, .v3 = moe_v3_, .v4 = moe_v4_, .v5 = moe_v5_, .tok300 = tok_rows_300_};
+        return dsv41_moe_int8::Options{.v2 = moe_v2_, .v3 = moe_v3_, .v4 = moe_v4_, .v5 = moe_v5_, .tok300 = tok_rows_300_, .tok512 = tok_rows_512_};
     }
     // Wave-28Z: the block's owner rounds the routed rows for every rank if some rank can read them.
     bool preexport_moe_i8(const Block& b, int M, const float* x) {
@@ -4832,6 +4835,27 @@ private:
 #else
         return moe_int8_xmx_ && balanced_mode_ && balanced_moe_dpas_ && !offload_any() &&
                M >= dsv41_moe_int8::kMinRows && verify_rows_ == 0 && !verify_tree_active_ && !verify_mode_on();
+#endif
+    }
+    // Wave-29K: shared eligibility predicate for startup banner and HostCacheKey bit 23: some block's owner exports token rows for a
+    // pass that B70_DSV41_TOK_ROWS_512=0 keeps on FP16 rows. Always false in Lossless (balanced_mode_ == false).
+    bool tok_rows_512_effective() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        return false;
+#else
+        if (!tok_rows_512_ || !tok_rows_300_ || !balanced_mode_ || !moe_int8_xmx_ || !balanced_moe_dpas_ || offload_any() ||
+            !ep_fp16_pull_ || !ep_comm || !ep_comm->preexport_i8_enabled() || ep_comm->p2p_edge_count() == 0)
+            return false;
+        const int probe_m = std::min(max_chunk, dsv41_moe_int8::kMaxRowsTok512);
+        if (probe_m <= dsv41_moe_int8::kMaxRowsTokAll && !(ranks[0].dpas_ws.m16 && ranks[0].dpas_ws.packed_lut))
+            return false;
+        const auto opt = moe_int8_options();
+        for (const auto& layer : experts)
+            for (const ExpertBank& e : layer)
+                if (e.gate.n_experts > 0 && dsv41_moe_int8::tok_tall_wins(e.gate.type, opt) && e.down.type != GGML_IQ2_XS &&
+                    dsv41_moe_int8::tok_formats(e.gate.type, e.down.type, probe_m, moe_iq2s_int8_xmx_, opt))
+                    return true;
+        return false;
 #endif
     }
     // Wave-29G audit: shared eligibility predicate for startup banner and HostCacheKey bit 22 (matches static cfg + banks).
@@ -9541,6 +9565,8 @@ public:
         if (k.has_mtp && moe_v2_ && moe_v3_ && moe_v4_) k.quality_mode |= (1 << 13);
         // Wave-29G: bit 22, dsv41_moe_int8::unsplit_wins.
         if (moe_v5_effective()) k.quality_mode |= (1 << 22);
+        // Wave-29K: bit 23, dsv41_moe_int8::tok_tall_wins.
+        if (tok_rows_512_effective()) k.quality_mode |= (1 << 23);
         return k;
     }
     int hc_ranks() const noexcept { return n_ranks_; }

@@ -91,7 +91,8 @@ struct Rig {
     }
     bool run(uint32_t gt, uint32_t dt, int l, bool t, bool wide = true) {
         return i8::try_launch(q, gt, bank(gt, FF, E, l, 0), bank(gt, FF, E, l, 1), dt, bank(dt, E, FF, l, 2), nullptr, x, nullptr, y,
-                              plan, X, FF, E, 10.0f, ws, true, true, scratch, cap, true, i8::Options{.tok300 = wide, .tok_rows = t ? tok : nullptr});
+                              plan, X, FF, E, 10.0f, ws, true, true, scratch, cap, true,
+                              i8::Options{.tok300 = wide, .tok512 = false, .tok_rows = t ? tok : nullptr});
     }
     std::vector<uint32_t> read() {   // twice: a copy-out right after a kernel was once stale
         q.wait();
@@ -125,7 +126,7 @@ int main(int argc, char** argv) try {
                     for (uint32_t seed : {3u, 4u}) {
                         r.route(gt, dt, M, seed);
                         must(!r.plan.use_inline, "inline plan");
-                        const i8::Options on{}, off{.tok300 = false};
+                        const i8::Options on{.tok512 = false}, off{.tok300 = false, .tok512 = false};
                         const bool old = gt == GGML_IQ2_XXS || M <= 128, flat = r.plan.n_tiles_9to16 == 0;
                         expect(i8::tok_formats(gt, dt, M, true, on) == (M <= 300) && i8::tok_formats(gt, dt, M, true, off) == (M <= 300 && old), "formats", gt, dt, M);
                         expect(i8::tok_wins(gt, dt, r.plan, true, on) == (M <= 300 && flat) &&
