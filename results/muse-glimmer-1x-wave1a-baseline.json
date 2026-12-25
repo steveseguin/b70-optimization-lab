@@ -1,0 +1,610 @@
+{
+  "wave": "1A",
+  "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 GiB)",
+  "kernel": "7.0.0-56-generic",
+  "guc": "70.83.0",
+  "neo_ocloc": "26.44.40734.11",
+  "runtime_oneapi": "2026.3",
+  "engine_git_head": "89dad88215",
+  "ctx": 8192,
+  "slots": 1,
+  "kv": "f16",
+  "gen": 256,
+  "total_new_gpu_faults": 0,
+  "oracle_sha256": {
+    "code": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+    "math": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+    "prose": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+  },
+  "arms": {
+    "plain_lossless": {
+      "label": "plain_lossless",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "49cac9ab771555674d6cd32ac6e42d4d2e703303fe1d82abbe136ee97b64e8f2",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": null,
+      "spec": 0,
+      "mode": "lossless",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=lossless",
+      "load_s": 5.995,
+      "vram_gib": 14.31,
+      "decode_mean_tok_s": 32.378,
+      "first100_mean_tok_s": 32.375,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 270.08,
+          "prefill_tok_s": 696.09,
+          "decode_ms": 7957.75,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.17,
+          "first100_ms": 3144.349,
+          "first100_tok_s": 31.803,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+          "preview": "TEXT  to=self<|message|>Write Python function parses ISO-8601 date string without using datetime module, validates month and day ranges including leap years, returns (year, month, day) tuple. Include docstrings and unit tests.\n\nProvide code.<|eom|><|start|>assistant to=user<|message|>```python\n\"\"\"\nISO-8601 Date Parser\n====================\n\nParses a strict ISO-8601 calendar date string of the form:"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 286.36,
+          "prefill_tok_s": 712.39,
+          "decode_ms": 7873.7,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.513,
+          "first100_ms": 3056.926,
+          "first100_tok_s": 32.713,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+          "preview": "TEXT  to=self<|message|>A tank holds 1200 litres. Pipe A fills in 6 hours, pipe B fills in 4 hours, drain empties in 12 hours. If all three opened at once on empty tank, how long until full? Show every step.\n\nCompute rates: A: 1200/6=200 L/h. B: 1200/4=300 L/h. Drain: -1200/12 = -100 L/h. Net = 400 L/h. Time = 1200/400 = 3 hours.\n\nShow steps.\n\nProbably also fraction method\n"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 250.0,
+          "prefill_tok_s": 720.0,
+          "decode_ms": 7889.12,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.45,
+          "first100_ms": 3066.632,
+          "first100_tok_s": 32.609,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+          "preview": "TEXT  to=self<|message|>Write short essay explaining to general reader why city might choose replace street parking with protected bike lanes, covering costs, benefits, objections local shop owners usually raise.\n\nWe need produce essay. No policy issues.<|eom|><|start|>assistant to=user<|message|>When a city announces it will remove street parking to build a protected bike lane, the reaction is of"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 2912.16,
+          "prefill_tok_s": 703.258,
+          "decode_ms": 96.51,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 41.446,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 6125.02,
+          "prefill_tok_s": 668.733,
+          "decode_ms": 98.78,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 40.494,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T06:57:37Z",
+      "oracle_match": {
+        "code": true,
+        "math": true,
+        "prose": true
+      }
+    },
+    "plain_balanced": {
+      "label": "plain_balanced",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "49cac9ab771555674d6cd32ac6e42d4d2e703303fe1d82abbe136ee97b64e8f2",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": null,
+      "spec": 0,
+      "mode": "balanced",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+      "load_s": 9.603,
+      "vram_gib": 14.31,
+      "decode_mean_tok_s": 32.333,
+      "first100_mean_tok_s": 32.293,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 269.48,
+          "prefill_tok_s": 697.64,
+          "decode_ms": 7979.58,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.082,
+          "first100_ms": 3158.076,
+          "first100_tok_s": 31.665,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+          "preview": "TEXT  to=self<|message|>Write Python function parses ISO-8601 date string without using datetime module, validates month and day ranges including leap years, returns (year, month, day) tuple. Include docstrings and unit tests.\n\nProvide code.<|eom|><|start|>assistant to=user<|message|>```python\n\"\"\"\nISO-8601 Date Parser\n====================\n\nParses a strict ISO-8601 calendar date string of the form:"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 287.2,
+          "prefill_tok_s": 710.306,
+          "decode_ms": 7884.49,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.469,
+          "first100_ms": 3064.851,
+          "first100_tok_s": 32.628,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+          "preview": "TEXT  to=self<|message|>A tank holds 1200 litres. Pipe A fills in 6 hours, pipe B fills in 4 hours, drain empties in 12 hours. If all three opened at once on empty tank, how long until full? Show every step.\n\nCompute rates: A: 1200/6=200 L/h. B: 1200/4=300 L/h. Drain: -1200/12 = -100 L/h. Net = 400 L/h. Time = 1200/400 = 3 hours.\n\nShow steps.\n\nProbably also fraction method\n"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 256.27,
+          "prefill_tok_s": 702.384,
+          "decode_ms": 7889.91,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.447,
+          "first100_ms": 3068.666,
+          "first100_tok_s": 32.587,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+          "preview": "TEXT  to=self<|message|>Write short essay explaining to general reader why city might choose replace street parking with protected bike lanes, covering costs, benefits, objections local shop owners usually raise.\n\nWe need produce essay. No policy issues.<|eom|><|start|>assistant to=user<|message|>When a city announces it will remove street parking to build a protected bike lane, the reaction is of"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 2927.5,
+          "prefill_tok_s": 699.573,
+          "decode_ms": 96.97,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 41.25,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 6161.12,
+          "prefill_tok_s": 664.814,
+          "decode_ms": 99.08,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 40.371,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T06:58:22Z",
+      "oracle_match": {
+        "code": true,
+        "math": true,
+        "prose": true
+      }
+    },
+    "plain_speed": {
+      "label": "plain_speed",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "49cac9ab771555674d6cd32ac6e42d4d2e703303fe1d82abbe136ee97b64e8f2",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": null,
+      "spec": 0,
+      "mode": "speed",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=speed topk=0 delta=0.00",
+      "load_s": 9.923,
+      "vram_gib": 14.31,
+      "decode_mean_tok_s": 32.313,
+      "first100_mean_tok_s": 32.297,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 216.8,
+          "prefill_tok_s": 867.159,
+          "decode_ms": 7975.59,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.098,
+          "first100_ms": 3153.799,
+          "first100_tok_s": 31.708,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+          "preview": "TEXT  to=self<|message|>Write Python function parses ISO-8601 date string without using datetime module, validates month and day ranges including leap years, returns (year, month, day) tuple. Include docstrings and unit tests.\n\nProvide code.<|eom|><|start|>assistant to=user<|message|>```python\n\"\"\"\nISO-8601 Date Parser\n====================\n\nParses a strict ISO-8601 calendar date string of the form:"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 225.34,
+          "prefill_tok_s": 905.299,
+          "decode_ms": 7891.45,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.44,
+          "first100_ms": 3066.677,
+          "first100_tok_s": 32.609,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+          "preview": "TEXT  to=self<|message|>A tank holds 1200 litres. Pipe A fills in 6 hours, pipe B fills in 4 hours, drain empties in 12 hours. If all three opened at once on empty tank, how long until full? Show every step.\n\nCompute rates: A: 1200/6=200 L/h. B: 1200/4=300 L/h. Drain: -1200/12 = -100 L/h. Net = 400 L/h. Time = 1200/400 = 3 hours.\n\nShow steps.\n\nProbably also fraction method\n"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 198.71,
+          "prefill_tok_s": 905.843,
+          "decode_ms": 7901.2,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.4,
+          "first100_ms": 3069.97,
+          "first100_tok_s": 32.574,
+          "sha256": "da7ac120f8509b2aa02ebf20c76d086c73f46ebaf52560582f647a6a636c8ef0",
+          "preview": "TEXT  to=self<|message|>Write short essay explaining to general reader why city might choose replace street parking with protected bike lanes, covering costs, benefits, objections local shop owners usually raise.\n\nWe need produce essay. No policy issues.<|eom|><|start|>assistant to=user<|message|>When a city announces it will remove street parking to build a protected bike lane, the reaction is of"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 2268.0,
+          "prefill_tok_s": 902.998,
+          "decode_ms": 95.7,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 41.797,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 4817.33,
+          "prefill_tok_s": 850.264,
+          "decode_ms": 97.96,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 40.833,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T06:59:05Z",
+      "oracle_match": {
+        "code": true,
+        "math": true,
+        "prose": false
+      }
+    },
+    "df2_lossless": {
+      "label": "df2_lossless",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "49cac9ab771555674d6cd32ac6e42d4d2e703303fe1d82abbe136ee97b64e8f2",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "lossless",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=3 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=lossless",
+      "load_s": 10.541,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 55.11,
+      "first100_mean_tok_s": 58.75,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 280.85,
+          "prefill_tok_s": 669.396,
+          "decode_ms": 4545.8,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 56.316,
+          "first100_ms": 1801.38,
+          "first100_tok_s": 55.513,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+          "preview": "TEXT  to=self<|message|>Write Python function parses ISO-8601 date string without using datetime module, validates month and day ranges including leap years, returns (year, month, day) tuple. Include docstrings and unit tests.\n\nProvide code.<|eom|><|start|>assistant to=user<|message|>```python\n\"\"\"\nISO-8601 Date Parser\n====================\n\nParses a strict ISO-8601 calendar date string of the form:"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 290.45,
+          "prefill_tok_s": 702.358,
+          "decode_ms": 3947.1,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 64.858,
+          "first100_ms": 1388.353,
+          "first100_tok_s": 72.028,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+          "preview": "TEXT  to=self<|message|>A tank holds 1200 litres. Pipe A fills in 6 hours, pipe B fills in 4 hours, drain empties in 12 hours. If all three opened at once on empty tank, how long until full? Show every step.\n\nCompute rates: A: 1200/6=200 L/h. B: 1200/4=300 L/h. Drain: -1200/12 = -100 L/h. Net = 400 L/h. Time = 1200/400 = 3 hours.\n\nShow steps.\n\nProbably also fraction method\n"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 256.95,
+          "prefill_tok_s": 700.525,
+          "decode_ms": 5797.74,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 44.155,
+          "first100_ms": 2053.061,
+          "first100_tok_s": 48.708,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+          "preview": "TEXT  to=self<|message|>Write short essay explaining to general reader why city might choose replace street parking with protected bike lanes, covering costs, benefits, objections local shop owners usually raise.\n\nWe need produce essay. No policy issues.<|eom|><|start|>assistant to=user<|message|>When a city announces it will remove street parking to build a protected bike lane, the reaction is of"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 3155.69,
+          "prefill_tok_s": 648.986,
+          "decode_ms": 79.38,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 50.391,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 6389.63,
+          "prefill_tok_s": 641.039,
+          "decode_ms": 80.3,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 49.813,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=lossless mtp=0 spec=dflash2(k=3) | VRAM=16.09 GiB | 9.45s",
+        "[Muse] DFlash-2 steps=86 guessed=255 kept=169 prefix=69,55,45,0,0,0,0",
+        "[Muse] DFlash-2 steps=77 guessed=230 kept=178 prefix=68,60,50,0,0,0,0",
+        "[Muse] DFlash-2 steps=113 guessed=339 kept=142 prefix=72,45,25,0,0,0,0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T06:59:42Z",
+      "oracle_match": {
+        "code": true,
+        "math": true,
+        "prose": true
+      }
+    },
+    "df2_balanced": {
+      "label": "df2_balanced",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "49cac9ab771555674d6cd32ac6e42d4d2e703303fe1d82abbe136ee97b64e8f2",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "balanced",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=6 mtp_adaptive=1 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+      "load_s": 11.391,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 90.55,
+      "first100_mean_tok_s": 115.683,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 280.55,
+          "prefill_tok_s": 670.112,
+          "decode_ms": 3098.32,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 82.625,
+          "first100_ms": 1157.209,
+          "first100_tok_s": 86.415,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+          "preview": "TEXT  to=self<|message|>Write Python function parses ISO-8601 date string without using datetime module, validates month and day ranges including leap years, returns (year, month, day) tuple. Include docstrings and unit tests.\n\nProvide code.<|eom|><|start|>assistant to=user<|message|>```python\n\"\"\"\nISO-8601 Date Parser\n====================\n\nParses a strict ISO-8601 calendar date string of the form:"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 289.12,
+          "prefill_tok_s": 705.589,
+          "decode_ms": 2024.73,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 126.437,
+          "first100_ms": 545.046,
+          "first100_tok_s": 183.471,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+          "preview": "TEXT  to=self<|message|>A tank holds 1200 litres. Pipe A fills in 6 hours, pipe B fills in 4 hours, drain empties in 12 hours. If all three opened at once on empty tank, how long until full? Show every step.\n\nCompute rates: A: 1200/6=200 L/h. B: 1200/4=300 L/h. Drain: -1200/12 = -100 L/h. Net = 400 L/h. Time = 1200/400 = 3 hours.\n\nShow steps.\n\nProbably also fraction method\n"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 254.21,
+          "prefill_tok_s": 708.076,
+          "decode_ms": 4090.3,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 62.587,
+          "first100_ms": 1295.953,
+          "first100_tok_s": 77.163,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+          "preview": "TEXT  to=self<|message|>Write short essay explaining to general reader why city might choose replace street parking with protected bike lanes, covering costs, benefits, objections local shop owners usually raise.\n\nWe need produce essay. No policy issues.<|eom|><|start|>assistant to=user<|message|>When a city announces it will remove street parking to build a protected bike lane, the reaction is of"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 2961.17,
+          "prefill_tok_s": 691.619,
+          "decode_ms": 45.46,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 87.989,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 6195.02,
+          "prefill_tok_s": 661.176,
+          "decode_ms": 51.58,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 77.549,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=balanced mtp=0 spec=dflash2(k=6) | VRAM=16.09 GiB | 10.30s",
+        "[Muse] DFlash-2 steps=63 guessed=433 kept=192 prefix=55,44,36,23,8,5,4,3,3,3,2,2,2,1,1 tree_steps=63 tree_branch_hits=16",
+        "[Muse] DFlash-2 steps=41 guessed=392 kept=214 prefix=40,34,27,23,18,14,11,9,8,8,7,5,4,3,3 tree_steps=41 tree_branch_hits=7",
+        "[Muse] DFlash-2 steps=89 guessed=644 kept=166 prefix=71,45,22,8,6,4,2,1,1,1,1,1,1,1,1 tree_steps=88 tree_branch_hits=27",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T07:00:15Z",
+      "oracle_match": {
+        "code": true,
+        "math": true,
+        "prose": true
+      }
+    },
+    "df2_speed": {
+      "label": "df2_speed",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "49cac9ab771555674d6cd32ac6e42d4d2e703303fe1d82abbe136ee97b64e8f2",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "speed",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=15 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=speed topk=0 delta=0.00",
+      "load_s": 11.337,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 119.751,
+      "first100_mean_tok_s": 164.875,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 224.79,
+          "prefill_tok_s": 836.336,
+          "decode_ms": 2263.28,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 113.11,
+          "first100_ms": 889.461,
+          "first100_tok_s": 112.428,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+          "preview": "TEXT  to=self<|message|>Write Python function parses ISO-8601 date string without using datetime module, validates month and day ranges including leap years, returns (year, month, day) tuple. Include docstrings and unit tests.\n\nProvide code.<|eom|><|start|>assistant to=user<|message|>```python\n\"\"\"\nISO-8601 Date Parser\n====================\n\nParses a strict ISO-8601 calendar date string of the form:"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 224.49,
+          "prefill_tok_s": 908.726,
+          "decode_ms": 1464.89,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 174.757,
+          "first100_ms": 354.997,
+          "first100_tok_s": 281.692,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+          "preview": "TEXT  to=self<|message|>A tank holds 1200 litres. Pipe A fills in 6 hours, pipe B fills in 4 hours, drain empties in 12 hours. If all three opened at once on empty tank, how long until full? Show every step.\n\nCompute rates: A: 1200/6=200 L/h. B: 1200/4=300 L/h. Drain: -1200/12 = -100 L/h. Net = 400 L/h. Time = 1200/400 = 3 hours.\n\nShow steps.\n\nProbably also fraction method\n"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 198.29,
+          "prefill_tok_s": 907.761,
+          "decode_ms": 3586.15,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 71.386,
+          "first100_ms": 994.972,
+          "first100_tok_s": 100.505,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30",
+          "preview": "TEXT  to=self<|message|>Write short essay explaining to general reader why city might choose replace street parking with protected bike lanes, covering costs, benefits, objections local shop owners usually raise.\n\nWe need produce essay. No policy issues.<|eom|><|start|>assistant to=user<|message|>When a city announces it will remove street parking to build a protected bike lane, the reaction is of"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 2309.76,
+          "prefill_tok_s": 886.672,
+          "decode_ms": 44.24,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 90.416,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 4882.63,
+          "prefill_tok_s": 838.892,
+          "decode_ms": 49.3,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 81.136,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=speed topk=0 delta=0.00 mtp=0 spec=dflash2(k=15) | VRAM=16.09 GiB | 10.26s",
+        "[Muse] DFlash-2 steps=47 guessed=685 kept=208 prefix=39,35,26,23,19,13,10,8,8,7,6,6,3,3,2 tree_steps=47 tree_branch_hits=9",
+        "[Muse] DFlash-2 steps=33 guessed=487 kept=222 prefix=31,25,21,20,18,17,15,13,12,12,9,8,8,7,6 tree_steps=33 tree_branch_hits=7",
+        "[Muse] DFlash-2 steps=82 guessed=1187 kept=173 prefix=67,44,22,13,8,6,3,2,2,1,1,1,1,1,1 tree_steps=81 tree_branch_hits=29",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T07:00:43Z",
+      "oracle_match": {
+        "code": true,
+        "math": true,
+        "prose": true
+      }
+    }
+  },
+  "engine_sha256": "49cac9ab771555674d6cd32ac6e42d4d2e703303fe1d82abbe136ee97b64e8f2"
+}
