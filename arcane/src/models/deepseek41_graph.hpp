@@ -1582,8 +1582,13 @@ class DeepSeek41Graph final : public ModelGraph {
     // One-shot, from that step to the next attention(): rk.attn holds the INT8 rows of next_qkv_i8_m_ rows of rk.cur.
     bool next_qkv_i8_ready_ = false;
     int next_qkv_i8_m_ = 0, next_qkv_i8_il_ = -1;
+    // Wave-29C: a block that must do its own attention mix and collapse does both in one pass over the streams, with those
+    // INT8 rows (try_norm_mix). cur keeps its bits; pre / post / comb move by rounding, as in hc_fast_, which it needs.
+    bool hc_entry_fast_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_HC_ENTRY_FAST");
     // Wave-29A: wide steps commit the compressed rows of all slots in three launches (deepseek41_commit_fast.hpp); equal bits.
     bool commit_wide_fast_ = env_flag("B70_DSV41_COMMIT_WIDE_FAST", true);
+    // Wave-29C: comp_kv and comp_gate in one launch that reads the FP32 weights once (try_commit_kv); not the same bits.
+    bool commit_kv_dpas_fast_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_COMMIT_KV_DPAS_FAST");
     // Wave-29B: a wide step sends the new source-20 rows of all slots to the mirror ranks in one exchange; equal bits.
     bool mirror_wide_fast_ = env_flag("B70_DSV41_MIRROR_WIDE_FAST", true);
     // Wave-29B: the 64-thread wide MLA stores the new ring row itself; equal bits, needs mla_wide_h64_.
@@ -4241,7 +4246,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
-                     "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d\n",
+                     "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
+                     "commit_kv_dpas_fast=%d hc_entry_fast=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4313,7 +4319,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(commit_wide_fast_),
                      int(hc_qkv_i8_fuse_ && use_hc_fast(17) && (use_q8p_int8(17) || use_q6k5k_int8(17))),
                      int(mirror_wide_fast_), int(q8p_wk_v2_ && use_q8p_int8(17)),
-                     int(use_mla_fast() && mla_direct_ && mla_wide_h64_ && mla_fuse_ring_));
+                     int(use_mla_fast() && mla_direct_ && mla_wide_h64_ && mla_fuse_ring_),
+                     int(use_commit_kv_fast()), int(use_hc_entry_fast(17)));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4675,6 +4682,35 @@ private:
 #else
         return hc_fast_ && M >= int(dsv41_hc_fast::kMinM) && M <= int(dsv41_hc_fast::kMaxM) && balanced_mode_ &&
                fast_hc_ && hc_dpas_mix_ && hc_fuse_post_collapse_ && !offload_any() && verify_rows_ == 0 &&
+               !verify_tree_active_ && !verify_mode_on();
+#endif
+    }
+    // Wave-29C: the attention mix and collapse of a block whose streams are up to date. rk.q as in try_hc_fast.
+    bool try_hc_entry_fast(sycl::queue& q, const Block& b, Rank& rk, int M) {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M;
+        return false;
+#else
+        if (!use_hc_entry_fast(M)) return false;
+        dsv41_q8p_int8::Rows r{};
+        if (can_prequant_qkv(q, b, rk, M)) r = dsv41_q8p_int8::rows_at(rk.attn, M, dsv41_graph_detail::kEmbd);
+        if (!dsv41_hc_fast::try_norm_mix(q, rk.streams, rk.pre_prev, b.attn_norm, rk.cur, b.hc_attn_fn, b.hc_attn_scale,
+                                         b.hc_attn_base, rk.pre_a, rk.post_a, rk.comb_a, rk.q,
+                                         size_t(max_chunk) * dsv41_graph_detail::kQDim, uint32_t(M), rms_eps, hc_eps,
+                                         hc_iters, r.x, r.scale))
+            return false;
+        next_qkv_i8_ready_ = r.x != nullptr;
+        next_qkv_i8_m_ = r.x ? M : 0;
+        next_qkv_i8_il_ = r.x ? b.il : -1;
+        return true;
+#endif
+    }
+    bool use_hc_entry_fast(int M) const noexcept { return hc_entry_fast_ && use_hc_fast(M); }
+    bool use_commit_kv_fast() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        return false;
+#else
+        return commit_kv_dpas_fast_ && balanced_mode_ && f32_dpas_ && !offload_any() && verify_rows_ == 0 &&
                !verify_tree_active_ && !verify_mode_on();
 #endif
     }
@@ -5714,13 +5750,22 @@ private:
         Rank& rk = ranks[size_t(b.owner)];
         const bool f32_dpas = balanced_mode_ && f32_dpas_;
         const bool f32_dpas_slm = f32_dpas_slm_;
-        dsv41_attn::matmul_f32_f32acc(q, b.comp_kv, rk.cur, rk.state_kv, M, kHeadDim, kEmbd, nullptr, fast_f32_matmul_,
-                                      fast_f32_gemm_, f32_dpas, f32_dpas_slm);
+        bool kv_done = false;
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        static_assert(dsv41_commit_fast::kKvK == kEmbd && dsv41_commit_fast::kDim == kHeadDim);
+        kv_done = use_commit_kv_fast() &&
+                  dsv41_commit_fast::try_commit_kv(q, b.comp_kv, b.ratio > 1 ? b.comp_gate : nullptr, rk.cur, rk.state_kv,
+                                                   b.ratio > 1 ? rk.state_gate : nullptr, M);
+#endif
+        if (!kv_done)
+            dsv41_attn::matmul_f32_f32acc(q, b.comp_kv, rk.cur, rk.state_kv, M, kHeadDim, kEmbd, nullptr, fast_f32_matmul_,
+                                          fast_f32_gemm_, f32_dpas, f32_dpas_slm);
         // Ratio 1 pools one row per block, so llama's zero-filled gate never changes a value: Track A takes no gate.
         const float* gate = nullptr;
         if (b.ratio > 1) {
-            dsv41_attn::matmul_f32_f32acc(q, b.comp_gate, rk.cur, rk.state_gate, M, kHeadDim, kEmbd, nullptr,
-                                          fast_f32_matmul_, fast_f32_gemm_, f32_dpas, f32_dpas_slm);
+            if (!kv_done)
+                dsv41_attn::matmul_f32_f32acc(q, b.comp_gate, rk.cur, rk.state_gate, M, kHeadDim, kEmbd, nullptr,
+                                              fast_f32_matmul_, fast_f32_gemm_, f32_dpas, f32_dpas_slm);
             gate = rk.state_gate;
         }
         if (verify_rows_ > 0 && b.ratio == 2) {
@@ -7918,11 +7963,13 @@ private:
         }
         // Attention sublayer: own mix, collapse with the lagged pre (identity at block 0), post with own post / C.
         const bool hc_single_pass = balanced_mode_ && fast_hc_ && hc_dpas_mix_;
-        if (!std::exchange(attn_mixed, false))
+        const bool mixed = std::exchange(attn_mixed, false);
+        const bool entry_done = !mixed && !attn_collapsed && try_hc_entry_fast(q, b, rk, M);
+        if (!mixed && !entry_done)
             dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, rk.pre_a,
                                                    rk.post_a, rk.comb_a, m, dsv41_hc::D, hc_eps, hc_iters, fast_hc_,
                                                    hc_single_pass);
-        if (!attn_collapsed) {
+        if (!attn_collapsed && !entry_done) {
             dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_prev, b.attn_norm, rk.cur, m,
                                                        dsv41_hc::D, rms_eps, fast_hc_);
         }
@@ -9344,8 +9391,13 @@ public:
         if (dense_int8 && qkv_norm_rope_fuse_ && qa_norm_i8_fuse_) k.quality_mode |= (1 << 16);
         // Wave-28Y: bit 17. Another expert placement moves the last bits of Balanced output.
         if (ep_place_auto_active_ && balanced_mode_) k.quality_mode |= (1 << 17);
-        // Wave-29B: bit 18, another K split of the Q8_0_P kernels. Never set while dsv41_q8p_int8::kWkV2 is false.
-        if (dense_int8 && q8p_int8_xmx_ && q8p_wk_v2_) k.quality_mode |= (1 << 18);
+        // Wave-29C: bits 18 and 19. Bit 18 was reserved for dsv41_q8p_int8::kWkV2; a build that turns it on needs a new bit.
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        static_assert(!dsv41_q8p_int8::kWkV2, "HostCacheKey bit 18 belongs to commit_kv_dpas_fast");
+        if (balanced_mode_ && f32_dpas_ && commit_kv_dpas_fast_ && !offload_any()) k.quality_mode |= (1 << 18);
+        if (balanced_mode_ && hc_entry_fast_ && hc_fast_ && fast_hc_ && hc_dpas_mix_ && hc_fuse_post_collapse_ && !offload_any())
+            k.quality_mode |= (1 << 19);
+#endif
         if (k.has_mtp && moe_v2_ && moe_v3_) k.quality_mode |= (1 << 12);
         if (k.has_mtp && moe_v2_ && moe_v3_ && moe_v4_) k.quality_mode |= (1 << 13);
         return k;

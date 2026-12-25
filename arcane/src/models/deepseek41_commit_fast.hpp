@@ -15,6 +15,10 @@
 // Wave-29B: the copy of the new source-20 rows to the mirror ranks. The loop made three synchronous copies per slot; here
 // the owner packs the rows [n, 640], one exchange moves them, and every mirror scatters them (plan_source20_wide below).
 // B70_DSV41_MIRROR_WIDE_FAST=0 restores that loop.
+//
+// Wave-29C: the compressor matmuls themselves (comp_kv, and comp_gate with it at ratio 2) in one launch that reads the
+// FP32 weights once (CommitKvKernel at the end). Balanced only, BMG only; not the same bits (relL2 2.2e-6
+// against FP64 with the BF16-valued weights of the model, as the shipped DPAS kernel). B70_DSV41_COMMIT_KV_DPAS_FAST=0 restores matmul_f32_f32acc.
 #ifndef B70_SHARED_HOST_ONLY
 #include "xe2_dsv41_wide_attn.hpp"
 
@@ -25,6 +29,11 @@
 #include <cstdint>
 #include <cstring>
 #include <utility>
+#if !defined(B70_XE_LPG)
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#endif
 
 namespace b70::dsv41_commit_fast {
 
@@ -303,6 +312,167 @@ inline void launch_source20_rows(sycl::queue& q, const Source20Plan& plan, sycl:
     std::copy_n(plan.rows, kSlots, k.rows);
     q.parallel_for(sycl::nd_range<1>{size_t(plan.n) * Kernel::kItems, size_t(Kernel::kItems)}, k);
 }
+
+#if !defined(B70_XE_LPG)
+// Wave-29C. Y = X * W^T for one or two FP32 matrices W [512, 5120] at once. The shipped kernel gives a thread few output
+// columns and all of K, and below 33 rows it reads every weight once per 8 rows. Here a thread owns up to 32 rows, 16 * CB
+// columns and 1 / S of K, so a weight is read once per row group and the narrow output still fills the card. Weights
+// and activations are split into two BF16 parts in registers (three products, the small ones in their own accumulator, as
+// in MatmulF32DpasSlmBalancedKernel); only the S partial sums meet in SLM.
+//
+// RT x RB * 8 rows and CT x CB * 16 columns per group. Ahead: how many 8-wide K steps the weight prefetch leads.
+template <int RT_, int RB_, int CT_, int CB_, int S_, int Ahead_ = 4>
+struct KvConfig {
+    static constexpr int RT = RT_, RB = RB_, CT = CT_, CB = CB_, S = S_, Ahead = Ahead_;
+    static constexpr int threads = RT * CT * S, rows = RT * RB * 8, cols = CT * CB * 16;
+    static constexpr int lines = RB * CB * 8;                  // output rows x column tiles of one thread
+    static constexpr uint32_t part = uint32_t(lines) * 64;     // bytes of one partial sum
+    static constexpr uint32_t slm = uint32_t(threads) * part;
+    static_assert(threads <= 64 && slm <= 128 * 1024 && S > 1);
+};
+
+inline constexpr int kKvK = 5120;
+
+template <class C>
+struct CommitKvKernel {
+    using bf = sycl::ext::oneapi::bfloat16;
+    const float* W[2];
+    const float* X;
+    float* Y[2];
+    uint32_t M;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        constexpr int RB = C::RB, CB = C::CB, S = C::S;
+        constexpr auto kL1 = es::cache_hint::cached;
+        es::slm_init<C::slm>();
+        const uint32_t tid = it.get_local_id(1), s = tid % S, rt = tid / S % C::RT, ct = tid / S / C::RT;
+        const uint32_t m = uint32_t(it.get_group(0)) * C::rows + rt * RB * 8;
+        const uint32_t col = uint32_t(it.get_group(1)) * C::cols + ct * CB * 16, n = col % kDim;
+        const float* const w0 = col < uint32_t(kDim) ? W[0] : W[1];
+        float* const y0 = col < uint32_t(kDim) ? Y[0] : Y[1];
+        constexpr uint32_t pitch = kKvK * sizeof(float) - 1, seg = kKvK / S;
+        const uint32_t k0 = s * seg;
+        if (m < M) {
+            es::simd<float, 128 * RB * CB> hi = 0.0f, lo = 0.0f;
+#pragma unroll 1
+            for (uint32_t k = k0; k < k0 + seg; k += 16) {
+                if (C::Ahead && k + C::Ahead * 8 < k0 + seg)
+#pragma unroll
+                    for (int c = 0; c < CB; ++c)
+                        esx::lsc_prefetch_2d<float, 16, 16, 1, kL1, kL1>(w0, pitch, kDim - 1, pitch,
+                                                                         int(k + C::Ahead * 8), int(n + c * 16));
+                // VNNI pairs: dword (k / 2) * 16 + column.
+                es::simd<bf, 256 * CB> wh, wl;
+#pragma unroll
+                for (int c = 0; c < CB; ++c)
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) {
+                        const es::simd<float, 128> w = esx::lsc_load_2d<float, 8, 16, 1, true, false, kL1, kL1>(
+                            w0, pitch, kDim - 1, pitch, int(k + t * 8), int(n + c * 16));
+                        es::simd<bf, 128> a(w), b(w - es::simd<float, 128>(a));
+#pragma unroll
+                        for (int d = 0; d < 8; ++d) {
+                            const int p = c * 256 + t * 128 + d / 2 * 32 + d % 2;
+                            wh.template select<16, 2>(p) = a.template select<16, 1>(d * 16);
+                            wl.template select<16, 2>(p) = b.template select<16, 1>(d * 16);
+                        }
+                    }
+#pragma unroll
+                for (int r = 0; r < RB; ++r) {
+                    // Rows at or beyond M are outside the surface and read as zero.
+                    const es::simd<float, 128> x = esx::lsc_load_2d<float, 16, 8, 1, false, false, kL1, kL1>(
+                        X, pitch, M - 1, pitch, int(k), int(m + r * 8));
+                    const es::simd<bf, 128> xh(x), xl(x - es::simd<float, 128>(xh));
+#pragma unroll
+                    for (int c = 0; c < CB; ++c) {
+                        const int at_ = (r * CB + c) * 128;
+                        const es::simd<bf, 256> h = wh.template select<256, 1>(c * 256), l = wl.template select<256, 1>(c * 256);
+                        es::simd<float, 128> u = hi.template select<128, 1>(at_), v = lo.template select<128, 1>(at_);
+                        u = xmx::dpas<8, 8, float>(u, h, xh);
+                        v = xmx::dpas<8, 8, float>(v, h, xl);
+                        v = xmx::dpas<8, 8, float>(v, l, xh);
+                        hi.template select<128, 1>(at_) = u;
+                        lo.template select<128, 1>(at_) = v;
+                    }
+                }
+            }
+            hi += lo;
+#pragma unroll
+            for (int j = 0; j < RB * CB; ++j)
+                es::slm_block_store<float, 128>(tid * C::part + j * 512, hi.template select<128, 1>(j * 128));
+        }
+        es::barrier();
+        // The S threads of a tile share its lines of 16 columns.
+#pragma unroll 1
+        for (uint32_t j = s; j < uint32_t(C::lines); j += S) {
+            const uint32_t tile = j / 8, row = m + tile / CB * 8 + j % 8;
+            if (row >= M) continue;
+            const uint32_t src = (tid - s) * C::part + j * 64;
+            es::simd<float, 16> sum = es::slm_block_load<float, 16>(src);
+#pragma unroll
+            for (int t = 1; t < S; ++t) sum += es::slm_block_load<float, 16>(src + t * C::part);
+            es::block_store<float, 16>(y0 + size_t(row) * kDim + n + tile % CB * 16, sum, es::properties{es::alignment<64>});
+        }
+    }
+};
+
+// x [M, 5120], w_* [512, 5120], y_* [M, 512]. w_gate and y_gate: both, or neither for ratio 1.
+inline bool commit_kv_ok(const sycl::queue& q, const float* w_kv, const float* w_gate, const float* x, const float* y_kv,
+                         const float* y_gate, int M) {
+    if (M < 1 || !q.is_in_order() || !w_gate != !y_gate) return false;
+    Ranges io;
+    const auto add = [&](const float* p, size_t count, bool write) {
+        if (reinterpret_cast<uintptr_t>(p) % 64) io.ok = false;
+        else io.add(p, count, sizeof(float), write);
+    };
+    constexpr size_t kW = size_t(kDim) * kKvK;
+    add(w_kv, kW, false);
+    add(x, size_t(M) * kKvK, false);
+    add(y_kv, size_t(M) * kDim, true);
+    if (w_gate) {
+        add(w_gate, kW, false);
+        add(y_gate, size_t(M) * kDim, true);
+    }
+    return io.disjoint();
+}
+
+template <class C>
+[[nodiscard]] inline bool launch_commit_kv(sycl::queue& q, const float* w_kv, const float* w_gate, const float* x, float* y_kv,
+                                           float* y_gate, int M) {
+    static_assert(kKvK % (16 * C::S) == 0 && kDim % C::cols == 0);
+    if (!commit_kv_ok(q, w_kv, w_gate, x, y_kv, y_gate, M)) return false;
+    const auto dev = q.get_device();
+    if (dev.get_info<sycl::info::device::local_mem_size>() < C::slm ||
+        dev.get_info<sycl::info::device::max_work_group_size>() < size_t(C::threads))
+        return false;
+    const size_t mg = (size_t(M) + C::rows - 1) / C::rows, ng = size_t(w_gate ? 2 : 1) * kDim / C::cols;
+    q.parallel_for(sycl::nd_range<2>{{mg, ng * C::threads}, {1, size_t(C::threads)}},
+                   CommitKvKernel<C>{{w_kv, w_gate}, x, {y_kv, y_gate}, uint32_t(M)});
+    return true;
+}
+
+// Card 4 sweep, cold DRAM, against matmul_f32_f32acc: kv + gate 2.3x at 16 rows, 3.5-3.8x at 17 .. 32, 2.7x at 64, 2.2x at 128,
+// 1.35x at 512; kv alone 1.9x, 3.1-3.4x, 2.2x, 1.8x, 1.3x. Only S moves the bits, so a row has the same ones at 16 .. 64 rows.
+inline constexpr int kKvMinM = 16, kKvMaxM = 512;
+
+// y_kv = x * w_kv^T and, with w_gate, y_gate = x * w_gate^T. False: nothing was submitted.
+[[nodiscard]] inline bool try_commit_kv(sycl::queue& q, const float* w_kv, const float* w_gate, const float* x, float* y_kv,
+                                        float* y_gate, int M) {
+    if (M < kKvMinM || M > kKvMaxM) return false;
+    const auto go = [&]<class C>(C) { return launch_commit_kv<C>(q, w_kv, w_gate, x, y_kv, y_gate, M); };
+    if (M <= 32) return go(KvConfig<2, 2, 1, 1, 16>{});
+    if (M <= (w_gate ? 64 : 128)) return go(KvConfig<2, 4, 1, 1, 16>{});
+    if (w_gate) return go(KvConfig<4, 4, 1, 1, 8>{});
+    return go(KvConfig<2, 4, 4, 1, 8>{});
+}
+#endif // !B70_XE_LPG
 
 } // namespace b70::dsv41_commit_fast
 #endif

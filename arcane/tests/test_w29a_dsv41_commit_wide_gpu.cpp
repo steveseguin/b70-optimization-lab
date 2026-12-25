@@ -71,8 +71,10 @@ struct Rig {
         const float bad[6] = {INFINITY, NAN, -INFINITY, 3e38f, 1e-40f, -0.0f};
         q.memset(kv + 1 * D, 0, D * 4);
         q.parallel_for(sycl::range<1>(D), [k = kv](sycl::id<1> i) { k[4 * D + i] *= 1e-39f; k[7 * D + i] *= 1e37f; });
-        q.memcpy(kv + 9 * D + 77, bad, 24); q.memcpy(kv + 12 * D + 500, bad + 1, 4); q.memcpy(kv + 15 * D + 3, bad + 3, 12);
-        q.memcpy(gate + 18 * D + 5, bad, 24);
+        q.memcpy(kv + 9 * D + 77, bad, 24).wait();
+        q.memcpy(kv + 12 * D + 500, bad + 1, 4).wait();
+        q.memcpy(kv + 15 * D + 3, bad + 3, 12).wait();
+        q.memcpy(gate + 18 * D + 5, bad, 24).wait();
         q.parallel_for(sycl::range<1>(D), [g = gate](sycl::id<1> i) { g[21 * D + i] *= 1e3f; });
         q.wait();
     }

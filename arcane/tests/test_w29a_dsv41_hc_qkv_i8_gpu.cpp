@@ -142,8 +142,11 @@ void gate(sycl::queue& q) {
         f[1 * D + i] = 0.f; f[6 * D + i] *= 1e-39f; f[8 * D + i] *= 1e18f;
         for (int k = 0; k < 4; ++k) { s[(1 * 4 + k) * D + i] = 0.f; s[(6 * 4 + k) * D + i] *= 1e-39f; }
     });
-    q.memcpy(t.f + 3 * D + 70, bad + 1, 4); q.memcpy(t.f + 5 * D + 5119, bad, 4); q.memcpy(t.f + 10 * D + 33, bad + 2, 4);
-    q.memcpy(t.f + 12 * D + 4000, bad + 3, 4); q.memcpy(t.f + 16 * D + 1, bad + 1, 4);
+    q.memcpy(t.f + 3 * D + 70, bad + 1, 4).wait();
+    q.memcpy(t.f + 5 * D + 5119, bad, 4).wait();
+    q.memcpy(t.f + 10 * D + 33, bad + 2, 4).wait();
+    q.memcpy(t.f + 12 * D + 4000, bad + 3, 4).wait();
+    q.memcpy(t.f + 16 * D + 1, bad + 1, 4).wait();
     q.wait();
     for (int M : Ms) check(t.parity(M), name("special", M));
     // Norm weights that push cur itself to the edges of the rounding rules: below 1e-30, subnormal, beyond 65504, Inf,

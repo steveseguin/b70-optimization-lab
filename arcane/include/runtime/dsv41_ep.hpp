@@ -1810,11 +1810,16 @@ using EpWire = std::conditional_t<HalfWire, sycl::half, float>;
 
 template <bool Vec4, class Wire>
 [[gnu::always_inline]] inline auto load_ep_hit(const Wire* p, size_t i) {
-    using WireValue = std::conditional_t<Vec4, sycl::vec<Wire, 4>, Wire>;
-    const WireValue v = reinterpret_cast<const WireValue*>(p)[i];
-    if constexpr (std::is_same_v<Wire, float>) return v;
-    else if constexpr (Vec4) return v.template convert<float>();
-    else return static_cast<float>(v);
+    if constexpr (Vec4) {
+        sycl::vec<Wire, 4> v;
+        std::memcpy(&v, p + i * 4u, sizeof(v));
+        if constexpr (std::is_same_v<Wire, float>) return v;
+        else return v.template convert<float>();
+    } else {
+        const Wire v = p[i];
+        if constexpr (std::is_same_v<Wire, float>) return v;
+        else return static_cast<float>(v);
+    }
 }
 }  // namespace detail
 
@@ -1848,22 +1853,29 @@ struct EpHcPostCollapse : dsv41_hc::detail::Properties {
         V y = load(0);
 #pragma unroll
         for (int k = 1; k < kTopK; ++k) y = y + load(k);
-        y = y + reinterpret_cast<const V*>(shexp)[i];
+        V sv;
+        std::memcpy(&sv, shexp + i * 4u, sizeof(sv));
+        y = y + sv;
 
         // All four residuals must be read before the first in-place store.
-        V* x = reinterpret_cast<V*>(streams) + m * 4 * stride + d;
-        const V x0 = x[0], x1 = x[stride], x2 = x[2 * stride], x3 = x[3 * stride];
+        float* x = streams + (m * 4 * stride + d) * 4u;
+        const size_t st4 = stride * 4u;
+        V x0, x1, x2, x3;
+        std::memcpy(&x0, x, sizeof(V));
+        std::memcpy(&x1, x + st4, sizeof(V));
+        std::memcpy(&x2, x + 2u * st4, sizeof(V));
+        std::memcpy(&x3, x + 3u * st4, sizeof(V));
         const float* c = comb + m * 16;
         V h;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const V r = c[j] * x0 + c[4 + j] * x1 + c[8 + j] * x2 + c[12 + j] * x3;
             const V o = post[m * 4 + j] * y + r;
-            x[j * stride] = o;
+            std::memcpy(x + size_t(j) * st4, &o, sizeof(V));
             if (j == 0) h = pre[m * 4] * o;
             else h = h + pre[m * 4 + j] * o;
         }
-        reinterpret_cast<V*>(cur)[i] = h;
+        std::memcpy(cur + i * 4u, &h, sizeof(V));
     }
 };
 
@@ -1953,9 +1965,20 @@ struct Dsv41EpDirectCombineKernel {
         Value acc = load(base);
         #pragma unroll
         for (int k = 1; k < TopK; ++k) acc = acc + load(base + k);
-        if constexpr (HasShexp) acc = acc + reinterpret_cast<const Value*>(shexp)[i];
-        else acc = acc + Value(0.0f);
-        reinterpret_cast<Value*>(out)[i] = acc;
+        if constexpr (Vec4) {
+            if constexpr (HasShexp) {
+                Value sv;
+                std::memcpy(&sv, shexp + i * 4u, sizeof(sv));
+                acc = acc + sv;
+            } else {
+                acc = acc + Value(0.0f);
+            }
+            std::memcpy(out + i * 4u, &acc, sizeof(acc));
+        } else {
+            if constexpr (HasShexp) acc = acc + shexp[i];
+            else acc = acc + 0.0f;
+            out[i] = acc;
+        }
     }
 };
 
@@ -2052,9 +2075,20 @@ struct Dsv41EpDirectCombinePtrKernel {
         Value acc = load(base);
         #pragma unroll
         for (int k = 1; k < TopK; ++k) acc = acc + load(base + k);
-        if constexpr (HasShexp) acc = acc + reinterpret_cast<const Value*>(shexp)[i];
-        else acc = acc + Value(0.0f);
-        reinterpret_cast<Value*>(out)[i] = acc;
+        if constexpr (Vec4) {
+            if constexpr (HasShexp) {
+                Value sv;
+                std::memcpy(&sv, shexp + i * 4u, sizeof(sv));
+                acc = acc + sv;
+            } else {
+                acc = acc + Value(0.0f);
+            }
+            std::memcpy(out + i * 4u, &acc, sizeof(acc));
+        } else {
+            if constexpr (HasShexp) acc = acc + shexp[i];
+            else acc = acc + 0.0f;
+            out[i] = acc;
+        }
     }
 };
 
@@ -2307,9 +2341,11 @@ struct Dsv41BuildGpuRoutePlanKernel {
         const size_t total = static_cast<size_t>(M) * static_cast<size_t>(D);
         if (vec4_x) {
             const size_t n4 = total >> 2;
-            const auto* src4 = reinterpret_cast<const sycl::float4*>(owner_norm_x_src);
-            auto* dst4 = reinterpret_cast<sycl::float4*>(own_norm_x_dst);
-            for (size_t i = static_cast<size_t>(tid); i < n4; i += kBuildWg) dst4[i] = src4[i];
+            for (size_t i = static_cast<size_t>(tid); i < n4; i += kBuildWg) {
+                sycl::float4 v;
+                std::memcpy(&v, owner_norm_x_src + i * 4u, sizeof(v));
+                std::memcpy(own_norm_x_dst + i * 4u, &v, sizeof(v));
+            }
         } else {
             for (size_t i = static_cast<size_t>(tid); i < total; i += kBuildWg) {
                 own_norm_x_dst[i] = owner_norm_x_src[i];
@@ -2530,9 +2566,13 @@ struct Dsv41WaitAndPullSpanKernel {
         if ((count_elems & 3u) == 0u && ((reinterpret_cast<uintptr_t>(peer_owner_norm_x + first_elem) & 15u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(own_norm_x + first_elem) & 15u) == 0u)) {
             const size_t n4 = count_elems >> 2;
-            const auto* src4 = reinterpret_cast<const sycl::float4*>(peer_owner_norm_x + first_elem);
-            auto* dst4 = reinterpret_cast<sycl::float4*>(own_norm_x + first_elem);
-            for (size_t i = static_cast<size_t>(tid); i < n4; i += kBuildWg) dst4[i] = src4[i];
+            const float* src = peer_owner_norm_x + first_elem;
+            float* dst = own_norm_x + first_elem;
+            for (size_t i = static_cast<size_t>(tid); i < n4; i += kBuildWg) {
+                sycl::float4 v;
+                std::memcpy(&v, src + i * 4u, sizeof(v));
+                std::memcpy(dst + i * 4u, &v, sizeof(v));
+            }
         } else {
             const float* src = peer_owner_norm_x + first_elem;
             float* dst = own_norm_x + first_elem;
@@ -2663,14 +2703,21 @@ struct Dsv41EpGpuDirectCombineKernel {
                 const uint16_t e = owner_plan->slot_map.get(slot_idx);
                 const float* pr = rank_ptr(int(e & 7u));
                 const size_t h = size_t(e >> 3);
-                return reinterpret_cast<const sycl::float4*>(pr)[h * st + d];
+                sycl::float4 v;
+                std::memcpy(&v, pr + (h * st + d) * 4u, sizeof(v));
+                return v;
             };
             sycl::float4 acc = load4(base);
             #pragma unroll
             for (int k = 1; k < TopK; ++k) acc = acc + load4(base + k);
-            if constexpr (HasShexp) acc = acc + reinterpret_cast<const sycl::float4*>(shexp)[i];
-            else acc = acc + sycl::float4(0.0f);
-            reinterpret_cast<sycl::float4*>(out)[i] = acc;
+            if constexpr (HasShexp) {
+                sycl::float4 sv;
+                std::memcpy(&sv, shexp + i * 4u, sizeof(sv));
+                acc = acc + sv;
+            } else {
+                acc = acc + sycl::float4(0.0f);
+            }
+            std::memcpy(out + i * 4u, &acc, sizeof(acc));
         } else {
             const auto load1 = [&](int slot_idx) -> float {
                 const uint16_t e = owner_plan->slot_map.get(slot_idx);
@@ -2703,13 +2750,14 @@ struct Dsv41EpPackXHalfKernel {
     void operator()(sycl::nd_item<1> it) const {
         const size_t idx = it.get_global_linear_id() * 4u;
         if (idx >= n_elems) return;
-        const auto v = *reinterpret_cast<const sycl::float4*>(x + idx);
+        sycl::float4 v;
+        std::memcpy(&v, x + idx, sizeof(v));
         sycl::vec<sycl::half, 4> h;
         h[0] = static_cast<sycl::half>(sycl::fmin(sycl::fmax(v[0], -65504.0f), 65504.0f));
         h[1] = static_cast<sycl::half>(sycl::fmin(sycl::fmax(v[1], -65504.0f), 65504.0f));
         h[2] = static_cast<sycl::half>(sycl::fmin(sycl::fmax(v[2], -65504.0f), 65504.0f));
         h[3] = static_cast<sycl::half>(sycl::fmin(sycl::fmax(v[3], -65504.0f), 65504.0f));
-        *reinterpret_cast<sycl::vec<sycl::half, 4>*>(x_hf + idx) = h;
+        std::memcpy(x_hf + idx, &h, sizeof(h));
     }
 };
 
@@ -3597,12 +3645,14 @@ private:
             if (peer_ok_[r][owner_rank]) {
                 detail::ensure_ep6_export(qo, exported, fp16_x_pull, own(owner_rank) + x_off, owner_norm_x_dev, nb);
             } else if (nb_x > stage_bytes_) {
-                // Complete oversized transfers and drain any prior pageable upload on q(r) before staged copy.
+                // Complete oversized transfers and drain producer + any prior pageable upload before staged copy (NEO 26.44).
+                qo.wait_and_throw();
                 q(r).wait_and_throw();
                 const void* src_ptr = fp16_x_pull ? static_cast<const void*>(own(owner_rank) + x_off)
                                                   : static_cast<const void*>(owner_norm_x_dev);
                 copy_staged(owner_rank, r, src_ptr, remote_x(r), nb_x);
             } else if (!staged) {
+                qo.wait_and_throw();   // NEO 26.44: drain pack event before staged pageable D2H readback
                 const void* src_ptr = fp16_x_pull ? static_cast<const void*>(own(owner_rank) + x_off)
                                                   : static_cast<const void*>(owner_norm_x_dev);
                 qo.memcpy(host_x, src_ptr, nb_x);
@@ -5037,6 +5087,7 @@ private:
             }
         }
         if (staged) {
+            if (!p2p && !local) q(src).wait_and_throw();   // NEO 26.44: drain producer before first staged D2H readback
             uint8_t* h = stage(src);
             for (size_t off = 0; off < bytes; off += stage_bytes_) {
                 const size_t n = std::min(stage_bytes_, bytes - off);

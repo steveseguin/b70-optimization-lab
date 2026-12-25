@@ -20,6 +20,10 @@
 // Wave-29A: launch 2 can also leave the INT8 rows of cur that dsv41_q8p_int8::QuantKernel<FromRows<float>> would make, bit
 // for bit, so the dual QKV of the next block needs no quantization launch. Card 4, HC step + dual QKV, cold DRAM:
 // Q8_0_P 1.05-1.11x and Q6_K 1.00-1.07x at 17 .. 128 rows. B70_DSV41_HC_QKV_I8_FUSE=0 turns that off.
+//
+// Wave-29C: try_norm_mix, the same step without the combine, for a block whose predecessor could not run it (first block of
+// a rank, Engram, DSpark tap): launch_dsv41_hc_mix_sinkhorn(streams, ..) + launch_dsv41_hc_collapse_rmsnorm(streams, ..). The
+// streams are only read. cur keeps its bits, pre / post / comb move as above. B70_DSV41_HC_ENTRY_FAST=0 restores them.
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include "xe2_dsv41_hc.hpp"
 #include <sycl/ext/intel/esimd.hpp>
@@ -37,6 +41,7 @@ inline constexpr uint32_t D = hc::D, S = hc::S, D_FLAT = hc::D_FLAT, OUT = hc::M
 inline constexpr uint32_t PART = 32;       // floats per partial record: 24 dots, the sum of squares, 7 unused
 inline constexpr uint32_t kMinM = 13, kMaxM = 159;
 
+// f, post and comb are not read, and the streams not written, by SliceKernel<false>.
 struct Args {
     const float *f, *post, *comb, *pre_next, *norm_w, *fn;
     float *streams, *cur, *part;
@@ -60,16 +65,18 @@ ESIMD_INLINE es::simd<float, N> rounded(es::simd<float, N> v, uint32_t zero) {
 }
 
 // Rows [m0, m0 + R), columns [d0, d0 + nd). Writes the updated streams, h into cur, and one partial record per row at
-// part + ((m0 + r) * slices + slice) * PART.
-template <int R>
+// part + ((m0 + r) * slices + slice) * PART. Without Combine the streams are up to date already: h and the dots only.
+template <int R, bool Combine = true>
 ESIMD_INLINE void combine_and_project(const Args& a, uint32_t m0, uint32_t d0, uint32_t nd, uint32_t slice,
                                       uint32_t slices) {
     es::simd<float, R * 16> c;
     es::simd<float, R * 4> pj, p;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-        c.template select<16, 1>(r * 16) = es::block_load<float, 16>(a.comb + size_t(m0 + r) * 16, kA4);
-        pj.template select<4, 1>(r * 4) = es::block_load<float, 4>(a.post + size_t(m0 + r) * 4, kA4);
+        if constexpr (Combine) {
+            c.template select<16, 1>(r * 16) = es::block_load<float, 16>(a.comb + size_t(m0 + r) * 16, kA4);
+            pj.template select<4, 1>(r * 4) = es::block_load<float, 4>(a.post + size_t(m0 + r) * 4, kA4);
+        }
         p.template select<4, 1>(r * 4) = es::block_load<float, 4>(a.pre_next + size_t(m0 + r) * 4, kA4);
     }
     es::simd<float, S * R * PART> acc = 0.0f;
@@ -82,27 +89,33 @@ ESIMD_INLINE void combine_and_project(const Args& a, uint32_t m0, uint32_t d0, u
 #pragma unroll
             for (int s = 0; s < int(S); ++s)
                 x.template select<16, 1>((s * R + r) * 16) = es::block_load<float, 16>(row + s * D, kA64);
-            y.template select<16, 1>(r * 16) = es::block_load<float, 16>(a.f + size_t(m0 + r) * D + d, kA64);
+            if constexpr (Combine)
+                y.template select<16, 1>(r * 16) = es::block_load<float, 16>(a.f + size_t(m0 + r) * D + d, kA64);
         }
         es::simd<float, S * R * 16> o;
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const es::simd<float, 16> yr = y.template select<16, 1>(r * 16);
             es::simd<float, 16> h;
 #pragma unroll
             for (int j = 0; j < int(S); ++j) {
-                es::simd<float, 16> t;
+                es::simd<float, 16> v;
+                if constexpr (Combine) {
+                    es::simd<float, 16> t;
 #pragma unroll
-                for (int s = 0; s < int(S); ++s) {
-                    const es::simd<float, 16> xs = x.template select<16, 1>((s * R + r) * 16);
-                    const es::simd<float, 1> cs = c.template select<1, 1>(r * 16 + s * 4 + j);
-                    const es::simd<float, 16> v = rounded<16>(xs * cs[0], a.zero);
-                    if (s == 0) t = v;
-                    else t = t + v;
+                    for (int s = 0; s < int(S); ++s) {
+                        const es::simd<float, 16> xs = x.template select<16, 1>((s * R + r) * 16);
+                        const es::simd<float, 1> cs = c.template select<1, 1>(r * 16 + s * 4 + j);
+                        const es::simd<float, 16> u = rounded<16>(xs * cs[0], a.zero);
+                        if (s == 0) t = u;
+                        else t = t + u;
+                    }
+                    const es::simd<float, 16> yr = y.template select<16, 1>(r * 16);
+                    v = rounded<16>(yr * float(pj[r * 4 + j]), a.zero) + t;
+                    es::block_store<float, 16>(a.streams + size_t(m0 + r) * D_FLAT + j * D + d, v, kA64);
+                } else {
+                    v = x.template select<16, 1>((j * R + r) * 16);
                 }
-                const es::simd<float, 16> v = rounded<16>(yr * float(pj[r * 4 + j]), a.zero) + t;
                 o.template select<16, 1>((j * R + r) * 16) = v;
-                es::block_store<float, 16>(a.streams + size_t(m0 + r) * D_FLAT + j * D + d, v, kA64);
                 const es::simd<float, 16> w = rounded<16>(v * float(p[r * 4 + j]), a.zero);
                 if (j == 0) h = w;
                 else h = h + w;
@@ -144,6 +157,7 @@ ESIMD_INLINE void combine_and_project(const Args& a, uint32_t m0, uint32_t d0, u
     }
 }
 
+template <bool Combine = true>
 struct SliceKernel : EsimdProps {
     static constexpr uint32_t R = 4;
     Args a;
@@ -151,9 +165,9 @@ struct SliceKernel : EsimdProps {
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         const uint32_t m0 = uint32_t(it.get_global_id(0)) * R, slice = uint32_t(it.get_global_id(1)), nd = D / slices;
-        if (m0 + R <= a.M) combine_and_project<R>(a, m0, slice * nd, nd, slice, slices);
+        if (m0 + R <= a.M) combine_and_project<R, Combine>(a, m0, slice * nd, nd, slice, slices);
         else
-            for (uint32_t m = m0; m < a.M; ++m) combine_and_project<1>(a, m, slice * nd, nd, slice, slices);
+            for (uint32_t m = m0; m < a.M; ++m) combine_and_project<1, Combine>(a, m, slice * nd, nd, slice, slices);
     }
 };
 
@@ -303,6 +317,29 @@ constexpr bool i8_rows_win(uint32_t M) { return M >= 17 && M <= 128; }
 constexpr uint32_t slices_for(uint32_t M) { return M <= 32 ? 160 : 64; }
 constexpr size_t scratch_floats(uint32_t M) { return size_t(M) * slices_for(M) * PART; }
 
+// The two launches, on arguments that the callers below have checked.
+template <bool Combine>
+inline void launch_step(sycl::queue& q, const Args& a, const MixOut& out, float rms_eps, int8_t* i8_x, float* i8_s) {
+    using Kernel = SliceKernel<Combine>;
+    const uint32_t M = a.M, slices = slices_for(M);
+    // The threads of a group own the same slice of different rows, so its w_fn columns come from L1.
+    size_t rows = (size_t(M) + Kernel::R - 1) / Kernel::R;
+    const size_t local = rows < 16 ? rows : 16;
+    rows = (rows + local - 1) / local * local;
+    q.parallel_for(sycl::nd_range<2>{{rows, slices}, {local, 1}}, Kernel{{}, a, slices});
+    q.submit([&](sycl::handler& h) {
+        const sycl::nd_range<1> range{size_t(M) * hc::detail::WG, hc::detail::WG};
+        hc::detail::Partials slm(SliceNormMix<>::kSlm, h);
+        if (i8_x) {
+            sycl::local_accessor<uint8_t, 1> row_bytes(D, h);
+            sycl::local_accessor<uint32_t, 1> top_slm(SliceNormMix<true>::SG, h);
+            h.parallel_for(range, SliceNormMix<true>{{}, {i8_x, i8_s, M, row_bytes, top_slm}, a.part, a.norm_w, a.cur, rms_eps, slices, out, slm});
+        } else {
+            h.parallel_for(range, SliceNormMix<>{{}, {}, a.part, a.norm_w, a.cur, rms_eps, slices, out, slm});
+        }
+    });
+}
+
 // f: [M, D] (attn_out or moe_out). streams: [M, 4, D], updated in place. post / comb / pre_next: the inputs of the
 // combine and the collapse. fn / scale / base: the mix weights of the NEXT sublayer, whose coefficients go to out_pre /
 // out_post / out_comb. scratch: scratch_floats(M) floats whose contents may be lost. i8_x [M, D] and i8_s [pad32(M)], both
@@ -328,25 +365,36 @@ inline bool try_combine_norm_mix(sycl::queue& q, const float* f, float* streams,
                                        {f, nd}, {cur, nd}, {post, nc}, {comb, nc * S}, {pre_next, nc}, {norm_w, D},
                                        {fn, size_t(OUT) * D_FLAT}, {scale, 3}, {base, OUT}, {out_pre, nc}, {out_post, nc},
                                        {out_comb, nc * S}, {scratch, scratch_floats(M)}});
-    const uint32_t slices = slices_for(M);
-    const Args a{f, post, comb, pre_next, norm_w, fn, streams, cur, scratch, M, 0u};
-    // The threads of a group own the same slice of different rows, so its w_fn columns come from L1.
-    size_t rows = (size_t(M) + SliceKernel::R - 1) / SliceKernel::R;
-    const size_t local = rows < 16 ? rows : 16;
-    rows = (rows + local - 1) / local * local;
-    q.parallel_for(sycl::nd_range<2>{{rows, slices}, {local, 1}}, SliceKernel{{}, a, slices});
-    q.submit([&](sycl::handler& h) {
-        const sycl::nd_range<1> range{size_t(M) * hc::detail::WG, hc::detail::WG};
-        const MixOut out{scale, base, out_pre, out_post, out_comb, hc_eps, iters};
-        hc::detail::Partials slm(SliceNormMix<>::kSlm, h);
-        if (i8_x) {
-            sycl::local_accessor<uint8_t, 1> row_bytes(D, h);
-            sycl::local_accessor<uint32_t, 1> top_slm(SliceNormMix<true>::SG, h);
-            h.parallel_for(range, SliceNormMix<true>{{}, {i8_x, i8_s, M, row_bytes, top_slm}, scratch, norm_w, cur, rms_eps, slices, out, slm});
-        } else {
-            h.parallel_for(range, SliceNormMix<>{{}, {}, scratch, norm_w, cur, rms_eps, slices, out, slm});
-        }
-    });
+    launch_step<true>(q, Args{f, post, comb, pre_next, norm_w, fn, streams, cur, scratch, M, 0u},
+                      MixOut{scale, base, out_pre, out_post, out_comb, hc_eps, iters}, rms_eps, i8_x, i8_s);
+    return true;
+}
+
+// Wave-29C. The step above without its combine: streams [M, 4, D] is only read. pre_prev collapses it into cur, and its own
+// mix goes to out_pre / out_post / out_comb. pre_prev and out_pre must be different buffers. The rest as above.
+inline bool try_norm_mix(sycl::queue& q, const float* streams, const float* pre_prev, const float* norm_w, float* cur,
+                         const float* fn, const float* scale, const float* base, float* out_pre, float* out_post,
+                         float* out_comb, float* scratch, size_t scratch_len, uint32_t M, float rms_eps, float hc_eps,
+                         int iters, int8_t* i8_x = nullptr, float* i8_s = nullptr) {
+    if (M < kMinM || M > kMaxM || !q.is_in_order() || scratch_len < scratch_floats(M)) return false;
+    for (const void* p : {(const void*)streams, (const void*)cur, (const void*)fn, (const void*)scratch})
+        if (!p || reinterpret_cast<uintptr_t>(p) % 64) return false;
+    if (!i8_x != !i8_s) throw std::invalid_argument("DSV41 HC: INT8 rows need both buffers");
+    if ((reinterpret_cast<uintptr_t>(i8_x) | reinterpret_cast<uintptr_t>(i8_s)) % 64) return false;
+    hc::detail::validate_rms_eps(rms_eps);
+    hc::detail::validate_sinkhorn_params(hc_eps, iters);
+    const size_t nd = size_t(M) * D, nc = size_t(M) * S;
+    hc::detail::validate_disjoint({{streams, nd * S}, {cur, nd}, {pre_prev, nc}, {norm_w, D}, {fn, size_t(OUT) * D_FLAT},
+                                   {scale, 3}, {base, OUT}, {out_pre, nc}, {out_post, nc}, {out_comb, nc * S},
+                                   {scratch, scratch_floats(M)}});
+    if (i8_x)
+        hc::detail::validate_disjoint({{reinterpret_cast<const float*>(i8_x), nd / 4}, {i8_s, pad32(M)}, {streams, nd * S},
+                                       {cur, nd}, {pre_prev, nc}, {norm_w, D}, {fn, size_t(OUT) * D_FLAT}, {scale, 3},
+                                       {base, OUT}, {out_pre, nc}, {out_post, nc}, {out_comb, nc * S},
+                                       {scratch, scratch_floats(M)}});
+    // SliceKernel<false> never writes the streams.
+    launch_step<false>(q, Args{nullptr, nullptr, nullptr, pre_prev, norm_w, fn, const_cast<float*>(streams), cur, scratch, M, 0u},
+                       MixOut{scale, base, out_pre, out_post, out_comb, hc_eps, iters}, rms_eps, i8_x, i8_s);
     return true;
 }
 
