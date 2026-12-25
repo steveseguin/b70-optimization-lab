@@ -1,0 +1,1230 @@
+{
+  "wave": "Muse-1x Wave-1C",
+  "title": "Native Xe2 ESIMD HD=128 FA2 Prefill (hwg8-bk16-grf128) + 16:1 GQA KV-Sharing Single-Pass Decode/Tree + df2_draft B70_PROF Sub-Timers",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 GiB VRAM, card 0)",
+  "tu": "muse_tu.o",
+  "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5416,
+    "spills": 19,
+    "new_or_changed": [],
+    "baseline_sha256": "ddc36bc1b28793d5eca74f4b7137e993c3162d4f86f11c1823767176d053ea2e"
+  },
+  "audits": {
+    "carbon_pro_838bb544": "GO (0 P0, 0 P1, 1 P2, 7 P3) \u2014 all folded",
+    "codex_astra_6_3_high": "FIX-FIRST (0 P0, 2 P1, 4 P2, 2 P3) \u2014 all folded"
+  },
+  "standalone_card0_test": {
+    "command": "arcane/tests/test_muse_1x_w1c_attn_gpu.cpp",
+    "full_suite_task553": "GPU_MUSE_W1C PASS checks=67370 failures=0 (3,888/3,888 bit-exact 0-ULP decode, 0 spills default FA2/GQA16, TOTAL_NEW_GPU_FAULTS=0)",
+    "final_memcpy_task559": "GPU_MUSE_W1C PASS checks=63496 failures=0 (3,888/3,888 bit-exact 0-ULP decode, std::memcpy + __builtin_assume_aligned)",
+    "fa2_p2048_swa2048_ms_52l": {
+      "baseline_xmx_ext": 40.392,
+      "hwg8_bk16_grf128": 8.986,
+      "speedup": 4.49,
+      "tflops": 24.87
+    },
+    "gqa16_ms_52l": {
+      "M4_pos220_tree": {
+        "baseline": 2.474,
+        "serial_0ulp": 1.579,
+        "wide": 0.869
+      },
+      "M16_pos220_linear": {
+        "baseline": 4.348,
+        "serial_0ulp": 1.857,
+        "wide": 1.644
+      },
+      "M16_pos220_tree": {
+        "baseline": 2.598,
+        "serial_0ulp": 1.814,
+        "wide": 1.632
+      },
+      "M16_pos2048_tree": {
+        "baseline": 15.686,
+        "serial_0ulp": 14.549,
+        "wide": 12.046
+      },
+      "M3_pos2048_tree": {
+        "baseline": 4.401,
+        "serial_0ulp": 3.757,
+        "wide": 2.806
+      }
+    }
+  },
+  "o_mode_round_trip": {
+    "init_0": "9f9e10d08d93",
+    "mode_1": "9f9e10d08d93",
+    "mode_0_after_1": "9f9e10d08d93",
+    "mode_2": "badbe3d04ceb",
+    "mode_0_after_2": "9f9e10d08d93",
+    "note": "Exact round-trip match init_0 == mode_0_after_1 == mode_0_after_2 (inline probe used raw PROMPTS[code] vs bench_muse_1x chat template; bench_muse_1x df2_ll_on matched 3/3 Wave-1A golden oracle SHA-256 exactly)",
+    "chat_speed_sanity": "17*23 = 391 (PASS)",
+    "faults": 0
+  },
+  "env_flags": {
+    "B70_MUSE_FA2_128": "auto|1|0 (default on in Balanced/Speed, off in Lossless, FP16 KV only)",
+    "B70_MUSE_GQA16_DECODE": "auto|1|0 (default on; 0-ULP Serial in Lossless, Wide single-pass in Balanced/Speed)"
+  },
+  "oracle_sha256": {
+    "code": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+    "math": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+    "prose": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+  },
+  "total_new_gpu_faults": 0,
+  "vram_gib": 16.09,
+  "prof_wave1c_spd": {
+    "code_g64_step_ms": 55.977,
+    "code_g64_target_attn_ms": 2.45,
+    "code_g64_df2_draft_ms": 21.632,
+    "code_g64_df2_attn_ms": 8.982,
+    "code_g64_df2_conv_proj_ms": 8.116,
+    "code_g64_df2_host_submit_ms": 21.599,
+    "code_g64_df2_host_wait_ms": 0.006,
+    "code_g256_step_ms": 43.142,
+    "code_g256_target_attn_ms": 2.557,
+    "code_g256_df2_draft_ms": 8.345,
+    "code_g256_df2_ffn_ms": 2.206,
+    "code_g256_df2_conv_proj_ms": 2.088,
+    "code_g256_df2_attn_ms": 1.605,
+    "code_g256_df2_head_ms": 1.344,
+    "p2048_chunk_ms": 112.898,
+    "p2048_target_attn_ms": 9.68
+  },
+  "arms": {
+    "plain_ll_off": {
+      "label": "df2_ll_off",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": null,
+      "spec": 0,
+      "mode": "lossless",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [
+        "B70_MUSE_FA2_128=0",
+        "B70_MUSE_GQA16_DECODE=0"
+      ],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=lossless",
+      "load_s": 10.244,
+      "vram_gib": 14.31,
+      "decode_mean_tok_s": 32.354,
+      "first100_mean_tok_s": 32.319,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 273.75,
+          "prefill_tok_s": 686.758,
+          "decode_ms": 7962.73,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.15,
+          "first100_ms": 3142.934,
+          "first100_tok_s": 31.817,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 282.17,
+          "prefill_tok_s": 722.968,
+          "decode_ms": 7885.42,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.465,
+          "first100_ms": 3069.028,
+          "first100_tok_s": 32.584,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 252.6,
+          "prefill_tok_s": 712.589,
+          "decode_ms": 7889.5,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 32.448,
+          "first100_ms": 3071.721,
+          "first100_tok_s": 32.555,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 2934.57,
+          "prefill_tok_s": 697.888,
+          "decode_ms": 96.79,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 41.327,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 6138.77,
+          "prefill_tok_s": 667.235,
+          "decode_ms": 98.89,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 40.449,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:52:59Z"
+    },
+    "plain_ll_on": {
+      "label": "plain_ll",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": null,
+      "spec": 0,
+      "mode": "lossless",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=lossless",
+      "load_s": 10.274,
+      "vram_gib": 14.31,
+      "decode_mean_tok_s": 33.737,
+      "first100_mean_tok_s": 33.919,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 273.23,
+          "prefill_tok_s": 688.065,
+          "decode_ms": 7583.04,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 33.76,
+          "first100_ms": 2944.117,
+          "first100_tok_s": 33.966,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 280.52,
+          "prefill_tok_s": 727.221,
+          "decode_ms": 7590.98,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 33.724,
+          "first100_ms": 2950.565,
+          "first100_tok_s": 33.892,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 251.71,
+          "prefill_tok_s": 715.109,
+          "decode_ms": 7590.2,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 33.728,
+          "first100_ms": 2949.899,
+          "first100_tok_s": 33.899,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 2903.62,
+          "prefill_tok_s": 705.326,
+          "decode_ms": 93.36,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 42.845,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 6074.27,
+          "prefill_tok_s": 674.32,
+          "decode_ms": 94.8,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 42.194,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:52:14Z"
+    },
+    "df2_ll_spec3_off": {
+      "label": "df2_ll_off",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 3,
+      "mode": "lossless",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [
+        "B70_MUSE_FA2_128=0",
+        "B70_MUSE_GQA16_DECODE=0"
+      ],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=3 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=lossless",
+      "load_s": 11.695,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 55.125,
+      "first100_mean_tok_s": 58.483,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 284.4,
+          "prefill_tok_s": 661.041,
+          "decode_ms": 4535.98,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 56.438,
+          "first100_ms": 1801.73,
+          "first100_tok_s": 55.502,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 302.03,
+          "prefill_tok_s": 675.43,
+          "decode_ms": 3952.04,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 64.777,
+          "first100_ms": 1400.477,
+          "first100_tok_s": 71.404,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 275.39,
+          "prefill_tok_s": 653.619,
+          "decode_ms": 5797.17,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 44.159,
+          "first100_ms": 2059.967,
+          "first100_tok_s": 48.544,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 3187.67,
+          "prefill_tok_s": 642.476,
+          "decode_ms": 79.35,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 50.41,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 6367.18,
+          "prefill_tok_s": 643.299,
+          "decode_ms": 79.78,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 50.138,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=lossless mtp=0 spec=dflash2(k=3) | VRAM=16.09 GiB | 10.62s",
+        "[Muse] DFlash-2 steps=86 guessed=255 kept=169 prefix=69,55,45,0,0,0,0",
+        "[Muse] DFlash-2 steps=77 guessed=230 kept=178 prefix=68,60,50,0,0,0,0",
+        "[Muse] DFlash-2 steps=113 guessed=339 kept=142 prefix=72,45,25,0,0,0,0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:54:39Z"
+    },
+    "df2_ll_spec3_on": {
+      "label": "df2_ll_on",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 3,
+      "mode": "lossless",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=3 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=lossless",
+      "load_s": 11.682,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 56.537,
+      "first100_mean_tok_s": 60.424,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 284.77,
+          "prefill_tok_s": 660.182,
+          "decode_ms": 4377.54,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 58.48,
+          "first100_ms": 1689.122,
+          "first100_tok_s": 59.202,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 303.01,
+          "prefill_tok_s": 673.245,
+          "decode_ms": 3876.6,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 66.037,
+          "first100_ms": 1377.057,
+          "first100_tok_s": 72.619,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 276.23,
+          "prefill_tok_s": 651.631,
+          "decode_ms": 5677.17,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 45.093,
+          "first100_ms": 2022.211,
+          "first100_tok_s": 49.451,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 3177.31,
+          "prefill_tok_s": 644.57,
+          "decode_ms": 78.45,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 50.988,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 6370.47,
+          "prefill_tok_s": 642.967,
+          "decode_ms": 78.95,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 50.665,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=lossless mtp=0 spec=dflash2(k=3) | VRAM=16.09 GiB | 10.60s",
+        "[Muse] DFlash-2 steps=86 guessed=255 kept=169 prefix=69,55,45,0,0,0,0",
+        "[Muse] DFlash-2 steps=77 guessed=230 kept=178 prefix=68,60,50,0,0,0,0",
+        "[Muse] DFlash-2 steps=113 guessed=339 kept=142 prefix=72,45,25,0,0,0,0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:55:17Z"
+    },
+    "df2_bal_spec3_off": {
+      "label": "df2_bal_off",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 3,
+      "mode": "balanced",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [
+        "B70_MUSE_FA2_128=0",
+        "B70_MUSE_GQA16_DECODE=0"
+      ],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=3 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+      "load_s": 11.689,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 78.345,
+      "first100_mean_tok_s": 79.699,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 145.85,
+          "prefill_tok_s": 1288.996,
+          "decode_ms": 3250.03,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 78.769,
+          "first100_ms": 1365.644,
+          "first100_tok_s": 73.226,
+          "sha256": "87fe9284f94529c2e212a4c27ece9c2d1a72a19632e83c9d51699579aa252b59"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 124.36,
+          "prefill_tok_s": 1640.399,
+          "decode_ms": 2714.89,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 94.295,
+          "first100_ms": 1021.371,
+          "first100_tok_s": 97.908,
+          "sha256": "816113bf312709d17fc03de95f1d9041aaef5a5750dc2c486820a2e419b53c95"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 113.39,
+          "prefill_tok_s": 1587.442,
+          "decode_ms": 4130.93,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 61.972,
+          "first100_ms": 1471.402,
+          "first100_tok_s": 67.962,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1406.27,
+          "prefill_tok_s": 1456.335,
+          "decode_ms": 42.62,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 93.853,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 3073.61,
+          "prefill_tok_s": 1332.635,
+          "decode_ms": 42.85,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 93.349,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=balanced mtp=0 spec=dflash2(k=3) | VRAM=16.09 GiB | 10.61s",
+        "[Muse] DFlash-2 steps=81 guessed=242 kept=174 prefix=69,61,44,0,0,0,0 tree_steps=81 tree_branch_hits=1",
+        "[Muse] DFlash-2 steps=72 guessed=216 kept=183 prefix=69,59,55,0,0,0,0 tree_steps=72 tree_branch_hits=2",
+        "[Muse] DFlash-2 steps=110 guessed=327 kept=145 prefix=80,45,20,0,0,0,0 tree_steps=109 tree_branch_hits=13",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:55:45Z"
+    },
+    "df2_bal_spec3_on": {
+      "label": "df2_bal_on",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 3,
+      "mode": "balanced",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=3 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+      "load_s": 11.548,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 79.16,
+      "first100_mean_tok_s": 85.492,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 137.86,
+          "prefill_tok_s": 1363.702,
+          "decode_ms": 3221.21,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 79.473,
+          "first100_ms": 1233.814,
+          "first100_tok_s": 81.05,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+          "preview": "TEXT  to=self<|message|>Write Python function parses ISO-8601 date string without using datetime module, validates month and day ranges including leap years, returns (year, month, day) tuple. Include docstrings and unit tests.\n\nProvide code.<|eom|><|start|>assistant to=user<|message|>```python\n\"\"\"\nISO-8601 Date Parser\n====================\n\nParses a strict ISO-8601 calendar date string of the form:"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 125.77,
+          "prefill_tok_s": 1622.008,
+          "decode_ms": 2753.28,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 92.98,
+          "first100_ms": 976.062,
+          "first100_tok_s": 102.452,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+          "preview": "TEXT  to=self<|message|>A tank holds 1200 litres. Pipe A fills in 6 hours, pipe B fills in 4 hours, drain empties in 12 hours. If all three opened at once on empty tank, how long until full? Show every step.\n\nCompute rates: A: 1200/6=200 L/h. B: 1200/4=300 L/h. Drain: -1200/12 = -100 L/h. Net = 400 L/h. Time = 1200/400 = 3 hours.\n\nShow steps.\n\nProbably also fraction method\n"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 113.05,
+          "prefill_tok_s": 1592.216,
+          "decode_ms": 3936.77,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 65.028,
+          "first100_ms": 1370.367,
+          "first100_tok_s": 72.973,
+          "sha256": "594d5f1a2529ae9a123592fa3c54fbe0e599a65ddcec630e3153f9b8a89cd369",
+          "preview": "TEXT  to=self<|message|>Write short essay explaining to general reader why city might choose replace street parking with protected bike lanes, covering costs, benefits, objections local shop owners usually raise.\n\nWe need produce essay. No policy issues.<|eom|><|start|>assistant to=user<|message|>When a city announces it will remove street parking to build a protected bike lane, the reaction is of"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1177.35,
+          "prefill_tok_s": 1739.5,
+          "decode_ms": 41.68,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 95.969,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 2447.62,
+          "prefill_tok_s": 1673.462,
+          "decode_ms": 40.06,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 99.85,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=balanced mtp=0 spec=dflash2(k=3) | VRAM=16.09 GiB | 10.46s",
+        "[Muse] DFlash-2 steps=86 guessed=255 kept=169 prefix=69,55,45,0,0,0,0 tree_steps=85 tree_branch_hits=1",
+        "[Muse] DFlash-2 steps=76 guessed=227 kept=179 prefix=69,61,49,0,0,0,0 tree_steps=76 tree_branch_hits=2",
+        "[Muse] DFlash-2 steps=109 guessed=324 kept=146 prefix=82,44,20,0,0,0,0 tree_steps=108 tree_branch_hits=14",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:56:12Z"
+    },
+    "df2_spd_spec3_off": {
+      "label": "df2_spd_off",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 3,
+      "mode": "speed",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [
+        "B70_MUSE_FA2_128=0",
+        "B70_MUSE_GQA16_DECODE=0"
+      ],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=3 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=speed topk=0 delta=0.00",
+      "load_s": 11.572,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 78.171,
+      "first100_mean_tok_s": 79.715,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 126.05,
+          "prefill_tok_s": 1491.472,
+          "decode_ms": 3137.19,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 81.602,
+          "first100_ms": 1362.005,
+          "first100_tok_s": 73.421,
+          "sha256": "197d5f2f399525180eaefcc45f33ff46952b620854fdbc56b9fe65d12e989a64"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 98.3,
+          "prefill_tok_s": 2075.28,
+          "decode_ms": 2757.72,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 92.83,
+          "first100_ms": 1021.846,
+          "first100_tok_s": 97.862,
+          "sha256": "7ceca87da58daf5e0e9464f21d6df3b9743c79da274e2a6cfafd1e3779ac551b"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 96.76,
+          "prefill_tok_s": 1860.273,
+          "decode_ms": 4261.02,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 60.08,
+          "first100_ms": 1473.549,
+          "first100_tok_s": 67.863,
+          "sha256": "4ae13857ab52019288ef82167ec43e48d17070ef56c31d0d3dab6bb82a8e41e2"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1168.97,
+          "prefill_tok_s": 1751.97,
+          "decode_ms": 41.52,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 96.339,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 2622.64,
+          "prefill_tok_s": 1561.785,
+          "decode_ms": 41.02,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 97.513,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "18656fba6e152b4f20ea62617945f9f0f58783272ecda66280df06d37bfd35bb"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=speed topk=0 delta=0.00 mtp=0 spec=dflash2(k=3) | VRAM=16.09 GiB | 10.49s",
+        "[Muse] DFlash-2 steps=78 guessed=234 kept=177 prefix=70,61,46,0,0,0,0 tree_steps=78 tree_branch_hits=3",
+        "[Muse] DFlash-2 steps=73 guessed=219 kept=182 prefix=68,59,55,0,0,0,0 tree_steps=73 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=113 guessed=339 kept=142 prefix=82,40,20,0,0,0,0 tree_steps=113 tree_branch_hits=19",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:56:39Z"
+    },
+    "df2_spd_spec3_on": {
+      "label": "df2_spd_on",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 3,
+      "mode": "speed",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=3 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=speed topk=0 delta=0.00",
+      "load_s": 11.524,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 78.759,
+      "first100_mean_tok_s": 85.414,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 118.7,
+          "prefill_tok_s": 1583.825,
+          "decode_ms": 3053.41,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 83.841,
+          "first100_ms": 1206.14,
+          "first100_tok_s": 82.909,
+          "sha256": "40c7447af43c588cee58dc56d33fb575ff525b9c78db55729f18fb751a8ca3df",
+          "preview": "TEXT  to=self<|message|>Write Python function parses ISO-8601 date string without using datetime module, validates month and day ranges including leap years, returns (year, month, day) tuple. Include docstrings and unit tests.\n\nProvide code.<|eom|><|start|>assistant to=user<|message|>```python\n\"\"\"\nISO-8601 Date Parser\n====================\n\nParses a strict ISO-8601 calendar date string of the form:"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 100.47,
+          "prefill_tok_s": 2030.457,
+          "decode_ms": 2722.56,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 94.029,
+          "first100_ms": 976.888,
+          "first100_tok_s": 102.366,
+          "sha256": "ee9b46cec8bd5e1eece2bc4eeb5b2f051920d116a4905c2c43455a7d88dc09a7",
+          "preview": "TEXT  to=self<|message|>A tank holds 1200 litres. Pipe A fills in 6 hours, pipe B fills in 4 hours, drain empties in 12 hours. If all three opened at once on empty tank, how long until full? Show every step.\n\nCompute rates: A: 1200/6=200 L/h. B: 1200/4=300 L/h. Drain: -1200/12 = -100 L/h. Net = 400 L/h. Time = 1200/400 = 3 hours.\n\nShow every step.\n\nProbably fractions method\n"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 99.33,
+          "prefill_tok_s": 1812.141,
+          "decode_ms": 4383.1,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 58.406,
+          "first100_ms": 1409.096,
+          "first100_tok_s": 70.967,
+          "sha256": "d9e89d7d8a767fe61df8e5702bcacdfdb84a9c30540e6d23ad274c126d366806",
+          "preview": "TEXT  to=self<|message|>Write short essay explaining to general reader why city might choose replace street parking with protected bike lanes, covering costs, benefits, objections local shop owners usually raise.\n\nWe need produce essay. No policy issues.<|eom|><|start|>assistant to=user<|message|>When a city announces it will remove street parking to build a protected bike lane, the reaction is of"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 905.03,
+          "prefill_tok_s": 2262.908,
+          "decode_ms": 40.84,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 97.943,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 1880.19,
+          "prefill_tok_s": 2178.503,
+          "decode_ms": 39.62,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 100.959,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=speed topk=0 delta=0.00 mtp=0 spec=dflash2(k=3) | VRAM=16.09 GiB | 10.45s",
+        "[Muse] DFlash-2 steps=81 guessed=240 kept=174 prefix=69,61,44,0,0,0,0 tree_steps=80 tree_branch_hits=4",
+        "[Muse] DFlash-2 steps=75 guessed=225 kept=180 prefix=70,62,48,0,0,0,0 tree_steps=75 tree_branch_hits=2",
+        "[Muse] DFlash-2 steps=121 guessed=359 kept=134 prefix=73,39,22,0,0,0,0 tree_steps=120 tree_branch_hits=10",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:57:06Z"
+    },
+    "df2_bal_auto_off": {
+      "label": "df2_bal_off",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "balanced",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [
+        "B70_MUSE_FA2_128=0",
+        "B70_MUSE_GQA16_DECODE=0"
+      ],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=6 mtp_adaptive=1 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+      "load_s": 11.658,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 113.471,
+      "first100_mean_tok_s": 151.557,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 147.56,
+          "prefill_tok_s": 1274.058,
+          "decode_ms": 2528.23,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 101.257,
+          "first100_ms": 891.819,
+          "first100_tok_s": 112.13,
+          "sha256": "87fe9284f94529c2e212a4c27ece9c2d1a72a19632e83c9d51699579aa252b59"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 124.99,
+          "prefill_tok_s": 1632.131,
+          "decode_ms": 1563.04,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 163.783,
+          "first100_ms": 405.317,
+          "first100_tok_s": 246.72,
+          "sha256": "816113bf312709d17fc03de95f1d9041aaef5a5750dc2c486820a2e419b53c95"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 113.95,
+          "prefill_tok_s": 1579.64,
+          "decode_ms": 3396.46,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 75.373,
+          "first100_ms": 1043.621,
+          "first100_tok_s": 95.82,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1405.08,
+          "prefill_tok_s": 1457.568,
+          "decode_ms": 42.72,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 93.633,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 3075.28,
+          "prefill_tok_s": 1331.911,
+          "decode_ms": 42.82,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 93.414,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=balanced mtp=0 spec=dflash2(k=6) | VRAM=16.09 GiB | 10.57s",
+        "[Muse] DFlash-2 steps=61 guessed=419 kept=194 prefix=53,45,38,22,10,5,4,3,3,3,3,2,1,1,1 tree_steps=61 tree_branch_hits=13",
+        "[Muse] DFlash-2 steps=40 guessed=366 kept=215 prefix=35,32,28,25,20,14,10,9,8,8,7,6,5,4,4 tree_steps=40 tree_branch_hits=7",
+        "[Muse] DFlash-2 steps=89 guessed=645 kept=166 prefix=69,46,23,8,6,4,2,1,1,1,1,1,1,1,1 tree_steps=88 tree_branch_hits=25",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:57:40Z"
+    },
+    "df2_bal_auto_on": {
+      "label": "df2_bal_on",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "balanced",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=6 mtp_adaptive=1 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+      "load_s": 11.515,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 120.727,
+      "first100_mean_tok_s": 161.122,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 136.99,
+          "prefill_tok_s": 1372.363,
+          "decode_ms": 2190.69,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 116.858,
+          "first100_ms": 789.904,
+          "first100_tok_s": 126.598,
+          "sha256": "197d5f2f399525180eaefcc45f33ff46952b620854fdbc56b9fe65d12e989a64",
+          "preview": "TEXT  to=self<|message|>Write Python function parses ISO-8601 date string without using datetime module, validates month and day ranges including leap years, returns (year, month, day) tuple. Include docstrings and unit tests.\n\nProvide code.<|eom|><|start|>assistant to=user<|message|>```python\n\"\"\"\nISO-8601 Date Parser\n====================\n\nParses a strict ISO-8601 calendar date string of the form:"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 128.3,
+          "prefill_tok_s": 1590.023,
+          "decode_ms": 1510.71,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 169.457,
+          "first100_ms": 388.315,
+          "first100_tok_s": 257.523,
+          "sha256": "157d97cfe953db4562859aa0dc6b352cf6e65632309763c4a3d5e53457b177f3",
+          "preview": "TEXT  to=self<|message|>A tank holds 1200 litres. Pipe A fills in 6 hours, pipe B fills in 4 hours, drain empties in 12 hours. If all three opened at once on empty tank, how long until full? Show every step.\n\nCompute rates: A: 1200/6=200 L/h. B: 1200/4=300 L/h. Drain: -1200/12 = -100 L/h. Net = 400 L/h. Time = 1200/400 = 3 hours.\n\nShow steps.\n\nProbably also fraction method\n"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 117.8,
+          "prefill_tok_s": 1528.014,
+          "decode_ms": 3374.38,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 75.866,
+          "first100_ms": 1007.597,
+          "first100_tok_s": 99.246,
+          "sha256": "64f344cdf1caedd18f4e508aeaa44b5180bbf01db0e25834de70483ebaab1de1",
+          "preview": "TEXT  to=self<|message|>Write short essay explaining to general reader why city might choose replace street parking with protected bike lanes, covering costs, benefits, objections local shop owners usually raise.\n\nWe need produce essay. No policy issues.<|eom|><|start|>assistant to=user<|message|>When a city announces it will remove street parking to build a protected bike lane, the reaction is of"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1174.68,
+          "prefill_tok_s": 1743.454,
+          "decode_ms": 41.69,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 95.946,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 2444.01,
+          "prefill_tok_s": 1675.934,
+          "decode_ms": 40.12,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 99.701,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=balanced mtp=0 spec=dflash2(k=6) | VRAM=16.09 GiB | 10.44s",
+        "[Muse] DFlash-2 steps=56 guessed=391 kept=199 prefix=50,46,39,24,14,5,4,3,3,3,3,2,1,1,1 tree_steps=55 tree_branch_hits=16",
+        "[Muse] DFlash-2 steps=40 guessed=376 kept=215 prefix=38,33,27,23,18,16,11,9,8,8,6,6,4,4,4 tree_steps=39 tree_branch_hits=8",
+        "[Muse] DFlash-2 steps=91 guessed=656 kept=164 prefix=72,44,23,6,5,4,2,1,1,1,1,1,1,1,1 tree_steps=90 tree_branch_hits=27",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:58:05Z"
+    },
+    "df2_spd_auto_off": {
+      "label": "df2_spd_off",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "speed",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [
+        "B70_MUSE_FA2_128=0",
+        "B70_MUSE_GQA16_DECODE=0"
+      ],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=15 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=speed topk=0 delta=0.00",
+      "load_s": 11.509,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 139.241,
+      "first100_mean_tok_s": 165.419,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 126.95,
+          "prefill_tok_s": 1480.898,
+          "decode_ms": 2003.33,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 127.787,
+          "first100_ms": 823.865,
+          "first100_tok_s": 121.379,
+          "sha256": "197d5f2f399525180eaefcc45f33ff46952b620854fdbc56b9fe65d12e989a64"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 98.17,
+          "prefill_tok_s": 2078.028,
+          "decode_ms": 1224.94,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 208.99,
+          "first100_ms": 370.875,
+          "first100_tok_s": 269.633,
+          "sha256": "7ceca87da58daf5e0e9464f21d6df3b9743c79da274e2a6cfafd1e3779ac551b"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 96.49,
+          "prefill_tok_s": 1865.478,
+          "decode_ms": 3162.55,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 80.947,
+          "first100_ms": 950.15,
+          "first100_tok_s": 105.246,
+          "sha256": "4ae13857ab52019288ef82167ec43e48d17070ef56c31d0d3dab6bb82a8e41e2"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1169.47,
+          "prefill_tok_s": 1751.221,
+          "decode_ms": 41.89,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 95.488,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 2618.4,
+          "prefill_tok_s": 1564.314,
+          "decode_ms": 41.12,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 97.276,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "18656fba6e152b4f20ea62617945f9f0f58783272ecda66280df06d37bfd35bb"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=speed topk=0 delta=0.00 mtp=0 spec=dflash2(k=15) | VRAM=16.09 GiB | 10.44s",
+        "[Muse] DFlash-2 steps=45 guessed=672 kept=210 prefix=41,39,29,22,17,12,9,9,8,8,6,4,2,2,2 tree_steps=45 tree_branch_hits=14",
+        "[Muse] DFlash-2 steps=30 guessed=438 kept=225 prefix=29,26,25,22,20,15,14,12,11,10,10,9,8,7,7 tree_steps=30 tree_branch_hits=6",
+        "[Muse] DFlash-2 steps=79 guessed=1153 kept=176 prefix=62,43,25,14,10,7,3,3,3,1,1,1,1,1,1 tree_steps=79 tree_branch_hits=30",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:58:28Z"
+    },
+    "df2_spd_auto_on": {
+      "label": "df2_spd_on",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "speed",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=15 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=speed topk=0 delta=0.00",
+      "load_s": 11.636,
+      "vram_gib": 16.09,
+      "decode_mean_tok_s": 140.381,
+      "first100_mean_tok_s": 187.225,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 118.35,
+          "prefill_tok_s": 1588.509,
+          "decode_ms": 1868.13,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 137.035,
+          "first100_ms": 696.449,
+          "first100_tok_s": 143.586,
+          "sha256": "04897607aa0f52d5f79f16c61c2890a206244479f372445336d8eb0a59b322af",
+          "preview": "TEXT  to=self<|message|>Write Python function parses ISO-8601 date string without using datetime module, validates month and day ranges including leap years, returns (year, month, day) tuple. Include docstrings and unit tests.\n\nProvide code.<|eom|><|start|>assistant to=user<|message|>```python\n\"\"\"\nISO-8601 Date Parser\n====================\n\nParses a basic ISO-8601 calendar date string of the form:\n"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 99.36,
+          "prefill_tok_s": 2053.14,
+          "decode_ms": 1250.47,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 204.723,
+          "first100_ms": 310.522,
+          "first100_tok_s": 322.038,
+          "sha256": "7d6e68c9150abd3d600f3e6bd61b18dfd35473dd2d3e630eae65bf94aafe668f",
+          "preview": "TEXT  to=self<|message|>A tank holds 1200 litres. Pipe A fills in 6 hours, pipe B fills in 4 hours, drain empties in 12 hours. If all three opened at once on empty tank, how long until full? Show every step.\n\nCompute rates: A: 1200/6=200 L/h. B: 1200/4=300 L/h. Drain: -1200/12 = -100 L/h. Net = 400 L/h. Time = 1200/400 = 3 hours.\n\nShow steps.\n\nProbably also fractions method\n"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 95.01,
+          "prefill_tok_s": 1894.537,
+          "decode_ms": 3224.75,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 79.386,
+          "first100_ms": 1041.116,
+          "first100_tok_s": 96.051,
+          "sha256": "57ad2b90a0d61cbd3da34a279f845a9bf7bf169beabd619ff597f9f66eeae10d",
+          "preview": "TEXT  to=self<|message|>Write short essay explaining to general reader why city might choose replace street parking with protected bike lanes, covering costs, benefits, objections local shop owners usually raise.\n\nWe need produce essay. No policy issues.<|eom|><|start|>assistant to=user<|message|>When a city announces it will remove street parking to build a protected bike lane, the reaction is of"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 908.87,
+          "prefill_tok_s": 2253.348,
+          "decode_ms": 40.59,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 98.546,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 1877.78,
+          "prefill_tok_s": 2181.299,
+          "decode_ms": 39.64,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 100.908,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=speed topk=0 delta=0.00 mtp=0 spec=dflash2(k=15) | VRAM=16.09 GiB | 10.57s",
+        "[Muse] DFlash-2 steps=45 guessed=654 kept=210 prefix=43,39,28,22,18,14,10,9,7,6,5,3,2,2,2 tree_steps=45 tree_branch_hits=20",
+        "[Muse] DFlash-2 steps=32 guessed=470 kept=223 prefix=31,27,22,19,18,17,14,12,11,10,9,9,9,8,7 tree_steps=32 tree_branch_hits=8",
+        "[Muse] DFlash-2 steps=83 guessed=1194 kept=172 prefix=67,40,22,14,8,6,4,3,2,1,1,1,1,1,1 tree_steps=83 tree_branch_hits=30",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T08:58:51Z"
+    }
+  }
+}

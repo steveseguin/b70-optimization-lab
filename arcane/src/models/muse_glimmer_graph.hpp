@@ -23,7 +23,9 @@
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "gemma4_ple_ops.hpp"
+#include "muse_glimmer_fa2_128.hpp"
 #include "muse_glimmer_fused.hpp"
+#include "muse_glimmer_gqa16_decode.hpp"
 #include "muse_glimmer_vision.hpp"
 #endif
 #include "gemma4_swa_kv_ring.hpp"
@@ -316,6 +318,10 @@ class MuseGlimmerGraph final : public ModelGraph {
                               env_flag("B70_MUSE_VNNI_Q4K", true);
     // Wave-1B: 8-bit activations on the packed Q4_K tiles, in Balanced and Speed. B70_MUSE_INT8_DPAS=0 turns them off.
     const muse::i8fast::Config int8_ = muse::i8fast::env_config();
+    // Wave-1C, auto | 1 | 0. FA2: prompt attention in Balanced and Speed with FP16 K/V. GQA16: decode and verification
+    // attention in every mode; Lossless keeps the split schedule of the kernels it replaces, and with it their bits.
+    const bool fa2_128_ = muse::env_auto_switch("B70_MUSE_FA2_128");
+    const bool gqa16_decode_ = muse::env_auto_switch("B70_MUSE_GQA16_DECODE");
 #else
     static constexpr bool vnni_repack_ = false;
 #endif
@@ -393,8 +399,9 @@ class MuseGlimmerGraph final : public ModelGraph {
                          hc_cache_.max_bytes() >> 20, hc_cache_.min_tokens());
         }
     }
-    // The mode in the key also covers the int8 kernels: Lossless never runs them, and p32 or p256 follows from the mode and
-    // from B70_MUSE_INT8_*, which are fixed for the life of the graph and of this cache in its memory.
+    // The mode in the key also covers the int8 and FA2-128 kernels: Lossless never runs them, and the rest follows from the
+    // mode and from B70_MUSE_INT8_* and B70_MUSE_FA2_128, which are fixed for the life of the graph and of this cache in
+    // its memory.
     HostCacheKey hc_key() const noexcept {
         HostCacheKey k{};
         k.quality_mode = int(quality_.mode);
@@ -1060,6 +1067,8 @@ public:
                          muse::i8fast::mode_name(int8_.mode(QualityMode::Speed)), int8_.min_m, uniform_prefill_ ? "on" : "off");
         else
             std::fprintf(stderr, "[Muse] int8 DPAS: off\n");
+        std::fprintf(stderr, "[Muse] attention: FA2-128 prompt %s (lossless off), GQA16 decode %s\n",
+                     fa2_128_ && !quality_.q8_kv ? "on" : "off", gqa16_decode_ ? "on" : "off");
 #endif
         if (!vision_path.empty()) {
             vision_ = std::make_unique<muse::vision::MuseVisionEncoder>(devs_[0], vision_path);
@@ -1436,8 +1445,13 @@ public:
             n_draft = std::min(depth_, tree_nodes);
             muse::df2::DdTreePlan plan;
             {
+                struct ProfFlush {
+                    muse::df2::Assistant* a;
+                    ~ProfFlush() { a->flush_prof(); }
+                } flush{assistant_.get()};
                 ProfScope prof(devs_[0].q, prof_);
                 prof.span("df2_draft");
+                assistant_->set_prof(prof_);
                 assistant_->propose_tree(pos_, cur, n_draft, tree_nodes, ddtree_temp_, ddtree_cut_, plan);
             }
             n = plan.n - 1;
@@ -1460,8 +1474,13 @@ public:
 #endif
         {
             if (cap > 0 && assistant_) {
+                struct ProfFlush {
+                    muse::df2::Assistant* a;
+                    ~ProfFlush() { a->flush_prof(); }
+                } flush{assistant_.get()};
                 ProfScope prof(devs_[0].q, prof_);
                 prof.span("df2_draft");
+                assistant_->set_prof(prof_);
                 assistant_->propose(pos_, cur, cap, inputs + 1);
                 n = n_draft = max_possible = cap;
             } else if (cap > 0) {
@@ -1805,10 +1824,25 @@ private:
         const float scale = 1.0f / std::sqrt(float(D));
         auto attend = [&]<bool Q8>() {
 #ifndef B70_XE_LPG
+            const bool lossless = quality_.mode == QualityMode::Lossless;
+            // Every row in one call, as the paths below do it: trees always, linear rows where B70_VERIFY_CHUNK allows it.
+            if (M <= muse::df2::max_rows &&
+                muse::gqa16_decode_policy_enabled(gqa16_decode_, meta != nullptr, fused, verify_mode_on(),
+                                                  muse::muse_verify_chunk_cap(M) == M) &&
+                muse::try_launch_muse_gqa16<Q8>(queue, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc, attn, M, kv_pos,
+                                                h.h_local, h.kv_local, D, scale, w.plan.window, meta,
+                                                lossless ? muse::Schedule::Serial : muse::Schedule::Wide))
+                return;
             if (meta) {
                 muse::launch_muse_gqa_tree<Q8>(queue, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
                     attn, M, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window, *meta);
                 return;
+            }
+            if constexpr (!Q8) {
+                if (muse::fa2_128_policy_enabled(fa2_128_, lossless, false, verify_mode_on()) &&
+                    muse::try_launch_fa2_128(queue, {a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local,
+                                                     w.plan.window, scale}, D))
+                    return;
             }
 #endif
             if (fused && rows < M && muse::muse_verify_chunk_width() > 1 && M <= muse::df2::max_rows &&

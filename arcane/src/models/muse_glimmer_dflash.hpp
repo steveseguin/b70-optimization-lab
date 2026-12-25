@@ -141,6 +141,7 @@ struct CompactTappedPathKernel {
 #include "muse_glimmer_int8_fast.hpp"
 #include "xe2_q4k_uniform.hpp"
 #include "tp_row_gather.hpp"
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -459,6 +460,42 @@ class Assistant : private History {
 #endif
     const int prefill_;
 
+    // B70_PROF=1: card 0's time by section of one proposal, as extra rows of the running step. They split up the caller's
+    // df2_draft row and are not added to the busy time again. A section runs from the end of its mark to the end of the
+    // next one, so it holds the gaps between its kernels, and with several cards the waits of its gathers. The marks are
+    // queue barriers, never host waits, and are read after the drain at the end of the pass. Off: one test of a null pointer.
+    struct Mark {
+        const char* label;
+        sycl::event at;
+    };
+    ProfAccum* prof_acc_ = nullptr;
+    std::vector<Mark> marks_;
+
+    // Begins section `label` on card 0. nullptr ends the last one.
+    inline void mark(int r, const char* label) {
+        if (!prof_acc_ || r != 0) return;
+        marks_.push_back({label, queue_.ext_oneapi_submit_barrier()});
+    }
+    void fold_marks() {
+        if (!prof_acc_ || marks_.empty()) return;
+        using End = sycl::info::event_profiling::command_end;
+        for (size_t i = 0; i + 1 < marks_.size(); ++i) {
+            if (!marks_[i].label) continue;
+            uint64_t from = 0, to = 0;
+            try {
+                from = marks_[i].at.get_profiling_info<End>();
+                to = marks_[i + 1].at.get_profiling_info<End>();
+            } catch (...) { continue; }   // as ProfAccum::collect: a missing time never stops a request
+            auto& row = prof_acc_->rows[marks_[i].label];
+            row.ms += to > from ? double(to - from) * 1e-6 : 0.0;
+            ++row.launches;
+        }
+        marks_.clear();
+    }
+    static double wall_ms() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
     int q_loc() const { return q_dim / tp_; }
     int out_loc() const { return embd / tp_; }
     int ff_loc() const { return ff / tp_; }
@@ -592,6 +629,7 @@ class Assistant : private History {
     void layer(Part& p, int r, const Layer& w, int pos, int n) {
         const bool split = tp_ > 1;
         before(p, w.attn, n);
+        mark(r, "df2_qkv");
 #ifndef B70_XE_LPG
         SharedInput conv;
         mm_shared(p, r, w.wq, p.conv, p.s.q, n, conv);
@@ -614,11 +652,13 @@ class Assistant : private History {
         g.nr = max_rows * ratio; g.nch_ld = chunks; g.scale = 1.f / std::sqrt(float(head_dim));
         g.pO = p.pO; g.pM = p.pM; g.pL = p.pL;
         g.out = split ? gather_->partial(r) : p.s.attn; g.out_ld = q_loc();
+        mark(r, "df2_attn");
         sycl::event span, combine;
         const int stages = df2_attn::launch<ratio, false>(*p.q, g, df2_attn::plan_for(g.nk, chunks),
                                                           kv_heads_loc(), n * ratio, &span, &combine);
         prof_emit(span);
         if (stages > 1) prof_emit(combine);
+        mark(r, "df2_wo");
         if (split) {
             const bool bf16_tp = muse_tp_bf16_active(quality_mode_, tp_bf16_policy_);
             gather_->gather(r, *p.q, *q_cols_, p.full, n, bf16_tp);
@@ -627,9 +667,11 @@ class Assistant : private History {
         } else {
             mm(p, r, w.wo, p.s.attn, p.s.norm, n);
         }
+        mark(r, "df2_conv_proj");
         after(p, w.attn, n);
 
         before(p, w.ffn, n);
+        mark(r, "df2_ffn");
         float* swiglu_out = split ? gather_->partial(r) : p.s.ff_gate;
 #ifndef B70_XE_LPG
         const bool int8_ffn = fused_ffn_ && w.gate.vnni_packed && w.up.vnni_packed && w.up.N == w.gate.N &&
@@ -685,6 +727,7 @@ class Assistant : private History {
         } else {
             mm(p, r, w.down, swiglu_out, p.s.norm, n);
         }
+        mark(r, "df2_conv_proj");
         after(p, w.ffn, n);
     }
 
@@ -835,6 +878,7 @@ class Assistant : private History {
         DrafterScope scope;
         Part& p = parts_[size_t(r)];
         const int rows = n + 1;
+        mark(r, "df2_embed");
         for (int r0 = 0; r0 < rows; r0 += 8) {
             const int step = std::min(8, rows - r0);
             InlineTokens8 ids{};
@@ -847,16 +891,21 @@ class Assistant : private History {
             launch_embed_lookup(*p.q, p.embed.type, p.embed.ptr, nullptr,
                                 p.s.x + size_t(r0) * embd, step, embd, 1.f, ids);
         }
+        mark(r, "df2_conv_proj");
         for (const Layer& w : p.blocks) layer(p, r, w, pos, rows);
+        mark(r, "df2_head");
         launch_rmsnorm(*p.q, p.s.x + embd, p.out_norm, p.s.norm, n, embd, eps);
         if (tp_ == 1) {
             mm(p, r, p.head, p.s.norm, p.s.logits, n, p.head_vnni);
+            mark(r, "df2_selector");
             mm(p, r, selector_, p.s.norm, p.s.gate, n);
+            mark(r, "df2_topk");
             prof_emit(sampler::launch_local_topk(*p.q, p.s.logits, n, vocab, 0, topk, cand_, counts_));
         } else {
             mm(p, r, p.head, p.s.norm, p.head_logits, n, p.head_vnni);
             float* part = gather_->partial(r);
             const int width = candidate_width(n);
+            mark(r, "df2_topk");
             prof_emit(sampler::launch_local_topk(*p.q, p.head_logits, n, p.head.N, p.head_start, topk,
                                                  p.local_cand, p.local_counts));
             // The gather transports float4-sized packets as bytes. Only the
@@ -868,9 +917,12 @@ class Assistant : private History {
             if (r != 0) return;
             static_assert(proposals <= 16);
             prof_emit(p.q->parallel_for(sycl::nd_range<1>(16, 16), MergeTopK{p.full, cand_, counts_, tp_, width, n}));
+            mark(r, "df2_selector");
             mm(p, r, selector_, p.s.norm, p.s.gate, n);
         }
+        mark(r, "df2_lattice");   // or the greedy selection of propose(), and the readback
         finish(p.s.gate);
+        mark(r, nullptr);
     }
 
     // Both selectors consume the same global candidate list on rank zero.
@@ -879,12 +931,21 @@ class Assistant : private History {
         if (n < 1 || n > proposals || anchor < 0 || anchor >= vocab)
             throw std::invalid_argument("Muse DFlash-2: invalid draft request");
         align(pos);
+        if (prof_acc_) marks_.clear();
+        const double start = prof_acc_ ? wall_ms() : 0.0;
         if (tp_ == 1) {
             propose_part(0, pos, anchor, n, finish);
+            const double submitted = prof_acc_ ? wall_ms() : 0.0;
             queue_.wait_and_throw();
+            if (prof_acc_) {
+                const double done = wall_ms();
+                prof_acc_->add_host("df2_host_submit", submitted - start);
+                prof_acc_->add_host("df2_host_wait", done - submitted);
+            }
         } else {
             // run() drains each queue with wait_and_throw(), including rank zero.
             gather_->run(*devs_, [&](int r) { propose_part(r, pos, anchor, n, finish); });
+            if (prof_acc_) prof_acc_->add_host("df2_host_submit+wait", wall_ms() - start);
         }
     }
 
@@ -984,6 +1045,12 @@ public:
         xmx_enabled_ = xmx;
         bf16x2_enabled_ = bf16x2;
         uniform_prefill_ = uniform_prefill;
+    }
+    // Of the running step, or null. Set before every proposal; call flush_prof() after closing the outer scope.
+    void set_prof(ProfAccum* acc) { prof_acc_ = acc && acc->on ? acc : nullptr; }
+    void flush_prof() {
+        fold_marks();
+        prof_acc_ = nullptr;
     }
     bool async_commit() const { return async_commit_; }
     bool split() const { return tp_ > 1; }
@@ -1125,9 +1192,11 @@ public:
             read(d_cand_ids_, cand_ids_pinned_, host_ids_.data(), slots);
             read(d_scores_, scores_pinned_, host_scores_.data(), slots * topk);
         });
+        const double start = prof_acc_ ? wall_ms() : 0.0;
         out_plan = build_ddtree_from_lattice(anchor, n_draft, cand_ids_pinned_ ? cand_ids_pinned_ : host_ids_.data(),
                                              scores_pinned_ ? scores_pinned_ : host_scores_.data(),
                                              tree_nodes, tree_temp, tree_cut);
+        if (prof_acc_) prof_acc_->add_host("df2_host_ddtree", wall_ms() - start);
     }
 
     void compact_tapped(int r, const int* path_rows, int keep_plus_1) {

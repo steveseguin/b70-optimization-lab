@@ -6,10 +6,41 @@
 #ifndef B70_SHARED_HOST_ONLY
 #include "xe2_gqa_splitk.hpp"
 #endif
+#include <algorithm>
 #include <bit>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <type_traits>
 
 namespace b70::muse {
+
+// auto | 1 | 0, on by default. env_flag() reads "auto" as 0. An unknown value keeps the default and is reported.
+inline bool parse_auto_switch(const char* value, bool* unknown = nullptr) {
+    if (unknown) *unknown = false;
+    std::string v = value ? value : "";
+    for (char& ch : v) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    if (v == "0" || v == "off" || v == "false") return false;
+    if (unknown) *unknown = !(v.empty() || v == "auto" || v == "1" || v == "on" || v == "true");
+    return true;
+}
+inline bool env_auto_switch(const char* name) {
+    const char* value = std::getenv(name);
+    bool unknown = false;
+    const bool on = parse_auto_switch(value, &unknown);
+    if (unknown) std::fprintf(stderr, "[Muse] unknown %s=%s; using auto\n", name, value);
+    return on;
+}
+
+// Muse-local dispatch policy predicates (extracted for direct regression testing).
+inline bool fa2_128_policy_enabled(bool switch_on, bool lossless, bool q8_kv, bool verifying) noexcept {
+    return switch_on && !lossless && !q8_kv && !verifying;
+}
+inline bool gqa16_decode_policy_enabled(bool switch_on, bool has_tree, bool fused, bool verifying,
+                                        bool single_verify_chunk) noexcept {
+    return switch_on && (has_tree || (fused && verifying && single_verify_chunk));
+}
 
 struct TreeDeviceMeta {
     uint64_t depth_nibbles;
@@ -416,6 +447,16 @@ struct MuseGqaTreeShortKernel {
     }
 };
 
+// Rows of short_mask only: fewer than 128 keys, or split-K switched off.
+template<bool Q8_KV>
+inline void launch_muse_gqa_tree_short(sycl::queue& q, const MuseTreeAttention& a, float* out, int M, uint32_t short_mask) {
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smax(16, h), ssum(16, h), sout(16 * 128, h);
+        h.parallel_for(sycl::nd_range<1>(size_t(M) * a.n_heads * 256, 256),
+                       MuseGqaTreeShortKernel<Q8_KV>{a, out, short_mask, smax, ssum, sout});
+    }));
+}
+
 template<bool Q8_KV>
 inline void launch_muse_gqa_tree(
     sycl::queue& q, const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
@@ -462,13 +503,7 @@ inline void launch_muse_gqa_tree(
                                      detail::GqaSplitKMergeKernel<128>{po, ms, sub_out, n_heads, splits}));
         }
     }
-    if (short_mask) {
-        prof_emit(q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> smax(16, h), ssum(16, h), sout(16 * 128, h);
-            h.parallel_for(sycl::nd_range<1>(M * n_heads * 256, 256),
-                           MuseGqaTreeShortKernel<Q8_KV>{a, out, short_mask, smax, ssum, sout});
-        }));
-    }
+    if (short_mask) launch_muse_gqa_tree_short<Q8_KV>(q, a, out, M, short_mask);
 }
 
 // A lane owns eight consecutive dimensions at every row of this head.
