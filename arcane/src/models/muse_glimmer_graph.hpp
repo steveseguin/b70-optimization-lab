@@ -412,6 +412,9 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool kq_post_norm_quant_ = kq_fuse_quant_ && post_norm_quant_ && muse::env_auto_switch("B70_MUSE_KQ_POST_NORM_QUANT");
     const bool kq_attn_gate_quant_ = kq_fuse_quant_ && attn_gate_quant_ && muse::env_auto_switch("B70_MUSE_KQ_ATTN_GATE_QUANT");
     const bool kq_merge_gate_quant_ = kq_attn_gate_quant_ && merge_gate_quant_ && muse::env_auto_switch("B70_MUSE_KQ_MERGE_GATE_QUANT");
+    // Wave-2F, B70_MUSE_KQ_FUSE_GU_DOWN = 1 (default) | 0: up to 16 rows, the int8 gate / up of Q5_K / Q6_K tiles leaves its result as
+    // rounded rows for `down`, with one scale per 32 K instead of 256. Other bits than 0, and closer to FP32. Not in Lossless.
+    const bool kq_fuse_gu_down_ = env_flag("B70_MUSE_KQ_FUSE_GU_DOWN", true);
     // Wave-2D, B70_MUSE_Q8P_XMX = 1 (default) | 0: Q8_0 projections planar, in the same number of bytes, on muse::q8p. 0 keeps them
     // raw, on launch_gemm, with the same bits in Lossless. 8-bit activations from B70_MUSE_Q8P_MIN_M rows on.
     const bool q8p_xmx_on_ = env_flag("B70_MUSE_Q8P_XMX", true);
@@ -1304,13 +1307,13 @@ public:
             std::fprintf(stderr, "[Muse] int8 DPAS: off\n");
         if (kq_q5k_ + kq_q6k_) {
             const std::string from = kq_int8_on() ? "min_M=" + std::to_string(kq_min_m_) : "off";
-            std::fprintf(stderr, "[Muse] KQ XMX tiles: %zu (Q5_K=%zu Q6_K=%zu), int8 %s (lossless exact)\n",
-                         kq_q5k_ + kq_q6k_, kq_q5k_, kq_q6k_, from.c_str());
+            std::fprintf(stderr, "[Muse] KQ XMX tiles: %zu (Q5_K=%zu Q6_K=%zu), int8 %s, fuse_gu_down=%d (lossless exact)\n",
+                         kq_q5k_ + kq_q6k_, kq_q5k_, kq_q6k_, from.c_str(), int(kq_fuse_gu_down_));
         }
         if (q8p_matrices_) {
             const std::string from = kq_int8_on() ? "min_M=" + std::to_string(q8p_min_m_) : "off";
-            std::fprintf(stderr, "[Muse] Q8_0_P XMX: %zu matrices (skipping token_embd), int8 %s, prefill_512=%d\n",
-                         q8p_matrices_, from.c_str(), int(kq_prefill_on() && quality_.mode != QualityMode::Lossless));
+            std::fprintf(stderr, "[Muse] Q8_0_P XMX: %zu matrices (skipping token_embd), int8 %s, prefill_512=%d (lossless 256)\n",
+                         q8p_matrices_, from.c_str(), int(kq_prefill_on()));
         }
         std::fprintf(stderr, "[Muse] attention: FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off)\n",
                      fa2_128_ && !quality_.q8_kv ? "on" : "off", gqa16_decode_ ? "on" : "off",
@@ -1927,7 +1930,9 @@ private:
     // same: x has not changed since the last kq_int8() call, which read it too. As in ScratchUse, that is the caller's word: the
     // tag knows the address of x, and a.norm holds other values several times per layer. False: nothing was submitted.
     // records: a kernel left the rounded rows in the scratch and x is stale, so anything but `same` is an error.
-    bool kq_int8(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool gate_up, bool same, bool records = false) {
+    // p32_room: that of kq_p32_room(), for a gate / up that leaves rounded rows.
+    bool kq_int8(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool gate_up, bool same, bool records = false,
+                 size_t p32_room = 0) {
         if (!kq_use_int8(m.type, M) || K > bf16x2_max_k_) return false;
         auto& s = bf16x2_scratch(queue, K);
         for (Rank& a : ranks_) {
@@ -1937,7 +1942,7 @@ private:
             a.kq_tag.x = nullptr;   // after a refusal nothing may be reused
             const size_t cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
             if (m.type == GGML_Q8_0_P ? gate_up || !muse::q8p::try_int8(queue, m, x, s.prefill_packed, cap, K, M, same)
-                                      : !muse::kq::try_int8(queue, m, x, s.prefill_packed, cap, K, M, gate_up, same))
+                                      : !muse::kq::try_int8(queue, m, x, s.prefill_packed, cap, K, M, gate_up, same, p32_room))
                 return false;
             a.kq_tag.set(s.use, x, M, K);
             return true;
@@ -1992,6 +1997,35 @@ private:
         m.add(w.ff_gate.ptr, ff_gate, w.ff_gate.N);
         m.add(w.up.ptr, ranks_[r].up, w.up.N);
         return m;
+    }
+
+    muse::kq::Mats kq_down_mats(int r, const Layer& w) const {
+        muse::kq::Mats m{.type = w.down.type};
+        m.add(w.down.ptr, ranks_[r].norm, w.down.N);
+        return m;
+    }
+    // The bytes of a.ff_gate, if gate / up may leave rounded rows there because kq_down_p32() will take them. 0: FP32 rows, as ever.
+    size_t kq_p32_room(int r, const Layer& w, const float* ff_gate, int M) {
+        auto& a = ranks_[r];
+        const int E = cfg_.n_embd, F = a.layout.ff_local;
+        if (!kq_fuse_gu_down_ || gather_ || ff_gate != a.ff_gate || !devs_[r].q.is_in_order() || !kq_gate_up(r, w) ||
+            w.ff_gate.N != F || w.up.N != F || !w.down.kq_xmx || w.down.K != F || w.down.N != E || E > bf16x2_max_k_ ||
+            !kq_use_int8(w.ff_gate.type, M) || !kq_use_int8(w.down.type, M)) return 0;
+        const size_t room = size_t(muse::kPrefill) * F * sizeof(float);
+        const muse::kq::Mats d = kq_down_mats(r, w);
+        if (!(d.type == GGML_Q8_0_P ? muse::q8p::int8_p32_ok(d, ff_gate, room, F, M) : muse::kq::int8_p32_ok(d, ff_gate, room, F, M))) return 0;
+        return muse::kq::gate_up_p32_ok(kq_gate_up_mats(r, w, a.ff_gate), a.norm, bf16x2_scratch(devs_[r].q, E).prefill_packed,
+                                        muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), E, M, false, room) ? room : 0;
+    }
+    // `down` on the rows that such a gate / up left. No FP32 rows exist, so there is no other path. It overwrites a.norm, whose
+    // rounded rows are still in the scratch: they must not be taken for the new values.
+    void kq_down_p32(int r, const Layer& w, int M, size_t room) {
+        auto& a = ranks_[r];
+        const muse::kq::Mats d = kq_down_mats(r, w);
+        if (!(d.type == GGML_Q8_0_P ? muse::q8p::try_int8_p32(devs_[r].q, d, a.ff_gate, room, w.down.K, M)
+                                    : muse::kq::try_int8_p32(devs_[r].q, d, a.ff_gate, room, w.down.K, M)))
+            throw std::logic_error("Muse: the rounded rows of gate / up were refused");
+        a.kq_tag.x = nullptr;
     }
 
     // Whether kq_int8() would run m on rounded rows of x that are in the scratch already. Only then may the kernel before it leave
@@ -2486,9 +2520,12 @@ private:
         need_records(ff_records && !kq_ff_records, direct_ff || int8_ff);
         if (direct_ff) bf16x2_scratch(queue, E).use.int8 = {};
         // Q5_K / Q6_K tiles of one type share a launch: SiLU(gate) * up with 8-bit activations, else gate and up for launch_swiglu.
+        size_t ff_p32 = 0;   // not 0: ff_gate holds rounded rows, for kq_down_p32() alone
         if (kq_ff) {
             const muse::kq::Mats m = kq_gate_up_mats(r, w, ff_gate);
-            if (!kq_int8(queue, m, a.norm, E, M, true, kq_ff_records, kq_ff_records)) {
+            ff_p32 = kq_p32_room(r, w, ff_gate, M);
+            if (!kq_int8(queue, m, a.norm, E, M, true, kq_ff_records, kq_ff_records, ff_p32)) {
+                ff_p32 = 0;
                 need_records(kq_ff_records, false);
                 kq_exact(queue, m, a.norm, E, M);
                 launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
@@ -2500,7 +2537,7 @@ private:
         if (direct_ff) {
             // Done: `down` is in a.norm. Its launch counts as gate_up in the profile.
         } else if (int8_ff || kq_ff) {
-            // Done: SiLU(gate) * up is in ff_gate.
+            // Done: SiLU(gate) * up is in ff_gate, with ff_p32 as rounded rows.
         } else if (fused_q4k(M) && same_ff_layout && w.ff_gate.N == a.layout.ff_local) {
 #ifndef B70_XE_LPG
             const int total_n = w.ff_gate.N + w.up.N;
@@ -2534,6 +2571,10 @@ private:
         prof.next("down", megatron_tp ? w.down_kshard.nbytes : w.down.nbytes);
         if (direct_ff) {
             // Done.
+#ifndef B70_XE_LPG
+        } else if (ff_p32) {
+            kq_down_p32(r, w, M, ff_p32);
+#endif
         } else if (megatron_tp) {
             const bool bf16_tp = tp_bf16_active();
             project(queue, w.down_kshard, ff_gate, gather_->partial(r), M);
