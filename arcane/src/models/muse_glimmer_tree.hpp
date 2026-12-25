@@ -73,15 +73,33 @@ struct TreeDeviceMeta {
         return t < kv_pos ? size_t(t) : size_t(kv_pos + int((ancestors >> (4 * (t - kv_pos))) & 15u));
     }
 };
-struct TreePathRows {
-    uint64_t row_nibbles;
-    int at(int j) const { return int((row_nibbles >> (4 * j)) & 15u); }
+// The depths alone of up to 32 rows, four bits each, with the fixed offsets of TreeDeviceMeta.
+struct TreeWideDepth {
+    uint64_t depth_lo, depth_hi;
+    int node_depth(int m) const { return int((((m & 16) ? depth_hi : depth_lo) >> (4 * (m & 15))) & 15u); }
 };
-static_assert(sizeof(TreeDeviceMeta) == 136 && sizeof(TreePathRows) == 8 && df2::max_rows == 16);
+// A tree of more than 16 rows. Its rows do not fit the four-bit ancestors of TreeDeviceMeta, so only the XMX attention, which
+// takes them as bits, can run it.
+struct TreeWideMeta {
+    TreeWideDepth depth;
+    uint32_t see[df2::kVerifyTreeMaxRows];   // bit r: row r is an ancestor of this row, or the row itself
+    int n;
+};
+// Rows that the depths of a kernel argument cover.
+template <class Depth> inline constexpr int kDepthRows = df2::max_rows;
+template <> inline constexpr int kDepthRows<TreeWideDepth> = df2::kVerifyTreeMaxRows;
+
+// The rows of a path, eight bits each: 16 of them, from a tree of up to 32 rows.
+struct TreePathRows {
+    uint64_t lo, hi;
+    int at(int j) const { return int((((j & 8) ? hi : lo) >> (8 * (j & 7))) & 255u); }
+};
+static_assert(sizeof(TreeDeviceMeta) == 136 && sizeof(TreeWideDepth) == 16 && sizeof(TreePathRows) == 16 && df2::max_rows == 16);
 
 inline TreeDeviceMeta tree_device_meta(const df2::DdTreePlan& plan) {
     TreeDeviceMeta meta{};
-    const int n = std::min<int>(std::max<int>(plan.n, 0), df2::max_rows);
+    if (plan.n > df2::max_rows) throw std::logic_error("Muse DDTree: too many rows for TreeDeviceMeta");
+    const int n = std::max<int>(plan.n, 0);
     for (int m = 0; m < n; ++m) {
         const int depth = plan.depth[m];
         if (depth < 0 || depth >= df2::max_rows)
@@ -98,12 +116,27 @@ inline TreeDeviceMeta tree_device_meta(const df2::DdTreePlan& plan) {
     return meta;
 }
 
+// A finalized plan: finalize_tree_plan keeps the depths below max_rows.
+inline TreeWideMeta tree_wide_meta(const df2::DdTreePlan& plan) {
+    if (plan.n < 1 || plan.n > df2::kVerifyTreeMaxRows) throw std::logic_error("Muse DDTree: invalid wide tree size");
+    TreeWideMeta meta{};
+    meta.n = plan.n;
+    for (int m = 0; m < plan.n; ++m) {
+        const int depth = plan.depth[m];
+        if (depth < 0 || depth >= df2::max_rows || std::popcount(plan.anc_mask[m]) != depth + 1)
+            throw std::logic_error("Muse DDTree: node depth out of range");
+        (m < 16 ? meta.depth.depth_lo : meta.depth.depth_hi) |= uint64_t(depth) << (4 * (m & 15));
+        meta.see[m] = plan.anc_mask[m];
+    }
+    return meta;
+}
+
 inline TreePathRows tree_path_rows(const int* rows, int count) {
-    if (count < 1 || count > df2::max_rows || rows[0] != 0) throw std::invalid_argument("Muse: invalid tree path");
+    if (!rows || count < 1 || count > df2::max_rows || rows[0] != 0) throw std::invalid_argument("Muse: invalid tree path");
     TreePathRows path{};
     for (int j = 1; j < count; ++j) {
-        if (rows[j] <= rows[j - 1] || rows[j] >= df2::max_rows) throw std::invalid_argument("Muse: invalid tree row");
-        path.row_nibbles |= uint64_t(rows[j] & 15u) << (4 * j);
+        if (rows[j] <= rows[j - 1] || rows[j] >= df2::kVerifyTreeMaxRows) throw std::invalid_argument("Muse: invalid tree row");
+        (j < 8 ? path.lo : path.hi) |= uint64_t(rows[j]) << (8 * (j & 7));
     }
     return path;
 }
@@ -121,6 +154,8 @@ struct MuseLayerKvDesc {
 // Keep the normalization and rotation order of muse_glimmer_fused.hpp QkPrepKernel.
 // One 16-lane subgroup per (row, head). Q heads come first, then KV heads.
 // The KV-head subgroup also converts the matching V head.
+// Meta: TreeDeviceMeta, or TreeWideDepth above 16 rows.
+template <class Meta>
 struct QkPrepTreeKernel {
     float* q;
     float* k;
@@ -132,7 +167,7 @@ struct QkPrepTreeKernel {
     int M, h_local, kv_local, pos0, row0, cap;
     float eps, theta;
     bool rope;
-    TreeDeviceMeta meta;
+    Meta meta;
 
     static constexpr int SG = 16, D = 128, PerLane = D / SG;
 
@@ -217,27 +252,30 @@ struct QkPrepTreeKernel {
 
 // rope: SWA layer (RoPE at logical positions pos0 + depth). row0: first
 // physical KV row. cap: ring capacity for the twin copy, 0 for none.
+template <class Meta>
 inline sycl::event launch_qk_prep_tree(sycl::queue& q, float* qb, float* kb, const float* vb, const float* q_norm,
                                        const float* k_norm, sycl::half* keys, sycl::half* values, int M, int h_local,
                                        int kv_local, int head_dim, float eps, bool rope, int pos0, float theta, int row0,
-                                       int cap, TreeDeviceMeta meta) {
+                                       int cap, Meta meta) {
+    using Kernel = QkPrepTreeKernel<Meta>;
     if (!q.is_in_order()) throw std::invalid_argument("Muse qk_prep_tree needs an in-order queue");
-    if (head_dim != QkPrepTreeKernel::D || M < 1 || M > df2::max_rows || h_local < 1 || kv_local < 1 || row0 < 0 || pos0 < 0 ||
+    if (head_dim != Kernel::D || M < 1 || M > kDepthRows<Meta> || h_local < 1 || kv_local < 1 || row0 < 0 || pos0 < 0 ||
         (cap && (row0 + M > 2 * cap || M > cap)))
         throw std::invalid_argument("Muse qk_prep_tree: unsupported shape");
-    constexpr int WG = 8 * QkPrepTreeKernel::SG;
-    const size_t items = static_cast<size_t>(M) * (h_local + kv_local) * QkPrepTreeKernel::SG;
+    constexpr int WG = 8 * Kernel::SG;
+    const size_t items = static_cast<size_t>(M) * (h_local + kv_local) * Kernel::SG;
     const size_t glob = (items + WG - 1) / WG * WG;
     return q.parallel_for(sycl::nd_range<1>(glob, WG),
-                          QkPrepTreeKernel{qb, kb, vb, q_norm, k_norm, keys, values, M, h_local, kv_local, pos0, row0,
-                                           cap, eps, theta, rope, meta});
+                          Kernel{qb, kb, vb, q_norm, k_norm, keys, values, M, h_local, kv_local, pos0, row0,
+                                 cap, eps, theta, rope, meta});
 }
 
+template <class Meta>
 struct RopeTreeKernel {
     float* buf;
     int total, n_heads, head_dim, rope_dim, pos0;
     float theta;
-    TreeDeviceMeta meta;
+    Meta meta;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -260,13 +298,14 @@ struct RopeTreeKernel {
     }
 };
 
+template <class Meta>
 inline void launch_rope_tree(sycl::queue& q, float* buf, int M, int n_heads, int head_dim, int rope_dim,
-                             int pos0, float theta, TreeDeviceMeta meta) {
-    if (M < 1 || M > df2::max_rows || n_heads < 1 || rope_dim <= 0 || rope_dim > head_dim || (rope_dim & 1))
+                             int pos0, float theta, Meta meta) {
+    if (M < 1 || M > kDepthRows<Meta> || n_heads < 1 || rope_dim <= 0 || rope_dim > head_dim || (rope_dim & 1))
         throw std::invalid_argument("Muse: invalid tree RoPE geometry");
     const int total = M * n_heads * (rope_dim / 2);
     prof_emit(q.parallel_for(sycl::nd_range<1>((total + 255) / 256 * 256, 256),
-                             RopeTreeKernel{buf, total, n_heads, head_dim, rope_dim, pos0, theta, meta}));
+                             RopeTreeKernel<Meta>{buf, total, n_heads, head_dim, rope_dim, pos0, theta, meta}));
 }
 
 struct MuseTreeAttention {
@@ -572,7 +611,8 @@ template<bool Q8_KV>
 inline void launch_compact_muse_kv_path(sycl::queue& q, const MuseLayerKvDesc* descs, int n_layers, int kv_heads,
                                         int pos, int ring_pos, int cap, const int* path_rows, int count) {
     const auto path = tree_path_rows(path_rows, count);
-    if (cap && cap < count) throw std::invalid_argument("Muse: ring capacity smaller than compacted path");
+    if (cap && (cap < count || ring_pos < 0 || size_t(ring_pos) + size_t(path.at(count - 1)) >= 2 * size_t(cap)))
+        throw std::invalid_argument("Muse: ring capacity smaller than compacted path");
     if (count == 1) return;
     prof_emit(q.parallel_for(sycl::nd_range<1>(n_layers * kv_heads * 16, 16),
                              CompactMuseKvPathKernel<Q8_KV>{descs, kv_heads, pos, ring_pos, cap, count, path}));

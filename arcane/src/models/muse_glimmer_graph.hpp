@@ -56,20 +56,21 @@ inline constexpr int kPrefill = kPrefillBf16;   // no int8 kernels
 #endif
 static_assert(kPrefill <= df2::ring && kPrefill <= gemma4_ring::ring_max_m(df2::window));
 
-// Muse Glimmer's DFlash-2 draft block is 16 rows (1 anchor + 15 drafts).
+// Muse Glimmer's DFlash-2 draft block is 16 rows (1 anchor + 15 drafts). A wide tree verifies up to 32.
 // Keep dispatch_m.hpp's kVerifyChunkMax=8 untouched for TU isolation.
 inline int muse_verify_chunk_width() noexcept {
     const int base = b70::verify_chunk_width();
     if (base < kVerifyChunkMax) return base;
     static const int width = [] {
         const char* s = std::getenv("B70_VERIFY_CHUNK");
-        if (!s || !*s) return df2::max_rows;
+        if (!s || !*s) return df2::kVerifyTreeMaxRows;
         const int v = std::atoi(s);
-        return (v < 1) ? 1 : ((v > df2::max_rows) ? df2::max_rows : v);
+        return (v < 1) ? 1 : ((v > df2::kVerifyTreeMaxRows) ? df2::kVerifyTreeMaxRows : v);
     }();
     return width;
 }
 
+// vmax: 16 rows, and kVerifyTreeMaxRows where a wide tree may come through (B70_MUSE_WIDE_TREE).
 inline int muse_verify_chunk_cap(int chunk, int vmax = df2::max_rows) noexcept {
     if (!verify_mode_on()) return chunk;
     const int w = muse_verify_chunk_width();
@@ -94,10 +95,10 @@ struct Quality {
         mode = static_cast<QualityMode>(value);
         return true;
     }
-    bool use_dpas_verify(int M, bool uniform) const {
+    bool use_dpas_verify(int M, bool uniform, int vmax = df2::max_rows) const {
         // Lossless keeps the serial arithmetic at every verification width.
         return mode != QualityMode::Lossless && xmx && uniform && verify_mode_on() &&
-               M >= 1 && M <= df2::max_rows && muse_verify_chunk_cap(M) == M;
+               M >= 1 && M <= vmax && muse_verify_chunk_cap(M, vmax) == M;
     }
 };
 
@@ -224,6 +225,7 @@ inline size_t rank_snapshot_bytes(const ModelConfig& cfg, const Layout& shard, i
 } // namespace hc_plan
 
 struct TreeDeviceMeta;
+struct TreeWideMeta;
 } // namespace b70::muse
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -377,6 +379,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     size_t vision_reserve_ = 0;
     int spec_k_ = 0;
     bool spec_explicit_ = true;
+    [[maybe_unused]] const bool assistant_requested_;
     std::string adapt_env_, bal_spec_env_, speed_spec_env_;
     // Increase depth after a full keep, decrease it after losing two or more.
     int depth_ = 0, depth_lo_ = 0, depth_hi_ = 0;
@@ -390,6 +393,20 @@ class MuseGlimmerGraph final : public ModelGraph {
     const int ddtree_nodes_override_ = muse::df2::parse_ddtree_nodes(std::getenv("B70_MUSE_DDTREE_NODES"));
     const bool ddtree_nodes_explicit_ = ddtree_nodes_override_ > 0;
     int ddtree_nodes_cfg_ = 0;
+    // Wave-1I, B70_MUSE_WIDE_TREE = 0 (default) | 1 | 25 .. 32: verify trees of that many rows, 1 for 32, instead of at most 16.
+    // Only greedy steps of Balanced and Speed on one card with FP16 K/V. The BF16 kernels stop at 16 rows, so every matrix must
+    // run on the int8 ones.
+    const int wide_env_ = muse::df2::parse_wide_tree(std::getenv("B70_MUSE_WIDE_TREE"));
+    int wide_rows_ = 0;   // wide_env_, or 0 where this graph can never run such a tree. The buffers follow it.
+    bool wide_eligible() const {
+        return assistant_requested_ && tp_ == 1 && !quality_.q8_kv && gqa16_xmx_ && detail::gqa_splitk_enabled() && vnni_repack_ &&
+               quality_.xmx && quality_.bf16x2_dpas && int8_.on && !ddtree_nodes_explicit_ &&
+               muse::df2::ddtree_enabled(int(QualityMode::Speed), ddtree_env_.c_str()) &&
+               muse::muse_verify_chunk_width() >= wide_env_;
+    }
+    bool wide_tree_active() const {
+        return wide_rows_ && ddtree_active_ && quality_.mode != QualityMode::Lossless && int8_.enabled(quality_.mode) && !sampling_active();
+    }
 
     void apply_ddtree_policy() {
         ddtree_active_ = muse::df2::ddtree_enabled(int(quality_.mode), ddtree_env_.c_str());
@@ -737,6 +754,15 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
     }
 
+    // Rows of the largest verification step, for the buffers that hold one: 16 without B70_MUSE_WIDE_TREE.
+    int verify_rows() const noexcept {
+#ifndef B70_XE_LPG
+        return std::max<int>(muse::df2::max_rows, wide_rows_);
+#else
+        return muse::df2::max_rows;
+#endif
+    }
+
     // Return spare VRAM after all target, assistant and lazy scratch reservations.
     size_t preflight(int r, size_t assistant_bytes) {
         auto& d = devs_[r];
@@ -745,7 +771,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         const auto& h = shard.heads;
         const size_t activations = size_t(muse::kPrefill) * (2 * c.n_embd + 3 * h.q_dim_loc +
                                                             2 * h.kv_dim_loc + 2 * shard.ff_local);
-        const size_t head = r == 0 ? size_t(muse::df2::max_rows) * (c.vocab_size + 2 * kGemma4ArgmaxParts + 1) : 0;
+        const size_t head = r == 0 ? size_t(verify_rows()) * (c.vocab_size + 2 * kGemma4ArgmaxParts + 1) : 0;
         const size_t tp = gather_ ? size_t(muse::kPrefill) * c.n_ff +
                                     2 * TpColumnPlan::phase_floats(size_t(muse::kPrefill) * max_gather_shard()) : 0;
         // Lazy per-device workspaces also count against the same limit.
@@ -759,7 +785,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         static_assert(q4k_muse_bf16x2::kMaxPartialsFloats >= q4k_muse_vnni::kMaxPartialsFloats);
         const size_t packed_rows = vnni_repack_ ? 2 * muse::kPrefillBf16 : 0;
         const size_t bf16x2_bytes = (quality_.xmx && (quality_.bf16x2_dpas || vnni_repack_))
-            ? ((2 * size_t(muse::df2::max_rows) + packed_rows) * bf16x2_max_k * sizeof(sycl::ext::oneapi::bfloat16) +
+            ? ((2 * size_t(verify_rows()) + packed_rows) * bf16x2_max_k * sizeof(sycl::ext::oneapi::bfloat16) +
                size_t(muse::kPrefillBf16) * (bf16x2_max_k / 256) * sizeof(float) +
                (vnni_repack_ ? q4k_muse_vnni::kMaxPartialsFloats2M * sizeof(float)
                              : q4k_muse_bf16x2::kMaxPartialsFloats * sizeof(float)))
@@ -966,11 +992,12 @@ class MuseGlimmerGraph final : public ModelGraph {
         a.full = gather_ ? scratch(cfg_.n_ff) : nullptr;
         a.tokens = d.alloc_dev<int32_t>(muse::kPrefill);
         if (r == 0) {
-            logits_ = d.alloc_dev<float>(size_t(muse::df2::max_rows) * cfg_.vocab_size);
-            part_vals_ = d.alloc_dev<float>(muse::df2::max_rows * kGemma4ArgmaxParts);
-            part_ids_ = d.alloc_dev<int32_t>(muse::df2::max_rows * kGemma4ArgmaxParts);
-            picks_ = d.alloc_dev<int32_t>(muse::df2::max_rows);
-            picks_pinned_ = muse::alloc_pinned_readback<int32_t>(d, muse::df2::max_rows);
+            const int scored = verify_rows();
+            logits_ = d.alloc_dev<float>(size_t(scored) * cfg_.vocab_size);
+            part_vals_ = d.alloc_dev<float>(scored * kGemma4ArgmaxParts);
+            part_ids_ = d.alloc_dev<int32_t>(scored * kGemma4ArgmaxParts);
+            picks_ = d.alloc_dev<int32_t>(scored);
+            picks_pinned_ = muse::alloc_pinned_readback<int32_t>(d, scored);
         }
         d.q.wait_and_throw();
         return bad == 0;
@@ -982,7 +1009,7 @@ public:
                      const std::string& vision_path = "")
         : cfg_(file.cfg), ctx_(std::min(ctx > 0 ? ctx : 8192, cfg_.max_ctx_train)), tp_(int(cards.size())),
           quality_(q8), ring_{true, cfg_.swa_window, gemma4_ring::ring_cap(cfg_.swa_window)}, spec_k_(spec_k),
-          spec_explicit_(spec_explicit) {
+          spec_explicit_(spec_explicit), assistant_requested_(draft != nullptr) {
         if (!vision_path.empty()) vision_reserve_ = muse::vision::estimate_vram_bytes(vision_path);
         if ((tp_ != 1 && tp_ != 2 && tp_ != 4) || slots != 1)
             throw std::invalid_argument("Muse: one, two or four cards and one slot required");
@@ -1035,6 +1062,9 @@ public:
 #ifndef B70_XE_LPG
         bf16x2_max_k_ = draft ? std::max({cfg_.n_embd, cfg_.n_ff, muse::df2::features})
                               : std::max(cfg_.n_embd, cfg_.n_ff);
+#endif
+#ifndef B70_XE_LPG
+        wide_rows_ = wide_env_ && wide_eligible() ? wide_env_ : 0;
 #endif
         std::array<size_t, 4> spare{};
         size_t rank0_extra = 0;
@@ -1101,6 +1131,15 @@ public:
         std::fprintf(stderr, "[Muse] attention: FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off)\n",
                      fa2_128_ && !quality_.q8_kv ? "on" : "off", gqa16_decode_ ? "on" : "off",
                      gqa16_xmx_ && !quality_.q8_kv && tp_ == 1 ? "on" : "off");
+        if (wide_rows_) {   // every matrix on the int8 kernels, or none of it
+            bool all = uniform_q4k_ && head_.vnni_packed;
+            for (const Layer& w : ranks_[0].layers)
+                all = all && qkv_vnni(w) && w.wo.vnni_packed && w.ff_gate.vnni_packed && w.up.vnni_packed && w.down.vnni_packed;
+            if (!all) wide_rows_ = 0;
+        }
+        if (wide_env_)
+            std::fprintf(stderr, "[Muse] wide tree: %s (lossless and sampling off)\n",
+                         wide_rows_ ? (std::to_string(wide_rows_) + " rows").c_str() : "off, not available with these settings");
 #endif
         if (!vision_path.empty()) {
             vision_ = std::make_unique<muse::vision::MuseVisionEncoder>(devs_[0], vision_path);
@@ -1463,7 +1502,7 @@ public:
         if (accepted) *accepted = 0;
         if (max_new <= 0) return;
         ProfStep step(*this, prof_decode_, 0);
-        int32_t inputs[muse::df2::max_rows] = {cur}, predictions[muse::df2::max_rows];
+        int32_t inputs[muse::df2::max_rows] = {cur}, predictions[muse::df2::kVerifyTreeMaxRows];
         const int want = assistant_ ? depth_ : mtp_draft_count();
         const int cap = std::min({want, max_new - 1, ctx_ - pos_ - 1});
         int n = 0, keep = 0, n_draft = 0, max_possible = 0;
@@ -1471,7 +1510,7 @@ public:
         bool used_tree = false;
         if (assistant_ && ddtree_active_ && cap > 0) {
             used_tree = true;
-            const int node_cap = (!ddtree_nodes_explicit_ && !spec_explicit_ && adaptive_draft_)
+            const int node_cap = wide_tree_active() ? wide_rows_ - 1 : (!ddtree_nodes_explicit_ && !spec_explicit_ && adaptive_draft_)
                 ? std::max(7, depth_) : ddtree_nodes_cfg_;
             const int tree_nodes = std::min({node_cap, max_new - 1, ctx_ - pos_ - 1});
             n_draft = std::min(depth_, tree_nodes);
@@ -1492,8 +1531,9 @@ public:
             for (int i = 0; i < plan.n; ++i)
                 max_possible = std::max(max_possible, int(plan.depth[i]));
             forward(plan.tokens, plan.n, plan.n, predictions, false, plan.is_tree ? &plan : nullptr);
-            int path_rows[muse::df2::max_rows];
-            int32_t emitted[muse::df2::max_rows];
+            // A path has at most max_rows rows, but their numbers go up to plan.n - 1.
+            int path_rows[muse::df2::kVerifyTreeMaxRows];
+            int32_t emitted[muse::df2::kVerifyTreeMaxRows];
             keep = muse::df2::accept_ddtree(plan, predictions, stops, emitted, path_rows);
             const bool on_spine = muse::df2::is_identity_prefix(path_rows, keep + 1);
             if (plan.is_tree && !on_spine) compact_path(path_rows, keep + 1);
@@ -1603,8 +1643,10 @@ private:
 
 #ifndef B70_XE_LPG
     bool use_dpas_verify(int M) const {
-        return quality_.bf16x2_dpas && quality_.use_dpas_verify(M, uniform_q4k_);
+        return quality_.bf16x2_dpas && quality_.use_dpas_verify(M, uniform_q4k_, verify_rows());
     }
+    // The BF16 kernels take no more. Wider steps that the int8 kernels refuse go to the SIMT ones, eight rows at a time.
+    bool use_bf16_verify(int M) const { return M <= muse::df2::max_rows && use_dpas_verify(M); }
 
     // Quality can change after load. Allocate on the first eligible launch,
     // then reuse in queue order. DeviceContext owns all scratch allocations.
@@ -1615,7 +1657,7 @@ private:
             auto& d = devs_[r];
             if (&d.q != &queue) continue;
             auto& s = ranks_[r].bf16x2;
-            if (!s.packed) s.packed = d.alloc_dev<q4k_muse_bf16x2::bf16>(2 * size_t(muse::df2::max_rows) * max_k);
+            if (!s.packed) s.packed = d.alloc_dev<q4k_muse_bf16x2::bf16>(2 * size_t(verify_rows()) * max_k);
             if (vnni_repack_ && !s.prefill_packed)
                 s.prefill_packed = d.alloc_dev<q4k_muse_bf16x2::bf16>(2 * size_t(muse::kPrefillBf16) * max_k);
             if (!s.sums) s.sums = d.alloc_dev<float>(size_t(muse::kPrefillBf16) * (max_k / 256));
@@ -1702,7 +1744,7 @@ private:
     bool gate_up_ready(int r, const Layer& w, const float* ff_gate, int M) {
         return gate_up_int8(w, r) && int8_ready(r, cfg_.n_embd, M, [&](const void* act, size_t cap, muse::i8fast::Mode mode) {
             return muse::i8fast::gate_up_ok(w.ff_gate.ptr, w.up.ptr, ranks_[r].norm, act, cap, ff_gate, w.ff_gate.N,
-                                            cfg_.n_embd, M, mode, true, int8_.split_ks(w.ff_gate.N, cfg_.n_embd, true));
+                                            cfg_.n_embd, M, mode, true, int8_.split_ks(w.ff_gate.N, cfg_.n_embd, true, M));
         });
     }
     // The launch behind such a kernel. Its float input is stale, so there is no other path to fall back to.
@@ -1741,9 +1783,9 @@ private:
         if (w.vnni_packed) {
             if (int8_launch(queue, src, w.K, M, same_input, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
                     return muse::i8fast::try_project(queue, w.ptr, src, act, cap, dst, w.N, w.K, M, mode, same,
-                                                             int8_.split_ks(w.N, w.K, false), int8_.team);
+                                                             int8_.split_ks(w.N, w.K, false, M), int8_.team);
                 })) return;
-            if (use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, w.N, vnni_min_m_)) {
+            if (use_bf16_verify(M) && q4k_muse_vnni::vnni_verify(M, w.N, vnni_min_m_)) {
                 auto& scratch = bf16x2_scratch(queue, w.K);
                 const bool same = scratch.use.reuse_bf16(same_input);
                 const int ks = q4k_muse_vnni::select_project_ks(M, w.N, w.K);
@@ -1767,8 +1809,8 @@ private:
             return q4k_muse_bf16x2::project(queue, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, M, s.partials);
         }
 #endif
-        if (uniform_q4k_ && verify_mode_on() && M <= muse::df2::max_rows &&
-            muse::muse_verify_chunk_cap(M) == M) {
+        if (uniform_q4k_ && verify_mode_on() && M <= verify_rows() &&
+            muse::muse_verify_chunk_cap(M, verify_rows()) == M) {
             for (int m0 = 0; m0 < M; ) {
                 const int step = std::min(8, M - m0);
                 q4k_uniform::project(queue, w, src + size_t(m0) * w.K, dst + size_t(m0) * w.N, step);
@@ -1795,15 +1837,16 @@ private:
     bool fused_small() const { return fused_env() && ring_.poison == gemma4_ring::PoisonOld::Off; }
     // Shared-launch Q4_K verification. Each fusion has its own DPAS crossover.
     bool fused_q4k(int M) const {
-        return fused_env() && uniform_q4k_ && verify_mode_on() && M <= muse::df2::max_rows &&
-               muse::muse_verify_chunk_cap(M) == M;
+        return fused_env() && uniform_q4k_ && verify_mode_on() && M <= verify_rows() &&
+               muse::muse_verify_chunk_cap(M, verify_rows()) == M;
     }
 
     // normed: the previous layer already wrote this layer's attention norm.
     // records: it wrote it as rounded rows into the int8 scratch, not to a.norm. That is the result of the previous call.
     // next: the following layer, whose attention norm this layer may write.
+    // meta: a tree of up to 16 rows. wide: one of more. Both null: linear rows.
     [[nodiscard]] bool layer(int r, const Layer& w, int M, int ring_pos, bool normed, [[maybe_unused]] bool records, const Layer* next,
-               [[maybe_unused]] const muse::TreeDeviceMeta* meta) {
+               [[maybe_unused]] const muse::TreeDeviceMeta* meta, [[maybe_unused]] const muse::TreeWideMeta* wide) {
         auto& queue = devs_[r].q;
         auto& a = ranks_[r];
         const auto& h = a.layout.heads;
@@ -1856,7 +1899,7 @@ private:
                         {out[0] + at * widths[0], out[1] + at * widths[1], out[2] + at * widths[2], out[3] + at * widths[3]},
                         widths, E, m, scratch.prefill_packed, scratch.sums, vnni_planes());
                 });
-            } else if (all_vnni && use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, total_n, vnni_min_m_)) {
+            } else if (all_vnni && use_bf16_verify(M) && q4k_muse_vnni::vnni_verify(M, total_n, vnni_min_m_)) {
                 const int ks = q4k_muse_vnni::select_project4_ks(M, widths, E);
                 auto& scratch = bf16x2_scratch(queue, E);
                 q4k_muse_vnni::dpas_project4(queue, weights, a.norm, scratch.packed, scratch.sums,
@@ -1894,10 +1937,13 @@ private:
         // The fused kernel rotates whole 128-value heads, as Glimmer does.
         if (!quality_.q8_kv && fused && (!w.plan.uses_rope() || cfg_.rope_dim_swa == D)) {
 #ifndef B70_XE_LPG
-            if (meta)
+            const auto prep = [&](const auto& depth) {
                 prof_emit(muse::launch_qk_prep_tree(queue, a.q, a.k, a.v, w.q_norm, w.k_norm, w.keys, w.values,
                     M, h.h_local, h.kv_local, D, cfg_.rms_eps, w.plan.uses_rope(), pos_, cfg_.rope_theta_swa,
-                    kv_pos, w.plan.window ? ring_.cap : 0, *meta));
+                    kv_pos, w.plan.window ? ring_.cap : 0, depth));
+            };
+            if (wide) prep(wide->depth);
+            else if (meta) prep(*meta);
             else
 #endif
                 prof_emit(muse::launch_qk_prep(queue, a.q, a.k, a.v, w.q_norm, w.k_norm, w.keys, w.values, M, h.h_local,
@@ -1910,6 +1956,10 @@ private:
             if (w.plan.uses_rope()) {
                 auto rotate = [&](float* x, int heads) {
 #ifndef B70_XE_LPG
+                    if (wide) {
+                        muse::launch_rope_tree(queue, x, M, heads, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, wide->depth);
+                        return;
+                    }
                     if (meta) {
                         muse::launch_rope_tree(queue, x, M, heads, D, cfg_.rope_dim_swa, pos_, cfg_.rope_theta_swa, *meta);
                         return;
@@ -1956,21 +2006,24 @@ private:
 #ifndef B70_XE_LPG
             const bool lossless = quality_.mode == QualityMode::Lossless;
             if constexpr (!Q8) {
-                if (quality_.xmx && (meta || !verify_mode_on() || muse::muse_verify_chunk_cap(M) == M) &&
-                    muse::gqa16_xmx_policy_enabled(gqa16_xmx_, lossless, false, verify_mode_on(), M)) {
+                if (quality_.xmx && (meta || wide || !verify_mode_on() || muse::muse_verify_chunk_cap(M) == M) &&
+                    muse::gqa16_xmx_policy_enabled(gqa16_xmx_, lossless, false, verify_mode_on(), M, wide ? wide_rows_ : muse::df2::max_rows)) {
                     muse::GqaGateQuant gq;
                     if (merge_gate_quant_)
                         (void)wo_ready([&](void* act, size_t cap, muse::i8fast::Mode mode) {
                             gq = {a.gate, act, cap, mode};
                             return true;
                         });
-                    if (muse::try_launch_muse_gqa16_xmx(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
-                                                        scale, w.plan.window, meta, gq, &gated_records)) {
+                    if (wide ? muse::try_launch_muse_gqa16_xmx_wide(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                                                                    scale, w.plan.window, wide, gq, &gated_records)
+                             : muse::try_launch_muse_gqa16_xmx(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                                                               scale, w.plan.window, meta, gq, &gated_records)) {
                         if (gated_records) records_of_attn(gq.mode);
                         return;
                     }
                 }
             }
+            if (wide) throw std::logic_error("Muse: no attention for this wide tree");   // the paths below know 16 rows or no tree
             // Every row in one call, as the paths below do it: trees always, linear rows where B70_VERIFY_CHUNK allows it.
             if (M <= muse::df2::max_rows &&
                 muse::gqa16_decode_policy_enabled(gqa16_decode_, meta != nullptr, fused, verify_mode_on(),
@@ -2087,7 +2140,7 @@ private:
                 need_records(ff_records, same);
                 return muse::i8fast::try_gate_up_swiglu(queue, w.ff_gate.ptr, w.up.ptr, a.norm, act, cap, ff_gate,
                                                         w.ff_gate.N, E, M, mode, same,
-                                                        int8_.split_ks(w.ff_gate.N, E, true), int8_.gate_up_team());
+                                                        int8_.split_ks(w.ff_gate.N, E, true, M), int8_.gate_up_team());
             });
         need_records(ff_records, direct_ff || int8_ff);
         if (direct_ff) bf16x2_scratch(queue, E).use.int8 = {};
@@ -2101,7 +2154,7 @@ private:
         } else if (fused_q4k(M) && same_ff_layout && w.ff_gate.N == a.layout.ff_local) {
 #ifndef B70_XE_LPG
             const int total_n = w.ff_gate.N + w.up.N;
-            if (w.ff_gate.vnni_packed && use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, total_n, vnni_min_m_)) {
+            if (w.ff_gate.vnni_packed && use_bf16_verify(M) && q4k_muse_vnni::vnni_verify(M, total_n, vnni_min_m_)) {
                 auto& scratch = bf16x2_scratch(queue, E);
                 const int ks = q4k_muse_vnni::select_gate_up_ks(M, w.ff_gate.N, E);
                 q4k_muse_vnni::dpas_gate_up_swiglu(queue, w.ff_gate.ptr, w.up.ptr, a.norm, scratch.packed,
@@ -2160,7 +2213,14 @@ private:
 
     void forward(const int32_t* tokens, int M, int scores, int32_t* out, bool skip = false,
                  const muse::df2::DdTreePlan* tree = nullptr) {
-        if (!tokens || M < 1 || M > prefill_rows() || scores < 0 || scores > muse::df2::max_rows || scores > M)
+#ifndef B70_XE_LPG
+        const bool wide_tree = tree && tree->is_tree && tree->n > muse::df2::max_rows;
+        const int most_scores = wide_tree ? wide_rows_ : muse::df2::max_rows;
+#else
+        constexpr bool wide_tree = false;
+        constexpr int most_scores = muse::df2::max_rows;
+#endif
+        if (!tokens || M < 1 || M > prefill_rows() || scores < 0 || scores > most_scores || scores > M)
             throw std::invalid_argument("Muse: invalid token chunk");
         check_append(M); // preserve the engine's whole-append prefill target
         bool has_picture = false;
@@ -2188,12 +2248,19 @@ private:
         }
 
         const muse::TreeDeviceMeta* meta = nullptr;
+        const muse::TreeWideMeta* wide = nullptr;
 #ifndef B70_XE_LPG
         muse::TreeDeviceMeta device_meta{};
+        muse::TreeWideMeta wide_meta{};
         if (tree && tree->is_tree) {
             if (tree->n != M || scores != M) throw std::logic_error("Muse: invalid tree verification width");
-            device_meta = muse::tree_device_meta(*tree);
-            meta = &device_meta;
+            if (wide_tree) {
+                wide_meta = muse::tree_wide_meta(*tree);
+                wide = &wide_meta;
+            } else {
+                device_meta = muse::tree_device_meta(*tree);
+                meta = &device_meta;
+            }
         }
 #endif
         // Reserve all physical DFS rows, including siblings at the same
@@ -2215,7 +2282,7 @@ private:
             VerifyScope rank_verify(verifying);
             auto& a = ranks_[r];
             auto& queue = devs_[r].q;
-            const bool small = M <= muse::df2::max_rows && !has_picture;
+            const bool small = (M <= muse::df2::max_rows || wide_tree) && !has_picture;
             ProfScope prof(queue, r == 0 ? prof_ : nullptr);
             prof.next("embed");
             if (small) {
@@ -2249,7 +2316,7 @@ private:
                 }
                 const bool chain = fused_small();
                 records = layer(r, a.layers[il], M, ring_pos, chain && il > 0, records,
-                      chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr, meta);
+                      chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr, meta, wide);
 #ifdef ARCANE_MUSE_TEST_PROBE
                 if (r == 0 && observe_) observe_(queue, a.x, pos_, M, il + 1);
 #endif
@@ -2332,8 +2399,8 @@ private:
         }
         // The engine has already appended the anchor. Only the proposed
         // ancestors of each row belong in that row's repetition penalty.
-        uint64_t positions[muse::df2::max_rows];
-        uint32_t picks[muse::df2::max_rows];
+        uint64_t positions[muse::df2::kVerifyTreeMaxRows];
+        uint32_t picks[muse::df2::kVerifyTreeMaxRows];
         std::vector<std::vector<int32_t>> histories(scores);
         for (int m = 0; m < scores; ++m) {
             if (tree && tree->is_tree) {

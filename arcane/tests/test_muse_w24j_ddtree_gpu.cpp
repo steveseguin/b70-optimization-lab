@@ -137,10 +137,8 @@ void lattice() {
     HOST_CHECK(plan.depth[3] == 1); // tied children of parent zero win over parent one
     std::fill_n(scores, topk, -std::numeric_limits<float>::infinity());
     HOST_CHECK(build().n == 1);
-    for (int bad : {-1, 0, 16}) {
-        rejects([&] { build(bad); });
-        rejects([&] { build(1, bad); });
-    }
+    for (int bad : {-1, 0, 16}) rejects([&] { build(bad); });
+    for (int bad : {-1, 0, 32}) rejects([&] { build(1, bad); });
     for (float bad : {-1.f, 0.f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()})
         rejects([&] { build(1, 1, bad); });
     for (float bad : {-1.f, 1.1f, std::numeric_limits<float>::quiet_NaN()})
@@ -177,7 +175,7 @@ int host_tests() {
     int count = 0;
     shapes({}, {}, 0, count);
     HOST_CHECK(count == 626);
-    for (int bad : {0, 17})
+    for (int bad : {0, 33})
         rejects<std::logic_error>([&] { DdTreePlan p; p.n = bad; finalize_tree_plan(p); });
     rejects<std::logic_error>([] { DdTreePlan p; p.parent[0] = 0; finalize_tree_plan(p); });
     for (int parent : {-1, 1, 3}) {

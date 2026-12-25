@@ -34,31 +34,37 @@ inline int accepted_prefix(const int32_t* inputs, const int32_t* predictions, in
 namespace b70::muse::df2 {
 // Geometry constants and validate() live in runtime/muse_df2_validate.hpp.
 
+// Rows of one verification tree. The drafter still proposes at most proposals = 15 tokens in depth, so a path has at most max_rows
+// rows; only the number of nodes grows. More than max_rows rows need B70_MUSE_WIDE_TREE.
+inline constexpr int kVerifyTreeMaxRows = 32;
+static_assert(kVerifyTreeMaxRows >= max_rows && kVerifyTreeMaxRows <= 32);   // bits of anc_mask
+
 struct DdTreePlan {
     int n = 1;
     bool is_tree = false;
-    int8_t parent[max_rows]{-1};
-    int8_t depth[max_rows]{};
-    uint16_t anc_mask[max_rows]{};
-    uint8_t anc_row[max_rows][max_rows]{};
-    int32_t tokens[max_rows]{};
+    int8_t parent[kVerifyTreeMaxRows]{-1};
+    int8_t depth[kVerifyTreeMaxRows]{};
+    uint32_t anc_mask[kVerifyTreeMaxRows]{};
+    uint8_t anc_row[kVerifyTreeMaxRows][max_rows]{};
+    int32_t tokens[kVerifyTreeMaxRows]{};
 };
 
 inline void finalize_tree_plan(DdTreePlan& plan) {
-    if (plan.n < 1 || plan.n > max_rows || plan.parent[0] != -1)
+    if (plan.n < 1 || plan.n > kVerifyTreeMaxRows || plan.parent[0] != -1)
         throw std::logic_error("Muse DDTree: invalid size or root");
     plan.is_tree = false;
     plan.depth[0] = 0;
-    plan.anc_mask[0] = uint16_t(1u);
+    plan.anc_mask[0] = 1u;
     plan.anc_row[0][0] = 0;
     for (int i = 1; i < plan.n; ++i) {
         const int p = plan.parent[i];
         // DFS can only extend the previous row or backtrack to one of its ancestors.
-        if (p < 0 || p >= i || !(plan.anc_mask[i - 1] & uint16_t(1u << p)))
+        if (p < 0 || p >= i || !(plan.anc_mask[i - 1] & (1u << p)))
             throw std::logic_error("Muse DDTree: invalid DFS parent");
+        if (plan.depth[p] + 1 >= max_rows) throw std::logic_error("Muse DDTree: path too deep");
         plan.is_tree |= p != i - 1;
         plan.depth[i] = plan.depth[p] + 1;
-        plan.anc_mask[i] = uint16_t(plan.anc_mask[p] | uint16_t(1u << i));
+        plan.anc_mask[i] = plan.anc_mask[p] | (1u << i);
         std::copy_n(plan.anc_row[p], plan.depth[i], plan.anc_row[i]);
         plan.anc_row[i][plan.depth[i]] = uint8_t(i);
     }
@@ -67,7 +73,7 @@ inline void finalize_tree_plan(DdTreePlan& plan) {
 inline DdTreePlan build_ddtree_from_lattice(int32_t anchor, int n_draft, const int32_t* cand_ids,
                                             const float* scores, int tree_nodes, float tree_temp = 1.f,
                                             float tree_cut = 0.02f) {
-    if (!cand_ids || !scores || n_draft < 1 || n_draft > proposals || tree_nodes < 1 || tree_nodes > proposals ||
+    if (!cand_ids || !scores || n_draft < 1 || n_draft > proposals || tree_nodes < 1 || tree_nodes >= kVerifyTreeMaxRows ||
         !(tree_temp > 0.f && std::isfinite(tree_temp)) || !(tree_cut >= 0.f && tree_cut <= 1.f))
         throw std::invalid_argument("Muse DDTree: invalid lattice parameters");
 
@@ -78,7 +84,7 @@ inline DdTreePlan build_ddtree_from_lattice(int32_t anchor, int n_draft, const i
         int32_t token;
         double logp;
     };
-    Node nodes[max_rows], frontier[proposals * topk];
+    Node nodes[kVerifyTreeMaxRows], frontier[(kVerifyTreeMaxRows - 1) * topk];
     nodes[0] = {-1, 0, 0, anchor, 0.};
     int count = 1, end = 0;
     while (count <= tree_nodes) {
@@ -141,7 +147,7 @@ inline DdTreePlan build_ddtree_from_lattice(int32_t anchor, int n_draft, const i
 }
 
 inline int accept_ddtree(const DdTreePlan& plan, const int32_t* predictions, const std::vector<int32_t>* stops,
-                         int32_t out_emitted[max_rows], int out_path_rows[max_rows]) {
+                         int32_t out_emitted[kVerifyTreeMaxRows], int out_path_rows[kVerifyTreeMaxRows]) {
     int cur = 0, keep = 0;
     out_path_rows[0] = 0;
     for (;;) {
@@ -198,6 +204,17 @@ inline float parse_ddtree_temp(const char* s) {
     const float temp = parse_ddtree_float(s, 1.f, error);
     if (temp <= 0.f) throw std::invalid_argument(error);
     return temp;
+}
+
+// B70_MUSE_WIDE_TREE: the rows of a verification tree. 0 or unset: off, 1: 32, or 25 .. 32. 17 .. 24 rows would leave an empty tile of
+// eight in every int8 kernel.
+inline int parse_wide_tree(const char* s) {
+    if (!s || !*s) return 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (*s < '0' || *s > '9' || (*s == '0' && s[1] != '\0') || *end || (v != 0 && v != 1 && (v < 25 || v > kVerifyTreeMaxRows)))
+        throw std::invalid_argument("Muse: B70_MUSE_WIDE_TREE must be 0, 1 or 25..32");
+    return v == 1 ? kVerifyTreeMaxRows : int(v);
 }
 
 inline int parse_ddtree_nodes(const char* s) {

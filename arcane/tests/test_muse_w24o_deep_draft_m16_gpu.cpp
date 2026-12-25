@@ -59,8 +59,8 @@ static void check_meta_and_paths(const DdTreePlan& plan) {
 
 static void test_policy_16() {
     static_assert(kPolicyMaxRows == 16 && max_rows == 16 && proposals == 15);
-    static_assert(sizeof(TreeDeviceMeta) == 136 && sizeof(TreePathRows) == 8);
-    static_assert(sizeof(DdTreePlan::anc_mask[0]) == 2);
+    static_assert(sizeof(TreeDeviceMeta) == 136 && sizeof(TreePathRows) == 16);
+    static_assert(sizeof(DdTreePlan::anc_mask[0]) == 4);
     for (int k = 1; k <= 15; ++k) {
         auto p = resolve_spec_policy(1, true, true, k, nullptr, nullptr, true, true);
         HCHECK(p.start == k && p.lo == k && p.hi == k && !p.adaptive);
@@ -131,7 +131,9 @@ static void test_trees_16() {
     rejects([&] { tree_path_rows(bad0, 2); });
     int bad1[3] = {0, 5, 5};
     rejects([&] { tree_path_rows(bad1, 3); });
-    int bad2[2] = {0, 16};
+    int wide_ok[2] = {0, 16};
+    HCHECK(tree_path_rows(wide_ok, 2).at(1) == 16);
+    int bad2[2] = {0, 32};
     rejects([&] { tree_path_rows(bad2, 2); });
 }
 

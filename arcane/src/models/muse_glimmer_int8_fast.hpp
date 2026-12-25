@@ -19,7 +19,8 @@
 //         converted once per 256 K.
 //
 // Kernels:
-//   Split (M <= 32; gate / up M <= 16)  KS threads share the K of 16 columns, read their own weights and add up in SLM.
+//   Split (M <= 32)                     KS threads share the K of 16 columns, read their own weights and add up in SLM.
+//                                       Gate / up above 16 rows: twice KS threads, a half of the rows each (SplitGateUp32Kernel).
 //   Team  (above)                       one work-group owns all rows of 32 columns (gate / up: 16 columns of both
 //                                       matrices) and stages the weights in SLM, three buffers and a split barrier.
 //   TeamTile (above 128 rows, Team::balanced)  the same schedule with 16 columns per work-group: twice the work-groups
@@ -47,7 +48,7 @@ namespace b70::muse::i8fast {
 
 enum class Mode { p32, p256 };
 
-inline constexpr int kMinRows = 2, kMaxRows = 512, kSplitRows = 32, kSplitRowsGateUp = 16;
+inline constexpr int kMinRows = 2, kMaxRows = 512, kSplitRows = 32, kSplitRowsNarrow = 16;
 inline constexpr int kMaxDim = 1 << 20;   // keeps every size below in range
 inline constexpr int kBias = 0x4b400000;  // 12582912.0f = 1.5 * 2^23
 inline constexpr float kBiasF = 12582912.0f;
@@ -95,14 +96,28 @@ static_assert(scratch_bytes(512, 33280) <= prefill_packed_bytes(33280) &&
               scratch_bytes(512, 19968) <= prefill_packed_bytes(19968));
 
 // Threads per 16 columns in the split kernel: as many as fit the 2048 hardware threads of a B70 in one wave. It does not
-// depend on M, so a row keeps its bits for every M <= 32.
+// depend on M, so a row keeps its bits for every M <= 16, and for every M in 17 .. 32 (wide_ks below).
 inline constexpr int select_ks(int width, int K) noexcept {
     for (int ks : {8, 4, 3, 2})
         if (width / 16 * ks <= 2048 && K / 256 >= ks) return ks;
     return 1;
 }
-// The split kernels run up to 32 rows (gate / up: 16), the team kernels above.
-inline constexpr bool split_rows(int M, bool gate_up) noexcept { return M <= (gate_up ? kSplitRowsGateUp : kSplitRows); }
+// 17 .. 32 rows: the fastest split of the target's matrices on card 0, select_ks for every other shape. Up to 16 rows nothing here
+// applies. test_muse_1x_w1i_gpu.cpp times the others. try_project2 and try_project3 keep select_ks, and with it their promise of
+// the bits of separate launches for the shapes that are not listed here.
+inline constexpr int wide_ks(int width, int K, Mode mode, bool gate_up) noexcept {
+    if (gate_up) {
+        for (int ks : {8, 6, 4, 3, 2})
+            if (K / 256 >= ks) return ks;
+        return 1;
+    }
+    if (width == 4608 && K == 6656) return 6;                             // Q, K, V and the attention gate (split/non-fused)
+    if (width == 6656 && K == 19968) return mode == Mode::p256 ? 4 : 8;   // down
+    if (width == 202048 && K == 6656 && mode == Mode::p32) return 2;      // head
+    return select_ks(width, K);
+}
+// The split kernels run up to 32 rows, the team kernels above.
+inline constexpr bool split_rows(int M, [[maybe_unused]] bool gate_up) noexcept { return M <= kSplitRows; }
 inline constexpr bool ks_ok(int ks, int K) noexcept {   // 0: select_ks
     return ks == 0 || ((ks == 1 || ks == 2 || ks == 3 || ks == 4 || ks == 6 || ks == 8) && K / 256 >= ks);
 }
@@ -145,8 +160,9 @@ struct Config {
     // Threads per 16 columns of the split kernels for the two largest matrices of the target, 0 = select_ks. Measured on card 0
     // against select_ks at 16 and 3 rows: gate / up 6 instead of 1 (1.3% and 4%), down 3 instead of 4 (1.6 to 2.4% and 1.3%).
     // The sums over K run in another order: other bits, relL2 below 1e-6. No M here either, see select_ks.
-    int split_ks(int N, int K, bool gate_up) const noexcept {
-        if (!tune) return 0;
+    // M > 16 returns 0 so wide_ks applies even when B70_MUSE_INT8_BW_TUNE=1.
+    int split_ks(int N, int K, bool gate_up, int M = 0) const noexcept {
+        if (!tune || M > kSplitRowsNarrow) return 0;
         return gate_up ? (N == 19968 && K == 6656 ? 6 : 0) : N == 6656 && K == 19968 ? 3 : 0;
     }
     Team gate_up_team() const noexcept { return tune ? Team::balanced : Team::whole; }
@@ -832,6 +848,63 @@ struct SplitKernel : Props {
     }
 };
 
+// Gate / up of 17 .. 32 rows. Four sums of 8 x 16 are all a thread can hold, that is 16 rows of both matrices, so a work-group
+// has two halves of KS threads: rows 0 .. 15 and 16 .. 31 of the same 16 columns. Each half is a SplitKernel<MO, 2, KS, true> with
+// its own records and its own half of the SLM, and gives its bits. The halves never wait for each other before the sums over K;
+// they only sit on one Xe core, so that the second one finds the weights in L1.
+template <Mode MO, int KS, Read R = Read::cached>
+struct SplitGateUp32Kernel : Props {
+    static constexpr int NP = 2, MT = 2, kLocal = 2 * KS, kCols = 16;
+    static constexpr uint32_t kPart = MT * 512, kHalf = KS * NP * kPart, kSlm = 2 * kHalf;
+    static_assert(kSlm == 2048u * kLocal && kLocal <= 64);
+    Args a;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        if constexpr (KS > 1) es::slm_init<kSlm>();
+        constexpr auto al = es::properties{es::alignment<64>};
+        const int tid = int(it.get_local_id(0)), half = tid / KS, part = tid % KS;
+        const int col = int(it.get_group(0)) * 16, blocks = a.K / 256, m0 = half * 16;
+        Acc tot[NP][MT];
+        #pragma unroll
+        for (int p = 0; p < NP; ++p) {
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) tot[p][i] = 0.0f;
+        }
+        const int end = vnni::partition_start(blocks, part + 1, KS);
+        #pragma unroll 1
+        for (int b = vnni::partition_start(blocks, part, KS); b < end; ++b) {
+            const TileSource<NP, R> src{vnni::tile(a.w0, col, b, a.K), vnni::tile(a.w1, col, b, a.K)};
+            add_block<MO, MO == Mode::p32, MT, NP>(tot, a.rec + (size_t(b) * a.mtiles + half * MT) * kRec<MO>, src);
+        }
+        if constexpr (KS == 1) {
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) store_rows(a.y0, a.n0, a.M, m0 + i * 8, col, swiglu<128>(tot[0][i], tot[1][i]));
+        } else {
+            const uint32_t base = uint32_t(half) * kHalf;
+            #pragma unroll
+            for (int p = 0; p < NP; ++p) {
+                #pragma unroll
+                for (int i = 0; i < MT; ++i) {
+                    const uint32_t o = base + uint32_t(part * NP + p) * kPart + uint32_t(i) * 512u;
+                    es::slm_block_store<float, 64>(o, es::simd<float, 64>(tot[p][i].template select<64, 1>(0)), al);
+                    es::slm_block_store<float, 64>(o + 256u, es::simd<float, 64>(tot[p][i].template select<64, 1>(64)), al);
+                }
+            }
+            es::barrier();
+            const auto sum = [&](int p, int row) SYCL_ESIMD_FUNCTION {
+                es::simd<float, 16> v = es::slm_block_load<float, 16>(base + uint32_t(p) * kPart + uint32_t(row) * 64u, al);
+                #pragma unroll
+                for (int k = 1; k < KS; ++k)
+                    v += es::slm_block_load<float, 16>(base + uint32_t(k * NP + p) * kPart + uint32_t(row) * 64u, al);
+                return v;
+            };
+            const int rows = std::min(16, a.M - m0);
+            #pragma unroll 1
+            for (int row = part; row < rows; row += KS)
+                es::block_store<float, 16>(a.y0 + size_t(m0 + row) * a.n0 + col, swiglu<16>(sum(0, row), sum(1, row)), al);
+        }
+    }
+};
+
 // ROWS >= M rows. A thread holds four sums of 8 x 16 (p32: two): 8 MT rows of one column tile, or of gate and up.
 template <Mode MO, int ROWS, bool GU>
 struct TeamKernel : Props {
@@ -1099,13 +1172,32 @@ inline void submit_split(sycl::queue& q, const Args& a, int ks) {
         default: return submit<SplitKernel<MO, MT, 1, GU>>(q, a);
     }
 }
+// Requires a.M in [17, 32] (a.mtiles == 4) so half = 1 reads valid rows 16..31.
+template <Mode MO>
+inline void submit_gate_up32(sycl::queue& q, const Args& a, int ks) {
+    if (a.M <= kSplitRowsNarrow || a.M > kSplitRows || a.mtiles != 4)
+        throw std::logic_error("Muse: SplitGateUp32Kernel requires M in [17, 32] and mtiles == 4");
+    switch (ks) {
+        case 8: return submit<SplitGateUp32Kernel<MO, 8>>(q, a);
+        case 6: return submit<SplitGateUp32Kernel<MO, 6>>(q, a);
+        case 4: return submit<SplitGateUp32Kernel<MO, 4>>(q, a);
+        case 3: return submit<SplitGateUp32Kernel<MO, 3>>(q, a);
+        case 2: return submit<SplitGateUp32Kernel<MO, 2>>(q, a);
+        default: return submit<SplitGateUp32Kernel<MO, 1>>(q, a);
+    }
+}
 template <Mode MO, bool GU>
 inline void gemm(sycl::queue& q, const Args& a, int ks, [[maybe_unused]] Team team) {
-    if (!ks) ks = select_ks(a.n0 + a.n1 + a.n2 + a.n3, a.K);
+    if (!ks) {
+        const int width = a.n0 + a.n1 + a.n2 + a.n3;
+        ks = a.M <= kSplitRowsNarrow ? select_ks(width, a.K) : wide_ks(width, a.K, MO, GU);
+    }
     if (a.M <= 8) return submit_split<MO, 1, GU>(q, a, ks);
-    if (a.M <= 16) return submit_split<MO, 2, GU>(q, a, ks);
-    if constexpr (!GU)
-        if (a.M <= kSplitRows) return submit_split<MO, 4, GU>(q, a, ks);
+    if (a.M <= kSplitRowsNarrow) return submit_split<MO, 2, GU>(q, a, ks);
+    if (a.M <= kSplitRows) {
+        if constexpr (GU) return submit_gate_up32<MO>(q, a, ks);
+        else return submit_split<MO, 4, GU>(q, a, ks);
+    }
     if constexpr (MO == Mode::p32)
         if (a.M <= 64) return submit<TeamKernel<MO, 64, GU>>(q, a);
     if constexpr (GU && MO == Mode::p256)
@@ -1197,7 +1289,7 @@ inline void launch_attn_gate_quant(sycl::queue& q, const float* x, const float* 
     if (!q.is_in_order() || !project2_ok(w, x, scratch, cap, y, n, K, M, mode, same_input, team)) return false;
     if (!same_input) launch_quant(q, x, scratch, M, K, mode);
     launch<false>(q, Args{w[0], w[1], nullptr, nullptr, y[0], y[1], nullptr, nullptr, n[0], n[1], 0, 0, 0, 0, 0,
-                          static_cast<const uint8_t*>(scratch), K, M, pad_rows(M) / 8}, mode, 0, team);
+                          static_cast<const uint8_t*>(scratch), K, M, pad_rows(M) / 8}, mode, split_rows(M, false) ? select_ks(n[0] + n[1], K) : 0, team);
     return true;
 }
 
