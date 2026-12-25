@@ -1359,6 +1359,14 @@ def _discover_safetensors(entry: ModelEntry, roots: list[Path], ple: str | None)
             return
 
 
+def _local_gguf_name(path: Path, meta: dict[str, Any]) -> str:
+    # Some conversions set general.name to the 40-hex HF snapshot directory.
+    name = meta.get("name")
+    if not isinstance(name, str) or not name.strip() or re.fullmatch(r"[0-9a-fA-F]{40}", name.strip()):
+        return path.stem
+    return name
+
+
 def discover_models(
     extra_dirs: list[str | Path] | None = None,
     *,
@@ -1436,7 +1444,7 @@ def discover_models(
         entries.append(
             ModelEntry(
                 id=slug,
-                name=meta.get("name") or p.stem,
+                name=_local_gguf_name(p, meta),
                 tier=tier,
                 engine=engine,
                 architecture=arch,
@@ -1564,7 +1572,7 @@ def resolve_model(
         )
         return ModelEntry(
             id=p.stem.lower().replace("_", "-"),
-            name=meta.get("name") or p.stem,
+            name=_local_gguf_name(p, meta),
             tier=tier,
             engine=engine,
             architecture=arch,

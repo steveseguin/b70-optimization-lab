@@ -68,7 +68,9 @@ about 3.5 GiB on disk after installation. Allow extra room for temporary files.
 
 Installing the CLI from a checkout still selects the pinned runtime by default.
 After [building the current source](../arcane/README.md#b70-ahead-of-time-build),
-select that executable explicitly from the repository root.
+select that executable explicitly from the repository root in the same
+oneAPI shell. If you opened a new Linux shell, load the runtime libraries
+first with `source /opt/intel/oneapi/setvars.sh` for a standard install.
 
 ```bash
 b70 serve qwen3.5-4b --engine "$PWD/arcane/build/b70_engine" --ctx 8k --port 8001
@@ -247,6 +249,12 @@ journalctl -k -b --no-pager | grep -iE 'xe .*firmware|GuC|HuC'
   For a source build, load the full oneAPI environment with
   `source /opt/intel/oneapi/setvars.sh` before `sycl-ls`. The compiler-only
   environment can leave the Level Zero adapter unavailable.
+- **GPU video acceleration fails while text generation works.** On Linux,
+  run `vainfo --display drm --device /dev/dri/renderD128` with the render
+  node for your card. If libva tries `xe_drv_video.so` and fails, check
+  `apt-cache policy libva2 intel-media-va-driver` on Ubuntu. Updating those
+  packages together enabled the iHD driver on a B70. This check is optional
+  for text inference.
 - **The kernel recommends a newer GuC.** Record the loaded version,
   recommended version and firmware filename. Ubuntu can ship the same
   file across package revisions. Check the boot log again after the next

@@ -203,6 +203,16 @@ class TestCatalogAndDiscovery(unittest.TestCase):
                         self.assertEqual((entry.architecture, entry.tier, entry.engine), (arch, tier, engine))
                         self.assertEqual(planner._select_adapter(entry).name, engine)
 
+    def test_local_gguf_uses_filename_for_snapshot_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            snapshot = _make_synthetic_gguf(root / "local-lfm-Q8_0.gguf", "lfm2", "aB01234567" * 4)
+            named = _make_synthetic_gguf(root / "other.gguf", "lfm2", "Liquid 2.6B")
+            entries = {e.local_path: e for e in catalog.discover_models(extra_dirs=[root])}
+            for path, expected in ((snapshot, snapshot.stem), (named, "Liquid 2.6B")):
+                self.assertEqual(catalog.resolve_model(str(path)).name, expected)
+                self.assertEqual(entries[str(path)].name, expected)
+
     def test_discover_pins_tier1_and_finds_tier2_gguf(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
