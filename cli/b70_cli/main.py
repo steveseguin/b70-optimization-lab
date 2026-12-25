@@ -30,6 +30,7 @@ from .downloader import (
     explicit_inkling2_worker,
     find_installed_inkling2_engine,
     find_installed_universal_engine,
+    inkling_native_serve_supported,
     install_inkling2_release,
     pull_model,
     require_runtime,
@@ -494,8 +495,13 @@ def _stream_chat(base_url: str, model: str, messages: list[dict[str, str]], max_
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    rep = run_doctor()
-    if getattr(args, "fix", False) and not rep.server_python:
+    ink_dir = find_installed_inkling2_engine()
+    # Some older unified bundles still use server.py. Follow the planner's
+    # capability check, including its native-only explicit worker override.
+    legacy_inkling = bool(ink_dir and not os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
+                          and not inkling_native_serve_supported(ink_dir))
+    rep = run_doctor(legacy_inkling=legacy_inkling)
+    if getattr(args, "fix", False) and (WINDOWS or legacy_inkling) and not rep.server_python:
         venv_dir = get_b70_home() / "venv"
         print(f"Bootstrapping server Python venv in {venv_dir} (aiohttp, jinja2, pillow)...", file=sys.stderr)
         subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
@@ -503,10 +509,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             [str(venv_dir / ("Scripts/pip.exe" if WINDOWS else "bin/pip")), "install", "-q", "aiohttp", "jinja2", "pillow"],
             check=True,
         )
-        rep = run_doctor()
+        rep = run_doctor(legacy_inkling=legacy_inkling)
     # Only the explicit doctor command needs the optional speech helper probes.
     # Daemon status requests also use run_doctor().
-    ink_dir = find_installed_inkling2_engine()
     univ_dir = find_installed_universal_engine()
     rep.asr_helper = check_asr_helper(univ_dir or ink_dir)
     rep.tts_helper = check_tts_helper(univ_dir or ink_dir)
@@ -535,7 +540,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         absent = "set B70_ENGINE_DIR to a native bundle" if WINDOWS else "auto-download on demand"
         print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else absent} | b70-universal={'OK (' + univ_dir.name + ')' if univ_dir else absent}")
-    print(f"Server Python : {rep.server_python or 'not installed (only needed for pre-M9 inkling2 bundles with bin/ink_run; universal_server.py uses pure stdlib)'}")
+    if legacy_inkling:
+        print(f"Server Python : {rep.server_python or 'missing aiohttp or jinja2 for legacy Inkling'}")
+    else:
+        print("Server Python : Arcane uses the Python standard library")
     print(f"llama-server  : {rep.llama_server or 'not found (Tier-2 universal fallback optional)'}")
     print(f"ctxkeeper     : {rep.ctxkeeper_path or 'not found (optional)'}")
     print(f"FFmpeg        : {rep.ffmpeg or 'not found'} | ffprobe {rep.ffprobe or 'not found'} (optional)")
@@ -1402,7 +1410,9 @@ def cmd_info(args: argparse.Namespace) -> int:
         print(f"    Busiest r{info['busiest_rank']}{card}  {gib(info['busiest_rank_used_gib'])} "
               f"(weights {gib(info['busiest_rank_weights_gib'])}, companions {gib(info['busiest_rank_companions_gib'])})")
         print(f"    Weight room {gib(info['busiest_rank_weight_headroom_gib'])} before target KV/runtime")
-    print(f"    Headroom    {gib(info['headroom_per_rank_gib'])}")
+    remaining = info["headroom_per_rank_gib"]
+    reserve_note = " before workspace reserve" if remaining is not None else ""
+    print(f"    Headroom    {gib(remaining)}{reserve_note}")
     print(f"  {info['assumptions']}")
     detail = draft.get("disabled_reason") or draft["path"] or (
         "needs a matching GGUF" if draft["source"] == "external" else draft["source"])
@@ -1501,7 +1511,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_doc = sub.add_parser("doctor", help="Inspect host memory, B70 GPUs, PCIe BARs, runtime libraries and tools.")
-    p_doc.add_argument("--fix", action="store_true", help="Auto-bootstrap server Python venv if aiohttp/jinja2 missing.")
+    p_doc.add_argument("--fix", action="store_true", help="Create a Python environment for legacy Inkling if needed.")
     p_doc.add_argument("--json", action="store_true", help="Output JSON.")
     p_doc.set_defaults(func=cmd_doctor)
 

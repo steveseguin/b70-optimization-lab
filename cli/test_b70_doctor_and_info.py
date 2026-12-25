@@ -68,14 +68,14 @@ class TestPassiveDoctor(OfflineCase):
         self.patch(hardware, "get_locks_dir", return_value=self.root / "locks")
         self.patch(hardware, "ONEAPI_LIB_CANDIDATES", new=())
         self.patch(hardware, "parse_glibc_version", return_value=("2.39", True))
-        self.patch(hardware, "find_server_python", return_value="/python")
+        self.server_python = self.patch(hardware, "find_server_python", return_value="/python")
         self.patch(hardware, "find_llama_server", return_value=None)
         self.patch(hardware, "find_ctxkeeper", return_value=None)
         self.patch(hardware.shutil, "disk_usage", return_value=SimpleNamespace(free=80 * GIB))
         self.which = self.patch(hardware.shutil, "which", return_value=None)
         self.loader = self.patch(subprocess, "check_output", return_value="")
         self.process = self.patch(subprocess, "run", return_value=SimpleNamespace(stdout=""))
-        self.patch(main, "find_installed_inkling2_engine", return_value=None)
+        self.inkling = self.patch(main, "find_installed_inkling2_engine", return_value=None)
         self.bundle = self.patch(main, "find_installed_universal_engine", return_value=None)
         self.memory = self.patch(hardware, "_read_meminfo_gib", return_value={
             "MemTotal": 16, "MemAvailable": 8, "SwapFree": 0, "SwapTotal": 0,
@@ -84,6 +84,48 @@ class TestPassiveDoctor(OfflineCase):
         self.slot.mkdir(parents=True)
         for name, value in (("vendor", "0x8086"), ("device", "0xe223"), ("class", "0x030000")):
             (self.slot / name).write_text(value)
+
+    def _inkling_bundle(self, *, native):
+        self.inkling.return_value = self.bundle.return_value = self.root
+        for name in ("bin/b70_engine", "server.py", "serve/universal_server.py"):
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+        (self.root / "manifest.json").write_text(json.dumps({"inkling_native_serve": native}))
+
+    def test_fresh_and_native_doctor_skip_legacy_python_install(self):
+        self.patch(hardware, "_neo_version", return_value=None)
+        self.server_python.return_value = None
+        for state in ("fresh", "native"):
+            with self.subTest(state=state):
+                if state == "native":
+                    self._inkling_bundle(native=True)
+                status = self.cli("doctor", "--fix", "--json")
+                self.assertIsNone(status["server_python"])
+                self.assertEqual(status["warnings"], [])
+                self.assertEqual(status["fixes"], [])
+                self.assertIn("Python standard library", self.cli("doctor"))
+                self.process.assert_not_called()
+
+    def test_legacy_unified_bundle_warns_and_can_fix_python(self):
+        self.patch(hardware, "_neo_version", return_value=None)
+        self.server_python.return_value = None
+        self._inkling_bundle(native=False)
+        status = self.cli("doctor", "--json")
+        self.assertIn("aiohttp", status["warnings"][0])
+        self.assertIn("venv", status["fixes"][0])
+        self.process.assert_not_called()
+        self.server_python.side_effect = [None, "/fixed/python"]
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(StringIO()):
+            self.assertEqual(main.main(["doctor", "--fix", "--json"]), 0)
+        self.assertEqual(self.process.call_count, 2)
+        self.assertIn("venv", self.process.call_args_list[0].args[0])
+        self.assertIn("aiohttp", self.process.call_args_list[1].args[0])
+        fixed = json.loads(output.getvalue())
+        self.assertEqual(fixed["server_python"], "/fixed/python")
+        self.assertEqual(fixed["warnings"], [])
+        self.assertEqual(fixed["fixes"], [])
 
     def test_bar_resources_are_only_statted_once_and_largest_wins(self):
         original_stat, original_open = Path.stat, Path.open
@@ -283,6 +325,7 @@ class TestModelInfo(OfflineCase):
         self.assertEqual(result["drafter"]["kind"], "PromptLookup")
         self.assertIn("--lookup", result["launch_command"])
         text = self.cli("info", model, "--cards", "4,2", "--ctx", "64k")
+        self.assertIn("Headroom    28.00 GiB before workspace reserve", text)
         for label in ("Weights", "KV cache", "Headroom", "Recommended", "PromptLookup", result["launch_command"]):
             self.assertIn(label, text)
 

@@ -125,6 +125,11 @@ class TestB70Installer(unittest.TestCase):
         install = self.install()
         self.assertEqual(install.returncode, 0, install.stderr.decode(errors="replace"))
         self.assert_working_cli()
+        steps = [line.strip() for line in install.stdout.decode().splitlines() if line.startswith("  b70 ")]
+        self.assertEqual([step.split()[1] for step in steps], ["doctor", "list", "pull", "info", "run"])
+        quickstart = (ROOT / "README.md").read_text().split("## 60-second quickstart", 1)[1].split("## ", 1)[0]
+        for step in steps:
+            self.assertIn(step, quickstart.splitlines())
 
     def test_failed_upgrade_keeps_active_legacy_package(self):
         old_launcher = self.make_legacy_install()

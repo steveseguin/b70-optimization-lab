@@ -42,6 +42,9 @@ b70 info qwen3.5-4b --ctx 8k --mode lossless
 | `list` | Copy an ID from the [catalog](b70_cli/catalog.py) or find an installed model. Check the engine column for local GGUFs. Some need the optional `llama-server` fallback. |
 | `info` | Estimated weights, key/value (KV) cache, companions and headroom per card, plus a suggested command. It does **not** load the model. Actual runtime workspace needs additional room. |
 
+For a new Linux host or a kernel firmware warning, see
+[Check the Intel driver and firmware](#check-the-intel-driver-and-firmware).
+
 All three accept `--json` for machine-readable command output. To control
 the model's reply, use [constrained JSON](../docs/faq.md#constrained-json)
 in the API request.
@@ -60,7 +63,19 @@ b70 info qwen3.5-4b --ctx 8k
 This example downloads the Q4_K_M GGUF, its matching image projector and the
 pinned runtime if needed. Omit `--vision` for a text-only download. Run `info`
 again after the pull to use local file sizes. `b70 pull --engine-only` installs
-the pinned runtime without weights.
+the pinned runtime without weights. The v2.5 quickstart with vision uses
+about 3.5 GiB on disk after installation. Allow extra room for temporary files.
+
+Installing the CLI from a checkout still selects the pinned runtime by default.
+After [building the current source](../arcane/README.md#b70-ahead-of-time-build),
+select that executable explicitly from the repository root.
+
+```bash
+b70 serve qwen3.5-4b --engine "$PWD/arcane/build/b70_engine" --ctx 8k --port 8001
+```
+
+This uses the checkout’s server and leaves the downloaded bundle available.
+Omit `--engine` to use the managed runtime again in a shell without overrides.
 
 The default home is `~/.local/share/b70`. Weights go in `models/` and engine
 bundles in `engines/` under that directory. Set `B70_HOME` to change the home.
@@ -213,5 +228,34 @@ when changing device masks.
 | Out of memory | Try `--ctx 4096 --slots 1`, a smaller checkpoint or a supported split. |
 | `/ui` returns 404 | Use `b70 serve`. A direct [Python server](../arcane/serve/universal_server.py) exposes the APIs only. The engine's `--serve` flag opens a [pipe](../arcane/ARCHITECTURE.md#worker-pipe-protocol). |
 | Image input fails | Check **Vision mmproj** in `b70 info qwen3.5-4b` with your model ID. Install Pillow for common formats and follow the [vision checks](../docs/faq.md#vision). |
+
+### Check the Intel driver and firmware
+
+On Ubuntu, start with these read-only checks. Run them on the host so
+you can see the kernel messages from this boot.
+
+```bash
+b70 doctor
+uname -r
+apt-cache policy libze-intel-gpu1 libze1 linux-firmware linux-firmware-intel-graphics
+journalctl -k -b --no-pager | grep -iE 'xe .*firmware|GuC|HuC'
+```
+
+- **GPU detected, but the engine cannot use it.** Check the render device
+  permissions and Level Zero driver. Follow [Intel’s Linux installation guide](https://dgpu-docs.intel.com/driver/client/overview.html)
+  for your GPU and distribution. A PCI listing alone cannot verify compute.
+  For a source build, load the full oneAPI environment with
+  `source /opt/intel/oneapi/setvars.sh` before `sycl-ls`. The compiler-only
+  environment can leave the Level Zero adapter unavailable.
+- **The kernel recommends a newer GuC.** Record the loaded version,
+  recommended version and firmware filename. Ubuntu can ship the same
+  file across package revisions. Check the boot log again after the next
+  planned boot. On one B70, the driver recommended 70.54.0 and loaded
+  70.44.1. A recommendation alone does not establish an inference failure.
+  If the journal is empty, check whether your account can read kernel logs.
+- **Checking the card itself.** If available, `fwupdmgr get-devices` and
+  `fwupdmgr get-updates` report devices and updates covered by the configured
+  firmware catalogs. A missing update there says nothing about the GuC file
+  loaded by Linux. A GuC recommendation alone is no reason to flash the card.
 
 [CLI options](b70_cli/main.py) · [Launch planner](b70_cli/planner.py) · [FAQ](../docs/faq.md) · [Directory map](../DIRECTORY_MAP.md)

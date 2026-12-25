@@ -91,7 +91,9 @@ case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "Add $BIN_DIR to your PATH: export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
-echo "Next steps:"
+echo "Try the quickstart"
 echo "  b70 doctor"
 echo "  b70 list"
-echo "  b70 run inkling-2-mini"
+echo "  b70 pull qwen3.5-4b --vision"
+echo "  b70 info qwen3.5-4b --ctx 8k"
+echo '  b70 run qwen3.5-4b --ctx 8k --prompt "Explain a solar eclipse in one sentence."'

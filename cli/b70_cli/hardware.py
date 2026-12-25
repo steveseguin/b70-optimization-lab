@@ -704,7 +704,7 @@ def gpu_filter_warning() -> str | None:
     )
 
 
-def run_doctor(repo_root: Path | None = None) -> DoctorReport:
+def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -> DoctorReport:
     warnings: list[str] = []
     if warning := gpu_filter_warning():
         warnings.append(warning)
@@ -775,8 +775,8 @@ def run_doctor(repo_root: Path | None = None) -> DoctorReport:
     ):
         warnings.append("A B70 runtime directory exists, but libsycl.so.9 was not found")
         fixes.append("Reinstall the bundled runtime: b70 pull --engine-only --force")
-    if not srv_py:
-        warnings.append("No Python interpreter with aiohttp + jinja2 found for inkling2 OpenAI server")
+    if legacy_inkling and not srv_py:
+        warnings.append("The legacy Inkling server.py requires Python with aiohttp and jinja2")
         fixes.append(
             f"Create server venv: python3 -m venv {get_b70_home() / 'venv'} && "
             f"{get_b70_home() / 'venv/bin/pip'} install aiohttp jinja2 pillow"

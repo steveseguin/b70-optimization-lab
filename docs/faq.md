@@ -12,10 +12,11 @@ how to point the CLI at a local checkpoint.
 
 ### What do I need to run Arcane?
 
-The [prebuilt v2.0 bundle](release-notes/arcane-v2.0-universal.md) targets
+The [prebuilt v2.5 bundle](release-notes/arcane-v2.5-universal.md) targets
 Intel Arc Pro B70 on Ubuntu 24.04 x86-64. It includes the Intel runtime
 libraries. Install the GPU driver with Level Zero, Python 3 and curl.
 You only need the oneAPI compiler if you build the engine yourself.
+For driver or GuC warnings, follow the [Linux checks](../cli/README.md#check-the-intel-driver-and-firmware).
 
 After [installing the CLI](../cli/README.md#install), check the machine
 and the model before loading any weights.
@@ -32,7 +33,7 @@ to use local file sizes. See [usable VRAM and ECC](b70-ecc-and-vram.md).
 
 ### Can I run Arcane on Windows?
 
-Native Windows support is **under validation**. The v2.0 download is a Linux
+Native Windows support is **under validation**. The v2.5 download is a Linux
 binary. If you're testing the port, follow the
 [Windows port and validation plan](windows-port-and-validation-plan.md)
 for prerequisites, build steps and checks on actual hardware.
