@@ -64,6 +64,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -638,10 +639,22 @@ inline constexpr bool ep6_peers_first(bool prepared, int M, bool peer_first, boo
 
 // Wave-29H (B70_DSV41_EP_PREFILL_PARALLEL_DISPATCH): prefill exchanges run every peer on its own worker, and a worker waits
 // for the owner's export alone, not for the other peers' metadata. 0 = sequential, 1 = all-peer barrier, 2 = barrier-free.
-inline constexpr int ep6_dispatch_mode(bool eligible, int M, bool parallel, bool prefill_parallel) noexcept {
+// Wave-29I: B70_DSV41_EP_PREFILL_PARALLEL_DISPATCH_MIN_M tunes the threshold (default 128).
+inline constexpr int ep6_dispatch_mode(bool eligible, int M, bool parallel, bool prefill_parallel,
+                                       int prefill_min_m = 128) noexcept {
     if (!eligible) return 0;
-    if (prefill_parallel && M >= 128) return 2;
+    if (prefill_parallel && M >= prefill_min_m) return 2;
     return parallel ? 1 : 0;
+}
+
+inline int env_int_clamped(const char* name, int fallback, int lo, int hi) noexcept {
+    const char* p = std::getenv(name);
+    if (!p || !*p) return fallback;
+    const char* end = p + std::strlen(p);
+    int val = fallback;
+    auto res = std::from_chars(p, end, val);
+    if (res.ec != std::errc{} || res.ptr != end) return fallback;
+    return std::clamp(val, lo, hi);
 }
 
 // A pre-export has already been fenced by pre_ev or the owner queue drain.
@@ -2949,6 +2962,8 @@ public:
     bool overlap_enabled() const noexcept { return overlap_; }
     bool parallel_dispatch_enabled() const noexcept { return parallel_dispatch_; }
     bool prefill_parallel_dispatch_enabled() const noexcept { return prefill_parallel_dispatch_; }
+    int prefill_parallel_min_m() const noexcept { return prefill_parallel_min_m_; }
+    bool skip_owner_wait_enabled() const noexcept { return skip_owner_wait_; }
     bool prepack_meta_enabled() const noexcept { return prepack_meta_; }
     // Wave-29H: an exchange owned by `rank` can upload its slot map from pinned memory without draining the owner queue.
     bool pinned_map_ready(int rank) const noexcept {
@@ -3842,7 +3857,7 @@ private:
         };
         const auto peers = ep6_dispatch_peers(plan, owner_rank, [&](int r) { return peer_ok_[r][owner_rank]; });
         const int dispatch_mode = detail::ep6_dispatch_mode(Prepared && peers.parallel(), M, parallel_dispatch_,
-                                                            prefill_parallel_dispatch_);
+                                                            prefill_parallel_dispatch_, prefill_parallel_min_m_);
         const bool parallel = dispatch_mode != 0;
         auto prepare_rank = [&](int r) {
             const auto& hits = plan.rank_hits[r];
@@ -3859,6 +3874,10 @@ private:
         // (for both normal exchanges and EARLY_SLOTMAP=0 + async_combine_, where the combine follows upload_map()
         // on the in-order owner queue), so the upload needs no wait before or after it.
         const bool pin_map = owner_meta_pinned && pinned_map_ready(owner_rank);
+        // Wave-29I: when the direct combine is ordered on the in-order owner queue and both owner metadata and slot
+        // map are pinned, skip the owner queue drain before submitting the combine (peer queues still wait; staged
+        // !can_direct keeps the drain so copy_staged never submits pageable H2D behind unfinished owner kernels).
+        const bool skip_owner_wait = skip_owner_wait_ && can_direct && pin_map && owner_meta_pinned && !profile_ep_;
         uint16_t* const host_map = pin_map ? host_slot_pin_[size_t(owner_rank)][size_t(ph)] : host_slot_map_.data();
         const auto pack_host_map = [&] {
             if (static_cast<size_t>(plan.total_hits()) < slots)
@@ -3924,7 +3943,7 @@ private:
                     if (active(owner_rank)) run(owner_rank);
                     if (needs_map && !early_map) pack_host_map();
                     if (profile_ep_) submitted[owner_rank] = now_s();
-                    qo.wait_and_throw();
+                    if (!skip_owner_wait) qo.wait_and_throw();
                     if (needs_map && !early_map) upload_map();
                 };
                 tp_disp0 = detail::ep6_parallel_dispatch(rank_pool_, peers, prepack_meta_, profile_ep_,
@@ -3976,7 +3995,7 @@ private:
                 // A synchronous combine drains qo on return. An async return must
                 // still release the owner's host metadata for the next exchange,
                 // where this rank may be prepared as a peer. Profiling times all experts.
-                if (!early_map || async_combine_ || profile_ep_) qo.wait_and_throw();
+                if (profile_ep_ || (!skip_owner_wait && (!early_map || async_combine_))) qo.wait_and_throw();
                 if (needs_map && !early_map) upload_map();
                 for (int r = 0; r < kEpRanks; ++r)
                     if (r != owner_rank && active(r)) q(r).wait_and_throw();
@@ -4097,6 +4116,11 @@ private:
     // Wave-29H: M >= 128 on the workers, each waiting for the owner's export alone (ep6_dispatch_mode). Default on.
     bool prefill_parallel_dispatch_ = overlap_ && env_flag_on_default_true("B70_DSV41_EP_PREFILL_PARALLEL_DISPATCH") &&
                                       !env_flag("B70_DSV41_HITS_HIST", false);
+    // Wave-29I: tunable threshold for barrier-free prefill dispatch (default 128) and skipping owner queue drain
+    // ahead of the combine when owner metadata + slot map are pinned (default on, exact-0 disables).
+    int prefill_parallel_min_m_ = detail::env_int_clamped("B70_DSV41_EP_PREFILL_PARALLEL_DISPATCH_MIN_M", 128,
+                                                          1, std::numeric_limits<int>::max());
+    const bool skip_owner_wait_ = env_flag_on_default_true("B70_DSV41_EP_SKIP_OWNER_WAIT");
     EpRankWorkerPool rank_pool_;
     const bool prepack_meta_ = env_flag_on_default_true("B70_DSV41_EP_PREPACK_META");
     const bool early_slotmap_ = env_flag_on_default_true("B70_DSV41_EP_EARLY_SLOTMAP");

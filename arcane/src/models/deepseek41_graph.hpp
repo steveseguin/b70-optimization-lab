@@ -1758,6 +1758,9 @@ class DeepSeek41Graph final : public ModelGraph {
     // pre-export, so it runs while the host reads the routes and plans the exchange.
     bool ep_pinned_meta_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_EP_PINNED_META");
     bool ep_early_shexp_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_EP_EARLY_SHEXP");
+    // Wave-29I: cap early shexp M (default 127: decode/wide only; 0 disables; >= max_chunk restores Wave-29H).
+    int ep_early_shexp_max_m_ = dsv41_ep::detail::env_int_clamped(
+        "B70_DSV41_EP_EARLY_SHEXP_MAX_M", 127, 0, std::numeric_limits<int>::max());
     // Wave-29E: fuse try_router + try_route_topk_fast into one launch (0-ULP; gated by use_f32_fast()).
     bool router_topk_fuse_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_ROUTER_TOPK_FUSE");
     bool f32_shadows_ready_ = false;
@@ -4281,7 +4284,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
                      "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d "
-                     "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d\n",
+                     "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4364,12 +4367,19 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(mla_single_q_effective()),
                      int(moe_v5_effective()),
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()),
-                     int(ep_early_shexp_ && all_pinned_meta && ep_fp16_pull_ && preupload_moe_meta_ &&
-                         router_overlap_ && pinned_readback_ && packed_router_readback && !hits_hist),
-                     int(all_pinned_meta));
+                     int(ep_early_shexp_ && balanced_mode_ && ep_early_shexp_max_m_ >= 17 && all_pinned_meta &&
+                         ep_fp16_pull_ && preupload_moe_meta_ && router_overlap_ && pinned_readback_ &&
+                         packed_router_readback && !hits_hist),
+                     int(all_pinned_meta),
+                     int(ep_comm && ep_comm->skip_owner_wait_enabled()),
+                     (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
+                     ep_early_shexp_max_m_);
 #else
                      0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0,
-                     int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta));
+                     int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta),
+                     int(ep_comm && ep_comm->skip_owner_wait_enabled()),
+                     (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
+                     ep_early_shexp_max_m_);
 #endif
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
@@ -7851,7 +7861,7 @@ private:
         // Early only where the wait for the routes is an event (route_overlap) and the INT8 gate/up take rk.cur. The launches
         // read rk.cur and the shared-expert weights and write rk.sh_* / rk.q5k_* only; until the combine nothing else on
         // q touches those (the slot map lives in the exchange region, d_meta and the hits in the routed-expert buffers).
-        if (ep_early_shexp_ && route_overlap && x_exported && meta_pinned && !hits_hist &&
+        if (ep_early_shexp_ && M <= ep_early_shexp_max_m_ && route_overlap && x_exported && meta_pinned && !hits_hist &&
             ((use_q8p_int8(M) && b.sh_gate.type == GGML_Q8_0_P && b.sh_up.type == GGML_Q8_0_P) ||
              (use_q6k5k_int8(M) && b.sh_gate.type == GGML_Q5_K && b.sh_up.type == GGML_Q5_K))) {
             shexp_early = true;

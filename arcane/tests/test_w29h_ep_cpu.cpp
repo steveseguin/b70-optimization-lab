@@ -178,9 +178,15 @@ void modes() {
             CHECK(ep6_dispatch_mode(false, M, p, true) == 0);
             CHECK(ep6_dispatch_mode(true, M, p, false) == int(p));                       // exact "0": Wave-29G
             CHECK(ep6_dispatch_mode(true, M, p, true) == (M >= 128 ? 2 : int(p)));
+            for (int thr : {1, 17, 32, 128, 512}) {
+                CHECK(ep6_dispatch_mode(false, M, p, true, thr) == 0);
+                CHECK(ep6_dispatch_mode(true, M, p, false, thr) == int(p));
+                CHECK(ep6_dispatch_mode(true, M, p, true, thr) == (M >= thr ? 2 : int(p)));
+            }
         }
     }
-    for (const char* name : {"B70_DSV41_EP_PREFILL_PARALLEL_DISPATCH", "B70_DSV41_EP_EARLY_SHEXP", "B70_DSV41_EP_PINNED_META"}) {
+    for (const char* name : {"B70_DSV41_EP_PREFILL_PARALLEL_DISPATCH", "B70_DSV41_EP_EARLY_SHEXP",
+                             "B70_DSV41_EP_PINNED_META", "B70_DSV41_EP_SKIP_OWNER_WAIT"}) {
         unsetenv(name);
         CHECK(env_flag_on_default_true(name));
         setenv(name, "0", 1);
@@ -188,6 +194,24 @@ void modes() {
         setenv(name, "1", 1);
         CHECK(env_flag_on_default_true(name));
         unsetenv(name);
+    }
+    {
+        const char* kMin = "B70_DSV41_EP_PREFILL_PARALLEL_DISPATCH_MIN_M";
+        unsetenv(kMin);
+        CHECK(detail::env_int_clamped(kMin, 128, 1, 512) == 128);
+        setenv(kMin, "32", 1);
+        CHECK(detail::env_int_clamped(kMin, 128, 1, 512) == 32);
+        setenv(kMin, "0", 1);
+        CHECK(detail::env_int_clamped(kMin, 128, 1, 512) == 1);
+        setenv(kMin, "9999", 1);
+        CHECK(detail::env_int_clamped(kMin, 128, 1, 512) == 512);
+        setenv(kMin, "abc", 1);
+        CHECK(detail::env_int_clamped(kMin, 128, 1, 512) == 128);
+        setenv(kMin, "999999999999999", 1);
+        CHECK(detail::env_int_clamped(kMin, 128, 1, std::numeric_limits<int>::max()) == 128);
+        setenv(kMin, "128", 1);
+        CHECK(detail::env_int_clamped(kMin, 128, 1, std::numeric_limits<int>::max()) == 128);
+        unsetenv(kMin);
     }
 }
 }  // namespace

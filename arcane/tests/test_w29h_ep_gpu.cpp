@@ -46,9 +46,16 @@ int main() try {
             if (comm.pinned_map_ready(r) != pin) throw std::runtime_error("pinned_map_ready");
         std::mt19937 rng(29);
         std::vector<std::vector<float>> got;
+        int prev_owner = -1;
         for (int l = 0; l < kLayers; ++l) {
             const int owner = l < 8 ? 0 : (l * 5) % 6;   // same owner in a row, then alternating owners
             auto& qo = qs[size_t(owner)];
+            if (!readback && prev_owner >= 0 && prev_owner != owner) {
+                // Shared x/sh/out are written on independent queues across alternating owners.
+                comm.wait_pending_combines();
+                qs[size_t(prev_owner)].wait_and_throw();
+            }
+            prev_owner = owner;
             std::vector<int32_t> ids(M * K);
             std::vector<float> w(M * K);
             for (int m = 0; m < M; ++m)
@@ -99,7 +106,7 @@ int main() try {
         }
         if (!readback) {
             comm.wait_pending_combines();
-            const int last_owner = (kLayers - 1) % 6;
+            const int last_owner = prev_owner;
             got.emplace_back(size_t(M) * D);
             qs[size_t(last_owner)].memcpy(got.back().data(), out, got.back().size() * 4).wait_and_throw();
         }
