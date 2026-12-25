@@ -1,0 +1,743 @@
+#pragma once
+// Muse Glimmer 1.5 uniform Q4_K projections as s8 x s8 -> s32 DPAS for Xe2 (BMG-G31), M = 2..512.
+//
+// Weights stay the PackedUniformQ4KTile16x256 tiles of xe2_q4k_muse_vnni_dpas.hpp: no second copy, no repacking. A
+// transposed 2D load of eight qs words is [K / 4 = 8][N = 16][4 K-bytes], the VNNI operand of an s8 DPAS. The low nibbles
+// are K 0..31 of the 64-K group and the high nibbles K 32..63; codes 0..15 are valid s8 as they are.
+//
+//   y[n] = sum over 256-K blocks of  d[n] * sum(q x) + neg_min[n] * sum(x)
+//
+// Only the activations are rounded, and both sums use the same rounded values. Two modes:
+//   p32   one scale per row and 32 K. The DPAS starts from the bits of 1.5 * 2^23, so its s32 result read as FP32 is
+//         1.5 * 2^23 + dot, exact for |dot| <= 32 * 15 * 127 = 60960 < 2^22. Scales have two zero low mantissa bits, so
+//         1.5 * 2^23 * scale is exact. The split kernels, which wait for the weights, take it out of every 32 K: exact,
+//         two operations. The team kernels, which wait for the arithmetic, take it out once per 256 K: odd 32-K blocks
+//         are rounded negated and carry a negative scale (the qwen4_q8p trick), so the constants nearly cancel on the
+//         way. That one operation rounds next to 1.5 * 2^23 * scale: about a tenth of the error of the 8-bit
+//         activations (host model of the test), 1% of it in quadrature.
+//   p256  one scale per row and 256 K. The s32 sum runs over all eight 32-K blocks, |dot| <= 487680 < 2^31, and is
+//         converted once per 256 K.
+//
+// Kernels:
+//   Split (M <= 32; gate / up M <= 16)  KS threads share the K of 16 columns, read their own weights and add up in SLM.
+//   Team  (above)                       one work-group owns all rows of 32 columns (gate / up: 16 columns of both
+//                                       matrices) and stages the weights in SLM, three buffers and a split barrier.
+// Gate / up keeps both sums of a tile in registers and writes SiLU(gate) * up only.
+//
+// Lossy against the BF16 2-plane kernels: the activations have 8 bits. Never for Lossless mode, and rows computed by
+// Split and Team differ in the order of the FP32 sums, so do not compare their bits.
+#include "dispatch_m.hpp"
+#include "xe2_q4k_muse_vnni_dpas.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+namespace b70::muse::i8fast {
+
+enum class Mode { p32, p256 };
+
+inline constexpr int kMinRows = 2, kMaxRows = 512, kSplitRows = 32, kSplitRowsGateUp = 16;
+inline constexpr int kMaxDim = 1 << 20;   // keeps every size below in range
+inline constexpr int kBias = 0x4b400000;  // 12582912.0f = 1.5 * 2^23
+inline constexpr float kBiasF = 12582912.0f;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Rounded activations: one record per 256-K block and tile of 8 rows, [K / 256][pad_rows(M) / 8].
+//   int8 [8 blocks of 32 K][8 rows][32 K], then FP32
+//   p32:  scale [8 blocks][8 rows] (negative for odd blocks), sum(x) [8 rows], bias offset [8 rows]
+//   p256: scale [8 rows], sum(x) [8 rows]
+// ---------------------------------------------------------------------------------------------------------------------
+inline constexpr size_t kRecX = 8 * 8 * 32;
+template <Mode MO> inline constexpr size_t kRec = kRecX + (MO == Mode::p32 ? 320 : 64);
+static_assert(kRec<Mode::p32> % 64 == 0 && kRec<Mode::p256> % 64 == 0);
+
+// Whole tiles of the kernel that reads them; the rows past M are zero.
+inline constexpr int pad_rows(int M) noexcept { return M <= 8 ? 8 : M <= 16 ? 16 : (M + 31) / 32 * 32; }
+
+inline constexpr bool shape_ok(int M, int K) noexcept {
+    return M >= kMinRows && M <= kMaxRows && K >= 256 && K % 256 == 0 && K <= kMaxDim;
+}
+inline constexpr bool width_ok(int N) noexcept { return N >= 16 && N % 16 == 0 && N <= kMaxDim; }
+
+// Exact bytes written to the scratch, 0 for a shape no launcher takes.
+inline constexpr size_t scratch_bytes(int M, int K, Mode mode = Mode::p32) noexcept {
+    if (!shape_ok(M, K)) return 0;
+    return size_t(K / 256) * size_t(pad_rows(M) / 8) * (mode == Mode::p32 ? kRec<Mode::p32> : kRec<Mode::p256>);
+}
+// The graph's prefill_packed: two BF16 planes of 256 rows, 32.5 MiB with the DFlash-2 p.fc (K = 33280).
+inline constexpr size_t prefill_packed_bytes(int max_k) noexcept {
+    return max_k > 0 ? size_t(2) * 256 * size_t(max_k) * 2 : 0;
+}
+static_assert(scratch_bytes(512, 33280, Mode::p32) == 19701760 && scratch_bytes(512, 33280, Mode::p256) == 17571840);
+static_assert(scratch_bytes(512, 33280) <= prefill_packed_bytes(33280) &&
+              scratch_bytes(512, 19968) <= prefill_packed_bytes(19968));
+
+// Threads per 16 columns in the split kernel: as many as fit the 2048 hardware threads of a B70 in one wave. It does not
+// depend on M, so a row keeps its bits for every M <= 32.
+inline constexpr int select_ks(int width, int K) noexcept {
+    for (int ks : {8, 4, 3, 2})
+        if (width / 16 * ks <= 2048 && K / 256 >= ks) return ks;
+    return 1;
+}
+// The split kernels run up to 32 rows (gate / up: 16), the team kernels above.
+inline constexpr bool split_rows(int M, bool gate_up) noexcept { return M <= (gate_up ? kSplitRowsGateUp : kSplitRows); }
+inline constexpr bool ks_ok(int ks, int K) noexcept {   // 0: select_ks
+    return ks == 0 || ((ks == 1 || ks == 2 || ks == 3 || ks == 4 || ks == 8) && K / 256 >= ks);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Settings of the target and of DFlash-2, read once per graph. An unknown value keeps the default and is reported.
+//   B70_MUSE_INT8_DPAS   auto | 1 | 0       auto and 1: Balanced and Speed. Nothing turns it on in Lossless.
+//   B70_MUSE_INT8_MODE   auto | p32 | p256  auto: p32 in Balanced, p256 in Speed
+//   B70_MUSE_INT8_MIN_M  2 .. 16            narrowest verification or draft step (default 2). Prompt chunks start at 9 rows.
+// ---------------------------------------------------------------------------------------------------------------------
+struct Config {
+    bool on = false;
+    std::optional<Mode> forced;
+    int min_m = kMinRows;
+
+    bool enabled(QualityMode q) const noexcept { return on && (q == QualityMode::Balanced || q == QualityMode::Speed); }
+    Mode mode(QualityMode q) const noexcept { return forced.value_or(q == QualityMode::Speed ? Mode::p256 : Mode::p32); }
+};
+inline const char* mode_name(Mode m) noexcept { return m == Mode::p32 ? "p32" : "p256"; }
+
+inline Config parse_config(const char* dpas, const char* mode, const char* min_m, std::string* problems = nullptr) {
+    const auto is = [](const char* s, std::initializer_list<const char*> names) {
+        return std::any_of(names.begin(), names.end(), [s](const char* n) { return !std::strcmp(s, n); });
+    };
+    const auto bad = [&](const char* name, const char* value, const char* used) {
+        if (problems) *problems += std::string("[Muse] unknown ") + name + "=" + value + "; using " + used + "\n";
+    };
+    Config c;
+    c.on = true;
+    if (dpas && is(dpas, {"0", "off", "false"})) c.on = false;
+    else if (dpas && !is(dpas, {"", "auto", "1", "on", "true"})) bad("B70_MUSE_INT8_DPAS", dpas, "auto");
+    if (mode && is(mode, {"p32"})) c.forced = Mode::p32;
+    else if (mode && is(mode, {"p256"})) c.forced = Mode::p256;
+    else if (mode && !is(mode, {"", "auto"})) bad("B70_MUSE_INT8_MODE", mode, "auto");
+    if (min_m && *min_m) {
+        char* end = nullptr;
+        const long v = std::strtol(min_m, &end, 10);
+        if (end == min_m || *end) bad("B70_MUSE_INT8_MIN_M", min_m, "2");
+        else c.min_m = int(std::clamp(v, 2L, 16L));
+    }
+    return c;
+}
+inline Config env_config() {
+    std::string problems;
+    const Config c = parse_config(std::getenv("B70_MUSE_INT8_DPAS"), std::getenv("B70_MUSE_INT8_MODE"),
+                                  std::getenv("B70_MUSE_INT8_MIN_M"), &problems);
+    if (!problems.empty()) std::fputs(problems.c_str(), stderr);
+    return c;
+}
+
+// The graph lends one buffer to these kernels and to the BF16 ones, and the target and DFlash-2 share it. This records
+// whether the last launch into it was an int8 one, and of what, so that neither kind reads the other's activations.
+// same_input is the caller's word that x has not changed since the launch before; the record alone never proves that.
+struct ScratchUse {
+    struct Input {
+        const float* x = nullptr;
+        int M = 0, K = 0;
+        Mode mode = Mode::p32;
+        bool operator==(const Input&) const = default;
+    } int8;   // x is null: no int8 launch since the last BF16 one
+
+    // launch(same) submits i8fast kernels, or returns false and has submitted nothing.
+    template <class Launch>
+    bool run_int8(const Input& in, bool same_input, Launch&& launch) {
+        if (!launch(same_input && int8 == in)) return false;
+        int8 = in;
+        return true;
+    }
+    // Before a BF16 launch: its same_input, which does not hold behind an int8 launch.
+    bool reuse_bf16(bool same_input) noexcept {
+        const bool same = same_input && !int8.x;
+        int8 = {};
+        return same;
+    }
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Checks. Host code only, so they can be tested without a device; no launcher submits anything unless they pass.
+// ---------------------------------------------------------------------------------------------------------------------
+struct Span {
+    const void* p;
+    size_t n;
+};
+// Every span is 64-byte aligned and does not wrap; the first `out` ones are written and overlap no other span.
+template <size_t C>
+inline bool spans_ok(const Span (&s)[C], size_t out) noexcept {
+    for (const auto& v : s)
+        if (!v.p || (uintptr_t(v.p) & 63u) || v.n > UINTPTR_MAX - uintptr_t(v.p)) return false;
+    for (size_t i = 0; i < out; ++i)
+        for (size_t j = 0; j < C; ++j)
+            if (i != j && uintptr_t(s[i].p) < uintptr_t(s[j].p) + s[j].n && uintptr_t(s[j].p) < uintptr_t(s[i].p) + s[i].n)
+                return false;
+    return true;
+}
+inline size_t row_floats(int M, int n) noexcept { return size_t(M) * size_t(n) * sizeof(float); }
+
+// cap: bytes behind `scratch`. With same_input the scratch must still hold this x, M, K and mode, and x is not read.
+inline bool quant_ok(const float* x, const void* scratch, size_t cap, int M, int K, Mode mode, bool same_input) noexcept {
+    if (!shape_ok(M, K) || cap < scratch_bytes(M, K, mode)) return false;
+    const Span s{scratch, scratch_bytes(M, K, mode)};
+    return same_input ? spans_ok({s}, 0) : spans_ok({s, {x, row_floats(M, K)}}, 1);
+}
+inline bool project_ok(const uint8_t* w, const float* x, const void* scratch, size_t cap, const float* y, int N, int K,
+                       int M, Mode mode, bool same_input, int ks) noexcept {
+    if (!width_ok(N) || !quant_ok(x, scratch, cap, M, K, mode, same_input) || !ks_ok(ks, K)) return false;
+    const Span xs = same_input ? Span{scratch, 0} : Span{x, row_floats(M, K)};
+    return spans_ok({{y, row_floats(M, N)}, {scratch, scratch_bytes(M, K, mode)}, xs,
+                     {w, q4k_muse_vnni::packed_bytes(N, K)}}, 2);
+}
+inline bool project4_ok(const uint8_t* const (&w)[4], const float* x, const void* scratch, size_t cap,
+                        float* const (&y)[4], const int (&n)[4], int K, int M, Mode mode, bool same_input, int ks) noexcept {
+    int width = 0;
+    for (int v : n) {
+        if (!width_ok(v)) return false;
+        width += v;
+    }
+    if (width > kMaxDim || !quant_ok(x, scratch, cap, M, K, mode, same_input) || !ks_ok(ks, K)) return false;
+    const auto wb = [&](int j) { return Span{w[j], q4k_muse_vnni::packed_bytes(n[j], K)}; };
+    const auto yb = [&](int j) { return Span{y[j], row_floats(M, n[j])}; };
+    const Span xs = same_input ? Span{scratch, 0} : Span{x, row_floats(M, K)};
+    return spans_ok({yb(0), yb(1), yb(2), yb(3), {scratch, scratch_bytes(M, K, mode)}, xs, wb(0), wb(1), wb(2), wb(3)}, 5);
+}
+inline bool gate_up_ok(const uint8_t* g, const uint8_t* u, const float* x, const void* scratch, size_t cap, const float* y,
+                       int N, int K, int M, Mode mode, bool same_input, int ks) noexcept {
+    if (!project_ok(g, x, scratch, cap, y, N, K, M, mode, same_input, ks)) return false;
+    return spans_ok({{y, row_floats(M, N)}, {scratch, scratch_bytes(M, K, mode)},
+                     {u, q4k_muse_vnni::packed_bytes(N, K)}}, 2);
+}
+
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+namespace es  = sycl::ext::intel::esimd;
+namespace esx = sycl::ext::intel::experimental::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
+namespace vnni = ::b70::q4k_muse_vnni;
+using Tile = vnni::PackedUniformQ4KTile16x256;
+using Props = vnni::EsimdProps;   // grf_size<128>
+using Acc = es::simd<float, 128>;   // [8 rows][16 columns]
+using Words = es::simd<uint32_t, 128>;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Quantizer: one thread per record. A block with Inf, NaN or a value beyond 1e30 gets the scale NaN and so reaches the
+// output instead of being masked; a block below 1e-30 becomes zero.
+// ---------------------------------------------------------------------------------------------------------------------
+template <int C>
+ESIMD_INLINE void make_scales(es::simd<uint32_t, C> top, es::simd<float, C>& s, es::simd<float, C>& inv) SYCL_ESIMD_FUNCTION {
+    const es::simd_mask<C> bad = top > sycl::bit_cast<uint32_t>(1e30f);
+    const es::simd_mask<C> none = bad | (top < sycl::bit_cast<uint32_t>(1e-30f));
+    top.merge(sycl::bit_cast<uint32_t>(127.0f), none);
+    es::simd<float, C> v = top.template bit_cast_view<float>();
+    v *= 1.0f / 127.0f;
+    es::simd<uint32_t, C> bits = v.template bit_cast_view<uint32_t>() & ~3u;
+    s = bits.template bit_cast_view<float>();
+    inv = 1.0f / s;
+    inv.merge(0.0f, none);
+    s.merge(0.0f, none);
+    s.merge(sycl::bit_cast<float>(0x7fc00000u), bad);
+}
+
+template <Mode MO>
+struct QuantKernel : Props {
+    const float* x;
+    uint8_t* out;
+    int M, K, mtiles;
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto al = es::properties{es::alignment<64>};
+        const int b = int(it.get_global_id(0)), mt = int(it.get_global_id(1));
+        uint8_t* const rec = out + (size_t(b) * mtiles + mt) * kRec<MO>;
+        es::simd<int8_t, 2048> y = int8_t(0);            // [32-K block][row][32]
+        es::simd<float, (kRec<MO> - kRecX) / 4> aux = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = mt * 8 + r;
+            if (row < M) {
+                const float* src = x + size_t(row) * K + size_t(b) * 256;
+                es::simd<float, 256> v;
+                v.template select<128, 1>(0) = es::block_load<float, 128>(src, al);
+                v.template select<128, 1>(128) = es::block_load<float, 128>(src + 128, al);
+                constexpr int C = MO == Mode::p32 ? 8 : 1;   // scales per 256 K
+                constexpr int W = 256 / C;
+                es::simd<uint32_t, C> top;                  // the largest |x| as bits: NaN > Inf > every number
+                #pragma unroll
+                for (int j = 0; j < C; ++j) {
+                    es::simd<uint32_t, 32> a = 0u;
+                    #pragma unroll
+                    for (int i = 0; i < W; i += 32) {
+                        es::simd<float, 32> e = v.template select<32, 1>(j * W + i);
+                        a = es::max<uint32_t>(a, es::simd<uint32_t, 32>(e.template bit_cast_view<uint32_t>() & 0x7fffffffu));
+                    }
+                    top[j] = es::hmax<uint32_t>(a);
+                }
+                es::simd<float, C> s, inv;
+                make_scales<C>(top, s, inv);
+                if constexpr (MO == Mode::p32) {
+                    s.template select<4, 2>(1) *= -1.0f;
+                    inv.template select<4, 2>(1) *= -1.0f;
+                }
+                float sx = 0.0f, ssum = 0.0f, qsum = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int c = j / (8 / C);
+                    // The low byte of 1.5 * 2^23 + q is q.
+                    es::simd<float, 32> f = esx::fma<float, 32>(es::simd<float, 32>(v.template select<32, 1>(j * 32)),
+                                                              es::simd<float, 32>(float(inv[c])), es::simd<float, 32>(kBiasF));
+                    y.template select<32, 1>((j * 8 + r) * 32) = f.template bit_cast_view<int8_t>().template select<32, 4>(0);
+                    f -= kBiasF;
+                    const float sum = es::reduce<float>(f, std::plus<>());   // integers: exact
+                    if constexpr (MO == Mode::p32) {
+                        sx += float(s[j]) * sum;
+                        ssum += float(s[j]);
+                    } else {
+                        qsum += sum;
+                    }
+                }
+                if constexpr (MO == Mode::p32) {
+                    aux.template select<8, 8>(r) = s;
+                    aux[64 + r] = sx;
+                    aux[72 + r] = ssum * -kBiasF;
+                } else {
+                    aux[r] = s[0];
+                    aux[8 + r] = float(s[0]) * qsum;
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            es::block_store<int8_t, 256>(reinterpret_cast<int8_t*>(rec) + j * 256,
+                                         es::simd<int8_t, 256>(y.template select<256, 1>(j * 256)), al);
+        float* const tail = reinterpret_cast<float*>(rec + kRecX);
+        if constexpr (MO == Mode::p32) {
+            es::block_store<float, 64>(tail, es::simd<float, 64>(aux.template select<64, 1>(0)), al);
+            es::block_store<float, 16>(tail + 64, es::simd<float, 16>(aux.template select<16, 1>(64)), al);
+        } else {
+            es::block_store<float, 16>(tail, aux, al);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// One 256-K block: MT tiles of 8 rows against 16 columns of NP matrices.
+// ---------------------------------------------------------------------------------------------------------------------
+struct Head {   // d and neg_min of 16 columns
+    es::simd<float, 16> d, neg;
+};
+// Weights from the tiles themselves. Every byte is read once per launch, so nothing is kept in L1.
+template <int NP>
+struct TileSource {
+    const Tile *t0, *t1;
+    ESIMD_INLINE const Tile* at(int p) const SYCL_ESIMD_FUNCTION { return NP == 2 && p ? t1 : t0; }
+    ESIMD_INLINE Words words(int p, int grp) const SYCL_ESIMD_FUNCTION { return vnni::load_q_grp_2d<true>(at(p), grp); }
+    ESIMD_INLINE Head head(int p) const SYCL_ESIMD_FUNCTION {
+        es::simd<float, 32> h = es::block_load<float, 32>(at(p)->d, es::properties{es::alignment<64>});
+        return {h.template select<16, 1>(0), h.template select<16, 1>(16)};
+    }
+};
+// Weights staged in SLM at base + p * kTileBytes: the head, then the transposed words of the four 64-K groups.
+struct SlmSource {
+    uint32_t base;
+    ESIMD_INLINE Words words(int p, int grp) const SYCL_ESIMD_FUNCTION {
+        constexpr auto al = es::properties{es::alignment<64>};
+        const uint32_t o = base + uint32_t(p * vnni::kTileBytes + 128 + grp * 512);
+        Words w;
+        w.template select<64, 1>(0) = es::slm_block_load<uint32_t, 64>(o, al);
+        w.template select<64, 1>(64) = es::slm_block_load<uint32_t, 64>(o + 256u, al);
+        return w;
+    }
+    ESIMD_INLINE Head head(int p) const SYCL_ESIMD_FUNCTION {
+        es::simd<float, 32> h = es::slm_block_load<float, 32>(base + uint32_t(p * vnni::kTileBytes),
+                                                                   es::properties{es::alignment<64>});
+        return {h.template select<16, 1>(0), h.template select<16, 1>(16)};
+    }
+};
+
+ESIMD_INLINE es::simd<int8_t, 512> nibbles(Words raw, int h) SYCL_ESIMD_FUNCTION {
+    Words w = h ? Words((raw >> 4) & 0x0f0f0f0fu) : Words(raw & 0x0f0f0f0fu);
+    return w.template bit_cast_view<int8_t>();
+}
+
+// EXACT (p32 only): the bias leaves with every 32 K, straight into the total; no block sums. The one-operation form needs
+// a block sum besides every total, and with the start value and the result of the DPAS only two of them fit 128 registers.
+template <Mode MO, bool EXACT, int MT, int NP, class Source>
+ESIMD_INLINE void add_block(Acc (&tot)[NP][MT], const uint8_t* rec, const Source& src) SYCL_ESIMD_FUNCTION {
+    constexpr auto al = es::properties{es::alignment<64>};
+    constexpr bool P32 = MO == Mode::p32;
+    static_assert(P32 || !EXACT);
+    static_assert(MT * NP <= (P32 && !EXACT ? 2 : 4));
+    using T = std::conditional_t<P32, float, int32_t>;
+    const auto aux = [&](int i, int o) SYCL_ESIMD_FUNCTION {
+        return es::block_load<float, 16>(reinterpret_cast<const float*>(rec + i * kRec<MO> + kRecX) + o, al);
+    };
+    es::simd<float, 16> tail[MT];   // p32: sum(x), offset. p256: scale, sum(x)
+    es::simd<T, 128> blk[EXACT ? 1 : NP][EXACT ? 1 : MT];
+    Head head[NP];
+    if constexpr (EXACT) {
+        #pragma unroll
+        for (int p = 0; p < NP; ++p) head[p] = src.head(p);
+    }
+    #pragma unroll
+    for (int i = 0; i < MT; ++i) {
+        tail[i] = aux(i, P32 ? 64 : 0);
+        if constexpr (!EXACT) {
+            #pragma unroll
+            for (int p = 0; p < NP; ++p) {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    if constexpr (P32) blk[p][i].template select<16, 1>(r * 16) = tail[i].template replicate_w<16, 1>(8 + r);
+                    else blk[p][i].template select<16, 1>(r * 16) = 0;
+                }
+            }
+        }
+    }
+    #pragma nounroll
+    for (int grp = 0; grp < 4; ++grp) {
+        Words raw[NP];
+        #pragma unroll
+        for (int p = 0; p < NP; ++p) raw[p] = src.words(p, grp);
+        es::simd<float, 16> s[MT];
+        if constexpr (P32) {
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) s[i] = aux(i, grp * 16);
+        }
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            es::simd<int8_t, 256> a[MT];
+            #pragma unroll
+            for (int i = 0; i < MT; ++i)
+                a[i] = es::block_load<int8_t, 256>(reinterpret_cast<const int8_t*>(rec + i * kRec<MO>) + (grp * 2 + h) * 256, al);
+            #pragma unroll
+            for (int p = 0; p < NP; ++p) {
+                const es::simd<int8_t, 512> w = nibbles(raw[p], h);
+                #pragma unroll
+                for (int i = 0; i < MT; ++i) {
+                    if constexpr (!P32) {
+                        blk[p][i] = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(blk[p][i], w, a[i]);
+                    } else {
+                        es::simd<int32_t, 128> v = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                            es::simd<int32_t, 128>(kBias), w, a[i]);
+                        es::simd<float, 128> f = v.template bit_cast_view<float>();
+                        #pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            const es::simd<float, 16> fr = f.template select<16, 1>(r * 16);
+                            const float sr = s[i][h * 8 + r];
+                            if constexpr (EXACT) {
+                                const es::simd<float, 16> g = esx::fma<float, 16>(fr, es::simd<float, 16>(sr), es::simd<float, 16>(sr * -kBiasF));
+                                tot[p][i].template select<16, 1>(r * 16) = esx::fma<float, 16>(
+                                    g, head[p].d, es::simd<float, 16>(tot[p][i].template select<16, 1>(r * 16)));
+                            } else {
+                                blk[p][i].template select<16, 1>(r * 16) = esx::fma<float, 16>(
+                                    fr, es::simd<float, 16>(sr), es::simd<float, 16>(blk[p][i].template select<16, 1>(r * 16)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int p = 0; p < NP; ++p) {
+        if constexpr (!EXACT) head[p] = src.head(p);
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const es::simd<float, 16> sx = tail[i].template replicate_w<16, 1>(P32 ? r : 8 + r);
+                es::simd<float, 16> t = tot[p][i].template select<16, 1>(r * 16);
+                t = esx::fma<float, 16>(head[p].neg, sx, t);
+                if constexpr (!EXACT) {
+                    es::simd<float, 16> v = es::simd<T, 16>(blk[p][i].template select<16, 1>(r * 16));
+                    if constexpr (!P32) v *= float(tail[i][r]);
+                    t = esx::fma<float, 16>(head[p].d, v, t);
+                }
+                tot[p][i].template select<16, 1>(r * 16) = t;
+            }
+        }
+    }
+}
+
+template <int C>   // q4k_uniform::swiglu_value
+ESIMD_INLINE es::simd<float, C> swiglu(es::simd<float, C> g, es::simd<float, C> u) SYCL_ESIMD_FUNCTION {
+    return (g / (1.0f + es::exp(es::simd<float, C>(-g)))) * u;
+}
+
+// Rows m .. m + 7 of 16 columns; those from M on are not written.
+ESIMD_INLINE void store_rows(float* y, int N, int M, int m, int n, Acc v) SYCL_ESIMD_FUNCTION {
+    if (m + 8 <= M) {
+        const unsigned w = unsigned(N) * 4u - 1u;
+        esx::lsc_store_2d<float, 16, 8>(y, w, unsigned(M) - 1u, w, n, m, v);
+        return;
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r)
+        if (m + r < M)
+            es::block_store<float, 16>(y + size_t(m + r) * N + n, es::simd<float, 16>(v.template select<16, 1>(r * 16)),
+                                       es::properties{es::alignment<64>});
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GEMM. Up to four matrices on one x, or gate (0) and up (1) of equal width. e1 .. e3: the first work-group of matrices
+// 1 .. 3. Separate members, because an array indexed at run time would go to private memory.
+// ---------------------------------------------------------------------------------------------------------------------
+struct Args {
+    const uint8_t *w0, *w1, *w2, *w3;
+    float *y0, *y1, *y2, *y3;
+    int n0, n1, n2, n3, e1, e2, e3;
+    const uint8_t* rec;
+    int K, M, mtiles;
+};
+struct Plane {
+    const uint8_t* w;
+    float* y;
+    int N, g;   // g: work-group within the matrix
+};
+template <bool GU>
+ESIMD_INLINE Plane plane(const Args& a, int g) SYCL_ESIMD_FUNCTION {
+    if constexpr (GU) return {a.w0, a.y0, a.n0, g};
+    if (g < a.e1) return {a.w0, a.y0, a.n0, g};
+    if (g < a.e2) return {a.w1, a.y1, a.n1, g - a.e1};
+    if (g < a.e3) return {a.w2, a.y2, a.n2, g - a.e2};
+    return {a.w3, a.y3, a.n3, g - a.e3};
+}
+
+template <Mode MO, int MT, int KS, bool GU>
+struct SplitKernel : Props {
+    static constexpr int NP = GU ? 2 : 1, kLocal = KS, kCols = 16;
+    static constexpr uint32_t kPart = MT * 512, kSlm = KS * NP * kPart;
+    static_assert(MT * NP <= 4 && kSlm <= 2048u * KS);
+    Args a;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        if constexpr (KS > 1) es::slm_init<kSlm>();
+        constexpr auto al = es::properties{es::alignment<64>};
+        const Plane pl = plane<GU>(a, int(it.get_group(0)));
+        const int part = int(it.get_local_id(0)), col = pl.g * 16, blocks = a.K / 256;
+        Acc tot[NP][MT];
+        #pragma unroll
+        for (int p = 0; p < NP; ++p) {
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) tot[p][i] = 0.0f;
+        }
+        const int end = vnni::partition_start(blocks, part + 1, KS);
+        #pragma unroll 1
+        for (int b = vnni::partition_start(blocks, part, KS); b < end; ++b) {
+            const TileSource<NP> src{vnni::tile(pl.w, col, b, a.K), GU ? vnni::tile(a.w1, col, b, a.K) : nullptr};
+            add_block<MO, MO == Mode::p32, MT, NP>(tot, a.rec + size_t(b) * a.mtiles * kRec<MO>, src);
+        }
+        if constexpr (KS == 1) {
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                if constexpr (GU) tot[0][i] = swiglu<128>(tot[0][i], tot[1][i]);
+                store_rows(pl.y, pl.N, a.M, i * 8, col, tot[0][i]);
+            }
+        } else {
+            #pragma unroll
+            for (int p = 0; p < NP; ++p) {
+                #pragma unroll
+                for (int i = 0; i < MT; ++i) {
+                    const uint32_t o = uint32_t(part * NP + p) * kPart + uint32_t(i) * 512u;
+                    es::slm_block_store<float, 64>(o, es::simd<float, 64>(tot[p][i].template select<64, 1>(0)), al);
+                    es::slm_block_store<float, 64>(o + 256u, es::simd<float, 64>(tot[p][i].template select<64, 1>(64)), al);
+                }
+            }
+            es::barrier();
+            const auto sum = [&](int p, int row) SYCL_ESIMD_FUNCTION {
+                es::simd<float, 16> v = es::slm_block_load<float, 16>(uint32_t(p) * kPart + uint32_t(row) * 64u, al);
+                #pragma unroll
+                for (int k = 1; k < KS; ++k)
+                    v += es::slm_block_load<float, 16>(uint32_t(k * NP + p) * kPart + uint32_t(row) * 64u, al);
+                return v;
+            };
+            #pragma unroll 1
+            for (int row = part; row < a.M; row += KS) {   // a.M <= 8 * MT
+                es::simd<float, 16> v = sum(0, row);
+                if constexpr (GU) v = swiglu<16>(v, sum(1, row));
+                es::block_store<float, 16>(pl.y + size_t(row) * pl.N + col, v, al);
+            }
+        }
+    }
+};
+
+// ROWS >= M rows. A thread holds four sums of 8 x 16 (p32: two): 8 MT rows of one column tile, or of gate and up.
+template <Mode MO, int ROWS, bool GU>
+struct TeamKernel : Props {
+    static constexpr int NP = GU ? 2 : 1, MT = (MO == Mode::p32 ? 2 : 4) / NP, kCols = GU ? 16 : 32, NB = 3;
+    static constexpr int kLocal = ROWS / (8 * MT) * (GU ? 1 : 2);
+    static constexpr uint32_t kBuf = 2 * vnni::kTileBytes, kSlm = NB * kBuf;
+    // At most 2 KB of SLM per thread, so that every hardware thread of an Xe core can be resident.
+    static_assert(kLocal >= 8 && kLocal <= 64 && (kLocal & (kLocal - 1)) == 0 && kSlm <= 2048u * kLocal);
+    Args a;
+
+    // Eight 64-K groups per step, one per thread; the threads take turns.
+    ESIMD_INLINE void stage(const Plane& pl, int t, int b, uint32_t buf) const SYCL_ESIMD_FUNCTION {
+        constexpr auto al = es::properties{es::alignment<64>};
+        const int unit = (t - b * 8) & (kLocal - 1);
+        if (unit >= 8) return;
+        const int c = unit >> 2, grp = unit & 3, col = pl.g * kCols + (GU ? 0 : c * 16);
+        if (col >= pl.N) return;   // an odd number of column tiles: the partner thread has nothing to compute either
+        const Tile* tl = vnni::tile(GU && c ? a.w1 : pl.w, col, b, a.K);
+        const uint32_t o = buf + uint32_t(c * vnni::kTileBytes);
+        Words w = vnni::load_q_grp_2d<false>(tl, grp);
+        if (grp == 0) es::slm_block_store<float, 32>(o, es::block_load<float, 32>(tl->d, al), al);
+        es::slm_block_store<uint32_t, 64>(o + 128u + uint32_t(grp) * 512u, es::simd<uint32_t, 64>(w.template select<64, 1>(0)), al);
+        es::slm_block_store<uint32_t, 64>(o + 384u + uint32_t(grp) * 512u, es::simd<uint32_t, 64>(w.template select<64, 1>(64)), al);
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<kSlm>();
+        const Plane pl = plane<GU>(a, int(it.get_group(0)));
+        const int t = int(it.get_local_id(0)), c = GU ? 0 : t & 1, blocks = a.K / 256;
+        const int m0 = (GU ? t : t >> 1) * MT * 8, col = pl.g * kCols + c * 16;
+        const bool live = m0 < a.M && col < pl.N;   // the others still stage and meet every barrier
+        Acc tot[NP][MT];
+        #pragma unroll
+        for (int p = 0; p < NP; ++p) {
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) tot[p][i] = 0.0f;
+        }
+        stage(pl, t, 0, 0u);
+        es::barrier();
+        #pragma unroll 1
+        for (int b = 0; b < blocks; ++b) {
+            // Step b + 1 goes to the buffer of step b - 2, which every thread had read when it signalled in step b - 1.
+            if (b + 1 < blocks) stage(pl, t, b + 1, uint32_t((b + 1) % NB) * kBuf);
+            es::fence<es::memory_kind::local, es::fence_flush_op::none, es::fence_scope::group>();
+            esx::split_barrier<esx::split_barrier_action::signal>();
+            if (live)
+                add_block<MO, false, MT, NP>(tot, a.rec + (size_t(b) * a.mtiles + m0 / 8) * kRec<MO>,
+                                      SlmSource{uint32_t(b % NB) * kBuf + uint32_t(c * vnni::kTileBytes)});
+            esx::split_barrier<esx::split_barrier_action::wait>();
+        }
+        if (!live) return;
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            if constexpr (GU) tot[0][i] = swiglu<128>(tot[0][i], tot[1][i]);
+            store_rows(pl.y, pl.N, a.M, m0 + i * 8, col, tot[0][i]);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Launchers. The queue is in order. Weights are vnni tiles; every pointer is 64-byte aligned; scratch holds
+// scratch_bytes(M, K, mode) and overlaps nothing else. The try_ forms return false before submitting anything, the void
+// forms throw std::invalid_argument like the other Muse kernels. ks: threads per 16 columns up to 32 rows, 0 = select_ks.
+// ---------------------------------------------------------------------------------------------------------------------
+template <class Kr>
+inline void submit(sycl::queue& q, Args a) {
+    const auto groups = [](int n) { return (n + Kr::kCols - 1) / Kr::kCols; };
+    a.e1 = groups(a.n0);
+    a.e2 = a.e1 + groups(a.n1);
+    a.e3 = a.e2 + groups(a.n2);
+    const size_t total = size_t(a.e3 + groups(a.n3));
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(total * Kr::kLocal, Kr::kLocal), Kr{{}, a}));
+}
+template <Mode MO, int MT, bool GU>
+inline void submit_split(sycl::queue& q, const Args& a, int ks) {
+    switch (ks) {
+        case 8: return submit<SplitKernel<MO, MT, 8, GU>>(q, a);
+        case 4: return submit<SplitKernel<MO, MT, 4, GU>>(q, a);
+        case 3: return submit<SplitKernel<MO, MT, 3, GU>>(q, a);
+        case 2: return submit<SplitKernel<MO, MT, 2, GU>>(q, a);
+        default: return submit<SplitKernel<MO, MT, 1, GU>>(q, a);
+    }
+}
+template <Mode MO, bool GU>
+inline void gemm(sycl::queue& q, const Args& a, int ks) {
+    if (!ks) ks = select_ks(a.n0 + a.n1 + a.n2 + a.n3, a.K);
+    if (a.M <= 8) return submit_split<MO, 1, GU>(q, a, ks);
+    if (a.M <= 16) return submit_split<MO, 2, GU>(q, a, ks);
+    if constexpr (!GU)
+        if (a.M <= kSplitRows) return submit_split<MO, 4, GU>(q, a, ks);
+    if constexpr (MO == Mode::p32)
+        if (a.M <= 64) return submit<TeamKernel<MO, 64, GU>>(q, a);
+    if (a.M <= 128) submit<TeamKernel<MO, 128, GU>>(q, a);
+    else if (a.M <= 256) submit<TeamKernel<MO, 256, GU>>(q, a);
+    else submit<TeamKernel<MO, 512, GU>>(q, a);
+}
+template <bool GU>
+inline void launch(sycl::queue& q, const Args& a, Mode mode, int ks) {
+    if (mode == Mode::p32) gemm<Mode::p32, GU>(q, a, ks);
+    else gemm<Mode::p256, GU>(q, a, ks);
+}
+inline void launch_quant(sycl::queue& q, const float* x, void* scratch, int M, int K, Mode mode) {
+    const int mtiles = pad_rows(M) / 8;
+    const sycl::nd_range<2> grid({size_t(K / 256), size_t(mtiles)}, {1, 1});
+    auto* out = static_cast<uint8_t*>(scratch);
+    if (mode == Mode::p32) ::b70::prof_emit(q.parallel_for(grid, QuantKernel<Mode::p32>{{}, x, out, M, K, mtiles}));
+    else ::b70::prof_emit(q.parallel_for(grid, QuantKernel<Mode::p256>{{}, x, out, M, K, mtiles}));
+}
+
+[[nodiscard]] inline bool try_quant_act(sycl::queue& q, const float* x, void* scratch, size_t cap, int M, int K, Mode mode,
+                                        bool same_input = false) {
+    if (!q.is_in_order() || !quant_ok(x, scratch, cap, M, K, mode, same_input)) return false;
+    if (!same_input) launch_quant(q, x, scratch, M, K, mode);
+    return true;
+}
+
+// y [M, N] = x [M, K] . W^T
+[[nodiscard]] inline bool try_project(sycl::queue& q, const uint8_t* w, const float* x, void* scratch, size_t cap, float* y,
+                                      int N, int K, int M, Mode mode, bool same_input = false, int ks = 0) {
+    if (!q.is_in_order() || !project_ok(w, x, scratch, cap, y, N, K, M, mode, same_input, ks)) return false;
+    if (!same_input) launch_quant(q, x, scratch, M, K, mode);
+    launch<false>(q, Args{w, nullptr, nullptr, nullptr, y, nullptr, nullptr, nullptr, N, 0, 0, 0, 0, 0, 0,
+                          static_cast<const uint8_t*>(scratch), K, M, pad_rows(M) / 8}, mode, ks);
+    return true;
+}
+
+// Four matrices (Q, K, V, attention gate) on one x and one quantization.
+[[nodiscard]] inline bool try_project4(sycl::queue& q, const uint8_t* const (&w)[4], const float* x, void* scratch,
+                                       size_t cap, float* const (&y)[4], const int (&n)[4], int K, int M, Mode mode,
+                                       bool same_input = false, int ks = 0) {
+    if (!q.is_in_order() || !project4_ok(w, x, scratch, cap, y, n, K, M, mode, same_input, ks)) return false;
+    if (!same_input) launch_quant(q, x, scratch, M, K, mode);
+    launch<false>(q, Args{w[0], w[1], w[2], w[3], y[0], y[1], y[2], y[3], n[0], n[1], n[2], n[3], 0, 0, 0,
+                          static_cast<const uint8_t*>(scratch), K, M, pad_rows(M) / 8}, mode, ks);
+    return true;
+}
+
+// y [M, N] = SiLU(x . G^T) * (x . U^T)
+[[nodiscard]] inline bool try_gate_up_swiglu(sycl::queue& q, const uint8_t* g, const uint8_t* u, const float* x, void* scratch,
+                                             size_t cap, float* y, int N, int K, int M, Mode mode, bool same_input = false,
+                                             int ks = 0) {
+    if (!q.is_in_order() || !gate_up_ok(g, u, x, scratch, cap, y, N, K, M, mode, same_input, ks)) return false;
+    if (!same_input) launch_quant(q, x, scratch, M, K, mode);
+    launch<true>(q, Args{g, u, nullptr, nullptr, y, nullptr, nullptr, nullptr, N, 0, 0, 0, 0, 0, 0,
+                         static_cast<const uint8_t*>(scratch), K, M, pad_rows(M) / 8}, mode, ks);
+    return true;
+}
+
+inline void quant_act_p32(sycl::queue& q, const float* x, void* scratch, size_t cap, int M, int K, bool same_input = false) {
+    if (!try_quant_act(q, x, scratch, cap, M, K, Mode::p32, same_input))
+        throw std::invalid_argument("Muse int8 quant_act_p32: shape, pointer or scratch");
+}
+inline void quant_act_p256(sycl::queue& q, const float* x, void* scratch, size_t cap, int M, int K, bool same_input = false) {
+    if (!try_quant_act(q, x, scratch, cap, M, K, Mode::p256, same_input))
+        throw std::invalid_argument("Muse int8 quant_act_p256: shape, pointer or scratch");
+}
+inline void project(sycl::queue& q, const uint8_t* w, const float* x, void* scratch, size_t cap, float* y, int N, int K, int M,
+                    Mode mode, bool same_input = false, int ks = 0) {
+    if (!try_project(q, w, x, scratch, cap, y, N, K, M, mode, same_input, ks))
+        throw std::invalid_argument("Muse int8 project: shape, pointer or scratch");
+}
+inline void project4(sycl::queue& q, const uint8_t* const (&w)[4], const float* x, void* scratch, size_t cap,
+                     float* const (&y)[4], const int (&n)[4], int K, int M, Mode mode, bool same_input = false, int ks = 0) {
+    if (!try_project4(q, w, x, scratch, cap, y, n, K, M, mode, same_input, ks))
+        throw std::invalid_argument("Muse int8 project4: shape, pointer or scratch");
+}
+inline void gate_up_swiglu(sycl::queue& q, const uint8_t* g, const uint8_t* u, const float* x, void* scratch, size_t cap,
+                           float* y, int N, int K, int M, Mode mode, bool same_input = false, int ks = 0) {
+    if (!try_gate_up_swiglu(q, g, u, x, scratch, cap, y, N, K, M, mode, same_input, ks))
+        throw std::invalid_argument("Muse int8 gate_up_swiglu: shape, pointer or scratch");
+}
+#endif
+
+} // namespace b70::muse::i8fast

@@ -9,6 +9,7 @@
 #include "xe2_q4k_uniform.hpp"
 #include "xe2_q4k_muse_bf16x2_dpas.hpp"
 #include "xe2_q4k_muse_vnni_dpas.hpp"
+#include "muse_glimmer_int8_fast.hpp"
 #include "xe2_host_cache.hpp"
 #include "muse_glimmer_dflash.hpp"
 #ifndef B70_SHARED_HOST_ONLY
@@ -313,6 +314,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool vnni_repack_ = env_flag("B70_MUSE_XMX", true) &&
                               env_flag("B70_MUSE_UNIFORM_Q4K", true) &&
                               env_flag("B70_MUSE_VNNI_Q4K", true);
+    // Wave-1B: 8-bit activations on the packed Q4_K tiles, in Balanced and Speed. B70_MUSE_INT8_DPAS=0 turns them off.
+    const muse::i8fast::Config int8_ = muse::i8fast::env_config();
 #else
     static constexpr bool vnni_repack_ = false;
 #endif
@@ -390,6 +393,8 @@ class MuseGlimmerGraph final : public ModelGraph {
                          hc_cache_.max_bytes() >> 20, hc_cache_.min_tokens());
         }
     }
+    // The mode in the key also covers the int8 kernels: Lossless never runs them, and p32 or p256 follows from the mode and
+    // from B70_MUSE_INT8_*, which are fixed for the life of the graph and of this cache in its memory.
     HostCacheKey hc_key() const noexcept {
         HostCacheKey k{};
         k.quality_mode = int(quality_.mode);
@@ -404,6 +409,75 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
         return k;
     }
+
+    // B70_PROF=1: GPU time by section on card 0, printed to stderr after every request. Otherwise every scope below is a
+    // test of one null pointer. Diagnostics only: the queue keeps its events and some sections add barriers.
+    ProfAccum prof_prefill_{"muse_prefill"}, prof_decode_{"muse_decode"};
+    ProfAccum* prof_ = nullptr;   // of the running step
+    void prof_report() {
+        for (ProfAccum* a : {&prof_prefill_, &prof_decode_}) {
+            if (!a->on) continue;
+            a->report(stderr);
+            a->reset_all();
+        }
+    }
+    // One prompt chunk or one decode step.
+    struct ProfStep {
+        MuseGlimmerGraph& g;
+        ProfAccum* acc = nullptr;
+        int tokens = 0;
+        double t0 = 0.0;
+        ProfStep(MuseGlimmerGraph& graph, ProfAccum& a, int n) : g(graph), tokens(n) {
+            if (!a.on || g.prof_) return;
+            acc = g.prof_ = &a;
+            t0 = now_s();
+        }
+        ~ProfStep() {
+            if (!acc) return;
+            g.prof_ = nullptr;
+            try {
+                g.devs_[0].q.wait();
+                acc->collect((now_s() - t0) * 1e3, tokens);
+            } catch (...) {
+                acc->pending.clear();
+            }
+        }
+        ProfStep(const ProfStep&) = delete;
+        ProfStep& operator=(const ProfStep&) = delete;
+    };
+    // Consecutive sections of a step. Kernels report themselves through prof_emit; span() is for launchers that do not and
+    // takes the time between two barriers.
+    struct ProfScope {
+        sycl::queue& q;
+        ProfAccum* const acc;
+        std::optional<ScopedProfSink> sink;
+        std::optional<sycl::event> first;
+        const char* label = nullptr;
+        ProfScope(sycl::queue& queue, ProfAccum* a) : q(queue), acc(a) {}
+        void next(const char* name, size_t bytes = 0) {
+            if (!acc) return;
+            end();
+            sink.emplace(acc, name, double(bytes));
+        }
+        void span(const char* name) {
+            if (!acc) return;
+            end();
+            label = name;
+            first = q.ext_oneapi_submit_barrier();
+        }
+        void end() {
+            if (!acc) return;
+            sink.reset();
+            if (!first) return;
+            acc->add_sync_pair(label, *first, q.ext_oneapi_submit_barrier(), 0.0, /*count_in_busy=*/true);
+            first.reset();
+        }
+        ~ProfScope() {
+            try { end(); } catch (...) {}
+        }
+        ProfScope(const ProfScope&) = delete;
+        ProfScope& operator=(const ProfScope&) = delete;
+    };
     template<class Fn>
     static void visit_layer_kv(const Layer& w, bool q8_kv, int pos, int kv_dim, int cap, Fn&& fn) {
         const bool swa = w.plan.window > 0;
@@ -593,6 +667,15 @@ class MuseGlimmerGraph final : public ModelGraph {
                 if (it->second.used < victim->second.used) victim = it;
             erase_picture(victim);
         }
+    }
+
+    void sync_assistant_quality() {
+        if (!assistant_) return;
+#ifndef B70_XE_LPG
+        assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_, int8_);
+#else
+        assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_);
+#endif
     }
 
     void apply_spec_policy() {
@@ -970,6 +1053,14 @@ public:
         std::fprintf(stderr, "[Muse] Q4_K prefill: %s\n", uniform_prefill_ ? "uniform (verified)" : "generic");
         std::fprintf(stderr, "[Muse] Q4_K decode: %s, VNNI packed matrices: %zu\n",
                      uniform_q4k_ ? "uniform (verified)" : "generic", vnni_matrices_);
+#ifndef B70_XE_LPG
+        if (int8_.on && uniform_q4k_ && vnni_matrices_ && quality_.xmx && quality_.bf16x2_dpas)
+            std::fprintf(stderr, "[Muse] int8 DPAS: balanced %s, speed %s, lossless off; verify from M=%d, prefill %s\n",
+                         muse::i8fast::mode_name(int8_.mode(QualityMode::Balanced)),
+                         muse::i8fast::mode_name(int8_.mode(QualityMode::Speed)), int8_.min_m, uniform_prefill_ ? "on" : "off");
+        else
+            std::fprintf(stderr, "[Muse] int8 DPAS: off\n");
+#endif
         if (!vision_path.empty()) {
             vision_ = std::make_unique<muse::vision::MuseVisionEncoder>(devs_[0], vision_path);
             if (vision_->device_bytes() != vision_reserve_)
@@ -1034,11 +1125,15 @@ public:
             assistant_->set_bf16x2_provider(bf16x2_max_k_,
                 [this](int r, int k) -> Bf16x2Scratch& { return bf16x2_scratch(devs_[r].q, k); });
 #endif
-            assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_);
+            sync_assistant_quality();
             for (auto& d : devs_) d.q.wait_and_throw();
         }
         if (gather_) gather_->init(devs_, muse::kPrefill, max_gather_shard(), cfg_.n_ff);
         init_host_cache();
+    }
+
+    ~MuseGlimmerGraph() override {
+        try { prof_report(); } catch (...) {}
     }
 
     void set_serve_mode(bool serve) override {
@@ -1248,6 +1343,7 @@ public:
                 std::fprintf(stderr, " tree_steps=%d tree_branch_hits=%d", stats_.tree_steps, stats_.tree_branch_hits);
             std::fputc('\n', stderr);
         }
+        prof_report();
         stats_ = {};
     }
 
@@ -1262,7 +1358,7 @@ public:
             hot_streak_ = old_hot;
             cold_streak_ = old_cold;
         }
-        if (assistant_) assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_);
+        sync_assistant_quality();
         return true;
     }
     bool set_runtime_option(const std::string& key, int val) override {
@@ -1303,6 +1399,7 @@ public:
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         try {
+            const ProfStep step(*this, M > 1 ? prof_prefill_ : prof_decode_, M);
             int32_t next = -1;
             const bool skip = assistant_ && prefill_.skip(pos_, M, compute_logits);
             forward(tokens, M, compute_logits ? 1 : 0, &next, skip);
@@ -1324,6 +1421,7 @@ public:
         if (drafted) *drafted = 0;
         if (accepted) *accepted = 0;
         if (max_new <= 0) return;
+        ProfStep step(*this, prof_decode_, 0);
         int32_t inputs[muse::df2::max_rows] = {cur}, predictions[muse::df2::max_rows];
         const int want = assistant_ ? depth_ : mtp_draft_count();
         const int cap = std::min({want, max_new - 1, ctx_ - pos_ - 1});
@@ -1337,7 +1435,11 @@ public:
             const int tree_nodes = std::min({node_cap, max_new - 1, ctx_ - pos_ - 1});
             n_draft = std::min(depth_, tree_nodes);
             muse::df2::DdTreePlan plan;
-            assistant_->propose_tree(pos_, cur, n_draft, tree_nodes, ddtree_temp_, ddtree_cut_, plan);
+            {
+                ProfScope prof(devs_[0].q, prof_);
+                prof.span("df2_draft");
+                assistant_->propose_tree(pos_, cur, n_draft, tree_nodes, ddtree_temp_, ddtree_cut_, plan);
+            }
             n = plan.n - 1;
             for (int i = 0; i < plan.n; ++i)
                 max_possible = std::max(max_possible, int(plan.depth[i]));
@@ -1358,6 +1460,8 @@ public:
 #endif
         {
             if (cap > 0 && assistant_) {
+                ProfScope prof(devs_[0].q, prof_);
+                prof.span("df2_draft");
                 assistant_->propose(pos_, cur, cap, inputs + 1);
                 n = n_draft = max_possible = cap;
             } else if (cap > 0) {
@@ -1369,6 +1473,7 @@ public:
             out.assign(predictions, predictions + keep + 1);
         }
         commit(inputs, keep + 1);
+        step.tokens = int(out.size());
         // Adapt by proposed depth. Stats count actual target-verified nodes.
         if (adaptive_draft_ && assistant_ && n_draft == depth_) {
 #ifndef B70_XE_LPG
@@ -1421,7 +1526,10 @@ private:
         if (assistant_) {
             if (skip) assistant_->skip_to(pos_ + n);
             else {
+                ProfScope prof(devs_[0].q, prof_);
+                prof.span("df2_commit");
                 assistant_->commit(pos_, n);
+                prof.end();
                 if (!assistant_->async_commit()) devs_[0].q.wait_and_throw();
             }
         }
@@ -1473,25 +1581,54 @@ private:
         return quality_.mode == QualityMode::Speed ||
                (quality_.mode != QualityMode::Lossless && one_plane_dpas_) ? 1 : 2;
     }
+
+    // Where the BF16 kernels verify or read the prompt, but from B70_MUSE_INT8_MIN_M rows on. Never in Lossless.
+    bool int8_rows(int M) const {
+        if (!int8_.enabled(quality_.mode) || !quality_.bf16x2_dpas) return false;
+        return verify_mode_on() ? M >= int8_.min_m && use_dpas_verify(M) : uniform_prefill_ && prefill_xmx_enabled(M);
+    }
+
+    void invalidate_int8(sycl::queue& queue) {
+        for (int r = 0; r < tp_; ++r)
+            if (&devs_[r].q == &queue) { ranks_[r].bf16x2.use.int8 = {}; return; }
+    }
+    // launch submits i8fast kernels on this card's prefill_packed. False: nothing was submitted, take the BF16 / SIMT path.
+    template<class Launch>
+    bool int8_launch(sycl::queue& queue, const float* src, int K, int M, bool same_input, Launch launch) {
+        if (!int8_rows(M)) { invalidate_int8(queue); return false; }
+        static_assert(muse::kPrefill == 256, "i8fast::prefill_packed_bytes");
+        auto& s = bf16x2_scratch(queue, K);
+        const muse::i8fast::Mode mode = int8_.mode(quality_.mode);
+        const bool ok = s.use.run_int8({src, M, K, mode}, same_input, [&](bool same) {
+            return launch(s.prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), mode, same);
+        });
+        if (!ok) s.use.int8 = {};
+        return ok;
+    }
 #endif
 
     void project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M,
                  [[maybe_unused]] bool same_input = false) {
 #ifndef B70_XE_LPG
         if (w.vnni_packed) {
+            if (int8_launch(queue, src, w.K, M, same_input, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
+                    return muse::i8fast::try_project(queue, w.ptr, src, act, cap, dst, w.N, w.K, M, mode, same);
+                })) return;
             if (use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, w.N, vnni_min_m_)) {
                 auto& scratch = bf16x2_scratch(queue, w.K);
+                const bool same = scratch.use.reuse_bf16(same_input);
                 const int ks = q4k_muse_vnni::select_project_ks(M, w.N, w.K);
                 return q4k_muse_vnni::dpas_project(queue, w.ptr, src, scratch.packed, scratch.sums,
-                    scratch.partials, dst, w.N, w.K, M, vnni_planes(), ks, same_input,
+                    scratch.partials, dst, w.N, w.K, M, vnni_planes(), ks, same,
                     q4k_muse_vnni::vnni_streaming_for(w.N, w.K));
             }
             if (prefill_xmx_enabled(M) && !verify_mode_on()) {
                 auto& scratch = bf16x2_scratch(queue, w.K);
+                const bool same = scratch.use.reuse_bf16(same_input && uniform_prefill_);
                 return q4k_muse_vnni::dpas_prefill(queue, w.ptr, src, dst, w.N, w.K, M,
-                                                    scratch.prefill_packed, scratch.sums, vnni_planes(),
-                                                    same_input && uniform_prefill_);
+                                                    scratch.prefill_packed, scratch.sums, vnni_planes(), same);
             }
+            invalidate_int8(queue);
             return muse::vnni_simt_chunks(queue, w, src, dst, M);
         }
         if (use_dpas_verify(M) && M <= 8 && q4k_muse_bf16x2::use_project(M, w.N, w.K)) {
@@ -1544,6 +1681,8 @@ private:
         float* attn = (gather_ && !megatron_tp) ? gather_->partial(r) : a.attn;
         const int E = cfg_.n_embd, D = cfg_.head_dim;
         const bool fused = fused_small();
+        ProfScope prof(queue, r == 0 ? prof_ : nullptr);
+        prof.next("attn_norm");
         if (!normed) launch_rmsnorm(queue, a.x, w.attn_norm, a.norm, M, E, cfg_.rms_eps);
         // These four projections have identical M, K, source and tiling. On
         // the uniform prefill path they reuse one in-order activation split.
@@ -1555,7 +1694,19 @@ private:
 #else
         constexpr bool prefill4 = false;
 #endif
-        if (prefill4 || (fused_q4k(M) && same_layout)) {
+        prof.next("qkv_gate", w.wq.nbytes + w.wk.nbytes + w.wv.nbytes + w.gate.nbytes);
+#ifndef B70_XE_LPG
+        const bool int8_qkv = all_vnni && fused_env() &&
+            int8_launch(queue, a.norm, E, M, false, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
+                return muse::i8fast::try_project4(queue, {w.wq.ptr, w.wk.ptr, w.wv.ptr, w.gate.ptr}, a.norm, act, cap,
+                    {a.q, a.k, a.v, a.gate}, {w.wq.N, w.wk.N, w.wv.N, w.gate.N}, E, M, mode, same);
+            });
+#else
+        constexpr bool int8_qkv = false;
+#endif
+        if (int8_qkv) {
+            // Done: one int8 launch wrote all four.
+        } else if (prefill4 || (fused_q4k(M) && same_layout)) {
             const DevWeight* in[4] = {&w.wq, &w.wk, &w.wv, &w.gate};
             float* const out[4] = {a.q, a.k, a.v, a.gate};
 #ifndef B70_XE_LPG
@@ -1564,6 +1715,7 @@ private:
             const int total_n = q4k_muse_vnni::project4_width(widths);
             if (prefill4) {
                 auto& scratch = bf16x2_scratch(queue, E);
+                scratch.use.reuse_bf16(false);
                 q4k_muse_vnni::dpas_prefill4(queue, weights, a.norm, out, widths, E, M,
                                              scratch.prefill_packed, scratch.sums, vnni_planes());
             } else if (all_vnni && use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, total_n, vnni_min_m_)) {
@@ -1600,6 +1752,7 @@ private:
             project(queue, w.gate, a.norm, a.gate, M, share_prefill_pack && w.wv.vnni_packed == w.gate.vnni_packed);
         }
         const int kv_pos = w.plan.window ? ring_pos : pos_;
+        prof.next("qk_norm_rope_kv");
         // The fused kernel rotates whole 128-value heads, as Glimmer does.
         if (!quality_.q8_kv && fused && (!w.plan.uses_rope() || cfg_.rope_dim_swa == D)) {
 #ifndef B70_XE_LPG
@@ -1684,9 +1837,12 @@ private:
                                          w.plan.window);
             }
         };
+        prof.span("attention");
         if (quality_.q8_kv) attend.template operator()<true>();
         else attend.template operator()<false>();
+        prof.next("attn_gate");
         launch_mul_sigmoid_gate(queue, attn, a.gate, size_t(M) * h.q_dim_loc);
+        prof.next("wo", megatron_tp ? w.wo_kshard.nbytes : w.wo.nbytes);
         if (megatron_tp) {
             const bool bf16_tp = tp_bf16_active();
             project(queue, w.wo_kshard, attn, gather_->partial(r), M);
@@ -1699,6 +1855,7 @@ private:
         } else {
             project(queue, w.wo, attn, a.norm, M);
         }
+        prof.next("post_norm_add");
         if (fused) {
             prof_emit(muse::launch_post_add_rmsnorm(queue, a.x, a.norm, w.post_attn_norm, muse::kPostNormEps,
                                                     w.ffn_norm, a.norm, M, E, cfg_.rms_eps));
@@ -1709,7 +1866,21 @@ private:
         }
         float* ff_gate = (gather_ && !megatron_tp) ? gather_->partial(r) : a.ff_gate;
         const bool same_ff_layout = w.ff_gate.vnni_packed == w.up.vnni_packed;
-        if (fused_q4k(M) && same_ff_layout && w.ff_gate.N == a.layout.ff_local) {
+        prof.next("gate_up", w.ff_gate.nbytes + w.up.nbytes);
+#ifndef B70_XE_LPG
+        // Also for prompt chunks, where the BF16 path projects gate and up separately.
+        const bool int8_ff = fused_env() && w.ff_gate.vnni_packed && w.up.vnni_packed &&
+            w.ff_gate.N == a.layout.ff_local && w.up.N == a.layout.ff_local &&
+            int8_launch(queue, a.norm, E, M, false, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
+                return muse::i8fast::try_gate_up_swiglu(queue, w.ff_gate.ptr, w.up.ptr, a.norm, act, cap, ff_gate,
+                                                        w.ff_gate.N, E, M, mode, same);
+            });
+#else
+        constexpr bool int8_ff = false;
+#endif
+        if (int8_ff) {
+            // Done: SiLU(gate) * up is in ff_gate.
+        } else if (fused_q4k(M) && same_ff_layout && w.ff_gate.N == a.layout.ff_local) {
 #ifndef B70_XE_LPG
             const int total_n = w.ff_gate.N + w.up.N;
             if (w.ff_gate.vnni_packed && use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, total_n, vnni_min_m_)) {
@@ -1739,6 +1910,7 @@ private:
             project(queue, w.up, a.norm, a.up, M, same_ff_layout);
             launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
         }
+        prof.next("down", megatron_tp ? w.down_kshard.nbytes : w.down.nbytes);
         if (megatron_tp) {
             const bool bf16_tp = tp_bf16_active();
             project(queue, w.down_kshard, ff_gate, gather_->partial(r), M);
@@ -1751,6 +1923,7 @@ private:
         } else {
             project(queue, w.down, ff_gate, a.norm, M);
         }
+        prof.next("post_norm_add");
         if (fused && next) {
             prof_emit(muse::launch_post_add_rmsnorm(queue, a.x, a.norm, w.post_ffw_norm, muse::kPostNormEps,
                                                     next->attn_norm, a.norm, M, E, cfg_.rms_eps));
@@ -1818,6 +1991,8 @@ private:
             auto& a = ranks_[r];
             auto& queue = devs_[r].q;
             const bool small = M <= muse::df2::max_rows && !has_picture;
+            ProfScope prof(queue, r == 0 ? prof_ : nullptr);
+            prof.next("embed");
             if (small) {
                 for (int r0 = 0; r0 < M; r0 += 8) {
                     const int step = std::min(8, M - r0);
@@ -1836,11 +2011,16 @@ private:
                 queue.wait_and_throw();
             }
             launch_rmsnorm(queue, a.x, nullptr, a.x, M, E, cfg_.rms_eps);
+            prof.end();
 #ifdef ARCANE_MUSE_TEST_PROBE
             if (r == 0 && observe_) observe_(queue, a.x, pos_, M, 0);
 #endif
             for (int il = 0; il < cfg_.n_layers; ++il) {
-                if (!skip && assistant_ && (r == 0 || assistant_->split())) assistant_->capture(r, il, M);
+                if (!skip && assistant_ && (r == 0 || assistant_->split())) {
+                    prof.next("df2_tap");
+                    assistant_->capture(r, il, M);
+                    prof.end();
+                }
                 const bool chain = fused_small();
                 layer(r, a.layers[il], M, ring_pos, chain && il > 0,
                       chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr, meta);
@@ -1849,11 +2029,13 @@ private:
 #endif
             }
             if (split) {
+                prof.span("head");
                 auto& hs = head_slices_[size_t(r)];
                 launch_rmsnorm(queue, a.x + size_t(M - scores) * E, hs.norm, a.norm, scores, E, cfg_.rms_eps);
                 project(queue, hs.w, a.norm, hs.logits, scores);
                 launch_gemma4_softcap_argmax_parts(queue, hs.logits, scores, hs.w.N, cfg_.final_logit_softcap,
                                                    hs.part_vals, hs.part_ids, cfg_.logit_scale);
+                prof.end();
                 const size_t parts = size_t(scores) * kGemma4ArgmaxParts;
                 const size_t values_bytes = parts * sizeof(float), ids_bytes = parts * sizeof(int32_t);
                 if (hs.pinned_vals) {
@@ -1896,12 +2078,17 @@ private:
             return;
         }
         auto& a = ranks_[0];
+        ProfScope prof(queue, prof_);
+        prof.next("head_norm");
         launch_rmsnorm(queue, a.x + size_t(M - scores) * E, output_norm_, a.norm, scores, E, cfg_.rms_eps);
+        prof.next("head", head_.nbytes);
         project(queue, head_, a.norm, logits_, scores);
+        prof.span("pick");
         const int V = cfg_.vocab_size;
         if (!sampling_active()) {
             launch_gemma4_softcap_argmax(queue, logits_, scores, V, cfg_.final_logit_softcap,
                                           part_vals_, part_ids_, picks_, nullptr, cfg_.logit_scale);
+            prof.end();
             const size_t bytes = size_t(scores) * sizeof(*out);
             if (picks_pinned_)
                 b70::read_via_pinned_host(queue, picks_, picks_pinned_, out, bytes);
@@ -1912,6 +2099,7 @@ private:
         const int count = scores * V;
         prof_emit(queue.parallel_for(sycl::nd_range<1>(((count + 255) / 256) * 256, 256),
                                       MuseSampleLogits{logits_, count, cfg_.final_logit_softcap, cfg_.logit_scale}));
+        prof.end();
         if (scores == 1) {
             *out = sample_last_row_1rank(queue, logits_, V, pos_ + M);
             return;

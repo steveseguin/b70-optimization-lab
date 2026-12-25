@@ -138,6 +138,7 @@ struct CompactTappedPathKernel {
 #include "xe2_host_cache.hpp"
 #include "xe2_q4k_muse_bf16x2_dpas.hpp"
 #include "xe2_q4k_muse_vnni_dpas.hpp"
+#include "muse_glimmer_int8_fast.hpp"
 #include "xe2_q4k_uniform.hpp"
 #include "tp_row_gather.hpp"
 #include <cstdlib>
@@ -182,6 +183,7 @@ struct Bf16x2Scratch {
     q4k_muse_bf16x2::bf16* prefill_packed = nullptr;
     float* sums = nullptr;
     float* partials = nullptr;
+    i8fast::ScratchUse use;   // int8 launches borrow prefill_packed
 };
 using Bf16x2Provider = std::function<Bf16x2Scratch&(int, int)>;
 #endif
@@ -453,6 +455,7 @@ class Assistant : private History {
     float *d_scores_ = nullptr, *scores_pinned_ = nullptr;
     std::array<int32_t, proposals * topk> host_ids_;
     std::array<float, proposals * topk * topk> host_scores_;
+    i8fast::Config int8_;     // off until set_quality() passes one
 #endif
     const int prefill_;
 
@@ -481,6 +484,45 @@ class Assistant : private History {
             return VnniPath::PrefillDpas;
         return VnniPath::None;
     }
+
+    // s8 activations on the packed Q4_K tiles, in Balanced and Speed only: up to 16 rows from B70_MUSE_INT8_MIN_M on, and
+    // the longer prompt chunks of commit_part. False: nothing was submitted, take the path below.
+    bool int8_rows(int n) const {
+        if (!balanced_mode_ || !int8_.enabled(QualityMode(quality_mode_)) || !xmx_enabled_ || !bf16x2_enabled_) return false;
+        return n > max_rows ? uniform_prefill_ && !verify_mode_on() : uniform_ && n >= int8_.min_m;
+    }
+    template<class Launch>
+    bool int8_launch(const Part& p, int r, const float* src, int k, int n, bool same_input, Launch launch) {
+        if (!int8_rows(n) || !bf16x2_fits(k, p.bf16x2_max_k)) return false;
+        auto& s = bf16x2_scratch_(r, k);
+        const i8fast::Mode mode = int8_.mode(QualityMode(quality_mode_));
+        return s.use.run_int8({src, n, k, mode}, same_input, [&](bool same) {
+            return launch(s.prefill_packed, i8fast::prefill_packed_bytes(p.bf16x2_max_k), mode, same);
+        });
+    }
+    bool int8_project(const Part& p, int r, const DevWeight& w, const float* src, float* dst, int n, bool same_input) {
+        return int8_launch(p, r, src, w.K, n, same_input, [&](void* act, size_t cap, i8fast::Mode mode, bool same) {
+            return i8fast::try_project(*p.q, w.ptr, src, act, cap, dst, w.N, w.K, n, mode, same);
+        });
+    }
+
+    // Projections of one unchanged src in a row share its packed activations. last: how the one before was launched.
+    struct SharedInput {
+        VnniPath path = VnniPath::None;
+        bool int8 = false;
+    };
+    void mm_shared(Part& p, int r, const AssistantWeight& w, const float* src, float* dst, int n, SharedInput& last) {
+        if (w.vnni_packed && int8_project(p, r, w, src, dst, n, last.int8)) {
+            last = {VnniPath::None, true};
+            return;
+        }
+        last.int8 = false;
+        const VnniPath path = vnni_path(p, w.vnni_packed, w.N, w.K, n);
+        const bool share = path != VnniPath::None && path == last.path;
+        mm(p, r, w, src, dst, n, share);
+        if (path == VnniPath::None && !w.vnni_packed) last.path = VnniPath::None;
+        else if (path != VnniPath::None && last.path == VnniPath::None) last.path = path;
+    }
 #endif
 
     void mm(Part& p, [[maybe_unused]] int r, const AssistantWeight& w, const float* src, float* dst, int n,
@@ -492,18 +534,21 @@ class Assistant : private History {
             [[maybe_unused]] bool vnni = false, [[maybe_unused]] bool same_input = false) {
 #ifndef B70_XE_LPG
         if (vnni) {
+            if (int8_project(p, r, w, src, dst, n, same_input)) return;
             const VnniPath path = vnni_path(p, true, w.N, w.K, n);
             if (path == VnniPath::VerifyDpas) {
                 auto& scratch = bf16x2_scratch_(r, w.K);
+                const bool same = scratch.use.reuse_bf16(same_input);
                 const int ks = q4k_muse_vnni::select_project_ks(n, w.N, w.K);
                 return q4k_muse_vnni::dpas_project(*p.q, w.ptr, src, scratch.packed, scratch.sums,
-                    scratch.partials, dst, w.N, w.K, n, one_plane_ ? 1 : 2, ks, same_input,
+                    scratch.partials, dst, w.N, w.K, n, one_plane_ ? 1 : 2, ks, same,
                     q4k_muse_vnni::vnni_streaming_for(w.N, w.K));
             }
             if (path == VnniPath::PrefillDpas) {
                 auto& scratch = bf16x2_scratch_(r, w.K);
+                const bool same = scratch.use.reuse_bf16(same_input);
                 return q4k_muse_vnni::dpas_prefill(*p.q, w.ptr, src, dst, w.N, w.K, n,
-                    scratch.prefill_packed, scratch.sums, one_plane_ ? 1 : 2, same_input);
+                    scratch.prefill_packed, scratch.sums, one_plane_ ? 1 : 2, same);
             }
             return vnni_simt_chunks(*p.q, w, src, dst, n);
         }
@@ -548,17 +593,10 @@ class Assistant : private History {
         const bool split = tp_ > 1;
         before(p, w.attn, n);
 #ifndef B70_XE_LPG
-        VnniPath conv_path = VnniPath::None;
-        auto qkv_mm = [&](const AssistantWeight& aw, float* dst) {
-            const VnniPath path = vnni_path(p, aw.vnni_packed, aw.N, aw.K, n);
-            const bool share = path != VnniPath::None && path == conv_path;
-            mm(p, r, aw, p.conv, dst, n, share);
-            if (path == VnniPath::None && !aw.vnni_packed) conv_path = VnniPath::None;
-            else if (path != VnniPath::None && conv_path == VnniPath::None) conv_path = path;
-        };
-        qkv_mm(w.wq, p.s.q);
-        qkv_mm(w.wk, p.s.k);
-        qkv_mm(w.wv, p.s.v);
+        SharedInput conv;
+        mm_shared(p, r, w.wq, p.conv, p.s.q, n, conv);
+        mm_shared(p, r, w.wk, p.conv, p.s.k, n, conv);
+        mm_shared(p, r, w.wv, p.conv, p.s.v, n, conv);
 #else
         mm(p, r, w.wq, p.conv, p.s.q, n);
         mm(p, r, w.wk, p.conv, p.s.k, n);
@@ -593,7 +631,18 @@ class Assistant : private History {
 
         before(p, w.ffn, n);
         float* swiglu_out = split ? gather_->partial(r) : p.s.ff_gate;
-        if (fused_ffn_ && n <= max_rows && w.gate.type == GGML_Q4_K && w.up.type == GGML_Q4_K &&
+#ifndef B70_XE_LPG
+        const bool int8_ffn = fused_ffn_ && w.gate.vnni_packed && w.up.vnni_packed && w.up.N == w.gate.N &&
+            int8_launch(p, r, p.conv, embd, n, false, [&](void* act, size_t cap, i8fast::Mode mode, bool same) {
+                return i8fast::try_gate_up_swiglu(*p.q, w.gate.ptr, w.up.ptr, p.conv, act, cap, swiglu_out,
+                                                  w.gate.N, embd, n, mode, same);
+            });
+#else
+        constexpr bool int8_ffn = false;
+#endif
+        if (int8_ffn) {
+            // Done: SiLU(gate) * up is in swiglu_out.
+        } else if (fused_ffn_ && n <= max_rows && w.gate.type == GGML_Q4_K && w.up.type == GGML_Q4_K &&
             w.gate.vnni_packed == w.up.vnni_packed && (w.gate.vnni_packed || uniform_)) {
 #ifndef B70_XE_LPG
             if (w.gate.vnni_packed) {
@@ -762,20 +811,13 @@ class Assistant : private History {
         launch_rmsnorm(*p.q, p.s.x, p.encoder_norm, p.s.norm, n, embd, eps);
         const int slot = History::slot(pos), first = std::min(n, ring - slot);
 #ifndef B70_XE_LPG
-        VnniPath norm_path = VnniPath::None;
-        auto kv_mm = [&](const AssistantWeight& aw, float* dst) {
-            const VnniPath path = vnni_path(p, aw.vnni_packed, aw.N, aw.K, n);
-            const bool share = path != VnniPath::None && path == norm_path;
-            mm(p, p.rank_id, aw, p.s.norm, dst, n, share);
-            if (path == VnniPath::None && !aw.vnni_packed) norm_path = VnniPath::None;
-            else if (path != VnniPath::None && norm_path == VnniPath::None) norm_path = path;
-        };
+        SharedInput norm;   // every block reads the same normalized features
 #endif
         for (const Layer& w : p.blocks) {
             // q and gate each have at least [prefill, kv_dim] space.
 #ifndef B70_XE_LPG
-            kv_mm(w.wk, p.s.q);
-            kv_mm(w.wv, p.s.gate);
+            mm_shared(p, p.rank_id, w.wk, p.s.norm, p.s.q, n, norm);
+            mm_shared(p, p.rank_id, w.wv, p.s.norm, p.s.gate, n, norm);
 #else
             mm(p, p.rank_id, w.wk, p.s.norm, p.s.q, n);
             mm(p, p.rank_id, w.wv, p.s.norm, p.s.gate, n);
@@ -930,7 +972,12 @@ public:
         for (auto& p : parts_) p.bf16x2_max_k = max_k;
     }
 #endif
-    void set_quality(QualityMode mode, bool xmx, bool bf16x2, bool uniform_prefill) {
+    // Without a Config the int8 kernels stay off.
+    void set_quality(QualityMode mode, bool xmx, bool bf16x2, bool uniform_prefill,
+                     [[maybe_unused]] const i8fast::Config& int8 = {}) {
+#ifndef B70_XE_LPG
+        int8_ = int8;
+#endif
         quality_mode_ = int(mode);
         balanced_mode_ = mode != QualityMode::Lossless;
         one_plane_ = balanced_mode_ && (mode == QualityMode::Speed || one_plane_dpas_);
