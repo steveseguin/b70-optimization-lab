@@ -42,13 +42,15 @@ The local evidence directory is `~/b70-host-diagnostics/2026-12-24-one-card/`.
 See `MODELS.md`, `models.json`, `package-changes.tsv`, `rollback/`,
 `pending-packages.txt`, `quickstart.sha256` and the build and run logs.
 
-- The existing Ubuntu and Intel graphics package sources provided 270 upgrades.
+- The existing Ubuntu and Intel graphics package sources provided 283 upgrades
+  including the December 25 media follow-up.
   The compute runtime moved from 26.18.38308.1 to 26.44.40734.11, IGC from
   2.34.4 to 2.43.10, Level Zero loader from 1.28.2 to 1.34.0 and XPU-SMI
   from 1.3.6 to 2.4.0. Repacked 15 previous packages before replacing the
   GPU stack, including the older compiler libraries under `/usr/local/lib`.
   The new libraries resolve under the system library path. APT and dpkg
-  checks passed. The remaining 163 updates include kernel, firmware,
+  checks passed. The remaining 150 updates
+  (55 listed via Ubuntu security) include kernel, firmware,
   network, service and power-management packages. Ubuntu requested a reboot
   after libc6. The host stayed on kernel 7.0.0-42. No reboot, reset or
   power, swap, page-cache or memory-setting changes.
@@ -110,7 +112,7 @@ Change `b1d9ac575f` includes live slot and helper cards in both daemon
 status endpoints. A CPU regression test covers these cards, an independent
 lock and worker exit. Recheck with a loaded model on the next run. Standalone
 hardware discovery still relies on locks. The CLI, dashboard and admission
-suites ran 241 tests with 3 skipped. All 47 guide workflow commands passed.
+suites ran 242 tests with 3 skipped after the USB follow-up. All 47 guide workflow commands passed.
 The updated CLI is installed. No server remains running.
 
 ## USB RAID follow-up, December 25 EST
@@ -135,3 +137,46 @@ See `MODELS.md` and `models.json` in the evidence directory.
 The Laguna S 2.1, Muse Glimmer draft and Muse target metadata links now
 resolve. Of the 23 remaining missing paths, 21 reference a different
 volume at `/mnt/usb-models` and two point to internal staging or cache paths.
+
+## Media driver and local model discovery, December 25
+
+On this machine `vainfo --display drm --device /dev/dri/renderD128`
+initially tried `xe_drv_video.so` and returned -1. Repacked the prior 13
+packages under `rollback-media/` and upgraded the VA, VPL and Intel
+metrics libraries and drivers using the configured graphics source.
+Intel iHD 26.4.3 initialized correctly. FFmpeg encoded 24 test frames
+with `h264_vaapi` and decoded all 24 using VA-API. See `vainfo-before.log`,
+`vainfo-after.log`, `encode-check.log`, `decode-check.log` and
+`decoded-test.md5` in the local evidence directory.
+
+The LFM2.5-2.6B Q8_0 file's embedded name was a 40-character hex string.
+Change `88cc8f2629` displays its filename stem. Verified with the installed
+CLI. Of 18 local paths checked with `b70 info` at 8K, five GGUFs have
+a native route and fit the single-card estimate. These are Qwen3.5-4B
+Q4_K_M and Q8_0 variants of LFM2.5-2.6B, LFM2.5-24B-A2B, Ornith-1.5-9B
+and Qwen3.5-9B. See `cli-route-checks.json`. The checked Qwen3.5 and
+MiniCPM5 safetensors directories need another loader or suitable GGUFs.
+
+## Latest source build and inference from the RAID
+
+The other host pushed [Wave-29A](../results/deepseek41-wave29a.md)
+during setup. Synced `076d0830e4` and rebuilt with the command above.
+Only `mla_moe_tu.o` changed among the eight objects. The DeepSeek host
+stage guard passed 9/9 checks. DeepSeek GPU kernels were not tested here.
+The rebuilt engine SHA256 is
+`49cac9ab771555674d6cd32ac6e42d4d2e703303fe1d82abbe136ee97b64e8f2`.
+The prior executable was kept in the local evidence directory.
+
+From the checkout root with oneAPI loaded, the direct CLI ran as follows.
+
+```bash
+model=/mnt/raid-models/models/nvme-offload-20261108/lfm2.5-2.6b-q8/LFM2.5-2.6B-Q8_0.gguf
+arcane/build/b70_engine --model "$model" --card 0 --ctx 8192 --slots 1 \
+  --kv f16 --mode lossless --chat 'What is the capital of Canada? Answer with just the city name.' --gen 256
+```
+
+The first 16-token cap cut the reply short. With room for 256 tokens the
+model finished after 56 and answered Ottawa. Both one-shot processes exited
+with code 0. No new device faults or USB read errors. See `build-w29.log`,
+`w29-stage.log`, `lfm-check-256.log` and `lfm-source-256.log`. These were
+functional checks. No speed comparison was attempted.

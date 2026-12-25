@@ -3,14 +3,16 @@
 - Dec 25 (UTC) **Wave-29A — DeepSeek-V4.1-Flash-1214 `0-ULP` Batched Wide `commit_source` + Fused `SliceNormMix → dual_qkv` INT8 + `>16 MiB` Stage Guard (**`commit_src_s 0.465→0.232 s [-233.1 ms, -50.1%, 2.01×!]`, `qkv_proj_s 2.021→1.997 s [-23.9 ms, broke <2.00 s!]`**; **`1×6 s32` NEW ALL-TIME HIGHS ACROSS EVERY CELL**: **`shared C=32` `419.6→422.6 out [+0.72%, BROKE 422+!] / 439.3→442.7 steady ATH / 6,769.1 PF ATH / 100.2→101.7 rpm ATH / ITL p50 49.4→48.3 ms`**, **`shared C=16` `265.2 out / 282.2 steady / 62.2 rpm / ITL 46.2 ms`**, **`indep C=32` `165.8 out / 272.9 steady [+1.87%] / 38.9 rpm / ITL 48.8 ms`**, **`indep C=16` `137.1 out / 32.1 rpm / ITL 46.5 ms`**, `bprof 387.4→393.4 [+1.55%, wall -249.6 ms]`; **`10/10` exact `0-ULP` parity [`4/4` LL + `6/6` Bal]**, `C=20` coherence `20/20`, `0 B` extra VRAM, `0` new spills)** on `b70_engine` `7c36e325d2d1` (`228 MiB`, 1-TU `mla_moe_tu.o` only, `7/8` reused, `images=62`, `kernels=5338 (+5)`, `spills=6 (+0)`, `priv=21 (+0)`, `tb=33 (+0)`, `new_or_changed=[]`, `TOTAL_NEW_GPU_FAULTS=0`):
   - **Code & Audits (`deepseek41_{commit_fast,hc_fast,q8p_int8_fast,q6k5k_int8_fast,graph}.hpp`, `test_dsv41_w21x_prompt_lookup_cpu.cpp`, `test_w29a_dsv41_{commit_wide_gpu,hc_qkv_i8_gpu,stage_guard_cpu}.cpp`; `Carbon Pro 6217bebc` `0/1/5` + `Astra 6.3 high` `0/2/5` — fixed strict-aliasing UB with typed `uint8_t row_bytes` + `uint32_t top_slm` [0 shuffles, `254/254` + `16/16` `0-ULP`, `Q8_0_P 1.002–1.056×`, `Q6_K 1.004–1.069×`], added `clear_next_qkv_i8()` stub in `w21x`, pre-validated `commit_fast` pointers, fixed `stage_guard` CPU test `9/9 OK`, `BMG 78s / XELPG 56s, 0w`):** `commit_wide_fast` cuts `656→12` ops/step (`29.40×` cold / `34.44×` warm on Card 4); `hc_qkv_i8_fuse` eliminates `33` `QuantKernel` launches/step + `21.1 MiB/step` `rk.cur` read (Balanced+Speed `0-ULP`, Lossless `=0`). Flags: `B70_DSV41_COMMIT_WIDE_FAST=0`, `B70_DSV41_HC_QKV_I8_FUSE=0`. Next: **Wave-29B** (scout: entry-sublayer `NO_COMBINE` `hc_norm_s` fusion, `Q8_0_P M=17..32 WK` sweep, `WriteRingFromKvKernel` fusion). See `results/deepseek41-wave29a.{json,md}`.
 
-**December 24, 2026 EST — `steve-b70s` now has one 32 GiB B70.** The former
+**December 24–25, 2026 EST — `steve-b70s` now has one 32 GiB B70.** The former
 four-card LAN server is down. Arcane saw card 0 at `0000:43:00.0` and matched
 the CPU reference in all 200 Q5_0 embedding cases. The release quickstart
 and a source build both generated text on Qwen3.5-4B Q4_K_M at 8K.
 The server exited cleanly. Memory blocks 53–57 were offline. Root had
-54.6 GiB free after cleanup and setup, close to the 50 GiB reserve.
+54.2 GiB free after cleanup and setup, close to the 50 GiB reserve.
 The 8 TB USB RAID arrived at midnight on December 25. It is mounted
-read-only at `/mnt/raid-models` for this session. The separate historical
+read-only at `/mnt/raid-models` for this session. The Wave-29A build
+answered a question using LFM2.5-2.6B Q8_0 directly from that drive.
+VA-API H.264 encode and decode passed. The separate historical
 `/mnt/usb-models` volume remains absent. Verify space before pulling weights.
 See the [first-run tests, driver and firmware checks](notes/2026-12-24-steve-b70s-first-run.md)
 and [single-card check and local work archive](notes/2026-12-24-steve-b70s-single-card.md).
