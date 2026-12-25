@@ -123,6 +123,7 @@
 #include "xe2_dsv41_qkv_norm_rope_fuse.hpp"
 #include "xe2_dsv41_mla_dpas.hpp"
 #include "xe2_dsv41_wide_attn.hpp"
+#include "deepseek41_commit_fast.hpp"
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "dsv41_ep.hpp"
 #if defined(__linux__) && __has_include("dsv41_expert_tier.hpp")
@@ -371,6 +372,12 @@ inline EpPlaceMode ep_place_after_offload(EpPlaceMode mode, bool ep6_fast) {
         throw std::invalid_argument(
             "DeepSeek41: B70_DSV41_EP_PLACE_FILE is only supported on the 6-card Tier-0 EP6 path");
     return EpPlaceMode::Identity;
+}
+
+// Wave-29A: the built-in table is not contiguous, so the loader packs whole experts into its staging buffer and refuses one
+// that does not fit (F16 / BF16 / F32 banks). Identity slices stream through the same buffer in pieces.
+inline EpPlaceMode ep_place_fits_stage(EpPlaceMode mode, size_t max_expert_bytes, size_t stage_bytes) {
+    return mode == EpPlaceMode::Auto && max_expert_bytes > stage_bytes ? EpPlaceMode::Identity : mode;
 }
 
 // kDefaultBalancedPlace row il is rank-major, as a line of a placement file: rank r's 64 experts in local order.
@@ -1570,6 +1577,13 @@ class DeepSeek41Graph final : public ModelGraph {
     bool topk_dpas_batch_ = env_flag("B70_DSV41_TOPK_DPAS_BATCH", true);
     // Wave-28X: the q_a norm rounds qr to the INT8 rows of wq_b itself (17 <= M < 256, Q8_0_P and Q6_K blocks).
     bool qa_norm_i8_fuse_ = env_flag("B70_DSV41_QA_NORM_I8_FUSE", true);
+    // Wave-29A: the HC step before a block rounds cur to the INT8 rows of its dual QKV (17 <= M <= 128); equal bits.
+    bool hc_qkv_i8_fuse_ = env_flag("B70_DSV41_HC_QKV_I8_FUSE", true);
+    // One-shot, from that step to the next attention(): rk.attn holds the INT8 rows of next_qkv_i8_m_ rows of rk.cur.
+    bool next_qkv_i8_ready_ = false;
+    int next_qkv_i8_m_ = 0, next_qkv_i8_il_ = -1;
+    // Wave-29A: wide steps commit the compressed rows of all slots in three launches (deepseek41_commit_fast.hpp); equal bits.
+    bool commit_wide_fast_ = env_flag("B70_DSV41_COMMIT_WIDE_FAST", true);
     bool fast_f32_matmul_ = env_flag("B70_DSV41_FAST_F32_MATMUL", true);
     bool f32_dpas_ = env_flag("B70_DSV41_F32_DPAS", true);
     bool f32_dpas_slm_ = env_flag("B70_DSV41_F32_DPAS_SLM", true);
@@ -3805,6 +3819,16 @@ class DeepSeek41Graph final : public ModelGraph {
 
     // Wave-22W Stage 3: routed-bank formats. An MXFP4 gate or up needs MXFP4 gate, up and down (the grouped MXFP4
     // gate/up kernel feeds only its own down); an MXFP4 down may follow any supported I-quant / K-quant gate / up.
+    // Wave-29A: the largest gate, up or down matrix of one routed expert, over all blocks.
+    static size_t max_expert_tensor_bytes(const GGUFFile& g) {
+        using namespace dsv41_graph_detail;
+        size_t largest = 0;
+        for (int il = 0; il < kLayers; ++il)
+            for (const char* t : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
+                largest = std::max(largest, size_t(g.require("blk." + std::to_string(il) + "." + t).nbytes) / size_t(kExperts));
+        return largest;
+    }
+
     void scan_mxfp4_experts(const GGUFFile& g) {
         using namespace dsv41_graph_detail;
         has_mxfp4_experts_ = false;
@@ -3982,6 +4006,13 @@ class DeepSeek41Graph final : public ModelGraph {
             throw std::invalid_argument(
                 "DeepSeek41: B70_DSV41_EP_PLACE_FILE is only supported on the 6-card Tier-0 EP6 path");
         place_mode = resolve_place(ep6_layout);
+        if (place_mode == EpPlaceMode::Auto) {
+            const size_t largest = max_expert_tensor_bytes(gguf);
+            place_mode = ep_place_fits_stage(place_mode, largest, kStageBytes);
+            if (place_mode != EpPlaceMode::Auto)
+                std::fprintf(stderr, "[DeepSeek41] WARN: EP_PLACE_AUTO off, identity placement: a routed expert tensor of "
+                             "%zu bytes exceeds the %zu-byte loader stage\n", largest, kStageBytes);
+        }
         if (place_mode == EpPlaceMode::Auto) {
             placements_ = default_ep6_placements();
             ep_place_active_ = ep_place_auto_active_ = true;
@@ -4199,7 +4230,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
-                     "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d\n",
+                     "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
+                     "commit_wide_fast=%d hc_qkv_i8_fuse=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4264,10 +4296,12 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(topk_merge_wide_), int(ep_place_auto_active_),
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
                      int(ep_comm && ep_comm->preexport_i8_enabled() && ep_fp16_pull_ && use_moe_int8(17) && moe_v2_ && moe_v3_ && moe_v4_),
-                     int(use_q6k5k_int8(17) && dsv41_q6k5k_int8::unit_stage() != 0));
+                     int(use_q6k5k_int8(17) && dsv41_q6k5k_int8::unit_stage() != 0),
 #else
-                     0, 0);
+                     0, 0,
 #endif
+                     int(commit_wide_fast_),
+                     int(hc_qkv_i8_fuse_ && use_hc_fast(17) && (use_q8p_int8(17) || use_q6k5k_int8(17))));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4609,17 +4643,17 @@ private:
     // The partial dots go to rk.q, whose last reader is the attention sublayer. False: nothing was submitted.
     bool try_hc_fast(sycl::queue& q, Rank& rk, int M, const float* f, const float* post, const float* comb,
                      const float* pre_next, const float* norm_w, const float* fn, const float* scale, const float* base,
-                     float* out_pre, float* out_post, float* out_comb) const {
+                     float* out_pre, float* out_post, float* out_comb, int8_t* i8_x = nullptr, float* i8_s = nullptr) const {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
         (void)q; (void)rk; (void)M; (void)f; (void)post; (void)comb; (void)pre_next; (void)norm_w; (void)fn;
-        (void)scale; (void)base; (void)out_pre; (void)out_post; (void)out_comb;
+        (void)scale; (void)base; (void)out_pre; (void)out_post; (void)out_comb; (void)i8_x; (void)i8_s;
         return false;
 #else
         return use_hc_fast(M) &&
                dsv41_hc_fast::try_combine_norm_mix(q, f, rk.streams, post, comb, pre_next, norm_w, rk.cur, fn, scale, base,
                                                    out_pre, out_post, out_comb, rk.q,
                                                    size_t(max_chunk) * dsv41_graph_detail::kQDim, uint32_t(M), rms_eps,
-                                                   hc_eps, hc_iters);
+                                                   hc_eps, hc_iters, i8_x, i8_s);
 #endif
     }
     bool use_hc_fast(int M) const noexcept {
@@ -4688,15 +4722,44 @@ private:
                dsv41_q8p_int8::try_wo_a(q, a.ptr, attn_hf, attn_hf + size_t(M) * dsv41_graph_detail::kQDim, cat_hf, M);
 #endif
     }
-    // The int8 rows take rk.attn, idle until the q_a norm writes the FP16 qr there.
-    bool try_dual_qkv_int8(sycl::queue& q, const Block& b, Rank& rk, int M) const {
+    // The int8 rows take rk.attn, idle until the q_a norm writes the FP16 qr there. prequant: they are there already.
+    bool try_dual_qkv_int8(sycl::queue& q, const Block& b, Rank& rk, int M, bool prequant) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M; (void)prequant;
+        return false;
+#else
+        namespace i8 = dsv41_q8p_int8;
+        return use_q8p_int8(M) &&
+               ((prequant && i8::try_dual_qkv_prequant(q, b.wq_a.ptr, b.wkv.ptr,
+                                                       i8::rows_at(rk.attn, M, dsv41_graph_detail::kEmbd), rk.qa, rk.kv_raw, M)) ||
+                i8::try_dual_qkv(q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.attn, rk.qa, rk.kv_raw, M));
+#endif
+    }
+    // Wave-29A: attention(b) will take the INT8 dual QKV on M rows, so the HC step before it may round them into rk.attn.
+    // A wrong yes only costs the rounding: attention() quantizes rk.cur itself unless both agree.
+    bool can_prequant_qkv(const sycl::queue& q, const Block& b, const Rank& rk, int M) const {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
         (void)q; (void)b; (void)rk; (void)M;
         return false;
 #else
-        return use_q8p_int8(M) &&
-               dsv41_q8p_int8::try_dual_qkv(q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.attn, rk.qa, rk.kv_raw, M);
+        using namespace dsv41_graph_detail;
+        namespace i8 = dsv41_q8p_int8;
+        if (!hc_qkv_i8_fuse_ || !balanced_mode_ || !dsv41_hc_fast::i8_rows_win(uint32_t(M)) || M > max_chunk || !i8::al64(rk.attn))
+            return false;
+        const auto r = i8::rows_at(rk.attn, M, kEmbd);
+        if (b.wq_a.type == GGML_Q8_0_P && b.wkv.type == GGML_Q8_0_P)
+            return use_q8p_int8(M) && (M <= 32 ? use_bal_m32(M) : q8p_pf_fast_ && fast_q8p(M) && balanced_moe_dpas_) &&
+                   i8::can_dual_qkv_prequant(q, b.wq_a.ptr, b.wkv.ptr, r, rk.qa, rk.kv_raw, M);
+        return use_q6k5k_int8(M) && xmx_kquant(b.wq_a, GGML_Q6_K, kQLora, kEmbd) &&
+               xmx_kquant(b.wkv, GGML_Q6_K, kHeadDim, kEmbd) &&
+               dsv41_q6k5k_int8::can_dual_qkv_prequant(q, b.wq_a.ptr, b.wkv.ptr, r, rk.qa, rk.kv_raw, M);
 #endif
+    }
+    // The hand-over of can_prequant_qkv. Whoever leaves the block loop early (an exception, reset) drops it.
+    void clear_next_qkv_i8() noexcept {
+        next_qkv_i8_ready_ = false;
+        next_qkv_i8_m_ = 0;
+        next_qkv_i8_il_ = -1;
     }
     // The filled [M, 64] RoPE table, null if declined. It normally takes rk.cat, which wo_a overwrites in every block.
     // A wide step's positions are fixed and its top-k uses only the first M rows of sel_scores, so the next row keeps
@@ -4785,15 +4848,18 @@ private:
         return w.type == type && w.N == N && w.K == K && w.row_bytes == ggml_row_bytes(type, K);
     }
     // The int8 rows take rk.attn, idle until the MLA writes it.
-    bool try_dual_qkv_q6k_int8(sycl::queue& q, const Block& b, Rank& rk, int M) const {
+    bool try_dual_qkv_q6k_int8(sycl::queue& q, const Block& b, Rank& rk, int M, bool prequant) const {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
-        (void)q; (void)b; (void)rk; (void)M;
+        (void)q; (void)b; (void)rk; (void)M; (void)prequant;
         return false;
 #else
         using namespace dsv41_graph_detail;
         return use_q6k5k_int8(M) && xmx_kquant(b.wq_a, GGML_Q6_K, kQLora, kEmbd) &&
                xmx_kquant(b.wkv, GGML_Q6_K, kHeadDim, kEmbd) &&
-               dsv41_q6k5k_int8::try_dual_qkv(q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.attn, rk.qa, rk.kv_raw, M, dense_v2_);
+               ((prequant && dsv41_q6k5k_int8::try_dual_qkv_prequant(q, b.wq_a.ptr, b.wkv.ptr,
+                                                                     dsv41_q8p_int8::rows_at(rk.attn, M, kEmbd), rk.qa,
+                                                                     rk.kv_raw, M, dense_v2_)) ||
+                dsv41_q6k5k_int8::try_dual_qkv(q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.attn, rk.qa, rk.kv_raw, M, dense_v2_));
 #endif
     }
     // qr_hf: the FP16 qr if the q_a norm left one, else null for the FP32 rk.qr. The int8 rows go to rk.attn, idle
@@ -5667,6 +5733,17 @@ private:
             return;
         }
         if (wide_step_active_) {
+            if (commit_wide_fast_ && M > 1 && M <= kWide) {
+                std::array<const dsv41_attn::CompressedSourceCache*, kWide> caches{};
+                for (int m = 0; m < M; ++m) caches[size_t(m)] = &slot_sources_[wide_row_slots_[m]][b.il];
+                if (dsv41_commit_fast::try_commit_wide(q, caches, wide_row_pos_, M, rk.state_kv, gate, b.comp_norm,
+                                                       b.idx_k_norm, rms_eps, rk.scratch_comp, rk.scratch_ik, idx_k)) {
+                    if (b.cand_source)
+                        for (int m = 0; m < M; ++m)
+                            wide_commit20_[m] = dsv41_attn::detail::completed(wide_row_pos_[m], 1, b.ratio);
+                    return;
+                }
+            }
             for (int m = 0; m < M; ++m) {
                 const size_t off = size_t(m) * kHeadDim;
                 const auto cr = dsv41_attn::commit_compressed_source(
@@ -5806,6 +5883,8 @@ private:
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
+        const bool qkv_prequant = next_qkv_i8_ready_ && next_qkv_i8_m_ == M && next_qkv_i8_il_ == b.il;
+        clear_next_qkv_i8();
         const bool bal_dual_qkv_bf16 = bf16_verify_dpas_active(M) && M >= 2 &&
             b.wq_a.type == GGML_BF16 && b.wkv.type == GGML_BF16 &&
             b.wq_a.K == kEmbd && b.wq_a.N == kQLora && b.wkv.K == kEmbd && b.wkv.N == kHeadDim &&
@@ -5904,7 +5983,7 @@ private:
             };
             if (!use_bal_m32(M) || !dsv41_fast::valid_half_pack(rk.cur, xh, size_t(M) * kEmbd) || !can())
                 return false;
-            if (q8 && try_dual_qkv_int8(q, b, rk, M)) return true;
+            if (q8 && try_dual_qkv_int8(q, b, rk, M, qkv_prequant)) return true;
             dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, xh, size_t(M) * kEmbd);
             const bool done = q8
                 ? m32::try_launch_q8p_dual_qkv_m32(q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, nullptr, xh,
@@ -5923,7 +6002,7 @@ private:
                            rk.kv_raw, M, kQLora, kHeadDim, kEmbd)
                      : bal_qkv_chunks && (qkv_m32(true) || qkv_chunks(true)));
         const bool bal_dual_qkv_q6k_xmx = b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
-            (try_dual_qkv_q6k_int8(q, b, rk, M) ? true
+            (try_dual_qkv_q6k_int8(q, b, rk, M, qkv_prequant) ? true
              : bal_m16 ? m16::try_launch_q6k_xmx_dual_qkv_m16(
                            q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M)
                      : bal_m8 ? unsloth_bal_dec_v2_ && dsv41_unsloth_bal::try_launch_q6k_xmx_dual_qkv(
@@ -5990,7 +6069,7 @@ private:
             b.wq_a.type == GGML_Q8_0_P && b.wkv.type == GGML_Q8_0_P &&
             dsv41_q8p_pf::can_launch_q8p_fp16_dual_qkv(
                 q, b.wq_a.ptr, b.wkv.ptr, p_cur_hf, rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd);
-        if (bal_q8p_pf_dual_qkv && !try_dual_qkv_int8(q, b, rk, M)) {
+        if (bal_q8p_pf_dual_qkv && !try_dual_qkv_int8(q, b, rk, M, qkv_prequant)) {
             dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, p_cur_hf, size_t(M) * kEmbd);
             if (!dsv41_q8p_pf::try_launch_q8p_fp16_dual_qkv(
                     q, b.wq_a.ptr, b.wkv.ptr, p_cur_hf, rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd))
@@ -7833,9 +7912,21 @@ private:
         if (hc.submitted) return true;
         if (fuse_next_attn) {
             const Block& nb = blocks[size_t(next_il)];
+            int8_t* i8_x = nullptr;
+            float* i8_s = nullptr;
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+            if (use_hc_fast(M) && can_prequant_qkv(q, nb, rk, M)) {   // rk.attn: idle since this block's wo_a
+                const auto r = dsv41_q8p_int8::rows_at(rk.attn, M, kEmbd);
+                i8_x = r.x;
+                i8_s = r.scale;
+            }
+#endif
             if (try_hc_fast(q, rk, M, rk.moe_out, rk.post_f, rk.comb_f, rk.pre_prev, nb.attn_norm, nb.hc_attn_fn,
-                            nb.hc_attn_scale, nb.hc_attn_base, rk.pre_a, rk.post_a, rk.comb_a)) {
+                            nb.hc_attn_scale, nb.hc_attn_base, rk.pre_a, rk.post_a, rk.comb_a, i8_x, i8_s)) {
                 attn_mixed = true;
+                next_qkv_i8_ready_ = i8_x != nullptr;
+                next_qkv_i8_m_ = i8_x ? M : 0;
+                next_qkv_i8_il_ = i8_x ? next_il : -1;
                 profile_end(q, bp_.hc_norm_s);
                 return true;
             }
@@ -7974,6 +8065,7 @@ private:
         state_valid = false;
         verify_rows_ = 0;
         verify_tree_active_ = false;
+        clear_next_qkv_i8();
         hc.invalidate();
         last_lcp_snapshot_len_ = 0;   // no snapshot of a partly written state
         for (auto& d : devs) {
@@ -8097,6 +8189,7 @@ private:
             tap_rows_ = M - tap_first_;
         }
         verify_rows_ = verify ? M : 0;
+        clear_next_qkv_i8();
         try {
             const bool force_row_inv = verify || M == 1 || (!balanced_mode_ && row_invariant);
             VerifyScope scope(force_row_inv);
@@ -8806,6 +8899,7 @@ public:
     }
 
     void reset() override {
+        clear_next_qkv_i8();
         clear_all_caches();
         cur_pos = 0;
         state_valid = moe_layout_valid_ && dense_layout_valid_ && f32_shadows_valid_;

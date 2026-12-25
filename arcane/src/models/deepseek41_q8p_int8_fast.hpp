@@ -711,17 +711,34 @@ inline bool wo_ab_wins(int M) noexcept { return rows_ok(M) && M <= 32; }
     return true;
 }
 
+inline void dual_qkv_gemm(sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv, const Rows& r, float* yq, float* ykv, int M) {
+    const Args<float> a{Wq, Wkv, r.x, r.scale, yq, ykv, nullptr, kQLora, kKv, kEmbd, M, 1, 0u};
+    // Only 56 column pairs: K stays split up to 128 rows.
+    if (M <= 32) submit<SplitKernel<8, 1, float>>(q, a);
+    else if (M <= 128) submit<SplitKernel<4, 1, float>>(q, a);
+    else submit<TeamKernel<16, 2, float>>(q, a);
+}
 // yq [M, 1280] and ykv [M, 512] from one x [M, 5120]. scratch: rows_bytes(M, 5120).
 [[nodiscard]] inline bool try_dual_qkv(sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv, const float* x, void* scratch,
                                        float* yq, float* ykv, int M) {
     if (!io_ok(q, M, Wq, Wkv, x, scratch, yq, ykv)) return false;
     const Rows r = rows_at(scratch, M, kEmbd);
     launch_quant(q, FromRows<float>{x}, r, M, kEmbd);
-    const Args<float> a{Wq, Wkv, r.x, r.scale, yq, ykv, nullptr, kQLora, kKv, kEmbd, M, 1, 0u};
-    // Only 56 column pairs: K stays split up to 128 rows.
-    if (M <= 32) submit<SplitKernel<8, 1, float>>(q, a);
-    else if (M <= 128) submit<SplitKernel<4, 1, float>>(q, a);
-    else submit<TeamKernel<16, 2, float>>(q, a);
+    dual_qkv_gemm(q, Wq, Wkv, r, yq, ykv, M);
+    return true;
+}
+// Wave-29A: the same on rows that dsv41_hc_fast::SliceNormMix<true> has rounded. can_*: checked before that launch.
+[[nodiscard]] inline bool can_dual_qkv_prequant(const sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv, const Rows& r,
+                                                const float* yq, const float* ykv, int M) {
+    if (!rows_ok(M)) return false;
+    const size_t m = size_t(M);
+    return io_ok(q, {{yq, m * kQLora * 4}, {ykv, m * kKv * 4}, {r.x, m * kEmbd}, {r.scale, pad32(M) * 4},
+                     {Wq, size_t(kQLora) * kEmbd / 32 * 34}, {Wkv, size_t(kKv) * kEmbd / 32 * 34}}, 2);
+}
+[[nodiscard]] inline bool try_dual_qkv_prequant(sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv, const Rows& r,
+                                                float* yq, float* ykv, int M) {
+    if (!can_dual_qkv_prequant(q, Wq, Wkv, r, yq, ykv, M)) return false;
+    dual_qkv_gemm(q, Wq, Wkv, r, yq, ykv, M);
     return true;
 }
 

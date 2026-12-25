@@ -16,6 +16,10 @@
 // the MixSinglePass bits, tied or lost at M = 160 .. 512 on Card 4.
 //
 // B70_DSV41_HC_FAST=0 restores the shipped calls.
+//
+// Wave-29A: launch 2 can also leave the INT8 rows of cur that dsv41_q8p_int8::QuantKernel<FromRows<float>> would make, bit
+// for bit, so the dual QKV of the next block needs no quantization launch. Card 4, HC step + dual QKV, cold DRAM:
+// Q8_0_P 1.05-1.11x and Q6_K 1.00-1.07x at 17 .. 128 rows. B70_DSV41_HC_QKV_I8_FUSE=0 turns that off.
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include "xe2_dsv41_hc.hpp"
 #include <sycl/ext/intel/esimd.hpp>
@@ -174,8 +178,20 @@ inline void finish_mix(sycl::sub_group sg, const MixOut& o, size_t m, float sigm
     o.comb[m * S * S + lane] = hc::detail::sinkhorn16(sg, logit, o.eps, o.iters);
 }
 
+// The INT8 rows [M, D] and scales [pad32(M)] of cur; the other instantiation keeps its arguments and code.
+template <bool QuantI8> struct CurInt8Out {};
+template <> struct CurInt8Out<true> {
+    int8_t* i8_x;
+    float* i8_s;
+    uint32_t M;
+    sycl::local_accessor<uint8_t, 1> row_bytes;   // [0..D): typed byte SLM (zero aliasing UB, zero shuffles)
+    sycl::local_accessor<uint32_t, 1> top_slm;    // [0..SG): max-abs uint32 bits
+};
+constexpr uint32_t pad32(uint32_t M) { return (M + 31) / 32 * 32; }
+
 // CollapseNormCached on the h that launch 1 left in cur, plus the mix epilogue on subgroup 0.
-struct SliceNormMix : hc::detail::Properties {
+template <bool QuantI8 = false>
+struct SliceNormMix : hc::detail::Properties, CurInt8Out<QuantI8> {
     static constexpr uint32_t WG = hc::detail::WG, SG = hc::detail::SG;
     const float *part, *norm_w;
     float* cur;
@@ -206,8 +222,19 @@ struct SliceNormMix : hc::detail::Properties {
         slm[SG + sid * PART + lane] = lo;
         slm[SG + sid * PART + SG + lane] = hi;
         const float r = sycl::rsqrt(hc::detail::sum256(it, slm, ss) / D + rms_eps);
+        if constexpr (QuantI8) {
+            uint32_t top = 0;   // the largest |cur| as bits: NaN > Inf > every number
 #pragma unroll
-        for (uint32_t i = 0; i < D / WG; ++i) c[l + WG * i] = (h[i] * r) * norm_w[l + WG * i];
+            for (uint32_t i = 0; i < D / WG; ++i) {
+                h[i] = (h[i] * r) * norm_w[l + WG * i];
+                c[l + WG * i] = h[i];
+                top = sycl::max(top, sycl::bit_cast<uint32_t>(h[i]) & 0x7fffffffu);
+            }
+            store_int8(it, h, top, m);
+        } else {
+#pragma unroll
+            for (uint32_t i = 0; i < D / WG; ++i) c[l + WG * i] = (h[i] * r) * norm_w[l + WG * i];
+        }
         if (sid == 0) {
             float a = 0.0f, b = 0.0f, q = 0.0f;
 #pragma unroll
@@ -219,7 +246,58 @@ struct SliceNormMix : hc::detail::Properties {
             finish_mix(sg, o, m, a, b, q);
         }
     }
+
+    static constexpr uint32_t kSlm = SG * (PART + 1);
+    static constexpr uint32_t kRowU32 = D / 4;
+
+    // The rules of QuantKernel: Inf and values beyond 65504 count as 65504, a NaN row gets the scale NaN, a row below
+    // 1e-30 is zero, and odd blocks of 32 columns are negated.
+    void store_int8(sycl::nd_item<1> it, const float (&v)[D / WG], uint32_t top, size_t m) const {
+        namespace sx = sycl::ext::oneapi::experimental;
+        const auto sg = it.get_sub_group();
+        const uint32_t lane = sg.get_local_linear_id(), l = it.get_local_linear_id();
+        top = sycl::reduce_over_group(sg, top, sycl::maximum<uint32_t>());
+        if (lane == 0) this->top_slm[sg.get_group_linear_id()] = top;
+        it.barrier(sycl::access::fence_space::local_space);
+        top = sycl::reduce_over_group(sg, this->top_slm[lane], sycl::maximum<uint32_t>());
+        const bool nan = top > 0x7f800000u;
+        const float mag = sycl::bit_cast<float>(sycl::min(top, 0x477fe000u));
+        const bool zero = nan || mag < 1e-30f;
+        // QuantKernel's 127.0f / mag: ESIMD divides through the hardware reciprocal, while `/` here is correctly rounded
+        // (-foffload-fp32-prec-div) and differs by 1 or 2 ulp for 27% of all mag.
+        const float inv = zero ? 0.0f : 127.0f * sycl::native::recip(mag);
+        if (l == 0) {
+            this->i8_s[m] = nan ? sycl::bit_cast<float>(0x7fc00000u) : zero ? 0.0f : mag * (1.0f / 127.0f);
+            if (m + 1 == this->M)
+                for (uint32_t t = this->M; t < pad32(this->M); ++t) this->i8_s[t] = 0.0f;
+        }
+        const float mul = (l & 32) ? -inv : inv;   // WG is a multiple of 64: the same sign for every i
+        // Typed uint8_t SLM staging (no int8_t/float aliasing, no subgroup shuffles); pack 4 bytes on flush to 64 B lines.
+#pragma unroll
+        for (uint32_t i = 0; i < D / WG; ++i) {
+            int8_t b = 0;
+            if (!zero) b = int8_t(sycl::fmin(sycl::fmax(sycl::rint(v[i] * mul), -127.0f), 127.0f));
+            this->row_bytes[l + WG * i] = uint8_t(b);
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        auto* const out = reinterpret_cast<uint32_t*>(this->i8_x + m * D);
+#pragma unroll
+        for (uint32_t k = l - lane; k < kRowU32; k += WG) {
+            const uint32_t idx = (k + lane) * 4u;
+            const uint32_t packed = uint32_t(this->row_bytes[idx + 0u]) |
+                                    (uint32_t(this->row_bytes[idx + 1u]) << 8) |
+                                    (uint32_t(this->row_bytes[idx + 2u]) << 16) |
+                                    (uint32_t(this->row_bytes[idx + 3u]) << 24);
+            sx::group_store(sg, packed, out + k,
+                            sx::properties{sx::data_placement_blocked, sx::contiguous_memory, sx::full_group,
+                                           sx::alignment<64>});
+        }
+    }
 };
+
+// 16 threads per row fill the card's 2048 threads at 128 rows. Beyond, the longer launch 2 pays for a second wave
+// (0.95-0.97x at 159 rows).
+constexpr bool i8_rows_win(uint32_t M) { return M >= 17 && M <= 128; }
 
 // Card 4 sweep: 32-column slices win up to 32 rows, 80-column slices from there.
 constexpr uint32_t slices_for(uint32_t M) { return M <= 32 ? 160 : 64; }
@@ -227,20 +305,29 @@ constexpr size_t scratch_floats(uint32_t M) { return size_t(M) * slices_for(M) *
 
 // f: [M, D] (attn_out or moe_out). streams: [M, 4, D], updated in place. post / comb / pre_next: the inputs of the
 // combine and the collapse. fn / scale / base: the mix weights of the NEXT sublayer, whose coefficients go to out_pre /
-// out_post / out_comb. scratch: scratch_floats(M) floats whose contents may be lost. False: nothing was submitted.
+// out_post / out_comb. scratch: scratch_floats(M) floats whose contents may be lost. i8_x [M, D] and i8_s [pad32(M)], both
+// or neither: the INT8 rows of cur. False: nothing was submitted.
 inline bool try_combine_norm_mix(sycl::queue& q, const float* f, float* streams, const float* post, const float* comb,
                                  const float* pre_next, const float* norm_w, float* cur, const float* fn,
                                  const float* scale, const float* base, float* out_pre, float* out_post, float* out_comb,
-                                 float* scratch, size_t scratch_len, uint32_t M, float rms_eps, float hc_eps, int iters) {
+                                 float* scratch, size_t scratch_len, uint32_t M, float rms_eps, float hc_eps, int iters,
+                                 int8_t* i8_x = nullptr, float* i8_s = nullptr) {
     if (M < kMinM || M > kMaxM || !q.is_in_order() || scratch_len < scratch_floats(M)) return false;
     for (const void* p : {(const void*)f, (const void*)streams, (const void*)cur, (const void*)fn, (const void*)scratch})
         if (!p || reinterpret_cast<uintptr_t>(p) % 64) return false;
+    if (!i8_x != !i8_s) throw std::invalid_argument("DSV41 HC: INT8 rows need both buffers");
+    if ((reinterpret_cast<uintptr_t>(i8_x) | reinterpret_cast<uintptr_t>(i8_s)) % 64) return false;
     hc::detail::validate_rms_eps(rms_eps);
     hc::detail::validate_sinkhorn_params(hc_eps, iters);
     const size_t nd = size_t(M) * D, nc = size_t(M) * S;
     hc::detail::validate_disjoint({{streams, nd * S}, {f, nd}, {cur, nd}, {post, nc}, {comb, nc * S}, {pre_next, nc},
                                    {norm_w, D}, {fn, size_t(OUT) * D_FLAT}, {scale, 3}, {base, OUT}, {out_pre, nc},
                                    {out_post, nc}, {out_comb, nc * S}, {scratch, scratch_floats(M)}});
+    if (i8_x)   // the same ranges again, with the two more that are written (M * D bytes are M * D / 4 floats)
+        hc::detail::validate_disjoint({{reinterpret_cast<const float*>(i8_x), nd / 4}, {i8_s, pad32(M)}, {streams, nd * S},
+                                       {f, nd}, {cur, nd}, {post, nc}, {comb, nc * S}, {pre_next, nc}, {norm_w, D},
+                                       {fn, size_t(OUT) * D_FLAT}, {scale, 3}, {base, OUT}, {out_pre, nc}, {out_post, nc},
+                                       {out_comb, nc * S}, {scratch, scratch_floats(M)}});
     const uint32_t slices = slices_for(M);
     const Args a{f, post, comb, pre_next, norm_w, fn, streams, cur, scratch, M, 0u};
     // The threads of a group own the same slice of different rows, so its w_fn columns come from L1.
@@ -249,10 +336,16 @@ inline bool try_combine_norm_mix(sycl::queue& q, const float* f, float* streams,
     rows = (rows + local - 1) / local * local;
     q.parallel_for(sycl::nd_range<2>{{rows, slices}, {local, 1}}, SliceKernel{{}, a, slices});
     q.submit([&](sycl::handler& h) {
-        hc::detail::Partials slm(hc::detail::SG * (PART + 1), h);
-        h.parallel_for(sycl::nd_range<1>{size_t(M) * hc::detail::WG, hc::detail::WG},
-                       SliceNormMix{{}, scratch, norm_w, cur, rms_eps, slices,
-                                    MixOut{scale, base, out_pre, out_post, out_comb, hc_eps, iters}, slm});
+        const sycl::nd_range<1> range{size_t(M) * hc::detail::WG, hc::detail::WG};
+        const MixOut out{scale, base, out_pre, out_post, out_comb, hc_eps, iters};
+        hc::detail::Partials slm(SliceNormMix<>::kSlm, h);
+        if (i8_x) {
+            sycl::local_accessor<uint8_t, 1> row_bytes(D, h);
+            sycl::local_accessor<uint32_t, 1> top_slm(SliceNormMix<true>::SG, h);
+            h.parallel_for(range, SliceNormMix<true>{{}, {i8_x, i8_s, M, row_bytes, top_slm}, scratch, norm_w, cur, rms_eps, slices, out, slm});
+        } else {
+            h.parallel_for(range, SliceNormMix<>{{}, {}, scratch, norm_w, cur, rms_eps, slices, out, slm});
+        }
     });
     return true;
 }

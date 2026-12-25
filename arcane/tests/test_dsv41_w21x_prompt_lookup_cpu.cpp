@@ -166,6 +166,7 @@ struct Graph {
         init_prompt_lookup();
     }
 
+    void clear_next_qkv_i8() noexcept {}
     void clear_all_caches() {
         begin_reset();
         windows[0] = {};

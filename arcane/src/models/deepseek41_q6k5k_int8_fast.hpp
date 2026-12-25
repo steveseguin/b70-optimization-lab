@@ -586,6 +586,14 @@ template <class X>
     return dsv41_q6k5k_int8::try_wo_ab_prequant(q, Wa, Wb, r, cat, y, M);   // qualified: i8 has one too
 }
 
+inline void dual_qkv_q6k_gemm(sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv, const Rows& r, float* yq, float* ykv,
+                              int M, bool v2) {
+    const Args<float> a{Wq, Wkv, r.x, r.scale, yq, ykv, nullptr, kQLora, kKv, kEmbd, M, 1, 0u};
+    if (v2 && M <= 32) i8::submit<SplitKernel<Q6, 10, 1, float>>(q, a);        // 40 units of K split evenly, 1.04x
+    else if (M <= (v2 ? 64 : 32)) i8::submit<SplitKernel<Q6, 8, 1, float>>(q, a);   // 33..64 rows: 1.10-1.15x
+    else if (M <= 128) i8::submit<SplitKernel<Q6, 4, 1, float>>(q, a);
+    else submit_team<Q6, 16, 2, float>(q, a);
+}
 // yq [M, 1280] and ykv [M, 512] from one x [M, 5120], both Q6_K. scratch: rows_bytes(M, 5120).
 [[nodiscard]] inline bool try_dual_qkv(sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv, const float* x, void* scratch,
                                        float* yq, float* ykv, int M, bool v2 = true) {
@@ -595,11 +603,21 @@ template <class X>
                    {Wq, weight_bytes<Q6>(kQLora, kEmbd)}, {Wkv, weight_bytes<Q6>(kKv, kEmbd)}}, 3)) return false;
     const Rows r = rows_at(scratch, M, kEmbd);
     launch_quant(q, FromRows<float>{x}, r, M, kEmbd);
-    const Args<float> a{Wq, Wkv, r.x, r.scale, yq, ykv, nullptr, kQLora, kKv, kEmbd, M, 1, 0u};
-    if (v2 && M <= 32) i8::submit<SplitKernel<Q6, 10, 1, float>>(q, a);        // 40 units of K split evenly, 1.04x
-    else if (M <= (v2 ? 64 : 32)) i8::submit<SplitKernel<Q6, 8, 1, float>>(q, a);   // 33..64 rows: 1.10-1.15x
-    else if (M <= 128) i8::submit<SplitKernel<Q6, 4, 1, float>>(q, a);
-    else submit_team<Q6, 16, 2, float>(q, a);
+    dual_qkv_q6k_gemm(q, Wq, Wkv, r, yq, ykv, M, v2);
+    return true;
+}
+// Wave-29A: i8::can_ / try_dual_qkv_prequant for the Q6_K blocks.
+[[nodiscard]] inline bool can_dual_qkv_prequant(const sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv, const Rows& r,
+                                                const float* yq, const float* ykv, int M) {
+    if (!dual_qkv_wins(M)) return false;
+    const size_t m = size_t(M);
+    return io_ok(q, {{yq, m * kQLora * 4}, {ykv, m * kKv * 4}, {r.x, m * kEmbd}, {r.scale, pad32(M) * 4},
+                     {Wq, weight_bytes<Q6>(kQLora, kEmbd)}, {Wkv, weight_bytes<Q6>(kKv, kEmbd)}}, 2);
+}
+[[nodiscard]] inline bool try_dual_qkv_prequant(sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv, const Rows& r,
+                                                float* yq, float* ykv, int M, bool v2 = true) {
+    if (!dsv41_q6k5k_int8::can_dual_qkv_prequant(q, Wq, Wkv, r, yq, ykv, M)) return false;   // qualified: i8 has one too
+    dual_qkv_q6k_gemm(q, Wq, Wkv, r, yq, ykv, M, v2);
     return true;
 }
 
