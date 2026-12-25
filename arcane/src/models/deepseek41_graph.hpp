@@ -1499,6 +1499,7 @@ class DeepSeek41Graph final : public ModelGraph {
         sycl::half* win_scratch = nullptr;
         dsv41_attn::MlaSplitKScratch mla_splitk_ws;
         float* router_logits = nullptr;
+        uint32_t* router_done = nullptr;     // Wave-29E: 16 zeroed completion counters for try_router_topk
         std::byte* route_packet = nullptr;   // [M * 6 int32 ids | M * 6 float weights], no padding
         float *sh_g = nullptr, *sh_u = nullptr, *sh_a = nullptr, *sh_out = nullptr, *moe_out = nullptr;
         float *ex_g = nullptr, *ex_u = nullptr, *ex_a = nullptr;   // one routed-expert row [2304]
@@ -1593,6 +1594,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool mirror_wide_fast_ = env_flag("B70_DSV41_MIRROR_WIDE_FAST", true);
     // Wave-29B: the 64-thread wide MLA stores the new ring row itself; equal bits, needs mla_wide_h64_.
     bool mla_fuse_ring_ = env_flag("B70_DSV41_MLA_FUSE_RING", true);
+    // Wave-29E: single FP16 P (drop p_lo) in both H64 MLA kernels; Balanced/Speed only, HostCacheKey bit 20.
+    bool mla_single_p_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_MLA_SINGLE_P");
     // Wave-29B: other K splits of the 17..32-row Q8_0_P kernels. False while the header keeps none.
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
     bool q8p_wk_v2_ = dsv41_q8p_int8::kWkV2 && env_flag("B70_DSV41_Q8P_WK_V2", true);
@@ -1743,6 +1746,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool f32_fast_ = env_flag("B70_DSV41_F32_FAST", true);
     // Wave-28U: the router top-6 with one thread per token; equal bits either way (deepseek41_f32_fast.hpp).
     bool route_topk_fast_ = env_flag("B70_DSV41_ROUTE_TOPK_FAST", true);
+    // Wave-29E: fuse try_router + try_route_topk_fast into one launch (0-ULP; gated by use_f32_fast()).
+    bool router_topk_fuse_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_ROUTER_TOPK_FUSE");
     bool f32_shadows_ready_ = false;
     bool f32_shadows_valid_ = true;
     // Wave-28K: the Q6_K output.weight for 9 .. 32 rows in one launch, bit-identical (deepseek41_head_fast.hpp).
@@ -3144,6 +3149,11 @@ class DeepSeek41Graph final : public ModelGraph {
             ws.vram_bytes = b - before;
         }
         rk.router_logits = F(M * kExperts);
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        static_assert(dsv41_f32_fast::kRouterCounters == 16);
+#endif
+        rk.router_done = take<uint32_t>(d, 16, b);
+        if (d) d->q.memset(rk.router_done, 0, 16 * sizeof(uint32_t)).wait();
         rk.route_packet = take<std::byte>(d, dsv41_ep::ep6_router_packet_bytes(M * kTopK), b);
         rk.sh_g = F(M * kFf);
         rk.sh_u = F(M * kFf);
@@ -4247,7 +4257,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
-                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d\n",
+                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4322,9 +4332,11 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(use_mla_fast() && mla_direct_ && mla_wide_h64_ && mla_fuse_ring_),
                      int(use_commit_kv_fast()), int(use_hc_entry_fast(17)),
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
-                     int(dsv41_q8p_int8::team_pipe() && (use_q8p_int8(129) || use_q6k5k_int8(129))));
+                     int(dsv41_q8p_int8::team_pipe() && (use_q8p_int8(129) || use_q6k5k_int8(129))),
+                     int(use_mla_fast() && mla_single_p_ && (mla_ragged_h64_ || (mla_direct_ && mla_wide_h64_))),
+                     int(router_topk_fuse_ && use_f32_fast() && route_topk_fast_));
 #else
-                     0);
+                     0, 0, 0);
 #endif
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
@@ -6440,7 +6452,7 @@ private:
                 woa_int8 = can_fuse_woa_int8(q, b, rk, M) &&
                            dsv41_mla_fast::try_attend_wide_woa_int8(q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio,
                                                                     rk.win_scratch, rk.attn, mla_direct_, mla_wide_h64_,
-                                                                    mla_fuse_ring_);
+                                                                    mla_fuse_ring_, mla_single_p_);
 #endif
                 if (woa_int8) {
                     batched = true;
@@ -6511,7 +6523,7 @@ private:
             fast_done = mla_packed && use_mla_fast() && verify_rows_ == 0 && !verify_mode_on() &&
                         dsv41_mla_fast::try_attend_and_update_window(
                             q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M,
-                            b.ratio, rk.win_scratch, packed_hf, packed_sx, 0, mla_ragged_h64_);
+                            b.ratio, rk.win_scratch, packed_hf, packed_sx, 0, mla_ragged_h64_, mla_single_p_);
 #endif
             const bool qtile_done = !fast_done && mla_packed && mla_qtile_ && !mla_h64_split_ &&
                                     (M == 256 || M == 512) && verify_rows_ == 0 &&
@@ -7434,20 +7446,27 @@ private:
         Rank& rk = ranks[size_t(b.owner)];
         // FP32 router for every M (llama: ggml_prec_set_acc(logits, GGML_PREC_F32)).
         const double t_rt0 = ep_profile ? now_s() : 0.0;
-        bool router_done = false;
+        const size_t slots = size_t(M) * kTopK;
+        auto* route_ids = reinterpret_cast<int32_t*>(rk.route_packet);
+        auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
+        bool router_done = false, top6_done = false;
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
-        router_done = use_f32_fast() && dsv41_f32_fast::try_router(q, b.router_bf16, rk.cur, rk.router_logits, M);
+        if (router_topk_fuse_ && use_f32_fast() && route_topk_fast_ && rk.router_done &&
+            dsv41_f32_fast::try_router_topk(q, b.router_bf16, rk.cur, rk.router_logits, b.exp_probs_b, route_ids,
+                                            route_w, rk.router_done, M, kExperts, kTopK, weights_scale, 1e-20f)) {
+            router_done = true;
+            top6_done = true;
+        }
+        if (!router_done)
+            router_done = use_f32_fast() && dsv41_f32_fast::try_router(q, b.router_bf16, rk.cur, rk.router_logits, M);
 #endif
         if (!router_done)
             dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd, nullptr,
                                           fast_f32_matmul_, fast_f32_gemm_, balanced_mode_ && f32_dpas_, f32_dpas_slm_);
-        const size_t slots = size_t(M) * kTopK;
-        auto* route_ids = reinterpret_cast<int32_t*>(rk.route_packet);
-        auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
-        bool top6_done = false;
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
-        top6_done = route_topk_fast_ && dsv41_f32_fast::try_route_topk_fast(q, rk.router_logits, b.exp_probs_b, route_ids,
-                                                                            route_w, M, kExperts, kTopK, weights_scale, 1e-20f);
+        if (!top6_done)
+            top6_done = route_topk_fast_ && dsv41_f32_fast::try_route_topk_fast(q, rk.router_logits, b.exp_probs_b, route_ids,
+                                                                                route_w, M, kExperts, kTopK, weights_scale, 1e-20f);
 #endif
         if (!top6_done)
             dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, route_ids, route_w, M, kExperts, kTopK,
@@ -8726,6 +8745,8 @@ private:
         last_lcp_snapshot_len_ = 0;
         hc_width_ = 0;
         for (auto& d : devs) d.q.wait_and_throw();
+        for (size_t ri = 0; ri < devs.size() && ri < ranks.size(); ++ri)
+            if (ranks[ri].router_done) devs[ri].q.memset(ranks[ri].router_done, 0, 16 * sizeof(uint32_t)).wait();
         if (ep_comm) ep_comm->reset_gpu_route_state();
         k_sel.fill(0);
         last_k_blk = 0;
@@ -9402,6 +9423,11 @@ public:
         if (balanced_mode_ && f32_dpas_ && commit_kv_dpas_fast_ && !offload_any()) k.quality_mode |= (1 << 18);
         if (balanced_mode_ && hc_entry_fast_ && hc_fast_ && fast_hc_ && hc_dpas_mix_ && hc_fuse_post_collapse_ && !offload_any())
             k.quality_mode |= (1 << 19);
+        // Wave-29E: bit 20, single-FP16 P in RaggedH64Kernel / WideDirectH64Kernel (router_topk_fuse is 0-ULP).
+        if (balanced_mode_ && balanced_mla_dpas_ && !mla_h64_split_ &&
+            balanced_mla_variant_ == static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM) && !offload_any() &&
+            mla_fast_ && mla_single_p_ && (mla_ragged_h64_ || (mla_direct_ && mla_wide_h64_)))
+            k.quality_mode |= (1 << 20);
 #endif
         if (k.has_mtp && moe_v2_ && moe_v3_) k.quality_mode |= (1 << 12);
         if (k.has_mtp && moe_v2_ && moe_v3_ && moe_v4_) k.quality_mode |= (1 << 13);

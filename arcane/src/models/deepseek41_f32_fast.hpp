@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 
 namespace b70::dsv41_f32_fast {
@@ -80,8 +81,13 @@ struct Kernel {
     }
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-        constexpr int RB = C::RB, CB = C::CB, S = C::S, Q = C::Q, rows = C::rows;
         es::slm_init<C::slm>();
+        run(it);
+    }
+
+    template <bool BypassL1 = false>
+    ESIMD_INLINE void run(sycl::nd_item<2> it) const SYCL_ESIMD_FUNCTION {
+        constexpr int RB = C::RB, CB = C::CB, S = C::S, Q = C::Q, rows = C::rows;
         const uint32_t tid = it.get_local_id(1), s = tid % S, rt = tid / S % C::RT, ct = tid / S / C::RT;
         const size_t m0 = it.get_group(0) * rows, m = m0 + rt * RB * 8;
         const size_t n = it.get_group(1) * C::cols + ct * CB * 16;
@@ -140,7 +146,8 @@ struct Kernel {
         if constexpr (S == 1) {
             if (!live) return;
 #pragma unroll
-            for (int j = 0; j < RB * CB; ++j) store(m + j / CB * 8, n + j % CB * 16, hi.template select<128, 1>(j * 128));
+            for (int j = 0; j < RB * CB; ++j)
+                store<BypassL1>(m + j / CB * 8, n + j % CB * 16, hi.template select<128, 1>(j * 128));
         } else {
             constexpr int P = C::phase_tiles;
             constexpr uint32_t bytes = uint32_t(P) * 512;
@@ -158,7 +165,7 @@ struct Kernel {
                     es::simd<float, 128> sum = es::slm_block_load<float, 128>(at);
 #pragma unroll
                     for (int t = 1; t < S; ++t) sum += es::slm_block_load<float, 128>(at + t * bytes);
-                    store(m + o / CB * 8, n + o % CB * 16, sum);
+                    store<BypassL1>(m + o / CB * 8, n + o % CB * 16, sum);
                 }
             }
         }
@@ -186,17 +193,25 @@ struct Kernel {
         return w;
     }
 
+    template <bool BypassL1 = false>
     ESIMD_INLINE void store(size_t m, size_t n, es::simd<float, 128> v) const {
 #pragma unroll
         for (int r = 0; r < 8; ++r)
-            if (m + r < M)
-                es::block_store<float, 16>(Y + (m + r) * N + n, v.template select<16, 1>(r * 16),
-                                           es::properties{es::alignment<4>});
+            if (m + r < M) {
+                if constexpr (BypassL1)
+                    es::block_store<float, 16>(Y + (m + r) * N + n, v.template select<16, 1>(r * 16),
+                                               es::properties{es::alignment<4>,
+                                                              es::cache_hint_L1<es::cache_hint::uncached>,
+                                                              es::cache_hint_L2<es::cache_hint::write_back>});
+                else
+                    es::block_store<float, 16>(Y + (m + r) * N + n, v.template select<16, 1>(r * 16),
+                                               es::properties{es::alignment<4>});
+            }
     }
 };
 
 template <class C>
-inline bool launch(sycl::queue& q, const void* shadow, const float* X, float* Y, int M, int N, int K) {
+inline bool router_args_ok(sycl::queue& q, const void* shadow, const float* X, const float* Y, int M, int N, int K) {
     const auto disjoint = [&](const void* p, size_t bytes) {
         const size_t ybytes = size_t(M) * N * sizeof(float);
         const uintptr_t y0 = uintptr_t(Y), p0 = uintptr_t(p);
@@ -204,10 +219,14 @@ inline bool launch(sycl::queue& q, const void* shadow, const float* X, float* Y,
         const uintptr_t y1 = y0 + ybytes, p1 = p0 + bytes;
         return y1 <= p0 || p1 <= y0;
     };
-    if (!shadow || !X || !Y || !q.is_in_order() || M < 1 || N < 16 || N % C::cols || K % (16 * C::Q * C::S) || K < 16 ||
-        (uintptr_t(shadow) & 63u) || (uintptr_t(X) & 63u) || (uintptr_t(Y) & 63u) ||
-        !disjoint(shadow, shadow_bytes(N, K)) || !disjoint(X, size_t(M) * K * sizeof(float)))
-        return false;
+    return shadow && X && Y && q.is_in_order() && M >= 1 && N >= 16 && N % C::cols == 0 && K % (16 * C::Q * C::S) == 0 &&
+           K >= 16 && !(uintptr_t(shadow) & 63u) && !(uintptr_t(X) & 63u) && !(uintptr_t(Y) & 63u) &&
+           disjoint(shadow, shadow_bytes(N, K)) && disjoint(X, size_t(M) * K * sizeof(float));
+}
+
+template <class C>
+inline bool launch(sycl::queue& q, const void* shadow, const float* X, float* Y, int M, int N, int K) {
+    if (!router_args_ok<C>(q, shadow, X, Y, M, N, K)) return false;
     const size_t mg = (size_t(M) + C::rows - 1) / C::rows, ng = (size_t(N) + C::cols - 1) / C::cols;
     q.parallel_for(sycl::nd_range<2>{{mg, ng * C::threads}, {1, C::threads}},
                    Kernel<C>{static_cast<const bf*>(shadow), X, Y, size_t(M), size_t(N), size_t(K)});
@@ -403,9 +422,9 @@ struct RouteTopkKernel {
     }
 };
 
-// False without launching if the call is not one that launch_dsv41_route_topk would accept with these sizes.
-inline bool try_route_topk_fast(sycl::queue& q, const float* logits, const float* exp_probs_b, int32_t* out_ids,
-                                float* out_weights, int M, int n_expert, int top_k, float w_scale, float norm_eps) {
+// Is the call one that launch_dsv41_route_topk would accept with these sizes?
+inline bool topk_args_ok(sycl::queue& q, const float* logits, const float* exp_probs_b, const int32_t* out_ids,
+                         const float* out_weights, int M, int n_expert, int top_k, float w_scale, float norm_eps) {
     constexpr int N = 384, K = 6;
     const auto positive = [](float x) { return x > 0.0f && x <= std::numeric_limits<float>::max(); };
     if (n_expert != N || top_k != K || M < 1 || !q.is_in_order() || !logits || !out_ids || !out_weights ||
@@ -421,9 +440,276 @@ inline bool try_route_topk_fast(sycl::queue& q, const float* logits, const float
     if (!valid(x) || !valid(b) || !valid(i) || !valid(w) || !apart(i, w) || !apart(i, x) || !apart(w, x) ||
         (exp_probs_b && (!apart(i, b) || !apart(w, b))))
         return false;
+    return true;
+}
+
+// False without launching if topk_args_ok says no.
+inline bool try_route_topk_fast(sycl::queue& q, const float* logits, const float* exp_probs_b, int32_t* out_ids,
+                                float* out_weights, int M, int n_expert, int top_k, float w_scale, float norm_eps) {
+    constexpr int N = 384, K = 6;
+    if (!topk_args_ok(q, logits, exp_probs_b, out_ids, out_weights, M, n_expert, top_k, w_scale, norm_eps)) return false;
     using Kn = RouteTopkKernel<N, K>;
     q.parallel_for(sycl::nd_range<1>{size_t(M) * Kn::SG, size_t(Kn::SG)},
                    Kn{logits, exp_probs_b, out_ids, out_weights, w_scale, norm_eps});
+    return true;
+}
+
+// sycl::exp of the SPMD kernels, bit for bit on every float (es::exp is not): see qwen4_df2_fast.hpp.
+template <int N>
+ESIMD_INLINE es::simd<float, N> exp_spmd(es::simd<float, N> x) SYCL_ESIMD_FUNCTION {
+    const es::simd<float, N> log2e = sycl::bit_cast<float>(0x3FB8AA3Bu);
+    const es::simd<float, N> ln2hi = sycl::bit_cast<float>(0xBF317200u), ln2lo = sycl::bit_cast<float>(0xB5BFBE8Eu);
+    const es::simd<float, N> w = es::trunc<float>(es::simd<float, N>(x * log2e));
+    const es::simd<float, N> f = esx::fma(w, ln2lo, esx::fma(w, ln2hi, x));
+    es::simd<float, N> r = es::exp2(w) * es::exp2(es::simd<float, N>(f * log2e));
+    r.merge(0.0f, x < -105.0f);
+    r.merge(std::numeric_limits<float>::infinity(), x > 105.0f);
+    return r;
+}
+
+// Wave-29E: the router and its top 6 in one launch, equal bits in logits, ids and weights. The last column group of a row
+// block to finish (a counter per row block, L1-uncached reads) runs RouteTopkKernel's algorithm for the block's tokens:
+// screen with native math, then the shipped expression for the few candidates. Every ESIMD step of score() was compared with
+// the SPMD one on all 2^32 floats, NaN payloads included. |approx - score| <= 2.5e-4 here, under RouteTopkKernel::kDelta.
+template <class C>
+struct RouterTopkKernel {
+    static constexpr int N = 384, K = 6, W = 16;
+    using R = RouteTopkKernel<N, K>;
+    static constexpr int TPT = C::threads / C::rows;     // threads per token
+    static constexpr uint32_t TOKEN = N * 4, AT = 64;    // SLM: the counter's old value, then [rows][384]
+    static constexpr uint32_t slm = C::slm > AT + C::rows * TOKEN ? C::slm : AT + C::rows * TOKEN;
+    static_assert(TPT >= 1 && TPT * C::rows == C::threads && N % (TPT * W) == 0 && slm <= 128 * 1024);
+    static_assert(C::S > 1 || C::RT == 1);   // Kernel<C>::run returns early when S == 1 && !live
+    Kernel<C> router;
+    const float* bias;
+    int32_t* ids;
+    float* weights;
+    uint32_t* done;      // one counter per row block, zero between launches
+    float w_scale, norm_eps;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    static ESIMD_INLINE es::simd<float, W> score(es::simd<float, W> x, int n) SYCL_ESIMD_FUNCTION {
+        es::simd<float, W> sp = exp_spmd<W>(x);
+#pragma unroll 1
+        for (int j = 0; j < n; ++j) {
+            const float v = sp[j];
+            sp[j] = sycl::log1p(v);
+        }
+        sp.merge(x, x > 20.0f);
+        return es::sqrt_ieee<float, W>(sp);
+    }
+    static ESIMD_INLINE es::simd<uint32_t, W> rank_of(es::simd<float, W> sel) SYCL_ESIMD_FUNCTION {
+        sel.merge(0.0f, sel == 0.0f);
+        const es::simd<uint32_t, W> bits = sel.template bit_cast_view<uint32_t>();
+        es::simd<uint32_t, W> r = bits ^ 0x80000000u;
+        r.merge(~bits, (bits & 0x80000000u) != 0u);
+        return r;
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<slm>();
+        if (bias && it.get_local_id(1) < N / 64)   // each layer has its own bias, cold in DRAM
+            esx::lsc_prefetch<float, 64, esx::lsc_data_size::default_size, esx::cache_hint::uncached, esx::cache_hint::cached>(
+                bias + it.get_local_id(1) * 64);
+        router.template run<true>(it);
+        constexpr auto fresh = es::properties{es::alignment<4>, es::cache_hint_L1<es::cache_hint::uncached>,
+                                              es::cache_hint_L2<es::cache_hint::cached>};
+        const uint32_t tid = it.get_local_id(1), block = it.get_group(0), groups = it.get_group_range(1);
+        // Publish L1-bypassing producer stores to L2 at GPU scope before signaling arrival.
+        es::fence<es::memory_kind::global, es::fence_flush_op::none, es::fence_scope::gpu>();
+        es::barrier();   // the logits of this group are out, its SLM is free
+        if (tid == 0) {
+            const es::simd<uint32_t, 1> old =
+                es::atomic_update<es::atomic_op::add, uint32_t, 1>(done + block, es::simd<uint32_t, 1>(0u), es::simd<uint32_t, 1>(1u));
+            es::slm_scalar_store<uint32_t>(0, uint32_t(old[0]));
+        }
+        es::barrier();
+        if (es::slm_scalar_load<uint32_t>(0) + 1 != groups) return;
+        if (tid == 0)
+            es::atomic_update<es::atomic_op::store, uint32_t, 1>(done + block, es::simd<uint32_t, 1>(0u), es::simd<uint32_t, 1>(0u));
+
+        const uint32_t part = tid % TPT, slot = AT + tid / TPT * TOKEN;
+        const size_t m = size_t(block) * C::rows + tid / TPT;
+        uint32_t path = 0u;   // 0 = inactive (m >= M), 1 = sparse fast path, 2 = all_exact
+        uint32_t n = 0u;
+        es::simd<float, W> bc = 0.0f;
+        es::simd<uint32_t, W> id = 0u;
+        if (m < router.M) {
+            es::simd<float, N> x, b = 0.0f, a;
+#pragma unroll
+            for (int j = 0; j < N; j += 64)
+                x.template select<64, 1>(j) = es::block_load<float, 64>(router.Y + m * N + j, fresh);
+            if (bias) {
+#pragma unroll
+                for (int j = 0; j < N; j += 64)
+                    b.template select<64, 1>(j) = es::block_load<float, 64>(bias + j, es::properties{es::alignment<4>});
+            }
+            es::simd<float, W> top = -std::numeric_limits<float>::infinity();
+            es::simd<uint16_t, 32> odd = 0;
+#pragma unroll
+            for (int j = 0; j < N; j += 32) {
+                const es::simd<float, 32> xj = x.template select<32, 1>(j);
+                es::simd<float, 32> v = es::log(es::simd<float, 32>(es::exp(xj) + 1.0f));
+                v.merge(xj, xj > 20.0f);
+                v = es::sqrt(v) + b.template select<32, 1>(j);
+                odd |= es::simd<uint16_t, 32>(!(xj <= R::kMaxLogit)) | es::simd<uint16_t, 32>(!(es::abs<float>(v) <= R::kMaxSel));
+                a.template select<32, 1>(j) = v;
+                top = es::max<float>(top, es::simd<float, W>(v.template select<W, 1>(0)));
+                top = es::max<float>(top, es::simd<float, W>(v.template select<W, 1>(W)));
+            }
+            float t = 0.0f;
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+                t = es::hmax<float>(top);
+                top.merge(-std::numeric_limits<float>::infinity(), top >= t);
+            }
+            const float cut = t - (2.0f * R::kDelta + (t < 0.0f ? -t : t) * 0x1p-20f);
+            es::simd<uint32_t, N / 32> cand;
+#pragma unroll
+            for (int j = 0; j < N / 32; ++j)
+                cand[j] = es::pack_mask<32>(es::simd_mask<32>(a.template select<32, 1>(j * 32) >= cut));
+            n = es::reduce<uint32_t>(es::simd<uint32_t, N / 32>(es::cbit(cand)), std::plus<>{});
+            if (es::simd_mask<32>(odd != 0).any() || n > uint32_t(W) || n < uint32_t(K)) {
+                path = 2u;
+#pragma unroll 1
+                for (uint32_t j = part; j < uint32_t(N / W); j += TPT) {
+                    const es::simd<float, W> xj = x.template select<W, 1>(j * W), bj = b.template select<W, 1>(j * W);
+                    const es::simd<float, W> sj = score(xj, W);
+                    es::simd<float, W> sel = sj + bj;
+                    sel.merge(sj, (sj != sj) & (bj != bj));   // two NaNs: the SPMD sum keeps the payload of the score
+                    es::slm_block_store<uint32_t, W>(slot + j * W * 4u, rank_of(sel));
+                }
+            } else {
+                path = 1u;
+                // Candidate c, in expert order, to lane c.
+                es::simd<float, W> xc = 0.0f;
+                uint32_t c = 0;
+#pragma unroll 1
+                for (int j = 0; j < N / 32; ++j) {
+                    uint32_t bits = cand[j];
+#pragma unroll 1
+                    while (bits) {
+                        const uint32_t i = uint32_t(j) * 32u + es::fbl(bits);
+                        bits &= bits - 1u;
+                        id[c] = i;
+                        xc[c] = float(x[i]);
+                        bc[c] = float(b[i]);
+                        ++c;
+                    }
+                }
+                // Part p scores candidates p, p + TPT, ...; part 0 sorts.
+                es::simd<float, W> mine = 0.0f;
+                const uint32_t count = (n + TPT - 1 - part) / TPT;
+                es::simd<uint32_t, W> from = es::simd<uint32_t, W>(0u, 1u) * uint32_t(TPT) + part;
+                from.merge(0u, from >= uint32_t(W));
+#pragma unroll 1
+                for (uint32_t j = 0; j < count; ++j) mine[j] = float(xc[uint32_t(from[j])]);
+                const es::simd<float, W> s = score(mine, int(count));
+                es::simd_mask<W> on = es::simd<uint32_t, W>(0u, 1u) < count;
+                es::slm_scatter<float, W>(es::simd<uint32_t, W>(from * 4u + slot), s, on);
+            }
+        }
+        // Single unconditional work-group barrier for all 64 threads regardless of per-token path.
+        es::barrier();
+        if (part || path == 0u) return;
+        if (path == 1u) {
+            es::simd<float, W> s = es::slm_block_load<float, W>(slot);
+            s.merge(0.0f, es::simd<uint32_t, W>(0u, 1u) >= n);
+            es::simd<uint32_t, W> rank = rank_of(s + bc);
+            rank.merge(0u, es::simd<uint32_t, W>(0u, 1u) >= n);
+            es::simd<uint32_t, W> pick = 0u;
+            es::simd<float, W> sel = 0.0f;
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+                const uint32_t best = es::hmax<uint32_t>(rank);
+                const uint32_t at = es::fbl(es::pack_mask<W>(rank == best));   // the lower expert on a tie
+                pick[k] = uint32_t(id[at]);
+                sel[k] = float(s[at]);
+                rank[at] = 0u;
+            }
+            store(m, pick, sel);
+        } else {
+            all_exact_finish(m, slot);
+        }
+    }
+
+    ESIMD_INLINE void store(size_t m, es::simd<uint32_t, W> id, es::simd<float, W> s) const SYCL_ESIMD_FUNCTION {
+        float sum = s[0];
+#pragma unroll
+        for (int k = 1; k < K; ++k) sum = sum + float(s[k]);
+        es::simd<float, W> w = es::div_ieee<float, W>(s, es::simd<float, W>(sum + norm_eps)) * w_scale;
+        constexpr auto a4 = es::properties{es::alignment<4>};
+        es::simd<int32_t, W> i = id;
+#pragma unroll
+        for (int k = 0; k < K; k += 3) {
+            es::block_store<int32_t, 3>(ids + m * K + k, i.template select<3, 1>(k), a4);
+            es::block_store<float, 3>(weights + m * K + k, w.template select<3, 1>(k), a4);
+        }
+    }
+
+    // Phase 2 of the shipped expression (after the single unconditional work-group barrier); part 0 only.
+    ESIMD_INLINE void all_exact_finish(size_t m, uint32_t slot) const SYCL_ESIMD_FUNCTION {
+        constexpr auto fresh = es::properties{es::alignment<4>, es::cache_hint_L1<es::cache_hint::uncached>,
+                                              es::cache_hint_L2<es::cache_hint::cached>};
+        es::simd<uint32_t, N> rank;
+        es::simd<uint32_t, N / 32> open = ~0u;
+#pragma unroll
+        for (int j = 0; j < N; j += 64) rank.template select<64, 1>(j) = es::slm_block_load<uint32_t, 64>(slot + uint32_t(j) * 4u);
+        es::simd<uint32_t, W> pick = 0u;
+        es::simd<float, W> xs = 0.0f;
+#pragma unroll 1
+        for (int k = 0; k < K; ++k) {
+            const uint32_t best = es::hmax<uint32_t>(rank);
+            uint32_t at = ~0u;
+#pragma unroll 1
+            for (int j = 0; j < N / 32; ++j) {
+                const uint32_t hit = es::pack_mask<32>(es::simd_mask<32>(rank.template select<32, 1>(j * 32) == best)) & open[j];
+                if (hit) {
+                    at = uint32_t(j) * 32u + es::fbl(hit);
+                    break;
+                }
+            }
+            // Taken experts have rank 0. If 0 is also the best rank left, `open` keeps them out.
+            open[at / 32u] = uint32_t(open[at / 32u]) & ~(1u << (at % 32u));
+            rank[at] = 0u;
+            pick[k] = at;
+            xs[k] = es::block_load<float, 1>(router.Y + m * N + at, fresh)[0];
+        }
+        store(m, pick, score(xs, K));
+    }
+};
+
+inline constexpr int kFuseTopkMaxM = 32, kRouterCounters = 16;
+
+// try_router + try_route_topk_fast in one launch. done: kRouterCounters zeroed words in 64-byte aligned device memory that
+// nothing else writes; they are zero again afterwards. False without launching if either call would decline.
+inline bool try_router_topk(sycl::queue& q, const void* shadow, const float* X, float* logits, const float* exp_probs_b,
+                            int32_t* out_ids, float* out_weights, uint32_t* done, int M, int n_expert, int top_k,
+                            float w_scale, float norm_eps) {
+    using C = Config<1, 1, 2, 2, 32, 3, true, 2, 1, true>;   // try_router's choice at these widths
+    static_assert((kFuseTopkMaxM + C::rows - 1) / C::rows <= kRouterCounters && kExperts % C::cols == 0);
+    constexpr size_t ctr = kRouterCounters * 4;
+    if (M < kMinM || M > kFuseTopkMaxM || !done || uintptr_t(done) % 64 || ctr > UINTPTR_MAX - uintptr_t(done) ||
+        !topk_args_ok(q, logits, exp_probs_b, out_ids, out_weights, M, n_expert, top_k, w_scale, norm_eps) ||
+        !router_args_ok<C>(q, shadow, X, logits, M, kExperts, kEmbd))
+        return false;
+    const auto apart = [](const void* p, size_t pn, const void* r, size_t rn) {
+        return uintptr_t(p) + pn <= uintptr_t(r) || uintptr_t(r) + rn <= uintptr_t(p);
+    };
+    const size_t in = size_t(M) * kEmbd * 4, out = size_t(M) * 6 * 4, sh = shadow_bytes(kExperts, kEmbd);
+    for (const void* o : {static_cast<const void*>(out_ids), static_cast<const void*>(out_weights)})
+        if (!apart(o, out, X, in) || !apart(o, out, shadow, sh) || !apart(o, out, done, ctr)) return false;
+    if (!apart(done, ctr, X, in) || !apart(done, ctr, shadow, sh) || !apart(done, ctr, logits, size_t(M) * kExperts * 4) ||
+        (exp_probs_b && (!apart(done, ctr, exp_probs_b, kExperts * 4) ||
+                         !apart(logits, size_t(M) * kExperts * 4, exp_probs_b, kExperts * 4))))
+        return false;
+    const size_t mg = (size_t(M) + C::rows - 1) / C::rows, ng = kExperts / C::cols;
+    q.parallel_for(sycl::nd_range<2>{{mg, ng * C::threads}, {1, C::threads}},
+                   RouterTopkKernel<C>{{static_cast<const bf*>(shadow), X, logits, size_t(M), size_t(kExperts), size_t(kEmbd)},
+                                       exp_probs_b, out_ids, out_weights, done, w_scale, norm_eps});
     return true;
 }
 

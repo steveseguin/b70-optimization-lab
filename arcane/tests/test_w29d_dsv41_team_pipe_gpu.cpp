@@ -134,16 +134,22 @@ int main(int argc, char** argv) try {
                 }
         };
         run("normal", {33, 40, 47, 63, 65, 96, 97, 127, 128, 129, 130, 160, 161, 192, 193, 194, 224, 225, 255, 256, 257, 300, 384, 385, 487, 511, 512, 513, 520});
-        // Rows with NaN, Inf, values beyond FP16, zeros and one 40x outlier.
+        // Rows with NaN, Inf, values beyond FP16, zeros and one 40x outlier (ordered passes avoid aliasing overlap at row 65).
         q.parallel_for(sycl::range<1>(W / 13), [=](sycl::id<1> i) {
-            const size_t m = i * 13, k = (m * 97) % 4000;
-            const float bad[6] = {NAN, INFINITY, -INFINITY, 1e30f, 60.f, 0.f};
-            xf[m * i8::kEmbd + k] = bad[i % 6];
-            xh[m * i8::kQDim + k] = xh[m * i8::kOCat + k] = hf(bad[i % 6]);
             if (i % 6 == 5) {
+                const size_t m = i * 13;
                 for (int j = 0; j < i8::kEmbd; ++j) xf[m * i8::kEmbd + j] = 0.f;
                 for (int j = 0; j < i8::kQDim; ++j) xh[m * i8::kQDim + j] = hf(0.f);
             }
+        }).wait();
+        q.parallel_for(sycl::range<1>(W / 13), [=](sycl::id<1> i) {
+            const size_t m = i * 13, k = (m * 97) % 4000;
+            const float bad[6] = {NAN, INFINITY, -INFINITY, 1e30f, 60.f, 0.f};
+            if (i % 6 != 5) {
+                xf[m * i8::kEmbd + k] = bad[i % 6];
+                xh[m * i8::kQDim + k] = hf(bad[i % 6]);
+            }
+            xh[m * i8::kOCat + k] = hf(bad[i % 6]);
         }).wait();
         run("special", {33, 129, 194, 256, 300, 512});
         printf("%s team pipe: %d cases, %d failed\n", fails ? "FAILED" : "OK", cases, fails);
