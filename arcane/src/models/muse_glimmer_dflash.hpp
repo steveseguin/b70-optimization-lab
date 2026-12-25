@@ -125,6 +125,225 @@ struct CompactTappedPathKernel {
     }
 };
 
+// sampler::LocalTopKKernel with its intermediate blocks in device memory instead of a sycl::buffer accessor; otherwise the
+// same statements, so the same candidates in the same order. test_muse_1x_w1d_gpu.cpp compares the two bit by bit.
+template<bool FromLogits, bool Final>
+struct Df2TopKKernel {
+    const float* logits;
+    uint32_t n, vocab_offset, k, keep, tiles;
+    size_t src, dst;
+    uint64_t* scratch;
+    sampler::Cand* out; uint32_t* out_n;
+    sycl::local_accessor<uint32_t, 1> hist;
+    sycl::local_accessor<uint64_t, 1> selected;
+    void increment_bin(uint32_t digit) const {
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                         sycl::access::address_space::local_space>(hist[digit]).fetch_add(1);
+    }
+
+    struct Bucket { uint32_t digit, rank, count; };
+
+    // The unique lane whose bin contains the requested (one-based) rank
+    // broadcasts its digit, the rank within that bin, and its population.
+    Bucket locate_bucket(sycl::group<1> g, uint32_t tid, uint32_t rank) const {
+        sycl::group_barrier(g);
+        const uint32_t count = hist[tid];
+        const uint32_t before = sycl::exclusive_scan_over_group(g, count, sycl::plus<uint32_t>());
+        if (before < rank && rank <= before + count) {
+            hist[256] = tid;
+            hist[257] = rank - before;
+            hist[258] = count;
+        }
+        sycl::group_barrier(g);
+        return {hist[256], hist[257], hist[258]};
+    }
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto g = it.get_group();
+        const uint32_t tid = uint32_t(it.get_local_id(0));
+        const size_t block = it.get_group(0);
+        const size_t m = block / tiles;
+        const size_t start = (block % tiles) * sampler::kTopKTile;
+        uint64_t keys[sampler::kTopKItems];
+        uint32_t live = 0;
+        for (uint32_t j = 0; j < sampler::kTopKItems; ++j) {
+            const size_t i = start + tid + j * sampler::kSamplerWG;
+            uint64_t key = sampler::kNoCut;
+            if (i < n) {
+                if constexpr (FromLogits) {
+                    const float value = sampler::canon_logit(logits[m * n + i]);
+                    if (sampler::live_logit(value)) key = sampler::order_key(value, vocab_offset + uint32_t(i));
+                } else {
+                    key = scratch[src + m * n + i];
+                }
+            }
+            keys[j] = key;
+            live += key != sampler::kNoCut;
+        }
+        live = sycl::reduce_over_group(g, live, sycl::plus<uint32_t>());
+        const uint32_t take = sycl::min(keep, live);
+        uint64_t cut = sampler::kNoCut;
+        if (live > take && take) {
+            // A monotone linear binning often confines the final decision to
+            // a handful of keys. Check the actual bin size before taking this
+            // path. Skewed rows and extreme ranges use the exact radix path.
+            float low = std::numeric_limits<float>::infinity();
+            float high = -std::numeric_limits<float>::infinity();
+            for (uint32_t j = 0; j < sampler::kTopKItems; ++j) {
+                if (keys[j] == sampler::kNoCut) continue;
+                const float value = sampler::key_logit(keys[j]);
+                low = sycl::min(low, value);
+                high = sycl::max(high, value);
+            }
+            low = sycl::reduce_over_group(g, low, sycl::minimum<float>());
+            high = sycl::reduce_over_group(g, high, sycl::maximum<float>());
+            if (low == high) {
+                // Earlier tiles cover lower global IDs. Verify the first
+                // candidate block's maximum against the whole tile so this
+                // also works for padded or unordered intermediate blocks.
+                const uint64_t candidate = tid < take ? keys[0] : 0;
+                const uint64_t pivot = sycl::reduce_over_group(g, candidate, sycl::maximum<uint64_t>());
+                uint32_t preceding = 0;
+                for (uint32_t j = 0; j < sampler::kTopKItems; ++j)
+                    preceding += keys[j] != sampler::kNoCut && keys[j] <= pivot;
+                if (sycl::reduce_over_group(g, preceding, sycl::plus<uint32_t>()) == take)
+                    cut = pivot;
+            }
+            const float extent = high - low;
+            const float scale = extent > 0.0f ? 255.0f / extent : 0.0f;
+            if (sampler::finite_f(scale) && scale > 0.0f) {
+                auto bin = [&](uint64_t key) {
+                    return uint32_t(sycl::min(255.0f, (high - sampler::key_logit(key)) * scale));
+                };
+                hist[tid] = 0;
+                sycl::group_barrier(g);
+                for (uint32_t j = 0; j < sampler::kTopKItems; ++j) {
+                    if (keys[j] == sampler::kNoCut) continue;
+                    increment_bin(bin(keys[j]));
+                }
+                const auto bucket = locate_bucket(g, tid, take);
+                if (bucket.count <= sampler::kMaxCand) {
+                    uint32_t matches = 0;
+                    for (uint32_t j = 0; j < sampler::kTopKItems; ++j)
+                        matches += keys[j] != sampler::kNoCut && bin(keys[j]) == bucket.digit;
+                    uint32_t slot = sycl::exclusive_scan_over_group(g, matches, sycl::plus<uint32_t>());
+                    for (uint32_t j = 0; j < sampler::kTopKItems; ++j)
+                        if (keys[j] != sampler::kNoCut && bin(keys[j]) == bucket.digit) selected[slot++] = keys[j];
+                    sycl::group_barrier(g);
+                    uint64_t pivot = sampler::kNoCut;
+                    if (tid < bucket.count) {
+                        const uint64_t key = selected[tid];
+                        uint32_t preceding = 0;
+                        for (uint32_t j = 0; j < bucket.count; ++j) preceding += selected[j] < key;
+                        if (preceding + 1 == bucket.rank) pivot = key;
+                    }
+                    cut = sycl::reduce_over_group(g, pivot, sycl::minimum<uint64_t>());
+                    sycl::group_barrier(g);
+                }
+            }
+            if (cut == sampler::kNoCut) {
+                uint64_t prefix = 0, mask = 0;
+                uint32_t rank = take;
+                for (int shift = 56; shift >= 0; shift -= 8) {
+                    hist[tid] = 0;
+                    sycl::group_barrier(g);
+                    for (uint32_t j = 0; j < sampler::kTopKItems; ++j) {
+                        const uint64_t key = keys[j];
+                        if (key != sampler::kNoCut && (key & mask) == prefix) {
+                            const uint32_t digit = uint32_t(key >> shift) & 255u;
+                            increment_bin(digit);
+                        }
+                    }
+                    const auto bucket = locate_bucket(g, tid, rank);
+                    prefix |= uint64_t(bucket.digit) << shift;
+                    mask |= uint64_t(255) << shift;
+                    rank = bucket.rank;
+                    if (bucket.count == rank) break;
+                    sycl::group_barrier(g);
+                }
+                cut = prefix | ~mask;
+            }
+        }
+        uint32_t count = 0;
+        for (uint32_t j = 0; j < sampler::kTopKItems; ++j)
+            count += keys[j] != sampler::kNoCut && keys[j] <= cut;
+        uint32_t slot = sycl::exclusive_scan_over_group(g, count, sycl::plus<uint32_t>());
+        for (uint32_t j = 0; j < sampler::kTopKItems && take; ++j) {
+            if (keys[j] != sampler::kNoCut && keys[j] <= cut) {
+                if constexpr (Final) selected[slot++] = keys[j];
+                else scratch[dst + block * keep + slot++] = keys[j];
+            }
+        }
+        if constexpr (Final) {
+            if (tid >= take) selected[tid] = sampler::kNoCut;
+            sycl::group_barrier(g);
+            // Shuffle within SIMD16. Only exchanges crossing subgroups use SLM.
+            uint64_t key = selected[tid];
+            const auto sg = it.get_sub_group();
+            for (uint32_t width = 2; width <= sampler::kSamplerWG; width *= 2) {
+                for (uint32_t stride = width / 2; stride; stride /= 2) {
+                    uint64_t other;
+                    if (stride < sampler::kSamplerSG) {
+                        other = sycl::permute_group_by_xor(sg, key, stride);
+                    } else {
+                        sycl::group_barrier(g);
+                        selected[tid] = key;
+                        sycl::group_barrier(g);
+                        other = selected[tid ^ stride];
+                    }
+                    const bool want_min = ((tid & width) == 0) == ((tid & stride) == 0);
+                    key = want_min ? sycl::min(key, other) : sycl::max(key, other);
+                }
+            }
+            if (tid < take) out[m * k + tid] = sampler::Cand{sampler::key_logit(key), uint32_t(key)};
+            if (tid == 0) out_n[m] = take;
+        } else if (tid >= take && tid < keep) {
+            scratch[dst + block * keep + tid] = sampler::kNoCut;
+        }
+    }
+};
+
+// Intermediate keys of a top-k over n_vocab values: two buffers of `topk` keys per tile and row, for every draft row.
+inline constexpr size_t topk_workspace(int n_vocab) noexcept {
+    return size_t(2) * ((n_vocab + sampler::kTopKTile - 1) / sampler::kTopKTile) * proposals * topk;
+}
+
+// sampler::launch_local_topk for at most `proposals` rows and k = topk, on a workspace of topk_workspace(n_vocab) values that
+// the caller keeps. That launcher makes and destroys a sycl::buffer in every call; here nothing is allocated, and the
+// in-order queue alone orders the passes.
+inline sycl::event launch_df2_local_topk(sycl::queue& q, const float* logits, int rows, int n_vocab, int vocab_offset,
+                                         sampler::Cand* out, uint32_t* out_n, uint64_t* workspace) {
+    if (rows < 1 || rows > proposals || n_vocab < 1 || vocab_offset < 0 || !logits || !out || !out_n || !workspace)
+        throw std::invalid_argument("Muse DFlash-2 top-k: shape, output or workspace");
+    sampler::validate_sampler_launch(q, logits, uint32_t(rows), uint32_t(n_vocab), uint32_t(vocab_offset));
+    const auto tile_count = [](uint32_t n) { return 1u + (n - 1u) / sampler::kTopKTile; };
+    uint32_t n = uint32_t(n_vocab), tiles = tile_count(n);
+    size_t src = 0, dst = tiles > 1 ? size_t(rows) * tiles * topk : 0;
+    const auto launch = [&]<bool First, bool Final>() {
+        return q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(259), h);
+            sycl::local_accessor<uint64_t, 1> selected(sycl::range<1>(sampler::kMaxCand), h);
+            h.parallel_for(sycl::nd_range<1>(size_t(rows) * tiles * sampler::kSamplerWG, sampler::kSamplerWG),
+                Df2TopKKernel<First, Final>{logits, n, uint32_t(vocab_offset), topk, topk, tiles, src, dst,
+                                            workspace, out, out_n, hist, selected});
+        });
+    };
+    if (tiles == 1) return launch.template operator()<true, true>();
+    launch.template operator()<true, false>();
+    for (;;) {
+        n = tiles * topk;
+        tiles = tile_count(n);
+        std::swap(src, dst);
+        if (tiles == 1) return launch.template operator()<false, true>();
+        launch.template operator()<false, false>();
+    }
+}
+
 } // namespace b70::muse::df2
 #endif
 
@@ -139,6 +358,7 @@ struct CompactTappedPathKernel {
 #include "xe2_q4k_muse_bf16x2_dpas.hpp"
 #include "xe2_q4k_muse_vnni_dpas.hpp"
 #include "muse_glimmer_int8_fast.hpp"
+#include "muse_glimmer_bf16_fast.hpp"
 #include "xe2_q4k_uniform.hpp"
 #include "tp_row_gather.hpp"
 #include <chrono>
@@ -159,6 +379,18 @@ inline void vnni_simt_chunks(sycl::queue& q, const DevWeight& w, const float* sr
                                    w.N, w.K, step);
         m0 += step;
     }
+}
+#endif
+
+#ifndef B70_XE_LPG
+// q4k_muse_vnni::dpas_prefill takes 9 .. 256 rows. launch(first row, rows, same_input) gets up to 512 in one or two pieces.
+inline constexpr int kBf16Rows = 256;
+template<class Launch>
+void bf16_prefill_pieces(int rows, bool same_input, Launch launch) {
+    if (rows <= kBf16Rows) return launch(0, rows, same_input);
+    const int first = std::min(kBf16Rows, rows - 16);
+    launch(0, first, false);
+    launch(first, rows - first, false);
 }
 #endif
 
@@ -422,6 +654,7 @@ class Assistant : private History {
         bool head_vnni = false;
         sampler::Cand* local_cand = nullptr;
         uint32_t* local_counts = nullptr;
+        uint64_t* topk_keys = nullptr;   // this card's top-k passes; null: launch_local_topk makes a buffer per call
         const float *encoder_norm = nullptr, *out_norm = nullptr;
         float *tapped = nullptr, *conv = nullptr, *dyn = nullptr, *pO = nullptr, *pM = nullptr, *pL = nullptr;
     };
@@ -457,6 +690,10 @@ class Assistant : private History {
     std::array<int32_t, proposals * topk> host_ids_;
     std::array<float, proposals * topk * topk> host_scores_;
     i8fast::Config int8_;     // off until set_quality() passes one
+    // Wave-1D, auto | 1 | 0. BF16 and QKV3: Balanced and Speed only. TOPK_USM: every mode, the candidates are the same bits.
+    const bool bf16_fast_ = env_auto_switch("B70_MUSE_DF2_BF16_FAST");
+    const bool qkv3_ = env_auto_switch("B70_MUSE_DF2_QKV3");
+    const bool topk_usm_ = env_auto_switch("B70_MUSE_DF2_TOPK_USM");
 #endif
     const int prefill_;
 
@@ -537,9 +774,22 @@ class Assistant : private History {
             return launch(s.prefill_packed, i8fast::prefill_packed_bytes(p.bf16x2_max_k), mode, same);
         });
     }
+    // Q, K and V in one launch, with the bits of the three that follow it otherwise.
+    bool int8_qkv(const Part& p, int r, const Layer& w, int n) {
+        if (!qkv3_ || !w.wq.vnni_packed || !w.wk.vnni_packed || !w.wv.vnni_packed) return false;
+        return int8_launch(p, r, p.conv, embd, n, false, [&](void* act, size_t cap, i8fast::Mode mode, bool same) {
+            return i8fast::try_project3(*p.q, {w.wq.ptr, w.wk.ptr, w.wv.ptr}, p.conv, act, cap, {p.s.q, p.s.k, p.s.v},
+                                        {w.wq.N, w.wk.N, w.wv.N}, embd, n, mode, same);
+        });
+    }
+    // conv_proj and the selector. Lossless keeps launch_gemm.
+    bool bf16_project(const Part& p, const DevWeight& w, const float* src, float* dst, int n) const {
+        return bf16_fast_ && balanced_mode_ && xmx_enabled_ && w.type == GGML_BF16 &&
+               bf16fast::try_project(*p.q, w.ptr, src, dst, w.N, w.K, n);
+    }
     bool int8_project(const Part& p, int r, const DevWeight& w, const float* src, float* dst, int n, bool same_input) {
         return int8_launch(p, r, src, w.K, n, same_input, [&](void* act, size_t cap, i8fast::Mode mode, bool same) {
-            return i8fast::try_project(*p.q, w.ptr, src, act, cap, dst, w.N, w.K, n, mode, same);
+            return i8fast::try_project(*p.q, w.ptr, src, act, cap, dst, w.N, w.K, n, mode, same, 0, int8_.team);
         });
     }
 
@@ -583,9 +833,10 @@ class Assistant : private History {
             }
             if (path == VnniPath::PrefillDpas) {
                 auto& scratch = bf16x2_scratch_(r, w.K);
-                const bool same = scratch.use.reuse_bf16(same_input);
-                return q4k_muse_vnni::dpas_prefill(*p.q, w.ptr, src, dst, w.N, w.K, n,
-                    scratch.prefill_packed, scratch.sums, one_plane_ ? 1 : 2, same);
+                return bf16_prefill_pieces(n, scratch.use.reuse_bf16(same_input), [&](int m0, int m, bool same) {
+                    q4k_muse_vnni::dpas_prefill(*p.q, w.ptr, src + size_t(m0) * w.K, dst + size_t(m0) * w.N, w.N, w.K, m,
+                        scratch.prefill_packed, scratch.sums, one_plane_ ? 1 : 2, same);
+                });
             }
             return vnni_simt_chunks(*p.q, w, src, dst, n);
         }
@@ -607,6 +858,7 @@ class Assistant : private History {
         if (balanced_mode_ && xmx_enabled_ && uniform_prefill_ && uniform_ && n > 32 &&
             !verify_mode_on() && w.type == GGML_Q4_K)
             return launch_gemm_xmx_dpas<GGML_Q4_K, 4, 8, false, true>(*p.q, w.ptr, src, dst, w.N, w.K, n);
+        if (bf16_project(p, w, src, dst, n)) return;
 #endif
         launch_gemm(*p.q, w.type, w.ptr, src, dst, w.N, w.K, n);
     }
@@ -617,6 +869,15 @@ class Assistant : private History {
     }
     void after(Part& p, const Sublayer& w, int n) {
         prof_emit(p.q->parallel_for(sycl::nd_range<1>(n * embd, 256), Conv<true>{p.s.norm, w.base, p.dyn, p.s.x}));
+    }
+    void local_topk(const Part& p, const float* logits, int n, int width, int first, sampler::Cand* cand, uint32_t* counts) {
+#ifndef B70_XE_LPG
+        if (p.topk_keys) {
+            prof_emit(launch_df2_local_topk(*p.q, logits, n, width, first, cand, counts, p.topk_keys));
+            return;
+        }
+#endif
+        prof_emit(sampler::launch_local_topk(*p.q, logits, n, width, first, topk, cand, counts));
     }
     void normalize(Part& p, float* dst, const float* weight, int n, int h, int pos) {
         launch_head_rmsnorm(*p.q, dst, weight, n, h, head_dim, eps);
@@ -631,10 +892,12 @@ class Assistant : private History {
         before(p, w.attn, n);
         mark(r, "df2_qkv");
 #ifndef B70_XE_LPG
-        SharedInput conv;
-        mm_shared(p, r, w.wq, p.conv, p.s.q, n, conv);
-        mm_shared(p, r, w.wk, p.conv, p.s.k, n, conv);
-        mm_shared(p, r, w.wv, p.conv, p.s.v, n, conv);
+        if (!int8_qkv(p, r, w, n)) {
+            SharedInput conv;
+            mm_shared(p, r, w.wq, p.conv, p.s.q, n, conv);
+            mm_shared(p, r, w.wk, p.conv, p.s.k, n, conv);
+            mm_shared(p, r, w.wv, p.conv, p.s.v, n, conv);
+        }
 #else
         mm(p, r, w.wq, p.conv, p.s.q, n);
         mm(p, r, w.wk, p.conv, p.s.k, n);
@@ -830,6 +1093,11 @@ class Assistant : private History {
         p.pO = dev.alloc_dev<float>(partials * head_dim);
         p.pM = dev.alloc_dev<float>(partials);
         p.pL = dev.alloc_dev<float>(partials);
+#ifndef B70_XE_LPG
+        // The last term of extra_bytes(), which stood for the buffer of launch_local_topk.
+        static_assert(vocab % 4 == 0);
+        if (topk_usm_) p.topk_keys = dev.alloc_dev<uint64_t>(topk_workspace(vocab / tp_));
+#endif
         if (tp_ > 1) {
             p.local_cand = dev.alloc_dev<sampler::Cand>(proposals * topk);
             p.local_counts = dev.alloc_dev<uint32_t>(proposals);
@@ -900,14 +1168,13 @@ class Assistant : private History {
             mark(r, "df2_selector");
             mm(p, r, selector_, p.s.norm, p.s.gate, n);
             mark(r, "df2_topk");
-            prof_emit(sampler::launch_local_topk(*p.q, p.s.logits, n, vocab, 0, topk, cand_, counts_));
+            local_topk(p, p.s.logits, n, vocab, 0, cand_, counts_);
         } else {
             mm(p, r, p.head, p.s.norm, p.head_logits, n, p.head_vnni);
             float* part = gather_->partial(r);
             const int width = candidate_width(n);
             mark(r, "df2_topk");
-            prof_emit(sampler::launch_local_topk(*p.q, p.head_logits, n, p.head.N, p.head_start, topk,
-                                                 p.local_cand, p.local_counts));
+            local_topk(p, p.head_logits, n, p.head.N, p.head_start, p.local_cand, p.local_counts);
             // The gather transports float4-sized packets as bytes. Only the
             // sampler and the merge access candidates and counts as values.
             p.q->memcpy(part, p.local_cand, n * topk * sizeof(sampler::Cand));

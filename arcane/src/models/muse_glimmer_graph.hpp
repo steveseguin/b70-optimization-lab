@@ -45,7 +45,15 @@
 namespace b70::muse {
 
 inline constexpr float kPostNormEps = 1e-8f;
-inline constexpr int kPrefill = 256;
+// Rows of the prompt buffers, and of one prompt chunk where the int8 kernels run. Every other chunk has at most kPrefillBf16
+// rows (prefill_rows()): the BF16 kernels take no more, and Lossless keeps the chunks, and with them the bits, it had.
+inline constexpr int kPrefillBf16 = 256;
+#ifndef B70_XE_LPG
+inline constexpr int kPrefill = 512;
+#else
+inline constexpr int kPrefill = kPrefillBf16;   // no int8 kernels
+#endif
+static_assert(kPrefill <= df2::ring && kPrefill <= gemma4_ring::ring_max_m(df2::window));
 
 // Muse Glimmer's DFlash-2 draft block is 16 rows (1 anchor + 15 drafts).
 // Keep dispatch_m.hpp's kVerifyChunkMax=8 untouched for TU isolation.
@@ -317,7 +325,12 @@ class MuseGlimmerGraph final : public ModelGraph {
                               env_flag("B70_MUSE_UNIFORM_Q4K", true) &&
                               env_flag("B70_MUSE_VNNI_Q4K", true);
     // Wave-1B: 8-bit activations on the packed Q4_K tiles, in Balanced and Speed. B70_MUSE_INT8_DPAS=0 turns them off.
-    const muse::i8fast::Config int8_ = muse::i8fast::env_config();
+    // Wave-1D: B70_MUSE_PREFILL_TEAM_KS, auto | 1 | 0: 16-column work-groups for their long prompt chunks, the same bits.
+    const muse::i8fast::Config int8_ = [] {
+        auto c = muse::i8fast::env_config();
+        if (muse::env_auto_switch("B70_MUSE_PREFILL_TEAM_KS")) c.team = muse::i8fast::Team::balanced;
+        return c;
+    }();
     // Wave-1C, auto | 1 | 0. FA2: prompt attention in Balanced and Speed with FP16 K/V. GQA16: decode and verification
     // attention in every mode; Lossless keeps the split schedule of the kernels it replaces, and with it their bits.
     const bool fa2_128_ = muse::env_auto_switch("B70_MUSE_FA2_128");
@@ -726,10 +739,10 @@ class MuseGlimmerGraph final : public ModelGraph {
         const size_t desc_bytes = c.n_layers * sizeof(muse::MuseLayerKvDesc);
         const size_t bf16x2_max_k = size_t(bf16x2_max_k_);
         static_assert(q4k_muse_bf16x2::kMaxPartialsFloats >= q4k_muse_vnni::kMaxPartialsFloats);
-        const size_t packed_rows = vnni_repack_ ? 2 * muse::kPrefill : 0;
+        const size_t packed_rows = vnni_repack_ ? 2 * muse::kPrefillBf16 : 0;
         const size_t bf16x2_bytes = (quality_.xmx && (quality_.bf16x2_dpas || vnni_repack_))
             ? ((2 * size_t(muse::df2::max_rows) + packed_rows) * bf16x2_max_k * sizeof(sycl::ext::oneapi::bfloat16) +
-               size_t(muse::kPrefill) * (bf16x2_max_k / 256) * sizeof(float) +
+               size_t(muse::kPrefillBf16) * (bf16x2_max_k / 256) * sizeof(float) +
                (vnni_repack_ ? q4k_muse_vnni::kMaxPartialsFloats2M * sizeof(float)
                              : q4k_muse_bf16x2::kMaxPartialsFloats * sizeof(float)))
             : 0;
@@ -1183,7 +1196,7 @@ public:
             }
         }
         if (restored < n) {
-            const int eff_chunk = std::clamp(max_chunk, 1, muse::kPrefill);
+            const int eff_chunk = std::clamp(max_chunk, 1, prefill_rows());
             size_t off = restored;
             while (off < n) {
                 const int chunk = int(std::min<size_t>(size_t(eff_chunk), n - off));
@@ -1203,7 +1216,7 @@ public:
 
     int current_pos() const override { return pos_; }
     int slot_ctx_limit() const override { return ctx_; }
-    int max_prefill_chunk() const override { return muse::kPrefill; }
+    int max_prefill_chunk() const override { return prefill_rows(); }
     size_t total_vram_bytes() const override {
         size_t bytes = 0;
         for (const auto& d : devs_) bytes += d.total_vram_bytes;
@@ -1447,7 +1460,9 @@ public:
             {
                 struct ProfFlush {
                     muse::df2::Assistant* a;
-                    ~ProfFlush() { a->flush_prof(); }
+                    ~ProfFlush() {
+                        try { a->flush_prof(); } catch (...) {}
+                    }
                 } flush{assistant_.get()};
                 ProfScope prof(devs_[0].q, prof_);
                 prof.span("df2_draft");
@@ -1476,7 +1491,9 @@ public:
             if (cap > 0 && assistant_) {
                 struct ProfFlush {
                     muse::df2::Assistant* a;
-                    ~ProfFlush() { a->flush_prof(); }
+                    ~ProfFlush() {
+                        try { a->flush_prof(); } catch (...) {}
+                    }
                 } flush{assistant_.get()};
                 ProfScope prof(devs_[0].q, prof_);
                 prof.span("df2_draft");
@@ -1581,8 +1598,8 @@ private:
             auto& s = ranks_[r].bf16x2;
             if (!s.packed) s.packed = d.alloc_dev<q4k_muse_bf16x2::bf16>(2 * size_t(muse::df2::max_rows) * max_k);
             if (vnni_repack_ && !s.prefill_packed)
-                s.prefill_packed = d.alloc_dev<q4k_muse_bf16x2::bf16>(2 * size_t(muse::kPrefill) * max_k);
-            if (!s.sums) s.sums = d.alloc_dev<float>(size_t(muse::kPrefill) * (max_k / 256));
+                s.prefill_packed = d.alloc_dev<q4k_muse_bf16x2::bf16>(2 * size_t(muse::kPrefillBf16) * max_k);
+            if (!s.sums) s.sums = d.alloc_dev<float>(size_t(muse::kPrefillBf16) * (max_k / 256));
             if (!s.partials) s.partials = vnni_repack_ ? d.alloc_dev<float>(q4k_muse_vnni::kMaxPartialsFloats2M)
                                                        : d.alloc_dev<float>(q4k_muse_bf16x2::kMaxPartialsFloats);
             return s;
@@ -1594,6 +1611,13 @@ private:
         if (!quality_.xmx || !xmx_prefill_) return false;
         if (quality_.mode != QualityMode::Lossless) return uniform_prefill_ && M >= 9;
         return M > 32; // Match raw Q4_K Lossless M>32 2-plane XMX prefill; M<=32 stays FP32 SIMT.
+    }
+
+    // The longest prompt chunk of the current mode. int8_rows() above 16 rows, for every matrix of the graph.
+    int prefill_rows() const {
+        const bool int8 = int8_.enabled(quality_.mode) && quality_.bf16x2_dpas && uniform_q4k_ && vnni_matrices_ &&
+                          prefill_xmx_enabled(muse::kPrefill);
+        return int8 ? muse::kPrefill : muse::kPrefillBf16;
     }
 
     int vnni_planes() const {
@@ -1612,18 +1636,24 @@ private:
             if (&devs_[r].q == &queue) { ranks_[r].bf16x2.use.int8 = {}; return; }
     }
     // launch submits i8fast kernels on this card's prefill_packed. False: nothing was submitted, take the BF16 / SIMT path.
+    // On refusal or !int8_rows(M), leave s.use.int8 intact so reuse_bf16() sees any prior int8 launch and forces a fresh pack.
     template<class Launch>
     bool int8_launch(sycl::queue& queue, const float* src, int K, int M, bool same_input, Launch launch) {
-        if (!int8_rows(M)) { invalidate_int8(queue); return false; }
-        static_assert(muse::kPrefill == 256, "i8fast::prefill_packed_bytes");
+        if (!int8_rows(M)) return false;
+        // prefill_packed holds two BF16 planes of kPrefillBf16 rows, and the rounded rows of a whole int8 chunk.
+        static_assert(muse::i8fast::prefill_packed_bytes(256) == size_t(2) * muse::kPrefillBf16 * 256 * sizeof(q4k_muse_bf16x2::bf16));
+        static_assert(muse::kPrefill <= muse::i8fast::kMaxRows &&
+                      muse::i8fast::scratch_bytes(muse::kPrefill, 256) <= muse::i8fast::prefill_packed_bytes(256));
         auto& s = bf16x2_scratch(queue, K);
         const muse::i8fast::Mode mode = int8_.mode(quality_.mode);
-        const bool ok = s.use.run_int8({src, M, K, mode}, same_input, [&](bool same) {
+        return s.use.run_int8({src, M, K, mode}, same_input, [&](bool same) {
             return launch(s.prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), mode, same);
         });
-        if (!ok) s.use.int8 = {};
-        return ok;
     }
+#endif
+
+#ifdef B70_XE_LPG
+    static constexpr int prefill_rows() { return muse::kPrefillBf16; }
 #endif
 
     void project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M,
@@ -1631,7 +1661,7 @@ private:
 #ifndef B70_XE_LPG
         if (w.vnni_packed) {
             if (int8_launch(queue, src, w.K, M, same_input, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
-                    return muse::i8fast::try_project(queue, w.ptr, src, act, cap, dst, w.N, w.K, M, mode, same);
+                    return muse::i8fast::try_project(queue, w.ptr, src, act, cap, dst, w.N, w.K, M, mode, same, 0, int8_.team);
                 })) return;
             if (use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, w.N, vnni_min_m_)) {
                 auto& scratch = bf16x2_scratch(queue, w.K);
@@ -1643,9 +1673,11 @@ private:
             }
             if (prefill_xmx_enabled(M) && !verify_mode_on()) {
                 auto& scratch = bf16x2_scratch(queue, w.K);
-                const bool same = scratch.use.reuse_bf16(same_input && uniform_prefill_);
-                return q4k_muse_vnni::dpas_prefill(queue, w.ptr, src, dst, w.N, w.K, M,
-                                                    scratch.prefill_packed, scratch.sums, vnni_planes(), same);
+                const bool reuse = scratch.use.reuse_bf16(same_input && uniform_prefill_);
+                return muse::bf16_prefill_pieces(M, reuse, [&](int m0, int m, bool same) {
+                    q4k_muse_vnni::dpas_prefill(queue, w.ptr, src + size_t(m0) * w.K, dst + size_t(m0) * w.N, w.N, w.K, m,
+                                                scratch.prefill_packed, scratch.sums, vnni_planes(), same);
+                });
             }
             invalidate_int8(queue);
             return muse::vnni_simt_chunks(queue, w, src, dst, M);
@@ -1718,7 +1750,7 @@ private:
         const bool int8_qkv = all_vnni && fused_env() &&
             int8_launch(queue, a.norm, E, M, false, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
                 return muse::i8fast::try_project4(queue, {w.wq.ptr, w.wk.ptr, w.wv.ptr, w.gate.ptr}, a.norm, act, cap,
-                    {a.q, a.k, a.v, a.gate}, {w.wq.N, w.wk.N, w.wv.N, w.gate.N}, E, M, mode, same);
+                    {a.q, a.k, a.v, a.gate}, {w.wq.N, w.wk.N, w.wv.N, w.gate.N}, E, M, mode, same, 0, int8_.team);
             });
 #else
         constexpr bool int8_qkv = false;
@@ -1735,8 +1767,12 @@ private:
             if (prefill4) {
                 auto& scratch = bf16x2_scratch(queue, E);
                 scratch.use.reuse_bf16(false);
-                q4k_muse_vnni::dpas_prefill4(queue, weights, a.norm, out, widths, E, M,
-                                             scratch.prefill_packed, scratch.sums, vnni_planes());
+                muse::bf16_prefill_pieces(M, false, [&](int m0, int m, bool) {
+                    const size_t at = size_t(m0);
+                    q4k_muse_vnni::dpas_prefill4(queue, weights, a.norm + at * E,
+                        {out[0] + at * widths[0], out[1] + at * widths[1], out[2] + at * widths[2], out[3] + at * widths[3]},
+                        widths, E, m, scratch.prefill_packed, scratch.sums, vnni_planes());
+                });
             } else if (all_vnni && use_dpas_verify(M) && q4k_muse_vnni::vnni_verify(M, total_n, vnni_min_m_)) {
                 const int ks = q4k_muse_vnni::select_project4_ks(M, widths, E);
                 auto& scratch = bf16x2_scratch(queue, E);
@@ -1969,7 +2005,7 @@ private:
 
     void forward(const int32_t* tokens, int M, int scores, int32_t* out, bool skip = false,
                  const muse::df2::DdTreePlan* tree = nullptr) {
-        if (!tokens || M < 1 || M > muse::kPrefill || scores < 0 || scores > muse::df2::max_rows || scores > M)
+        if (!tokens || M < 1 || M > prefill_rows() || scores < 0 || scores > muse::df2::max_rows || scores > M)
             throw std::invalid_argument("Muse: invalid token chunk");
         check_append(M); // preserve the engine's whole-append prefill target
         bool has_picture = false;

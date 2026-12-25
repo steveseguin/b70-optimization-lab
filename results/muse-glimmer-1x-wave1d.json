@@ -1,0 +1,2494 @@
+{
+  "wave": "Muse-1x Wave-1D",
+  "title": "Single-Launch ESIMD BF16 conv_proj/selector + Fused df2_qkv3 + TeamTileKernel Tail-Wave Balance + kPrefill=512 (Bal/Spd) + Persistent-USM df2_topk",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 GiB VRAM, card 0)",
+  "tu": "muse_tu.o",
+  "engine_sha256": "e7d003bceb79ad0dd42a81d74d2d6e006da7e1c97a2365f49be0f4ded85ca19a",
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5431,
+    "kernels_delta": 15,
+    "spills": 19,
+    "spills_delta": 0,
+    "new_or_changed": [],
+    "baseline_sha256": "77136cd8045bd11fff9209d15f564fabfe80a911aeebd782285b82b0cda8469d"
+  },
+  "audits": {
+    "carbon_pro_d3b64683": "GO (0 P0, 0 P1, 3 P2, 4 P3) \u2014 all folded",
+    "codex_astra_6_3_xhigh_w1b_1c_1d": "FIX-FIRST (0 P0, 2 P1, 5 P2, 3 P3) \u2014 cumulative sweep across Waves 1B+1C+1D; all P0/P1/P2 code fixes folded"
+  },
+  "standalone_card0_test": {
+    "command": "arcane/tests/test_muse_1x_w1d_gpu.cpp",
+    "full_suite_task776": "GPU_MUSE_W1D PASS checks=2465 failures=0 (400 kernels, 0 spills, 0 private, 0 thread_buffer, TOTAL_NEW_GPU_FAULTS=0)",
+    "post_audit_reverify_task852_860": "bf16/qkv3/topk/wo/gate_up/qkv_gate p32 all PASS; updated Team::balanced KP=2 assertion -> task-860 GPU_MUSE_W1D_PARTIAL PASS checks=705 failures=0, 0 spills, 0 faults",
+    "pick_abba_highlights": {
+      "down_p256_M512": "pair32-k2 x 256: 968.6 us (1.375x, 140.5 TOPS)",
+      "qkv_gate_p256_M512": "pair32-k2 x 256: 380.6 us (1.511x, 155.9 TOPS)",
+      "gate_up_p256_M512": "team 512: 1,396.2 us (1.153x, 195.0 TOPS)",
+      "wo_p256_M512": "pair32 x 256: 199.2 us (1.167x, 140.1 TOPS)",
+      "conv_proj_M16_ks4_parts2": "459.0 us (1.268x, 482.6 GB/s)",
+      "conv_proj_M4_ks26": "465.1 us (1.208x)",
+      "selector_ks16_parts2": "171.5-182.9 us (1.34-1.40x)",
+      "qkv3_ks8": "1.07-1.115x (425 GB/s)",
+      "df2_topk_usm": "2.18x submit (18.8->8.6 us, 100% bit-exact)"
+    }
+  },
+  "live_checks": {
+    "p600_ll_chunk_parity": "default 7db7e7babfdc == B70_PREFILL_CHUNK=256 7db7e7babfdc (exact match)",
+    "o_mode_round_trip": "init=9f9e10d08d93 -> m1=9f9e10d08d93 -> m0a=9f9e10d08d93 -> m2=016fa6ebf304 -> m0b=9f9e10d08d93 (exact match, faults=0)",
+    "chat_speed_sanity": "17*23 = 391 (PASS)",
+    "oracle_sha256_match": "Plain LL 3/3 exact, DF2 LL (spec=3) 3/3 exact"
+  },
+  "oracle_sha256": {
+    "code": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae",
+    "math": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d",
+    "prose": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+  },
+  "env_flags": {
+    "B70_PREFILL_CHUNK": "default 512 for Bal/Spd int8 (256 for Lossless)",
+    "B70_MUSE_PREFILL_TEAM_KS": "auto|1|0 (default on; KP=2 pair32-k2 tail-wave balance)",
+    "B70_MUSE_DF2_BF16_FAST": "auto|1|0 (default on; single-launch ESIMD BF16 conv_proj/selector)",
+    "B70_MUSE_DF2_QKV3": "auto|1|0 (default on; fused df2_qkv)",
+    "B70_MUSE_DF2_TOPK_USM": "auto|1|0 (default on; persistent-USM df2_topk)"
+  },
+  "balanced_trajectory_note": "bal_no_teamks (B70_MUSE_PREFILL_TEAM_KS=0) hits 121.63 tok/s (P2048 1,815.5, P4096 1,749.5, SAME SHA as off/Wave-1C), while df2_bal_on hits 114.77 tok/s (P2048 1,887.6 +8.4%, P4096 1,812.0 +7.9%, shifted trajectory steps=95/kept=160 vs 91/164). bal_no_bf16f=114.09 (same SHA as on), isolating the shift to p32 pair32-k2 KP=2 rounding. Wave-1E will evaluate keeping p32 on KP=1 while retaining p256 pair32-k2 for Speed.",
+  "vram_gib": 16.19,
+  "vram_delta_note": "+0.10 GiB scratch for kPrefill=512 (0 B extra weight VRAM)",
+  "total_new_gpu_faults": 0,
+  "prof_wave1d_spd": {
+    "g64_blocks": [
+      {
+        "tag": "muse_prefill",
+        "steps": 1,
+        "tokens": 188,
+        "tok_per_step": 188.0,
+        "wall_ms": 113.601,
+        "ms_per_tok": 0.604,
+        "gpu_span_ms": 112.354,
+        "gpu_busy_ms": 94.012,
+        "gpu_busy_pct": 83.7,
+        "launches": 688.0,
+        "buckets": {
+          "gate_up": {
+            "ms_step": 36.118,
+            "ms_tok": 0.192,
+            "pct": 31.79,
+            "lnch": 104.0,
+            "us_lnch": 347.29,
+            "gb_s": 203.3
+          },
+          "down": {
+            "ms_step": 27.263,
+            "ms_tok": 0.145,
+            "pct": 24.0,
+            "lnch": 104.0,
+            "us_lnch": 262.15,
+            "gb_s": 134.7
+          },
+          "qkv_gate": {
+            "ms_step": 9.583,
+            "ms_tok": 0.051,
+            "pct": 8.44,
+            "lnch": 104.0,
+            "us_lnch": 92.15,
+            "gb_s": 167.0
+          },
+          "df2_commit": {
+            "ms_step": 7.095,
+            "ms_tok": 0.038,
+            "pct": 6.25,
+            "lnch": 1.0,
+            "us_lnch": 7094.9,
+            "gb_s": 0.0
+          },
+          "post_norm_add": {
+            "ms_step": 4.656,
+            "ms_tok": 0.025,
+            "pct": 4.1,
+            "lnch": 104.0,
+            "us_lnch": 44.77,
+            "gb_s": 0.0
+          },
+          "wo": {
+            "ms_step": 4.34,
+            "ms_tok": 0.023,
+            "pct": 3.82,
+            "lnch": 104.0,
+            "us_lnch": 41.73,
+            "gb_s": 173.5
+          },
+          "attention": {
+            "ms_step": 2.207,
+            "ms_tok": 0.012,
+            "pct": 1.94,
+            "lnch": 52.0,
+            "us_lnch": 42.44,
+            "gb_s": 0.0
+          },
+          "head": {
+            "ms_step": 1.22,
+            "ms_tok": 0.006,
+            "pct": 1.07,
+            "lnch": 1.0,
+            "us_lnch": 1220.42,
+            "gb_s": 585.4
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 0.982,
+            "ms_tok": 0.005,
+            "pct": 0.86,
+            "lnch": 52.0,
+            "us_lnch": 18.89,
+            "gb_s": 0.0
+          },
+          "attn_gate": {
+            "ms_step": 0.42,
+            "ms_tok": 0.002,
+            "pct": 0.37,
+            "lnch": 52.0,
+            "us_lnch": 8.07,
+            "gb_s": 0.0
+          },
+          "df2_tap": {
+            "ms_step": 0.049,
+            "ms_tok": 0.0,
+            "pct": 0.04,
+            "lnch": 5.0,
+            "us_lnch": 9.71,
+            "gb_s": 0.0
+          },
+          "embed": {
+            "ms_step": 0.031,
+            "ms_tok": 0.0,
+            "pct": 0.03,
+            "lnch": 2.0,
+            "us_lnch": 15.31,
+            "gb_s": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.017,
+            "ms_tok": 0.0,
+            "pct": 0.02,
+            "lnch": 1.0,
+            "us_lnch": 17.5,
+            "gb_s": 0.0
+          },
+          "pick": {
+            "ms_step": 0.016,
+            "ms_tok": 0.0,
+            "pct": 0.01,
+            "lnch": 1.0,
+            "us_lnch": 15.73,
+            "gb_s": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.015,
+            "ms_tok": 0.0,
+            "pct": 0.01,
+            "lnch": 1.0,
+            "us_lnch": 14.58,
+            "gb_s": 0.0
+          }
+        },
+        "host": {}
+      },
+      {
+        "tag": "muse_decode",
+        "steps": 7,
+        "tokens": 63,
+        "tok_per_step": 9.0,
+        "wall_ms": 49.82,
+        "ms_per_tok": 5.536,
+        "gpu_span_ms": 49.79,
+        "gpu_busy_ms": 49.13,
+        "gpu_busy_pct": 98.7,
+        "launches": 726.6,
+        "buckets": {
+          "df2_draft": {
+            "ms_step": 15.426,
+            "ms_tok": 1.714,
+            "pct": 30.96,
+            "lnch": 1.0,
+            "us_lnch": 15426.13,
+            "gb_s": 0.0
+          },
+          "gate_up": {
+            "ms_step": 14.275,
+            "ms_tok": 1.586,
+            "pct": 28.65,
+            "lnch": 104.0,
+            "us_lnch": 137.26,
+            "gb_s": 514.4
+          },
+          "df2_attn": {
+            "ms_step": 10.406,
+            "ms_tok": 1.156,
+            "pct": 20.89,
+            "lnch": 5.0,
+            "us_lnch": 2081.2,
+            "gb_s": 0.0
+          },
+          "down": {
+            "ms_step": 7.199,
+            "ms_tok": 0.8,
+            "pct": 14.45,
+            "lnch": 104.0,
+            "us_lnch": 69.22,
+            "gb_s": 510.0
+          },
+          "qkv_gate": {
+            "ms_step": 3.296,
+            "ms_tok": 0.366,
+            "pct": 6.61,
+            "lnch": 104.0,
+            "us_lnch": 31.69,
+            "gb_s": 485.6
+          },
+          "attention": {
+            "ms_step": 2.466,
+            "ms_tok": 0.274,
+            "pct": 4.95,
+            "lnch": 52.0,
+            "us_lnch": 47.43,
+            "gb_s": 0.0
+          },
+          "post_norm_add": {
+            "ms_step": 2.316,
+            "ms_tok": 0.257,
+            "pct": 4.65,
+            "lnch": 104.0,
+            "us_lnch": 22.27,
+            "gb_s": 0.0
+          },
+          "df2_ffn": {
+            "ms_step": 2.105,
+            "ms_tok": 0.234,
+            "pct": 4.22,
+            "lnch": 5.0,
+            "us_lnch": 420.92,
+            "gb_s": 0.0
+          },
+          "wo": {
+            "ms_step": 1.694,
+            "ms_tok": 0.188,
+            "pct": 3.4,
+            "lnch": 104.0,
+            "us_lnch": 16.29,
+            "gb_s": 444.5
+          },
+          "df2_head": {
+            "ms_step": 1.316,
+            "ms_tok": 0.146,
+            "pct": 2.64,
+            "lnch": 1.0,
+            "us_lnch": 1316.49,
+            "gb_s": 0.0
+          },
+          "head": {
+            "ms_step": 1.315,
+            "ms_tok": 0.146,
+            "pct": 2.64,
+            "lnch": 2.0,
+            "us_lnch": 657.69,
+            "gb_s": 543.1
+          },
+          "df2_conv_proj": {
+            "ms_step": 0.759,
+            "ms_tok": 0.084,
+            "pct": 1.52,
+            "lnch": 11.0,
+            "us_lnch": 69.02,
+            "gb_s": 0.0
+          },
+          "df2_commit": {
+            "ms_step": 0.636,
+            "ms_tok": 0.071,
+            "pct": 1.28,
+            "lnch": 1.0,
+            "us_lnch": 636.46,
+            "gb_s": 0.0
+          },
+          "df2_qkv": {
+            "ms_step": 0.387,
+            "ms_tok": 0.043,
+            "pct": 0.78,
+            "lnch": 5.0,
+            "us_lnch": 77.36,
+            "gb_s": 0.0
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 0.361,
+            "ms_tok": 0.04,
+            "pct": 0.72,
+            "lnch": 52.0,
+            "us_lnch": 6.94,
+            "gb_s": 0.0
+          },
+          "df2_wo": {
+            "ms_step": 0.219,
+            "ms_tok": 0.024,
+            "pct": 0.44,
+            "lnch": 5.0,
+            "us_lnch": 43.71,
+            "gb_s": 0.0
+          },
+          "df2_topk": {
+            "ms_step": 0.085,
+            "ms_tok": 0.009,
+            "pct": 0.17,
+            "lnch": 1.0,
+            "us_lnch": 85.24,
+            "gb_s": 0.0
+          },
+          "df2_embed": {
+            "ms_step": 0.056,
+            "ms_tok": 0.006,
+            "pct": 0.11,
+            "lnch": 1.0,
+            "us_lnch": 56.49,
+            "gb_s": 0.0
+          },
+          "pick": {
+            "ms_step": 0.051,
+            "ms_tok": 0.006,
+            "pct": 0.1,
+            "lnch": 1.0,
+            "us_lnch": 51.34,
+            "gb_s": 0.0
+          },
+          "attn_gate": {
+            "ms_step": 0.051,
+            "ms_tok": 0.006,
+            "pct": 0.1,
+            "lnch": 52.0,
+            "us_lnch": 0.98,
+            "gb_s": 0.0
+          },
+          "df2_lattice": {
+            "ms_step": 0.02,
+            "ms_tok": 0.002,
+            "pct": 0.04,
+            "lnch": 1.0,
+            "us_lnch": 19.66,
+            "gb_s": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.014,
+            "ms_tok": 0.002,
+            "pct": 0.03,
+            "lnch": 1.0,
+            "us_lnch": 14.24,
+            "gb_s": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.014,
+            "ms_tok": 0.002,
+            "pct": 0.03,
+            "lnch": 1.0,
+            "us_lnch": 13.56,
+            "gb_s": 0.0
+          },
+          "df2_selector": {
+            "ms_step": 0.013,
+            "ms_tok": 0.001,
+            "pct": 0.03,
+            "lnch": 1.0,
+            "us_lnch": 13.5,
+            "gb_s": 0.0
+          },
+          "embed": {
+            "ms_step": 0.01,
+            "ms_tok": 0.001,
+            "pct": 0.02,
+            "lnch": 2.6,
+            "us_lnch": 3.84,
+            "gb_s": 0.0
+          },
+          "df2_tap": {
+            "ms_step": 0.006,
+            "ms_tok": 0.001,
+            "pct": 0.01,
+            "lnch": 5.0,
+            "us_lnch": 1.15,
+            "gb_s": 0.0
+          }
+        },
+        "host": {
+          "df2_host_submit": {
+            "ms_step": 13.676,
+            "ms_tok": 1.52,
+            "calls": 1.0,
+            "us_call": 13675.82
+          },
+          "df2_host_wait": {
+            "ms_step": 1.721,
+            "ms_tok": 0.191,
+            "calls": 1.0,
+            "us_call": 1720.78
+          },
+          "df2_host_ddtree": {
+            "ms_step": 0.008,
+            "ms_tok": 0.001,
+            "calls": 1.0,
+            "us_call": 7.78
+          }
+        }
+      },
+      {
+        "tag": "muse_prefill",
+        "steps": 4,
+        "tokens": 2048,
+        "tok_per_step": 512.0,
+        "wall_ms": 186.994,
+        "ms_per_tok": 0.365,
+        "gpu_span_ms": 186.848,
+        "gpu_busy_ms": 186.452,
+        "gpu_busy_pct": 99.8,
+        "launches": 685.8,
+        "buckets": {
+          "gate_up": {
+            "ms_step": 75.908,
+            "ms_tok": 0.148,
+            "pct": 40.59,
+            "lnch": 104.0,
+            "us_lnch": 729.89,
+            "gb_s": 96.7
+          },
+          "down": {
+            "ms_step": 50.777,
+            "ms_tok": 0.099,
+            "pct": 27.15,
+            "lnch": 104.0,
+            "us_lnch": 488.24,
+            "gb_s": 72.3
+          },
+          "qkv_gate": {
+            "ms_step": 18.885,
+            "ms_tok": 0.037,
+            "pct": 10.1,
+            "lnch": 104.0,
+            "us_lnch": 181.58,
+            "gb_s": 84.7
+          },
+          "attention": {
+            "ms_step": 13.588,
+            "ms_tok": 0.027,
+            "pct": 7.27,
+            "lnch": 52.0,
+            "us_lnch": 261.3,
+            "gb_s": 0.0
+          },
+          "post_norm_add": {
+            "ms_step": 11.044,
+            "ms_tok": 0.022,
+            "pct": 5.91,
+            "lnch": 104.0,
+            "us_lnch": 106.19,
+            "gb_s": 0.0
+          },
+          "wo": {
+            "ms_step": 9.549,
+            "ms_tok": 0.019,
+            "pct": 5.11,
+            "lnch": 104.0,
+            "us_lnch": 91.81,
+            "gb_s": 78.9
+          },
+          "df2_commit": {
+            "ms_step": 2.425,
+            "ms_tok": 0.005,
+            "pct": 1.3,
+            "lnch": 1.0,
+            "us_lnch": 2424.64,
+            "gb_s": 0.0
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 2.308,
+            "ms_tok": 0.005,
+            "pct": 1.23,
+            "lnch": 52.0,
+            "us_lnch": 44.39,
+            "gb_s": 0.0
+          },
+          "attn_gate": {
+            "ms_step": 1.308,
+            "ms_tok": 0.003,
+            "pct": 0.7,
+            "lnch": 52.0,
+            "us_lnch": 25.16,
+            "gb_s": 0.0
+          },
+          "head": {
+            "ms_step": 0.309,
+            "ms_tok": 0.001,
+            "pct": 0.17,
+            "lnch": 0.2,
+            "us_lnch": 1234.79,
+            "gb_s": 578.6
+          },
+          "df2_tap": {
+            "ms_step": 0.24,
+            "ms_tok": 0.0,
+            "pct": 0.13,
+            "lnch": 5.0,
+            "us_lnch": 48.04,
+            "gb_s": 0.0
+          },
+          "embed": {
+            "ms_step": 0.071,
+            "ms_tok": 0.0,
+            "pct": 0.04,
+            "lnch": 2.0,
+            "us_lnch": 35.29,
+            "gb_s": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.032,
+            "ms_tok": 0.0,
+            "pct": 0.02,
+            "lnch": 1.0,
+            "us_lnch": 31.82,
+            "gb_s": 0.0
+          },
+          "pick": {
+            "ms_step": 0.005,
+            "ms_tok": 0.0,
+            "pct": 0.0,
+            "lnch": 0.2,
+            "us_lnch": 19.58,
+            "gb_s": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.004,
+            "ms_tok": 0.0,
+            "pct": 0.0,
+            "lnch": 0.2,
+            "us_lnch": 17.4,
+            "gb_s": 0.0
+          }
+        },
+        "host": {}
+      },
+      {
+        "tag": "muse_decode",
+        "steps": 1,
+        "tokens": 3,
+        "tok_per_step": 3.0,
+        "wall_ms": 41.44,
+        "ms_per_tok": 13.813,
+        "gpu_span_ms": 41.406,
+        "gpu_busy_ms": 40.759,
+        "gpu_busy_pct": 98.4,
+        "launches": 726.0,
+        "buckets": {
+          "gate_up": {
+            "ms_step": 14.313,
+            "ms_tok": 4.771,
+            "pct": 34.54,
+            "lnch": 104.0,
+            "us_lnch": 137.63,
+            "gb_s": 513.0
+          },
+          "down": {
+            "ms_step": 7.119,
+            "ms_tok": 2.373,
+            "pct": 17.18,
+            "lnch": 104.0,
+            "us_lnch": 68.45,
+            "gb_s": 515.7
+          },
+          "df2_draft": {
+            "ms_step": 5.355,
+            "ms_tok": 1.785,
+            "pct": 12.92,
+            "lnch": 1.0,
+            "us_lnch": 5354.79,
+            "gb_s": 0.0
+          },
+          "attention": {
+            "ms_step": 3.865,
+            "ms_tok": 1.288,
+            "pct": 9.33,
+            "lnch": 52.0,
+            "us_lnch": 74.33,
+            "gb_s": 0.0
+          },
+          "qkv_gate": {
+            "ms_step": 3.297,
+            "ms_tok": 1.099,
+            "pct": 7.96,
+            "lnch": 104.0,
+            "us_lnch": 31.7,
+            "gb_s": 485.4
+          },
+          "post_norm_add": {
+            "ms_step": 2.709,
+            "ms_tok": 0.903,
+            "pct": 6.54,
+            "lnch": 104.0,
+            "us_lnch": 26.05,
+            "gb_s": 0.0
+          },
+          "df2_ffn": {
+            "ms_step": 2.106,
+            "ms_tok": 0.702,
+            "pct": 5.08,
+            "lnch": 5.0,
+            "us_lnch": 421.19,
+            "gb_s": 0.0
+          },
+          "wo": {
+            "ms_step": 1.619,
+            "ms_tok": 0.54,
+            "pct": 3.91,
+            "lnch": 104.0,
+            "us_lnch": 15.56,
+            "gb_s": 465.3
+          },
+          "df2_head": {
+            "ms_step": 1.317,
+            "ms_tok": 0.439,
+            "pct": 3.18,
+            "lnch": 1.0,
+            "us_lnch": 1316.56,
+            "gb_s": 0.0
+          },
+          "head": {
+            "ms_step": 1.308,
+            "ms_tok": 0.436,
+            "pct": 3.16,
+            "lnch": 2.0,
+            "us_lnch": 654.22,
+            "gb_s": 546.0
+          },
+          "df2_conv_proj": {
+            "ms_step": 0.778,
+            "ms_tok": 0.259,
+            "pct": 1.88,
+            "lnch": 11.0,
+            "us_lnch": 70.74,
+            "gb_s": 0.0
+          },
+          "df2_commit": {
+            "ms_step": 0.637,
+            "ms_tok": 0.212,
+            "pct": 1.54,
+            "lnch": 1.0,
+            "us_lnch": 636.77,
+            "gb_s": 0.0
+          },
+          "df2_attn": {
+            "ms_step": 0.405,
+            "ms_tok": 0.135,
+            "pct": 0.98,
+            "lnch": 5.0,
+            "us_lnch": 81.04,
+            "gb_s": 0.0
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 0.404,
+            "ms_tok": 0.135,
+            "pct": 0.97,
+            "lnch": 52.0,
+            "us_lnch": 7.76,
+            "gb_s": 0.0
+          },
+          "df2_qkv": {
+            "ms_step": 0.395,
+            "ms_tok": 0.132,
+            "pct": 0.95,
+            "lnch": 5.0,
+            "us_lnch": 79.04,
+            "gb_s": 0.0
+          },
+          "df2_wo": {
+            "ms_step": 0.181,
+            "ms_tok": 0.06,
+            "pct": 0.44,
+            "lnch": 5.0,
+            "us_lnch": 36.29,
+            "gb_s": 0.0
+          },
+          "attn_gate": {
+            "ms_step": 0.055,
+            "ms_tok": 0.018,
+            "pct": 0.13,
+            "lnch": 52.0,
+            "us_lnch": 1.06,
+            "gb_s": 0.0
+          },
+          "df2_embed": {
+            "ms_step": 0.044,
+            "ms_tok": 0.015,
+            "pct": 0.11,
+            "lnch": 1.0,
+            "us_lnch": 43.85,
+            "gb_s": 0.0
+          },
+          "df2_topk": {
+            "ms_step": 0.041,
+            "ms_tok": 0.014,
+            "pct": 0.1,
+            "lnch": 1.0,
+            "us_lnch": 40.62,
+            "gb_s": 0.0
+          },
+          "pick": {
+            "ms_step": 0.029,
+            "ms_tok": 0.01,
+            "pct": 0.07,
+            "lnch": 1.0,
+            "us_lnch": 28.86,
+            "gb_s": 0.0
+          },
+          "df2_lattice": {
+            "ms_step": 0.023,
+            "ms_tok": 0.008,
+            "pct": 0.06,
+            "lnch": 1.0,
+            "us_lnch": 23.23,
+            "gb_s": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.016,
+            "ms_tok": 0.005,
+            "pct": 0.04,
+            "lnch": 1.0,
+            "us_lnch": 16.15,
+            "gb_s": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.016,
+            "ms_tok": 0.005,
+            "pct": 0.04,
+            "lnch": 1.0,
+            "us_lnch": 15.83,
+            "gb_s": 0.0
+          },
+          "df2_selector": {
+            "ms_step": 0.013,
+            "ms_tok": 0.004,
+            "pct": 0.03,
+            "lnch": 1.0,
+            "us_lnch": 13.23,
+            "gb_s": 0.0
+          },
+          "embed": {
+            "ms_step": 0.011,
+            "ms_tok": 0.004,
+            "pct": 0.03,
+            "lnch": 2.0,
+            "us_lnch": 5.36,
+            "gb_s": 0.0
+          },
+          "df2_tap": {
+            "ms_step": 0.005,
+            "ms_tok": 0.002,
+            "pct": 0.01,
+            "lnch": 5.0,
+            "us_lnch": 1.04,
+            "gb_s": 0.0
+          }
+        },
+        "host": {
+          "df2_host_submit": {
+            "ms_step": 3.457,
+            "ms_tok": 1.152,
+            "calls": 1.0,
+            "us_call": 3456.72
+          },
+          "df2_host_wait": {
+            "ms_step": 1.875,
+            "ms_tok": 0.625,
+            "calls": 1.0,
+            "us_call": 1875.34
+          },
+          "df2_host_ddtree": {
+            "ms_step": 0.001,
+            "ms_tok": 0.0,
+            "calls": 1.0,
+            "us_call": 1.3
+          }
+        }
+      }
+    ],
+    "g256_blocks": [
+      {
+        "tag": "muse_prefill",
+        "steps": 1,
+        "tokens": 188,
+        "tok_per_step": 188.0,
+        "wall_ms": 114.453,
+        "ms_per_tok": 0.609,
+        "gpu_span_ms": 113.212,
+        "gpu_busy_ms": 93.834,
+        "gpu_busy_pct": 82.9,
+        "launches": 688.0,
+        "buckets": {
+          "gate_up": {
+            "ms_step": 36.211,
+            "ms_tok": 0.193,
+            "pct": 31.64,
+            "lnch": 104.0,
+            "us_lnch": 348.18,
+            "gb_s": 202.8
+          },
+          "down": {
+            "ms_step": 27.195,
+            "ms_tok": 0.145,
+            "pct": 23.76,
+            "lnch": 104.0,
+            "us_lnch": 261.49,
+            "gb_s": 135.0
+          },
+          "qkv_gate": {
+            "ms_step": 9.582,
+            "ms_tok": 0.051,
+            "pct": 8.37,
+            "lnch": 104.0,
+            "us_lnch": 92.13,
+            "gb_s": 167.0
+          },
+          "df2_commit": {
+            "ms_step": 6.989,
+            "ms_tok": 0.037,
+            "pct": 6.11,
+            "lnch": 1.0,
+            "us_lnch": 6989.38,
+            "gb_s": 0.0
+          },
+          "post_norm_add": {
+            "ms_step": 4.704,
+            "ms_tok": 0.025,
+            "pct": 4.11,
+            "lnch": 104.0,
+            "us_lnch": 45.23,
+            "gb_s": 0.0
+          },
+          "wo": {
+            "ms_step": 4.312,
+            "ms_tok": 0.023,
+            "pct": 3.77,
+            "lnch": 104.0,
+            "us_lnch": 41.46,
+            "gb_s": 174.7
+          },
+          "attention": {
+            "ms_step": 2.091,
+            "ms_tok": 0.011,
+            "pct": 1.83,
+            "lnch": 52.0,
+            "us_lnch": 40.21,
+            "gb_s": 0.0
+          },
+          "head": {
+            "ms_step": 1.237,
+            "ms_tok": 0.007,
+            "pct": 1.08,
+            "lnch": 1.0,
+            "us_lnch": 1237.19,
+            "gb_s": 577.5
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 0.985,
+            "ms_tok": 0.005,
+            "pct": 0.86,
+            "lnch": 52.0,
+            "us_lnch": 18.93,
+            "gb_s": 0.0
+          },
+          "attn_gate": {
+            "ms_step": 0.404,
+            "ms_tok": 0.002,
+            "pct": 0.35,
+            "lnch": 52.0,
+            "us_lnch": 7.76,
+            "gb_s": 0.0
+          },
+          "df2_tap": {
+            "ms_step": 0.049,
+            "ms_tok": 0.0,
+            "pct": 0.04,
+            "lnch": 5.0,
+            "us_lnch": 9.77,
+            "gb_s": 0.0
+          },
+          "embed": {
+            "ms_step": 0.031,
+            "ms_tok": 0.0,
+            "pct": 0.03,
+            "lnch": 2.0,
+            "us_lnch": 15.36,
+            "gb_s": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.017,
+            "ms_tok": 0.0,
+            "pct": 0.01,
+            "lnch": 1.0,
+            "us_lnch": 17.08,
+            "gb_s": 0.0
+          },
+          "pick": {
+            "ms_step": 0.015,
+            "ms_tok": 0.0,
+            "pct": 0.01,
+            "lnch": 1.0,
+            "us_lnch": 14.69,
+            "gb_s": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.014,
+            "ms_tok": 0.0,
+            "pct": 0.01,
+            "lnch": 1.0,
+            "us_lnch": 13.96,
+            "gb_s": 0.0
+          }
+        },
+        "host": {}
+      },
+      {
+        "tag": "muse_decode",
+        "steps": 44,
+        "tokens": 255,
+        "tok_per_step": 5.8,
+        "wall_ms": 41.756,
+        "ms_per_tok": 7.205,
+        "gpu_span_ms": 41.724,
+        "gpu_busy_ms": 41.066,
+        "gpu_busy_pct": 98.4,
+        "launches": 727.0,
+        "buckets": {
+          "gate_up": {
+            "ms_step": 14.373,
+            "ms_tok": 2.48,
+            "pct": 34.42,
+            "lnch": 104.0,
+            "us_lnch": 138.2,
+            "gb_s": 510.9
+          },
+          "down": {
+            "ms_step": 7.336,
+            "ms_tok": 1.266,
+            "pct": 17.57,
+            "lnch": 104.0,
+            "us_lnch": 70.54,
+            "gb_s": 500.5
+          },
+          "df2_draft": {
+            "ms_step": 6.902,
+            "ms_tok": 1.191,
+            "pct": 16.53,
+            "lnch": 1.0,
+            "us_lnch": 6902.01,
+            "gb_s": 0.0
+          },
+          "qkv_gate": {
+            "ms_step": 3.307,
+            "ms_tok": 0.571,
+            "pct": 7.92,
+            "lnch": 104.0,
+            "us_lnch": 31.8,
+            "gb_s": 483.9
+          },
+          "attention": {
+            "ms_step": 2.598,
+            "ms_tok": 0.448,
+            "pct": 6.22,
+            "lnch": 52.0,
+            "us_lnch": 49.95,
+            "gb_s": 0.0
+          },
+          "post_norm_add": {
+            "ms_step": 2.297,
+            "ms_tok": 0.396,
+            "pct": 5.5,
+            "lnch": 104.0,
+            "us_lnch": 22.09,
+            "gb_s": 0.0
+          },
+          "df2_ffn": {
+            "ms_step": 2.125,
+            "ms_tok": 0.367,
+            "pct": 5.09,
+            "lnch": 5.0,
+            "us_lnch": 425.08,
+            "gb_s": 0.0
+          },
+          "df2_attn": {
+            "ms_step": 1.793,
+            "ms_tok": 0.309,
+            "pct": 4.29,
+            "lnch": 5.0,
+            "us_lnch": 358.52,
+            "gb_s": 0.0
+          },
+          "wo": {
+            "ms_step": 1.751,
+            "ms_tok": 0.302,
+            "pct": 4.19,
+            "lnch": 104.0,
+            "us_lnch": 16.83,
+            "gb_s": 430.2
+          },
+          "df2_head": {
+            "ms_step": 1.345,
+            "ms_tok": 0.232,
+            "pct": 3.22,
+            "lnch": 1.0,
+            "us_lnch": 1345.38,
+            "gb_s": 0.0
+          },
+          "head": {
+            "ms_step": 1.334,
+            "ms_tok": 0.23,
+            "pct": 3.2,
+            "lnch": 2.0,
+            "us_lnch": 667.18,
+            "gb_s": 535.4
+          },
+          "df2_conv_proj": {
+            "ms_step": 0.769,
+            "ms_tok": 0.133,
+            "pct": 1.84,
+            "lnch": 11.0,
+            "us_lnch": 69.9,
+            "gb_s": 0.0
+          },
+          "df2_commit": {
+            "ms_step": 0.626,
+            "ms_tok": 0.108,
+            "pct": 1.5,
+            "lnch": 1.0,
+            "us_lnch": 626.2,
+            "gb_s": 0.0
+          },
+          "df2_qkv": {
+            "ms_step": 0.387,
+            "ms_tok": 0.067,
+            "pct": 0.93,
+            "lnch": 5.0,
+            "us_lnch": 77.37,
+            "gb_s": 0.0
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 0.374,
+            "ms_tok": 0.065,
+            "pct": 0.9,
+            "lnch": 52.0,
+            "us_lnch": 7.2,
+            "gb_s": 0.0
+          },
+          "df2_wo": {
+            "ms_step": 0.217,
+            "ms_tok": 0.037,
+            "pct": 0.52,
+            "lnch": 5.0,
+            "us_lnch": 43.42,
+            "gb_s": 0.0
+          },
+          "df2_topk": {
+            "ms_step": 0.112,
+            "ms_tok": 0.019,
+            "pct": 0.27,
+            "lnch": 1.0,
+            "us_lnch": 112.2,
+            "gb_s": 0.0
+          },
+          "pick": {
+            "ms_step": 0.07,
+            "ms_tok": 0.012,
+            "pct": 0.17,
+            "lnch": 1.0,
+            "us_lnch": 69.54,
+            "gb_s": 0.0
+          },
+          "df2_embed": {
+            "ms_step": 0.064,
+            "ms_tok": 0.011,
+            "pct": 0.15,
+            "lnch": 1.0,
+            "us_lnch": 64.27,
+            "gb_s": 0.0
+          },
+          "attn_gate": {
+            "ms_step": 0.053,
+            "ms_tok": 0.009,
+            "pct": 0.13,
+            "lnch": 52.0,
+            "us_lnch": 1.02,
+            "gb_s": 0.0
+          },
+          "df2_lattice": {
+            "ms_step": 0.019,
+            "ms_tok": 0.003,
+            "pct": 0.05,
+            "lnch": 1.0,
+            "us_lnch": 19.17,
+            "gb_s": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.014,
+            "ms_tok": 0.002,
+            "pct": 0.03,
+            "lnch": 1.0,
+            "us_lnch": 14.36,
+            "gb_s": 0.0
+          },
+          "df2_selector": {
+            "ms_step": 0.014,
+            "ms_tok": 0.002,
+            "pct": 0.03,
+            "lnch": 1.0,
+            "us_lnch": 14.06,
+            "gb_s": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.014,
+            "ms_tok": 0.002,
+            "pct": 0.03,
+            "lnch": 1.0,
+            "us_lnch": 13.66,
+            "gb_s": 0.0
+          },
+          "embed": {
+            "ms_step": 0.011,
+            "ms_tok": 0.002,
+            "pct": 0.03,
+            "lnch": 3.0,
+            "us_lnch": 3.57,
+            "gb_s": 0.0
+          },
+          "df2_tap": {
+            "ms_step": 0.007,
+            "ms_tok": 0.001,
+            "pct": 0.02,
+            "lnch": 5.0,
+            "us_lnch": 1.31,
+            "gb_s": 0.0
+          }
+        },
+        "host": {
+          "df2_host_submit": {
+            "ms_step": 4.949,
+            "ms_tok": 0.854,
+            "calls": 1.0,
+            "us_call": 4948.98
+          },
+          "df2_host_wait": {
+            "ms_step": 1.926,
+            "ms_tok": 0.332,
+            "calls": 1.0,
+            "us_call": 1925.56
+          },
+          "df2_host_ddtree": {
+            "ms_step": 0.008,
+            "ms_tok": 0.001,
+            "calls": 1.0,
+            "us_call": 7.86
+          }
+        }
+      },
+      {
+        "tag": "muse_prefill",
+        "steps": 4,
+        "tokens": 2048,
+        "tok_per_step": 512.0,
+        "wall_ms": 186.696,
+        "ms_per_tok": 0.365,
+        "gpu_span_ms": 186.521,
+        "gpu_busy_ms": 186.117,
+        "gpu_busy_pct": 99.8,
+        "launches": 685.8,
+        "buckets": {
+          "gate_up": {
+            "ms_step": 75.858,
+            "ms_tok": 0.148,
+            "pct": 40.63,
+            "lnch": 104.0,
+            "us_lnch": 729.41,
+            "gb_s": 96.8
+          },
+          "down": {
+            "ms_step": 50.587,
+            "ms_tok": 0.099,
+            "pct": 27.1,
+            "lnch": 104.0,
+            "us_lnch": 486.41,
+            "gb_s": 72.6
+          },
+          "qkv_gate": {
+            "ms_step": 18.85,
+            "ms_tok": 0.037,
+            "pct": 10.1,
+            "lnch": 104.0,
+            "us_lnch": 181.25,
+            "gb_s": 84.9
+          },
+          "attention": {
+            "ms_step": 13.532,
+            "ms_tok": 0.026,
+            "pct": 7.25,
+            "lnch": 52.0,
+            "us_lnch": 260.23,
+            "gb_s": 0.0
+          },
+          "post_norm_add": {
+            "ms_step": 11.051,
+            "ms_tok": 0.022,
+            "pct": 5.92,
+            "lnch": 104.0,
+            "us_lnch": 106.26,
+            "gb_s": 0.0
+          },
+          "wo": {
+            "ms_step": 9.56,
+            "ms_tok": 0.019,
+            "pct": 5.12,
+            "lnch": 104.0,
+            "us_lnch": 91.92,
+            "gb_s": 78.8
+          },
+          "df2_commit": {
+            "ms_step": 2.415,
+            "ms_tok": 0.005,
+            "pct": 1.29,
+            "lnch": 1.0,
+            "us_lnch": 2414.95,
+            "gb_s": 0.0
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 2.303,
+            "ms_tok": 0.004,
+            "pct": 1.23,
+            "lnch": 52.0,
+            "us_lnch": 44.29,
+            "gb_s": 0.0
+          },
+          "attn_gate": {
+            "ms_step": 1.297,
+            "ms_tok": 0.003,
+            "pct": 0.69,
+            "lnch": 52.0,
+            "us_lnch": 24.95,
+            "gb_s": 0.0
+          },
+          "head": {
+            "ms_step": 0.313,
+            "ms_tok": 0.001,
+            "pct": 0.17,
+            "lnch": 0.2,
+            "us_lnch": 1252.4,
+            "gb_s": 570.5
+          },
+          "df2_tap": {
+            "ms_step": 0.24,
+            "ms_tok": 0.0,
+            "pct": 0.13,
+            "lnch": 5.0,
+            "us_lnch": 48.03,
+            "gb_s": 0.0
+          },
+          "embed": {
+            "ms_step": 0.071,
+            "ms_tok": 0.0,
+            "pct": 0.04,
+            "lnch": 2.0,
+            "us_lnch": 35.42,
+            "gb_s": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.032,
+            "ms_tok": 0.0,
+            "pct": 0.02,
+            "lnch": 1.0,
+            "us_lnch": 31.93,
+            "gb_s": 0.0
+          },
+          "pick": {
+            "ms_step": 0.005,
+            "ms_tok": 0.0,
+            "pct": 0.0,
+            "lnch": 0.2,
+            "us_lnch": 19.38,
+            "gb_s": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.004,
+            "ms_tok": 0.0,
+            "pct": 0.0,
+            "lnch": 0.2,
+            "us_lnch": 17.29,
+            "gb_s": 0.0
+          }
+        },
+        "host": {}
+      },
+      {
+        "tag": "muse_decode",
+        "steps": 1,
+        "tokens": 3,
+        "tok_per_step": 3.0,
+        "wall_ms": 41.306,
+        "ms_per_tok": 13.769,
+        "gpu_span_ms": 41.276,
+        "gpu_busy_ms": 40.629,
+        "gpu_busy_pct": 98.4,
+        "launches": 726.0,
+        "buckets": {
+          "gate_up": {
+            "ms_step": 14.293,
+            "ms_tok": 4.764,
+            "pct": 34.6,
+            "lnch": 104.0,
+            "us_lnch": 137.43,
+            "gb_s": 513.8
+          },
+          "down": {
+            "ms_step": 7.064,
+            "ms_tok": 2.355,
+            "pct": 17.1,
+            "lnch": 104.0,
+            "us_lnch": 67.92,
+            "gb_s": 519.8
+          },
+          "df2_draft": {
+            "ms_step": 5.314,
+            "ms_tok": 1.771,
+            "pct": 12.87,
+            "lnch": 1.0,
+            "us_lnch": 5314.38,
+            "gb_s": 0.0
+          },
+          "attention": {
+            "ms_step": 3.869,
+            "ms_tok": 1.29,
+            "pct": 9.37,
+            "lnch": 52.0,
+            "us_lnch": 74.41,
+            "gb_s": 0.0
+          },
+          "qkv_gate": {
+            "ms_step": 3.239,
+            "ms_tok": 1.08,
+            "pct": 7.84,
+            "lnch": 104.0,
+            "us_lnch": 31.15,
+            "gb_s": 494.1
+          },
+          "post_norm_add": {
+            "ms_step": 2.725,
+            "ms_tok": 0.908,
+            "pct": 6.6,
+            "lnch": 104.0,
+            "us_lnch": 26.2,
+            "gb_s": 0.0
+          },
+          "df2_ffn": {
+            "ms_step": 2.112,
+            "ms_tok": 0.704,
+            "pct": 5.11,
+            "lnch": 5.0,
+            "us_lnch": 422.46,
+            "gb_s": 0.0
+          },
+          "wo": {
+            "ms_step": 1.644,
+            "ms_tok": 0.548,
+            "pct": 3.98,
+            "lnch": 104.0,
+            "us_lnch": 15.81,
+            "gb_s": 458.1
+          },
+          "head": {
+            "ms_step": 1.319,
+            "ms_tok": 0.44,
+            "pct": 3.19,
+            "lnch": 2.0,
+            "us_lnch": 659.32,
+            "gb_s": 541.8
+          },
+          "df2_head": {
+            "ms_step": 1.281,
+            "ms_tok": 0.427,
+            "pct": 3.1,
+            "lnch": 1.0,
+            "us_lnch": 1281.35,
+            "gb_s": 0.0
+          },
+          "df2_conv_proj": {
+            "ms_step": 0.809,
+            "ms_tok": 0.27,
+            "pct": 1.96,
+            "lnch": 11.0,
+            "us_lnch": 73.55,
+            "gb_s": 0.0
+          },
+          "df2_commit": {
+            "ms_step": 0.627,
+            "ms_tok": 0.209,
+            "pct": 1.52,
+            "lnch": 1.0,
+            "us_lnch": 627.29,
+            "gb_s": 0.0
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 0.404,
+            "ms_tok": 0.135,
+            "pct": 0.98,
+            "lnch": 52.0,
+            "us_lnch": 7.78,
+            "gb_s": 0.0
+          },
+          "df2_qkv": {
+            "ms_step": 0.384,
+            "ms_tok": 0.128,
+            "pct": 0.93,
+            "lnch": 5.0,
+            "us_lnch": 76.83,
+            "gb_s": 0.0
+          },
+          "df2_attn": {
+            "ms_step": 0.375,
+            "ms_tok": 0.125,
+            "pct": 0.91,
+            "lnch": 5.0,
+            "us_lnch": 75.04,
+            "gb_s": 0.0
+          },
+          "df2_wo": {
+            "ms_step": 0.179,
+            "ms_tok": 0.06,
+            "pct": 0.43,
+            "lnch": 5.0,
+            "us_lnch": 35.83,
+            "gb_s": 0.0
+          },
+          "attn_gate": {
+            "ms_step": 0.054,
+            "ms_tok": 0.018,
+            "pct": 0.13,
+            "lnch": 52.0,
+            "us_lnch": 1.04,
+            "gb_s": 0.0
+          },
+          "df2_embed": {
+            "ms_step": 0.044,
+            "ms_tok": 0.015,
+            "pct": 0.11,
+            "lnch": 1.0,
+            "us_lnch": 44.48,
+            "gb_s": 0.0
+          },
+          "df2_topk": {
+            "ms_step": 0.041,
+            "ms_tok": 0.014,
+            "pct": 0.1,
+            "lnch": 1.0,
+            "us_lnch": 40.52,
+            "gb_s": 0.0
+          },
+          "pick": {
+            "ms_step": 0.029,
+            "ms_tok": 0.01,
+            "pct": 0.07,
+            "lnch": 1.0,
+            "us_lnch": 28.54,
+            "gb_s": 0.0
+          },
+          "df2_lattice": {
+            "ms_step": 0.024,
+            "ms_tok": 0.008,
+            "pct": 0.06,
+            "lnch": 1.0,
+            "us_lnch": 23.75,
+            "gb_s": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.016,
+            "ms_tok": 0.005,
+            "pct": 0.04,
+            "lnch": 1.0,
+            "us_lnch": 16.15,
+            "gb_s": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.016,
+            "ms_tok": 0.005,
+            "pct": 0.04,
+            "lnch": 1.0,
+            "us_lnch": 16.15,
+            "gb_s": 0.0
+          },
+          "df2_selector": {
+            "ms_step": 0.014,
+            "ms_tok": 0.005,
+            "pct": 0.03,
+            "lnch": 1.0,
+            "us_lnch": 13.54,
+            "gb_s": 0.0
+          },
+          "embed": {
+            "ms_step": 0.011,
+            "ms_tok": 0.004,
+            "pct": 0.03,
+            "lnch": 2.0,
+            "us_lnch": 5.42,
+            "gb_s": 0.0
+          },
+          "df2_tap": {
+            "ms_step": 0.005,
+            "ms_tok": 0.002,
+            "pct": 0.01,
+            "lnch": 5.0,
+            "us_lnch": 1.04,
+            "gb_s": 0.0
+          }
+        },
+        "host": {
+          "df2_host_submit": {
+            "ms_step": 3.433,
+            "ms_tok": 1.144,
+            "calls": 1.0,
+            "us_call": 3432.66
+          },
+          "df2_host_wait": {
+            "ms_step": 1.859,
+            "ms_tok": 0.62,
+            "calls": 1.0,
+            "us_call": 1859.42
+          },
+          "df2_host_ddtree": {
+            "ms_step": 0.001,
+            "ms_tok": 0.0,
+            "calls": 1.0,
+            "us_call": 1.3
+          }
+        }
+      }
+    ]
+  },
+  "arms": {
+    "plain_ll": {
+      "label": "plain_ll",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "e7d003bceb79ad0dd42a81d74d2d6e006da7e1c97a2365f49be0f4ded85ca19a",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": null,
+      "spec": 0,
+      "mode": "lossless",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=lossless",
+      "load_s": 10.056,
+      "vram_gib": 14.37,
+      "decode_mean_tok_s": 33.755,
+      "first100_mean_tok_s": 33.93,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 278.01,
+          "prefill_tok_s": 676.235,
+          "decode_ms": 7585.75,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 33.747,
+          "first100_ms": 2947.422,
+          "first100_tok_s": 33.928,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 280.68,
+          "prefill_tok_s": 726.806,
+          "decode_ms": 7584.15,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 33.755,
+          "first100_ms": 2947.123,
+          "first100_tok_s": 33.931,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 251.9,
+          "prefill_tok_s": 714.569,
+          "decode_ms": 7582.55,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 33.762,
+          "first100_ms": 2947.094,
+          "first100_tok_s": 33.932,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 2909.98,
+          "prefill_tok_s": 703.785,
+          "decode_ms": 93.44,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 42.808,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 6089.1,
+          "prefill_tok_s": 672.677,
+          "decode_ms": 94.83,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 42.181,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T09:51:24Z"
+    },
+    "df2_ll_on": {
+      "label": "df2_ll_on",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "e7d003bceb79ad0dd42a81d74d2d6e006da7e1c97a2365f49be0f4ded85ca19a",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 3,
+      "mode": "lossless",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=3 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=lossless",
+      "load_s": 11.654,
+      "vram_gib": 16.19,
+      "decode_mean_tok_s": 56.446,
+      "first100_mean_tok_s": 60.381,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 283.5,
+          "prefill_tok_s": 663.139,
+          "decode_ms": 4390.02,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 58.314,
+          "first100_ms": 1697.611,
+          "first100_tok_s": 58.906,
+          "sha256": "6c48b26035f145e06ce83f3193dc12364476f4b0e5e0fdf2bfc96a37896e84ae"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 300.1,
+          "prefill_tok_s": 679.773,
+          "decode_ms": 3879.06,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 65.995,
+          "first100_ms": 1373.724,
+          "first100_tok_s": 72.795,
+          "sha256": "99a6573e921d458211a9829b94a2e863af67683cff1b8859591015a80e79bf0d"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 275.46,
+          "prefill_tok_s": 653.452,
+          "decode_ms": 5685.27,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 45.029,
+          "first100_ms": 2022.553,
+          "first100_tok_s": 49.442,
+          "sha256": "8696824e2324cc2526129895bf91b7b235629c1eed98ed1c6de12a8bbe077a30"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 3176.53,
+          "prefill_tok_s": 644.729,
+          "decode_ms": 78.05,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 51.249,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 6356.52,
+          "prefill_tok_s": 644.378,
+          "decode_ms": 78.89,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 50.704,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=lossless mtp=0 spec=dflash2(k=3) | VRAM=16.19 GiB | 10.58s",
+        "[Muse] DFlash-2 steps=86 guessed=255 kept=169 prefix=69,55,45,0,0,0,0",
+        "[Muse] DFlash-2 steps=77 guessed=230 kept=178 prefix=68,60,50,0,0,0,0",
+        "[Muse] DFlash-2 steps=113 guessed=339 kept=142 prefix=72,45,25,0,0,0,0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T09:52:01Z"
+    },
+    "df2_bal_off": {
+      "label": "df2_bal_off",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "e7d003bceb79ad0dd42a81d74d2d6e006da7e1c97a2365f49be0f4ded85ca19a",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "balanced",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [
+        "B70_PREFILL_CHUNK=256",
+        "B70_MUSE_PREFILL_TEAM_KS=0",
+        "B70_MUSE_DF2_BF16_FAST=0",
+        "B70_MUSE_DF2_QKV3=0",
+        "B70_MUSE_DF2_TOPK_USM=0"
+      ],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=6 mtp_adaptive=1 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+      "load_s": 11.668,
+      "vram_gib": 16.19,
+      "decode_mean_tok_s": 120.392,
+      "first100_mean_tok_s": 160.052,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 143.58,
+          "prefill_tok_s": 1309.375,
+          "decode_ms": 2202.37,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 116.238,
+          "first100_ms": 800.528,
+          "first100_tok_s": 124.918,
+          "sha256": "197d5f2f399525180eaefcc45f33ff46952b620854fdbc56b9fe65d12e989a64"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 122.58,
+          "prefill_tok_s": 1664.219,
+          "decode_ms": 1513.28,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 169.169,
+          "first100_ms": 390.329,
+          "first100_tok_s": 256.194,
+          "sha256": "157d97cfe953db4562859aa0dc6b352cf6e65632309763c4a3d5e53457b177f3"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 111.76,
+          "prefill_tok_s": 1610.594,
+          "decode_ms": 3378.69,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 75.769,
+          "first100_ms": 1009.667,
+          "first100_tok_s": 99.043,
+          "sha256": "64f344cdf1caedd18f4e508aeaa44b5180bbf01db0e25834de70483ebaab1de1"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1176.22,
+          "prefill_tok_s": 1741.171,
+          "decode_ms": 41.67,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 95.992,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 2439.2,
+          "prefill_tok_s": 1679.239,
+          "decode_ms": 40.13,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 99.676,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=balanced mtp=0 spec=dflash2(k=6) | VRAM=16.19 GiB | 10.58s",
+        "[Muse] DFlash-2 steps=56 guessed=391 kept=199 prefix=50,46,39,24,14,5,4,3,3,3,3,2,1,1,1 tree_steps=55 tree_branch_hits=16",
+        "[Muse] DFlash-2 steps=40 guessed=376 kept=215 prefix=38,33,27,23,18,16,11,9,8,8,6,6,4,4,4 tree_steps=39 tree_branch_hits=8",
+        "[Muse] DFlash-2 steps=91 guessed=656 kept=164 prefix=72,44,23,6,5,4,2,1,1,1,1,1,1,1,1 tree_steps=90 tree_branch_hits=27",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T09:52:25Z"
+    },
+    "df2_bal_on": {
+      "label": "df2_bal_on",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "e7d003bceb79ad0dd42a81d74d2d6e006da7e1c97a2365f49be0f4ded85ca19a",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "balanced",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=6 mtp_adaptive=1 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+      "load_s": 11.371,
+      "vram_gib": 16.19,
+      "decode_mean_tok_s": 114.769,
+      "first100_mean_tok_s": 161.748,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 132.12,
+          "prefill_tok_s": 1422.949,
+          "decode_ms": 2314.46,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 110.609,
+          "first100_ms": 757.833,
+          "first100_tok_s": 131.955,
+          "sha256": "e9c801f0cccc3c1be2b93ad9cedcec6628fd19762fb4593c6d0f06f40db13821"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 114.55,
+          "prefill_tok_s": 1780.882,
+          "decode_ms": 1589.83,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 161.024,
+          "first100_ms": 388.202,
+          "first100_tok_s": 257.598,
+          "sha256": "286bf535ffff820b027c29f848bb6db4c6f420e0dd7d27ba998345b766325276"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 103.25,
+          "prefill_tok_s": 1743.341,
+          "decode_ms": 3522.61,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 72.673,
+          "first100_ms": 1045.036,
+          "first100_tok_s": 95.69,
+          "sha256": "6205251005c3aa98c0c6103fe1d033cc7be030f45eb1ca45326fb72fbfb336fd"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1084.97,
+          "prefill_tok_s": 1887.61,
+          "decode_ms": 43.74,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 91.449,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 2260.47,
+          "prefill_tok_s": 1812.013,
+          "decode_ms": 41.05,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 97.442,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=balanced mtp=0 spec=dflash2(k=6) | VRAM=16.19 GiB | 10.29s",
+        "[Muse] DFlash-2 steps=60 guessed=429 kept=195 prefix=53,47,37,21,11,5,4,3,3,3,2,2,2,1,1 tree_steps=60 tree_branch_hits=15",
+        "[Muse] DFlash-2 steps=42 guessed=393 kept=213 prefix=40,33,28,22,18,14,11,9,8,8,7,5,4,3,3 tree_steps=42 tree_branch_hits=6",
+        "[Muse] DFlash-2 steps=95 guessed=692 kept=160 prefix=72,41,21,6,5,5,2,1,1,1,1,1,1,1,1 tree_steps=94 tree_branch_hits=31",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T09:52:49Z"
+    },
+    "bal_no_teamks": {
+      "label": "bal_no_teamks",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "e7d003bceb79ad0dd42a81d74d2d6e006da7e1c97a2365f49be0f4ded85ca19a",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "balanced",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [
+        "B70_MUSE_PREFILL_TEAM_KS=0"
+      ],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=6 mtp_adaptive=1 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+      "load_s": 11.649,
+      "vram_gib": 16.19,
+      "decode_mean_tok_s": 121.631,
+      "first100_mean_tok_s": 163.574,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 138.29,
+          "prefill_tok_s": 1359.462,
+          "decode_ms": 2145.57,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 119.316,
+          "first100_ms": 746.889,
+          "first100_tok_s": 133.889,
+          "sha256": "197d5f2f399525180eaefcc45f33ff46952b620854fdbc56b9fe65d12e989a64"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 122.35,
+          "prefill_tok_s": 1667.348,
+          "decode_ms": 1509.05,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 169.643,
+          "first100_ms": 388.25,
+          "first100_tok_s": 257.566,
+          "sha256": "157d97cfe953db4562859aa0dc6b352cf6e65632309763c4a3d5e53457b177f3"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 111.01,
+          "prefill_tok_s": 1621.476,
+          "decode_ms": 3371.36,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 75.934,
+          "first100_ms": 1007.382,
+          "first100_tok_s": 99.267,
+          "sha256": "64f344cdf1caedd18f4e508aeaa44b5180bbf01db0e25834de70483ebaab1de1"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1128.06,
+          "prefill_tok_s": 1815.506,
+          "decode_ms": 44.47,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 89.948,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 2341.21,
+          "prefill_tok_s": 1749.523,
+          "decode_ms": 41.02,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 97.513,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=balanced mtp=0 spec=dflash2(k=6) | VRAM=16.19 GiB | 10.56s",
+        "[Muse] DFlash-2 steps=56 guessed=391 kept=199 prefix=50,46,39,24,14,5,4,3,3,3,3,2,1,1,1 tree_steps=55 tree_branch_hits=16",
+        "[Muse] DFlash-2 steps=40 guessed=380 kept=215 prefix=38,32,28,23,18,16,11,9,8,8,6,6,4,4,4 tree_steps=39 tree_branch_hits=7",
+        "[Muse] DFlash-2 steps=91 guessed=656 kept=164 prefix=72,44,23,6,5,4,2,1,1,1,1,1,1,1,1 tree_steps=90 tree_branch_hits=27",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T09:54:39Z"
+    },
+    "bal_no_bf16f": {
+      "label": "bal_no_bf16f",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "e7d003bceb79ad0dd42a81d74d2d6e006da7e1c97a2365f49be0f4ded85ca19a",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "balanced",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [
+        "B70_MUSE_DF2_BF16_FAST=0"
+      ],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=6 mtp_adaptive=1 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+      "load_s": 11.609,
+      "vram_gib": 16.19,
+      "decode_mean_tok_s": 114.093,
+      "first100_mean_tok_s": 159.605,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 131.75,
+          "prefill_tok_s": 1426.945,
+          "decode_ms": 2346.26,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 109.11,
+          "first100_ms": 788.268,
+          "first100_tok_s": 126.86,
+          "sha256": "e9c801f0cccc3c1be2b93ad9cedcec6628fd19762fb4593c6d0f06f40db13821"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 114.12,
+          "prefill_tok_s": 1787.592,
+          "decode_ms": 1594.1,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 160.592,
+          "first100_ms": 389.9,
+          "first100_tok_s": 256.476,
+          "sha256": "286bf535ffff820b027c29f848bb6db4c6f420e0dd7d27ba998345b766325276"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 102.7,
+          "prefill_tok_s": 1752.678,
+          "decode_ms": 3527.25,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 72.578,
+          "first100_ms": 1047.339,
+          "first100_tok_s": 95.48,
+          "sha256": "6205251005c3aa98c0c6103fe1d033cc7be030f45eb1ca45326fb72fbfb336fd"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1086.56,
+          "prefill_tok_s": 1884.848,
+          "decode_ms": 43.72,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 91.491,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 2274.4,
+          "prefill_tok_s": 1800.915,
+          "decode_ms": 41.03,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 97.49,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=balanced mtp=0 spec=dflash2(k=6) | VRAM=16.19 GiB | 10.54s",
+        "[Muse] DFlash-2 steps=60 guessed=429 kept=195 prefix=53,47,37,21,11,5,4,3,3,3,2,2,2,1,1 tree_steps=60 tree_branch_hits=15",
+        "[Muse] DFlash-2 steps=42 guessed=393 kept=213 prefix=40,33,28,22,18,14,11,9,8,8,7,5,4,3,3 tree_steps=42 tree_branch_hits=6",
+        "[Muse] DFlash-2 steps=95 guessed=692 kept=160 prefix=72,41,21,6,5,5,2,1,1,1,1,1,1,1,1 tree_steps=94 tree_branch_hits=31",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T09:55:03Z"
+    },
+    "df2_spd_off": {
+      "label": "df2_spd_off",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "e7d003bceb79ad0dd42a81d74d2d6e006da7e1c97a2365f49be0f4ded85ca19a",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "speed",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [
+        "B70_PREFILL_CHUNK=256",
+        "B70_MUSE_PREFILL_TEAM_KS=0",
+        "B70_MUSE_DF2_BF16_FAST=0",
+        "B70_MUSE_DF2_QKV3=0",
+        "B70_MUSE_DF2_TOPK_USM=0"
+      ],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=15 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=speed topk=0 delta=0.00",
+      "load_s": 11.553,
+      "vram_gib": 16.19,
+      "decode_mean_tok_s": 140.362,
+      "first100_mean_tok_s": 187.132,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 119.11,
+          "prefill_tok_s": 1578.373,
+          "decode_ms": 1866.1,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 137.185,
+          "first100_ms": 693.855,
+          "first100_tok_s": 144.122,
+          "sha256": "04897607aa0f52d5f79f16c61c2890a206244479f372445336d8eb0a59b322af"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 95.39,
+          "prefill_tok_s": 2138.589,
+          "decode_ms": 1251.54,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 204.548,
+          "first100_ms": 311.271,
+          "first100_tok_s": 321.263,
+          "sha256": "7d6e68c9150abd3d600f3e6bd61b18dfd35473dd2d3e630eae65bf94aafe668f"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 93.35,
+          "prefill_tok_s": 1928.227,
+          "decode_ms": 3226.1,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 79.353,
+          "first100_ms": 1041.559,
+          "first100_tok_s": 96.01,
+          "sha256": "57ad2b90a0d61cbd3da34a279f845a9bf7bf169beabd619ff597f9f66eeae10d"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 907.03,
+          "prefill_tok_s": 2257.919,
+          "decode_ms": 40.76,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 98.135,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 1887.48,
+          "prefill_tok_s": 2170.089,
+          "decode_ms": 41.38,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 96.665,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=speed topk=0 delta=0.00 mtp=0 spec=dflash2(k=15) | VRAM=16.19 GiB | 10.46s",
+        "[Muse] DFlash-2 steps=45 guessed=654 kept=210 prefix=43,39,28,22,18,14,10,9,7,6,5,3,2,2,2 tree_steps=45 tree_branch_hits=20",
+        "[Muse] DFlash-2 steps=32 guessed=470 kept=223 prefix=31,27,22,19,18,17,14,12,11,10,9,9,9,8,7 tree_steps=32 tree_branch_hits=8",
+        "[Muse] DFlash-2 steps=83 guessed=1194 kept=172 prefix=67,40,22,14,8,6,4,3,2,1,1,1,1,1,1 tree_steps=83 tree_branch_hits=30",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T09:53:11Z"
+    },
+    "df2_spd_on": {
+      "label": "df2_spd_on",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "e7d003bceb79ad0dd42a81d74d2d6e006da7e1c97a2365f49be0f4ded85ca19a",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "speed",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": false,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=15 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=speed topk=0 delta=0.00",
+      "load_s": 11.687,
+      "vram_gib": 16.19,
+      "decode_mean_tok_s": 151.445,
+      "first100_mean_tok_s": 190.573,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 112.78,
+          "prefill_tok_s": 1666.962,
+          "decode_ms": 1783.51,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 143.537,
+          "first100_ms": 690.673,
+          "first100_tok_s": 144.786,
+          "sha256": "ee7c589d3a71b275de84e966eb4882bf2741740803dc3e0817d9fef1bab9d472"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 88.11,
+          "prefill_tok_s": 2315.288,
+          "decode_ms": 1127.66,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 227.019,
+          "first100_ms": 309.907,
+          "first100_tok_s": 322.678,
+          "sha256": "7ceca87da58daf5e0e9464f21d6df3b9743c79da274e2a6cfafd1e3779ac551b"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 86.18,
+          "prefill_tok_s": 2088.652,
+          "decode_ms": 3055.66,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 83.779,
+          "first100_ms": 959.177,
+          "first100_tok_s": 104.256,
+          "sha256": "50bd07f44988095e6d2c4bbde27b212018556b03a8d548e3af623f83a02e6bc0"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 756.42,
+          "prefill_tok_s": 2707.491,
+          "decode_ms": 40.12,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 99.701,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 1601.09,
+          "prefill_tok_s": 2558.257,
+          "decode_ms": 43.29,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 92.4,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "dce712e838507d177b5eb5f137f62538a1c004e76962126cb63afafcbc155173"
+        }
+      },
+      "df2_tail": [
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=speed topk=0 delta=0.00 mtp=0 spec=dflash2(k=15) | VRAM=16.19 GiB | 10.61s",
+        "[Muse] DFlash-2 steps=44 guessed=657 kept=211 prefix=40,38,27,23,18,13,9,9,9,8,6,5,2,2,2 tree_steps=44 tree_branch_hits=16",
+        "[Muse] DFlash-2 steps=29 guessed=423 kept=226 prefix=28,25,24,21,19,16,14,12,12,11,10,10,9,8,7 tree_steps=29 tree_branch_hits=7",
+        "[Muse] DFlash-2 steps=79 guessed=1145 kept=176 prefix=63,38,27,15,10,8,5,2,2,1,1,1,1,1,1 tree_steps=79 tree_branch_hits=27",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0"
+      ],
+      "prof_tail": [],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T09:53:33Z"
+    },
+    "prof_spd_g64": {
+      "label": "prof_spd_g64",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "e7d003bceb79ad0dd42a81d74d2d6e006da7e1c97a2365f49be0f4ded85ca19a",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "speed",
+      "ctx": 8192,
+      "gen": 64,
+      "prof": true,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=15 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=speed topk=0 delta=0.00",
+      "load_s": 11.671,
+      "vram_gib": 16.19,
+      "decode_mean_tok_s": 166.463,
+      "first100_mean_tok_s": null,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 118.85,
+          "prefill_tok_s": 1581.826,
+          "decode_ms": 384.47,
+          "n": 64,
+          "eos": false,
+          "decode_tok_s": 166.463,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "504a32c7122491f59ee8b71a912aa5b33bdf2ef084f33e9e2cff16c2d2631b0c"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 768.79,
+          "prefill_tok_s": 2663.926,
+          "decode_ms": 46.72,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 85.616,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        }
+      },
+      "df2_tail": [
+        "[Muse] DFlash-2: 5 blocks, window=2048, Q4_K=uniform (verified), VNNI=36",
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=speed topk=0 delta=0.00 mtp=0 spec=dflash2(k=15) | VRAM=16.19 GiB | 10.58s",
+        "[Muse] DFlash-2 steps=7 guessed=72 kept=56 prefix=6,5,5,4,4,4,4,4,4,4,3,3,2,2,2 tree_steps=7 tree_branch_hits=1",
+        "[B70_PROF:muse_decode:host] df2_host_ddtree              0.008     0.001      1.0      7.78",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[B70_PROF:muse_decode:host] df2_host_ddtree              0.001     0.000      1.0      1.30"
+      ],
+      "prof_tail": [
+        "[B70_PROF:muse_decode] df2_topk                     0.041     0.014   0.10%      1.0     40.62       0.0",
+        "[B70_PROF:muse_decode] pick                         0.029     0.010   0.07%      1.0     28.86       0.0",
+        "[B70_PROF:muse_decode] df2_lattice                  0.023     0.008   0.06%      1.0     23.23       0.0",
+        "[B70_PROF:muse_decode] head_norm                    0.016     0.005   0.04%      1.0     16.15       0.0",
+        "[B70_PROF:muse_decode] attn_norm                    0.016     0.005   0.04%      1.0     15.83       0.0",
+        "[B70_PROF:muse_decode] df2_selector                 0.013     0.004   0.03%      1.0     13.23       0.0",
+        "[B70_PROF:muse_decode] embed                        0.011     0.004   0.03%      2.0      5.36       0.0",
+        "[B70_PROF:muse_decode] df2_tap                      0.005     0.002   0.01%      5.0      1.04       0.0",
+        "[B70_PROF:muse_decode:host] host_bucket                ms/step    ms/tok call/stp   us/call",
+        "[B70_PROF:muse_decode:host] df2_host_submit              3.457     1.152      1.0   3456.72",
+        "[B70_PROF:muse_decode:host] df2_host_wait                1.875     0.625      1.0   1875.34",
+        "[B70_PROF:muse_decode:host] df2_host_ddtree              0.001     0.000      1.0      1.30",
+        "[B70_PROF:muse_decode:gaps] Top GPU idle gaps between consecutive events:",
+        "[B70_PROF:muse_decode:gaps]   df2_draft -> embed                              0.215 ms/step (  1.0/step,  214.69 us avg)",
+        "[B70_PROF:muse_decode:gaps]   attention -> attn_gate                          0.171 ms/step ( 52.0/step,    3.28 us avg)",
+        "[B70_PROF:muse_decode:gaps]   pick -> df2_commit                              0.046 ms/step (  1.0/step,   46.25 us avg)",
+        "[B70_PROF:muse_decode:gaps]   embed -> embed                                  0.020 ms/step (  1.0/step,   19.79 us avg)",
+        "[B70_PROF:muse_decode:gaps]   qkv_gate -> qkv_gate                            0.019 ms/step (  1.0/step,   18.54 us avg)",
+        "[B70_PROF:muse_decode:gaps]   wo -> wo                                        0.015 ms/step (  2.0/step,    7.55 us avg)",
+        "[B70_PROF:muse_decode:gaps]   embed -> attn_norm                              0.014 ms/step (  1.0/step,   14.27 us avg)",
+        "[B70_PROF:muse_decode:gaps]   gate_up -> gate_up                              0.007 ms/step (  1.0/step,    6.67 us avg)",
+        "[B70_PROF:muse_decode:gaps]   attn_norm -> qkv_gate                           0.005 ms/step (  1.0/step,    5.00 us avg)",
+        "[B70_PROF:muse_decode:gaps]   gate_up -> down                                 0.002 ms/step (  4.0/step,    0.52 us avg)",
+        "[B70_PROF:muse_decode:gaps]   qkv_gate -> qk_norm_rope_kv                     0.002 ms/step (  4.0/step,    0.52 us avg)",
+        "[B70_PROF:muse_decode:gaps]   down -> post_norm_add                           0.002 ms/step (  3.0/step,    0.52 us avg)"
+      ],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T09:53:47Z"
+    },
+    "prof_spd_g256": {
+      "label": "prof_spd_g256",
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "engine_sha256": "e7d003bceb79ad0dd42a81d74d2d6e006da7e1c97a2365f49be0f4ded85ca19a",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "spec": 0,
+      "mode": "speed",
+      "ctx": 8192,
+      "gen": 256,
+      "prof": true,
+      "env_overrides": [],
+      "ready": "@@READY arch=muse-glimmer ctx=8192 kv=f16 vocab=202048 eos=200001 tp=1 slots=1 mtp=15 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=speed topk=0 delta=0.00",
+      "load_s": 11.577,
+      "vram_gib": 16.19,
+      "decode_mean_tok_s": 124.151,
+      "first100_mean_tok_s": 126.34,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 119.79,
+          "prefill_tok_s": 1569.413,
+          "decode_ms": 2062.0,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 124.151,
+          "first100_ms": 791.515,
+          "first100_tok_s": 126.34,
+          "sha256": "ee7c589d3a71b275de84e966eb4882bf2741740803dc3e0817d9fef1bab9d472"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 767.62,
+          "prefill_tok_s": 2667.987,
+          "decode_ms": 46.54,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 85.948,
+          "first100_ms": null,
+          "first100_tok_s": null,
+          "sha256": "60aa11d8cd43b34837fa35f836429c3f57cfded1e57cd638b18ec7f0899e3ec9"
+        }
+      },
+      "df2_tail": [
+        "[Muse] DFlash-2: 5 blocks, window=2048, Q4_K=uniform (verified), VNNI=36",
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=speed topk=0 delta=0.00 mtp=0 spec=dflash2(k=15) | VRAM=16.19 GiB | 10.50s",
+        "[Muse] DFlash-2 steps=44 guessed=657 kept=211 prefix=40,38,27,23,18,13,9,9,9,8,6,5,2,2,2 tree_steps=44 tree_branch_hits=16",
+        "[B70_PROF:muse_decode:host] df2_host_ddtree              0.008     0.001      1.0      7.86",
+        "[Muse] DFlash-2 steps=1 guessed=2 kept=2 prefix=1,1,0,0,0,0,0,0,0,0,0,0,0,0,0 tree_steps=1 tree_branch_hits=0",
+        "[B70_PROF:muse_decode:host] df2_host_ddtree              0.001     0.000      1.0      1.30"
+      ],
+      "prof_tail": [
+        "[B70_PROF:muse_decode] df2_topk                     0.041     0.014   0.10%      1.0     40.52       0.0",
+        "[B70_PROF:muse_decode] pick                         0.029     0.010   0.07%      1.0     28.54       0.0",
+        "[B70_PROF:muse_decode] df2_lattice                  0.024     0.008   0.06%      1.0     23.75       0.0",
+        "[B70_PROF:muse_decode] head_norm                    0.016     0.005   0.04%      1.0     16.15       0.0",
+        "[B70_PROF:muse_decode] attn_norm                    0.016     0.005   0.04%      1.0     16.15       0.0",
+        "[B70_PROF:muse_decode] df2_selector                 0.014     0.005   0.03%      1.0     13.54       0.0",
+        "[B70_PROF:muse_decode] embed                        0.011     0.004   0.03%      2.0      5.42       0.0",
+        "[B70_PROF:muse_decode] df2_tap                      0.005     0.002   0.01%      5.0      1.04       0.0",
+        "[B70_PROF:muse_decode:host] host_bucket                ms/step    ms/tok call/stp   us/call",
+        "[B70_PROF:muse_decode:host] df2_host_submit              3.433     1.144      1.0   3432.66",
+        "[B70_PROF:muse_decode:host] df2_host_wait                1.859     0.620      1.0   1859.42",
+        "[B70_PROF:muse_decode:host] df2_host_ddtree              0.001     0.000      1.0      1.30",
+        "[B70_PROF:muse_decode:gaps] Top GPU idle gaps between consecutive events:",
+        "[B70_PROF:muse_decode:gaps]   df2_draft -> embed                              0.216 ms/step (  1.0/step,  215.83 us avg)",
+        "[B70_PROF:muse_decode:gaps]   attention -> attn_gate                          0.152 ms/step ( 52.0/step,    2.93 us avg)",
+        "[B70_PROF:muse_decode:gaps]   pick -> df2_commit                              0.047 ms/step (  1.0/step,   46.98 us avg)",
+        "[B70_PROF:muse_decode:gaps]   qkv_gate -> qkv_gate                            0.030 ms/step (  1.0/step,   29.69 us avg)",
+        "[B70_PROF:muse_decode:gaps]   embed -> embed                                  0.019 ms/step (  1.0/step,   19.48 us avg)",
+        "[B70_PROF:muse_decode:gaps]   wo -> wo                                        0.019 ms/step (  2.0/step,    9.64 us avg)",
+        "[B70_PROF:muse_decode:gaps]   embed -> attn_norm                              0.014 ms/step (  1.0/step,   14.37 us avg)",
+        "[B70_PROF:muse_decode:gaps]   gate_up -> gate_up                              0.006 ms/step (  1.0/step,    6.25 us avg)",
+        "[B70_PROF:muse_decode:gaps]   down -> post_norm_add                           0.005 ms/step ( 10.0/step,    0.52 us avg)",
+        "[B70_PROF:muse_decode:gaps]   attn_norm -> qkv_gate                           0.005 ms/step (  1.0/step,    4.58 us avg)",
+        "[B70_PROF:muse_decode:gaps]   gate_up -> down                                 0.004 ms/step (  6.0/step,    0.71 us avg)",
+        "[B70_PROF:muse_decode:gaps]   qkv_gate -> qk_norm_rope_kv                     0.002 ms/step (  4.0/step,    0.52 us avg)"
+      ],
+      "total_new_gpu_faults": 0,
+      "timestamp_utc": "2026-12-25T09:54:03Z"
+    }
+  }
+}

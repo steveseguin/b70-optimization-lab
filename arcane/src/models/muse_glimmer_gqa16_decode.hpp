@@ -204,7 +204,8 @@ template <bool Q8_KV>
     int swa_window, const TreeDeviceMeta* meta, Schedule schedule, int force_splits = 0) {
     if (!detail::gqa_splitk_enabled() || !q.is_in_order() || !Q || !out || head_dim != 128 || M < 1 || M > df2::max_rows ||
         kv_pos < 0 || kv_pos > std::numeric_limits<int>::max() - 64 || swa_window < 0 || n_kv_heads < 1 || n_heads < 1 ||
-        n_heads > 1024 || (n_heads != 16 * n_kv_heads && n_heads != 8 * n_kv_heads))
+        n_heads > 1024 || n_kv_heads > n_heads || (n_heads % n_kv_heads) != 0 ||
+        ((n_heads / n_kv_heads) != 16 && (n_heads / n_kv_heads) != 8))
         return false;
     const auto aligned = [](const void* p, uintptr_t n) { return p && reinterpret_cast<uintptr_t>(p) % n == 0; };
     if (Q8_KV ? !aligned(k_q8, 8) || !aligned(v_q8, 8) || !aligned(k_sc, 2) || !aligned(v_sc, 2)
