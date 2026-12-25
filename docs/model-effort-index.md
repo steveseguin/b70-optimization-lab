@@ -7,9 +7,9 @@ work, host admission and protected paths. A completed campaign or rejected lever
 does not mean a model lane is finished; dated entries below describe recorded
 evidence, not a running service or an instruction to launch one.
 
-The lab has a four-B70 host with about 128 GiB host RAM and a two-B70 host
-with 15 GiB. Treat their topology and memory limits as different experimental
-identities; use [AGENTS.md](../AGENTS.md#host-facts) for host details.
+As of December 24, 2026, `steve-b70s` has one B70 and `steve-TURIND8-2L2T`
+has six according to the [host inventory](../AGENTS.md#host-facts).
+Keep earlier four-card and two-card measurements tied to their original hardware.
 
 ## Lane Entry Points And Evidence Status
 

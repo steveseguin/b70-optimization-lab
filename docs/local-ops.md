@@ -3,6 +3,16 @@
 This page records host-local operational pointers that are useful during driver,
 runtime, service, and benchmark work. It must never contain secret values.
 
+## Single B70 on steve-b70s (December 24, 2026)
+
+Use `b70 doctor` or `./cli/b70 doctor` to check the card and storage.
+For source builds, source `/opt/intel/oneapi/setvars.sh` in the working shell
+and check `sycl-ls`. This host reported one Level Zero GPU at index 0.
+The LTX stream procedures and four-card recovery commands below describe
+the old configuration. Do not use them to bring up the single card.
+On a fault, save evidence and halt new requests. Keep the memory exclusion,
+power settings and driver state unchanged.
+
 ## LTX stream operations
 
 The coordinator can make one packet swap or one halt recovery with the
@@ -113,8 +123,8 @@ nice -n 19 env OMP_NUM_THREADS=2 python3 -B -m unittest discover \
 The local sudo password file is outside this repo:
 
 ```text
-/home/steve/SUDOPASSWORD.txt      # four-card host
-/home/steve/SUDO_PASSWORD.txt     # two-card host
+/home/steve/SUDOPASSWORD.txt      # steve-b70s
+/home/steve/SUDO_PASSWORD.txt     # steve-TURIND8-2L2T
 ```
 
 The name differs by host; use whichever exists.
@@ -222,6 +232,12 @@ responsible for final decisions, edits, verification, and not disturbing active
 experiment processes.
 
 ## Local Model Storage
+
+On December 24, 2026, `steve-b70s` had one internal NVMe. Both
+`/mnt/fast-ai` and the home directory used the root filesystem.
+`/mnt/usb-models` and `/mnt/raid-models` were unmounted. Verify the
+destination with `findmnt -T` and check the actual model file before
+using older paths. Writing to an empty mount directory fills the root disk.
 
 ### October 6 consolidation admission
 

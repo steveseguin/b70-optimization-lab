@@ -5,8 +5,8 @@ models on Intel XPUs: recipes, patches, measurements and the history of what
 was tried. It covers several model lanes (Qwen, MiniMax, Gemma, LTX and future
 ones) and is worked on from two machines that both push to `main`:
 
-- the **two-card host** (`steve-TURIND8-2L2T`: two Arc Pro B70 until October 2026, **six since November 2026**, 15 GiB of RAM);
-- the **four-card host** (`steve-b70s`: four Arc Pro B70, 128 GiB of RAM).
+- the **six-card host** (`steve-TURIND8-2L2T`: two Arc Pro B70 until October 2026, **six since November 2026**, 15 GiB of RAM);
+- the **single-card host** (`steve-b70s`: one Arc Pro B70 as of December 24, 2026, previously four, 128 GiB installed RAM).
 
 A rule below applies to both hosts unless it names one. Reviewed and
 consolidated on 2026-10-03; older dated wording that this replaces is noted
@@ -19,7 +19,7 @@ where it matters.
 These rules override any older lane-specific card-count wording or ambiguous approval notes below.
 
 - **Pre-authorized without asking:**
-  - All healthy GPUs on the host: **cards 0–5** on `steve-TURIND8-2L2T` (all six B70s) and **cards 0–3** on `steve-b70s` (all four B70s).
+  - All healthy GPUs on the host: **cards 0–5** on `steve-TURIND8-2L2T` (all six B70s) and **card 0** on `steve-b70s` (one B70).
   - Single-card, parallel single-card, and multi-card split/shared-cache/TP runs, host-staged transfers, and long-context needles (including 1M+).
   - Building and installing local binaries, running gates/benchmarks, starting/stopping local test jobs, and committing/pushing to lab repositories.
   - Implementing and testing any lossless / bit-exact kernel, scheduler, or runtime optimization.
@@ -79,7 +79,7 @@ around it.
   setting, including changing one back as a cleanup.
 - **No automatic reboot or driver reset.** A reboot always needs the owner's
   explicit authorization. The evidence-first recovery sequence, including
-  when a driver reload is appropriate on the four-card host, is in
+  the historical four-card recovery notes, is in
   `docs/local-ops.md`. Never clear a device coredump before copying it out.
 - **Host memory, swap and page-cache settings change only with the owner's
   approval**, and each change is recorded in `CURRENT.md`. No swap toggles,
@@ -420,15 +420,18 @@ settled in an evening. These are binding for every lane on both hosts.
 
 ## Host Facts
 
-Things that differ between the two machines. Check `hostname` first.
+Check `hostname`, `b70 doctor` and the runtime device list before choosing a recipe.
+Older notes call `steve-TURIND8-2L2T` the two-card host and `steve-b70s`
+the four-card host. On `steve-b70s`, use single-card recipes with one rank.
+The old SC117 LAN service, LTX splits and four-card probes assume the former layout.
 
-| | Two-card host | Four-card host |
+| | Six-card host | Single-card host |
 | --- | --- | --- |
 | Hostname | `steve-TURIND8-2L2T` | `steve-b70s` |
-| Cards | six B70 since November 2026 (`0000:03`, `23`, `43`, `83`, `a3`, `e3:00.0`); two before (`03`, `e3`) | four B70 |
+| Cards | six B70 since November 2026 (`0000:03`, `23`, `43`, `83`, `a3`, `e3:00.0`); two before (`03`, `e3`) | one 32 GiB B70 at `0000:43:00.0` on December 24, 2026 |
 | Host memory | 15 GiB, ECC, error counters work. Card memory must never spill into it: one SYCL context per card, check free card memory before loading (`experiments/own-xpu-runtime/notes/2026-11-09-dsv41-device-load-host-memory.md`) | 128 GiB, **no ECC**, one module has a bad chip (see the stability guide) |
 | Sudo password file | `/home/steve/SUDO_PASSWORD.txt` | `/home/steve/SUDOPASSWORD.txt` (as `docs/local-ops.md` records it; check which exists) |
-| Active lanes | Inkling-2-Mini one-card engine (`experiments/own-xpu-runtime/inkling2`, cards 0-5, since 2026-11-22; the DeepSeek V4.1 LAN server is paused for it), DeepSeek V4.1 own engine (six cards), Qwen3.8 27B FP8, MiniMax-H3 | LTX 2.5, Flash-Next |
+| Active lanes | Inkling-2-Mini one-card engine (`experiments/own-xpu-runtime/inkling2`, cards 0-5, since 2026-11-22; the DeepSeek V4.1 LAN server is paused for it), DeepSeek V4.1 own engine (six cards), Qwen3.8 27B FP8, MiniMax-H3 | Single-card Arcane checks. Earlier LTX 2.5 and Flash-Next work is historical. |
 
 Owner-approved host settings on the two-card host, as of 2026-10-03:
 `vm.swappiness=1` (`/etc/sysctl.d/90-b70-swappiness.conf`); `earlyoom` as a
@@ -438,7 +441,7 @@ upgrades switched off (`/etc/apt/apt.conf.d/51b70-no-auto-kernel`); kernel
 host-memory-heavy job runs at a time, never beside a build container, and
 MiniMax-H3 GPU work goes only through
 `experiments/minimax-h3-b70/scripts/smoke_h3.sh` (its memory watchdog is not
-optional). The four-card host's approved workarounds (offlined memory blocks,
+optional). The `steve-b70s` host's approved workarounds (offlined memory blocks,
 the deepest CPU idle state disabled) are in
 `docs/host-stability-and-fault-diagnosis.md`.
 
