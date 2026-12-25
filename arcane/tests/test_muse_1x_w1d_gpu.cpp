@@ -415,8 +415,8 @@ struct TeamRunner {
                 clear(M);
                 run(mode, M, 0, M, i8::Team::balanced);
                 const auto bal = result(M);
-                const bool pair_ok = !c.gate_up && (c.n[0] % 32 == 0) && (c.n[1] % 32 == 0) && (c.n[2] % 32 == 0) && (c.n[3] % 32 == 0);
-                const bool uses_k2 = pair_ok && (mode == Mode::p256 ? c.K >= 6656 : c.K >= 16384);
+                const bool pair_ok = !c.gate_up && std::all_of(c.n.begin(), c.n.end(), [](int n) { return n % 32 == 0; });
+                const bool uses_k2 = pair_ok && (mode == Mode::p256 && c.K >= 6656);
                 check(guard_ok(q, y.as<float>() + size_t(M) * width), at + " Team::balanced writes past its output");
                 if (uses_k2) {
                     const Err eb = error(bal, M);
@@ -467,10 +467,10 @@ struct TeamRunner {
                     }
                 q.wait_and_throw();
                 const auto us = abba(q, flush, rounds, arms);
-                const bool pair_ok = (c.n[0] % 32 == 0) && (c.n[1] % 32 == 0) && (c.n[2] % 32 == 0) && (c.n[3] % 32 == 0);
+                const bool pair_ok = !c.gate_up && std::all_of(c.n.begin(), c.n.end(), [](int n) { return n % 32 == 0; });
                 const std::string gname = c.gate_up ? "team " + std::to_string(M)
                     : mode == Mode::p256 ? (pair_ok ? (c.K >= 6656 ? "pair32-k2 x 256" : "pair32 x 256") : "nc16 x 256")
-                    : (pair_ok && c.K >= 16384 ? "pair32-k2 x 256" : "nc16 x 256");
+                    : (pair_ok && c.K >= 16384 ? "pair32 x 256" : "nc16 x 256");
                 report(std::string(c.name) + " " + i8::mode_name(mode) + " M=" + std::to_string(M), arms, us, double(w.bytes) * 1e-9,
                        2e-9 * M * c.K * width * (c.gate_up ? 2 : 1), gname);
             }

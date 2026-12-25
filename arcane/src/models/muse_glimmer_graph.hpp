@@ -26,6 +26,7 @@
 #include "muse_glimmer_fa2_128.hpp"
 #include "muse_glimmer_fused.hpp"
 #include "muse_glimmer_gqa16_decode.hpp"
+#include "muse_glimmer_norm_fast.hpp"
 #include "muse_glimmer_vision.hpp"
 #endif
 #include "gemma4_swa_kv_ring.hpp"
@@ -335,6 +336,12 @@ class MuseGlimmerGraph final : public ModelGraph {
     // attention in every mode; Lossless keeps the split schedule of the kernels it replaces, and with it their bits.
     const bool fa2_128_ = muse::env_auto_switch("B70_MUSE_FA2_128");
     const bool gqa16_decode_ = muse::env_auto_switch("B70_MUSE_GQA16_DECODE");
+    // Wave-1E, auto | 1 | 0. POST_NORM_FAST: the residual add and the next norm in ESIMD, with the bits of the SIMT kernel, in
+    // every mode. The other two hand their result to the next int8 launch as its rounded rows, so they need one: Balanced and
+    // Speed only.
+    const bool post_norm_fast_ = muse::env_auto_switch("B70_MUSE_POST_NORM_FAST");
+    const bool post_norm_quant_ = muse::env_auto_switch("B70_MUSE_POST_NORM_QUANT");
+    const bool attn_gate_quant_ = muse::env_auto_switch("B70_MUSE_ATTN_GATE_QUANT");
 #else
     static constexpr bool vnni_repack_ = false;
 #endif
@@ -1656,6 +1663,66 @@ private:
     static constexpr int prefill_rows() { return muse::kPrefillBf16; }
 #endif
 
+#ifndef B70_XE_LPG
+    // The two int8 launches of a layer that read a.norm. `ready` asks whether the launch would be accepted with the rounded
+    // rows of a.norm already in the scratch; only then may a kernel leave them there instead of a.norm.
+    static bool qkv_vnni(const Layer& w) {
+        return w.wq.vnni_packed && w.wk.vnni_packed && w.wv.vnni_packed && w.gate.vnni_packed;
+    }
+    bool gate_up_int8(const Layer& w, int r) const {
+        const int F = ranks_[r].layout.ff_local;
+        return fused_env() && w.ff_gate.vnni_packed && w.up.vnni_packed && w.ff_gate.N == F && w.up.N == F;
+    }
+    // ok(scratch, bytes, mode): the check of the launcher that will read the rows of K values.
+    template<class Ok>
+    bool int8_ready(int r, int K, int M, Ok ok) {
+        if (!fused_env() || !int8_rows(M) || K > bf16x2_max_k_) return false;
+        const auto& s = bf16x2_scratch(devs_[r].q, K);
+        return ok(s.prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), int8_.mode(quality_.mode));
+    }
+    bool qkv_ready(int r, const Layer& w, int M) {
+        auto& a = ranks_[r];
+        return qkv_vnni(w) && int8_ready(r, cfg_.n_embd, M, [&](const void* act, size_t cap, muse::i8fast::Mode mode) {
+            return muse::i8fast::project4_ok({w.wq.ptr, w.wk.ptr, w.wv.ptr, w.gate.ptr}, a.norm, act, cap, {a.q, a.k, a.v, a.gate},
+                                             {w.wq.N, w.wk.N, w.wv.N, w.gate.N}, cfg_.n_embd, M, mode, true, 0);
+        });
+    }
+    bool gate_up_ready(int r, const Layer& w, const float* ff_gate, int M) {
+        return gate_up_int8(w, r) && int8_ready(r, cfg_.n_embd, M, [&](const void* act, size_t cap, muse::i8fast::Mode mode) {
+            return muse::i8fast::gate_up_ok(w.ff_gate.ptr, w.up.ptr, ranks_[r].norm, act, cap, ff_gate, w.ff_gate.N,
+                                            cfg_.n_embd, M, mode, true, 0);
+        });
+    }
+    // The launch behind such a kernel. Its float input is stale, so there is no other path to fall back to.
+    static void need_records(bool have, bool same) {
+        if (have && !same) throw std::logic_error("Muse: the rounded rows of the last kernel were lost");
+    }
+#endif
+
+    // a.x += rms(a.norm) * post_norm, then the RMSNorm of a.x. True: the norm is only in the int8 scratch, as the rounded rows
+    // that the next launch reads, and a.norm is stale. That needs `ready`, the answer of qkv_ready or gate_up_ready.
+    bool post_add_norm(int r, const float* post_norm, const float* weight, int M, [[maybe_unused]] bool ready) {
+        auto& queue = devs_[r].q;
+        auto& a = ranks_[r];
+        const int E = cfg_.n_embd;
+#ifndef B70_XE_LPG
+        const muse::normfast::PostNorm args{a.x, a.norm, post_norm, muse::kPostNormEps, weight, M, E, cfg_.rms_eps};
+        if (ready) {
+            auto& s = bf16x2_scratch(queue, E);
+            const muse::i8fast::Mode mode = int8_.mode(quality_.mode);
+            if (muse::normfast::try_post_norm_quant(queue, args, s.prefill_packed,
+                                                    muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), mode)) {
+                s.use.int8 = {a.norm, M, E, mode};
+                return true;
+            }
+        }
+        if (post_norm_fast_ && muse::normfast::try_post_norm(queue, args, a.norm)) return false;
+#endif
+        prof_emit(muse::launch_post_add_rmsnorm(queue, a.x, a.norm, post_norm, muse::kPostNormEps, weight, a.norm, M, E,
+                                                cfg_.rms_eps));
+        return false;
+    }
+
     void project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M,
                  [[maybe_unused]] bool same_input = false) {
 #ifndef B70_XE_LPG
@@ -1720,8 +1787,9 @@ private:
     }
 
     // normed: the previous layer already wrote this layer's attention norm.
+    // records: it wrote it as rounded rows into the int8 scratch, not to a.norm. That is the result of the previous call.
     // next: the following layer, whose attention norm this layer may write.
-    void layer(int r, const Layer& w, int M, int ring_pos, bool normed, const Layer* next,
+    [[nodiscard]] bool layer(int r, const Layer& w, int M, int ring_pos, bool normed, [[maybe_unused]] bool records, const Layer* next,
                [[maybe_unused]] const muse::TreeDeviceMeta* meta) {
         auto& queue = devs_[r].q;
         auto& a = ranks_[r];
@@ -1748,10 +1816,12 @@ private:
         prof.next("qkv_gate", w.wq.nbytes + w.wk.nbytes + w.wv.nbytes + w.gate.nbytes);
 #ifndef B70_XE_LPG
         const bool int8_qkv = all_vnni && fused_env() &&
-            int8_launch(queue, a.norm, E, M, false, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
+            int8_launch(queue, a.norm, E, M, records, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
+                need_records(records, same);
                 return muse::i8fast::try_project4(queue, {w.wq.ptr, w.wk.ptr, w.wv.ptr, w.gate.ptr}, a.norm, act, cap,
                     {a.q, a.k, a.v, a.gate}, {w.wq.N, w.wk.N, w.wv.N, w.gate.N}, E, M, mode, same, 0, int8_.team);
             });
+        need_records(records, int8_qkv);
 #else
         constexpr bool int8_qkv = false;
 #endif
@@ -1911,7 +1981,19 @@ private:
         if (quality_.q8_kv) attend.template operator()<true>();
         else attend.template operator()<false>();
         prof.next("attn_gate");
-        launch_mul_sigmoid_gate(queue, attn, a.gate, size_t(M) * h.q_dim_loc);
+#ifndef B70_XE_LPG
+        // On one card only wo reads the gated values, and its int8 launch only as rounded rows: attn keeps the ungated ones.
+        bool gated_records = false;
+        if (attn_gate_quant_ && muse::i8fast::gate_quant_pays(M) && !gather_ && w.wo.vnni_packed && w.wo.K == h.q_dim_loc)
+            gated_records = int8_ready(r, w.wo.K, M, [&](void* act, size_t cap, muse::i8fast::Mode mode) {
+                if (!muse::i8fast::project_ok(w.wo.ptr, attn, act, cap, a.norm, w.wo.N, w.wo.K, M, mode, true, 0) ||
+                    !muse::i8fast::try_attn_gate_quant(queue, attn, a.gate, act, cap, M, w.wo.K, mode)) return false;
+                bf16x2_scratch(queue, w.wo.K).use.int8 = {attn, M, w.wo.K, mode};
+                return true;
+            });
+        if (!gated_records)
+#endif
+            launch_mul_sigmoid_gate(queue, attn, a.gate, size_t(M) * h.q_dim_loc);
         prof.next("wo", megatron_tp ? w.wo_kshard.nbytes : w.wo.nbytes);
         if (megatron_tp) {
             const bool bf16_tp = tp_bf16_active();
@@ -1922,29 +2004,42 @@ private:
             gather_->gather(r, queue, *q_columns_, a.full, M, bf16_tp);
             project(queue, w.wo, a.full, gather_->partial(r), M);
             gather_->gather(r, queue, *out_columns_, a.norm, M, bf16_tp);
+#ifndef B70_XE_LPG
+        } else if (gated_records) {
+            need_records(true, int8_launch(queue, attn, w.wo.K, M, true, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
+                need_records(true, same);
+                return muse::i8fast::try_project(queue, w.wo.ptr, attn, act, cap, a.norm, w.wo.N, w.wo.K, M, mode, same, 0, int8_.team);
+            }));
+#endif
         } else {
             project(queue, w.wo, attn, a.norm, M);
         }
+        float* ff_gate = (gather_ && !megatron_tp) ? gather_->partial(r) : a.ff_gate;
         prof.next("post_norm_add");
+        [[maybe_unused]] bool ff_records = false;
         if (fused) {
-            prof_emit(muse::launch_post_add_rmsnorm(queue, a.x, a.norm, w.post_attn_norm, muse::kPostNormEps,
-                                                    w.ffn_norm, a.norm, M, E, cfg_.rms_eps));
+#ifndef B70_XE_LPG
+            const bool ready = post_norm_quant_ && muse::i8fast::full_tiles(M) && gate_up_ready(r, w, ff_gate, M);
+#else
+            constexpr bool ready = false;
+#endif
+            ff_records = post_add_norm(r, w.post_attn_norm, w.ffn_norm, M, ready);
         } else {
             prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_attn_norm, nullptr,
                                                             M, E, muse::kPostNormEps));
             launch_rmsnorm(queue, a.x, w.ffn_norm, a.norm, M, E, cfg_.rms_eps);
         }
-        float* ff_gate = (gather_ && !megatron_tp) ? gather_->partial(r) : a.ff_gate;
         const bool same_ff_layout = w.ff_gate.vnni_packed == w.up.vnni_packed;
         prof.next("gate_up", w.ff_gate.nbytes + w.up.nbytes);
 #ifndef B70_XE_LPG
         // Also for prompt chunks, where the BF16 path projects gate and up separately.
-        const bool int8_ff = fused_env() && w.ff_gate.vnni_packed && w.up.vnni_packed &&
-            w.ff_gate.N == a.layout.ff_local && w.up.N == a.layout.ff_local &&
-            int8_launch(queue, a.norm, E, M, false, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
+        const bool int8_ff = gate_up_int8(w, r) &&
+            int8_launch(queue, a.norm, E, M, ff_records, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
+                need_records(ff_records, same);
                 return muse::i8fast::try_gate_up_swiglu(queue, w.ff_gate.ptr, w.up.ptr, a.norm, act, cap, ff_gate,
                                                         w.ff_gate.N, E, M, mode, same);
             });
+        need_records(ff_records, int8_ff);
 #else
         constexpr bool int8_ff = false;
 #endif
@@ -1995,12 +2090,17 @@ private:
         }
         prof.next("post_norm_add");
         if (fused && next) {
-            prof_emit(muse::launch_post_add_rmsnorm(queue, a.x, a.norm, w.post_ffw_norm, muse::kPostNormEps,
-                                                    next->attn_norm, a.norm, M, E, cfg_.rms_eps));
-        } else {
-            prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_ffw_norm, nullptr,
-                                                            M, E, muse::kPostNormEps));
+            // Between here and the next layer only df2_tap and the test probe run, and they read a.x.
+#ifndef B70_XE_LPG
+            const bool ready = post_norm_quant_ && muse::i8fast::full_tiles(M) && qkv_ready(r, *next, M);
+#else
+            constexpr bool ready = false;
+#endif
+            return post_add_norm(r, w.post_ffw_norm, next->attn_norm, M, ready);
         }
+        prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_ffw_norm, nullptr,
+                                                        M, E, muse::kPostNormEps));
+        return false;
     }
 
     void forward(const int32_t* tokens, int M, int scores, int32_t* out, bool skip = false,
@@ -2085,6 +2185,7 @@ private:
 #ifdef ARCANE_MUSE_TEST_PROBE
             if (r == 0 && observe_) observe_(queue, a.x, pos_, M, 0);
 #endif
+            bool records = false;   // a.norm of the next layer is in the int8 scratch only
             for (int il = 0; il < cfg_.n_layers; ++il) {
                 if (!skip && assistant_ && (r == 0 || assistant_->split())) {
                     prof.next("df2_tap");
@@ -2092,7 +2193,7 @@ private:
                     prof.end();
                 }
                 const bool chain = fused_small();
-                layer(r, a.layers[il], M, ring_pos, chain && il > 0,
+                records = layer(r, a.layers[il], M, ring_pos, chain && il > 0, records,
                       chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr, meta);
 #ifdef ARCANE_MUSE_TEST_PROBE
                 if (r == 0 && observe_) observe_(queue, a.x, pos_, M, il + 1);
