@@ -11,6 +11,10 @@
 // slot shows up as overlapping buffers, and try_commit_wide then declines before it submits anything.
 //
 // SPMD without XMX: also for Xe-LPG. B70_DSV41_COMMIT_WIDE_FAST=0 restores the loop.
+//
+// Wave-29B: the copy of the new source-20 rows to the mirror ranks. The loop made three synchronous copies per slot; here
+// the owner packs the rows [n, 640], one exchange moves them, and every mirror scatters them (plan_source20_wide below).
+// B70_DSV41_MIRROR_WIDE_FAST=0 restores that loop.
 #ifndef B70_SHARED_HOST_ONLY
 #include "xe2_dsv41_wide_attn.hpp"
 
@@ -19,6 +23,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 namespace b70::dsv41_commit_fast {
@@ -232,6 +237,71 @@ template <class IdxK>
     if (pair) launch.template operator()<true>();
     else launch.template operator()<false>();
     return true;
+}
+
+// Wave-29B: the n rows that one step adds to the source-20 caches of its slots on one rank, in the order of the slots.
+struct Source20Plan {
+    sycl::half* rows[kSlots]{};
+    int n = 0;
+};
+
+// base[m]: the rows [max_rows, 640] of slot m on this rank; new_rows[m]: none or one row of it. False if the caches of two
+// active slots or a cache and packed [M, 640] overlap, or a row lies outside its cache: the caller then runs its loop.
+[[nodiscard]] inline bool plan_source20_wide(const sycl::queue& q, const std::array<sycl::half*, kSlots>& base, int max_rows,
+                                             const std::array<at::CommitRange, kSlots>& new_rows, int M,
+                                             const sycl::half* packed, size_t packed_bytes, Source20Plan& plan) {
+    constexpr size_t kBytes = size_t(kRow) * sizeof(sycl::half);
+    plan = {};
+    if (M < 2 || M > kSlots || !q.is_in_order() || max_rows < 1 || size_t(M) * kBytes > packed_bytes ||
+        reinterpret_cast<uintptr_t>(packed) % 64)
+        return false;
+    Ranges io;
+    io.add(packed, size_t(M) * kRow, sizeof(sycl::half), true);
+    for (int m = 0; m < M; ++m) {
+        const auto r = new_rows[size_t(m)];
+        if (r.num_rows == 0) continue;
+        sycl::half* const b = base[size_t(m)];
+        if (r.num_rows != 1 || r.first_row < 0 || r.first_row >= max_rows || reinterpret_cast<uintptr_t>(b) % 16) return false;
+        io.add(b, size_t(max_rows) * kRow, sizeof(sycl::half), true);
+        if (!io.ok) return false;
+        plan.rows[plan.n++] = b + size_t(r.first_row) * kRow;
+    }
+    return io.disjoint();
+}
+
+// Work-group j copies row j between its cache and packed + j * 640.
+template <bool Pack>
+struct Source20RowsKernel : Props {
+    using V = sycl::vec<uint32_t, 4>;
+    static constexpr int kItems = kRow * int(sizeof(sycl::half)) / int(sizeof(V));
+    static_assert(kItems * int(sizeof(V)) == kRow * int(sizeof(sycl::half)) && kItems % 16 == 0);
+    sycl::half* rows[kSlots];
+    sycl::half* packed;
+    void operator()(sycl::nd_item<1> it) const {
+        const int j = int(it.get_group(0)), l = int(it.get_local_linear_id());
+        constexpr size_t kBytes = sizeof(V), kElems = kBytes / sizeof(sycl::half);
+        const size_t off = size_t(l) * kElems;
+        sycl::half* const row = pick(rows, j) + off;
+        sycl::half* const p = packed + size_t(j) * kRow + off;
+        alignas(16) unsigned char buf[kBytes];
+        if constexpr (Pack) {
+            std::memcpy(buf, row, kBytes);
+            std::memcpy(p, buf, kBytes);
+        } else {
+            std::memcpy(buf, p, kBytes);
+            std::memcpy(row, buf, kBytes);
+        }
+    }
+};
+using PackSource20WideKernel = Source20RowsKernel<true>;
+using ScatterSource20WideKernel = Source20RowsKernel<false>;
+
+template <class Kernel>
+inline void launch_source20_rows(sycl::queue& q, const Source20Plan& plan, sycl::half* packed) {
+    if (!plan.n) return;
+    Kernel k{{}, {}, packed};
+    std::copy_n(plan.rows, kSlots, k.rows);
+    q.parallel_for(sycl::nd_range<1>{size_t(plan.n) * Kernel::kItems, size_t(Kernel::kItems)}, k);
 }
 
 } // namespace b70::dsv41_commit_fast

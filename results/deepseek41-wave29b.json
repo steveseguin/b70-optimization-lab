@@ -1,0 +1,750 @@
+{
+  "wave": "29B",
+  "date_utc": "2026-12-25",
+  "binary_sha256": "3e64d334fe2166e1327e1ad028cc6e3bb7560710841f96549769f34f8a41cd76",
+  "baseline_sha256": "7c36e325d2d197474ca5e577e744f41c66cfe571b4acd39584623bf6cfc16657",
+  "binary_size_mib": 228,
+  "tu_rebuilt": [
+    "mla_moe_tu.o"
+  ],
+  "tu_reused": "7/8",
+  "ze_info": {
+    "images": 62,
+    "kernels": 5341,
+    "kernels_delta": 3,
+    "spills": 6,
+    "priv": 21,
+    "tb": 33,
+    "new_or_changed": []
+  },
+  "vram_gib_single_ll": 165.98,
+  "vram_gib_single_bal": 166.21,
+  "vram_delta_bytes": 0,
+  "flags": {
+    "B70_DSV41_MIRROR_WIDE_FAST": 1,
+    "B70_DSV41_MLA_FUSE_RING": 1,
+    "B70_DSV41_Q8P_WK_V2": 0
+  },
+  "coherence_c20": "20/20",
+  "total_new_gpu_faults": 0,
+  "gate": {
+    "since": "2026-12-25 01:08:44",
+    "lossless_parity": {
+      "code": true,
+      "math": true,
+      "prose": true,
+      "P2048": true
+    },
+    "ll_0": {
+      "name": "ll_0",
+      "mode": "lossless",
+      "mwf": "0",
+      "mfr": "0",
+      "ep_prof": false,
+      "canon": {
+        "code": {
+          "prompt_tokens": 35,
+          "out_tokens": 192,
+          "fed_ms": 185.44,
+          "pf_tps": 188.74,
+          "gen_ms": 3016.38,
+          "gen_tps": 63.65,
+          "done": "@@DONE 192 3016.32"
+        },
+        "math": {
+          "prompt_tokens": 47,
+          "out_tokens": 192,
+          "fed_ms": 218.09,
+          "pf_tps": 215.51,
+          "gen_ms": 2227.93,
+          "gen_tps": 86.18,
+          "done": "@@DONE 192 2227.91"
+        },
+        "prose": {
+          "prompt_tokens": 28,
+          "out_tokens": 91,
+          "fed_ms": 158.24,
+          "pf_tps": 176.95,
+          "gen_ms": 1703.46,
+          "gen_tps": 53.42,
+          "done": "@@DONE 91 1703.38"
+        }
+      },
+      "prefill": {
+        "2048": {
+          "prompt_tokens": 2048,
+          "out_tokens": 8,
+          "fed_ms": 6150.6,
+          "pf_tps": 332.98,
+          "gen_ms": 122.27,
+          "gen_tps": 65.43,
+          "done": "@@DONE 8 122.22"
+        }
+      },
+      "canon_mean": 67.75,
+      "rc": 0,
+      "warn_lines": [],
+      "ready_lines": [
+        "[DeepSeek41] EP placement n=6 blocks=0-7|8-13|14-19|20-27|28-31|32-39 experts=64/64/64/64/64/64 dspark=22/22/21/21/21/21 embd=4 head=5 kv20=3 mirrors=4,5 | mode=identity path=ep6 embed_host=0 offload=0 ep_place_auto=0",
+        "[DeepSeek41] ready in 46.7 s: 6 cards, max_chunk=512 prefill_chunk=512 ctx=16384 kv=f16 row_invariant=1 parallel_load=1 ep_overlap=1 ep_pre_hf=1 ep_p2p=auto p2p_edges=30/30 packed_router=1 spec=dspark(k=5) | VRAM 165.98 GiB fused_hits=1 group_hits=1 uniform_cnt=1 fuse_k23=1 ep_direct=1 ep_par_pull=1 ep_large_direct=1 async_combine=1 gpu_route=0 draft_gpu_route=1 gpu_mbox=1 balanced_moe_dpas=1 iq1_lut=1 moe_m16=1 balanced_dense_dpas=1 balanced_dspark_dpas=1 balanced_mla_dpas=1(v5,pack=1) fast_restore_reset=1 fast_topk=1 balanced_q8p_pf=1 fast_q8p_pf=1 fast_kq_pf=1 fast_q5k_wg1=1 q5k_pf_v2=1 fast_q5k_dec=1(exact=0,dual_sh=1,dual_qkv=1,hf=1) dspark_q8p=0 dspark_fast_mk=1 ep_fp16_comb=1 fast_hc=1 fast_f32_gemm=1 moe_ksplit=0 moe_wgn16=1 moe_m16_all=1 moe_dec_ksplit=0 q5k_pf_v3=1 q5k_pf_v4=1 ll_strided_woa=1 dual_sh_pf=1 moe_w20w_pf=1 fuse_derope=1 topk_dpas=1 hc_fuse=1 mla_splitk=1 mla_h64=0 w21a_gu_nt2=0 ep_prepack=1 ep_early_sm=1 q5k_dual_sh_v4=1 rms_pack_fuse=1 f32_dpas=1 f32_dpas_slm=1 q5k_v5=1 ep_pf_peer_first=1 ep_vec4_comb=1 ep6_parallel_dispatch=0 ep_fused_hc_combine=1 hc_dpas_mix=1 ll_woa_1l=1 lossless_dual_shexp=1 mla_qtile=1 lossless_dual_qkv=1 lossless_q5k_mr=1 q5k_v6=1 q5k_dual_sh_v6=1 lossless_hits_mr=1 q5k_dual_qkv_v6=1 q5k_wqb_rope_v6=1 qkv_norm_rope_fuse=1 q6k_v6=1 q6k_dual_qkv_v6=1 q6k_wqb_rope_v6=1 lossless_q6k_mr=1 wide_attn_batch=1 unsloth_bal_m16=1 unsloth_bal_dec=1 lossless_q8_mr=1 cone_ramp256=1 causal_cone_pf=1 row_cone_pf=1 unsloth_bal_dec_v2=1 q8p_pf_fast=1 q8p_mla_pack=1 q6k_wo_hf=1 ll_mla_hg=1 ll_pf_slice=1 ll_q8_pf=1 ll_hits_mr_pf=1 ll_hits_mr_pf_hyb=1 dspark_fast_dense=1 ddtree=0(auto=1,max_conf=0.70,min_alt=0.20) bf16_dense_xmx=1 tier2_slice_par=1 q8p_int8_xmx=0 moe_int8_xmx=0 moe_iq2s_int8_xmx=0 q6k5k_int8_xmx=0 mla_fast=0 hc_fast=1 f32_fast=0 head_fast=1 moe_v2=0 woa_fuse=0 dense_v2=1 moe_v3=0 moe_v4=0 woab_v2=0 route_topk_fast=1 mla_wide_h64=0 engram_raw_mxfp8=1 topk_wide32=1 rope_cs_reuse=1 topk_dpas_batch=0 qa_norm_i8_fuse=0 topk_merge_wide=1 ep_place_auto=0 ep_preexport_i8=0 q6k5k_unit_stage=0 commit_wide_fast=1 hc_qkv_i8_fuse=0 mirror_wide_fast=0 q8p_wk_v2=0 mla_fuse_ring=0",
+        "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0],4 [0000:a3:00.0],5 [0000:e3:00.0] (TP=6) | ctx=16384 slots=1 kv=f16 mode=lossless wire=f32 mtp=0 spec=dspark(k=5) | VRAM=165.98 GiB | 47.27s"
+      ]
+    },
+    "ll_1": {
+      "name": "ll_1",
+      "mode": "lossless",
+      "mwf": "1",
+      "mfr": "1",
+      "ep_prof": false,
+      "canon": {
+        "code": {
+          "prompt_tokens": 35,
+          "out_tokens": 192,
+          "fed_ms": 186.0,
+          "pf_tps": 188.18,
+          "gen_ms": 3015.37,
+          "gen_tps": 63.67,
+          "done": "@@DONE 192 3015.35"
+        },
+        "math": {
+          "prompt_tokens": 47,
+          "out_tokens": 192,
+          "fed_ms": 217.95,
+          "pf_tps": 215.64,
+          "gen_ms": 2231.72,
+          "gen_tps": 86.03,
+          "done": "@@DONE 192 2231.69"
+        },
+        "prose": {
+          "prompt_tokens": 28,
+          "out_tokens": 91,
+          "fed_ms": 158.39,
+          "pf_tps": 176.78,
+          "gen_ms": 1705.21,
+          "gen_tps": 53.37,
+          "done": "@@DONE 91 1705.18"
+        }
+      },
+      "prefill": {
+        "2048": {
+          "prompt_tokens": 2048,
+          "out_tokens": 8,
+          "fed_ms": 6203.3,
+          "pf_tps": 330.15,
+          "gen_ms": 121.72,
+          "gen_tps": 65.72,
+          "done": "@@DONE 8 121.68"
+        }
+      },
+      "canon_mean": 67.69,
+      "rc": 0,
+      "warn_lines": [],
+      "ready_lines": [
+        "[DeepSeek41] EP placement n=6 blocks=0-7|8-13|14-19|20-27|28-31|32-39 experts=64/64/64/64/64/64 dspark=22/22/21/21/21/21 embd=4 head=5 kv20=3 mirrors=4,5 | mode=identity path=ep6 embed_host=0 offload=0 ep_place_auto=0",
+        "[DeepSeek41] ready in 47.0 s: 6 cards, max_chunk=512 prefill_chunk=512 ctx=16384 kv=f16 row_invariant=1 parallel_load=1 ep_overlap=1 ep_pre_hf=1 ep_p2p=auto p2p_edges=30/30 packed_router=1 spec=dspark(k=5) | VRAM 165.98 GiB fused_hits=1 group_hits=1 uniform_cnt=1 fuse_k23=1 ep_direct=1 ep_par_pull=1 ep_large_direct=1 async_combine=1 gpu_route=0 draft_gpu_route=1 gpu_mbox=1 balanced_moe_dpas=1 iq1_lut=1 moe_m16=1 balanced_dense_dpas=1 balanced_dspark_dpas=1 balanced_mla_dpas=1(v5,pack=1) fast_restore_reset=1 fast_topk=1 balanced_q8p_pf=1 fast_q8p_pf=1 fast_kq_pf=1 fast_q5k_wg1=1 q5k_pf_v2=1 fast_q5k_dec=1(exact=0,dual_sh=1,dual_qkv=1,hf=1) dspark_q8p=0 dspark_fast_mk=1 ep_fp16_comb=1 fast_hc=1 fast_f32_gemm=1 moe_ksplit=0 moe_wgn16=1 moe_m16_all=1 moe_dec_ksplit=0 q5k_pf_v3=1 q5k_pf_v4=1 ll_strided_woa=1 dual_sh_pf=1 moe_w20w_pf=1 fuse_derope=1 topk_dpas=1 hc_fuse=1 mla_splitk=1 mla_h64=0 w21a_gu_nt2=0 ep_prepack=1 ep_early_sm=1 q5k_dual_sh_v4=1 rms_pack_fuse=1 f32_dpas=1 f32_dpas_slm=1 q5k_v5=1 ep_pf_peer_first=1 ep_vec4_comb=1 ep6_parallel_dispatch=0 ep_fused_hc_combine=1 hc_dpas_mix=1 ll_woa_1l=1 lossless_dual_shexp=1 mla_qtile=1 lossless_dual_qkv=1 lossless_q5k_mr=1 q5k_v6=1 q5k_dual_sh_v6=1 lossless_hits_mr=1 q5k_dual_qkv_v6=1 q5k_wqb_rope_v6=1 qkv_norm_rope_fuse=1 q6k_v6=1 q6k_dual_qkv_v6=1 q6k_wqb_rope_v6=1 lossless_q6k_mr=1 wide_attn_batch=1 unsloth_bal_m16=1 unsloth_bal_dec=1 lossless_q8_mr=1 cone_ramp256=1 causal_cone_pf=1 row_cone_pf=1 unsloth_bal_dec_v2=1 q8p_pf_fast=1 q8p_mla_pack=1 q6k_wo_hf=1 ll_mla_hg=1 ll_pf_slice=1 ll_q8_pf=1 ll_hits_mr_pf=1 ll_hits_mr_pf_hyb=1 dspark_fast_dense=1 ddtree=0(auto=1,max_conf=0.70,min_alt=0.20) bf16_dense_xmx=1 tier2_slice_par=1 q8p_int8_xmx=0 moe_int8_xmx=0 moe_iq2s_int8_xmx=0 q6k5k_int8_xmx=0 mla_fast=0 hc_fast=1 f32_fast=0 head_fast=1 moe_v2=0 woa_fuse=0 dense_v2=1 moe_v3=0 moe_v4=0 woab_v2=0 route_topk_fast=1 mla_wide_h64=0 engram_raw_mxfp8=1 topk_wide32=1 rope_cs_reuse=1 topk_dpas_batch=0 qa_norm_i8_fuse=0 topk_merge_wide=1 ep_place_auto=0 ep_preexport_i8=0 q6k5k_unit_stage=0 commit_wide_fast=1 hc_qkv_i8_fuse=0 mirror_wide_fast=1 q8p_wk_v2=0 mla_fuse_ring=0",
+        "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0],4 [0000:a3:00.0],5 [0000:e3:00.0] (TP=6) | ctx=16384 slots=1 kv=f16 mode=lossless wire=f32 mtp=0 spec=dspark(k=5) | VRAM=165.98 GiB | 47.10s"
+      ]
+    },
+    "balanced_0ulp_parity": {
+      "code": true,
+      "math": true,
+      "prose": true,
+      "P2048": true,
+      "P4096": true,
+      "P8192": true
+    },
+    "bal_abba": {
+      "off_a": {
+        "name": "bal_off_a",
+        "mode": "balanced",
+        "mwf": "0",
+        "mfr": "0",
+        "ep_prof": false,
+        "canon": {
+          "code": {
+            "prompt_tokens": 35,
+            "out_tokens": 192,
+            "fed_ms": 179.91,
+            "pf_tps": 194.54,
+            "gen_ms": 2215.42,
+            "gen_tps": 86.67,
+            "done": "@@DONE 192 2215.39"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "out_tokens": 192,
+            "fed_ms": 62.92,
+            "pf_tps": 746.92,
+            "gen_ms": 1520.53,
+            "gen_tps": 126.27,
+            "done": "@@DONE 192 1520.50"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "out_tokens": 92,
+            "fed_ms": 66.28,
+            "pf_tps": 422.47,
+            "gen_ms": 1435.58,
+            "gen_tps": 64.09,
+            "done": "@@DONE 92 1435.56"
+          }
+        },
+        "prefill": {
+          "2048": {
+            "prompt_tokens": 2048,
+            "out_tokens": 8,
+            "fed_ms": 1159.44,
+            "pf_tps": 1766.37,
+            "gen_ms": 80.36,
+            "gen_tps": 99.55,
+            "done": "@@DONE 8 80.32"
+          },
+          "4096": {
+            "prompt_tokens": 4096,
+            "out_tokens": 8,
+            "fed_ms": 2138.29,
+            "pf_tps": 1915.55,
+            "gen_ms": 69.8,
+            "gen_tps": 114.61,
+            "done": "@@DONE 8 69.78"
+          },
+          "8192": {
+            "prompt_tokens": 8192,
+            "out_tokens": 8,
+            "fed_ms": 3708.99,
+            "pf_tps": 2208.69,
+            "gen_ms": 79.71,
+            "gen_tps": 100.36,
+            "done": "@@DONE 8 79.69"
+          }
+        },
+        "canon_mean": 92.34,
+        "rc": 0,
+        "warn_lines": [],
+        "ready_lines": [
+          "[DeepSeek41] EP placement n=6 blocks=0-7|8-13|14-19|20-27|28-31|32-39 experts=64/64/64/64/64/64 dspark=22/22/21/21/21/21 embd=4 head=5 kv20=3 mirrors=4,5 | mode=per-block path=ep6 embed_host=0 offload=0 ep_place_auto=1",
+          "[DeepSeek41] ready in 46.7 s: 6 cards, max_chunk=512 prefill_chunk=512 ctx=16384 kv=f16 row_invariant=1 parallel_load=1 ep_overlap=1 ep_pre_hf=1 ep_p2p=auto p2p_edges=30/30 packed_router=1 spec=dspark(k=5) | VRAM 166.21 GiB fused_hits=1 group_hits=1 uniform_cnt=1 fuse_k23=1 ep_direct=1 ep_par_pull=1 ep_large_direct=1 async_combine=1 gpu_route=0 draft_gpu_route=1 gpu_mbox=1 balanced_moe_dpas=1 iq1_lut=1 moe_m16=1 balanced_dense_dpas=1 balanced_dspark_dpas=1 balanced_mla_dpas=1(v5,pack=1) fast_restore_reset=1 fast_topk=1 balanced_q8p_pf=1 fast_q8p_pf=1 fast_kq_pf=1 fast_q5k_wg1=1 q5k_pf_v2=1 fast_q5k_dec=1(exact=0,dual_sh=1,dual_qkv=1,hf=1) dspark_q8p=0 dspark_fast_mk=1 ep_fp16_comb=1 fast_hc=1 fast_f32_gemm=1 moe_ksplit=0 moe_wgn16=1 moe_m16_all=1 moe_dec_ksplit=0 q5k_pf_v3=1 q5k_pf_v4=1 ll_strided_woa=1 dual_sh_pf=1 moe_w20w_pf=1 fuse_derope=1 topk_dpas=1 hc_fuse=1 mla_splitk=1 mla_h64=0 w21a_gu_nt2=0 ep_prepack=1 ep_early_sm=1 q5k_dual_sh_v4=1 rms_pack_fuse=1 f32_dpas=1 f32_dpas_slm=1 q5k_v5=1 ep_pf_peer_first=1 ep_vec4_comb=1 ep6_parallel_dispatch=0 ep_fused_hc_combine=1 hc_dpas_mix=1 ll_woa_1l=1 lossless_dual_shexp=1 mla_qtile=1 lossless_dual_qkv=1 lossless_q5k_mr=1 q5k_v6=1 q5k_dual_sh_v6=1 lossless_hits_mr=1 q5k_dual_qkv_v6=1 q5k_wqb_rope_v6=1 qkv_norm_rope_fuse=1 q6k_v6=1 q6k_dual_qkv_v6=1 q6k_wqb_rope_v6=1 lossless_q6k_mr=1 wide_attn_batch=1 unsloth_bal_m16=1 unsloth_bal_dec=1 lossless_q8_mr=1 cone_ramp256=1 causal_cone_pf=1 row_cone_pf=0 unsloth_bal_dec_v2=1 q8p_pf_fast=1 q8p_mla_pack=1 q6k_wo_hf=1 ll_mla_hg=1 ll_pf_slice=1 ll_q8_pf=1 ll_hits_mr_pf=1 ll_hits_mr_pf_hyb=1 dspark_fast_dense=1 ddtree=1(auto=1,max_conf=0.70,min_alt=0.20) bf16_dense_xmx=1 tier2_slice_par=1 q8p_int8_xmx=1 moe_int8_xmx=1 moe_iq2s_int8_xmx=1 q6k5k_int8_xmx=1 mla_fast=1 hc_fast=1 f32_fast=1 head_fast=1 moe_v2=1 woa_fuse=1 dense_v2=1 moe_v3=1 moe_v4=1 woab_v2=1 route_topk_fast=1 mla_wide_h64=1 engram_raw_mxfp8=1 topk_wide32=1 rope_cs_reuse=1 topk_dpas_batch=1 qa_norm_i8_fuse=1 topk_merge_wide=1 ep_place_auto=1 ep_preexport_i8=1 q6k5k_unit_stage=1 commit_wide_fast=1 hc_qkv_i8_fuse=1 mirror_wide_fast=0 q8p_wk_v2=0 mla_fuse_ring=0",
+          "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0],4 [0000:a3:00.0],5 [0000:e3:00.0] (TP=6) | ctx=16384 slots=1 kv=f16 mode=balanced wire=f32 mtp=0 spec=dspark(k=5) | VRAM=166.21 GiB | 46.84s"
+        ]
+      },
+      "on_b1": {
+        "name": "bal_on_b1",
+        "mode": "balanced",
+        "mwf": "1",
+        "mfr": "1",
+        "ep_prof": false,
+        "canon": {
+          "code": {
+            "prompt_tokens": 35,
+            "out_tokens": 192,
+            "fed_ms": 181.95,
+            "pf_tps": 192.36,
+            "gen_ms": 2208.82,
+            "gen_tps": 86.92,
+            "done": "@@DONE 192 2208.78"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "out_tokens": 192,
+            "fed_ms": 55.08,
+            "pf_tps": 853.34,
+            "gen_ms": 1507.14,
+            "gen_tps": 127.39,
+            "done": "@@DONE 192 1507.11"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "out_tokens": 92,
+            "fed_ms": 59.44,
+            "pf_tps": 471.07,
+            "gen_ms": 1436.76,
+            "gen_tps": 64.03,
+            "done": "@@DONE 92 1436.73"
+          }
+        },
+        "prefill": {
+          "2048": {
+            "prompt_tokens": 2048,
+            "out_tokens": 8,
+            "fed_ms": 1161.47,
+            "pf_tps": 1763.28,
+            "gen_ms": 75.61,
+            "gen_tps": 105.8,
+            "done": "@@DONE 8 75.57"
+          },
+          "4096": {
+            "prompt_tokens": 4096,
+            "out_tokens": 8,
+            "fed_ms": 2136.1,
+            "pf_tps": 1917.51,
+            "gen_ms": 66.52,
+            "gen_tps": 120.27,
+            "done": "@@DONE 8 66.48"
+          },
+          "8192": {
+            "prompt_tokens": 8192,
+            "out_tokens": 8,
+            "fed_ms": 3708.23,
+            "pf_tps": 2209.14,
+            "gen_ms": 79.72,
+            "gen_tps": 100.35,
+            "done": "@@DONE 8 79.68"
+          }
+        },
+        "canon_mean": 92.78,
+        "rc": 0,
+        "warn_lines": [],
+        "ready_lines": [
+          "[DeepSeek41] EP placement n=6 blocks=0-7|8-13|14-19|20-27|28-31|32-39 experts=64/64/64/64/64/64 dspark=22/22/21/21/21/21 embd=4 head=5 kv20=3 mirrors=4,5 | mode=per-block path=ep6 embed_host=0 offload=0 ep_place_auto=1",
+          "[DeepSeek41] ready in 45.3 s: 6 cards, max_chunk=512 prefill_chunk=512 ctx=16384 kv=f16 row_invariant=1 parallel_load=1 ep_overlap=1 ep_pre_hf=1 ep_p2p=auto p2p_edges=30/30 packed_router=1 spec=dspark(k=5) | VRAM 166.21 GiB fused_hits=1 group_hits=1 uniform_cnt=1 fuse_k23=1 ep_direct=1 ep_par_pull=1 ep_large_direct=1 async_combine=1 gpu_route=0 draft_gpu_route=1 gpu_mbox=1 balanced_moe_dpas=1 iq1_lut=1 moe_m16=1 balanced_dense_dpas=1 balanced_dspark_dpas=1 balanced_mla_dpas=1(v5,pack=1) fast_restore_reset=1 fast_topk=1 balanced_q8p_pf=1 fast_q8p_pf=1 fast_kq_pf=1 fast_q5k_wg1=1 q5k_pf_v2=1 fast_q5k_dec=1(exact=0,dual_sh=1,dual_qkv=1,hf=1) dspark_q8p=0 dspark_fast_mk=1 ep_fp16_comb=1 fast_hc=1 fast_f32_gemm=1 moe_ksplit=0 moe_wgn16=1 moe_m16_all=1 moe_dec_ksplit=0 q5k_pf_v3=1 q5k_pf_v4=1 ll_strided_woa=1 dual_sh_pf=1 moe_w20w_pf=1 fuse_derope=1 topk_dpas=1 hc_fuse=1 mla_splitk=1 mla_h64=0 w21a_gu_nt2=0 ep_prepack=1 ep_early_sm=1 q5k_dual_sh_v4=1 rms_pack_fuse=1 f32_dpas=1 f32_dpas_slm=1 q5k_v5=1 ep_pf_peer_first=1 ep_vec4_comb=1 ep6_parallel_dispatch=0 ep_fused_hc_combine=1 hc_dpas_mix=1 ll_woa_1l=1 lossless_dual_shexp=1 mla_qtile=1 lossless_dual_qkv=1 lossless_q5k_mr=1 q5k_v6=1 q5k_dual_sh_v6=1 lossless_hits_mr=1 q5k_dual_qkv_v6=1 q5k_wqb_rope_v6=1 qkv_norm_rope_fuse=1 q6k_v6=1 q6k_dual_qkv_v6=1 q6k_wqb_rope_v6=1 lossless_q6k_mr=1 wide_attn_batch=1 unsloth_bal_m16=1 unsloth_bal_dec=1 lossless_q8_mr=1 cone_ramp256=1 causal_cone_pf=1 row_cone_pf=0 unsloth_bal_dec_v2=1 q8p_pf_fast=1 q8p_mla_pack=1 q6k_wo_hf=1 ll_mla_hg=1 ll_pf_slice=1 ll_q8_pf=1 ll_hits_mr_pf=1 ll_hits_mr_pf_hyb=1 dspark_fast_dense=1 ddtree=1(auto=1,max_conf=0.70,min_alt=0.20) bf16_dense_xmx=1 tier2_slice_par=1 q8p_int8_xmx=1 moe_int8_xmx=1 moe_iq2s_int8_xmx=1 q6k5k_int8_xmx=1 mla_fast=1 hc_fast=1 f32_fast=1 head_fast=1 moe_v2=1 woa_fuse=1 dense_v2=1 moe_v3=1 moe_v4=1 woab_v2=1 route_topk_fast=1 mla_wide_h64=1 engram_raw_mxfp8=1 topk_wide32=1 rope_cs_reuse=1 topk_dpas_batch=1 qa_norm_i8_fuse=1 topk_merge_wide=1 ep_place_auto=1 ep_preexport_i8=1 q6k5k_unit_stage=1 commit_wide_fast=1 hc_qkv_i8_fuse=1 mirror_wide_fast=1 q8p_wk_v2=0 mla_fuse_ring=1",
+          "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0],4 [0000:a3:00.0],5 [0000:e3:00.0] (TP=6) | ctx=16384 slots=1 kv=f16 mode=balanced wire=f32 mtp=0 spec=dspark(k=5) | VRAM=166.21 GiB | 45.45s"
+        ]
+      },
+      "on_b2": {
+        "name": "bal_on_b2",
+        "mode": "balanced",
+        "mwf": "1",
+        "mfr": "1",
+        "ep_prof": false,
+        "canon": {
+          "code": {
+            "prompt_tokens": 35,
+            "out_tokens": 192,
+            "fed_ms": 169.46,
+            "pf_tps": 206.53,
+            "gen_ms": 2216.21,
+            "gen_tps": 86.63,
+            "done": "@@DONE 192 2216.17"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "out_tokens": 192,
+            "fed_ms": 62.58,
+            "pf_tps": 751.04,
+            "gen_ms": 1522.76,
+            "gen_tps": 126.09,
+            "done": "@@DONE 192 1522.73"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "out_tokens": 92,
+            "fed_ms": 66.33,
+            "pf_tps": 422.15,
+            "gen_ms": 1436.4,
+            "gen_tps": 64.05,
+            "done": "@@DONE 92 1436.37"
+          }
+        },
+        "prefill": {
+          "2048": {
+            "prompt_tokens": 2048,
+            "out_tokens": 8,
+            "fed_ms": 1165.6,
+            "pf_tps": 1757.04,
+            "gen_ms": 80.47,
+            "gen_tps": 99.41,
+            "done": "@@DONE 8 80.44"
+          },
+          "4096": {
+            "prompt_tokens": 4096,
+            "out_tokens": 8,
+            "fed_ms": 2142.22,
+            "pf_tps": 1912.03,
+            "gen_ms": 66.1,
+            "gen_tps": 121.03,
+            "done": "@@DONE 8 66.06"
+          },
+          "8192": {
+            "prompt_tokens": 8192,
+            "out_tokens": 8,
+            "fed_ms": 3711.84,
+            "pf_tps": 2206.99,
+            "gen_ms": 75.77,
+            "gen_tps": 105.59,
+            "done": "@@DONE 8 75.73"
+          }
+        },
+        "canon_mean": 92.26,
+        "rc": 0,
+        "warn_lines": [],
+        "ready_lines": [
+          "[DeepSeek41] EP placement n=6 blocks=0-7|8-13|14-19|20-27|28-31|32-39 experts=64/64/64/64/64/64 dspark=22/22/21/21/21/21 embd=4 head=5 kv20=3 mirrors=4,5 | mode=per-block path=ep6 embed_host=0 offload=0 ep_place_auto=1",
+          "[DeepSeek41] ready in 45.8 s: 6 cards, max_chunk=512 prefill_chunk=512 ctx=16384 kv=f16 row_invariant=1 parallel_load=1 ep_overlap=1 ep_pre_hf=1 ep_p2p=auto p2p_edges=30/30 packed_router=1 spec=dspark(k=5) | VRAM 166.21 GiB fused_hits=1 group_hits=1 uniform_cnt=1 fuse_k23=1 ep_direct=1 ep_par_pull=1 ep_large_direct=1 async_combine=1 gpu_route=0 draft_gpu_route=1 gpu_mbox=1 balanced_moe_dpas=1 iq1_lut=1 moe_m16=1 balanced_dense_dpas=1 balanced_dspark_dpas=1 balanced_mla_dpas=1(v5,pack=1) fast_restore_reset=1 fast_topk=1 balanced_q8p_pf=1 fast_q8p_pf=1 fast_kq_pf=1 fast_q5k_wg1=1 q5k_pf_v2=1 fast_q5k_dec=1(exact=0,dual_sh=1,dual_qkv=1,hf=1) dspark_q8p=0 dspark_fast_mk=1 ep_fp16_comb=1 fast_hc=1 fast_f32_gemm=1 moe_ksplit=0 moe_wgn16=1 moe_m16_all=1 moe_dec_ksplit=0 q5k_pf_v3=1 q5k_pf_v4=1 ll_strided_woa=1 dual_sh_pf=1 moe_w20w_pf=1 fuse_derope=1 topk_dpas=1 hc_fuse=1 mla_splitk=1 mla_h64=0 w21a_gu_nt2=0 ep_prepack=1 ep_early_sm=1 q5k_dual_sh_v4=1 rms_pack_fuse=1 f32_dpas=1 f32_dpas_slm=1 q5k_v5=1 ep_pf_peer_first=1 ep_vec4_comb=1 ep6_parallel_dispatch=0 ep_fused_hc_combine=1 hc_dpas_mix=1 ll_woa_1l=1 lossless_dual_shexp=1 mla_qtile=1 lossless_dual_qkv=1 lossless_q5k_mr=1 q5k_v6=1 q5k_dual_sh_v6=1 lossless_hits_mr=1 q5k_dual_qkv_v6=1 q5k_wqb_rope_v6=1 qkv_norm_rope_fuse=1 q6k_v6=1 q6k_dual_qkv_v6=1 q6k_wqb_rope_v6=1 lossless_q6k_mr=1 wide_attn_batch=1 unsloth_bal_m16=1 unsloth_bal_dec=1 lossless_q8_mr=1 cone_ramp256=1 causal_cone_pf=1 row_cone_pf=0 unsloth_bal_dec_v2=1 q8p_pf_fast=1 q8p_mla_pack=1 q6k_wo_hf=1 ll_mla_hg=1 ll_pf_slice=1 ll_q8_pf=1 ll_hits_mr_pf=1 ll_hits_mr_pf_hyb=1 dspark_fast_dense=1 ddtree=1(auto=1,max_conf=0.70,min_alt=0.20) bf16_dense_xmx=1 tier2_slice_par=1 q8p_int8_xmx=1 moe_int8_xmx=1 moe_iq2s_int8_xmx=1 q6k5k_int8_xmx=1 mla_fast=1 hc_fast=1 f32_fast=1 head_fast=1 moe_v2=1 woa_fuse=1 dense_v2=1 moe_v3=1 moe_v4=1 woab_v2=1 route_topk_fast=1 mla_wide_h64=1 engram_raw_mxfp8=1 topk_wide32=1 rope_cs_reuse=1 topk_dpas_batch=1 qa_norm_i8_fuse=1 topk_merge_wide=1 ep_place_auto=1 ep_preexport_i8=1 q6k5k_unit_stage=1 commit_wide_fast=1 hc_qkv_i8_fuse=1 mirror_wide_fast=1 q8p_wk_v2=0 mla_fuse_ring=1",
+          "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0],4 [0000:a3:00.0],5 [0000:e3:00.0] (TP=6) | ctx=16384 slots=1 kv=f16 mode=balanced wire=f32 mtp=0 spec=dspark(k=5) | VRAM=166.21 GiB | 45.91s"
+        ]
+      },
+      "off_a2": {
+        "name": "bal_off_a2",
+        "mode": "balanced",
+        "mwf": "0",
+        "mfr": "0",
+        "ep_prof": false,
+        "canon": {
+          "code": {
+            "prompt_tokens": 35,
+            "out_tokens": 192,
+            "fed_ms": 172.45,
+            "pf_tps": 202.95,
+            "gen_ms": 2216.96,
+            "gen_tps": 86.61,
+            "done": "@@DONE 192 2216.92"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "out_tokens": 192,
+            "fed_ms": 62.32,
+            "pf_tps": 754.2,
+            "gen_ms": 1521.58,
+            "gen_tps": 126.19,
+            "done": "@@DONE 192 1521.56"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "out_tokens": 92,
+            "fed_ms": 66.74,
+            "pf_tps": 419.51,
+            "gen_ms": 1435.84,
+            "gen_tps": 64.07,
+            "done": "@@DONE 92 1435.81"
+          }
+        },
+        "prefill": {
+          "2048": {
+            "prompt_tokens": 2048,
+            "out_tokens": 8,
+            "fed_ms": 1168.87,
+            "pf_tps": 1752.13,
+            "gen_ms": 80.44,
+            "gen_tps": 99.46,
+            "done": "@@DONE 8 80.40"
+          },
+          "4096": {
+            "prompt_tokens": 4096,
+            "out_tokens": 8,
+            "fed_ms": 2141.23,
+            "pf_tps": 1912.92,
+            "gen_ms": 69.9,
+            "gen_tps": 114.45,
+            "done": "@@DONE 8 69.87"
+          },
+          "8192": {
+            "prompt_tokens": 8192,
+            "out_tokens": 8,
+            "fed_ms": 3712.74,
+            "pf_tps": 2206.46,
+            "gen_ms": 79.55,
+            "gen_tps": 100.57,
+            "done": "@@DONE 8 79.51"
+          }
+        },
+        "canon_mean": 92.29,
+        "rc": 0,
+        "warn_lines": [],
+        "ready_lines": [
+          "[DeepSeek41] EP placement n=6 blocks=0-7|8-13|14-19|20-27|28-31|32-39 experts=64/64/64/64/64/64 dspark=22/22/21/21/21/21 embd=4 head=5 kv20=3 mirrors=4,5 | mode=per-block path=ep6 embed_host=0 offload=0 ep_place_auto=1",
+          "[DeepSeek41] ready in 44.7 s: 6 cards, max_chunk=512 prefill_chunk=512 ctx=16384 kv=f16 row_invariant=1 parallel_load=1 ep_overlap=1 ep_pre_hf=1 ep_p2p=auto p2p_edges=30/30 packed_router=1 spec=dspark(k=5) | VRAM 166.21 GiB fused_hits=1 group_hits=1 uniform_cnt=1 fuse_k23=1 ep_direct=1 ep_par_pull=1 ep_large_direct=1 async_combine=1 gpu_route=0 draft_gpu_route=1 gpu_mbox=1 balanced_moe_dpas=1 iq1_lut=1 moe_m16=1 balanced_dense_dpas=1 balanced_dspark_dpas=1 balanced_mla_dpas=1(v5,pack=1) fast_restore_reset=1 fast_topk=1 balanced_q8p_pf=1 fast_q8p_pf=1 fast_kq_pf=1 fast_q5k_wg1=1 q5k_pf_v2=1 fast_q5k_dec=1(exact=0,dual_sh=1,dual_qkv=1,hf=1) dspark_q8p=0 dspark_fast_mk=1 ep_fp16_comb=1 fast_hc=1 fast_f32_gemm=1 moe_ksplit=0 moe_wgn16=1 moe_m16_all=1 moe_dec_ksplit=0 q5k_pf_v3=1 q5k_pf_v4=1 ll_strided_woa=1 dual_sh_pf=1 moe_w20w_pf=1 fuse_derope=1 topk_dpas=1 hc_fuse=1 mla_splitk=1 mla_h64=0 w21a_gu_nt2=0 ep_prepack=1 ep_early_sm=1 q5k_dual_sh_v4=1 rms_pack_fuse=1 f32_dpas=1 f32_dpas_slm=1 q5k_v5=1 ep_pf_peer_first=1 ep_vec4_comb=1 ep6_parallel_dispatch=0 ep_fused_hc_combine=1 hc_dpas_mix=1 ll_woa_1l=1 lossless_dual_shexp=1 mla_qtile=1 lossless_dual_qkv=1 lossless_q5k_mr=1 q5k_v6=1 q5k_dual_sh_v6=1 lossless_hits_mr=1 q5k_dual_qkv_v6=1 q5k_wqb_rope_v6=1 qkv_norm_rope_fuse=1 q6k_v6=1 q6k_dual_qkv_v6=1 q6k_wqb_rope_v6=1 lossless_q6k_mr=1 wide_attn_batch=1 unsloth_bal_m16=1 unsloth_bal_dec=1 lossless_q8_mr=1 cone_ramp256=1 causal_cone_pf=1 row_cone_pf=0 unsloth_bal_dec_v2=1 q8p_pf_fast=1 q8p_mla_pack=1 q6k_wo_hf=1 ll_mla_hg=1 ll_pf_slice=1 ll_q8_pf=1 ll_hits_mr_pf=1 ll_hits_mr_pf_hyb=1 dspark_fast_dense=1 ddtree=1(auto=1,max_conf=0.70,min_alt=0.20) bf16_dense_xmx=1 tier2_slice_par=1 q8p_int8_xmx=1 moe_int8_xmx=1 moe_iq2s_int8_xmx=1 q6k5k_int8_xmx=1 mla_fast=1 hc_fast=1 f32_fast=1 head_fast=1 moe_v2=1 woa_fuse=1 dense_v2=1 moe_v3=1 moe_v4=1 woab_v2=1 route_topk_fast=1 mla_wide_h64=1 engram_raw_mxfp8=1 topk_wide32=1 rope_cs_reuse=1 topk_dpas_batch=1 qa_norm_i8_fuse=1 topk_merge_wide=1 ep_place_auto=1 ep_preexport_i8=1 q6k5k_unit_stage=1 commit_wide_fast=1 hc_qkv_i8_fuse=1 mirror_wide_fast=0 q8p_wk_v2=0 mla_fuse_ring=0",
+          "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0],4 [0000:a3:00.0],5 [0000:e3:00.0] (TP=6) | ctx=16384 slots=1 kv=f16 mode=balanced wire=f32 mtp=0 spec=dspark(k=5) | VRAM=166.21 GiB | 44.85s"
+        ]
+      }
+    },
+    "summary": {
+      "canon_mean": {
+        "off": 92.31,
+        "on": 92.52,
+        "ratio": 1.0022
+      },
+      "P2048": {
+        "off_ms": 1164.15,
+        "on_ms": 1163.53,
+        "off_tps": 1759.25,
+        "on_tps": 1760.16,
+        "speedup": 1.0005
+      },
+      "P4096": {
+        "off_ms": 2139.76,
+        "on_ms": 2139.16,
+        "off_tps": 1914.24,
+        "on_tps": 1914.77,
+        "speedup": 1.0003
+      },
+      "P8192": {
+        "off_ms": 3710.86,
+        "on_ms": 3710.03,
+        "off_tps": 2207.57,
+        "on_tps": 2208.06,
+        "speedup": 1.0002
+      }
+    },
+    "ep_prof_0": {
+      "name": "bal_ep_prof_0",
+      "mode": "balanced",
+      "mwf": "0",
+      "mfr": "0",
+      "ep_prof": true,
+      "canon": {},
+      "prefill": {
+        "4096": {
+          "prompt_tokens": 4096,
+          "out_tokens": 4,
+          "fed_ms": 2275.68,
+          "pf_tps": 1799.9,
+          "gen_ms": 38.39,
+          "gen_tps": 104.19,
+          "done": "@@DONE 4 38.36"
+        }
+      },
+      "rc": 0,
+      "warn_lines": [],
+      "ready_lines": [
+        "[DeepSeek41] EP placement n=6 blocks=0-7|8-13|14-19|20-27|28-31|32-39 experts=64/64/64/64/64/64 dspark=22/22/21/21/21/21 embd=4 head=5 kv20=3 mirrors=4,5 | mode=per-block path=ep6 embed_host=0 offload=0 ep_place_auto=1",
+        "[DeepSeek41] ready in 44.7 s: 6 cards, max_chunk=512 prefill_chunk=512 ctx=16384 kv=f16 row_invariant=1 parallel_load=1 ep_overlap=1 ep_pre_hf=1 ep_p2p=auto p2p_edges=30/30 packed_router=1 spec=dspark(k=5) | VRAM 166.21 GiB fused_hits=1 group_hits=1 uniform_cnt=1 fuse_k23=1 ep_direct=1 ep_par_pull=1 ep_large_direct=1 async_combine=1 gpu_route=0 draft_gpu_route=1 gpu_mbox=1 balanced_moe_dpas=1 iq1_lut=1 moe_m16=1 balanced_dense_dpas=1 balanced_dspark_dpas=1 balanced_mla_dpas=1(v5,pack=1) fast_restore_reset=1 fast_topk=1 balanced_q8p_pf=1 fast_q8p_pf=1 fast_kq_pf=1 fast_q5k_wg1=1 q5k_pf_v2=1 fast_q5k_dec=1(exact=0,dual_sh=1,dual_qkv=1,hf=1) dspark_q8p=0 dspark_fast_mk=1 ep_fp16_comb=1 fast_hc=1 fast_f32_gemm=1 moe_ksplit=0 moe_wgn16=1 moe_m16_all=1 moe_dec_ksplit=0 q5k_pf_v3=1 q5k_pf_v4=1 ll_strided_woa=1 dual_sh_pf=1 moe_w20w_pf=1 fuse_derope=1 topk_dpas=1 hc_fuse=1 mla_splitk=1 mla_h64=0 w21a_gu_nt2=0 ep_prepack=1 ep_early_sm=1 q5k_dual_sh_v4=1 rms_pack_fuse=1 f32_dpas=1 f32_dpas_slm=1 q5k_v5=1 ep_pf_peer_first=1 ep_vec4_comb=1 ep6_parallel_dispatch=0 ep_fused_hc_combine=1 hc_dpas_mix=1 ll_woa_1l=1 lossless_dual_shexp=1 mla_qtile=1 lossless_dual_qkv=1 lossless_q5k_mr=1 q5k_v6=1 q5k_dual_sh_v6=1 lossless_hits_mr=1 q5k_dual_qkv_v6=1 q5k_wqb_rope_v6=1 qkv_norm_rope_fuse=1 q6k_v6=1 q6k_dual_qkv_v6=1 q6k_wqb_rope_v6=1 lossless_q6k_mr=1 wide_attn_batch=1 unsloth_bal_m16=1 unsloth_bal_dec=1 lossless_q8_mr=1 cone_ramp256=1 causal_cone_pf=1 row_cone_pf=0 unsloth_bal_dec_v2=1 q8p_pf_fast=1 q8p_mla_pack=1 q6k_wo_hf=1 ll_mla_hg=1 ll_pf_slice=1 ll_q8_pf=1 ll_hits_mr_pf=1 ll_hits_mr_pf_hyb=1 dspark_fast_dense=1 ddtree=1(auto=1,max_conf=0.70,min_alt=0.20) bf16_dense_xmx=1 tier2_slice_par=1 q8p_int8_xmx=1 moe_int8_xmx=1 moe_iq2s_int8_xmx=1 q6k5k_int8_xmx=1 mla_fast=1 hc_fast=1 f32_fast=1 head_fast=1 moe_v2=1 woa_fuse=1 dense_v2=1 moe_v3=1 moe_v4=1 woab_v2=1 route_topk_fast=1 mla_wide_h64=1 engram_raw_mxfp8=1 topk_wide32=1 rope_cs_reuse=1 topk_dpas_batch=1 qa_norm_i8_fuse=1 topk_merge_wide=1 ep_place_auto=1 ep_preexport_i8=1 q6k5k_unit_stage=1 commit_wide_fast=1 hc_qkv_i8_fuse=1 mirror_wide_fast=0 q8p_wk_v2=0 mla_fuse_ring=0",
+        "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0],4 [0000:a3:00.0],5 [0000:e3:00.0] (TP=6) | ctx=16384 slots=1 kv=f16 mode=balanced wire=f32 mtp=0 spec=dspark(k=5) | VRAM=166.21 GiB | 44.81s"
+      ],
+      "profiles": [
+        "[DeepSeek41] ep_profile: calls=663 router_d2h=1.339s pre_wait=0.012s dispatch_enq=0.661s experts_wait=0.823s combine=0.003s",
+        "[DeepSeek41] spec dspark(k=5): 3 verify steps, 8 drafted, 6 accepted (75.0%), 3.00 tokens/step, 0 empty drafts (0 reject) | draft 0.016 s, verify 0.089 s, inject 170 rows 0.001 s"
+      ]
+    },
+    "ep_prof_1": {
+      "name": "bal_ep_prof_1",
+      "mode": "balanced",
+      "mwf": "1",
+      "mfr": "1",
+      "ep_prof": true,
+      "canon": {},
+      "prefill": {
+        "4096": {
+          "prompt_tokens": 4096,
+          "out_tokens": 4,
+          "fed_ms": 2294.26,
+          "pf_tps": 1785.33,
+          "gen_ms": 38.42,
+          "gen_tps": 104.1,
+          "done": "@@DONE 4 38.39"
+        }
+      },
+      "rc": 0,
+      "warn_lines": [],
+      "ready_lines": [
+        "[DeepSeek41] EP placement n=6 blocks=0-7|8-13|14-19|20-27|28-31|32-39 experts=64/64/64/64/64/64 dspark=22/22/21/21/21/21 embd=4 head=5 kv20=3 mirrors=4,5 | mode=per-block path=ep6 embed_host=0 offload=0 ep_place_auto=1",
+        "[DeepSeek41] ready in 44.7 s: 6 cards, max_chunk=512 prefill_chunk=512 ctx=16384 kv=f16 row_invariant=1 parallel_load=1 ep_overlap=1 ep_pre_hf=1 ep_p2p=auto p2p_edges=30/30 packed_router=1 spec=dspark(k=5) | VRAM 166.21 GiB fused_hits=1 group_hits=1 uniform_cnt=1 fuse_k23=1 ep_direct=1 ep_par_pull=1 ep_large_direct=1 async_combine=1 gpu_route=0 draft_gpu_route=1 gpu_mbox=1 balanced_moe_dpas=1 iq1_lut=1 moe_m16=1 balanced_dense_dpas=1 balanced_dspark_dpas=1 balanced_mla_dpas=1(v5,pack=1) fast_restore_reset=1 fast_topk=1 balanced_q8p_pf=1 fast_q8p_pf=1 fast_kq_pf=1 fast_q5k_wg1=1 q5k_pf_v2=1 fast_q5k_dec=1(exact=0,dual_sh=1,dual_qkv=1,hf=1) dspark_q8p=0 dspark_fast_mk=1 ep_fp16_comb=1 fast_hc=1 fast_f32_gemm=1 moe_ksplit=0 moe_wgn16=1 moe_m16_all=1 moe_dec_ksplit=0 q5k_pf_v3=1 q5k_pf_v4=1 ll_strided_woa=1 dual_sh_pf=1 moe_w20w_pf=1 fuse_derope=1 topk_dpas=1 hc_fuse=1 mla_splitk=1 mla_h64=0 w21a_gu_nt2=0 ep_prepack=1 ep_early_sm=1 q5k_dual_sh_v4=1 rms_pack_fuse=1 f32_dpas=1 f32_dpas_slm=1 q5k_v5=1 ep_pf_peer_first=1 ep_vec4_comb=1 ep6_parallel_dispatch=0 ep_fused_hc_combine=1 hc_dpas_mix=1 ll_woa_1l=1 lossless_dual_shexp=1 mla_qtile=1 lossless_dual_qkv=1 lossless_q5k_mr=1 q5k_v6=1 q5k_dual_sh_v6=1 lossless_hits_mr=1 q5k_dual_qkv_v6=1 q5k_wqb_rope_v6=1 qkv_norm_rope_fuse=1 q6k_v6=1 q6k_dual_qkv_v6=1 q6k_wqb_rope_v6=1 lossless_q6k_mr=1 wide_attn_batch=1 unsloth_bal_m16=1 unsloth_bal_dec=1 lossless_q8_mr=1 cone_ramp256=1 causal_cone_pf=1 row_cone_pf=0 unsloth_bal_dec_v2=1 q8p_pf_fast=1 q8p_mla_pack=1 q6k_wo_hf=1 ll_mla_hg=1 ll_pf_slice=1 ll_q8_pf=1 ll_hits_mr_pf=1 ll_hits_mr_pf_hyb=1 dspark_fast_dense=1 ddtree=1(auto=1,max_conf=0.70,min_alt=0.20) bf16_dense_xmx=1 tier2_slice_par=1 q8p_int8_xmx=1 moe_int8_xmx=1 moe_iq2s_int8_xmx=1 q6k5k_int8_xmx=1 mla_fast=1 hc_fast=1 f32_fast=1 head_fast=1 moe_v2=1 woa_fuse=1 dense_v2=1 moe_v3=1 moe_v4=1 woab_v2=1 route_topk_fast=1 mla_wide_h64=1 engram_raw_mxfp8=1 topk_wide32=1 rope_cs_reuse=1 topk_dpas_batch=1 qa_norm_i8_fuse=1 topk_merge_wide=1 ep_place_auto=1 ep_preexport_i8=1 q6k5k_unit_stage=1 commit_wide_fast=1 hc_qkv_i8_fuse=1 mirror_wide_fast=1 q8p_wk_v2=0 mla_fuse_ring=1",
+        "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0],4 [0000:a3:00.0],5 [0000:e3:00.0] (TP=6) | ctx=16384 slots=1 kv=f16 mode=balanced wire=f32 mtp=0 spec=dspark(k=5) | VRAM=166.21 GiB | 44.87s"
+      ],
+      "profiles": [
+        "[DeepSeek41] ep_profile: calls=663 router_d2h=1.328s pre_wait=0.013s dispatch_enq=0.672s experts_wait=0.831s combine=0.003s",
+        "[DeepSeek41] spec dspark(k=5): 3 verify steps, 8 drafted, 6 accepted (75.0%), 3.00 tokens/step, 0 empty drafts (0 reject) | draft 0.015 s, verify 0.090 s, inject 170 rows 0.001 s"
+      ]
+    },
+    "total_new_gpu_faults": 0
+  },
+  "swarm_s32_off": {
+    "vram_max_gib": 27.544,
+    "total_new_gpu_faults": 0,
+    "cells": [
+      {
+        "workload": "independent",
+        "concurrency": 16,
+        "requests_ok": 16,
+        "errors": 0,
+        "wall_s": 29.8859,
+        "completion_tokens_sum": 4096,
+        "agg_output_tok_s": 137.05,
+        "steady_decode_tok_s": 212.47,
+        "agg_prefill_tok_s": 1566.0,
+        "prefix_cache_hit_pct": 0.0,
+        "prefix_cache_hit_tok_s": 0.0,
+        "tasks_per_min": 32.12,
+        "ttft_p50_ms": 16809.8,
+        "ttft_p95_ms": 18087.43,
+        "itl_p50_ms": 46.4,
+        "itl_p95_ms": 48.11
+      },
+      {
+        "workload": "independent",
+        "concurrency": 32,
+        "requests_ok": 32,
+        "errors": 0,
+        "wall_s": 49.3632,
+        "completion_tokens_sum": 8192,
+        "agg_output_tok_s": 165.95,
+        "steady_decode_tok_s": 270.3,
+        "agg_prefill_tok_s": 1559.79,
+        "prefix_cache_hit_pct": 0.0,
+        "prefix_cache_hit_tok_s": 0.0,
+        "tasks_per_min": 38.9,
+        "ttft_p50_ms": 34009.45,
+        "ttft_p95_ms": 36802.46,
+        "itl_p50_ms": 48.79,
+        "itl_p95_ms": 198.18
+      },
+      {
+        "workload": "shared_prefix",
+        "concurrency": 16,
+        "requests_ok": 16,
+        "errors": 0,
+        "wall_s": 15.4324,
+        "completion_tokens_sum": 4096,
+        "agg_output_tok_s": 265.41,
+        "steady_decode_tok_s": 282.27,
+        "agg_prefill_tok_s": 6701.4,
+        "prefix_cache_hit_pct": 81.82,
+        "prefix_cache_hit_tok_s": 5482.97,
+        "tasks_per_min": 62.21,
+        "ttft_p50_ms": 2314.11,
+        "ttft_p95_ms": 3602.79,
+        "itl_p50_ms": 46.14,
+        "itl_p95_ms": 47.4
+      },
+      {
+        "workload": "shared_prefix",
+        "concurrency": 32,
+        "requests_ok": 32,
+        "errors": 0,
+        "wall_s": 18.8705,
+        "completion_tokens_sum": 7942,
+        "agg_output_tok_s": 420.87,
+        "steady_decode_tok_s": 441.29,
+        "agg_prefill_tok_s": 6770.26,
+        "prefix_cache_hit_pct": 83.65,
+        "prefix_cache_hit_tok_s": 5663.17,
+        "tasks_per_min": 101.75,
+        "ttft_p50_ms": 3771.72,
+        "ttft_p95_ms": 6416.38,
+        "itl_p50_ms": 48.31,
+        "itl_p95_ms": 184.4
+      }
+    ]
+  },
+  "swarm_s32_on": {
+    "vram_max_gib": 27.544,
+    "total_new_gpu_faults": 0,
+    "cells": [
+      {
+        "workload": "independent",
+        "concurrency": 16,
+        "requests_ok": 16,
+        "errors": 0,
+        "wall_s": 29.8907,
+        "completion_tokens_sum": 4096,
+        "agg_output_tok_s": 137.03,
+        "steady_decode_tok_s": 209.4,
+        "agg_prefill_tok_s": 1559.52,
+        "prefix_cache_hit_pct": 0.0,
+        "prefix_cache_hit_tok_s": 0.0,
+        "tasks_per_min": 32.12,
+        "ttft_p50_ms": 16869.53,
+        "ttft_p95_ms": 18163.97,
+        "itl_p50_ms": 46.11,
+        "itl_p95_ms": 47.84
+      },
+      {
+        "workload": "independent",
+        "concurrency": 32,
+        "requests_ok": 32,
+        "errors": 0,
+        "wall_s": 49.1042,
+        "completion_tokens_sum": 8192,
+        "agg_output_tok_s": 166.83,
+        "steady_decode_tok_s": 275.98,
+        "agg_prefill_tok_s": 1564.15,
+        "prefix_cache_hit_pct": 0.0,
+        "prefix_cache_hit_tok_s": 0.0,
+        "tasks_per_min": 39.1,
+        "ttft_p50_ms": 34258.18,
+        "ttft_p95_ms": 36698.71,
+        "itl_p50_ms": 48.16,
+        "itl_p95_ms": 197.48
+      },
+      {
+        "workload": "shared_prefix",
+        "concurrency": 16,
+        "requests_ok": 16,
+        "errors": 0,
+        "wall_s": 15.3693,
+        "completion_tokens_sum": 4096,
+        "agg_output_tok_s": 266.5,
+        "steady_decode_tok_s": 283.79,
+        "agg_prefill_tok_s": 6712.17,
+        "prefix_cache_hit_pct": 81.82,
+        "prefix_cache_hit_tok_s": 5491.77,
+        "tasks_per_min": 62.46,
+        "ttft_p50_ms": 2318.38,
+        "ttft_p95_ms": 3601.08,
+        "itl_p50_ms": 45.97,
+        "itl_p95_ms": 47.26
+      },
+      {
+        "workload": "shared_prefix",
+        "concurrency": 32,
+        "requests_ok": 32,
+        "errors": 0,
+        "wall_s": 18.7323,
+        "completion_tokens_sum": 8039,
+        "agg_output_tok_s": 429.15,
+        "steady_decode_tok_s": 449.83,
+        "agg_prefill_tok_s": 6771.59,
+        "prefix_cache_hit_pct": 83.65,
+        "prefix_cache_hit_tok_s": 5664.28,
+        "tasks_per_min": 102.5,
+        "ttft_p50_ms": 3753.25,
+        "ttft_p95_ms": 6405.09,
+        "itl_p50_ms": 47.71,
+        "itl_p95_ms": 183.83
+      }
+    ]
+  },
+  "swarm_s32_bprof": {
+    "vram_max_gib": 27.544,
+    "total_new_gpu_faults": 0,
+    "cells": [
+      {
+        "workload": "shared_prefix",
+        "concurrency": 32,
+        "requests_ok": 32,
+        "errors": 0,
+        "wall_s": 20.1865,
+        "completion_tokens_sum": 7993,
+        "agg_output_tok_s": 395.96,
+        "steady_decode_tok_s": 413.8,
+        "agg_prefill_tok_s": 6557.19,
+        "prefix_cache_hit_pct": 83.65,
+        "prefix_cache_hit_tok_s": 5484.94,
+        "tasks_per_min": 95.11,
+        "ttft_p50_ms": 3844.49,
+        "ttft_p95_ms": 6624.69,
+        "itl_p50_ms": 52.58,
+        "itl_p95_ms": 191.18
+      }
+    ]
+  },
+  "block_profile_w29a": {
+    "chunks": 355,
+    "tokens": 17050,
+    "handoff_engram_s": 0.90483,
+    "hc_norm_s": 1.464567,
+    "qkv_proj_s": 1.997002,
+    "commit_src_s": 0.231829,
+    "select_topk_s": 0.579599,
+    "mla_attn_s": 2.225702,
+    "wo_ab_s": 2.496159,
+    "router_top6_s": 0.476279,
+    "shexp_s": 2.061778,
+    "ep_moe_s": 10.110496,
+    "head_s": 0.436621
+  },
+  "block_profile_w29b": {
+    "chunks": 355,
+    "tokens": 17026,
+    "handoff_engram_s": 0.911869,
+    "hc_norm_s": 1.466084,
+    "qkv_proj_s": 1.998231,
+    "commit_src_s": 0.2315,
+    "select_topk_s": 0.422224,
+    "mla_attn_s": 2.200558,
+    "wo_ab_s": 2.497528,
+    "router_top6_s": 0.476876,
+    "shexp_s": 2.040907,
+    "ep_moe_s": 10.060087,
+    "head_s": 0.43634
+  }
+}

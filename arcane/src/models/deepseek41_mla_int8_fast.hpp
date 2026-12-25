@@ -30,6 +30,9 @@
 //
 // Wave-28U, wide steps of 17..32 slots with INT8 rows: WideDirectH64Kernel, the same step on the rings, equal bits.
 // B70_DSV41_MLA_WIDE_H64=0 restores WideDirectKernel. The FP16 output keeps WideDirectKernel at every width.
+//
+// Wave-29B: with one work-group per slot, WideDirectH64Kernel<true> stores the new ring row itself after its last read of the
+// ring, which saves the WriteRingFromKvKernel launch. Equal bits; B70_DSV41_MLA_FUSE_RING=0 restores that launch.
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "xe2_dsv41_wide_attn.hpp"
 #include "deepseek41_q8p_int8_fast.hpp"
@@ -1085,7 +1088,8 @@ struct WideDirectKernel {
 
 // Wave-28U: WideDirectKernel<true> with the 64 heads of a slot in one 64-thread work-group and two 16-key tiles per step, the
 // step and the SLM layout of RaggedH64Kernel. The rows come from the ring and from kv as in DirectTiles. The prefetch of the
-// next step is worth 4-6%. Equal bits.
+// next step is worth 4-6%. Equal bits. FUSE_RING: the row of pos goes to the ring too, so no two slots may share a ring.
+template <bool FUSE_RING>
 struct WideDirectH64Kernel {
     using H = RaggedH64Kernel;
     using Step = H::Step;
@@ -1352,6 +1356,13 @@ struct WideDirectH64Kernel {
             es::slm_block_store<float, 2>(H::cell(tid, 3), cs, a4);
         }
         es::barrier();
+        if constexpr (FUSE_RING) {   // every thread of the slot is past its last fetch
+            if (tid < at::kHeadDim / 64) {
+                constexpr auto a64 = es::properties{es::alignment<64>};
+                const es::simd<hf, 64> v(es::block_load<float, 64>(c.kv + tid * 64, a64));
+                es::block_store<hf, 64>(rings.at_slot(m) + size_t(pos % at::kSwa) * at::kHeadDim + tid * 64, v, a64);
+            }
+        }
         const es::simd<uint32_t, 8> head = es::simd<uint32_t, 8>(0u, 1u) * HEAD;
         const es::simd<float, 8> inv = es::slm_gather<float, 8>(es::simd<uint32_t, 8>(head + H::cell(h0, 2)));
         #pragma unroll
@@ -1426,11 +1437,23 @@ inline bool find_rings(const at::WideAttnSlots& slots, int M, const float* kv, W
     return true;
 }
 
+// No two of the M rings overlap. check_wide_batch throws on such slots already; the fused store relies on it, so ask again.
+inline bool rings_disjoint(const WideRings& r, int M) {
+    constexpr uint64_t kUnits = uint64_t(at::kSwa) * at::kHeadDim * sizeof(sycl::half) / 64;
+    if (M < 1 || M > WideWholeKernel::kSlots) return false;
+    uint32_t off[WideWholeKernel::kSlots];
+    std::copy_n(r.off, M, off);
+    std::sort(off, off + M);
+    for (int m = 1; m < M; ++m)
+        if (off[m] - off[m - 1] < kUnits) return false;
+    return true;
+}
+
 // attend_and_update_window_dpas_wide(H32_SPLIT_SLM, fused pack, no split-K) in one attention launch.
 inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                             const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
                             sycl::half* out_hf, float* out_sx, int min_m = kWideWholeMinM, bool woa_int8 = false,
-                            bool direct = false, bool h64 = false) {
+                            bool direct = false, bool h64 = false, bool fuse_ring = false) {
     namespace w = at::wide_detail;
     if (M < min_m || !out_hf) return false;
     w::check_shape(q, M, ratio);
@@ -1468,7 +1491,11 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
         if (h64 && woa_int8 && use_wide_h64(M) &&
             q.get_device().get_info<sycl::info::device::local_mem_size>() >= RaggedH64Kernel::SLM) {
             const sycl::nd_range<1> slots64{size_t(M) * RaggedH64Kernel::TH, RaggedH64Kernel::TH};
-            q.parallel_for(slots64, WideDirectH64Kernel{make_woa(), k, kv, rings});
+            if (fuse_ring && rings_disjoint(rings, M)) {
+                q.parallel_for(slots64, WideDirectH64Kernel<true>{make_woa(), k, kv, rings});
+                return true;
+            }
+            q.parallel_for(slots64, WideDirectH64Kernel<false>{make_woa(), k, kv, rings});
         } else if (direct_fetch(M)) go.template operator()<true>();
         else go.template operator()<false>();
         WriteRingFromKvKernel wr{kv, rings};
@@ -1498,12 +1525,12 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
 // attn: the 64-byte aligned [M, 32768] FP32 attention buffer; it receives woa_rows(attn, M).
 inline bool try_attend_wide_woa_int8(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                                      const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
-                                     float* attn, bool direct = false, bool h64 = false) {
+                                     float* attn, bool direct = false, bool h64 = false, bool fuse_ring = false) {
     if (M < kMinRows || M > (1 << 20) || !dsv41_q8p_int8::al64(attn)) return false;
     if (size_t(M) * (at::kHeads * at::kHeadDim) * sizeof(float) > UINTPTR_MAX - reinterpret_cast<uintptr_t>(attn))
         return false;
     return try_attend_wide(q, slots, queries, kv, sinks, topk, M, ratio, scratch, reinterpret_cast<sycl::half*>(attn),
-                           attn + size_t(M) * (at::kHeads * at::kHeadDim / 2), kMinRows, true, direct, h64);
+                           attn + size_t(M) * (at::kHeads * at::kHeadDim / 2), kMinRows, true, direct, h64, fuse_ring);
 }
 
 } // namespace b70::dsv41_mla_fast

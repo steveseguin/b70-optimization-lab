@@ -620,6 +620,12 @@ struct SplitKernel : Props {
     }
 };
 
+// Wave-29B, 17..32 rows, cold DRAM, relL2 the same in every arm: WK against the splits below. wo_b on cat tiles 4 -> 5 / 6 / 8:
+// 0.95-0.97x / 0.98-1.00x / 0.93x. dual_qkv 8 -> 10 / 16: 1.02x up to 24 rows and 1.035x at 28 and 32 / 0.97x. wqb_rope 4 -> 2:
+// 0.94-0.97x. More resident threads do not help, the weight reads are the limit. No shape reaches the 1.03x bar at every width,
+// so B70_DSV41_Q8P_WK_V2 has nothing to select. A split that wins must set this and take the flag: it moves the last bits.
+inline constexpr bool kWkV2 = false;
+
 template <class Kr, class T>
 inline void submit(sycl::queue& q, const Args<T>& a) {
     const size_t gn = size_t(a.G > 1 ? a.N0 * a.G : a.N0 + a.N1) / Kr::COLS, gm = (size_t(a.M) + Kr::ROWS - 1) / Kr::ROWS;

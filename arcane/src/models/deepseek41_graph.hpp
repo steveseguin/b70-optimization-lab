@@ -1584,6 +1584,16 @@ class DeepSeek41Graph final : public ModelGraph {
     int next_qkv_i8_m_ = 0, next_qkv_i8_il_ = -1;
     // Wave-29A: wide steps commit the compressed rows of all slots in three launches (deepseek41_commit_fast.hpp); equal bits.
     bool commit_wide_fast_ = env_flag("B70_DSV41_COMMIT_WIDE_FAST", true);
+    // Wave-29B: a wide step sends the new source-20 rows of all slots to the mirror ranks in one exchange; equal bits.
+    bool mirror_wide_fast_ = env_flag("B70_DSV41_MIRROR_WIDE_FAST", true);
+    // Wave-29B: the 64-thread wide MLA stores the new ring row itself; equal bits, needs mla_wide_h64_.
+    bool mla_fuse_ring_ = env_flag("B70_DSV41_MLA_FUSE_RING", true);
+    // Wave-29B: other K splits of the 17..32-row Q8_0_P kernels. False while the header keeps none.
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+    bool q8p_wk_v2_ = dsv41_q8p_int8::kWkV2 && env_flag("B70_DSV41_Q8P_WK_V2", true);
+#else
+    bool q8p_wk_v2_ = false;
+#endif
     bool fast_f32_matmul_ = env_flag("B70_DSV41_FAST_F32_MATMUL", true);
     bool f32_dpas_ = env_flag("B70_DSV41_F32_DPAS", true);
     bool f32_dpas_slm_ = env_flag("B70_DSV41_F32_DPAS_SLM", true);
@@ -4231,7 +4241,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
-                     "commit_wide_fast=%d hc_qkv_i8_fuse=%d\n",
+                     "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4301,7 +4311,9 @@ class DeepSeek41Graph final : public ModelGraph {
                      0, 0,
 #endif
                      int(commit_wide_fast_),
-                     int(hc_qkv_i8_fuse_ && use_hc_fast(17) && (use_q8p_int8(17) || use_q6k5k_int8(17))));
+                     int(hc_qkv_i8_fuse_ && use_hc_fast(17) && (use_q8p_int8(17) || use_q6k5k_int8(17))),
+                     int(mirror_wide_fast_), int(q8p_wk_v2_ && use_q8p_int8(17)),
+                     int(use_mla_fast() && mla_direct_ && mla_wide_h64_ && mla_fuse_ring_));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -5829,6 +5841,7 @@ private:
                 }
             }
             if (!pick) return;
+            if (try_mirror_source20_wide(b, M, any_candidates)) return;
             for (int m = 0; m < M; ++m) {
                 const int s = wide_row_slots_[m];
                 const auto cr = wide_commit20_[m];
@@ -6376,7 +6389,8 @@ private:
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
                 woa_int8 = can_fuse_woa_int8(q, b, rk, M) &&
                            dsv41_mla_fast::try_attend_wide_woa_int8(q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio,
-                                                                    rk.win_scratch, rk.attn, mla_direct_, mla_wide_h64_);
+                                                                    rk.win_scratch, rk.attn, mla_direct_, mla_wide_h64_,
+                                                                    mla_fuse_ring_);
 #endif
                 if (woa_int8) {
                     batched = true;
@@ -7831,6 +7845,48 @@ private:
         std::array<sycl::half*, dsv41_graph_detail::kMaxRanks> rows{};
         for (size_t i = 0; i < rows.size(); ++i) rows[i] = slot_mirrors_[slot][i].rows_f16;
         return rows;
+    }
+
+    // Wave-29B: the rows wide_commit20_ and, with candidates, all M candidate lists in one mirror_source20. The rows travel
+    // packed in rk.attn of each rank: on the owner wq_b has read it and the MLA has not written it yet, a mirror rank runs no
+    // attention during this block, and every use is on the rank's in-order queue. False: nothing was submitted.
+    bool try_mirror_source20_wide([[maybe_unused]] const Block& b, [[maybe_unused]] int M, [[maybe_unused]] bool candidates) {
+#ifdef B70_SHARED_HOST_ONLY
+        return false;
+#else
+        namespace cf = dsv41_commit_fast;
+        if (!mirror_wide_fast_ || M < 2 || M > kWide || mirror_ranks_.empty()) return false;
+        const size_t cap = size_t(max_chunk) * dsv41_graph_detail::kQDim * sizeof(float);
+        const auto packed = [&](int r) { return reinterpret_cast<sycl::half*>(ranks[size_t(r)].attn); };
+        const auto plan = [&](int r, const auto& cache_of, cf::Source20Plan& p) {
+            std::array<sycl::half*, kWide> base{};
+            const int max_rows = cache_of(wide_row_slots_[0]).max_rows;
+            for (int m = 0; m < M; ++m) {
+                const auto& c = cache_of(wide_row_slots_[m]);
+                if (c.max_rows != max_rows) return false;
+                base[size_t(m)] = c.rows_f16;
+            }
+            return cf::plan_source20_wide(devs[size_t(r)].q, base, max_rows, wide_commit20_, M, packed(r), cap, p);
+        };
+        cf::Source20Plan src;
+        std::array<cf::Source20Plan, dsv41_graph_detail::kMaxRanks> dst;
+        std::array<sycl::half*, dsv41_graph_detail::kMaxRanks> dst_rows{};
+        if (!plan(b.owner, [&](int s) -> const auto& { return slot_sources_[s][b.il]; }, src)) return false;
+        for (size_t i = 0; i < mirror_ranks_.size(); ++i) {
+            const int r = mirror_ranks_[i];
+            if (r == b.owner || !plan(r, [&](int s) -> const auto& { return slot_mirrors_[s][i]; }, dst[i])) return false;
+            dst_rows[i] = packed(r);
+        }
+        if (!src.n && !candidates) return true;
+        cf::launch_source20_rows<cf::PackSource20WideKernel>(devs[size_t(b.owner)].q, src, packed(b.owner));
+        if (!ep6_fast_ && epn_comm_ && src.n && epn_comm_->p2p_edge_count() < epn_comm_->edge_count())
+            devs[size_t(b.owner)].q.wait_and_throw();   // NEO 26.44: drain producer before EP-N staged D2H readback
+        mirror_source20(packed(b.owner), dst_rows, 0, src.n, candidates ? ranks[size_t(b.owner)].cand : nullptr,
+                        candidates ? M * dsv41_graph_detail::kCandTopKBlocks : 0);
+        for (size_t i = 0; i < mirror_ranks_.size(); ++i)
+            cf::launch_source20_rows<cf::ScatterSource20WideKernel>(devs[size_t(mirror_ranks_[i])].q, dst[i], dst_rows[i]);
+        return true;
+#endif
     }
 
     // attn_mixed: in, the previous block already ran this block's attention mix; out, the same for the next block.
@@ -9288,6 +9344,8 @@ public:
         if (dense_int8 && qkv_norm_rope_fuse_ && qa_norm_i8_fuse_) k.quality_mode |= (1 << 16);
         // Wave-28Y: bit 17. Another expert placement moves the last bits of Balanced output.
         if (ep_place_auto_active_ && balanced_mode_) k.quality_mode |= (1 << 17);
+        // Wave-29B: bit 18, another K split of the Q8_0_P kernels. Never set while dsv41_q8p_int8::kWkV2 is false.
+        if (dense_int8 && q8p_int8_xmx_ && q8p_wk_v2_) k.quality_mode |= (1 << 18);
         if (k.has_mtp && moe_v2_ && moe_v3_) k.quality_mode |= (1 << 12);
         if (k.has_mtp && moe_v2_ && moe_v3_ && moe_v4_) k.quality_mode |= (1 << 13);
         return k;
