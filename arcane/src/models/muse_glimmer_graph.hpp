@@ -28,6 +28,7 @@
 #include "muse_glimmer_gqa16_decode.hpp"
 #include "muse_glimmer_kq_int8.hpp"
 #include "muse_glimmer_norm_fast.hpp"
+#include "muse_glimmer_q8p_int8.hpp"
 #include "muse_glimmer_vision.hpp"
 #endif
 #include "gemma4_swa_kv_ring.hpp"
@@ -295,7 +296,9 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
     struct MuseWeight : DevWeight {
         bool vnni_packed = false;
-        bool kq_xmx = false;   // Q5_K / Q6_K in the tiles of muse_glimmer_kq_int8.hpp; launch_gemm cannot read them
+        // The kernels of muse::kq and muse::q8p run it, by type: Q5_K / Q6_K in the tiles of muse_glimmer_kq_int8.hpp, which
+        // launch_gemm cannot read, or Q8_0_P, a former Q8_0 (muse_glimmer_q8p_int8.hpp). Never together with vnni_packed.
+        bool kq_xmx = false;
     };
     struct Layer {
         muse::LayerPlan plan;
@@ -402,6 +405,13 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool kq_xmx_on_ = env_flag("B70_MUSE_KQ_XMX", true);
     const int kq_min_m_ = env_int("B70_MUSE_KQ_MIN_M", 5);
     size_t kq_q5k_ = 0, kq_q6k_ = 0;
+    // Wave-2D, B70_MUSE_Q8P_XMX = 1 (default) | 0: Q8_0 projections planar, in the same number of bytes, on muse::q8p. 0 keeps them
+    // raw, on launch_gemm, with the same bits in Lossless. 8-bit activations from B70_MUSE_Q8P_MIN_M rows on.
+    const bool q8p_xmx_on_ = env_flag("B70_MUSE_Q8P_XMX", true);
+    const int q8p_min_m_ = env_int("B70_MUSE_Q8P_MIN_M", 5);
+    size_t q8p_matrices_ = 0;
+    // B70_MUSE_KQ_PREFILL_512 = 1 (default) | 0: prompt chunks of 512 rows for Q5_K / Q6_K / Q8_0_P targets, as for Q4_K. Not in Lossless.
+    const bool kq_prefill_512_ = env_flag("B70_MUSE_KQ_PREFILL_512", true);
 #else
     static constexpr bool vnni_repack_ = false;
 #endif
@@ -887,7 +897,8 @@ class MuseGlimmerGraph final : public ModelGraph {
         std::vector<MuseWeight*> todo;
         size_t band = 0, most = 0;
         const auto eligible_kq = [&](const MuseWeight& w) {
-            return w.ptr && !(uintptr_t(w.ptr) & 63u) && !w.vnni_packed && muse::kq::eligible(w.type, w.N, w.K) &&
+            return w.ptr && !(uintptr_t(w.ptr) & 63u) && !w.vnni_packed && !w.kq_xmx &&
+                   (w.type == GGML_Q5_K || w.type == GGML_Q6_K) && muse::kq::eligible(w.type, w.N, w.K) &&
                    (w.type != GGML_Q5_K || w.N >= 4096);
         };
         const auto add = [&](MuseWeight& w) {
@@ -1025,6 +1036,28 @@ class MuseGlimmerGraph final : public ModelGraph {
             return w;
         };
 #endif
+        // The projections of a layer but gate / up of the FFN: Q8_0 becomes planar on its way to the card. Never the embedding.
+        auto projection = [&](const std::string& name, int start, int count, bool release = true) {
+#ifndef B70_XE_LPG
+            const auto& t = file.require(name + ".weight");
+            if (q8p_xmx_on_ && start >= 0 && count > 0 && size_t(start) + size_t(count) <= t.ne[1] && t.ne[0] <= size_t(muse::kq::kMaxK) &&
+                muse::q8p::eligible(t.type, count, int(t.ne[0]))) {
+                MuseWeight w;
+                w.type = GGML_Q8_0_P; w.N = count; w.K = int(t.ne[0]);
+                w.row_bytes = muse::q8p::weight_bytes(1, w.K);   // for accounting: the scales are behind all codes
+                w.expert_bytes = w.nbytes = muse::q8p::weight_bytes(count, w.K);
+                w.kq_xmx = true;
+                w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
+                auto* mf = t.file_ptr ? t.file_ptr : &file.file;
+                muse::q8p::upload(d.q, t.host_ptr + size_t(start) * w.row_bytes, w.ptr, w.N, w.K, stage,
+                                  [&](const uint8_t* raw, size_t bytes) { if (release) mf->release_pages(raw, bytes); });
+                ++q8p_matrices_;
+                all_q4k = false;
+                return w;
+            }
+#endif
+            return matrix(name, start, count, true, release);
+        };
         auto norm = [&](const std::string& name) { return d.upload_f32(file.require(name + ".weight")); };
         a.embedding = matrix("token_embd", 0, cfg_.vocab_size, false);
         if (r == 0) {
@@ -1061,14 +1094,14 @@ class MuseGlimmerGraph final : public ModelGraph {
             w.post_attn_norm = norm(p + "post_attention_norm");
             w.ffn_norm = norm(p + "ffn_norm");
             w.post_ffw_norm = norm(p + "post_ffw_norm");
-            w.wq = matrix(p + "attn_q", rows.q, h.q_dim_loc);
-            w.wk = matrix(p + "attn_k", rows.k, h.kv_dim_loc);
-            w.wv = matrix(p + "attn_v", rows.v, h.kv_dim_loc);
-            w.gate = matrix(p + "attn_gate", rows.q, h.q_dim_loc);
-            w.wo = matrix(p + "attn_output", r * out, out, true, !tp_megatron_);
+            w.wq = projection(p + "attn_q", rows.q, h.q_dim_loc);
+            w.wk = projection(p + "attn_k", rows.k, h.kv_dim_loc);
+            w.wv = projection(p + "attn_v", rows.v, h.kv_dim_loc);
+            w.gate = projection(p + "attn_gate", rows.q, h.q_dim_loc);
+            w.wo = projection(p + "attn_output", r * out, out, !tp_megatron_);
             w.ff_gate = matrix(p + "ffn_gate", a.layout.ff_start, a.layout.ff_local);
             w.up = matrix(p + "ffn_up", a.layout.ff_start, a.layout.ff_local);
-            w.down = matrix(p + "ffn_down", r * out, out, true, !tp_megatron_);
+            w.down = projection(p + "ffn_down", r * out, out, !tp_megatron_);
 #ifndef B70_XE_LPG
             if (tp_megatron_) {
                 w.wo_kshard = matrix_kslice(p + "attn_output", q_columns_->offset[r], h.q_dim_loc, r == tp_ - 1);
@@ -1266,6 +1299,11 @@ public:
             const std::string from = kq_int8_on() ? "min_M=" + std::to_string(kq_min_m_) : "off";
             std::fprintf(stderr, "[Muse] KQ XMX tiles: %zu (Q5_K=%zu Q6_K=%zu), int8 %s (lossless exact)\n",
                          kq_q5k_ + kq_q6k_, kq_q5k_, kq_q6k_, from.c_str());
+        }
+        if (q8p_matrices_) {
+            const std::string from = kq_int8_on() ? "min_M=" + std::to_string(q8p_min_m_) : "off";
+            std::fprintf(stderr, "[Muse] Q8_0_P XMX: %zu matrices (skipping token_embd), int8 %s, prefill_512=%d\n",
+                         q8p_matrices_, from.c_str(), int(kq_prefill_on() && quality_.mode != QualityMode::Lossless));
         }
         std::fprintf(stderr, "[Muse] attention: FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off)\n",
                      fa2_128_ && !quality_.q8_kv ? "on" : "off", gqa16_decode_ ? "on" : "off",
@@ -1822,11 +1860,17 @@ private:
         return M > 32; // Match raw Q4_K Lossless M>32 2-plane XMX prefill; M<=32 stays FP32 SIMT.
     }
 
-    // The longest prompt chunk of the current mode. int8_rows() above 16 rows, for every matrix of the graph.
+    // The longest prompt chunk of the current mode. int8_rows() above 16 rows, for every matrix of the graph, or the int8 kernels
+    // on Q5_K / Q6_K tiles; the matrices beside those run on launch_gemm, which takes any number of rows.
     int prefill_rows() const {
         const bool int8 = int8_.enabled(quality_.mode) && quality_.bf16x2_dpas && uniform_q4k_ && vnni_matrices_ &&
                           prefill_xmx_enabled(muse::kPrefill);
-        return int8 ? muse::kPrefill : muse::kPrefillBf16;
+        return int8 || (kq_prefill_on() && quality_.mode != QualityMode::Lossless) ? muse::kPrefill : muse::kPrefillBf16;
+    }
+    bool kq_prefill_on() const {
+        return kq_prefill_512_ && xmx_prefill_ && kq_int8_on() && vnni_matrices_ == 0 &&
+               ((kq_q5k_ + kq_q6k_ > 0 && kq_min_m_ <= muse::kPrefill) ||
+                (q8p_matrices_ > 0 && q8p_min_m_ <= muse::kPrefill));
     }
 
     int vnni_planes() const {
@@ -1866,21 +1910,25 @@ private:
 #endif
 
 #ifndef B70_XE_LPG
-    // Q5_K / Q6_K tiles. 8-bit activations need prefill_packed, which only exists with vnni_repack_. Always asks for the real M:
-    // dispatch_m() is 1 while verifying.
+    // Q5_K / Q6_K tiles and Q8_0_P. 8-bit activations need prefill_packed, which only exists with vnni_repack_. Always asks for
+    // the real M: dispatch_m() is 1 while verifying.
     bool kq_int8_on() const { return quality_.xmx && quality_.bf16x2_dpas && vnni_repack_ && int8_.on; }
-    bool kq_use_int8(int M) const { return quality_.mode != QualityMode::Lossless && kq_int8_on() && M >= kq_min_m_; }
+    bool kq_use_int8(uint32_t type, int M) const {
+        return quality_.mode != QualityMode::Lossless && kq_int8_on() && M >= (type == GGML_Q8_0_P ? q8p_min_m_ : kq_min_m_);
+    }
 
     // same: x has not changed since the last kq_int8() call, which read it too. As in ScratchUse, that is the caller's word: the
     // tag knows the address of x, and a.norm holds other values several times per layer. False: nothing was submitted.
     bool kq_int8(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool gate_up, bool same) {
-        if (!kq_use_int8(M) || K > bf16x2_max_k_) return false;
+        if (!kq_use_int8(m.type, M) || K > bf16x2_max_k_) return false;
         auto& s = bf16x2_scratch(queue, K);
         for (Rank& a : ranks_) {
             if (&a.bf16x2 != &s) continue;
             same = same && a.kq_tag.holds(s.use, x, M, K);
             a.kq_tag.x = nullptr;   // after a refusal nothing may be reused
-            if (!muse::kq::try_int8(queue, m, x, s.prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), K, M, gate_up, same))
+            const size_t cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
+            if (m.type == GGML_Q8_0_P ? gate_up || !muse::q8p::try_int8(queue, m, x, s.prefill_packed, cap, K, M, same)
+                                      : !muse::kq::try_int8(queue, m, x, s.prefill_packed, cap, K, M, gate_up, same))
                 return false;
             a.kq_tag.set(s.use, x, M, K);
             return true;
@@ -1890,7 +1938,8 @@ private:
     // The bits of launch_gemm on the raw rows, which takes its XMX kernels under the condition of long_rows.
     void kq_exact(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M) {
         const bool long_rows = !verify_mode_on() && xmx_prefill_ && M >= 8;
-        if (!muse::kq::try_exact(queue, m, x, K, M, long_rows)) throw std::logic_error("Muse: Q5_K / Q6_K launch refused");
+        if (!(m.type == GGML_Q8_0_P ? muse::q8p::try_exact(queue, m, x, K, M, long_rows) : muse::kq::try_exact(queue, m, x, K, M, long_rows)))
+            throw std::logic_error("Muse: Q5_K / Q6_K / Q8_0_P launch refused");
     }
     // True: the rounded rows of x are in the scratch, and the next launch on x may pass same = true.
     bool kq_project(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool same) {
@@ -1898,15 +1947,15 @@ private:
         kq_exact(queue, m, x, K, M);
         return false;
     }
-    // Q, K, V and the attention gate, as far as they are tiles: one launch per type, and one rounding of a.norm for both. Returns
-    // a bit for each matrix that is done.
+    // Q, K, V and the attention gate, as far as muse::kq and muse::q8p run them: one launch per type, and one rounding of a.norm
+    // for all, which none of these launches writes. Returns a bit for each matrix that is done.
     unsigned kq_qkv_gate(int r, const Layer& w, int M) {
         const auto& a = ranks_[r];
         const MuseWeight* const in[4] = {&w.wq, &w.wk, &w.wv, &w.gate};
         float* const out[4] = {a.q, a.k, a.v, a.gate};
         unsigned done = 0;
         bool rounded = false;
-        for (const uint32_t type : {uint32_t(GGML_Q5_K), uint32_t(GGML_Q6_K)}) {
+        for (const uint32_t type : {uint32_t(GGML_Q8_0_P), uint32_t(GGML_Q5_K), uint32_t(GGML_Q6_K)}) {
             muse::kq::Mats m{.type = type};
             for (int i = 0; i < 4; ++i) {
                 if (!in[i]->kq_xmx || in[i]->type != type) continue;
