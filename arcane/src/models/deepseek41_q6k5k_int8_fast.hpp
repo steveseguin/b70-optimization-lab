@@ -18,6 +18,7 @@
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace b70::dsv41_q6k5k_int8 {
@@ -105,6 +106,20 @@ struct Q6 {
             }
         }
     }
+    // The two blocks of unit u that share low-bit plane l: f(block, w, s).
+    template <class F>
+    ESIMD_INLINE static void half_unit(const uint32_t* t, int u, int l, F&& f) SYCL_ESIMD_FUNCTION {
+        const es::simd<uint32_t, 128> ql = load128(t + u * 256 + l * 128), qh = load128(t + 512 + u * 128);
+        es::simd<uint32_t, 32> sc = dp::load_stream_cached<uint32_t, 32>(t + 768 + u * 32);
+        const es::simd<float, 16> d = scale(t);
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            es::simd<int8_t, 512> w;
+            es::simd<float, 16> s;
+            codes(ql, qh, sc.template select<16, 1>(p * 16), d, p * 2 + l, w, s);
+            f(u * 4 + p * 2 + l, w, s);
+        }
+    }
     ESIMD_INLINE static es::simd<uint32_t, 128> load128(const uint32_t* p) SYCL_ESIMD_FUNCTION {
         es::simd<uint32_t, 128> v;
         v.template select<64, 1>(0) = dp::load_stream_cached<uint32_t, 64>(p);
@@ -186,7 +201,9 @@ ESIMD_INLINE const uint32_t* tile_at(const Plane<T>& p, int K, int n, int k) SYC
 // Each 32-K block of a column tile is folded once per work-group and shared through SLM, in three buffers with a split
 // barrier; the folding threads rotate when a step has fewer blocks than threads. FP16 results: two threads swap tiles through SLM, so that every store covers whole
 // cache lines.
-template <class Q, int WM, int WN, class T, bool ROPE = false>
+// SK (Wave-28Z, B70_DSV41_Q6K5K_UNIT_STAGE): the K that a folding thread takes, 32 (Wave-28E), 64 or Q::UNIT. More K load
+// fewer bytes twice (Q6_K: 8960, 4736, 3360 B per tile) but leave the folding to fewer threads. The folded blocks are the same.
+template <class Q, int WM, int WN, class T, bool ROPE = false, int SK = 32>
 struct TeamKernel : Props {
     static constexpr bool HALF = !std::is_same_v<T, float>;
     static_assert((!HALF || WN == 2) && !(HALF && ROPE));
@@ -198,14 +215,28 @@ struct TeamKernel : Props {
     static_assert(SLM <= 2048 * WG && WG <= 64);
     Args<T> a;
 
-    static constexpr int UNITS = WN * (KC / 32);
+    static constexpr int UK = SK <= Q::UNIT && KC >= Q::UNIT ? SK : 32;   // K per folding thread
+    static constexpr int UNITS = WN * (KC / UK);
     static_assert(UNITS <= WG);
 
-    // Step b, one unit (32 K x 16 columns) for each of the first UNITS threads from b * UNITS on.
+    // Step b, one unit (UK K x 16 columns) for each of the first UNITS threads from b * UNITS on.
     ESIMD_INLINE void stage(const Plane<T>& p, int t, int b, uint32_t buf) const SYCL_ESIMD_FUNCTION {
         constexpr auto al = es::properties{es::alignment<64>};
         const int u = (t + b * UNITS) % WG;
         if (u >= UNITS) return;
+        if constexpr (UK != 32) {
+            const int c = u % WN, k = b * KC + u / WN * UK;
+            const auto put = [&](int i, es::simd<int8_t, 512>& w, const es::simd<float, 16>& d) SYCL_ESIMD_FUNCTION {
+                const uint32_t o = uint32_t(i % (KC / 32) * WN + c);
+                es::slm_block_store<int8_t, 256>(buf + o * 512u, w.template select<256, 1>(0), al);
+                es::slm_block_store<int8_t, 256>(buf + o * 512u + 256u, w.template select<256, 1>(256), al);
+                es::slm_block_store<float, 16>(buf + DOFF + o * 64u, d, al);
+            };
+            const uint32_t* const tile = tile_at<Q>(p, a.K, p.n0 + c * 16, k);
+            if constexpr (UK == Q::UNIT) Q::unit(tile, k % 256 / UK, put);
+            else Q::half_unit(tile, k % 256 / Q::UNIT, k % Q::UNIT / UK, put);
+            return;
+        }
         const int c = u % WN, kb = u / WN, k = b * KC + kb * 32;
         es::simd<int8_t, 512> w;
         es::simd<float, 16> d;
@@ -448,12 +479,35 @@ inline bool shexp_wins(int M) noexcept { return rows_ok(M); }
 inline constexpr int kEngramN = 25600, kEngramK = 6144;
 inline bool engram_kv_wins(int M) noexcept { return rows_ok(M); }
 
+// B70_DSV41_Q6K5K_UNIT_STAGE: 1 (default) the measured choice, 0 the 32-K staging of Wave-28E. Writable in code, and setting
+// unit_stage() to 64 / 128 forces that many K so tests can compare them (env parsing accepts "0" -> 0, else 1). Card-4
+// cold-DRAM ABBA over 32 K: 64 K 1.02x .. 1.14x at 64 .. 512 rows on every shape (wo_a from 129 to 384 rows only);
+// 128 K 1.09x .. 1.22x on wo_b and engram_kv at 129 .. 256 rows, but down to 0.86x where fewer threads of a group are idle.
+// KC = 64 has nothing to share for Q6_K.
+inline int& unit_stage() noexcept {
+    static int mode = [] {
+        const char* e = std::getenv("B70_DSV41_Q6K5K_UNIT_STAGE");
+        if (!e || !*e) return 1;
+        return (e[0] == '0' && e[1] == '\0') ? 0 : 1;
+    }();
+    return mode;
+}
+template <class Q, int WM, int WN, class T, bool ROPE = false>
+inline void submit_team(sycl::queue& q, const Args<T>& a, int best = 64) {
+    const int sk = unit_stage() == 1 ? best : unit_stage();
+    if constexpr (TeamKernel<Q, WM, WN, T, ROPE, 128>::UK == 128)
+        if (sk == 128) return void(i8::submit<TeamKernel<Q, WM, WN, T, ROPE, 128>>(q, a));
+    if constexpr (TeamKernel<Q, WM, WN, T, ROPE, 64>::UK == 64)
+        if (sk == 64) return void(i8::submit<TeamKernel<Q, WM, WN, T, ROPE, 64>>(q, a));
+    i8::submit<TeamKernel<Q, WM, WN, T, ROPE>>(q, a);
+}
+
 template <class Q, bool ROPE>
 inline void gemm(sycl::queue& q, const Args<float>& a) {
     if (a.M <= 32) i8::submit<SplitKernel<Q, 4, 1, float, ROPE>>(q, a);
-    else if (a.M <= 128) i8::submit<TeamKernel<Q, 4, 2, float, ROPE>>(q, a);
-    else if (a.M <= 256) i8::submit<TeamKernel<Q, 8, 2, float, ROPE>>(q, a);
-    else i8::submit<TeamKernel<Q, 16, 2, float, ROPE>>(q, a);
+    else if (a.M <= 128) submit_team<Q, 4, 2, float, ROPE>(q, a);
+    else if (a.M <= 256) submit_team<Q, 8, 2, float, ROPE>(q, a, !ROPE && Q::UNIT == 128 ? 128 : 64);
+    else submit_team<Q, 16, 2, float, ROPE>(q, a);
 }
 
 // v2: no idle threads at 33..128 rows, 1.36 / 1.31 / 1.14x at 33 / 48 / 64 and 1.07 / 1.11x at 96 / 128.
@@ -461,9 +515,9 @@ inline void wo_a_q6k_gemm(sycl::queue& q, const uint8_t* W, const Rows& r, hf* y
     const Args<hf> a{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kOLora, 0, kOIn, M, kOGroups, 0u};
     if (M <= 32) i8::submit<SplitKernel<Q6, 4, 2, hf>>(q, a);
     else if (v2 && M <= 64) i8::submit<SplitKernel<Q6, 2, 2, hf>>(q, a);
-    else if (v2 && M <= 128) i8::submit<TeamKernel<Q6, 4, 2, hf>>(q, a);
-    else if (M <= 256) i8::submit<TeamKernel<Q6, 8, 2, hf>>(q, a);
-    else i8::submit<TeamKernel<Q6, 16, 2, hf>>(q, a);
+    else if (v2 && M <= 128) submit_team<Q6, 4, 2, hf>(q, a);
+    else if (M <= 256) submit_team<Q6, 8, 2, hf>(q, a);
+    else submit_team<Q6, 16, 2, hf>(q, a, M <= 384 ? 64 : 32);
 }
 
 // Wave-28M: i8::try_wo_a_prequant for the Q6_K blocks.
@@ -545,14 +599,14 @@ template <class X>
     if (v2 && M <= 32) i8::submit<SplitKernel<Q6, 10, 1, float>>(q, a);        // 40 units of K split evenly, 1.04x
     else if (M <= (v2 ? 64 : 32)) i8::submit<SplitKernel<Q6, 8, 1, float>>(q, a);   // 33..64 rows: 1.10-1.15x
     else if (M <= 128) i8::submit<SplitKernel<Q6, 4, 1, float>>(q, a);
-    else i8::submit<TeamKernel<Q6, 16, 2, float>>(q, a);
+    else submit_team<Q6, 16, 2, float>(q, a);
     return true;
 }
 
 inline void wqb_rope_gemm(sycl::queue& q, const uint8_t* W, const Rows& r, float* y, const float* cs, int M, bool v2) {
     const Args<float> a{W, nullptr, r.x, r.scale, y, nullptr, cs, kQDim, 0, kQLora, M, 1, 0u};
     if (v2 && M <= 32) i8::submit<SplitKernel<Q6, 2, 1, float, true>>(q, a);                 // 1.05-1.06x
-    else if (v2 && M > 32 && M <= 48) i8::submit<TeamKernel<Q6, 2, 2, float, true>>(q, a);   // 1.08-1.10x; 64 rows tie
+    else if (v2 && M > 32 && M <= 48) submit_team<Q6, 2, 2, float, true>(q, a);   // 1.08-1.10x; 64 rows tie
     else gemm<Q6, true>(q, a);
 }
 // y [M, 32768] = x [M, 1280] . W^T (Q6_K), then forward RoPE of the last 64 dims of every head from cs [M, 64], which

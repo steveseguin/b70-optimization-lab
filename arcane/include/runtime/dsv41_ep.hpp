@@ -2715,6 +2715,29 @@ struct Dsv41EpPackXHalfKernel {
 
 }  // namespace gpu_route_detail
 
+// Wave-28Z (B70_DSV41_EP_PREEXPORT_I8). The owner's activations of one exchange as 8-bit token rows of kRow bytes, written by the
+// caller of try_enqueue_preexport_x_i8, with the FP16 rows right behind them. A rank callback asks for rows() or, for its FP16
+// path, half(); either queues the peer copy on the rank's own in-order queue unless the exchange has done so. A prepare
+// callback that returns bool says which: true copies the token rows, false the FP16 rows, ahead of every expert launch.
+struct Ep6TokenRows {
+    static constexpr size_t kRow = 6400, kHalfRow = size_t(kEmbd) * sizeof(sycl::half);
+    static_assert(kRow + kHalfRow <= size_t(kEmbd) * sizeof(float) && kRow % 64 == 0);
+    static constexpr size_t half_offset(int M) noexcept { return size_t(M) * kRow; }
+    sycl::queue* q = nullptr;        // null on the owner, which reads its own rows
+    uint8_t* dst = nullptr;          // this rank's exchange slot
+    const uint8_t* src = nullptr;    // the owner's slot as this rank maps it
+    int M = 0, first = 0, count = 0; // tokens of the exchange, and the span this rank needs
+    bool has_rows = false, has_half = false;   // copied already
+    const uint8_t* rows() const { return pull(0, kRow, has_rows); }
+    const sycl::half* half() const { return reinterpret_cast<const sycl::half*>(pull(half_offset(M), kHalfRow, has_half)); }
+
+  private:
+    const uint8_t* pull(size_t base, size_t row, bool has) const {
+        if (q && !has) q->memcpy(dst + base + size_t(first) * row, src + base + size_t(first) * row, size_t(count) * row);
+        return dst + base;
+    }
+};
+
 struct EpPrimitiveStats {
     uint64_t calls = 0;
     double seconds = 0.0;
@@ -2795,6 +2818,8 @@ public:
     bool preexport_half_enabled() const noexcept { return preexport_half_; }
     // Exchanges that consumed an FP16 pre-export instead of packing x again.
     uint64_t preexport_half_consumed() const noexcept { return preexport_half_consumed_; }
+    bool preexport_i8_enabled() const noexcept { return preexport_i8_ && preexport_x_ && preexport_half_ && overlap_; }
+    uint64_t preexport_i8_consumed() const noexcept { return preexport_i8_consumed_; }
     bool profile_ep_enabled() const noexcept { return profile_ep_; }
     bool gpu_route_enabled() const noexcept { return gpu_route_; }
     bool target_gpu_route_enabled() const noexcept { return target_gpu_route_; }
@@ -3175,6 +3200,32 @@ public:
         return true;
     }
 
+    // Wave-28Z: launch(queue, x, token_rows, x_hf) queues one kernel on the owner queue that writes the 8-bit token rows and,
+    // behind them, the FP16 rows of the pack above. Same slot, fences and mismatch rules as try_enqueue_preexport_x_half: an
+    // exchange that does not consume it packs its FP16 rows again. No extra memory: the slot holds FP32 rows.
+    template <class Launch>
+    bool try_enqueue_preexport_x_i8(int owner_rank, const float* owner_norm_x_dev, int M, Launch&& launch) {
+        reset_preexport_state();
+        if (!preexport_i8_ || !preexport_x_ || !preexport_half_ || !overlap_ || !owner_norm_x_dev) return false;
+        if (owner_rank < 0 || owner_rank >= kEpRanks || M < 1 || M > max_M_) return false;
+        for (int r = 0; r < kEpRanks; ++r)
+            if (r != owner_rank && !peer_ok_[r][owner_rank]) return false;
+        const int target_ph = ex_phase_ ^ 1;
+        uint8_t* dst = own(owner_rank) + off_norm_x_[target_ph];
+        const size_t bytes = size_t(M) * (Ep6TokenRows::kRow + Ep6TokenRows::kHalfRow);
+        if (((reinterpret_cast<uintptr_t>(owner_norm_x_dev) | reinterpret_cast<uintptr_t>(dst)) & 63u) != 0 || bytes > cap_embd_ ||
+            ranges_overlap_bytes(dst, bytes, owner_norm_x_dev, size_t(M) * size_t(kEmbd) * sizeof(float)))
+            return false;
+        preexported_ev_ = launch(q(owner_rank), owner_norm_x_dev, dst,
+                                 reinterpret_cast<sycl::half*>(dst + Ep6TokenRows::half_offset(M)));
+        preexported_i8_ = true;
+        preexported_phase_ = target_ph;
+        preexported_owner_ = owner_rank;
+        preexported_src_ = owner_norm_x_dev;
+        preexported_M_ = M;
+        return true;
+    }
+
     // Owner-side view of the last gather, packed [M, TopK, 5120] FP32. When direct P2P combine
     // skipped building off_gather_, materialize it on demand for test inspection.
     const float* last_gather_dev(int owner_rank) {
@@ -3485,7 +3536,10 @@ private:
                                (preexported_M_ == M);
         // A pre-export is consumed only when its wire matches this exchange. On a
         // mismatch the in-order owner queue overwrites the slot before any reader.
-        const bool was_preexported_fp32 = pre_match && !preexported_half_ && !fp16_x_pull;
+        constexpr bool accepts_tok = std::is_invocable_v<Fn&, int, const EpRankHit*, int, const float*, float*,
+                                                         const sycl::half*, sycl::half*, const Ep6TokenRows*>;
+        const bool tok = accepts_tok && Prepared && pre_match && preexported_i8_ && fp16_x_pull;
+        const bool was_preexported_fp32 = pre_match && !preexported_half_ && !preexported_i8_ && !fp16_x_pull;
         const bool was_preexported_half = pre_match && preexported_half_ && preexport_half_ && fp16_x_pull;
         sycl::event pre_ev = preexported_ev_;
         reset_preexport_state();
@@ -3526,14 +3580,15 @@ private:
         const size_t x_off = off_norm_x_[ph];
         uint8_t* host_x = stage(owner_rank);
         // FP16 pre-export wrote own(owner_rank) + x_off directly, like the FP32 copy.
-        bool exported = was_preexported_fp32 || was_preexported_half, staged = false;
+        bool exported = was_preexported_fp32 || was_preexported_half || tok, staged = false;
+        const size_t half_off = x_off + (tok ? Ep6TokenRows::half_offset(M) : 0);   // the owner's FP16 rows
         const auto owner_ready = [&] {
             struct ClearView {
                 const sycl::half*& view;
                 ~ClearView() { view = nullptr; }
             } clear{active_owner_x_hf_};
             if (fp16_x_pull)
-                active_owner_x_hf_ = reinterpret_cast<const sycl::half*>(own(owner_rank) + x_off);
+                active_owner_x_hf_ = reinterpret_cast<const sycl::half*>(own(owner_rank) + half_off);
             on_owner_ready();
         };
         const auto active = [&](int r) { return !plan.rank_hits[r].empty(); };
@@ -3555,13 +3610,31 @@ private:
                 staged = true;
             }
         };
+        const auto span_of = [&](int r) {
+            if constexpr (TopK == kDsparkTopK) return ep6_dspark_activation_span(plan.rank_hits[r], M, dspark_activation_span_);
+            else return ep6_activation_span(plan.rank_hits[r], M, target_activation_span_);
+        };
+        constexpr bool kHints = std::is_same_v<std::invoke_result_t<PrepareRank&, int, const EpRankHit*, int>, bool>;
+        std::array<bool, kEpRanks> wants_rows{};
+        std::array<Ep6TokenRows, kEpRanks> tok_rows{};
+        if (tok)
+            for (int r = 0; r < kEpRanks; ++r) {
+                tok_rows[size_t(r)] = Ep6TokenRows{nullptr, own(r) + x_off, nullptr, M, 0, M};
+                if (r == owner_rank || !active(r)) continue;
+                const Ep6ActivationSpan span = span_of(r);
+                tok_rows[size_t(r)] = Ep6TokenRows{&q(r), own(r) + x_off, peer(r, owner_rank) + x_off, M, int(span.first), int(span.count)};
+            }
         const auto pull = [&](int r) {
+            if (tok) {   // without a hint the rank callback copies the rows that its plan reads
+                auto& t = tok_rows[size_t(r)];
+                if constexpr (kHints) {
+                    if (wants_rows[size_t(r)]) (void)t.rows(), t.has_rows = true;
+                    else (void)t.half(), t.has_half = true;
+                }
+                return;
+            }
             if (peer_ok_[r][owner_rank]) {
-                Ep6ActivationSpan span{0, M};
-                if constexpr (TopK == kDsparkTopK)
-                    span = ep6_dspark_activation_span(plan.rank_hits[r], M, dspark_activation_span_);
-                else
-                    span = ep6_activation_span(plan.rank_hits[r], M, target_activation_span_);
+                const Ep6ActivationSpan span = span_of(r);
                 const size_t offset = static_cast<size_t>(span.first) * row_x;
                 q(r).memcpy(remote_x(r) + offset, peer(r, owner_rank) + x_off + offset,
                             static_cast<size_t>(span.count) * row_x);
@@ -3580,6 +3653,13 @@ private:
             auto* hit = own(r) + off_hit_[ph];
             float* out = use_fp16_out ? nullptr : reinterpret_cast<float*>(hit);
             const int n = static_cast<int>(hits.size());
+            if constexpr (accepts_tok) {
+                if (tok) {
+                    run_local_experts(r, hits.data(), n, x, out, nullptr,
+                                      use_fp16_out ? reinterpret_cast<sycl::half*>(hit) : nullptr, &tok_rows[size_t(r)]);
+                    return;
+                }
+            }
             if constexpr (accepts_half_out ||
                           std::is_invocable_v<Fn&, int, const EpRankHit*, int, const float*, float*, const sycl::half*>) {
                 const sycl::half* x_hf = fp16_x_pull
@@ -3599,7 +3679,8 @@ private:
         const bool parallel = Prepared && parallel_dispatch_ && peers.parallel();
         auto prepare_rank = [&](int r) {
             const auto& hits = plan.rank_hits[r];
-            prepare_local_experts(r, hits.data(), static_cast<int>(hits.size()));
+            if constexpr (kHints) wants_rows[size_t(r)] = prepare_local_experts(r, hits.data(), static_cast<int>(hits.size()));
+            else prepare_local_experts(r, hits.data(), static_cast<int>(hits.size()));
         };
         const auto prepare_peers = [&] {
             for (int i = 0; i < peers.count; ++i) prepare_rank(peers.ranks[i]);
@@ -3630,7 +3711,9 @@ private:
                 if (exported && !early_map) pre_ev.wait_and_throw();
                 else qo.wait_and_throw();
                 if (early_map) upload_map();
-                if (fp16_x_pull && was_preexported_half) {
+                if (tok) {
+                    ++preexport_i8_consumed_;
+                } else if (fp16_x_pull && was_preexported_half) {
                     ++preexport_half_consumed_;  // pre_ev (the same pack) already completed above
                 } else if (fp16_x_pull) {
                     const size_t n_elems = static_cast<size_t>(M) * static_cast<size_t>(kEmbd);
@@ -3852,6 +3935,7 @@ private:
     const bool async_combine_ = env_flag_on_default_true("B70_DSV41_EP_ASYNC_COMBINE");
     const bool preexport_x_ = env_flag_on_default_true("B70_DSV41_EP_PREEXPORT_X");
     const bool preexport_half_ = env_flag_on_default_true("B70_DSV41_EP_PREEXPORT_HALF");
+    const bool preexport_i8_ = env_flag_on_default_true("B70_DSV41_EP_PREEXPORT_I8");   // Wave-28Z, on top of the FP16 one
     const bool profile_ep_ = env_flag("B70_DSV41_EP_PROFILE", false);
     const bool gpu_route_ = env_flag_on_default_true("B70_DSV41_EP_GPU_ROUTE");
     const bool target_gpu_route_ = target_gpu_route_from_env(gpu_route_);
@@ -3909,6 +3993,8 @@ private:
     int preexported_M_ = 0;
     bool preexported_half_ = false;  // preexported_ev_ is a Dsv41EpPackXHalfKernel, not an FP32 copy
     uint64_t preexport_half_consumed_ = 0;
+    bool preexported_i8_ = false;    // preexported_ev_ wrote token rows and, behind them, FP16 rows
+    uint64_t preexport_i8_consumed_ = 0;
     sycl::event preexported_ev_{};
     std::array<sycl::event, 2> phase_combine_ev_{};
     std::array<bool, 2> phase_combine_valid_{false, false};
@@ -3947,6 +4033,7 @@ private:
         preexported_src_ = nullptr;
         preexported_M_ = 0;
         preexported_half_ = false;
+        preexported_i8_ = false;
         preexported_ev_ = {};
     }
     static bool pack_x_half_aligned(const float* src, const sycl::half* dst, size_t n_elems) noexcept {
