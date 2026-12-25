@@ -701,7 +701,7 @@ ESIMD_INLINE sycl::ext::intel::esimd::simd<float, kMergeCols> merge_two_heads(co
     return acc;
 }
 
-template <class Sink>            // i8fast::RowRecords<MO> or kq::ToScratch
+template <class Sink>            // i8fast::RowRecords<MO>, kq::ToScratch or kq::ToScratch32
 struct EsimdGqa16MergeGateQuantKernel : i8fast::Props {
     SplitParts parts;
     const float* gate;           // [M, 4096]
@@ -724,13 +724,14 @@ struct EsimdGqa16MergeGateQuantKernel : i8fast::Props {
 };
 
 // Where the gate and the records of `wo` are. rec null: the caller wants the attention output. kq_layout: rec takes the rounded
-// rows of kq::launch_quant instead, and `mode` is not used.
+// rows of kq::launch_quant instead, or with kq_p32 those of kq::launch_quant_p32, and `mode` is not used.
 struct GqaGateQuant {
     const float* gate = nullptr;
     void* rec = nullptr;
     size_t cap = 0;
     i8fast::Mode mode = i8fast::Mode::p32;
     bool kq_layout = false;
+    bool kq_p32 = false;
 };
 inline bool gqa16_merge_gate_quant_ok(const float* part_o, const float* part_ms, int M, int splits, const GqaGateQuant& g) noexcept {
     constexpr int K = kXmxHeads * 128;
@@ -757,29 +758,33 @@ inline void submit_merge_gate(sycl::queue& q, const float* part_o, const float* 
 }
 
 // The same for muse::kq and muse::q8p: the rounded rows of launch_mul_sigmoid_gate and kq::launch_quant. Only the scales of a ragged
-// tile need clearing here, so any number of rows pays.
+// tile need clearing here, so any number of rows pays. p32: the rows of kq::launch_quant_p32.
 inline bool gqa16_merge_gate_kq_quant_ok(const float* part_o, const float* part_ms, int M, int splits, const float* gate,
-                                         const void* scratch, size_t cap) noexcept {
+                                         const void* scratch, size_t cap, bool p32 = false) noexcept {
     constexpr int K = kXmxHeads * 128;
-    if (M < 2 || M > df2::kVerifyTreeMaxRows || splits < 2 || splits > detail::kGqaSplitkMaxSplits || !kq::int8_shape_ok(M, K) ||
-        cap < kq::scratch_bytes(M, K)) return false;
+    if (M < 2 || M > df2::kVerifyTreeMaxRows || splits < 2 || splits > detail::kGqaSplitkMaxSplits ||
+        !(p32 ? kq::p32_shape_ok(M, K) : kq::int8_shape_ok(M, K))) return false;
+    const size_t need = p32 ? kq::p32_scratch_bytes(M, K) : kq::scratch_bytes(M, K);
+    if (cap < need) return false;
     const size_t parts = size_t(M) * kXmxHeads * size_t(splits);
-    return i8fast::spans_ok({i8fast::Span{scratch, kq::scratch_bytes(M, K)}, i8fast::Span{part_o, parts * 128 * sizeof(float)},
+    return i8fast::spans_ok({i8fast::Span{scratch, need}, i8fast::Span{part_o, parts * 128 * sizeof(float)},
                              i8fast::Span{part_ms, parts * 2 * sizeof(float)}, i8fast::Span{gate, i8fast::row_floats(M, K)}}, 1);
 }
 // False: nothing was submitted, take GqaSplitKMergeKernel<128> and try_attn_gate_kq_quant.
 [[nodiscard]] inline bool try_gqa16_merge_gate_kq_quant(sycl::queue& q, const float* part_o, const float* part_ms, int M, int splits,
-                                                        const float* gate, void* scratch, size_t cap) {
-    if (!q.is_in_order() || !gqa16_merge_gate_kq_quant_ok(part_o, part_ms, M, splits, gate, scratch, cap)) return false;
-    submit_merge_gate(q, part_o, part_ms, M, splits, gate, kq::to_scratch(scratch, M, kXmxHeads * 128));
+                                                        const float* gate, void* scratch, size_t cap, bool p32 = false) {
+    if (!q.is_in_order() || !gqa16_merge_gate_kq_quant_ok(part_o, part_ms, M, splits, gate, scratch, cap, p32)) return false;
+    if (p32) submit_merge_gate(q, part_o, part_ms, M, splits, gate, kq::to_scratch_p32(scratch, M, kXmxHeads * 128));
+    else submit_merge_gate(q, part_o, part_ms, M, splits, gate, kq::to_scratch(scratch, M, kXmxHeads * 128));
     return true;
 }
 
 // launch_mul_sigmoid_gate and kq::launch_quant in one launch, a thread per row and 256 K. x keeps its ungated values: only for a
 // caller that reads the scratch alone afterwards.
+template <class Sink>            // kq::ToScratch or kq::ToScratch32
 struct AttnGateKqQuantKernel : i8fast::Props {
     const float *x, *gate;
-    kq::ToScratch out;
+    Sink out;
     int M;
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         const int row = int(it.get_global_id(0)), b = int(it.get_global_id(1));
@@ -788,15 +793,19 @@ struct AttnGateKqQuantKernel : i8fast::Props {
         out(v, row, b, M);
     }
 };
-inline bool attn_gate_kq_quant_ok(const float* x, const float* gate, const void* scratch, size_t cap, int M, int K) noexcept {
-    if (!kq::int8_shape_ok(M, K) || cap < kq::scratch_bytes(M, K)) return false;
+inline bool attn_gate_kq_quant_ok(const float* x, const float* gate, const void* scratch, size_t cap, int M, int K, bool p32 = false) noexcept {
+    if (!(p32 ? kq::p32_shape_ok(M, K) : kq::int8_shape_ok(M, K))) return false;
+    const size_t need = p32 ? kq::p32_scratch_bytes(M, K) : kq::scratch_bytes(M, K);
+    if (cap < need) return false;
     const size_t rows = i8fast::row_floats(M, K);
-    return i8fast::spans_ok({i8fast::Span{scratch, kq::scratch_bytes(M, K)}, i8fast::Span{x, rows}, i8fast::Span{gate, rows}}, 1);
+    return i8fast::spans_ok({i8fast::Span{scratch, need}, i8fast::Span{x, rows}, i8fast::Span{gate, rows}}, 1);
 }
-[[nodiscard]] inline bool try_attn_gate_kq_quant(sycl::queue& q, const float* x, const float* gate, void* scratch, size_t cap, int M, int K) {
-    if (!q.is_in_order() || !attn_gate_kq_quant_ok(x, gate, scratch, cap, M, K)) return false;
-    prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(M), size_t(K / 256)}, {1, 1}),
-                             AttnGateKqQuantKernel{{}, x, gate, kq::to_scratch(scratch, M, K), M}));
+[[nodiscard]] inline bool try_attn_gate_kq_quant(sycl::queue& q, const float* x, const float* gate, void* scratch, size_t cap, int M, int K,
+                                                 bool p32 = false) {
+    if (!q.is_in_order() || !attn_gate_kq_quant_ok(x, gate, scratch, cap, M, K, p32)) return false;
+    const sycl::nd_range<2> range({size_t(M), size_t(K / 256)}, {1, 1});
+    if (p32) prof_emit(q.parallel_for(range, AttnGateKqQuantKernel<kq::ToScratch32>{{}, x, gate, kq::to_scratch_p32(scratch, M, K), M}));
+    else prof_emit(q.parallel_for(range, AttnGateKqQuantKernel<kq::ToScratch>{{}, x, gate, kq::to_scratch(scratch, M, K), M}));
     return true;
 }
 
@@ -814,7 +823,7 @@ inline bool submit_gqa16_xmx(sycl::queue& q, GqaXmxArgsOf<WIDE> a, float* out, f
     prof_emit(q.parallel_for(sycl::nd_range<3>({tiles, size_t(a.splits), size_t(kXmxHeads)}, {t_wg, 1, size_t(H_WG)}),
                              EsimdGqa16SplitK<H_WG, T_WG, IN_FLIGHT, AHEAD, WIDE>{a}));
     if (a.splits > 1) {
-        if (gq.rec && (gq.kq_layout ? try_gqa16_merge_gate_kq_quant(q, a.out, a.ms, a.M, a.splits, gq.gate, gq.rec, gq.cap)
+        if (gq.rec && (gq.kq_layout ? try_gqa16_merge_gate_kq_quant(q, a.out, a.ms, a.M, a.splits, gq.gate, gq.rec, gq.cap, gq.kq_p32)
                                     : try_gqa16_merge_gate_quant(q, a.out, a.ms, a.M, a.splits, gq))) return true;
         constexpr int kMerge = detail::kGqaSplitkNsg;
         prof_emit(q.parallel_for(sycl::nd_range<1>(rows * kXmxHeads * 16, kMerge * 16),

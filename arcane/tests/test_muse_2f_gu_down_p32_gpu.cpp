@@ -203,7 +203,7 @@ template <class Q> constexpr int graph_ks() {
     else return kq::kUnevenKs<Q>;
 }
 template <class Q> using GateUp = kq::SplitKernel<Q, 1, 1, 1, true>;
-template <class Q> using GateUpRows = kq::SplitKernel<Q, 1, 1, 2, true, false, true>;
+template <class Q> using GateUpRows = kq::SplitKernel<Q, 1, 1, 2, true, false, false, true>;
 size_t weight_bytes(uint32_t type, int N, int K) { return type == GGML_Q8_0_P ? q8p::weight_bytes(N, K) : kq::weight_bytes(type, N, K); }
 
 template <class F>
@@ -470,7 +470,7 @@ void launch_tests(sycl::queue& q) {
     check(!kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 17, true, true, room) && !kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 16, true, true, need - 1) &&
           !kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 16, false, true, room), at + " gate / up: the launcher refuses");
     const auto dn = [&](const void* r, size_t c, int M, int K = kFf) { return down_ok(D::TYPE, down, r, c, K, M); };
-    check(dn(ff.p, need, 16) && !dn(ff.p, need - 1, 16) && !dn(ff.p, room, 17) && !dn(ff.p, room, 1) && !dn(ff.p, room, -1) && !dn(ff.p, room, 16, 100) && !dn(ff.p, room, 16, 65536) &&
+    check(dn(ff.p, need, 16) && !dn(ff.p, need - 1, 16) && dn(ff.p, room, 17) && !dn(ff.p, room, 33) && !dn(ff.p, room, 1) && !dn(ff.p, room, -1) && !dn(ff.p, room, 16, 100) && !dn(ff.p, room, 16, 65536) &&
           !dn(nullptr, room, 16) && !dn(ff.p + 1, room, 16) && !dn(norm.p, room, 16) && !dn(d.p, room, 16) && !dn(reinterpret_cast<const void*>(~uintptr_t(63)), ~size_t(0), 16), at + " down: refusals");
     sycl::queue loose(q.get_context(), q.get_device());
     check(!try_down(loose, D::TYPE, down, ff.p, room, kFf, 16) && !kq::try_int8(loose, up(ff.p), norm.p, act.p, cap, kE, 16, true, true, room), at + " an out-of-order queue");

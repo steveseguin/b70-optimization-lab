@@ -415,6 +415,11 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Wave-2F, B70_MUSE_KQ_FUSE_GU_DOWN = 1 (default) | 0: up to 16 rows, the int8 gate / up of Q5_K / Q6_K tiles leaves its result as
     // rounded rows for `down`, with one scale per 32 K instead of 256. Other bits than 0, and closer to FP32. Not in Lossless.
     const bool kq_fuse_gu_down_ = env_flag("B70_MUSE_KQ_FUSE_GU_DOWN", true);
+    // Wave-2G, B70_MUSE_KQ_P32_ALL = 0 (default) | 1: up to 32 rows, every int8 projection on Q5_K / Q6_K / Q8_0_P reads rows with one
+    // scale per 32 K (1.6-2.4x lower relL2), and 17 .. 32 rows fold the weights once; FUSE_GU_DOWN then also holds for those.
+    // Default 0 keeps p256 on qkv/wo/gate_up/head (faster live at M<=16) and p32 on `down` via FUSE_GU_DOWN. Not in Lossless.
+    const bool kq_p32_all_ = env_flag("B70_MUSE_KQ_P32_ALL", false);
+    bool kq_use_p32(int M) const noexcept { return kq_p32_all_ && muse::kq::p32_shape_ok(M, 256); }
     // Wave-2D, B70_MUSE_Q8P_XMX = 1 (default) | 0: Q8_0 projections planar, in the same number of bytes, on muse::q8p. 0 keeps them
     // raw, on launch_gemm, with the same bits in Lossless. 8-bit activations from B70_MUSE_Q8P_MIN_M rows on.
     const bool q8p_xmx_on_ = env_flag("B70_MUSE_Q8P_XMX", true);
@@ -1307,8 +1312,8 @@ public:
             std::fprintf(stderr, "[Muse] int8 DPAS: off\n");
         if (kq_q5k_ + kq_q6k_) {
             const std::string from = kq_int8_on() ? "min_M=" + std::to_string(kq_min_m_) : "off";
-            std::fprintf(stderr, "[Muse] KQ XMX tiles: %zu (Q5_K=%zu Q6_K=%zu), int8 %s, fuse_gu_down=%d (lossless exact)\n",
-                         kq_q5k_ + kq_q6k_, kq_q5k_, kq_q6k_, from.c_str(), int(kq_fuse_gu_down_));
+            std::fprintf(stderr, "[Muse] KQ XMX tiles: %zu (Q5_K=%zu Q6_K=%zu), int8 %s, fuse_gu_down=%d p32_all=%d (int8 only; lossless exact)\n",
+                         kq_q5k_ + kq_q6k_, kq_q5k_, kq_q6k_, from.c_str(), int(kq_fuse_gu_down_), int(kq_p32_all_));
         }
         if (q8p_matrices_) {
             const std::string from = kq_int8_on() ? "min_M=" + std::to_string(q8p_min_m_) : "off";
@@ -1319,10 +1324,27 @@ public:
                      fa2_128_ && !quality_.q8_kv ? "on" : "off", gqa16_decode_ ? "on" : "off",
                      gqa16_xmx_ && !quality_.q8_kv && tp_ == 1 ? "on" : "off");
         if (wide_rows_) {   // every matrix on the int8 kernels, or none of it
-            bool all = uniform_q4k_ && head_.vnni_packed;
+            bool all_vnni = uniform_q4k_ && head_.vnni_packed;
             for (const Layer& w : ranks_[0].layers)
-                all = all && qkv_vnni(w) && w.wo.vnni_packed && w.ff_gate.vnni_packed && w.up.vnni_packed && w.down.vnni_packed;
-            if (!all) wide_rows_ = 0;
+                all_vnni = all_vnni && qkv_vnni(w) && w.wo.vnni_packed && w.ff_gate.vnni_packed && w.up.vnni_packed && w.down.vnni_packed;
+            // Or on those of muse::kq and muse::q8p. K and V may be raw Q5_K, too narrow for tiles: launch_gemm takes up to 32 rows.
+            // Q8_0_P fused gate/up is refused by kq_int8(), so require non-Q8_0_P gate/up. Gate each min_M on whether that format is used.
+            const auto kq_or_raw = [](const MuseWeight& w) { return w.kq_xmx || (w.type == GGML_Q5_K && !w.vnni_packed); };
+            bool uses_kq = head_.kq_xmx && head_.type != GGML_Q8_0_P;
+            bool uses_q8p = head_.kq_xmx && head_.type == GGML_Q8_0_P;
+            bool all_kq = kq_int8_on() && head_.kq_xmx;
+            for (const Layer& w : ranks_[0].layers) {
+                for (const MuseWeight* m : {&w.wq, &w.wk, &w.wv, &w.gate, &w.wo, &w.ff_gate, &w.up, &w.down}) {
+                    if (m->kq_xmx) {
+                        if (m->type == GGML_Q8_0_P) uses_q8p = true;
+                        else uses_kq = true;
+                    }
+                }
+                all_kq = all_kq && w.wq.kq_xmx && w.gate.kq_xmx && w.wo.kq_xmx && w.ff_gate.kq_xmx && w.up.kq_xmx && w.down.kq_xmx &&
+                         w.ff_gate.type != GGML_Q8_0_P && w.up.type != GGML_Q8_0_P && kq_or_raw(w.wk) && kq_or_raw(w.wv);
+            }
+            all_kq = all_kq && (!uses_kq || kq_min_m_ <= 17) && (!uses_q8p || q8p_min_m_ <= 17);
+            if (!all_vnni && !all_kq) wide_rows_ = 0;
         }
         if (wide_env_)
             std::fprintf(stderr, "[Muse] wide tree: %s (lossless and sampling off)\n",
@@ -1935,16 +1957,17 @@ private:
                  size_t p32_room = 0) {
         if (!kq_use_int8(m.type, M) || K > bf16x2_max_k_) return false;
         auto& s = bf16x2_scratch(queue, K);
+        const bool p32 = kq_use_p32(M);
         for (Rank& a : ranks_) {
             if (&a.bf16x2 != &s) continue;
-            same = same && a.kq_tag.holds(s.use, x, M, K);
+            same = same && a.kq_tag.holds(s.use, x, M, K, p32);
             need_records(records, same);
             a.kq_tag.x = nullptr;   // after a refusal nothing may be reused
             const size_t cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
-            if (m.type == GGML_Q8_0_P ? gate_up || !muse::q8p::try_int8(queue, m, x, s.prefill_packed, cap, K, M, same)
-                                      : !muse::kq::try_int8(queue, m, x, s.prefill_packed, cap, K, M, gate_up, same, p32_room))
+            if (m.type == GGML_Q8_0_P ? gate_up || !muse::q8p::try_int8(queue, m, x, s.prefill_packed, cap, K, M, same, 0, p32)
+                                      : !muse::kq::try_int8(queue, m, x, s.prefill_packed, cap, K, M, gate_up, same, p32_room, p32))
                 return false;
-            a.kq_tag.set(s.use, x, M, K);
+            a.kq_tag.set(s.use, x, M, K, p32);
             return true;
         }
         return false;
@@ -2015,7 +2038,7 @@ private:
         const muse::kq::Mats d = kq_down_mats(r, w);
         if (!(d.type == GGML_Q8_0_P ? muse::q8p::int8_p32_ok(d, ff_gate, room, F, M) : muse::kq::int8_p32_ok(d, ff_gate, room, F, M))) return 0;
         return muse::kq::gate_up_p32_ok(kq_gate_up_mats(r, w, a.ff_gate), a.norm, bf16x2_scratch(devs_[r].q, E).prefill_packed,
-                                        muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), E, M, false, room) ? room : 0;
+                                        muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), E, M, false, room, kq_use_p32(M)) ? room : 0;
     }
     // `down` on the rows that such a gate / up left. No FP32 rows exist, so there is no other path. It overwrites a.norm, whose
     // rounded rows are still in the scratch: they must not be taken for the new values.
@@ -2034,8 +2057,8 @@ private:
         if (!fused_env() || !m.count || !kq_use_int8(m.type, M) || K > bf16x2_max_k_ || !devs_[r].q.is_in_order()) return false;
         const auto& s = bf16x2_scratch(devs_[r].q, K);
         const size_t cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
-        if (m.type != GGML_Q8_0_P) return muse::kq::int8_ok(m, x, s.prefill_packed, cap, K, M, gate_up, true);
-        return !gate_up && muse::q8p::int8_ok(m, x, s.prefill_packed, cap, K, M, true);
+        if (m.type != GGML_Q8_0_P) return muse::kq::int8_ok(m, x, s.prefill_packed, cap, K, M, gate_up, true, kq_use_p32(M));
+        return !gate_up && muse::q8p::int8_ok(m, x, s.prefill_packed, cap, K, M, true, kq_use_p32(M));
     }
     // All four: a matrix that stayed raw reads a.norm itself.
     bool kq_qkv_ready(int r, const Layer& w, int M) {
@@ -2055,9 +2078,9 @@ private:
         m.add(w.wo.ptr, ranks_[r].norm, w.wo.N);
         return kq_ready(r, m, attn, w.wo.K, M, false);
     }
-    // A kernel has just written the rounded rows of x, but not x. The mark in s.use also keeps the BF16 and i8fast kernels off them.
+    // A kernel has just written the rounded rows of x, in the layout of kq_use_p32(M), but not x. The mark in s.use also keeps the BF16 and i8fast kernels off them.
     void kq_records(int r, const float* x, int K, int M) {
-        ranks_[r].kq_tag.set(bf16x2_scratch(devs_[r].q, K).use, x, M, K);
+        ranks_[r].kq_tag.set(bf16x2_scratch(devs_[r].q, K).use, x, M, K, kq_use_p32(M));
     }
 
     // The two int8 launches of a layer that read a.norm. `ready` asks whether the launch would be accepted with the rounded
@@ -2114,7 +2137,7 @@ private:
             }
         }
         if (ready_kq && muse::normfast::try_post_norm_kq_quant(queue, args, bf16x2_scratch(queue, E).prefill_packed,
-                                                               muse::i8fast::prefill_packed_bytes(bf16x2_max_k_))) {
+                                                               muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), kq_use_p32(M))) {
             kq_records(r, a.norm, E, M);
             return true;
         }
@@ -2376,7 +2399,7 @@ private:
                         });
                     if (kq_wo && kq_merge_gate_quant_)
                         gq = {a.gate, bf16x2_scratch(queue, w.wo.K).prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_),
-                              muse::i8fast::Mode::p256, true};
+                              muse::i8fast::Mode::p256, true, kq_use_p32(M)};
                     if (wide ? muse::try_launch_muse_gqa16_xmx_wide(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                     scale, w.plan.window, wide, gq, &gated_records)
                              : muse::try_launch_muse_gqa16_xmx(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
@@ -2446,7 +2469,7 @@ private:
                 return true;
             });
         if (!gated_records && kq_wo && muse::try_attn_gate_kq_quant(queue, attn, a.gate, bf16x2_scratch(queue, w.wo.K).prefill_packed,
-                                                                    muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), M, w.wo.K)) {
+                                                                    muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), M, w.wo.K, kq_use_p32(M))) {
             kq_records(r, attn, w.wo.K, M);
             gated_records = true;
         }

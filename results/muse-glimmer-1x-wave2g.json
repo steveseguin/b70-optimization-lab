@@ -1,0 +1,83 @@
+{
+  "wave": "2G",
+  "title": "Universal ToScratch32 + 1-Fold MT=4 M=32 + Cold-DRAM WK Re-Sweep + Q8_0_P qkv WK=4 + Opt-In Wide-DDTree M=32 (UD-Q5_K_XL)",
+  "date": "2026-12-25",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 Xe2 cores, 32 GiB VRAM)",
+  "tu_scope": "muse_tu.o ONLY",
+  "binary_sha256": "c23905339406088facd5204cbf5ec5e213ab0a885d95ad47471836229341e241",
+  "baseline_sha256": "4e45f8694c8b8d6e1cd261afac778d8dfb9550eff1d6cd2fb1ac847b3a4af833",
+  "zeinfo": {
+    "images": 63,
+    "kernels": 5685,
+    "spills": 19,
+    "private_kernels": 19,
+    "thread_buffer_kernels": 44,
+    "new_or_changed": [],
+    "raw_muse_audit": {"kernels": 591, "bad": 0}
+  },
+  "defaults": {
+    "B70_MUSE_KQ_P32_ALL": 0,
+    "B70_MUSE_KQ_FUSE_GU_DOWN": 1,
+    "B70_MUSE_WIDE_TREE": 0,
+    "q8p_split_ks": "kq::wide_norm(width, K) ? 2 : 4"
+  },
+  "standalone_final3": {
+    "checks": 3066,
+    "failures": 0,
+    "audit": {"kernels": 519, "bad": 0},
+    "new_gpu_faults": 0,
+    "syn_bmg": "rc=0 errors=0 warnings=0",
+    "syn_lpg": "rc=0 errors=0",
+    "relL2_down_M16": {
+      "Q5_K_plain": {"p256": 0.015919, "p32": 0.0094275, "ratio": 1.69},
+      "Q5_K_heavy": {"p256": 0.024031, "p32": 0.010722, "ratio": 2.24},
+      "Q6_K_plain": {"p256": 0.015704, "p32": 0.0097892, "ratio": 1.60},
+      "Q6_K_heavy": {"p256": 0.023745, "p32": 0.0098989, "ratio": 2.40},
+      "Q8_0_P_plain": {"p256": 0.015431, "p32": 0.0090143, "ratio": 1.71},
+      "Q8_0_P_heavy": {"p256": 0.024326, "p32": 0.010235, "ratio": 2.38}
+    },
+    "cold_dram_proj_ms": {"M16": 42.44, "M32": 53.35, "ratio": 1.2570}
+  },
+  "audits": {
+    "codex_astra_6_3_xhigh_cumulative_w2efg": {"verdict": "FIX-FIRST", "P0": 0, "P1": 3, "P2": 4, "folded": "all P1 + clean P2"},
+    "carbon_pro_wave2g": {"verdict": "FIX-FIRST", "P0": 0, "P1": 1, "P2": 4, "folded": "all P1 + clean P2"}
+  },
+  "live_card0": {
+    "model": "unsloth/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+    "draft": "unsloth/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+    "ctx": 8192,
+    "kv": "f16",
+    "effort": "low",
+    "gen": 256,
+    "vram_default_gib": 22.63,
+    "vram_wide_tree_gib": 22.64,
+    "total_new_gpu_faults": 0,
+    "plain_ll": {"mean_tok_s": 25.252, "code": 25.260, "math": 25.257, "prose": 25.239, "P2048": 465.1, "P4096": 451.8, "shas_ok": true},
+    "df2_ll_spec3": {"mean_tok_s": 49.743, "code": 49.704, "math": 59.869, "prose": 39.655, "shas_ok": true},
+    "df2_bal": {"mean_tok_s": 106.446, "code": 97.842, "math": 160.663, "prose": 60.832, "P2048": 2079.1, "P4096": 2016.0},
+    "df2_spd": {"mean_tok_s": 120.376, "code": 106.079, "math": 193.842, "prose": 61.208, "P2048": 2083.5, "P4096": 2015.1},
+    "df2_spd_p32_all_1": {"mean_tok_s": 109.115, "code": 100.127, "math": 165.240, "prose": 61.978},
+    "df2_spd_wide_tree_1": {"mean_tok_s": 105.464, "code": 94.383, "math": 168.875, "prose": 53.133},
+    "prof_df2_spd_math": {
+      "steps": 28, "tok_per_step": 9.11, "wall_ms": 47.961, "gpu_busy_pct": 98.7, "launches": 532.0,
+      "gate_up_ms": 18.110, "gate_up_gbs": 548.1,
+      "down_ms": 10.675, "down_gbs": 523.3,
+      "qkv_gate_ms": 5.876, "qkv_gate_gbs": 458.0,
+      "wo_ms": 2.604, "wo_gbs": 461.4,
+      "head_ms": 1.815, "head_gbs": 509.3,
+      "df2_draft_ms": 5.510, "attention_ms": 1.104, "post_norm_add_ms": 0.709
+    },
+    "prof_df2_spd_p32_math": {
+      "steps": 30, "tok_per_step": 8.50, "wall_ms": 52.110, "gpu_busy_pct": 98.9, "launches": 536.2,
+      "gate_up_ms": 18.941, "down_ms": 10.661, "qkv_gate_ms": 6.187, "wo_ms": 2.632,
+      "attention_ms": 2.464, "post_norm_add_ms": 2.296
+    },
+    "safety": {
+      "O_mode_1_0_2_0": ["14e42e803951", "14e42e803951", "14e42e803951", "14e42e803951", "14e42e803951"],
+      "mid_seq_err": "@@ERR bad_option",
+      "code64_ll_rt": "874876ba89b7",
+      "cli_17x23_391": true
+    }
+  }
+}

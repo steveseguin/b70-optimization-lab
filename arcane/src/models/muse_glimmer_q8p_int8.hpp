@@ -241,24 +241,24 @@ struct SimtQ80PKpar : Props {
 // ---------------------------------------------------------------------------------------------------------------------
 // GEMM on the rounded rows of kq::launch_quant, with the sums of kq::SplitKernel and kq::TeamKernel
 // ---------------------------------------------------------------------------------------------------------------------
-// Few rows. A work-group owns 16 WM rows of 16 columns; WK threads take every WK-th 256 K of them and add up through SLM. The
+// Few rows. A work-group owns 8 MT WM rows of 16 columns; WK threads take every WK-th 256 K of them and add up through SLM. The
 // bits of a row do not depend on M or WM. P32: rows of kq::p32_scratch_bytes, as in kq::SplitKernel.
-template <int WK, int WM, Hint H = Hint::none, bool P32 = false>
+template <int WK, int WM, Hint H = Hint::none, bool P32 = false, int MT = 2>
 struct Q8SplitKernel : Props {
-    static constexpr int MT = 2, WG = WK * WM, ROWS = 16 * WM, COLS = 16, kLocal = WG;
-    static constexpr uint32_t PART = MT * 512;
-    static constexpr uint32_t SLM = WG * PART;
-    static_assert((WK == 1 || WK == 2 || WK == 3 || WK == 4 || WK == 6 || WK == 8) && WG <= 64 && SLM <= 64 * 1024 && (!P32 || WM == 1));
+    static constexpr int WG = WK * WM, TROWS = 8 * MT, ROWS = TROWS * WM, COLS = 16, kLocal = WG;
+    static constexpr uint32_t PART = MT * 512u, SLM = WK > 1 ? uint32_t(WG) * PART : 64u;
+    static_assert((WK == 1 || WK == 2 || WK == 3 || WK == 4 || WK == 6 || WK == 8) && WG <= 64 && SLM <= 64 * 1024 && (!P32 || WM == 1) &&
+                  (MT == 2 || (MT == 4 && P32 && WM == 1)));
     Args a;
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         es::slm_init<SLM>();
         constexpr auto al = es::properties{es::alignment<64>};
         const int id = int(it.get_local_id(1)), tk = id / WM, part = id % WM, M = a.M;
-        const int m0 = int(it.get_group(0)) * ROWS + part * 16;
+        const int m0 = int(it.get_group(0)) * ROWS + part * TROWS;
         const Plane p = kq::plane(a, int(it.get_group(1)) * COLS);
         const Tiles tl = tiles(p, a.K, p.n);
-        const int rows = M - m0 < 16 ? M - m0 : 16;
+        const int rows = M - m0 < TROWS ? M - m0 : TROWS;
         const unsigned width = unsigned(a.K) - 1u, height = unsigned(M) - 1u;
         const es::simd<int32_t, 128> bias = kBias;
 
@@ -273,32 +273,38 @@ struct Q8SplitKernel : Props {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const es::simd<int8_t, 512> w = codes<H>(tl, b * 8 + i);
-                        es::simd<uint32_t, 128> x = esx::lsc_load_2d<uint32_t, 8, 16, 1, false, false>(
-                            reinterpret_cast<const uint32_t*>(a.x), width, height, width, b * 64 + i * 8, m0);
-                        es::simd<float, 16> s = es::block_load<float, 16>(a.scale + size_t(b * 8 + i) * a.pad + m0, al);
                         const es::simd<float, 16> d = scale_of<64>(dv, i);
-                        kq::mac_p32(acc[0], bias, w, x.template bit_cast_view<int8_t>().template select<256, 1>(0), d, s.template select<8, 1>(0));
-                        if (rows > 8) kq::mac_p32(acc[1], bias, w, x.template bit_cast_view<int8_t>().template select<256, 1>(256), d, s.template select<8, 1>(8));
+                        #pragma unroll
+                        for (int h = 0; h < MT / 2; ++h) {   // 16 rows
+                            if (h == 0 || rows > 16) {
+                                es::simd<uint32_t, 128> x = esx::lsc_load_2d<uint32_t, 8, 16, 1, false, false>(   // rows from M on read as zero
+                                    reinterpret_cast<const uint32_t*>(a.x), width, height, width, b * 64 + i * 8, m0 + h * 16);
+                                es::simd<float, 16> s = es::block_load<float, 16>(a.scale + size_t(b * 8 + i) * a.pad + m0 + h * 16, al);
+                                kq::mac_p32(acc[h * 2], bias, w, x.template bit_cast_view<int8_t>().template select<256, 1>(0), d, s.template select<8, 1>(0));
+                                if (rows > h * 16 + 8)
+                                    kq::mac_p32(acc[h * 2 + 1], bias, w, x.template bit_cast_view<int8_t>().template select<256, 1>(256), d, s.template select<8, 1>(8));
+                            }
+                        }
                     }
-                    continue;
+                } else {
+                    const es::simd<float, 16> s = es::block_load<float, 16>(a.scale + size_t(b) * a.pad + m0, al);
+                    Acc t[MT];
+                    #pragma unroll
+                    for (int i = 0; i < MT; ++i) t[i] = 0.0f;
+                    es::simd<float, 16> dsum = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const es::simd<int8_t, 512> w = codes<H>(tl, b * 8 + i);
+                        es::simd<uint32_t, 128> x = esx::lsc_load_2d<uint32_t, 8, 16, 1, false, false>(   // rows from M on read as zero
+                            reinterpret_cast<const uint32_t*>(a.x), width, height, width, b * 64 + i * 8, m0);
+                        es::simd<float, 16> d = scale_of<64>(dv, i);
+                        if (i & 1) d = -d;
+                        dsum += d;
+                        kq::mac(t[0], bias, w, x.template bit_cast_view<int8_t>().template select<256, 1>(0), d);
+                        if (rows > 8) kq::mac(t[1], bias, w, x.template bit_cast_view<int8_t>().template select<256, 1>(256), d);
+                    }
+                    kq::close_block<MT>(acc, t, dsum, s);
                 }
-                const es::simd<float, 16> s = es::block_load<float, 16>(a.scale + size_t(b) * a.pad + m0, al);
-                Acc t[MT];
-                #pragma unroll
-                for (int i = 0; i < MT; ++i) t[i] = 0.0f;
-                es::simd<float, 16> dsum = 0.0f;
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const es::simd<int8_t, 512> w = codes<H>(tl, b * 8 + i);
-                    es::simd<uint32_t, 128> x = esx::lsc_load_2d<uint32_t, 8, 16, 1, false, false>(   // rows from M on read as zero
-                        reinterpret_cast<const uint32_t*>(a.x), width, height, width, b * 64 + i * 8, m0);
-                    es::simd<float, 16> d = scale_of<64>(dv, i);
-                    if (i & 1) d = -d;
-                    dsum += d;
-                    kq::mac(t[0], bias, w, x.template bit_cast_view<int8_t>().template select<256, 1>(0), d);
-                    if (rows > 8) kq::mac(t[1], bias, w, x.template bit_cast_view<int8_t>().template select<256, 1>(256), d);
-                }
-                kq::close_block<MT>(acc, t, dsum, s);
             }
         }
         if constexpr (WK == 1) {
@@ -508,10 +514,22 @@ inline void narrow_rows(sycl::queue& q, const Args& a, int width, int rows, int 
     return true;
 }
 
+// Threads that split the K of 16 columns on rows with a scale per 32 K, measured as for kq::project_p32: four, but for Q, K, V and the
+// attention gate in one launch (8704 columns) two up to 16 rows and three up to 32.
 inline constexpr int kP32Ks = 4;
-// Threads that split the K of 16 columns. Two fit in 2048 threads for qkv (32 L), qkv+gate (4 L) and wo (8 L),
-// avoiding the wave-2 spillover and skew of 4/8 (t8.run: qkv 1.417x, qkv+gate 1.236x, wo 1.043x at M=16); K > 6656 (`down` p256) keeps 4.
-inline constexpr int split_ks(int, int K = 0) noexcept { return K > 6656 ? 4 : 2; }
+template <int MT> inline constexpr int kP32WideKs = MT == 2 ? 2 : 3;
+// Note: q8p excludes vocab heads (`head_` uses matrix(), not projection()), so width >= 65536 does not reach here.
+inline void project_p32(sycl::queue& q, const Args& a, int width) {
+    const auto go = [&]<int MT>() {
+        if (kq::wide_norm(width, a.K)) kq::submit<Q8SplitKernel<kP32WideKs<MT>, 1, Hint::none, true, MT>>(q, a, width);
+        else kq::submit<Q8SplitKernel<kP32Ks, 1, Hint::none, true, MT>>(q, a, width);
+    };
+    if (a.M <= 16) go.template operator()<2>();
+    else go.template operator()<4>();
+}
+// Threads that split the K of 16 columns on rows with a scale per 256 K (row bits are invariant for a fixed WK).
+// qkv, wo, and down take 4; qkv+gate (8704 x 6656) takes 2 (verified live on qkv_gate: 5.991 -> 5.887 ms; p256 cold-DRAM sweep not separate).
+inline constexpr int split_ks(int width, int K) noexcept { return kq::wide_norm(width, K) ? 2 : 4; }
 
 inline void int8_rows(sycl::queue& q, const Args& a, int width, int force_ks = 0) {
     const auto split = [&]<int WK>() {
@@ -550,10 +568,12 @@ inline bool spans_apart(const Mats& mats, const i8fast::Span& room, int K, int M
     }
     return true;
 }
-// Whether try_int8() takes this call on an in-order queue. x is not looked at with `same`.
-inline bool int8_ok(const Mats& mats, const float* x, const void* scratch, size_t cap, int K, int M, bool same) noexcept {
-    if (!kq::int8_shape_ok(M, K) || cap < kq::scratch_bytes(M, K) || !mats_ok(mats, K, M)) return false;
-    const i8fast::Span room{scratch, kq::scratch_bytes(M, K)};
+// Whether try_int8() takes this call on an in-order queue. x is not looked at with `same`. p32_in: as in kq::int8_ok.
+inline bool int8_ok(const Mats& mats, const float* x, const void* scratch, size_t cap, int K, int M, bool same, bool p32_in = false) noexcept {
+    if (!(p32_in ? kq::p32_shape_ok(M, K) : kq::int8_shape_ok(M, K))) return false;
+    const size_t need = p32_in ? kq::p32_scratch_bytes(M, K) : kq::scratch_bytes(M, K);
+    if (cap < need || !mats_ok(mats, K, M)) return false;
+    const i8fast::Span room{scratch, need};
     return (same ? i8fast::spans_ok({room}, 0) : i8fast::spans_ok({room, {x, i8fast::row_floats(M, K)}}, 1)) && spans_apart(mats, room, K, M);
 }
 // The same for try_int8_p32().
@@ -562,17 +582,22 @@ inline bool int8_p32_ok(const Mats& mats, const void* rows, size_t cap, int K, i
     return need && cap >= need && mats_ok(mats, K, M) && i8fast::spans_ok({{rows, need}}, 0) && spans_apart(mats, {rows, need}, K, M);
 }
 
-// y[i] = x . W[i]^T. x and every output must not overlap the scratch, which holds kq::scratch_bytes(M, K). same: it still holds
-// the rounded rows of this x, from here or from kq::try_int8, and x is not read.
+// y[i] = x . W[i]^T. x and every output must not overlap the scratch, which holds kq::scratch_bytes(M, K), or kq::p32_scratch_bytes(M, K)
+// with p32_in. same: it still holds the rounded rows of this x in that layout, from here or from kq::try_int8, and x is not read.
+// force_ks: only for scales per 256 K.
 [[nodiscard]] inline bool try_int8(sycl::queue& q, const Mats& mats, const float* x, void* scratch, size_t cap, int K, int M, bool same,
-                                   int force_ks = 0) {
-    if (!q.is_in_order() || !int8_ok(mats, x, scratch, cap, K, M, same)) return false;
-    if (!same) kq::launch_quant(q, x, scratch, M, K);
+                                   int force_ks = 0, bool p32_in = false) {
+    if (!q.is_in_order() || (p32_in && force_ks) || !q8p::int8_ok(mats, x, scratch, cap, K, M, same, p32_in)) return false;
+    if (!same) {
+        if (p32_in) kq::launch_quant_p32(q, x, scratch, M, K);
+        else kq::launch_quant(q, x, scratch, M, K);
+    }
     Args a = kq::args(mats, K, M);
     a.x = static_cast<const int8_t*>(scratch);
     a.scale = reinterpret_cast<const float*>(a.x + size_t(M) * K);
     a.pad = kq::pad32(M);
-    int8_rows(q, a, mats.width(), force_ks);
+    if (p32_in) project_p32(q, a, mats.width());
+    else int8_rows(q, a, mats.width(), force_ks);
     return true;
 }
 
@@ -583,7 +608,7 @@ inline bool int8_p32_ok(const Mats& mats, const void* rows, size_t cap, int K, i
     a.x = static_cast<const int8_t*>(rows);
     a.scale = reinterpret_cast<const float*>(a.x + size_t(M) * K);
     a.pad = kq::pad32(M);
-    kq::submit<Q8SplitKernel<kP32Ks, 1, Hint::none, true>>(q, a, mats.width());
+    project_p32(q, a, mats.width());
     return true;
 }
 

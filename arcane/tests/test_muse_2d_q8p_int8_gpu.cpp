@@ -463,7 +463,7 @@ void int8_bits(sycl::queue& q) {
     }
     for (int M : {2, 5, 16, 32, 33, 64, 129, 256, 257, 512}) {
         // One launch for four matrices, and the rounded rows once for all, against single launches with the same split.
-        const int ks = q8::split_ks(W);
+        const int ks = q8::split_ks(W, K);
         kq::Mats m{.type = GGML_Q8_0_P};
         size_t out = 0;
         q.fill(y.p, -7.0f, y.n), q.fill(z.p, -7.0f, z.n);
