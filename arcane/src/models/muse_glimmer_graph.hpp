@@ -348,6 +348,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool post_norm_fast_ = muse::env_auto_switch("B70_MUSE_POST_NORM_FAST");
     const bool post_norm_quant_ = muse::env_auto_switch("B70_MUSE_POST_NORM_QUANT");
     const bool attn_gate_quant_ = muse::env_auto_switch("B70_MUSE_ATTN_GATE_QUANT");
+    // Wave-1H, auto | 1 | 0: the merge behind GQA16_XMX writes the records of ATTN_GATE_QUANT itself, with the same bits. It needs both.
+    const bool merge_gate_quant_ = attn_gate_quant_ && muse::env_auto_switch("B70_MUSE_MERGE_GATE_QUANT");
     // Wave-1G, opt-in 1 (auto and 0: off): gate / up of p32 prompt chunks writes the rounded rows of `down` itself. The same bits,
     // but slower on card 0, 0.94x at 256 and 0.95x at 512 rows of the pair (test_muse_1x_w1g_gpu.cpp).
     const bool p32_direct_ff_ = env_flag("B70_MUSE_P32_DIRECT_FF", false);
@@ -1939,15 +1941,35 @@ private:
         // 128 keys can therefore share one launch with the serial result.
         const int rows = muse::muse_verify_chunk_cap(M, 1);
         const float scale = 1.0f / std::sqrt(float(D));
+#ifndef B70_XE_LPG
+        // On one card only wo reads the gated values, and its int8 launch only as rounded rows, from the scratch. `ok` gets it.
+        const auto wo_ready = [&](auto&& ok) {
+            return attn_gate_quant_ && muse::i8fast::gate_quant_pays(M) && !gather_ && w.wo.vnni_packed && w.wo.K == h.q_dim_loc &&
+                int8_ready(r, w.wo.K, M, [&](void* act, size_t cap, muse::i8fast::Mode mode) {
+                    return muse::i8fast::project_ok(w.wo.ptr, attn, act, cap, a.norm, w.wo.N, w.wo.K, M, mode, true, 0) && ok(act, cap, mode);
+                });
+        };
+        const auto records_of_attn = [&](muse::i8fast::Mode mode) { bf16x2_scratch(queue, w.wo.K).use.int8 = {attn, M, w.wo.K, mode}; };
+        bool gated_records = false;   // the records are written, and attn is stale
+#endif
         auto attend = [&]<bool Q8>() {
 #ifndef B70_XE_LPG
             const bool lossless = quality_.mode == QualityMode::Lossless;
             if constexpr (!Q8) {
                 if (quality_.xmx && (meta || !verify_mode_on() || muse::muse_verify_chunk_cap(M) == M) &&
-                    muse::gqa16_xmx_policy_enabled(gqa16_xmx_, lossless, false, verify_mode_on(), M) &&
-                    muse::try_launch_muse_gqa16_xmx(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
-                                                    scale, w.plan.window, meta))
-                    return;
+                    muse::gqa16_xmx_policy_enabled(gqa16_xmx_, lossless, false, verify_mode_on(), M)) {
+                    muse::GqaGateQuant gq;
+                    if (merge_gate_quant_)
+                        (void)wo_ready([&](void* act, size_t cap, muse::i8fast::Mode mode) {
+                            gq = {a.gate, act, cap, mode};
+                            return true;
+                        });
+                    if (muse::try_launch_muse_gqa16_xmx(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                                                        scale, w.plan.window, meta, gq, &gated_records)) {
+                        if (gated_records) records_of_attn(gq.mode);
+                        return;
+                    }
+                }
             }
             // Every row in one call, as the paths below do it: trees always, linear rows where B70_VERIFY_CHUNK allows it.
             if (M <= muse::df2::max_rows &&
@@ -2000,13 +2022,10 @@ private:
         else attend.template operator()<false>();
         prof.next("attn_gate");
 #ifndef B70_XE_LPG
-        // On one card only wo reads the gated values, and its int8 launch only as rounded rows: attn keeps the ungated ones.
-        bool gated_records = false;
-        if (attn_gate_quant_ && muse::i8fast::gate_quant_pays(M) && !gather_ && w.wo.vnni_packed && w.wo.K == h.q_dim_loc)
-            gated_records = int8_ready(r, w.wo.K, M, [&](void* act, size_t cap, muse::i8fast::Mode mode) {
-                if (!muse::i8fast::project_ok(w.wo.ptr, attn, act, cap, a.norm, w.wo.N, w.wo.K, M, mode, true, 0) ||
-                    !muse::i8fast::try_attn_gate_quant(queue, attn, a.gate, act, cap, M, w.wo.K, mode)) return false;
-                bf16x2_scratch(queue, w.wo.K).use.int8 = {attn, M, w.wo.K, mode};
+        if (!gated_records)
+            gated_records = wo_ready([&](void* act, size_t cap, muse::i8fast::Mode mode) {
+                if (!muse::i8fast::try_attn_gate_quant(queue, attn, a.gate, act, cap, M, w.wo.K, mode)) return false;
+                records_of_attn(mode);   // attn keeps the ungated values
                 return true;
             });
         if (!gated_records)

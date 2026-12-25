@@ -15,6 +15,7 @@
 //                     sums run in another order, so not for Lossless.
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include "muse_glimmer_fa2_128.hpp"
+#include "muse_glimmer_int8_fast.hpp"
 #include "muse_glimmer_tree.hpp"
 #include "xe2_gqa_splitk.hpp"
 
@@ -517,8 +518,146 @@ struct EsimdGqa16SplitK {
     }
 };
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave 1H: GqaSplitKMergeKernel<128>, then AttnGateQuantKernel, in one launch with their bits. A thread owns one row and 256 columns,
+// that is two heads: it merges their parts, multiplies by sigmoid(gate) and writes the int8 records that `wo` reads. The attention
+// output itself is nowhere.
+// ---------------------------------------------------------------------------------------------------------------------
+inline constexpr int kMergeHeads = 2, kMergeCols = kMergeHeads * 128;
+static_assert(detail::kGqaSplitkMaxSplits <= 32);
+
+// The parts of a call: [row][head][split][128], and a maximum and a sum for each at [row][head][split] * step.
+struct SplitParts {
+    const float *out, *top, *sum;
+    int splits, step;
+};
+// Heads h0 and h0 + 1, counted over all rows, statement by statement as GqaSplitKMergeKernel<128>. zero: 0, but the compiler must
+// not know it. It fuses a product into the sum behind it even under -ffp-contract=off; the SIMT kernel does not.
+template <bool NAN_MASS = false>
+ESIMD_INLINE sycl::ext::intel::esimd::simd<float, kMergeCols> merge_two_heads(const SplitParts& a, size_t h0, uint32_t zero) SYCL_ESIMD_FUNCTION {
+    namespace es = sycl::ext::intel::esimd;
+    namespace esx = sycl::ext::intel::experimental::esimd;
+    constexpr auto al = es::properties{es::alignment<64>};
+    constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+    es::simd<float, 32> w[kMergeHeads];
+    uint32_t live[kMergeHeads];
+    float inv[kMergeHeads];
+    #pragma unroll
+    for (int h = 0; h < kMergeHeads; ++h) {
+        const es::simd<uint32_t, 32> lane(0u, 1u), at = lane * uint32_t(a.step * 4);
+        const es::simd_mask<32> on = lane < uint32_t(a.splits);
+        const size_t first = (h0 + size_t(h)) * size_t(a.splits) * size_t(a.step);
+        const es::simd<float, 32> none = 0.0f;
+        const es::simd<float, 32> top = es::gather<float, 32>(a.top + first, at, on, none);
+        const es::simd<float, 32> sum = es::gather<float, 32>(a.sum + first, at, on, none);
+        if constexpr (NAN_MASS) {
+            if ((on & (sum != sum)).any()) {
+                inv[h] = std::numeric_limits<float>::quiet_NaN();
+                live[h] = 0u;
+                continue;
+            }
+        }
+        const es::simd_mask<32> mass = sum > 0.0f;
+        es::simd<float, 32> t = top;
+        t.merge(neg_inf, !mass | (top != top));   // std::max(g_max, x) keeps g_max for a NaN
+        const float g_max = es::hmax<float>(t);
+        w[h] = i8fast::exp_simt<32>(es::simd<float, 32>(top - g_max));
+        w[h].merge(1.0f, top == g_max);
+        es::simd<float, 32> part = sum * w[h];
+        es::simd<uint32_t, 32> bits = part.template bit_cast_view<uint32_t>();
+        bits ^= zero;
+        part = bits.template bit_cast_view<float>();
+        part.merge(0.0f, !mass);
+        float g_sum = 0.0f;
+        #pragma unroll 1
+        for (int s = 0; s < a.splits; ++s) g_sum += float(part[s]);
+        live[h] = es::pack_mask(mass);
+        const float r = es::div_ieee(es::simd<float, 1>(1.0f), es::simd<float, 1>(g_sum))[0];
+        inv[h] = g_sum != g_sum ? g_sum : g_sum > 0.0f ? r : 0.0f;
+    }
+    es::simd<float, kMergeCols> acc = 0.0f;
+    const float* const parts = a.out + h0 * size_t(a.splits) * 128;
+    #pragma unroll 1
+    for (int s = 0; s < a.splits; ++s) {
+        const float* const p = parts + size_t(s) * 128;
+        const float* const p2 = p + size_t(a.splits) * 128;
+        if (s + 2 < a.splits) {
+            esx::lsc_prefetch<uint64_t, 64, esx::lsc_data_size::default_size, esx::cache_hint::cached, esx::cache_hint::cached>(reinterpret_cast<const uint64_t*>(p + 256));
+            esx::lsc_prefetch<uint64_t, 64, esx::lsc_data_size::default_size, esx::cache_hint::cached, esx::cache_hint::cached>(reinterpret_cast<const uint64_t*>(p2 + 256));
+        }
+        const bool l0 = (live[0] >> s) & 1u, l1 = (live[1] >> s) & 1u;
+        es::simd<float, kMergeCols> v;
+        if (l0) v.template select<128, 1>(0) = es::block_load<float, 128>(p, al);
+        if (l1) v.template select<128, 1>(128) = es::block_load<float, 128>(p2, al);
+        const auto add = [&](int h) SYCL_ESIMD_FUNCTION {
+            es::simd<float, 128> x = v.template select<128, 1>(h * 128);
+            x *= float(w[h][s]);
+            es::simd<uint32_t, 128> bits = x.template bit_cast_view<uint32_t>();
+            bits ^= zero;
+            acc.template select<128, 1>(h * 128) += bits.template bit_cast_view<float>();
+        };
+        if (l0) add(0);
+        if (l1) add(1);
+    }
+    acc.template select<128, 1>(0) *= inv[0];
+    acc.template select<128, 1>(128) *= inv[1];
+    return acc;
+}
+
+template <i8fast::Mode MO>
+struct EsimdGqa16MergeGateQuantKernel : i8fast::Props {
+    SplitParts parts;
+    const float* gate;           // [M, 4096]
+    uint8_t* rec;
+    int M, mtiles;
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        constexpr auto al = es::properties{es::alignment<64>};
+        const int b = int(it.get_global_id(0)), m = int(it.get_global_id(1));
+        es::simd<float, kMergeCols> v = merge_two_heads(parts, size_t(m) * kXmxHeads + size_t(b) * kMergeHeads, uint32_t(M) >> 31);
+        const float* const g = gate + size_t(m) * kXmxHeads * 128 + size_t(b) * kMergeCols;
+        #pragma unroll
+        for (int i = 0; i < kMergeCols; i += 64) {   // AttnGateQuantKernel::gated
+            const es::simd<float, 64> gv = es::block_load<float, 64>(g + i, al);
+            const es::simd<float, 64> den = 1.0f + i8fast::exp_simt<64>(es::simd<float, 64>(-gv));
+            v.template select<64, 1>(i) *= es::div_ieee(es::simd<float, 64>(1.0f), den);
+        }
+        i8fast::RowRecords<MO>{rec, mtiles}(v, m, b, M);
+    }
+};
+
+// Where the gate and the records of `wo` are. rec null: the caller wants the attention output.
+struct GqaGateQuant {
+    const float* gate = nullptr;
+    void* rec = nullptr;
+    size_t cap = 0;
+    i8fast::Mode mode = i8fast::Mode::p32;
+};
+inline bool gqa16_merge_gate_quant_ok(const float* part_o, const float* part_ms, int M, int splits, const GqaGateQuant& g) noexcept {
+    constexpr int K = kXmxHeads * 128;
+    if (M < i8fast::kMinRows || M > df2::max_rows || !i8fast::full_tiles(M) || splits < 2 || splits > detail::kGqaSplitkMaxSplits ||
+        !i8fast::quant_ok(g.gate, g.rec, g.cap, M, K, g.mode, false)) return false;
+    const size_t parts = size_t(M) * kXmxHeads * size_t(splits);
+    return i8fast::spans_ok({i8fast::Span{g.rec, i8fast::scratch_bytes(M, K, g.mode)}, i8fast::Span{part_o, parts * 128 * sizeof(float)},
+                             i8fast::Span{part_ms, parts * 2 * sizeof(float)}}, 1);
+}
+// False: nothing was submitted, take GqaSplitKMergeKernel<128> and try_attn_gate_quant.
+[[nodiscard]] inline bool try_gqa16_merge_gate_quant(sycl::queue& q, const float* part_o, const float* part_ms, int M, int splits,
+                                                     const GqaGateQuant& g) {
+    if (!q.is_in_order() || !gqa16_merge_gate_quant_ok(part_o, part_ms, M, splits, g)) return false;
+    const auto submit = [&]<i8fast::Mode MO>() {
+        prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(kXmxHeads / kMergeHeads), size_t(M)}, {1, 1}),
+                                 EsimdGqa16MergeGateQuantKernel<MO>{{}, {part_o, part_ms, part_ms + 1, splits, 2}, g.gate,
+                                                                    static_cast<uint8_t*>(g.rec), M, i8fast::pad_rows(M) / 8}));
+    };
+    if (g.mode == i8fast::Mode::p32) submit.template operator()<i8fast::Mode::p32>();
+    else submit.template operator()<i8fast::Mode::p256>();
+    return true;
+}
+
+// True: the records in `gq` took the place of `out`, which was not written.
 template <int H_WG, int T_WG, int IN_FLIGHT, int AHEAD = 0>
-inline void submit_gqa16_xmx(sycl::queue& q, GqaXmxArgs a, float* out, float* pre_scratch = nullptr) {
+inline bool submit_gqa16_xmx(sycl::queue& q, GqaXmxArgs a, float* out, float* pre_scratch = nullptr, const GqaGateQuant& gq = {}) {
     const size_t rows = size_t(a.M), parts = rows * kXmxHeads * size_t(a.splits), tiles = (rows + kXmxRows - 1) / kXmxRows;
     a.out = out;
     a.ms = nullptr;
@@ -530,10 +669,12 @@ inline void submit_gqa16_xmx(sycl::queue& q, GqaXmxArgs a, float* out, float* pr
     prof_emit(q.parallel_for(sycl::nd_range<3>({tiles, size_t(a.splits), size_t(kXmxHeads)}, {t_wg, 1, size_t(H_WG)}),
                              EsimdGqa16SplitK<H_WG, T_WG, IN_FLIGHT, AHEAD>{a}));
     if (a.splits > 1) {
+        if (gq.rec && try_gqa16_merge_gate_quant(q, a.out, a.ms, a.M, a.splits, gq)) return true;
         constexpr int kMerge = detail::kGqaSplitkNsg;
         prof_emit(q.parallel_for(sycl::nd_range<1>(rows * kXmxHeads * 16, kMerge * 16),
                                  detail::GqaSplitKMergeKernel<128>{a.out, a.ms, out, kXmxHeads, a.splits}));
     }
+    return false;
 }
 
 // Splits for `tiles` tiles of keys. More splits shorten the run of tiles of a thread and lengthen that of the merge, so the best
@@ -563,10 +704,12 @@ inline constexpr int gqa16_xmx_splits(int M, int tiles) noexcept {
     return a.splits <= gqa16_max_splits(M, kXmxHeads) && a.splits <= a.prefix + 1;
 }
 
-// False: nothing was submitted, take try_launch_muse_gqa16 or what lies behind it.
+// False: nothing was submitted, take try_launch_muse_gqa16 or what lies behind it. With gq the launch may write the records of
+// out * sigmoid(gate) instead of `out`; *merged then becomes true.
 [[nodiscard]] inline bool try_launch_muse_gqa16_xmx(sycl::queue& q, const float* Q, const sycl::half* K, const sycl::half* V, float* out,
                                                     int M, int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale,
-                                                    int swa_window, const TreeDeviceMeta* meta) {
+                                                    int swa_window, const TreeDeviceMeta* meta, const GqaGateQuant& gq = {},
+                                                    bool* merged = nullptr) {
     GqaXmxArgs a;
     if (!detail::gqa_splitk_enabled() || !q.is_in_order() ||
         !gqa16_xmx_prepare(a, Q, K, V, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta))
@@ -577,7 +720,8 @@ inline constexpr int gqa16_xmx_splits(int M, int tiles) noexcept {
         scratch = detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
         if (!scratch || (reinterpret_cast<uintptr_t>(scratch) & 63u) != 0) return false;
     }
-    submit_gqa16_xmx<16, 1, 2, 1>(q, a, out, scratch);
+    const bool records = submit_gqa16_xmx<16, 1, 2, 1>(q, a, out, scratch, merged ? gq : GqaGateQuant{});
+    if (merged) *merged = records;
     return true;
 }
 

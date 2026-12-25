@@ -1,0 +1,72 @@
+{
+  "wave": "Muse-1x Wave-1H",
+  "title": "0-ULP EsimdGqa16MergeGateQuantKernel (-52 launches/step) + EsimdDf2Attn XMX (4.25x pos=2048, cold-start gone) + M=32 Microbench",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 GiB VRAM, card 0)",
+  "tu": "muse_tu.o",
+  "engine_sha256": "95e122495eaeebe2b7660698769e0c84af06c465f2916823478cce39cb46deb6",
+  "baseline_engine_sha256": "5aa5d13e94ccc31724cf50d9754f0ba24125695282f4a6ae79646a90ec2dda87",
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5464,
+    "kernels_delta": 4,
+    "spills": 19,
+    "spills_delta": 0,
+    "new_or_changed": []
+  },
+  "controls": {
+    "B70_MUSE_MERGE_GATE_QUANT": "auto (default ON, 0-ULP; =0 fallback)",
+    "B70_MUSE_DF2_ATTN_XMX": "auto (default ON, !lossless; =0 fallback)"
+  },
+  "audits": {
+    "codex_astra_6_3_high_task1721": "GQA merge GO, DF2 geometry/ring-wrap GO (328,256+53,025 combos), wide p32 1.93e-3 reproduced (EXACT=false vs EXACT=true); 2 P1 tail() fixes (Q/K>65504, V>65504+Inf/NaN) + P2 NaN mass + n<2 folded",
+    "carbon_pro_d971cc26": "0 P0 / 0 P1 / 3 P2 / 5 P3 -- wide p32 2.10e-3 reproduced; clean fixes folded"
+  },
+  "standalone_card0_tests": {
+    "tu_syntax_bmg": "rc=0 63s errors=0 warnings=0",
+    "tu_syntax_xelpg": "rc=0 48s errors=0",
+    "w1h_zeinfo": "323 kernels, bad=0 (0 spills/0 priv/tb=False on all Wave-1H kernels + EsimdGqa16SplitK<16,1,2,1>)",
+    "w1h_gpu": "GPU_MUSE_W1H_PARTIAL PASS checks=4345 failures=0 (delta=0 faults)",
+    "merge_0ulp": "600/600 cases, 32,972,800 record bytes memcmp==0; merge-only 16-split 1.86x (M=3) / 1.22x (M=16); attn+merge pos=2048 1.21x / 1.20x",
+    "df2_attn_5L": "pos=316 n=3: 0.105->0.069 ms (1.53x), n=16: 0.209->0.079 ms (2.65x); pos=2048 n=3: 0.284->0.158 ms (1.79x), n=16: 0.768->0.169 ms (4.53x); worst relL2 2.26e-4 normal / 1.02e-3 outliers",
+    "m32_vs_m16_microbench": {
+      "qkv_gate_p256": "37.7 -> 42.5 us (1.128x), best ks6 41.0 us (1.087x)",
+      "wo_p256": "31.8 -> 35.8 us (1.128x)",
+      "down_p256": "136.2 -> 183.6 us (1.348x), best ks4 164.2 us (1.206x)",
+      "head_p256": "1360.6 -> 1799.9 us (1.323x)",
+      "gate_up_p256_team128": "274.6 -> 549.1 us (2.000x) [Wave-1I blocker!]",
+      "qkv_gate_p32": "38.3 -> 42.4 us (1.108x), best ks6 40.7 us (1.063x)",
+      "wo_p32": "33.0 -> 36.3 us (1.100x)",
+      "down_p32": "137.1 -> 188.9 us (1.378x), best ks8 164.2 us (1.198x)",
+      "head_p32": "1376.1 -> 1670.3 us (1.214x), best ks2 1570.9 us (1.142x)",
+      "gate_up_p32_team64": "273.2 -> 474.9 us (1.738x) [Wave-1I blocker!]"
+    }
+  },
+  "live_card0_abba": {
+    "plain_ll_on": {"dec": 36.161, "f100": 36.334, "P2048": 707.04, "P4096": 679.30, "vram_gib": 14.37, "sha": {"code": "6c48b26035f1", "math": "99a6573e921d", "prose": "8696824e2324"}},
+    "df2_ll_on": {"dec": 58.743, "f100": 62.841, "P2048": 647.72, "P4096": 647.05, "vram_gib": 16.19, "sha": {"code": "6c48b26035f1", "math": "99a6573e921d", "prose": "8696824e2324"}},
+    "df2_bal_off": {"dec": 131.234, "f100": 175.726, "P2048": 1892.30, "P4096": 1816.25, "vram_gib": 16.19, "sha": {"code": "6c48b26035f1", "math": "816113bf3127", "prose": "080e0eba10f9"}},
+    "df2_bal_merge_only": {"dec": 131.884, "f100": 176.989, "P2048": 1895.75, "P4096": 1814.48, "vram_gib": 16.19, "sha": {"code": "6c48b26035f1", "math": "816113bf3127", "prose": "080e0eba10f9"}},
+    "df2_bal_on": {"dec": 131.578, "f100": 185.041, "P2048": 1901.28, "P4096": 1822.16, "vram_gib": 16.19, "sha": {"code": "971683258b87", "math": "816113bf3127", "prose": "278d2c51af6a"}},
+    "df2_spd_off": {"dec": 163.762, "f100": 196.298, "P2048": 2769.96, "P4096": 2629.97, "vram_gib": 16.19, "sha": {"code": "4c0f36acca85", "math": "7ceca87da58d", "prose": "8696824e2324"}},
+    "df2_spd_merge_only": {"dec": 164.841, "f100": 198.077, "P2048": 2773.83, "P4096": 2629.13, "vram_gib": 16.19, "sha": {"code": "4c0f36acca85", "math": "7ceca87da58d", "prose": "8696824e2324"}},
+    "df2_spd_on": {"dec": 168.511, "f100": 203.842, "P2048": 2788.86, "P4096": 2631.31, "vram_gib": 16.19, "sha": {"code": "197d5f2f3995", "math": "7ceca87da58d", "prose": "c916a39ee33c"}},
+    "warm_p2048_g128_note": "off 285.76 (12 steps) vs on 252.34 (14 steps), same SHA f499f672e1f7; per-step wall was -0.865 ms faster on ON (37.670 -> 36.805 ms/step!)"
+  },
+  "prof_deltas": {
+    "launches_per_step": "572.0 -> 519.2 (-52.8)",
+    "attn_gate_ms": "0.156 -> 0.000 (52 -> 1 launch)",
+    "attention_plus_merge_p2048_ms": "1.691 -> 1.551 (-0.140 ms/step)",
+    "df2_attn_cold_code_g256_ms": "1.845 (W1G) -> 0.131 (14.1x! step-0 cold-start gone)",
+    "df2_attn_warm_p2048_ms": "0.807 (W1G) -> 0.190 (4.25x! -0.617 ms/step)",
+    "wall_warm_p2048_ms": "37.670 (W1G) -> 36.805 (-0.865 ms/step)"
+  },
+  "safety_checks": {
+    "lossless_oracle_3_of_3": true,
+    "merge_only_0ulp_vs_off_and_w1g": true,
+    "o_mode_mid_sequence_pos_gt_0": "PASS (@@ERR bad_option)",
+    "o_mode_1_0_2_0": "PASS (feee0474631c)",
+    "chat_17x23_391": "PASS",
+    "total_new_gpu_faults": 0
+  }
+}

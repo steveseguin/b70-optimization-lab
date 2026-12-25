@@ -683,6 +683,8 @@ class Assistant : private History {
     const bool commit_fuse_ = env_auto_switch("B70_MUSE_DF2_COMMIT_FUSE");
     const bool conv_fuse_ = env_auto_switch("B70_MUSE_DF2_CONV_FUSE");
     const bool qk_fuse_ = env_auto_switch("B70_MUSE_DF2_QK_FUSE");
+    // Wave-1H, auto | 1 | 0: attention on the XMX units. Balanced and Speed only, one card.
+    const bool attn_xmx_ = env_auto_switch("B70_MUSE_DF2_ATTN_XMX");
 #endif
     const int prefill_;
 
@@ -975,11 +977,16 @@ class Assistant : private History {
         g.pO = p.pO; g.pM = p.pM; g.pL = p.pL;
         g.out = split ? gather_->partial(r) : p.s.attn; g.out_ld = q_loc();
         mark(r, "df2_attn");
-        sycl::event span, combine;
-        const int stages = df2_attn::launch<ratio, false>(*p.q, g, df2_attn::plan_for(g.nk, chunks),
-                                                          kv_heads_loc(), n * ratio, &span, &combine);
-        prof_emit(span);
-        if (stages > 1) prof_emit(combine);
+#ifndef B70_XE_LPG
+        if (split || !attn_xmx_ || !balanced_mode_ || !xmx_enabled_ || !try_df2_attn_xmx(*p.q, g, partials, kv_heads_loc(), n))
+#endif
+        {
+            sycl::event span, combine;
+            const int stages = df2_attn::launch<ratio, false>(*p.q, g, df2_attn::plan_for(g.nk, chunks),
+                                                              kv_heads_loc(), n * ratio, &span, &combine);
+            prof_emit(span);
+            if (stages > 1) prof_emit(combine);
+        }
         mark(r, "df2_wo");
         if (split) {
             const bool bf16_tp = muse_tp_bf16_active(quality_mode_, tp_bf16_policy_);
