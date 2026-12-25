@@ -479,6 +479,8 @@ struct Bf16x2Scratch {
     i8fast::ScratchUse use;   // int8 launches borrow prefill_packed
 };
 using Bf16x2Provider = std::function<Bf16x2Scratch&(int, int)>;
+// logits = rows of x . head^T, where the target keeps its Q5_K / Q6_K head in tiles that launch_gemm cannot read.
+using KqHeadFn = std::function<void(const float* x, float* logits, int rows)>;
 #endif
 
 // The target hands these buffers to the drafter on the same in-order queue,
@@ -730,6 +732,7 @@ class Assistant : private History {
 #ifndef B70_XE_LPG
     const int vnni_min_m_ = env_int("B70_MUSE_VNNI_MIN_M", 5);
     Bf16x2Provider bf16x2_scratch_;
+    KqHeadFn kq_head_;        // one card only; empty: p.head through mm()
     int32_t *d_cand_ids_ = nullptr, *cand_ids_pinned_ = nullptr;
     float *d_scores_ = nullptr, *scores_pinned_ = nullptr;
     std::array<int32_t, proposals * topk> host_ids_;
@@ -1382,7 +1385,11 @@ class Assistant : private History {
         mark(r, "df2_head");
         if (!normed) launch_rmsnorm(*p.q, p.s.x + embd, p.out_norm, p.s.norm, n, embd, eps);
         if (tp_ == 1) {
-            mm(p, r, p.head, p.s.norm, p.s.logits, n, p.head_vnni);
+#ifndef B70_XE_LPG
+            if (kq_head_) kq_head_(p.s.norm, p.s.logits, n);
+            else
+#endif
+                mm(p, r, p.head, p.s.norm, p.s.logits, n, p.head_vnni);
             mark(r, "df2_selector");
             mm(p, r, selector_, p.s.norm, p.s.gate, n);
             mark(r, "df2_topk");
@@ -1517,6 +1524,10 @@ public:
     void set_bf16x2_provider(int max_k, Bf16x2Provider provider) {
         bf16x2_scratch_ = std::move(provider);
         for (auto& p : parts_) p.bf16x2_max_k = max_k;
+    }
+    void set_kq_head(KqHeadFn head) {
+        if (tp_ != 1) throw std::logic_error("Muse DFlash-2: a split head cannot be in Q5_K / Q6_K tiles");
+        kq_head_ = std::move(head);
     }
 #endif
     // Without a Config the int8 kernels stay off.

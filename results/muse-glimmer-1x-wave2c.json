@@ -1,0 +1,464 @@
+{
+  "wave": "2C",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 GiB)",
+  "tu_scope": "muse_tu.o ONLY (0 arcane/include/** edits, 0 deepseek41_*.hpp includes)",
+  "engine_sha256": "3ea85efd9bb130b6066502314a4005ac4f3dd473afd770fb3271ee4d8d53607a",
+  "model": "Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+  "draft": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+  "prompt_effort": "low (100% apples-to-apples with Wave-2A golden oracle)",
+  "startup_log": [
+    "[Muse] Target weights: Q4_K=0 Q5_K=125 Q6_K=168 Q8_0=125 (mixed)",
+    "[Muse] KQ XMX tiles: 285 (Q5_K=117 Q6_K=168), int8 min_M=5 (lossless exact)",
+    "[Muse] DFlash-2: 5 blocks, window=2048, Q4_K=uniform (verified), VNNI=36, const s/m=36",
+    "[Muse] DFlash-2 int8 DPAS: on, prefill uniform (lossless off)"
+  ],
+  "ze_info": {
+    "sha256": "3ea85efd9bb130b6066502314a4005ac4f3dd473afd770fb3271ee4d8d53607a",
+    "baseline_sha256": "7a404ea396fe716ce9bb13516b24076c4f3b972a3a82ff08a788a4e96ae80e49",
+    "images": 63,
+    "kernels": 5566,
+    "spills": 19,
+    "private_kernels": 19,
+    "thread_buffer_kernels": 48,
+    "new_or_changed": []
+  },
+  "lossless_p2048_p4096_0ulp_vs_kq_xmx0": {
+    "P2048": {
+      "on": "6023be782a7f",
+      "off": "6023be782a7f",
+      "exact": true
+    },
+    "P4096": {
+      "on": "877f1c43fef1",
+      "off": "877f1c43fef1",
+      "exact": true
+    }
+  },
+  "standalone_test": "GPU_MUSE_2C PASS checks=1068 failures=0 (315/315 Q5_K + 315/315 Q6_K SimtXmx 0-ULP; 55/55 Q5_K + 55/55 Q6_K ExactPrefill 0-ULP; chunked repack 0.16s)",
+  "audits": {
+    "carbon_pro": "998b784a (GO, 0 P0 / 0 P1, P3s folded)",
+    "codex_astra_63_high": "task-2634 (FIX-FIRST -> P1 mixed-QKV same_input, P1 rank-0 split head slice, P2 long_rows/repack align/Mats bounds, P3 free try/catch all folded & re-verified)"
+  },
+  "prof_spd_math_vs_w2b_ms_per_step": {
+    "wall": {
+      "wave2b": 228.194,
+      "wave2c": 75.34,
+      "speedup": 3.03
+    },
+    "gate_up": {
+      "wave2b": 91.438,
+      "wave2c": 24.805,
+      "speedup": 3.69,
+      "gb_s": 400.2
+    },
+    "down": {
+      "wave2b": 77.479,
+      "wave2c": 16.922,
+      "speedup": 4.58,
+      "gb_s": 330.1
+    },
+    "qkv_gate": {
+      "wave2b": 26.812,
+      "wave2c": 15.387,
+      "speedup": 1.74,
+      "gb_s": 174.9
+    },
+    "wo": {
+      "wave2b": 11.662,
+      "wave2c": 4.598,
+      "speedup": 2.54,
+      "gb_s": 261.3
+    },
+    "head": {
+      "wave2b": 7.95,
+      "wave2c": 1.805,
+      "speedup": 4.4,
+      "gb_s": 512.1
+    },
+    "df2_head": {
+      "wave2b": 4.886,
+      "wave2c": 1.807,
+      "speedup": 2.7
+    },
+    "df2_draft_total": {
+      "wave2a": 18.187,
+      "wave2b": 8.633,
+      "wave2c": 5.461,
+      "speedup_vs_w2a": 3.33
+    }
+  },
+  "safety": {
+    "ll0": "e01b88299295",
+    "bal1": "e01b88299295",
+    "ll_rt1": "e01b88299295",
+    "spd2": "e01b88299295",
+    "ll_rt2": "e01b88299295",
+    "code64_ll_rt": "874876ba89b7"
+  },
+  "total_new_gpu_faults": 0,
+  "arms": {
+    "plain_ll": {
+      "mode": "lossless",
+      "draft": false,
+      "spec": 0,
+      "env_overrides": {},
+      "vram_gib": 20.81,
+      "load_s": 31.452,
+      "decode_mean_tok_s": 24.898,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 480.68,
+          "prefill_tok_s": 391.113,
+          "decode_ms": 10351.46,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 24.731,
+          "sha256": "dfddca5525e451ef5f2c155ab77e3b3b4749dfcaa641a02a2b5862d553bc61f5"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 482.18,
+          "prefill_tok_s": 423.079,
+          "decode_ms": 10249.97,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 24.976,
+          "sha256": "6b8fa94bc6938c28872e2a4aea19844a8b3836f7e4ae0a4f4feb1db82e4a9001"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 440.18,
+          "prefill_tok_s": 408.924,
+          "decode_ms": 10244.73,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 24.988,
+          "sha256": "2876ef1b54c02a2e84307736db0eef102c46080640a63d897d1ebc5176d21c4e"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 4415.63,
+          "prefill_tok_s": 463.807,
+          "decode_ms": 122.81,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 32.571,
+          "sha256": "6023be782a7f66ec31438ba23c03496381da12f16527120cb6a4f2a850929e2a"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 9101.53,
+          "prefill_tok_s": 450.034,
+          "decode_ms": 123.94,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 32.274,
+          "sha256": "877f1c43fef11591b71b2ad2d92f1bbe6783ca90087dbcaccf3dc4c41dd9816b"
+        }
+      }
+    },
+    "plain_ll_off": {
+      "mode": "lossless",
+      "draft": false,
+      "spec": 0,
+      "env_overrides": {
+        "B70_MUSE_KQ_XMX": "0"
+      },
+      "vram_gib": 20.81,
+      "load_s": 32.793,
+      "decode_mean_tok_s": 20.59,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 627.63,
+          "prefill_tok_s": 299.54,
+          "decode_ms": 3108.29,
+          "n": 64,
+          "eos": false,
+          "decode_tok_s": 20.59,
+          "sha256": "874876ba89b7fcbcb04d5f97d3281c5ae3d48d971f75c24a0a08b51b2feb82b2"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 5913.1,
+          "prefill_tok_s": 346.35,
+          "decode_ms": 144.2,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 27.739,
+          "sha256": "6023be782a7f66ec31438ba23c03496381da12f16527120cb6a4f2a850929e2a"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 12097.55,
+          "prefill_tok_s": 338.581,
+          "decode_ms": 145.59,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 27.474,
+          "sha256": "877f1c43fef11591b71b2ad2d92f1bbe6783ca90087dbcaccf3dc4c41dd9816b"
+        }
+      }
+    },
+    "df2_ll": {
+      "mode": "lossless",
+      "draft": true,
+      "spec": 3,
+      "env_overrides": {},
+      "vram_gib": 22.63,
+      "load_s": 34.171,
+      "decode_mean_tok_s": 49.816,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 471.38,
+          "prefill_tok_s": 398.829,
+          "decode_ms": 5203.14,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 49.201,
+          "sha256": "dfddca5525e451ef5f2c155ab77e3b3b4749dfcaa641a02a2b5862d553bc61f5"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 482.43,
+          "prefill_tok_s": 422.859,
+          "decode_ms": 4241.32,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 60.359,
+          "sha256": "6b8fa94bc6938c28872e2a4aea19844a8b3836f7e4ae0a4f4feb1db82e4a9001"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 455.13,
+          "prefill_tok_s": 395.491,
+          "decode_ms": 6418.11,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 39.887,
+          "sha256": "2876ef1b54c02a2e84307736db0eef102c46080640a63d897d1ebc5176d21c4e"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 4793.9,
+          "prefill_tok_s": 427.21,
+          "decode_ms": 83.88,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 47.687,
+          "sha256": "6023be782a7f66ec31438ba23c03496381da12f16527120cb6a4f2a850929e2a"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 9598.79,
+          "prefill_tok_s": 426.72,
+          "decode_ms": 84.8,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 47.17,
+          "sha256": "877f1c43fef11591b71b2ad2d92f1bbe6783ca90087dbcaccf3dc4c41dd9816b"
+        }
+      }
+    },
+    "df2_bal": {
+      "mode": "balanced",
+      "draft": true,
+      "spec": 0,
+      "env_overrides": {},
+      "vram_gib": 22.63,
+      "load_s": 34.241,
+      "decode_mean_tok_s": 76.957,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 181.28,
+          "prefill_tok_s": 1037.07,
+          "decode_ms": 3943.89,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 64.911,
+          "sha256": "c5eeb8469bc255f729fcb7c40dd79a4c0d91cdfe406ad0b2c0bc09c75ddbeb70"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 159.31,
+          "prefill_tok_s": 1280.522,
+          "decode_ms": 2172.51,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 117.836,
+          "sha256": "6b8fa94bc6938c28872e2a4aea19844a8b3836f7e4ae0a4f4feb1db82e4a9001"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 151.59,
+          "prefill_tok_s": 1187.413,
+          "decode_ms": 5319.61,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 48.124,
+          "sha256": "8c01e02d83272b1f5b15ab199e4ccec5edb48ad5940e2e21ff93c14992440659"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1483.63,
+          "prefill_tok_s": 1380.398,
+          "decode_ms": 92.23,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 43.37,
+          "sha256": "f0bb8f437c7b5c6c2dbd5bd6cbad176edd610358bdf186b305f798dedb7ab8da"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 3040.37,
+          "prefill_tok_s": 1347.204,
+          "decode_ms": 51.38,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 77.851,
+          "sha256": "877f1c43fef11591b71b2ad2d92f1bbe6783ca90087dbcaccf3dc4c41dd9816b"
+        }
+      }
+    },
+    "df2_spd": {
+      "mode": "speed",
+      "draft": true,
+      "spec": 0,
+      "env_overrides": {},
+      "vram_gib": 22.63,
+      "load_s": 34.237,
+      "decode_mean_tok_s": 81.809,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 179.8,
+          "prefill_tok_s": 1045.606,
+          "decode_ms": 3184.12,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 80.399,
+          "sha256": "54576a79f706d2c2c2cb2b80429077435a3b7a09157b07699bbc66b7c74cd287"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 158.29,
+          "prefill_tok_s": 1288.774,
+          "decode_ms": 2094.74,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 122.211,
+          "sha256": "d7b114bb731d24a11b01a4c56b320527fa2fa8030845164303d543e3c201705a"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 151.31,
+          "prefill_tok_s": 1189.611,
+          "decode_ms": 5979.14,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 42.816,
+          "sha256": "82da9ab948686de9423ac1900d93d1ed74793940db5a7b6984992291782cc00c"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 1483.58,
+          "prefill_tok_s": 1380.445,
+          "decode_ms": 91.65,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 43.644,
+          "sha256": "f0bb8f437c7b5c6c2dbd5bd6cbad176edd610358bdf186b305f798dedb7ab8da"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 3038.56,
+          "prefill_tok_s": 1348.007,
+          "decode_ms": 50.82,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 78.709,
+          "sha256": "877f1c43fef11591b71b2ad2d92f1bbe6783ca90087dbcaccf3dc4c41dd9816b"
+        }
+      }
+    },
+    "df2_spd_off": {
+      "mode": "speed",
+      "draft": true,
+      "spec": 0,
+      "env_overrides": {
+        "B70_MUSE_KQ_XMX": "0"
+      },
+      "vram_gib": 22.63,
+      "load_s": 34.292,
+      "decode_mean_tok_s": 24.849,
+      "prompts": {
+        "code": {
+          "prompt_tokens": 188,
+          "prefill_ms": 602.07,
+          "prefill_tok_s": 312.256,
+          "decode_ms": 12465.07,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 20.537,
+          "sha256": "dfddca5525e451ef5f2c155ab77e3b3b4749dfcaa641a02a2b5862d553bc61f5"
+        },
+        "math": {
+          "prompt_tokens": 204,
+          "prefill_ms": 666.48,
+          "prefill_tok_s": 306.086,
+          "decode_ms": 6429.43,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 39.817,
+          "sha256": "6b8fa94bc6938c28872e2a4aea19844a8b3836f7e4ae0a4f4feb1db82e4a9001"
+        },
+        "prose": {
+          "prompt_tokens": 180,
+          "prefill_ms": 598.72,
+          "prefill_tok_s": 300.641,
+          "decode_ms": 18037.22,
+          "n": 256,
+          "eos": false,
+          "decode_tok_s": 14.193,
+          "sha256": "2876ef1b54c02a2e84307736db0eef102c46080640a63d897d1ebc5176d21c4e"
+        }
+      },
+      "prefill": {
+        "P2048": {
+          "prompt_tokens": 2048,
+          "prefill_ms": 5719.85,
+          "prefill_tok_s": 358.051,
+          "decode_ms": 63.1,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 63.391,
+          "sha256": "6023be782a7f66ec31438ba23c03496381da12f16527120cb6a4f2a850929e2a"
+        },
+        "P4096": {
+          "prompt_tokens": 4096,
+          "prefill_ms": 11478.45,
+          "prefill_tok_s": 356.843,
+          "decode_ms": 63.25,
+          "n": 4,
+          "eos": false,
+          "decode_tok_s": 63.241,
+          "sha256": "877f1c43fef11591b71b2ad2d92f1bbe6783ca90087dbcaccf3dc4c41dd9816b"
+        }
+      }
+    }
+  }
+}

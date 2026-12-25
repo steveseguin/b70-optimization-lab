@@ -26,6 +26,7 @@
 #include "muse_glimmer_fa2_128.hpp"
 #include "muse_glimmer_fused.hpp"
 #include "muse_glimmer_gqa16_decode.hpp"
+#include "muse_glimmer_kq_int8.hpp"
 #include "muse_glimmer_norm_fast.hpp"
 #include "muse_glimmer_vision.hpp"
 #endif
@@ -294,6 +295,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
     struct MuseWeight : DevWeight {
         bool vnni_packed = false;
+        bool kq_xmx = false;   // Q5_K / Q6_K in the tiles of muse_glimmer_kq_int8.hpp; launch_gemm cannot read them
     };
     struct Layer {
         muse::LayerPlan plan;
@@ -314,6 +316,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         int32_t* tokens;
 #ifndef B70_XE_LPG
         Bf16x2Scratch bf16x2;
+        muse::kq::ScratchTag kq_tag;   // whose rounded rows are in bf16x2.prefill_packed. Its address is its mark there
         muse::MuseLayerKvDesc* d_kv_descs_ = nullptr;
 #endif
     };
@@ -392,6 +395,13 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Wave-1G, opt-in 1 (auto and 0: off): gate / up of p32 prompt chunks writes the rounded rows of `down` itself. The same bits,
     // but slower on card 0, 0.94x at 256 and 0.95x at 512 rows of the pair (test_muse_1x_w1g_gpu.cpp).
     const bool p32_direct_ff_ = env_flag("B70_MUSE_P32_DIRECT_FF", false);
+    // Wave-2C, B70_MUSE_KQ_XMX = 1 (default) | 0: Q5_K and Q6_K matrices as XMX tiles in their own memory. 0 keeps them raw, on
+    // launch_gemm. The exact kernels on the tiles have the bits of launch_gemm and run in every mode; Balanced and Speed take
+    // 8-bit activations from B70_MUSE_KQ_MIN_M rows on. Below 5 rows the exact ones are about as fast on Q5_K and up to 1.3x
+    // faster on Q6_K (card 0).
+    const bool kq_xmx_on_ = env_flag("B70_MUSE_KQ_XMX", true);
+    const int kq_min_m_ = env_int("B70_MUSE_KQ_MIN_M", 5);
+    size_t kq_q5k_ = 0, kq_q6k_ = 0;
 #else
     static constexpr bool vnni_repack_ = false;
 #endif
@@ -869,6 +879,53 @@ class MuseGlimmerGraph final : public ModelGraph {
         return available - need;
     }
 
+#ifndef B70_XE_LPG
+    // Permutes the raw Q5_K and Q6_K matrices of this card into tiles, each in its own memory. The one temporary buffer is gone
+    // again before the activations are allocated, and their share of preflight() is larger.
+    void repack_kq(int r) {
+        auto& d = devs_[r];
+        std::vector<MuseWeight*> todo;
+        size_t band = 0, most = 0;
+        const auto eligible_kq = [&](const MuseWeight& w) {
+            return w.ptr && !(uintptr_t(w.ptr) & 63u) && !w.vnni_packed && muse::kq::eligible(w.type, w.N, w.K) &&
+                   (w.type != GGML_Q5_K || w.N >= 4096);
+        };
+        const auto add = [&](MuseWeight& w) {
+            // From 8 to 32 rows launch_gemm splits K for Q5_K N < 4096, in another order than the tiles. Only shards are that narrow.
+            if (!eligible_kq(w)) return;
+            todo.push_back(&w);
+            band = std::max(band, muse::kq::weight_bytes(w.type, 16, w.K));
+            most = std::max(most, muse::kq::weight_bytes(w.type, w.N, w.K));
+        };
+        if (r == 0) {
+            if (!head_split_ || eligible_kq(head_slices_[0].w)) add(head_);
+        } else if (head_split_) add(head_slices_[size_t(r)].w);
+        for (Layer& w : ranks_[r].layers)
+            for (MuseWeight* m : {&w.wq, &w.wk, &w.wv, &w.gate, &w.wo, &w.ff_gate, &w.up, &w.down}) add(*m);
+        if (todo.empty()) return;
+
+        const size_t bytes = std::max(band, std::min(most, size_t(64) << 20));
+        const auto release = [&d](uint8_t* p) {
+            if (!p) return;
+            try { d.q.wait(); } catch (...) {}
+            try { sycl::free(p, d.ctx); } catch (...) {}
+        };
+        const std::unique_ptr<uint8_t, decltype(release)> tmp(sycl::malloc_device<uint8_t>(bytes, d.q), release);
+        if (!tmp) {
+            std::fprintf(stderr, "[Muse] WARN: no room to repack Q5_K / Q6_K on rank %d, they stay raw\n", r);
+            return;
+        }
+        for (MuseWeight* w : todo) {
+            if (!muse::kq::repack(d.q, w->type, w->ptr, w->N, w->K, tmp.get(), bytes))
+                throw std::logic_error("Muse: Q5_K / Q6_K repack refused");
+            w->kq_xmx = true;
+            ++(w->type == GGML_Q5_K ? kq_q5k_ : kq_q6k_);
+        }
+        d.q.wait_and_throw();
+        if (r == 0 && head_split_) head_slices_[0].w.kq_xmx = head_.kq_xmx;   // the first rows of the same memory
+    }
+#endif
+
     bool load_rank(const GGUFFile& file, int r, std::vector<uint8_t>& stage, [[maybe_unused]] size_t& spare) {
         auto& d = devs_[r];
         auto& a = ranks_[r];
@@ -1039,6 +1096,9 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
         uint32_t bad = 1;
         if (invalid) d.q.memcpy(&bad, invalid, sizeof(bad)).wait_and_throw();
+#ifndef B70_XE_LPG
+        if (kq_xmx_on_) repack_kq(r);
+#endif
         auto scratch = [&](int width) { return d.alloc_dev<float>(size_t(muse::kPrefill) * width); };
         a.x = scratch(cfg_.n_embd);
         a.norm = scratch(cfg_.n_embd);
@@ -1202,6 +1262,11 @@ public:
                          muse::i8fast::mode_name(int8_.mode(QualityMode::Speed)), int8_.min_m, uniform_prefill_ ? "on" : "off");
         else
             std::fprintf(stderr, "[Muse] int8 DPAS: off\n");
+        if (kq_q5k_ + kq_q6k_) {
+            const std::string from = kq_int8_on() ? "min_M=" + std::to_string(kq_min_m_) : "off";
+            std::fprintf(stderr, "[Muse] KQ XMX tiles: %zu (Q5_K=%zu Q6_K=%zu), int8 %s (lossless exact)\n",
+                         kq_q5k_ + kq_q6k_, kq_q5k_, kq_q6k_, from.c_str());
+        }
         std::fprintf(stderr, "[Muse] attention: FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off)\n",
                      fa2_128_ && !quality_.q8_kv ? "on" : "off", gqa16_decode_ ? "on" : "off",
                      gqa16_xmx_ && !quality_.q8_kv && tp_ == 1 ? "on" : "off");
@@ -1278,6 +1343,9 @@ public:
             // Borrow the target's lazy per-rank allocation already in preflight.
             assistant_->set_bf16x2_provider(bf16x2_max_k_,
                 [this](int r, int k) -> Bf16x2Scratch& { return bf16x2_scratch(devs_[r].q, k); });
+            // The drafter reads the target's head. Its own launch_gemm cannot, once the head is in tiles.
+            if (head_.kq_xmx && !assistant_->split())
+                assistant_->set_kq_head([this](const float* src, float* dst, int rows) { project(devs_[0].q, head_, src, dst, rows); });
 #endif
             sync_assistant_quality();
 #ifndef B70_XE_LPG
@@ -1798,6 +1866,58 @@ private:
 #endif
 
 #ifndef B70_XE_LPG
+    // Q5_K / Q6_K tiles. 8-bit activations need prefill_packed, which only exists with vnni_repack_. Always asks for the real M:
+    // dispatch_m() is 1 while verifying.
+    bool kq_int8_on() const { return quality_.xmx && quality_.bf16x2_dpas && vnni_repack_ && int8_.on; }
+    bool kq_use_int8(int M) const { return quality_.mode != QualityMode::Lossless && kq_int8_on() && M >= kq_min_m_; }
+
+    // same: x has not changed since the last kq_int8() call, which read it too. As in ScratchUse, that is the caller's word: the
+    // tag knows the address of x, and a.norm holds other values several times per layer. False: nothing was submitted.
+    bool kq_int8(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool gate_up, bool same) {
+        if (!kq_use_int8(M) || K > bf16x2_max_k_) return false;
+        auto& s = bf16x2_scratch(queue, K);
+        for (Rank& a : ranks_) {
+            if (&a.bf16x2 != &s) continue;
+            same = same && a.kq_tag.holds(s.use, x, M, K);
+            a.kq_tag.x = nullptr;   // after a refusal nothing may be reused
+            if (!muse::kq::try_int8(queue, m, x, s.prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), K, M, gate_up, same))
+                return false;
+            a.kq_tag.set(s.use, x, M, K);
+            return true;
+        }
+        return false;
+    }
+    // The bits of launch_gemm on the raw rows, which takes its XMX kernels under the condition of long_rows.
+    void kq_exact(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M) {
+        const bool long_rows = !verify_mode_on() && xmx_prefill_ && M >= 8;
+        if (!muse::kq::try_exact(queue, m, x, K, M, long_rows)) throw std::logic_error("Muse: Q5_K / Q6_K launch refused");
+    }
+    // True: the rounded rows of x are in the scratch, and the next launch on x may pass same = true.
+    bool kq_project(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool same) {
+        if (kq_int8(queue, m, x, K, M, false, same)) return true;
+        kq_exact(queue, m, x, K, M);
+        return false;
+    }
+    // Q, K, V and the attention gate, as far as they are tiles: one launch per type, and one rounding of a.norm for both. Returns
+    // a bit for each matrix that is done.
+    unsigned kq_qkv_gate(int r, const Layer& w, int M) {
+        const auto& a = ranks_[r];
+        const MuseWeight* const in[4] = {&w.wq, &w.wk, &w.wv, &w.gate};
+        float* const out[4] = {a.q, a.k, a.v, a.gate};
+        unsigned done = 0;
+        bool rounded = false;
+        for (const uint32_t type : {uint32_t(GGML_Q5_K), uint32_t(GGML_Q6_K)}) {
+            muse::kq::Mats m{.type = type};
+            for (int i = 0; i < 4; ++i) {
+                if (!in[i]->kq_xmx || in[i]->type != type) continue;
+                m.add(in[i]->ptr, out[i], in[i]->N);
+                done |= 1u << i;
+            }
+            if (m.count) rounded = kq_project(devs_[r].q, m, a.norm, cfg_.n_embd, M, rounded);
+        }
+        return done;
+    }
+
     // The two int8 launches of a layer that read a.norm. `ready` asks whether the launch would be accepted with the rounded
     // rows of a.norm already in the scratch; only then may a kernel leave them there instead of a.norm.
     static bool qkv_vnni(const Layer& w) {
@@ -1883,6 +2003,12 @@ private:
             }
             invalidate_int8(queue);
             return muse::vnni_simt_chunks(queue, w, src, dst, M);
+        }
+        if (w.kq_xmx) {
+            muse::kq::Mats m{.type = w.type};
+            m.add(w.ptr, dst, w.N);
+            kq_project(queue, m, src, w.K, M, same_input);
+            return;
         }
         if (w.type == GGML_Q4_K && use_dpas_verify(M) && M <= 8 && q4k_muse_bf16x2::use_project(M, w.N, w.K)) {
             auto& s = bf16x2_scratch(queue, w.K);
@@ -2004,13 +2130,15 @@ private:
         } else {
 #ifndef B70_XE_LPG
             const bool share_prefill_pack = !verify_mode_on() && uniform_prefill_ && prefill_xmx_enabled(M);
+            const unsigned done = kq_qkv_gate(r, w, M);   // the others stay below, one by one
 #else
             constexpr bool share_prefill_pack = false;
+            constexpr unsigned done = 0;
 #endif
-            project(queue, w.wq, a.norm, a.q, M);
-            project(queue, w.wk, a.norm, a.k, M, share_prefill_pack && w.wq.vnni_packed == w.wk.vnni_packed);
-            project(queue, w.wv, a.norm, a.v, M, share_prefill_pack && w.wk.vnni_packed == w.wv.vnni_packed);
-            project(queue, w.gate, a.norm, a.gate, M, share_prefill_pack && w.wv.vnni_packed == w.gate.vnni_packed);
+            if (!(done & 1u)) project(queue, w.wq, a.norm, a.q, M);
+            if (!(done & 2u)) project(queue, w.wk, a.norm, a.k, M, share_prefill_pack && !(done & 1u) && w.wq.vnni_packed == w.wk.vnni_packed && w.wq.kq_xmx == w.wk.kq_xmx);
+            if (!(done & 4u)) project(queue, w.wv, a.norm, a.v, M, share_prefill_pack && !(done & 2u) && w.wk.vnni_packed == w.wv.vnni_packed && w.wk.kq_xmx == w.wv.kq_xmx);
+            if (!(done & 8u)) project(queue, w.gate, a.norm, a.gate, M, share_prefill_pack && !(done & 4u) && w.wv.vnni_packed == w.gate.vnni_packed && w.wv.kq_xmx == w.gate.kq_xmx);
         }
         const int kv_pos = w.plan.window ? ring_pos : pos_;
         prof.next("qk_norm_rope_kv");
@@ -2199,7 +2327,7 @@ private:
                                                             M, E, muse::kPostNormEps));
             launch_rmsnorm(queue, a.x, w.ffn_norm, a.norm, M, E, cfg_.rms_eps);
         }
-        const bool same_ff_layout = w.ff_gate.vnni_packed == w.up.vnni_packed;
+        const bool same_ff_layout = w.ff_gate.vnni_packed == w.up.vnni_packed && w.ff_gate.kq_xmx == w.up.kq_xmx;
         prof.next("gate_up", w.ff_gate.nbytes + w.up.nbytes);
 #ifndef B70_XE_LPG
         // Balanced prompt chunks: SiLU(gate) * up goes straight to `down`, as records in the room of its FP32 values, which nothing
@@ -2224,12 +2352,24 @@ private:
             });
         need_records(ff_records, direct_ff || int8_ff);
         if (direct_ff) bf16x2_scratch(queue, E).use.int8 = {};
+        // Q5_K / Q6_K tiles of one type share a launch: SiLU(gate) * up with 8-bit activations, else gate and up for launch_swiglu.
+        const bool kq_ff = fused_env() && w.ff_gate.kq_xmx && w.up.kq_xmx && w.ff_gate.type == w.up.type &&
+                           w.ff_gate.N == w.up.N && w.ff_gate.N == a.layout.ff_local;
+        if (kq_ff) {
+            muse::kq::Mats m{.type = w.ff_gate.type};
+            m.add(w.ff_gate.ptr, ff_gate, w.ff_gate.N);
+            m.add(w.up.ptr, a.up, w.up.N);
+            if (!kq_int8(queue, m, a.norm, E, M, true, false)) {
+                kq_exact(queue, m, a.norm, E, M);
+                launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
+            }
+        }
 #else
-        constexpr bool direct_ff = false, int8_ff = false;
+        constexpr bool direct_ff = false, int8_ff = false, kq_ff = false;
 #endif
         if (direct_ff) {
             // Done: `down` is in a.norm. Its launch counts as gate_up in the profile.
-        } else if (int8_ff) {
+        } else if (int8_ff || kq_ff) {
             // Done: SiLU(gate) * up is in ff_gate.
         } else if (fused_q4k(M) && same_ff_layout && w.ff_gate.N == a.layout.ff_local) {
 #ifndef B70_XE_LPG
