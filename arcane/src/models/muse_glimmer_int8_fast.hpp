@@ -61,6 +61,12 @@ inline constexpr float kBiasF = 12582912.0f;
 inline constexpr size_t kRecX = 8 * 8 * 32;
 template <Mode MO> inline constexpr size_t kRec = kRecX + (MO == Mode::p32 ? 320 : 64);
 static_assert(kRec<Mode::p32> % 256 == 64 && kRec<Mode::p256> % 256 == 64);   // RowRecords clears 256 bytes at a time, then 64
+// The p32 records that gate / up writes itself (Wire::write). A work-group owns one 32-K block, so what needs all eight of
+// them is left to the reader: int8 and scale as above, then the sum of the rounded values [8 blocks][8 rows] in place of
+// sum(x) and offset. The sums and not scale * sum: QuantKernel adds the products up with FMAs, so a rounded product would
+// change bits.
+inline constexpr size_t kRecPartP32 = kRecX + 256 + 256;
+static_assert(kRecPartP32 == 2560 && kRecPartP32 % 256 == 0);
 
 // Whole tiles of the kernel that reads them; the rows past M are zero.
 inline constexpr int pad_rows(int M) noexcept { return M <= 8 ? 8 : M <= 16 ? 16 : (M + 31) / 32 * 32; }
@@ -99,6 +105,13 @@ inline constexpr int select_ks(int width, int K) noexcept {
 inline constexpr bool split_rows(int M, bool gate_up) noexcept { return M <= (gate_up ? kSplitRowsGateUp : kSplitRows); }
 inline constexpr bool ks_ok(int ks, int K) noexcept {   // 0: select_ks
     return ks == 0 || ((ks == 1 || ks == 2 || ks == 3 || ks == 4 || ks == 6 || ks == 8) && K / 256 >= ks);
+}
+
+// Fused matrices keep the bits of separate launches up to 32 rows only when each of those splits K like the fused one.
+inline constexpr bool fused_ks_ok(std::initializer_list<int> n, int K) {
+    int width = 0;
+    for (int v : n) width += v;
+    return std::all_of(n.begin(), n.end(), [&](int v) { return select_ks(v, K) == select_ks(width, K); });
 }
 
 // Three fused matrices keep the bits of three separate launches only with the split that each of those takes. 0: they differ.
@@ -243,6 +256,18 @@ inline bool project4_ok(const uint8_t* const (&w)[4], const float* x, const void
     const Span xs = same_input ? Span{scratch, 0} : Span{x, row_floats(M, K)};
     return spans_ok({yb(0), yb(1), yb(2), yb(3), {scratch, scratch_bytes(M, K, mode)}, xs, wb(0), wb(1), wb(2), wb(3)}, 5);
 }
+// ks is always select_ks, so that the bits are those of two try_project calls.
+inline bool project2_ok(const uint8_t* const (&w)[2], const float* x, const void* scratch, size_t cap,
+                        float* const (&y)[2], const int (&n)[2], int K, int M, Mode mode, bool same_input,
+                        Team team = Team::whole) noexcept {
+    if (!width_ok(n[0]) || !width_ok(n[1]) || n[0] + n[1] > kMaxDim || !quant_ok(x, scratch, cap, M, K, mode, same_input)) return false;
+    if (split_rows(M, false) && !fused_ks_ok({n[0], n[1]}, K)) return false;
+    if (team == Team::balanced && mode == Mode::p256 && M >= kBalancedMinRows && K >= 6656 &&
+        (n[0] % 32 == 0) != (n[1] % 32 == 0)) return false;
+    const Span xs = same_input ? Span{scratch, 0} : Span{x, row_floats(M, K)};
+    return spans_ok({{y[0], row_floats(M, n[0])}, {y[1], row_floats(M, n[1])}, {scratch, scratch_bytes(M, K, mode)}, xs,
+                     {w[0], q4k_muse_vnni::packed_bytes(n[0], K)}, {w[1], q4k_muse_vnni::packed_bytes(n[1], K)}}, 3);
+}
 inline bool project3_ok(const uint8_t* const (&w)[3], const float* x, const void* scratch, size_t cap,
                         float* const (&y)[3], const int (&n)[3], int K, int M, Mode mode, bool same_input, int ks) noexcept {
     for (int v : n)
@@ -259,6 +284,32 @@ inline bool gate_up_ok(const uint8_t* g, const uint8_t* u, const float* x, const
     if (!project_ok(g, x, scratch, cap, y, N, K, M, mode, same_input, ks)) return false;
     return spans_ok({{y, row_floats(M, N)}, {scratch, scratch_bytes(M, K, mode)},
                      {u, q4k_muse_vnni::packed_bytes(N, K)}}, 2);
+}
+
+// gate / up straight to the p32 records of `down`, whose K is the width of gate and up.
+inline constexpr bool direct_shape_ok(int M, int ff) noexcept {
+    return M >= kBalancedMinRows && M <= kMaxRows && M % 32 == 0 && ff >= 256 && ff % 256 == 0 && ff <= kMaxDim;
+}
+inline constexpr size_t direct_bytes(int M, int ff) noexcept {
+    return direct_shape_ok(M, ff) ? size_t(ff / 256) * size_t(M / 8) * kRecPartP32 : 0;
+}
+static_assert(direct_bytes(512, 19968) == 12779520 && direct_bytes(512, 19968) <= size_t(512) * 19968 * 4);
+// g, u [ff, K], d [N, ff]. rec: the rounded x of gate / up, already written. part: `cap` bytes for the records between the two.
+struct DirectFf {
+    const uint8_t *g, *u, *d;
+    const void* rec;
+    size_t rec_cap;
+    void* part;
+    size_t cap;
+    float* y;
+    int ff, K, N, M;
+};
+inline bool direct_ff_ok(const DirectFf& a) noexcept {
+    if (!direct_shape_ok(a.M, a.ff) || !shape_ok(a.M, a.K) || !width_ok(a.N) || a.N % 32) return false;
+    const size_t part = direct_bytes(a.M, a.ff), rec = scratch_bytes(a.M, a.K, Mode::p32);
+    if (a.cap < part || a.rec_cap < rec) return false;
+    return spans_ok({{a.part, part}, {a.y, row_floats(a.M, a.N)}, {a.rec, rec}, {a.g, q4k_muse_vnni::packed_bytes(a.ff, a.K)},
+                     {a.u, q4k_muse_vnni::packed_bytes(a.ff, a.K)}, {a.d, q4k_muse_vnni::packed_bytes(a.N, a.ff)}}, 2);
 }
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
@@ -325,7 +376,7 @@ ESIMD_INLINE void quant_row(es::simd<float, 256>& v, Put put, es::simd<float, kS
         f -= kBiasF;
         const float sum = es::reduce<float>(f, std::plus<>());   // integers: exact
         if constexpr (MO == Mode::p32) {
-            sx += float(s[j]) * sum;
+            sx = esx::fma<float, 1>(es::simd<float, 1>(float(s[j])), es::simd<float, 1>(sum), es::simd<float, 1>(sx))[0];
             ssum += float(s[j]);
         } else {
             qsum += sum;
@@ -550,15 +601,18 @@ ESIMD_INLINE es::simd<int8_t, 512> nibbles(Words raw, int h) SYCL_ESIMD_FUNCTION
 
 // EXACT (p32 only): the bias leaves with every 32 K, straight into the total; no block sums. The one-operation form needs
 // a block sum besides every total, and with the start value and the result of the DPAS only two of them fit 128 registers.
-template <Mode MO, bool EXACT, int MT, int NP, class Source>
+// PART: records of kRecPartP32 bytes.
+template <Mode MO, bool EXACT, int MT, int NP, bool PART = false, class Source>
 ESIMD_INLINE void add_block(Acc (&tot)[NP][MT], const uint8_t* rec, const Source& src) SYCL_ESIMD_FUNCTION {
     constexpr auto al = es::properties{es::alignment<64>};
     constexpr bool P32 = MO == Mode::p32;
+    constexpr size_t REC = PART ? kRecPartP32 : kRec<MO>;
     static_assert(P32 || !EXACT);
+    static_assert(!PART || (P32 && !EXACT));
     static_assert(MT * NP <= (P32 && !EXACT ? 2 : 4));
     using T = std::conditional_t<P32, float, int32_t>;
     const auto aux = [&](int i, int o) SYCL_ESIMD_FUNCTION {
-        return es::block_load<float, 16>(reinterpret_cast<const float*>(rec + i * kRec<MO> + kRecX) + o, al);
+        return es::block_load<float, 16>(reinterpret_cast<const float*>(rec + i * REC + kRecX) + o, al);
     };
     es::simd<float, 16> tail[MT];   // p32: sum(x), offset. p256: scale, sum(x)
     es::simd<T, 128> blk[EXACT ? 1 : NP][EXACT ? 1 : MT];
@@ -569,7 +623,24 @@ ESIMD_INLINE void add_block(Acc (&tot)[NP][MT], const uint8_t* rec, const Source
     }
     #pragma unroll
     for (int i = 0; i < MT; ++i) {
-        tail[i] = aux(i, P32 ? 64 : 0);
+        if constexpr (PART) {   // sum(x) and offset, in the order and with the FMAs of quant_row
+            es::simd<float, 8> sx = 0.0f, ssum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; j += 2) {
+                es::simd<float, 16> sc = aux(i, j * 8), qs = aux(i, 64 + j * 8);
+                #pragma unroll
+                for (int k = 0; k < 16; k += 8) {
+                    const es::simd<float, 8> sj = sc.template select<8, 1>(k), qj = qs.template select<8, 1>(k);
+                    sx = esx::fma<float, 8>(sj, qj, sx);
+                    ssum += sj;
+                }
+            }
+            ssum *= -kBiasF;
+            tail[i].template select<8, 1>(0) = sx;
+            tail[i].template select<8, 1>(8) = ssum;
+        } else {
+            tail[i] = aux(i, P32 ? 64 : 0);
+        }
         if constexpr (!EXACT) {
             #pragma unroll
             for (int p = 0; p < NP; ++p) {
@@ -609,7 +680,7 @@ ESIMD_INLINE void add_block(Acc (&tot)[NP][MT], const uint8_t* rec, const Source
             es::simd<int8_t, 256> a[MT];
             #pragma unroll
             for (int i = 0; i < MT; ++i)
-                a[i] = es::block_load<int8_t, 256>(reinterpret_cast<const int8_t*>(rec + i * kRec<MO>) + (grp * 2 + h) * 256, al);
+                a[i] = es::block_load<int8_t, 256>(reinterpret_cast<const int8_t*>(rec + i * REC) + (grp * 2 + h) * 256, al);
             #pragma unroll
             for (int p = 0; p < NP; ++p) {
                 const es::simd<int8_t, 512> w = nibbles(raw[p], h);
@@ -827,7 +898,10 @@ struct TeamKernel : Props {
 //   GU    gate / up: a thread takes 16 columns of both matrices, like TeamKernel<..., true>.
 // With KP = 1 every sum runs in the order of TeamKernel, so the bits are the same, whatever the rest.
 // test_muse_1x_w1d_gpu.cpp and test_muse_1x_w1f_gpu.cpp (GU) time the others.
-template <Mode MO, int ROWS, int NC, int KP = 1, bool PAIR = false, bool GU = false>
+//   WIRE  write: gate / up of p32 leaves its result only as the records of kRecPartP32 bytes that `down` reads. A work-group
+//         owns one 32-K block of them, and two threads the same eight rows. read: such records as input.
+enum class Wire { none, write, read };
+template <Mode MO, int ROWS, int NC, int KP = 1, bool PAIR = false, bool GU = false, Wire WIRE = Wire::none>
 struct TeamTileKernel : Props {
     static constexpr int NP = PAIR || GU ? 2 : 1, MT = (MO == Mode::p32 ? 2 : 4) / NP, kCols = NC, kRows = ROWS, NB = 3;
     // CT: tiles of a buffer. CG: threads side by side, each on NP of them.
@@ -837,8 +911,58 @@ struct TeamTileKernel : Props {
     static constexpr bool kFits = kPart >= kUnits && (kPart & (kPart - 1)) == 0 && kLocal <= 64 && kSlm <= 2048u * kLocal &&
                                   kSlm <= 65536u;   // at most 2 KB of SLM per thread , as in TeamKernel
     static_assert((NC == 16 || NC == 32) && (KP == 1 || KP == 2) && (!PAIR || NC == 32) && !(PAIR && GU));
+    static_assert(WIRE == Wire::none || (MO == Mode::p32 && MT == 1));
+    static_assert(WIRE != Wire::write || (GU && NC == 32 && KP == 1 && CG == 2 && 2 * kPart * 32 <= int(kBuf)));
+    static constexpr size_t REC = WIRE == Wire::read ? kRecPartP32 : kRec<MO>;
     Args a;
     int mg;
+
+    // v: 16 of the 32 columns of a record's 32-K block, for its eight rows. Threads t and t ^ 1 hold the two halves. Every thread
+    // of the work-group calls it. slm: two buffers that no thread reads any more.
+    ESIMD_INLINE void write_part(Acc v, uint8_t* rec, int j, int t, bool live, uint32_t slm) const SYCL_ESIMD_FUNCTION {
+        constexpr auto al32 = es::properties{es::alignment<32>};
+        const uint32_t half_sum = slm + uint32_t(kPart) * 32u;
+        const int c = t & 1;
+        es::simd<uint32_t, 128> bits = v.template bit_cast_view<uint32_t>() & 0x7fffffffu;
+        es::simd<uint32_t, 8> top;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) top[r] = es::hmax<uint32_t>(es::simd<uint32_t, 16>(bits.template select<16, 1>(r * 16)));
+        es::slm_block_store<uint32_t, 8>(slm + uint32_t(t) * 32u, top, al32);
+        es::barrier();
+        top = es::max<uint32_t>(top, es::slm_block_load<uint32_t, 8>(slm + uint32_t(t ^ 1) * 32u, al32));
+        es::simd<float, 8> s, inv, sum;
+        make_scales<8>(top, s, inv);
+        if (j & 1) {
+            s *= -1.0f;
+            inv *= -1.0f;
+        }
+        es::simd<int8_t, 128> y;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            es::simd<float, 16> f = esx::fma<float, 16>(es::simd<float, 16>(v.template select<16, 1>(r * 16)),
+                                                      es::simd<float, 16>(float(inv[r])), es::simd<float, 16>(kBiasF));
+            y.template select<16, 1>(r * 16) = f.template bit_cast_view<int8_t>().template select<16, 4>(0);
+            f -= kBiasF;
+            sum[r] = es::reduce<float>(f, std::plus<>());   // integers: exact
+        }
+        es::slm_block_store<float, 8>(half_sum + uint32_t(t) * 32u, sum, al32);
+        es::barrier();
+        if (!live) return;
+        // Rows of 32 bytes, two in 64: the even rows, then the odd ones.
+        int8_t* const block = reinterpret_cast<int8_t*>(rec) + j * 256;
+        #pragma unroll
+        for (int o = 0; o < 2; ++o) {
+            es::simd<int8_t, 64> rows;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) rows.template select<16, 1>(r * 16) = y.template select<16, 1>((2 * r + o) * 16);
+            esx::lsc_store_2d<int8_t, 16, 4>(block, 63u, 3u, 63u, o * 32 + c * 16, 0, rows);
+        }
+        if (c) return;
+        sum += es::slm_block_load<float, 8>(half_sum + uint32_t(t ^ 1) * 32u, al32);
+        float* const tail = reinterpret_cast<float*>(rec + kRecX) + j * 8;
+        es::block_store<float, 8>(tail, s, al32);
+        es::block_store<float, 8>(tail + 64, sum, al32);
+    }
 
     // The weights of block b, one 64-K group per thread; the threads of a part take turns.
     ESIMD_INLINE void stage(const Plane& pl, int t, int step, int b, uint32_t buf) const SYCL_ESIMD_FUNCTION {
@@ -885,7 +1009,7 @@ struct TeamTileKernel : Props {
             es::fence<es::memory_kind::local, es::fence_flush_op::none, es::fence_scope::group>();
             esx::split_barrier<esx::split_barrier_action::signal>();
             if (live && s < count)
-                add_block<MO, false, MT, NP>(tot, a.rec + (size_t(first + s) * a.mtiles + m0 / 8) * kRec<MO>,
+                add_block<MO, false, MT, NP, WIRE == Wire::read>(tot, a.rec + (size_t(first + s) * a.mtiles + m0 / 8) * REC,
                                              SlmSource{base + uint32_t(s % NB) * kBuf + uint32_t(c * NP * vnni::kTileBytes)});
             esx::split_barrier<esx::split_barrier_action::wait>();
         }
@@ -916,6 +1040,14 @@ struct TeamTileKernel : Props {
                         tot[p][i].template select<64, 1>(h * 64) += es::slm_block_load<float, 64>(at(p, i, h), al);
                 }
             }
+        }
+        if constexpr (WIRE == Wire::write) {
+            // The buffer after the last one was read for the last time three steps ago.
+            const int block = pl.g / 8;
+            uint8_t* const base = reinterpret_cast<uint8_t*>(pl.y);
+            uint8_t* const rec = live ? base + (size_t(block) * a.mtiles + m0 / 8) * kRecPartP32 : base;
+            write_part(swiglu<128>(tot[0][0], tot[1][0]), rec, pl.g & 7, t, live, uint32_t(steps % NB) * kBuf);
+            return;
         }
         if (!live) return;
         if constexpr (GU) {
@@ -1058,6 +1190,17 @@ inline void launch_attn_gate_quant(sycl::queue& q, const float* x, const float* 
     return true;
 }
 
+// Two matrices on one x: one quantization and one launch with the bits of two try_project calls.
+[[nodiscard]] inline bool try_project2(sycl::queue& q, const uint8_t* const (&w)[2], const float* x, void* scratch,
+                                       size_t cap, float* const (&y)[2], const int (&n)[2], int K, int M, Mode mode,
+                                       bool same_input = false, Team team = Team::whole) {
+    if (!q.is_in_order() || !project2_ok(w, x, scratch, cap, y, n, K, M, mode, same_input, team)) return false;
+    if (!same_input) launch_quant(q, x, scratch, M, K, mode);
+    launch<false>(q, Args{w[0], w[1], nullptr, nullptr, y[0], y[1], nullptr, nullptr, n[0], n[1], 0, 0, 0, 0, 0,
+                          static_cast<const uint8_t*>(scratch), K, M, pad_rows(M) / 8}, mode, 0, team);
+    return true;
+}
+
 // Three matrices (Q, K, V) on one x: one quantization and one launch with the bits of three try_project calls. With ks = 0
 // and up to 32 rows, false also when those calls would split K differently.
 [[nodiscard]] inline bool try_project3(sycl::queue& q, const uint8_t* const (&w)[3], const float* x, void* scratch,
@@ -1078,6 +1221,20 @@ inline void launch_attn_gate_quant(sycl::queue& q, const float* x, const float* 
     if (!same_input) launch_quant(q, x, scratch, M, K, mode);
     launch<true>(q, Args{g, u, nullptr, nullptr, y, nullptr, nullptr, nullptr, N, 0, 0, 0, 0, 0, 0,
                          static_cast<const uint8_t*>(scratch), K, M, pad_rows(M) / 8}, mode, ks, team);
+    return true;
+}
+
+// SiLU(gate) * up and `down` in two launches, without the FP32 values and the quantizer between them. p32 and Team::balanced:
+// the bits of try_gate_up_swiglu and try_project. a.rec holds the records of x; a.part ends up with the ones in between.
+[[nodiscard]] inline bool try_direct_ff(sycl::queue& q, const DirectFf& a) {
+    if (!q.is_in_order() || !direct_ff_ok(a)) return false;
+    const int mtiles = a.M / 8;
+    submit_tile<TeamTileKernel<Mode::p32, 256, 32, 1, false, true, Wire::write>>(
+        q, Args{a.g, a.u, nullptr, nullptr, static_cast<float*>(a.part), nullptr, nullptr, nullptr, a.ff, 0, 0, 0, 0, 0, 0,
+                static_cast<const uint8_t*>(a.rec), a.K, a.M, mtiles});
+    submit_tile<TeamTileKernel<Mode::p32, 256, 32, 1, true, false, Wire::read>>(
+        q, Args{a.d, nullptr, nullptr, nullptr, a.y, nullptr, nullptr, nullptr, a.N, 0, 0, 0, 0, 0, 0,
+                static_cast<const uint8_t*>(a.part), a.ff, a.M, mtiles});
     return true;
 }
 

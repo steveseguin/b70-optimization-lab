@@ -1,0 +1,132 @@
+{
+  "wave": "Muse-1x Wave-1G",
+  "title": "0-ULP DFlash-2 Fusions (commit batching, conv+norm/quant, QK norm+RoPE) + Opt-In p32 Direct FF + Cumulative Audit Hardening",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 GiB VRAM, card 0)",
+  "tu": "muse_tu.o",
+  "engine_sha256": "5aa5d13e94ccc31724cf50d9754f0ba24125695282f4a6ae79646a90ec2dda87",
+  "baseline_engine_sha256": "3ad6e449debdbe156c93cce8a62289ed96392df3bf5a533a1a651a6612f572e9",
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5460,
+    "kernels_delta": 10,
+    "spills": 19,
+    "spills_delta": 0,
+    "new_or_changed": []
+  },
+  "controls": {
+    "B70_MUSE_DF2_COMMIT_FUSE": "auto (default ON; =0 fallback)",
+    "B70_MUSE_DF2_CONV_FUSE": "auto (default ON; =0 fallback)",
+    "B70_MUSE_DF2_QK_FUSE": "auto (default ON; =0 fallback)",
+    "B70_MUSE_P32_DIRECT_FF": "opt-in default OFF (env_flag false; 0.936-0.947x standalone)"
+  },
+  "audits": {
+    "carbon_pro_86eebb5a": "GO (0 P0, 0 P1, 1 P2, 6 P3) -- clean fixes folded",
+    "codex_astra_6_3_xhigh_task1382": "FIX-FIRST (0 P0, 1 P1, 5 P2, 2 P3) cumulative W1E+1F+1G -- all P1/P2 & clean P3 fixes folded (set_quality_mode pos_!=0 reject, direct_ff use.int8 invalidate, project2_ok 32-align guard, quant_row esx::fma<float,1>, Wire::write !live ptr guard, project4_ok same=false, EsimdGqa16SplitK bad_v masked nonfinite-V fallback with hoisted-k 0-spill on <16,1,2,1>, test UB/tensor/cancellation/masked-Inf fixes)"
+  },
+  "standalone_card0_tests": {
+    "tu_syntax_bmg": "rc=0 errors=0 warnings=0",
+    "tu_syntax_xelpg": "rc=0 errors=0",
+    "w1g_zeinfo": "316 kernels, bad=0",
+    "w1g_gpu": "GPU_MUSE_W1G_PARTIAL PASS checks=2208 failures=0 (0-ULP everywhere, 0 faults)",
+    "w1f_gpu_reverify": "GPU_MUSE_W1F_PARTIAL PASS checks=10444 failures=0 (incl. masked Inf future V, production <16,1,2,1> 0 spills/0 priv/tb=False, 0 faults)",
+    "cold_dram_abba": {
+      "commit_p32_M3_M16_M512": "1.557x (170.3->109.4 us) / 1.521x (169.8->111.7 us) / 1.141x (795.4->697.4 us)",
+      "commit_p256_M3_M16_M512": "1.576x (171.6->108.9 us) / 1.511x (165.5->109.5 us) / 1.147x (595.9->519.6 us)",
+      "conv_norm_M3_M16": "2.217x (25.2->11.3 us) / 2.266x (26.7->11.8 us)",
+      "conv_quant_p32_M3_M16": "1.283x / 1.321x",
+      "conv_quant_p256_M3_M16": "1.281x / 1.374x (14.5->10.6 us)",
+      "qk_norm_rope_M3_M16": "1.890x (18.0->9.5 us) / 1.777x (17.3->9.8 us)",
+      "p32_direct_ff_M256_M512": "0.936x (1886.1->2014.2 us) / 0.947x (3473.5->3669.1 us) [kept opt-in default OFF]"
+    }
+  },
+  "live_card0_abba": {
+    "plain_ll_on": {
+      "decode_mean_tok_s": 36.173,
+      "first100_mean_tok_s": 36.357,
+      "vram_gib": 14.37,
+      "P2048_tok_s": 705.57,
+      "P4096_tok_s": 676.34,
+      "prompts": {"code": [36.185, 36.354, "6c48b26035f1"], "math": [36.162, 36.344, "99a6573e921d"], "prose": [36.172, 36.372, "8696824e2324"]}
+    },
+    "df2_ll_off": {
+      "decode_mean_tok_s": 58.295,
+      "first100_mean_tok_s": 62.463,
+      "vram_gib": 16.19,
+      "P2048_tok_s": 645.37,
+      "P4096_tok_s": 645.25,
+      "prompts": {"code": [60.351, 61.259, "6c48b26035f1"], "math": [67.979, 75.056, "99a6573e921d"], "prose": [46.556, 51.075, "8696824e2324"]}
+    },
+    "df2_ll_on": {
+      "decode_mean_tok_s": 58.209,
+      "first100_mean_tok_s": 62.484,
+      "vram_gib": 16.19,
+      "P2048_tok_s": 644.31,
+      "P4096_tok_s": 644.67,
+      "prompts": {"code": [60.411, 61.377, "6c48b26035f1"], "math": [67.960, 75.121, "99a6573e921d"], "prose": [46.257, 50.953, "8696824e2324"]}
+    },
+    "df2_bal_off": {
+      "decode_mean_tok_s": 130.273,
+      "first100_mean_tok_s": 174.259,
+      "vram_gib": 16.19,
+      "P2048_tok_s": 1891.11,
+      "P4096_tok_s": 1817.87,
+      "prompts": {"code": [118.858, 143.813, "6c48b26035f1"], "math": [189.185, 281.868, "816113bf3127"], "prose": [82.775, 97.097, "080e0eba10f9"]}
+    },
+    "df2_bal_on": {
+      "decode_mean_tok_s": 131.194,
+      "first100_mean_tok_s": 175.699,
+      "vram_gib": 16.19,
+      "P2048_tok_s": 1893.63,
+      "P4096_tok_s": 1817.86,
+      "prompts": {"code": [119.764, 145.212, "6c48b26035f1"], "math": [190.526, 284.133, "816113bf3127"], "prose": [83.292, 97.751, "080e0eba10f9"]}
+    },
+    "df2_spd_off": {
+      "decode_mean_tok_s": 162.277,
+      "first100_mean_tok_s": 194.264,
+      "vram_gib": 16.19,
+      "P2048_tok_s": 2770.53,
+      "P4096_tok_s": 2630.06,
+      "prompts": {"code": [157.181, 154.391, "4c0f36acca85"], "math": [242.617, 314.469, "7ceca87da58d"], "prose": [87.033, 113.932, "8696824e2324"]}
+    },
+    "df2_spd_on": {
+      "decode_mean_tok_s": 163.783,
+      "first100_mean_tok_s": 196.527,
+      "vram_gib": 16.19,
+      "P2048_tok_s": 2776.72,
+      "P4096_tok_s": 2629.25,
+      "prompts": {"code": [159.275, 158.010, "4c0f36acca85"], "math": [244.468, 316.851, "7ceca87da58d"], "prose": [87.607, 114.720, "8696824e2324"]}
+    },
+    "p2048_gen128_gpu_explain": {
+      "off": {"prefill_tok_s": 2753.243, "decode_tok_s": 247.649, "sha256": "f499f672e1f7bf3812ea8613e940adf1248c65a8d6c948f16d4e12f3e1b27d0a"},
+      "on":  {"prefill_tok_s": 2750.248, "decode_tok_s": 247.985, "sha256": "f499f672e1f7bf3812ea8613e940adf1248c65a8d6c948f16d4e12f3e1b27d0a"}
+    }
+  },
+  "safety_checks": {
+    "lossless_oracle_3_of_3": true,
+    "bal_0ulp_vs_off_and_w1f": true,
+    "spd_0ulp_vs_off_and_w1f": true,
+    "o_mode_mid_sequence_pos_gt_0": "PASS (@@ERR bad_option)",
+    "o_mode_1_0_2_0": "PASS (feee0474631c across m1/m0/m2)",
+    "chat_17x23_391": "PASS (391)",
+    "total_new_gpu_faults": 0
+  },
+  "prof_spd_g256_44steps_255tok": {
+    "wall_ms_per_step": "37.878 (W1F) -> 37.496 (W1G) [-0.382 ms/step]",
+    "ms_per_tok": "6.536 -> 6.470",
+    "df2_commit_ms": "0.633 -> 0.351 (1.80x)",
+    "df2_conv_proj_ms": "0.794 -> 0.633 (1.25x)",
+    "df2_qkv_ms": "0.389 -> 0.279 (1.39x)",
+    "df2_draft_ms": "6.892 -> 6.658 (-0.234 ms/step)",
+    "df2_attn_ms": 1.845,
+    "df2_ffn_ms": 2.086,
+    "df2_head_ms": 1.332,
+    "gate_up_ms": 14.263,
+    "down_ms": 7.336,
+    "qkv_gate_ms": 3.191,
+    "wo_ms": 1.578,
+    "head_ms": 1.331,
+    "attention_ms": 1.070,
+    "top_gap": "df2_draft -> embed 0.216 ms/step"
+  }
+}

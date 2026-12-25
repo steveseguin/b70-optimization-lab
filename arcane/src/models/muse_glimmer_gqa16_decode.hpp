@@ -459,8 +459,38 @@ struct EsimdGqa16SplitK {
                 #pragma unroll
                 for (int j = 0; j < IN_FLIGHT; ++j)
                     b[j] = esx::lsc_load_2d<hf, 16, 16, 1, false, true>(v_base, kv_pitch, kv_rows, kv_pitch, (d0 + j) * 16, k0);
-                #pragma unroll
-                for (int j = 0; j < IN_FLIGHT; ++j) acc[d0 + j] = xmx::dpas<8, BQ, float>(acc[d0 + j], b[j], p);
+                bool bad_v = false;
+                if (!whole) {
+                    #pragma unroll
+                    for (int j = 0; j < IN_FLIGHT; ++j) {
+                        const es::simd<uint16_t, 256> bits = b[j].template bit_cast_view<uint16_t>();
+                        bad_v = bad_v || ((bits & uint16_t(0x7C00u)) == uint16_t(0x7C00u)).any();
+                    }
+                }
+                if (!bad_v) [[likely]] {
+                    #pragma unroll
+                    for (int j = 0; j < IN_FLIGHT; ++j) acc[d0 + j] = xmx::dpas<8, BQ, float>(acc[d0 + j], b[j], p);
+                } else {
+                    const size_t v_stride = (size_t(kv_pitch) + 1u) / sizeof(hf);
+                    es::simd<hf, BQ * 16> ps = p;
+                    for (int k = 0; k < 16; ++k) {
+                        if (k0 + k <= int(kv_rows)) {
+                            #pragma unroll
+                            for (int j = 0; j < IN_FLIGHT; ++j) {
+                                const size_t row_off = size_t(k0 + k) * v_stride + size_t((d0 + j) * 16);
+                                const es::simd<float, 16> vf = es::convert<float>(es::block_load<hf, 16>(v_base + row_off));
+                                #pragma unroll
+                                for (int r = 0; r < BQ; ++r) {
+                                    if ((uint32_t(see[r]) >> k) & 1u)
+                                        acc[d0 + j].template select<16, 1>(r * 16) += float(hf(ps[r * 16])) * vf;
+                                }
+                            }
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < BQ; ++r)
+                            ps.template select<15, 1>(r * 16) = ps.template select<15, 1>(r * 16 + 1);
+                    }
+                }
             }
         }
 

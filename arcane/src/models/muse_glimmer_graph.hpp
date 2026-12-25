@@ -348,6 +348,9 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool post_norm_fast_ = muse::env_auto_switch("B70_MUSE_POST_NORM_FAST");
     const bool post_norm_quant_ = muse::env_auto_switch("B70_MUSE_POST_NORM_QUANT");
     const bool attn_gate_quant_ = muse::env_auto_switch("B70_MUSE_ATTN_GATE_QUANT");
+    // Wave-1G, opt-in 1 (auto and 0: off): gate / up of p32 prompt chunks writes the rounded rows of `down` itself. The same bits,
+    // but slower on card 0, 0.94x at 256 and 0.95x at 512 rows of the pair (test_muse_1x_w1g_gpu.cpp).
+    const bool p32_direct_ff_ = env_flag("B70_MUSE_P32_DIRECT_FF", false);
 #else
     static constexpr bool vnni_repack_ = false;
 #endif
@@ -1117,7 +1120,7 @@ public:
                     throw std::logic_error("Muse: insufficient workspace for DFlash-2 on rank " + std::to_string(r));
                 const auto& hs = head_slices_[size_t(r)];
                 shards.push_back({muse::df2::Scratch{a.x, a.norm, a.q, a.k, a.v, a.gate, a.attn, a.ff_gate, a.up,
-                                                     r == 0 ? logits_ : nullptr},
+                                                     r == 0 ? logits_ : nullptr, size_t(muse::kPrefill) * h.q_dim_loc},
                                   a.full, a.embedding, hs.w, hs.start, hs.logits, hs.w.vnni_packed});
             }
             if (split) {
@@ -1384,7 +1387,7 @@ public:
     }
 
     bool set_quality_mode(int mode, int, float) override {
-        if (!quality_.set(mode)) return false;
+        if (pos_ != 0 || !quality_.set(mode)) return false;
         const int old_spec = spec_k_, old_lo = depth_lo_, old_hi = depth_hi_, old_depth = depth_;
         const int old_hot = hot_streak_, old_cold = cold_streak_;
         const bool old_adapt = adaptive_draft_;
@@ -2047,19 +2050,34 @@ private:
         const bool same_ff_layout = w.ff_gate.vnni_packed == w.up.vnni_packed;
         prof.next("gate_up", w.ff_gate.nbytes + w.up.nbytes);
 #ifndef B70_XE_LPG
+        // Balanced prompt chunks: SiLU(gate) * up goes straight to `down`, as records in the room of its FP32 values, which nothing
+        // else reads. `down` overwrites a.norm, so clear `use.int8` afterward so the pre-`down` records are never reused for it.
+        const bool direct_ff = p32_direct_ff_ && gate_up_int8(w, r) && !gather_ && w.down.vnni_packed && w.down.K == w.ff_gate.N &&
+            int8_.mode(quality_.mode) == muse::i8fast::Mode::p32 && int8_.team == muse::i8fast::Team::balanced &&
+            muse::i8fast::direct_shape_ok(M, w.ff_gate.N) &&
+            int8_launch(queue, a.norm, E, M, ff_records, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
+                const muse::i8fast::DirectFf d{w.ff_gate.ptr, w.up.ptr, w.down.ptr, act, cap, a.ff_gate,
+                                               size_t(muse::kPrefill) * w.ff_gate.N * sizeof(float), a.norm, w.ff_gate.N, E, w.down.N, M};
+                if (!queue.is_in_order() || !muse::i8fast::direct_ff_ok(d)) return false;
+                need_records(ff_records, same);
+                return muse::i8fast::try_quant_act(queue, a.norm, act, cap, M, E, mode, same) && muse::i8fast::try_direct_ff(queue, d);
+            });
         // Also for prompt chunks, where the BF16 path projects gate and up separately.
-        const bool int8_ff = gate_up_int8(w, r) &&
+        const bool int8_ff = !direct_ff && gate_up_int8(w, r) &&
             int8_launch(queue, a.norm, E, M, ff_records, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
                 need_records(ff_records, same);
                 return muse::i8fast::try_gate_up_swiglu(queue, w.ff_gate.ptr, w.up.ptr, a.norm, act, cap, ff_gate,
                                                         w.ff_gate.N, E, M, mode, same,
                                                         int8_.split_ks(w.ff_gate.N, E, true), int8_.gate_up_team());
             });
-        need_records(ff_records, int8_ff);
+        need_records(ff_records, direct_ff || int8_ff);
+        if (direct_ff) bf16x2_scratch(queue, E).use.int8 = {};
 #else
-        constexpr bool int8_ff = false;
+        constexpr bool direct_ff = false, int8_ff = false;
 #endif
-        if (int8_ff) {
+        if (direct_ff) {
+            // Done: `down` is in a.norm. Its launch counts as gate_up in the profile.
+        } else if (int8_ff) {
             // Done: SiLU(gate) * up is in ff_gate.
         } else if (fused_q4k(M) && same_ff_layout && w.ff_gate.N == a.layout.ff_local) {
 #ifndef B70_XE_LPG
@@ -2092,7 +2110,9 @@ private:
             launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
         }
         prof.next("down", megatron_tp ? w.down_kshard.nbytes : w.down.nbytes);
-        if (megatron_tp) {
+        if (direct_ff) {
+            // Done.
+        } else if (megatron_tp) {
             const bool bf16_tp = tp_bf16_active();
             project(queue, w.down_kshard, ff_gate, gather_->partial(r), M);
             gather_->allreduce_sum(r, queue, a.norm, size_t(M) * E, bf16_tp);

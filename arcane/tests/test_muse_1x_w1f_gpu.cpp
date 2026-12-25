@@ -526,6 +526,24 @@ void attention_numerics(Rig& r) {
         std::fflush(stdout);
         if (outliers) continue;
 
+        // Masked future nonfinite V (+Inf / -Inf / NaN) must never contaminate row 0 via 0 * Inf DPAS.
+        {
+            const Case c{2, 16, 0};
+            const auto qs = queries(c, kv, false);
+            r.load(c, kv, qs);
+            const size_t row = size_t(kKv) * kHd;
+            std::vector<half> poison(row, half(std::numeric_limits<float>::infinity()));
+            r.q.memcpy(r.v.p + size_t(c.pos + 1) * row, poison.data(), row * sizeof(half)).wait_and_throw();
+            const auto want = reference(c, qs, kv);
+            const auto got = r.run(c.size(), "masked inf future V", [&] { run_xmx(r.q, kXmx[0], c, r.x.p, r.k.p, r.v.p, r.out.p, 1); });
+            bool ok = true;
+            for (int h = 0; h < kHeads * kHd; ++h) {
+                const float g = got[size_t(h)], w = want[size_t(h)];
+                if (!std::isfinite(g) || std::fabs(g - w) > 5e-3f * (1.0f + std::fabs(w))) { ok = false; break; }
+            }
+            check(ok, "masked inf future V does not contaminate row 0");
+        }
+
         // The limit rejects a window that is short by one key, and a row that sees the leaf beside it.
         {
             const auto shapes = trees(16);

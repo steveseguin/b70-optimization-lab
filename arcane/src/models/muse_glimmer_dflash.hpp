@@ -359,6 +359,7 @@ inline sycl::event launch_df2_local_topk(sycl::queue& q, const float* logits, in
 #include "xe2_q4k_muse_vnni_dpas.hpp"
 #include "muse_glimmer_int8_fast.hpp"
 #include "muse_glimmer_bf16_fast.hpp"
+#include "muse_glimmer_df2_fast.hpp"
 #include "xe2_q4k_uniform.hpp"
 #include "tp_row_gather.hpp"
 #include <chrono>
@@ -425,6 +426,8 @@ using Bf16x2Provider = std::function<Bf16x2Scratch&(int, int)>;
 // only between target forwards. No extra copy of the output table or logits.
 struct Scratch {
     float *x, *norm, *q, *k, *v, *gate, *attn, *ff_gate, *up, *logits;
+    // Floats in each of q, gate and attn. The caller has checked that they hold max_rows rows of Q.
+    size_t proj_floats = size_t(max_rows) * q_dim;
 };
 
 // validate() has checked the tensor set. Only the five matrices loaded
@@ -450,7 +453,8 @@ inline size_t extra_bytes(int prefill, int tp = 1, int r = 0) {
     const size_t candidates = proposals * (topk * sizeof(sampler::Cand) + sizeof(uint32_t));
     const size_t picks = r == 0 ? candidates + proposals * sizeof(int32_t) : 0;
 #ifndef B70_XE_LPG
-    const size_t lattice = r == 0 ? proposals * topk * sizeof(int32_t) + proposals * topk * topk * sizeof(float) : 0;
+    const size_t lattice = layers * sizeof(Df2KvLayerDesc) +
+        (r == 0 ? proposals * topk * sizeof(int32_t) + proposals * topk * topk * sizeof(float) : 0);
 #else
     const size_t lattice = 0;
 #endif
@@ -472,29 +476,6 @@ struct Capture {
     void operator()(sycl::nd_item<1> it) const {
         const int idx = int(it.get_global_id(0));
         dst[(idx / embd) * features + slot * embd + idx % embd] = src[idx];
-    }
-};
-
-// Both sides use the coefficients computed on input to the sublayer.
-// History is local to this block. The first row has no predecessor.
-template<bool Residual>
-struct Conv {
-    const float *src, *base, *dyn;
-    float* dst;
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>,
-            sycl::ext::oneapi::experimental::sub_group_size<16>};
-    }
-    void operator()(sycl::nd_item<1> it) const {
-        const int idx = int(it.get_global_id(0));
-        const int row = idx / embd, c = idx % embd;
-        constexpr int side = Residual ? conv_taps : 0;
-        const int b = side * embd + c, d = row * dynamic + side * groups + c / group_size;
-        float value = (base[b] + dyn[d]) * src[idx];
-        if (row) value += (base[b + embd] + dyn[d + groups]) * src[idx - embd];
-        if constexpr (Residual) value += dst[idx];
-        dst[idx] = value;
     }
 };
 
@@ -657,6 +638,9 @@ class Assistant : private History {
         uint64_t* topk_keys = nullptr;   // this card's top-k passes; null: launch_local_topk makes a buffer per call
         const float *encoder_norm = nullptr, *out_norm = nullptr;
         float *tapped = nullptr, *conv = nullptr, *dyn = nullptr, *pO = nullptr, *pM = nullptr, *pL = nullptr;
+#ifndef B70_XE_LPG
+        Df2KvLayerDesc* kv_table = nullptr;   // k_norm and rings of every block
+#endif
     };
     const int tp_;
     std::vector<Part> parts_;
@@ -694,6 +678,11 @@ class Assistant : private History {
     const bool bf16_fast_ = env_auto_switch("B70_MUSE_DF2_BF16_FAST");
     const bool qkv3_ = env_auto_switch("B70_MUSE_DF2_QKV3");
     const bool topk_usm_ = env_auto_switch("B70_MUSE_DF2_TOPK_USM");
+    // Wave-1G, auto | 1 | 0: fused launches with the bits of the separate ones, in every mode. Rounded rows come into it only
+    // where the int8 launches run anyway.
+    const bool commit_fuse_ = env_auto_switch("B70_MUSE_DF2_COMMIT_FUSE");
+    const bool conv_fuse_ = env_auto_switch("B70_MUSE_DF2_CONV_FUSE");
+    const bool qk_fuse_ = env_auto_switch("B70_MUSE_DF2_QK_FUSE");
 #endif
     const int prefill_;
 
@@ -774,10 +763,38 @@ class Assistant : private History {
             return launch(s.prefill_packed, i8fast::prefill_packed_bytes(p.bf16x2_max_k), mode, same);
         });
     }
-    // Q, K and V in one launch, with the bits of the three that follow it otherwise.
-    bool int8_qkv(const Part& p, int r, const Layer& w, int n) {
+    // ok(scratch, bytes, mode): would the launch that reads rows of k rounded values be accepted with them in the scratch? Only
+    // then may the kernel before it leave them there instead of FP32 values.
+    template<class Ok>
+    bool int8_ready(const Part& p, int r, int k, int n, Ok ok) const {
+        if (!int8_rows(n) || !bf16x2_fits(k, p.bf16x2_max_k)) return false;
+        const auto& s = bf16x2_scratch_(r, k);
+        return ok(s.prefill_packed, i8fast::prefill_packed_bytes(p.bf16x2_max_k), int8_.mode(QualityMode(quality_mode_)));
+    }
+    // The launch behind such a kernel. Its float input is stale, so there is no other path to fall back to.
+    static void need_records(bool have, bool same) {
+        if (have && !same) throw std::logic_error("Muse DFlash-2: the rounded rows of the last kernel were lost");
+    }
+    bool qkv3_ready(const Part& p, int r, const Layer& w, int n) const {
         if (!qkv3_ || !w.wq.vnni_packed || !w.wk.vnni_packed || !w.wv.vnni_packed) return false;
-        return int8_launch(p, r, p.conv, embd, n, false, [&](void* act, size_t cap, i8fast::Mode mode, bool same) {
+        return int8_ready(p, r, embd, n, [&](const void* act, size_t cap, i8fast::Mode mode) {
+            return i8fast::project3_ok({w.wq.ptr, w.wk.ptr, w.wv.ptr}, p.conv, act, cap, {p.s.q, p.s.k, p.s.v},
+                                       {w.wq.N, w.wk.N, w.wv.N}, embd, n, mode, true, 0);
+        });
+    }
+    bool ffn_int8(const Layer& w) const {
+        return fused_ffn_ && w.gate.vnni_packed && w.up.vnni_packed && w.up.N == w.gate.N;
+    }
+    bool ffn_ready(const Part& p, int r, const Layer& w, const float* out, int n) const {
+        return ffn_int8(w) && int8_ready(p, r, embd, n, [&](const void* act, size_t cap, i8fast::Mode mode) {
+            return i8fast::gate_up_ok(w.gate.ptr, w.up.ptr, p.conv, act, cap, out, w.gate.N, embd, n, mode, true, 0);
+        });
+    }
+    // Q, K and V in one launch, with the bits of the three that follow it otherwise. records: before() left p.conv there.
+    bool int8_qkv(const Part& p, int r, const Layer& w, int n, bool records) {
+        if (!qkv3_ || !w.wq.vnni_packed || !w.wk.vnni_packed || !w.wv.vnni_packed) return false;
+        return int8_launch(p, r, p.conv, embd, n, records, [&](void* act, size_t cap, i8fast::Mode mode, bool same) {
+            need_records(records, same);
             return i8fast::try_project3(*p.q, {w.wq.ptr, w.wk.ptr, w.wv.ptr}, p.conv, act, cap, {p.s.q, p.s.k, p.s.v},
                                         {w.wq.N, w.wk.N, w.wv.N}, embd, n, mode, same);
         });
@@ -862,13 +879,41 @@ class Assistant : private History {
 #endif
         launch_gemm(*p.q, w.type, w.ptr, src, dst, w.N, w.K, n);
     }
-    void before(Part& p, const Sublayer& w, int n) {
-        launch_rmsnorm(*p.q, p.s.x, w.norm, p.s.norm, n, embd, eps);
+    // normed: after() already wrote the norm. True: the mixed rows are only in the int8 scratch, as the rounded rows that the
+    // next launch reads, and p.conv is stale. That needs `ready`, the answer of qkv3_ready or ffn_ready.
+    bool before(Part& p, const Sublayer& w, int n, bool normed, [[maybe_unused]] bool ready) {
+        if (!normed) launch_rmsnorm(*p.q, p.s.x, w.norm, p.s.norm, n, embd, eps);
         mm(p, p.rank_id, w.proj, p.s.norm, p.dyn, n);
+#ifndef B70_XE_LPG
+        if (ready) {
+            auto& s = bf16x2_scratch_(p.rank_id, embd);
+            const i8fast::Mode mode = int8_.mode(QualityMode(quality_mode_));
+            if (try_conv_quant(*p.q, p.s.norm, w.base, p.dyn, s.prefill_packed, i8fast::prefill_packed_bytes(p.bf16x2_max_k), n, mode)) {
+                s.use.int8 = {p.conv, n, embd, mode};
+                return true;
+            }
+        }
+#endif
         prof_emit(p.q->parallel_for(sycl::nd_range<1>(n * embd, 256), Conv<false>{p.s.norm, w.base, p.dyn, p.conv}));
+        return false;
     }
-    void after(Part& p, const Sublayer& w, int n) {
-        prof_emit(p.q->parallel_for(sycl::nd_range<1>(n * embd, 256), Conv<true>{p.s.norm, w.base, p.dyn, p.s.x}));
+    // Where wo and down leave their rows for after(). Its fused kernel reads the row above each of them while it writes the next
+    // norm to p.s.norm, so they stay out of that buffer; `up` is free between the feed-forward projections.
+    float* sublayer_out(const Part& p) const {
+#ifndef B70_XE_LPG
+        if (conv_fuse_) return p.s.up;
+#endif
+        return p.s.norm;
+    }
+    // next_norm: the norm that reads p.s.x next. last: that is the output norm, which leaves out the anchor's row. True: the
+    // norm is in p.s.norm.
+    bool after(Part& p, const Sublayer& w, int n, [[maybe_unused]] const float* next_norm, [[maybe_unused]] bool last) {
+        const float* const src = sublayer_out(p);
+#ifndef B70_XE_LPG
+        if (conv_fuse_ && try_conv_norm(*p.q, {src, w.base, p.dyn, p.s.x, next_norm, p.s.norm, n, last})) return true;
+#endif
+        prof_emit(p.q->parallel_for(sycl::nd_range<1>(n * embd, 256), Conv<true>{src, w.base, p.dyn, p.s.x}));
+        return false;
     }
     void local_topk(const Part& p, const float* logits, int n, int width, int first, sampler::Cand* cand, uint32_t* counts) {
 #ifndef B70_XE_LPG
@@ -887,12 +932,21 @@ class Assistant : private History {
     // Split: card r computes query heads [r * count, (r + 1) * count) and reads the
     // matching K/V heads of its full K/V copy.
     // Each projection output is gathered in column order before the next use.
-    void layer(Part& p, int r, const Layer& w, int pos, int n) {
+    // normed: the block before already wrote this one's attention norm. The result is the same for the norm behind this block:
+    // of the next one, or the output norm (last).
+    [[nodiscard]] bool layer(Part& p, int r, const Layer& w, int pos, int n, bool normed, const float* next_norm, bool last) {
         const bool split = tp_ > 1;
-        before(p, w.attn, n);
+        float* const sub_out = sublayer_out(p);
+#ifndef B70_XE_LPG
+        const bool conv_records = before(p, w.attn, n, normed, conv_fuse_ && qkv3_ready(p, r, w, n));
+#else
+        before(p, w.attn, n, normed, false);
+#endif
         mark(r, "df2_qkv");
 #ifndef B70_XE_LPG
-        if (!int8_qkv(p, r, w, n)) {
+        const bool qkv_done = int8_qkv(p, r, w, n, conv_records);
+        need_records(conv_records, qkv_done);
+        if (!qkv_done) {
             SharedInput conv;
             mm_shared(p, r, w.wq, p.conv, p.s.q, n, conv);
             mm_shared(p, r, w.wk, p.conv, p.s.k, n, conv);
@@ -903,8 +957,13 @@ class Assistant : private History {
         mm(p, r, w.wk, p.conv, p.s.k, n);
         mm(p, r, w.wv, p.conv, p.s.v, n);
 #endif
-        normalize(p, p.s.q, w.q_norm, n, heads_loc(), pos);
-        normalize(p, p.s.k, w.k_norm, n, kv_heads, pos);
+#ifndef B70_XE_LPG
+        if (!qk_fuse_ || !try_qk_norm_rope(*p.q, p.s.q, p.s.k, w.q_norm, w.k_norm, n, heads_loc(), pos))
+#endif
+        {
+            normalize(p, p.s.q, w.q_norm, n, heads_loc(), pos);
+            normalize(p, p.s.k, w.k_norm, n, kv_heads, pos);
+        }
         const size_t kv_off = size_t(r) * kv_heads_loc() * head_dim;
         df2_attn::Geom g{};
         g.q = p.s.q; g.q_ld = q_loc();
@@ -926,22 +985,28 @@ class Assistant : private History {
             const bool bf16_tp = muse_tp_bf16_active(quality_mode_, tp_bf16_policy_);
             gather_->gather(r, *p.q, *q_cols_, p.full, n, bf16_tp);
             mm(p, r, w.wo, p.full, gather_->partial(r), n);
-            gather_->gather(r, *p.q, *out_cols_, p.s.norm, n, bf16_tp);
+            gather_->gather(r, *p.q, *out_cols_, sub_out, n, bf16_tp);
         } else {
-            mm(p, r, w.wo, p.s.attn, p.s.norm, n);
+            mm(p, r, w.wo, p.s.attn, sub_out, n);
         }
         mark(r, "df2_conv_proj");
-        after(p, w.attn, n);
+        const bool ffn_normed = after(p, w.attn, n, w.ffn.norm, false);
 
-        before(p, w.ffn, n);
-        mark(r, "df2_ffn");
         float* swiglu_out = split ? gather_->partial(r) : p.s.ff_gate;
 #ifndef B70_XE_LPG
-        const bool int8_ffn = fused_ffn_ && w.gate.vnni_packed && w.up.vnni_packed && w.up.N == w.gate.N &&
-            int8_launch(p, r, p.conv, embd, n, false, [&](void* act, size_t cap, i8fast::Mode mode, bool same) {
+        const bool ffn_records = before(p, w.ffn, n, ffn_normed, conv_fuse_ && ffn_ready(p, r, w, swiglu_out, n));
+#else
+        before(p, w.ffn, n, ffn_normed, false);
+#endif
+        mark(r, "df2_ffn");
+#ifndef B70_XE_LPG
+        const bool int8_ffn = ffn_int8(w) &&
+            int8_launch(p, r, p.conv, embd, n, ffn_records, [&](void* act, size_t cap, i8fast::Mode mode, bool same) {
+                need_records(ffn_records, same);
                 return i8fast::try_gate_up_swiglu(*p.q, w.gate.ptr, w.up.ptr, p.conv, act, cap, swiglu_out,
                                                   w.gate.N, embd, n, mode, same);
             });
+        need_records(ffn_records, int8_ffn);
 #else
         constexpr bool int8_ffn = false;
 #endif
@@ -986,12 +1051,12 @@ class Assistant : private History {
             const bool bf16_tp = muse_tp_bf16_active(quality_mode_, tp_bf16_policy_);
             gather_->gather(r, *p.q, *ff_cols_, p.full, n, bf16_tp);
             mm(p, r, w.down, p.full, gather_->partial(r), n);
-            gather_->gather(r, *p.q, *out_cols_, p.s.norm, n, bf16_tp);
+            gather_->gather(r, *p.q, *out_cols_, sub_out, n, bf16_tp);
         } else {
-            mm(p, r, w.down, swiglu_out, p.s.norm, n);
+            mm(p, r, w.down, swiglu_out, sub_out, n);
         }
         mark(r, "df2_conv_proj");
-        after(p, w.ffn, n);
+        return after(p, w.ffn, n, next_norm, last);
     }
 
     // Loads card r's copy. Split rows go through the uniform kernel only, whose
@@ -1097,6 +1162,12 @@ class Assistant : private History {
         // The last term of extra_bytes(), which stood for the buffer of launch_local_topk.
         static_assert(vocab % 4 == 0);
         if (topk_usm_) p.topk_keys = dev.alloc_dev<uint64_t>(topk_workspace(vocab / tp_));
+        if (commit_fuse_) {
+            Df2KvLayerDesc table[layers];
+            for (int i = 0; i < layers; ++i) table[i] = {p.blocks[i].k_norm, p.blocks[i].keys, p.blocks[i].values};
+            p.kv_table = dev.alloc_dev<Df2KvLayerDesc>(layers);
+            dev.q.memcpy(p.kv_table, table, sizeof(table)).wait_and_throw();
+        }
 #endif
         if (tp_ > 1) {
             p.local_cand = dev.alloc_dev<sampler::Cand>(proposals * topk);
@@ -1116,9 +1187,80 @@ class Assistant : private History {
         }
     }
 
+#ifndef B70_XE_LPG
+    // K and V of all five blocks, each in its own slot of q, gate and attn, then one launch for norms, RoPE and rings. False:
+    // nothing was submitted; p.s.x still holds the features.
+    bool commit_fused(Part& p, int pos, int n) {
+        if (!commit_fuse_ || !p.kv_table || !commit_slots_ok(tp_, n, p.s.proj_floats) ||
+            !commit_kv_ok(p.s.q, p.s.gate, p.s.attn, p.kv_table, n, pos)) return false;
+        const int r = p.rank_id;
+        const uint8_t* w[2 * layers];
+        float* y[2 * layers];
+        bool vnni = true;
+        for (int i = 0; i < layers; ++i) {
+            const Layer& b = p.blocks[i];
+            vnni = vnni && b.wk.vnni_packed && b.wv.vnni_packed && b.wk.N == kv_dim && b.wv.N == kv_dim;
+            w[2 * i] = b.wk.ptr, w[2 * i + 1] = b.wv.ptr;
+            y[2 * i] = commit_slot(p.s.q, p.s.gate, p.s.attn, i, n);
+            y[2 * i + 1] = y[2 * i] + size_t(n) * kv_dim;
+        }
+        const int n4[4] = {kv_dim, kv_dim, kv_dim, kv_dim}, n2[2] = {kv_dim, kv_dim};
+        static_assert(i8fast::fused_ks_ok({kv_dim, kv_dim, kv_dim, kv_dim}, embd) && i8fast::fused_ks_ok({kv_dim, kv_dim}, embd));
+        const uint8_t* const wa[4] = {w[0], w[1], w[2], w[3]};
+        const uint8_t* const wb[4] = {w[4], w[5], w[6], w[7]};
+        const uint8_t* const wc[2] = {w[8], w[9]};
+        float* const ya[4] = {y[0], y[1], y[2], y[3]};
+        float* const yb[4] = {y[4], y[5], y[6], y[7]};
+        float* const yc[2] = {y[8], y[9]};
+        const float* const src = p.s.norm;
+        // All three or none: with the rounded rows alone there is no norm to fall back to.
+        const bool batch = vnni && int8_ready(p, r, embd, n, [&](const void* act, size_t cap, i8fast::Mode mode) {
+            return i8fast::project4_ok(wa, src, act, cap, ya, n4, embd, n, mode, false, 0) &&
+                   i8fast::project4_ok(wb, src, act, cap, yb, n4, embd, n, mode, true, 0) &&
+                   i8fast::project2_ok(wc, src, act, cap, yc, n2, embd, n, mode, true, int8_.team) &&
+                   i8fast::quant_ok(src, act, cap, n, embd, mode, false);
+        });
+        bool records = false;
+        if (batch) {
+            auto& s = bf16x2_scratch_(r, embd);
+            const i8fast::Mode mode = int8_.mode(QualityMode(quality_mode_));
+            records = try_rmsnorm_quant(*p.q, p.s.x, p.encoder_norm, s.prefill_packed,
+                                        i8fast::prefill_packed_bytes(p.bf16x2_max_k), n, embd, mode);
+            if (records) s.use.int8 = {src, n, embd, mode};
+        }
+        if (!records) launch_rmsnorm(*p.q, p.s.x, p.encoder_norm, p.s.norm, n, embd, eps);
+        if (batch) {
+            const auto four = [&](const uint8_t* const (&wi)[4], float* const (&yi)[4], bool have) {
+                need_records(true, int8_launch(p, r, src, embd, n, have, [&](void* act, size_t cap, i8fast::Mode mode, bool same) {
+                    need_records(have, same);
+                    return i8fast::try_project4(*p.q, wi, src, act, cap, yi, n4, embd, n, mode, same, 0, int8_.team);
+                }));
+            };
+            four(wa, ya, records);
+            four(wb, yb, true);
+            need_records(true, int8_launch(p, r, src, embd, n, true, [&](void* act, size_t cap, i8fast::Mode mode, bool same) {
+                need_records(true, same);
+                return i8fast::try_project2(*p.q, wc, src, act, cap, yc, n2, embd, n, mode, same, int8_.team);
+            }));
+        } else {
+            SharedInput norm;
+            for (int i = 0; i < layers; ++i) {
+                mm_shared(p, r, p.blocks[i].wk, p.s.norm, y[2 * i], n, norm);
+                mm_shared(p, r, p.blocks[i].wv, p.s.norm, y[2 * i + 1], n, norm);
+            }
+        }
+        if (!try_commit_kv(*p.q, p.s.q, p.s.gate, p.s.attn, p.kv_table, n, pos))
+            throw std::logic_error("Muse DFlash-2: the fused history launch was refused");
+        return true;
+    }
+#endif
+
     void commit_part(Part& p, int pos, int n) {
         DrafterScope scope;
         mm(p, p.rank_id, p.fc, p.tapped, p.s.x, n);
+#ifndef B70_XE_LPG
+        if (commit_fused(p, pos, n)) return;
+#endif
         launch_rmsnorm(*p.q, p.s.x, p.encoder_norm, p.s.norm, n, embd, eps);
         const int slot = History::slot(pos), first = std::min(n, ring - slot);
 #ifndef B70_XE_LPG
@@ -1160,9 +1302,13 @@ class Assistant : private History {
                                 p.s.x + size_t(r0) * embd, step, embd, 1.f, ids);
         }
         mark(r, "df2_conv_proj");
-        for (const Layer& w : p.blocks) layer(p, r, w, pos, rows);
+        bool normed = false;
+        for (int i = 0; i < layers; ++i) {
+            const bool last = i + 1 == layers;
+            normed = layer(p, r, p.blocks[i], pos, rows, normed, last ? p.out_norm : p.blocks[i + 1].attn.norm, last);
+        }
         mark(r, "df2_head");
-        launch_rmsnorm(*p.q, p.s.x + embd, p.out_norm, p.s.norm, n, embd, eps);
+        if (!normed) launch_rmsnorm(*p.q, p.s.x + embd, p.out_norm, p.s.norm, n, embd, eps);
         if (tp_ == 1) {
             mm(p, r, p.head, p.s.norm, p.s.logits, n, p.head_vnni);
             mark(r, "df2_selector");
