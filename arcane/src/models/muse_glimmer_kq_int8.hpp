@@ -1138,6 +1138,28 @@ inline void project_p32(sycl::queue& q, const Args& a, int width) {
     else go.template operator()<4>();
 }
 
+// Neighbouring 16-column threads per work-group on the head (202048 columns, one matrix, up to 32 rows with a scale per 256 K):
+// B70_MUSE_KQ_HEAD_WN = 0 (default: kHeadWn) | 1 | 2 | 4, anything else counts as 0. No SLM and no barrier, so the bits do not depend on it.
+// Cold DRAM sweep (test_muse_2h_mixed_qkv_hybrid_kv_gpu.cpp, sweep_head): M=16 WN=1 1842.8 us -> WN=4 1836.3 us (1.004x); M=8 1821.4 -> 1813.5 us (1.004x).
+inline constexpr int kHeadWn = 4;
+inline constexpr int parse_head_wn(const char* v) noexcept {
+    return v && (v[0] == '1' || v[0] == '2' || v[0] == '4') && !v[1] ? v[0] - '0' : 0;
+}
+// 1: every other shape, and one that WN tiles do not divide.
+inline constexpr int head_wn(int wish, int count, bool gate_up, int width, int M) noexcept {
+    const int wn = wish ? wish : kHeadWn;
+    return (wn == 2 || wn == 4) && count == 1 && !gate_up && width >= 65536 && M >= 2 && M <= kSplitRows && width % (16 * wn) == 0 ? wn : 1;
+}
+inline int head_wn_env() {
+    static const int wish = parse_head_wn(std::getenv("B70_MUSE_KQ_HEAD_WN"));
+    return wish;
+}
+template <class Q, int WN>
+inline void submit_head(sycl::queue& q, const Args& a, int width) {
+    if (a.M <= 16) submit<SplitKernel<Q, 1, 1, WN, false>>(q, a, width);
+    else submit<SplitKernel<Q, 1, 2, WN, false>>(q, a, width);
+}
+
 // Whether try_int8() takes this call on an in-order queue. x is not looked at with `same`. p32_in: the rounded rows are, or shall
 // be, those of p32_scratch_bytes.
 inline bool int8_ok(const Mats& mats, const float* x, const void* scratch, size_t cap, int K, int M, bool gate_up, bool same,
@@ -1217,7 +1239,12 @@ inline bool int8_p32_ok(const Mats& mats, const void* rows, size_t cap, int K, i
             else submit<TeamKernel<Q, 16, 2, true>>(q, a, width);
         } else {
             if (M <= kSplitRows) {
-                if (width >= 65536) split.template operator()<1, false>();
+                if (width >= 65536) {
+                    const int wn = head_wn(head_wn_env(), mats.count, gate_up, width, M);
+                    if (wn == 4) submit_head<Q, 4>(q, a, width);
+                    else if (wn == 2) submit_head<Q, 2>(q, a, width);
+                    else submit_head<Q, 1>(q, a, width);
+                }
                 else if (M <= 16 && split_ks<Q>(K) != 4) submit<SplitKernel<Q, kUnevenKs<Q>, 1, 1, false>>(q, a, width);
                 else split.template operator()<4, false>();
             } else if (M <= 128) submit<TeamKernel<Q, 4, 2, false>>(q, a, width);

@@ -17,6 +17,7 @@
 #include "muse_glimmer_kq_int8.hpp"
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+#include <numeric>
 #include <vector>
 
 namespace b70::muse::q8p {
@@ -330,6 +331,94 @@ struct Q8SplitKernel : Props {
     }
 };
 
+// Two types on one x in one launch, up to 16 rows with a scale per 256 K: the columns of up to three matrices of type A, then one
+// matrix of type B from column e3 on. WKA and WKB threads split the K of 16 columns. A work-group has whole column tiles of one side
+// for both numbers, so its threads all take the same side, and each side has the bits of Q8SplitKernel or kq::SplitKernel with its WK.
+// The launch ends with its slowest thread: the two numbers should give every thread about the same bytes. A, B: Q80, kq::Q6, kq::Q5.
+struct Q80 { static constexpr uint32_t TYPE = GGML_Q8_0_P; };
+
+template <class A, class B, int WKA, int WKB = WKA>
+struct MixedSplitKernel : Props {
+    static constexpr int WG = std::lcm(WKA, WKB), CA = WG / WKA, CB = WG / WKB;   // threads, and column tiles, of a work-group
+    static constexpr int MT = 2, ROWS = 8 * MT, kLocal = WG;
+    static constexpr uint32_t PART = MT * 512u, SLM = WG * PART;
+    static_assert(WKA >= 2 && WKA <= 4 && WKB >= 1 && WKB <= 4 && WG <= 16 && A::TYPE != B::TYPE);
+    Args a;
+
+    // Every WK-th 256 K from tk on. The sums go to SLM.
+    template <class Q, int WK>
+    ESIMD_INLINE void sums(const Plane& p, int id, int tk, int m0, int rows) const SYCL_ESIMD_FUNCTION {
+        constexpr auto al = es::properties{es::alignment<64>};
+        const unsigned width = unsigned(a.K) - 1u, height = unsigned(a.M) - 1u;
+        const es::simd<int32_t, 128> bias = kBias;
+        Acc acc[MT];
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) acc[i] = 0.0f;
+        #pragma unroll 1
+        for (int b = tk; b < a.K / 256; b += WK) {
+            const es::simd<float, 16> s = es::block_load<float, 16>(a.scale + size_t(b) * a.pad + m0, al);
+            Acc t[MT];
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) t[i] = 0.0f;
+            es::simd<float, 16> dsum = 0.0f;
+            const auto add = [&](int i, const es::simd<int8_t, 512>& w, es::simd<float, 16> d) SYCL_ESIMD_FUNCTION {
+                es::simd<uint32_t, 128> x = esx::lsc_load_2d<uint32_t, 8, 16, 1, false, false>(   // rows from M on read as zero
+                    reinterpret_cast<const uint32_t*>(a.x), width, height, width, b * 64 + i * 8, m0);
+                if (i & 1) d = -d;
+                dsum += d;
+                kq::mac(t[0], bias, w, x.template bit_cast_view<int8_t>().template select<256, 1>(0), d);
+                if (rows > 8) kq::mac(t[1], bias, w, x.template bit_cast_view<int8_t>().template select<256, 1>(256), d);
+            };
+            if constexpr (Q::TYPE == GGML_Q8_0_P) {
+                const Tiles tl = tiles(p, a.K, p.n);
+                es::simd<uint32_t, 64> dv = scales<4>(tl, b * 8);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) add(i, codes(tl, b * 8 + i), scale_of<64>(dv, i));
+            } else {
+                Q::template tile<false>(kq::tile_at<Q>(p.w, a.K, p.n, b), add);
+            }
+            kq::close_block<MT>(acc, t, dsum, s);
+        }
+        #pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            const uint32_t o = uint32_t(id) * PART + uint32_t(i) * 512u;
+            es::slm_block_store<float, 64>(o, es::simd<float, 64>(acc[i].template select<64, 1>(0)), al);
+            es::slm_block_store<float, 64>(o + 256u, es::simd<float, 64>(acc[i].template select<64, 1>(64)), al);
+        }
+    }
+    template <int WK, int C>
+    ESIMD_INLINE void store(const Plane& p, int tk, int part, int m0, int rows) const SYCL_ESIMD_FUNCTION {
+        constexpr auto al = es::properties{es::alignment<64>};
+        #pragma unroll 1
+        for (int row = tk; row < rows; row += WK) {
+            es::simd<float, 16> v = es::slm_block_load<float, 16>(uint32_t(part) * PART + uint32_t(row) * 64u, al);
+            #pragma unroll
+            for (int k = 1; k < WK; ++k) v += es::slm_block_load<float, 16>(uint32_t(k * C + part) * PART + uint32_t(row) * 64u, al);
+            es::block_store<float, 16>(p.y + size_t(m0 + row) * p.N + p.n, v, al);
+        }
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>();
+        const int id = int(it.get_local_id(1)), g = int(it.get_group(1)), ga = a.e3 / (16 * CA);
+        const int m0 = int(it.get_group(0)) * ROWS, rows = a.M - m0 < ROWS ? a.M - m0 : ROWS;
+        const bool first = g < ga;
+        const int c = first ? CA : CB, tk = id / c, part = id - tk * c;
+        const Plane p = kq::plane(a, first ? (g * CA + part) * 16 : a.e3 + ((g - ga) * CB + part) * 16);
+        if (first) sums<A, WKA>(p, id, tk, m0, rows);
+        else sums<B, WKB>(p, id, tk, m0, rows);
+        es::barrier();
+        if (first) store<WKA, CA>(p, tk, part, m0, rows);
+        else store<WKB, CB>(p, tk, part, m0, rows);
+    }
+};
+// a: the matrices of A and, in the fourth place, that of B.
+template <class Kr>
+inline void submit_mixed(sycl::queue& q, const Args& a) {
+    const size_t groups = size_t(a.e3 / (16 * Kr::CA) + a.n3 / (16 * Kr::CB)), gm = size_t(a.M + Kr::ROWS - 1) / Kr::ROWS;
+    prof_emit(q.parallel_for(sycl::nd_range<2>({gm, groups * Kr::kLocal}, {1, size_t(Kr::kLocal)}), Kr{{}, a}));
+}
+
 // Many rows. A thread owns 32 rows x 16 columns, a work-group 32 WM rows x 32 columns. The codes and FP32 scales of KC K go
 // through SLM once per work-group, in three buffers with a split barrier; the loading threads rotate.
 template <int WM>
@@ -528,8 +617,9 @@ inline void project_p32(sycl::queue& q, const Args& a, int width) {
     else go.template operator()<4>();
 }
 // Threads that split the K of 16 columns on rows with a scale per 256 K (row bits are invariant for a fixed WK).
-// qkv, wo, and down take 4; qkv+gate (8704 x 6656) takes 2 (verified live on qkv_gate: 5.991 -> 5.887 ms; p256 cold-DRAM sweep not separate).
-inline constexpr int split_ks(int width, int K) noexcept { return kq::wide_norm(width, K) ? 2 : 4; }
+// qkv+gate (8704 x 6656) takes 2 (verified live on qkv_gate: 5.991 -> 5.887 ms); wo (K <= 4096) takes 1 (cold-DRAM sweep_wo in
+// test_muse_2h_mixed_qkv_hybrid_kv_gpu.cpp: WK=1 64.6 us / 448.6 GB/s vs WK=4 66.3 us / 437.0 GB/s, +2.6%); qkv and down take 4.
+inline constexpr int split_ks(int width, int K) noexcept { return kq::wide_norm(width, K) ? 2 : K <= 4096 ? 1 : 4; }
 
 inline void int8_rows(sycl::queue& q, const Args& a, int width, int force_ks = 0) {
     const auto split = [&]<int WK>() {
@@ -599,6 +689,70 @@ inline bool int8_p32_ok(const Mats& mats, const void* rows, size_t cap, int K, i
     if (p32_in) project_p32(q, a, mats.width());
     else int8_rows(q, a, mats.width(), force_ks);
     return true;
+}
+
+// Threads that split the K of 16 columns in MixedSplitKernel, for each side. False: a pair of types without such a launch. Measured on
+// Q, K, V (4608 columns) and the attention gate (4096), test_muse_2h_mixed_qkv_hybrid_kv_gpu.cpp, stage sweep_qkv (cold DRAM):
+//   Q8_0_P + Q6_K: separate 121.4 us vs best fused WK=4:3 123.1 us (0.986x) -> disabled
+//   Q8_0_P + Q5_K: separate 114.9 us vs best fused WK=4:3 116.4 us (0.987x) -> disabled
+//   Q6_K   + Q5_K: separate  94.8 us vs      fused WK=3:3  92.3 us (1.028x) -> enabled
+struct MixedKs {
+    int a = 0, b = 0;
+    constexpr explicit operator bool() const noexcept { return a != 0; }
+    constexpr int threads() const noexcept { return std::lcm(a, b); }   // of a work-group
+};
+inline constexpr MixedKs mixed_ks(uint32_t a, uint32_t b) noexcept {
+    if (a == GGML_Q6_K && b == GGML_Q5_K) return {3, 3};
+    return {};
+}
+// Whether try_mixed_int8() takes one to three matrices of one type and one of another. x is not looked at with `same`.
+inline bool mixed_qkv_ok(const sycl::queue& q, const Mats& ma, const Mats& mb, const float* x, const void* scratch, size_t cap, int K, int M,
+                         bool same) {
+    const MixedKs ks = mixed_ks(ma.type, mb.type);
+    if (!q.is_in_order() || !ks || ma.count < 1 || ma.count > 3 || mb.count != 1 || M < 2 || M > 16) return false;
+    if (K < 256 || K % 256 || K > kq::kMaxK || cap < kq::scratch_bytes(M, K)) return false;
+    const auto side_ok = [&](const Mats& m) { return m.type == GGML_Q8_0_P ? q8p::mats_ok(m, K, M) : kq::mats_ok(m, K, M, false); };
+    if (!side_ok(ma) || !side_ok(mb) || ma.n[3] != 0) return false;
+    int64_t wa = 0, wb = 0;
+    for (int j = 0; j < ma.count; ++j) wa += ma.n[j];
+    for (int j = 0; j < mb.count; ++j) wb += mb.n[j];
+    if (wa <= 0 || wb <= 0 || wa > std::numeric_limits<int>::max() - wb) return false;
+    if (wa % (16 * (ks.threads() / ks.a)) || wb % (16 * (ks.threads() / ks.b))) return false;   // whole work-groups
+    i8fast::Span s[10];   // written: the outputs and the rounded rows. Then the weights and x
+    for (auto& v : s) v = {scratch, 0};
+    const auto put = [&](int i, const Mats& m, int j) {
+        s[i] = {m.y[j], i8fast::row_floats(M, m.n[j])};
+        s[5 + i] = {m.w[j], m.type == GGML_Q8_0_P ? weight_bytes(m.n[j], K) : kq::weight_bytes(m.type, m.n[j], K)};
+    };
+    for (int j = 0; j < ma.count; ++j) put(j, ma, j);
+    put(3, mb, 0);
+    s[4] = {scratch, kq::scratch_bytes(M, K)};
+    if (!same) s[9] = {x, i8fast::row_floats(M, K)};
+    return i8fast::spans_ok(s, 5);
+}
+// y = x . W^T for all of them in one launch. x, scratch, cap and same as in try_int8(). False: nothing was submitted.
+[[nodiscard]] inline bool try_mixed_int8(sycl::queue& q, const Mats& ma, const Mats& mb, const float* x, void* scratch, size_t cap, int K, int M,
+                                         bool same) {
+    if (!mixed_qkv_ok(q, ma, mb, x, scratch, cap, K, M, same)) return false;
+    const auto go = [&]<class A, class B>() {
+        constexpr MixedKs ks = mixed_ks(A::TYPE, B::TYPE);
+        if constexpr (!bool(ks)) {
+            return false;
+        } else {
+            if (!same) kq::launch_quant(q, x, scratch, M, K);
+            Args a = kq::args(ma, K, M);   // e3 = the columns of ma, whose fourth place is free
+            a.w3 = mb.w[0], a.y3 = mb.y[0], a.n3 = mb.n[0];
+            a.x = static_cast<const int8_t*>(scratch);
+            a.scale = reinterpret_cast<const float*>(a.x + size_t(M) * K);
+            a.pad = kq::pad32(M);
+            submit_mixed<MixedSplitKernel<A, B, ks.a, ks.b>>(q, a);
+            return true;
+        }
+    };
+    if (ma.type == GGML_Q6_K && mb.type == GGML_Q5_K) return go.template operator()<kq::Q6, kq::Q5>();
+    if (ma.type == GGML_Q8_0_P && mb.type == GGML_Q6_K) return go.template operator()<Q80, kq::Q6>();
+    if (ma.type == GGML_Q8_0_P && mb.type == GGML_Q5_K) return go.template operator()<Q80, kq::Q5>();
+    return false;
 }
 
 // As kq::try_int8_p32.

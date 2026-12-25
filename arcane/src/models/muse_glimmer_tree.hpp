@@ -11,6 +11,8 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 
@@ -616,6 +618,44 @@ inline void launch_compact_muse_kv_path(sycl::queue& q, const MuseLayerKvDesc* d
     if (count == 1) return;
     prof_emit(q.parallel_for(sycl::nd_range<1>(n_layers * kv_heads * 16, 16),
                              CompactMuseKvPathKernel<Q8_KV>{descs, kv_heads, pos, ring_pos, cap, count, path}));
+}
+
+// The buffers of one layer: all four of Q8_0 and none of FP16, or the other way round.
+inline bool kv_desc_ok(const MuseLayerKvDesc& d, bool q8) noexcept {
+    const bool all_q8 = d.k_q8 && d.v_q8 && d.k_sc && d.v_sc, any_q8 = d.k_q8 || d.v_q8 || d.k_sc || d.v_sc;
+    return q8 ? all_q8 && !d.k_f16 && !d.v_f16 : d.k_f16 && d.v_f16 && !any_q8;
+}
+// B70_MUSE_HYBRID_KV: every layer in its own format, one per work-group. The host has checked the list with kv_desc_ok().
+struct CompactMuseKvPathHybridKernel {
+    const MuseLayerKvDesc* descs;
+    int kv_heads, pos, ring_pos, cap, count;
+    TreePathRows path;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::sub_group_size<16>,
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const bool q8 = descs[int(it.get_group(0)) / kv_heads].k_q8 != nullptr;
+        if (q8) CompactMuseKvPathKernel<true>{descs, kv_heads, pos, ring_pos, cap, count, path}(it);
+        else CompactMuseKvPathKernel<false>{descs, kv_heads, pos, ring_pos, cap, count, path}(it);
+    }
+};
+
+inline void launch_compact_muse_kv_path_hybrid(sycl::queue& q, const MuseLayerKvDesc* descs, int n_layers, int kv_heads,
+                                               int pos, int ring_pos, int cap, const int* path_rows, int count) {
+    if (!q.is_in_order() || !descs || n_layers < 1 || kv_heads < 1 || pos < 0)
+        throw std::invalid_argument("Muse: invalid arguments to hybrid KV compaction");
+    const size_t n_lh = size_t(n_layers);
+    if (size_t(kv_heads) > std::numeric_limits<size_t>::max() / 16u / n_lh)
+        throw std::overflow_error("Muse: hybrid KV compaction grid overflow");
+    const auto path = tree_path_rows(path_rows, count);
+    if (cap && (cap < count || ring_pos < 0 || size_t(ring_pos) + size_t(path.at(count - 1)) >= 2 * size_t(cap)))
+        throw std::invalid_argument("Muse: ring capacity smaller than compacted path");
+    if (count == 1) return;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(n_lh * size_t(kv_heads) * 16u, 16u),
+                             CompactMuseKvPathHybridKernel{descs, kv_heads, pos, ring_pos, cap, count, path}));
 }
 
 #endif // B70_SHARED_HOST_ONLY

@@ -238,28 +238,57 @@ inline size_t shard_bytes(const GGUFFile& file, const Layout& shard, int tp, int
     return total;
 }
 
-inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, bool q8 = false) {
-    size_t rows = 0;
-    for (int l = 0; l < cfg.n_layers; ++l) rows += layer_plan(cfg, l, ctx).kv_rows;
-    const size_t elems = rows * shard.heads.kv_dim_loc;
-    return 2 * (q8 ? elems + elems / 32 * sizeof(uint16_t) : elems * sizeof(uint16_t));
+// B70_MUSE_HYBRID_KV: with --kv q8_0, the layers with a sliding window keep FP16 K/V and only the global ones take Q8_0. FP16 K/V
+// stays FP16 throughout, so the switch changes nothing in Lossless, which has no Q8_0.
+inline constexpr bool hybrid_kv_enabled(bool q8_kv, bool wanted) noexcept { return q8_kv && wanted; }
+inline constexpr bool is_q8_kv_layer(bool q8_kv, bool hybrid_kv, int window) noexcept {
+    return q8_kv && (!hybrid_kv || window == 0);
+}
+// K and V of so many values each.
+inline size_t kv_pair_bytes(size_t elems, bool q8) {
+    const size_t per_side = q8 ? elems + (elems / 32) * sizeof(uint16_t) : elems * sizeof(uint16_t);
+    const size_t max_side = std::numeric_limits<size_t>::max() / 2;
+    if ((q8 ? per_side < elems : elems > max_side / sizeof(uint16_t)) || per_side > max_side)
+        throw std::overflow_error("Muse: KV byte size overflow");
+    return 2 * per_side;
+}
+inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, bool q8 = false, bool hybrid = false) {
+    size_t total = 0;
+    const size_t kv_dim = size_t(shard.heads.kv_dim_loc);
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        const LayerPlan plan = layer_plan(cfg, l, ctx);
+        const size_t rows = size_t(plan.kv_rows);
+        if (kv_dim && rows > std::numeric_limits<size_t>::max() / kv_dim)
+            throw std::overflow_error("Muse: KV element count overflow");
+        const size_t add = kv_pair_bytes(rows * kv_dim, is_q8_kv_layer(q8, hybrid, plan.window));
+        if (add > std::numeric_limits<size_t>::max() - total)
+            throw std::overflow_error("Muse: KV total byte overflow");
+        total += add;
+    }
+    return total;
 }
 
 namespace hc_plan {
 inline size_t rank_snapshot_bytes(const ModelConfig& cfg, const Layout& shard, int pos,
-                                  bool q8_kv, bool include_df2 = false, int df2_rows = 0) {
+                                  bool q8_kv, bool include_df2 = false, int df2_rows = 0, bool hybrid = false) {
     if (pos < 0) throw std::invalid_argument("Muse HC: negative snapshot position");
     const size_t kv_dim = size_t(shard.heads.kv_dim_loc);
     size_t total = 0;
     for (int l = 0; l < cfg.n_layers; ++l) {
-        const size_t rows = size_t(cfg.layer_is_swa.at(l) ? std::min(pos, cfg.swa_window) : pos);
-        const size_t elems = rows * kv_dim;
-        total += q8_kv ? 2u * (elems + (elems / 32u) * sizeof(uint16_t))
-                       : 2u * elems * sizeof(uint16_t);
+        const bool swa = cfg.layer_is_swa.at(l);
+        const size_t rows = size_t(swa ? std::min(pos, cfg.swa_window) : pos);
+        if (kv_dim && rows > std::numeric_limits<size_t>::max() / kv_dim)
+            throw std::overflow_error("Muse HC: KV element count overflow");
+        const size_t add = kv_pair_bytes(rows * kv_dim, is_q8_kv_layer(q8_kv, hybrid, swa ? cfg.swa_window : 0));
+        if (add > std::numeric_limits<size_t>::max() - total)
+            throw std::overflow_error("Muse HC: snapshot byte overflow");
+        total += add;
     }
     if (include_df2) total += df2_snapshot_bytes(df2_rows);
     return total;
 }
+// HostCacheKey::decode_wire_req. Bit 0: Megatron wire, bit 1: hybrid K/V, whose snapshots differ from those of all-Q8_0 K/V.
+inline constexpr int32_t key_bits(bool megatron, bool hybrid_kv) noexcept { return (megatron ? 1 : 0) | (hybrid_kv ? 2 : 0); }
 } // namespace hc_plan
 
 struct TreeDeviceMeta;
@@ -327,6 +356,14 @@ class MuseGlimmerGraph final : public ModelGraph {
     ModelConfig cfg_;
     int ctx_, pos_ = 0, tp_;
     muse::Quality quality_;
+    // Wave-2H, B70_MUSE_HYBRID_KV = 0 (default) | 1, only with --kv q8_0: see muse::is_q8_kv_layer().
+    const bool hybrid_kv_ = [this] {
+        const bool wanted = env_flag("B70_MUSE_HYBRID_KV", false);
+        if (wanted && !quality_.q8_kv)
+            std::fprintf(stderr, "[Muse] warning: B70_MUSE_HYBRID_KV=1 requires --kv q8_0; ignoring under --kv f16 (lossless-safe)\n");
+        return muse::hybrid_kv_enabled(quality_.q8_kv, wanted);
+    }();
+    bool layer_q8_kv(const muse::LayerPlan& plan) const noexcept { return muse::is_q8_kv_layer(quality_.q8_kv, hybrid_kv_, plan.window); }
     muse::df2::PrefillWindow prefill_;
     gemma4_ring::Config ring_;
     std::vector<DeviceContext> devs_;
@@ -420,6 +457,10 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Default 0 keeps p256 on qkv/wo/gate_up/head (faster live at M<=16) and p32 on `down` via FUSE_GU_DOWN. Not in Lossless.
     const bool kq_p32_all_ = env_flag("B70_MUSE_KQ_P32_ALL", false);
     bool kq_use_p32(int M) const noexcept { return kq_p32_all_ && muse::kq::p32_shape_ok(M, 256); }
+    // Wave-2H, B70_MUSE_KQ_MIXED_QKV = 1 (default) | 0: up to 16 rows with a scale per 256 K, Q, K, V of one type and the attention gate
+    // of another in one launch, for the pairs of muse::q8p::mixed_ks. The FP32 sums over K may run in another order than with 0. Not
+    // in Lossless.
+    const bool kq_mixed_qkv_ = env_flag("B70_MUSE_KQ_MIXED_QKV", true);
     // Wave-2D, B70_MUSE_Q8P_XMX = 1 (default) | 0: Q8_0 projections planar, in the same number of bytes, on muse::q8p. 0 keeps them
     // raw, on launch_gemm, with the same bits in Lossless. 8-bit activations from B70_MUSE_Q8P_MIN_M rows on.
     const bool q8p_xmx_on_ = env_flag("B70_MUSE_Q8P_XMX", true);
@@ -540,8 +581,9 @@ class MuseGlimmerGraph final : public ModelGraph {
 #ifndef B70_XE_LPG
         k.esimd_hc_up = uniform_prefill_ && prefill_xmx_enabled(muse::kPrefill);
         k.bf16_wire = (vnni_planes() == 1) || (gather_ && tp_bf16_active() && gather_->gpu_mailbox_available());
-        k.decode_wire_req = (gather_ && tp_megatron_active()) ? 1 : 0;
+        k.decode_wire_req = muse::hc_plan::key_bits(gather_ && tp_megatron_active(), false);
 #endif
+        k.decode_wire_req |= muse::hc_plan::key_bits(false, hybrid_kv_);
         return k;
     }
 
@@ -653,7 +695,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         try {
             if (assistant_) df2_bytes = assistant_->host_cache_bytes(pos_);
             for (int r = 0; r < tp_; ++r) {
-                const size_t tb = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[size_t(r)].layout, pos_, quality_.q8_kv);
+                const size_t tb = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[size_t(r)].layout, pos_, quality_.q8_kv, false, 0, hybrid_kv_);
                 const size_t rb = tb + (r == 0 ? df2_bytes : 0);
                 if (rb < tb || rb > std::numeric_limits<size_t>::max() - total) return false;
                 rank_target_bytes[size_t(r)] = tb;
@@ -677,7 +719,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             with_host_cache_copy_batch(q, [&] {
                 const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
                 for (const Layer& w : ranks_[size_t(r)].layers) {
-                    visit_layer_kv(w, quality_.q8_kv, pos_, kv_dim, ring_.cap,
+                    visit_layer_kv(w, layer_q8_kv(w.plan), pos_, kv_dim, ring_.cap,
                         [&](uint8_t* primary, uint8_t*, size_t bytes) {
                             q.memcpy(dst + off, primary, bytes);
                             off += bytes;
@@ -708,7 +750,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         const size_t df2_bytes = assistant_ ? muse::hc_plan::df2_snapshot_bytes(df2_rows) : 0;
         std::vector<size_t> rank_target_bytes(size_t(tp_), 0);
         for (int r = 0; r < tp_; ++r) {
-            const size_t tb = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[size_t(r)].layout, pos, quality_.q8_kv);
+            const size_t tb = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[size_t(r)].layout, pos, quality_.q8_kv, false, 0, hybrid_kv_);
             const size_t expected = tb + (r == 0 ? df2_bytes : 0);
             if (entry.rank_blobs[size_t(r)].count != expected)
                 throw std::runtime_error("Muse HC: snapshot layout mismatch");
@@ -725,16 +767,17 @@ class MuseGlimmerGraph final : public ModelGraph {
             with_host_cache_copy_batch(q, [&] {
                 const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
                 for (Layer& w : ranks_[size_t(r)].layers) {
-                    visit_layer_kv(w, quality_.q8_kv, pos, kv_dim, ring_.cap,
+                    visit_layer_kv(w, layer_q8_kv(w.plan), pos, kv_dim, ring_.cap,
                         [&](uint8_t* primary, uint8_t* twin, size_t bytes) {
                             q.memcpy(primary, src + off, bytes);
                             if (twin) q.memcpy(twin, src + off, bytes);
                             off += bytes;
                         });
                     if (ring_.poison != gemma4_ring::PoisonOld::Off && w.plan.window > 0) {
-                        void* k_buf = quality_.q8_kv ? static_cast<void*>(w.k_q8) : static_cast<void*>(w.keys);
-                        void* v_buf = quality_.q8_kv ? static_cast<void*>(w.v_q8) : static_cast<void*>(w.values);
-                        gemma4_ring::launch_poison(q, ring_.poison, quality_.q8_kv, k_buf, v_buf,
+                        const bool lq8 = layer_q8_kv(w.plan);
+                        void* k_buf = lq8 ? static_cast<void*>(w.k_q8) : static_cast<void*>(w.keys);
+                        void* v_buf = lq8 ? static_cast<void*>(w.v_q8) : static_cast<void*>(w.values);
+                        gemma4_ring::launch_poison(q, ring_.poison, lq8, k_buf, v_buf,
                                                    w.k_sc, w.v_sc, pos - 1, 1, w.plan.window, ring_.cap, kv_dim);
                     }
                 }
@@ -887,7 +930,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                            size_t(c.n_embd) * sizeof(float) : 0) +
                   size_t(muse::df2::max_rows) * (c.vocab_size / tp_ + 2 * kGemma4ArgmaxParts) * sizeof(float);
         const size_t need = slice + muse::shard_bytes(file, shard, tp_, r, vnni_repack_) +
-                            muse::kv_bytes(c, shard, ctx_, quality_.q8_kv) +
+                            muse::kv_bytes(c, shard, ctx_, quality_.q8_kv, hybrid_kv_) +
                             (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes +
                             desc_bytes + bf16x2_bytes + (r == 0 ? vision_reserve_ : 0);
         if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
@@ -1124,7 +1167,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             }
 #endif
             const size_t elems = size_t(w.plan.kv_rows) * h.kv_dim_loc;
-            if (quality_.q8_kv) {
+            if (layer_q8_kv(w.plan)) {
                 w.k_q8 = d.alloc_dev<int8_t>(elems);
                 w.v_q8 = d.alloc_dev<int8_t>(elems);
                 w.k_sc = d.alloc_dev<sycl::half>(elems / 32);
@@ -1137,8 +1180,10 @@ class MuseGlimmerGraph final : public ModelGraph {
 #ifndef B70_XE_LPG
         std::vector<muse::MuseLayerKvDesc> descs;
         descs.reserve(a.layers.size());
-        for (const Layer& w : a.layers)
+        for (const Layer& w : a.layers) {
             descs.push_back({w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc, w.plan.window});
+            if (!muse::kv_desc_ok(descs.back(), layer_q8_kv(w.plan))) throw std::logic_error("Muse: K/V buffers of the wrong format");
+        }
         a.d_kv_descs_ = d.alloc_dev<muse::MuseLayerKvDesc>(descs.size());
         d.q.memcpy(a.d_kv_descs_, descs.data(), descs.size() * sizeof(muse::MuseLayerKvDesc)).wait_and_throw();
 #endif
@@ -1320,9 +1365,14 @@ public:
             std::fprintf(stderr, "[Muse] Q8_0_P XMX: %zu matrices (skipping token_embd), int8 %s, prefill_512=%d (lossless 256)\n",
                          q8p_matrices_, from.c_str(), int(kq_prefill_on()));
         }
-        std::fprintf(stderr, "[Muse] attention: FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off)\n",
-                     fa2_128_ && !quality_.q8_kv ? "on" : "off", gqa16_decode_ ? "on" : "off",
-                     gqa16_xmx_ && !quality_.q8_kv && tp_ == 1 ? "on" : "off");
+        std::string kv = quality_.q8_kv ? "q8_0" : "f16";
+        if (hybrid_kv_) {
+            const auto swa = std::count(cfg_.layer_is_swa.begin(), cfg_.layer_is_swa.end(), true);
+            kv = "hybrid(" + std::to_string(swa) + "f16+" + std::to_string(cfg_.n_layers - swa) + "q8)";
+        }
+        const char* const f16_only = hybrid_kv_ ? "swa" : quality_.q8_kv ? "off" : "on";   // these need FP16 K/V
+        std::fprintf(stderr, "[Muse] attention: K/V %s, FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off)\n",
+                     kv.c_str(), fa2_128_ ? f16_only : "off", gqa16_decode_ ? "on" : "off", gqa16_xmx_ && tp_ == 1 ? f16_only : "off");
         if (wide_rows_) {   // every matrix on the int8 kernels, or none of it
             bool all_vnni = uniform_q4k_ && head_.vnni_packed;
             for (const Layer& w : ranks_[0].layers)
@@ -1824,7 +1874,10 @@ private:
                 muse::launch_compact_muse_kv_path<Q8>(devs_[r].q, a.d_kv_descs_, cfg_.n_layers,
                     a.layout.heads.kv_local, pos_, ring_pos, ring_.cap, path_rows, count);
             };
-            if (quality_.q8_kv) compact.template operator()<true>();
+            if (hybrid_kv_)
+                muse::launch_compact_muse_kv_path_hybrid(devs_[r].q, a.d_kv_descs_, cfg_.n_layers,
+                    a.layout.heads.kv_local, pos_, ring_pos, ring_.cap, path_rows, count);
+            else if (quality_.q8_kv) compact.template operator()<true>();
             else compact.template operator()<false>();
             if (!r || assistant_->split()) assistant_->compact_tapped(r, path_rows, count);
         }
@@ -1999,9 +2052,40 @@ private:
         }
         return m;
     }
-    // One launch per type, and one rounding of a.norm for all, which none of these launches writes. Returns a bit for each matrix
-    // that is done. records: the rounded rows are there already, and a.norm is stale.
+    // All four in one launch, where three have one type and the fourth another that goes with it. False: nothing was submitted, and
+    // the scratch holds what it did.
+    bool kq_qkv_mixed(int r, const Layer& w, int M, bool records) {
+        if (!kq_mixed_qkv_ || M < 2 || M > 16 || kq_use_p32(M) || !int8_.enabled(quality_.mode) || cfg_.n_embd > bf16x2_max_k_) return false;
+        unsigned done = 0;
+        muse::kq::Mats ma, mb;   // the three, and the one
+        for (const uint32_t type : kKqTypes) {
+            const muse::kq::Mats m = kq_qkv_mats(r, w, type, done);
+            if (!m.count) continue;
+            if (!kq_use_int8(type, M)) return false;
+            if (m.count == 3 && !ma.count) ma = m;
+            else if (m.count == 1 && !mb.count) mb = m;
+            else return false;
+        }
+        if (done != 15u || !muse::q8p::mixed_ks(ma.type, mb.type)) return false;
+        auto& queue = devs_[r].q;
+        auto& a = ranks_[r];
+        auto& s = bf16x2_scratch(queue, cfg_.n_embd);
+        const bool same = records && a.kq_tag.holds(s.use, a.norm, M, cfg_.n_embd, false);
+        need_records(records, same);
+        const muse::kq::ScratchTag held = a.kq_tag;
+        a.kq_tag.x = nullptr;
+        if (!muse::q8p::try_mixed_int8(queue, ma, mb, a.norm, s.prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_),
+                                       cfg_.n_embd, M, same)) {
+            a.kq_tag = held;
+            return false;
+        }
+        a.kq_tag.set(s.use, a.norm, M, cfg_.n_embd, false);
+        return true;
+    }
+    // One launch per type unless kq_qkv_mixed() takes them all, and one rounding of a.norm for all, which none of these launches
+    // writes. Returns a bit for each matrix that is done. records: the rounded rows are there already, and a.norm is stale.
     unsigned kq_qkv_gate(int r, const Layer& w, int M, bool records) {
+        if (kq_qkv_mixed(r, w, M, records)) return 15u;
         unsigned done = 0;
         bool rounded = records;
         for (const uint32_t type : kKqTypes) {
@@ -2317,7 +2401,8 @@ private:
         const int kv_pos = w.plan.window ? ring_pos : pos_;
         prof.next("qk_norm_rope_kv");
         // The fused kernel rotates whole 128-value heads, as Glimmer does.
-        if (!quality_.q8_kv && fused && (!w.plan.uses_rope() || cfg_.rope_dim_swa == D)) {
+        const bool lq8 = layer_q8_kv(w.plan);
+        if (!lq8 && fused && (!w.plan.uses_rope() || cfg_.rope_dim_swa == D)) {
 #ifndef B70_XE_LPG
             const auto prep = [&](const auto& depth) {
                 prof_emit(muse::launch_qk_prep_tree(queue, a.q, a.k, a.v, w.q_norm, w.k_norm, w.keys, w.values,
@@ -2352,17 +2437,17 @@ private:
                 rotate(a.q, h.h_local);
                 rotate(a.k, h.kv_local);
             }
-            if (quality_.q8_kv)
+            if (lq8)
                 launch_kv_write_q8(queue, a.k, a.v, w.k_q8, w.k_sc, w.v_q8, w.v_sc, M, kv_pos, h.kv_local, D);
             else
                 launch_kv_write_f16(queue, a.k, a.v, w.keys, w.values, M, kv_pos, h.kv_local, D);
             if (w.plan.window) {
-                void* k = quality_.q8_kv ? static_cast<void*>(w.k_q8) : w.keys;
-                void* v = quality_.q8_kv ? static_cast<void*>(w.v_q8) : w.values;
-                gemma4_ring::launch_mirror(queue, quality_.q8_kv, k, v, w.k_sc, w.v_sc,
+                void* k = lq8 ? static_cast<void*>(w.k_q8) : w.keys;
+                void* v = lq8 ? static_cast<void*>(w.v_q8) : w.values;
+                gemma4_ring::launch_mirror(queue, lq8, k, v, w.k_sc, w.v_sc,
                                            kv_pos, M, ring_.cap, h.kv_dim_loc);
                 if (ring_.poison != gemma4_ring::PoisonOld::Off)
-                    gemma4_ring::launch_poison(queue, ring_.poison, quality_.q8_kv, k, v, w.k_sc, w.v_sc,
+                    gemma4_ring::launch_poison(queue, ring_.poison, lq8, k, v, w.k_sc, w.v_sc,
                                                pos_, M, ring_.window, ring_.cap, h.kv_dim_loc);
             }
         }
@@ -2458,7 +2543,7 @@ private:
             }
         };
         prof.span("attention");
-        if (quality_.q8_kv) attend.template operator()<true>();
+        if (lq8) attend.template operator()<true>();
         else attend.template operator()<false>();
         prof.next("attn_gate");
 #ifndef B70_XE_LPG

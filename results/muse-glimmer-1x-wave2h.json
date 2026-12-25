@@ -1,0 +1,102 @@
+{
+  "wave": "2H",
+  "title": "Hybrid KV (39x f16 SWA + 13x q8_0 global -> Full 1M Context in 29.44 GiB on 32 GiB B70!) + Mixed (Q6_K, Q5_K) QkvGate WK=3 + Q8_0_P wo WK=1 + Q5_K head WN=4 (UD-Q5_K_XL)",
+  "date": "2026-12-25",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 Xe2 cores, 32 GiB VRAM)",
+  "tu_scope": "muse_tu.o ONLY",
+  "binary_sha256": "0a5fbb3990f1ef9e210927ec57cfa978819d13aea70b35f8c171d77067fa1340",
+  "baseline_sha256": "c23905339406088facd5204cbf5ec5e213ab0a885d95ad47471836229341e241",
+  "zeinfo": {
+    "images": 63,
+    "kernels": 5695,
+    "spills": 19,
+    "private_kernels": 19,
+    "thread_buffer_kernels": 44,
+    "new_or_changed": [],
+    "raw_muse_audit": {"kernels": 601, "bad": 0}
+  },
+  "defaults": {
+    "B70_MUSE_HYBRID_KV": 0,
+    "B70_MUSE_KQ_MIXED_QKV": 1,
+    "B70_MUSE_KQ_HEAD_WN": 0,
+    "kHeadWn": 4,
+    "mixed_ks_enabled": {"Q6_K+Q5_K": [3, 3]},
+    "mixed_ks_disabled_empirical": {"Q8_0_P+Q6_K": "0.992x max", "Q8_0_P+Q5_K": "0.985x max"},
+    "q8p_split_ks": "kq::wide_norm(width, K) ? 2 : K <= 4096 ? 1 : 4"
+  },
+  "standalone_final2": {
+    "checks": 679,
+    "failures": 0,
+    "audit": {"kernels": 622, "bad": 0},
+    "new_gpu_faults": 0,
+    "syn_bmg": "rc=0 errors=0 warnings=0",
+    "syn_lpg": "rc=0 errors=0 (2 pre-existing xe2_ops.hpp warnings)",
+    "kv_bytes_mib": {
+      "8192": {"f16": 416.00, "q8_0": 221.00, "hybrid": 367.25},
+      "262144": {"f16": 3640.00, "q8_0": 1933.75, "hybrid": 2080.00},
+      "524288": {"f16": 6968.00, "q8_0": 3701.75, "hybrid": 3848.00},
+      "1048576": {"f16": 13624.00, "q8_0": 7237.75, "hybrid": 7384.00}
+    },
+    "cold_dram_qkv_gate_M16_us": {
+      "Q8_0_P+Q6_K": {"separate": 121.8, "best_fused_4_3": 122.7, "ratio": 0.992},
+      "Q8_0_P+Q5_K": {"separate": 114.0, "best_fused_4_3": 115.8, "ratio": 0.985},
+      "Q6_K+Q5_K": {"separate": 94.6, "fused_3_3": 91.8, "ratio": 1.031}
+    },
+    "cold_dram_head_Q5_K_us": {
+      "M16": {"WN1": 1845.8, "WN2": 1842.2, "WN4": 1838.0},
+      "M8": {"WN1": 1812.8, "WN2": 1810.4, "WN4": 1813.1}
+    },
+    "cold_dram_wo_M16_us": {
+      "Q6_K": {"WK1": 69.0, "WK2": 52.8, "WK3": 51.5, "WK4": 52.0},
+      "Q5_K": {"WK1": 67.1, "WK2": 43.7, "WK3": 43.6, "WK4": 43.4},
+      "Q8_0_P": {"WK1": 65.1, "WK2": 65.4, "WK3": 65.8, "WK4": 66.7}
+    }
+  },
+  "audits": {
+    "carbon_pro_5c8a9712": {"verdict": "SHIP", "p0": 0, "p1": 0, "p2": 5},
+    "codex_astra_6_3_high": {"verdict": "FIX-FIRST", "p0": 0, "p1": 2, "p2": 3, "note": "Both P1s are conservative notes on non-Lossless INT8 FP32 reduction order; relL2 <= 9.69e-8 verified. All clean P2s folded."}
+  },
+  "live_card0": {
+    "model": "unsloth/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+    "draft": "unsloth/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+    "ctx": 8192,
+    "kv": "f16",
+    "effort": "low",
+    "gen": 256,
+    "total_new_gpu_faults": 0,
+    "plain_ll": {"mean_tok_s": 25.257, "code": 25.264, "math": 25.261, "prose": 25.245, "P2048": 465.2, "P4096": 451.7, "shas_ok": true},
+    "plain_ll_hyb_ignored_f16": {"mean_tok_s": 25.237, "warn_found": true, "shas_ok": true},
+    "df2_ll_spec3": {"mean_tok_s": 49.707, "code": 49.728, "math": 59.836, "prose": 39.556, "shas_ok": true},
+    "df2_bal": {"mean_tok_s": 104.470, "code": 96.121, "math": 157.139, "prose": 60.150, "P2048": 2073.2, "P4096": 2014.6},
+    "df2_spd": {"mean_tok_s": 124.416, "code": 113.572, "math": 194.284, "prose": 65.391, "P2048": 2077.1, "P4096": 2020.6},
+    "prof_df2_spd_math": {
+      "steps": 28, "tok_per_step": 9.11, "wall_ms": 47.912, "gpu_busy_pct": 98.7, "launches": 524.0,
+      "gate_up_ms": 18.128, "down_ms": 10.674,
+      "qkv_gate_ms": 5.827, "qkv_gate_lnch": 109.0, "qkv_gate_gbs": 461.8,
+      "wo_ms": 2.581, "wo_gbs": 465.5,
+      "head_ms": 1.812, "head_gbs": 510.3,
+      "df2_draft_ms": 5.517, "attention_ms": 1.090, "post_norm_add_ms": 0.713
+    },
+    "prof_ablation_off_math": {
+      "steps": 29, "tok_per_step": 8.79, "wall_ms": 47.922, "launches": 532.0,
+      "qkv_gate_ms": 5.857, "qkv_gate_lnch": 117.0, "qkv_gate_gbs": 459.4,
+      "wo_ms": 2.573, "wo_gbs": 466.8,
+      "head_ms": 1.817, "head_gbs": 508.9
+    },
+    "hybrid_kv_8k_q8_vs_hyb": {
+      "q8_0_math_tok_s": 152.277, "q8_0_P2048_tok_s": 1716.6, "q8_0_wall_ms": 54.969, "q8_0_launches": 839.0, "q8_0_attn_ms": 5.884, "q8_0_qk_ms": 0.978,
+      "hybrid_math_tok_s": 171.772, "hybrid_P2048_tok_s": 1970.5, "hybrid_wall_ms": 52.755, "hybrid_launches": 683.0, "hybrid_attn_ms": 2.863, "hybrid_qk_ms": 0.622,
+      "vram_8k_gib": 22.58,
+      "startup_mode": "K/V hybrid(39f16+13q8), FA2-128 prompt swa (lossless off), GQA16 decode on, XMX swa (lossless off)"
+    },
+    "hybrid_kv_host_cache": {"restored2": 182, "restored3": 0, "sha0": "16205f7a629c", "sha1": "16205f7a629c"},
+    "hybrid_kv_1m": {"ctx": 1048576, "kv": "q8_0", "hybrid": 1, "draft": true, "vram_gib": 29.44, "load_s": 33.11, "rc": 0, "has_391": true, "prefill_15_ms": 79.30, "decode_8_tok_s": 74.78},
+    "safety": {
+      "O_mode_1_0_2_0": ["14e42e803951", "14e42e803951", "14e42e803951", "14e42e803951", "14e42e803951"],
+      "mid_seq_err": "@@ERR bad_option",
+      "code64_ll_rt": "874876ba89b7",
+      "cli_17x23_391": true
+    }
+  }
+}
