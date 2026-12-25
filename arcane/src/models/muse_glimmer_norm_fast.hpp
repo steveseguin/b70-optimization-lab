@@ -10,9 +10,11 @@
 //   PostNormKernel<ToFloat>        writes the norm, like the kernel it replaces. pm and out may be the same buffer.
 //   PostNormKernel<ToRecords<MO>>  writes the int8 records that QuantKernel<MO> would make of the norm, and no norm. Only for
 //                                  a caller whose next launch reads the records.
+//   PostNormKernel<kq::ToScratch>  the same for the rounded rows of kq::launch_quant, which Q5_K, Q6_K and Q8_0_P read.
 //
 // Thread b < 26 owns columns b * 256 .. of its row. All 32 threads add up 8 columns each.
 #include "muse_glimmer_int8_fast.hpp"
+#include "muse_glimmer_kq_int8.hpp"
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
 namespace b70::muse::normfast {
@@ -165,6 +167,19 @@ inline void submit(sycl::queue& q, const PostNorm& a, const Sink& sink) {
     const int mtiles = i8fast::pad_rows(a.M) / 8;
     if (mode == Mode::p32) submit(q, a, ToRecords<Mode::p32>{out, mtiles});
     else submit(q, a, ToRecords<Mode::p256>{out, mtiles});
+    return true;
+}
+// For the kernels of muse::kq and muse::q8p: scratch then holds what kq::launch_quant(norm, M, E) would have written, whole tiles
+// or not, and the norm itself is nowhere.
+inline bool post_norm_kq_quant_ok(const PostNorm& a, const void* scratch, size_t cap) noexcept {
+    if (!post_norm_ok(a, nullptr) || !kq::int8_shape_ok(a.M, a.E) || cap < kq::scratch_bytes(a.M, a.E)) return false;
+    const size_t rows = i8fast::row_floats(a.M, kE), row = size_t(kE) * 4;
+    return i8fast::spans_ok({Span{scratch, kq::scratch_bytes(a.M, a.E)}, Span{a.x, rows}, Span{a.pm, rows}, Span{a.post_norm, row},
+                             Span{a.weight, row}}, 1);
+}
+[[nodiscard]] inline bool try_post_norm_kq_quant(sycl::queue& q, const PostNorm& a, void* scratch, size_t cap) {
+    if (!q.is_in_order() || !post_norm_kq_quant_ok(a, scratch, cap)) return false;
+    submit(q, a, kq::to_scratch(scratch, a.M, a.E));
     return true;
 }
 

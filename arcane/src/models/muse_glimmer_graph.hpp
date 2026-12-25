@@ -405,6 +405,13 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool kq_xmx_on_ = env_flag("B70_MUSE_KQ_XMX", true);
     const int kq_min_m_ = env_int("B70_MUSE_KQ_MIN_M", 5);
     size_t kq_q5k_ = 0, kq_q6k_ = 0;
+    // Wave-2E, B70_MUSE_KQ_FUSE_QUANT = 1 (default) | 0: POST_NORM_QUANT, ATTN_GATE_QUANT and MERGE_GATE_QUANT also for the int8
+    // kernels on Q5_K / Q6_K / Q8_0_P, with the bits of the separate launches. Each needs its switch above, and has one of its own,
+    // B70_MUSE_KQ_*: auto | 1 | 0. As above, the merge needs the gate.
+    const bool kq_fuse_quant_ = env_flag("B70_MUSE_KQ_FUSE_QUANT", true);
+    const bool kq_post_norm_quant_ = kq_fuse_quant_ && post_norm_quant_ && muse::env_auto_switch("B70_MUSE_KQ_POST_NORM_QUANT");
+    const bool kq_attn_gate_quant_ = kq_fuse_quant_ && attn_gate_quant_ && muse::env_auto_switch("B70_MUSE_KQ_ATTN_GATE_QUANT");
+    const bool kq_merge_gate_quant_ = kq_attn_gate_quant_ && merge_gate_quant_ && muse::env_auto_switch("B70_MUSE_KQ_MERGE_GATE_QUANT");
     // Wave-2D, B70_MUSE_Q8P_XMX = 1 (default) | 0: Q8_0 projections planar, in the same number of bytes, on muse::q8p. 0 keeps them
     // raw, on launch_gemm, with the same bits in Lossless. 8-bit activations from B70_MUSE_Q8P_MIN_M rows on.
     const bool q8p_xmx_on_ = env_flag("B70_MUSE_Q8P_XMX", true);
@@ -1919,12 +1926,14 @@ private:
 
     // same: x has not changed since the last kq_int8() call, which read it too. As in ScratchUse, that is the caller's word: the
     // tag knows the address of x, and a.norm holds other values several times per layer. False: nothing was submitted.
-    bool kq_int8(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool gate_up, bool same) {
+    // records: a kernel left the rounded rows in the scratch and x is stale, so anything but `same` is an error.
+    bool kq_int8(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool gate_up, bool same, bool records = false) {
         if (!kq_use_int8(m.type, M) || K > bf16x2_max_k_) return false;
         auto& s = bf16x2_scratch(queue, K);
         for (Rank& a : ranks_) {
             if (&a.bf16x2 != &s) continue;
             same = same && a.kq_tag.holds(s.use, x, M, K);
+            need_records(records, same);
             a.kq_tag.x = nullptr;   // after a refusal nothing may be reused
             const size_t cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
             if (m.type == GGML_Q8_0_P ? gate_up || !muse::q8p::try_int8(queue, m, x, s.prefill_packed, cap, K, M, same)
@@ -1942,29 +1951,79 @@ private:
             throw std::logic_error("Muse: Q5_K / Q6_K / Q8_0_P launch refused");
     }
     // True: the rounded rows of x are in the scratch, and the next launch on x may pass same = true.
-    bool kq_project(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool same) {
-        if (kq_int8(queue, m, x, K, M, false, same)) return true;
+    bool kq_project(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool same, bool records = false) {
+        if (kq_int8(queue, m, x, K, M, false, same, records)) return true;
+        need_records(records, false);
         kq_exact(queue, m, x, K, M);
         return false;
     }
-    // Q, K, V and the attention gate, as far as muse::kq and muse::q8p run them: one launch per type, and one rounding of a.norm
-    // for all, which none of these launches writes. Returns a bit for each matrix that is done.
-    unsigned kq_qkv_gate(int r, const Layer& w, int M) {
+    static constexpr uint32_t kKqTypes[] = {GGML_Q8_0_P, GGML_Q5_K, GGML_Q6_K};
+    // Those of Q, K, V and the attention gate that muse::kq or muse::q8p runs in one launch for this type. done: a bit for each.
+    muse::kq::Mats kq_qkv_mats(int r, const Layer& w, uint32_t type, unsigned& done) const {
         const auto& a = ranks_[r];
         const MuseWeight* const in[4] = {&w.wq, &w.wk, &w.wv, &w.gate};
         float* const out[4] = {a.q, a.k, a.v, a.gate};
+        muse::kq::Mats m{.type = type};
+        for (int i = 0; i < 4; ++i) {
+            if (!in[i]->kq_xmx || in[i]->type != type) continue;
+            m.add(in[i]->ptr, out[i], in[i]->N);
+            done |= 1u << i;
+        }
+        return m;
+    }
+    // One launch per type, and one rounding of a.norm for all, which none of these launches writes. Returns a bit for each matrix
+    // that is done. records: the rounded rows are there already, and a.norm is stale.
+    unsigned kq_qkv_gate(int r, const Layer& w, int M, bool records) {
         unsigned done = 0;
-        bool rounded = false;
-        for (const uint32_t type : {uint32_t(GGML_Q8_0_P), uint32_t(GGML_Q5_K), uint32_t(GGML_Q6_K)}) {
-            muse::kq::Mats m{.type = type};
-            for (int i = 0; i < 4; ++i) {
-                if (!in[i]->kq_xmx || in[i]->type != type) continue;
-                m.add(in[i]->ptr, out[i], in[i]->N);
-                done |= 1u << i;
-            }
-            if (m.count) rounded = kq_project(devs_[r].q, m, a.norm, cfg_.n_embd, M, rounded);
+        bool rounded = records;
+        for (const uint32_t type : kKqTypes) {
+            const muse::kq::Mats m = kq_qkv_mats(r, w, type, done);
+            if (m.count) rounded = kq_project(devs_[r].q, m, ranks_[r].norm, cfg_.n_embd, M, rounded, records);
         }
         return done;
+    }
+    // SiLU(gate) * up in one launch.
+    bool kq_gate_up(int r, const Layer& w) const {
+        return fused_env() && w.ff_gate.kq_xmx && w.up.kq_xmx && w.ff_gate.type == w.up.type && w.ff_gate.N == w.up.N &&
+               w.ff_gate.N == ranks_[r].layout.ff_local;
+    }
+    muse::kq::Mats kq_gate_up_mats(int r, const Layer& w, float* ff_gate) const {
+        muse::kq::Mats m{.type = w.ff_gate.type};
+        m.add(w.ff_gate.ptr, ff_gate, w.ff_gate.N);
+        m.add(w.up.ptr, ranks_[r].up, w.up.N);
+        return m;
+    }
+
+    // Whether kq_int8() would run m on rounded rows of x that are in the scratch already. Only then may the kernel before it leave
+    // them there and nothing in x, because no other path could read them.
+    bool kq_ready(int r, const muse::kq::Mats& m, const float* x, int K, int M, bool gate_up) {
+        if (!fused_env() || !m.count || !kq_use_int8(m.type, M) || K > bf16x2_max_k_ || !devs_[r].q.is_in_order()) return false;
+        const auto& s = bf16x2_scratch(devs_[r].q, K);
+        const size_t cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
+        if (m.type != GGML_Q8_0_P) return muse::kq::int8_ok(m, x, s.prefill_packed, cap, K, M, gate_up, true);
+        return !gate_up && muse::q8p::int8_ok(m, x, s.prefill_packed, cap, K, M, true);
+    }
+    // All four: a matrix that stayed raw reads a.norm itself.
+    bool kq_qkv_ready(int r, const Layer& w, int M) {
+        unsigned done = 0;
+        for (const uint32_t type : kKqTypes) {
+            const muse::kq::Mats m = kq_qkv_mats(r, w, type, done);
+            if (m.count && !kq_ready(r, m, ranks_[r].norm, cfg_.n_embd, M, false)) return false;
+        }
+        return done == 15u;
+    }
+    bool kq_gate_up_ready(int r, const Layer& w, float* ff_gate, int M) {
+        return kq_gate_up(r, w) && kq_ready(r, kq_gate_up_mats(r, w, ff_gate), ranks_[r].norm, cfg_.n_embd, M, true);
+    }
+    bool kq_wo_ready(int r, const Layer& w, const float* attn, int M) {
+        if (gather_ || !w.wo.kq_xmx || w.wo.K != ranks_[r].layout.heads.q_dim_loc) return false;
+        muse::kq::Mats m{.type = w.wo.type};
+        m.add(w.wo.ptr, ranks_[r].norm, w.wo.N);
+        return kq_ready(r, m, attn, w.wo.K, M, false);
+    }
+    // A kernel has just written the rounded rows of x, but not x. The mark in s.use also keeps the BF16 and i8fast kernels off them.
+    void kq_records(int r, const float* x, int K, int M) {
+        ranks_[r].kq_tag.set(bf16x2_scratch(devs_[r].q, K).use, x, M, K);
     }
 
     // The two int8 launches of a layer that read a.norm. `ready` asks whether the launch would be accepted with the rounded
@@ -2003,8 +2062,9 @@ private:
 #endif
 
     // a.x += rms(a.norm) * post_norm, then the RMSNorm of a.x. True: the norm is only in the int8 scratch, as the rounded rows
-    // that the next launch reads, and a.norm is stale. That needs `ready`, the answer of qkv_ready or gate_up_ready.
-    bool post_add_norm(int r, const float* post_norm, const float* weight, int M, [[maybe_unused]] bool ready) {
+    // that the next launch reads, and a.norm is stale. That needs `ready`, the answer of qkv_ready or gate_up_ready, or `ready_kq`,
+    // that of kq_qkv_ready or kq_gate_up_ready. No layer gives both: a matrix is never vnni_packed and kq_xmx.
+    bool post_add_norm(int r, const float* post_norm, const float* weight, int M, [[maybe_unused]] bool ready, [[maybe_unused]] bool ready_kq) {
         auto& queue = devs_[r].q;
         auto& a = ranks_[r];
         const int E = cfg_.n_embd;
@@ -2018,6 +2078,11 @@ private:
                 s.use.int8 = {a.norm, M, E, mode};
                 return true;
             }
+        }
+        if (ready_kq && muse::normfast::try_post_norm_kq_quant(queue, args, bf16x2_scratch(queue, E).prefill_packed,
+                                                               muse::i8fast::prefill_packed_bytes(bf16x2_max_k_))) {
+            kq_records(r, a.norm, E, M);
+            return true;
         }
         if (post_norm_fast_ && muse::normfast::try_post_norm(queue, args, a.norm)) return false;
 #endif
@@ -2097,7 +2162,8 @@ private:
     }
 
     // normed: the previous layer already wrote this layer's attention norm.
-    // records: it wrote it as rounded rows into the int8 scratch, not to a.norm. That is the result of the previous call.
+    // records: it wrote it as rounded rows into the int8 scratch, not to a.norm. That is the result of the previous call. They are
+    // i8fast records if this layer is vnni_packed, and those of muse::kq if it is kq_xmx.
     // next: the following layer, whose attention norm this layer may write.
     // meta: a tree of up to 16 rows. wide: one of more. Both null: linear rows.
     [[nodiscard]] bool layer(int r, const Layer& w, int M, int ring_pos, bool normed, [[maybe_unused]] bool records, const Layer* next,
@@ -2120,9 +2186,10 @@ private:
             w.wq.vnni_packed == w.wv.vnni_packed && w.wq.vnni_packed == w.gate.vnni_packed;
 #ifndef B70_XE_LPG
         const bool all_vnni = same_layout && w.wq.vnni_packed;
+        const bool kq_norm = records && w.wq.kq_xmx;
         const bool prefill4 = all_vnni && !verify_mode_on() && uniform_prefill_ && prefill_xmx_enabled(M) && fused_env();
 #else
-        constexpr bool prefill4 = false;
+        constexpr bool prefill4 = false, kq_norm = false;
 #endif
         prof.next("qkv_gate", w.wq.nbytes + w.wk.nbytes + w.wv.nbytes + w.gate.nbytes);
 #ifndef B70_XE_LPG
@@ -2132,13 +2199,13 @@ private:
                 return muse::i8fast::try_project4(queue, {w.wq.ptr, w.wk.ptr, w.wv.ptr, w.gate.ptr}, a.norm, act, cap,
                     {a.q, a.k, a.v, a.gate}, {w.wq.N, w.wk.N, w.wv.N, w.gate.N}, E, M, mode, same, 0, int8_.team);
             });
-        need_records(records, int8_qkv);
+        need_records(records && !kq_norm, int8_qkv);
 #else
         constexpr bool int8_qkv = false;
 #endif
         if (int8_qkv) {
             // Done: one int8 launch wrote all four.
-        } else if (prefill4 || (fused_q4k(M) && same_layout)) {
+        } else if (!kq_norm && (prefill4 || (fused_q4k(M) && same_layout))) {
             const DevWeight* in[4] = {&w.wq, &w.wk, &w.wv, &w.gate};
             float* const out[4] = {a.q, a.k, a.v, a.gate};
 #ifndef B70_XE_LPG
@@ -2179,7 +2246,8 @@ private:
         } else {
 #ifndef B70_XE_LPG
             const bool share_prefill_pack = !verify_mode_on() && uniform_prefill_ && prefill_xmx_enabled(M);
-            const unsigned done = kq_qkv_gate(r, w, M);   // the others stay below, one by one
+            const unsigned done = kq_qkv_gate(r, w, M, kq_norm);   // the others stay below, one by one
+            need_records(kq_norm, done == 15u);
 #else
             constexpr bool share_prefill_pack = false;
             constexpr unsigned done = 0;
@@ -2258,6 +2326,7 @@ private:
         };
         const auto records_of_attn = [&](muse::i8fast::Mode mode) { bf16x2_scratch(queue, w.wo.K).use.int8 = {attn, M, w.wo.K, mode}; };
         bool gated_records = false;   // the records are written, and attn is stale
+        const bool kq_wo = kq_attn_gate_quant_ && kq_wo_ready(r, w, attn, M);   // the same for `wo` on muse::kq or muse::q8p
 #endif
         auto attend = [&]<bool Q8>() {
 #ifndef B70_XE_LPG
@@ -2271,11 +2340,15 @@ private:
                             gq = {a.gate, act, cap, mode};
                             return true;
                         });
+                    if (kq_wo && kq_merge_gate_quant_)
+                        gq = {a.gate, bf16x2_scratch(queue, w.wo.K).prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_),
+                              muse::i8fast::Mode::p256, true};
                     if (wide ? muse::try_launch_muse_gqa16_xmx_wide(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                     scale, w.plan.window, wide, gq, &gated_records)
                              : muse::try_launch_muse_gqa16_xmx(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                scale, w.plan.window, meta, gq, &gated_records)) {
-                        if (gated_records) records_of_attn(gq.mode);
+                        if (gated_records && gq.kq_layout) kq_records(r, attn, w.wo.K, M);
+                        else if (gated_records) records_of_attn(gq.mode);
                         return;
                     }
                 }
@@ -2338,6 +2411,11 @@ private:
                 records_of_attn(mode);   // attn keeps the ungated values
                 return true;
             });
+        if (!gated_records && kq_wo && muse::try_attn_gate_kq_quant(queue, attn, a.gate, bf16x2_scratch(queue, w.wo.K).prefill_packed,
+                                                                    muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), M, w.wo.K)) {
+            kq_records(r, attn, w.wo.K, M);
+            gated_records = true;
+        }
         if (!gated_records)
 #endif
             launch_mul_sigmoid_gate(queue, attn, a.gate, size_t(M) * h.q_dim_loc);
@@ -2352,6 +2430,10 @@ private:
             project(queue, w.wo, a.full, gather_->partial(r), M);
             gather_->gather(r, queue, *out_columns_, a.norm, M, bf16_tp);
 #ifndef B70_XE_LPG
+        } else if (gated_records && w.wo.kq_xmx) {
+            muse::kq::Mats m{.type = w.wo.type};
+            m.add(w.wo.ptr, a.norm, w.wo.N);
+            (void)kq_project(queue, m, attn, w.wo.K, M, true, true);
         } else if (gated_records) {
             need_records(true, int8_launch(queue, attn, w.wo.K, M, true, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
                 need_records(true, same);
@@ -2367,10 +2449,11 @@ private:
         if (fused) {
 #ifndef B70_XE_LPG
             const bool ready = post_norm_quant_ && muse::i8fast::full_tiles(M) && gate_up_ready(r, w, ff_gate, M);
+            const bool ready_kq = kq_post_norm_quant_ && kq_gate_up_ready(r, w, ff_gate, M);
 #else
-            constexpr bool ready = false;
+            constexpr bool ready = false, ready_kq = false;
 #endif
-            ff_records = post_add_norm(r, w.post_attn_norm, w.ffn_norm, M, ready);
+            ff_records = post_add_norm(r, w.post_attn_norm, w.ffn_norm, M, ready, ready_kq);
         } else {
             prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_attn_norm, nullptr,
                                                             M, E, muse::kPostNormEps));
@@ -2399,16 +2482,14 @@ private:
                                                         w.ff_gate.N, E, M, mode, same,
                                                         int8_.split_ks(w.ff_gate.N, E, true, M), int8_.gate_up_team());
             });
-        need_records(ff_records, direct_ff || int8_ff);
+        const bool kq_ff = kq_gate_up(r, w), kq_ff_records = ff_records && kq_ff;
+        need_records(ff_records && !kq_ff_records, direct_ff || int8_ff);
         if (direct_ff) bf16x2_scratch(queue, E).use.int8 = {};
         // Q5_K / Q6_K tiles of one type share a launch: SiLU(gate) * up with 8-bit activations, else gate and up for launch_swiglu.
-        const bool kq_ff = fused_env() && w.ff_gate.kq_xmx && w.up.kq_xmx && w.ff_gate.type == w.up.type &&
-                           w.ff_gate.N == w.up.N && w.ff_gate.N == a.layout.ff_local;
         if (kq_ff) {
-            muse::kq::Mats m{.type = w.ff_gate.type};
-            m.add(w.ff_gate.ptr, ff_gate, w.ff_gate.N);
-            m.add(w.up.ptr, a.up, w.up.N);
-            if (!kq_int8(queue, m, a.norm, E, M, true, false)) {
+            const muse::kq::Mats m = kq_gate_up_mats(r, w, ff_gate);
+            if (!kq_int8(queue, m, a.norm, E, M, true, kq_ff_records, kq_ff_records)) {
+                need_records(kq_ff_records, false);
                 kq_exact(queue, m, a.norm, E, M);
                 launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
             }
@@ -2470,10 +2551,11 @@ private:
             // Between here and the next layer only df2_tap and the test probe run, and they read a.x.
 #ifndef B70_XE_LPG
             const bool ready = post_norm_quant_ && muse::i8fast::full_tiles(M) && qkv_ready(r, *next, M);
+            const bool ready_kq = kq_post_norm_quant_ && kq_qkv_ready(r, *next, M);
 #else
-            constexpr bool ready = false;
+            constexpr bool ready = false, ready_kq = false;
 #endif
-            return post_add_norm(r, w.post_ffw_norm, next->attn_norm, M, ready);
+            return post_add_norm(r, w.post_ffw_norm, next->attn_norm, M, ready, ready_kq);
         }
         prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_ffw_norm, nullptr,
                                                         M, E, muse::kPostNormEps));

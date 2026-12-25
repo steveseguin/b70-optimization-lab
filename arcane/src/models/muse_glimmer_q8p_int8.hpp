@@ -510,11 +510,9 @@ inline void int8_rows(sycl::queue& q, const Args& a, int width, int force_ks = 0
     else kq::submit<Q8TeamKernel<16>>(q, a, width);
 }
 
-// y[i] = x . W[i]^T. x and every output must not overlap the scratch, which holds kq::scratch_bytes(M, K). same: it still holds
-// the rounded rows of this x, from here or from kq::try_int8, and x is not read.
-[[nodiscard]] inline bool try_int8(sycl::queue& q, const Mats& mats, const float* x, void* scratch, size_t cap, int K, int M, bool same,
-                                   int force_ks = 0) {
-    if (!q.is_in_order() || !kq::int8_shape_ok(M, K) || cap < kq::scratch_bytes(M, K) || !mats_ok(mats, K, M)) return false;
+// Whether try_int8() takes this call on an in-order queue. x is not looked at with `same`.
+inline bool int8_ok(const Mats& mats, const float* x, const void* scratch, size_t cap, int K, int M, bool same) noexcept {
+    if (!kq::int8_shape_ok(M, K) || cap < kq::scratch_bytes(M, K) || !mats_ok(mats, K, M)) return false;
     const i8fast::Span room{scratch, kq::scratch_bytes(M, K)};
     if (same ? !i8fast::spans_ok({room}, 0) : !i8fast::spans_ok({room, {x, i8fast::row_floats(M, K)}}, 1)) return false;
     const auto overlaps = [](const i8fast::Span& a, const i8fast::Span& b) noexcept {
@@ -532,6 +530,14 @@ inline void int8_rows(sycl::queue& q, const Args& a, int width, int force_ks = 0
         }
         if (M > kq::kSplitRows && mats.n[i] % 32) return false;   // two column tiles per work-group
     }
+    return true;
+}
+
+// y[i] = x . W[i]^T. x and every output must not overlap the scratch, which holds kq::scratch_bytes(M, K). same: it still holds
+// the rounded rows of this x, from here or from kq::try_int8, and x is not read.
+[[nodiscard]] inline bool try_int8(sycl::queue& q, const Mats& mats, const float* x, void* scratch, size_t cap, int K, int M, bool same,
+                                   int force_ks = 0) {
+    if (!q.is_in_order() || !int8_ok(mats, x, scratch, cap, K, M, same)) return false;
     if (!same) kq::launch_quant(q, x, scratch, M, K);
     Args a = kq::args(mats, K, M);
     a.x = static_cast<const int8_t*>(scratch);
