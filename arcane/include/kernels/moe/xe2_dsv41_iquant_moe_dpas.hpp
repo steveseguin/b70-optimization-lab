@@ -1617,11 +1617,37 @@ template <uint32_t WT, int RC>
 inline constexpr bool w21a_gu_nt2_promoted = RC == 8 &&
     (WT == GGML_IQ1_S || WT == GGML_IQ2_XXS);
 
+// Wave-29H: pinned host stage of one rank's d_meta uploads (B70_DSV41_EP_PINNED_META), freed with its queue drained.
+struct Dsv41PinnedMetaFree {
+    sycl::queue* q = nullptr;
+    void operator()(uint8_t* p) const noexcept {
+        if (!p || !q) return;
+        bool drained = false;
+        try { q->wait_and_throw(); drained = true; } catch (...) {}
+        if (!drained) {
+            std::fprintf(stderr, "[dsv41_moe_dpas] WARN: skipping free of pinned d_meta stage after failed drain\n");
+            return;
+        }
+        try { sycl::free(p, *q); } catch (...) {
+            std::fprintf(stderr, "[dsv41_moe_dpas] WARN: sycl::free(pinned d_meta stage) failed\n");
+        }
+    }
+};
+using Dsv41PinnedMetaStage = dsv41_ep::detail::PinnedDoubleStage<sycl::event, Dsv41PinnedMetaFree>;
+// One pinned buffer as pack_dsv41_moe_meta's stage: fixed size.
+struct Dsv41PinnedMetaView {
+    uint8_t* ptr = nullptr;
+    size_t count = 0;
+    uint8_t* data() const noexcept { return ptr; }
+    void resize(size_t) const { throw std::invalid_argument("DSV41 pinned meta stage capacity exceeded"); }
+};
+
 // Host-only grouping, also exercised by the sanitizer test. Preserve original slot
 // order within each expert, including experts that span several full tiles.
+template <class Stage>
 inline Dsv41MoEDpasPreparedPlan pack_dsv41_moe_meta(
     const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts,
-    PageAlignedBuffer<uint8_t>& host_stage, bool allow_m16, bool split_small = false,
+    Stage& host_stage, bool allow_m16, bool split_small = false,
     bool split_wide = false
 ) {
     using namespace detail;
@@ -1772,19 +1798,33 @@ inline Dsv41MoEDpasPreparedPlan prepare_dsv41_routed_moe_dpas_meta(
     sycl::queue& q,
     const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts,
     const Dsv41MoeDpasWorkspace& ws, PageAlignedBuffer<uint8_t>& host_stage,
-    bool async_upload = false, bool allow_m16 = false
+    bool async_upload = false, bool allow_m16 = false, Dsv41PinnedMetaStage* pinned = nullptr
 ) {
     if (!q.is_in_order() || ws.max_m < M || ws.max_hits < n_hits || !iq3_moe_dpas::aligned16(ws.d_meta))
         throw std::invalid_argument("prepare_dsv41_routed_moe_dpas_meta: invalid argument or alignment");
-    auto plan = pack_dsv41_moe_meta(hits, n_hits, M, n_local_experts, host_stage,
-                                    allow_m16 && ws.packed_lut && ws.m16, ws.ksplit || ws.dec_ksplit,
-                                    ws.s32_bw != 0);
+    // A pinned stage waits only for the copy that last read this buffer; d_meta itself is ordered by the in-order queue.
+    const bool pin = pinned && pinned->ready() && pinned->bytes() >= ws.meta_bytes;
+    Dsv41PinnedMetaView view{pin ? pinned->acquire() : nullptr, pin ? pinned->bytes() : 0};
+    const auto pack = [&](auto& stage) {
+        return pack_dsv41_moe_meta(hits, n_hits, M, n_local_experts, stage,
+                                   allow_m16 && ws.packed_lut && ws.m16, ws.ksplit || ws.dec_ksplit,
+                                   ws.s32_bw != 0);
+    };
+    auto plan = pin ? pack(view) : pack(host_stage);
     if (!plan.use_inline) {
         if (plan.meta_bytes > ws.meta_bytes) throw std::invalid_argument("DSV41 meta capacity exceeded");
         const uint64_t next_gen = ++ws.meta_upload_gen;
-        q.memcpy(ws.d_meta, host_stage.data(), plan.meta_bytes);
-        if (!async_upload) {
-            q.wait_and_throw();
+        if (pin) {
+            sycl::event ev = q.memcpy(ws.d_meta, view.data(), plan.meta_bytes);
+            pinned->commit(ev);
+            if (!async_upload) {
+                q.wait_and_throw();
+            }
+        } else {
+            q.memcpy(ws.d_meta, host_stage.data(), plan.meta_bytes);
+            if (!async_upload) {
+                q.wait_and_throw();
+            }
         }
         plan.meta_uploaded = true;
         plan.ws_meta = ws.d_meta;

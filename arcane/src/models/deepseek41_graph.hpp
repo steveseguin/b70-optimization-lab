@@ -1516,6 +1516,7 @@ class DeepSeek41Graph final : public ModelGraph {
         // Balanced XMX routed MoE: device workspace (counted by alloc_dev) and a small pageable host stage.
         dsv41_moe_dpas::Dsv41MoeDpasWorkspace dpas_ws;
         PageAlignedBuffer<uint8_t> dpas_host_stage;
+        dsv41_moe_dpas::Dsv41PinnedMetaStage dpas_pinned_stage;   // Wave-29H; not ready: dpas_host_stage
         // Wave-22W MXFP4 routed experts (models with MXFP4 banks only): one device plan buffer for max_chunk * 6 hits,
         // its pageable stage and the reusable host sort. Only this rank's worker touches them.
         uint8_t* mxfp4_meta = nullptr;
@@ -1752,6 +1753,11 @@ class DeepSeek41Graph final : public ModelGraph {
     bool f32_fast_ = env_flag("B70_DSV41_F32_FAST", true);
     // Wave-28U: the router top-6 with one thread per token; equal bits either way (deepseek41_f32_fast.hpp).
     bool route_topk_fast_ = env_flag("B70_DSV41_ROUTE_TOPK_FAST", true);
+    // Wave-29H, both 0-ULP and host-side only. PINNED_META: the routed-expert metadata and the EP slot map go up from pinned
+    // host memory without a queue drain. EARLY_SHEXP: the INT8 shared expert is queued right behind the activation
+    // pre-export, so it runs while the host reads the routes and plans the exchange.
+    bool ep_pinned_meta_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_EP_PINNED_META");
+    bool ep_early_shexp_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_EP_EARLY_SHEXP");
     // Wave-29E: fuse try_router + try_route_topk_fast into one launch (0-ULP; gated by use_f32_fast()).
     bool router_topk_fuse_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_ROUTER_TOPK_FUSE");
     bool f32_shadows_ready_ = false;
@@ -3212,6 +3218,13 @@ class DeepSeek41Graph final : public ModelGraph {
             rk.dpas_ws.m16 = moe_dpas_m16_;
             b += rk.dpas_ws.allocate(d, max_chunk, max_chunk * kTopK, kEmbd, kFf);
             if (d) rk.dpas_host_stage.resize(std::max(size_t{128} << 10, rk.dpas_ws.meta_bytes));   // pageable; no malloc_host, no mlock
+            if (d && ep_pinned_meta_) {   // Wave-29H: 2 x meta_bytes of pinned host memory; the pageable stage stays the fallback
+                (void)rk.dpas_pinned_stage.allocate(
+                    std::max(size_t{128} << 10, rk.dpas_ws.meta_bytes), dsv41_moe_dpas::Dsv41PinnedMetaFree{&d->q},
+                    [&](size_t n) -> uint8_t* {
+                        try { return sycl::aligned_alloc_host<uint8_t>(64, n, d->q); } catch (const std::exception&) { return nullptr; }
+                    });
+            }
         }
         bool engram = false;
         for (const Block& bl : blocks) engram |= bl.owner == r && bl.engram >= 0;
@@ -3397,6 +3410,7 @@ class DeepSeek41Graph final : public ModelGraph {
         if (dspark) dspark->free();   // its exchanges use ep_comm; its buffers live on devs
         dspark.reset();
         for (auto& buffer : readback_host_) buffer.reset();
+        for (auto& rk : ranks) rk.dpas_pinned_stage.reset();
         free_f32_shadows();
         ep_comm.reset();
         epn_comm_.reset();
@@ -4238,6 +4252,9 @@ class DeepSeek41Graph final : public ModelGraph {
             throw std::invalid_argument("DeepSeek41: unsupported initial quality mode");
         log_rank_vram("ready");
         ready_ = true;
+        bool all_pinned_meta = ep_pinned_meta_ && ep_comm != nullptr;
+        for (int r = 0; r < n_ranks_ && all_pinned_meta; ++r)
+            all_pinned_meta = ep_comm->pinned_map_ready(r) && ranks[size_t(r)].dpas_pinned_stage.ready();
         std::string spec = spec_kind();
         if (mtp_draft_count()) spec += "(k=" + std::to_string(mtp_draft_count()) + ")";
         if (copy_first_) spec += "+copy_first";
@@ -4263,7 +4280,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
-                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d\n",
+                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d "
+                     "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4344,9 +4362,14 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(tok_rows_300_ && ep_comm && ep_comm->preexport_i8_enabled() && ep_fp16_pull_ && use_moe_int8(129) && moe_v2_ && moe_v3_ && moe_v4_),
                      int(ep_comm && ep_comm->slotmap192_enabled()),
                      int(mla_single_q_effective()),
-                     int(moe_v5_effective()));
+                     int(moe_v5_effective()),
+                     int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()),
+                     int(ep_early_shexp_ && all_pinned_meta && ep_fp16_pull_ && preupload_moe_meta_ &&
+                         router_overlap_ && pinned_readback_ && packed_router_readback && !hits_hist),
+                     int(all_pinned_meta));
 #else
-                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0);
+                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0,
+                     int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta));
 #endif
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
@@ -6787,7 +6810,7 @@ private:
             const bool int8_done = dpas_down && use_moe_int8(M) && [&] {
                 if (!prepared.has_value())
                     prepared = dsv41_moe_dpas::prepare_dsv41_routed_moe_dpas_meta(
-                        q, hits, n_hits, M, n_local, rk.dpas_ws, rk.dpas_host_stage, false, m16_ok);
+                        q, hits, n_hits, M, n_local, rk.dpas_ws, rk.dpas_host_stage, false, m16_ok, &rk.dpas_pinned_stage);
                 const auto launch = [&](const dsv41_moe_int8::Options& o) {
                     return dsv41_moe_int8::try_launch(
                         q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, prepacked_x_hf, out, out_hf,
@@ -7525,6 +7548,7 @@ private:
             dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, route_ids, route_w, M, kExperts, kTopK,
                                            weights_scale, 1e-20f);
         profile_end(q, bp_.router_top6_s);
+        bool shexp_early = false;   // Wave-29H: rk.sh_out is already queued for this block
         const auto shared = [&] {
             profile_end(q, bp_.ep_moe_s);
             if (!balanced_mode_ && !dense_xmx_packed_ && lossless_dual_shexp_ && lossless_pf_slice_ &&
@@ -7678,7 +7702,8 @@ private:
                 return;
             }
             const bool fast = fast_q8p(M);
-            const auto* x = ep_comm ? ep_comm->active_owner_x_hf() : nullptr;
+            // The early launch runs before the exchange opens its view; the pending pre-export holds the same FP16 rows.
+            const auto* x = !ep_comm ? nullptr : shexp_early ? ep_comm->preexported_x_hf() : ep_comm->active_owner_x_hf();
             const bool gate_q5k = can_project_q5k(b.sh_gate, M);
             const bool up_q5k = can_project_q5k(b.sh_up, M);
             if (try_shexp_gate_up_q5k_int8(q, b, rk, M)) {
@@ -7813,11 +7838,28 @@ private:
         if (route_overlap)
             route_ev = dsv41_ep::enqueue_ep6_router_packet_pinned(q, rk.route_packet,
                                                                   readback_host_[size_t(b.owner)].get(), slots);
+        bool x_exported;
         if (fp16_pull) {
-            if (!preexport_moe_i8(b, M, rk.cur)) ep_comm->try_enqueue_preexport_x_half(b.owner, rk.cur, M);
+            x_exported = preexport_moe_i8(b, M, rk.cur) || ep_comm->try_enqueue_preexport_x_half(b.owner, rk.cur, M);
         } else {
-            ep_comm->try_enqueue_preexport_x(b.owner, rk.cur, M);
+            x_exported = ep_comm->try_enqueue_preexport_x(b.owner, rk.cur, M);
         }
+        // Wave-29H. meta_pinned: the owner's callbacks upload from pinned memory only, so nothing pageable can be chained
+        // behind work that is still running on q (NEO 26.44) and the exchange fences its pack by event.
+        const bool meta_pinned = ep_pinned_meta_ && fp16_pull && preupload_moe_meta_ && rk.dpas_pinned_stage.ready() &&
+                                 ep_comm->pinned_map_ready(b.owner);
+        // Early only where the wait for the routes is an event (route_overlap) and the INT8 gate/up take rk.cur. The launches
+        // read rk.cur and the shared-expert weights and write rk.sh_* / rk.q5k_* only; until the combine nothing else on
+        // q touches those (the slot map lives in the exchange region, d_meta and the hits in the routed-expert buffers).
+        if (ep_early_shexp_ && route_overlap && x_exported && meta_pinned && !hits_hist &&
+            ((use_q8p_int8(M) && b.sh_gate.type == GGML_Q8_0_P && b.sh_up.type == GGML_Q8_0_P) ||
+             (use_q6k5k_int8(M) && b.sh_gate.type == GGML_Q5_K && b.sh_up.type == GGML_Q5_K))) {
+            shexp_early = true;
+            shared();
+        }
+        const auto owner_ready = [&] {
+            if (!shexp_early) shared();
+        };
         const bool highk = read_host_routes(b, M, q, rk, slots, route_ids, route_w, t_rt0,
                                             route_overlap ? &route_ev : nullptr);
         if (hits_hist) {
@@ -7843,7 +7885,8 @@ private:
                 devs[size_t(rank)].q, hits, n, M, e.gate.n_experts,
                 ranks[size_t(rank)].dpas_ws, ranks[size_t(rank)].dpas_host_stage, async_up,
                 dsv41_moe_dpas::supports_m16(e.gate.type, e.down.type, moe_use_slm_a(e.gate.type, e.down.type, M),
-                                             ranks[size_t(rank)].dpas_ws.m16_all));
+                                             ranks[size_t(rank)].dpas_ws.m16_all),
+                &ranks[size_t(rank)].dpas_pinned_stage);
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
             return dsv41_moe_int8::tok_wins(e.gate.type, e.down.type, *dpas_prepared_plans_[size_t(rank)], moe_iq2s_int8_xmx_,
                                             moe_int8_options());
@@ -7857,7 +7900,8 @@ private:
                 const sycl::half* x_hf, sycl::half* out_hf, const dsv41_ep::Ep6TokenRows* tok = nullptr) {
                 run_local_experts(b, M, rank, hits, n, x, out, x_hf, out_hf, tok);
             },
-            rk.sh_out, rk.moe_out, shared, prepare_rank, place, fp16_pull, fp16_combine, speed_mode_ || highk, hc);
+            rk.sh_out, rk.moe_out, owner_ready, prepare_rank, place, fp16_pull, fp16_combine, speed_mode_ || highk, hc,
+            meta_pinned);
         if (hits_hist) {
             HitsPhaseHist& hp = hist_for(M);
             ++hp.moe_layers;

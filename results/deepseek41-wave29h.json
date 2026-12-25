@@ -1,0 +1,109 @@
+{
+  "wave": "29H",
+  "date_utc": "2026-12-25",
+  "base_commit": "2e9f568fc2",
+  "binary_sha256": "c8255a3abff40ca52df5fbd1891b1a10a7823a5412b00df7a4118009ce8fc881",
+  "baseline_sha256": "1d9830777bbd30d5dec79aa6749556906d2b8bc7d7730197620b21f75909f3a6",
+  "build": {
+    "reused_obj": "6/8 (mla_moe_tu.o + rebased muse_tu.o from muse-1x Waves 2D-2E)",
+    "binary_mib": 238,
+    "images": 63,
+    "kernels": 5654,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "thread_buffer_delta": -4,
+    "new_or_changed": [],
+    "syntax_bmg": "rc=0 79s warnings=0",
+    "syntax_xelpg": "rc=0 56s warnings=0"
+  },
+  "levers": [
+    {
+      "name": "B70_DSV41_EP_PREFILL_PARALLEL_DISPATCH",
+      "mode": "0-ULP (0 HostCacheKey bits)",
+      "default": true,
+      "disable": "exact \"0\"",
+      "detail": "Barrier-free ep6_parallel_dispatch at M>=128 using single monotonic export_state atomic (0->1|-1)"
+    },
+    {
+      "name": "B70_DSV41_EP_EARLY_SHEXP",
+      "mode": "0-ULP (0 HostCacheKey bits)",
+      "default": true,
+      "disable": "exact \"0\" (also suppressed by PINNED_META=0)",
+      "detail": "Enqueue INT8 shexp reading rk.cur directly behind preexport_moe_i8 before read_host_routes/exchange"
+    },
+    {
+      "name": "B70_DSV41_EP_PINNED_META",
+      "mode": "0-ULP (0 HostCacheKey bits)",
+      "default": true,
+      "disable": "exact \"0\"",
+      "detail": "Per-owner pinned double-buffered host_slot_pin_[owner][ph] + per-rank PinnedDoubleStage dpas_pinned_stage (~7.3 MiB host RAM, 0 B extra VRAM)"
+    }
+  ],
+  "audits": {
+    "codex_astra_6_3_high": "FIX-FIRST (0 P0 / 2 P1 / 4 P2) — both P1s + clean P2s folded (host_slot_pin_ev_ drain guard, Dsv41PinnedMetaFree guard, catch std::exception + partial-pair cleanup, async_upload=false respect, all-rank/Xe-LPG banner, wait_pending_combines() + async pass in test_w29h_ep_gpu.cpp)",
+    "gemini_4_carbon_pro": "GO (0 P0 / 0 P1 / 5 P2) — ordinary-path races/0-ULP/HostCacheKey/0 B VRAM verified clean"
+  },
+  "standalone_checks": {
+    "test_w29h_ep_cpu": "PASS (-O2, ASan/UBSan, TSan)",
+    "test_w25r_ep6_parallel_dispatch_cpu": "PASS (1536 iter, max_ulp=0)",
+    "test_w25j_dsv41_slotmap192_cpu": "PASS (516 checks)",
+    "test_w28t_dsv41_ep_pipeline_cpu": "PASS (8400 orders, 50 combine pairs)",
+    "test_dsv41_w21a_ep_overlap_cpu": "PASS",
+    "test_w29h_ep_gpu_card4": "PASS (layers=24, buffers=29, MiB=540, nonzero_samples=142000, max_ulp=0)"
+  },
+  "live_6x_b70_ep6": {
+    "lossless_parity": {"code": true, "math": true, "prose": true, "P2048": true},
+    "balanced_0ulp_parity_all_6_arms": {"code": true, "math": true, "prose": true, "P2048": true, "P4096": true, "P8192": true},
+    "vram_gib": {"lossless": 165.98, "balanced": 166.21, "s32_per_card": 27.544},
+    "warns": 0,
+    "coherence_c20": "20/20 OK",
+    "total_new_gpu_faults": 0,
+    "lossless_p2048": {"off_ms": 6169.96, "off_tps": 331.93, "on_ms": 6054.65, "on_tps": 338.25, "speedup": 1.019},
+    "slots1_balanced_ablation": {
+      "canon_mean": {"off": 99.85, "pin_only": 99.84, "pin_sh": 99.97, "on": 99.75, "ratio_on_off": 0.999},
+      "P2048": {"off_ms": 1131.71, "off_tps": 1809.64, "pin_only_tps": 1811.34, "pin_sh_tps": 1807.70, "on_ms": 1133.92, "on_tps": 1806.12, "speedup_on_off": 0.9981},
+      "P4096": {"off_ms": 2073.19, "off_tps": 1975.69, "pin_only_tps": 1975.04, "pin_sh_tps": 1971.23, "on_ms": 2079.57, "on_tps": 1969.64, "speedup_on_off": 0.9969},
+      "P8192": {"off_ms": 3607.49, "off_tps": 2270.83, "pin_only_tps": 2275.51, "pin_sh_tps": 2266.31, "on_ms": 3613.25, "on_tps": 2267.21, "speedup_on_off": 0.9984},
+      "ep_prof_P4096": {
+        "off_tps": 1855.43, "on_tps": 1872.42, "speedup": 1.0092,
+        "dispatch_enq_off_s": 0.725, "dispatch_enq_on_s": 0.519,
+        "pre_wait_off_s": 0.015, "pre_wait_on_s": 0.009,
+        "router_d2h_off_s": 1.275, "router_d2h_on_s": 1.389,
+        "experts_wait_off_s": 0.817, "experts_wait_on_s": 0.825
+      }
+    },
+    "s32_4way_ablation": {
+      "shared_c32_off": {"wall_s": 18.287, "out": 442.8, "steady": 464.4, "pf": 7004.8, "rpm": 105.0, "ttft_ms": "3634/6202", "itl_ms": "46.8/178.1"},
+      "shared_c32_pin_only": {"wall_s": 18.303, "out": 437.1, "steady": 458.4, "pf": 6962.8, "rpm": 104.9, "ttft_ms": "3614/6239", "itl_ms": "46.6/180.6"},
+      "shared_c32_pin_sh": {"wall_s": 18.235, "out": 439.7, "steady": 461.3, "pf": 6999.1, "rpm": 105.3, "ttft_ms": "3600/6208", "itl_ms": "46.5/178.8"},
+      "shared_c32_on": {"wall_s": 18.149, "out": 433.8, "steady": 454.8, "pf": 7026.4, "rpm": 105.8, "ttft_ms": "3634/6174", "itl_ms": "46.3/176.9"},
+      "indep_c16_off": {"wall_s": 29.337, "out": 139.6, "steady": 212.4, "pf": 1601.5, "rpm": 32.7},
+      "indep_c16_on": {"wall_s": 29.408, "out": 139.3, "steady": 211.9, "pf": 1596.6, "rpm": 32.6},
+      "indep_c32_off": {"wall_s": 48.101, "out": 170.3, "steady": 277.8, "pf": 1597.4, "rpm": 39.9, "itl_ms": "47.1/191.2"},
+      "indep_c32_on": {"wall_s": 48.085, "out": 170.4, "steady": 278.2, "pf": 1595.1, "rpm": 39.9, "itl_ms": "46.9/190.3"},
+      "shared_c16_off": {"wall_s": 15.197, "out": 269.5, "steady": 286.7, "pf": 6921.5, "rpm": 63.2},
+      "shared_c16_on": {"wall_s": 15.219, "out": 269.1, "steady": 286.3, "pf": 6908.1, "rpm": 63.1}
+    },
+    "block_profile_shared_c32": {
+      "chunks": 355,
+      "w29g_tokens": 17134,
+      "w29h_tokens": 17080,
+      "w29g_wall_s": 19.759,
+      "w29h_wall_s": 19.651,
+      "w29g_pf": 6716.1,
+      "w29h_pf": 6857.5,
+      "ep_moe_s": {"w29g": 10.063041, "w29h": 9.724998, "delta_ms": -338.0},
+      "handoff_engram_s": {"w29g": 0.904135, "w29h": 0.801874, "delta_ms": -102.3},
+      "shexp_s": {"w29g": 2.010596, "w29h": 2.076628, "delta_ms": 66.0},
+      "hc_norm_s": {"w29g": 1.426565, "w29h": 1.441586, "delta_ms": 15.0},
+      "qkv_proj_s": {"w29g": 1.998864, "w29h": 2.014725, "delta_ms": 15.9},
+      "mla_attn_s": {"w29g": 1.976570, "w29h": 1.982822, "delta_ms": 6.3},
+      "wo_ab_s": {"w29g": 2.455050, "w29h": 2.460740, "delta_ms": 5.7},
+      "head_s": {"w29g": 0.438427, "w29h": 0.442398, "delta_ms": 4.0},
+      "router_top6_s": {"w29g": 0.469722, "w29h": 0.470846, "delta_ms": 1.1},
+      "select_topk_s": {"w29g": 0.425261, "w29h": 0.424534, "delta_ms": -0.7},
+      "commit_src_s": {"w29g": 0.111572, "w29h": 0.111887, "delta_ms": 0.3}
+    }
+  }
+}

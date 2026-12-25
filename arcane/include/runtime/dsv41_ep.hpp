@@ -64,6 +64,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -633,6 +634,14 @@ inline bool target_gpu_route_from_env(bool gpu_route) noexcept {
 namespace detail {
 inline constexpr bool ep6_peers_first(bool prepared, int M, bool peer_first, bool prefill_peer_first) noexcept {
     return prepared && (peer_first || (prefill_peer_first && M >= 128));
+}
+
+// Wave-29H (B70_DSV41_EP_PREFILL_PARALLEL_DISPATCH): prefill exchanges run every peer on its own worker, and a worker waits
+// for the owner's export alone, not for the other peers' metadata. 0 = sequential, 1 = all-peer barrier, 2 = barrier-free.
+inline constexpr int ep6_dispatch_mode(bool eligible, int M, bool parallel, bool prefill_parallel) noexcept {
+    if (!eligible) return 0;
+    if (prefill_parallel && M >= 128) return 2;
+    return parallel ? 1 : 0;
 }
 
 // A pre-export has already been fenced by pre_ev or the owner queue drain.
@@ -1575,6 +1584,63 @@ public:
 };
 
 namespace detail {
+// Wave-29H (B70_DSV41_EP_PINNED_META): two pinned host buffers for one in-order queue's uploads. acquire() waits for the
+// copy that last read the next buffer, never for the queue; commit() records the copy and moves on. Not ready() (null
+// allocation or lever off): the caller keeps its pageable buffer and its waits. Host memory only.
+template <class Event, class Free>
+class PinnedDoubleStage {
+    std::array<std::unique_ptr<uint8_t, Free>, 2> slot_;
+    std::array<Event, 2> ev_{};
+    std::array<bool, 2> busy_{};
+    size_t bytes_ = 0;
+    int next_ = 0;
+
+public:
+    PinnedDoubleStage(const PinnedDoubleStage&) = delete;
+    PinnedDoubleStage& operator=(const PinnedDoubleStage&) = delete;
+    PinnedDoubleStage() : slot_{std::unique_ptr<uint8_t, Free>(nullptr, Free{}), std::unique_ptr<uint8_t, Free>(nullptr, Free{})} {}
+
+    // alloc(bytes) returns null on failure. All or nothing: one missing buffer leaves the stage not ready.
+    template <class Alloc>
+    bool allocate(size_t bytes, Free free, Alloc&& alloc) {
+        reset();
+        std::array<std::unique_ptr<uint8_t, Free>, 2> s{std::unique_ptr<uint8_t, Free>(nullptr, free),
+                                                       std::unique_ptr<uint8_t, Free>(nullptr, free)};
+        for (auto& p : s) {
+            p.reset(bytes ? alloc(bytes) : nullptr);
+            if (!p) return false;
+        }
+        slot_ = std::move(s);
+        bytes_ = bytes;
+        return true;
+    }
+    void reset() noexcept {
+        for (auto& p : slot_) p.reset();
+        ev_ = {};
+        busy_ = {};
+        bytes_ = 0;
+        next_ = 0;
+    }
+    bool ready() const noexcept { return bytes_ != 0; }
+    size_t bytes() const noexcept { return bytes_; }
+    int next_slot() const noexcept { return next_; }
+    uint8_t* acquire() {
+        const size_t s = size_t(next_);
+        if (busy_[s]) {
+            ev_[s].wait_and_throw();
+            ev_[s] = Event{};
+            busy_[s] = false;
+        }
+        return slot_[s].get();
+    }
+    void commit(Event ev) {
+        const size_t s = size_t(next_);
+        ev_[s] = std::move(ev);
+        busy_[s] = true;
+        next_ ^= 1;
+    }
+};
+
 // Worker threads start with default thread-local dispatch state: mirror the caller's.
 struct ThreadModes {
 #if defined(B70_DSV41_EP_HAS_DISPATCH_M)
@@ -1604,11 +1670,42 @@ struct ThreadModeScope {
 // One dispatch per layer. Overlap metadata with export, then let the same
 // workers pull and run their experts in place. No pull may start on a
 // failed export or metadata upload, even when another peer is already ready.
+// barrier_free (Wave-29H, prepack only): a peer waits for the export alone. A
+// peer whose prepare throws stops there; the others touch only their own ranks,
+// and pool.run still joins everyone before it rethrows. The owner waits for no
+// peer inside, so no failure can block it.
 template <class Pool, class Prepare, class Export, class Peer, class Owner>
 inline double ep6_parallel_dispatch(Pool& pool, const Ep6DispatchPeers& peers,
                                     bool prepack, bool profile, Prepare&& prepare, Export&& export_x,
-                                    Peer&& peer_work, Owner&& owner_work) {
+                                    Peer&& peer_work, Owner&& owner_work, bool barrier_free = false) {
     const ThreadModes modes{};
+    if (prepack && barrier_free) {
+        std::atomic<int> export_state{0};   // 0 = pending, 1 = ok, -1 = failed
+        const auto publish = [&](int state) {
+            export_state.store(state, std::memory_order_release);
+            export_state.notify_all();
+        };
+        double start = 0.0;
+        auto work = [&](int r) {
+            const ThreadModeScope scope(modes);
+            prepare(r);
+            if (!pool.spin([&] { return export_state.load(std::memory_order_acquire) != 0; }))
+                export_state.wait(0, std::memory_order_acquire);
+            if (export_state.load(std::memory_order_acquire) == 1) peer_work(r);
+        };
+        pool.run(peers.ranks.data(), peers.count, work, [&] {
+            try {
+                export_x();
+            } catch (...) {
+                publish(-1);
+                throw;
+            }
+            publish(1);
+            if (profile) start = now_s();
+            owner_work();
+        });
+        return start;
+    }
     if (!prepack) export_x();
     double dispatch_start = !prepack && profile ? now_s() : 0.0;
     std::atomic<int> remaining{peers.count + 1};
@@ -2823,9 +2920,9 @@ public:
         for (int r = 1; r < kEpRanks; ++r) same_device_ &= q(r).get_device() == q(0).get_device();
         // Fallback GEMMs may share device-keyed scratch. Keep same-device
         // emulation (including its serial test callbacks) on the caller.
-        for (int r = 1; r < kEpRanks && parallel_dispatch_; ++r)
+        for (int r = 1; r < kEpRanks && (parallel_dispatch_ || prefill_parallel_dispatch_); ++r)
             for (int j = 0; j < r; ++j)
-                if (q(r).get_device() == q(j).get_device()) parallel_dispatch_ = false;
+                if (q(r).get_device() == q(j).get_device()) parallel_dispatch_ = prefill_parallel_dispatch_ = false;
         layout();
         try {
             allocate_and_connect();
@@ -2833,12 +2930,12 @@ public:
             release();
             throw;
         }
-        if (parallel_dispatch_) {
+        if (parallel_dispatch_ || prefill_parallel_dispatch_) {
             try {
                 rank_pool_.start(kEpRanks - 1);
             } catch (const std::exception& e) {
                 // start() has already joined any workers that were created.
-                parallel_dispatch_ = false;
+                parallel_dispatch_ = prefill_parallel_dispatch_ = false;
                 if (verbose_) std::fprintf(stderr, "EP6 using sequential dispatch (%s)\n", e.what());
             }
         }
@@ -2851,7 +2948,18 @@ public:
     sycl::queue& queue(int r) const { return q(r); }
     bool overlap_enabled() const noexcept { return overlap_; }
     bool parallel_dispatch_enabled() const noexcept { return parallel_dispatch_; }
+    bool prefill_parallel_dispatch_enabled() const noexcept { return prefill_parallel_dispatch_; }
     bool prepack_meta_enabled() const noexcept { return prepack_meta_; }
+    // Wave-29H: an exchange owned by `rank` can upload its slot map from pinned memory without draining the owner queue.
+    bool pinned_map_ready(int rank) const noexcept {
+        return rank >= 0 && rank < kEpRanks && host_slot_pin_[size_t(rank)][0] && host_slot_pin_[size_t(rank)][1];
+    }
+    // FP16 rows of the pending pre-export, for work queued behind it on the in-order owner queue. Null if none is pending.
+    const sycl::half* preexported_x_hf() const noexcept {
+        if (preexported_phase_ < 0 || preexported_owner_ < 0 || !(preexported_half_ || preexported_i8_)) return nullptr;
+        return reinterpret_cast<const sycl::half*>(own(preexported_owner_) + off_norm_x_[preexported_phase_] +
+                                                   (preexported_i8_ ? Ep6TokenRows::half_offset(preexported_M_) : 0));
+    }
     bool early_slotmap_enabled() const noexcept { return early_slotmap_; }
     bool slotmap192_enabled() const noexcept { return slotmap192_; }
     // Borrowed only while on_owner_ready submits work on the in-order owner queue.
@@ -3157,16 +3265,19 @@ public:
     // output. The graph's rk.cur, Q5_K scratch and rk.sh_out are separate from
     // the communication allocation. shared() may only READ active_owner_x_hf()
     // while peers pull that same phase's off_norm_x_ into their own storage.
+    // owner_meta_pinned (Wave-29H): the owner's callbacks queue no pageable copy, so the slot map may stay in flight on
+    // the owner queue and the owner queue may enter with work behind the pre-export.
     template <class Fn, class OnOwnerReady, class PrepareRank>
     Ep6RoutePlanView exchange_moe_ep6_prepared(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                            const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
                                            float* owner_out_dev, OnOwnerReady&& on_owner_ready,
                                            PrepareRank&& prepare_local_experts, const Ep6BlockPlacement* place = nullptr,
                                            bool fp16_x_pull = false, bool fp16_out_combine = false,
-                                           bool skip_zero_weights = false, EpHcCombine* hc = nullptr) {
+                                           bool skip_zero_weights = false, EpHcCombine* hc = nullptr,
+                                           bool owner_meta_pinned = false) {
         return exchange_impl<kTopK, true>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
                                     owner_shexp_dev, owner_out_dev, on_owner_ready, prepare_local_experts, place,
-                                    fp16_x_pull, fp16_out_combine, skip_zero_weights, hc);
+                                    fp16_x_pull, fp16_out_combine, skip_zero_weights, hc, owner_meta_pinned);
     }
 
     // With B70_DSV41_DRAFT_ACTIVATION_SPAN=1 / B70_DSV41_EP_ACTIVATION_SPAN=1, a direct peer callback must not read x rows
@@ -3296,9 +3407,9 @@ public:
                     }
                 }
                 last_exchange_was_gpu_ = false;
-            } else if (last_exchange_map_large_) {
+            } else if (last_exchange_map_) {
                 last_exchange_plan_ = detail::ep6_gather_plan_from_slots(
-                    host_slot_map_.data(), last_exchange_M_, last_exchange_topk_);
+                    last_exchange_map_, last_exchange_M_, last_exchange_topk_);
             }
             const size_t row = static_cast<size_t>(kEmbd) * sizeof(float);
             auto& qo = q(owner_rank);
@@ -3575,7 +3686,8 @@ private:
                                PrepareRank& prepare_local_experts,
                                const Ep6BlockPlacement* place = nullptr,
                                bool fp16_x_pull = false, bool fp16_out_combine = false,
-                               bool skip_zero_weights = false, EpHcCombine* hc = nullptr) {
+                               bool skip_zero_weights = false, EpHcCombine* hc = nullptr,
+                               bool owner_meta_pinned = false) {
         static_assert(TopK == kTopK || TopK == kDsparkTopK);
         if (hc) hc->submitted = false;
         wait_gpu_route_pending();
@@ -3729,7 +3841,9 @@ private:
             }
         };
         const auto peers = ep6_dispatch_peers(plan, owner_rank, [&](int r) { return peer_ok_[r][owner_rank]; });
-        const bool parallel = Prepared && parallel_dispatch_ && peers.parallel();
+        const int dispatch_mode = detail::ep6_dispatch_mode(Prepared && peers.parallel(), M, parallel_dispatch_,
+                                                            prefill_parallel_dispatch_);
+        const bool parallel = dispatch_mode != 0;
         auto prepare_rank = [&](int r) {
             const auto& hits = plan.rank_hits[r];
             if constexpr (kHints) wants_rows[size_t(r)] = prepare_local_experts(r, hits.data(), static_cast<int>(hits.size()));
@@ -3741,27 +3855,38 @@ private:
         const bool needs_map = can_direct && large;
         const bool early_map = early_slotmap_ && needs_map;
         auto* d_slot_map = reinterpret_cast<uint16_t*>(own(owner_rank) + off_gather_[ph]);
+        // Wave-29H: the pinned map of (owner, phase). Its last copy is fenced by wait_phase_combine(ph)
+        // (for both normal exchanges and EARLY_SLOTMAP=0 + async_combine_, where the combine follows upload_map()
+        // on the in-order owner queue), so the upload needs no wait before or after it.
+        const bool pin_map = owner_meta_pinned && pinned_map_ready(owner_rank);
+        uint16_t* const host_map = pin_map ? host_slot_pin_[size_t(owner_rank)][size_t(ph)] : host_slot_map_.data();
         const auto pack_host_map = [&] {
             if (static_cast<size_t>(plan.total_hits()) < slots)
-                std::fill_n(host_slot_map_.data(), slots, kEmptyDirectSlot);
-            pack_ep6_direct_slots<TopK>(plan, [&](int slot, uint16_t e) { host_slot_map_[size_t(slot)] = e; });
+                std::fill_n(host_map, slots, kEmptyDirectSlot);
+            pack_ep6_direct_slots<TopK>(plan, [&](int slot, uint16_t e) { host_map[size_t(slot)] = e; });
         };
         const auto upload_map = [&] {
-            // NEO 26.44: enter with qo drained, and finish this pageable copy
-            // before reusing host_slot_map_ or submitting another pageable copy.
-            qo.memcpy(d_slot_map, host_slot_map_.data(), slots * sizeof(uint16_t));
-            qo.wait_and_throw();
+            // NEO 26.44: a pageable copy enters with qo drained, and finishes
+            // before host_slot_map_ is reused or another pageable copy is queued.
+            sycl::event ev = qo.memcpy(d_slot_map, host_map, slots * sizeof(uint16_t));
+            if (pin_map) {
+                host_slot_pin_ev_[size_t(owner_rank)][size_t(ph)] = ev;
+                host_slot_pin_ev_valid_[size_t(owner_rank)][size_t(ph)] = true;
+            } else {
+                qo.wait_and_throw();
+            }
         };
         try {
             const double tp_pre0 = profile_ep_ ? now_s() : 0.0;
             // Previous experts have drained. Peer metadata uses only q(r) and
             // its own persistent host stage. Workers cannot pull x until export succeeds.
             const auto prepare_export = [&] {
-                if (early_map) pack_host_map();
+                if (early_map && !pin_map) pack_host_map();
                 wait_phase_combine(ph);
-                // The phase fence releases off_gather_[ph]. For an early upload,
+                if (early_map && pin_map) pack_host_map();
+                // The phase fence releases off_gather_[ph]. For an early pageable upload,
                 // drain even work submitted after the pre-export on the in-order qo.
-                if (exported && !early_map) pre_ev.wait_and_throw();
+                if (exported && (!early_map || pin_map)) pre_ev.wait_and_throw();
                 else qo.wait_and_throw();
                 if (early_map) upload_map();
                 if (tok) {
@@ -3803,7 +3928,8 @@ private:
                     if (needs_map && !early_map) upload_map();
                 };
                 tp_disp0 = detail::ep6_parallel_dispatch(rank_pool_, peers, prepack_meta_, profile_ep_,
-                                                         prepare_rank, prepare_export, peer_work, owner_work);
+                                                         prepare_rank, prepare_export, peer_work, owner_work,
+                                                         dispatch_mode == 2);
                 // Wall time until the last enqueue, then the remaining drain
                 // time. No worker writes shared counters or adds overlapping waits.
                 if (profile_ep_) tp_wait0 = *std::max_element(submitted.begin(), submitted.end());
@@ -3877,7 +4003,7 @@ private:
                     if (!large) return inline_combine.template operator()<EpDirectSlotMap96>();
                     return launch_direct_combine_ptr<TopK, HalfWire>(
                         qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3), ptr_for(4), ptr_for(5),
-                        owner_shexp_dev, owner_out_dev, d_slot_map, host_slot_map_.data(), M, kEmbd, max_M_,
+                        owner_shexp_dev, owner_out_dev, d_slot_map, host_map, M, kEmbd, max_M_,
                         vec4_combine_, hc);
                 };
                 const sycl::event cev = use_fp16_out ? launch.template operator()<true>()
@@ -3893,7 +4019,7 @@ private:
                 // exchange invalidates last_exchange_owner_ before repacking.
                 // Avoid copying up to 3072 hits just for last_gather_dev().
                 if (!large) last_exchange_plan_ = plan;
-                last_exchange_map_large_ = large;
+                last_exchange_map_ = large ? host_map : nullptr;
                 last_exchange_M_ = M;
                 last_exchange_owner_ = owner_rank;
                 last_exchange_topk_ = TopK;
@@ -3968,6 +4094,9 @@ private:
     // EP profiling is separate and accumulated here on the caller after joining.
     bool parallel_dispatch_ = overlap_ && env_flag("B70_DSV41_EP6_PARALLEL_DISPATCH", false) &&
                               !env_flag("B70_DSV41_HITS_HIST", false);
+    // Wave-29H: M >= 128 on the workers, each waiting for the owner's export alone (ep6_dispatch_mode). Default on.
+    bool prefill_parallel_dispatch_ = overlap_ && env_flag_on_default_true("B70_DSV41_EP_PREFILL_PARALLEL_DISPATCH") &&
+                                      !env_flag("B70_DSV41_HITS_HIST", false);
     EpRankWorkerPool rank_pool_;
     const bool prepack_meta_ = env_flag_on_default_true("B70_DSV41_EP_PREPACK_META");
     const bool early_slotmap_ = env_flag_on_default_true("B70_DSV41_EP_EARLY_SLOTMAP");
@@ -4022,6 +4151,11 @@ private:
     std::array<std::array<std::string, kEpRanks>, kEpRanks> edge_why_{};
     std::array<PageAlignedBuffer<uint8_t>, kEpRanks> host_stage_{};
     PageAlignedBuffer<uint16_t> host_slot_map_{};
+    // Wave-29H (B70_DSV41_EP_PINNED_META): the same map in pinned host memory of each owner's context, one per exchange
+    // phase. Null (lever off or a failed allocation): the pageable map and its waits.
+    std::array<std::array<uint16_t*, 2>, kEpRanks> host_slot_pin_{};
+    std::array<std::array<sycl::event, 2>, kEpRanks> host_slot_pin_ev_{};
+    std::array<std::array<bool, 2>, kEpRanks> host_slot_pin_ev_valid_{};
     size_t stage_bytes_ = 0;
     size_t region_bytes_ = 0, recv_bytes_ = 0;
     uint32_t tag_base_ = 0;
@@ -4030,7 +4164,7 @@ private:
     int last_exchange_phase_ = 0;
     Ep6RoutePlan scratch_plan_{};
     Ep6RoutePlan last_exchange_plan_{};  // Independent small-map snapshot for last_gather_dev().
-    bool last_exchange_map_large_ = false;  // last direct combine read the pageable host_slot_map_
+    const uint16_t* last_exchange_map_ = nullptr;  // host copy of the last large direct combine's slot map, else null
     int last_exchange_owner_ = -1;
     int last_exchange_topk_ = kTopK;
     int last_exchange_M_ = 0;
@@ -4171,6 +4305,23 @@ private:
         // Large direct exchanges retain their map instead of copying a plan.
         const size_t slots = static_cast<size_t>(max_M_) * kTopK;
         host_slot_map_.resize(slots);
+        if (env_flag_on_default_true("B70_DSV41_EP_PINNED_META"))
+            for (int r = 0; r < kEpRanks; ++r) {
+                auto& pair = host_slot_pin_[size_t(r)];
+                try {
+                    pair[0] = sycl::aligned_alloc_host<uint16_t>(64, slots, q(r));
+                    if (pair[0]) pair[1] = sycl::aligned_alloc_host<uint16_t>(64, slots, q(r));
+                } catch (const std::exception&) {}
+                if (!pair[0] || !pair[1]) {
+                    if (pair[0]) {
+                        try { sycl::free(pair[0], q(r)); } catch (...) {}
+                    }
+                    if (pair[1]) {
+                        try { sycl::free(pair[1], q(r)); } catch (...) {}
+                    }
+                    pair[0] = pair[1] = nullptr;
+                }
+            }
         for (auto& h : scratch_plan_.rank_hits) h.reserve(slots);
         for (auto& h : last_exchange_plan_.rank_hits)
             h.reserve(std::min<size_t>(slots, kDirectCombineMaxSlots192));
@@ -4332,9 +4483,10 @@ private:
         gpu_route_pending_ = false;
         gpu_mailbox_supported_ = false;
         drain_pending_combines();
+        std::array<bool, kEpRanks> drained{};
         for (int r = 0; r < kEpRanks; ++r) {
             if (q_[static_cast<size_t>(r)]) {
-                try { q(r).wait_and_throw(); } catch (...) {}
+                try { q(r).wait_and_throw(); drained[size_t(r)] = true; } catch (...) {}
             }
         }
         for (int d = 0; d < kEpRanks; ++d) {
@@ -4386,7 +4538,27 @@ private:
             try { sycl::free(b.base, q(r)); } catch (...) {}
             b.base = nullptr;
         }
+        last_exchange_map_ = nullptr;
+        last_exchange_owner_ = -1;
         host_slot_map_.resize(0);
+        for (int r = 0; r < kEpRanks; ++r)
+            for (size_t ph = 0; ph < 2; ++ph) {
+                auto*& p = host_slot_pin_[size_t(r)][ph];
+                if (!p) continue;
+                bool ok = drained[size_t(r)];
+                if (!ok && host_slot_pin_ev_valid_[size_t(r)][ph]) {
+                    try { host_slot_pin_ev_[size_t(r)][ph].wait_and_throw(); ok = true; } catch (...) {}
+                }
+                host_slot_pin_ev_valid_[size_t(r)][ph] = false;
+                if (ok && q_[size_t(r)]) {
+                    try { sycl::free(p, q(r)); } catch (...) {
+                        std::fprintf(stderr, "[dsv41_ep] WARN: sycl::free(host_slot_pin_[%d][%zu]) failed\n", r, ph);
+                    }
+                } else {
+                    std::fprintf(stderr, "[dsv41_ep] WARN: skipping free of host_slot_pin_[%d][%zu] after failed drain\n", r, ph);
+                }
+                p = nullptr;
+            }
         for (auto& h : host_stage_) h.reset();
     }
 
