@@ -1673,6 +1673,8 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-28N, on top of moe_v2_: INT8 IQ2_XS down for 17 .. 128 rows and the fused 512-row kernels. 0 restores Wave-28L.
     bool moe_v3_ = env_flag("B70_DSV41_MOE_V3", true);
     bool moe_v4_ = env_flag("B70_DSV41_MOE_V4", true);   // Wave-28R, on top of moe_v3_: fused all-format gate/up, IQ2_XS down to 300 rows
+    // Wave-29F: IQ1_S / IQ2_S ranks also read the 8-bit token rows of the block's owner at 129 .. 300 rows; equal bits.
+    bool tok_rows_300_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_TOK_ROWS_300");
     // Wave-28E: the Q6_K attention and Q5_K sh_gate / sh_up projections likewise (deepseek41_q6k5k_int8_fast.hpp).
     bool q6k5k_int8_xmx_ = env_flag("B70_DSV41_Q6K5K_INT8_XMX", true);
     // Wave-28M, both within the two INT8 switches above (M >= 17). WOA_FUSE: in wide steps the MLA writes the
@@ -4257,7 +4259,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
-                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d\n",
+                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4334,9 +4336,11 @@ class DeepSeek41Graph final : public ModelGraph {
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
                      int(dsv41_q8p_int8::team_pipe() && (use_q8p_int8(129) || use_q6k5k_int8(129))),
                      int(use_mla_fast() && mla_single_p_ && (mla_ragged_h64_ || (mla_direct_ && mla_wide_h64_))),
-                     int(router_topk_fuse_ && use_f32_fast() && route_topk_fast_));
+                     int(router_topk_fuse_ && use_f32_fast() && route_topk_fast_),
+                     int(tok_rows_300_ && ep_comm && ep_comm->preexport_i8_enabled() && ep_fp16_pull_ && use_moe_int8(129) && moe_v2_ && moe_v3_ && moe_v4_),
+                     int(ep_comm && ep_comm->slotmap192_enabled()));
 #else
-                     0, 0, 0);
+                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()));
 #endif
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
@@ -4741,7 +4745,7 @@ private:
     }
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
     dsv41_moe_int8::Options moe_int8_options() const noexcept {
-        return dsv41_moe_int8::Options{.v2 = moe_v2_, .v3 = moe_v3_, .v4 = moe_v4_};
+        return dsv41_moe_int8::Options{.v2 = moe_v2_, .v3 = moe_v3_, .v4 = moe_v4_, .tok300 = tok_rows_300_};
     }
     // Wave-28Z: the block's owner rounds the routed rows for every rank if some rank can read them.
     bool preexport_moe_i8(const Block& b, int M, const float* x) {

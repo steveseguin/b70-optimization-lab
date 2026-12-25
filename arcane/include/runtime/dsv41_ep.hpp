@@ -24,7 +24,7 @@
 //   B70_DSV41_EP_OVERLAP=0 restores waited dispatch and per-rank gather fences.
 //   B70_DSV41_EP_PREPACK_META=0 prepares peer metadata after the phase and activation waits.
 //   B70_DSV41_EP_EARLY_SLOTMAP=0 uploads large direct slot maps after the experts.
-//   B70_DSV41_EP_SLOTMAP192=1 passes 97..192 slots as an inline 192-slot map instead of a pageable upload (default 0).
+//   B70_DSV41_EP_SLOTMAP192=0 restores the pageable upload for 97..192 slots (default 1: inline 192-slot map).
 //   B70_DSV41_EP6_PARALLEL_DISPATCH=1 enables the prepared all-P2P rank workers (default 0; unprofiled W32 decode regressed 0.9904x in Wave-25R).
 //   B70_DSV41_EP6_SPIN_ITERS sets the rank worker spin budget before sleeping (default 8192, 0 parks immediately).
 //   B70_DSV41_EP_PARALLEL_PULL=0 pairs each pull with its local expert submission in sequential dispatch.
@@ -34,7 +34,7 @@
 //   B70_DSV41_SINGLE_HOP_HANDOFF=0 restores the owner-state copy into the exchange region and both host waits.
 //   B70_DSV41_EP_FUSED_HC_COMBINE=0 restores separate EP and HC launches at M=6 and M=32.
 //   B70_DSV41_EP_VEC4_COMBINE=0 forces scalar loads in the device slot-table combine.
-//   B70_DSV41_EP_LARGE_DIRECT_COMBINE=0 restores the gather above 96 slots.
+//   B70_DSV41_EP_LARGE_DIRECT_COMBINE=0 restores the gather above 96 slots (also disables inline 192-slot direct combine).
 //   Queues sharing one SYCL context (the --single-card 6-queue test) use direct device copies unless mode 0.
 //   Pull model: the producer stages into its OWN exported exchange region (dedicated zeMemAllocDevice BO, so
 //   exporting never exports a SYCL USM pool), waits (producer-ready), then the reader copies from its IPC import
@@ -1392,7 +1392,7 @@ inline void build_direct_slot_map(const Plan& plan, size_t slots, uint16_t* map)
     });
 }
 
-// Wave-25J: 97..192 slots ride the 192-slot inline table when enabled (B70_DSV41_EP_SLOTMAP192, default 0),
+// Wave-25J/29F: 97..192 slots ride the 192-slot inline table when enabled (B70_DSV41_EP_SLOTMAP192, default 1),
 // so M = 17..32 never uploads a pageable map or drains the owner queue for it.
 inline constexpr bool epn_direct_inline_map192(size_t slots, bool enabled) noexcept {
     return enabled && slots > static_cast<size_t>(kDirectCombineMaxSlots) &&
@@ -3608,10 +3608,13 @@ private:
             build_ep6_route_plan_into(scratch_plan_, host_ids, host_weights, M, place, skip_zero_weights);
         const auto& plan = scratch_plan_;
         const size_t slots = static_cast<size_t>(M) * TopK;
-        // Wave-25J: 97..192 slots use the 192-slot kernel-argument map instead of the pageable upload.
-        const bool inline192 = epn_direct_inline_map192(slots, slotmap192_);
+        // Wave-25J/29F: 97..192 slots use the 192-slot kernel-argument map instead of the pageable upload,
+        // without changing EP_LARGE_DIRECT_COMBINE=0, EP_VEC4_COMBINE=0, or M=32 fused EP+HC eligibility.
+        const bool allow_direct_size = slots <= static_cast<size_t>(kDirectCombineMaxSlots) || large_direct_combine_;
+        const bool inline192 = epn_direct_inline_map192(slots, slotmap192_) && large_direct_combine_ &&
+                               vec4_combine_ && !(TopK == kTopK && hc && M == 32);
         const bool large = slots > kDirectCombineMaxSlots && !inline192;
-        const bool can_direct = direct_combine_ && (!large || large_direct_combine_) &&
+        const bool can_direct = direct_combine_ && allow_direct_size &&
                                 ep6_direct_hits_readable(plan, owner_rank, peer_ok_[owner_rank]);
         const bool use_fp16_out = fp16_out_combine && can_direct;
         constexpr bool accepts_half_out = std::is_invocable_v<Fn&, int, const EpRankHit*, int, const float*,
@@ -3968,10 +3971,9 @@ private:
     EpRankWorkerPool rank_pool_;
     const bool prepack_meta_ = env_flag_on_default_true("B70_DSV41_EP_PREPACK_META");
     const bool early_slotmap_ = env_flag_on_default_true("B70_DSV41_EP_EARLY_SLOTMAP");
-    // Wave-25J: B70_DSV41_EP_SLOTMAP192=1 opts 97..192 slots into the inline map. Default off: Card-4 isolated
-    // upload+combine (tests/test_w25j_dsv41_s32_ep_moe_gpu.cpp) measured 0.80-0.93x vs the pageable map (M = 32:
-    // 12.1 vs 10.0 us); 0-ULP and 0 spills, so it stays an engine-level A/B candidate.
-    const bool slotmap192_ = env_flag_with_fallback("B70_DSV41_EP_SLOTMAP192", false);
+    // Wave-25J/29F: 97..192 slots ride the inline 192-slot map by default (exact-0 disables). Live 6x B70 s32
+    // Wave-29F probe lifted shared_prefix C=32 435.3/456.2 -> 439.1/460.3 (+0.87%/+0.90%), 0-ULP, 0 faults.
+    const bool slotmap192_ = env_flag_on_default_true("B70_DSV41_EP_SLOTMAP192");
     // Wave-20J 6x B70 ablation: peer_first=1 regressed decode -2.0% by delaying rank-0 shared_expert.
     const bool peer_first_ = env_flag("B70_DSV41_EP_PEER_FIRST", false);
     const bool prefill_peer_first_ = env_flag_on_default_true("B70_DSV41_EP_PREFILL_PEER_FIRST");
