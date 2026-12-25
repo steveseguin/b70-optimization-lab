@@ -736,6 +736,25 @@ inline bool wo_ab_wins(int M) noexcept { return rows_ok(M) && M <= 32; }
     return true;
 }
 
+// Wave-28X: norm + RoPE table + wq_b against the separate quantization, Q8_0_P and Q6_K: 1.01-1.05x (Q6_K 1.09-1.10x at
+// 33 and 48 rows) below 256 rows, 0.99-1.01x from there on.
+inline bool qa_norm_i8_wins(int M) noexcept { return rows_ok(M) && M < 256; }
+// The GEMM of try_wqb_rope on rows that launch_dsv41_qa_kv_norm_rope has rounded. can_*: the caller checks
+// before it submits the norm, since the FP16 qr is then missing.
+[[nodiscard]] inline bool can_wqb_rope_prequant(const sycl::queue& q, const uint8_t* W, const Rows& r, const float* y,
+                                                const float* cs, int M) {
+    if (!rows_ok(M)) return false;
+    const size_t m = size_t(M);
+    return io_ok(q, {{y, m * kQDim * 4}, {r.x, m * kQLora}, {r.scale, pad32(M) * 4}, {cs, m * bal::kCsPitch * 4},
+                     {W, size_t(kQDim) * kQLora / 32 * 34}}, 1);
+}
+[[nodiscard]] inline bool try_wqb_rope_prequant(sycl::queue& q, const uint8_t* W, const Rows& r, float* y, const float* cs,
+                                                int M) {
+    if (!can_wqb_rope_prequant(q, W, r, y, cs, M)) return false;
+    gemm<true>(q, {W, nullptr, r.x, r.scale, y, nullptr, cs, kQDim, 0, kQLora, M, 1, 0u});
+    return true;
+}
+
 // ffn_gate_shexp and ffn_up_shexp: g and u [M, 2304] from one x [M, 5120]. scratch: rows_bytes(M, 5120). ffn_down_shexp
 // stays FP16: the SwiGLU rows are heavy-tailed, and 8 bits for them take the block from 1.3% to 2.6% relative L2.
 [[nodiscard]] inline bool try_shexp_gate_up(sycl::queue& q, const uint8_t* Wg, const uint8_t* Wu, const float* x,

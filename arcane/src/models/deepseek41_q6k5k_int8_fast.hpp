@@ -549,6 +549,12 @@ template <class X>
     return true;
 }
 
+inline void wqb_rope_gemm(sycl::queue& q, const uint8_t* W, const Rows& r, float* y, const float* cs, int M, bool v2) {
+    const Args<float> a{W, nullptr, r.x, r.scale, y, nullptr, cs, kQDim, 0, kQLora, M, 1, 0u};
+    if (v2 && M <= 32) i8::submit<SplitKernel<Q6, 2, 1, float, true>>(q, a);                 // 1.05-1.06x
+    else if (v2 && M > 32 && M <= 48) i8::submit<TeamKernel<Q6, 2, 2, float, true>>(q, a);   // 1.08-1.10x; 64 rows tie
+    else gemm<Q6, true>(q, a);
+}
 // y [M, 32768] = x [M, 1280] . W^T (Q6_K), then forward RoPE of the last 64 dims of every head from cs [M, 64], which
 // the caller has filled (dsv41_unsloth_bal::try_launch_rope_cs_table). scratch: rows_bytes(M, 1280).
 template <class X>
@@ -560,10 +566,21 @@ template <class X>
                    {W, weight_bytes<Q6>(kQDim, kQLora)}}, 2)) return false;
     const Rows r = rows_at(scratch, M, kQLora);
     launch_quant(q, FromRows<X>{x}, r, M, kQLora);
-    const Args<float> a{W, nullptr, r.x, r.scale, y, nullptr, cs, kQDim, 0, kQLora, M, 1, 0u};
-    if (v2 && M <= 32) i8::submit<SplitKernel<Q6, 2, 1, float, true>>(q, a);                 // 1.05-1.06x
-    else if (v2 && M > 32 && M <= 48) i8::submit<TeamKernel<Q6, 2, 2, float, true>>(q, a);   // 1.08-1.10x; 64 rows tie
-    else gemm<Q6, true>(q, a);
+    wqb_rope_gemm(q, W, r, y, cs, M, v2);
+    return true;
+}
+// Wave-28X: i8::can_ / try_wqb_rope_prequant for the Q6_K blocks.
+[[nodiscard]] inline bool can_wqb_rope_prequant(const sycl::queue& q, const uint8_t* W, const Rows& r, const float* y,
+                                                const float* cs, int M) {
+    if (!wqb_wins(M)) return false;
+    const size_t m = size_t(M);
+    return io_ok(q, {{y, m * kQDim * 4}, {r.x, m * kQLora}, {r.scale, pad32(M) * 4}, {cs, m * bal::kCsPitch * 4},
+                     {W, weight_bytes<Q6>(kQDim, kQLora)}}, 1);
+}
+[[nodiscard]] inline bool try_wqb_rope_prequant(sycl::queue& q, const uint8_t* W, const Rows& r, float* y, const float* cs,
+                                                int M, bool v2 = true) {
+    if (!dsv41_q6k5k_int8::can_wqb_rope_prequant(q, W, r, y, cs, M)) return false;   // qualified: i8 has one too
+    wqb_rope_gemm(q, W, r, y, cs, M, v2);
     return true;
 }
 

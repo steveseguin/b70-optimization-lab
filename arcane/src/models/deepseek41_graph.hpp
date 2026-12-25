@@ -1511,6 +1511,10 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-28W: wide steps of 17..32 slots select in one launch per stage, not two 16-slot slices; equal bits.
     bool topk_wide32_ = env_flag("B70_DSV41_TOPK_WIDE32", true);
     bool rope_cs_reuse_ = env_flag("B70_DSV41_ROPE_CS_REUSE", true);   // Wave-28W: one RoPE table per step, not per block
+    // Wave-28X: prefill batches of >= 96 rows score unrestricted top-k rows eight queries at a time; equal bits.
+    bool topk_dpas_batch_ = env_flag("B70_DSV41_TOPK_DPAS_BATCH", true);
+    // Wave-28X: the q_a norm rounds qr to the INT8 rows of wq_b itself (17 <= M < 256, Q8_0_P and Q6_K blocks).
+    bool qa_norm_i8_fuse_ = env_flag("B70_DSV41_QA_NORM_I8_FUSE", true);
     bool fast_f32_matmul_ = env_flag("B70_DSV41_FAST_F32_MATMUL", true);
     bool f32_dpas_ = env_flag("B70_DSV41_F32_DPAS", true);
     bool f32_dpas_slm_ = env_flag("B70_DSV41_F32_DPAS_SLM", true);
@@ -4120,7 +4124,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
-                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d\n",
+                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
+                     "topk_dpas_batch=%d qa_norm_i8_fuse=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4179,7 +4184,9 @@ class DeepSeek41Graph final : public ModelGraph {
                      0,
 #endif
                      int(use_mla_fast() && mla_direct_ && mla_wide_h64_), int(engram_raw_mxfp8_),
-                     int(topk_wide32_), int(rope_cs_reuse_));
+                     int(topk_wide32_), int(rope_cs_reuse_),
+                     int(balanced_mode_ && balanced_topk_dpas_ && topk_dpas_batch_),
+                     int(qa_norm_i8_fuse_ && qkv_norm_rope_fuse_ && (use_q8p_int8(17) || use_q6k5k_int8(17))));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4616,6 +4623,35 @@ private:
         using namespace dsv41_graph_detail;
         return use_q8p_int8(M) && b.wq_b.N == kQDim && b.wq_b.K == kQLora &&
                dsv41_q8p_int8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, qr_hf + size_t(M) * kQLora, rk.q, cs, M);
+#endif
+    }
+    // Wave-28X: q_a norm, KV norm + RoPE, and wq_b + RoPE in two launches: the norm leaves the INT8 rows of qr in rk.attn,
+    // where try_wqb_rope_int8 / try_wqb_rope_q6k_int8 would put them. q8: a Q8_0_P block that takes the INT8 wq_b.
+    // The RoPE table goes first, so false means that rk.qr, rk.kv and rk.q are untouched.
+    bool try_qa_norm_i8_wqb(sycl::queue& q, const Block& b, Rank& rk, bool q8, int pos0, int M, const int32_t* tree_pos) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)q8; (void)pos0; (void)M; (void)tree_pos;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        if (!qa_norm_i8_fuse_ || !dsv41_q8p_int8::qa_norm_i8_wins(M) || M > max_chunk || b.wq_b.N != kQDim || b.wq_b.K != kQLora) return false;
+        q8 = q8 && use_q8p_int8(M) && b.wq_b.type == GGML_Q8_0_P;
+        if (!q8 && !(use_q6k5k_int8(M) && xmx_kquant(b.wq_b, GGML_Q6_K, kQDim, kQLora))) return false;
+        if (!rk.attn) return false;
+        const auto r = dsv41_q8p_int8::rows_at(rk.attn, M, kQLora);
+        if (!dsv41_attn::detail::valid_qkv_norm_rope_io(rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0,
+                                                        b.ratio, rms_eps, nullptr, nullptr, tree_pos, r.x, r.scale))
+            return false;
+        const float* cs = rope_cs_table(q, b, rk, pos0, M, tree_pos);
+        if (!cs || !(q8 ? dsv41_q8p_int8::can_wqb_rope_prequant(q, b.wq_b.ptr, r, rk.q, cs, M)
+                        : dsv41_q6k5k_int8::can_wqb_rope_prequant(q, b.wq_b.ptr, r, rk.q, cs, M)))
+            return false;
+        dsv41_attn::launch_dsv41_qa_kv_norm_rope(q, rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio,
+                                                 rms_eps, nullptr, nullptr, tree_pos, r.x, r.scale);
+        if (!(q8 ? dsv41_q8p_int8::try_wqb_rope_prequant(q, b.wq_b.ptr, r, rk.q, cs, M)
+                 : dsv41_q6k5k_int8::try_wqb_rope_prequant(q, b.wq_b.ptr, r, rk.q, cs, M, dense_v2_)))
+            throw std::logic_error("DeepSeek41: validated INT8 wq_b declined");
+        return true;
 #endif
     }
     // sh_gate / sh_up into rk.sh_g / rk.sh_u; the int8 rows take rk.sh_a, which the SwiGLU then overwrites.
@@ -5650,7 +5686,8 @@ private:
                                           use ? rk.cand : nullptr, use ? last_k_blk : 0, pick ? rk.cand : nullptr,
                                           k_blk_out, topk_rows[size_t(b.il)], ks, rk.sel_scores, rk.sel_cap,
                                           rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks,
-                                          fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_);
+                                          fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_, 7u,
+                                          topk_dpas_batch_);
         if (ks < 0 || ks > kTopKRows || k_blk_out < 0 || k_blk_out > kCandTopKBlocks)
             throw std::runtime_error("DeepSeek41: lightning selection returned an invalid width at block " +
                                      std::to_string(b.il));
@@ -5938,11 +5975,15 @@ private:
         auto* qr_sx_out = (qb_q5k && !qb_v6_only) ? rk.q5k_sx : nullptr;
         // Wave-22E: a DDTree verify passes the node positions (pos0 + depth[m]) to the fused RoPE kernels.
         const int32_t* tree_pos = (verify_tree_active_ || wide_step_active_) ? rk.tree_pos_dev : nullptr;
-        const bool qkv_fused = qkv_norm_rope_fuse_ && kv_done &&
+        const bool qa_i8_rope = qkv_norm_rope_fuse_ && kv_done &&
+            try_qa_norm_i8_wqb(q, b, rk, wqb_fast_m32 || (wqb_q8p_pf_rope && !use_bal_m16_chunks(M)), pos0, M, tree_pos);
+        const bool qkv_fused = qa_i8_rope || (qkv_norm_rope_fuse_ && kv_done &&
             dsv41_attn::detail::valid_qkv_norm_rope_io(
                 rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio, rms_eps, qr_hf_out, qr_sx_out,
-                tree_pos);
-        if (qkv_fused) {
+                tree_pos));
+        if (qa_i8_rope) {
+            // qr, the rotated kv and the rotated q are done.
+        } else if (qkv_fused) {
             dsv41_attn::launch_dsv41_qa_kv_norm_rope(
                 q, rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio, rms_eps, qr_hf_out, qr_sx_out,
                 tree_pos);
@@ -6041,10 +6082,10 @@ private:
             return true;
 #endif
         };
-        const bool fast_m32_rope = wqb_fast_m32 && launch_wqb_fast_m32();
-        const bool q6k_int8_rope = !fast_m32_rope &&
+        const bool fast_m32_rope = !qa_i8_rope && wqb_fast_m32 && launch_wqb_fast_m32();
+        const bool q6k_int8_rope = !qa_i8_rope && !fast_m32_rope &&
             try_wqb_rope_q6k_int8(q, b, rk, qb_q6k ? rk.q5k_hf : nullptr, pos0, M, tree_pos);
-        const bool m16_rope = !fast_m32_rope && !q6k_int8_rope && ((bal_m16 &&
+        const bool m16_rope = !qa_i8_rope && !fast_m32_rope && !q6k_int8_rope && ((bal_m16 &&
             (m16::try_launch_q8p_wqb_rope_m16(
                  q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos) ||
              m16::try_launch_q6k_xmx_wqb_rope_m16(
@@ -6052,7 +6093,7 @@ private:
             (use_bal_m16_chunks(M) &&
              ((b.wq_b.type == GGML_Q8_0_P && wqb_rope_chunks(true)) ||
               (b.wq_b.type == GGML_Q6_K && (wqb_q6k_m32() || wqb_rope_chunks(false))))));
-        if (fast_m32_rope || q6k_int8_rope || m16_rope || bal_wqb_q6k_xmx_rope || bal_wqb_q8p_dec_rope) {
+        if (qa_i8_rope || fast_m32_rope || q6k_int8_rope || m16_rope || bal_wqb_q6k_xmx_rope || bal_wqb_q8p_dec_rope) {
             // Fused wq_b + RoPE already wrote rotated rk.q.
         } else if (wqb_rope_eligible) {
             // rk.cat is idle until project_attn_out and holds the [M, 64] RoPE table.
@@ -9029,6 +9070,9 @@ public:
         if (dense_int8 && woa_fuse_) k.quality_mode |= (1 << 10);
         if (dense_int8 && dense_v2_) k.quality_mode |= (1 << 11);
         if (dense_int8 && woab_v2_) k.quality_mode |= (1 << 14);
+        // Wave-28X: bits 15 and 16.
+        if (balanced_mode_ && balanced_topk_dpas_ && topk_dpas_batch_) k.quality_mode |= (1 << 15);
+        if (dense_int8 && qkv_norm_rope_fuse_ && qa_norm_i8_fuse_) k.quality_mode |= (1 << 16);
         if (k.has_mtp && moe_v2_ && moe_v3_) k.quality_mode |= (1 << 12);
         if (k.has_mtp && moe_v2_ && moe_v3_ && moe_v4_) k.quality_mode |= (1 << 13);
         return k;

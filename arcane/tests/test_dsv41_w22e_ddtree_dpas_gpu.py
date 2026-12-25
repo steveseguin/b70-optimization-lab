@@ -21,7 +21,7 @@ FLAGS = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", *include_flags(),
 SYCL = ["-fsycl", "-Wno-overriding-option", "-fp-model=precise", "-ffp-contract=off",
         "-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt"]
 AOT = ["-fsycl-targets=spir64_gen", "-Wno-unused-command-line-argument", "-Xs", "-device bmg-g31"]
-EXPECTED_SPMD = ("Dsv41QkvNormRopeFuseKernelILb1EE", "RopeCsTableKernelILb1EE")
+EXPECTED_SPMD = ("Dsv41QkvNormRopeFuseKernelILb1ELb0EE", "RopeCsTableKernelILb1EE")
 EXPECTED_ESIMD = ("StageTreeWindowEsimdKernel", "GroupedMlaTreeDpasKernel", "MlaSplitKTreePartialKernel",
                   "MlaSplitKTreeMergeKernel")
 FAULTS = re.compile(r"Fault response|CAT error|engine reset|exec queue reset|GPU HANG|(?:dev)?coredump(?! has been deleted)|"
