@@ -374,13 +374,22 @@ class DaemonController:
                 "recent": list(self.recent_requests),
             }
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, telemetry: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         with self.lock:
             self._prune_dead_locked()
             slots_list = [self._slot_dict(s) for s in self.slots.values()]
+            owners = {card: slot.name for slot in self.slots.values()
+                      for card in slot.handle.plan.reserved_cards}
             active = self._slot_dict(self.slots[self.primary_slot]) if (self.primary_slot and self.primary_slot in self.slots) else None
 
         doc = report_to_dict(run_doctor())
+        # Native workers can own a slot without holding a legacy card lock.
+        # Apply the same slot snapshot to both /admin/status and /admin/stats.
+        gpus = doc["gpus"] if telemetry is None else telemetry
+        for gpu in gpus:
+            if gpu["index"] in owners:
+                gpu["busy"] = True
+                gpu["owner"] = gpu.get("owner") or owners[gpu["index"]]
         return {
             "status": "ok",
             "daemon": {
@@ -395,8 +404,8 @@ class DaemonController:
             "metrics": self.metrics_snapshot(),
             "hardware": {
                 "b70_count": doc["b70_count"],
-                "free_b70_cards": doc["free_b70_cards"],
-                "gpus": doc["gpus"],
+                "free_b70_cards": [c for c in doc["free_b70_cards"] if c not in owners],
+                "gpus": gpus,
                 "sycl_ok": doc["sycl_runtime"]["ok"],
             },
         }
@@ -407,8 +416,7 @@ class DaemonController:
         gpus, nxt = sample_gpus_with_telemetry(prev)
         with self.metrics_lock:
             self._prev_gpu_energy = nxt
-        st = self.status()
-        st["hardware"]["gpus"] = gpus
+        st = self.status(telemetry=gpus)
         st["timestamp"] = time.time()
         return st
 

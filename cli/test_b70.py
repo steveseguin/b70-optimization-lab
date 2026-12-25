@@ -932,6 +932,31 @@ class TestConfigAndTop(unittest.TestCase):
                 self.assertEqual(main.main(["serve", "--port", "8020"]), 0)
                 self.assertEqual(run.call_args.kwargs["port"], 8020)
 
+    def test_daemon_reports_native_slot_and_vision_helper_without_lock_files(self):
+        ctrl = daemon.DaemonController("127.0.0.1", 8001)
+        handle = mock.Mock(alive=True)
+        handle.plan.reserved_cards = {0, 1}
+        ctrl.slots["qwen"] = daemon.ManagedSlot("qwen", handle)
+
+        def rows():
+            return [dict(index=i, busy=i == 2, owner="external" if i == 2 else "") for i in range(4)]
+
+        def report(_):
+            return dict(gpus=rows(), b70_count=4, free_b70_cards=[0, 1, 3], sycl_runtime={"ok": True})
+
+        with (mock.patch.object(ctrl, "_slot_dict", return_value={"slot": "qwen"}),
+              mock.patch.object(daemon, "run_doctor"),
+              mock.patch.object(daemon, "report_to_dict", side_effect=report),
+              mock.patch.object(daemon, "sample_gpus_with_telemetry", side_effect=lambda _: (rows(), {})),
+              mock.patch.object(daemon, "stop_worker")):
+            for snapshot in (ctrl.status(), ctrl.live_stats()):
+                hw = snapshot["hardware"]
+                self.assertEqual(hw["free_b70_cards"], [3])
+                self.assertEqual([g["busy"] for g in hw["gpus"]], [True, True, True, False])
+                self.assertEqual([g["owner"] for g in hw["gpus"]], ["qwen", "qwen", "external", ""])
+            handle.alive = False
+            self.assertEqual(ctrl.live_stats()["hardware"]["free_b70_cards"], [0, 1, 3])
+
     def test_render_top_frame_without_daemon(self):
         frame = main._render_top_frame(
             None,
