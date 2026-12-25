@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
@@ -494,6 +495,155 @@ struct TeamKernel : Props {
     }
 };
 
+// Wave-29D (B70_DSV41_TEAM_PIPE_FAST): the sums of TeamKernel in the same order, so equal bits, with 32 rows x 32 columns per
+// thread instead of 32 x 16: a DPAS then needs 256 B of loads, not 384 B. The registers are full: X comes 32 K at a time and
+// two DPAS are in flight. Half as many threads, so it only wins where TeamKernel leaves its threads idle or waiting on loads.
+// On a B70 that is 129 .. 256 rows for wo_b and the shared experts, and most widths of wo_a, whose FP16 rows are whole cache
+// lines here and need no exchange. Lost against TeamKernel: DPAS before their FMAs at 16 columns (0.95-1.03x), 64 rows x 16
+// columns, X through SLM, two buffers with a full barrier, wider or lower groups, weight and activation prefetch.
+//
+// F reads the weights: plane(args, column), and unit(plane, K, column, k, put) with put(block & 3, w, d) for every 32-K
+// block of the F::UK K x 16 columns at k.
+struct Q8Tiles {
+    static constexpr int UK = 64;
+    template <class T>
+    ESIMD_INLINE static Plane<T> plane(const Args<T>& a, int col) SYCL_ESIMD_FUNCTION { return dsv41_q8p_int8::plane(a, col); }
+    template <class T, class P>
+    ESIMD_INLINE static void unit(const Plane<T>& p, int, int n, int k, P&& put) SYCL_ESIMD_FUNCTION {
+        es::simd<float, 32> d = load_d2(p, k / 64, n);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            es::simd<uint32_t, 128> w = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(p.w, p.ww, p.nh, p.ww, k / 4 + h * 8, n);
+            es::simd<int8_t, 512> b = w.template bit_cast_view<int8_t>();
+            put((k / 32 + h) & 3, b, es::simd<float, 16>(d.template select<16, 1>(h * 16)));
+        }
+    }
+};
+template <class F, int WM, int WN, int KC, class T>
+struct WideTileKernel : Props {
+    static constexpr bool HALF = !std::is_same_v<T, float>;
+    static constexpr int kWM = WM, kWN = WN, WG = WM * WN, ROWS = 32 * WM, COLS = 32 * WN, MT = 4, NT = 2, NB = 3;
+    static constexpr int CT = NT * WN, KB = KC / 32, UNITS = CT * (KC / F::UK);
+    static constexpr uint32_t DOFF = CT * KB * 512, BUF = DOFF + CT * KB * 64, SLM = NB * BUF;
+    static_assert(KC >= 128 && KC % 128 == 0 && KC <= 256 && F::UK % 32 == 0 && KC % F::UK == 0 && WG <= 64 && SLM <= 64 * 1024);
+    Args<T> a;
+
+    ESIMD_INLINE void stage(const Plane<T>& p, int t, int b, uint32_t buf) const SYCL_ESIMD_FUNCTION {
+        constexpr auto al = es::properties{es::alignment<64>};
+        #pragma unroll 1
+        for (int u = (t + b * UNITS) % WG; u < UNITS; u += WG) {
+            const int c = u % CT, k = b * KC + u / CT * F::UK;
+            F::unit(p, a.K, p.n0 + c * 16, k, [&](int i, es::simd<int8_t, 512>& w, const es::simd<float, 16>& d) SYCL_ESIMD_FUNCTION {
+                const uint32_t o = uint32_t(((k / 32) % KB / 4 * 4 + i) * CT + c);
+                es::slm_block_store<int8_t, 256>(buf + o * 512u, w.template select<256, 1>(0), al);
+                es::slm_block_store<int8_t, 256>(buf + o * 512u + 256u, w.template select<256, 1>(256), al);
+                es::slm_block_store<float, 16>(buf + DOFF + o * 64u, d, al);
+            });
+        }
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>();
+        constexpr auto al = es::properties{es::alignment<64>};
+        const int lm = int(it.get_local_id(0)), ln = int(it.get_local_id(1)), t = lm * WN + ln, M = a.M;
+        const int m0 = int(it.get_group(0)) * ROWS + lm * 32;
+        const Plane<T> p = F::plane(a, int(it.get_group(1)) * COLS);
+        const int n0 = p.n0 + ln * 32;
+        const bool live = m0 < M;   // the others still stage and meet every barrier
+
+        es::simd<float, 128> acc[NT][MT];
+        es::simd<float, 16> dsum[NT];
+        #pragma unroll
+        for (int c = 0; c < NT; ++c) {
+            dsum[c] = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) acc[c][i] = 0.0f;
+        }
+        const es::simd<int32_t, 128> bias = kBias;
+
+        const int blocks = a.K / KC;
+        stage(p, t, 0, 0u);
+        es::barrier();
+        #pragma unroll 1
+        for (int b = 0; b < blocks; ++b) {
+            // The buffers and the split barrier of TeamKernel.
+            if (b + 1 < blocks) stage(p, t, b + 1, uint32_t((b + 1) % NB) * BUF);
+            es::fence<es::memory_kind::local, es::fence_flush_op::none, es::fence_scope::group>();
+            esx::split_barrier<esx::split_barrier_action::signal>();
+            const uint32_t buf = uint32_t(b % NB) * BUF;
+            if (live) {
+                #pragma unroll 1
+                for (int j = 0; j < KB; j += 2) {
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        es::simd<uint32_t, 256> x = esx::lsc_load_2d<uint32_t, 8, 32, 1, false, false>(   // rows from M on read as zero
+                            p.x, p.xw, p.mh, p.xp, (b * KC + (j + h) * 32) / 4, m0);
+                        #pragma unroll
+                        for (int c = 0; c < NT; ++c) {
+                            const uint32_t i = uint32_t((j + h) * CT + ln * NT + c);
+                            es::simd<int8_t, 512> w;
+                            w.template select<256, 1>(0)   = es::slm_block_load<int8_t, 256>(buf + i * 512u, al);
+                            w.template select<256, 1>(256) = es::slm_block_load<int8_t, 256>(buf + i * 512u + 256u, al);
+                            es::simd<float, 16> d = es::slm_block_load<float, 16>(buf + DOFF + i * 64u, al);
+                            if (h) d = -d;
+                            dsum[c] += d;
+                            #pragma unroll
+                            for (int mi = 0; mi < MT; mi += 2) {
+                                es::simd<int32_t, 128> s[2];
+                                #pragma unroll
+                                for (int e = 0; e < 2; ++e)
+                                    s[e] = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                        bias, w, es::simd<int8_t, 256>(x.template bit_cast_view<int8_t>().template select<256, 1>((mi + e) * 256)));
+                                #pragma unroll
+                                for (int e = 0; e < 2; ++e) {
+                                    auto f = s[e].template bit_cast_view<float>();
+                                    #pragma unroll
+                                    for (int r = 0; r < 8; ++r)
+                                        acc[c][mi + e].template select<16, 1>(r * 16) = esx::fma<float, 16>(
+                                            f.template select<16, 1>(r * 16), d, acc[c][mi + e].template select<16, 1>(r * 16));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            esx::split_barrier<esx::split_barrier_action::wait>();
+        }
+        if (!live) return;
+        const es::simd<float, 32> s = es::block_load<float, 32>(p.scale + m0, al);
+        const es::simd<float, 16> neg = -sycl::bit_cast<float>(kBias);
+        #pragma unroll
+        for (int mi = 0; mi < MT; ++mi) {
+            const int m = m0 + mi * 8;
+            es::simd<T, HALF ? 256 : 8> v;
+            #pragma unroll
+            for (int c = 0; c < NT; ++c) {
+                auto& y = acc[c][mi];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    y.template select<16, 1>(r * 16) =
+                        esx::fma<float, 16>(dsum[c], neg, y.template select<16, 1>(r * 16)) * float(s[mi * 8 + r]);
+                if constexpr (HALF) {
+                    es::simd<hf, 128> z = to_half<128>(y);
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) v.template select<16, 1>(r * 32 + c * 16) = z.template select<16, 1>(r * 16);
+                } else store_tile<T, 16>(p, M, m, n0 + c * 16, y);
+            }
+            if constexpr (HALF) store_tile<hf, 32>(p, M, m, n0, v);
+        }
+    }
+};
+
+// B70_DSV41_TEAM_PIPE_FAST: WideTileKernel where it was measured faster. Only the string "0" turns it off. Writable in code, so
+// that tests can compare both.
+inline bool& team_pipe() noexcept {
+    static bool on = [] {
+        const char* e = std::getenv("B70_DSV41_TEAM_PIPE_FAST");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
 // Few rows. A work-group owns 32 rows x 16 WN columns; WK threads per 16 columns split K in pairs of blocks, read their
 // own weights, and add up through SLM.
 template <int WK, int WN, class T, bool ROPE = false, bool CAT = false>
@@ -643,9 +793,22 @@ inline constexpr int kOLora = 1024, kOIn = 4096, kOGroups = 8;
 inline bool rows_ok(int M) noexcept { return M >= kMinRows && M <= (1 << 20); }
 // 17..32 rows tie the FP16 kernel (0.98-1.05x) and 64 rows lose (0.88x).
 inline bool wo_a_wins(int M) noexcept { return rows_ok(M) && ((M > 32 && M < 64) || M >= 96); }
+inline constexpr bool wo_a_tile_wins(int M) noexcept { return M > 32 && (M <= 192 || M > 256); }   // 1.03-1.18x; 0.96-1.01x between
+
+// Where WideTileKernel replaces TeamKernel for wo_b and gate / up of the shared experts, all formats. Card 4, cold DRAM, with the
+// quantization: 1.05-1.19x here, 0.62-0.96x at every other width.
+inline constexpr bool wide_tile_wins(int M) noexcept { return M > 128 && M <= 256; }
+template <class F>
+inline bool try_wide_tile(sycl::queue& q, const Args<float>& a) {
+    if (!team_pipe() || !wide_tile_wins(a.M)) return false;
+    submit<WideTileKernel<F, 8, 1, 128, float>>(q, a);
+    return true;
+}
 
 template <bool ROPE>
 inline void gemm(sycl::queue& q, const Args<float>& a) {
+    if constexpr (!ROPE)
+        if (try_wide_tile<Q8Tiles>(q, a)) return;
     if (a.M <= 32) submit<SplitKernel<4, 1, float, ROPE>>(q, a);
     else if (a.M <= 128) submit<TeamKernel<4, 2, float, ROPE>>(q, a);
     else if (a.M <= 256) submit<TeamKernel<8, 2, float, ROPE>>(q, a);
@@ -686,7 +849,11 @@ inline bool io_ok(const sycl::queue& q, const Span (&s)[C], size_t out) {
     const Rows r = rows_at(scratch, M, kOIn, kOGroups);
     launch_quant(q, FromRows<hf>{x}, r, M, kOIn, kOGroups);
     const Args<hf> a{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kOLora, 0, kOIn, M, kOGroups, 0u};
-    if (M <= 256) submit<TeamKernel<8, 2, hf>>(q, a);
+    if (team_pipe() && wo_a_tile_wins(M)) {
+        if (M <= 128) submit<WideTileKernel<Q8Tiles, 4, 2, 128, hf>>(q, a);
+        else if (M <= 256) submit<WideTileKernel<Q8Tiles, 8, 2, 128, hf>>(q, a);
+        else submit<WideTileKernel<Q8Tiles, 16, 2, 128, hf>>(q, a);
+    } else if (M <= 256) submit<TeamKernel<8, 2, hf>>(q, a);
     else submit<TeamKernel<16, 2, hf>>(q, a);
     return true;
 }

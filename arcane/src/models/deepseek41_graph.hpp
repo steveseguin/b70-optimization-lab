@@ -4247,7 +4247,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
-                     "commit_kv_dpas_fast=%d hc_entry_fast=%d\n",
+                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4320,7 +4320,12 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(hc_qkv_i8_fuse_ && use_hc_fast(17) && (use_q8p_int8(17) || use_q6k5k_int8(17))),
                      int(mirror_wide_fast_), int(q8p_wk_v2_ && use_q8p_int8(17)),
                      int(use_mla_fast() && mla_direct_ && mla_wide_h64_ && mla_fuse_ring_),
-                     int(use_commit_kv_fast()), int(use_hc_entry_fast(17)));
+                     int(use_commit_kv_fast()), int(use_hc_entry_fast(17)),
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+                     int(dsv41_q8p_int8::team_pipe() && (use_q8p_int8(129) || use_q6k5k_int8(129))));
+#else
+                     0);
+#endif
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 

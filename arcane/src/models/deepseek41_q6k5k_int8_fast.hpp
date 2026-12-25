@@ -343,6 +343,21 @@ struct TeamKernel : Props {
     }
 };
 
+// The weights of i8::WideTileKernel, folded 64 K at a time as in TeamKernel.
+template <class Q>
+struct FoldTiles {
+    static constexpr int UK = 64;
+    template <class T>
+    ESIMD_INLINE static Plane<T> plane(const Args<T>& a, int col) SYCL_ESIMD_FUNCTION { return dsv41_q6k5k_int8::plane<Q>(a, col); }
+    template <class T, class P>
+    ESIMD_INLINE static void unit(const Plane<T>& p, int K, int n, int k, P&& put) SYCL_ESIMD_FUNCTION {
+        const uint32_t* const tile = tile_at<Q>(p, K, n, k);
+        const auto f = [&](int b, es::simd<int8_t, 512>& w, const es::simd<float, 16>& d) SYCL_ESIMD_FUNCTION { put(b & 3, w, d); };
+        if constexpr (Q::UNIT == UK) Q::unit(tile, k % 256 / UK, f);
+        else Q::half_unit(tile, k % 256 / Q::UNIT, k % Q::UNIT / UK, f);
+    }
+};
+
 // Few rows: i8::SplitKernel with folded tiles. A work-group owns 32 rows x 16 WN columns; WK threads per 16 columns split K
 // in units of Q::UNIT, read and fold their own weights, and add up through SLM.
 template <class Q, int WK, int WN, class T, bool ROPE = false, bool CAT = false>
@@ -510,10 +525,14 @@ inline void gemm(sycl::queue& q, const Args<float>& a) {
     else submit_team<Q, 16, 2, float, ROPE>(q, a);
 }
 
+inline constexpr bool wo_a_tile_wins(int M) noexcept { return M > 128 && (M <= 224 || M > 256); }   // 1.03-1.10x, 0.96-0.97x below
 // v2: no idle threads at 33..128 rows, 1.36 / 1.31 / 1.14x at 33 / 48 / 64 and 1.07 / 1.11x at 96 / 128.
 inline void wo_a_q6k_gemm(sycl::queue& q, const uint8_t* W, const Rows& r, hf* y, int M, bool v2) {
     const Args<hf> a{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kOLora, 0, kOIn, M, kOGroups, 0u};
-    if (M <= 32) i8::submit<SplitKernel<Q6, 4, 2, hf>>(q, a);
+    if (i8::team_pipe() && wo_a_tile_wins(M)) {
+        if (M <= 224) i8::submit<i8::WideTileKernel<FoldTiles<Q6>, 8, 2, 128, hf>>(q, a);
+        else i8::submit<i8::WideTileKernel<FoldTiles<Q6>, 16, 2, 128, hf>>(q, a);
+    } else if (M <= 32) i8::submit<SplitKernel<Q6, 4, 2, hf>>(q, a);
     else if (v2 && M <= 64) i8::submit<SplitKernel<Q6, 2, 2, hf>>(q, a);
     else if (v2 && M <= 128) submit_team<Q6, 4, 2, hf>(q, a);
     else if (M <= 256) submit_team<Q6, 8, 2, hf>(q, a);
@@ -555,6 +574,7 @@ template <class X>
     launch_quant(q, FromRows<hf>{x}, r, M, kOCat);
     const Args<float> a{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kEmbd, 0, kOCat, M, 1, 0u};
     if (v2 && M > 32 && M <= 64) i8::submit<SplitKernel<Q6, 3, 1, float>>(q, a);   // 1.04-1.17x
+    else if (i8::try_wide_tile<FoldTiles<Q6>>(q, a)) {}
     else gemm<Q6, false>(q, a);
     return true;
 }
@@ -694,6 +714,7 @@ inline constexpr size_t kEngramRawBytes = size_t(kEngramK) / 128 * i8::FromMxfp8
     const Args<float> a{Wg, Wu, r.x, r.scale, g, u, nullptr, kFf, kFf, kEmbd, M, 1, 0u};
     if (v2 && M <= 32) i8::submit<SplitKernel<Q5, 7, 1, float>>(q, a);        // 1.08-1.09x
     else if (v2 && M <= 64) i8::submit<SplitKernel<Q5, 3, 1, float>>(q, a);   // 1.15-1.23x
+    else if (i8::try_wide_tile<FoldTiles<Q5>>(q, a)) {}
     else gemm<Q5, false>(q, a);
     return true;
 }
