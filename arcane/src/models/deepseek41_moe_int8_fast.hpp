@@ -769,6 +769,17 @@ struct DownKernel : Props {
 // ---------------------------------------------------------------------------------------------------------------------
 inline constexpr int kGroups = 128;   // 16-thread groups that a B70 holds at once; any other number is only slower
 inline constexpr int kGuParts = 4, kDnParts = 2;
+// Wave-29G (Options::v5, B70_DSV41_MOE_V5): the fused IQ2_S gate / up without a K split (GateUpWideKernel) at 129 .. 300 rows. Cold-DRAM
+// ABBA, mean of 8 routings per width: 1.04x .. 1.10x for the pass, 1.025x .. 1.068x for a rank with its down. The sums add up K in
+// another order (other last bits), so the choice depends on the format and the rows of the call only, never on the plan of a rank.
+// Missed the 1.02x gate or lost: IQ2_XXS gate / up in 2 parts there (1.02x .. 1.04x for the pass, 1.01x .. 1.03x for a rank); IQ1_S
+// split above 128 rows (0.98x .. 1.03x); 5 parts in groups of 20 threads (0.96x .. 1.01x); IQ2_S unsplit at 65 .. 128 rows (0.98x at
+// 96); every down with 3 parts in groups of 15 (0.95x .. 1.03x, good only at some tile counts), 4 parts (0.91x .. 0.99x), 6 parts in
+// groups of 12 (0.93x .. 1.02x) or unsplit above 128 rows (0.97x .. 1.02x).
+inline constexpr int kMinRowsV5 = 129, kMaxRowsV5 = 300;
+constexpr bool unsplit_wins(uint32_t gu_type, int M) noexcept { return gu_type == GGML_IQ2_S && M >= kMinRowsV5 && M <= kMaxRowsV5; }
+static_assert(unsplit_wins(GGML_IQ2_S, 129) && unsplit_wins(GGML_IQ2_S, 300) && !unsplit_wins(GGML_IQ2_S, 128) &&
+              !unsplit_wins(GGML_IQ2_S, 301) && !unsplit_wins(GGML_IQ2_XXS, 194) && !unsplit_wins(GGML_IQ1_S, 194));
 template <uint32_t WT, int P>
 inline constexpr uint32_t kSplitSlm = kSlm<WT> + kWG / P * (P - 1) * 1024;
 
@@ -1069,8 +1080,10 @@ ESIMD_INLINE void wide_units(sycl::nd_item<1> it, const uint32_t* lut, const Met
 
 // Gate, up, SwiGLU and the 8-bit rows of the down pass; ws.d_act_hf is not written. It adds up K in the order of GateUpKernel.
 // TOK (Wave-29F): rows are the token rows of ExportKernel and m.row the tokens, for plans without tiles of 16 rows.
+// IQ2_S (Wave-29G) stands in for GateUpSplitKernel: no tiles of 16 rows either, and its NaN rules.
 template <uint32_t WT, bool TOK = false>
 struct GateUpWideKernel : Props {
+    static constexpr bool TALL = !TOK && WT != GGML_IQ2_S, CLAMP = TOK && WT == GGML_IQ1_S;
     const uint32_t *w_gate, *w_up;
     const uint8_t* rows;
     const uint32_t* lut;
@@ -1095,12 +1108,12 @@ struct GateUpWideKernel : Props {
             const uint32_t* const t[2] = {w_gate + off + b * dw, w_up + off + b * dw};
             block<WT, RC, TOK ? RC : ST, true>(t, in, b, acc);
         }
-        quant_act<RC, ST, TOK>(acc, tile_rows<ST>(act_rows + tile_offset(m, u, kFF), kFF), tile, std::min(m.cnt[u], RC), limit,
+        quant_act<RC, ST, CLAMP>(acc, tile_rows<ST>(act_rows + tile_offset(m, u, kFF), kFF), tile, std::min(m.cnt[u], RC), limit,
                                kSlm<WT> + uint32_t(tile % kWG / 2) * 512u);
     }
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         es::slm_init<kSlm<WT> + kWG / 2 * 512>();
-        wide_units<WT, !TOK>(it, lut, m, n, kFF / 16, [&]<int RC, int ST>(int u, int tile) SYCL_ESIMD_FUNCTION { run<RC, ST>(u, tile); });
+        wide_units<WT, TALL>(it, lut, m, n, kFF / 16, [&]<int RC, int ST>(int u, int tile) SYCL_ESIMD_FUNCTION { run<RC, ST>(u, tile); });
     }
 };
 
@@ -1250,6 +1263,7 @@ struct Options {
     bool v2 = true;               // Wave-28L kernels and gates; false: Wave-28F
     bool v3 = true;               // Wave-28N on top of v2
     bool v4 = true;               // Wave-28R on top of v3
+    bool v5 = true;               // Wave-29G on top of v4: unsplit_wins
     bool allow_gate_up = true;    // false keeps that pass FP16
     bool allow_down = true;
     bool tok300 = true;           // Wave-29F: token rows up to 300 rows for every gate / up format; false: 128 for IQ1_S and IQ2_S
@@ -1349,6 +1363,7 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
     const auto dwords = [](const uint8_t* w) { return reinterpret_cast<const uint32_t*>(w); };
     const bool wide = v3 && gu8 && dn8 && wide_wins(gu_type, p);
     const bool fuse = v4 && gu8 && dn8 && fuse_wins(gu_type, p);   // never with an FP16 down, which reads ws.d_act_hf
+    const bool unsplit = opt.v5 && fuse && unsplit_wins(gu_type, p.M);
     // IQ1_S above 128 rows runs GateUpKernel, and the split kernel adds up K in another order: other bits.
     const bool tok_wide = tr && !fuse;
     if (gu8) {
@@ -1361,13 +1376,17 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
                     return;
                 }
             }
-            if (tr) {
-                ::b70::prof_emit(q.parallel_for(split_range(n, kFF / 16, kGuParts),
-                                                GateUpSplitKernel<WT, true, true>{{}, dwords(w_gate), dwords(w_up), opt.tok_rows,
-                                                                                  kIs1<WT> ? ws.d_packed2b : ws.lut_for<WT>(), tok,
-                                                                                  act_rows, limit, n}));
-                return;
-            }
+            const auto fused = [&]<bool TOK>(const uint8_t* rows, const Meta& m) {
+                const uint32_t* lut = kIs1<WT> ? ws.d_packed2b : ws.lut_for<WT>();
+                const auto run = [&]<class K>(int parts) {
+                    ::b70::prof_emit(q.parallel_for(split_range(n, kFF / 16, parts),
+                                                    K{{}, dwords(w_gate), dwords(w_up), rows, lut, m, act_rows, limit, n}));
+                };
+                if constexpr (WT == GGML_IQ2_S)
+                    if (unsplit) return run.template operator()<GateUpWideKernel<WT, TOK>>(1);
+                run.template operator()<GateUpSplitKernel<WT, true, TOK>>(kGuParts);
+            };
+            if (tr) return fused.template operator()<true>(opt.tok_rows, tok);
             if (x_hf) ::b70::prof_emit(q.parallel_for(range(kE / 256, 1), QuantKernel<hf, kIs1<WT>>{{}, x_hf, x_rows, tok, kE}));
             else ::b70::prof_emit(q.parallel_for(range(kE / 256, 1), QuantKernel<float, kIs1<WT>>{{}, x, x_rows, tok, kE}));
             const uint32_t* lut = kIs1<WT> ? ws.d_packed2b : ws.lut_for<WT>();
@@ -1379,12 +1398,7 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
                     return;
                 }
             }
-            if (fuse) {
-                ::b70::prof_emit(q.parallel_for(split_range(n, kFF / 16, kGuParts),
-                                                GateUpSplitKernel<WT, true>{{}, dwords(w_gate), dwords(w_up), x_rows, lut, slot,
-                                                                            act_rows, limit, n}));
-                return;
-            }
+            if (fuse) return fused.template operator()<false>(x_rows, slot);
             if (v2 && split_wins(WT, p))
                 ::b70::prof_emit(q.parallel_for(split_range(n, kFF / 16, kGuParts),
                                                 GateUpSplitKernel<WT>{{}, dwords(w_gate), dwords(w_up), x_rows, lut, slot,

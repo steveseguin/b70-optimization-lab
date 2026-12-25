@@ -1596,6 +1596,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool mla_fuse_ring_ = env_flag("B70_DSV41_MLA_FUSE_RING", true);
     // Wave-29E: single FP16 P (drop p_lo) in both H64 MLA kernels; Balanced/Speed only, HostCacheKey bit 20.
     bool mla_single_p_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_MLA_SINGLE_P");
+    // Wave-29G: single FP16 Q in the same kernels, only on top of mla_single_p_; Balanced/Speed only, HostCacheKey bit 21.
+    bool mla_single_q_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_MLA_SINGLE_Q");
     // Wave-29B: other K splits of the 17..32-row Q8_0_P kernels. False while the header keeps none.
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
     bool q8p_wk_v2_ = dsv41_q8p_int8::kWkV2 && env_flag("B70_DSV41_Q8P_WK_V2", true);
@@ -1675,6 +1677,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool moe_v4_ = env_flag("B70_DSV41_MOE_V4", true);   // Wave-28R, on top of moe_v3_: fused all-format gate/up, IQ2_XS down to 300 rows
     // Wave-29F: IQ1_S / IQ2_S ranks also read the 8-bit token rows of the block's owner at 129 .. 300 rows; equal bits.
     bool tok_rows_300_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_TOK_ROWS_300");
+    // Wave-29G: the fused IQ2_S gate / up without a K split at 129 .. 300 rows; Balanced/Speed only, HostCacheKey bit 22.
+    bool moe_v5_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_MOE_V5");
     // Wave-28E: the Q6_K attention and Q5_K sh_gate / sh_up projections likewise (deepseek41_q6k5k_int8_fast.hpp).
     bool q6k5k_int8_xmx_ = env_flag("B70_DSV41_Q6K5K_INT8_XMX", true);
     // Wave-28M, both within the two INT8 switches above (M >= 17). WOA_FUSE: in wide steps the MLA writes the
@@ -4259,7 +4263,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
-                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d\n",
+                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4335,12 +4339,14 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(use_commit_kv_fast()), int(use_hc_entry_fast(17)),
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
                      int(dsv41_q8p_int8::team_pipe() && (use_q8p_int8(129) || use_q6k5k_int8(129))),
-                     int(use_mla_fast() && mla_single_p_ && (mla_ragged_h64_ || (mla_direct_ && mla_wide_h64_))),
+                     int(mla_single_p_effective()),
                      int(router_topk_fuse_ && use_f32_fast() && route_topk_fast_),
                      int(tok_rows_300_ && ep_comm && ep_comm->preexport_i8_enabled() && ep_fp16_pull_ && use_moe_int8(129) && moe_v2_ && moe_v3_ && moe_v4_),
-                     int(ep_comm && ep_comm->slotmap192_enabled()));
+                     int(ep_comm && ep_comm->slotmap192_enabled()),
+                     int(mla_single_q_effective()),
+                     int(moe_v5_effective()));
 #else
-                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()));
+                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0);
 #endif
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
@@ -4679,6 +4685,30 @@ private:
                balanced_mla_variant_ == static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM) && !offload_any();
 #endif
     }
+    // Wave-29G audit: shared eligibility predicate for both startup banner and HostCacheKey bits 20/21.
+    bool mla_single_pq_path_ok() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        return false;
+#else
+        const bool wide_ok = wide_attn_batch_ && mla_direct_ && mla_wide_h64_ && woa_fuse_ &&
+                             (q6k5k_int8_xmx_ || (q8p_int8_xmx_ && q8p_mla_pack_ && fast_q8p_prefill_ && balanced_q8p_fp16_prefill_));
+        return mla_fused_q5k_pack_ && (mla_ragged_h64_ || wide_ok);
+#endif
+    }
+    bool mla_single_p_effective() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        return false;
+#else
+        return use_mla_fast() && mla_single_p_ && mla_single_pq_path_ok();
+#endif
+    }
+    bool mla_single_q_effective() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        return false;
+#else
+        return mla_single_p_effective() && mla_single_q_;
+#endif
+    }
     // Wave-28H: rk.streams / rk.cur keep their bits; the next pre / post / comb move by rounding (relL2 about 2e-7).
     // The partial dots go to rk.q, whose last reader is the attention sublayer. False: nothing was submitted.
     bool try_hc_fast(sycl::queue& q, Rank& rk, int M, const float* f, const float* post, const float* comb,
@@ -4745,7 +4775,7 @@ private:
     }
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
     dsv41_moe_int8::Options moe_int8_options() const noexcept {
-        return dsv41_moe_int8::Options{.v2 = moe_v2_, .v3 = moe_v3_, .v4 = moe_v4_, .tok300 = tok_rows_300_};
+        return dsv41_moe_int8::Options{.v2 = moe_v2_, .v3 = moe_v3_, .v4 = moe_v4_, .v5 = moe_v5_, .tok300 = tok_rows_300_};
     }
     // Wave-28Z: the block's owner rounds the routed rows for every rank if some rank can read them.
     bool preexport_moe_i8(const Block& b, int M, const float* x) {
@@ -4769,6 +4799,24 @@ private:
 #else
         return moe_int8_xmx_ && balanced_mode_ && balanced_moe_dpas_ && !offload_any() &&
                M >= dsv41_moe_int8::kMinRows && verify_rows_ == 0 && !verify_tree_active_ && !verify_mode_on();
+#endif
+    }
+    // Wave-29G audit: shared eligibility predicate for startup banner and HostCacheKey bit 22 (matches static cfg + banks).
+    bool moe_v5_effective() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        return false;
+#else
+        if (!moe_int8_xmx_ || !balanced_mode_ || !balanced_moe_dpas_ || offload_any() ||
+            !moe_iq2s_int8_xmx_ || !moe_v2_ || !moe_v3_ || !moe_v4_ || !moe_v5_ ||
+            max_chunk < dsv41_moe_int8::kMinRowsV5)
+            return false;
+        const int probe_m = dsv41_moe_int8::kMinRowsV5;
+        for (const auto& layer : experts)
+            for (const ExpertBank& e : layer)
+                if (e.gate.n_experts > 0 && dsv41_moe_int8::unsplit_wins(e.gate.type, probe_m) &&
+                    dsv41_moe_int8::down_wins(e.down.type, probe_m, moe_iq2s_int8_xmx_, true, true, true))
+                    return true;
+        return false;
 #endif
     }
     // cat_hf [M, kOCat] is the front half of the FP32 cat; the int8 rows go behind it.
@@ -6456,7 +6504,7 @@ private:
                 woa_int8 = can_fuse_woa_int8(q, b, rk, M) &&
                            dsv41_mla_fast::try_attend_wide_woa_int8(q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio,
                                                                     rk.win_scratch, rk.attn, mla_direct_, mla_wide_h64_,
-                                                                    mla_fuse_ring_, mla_single_p_);
+                                                                    mla_fuse_ring_, mla_single_p_, mla_single_q_);
 #endif
                 if (woa_int8) {
                     batched = true;
@@ -6527,7 +6575,8 @@ private:
             fast_done = mla_packed && use_mla_fast() && verify_rows_ == 0 && !verify_mode_on() &&
                         dsv41_mla_fast::try_attend_and_update_window(
                             q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M,
-                            b.ratio, rk.win_scratch, packed_hf, packed_sx, 0, mla_ragged_h64_, mla_single_p_);
+                            b.ratio, rk.win_scratch, packed_hf, packed_sx, 0, mla_ragged_h64_, mla_single_p_,
+                            mla_single_q_);
 #endif
             const bool qtile_done = !fast_done && mla_packed && mla_qtile_ && !mla_h64_split_ &&
                                     (M == 256 || M == 512) && verify_rows_ == 0 &&
@@ -9428,13 +9477,16 @@ public:
         if (balanced_mode_ && hc_entry_fast_ && hc_fast_ && fast_hc_ && hc_dpas_mix_ && hc_fuse_post_collapse_ && !offload_any())
             k.quality_mode |= (1 << 19);
         // Wave-29E: bit 20, single-FP16 P in RaggedH64Kernel / WideDirectH64Kernel (router_topk_fuse is 0-ULP).
-        if (balanced_mode_ && balanced_mla_dpas_ && !mla_h64_split_ &&
-            balanced_mla_variant_ == static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM) && !offload_any() &&
-            mla_fast_ && mla_single_p_ && (mla_ragged_h64_ || (mla_direct_ && mla_wide_h64_)))
+        if (mla_single_p_effective()) {
             k.quality_mode |= (1 << 20);
+            // Wave-29G: bit 21, single-FP16 Q in the same kernels; it runs only together with the single P.
+            if (mla_single_q_effective()) k.quality_mode |= (1 << 21);
+        }
 #endif
         if (k.has_mtp && moe_v2_ && moe_v3_) k.quality_mode |= (1 << 12);
         if (k.has_mtp && moe_v2_ && moe_v3_ && moe_v4_) k.quality_mode |= (1 << 13);
+        // Wave-29G: bit 22, dsv41_moe_int8::unsplit_wins.
+        if (moe_v5_effective()) k.quality_mode |= (1 << 22);
         return k;
     }
     int hc_ranks() const noexcept { return n_ranks_; }
