@@ -209,7 +209,36 @@ int main(int argc, char** argv) try {
     if (real) {
         CHECK(file.tensors.size() == 731);
         CHECK(muse::validate_weights(file) == file.file.size - file.data_offset);
-        CHECK(muse::validate_weights(file) == muse::shard_bytes(file.cfg, muse::layout(file.cfg, 1, 0), 1, 0));
+        CHECK(muse::validate_weights(file) == muse::shard_bytes(file, muse::layout(file.cfg, 1, 0), 1, 0));
+        // Mixed Q5_K / Q6_K / Q8_0 header check (UD-Q5_K_XL contract) + bad type / bad size rejection.
+        {
+            const auto saved = file.tensors;
+            auto set_type = [&](const std::string& name, uint32_t ty) {
+                auto& t = file.tensors.at(name);
+                t.type = ty;
+                t.nbytes = ggml_row_bytes(ty, int(t.ne[0])) * size_t(t.ne[1]);
+            };
+            set_type("token_embd.weight", GGML_Q8_0);
+            set_type("output.weight", GGML_Q5_K);
+            set_type("blk.0.attn_q.weight", GGML_Q8_0);
+            set_type("blk.0.attn_output.weight", GGML_Q6_K);
+            set_type("blk.0.ffn_gate.weight", GGML_Q5_K);
+            set_type("blk.0.ffn_down.weight", GGML_Q6_K);
+            CHECK(muse::validate_weights(file) == muse::shard_bytes(file, muse::layout(file.cfg, 1, 0), 1, 0));
+            // Wrong nbytes must be rejected.
+            auto& out_t = file.tensors.at("output.weight");
+            out_t.nbytes -= 16;
+            bool rej_sz = false;
+            try { muse::validate_weights(file); } catch (const std::invalid_argument&) { rej_sz = true; }
+            CHECK(rej_sz);
+            out_t.nbytes += 16;
+            // Unsupported type (Q2_K) must be rejected.
+            set_type("blk.0.ffn_up.weight", GGML_Q2_K);
+            bool rej_ty = false;
+            try { muse::validate_weights(file); } catch (const std::invalid_argument&) { rej_ty = true; }
+            CHECK(rej_ty);
+            file.tensors = saved;
+        }
         CHECK(file.cfg.bos_id == 200000 && file.cfg.eot_id == 200008 && file.cfg.eos_id == 200001);
         // Simulate a damaged final layer descriptor, without touching any mapped bytes.
         auto& gate = file.tensors.at("blk.51.attn_gate.weight");

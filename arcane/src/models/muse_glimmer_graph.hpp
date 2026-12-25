@@ -143,6 +143,10 @@ inline void validate_config(const ModelConfig& c) {
 
 // Validate every tensor before creating the device context. No dereference
 // of the mapped weight data here, so host-only tests exercise the same gate.
+inline bool muse_matrix_type_ok(uint32_t t) noexcept {
+    return t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_Q6_K || t == GGML_Q8_0;
+}
+
 inline size_t validate_weights(const GGUFFile& file) {
     const auto& c = file.cfg;
     validate_config(c);
@@ -154,9 +158,16 @@ inline size_t validate_weights(const GGUFFile& file) {
     size_t bytes = 0;
     auto check = [&](const std::string& name, int k, int n = 0) {
         const auto& t = file.require(name + ".weight");
-        if (t.type != (n ? GGML_Q4_K : GGML_F32) || t.n_dims != (n ? 2u : 1u) ||
-            t.ne[0] != uint64_t(k) || (n && t.ne[1] != uint64_t(n)))
+        const bool type_ok = n ? muse_matrix_type_ok(t.type) : (t.type == GGML_F32);
+        const bool dims_ok = t.n_dims >= (n ? 2u : 1u) && t.n_dims <= 4u &&
+                             t.ne[0] == uint64_t(k) &&
+                             (n ? t.ne[1] == uint64_t(n) : t.ne[1] == 1) &&
+                             t.ne[2] == 1 && t.ne[3] == 1;
+        if (!type_ok || !dims_ok)
             throw std::invalid_argument("Muse: unexpected type or shape for " + t.name);
+        const size_t expect = n ? ggml_row_bytes(t.type, k) * size_t(n) : size_t(k) * sizeof(float);
+        if (t.nbytes != expect)
+            throw std::invalid_argument("Muse: unexpected size for " + t.name);
         bytes += t.nbytes;
     };
     const int E = c.n_embd, Q = c.n_heads * c.head_dim, KV = c.n_kv_heads * c.head_dim;
@@ -183,21 +194,46 @@ inline size_t validate_weights(const GGUFFile& file) {
 
 // The input embedding stays raw. Rank zero owns the full head. Extra
 // head slices and assistant allocations are accounted for in preflight.
-inline size_t projection_bytes(int k, int n, bool vnni) {
-    return vnni && n % 16 == 0 && k % 256 == 0 ? q4k_muse_vnni::packed_bytes(n, k)
-                                               : ggml_row_bytes(GGML_Q4_K, k) * size_t(n);
+inline size_t projection_bytes(int k, int n, bool vnni, uint32_t wtype = GGML_Q4_K) {
+    return vnni && wtype == GGML_Q4_K && n % 16 == 0 && k % 256 == 0 ? q4k_muse_vnni::packed_bytes(n, k)
+                                                                      : ggml_row_bytes(wtype, k) * size_t(n);
 }
 
 inline size_t shard_bytes(const ModelConfig& c, const Layout& shard, int tp, int rank, bool vnni = false) {
     const auto& h = shard.heads;
     const int E = c.n_embd;
-    auto matrix = [vnni](int k, int n) { return projection_bytes(k, n, vnni); };
-    const size_t tables = projection_bytes(E, c.vocab_size, false) +
+    auto matrix = [vnni](int k, int n) { return projection_bytes(k, n, vnni, GGML_Q4_K); };
+    const size_t tables = projection_bytes(E, c.vocab_size, false, GGML_Q4_K) +
                           (rank == 0 ? matrix(E, c.vocab_size) + E * sizeof(float) : 0);
     const size_t block = (4 * E + 2 * c.head_dim) * sizeof(float) +
         2 * matrix(E, h.q_dim_loc) + 2 * matrix(E, h.kv_dim_loc) + matrix(h.q_dim_full, E / tp) +
         2 * matrix(E, shard.ff_local) + matrix(c.n_ff, E / tp);
     return tables + c.n_layers * block;
+}
+
+inline size_t shard_bytes(const GGUFFile& file, const Layout& shard, int tp, int rank, bool vnni = false) {
+    const auto& c = file.cfg;
+    const auto& h = shard.heads;
+    const int E = c.n_embd;
+    auto mtype = [&](const std::string& name) { return file.require(name + ".weight").type; };
+    auto matrix = [&](const std::string& name, int k, int n, bool allow_vnni = true) {
+        return projection_bytes(k, n, allow_vnni && vnni, mtype(name));
+    };
+    size_t total = matrix("token_embd", E, c.vocab_size, false) +
+                   (rank == 0 ? matrix("output", E, c.vocab_size) + size_t(E) * sizeof(float) : 0);
+    for (int l = 0; l < c.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        total += size_t(4 * E + 2 * c.head_dim) * sizeof(float);
+        total += matrix(p + "attn_q", E, h.q_dim_loc);
+        total += matrix(p + "attn_gate", E, h.q_dim_loc);
+        total += matrix(p + "attn_k", E, h.kv_dim_loc);
+        total += matrix(p + "attn_v", E, h.kv_dim_loc);
+        total += matrix(p + "attn_output", h.q_dim_full, E / tp);
+        total += matrix(p + "ffn_gate", E, shard.ff_local);
+        total += matrix(p + "ffn_up", E, shard.ff_local);
+        total += matrix(p + "ffn_down", c.n_ff, E / tp);
+    }
+    return total;
 }
 
 inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, bool q8 = false) {
@@ -364,9 +400,17 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool tp_megatron_ = false;
     bool tp_megatron_active() const noexcept { return tp_megatron_ && quality_.mode != QualityMode::Lossless; }
     int max_gather_shard() const noexcept { return ff_columns_ ? std::max(ff_columns_->peak, cfg_.n_embd) : cfg_.n_embd; }
-    size_t megatron_rank_bytes([[maybe_unused]] int r) const noexcept {
+    size_t megatron_rank_bytes([[maybe_unused]] int r, [[maybe_unused]] const GGUFFile& file) const {
 #ifndef B70_XE_LPG
         if (!gather_ || !vnni_repack_ || !tp_megatron_req_) return 0;
+        for (int l = 0; l < cfg_.n_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const auto wo = file.tensors.find(p + "attn_output.weight");
+            const auto dn = file.tensors.find(p + "ffn_down.weight");
+            if (wo == file.tensors.end() || dn == file.tensors.end() ||
+                wo->second.type != GGML_Q4_K || dn->second.type != GGML_Q4_K)
+                return 0;
+        }
         return size_t(cfg_.n_layers) *
                (q4k_muse_vnni::packed_bytes(cfg_.n_embd, q_columns_->width[r]) +
                 q4k_muse_vnni::packed_bytes(cfg_.n_embd, ff_columns_->width[r]));
@@ -764,7 +808,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     }
 
     // Return spare VRAM after all target, assistant and lazy scratch reservations.
-    size_t preflight(int r, size_t assistant_bytes) {
+    size_t preflight(const GGUFFile& file, int r, size_t assistant_bytes) {
         auto& d = devs_[r];
         const auto& c = cfg_;
         const auto& shard = ranks_[r].layout;
@@ -794,10 +838,11 @@ class MuseGlimmerGraph final : public ModelGraph {
         const size_t bf16x2_bytes = 0, desc_bytes = 0;
 #endif
         const size_t slice = !head_split_ ? 0
-            : (r > 0 ? muse::projection_bytes(c.n_embd, c.vocab_size / tp_, vnni_repack_) +
+            : (r > 0 ? muse::projection_bytes(c.n_embd, c.vocab_size / tp_, vnni_repack_,
+                                              file.require("output.weight").type) +
                            size_t(c.n_embd) * sizeof(float) : 0) +
                   size_t(muse::df2::max_rows) * (c.vocab_size / tp_ + 2 * kGemma4ArgmaxParts) * sizeof(float);
-        const size_t need = slice + muse::shard_bytes(c, shard, tp_, r, vnni_repack_) +
+        const size_t need = slice + muse::shard_bytes(file, shard, tp_, r, vnni_repack_) +
                             muse::kv_bytes(c, shard, ctx_, quality_.q8_kv) +
                             (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes +
                             desc_bytes + bf16x2_bytes + (r == 0 ? vision_reserve_ : 0);
@@ -826,9 +871,15 @@ class MuseGlimmerGraph final : public ModelGraph {
             invalid = d.alloc_dev<uint32_t>(1);
             d.q.memset(invalid, 0, sizeof(*invalid));
         }
+        bool all_q4k = true;
+        size_t q4k_matrices = 0;
         auto matrix = [&](const std::string& name, int start, int count, [[maybe_unused]] bool allow_vnni = true,
                           bool release = true) {
             const auto& t = file.require(name + ".weight");
+            if (allow_vnni) {
+                if (t.type == GGML_Q4_K) ++q4k_matrices;
+                else all_q4k = false;
+            }
             if (start < 0 || count < 1 || size_t(start) + count > t.ne[1])
                 throw std::logic_error("Muse: invalid matrix shard for " + t.name);
             auto* mf = t.file_ptr ? t.file_ptr : &file.file;
@@ -873,7 +924,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
             MuseWeight w;
             static_cast<DevWeight&>(w) = d.upload_weight_row_slice(t, start, count, stage, release ? mf : nullptr);
-            if (invalid) q4k_uniform::check(d.q, w, invalid);
+            if (invalid && w.type == GGML_Q4_K) q4k_uniform::check(d.q, w, invalid);
             return w;
         };
 #ifndef B70_XE_LPG
@@ -1000,7 +1051,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             picks_pinned_ = muse::alloc_pinned_readback<int32_t>(d, scored);
         }
         d.q.wait_and_throw();
-        return bad == 0;
+        return all_q4k && q4k_matrices > 0 && bad == 0;
     }
 
 public:
@@ -1072,15 +1123,16 @@ public:
             const size_t extra = draft_split
                 ? muse::df2::weight_bytes(*draft, draft_weights, tp_, r) + muse::df2::extra_bytes(muse::kPrefill, tp_, r)
                 : (r == 0 ? full_draft : 0);
-            spare[r] = preflight(r, extra);
+            spare[r] = preflight(file, r, extra);
             if (r == 0) rank0_extra = extra;
         }
         tp_megatron_ = (tp_ > 1 && vnni_repack_ && tp_megatron_req_);
         for (int r = 0; r < tp_; ++r) {
-            if (spare[r] < megatron_rank_bytes(r)) tp_megatron_ = false;
+            const size_t mr = megatron_rank_bytes(r, file);
+            if (mr == 0 || spare[r] < mr) tp_megatron_ = false;
         }
         if (tp_megatron_) {
-            for (int r = 0; r < tp_; ++r) spare[r] -= megatron_rank_bytes(r);
+            for (int r = 0; r < tp_; ++r) spare[r] -= megatron_rank_bytes(r, file);
         }
         std::vector<uint8_t> stage(16u << 20);
         uniform_q4k_ = true;
@@ -1118,6 +1170,20 @@ public:
         uniform_prefill_ = uniform_q4k_ && xmx_prefill_ &&
                            env_flag("B70_MUSE_UNIFORM_PREFILL", true);
 #endif
+        {
+            size_t n_q4k = 0, n_q5k = 0, n_q6k = 0, n_q80 = 0;
+            for (const auto& [tname, t] : file.tensors) {
+                (void)tname;
+                if (t.type == GGML_F32) continue;
+                if (t.type == GGML_Q4_K) ++n_q4k;
+                else if (t.type == GGML_Q5_K) ++n_q5k;
+                else if (t.type == GGML_Q6_K) ++n_q6k;
+                else if (t.type == GGML_Q8_0) ++n_q80;
+            }
+            const bool mixed = (n_q5k + n_q6k + n_q80) > 0;
+            std::fprintf(stderr, "[Muse] Target weights: Q4_K=%zu Q5_K=%zu Q6_K=%zu Q8_0=%zu (%s)\n",
+                         n_q4k, n_q5k, n_q6k, n_q80, mixed ? "mixed" : (uniform_q4k_ ? "uniform Q4_K" : "generic Q4_K"));
+        }
         std::fprintf(stderr, "[Muse] Q4_K prefill: %s\n", uniform_prefill_ ? "uniform (verified)" : "generic");
         std::fprintf(stderr, "[Muse] Q4_K decode: %s, VNNI packed matrices: %zu\n",
                      uniform_q4k_ ? "uniform (verified)" : "generic", vnni_matrices_);
@@ -1198,7 +1264,7 @@ public:
                 }
                 assistant_ = std::make_unique<muse::df2::Assistant>(
                     devs_[0], *draft, stage, shards[0].scratch, ranks_[0].embedding, head_, head_.vnni_packed,
-                    uniform_q4k_ && !draft_split, muse::kPrefill, vnni_repack_);
+                    env_flag("B70_MUSE_UNIFORM_Q4K", true) && !draft_split, muse::kPrefill, vnni_repack_);
             }
 #ifndef B70_XE_LPG
             // Borrow the target's lazy per-rank allocation already in preflight.
@@ -1804,12 +1870,12 @@ private:
             invalidate_int8(queue);
             return muse::vnni_simt_chunks(queue, w, src, dst, M);
         }
-        if (use_dpas_verify(M) && M <= 8 && q4k_muse_bf16x2::use_project(M, w.N, w.K)) {
+        if (w.type == GGML_Q4_K && use_dpas_verify(M) && M <= 8 && q4k_muse_bf16x2::use_project(M, w.N, w.K)) {
             auto& s = bf16x2_scratch(queue, w.K);
             return q4k_muse_bf16x2::project(queue, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, M, s.partials);
         }
 #endif
-        if (uniform_q4k_ && verify_mode_on() && M <= verify_rows() &&
+        if (w.type == GGML_Q4_K && uniform_q4k_ && verify_mode_on() && M <= verify_rows() &&
             muse::muse_verify_chunk_cap(M, verify_rows()) == M) {
             for (int m0 = 0; m0 < M; ) {
                 const int step = std::min(8, M - m0);
@@ -1819,7 +1885,7 @@ private:
             return;
         }
 #ifndef B70_XE_LPG
-        if (uniform_prefill_ && !verify_mode_on() && M > 32)
+        if (w.type == GGML_Q4_K && uniform_prefill_ && !verify_mode_on() && M > 32)
             return launch_gemm_xmx_dpas<GGML_Q4_K, 4, 8, false, true>(
                 queue, w.ptr, src, dst, w.N, w.K, M, nullptr, false, same_input);
 #endif

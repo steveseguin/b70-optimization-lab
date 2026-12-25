@@ -1399,6 +1399,7 @@ public:
         p.head = head;
         p.head_vnni = head_vnni;
         load(dev, p, model, stage, 0, invalid, vnni_repack);
+        if (invalid && !p.head_vnni && p.head.type == GGML_Q4_K) q4k_uniform::check(dev.q, p.head, invalid);
         tapped_ = p.tapped;
         finish_load(&invalid, 1);
         std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=%s, VNNI=%zu\n", layers, window,
@@ -1435,7 +1436,7 @@ public:
             p.head_start = sh.head_start;
             p.head_logits = sh.head_logits;
             load(dev, p, model, stage, r, invalid[r], vnni_repack);
-            if (invalid[r] && !p.head_vnni) q4k_uniform::check(dev.q, p.head, invalid[r]);
+            if (invalid[r] && !p.head_vnni && p.head.type == GGML_Q4_K) q4k_uniform::check(dev.q, p.head, invalid[r]);
         }
         q_cols_.emplace(tp_, qs);
         ff_cols_.emplace(tp_, ffs);
