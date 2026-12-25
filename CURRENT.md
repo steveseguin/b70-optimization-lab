@@ -8,7 +8,12 @@ four-card LAN server is down. Arcane saw card 0 at `0000:43:00.0` and matched
 the CPU reference in all 200 Q5_0 embedding cases. The release quickstart
 and a source build both generated text on Qwen3.5-4B Q4_K_M at 8K.
 The server exited cleanly. Memory blocks 53–57 were offline. Root had
-54.2 GiB free after cleanup and setup, close to the 50 GiB reserve.
+51.1 GiB free after updates, close to the 50 GiB reserve.
+[December 25 maintenance](notes/2026-12-25-steve-b70s-updates.md) installed
+kernel 7.0.0-56 and staged GuC 70.83.0 specifically for that kernel.
+Reboot deferred. Recheck the loaded kernel, GuC and blocks 53–57 before
+optimization. The 2026.3 compiler embedding test and Qwen text generation
+passed on the running 7.0.0-42 kernel.
 The 8 TB USB RAID arrived at midnight on December 25. It is mounted
 read-only at `/mnt/raid-models` for this session. The Wave-29A build
 answered a question using LFM2.5-2.6B Q8_0 directly from that drive.
