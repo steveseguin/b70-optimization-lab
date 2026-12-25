@@ -4,7 +4,10 @@
 #include "tokenizer_pipe.hpp"
 
 #include <bit>
+#include <cstdlib>
+#include <filesystem>
 #include <iostream>
+#include <random>
 #include <sstream>
 
 using namespace b70;
@@ -32,6 +35,186 @@ static void check_q4k_headers() {
             header[i / 32] ^= bit;
         }
     }
+}
+
+// ggml's block_q4_K, written and read here without the predicate or the packer under test.
+using Codes = std::array<uint8_t, 8>;
+static void put_codes(uint8_t* scales, const Codes& s, const Codes& m) {   // as quantize_row_q4_K
+    for (int j = 0; j < 4; ++j) {
+        scales[j] = uint8_t(s[j] | ((s[j + 4] >> 4) << 6));
+        scales[j + 4] = uint8_t(m[j] | ((m[j + 4] >> 4) << 6));
+        scales[j + 8] = uint8_t((s[j + 4] & 15) | ((m[j + 4] & 15) << 4));
+    }
+}
+static void get_codes(const uint8_t* scales, int j, uint8_t& s, uint8_t& m) {   // as get_scale_min_k4
+    if (j < 4) {
+        s = scales[j] & 63;
+        m = scales[j + 4] & 63;
+    } else {
+        s = uint8_t((scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4));
+        m = uint8_t((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
+    }
+}
+static Codes all_of(uint32_t code) {
+    Codes c;
+    c.fill(uint8_t(code));
+    return c;
+}
+static bool const_sm(const Codes& s, const Codes& m) {
+    uint8_t bytes[12];
+    uint32_t h[3];
+    put_codes(bytes, s, m);
+    std::memcpy(h, bytes, sizeof(h));
+    CHECK(q4k_uniform::uniform(h[0], h[1], h[2]) == (s == all_of(1) && m == all_of(m[0])));
+    return muse::df2::uniform_const_sm(h[0], h[1], h[2]);
+}
+
+static void check_const_sm_headers() {
+    for (auto [s, m] : {std::pair{1, 0}, {17, 5}, {1, 43}, {63, 63}, {0, 0}}) CHECK(const_sm(all_of(s), all_of(m)));
+    // Every pair of codes, and each of its 96 neighbours with one bit of one sub-block's s or m changed.
+    for (uint32_t s = 0; s < 64; ++s)
+        for (uint32_t m = 0; m < 64; ++m) {
+            Codes sc = all_of(s), mc = all_of(m);
+            CHECK(const_sm(sc, mc));
+            for (Codes* codes : {&sc, &mc})
+                for (uint8_t& code : *codes)
+                    for (int bit = 0; bit < 6; ++bit) {
+                        code ^= uint8_t(1u << bit);
+                        CHECK(!const_sm(sc, mc));
+                        code ^= uint8_t(1u << bit);
+                    }
+        }
+}
+
+using Tile = q4k_muse_vnni::PackedUniformQ4KTile16x256;
+static bool same_float(float a, float b) {
+    return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b);
+}
+
+// Rows of whole blocks against tiles: raw codes, the factors of every sub-block, and all 256 values as dequantize_row_q4_K
+// computes them.
+static void check_tiles(const uint8_t* raw, int n, int k, const Tile* tiles) {
+    const int blocks = k / 256;
+    for (int row = 0; row < n; ++row)
+        for (int b = 0; b < blocks; ++b) {
+            const uint8_t* block = raw + (size_t(row) * blocks + b) * 144;
+            const Tile& t = tiles[size_t(row / 16) * blocks + b];
+            const int r = row % 16;
+            uint16_t half[2];
+            std::memcpy(half, block, sizeof(half));
+            const float d = f16_bits_to_f32(half[0]), dmin = f16_bits_to_f32(half[1]);
+            bool ok = !std::memcmp(t.q[r], block + 16, 128);
+            uint8_t tile_block[144]{};
+            std::memcpy(tile_block + 16, t.q[r], 128);
+            for (int j = 0; j < 8; ++j) {
+                uint8_t s, m;
+                get_codes(block + 4, j, s, m);
+                const float scale = d * float(s), low = dmin * float(m);
+                ok &= same_float(t.d[r], scale) && same_float(t.neg_min[r], -low);
+                for (int i = 0; i < 32; ++i) {
+                    const int at = j * 32 + i;
+                    const float ref = scale * float((block[16 + (j / 2) * 32 + i] >> (4 * (j & 1))) & 15) - low;
+                    const uint8_t q = q4k_muse_vnni::raw_nibble(tile_block, at);
+                    ok &= same_float(t.d[r] * float(q) + t.neg_min[r], ref);
+                }
+            }
+            if (!ok) throw std::runtime_error("const s/m tile differs at row " + std::to_string(row) + ", block " + std::to_string(b));
+        }
+}
+
+static void check_const_sm_pack() {
+    std::mt19937 rng(20261225);
+    const uint16_t halves[] = {0x0000, 0x8000, 0x0001, 0x83ff, 0x0400, 0x3c00, 0x7bff, 0xfbff};
+    // Minimum shape {16, 256} plus multi-threaded shape {1040, 512}.
+    for (auto [n, k] : {std::pair{16, 256}, {32, 1024}, {1040, 512}}) {
+        const size_t blocks = size_t(n) * (k / 256);
+        std::vector<uint8_t> raw(blocks * 144), unit;
+        for (auto& byte : raw) byte = uint8_t(rng());
+        for (size_t i = 0; i < blocks; ++i) {
+            uint16_t half[2];
+            for (auto& h : half) h = rng() % 4 ? uint16_t(rng() % 0x7c00 | (rng() & 0x8000)) : halves[rng() % std::size(halves)];
+            std::memcpy(&raw[i * 144], half, sizeof(half));
+            put_codes(&raw[i * 144 + 4], all_of(i < 64 ? i : rng() % 64), all_of(i < 64 ? 63 - i : rng() % 64));
+        }
+        std::vector<Tile> tiles(blocks / 16), other(blocks / 16);
+        auto* out = reinterpret_cast<uint8_t*>(tiles.data());
+        auto* out2 = reinterpret_cast<uint8_t*>(other.data());
+        CHECK(!q4k_muse_vnni::uniform_rows(raw.data(), n, k));
+        CHECK(muse::df2::uniform_const_sm_rows(raw.data(), n, k));
+        CHECK(muse::df2::pack_const_sm_q4k_rows_to_vnni(raw.data(), n, k, out));
+        check_tiles(raw.data(), n, k, tiles.data());
+        // Scale code 1: byte for byte what the packer of the INT4 release writes (finite factors).
+        unit = raw;
+        for (size_t i = 0; i < blocks; ++i) put_codes(&unit[i * 144 + 4], all_of(1), all_of(rng() % 64));
+        CHECK(q4k_muse_vnni::uniform_rows(unit.data(), n, k) && muse::df2::uniform_const_sm_rows(unit.data(), n, k));
+        CHECK(q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni(unit.data(), n, k, out));
+        CHECK(muse::df2::pack_const_sm_q4k_rows_to_vnni(unit.data(), n, k, out2));
+        CHECK(!std::memcmp(out, out2, tiles.size() * sizeof(Tile)));
+        // Reject non-finite FP16 d or dmin (+Inf, -Inf, qNaN, sNaN).
+        for (uint16_t bad_h : {uint16_t(0x7c00), uint16_t(0xfc00), uint16_t(0x7e00), uint16_t(0x7c01)}) {
+            for (size_t off : {size_t(0), size_t(2)}) {
+                uint16_t saved;
+                std::memcpy(&saved, &raw[off], sizeof(saved));
+                std::memcpy(&raw[off], &bad_h, sizeof(bad_h));
+                CHECK(!muse::df2::uniform_const_sm_rows(raw.data(), n, k));
+                CHECK(!muse::df2::pack_const_sm_q4k_rows_to_vnni(raw.data(), n, k, out));
+                std::memcpy(&raw[off], &saved, sizeof(saved));
+            }
+        }
+        // One bit of one scale byte, in the first and the last block.
+        for (size_t i : {size_t(0), blocks - 1}) {
+            raw[i * 144 + 15] ^= 1;
+            CHECK(!muse::df2::uniform_const_sm_rows(raw.data(), n, k));
+            CHECK(!muse::df2::pack_const_sm_q4k_rows_to_vnni(raw.data(), n, k, out));
+            raw[i * 144 + 15] ^= 1;
+        }
+        CHECK(!muse::df2::uniform_const_sm_rows(raw.data(), n - 8, k) && !muse::df2::uniform_const_sm_rows(raw.data(), n, k - 128));
+        CHECK(!muse::df2::uniform_const_sm_rows(nullptr, n, k));
+        CHECK(!muse::df2::pack_const_sm_q4k_rows_to_vnni(nullptr, n, k, out));
+        CHECK(!muse::df2::pack_const_sm_q4k_rows_to_vnni(raw.data(), n, k, nullptr));
+        CHECK(!muse::df2::pack_const_sm_q4k_rows_to_vnni(raw.data(), 0, k, out));
+        CHECK(!muse::df2::pack_const_sm_q4k_rows_to_vnni(raw.data(), n, 0, out));
+        CHECK(!muse::df2::pack_const_sm_q4k_rows_to_vnni(raw.data(), n, k, out + 4));
+    }
+}
+
+// The published drafter: B70_MUSE_DRAFT_GGUF, or the copy that `b70` downloads. Reports on stderr; stdout belongs to the gate.
+static void check_const_sm_draft() {
+    std::string path;
+    if (const char* env = std::getenv("B70_MUSE_DRAFT_GGUF")) path = env;
+    else if (const char* home = std::getenv("HOME"))
+        path = std::string(home) + "/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
+    if (!std::filesystem::is_regular_file(path)) {
+        std::cerr << "SKIPPED const s/m drafter check: no file at '" << path << "'\n";
+        return;
+    }
+    GGUFFile draft(path);
+    (void)muse::df2::validate(draft);
+    int matrices = 0, unit = 0;
+    size_t blocks = 0;
+    for (const auto& [name, t] : draft.tensors) {
+        if (t.type != GGML_Q4_K) continue;
+        const int k = int(t.ne[0]), n = int(t.ne[1]);
+        CHECK(muse::df2::uniform_const_sm_rows(t.host_ptr, n, k));   // what load() needs for VNNI=36
+        unit += q4k_muse_vnni::uniform_rows(t.host_ptr, n, k);
+        blocks += size_t(n) * (k / 256);
+        ++matrices;
+    }
+    CHECK(matrices == 36 && blocks == 9984000);
+    for (const char* name : {"fc.weight", "blk.0.attn_q.weight"}) {
+        const auto& t = draft.require(name);
+        const int k = int(t.ne[0]), n = int(t.ne[1]), chunk = std::min(1024, n);
+        const size_t row = ggml_row_bytes(GGML_Q4_K, k);
+        std::vector<Tile> tiles(size_t(chunk / 16) * (k / 256));
+        for (int r = 0; r < n; r += chunk) {   // in pieces, as load() does
+            const int nr = std::min(chunk, n - r);
+            CHECK(muse::df2::pack_const_sm_q4k_rows_to_vnni(t.host_ptr + size_t(r) * row, nr, k,
+                                                            reinterpret_cast<uint8_t*>(tiles.data())));
+            check_tiles(t.host_ptr + size_t(r) * row, nr, k, tiles.data());
+        }
+    }
+    std::cerr << "MUSE_CONST_SM_OK " << path << ": " << matrices << " matrices, " << blocks << " blocks, " << unit
+              << " of them with scale code 1 throughout\n";
 }
 
 static void check_layout(const ModelConfig& cfg) {
@@ -251,6 +434,9 @@ int main(int argc, char** argv) try {
         file.cfg.vocab_size = static_cast<int>(file.meta_i.at("muse-glimmer.vocab_size"));
     }
     check_q4k_headers();
+    check_const_sm_headers();
+    check_const_sm_pack();
+    if (real) check_const_sm_draft();
     check_layout(file.cfg);
     check_logits(file.cfg.logit_scale);
     check_lookup();

@@ -360,6 +360,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     const int vnni_min_m_ = env_int("B70_MUSE_VNNI_MIN_M", 5);
     const bool one_plane_dpas_ = env_flag("B70_MUSE_1PLANE_DPAS", false);
     const bool xmx_prefill_ = env_flag("B70_XMX_PREFILL", true);
+    const bool uniform_prefill_on_ = xmx_prefill_ && env_flag("B70_MUSE_UNIFORM_PREFILL", true);
     const bool vnni_repack_ = env_flag("B70_MUSE_XMX", true) &&
                               env_flag("B70_MUSE_UNIFORM_Q4K", true) &&
                               env_flag("B70_MUSE_VNNI_Q4K", true);
@@ -768,10 +769,18 @@ class MuseGlimmerGraph final : public ModelGraph {
         }
     }
 
+#ifndef B70_XE_LPG
+    // The drafter's prompt kernels depend on its own weights: a mixed target (UD-Q5_K_XL) does not turn them off.
+    // B70_MUSE_UNIFORM_PREFILL=0 / B70_XMX_PREFILL=0 disable both paths; B70_MUSE_DFLASH_CONST_SM=0 disables only this
+    // independent drafter eligibility (uniform targets retain uniform_prefill_). Lossless never reads it (balanced_mode_).
+    bool draft_uniform_prefill() const {
+        return uniform_prefill_ || (uniform_prefill_on_ && assistant_->own_uniform_prefill());
+    }
+#endif
     void sync_assistant_quality() {
         if (!assistant_) return;
 #ifndef B70_XE_LPG
-        assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_, int8_);
+        assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, draft_uniform_prefill(), int8_);
 #else
         assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_);
 #endif
@@ -1167,8 +1176,7 @@ public:
                          tp_megatron_ ? "enabled (2 allreduces/layer in Balanced/Speed)" : "disabled");
         const size_t rank0_budget = rank0_extra + spare[0];
 #ifndef B70_XE_LPG
-        uniform_prefill_ = uniform_q4k_ && xmx_prefill_ &&
-                           env_flag("B70_MUSE_UNIFORM_PREFILL", true);
+        uniform_prefill_ = uniform_q4k_ && uniform_prefill_on_;
 #endif
         {
             size_t n_q4k = 0, n_q5k = 0, n_q6k = 0, n_q80 = 0;
@@ -1272,6 +1280,12 @@ public:
                 [this](int r, int k) -> Bf16x2Scratch& { return bf16x2_scratch(devs_[r].q, k); });
 #endif
             sync_assistant_quality();
+#ifndef B70_XE_LPG
+            if (!uniform_q4k_)   // the target's lines above do not speak for the drafter
+                std::fprintf(stderr, "[Muse] DFlash-2 int8 DPAS: %s, prefill %s (lossless off)\n",
+                             int8_.on && assistant_->uniform_tiles() && quality_.xmx && quality_.bf16x2_dpas ? "on" : "off",
+                             draft_uniform_prefill() ? "uniform" : "generic");
+#endif
             for (auto& d : devs_) d.q.wait_and_throw();
         }
         if (gather_) gather_->init(devs_, muse::kPrefill, max_gather_shard(), cfg_.n_ff);

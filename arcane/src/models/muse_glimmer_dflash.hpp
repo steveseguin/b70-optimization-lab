@@ -3,6 +3,9 @@
 // token selection for the target, its logits, or its sampler state.
 #include "muse_glimmer_dflash_host.hpp"
 #include "platform.hpp"
+#ifndef B70_MUSE_DDTREE_STANDALONE
+#include "xe2_q4k_muse_vnni_dpas.hpp"
+#endif
 
 namespace b70::muse::df2 {
 
@@ -45,6 +48,62 @@ struct History {
     int lower_bound() const { return std::max(valid_from_, committed_ - window + 1); }
     static int slot(int pos) { return pos & (ring - 1); }
 };
+
+#ifndef B70_MUSE_DDTREE_STANDALONE
+// Wave-2B: Q4_K super-blocks whose eight sub-blocks share one scale code s and one minimum code m, with any s and m in 0..63.
+// q4k_uniform::uniform() is the case s == 1. a, b, c are the 12 bytes of `scales`: low six bits of s0..s3 with the high two of
+// s4..s7 above them, the same for m, then the low four bits of s4..s7 with those of m4..m7 above them. Every bit belongs to
+// exactly one of the 16 codes, so a single differing sub-block is always seen.
+inline constexpr bool uniform_const_sm(uint32_t a, uint32_t b, uint32_t c) {
+    const uint32_t s = a & 63u, m = b & 63u;
+    return a == (s | ((s & 48u) << 2)) * 0x01010101u && b == (m | ((m & 48u) << 2)) * 0x01010101u &&
+           c == ((s & 15u) | ((m & 15u) << 4)) * 0x01010101u;
+}
+
+inline constexpr bool finite_f16(uint16_t h) { return (h & 0x7c00u) != 0x7c00u; }
+
+inline bool uniform_const_sm_rows(const uint8_t* raw, int n, int k) {
+    if (!raw || n <= 0 || n % 16 || k < 256 || k % 256) return false;
+    const size_t stride = 16 * (k / 256);
+    return q4k_muse_vnni::for_tile_rows(n / 16, n / 16 >= 64 || size_t(n) * (k / 256) >= 16384, [&](int tr) {
+        const auto* base = raw + size_t(tr) * stride * 144;
+        for (size_t i = 0; i < stride; ++i) {
+            uint32_t h[4];
+            std::memcpy(h, base + i * 144, sizeof(h));
+            if (!finite_f16(uint16_t(h[0])) || !finite_f16(uint16_t(h[0] >> 16)) || !uniform_const_sm(h[1], h[2], h[3]))
+                return false;
+        }
+        return true;
+    });
+}
+
+// q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni with the scale code folded into d. Rejecting non-finite FP16 factors
+// guarantees unconditional bit-exact FP32 equivalence: a finite FP16 value times a 6-bit code has at most 17 significant
+// bits, and the reference order -(dmin * float(m)) matches even on signed zero. The kernels on the tiles read d,
+// neg_min and q only, never a scale byte.
+inline bool pack_const_sm_q4k_rows_to_vnni(const uint8_t* raw, int N, int K, uint8_t* out) {
+    using Tile = q4k_muse_vnni::PackedUniformQ4KTile16x256;
+    if (!raw || !out || uintptr_t(out) % 64 || N <= 0 || N % 16 || K < 256 || K % 256) return false;
+    const int blocks = K / 256;
+    return q4k_muse_vnni::for_tile_rows(N / 16, N / 16 >= 64, [&](int tr) {
+        for (int b = 0; b < blocks; ++b) {
+            auto* tile = reinterpret_cast<Tile*>(out + (size_t(tr) * blocks + b) * sizeof(Tile));
+            for (int r = 0; r < 16; ++r) {
+                const uint8_t* block = raw + (size_t(16 * tr + r) * blocks + b) * 144;
+                uint32_t h[4];
+                std::memcpy(h, block, sizeof(h));
+                if (!finite_f16(uint16_t(h[0])) || !finite_f16(uint16_t(h[0] >> 16)) ||
+                    !uniform_const_sm(h[1], h[2], h[3]))
+                    return false;
+                tile->d[r] = f16_bits_to_f32(uint16_t(h[0])) * float(h[1] & 63u);
+                tile->neg_min[r] = -(f16_bits_to_f32(uint16_t(h[0] >> 16)) * float(h[2] & 63u));
+                std::memcpy(tile->q[r], block + 16, 128);
+            }
+        }
+        return true;
+    });
+}
+#endif
 
 } // namespace b70::muse::df2
 
@@ -658,7 +717,9 @@ class Assistant : private History {
     int32_t* picks_pinned_ = nullptr;
     bool uniform_ = false;
     bool host_nonuniform_ = false;
-    size_t vnni_matrices_ = 0;
+    size_t vnni_matrices_ = 0, const_sm_matrices_ = 0;
+    // Wave-2B. 0: a scale code other than 1 keeps the raw matrix and the generic kernels, as before.
+    const bool const_sm_ = env_flag("B70_MUSE_DFLASH_CONST_SM", true);
     bool async_commit_ = env_flag("B70_MUSE_ASYNC_COMMIT", true);
     bool fused_ffn_ = env_flag("B70_MUSE_DF2_FUSED_FFN", true);
     bool balanced_mode_ = false, xmx_enabled_ = false, bf16x2_enabled_ = false, uniform_prefill_ = false;
@@ -1090,7 +1151,10 @@ class Assistant : private History {
                 const uint8_t* src = t.host_ptr + size_t(start) * raw_row;
                 using Tile = q4k_muse_vnni::PackedUniformQ4KTile16x256;
                 const size_t bytes = q4k_muse_vnni::packed_bytes(count, int(t.ne[0]));
-                if (q4k_muse_vnni::uniform_rows(src, count, int(t.ne[0]))) {
+                // Scale code 1 first, with its own packer. Other constant codes give the same tiles, d scaled.
+                const bool unit = q4k_muse_vnni::uniform_rows(src, count, int(t.ne[0]));
+                if (unit || (const_sm_ && uniform_const_sm_rows(src, count, int(t.ne[0])))) {
+                    const auto pack = unit ? q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni : pack_const_sm_q4k_rows_to_vnni;
                     AssistantWeight w;
                     w.type = GGML_Q4_K; w.N = count; w.K = int(t.ne[0]);
                     w.row_bytes = bytes / size_t(count);
@@ -1102,13 +1166,14 @@ class Assistant : private History {
                     for (int row = 0; row < count; row += chunk) {
                         const int nr = std::min(chunk, count - row);
                         const auto* raw = src + size_t(row) * raw_row;
-                        if (!q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni(raw, nr, w.K, packed))
+                        if (!pack(raw, nr, w.K, packed))
                             throw std::runtime_error("Muse DFlash-2: Q4_K changed after uniformity scan for " + t.name);
                         dev.q.memcpy(w.ptr + size_t(row) * w.row_bytes, packed,
                                      size_t(nr) * w.row_bytes).wait_and_throw();
                         if (release) mf->release_pages(raw, size_t(nr) * raw_row);
                     }
                     ++vnni_matrices_;
+                    const_sm_matrices_ += !unit;
                     return w;
                 }
                 host_nonuniform_ = true;
@@ -1402,8 +1467,8 @@ public:
         if (invalid && !p.head_vnni && p.head.type == GGML_Q4_K) q4k_uniform::check(dev.q, p.head, invalid);
         tapped_ = p.tapped;
         finish_load(&invalid, 1);
-        std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=%s, VNNI=%zu\n", layers, window,
-                     uniform_ ? "uniform (verified)" : "generic", vnni_matrices_);
+        std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=%s, VNNI=%zu, const s/m=%zu\n", layers, window,
+                     uniform_ ? "uniform (verified)" : "generic", vnni_matrices_, const_sm_matrices_);
     }
 
     // Split across devs.size() cards. Requires the uniform kernel for every Q4_K weight.
@@ -1444,8 +1509,8 @@ public:
         tapped_ = parts_[0].tapped;
         finish_load(invalid.data(), tp_);
         if (!uniform_) throw NonUniformSplit();
-        std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=uniform (verified), split over %d cards, VNNI=%zu\n",
-                     layers, window, tp_, vnni_matrices_);
+        std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=uniform (verified), split over %d cards, VNNI=%zu, const s/m=%zu\n",
+                     layers, window, tp_, vnni_matrices_, const_sm_matrices_);
     }
 
 #ifndef B70_XE_LPG
@@ -1474,6 +1539,10 @@ public:
         prof_acc_ = nullptr;
     }
     bool async_commit() const { return async_commit_; }
+    // Every Q4_K matrix the drafter reads is verified uniform, whatever the target's types.
+    bool uniform_tiles() const { return uniform_ && vnni_matrices_ > 0; }
+    // Then it may run the uniform prompt kernels on its own account.
+    bool own_uniform_prefill() const { return const_sm_ && uniform_tiles(); }
     bool split() const { return tp_ > 1; }
     using History::committed;
     using History::valid_from;
