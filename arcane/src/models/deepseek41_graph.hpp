@@ -65,6 +65,8 @@
 #include "platform.hpp"
 #include "dispatch_m.hpp"
 #include "prefix_lcp_tracker.hpp"
+#include "dsv41_ep.hpp"
+#include "dsv41_ep_default_place.hpp"
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -73,6 +75,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -335,6 +338,56 @@ inline int parse_dsv41_ddtree_override(const char* raw_env) {
 inline bool resolve_dsv41_ddtree_enabled(const char* raw_env, bool offload_active, bool balanced_mode = true) {
     const int override_value = parse_dsv41_ddtree_override(raw_env);
     return override_value < 0 ? (!offload_active && balanced_mode) : override_value == 1;
+}
+
+// Wave-28Y: which routed-expert placement a run uses. An explicit B70_DSV41_EP_PLACE decides first (0 = identity, 1 =
+// the file, which must then be set), then B70_DSV41_EP_PLACE_FILE, then the built-in table. The table changes which card
+// computes an expert, so the last bits of Balanced output move with it: only a run that asks for Balanced or Speed at
+// construction takes it (never Lossless or an unknown mode), on the geometry and six-card layout it was fitted to.
+enum class EpPlaceMode { Identity, File, Auto };
+
+inline EpPlaceMode resolve_ep_place_mode(const char* place_env, const char* file_env, bool auto_enabled,
+                                         std::optional<QualityMode> initial_mode, int n_layers, int n_experts,
+                                         bool ep6_layout) {
+    const bool has_file = file_env && *file_env;
+    if (place_env && *place_env) {
+        char* end = nullptr;
+        errno = 0;
+        const long v = std::strtol(place_env, &end, 10);
+        if (errno == 0 && end != place_env && v == 0) return EpPlaceMode::Identity;
+        if (!has_file) throw std::invalid_argument("DeepSeek41: EP_PLACE requires B70_DSV41_EP_PLACE_FILE");
+    }
+    if (has_file) return EpPlaceMode::File;
+    const bool fast_mode = initial_mode == QualityMode::Balanced || initial_mode == QualityMode::Speed;
+    return auto_enabled && fast_mode && ep6_layout && n_layers == dsv41_ep::kDefaultPlaceLayers &&
+                   n_experts == dsv41_ep::kDefaultPlaceExperts
+               ? EpPlaceMode::Auto : EpPlaceMode::Identity;
+}
+
+// A placement only the EP6 path can run: a file is an error elsewhere, the built-in table silently gives way.
+inline EpPlaceMode ep_place_after_offload(EpPlaceMode mode, bool ep6_fast) {
+    if (ep6_fast || mode == EpPlaceMode::Identity) return mode;
+    if (mode == EpPlaceMode::File)
+        throw std::invalid_argument(
+            "DeepSeek41: B70_DSV41_EP_PLACE_FILE is only supported on the 6-card Tier-0 EP6 path");
+    return EpPlaceMode::Identity;
+}
+
+// kDefaultBalancedPlace row il is rank-major, as a line of a placement file: rank r's 64 experts in local order.
+inline std::array<dsv41_ep::Ep6BlockPlacement, dsv41_ep::kNumBlocks> default_ep6_placements() {
+    static_assert(dsv41_ep::kDefaultPlaceLayers == dsv41_ep::kNumBlocks &&
+                  dsv41_ep::kDefaultPlaceExperts == dsv41_ep::kTotalExperts);
+    std::array<dsv41_ep::Ep6BlockPlacement, dsv41_ep::kNumBlocks> out;
+    for (size_t il = 0; il < out.size(); ++il) {
+        dsv41_ep::Ep6BlockPlacement::Table table;
+        for (size_t r = 0; r < table.size(); ++r)
+            for (size_t k = 0; k < table[r].size(); ++k)
+                table[r][k] = dsv41_ep::kDefaultBalancedPlace[il][r * table[r].size() + k];
+        std::string err;
+        if (!dsv41_ep::validate_block_placement(table, out[il], &err))
+            throw std::logic_error("DeepSeek41: built-in EP placement, block " + std::to_string(il) + ": " + err);
+    }
+    return out;
 }
 
 // W22W-BF16-DENSE-BEGIN (test_dsv41_w22w_stage3_formats_gpu.cpp compiles this region verbatim)
@@ -1511,6 +1564,8 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-28W: wide steps of 17..32 slots select in one launch per stage, not two 16-slot slices; equal bits.
     bool topk_wide32_ = env_flag("B70_DSV41_TOPK_WIDE32", true);
     bool rope_cs_reuse_ = env_flag("B70_DSV41_ROPE_CS_REUSE", true);   // Wave-28W: one RoPE table per step, not per block
+    // Wave-28Y: the merge of a launch with at most 64 groups on 512 / 1024 lanes instead of 256; equal bits.
+    bool topk_merge_wide_ = env_flag("B70_DSV41_TOPK_MERGE_WIDE", true);
     // Wave-28X: prefill batches of >= 96 rows score unrestricted top-k rows eight queries at a time; equal bits.
     bool topk_dpas_batch_ = env_flag("B70_DSV41_TOPK_DPAS_BATCH", true);
     // Wave-28X: the q_a norm rounds qr to the INT8 rows of wq_b itself (17 <= M < 256, Q8_0_P and Q6_K blocks).
@@ -1666,6 +1721,7 @@ class DeepSeek41Graph final : public ModelGraph {
     int balanced_mla_variant_ = env_int("B70_DSV41_BALANCED_MLA_VARIANT",
                                         static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM));
     bool ep_place_active_ = false;
+    bool ep_place_auto_active_ = false;   // Wave-28Y: placements_ is the built-in table (B70_DSV41_EP_PLACE_AUTO)
     // Issue #505: the EP transport, resolved once at construction (dsv41_ep_p2p_policy.hpp).
     dsv41_ep::EpP2pMode ep_p2p_mode_ = dsv41_ep::EpP2pMode::Auto;
     // Wave-22W: B70_DSV41_VRAM_CAP_MIB per rank (empty = no cap; one value = every rank).
@@ -3839,9 +3895,14 @@ class DeepSeek41Graph final : public ModelGraph {
         // A file opts in by itself. Explicit EP_PLACE=0 is the identity control
         // for a matched run with the same environment and checkpoint.
         const char* path = std::getenv("B70_DSV41_EP_PLACE_FILE");
-        const bool use_file = env_flag("B70_DSV41_EP_PLACE", path && *path);
+        const auto resolve_place = [&](bool ep6_layout) {
+            return resolve_ep_place_mode(std::getenv("B70_DSV41_EP_PLACE"), path,
+                                         env_flag("B70_DSV41_EP_PLACE_AUTO", true), initial_mode, cfg.n_layers,
+                                         cfg.expert_count, ep6_layout);
+        };
+        EpPlaceMode place_mode = resolve_place(false);   // the built-in table waits for ep_plan_ below
+        const bool use_file = place_mode == EpPlaceMode::File;
         if (use_file) {
-            if (!path || !*path) throw std::invalid_argument("DeepSeek41: EP_PLACE requires B70_DSV41_EP_PLACE_FILE");
             placements_ = dsv41_ep::load_ep6_placement_file(path);
             ep_place_active_ = std::any_of(placements_.begin(), placements_.end(),
                                            [](const auto& p) { return !p.is_identity; });
@@ -3915,6 +3976,16 @@ class DeepSeek41Graph final : public ModelGraph {
                              size_t(*hi >> 20));
         }
         apply_placement();
+        // Wave-28Y: before the first load_card dry run. Reject an incompatible FILE before indexing global_of[r].
+        const bool ep6_layout = n_ranks_ == kRanks && ep_plan_.matches_ep6() && !embed_host_;
+        if (use_file && !ep6_layout)
+            throw std::invalid_argument(
+                "DeepSeek41: B70_DSV41_EP_PLACE_FILE is only supported on the 6-card Tier-0 EP6 path");
+        place_mode = resolve_place(ep6_layout);
+        if (place_mode == EpPlaceMode::Auto) {
+            placements_ = default_ep6_placements();
+            ep_place_active_ = ep_place_auto_active_ = true;
+        }
         scan_mxfp4_experts(gguf);   // before the first allocate_rank dry run sizes ex_a_batch
 
         std::array<size_t, kMaxRanks> need{}, weights{}, expert_w{}, runtime{}, transient_repack{};
@@ -3926,8 +3997,8 @@ class DeepSeek41Graph final : public ModelGraph {
                 load_card(gguf, r, L, blocks, plan_experts);
                 weights[size_t(r)] = L.bytes;
                 expert_w[size_t(r)] = L.ex_bytes;
-                // UniversalEngine selects quality after construction. Leave room for Balanced in that case too.
-                if ((!initial_mode || initial_mode == QualityMode::Balanced) && balanced_dense_dpas_)
+                // UniversalEngine selects quality after construction. Leave room for Balanced/Speed too.
+                if ((!initial_mode || initial_mode != QualityMode::Lossless) && balanced_dense_dpas_)
                     transient_repack[size_t(r)] = repack_scratch_estimate(r, split_head);
             }
         }
@@ -3969,11 +4040,14 @@ class DeepSeek41Graph final : public ModelGraph {
             std::fprintf(stderr, "[DeepSeek41] preflight: stepped max_chunk %d -> %d to fit free VRAM\n",
                          requested, max_chunk);
         ep6_fast_ = n_ranks_ == kRanks && ep_plan_.matches_ep6() && !embed_host_ && !offload_active_;
-        if (use_file && !ep6_fast_)
-            throw std::invalid_argument(
-                "DeepSeek41: B70_DSV41_EP_PLACE_FILE is only supported on the 6-card Tier-0 EP6 path");
-        std::fprintf(stderr, "[DeepSeek41] EP placement %s | path=%s embed_host=%d offload=%d\n",
-                     ep_plan_.describe().c_str(), ep6_fast_ ? "ep6" : "epn", int(embed_host_), int(offload_active_));
+        if (ep_place_after_offload(place_mode, ep6_fast_) != place_mode) {   // throws for a file
+            ep_place_active_ = ep_place_auto_active_ = false;
+            placements_.fill(dsv41_ep::make_identity_placement());
+        }
+        std::fprintf(stderr, "[DeepSeek41] EP placement %s | mode=%s path=%s embed_host=%d offload=%d ep_place_auto=%d\n",
+                     ep_plan_.describe().c_str(), ep_place_active_ ? "per-block" : "identity",
+                     ep6_fast_ ? "ep6" : "epn", int(embed_host_), int(offload_active_),
+                     int(ep_place_auto_active_));
         std::string short_cards;
         for (int r = 0; r < n_ranks_; ++r) {
             const size_t f = rep.free_bytes[size_t(r)];
@@ -4125,7 +4199,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
-                     "topk_dpas_batch=%d qa_norm_i8_fuse=%d\n",
+                     "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4186,7 +4260,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(use_mla_fast() && mla_direct_ && mla_wide_h64_), int(engram_raw_mxfp8_),
                      int(topk_wide32_), int(rope_cs_reuse_),
                      int(balanced_mode_ && balanced_topk_dpas_ && topk_dpas_batch_),
-                     int(qa_norm_i8_fuse_ && qkv_norm_rope_fuse_ && (use_q8p_int8(17) || use_q6k5k_int8(17))));
+                     int(qa_norm_i8_fuse_ && qkv_norm_rope_fuse_ && (use_q8p_int8(17) || use_q6k5k_int8(17))),
+                     int(topk_merge_wide_), int(ep_place_auto_active_));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -5627,7 +5702,7 @@ private:
                 batched = dsv41_attn::select_lightning_topk_wide(
                     q, slots, rk.iq, rk.iw, M, b.ratio, pick, rk.sel_scores, rk.sel_cap, rk.sel_idx, rk.sel_cap,
                     kTopKRows, kCandBlock, kCandTopKBlocks, fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_,
-                    topk_wide32_);
+                    topk_wide32_, topk_merge_wide_);
             }
             bool any_candidates = false;
             for (int m = 0; m < M; ++m) {
@@ -5640,7 +5715,8 @@ private:
                         wide_row_pos_[m], 1, b.ratio, pick, use ? cand : nullptr, use ? wide_k_blk_[m] : 0,
                         pick ? cand : nullptr, k_blk_out, topk_rows[b.il] + size_t(m) * kTopKRows, ks,
                         rk.sel_scores, rk.sel_cap, rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks,
-                        fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_);
+                        fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_, 7u, false,
+                        topk_merge_wide_);
                 }
                 if (ks < 0 || ks > kTopKRows || k_blk_out < 0 || k_blk_out > kCandTopKBlocks)
                     throw std::runtime_error("DeepSeek41: invalid wide lightning selection width");
@@ -5687,7 +5763,7 @@ private:
                                           k_blk_out, topk_rows[size_t(b.il)], ks, rk.sel_scores, rk.sel_cap,
                                           rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks,
                                           fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_, 7u,
-                                          topk_dpas_batch_);
+                                          topk_dpas_batch_, topk_merge_wide_);
         if (ks < 0 || ks > kTopKRows || k_blk_out < 0 || k_blk_out > kCandTopKBlocks)
             throw std::runtime_error("DeepSeek41: lightning selection returned an invalid width at block " +
                                      std::to_string(b.il));
@@ -9073,6 +9149,8 @@ public:
         // Wave-28X: bits 15 and 16.
         if (balanced_mode_ && balanced_topk_dpas_ && topk_dpas_batch_) k.quality_mode |= (1 << 15);
         if (dense_int8 && qkv_norm_rope_fuse_ && qa_norm_i8_fuse_) k.quality_mode |= (1 << 16);
+        // Wave-28Y: bit 17. Another expert placement moves the last bits of Balanced output.
+        if (ep_place_auto_active_ && balanced_mode_) k.quality_mode |= (1 << 17);
         if (k.has_mtp && moe_v2_ && moe_v3_) k.quality_mode |= (1 << 12);
         if (k.has_mtp && moe_v2_ && moe_v3_ && moe_v4_) k.quality_mode |= (1 << 13);
         return k;

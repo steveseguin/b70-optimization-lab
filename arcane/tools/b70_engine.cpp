@@ -2776,6 +2776,14 @@ int main(int argc, char** argv) {
             if (!handoff.key || std::strcmp(key, handoff.key) != 0) unset_env_var(key);
         if (handoff.key && !set_env_var(handoff.key, vision_path.c_str()))
             throw std::runtime_error("failed to pass --vision path to model factory");
+        // Wave-28Y: forward initial --mode to DeepSeek41Graph before experts load onto cards.
+        struct EnvClearGuard {
+            const char* key;
+            ~EnvClearGuard() { if (key) unset_env_var(key); }
+        } dsv41_mode_guard{"B70_DSV41_INITIAL_MODE"};
+        unset_env_var("B70_DSV41_INITIAL_MODE");
+        if (detected_arch == "deepseek41" && !set_env_var("B70_DSV41_INITIAL_MODE", b70::quality_mode_name(quality)))
+            throw std::runtime_error("failed to pass --mode to DeepSeek41Graph factory");
         if (!ple_path.empty()) b70::ple_compat_check(model_path, ple_path);
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,

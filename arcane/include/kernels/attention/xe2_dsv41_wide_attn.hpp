@@ -749,7 +749,7 @@ struct TopkMergeWideKernel {
         int32_t* dst = nullptr;
         if (count == a.total(m) - a.base)
             dst = pool ? at(a.slots.cand_out, m) : at(a.slots.topk_out, m);
-        op.run(a.scores + off, a.ids + off, dst, keys, it.get_local_linear_id(), 256,
+        op.run(a.scores + off, a.ids + off, dst, keys, it.get_local_linear_id(), it.get_local_range(0),
                [&](bool global = false) {
                    it.barrier(global ? sycl::access::fence_space::global_and_local
                                      : sycl::access::fence_space::local_space);
@@ -894,7 +894,7 @@ TopkPlan plan_topk(S& s, int M, int ratio, bool pick_cand_blocks, int top_k_rows
 inline void select_topk_wide_slice(
     sycl::queue& q, KernelWideTopkSlots& slots, const float* iq, const float* iw, int M, int ratio,
     bool pick_cand_blocks, float* scores, size_t scores_cap, int32_t* idx, size_t idx_cap,
-    int top_k_rows, int bs, int cand_topk_blocks, bool fast_topk, bool dpas_scorer) {
+    int top_k_rows, int bs, int cand_topk_blocks, bool fast_topk, bool dpas_scorer, bool merge_wide) {
     require(M >= 1 && M <= kKernelMaxSlots, "Invalid wide selection slice");
     const auto layout = detail::layout(top_k_rows, cand_topk_blocks);
     const int tile = detail::kTile / bs * bs;
@@ -904,6 +904,8 @@ inline void select_topk_wide_slice(
                                     scores, scores_cap, idx, idx_cap, iq, iw, dpas_scorer, buffers);
     const int total = plan.total, max_in = plan.max_in, max_kr = plan.max_kr, max_kb = plan.max_kb;
     slots = a.slots;
+    const size_t merge_wg = merge_wide && total
+                                ? q.get_device().get_info<sycl::info::device::max_work_group_size>() : 0;
     if (max_in) q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> tmp(detail::sort_size(max_in), h);
         h.parallel_for(sycl::nd_range<1>{size_t(M) * 256, 256}, TopkDedupWideKernel{a, tmp});
@@ -929,7 +931,9 @@ inline void select_topk_wide_slice(
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<uint64_t, 1> keys(cap, h);
             const size_t groups = size_t(M) * (max_kb ? 2 : 1);
-            h.parallel_for(sycl::nd_range<1>{groups * 256, 256}, TopkMergeWideKernel{a, M, keys});
+            const size_t lanes = groups <= detail::kTopkMergeWideGroups && merge_wg >= 512
+                                     ? detail::topk_merge_lanes(cap, merge_wg) : 256;
+            h.parallel_for(sycl::nd_range<1>{groups * lanes, lanes}, TopkMergeWideKernel{a, M, keys});
         });
         a.base += count;
     }
@@ -949,13 +953,9 @@ inline int topk_wide32_iters(const TopkTile& t, const int32_t* n_comp, const int
     return detail::kTile / rows;
 }
 
-// Wave-28W merge width. The sorting network's result does not depend on how many lanes share it, only its time does:
-// at most 32..64 groups run here, so 256 lanes leave the cores idle. Card 4, 4096 keys: 89 / 56 / 43 us for
-// 256 / 512 / 1024 lanes; 2048 keys 49 / 35 / 30; 1024 keys 31 / 25 / 26.
+// Wave-28W merge width: at most 32..64 groups run here (see detail::topk_merge_lanes).
 inline constexpr size_t topk_wide32_merge_lanes(int keys, size_t max_wg = 1024) {
-    size_t want = keys >= 2048 ? 1024 : 512;
-    while (want > 256 && want > max_wg) want /= 2;
-    return want;
+    return detail::topk_merge_lanes(keys, max_wg);
 }
 
 // The dpas_scorer stages of select_topk_wide_slice over a whole 17..32 slot batch that plan_topk has validated.
@@ -1014,11 +1014,12 @@ inline void select_topk_wide32(sycl::queue& q, const WideTopkSlots& s, const Top
 // host outputs, assigned before return. Device outputs follow queue order.
 // Slice i uses scratch rows [16 i, 16 i + n) exactly as one M-row launch would.
 // wide32 (needs dpas_scorer): 17..32 slots take that one launch per stage, with equal bits.
+// merge_wide (Wave-28Y): slices of 1..16 slots merge with 512 or 1024 lanes instead of 256, with equal bits.
 inline bool select_lightning_topk_wide(
     sycl::queue& q, WideTopkSlots& slots, const float* iq, const float* iw, int M, int ratio,
     bool pick_cand_blocks, float* scores, size_t scores_cap, int32_t* idx, size_t idx_cap,
     int top_k_rows = kTopK, int bs = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks,
-    bool fast_topk = false, bool dpas_scorer = false, bool wide32 = false) {
+    bool fast_topk = false, bool dpas_scorer = false, bool wide32 = false, bool merge_wide = true) {
     using namespace wide_detail;
     check_shape(q, M, ratio);
     const auto layout = detail::layout(top_k_rows, cand_topk_blocks);
@@ -1048,7 +1049,7 @@ inline bool select_lightning_topk_wide(
                                iw ? iw + size_t(x.first) * kIdxHeads : nullptr, x.count, ratio, pick_cand_blocks,
                                scores ? scores + off : nullptr, scores_cap - std::min(scores_cap, off),
                                idx ? idx + off : nullptr, idx_cap - std::min(idx_cap, off), top_k_rows, bs,
-                               cand_topk_blocks, fast_topk, dpas_scorer);
+                               cand_topk_blocks, fast_topk, dpas_scorer, merge_wide);
         unslice_wide_outputs(slots, ks, x);
     }
     return true;

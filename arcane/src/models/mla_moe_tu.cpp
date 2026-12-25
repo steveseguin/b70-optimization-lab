@@ -2,6 +2,9 @@
 #include "dsv41_wide_cache_api.hpp"
 #include "mla_moe_graph.hpp"
 #include "deepseek41_graph.hpp"  // Wave-17H: the only translation unit that includes the DeepSeek-V4.1 graph
+#include <cstdlib>
+#include <optional>
+#include <string_view>
 namespace b70 {
 
 bool dsv41_supports_wide_prefix_cache(const ModelGraphBase* g) noexcept {
@@ -21,7 +24,14 @@ std::unique_ptr<ModelGraphBase> make_mla_moe_graph(const GGUFFile& gguf, const s
 }
 std::unique_ptr<ModelGraphBase> make_deepseek41_graph(const GGUFFile& gguf, const std::vector<int>& cards,
                                                   int ctx_limit, bool use_q8_kv, int num_slots) {
-    return std::make_unique<DeepSeek41Graph>(gguf, cards, ctx_limit, use_q8_kv, num_slots);
+    // Wave-28Y: let DeepSeek41Graph see Balanced/Speed before loading experts onto cards (B70_DSV41_EP_PLACE_AUTO).
+    std::optional<QualityMode> initial_mode;
+    if (const char* m = std::getenv("B70_DSV41_INITIAL_MODE"); m && *m) {
+        const std::string_view sv(m);
+        if (sv == "balanced") initial_mode = QualityMode::Balanced;
+        else if (sv == "speed") initial_mode = QualityMode::Speed;
+    }
+    return std::make_unique<DeepSeek41Graph>(gguf, cards, ctx_limit, use_q8_kv, num_slots, initial_mode);
 }
 } // namespace b70
 

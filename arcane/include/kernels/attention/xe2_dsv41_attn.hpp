@@ -217,6 +217,17 @@ inline void unique_blocks(const int32_t* src, int32_t* dst, int count, int block
         dst[i] = ids[i] && (!i || ids[i] != ids[i - 1]) ? int(~ids[i]) : -1;
 }
 
+// Merge width of a launch with few work-groups. The sorting network's result does not depend on how many lanes share
+// it, only its time does: 256 lanes leave the cores idle when only a few groups run. Card 4, 4096 keys: 89 / 56 / 43 us
+// for 256 / 512 / 1024 lanes; 2048 keys 49 / 35 / 30; 1024 keys 31 / 25 / 26.
+inline constexpr size_t topk_merge_lanes(int keys, size_t max_wg = 1024) {
+    size_t want = keys >= 2048 ? 1024 : 512;
+    while (want > 256 && want > max_wg) want /= 2;
+    return want;
+}
+// Wave-28Y: up to this many merge groups per launch widen; more of them already fill the card with 256 lanes each.
+inline constexpr size_t kTopkMergeWideGroups = 64;
+
 // A restricted list may contain invalid IDs, duplicates or a partial last
 // block. Keep genuine masked rows and use n_comp for any missing slots so
 // that a visible row outside the candidate set can never leak into attention.
@@ -1276,7 +1287,9 @@ inline void select_lightning_topk(
     int32_t* topk_sorted_out, int& k_sel_out, float* scratch_scores_dev, size_t scratch_floats_cap,
     int32_t* scratch_idx_dev, size_t scratch_idx_cap, int top_k_rows = kTopK,
     int cand_block_size = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks,
-    bool fast_topk = false, bool dpas_scorer = false, unsigned stages = 7u, bool dpas_batch = false) {
+    bool fast_topk = false, bool dpas_scorer = false, unsigned stages = 7u, bool dpas_batch = false,
+    bool merge_wide = true) {
+    // merge_wide (Wave-28Y): 512 or 1024 merge lanes when at most 64 merge groups run; equal bits.
     // dpas_batch (Wave-28X): with dpas_scorer, batches of 96 and more queries on unrestricted rows; equal bits.
     // dpas_scorer (Wave-20Y, opt-in, lossy order): Xe2 XMX scorer; falls back on Xe-LPG.
     // stages: profiling mask (1 dedup, 2 score, 4 merge); results are only valid at 7.
@@ -1311,6 +1324,8 @@ inline void select_lightning_topk(
     const int tile = detail::kTile / bs * bs;
     const int total = restricted ? k_blk_in * bs : n_comp;
     const int stride = layout.stride();
+    const size_t merge_wg = merge_wide && (stages & 4u)
+                                ? q.get_device().get_info<sycl::info::device::max_work_group_size>() : 0;
     for (int first = 0; first < M;) {
         const int batch = std::min(M - first, detail::kQueries);
         if (restricted && (stages & 1u)) {
@@ -1463,7 +1478,9 @@ inline void select_lightning_topk(
             if (stages & 4u) q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<uint64_t, 1> keys(cap, h);
                 const size_t groups = size_t(batch) * (kb ? 2 : 1);
-                h.parallel_for(sycl::nd_range<1>{groups * 256, 256}, detail::Kernel{[=](sycl::nd_item<1> it) {
+                const size_t lanes = groups <= detail::kTopkMergeWideGroups && merge_wg >= 512
+                                         ? detail::topk_merge_lanes(cap, merge_wg) : 256;
+                h.parallel_for(sycl::nd_range<1>{groups * lanes, lanes}, detail::Kernel{[=](sycl::nd_item<1> it) {
                     const int group = it.get_group(0), t = group % batch;
                     const bool pool = group >= batch;
                     const int m = t + first;
@@ -1473,7 +1490,7 @@ inline void select_lightning_topk(
                     int32_t* dst = nullptr;
                     if (last) dst = pool ? cand_blocks_out + size_t(m) * kb : topk_sorted_out + size_t(m) * kr;
                     op.run(scratch_scores_dev + t * stride, scratch_idx_dev + t * stride, dst,
-                           keys, it.get_local_linear_id(), 256,
+                           keys, it.get_local_linear_id(), it.get_local_range(0),
                            [&](bool global = false) {
                                it.barrier(global ? sycl::access::fence_space::global_and_local
                                                  : sycl::access::fence_space::local_space);
