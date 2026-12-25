@@ -2,10 +2,13 @@
 
 **December 24, 2026 EST — `steve-b70s` now has one 32 GiB B70.** The former
 four-card LAN server is down. Arcane saw card 0 at `0000:43:00.0` and matched
-the CPU reference in all 200 Q5_0 embedding cases. No model was loaded.
-Memory blocks 53–57 were offline. Root had 28.6 GiB available, below the
-storage check's default 50 GiB reserve. Verify storage before pulling weights.
-[Single-card check and local work archive](notes/2026-12-24-steve-b70s-single-card.md)
+the CPU reference in all 200 Q5_0 embedding cases. The release quickstart
+and a source build both generated text on Qwen3.5-4B Q4_K_M at 8K.
+The server exited cleanly. Memory blocks 53–57 were offline. Root had
+54.6 GiB free after cleanup and setup, close to the 50 GiB reserve.
+No USB storage appeared. Verify space before pulling more weights.
+See the [first-run tests, driver and firmware checks](notes/2026-12-24-steve-b70s-first-run.md)
+and [single-card check and local work archive](notes/2026-12-24-steve-b70s-single-card.md).
 
 - Dec 25 (UTC) **Wave-28Z — DeepSeek-V4.1-Flash-1214 `0-ULP` Owner-Side INT8 Pre-Export + `Q6/Q5::unit` `TeamKernel::stage` (**`ep_moe_s 10.258→10.105 s [-152.8 ms, -1.49%!]`, `wo_ab_s 2.515→2.494 s [-21.4 ms]`, `qkv_proj_s 2.030→2.021 s [-9.1 ms]`**; **`1×6 s32` NEW ATHs**: **`shared C=32` `414.5→417.8 out [+0.80%] / 437.7 steady ATH [+0.89%] / 6,743.7 PF ATH [+0.57%] / 100.2 rpm / ITL p50 49.4 ms`**, **`shared C=16` `6,721.1 PF ATH [+0.96%] / TTFT 2,305 ms`**, **`indep C=32` `164.7 out / TTFT -485 ms / ITL p50 49.9 ms`**, **`indep C=16` `136.6 out / 1,570.0 PF ATH`**; **`P8192` peak `2,208.32` ATH, `P4096` peak `1,915.63` ATH, `ep_prof_P4096 1,774.8→1,802.6 [+1.57%]`** [`dispatch_enq 0.705→0.660 s`]; **`10/10` exact `0-ULP` parity [`4/4` LL + `6/6` Bal]**, `C=20` coherence `20/20`, `0 B` extra VRAM, `0` new spills)** on `b70_engine` `795f91874595` (`228 MiB`, 1-TU `mla_moe_tu.o` only, `7/8` reused, `images=62`, `kernels=5333 (+23)`, `spills=6 (+0)`, `priv=21 (+0)`, `tb=33 (+0)`, `new_or_changed=[]`, `TOTAL_NEW_GPU_FAULTS=0`):
   - **Code & Audits (`dsv41_ep.hpp`, `deepseek41_{moe_int8_fast,q6k5k_int8_fast,graph}.hpp`, `test_w28z_dsv41_ep_tokrows_gpu.cpp`, `0` new `HostCacheKey` bits; `Carbon Pro 187f1c44` `GO 0/0/5` + `Astra 6.3 high` `0/1/4` — P1 `legacy_x_bytes` scratch-eligibility check + exact `"0"` `unit_stage` env parse + `ep_fp16_pull_` log + `_WIN32` `_putenv_s` & `compared` count folded; also committed periodic Astra `xhigh` W28W–28Y `GO 0/0/6` in tracker Section Q; `BMG 77s / XELPG 57s, 0w`):** Owner `ExportKernel` packs `6,400 B/row` + `x_hf` inside existing `off_norm_x_[ph]` (`-37.5%` peer P2P pull, skips peer `QuantKernel`); `64/128 K` `TeamKernel::stage` speeds up `Q6_K`/`Q5_K` dense shapes. Flags: `B70_DSV41_EP_PREEXPORT_I8=0`, `B70_DSV41_Q6K5K_UNIT_STAGE=0`. Next: **Wave-29A** (Carbon Pro scout: `hc_norm_s` fusion + `M=160..255` thresholds, `Q8_0_P wo_b WK=6`, `TeamKernel<4/6,2>`). See `results/deepseek41-wave28z.{json,md}`.
