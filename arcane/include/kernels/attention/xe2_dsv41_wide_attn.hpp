@@ -126,9 +126,9 @@ template<class T, size_t... I>
     return v;
 }
 
-template<class T>
-[[gnu::always_inline]] inline T at(const T (&a)[kKernelMaxSlots], int m) {
-    return select_arg(a, m, std::make_index_sequence<kKernelMaxSlots - 1>{});
+template<class T, size_t N>
+[[gnu::always_inline]] inline T at(const T (&a)[N], int m) {
+    return select_arg(a, m, std::make_index_sequence<N - 1>{});
 }
 
 inline void check_shape(sycl::queue& q, int M, int ratio) {
@@ -756,6 +756,96 @@ struct TopkMergeWideKernel {
                });
     }
 };
+
+// Wave-28W: 17..32 slots in one launch per stage instead of two in-order slices of kKernelMaxSlots. Every slot
+// is still its own work-group(s) running the same code on the same scratch row, so all bits, scratch included,
+// match the slices. A stage carries only the per-slot fields it reads, to keep the argument blocks small
+// (536 / 576 / 1064 bytes; a WideTopkSlotsN<32> is 1792).
+struct TopkTile {
+    int stride, block_offset, bs, tile, base;
+    static int total(int nc, int kb, int bs) { return kb ? kb * bs : nc; }
+    int count(int nc, int kb) const { return std::min(tile, total(nc, kb, bs) - base); }
+};
+
+struct TopkDedupWide32Args {
+    const int32_t* cand_in[kMaxWideSlots];
+    int32_t n_comp[kMaxWideSlots], k_blk_in[kMaxWideSlots];
+    int32_t* ids;
+    int stride, block_offset, bs;
+};
+
+struct TopkDpasWide32Args {
+    const sycl::half* comp_rows_f16[kMaxWideSlots];
+    int32_t n_comp[kMaxWideSlots], k_blk_in[kMaxWideSlots];
+    const float *iq, *iw;
+    float* scores;
+    int32_t* ids;
+    TopkTile t;
+    int wgs, iters;
+};
+
+struct TopkMergeWide32Args {
+    int32_t *cand_out[kMaxWideSlots], *topk_out[kMaxWideSlots];
+    int32_t n_comp[kMaxWideSlots], k_blk_in[kMaxWideSlots], k_blk_out[kMaxWideSlots], k_sel_out[kMaxWideSlots];
+    float* scores;
+    int32_t* ids;
+    TopkTile t;
+    int M;
+};
+static_assert(sizeof(TopkDedupWide32Args) <= 536 && sizeof(TopkDpasWide32Args) <= 576 &&
+              sizeof(TopkMergeWide32Args) <= 1072);
+
+struct TopkDedupWide32Kernel {
+    TopkDedupWide32Args a;
+    sycl::local_accessor<uint32_t, 1> tmp;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simt_props(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = it.get_group(0), nc = at(a.n_comp, m), kb = at(a.k_blk_in, m);
+        if (!nc || !kb) return;
+        detail::unique_blocks(at(a.cand_in, m), a.ids + m * a.stride + a.block_offset, kb,
+                              detail::ceil_div(nc, a.bs), tmp, it.get_local_linear_id(), it.get_local_range(0),
+                              [&] { it.barrier(sycl::access::fence_space::local_space); });
+    }
+};
+
+struct TopkDpasWide32Kernel {
+    using Scorer = detail::TopkDpasScorer<true>;
+    static constexpr int rows = Scorer::kThreads * Scorer::kRows;   // per work-group and iteration
+    TopkDpasWide32Args a;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return dpas_detail::tree_dpas_props(); }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int m = it.get_group(0) / a.wgs, nc = at(a.n_comp, m), kb = at(a.k_blk_in, m);
+        const int count = a.t.count(nc, kb);
+        if (int(it.get_group(0) % a.wgs) * a.iters * rows >= count) return;
+        // As in TopkDpasWideKernel: visible = (pos0 + m + 1) / 1 = nc.
+        Scorer{at(a.comp_rows_f16, m), a.iq, a.iw, a.scores, a.ids, nc - 1 - m, 0, 1, nc, a.t.base, count,
+               a.t.bs, a.t.stride, a.t.block_offset, a.wgs, a.iters, kb != 0}(it);
+    }
+};
+
+struct TopkMergeWide32Kernel {
+    TopkMergeWide32Args a;
+    sycl::local_accessor<uint64_t, 1> keys;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simt_props(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const int group = it.get_group(0), m = group % a.M, nc = at(a.n_comp, m), kb = at(a.k_blk_in, m);
+        const int count = a.t.count(nc, kb), bs = a.t.bs;
+        if (count <= 0) return;
+        const bool pool = group >= a.M;
+        const int off = m * a.t.stride;
+        const detail::Merge op{pool ? a.t.block_offset : detail::kTile,
+                               pool ? detail::ceil_div(count, bs) : count,
+                               pool ? at(a.k_blk_out, m) : at(a.k_sel_out, m),
+                               pool ? detail::ceil_div(nc, bs) : nc, a.t.base, bs, nc, pool, count};
+        int32_t* dst = nullptr;
+        if (count == TopkTile::total(nc, kb, bs) - a.t.base) dst = pool ? at(a.cand_out, m) : at(a.topk_out, m);
+        op.run(a.scores + off, a.ids + off, dst, keys, it.get_local_linear_id(), it.get_local_range(0),
+               [&](bool global = false) {
+                   it.barrier(global ? sycl::access::fence_space::global_and_local
+                                     : sycl::access::fence_space::local_space);
+               });
+    }
+};
 } // namespace wide_detail
 
 namespace wide_detail {
@@ -844,16 +934,91 @@ inline void select_topk_wide_slice(
         a.base += count;
     }
 }
+
+// Wave-28W scorer geometry. A work-group splits the query into SLM once and then scores 128 rows per iteration, so
+// more iterations share that set-up over more rows. Card-4 sweep: the fewest iterations that keep the live groups
+// below one full wave (32 cores x 4 groups of 16 threads) win or tie; a second, part-filled wave costs 10-20 us.
+inline int topk_wide32_iters(const TopkTile& t, const int32_t* n_comp, const int32_t* k_blk_in, int M) {
+    constexpr int rows = TopkDpasWide32Kernel::rows, wave = 120;
+    for (int iters = 1; iters < detail::kTile / rows; ++iters) {
+        int groups = 0;
+        for (int m = 0; m < M; ++m)
+            groups += detail::ceil_div(std::max(0, t.count(n_comp[m], k_blk_in[m])), rows * iters);
+        if (groups <= wave) return iters;
+    }
+    return detail::kTile / rows;
+}
+
+// Wave-28W merge width. The sorting network's result does not depend on how many lanes share it, only its time does:
+// at most 32..64 groups run here, so 256 lanes leave the cores idle. Card 4, 4096 keys: 89 / 56 / 43 us for
+// 256 / 512 / 1024 lanes; 2048 keys 49 / 35 / 30; 1024 keys 31 / 25 / 26.
+inline constexpr size_t topk_wide32_merge_lanes(int keys, size_t max_wg = 1024) {
+    size_t want = keys >= 2048 ? 1024 : 512;
+    while (want > 256 && want > max_wg) want /= 2;
+    return want;
+}
+
+// The dpas_scorer stages of select_topk_wide_slice over a whole 17..32 slot batch that plan_topk has validated.
+inline void select_topk_wide32(sycl::queue& q, const WideTopkSlots& s, const TopkPlan& p, const float* iq,
+                               const float* iw, int M, float* scores, int32_t* idx, const detail::Layout& layout,
+                               int bs) {
+    require(M > kKernelMaxSlots && M <= kMaxWideSlots, "Invalid 32-slot wide selection");
+    TopkDedupWide32Args d{};
+    TopkDpasWide32Args c{};
+    TopkMergeWide32Args g{};
+    for (int m = 0; m < M; ++m) {
+        d.cand_in[m] = s.cand_in[m];
+        c.comp_rows_f16[m] = s.comp_rows_f16[m];
+        g.cand_out[m] = s.cand_out[m];
+        g.topk_out[m] = s.topk_out[m];
+        d.n_comp[m] = c.n_comp[m] = g.n_comp[m] = s.n_comp[m];
+        d.k_blk_in[m] = c.k_blk_in[m] = g.k_blk_in[m] = s.k_blk_in[m];
+        g.k_blk_out[m] = s.k_blk_out[m];
+        g.k_sel_out[m] = s.k_sel_out[m];
+    }
+    c.iq = iq;
+    c.iw = iw;
+    c.scores = g.scores = scores;
+    d.ids = c.ids = g.ids = idx;
+    d.stride = layout.stride();
+    d.block_offset = layout.block_offset();
+    d.bs = bs;
+    g.M = M;
+    const size_t max_wg = q.get_device().get_info<sycl::info::device::max_work_group_size>();
+    TopkTile t{layout.stride(), layout.block_offset(), bs, detail::kTile / bs * bs, 0};
+    if (p.max_in) q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> tmp(detail::sort_size(p.max_in), h);
+        h.parallel_for(sycl::nd_range<1>{size_t(M) * 256, 256}, TopkDedupWide32Kernel{d, tmp});
+    });
+    while (t.base < p.total) {
+        using K = TopkDpasWide32Kernel;
+        const int count = std::min(p.total - t.base, t.tile);
+        c.t = g.t = t;
+        c.iters = topk_wide32_iters(t, c.n_comp, c.k_blk_in, M);
+        c.wgs = detail::ceil_div(count, K::rows * c.iters);
+        q.parallel_for(sycl::nd_range<1>{size_t(M) * c.wgs * K::Scorer::kThreads, K::Scorer::kThreads}, K{c});
+        const int cap = detail::sort_size(
+            std::max(count + p.max_kr, p.max_kb ? detail::ceil_div(count, bs) + p.max_kb : 0));
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint64_t, 1> keys(cap, h);
+            const size_t groups = size_t(M) * (p.max_kb ? 2 : 1);
+            const size_t lanes = topk_wide32_merge_lanes(cap, max_wg);
+            h.parallel_for(sycl::nd_range<1>{groups * lanes, lanes}, TopkMergeWide32Kernel{g, keys});
+        });
+        t.base += count;
+    }
+}
 } // namespace wide_detail
 
 // cand_in[m] selects restricted scoring for that slot only. The lengths are
 // host outputs, assigned before return. Device outputs follow queue order.
 // Slice i uses scratch rows [16 i, 16 i + n) exactly as one M-row launch would.
+// wide32 (needs dpas_scorer): 17..32 slots take that one launch per stage, with equal bits.
 inline bool select_lightning_topk_wide(
     sycl::queue& q, WideTopkSlots& slots, const float* iq, const float* iw, int M, int ratio,
     bool pick_cand_blocks, float* scores, size_t scores_cap, int32_t* idx, size_t idx_cap,
     int top_k_rows = kTopK, int bs = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks,
-    bool fast_topk = false, bool dpas_scorer = false) {
+    bool fast_topk = false, bool dpas_scorer = false, bool wide32 = false) {
     using namespace wide_detail;
     check_shape(q, M, ratio);
     const auto layout = detail::layout(top_k_rows, cand_topk_blocks);
@@ -862,8 +1027,16 @@ inline bool select_lightning_topk_wide(
     if (M > kKernelMaxSlots) {
         WideTopkSlots all = slots;
         Buffers buffers;
-        any = plan_topk(all, M, ratio, pick_cand_blocks, top_k_rows, bs, cand_topk_blocks, layout, scores,
-                        scores_cap, idx, idx_cap, iq, iw, dpas_scorer, buffers).total > 0;
+        const TopkPlan plan = plan_topk(all, M, ratio, pick_cand_blocks, top_k_rows, bs, cand_topk_blocks, layout,
+                                        scores, scores_cap, idx, idx_cap, iq, iw, dpas_scorer, buffers);
+        const size_t max_wg = q.get_device().get_info<sycl::info::device::max_work_group_size>();
+        const bool dpas_al16 = ((uintptr_t(scores) | uintptr_t(idx)) & 15u) == 0 && (layout.stride() & 3) == 0;
+        if (wide32 && dpas_scorer && dpas_al16 && max_wg >= 256) {
+            slots = all;
+            select_topk_wide32(q, slots, plan, iq, iw, M, scores, idx, layout, bs);
+            return true;
+        }
+        any = plan.total > 0;
     }
     const size_t stride = layout.stride();
     for (int i = 0; i < wide_slice_count(M); ++i) {

@@ -1435,6 +1435,7 @@ class DeepSeek41Graph final : public ModelGraph {
         float *iq = nullptr, *iw = nullptr, *sel_scores = nullptr;
         int32_t *cand = nullptr, *sel_idx = nullptr;   // cand [M, 2048]: source 20's blocks on ranks 3, 4, 5
         size_t sel_cap = 0;
+        bool rope_cs_ready[2] = {};   // Wave-28W: this wide step's tables behind sel_scores, see rope_cs_table
         sycl::half* win_scratch = nullptr;
         dsv41_attn::MlaSplitKScratch mla_splitk_ws;
         float* router_logits = nullptr;
@@ -1507,6 +1508,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool moe_layout_valid_ = true;
     bool fast_lightning_topk_ = env_flag("B70_DSV41_FAST_LIGHTNING_TOPK", true);
     bool balanced_topk_dpas_ = env_flag("B70_DSV41_BALANCED_TOPK_DPAS", true);
+    // Wave-28W: wide steps of 17..32 slots select in one launch per stage, not two 16-slot slices; equal bits.
+    bool topk_wide32_ = env_flag("B70_DSV41_TOPK_WIDE32", true);
+    bool rope_cs_reuse_ = env_flag("B70_DSV41_ROPE_CS_REUSE", true);   // Wave-28W: one RoPE table per step, not per block
     bool fast_f32_matmul_ = env_flag("B70_DSV41_FAST_F32_MATMUL", true);
     bool f32_dpas_ = env_flag("B70_DSV41_F32_DPAS", true);
     bool f32_dpas_slm_ = env_flag("B70_DSV41_F32_DPAS_SLM", true);
@@ -4116,7 +4120,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
-                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d\n",
+                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4174,7 +4178,8 @@ class DeepSeek41Graph final : public ModelGraph {
 #else
                      0,
 #endif
-                     int(use_mla_fast() && mla_direct_ && mla_wide_h64_), int(engram_raw_mxfp8_));
+                     int(use_mla_fast() && mla_direct_ && mla_wide_h64_), int(engram_raw_mxfp8_),
+                     int(topk_wide32_), int(rope_cs_reuse_));
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4586,15 +4591,31 @@ private:
                dsv41_q8p_int8::try_dual_qkv(q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.attn, rk.qa, rk.kv_raw, M);
 #endif
     }
-    // qr_hf [M, kQLora] with at least twice its size behind it; rk.cat holds the filled RoPE table.
-    bool try_wqb_rope_int8(sycl::queue& q, const Block& b, Rank& rk, sycl::half* qr_hf, int M) const {
+    // The filled [M, 64] RoPE table, null if declined. It normally takes rk.cat, which wo_a overwrites in every block.
+    // A wide step's positions are fixed and its top-k uses only the first M rows of sel_scores, so the next row keeps
+    // the step's two tables (ratio 0; ratios 1 and 2 share one) for every block of the rank.
+    const float* rope_cs_table(sycl::queue& q, const Block& b, Rank& rk, int pos0, int M, const int32_t* tree_pos) const {
+        float* cs = rk.cat;
+        bool* ready = nullptr;
+        if (rope_cs_reuse_ && wide_step_active_ && tree_pos && M <= dsv41_attn::kMaxWideSlots && rk.sel_scores &&
+            uintptr_t(rk.sel_scores) % 64 == 0 && rk.sel_cap >= dsv41_attn::select_scratch_floats_needed(M + 1)) {
+            cs = rk.sel_scores + dsv41_attn::select_scratch_floats_needed(M) + (b.ratio ? 64 * dsv41_attn::kMaxWideSlots : 0);
+            ready = &rk.rope_cs_ready[b.ratio != 0];
+            if (*ready) return cs;
+        }
+        if (!dsv41_unsloth_bal::try_launch_rope_cs_table(q, cs, pos0, M, b.ratio, tree_pos)) return nullptr;
+        if (ready) *ready = true;
+        return cs;
+    }
+    // qr_hf [M, kQLora] with at least twice its size behind it; cs is the filled RoPE table.
+    bool try_wqb_rope_int8(sycl::queue& q, const Block& b, Rank& rk, sycl::half* qr_hf, const float* cs, int M) const {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
-        (void)q; (void)b; (void)rk; (void)qr_hf; (void)M;
+        (void)q; (void)b; (void)rk; (void)qr_hf; (void)cs; (void)M;
         return false;
 #else
         using namespace dsv41_graph_detail;
         return use_q8p_int8(M) && b.wq_b.N == kQDim && b.wq_b.K == kQLora &&
-               dsv41_q8p_int8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, qr_hf + size_t(M) * kQLora, rk.q, rk.cat, M);
+               dsv41_q8p_int8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, qr_hf + size_t(M) * kQLora, rk.q, cs, M);
 #endif
     }
     // sh_gate / sh_up into rk.sh_g / rk.sh_u; the int8 rows take rk.sh_a, which the SwiGLU then overwrites.
@@ -4639,8 +4660,8 @@ private:
                dsv41_q6k5k_int8::try_dual_qkv(q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.attn, rk.qa, rk.kv_raw, M, dense_v2_);
 #endif
     }
-    // qr_hf: the FP16 qr if the q_a norm left one, else null for the FP32 rk.qr. The RoPE table goes to rk.cat and the
-    // int8 rows to rk.attn; both are idle here.
+    // qr_hf: the FP16 qr if the q_a norm left one, else null for the FP32 rk.qr. The int8 rows go to rk.attn, idle
+    // here, and the RoPE table where rope_cs_table puts it.
     bool try_wqb_rope_q6k_int8(sycl::queue& q, const Block& b, Rank& rk, const sycl::half* qr_hf, int pos0, int M,
                                const int32_t* tree_pos) const {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
@@ -4649,11 +4670,11 @@ private:
 #else
         using namespace dsv41_graph_detail;
         namespace i8 = dsv41_q6k5k_int8;
-        if (!use_q6k5k_int8(M) || !i8::wqb_wins(M) || !xmx_kquant(b.wq_b, GGML_Q6_K, kQDim, kQLora) ||
-            !dsv41_unsloth_bal::try_launch_rope_cs_table(q, rk.cat, pos0, M, b.ratio, tree_pos))
-            return false;
-        return qr_hf ? i8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, rk.attn, rk.q, rk.cat, M, dense_v2_)
-                     : i8::try_wqb_rope(q, b.wq_b.ptr, rk.qr, rk.attn, rk.q, rk.cat, M, dense_v2_);
+        if (!use_q6k5k_int8(M) || !i8::wqb_wins(M) || !xmx_kquant(b.wq_b, GGML_Q6_K, kQDim, kQLora)) return false;
+        const float* cs = rope_cs_table(q, b, rk, pos0, M, tree_pos);
+        if (!cs) return false;
+        return qr_hf ? i8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, rk.attn, rk.q, cs, M, dense_v2_)
+                     : i8::try_wqb_rope(q, b.wq_b.ptr, rk.qr, rk.attn, rk.q, cs, M, dense_v2_);
 #endif
     }
     // wo_a and wo_b of a Q6_K block. rk.attn is FP16 when the MLA packed it, else FP32. rk.q (its last reader was the MLA)
@@ -5569,7 +5590,8 @@ private:
                 }
                 batched = dsv41_attn::select_lightning_topk_wide(
                     q, slots, rk.iq, rk.iw, M, b.ratio, pick, rk.sel_scores, rk.sel_cap, rk.sel_idx, rk.sel_cap,
-                    kTopKRows, kCandBlock, kCandTopKBlocks, fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_);
+                    kTopKRows, kCandBlock, kCandTopKBlocks, fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_,
+                    topk_wide32_);
             }
             bool any_candidates = false;
             for (int m = 0; m < M; ++m) {
@@ -6011,11 +6033,11 @@ private:
             return false;
 #else
             if (!qkv_fused) dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, qr_p, size_t(M) * kQLora);
-            if (!dsv41_unsloth_bal::try_launch_rope_cs_table(q, rk.cat, pos0, M, b.ratio, tree_pos))
-                throw std::logic_error("DeepSeek41: validated fast M32 wq_b RoPE table declined");
-            if (try_wqb_rope_int8(q, b, rk, qr_p, M)) return true;
+            const float* cs = rope_cs_table(q, b, rk, pos0, M, tree_pos);
+            if (!cs) throw std::logic_error("DeepSeek41: validated fast M32 wq_b RoPE table declined");
+            if (try_wqb_rope_int8(q, b, rk, qr_p, cs, M)) return true;
             namespace qpf = dsv41_q8p_pf::detail;
-            qpf::submit_wqb_rope(q, b.wq_b.ptr, qr_p, rk.q, rk.cat, b.wq_b.N, b.wq_b.K, M, use_q8p_v2(M));
+            qpf::submit_wqb_rope(q, b.wq_b.ptr, qr_p, rk.q, cs, b.wq_b.N, b.wq_b.K, M, use_q8p_v2(M));
             return true;
 #endif
         };
@@ -6047,7 +6069,7 @@ private:
                 dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, qr_p, size_t(M) * kQLora);
             if (use_q8p_int8(M) && !dsv41_unsloth_bal::try_launch_rope_cs_table(q, rk.cat, pos0, M, b.ratio))
                 throw std::logic_error("DeepSeek41: validated INT8 wq_b RoPE table declined");
-            if (!try_wqb_rope_int8(q, b, rk, qr_p, M) && !dsv41_q8p_pf::try_launch_q8p_fp16_wqb_rope(
+            if (!try_wqb_rope_int8(q, b, rk, qr_p, rk.cat, M) && !dsv41_q8p_pf::try_launch_q8p_fp16_wqb_rope(
                     q, b.wq_b.ptr, qr_p, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K,
                     use_q8p_v2(M)))
                 throw std::logic_error("DeepSeek41: Q8_0_P wq_b+RoPE prefill rejected after validation");
@@ -7939,8 +7961,10 @@ private:
                 next_prefill_ready_ = true;
             }
             if (wide_step_active_) {
-                for (int r = 0; r < n_ranks_; ++r)
+                for (int r = 0; r < n_ranks_; ++r) {
                     set_wide_positions(devs[r].q, ranks[r].tree_pos_dev, wide_row_pos_, M);
+                    ranks[r].rope_cs_ready[0] = ranks[r].rope_cs_ready[1] = false;
+                }
             } else if (verify_tree_active_) {
                 for (int r = 0; r < n_ranks_; ++r)
                     dsv41_attn::set_tree_positions(devs[size_t(r)].q, ranks[size_t(r)].tree_pos_dev, pos0,
