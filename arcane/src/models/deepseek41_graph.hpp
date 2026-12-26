@@ -71,6 +71,7 @@
 #include <vector>
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1610,6 +1611,13 @@ class DeepSeek41Graph final : public ModelGraph {
     bool topk_merge_wide_ = env_flag("B70_DSV41_TOPK_MERGE_WIDE", true);
     // Wave-28X: prefill batches of >= 96 rows score unrestricted top-k rows eight queries at a time; equal bits.
     bool topk_dpas_batch_ = env_flag("B70_DSV41_TOPK_DPAS_BATCH", true);
+    // Wave-30E: the merge of a prefill tile selects its 512 rows and inserts its blocks instead of sorting 4096 keys, and
+    // chunks of >= 96 rows score candidate lists (sources 24..36) eight queries at a time; equal bits.
+    bool topk_fast_merge_ = env_flag("B70_DSV41_TOPK_FAST_MERGE", true);
+    bool topk_restricted_fast_ = env_flag("B70_DSV41_TOPK_RESTRICTED_FAST", true);
+    // Profiling only: the parts of select_lightning_topk that select_topk_s times (1 dedup, 2 score, 4 merge). See attention().
+    const unsigned topk_stages_env_ = parse_topk_stages(std::getenv("B70_DSV41_TOPK_STAGES"));
+    unsigned topk_stages_ = 7u;
     // Wave-30B (#637): prefill chunks of >= 288 rows select source 20's rows and candidates on ranks 3, 4 and 5; equal bits.
     bool dist_idx20_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_DIST_IDX20");
     // Wave-28X: the q_a norm rounds qr to the INT8 rows of wq_b itself (17 <= M < 256, Q8_0_P and Q6_K blocks).
@@ -1893,6 +1901,8 @@ class DeepSeek41Graph final : public ModelGraph {
     std::vector<int32_t>& lookup_hist_ = slot_token_history_[0];
     int lookup_draft_k_ = 0;
     bool copy_first_ = false;
+    int copy_ngram_ = 3;
+    bool copy_bigram_ = true;
 
     // ---- DSpark (configured before any target weight loads) -------------------------------------------------------
     std::string dspark_path_;
@@ -3348,11 +3358,20 @@ class DeepSeek41Graph final : public ModelGraph {
 
     void init_prompt_lookup() {
         copy_first_ = dspark_on() && env_flag("B70_DSV41_COPY_FIRST", false);
+        const char* ngram_raw = std::getenv("B70_DSV41_COPY_NGRAM");
+        copy_ngram_ = 3;
+        if (ngram_raw && *ngram_raw) {
+            char* end = nullptr;
+            errno = 0;
+            const long v = std::strtol(ngram_raw, &end, 10);
+            if (errno == 0 && end != ngram_raw && *end == '\0') copy_ngram_ = int(std::clamp(v, 2L, 8L));
+        }
+        copy_bigram_ = env_flag("B70_DSV41_COPY_BIGRAM", true);
         lookup_hist_.reserve(size_t(max_ctx));  // also the committed slot-zero history
         if (dspark_on() && !copy_first_) return;
         if (!dspark_on())
             lookup_draft_k_ = std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, dsv41_graph_detail::kLinearVerifyMax - 1);
-        lookup_.configure(copy_first_ ? dspark_verify_cap_ : lookup_draft_k_, 3, max_ctx);
+        lookup_.configure(copy_first_ ? dspark_verify_cap_ : lookup_draft_k_, copy_ngram_, max_ctx, copy_bigram_);
     }
 
     // Track A caches and the EP6 exchange region, estimated for the preflight (both are allocated outside alloc_dev).
@@ -4360,7 +4379,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
                      "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d mla_q_hf=%d ll_pf_fast=%d "
-                     "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d dist_idx20=%d dspark_tp_head=%d ddtree_dice=%d\n",
+                     "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d dist_idx20=%d dspark_tp_head=%d ddtree_dice=%d topk_fast_merge=%d topk_restricted_fast=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4454,14 +4473,15 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
                      ep_early_shexp_max_m_, int(dist_idx20_available()),
-                     int(dspark && dspark->tp_head_enabled()), int(dspark && dspark->dice_enabled()));
+                     int(dspark && dspark->tp_head_enabled()), int(dspark && dspark->dice_enabled()),
+                     int(topk_fast_merge_), int(balanced_mode_ && balanced_topk_dpas_ && topk_dpas_batch_ && topk_restricted_fast_));
 #else
                      0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0, 0, 0, 0,
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta),
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
                      ep_early_shexp_max_m_, int(dist_idx20_available()),
-                     int(dspark && dspark->tp_head_enabled()), int(dspark && dspark->dice_enabled()));
+                     int(dspark && dspark->tp_head_enabled()), int(dspark && dspark->dice_enabled()), 0, 0);
 #endif
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
@@ -6186,7 +6206,8 @@ private:
                     devs[size_t(rank[i])].q, comp[i], rk.iq, rk.iw, pos0 + cut[i], cut[i + 1] - cut[i], b.ratio, true, nullptr,
                     0, rk.cand + size_t(cut[i]) * size_t(dp.kb), kb, topk[i], ks, rk.sel_scores, rk.sel_cap, rk.sel_idx,
                     rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks, fast_lightning_topk_,
-                    balanced_mode_ && balanced_topk_dpas_, 7u, topk_dpas_batch_, topk_merge_wide_);
+                    balanced_mode_ && balanced_topk_dpas_, topk_stages_, topk_dpas_batch_, topk_merge_wide_,
+                    topk_fast_merge_, topk_restricted_fast_);
                 if (kb != dp.kb || ks != dp.kr)
                     throw std::runtime_error("DeepSeek41: distributed source-20 selection returned an unexpected width on rank " +
                                              std::to_string(rank[i]));
@@ -6202,6 +6223,18 @@ private:
         k_sel[size_t(b.il)] = dp.kr;
         last_k_blk = dp.kb;
         return true;   // last_commit20 stays: the serial trace reads it
+    }
+
+    static unsigned parse_topk_stages(const char* s) {
+        if (!s || !*s) return 7u;
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        const unsigned stages = *end || end == s ? 7u : unsigned(std::clamp(v, 1l, 7l));
+        if (stages != 7u || v != 7)
+            std::fprintf(stderr, "[DeepSeek41] WARN: B70_DSV41_TOPK_STAGES=%s -> %u (profiling only: select_topk_s covers "
+                         "%s%s%s, every selection then runs again in full)\n", s, stages, stages & 1u ? "dedup " : "",
+                         stages & 2u ? "score " : "", stages & 4u ? "merge" : "");
+        return stages;
     }
 
     void select_topk(const Block& b, int M, int pos0) {
@@ -6261,8 +6294,8 @@ private:
                         wide_row_pos_[m], 1, b.ratio, pick, use ? cand : nullptr, use ? wide_k_blk_[m] : 0,
                         pick ? cand : nullptr, k_blk_out, topk_rows[b.il] + size_t(m) * kTopKRows, ks,
                         rk.sel_scores, rk.sel_cap, rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks,
-                        fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_, 7u, false,
-                        topk_merge_wide_);
+                        fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_, topk_stages_, false,
+                        topk_merge_wide_, topk_fast_merge_, topk_restricted_fast_);
                 }
                 if (ks < 0 || ks > kTopKRows || k_blk_out < 0 || k_blk_out > kCandTopKBlocks)
                     throw std::runtime_error("DeepSeek41: invalid wide lightning selection width");
@@ -6310,8 +6343,8 @@ private:
                                           use ? rk.cand : nullptr, use ? last_k_blk : 0, pick ? rk.cand : nullptr,
                                           k_blk_out, topk_rows[size_t(b.il)], ks, rk.sel_scores, rk.sel_cap,
                                           rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks,
-                                          fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_, 7u,
-                                          topk_dpas_batch_, topk_merge_wide_);
+                                          fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_, topk_stages_,
+                                          topk_dpas_batch_, topk_merge_wide_, topk_fast_merge_, topk_restricted_fast_);
         if (ks < 0 || ks > kTopKRows || k_blk_out < 0 || k_blk_out > kCandTopKBlocks)
             throw std::runtime_error("DeepSeek41: lightning selection returned an invalid width at block " +
                                      std::to_string(b.il));
@@ -6800,8 +6833,21 @@ private:
             profile_end(q, bp_.commit_src_s);
         }
         if (b.topk_source) {
+            if (topk_stages_env_ != 7u) {   // initialize restricted list/bitmap and tile scratch before partial timing
+                topk_stages_ = 7u;
+                double untimed = 0.0;
+                select_topk(b, M, pos0);
+                profile_end(q, untimed);
+            }
+            topk_stages_ = topk_stages_env_;
             select_topk(b, M, pos0);
             profile_end(q, bp_.select_topk_s);
+            if (topk_stages_ != 7u) {   // restore valid outputs after partial selection
+                topk_stages_ = 7u;
+                double untimed = 0.0;
+                select_topk(b, M, pos0);
+                profile_end(q, untimed);
+            }
         }
         const sycl::half* comp = b.ratio ? comp_rows_for_slot(b, active_slot_) : nullptr;
         const int32_t* topk = b.ratio ? topk_rows[size_t(b.topk_src)] : nullptr;
@@ -9468,7 +9514,7 @@ public:
             return false;
         if (!supports_prompt_lookup()) return val == 0;  // copy-first stays attached to DSpark
         if (val != lookup_draft_k_) {
-            lookup_.configure(val, 3, max_ctx);  // rebuild lazily from the committed prefix
+            lookup_.configure(val, copy_ngram_, max_ctx, copy_bigram_);  // rebuild lazily from the committed prefix
             lookup_draft_k_ = val;
         }
         return true;

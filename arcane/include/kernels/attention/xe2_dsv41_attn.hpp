@@ -825,18 +825,22 @@ struct TopkDpasScorer {
 // queries, an SLM read two DPAS, and a query is split once per iters * kRows keys.
 // Bit-identical to TopkDpasScorer<true>: the products and their order along the dims are the same, and thread p of a
 // query owns the heads p + 4 r, a whole subtree of the v[n] pairing and esimd_sum16, so that it leaves s4[p].
-template<int NQ, int KB>
+// Masked (Wave-30E, B70_DSV41_TOPK_RESTRICTED_FAST): rows of eight-row blocks that are not in the query's bitmap at
+// ids + t * stride + mask_off score as missing (-inf, ID n_comp). Neither their dot products nor, when no query of the
+// work-group wants them, their keys are touched.
+template<int NQ, int KB, bool Masked = false>
 struct TopkDpasBatchScorer {
     static constexpr int P = 4, kThreads = NQ * P, kRows = KB * 16;   // threads per query, keys per step
     static_assert(kIdxHeads == 8 * P && kIdxDim == 128 && KB % P == 0);
     static constexpr uint32_t kTile = 512, kKeys = KB * 8 * kTile, kSums = NQ * KB * P * 64;
     static constexpr uint32_t kSlm = 2 * (kKeys + kSums);
+    static constexpr int kTile32 = detail::kTile / 256;   // bitmap words per tile, one bit per eight rows
 
     const sycl::half* comp;
     const float *iq, *iw;
     float* scores;
     int32_t* ids;
-    int pos0, first, ratio, n_comp, base, count, stride, wgs, iters, batch;
+    int pos0, first, ratio, n_comp, base, count, stride, wgs, iters, batch, mask_off = 0;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
@@ -882,6 +886,22 @@ struct TopkDpasBatchScorer {
 
         const int i0 = w * iters * kRows;
         const int steps = std::min(iters, (count - i0 + kRows - 1) / kRows);
+        es::simd<uint32_t, kTile32> own = 0u, all = 0u;   // the tile's block bits: this query's, and the work-group's
+        if constexpr (Masked) {
+#pragma unroll
+            for (int j = 0; j < NQ; ++j) {
+                if (t0 + j >= batch) break;
+                const es::simd<uint32_t, kTile32> bits = es::block_load<uint32_t, kTile32>(
+                    reinterpret_cast<const uint32_t*>(ids) + size_t(t0 + j) * stride + mask_off + base / 256);
+                all |= bits;
+                if (j == qi) own = bits;
+            }
+        }
+        // The two blocks of 16 keys from row base + i.
+        const auto pair_bits = [&](const es::simd<uint32_t, kTile32>& bits, int i) SYCL_ESIMD_FUNCTION -> uint32_t {
+            if constexpr (!Masked) return 3u;
+            else return (uint32_t(bits[i >> 8]) >> ((i >> 3) & 31)) & 3u;
+        };
         const unsigned width = kCompRowHalfs * 2 - 1, height = unsigned(n_comp) - 1u;
         // Step s of this query, one key block per thread. Its four partial sums are behind a barrier.
         const auto finish = [&](int s) SYCL_ESIMD_FUNCTION {
@@ -889,14 +909,19 @@ struct TopkDpasBatchScorer {
             for (int kb = part; kb < KB; kb += P) {
                 const int i = i0 + s * kRows + kb * 16;
                 if (!live || i >= count) return;
-                const es::simd<int32_t, 16> row(base + i, 1);
+                es::simd<int32_t, 16> row(base + i, 1);
                 es::simd<float, 16> sc = detail::neg_inf;
-                if (base + i < visible) {
+                const uint32_t in = pair_bits(own, i);
+                if (base + i < visible && in) {
                     es::simd<float, 64> s4 = es::slm_block_load<float, 64>(
                         2 * kKeys + uint32_t(s & 1) * kSums + uint32_t(qi * KB + kb) * 256, a64);
                     es::simd<float, 32> s2 = s4.template select<32, 1>(0) + s4.template select<32, 1>(32);
                     sc = s2.template select<16, 1>(0) + s2.template select<16, 1>(16);
                     sc.merge(es::simd<float, 16>(detail::neg_inf), row >= visible);
+                }
+                if constexpr (Masked) {
+                    if (!(in & 1u)) row.template select<8, 1>(0) = n_comp, sc.template select<8, 1>(0) = detail::neg_inf;
+                    if (!(in & 2u)) row.template select<8, 1>(8) = n_comp, sc.template select<8, 1>(8) = detail::neg_inf;
                 }
                 const size_t o = size_t(t) * stride + i;
                 if (i + 16 <= count) {
@@ -922,6 +947,7 @@ struct TopkDpasBatchScorer {
             if (any) {
 #pragma unroll 1
                 for (int u = tid; u < KB * 8; u += kThreads) {
+                    if (!pair_bits(all, r0 - base + u / 8 * 16)) continue;
                     // Dims 2 p, 2 p + 1 of 16 keys are dwords p * 16 + key. Rows from n_comp on read as zero.
                     es::simd<uint32_t, 128> v = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
                         reinterpret_cast<const uint32_t*>(comp), width, height, width,
@@ -935,6 +961,7 @@ struct TopkDpasBatchScorer {
             if (!any || !live) continue;
 #pragma unroll 1
             for (int kb = 0; kb < KB; ++kb) {
+                if (!pair_bits(own, r0 - base + kb * 16)) continue;
                 es::simd<float, 128> acc = 0.0f;
 #pragma unroll
                 for (int c = 0; c < 8; ++c) {
@@ -962,17 +989,284 @@ struct TopkDpasBatchScorer {
     }
 };
 inline constexpr int kTopkBatchMin = 96;
+inline constexpr int kTopkMaskedMaxRows = 65536;   // the masked scorer still walks every row
 // Key spans per eight queries: about 64 work-groups of 32 threads fill the card once.
 inline int topk_batch_wgs(int batch) { return std::max(1, 64 / ceil_div(batch, 8)); }
-template<int NQ = 8, int KB = 4>
+template<int NQ = 8, int KB = 4, bool Masked = false>
 inline void submit_topk_batch(sycl::queue& q, const sycl::half* comp, const float* iq, const float* iw, float* scores,
                               int32_t* ids, int pos0, int first, int ratio, int n_comp, int base, int count, int stride,
-                              int batch, int wgs) {
-    using S = TopkDpasBatchScorer<NQ, KB>;
+                              int batch, int wgs, int mask_off = 0) {
+    using S = TopkDpasBatchScorer<NQ, KB, Masked>;
     wgs = std::min(wgs, ceil_div(count, S::kRows));
     const int iters = ceil_div(count, S::kRows * wgs), groups = ceil_div(batch, NQ) * wgs;
     q.parallel_for(sycl::nd_range<1>{size_t(groups) * S::kThreads, size_t(S::kThreads)},
-                   S{comp, iq, iw, scores, ids, pos0, first, ratio, n_comp, base, count, stride, wgs, iters, batch});
+                   S{comp, iq, iw, scores, ids, pos0, first, ratio, n_comp, base, count, stride, wgs, iters, batch, mask_off});
+}
+
+// Wave-30E (B70_DSV41_TOPK_FAST_MERGE): Merge::run for rows, by selection instead of sorting. A tile lists its rows in
+// ascending ID order (missing ones, ID >= limit, anywhere), and every ID is above the carry's. So the ID tie-break of
+// key() is the position, the `keep` winners are those above one threshold rank plus the first few equal to it, and
+// compacting them in place leaves them in the order topk_sorted_out wants. The carry is kept in that order too, not by
+// score. NT threads per query hold all keys in registers and agree on the threshold through SLM counts.
+template<int NT>
+struct TopkSelectKernel {
+    static constexpr int kC = kTopK / NT, kN = kC + detail::kTile / NT, kV = kN / 32, P = 3;
+    static_assert(kC % 32 == 0 && kN % 32 == 0);
+    static constexpr uint32_t kSlm = 2 * NT * 16;
+
+    float* scores;
+    int32_t *ids, *out;   // out: [batch, keep] on the last tile, else null (the carry is rewritten)
+    int count, keep, limit, stride;
+    bool carry;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    // Every thread's four words, [thread][word]. Two buffers: the readers of one may still run while the other is written.
+    static es::simd<uint32_t, NT * 4> exchange(int tid, int& round, es::simd<uint32_t, 4> v) SYCL_ESIMD_FUNCTION {
+        const uint32_t buf = uint32_t(round++ & 1) * NT * 16;
+        es::slm_block_store<uint32_t, 4>(buf + tid * 16, v, es::properties{es::alignment<16>});
+        es::barrier();
+        return es::slm_block_load<uint32_t, NT * 4>(buf, es::properties{es::alignment<16>});
+    }
+    static uint32_t total(es::simd<uint32_t, NT * 4> x, int word) SYCL_ESIMD_FUNCTION {
+        const es::simd<uint32_t, NT> v = x.template select<NT, 4>(word);
+        return es::reduce<uint32_t>(v, std::plus<>());
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<kSlm>();
+        const int t = it.get_group(0), tid = it.get_local_id(0);
+        float* const s = scores + size_t(t) * stride;
+        int32_t* const id = ids + size_t(t) * stride;
+        int round = 0;
+
+        // [0, kC) carry, [kC, kN) tile. Missing keys have rank 0 and no live bit.
+        es::simd<uint32_t, kN> bits, rank;
+        es::simd<int32_t, kN> row;
+        es::simd<uint32_t, kV> live;
+#pragma unroll
+        for (int v = 0; v < kV; ++v) {
+            const bool old = v < kC / 32;
+            const int i = old ? tid * kC + v * 32 : tid * (kN - kC) + v * 32 - kC;
+            const int end = old ? (carry ? keep : 0) : count, at = old ? detail::kTile + i : i;
+            if (i >= end) {
+                rank.template select<32, 1>(v * 32) = 0u;
+                row.template select<32, 1>(v * 32) = limit;
+                bits.template select<32, 1>(v * 32) = 0u;
+                live[v] = 0u;
+                continue;
+            }
+            es::simd<uint32_t, 32> b = es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(s) + at);
+            const es::simd<int32_t, 32> r = es::block_load<int32_t, 32>(id + at);
+            const es::simd<int32_t, 32> index(i, 1);
+            const es::simd_mask<32> ok = (r < limit) & (index < end);
+            b.merge(0u, (b & 0x7fffffffu) == 0u);   // key()'s signed zero
+            es::simd<uint32_t, 32> k = b ^ 0x80000000u;
+            k.merge(~b, b >= 0x80000000u);
+            k.merge(k, es::simd<uint32_t, 32>(0u), ok);
+            rank.template select<32, 1>(v * 32) = k;
+            row.template select<32, 1>(v * 32) = r;
+            bits.template select<32, 1>(v * 32) = b;
+            live[v] = es::pack_mask(ok);
+        }
+
+        // Live keys, the highest rank and the lowest one of the carry.
+        const auto lives = [&](int from, int to) SYCL_ESIMD_FUNCTION {
+            uint32_t n = 0;
+#pragma unroll
+            for (int v = from; v < to; ++v) n += es::cbit(uint32_t(live[v]));
+            return n;
+        };
+        es::simd<uint32_t, 4> mine;
+        mine[0] = lives(0, kC / 32);
+        mine[1] = lives(kC / 32, kV);
+        mine[2] = es::hmax<uint32_t>(rank);
+        mine[3] = es::hmin<uint32_t>(es::simd<uint32_t, kC>(rank.template select<kC, 1>(0)));
+        es::simd<uint32_t, NT * 4> x = exchange(tid, round, mine);
+        const uint32_t old = total(x, 0), n_live = old + total(x, 1), want = std::min(n_live, uint32_t(keep));
+
+        // The highest rank lo with at least `want` live keys at or above it. A full carry bounds it from below.
+        uint32_t lo = 0u, hi = es::hmax<uint32_t>(es::simd<uint32_t, NT>(x.template select<NT, 4>(2)));
+        bool exact = n_live == want;   // rank >= lo picks the winners without ties
+        if (!exact) {
+            const bool full = old == uint32_t(keep);
+            if (full) lo = es::hmin<uint32_t>(es::simd<uint32_t, NT>(x.template select<NT, 4>(3)));
+            bool probe = full;   // is anything of the tile above the carry at all?
+#pragma unroll 1
+            while (lo < hi || probe) {
+                const uint32_t step = (hi - lo) / (P + 1);
+                uint32_t piv[4];
+                piv[0] = lo;
+#pragma unroll
+                for (int p = 1; p <= P; ++p) piv[p] = step ? lo + step * p : (uint32_t(p) <= hi - lo ? lo + p : hi);
+                const auto at_least = [&](uint32_t pv) SYCL_ESIMD_FUNCTION {
+                    es::simd<uint16_t, 32> n = uint16_t(0);
+#pragma unroll
+                    for (int v = 0; v < kV; ++v) {
+                        const es::simd<uint32_t, 32> k = rank.template select<32, 1>(v * 32);
+                        n.merge(n + uint16_t(1), k >= pv);
+                    }
+                    return uint32_t(es::reduce<uint16_t>(n, std::plus<>()));
+                };
+                mine[0] = probe ? at_least(piv[0]) : 0u;
+#pragma unroll
+                for (int p = 1; p <= P; ++p) mine[p] = at_least(piv[p]);
+                x = exchange(tid, round, mine);
+                if (probe && total(x, 0) == want) {
+                    exact = true;
+                    break;
+                }
+                probe = false;
+                uint32_t below = hi;
+#pragma unroll
+                for (int p = 1; p <= P; ++p) {
+                    const uint32_t c = total(x, p);
+                    if (c >= want) {
+                        lo = std::max(lo, piv[p]);
+                        exact = exact || (c == want && piv[p] == lo);
+                    } else {
+                        below = std::min(below, piv[p] - 1u);
+                    }
+                }
+                if (exact) break;
+                hi = below;
+            }
+        }
+
+        // Winners: all live keys above lo, then the first ones equal to it. With `exact` they are all "above".
+        es::simd<uint32_t, kV> gt, eq;
+#pragma unroll
+        for (int v = 0; v < kV; ++v) {
+            const es::simd<uint32_t, 32> k = rank.template select<32, 1>(v * 32);
+            const uint32_t ge = es::pack_mask(k >= lo) & uint32_t(live[v]);
+            const uint32_t same = exact ? 0u : es::pack_mask(k == lo) & ge;
+            gt[v] = ge & ~same;
+            eq[v] = same;
+        }
+        const auto ones = [&](const es::simd<uint32_t, kV>& m, int from, int to) SYCL_ESIMD_FUNCTION {
+            uint32_t n = 0;
+#pragma unroll
+            for (int v = from; v < to; ++v) n += es::cbit(uint32_t(m[v]));
+            return n;
+        };
+        mine[0] = ones(gt, 0, kC / 32);
+        mine[1] = ones(gt, kC / 32, kV);
+        mine[2] = ones(eq, 0, kC / 32);
+        mine[3] = ones(eq, kC / 32, kV);
+        x = exchange(tid, round, mine);
+        // No key of the tile wins: the carry stands.
+        if (!out && old == uint32_t(keep) && total(x, 1) == 0u && total(x, 0) + total(x, 2) >= want) return;
+        uint32_t ties = want - total(x, 0) - total(x, 1), slot = 0, first_slot[2] = {}, my_ties[2] = {};
+#pragma unroll
+        for (int part = 0; part < 2; ++part)
+#pragma unroll
+            for (int u = 0; u < NT; ++u) {
+                const uint32_t g = x[u * 4 + part], e = std::min(ties, uint32_t(x[u * 4 + 2 + part]));
+                if (u == tid) first_slot[part] = slot, my_ties[part] = e;
+                slot += g + e;
+                ties -= e;
+            }
+
+        int32_t* const dst = out ? out + size_t(t) * keep : id + detail::kTile;
+        float* const dst_s = s + detail::kTile;
+        const es::simd<uint32_t, 16> lane(0u, 1u);
+        const es::simd<uint32_t, 16> under = (es::simd<uint32_t, 16>(1u) << lane) - 1u;
+#pragma unroll 1
+        for (int h = 0; h < kV * 2; ++h) {
+            const int part = h >= kC / 16;
+            const uint32_t sh = (h & 1) * 16;
+            uint32_t win = (uint32_t(gt[h >> 1]) >> sh) & 0xffffu;
+            const uint32_t e = (uint32_t(eq[h >> 1]) >> sh) & 0xffffu;
+            if (e && my_ties[part]) {
+                const es::simd<uint32_t, 16> before = es::cbit(es::simd<uint32_t, 16>(under & e));
+                const uint32_t take = es::pack_mask(before < my_ties[part]) & e;
+                win |= take;
+                my_ties[part] -= es::cbit(take);
+            }
+            if (!win) continue;
+            const es::simd<uint32_t, 16> to = (es::cbit(es::simd<uint32_t, 16>(under & win)) + first_slot[part]) * 4u;
+            const es::simd_mask<16> on = (es::simd<uint32_t, 16>(win) >> lane & 1u) != 0u;
+            es::scatter<int32_t, 16>(dst, to, es::simd<int32_t, 16>(row.template select<16, 1>(h * 16)), on);
+            if (!out)
+                es::scatter<uint32_t, 16>(reinterpret_cast<uint32_t*>(dst_s), to,
+                                          es::simd<uint32_t, 16>(bits.template select<16, 1>(h * 16)), on);
+            first_slot[part] += es::cbit(win);
+        }
+        if (want < uint32_t(keep)) {
+#pragma unroll 1
+            for (int j = tid * kC; j < (tid + 1) * kC; j += 16) {
+                const es::simd<uint32_t, 16> to(uint32_t(j), 1u);
+                const es::simd_mask<16> on = (to >= want) & (to < uint32_t(keep));
+                es::scatter<int32_t, 16>(dst, to * 4u, es::simd<int32_t, 16>(limit), on);
+                if (!out) es::scatter<float, 16>(dst_s, to * 4u, es::simd<float, 16>(detail::neg_inf), on);
+            }
+        }
+    }
+};
+
+// Merge::run for the block maxima, whose order (best first) is an output. The carry is sorted already: rank the at most
+// 256 new keys against each other and against the carry, and move each key once. Equal scores go by position, the carry
+// first: its block IDs are the lower ones. A maximum is never NaN, so rank 0 is free for a missing key.
+// Both barriers fence global memory too: IGC (2026.1) turns a local-only second one into a bare SLM fence, without the
+// barrier message, and lanes then read `sorted` before it is written.
+inline constexpr int kPoolNew = 256;
+inline void submit_topk_pool(sycl::queue& q, float* scores, int32_t* ids, int32_t* cand_out, const Merge& row0, int pos0,
+                             int first, int ratio, int stride, int batch) {
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> fresh(kPoolNew, h), sorted(kPoolNew, h), old(row0.keep, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(batch) * 256, 256}, Kernel{[=](sycl::nd_item<1> it) {
+            constexpr int kOwn = kCandTopKBlocks / 256;
+            const int t = it.get_group(0), lid = it.get_local_linear_id(), n = row0.count, keep = row0.keep;
+            Merge op = row0;
+            op.visible = (pos0 + first + t + 1) / ratio;
+            float* const s = scores + size_t(t) * stride;
+            int32_t* const id = ids + size_t(t) * stride;
+            const uint32_t mine = lid < n ? uint32_t(op.read(lid, s, id) >> 32) : 0u;
+            fresh[lid] = mine;
+            uint32_t rank[kOwn];
+            int32_t block[kOwn];
+#pragma unroll
+            for (int j = 0; j < kOwn; ++j) {
+                const int i = lid + j * 256;
+                block[j] = op.base && i < keep ? id[op.offset + i] : op.limit;
+                rank[j] = block[j] < op.limit ? uint32_t(key(s[op.offset + i], 0) >> 32) : 0u;
+                if (i < keep) old[i] = rank[j];
+            }
+            it.barrier(sycl::access::fence_space::global_and_local);   // retire the reads of the old carry
+            int above = 0;
+            if (lid < n) {
+                for (int j = 0; j < n; ++j) {
+                    const uint32_t r = fresh[j];
+                    above += r > mine || (r == mine && j < lid);
+                }
+                sorted[above] = mine;
+            }
+            it.barrier(sycl::access::fence_space::global_and_local);
+            const auto before = [](const auto& list, int size, uint32_t r) {   // entries >= r of a descending list
+                int lo = 0;
+                for (int step = kCandTopKBlocks; step; step /= 2)
+                    if (lo + step <= size && list[lo + step - 1] >= r) lo += step;
+                return lo;
+            };
+            const auto put = [&](int slot, uint32_t r, int block_id) {
+                if (slot >= keep) return;
+                if (cand_out) {
+                    cand_out[size_t(first + t) * keep + slot] = block_id;
+                } else {
+                    id[op.offset + slot] = block_id;
+                    s[op.offset + slot] = r ? key_score(uint64_t(r) << 32) : neg_inf;
+                }
+            };
+            if (lid < n) put(above + before(old, keep, mine), mine, op.base / op.bs + lid);
+#pragma unroll
+            for (int j = 0; j < kOwn; ++j) {
+                const int i = lid + j * 256;
+                if (i < keep) put(i + before(sorted, n, rank[j] + 1u), rank[j], block[j]);
+            }
+        }});
+    });
 }
 #endif // B70_XE_LPG
 } // namespace detail
@@ -1288,7 +1582,10 @@ inline void select_lightning_topk(
     int32_t* scratch_idx_dev, size_t scratch_idx_cap, int top_k_rows = kTopK,
     int cand_block_size = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks,
     bool fast_topk = false, bool dpas_scorer = false, unsigned stages = 7u, bool dpas_batch = false,
-    bool merge_wide = true) {
+    bool merge_wide = true, bool fast_merge = false, bool restricted_fast = false) {
+    // fast_merge (Wave-30E): select the winning rows and insert the new blocks instead of sorting 4096 keys per tile.
+    // restricted_fast (Wave-30E): with dpas_batch, score candidate lists over contiguous rows under a block bitmap.
+    // Both give equal outputs; the scratch buffers differ.
     // merge_wide (Wave-28Y): 512 or 1024 merge lanes when at most 64 merge groups run; equal bits.
     // dpas_batch (Wave-28X): with dpas_scorer, batches of 96 and more queries on unrestricted rows; equal bits.
     // dpas_scorer (Wave-20Y, opt-in, lossy order): Xe2 XMX scorer; falls back on Xe-LPG.
@@ -1296,6 +1593,8 @@ inline void select_lightning_topk(
 #ifdef B70_XE_LPG
     (void)dpas_scorer;
     (void)dpas_batch;
+    (void)fast_merge;
+    (void)restricted_fast;
 #endif
     detail::ordered(q);
     const int end = detail::end_pos(pos0, M), bs = cand_block_size;
@@ -1322,13 +1621,59 @@ inline void select_lightning_topk(
     k_blk_out = kb;
     k_sel_out = kr;
     const int tile = detail::kTile / bs * bs;
-    const int total = restricted ? k_blk_in * bs : n_comp;
     const int stride = layout.stride();
+#ifndef B70_XE_LPG
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(comp_rows_f16) | reinterpret_cast<uintptr_t>(iq_rot_dev) |
+                              reinterpret_cast<uintptr_t>(scratch_scores_dev) |
+                              reinterpret_cast<uintptr_t>(scratch_idx_dev)) & 15u) == 0u) && ((stride & 3) == 0);
+    bool can_batch = dpas_scorer && aligned16 && dpas_batch && n_comp <= (1 << 24) &&
+                     (reinterpret_cast<uintptr_t>(comp_rows_f16) % 64 == 0);
+    if (can_batch) {
+        using B = detail::TopkDpasBatchScorer<8, 4>;
+        const auto dev = q.get_device();
+        can_batch = dev.get_info<sycl::info::device::local_mem_size>() >= B::kSlm &&
+                    dev.get_info<sycl::info::device::max_work_group_size>() >= B::kThreads;
+    }
+    // The bitmap takes the place of the private block list. Every batch of the call has to be wide enough.
+    const int tail = M % detail::kQueries;
+    const bool select_rows = fast_merge && top_k_rows == kTopK;
+    // It walks all n_comp rows, so above the list's own length it adds tiles; only the fast merge is cheap enough for them.
+    const int max_rows = select_rows ? detail::kTopkMaskedMaxRows : std::min(detail::kTopkMaskedMaxRows, k_blk_in * bs);
+    const bool fast_row_merge = select_rows && (!kb || tile / bs <= detail::kPoolNew);
+    const bool masked = restricted && restricted_fast && can_batch && bs == 8 && n_comp <= max_rows &&
+                        8 * detail::ceil_div(detail::ceil_div(blocks, 32), 8) <= cand_topk_blocks &&
+                        M >= detail::kTopkBatchMin && (tail == 0 || tail >= detail::kTopkBatchMin);
+#else
+    constexpr bool masked = false;
+#endif
+    const int total = restricted && !masked ? k_blk_in * bs : n_comp;
     const size_t merge_wg = merge_wide && (stages & 4u)
                                 ? q.get_device().get_info<sycl::info::device::max_work_group_size>() : 0;
     for (int first = 0; first < M;) {
         const int batch = std::min(M - first, detail::kQueries);
-        if (restricted && (stages & 1u)) {
+        if (masked && (stages & 1u)) {
+            // One bit per block: duplicates and out-of-range IDs need no sort.
+            const int words = detail::ceil_div(blocks, 32);
+            q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<uint32_t, 1> set(words, h);
+                h.parallel_for(sycl::nd_range<1>{size_t(batch) * 256, 256}, detail::Kernel{[=](sycl::nd_item<1> it) {
+                    const int t = it.get_group(0), lane = it.get_local_linear_id();
+                    const auto* src = cand_blocks_in + size_t(t + first) * k_blk_in;
+                    auto* dst = scratch_idx_dev + size_t(t) * stride + layout.block_offset();
+                    for (int i = lane; i < words; i += 256) set[i] = 0u;
+                    it.barrier(sycl::access::fence_space::global_and_local);
+                    for (int i = lane; i < k_blk_in; i += 256) {
+                        const int id = src[i];
+                        if (id < 0 || id >= blocks) continue;
+                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                         sycl::access::address_space::local_space>(set[id / 32]) |= 1u << (id % 32);
+                    }
+                    it.barrier(sycl::access::fence_space::global_and_local);
+                    // The scorer reads whole tiles of eight words.
+                    for (int i = lane; i < (words + 7) / 8 * 8; i += 256) dst[i] = i < words ? int32_t(set[i]) : 0;
+                }});
+            });
+        } else if (restricted && (stages & 1u)) {
             // Sort a private copy of each candidate list in SLM. Drop duplicate
             // and invalid IDs before any dot products, even across tile boundaries.
             const int cap = detail::sort_size(k_blk_in);
@@ -1348,22 +1693,14 @@ inline void select_lightning_topk(
             const bool last = base + count == total;
             const int tile_blocks = detail::ceil_div(count, bs);
 #ifndef B70_XE_LPG
-            const bool aligned16 = (((reinterpret_cast<uintptr_t>(comp_rows_f16) |
-                                      reinterpret_cast<uintptr_t>(iq_rot_dev) |
-                                      reinterpret_cast<uintptr_t>(scratch_scores_dev) |
-                                      reinterpret_cast<uintptr_t>(scratch_idx_dev)) & 15u) == 0u) &&
-                                   ((stride & 3) == 0);
             const bool use_dpas = dpas_scorer && aligned16 && (stages & 2u);
             // Card-4 cold ABBA: 1.4-1.96x over TopkDpasScorer at 96..512 queries.
-            bool use_batch = use_dpas && dpas_batch && !restricted && batch >= detail::kTopkBatchMin &&
-                             n_comp <= (1 << 24) && (reinterpret_cast<uintptr_t>(comp_rows_f16) % 64 == 0);
-            if (use_batch) {
-                using B = detail::TopkDpasBatchScorer<8, 4>;
-                const auto dev = q.get_device();
-                use_batch = dev.get_info<sycl::info::device::local_mem_size>() >= B::kSlm &&
-                            dev.get_info<sycl::info::device::max_work_group_size>() >= B::kThreads;
-            }
-            if (use_batch) {
+            const bool use_batch = use_dpas && can_batch && !restricted && batch >= detail::kTopkBatchMin;
+            if (masked && (stages & 2u)) {
+                detail::submit_topk_batch<8, 4, true>(q, comp_rows_f16, iq_rot_dev, iw_scaled_dev, scratch_scores_dev,
+                                                      scratch_idx_dev, pos0, first, ratio, n_comp, base, count, stride,
+                                                      batch, detail::topk_batch_wgs(batch), layout.block_offset());
+            } else if (use_batch) {
                 detail::submit_topk_batch(q, comp_rows_f16, iq_rot_dev, iw_scaled_dev, scratch_scores_dev, scratch_idx_dev,
                                           pos0, first, ratio, n_comp, base, count, stride, batch,
                                           detail::topk_batch_wgs(batch));
@@ -1475,6 +1812,22 @@ inline void select_lightning_topk(
             // Row and block reductions read the same untouched tile, with
             // separate carry regions. At most 4096 uint64_t keys (32 KiB SLM).
             const int cap = detail::sort_size(std::max(count + kr, kb ? tile_blocks + kb : 0));
+#ifndef B70_XE_LPG
+            if (fast_row_merge && (stages & 4u)) {
+                using Select = detail::TopkSelectKernel<8>;
+                q.parallel_for(sycl::nd_range<1>{size_t(batch) * 8, 8},
+                               Select{scratch_scores_dev, scratch_idx_dev,
+                                      last ? topk_sorted_out + size_t(first) * kr : nullptr, count, kr, n_comp, stride,
+                                      base != 0});
+                if (kb)
+                    detail::submit_topk_pool(q, scratch_scores_dev, scratch_idx_dev, last ? cand_blocks_out : nullptr,
+                                             detail::Merge{layout.block_offset(), tile_blocks, kb, blocks, base, bs, 0,
+                                                           true, count},
+                                             pos0, first, ratio, stride, batch);
+                base += count;
+                continue;
+            }
+#endif
             if (stages & 4u) q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<uint64_t, 1> keys(cap, h);
                 const size_t groups = size_t(batch) * (kb ? 2 : 1);

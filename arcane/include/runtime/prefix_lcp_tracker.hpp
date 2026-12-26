@@ -28,7 +28,7 @@ inline bool host_cache_lcp_enabled() noexcept {
 class PrefixLcpTracker {
 public:
     static constexpr size_t kMaxEntries = 64;
-    static constexpr size_t kMaxTokensPerEntry = 16384;
+    static constexpr size_t kMaxTokensPerEntry = 65536;
     static constexpr size_t kMinPrefixTokens = 64;
     static constexpr size_t kMinGainTokens = 64;
     static constexpr size_t kMinTailTokens = 16;

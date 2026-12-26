@@ -1,0 +1,1525 @@
+{
+  "wave": "W30E",
+  "wave_stamp": "models: opus=W30E kimi=W30E astra=W30E carbon=W30E",
+  "models": "opus=W30E kimi=W30E astra=W30E carbon=W30E",
+  "title": "DeepSeek-V4.1 Wave-30E: TopK split stages, DSpark profiling & CopyDrafter precision + host LCP-64K",
+  "config": {
+    "gpus": "6x B70 EP=6",
+    "cards": "0,1,2,3,4,5",
+    "kv": "f16",
+    "spec": 5,
+    "slots": 1,
+    "model": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+    "ple": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+    "draft": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "prefill_ctx": 65536,
+    "decode_ctx": 16384,
+    "prefill_gen": 16,
+    "canon_gen": 192,
+    "p64k_len": 65000,
+    "abba_order": [
+      "base_a",
+      "new_b1",
+      "new_b2",
+      "base_a2"
+    ],
+    "profiling": "UNPROFILED (B70_DSV41_BLOCK_PROFILE=0, B70_DSV41_EP_PROFILE=0, B70_PROF=0)"
+  },
+  "provenance": {
+    "live_json": "/tmp/w30e_live/gate_all.json",
+    "live_json_sha256": "714c768ab3a8669ec1f98e96c4585bfe12ca49247a5d888e7f57f68c7d435ebe",
+    "live_gate_ok": true,
+    "live_gate_since": "2026-12-26 03:58:34",
+    "new_binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+    "new_binary_sha256": "fccb227f3547a0ffb472caf69436e217d60d4c21255cabd1bbc587adae78f9d2",
+    "base_binary": "/tmp/w30d_b70_engine.bak",
+    "base_binary_sha256": "f6587718a39f93671a7dffc59cc78238648a0e6e1b4c8f62a154d843b7f1818d",
+    "same_binary_sha256": false,
+    "aborted": null
+  },
+  "summary": {
+    "bal_prefill_exact": true,
+    "ll_prefill_exact": true,
+    "bal_decode_exact": true,
+    "ll_decode_exact": true,
+    "warn_count": 0,
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "dmesg_fault_delta": null,
+    "same_binary_sha256": false
+  },
+  "bal_prefill": {
+    "summary": {
+      "P16K": {
+        "base_pf_tps": 2633.8999999999996,
+        "new_pf_tps": 2764.085,
+        "base_fed_ms": 6220.4400000000005,
+        "new_fed_ms": 5927.46,
+        "pf_speedup": 1.0494275794353738,
+        "base_gen_tps": 137.505,
+        "new_gen_tps": 141.81,
+        "base_gen_ms": 116.405,
+        "new_gen_ms": 112.875,
+        "gen_speedup": 1.0312735326688816,
+        "metric": "pf"
+      },
+      "P32K": {
+        "base_pf_tps": 2857.8149999999996,
+        "new_pf_tps": 3025.4300000000003,
+        "base_fed_ms": 11466.134999999998,
+        "new_fed_ms": 10830.869999999999,
+        "pf_speedup": 1.0586531829853003,
+        "base_gen_tps": 124.31,
+        "new_gen_tps": 127.14500000000001,
+        "base_gen_ms": 128.70999999999998,
+        "new_gen_ms": 125.845,
+        "gen_speedup": 1.022766101156184,
+        "metric": "pf"
+      },
+      "P64K": {
+        "base_pf_tps": 2846.51,
+        "new_pf_tps": 3100.3050000000003,
+        "base_fed_ms": 22834.995000000003,
+        "new_fed_ms": 20965.65,
+        "pf_speedup": 1.0891622725744254,
+        "base_gen_tps": 126.38,
+        "new_gen_tps": 132.7,
+        "base_gen_ms": 126.6,
+        "new_gen_ms": 120.575,
+        "gen_speedup": 1.0499688990255027,
+        "metric": "pf"
+      }
+    },
+    "parity": {
+      "P16K": true,
+      "P32K": true,
+      "P64K": true
+    }
+  },
+  "ll_prefill": {
+    "summary": {
+      "P32K": {
+        "base_pf_tps": 538.035,
+        "new_pf_tps": 541.095,
+        "base_fed_ms": 60902.8,
+        "new_fed_ms": 60558.755000000005,
+        "pf_speedup": 1.0056811769000205,
+        "base_gen_tps": 72.17,
+        "new_gen_tps": 73.12,
+        "base_gen_ms": 221.70999999999998,
+        "new_gen_ms": 218.84,
+        "gen_speedup": 1.0131146042770973,
+        "metric": "pf"
+      }
+    },
+    "parity": {
+      "P32K": true
+    }
+  },
+  "topk_stages": {
+    "rows": {
+      "1": {
+        "pf_tps": 2826.06,
+        "fed_ms": 23000.22,
+        "select_topk_s": 0.130561,
+        "gen_tps": 70.14,
+        "gen_ms": 228.12,
+        "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff",
+        "parity_vs_stages7": true
+      },
+      "2": {
+        "pf_tps": 2753.2,
+        "fed_ms": 23608.92,
+        "select_topk_s": 0.772257,
+        "gen_tps": 74.53,
+        "gen_ms": 214.69,
+        "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff",
+        "parity_vs_stages7": true
+      },
+      "4": {
+        "pf_tps": 2797.18,
+        "fed_ms": 23237.66,
+        "select_topk_s": 0.396514,
+        "gen_tps": 72.27,
+        "gen_ms": 221.4,
+        "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff",
+        "parity_vs_stages7": true
+      },
+      "7": {
+        "pf_tps": 2984.46,
+        "fed_ms": 21779.49,
+        "select_topk_s": 1.052137,
+        "gen_tps": 76.06,
+        "gen_ms": 210.35,
+        "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff",
+        "parity_vs_stages7": true
+      }
+    },
+    "stages7_parity_vs_default_new": true,
+    "note": "Diagnostic 1-shot runs; no parity assert for stages != 7."
+  },
+  "bal_decode": {
+    "summary": {
+      "code": {
+        "base_pf_tps": 207.99,
+        "new_pf_tps": 198.13,
+        "base_fed_ms": 169.02,
+        "new_fed_ms": 177.8,
+        "pf_speedup": 0.9506186726659167,
+        "base_gen_tps": 94.185,
+        "new_gen_tps": 95.025,
+        "base_gen_ms": 2038.5549999999998,
+        "new_gen_ms": 2020.5,
+        "gen_speedup": 1.0089359069537243,
+        "metric": "gen"
+      },
+      "math": {
+        "base_pf_tps": 905.11,
+        "new_pf_tps": 905.165,
+        "base_fed_ms": 51.93,
+        "new_fed_ms": 51.925,
+        "pf_speedup": 1.0000962927298989,
+        "base_gen_tps": 137.38,
+        "new_gen_tps": 139.38,
+        "base_gen_ms": 1397.585,
+        "new_gen_ms": 1377.595,
+        "gen_speedup": 1.0145107959886615,
+        "metric": "gen"
+      },
+      "prose": {
+        "base_pf_tps": 465.38,
+        "new_pf_tps": 465.975,
+        "base_fed_ms": 60.4,
+        "new_fed_ms": 60.32,
+        "pf_speedup": 1.0013262599469497,
+        "base_gen_tps": 85.6,
+        "new_gen_tps": 85.83500000000001,
+        "base_gen_ms": 2243.035,
+        "new_gen_ms": 2236.9849999999997,
+        "gen_speedup": 1.0027045331104143,
+        "metric": "gen"
+      },
+      "canon_mean": {
+        "base_gen_tps": 105.72166666666665,
+        "new_gen_tps": 106.74666666666667,
+        "base_gen_ms": 1893.0583333333332,
+        "new_gen_ms": 1878.36,
+        "gen_speedup": 1.0078250885524251,
+        "base_pf_tps": 526.16,
+        "new_pf_tps": 523.09,
+        "pf_speedup": null,
+        "base_fed_ms": null,
+        "new_fed_ms": null,
+        "metric": "gen"
+      }
+    },
+    "parity": {
+      "code": true,
+      "math": true,
+      "prose": true
+    }
+  },
+  "ll_decode": {
+    "summary": {
+      "code": {
+        "base_pf_tps": 197.375,
+        "new_pf_tps": 197.56,
+        "base_fed_ms": 177.32999999999998,
+        "new_fed_ms": 177.16000000000003,
+        "pf_speedup": 1.000959584556333,
+        "base_gen_tps": 65.17500000000001,
+        "new_gen_tps": 65.5,
+        "base_gen_ms": 2945.8100000000004,
+        "new_gen_ms": 2931.31,
+        "gen_speedup": 1.0049465938437083,
+        "metric": "gen"
+      },
+      "math": {
+        "base_pf_tps": 227.96499999999997,
+        "new_pf_tps": 226.345,
+        "base_fed_ms": 206.22,
+        "new_fed_ms": 207.64999999999998,
+        "pf_speedup": 0.9931134119913316,
+        "base_gen_tps": 88.27000000000001,
+        "new_gen_tps": 88.67,
+        "base_gen_ms": 2175.21,
+        "new_gen_ms": 2165.3599999999997,
+        "gen_speedup": 1.0045488971810694,
+        "metric": "gen"
+      },
+      "prose": {
+        "base_pf_tps": 184.475,
+        "new_pf_tps": 188.905,
+        "base_fed_ms": 151.78,
+        "new_fed_ms": 148.3,
+        "pf_speedup": 1.023465947403911,
+        "base_gen_tps": 55.22,
+        "new_gen_tps": 55.45,
+        "base_gen_ms": 1647.95,
+        "new_gen_ms": 1641.1399999999999,
+        "gen_speedup": 1.0041495545779155,
+        "metric": "gen"
+      },
+      "canon_mean": {
+        "base_gen_tps": 69.555,
+        "new_gen_tps": 69.87333333333333,
+        "base_gen_ms": 2256.3233333333333,
+        "new_gen_ms": 2245.9366666666665,
+        "gen_speedup": 1.004624648068141,
+        "base_pf_tps": 203.27166666666665,
+        "new_pf_tps": 204.26999999999998,
+        "pf_speedup": null,
+        "base_fed_ms": null,
+        "new_fed_ms": null,
+        "metric": "gen"
+      }
+    },
+    "parity": {
+      "code": true,
+      "math": true,
+      "prose": true
+    }
+  },
+  "dspark_prof": {
+    "bal_prof": {
+      "present": true,
+      "line_count": 1,
+      "sample_lines": [
+        "[DSPARK_PROF] embed_tap=40.885ms/313 dense_layers=463.641ms/155 head_in_gemv=76.636ms/155 markov_chain=63.718ms/155 dice_children=17.295ms/155 d2h_sync=1.480ms/155 | drafts=155 inject_calls=158 (queues drained per part)"
+      ],
+      "agg": {
+        "d2h_sync": {
+          "mean": 1.48,
+          "last": 1.48,
+          "n": 1
+        },
+        "dense_layers": {
+          "mean": 463.641,
+          "last": 463.641,
+          "n": 1
+        },
+        "dice_children": {
+          "mean": 17.295,
+          "last": 17.295,
+          "n": 1
+        },
+        "drafts": {
+          "mean": 155.0,
+          "last": 155.0,
+          "n": 1
+        },
+        "embed_tap": {
+          "mean": 40.885,
+          "last": 40.885,
+          "n": 1
+        },
+        "head_in_gemv": {
+          "mean": 76.636,
+          "last": 76.636,
+          "n": 1
+        },
+        "inject_calls": {
+          "mean": 158.0,
+          "last": 158.0,
+          "n": 1
+        },
+        "markov_chain": {
+          "mean": 63.718,
+          "last": 63.718,
+          "n": 1
+        }
+      }
+    },
+    "ll_prof": {
+      "present": true,
+      "line_count": 1,
+      "sample_lines": [
+        "[DSPARK_PROF] embed_tap=72.397ms/283 dense_layers=518.441ms/140 head_in_gemv=94.246ms/140 markov_chain=52.931ms/140 dice_children=0.000ms/0 d2h_sync=1.111ms/140 | drafts=140 inject_calls=143 (queues drained per part)"
+      ],
+      "agg": {
+        "d2h_sync": {
+          "mean": 1.111,
+          "last": 1.111,
+          "n": 1
+        },
+        "dense_layers": {
+          "mean": 518.441,
+          "last": 518.441,
+          "n": 1
+        },
+        "dice_children": {
+          "mean": 0.0,
+          "last": 0.0,
+          "n": 1
+        },
+        "drafts": {
+          "mean": 140.0,
+          "last": 140.0,
+          "n": 1
+        },
+        "embed_tap": {
+          "mean": 72.397,
+          "last": 72.397,
+          "n": 1
+        },
+        "head_in_gemv": {
+          "mean": 94.246,
+          "last": 94.246,
+          "n": 1
+        },
+        "inject_calls": {
+          "mean": 143.0,
+          "last": 143.0,
+          "n": 1
+        },
+        "markov_chain": {
+          "mean": 52.931,
+          "last": 52.931,
+          "n": 1
+        }
+      }
+    }
+  },
+  "vram": {
+    "base_vram_banner_gib": 166.705,
+    "new_vram_banner_gib": 166.705,
+    "vram_banner_delta_gib": 0.0,
+    "base_rank_usm_mean_gib": 27.784,
+    "new_rank_usm_mean_gib": 27.784,
+    "rank_usm_delta_gib": 0.0,
+    "per_rank_usm_delta_gib": {
+      "0": 0.0,
+      "1": 0.0,
+      "2": 0.0,
+      "3": 0.0,
+      "4": 0.0,
+      "5": 0.0
+    },
+    "min_free_gib_min": 3.139,
+    "vram_fit": true
+  },
+  "warn_count": 0,
+  "TOTAL_NEW_GPU_FAULTS": 0,
+  "dmesg_fault_delta": null,
+  "per_group_arms": {
+    "bal_prefill": {
+      "base_a": {
+        "binary": "/tmp/w30d_b70_engine.bak",
+        "mode": "balanced",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 46.41,
+        "vram": "166.95 GiB",
+        "vram_gib": 166.95,
+        "min_free_gib": 3.139,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P16K": {
+            "prompt_tokens": 16384,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 6215.0,
+            "wall_fed_ms": 6220.03,
+            "pf_tps": 2636.2,
+            "gen_ms": 114.13,
+            "wall_gen_ms": 114.17,
+            "gen_tps": 140.19,
+            "fed_line": "@@FED 16384 46397 6215.00 restored=0 eval=16384 restore_ms=0.00",
+            "done": "@@DONE 16 114.13",
+            "tok_sha256": "b979aaa9c4e2f1438dd230f26d9368a82f46fa60b2f3c3777c62602a1d0359ed"
+          },
+          "P32K": {
+            "prompt_tokens": 32768,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 11452.47,
+            "wall_fed_ms": 11461.33,
+            "pf_tps": 2861.22,
+            "gen_ms": 128.72,
+            "wall_gen_ms": 128.75,
+            "gen_tps": 124.3,
+            "fed_line": "@@FED 32768 223 11452.47 restored=0 eval=32768 restore_ms=0.00",
+            "done": "@@DONE 16 128.72",
+            "tok_sha256": "7036f438ad0e37924e1ea1ff7e56a4ef4d4619927424a26476b1ab9adb953a2b"
+          },
+          "P64K": {
+            "prompt_tokens": 65000,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 22817.58,
+            "wall_fed_ms": 22834.87,
+            "pf_tps": 2848.68,
+            "gen_ms": 126.6,
+            "wall_gen_ms": 126.65,
+            "gen_tps": 126.38,
+            "fed_line": "@@FED 65000 11 22817.58 restored=0 eval=65000 restore_ms=0.00",
+            "done": "@@DONE 16 126.60",
+            "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff"
+          }
+        }
+      },
+      "new_b1": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "balanced",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 46.39,
+        "vram": "166.95 GiB",
+        "vram_gib": 166.95,
+        "min_free_gib": 3.139,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P16K": {
+            "prompt_tokens": 16384,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 5926.9,
+            "wall_fed_ms": 5931.25,
+            "pf_tps": 2764.35,
+            "gen_ms": 110.51,
+            "wall_gen_ms": 110.55,
+            "gen_tps": 144.78,
+            "fed_line": "@@FED 16384 46397 5926.90 restored=0 eval=16384 restore_ms=0.00",
+            "done": "@@DONE 16 110.51",
+            "tok_sha256": "b979aaa9c4e2f1438dd230f26d9368a82f46fa60b2f3c3777c62602a1d0359ed"
+          },
+          "P32K": {
+            "prompt_tokens": 32768,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 10824.93,
+            "wall_fed_ms": 10833.39,
+            "pf_tps": 3027.09,
+            "gen_ms": 125.85,
+            "wall_gen_ms": 125.89,
+            "gen_tps": 127.14,
+            "fed_line": "@@FED 32768 223 10824.93 restored=0 eval=32768 restore_ms=0.00",
+            "done": "@@DONE 16 125.85",
+            "tok_sha256": "7036f438ad0e37924e1ea1ff7e56a4ef4d4619927424a26476b1ab9adb953a2b"
+          },
+          "P64K": {
+            "prompt_tokens": 65000,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 20966.43,
+            "wall_fed_ms": 20983.14,
+            "pf_tps": 3100.19,
+            "gen_ms": 120.64,
+            "wall_gen_ms": 120.68,
+            "gen_tps": 132.63,
+            "fed_line": "@@FED 65000 11 20966.43 restored=0 eval=65000 restore_ms=0.00",
+            "done": "@@DONE 16 120.64",
+            "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff"
+          }
+        }
+      },
+      "new_b2": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "balanced",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 45.65,
+        "vram": "166.95 GiB",
+        "vram_gib": 166.95,
+        "min_free_gib": 3.139,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P16K": {
+            "prompt_tokens": 16384,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 5928.02,
+            "wall_fed_ms": 5932.69,
+            "pf_tps": 2763.82,
+            "gen_ms": 115.24,
+            "wall_gen_ms": 115.28,
+            "gen_tps": 138.84,
+            "fed_line": "@@FED 16384 46397 5928.02 restored=0 eval=16384 restore_ms=0.00",
+            "done": "@@DONE 16 115.24",
+            "tok_sha256": "b979aaa9c4e2f1438dd230f26d9368a82f46fa60b2f3c3777c62602a1d0359ed"
+          },
+          "P32K": {
+            "prompt_tokens": 32768,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 10836.81,
+            "wall_fed_ms": 10846.46,
+            "pf_tps": 3023.77,
+            "gen_ms": 125.84,
+            "wall_gen_ms": 125.88,
+            "gen_tps": 127.15,
+            "fed_line": "@@FED 32768 223 10836.81 restored=0 eval=32768 restore_ms=0.00",
+            "done": "@@DONE 16 125.84",
+            "tok_sha256": "7036f438ad0e37924e1ea1ff7e56a4ef4d4619927424a26476b1ab9adb953a2b"
+          },
+          "P64K": {
+            "prompt_tokens": 65000,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 20964.87,
+            "wall_fed_ms": 20982.12,
+            "pf_tps": 3100.42,
+            "gen_ms": 120.51,
+            "wall_gen_ms": 120.55,
+            "gen_tps": 132.77,
+            "fed_line": "@@FED 65000 11 20964.87 restored=0 eval=65000 restore_ms=0.00",
+            "done": "@@DONE 16 120.51",
+            "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff"
+          }
+        }
+      },
+      "base_a2": {
+        "binary": "/tmp/w30d_b70_engine.bak",
+        "mode": "balanced",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 47.34,
+        "vram": "166.95 GiB",
+        "vram_gib": 166.95,
+        "min_free_gib": 3.139,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P16K": {
+            "prompt_tokens": 16384,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 6225.88,
+            "wall_fed_ms": 6231.64,
+            "pf_tps": 2631.6,
+            "gen_ms": 118.68,
+            "wall_gen_ms": 118.72,
+            "gen_tps": 134.82,
+            "fed_line": "@@FED 16384 46397 6225.88 restored=0 eval=16384 restore_ms=0.00",
+            "done": "@@DONE 16 118.68",
+            "tok_sha256": "b979aaa9c4e2f1438dd230f26d9368a82f46fa60b2f3c3777c62602a1d0359ed"
+          },
+          "P32K": {
+            "prompt_tokens": 32768,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 11479.8,
+            "wall_fed_ms": 11488.87,
+            "pf_tps": 2854.41,
+            "gen_ms": 128.7,
+            "wall_gen_ms": 128.74,
+            "gen_tps": 124.32,
+            "fed_line": "@@FED 32768 223 11479.80 restored=0 eval=32768 restore_ms=0.00",
+            "done": "@@DONE 16 128.70",
+            "tok_sha256": "7036f438ad0e37924e1ea1ff7e56a4ef4d4619927424a26476b1ab9adb953a2b"
+          },
+          "P64K": {
+            "prompt_tokens": 65000,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 22852.41,
+            "wall_fed_ms": 22870.08,
+            "pf_tps": 2844.34,
+            "gen_ms": 126.6,
+            "wall_gen_ms": 126.64,
+            "gen_tps": 126.38,
+            "fed_line": "@@FED 65000 11 22852.41 restored=0 eval=65000 restore_ms=0.00",
+            "done": "@@DONE 16 126.60",
+            "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff"
+          }
+        }
+      }
+    },
+    "topk_stages": {
+      "1": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "balanced",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 46.51,
+        "vram": "166.95 GiB",
+        "vram_gib": 166.95,
+        "min_free_gib": 3.139,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P64K": {
+            "prompt_tokens": 65000,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 23000.22,
+            "wall_fed_ms": 23017.55,
+            "pf_tps": 2826.06,
+            "gen_ms": 228.12,
+            "wall_gen_ms": 228.16,
+            "gen_tps": 70.14,
+            "fed_line": "@@FED 65000 11 23000.22 restored=0 eval=65000 restore_ms=0.00",
+            "done": "@@DONE 16 228.12",
+            "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff"
+          }
+        }
+      },
+      "2": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "balanced",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 46.4,
+        "vram": "166.95 GiB",
+        "vram_gib": 166.95,
+        "min_free_gib": 3.139,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P64K": {
+            "prompt_tokens": 65000,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 23608.92,
+            "wall_fed_ms": 23635.6,
+            "pf_tps": 2753.2,
+            "gen_ms": 214.69,
+            "wall_gen_ms": 214.73,
+            "gen_tps": 74.53,
+            "fed_line": "@@FED 65000 11 23608.92 restored=0 eval=65000 restore_ms=0.00",
+            "done": "@@DONE 16 214.69",
+            "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff"
+          }
+        }
+      },
+      "4": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "balanced",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 46.14,
+        "vram": "166.95 GiB",
+        "vram_gib": 166.95,
+        "min_free_gib": 3.139,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P64K": {
+            "prompt_tokens": 65000,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 23237.66,
+            "wall_fed_ms": 23254.48,
+            "pf_tps": 2797.18,
+            "gen_ms": 221.4,
+            "wall_gen_ms": 221.45,
+            "gen_tps": 72.27,
+            "fed_line": "@@FED 65000 11 23237.66 restored=0 eval=65000 restore_ms=0.00",
+            "done": "@@DONE 16 221.40",
+            "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff"
+          }
+        }
+      },
+      "7": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "balanced",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 46.23,
+        "vram": "166.95 GiB",
+        "vram_gib": 166.95,
+        "min_free_gib": 3.139,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P64K": {
+            "prompt_tokens": 65000,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 21779.49,
+            "wall_fed_ms": 21797.44,
+            "pf_tps": 2984.46,
+            "gen_ms": 210.35,
+            "wall_gen_ms": 210.4,
+            "gen_tps": 76.06,
+            "fed_line": "@@FED 65000 11 21779.49 restored=0 eval=65000 restore_ms=0.00",
+            "done": "@@DONE 16 210.35",
+            "tok_sha256": "8273024190d3990c35062a5fcd52ea85021126fc2b395a4e0acc5c0eaa7d15ff"
+          }
+        }
+      }
+    },
+    "ll_prefill": {
+      "base_a": {
+        "binary": "/tmp/w30d_b70_engine.bak",
+        "mode": "lossless",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 45.99,
+        "vram": "166.72 GiB",
+        "vram_gib": 166.72,
+        "min_free_gib": 3.19,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P32K": {
+            "prompt_tokens": 32768,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 60960.97,
+            "wall_fed_ms": 60971.08,
+            "pf_tps": 537.52,
+            "gen_ms": 221.0,
+            "wall_gen_ms": 221.03,
+            "gen_tps": 72.4,
+            "fed_line": "@@FED 32768 223 60960.97 restored=0 eval=32768 restore_ms=0.00",
+            "done": "@@DONE 16 221.00",
+            "tok_sha256": "7036f438ad0e37924e1ea1ff7e56a4ef4d4619927424a26476b1ab9adb953a2b"
+          }
+        }
+      },
+      "new_b1": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "lossless",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 45.92,
+        "vram": "166.72 GiB",
+        "vram_gib": 166.72,
+        "min_free_gib": 3.19,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P32K": {
+            "prompt_tokens": 32768,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 60477.66,
+            "wall_fed_ms": 60487.32,
+            "pf_tps": 541.82,
+            "gen_ms": 216.99,
+            "wall_gen_ms": 217.03,
+            "gen_tps": 73.74,
+            "fed_line": "@@FED 32768 223 60477.66 restored=0 eval=32768 restore_ms=0.00",
+            "done": "@@DONE 16 216.99",
+            "tok_sha256": "7036f438ad0e37924e1ea1ff7e56a4ef4d4619927424a26476b1ab9adb953a2b"
+          }
+        }
+      },
+      "new_b2": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "lossless",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 46.63,
+        "vram": "166.72 GiB",
+        "vram_gib": 166.72,
+        "min_free_gib": 3.19,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P32K": {
+            "prompt_tokens": 32768,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 60639.85,
+            "wall_fed_ms": 60648.83,
+            "pf_tps": 540.37,
+            "gen_ms": 220.69,
+            "wall_gen_ms": 220.73,
+            "gen_tps": 72.5,
+            "fed_line": "@@FED 32768 223 60639.85 restored=0 eval=32768 restore_ms=0.00",
+            "done": "@@DONE 16 220.69",
+            "tok_sha256": "7036f438ad0e37924e1ea1ff7e56a4ef4d4619927424a26476b1ab9adb953a2b"
+          }
+        }
+      },
+      "base_a2": {
+        "binary": "/tmp/w30d_b70_engine.bak",
+        "mode": "lossless",
+        "ctx": 65536,
+        "rc": 0,
+        "boot_s": 46.34,
+        "vram": "166.72 GiB",
+        "vram_gib": 166.72,
+        "min_free_gib": 3.19,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "P32K": {
+            "prompt_tokens": 32768,
+            "gen_req": 16,
+            "out_tokens": 16,
+            "done_n": 16,
+            "eos_id": null,
+            "fed_ms": 60844.63,
+            "wall_fed_ms": 60853.8,
+            "pf_tps": 538.55,
+            "gen_ms": 222.42,
+            "wall_gen_ms": 222.45,
+            "gen_tps": 71.94,
+            "fed_line": "@@FED 32768 223 60844.63 restored=0 eval=32768 restore_ms=0.00",
+            "done": "@@DONE 16 222.42",
+            "tok_sha256": "7036f438ad0e37924e1ea1ff7e56a4ef4d4619927424a26476b1ab9adb953a2b"
+          }
+        }
+      }
+    },
+    "bal_decode": {
+      "base_a": {
+        "binary": "/tmp/w30d_b70_engine.bak",
+        "mode": "balanced",
+        "ctx": 16384,
+        "rc": 0,
+        "boot_s": 45.24,
+        "vram": "166.69 GiB",
+        "vram_gib": 166.69,
+        "min_free_gib": 3.198,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "code": {
+            "prompt_tokens": 35,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 157.83,
+            "wall_fed_ms": 157.89,
+            "pf_tps": 221.76,
+            "gen_ms": 2040.77,
+            "wall_gen_ms": 2040.81,
+            "gen_tps": 94.08,
+            "fed_line": "@@FED 35 1162 157.83 restored=0 eval=35 restore_ms=0.00",
+            "done": "@@DONE 192 2040.77",
+            "tok_sha256": "279925054f23a8a43f5f6605fac554b8dba80e905ec40f3470350c890d35debb"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 51.58,
+            "wall_fed_ms": 51.63,
+            "pf_tps": 911.21,
+            "gen_ms": 1397.77,
+            "wall_gen_ms": 1397.8,
+            "gen_tps": 137.36,
+            "fed_line": "@@FED 47 343 51.58 restored=0 eval=47 restore_ms=0.00",
+            "done": "@@DONE 192 1397.77",
+            "tok_sha256": "7cab564b5ad49381b4acc356fb9bb508d4002363362e969c54a63b644045968e"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 56.64,
+            "wall_fed_ms": 56.68,
+            "pf_tps": 494.35,
+            "gen_ms": 2242.84,
+            "wall_gen_ms": 2242.87,
+            "gen_tps": 85.61,
+            "fed_line": "@@FED 28 455 56.64 restored=0 eval=28 restore_ms=0.00",
+            "done": "@@DONE 192 2242.84",
+            "tok_sha256": "032e79b59487a47b13267f66de06fa7fb00977b585177c5632b894b18f9d7503"
+          }
+        }
+      },
+      "new_b1": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "balanced",
+        "ctx": 16384,
+        "rc": 0,
+        "boot_s": 45.89,
+        "vram": "166.69 GiB",
+        "vram_gib": 166.69,
+        "min_free_gib": 3.198,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "code": {
+            "prompt_tokens": 35,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 163.52,
+            "wall_fed_ms": 163.61,
+            "pf_tps": 214.04,
+            "gen_ms": 2024.18,
+            "wall_gen_ms": 2024.23,
+            "gen_tps": 94.85,
+            "fed_line": "@@FED 35 1162 163.52 restored=0 eval=35 restore_ms=0.00",
+            "done": "@@DONE 192 2024.18",
+            "tok_sha256": "279925054f23a8a43f5f6605fac554b8dba80e905ec40f3470350c890d35debb"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 51.74,
+            "wall_fed_ms": 51.79,
+            "pf_tps": 908.39,
+            "gen_ms": 1366.9,
+            "wall_gen_ms": 1366.93,
+            "gen_tps": 140.46,
+            "fed_line": "@@FED 47 343 51.74 restored=0 eval=47 restore_ms=0.00",
+            "done": "@@DONE 192 1366.90",
+            "tok_sha256": "7cab564b5ad49381b4acc356fb9bb508d4002363362e969c54a63b644045968e"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 56.59,
+            "wall_fed_ms": 56.63,
+            "pf_tps": 494.79,
+            "gen_ms": 2252.79,
+            "wall_gen_ms": 2252.82,
+            "gen_tps": 85.23,
+            "fed_line": "@@FED 28 455 56.59 restored=0 eval=28 restore_ms=0.00",
+            "done": "@@DONE 192 2252.79",
+            "tok_sha256": "032e79b59487a47b13267f66de06fa7fb00977b585177c5632b894b18f9d7503"
+          }
+        }
+      },
+      "new_b2": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "balanced",
+        "ctx": 16384,
+        "rc": 0,
+        "boot_s": 46.38,
+        "vram": "166.69 GiB",
+        "vram_gib": 166.69,
+        "min_free_gib": 3.198,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "code": {
+            "prompt_tokens": 35,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 192.08,
+            "wall_fed_ms": 192.18,
+            "pf_tps": 182.22,
+            "gen_ms": 2016.82,
+            "wall_gen_ms": 2016.86,
+            "gen_tps": 95.2,
+            "fed_line": "@@FED 35 1162 192.08 restored=0 eval=35 restore_ms=0.00",
+            "done": "@@DONE 192 2016.82",
+            "tok_sha256": "279925054f23a8a43f5f6605fac554b8dba80e905ec40f3470350c890d35debb"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 52.11,
+            "wall_fed_ms": 52.14,
+            "pf_tps": 901.94,
+            "gen_ms": 1388.29,
+            "wall_gen_ms": 1388.32,
+            "gen_tps": 138.3,
+            "fed_line": "@@FED 47 343 52.11 restored=0 eval=47 restore_ms=0.00",
+            "done": "@@DONE 192 1388.29",
+            "tok_sha256": "7cab564b5ad49381b4acc356fb9bb508d4002363362e969c54a63b644045968e"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 64.05,
+            "wall_fed_ms": 64.09,
+            "pf_tps": 437.16,
+            "gen_ms": 2221.18,
+            "wall_gen_ms": 2221.2,
+            "gen_tps": 86.44,
+            "fed_line": "@@FED 28 455 64.05 restored=0 eval=28 restore_ms=0.00",
+            "done": "@@DONE 192 2221.18",
+            "tok_sha256": "032e79b59487a47b13267f66de06fa7fb00977b585177c5632b894b18f9d7503"
+          }
+        }
+      },
+      "base_a2": {
+        "binary": "/tmp/w30d_b70_engine.bak",
+        "mode": "balanced",
+        "ctx": 16384,
+        "rc": 0,
+        "boot_s": 46.86,
+        "vram": "166.69 GiB",
+        "vram_gib": 166.69,
+        "min_free_gib": 3.198,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "code": {
+            "prompt_tokens": 35,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 180.21,
+            "wall_fed_ms": 180.3,
+            "pf_tps": 194.22,
+            "gen_ms": 2036.34,
+            "wall_gen_ms": 2036.39,
+            "gen_tps": 94.29,
+            "fed_line": "@@FED 35 1162 180.21 restored=0 eval=35 restore_ms=0.00",
+            "done": "@@DONE 192 2036.34",
+            "tok_sha256": "279925054f23a8a43f5f6605fac554b8dba80e905ec40f3470350c890d35debb"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 52.28,
+            "wall_fed_ms": 52.33,
+            "pf_tps": 899.01,
+            "gen_ms": 1397.4,
+            "wall_gen_ms": 1397.42,
+            "gen_tps": 137.4,
+            "fed_line": "@@FED 47 343 52.28 restored=0 eval=47 restore_ms=0.00",
+            "done": "@@DONE 192 1397.40",
+            "tok_sha256": "7cab564b5ad49381b4acc356fb9bb508d4002363362e969c54a63b644045968e"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 64.16,
+            "wall_fed_ms": 64.19,
+            "pf_tps": 436.41,
+            "gen_ms": 2243.23,
+            "wall_gen_ms": 2243.26,
+            "gen_tps": 85.59,
+            "fed_line": "@@FED 28 455 64.16 restored=0 eval=28 restore_ms=0.00",
+            "done": "@@DONE 192 2243.23",
+            "tok_sha256": "032e79b59487a47b13267f66de06fa7fb00977b585177c5632b894b18f9d7503"
+          }
+        }
+      }
+    },
+    "ll_decode": {
+      "base_a": {
+        "binary": "/tmp/w30d_b70_engine.bak",
+        "mode": "lossless",
+        "ctx": 16384,
+        "rc": 0,
+        "boot_s": 45.53,
+        "vram": "166.46 GiB",
+        "vram_gib": 166.46,
+        "min_free_gib": 3.249,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "code": {
+            "prompt_tokens": 35,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 177.89,
+            "wall_fed_ms": 177.93,
+            "pf_tps": 196.75,
+            "gen_ms": 2947.05,
+            "wall_gen_ms": 2947.08,
+            "gen_tps": 65.15,
+            "fed_line": "@@FED 35 455 177.89 restored=0 eval=35 restore_ms=0.00",
+            "done": "@@DONE 192 2947.05",
+            "tok_sha256": "5e667cc60b168d12c9de94e1de8fb51069d946c7ce583f00808f77be1cbf1645"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 203.12,
+            "wall_fed_ms": 203.16,
+            "pf_tps": 231.39,
+            "gen_ms": 2173.03,
+            "wall_gen_ms": 2173.06,
+            "gen_tps": 88.36,
+            "fed_line": "@@FED 47 343 203.12 restored=0 eval=47 restore_ms=0.00",
+            "done": "@@DONE 192 2173.03",
+            "tok_sha256": "33a8f8eac46f49b0349ec52a859dbcc11eb7ac1c24f97be0d33fcef7204b07f3"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "gen_req": 192,
+            "out_tokens": 91,
+            "done_n": 91,
+            "eos_id": 1,
+            "fed_ms": 151.58,
+            "wall_fed_ms": 151.62,
+            "pf_tps": 184.72,
+            "gen_ms": 1650.39,
+            "wall_gen_ms": 1651.1,
+            "gen_tps": 55.14,
+            "fed_line": "@@FED 28 455 151.58 restored=0 eval=28 restore_ms=0.00",
+            "done": "@@DONE 91 1650.39",
+            "tok_sha256": "2238c69697feec7cb44393b780f55719920ace69627fef636c17c6d49993768f"
+          }
+        }
+      },
+      "new_b1": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "lossless",
+        "ctx": 16384,
+        "rc": 0,
+        "boot_s": 44.95,
+        "vram": "166.46 GiB",
+        "vram_gib": 166.46,
+        "min_free_gib": 3.249,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "code": {
+            "prompt_tokens": 35,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 176.83,
+            "wall_fed_ms": 176.87,
+            "pf_tps": 197.93,
+            "gen_ms": 2930.22,
+            "wall_gen_ms": 2930.26,
+            "gen_tps": 65.52,
+            "fed_line": "@@FED 35 455 176.83 restored=0 eval=35 restore_ms=0.00",
+            "done": "@@DONE 192 2930.22",
+            "tok_sha256": "5e667cc60b168d12c9de94e1de8fb51069d946c7ce583f00808f77be1cbf1645"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 207.79,
+            "wall_fed_ms": 207.84,
+            "pf_tps": 226.19,
+            "gen_ms": 2165.2,
+            "wall_gen_ms": 2165.23,
+            "gen_tps": 88.68,
+            "fed_line": "@@FED 47 343 207.79 restored=0 eval=47 restore_ms=0.00",
+            "done": "@@DONE 192 2165.20",
+            "tok_sha256": "33a8f8eac46f49b0349ec52a859dbcc11eb7ac1c24f97be0d33fcef7204b07f3"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "gen_req": 192,
+            "out_tokens": 91,
+            "done_n": 91,
+            "eos_id": 1,
+            "fed_ms": 151.7,
+            "wall_fed_ms": 151.74,
+            "pf_tps": 184.57,
+            "gen_ms": 1640.52,
+            "wall_gen_ms": 1640.56,
+            "gen_tps": 55.47,
+            "fed_line": "@@FED 28 455 151.70 restored=0 eval=28 restore_ms=0.00",
+            "done": "@@DONE 91 1640.52",
+            "tok_sha256": "2238c69697feec7cb44393b780f55719920ace69627fef636c17c6d49993768f"
+          }
+        }
+      },
+      "new_b2": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "lossless",
+        "ctx": 16384,
+        "rc": 0,
+        "boot_s": 45.39,
+        "vram": "166.46 GiB",
+        "vram_gib": 166.46,
+        "min_free_gib": 3.249,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "code": {
+            "prompt_tokens": 35,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 177.49,
+            "wall_fed_ms": 177.54,
+            "pf_tps": 197.19,
+            "gen_ms": 2932.4,
+            "wall_gen_ms": 2932.42,
+            "gen_tps": 65.48,
+            "fed_line": "@@FED 35 455 177.49 restored=0 eval=35 restore_ms=0.00",
+            "done": "@@DONE 192 2932.40",
+            "tok_sha256": "5e667cc60b168d12c9de94e1de8fb51069d946c7ce583f00808f77be1cbf1645"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 207.51,
+            "wall_fed_ms": 207.56,
+            "pf_tps": 226.5,
+            "gen_ms": 2165.52,
+            "wall_gen_ms": 2165.54,
+            "gen_tps": 88.66,
+            "fed_line": "@@FED 47 343 207.51 restored=0 eval=47 restore_ms=0.00",
+            "done": "@@DONE 192 2165.52",
+            "tok_sha256": "33a8f8eac46f49b0349ec52a859dbcc11eb7ac1c24f97be0d33fcef7204b07f3"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "gen_req": 192,
+            "out_tokens": 91,
+            "done_n": 91,
+            "eos_id": 1,
+            "fed_ms": 144.9,
+            "wall_fed_ms": 144.94,
+            "pf_tps": 193.24,
+            "gen_ms": 1641.76,
+            "wall_gen_ms": 1641.79,
+            "gen_tps": 55.43,
+            "fed_line": "@@FED 28 455 144.90 restored=0 eval=28 restore_ms=0.00",
+            "done": "@@DONE 91 1641.76",
+            "tok_sha256": "2238c69697feec7cb44393b780f55719920ace69627fef636c17c6d49993768f"
+          }
+        }
+      },
+      "base_a2": {
+        "binary": "/tmp/w30d_b70_engine.bak",
+        "mode": "lossless",
+        "ctx": 16384,
+        "rc": 0,
+        "boot_s": 45.79,
+        "vram": "166.46 GiB",
+        "vram_gib": 166.46,
+        "min_free_gib": 3.249,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "code": {
+            "prompt_tokens": 35,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 176.77,
+            "wall_fed_ms": 176.82,
+            "pf_tps": 198.0,
+            "gen_ms": 2944.57,
+            "wall_gen_ms": 2944.59,
+            "gen_tps": 65.2,
+            "fed_line": "@@FED 35 455 176.77 restored=0 eval=35 restore_ms=0.00",
+            "done": "@@DONE 192 2944.57",
+            "tok_sha256": "5e667cc60b168d12c9de94e1de8fb51069d946c7ce583f00808f77be1cbf1645"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 209.32,
+            "wall_fed_ms": 209.36,
+            "pf_tps": 224.54,
+            "gen_ms": 2177.39,
+            "wall_gen_ms": 2177.4,
+            "gen_tps": 88.18,
+            "fed_line": "@@FED 47 343 209.32 restored=0 eval=47 restore_ms=0.00",
+            "done": "@@DONE 192 2177.39",
+            "tok_sha256": "33a8f8eac46f49b0349ec52a859dbcc11eb7ac1c24f97be0d33fcef7204b07f3"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "gen_req": 192,
+            "out_tokens": 91,
+            "done_n": 91,
+            "eos_id": 1,
+            "fed_ms": 151.98,
+            "wall_fed_ms": 152.01,
+            "pf_tps": 184.23,
+            "gen_ms": 1645.51,
+            "wall_gen_ms": 1645.53,
+            "gen_tps": 55.3,
+            "fed_line": "@@FED 28 455 151.98 restored=0 eval=28 restore_ms=0.00",
+            "done": "@@DONE 91 1645.51",
+            "tok_sha256": "2238c69697feec7cb44393b780f55719920ace69627fef636c17c6d49993768f"
+          }
+        }
+      }
+    },
+    "dspark_prof": {
+      "bal_prof": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "balanced",
+        "ctx": 16384,
+        "rc": 0,
+        "boot_s": 46.4,
+        "vram": "166.69 GiB",
+        "vram_gib": 166.69,
+        "min_free_gib": 3.198,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "code": {
+            "prompt_tokens": 35,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 991.75,
+            "wall_fed_ms": 992.6,
+            "pf_tps": 35.29,
+            "gen_ms": 2073.65,
+            "wall_gen_ms": 2081.01,
+            "gen_tps": 92.59,
+            "fed_line": "@@FED 35 1162 991.75 restored=0 eval=35 restore_ms=0.00",
+            "done": "@@DONE 192 2073.65",
+            "tok_sha256": "279925054f23a8a43f5f6605fac554b8dba80e905ec40f3470350c890d35debb"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 52.21,
+            "wall_fed_ms": 52.25,
+            "pf_tps": 900.21,
+            "gen_ms": 1388.73,
+            "wall_gen_ms": 1388.76,
+            "gen_tps": 138.26,
+            "fed_line": "@@FED 47 343 52.21 restored=0 eval=47 restore_ms=0.00",
+            "done": "@@DONE 192 1388.73",
+            "tok_sha256": "7cab564b5ad49381b4acc356fb9bb508d4002363362e969c54a63b644045968e"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 107.85,
+            "wall_fed_ms": 107.92,
+            "pf_tps": 259.62,
+            "gen_ms": 2231.57,
+            "wall_gen_ms": 2231.61,
+            "gen_tps": 86.04,
+            "fed_line": "@@FED 28 455 107.85 restored=0 eval=28 restore_ms=0.00",
+            "done": "@@DONE 192 2231.57",
+            "tok_sha256": "032e79b59487a47b13267f66de06fa7fb00977b585177c5632b894b18f9d7503"
+          }
+        }
+      },
+      "ll_prof": {
+        "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "mode": "lossless",
+        "ctx": 16384,
+        "rc": 0,
+        "boot_s": 45.95,
+        "vram": "166.46 GiB",
+        "vram_gib": 166.46,
+        "min_free_gib": 3.249,
+        "warn_count": 0,
+        "fault_sig_count": 0,
+        "workloads": {
+          "code": {
+            "prompt_tokens": 35,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 752.59,
+            "wall_fed_ms": 752.69,
+            "pf_tps": 46.51,
+            "gen_ms": 3106.05,
+            "wall_gen_ms": 3106.13,
+            "gen_tps": 61.81,
+            "fed_line": "@@FED 35 455 752.59 restored=0 eval=35 restore_ms=0.00",
+            "done": "@@DONE 192 3106.05",
+            "tok_sha256": "5e667cc60b168d12c9de94e1de8fb51069d946c7ce583f00808f77be1cbf1645"
+          },
+          "math": {
+            "prompt_tokens": 47,
+            "gen_req": 192,
+            "out_tokens": 192,
+            "done_n": 192,
+            "eos_id": null,
+            "fed_ms": 202.29,
+            "wall_fed_ms": 202.34,
+            "pf_tps": 232.34,
+            "gen_ms": 2170.5,
+            "wall_gen_ms": 2170.53,
+            "gen_tps": 88.46,
+            "fed_line": "@@FED 47 343 202.29 restored=0 eval=47 restore_ms=0.00",
+            "done": "@@DONE 192 2170.50",
+            "tok_sha256": "33a8f8eac46f49b0349ec52a859dbcc11eb7ac1c24f97be0d33fcef7204b07f3"
+          },
+          "prose": {
+            "prompt_tokens": 28,
+            "gen_req": 192,
+            "out_tokens": 91,
+            "done_n": 91,
+            "eos_id": 1,
+            "fed_ms": 152.77,
+            "wall_fed_ms": 152.81,
+            "pf_tps": 183.28,
+            "gen_ms": 1643.95,
+            "wall_gen_ms": 1643.98,
+            "gen_tps": 55.35,
+            "fed_line": "@@FED 28 455 152.77 restored=0 eval=28 restore_ms=0.00",
+            "done": "@@DONE 91 1643.95",
+            "tok_sha256": "2238c69697feec7cb44393b780f55719920ace69627fef636c17c6d49993768f"
+          }
+        }
+      }
+    }
+  }
+}

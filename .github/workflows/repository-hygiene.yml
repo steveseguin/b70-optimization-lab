@@ -1019,6 +1019,9 @@ jobs:
       - name: Test DeepSeek-V4.1-Flash Wave-30D DICE Markov child tree contracts on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dsv41_w30d_dice_cpu.py --require-track-a
+      - name: Test DeepSeek-V4.1-Flash Wave-30E LCP-64K CopyDrafter and top-k contracts on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_dsv41_w30e_topk_cpu.py --require-track-a
 
   windows-engine-pipe:
     runs-on: windows-latest

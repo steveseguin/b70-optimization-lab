@@ -6,6 +6,7 @@
 #include "prompt_lookup.hpp"
 #include "xe2_sampler.hpp"
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 
 namespace sycl { using half = uint16_t; }
@@ -87,6 +88,8 @@ struct Graph {
     int dspark_k_ = 5, dspark_verify_cap_ = 5, lookup_draft_k_ = 0;
     bool dspark_verify_cap_set_ = false;
     bool copy_first_ = false;
+    int copy_ngram_ = 3;
+    bool copy_bigram_ = true;
     bool ddtree_ = false;
     int ddtree_branch_ = 2;
     float ddtree_max_conf_ = dsv41_dspark::kTreeMaxConfDefault;
@@ -282,6 +285,8 @@ static Tokens prompt(int n) {
 static void exercise(bool hybrid) {
     unsetenv("B70_PROMPT_LOOKUP");
     unsetenv("B70_DSV41_COPY_FIRST");
+    unsetenv("B70_DSV41_COPY_NGRAM");
+    unsetenv("B70_DSV41_COPY_BIGRAM");
     Graph ref(hybrid);
     assert(!ref.copy_first_ && ref.mtp_draft_count() == (hybrid ? 5 : 0));
     setenv("B70_DSV41_COPY_FIRST", "1", 1);
@@ -422,6 +427,111 @@ static void reset_drains_staging_queue() {
     assert(g.devs[0].q.drains == 2 && staging.drains == 1);
 }
 
+static void prompt_lookup_bigram_fallback_modes() {
+    const size_t ctx = 4096;
+    for (int n : {4, 5, 6}) {
+        for (int max_ctx : {int(ctx), 0}) {  // dense bounded tables and sparse map mode
+            RuntimePromptLookup on, off;
+            on.configure(5, n, max_ctx, true);
+            off.configure(5, n, max_ctx, false);
+            if (max_ctx > 0) {
+                assert(on.followers_capacity_bytes() == 16 * size_t(max_ctx));
+                assert(off.followers_capacity_bytes() == 8 * size_t(max_ctx));
+                assert(off.followers_capacity_bytes() * 2 == on.followers_capacity_bytes());
+            } else {
+                assert(on.followers_capacity_bytes() == 0 && off.followers_capacity_bytes() == 0);
+            }
+
+            // Plant `plant` (n tokens) followed by followers {50, 60, 70} at index 40; fill rest with 7.
+            Tokens hist(200, 7);
+            for (int i = 0; i < n; ++i) hist[40 + i] = 10 + i;
+            hist[40 + n] = 50; hist[41 + n] = 60; hist[42 + n] = 70;
+            const int len = int(hist.size());
+
+            // Exact n-gram match: suffix = first n-1 tokens of plant, cur_tok = last token of plant.
+            Tokens exact_h = hist;
+            for (int i = 0; i < n - 1; ++i) exact_h[len - (n - 1) + i] = 10 + i;
+            const int32_t exact_cur = 10 + n - 1;
+            for (RuntimePromptLookup* pl : {&on, &off}) {
+                int32_t out[8]{};
+                const int got = pl->propose(exact_h.data(), len, exact_cur, 3, out);
+                assert(got == 3 && out[0] == 50 && out[1] == 60 && out[2] == 70);
+            }
+
+            // 2-gram-only match: suffix ends with {999, plant[n-2]} so match(n_) misses, match(2) hits.
+            Tokens bi_h = hist;
+            bi_h[len - 2] = 999;
+            bi_h[len - 1] = 10 + n - 2;
+            int32_t out_on[8]{}, out_off[8]{};
+            const int got_on = on.propose(bi_h.data(), len, exact_cur, 3, out_on);
+            const int got_off = off.propose(bi_h.data(), len, exact_cur, 3, out_off);
+            assert(got_on == 3 && out_on[0] == 50 && out_on[1] == 60 && out_on[2] == 70);
+            assert(got_off == 0);
+        }
+
+        // Reconfiguring true -> false -> true on one instance rebuilds cleanly and restores/halves RAM.
+        RuntimePromptLookup pl;
+        Tokens hist(200, 7);
+        for (int i = 0; i < n; ++i) hist[40 + i] = 10 + i;
+        hist[40 + n] = 50; hist[41 + n] = 60; hist[42 + n] = 70;
+        const int len = int(hist.size());
+        Tokens bi_h = hist;
+        bi_h[len - 2] = 999;
+        bi_h[len - 1] = 10 + n - 2;
+        int32_t out[8]{};
+        pl.configure(5, n, int(ctx), true);
+        assert(pl.followers_capacity_bytes() == 16 * ctx);
+        assert(pl.propose(bi_h.data(), len, 10 + n - 1, 3, out) == 3);
+        pl.configure(5, n, int(ctx), false);
+        assert(pl.followers_capacity_bytes() == 8 * ctx);
+        assert(pl.propose(bi_h.data(), len, 10 + n - 1, 3, out) == 0);
+        // Exact n-gram still matches after the fallback was turned off.
+        Tokens exact_h = hist;
+        for (int i = 0; i < n - 1; ++i) exact_h[len - (n - 1) + i] = 10 + i;
+        assert(pl.propose(exact_h.data(), len, 10 + n - 1, 3, out) == 3 && out[0] == 50);
+        pl.configure(5, n, int(ctx), true);
+        assert(pl.followers_capacity_bytes() == 16 * ctx);
+        assert(pl.propose(bi_h.data(), len, 10 + n - 1, 3, out) == 3 && out[0] == 50);
+    }
+
+    // n = 2: primary IS 2-gram, so use_bigram_ (fallback) is false and one table is allocated either way.
+    for (bool allow : {false, true}) {
+        for (int max_ctx : {1024, 0}) {
+            RuntimePromptLookup pl;
+            pl.configure(4, 2, max_ctx, allow);
+            if (max_ctx > 0) assert(pl.followers_capacity_bytes() == 8 * size_t(max_ctx));
+            else assert(pl.followers_capacity_bytes() == 0);
+            Tokens hist(100, 7);
+            hist[20] = 31; hist[21] = 41;
+            hist[22] = 51; hist[23] = 61;
+            int32_t out[8]{};
+            // hist ends in 7 -> set suffix last token to 31 so query is [31] + cur_tok=41.
+            hist.back() = 31;
+            const int got = pl.propose(hist.data(), int(hist.size()), 41, 3, out);
+            assert(got == 3 && out[0] == 51 && out[1] == 61);
+        }
+    }
+
+    // Single-table dense capacity validation: len == max_ctx fits, len == max_ctx + 1 throws length_error.
+    {
+        RuntimePromptLookup pl;
+        pl.configure(4, 5, 64, false);
+        Tokens h(65, 3);
+        for (int i = 0; i < 64; ++i) h[i] = 100 + i;  // distinct tokens -> unique 5-grams
+        int32_t out[8]{};
+        (void)pl.propose(h.data(), 64, 200, 3, out);   // must NOT throw at full 64-token capacity
+        bool threw = false;
+        try {
+            (void)pl.propose(h.data(), 65, 200, 3, out);
+        } catch (const std::length_error&) {
+            threw = true;
+        }
+        assert(threw);
+        pl.clear();
+        assert(pl.followers_capacity_bytes() == 2 * 64 * sizeof(int32_t));
+    }
+}
+
 static void poisoned_f32_shadows_stay_invalid() {
     Graph g(false);
     g.f32_shadows_valid_ = false;
@@ -445,6 +555,7 @@ static void poisoned_f32_shadows_stay_invalid() {
 } // namespace b70
 
 int main() {
+    b70::prompt_lookup_bigram_fallback_modes();
     b70::reset_drains_staging_queue();
     b70::poisoned_f32_shadows_stay_invalid();
     b70::exercise(false);

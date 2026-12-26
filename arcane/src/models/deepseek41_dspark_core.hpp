@@ -52,6 +52,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1440,6 +1441,25 @@ struct MarkovColArgmaxPartial : Properties {
     }
 };
 
+// Confidence of one row: hr [H] is its HC output, prev the token before it.
+inline void conf_row(const sycl::sub_group& sg, const float* hr, const uint16_t* w1, const float* cp, int32_t prev, int H,
+                     float* out) {
+    const int lane = int(sg.get_local_linear_id());
+    if (prev < 0 || prev >= kVocab) {
+        if (lane == 0) *out = std::numeric_limits<float>::quiet_NaN();
+        return;
+    }
+    const uint16_t* w1p = w1 + size_t(prev) * kMarkovRank;
+    const int F = H + kMarkovRank;
+    float s = 0.0f;
+    for (int k = lane; k < F; k += kSubGroup) {
+        const float f = k < H ? hr[k] : bf16_dev(w1p[k - H]);
+        s = s + cp[k] * f;
+    }
+    s = sg_sum(sg, s);
+    if (lane == 0) *out = 1.0f / (1.0f + sycl::exp(-s));
+}
+
 struct ConfHead : Properties {
     const float* hc;
     const uint16_t* w1;
@@ -1448,23 +1468,27 @@ struct ConfHead : Properties {
     float* conf;
     int H, step;
     void operator()(sycl::nd_item<1> it) const {
-        const sycl::sub_group sg = it.get_sub_group();
-        const int lane = int(sg.get_local_linear_id());
-        const int32_t prev = tok[step];
-        if (prev < 0 || prev >= kVocab) {
-            if (lane == 0) conf[step] = std::numeric_limits<float>::quiet_NaN();
-            return;
-        }
-        const float* hr = hc + size_t(step) * H;
-        const uint16_t* w1p = w1 + size_t(prev) * kMarkovRank;
-        const int F = H + kMarkovRank;
-        float s = 0.0f;
-        for (int k = lane; k < F; k += kSubGroup) {
-            const float f = k < H ? hr[k] : bf16_dev(w1p[k - H]);
-            s = s + cp[k] * f;
-        }
-        s = sg_sum(sg, s);
-        if (lane == 0) conf[step] = 1.0f / (1.0f + sycl::exp(-s));
+        conf_row(it.get_sub_group(), hc + size_t(step) * H, w1, cp, tok[step], H, conf + step);
+    }
+};
+
+// Wave-30E: every confidence of a draft block in one launch, a sub-group per row, once the chain has all its tokens (a
+// row reads tok[row] and nothing another row writes). Groups [0, M) are ConfHead's steps; group M + d is Wave-30D's child
+// d, row d + 1 after alt_tok[d]. Bits equal one ConfHead per row.
+struct ConfHeadBlock : Properties {
+    const float* hc;
+    const uint16_t* w1;
+    const float* cp;
+    const int32_t* tok;
+    float* conf;
+    const int32_t* alt_tok;
+    float* child_conf;
+    int H, M;
+    void operator()(sycl::nd_item<1> it) const {
+        const int g = int(it.get_group(0)), d = g - M;
+        const bool child = d >= 0;
+        conf_row(it.get_sub_group(), hc + size_t(child ? d + 1 : g) * H, w1, cp, child ? alt_tok[d] : tok[g], H,
+                 child ? child_conf + d : conf + g);
     }
 };
 
@@ -1771,9 +1795,6 @@ inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
             q.parallel_for(sycl::nd_range<1>{col_groups * kWg, size_t(kWg)},
                            MarkovCol{{}, a.base, a.w1, a.w2, a.tok, a.col, a.V, i});
         }
-        if (a.conf_proj)
-            q.parallel_for(sycl::nd_range<1>{size_t(kSubGroup), size_t(kSubGroup)},
-                           ConfHead{{}, a.hc_out, a.w1, a.conf_proj, a.tok, a.conf, a.H, i});
         if (!fused)
             q.parallel_for(sycl::nd_range<1>{arg_groups * kWg, size_t(kWg)},
                            ArgmaxPartial{{}, a.col, a.part_val, a.part_idx, a.V, i, chunks});
@@ -1787,6 +1808,9 @@ inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
                                                      a.col + size_t(i) * a.V, a.tok, a.alt_prob, chunks, i, a.V});
         }
     }
+    if (a.conf_proj)
+        ev = q.parallel_for(sycl::nd_range<1>{size_t(a.M) * kSubGroup, size_t(kSubGroup)},
+                            ConfHeadBlock{{}, a.hc_out, a.w1, a.conf_proj, a.tok, a.conf, nullptr, nullptr, a.H, a.M});
     return ev;
 }
 
@@ -2468,6 +2492,9 @@ struct Args {
     int32_t* child_tok = nullptr;
     float* child_conf = nullptr;
     uint32_t poll_limit = dsv41_ep::gpu_route_detail::kGpuPollLimit;
+    // Wave-30E, B70_DSV41_DSPARK_PROF only: adds the seconds of {head rows, chain with siblings and confidences, dice
+    // children}. All six queues are drained in between, and the children run after the chain instead of inside it.
+    double* prof_s = nullptr;
 };
 
 // Runs the head and the chain for link.head_in() rows [0, M). project(rank, queue, x, y, rows) queues that rank's head
@@ -2615,10 +2642,19 @@ inline void launch(Link& link, const Args& a, Project&& project) {
     };
     const auto owner_child = [&](int d) {
         markov.template operator()<true, true>(qo, nullptr, O, d + 1, d);
-        if (a.conf_proj)   // conf[d + 1]'s formula: hc row d + 1 with alt_tok[d] as the previous token
-            qo.parallel_for(one, ConfHead{{}, a.hc_out + kHidden, a.w1, a.conf_proj, a.alt_tok, a.child_conf, kHidden, d});
         qo.parallel_for(one, ChildReduce{{}, own, a.pv, a.pi, a.tok, a.child_tok, d, seq, limit});
     };
+
+    std::chrono::steady_clock::time_point lap_t{};
+    if (a.prof_s) lap_t = std::chrono::steady_clock::now();
+    const auto lap = [&](int part) {
+        if (!a.prof_s) return;
+        link.drain();
+        const auto now = std::chrono::steady_clock::now();
+        a.prof_s[part] += std::chrono::duration<double>(now - lap_t).count();
+        lap_t = now;
+    };
+    const int n_inline = a.prof_s ? 0 : n_child;   // children interleaved with the chain
 
     try {
         qo.parallel_for(one, Start{{}, peers, a.w1, a.tok, a.anchor, seq});
@@ -2632,11 +2668,12 @@ inline void launch(Link& link, const Args& a, Project&& project) {
             project(r, link.queue(r), static_cast<const float*>(p.head_in), p.base, kTpHeadPeerVocab);
         }
         project(O, qo, static_cast<const float*>(own->head_in), a.base, kTpHeadOwnerVocab);
+        lap(0);
         for (int i = 0; i < a.M; ++i) {
             // Row i - 1's sibling pass comes after row i's argmax, so it never holds up the chain.
             const bool alt = i > 0 && i - 1 < n_alt;
             // A child waits one more round, for its sibling.
-            const bool child = i > 1 && i - 2 < n_child;
+            const bool child = i > 1 && i - 2 < n_inline;
             for (int r = 0; r < O; ++r) {
                 const PeerBufs& p = a.peer[size_t(r)];
                 if (i > 0) wait_msg(r, i);
@@ -2648,15 +2685,13 @@ inline void launch(Link& link, const Args& a, Project&& project) {
             }
             sync_peers();
             markov.template operator()<true>(qo, nullptr, O, i, i);
-            if (a.conf_proj)
-                qo.parallel_for(one, ConfHead{{}, a.hc_out, a.w1, a.conf_proj, a.tok, a.conf, kHidden, i});
             qo.parallel_for(one, Reduce{{}, own, peers, a.w1, a.pv, a.pi, a.tok, i, i + 1 < a.M || i < n_alt, seq, limit});
             if (alt) owner_alt(i - 1);
             if (child) owner_child(i - 2);
             sync_owner();
         }
         if (n_alt == a.M) {   // the last row has a sibling too; n_child > a.M - 2 only then
-            const bool child = a.M > 1 && a.M - 2 < n_child;
+            const bool child = a.M > 1 && a.M - 2 < n_inline;
             for (int r = 0; r < O; ++r) {
                 wait_msg(r, a.M);
                 peer_alt(r, a.M - 1);
@@ -2666,6 +2701,17 @@ inline void launch(Link& link, const Args& a, Project&& project) {
             owner_alt(a.M - 1);
             if (child) owner_child(a.M - 2);
         }
+        if (a.conf_proj)
+            qo.parallel_for(sycl::nd_range<1>{size_t(a.M + n_child) * kSubGroup, size_t(kSubGroup)},
+                            ConfHeadBlock{{}, a.hc_out, a.w1, a.conf_proj, a.tok, a.conf, a.alt_tok, a.child_conf, kHidden,
+                                          a.M});
+        lap(1);
+        for (int d = n_inline; d < n_child; ++d) {
+            for (int r = 0; r < O; ++r) peer_child(r, d);
+            sync_peers();
+            owner_child(d);
+        }
+        lap(2);
     } catch (...) {
         try { link.drain(); } catch (...) {}
         throw;

@@ -490,6 +490,7 @@ public:
 
     ~DeepSeek41DsparkDrafter() {
         confidence_.print();
+        print_prof();
         free();
     }
     DeepSeek41DsparkDrafter(const DeepSeek41DsparkDrafter&) = delete;
@@ -650,6 +651,7 @@ public:
             n = kInjectMax;
         }
         const double t = now_s();
+        prof_begin();
         VerifyScope scope(row_invariant_);
         auto& q = devs_[size_t(owner_rank_)].q;
         dsv41_dspark::launch_concat_target_taps(q, t0, t1, t2, L_.taps_cat, n, kEmbd);
@@ -661,6 +663,7 @@ public:
             dsv41_attn::rope_last64_inplace_f32(q, L_.inj_kv, pos0, nullptr, n, 1, kHeadDim, 0, true);
             dsv41_dspark::write_dspark_injected_kv(q, st.ring, L_.inj_kv, pos0, n);
         }
+        prof_lap(kProfEmbedTap);
         ++stats_.inject_calls;
         stats_.inject_rows += uint64_t(n);
         stats_.inject_s += now_s() - t;
@@ -681,14 +684,17 @@ public:
         if (!out || nd < 1 || nd > B_ || anchor < 0 || anchor >= kVocab || pos0 < 0)
             throw std::invalid_argument("DSpark: invalid draft request");
         const double t0 = now_s();
+        prof_begin();
         VerifyScope scope(row_invariant_);
         auto& q = devs_[size_t(owner_rank_)].q;
         embed_block(anchor);
+        prof_lap(kProfEmbedTap);
         for (int s = 0; s < kStages; ++s) run_stage(s, pos0);
         // The peers read the head input from the owner's exported region.
         float* const head_in = tp_head_live_ ? tp_link_->head_in() : L_.head_in;
         dsv41_hc::launch_dsv41_hc_collapse_and_rmsnorm(q, L_.streams, L_.pre_prev, L_.out_norm, L_.hc_out, head_in,
                                                        uint32_t(B_), dsv41_hc::D, rms_eps_, fast_hc_);
+        prof_lap(kProfDense);
         const dsv41_verify_width::VerifyWidthPolicy policy{
             effective_p_min(), min_nd_, tail_from_, tail_p_min_, nd, cum_p_min_};
         const bool need_conf = policy.needs_confidence(conf_stats_enabled());
@@ -721,9 +727,12 @@ public:
             last_dice_ = dice;
         } else {
             project_head(q, output_w_.ptr, kVocab, head_in, L_.base_logits, nd);
+            prof_lap(kProfHead);
             dsv41_dspark::launch_markov_head(q, a, fast_markov_);
+            prof_lap(kProfMarkov);
             q.wait_and_throw();   // NEO 26.44: drain before pageable D2H copy
             q.memcpy(&host_tc_, L_.tok_conf, tc_bytes).wait_and_throw();
+            prof_lap(kProfD2h);
         }
         if (comm6_) comm6_->wait_gpu_route_pending();
         if (test_reject_every_ > 0 && ((stats_.drafts + 1) % test_reject_every_) == 0)
@@ -784,6 +793,44 @@ public:
     }
 
 private:
+    // ---- Wave-30E (#638): B70_DSV41_DSPARK_PROF=1 ------------------------------------------------------------------
+    // Wall time per part of the drafter, every queue drained at each boundary, so the parts no longer overlap and the
+    // drafter runs slower than without it. Off: one bool test per boundary. embed_tap is the block's embedding and the
+    // injection of accepted taps; d2h_sync the readback alone.
+    enum ProfPart { kProfEmbedTap, kProfDense, kProfHead, kProfMarkov, kProfDice, kProfD2h, kProfParts };
+    void prof_drain() {
+        for (int r = 0; r < n_ranks_; ++r) devs_[size_t(r)].q.wait_and_throw();
+        prof_t_ = now_s();
+    }
+    void prof_begin() {
+        if (prof_on_) prof_drain();
+    }
+    void prof_lap(ProfPart part) {
+        if (!prof_on_) return;
+        const double t = prof_t_;
+        prof_drain();
+        prof_add(part, prof_t_ - t);
+    }
+    void prof_add(ProfPart part, double s) noexcept {
+        prof_s_[size_t(part)] += s;
+        ++prof_n_[size_t(part)];
+    }
+    void print_prof() const noexcept {
+        if (!prof_on_) return;
+        static const char* names[kProfParts] = {"embed_tap", "dense_layers", "head_in_gemv", "markov_chain",
+                                                "dice_children", "d2h_sync"};
+        char line[512];
+        size_t at = 0;
+        for (int p = 0; p < kProfParts; ++p) {
+            const int n = std::snprintf(line + at, sizeof(line) - at, " %s=%.3fms/%llu", names[p],
+                                        prof_s_[size_t(p)] * 1e3, (unsigned long long)prof_n_[size_t(p)]);
+            if (n < 0 || size_t(n) >= sizeof(line) - at) break;
+            at += size_t(n);
+        }
+        std::fprintf(stderr, "[DSPARK_PROF]%s | drafts=%llu inject_calls=%llu (queues drained per part)\n", line,
+                     (unsigned long long)stats_.drafts, (unsigned long long)stats_.inject_calls);
+    }
+
     // ---- layout ---------------------------------------------------------------------------------------------------
     struct ExpertSlice {
         uint32_t type = 0;
@@ -1462,13 +1509,22 @@ private:
             t.child_tok = tok_conf_child();
             t.child_conf = tok_conf_child_conf();
         }
+        double prof_s[3]{};
+        if (prof_on_) t.prof_s = prof_s;
         tp_head::launch(*tp_link_, t, [&](int r, sycl::queue& qr, const float* x, float* y, int rows) {
             uint8_t* w = r == owner_rank_ ? output_w_.ptr + size_t(kTpHeadOwnerBase) * output_w_.row_bytes
                                           : L_.rank[size_t(r)].tp_head_w.ptr;
             project_head(qr, w, rows, x, y, a.M);
         });
         tp_link_->drain();   // before the pageable readback, and so that no peer still reads the exported regions
+        if (prof_on_) {
+            prof_add(kProfHead, prof_s[0]);
+            prof_add(kProfMarkov, prof_s[1]);
+            if (dice) prof_add(kProfDice, prof_s[2]);
+            prof_t_ = now_s();
+        }
         q.memcpy(&host_tc_, L_.tok_conf, tc_bytes).wait_and_throw();
+        prof_lap(kProfD2h);
         if (std::find(host_tc_.tok + 1, host_tc_.tok + a.M + 1, tp_head::kTpHeadTimeout) == host_tc_.tok + a.M + 1)
             return true;
         tp_head_live_ = false;
@@ -1773,6 +1829,10 @@ private:
     bool q8p_enabled_ = b70::env_flag("B70_DSV41_DSPARK_Q8P", true);
 #endif
     bool fast_markov_ = b70::env_flag("B70_DSV41_DSPARK_FAST_MARKOV", true);
+    const bool prof_on_ = b70::env_flag("B70_DSV41_DSPARK_PROF", false);
+    double prof_t_ = 0.0;
+    std::array<double, kProfParts> prof_s_{};
+    std::array<uint64_t, kProfParts> prof_n_{};
     std::unique_ptr<dsv41_dspark::tp_head::Link> tp_link_;   // Wave-30C
     bool tp_head_copied_ = false;
     bool tp_head_live_ = false;

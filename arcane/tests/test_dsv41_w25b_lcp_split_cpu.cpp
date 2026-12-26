@@ -515,11 +515,29 @@ void test_tracker() {
     const auto tiny = make_tokens(T::kMinPrefixTokens - 1, 5);
     v.record(tiny.data(), tiny.size());
     check(v.size() == T::kMaxEntries, "short prompts are not recorded");
-    // Truncated entries cap the checkpoint at kMaxTokensPerEntry.
+    // LCP-64K: entries retain up to 64K tokens and cap checkpoints at kMaxTokensPerEntry (65536).
+    check(T::kMaxTokensPerEntry == 65536, "kMaxTokensPerEntry is 64K (65536)");
     T w;
-    const auto big1 = make_tokens(20000, 6, 18000), big2 = make_tokens(20000, 7, 18000);
+    const auto big1 = make_tokens(70000, 6, 66000, 5), big2 = make_tokens(70000, 7, 66000, 5);
     w.record(big1.data(), big1.size());
-    check(w.plan_checkpoint(big2.data(), big2.size(), 0, 16) == T::kMaxTokensPerEntry, "16K entry cap");
+    check(w.plan_checkpoint(big2.data(), big2.size(), 0, 16) == T::kMaxTokensPerEntry,
+          "70K pair diverging at 66K caps checkpoint at 64K entry cap");
+    check(w.plan_checkpoint(big2.data(), big2.size(), 65536, 16) == 0,
+          "already restored to the 64K checkpoint plans nothing");
+    check(w.plan_checkpoint(big2.data(), big2.size(), 65536 - 63, 16) == 0,
+          "gain 63 < 64 below 64K checkpoint plans nothing");
+    check(w.plan_checkpoint(big2.data(), big2.size(), 65536 - 64, 16) == T::kMaxTokensPerEntry,
+          "restored 64K-64 with gain >= 64 still plans the 64K checkpoint");
+    T w50;
+    const auto mid1 = make_tokens(70000, 8, 50000, 5), mid2 = make_tokens(70000, 9, 50000, 5);
+    w50.record(mid1.data(), mid1.size());
+    check(w50.plan_checkpoint(mid2.data(), mid2.size(), 0, 16) == 50000,
+          "50K shared prefix below 64K cap is fully planned (beyond old 16K cap)");
+    const auto prev16k = make_tokens(20000, 10, 18000, 5), prev16k_b = make_tokens(20000, 11, 18000, 5);
+    T w20;
+    w20.record(prev16k.data(), prev16k.size());
+    check(w20.plan_checkpoint(prev16k_b.data(), prev16k_b.size(), 0, 16) == 18000,
+          "18K shared prefix no longer truncated at 16K");
     std::printf("TRACKER ok\n");
 }
 
