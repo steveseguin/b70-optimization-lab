@@ -9628,7 +9628,12 @@ public:
             slot_hc_short_[slot] = uint8_t(restored > 0 && (restored % effective_prefill_chunk()) != 0);
             state_valid = true;
         } else if (slot_cone_dirty_[slot]) {
-            throw std::logic_error("DeepSeek41: prefix restore miss on dirty cone slot");
+            // Cancelled wide cone prefill left stale window rings on this slot; a WR miss starts
+            // a fresh request (restored=0), so reset the abandoned slot instead of throwing and
+            // failing other active requests sharing the wide server (WR requires wide_slots_ > 1).
+            state_valid = false;
+            reset_single_slot(slot);
+            state_valid = true;
         }
         const bool lcp_on = host_cache_lcp_enabled();
         const size_t minimum = hc.cache.min_tokens();

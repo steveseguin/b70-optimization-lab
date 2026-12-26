@@ -302,7 +302,33 @@ void cone() {
             CHECK(full == 40.0 * (L + 1) && cut <= full);
             std::printf("CONE_BLOCK_ROWS L=%d %s full/cone=%.3f\n", L, row ? "lossless" : "balanced", full / cut);
         }
-    std::printf("CONE_ORACLE runs=%ld snapshots=%ld min_width_rule_rejected=1\n", runs, snaps);
+    // Cancellation + WR-miss reuse regression (Astra xhigh P1): non-final WC leaves slot 0 dirty;
+    // sibling slot 1 is untouched; continuing pos0>0 refuses; a WR miss resets only the abandoned
+    // dirty slot so a subsequent fresh WC(pos0=0) + W decode succeeds cleanly while slot 1 stays intact.
+    for (const bool row : {true, false}) {
+        Slot s{row, 512, 40000};
+        Slot sib{row, 512, 40000};
+        sib.wc(128, 0, true);
+        const int sib_pos = sib.pos;
+        const bool sib_dirty = sib.dirty;
+        s.wc(512, 2048, false);
+        CHECK(s.pos == 512 && s.dirty && s.promised > 512 && !s.complete());
+        bool cont_refused = false;
+        try {
+            (void)dsv41_wide_cone_future(0, s.pos, 64, s.cap, s.ctx, true, s.row_cone, s.dirty, s.promised);
+        } catch (const std::invalid_argument&) { cont_refused = true; }
+        CHECK(cont_refused);
+        // Simulate restore_wide_slot_prefix() WR miss resetting only the abandoned dirty slot.
+        if (s.dirty) { s.pos = 0; s.dirty = false; s.promised = 0; s.bad.fill(0); }
+        CHECK(s.pos == 0 && !s.dirty && s.promised == 0 && s.complete());
+        CHECK(sib.pos == sib_pos && sib.dirty == sib_dirty && sib.complete());
+        s.wc(128, 0, true);
+        CHECK(s.pos == 128 && !s.dirty && s.complete());
+        s.w();
+        CHECK(s.pos == 129 && !s.dirty && s.complete());
+        CHECK(sib.pos == sib_pos && sib.dirty == sib_dirty && sib.complete());
+    }
+    std::printf("CONE_ORACLE runs=%ld snapshots=%ld min_width_rule_rejected=1 cancel_wr_miss_reset=1\n", runs, snaps);
 }
 
 // ---- 4. Balanced row cone ------------------------------------------------------------------------------------------
@@ -522,10 +548,16 @@ void sources() {
     CHECK(has(graph, "return dsv41_speed_cone::cone_ramp256_enabled(cone_ramp256_setting_,"
                      "(!ep6_fast_ && use_row_cone()) || (balanced_mode_ && bal_row_cone_ready())); }"));
     CHECK(!has(body("HostCacheKey hc_key()", "return k;"), "bal_row_cone"));
-    // Stale rows are finite: a slot starts on zeroed or restored rings. A restore miss never continues a dirty slot.
+    // Stale rows are finite: a slot starts on zeroed or restored rings. A WR miss resets an abandoned dirty slot
+    // (cancelled wide prefill) instead of throwing and aborting sibling active requests.
     CHECK(has(body("void reset_single_slot(", "void reset_slot_for_restore("), "slot_windows_[slot][b.il].reset(q);"));
-    CHECK(has(body("bool restore_wide_slot_prefix(", "int32_t prefill_slot_chunk("),
-              "} else if (slot_cone_dirty_[slot]) { throw std::logic_error("));
+    const std::string wr = body("bool restore_wide_slot_prefix(", "int32_t prefill_slot_chunk(");
+    const size_t wr_pos = wr.find("}elseif(slot_cone_dirty_[slot]){");
+    CHECK(wr_pos != std::string::npos);
+    const std::string wr_branch = wr.substr(wr_pos, wr.find('}', wr_pos + 1) - wr_pos + 1);
+    CHECK(wr_branch.find("state_valid=false;reset_single_slot(slot);state_valid=true;}") != std::string::npos &&
+          wr_branch.find("logic_error") == std::string::npos && wr_branch.find("throw(") == std::string::npos &&
+          wr_branch.find("throwstd") == std::string::npos);
     CHECK(has(source("include/kernels/attention/xe2_dsv41_attn.hpp"), "q.memset(ring_f16, 0, vram_bytes);"));
 
     const std::string wc = body("int32_t prefill_slot_chunk(", "void forward_wide_batch(");

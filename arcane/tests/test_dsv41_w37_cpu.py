@@ -310,12 +310,10 @@ class DeepSeek41W37CpuTests(unittest.TestCase):
         checks.append(("slot_lcp_target_ preserved in WC rem calculation", lcp_clamp_ok))
 
         wr_blk = _try_func_block(graph_raw, r"\brestore_wide_slot_prefix\s*\([^)]*\)") or ""
-        wr_miss_guard_ok = bool(wr_blk) and _callees_contain(
-            graph_raw, wr_blk,
-            lambda b: "slot_cone_dirty_" in b and ("miss" in b or "logic_error" in b or "return false" in b),
-            depth=2,
-        )
-        checks.append(("WR miss guard preserved (dirty cone slot cannot restore on host-cache miss)", wr_miss_guard_ok))
+        wr_branch_m = re.search(r"\}\s*else\s+if\s*\(\s*slot_cone_dirty_\[slot\]\s*\)\s*\{([^}]*)\}",
+                                strip_cpp_comments(wr_blk))
+        wr_miss_guard_ok = bool(wr_branch_m) and "reset_single_slot(slot)" in wr_branch_m.group(1) and "throw" not in wr_branch_m.group(1)
+        checks.append(("WR miss guard resets abandoned dirty cone slot on host-cache miss (no throw)", wr_miss_guard_ok))
 
         for name, ok in checks:
             print(f"[W37 track-a-marker] {'OK' if ok else 'MISSING'} {name}", flush=True)
