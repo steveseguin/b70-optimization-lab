@@ -10,11 +10,11 @@
 
 namespace b70::dsv41_attn {
 
-// Wave-25H / Wave-32: the scheduler holds up to 64 live sequences. That is a bound
+// Wave-25H / 32 / 35: the scheduler holds up to 128 live sequences. That is a bound
 // of the host descriptors only. A device kernel sees at most kKernelMaxSlots, or
 // kWide32Slots for the Wave-28W top-k stages, so every argument block and its
 // select_arg are unchanged. Launchers run the rest as in-order slices.
-inline constexpr int kMaxWideSlots = 64;
+inline constexpr int kMaxWideSlots = 128;
 inline constexpr int kWide32Slots = 32;
 inline constexpr int kKernelMaxSlots = 16;
 static_assert(kMaxWideSlots % kWide32Slots == 0 && kWide32Slots % kKernelMaxSlots == 0 && kKernelMaxSlots * 4 <= 64,
@@ -39,7 +39,7 @@ inline constexpr WideSlice wide_slice(int M, int i) {
     return {first, std::min(kKernelMaxSlots, M - first)};
 }
 
-// Wave-32: slices of at most kWide32Slots rows for the 32-slot kernels: [0,32), [32,M).
+// Wave-32: slices of at most kWide32Slots rows for the 32-slot kernels: [0,32), [32,64), .. up to M.
 inline constexpr int wide32_slice_count(int M) {
     return M <= 0 ? 0 : (M + kWide32Slots - 1) / kWide32Slots;
 }
@@ -47,15 +47,27 @@ inline constexpr WideSlice wide32_slice(int M, int i) {
     const int first = i * kWide32Slots;
     return {first, std::min(kWide32Slots, M - first)};
 }
-// The same count of slices with even lengths: M = 34..64 gives two of 17..32 rows. The INT8 consumers of the wide
-// attention output need at least 17 rows, so the attention and wo_a must both cut here.
+// The same count of slices with even lengths, the longer ones first: 17..32 rows each for every M >= 34 (65 = 22 + 22 + 21).
+// The INT8 consumers of the wide attention output need at least 17 rows, so the attention and wo_a must both cut here.
 inline constexpr WideSlice wide32_even_slice(int M, int i) {
     if (M <= kWide32Slots) return {0, M};
-    const int half = (M + 1) / 2;
-    return i ? WideSlice{half, M - half} : WideSlice{0, half};
+    const int k = wide32_slice_count(M), n = M / k, longer = M % k;
+    return {i * n + std::min(i, longer), n + (i < longer ? 1 : 0)};
 }
-static_assert(wide32_slice_count(32) == 1 && wide32_slice_count(33) == 2 && wide32_slice_count(kMaxWideSlots) == 2 &&
-              wide32_even_slice(64, 1).first == 32 && wide32_even_slice(34, 1).count == 17);
+static_assert(wide32_slice_count(32) == 1 && wide32_slice_count(33) == 2 && wide32_slice_count(65) == 3 &&
+              wide32_slice_count(kMaxWideSlots) == 4 && wide32_even_slice(33, 0).count == 17 && wide32_even_slice(33, 1).count == 16);
+static_assert([] {
+    for (int M = 34; M <= kMaxWideSlots; ++M) {
+        int next = 0;
+        for (int i = 0; i < wide32_slice_count(M); ++i) {
+            const WideSlice s = wide32_even_slice(M, i);
+            if (s.first != next || s.count < 17 || s.count > kWide32Slots) return false;
+            next += s.count;
+        }
+        if (next != M) return false;
+    }
+    return true;
+}(), "every even slice of 34 or more rows has 17..32 of them, and together they are the batch");
 
 // Host-only descriptors never dereference these pointers. Declaring a
 // sycl::half class would conflict with the SYCL implementation's alias.
@@ -1185,8 +1197,8 @@ inline void select_topk_wide32(sycl::queue& q, const WideTopkSlots& s, const Top
 // cand_in[m] selects restricted scoring for that slot only. The lengths are
 // host outputs, assigned before return. Device outputs follow queue order.
 // Slice i uses scratch rows [16 i, 16 i + n) exactly as one M-row launch would.
-// wide32 (needs dpas_scorer): 17..32 slots take that one launch per stage, with equal bits; 33..64 slots run as
-// [0,32), [32,M), a tail of 1..16 slots through the 16-slot kernels.
+// wide32 (needs dpas_scorer): 17..32 slots take that one launch per stage, with equal bits; more slots run
+// as [0,32), [32,64), .., a tail of 1..16 slots through the 16-slot kernels.
 // merge_wide (Wave-28Y): slices of 1..16 slots merge with 512 or 1024 lanes instead of 256, with equal bits.
 inline bool select_lightning_topk_wide(
     sycl::queue& q, WideTopkSlots& slots, const float* iq, const float* iw, int M, int ratio,

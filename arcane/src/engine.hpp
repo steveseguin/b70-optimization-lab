@@ -324,8 +324,10 @@ public:
                 fp4_kv = want_fp4_kv;
                 Dsv41KvFp4Scope fp4_call_scope(false);
                 set_dsv41_kv_fp4(fp4_kv);
-                graph = ARCANE_ENGINE_OP(make_deepseek41_graph)(gguf, cards, max_ctx, q8_kv, wide_slots);
+                // Wave-35: pass raw num_slots so DeepSeek41Graph enforces 1..128 (or 64/32 rollback) without clamping to 64.
+                graph = ARCANE_ENGINE_OP(make_deepseek41_graph)(gguf, cards, max_ctx, q8_kv, std::max(1, num_slots));
                 set_dsv41_kv_fp4(false);
+                wide_slots = graph->max_wide_slots();
             } else if (cfg.arch == "qwen4exp") {
                 graph = ARCANE_ENGINE_OP(make_qwen4_graph_gguf)(
                     gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive, dflash_dir, df2_spec);
@@ -674,7 +676,7 @@ public:
     void decode_wide(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
                      const std::vector<int32_t>& pos_arr, std::vector<int32_t>& out_next) {
         if (slots.size() != tokens.size() || pos_arr.size() != tokens.size() ||
-            tokens.size() > MAX_WIDE_BATCH) {
+            tokens.size() > static_cast<size_t>(std::max(1, wide_slots))) {
             throw std::invalid_argument("decode_wide: invalid token, slot or position vector length");
         }
         const int B = static_cast<int>(tokens.size());
@@ -688,7 +690,7 @@ public:
                             const std::vector<int32_t>& pos_arr, const std::vector<uint8_t>& needs_logits,
                             std::vector<int32_t>& out_next) {
         if (slots.size() != tokens.size() || pos_arr.size() != tokens.size() ||
-            needs_logits.size() != tokens.size() || tokens.size() > MAX_WIDE_BATCH) {
+            needs_logits.size() != tokens.size() || tokens.size() > static_cast<size_t>(std::max(1, wide_slots))) {
             throw std::invalid_argument("decode_wide_masked: invalid token, slot, position or mask vector length");
         }
         const int B = static_cast<int>(tokens.size());

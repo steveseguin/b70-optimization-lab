@@ -334,7 +334,7 @@ class DeepSeek41W32S64CpuTests(unittest.TestCase):
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name) and tgt.id == "DEEPSEEK41_MAX_SLOTS":
                         max_slots = ast.literal_eval(node.value)
-        self.assertEqual(max_slots, 64, "DEEPSEEK41_MAX_SLOTS = 64 in universal_server.py")
+        self.assertGreaterEqual(max_slots, 64, "DEEPSEEK41_MAX_SLOTS >= 64 in universal_server.py (128 since Wave-35)")
         self.assertIn("DEEPSEEK41_MAX_SLOTS", src)
         print("W32 Track-B source contracts PASS", flush=True)
 
@@ -374,9 +374,9 @@ class DeepSeek41W32S64CpuTests(unittest.TestCase):
         wide_env = const_int_env(wide_raw)
         wide_kmax = int(resolve_int("kMaxWideSlots", wide_env)) if "kMaxWideSlots" in wide_env else 0
 
-        # 1. kMaxWideSlots = 64 in both headers.
-        kmax_wide_attn_ok = bool(re.search(r"\bkMaxWideSlots\s*=\s*64\b", wide_norm))
-        kmax_graph_ok = bool(re.search(r"\bkMaxWideSlots\s*=\s*64\b", graph_norm))
+        # 1. kMaxWideSlots = 64 in both headers, 128 since Wave-35.
+        kmax_wide_attn_ok = bool(re.search(r"\bkMaxWideSlots\s*=\s*(?:64|128)\b", wide_norm))
+        kmax_graph_ok = bool(re.search(r"\bkMaxWideSlots\s*=\s*(?:64|128)\b", graph_norm))
 
         # 2. B70_DSV41_WIDE64 present and gating checked_slot_count.
         csc_norm = ""

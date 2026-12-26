@@ -164,12 +164,18 @@ namespace dsv41_graph_detail {
 
 inline constexpr int kExperts = 384, kTopK = 6, kVerifyMax = 8;
 
-// Wave-32: 64 sequences on the host. Every kernel still takes at most 32 slots; the launchers cut 33..64 into two slices.
-inline constexpr int kMaxWideSlots = 64;
+// Wave-32 / 35: 128 sequences on the host. Every kernel still takes at most 32 slots; the launchers cut 33..128 into 2..4 slices.
+inline constexpr int kMaxWideSlots = 128;
 
 // B70_DSV41_WIDE64: exactly "0" restores the limit of 32 slots.
 inline bool wide64_enabled() {
     const char* v = std::getenv("B70_DSV41_WIDE64");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+// B70_DSV41_WIDE128: exactly "0" restores the limit of 64 slots. B70_DSV41_WIDE64=0 still means 32.
+inline bool wide128_enabled() {
+    const char* v = std::getenv("B70_DSV41_WIDE128");
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
@@ -487,7 +493,7 @@ struct WidePositions {
 static_assert(sizeof(WidePositions) <= 160);
 
 inline void set_wide_positions(sycl::queue& q, int32_t* pos_dev, const std::array<int32_t, kMaxWideSlots>& pos, int B) {
-    for (int first = 0; first < B; first += kWidePositions) {   // one launch up to 32 slots, two above
+    for (int first = 0; first < B; first += kWidePositions) {   // one launch for every 32 slots
         WidePositions k{pos_dev + first, {}, std::min(kWidePositions, B - first)};
         std::copy_n(pos.begin() + first, k.B, k.pos.begin());
         q.single_task(k);
@@ -1585,8 +1591,10 @@ class DeepSeek41Graph final : public ModelGraph {
     ModelConfig cfg;
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk;
     static int checked_slot_count(int n) {
-        if (n < 1 || n > dsv41_graph_detail::kMaxWideSlots || (n > 32 && !dsv41_graph_detail::wide64_enabled()))
-            throw std::invalid_argument("DeepSeek41: --slots must be in 1..32 (B70_DSV41_WIDE64=0) or 1..64");
+        if (n < 1 || n > dsv41_graph_detail::kMaxWideSlots || (n > 32 && !dsv41_graph_detail::wide64_enabled()) ||
+            (n > 64 && !dsv41_graph_detail::wide128_enabled()))
+            throw std::invalid_argument("DeepSeek41: --slots must be in 1..32 (B70_DSV41_WIDE64=0), "
+                                        "1..64 (B70_DSV41_WIDE128=0) or 1..128");
         return n;
     }
     // Allocate the outer vectors once. The legacy single-sequence paths alias slot zero for their lifetime.
@@ -4219,7 +4227,7 @@ class DeepSeek41Graph final : public ModelGraph {
         bool fits = false;
         for (;;) {
             fits = plan_runtime();
-            if (fits || explicit_max_chunk_ || max_chunk <= 64) break;
+            if (fits || explicit_max_chunk_ || max_chunk <= std::max(64, min_chunk)) break;   // never below the slots
             max_chunk = std::max(min_chunk, max_chunk > 256 ? 256 : max_chunk > 128 ? 128 : 64);
         }
 #if defined(B70_DSV41_HAS_EXPERT_TIER)
@@ -4409,7 +4417,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
-                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d wide64=%d "
+                     "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d wide64=%d wide128=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
                      "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d mla_q_hf=%d ll_pf_fast=%d ll_moe_pf_fast=%d "
@@ -4473,6 +4481,7 @@ class DeepSeek41Graph final : public ModelGraph {
 #endif
                      int(use_mla_fast() && mla_direct_ && mla_wide_h64_), int(engram_raw_mxfp8_),
                      int(topk_wide32_), int(rope_cs_reuse_), int(dsv41_graph_detail::wide64_enabled()),
+                     int(dsv41_graph_detail::wide64_enabled() && dsv41_graph_detail::wide128_enabled()),
                      int(balanced_mode_ && balanced_topk_dpas_ && topk_dpas_batch_),
                      int(qa_norm_i8_fuse_ && qkv_norm_rope_fuse_ && (use_q8p_int8(17) || use_q6k5k_int8(17))),
                      int(topk_merge_wide_), int(ep_place_auto_active_),
@@ -5156,7 +5165,7 @@ private:
     // The filled [M, 64] RoPE table, null if declined. It normally takes rk.cat, which wo_a overwrites in every block.
     // A wide step's positions are fixed and its top-k uses only the first M rows of sel_scores, so the next row keeps
     // the step's two tables (ratio 0; ratios 1 and 2 share one) for every block of the rank. A selection row is 4608 floats:
-    // two tables of 32 rows fit behind the M rows, but 33..64 slots reach into a second row, so ask for their real size.
+    // two tables of 32 rows fit behind the M rows, but more slots reach further, so ask for their real size.
     const float* rope_cs_table(sycl::queue& q, const Block& b, Rank& rk, int pos0, int M, const int32_t* tree_pos) const {
         float* cs = rk.cat;
         bool* ready = nullptr;
@@ -5384,9 +5393,11 @@ private:
         using namespace dsv41_graph_detail;
         namespace i8 = dsv41_q8p_int8;
         if (!woa_fuse_ || !mla_fused_q5k_pack_ || !use_mla_fast() || !q.is_in_order()) return false;
-        // Above 32 slots both slices of the MLA must be ones that wo_a accepts, so 33 slots keep the FP16 / FP32 rows.
+        // Above 32 slots every slice of the MLA must be one that wo_a accepts, so 33 slots keep the FP16 / FP32 rows. The last
+        // slice is the shortest.
         if (!use_bal_m32(M) &&
-            !(use_bal_m64(M) && dsv41_attn::wide32_even_slice(M, 1).count >= dsv41_mla_fast::kMinRows)) return false;
+            !(use_bal_m64(M) && dsv41_attn::wide32_even_slice(M, dsv41_attn::wide32_slice_count(M) - 1).count >=
+                                    dsv41_mla_fast::kMinRows)) return false;
         const bool q6 = use_q6k5k_int8(M) && rk.q5k_hf && xmx_kquant(b.wo_a, GGML_Q6_K, kOCat, kOGroupIn) &&
                         xmx_kquant(b.wo_b, GGML_Q6_K, kEmbd, kOCat);
         const auto q8p = [](const DevWeight& w, int N, int K) {
@@ -5419,8 +5430,8 @@ private:
         throw std::logic_error("DeepSeek41: fused INT8 wo_a without DPAS");
 #else
         using namespace dsv41_graph_detail;
-        // One pass over the whole batch, up to 32 slots and with woa_once_enabled(), where 33..64 rows skip the fused wo_ab.
-        // Otherwise the two blocks that the MLA wrote, each with the scales of its own rows (dsv41_mla_fast::woa_wide_rows). Row m of
+        // One pass over the whole batch, up to 32 slots and with woa_once_enabled(), where 33..128 rows skip the fused wo_ab.
+        // Otherwise the 2..4 blocks that the MLA wrote, each with the scales of its own rows (dsv41_mla_fast::woa_wide_rows). Row m of
         // every other buffer stays where one launch over M rows puts it.
         const bool once = M > dsv41_mla_fast::kWideKernelSlots && dsv41_mla_fast::woa_once_enabled();   // as the MLA of this step
         for (int i = 0; i < (once ? 1 : dsv41_attn::wide32_slice_count(M)); ++i) {
@@ -5656,7 +5667,7 @@ private:
     bool use_bal_m32(int M) const noexcept {
         return bal_m32_fast_q8p_ && use_bal_m16_chunks(M) && !verify_mode_on();
     }
-    // Wave-32: a wide step of 33..64 rows under the same switches. Most projections take the prefill kernels of that width by
+    // Wave-32 / 35: a wide step of 33..kWide (128) rows under the same switches. Most projections take the prefill kernels of that width by
     // themselves; this is for the ones that need the positions of a wide step, or its INT8 MLA rows.
     bool use_bal_m64(int M) const noexcept {
         return bal_m32_fast_q8p_ && bal_m16_chunk_ && wide_step_active_ && M > 32 && M <= kWide && use_bal_m16(16) &&
@@ -6711,7 +6722,7 @@ private:
 #endif
         // Wave-25J: Balanced/Speed wide 17..32 rows run wq_b + RoPE as one fast_q8p FP16-XMX launch on the FP16
         // qr (per-row positions; Card-4 ABBA, W25I: 176 -> 114 us at M = 32). Lossless never: use_bal_m16_chunks
-        // requires balanced_mode_. Wave-32: 33..64 rows too, the width that this prefill kernel is made for.
+        // requires balanced_mode_. Wave-32 / 35: 33..128 rows too, the width that this prefill kernel is made for.
         const bool wqb_fast_m32 = bal_m32_fast_q8p_ && balanced_mode_ && (use_bal_m16_chunks(M) || use_bal_m64(M)) && fast_q8p_prefill_ &&
             balanced_q8p_fp16_prefill_ && q8p_pf_fast_ && !verify_mode_on() && !verify_tree_active_ &&
             !pack_q5k && !pack_q6k && !qb_q5k && !qb_q6k && rk.tree_pos_dev && b.wq_b.type == GGML_Q8_0_P &&

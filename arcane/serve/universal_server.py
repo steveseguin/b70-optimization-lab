@@ -3635,7 +3635,8 @@ FP16_KV_ONLY_ARCHS = ("deepseek41",)
 # or speed (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
 DEEPSEEK41_MAX_CARDS = 8
 DEEPSEEK41_EP_RANGE = (1, DEEPSEEK41_MAX_CARDS)
-DEEPSEEK41_MAX_SLOTS = 64
+MAX_SLOTS = 64
+DEEPSEEK41_MAX_SLOTS = 128
 DEEPSEEK41_MODES = ("lossless", "balanced", "speed")
 DSPARK_SPEC_MAX = 5
 # Wave-21X: prompt-lookup n-gram drafting (--lookup K, verified by the unchanged target) instead of a DSpark --draft.
@@ -3652,6 +3653,10 @@ def gguf_architecture(model_path: str | Path) -> str:
     except (OSError, ValueError, struct.error, UnicodeError):
         return ""
     return value.lower() if isinstance(value, str) else ""
+
+
+def max_slots_for(arch: str) -> int:
+    return DEEPSEEK41_MAX_SLOTS if arch == "deepseek41" else MAX_SLOTS
 
 
 def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[str, str]:
@@ -3729,9 +3734,12 @@ def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mt
                 or len(set(map(int, ids))) != len(ids)):
             raise ValueError(f"deepseek41 requires 1..{DEEPSEEK41_MAX_CARDS} distinct non-negative card indices "
                              f"per replica, got {group!r}")
-    max_slots = 32 if os.environ.get("B70_DSV41_WIDE64") == "0" else DEEPSEEK41_MAX_SLOTS
+    max_slots, suffix = DEEPSEEK41_MAX_SLOTS, ""
+    if os.environ.get("B70_DSV41_WIDE64") == "0":
+        max_slots, suffix = 32, " (B70_DSV41_WIDE64=0)"
+    elif os.environ.get("B70_DSV41_WIDE128") == "0":
+        max_slots, suffix = 64, " (B70_DSV41_WIDE128=0)"
     if not 1 <= slots <= max_slots:
-        suffix = " (B70_DSV41_WIDE64=0)" if max_slots == 32 else ""
         raise ValueError(f"deepseek41 supports --slots 1..{max_slots} (got {slots}){suffix}")
     if slots > 1 and draft:
         raise ValueError("deepseek41 --draft requires --slots 1")
@@ -5386,8 +5394,9 @@ class EngineWorker:
         self._drain_timeout = drain_timeout
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
-        if slots < 1 or slots > 64:
-            raise ValueError(f"Invalid --slots {slots}; expected 1..64")
+        max_slots = max_slots_for(gguf_architecture(gguf))
+        if slots < 1 or slots > max_slots:
+            raise ValueError(f"Invalid --slots {slots}; expected 1..{max_slots}")
         if mode not in ("lossless", "balanced", "speed"):
             raise ValueError(f"Invalid --mode {mode!r}; expected lossless, balanced, or speed")
         validate_decode_wire(decode_wire, mode)
@@ -8757,7 +8766,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A)")
     ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
     ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
-    ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64 (>1 enables continuous wide-batching)")
+    ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64, 1..128 for DeepSeek-V4.1 (>1 enables continuous wide-batching)")
     ap.add_argument("--max-in-flight", type=_nonnegative_int, default=0, metavar="N",
                     help="Limit running plus queued generation requests across all replicas (default 0: unlimited)")
     ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1..8, no --mtp > 0)")
@@ -10791,10 +10800,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mtp < -1 or args.mtp > 7:
         ap.error(f"--mtp must be -1 (auto) or 0..7 (got {args.mtp})")
-    if args.slots < 1 or args.slots > 64:
-        ap.error(f"--slots must be 1..64 (got {args.slots})")
     # The engine reports its arch only after loading; read the GGUF header so FP16-KV-only models never get Q8_0 KV.
     model_arch = gguf_architecture(args.model)
+    max_slots = max_slots_for(model_arch)
+    if args.slots < 1 or args.slots > max_slots:
+        ap.error(f"--slots must be 1..{max_slots} (got {args.slots})")
     try:
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
         validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots,

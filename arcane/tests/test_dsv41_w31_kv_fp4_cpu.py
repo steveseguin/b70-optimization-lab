@@ -465,9 +465,10 @@ class DeepSeek41W31KvFp4CpuTests(unittest.TestCase):
         self.assertNotIn("kv_fp4_scope_", ehpp_norm,
                          "member Dsv41KvFp4Scope must not clear the flag before dsv41_kv_fp4_requested() reads it")
         self.assertIn("set_dsv41_kv_fp4(fp4_kv);", ehpp_norm)
-        self.assertLess(ehpp_norm.index("set_dsv41_kv_fp4(fp4_kv);"),
-                        ehpp_norm.index("make_deepseek41_graph)(gguf, cards, max_ctx, q8_kv, wide_slots)"))
-        self.assertIn("make_deepseek41_graph)(gguf, cards, max_ctx, q8_kv, wide_slots)", ehpp_norm)
+        call_re = r"make_deepseek41_graph\)\(gguf, cards, max_ctx, q8_kv, (?:wide_slots|std::max\(1, num_slots\))\)"
+        m_call = re.search(call_re, ehpp_norm)
+        self.assertIsNotNone(m_call, "make_deepseek41_graph call not found in engine.hpp")
+        self.assertLess(ehpp_norm.index("set_dsv41_kv_fp4(fp4_kv);"), m_call.start())
         self.assertIn('return fp4_kv ? "fp4" : (q8_kv ? "q8_0" : "f16");', ehpp_norm)
         self.assertIn("QualityMode::Lossless) && (q8_kv || fp4_kv)", ehpp_norm)
 

@@ -848,10 +848,10 @@ inline bool io_ok(const sycl::queue& q, const Span (&s)[C], size_t out) {
 }
 
 // Wave-28M: wo_a of a 17..32-row wide step on rows the MLA already rounded (dsv41_mla_fast::woa_rows); y [M, 8192] FP16.
-// The K split is 1.09-1.12x over the 8 x 2 team, which leaves 7 of 8 rows of threads idle here. Wave-34: 33..64 rows, on the
-// kernels of try_wo_a.
+// The K split is 1.09-1.12x over the 8 x 2 team, which leaves 7 of 8 rows of threads idle here. Wave-34 / 35: 33..128 rows, on
+// the kernels of try_wo_a.
 [[nodiscard]] inline bool try_wo_a_prequant(sycl::queue& q, const uint8_t* W, const Rows& r, hf* y, int M) {
-    if (!rows_ok(M) || M > 64) return false;
+    if (!rows_ok(M) || M > 128) return false;
     const size_t m = size_t(M);
     if (!io_ok(q, {{y, m * kOCat * 2}, {r.x, m * kOIn * kOGroups}, {r.scale, pad32(M) * kOGroups * 4},
                    {W, size_t(kOCat) * kOIn / 32 * 34}}, 1)) return false;

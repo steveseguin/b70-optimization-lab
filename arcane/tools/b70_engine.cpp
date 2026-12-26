@@ -1724,7 +1724,7 @@ int main(int argc, char** argv) {
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
                 "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1, FP16 KV default),\n"
-                "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..64,\n"
+                "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..128,\n"
                 "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
@@ -1745,7 +1745,7 @@ int main(int argc, char** argv) {
                 "                    Qwen4 --slots 2..8: --mtp 1..3 enables batched MTP (default off).\n"
                 "                    With --serve: WM B slot:pos:tok:max_new ... returns @@WMTOK <csv per slot> <ms>.\n"
                 "                  [--mtp-weights <file|directory>] (qwen4exp blk.40 override, or B70_MTP_WEIGHTS)\n"
-                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0|fp4]\n"
+                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64 (deepseek41: 1..128)] [--wide] [--kv f16|q8_0|fp4]\n"
                 "                  [--replica-cards '0,1;2,3'] validates disjoint groups only. --card/--cards selects this worker.\n"
                 "                  [--ple-vram[=full|partial]] (qwen4exp, B70_PLE_VRAM; default off) keep the PLE n-gram\n"
                 "                    table in VRAM, sharded by head over the --cards ranks: rows are gathered on their card\n"
@@ -1777,7 +1777,7 @@ int main(int argc, char** argv) {
                 "                    exact-prefix KV checkpoints on disk for Dense llama/qwen2/qwen3/phi3/minicpm5 on one\n"
                 "                    card, --slots 1, lossless, FP16 KV, lookup off (@@CAP prefix_ckpt=1): PC save <id>,\n"
                 "                    PC load <id> (then F <prompt>), PC delete <id>, PC purge\n"
-                "                  [--serve | --wide-bench 1..64 --gen 64 | --print-dispatch |\n"
+                "                  [--serve | --wide-bench 1..64 (deepseek41: 1..128) --gen 64 | --print-dispatch |\n"
                 "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think]\n"
                 "                     [--reasoning-effort off|low|high|xhigh] (qwen4exp: official chat_template.jinja\n"
                 "                     effort system turn; --think = high, default off)\n"
@@ -1851,14 +1851,19 @@ int main(int argc, char** argv) {
         }
         cards.push_back(card);
     }
-    if (const std::string err = b70::cli::check_slots(slots); !err.empty()) {
-        std::fprintf(stderr, "ERROR: %s\n", err.c_str());
-        return 2;
-    }
-    if (wide_bench < 0 || wide_bench > b70::cli::max_slots) {
-        std::fprintf(stderr, "ERROR: --wide-bench must be 1..%d (got %d)\n", b70::cli::max_slots, wide_bench);
-        return 2;
-    }
+    // More than max_slots is for deepseek41 only (Wave-35), so the upper limit waits until the architecture is known.
+    const auto wide_limits_ok = [&](bool upper) {
+        if (const std::string err = b70::cli::check_slots(slots); !err.empty() && (upper || slots < 1)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return false;
+        }
+        if (wide_bench < 0 || (upper && wide_bench > b70::cli::max_slots)) {
+            std::fprintf(stderr, "ERROR: --wide-bench must be 1..%d (got %d)\n", b70::cli::max_slots, wide_bench);
+            return false;
+        }
+        return true;
+    };
+    if (!wide_limits_ok(false)) return 2;
     if (max_ctx <= 0) {
         std::fprintf(stderr, "ERROR: --ctx must be > 0 (got %d)\n", max_ctx);
         return 2;
@@ -1953,6 +1958,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());
         return 2;
     }
+    if (detected_arch != "deepseek41" && !wide_limits_ok(true)) return 2;
 
     if ((embed_host_explicit || moe_host_gb_explicit) && detected_arch != "deepseek41") {
         std::fprintf(stderr, "ERROR: --embed-host / --moe-host-gb are currently supported for deepseek41 only\n");
@@ -2545,7 +2551,7 @@ int main(int argc, char** argv) {
 
     int speed_topk_cfg = speed_topk_cli;
     float speed_delta_cfg = speed_delta_set ? speed_delta_cli : b70::kSpeedDeltaDefault;
-    // DeepSeek-V4.1-Flash runs expert-parallel over 1..8 cards, 1..64 sequences, FP16 KV default (opt-in FP4 KV). Checked before
+    // DeepSeek-V4.1-Flash runs expert-parallel over 1..8 cards, 1..128 sequences, FP16 KV default (opt-in FP4 KV). Checked before
     // --print-dispatch so a wrong topology exits 2 without touching 154 GiB of weights.
     int dsv41_spec_k = 0;   // deepseek41 DSpark depth (0 = no drafter)
     if (detected_arch == "deepseek41") {
@@ -2555,10 +2561,13 @@ int main(int argc, char** argv) {
             return 2;
         }
         const char* w64_env = std::getenv("B70_DSV41_WIDE64");
-        const int max_dsv41_slots = (w64_env && std::strcmp(w64_env, "0") == 0) ? 32 : 64;
+        const char* w128_env = std::getenv("B70_DSV41_WIDE128");
+        const int max_dsv41_slots = (w64_env && std::strcmp(w64_env, "0") == 0) ? 32
+                                  : (w128_env && std::strcmp(w128_env, "0") == 0) ? 64 : 128;
         if (slots < 1 || slots > max_dsv41_slots) {
             std::fprintf(stderr, "ERROR: deepseek41 supports --slots 1..%d (got %d%s)\n", max_dsv41_slots, slots,
-                         max_dsv41_slots == 32 ? "; B70_DSV41_WIDE64=0" : "");
+                         max_dsv41_slots == 32 ? "; B70_DSV41_WIDE64=0"
+                         : max_dsv41_slots == 64 ? "; B70_DSV41_WIDE128=0" : "");
             return 2;
         }
         if (wide_bench > 0 && slots < 2) {

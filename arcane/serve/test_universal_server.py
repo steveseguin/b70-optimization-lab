@@ -3827,7 +3827,7 @@ class DeepSeek41ServingTest(unittest.TestCase):
             (["--cards", "0,01,1"], "Duplicate card"),
             (["--replica-cards", "0,1,2;2,3,4"], "must use disjoint cards"),
             (["--card", "-1"], "nonnegative card index"),
-            ([*self.SIX, "--slots", "65"], "--slots must be 1..64"),
+            ([*self.SIX, "--slots", "129"], "--slots must be 1..128"),
             ([*self.SIX, "--slots", "2", "--draft", draft], "--draft requires --slots 1"),
             ([*self.SIX, "--slots", "2", "--lookup", "2"], "requires --slots 1"),
             ([*self.SIX, "--mtp", "2"], "no --dflash or --mtp"),
@@ -3909,11 +3909,11 @@ class DeepSeek41ServingTest(unittest.TestCase):
                               ((["0,1,2,3,4,5,6,7,8"], 1, "", 0, 3, "", None), r"requires 1\.\.8 distinct"),
                               ((six, 2, "", 0, 3, "", None), "--lookup requires --slots 1"),
                               ((six, 2, "", 0, 0, str(self.draft), None), "--draft requires --slots 1"),
-                              ((six, 0, "", 0, 0, "", None), r"supports --slots 1\.\.64"),
-                              ((six, 65, "", 0, 0, "", None), r"supports --slots 1\.\.64")):
+                              ((six, 0, "", 0, 0, "", None), r"supports --slots 1\.\.128"),
+                              ((six, 129, "", 0, 0, "", None), r"supports --slots 1\.\.128")):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
                 server.validate_deepseek41_args(*args)
-        for wide_slots in (2, 4, 8, 16, 32, 33, 48, 64):
+        for wide_slots in (2, 4, 8, 16, 32, 33, 48, 64, 65, 96, 128):
             with self.subTest(wide_slots=wide_slots):
                 server.validate_deepseek41_args(six, wide_slots, "", 0, 0, "", None)
                 server.validate_deepseek41_args(six, wide_slots, "", -1, None, "", None)
@@ -3926,9 +3926,9 @@ class DeepSeek41ServingTest(unittest.TestCase):
         self.assertEqual((kwargs["mode"], kwargs["lookup"], kwargs["draft"]), ("balanced", 3, ""))
 
     def test_deepseek41_s64_wide_slots_accept_and_reject(self):
-        self.assertEqual(server.DEEPSEEK41_MAX_SLOTS, 64)
+        self.assertEqual(server.DEEPSEEK41_MAX_SLOTS, 128)
         six = ["0,1,2,3,4,5"]
-        for wide_slots in (32, 33, 64):
+        for wide_slots in (32, 33, 64, 65, 128):
             with self.subTest(slots=wide_slots):
                 server.validate_deepseek41_args(six, wide_slots, "", 0, 0, "", None)
                 kwargs, _ = self._spawn_kwargs(*self.SIX, "--slots", str(wide_slots), "--mode", "balanced")
@@ -3941,18 +3941,26 @@ class DeepSeek41ServingTest(unittest.TestCase):
             kwargs, _ = self._spawn_kwargs(*self.SIX, "--slots", "64", "--kv", "fp4", "--mode", mode)
             self.assertEqual((kwargs["slots"], kwargs["kv"], kwargs["mode"]), (64, "fp4", mode))
 
+        # Rollback flags: only the string "0" lowers the limit, and B70_DSV41_WIDE64 wins.
+        for env, top in (({"B70_DSV41_WIDE128": "0"}, 64), ({"B70_DSV41_WIDE128": ""}, 128),
+                         ({"B70_DSV41_WIDE64": "0", "B70_DSV41_WIDE128": "0"}, 32)):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                server.validate_deepseek41_args(six, top, "", 0, None, "", None)
+                with self.assertRaisesRegex(ValueError, rf"supports --slots 1\.\.{top} "):
+                    server.validate_deepseek41_args(six, top + 1, "", 0, None, "", None)
+
         # Out-of-range slot counts and slot-1-only drafting/lookup are refused before spawn.
         for n, lookup, draft, msg in (
-            (65, 0, "", "supports --slots 1..64"),
-            (0, 0, "", "supports --slots 1..64"),
+            (129, 0, "", "supports --slots 1..128"),
+            (0, 0, "", "supports --slots 1..128"),
             (64, 0, str(self.draft), "--draft requires --slots 1"),
             (64, 2, "", "--lookup requires --slots 1"),
         ):
             with self.subTest(val_err=(n, lookup, draft)), self.assertRaisesRegex(ValueError, msg):
                 server.validate_deepseek41_args(six, n, "", 0, lookup, draft, None)
         for bad, msg in (
-            (["--slots", "65"], "--slots must be 1..64"),
-            (["--slots", "0"], "--slots must be 1..64"),
+            (["--slots", "129"], "--slots must be 1..128"),
+            (["--slots", "0"], "--slots must be 1..128"),
             (["--slots", "64", "--draft", str(self.draft)], "--draft requires --slots 1"),
             (["--slots", "64", "--lookup", "2"], "requires --slots 1"),
         ):

@@ -53,10 +53,10 @@
 // on their way into the K and V tiles. Only the default forms exist (single P and Q, fused ring row); with anything else the
 // launchers return false before they submit a kernel, and the callers take attend_and_update_window_dpas(_wide).
 //
-// Wave-32: wide steps of 33..64 slots run as two launches of 17..32 (17 + 16 at 33), at::wide32_even_slice. Every kernel
+// Wave-32 / 35: wide steps of 33..128 slots run as 2..4 launches of 17..32 (17 + 16 at 33), at::wide32_even_slice. Every kernel
 // keeps kWideKernelSlots slots. FP16 rows start where one launch would put them; for INT8 rows see Wave-34.
 //
-// Wave-34, INT8 rows of 33..64 slots: both launches write into one woa_rows(attn, M), so wo_a and wo_b run once over all rows
+// Wave-34, INT8 rows of 33..128 slots: all launches write into one woa_rows(attn, M), so wo_a and wo_b run once over all rows
 // and read their weights once. B70_DSV41_WIDE64_WOA_ONCE=0 restores one block per slice (woa_wide_rows). The rows and scales
 // have equal bits either way; wo_a / wo_b do not, since up to 32 rows they are other kernels (try_wo_ab_prequant).
 #include "xe2_dsv41_mla_qtile.hpp"
@@ -781,7 +781,7 @@ inline bool try_attend_and_update_window(
     return true;
 }
 
-// Slots of one kernel. 33..64 slots take two launches.
+// Slots of one kernel. 33..128 slots take 2..4 launches.
 inline constexpr int kWideKernelSlots = 32;
 static_assert(kWideKernelSlots == at::kWide32Slots);
 
@@ -1590,7 +1590,7 @@ constexpr bool direct_fetch(int M) { return M <= at::kKernelMaxSlots || M == kWi
 
 
 // WideDirectH64Kernel against WideDirectKernel, cold L2: 1.00-1.02x at 17..20 slots, 1.08-1.12x at 22..31, 1.18x at 32.
-// M is the whole batch, so both slices of 33 slots take it.
+// M is the whole batch, so every slice takes it, the 16 slots of a batch of 33 too.
 constexpr bool use_wide_h64(int M) { return M >= 17 && M <= at::kMaxWideSlots; }
 
 // False: a ring or kv is not 64-byte aligned, or the rings are more than 256 GiB apart. The caller then stages the windows.
@@ -1628,7 +1628,7 @@ inline uintptr_t slot_comp(const at::WideAttnSlots& s, int m) {
 
 // Wave-29M: try_attend_wide with FP16 queries q_hf will run WideDirectH64Kernel<true, false, false, true>. Reads only the rings,
 // positions and compressed rows of the slots, not k_sel, so it can be asked before the top-k of the block is known.
-// batch: only for the slices of 33..64 slots, the slots of the whole batch.
+// batch: only for the slices of 33 or more slots, the slots of the whole batch.
 inline bool q_hf_wide_ok(const sycl::queue& q, const at::WideAttnSlots& slots, const sycl::half* q_hf, const float* kv,
                          int M, int ratio, bool direct, bool h64, bool fuse_ring, bool single_p, bool single_q, int batch = 0) {
     if (M > kWideKernelSlots) {
@@ -1804,9 +1804,9 @@ inline bool attend_wide_launch(sycl::queue& q, const at::WideAttnSlots& slots, c
     return true;
 }
 
-// 33..64 slots: the slices at::wide32_even_slice, each one attend_wide_launch. Row m of the output starts at
+// 33..128 slots: the slices at::wide32_even_slice, each one attend_wide_launch. Row m of the output starts at
 // out_hf + m * w::width, or at out_f32 + m * w::width when out_f32 is non-null (FP32 storage); INT8 rows with woa_once_enabled()
-// are woa_rows(out, M) instead, inside the first M * 32 KiB + 2 KiB of that buffer. Everything that can decline or throw does so
+// are woa_rows(out, M) instead, inside the first M * 32 KiB + 32 * pad32(M) B of that buffer. Everything that can decline or throw does so
 // before the first launch.
 inline bool attend_wide_slices(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                                const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
@@ -1851,7 +1851,7 @@ inline bool attend_wide_slices(sycl::queue& q, const at::WideAttnSlots& slots, c
     return run(true);
 }
 
-// attend_and_update_window_dpas_wide(H32_SPLIT_SLM, fused pack, no split-K) in one attention launch, two above 32 slots.
+// attend_and_update_window_dpas_wide(H32_SPLIT_SLM, fused pack, no split-K) in one attention launch, 2..4 above 32 slots.
 // With q_hf, queries is null and the call runs the FP16-query kernel or throws. INT8 rows (woa_int8): woa_rows(out_hf, M);
 // above 32 slots without woa_once_enabled(), woa_rows(out_hf + first * 32768 halves, count) for each at::wide32_even_slice.
 inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
@@ -1875,7 +1875,7 @@ inline dsv41_q8p_int8::Rows woa_wide_rows(float* attn, int M, int i) noexcept {
 }
 
 // attn: the 64-byte aligned [M, 32768] FP32 attention buffer; it receives woa_rows(attn, M), or above 32 slots without
-// woa_once_enabled() woa_wide_rows(attn, M, 0) and (attn, M, 1).
+// woa_once_enabled() the blocks woa_wide_rows(attn, M, i).
 inline bool try_attend_wide_woa_int8(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                                      const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
                                      float* attn, bool direct = false, bool h64 = false, bool fuse_ring = false,
