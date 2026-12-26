@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <type_traits>
 
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
@@ -966,6 +967,261 @@ inline bool qa_norm_i8_wins(int M) noexcept { return rows_ok(M) && M < 256; }
     const Rows r = rows_at(scratch, M, kEmbd);
     launch_quant(q, FromRows<float>{x}, r, M, kEmbd);
     gemm<false>(q, {Wg, Wu, r.x, r.scale, g, u, nullptr, kFf, kFf, kEmbd, M, 1, 0u});
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave-29L (B70_DSV41_DUAL_SH_FUSE): ffn_gate_shexp, ffn_up_shexp and the clamped SwiGLU in one launch, FP16 rows out. A work-group
+// owns 32 columns of both planes, so every store covers whole cache lines, X is read once for two DPAS, and the
+// 2 x [M, 2304] FP32 round trip is gone. The sums keep the order of the separate kernels and the SwiGLU is
+// dsv41_fast::SwiGluClampF16Kernel's, bit for bit.
+// Card-4 cold-DRAM ABBA, quantization and SwiGLU included, against the separate launches: Q8_0_P 1.08-1.11x at 33 .. 128 rows
+// and 1.04-1.10x at 129 .. 256. Not faster, so not here: Q5_K at any width (0.49-1.01x, folding needs the threads), Q8_0_P above
+// 256 rows (0.80-0.99x) and at 17 .. 32 rows (1.00-1.01x; the weight reads are the limit), weights past L1. A 2-way K split was
+// 1.03-1.04x at 17 .. 32 and 1.13x at 33 .. 64 rows, but it adds up in another order, so the bits change.
+// ---------------------------------------------------------------------------------------------------------------------
+struct DualShArgs {
+    Args<float> a;   // W0 = gate, W1 = up; Y0 and Y1 are not used
+    hf* y;           // [M, N0]
+    float limit;
+};
+// sycl::exp of the SPMD kernels, bit for bit (es::exp is not): dsv41_f32_fast::exp_spmd.
+template <int N>
+ESIMD_INLINE es::simd<float, N> exp_spmd(es::simd<float, N> x) SYCL_ESIMD_FUNCTION {
+    const es::simd<float, N> log2e = sycl::bit_cast<float>(0x3FB8AA3Bu);
+    const es::simd<float, N> ln2hi = sycl::bit_cast<float>(0xBF317200u), ln2lo = sycl::bit_cast<float>(0xB5BFBE8Eu);
+    const es::simd<float, N> w = es::trunc<float>(es::simd<float, N>(x * log2e));
+    const es::simd<float, N> f = esx::fma(w, ln2lo, esx::fma(w, ln2hi, x));
+    es::simd<float, N> r = es::exp2(w) * es::exp2(es::simd<float, N>(f * log2e));
+    r.merge(0.0f, x < -105.0f);
+    r.merge(sycl::bit_cast<float>(0x7f800000u), x > 105.0f);
+    return r;
+}
+template <int N>
+ESIMD_INLINE es::simd<float, N> swiglu(es::simd<float, N> g, es::simd<float, N> u, float limit) SYCL_ESIMD_FUNCTION {
+    g = es::min<float>(g, es::simd<float, N>(limit));
+    u = es::max<float>(es::simd<float, N>(-limit), es::simd<float, N>(es::min<float>(u, es::simd<float, N>(limit))));
+    const es::simd<float, N> den = exp_spmd<N>(es::simd<float, N>(-g)) + 1.0f;
+    return es::simd<float, N>(es::div_ieee(g, den)) * u;
+}
+template <int N>
+ESIMD_INLINE es::simd<hf, N> act_half(const es::simd<float, N>& v) SYCL_ESIMD_FUNCTION {
+    const es::simd<float, N> c = es::min<float>(es::simd<float, N>(es::max<float>(v, es::simd<float, N>(-65504.0f))), es::simd<float, N>(65504.0f));
+    return es::simd<hf, N>(c);
+}
+// PackF16SumKernel's tree over one 32-column block of unrounded values.
+ESIMD_INLINE float block_sum(es::simd<float, 32> v) SYCL_ESIMD_FUNCTION {
+    es::simd<float, 16> a = v.template select<16, 1>(0) + v.template select<16, 1>(16);
+    es::simd<float, 8> b = a.template select<8, 2>(0) + a.template select<8, 2>(1);
+    es::simd<float, 4> c = b.template select<4, 2>(0) + b.template select<4, 2>(1);
+    es::simd<float, 2> d = c.template select<2, 2>(0) + c.template select<2, 2>(1);
+    return float(d[0]) + float(d[1]);
+}
+
+// Many rows: WideTileKernel (NP = 2: a thread owns 32 rows x 16 columns of both planes) or TeamKernel (NP = 1: of one plane).
+// Tile c = plane * 2 + column pair half. After the last step the staging buffers are reused to join the columns.
+template <class F, int WM, int NP, int KC>
+struct DualShTeamKernel : Props {
+    static constexpr int WN = 4 / NP, WG = WM * WN, ROWS = 32 * WM, MT = 4, NB = 3, CT = 4, KB = KC / 32, UNITS = CT * (KC / F::UK);
+    static constexpr int kWM = WM, kWN = WN;
+    static constexpr uint32_t DOFF = CT * KB * 512, BUF = DOFF + CT * KB * 64;
+    static constexpr uint32_t JOIN = uint32_t(WG) * MT * 512, SLM = NB * BUF > JOIN ? NB * BUF : JOIN;
+    static_assert((NP == 1 || NP == 2) && KC >= F::UK && KC % 64 == 0 && WG <= 64 && SLM <= 2048 * WG);
+    DualShArgs s;
+
+    ESIMD_INLINE void stage(const Plane<float> (&p)[2], int t, int b, uint32_t buf) const SYCL_ESIMD_FUNCTION {
+        constexpr auto al = es::properties{es::alignment<64>};
+        #pragma unroll 1
+        for (int u = (t + b * UNITS) % WG; u < UNITS; u += WG) {
+            const int c = u % CT, k = b * KC + u / CT * F::UK;
+            const auto put = [&](int i, es::simd<int8_t, 512>& w, const es::simd<float, 16>& d) SYCL_ESIMD_FUNCTION {
+                const uint32_t o = uint32_t((u / CT * (F::UK / 32) + (i & (F::UK / 32 - 1))) * CT + c);
+                es::slm_block_store<int8_t, 256>(buf + o * 512u, w.template select<256, 1>(0), al);
+                es::slm_block_store<int8_t, 256>(buf + o * 512u + 256u, w.template select<256, 1>(256), al);
+                es::slm_block_store<float, 16>(buf + DOFF + o * 64u, d, al);
+            };
+            Plane<float> pl = p[0];
+            if (c >= 2) pl.w = p[1].w, pl.d = p[1].d;
+            F::unit(pl, s.a.K, pl.n0 + (c & 1) * 16, k, put);
+        }
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>();
+        constexpr auto al = es::properties{es::alignment<64>};
+        const Args<float>& a = s.a;
+        const int lm = int(it.get_local_id(0)), ln = int(it.get_local_id(1)), t = lm * WN + ln, M = a.M;
+        const int m0 = int(it.get_group(0)) * ROWS + lm * 32, col = int(it.get_group(1)) * 32;
+        const Plane<float> pl[2] = {F::plane(a, col), F::plane(a, a.N0 + col)};
+        const Plane<float>& p = pl[0];
+        const bool live = m0 < M;
+
+        es::simd<float, 128> acc[NP][MT];
+        es::simd<float, 16> dsum[NP];
+        #pragma unroll
+        for (int c = 0; c < NP; ++c) {
+            dsum[c] = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) acc[c][i] = 0.0f;
+        }
+        const es::simd<int32_t, 128> bias = kBias;
+        const int blocks = a.K / KC;
+        stage(pl, t, 0, 0u);
+        es::barrier();
+        #pragma unroll 1
+        for (int b = 0; b < blocks; ++b) {
+            if (b + 1 < blocks) stage(pl, t, b + 1, uint32_t((b + 1) % NB) * BUF);
+            es::fence<es::memory_kind::local, es::fence_flush_op::none, es::fence_scope::group>();
+            esx::split_barrier<esx::split_barrier_action::signal>();
+            const uint32_t buf = uint32_t(b % NB) * BUF;
+            if (live) {
+                #pragma unroll 1
+                for (int j = 0; j < KB; j += 2) {
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        es::simd<uint32_t, 256> x = esx::lsc_load_2d<uint32_t, 8, 32, 1, false, false>(   // rows from M on read as zero
+                            p.x, p.xw, p.mh, p.xp, (b * KC + (j + h) * 32) / 4, m0);
+                        #pragma unroll
+                        for (int c = 0; c < NP; ++c) {
+                            const uint32_t i = uint32_t((j + h) * CT + c * 2 + ln);
+                            es::simd<int8_t, 512> w;
+                            w.template select<256, 1>(0)   = es::slm_block_load<int8_t, 256>(buf + i * 512u, al);
+                            w.template select<256, 1>(256) = es::slm_block_load<int8_t, 256>(buf + i * 512u + 256u, al);
+                            es::simd<float, 16> d = es::slm_block_load<float, 16>(buf + DOFF + i * 64u, al);
+                            if (h) d = -d;
+                            dsum[c] += d;
+                            #pragma unroll
+                            for (int mi = 0; mi < MT; mi += 2) {
+                                es::simd<int32_t, 128> v[2];
+                                #pragma unroll
+                                for (int e = 0; e < 2; ++e)
+                                    v[e] = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                        bias, w, es::simd<int8_t, 256>(x.template bit_cast_view<int8_t>().template select<256, 1>((mi + e) * 256)));
+                                #pragma unroll
+                                for (int e = 0; e < 2; ++e) {
+                                    auto f = v[e].template bit_cast_view<float>();
+                                    #pragma unroll
+                                    for (int r = 0; r < 8; ++r)
+                                        acc[c][mi + e].template select<16, 1>(r * 16) = esx::fma<float, 16>(
+                                            f.template select<16, 1>(r * 16), d, acc[c][mi + e].template select<16, 1>(r * 16));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            esx::split_barrier<esx::split_barrier_action::wait>();
+        }
+        es::barrier();   // everybody has read the last weights
+        const auto at = [&](int mi, int c) SYCL_ESIMD_FUNCTION { return uint32_t((lm * MT + mi) * WN + c) * 512u; };
+        if (live) {
+            es::simd<float, 32> sc = es::block_load<float, 32>(p.scale + m0, al);
+            const es::simd<float, 16> neg = -sycl::bit_cast<float>(kBias);
+            #pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+                #pragma unroll
+                for (int c = 0; c < NP; ++c)
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        acc[c][mi].template select<16, 1>(r * 16) =
+                            esx::fma<float, 16>(dsum[c], neg, acc[c][mi].template select<16, 1>(r * 16)) * float(sc[mi * 8 + r]);
+                es::simd<float, 128> v = acc[0][mi];
+                if constexpr (NP == 2) v = swiglu<128>(acc[0][mi], acc[1][mi], s.limit);
+                es::slm_block_store<float, 64>(at(mi, ln), v.template select<64, 1>(0), al);
+                es::slm_block_store<float, 64>(at(mi, ln) + 256u, v.template select<64, 1>(64), al);
+            }
+        }
+        es::barrier();
+        if (!live) return;
+        const auto get = [&](int mi, int c) SYCL_ESIMD_FUNCTION {
+            es::simd<float, 128> v;
+            v.template select<64, 1>(0) = es::slm_block_load<float, 64>(at(mi, c), al);
+            v.template select<64, 1>(64) = es::slm_block_load<float, 64>(at(mi, c) + 256u, al);
+            return v;
+        };
+        #pragma unroll
+        for (int i = 0; i < NP; ++i) {
+            const int mi = ln * NP + i, m = m0 + mi * 8;
+            if (m >= M) return;
+            es::simd<float, 128> v[2];
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                v[c] = get(mi, c);
+                if constexpr (NP == 1) v[c] = swiglu<128>(v[c], get(mi, 2 + c), s.limit);
+            }
+            es::simd<hf, 256> o;
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                es::simd<hf, 128> z = act_half<128>(v[c]);
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) o.template select<16, 1>(r * 32 + c * 16) = z.template select<16, 1>(r * 16);
+            }
+            if (m + 8 <= M) {
+                const unsigned w = unsigned(a.N0 * 2) - 1u;
+                esx::lsc_store_2d<hf, 32, 8>(s.y, w, unsigned(M) - 1u, w, col, m, o);
+            } else {
+                #pragma unroll 1
+                for (int r = 0; r < M - m; ++r)
+                    es::block_store<hf, 32>(s.y + size_t(m + r) * a.N0 + col, es::simd<hf, 32>(o.template select<32, 1>(r * 32)), al);
+            }
+        }
+    }
+};
+
+template <class Kr>
+inline void submit_dual_sh(sycl::queue& q, const DualShArgs& s) {
+    const size_t gn = size_t(s.a.N0) / 32, gm = (size_t(s.a.M) + Kr::ROWS - 1) / Kr::ROWS;
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<2>({gm * Kr::kWM, gn * Kr::kWN}, {Kr::kWM, Kr::kWN}), Kr{{}, s}));
+}
+// The unfused SwiGLU, 256 elements per thread: dsv41_fast::SwiGluClampF16Kernel, or PackF16SumKernel<true> with sx. The same bits.
+struct SwiGluF16Kernel : Props {
+    const float *g, *u;
+    hf* y;
+    float* sx;
+    float limit;
+    uint32_t zero;   // always 0
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto al = es::properties{es::alignment<64>};
+        const size_t o = it.get_global_linear_id() * 256;
+        es::simd<float, 8> sum;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            es::simd<float, 128> v = swiglu<128>(es::block_load<float, 128>(g + o + i * 128, al), es::block_load<float, 128>(u + o + i * 128, al), limit);
+            es::block_store<hf, 128>(y + o + i * 128, act_half<128>(v), al);
+            if (sx) {
+                v.template bit_cast_view<uint32_t>() ^= zero;   // or the products are contracted into the first sums
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) sum[i * 4 + b] = block_sum(v.template select<32, 1>(b * 32));
+            }
+        }
+        if (sx) es::block_store<float, 8>(sx + o / 32, sum, es::properties{es::alignment<4>});
+    }
+};
+
+inline constexpr bool dual_sh_wins(int M) noexcept { return M > 32 && M <= 256; }
+inline constexpr bool swiglu_f16_wins(int M) noexcept { return M >= 96; }   // 1.02-1.05x, a tie or 0.98x below
+
+// y [M, 2304] FP16 = the clamped SwiGLU of the Q8_0_P ffn_gate_shexp and ffn_up_shexp over x [M, 5120], the bits of
+// try_shexp_gate_up + launch_dsv41_swiglu_clamp_f16. scratch: rows_bytes(M, 5120), disjoint from y.
+[[nodiscard]] inline bool try_dual_sh(sycl::queue& q, const uint8_t* Wg, const uint8_t* Wu, const float* x, void* scratch,
+                                      hf* y, float limit, int M) {
+    if (!dual_sh_wins(M) || !(limit > 0 && limit <= std::numeric_limits<float>::max())) return false;
+    const size_t m = size_t(M), w = size_t(kFf) * kEmbd / 32 * 34;
+    if (!io_ok(q, {{y, m * kFf * 2}, {scratch, rows_bytes(M, kEmbd)}, {x, m * kEmbd * 4}, {Wg, w}, {Wu, w}}, 2)) return false;
+    const Rows r = rows_at(scratch, M, kEmbd);
+    launch_quant(q, FromRows<float>{x}, r, M, kEmbd);
+    const DualShArgs s{{Wg, Wu, r.x, r.scale, nullptr, nullptr, nullptr, kFf, kFf, kEmbd, M, 1, 0u}, y, limit};
+    if (M <= 128) submit_dual_sh<DualShTeamKernel<Q8Tiles, 4, 1, 128>>(q, s);
+    else submit_dual_sh<DualShTeamKernel<Q8Tiles, 8, 2, 128>>(q, s);
+    return true;
+}
+// y [M, 2304] FP16 from separate FP32 gate and up rows; sx (may be null) [M, 72] gets the sums of launch_swiglu_clamp_f16_sum.
+[[nodiscard]] inline bool try_swiglu_f16(sycl::queue& q, const float* g, const float* u, hf* y, float* sx, float limit, int M) {
+    if (!rows_ok(M) || !swiglu_f16_wins(M) || !(limit > 0 && limit <= std::numeric_limits<float>::max())) return false;
+    const size_t n = size_t(M) * kFf;
+    if (!(sx ? io_ok(q, {{y, n * 2}, {sx, n / 32 * 4}, {g, n * 4}, {u, n * 4}}, 2) : io_ok(q, {{y, n * 2}, {g, n * 4}, {u, n * 4}}, 1)))
+        return false;
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(n / 256, 1), SwiGluF16Kernel{{}, g, u, y, sx, limit, 0u}));
     return true;
 }
 

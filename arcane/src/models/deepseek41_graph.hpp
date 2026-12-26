@@ -1682,6 +1682,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool tok_rows_512_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_TOK_ROWS_512");
     // Wave-29G: the fused IQ2_S gate / up without a K split at 129 .. 300 rows; Balanced/Speed only, HostCacheKey bit 22.
     bool moe_v5_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_MOE_V5");
+    // Wave-29L: INT8 sh_gate + sh_up + SwiGLU in one launch (Q8_0_P, 33 .. 256 rows), else a vectorized FP16 SwiGLU from 96 rows.
+    // Balanced/Speed only; equal bits, so no HostCacheKey bit.
+    bool dual_sh_fuse_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_DUAL_SH_FUSE");
     // Wave-28E: the Q6_K attention and Q5_K sh_gate / sh_up projections likewise (deepseek41_q6k5k_int8_fast.hpp).
     bool q6k5k_int8_xmx_ = env_flag("B70_DSV41_Q6K5K_INT8_XMX", true);
     // Wave-28M, both within the two INT8 switches above (M >= 17). WOA_FUSE: in wide steps the MLA writes the
@@ -4285,7 +4288,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
-                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d "
+                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d "
                      "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
@@ -4369,6 +4372,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(mla_single_q_effective()),
                      int(moe_v5_effective()),
                      int(tok_rows_512_effective()),
+                     int(dual_sh_fuse_effective()),
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()),
                      int(ep_early_shexp_ && balanced_mode_ && ep_early_shexp_max_m_ >= 17 && all_pinned_meta &&
                          ep_fp16_pull_ && preupload_moe_meta_ && router_overlap_ && pinned_readback_ &&
@@ -4378,7 +4382,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
                      ep_early_shexp_max_m_);
 #else
-                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0,
+                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0, 0,
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta),
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
@@ -5003,6 +5007,40 @@ private:
         };
         return use_q8p_int8(M) && ok(b.sh_gate, kFf, kEmbd) && ok(b.sh_up, kFf, kEmbd) &&
                dsv41_q8p_int8::try_shexp_gate_up(q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a, rk.sh_g, rk.sh_u, M);
+#endif
+    }
+
+    // Wave-29L: also the startup banner. Always false in Lossless (balanced_mode_ == false).
+    bool dual_sh_fuse_effective() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        return false;
+#else
+        return dual_sh_fuse_ && (use_q8p_int8(33) || use_q6k5k_int8(33));
+#endif
+    }
+    // Quantization, sh_gate, sh_up and SwiGLU into the FP16 rows of rk.sh_a. The int8 rows take rk.sh_g (9216 B per row, 5248
+    // needed at most), because rk.sh_a is now the output; rk.sh_u stays idle.
+    bool try_dual_sh_int8(sycl::queue& q, const Block& b, Rank& rk, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        const auto ok = [](const DevWeight& w, int N, int K) {
+            return w.type == GGML_Q8_0_P && w.N == N && w.K == K && w.row_bytes == size_t(K / 32 * 34);
+        };
+        return dual_sh_fuse_effective() && use_q8p_int8(M) && ok(b.sh_gate, kFf, kEmbd) && ok(b.sh_up, kFf, kEmbd) &&
+               dsv41_q8p_int8::try_dual_sh(q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_g,
+                                           reinterpret_cast<sycl::half*>(rk.sh_a), b.clamp_shexp, M);
+#endif
+    }
+    // rk.sh_g / rk.sh_u -> FP16 rows a, and with sx their block sums; the vectorized launch where it is faster.
+    bool try_swiglu_f16_fast(sycl::queue& q, const Block& b, Rank& rk, sycl::half* a, float* sx, int M) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)a; (void)sx; (void)M;
+        return false;
+#else
+        return dual_sh_fuse_effective() && dsv41_q8p_int8::try_swiglu_f16(q, rk.sh_g, rk.sh_u, a, sx, b.clamp_shexp, M);
 #endif
     }
 
@@ -7740,6 +7778,13 @@ private:
             const auto* x = !ep_comm ? nullptr : shexp_early ? ep_comm->preexported_x_hf() : ep_comm->active_owner_x_hf();
             const bool gate_q5k = can_project_q5k(b.sh_gate, M);
             const bool up_q5k = can_project_q5k(b.sh_up, M);
+            auto* a = reinterpret_cast<sycl::half*>(rk.sh_a);
+            if (fast && !can_project_q5k(b.sh_down, M) && can_project_half(b.sh_down, a, rk.sh_out, M) &&
+                try_dual_sh_int8(q, b, rk, M)) {
+                project_half(q, b.sh_down, a, rk.sh_out, M);
+                profile_end(q, bp_.shexp_s);
+                return;
+            }
             if (try_shexp_gate_up_q5k_int8(q, b, rk, M)) {
                 // rk.sh_g and rk.sh_u are done; the FP16 SwiGLU and sh_down follow.
             } else if (gate_q5k || up_q5k) {
@@ -7790,13 +7835,14 @@ private:
             }
             bool down_done = false;
             if (can_project_q5k(b.sh_down, M)) {
-                dsv41_prefill_fast::launch_swiglu_clamp_f16_sum(q, rk.sh_g, rk.sh_u, b.clamp_shexp,
-                                                                rk.q5k_hf, rk.q5k_sx, M, kFf);
+                if (!try_swiglu_f16_fast(q, b, rk, rk.q5k_hf, rk.q5k_sx, M))
+                    dsv41_prefill_fast::launch_swiglu_clamp_f16_sum(q, rk.sh_g, rk.sh_u, b.clamp_shexp,
+                                                                    rk.q5k_hf, rk.q5k_sx, M, kFf);
                 down_done = try_project_q5k(q, rk, b.sh_down, rk.sh_out, M);
             }
-            auto* a = reinterpret_cast<sycl::half*>(rk.sh_a);
             if (!down_done && fast && can_project_half(b.sh_down, a, rk.sh_out, M)) {
-                dsv41_fast::launch_dsv41_swiglu_clamp_f16(q, rk.sh_g, rk.sh_u, a, size_t(M) * kFf, b.clamp_shexp);
+                if (!try_swiglu_f16_fast(q, b, rk, a, nullptr, M))
+                    dsv41_fast::launch_dsv41_swiglu_clamp_f16(q, rk.sh_g, rk.sh_u, a, size_t(M) * kFf, b.clamp_shexp);
                 project_half(q, b.sh_down, a, rk.sh_out, M);
             } else if (!down_done) {
                 dsv41::launch_dsv41_swiglu_clamp(q, rk.sh_g, rk.sh_u, rk.sh_a, size_t(M) * kFf, b.clamp_shexp);
