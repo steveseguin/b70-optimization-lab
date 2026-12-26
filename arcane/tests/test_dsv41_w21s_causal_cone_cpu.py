@@ -74,7 +74,8 @@ class DeepSeek41Wave21SCausalConeTests(unittest.TestCase):
         self.assertIn('env_flag("B70_DSV41_ROW_CONE_PREFILL", true)', g)
         self.assertIn("!causal_cone_prefill_ || !row_cone_prefill_ || balanced_mode_ || !row_invariant", g)
         self.assertIn("return ep6_fast_ || (offload_row_cone_ && cold_offload());", g)
-        self.assertIn("cone_ramp256_enabled(cone_ramp256_setting_, !ep6_fast_ && use_row_cone())", g)
+        self.assertRegex(g, r"cone_ramp256_enabled\(\s*cone_ramp256_setting_, \(!ep6_fast_ && use_row_cone\(\)\) \|\| "
+                            r"\(balanced_mode_ && bal_row_cone_ready\(\)\)\);")
         self.assertIn('env_flag("B70_DSV41_OFFLOAD_ROW_CONE", true)', g)
         self.assertIn("offload_active_ && !xeh_loaded_ && !xeh_observed_", g)
         self.assertRegex(g, r"bool cold_offload\(\) const noexcept \{\s+#if defined\(B70_DSV41_HAS_EXPERT_TIER\)"
@@ -112,21 +113,23 @@ class DeepSeek41Wave21SCausalConeTests(unittest.TestCase):
         """Run the graph's three selectors with and without the Linux offload backend."""
         start = self.graph.index("    bool cold_offload() const noexcept")
         end = self.graph.index("    // Blocks this pass runs:", start)
+        ready = self.graph.index("    bool bal_row_cone_ready() const noexcept", end)
+        ready_end = self.graph.index("    // Serial parity probe.", ready)
         code = """
 #include "deepseek41_speed_cone.hpp"
 #include <cassert>
 using namespace b70;
 struct Policy {
     bool offload_active_, xeh_loaded_, xeh_observed_, ep6_fast_, causal_cone_prefill_,
-         row_cone_prefill_, balanced_mode_, row_invariant, offload_row_cone_;
+         row_cone_prefill_, balanced_mode_, row_invariant, offload_row_cone_, bal_row_cone_;
     int n_ranks_, cone_ramp256_setting_;
-""" + self.graph[start:end] + """
+""" + self.graph[start:end] + self.graph[ready:ready_end] + """
 };
 int main() {
     for (int n = 1; n <= 8; ++n) {
-        for (int i = 0; i < 512; ++i) {
+        for (int i = 0; i < 1024; ++i) {
             auto bit = [i](int b) { return (i & (1 << b)) != 0; };
-            Policy p{bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6), bit(7), bit(8), n, -1};
+            Policy p{bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6), bit(7), bit(8), bit(9), n, -1};
             bool cold = false;
 #ifdef B70_DSV41_HAS_EXPERT_TIER
             cold = (n == 2 || n == 4) && p.offload_active_ && !p.xeh_loaded_ && !p.xeh_observed_;
@@ -134,7 +137,10 @@ int main() {
             const bool allowed = p.row_invariant && !p.balanced_mode_ && p.causal_cone_prefill_ && p.row_cone_prefill_;
             const bool row = allowed && (p.ep6_fast_ || (cold && p.offload_row_cone_));
             assert(p.cold_offload() == cold && p.use_row_cone() == row);
-            assert(p.use_cone_ramp256() == (!row || p.ep6_fast_));
+            const bool bal = p.balanced_mode_ && p.bal_row_cone_ && p.causal_cone_prefill_ && p.row_cone_prefill_ &&
+                             (!p.offload_active_ || (cold && p.offload_row_cone_));
+            assert((p.balanced_mode_ && p.bal_row_cone_ready()) == bal && !(row && bal));
+            assert(p.use_cone_ramp256() == ((!row || p.ep6_fast_) && !bal));
             for (int override_value : {0, 1}) {
                 p.cone_ramp256_setting_ = override_value;
                 assert(p.use_cone_ramp256() == (override_value != 0));

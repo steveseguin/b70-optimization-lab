@@ -220,10 +220,11 @@ inline bool wide_cone_enabled() {
 }
 inline constexpr int kWideConeRing = 127;   // kSwa - 1: the ring rows a chunk reads
 
-// Wave-37: B70_DSV41_BAL_ROW_CONE, exactly "1" gives Balanced / Speed prefill the row cone (bal_row_cone_ready). Default off.
+// Balanced / Speed prefill uses the row cone (bal_row_cone_ready). Wave-38: on by default; B70_DSV41_BAL_ROW_CONE set to
+// exactly "0" restores the chunk cone.
 inline bool bal_row_cone_enabled() {
     const char* s = std::getenv("B70_DSV41_BAL_ROW_CONE");
-    return s && s[0] == '1' && s[1] == '\0';
+    return !(s && s[0] == '0' && s[1] == '\0');
 }
 
 // The part of a WC's hint that the cone may use. The Balanced cone counts chunks: with every later chunk between 127
@@ -1886,9 +1887,10 @@ class DeepSeek41Graph final : public ModelGraph {
     // pre-export, so it runs while the host reads the routes and plans the exchange.
     bool ep_pinned_meta_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_EP_PINNED_META");
     bool ep_early_shexp_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_EP_EARLY_SHEXP");
-    // Wave-29I: cap early shexp M (default 127: decode/wide only; 0 disables; >= max_chunk restores Wave-29H).
+    // Wave-29I: cap early shexp M (0 disables; >= max_chunk restores Wave-29H). Wave-38: default 127 -> 128, so that W128
+    // steps take it too (+0.70 % live).
     int ep_early_shexp_max_m_ = dsv41_ep::detail::env_int_clamped(
-        "B70_DSV41_EP_EARLY_SHEXP_MAX_M", 127, 0, std::numeric_limits<int>::max());
+        "B70_DSV41_EP_EARLY_SHEXP_MAX_M", 128, 0, std::numeric_limits<int>::max());
     // Wave-29E: fuse try_router + try_route_topk_fast into one launch (0-ULP; gated by use_f32_fast()).
     bool router_topk_fuse_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_ROUTER_TOPK_FUSE");
     bool f32_shadows_ready_ = false;
@@ -8976,8 +8978,11 @@ private:
         return ep6_fast_ || (offload_row_cone_ && cold_offload());
     }
 
+    // Wave-38: the Balanced row cone needs no 256-row tail; its extra passes read the same weights again.
+    // An explicit B70_DSV41_CONE_RAMP256 wins.
     bool use_cone_ramp256() const noexcept {
-        return dsv41_speed_cone::cone_ramp256_enabled(cone_ramp256_setting_, !ep6_fast_ && use_row_cone());
+        return dsv41_speed_cone::cone_ramp256_enabled(
+            cone_ramp256_setting_, (!ep6_fast_ && use_row_cone()) || (balanced_mode_ && bal_row_cone_ready()));
     }
 
     // Blocks this pass runs: all 40, except a full-width non-final dsv41_prefill chunk with no head and no tap rows.
@@ -8995,7 +9000,8 @@ private:
     // then inexact, 254 one block later, and no kept row reads one of them. They are finite: a slot's rings are zeroed or
     // restored before its first chunk. Every activation scale belongs to one row, so they cannot move a kept row's
     // rounding. They do count in the MoE tile plan, which picks the kernels of a pass (for IQ2_XS down also INT8 or FP16)
-    // by its hits per expert, so kept rows do not have the bits of the chunk cone. Hence opt-in, and never in Lossless.
+    // by its hits per expert, so kept rows do not have the bits of the chunk cone. Hence never in Lossless;
+    // Balanced / Speed have it by default (exactly "0" turns it off).
     // Offload keeps the conditions of use_row_cone. The flag is not in hc_key: it is fixed for the life of the cache.
     // Callers add balanced_mode_ (set before the startup banner); the banner reports effective Balanced/Speed state.
     bool bal_row_cone_ready() const noexcept {

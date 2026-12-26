@@ -6,7 +6,8 @@
 // 2. The production helpers dsv41_wide_cone_* driven by a mirror of prefill_slot_chunk over a 40-block oracle that
 //    tracks which window rows are exact, for random chunk schedules, LCP checkpoints and one-token W tails.
 // 3. Source pins that tie the mirror to deepseek41_graph.hpp, b70_engine.cpp and universal_server.py.
-// 4. Wave-37: the row cone of Balanced (B70_DSV41_BAL_ROW_CONE=1), for WC and for dsv41_prefill, and its default-off plans.
+// 4. The row cone of Balanced for WC and for dsv41_prefill: default on (Wave-38), off with B70_DSV41_BAL_ROW_CONE=0.
+//    It turns the 256-row tail of dsv41_prefill off, unless B70_DSV41_CONE_RAMP256 is set.
 #include "../include/kernels/attention/xe2_dsv41_wide_attn.hpp"
 #include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "../src/models/deepseek41_graph.hpp"
@@ -21,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -311,6 +313,9 @@ struct Mode {
     bool lossless_row() const { return causal && row && !balanced && (ep6 || (offload_row && cold)); }
     bool bal_row() const { return balanced && bal_flag && causal && row && (!offload || (offload_row && cold)); }
     bool row_cone() const { return lossless_row() || bal_row(); }
+    bool ramp(int setting = -1) const {   // use_cone_ramp256
+        return b70::dsv41_speed_cone::cone_ramp256_enabled(setting, (!ep6 && lossless_row()) || bal_row());
+    }
 };
 
 struct Flag {   // B70_DSV41_BAL_ROW_CONE for one scope; null = unset
@@ -340,22 +345,41 @@ Slot span_prefill(const Mode& mode, int L, bool ramp) {
 }
 
 void balanced_row_cone() {
-    for (const char* v : {"", "0", "00", "01", "11", "1 ", " 1", "true", "on", "yes"}) { Flag f(v); CHECK(!bal_row_cone_enabled()); }
-    { Flag f("1"); CHECK(bal_row_cone_enabled()); }
-    { Flag f(nullptr); CHECK(!bal_row_cone_enabled()); }
+    for (const char* v : {"", "1", "00", "01", "0 ", " 0", "true", "false", "off"}) { Flag f(v); CHECK(bal_row_cone_enabled()); }
+    { Flag f("0"); CHECK(!bal_row_cone_enabled()); }
+    { Flag f(nullptr); CHECK(bal_row_cone_enabled()); }
 
     // The flag reaches no Lossless plan, and every older switch still turns the new cone off.
     for (int i = 0; i < 128; ++i) {
         const auto bit = [i](int b) { return (i >> b & 1) != 0; };
         Mode m{bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6), false};
-        const bool before = m.row_cone();
-        CHECK(!m.bal_row());
+        const bool before = m.row_cone(), ramp_before = m.ramp();
+        CHECK(!m.bal_row() && ramp_before == (m.ep6 || !before));
         m.bal_flag = true;
         if (!m.balanced) CHECK(m.row_cone() == before && !m.bal_row());
         else CHECK(!before && m.row_cone() == (m.causal && m.row && (!m.offload || (m.offload_row && m.cold))));
+        CHECK(m.ramp() == (ramp_before && !m.bal_row()) && m.ramp(1) && !m.ramp(0));
     }
 
-    // Chunk plans of 4096 cold rows. Off (unset or "0"): the Wave-36 Balanced plan.
+    // The 256-row tail: off by default under the Balanced row cone, back with either switch. Lossless keeps it.
+    {
+        constexpr const char* kRamp = "B70_DSV41_CONE_RAMP256";
+        const auto ramp = [](const char* cone, bool balanced) {
+            Flag f(cone);
+            Mode m;
+            m.balanced = balanced;
+            return m.ramp(b70::dsv41_speed_cone::cone_ramp256_setting());
+        };
+        ::unsetenv(kRamp);
+        CHECK(!ramp(nullptr, true) && !ramp("1", true) && ramp("0", true) && ramp(nullptr, false) && ramp("0", false));
+        ::setenv(kRamp, "1", 1);
+        CHECK(ramp(nullptr, true) && ramp("0", true) && ramp(nullptr, false));
+        ::setenv(kRamp, "0", 1);
+        CHECK(!ramp(nullptr, true) && !ramp("0", true) && !ramp(nullptr, false));
+        ::unsetenv(kRamp);
+    }
+
+    // Chunk plans of 4096 cold rows. Off ("0"): the Wave-36 Balanced plan.
     const auto plan = [](const char* v, bool balanced) {
         Flag f(v);
         Mode m;
@@ -365,12 +389,12 @@ void balanced_row_cone() {
         return s.plan;
     };
     const std::vector<int> chunk_plan{34, 35, 36, 37, 38, 39, 40, 40}, row_plan{21, 21, 21, 24, 28, 32, 36, 40};
-    CHECK(plan(nullptr, true) == chunk_plan && plan("0", true) == chunk_plan && plan("1", true) == row_plan);
+    CHECK(plan(nullptr, true) == row_plan && plan("0", true) == chunk_plan && plan("1", true) == row_plan);
     CHECK(plan(nullptr, false) == row_plan && plan("0", false) == row_plan && plan("1", false) == row_plan);
 
     // Balanced requests: cap 512 at most, any WC width, LCP checkpoints. serve and wc check the last row, the snapshot
     // at the checkpoint, the dirty flag and that a clean slot has complete rings.
-    Flag on("1");
+    Flag on(nullptr);   // the default
     std::mt19937 rng(37);
     const auto pick = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
     long dirty_runs = 0;
@@ -410,13 +434,19 @@ void balanced_row_cone() {
         };
         const auto one = [&](const char* v, bool ramp) {
             Flag f(v);
-            return double(span_prefill(Mode{}, L, ramp).block_rows);
+            const Slot s = span_prefill(Mode{}, L, ramp);
+            return std::pair{double(s.block_rows), std::accumulate(s.plan.begin(), s.plan.end(), 0)};   // rows, visits
         };
-        const double w0 = wc("0"), w1 = wc("1"), r0 = one("0", true), r1 = one("1", true), n1 = one("1", false);
-        CHECK(w1 < w0 && r1 < r0);
+        const double w0 = wc("0"), w1 = wc(nullptr);
+        const auto [r0, v0] = one("0", true);         // rollback
+        const auto [r1, v1] = one(nullptr, false);    // the default
+        const auto [t1, u1] = one(nullptr, true);     // B70_DSV41_CONE_RAMP256=1
+        CHECK(w1 < w0 && r1 < r0 && v1 < v0 && v1 < u1);
+        const auto skipped = [&](double rows) { return 100 * (1 - rows / (40.0 * L)); };
         std::printf("BAL_ROW_CONE L=%d WC skipped %.1f%% -> %.1f%% (off/on %.3f, full/on %.3f) | slots=1 skipped %.1f%% -> %.1f%% "
-                    "(off/on %.3f), CONE_RAMP256=0 on %.1f%%\n", L, 100 * (1 - w0 / full), 100 * (1 - w1 / full), w0 / w1,
-                    full / w1, 100 * (1 - r0 / (40.0 * L)), 100 * (1 - r1 / (40.0 * L)), r0 / r1, 100 * (1 - n1 / (40.0 * L)));
+                    "(off/on %.3f), CONE_RAMP256=1 %.1f%% | block visits off %d, on %d, CONE_RAMP256=1 %d\n",
+                    L, 100 * (1 - w0 / full), 100 * (1 - w1 / full), w0 / w1, full / w1, skipped(r0), skipped(r1), r0 / r1,
+                    skipped(t1), v0, v1, u1);
     }
 }
 
@@ -487,7 +517,10 @@ void sources() {
                      "if (balanced_mode_ && bal_row_cone_ready()) return row_cone_blocks(prefill_future_tokens_);"
                      "if (cone_planned_blocks_ > 0) return std::clamp(cone_planned_blocks_, kCandSource + 1, kLayers);"
                      "return causal_cone_blocks(prefill_future_tokens_, cone_width_);"));
-    CHECK(has(graph, "bal_row_cone=%d") && has(graph, "int(use_row_cone()), int(bal_row_cone_ready()),"));
+    CHECK(has(graph, "bal_row_cone=%d") && has(graph, "int(use_cone_ramp256()), int(causal_cone_prefill_),"
+                     "int(use_row_cone()), int(balanced_mode_ && bal_row_cone_ready()),"));
+    CHECK(has(graph, "return dsv41_speed_cone::cone_ramp256_enabled(cone_ramp256_setting_,"
+                     "(!ep6_fast_ && use_row_cone()) || (balanced_mode_ && bal_row_cone_ready())); }"));
     CHECK(!has(body("HostCacheKey hc_key()", "return k;"), "bal_row_cone"));
     // Stale rows are finite: a slot starts on zeroed or restored rings. A restore miss never continues a dirty slot.
     CHECK(has(body("void reset_single_slot(", "void reset_slot_for_restore("), "slot_windows_[slot][b.il].reset(q);"));

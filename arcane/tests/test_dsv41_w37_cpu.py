@@ -167,17 +167,6 @@ def _has_exact_zero_check(snippet_norm: str) -> bool:
     return False
 
 
-def _has_exact_one_check(snippet_norm: str) -> bool:
-    compact = re.sub(r"\s+", "", snippet_norm)
-    if "strcmp" in compact and '"1"' in compact:
-        return True
-    if '"1"' in compact and "string_view" in compact and "==" in compact:
-        return True
-    if re.search(r"\[\s*0\s*\]\s*==\s*'1'", compact) and "\\0" in compact:
-        return True
-    return False
-
-
 # ---------------------------------------------------------------------------
 # Pure-Python reference block math (matches dsv41_graph_detail constants/functions).
 # ---------------------------------------------------------------------------
@@ -263,28 +252,14 @@ class DeepSeek41W37CpuTests(unittest.TestCase):
         graph_raw = GRAPH_HEADER.read_text(encoding="utf-8")
         graph_code = strip_cpp_comments(graph_raw)
 
-        # 1. B70_DSV41_BAL_ROW_CONE opt-in default-0 (exact "1" enables) and bal_row_cone_ member.
-        env_positions = [m.start() for m in re.finditer(r'"B70_DSV41_BAL_ROW_CONE"', graph_code)]
-        default0_exact1_ok = False
-        for pos in env_positions:
-            win = graph_code[max(0, pos - 250):pos + 800]
-            win_norm = norm_code(win)
-            win_compact = re.sub(r"\s+", "", win)
-            exact1 = _has_exact_one_check(win_norm)
-            default_off = (
-                "false" in win_norm
-                or "s&&" in win_compact
-                or "s!=nullptr" in win_compact
-                or "nullptr!==" in win_compact
-                or "?true:false" in win_compact
-            )
-            if exact1 and default_off:
-                default0_exact1_ok = True
-                break
-        member_declared = re.search(r"\bbool\s+bal_row_cone_\b", graph_code) is not None or (
-            "bal_row_cone_" in graph_code)
-        checks.append(("B70_DSV41_BAL_ROW_CONE opt-in default-0 (exact \"1\" enables) and bal_row_cone_ member",
-                       bool(env_positions) and default0_exact1_ok and member_declared))
+        # 1. B70_DSV41_BAL_ROW_CONE is on by default (Wave-38): exactly "0" disables, any other value or unset enables.
+        fn = re.sub(r"\s+", "", _try_func_block(graph_code, r"\bbool\s+bal_row_cone_enabled\s*\(\s*\)") or "")
+        default_on_exact0_ok = (
+            'std::getenv("B70_DSV41_BAL_ROW_CONE")' in fn
+            and r"return!(s&&s[0]=='0'&&s[1]=='\0');" in fn)
+        member_declared = re.search(r"\bbool\s+bal_row_cone_\s*=[^;]*\bbal_row_cone_enabled\(\)\s*;", graph_code) is not None
+        checks.append(("B70_DSV41_BAL_ROW_CONE default-ON (exact \"0\" disables) and bal_row_cone_ member",
+                       default_on_exact0_ok and member_declared))
 
         # 2. bal_row_cone= logged in startup banner string literal.
         banner_ok = bool(re.search(r'"[^"\n]*\bbal_row_cone=[^"\n]*"', graph_raw))
