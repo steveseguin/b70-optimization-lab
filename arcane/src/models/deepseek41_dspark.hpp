@@ -655,7 +655,10 @@ public:
         VerifyScope scope(row_invariant_);
         auto& q = devs_[size_t(owner_rank_)].q;
         dsv41_dspark::launch_concat_target_taps(q, t0, t1, t2, L_.taps_cat, n, kEmbd);
-        project_dense(q, q8p_shadow_buf_ ? L_.q8p_fc : L_.fc, L_.taps_cat, L_.inp_g_raw, n, dense_xmx_);
+        if (n == 8 && !verify_mode_on())
+            project_dense(q, q8p_shadow_buf_ ? L_.q8p_fc : L_.fc, L_.taps_cat, L_.inp_g_raw, n, dense_xmx_);
+        else
+            project_dspark(q, q8p_shadow_buf_ ? L_.q8p_fc : L_.fc, L_.taps_cat, L_.inp_g_raw, n);
         dsv41_attn::rms_norm_f32(q, L_.inp_g_raw, L_.enc_norm, L_.inp_g, n, kEmbd, rms_eps_);
         for (const Stage& st : active_stages()) {
             project_dspark(q, st.wkv, L_.inp_g, L_.inj_kv_raw, n);
@@ -1601,8 +1604,14 @@ private:
         } else {
             dsv41_attn::rms_norm_f32(q, L_.qa, st.q_a_norm, L_.qr, B_, kQLora, rms_eps_);
         }
-        project_dspark(q, st.wq_b, L_.qr, L_.q, B_);
-        dsv41_attn::rope_last64_inplace_f32(q, L_.q, pos0, nullptr, B_, kHeads, kHeadDim, 0, true);
+        // Wave-30F: wo_a overwrites cat only after the in-order queue has finished with the [B, 64] RoPE table.
+        const bool q_roped = wqb_rope_ && dense_xmx_ && can_fuse_dense(B_) && st.wq_b.type == GGML_Q8_0_P &&
+            dsv41_unsloth_bal::try_launch_q8p_wqb_rope(q, st.wq_b.type, st.wq_b.ptr, L_.qr, L_.q, L_.cat, B_, pos0, 0,
+                                                       st.wq_b.N, st.wq_b.K);
+        if (!q_roped) {
+            project_dspark(q, st.wq_b, L_.qr, L_.q, B_);
+            dsv41_attn::rope_last64_inplace_f32(q, L_.q, pos0, nullptr, B_, kHeads, kHeadDim, 0, true);
+        }
         if (!fused) {
             if (!dual) project_dspark(q, st.wkv, L_.cur, L_.kv_raw, B_);
             dsv41_attn::rms_norm_f32(q, L_.kv_raw, st.kv_norm, L_.kv, B_, kHeadDim, rms_eps_);
@@ -1821,6 +1830,9 @@ private:
     bool fast_dense_ = b70::env_flag("B70_DSV41_DSPARK_FAST_DENSE", true);
     bool hc_dpas_mix_ = b70::env_flag("B70_DSV41_HC_DPAS_MIX", true);
     bool lossless_q8_mr_ = b70::env_flag("B70_DSV41_LOSSLESS_Q8_MR", true);
+    // Wave-30F: equal bits, but only 1.01x on Card 4 (its RoPE table is a launch of its own), so opt-in like the target's
+    // B70_DSV41_Q8P_WQB_ROPE_DEC.
+    bool wqb_rope_ = b70::env_flag("B70_DSV41_DSPARK_WQB_ROPE", false);
     bool lossless_q8_dual_qkv_ = b70::env_flag("B70_DSV41_LOSSLESS_Q8_DUAL_QKV", true);
     bool fast_q5k_decode_ = b70::env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
     bool lossless_q6k_mr_ = b70::env_flag("B70_DSV41_LOSSLESS_Q6K_MR", true);

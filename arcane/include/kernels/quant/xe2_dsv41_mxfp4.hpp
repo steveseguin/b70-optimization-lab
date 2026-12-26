@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,10 @@
 #ifndef B70_SHARED_HOST_ONLY
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#ifndef B70_XE_LPG
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
+#endif
 #endif
 
 namespace b70::dsv41_mxfp4 {
@@ -348,6 +353,185 @@ struct Mxfp4RoutedHitsDownScaleGpuPlanKernel : Properties {
     }
 };
 
+// Wave-30F: the two routed-hit kernels above on ESIMD, equal bits. Eight blocks (136 B = 34 dwords) come in as two
+// block loads, so the byte offsets 17 b become register regions instead of byte gathers; R rows share one read of x.
+//
+// The bits: a magnitude (code & 7) << 9 read as FP16 is kValuesMxfp4[code & 7] / 2^15 exactly, and the scale below is
+// 2^15 times e8m0_to_fp32_half(e), so |w| is the same float for every e <= 240 (scales below 2^113; e = 0 and 1 too).
+// The sign goes onto the rounded product, which leaves every sum unchanged and, being an integer operation, also keeps
+// the VC backend from contracting product and sum into one mad (it ignores -ffp-contract=off).
+//
+// Work items walk the rows of the live hits, `items` apart, so a launch sized for max_hits does not start threads for
+// hits that do not exist.
+#ifndef B70_XE_LPG
+namespace es = sycl::ext::intel::esimd;
+namespace esx = sycl::ext::intel::experimental::esimd;
+inline constexpr int kFastBlocks = 8, kFastWg = 16;
+inline constexpr int kFastWords = kFastBlocks * kBlockBytes / 4;
+inline constexpr int kFastGuRows = 2, kFastDownRows = 2, kFastWave = 2048;
+static_assert(kFastWords == 34 && kFastWords * 4 == kFastBlocks * kBlockBytes);
+
+ESIMD_INLINE es::simd<uint32_t, kFastWords> fast_words(const uint8_t* p) SYCL_ESIMD_FUNCTION {
+    es::simd<uint32_t, kFastWords> v;
+    v.template select<32, 1>(0) =
+        es::block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(p), es::properties{es::alignment<4>});
+    v.template select<2, 1>(32) =
+        es::block_load<uint32_t, 2>(reinterpret_cast<const uint32_t*>(p + 128), es::properties{es::alignment<4>});
+    return v;
+}
+
+// acc[l] += w x for one half block; `sign` carries the code's sign in bit 31 of each lane.
+ESIMD_INLINE void fast_half(es::simd<float, 16>& acc, es::simd<uint16_t, 16> mag, es::simd<uint32_t, 16> sign, float d,
+                            es::simd<float, 16> x, bool hi_scale) SYCL_ESIMD_FUNCTION {
+    es::simd<float, 16> w = es::convert<float>(es::simd<sycl::half, 16>(mag.template bit_cast_view<sycl::half>()));
+    if (hi_scale) w *= 32768.0f;   // e in [241, 254]: rescale before multiplying by 2^(e - 128) so 0 stays 0
+    w *= d;
+    es::simd<float, 16> prod = w * x;
+    es::simd<uint32_t, 16> top = 0x80000000u;
+    es::simd<uint32_t, 16> bits = prod.template bit_cast_view<uint32_t>();
+    top.merge(0u, (bits & 0x7FFFFFFFu) > 0x7F800000u);   // preserve exact NaN sign while keeping bfn FMA barrier
+    bits = es::bfn<es::bfn_t::x ^ (es::bfn_t::y & es::bfn_t::z)>(bits, sign, top);
+    acc += es::simd<float, 16>(bits.template bit_cast_view<float>());
+}
+
+ESIMD_INLINE void fast_blocks(es::simd<float, 16>& acc, es::simd<uint32_t, kFastWords>& words,
+                              es::simd<float, kFastBlocks * kBlockElems>& x) SYCL_ESIMD_FUNCTION {
+    auto bytes = words.template bit_cast_view<uint8_t>();
+    const es::simd<uint32_t, kFastBlocks> e =
+        es::convert<uint32_t>(es::simd<uint8_t, kFastBlocks>(bytes.template select<kFastBlocks, kBlockBytes>(0)));
+    const es::simd<uint32_t, kFastBlocks> lo_bits = (e + 14u) << 23;   // 2^(e - 113) for e <= 240
+    const es::simd<uint32_t, kFastBlocks> hi_bits = (e - 1u) << 23;    // 2^(e - 128) for e in [241, 254]
+    es::simd<uint32_t, kFastBlocks> scale_bits = lo_bits;
+    const es::simd_mask<kFastBlocks> hi_mask = e > 240u;
+    scale_bits.merge(hi_bits, hi_mask);
+    const es::simd<float, kFastBlocks> d = scale_bits.template bit_cast_view<float>();
+    es::simd<uint32_t, kFastBlocks> hi_flag = 0u;
+    hi_flag.merge(1u, hi_mask);
+    const bool any_hi = es::reduce<uint32_t>(hi_flag, std::plus<>{}) != 0u;
+#pragma unroll
+    for (int b = 0; b < kFastBlocks; ++b) {
+        const es::simd<uint8_t, 16> q = bytes.template select<16, 1>(b * kBlockBytes + 1);
+        const es::simd<uint16_t, 16> v = es::convert<uint16_t>(q);
+        const es::simd<uint32_t, 16> u = es::convert<uint32_t>(q);
+        const bool hi_b = any_hi && (uint32_t(e[b]) > 240u);
+        fast_half(acc, (v << 9) & uint16_t(0x0E00), u << 28, d[b], x.template select<16, 1>(b * 32), hi_b);
+        fast_half(acc, (v << 5) & uint16_t(0x0E00), u << 24, d[b], x.template select<16, 1>(b * 32 + 16), hi_b);
+    }
+}
+
+// Lane 0 of butterfly16.
+ESIMD_INLINE float fast_sum16(es::simd<float, 16> v) SYCL_ESIMD_FUNCTION {
+    es::simd<float, 8> a = v.template select<8, 1>(0) + v.template select<8, 1>(8);
+    es::simd<float, 4> b = a.template select<4, 1>(0) + a.template select<4, 1>(4);
+    es::simd<float, 2> c = b.template select<2, 1>(0) + b.template select<2, 1>(2);
+    return float(c[0]) + float(c[1]);
+}
+
+// sycl::exp of the SPMD kernels, bit for bit (es::exp is not): dsv41_f32_fast::exp_spmd.
+template <int N>
+ESIMD_INLINE es::simd<float, N> fast_exp_spmd(es::simd<float, N> x) SYCL_ESIMD_FUNCTION {
+    const es::simd<float, N> log2e = sycl::bit_cast<float>(0x3FB8AA3Bu);
+    const es::simd<float, N> ln2hi = sycl::bit_cast<float>(0xBF317200u), ln2lo = sycl::bit_cast<float>(0xB5BFBE8Eu);
+    const es::simd<float, N> w = es::trunc<float>(es::simd<float, N>(x * log2e));
+    const es::simd<float, N> f = esx::fma(w, ln2lo, esx::fma(w, ln2hi, x));
+    es::simd<float, N> r = es::exp2(w) * es::exp2(es::simd<float, N>(f * log2e));
+    r.merge(0.0f, x < -105.0f);
+    r.merge(std::numeric_limits<float>::infinity(), x > 105.0f);
+    return r;
+}
+
+// P = 2: gate and up rows of one hit into the clamped SwiGLU. P = 1: down rows, times the hit's weight.
+template <int P, int R>
+struct Mxfp4RoutedHitsFastKernel {
+    static_assert((P == 1 || P == 2) && (R == 1 || R == 2 || R == 4) && P * R <= 8);
+    const uint8_t* w[P];
+    size_t expert_bytes[P];
+    const float* x;
+    float* out;
+    const b70::dsv41_ep::Dsv41Ep6GpuRankPlan36* plan;
+    int N, K, items, max_hits;
+    size_t rb;
+    float clamp_limit;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int raw_nh = int(plan->n_hits);
+        const int nh = raw_nh <= 0 ? 0 : (raw_nh > max_hits ? max_hits : raw_nh);
+        const size_t per_hit = size_t(N / R), end = size_t(nh) * per_hit;
+        for (size_t c = size_t(it.get_global_id(0)); c < end; c += size_t(items)) {
+            const int hit = int(c / per_hit);
+            rows(hit, int(c - size_t(hit) * per_hit) * R);
+        }
+    }
+
+    ESIMD_INLINE void rows(int hit, int n0) const SYCL_ESIMD_FUNCTION {
+        const size_t le = size_t(plan->hit_expert[hit]);
+        const float* xr = x + size_t(P == 2 ? int(plan->hit_tok[hit]) : hit) * size_t(K);
+        const uint8_t* row[P];
+#pragma unroll
+        for (int p = 0; p < P; ++p) row[p] = w[p] + le * expert_bytes[p] + size_t(n0) * rb;
+        es::simd<float, 16> acc[P * R];
+#pragma unroll
+        for (int i = 0; i < P * R; ++i) acc[i] = 0.0f;
+        for (int b0 = 0; b0 < K / kBlockElems; b0 += kFastBlocks) {
+            const size_t at = size_t(b0) * kBlockBytes;
+            es::simd<uint32_t, kFastWords> words[P * R];
+#pragma unroll
+            for (int p = 0; p < P; ++p)
+#pragma unroll
+                for (int r = 0; r < R; ++r) words[p * R + r] = fast_words(row[p] + size_t(r) * rb + at);
+            es::simd<float, kFastBlocks * kBlockElems> xv;
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                xv.template select<64, 1>(i * 64) = es::block_load<float, 64>(xr + b0 * kBlockElems + i * 64,
+                                                                              es::properties{es::alignment<4>});
+#pragma unroll
+            for (int i = 0; i < P * R; ++i) fast_blocks(acc[i], words[i], xv);
+        }
+        es::simd<float, P * R> dot;
+#pragma unroll
+        for (int i = 0; i < P * R; ++i) dot[i] = fast_sum16(acc[i]);
+        es::simd<float, R> y;
+        if constexpr (P == 2) {
+            const es::simd<float, R> g = es::min(es::simd<float, R>(dot.template select<R, 1>(0)), clamp_limit);
+            const es::simd<float, R> u =
+                es::max(es::min(es::simd<float, R>(dot.template select<R, 1>(R)), clamp_limit), -clamp_limit);
+            const es::simd<float, R> den = 1.0f + fast_exp_spmd<R>(-g);
+            y = es::simd<float, R>(es::div_ieee(g, den)) * u;
+        } else {
+            y = dot * float(plan->hit_weight[hit]);
+        }
+        es::block_store<float, R>(out + size_t(hit) * size_t(N) + size_t(n0), y, es::properties{es::alignment<4>});
+    }
+};
+
+// The shapes and alignments the ESIMD kernel reads: whole dwords, whole 8-block steps, whole R-row chunks.
+inline bool fast_hits_ok(int N, int K, size_t expert_bytes, const void* w) noexcept {
+    return N % 4 == 0 && K % (kFastBlocks * kBlockElems) == 0 && expert_bytes % 4 == 0 && std::uintptr_t(w) % 4 == 0;
+}
+
+// wave = 2048: one full wave of threads (8 per XVE, 256 XVE). Card 4, 1 / 3 / 5 hits: wider launches lose 0-8%.
+template <int P, int R>
+inline sycl::event launch_hits_fast(sycl::queue& q, Mxfp4RoutedHitsFastKernel<P, R> k, int max_hits, int wave) {
+    const size_t chunks = size_t(max_hits) * size_t(k.N / R);
+    const size_t items = ((chunks < size_t(wave) ? chunks : size_t(wave)) + kFastWg - 1) / kFastWg * kFastWg;
+    k.items = int(items);
+    k.max_hits = max_hits;
+    return q.parallel_for(sycl::nd_range<1>{items, size_t(kFastWg)}, k);
+}
+#endif  // B70_XE_LPG
+
+inline bool fast_mxfp4_enabled() noexcept {
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_DSPARK_FAST_MXFP4");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on;
+}
+
 inline size_t checked_mul_sz(size_t a, size_t b, const char* msg) {
     if (a != 0 && b > (std::numeric_limits<size_t>::max)() / a) throw std::overflow_error(msg);
     return a * b;
@@ -358,7 +542,8 @@ inline size_t checked_mul_sz(size_t a, size_t b, const char* msg) {
 inline sycl::event launch_mxfp4_routed_hits_gate_up_clamp_gpu_plan(
     sycl::queue& q, const uint8_t* w_gate, size_t gate_expert_bytes, const uint8_t* w_up, size_t up_expert_bytes,
     const float* x, float* act_out, const b70::dsv41_ep::Dsv41Ep6GpuRankPlan36* plan,
-    int max_hits, int n_local_experts, int FF, int K, int M, float clamp_limit) {
+    int max_hits, int n_local_experts, int FF, int K, int M, float clamp_limit,
+    bool fast = detail::fast_mxfp4_enabled()) {
     validate_shape(FF, K, M);
     if (!q.is_in_order()) throw std::invalid_argument("mxfp4 gpu-plan gate_up: requires an in-order queue");
     if (max_hits < 1 || max_hits > b70::dsv41_ep::kGpuRouteMaxSlots || n_local_experts <= 0)
@@ -385,6 +570,15 @@ inline sycl::event launch_mxfp4_routed_hits_gate_up_clamp_gpu_plan(
         !detail::ranges_disjoint(act_out, act_bytes, w_gate, gate_bank_bytes) ||
         !detail::ranges_disjoint(act_out, act_bytes, w_up, up_bank_bytes))
         throw std::invalid_argument("mxfp4 gpu-plan gate_up: act_out aliases input buffer");
+#ifndef B70_XE_LPG
+    if (fast && detail::fast_hits_ok(FF, K, gate_expert_bytes, w_gate) &&
+        detail::fast_hits_ok(FF, K, up_expert_bytes, w_up))
+        return detail::launch_hits_fast<2, detail::kFastGuRows>(
+            q, {{w_gate, w_up}, {gate_expert_bytes, up_expert_bytes}, x, act_out, plan, FF, K, 0, max_hits, rb, clamp_limit},
+            max_hits, detail::kFastWave);
+#else
+    (void)fast;
+#endif
     const size_t row_groups = (size_t(FF) + detail::kRowsPerWg - 1) / detail::kRowsPerWg;
     const size_t groups = size_t(max_hits) * row_groups;
     return q.parallel_for(sycl::nd_range<1>{groups * detail::kWg, size_t(detail::kWg)},
@@ -395,7 +589,8 @@ inline sycl::event launch_mxfp4_routed_hits_gate_up_clamp_gpu_plan(
 
 inline sycl::event launch_mxfp4_routed_hits_down_scale_gpu_plan(
     sycl::queue& q, const uint8_t* w_down, size_t down_expert_bytes, const float* act_in, float* out,
-    const b70::dsv41_ep::Dsv41Ep6GpuRankPlan36* plan, int max_hits, int n_local_experts, int E, int FF) {
+    const b70::dsv41_ep::Dsv41Ep6GpuRankPlan36* plan, int max_hits, int n_local_experts, int E, int FF,
+    bool fast = detail::fast_mxfp4_enabled()) {
     validate_shape(E, FF, max_hits);
     if (!q.is_in_order()) throw std::invalid_argument("mxfp4 gpu-plan down: requires an in-order queue");
     if (max_hits < 1 || max_hits > b70::dsv41_ep::kGpuRouteMaxSlots || n_local_experts <= 0)
@@ -416,6 +611,13 @@ inline sycl::event launch_mxfp4_routed_hits_down_scale_gpu_plan(
     if (!detail::ranges_disjoint(out, out_bytes, act_in, act_bytes) ||
         !detail::ranges_disjoint(out, out_bytes, w_down, down_bank_bytes))
         throw std::invalid_argument("mxfp4 gpu-plan down: out aliases input buffer");
+#ifndef B70_XE_LPG
+    if (fast && detail::fast_hits_ok(E, FF, down_expert_bytes, w_down))
+        return detail::launch_hits_fast<1, detail::kFastDownRows>(
+            q, {{w_down}, {down_expert_bytes}, act_in, out, plan, E, FF, 0, max_hits, rb, 0.0f}, max_hits, detail::kFastWave);
+#else
+    (void)fast;
+#endif
     const size_t row_groups = (size_t(E) + detail::kRowsPerWg - 1) / detail::kRowsPerWg;
     const size_t groups = size_t(max_hits) * row_groups;
     return q.parallel_for(sycl::nd_range<1>{groups * detail::kWg, size_t(detail::kWg)},

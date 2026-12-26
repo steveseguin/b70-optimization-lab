@@ -1190,11 +1190,70 @@ inline bool dspark_fuse_attn_rope_enabled() noexcept {
            std::strcmp(s, "no") != 0 && std::strcmp(s, "off") != 0;
 }
 
-// Mode 2 never commits speculative keys. Scratch holds (kSwa + B) FP16 rows.
+// Wave-30F: attention reads the ring and the block's own keys in place, so the window copy and its launch go away.
+inline bool dspark_ring_direct_enabled() noexcept {
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_DSPARK_RING_DIRECT");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on;
+}
+
+// Keys j = 0..count-1 of a block: the last `prev` ring rows, oldest first, then the block's own rows. each(j0, step, f)
+// calls f(j, load) for j = j0, j0 + step, ... in order, with load(d) = dimension d of key j as FP32. DsparkWindowKeys
+// reads the copied window. DsparkRingKeys reads the sources of that copy, one loop per contiguous run, and rounds the
+// block's rows to FP16 exactly as the copy does. Card 4, B = 5, copy included: a source test per key 0.78x, one loop per
+// run 0.94x, plus the query in registers 1.30x, plus unrolling, which puts the key loads in flight together, 1.48-1.57x.
+struct DsparkWindowKeys {
+    static constexpr bool kQueryInRegs = false;
+    const sycl::half* window;
+    int count;
+    template <class F>
+    void each(int j, int step, F&& f) const {
+        for (; j < count; j += step) {
+            const sycl::half* key = window + j * kHeadDim;
+            f(j, [key](int d) { return float(key[d]); });
+        }
+    }
+};
+struct DsparkRingKeys {
+    static constexpr bool kQueryInRegs = true;
+    static constexpr int kUnroll = 8;
+    const sycl::half* run0;   // key j < wrap at run0 + j * kHeadDim
+    const sycl::half* run1;   // key wrap <= j < prev
+    const float* own;         // key prev <= j < count
+    int wrap, prev, count;
+    DsparkRingKeys(const sycl::half* ring, const float* kv, int pos0, int prev_, int count_)
+        : wrap(std::min(prev_, kSwa - (pos0 - prev_) % kSwa)), prev(prev_), count(count_) {
+        run0 = ring + size_t((pos0 - prev_) % kSwa) * kHeadDim;
+        run1 = ring;
+        own = kv;
+    }
+    template <class F>
+    void each(int j, int step, F&& f) const {
+#pragma unroll kUnroll
+        for (; j < wrap; j += step) {
+            const sycl::half* key = run0 + size_t(j) * kHeadDim;
+            f(j, [key](int d) { return float(key[d]); });
+        }
+#pragma unroll kUnroll
+        for (; j < prev; j += step) {
+            const sycl::half* key = run1 + size_t(j - wrap) * kHeadDim;
+            f(j, [key](int d) { return float(key[d]); });
+        }
+        for (; j < count; j += step) {
+            const float* key = own + size_t(j - prev) * kHeadDim;
+            f(j, [key](int d) { return float(sycl::half(key[d])); });
+        }
+    }
+};
+
+// Mode 2 never commits speculative keys. Scratch holds (kSwa + B) FP16 rows; ring_direct leaves it untouched.
 inline void attend_dspark_block(sycl::queue& q, const sycl::half* ring_f16, const float* q_rot_dev,
                                 const float* kv_rot_dev, const float* attn_sinks_dev, int pos0, int B,
                                 sycl::half* scratch_win_f16, float* attn_derope_out_dev,
-                                bool fuse_rope = dspark_fuse_attn_rope_enabled()) {
+                                bool fuse_rope = dspark_fuse_attn_rope_enabled(),
+                                bool ring_direct = dspark_ring_direct_enabled()) {
     namespace attn = dsv41_attn::detail;
     attn::ordered(q);
     const int prev = detail::block_history(pos0, B), count = prev + B;
@@ -1202,7 +1261,7 @@ inline void attend_dspark_block(sycl::queue& q, const sycl::half* ring_f16, cons
     attn::check_buffers({{scratch_win_f16, size_t(kSwa + B) * kHeadDim}, {attn_derope_out_dev, n}},
                         {{ring_f16, kSwa * kHeadDim}, {q_rot_dev, n}, {kv_rot_dev, size_t(B) * kHeadDim},
                          {attn_sinks_dev, kHeads}});
-    attn::elements(q, size_t(count) * kHeadDim, [=](size_t i) {
+    if (!ring_direct) attn::elements(q, size_t(count) * kHeadDim, [=](size_t i) {
         const int t = int(i / kHeadDim);
         if (t < prev)
             scratch_win_f16[i] = ring_f16[((pos0 - prev + t) % kSwa) * kHeadDim + i % kHeadDim];
@@ -1212,7 +1271,7 @@ inline void attend_dspark_block(sycl::queue& q, const sycl::half* ring_f16, cons
     constexpr int wg = attn::kWG;
     const float scale = 1.0f / std::sqrt(float(kHeadDim));
     const auto rope = attn::resolve_rope(0);
-    q.submit([&](sycl::handler& h) {
+    const auto launch = [&](auto keys) { q.submit([&](sycl::handler& h) {
         attn::LocalFloats logits(count, h), partial(kSubGroup, h);
         h.parallel_for(sycl::nd_range<1>{size_t(B) * kHeads * wg, wg}, attn::Kernel{[=](sycl::nd_item<1> it) {
             const size_t head = it.get_group(0);
@@ -1221,16 +1280,27 @@ inline void attend_dspark_block(sycl::queue& q, const sycl::half* ring_f16, cons
             const float* query = q_rot_dev + head * kHeadDim;
             const float sink = attn_sinks_dev[head % kHeads];
             float mx = sink;
-            for (int j = sg.get_group_linear_id(); j < count; j += kSubGroup) {
-                const auto* key = scratch_win_f16 + j * kHeadDim;
+            constexpr bool in_regs = decltype(keys)::kQueryInRegs;
+            constexpr int per_lane = kHeadDim / kSubGroup;
+            [[maybe_unused]] float qv[in_regs ? per_lane : 1];
+            if constexpr (in_regs) {
+#pragma unroll
+                for (int i = 0; i < per_lane; ++i) qv[i] = query[int(sg.get_local_linear_id()) + i * kSubGroup];
+            }
+            keys.each(sg.get_group_linear_id(), kSubGroup, [&](int j, auto load) {
                 float dot = 0;
+                if constexpr (in_regs) {
+#pragma unroll
+                    for (int i = 0; i < per_lane; ++i)
+                        dot += qv[i] * load(int(sg.get_local_linear_id()) + i * kSubGroup);
+                } else {
 #pragma unroll 4
-                for (int d = sg.get_local_linear_id(); d < kHeadDim; d += kSubGroup)
-                    dot += query[d] * float(key[d]);
+                    for (int d = sg.get_local_linear_id(); d < kHeadDim; d += kSubGroup) dot += query[d] * load(d);
+                }
                 const float score = attn::sum16(sg, dot) * scale;
                 if (sg.get_local_linear_id() == 0) logits[j] = score;
                 mx = sycl::fmax(mx, score);
-            }
+            });
             mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
             it.barrier(sycl::access::fence_space::local_space);
             float sum = 0;
@@ -1241,11 +1311,10 @@ inline void attend_dspark_block(sycl::queue& q, const sycl::half* ring_f16, cons
             }
             const float inv = 1.0f / (attn::sum256(it, partial, sum) + sycl::exp(sink - mx));
             float lo = 0, hi = 0;
-            for (int j = 0; j < count; ++j) {
-                const auto* key = scratch_win_f16 + j * kHeadDim;
-                lo += logits[j] * float(key[lane]);
-                hi += logits[j] * float(key[lane + wg]);
-            }
+            keys.each(0, 1, [&](int j, auto load) {
+                lo += logits[j] * load(lane);
+                hi += logits[j] * load(lane + wg);
+            });
             const float lo_norm = lo * inv;
             const float hi_norm = hi * inv;
             attn_derope_out_dev[head * kHeadDim + lane] = lo_norm;
@@ -1266,7 +1335,9 @@ inline void attend_dspark_block(sycl::queue& q, const sycl::half* ring_f16, cons
                 }
             }
         }});
-    });
+    }); };
+    if (ring_direct) launch(DsparkRingKeys(ring_f16, kv_rot_dev, pos0, prev, count));
+    else launch(DsparkWindowKeys{scratch_win_f16, count});
     if (!fuse_rope) dsv41_attn::rope_last64_inplace_f32(q, attn_derope_out_dev, pos0, nullptr, B, kHeads, kHeadDim, 0, false);
 }
 

@@ -41,6 +41,8 @@ inline constexpr int nq = 1280, nkv = 512, kqkv = 5120;
 inline constexpr int nq_b = 32768, kq_b = 1280;
 inline constexpr int no_b = 5120, ko_b = 8192;
 inline constexpr int nsh = 5120, ksh = 2304;
+inline constexpr int nfc = 5120, kfc = 15360;  // DSpark fc: GemvMRKernel order, as N > 512. wkv (N = 512) must
+// stay out of supported_shape: launch_gemm runs N <= 512 in launch_gemv_kpar_typed's order, not the multi-row one.
 inline constexpr int ff = 2304;
 inline constexpr int groups = 8, woa_n = 1024, woa_k = 4096;
 inline constexpr int woa_x_pitch = groups * woa_k, woa_y_pitch = groups * woa_n;
@@ -51,7 +53,7 @@ static_assert((kqkv / 32) % kpar_sg == 0);
 inline constexpr size_t row_bytes(int K) noexcept { return size_t(K / 32) * 34; }
 inline constexpr size_t weight_bytes(int N, int K) noexcept { return size_t(N) * row_bytes(K); }
 inline constexpr bool supported_shape(int N, int K) noexcept {
-    return (N == nq_b && K == kq_b) || (N == no_b && K == ko_b) || (N == nsh && K == ksh);
+    return (N == nq_b && K == kq_b) || (N == no_b && K == ko_b) || (N == nsh && K == ksh) || (N == nfc && K == kfc);
 }
 inline bool disjoint(uintptr_t p, size_t pn, uintptr_t q, size_t qn) noexcept {
     return p + pn <= q || q + qn <= p;
@@ -72,6 +74,9 @@ struct W22kDecCfg {
 inline constexpr W22kDecCfg q8_w22k_multi_cfg(int N, int K, int M, bool enabled = true) noexcept {
     if (enabled && N == no_b && K == ko_b && (M == 2 || M == 4 || M == 6))
         return {16, 2};  // Card 5: 1.4870x/1.4931x, 1.2468x/1.2425x, 1.1215x/1.1196x.
+    if (enabled && N == no_b && K == ko_b && M == 5) return {32, 2};  // Wave-30F, Card 4: 1.195x/1.192x.
+    // Wave-30F, Card 4, M = 1..4: 1.206x/1.223x, 1.130x/1.134x, 1.069x/1.064x, 1.082x/1.095x.
+    if (enabled && N == nfc && K == kfc && M >= 1 && M <= 4) return {16, 2};
     return {0, 0};
 }
 inline constexpr W22kDecCfg q8_w22k_dual_cfg(int M, bool enabled = true) noexcept {
@@ -84,6 +89,7 @@ inline constexpr W22kDecCfg q8_w22k_shexp_cfg(int M, bool enabled = true) noexce
 }
 inline constexpr W22kDecCfg q8_w22k_woa_cfg(int M, bool enabled = true) noexcept {
     if (!enabled) return {0, 0};
+    if (M == 5) return {32, 4};  // Wave-30F, Card 4: 1.076x/1.062x.
     if (M == 6) return {32, 4};  // Card 5: 1.0713x/1.0744x.
     if (M == 8) return {32, 2};  // Card 5: 1.2031x/1.1976x.
     return {0, 0};
@@ -663,8 +669,10 @@ inline void submit_w22k_slm(sycl::queue& q, const W22kSlmArgs& a) {
             bool dispatched = false;
             detail::with_rows(M, [&](auto rows) {
                 constexpr int m = decltype(rows)::value;
-                if constexpr (m == 2 || m == 4 || m == 6) {
-                    detail::submit_w22k_slm<0, m, 2, 16>(q, {static_cast<const uint8_t*>(w), nullptr, x, out,
+                if constexpr (m <= 6) {
+                    constexpr int wg = m == 5 ? 32 : 16;   // q8_w22k_multi_cfg: {32, 2} at M = 5, else {16, 2}
+                    if (c.wg_sg != wg || c.r != 2) return;
+                    detail::submit_w22k_slm<0, m, 2, wg>(q, {static_cast<const uint8_t*>(w), nullptr, x, out,
                                                              nullptr, N, K, K, N, 0.0f});
                     dispatched = true;
                 }
@@ -757,6 +765,11 @@ inline void submit_w22k_slm(sycl::queue& q, const W22kSlmArgs& a) {
 #ifdef B70_XE_LPG
             return false;
 #else
+            if (M == 5) {
+                detail::submit_w22k_slm<3, 5, 4, 32>(q, {static_cast<const uint8_t*>(weights), nullptr, attn, cat,
+                    nullptr, detail::woa_y_pitch, detail::woa_k, detail::woa_x_pitch, detail::woa_y_pitch, 0.0f});
+                return true;
+            }
             if (M == 6) {
                 detail::submit_w22k_slm<3, 6, 4, 32>(q, {static_cast<const uint8_t*>(weights), nullptr, attn, cat,
                     nullptr, detail::woa_y_pitch, detail::woa_k, detail::woa_x_pitch, detail::woa_y_pitch, 0.0f});

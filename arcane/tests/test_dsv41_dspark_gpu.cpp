@@ -841,7 +841,7 @@ void gpu_attention(sycl::queue& q) {
         const auto ref_split = out.down();
         out.poison();
         scratch.poison();
-        ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p, true);
+        ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p, true, false);
         const auto got_fused = out.down();
         const auto d = diff(got_fused, c.ref);
         const auto staged = scratch.down();
@@ -861,7 +861,7 @@ void gpu_attention(sycl::queue& q) {
             ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p, false);
             const auto a = out.down();
             out.poison();
-            ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p, true);
+            ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p, true, false);
             const auto b = out.down();
             check(!std::memcmp(a.data(), b.data(), a.size() * sizeof(float)),
                   "GPU block attention #359 boundary anchor 0-ULP fused==split",

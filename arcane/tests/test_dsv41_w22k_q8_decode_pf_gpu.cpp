@@ -49,11 +49,12 @@ void host_checks() {
             if (!enabled) require(c.r == 0, "disabled decode policy");
         }
         require(cells[0].r == 0 && cells[2].r == 0 && cells[4].r == 0, "wq_b/sh_down/shexp stay on Wave-22H");
-        require(cells[1].r == (enabled && (m == 2 || m == 4 || m == 6) ? 2 : 0) &&
-                cells[1].wg_sg == (enabled && (m == 2 || m == 4 || m == 6) ? 16 : 0), "wo_b promoted cells");
+        require(cells[1].r == (enabled && (m == 2 || m == 4 || m == 5 || m == 6) ? 2 : 0) &&
+                cells[1].wg_sg == (enabled ? (m == 5 ? 32 : (m == 2 || m == 4 || m == 6 ? 16 : 0)) : 0),
+                "wo_b promoted cells");
         require(cells[3].r == (enabled && m == 8 ? 1 : 0) &&
                 cells[3].wg_sg == (enabled && m == 8 ? 32 : 0), "dual_qkv promoted cell");
-        const int wr = !enabled ? 0 : m == 6 ? 4 : m == 8 ? 2 : 0;
+        const int wr = !enabled ? 0 : (m == 5 || m == 6) ? 4 : m == 8 ? 2 : 0;
         const int ww = wr ? 32 : 0;
         require(cells[5].r == wr && cells[5].wg_sg == ww, "woa promoted cells");
     }
