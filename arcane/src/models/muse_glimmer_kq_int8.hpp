@@ -8,6 +8,7 @@
 //
 //   Exact, every mode   SimtXmxQ5K / SimtXmxQ6K   the bits of GemvMRKernel on the raw rows, M = 1..16
 //                       ExactPrefillKernel        the bits of XmxExactGemmKernel on the raw rows, prompt chunks of 8 rows on
+//                       ExactTeamKernel           the same bits, weights shared through SLM (muse_glimmer_exact_team.hpp)
 //   Balanced / Speed    SplitKernel               s8 x s8 -> s32 DPAS, up to 32 rows: the threads of a column tile split K
 //                       TeamKernel                above: a work-group folds the weights once and shares them through SLM
 //                       Both also as one launch for SiLU(gate) * up, and for up to four matrices on one x.
@@ -24,6 +25,7 @@
 #include "muse_glimmer_int8_fast.hpp"
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+#include "muse_glimmer_exact_team.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_gemv.hpp"
 
@@ -460,7 +462,7 @@ struct ExactPrefillKernel {
     const float* sx;   // [K / 32][Mpad]
     int Mpad;
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<(MT > 2 ? 256 : 128)>,
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>,
                                                            sycl::ext::oneapi::experimental::sub_group_size<1>};
     }
     // 16 K x 16 columns of small integers as VNNI BF16.
@@ -1223,23 +1225,95 @@ inline void exact_rows(sycl::queue& q, const Args& a, int width, int rows, int f
     else with_rows_1to8(rows, go);
 }
 
+// P and sx of x in xmx_scratch_pool(), from the launch before if options.tag says that they are there. ready() splits x if not, and is
+// for the caller that is about to launch.
+struct ExactPlanes {
+    sycl::ext::oneapi::bfloat16* P = nullptr;
+    float* sx = nullptr;   // null if neither this launch nor a later one under the tag needs it
+    const float* x;
+    int K, M, Mpad;
+    bool need_sx;
+    exact_team::ExactPTag* tag;
+    ExactPlanes(sycl::queue& q, const float* x_, int K_, int M_, int Mpad_, bool need_sx_, const exact_team::ExactOptions& o)
+        : x(x_), K(K_), M(M_), Mpad(Mpad_), need_sx(need_sx_), tag(o.tag) {
+        const bool with_sx = need_sx || (tag && o.need_sx);
+        if (tag && !tag->same_x(x, M, Mpad, K)) tag->clear();   // the scratch may move now
+        xmx_scratch_pool().acquire(q, size_t(2) * Mpad * K, with_sx ? size_t(Mpad) * (K / 32) : 0, P, sx);
+        if (!with_sx) sx = nullptr;
+    }
+    void ready(sycl::queue& q) const {
+        if (tag && tag->holds(P, sx, x, M, Mpad, K, need_sx)) return;
+        if (tag) tag->clear();
+        launch_xmx_split_x<2>(q, x, P, sx, M, Mpad, K);
+        if (tag) tag->set(P, sx, x, M, Mpad, K);
+    }
+};
+inline exact_team::ExactTeamArgs team_args(const Mats& m, const ExactPlanes& p) noexcept {
+    return {.w0 = m.w[0], .w1 = m.w[1], .w2 = m.w[2], .w3 = m.w[3], .y0 = m.y[0], .y1 = m.y[1], .y2 = m.y[2], .y3 = m.y[3],
+            .n0 = m.n[0], .n1 = m.n[1], .n2 = m.n[2], .n3 = m.n[3], .K = p.K, .M = p.M, .P = p.P, .sx = p.sx, .Mpad = p.Mpad};
+}
+
+// The tiles (MT, NSG) of launch_gemm_xmx_dpas<Q8_0_P or Q5_K> that launch_gemm picks for a prompt chunk of 8 rows and more. {0, 0}: it
+// takes another kernel, whose bits or scratch are not those of P.
+struct GemmTiles { int mt, nsg; };
+inline constexpr GemmTiles gemm_tiles(uint32_t type, int N, int K, int M) noexcept {
+    if ((type != GGML_Q8_0_P && type != GGML_Q5_K) || M < 8 || N < 16 || K <= 512 || K % 256 || (N <= 256 && K <= 2048) ||
+        exact_team::gemm_ksplit_shape(type, N, K, M)) return {0, 0};
+    const int mt = M >= 32 ? 4 : M >= 16 ? 2 : 1;
+    if (N <= 512) return M <= 32 ? GemmTiles{mt, 2} : GemmTiles{N >= 128 ? 2 : 1, 4};
+    return {mt, M > 32 || N >= 16384 ? 8 : N >= 4096 ? 4 : 2};
+}
+static_assert(gemm_tiles(GGML_Q5_K, 256, 6656, 256).mt == 2 && gemm_tiles(GGML_Q5_K, 256, 6656, 32).mt == 4 &&
+              gemm_tiles(GGML_Q8_0_P, 4096, 6656, 256).nsg == 8 && gemm_tiles(GGML_Q8_0_P, 256, 4096, 64).mt == 0 &&
+              gemm_tiles(GGML_Q8_0_P, 2048, 6656, 32).mt == 0 && gemm_tiles(GGML_Q8_0_P, 2048, 6656, 33).mt == 4);
+
+// What launch_gemm runs on a prompt chunk of raw Q5_K rows or of Q8_0_P, on the P of options.tag. For the callers with long_rows: not in
+// a VerifyScope or DrafterScope, and with B70_XMX_PREFILL. False: nothing was submitted, and launch_gemm has to do it.
+[[nodiscard]] inline bool try_gemm_on_planes(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y, int N, int K, int M,
+                                             const exact_team::ExactOptions& options) {
+    const GemmTiles t = gemm_tiles(type, N, K, M);
+    if (!options.tag || !t.mt || !q.is_in_order() || verify_mode_on() || drafter_mode_on()) return false;
+    const bool q5 = type == GGML_Q5_K;
+    ExactPlanes(q, x, K, M, exact_team::pad_rows(M, t.mt), q5, options).ready(q);
+    const auto go = [&]<int MT, int NSG>() {   // xmx_scratch_pool().acquire() is non-shrinking and preserves P/sx when capacity suffices
+        if (q5) launch_gemm_xmx_dpas<GGML_Q5_K, MT, NSG>(q, w, x, y, N, K, M, nullptr, false, /*reuse_p=*/true);
+        else launch_gemm_xmx_dpas<GGML_Q8_0_P, MT, NSG>(q, w, x, y, N, K, M, nullptr, false, /*reuse_p=*/true);
+    };
+    const auto rows = [&]<int NSG>() {
+        if (t.mt == 4) go.template operator()<4, NSG>();
+        else if (t.mt == 2) go.template operator()<2, NSG>();
+        else go.template operator()<1, NSG>();
+    };
+    if (t.nsg == 8) rows.template operator()<8>();
+    else if (t.nsg == 4) rows.template operator()<4>();
+    else rows.template operator()<2>();
+    return true;
+}
+
 // y = x . W^T with the bits of launch_gemm on the raw rows. long_rows: launch_gemm would take its XMX kernels, that is from 8
-// rows on outside a VerifyScope and with B70_XMX_PREFILL.
-[[nodiscard]] inline bool try_exact(sycl::queue& q, const Mats& mats, const float* x, int K, int M, bool long_rows, int force_lanes = 0) {
+// rows on outside a VerifyScope and with B70_XMX_PREFILL. options are for those rows only, and change no bit.
+[[nodiscard]] inline bool try_exact(sycl::queue& q, const Mats& mats, const float* x, int K, int M, bool long_rows, int force_lanes = 0,
+                                    const exact_team::ExactOptions& options = {}) {
     if (!q.is_in_order() || !x || (uintptr_t(x) & 63u) || !mats_ok(mats, K, M, false)) return false;
     const int width = mats.width();
     if (long_rows && M >= 8) {
-        const int MT = M > 16 ? 4 : 2, Mpad = (M + MT * 8 - 1) / (MT * 8) * (MT * 8);
-        sycl::ext::oneapi::bfloat16* P = nullptr;
-        float* sx = nullptr;
-        xmx_scratch_pool().acquire(q, size_t(2) * Mpad * K, mats.type == GGML_Q5_K ? size_t(Mpad) * (K / 32) : 0, P, sx);
-        launch_xmx_split_x<2>(q, x, P, mats.type == GGML_Q5_K ? sx : nullptr, M, Mpad, K);
+        const int MT = M > 16 ? 4 : 2, Mpad = exact_team::pad_rows(M, MT);
+        const ExactPlanes planes(q, x, K, M, Mpad, mats.type == GGML_Q5_K, options);
+        planes.ready(q);
+        // ExactPrefillKernel wins below 32 rows, and through 64 rows on wide gate_up (Shape B covers 256 rows/WG).
+        if (options.team && M >= (width > 16384 ? 65 : 32)) {
+            sycl::event ev;
+            if (exact_team::try_launch_kq(q, int(mats.type), team_args(mats, planes), 0, &ev)) {
+                prof_emit(ev);
+                return true;
+            }
+        }
         const Args a = args(mats, K, M);
         with_format(mats.type, [&](auto fmt) {
             const auto go = [&]<int T>() {
                 using Kr = ExactPrefillKernel<decltype(fmt), T>;
                 const size_t threads = (size_t(Mpad / (T * 8)) + Kr::kLocal - 1) / Kr::kLocal * Kr::kLocal;
-                prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(width / 16), threads}, {1, size_t(Kr::kLocal)}), Kr{a, P, sx, Mpad}));
+                prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(width / 16), threads}, {1, size_t(Kr::kLocal)}), Kr{a, planes.P, planes.sx, Mpad}));
             };
             if (MT == 4) go.template operator()<4>();
             else go.template operator()<2>();

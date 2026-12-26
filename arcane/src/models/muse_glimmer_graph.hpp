@@ -365,6 +365,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 #ifndef B70_XE_LPG
         Bf16x2Scratch bf16x2;
         muse::kq::ScratchTag kq_tag;   // whose rounded rows are in bf16x2.prefill_packed. Its address is its mark there
+        muse::exact_team::ExactPTag exact_p_tag;   // whose BF16 planes are in xmx_scratch_pool(). Empty outside kq_qkv_gate()
         muse::MuseLayerKvDesc* d_kv_descs_ = nullptr;
 #endif
     };
@@ -498,6 +499,11 @@ class MuseGlimmerGraph final : public ModelGraph {
     // raw, on launch_gemm, with the same bits in Lossless. 8-bit activations from B70_MUSE_Q8P_MIN_M rows on.
     const bool q8p_xmx_on_ = env_flag("B70_MUSE_Q8P_XMX", true);
     const int q8p_min_m_ = env_int("B70_MUSE_Q8P_MIN_M", 5);
+    // Wave-2L, auto | 1 | 0, for the exact kernels on prompt chunks of 8 rows and more, that is for Lossless. The bits stay the same.
+    // EXACT_TEAM_PREFILL: Q5_K / Q6_K tiles and Q8_0_P in work-groups that share the weights through SLM. EXACT_REUSE_P: Q, K, V and
+    // the attention gate read one BF16 split of their x, raw Q5_K among them.
+    const bool exact_team_prefill_ = muse::env_auto_switch("B70_MUSE_EXACT_TEAM_PREFILL");
+    const bool exact_reuse_p_ = muse::env_auto_switch("B70_MUSE_EXACT_REUSE_P");
     size_t q8p_matrices_ = 0;
     // B70_MUSE_KQ_PREFILL_512 = 1 (default) | 0: prompt chunks of 512 rows for Q5_K / Q6_K / Q8_0_P targets, as for Q4_K. Not in Lossless.
     const bool kq_prefill_512_ = env_flag("B70_MUSE_KQ_PREFILL_512", true);
@@ -1449,6 +1455,10 @@ public:
             std::fprintf(stderr, "[Muse] Q8_0_P XMX: %zu matrices (skipping token_embd), int8 %s, prefill_512=%d (lossless 256)\n",
                          q8p_matrices_, from.c_str(), int(kq_prefill_on()));
         }
+        if (kq_q5k_ + kq_q6k_ + q8p_matrices_)
+            std::fprintf(stderr, "[Muse] exact prefill (0-ULP): SLM team %s (M>=32, 65 wide), qkv/gate BF16 split reuse %s (M>=8)%s\n",
+                         exact_team_prefill_ ? "on" : "off", exact_reuse_p_ ? "on" : "off",
+                         xmx_prefill_ ? "" : " (both unused: B70_XMX_PREFILL=0)");
         std::string kv = quality_.q8_kv ? "q8_0" : "f16";
         if (hybrid_kv_) {
             const auto swa = std::count(cfg_.layer_is_swa.begin(), cfg_.layer_is_swa.end(), true);
@@ -2125,16 +2135,22 @@ private:
         return false;
     }
     // The bits of launch_gemm on the raw rows, which takes its XMX kernels under the condition of long_rows.
-    void kq_exact(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M) {
-        const bool long_rows = !verify_mode_on() && xmx_prefill_ && M >= 8;
-        if (!(m.type == GGML_Q8_0_P ? muse::q8p::try_exact(queue, m, x, K, M, long_rows) : muse::kq::try_exact(queue, m, x, K, M, long_rows)))
+    bool exact_long_rows(int M) const { return !verify_mode_on() && xmx_prefill_ && M >= 8; }
+    // tag, need_sx: see muse::exact_team::ExactOptions. Only kq_qkv_gate() has several launches on one x.
+    void kq_exact(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M,
+                  muse::exact_team::ExactPTag* tag = nullptr, bool need_sx = false) {
+        const bool long_rows = exact_long_rows(M);
+        const muse::exact_team::ExactOptions options{.team = exact_team_prefill_, .tag = tag, .need_sx = need_sx};
+        if (!(m.type == GGML_Q8_0_P ? muse::q8p::try_exact(queue, m, x, K, M, long_rows, 0, options)
+                                    : muse::kq::try_exact(queue, m, x, K, M, long_rows, 0, options)))
             throw std::logic_error("Muse: Q5_K / Q6_K / Q8_0_P launch refused");
     }
     // True: the rounded rows of x are in the scratch, and the next launch on x may pass same = true.
-    bool kq_project(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool same, bool records = false) {
-        if (kq_int8(queue, m, x, K, M, false, same, records)) return true;
+    bool kq_project(sycl::queue& queue, const muse::kq::Mats& m, const float* x, int K, int M, bool same, bool records = false,
+                    muse::exact_team::ExactPTag* tag = nullptr, bool need_sx = false) {
+        if (kq_int8(queue, m, x, K, M, false, same, records)) return true;   // not a user of xmx_scratch_pool()
         need_records(records, false);
-        kq_exact(queue, m, x, K, M);
+        kq_exact(queue, m, x, K, M, tag, need_sx);
         return false;
     }
     static constexpr uint32_t kKqTypes[] = {GGML_Q8_0_P, GGML_Q5_K, GGML_Q6_K};
@@ -2183,13 +2199,29 @@ private:
     }
     // One launch per type unless kq_qkv_mixed() takes them all, and one rounding of a.norm for all, which none of these launches
     // writes. Returns a bit for each matrix that is done. records: the rounded rows are there already, and a.norm is stale.
+    // The exact launches of a prompt chunk share one BF16 split of a.norm in the same way, and raw Q5_K (K and V) joins them here.
     unsigned kq_qkv_gate(int r, const Layer& w, int M, bool records) {
         if (kq_qkv_mixed(r, w, M, records)) return 15u;
+        auto& a = ranks_[r];
+        const MuseWeight* const in[4] = {&w.wq, &w.wk, &w.wv, &w.gate};
+        const muse::exact_team::ExactPScope scope(a.exact_p_tag);
+        auto* const tag = exact_reuse_p_ && exact_long_rows(M) ? &a.exact_p_tag : nullptr;
+        // The first split leaves the row sums that Q5_K needs, whoever comes first.
+        const bool need_sx = std::any_of(std::begin(in), std::end(in), [](const MuseWeight* m) { return m->type == GGML_Q5_K; });
         unsigned done = 0;
         bool rounded = records;
         for (const uint32_t type : kKqTypes) {
             const muse::kq::Mats m = kq_qkv_mats(r, w, type, done);
-            if (m.count) rounded = kq_project(devs_[r].q, m, ranks_[r].norm, cfg_.n_embd, M, rounded, records);
+            if (m.count) rounded = kq_project(devs_[r].q, m, a.norm, cfg_.n_embd, M, rounded, records, tag, need_sx);
+        }
+        if (tag && !records) {   // what project() would give to launch_gemm, on the same split
+            float* const out[4] = {a.q, a.k, a.v, a.gate};
+            for (int i = 0; i < 4; ++i) {
+                const MuseWeight& m = *in[i];
+                if (done >> i & 1u || m.kq_xmx || m.vnni_packed || m.type != GGML_Q5_K) continue;
+                if (muse::kq::try_gemm_on_planes(devs_[r].q, m.type, m.ptr, a.norm, out[i], m.N, m.K, M, {.tag = tag, .need_sx = need_sx}))
+                    done |= 1u << i;
+            }
         }
         return done;
     }

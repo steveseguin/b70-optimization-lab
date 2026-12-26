@@ -8,6 +8,7 @@
 //   Exact, every mode   SimtXmxQ80      the bits of GemvMRKernel<GGML_Q8_0>, N > 512
 //                       SimtQ80PKpar    the bits of launch_gemv_kpar<GGML_Q8_0>, which launch_gemm takes for N <= 512
 //                       launch_gemm     prompt chunks of 8 rows on: XmxExactGemmKernel adds up both layouts in the same order
+//                       ExactTeamKernel its bits, but for the shapes whose K it splits (muse_glimmer_exact_team.hpp)
 //   Balanced / Speed    Q8SplitKernel   s8 x s8 -> s32 DPAS, up to 32 rows: the threads of 16 columns split K
 //                       Q8TeamKernel    above: a work-group loads the weights once and shares them through SLM
 //
@@ -567,8 +568,9 @@ inline void narrow_rows(sycl::queue& q, const Args& a, int width, int rows, int 
 }
 
 // y = x . W^T with the bits of launch_gemm on the raw Q8_0 rows. long_rows: launch_gemm would take its XMX kernels, that is from 8
-// rows on outside a VerifyScope and with B70_XMX_PREFILL.
-[[nodiscard]] inline bool try_exact(sycl::queue& q, const Mats& mats, const float* x, int K, int M, bool long_rows, int force_cols = 0) {
+// rows on outside a VerifyScope and with B70_XMX_PREFILL. options are for those rows only, and change no bit.
+[[nodiscard]] inline bool try_exact(sycl::queue& q, const Mats& mats, const float* x, int K, int M, bool long_rows, int force_cols = 0,
+                                    const exact_team::ExactOptions& options = {}) {
     if (!q.is_in_order() || !x || (uintptr_t(x) & 63u) || !mats_ok(mats, K, M)) return false;
     const i8fast::Span xs{x, i8fast::row_floats(M, K)};
     if (!i8fast::spans_ok({xs}, 0)) return false;
@@ -589,7 +591,28 @@ inline void narrow_rows(sycl::queue& q, const Args& a, int width, int rows, int 
     }
     if (long_rows && M >= 8) {
         if (verify_mode_on() || drafter_mode_on()) return false;   // launch_gemm has other rules there
-        for (int i = 0; i < mats.count; ++i) launch_gemm(q, GGML_Q8_0_P, mats.w[i], x, mats.y[i], mats.n[i], K, M);
+        const int width = mats.width();
+        bool ksplit = false;
+        for (int i = 0; i < mats.count; ++i) ksplit = ksplit || exact_team::gemm_ksplit_shape(GGML_Q8_0_P, mats.n[i], K, M);
+        // Same short-chunk crossover as kq::try_exact: fall through to try_gemm_on_planes/launch_gemm below 32 rows (65 for wide).
+        if (options.team && !ksplit && M >= (width > 16384 ? 65 : 32)) {
+            // variant=0 Q8_0_P team always uses MT=2; matching Mpad avoids a second split_x on odd 16-row buckets (e.g. M=33..48).
+            const kq::ExactPlanes planes(q, x, K, M, exact_team::pad_rows(M, 2), false, options);
+            const auto a = kq::team_args(mats, planes);
+            if (exact_team::q8p_team_ok(a)) {
+                planes.ready(q);
+                sycl::event ev;
+                if (exact_team::try_launch_q8p(q, a, 0, &ev)) {
+                    prof_emit(ev);
+                    return true;
+                }
+            }
+        }
+        for (int i = 0; i < mats.count; ++i) {
+            if (kq::try_gemm_on_planes(q, GGML_Q8_0_P, mats.w[i], x, mats.y[i], mats.n[i], K, M, options)) continue;
+            if (options.tag) options.tag->clear();   // launch_gemm splits x into the same scratch
+            launch_gemm(q, GGML_Q8_0_P, mats.w[i], x, mats.y[i], mats.n[i], K, M);
+        }
         return true;
     }
     // As launch_gemm: N <= 512 goes to its K-parallel kernel, unless B70_XMX_PREFILL=0 brings a long prompt chunk here.

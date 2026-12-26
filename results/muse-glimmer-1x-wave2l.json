@@ -1,0 +1,173 @@
+{
+  "wave": "2L",
+  "title": "Tier 2A Lossless 0-ULP Prefill (ExactTeamKernel NB=3 SLM BF16 VNNI Teams + qkv/gate ExactPTag Split Reuse + ExactPrefillKernel grf_size<128>)",
+  "models": "models: opus=graph+reuse_p+thresholds kimi=k3.1-pro(team-kernels)+k3.2-flash(harness+receipts) astra=high-audit carbon=scout+audit",
+  "date": "2026-12-26",
+  "host": "steve-b70s",
+  "device": "1x Arc Pro B70 card 0",
+  "model": "Muse Glimmer 1.5 (UD-Q5_K_XL)",
+  "tu_scope": "muse_tu.o ONLY",
+  "edited_files": [
+    "arcane/src/models/muse_glimmer_exact_team.hpp (new, Kimi K3.1 Pro + Opus + audit folds)",
+    "arcane/src/models/muse_glimmer_kq_int8.hpp",
+    "arcane/src/models/muse_glimmer_q8p_int8.hpp",
+    "arcane/src/models/muse_glimmer_graph.hpp",
+    "arcane/tests/test_muse_2l_exact_prefill_gpu.cpp (new, decoupled Kimi K3.2 Flash harness, 11s compile, 10 kernels)"
+  ],
+  "untouched_scope": "zero arcane/include/**, deepseek41_*.hpp, mla_moe_tu.o, arcane_zeinfo.py, or MuseLayerKvDesc edits",
+  "binary_sha256": "de845820ed53a2fc5b2162aaba06bc5b25486974ac41684bb0c47922f7ff1735",
+  "baseline_sha256": "42fcc16c94ba4ba8ccead64a26e072f947c33dbd04efe1891c4d56e064040be6",
+  "head_commit": "f08c00b07f",
+  "binary_size": "243M",
+  "binary_install": "dual-installed to arcane/build/b70_engine and ~/.local/bin/b70_engine",
+  "env_switches": {
+    "B70_MUSE_EXACT_TEAM_PREFILL": "auto/1; =0 falls back to ExactPrefillKernel / launch_gemm; active at M >= 32, M >= 65 when width > 16384",
+    "B70_MUSE_EXACT_REUSE_P": "auto/1; =0 disables ExactPTag qkv/gate BF16 split reuse; active at M >= 8"
+  },
+  "toolchain_ceiling": {
+    "ceiling": "icpx 2026.3 / ocloc 26.44 caps ESIMD grf_size<256> at grf_count: 128 (total muse grf>128: 0)",
+    "exact_prefill_kernel": "updated explicitly to grf_size<128>",
+    "exact_team_kernel": {
+      "grf_size": 128,
+      "NB": 3,
+      "sync": "split_barrier",
+      "wide_shape": "Shape B PAIR (MT=2,NT=2,WM=16,WN=1) KC=64 (SLM=13.5 KiB, 2x occupancy) for Q5_K/Q6_K wide (and Q8_0_P M>256)",
+      "q8p_short_kc": "KC=128 for Q8_0_P M<=256",
+      "narrow_shape": "narrow MT=2/NT=1/WN=1 for width<=512"
+    }
+  },
+  "build": {
+    "script": "build.sh",
+    "rc": 0,
+    "seconds": 774,
+    "size": "243M",
+    "rebuilt_tus": ["muse_tu.o", "mla_moe_tu.o"],
+    "reused_tus": "6/8"
+  },
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5751,
+    "kernels_delta": 25,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 19,
+    "private_kernels_delta": 0,
+    "thread_buffer_kernels": 44,
+    "thread_buffer_kernels_delta": 0,
+    "new_or_changed": [],
+    "raw_b70_engine_audit": {"kernels": 625, "bad": 0}
+  },
+  "syntax": {
+    "bmg": {"rc": 0, "seconds": 76, "errors": 0, "warnings": 0},
+    "lpg": {"rc": 0, "seconds": 47, "errors": 0, "warnings": "4 pre-existing xe2_ops.hpp:2682 warnings"}
+  },
+  "short_chunk_crossover_gates": "Folded before audits (M >= 32, M >= 65 for width > 16384), protecting short prompts / tail chunks (gate_up ExactPrefillKernel wins at M<=64).",
+  "audits": {
+    "carbon_pro": {
+      "id": "7f5d6033",
+      "verdict": "SHIP",
+      "counts": "0 P0 / 0 P1 / 1 P2 / 6 P3",
+      "folds": [
+        "P2: q8p::try_exact Mpad aligned to MT=2 (avoids extra split_x on M=33..48, 65..80)",
+        "P3.1: hoisted ds/dm SLM loads (down_q6k M=256: 1512.89->1433.72 us [2.121x] in initial re-run, M=512: 4723.95->4524.87 us)",
+        "P3.2: ESIMD includes moved to top under !B70_XE_LPG && !B70_SHARED_HOST_ONLY"
+      ]
+    },
+    "codex_astra_6_3_high": {
+      "id": "task-5090",
+      "verdict": "FIX-FIRST",
+      "counts": "0 P0 / 2 P1 / 2 P2 / 2 P3",
+      "folds": [
+        "P1#1: q8p_team_ok() now rejects N<=256 && K<=2048 matching gemm_tiles() (plus test assertions for (256,1024) M=32 & (256,2048) M=33)",
+        "P1#2: verified safe (xmx_scratch_pool().acquire() at xe2_gemv.hpp:2733-2756 is non-shrinking and preserves P/sx when capacity suffices; comment corrected)",
+        "P3#5: widened pad_rows() to int64_t",
+        "P3#6: startup log prints separate M>=32, 65 wide and M>=8 thresholds"
+      ]
+    },
+    "total_p0": 0
+  },
+  "standalone_card0": {
+    "harness": "arcane/tests/test_muse_2l_exact_prefill_gpu.cpp (t2l_prod)",
+    "flags": "-fp-model=precise -ffp-contract=off",
+    "compile_s": 11,
+    "audit": {"kernels": 10, "bad": 0},
+    "gpu_muse_2l": {
+      "result": "PASS",
+      "checks": 563,
+      "failures": 0,
+      "accepted": 321,
+      "refused_checked": 61,
+      "elapsed_s": 8.5,
+      "edge_3_nan_inf": {
+        "values": 1608448,
+        "both_nan": 1608014,
+        "qnan_sign_diff_0x7fc00000_vs_0xffc00000": 2221,
+        "other_values": "every other value bit-for-bit"
+      }
+    },
+    "kernel_vs_base_ratios_M256": {
+      "note": "real-weight M=256 kernel-vs-base ratios from t2l_prod final run; decoupled baseline includes split_x",
+      "gate_up": {"ratio": 2.341, "us": 1239.23},
+      "gate_up2": {"ratio": 2.355, "us": 2416.01},
+      "down_q5k": {"ratio": 1.997, "us": 1541.44},
+      "down_q6k": {"ratio": 2.002, "us": 1519.25},
+      "qkv_gate": {"ratio": 2.183, "us": 411.42},
+      "wo_q6k": {"ratio": 1.658, "us": 316.67},
+      "wo_q8p": {"ratio": 1.906, "us": 307.42}
+    },
+    "wired_paths_vs_launch_gemm": {
+      "result": "448/448 PASS, 0 failures",
+      "detail": "team & reuse on/off, M=8..256, Opus pre-fold check vs real launch_gemm"
+    }
+  },
+  "live_card0": {
+    "B70_PROF": 1,
+    "total_new_gpu_faults": 0,
+    "lossless_parity": "ALL Lossless SHAs 0-ULP EXACT",
+    "plain_ll": {
+      "P2048": {
+        "ALL_OFF": {"tok_s": 444.20, "ms": 4610.57, "sha256_12": "72bbf20b2ce6"},
+        "TEAM_OFF": {"tok_s": 447.27, "ms": 4578.88, "sha256_12": "72bbf20b2ce6"},
+        "REUSE_OFF": {"tok_s": 722.09, "ms": 2836.21, "sha256_12": "72bbf20b2ce6"},
+        "ON": {"tok_s": 726.42, "ms": 2819.29, "sha256_12": "72bbf20b2ce6", "e2e_speedup": 1.635, "delta_ms": -1791.28}
+      },
+      "P4096": {
+        "TEAM_OFF": {"tok_s": 439.28, "ms": 9324.39, "sha256_12": "e3e04cea2f5e"},
+        "ON": {"tok_s": 704.46, "ms": 5814.38, "sha256_12": "e3e04cea2f5e", "e2e_speedup": 1.604, "delta_ms": -3510.01}
+      },
+      "plain_ll_0ulp": {
+        "code": {"prefill_tok_s": 630.62, "decode_tok_s": 22.49, "sha256_12": "dfddca5525e4"},
+        "math": {"prefill_tok_s": 689.10, "decode_tok_s": 22.49, "sha256_12": "6b8fa94bc693"},
+        "prose": {"prefill_tok_s": 627.88, "decode_tok_s": 22.47, "sha256_12": "2876ef1b54c0"}
+      },
+      "post_wave2l_attention_prof_share": {
+        "P2048": {"attention_ms_per_step": 48.638, "wall_pct": 14.04, "bucket_rank": 3},
+        "P4096": {"attention_ms_per_step": 67.485, "wall_pct": 18.88, "bucket_rank": 3}
+      }
+    },
+    "df2_ll_s3": {
+      "spec": 3,
+      "code": {"prefill_tok_s": 554.36, "decode_tok_s": 46.59, "sha256_12": "dfddca5525e4"},
+      "math": {"prefill_tok_s": 607.54, "decode_tok_s": 56.28, "sha256_12": "6b8fa94bc693"},
+      "prose": {"prefill_tok_s": 558.23, "decode_tok_s": 37.14, "sha256_12": "2876ef1b54c0"}
+    },
+    "df2_spd": {
+      "note": "B70_PROF=1; zero prefill regression vs Wave-2K 2089.1 tok/s; decode reflects B70_PROF=1 overhead",
+      "P2048": {"prefill_tok_s": 2072.25, "prefill_ms": 988.30, "sha256_12": "72bbf20b2ce6"},
+      "math": {"prefill_tok_s": 1703.27, "decode_tok_s": 172.92, "sha256_12": "6b8fa94bc693"},
+      "code": {"prefill_tok_s": 1255.34, "decode_tok_s": 94.70, "sha256_12": "4eba0d386d7c"},
+      "prose": {"prefill_tok_s": 1547.99, "decode_tok_s": 61.88, "sha256_12": "9e90791bb033"}
+    },
+    "safety": {
+      "O_mode_0_1_0_2_0_x5_sha256_12": "14e42e803951",
+      "code64_sha256_12": "874876ba89b7",
+      "cli_17x23": "391 PASS"
+    }
+  },
+  "next_wave2m": {
+    "scouted_by": "Carbon Pro ab0f48e1",
+    "rank1_fa2_128_exact": "EsimdFa2Attn128ExactKernel, BK=32, 2 D-slices, sycl::exp match, 0 WG barriers, 8 KiB/WG private SLM, grf_size<128> -> projects 4-5.4x faster attn (P2048: 726 -> ~815-825 tok/s, P4096: 705 -> ~825-835 tok/s)",
+    "rank2_df2_ll_fast_drafter": "df2_ll fast speculative drafter (+0 kernels, 0-ULP emitted tokens, behind B70_MUSE_DF2_FAST_DRAFT) -> df2_draft 20.99->5.03 ms/st, df2_commit 26.32->1.76 ms (+10-12% on s3/s7/s15), plus 0-LOC B70_MUSE_DDTREE=1 test",
+    "rank3_simt_xmx_r1": "SimtXmx R=1 (MR=16) (df2_ll proved FP32-compute-bound at 6.29 TF; ExactPrefill cannot match GemvMRKernel 0-ULP)"
+  }
+}
