@@ -3,6 +3,7 @@
 // token selection for the target, its logits, or its sampler state.
 #include "muse_glimmer_dflash_host.hpp"
 #include "platform.hpp"
+#include "muse_glimmer_loader.hpp"
 #ifndef B70_MUSE_DDTREE_STANDALONE
 #include "xe2_q4k_muse_vnni_dpas.hpp"
 #endif
@@ -421,6 +422,7 @@ inline sycl::event launch_df2_local_topk(sycl::queue& q, const float* logits, in
 #include "muse_glimmer_df2_fast.hpp"
 #include "xe2_q4k_uniform.hpp"
 #include "tp_row_gather.hpp"
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -1140,12 +1142,29 @@ class Assistant : private History {
     // Loads card r's copy. Split rows go through the uniform kernel only, whose
     // rows do not depend on how many rows a matrix has.
     void load(DeviceContext& dev, Part& p, const GGUFFile& model, std::vector<uint8_t>& stage, int r,
-              uint32_t* invalid, [[maybe_unused]] bool vnni_repack) {
+              uint32_t* invalid, [[maybe_unused]] bool vnni_repack, FastLoader* loader = nullptr) {
         p.q = &dev.q;
         p.rank_id = r;
         auto matrix = [&](const std::string& name) {
             const auto& t = model.require(name + ".weight");
-            auto weight = dev.upload_weight(t, stage, t.file_ptr ? t.file_ptr : &model.file);
+            auto* mf = t.file_ptr ? t.file_ptr : &model.file;
+#ifndef B70_XE_LPG
+            if (loader && loader->active()) {
+                DevWeight w;
+                w.type = t.type;
+                w.K = static_cast<int>(t.ne[0]);
+                w.N = static_cast<int>(t.ne[1]);
+                w.n_experts = (t.n_dims >= 3 && t.ne[2] > 1) ? static_cast<int>(t.ne[2]) : 1;
+                w.row_bytes = ggml_row_bytes(t.type, t.ne[0]);
+                w.expert_bytes = w.row_bytes * static_cast<size_t>(w.N);
+                w.nbytes = t.nbytes;
+                w.ptr = dev.alloc_dev<uint8_t>(w.nbytes);
+                loader->upload_raw(w.ptr, t.host_ptr, t.nbytes, mf, true);
+                if (invalid && t.type == GGML_Q4_K) q4k_uniform::check(dev.q, w, invalid);
+                return w;
+            }
+#endif
+            auto weight = dev.upload_weight(t, stage, mf);
             if (invalid && t.type == GGML_Q4_K) q4k_uniform::check(dev.q, weight, invalid);
             return weight;
         };
@@ -1170,6 +1189,13 @@ class Assistant : private History {
                     w.row_bytes = bytes / size_t(count);
                     w.expert_bytes = w.nbytes = bytes; w.vnni_packed = true;
                     w.ptr = dev.alloc_dev<uint8_t>(bytes);
+                    if (loader && loader->active()) {
+                        loader->upload_q4k_vnni(w.ptr, src, count, w.K, raw_row, bytes / size_t(count),
+                                                pack, mf, release);
+                        ++vnni_matrices_;
+                        const_sm_matrices_ += !unit;
+                        return w;
+                    }
                     const int chunk = std::min(2048, count);
                     auto tiles = std::make_unique_for_overwrite<Tile[]>(size_t(chunk) * w.row_bytes / sizeof(Tile));
                     auto* packed = reinterpret_cast<uint8_t*>(tiles.get());
@@ -1190,6 +1216,24 @@ class Assistant : private History {
             }
 #endif
             AssistantWeight w;
+#ifndef B70_XE_LPG
+            if (loader && loader->active()) {
+                const bool whole = (start == 0 && size_t(count) == size_t(t.ne[1]));
+                const size_t row_bytes = ggml_row_bytes(t.type, t.ne[0]);
+                w.type = t.type;
+                w.K = static_cast<int>(t.ne[0]);
+                w.N = count;
+                w.n_experts = 1;
+                w.row_bytes = row_bytes;
+                w.expert_bytes = row_bytes * size_t(count);
+                w.nbytes = whole ? t.nbytes : w.expert_bytes;
+                w.ptr = dev.alloc_dev<uint8_t>(w.nbytes);
+                const uint8_t* src_rows = t.host_ptr + (whole ? 0 : size_t(start) * row_bytes);
+                loader->upload_raw(w.ptr, src_rows, w.nbytes, mf, release);
+                if (invalid && t.type == GGML_Q4_K) q4k_uniform::check(dev.q, w, invalid);
+                return w;
+            }
+#endif
             static_cast<DevWeight&>(w) = (start == 0 && size_t(count) == size_t(t.ne[1]))
                 ? dev.upload_weight(t, stage, mf)
                 : dev.upload_weight_row_slice(t, start, count, stage, mf);
@@ -1475,7 +1519,7 @@ class Assistant : private History {
 public:
     Assistant(DeviceContext& dev, const GGUFFile& model, std::vector<uint8_t>& stage, Scratch scratch,
               DevWeight embed, DevWeight head, bool head_vnni, bool uniform_target, int prefill,
-              bool vnni_repack = false)
+              bool vnni_repack = false, FastLoader* loader = nullptr)
         : tp_(1), parts_(1), queue_(dev.q), s_(scratch), prefill_(prefill) {
         validate(model);
         if (!queue_.is_in_order() || prefill < max_rows * kv_dim / 256 || prefill > ring)
@@ -1490,7 +1534,7 @@ public:
         p.embed = embed;
         p.head = head;
         p.head_vnni = head_vnni;
-        load(dev, p, model, stage, 0, invalid, vnni_repack);
+        load(dev, p, model, stage, 0, invalid, vnni_repack, loader);
         if (invalid && !p.head_vnni && p.head.type == GGML_Q4_K) q4k_uniform::check(dev.q, p.head, invalid);
         tapped_ = p.tapped;
         finish_load(&invalid, 1);
@@ -1500,7 +1544,8 @@ public:
 
     // Split across devs.size() cards. Requires the uniform kernel for every Q4_K weight.
     Assistant(std::vector<DeviceContext>& devs, const GGUFFile& model, std::vector<uint8_t>& stage,
-              const std::vector<Shard>& shards, TpRowGather& gather, int prefill, bool vnni_repack = false)
+              const std::vector<Shard>& shards, TpRowGather& gather, int prefill, bool vnni_repack = false,
+              const std::array<FastLoader*, 4>* loaders = nullptr)
         : tp_(int(devs.size())), parts_(devs.size()), gather_(&gather), devs_(&devs), queue_(devs[0].q),
           s_(shards.at(0).scratch), prefill_(prefill) {
         validate(model);
@@ -1527,7 +1572,7 @@ public:
             p.head_vnni = sh.head_vnni;
             p.head_start = sh.head_start;
             p.head_logits = sh.head_logits;
-            load(dev, p, model, stage, r, invalid[r], vnni_repack);
+            load(dev, p, model, stage, r, invalid[r], vnni_repack, loaders ? (*loaders)[size_t(r)] : nullptr);
             if (invalid[r] && !p.head_vnni && p.head.type == GGML_Q4_K) q4k_uniform::check(dev.q, p.head, invalid[r]);
         }
         q_cols_.emplace(tp_, qs);

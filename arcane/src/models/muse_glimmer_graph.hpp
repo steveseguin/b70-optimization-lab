@@ -29,12 +29,14 @@
 #include "muse_glimmer_kq_int8.hpp"
 #include "muse_glimmer_norm_fast.hpp"
 #include "muse_glimmer_q8p_int8.hpp"
+#include "muse_glimmer_loader.hpp"
 #include "muse_glimmer_vision.hpp"
 #endif
 #include "gemma4_swa_kv_ring.hpp"
 #include "gemma4_softcap_argmax.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1203,7 +1205,9 @@ class MuseGlimmerGraph final : public ModelGraph {
         }
     }
 
-    bool load_rank(const GGUFFile& file, int r, std::vector<uint8_t>& stage, [[maybe_unused]] size_t& spare) {
+    bool load_rank(const GGUFFile& file, int r, std::vector<uint8_t>& stage, [[maybe_unused]] size_t& spare,
+                   [[maybe_unused]] muse::FastLoader* loader = nullptr,
+                   [[maybe_unused]] double* q8p_s = nullptr, [[maybe_unused]] double* repack_s = nullptr) {
         auto& d = devs_[r];
         auto& a = ranks_[r];
         const auto& h = a.layout.heads;
@@ -1242,6 +1246,12 @@ class MuseGlimmerGraph final : public ModelGraph {
                     w.row_bytes = bytes / size_t(count);
                     w.expert_bytes = w.nbytes = bytes; w.vnni_packed = true;
                     w.ptr = d.alloc_dev<uint8_t>(bytes);
+                    if (loader && loader->active()) {
+                        loader->upload_q4k_vnni(w.ptr, src, count, w.K, raw_row, bytes / size_t(count),
+                                                q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni, mf, release);
+                        ++vnni_matrices_;
+                        return w;
+                    }
                     const int chunk = std::min(2048, count); // Both bounds and the tail are whole tiles.
                     auto tiles = std::make_unique_for_overwrite<Tile[]>(size_t(chunk) * w.row_bytes / sizeof(Tile));
                     auto* packed = reinterpret_cast<uint8_t*>(tiles.get());
@@ -1266,6 +1276,20 @@ class MuseGlimmerGraph final : public ModelGraph {
             }
 #endif
             MuseWeight w;
+#ifndef B70_XE_LPG
+            if (loader && loader->active()) {
+                const size_t row_bytes = ggml_row_bytes(t.type, t.ne[0]);
+                w.type = t.type; w.K = int(t.ne[0]); w.N = count; w.n_experts = 1;
+                w.row_bytes = row_bytes;
+                w.expert_bytes = row_bytes * size_t(count);
+                w.nbytes = w.expert_bytes;
+                w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
+                const uint8_t* src_rows = t.host_ptr + size_t(start) * row_bytes;
+                loader->upload_raw(w.ptr, src_rows, w.nbytes, mf, release);
+                if (invalid && w.type == GGML_Q4_K) q4k_uniform::check(d.q, w, invalid);
+                return w;
+            }
+#endif
             static_cast<DevWeight&>(w) = d.upload_weight_row_slice(t, start, count, stage, release ? mf : nullptr);
             if (invalid && w.type == GGML_Q4_K) q4k_uniform::check(d.q, w, invalid);
             return w;
@@ -1315,8 +1339,15 @@ class MuseGlimmerGraph final : public ModelGraph {
                 w.kq_xmx = true;
                 w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
                 auto* mf = t.file_ptr ? t.file_ptr : &file.file;
-                muse::q8p::upload(d.q, t.host_ptr + size_t(start) * w.row_bytes, w.ptr, w.N, w.K, stage,
-                                  [&](const uint8_t* raw, size_t bytes) { if (release) mf->release_pages(raw, bytes); });
+                const double tq0 = b70::now_s();
+                const uint8_t* qraw = t.host_ptr + size_t(start) * w.row_bytes;
+                if (loader && loader->active()) {
+                    loader->upload_q8p(w.ptr, qraw, w.N, w.K, mf, release);
+                } else {
+                    muse::q8p::upload(d.q, qraw, w.ptr, w.N, w.K, stage,
+                                      [&](const uint8_t* raw, size_t bytes) { if (release) mf->release_pages(raw, bytes); });
+                }
+                if (q8p_s) *q8p_s += b70::now_s() - tq0;
                 ++q8p_matrices_;
                 all_q4k = false;
                 return w;
@@ -1399,7 +1430,11 @@ class MuseGlimmerGraph final : public ModelGraph {
         uint32_t bad = 1;
         if (invalid) d.q.memcpy(&bad, invalid, sizeof(bad)).wait_and_throw();
 #ifndef B70_XE_LPG
-        if (kq_xmx_on_) repack_kq(r);
+        if (kq_xmx_on_) {
+            const double tr0 = b70::now_s();
+            repack_kq(r);
+            if (repack_s) *repack_s += b70::now_s() - tr0;
+        }
 #endif
         auto scratch = [&](int width) { return d.alloc_dev<float>(size_t(muse::kPrefill) * width); };
         a.x = scratch(cfg_.n_embd);
@@ -1510,9 +1545,28 @@ public:
         if (tp_megatron_) {
             for (int r = 0; r < tp_; ++r) spare[r] -= megatron_rank_bytes(r, file);
         }
-        std::vector<uint8_t> stage(16u << 20);
-        uniform_q4k_ = true;
-        for (int r = 0; r < tp_; ++r) uniform_q4k_ &= load_rank(file, r, stage, spare[r]);
+        const double t_load0 = b70::now_s();
+        double q8p_s = 0.0, repack_s = 0.0, target_wall_s = 0.0, draft_s = 0.0, total_s = 0.0;
+        bool fast_load_active = false;
+        std::array<muse::FastLoader*, 4> fast_arr{nullptr, nullptr, nullptr, nullptr};
+        {
+            std::vector<uint8_t> stage(16u << 20);
+#ifndef B70_XE_LPG
+            std::array<std::unique_ptr<muse::FastLoader>, 4> fast_loaders;
+            for (int r = 0; r < tp_; ++r) {
+                auto fl = std::make_unique<muse::FastLoader>(devs_[r].q);
+                if (fl->active()) {
+                    fast_arr[size_t(r)] = fl.get();
+                    fast_load_active = true;
+                    fast_loaders[size_t(r)] = std::move(fl);
+                }
+            }
+#endif
+            const double t_target0 = b70::now_s();
+            uniform_q4k_ = true;
+            for (int r = 0; r < tp_; ++r)
+                uniform_q4k_ &= load_rank(file, r, stage, spare[r], fast_arr[size_t(r)], &q8p_s, &repack_s);
+            target_wall_s = b70::now_s() - t_target0;
         if (tp_megatron_) {
             bool all_ok = true;
             for (int r = 0; r < tp_; ++r)
@@ -1640,6 +1694,7 @@ public:
             if (vision_->device_bytes() != vision_reserve_)
                 throw std::logic_error("Muse: vision preflight reservation mismatch");
         }
+        const double t_draft0 = b70::now_s();
         if (draft) {
             // The assistant reuses each card's projection scratch. Its longest
             // injection has kPrefill rows. Self-attention uses at most max_rows.
@@ -1668,7 +1723,7 @@ public:
                 }
                 try {
                     assistant_ = std::make_unique<muse::df2::Assistant>(devs_, *draft, stage, shards, *gather_,
-                                                                        muse::kPrefill, vnni_repack_);
+                                                                        muse::kPrefill, vnni_repack_, &fast_arr);
                 } catch (const muse::df2::NonUniformSplit&) {
                     for (int r = 0; r < tp_; ++r) {
                         auto& d = devs_[r];
@@ -1692,7 +1747,7 @@ public:
                 }
                 assistant_ = std::make_unique<muse::df2::Assistant>(
                     devs_[0], *draft, stage, shards[0].scratch, ranks_[0].embedding, head_, head_.vnni_packed,
-                    env_flag("B70_MUSE_UNIFORM_Q4K", true) && !draft_split, muse::kPrefill, vnni_repack_);
+                    env_flag("B70_MUSE_UNIFORM_Q4K", true) && !draft_split, muse::kPrefill, vnni_repack_, fast_arr[0]);
             }
             if (host_embed_)
                 assistant_->set_host_embed([this](sycl::queue& q, const int32_t* ids, float* x, int rows) { lookup_host_embed(q, ids, x, rows); });
@@ -1733,6 +1788,16 @@ public:
 #endif
             for (auto& d : devs_) d.q.wait_and_throw();
         }
+            draft_s = draft ? (b70::now_s() - t_draft0) : 0.0;
+#ifndef B70_XE_LPG
+            for (int r = 0; r < tp_; ++r) if (fast_loaders[size_t(r)]) fast_loaders[size_t(r)]->drain();
+#endif
+            for (auto& d : devs_) d.q.wait_and_throw();
+            total_s = b70::now_s() - t_load0;
+        }   // FastLoader scope ends here: DMA drained, pinned buffers freed, pool threads joined.
+        const double target_raw_s = std::max(0.0, target_wall_s - q8p_s - repack_s);
+        std::fprintf(stderr, "[Muse] load phases: target_raw=%.3fs target_q8p=%.3fs repack_kq=%.3fs draft=%.3fs total=%.3fs (fast_load=%s)\n",
+                     target_raw_s, q8p_s, repack_s, draft_s, total_s, fast_load_active ? "on" : "off");
         if (gather_) gather_->init(devs_, muse::kPrefill, max_gather_shard(), cfg_.n_ff);
         init_host_cache();
     }

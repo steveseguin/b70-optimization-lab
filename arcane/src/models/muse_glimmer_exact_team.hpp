@@ -10,6 +10,8 @@
 // wider inputs whose matrices all have N%32==0, with KC=64 (Q5_K, Q6_K, and Q8_0_P above 256 rows) or KC=128 (Q8_0_P up to 256
 // rows); and a wide single-column MT=2 team for wide N%16 inputs. A row has the same bits with each.
 //
+// Wave-2R (B70_MUSE_EXACT_TEAM_V2): Q5_K and Q6_K take Shape B in bands of 256 rows, WM=8 for a band of at most 128 rows (launch_bands).
+//
 // MUSE_2L_SWEEP variants (Shape A = MT4/NT1/WM8/WN2, Shape B PAIR = MT2/NT2/WM16/WN1):
 //   1: A KC64 L2-cached       2: A KC128 L2-cached       3: A KC256 L2-cached
 //   4: B KC64 L2-cached       5: B KC128 L2-cached       6: B KC256 L2-cached
@@ -29,6 +31,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -505,7 +509,7 @@ struct ExactTeamKernel {
 template <uint32_t WT, int MT, int NT, int WM, int WN, int KC, bool PastL2 = false>
 inline void submit_team(sycl::queue& q, const ExactTeamArgs& a, sycl::event* ev) {
     using Kr = ExactTeamKernel<WT, MT, NT, WM, WN, KC, PastL2>;
-    const int groups_m = (a.Mpad + Kr::ROWS - 1) / Kr::ROWS;
+    const int groups_m = (a.M + Kr::ROWS - 1) / Kr::ROWS;   // of a band, Mpad is only the stride
     const sycl::event e = q.parallel_for(sycl::nd_range<2>({size_t(team_width(a) / Kr::COLS), size_t(groups_m) * Kr::WG},
                                                            {1, size_t(Kr::WG)}), Kr{a});
     if (ev) *ev = e;
@@ -538,6 +542,35 @@ inline bool launch_shape_b(sycl::queue& q, int type, const ExactTeamArgs& a, syc
     return launch_kq_shape<2, 2, 16, 1, KC, PastL2>(q, type, a, ev);
 }
 
+// Shape B in bands of 256 rows, one launch each, so that the planes of a band stay in L2 while its columns pass; a band of at most 128
+// rows takes teams of 8, because half of a team of 16 would have no rows. The planes and sx keep the stride of the whole Mpad.
+// *ev is the last band. Q8_0_P gains nothing from it and keeps its shapes.
+// B70_MUSE_EXACT_TEAM_V2: 1 (default) these bands, 0 the one launch of Wave-2L. The bits are the same.
+inline bool team_v2() {
+    static const bool on = [] {
+        const char* const v = std::getenv("B70_MUSE_EXACT_TEAM_V2");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+template <uint32_t WT, int KC>
+inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, sycl::event* ev) {
+    if (a.Mpad % 16 != 0 || !all_n32(a)) return false;
+    for (int m0 = 0; m0 < a.M; m0 += 256) {
+        ExactTeamArgs b = a;
+        b.M = std::min(256, a.M - m0);
+        b.P = a.P + size_t(m0) * a.K;
+        if (a.sx) b.sx = a.sx + m0;
+        if (a.y0) b.y0 = a.y0 + size_t(m0) * a.n0;
+        if (a.y1) b.y1 = a.y1 + size_t(m0) * a.n1;
+        if (a.y2) b.y2 = a.y2 + size_t(m0) * a.n2;
+        if (a.y3) b.y3 = a.y3 + size_t(m0) * a.n3;
+        if (b.M <= 128) submit_team<WT, 2, 2, 8, 1, KC>(q, b, ev);
+        else submit_team<WT, 2, 2, 16, 1, KC>(q, b, ev);
+    }
+    return true;
+}
+
 #endif // !B70_XE_LPG && !B70_SHARED_HOST_ONLY
 
 // ev: the event of the launch, for the caller's profile. False: nothing was submitted.
@@ -548,7 +581,10 @@ inline bool launch_shape_b(sycl::queue& q, int type, const ExactTeamArgs& a, syc
     const int width = team_width(a);
     if (variant == 0) {
         if (width <= 512) return launch_kq_shape<2, 1, 4, 1, 128>(q, type, a, ev);
-        if (all_n32(a)) return launch_shape_b<64>(q, type, a, ev);
+        if (all_n32(a)) {
+            if (!team_v2()) return launch_shape_b<64>(q, type, a, ev);
+            return type == GGML_Q5_K ? launch_bands<GGML_Q5_K, 64>(q, a, ev) : launch_bands<GGML_Q6_K, 64>(q, a, ev);
+        }
         return launch_kq_shape<2, 1, 16, 1, 128>(q, type, a, ev);
     }
 #ifdef MUSE_2L_SWEEP

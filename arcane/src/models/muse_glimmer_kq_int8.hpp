@@ -321,16 +321,19 @@ struct Q5 {
     }
 };
 
-#ifndef B70_MUSE_KQ_NO_EXACT
 // ---------------------------------------------------------------------------------------------------------------------
 // GemvMRKernel on tiles, bit for bit. There each of the 16 lanes of a sub-group keeps one sum per row over its own four-K
 // pieces of every block, and the 16 sums are added up as a halving tree. No operation crosses the lanes before that, so here
 // a thread takes R lanes of all 16 rows of a tile: every load is whole cache lines, and 16 / R threads per tile keep the
 // narrow matrices busy. SLM holds the lanes for the tree.
+//
+// Neither flag touches the arithmetic. PastL2: the tiles stream through L1 past L2. X2D: one 2D block load fetches the MR rows of a
+// piece of x in place of MR loads; x must be 64-byte aligned.
 // ---------------------------------------------------------------------------------------------------------------------
-template <class Q, int MR, int R>
+template <class Q, int MR, int R, bool PastL2 = false, bool X2D = false>
 struct SimtXmxKernel : Props {
-    static_assert(MR >= 1 && MR <= kExactRows && (R == 2 || R == 4 || R == 8) && MR * R <= 32);
+    static_assert(MR >= 1 && MR <= kExactRows && (R == 1 || R == 2 || R == 4 || R == 8) && MR * R <= 32);
+    static constexpr int L1C = PastL2 ? kPastL2 : 0;
     static constexpr int LT = 16 / R, kLocal = LT;
     static constexpr uint32_t kSlm = MR * 1024u;
     using V = es::simd<float, 16>;
@@ -338,8 +341,15 @@ struct SimtXmxKernel : Props {
     Args a;
 
     ESIMD_INLINE void load_x(int k, X4 (&x)[MR]) const SYCL_ESIMD_FUNCTION {
-        #pragma unroll
-        for (int m = 0; m < MR; ++m) x[m] = es::block_load<float, 4 * R>(a.X + size_t(m) * a.K + k);
+        if constexpr (X2D && R <= 4) {
+            const unsigned width = unsigned(a.K) * 4u - 1u;
+            auto v = esx::lsc_load_2d<float, 4 * R, MR, 1, false, false>(a.X, width, unsigned(MR) - 1u, width, k, 0);
+            #pragma unroll
+            for (int m = 0; m < MR; ++m) x[m] = v.template select<4 * R, 1>(m * 4 * R);
+        } else {
+            #pragma unroll
+            for (int m = 0; m < MR; ++m) x[m] = es::block_load<float, 4 * R>(a.X + size_t(m) * a.K + k);
+        }
     }
     // Four codes per row -> FP32, and their dot product with x[4 i ..] in the order of the scalar kernel.
     template <class T>
@@ -362,8 +372,8 @@ struct SimtXmxKernel : Props {
         const int grp = l0 >> 3, l8 = l0 & 7;
         X4 xl[MR], xh[MR];
         if constexpr (Q::TYPE == GGML_Q5_K) {
-            const es::simd<uint32_t, 64> hdr = words<64>(t);
-            es::simd<uint32_t, R * 16> qh = words<R * 16>(t + (4 + l8) * 16);
+            const es::simd<uint32_t, 64> hdr = words<64, L1C>(t);
+            es::simd<uint32_t, R * 16> qh = words<R * 16, L1C>(t + (4 + l8) * 16);
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 const int g = p * 2 + grp, k = k0 + g * 64 + l8 * 4;
@@ -371,7 +381,7 @@ struct SimtXmxKernel : Props {
                 dp::decode_k45_scales_16(hdr, g, d1, m1, d2, m2);
                 m1 = -m1;
                 m2 = -m2;
-                es::simd<uint32_t, R * 16> ql = words<R * 16>(t + (12 + p * 16 + l0) * 16);
+                es::simd<uint32_t, R * 16> ql = words<R * 16, L1C>(t + (12 + p * 16 + l0) * 16);
                 load_x(k, xl);
                 load_x(k + 32, xh);
                 #pragma unroll
@@ -395,13 +405,13 @@ struct SimtXmxKernel : Props {
                 }
             }
         } else {
-            const V d = Q::d(t);
+            const V d = Q::template d<L1C>(t);
             #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int k = k0 + half * 128 + l0 * 4;   // 32 K per eight lanes
-                es::simd<uint32_t, R * 16> ql = words<R * 16>(t + (half * 16 + l0) * 16);
-                es::simd<uint32_t, R * 16> qh = words<R * 16>(t + (32 + half * 8 + l8) * 16);
-                es::simd<uint32_t, 32> sc = words<32>(t + (48 + half * 2) * 16);
+                es::simd<uint32_t, R * 16> ql = words<R * 16, L1C>(t + (half * 16 + l0) * 16);
+                es::simd<uint32_t, R * 16> qh = words<R * 16, L1C>(t + (32 + half * 8 + l8) * 16);
+                es::simd<uint32_t, 32> sc = words<32, L1C>(t + (48 + half * 2) * 16);
                 auto sb = sc.template bit_cast_view<int8_t>();
                 load_x(k, xl);
                 load_x(k + 64, xh);
@@ -468,6 +478,8 @@ struct SimtXmxKernel : Props {
 };
 template <int M, int R = 4> using SimtXmxQ5K = SimtXmxKernel<Q5, M, R>;
 template <int M, int R = 4> using SimtXmxQ6K = SimtXmxKernel<Q6, M, R>;
+
+#ifndef B70_MUSE_KQ_NO_EXACT
 
 // ---------------------------------------------------------------------------------------------------------------------
 // XmxExactGemmKernel on tiles, bit for bit: x as two BF16 planes (launch_xmx_split_x<2>), exact BF16 codes, FP32 scale and
@@ -1277,7 +1289,6 @@ inline void with_format(uint32_t type, F&& f) {
     else f(Q6{});
 }
 
-#ifndef B70_MUSE_KQ_NO_EXACT
 template <class Kr>
 inline void submit_exact(sycl::queue& q, const Args& a, int width) {
     prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(width / 16) * Kr::kLocal, Kr::kLocal), Kr{{}, a}));
@@ -1285,17 +1296,59 @@ inline void submit_exact(sycl::queue& q, const Args& a, int width) {
 // Lanes per thread. A row has the same bits with each; the narrow matrices need the threads.
 inline constexpr int exact_lanes(int width, int MR) noexcept { return MR > 8 ? 2 : width >= 16384 && MR <= 4 ? 8 : 4; }
 
+// B70_MUSE_SIMTXMX_FAST (default 1): the configurations below, which won every shape they are for on cold DRAM
+// (test_muse_2r_simtxmx_gpu.cpp). 0: exact_lanes() with neither PastL2 nor X2D. The bits are the same.
+inline bool simtxmx_fast() {
+    static const bool on = [] {
+        const char* const v = std::getenv("B70_MUSE_SIMTXMX_FAST");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+struct ExactPick {
+    int R;
+    bool past_l2, x2d;
+};
+// PastL2 is for Q5_K only: past L2, Q6_K takes about twice the time at up to 8 rows. R = 1 is faster than R = 2 for Q6_K at 16 rows too,
+// but gives a few NaN results the other sign when the inputs hold both Inf and NaN.
+inline constexpr ExactPick exact_pick(uint32_t type, int width, int MR) noexcept {
+    const bool wide = width >= 16384;
+    const ExactPick before{exact_lanes(width, MR), false, false};
+    if (MR > 8) return {type == GGML_Q5_K ? 1 : 2, false, true};
+    if (type == GGML_Q5_K) {
+        if (MR <= 4) return wide && MR <= 2 ? before : ExactPick{4, true, false};
+        return wide && MR >= 7 ? ExactPick{2, false, true} : before;
+    }
+    if (wide) return before;
+    return MR == 8 ? ExactPick{4, false, true} : before;
+}
+// a.M == MR rows. force_lanes: that many lanes in the configuration before Wave-2R.
+template <class Q, int MR>
+inline void submit_exact_rows(sycl::queue& q, const Args& a, int width, int force_lanes, bool fast) {
+    const ExactPick p = fast && !force_lanes ? exact_pick(Q::TYPE, width, MR)
+                                             : ExactPick{force_lanes ? force_lanes : exact_lanes(width, MR), false, false};
+    if constexpr (MR > 8) {
+        if (p.x2d) return submit_exact<SimtXmxKernel<Q, MR, Q::TYPE == GGML_Q5_K ? 1 : 2, false, true>>(q, a, width);
+    } else if constexpr (MR > 4) {
+        if constexpr (Q::TYPE == GGML_Q5_K && MR >= 7)
+            if (p.x2d) return submit_exact<SimtXmxKernel<Q, MR, 2, false, true>>(q, a, width);
+        if constexpr (Q::TYPE == GGML_Q6_K && MR == 8)
+            if (p.x2d) return submit_exact<SimtXmxKernel<Q, MR, 4, false, true>>(q, a, width);
+    } else {
+        if constexpr (Q::TYPE == GGML_Q5_K)
+            if (p.past_l2) return submit_exact<SimtXmxKernel<Q, MR, 4, true, false>>(q, a, width);
+        if (p.R == 8) return submit_exact<SimtXmxKernel<Q, MR, 8>>(q, a, width);
+    }
+    if constexpr (MR <= 8)
+        if (p.R >= 4) return submit_exact<SimtXmxKernel<Q, MR, 4>>(q, a, width);
+    submit_exact<SimtXmxKernel<Q, MR, 2>>(q, a, width);
+}
+
+#ifndef B70_MUSE_KQ_NO_EXACT
 template <class Q>
 inline void exact_rows(sycl::queue& q, const Args& a, int width, int rows, int force_lanes = 0) {
-    const auto go = [&](auto mr) {
-        constexpr int MR = decltype(mr)::value;
-        const int R = force_lanes ? force_lanes : exact_lanes(width, MR);
-        if constexpr (MR <= 4)
-            if (R == 8) return submit_exact<SimtXmxKernel<Q, MR, 8>>(q, a, width);
-        if constexpr (MR <= 8)
-            if (R >= 4) return submit_exact<SimtXmxKernel<Q, MR, 4>>(q, a, width);
-        submit_exact<SimtXmxKernel<Q, MR, 2>>(q, a, width);
-    };
+    const bool fast = simtxmx_fast();
+    const auto go = [&](auto mr) { submit_exact_rows<Q, decltype(mr)::value>(q, a, width, force_lanes, fast); };
     if (rows == 16) go(std::integral_constant<int, 16>{});
     else with_rows_1to8(rows, go);
 }

@@ -938,7 +938,11 @@ int main(int argc, char** argv) {
 #endif
 
         const auto bcells = bench_cells();
+#ifdef MUSE_2L_SWEEP
+        const int bms[] = {64, 128, 160, 256, 300, 384, 512};
+#else
         const int bms[] = {128, 256, 512};
+#endif
         const uint32_t bseed = 0xbeef77u;
         for (const auto& bc : bcells) {
             for (int M : bms) {
@@ -1018,6 +1022,34 @@ int main(int argc, char** argv) {
 #endif
                 };
 
+#ifdef MUSE_2L_SWEEP
+                // ABBA of the variants against variant 0 (4 is the one launch before Wave-2R), L2 flushed before each launch, and the bits of each against variant 0.
+                if (!bc.mixed_qkv) {
+                    const size_t nf = size_t(M) * bc.ns[0];
+                    launch_of(q, bc.type, ta, 0);
+                    q.wait();
+                    const auto want0 = y0.get(nf);
+                    std::vector<int> vs{0};
+                    for (int v : {4, 5, 10, 11}) {
+                        y0.fill_bytes(0x7e);
+                        if (!launch_of(q, bc.type, ta, v)) continue;
+                        q.wait();
+                        const auto got = y0.get(nf);
+                        check(std::memcmp(got.data(), want0.data(), nf * 4) == 0, "sweep bits " + bc.key + " M=" + std::to_string(M) + " v=" + std::to_string(v));
+                        vs.push_back(v);
+                    }
+                    std::vector<std::vector<double>> ts(vs.size());
+                    const auto one = [&](size_t i) { ts[i].push_back(time_flush_launch(q, flush_buf.p, ftag, [&] { launch_of(q, bc.type, ta, vs[i]); })); };
+                    for (int r = 0; r < rounds; ++r) {
+                        for (size_t i = 0; i < vs.size(); ++i) one(i);
+                        for (size_t i = vs.size(); i-- > 0;) one(i);
+                    }
+                    for (auto& t : ts) std::sort(t.begin(), t.end());
+                    std::printf("SWEEP %-9s M=%3d v0 %8.1f us |", bc.key.c_str(), M, ts[0][ts[0].size() / 2]);
+                    for (size_t i = 1; i < vs.size(); ++i) std::printf(" v%d x%.3f", vs[i], ts[0][ts[0].size() / 2] / ts[i][ts[i].size() / 2]);
+                    std::printf("\n");
+                }
+#endif
                 double t_base = 1e18, t_team = 1e18;
                 (void)run_base;
 #ifdef MUSE_2L_GEN_REF

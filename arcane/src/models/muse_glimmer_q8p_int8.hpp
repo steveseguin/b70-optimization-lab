@@ -16,6 +16,7 @@
 // rounded rows [M, K] with one scale per row and 256 K, the negated odd 32-K blocks and the bias. So the launches of a layer on
 // one x share one QuantKernel, whatever the types of its matrices (B70_MUSE_Q8P_XMX, test_muse_2d_q8p_int8_gpu.cpp).
 #include "muse_glimmer_kq_int8.hpp"
+#include "muse_glimmer_loader.hpp"
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
 #include <numeric>
@@ -44,6 +45,14 @@ inline void split_rows(const uint8_t* raw, size_t rows, int K, uint8_t* codes, u
         std::memcpy(scales + b * 2, raw + b * 34, 2);
         std::memcpy(codes + b * 32, raw + b * 34 + 2, 32);
     }
+}
+
+// Byte-identical fast/parallel planar split helpers (used by FastLoader and available for host callers).
+inline void split_rows_vec(const uint8_t* raw, size_t rows, int K, uint8_t* codes, uint8_t* scales) noexcept {
+    muse::split_rows_fast(raw, rows, K, codes, scales);
+}
+inline void split_rows_par(CpuWorkerPool& pool, const uint8_t* raw, size_t rows, int K, uint8_t* codes, uint8_t* scales) {
+    muse::split_rows_parallel(pool, raw, rows, K, codes, scales);
 }
 
 // Raw rows on the host -> planar matrix on the card, as many rows at a time as `stage` holds. done(first raw byte, bytes): these
