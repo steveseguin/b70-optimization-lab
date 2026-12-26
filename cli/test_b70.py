@@ -4423,15 +4423,20 @@ class TestLfm2VlVision(unittest.TestCase):
 
 
 class TestArcaneV21Catalog(unittest.TestCase):
-    """Wave-27E: v2.5 runtime release pin, muse-glimmer capability gate, and DeepSeek-V4.1-Flash-1214 entries."""
+    """Wave-38: v2.6 runtime release pin, muse-glimmer capability gate, and DeepSeek-V4.1-Flash-1214 entries."""
 
     def test_v21_release_and_dsv41_1214_entries(self):
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.5-universal")
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.6-universal")
         self.assertEqual(
             catalog.B70_RUNTIME_RELEASE["asset_sha256"],
-            "2b49a33c7145a021a89a16f7620e238e44fecc9b9a3ed6c65630cf4ddcc33c63",
+            "832bcbda7534aeea77d2e48688bd3759a70ae9b2e4a0a63792da591b5a972723",
         )
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 78199543)
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 87585748)
+        v26_caps = catalog.ARCANE_ARCHIVE_CAPS[
+            ("arcane-v2.6-universal", "832bcbda7534aeea77d2e48688bd3759a70ae9b2e4a0a63792da591b5a972723")
+        ]
+        self.assertIn("muse-glimmer", v26_caps)
+        self.assertIn("deepseek41", v26_caps)
         v25_caps = catalog.ARCANE_ARCHIVE_CAPS[
             ("arcane-v2.5-universal", "2b49a33c7145a021a89a16f7620e238e44fecc9b9a3ed6c65630cf4ddcc33c63")
         ]

@@ -20,22 +20,22 @@ from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v2.5-universal",
-    "version": "v2.5-universal",
-    "asset_name": "arcane-v2.5-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v2.6-universal",
+    "version": "v2.6-universal",
+    "asset_name": "arcane-v2.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.5-universal/arcane-v2.5-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v2.6-universal/arcane-v2.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "2b49a33c7145a021a89a16f7620e238e44fecc9b9a3ed6c65630cf4ddcc33c63",
-    "asset_bytes": 78199543,
+    "asset_sha256": "832bcbda7534aeea77d2e48688bd3759a70ae9b2e4a0a63792da591b5a972723",
+    "asset_bytes": 87585748,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.5-universal/manifest.json"
+        "arcane-v2.6-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.5-universal/SHA256SUMS.txt"
+        "arcane-v2.6-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -56,6 +56,9 @@ ARCANE_ARCHIVE_CAPS = {
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
     # Wave-27E (30f809ca6b), arcane-v2.5-universal.
     ("arcane-v2.5-universal", "2b49a33c7145a021a89a16f7620e238e44fecc9b9a3ed6c65630cf4ddcc33c63"):
+        {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
+    # Wave-38 (b9cb55b998), arcane-v2.6-universal.
+    ("arcane-v2.6-universal", "832bcbda7534aeea77d2e48688bd3759a70ae9b2e4a0a63792da591b5a972723"):
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
 }
 

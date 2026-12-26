@@ -1,0 +1,183 @@
+{
+  "wave": "Wave-38",
+  "version": "v2.6-universal",
+  "timestamp_utc": "2026-12-26T23:32:24Z",
+  "status": "passed",
+  "release_state": "staged locally for arcane-v2.6-universal release; not yet published on GitHub (gh release create pending)",
+  "model_stamp": "models: opus=W38 kimi=W38 astra=W38 carbon=W38",
+  "total_new_gpu_faults": 0,
+  "tag": "arcane-v2.6-universal",
+  "commit": "b9cb55b998",
+  "commit_full": "b9cb55b998e27f9c65ec0451b4b6707345ec188e",
+  "asset": {
+    "name": "arcane-v2.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "bytes": 87585748,
+    "size_display": "84 MiB",
+    "sha256": "832bcbda7534aeea77d2e48688bd3759a70ae9b2e4a0a63792da591b5a972723"
+  },
+  "manifest": {
+    "bytes": 6934,
+    "size_display": "6.8K",
+    "sha256": "4871515a1f89441007e1e45b18c298f352086cde461d4df2210260bf42b2adc4"
+  },
+  "sha256sums_txt": {
+    "bytes": 201,
+    "check_output": "arcane-v2.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz: OK, manifest.json: OK"
+  },
+  "binaries": {
+    "arcane": {
+      "path": "bin/arcane",
+      "bytes": 267508272,
+      "size_display": "256 MiB",
+      "sha256": "08eebe1050426c7731fa83a27f4ee74d4cf859096a6067a95d1188a696f17fec",
+      "zeinfo": {
+        "images": 64,
+        "kernels": 5960,
+        "spills": 6,
+        "private_kernels": 21,
+        "thread_buffer_kernels": 33,
+        "new_or_changed": []
+      }
+    },
+    "arcane_tokenizer": {
+      "bytes": 353376,
+      "sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24"
+    },
+    "universal_server_py": {
+      "bytes": 546204,
+      "sha256": "44e00bfa30c3a56bfa8f2c037731c074fba52bdea8952120133aac38e8714016"
+    },
+    "tts_helper_server_py": {
+      "bytes": 95558,
+      "sha256": "883cf12d02538a8355fe37cfb1cdb096458368324f8bb879aaf9c2b9ac34536e"
+    },
+    "audio_helper_server_py": {
+      "bytes": 38569,
+      "sha256": "bcb0eddcf8a8c5bded2e3716036415490b6aeaa5059f5d627543e07fa0819b04"
+    }
+  },
+  "zero_oneapi_verification": {
+    "unpacked_inner_sha256sum_c": "OK (22/22 entries OK, including bin/arcane, manifest.json, serve/universal_server.py)",
+    "help_env_i_command": "env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH=<dir>/lib ./bin/arcane --help",
+    "help_env_i_ok": true,
+    "ZERO_ONEAPI_LDD_CLEAN": 1,
+    "oneapi_ldd_dep_count": 0,
+    "sycl_runtime": "bundled (zero Intel oneAPI install required)"
+  },
+  "live_v26_verification": {
+    "engine_sha256_prefix": "08eebe105042",
+    "engine_sha256": "08eebe1050426c7731fa83a27f4ee74d4cf859096a6067a95d1188a696f17fec",
+    "hardware": "6x Intel Arc Pro B70 (EP=6)",
+    "V26_NEW_GPU_FAULTS": 0,
+    "p1_fix_commit": "b9cb55b998",
+    "p1_fix_summary": "Astra xhigh cumulative sweep (W35..W38) P1: cancelled dirty cone slot resets cleanly on WR miss without aborting sibling requests",
+    "p1_repro": {
+      "result_line": "V26_P1_REPRO_PASS rc=0 stderr_issues=0",
+      "rc": 0,
+      "stderr_issues": 0,
+      "wrok_line": "@@WROK 0 0 0.15",
+      "wrok_ms": 0.15,
+      "wtok_line": "@@WTOK 223 18636 95.96",
+      "sibling_slot_intact": true
+    },
+    "slots1_parity_vs_w37": {
+      "ok": true,
+      "kv": "f16",
+      "mode_flags": "Balanced rollback (lossy Balanced mode) vs W37 default-0 and Lossless vs W37",
+      "spec": 5,
+      "bal_rb_0ulp": "4/4",
+      "bal_def_banner": 1,
+      "lossless_0ulp": "4/4",
+      "mem_tight_notes": 0,
+      "elapsed_s": 285.78,
+      "total_new_gpu_faults": 0
+    }
+  },
+  "dsv41_wave35_to_38_wide_and_longctx": {
+    "model": "DeepSeek-V4.1-Flash-1214",
+    "weights": "UD-IQ2_XXS + engram-MXFP8 + dspark-Q8_0",
+    "hardware": "6x B70 EP=6",
+    "s128_wide_serving_lossy_fp4_kv": {
+      "precision_label": "lossy FP4 KV (Balanced lossy mode)",
+      "lossless": false,
+      "w35_s128_fp4_ctx4096_tok_s": 1205.35,
+      "w35_s128_fp4_ctx4096_vs_w34_s64_pct": 24.15,
+      "w35_s128_fp4_ctx16384_2m_resident_tok_s": 1206.82,
+      "w35_s128_indep_fp4_tok_s": 1246.12,
+      "w38_s128_indep_fp4_control_tok_s": 1248.56,
+      "w38_s128_indep_fp4_control_W128_med_ms": 102.518,
+      "w38_vs_w37_control_ratio": 0.9998,
+      "headline_range_tok_s": "1,205-1,248.6 tok/s"
+    },
+    "opt_in_kv_fp4_longctx_lossy_fp4_kv": {
+      "kv_bytes_per_token": 890,
+      "kv_size_reduction": "3.60x",
+      "precision_label": "lossy FP4 KV (opt-in, Balanced lossy mode, spec=0, never lossless)",
+      "lossless": false,
+      "probes": {
+        "256K": {"ctx": 262144, "min_free_gib": 4.954, "pf_tps": 3030.3, "decode_tok_s": 29.19, "needle_pass": true, "prompt_tokens_fed": 65584},
+        "512K": {"ctx": 524288, "min_free_gib": 4.885, "pf_tps": 2958.56, "decode_tok_s": 25.98, "needle_pass": true, "prompt_tokens_fed": 32816},
+        "1M": {"ctx": 1048576, "min_free_gib": 4.711, "pf_tps": 2765.62, "decode_tok_s": 30.02, "needle_pass": true, "prompt_tokens_fed": 16432}
+      }
+    },
+    "issue_641_wide_causal_cone_and_wr_wc": {
+      "wide_cone_ll_speedup_x": 1.7067,
+      "wide_cone_ll_time_s": "358.69 -> 210.16",
+      "wide_cone_bal_speedup_x": 1.2704,
+      "wide_cone_bal_time_s": "62.70 -> 49.35",
+      "wide_cone_exact_1v0": true,
+      "wr_to_wc_cache_speedup_x": 17.41,
+      "wr_to_wc_cache_time_s": "76.38 -> 4.39"
+    },
+    "w38_balanced_row_cone_and_defaults_lossy_balanced": {
+      "precision_label": "Balanced (lossy quality mode, f16 KV)",
+      "lossless": false,
+      "bal_row_cone_default": 1,
+      "ep_early_shexp_max_m_default": 128,
+      "bal_ramp256_abba_speedup_x": 1.0141,
+      "p4k_ramp1_to_ramp0_tps": "2592.21 -> 2665.85",
+      "p4k_vs_w36_pct": 26.1,
+      "p8k_vs_w36_pct": 21.1,
+      "p8k_ramp0_tps": 2975.77,
+      "p16k_ramp0_tps": 3119.73,
+      "p32k_ramp0_tps": 3199.04,
+      "token_exact_all": true,
+      "match_min": 1.0,
+      "needle_60k_pf_tps_off_to_default": "3097.29..3098.91 -> 3189.20..3191.04",
+      "needles_default_and_off": "3/3 each",
+      "ep_early_shexp_m128_w128_gain_pct": 0.7
+    }
+  },
+  "dsv41_w30a_to_w34_0ulp_and_spec_highlights": {
+    "w30a_q8_0_q5_k_lossless_prefill_tps": "P4096 401.89 -> 434.20 (+8.04%), P8192 453.86 -> 493.25 (+8.68%)",
+    "w33_esimd_nm4_lossless_moe_prefill_tps": "P2048 366.25 -> 392.53 (+7.18%), P4096 436.07 -> 487.53 (+11.80%), P8192 497.46 -> 545.82 (+9.72%), P16384 526.22 -> 570.53 (+8.42%), mean +9.28%, 4/4 0-ULP exact",
+    "w34_s64_woa_once_lossless_tps": "s64_woa_once 911.56 -> 974.20 tok/s (+6.87%); IQ2_XS 0-ULP prefill enabled for 6 layers",
+    "w30b_dist_source20_indexer": "Balanced (lossy) P64K 2740.94 -> 2845.24 tok/s (+3.81%), select_topk_s -894.2 ms",
+    "w30c_dspark_tp6_head_sharding_0ulp": "0-ULP vocab-row shard 5x21,504 + 21,760 = 129,280; Balanced (lossy) canon_mean 100.64 -> 103.81 tok/s (+3.17%)",
+    "w30d_dice_tree_auto_bal_speed": "Auto-ON Balanced/Speed (lossy modes), auto-OFF Lossless; Balanced (lossy) canon_mean 103.84 -> 105.89 tok/s (+2.93%)",
+    "w30f_dspark_mxfp4_and_ring_direct_0ulp": "Mxfp4RoutedHitsFastKernel 2.00-2.49x, DsparkRingKeys 1.48-1.56x; Lossless slots=1 canon_mean 69.93 -> 70.84 tok/s (+1.32%), Balanced (lossy) 106.80 -> 107.84 (+0.88%)"
+  },
+  "muse_glimmer_15_30b_wave2b_to_2z": {
+    "hardware": "1x Intel Arc Pro B70 (BMG-G31, card 0)",
+    "weights": "UD-Q5_K_XL + dflash-Muse-Glimmer-1.5-30B-Q4_K_M",
+    "compiled_into_v26_binary": true,
+    "v26_kernels": 5960,
+    "w2b_const_sm_vnni36": "Non-head drafter 13.413 -> 3.747 ms/step (3.58x), Lossless df2_ll 35.642 -> 36.600 tok/s (+2.69%, 3/3 golden 0-ULP)",
+    "w2c_k_xmx_int8_dpas_lossy_modes": "DF2 Speed (lossy) 23.77 -> 81.81 tok/s (3.44x); P2048 354.8 -> 1380.4 tok/s",
+    "w2d_q8p_int8_dpas_lossy_modes": "DF2 Speed (lossy) 81.81 -> 98.62 tok/s; P2048 1380.4 -> 2079.8 tok/s",
+    "w2i_df2_speed_ath_lossy": "DF2 Speed (lossy) 125.00 tok/s (code 114.05, math 195.23, prose 65.70)",
+    "w2l_exact_prefill_0ulp": "plain_ll Lossless P2048 444.20 -> 726.42 tok/s (1.635x), P4096 439.28 -> 704.46 (1.604x), 0-ULP SHAs exact",
+    "w2m_fa2_exact_and_fast_draft_0ulp": "plain_ll Lossless P2048 723.7 -> 792.2 tok/s (+9.5%), P4096 700.3 -> 790.9 (+12.9%); df2_ll fast draft s3/s7/s15 +6.6/+8.8/+10.1%",
+    "w2r_fastloader_and_simtxmx_0ulp": "Cold-NVMe load 34.309 -> 8.138-8.199 s (4.20x); SimtXmx Lossless s15_ddtree +10.94% (32.37 -> 35.91 tok/s)",
+    "w2v_splitv_sampler_bit_identical": "Sampled output 100% bit-identical across arms, sample_ms 3.79-7.12x, chat mean D +1.50% to +1.62%",
+    "w2w_simtxmx_ahead_0ulp": "df2_ll_s15_ddtree +12.63% (48.60 -> 54.74 tok/s), df2_ll_s7_ddtree +8.79% (55.22 -> 60.07 tok/s), Lossless golden SHAs exact",
+    "w2z_final_live": {
+      "df2_ll_s15_ddtree_wall_ms_step": "122.7757 -> 120.3338",
+      "df2_ll_s15_ddtree_mean_d_tps": "45.2657 -> 46.158 (+1.97%)",
+      "col16_standalone_0ulp_checks": "9811/9811",
+      "plain_ll_golden_shas": "5/5",
+      "df2_spd_m16_effort_low_lossy_tps": 109.7253,
+      "total_new_gpu_faults": 0
+    }
+  }
+}
