@@ -220,6 +220,12 @@ inline bool wide_cone_enabled() {
 }
 inline constexpr int kWideConeRing = 127;   // kSwa - 1: the ring rows a chunk reads
 
+// Wave-37: B70_DSV41_BAL_ROW_CONE, exactly "1" gives Balanced / Speed prefill the row cone (bal_row_cone_ready). Default off.
+inline bool bal_row_cone_enabled() {
+    const char* s = std::getenv("B70_DSV41_BAL_ROW_CONE");
+    return s && s[0] == '1' && s[1] == '\0';
+}
+
 // The part of a WC's hint that the cone may use. The Balanced cone counts chunks: with every later chunk between 127
 // and cap rows wide (the last one may be narrower), one chunk refreshes a whole ring and at least ceil(rem / cap)
 // chunks follow. A WIDER later chunk is the unsafe direction, so the count uses cap and never this chunk's width.
@@ -2011,6 +2017,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool causal_cone_prefill_ = env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true);
     bool wide_cone_ = dsv41_graph_detail::wide_cone_enabled();   // #641, prefill_slot_chunk only
     bool row_cone_prefill_ = env_flag("B70_DSV41_ROW_CONE_PREFILL", true);
+    bool bal_row_cone_ = dsv41_graph_detail::bal_row_cone_enabled();   // Wave-37, see bal_row_cone_ready
     bool row_cone_post_only_ = env_flag("B70_DSV41_ROW_CONE_POST_ONLY", false);
     bool offload_row_cone_ = env_flag("B70_DSV41_OFFLOAD_ROW_CONE", true);
     int cone_width_ = 0;
@@ -4454,7 +4461,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d "
                      "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d "
                      "wide_attn_batch=%d unsloth_bal_m16=%d "
-                     "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d "
+                     "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d row_cone_pf=%d bal_row_cone=%d "
                      "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d "
                      "ddtree=%d(auto=%d,max_conf=%.2f,min_alt=%.2f) bf16_dense_xmx=%d tier2_slice_par=%d q8p_int8_xmx=%d "
                      "moe_int8_xmx=%d moe_iq2s_int8_xmx=%d q6k5k_int8_xmx=%d mla_fast=%d hc_fast=%d f32_fast=%d head_fast=%d moe_v2=%d "
@@ -4501,6 +4508,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(wide_attn_batch_), int(unsloth_bal_m16_),
                      int(unsloth_bal_decode_), int(lossless_q8_mr_),
                      int(use_cone_ramp256()), int(causal_cone_prefill_), int(use_row_cone()),
+                     int(balanced_mode_ && bal_row_cone_ready()),
                      int(unsloth_bal_dec_v2_), int(q8p_pf_fast_), int(q8p_mla_pack_), int(q6k_wo_hf_),
                      int(lossless_mla_hgroup_), int(lossless_pf_slice_),
                      int(dsv41_lossless_pf_slice::q8pf::detail::env_enabled()),
@@ -8978,8 +8986,21 @@ private:
         if (verify || head_rows || tap_rows_ || !causal_cone_prefill_ || cone_width_ <= 0 || M != cone_width_)
             return kLayers;
         if (use_row_cone()) return row_cone_blocks(prefill_future_tokens_);
+        if (balanced_mode_ && bal_row_cone_ready()) return row_cone_blocks(prefill_future_tokens_);
         if (cone_planned_blocks_ > 0) return std::clamp(cone_planned_blocks_, kCandSource + 1, kLayers);
         return causal_cone_blocks(prefill_future_tokens_, cone_width_);
+    }
+
+    // Wave-37: the row cone in Balanced / Speed. A chunk may start a block with stale window rows: its first 127 rows are
+    // then inexact, 254 one block later, and no kept row reads one of them. They are finite: a slot's rings are zeroed or
+    // restored before its first chunk. Every activation scale belongs to one row, so they cannot move a kept row's
+    // rounding. They do count in the MoE tile plan, which picks the kernels of a pass (for IQ2_XS down also INT8 or FP16)
+    // by its hits per expert, so kept rows do not have the bits of the chunk cone. Hence opt-in, and never in Lossless.
+    // Offload keeps the conditions of use_row_cone. The flag is not in hc_key: it is fixed for the life of the cache.
+    // Callers add balanced_mode_ (set before the startup banner); the banner reports effective Balanced/Speed state.
+    bool bal_row_cone_ready() const noexcept {
+        return bal_row_cone_ && causal_cone_prefill_ && row_cone_prefill_ &&
+               (!offload_active_ || (offload_row_cone_ && cold_offload()));
     }
 
     // Serial parity probe. The bytes are independent of prompt chunk boundaries:
@@ -9625,7 +9646,7 @@ public:
         validate_slot_tokens(slot, tokens, M);
         if (pos0 != 0 && pos0 != slot_pos_[slot])
             throw std::invalid_argument("DeepSeek41: non-contiguous slot prefill");
-        const bool row_cone = use_row_cone();
+        const bool row_cone = use_row_cone() || (balanced_mode_ && bal_row_cone_ready());   // needs no 127-row passes
         const int64_t future = dsv41_wide_cone_future(
             wide_cone_ && causal_cone_prefill_ ? hint : 0, pos0, M, effective_prefill_chunk(), max_ctx, compute_logits,
             row_cone, pos0 != 0 && slot_cone_dirty_[slot], slot_cone_end_[slot]);
@@ -9655,7 +9676,7 @@ public:
             const int64_t rem = dsv41_wide_cone_rem(int64_t(pos0) + M + future, end, slot_lcp_target_[slot]);
             const bool cone = future > 0 && rem > 0;
             cone_width_ = cone ? rows : 0;   // 0 runs all 40 blocks
-            cone_planned_blocks_ = cone ? causal_cone_blocks(rem, cap) : 0;   // Balanced; a row cone counts rows
+            cone_planned_blocks_ = cone ? causal_cone_blocks(rem, cap) : 0;   // chunk cone; a row cone counts rows
             prefill_future_tokens_ = cone ? int(rem) : 0;
             const uint64_t skipped = cone_skipped_blocks_;
             const double t0 = now_s();

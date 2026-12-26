@@ -1047,6 +1047,9 @@ jobs:
       - name: Test DeepSeek-V4.1-Flash Wave-36 wide-cone & Lossless MLA ESIMD contracts on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dsv41_w36_cpu.py --require-track-a
+      - name: Test DeepSeek-V4.1-Flash Wave-37 Balanced row-cone & Lossless LL PF FAST V2 contracts on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_dsv41_w37_cpu.py --require-track-a
 
   windows-engine-pipe:
     runs-on: windows-latest
