@@ -7,6 +7,7 @@
 // may promise 64.
 //
 //   Exact, every mode   SimtXmxQ5K / SimtXmxQ6K   the bits of GemvMRKernel on the raw rows, M = 1..16
+//                       SimtXmxAheadKernel        the same bits, faster, M = 5..16 (Wave-2W)
 //                       ExactPrefillKernel        the bits of XmxExactGemmKernel on the raw rows, prompt chunks of 8 rows on
 //                       ExactTeamKernel           the same bits, weights shared through SLM (muse_glimmer_exact_team.hpp)
 //   Balanced / Speed    SplitKernel               s8 x s8 -> s32 DPAS, up to 32 rows: the threads of a column tile split K
@@ -28,7 +29,8 @@
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_sampler.hpp"
 // B70_MUSE_KQ_NO_EXACT leaves out the exact kernels, their launchers and the two headers only they need: for a test of the int8 kernels alone.
-// Never in a build with muse_glimmer_q8p_int8.hpp or the graph, which call them.
+// Never in a build with muse_glimmer_q8p_int8.hpp or the graph, which call them. B70_MUSE_KQ_NO_INT8_LAUNCH leaves out the launchers of
+// the int8 kernels and all that follows, for a test of the exact kernels alone: they are hundreds of kernels to compile.
 #ifndef B70_MUSE_KQ_NO_EXACT
 #include "muse_glimmer_exact_team.hpp"
 #include "xe2_gemv.hpp"
@@ -124,7 +126,11 @@ struct Mats {
         if (count < 0 || count >= 4) throw std::logic_error("Muse KQ: matrix list full");
         w[count] = weights, y[count] = out, n[count++] = N;
     }
-    int width() const noexcept { return n[0] + n[1] + n[2] + n[3]; }
+    int width() const noexcept {
+        int s = 0;
+        for (int i = 0; i < count && i < 4; ++i) s += n[i];
+        return s;
+    }
 };
 struct Args {
     const uint8_t *w0, *w1, *w2, *w3;
@@ -500,6 +506,204 @@ struct SimtXmxKernel : Props {
 };
 template <int M, int R = 4> using SimtXmxQ5K = SimtXmxKernel<Q5, M, R>;
 template <int M, int R = 4> using SimtXmxQ6K = SimtXmxKernel<Q6, M, R>;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The same bits for 5 to 16 rows, faster (Wave-2W). A launch computes a.M = MR rows. Three things differ from SimtXmxKernel:
+//   - one 2D load brings a piece of x transposed, [k][row], so that the sums of four x, which each row needs for the minimum of
+//     Q5_K, take three vector additions for all the rows instead of three scalar ones per row;
+//   - the words and the x of a step are loaded while the step before is computed;
+//   - 9 to 15 rows are one pass over the weights, not 8 rows and then the rest.
+// Splitting the rows over two threads per tile lost to this at 8 and 16 rows, and so did mixing the operations of 2, 4 or all rows:
+// the codes are unpacked twice, or the chains leave the accumulator registers.
+// ---------------------------------------------------------------------------------------------------------------------
+template <class Q, int MR, int R>
+struct SimtXmxAheadKernel : Props {
+    static_assert(MR >= 5 && MR <= kExactRows && (R == 1 || R == 2 || R == 4) && MR * R <= 32);
+    static constexpr bool kQ5 = Q::TYPE == GGML_Q5_K;
+    static constexpr int LT = 16 / R, kLocal = LT;
+    static constexpr int PR = MR <= 8 ? 8 : 16;   // rows of a load. Those past MR are outside the surface and read as 0
+    using One = SimtXmxKernel<Q, 1, 1>;
+    using V = es::simd<float, 16>;
+    using Sums = es::simd<float, MR * R * 16>;
+    using Cols = es::simd<float, 4 * R * PR>;
+    using Lanes = es::simd<uint32_t, R * 16>;
+    struct Head {   // of a tile: the headers and high bits of Q5_K, or the scales d of Q6_K
+        es::simd<uint32_t, kQ5 ? 64 : 8> h;
+        Lanes qh;   // Q5_K
+    };
+    struct Step {   // half a tile
+        Lanes ql, qh;                   // qh, sc: Q6_K
+        es::simd<uint32_t, 32> sc;
+        Cols xl, xh;
+    };
+    Args a;
+
+    ESIMD_INLINE Cols load_x(int k) const SYCL_ESIMD_FUNCTION {
+        const unsigned width = unsigned(a.K) * 4u - 1u;
+        constexpr int W = R <= 2 ? 4 * R : 8;   // the widest transposed load
+        Cols v;
+        #pragma unroll
+        for (int i = 0; i < 4 * R; i += W)
+            v.template select<W * PR, 1>(i * PR) = esx::lsc_load_2d<float, W, PR, 1, true, false>(a.X, width, unsigned(MR) - 1u, width, k + i, 0);
+        return v;
+    }
+    ESIMD_INLINE static void load_head(const uint32_t* t, int l0, Head& h) SYCL_ESIMD_FUNCTION {
+        if constexpr (kQ5) {
+            h.h = words<64>(t);
+            h.qh = words<R * 16>(t + (4 + (l0 & 7)) * 16);
+        } else {
+            h.h = words<8>(t + 832);
+        }
+    }
+    ESIMD_INLINE void load_step(const uint32_t* t, int b, int p, int l0, Step& s) const SYCL_ESIMD_FUNCTION {
+        const int grp = l0 >> 3, l8 = l0 & 7;
+        int k = b * 256;
+        if constexpr (kQ5) {
+            k += (p * 2 + grp) * 64 + l8 * 4;
+            s.ql = words<R * 16>(t + (12 + p * 16 + l0) * 16);
+        } else {
+            k += p * 128 + l0 * 4;
+            s.ql = words<R * 16>(t + (p * 16 + l0) * 16);
+            s.qh = words<R * 16>(t + (32 + p * 8 + l8) * 16);
+            s.sc = words<32>(t + (48 + p * 2) * 16);
+        }
+        s.xl = load_x(k);
+        s.xh = load_x(k + (kQ5 ? 32 : 64));
+    }
+    // ((x0 + x1) + x2) + x3 of every row for lane i.
+    ESIMD_INLINE static es::simd<float, PR> sum4(Cols& x, int i) SYCL_ESIMD_FUNCTION {
+        es::simd<float, PR> s = x.template select<PR, 1>(4 * i * PR) + x.template select<PR, 1>((4 * i + 1) * PR);
+        s = s + x.template select<PR, 1>((4 * i + 2) * PR);
+        return s + x.template select<PR, 1>((4 * i + 3) * PR);
+    }
+    ESIMD_INLINE static V dot(const V (&w)[4], Cols& x, int i, int m) SYCL_ESIMD_FUNCTION {
+        V s = w[0] * float(x[4 * i * PR + m]);
+        #pragma unroll
+        for (int j = 1; j < 4; ++j) s = One::fma(w[j], V(float(x[(4 * i + j) * PR + m])), s);
+        return s;
+    }
+    ESIMD_INLINE static void assign_head(Head& dst, const Head& src) SYCL_ESIMD_FUNCTION {
+        dst.h = src.h;
+        if constexpr (kQ5) dst.qh = src.qh;
+    }
+    ESIMD_INLINE static void assign_step(Step& dst, const Step& src) SYCL_ESIMD_FUNCTION {
+        dst.ql = src.ql;
+        if constexpr (!kQ5) {
+            dst.qh = src.qh;
+            dst.sc = src.sc;
+        }
+        dst.xl = src.xl;
+        dst.xh = src.xh;
+    }
+    // Lane i of a step: acc += d1 (wl . xl) + m1 sum(xl) + d2 (wh . xh) + m2 sum(xh), one fma each. No minimum in Q6_K.
+    ESIMD_INLINE static void rows(const V (&wl)[4], const V (&wh)[4], Step& s, int i, const V& d1, const V& m1, const V& d2, const V& m2, Sums& acc) SYCL_ESIMD_FUNCTION {
+        if constexpr (!kQ5 && R == 1 && MR > 8) {
+            // Match Wave-2S SimtXmxKernel: compute all dot products before the scale FMAs so mad cannot swap NaN operands.
+            V p1[MR], p2[MR];
+            #pragma unroll
+            for (int m = 0; m < MR; ++m) p1[m] = dot(wl, s.xl, i, m), p2[m] = dot(wh, s.xh, i, m);
+            #pragma unroll
+            for (int m = 0; m < MR; ++m) {
+                V v = acc.template select<16, 1>((m * R + i) * 16);
+                v = One::fma(d1, p1[m], v);
+                v = One::fma(d2, p2[m], v);
+                acc.template select<16, 1>((m * R + i) * 16) = v;
+            }
+        } else {
+            es::simd<float, PR> xs, zs;
+            if constexpr (kQ5) xs = sum4(s.xl, i), zs = sum4(s.xh, i);
+            #pragma unroll
+            for (int m = 0; m < MR; ++m) {
+                V v = acc.template select<16, 1>((m * R + i) * 16);
+                v = One::fma(d1, dot(wl, s.xl, i, m), v);
+                if constexpr (kQ5) v = One::fma(m1, V(float(xs[m])), v);
+                v = One::fma(d2, dot(wh, s.xh, i, m), v);
+                if constexpr (kQ5) v = One::fma(m2, V(float(zs[m])), v);
+                acc.template select<16, 1>((m * R + i) * 16) = v;
+            }
+        }
+    }
+    ESIMD_INLINE static void step(Head& hd, Step& s, int p, int l0, Sums& acc) SYCL_ESIMD_FUNCTION {
+        const int grp = l0 >> 3, l8 = l0 & 7;
+        V wl[4], wh[4];
+        if constexpr (kQ5) {
+            const int g = p * 2 + grp;
+            V d1, m1, d2, m2;
+            dp::decode_k45_scales_16(hd.h, g, d1, m1, d2, m2);
+            m1 = -m1;
+            m2 = -m2;
+            #pragma unroll
+            for (int i = 0; i < R; ++i) {
+                const es::simd<uint32_t, 16> q = s.ql.template select<16, 1>(i * 16), h = hd.qh.template select<16, 1>(i * 16);
+                One::template split<uint8_t>((q & 0x0F0F0F0Fu) | (((h >> uint32_t(g * 2)) & 0x01010101u) << 4u), wl);
+                One::template split<uint8_t>(((q >> 4u) & 0x0F0F0F0Fu) | (((h >> uint32_t(g * 2 + 1)) & 0x01010101u) << 4u), wh);
+                rows(wl, wh, s, i, d1, m1, d2, m2, acc);
+            }
+        } else {
+            const V d(hd.h.template bit_cast_view<hf>());
+            auto sb = s.sc.template bit_cast_view<int8_t>();
+            const auto less32 = [](es::simd<uint32_t, 16> v) SYCL_ESIMD_FUNCTION {   // per byte: code - 32, without borrows
+                return es::simd<uint32_t, 16>(((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            };
+            #pragma unroll
+            for (int i = 0; i < R; ++i) {
+                const int is = grp * 2 + ((l8 + i) >> 2);
+                const V s1 = d * V(es::simd<int8_t, 16>(sb.template select<16, 4>(is)));
+                const V s2 = d * V(es::simd<int8_t, 16>(sb.template select<16, 4>(64 + is)));
+                const es::simd<uint32_t, 16> q = s.ql.template select<16, 1>(i * 16), h = s.qh.template select<16, 1>(i * 16);
+                One::template split<int8_t>(less32((q & 0x0F0F0F0Fu) | (((h >> uint32_t(grp * 2)) & 0x03030303u) << 4u)), wl);
+                One::template split<int8_t>(less32(((q >> 4u) & 0x0F0F0F0Fu) | (((h >> uint32_t(grp * 2 + 4)) & 0x03030303u) << 4u)), wh);
+                rows(wl, wh, s, i, s1, s1, s2, s2, acc);
+            }
+        }
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<uint32_t(MR) * 1024u>();
+        constexpr auto al = es::properties{es::alignment<64>};
+        const int id = int(it.get_local_id(0)), l0 = id * R, nb = a.K / 256;
+        const Plane pl = plane(a, int(it.get_group(0)) * 16);
+        const uint32_t* t = tile_at<Q>(pl.w, a.K, pl.n, 0);
+        Sums acc = 0.0f;
+        Head h, hn;
+        Step s, sn;
+        load_head(t, l0, hn);
+        load_step(t, 0, 0, l0, sn);
+        #pragma unroll 1
+        for (int b = 0; b < nb; ++b, t += Q::WORDS) {
+            assign_head(h, hn);
+            assign_step(s, sn);
+            load_step(t, b, 1, l0, sn);
+            step(h, s, 0, l0, acc);
+            assign_step(s, sn);
+            if (b + 1 < nb) {
+                load_head(t + Q::WORDS, l0, hn);
+                load_step(t + Q::WORDS, b + 1, 0, l0, sn);
+            }
+            step(h, s, 1, l0, acc);
+        }
+        #pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            #pragma unroll
+            for (int i = 0; i < R; ++i)
+                es::slm_block_store<float, 16>(uint32_t(m * 16 + l0 + i) * 64u, V(acc.template select<16, 1>((m * R + i) * 16)), al);
+        }
+        es::barrier();
+        #pragma unroll 1
+        for (int m = id; m < MR; m += LT) {   // the tree of SimtXmxKernel
+            es::simd<float, 128> v8, hi;
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                v8.template select<64, 1>(i * 64) = es::slm_block_load<float, 64>(uint32_t(m) * 1024u + uint32_t(i) * 256u, al);
+                hi.template select<64, 1>(i * 64) = es::slm_block_load<float, 64>(uint32_t(m) * 1024u + 512u + uint32_t(i) * 256u, al);
+            }
+            v8 += hi;
+            es::simd<float, 64> v4 = v8.template select<64, 1>(0) + v8.template select<64, 1>(64);
+            es::simd<float, 32> v2 = v4.template select<32, 1>(0) + v4.template select<32, 1>(32);
+            const V v1 = v2.template select<16, 1>(0) + v2.template select<16, 1>(16);
+            es::block_store<float, 16>(pl.y + size_t(m) * pl.N + pl.n, v1, al);
+        }
+    }
+};
 
 #ifndef B70_MUSE_KQ_NO_EXACT
 
@@ -1301,6 +1505,8 @@ inline bool mats_ok(const Mats& m, int K, int M, bool gate_up) noexcept {
         total_n += size_t(m.n[i]);
     }
     if (total_n > size_t(std::numeric_limits<int>::max())) return false;
+    for (int i = m.count; i < 4; ++i)
+        if (m.n[i]) return false;
     for (int i = 0; i < (gate_up ? 1 : m.count); ++i)
         if (!m.y[i] || (uintptr_t(m.y[i]) & 63u)) return false;
     return true;
@@ -1327,6 +1533,23 @@ inline bool simtxmx_fast() {
     }();
     return on;
 }
+// B70_MUSE_SIMTXMX_WM (default 1): SimtXmxAheadKernel where ahead_lanes() has it, and up to 16 rows per launch. 0: SimtXmxKernel as in
+// Wave-2S. The bits are the same. B70_MUSE_SIMTXMX_FAST=0 turns both off.
+enum ExactTune : int { kExact2Q = 0, kExact2S = 1, kExact2W = 2 };
+inline ExactTune simtxmx_tune() {
+    static const bool ahead = [] {
+        const char* const v = std::getenv("B70_MUSE_SIMTXMX_WM");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return !simtxmx_fast() ? kExact2Q : ahead ? kExact2W : kExact2S;
+}
+// Lanes per thread of SimtXmxAheadKernel, the best on cold DRAM. 0: SimtXmxKernel is as fast or faster.
+inline constexpr int ahead_lanes(uint32_t type, bool wide, int MR) noexcept {
+    if (MR < 5) return 0;
+    if (MR > 8) return 1;
+    if (type == GGML_Q5_K) return wide ? 2 : 4;
+    return wide && MR >= 7 ? 2 : 0;
+}
 struct ExactPick {
     int R;
     bool past_l2, x2d;
@@ -1345,9 +1568,16 @@ inline constexpr ExactPick exact_pick(uint32_t type, int width, int MR) noexcept
 }
 // a.M == MR rows. force_lanes: that many lanes in the configuration before Wave-2R.
 template <class Q, int MR>
-inline void submit_exact_rows(sycl::queue& q, const Args& a, int width, int force_lanes, bool fast) {
-    const ExactPick p = fast && !force_lanes ? exact_pick(Q::TYPE, width, MR)
-                                             : ExactPick{force_lanes ? force_lanes : exact_lanes(width, MR), false, false};
+inline void submit_exact_rows(sycl::queue& q, const Args& a, int width, int force_lanes, ExactTune tune) {
+    if (tune == kExact2W && !force_lanes) {
+        constexpr int RW = ahead_lanes(Q::TYPE, true, MR), RN = ahead_lanes(Q::TYPE, false, MR);
+        if constexpr (RW > 0)
+            if (width >= 16384) return submit_exact<SimtXmxAheadKernel<Q, MR, RW>>(q, a, width);
+        if constexpr (RN > 0)
+            if (width < 16384) return submit_exact<SimtXmxAheadKernel<Q, MR, RN>>(q, a, width);
+    }
+    const ExactPick p = tune != kExact2Q && !force_lanes ? exact_pick(Q::TYPE, width, MR)
+                                                         : ExactPick{force_lanes ? force_lanes : exact_lanes(width, MR), false, false};
     if constexpr (MR > 8) {
         if (p.x2d) return submit_exact<SimtXmxKernel<Q, MR, 1, false, true>>(q, a, width);
     } else if constexpr (MR > 4) {
@@ -1365,23 +1595,33 @@ inline void submit_exact_rows(sycl::queue& q, const Args& a, int width, int forc
     submit_exact<SimtXmxKernel<Q, MR, 2>>(q, a, width);
 }
 
-// rows: 1 .. 8 or 16.
+// rows: 1 .. 8 or 16, and with kExact2W 9 .. 15 too.
 template <class Q>
-inline void exact_rows(sycl::queue& q, const Args& a, int width, int rows, int force_lanes, bool fast) {
-    const auto go = [&]<int MR>() { return rows == MR && (submit_exact_rows<Q, MR>(q, a, width, force_lanes, fast), true); };
-    const bool done = [&]<int... I>(std::integer_sequence<int, I...>) { return (go.template operator()<I + 1>() || ...); }(std::make_integer_sequence<int, 8>{}) ||
-                      go.template operator()<16>();
-    if (!done) throw std::logic_error("Muse KQ: exact_rows");
+inline void exact_rows(sycl::queue& q, const Args& a, int width, int rows, int force_lanes, ExactTune tune) {
+    const auto go = [&]<int MR>() {
+        if (rows != MR) return false;
+        if constexpr (MR > 8 && MR < 16) {
+            static_assert(ahead_lanes(Q::TYPE, true, MR) == 1 && ahead_lanes(Q::TYPE, false, MR) == 1);
+            if (tune != kExact2W || force_lanes) throw std::logic_error("Muse KQ: exact_rows");
+            submit_exact<SimtXmxAheadKernel<Q, MR, 1>>(q, a, width);
+        } else {
+            submit_exact_rows<Q, MR>(q, a, width, force_lanes, tune);
+        }
+        return true;
+    };
+    if (![&]<int... I>(std::integer_sequence<int, I...>) { return (go.template operator()<I + 1>() || ...); }(std::make_integer_sequence<int, kExactRows>{}))
+        throw std::logic_error("Muse KQ: exact_rows");
 }
-// Any number of rows, in launches of 16 and then of at most 8. mats and x as in try_exact(), which has checked them.
-inline void exact_chunks(sycl::queue& q, const Mats& mats, const float* x, int K, int M, int force_lanes, bool fast) {
+// Any number of rows, in launches of 16 and then of the rest. Before Wave-2W: of at most 8. mats and x as in try_exact(), which has checked them.
+inline void exact_chunks(sycl::queue& q, const Mats& mats, const float* x, int K, int M, int force_lanes, ExactTune tune) {
+    const int most = tune == kExact2W && !force_lanes ? kExactRows : 8;
     for (int m0 = 0; m0 < M;) {
-        const int rows = M - m0 >= 16 ? 16 : std::min(8, M - m0);
+        const int rows = M - m0 >= 16 ? 16 : std::min(most, M - m0);
         Mats part = mats;
         for (int i = 0; i < part.count; ++i) part.y[i] += size_t(m0) * part.n[i];
         Args a = args(part, K, rows);
         a.X = x + size_t(m0) * K;
-        with_format(mats.type, [&](auto fmt) { exact_rows<decltype(fmt)>(q, a, mats.width(), rows, force_lanes, fast); });
+        with_format(mats.type, [&](auto fmt) { exact_rows<decltype(fmt)>(q, a, mats.width(), rows, force_lanes, tune); });
         m0 += rows;
     }
 }
@@ -1479,11 +1719,12 @@ static_assert(gemm_tiles(GGML_Q5_K, 256, 6656, 256).mt == 2 && gemm_tiles(GGML_Q
         });
         return true;
     }
-    exact_chunks(q, mats, x, K, M, force_lanes, simtxmx_fast());
+    exact_chunks(q, mats, x, K, M, force_lanes, simtxmx_tune());
     return true;
 }
 #endif   // B70_MUSE_KQ_NO_EXACT
 
+#ifndef B70_MUSE_KQ_NO_INT8_LAUNCH
 inline void launch_quant(sycl::queue& q, const float* X, void* scratch, int M, int K) {
     const auto go = [&]<int BL>() {
         const size_t wg = size_t(K / 256 / BL);
@@ -2194,5 +2435,6 @@ struct ScratchTag {
     }
 };
 
+#endif   // B70_MUSE_KQ_NO_INT8_LAUNCH
 } // namespace b70::muse::kq
 #endif

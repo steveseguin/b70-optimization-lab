@@ -1,0 +1,457 @@
+{
+  "wave": "2W",
+  "title": "SimtXmxAheadKernel (B70_MUSE_SIMTXMX_WM=1 default, Q5_K M=5..16 + Q6_K M=9..16 ahead lanes with strict 0-ULP parity) + DFlash-2 Lossless Fast Drafter Head (B70_MUSE_DF2_HEAD_FAST_LL=1 default) + Reverted Track A2 Q8P Ahead & Empirical Vocab-Freq Gate + Folded Astra xhigh / Carbon Audits",
+  "models_stamp": "models: opus=simtxmx-ahead-0ulp+set-kq-head kimi=k3.1-pro(q8p-simtxmx-ahead-reverted)+k3.2-flash(runner+receipts) astra=xhigh-cumul-2u-2w carbon=scout+audit",
+  "models": "opus=simtxmx-ahead-0ulp+set-kq-head kimi=k3.1-pro(q8p-simtxmx-ahead-reverted)+k3.2-flash(runner+receipts) astra=xhigh-cumul-2u-2w carbon=scout+audit",
+  "model_stamp": "models: opus=simtxmx-ahead-0ulp+set-kq-head kimi=k3.1-pro(q8p-simtxmx-ahead-reverted)+k3.2-flash(runner+receipts) astra=xhigh-cumul-2u-2w carbon=scout+audit",
+  "models_breakdown": {
+    "opus": "simtxmx-ahead-0ulp + set-kq-head (Opus 5.6 Track 1 SimtXmxAheadKernel and Track 2 drafter head kq_int8/q8p_int8)",
+    "kimi": "k3.1-pro(q8p-simtxmx-ahead-reverted) + k3.2-flash(runner+receipts) (Kimi K3.1 Pro Track A2 SimtXmxQ80Ahead reverted, Kimi K3.2 Flash live runner and receipts)",
+    "astra": "xhigh-cumul-2u-2w (Codex Astra 6.3, reasoning effort xhigh, cumulative Wave-2U through Wave-2W audit)",
+    "carbon": "scout+audit (Carbon Pro design scout and FIX-FIRST audit)"
+  },
+  "date": "2026-12-26",
+  "host": "steve-b70s",
+  "device": "1x Arc Pro B70 card 0 (BMG-G31, PCI 0000:43:00.0)",
+  "model": "Muse Glimmer 1.5 30B",
+  "target_weights": "UD-Q5_K_XL (Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf)",
+  "draft_weights": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M (dflash-Q4_K_M)",
+  "base_head": "283ab30451",
+  "base_head_full": "283ab30451f07dba42583837216135d1ed06cc2c",
+  "base_note": "Wave-2V commit 283ab30451f07dba42583837216135d1ed06cc2c on main. All Wave-2W source work left uncommitted in the working tree (no git commit / git push).",
+  "binaries": {
+    "path_arcane": "arcane/build/b70_engine",
+    "path_local_bin": "/home/steve/.local/bin/b70_engine",
+    "sha256": "b235e0b33a3b583c854addc0942ea0dbf55040b1849866cbcde90fe28c881beb",
+    "size_bytes": 262269856,
+    "size_ls_h": "251M",
+    "both_paths_sha256_verified_identical": true,
+    "dual_installed": true,
+    "baseline_wave2v_sha256": "cdea2f6b6a5cc7041e56c47df5c8a892437a086f6188bbccf6729a8c53f86358",
+    "build_log": "/tmp/w2w_build.log",
+    "build_result": "Built unified Arcane (/tmp/b70-engine-build/b70_engine) successfully."
+  },
+  "zeinfo": {
+    "source": "/tmp/w2w_zeinfo.json",
+    "sha256": "b235e0b33a3b583c854addc0942ea0dbf55040b1849866cbcde90fe28c881beb",
+    "baseline_sha256": "cdea2f6b6a5cc7041e56c47df5c8a892437a086f6188bbccf6729a8c53f86358",
+    "images": 64,
+    "images_delta_vs_wave2v": 0,
+    "kernels": 5918,
+    "kernels_delta_vs_wave2v_5892": 26,
+    "spills": 19,
+    "spills_delta_vs_wave2v": 0,
+    "private": 19,
+    "private_delta_vs_wave2v": 0,
+    "thread_buffer": 44,
+    "thread_buffer_delta_vs_wave2v": 0,
+    "ahead_spills": 0,
+    "new_or_changed": []
+  },
+  "scope": {
+    "strictly_muse_tu_o": true,
+    "git_diff_stat": "3 files changed, 533 insertions(+), 108 deletions(-)",
+    "files": {
+      "arcane/src/models/muse_glimmer_graph.hpp": "Track 2 set_kq_head kq_int8/q8p_int8 path + B70_MUSE_DF2_HEAD_FAST_LL env switch + Rollback RAII in init_df2_short_head + non-reusable kq_tag sentinel in try_df2_head_topk + stderr kq_head=fast|exact line",
+      "arcane/src/models/muse_glimmer_kq_int8.hpp": "SimtXmxAheadKernel (transposed 2D lsc_load_2d, double-buffered h/hn & s/sn lookahead, Q6_K R=1 MR>8 p1/p2 separation, exact_rows() guard + static_assert, assign_head/assign_step format-guarded copies, Mats::width()/mats_ok count scoping)",
+      "arcane/tests/test_muse_2r_simtxmx_gpu.cpp": "Strict memcmp/NaN-bit parity gates vs 2Q and GemvMRKernel, 32 independent activation rows, M=1..17 and 31 + 4-matrix coverage, poison edge=5 dense NaN/Inf payloads and edge=6 -0.0/decimal grid, standalone ABBA benches"
+    },
+    "reverted_files_clean_in_git_status": [
+      "arcane/src/models/muse_glimmer_q8p_int8.hpp",
+      "arcane/share/muse-vocab-freq.txt"
+    ],
+    "extra_default_vram_bytes": 0
+  },
+  "contracts_preserved": {
+    "lossless_target_verification": "100% exact 0-ULP; fast drafter head only affects draft proposals which the unchanged target verifies",
+    "kv_cache": "f16 / BF16 16-bit KV cache unchanged",
+    "extra_default_vram_bytes": 0,
+    "new_spills": 0
+  },
+  "env_switches": {
+    "B70_MUSE_SIMTXMX_WM": {
+      "default": "1",
+      "on": "SimtXmxAheadKernel on ahead lanes (Q5_K M=5..16, Q6_K M=9..16), up to 16 rows per launch",
+      "rollback": "=0 restores Wave-2S SimtXmxKernel (B70_MUSE_SIMTXMX_FAST=0 still disables exact SimtXmx altogether to kExact2Q)"
+    },
+    "B70_MUSE_DF2_HEAD_FAST_LL": {
+      "default": "1",
+      "on": "Under B70_MUSE_DF2_FAST_DRAFT=1 and mode=Lossless, allows drafter head projection to use kq_int8 / q8p_int8 (try_int8) for rows >= min_m (kq_min_m_ or q8p_min_m_) and K <= bf16x2_max_k_; target verification remains 100% exact 0-ULP",
+      "rollback": "=0 falls back to project(devs_[0].q, head_, src, dst, rows) exact head projection"
+    }
+  },
+  "track_1_simtxmx_ahead_opus": {
+    "kernel": "SimtXmxAheadKernel",
+    "header": "arcane/src/models/muse_glimmer_kq_int8.hpp",
+    "design": [
+      "Transposed 2D lsc_load_2d loads for activations x",
+      "Double-buffered lookahead on activation tiles (h/hn) and scale/stage state (s/sn)",
+      "Single-pass M=9..15 (ahead path up to M=16) without second-chunk output merges",
+      "Q6_K R=1 MR>8 p1/p2 dot-product separation (restores Wave-2S separation of Q6_K dot products from scale FMAs, eliminating NaN-sign flips vs GemvMRKernel)",
+      "0 B extra default VRAM and 0 new spills (ahead_spills=0; zeinfo spills 19 (+0))"
+    ],
+    "ahead_dispatch": {
+      "Q5_K": "M=5..16",
+      "Q6_K": "M=9..16"
+    },
+    "standalone_q5k_abba_vs_2s": {
+      "source": "/tmp/w2w_simtxmx_run.log lines 42-69",
+      "m_range": "M=5..16",
+      "speedup_min": 1.024,
+      "speedup_max": 1.637,
+      "summary": "1.024x-1.637x vs Wave-2S SimtXmxKernel across gate_up, down, head and qkv_gate",
+      "note": "Pre-fold log also contained 431 failures on then-strict NaN gates before the Q6_K R=1 p1/p2 dot-product separation fix; post-fold strict verification passed 6220/6220 in /tmp/w2w_s1_verify.log."
+    },
+    "standalone_q6k_abba_vs_2s": {
+      "source": "/tmp/w2w_s1_bench_q6.log",
+      "m_range": "M=9..16",
+      "speedup_min": 1.022,
+      "speedup_max": 1.601,
+      "summary": "1.022x-1.601x vs Wave-2S across gate_up (1.601/1.359/1.240/1.022 at M=9/12/15/16), down (1.180/1.060/1.094/1.080), head (1.571/1.274/1.218/1.044), qkv_gate (1.205/1.152/1.224/1.101) with 0 spills on SimtXmxAheadKernel kernels; GPU_MUSE_2R PASS checks=6 failures=0 (bench-mode checks)"
+    },
+    "standalone_strict_verification": {
+      "log": "/tmp/w2w_s1_verify.log",
+      "result": "GPU_MUSE_2R PASS checks=6220 failures=0",
+      "rows": 40120,
+      "reference_nonfinite": "NaN +3675836 / -7256447, Inf 2399756, zero +93760 / -0",
+      "memcmp_gates": [
+        "Strict unconditional memcmp==0 vs Wave-2Q SimtXmxKernel on edge=0,1,2,3,6",
+        "Strict unconditional memcmp==0 vs GemvMRKernel on edge=0,1,2,3,6",
+        "edge=4 (Inf and NaN): strict memcmp vs GemvMRKernel for 2W ahead rows (Q5_K M=5..16, Q6_K M=9..16); exact on every non-NaN element for other configurations (NaN payloads logged as INFO only)",
+        "edge=5 (dense Inf and random-payload NaNs): exact on every non-NaN element (0 real mismatches; differing NaN payload bits vs 2Q/GemvMRKernel logged as INFO only)"
+      ],
+      "test_binary_zeinfo": {
+        "source": "/tmp/w2w_s1_ze.txt",
+        "sha256": "d06d133627e19ecbc12a83e6946439a1fc3f6d623ac6268de4a92df92ec70628",
+        "images": 15,
+        "kernels": 1689,
+        "spills_total": 3,
+        "simtxmx_ahead_spills": 0,
+        "note": "3 spills in test binary are pre-existing non-SimtXmxAhead kernels (MoeGroupedIQuantXmxFastKernel<22,6,8,1> 192 B, GemvMRKernel<1014,8,2> 2880 B, GemvMRKernel<1014,7,2> 896 B); 0 spills on all SimtXmxAheadKernel kernels."
+      },
+      "syntax_checks": {
+        "SYN_G31_OK": true,
+        "SYN_LPG_OK": true,
+        "logs": [
+          "/tmp/w2w_s1_syn_g31.log",
+          "/tmp/w2w_s1_syn_lpg.log"
+        ]
+      }
+    }
+  },
+  "track_2_drafter_fast_head_ll": {
+    "flag": "B70_MUSE_DF2_HEAD_FAST_LL",
+    "default": "1",
+    "files": [
+      "arcane/src/models/muse_glimmer_graph.hpp"
+    ],
+    "behavior": "When df2_fast_draft_ && df2_head_fast_ll_ && quality_.mode == QualityMode::Lossless && kq_int8_on() and rows >= (GGML_Q8_0_P ? q8p_min_m_ : kq_min_m_) and head_.K <= bf16x2_max_k_, the set_kq_head callback runs muse::kq::try_int8 (or muse::q8p::try_int8 for Q8_0_P) into bf16x2_scratch prefill_packed with kq_tag updated only on success; otherwise falls back to exact project(). Small rows < min_m stay on SimtXmx.",
+    "safety_guards": [
+      "Non-reusable kq_tag sentinel (a.kq_tag.set(s.use, nullptr, 0, 0)) installed before try_int8/try_df2_head_topk so partially submitted work cannot be mistaken for valid cached BF16/i8fast rows",
+      "Prior kq_tag and s.use.int8 restored only on guaranteed no-submission refusal or exception-free false return",
+      "Target verification untouched: 100% exact 0-ULP (verified by 100% golden SHAs on all Lossless runs)"
+    ],
+    "stderr_line": "[Muse] DFlash-2 fast draft in lossless: ... (kq_head=fast|exact)"
+  },
+  "track_a2_kimi_k3_1_pro_reverted": {
+    "name": "SimtXmxQ80Ahead (Q8_0_P / planar Q8 ahead kernel)",
+    "header": "arcane/src/models/muse_glimmer_q8p_int8.hpp",
+    "status": "REVERTED cleanly to HEAD (file absent from git diff --stat; only the 3 permitted files remain modified)",
+    "exactness": "1536/1536 checks 0-ULP (GPU_MUSE_2W PASS checks=1536 failures=0; log /tmp/w2w_q8p_run.log)",
+    "test_zeinfo": {
+      "source": "/tmp/w2w_q8p_ze.txt",
+      "sha256": "98a8bf5414932feda736ff46ceb4ee90bae9531e0683ce82ef61dc50edf57091",
+      "images": 6,
+      "kernels": 740,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "performance_ratio_vs_2s": "0.36x-0.97x (all measured shapes slower: down 0.4577x-0.8400x, gate_up 0.3594x-0.7663x, wq+gate 0.4722x-0.9707x, wo 0.4816x-0.8400x)",
+    "root_cause": "Scalar/32 B step loads for weights instead of 256 B block tile loads, bottlenecking DRAM bandwidth (~100-115 GB/s vs 130-295 GB/s for 2S)"
+  },
+  "vocab_freq_empirical_gate_reverted": {
+    "file": "arcane/share/muse-vocab-freq.txt",
+    "status": "REVERTED cleanly to HEAD via git checkout (file absent from git diff --stat)",
+    "method": "ASCII-first o200k_base merge-rank prior (0..255 bytes + first 30,432 ASCII o200k IDs + 200000..200031 specials + next 18,432 ASCII o200k IDs)",
+    "offline_report": {
+      "source": "/tmp/w2w_vocab_freq_v2_report.json",
+      "old_zero_count_rows": 18054,
+      "new_zero_count_rows": 0,
+      "new_min_count": 849,
+      "new_max_count": 50000,
+      "prose_combined_tokens": 199,
+      "prose_oov_30k_old_pct": 29.648,
+      "prose_oov_30k_new_pct": 17.588,
+      "prose_oov_49k_old_pct": 18.593,
+      "prose_oov_49k_new_pct": 11.055
+    },
+    "live_topk_v2_abba_regression": {
+      "source": "/tmp/wave2w_live.json abba_summary",
+      "df2_spd_m16": {
+        "ratio_1_over_0": 0.9508,
+        "delta_pct": -4.92,
+        "mean_d_tok_s_0_to_1": [
+          109.7235,
+          104.3283
+        ],
+        "wave2u_delta_pct": 4.47
+      },
+      "wide_adapt_112": {
+        "group_key": "topk_v2_df2_spd_wide_adapt_112",
+        "ratio_1_over_0": 0.85,
+        "delta_pct": -15.0,
+        "mean_d_tok_s_0_to_1": [
+          117.8258,
+          100.1573
+        ],
+        "wave2u_delta_pct": -7.49
+      },
+      "df2_ll_s7_ddtree": {
+        "group_key": "topk_v2_df2_ll_s7_ddtree",
+        "ratio_1_over_0": 0.9522,
+        "delta_pct": -4.78,
+        "mean_d_tok_s_0_to_1": [
+          60.0558,
+          57.1836
+        ],
+        "wave2u_delta_pct": -3.65,
+        "lossless_shas": "100% match topk0 (all_topk1_match_topk0_sha=true)"
+      },
+      "conclusion": "All 3 live topk_v2_abba groups regressed vs Wave-2U (+4.47% / -7.49% / -3.65%) despite better offline OOV. File order, not merge prior alone, determines acceptance; reverted to HEAD. Feeds Wave-2X Rank #3."
+    }
+  },
+  "audits": {
+    "codex_astra_6_3_xhigh_cumul_2u_2w": {
+      "model": "gpt-6.3-astra",
+      "reasoning_effort": "xhigh",
+      "session_id": "01a2b337-4fe8-75b1-b650-843dd21be70b",
+      "tokens": 283274,
+      "log": "/tmp/w2w_astra_xhigh.log",
+      "verdict": "FIX-FIRST",
+      "counts": {
+        "P0": 0,
+        "P1": 1,
+        "P2": 4,
+        "P3": 3
+      },
+      "folded": [
+        "P1-1: Q6_K R=1 MR>8 p1/p2 dot-product separation in SimtXmxAheadKernel restoring Wave-2S NaN-sign behavior + strict memcmp==0 gate on edge=0,1,2,3,6 vs both Wave-2Q and GemvMRKernel + edge=4 strict memcmp vs GemvMRKernel for 2W ahead rows + exact non-NaN bit equality everywhere (verified checks=6220 failures=0 over 40,120 rows)",
+        "P2-2: muse-vocab-freq.txt reverted to HEAD after live empirical regression",
+        "P2-3: assign_head/assign_step format-guarded field-by-field copies avoiding uninitialized ESIMD members (hn.qh in Q6_K, sn.qh/sn.sc in Q5_K)",
+        "P2-4: scoped RAII Rollback struct in init_df2_short_head catching alloc_dev std::runtime_error reserve-limit/null failures alongside sycl::exception and std::bad_alloc, restoring d.allocs and d.total_vram_bytes",
+        "P2-5: non-reusable kq_tag sentinel on a.kq_tag / s.use.int8 before try_int8 and try_df2_head_topk (prior metadata restored only on guaranteed no-submission refusal)",
+        "P3-1: 32 independent activation rows (instead of repeating 16) + 4-matrix case coverage in test_muse_2r_simtxmx_gpu.cpp so M=17/31 catch wrong second-chunk offsets",
+        "P3-2: Mats::width() sums only active 0..count slots and mats_ok rejects nonzero inactive n[i] widths"
+      ],
+      "deferred": [
+        "P3-3: xe2_sampler.hpp oversized history-window narrowing (outside muse_tu.o scope; muse_glimmer_sample.hpp part already guarded in Wave-2V)"
+      ]
+    },
+    "carbon_pro": {
+      "verdict": "FIX-FIRST",
+      "counts": {
+        "P0": 0,
+        "P1": 1,
+        "P2": 1,
+        "P3": 4
+      },
+      "folded": [
+        "P1-1: vocab-freq empirical revert to HEAD (same regression caught in topk_v2_abba)",
+        "P2-1: exact_rows() runtime guard + static_assert for MR=9..15 ahead template specializations",
+        "P3-4: kq_head=fast|exact logged in stderr startup line for observability"
+      ]
+    }
+  },
+  "live_verification": {
+    "source_json": "/tmp/wave2w_live.json",
+    "source_log": "/tmp/w2w_live.log",
+    "verdict": "WAVE2W_LIVE_ALL_PASS",
+    "all_pass": true,
+    "failures": [],
+    "sections": [
+      "ll_df2_abba",
+      "topk_v2_abba",
+      "regression",
+      "safety"
+    ],
+    "effort": "low",
+    "card": 0,
+    "total_cases": 25,
+    "hygiene": {
+      "errors_nonnull": 0,
+      "sha_mismatches_total": 0,
+      "new_gpu_faults_total": 0,
+      "TOTAL_NEW_GPU_FAULTS": 0,
+      "load_s_min": 7.27,
+      "load_s_max": 8.37
+    },
+    "ll_df2_abba": {
+      "protocol": "ABBA 0->1->1->0 on B70_MUSE_SIMTXMX_WM (wm0 vs wm1), ctx=8192, kv=f16, mode=lossless, draft=True, B70_MUSE_DDTREE=1, B70_MUSE_DF2_FAST_DRAFT=1, B70_MUSE_FAST_LOAD=1, B70_PROF=1; B70_MUSE_DF2_HEAD_FAST_LL=0 and B70_MUSE_Q8P_SIMTXMX_WM=0 held fixed in these arms to isolate Track 1",
+      "df2_ll_s15_ddtree": {
+        "spec": 15,
+        "mean_d_wm0_tok_s": 48.5966,
+        "mean_d_wm1_tok_s": 54.7353,
+        "mean_d_ratio": 1.1263,
+        "mean_d_delta_pct": 12.63,
+        "std3_ratio": 1.1252,
+        "per_job_d_ratio": {
+          "code": 1.1226,
+          "math": 1.1266,
+          "prose": 1.125,
+          "math_g128": 1.1282
+        },
+        "gate_up_ms_0_to_1": [
+          60.3701,
+          49.2449
+        ],
+        "head_ms_0_to_1": [
+          6.0975,
+          4.5276
+        ],
+        "df2_head_ms_0_to_1": [
+          2.0614,
+          1.7163
+        ],
+        "all_wm1_match_wm0_sha": true,
+        "all_exact_golden_enforced": true
+      },
+      "df2_ll_s7_ddtree": {
+        "spec": 7,
+        "mean_d_wm0_tok_s": 55.2186,
+        "mean_d_wm1_tok_s": 60.07,
+        "mean_d_ratio": 1.0879,
+        "mean_d_delta_pct": 8.79,
+        "std3_ratio": 1.0888,
+        "per_job_d_ratio": {
+          "code": 1.0868,
+          "math": 1.09,
+          "prose": 1.0887,
+          "math_g128": 1.086
+        },
+        "gate_up_ms_0_to_1": [
+          33.6167,
+          29.2312
+        ],
+        "head_ms_0_to_1": [
+          3.2832,
+          2.8425
+        ],
+        "df2_head_ms_0_to_1": [
+          2.9749,
+          1.7336
+        ],
+        "all_wm1_match_wm0_sha": true,
+        "all_exact_golden_enforced": true
+      },
+      "df2_ll_s3": {
+        "spec": 3,
+        "mean_d_wm0_tok_s": 51.1792,
+        "mean_d_wm1_tok_s": 51.1638,
+        "mean_d_ratio": 0.9997,
+        "mean_d_delta_pct": -0.03,
+        "per_job_d_ratio": {
+          "code": 0.9999,
+          "math": 0.9996,
+          "prose": 0.9996
+        },
+        "all_wm1_match_wm0_sha": true,
+        "all_exact_golden_enforced": true
+      }
+    },
+    "plain_ll": {
+      "ctx": 8192,
+      "kv": "f16",
+      "mode": "lossless",
+      "draft": false,
+      "load_s": 7.27,
+      "sha_pass": "5/5",
+      "jobs": {
+        "code": {
+          "prefill_tok_s": 545.433,
+          "prefill_ms": 344.68,
+          "decode_tok_s": 22.417,
+          "n": 256,
+          "sha12": "dfddca5525e4"
+        },
+        "math": {
+          "prefill_tok_s": 683.303,
+          "prefill_ms": 298.55,
+          "decode_tok_s": 22.437,
+          "n": 256,
+          "sha12": "6b8fa94bc693"
+        },
+        "prose": {
+          "prefill_tok_s": 631.823,
+          "prefill_ms": 284.89,
+          "decode_tok_s": 22.435,
+          "n": 256,
+          "sha12": "2876ef1b54c0"
+        },
+        "P2048_prose": {
+          "prefill_tok_s": 797.11,
+          "prefill_ms": 2569.28,
+          "decode_tok_s": 28.512,
+          "n": 4,
+          "sha12": "72bbf20b2ce6"
+        },
+        "P4096_prose": {
+          "prefill_tok_s": 780.555,
+          "prefill_ms": 5247.55,
+          "decode_tok_s": 21.066,
+          "n": 1,
+          "sha12": "e3e04cea2f5e"
+        }
+      }
+    },
+    "lossless_golden_sha12": {
+      "code": "dfddca5525e4",
+      "math": "6b8fa94bc693",
+      "prose": "2876ef1b54c0",
+      "math_g128": "41873888adcf",
+      "P2048_prose": "72bbf20b2ce6",
+      "P4096_prose": "e3e04cea2f5e"
+    },
+    "safety": {
+      "ok": true,
+      "mode_sequence": "0/1/0/2/0",
+      "mode0_a": "14e42e803951",
+      "mode1": "14e42e803951",
+      "mode0_b": "14e42e803951",
+      "mode2": "14e42e803951",
+      "mode0_c": "14e42e803951",
+      "code64": "874876ba89b7",
+      "cli_391": true,
+      "cli_returncode": 0,
+      "cli_17x23_ok": true,
+      "new_gpu_faults": 0
+    }
+  },
+  "wave_2x_scout_queued": [
+    {
+      "rank": 1,
+      "idea": "1-fold MT=4 WM=1 + kPastL2 + qkv_mixed for qkv_gate/wo/head at M=17..32",
+      "expected_gain": "+2.8-3.5% on wide_adapt_112"
+    },
+    {
+      "rank": 2,
+      "idea": "Cooperative H_WG=16 SLM Q8_0->FP16 GQA16 decode",
+      "expected_gain": "+3-4% at 32K context scaling to +16-22% at 256K context"
+    },
+    {
+      "rank": 3,
+      "idea": "Real OOD corpus + 49,152 shortlist + extra_bands eviction for df2 shortlist vocab frequency (replacing the reverted ASCII-only merge-rank prior)",
+      "expected_gain": "Fix OOD recall gap exposed by Wave-2W vocab-freq live regression"
+    }
+  ],
+  "receipts_only_task_hygiene": {
+    "files_written": [
+      "results/muse-glimmer-1x-wave2w.json",
+      "results/muse-glimmer-1x-wave2w.md",
+      "CURRENT.md (prepended Wave-2W entry only)"
+    ],
+    "source_or_test_files_edited": false,
+    "git_commit_or_push": false,
+    "builds_or_gpu_commands_run_by_receipts_task": false
+  }
+}

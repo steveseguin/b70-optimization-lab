@@ -594,6 +594,9 @@ class MuseGlimmerGraph final : public ModelGraph {
     // line. With it those rows are the most frequent ones, copied from the head (134 MiB of Q5_K at 30720, which auto then is), and hold
     // 98 to 99.9% of code/math/prose tokens. Without it they are the first of the vocabulary (auto: 49152), which miss 4 to 11%.
     const bool df2_head_topk_env_ = env_flag("B70_MUSE_DF2_HEAD_TOPK", false);
+    // Wave-2W, B70_MUSE_DF2_HEAD_FAST_LL = 1 (default) | 0: under B70_MUSE_DF2_FAST_DRAFT=1 in Lossless, allow the drafter's head
+    // projection to use kq_int8 (target verification remains 100% exact 0-ULP). Small rows < min_m stay on SimtXmx.
+    const bool df2_head_fast_ll_ = env_flag("B70_MUSE_DF2_HEAD_FAST_LL", true);
     int df2_shortlist_ = 0;   // parsed only once head_topk is eligible (never breaks Q4_K / disabled configs)
     // B70_MUSE_DDTREE_FILL = 0 (default) | 1: a wide tree uses all its rows, unless B70_MUSE_DDTREE_CUT is set.
     // B70_MUSE_DDTREE_GRAFT = 1 (default) | 0: what followed the last tokens earlier in this context becomes a branch of the tree.
@@ -700,40 +703,53 @@ class MuseGlimmerGraph final : public ModelGraph {
         if (bytes + id_bytes > budget)
             return why = "needs " + std::to_string((bytes + id_bytes) >> 20) + " MiB, " + std::to_string(budget >> 20) + " MiB left", false;
         const size_t mark = d.allocs.size(), used = d.total_vram_bytes;
-        auto rollback = [&]() {
-            bool wait_ok = true;
-            try { d.q.wait(); } catch (...) { wait_ok = false; }
-            if (wait_ok) {
-                while (d.allocs.size() > mark) {
-                    sycl::free(d.allocs.back(), d.ctx);
-                    d.allocs.pop_back();
+        struct Rollback {
+            decltype(d)& dev;
+            size_t mark, used;
+            bool committed = false;
+            void release() {
+                if (committed || dev.allocs.size() == mark) return;
+                dev.q.wait();
+                while (dev.allocs.size() > mark) {
+                    sycl::free(dev.allocs.back(), dev.ctx);
+                    dev.allocs.pop_back();
                 }
-                d.total_vram_bytes = used;
+                dev.total_vram_bytes = used;
             }
-        };
+            ~Rollback() {
+                if (committed || dev.allocs.size() == mark) return;
+                try { release(); } catch (...) {}
+            }
+        } rollback{d, mark, used};
+        uint32_t* ids = nullptr;
+        uint8_t* w = nullptr;
         try {
-            auto* const ids = d.alloc_dev<uint32_t>(base.ids.size());
-            auto* const w = d.alloc_dev<uint8_t>(bytes);
+            try {
+                ids = d.alloc_dev<uint32_t>(base.ids.size());
+                w = d.alloc_dev<uint8_t>(bytes);
+            } catch (const std::runtime_error& e) {
+                // alloc_dev() throws std::runtime_error for reserve-limit or null allocations before submitting work.
+                rollback.release();
+                return why = e.what(), false;
+            }
             d.q.memcpy(ids, base.ids.data(), id_bytes);
             const bool ok = muse::kq::gather_rows(d.q, head_.type, head_.ptr, head_.N, head_.K, ids, rows, w);
             d.q.wait_and_throw();   // before base.ids goes
             if (!ok) {
-                rollback();
+                rollback.release();
                 return why = "rows refused", false;
             }
             tok_in_base_ = std::move(base.in_base);
             band_base_mask_ = std::move(base.band_mask);
             df2_short_head_ = w;
             df2_base_tok_ids_ = ids;
+            rollback.committed = true;
         } catch (const sycl::exception& e) {
-            if (e.code() != sycl::errc::memory_allocation) {
-                rollback();
-                throw;
-            }
-            rollback();
+            if (e.code() != sycl::errc::memory_allocation) throw;
+            rollback.release();
             return why = e.what(), false;
         } catch (const std::bad_alloc& e) {
-            rollback();
+            rollback.release();
             return why = e.what(), false;
         }
         df2_shortlist_ = rows;
@@ -1868,7 +1884,32 @@ public:
                 [this](int r, int k) -> Bf16x2Scratch& { return bf16x2_scratch(devs_[r].q, k); });
             // The drafter reads the target's head. Its own launch_gemm cannot, once the head is in tiles.
             if (head_.kq_xmx && !assistant_->split())
-                assistant_->set_kq_head([this](const float* src, float* dst, int rows) { project(devs_[0].q, head_, src, dst, rows); });
+                assistant_->set_kq_head([this](const float* src, float* dst, int rows) {
+                    if (df2_fast_draft_ && df2_head_fast_ll_ && quality_.mode == QualityMode::Lossless && kq_int8_on() &&
+                        rows >= (head_.type == GGML_Q8_0_P ? q8p_min_m_ : kq_min_m_) && head_.K <= bf16x2_max_k_) {
+                        auto& a = ranks_[0];
+                        auto& queue = devs_[0].q;
+                        auto& s = bf16x2_scratch(queue, head_.K);
+                        const bool p32 = kq_use_p32(rows);
+                        const auto prev_tag = a.kq_tag;
+                        const auto prev_use = s.use.int8;
+                        a.kq_tag.set(s.use, nullptr, 0, 0);   // non-reusable sentinel before any partial submission
+                        muse::kq::Mats m{.type = head_.type};
+                        m.add(head_.ptr, dst, head_.N);
+                        const size_t cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
+                        const bool ok = head_.type == GGML_Q8_0_P
+                                            ? muse::q8p::try_int8(queue, m, src, s.prefill_packed, cap, head_.K, rows, false, 0, p32)
+                                            : muse::kq::try_int8(queue, m, src, s.prefill_packed, cap, head_.K, rows, false, false, 0, p32);
+                        if (ok) {
+                            a.kq_tag.set(s.use, src, rows, head_.K, p32);
+                            a.kq_tag.x = nullptr;
+                            return;
+                        }
+                        a.kq_tag = prev_tag;
+                        s.use.int8 = prev_use;
+                    }
+                    project(devs_[0].q, head_, src, dst, rows);
+                });
             const bool head_topk_env = df2_head_topk_env_ && kq_int8_on() && kq_min_m_ <= 15 &&
                                        head_.kq_xmx && head_.type != GGML_Q8_0_P && !assistant_->split();
             if (head_topk_env) df2_shortlist_ = muse::df2::parse_df2_shortlist(std::getenv("B70_MUSE_DF2_HEAD_SHORTLIST"));
@@ -1903,8 +1944,9 @@ public:
                 std::fprintf(stderr, "[Muse] DFlash-2 int8 DPAS: %s, prefill %s (lossless %s)\n",
                              int8_.on && assistant_->uniform_tiles() && quality_.xmx && quality_.bf16x2_dpas ? "on" : "off",
                              draft_uniform_prefill() ? "uniform" : "generic", df2_fast_active ? "too" : "off");
-            std::fprintf(stderr, "[Muse] DFlash-2 fast draft in lossless: %s\n",
-                         !df2_fast_draft_ ? "off" : df2_fast_active ? "on (balanced drafter kernels, exact target)" : "on (limited by active drafter flags, exact target)");
+            std::fprintf(stderr, "[Muse] DFlash-2 fast draft in lossless: %s (kq_head=%s)\n",
+                         !df2_fast_draft_ ? "off" : df2_fast_active ? "on (balanced drafter kernels, exact target)" : "on (limited by active drafter flags, exact target)",
+                         df2_head_fast_ll_ ? "fast" : "exact");
 #endif
             for (auto& d : devs_) d.q.wait_and_throw();
         }
@@ -2700,7 +2742,14 @@ private:
             args.base_tok_ids = df2_base_tok_ids_;
             args.extra_skip_host = df2_extra_skip_.data();
         }
-        if (!muse::kq::try_df2_head_topk(queue, args)) return false;
+        const auto prev_tag = a.kq_tag;
+        const auto prev_use = s.use.int8;
+        a.kq_tag.set(s.use, nullptr, 0, 0);   // non-reusable sentinel before launch_quant() can overwrite prefill_packed
+        if (!muse::kq::try_df2_head_topk(queue, args)) {
+            a.kq_tag = prev_tag;
+            s.use.int8 = prev_use;
+            return false;
+        }
         // prefill_packed holds rounded rows now. An empty use.int8 would say that the last BF16 planes are still there, so set the mark,
         // and forget x: a.norm soon holds other values, and nobody reads these rows again.
         a.kq_tag.set(s.use, norm, rows, cfg_.n_embd);
