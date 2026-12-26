@@ -1712,23 +1712,32 @@ public:
 #ifndef B70_XE_LPG
     // graft_toks: see build_ddtree_from_lattice().
     void propose_tree(int pos, int32_t anchor, int n_draft, int tree_nodes, float tree_temp, float tree_cut,
-                      DdTreePlan& out_plan, const int32_t* graft_toks = nullptr, int graft_len = 0) {
-        propose_with(pos, anchor, n_draft, [&](const float* gates) {
-            const size_t slots = n_draft * topk;
-            prof_emit(queue_.parallel_for(sycl::nd_range<1>(slots * 16, 16),
-                LatticeScoreKernel{cand_, counts_, pred_, succ_, gates, d_scores_, d_cand_ids_, anchor}));
-            auto read = [&](const auto* device, auto* pinned, auto* fallback, size_t count) {
-                const size_t bytes = count * sizeof(*device);
-                if (pinned) b70::enqueue_pinned_host_store_words(queue_, device, pinned, bytes);
-                else queue_.memcpy(fallback, device, bytes);
-            };
-            read(d_cand_ids_, cand_ids_pinned_, host_ids_.data(), slots);
-            read(d_scores_, scores_pinned_, host_scores_.data(), slots * topk);
-        });
+                      DdTreePlan& out_plan, const int32_t* graft_toks = nullptr, int graft_len = 0,
+                      float wide_adapt_ratio = 0.f, bool* out_clipped = nullptr) {
+        if (out_clipped) *out_clipped = false;
+        try {
+            propose_with(pos, anchor, n_draft, [&](const float* gates) {
+                const size_t slots = n_draft * topk;
+                prof_emit(queue_.parallel_for(sycl::nd_range<1>(slots * 16, 16),
+                    LatticeScoreKernel{cand_, counts_, pred_, succ_, gates, d_scores_, d_cand_ids_, anchor}));
+                auto read = [&](const auto* device, auto* pinned, auto* fallback, size_t count) {
+                    const size_t bytes = count * sizeof(*device);
+                    if (pinned) b70::enqueue_pinned_host_store_words(queue_, device, pinned, bytes);
+                    else queue_.memcpy(fallback, device, bytes);
+                };
+                read(d_cand_ids_, cand_ids_pinned_, host_ids_.data(), slots);
+                read(d_scores_, scores_pinned_, host_scores_.data(), slots * topk);
+            });
+        } catch (...) {
+            // Drain any in-flight copies referencing df2_extra_bands_ or pageable host buffers before unwind.
+            try { queue_.wait(); } catch (...) {}
+            throw;
+        }
         const double start = prof_acc_ ? wall_ms() : 0.0;
         out_plan = build_ddtree_from_lattice(anchor, n_draft, cand_ids_pinned_ ? cand_ids_pinned_ : host_ids_.data(),
                                              scores_pinned_ ? scores_pinned_ : host_scores_.data(),
-                                             tree_nodes, tree_temp, tree_cut, graft_toks, graft_len);
+                                             tree_nodes, tree_temp, tree_cut, graft_toks, graft_len,
+                                             wide_adapt_ratio, out_clipped);
         if (prof_acc_) prof_acc_->add_host("df2_host_ddtree", wall_ms() - start);
     }
 

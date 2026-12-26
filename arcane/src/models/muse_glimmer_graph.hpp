@@ -66,8 +66,11 @@ inline int muse_verify_chunk_width() noexcept {
     static const int width = [] {
         const char* s = std::getenv("B70_VERIFY_CHUNK");
         if (!s || !*s) return df2::kVerifyTreeMaxRows;
-        const int v = std::atoi(s);
-        return (v < 1) ? 1 : ((v > df2::kVerifyTreeMaxRows) ? df2::kVerifyTreeMaxRows : v);
+        char* end = nullptr;
+        errno = 0;
+        const long v = std::strtol(s, &end, 10);
+        if (end == s || *end || errno == ERANGE) return df2::kVerifyTreeMaxRows;
+        return (v < 1) ? 1 : ((v > df2::kVerifyTreeMaxRows) ? df2::kVerifyTreeMaxRows : int(v));
     }();
     return width;
 }
@@ -579,6 +582,13 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool wide_tree_active() const {
         return wide_rows_ && ddtree_active_ && quality_.mode != QualityMode::Lossless && int8_.enabled(quality_.mode) && !sampling_active();
     }
+    // Wave-2Q, B70_MUSE_WIDE_ADAPT = auto (on iff wide tree active) | 1 | 0: clip a wide tree back to 16 rows when the
+    // first 16 nodes already hold nearly all the mass. B70_MUSE_WIDE_ADAPT_RATIO (default 1.12, [1, 4]) is E_all / E_16.
+    const bool wide_adapt_on_ = muse::env_auto_switch("B70_MUSE_WIDE_ADAPT");
+    const float wide_adapt_ratio_ = muse::df2::parse_wide_adapt_ratio(std::getenv("B70_MUSE_WIDE_ADAPT_RATIO"));
+    bool wide_adapt_active() const {
+        return head_.kq_xmx && wide_tree_active() && wide_adapt_on_;
+    }
 
     // Wave-2O, for targets whose head is in the tiles of muse::kq or muse::q8p (kq_xmx): one with a Q4_K head keeps its trees and its path.
     // B70_MUSE_DF2_HEAD_TOPK = 0 (default) | 1: a Q5_K / Q6_K head and the drafter's top 16 in one int8 launch without logits. Drafts only.
@@ -671,7 +681,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool spec_stats_ = false;
     struct SpecStats {
         int steps = 0, guessed = 0, kept = 0;
-        int tree_steps = 0, tree_branch_hits = 0;
+        int tree_steps = 0, tree_branch_hits = 0, wide_clipped_steps = 0;
         int through[muse::df2::max_rows] = {};
     } stats_;
     std::vector<int32_t> history_;
@@ -1707,6 +1717,9 @@ public:
                 std::fprintf(stderr, "[Muse] DFlash-2 df2_head_topk: %s, shortlist %s, tree fill %s, graft %s\n", head_topk ? "on" : "off",
                              !head_topk ? "unused" : df2_base_bands_ * 16 < cfg_.vocab_size ? std::to_string(df2_base_bands_ * 16).c_str() : "full",
                              wide_tree_active() && ddtree_fill_env_ && !ddtree_cut_explicit_ ? "on" : "off", graft_on() ? "on" : "off");
+            if (wide_rows_ && head_.kq_xmx)
+                std::fprintf(stderr, "[Muse] DFlash-2 wide_adapt: %s, ratio %.3f (when wide tree active)\n",
+                             wide_adapt_on_ ? "auto/on" : "off", wide_adapt_ratio_);
 #endif
             sync_assistant_quality();
 #ifndef B70_XE_LPG
@@ -1936,7 +1949,8 @@ public:
                          stats_.steps, stats_.guessed, stats_.kept, stats_.through[1]);
             for (int k = 2; k <= pmax; ++k) std::fprintf(stderr, ",%d", stats_.through[k]);
             if (stats_.tree_steps)
-                std::fprintf(stderr, " tree_steps=%d tree_branch_hits=%d", stats_.tree_steps, stats_.tree_branch_hits);
+                std::fprintf(stderr, " tree_steps=%d tree_branch_hits=%d wide_clipped_steps=%d",
+                             stats_.tree_steps, stats_.tree_branch_hits, stats_.wide_clipped_steps);
             std::fputc('\n', stderr);
         }
         prof_report();
@@ -2050,8 +2064,11 @@ public:
                 ProfScope prof(devs_[0].q, prof_);
                 prof.span("df2_draft");
                 assistant_->set_prof(prof_);
+                bool wide_clipped = false;
                 assistant_->propose_tree(pos_, cur, n_draft, tree_nodes, ddtree_temp_, ddtree_cut(), plan,
-                                         graft_len ? graft : nullptr, graft_len);
+                                         graft_len ? graft : nullptr, graft_len,
+                                         wide_adapt_active() ? wide_adapt_ratio_ : 0.f, &wide_clipped);
+                if (spec_stats_) stats_.wide_clipped_steps += wide_clipped;
             }
             n = plan.n - 1;
             for (int i = 0; i < plan.n; ++i)
@@ -2831,10 +2848,11 @@ private:
                     bool launched;
                     if constexpr (Q8) {
                         const muse::GqaQ8Cache kv{w.k_q8, w.k_sc, w.v_q8, w.v_sc};
+                        const bool use_s8 = q8_kv_s8_dpas_ && !uniform_q4k_;
                         launched = wide ? muse::try_launch_muse_gqa16_xmx_q8_wide(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
-                                                                                  scale, w.plan.window, wide, gq, &gated_records, q8_kv_s8_dpas_)
+                                                                                  scale, w.plan.window, wide, gq, &gated_records, use_s8)
                                         : muse::try_launch_muse_gqa16_xmx_q8(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
-                                                                             scale, w.plan.window, meta, gq, &gated_records, q8_kv_s8_dpas_);
+                                                                             scale, w.plan.window, meta, gq, &gated_records, use_s8);
                     } else {
                         launched = wide ? muse::try_launch_muse_gqa16_xmx_wide(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                                scale, w.plan.window, wide, gq, &gated_records)
@@ -2865,7 +2883,7 @@ private:
             if constexpr (Q8) {
                 if (muse::fa2_128_q8_policy_enabled(fa2_128_q8_, lossless, true, verify_mode_on())) {
                     const muse::Fa2Q8Args fa{a.q, w.k_q8, w.v_q8, w.k_sc, w.v_sc, attn, M, kv_pos, h.h_local, h.kv_local, w.plan.window, scale};
-                    if (q8_kv_s8_dpas_ ? muse::try_launch_fa2_128_q8_s8(queue, fa, D) : muse::try_launch_fa2_128_q8(queue, fa, D)) return;
+                    if (q8_kv_s8_dpas_ && !uniform_q4k_ ? muse::try_launch_fa2_128_q8_s8(queue, fa, D) : muse::try_launch_fa2_128_q8(queue, fa, D)) return;
                 }
             } else {
                 if (muse::fa2_128_policy_enabled(fa2_128_, lossless, false, verify_mode_on()) &&
@@ -3292,9 +3310,10 @@ private:
         const int count = scores * V;
         prof_emit(queue.parallel_for(sycl::nd_range<1>(((count + 255) / 256) * 256, 256),
                                       MuseSampleLogits{logits_, count, cfg_.final_logit_softcap, cfg_.logit_scale}));
-        prof.end();
+        prof.span("sample");
         if (scores == 1) {
             *out = sample_last_row_1rank(queue, logits_, V, pos_ + M);
+            prof.end();
             return;
         }
         // The engine has already appended the anchor. Only the proposed
@@ -3318,6 +3337,7 @@ private:
         sampler::sample_rows_1rank(queue, logits_, scores, V, sampling_, positions, histories, picks, &sampler_scratch_);
         for (int m = 0; m < scores; ++m)
             out[m] = picks[m] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[m]);
+        prof.end();
     }
 };
 

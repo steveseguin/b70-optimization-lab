@@ -1,0 +1,845 @@
+{
+  "wave": "2Q",
+  "title": "Adaptive Wide-Tree M=16/M=32 Width (B70_MUSE_WIDE_ADAPT) + ExactTeamKernel Track-B Revert Postmortem (muse_tu.o ONLY)",
+  "models": "models: opus=exact-team-proto(reverted) kimi=k3.2-flash(wide-adapt+tests+runner+receipts) astra=xhigh-audit carbon=scout+audit",
+  "model_stamp": "models: opus=exact-team-proto(reverted) kimi=k3.2-flash(wide-adapt+tests+runner+receipts) astra=xhigh-audit carbon=scout+audit",
+  "models_breakdown": {
+    "opus": "exact-team-proto(reverted)",
+    "kimi": "k3.2-flash(wide-adapt+tests+runner+receipts)",
+    "astra": "xhigh-audit",
+    "carbon": "scout+audit"
+  },
+  "date": "2026-12-26",
+  "host": "steve-b70s",
+  "device": "1x Arc Pro B70 card 0 (BMG-G31)",
+  "model": "Muse Glimmer 1.5",
+  "target_weights": "UD-Q5_K_XL",
+  "draft_weights": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M (dflash-Q4_K_M)",
+  "base_head": "5b1741c259",
+  "base_note": "Wave-2P over upstream Wave-30E 111a906aa2",
+  "tu_scope": "muse_tu.o ONLY for b70_engine — zero edits to arcane/include/**, deepseek41_*.hpp, MuseLayerKvDesc (7-field ABI untouched), or Q4_K Meta",
+  "binaries": {
+    "final_sha256": "0704aa358542929f87a4ded6a4649069d74b581a249a932d06d55a1fe93a329a",
+    "final_size": "245M",
+    "dual_installed_paths": [
+      "arcane/build/b70_engine",
+      "/home/steve/.local/bin/b70_engine"
+    ]
+  },
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5791,
+    "kernels_delta": 4,
+    "kernels_delta_note": "+4 vs Wave-2P (5787 -> 5791), from Wave-30E mla_moe_tu.o; Track A adds +0 kernels",
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 19,
+    "private_delta": 0,
+    "thread_buffer_kernels": 44,
+    "thread_buffer_delta": 0,
+    "new_or_changed": []
+  },
+  "track_a_shipped": {
+    "scope": "muse_tu.o ONLY",
+    "files": [
+      "arcane/src/models/muse_glimmer_dflash_host.hpp",
+      "arcane/src/models/muse_glimmer_dflash.hpp",
+      "arcane/src/models/muse_glimmer_graph.hpp",
+      "arcane/tests/test_muse_2o_ddtree_graft_cpu.cpp"
+    ],
+    "features": {
+      "B70_MUSE_WIDE_ADAPT": "auto/1/0; default on iff wide tree active (and wide_rows_ && head_.kq_xmx per startup eligibility log)",
+      "B70_MUSE_WIDE_ADAPT_RATIO": "default 1.12, clamped [1.0, 4.0], parsed via parse_wide_adapt_ratio()",
+      "wide_clipped_steps": "exact counter via bool* out_clipped",
+      "prof_span_sample": "prof.span(\"sample\") around sample_*_1rank() (after prof.end(), so pick->df2_commit sample window is timed cleanly)"
+    },
+    "defaults_unchanged": {
+      "kv_default": "--kv f16",
+      "B70_MUSE_WIDE_TREE": "0 (default OFF, so adaptive width is opt-in via WIDE_TREE=1)",
+      "extra_default_vram_bytes": 0,
+      "q4k_meta": "untouched",
+      "MuseLayerKvDesc_abi": "7-field ABI untouched",
+      "mode_lossless": "100% 0-ULP"
+    }
+  },
+  "track_b_reverted": {
+    "file": "arcane/src/models/muse_glimmer_exact_team.hpp",
+    "status": "reverted cleanly to HEAD (0 Track B source changes in final binary)",
+    "full_track_b_result": "Opus 5.6 full Track B regressed M=256/512 by -9% to -34%",
+    "isolated_test": {
+      "kept_from_head": [
+        "load_w64/load_w32 streaming",
+        "NB=3",
+        "stage_*",
+        "decode_k45",
+        "fence/split_barrier"
+      ],
+      "changed_only": "x+w-reuse consumer loop",
+      "spills": 0,
+      "kernels": 11,
+      "m512_gate_up_us": {
+        "track_b": 4903.38,
+        "head": 3227
+      },
+      "m512_gate_up2_us": {
+        "track_b": 10092.42,
+        "head": 6579
+      },
+      "m512_regression_pct": -34,
+      "m256_us": {
+        "down_q5k": 2223.37,
+        "down_q6k": 1860.84,
+        "qkv_gate": 480.86,
+        "wo_q8p": 401.19
+      },
+      "correctness": "split_x_2 / 0-ULP mismatch under manual compile flags"
+    },
+    "key_lesson": "c[MT*NT] register-pressure interleaving collapses Xe2 occupancy even at 0 spills."
+  },
+  "env_switches": {
+    "B70_MUSE_WIDE_ADAPT": {
+      "values": "auto/1/0",
+      "default": "on iff wide tree active (B70_MUSE_WIDE_TREE=1; WIDE_TREE itself defaults 0)"
+    },
+    "B70_MUSE_WIDE_ADAPT_RATIO": {
+      "default": "1.12",
+      "clamp": "[1.0, 4.0]",
+      "parser": "parse_wide_adapt_ratio()"
+    },
+    "B70_MUSE_WIDE_TREE": {
+      "default": "0 (unchanged)"
+    }
+  },
+  "audits": {
+    "icpx_ocloc_running_during_audits": 0,
+    "carbon_pro": {
+      "id": "453ade57",
+      "verdict": "PASS",
+      "summary": "0 P0 / 0 P1 / 3 P2 / 4 info",
+      "p0": 0,
+      "p1": 0,
+      "p2": 3,
+      "info": 4
+    },
+    "codex_astra_6_3_xhigh": {
+      "scope": "cumulative 2O-2Q",
+      "tokens": 173617,
+      "verdict": "FIX-FIRST",
+      "summary": "0 P0 / 2 P1 / 3 P2 / 3 info",
+      "p0": 0,
+      "p1": 2,
+      "p2": 3,
+      "info": 3
+    },
+    "folded_fixes_all_inside_muse_tu_o": [
+      "Astra P1 #1 (Q4_K Meta isolation): added head_.kq_xmx to wide_adapt_active() and !uniform_q4k_ to q8_kv_s8_dpas_ dispatch",
+      "Astra P1 #2 (async UAF on submit throw): wrapped propose_with() in propose_tree() with try/catch draining queue_.wait() before rethrow",
+      "Both P2 (wide_clipped_steps false-positives): added bool* out_clipped = nullptr to build_ddtree_from_lattice & propose_tree",
+      "Carbon P2 #2 (ratio env parsing): extracted parse_wide_adapt_ratio() rejecting leading whitespace, trailing text, errno==ERANGE (incl. subnormals), non-finite, <=0 with stderr warning & 1.12 fallback",
+      "Astra P2 #4 (startup log): report configured eligibility when wide_rows_ && head_.kq_xmx",
+      "Astra P2 #5 (atoi UB): replaced std::atoi in muse_verify_chunk_width() with checked std::strtol",
+      "Carbon Info #4: removed redundant prof.end() before prof.span(\"sample\")"
+    ],
+    "deferred_p2_followup": "Wave-2K fallback EsimdGqa16SplitKQ8 sum==NaN partition drop (Carbon P2 #3) — kept muse_glimmer_gqa16_decode.hpp untouched to avoid spill churn in non-default fallback; noted for next Q8 KV wave"
+  },
+  "cpu_and_syntax_verification": {
+    "asan_ubsan_test": "arcane/tests/test_muse_2o_ddtree_graft_cpu.cpp",
+    "verdict_line": "CPU_MUSE_2O_GRAFT PASS checks=3082 failures=0",
+    "checks": 3082,
+    "failures": 0,
+    "coverage_note": "includes 9 invalid parse_wide_adapt_ratio cases + out_clipped tests",
+    "syntax_check": "BMG + explicit -DB70_XE_LPG -fsyntax-only on muse_tu.cpp: SYN_EXPLICIT_LPG_OK"
+  },
+  "live_verification": {
+    "source_file": "/tmp/wave2q_live.json",
+    "log_file": "/tmp/w2q_live.log",
+    "verdict": "WAVE2Q_LIVE_ALL_PASS",
+    "all_pass": true,
+    "failures": [],
+    "total_new_gpu_faults": 0,
+    "engine": "/home/steve/llm-optimizations/arcane/build/b70_engine",
+    "effort": "low",
+    "card": 0,
+    "headline_df2_spd_wide_adapt_112": {
+      "mean_decode_tok_s": 118.029,
+      "vs_df2_spd_m16_x": 1.0759,
+      "vs_df2_spd_m16_mean_tok_s": 109.703,
+      "vs_static_wide32_pct": 5.38,
+      "vs_static_wide32_mean_tok_s": 112.007,
+      "beats_both_m16_and_static_wide32_on_prompts": "3/3 (code 113.539 vs 94.587/112.486; math 177.943 vs 172.721/165.302; prose 62.605 vs 61.800/58.232)",
+      "wide_clipped_last": 22,
+      "wall_ms_range": [
+        51.21,
+        51.58
+      ],
+      "wall_ms_mean": 51.411,
+      "static_wide32_wall_ms_range": [
+        53.09,
+        53.55
+      ]
+    },
+    "df2_spd_summary": {
+      "df2_spd_m16": {
+        "mean_decode_tok_s": 109.703,
+        "vs_m16_x": 1.0,
+        "wide_clipped_last": 0
+      },
+      "df2_spd_wide32_static": {
+        "mean_decode_tok_s": 112.007,
+        "vs_m16_x": 1.021,
+        "wide_clipped_last": 0
+      },
+      "df2_spd_wide_adapt_108": {
+        "mean_decode_tok_s": 114.425,
+        "vs_m16_x": 1.043,
+        "wide_clipped_last": 6
+      },
+      "df2_spd_wide_adapt_112": {
+        "mean_decode_tok_s": 118.029,
+        "vs_m16_x": 1.0759,
+        "wide_clipped_last": 22
+      },
+      "df2_spd_wide_adapt_116": {
+        "mean_decode_tok_s": 112.175,
+        "vs_m16_x": 1.0225,
+        "wide_clipped_last": 49
+      }
+    },
+    "df2_bal_summary": {
+      "df2_bal_m16": {
+        "mean_decode_tok_s": 114.306,
+        "vs_bal_m16_x": 1.0,
+        "wide_clipped_last": 0
+      },
+      "df2_bal_wide_adapt_112": {
+        "mean_decode_tok_s": 113.366,
+        "vs_bal_m16_x": 0.9918,
+        "wide_clipped_last": 22
+      }
+    },
+    "cases": {
+      "plain_ll": {
+        "ctx": 8192,
+        "kv": "f16",
+        "mode": "lossless",
+        "draft": false,
+        "spec": 0,
+        "env_overrides": {
+          "B70_PROF": "1"
+        },
+        "load_s": 33.31,
+        "mean_decode_tok_s": 22.482,
+        "job_means": {
+          "attention_ms": 2.415,
+          "prefill_attention_ms": 6.3696,
+          "prefill_tok_s": 697.5076,
+          "decode_tok_s": 23.4098,
+          "wall_ms": 41.0098,
+          "tok_per_step": 1.0
+        },
+        "wide_clipped_steps_last": null,
+        "new_gpu_faults": 0,
+        "runs": {
+          "code": {
+            "prefill_tok_s": 567.034,
+            "prefill_ms": 331.55,
+            "decode_tok_s": 22.474,
+            "wall_ms": 40.103,
+            "decode_attention_ms": 1.899,
+            "gate_up_ms": 17.6,
+            "down_ms": 10.121,
+            "tok_per_step": 1.0,
+            "sha12": "dfddca5525e4"
+          },
+          "math": {
+            "prefill_tok_s": 695.534,
+            "prefill_ms": 293.3,
+            "decode_tok_s": 22.492,
+            "wall_ms": 40.052,
+            "decode_attention_ms": 1.848,
+            "gate_up_ms": 17.597,
+            "down_ms": 10.118,
+            "tok_per_step": 1.0,
+            "sha12": "6b8fa94bc693"
+          },
+          "prose": {
+            "prefill_tok_s": 638.117,
+            "prefill_ms": 282.08,
+            "decode_tok_s": 22.479,
+            "wall_ms": 40.066,
+            "decode_attention_ms": 1.869,
+            "gate_up_ms": 17.596,
+            "down_ms": 10.102,
+            "tok_per_step": 1.0,
+            "sha12": "2876ef1b54c0"
+          },
+          "P2048_prose": {
+            "prefill_tok_s": 801.782,
+            "prefill_ms": 2554.31,
+            "decode_tok_s": 28.525,
+            "wall_ms": 42.069,
+            "decode_attention_ms": 2.995,
+            "gate_up_ms": 17.864,
+            "down_ms": 10.154,
+            "tok_per_step": 1.0,
+            "sha12": "72bbf20b2ce6"
+          },
+          "P4096_prose": {
+            "prefill_tok_s": 785.071,
+            "prefill_ms": 5217.36,
+            "decode_tok_s": 21.079,
+            "wall_ms": 42.759,
+            "decode_attention_ms": 3.464,
+            "gate_up_ms": 17.904,
+            "down_ms": 10.169,
+            "tok_per_step": 1.0,
+            "sha12": "e3e04cea2f5e"
+          }
+        }
+      },
+      "df2_ll_s3": {
+        "ctx": 8192,
+        "kv": "f16",
+        "mode": "lossless",
+        "draft": true,
+        "spec": 3,
+        "env_overrides": {
+          "B70_PROF": "1"
+        },
+        "load_s": 34.59,
+        "mean_decode_tok_s": 48.063,
+        "job_means": {
+          "attention_ms": 2.119,
+          "prefill_attention_ms": 4.5817,
+          "prefill_tok_s": 623.6907,
+          "decode_tok_s": 48.0633,
+          "wall_ms": 55.345,
+          "tok_per_step": 2.8767
+        },
+        "wide_clipped_steps_last": null,
+        "new_gpu_faults": 0,
+        "runs": {
+          "code": {
+            "prefill_tok_s": 591.846,
+            "prefill_ms": 317.65,
+            "decode_tok_s": 48.665,
+            "wall_ms": 55.111,
+            "decode_attention_ms": 2.195,
+            "gate_up_ms": 22.491,
+            "down_ms": 11.398,
+            "tok_per_step": 2.9,
+            "sha12": "dfddca5525e4"
+          },
+          "math": {
+            "prefill_tok_s": 667.168,
+            "prefill_ms": 305.77,
+            "decode_tok_s": 57.594,
+            "wall_ms": 55.374,
+            "decode_attention_ms": 2.074,
+            "gate_up_ms": 22.667,
+            "down_ms": 11.439,
+            "tok_per_step": 3.45,
+            "sha12": "6b8fa94bc693"
+          },
+          "prose": {
+            "prefill_tok_s": 612.058,
+            "prefill_ms": 294.09,
+            "decode_tok_s": 37.931,
+            "wall_ms": 55.55,
+            "decode_attention_ms": 2.088,
+            "gate_up_ms": 22.747,
+            "down_ms": 11.451,
+            "tok_per_step": 2.28,
+            "sha12": "2876ef1b54c0"
+          }
+        }
+      },
+      "df2_spd_m16": {
+        "ctx": 8192,
+        "kv": "f16",
+        "mode": "speed",
+        "draft": true,
+        "spec": 0,
+        "env_overrides": {
+          "B70_MUSE_WIDE_TREE": "0",
+          "B70_PROF": "1"
+        },
+        "load_s": 34.62,
+        "mean_decode_tok_s": 109.703,
+        "job_means": {
+          "attention_ms": 1.1563,
+          "prefill_attention_ms": 1.856,
+          "prefill_tok_s": 1513.2403,
+          "decode_tok_s": 109.7027,
+          "wall_ms": 47.487,
+          "tok_per_step": 5.5833
+        },
+        "wide_clipped_steps_last": 0,
+        "new_gpu_faults": 0,
+        "runs": {
+          "code": {
+            "prefill_tok_s": 1288.024,
+            "prefill_ms": 145.96,
+            "decode_tok_s": 94.587,
+            "wall_ms": 47.464,
+            "decode_attention_ms": 1.116,
+            "gate_up_ms": 17.812,
+            "down_ms": 10.83,
+            "tok_per_step": 4.81,
+            "sha12": "4eba0d386d7c"
+          },
+          "math": {
+            "prefill_tok_s": 1703.976,
+            "prefill_ms": 119.72,
+            "decode_tok_s": 172.721,
+            "wall_ms": 47.498,
+            "decode_attention_ms": 1.124,
+            "gate_up_ms": 17.805,
+            "down_ms": 10.826,
+            "tok_per_step": 8.79,
+            "sha12": "6b8fa94bc693"
+          },
+          "prose": {
+            "prefill_tok_s": 1547.721,
+            "prefill_ms": 116.3,
+            "decode_tok_s": 61.8,
+            "wall_ms": 47.499,
+            "decode_attention_ms": 1.229,
+            "gate_up_ms": 17.813,
+            "down_ms": 10.817,
+            "tok_per_step": 3.15,
+            "sha12": "9e90791bb033"
+          }
+        }
+      },
+      "df2_spd_wide32_static": {
+        "ctx": 8192,
+        "kv": "f16",
+        "mode": "speed",
+        "draft": true,
+        "spec": 0,
+        "env_overrides": {
+          "B70_MUSE_WIDE_TREE": "1",
+          "B70_MUSE_WIDE_ADAPT": "0",
+          "B70_PROF": "1"
+        },
+        "load_s": 34.71,
+        "mean_decode_tok_s": 112.007,
+        "job_means": {
+          "attention_ms": 1.1967,
+          "prefill_attention_ms": 1.853,
+          "prefill_tok_s": 1501.216,
+          "decode_tok_s": 112.0067,
+          "wall_ms": 53.3023,
+          "tok_per_step": 6.3767
+        },
+        "wide_clipped_steps_last": 0,
+        "new_gpu_faults": 0,
+        "runs": {
+          "code": {
+            "prefill_tok_s": 1283.802,
+            "prefill_ms": 146.44,
+            "decode_tok_s": 112.486,
+            "wall_ms": 53.094,
+            "decode_attention_ms": 1.154,
+            "gate_up_ms": 19.131,
+            "down_ms": 12.332,
+            "tok_per_step": 6.38,
+            "sha12": "8c00036902dc"
+          },
+          "math": {
+            "prefill_tok_s": 1708.257,
+            "prefill_ms": 119.42,
+            "decode_tok_s": 165.302,
+            "wall_ms": 53.545,
+            "decode_attention_ms": 1.158,
+            "gate_up_ms": 19.228,
+            "down_ms": 12.445,
+            "tok_per_step": 9.44,
+            "sha12": "54491a8c5568"
+          },
+          "prose": {
+            "prefill_tok_s": 1511.589,
+            "prefill_ms": 119.08,
+            "decode_tok_s": 58.232,
+            "wall_ms": 53.268,
+            "decode_attention_ms": 1.278,
+            "gate_up_ms": 19.199,
+            "down_ms": 12.349,
+            "tok_per_step": 3.31,
+            "sha12": "404e0ad63dea"
+          }
+        }
+      },
+      "df2_spd_wide_adapt_108": {
+        "ctx": 8192,
+        "kv": "f16",
+        "mode": "speed",
+        "draft": true,
+        "spec": 0,
+        "env_overrides": {
+          "B70_MUSE_WIDE_TREE": "1",
+          "B70_MUSE_WIDE_ADAPT": "1",
+          "B70_MUSE_WIDE_ADAPT_RATIO": "1.08",
+          "B70_PROF": "1"
+        },
+        "load_s": 34.66,
+        "mean_decode_tok_s": 114.425,
+        "job_means": {
+          "attention_ms": 1.1933,
+          "prefill_attention_ms": 1.8723,
+          "prefill_tok_s": 1486.61,
+          "decode_tok_s": 114.4247,
+          "wall_ms": 53.058,
+          "tok_per_step": 6.4733
+        },
+        "wide_clipped_steps_last": 6,
+        "new_gpu_faults": 0,
+        "runs": {
+          "code": {
+            "prefill_tok_s": 1277.868,
+            "prefill_ms": 147.12,
+            "decode_tok_s": 106.638,
+            "wall_ms": 53.352,
+            "decode_attention_ms": 1.138,
+            "gate_up_ms": 19.195,
+            "down_ms": 12.394,
+            "tok_per_step": 6.07,
+            "sha12": "f654987e2453"
+          },
+          "math": {
+            "prefill_tok_s": 1660.021,
+            "prefill_ms": 122.89,
+            "decode_tok_s": 174.127,
+            "wall_ms": 52.748,
+            "decode_attention_ms": 1.159,
+            "gate_up_ms": 19.05,
+            "down_ms": 12.217,
+            "tok_per_step": 9.81,
+            "sha12": "6e2c398b7abd"
+          },
+          "prose": {
+            "prefill_tok_s": 1521.941,
+            "prefill_ms": 118.27,
+            "decode_tok_s": 62.509,
+            "wall_ms": 53.074,
+            "decode_attention_ms": 1.283,
+            "gate_up_ms": 19.133,
+            "down_ms": 12.27,
+            "tok_per_step": 3.54,
+            "sha12": "17813685a9e0"
+          }
+        }
+      },
+      "df2_spd_wide_adapt_112": {
+        "ctx": 8192,
+        "kv": "f16",
+        "mode": "speed",
+        "draft": true,
+        "spec": 0,
+        "env_overrides": {
+          "B70_MUSE_WIDE_TREE": "1",
+          "B70_MUSE_WIDE_ADAPT": "1",
+          "B70_MUSE_WIDE_ADAPT_RATIO": "1.12",
+          "B70_PROF": "1"
+        },
+        "load_s": 34.62,
+        "mean_decode_tok_s": 118.029,
+        "job_means": {
+          "attention_ms": 1.2203,
+          "prefill_attention_ms": 1.86,
+          "prefill_tok_s": 1505.4097,
+          "decode_tok_s": 118.029,
+          "wall_ms": 51.411,
+          "tok_per_step": 6.4933
+        },
+        "wide_clipped_steps_last": 22,
+        "new_gpu_faults": 0,
+        "runs": {
+          "code": {
+            "prefill_tok_s": 1290.5,
+            "prefill_ms": 145.68,
+            "decode_tok_s": 113.539,
+            "wall_ms": 51.208,
+            "decode_attention_ms": 1.38,
+            "gate_up_ms": 18.634,
+            "down_ms": 11.801,
+            "tok_per_step": 6.22,
+            "sha12": "623da30ffc15"
+          },
+          "math": {
+            "prefill_tok_s": 1704.688,
+            "prefill_ms": 119.67,
+            "decode_tok_s": 177.943,
+            "wall_ms": 51.575,
+            "decode_attention_ms": 1.146,
+            "gate_up_ms": 18.726,
+            "down_ms": 11.944,
+            "tok_per_step": 9.81,
+            "sha12": "6e2c398b7abd"
+          },
+          "prose": {
+            "prefill_tok_s": 1521.041,
+            "prefill_ms": 118.34,
+            "decode_tok_s": 62.605,
+            "wall_ms": 51.45,
+            "decode_attention_ms": 1.135,
+            "gate_up_ms": 18.749,
+            "down_ms": 11.876,
+            "tok_per_step": 3.45,
+            "sha12": "b463b681a54c"
+          }
+        }
+      },
+      "df2_spd_wide_adapt_116": {
+        "ctx": 8192,
+        "kv": "f16",
+        "mode": "speed",
+        "draft": true,
+        "spec": 0,
+        "env_overrides": {
+          "B70_MUSE_WIDE_TREE": "1",
+          "B70_MUSE_WIDE_ADAPT": "1",
+          "B70_MUSE_WIDE_ADAPT_RATIO": "1.16",
+          "B70_PROF": "1"
+        },
+        "load_s": 34.92,
+        "mean_decode_tok_s": 112.175,
+        "job_means": {
+          "attention_ms": 1.1763,
+          "prefill_attention_ms": 1.8567,
+          "prefill_tok_s": 1505.645,
+          "decode_tok_s": 112.175,
+          "wall_ms": 50.1303,
+          "tok_per_step": 6.0533
+        },
+        "wide_clipped_steps_last": 49,
+        "new_gpu_faults": 0,
+        "runs": {
+          "code": {
+            "prefill_tok_s": 1290.145,
+            "prefill_ms": 145.72,
+            "decode_tok_s": 97.04,
+            "wall_ms": 50.136,
+            "decode_attention_ms": 1.131,
+            "gate_up_ms": 18.381,
+            "down_ms": 11.56,
+            "tok_per_step": 5.2,
+            "sha12": "74ca301d9755"
+          },
+          "math": {
+            "prefill_tok_s": 1692.525,
+            "prefill_ms": 120.53,
+            "decode_tok_s": 179.768,
+            "wall_ms": 51.04,
+            "decode_attention_ms": 1.151,
+            "gate_up_ms": 18.584,
+            "down_ms": 11.799,
+            "tok_per_step": 9.81,
+            "sha12": "6e2c398b7abd"
+          },
+          "prose": {
+            "prefill_tok_s": 1534.265,
+            "prefill_ms": 117.32,
+            "decode_tok_s": 59.717,
+            "wall_ms": 49.215,
+            "decode_attention_ms": 1.247,
+            "gate_up_ms": 18.216,
+            "down_ms": 11.263,
+            "tok_per_step": 3.15,
+            "sha12": "b6de9ccfd826"
+          }
+        }
+      },
+      "df2_bal_m16": {
+        "ctx": 8192,
+        "kv": "f16",
+        "mode": "balanced",
+        "draft": true,
+        "spec": 0,
+        "env_overrides": {
+          "B70_MUSE_WIDE_TREE": "0",
+          "B70_PROF": "1"
+        },
+        "load_s": 34.69,
+        "mean_decode_tok_s": 114.306,
+        "job_means": {
+          "attention_ms": 1.182,
+          "prefill_attention_ms": 1.8463,
+          "prefill_tok_s": 1516.0837,
+          "decode_tok_s": 114.3063,
+          "wall_ms": 47.5523,
+          "tok_per_step": 5.8267
+        },
+        "wide_clipped_steps_last": 0,
+        "new_gpu_faults": 0,
+        "runs": {
+          "code": {
+            "prefill_tok_s": 1306.009,
+            "prefill_ms": 143.95,
+            "decode_tok_s": 97.66,
+            "wall_ms": 47.775,
+            "decode_attention_ms": 1.308,
+            "gate_up_ms": 17.888,
+            "down_ms": 10.837,
+            "tok_per_step": 5.0,
+            "sha12": "449dd4dd1a13"
+          },
+          "math": {
+            "prefill_tok_s": 1689.581,
+            "prefill_ms": 120.74,
+            "decode_tok_s": 185.553,
+            "wall_ms": 47.486,
+            "decode_attention_ms": 1.127,
+            "gate_up_ms": 17.791,
+            "down_ms": 10.832,
+            "tok_per_step": 9.44,
+            "sha12": "6b8fa94bc693"
+          },
+          "prose": {
+            "prefill_tok_s": 1552.661,
+            "prefill_ms": 115.93,
+            "decode_tok_s": 59.706,
+            "wall_ms": 47.396,
+            "decode_attention_ms": 1.111,
+            "gate_up_ms": 17.844,
+            "down_ms": 10.808,
+            "tok_per_step": 3.04,
+            "sha12": "8f11167316bf"
+          }
+        }
+      },
+      "df2_bal_wide_adapt_112": {
+        "ctx": 8192,
+        "kv": "f16",
+        "mode": "balanced",
+        "draft": true,
+        "spec": 0,
+        "env_overrides": {
+          "B70_MUSE_WIDE_TREE": "1",
+          "B70_MUSE_WIDE_ADAPT": "1",
+          "B70_MUSE_WIDE_ADAPT_RATIO": "1.12",
+          "B70_PROF": "1"
+        },
+        "load_s": 34.72,
+        "mean_decode_tok_s": 113.366,
+        "job_means": {
+          "attention_ms": 1.2237,
+          "prefill_attention_ms": 1.8517,
+          "prefill_tok_s": 1476.6467,
+          "decode_tok_s": 113.3663,
+          "wall_ms": 51.839,
+          "tok_per_step": 6.28
+        },
+        "wide_clipped_steps_last": 22,
+        "new_gpu_faults": 0,
+        "runs": {
+          "code": {
+            "prefill_tok_s": 1235.948,
+            "prefill_ms": 152.11,
+            "decode_tok_s": 103.973,
+            "wall_ms": 52.142,
+            "decode_attention_ms": 1.378,
+            "gate_up_ms": 18.845,
+            "down_ms": 12.005,
+            "tok_per_step": 5.8,
+            "sha12": "97dc7d862c3a"
+          },
+          "math": {
+            "prefill_tok_s": 1684.558,
+            "prefill_ms": 121.1,
+            "decode_tok_s": 177.721,
+            "wall_ms": 51.655,
+            "decode_attention_ms": 1.149,
+            "gate_up_ms": 18.75,
+            "down_ms": 11.948,
+            "tok_per_step": 9.81,
+            "sha12": "6e2c398b7abd"
+          },
+          "prose": {
+            "prefill_tok_s": 1509.434,
+            "prefill_ms": 119.25,
+            "decode_tok_s": 58.405,
+            "wall_ms": 51.72,
+            "decode_attention_ms": 1.144,
+            "gate_up_ms": 18.807,
+            "down_ms": 11.952,
+            "tok_per_step": 3.23,
+            "sha12": "f130bc9e2988"
+          }
+        }
+      }
+    },
+    "sample_span_note": "prof.span(\"sample\") shipped around sample_*_1rank(), but /tmp/wave2q_live.json does not export a sample_ms field (per-job attn/wall/gate_up/down/tok_per_step recorded).",
+    "regression_and_safety": {
+      "plain_ll": {
+        "pass_0ulp": "5/5",
+        "sha_ok": {
+          "code": true,
+          "math": true,
+          "prose": true,
+          "P2048_prose": true,
+          "P4096_prose": true
+        },
+        "sha12s": {
+          "code": "dfddca5525e4",
+          "math": "6b8fa94bc693",
+          "prose": "2876ef1b54c0",
+          "P2048_prose": "72bbf20b2ce6",
+          "P4096_prose": "e3e04cea2f5e"
+        },
+        "decode_tok_s": {
+          "code": 22.474,
+          "math": 22.492,
+          "prose": 22.479,
+          "P2048_prose": 28.525,
+          "P4096_prose": 21.079
+        },
+        "prefill_tok_s": {
+          "code": 567.034,
+          "math": 695.534,
+          "prose": 638.117,
+          "P2048_prose": 801.782,
+          "P4096_prose": 785.071
+        }
+      },
+      "df2_ll_s3": {
+        "pass_0ulp": "3/3",
+        "sha_ok": {
+          "code": true,
+          "math": true,
+          "prose": true
+        },
+        "sha12s": {
+          "code": "dfddca5525e4",
+          "math": "6b8fa94bc693",
+          "prose": "2876ef1b54c0"
+        },
+        "decode_tok_s": {
+          "code": 48.665,
+          "math": 57.594,
+          "prose": 37.931
+        }
+      },
+      "safety_shas": {
+        "mode0_a": "14e42e803951",
+        "mode1": "14e42e803951",
+        "mode0_b": "14e42e803951",
+        "mode2": "14e42e803951",
+        "mode0_c": "14e42e803951",
+        "code64": "874876ba89b7"
+      },
+      "safety_ok": true,
+      "o_mode_sequence_x5_sha12": "14e42e803951",
+      "code64_sha12": "874876ba89b7",
+      "cli_391": true,
+      "cli_returncode": 0,
+      "cli_17x23_ok": true
+    }
+  },
+  "next_wave2r_scout_preview": {
+    "async_pinned_double_buffered_loader": "model load 33.4 s -> ~4-8 s (live load_s in Wave-2Q was 33.31-34.71 s)",
+    "exact_team_kernel": "multi-thread staging",
+    "simt_xmx_kernel": "MR*R=16 0-ULP"
+  }
+}

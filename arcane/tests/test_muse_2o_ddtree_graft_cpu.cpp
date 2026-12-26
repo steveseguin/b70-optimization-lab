@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -440,6 +441,266 @@ void test_pre_w2o_byte_exact() {
     }
     std::printf("pre-Wave-2O byte-exact configurations: %d\n", cases);
 }
+
+// ---- 4. Wave-2Q wide_adapt_ratio -------------------------------------------------------------------------------
+bool throws_invalid_arg(const std::function<void()>& fn) {
+    try { fn(); } catch (const std::invalid_argument&) { return true; } catch (...) { return false; }
+    return false;
+}
+
+// Reference frontier selection: returns nodes[i].logp in selection order (i = 0 .. count-1), before grafting.
+std::vector<double> ref_frontier_logps(int32_t anchor, int n_draft, const int32_t* cand_ids,
+                                       const float* scores, int tree_nodes, float tree_temp, float tree_cut) {
+    using df2::kVerifyTreeMaxRows;
+    using df2::topk;
+    using df2::vocab;
+    struct Node { int parent, depth, slot; int32_t token; double logp; };
+    Node nodes[kVerifyTreeMaxRows], frontier[(kVerifyTreeMaxRows - 1) * topk];
+    nodes[0] = {-1, 0, 0, anchor, 0.};
+    int count = 1, end = 0;
+    while (count <= tree_nodes) {
+        const int u = count - 1;
+        const auto& node = nodes[u];
+        const int d = node.depth;
+        if (d < n_draft) {
+            const auto* ids = cand_ids + d * topk;
+            const auto* row = scores + (d * topk + node.slot) * topk;
+            const int begin = end;
+            double peak = -std::numeric_limits<double>::infinity();
+            for (int k = 0; k < topk; ++k) {
+                if (ids[k] < 0 || ids[k] >= vocab || !std::isfinite(row[k])) continue;
+                int j = begin;
+                while (j < end && frontier[j].token != ids[k]) ++j;
+                if (j < end && row[frontier[j].slot] >= row[k]) continue;
+                if (j == end) ++end;
+                frontier[j] = {u, d + 1, k, ids[k], row[k]};
+                peak = std::max(peak, double(row[k]));
+            }
+            if (end > begin) {
+                double sum = 0.;
+                for (int j = begin; j < end; ++j) {
+                    frontier[j].logp = (frontier[j].logp - peak) / tree_temp;
+                    sum += std::exp(frontier[j].logp);
+                }
+                const double base = node.logp - std::log(sum);
+                for (int j = begin; j < end; ++j) frontier[j].logp += base;
+            }
+        }
+        if (!end) break;
+        auto* best = std::min_element(frontier, frontier + end, [](const Node& a, const Node& b) {
+            if (a.logp != b.logp) return a.logp > b.logp;
+            if (a.parent != b.parent) return a.parent < b.parent;
+            return a.slot < b.slot;
+        });
+        if (std::exp(best->logp) < tree_cut) break;
+        nodes[count++] = *best;
+        *best = frontier[--end];
+    }
+    std::vector<double> out(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) out[size_t(i)] = nodes[i].logp;
+    return out;
+}
+
+void frontier_energy(const std::vector<double>& logps, double& e16, double& e_all) {
+    e16 = 0.;
+    e_all = 0.;
+    for (int i = 0; i < df2::max_rows && i < int(logps.size()); ++i) e16 += std::exp(logps[size_t(i)]);
+    e_all = e16;
+    for (int i = df2::max_rows; i < int(logps.size()); ++i) e_all += std::exp(logps[size_t(i)]);
+}
+
+void test_wide_adapt_ratio() {
+    using df2::build_ddtree_from_lattice;
+    const Lattice peaked(15, 0.0f, -6.0f, -6.0f);
+    const Lattice moderate(15, 0.0f, -1.5f, -2.5f);
+    const Lattice flat(15, 0.0f, 0.0f, 0.0f);
+    const Lattice branchy(15, 0.0f, -0.6f, -1.2f);
+    const std::vector<const Lattice*> lats = {&peaked, &moderate, &flat, &branchy};
+    const int32_t graft[] = {90001, 90002, 90003};
+
+    // (a) 0.f exact byte-for-byte parity with default (7/8/9-arg defaults).
+    int zero_cases = 0;
+    for (const Lattice* lp : lats) {
+        for (int nd : {3, 7, 15}) {
+            for (int B : {7, 15, 31}) {
+                for (float cut : {0.0f, 0.02f}) {
+                    for (int gmode = 0; gmode < 2; ++gmode) {
+                        const int32_t* g = gmode ? graft : nullptr;
+                        const int gl = gmode ? 3 : 0;
+                        const auto def = build_ddtree_from_lattice(4242, nd, lp->ids.data(), lp->scores.data(), B, 1.f, cut, g, gl);
+                        const auto r0 = build_ddtree_from_lattice(4242, nd, lp->ids.data(), lp->scores.data(), B, 1.f, cut, g, gl, 0.f);
+                        const auto def7 = build_ddtree_from_lattice(4242, nd, lp->ids.data(), lp->scores.data(), B, 1.f, cut);
+                        const auto r0_7 = build_ddtree_from_lattice(4242, nd, lp->ids.data(), lp->scores.data(), B, 1.f, cut, nullptr, 0, 0.f);
+                        check(same_plan_bytes(def, r0) && same_plan_bytes(def7, r0_7),
+                              "wide_adapt_ratio=0 matches default byte-for-byte");
+                        ++zero_cases;
+                    }
+                }
+            }
+        }
+    }
+
+    // (b) Predicate-driven sweep: E_all <= ratio * E16 clips to <= 16 parent-closed rows; else exact baseline bytes.
+    int clipped_cases = 0, kept_wide_cases = 0;
+    const float ratios[] = {0.f, 1.0f, std::nextafterf(1.0f, 0.f), 1.02f, 1.05f, 1.12f, 1.25f, 2.0f, 4.0f};
+    for (size_t li = 0; li < lats.size(); ++li) {
+        const Lattice& L = *lats[li];
+        for (int B : {16, 31}) {
+            for (float cut : {0.0f, 0.01f}) {
+                const auto lp = ref_frontier_logps(4242, L.n_draft, L.ids.data(), L.scores.data(), B, 1.f, cut);
+                double e16 = 0., e_all = 0.;
+                frontier_energy(lp, e16, e_all);
+                for (int gm = 0; gm < 2; ++gm) {
+                    const int32_t* g = gm ? graft : nullptr;
+                    const int gl = gm ? 3 : 0;
+                    const auto base = build_ddtree_from_lattice(4242, L.n_draft, L.ids.data(), L.scores.data(), B, 1.f, cut, g, gl, 0.f);
+                    for (float r : ratios) {
+                        const bool want_clip = r > 0.f && lp.size() > size_t(df2::max_rows) && e_all <= double(r) * e16;
+                        const auto got = build_ddtree_from_lattice(4242, L.n_draft, L.ids.data(), L.scores.data(), B, 1.f, cut, g, gl, r);
+                        const std::string tag = "w2q li=" + std::to_string(li) + " B=" + std::to_string(B) +
+                                                " r=" + std::to_string(r) + " gm=" + std::to_string(gm);
+                        if (want_clip) {
+                            check(got.n <= df2::max_rows, tag + ": clipped plan.n <= 16");
+                            check_plan(got, df2::max_rows - 1, L.n_draft, tag + " clipped");
+                            ++clipped_cases;
+                        } else {
+                            check(same_plan_bytes(got, base), tag + ": non-clip matches baseline bytes");
+                            check(got.n == base.n, tag + ": non-clip keeps baseline row count");
+                            if (got.n > df2::max_rows) {
+                                check(got.n <= df2::kVerifyTreeMaxRows, tag + ": wide row count within 32");
+                                ++kept_wide_cases;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    check(clipped_cases > 50, "wide_adapt sweep exercised many clipping cases");
+    check(kept_wide_cases > 20, "wide_adapt sweep exercised many kept-wide cases");
+
+    // Graft insertion into 0..15 after clipping: novel graft path lands inside the clipped tree.
+    int graft_insert_clipped = 0;
+    for (float r1 : {0.f, -1.5f, -2.5f}) {
+        for (float r2 : {-1.0f, -1.5f, -2.0f, -3.0f}) {
+            const Lattice cand_lat(15, 0.0f, r1, r2);
+            const auto lp = ref_frontier_logps(4242, 15, cand_lat.ids.data(), cand_lat.scores.data(), 31, 1.f, 0.0f);
+            double e16 = 0., e_all = 0.;
+            frontier_energy(lp, e16, e_all);
+            const float r = float((e_all / e16) * 1.02) + 0.01f;   // guaranteed E_all <= r * E16
+            const auto got = build_ddtree_from_lattice(4242, 15, cand_lat.ids.data(), cand_lat.scores.data(), 31, 1.f, 0.0f,
+                                                       graft, 3, r);
+            check(got.n <= df2::max_rows, "guaranteed-clip graft case stays <= 16 rows");
+            if (has_path(got, graft, 3)) {
+                check_plan(got, 15, 15, "clipped graft inserted");
+                bool closure16 = got.parent[0] == -1;
+                for (int i = 1; i < got.n; ++i)
+                    if (got.parent[i] < 0 || got.parent[i] >= i || got.parent[i] >= 16) closure16 = false;
+                check(closure16 && got.n <= 16, "graft inserted with parent-closure entirely in rows 0..15");
+                ++graft_insert_clipped;
+            }
+        }
+    }
+    check(graft_insert_clipped >= 3, "graft insertion into 0..15 verified on multiple clipped lattices");
+
+    // (c) Boundary exact equality & small ratio = 1.0f.
+    // Tail underflow lattice: slot 0 logit 0 (logp 0), slots 1..15 logit -800 (exp(logp) == 0.0 in double).
+    // First 16 nodes are root + the 15-deep slot-0 spine (all logp == 0), so e16 == 16.0 and e_all == 16.0 exactly.
+    Lattice under_lat(15, 0.0f, -800.0f, -800.0f);
+    const auto under_lp = ref_frontier_logps(4242, 15, under_lat.ids.data(), under_lat.scores.data(), 31, 1.f, 0.0f);
+    check(under_lp.size() == 32, "underflow lattice builds 32 frontier nodes");
+    double ue16 = 0., ue_all = 0.;
+    frontier_energy(under_lp, ue16, ue_all);
+    check(ue16 == 16.0 && ue_all == ue16, "underflow lattice has exact boundary E_all == E_16");
+    const auto under_base = build_ddtree_from_lattice(4242, 15, under_lat.ids.data(), under_lat.scores.data(), 31, 1.f, 0.0f);
+    const auto under_eq = build_ddtree_from_lattice(4242, 15, under_lat.ids.data(), under_lat.scores.data(), 31, 1.f, 0.0f,
+                                                    nullptr, 0, 1.0f);
+    const auto under_below = build_ddtree_from_lattice(4242, 15, under_lat.ids.data(), under_lat.scores.data(), 31, 1.f, 0.0f,
+                                                       nullptr, 0, std::nextafterf(1.0f, 0.f));
+    check(under_base.n == 32, "underflow baseline keeps 32 rows");
+    check(under_eq.n == 16, "exact equality E_all == E_16 at ratio=1.0f clips to 16 rows");
+    check_plan(under_eq, 15, 15, "underflow exact-equality clipped");
+    check(same_plan_bytes(under_below, under_base), "ratio just below 1.0f keeps 32 rows on exact boundary");
+
+    // Non-degenerate lattices: ratio = 1.0f never clips because tail exp(logp) > 0 strictly.
+    for (const Lattice* lp_lat : lats) {
+        const auto lp = ref_frontier_logps(4242, lp_lat->n_draft, lp_lat->ids.data(), lp_lat->scores.data(), 31, 1.f, 0.0f);
+        double e16 = 0., e_all = 0.;
+        frontier_energy(lp, e16, e_all);
+        check(e_all > e16, "non-degenerate tail has positive E_all - E_16");
+        const auto b = build_ddtree_from_lattice(4242, lp_lat->n_draft, lp_lat->ids.data(), lp_lat->scores.data(), 31, 1.f, 0.0f, nullptr, 0, 0.f);
+        const auto r1 = build_ddtree_from_lattice(4242, lp_lat->n_draft, lp_lat->ids.data(), lp_lat->scores.data(), 31, 1.f, 0.0f, nullptr, 0, 1.0f);
+        check(same_plan_bytes(r1, b) && r1.n > df2::max_rows, "ratio=1.0f keeps 17..32 rows on non-degenerate lattice");
+    }
+
+    // Moderate non-degenerate lattice around its exact e_all/e16 float boundary: neighbors straddle or sit on boundary.
+    {
+        const auto lp = ref_frontier_logps(4242, moderate.n_draft, moderate.ids.data(), moderate.scores.data(), 31, 1.f, 0.0f);
+        double e16 = 0., e_all = 0.;
+        frontier_energy(lp, e16, e_all);
+        float r_mid = float(e_all / e16);
+        for (float r : {std::nextafterf(r_mid, 0.f), r_mid, std::nextafterf(r_mid, 2.f)}) {
+            const bool want_clip = e_all <= double(r) * e16;
+            const auto got = build_ddtree_from_lattice(4242, moderate.n_draft, moderate.ids.data(), moderate.scores.data(),
+                                                       31, 1.f, 0.0f, nullptr, 0, r);
+            check((got.n <= df2::max_rows) == want_clip, "float-ulp boundary neighbor matches exact predicate");
+            check_plan(got, want_clip ? 15 : 31, 15, "boundary neighbor plan");
+        }
+    }
+
+    // (d) E_all > ratio * E16 keeps 17..32 rows explicitly.
+    {
+        const auto lp = ref_frontier_logps(4242, flat.n_draft, flat.ids.data(), flat.scores.data(), 31, 1.f, 0.0f);
+        double e16 = 0., e_all = 0.;
+        frontier_energy(lp, e16, e_all);
+        const float r_small = 1.01f;   // flat lattice ratio e_all/e16 is ~1.0625
+        check(e_all > double(r_small) * e16, "flat lattice satisfies E_all > 1.01 * E_16");
+        const auto kept = build_ddtree_from_lattice(4242, flat.n_draft, flat.ids.data(), flat.scores.data(), 31, 1.f, 0.0f,
+                                                    nullptr, 0, r_small);
+        check(kept.n >= 17 && kept.n <= 32, "E_all > ratio*E_16 keeps 17..32 rows");
+        check_plan(kept, 31, 15, "flat kept wide");
+    }
+
+    // (e) Invalid ratios throw std::invalid_argument (even when otherwise valid with or without graft).
+    const float bad_ratios[] = {-1.f, std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+    for (float br : bad_ratios) {
+        check(throws_invalid_arg([&] {
+                  build_ddtree_from_lattice(4242, 15, flat.ids.data(), flat.scores.data(), 31, 1.f, 0.02f, nullptr, 0, br);
+              }), "invalid wide_adapt_ratio throws invalid_argument (no graft)");
+        check(throws_invalid_arg([&] {
+                  build_ddtree_from_lattice(4242, 15, flat.ids.data(), flat.scores.data(), 31, 1.f, 0.02f, graft, 3, br);
+              }), "invalid wide_adapt_ratio throws invalid_argument (graft)");
+        check(throws_invalid_arg([&] {
+                  build_ddtree_from_lattice(4242, 15, flat.ids.data(), flat.scores.data(), 15, 1.f, 0.02f, nullptr, 0, br);
+              }), "invalid wide_adapt_ratio throws invalid_argument (small B)");
+    }
+
+    // (f) Explicit out_clipped flag & parse_wide_adapt_ratio edge cases.
+    {
+        bool clipped = true;
+        build_ddtree_from_lattice(4242, 15, flat.ids.data(), flat.scores.data(), 31, 1.f, 0.0f, nullptr, 0, 0.f, &clipped);
+        check(!clipped, "out_clipped=false when wide_adapt_ratio=0");
+        clipped = true;
+        build_ddtree_from_lattice(4242, 15, peaked.ids.data(), peaked.scores.data(), 15, 1.f, 0.0f, nullptr, 0, 1.12f, &clipped);
+        check(!clipped, "out_clipped=false when tree_nodes <= 15 (naturally narrow)");
+        clipped = true;
+        build_ddtree_from_lattice(4242, 15, flat.ids.data(), flat.scores.data(), 31, 1.f, 0.0f, nullptr, 0, 1.01f, &clipped);
+        check(!clipped, "out_clipped=false when kept wide");
+        clipped = false;
+        build_ddtree_from_lattice(4242, 15, peaked.ids.data(), peaked.scores.data(), 31, 1.f, 0.0f, nullptr, 0, 1.12f, &clipped);
+        check(clipped, "out_clipped=true when actually clipped from >16 to 16");
+        check(df2::parse_wide_adapt_ratio(nullptr) == 1.12f, "parse_wide_adapt_ratio(null) == 1.12");
+        check(df2::parse_wide_adapt_ratio("") == 1.12f, "parse_wide_adapt_ratio(empty) == 1.12");
+        check(df2::parse_wide_adapt_ratio("1.16") == 1.16f, "parse_wide_adapt_ratio(1.16)");
+        check(df2::parse_wide_adapt_ratio("0.5") == 1.0f, "parse_wide_adapt_ratio(0.5) clamps to 1.0");
+        check(df2::parse_wide_adapt_ratio("9.5") == 4.0f, "parse_wide_adapt_ratio(9.5) clamps to 4.0");
+        for (const char* bad : {" 1.5", "1.5x", "0", "-1", "nan", "inf", "1e-40", "1e50", "bad"})
+            check(df2::parse_wide_adapt_ratio(bad) == 1.12f, std::string("parse_wide_adapt_ratio rejects ") + bad);
+    }
+    std::printf("wide_adapt cases: zero_parity=%d clipped=%d kept_wide=%d graft_insert_clipped=%d\n",
+                zero_cases, clipped_cases, kept_wide_cases, graft_insert_clipped);
+}
 } // namespace
 
 int main() {
@@ -448,6 +709,7 @@ int main() {
         {"find_graft", test_find_graft},
         {"graft_tree", test_graft_tree},
         {"pre_w2o", test_pre_w2o_byte_exact},
+        {"wide_adapt_ratio", test_wide_adapt_ratio},
     };
     for (const auto& c : cases) {
         try {

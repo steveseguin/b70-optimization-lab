@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cctype>
 #include <cstddef>
+#include <cstdio>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -101,9 +102,12 @@ inline int find_ngram_graft(const int32_t* hist, size_t len, int32_t anchor, int
 inline DdTreePlan build_ddtree_from_lattice(int32_t anchor, int n_draft, const int32_t* cand_ids,
                                             const float* scores, int tree_nodes, float tree_temp = 1.f,
                                             float tree_cut = 0.02f, const int32_t* graft_toks = nullptr,
-                                            int graft_len = 0) {
+                                            int graft_len = 0, float wide_adapt_ratio = 0.f,
+                                            bool* out_clipped = nullptr) {
+    if (out_clipped) *out_clipped = false;
     if (!cand_ids || !scores || n_draft < 1 || n_draft > proposals || tree_nodes < 1 || tree_nodes >= kVerifyTreeMaxRows ||
-        !(tree_temp > 0.f && std::isfinite(tree_temp)) || !(tree_cut >= 0.f && tree_cut <= 1.f))
+        !(tree_temp > 0.f && std::isfinite(tree_temp)) || !(tree_cut >= 0.f && tree_cut <= 1.f) ||
+        !(std::isfinite(wide_adapt_ratio) && wide_adapt_ratio >= 0.f))
         throw std::invalid_argument("Muse DDTree: invalid lattice parameters");
 
     // Expansion indices are stable until the final DFS. Each parent contributes
@@ -155,6 +159,19 @@ inline DdTreePlan build_ddtree_from_lattice(int32_t anchor, int n_draft, const i
         if (std::exp(best->logp) < tree_cut) break;
         nodes[count++] = *best;
         *best = frontier[--end];
+    }
+
+    // Wide adapt: when the first max_rows nodes already hold nearly all the lattice mass, drop the tail nodes before grafting.
+    if (wide_adapt_ratio > 0.f && count > max_rows) {
+        double e16 = 0., e_all = 0.;
+        for (int i = 0; i < max_rows; ++i) e16 += std::exp(nodes[i].logp);
+        e_all = e16;
+        for (int i = max_rows; i < count; ++i) e_all += std::exp(nodes[i].logp);
+        if (e_all <= double(wide_adapt_ratio) * e16) {
+            count = max_rows;
+            tree_nodes = max_rows - 1;
+            if (out_clipped) *out_clipped = true;
+        }
     }
 
     bool grafted[kVerifyTreeMaxRows]{};
@@ -283,6 +300,22 @@ inline int parse_wide_tree(const char* s) {
     if (*s < '0' || *s > '9' || (*s == '0' && s[1] != '\0') || *end || (v != 0 && v != 1 && (v < 25 || v > kVerifyTreeMaxRows)))
         throw std::invalid_argument("Muse: B70_MUSE_WIDE_TREE must be 0, 1 or 25..32");
     return v == 1 ? kVerifyTreeMaxRows : int(v);
+}
+
+// B70_MUSE_WIDE_ADAPT_RATIO: default 1.12, clamped to [1.0, 4.0]. Rejects leading whitespace, trailing text,
+// range errors (incl. subnormals), non-finite, and non-positive values with a warning and fallback to 1.12.
+inline float parse_wide_adapt_ratio(const char* s) {
+    constexpr float kDefault = 1.12f;
+    if (!s || !*s) return kDefault;
+    char* end = nullptr;
+    errno = 0;
+    const float v = std::strtof(s, &end);
+    if (std::isspace(static_cast<unsigned char>(*s)) || end == s || *end || errno == ERANGE ||
+        !std::isfinite(v) || v <= 0.f) {
+        std::fprintf(stderr, "[Muse] ignoring invalid B70_MUSE_WIDE_ADAPT_RATIO='%s', using %.2f\n", s, double(kDefault));
+        return kDefault;
+    }
+    return std::min(4.0f, std::max(1.0f, v));
 }
 
 // B70_MUSE_DF2_HEAD_SHORTLIST: the first rows of the head that the drafter scores. Unset or auto: 49152. 0: all of them. Whole blocks of 64.
