@@ -260,5 +260,305 @@ inline void submit_fa2_128(sycl::queue& q, const Fa2Args& a) {
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave 2K: the same on a Q8_0 cache (launch_kv_write_q8): int8 values at [position][K/V head][128], and one FP16 scale per 32 of them
+// at [position][K/V head][4]. The values come as 2D blocks, as above. The rows of the scales are 8 or 16 bytes, less than the 64
+// that a 2D block needs, so they come with one gather of 16 keys whose mask leaves out the keys behind the last one.
+//   K, V   value * scale in FP16, rounded once, as the FP16 cache would hold them. A scale from 512 on (or Inf, NaN) can leave FP16:
+//          a tile of 16 keys with one of those takes k_cold or v_cold, which read the keys one by one and work in FP32.
+// 128 registers: Q 32 + O 64 + S 8 + the tile 8 = 112, as with FP16. Little else fits before it spills: the check is made once per tile,
+// not once per 32 dimensions, the int8 values come in two halves of 2 registers, and they are scaled while they are converted.
+// ---------------------------------------------------------------------------------------------------------------------
+namespace q8kv {
+// The scales of keys k0 .. k0 + 15, [key][4]; 0 for keys above max_k, which are not read. base on 8 bytes, row in bytes.
+ESIMD_INLINE sycl::ext::intel::esimd::simd<sycl::half, 64> scales(const sycl::half* base, uint32_t row, int k0, int max_k) SYCL_ESIMD_FUNCTION {
+    namespace es = sycl::ext::intel::esimd;
+    const es::simd<uint32_t, 16> key(0u, 1u);
+    const es::simd<uint32_t, 16> at = key * row;
+    const es::simd<uint64_t, 16> none = 0;
+    const es::simd_mask<16> in = es::simd<int32_t, 16>(key) <= max_k - k0;
+    const auto* p = reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint8_t*>(base) + size_t(k0) * row);
+    es::simd<uint64_t, 16> w = es::gather<uint64_t, 16>(p, at, in, none);
+    return w.template bit_cast_view<sycl::half>().read();
+}
+// The same with a load per key.
+ESIMD_INLINE sycl::ext::intel::esimd::simd<sycl::half, 64> scales_by_key(const sycl::half* base, uint32_t row, int k0, int max_k) SYCL_ESIMD_FUNCTION {
+    namespace es = sycl::ext::intel::esimd;
+    es::simd<sycl::half, 64> w = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k)
+        if (k0 + k <= max_k)
+            w.template select<4, 1>(k * 4) = es::block_load<sycl::half, 4>(base + size_t(k0 + k) * (row / 2), es::properties{es::alignment<8>});
+    return w;
+}
+// Some scale times -128 is not finite in FP16: 512 and more, Inf and NaN. 511.75 * 128 is the largest finite value.
+ESIMD_INLINE bool needs_fp32(sycl::ext::intel::esimd::simd<sycl::half, 64> scale) SYCL_ESIMD_FUNCTION {
+    const sycl::ext::intel::esimd::simd<uint16_t, 64> bits = scale.template bit_cast_view<uint16_t>();
+    return ((bits & uint16_t(0x7fffu)) >= uint16_t(0x6000u)).any();
+}
+// 16 keys x 16 dimensions for the K products, [dimension / 2][key][2], times the scales of the keys. pitch: bytes - 1, last: the last row.
+ESIMD_INLINE sycl::ext::intel::esimd::simd<sycl::half, 256> k_tile(const uint32_t* base, unsigned pitch, unsigned last, int key, int dt,
+                                                                   sycl::ext::intel::esimd::simd<sycl::half, 16> by_key) SYCL_ESIMD_FUNCTION {
+    namespace es = sycl::ext::intel::esimd;
+    es::simd<sycl::half, 256> b;
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        es::simd<uint32_t, 32> w = sycl::ext::intel::experimental::esimd::lsc_load_2d<uint32_t, 2, 16, 1, true, false>(base, pitch, last, pitch, dt * 4 + h * 2, key);
+        auto x = w.template bit_cast_view<int8_t>();
+        #pragma unroll
+        for (int p = 0; p < 4; ++p)
+            #pragma unroll
+            for (int e = 0; e < 2; ++e)
+                b.template select<16, 2>((h * 4 + p) * 32 + e) =
+                    es::convert<sycl::half>(es::simd<int8_t, 16>(x.template select<16, 4>((p >> 1) * 64 + (p & 1) * 2 + e))) * by_key;
+    }
+    return b;
+}
+// 16 keys x 16 dimensions for the V products, [key / 2][dimension][2], times the scales of the keys.
+ESIMD_INLINE sycl::ext::intel::esimd::simd<sycl::half, 256> v_tile(const int8_t* base, unsigned pitch, unsigned last, int key, int dt,
+                                                                   sycl::ext::intel::esimd::simd<sycl::half, 16> by_key) SYCL_ESIMD_FUNCTION {
+    namespace es = sycl::ext::intel::esimd;
+    es::simd<sycl::half, 256> b;
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        es::simd<int8_t, 128> x = sycl::ext::intel::experimental::esimd::lsc_load_2d<int8_t, 16, 8, 1, false, false>(base, pitch, last, pitch, dt * 16, key + h * 8);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k)
+            b.template select<16, 2>((h * 8 + k) / 2 * 32 + k % 2) =
+                es::convert<sycl::half>(es::simd<int8_t, 16>(x.template select<16, 1>(k * 16))) * sycl::half(by_key[h * 8 + k]);
+    }
+    return b;
+}
+// s[row][key] += q[row] . value * scale in FP32 for the keys up to last. A key that a row does not see may hold anything: the mask comes later.
+ESIMD_INLINE void k_cold(sycl::ext::intel::esimd::simd<float, 128>& s, sycl::ext::intel::esimd::simd<sycl::half, 128> (&q)[8], const int8_t* base,
+                         unsigned pitch, const sycl::half* sc, uint32_t sc_row, int last, int key) SYCL_ESIMD_FUNCTION {
+    namespace es = sycl::ext::intel::esimd;
+    #pragma unroll 1
+    for (int k = 0; k < 16 && key + k <= last; ++k) {
+        const size_t at = size_t(key + k);
+        es::simd<sycl::half, 4> scale = es::block_load<sycl::half, 4>(sc + at * (sc_row / 2), es::properties{es::alignment<8>});
+        const es::simd<uint16_t, 4> sbits = scale.template bit_cast_view<uint16_t>();
+        es::simd<int8_t, 128> x = es::block_load<int8_t, 128>(base + at * (size_t(pitch) + 1u), es::properties{es::alignment<64>});
+        es::simd<float, 8> dot = 0.0f;
+        #pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            const sycl::half sh = sycl::half(scale[dt >> 1]);
+            const bool safe = (uint16_t(sbits[dt >> 1]) & uint16_t(0x7fffu)) < uint16_t(0x6000u);
+            const es::simd<int8_t, 16> xi = x.template select<16, 1>(dt * 16);
+            // Match the fast path's FP16 rounding for safe keys so an invisible oversized key cannot alter visible rows.
+            const es::simd<float, 16> y = safe ? es::convert<float>(es::simd<sycl::half, 16>(es::convert<sycl::half>(xi) * sh))
+                                               : es::convert<float>(xi) * float(sh);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const es::simd<float, 16> z = es::convert<float>(es::simd<sycl::half, 16>(q[dt].template select<16, 1>(r * 16))) * y;
+                dot[r] += es::reduce<float>(z, std::plus<>{});
+            }
+        }
+        const es::simd_mask<16> here = es::simd<int32_t, 16>(0, 1) == k;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) s.template select<16, 1>(r * 16).merge(es::simd<float, 16>(float(dot[r])), here);
+    }
+}
+// acc[dimension / 16][row] += p[row][key] * value * scale in FP32, for the keys that the row sees and no others: a masked key may hold
+// anything. p is used up.
+ESIMD_INLINE void v_cold(sycl::ext::intel::esimd::simd<float, 128> (&acc)[8], sycl::ext::intel::esimd::simd<sycl::half, 128>& p,
+                         sycl::ext::intel::esimd::simd<uint32_t, 8> see, const int8_t* base, unsigned pitch, const sycl::half* sc, uint32_t sc_row,
+                         int last, int key) SYCL_ESIMD_FUNCTION {
+    namespace es = sycl::ext::intel::esimd;
+    #pragma unroll 1
+    for (int k = 0; k < 16 && key + k <= last; ++k) {
+        const size_t at = size_t(key + k);
+        es::simd<sycl::half, 4> scale = es::block_load<sycl::half, 4>(sc + at * (sc_row / 2), es::properties{es::alignment<8>});
+        const es::simd<uint16_t, 4> sbits = scale.template bit_cast_view<uint16_t>();
+        es::simd<int8_t, 128> x = es::block_load<int8_t, 128>(base + at * (size_t(pitch) + 1u), es::properties{es::alignment<64>});
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if ((uint32_t(see[r]) >> k) & 1u) {
+                const float w = float(sycl::half(p[r * 16]));
+                #pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    const sycl::half sh = sycl::half(scale[dt >> 1]);
+                    const bool safe = (uint16_t(sbits[dt >> 1]) & uint16_t(0x7fffu)) < uint16_t(0x6000u);
+                    const es::simd<int8_t, 16> xi = x.template select<16, 1>(dt * 16);
+                    // Match the fast path's FP16 rounding for safe keys so an invisible oversized key cannot alter visible rows.
+                    const es::simd<float, 16> y = safe ? es::convert<float>(es::simd<sycl::half, 16>(es::convert<sycl::half>(xi) * sh))
+                                                       : es::convert<float>(xi) * float(sh);
+                    acc[dt].template select<16, 1>(r * 16) += y * w;
+                }
+            }
+            p.template select<15, 1>(r * 16) = es::simd<sycl::half, 15>(p.template select<15, 1>(r * 16 + 1));
+        }
+    }
+}
+} // namespace q8kv
+
+// Flat: IGC then sees every pointer as one.
+struct Fa2Q8Args {
+    const float* Q;                  // [M, n_heads, 128]
+    const int8_t *K, *V;             // [position, n_kv_heads, 128]
+    const sycl::half *Ksc, *Vsc;     // [position, n_kv_heads, 4]
+    float* out;                      // [M, n_heads, 128]
+    int M, pos0, n_heads, n_kv_heads, swa_window;
+    float scale;
+};
+
+// BY_KEY: the scales with a load per key instead of one gather.
+inline constexpr int kQ8ByKey = 1;
+
+template <int H_WG, int BQ = 8, int GRF = 128, int OPT = 0>
+struct EsimdFa2Attn128Q8Kernel {
+    static constexpr int HD = 128, BK = 16, DT = HD / 16;
+    static_assert((H_WG == 8 || H_WG == 16) && BQ == 8 && GRF == 128);
+    Fa2Q8Args a;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<GRF>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        using hf = sycl::half;
+        constexpr float kNone = -1.0e38f;
+
+        // Reverse causal order: the longest query blocks launch first.
+        const int blocks = (a.M + BQ - 1) / BQ;
+        const int m0 = (blocks - 1 - int(it.get_group(0))) * BQ;
+        const int qh = int(it.get_group(1)) * H_WG + int(it.get_local_id(0));
+        const int kvh = qh / (a.n_heads / a.n_kv_heads);
+
+        // Row r sees keys lo[r] .. hi[r]. Rows past M see none, read as zero and are not written: they lie outside the surface.
+        const es::simd<int32_t, BQ> rows(0, 1);
+        es::simd<int32_t, BQ> hi = rows + (a.pos0 + m0);
+        es::simd<int32_t, BQ> lo = 0;
+        if (a.swa_window > 0) lo = es::max<int32_t>(es::simd<int32_t, BQ>(hi + 1 - a.swa_window), lo);
+        const int min_k = lo[0], max_k = a.pos0 + std::min(m0 + BQ, a.M) - 1;
+        hi.merge(es::simd<int32_t, BQ>(-1), rows >= a.M - m0);
+
+        const unsigned q_pitch = unsigned(a.n_heads * HD) * unsigned(sizeof(float)) - 1u;
+        const unsigned kv_pitch = unsigned(a.n_kv_heads * HD) - 1u;
+        const uint32_t sc_row = uint32_t(a.n_kv_heads) * 8u;
+        es::simd<hf, 128> q[DT];
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt)
+            q[dt] = es::convert<hf>(es::simd<float, 128>(esx::lsc_load_2d<float, 16, 8>(
+                a.Q + size_t(qh) * HD, q_pitch, unsigned(a.M - 1), q_pitch, dt * 16, m0)));
+
+        const auto* k_base = reinterpret_cast<const uint32_t*>(a.K + size_t(kvh) * HD);
+        const int8_t* v_base = a.V + size_t(kvh) * HD;
+        const hf *ks_base = a.Ksc + size_t(kvh) * 4, *vs_base = a.Vsc + size_t(kvh) * 4;
+        const auto load_scales = [&](const hf* p, int k0) SYCL_ESIMD_FUNCTION {
+            if constexpr ((OPT & kQ8ByKey) != 0) return q8kv::scales_by_key(p, sc_row, k0, max_k);
+            else return q8kv::scales(p, sc_row, k0, max_k);
+        };
+
+        es::simd<float, 128> acc[DT];
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt) acc[dt] = 0.0f;
+        es::simd<float, BQ> top = kNone, sum = 0.0f;   // the maximum in units of ln 2
+        const float scale = a.scale * kLog2e;
+
+        #pragma unroll 1
+        for (int k0 = min_k; k0 <= max_k; k0 += BK) {
+            es::simd<float, 128> s = 0.0f;
+            {
+                es::simd<hf, 64> sc = load_scales(ks_base, k0);
+                if (!q8kv::needs_fp32(sc)) [[likely]] {
+                    #pragma unroll
+                    for (int dt = 0; dt < DT; ++dt)
+                        s = xmx::dpas<8, 8, float>(s, q8kv::k_tile(k_base, kv_pitch, unsigned(max_k), k0, dt, sc.template select<16, 4>(dt >> 1)), q[dt]);
+                } else {
+                    q8kv::k_cold(s, q, reinterpret_cast<const int8_t*>(k_base), kv_pitch, ks_base, sc_row, max_k, k0);
+                }
+            }
+
+            // One bit per key that a row sees.
+            const es::simd<int32_t, BQ> zero = 0, most = BK;
+            const es::simd<int32_t, BQ> skip = es::min<int32_t>(es::max<int32_t>(es::simd<int32_t, BQ>(lo - k0), zero), most);
+            const es::simd<int32_t, BQ> count = es::min<int32_t>(es::max<int32_t>(es::simd<int32_t, BQ>(hi - k0 + 1), zero), most);
+            es::simd<uint32_t, BQ> see = es::simd<uint32_t, BQ>(1u) << es::simd<uint32_t, BQ>(count);
+            see -= 1u;
+            see &= es::simd<uint32_t, BQ>(0xffffu) << es::simd<uint32_t, BQ>(skip);
+
+            // Online softmax. A row without a key in this tile keeps its maximum and sum, and P is zero there. Whether a key
+            // counts depends on its position alone.
+            es::simd<hf, 128> p;
+            es::simd<float, BQ> new_top, mass;
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r) {
+                const es::simd_mask<16> off = es::unpack_mask<16>(~uint32_t(see[r]));
+                es::simd<float, 16> x = s.template select<16, 1>(r * 16) * scale;
+                x.merge(kNone, off);
+                const float t = std::max(float(top[r]), es::hmax<float>(x));
+                es::simd<float, 16> e = es::exp2(es::simd<float, 16>(x - t));
+                e.merge(0.0f, off);
+                new_top[r] = t;
+                mass[r] = es::reduce<float>(e, std::plus<>{});
+                p.template select<16, 1>(r * 16) = es::convert<hf>(e);
+            }
+            const es::simd<float, BQ> alpha = es::exp2(es::simd<float, BQ>(top - new_top));
+            sum = sum * alpha + mass;
+            top = new_top;
+            if ((alpha != 1.0f).any()) {   // rare once the largest score is found
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r) {
+                    const float f = alpha[r];
+                    #pragma unroll
+                    for (int dt = 0; dt < DT; ++dt) acc[dt].template select<16, 1>(r * 16) *= f;
+                }
+            }
+
+            es::simd<hf, 64> sc = load_scales(vs_base, k0);
+            if (!q8kv::needs_fp32(sc)) [[likely]] {
+                #pragma unroll
+                for (int dt = 0; dt < DT; ++dt)
+                    acc[dt] = xmx::dpas<8, 8, float>(acc[dt], q8kv::v_tile(v_base, kv_pitch, unsigned(max_k), k0, dt, sc.template select<16, 4>(dt >> 1)), p);
+            } else {
+                q8kv::v_cold(acc, p, see, v_base, kv_pitch, vs_base, sc_row, max_k, k0);
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < BQ; ++r) {
+            const float v = sum[r], f = v != v ? v : v > 0.0f ? 1.0f / v : 0.0f;
+            #pragma unroll
+            for (int dt = 0; dt < DT; ++dt) acc[dt].template select<16, 1>(r * 16) *= f;
+        }
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt)
+            esx::lsc_store_2d<float, 16, 8>(a.out + size_t(qh) * HD, q_pitch, unsigned(a.M - 1), q_pitch, dt * 16, m0, acc[dt]);
+    }
+};
+
+// Host checks only, as fa2_128_ok. The scales are read as 8 bytes per key and head.
+inline bool fa2_128_q8_ok(const Fa2Q8Args& a, int head_dim) noexcept {
+    const auto aligned = [](const void* p, uintptr_t n) { return p && reinterpret_cast<uintptr_t>(p) % n == 0; };
+    constexpr int64_t kSide = int64_t(1) << 24;
+    if (head_dim != 128 || a.M < kFa2MinRows || a.pos0 < 0 || a.swa_window < 0 || a.n_kv_heads < 1 || a.n_heads < 1 ||
+        a.n_heads % a.n_kv_heads || (a.n_heads / a.n_kv_heads) % 8)
+        return false;
+    if (int64_t(a.pos0) + a.M > kSide - 64 || int64_t(a.n_heads) * 128 * int64_t(sizeof(float)) > kSide || int64_t(a.n_kv_heads) * 128 > kSide)
+        return false;
+    return aligned(a.Q, 64) && aligned(a.K, 64) && aligned(a.V, 64) && aligned(a.out, 64) && aligned(a.Ksc, 8) && aligned(a.Vsc, 8);
+}
+
+// The arguments must have passed fa2_128_q8_ok, and n_heads / n_kv_heads must be a multiple of H_WG.
+template <int H_WG, int BQ = 8, int GRF = 128, int OPT = 0>
+inline void submit_fa2_128_q8(sycl::queue& q, const Fa2Q8Args& a) {
+    const size_t blocks = size_t((a.M + BQ - 1) / BQ);
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<2>({blocks * H_WG, size_t(a.n_heads / H_WG)}, {size_t(H_WG), 1}),
+                                    EsimdFa2Attn128Q8Kernel<H_WG, BQ, GRF, OPT>{a}));
+}
+
+// False: nothing was submitted, take launch_gqa_attn_impl<true>. The queue is in order.
+[[nodiscard]] inline bool try_launch_fa2_128_q8(sycl::queue& q, const Fa2Q8Args& a, int head_dim) {
+    if (!q.is_in_order() || !fa2_128_q8_ok(a, head_dim)) return false;
+    submit_fa2_128_q8<8>(q, a);
+    return true;
+}
+
 } // namespace b70::muse
 #endif

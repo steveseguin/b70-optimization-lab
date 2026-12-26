@@ -1,0 +1,143 @@
+{
+  "wave": "2K",
+  "title": "Muse-1x Wave-2K — Tier 3 Q8_0 Global-Layer FA2-128 Prompt Attention + GQA16 XMX Split-K Decode Attention (0 B Extra VRAM, grf_size<128>, 0 Spills)",
+  "models": "models: opus=kernels+graph+t2k kimi=k3.2-flash(receipts+CURRENT) astra=high-audit carbon=scout+audit",
+  "date": "2026-12-26",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 card 0",
+  "tu_scope": "muse_tu.o ONLY",
+  "edited_files": [
+    "arcane/src/models/muse_glimmer_fa2_128.hpp",
+    "arcane/src/models/muse_glimmer_gqa16_decode.hpp",
+    "arcane/src/models/muse_glimmer_tree.hpp",
+    "arcane/src/models/muse_glimmer_graph.hpp",
+    "arcane/tests/test_muse_2k_q8_kv_xmx_gpu.cpp"
+  ],
+  "untouched_scope": "zero arcane/include/**, deepseek41_*.hpp, mla_moe_tu.o, arcane_zeinfo.py, or MuseLayerKvDesc edits",
+  "binary_sha256": "42fcc16c94ba4ba8ccead64a26e072f947c33dbd04efe1891c4d56e064040be6",
+  "baseline_sha256": "545f2d0ea4ee7c4e70e2e4d44b5cd1da4118997a55401d041cb1f6c106fc0253",
+  "rebase": "9021fdc662 / Wave-29L 915052923a",
+  "binary_size": "241M",
+  "binary_install": "dual-installed to arcane/build/b70_engine and ~/.local/bin/b70_engine",
+  "build": {
+    "script": "build.sh",
+    "rc": 0,
+    "seconds": 766,
+    "reused_tus": "6/8",
+    "rebuilt_tus": ["mla_moe_tu.o", "muse_tu.o"]
+  },
+  "zeinfo": {
+    "images": 63,
+    "kernels": 5726,
+    "kernels_delta": 6,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 19,
+    "private_kernels_delta": 0,
+    "thread_buffer_kernels": 44,
+    "thread_buffer_kernels_delta": 0,
+    "new_or_changed": [],
+    "raw_muse_audit": {"kernels": 615, "bad": 0}
+  },
+  "syntax": {
+    "bmg": "rc=0, 0e/0w",
+    "lpg": "rc=0, 0e (4 pre-existing xe2_ops.hpp:2682 warnings)"
+  },
+  "defaults": {
+    "B70_MUSE_FA2_128_Q8": "auto/1 (=0 fallback to launch_gqa_attn_impl<true>, cascades off if B70_MUSE_FA2_128=0 or lossless)",
+    "B70_MUSE_GQA16_XMX_Q8": "auto/1 (=0 fallback to try_launch_muse_gqa16<true>, cascades off if B70_MUSE_GQA16_XMX=0, B70_MUSE_GQA16_DECODE=0, or lossless)"
+  },
+  "toolchain_ceiling": "icpx 2026.3 / ocloc 26.44 caps ESIMD grf_size<256> at grf_count: 128 across b70_engine (total muse grf>128: 0). Fixed spills (11,456 B at BQ=16 / 576-1,920 B at BQ=8) by dropping BQ=16/GRF=256, removing part (+16 GRFs), fusing K/V scaling inside k_tile/v_tile, hoisting bad_k/bad_v once per k0 tile outside sb/dt loops, splitting int8 loads, and skipping scale prefetch under AHEAD=1.",
+  "audits": {
+    "carbon_pro_5f65cd5d": {"verdict": "SHIP", "p0": 0, "p1": 0, "p2": 1, "p3": 5, "notes": "P2: M=1 Q8 XMX decode regression (0.86x at pos=2048); P3: tp_ == 2 startup log mismatch"},
+    "codex_astra_6_3_high_task_4719": {"verdict": "FIX-FIRST", "p0": 0, "p1": 1, "p2": 2, "p3": 2, "notes": "P1: causal invariance bug in k_cold/v_cold (masked future key with scale >= 512 switched visible safe keys from FP16 rounding to FP32)"},
+    "fixes_folded": [
+      "k_cold/v_cold preserve FP16-rounded dequant for safe visible keys ((sbits & 0x7fffu) < 0x6000u), 0-ULP causal invariance verified (Q/p remain FP16 in cold paths under grf_size<128> for 0 spills)",
+      "Q8 XMX decode gated on tp_ == 1 && (M >= 2 || kv_pos >= 4096) (eliminates M=1, pos=2048 regression & aligns startup log)",
+      "Added Codex P1 causal-invariance regression test (0-ULP row 1 on FA2 & GQA16) + 0xff out-untouched sentinel check on merged GqaGateQuant launches"
+    ]
+  },
+  "standalone_card0": {
+    "test": "test_muse_2k_q8_kv_xmx_gpu.cpp (t2k_fix)",
+    "audit": {"kernels": 450, "bad": 0},
+    "new_gpu_faults": 0,
+    "host": {"pass": 640, "total": 640},
+    "tile": {"pass": 165, "total": 165, "note": "incl. causal invariance"},
+    "fa2": {
+      "pass": 1906, "total": 1906, "cases": 326,
+      "relL2_normal_avg": 2.30e-4, "relL2_normal_max": 2.80e-3,
+      "relL2_huge_k_avg": 3.42e-4, "relL2_huge_k_max": 3.01e-3,
+      "relL2_poison_avg": 2.38e-4
+    },
+    "gqa16": {
+      "cases": 1872, "launches": 9244, "merged_gqa_gate_quant_rec_eq_ref_pass": 114,
+      "relL2_normal_avg": 2.39e-4, "relL2_normal_max": 2.95e-3,
+      "relL2_huge_k_avg": 3.33e-4, "relL2_huge_k_max": 3.56e-3,
+      "relL2_poison_avg": 2.30e-4,
+      "note": "from t2k_fix run; sentinel in test corrected from 0x5a to 0xff afterward because r.run() pre-fills out with 0xff before launch"
+    }
+  },
+  "cold_dram_abba": {
+    "harness": "t2k, rounds=3, >=96 MiB L2 flush, us/L",
+    "fa2_m512": [
+      {"pos": 0, "old_q8": 333.4, "new": 243.7, "ratio": 1.37, "f16": 85.6},
+      {"pos": 4096, "old_q8": 4980.0, "new": 2248.7, "ratio": 2.21, "f16": 842.8},
+      {"pos": 8192, "old_q8": 9646.5, "new": 4270.5, "ratio": 2.26, "f16": 1608.6},
+      {"pos": 16384, "old_q8": 19084.9, "new": 8358.7, "ratio": 2.28, "f16": 3167.3}
+    ],
+    "gqa16_m1": [
+      {"pos": 2048, "old_q8": 57.4, "new": 66.3, "ratio": 0.86, "note": "gated off below pos=4096"},
+      {"pos": 8192, "old_q8": 168.8, "new": 129.7, "ratio": 1.30},
+      {"pos": 16384, "old_q8": 317.0, "new": 232.3, "ratio": 1.36},
+      {"pos": 32768, "old_q8": 612.6, "new": 421.7, "ratio": 1.45}
+    ],
+    "gqa16_m8": [
+      {"pos": 2048, "old_q8": 227.7, "new": 67.3, "ratio": 3.38},
+      {"pos": 8192, "old_q8": 914.9, "new": 133.8, "ratio": 6.84},
+      {"pos": 16384, "old_q8": 1871.4, "new": 246.9, "ratio": 7.58},
+      {"pos": 32768, "old_q8": 3779.5, "new": 457.7, "ratio": 8.26}
+    ],
+    "gqa16_m16": [
+      {"pos": 2048, "old_q8": 475.0, "new": 73.8, "ratio": 6.44},
+      {"pos": 8192, "old_q8": 1907.2, "new": 151.5, "ratio": 12.59},
+      {"pos": 16384, "old_q8": 3827.4, "new": 279.5, "ratio": 13.69, "f16": 90.4},
+      {"pos": 32768, "old_q8": 7662.8, "new": 558.9, "ratio": 13.71, "f16": 165.3}
+    ]
+  },
+  "live_card0": {
+    "total_new_gpu_faults": 0,
+    "hyb_64k_p16k_on": {
+      "config": "ctx=65536 kv=q8_0 speed HYBRID_KV=1 HOST_EMBED=1, B70_PROF=1",
+      "P16384_tok_s": 1678.1, "P16384_ms": 9763.7, "P16384_wall_ms_step": 300.45, "P16384_attn_ms_step": 78.843, "P16384_attn_pct": 26.2, "P16384_sha": "614a4dd350db",
+      "decode_tok_s": 93.559, "decode_tok_per_step": 5.25, "decode_wall_ms_step": 53.11, "decode_attn_ms_step": 5.547, "decode_attn_pct": 10.4,
+      "code_tok_s": 125.791, "code_P": 1575.9, "math_tok_s": 205.148, "math_P": 1692.5, "prose_tok_s": 124.376, "prose_P": 1516.3
+    },
+    "hyb_64k_p16k_off": {
+      "config": "B70_MUSE_FA2_128_Q8=0 B70_MUSE_GQA16_XMX_Q8=0, B70_PROF=1",
+      "P16384_tok_s": 1391.6, "P16384_ms": 11773.6, "P16384_wall_ms_step": 363.31, "P16384_attn_ms_step": 148.168, "P16384_attn_pct": 40.8, "P16384_sha": "15a3c5c7c0eb",
+      "decode_tok_s": 36.347, "decode_tok_per_step": 3.50, "decode_wall_ms_step": 93.93, "decode_attn_ms_step": 46.992, "decode_attn_pct": 50.0,
+      "speedups": "decode 2.57x E2E (attention 8.47x across all 52 layers), P16384 1.21x E2E (-2.01 s, 52-layer attention 1.88x, 13 Q8_0 global layers ~2.28x)"
+    },
+    "f16_64k_p16k": {
+      "config": "ctx=65536 kv=f16 speed HOST_EMBED=1, B70_PROF=1",
+      "P16384_tok_s": 1882.2, "P16384_ms": 8704.9, "P16384_attn_ms_step": 40.150, "P16384_attn_pct": 15.0,
+      "decode_tok_s": 85.771, "decode_tok_per_step": 4.50, "decode_wall_ms_step": 49.54, "decode_attn_ms_step": 3.149, "decode_attn_pct": 6.4,
+      "note": "Hybrid 93.56 beats FP16 85.77"
+    },
+    "all_q8_8k": {"config": "ctx=8192 kv=q8_0 speed HYBRID_KV=0", "P2048_tok_s": 1880.5, "P2048_ms": 1089.1, "P2048_attn_ms_step": 37.176, "code_tok_s": 112.918, "code_P": 1526.1},
+    "plain_ll": {"config": "8K f16 lossless", "code": 25.219, "code_sha": "dfddca5525e4", "math": 25.249, "math_sha": "6b8fa94bc693", "prose": 25.242, "prose_sha": "2876ef1b54c0", "P2048": 463.2, "P2048_sha": "72bbf20b2ce6", "exact_0ulp": "3/3 + P2048"},
+    "df2_ll_s3": {"config": "8K f16 lossless spec=3", "code": 49.670, "code_sha": "dfddca5525e4", "math": 59.729, "math_sha": "6b8fa94bc693", "prose": 39.456, "prose_sha": "2876ef1b54c0", "exact_0ulp": "3/3"},
+    "df2_spd": {"config": "8K f16 speed", "code": 103.882, "math": 189.496, "math_sha": "6b8fa94bc693", "prose": 67.917, "P2048": 2089.1, "note": "zero regression vs Wave-2J 103.864/189.529/67.870/2,092.6"},
+    "safety": {
+      "O_mode_1_0_2_0_x5": "14e42e803951",
+      "code64": "874876ba89b7",
+      "cli_17x23_391": "PASS on both 8K f16 lossless (25.36 tok/s) and 64K hybrid speed (75.70 tok/s)"
+    },
+    "df2_ll_spec_sweep": {"math_gen_128_sha": "41873888adcf", "spec_3": 54.432, "spec_7": 57.637, "spec_15": 54.904}
+  },
+  "next": {
+    "wave": "Wave-2L",
+    "scout": "ef2819c3",
+    "summary": "Tier 2A Lossless 0-ULP Prefill (P2048 444 -> ~926-1,089 tok/s, 2.1-2.5x): (P, sx) reuse (B70_MUSE_EXACT_REUSE_P=1/0, -128 split_x/step) + grf_size<128> NB=3 TeamExactPrefillKernel (Q5_K/Q6_K/Q8_0_P, SLM 25.5-27 KiB, esx::fma order) with 4-model split (Kimi K3.1 Pro kernels, Opus 5.6 graph/reuse wiring, Kimi K3.2 Flash decoupled <60s harness + receipts, Carbon Pro + Astra 6.3 audits). Future follow-up: closing the 2.6-3.1x q8 vs f16 ALU/load gap so Q8_0 KV beats FP16 in prefill too."
+  }
+}

@@ -447,6 +447,9 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Wave-1F, auto | 1 | 0: up to 16 rows on the XMX units in Balanced and Speed with FP16 K/V. Lossless keeps the kernels above.
     // B70_MUSE_GQA16_DECODE=0 turns this one off too.
     const bool gqa16_xmx_ = gqa16_decode_ && muse::env_auto_switch("B70_MUSE_GQA16_XMX");
+    // Wave-2K, auto | 1 | 0: the same two on layers with Q8_0 K/V, in Balanced and Speed. Each needs its switch above.
+    const bool fa2_128_q8_ = fa2_128_ && muse::env_auto_switch("B70_MUSE_FA2_128_Q8");
+    const bool gqa16_xmx_q8_ = gqa16_xmx_ && muse::env_auto_switch("B70_MUSE_GQA16_XMX_Q8");
     // Wave-1E, auto | 1 | 0. POST_NORM_FAST: the residual add and the next norm in ESIMD, with the bits of the SIMT kernel, in
     // every mode. The other two hand their result to the next int8 launch as its rounded rows, so they need one: Balanced and
     // Speed only.
@@ -1451,9 +1454,15 @@ public:
             const auto swa = std::count(cfg_.layer_is_swa.begin(), cfg_.layer_is_swa.end(), true);
             kv = "hybrid(" + std::to_string(swa) + "f16+" + std::to_string(cfg_.n_layers - swa) + "q8)";
         }
-        const char* const f16_only = hybrid_kv_ ? "swa" : quality_.q8_kv ? "off" : "on";   // these need FP16 K/V
+        // Which layers run a kernel: those with FP16 K/V, those with Q8_0, or both.
+        const bool has_f16 = hybrid_kv_ || !quality_.q8_kv, has_q8 = hybrid_kv_ || quality_.q8_kv;
+        const auto on_kv = [&](bool f16, bool q8) {
+            f16 = f16 && has_f16, q8 = q8 && has_q8;
+            return !f16 && !q8 ? "off" : f16 && q8 ? "on (f16+q8)" : !hybrid_kv_ ? (q8 ? "on (q8)" : "on (f16)") : q8 ? "global (q8)" : "swa (f16)";
+        };
+        const bool xmx = quality_.xmx && tp_ == 1;
         std::fprintf(stderr, "[Muse] attention: K/V %s, FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off)\n",
-                     kv.c_str(), fa2_128_ ? f16_only : "off", gqa16_decode_ ? "on" : "off", gqa16_xmx_ && tp_ == 1 ? f16_only : "off");
+                     kv.c_str(), on_kv(fa2_128_, fa2_128_q8_), gqa16_decode_ ? "on" : "off", on_kv(xmx && gqa16_xmx_, xmx && gqa16_xmx_q8_));
         if (wide_rows_) {   // every matrix on the int8 kernels, or none of it
             bool all_vnni = uniform_q4k_ && head_.vnni_packed;
             for (const Layer& w : ranks_[0].layers)
@@ -2589,9 +2598,12 @@ private:
         auto attend = [&]<bool Q8>() {
 #ifndef B70_XE_LPG
             const bool lossless = quality_.mode == QualityMode::Lossless;
-            if constexpr (!Q8) {
+            {
+                const int most = wide ? wide_rows_ : muse::df2::max_rows;
                 if (quality_.xmx && (meta || wide || !verify_mode_on() || muse::muse_verify_chunk_cap(M) == M) &&
-                    muse::gqa16_xmx_policy_enabled(gqa16_xmx_, lossless, false, verify_mode_on(), M, wide ? wide_rows_ : muse::df2::max_rows)) {
+                    (Q8 ? (tp_ == 1 && (M >= 2 || kv_pos >= 4096) &&
+                           muse::gqa16_xmx_q8_policy_enabled(gqa16_xmx_q8_, lossless, true, verify_mode_on(), M, most))
+                        : muse::gqa16_xmx_policy_enabled(gqa16_xmx_, lossless, false, verify_mode_on(), M, most))) {
                     muse::GqaGateQuant gq;
                     if (merge_gate_quant_)
                         (void)wo_ready([&](void* act, size_t cap, muse::i8fast::Mode mode) {
@@ -2601,10 +2613,20 @@ private:
                     if (kq_wo && kq_merge_gate_quant_)
                         gq = {a.gate, bf16x2_scratch(queue, w.wo.K).prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_),
                               muse::i8fast::Mode::p256, true, kq_use_p32(M)};
-                    if (wide ? muse::try_launch_muse_gqa16_xmx_wide(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
-                                                                    scale, w.plan.window, wide, gq, &gated_records)
-                             : muse::try_launch_muse_gqa16_xmx(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
-                                                               scale, w.plan.window, meta, gq, &gated_records)) {
+                    bool launched;
+                    if constexpr (Q8) {
+                        const muse::GqaQ8Cache kv{w.k_q8, w.k_sc, w.v_q8, w.v_sc};
+                        launched = wide ? muse::try_launch_muse_gqa16_xmx_q8_wide(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                                                                                  scale, w.plan.window, wide, gq, &gated_records)
+                                        : muse::try_launch_muse_gqa16_xmx_q8(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                                                                             scale, w.plan.window, meta, gq, &gated_records);
+                    } else {
+                        launched = wide ? muse::try_launch_muse_gqa16_xmx_wide(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                                                                               scale, w.plan.window, wide, gq, &gated_records)
+                                        : muse::try_launch_muse_gqa16_xmx(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                                                                          scale, w.plan.window, meta, gq, &gated_records);
+                    }
+                    if (launched) {
                         if (gated_records && gq.kq_layout) kq_records(r, attn, w.wo.K, M);
                         else if (gated_records) records_of_attn(gq.mode);
                         return;
@@ -2625,7 +2647,12 @@ private:
                     attn, M, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window, *meta);
                 return;
             }
-            if constexpr (!Q8) {
+            if constexpr (Q8) {
+                if (muse::fa2_128_q8_policy_enabled(fa2_128_q8_, lossless, true, verify_mode_on()) &&
+                    muse::try_launch_fa2_128_q8(queue, {a.q, w.k_q8, w.v_q8, w.k_sc, w.v_sc, attn, M, kv_pos, h.h_local, h.kv_local,
+                                                        w.plan.window, scale}, D))
+                    return;
+            } else {
                 if (muse::fa2_128_policy_enabled(fa2_128_, lossless, false, verify_mode_on()) &&
                     muse::try_launch_fa2_128(queue, {a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local,
                                                      w.plan.window, scale}, D))

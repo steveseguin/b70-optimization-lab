@@ -39,6 +39,10 @@ inline bool env_auto_switch(const char* name) {
 inline bool fa2_128_policy_enabled(bool switch_on, bool lossless, bool q8_kv, bool verifying) noexcept {
     return switch_on && !lossless && !q8_kv && !verifying;
 }
+// B70_MUSE_FA2_128_Q8: the same for Q8_0 K/V.
+inline bool fa2_128_q8_policy_enabled(bool switch_on, bool lossless, bool q8_kv, bool verifying) noexcept {
+    return q8_kv && fa2_128_policy_enabled(switch_on, lossless, false, verifying);
+}
 inline bool gqa16_decode_policy_enabled(bool switch_on, bool has_tree, bool fused, bool verifying,
                                         bool single_verify_chunk) noexcept {
     return switch_on && (has_tree || (fused && verifying && single_verify_chunk));
