@@ -116,6 +116,19 @@ No outside weight download is implied by a link.
 | More ecosystem sources, not proven speedups over Arcane: Xenithium fork host-pinned/NVMe KV, queue overlap and pinned snapshot lifetime; native G31 Vulkan Gemma QAT packing and long-prompt bundled paths; adjacent B65 benchmark ledger; A770 SYCL paged sparse prefill. | [Lumnus/Xenithium](https://github.com/Lumnus/Xenithium) · [xigh/herbert-vk-q4](https://github.com/xigh/herbert-vk-q4) · [fogliaye91-cmd/arc-b65-llm-bench](https://github.com/fogliaye91-cmd/arc-b65-llm-bench) · [notsyncing/sycl-infer](https://github.com/notsyncing/sycl-infer) |
 | Candidates screened out or waiting for evidence: inferzero Q4S resident expansion is not present in Arcane's current Qwen4 generic HC upload (raw tensor bytes retained); no speculative compact-layout change justified. CrocInfer segmented allocation note overlaps the Nov 26 negative Inkling `bench_tlb`; only revisit above its tested 12GB range or a measured distinct translation bottleneck. eSlider subgroup aggregation is related to existing #135 K10 and earlier exact replicated histogram work. | [inferzero f40c21f6](https://github.com/rizagp/inferzero/commit/f40c21f6) · [Inkling negative ledger](../../archive/own-xpu-runtime-legacy/inkling2/DO-NOT-REPEAT.md) · [QSA exact histogram result](../../archive/own-xpu-runtime-legacy/research/qsa-select-2/RESULT.md) |
 
+### December 26 DeepSeek-V4.1-Flash reference sweep (external, read-only)
+
+Read-only reference links only (no clones, no unverified code imports). All third-party throughput/accuracy claims remain attributed to their original projects and hardware until reproduced on our 6× B70 lab rig.
+
+| What to look for | Primary sources |
+| --- | --- |
+| Official native FP4 KV cache (890 B/tok: NVFP4 `compress_kv` 720 B/tok + MXFP4 `index_k` 170 B/tok, 3.6× smaller than FP16) & tiered sparse `WindowBlock` prefix checkpoints for mid-prompt divergence at 336K. | [ixobert/deepseek-v4.1-flash-sm120-rtx-pro-6000](https://github.com/ixobert/deepseek-v4.1-flash-sm120-rtx-pro-6000) (`c39fbc63`, `b17f198e`) |
+| Packed K/V rows behind flag with fast word-load unpack (SM120/cross-arch reference for `--kv fp4` layout/decode math). | [bpx03/QEngine](https://github.com/bpx03/QEngine) (`6534a2a5`) |
+| Long-window CopyDrafter (128K–524K, `SPARK_V070_COPY_524K=1`) hybridized with DSpark on copy/edit turns & `fused_wqa_wkv` pre-attention fusion (DGX Spark reference). | [PenK1nG/DeepSeek-V4.1-Flash-1214-2x-DGX-Spark](https://github.com/PenK1nG/DeepSeek-V4.1-Flash-1214-2x-DGX-Spark) (`4cd6f9fa`) |
+| DeepSeek-V4.1-Flash TPOT/latency optimization reference (read-only cross-arch comparison). | [yanghaomai/tpot41](https://github.com/yanghaomai/tpot41) |
+| Fused mHC + 384E router projection (`-40` launches/step; Ascend 910 reference, algorithm only). | [chiro2001/dsv41-910-latency](https://github.com/chiro2001/dsv41-910-latency) (`e76d87d0`) |
+| Dec 23–26 Intel B70 deltas: pairwise-round PCIe peer exchange (`order265.hpp`), single-tile append lead-in (`3f75329a`/`fa93a58d`), host-RAM displaced conversation shelf (`93fea55b`), coalesced Engram I/O (`src/dsv41_engram_coalesce.hpp`, `4a7e41b2`), 32-WG radix top-K / blocked BF16 XMX linear (`#382`), async NVMe expert prefetcher (`src/dsv41_async_expert_prefetch.hpp`), 2-stage TP AR/BCS overlap (`7e82318c`/`f3f6210d`), and in-SLM 512-key bitonic sort (`3225acc0`). | [gh14rekt/deepseek-v41-b70-epyc](https://github.com/gh14rekt/deepseek-v41-b70-epyc) (`1b0929b6`, `3f75329a`, `fa93a58d`, `93fea55b`) · [SergiioB/xe-serve](https://github.com/SergiioB/xe-serve) (`4a7e41b2`, `7e82318c`, `f3f6210d`) · [nxtlvlyt/b-line](https://github.com/nxtlvlyt/b-line) (`3225acc0`) |
+
 ## Local Sources Already Mined
 
 ### Benchmark identity and local context

@@ -1777,6 +1777,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool balanced_dense_dpas_ = env_flag("B70_DSV41_BALANCED_DENSE_DPAS", true);
     bool balanced_dspark_dpas_ = env_flag("B70_DSV41_BALANCED_DSPARK_DPAS", true);
     bool dspark_xmx_packed_ = false;
+    bool dspark_tp_head_plan_ = false;   // Wave-30C: the drafter reserves head slices on ranks 0..4
     bool dense_xmx_packed_ = false;
     bool dense_layout_valid_ = true;
     bool balanced_mla_dpas_ = env_flag("B70_DSV41_BALANCED_MLA_DPAS", true);
@@ -2921,6 +2922,8 @@ class DeepSeek41Graph final : public ModelGraph {
         if (r == head_rank_) {
             if (pack_dspark) dspark->for_each_dense_unit(visit);
             visit(output_w, output_w.ptr, output_w.N, true);
+        } else if (pack_dspark) {
+            dspark->for_each_tp_head_unit(r, visit);   // Wave-30C: this rank's slice of the drafter's (shared) head
         }
     }
 
@@ -3367,8 +3370,13 @@ class DeepSeek41Graph final : public ModelGraph {
                   size_t(4096) * (kHeadDim + kIdxDim) * sizeof(sycl::half) +
                   std::max<size_t>(1, M * kCandTopKBlocks) * sizeof(int32_t)) + 64 * 1024;
         // DSpark weights and scratch (sycl::malloc_device outside alloc_dev), counted by the drafter's own planner.
-        if (dspark_header_) b += DeepSeek41DsparkDrafter::estimate_vram_bytes(r, *dspark_header_, ep_plan_, embed_host_);
+        if (dspark_header_) b += dspark_vram_estimate(r);
         return b;
+    }
+
+    size_t dspark_vram_estimate(int r) const {
+        return DeepSeek41DsparkDrafter::estimate_vram_bytes(r, *dspark_header_, ep_plan_, embed_host_,
+                                                            DeepSeek41DsparkDrafter::kInjectMax, dspark_tp_head_plan_);
     }
 
     static size_t free_bytes(const DeviceContext& d) {
@@ -3386,8 +3394,7 @@ class DeepSeek41Graph final : public ModelGraph {
             usm[r] = devs[r].total_vram_bytes + ranks[r].extra_vram + comm_bytes;
             if (dspark) {
                 // The drafter runs this same allocation plan with exactly 4 MiB of preflight-only slack.
-                usm[r] += DeepSeek41DsparkDrafter::estimate_vram_bytes(int(r), *dspark_header_, ep_plan_, embed_host_) -
-                          (size_t{4} << 20);
+                usm[r] += dspark_vram_estimate(int(r)) - (size_t{4} << 20);
             }
             if (int(r) == head_rank_ && packed_head_) usm[r] += packed_head_bytes_;
             usm[r] += f32_shadow_bytes_[r];
@@ -4128,7 +4135,11 @@ class DeepSeek41Graph final : public ModelGraph {
         // Scratch influences the automatic choice only. A tight explicit plan can still run raw dense weights.
         const int requested = max_chunk;
         const int min_chunk = dsv41_attn::wide_min_chunk(dspark_header_ ? kVerifyMax : 1, wide_slots_);
-        const auto plan_runtime = [&] {
+        const uint64_t tier0_cap = uint64_t(std::max(0, env_int("B70_DSV41_TIER0_MAX_MIB", 0))) << 20;
+        // Wave-30C: ranks 0..4 also hold slices of the drafter's head. Never at the cost of the chunk or of offloading.
+        dspark_tp_head_plan_ = dspark_header_ && !tier0_cap &&
+                               DeepSeek41DsparkDrafter::tp_head_plannable(ep_plan_, embed_host_, output_w);
+        const auto plan_ranks = [&] {
             bool fits = true;
             for (int r = 0; r < n_ranks_; ++r) {
                 const size_t i = size_t(r);
@@ -4138,13 +4149,18 @@ class DeepSeek41Graph final : public ModelGraph {
             }
             return fits;
         };
+        const auto plan_runtime = [&] {
+            if (plan_ranks()) return true;
+            if (!dspark_tp_head_plan_) return false;
+            dspark_tp_head_plan_ = false;
+            return plan_ranks();
+        };
         bool fits = false;
         for (;;) {
             fits = plan_runtime();
             if (fits || explicit_max_chunk_ || max_chunk <= 64) break;
             max_chunk = std::max(min_chunk, max_chunk > 256 ? 256 : max_chunk > 128 ? 128 : 64);
         }
-        const uint64_t tier0_cap = uint64_t(std::max(0, env_int("B70_DSV41_TIER0_MAX_MIB", 0))) << 20;
 #if defined(B70_DSV41_HAS_EXPERT_TIER)
         // Smaller chunks did not make the experts fit: keep the requested chunk and offload instead.
         if (!fits && max_chunk != requested && !explicit_max_chunk_) {
@@ -4260,7 +4276,7 @@ class DeepSeek41Graph final : public ModelGraph {
             dspark = std::make_unique<DeepSeek41DsparkDrafter>(
                 devs, ep6_fast_ ? ep_comm.get() : nullptr, ep6_fast_ ? nullptr : epn_comm_.get(), ep_plan_,
                 *dspark_header_, dspark_k_, tok_embd, output_w, rms_eps, hc_eps, hc_iters, row_invariant,
-                embed_host_ ? &tok_embd_host_ : nullptr);
+                embed_host_ ? &tok_embd_host_ : nullptr, dspark_tp_head_plan_);
             dspark->set_quality_mode(speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0));
             dspark->set_offload_vram_fraction(offload_vram_fraction());
         }
@@ -4332,7 +4348,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
                      "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d mla_q_hf=%d ll_pf_fast=%d "
-                     "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d dist_idx20=%d\n",
+                     "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d dist_idx20=%d dspark_tp_head=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4425,13 +4441,15 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(all_pinned_meta),
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
-                     ep_early_shexp_max_m_, int(dist_idx20_available()));
+                     ep_early_shexp_max_m_, int(dist_idx20_available()),
+                     int(dspark && dspark->tp_head_enabled()));
 #else
                      0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0, 0, 0, 0,
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta),
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
-                     ep_early_shexp_max_m_, int(dist_idx20_available()));
+                     ep_early_shexp_max_m_, int(dist_idx20_available()),
+                     int(dspark && dspark->tp_head_enabled()));
 #endif
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }

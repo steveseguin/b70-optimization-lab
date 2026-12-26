@@ -1013,6 +1013,9 @@ jobs:
       - name: Test DeepSeek-V4.1-Flash Wave-30B distributed source-20 index contracts on CPU
         timeout-minutes: 2
         run: python3 -B -m unittest -v arcane/tests/test_dsv41_w30b_dist_idx20_cpu.py
+      - name: Test DeepSeek-V4.1-Flash Wave-30C DSpark TP-head shard contracts on CPU
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v arcane/tests/test_dsv41_w30c_dspark_tp_head_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

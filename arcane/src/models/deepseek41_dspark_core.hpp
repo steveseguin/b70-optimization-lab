@@ -97,6 +97,20 @@ inline constexpr int kSubGroup = 16;
 inline constexpr int kRankPerLane = kMarkovRank / kSubGroup;
 static_assert(kMarkovRank % kSubGroup == 0 && kConfIn == 5376 && kTapWidth == 15360);
 
+// Wave-30C (B70_DSV41_DSPARK_TP_HEAD): the target head and markov_w2 split by vocabulary row over the six EP6 cards.
+// Ranks 0..4 hold rows [r * kTpHeadPeerVocab, (r + 1) * kTpHeadPeerVocab); the owner (rank 5) reads the rest in place
+// from the full tensors it already holds. Every split sits on a kArgmaxChunk boundary, so each 1024-row chunk, and
+// each of its 16 lanes, sees the rows it sees in the one-card head.
+inline constexpr int kTpHeadPeers = 5;
+inline constexpr int kTpHeadPeerVocab = 21504;
+inline constexpr int kTpHeadOwnerVocab = 21760;
+inline constexpr int kTpHeadPeerChunks = 21;
+inline constexpr int kTpHeadOwnerChunks = 22;
+inline constexpr int kTpHeadTotalChunks = 127;
+inline constexpr int kTpHeadOwnerBase = kTpHeadPeers * kTpHeadPeerVocab;   // 107520
+static_assert(kTpHeadOwnerBase + kTpHeadOwnerVocab == kVocab);
+static_assert(kTpHeadPeers * kTpHeadPeerChunks + kTpHeadOwnerChunks == kTpHeadTotalChunks);
+
 inline constexpr uint32_t kGgmlF32 = 0, kGgmlQ8_0 = 8, kGgmlQ6_K = 14, kGgmlIQ2_XXS = 16, kGgmlBF16 = 30;
 inline constexpr uint32_t kGgmlMxfp4 = uint32_t(b70::dsv41_mxfp4::kTypeMxfp4);
 // kKvCount / kCountQ8_0 / kCountBF16 are the 1017 file's values (kept for existing tests). Wave-20J: the parser
@@ -875,6 +889,8 @@ inline int32_t markov_best_excluding(const float* col, int V, int32_t exclude) {
 
 namespace detail {
 inline constexpr int kArgmaxChunk = 1024;
+static_assert(kTpHeadPeerVocab == kTpHeadPeerChunks * kArgmaxChunk && kTpHeadPeerVocab % 32 == 0 &&
+              (kTpHeadOwnerVocab + kArgmaxChunk - 1) / kArgmaxChunk == kTpHeadOwnerChunks && kTpHeadOwnerVocab % 32 == 0);
 }  // namespace detail
 
 // Include the selected token in the denominator, even on a tie. Any non-finite
@@ -1179,19 +1195,31 @@ struct MarkovColArgmaxPartial : Properties {
     sycl::local_accessor<int32_t, 1> indices;
 
     void operator()(sycl::nd_item<1> it) const {
+        const size_t offset = size_t(step) * V;
+        const int32_t prev = tok[step];
+        const bool valid = prev >= 0 && prev < V;
+        run(it, base + offset, valid ? w1 + size_t(prev) * kMarkovRank : nullptr, w2, col + offset, pv, pi, V, 0,
+            w1p, values, indices);
+    }
+
+    // One chunk of a vocabulary range: `rows` rows whose first one is global row v_base (0 for the whole head). w2,
+    // base_row and col_row start at that row; w1_row is the previous token's BF16 row, null for an invalid token.
+    // Stored indices are global.
+    static void run(const sycl::nd_item<1>& it, const float* base_row, const uint16_t* w1_row, const uint16_t* w2,
+                    float* col_row, float* pv, int32_t* pi, int rows, int v_base,
+                    const sycl::local_accessor<float, 1>& w1p, const sycl::local_accessor<float, 1>& values,
+                    const sycl::local_accessor<int32_t, 1>& indices) {
         const auto sg = it.get_sub_group();
         const int lane = int(sg.get_local_linear_id());
         const int row = int(sg.get_group_linear_id());
         const int c = int(it.get_group(0));
         const int start = c * kArgmaxChunk;
-        const int end = sycl::min(start + kArgmaxChunk, V);
+        const int end = sycl::min(start + kArgmaxChunk, rows);
         const int tid = int(it.get_local_linear_id());
-        const size_t offset = size_t(step) * V;
-        const int32_t prev = tok[step];
         constexpr float nan = std::numeric_limits<float>::quiet_NaN();
         constexpr float inf = std::numeric_limits<float>::infinity();
-        if (prev < 0 || prev >= V) {
-            for (int v = start + tid; v < end; v += wg) col[offset + v] = nan;
+        if (!w1_row) {
+            for (int v = start + tid; v < end; v += wg) col_row[v] = nan;
             if (tid == 0) {
                 pv[c] = nan;
                 pi[c] = kPoisonIdx;
@@ -1201,7 +1229,7 @@ struct MarkovColArgmaxPartial : Properties {
 
         // Transpose in SLM so every subgroup can read its lane slices
         // contiguously, then reuse those 16 coefficients for up to 64 dots.
-        w1p[lane * kSubGroup + row] = bf16_dev(w1[size_t(prev) * kMarkovRank + row * kRankPerLane + lane]);
+        w1p[lane * kSubGroup + row] = bf16_dev(w1_row[row * kRankPerLane + lane]);
         it.barrier(sycl::access::fence_space::local_space);
         float a[kRankPerLane];
 #pragma unroll
@@ -1224,12 +1252,12 @@ struct MarkovColArgmaxPartial : Properties {
             }
             s = sg_sum(sg, s);
             if (lane == 0) {
-                const float x = base[offset + v] + s;
-                col[offset + v] = x;
+                const float x = base_row[v] + s;
+                col_row[v] = x;
                 poison = poison || !(x < inf);
                 if (x > -inf && (bi < 0 || x >= bv)) {
                     bv = x;
-                    bi = v;
+                    bi = v_base + v;
                 }
             }
         }
@@ -1315,6 +1343,40 @@ struct ArgmaxPartial : Properties {
     }
 };
 
+// Running winner over (value, index) pairs: ties to the higher index, any poisoned pair poisons the result.
+struct Best {
+    float v = -std::numeric_limits<float>::infinity();
+    int32_t i = kInvalidProposal;
+    bool poison = false;
+    void take(float x, int32_t xi) {
+        poison = poison || (xi == kPoisonIdx) || !(x < std::numeric_limits<float>::infinity());
+        if (xi >= 0 && x > -std::numeric_limits<float>::infinity() && (i < 0 || x > v || (x == v && xi > i))) {
+            v = x;
+            i = xi;
+        }
+    }
+    void close() {
+        if (!poison) return;
+        v = std::numeric_limits<float>::quiet_NaN();
+        i = kPoisonIdx;
+    }
+};
+
+// The chunk winners (pv, pi)[0..chunks) reduced to one pair on every lane.
+inline void reduce_chunks(const sycl::sub_group& sg, const float* pv, const int32_t* pi, int chunks, float& bv,
+                          int32_t& bi) {
+    Best best;
+    const int lane = int(sg.get_local_linear_id());
+    for (int t = 0; t < (chunks + kSubGroup - 1) / kSubGroup; ++t) {
+        const int c = t * kSubGroup + lane;
+        if (c < chunks) best.take(pv[c], pi[c]);
+    }
+    best.close();
+    bv = best.v;
+    bi = best.i;
+    sg_argmax(sg, bv, bi);
+}
+
 struct ArgmaxFinal : Properties {
     const float* pv;
     const int32_t* pi;
@@ -1322,26 +1384,10 @@ struct ArgmaxFinal : Properties {
     int chunks, step;
     void operator()(sycl::nd_item<1> it) const {
         const sycl::sub_group sg = it.get_sub_group();
-        const int lane = int(sg.get_local_linear_id());
-        float bv = -std::numeric_limits<float>::infinity();
-        int32_t bi = kInvalidProposal;
-        bool poison = false;
-        for (int c = lane; c < chunks; c += kSubGroup) {
-            const float x = pv[c];
-            const int32_t xi = pi[c];
-            poison = poison || (xi == kPoisonIdx) || !(x < std::numeric_limits<float>::infinity());
-            if (xi >= 0 && x > -std::numeric_limits<float>::infinity() &&
-                (bi < 0 || x > bv || (x == bv && xi > bi))) {
-                bv = x;
-                bi = xi;
-            }
-        }
-        if (poison) {
-            bv = std::numeric_limits<float>::quiet_NaN();
-            bi = kPoisonIdx;
-        }
-        sg_argmax(sg, bv, bi);
-        if (lane == 0) tok[step + 1] = bi >= 0 ? bi : kInvalidProposal;
+        float bv;
+        int32_t bi;
+        reduce_chunks(sg, pv, pi, chunks, bv, bi);
+        if (sg.get_local_linear_id() == 0) tok[step + 1] = bi >= 0 ? bi : kInvalidProposal;
     }
 };
 
@@ -1357,29 +1403,34 @@ struct ArgmaxExcludingPartial : Properties {
     float* part_sum;
     int V, step, chunks;
     void operator()(sycl::nd_item<1> it) const {
-        const sycl::sub_group sg = it.get_sub_group();
-        const int lane = int(sg.get_local_linear_id());
-        const int c = int(it.get_group(0)) * kRowsPerWg + int(sg.get_group_linear_id());
+        const int c = int(it.get_group(0)) * kRowsPerWg + int(it.get_sub_group().get_group_linear_id());
         if (c >= chunks) return;
         const float* row = col + size_t(step) * V;
         const int32_t ex = tok[step + 1];
         // ArgmaxFinal already found the row maximum. Include it in the
         // softmax sum while excluding it from the sibling competition.
         const bool normalize = part_sum && ex >= 0 && ex < V;
-        const float mx = normalize ? row[ex] : 0.0f;
+        run(it.get_sub_group(), c, row, ex, normalize, normalize ? row[ex] : 0.0f, pv, pi, part_sum, V, 0);
+    }
+
+    // Chunk c of the `rows` rows that start at global row v_base (row[0] is that row). ex and the stored indices are
+    // global; mx is the whole row's maximum.
+    static void run(const sycl::sub_group& sg, int c, const float* row, int32_t ex, bool normalize, float mx, float* pv,
+                    int32_t* pi, float* part_sum, int rows, int v_base) {
+        const int lane = int(sg.get_local_linear_id());
         float sum = 0.0f;
         float bv = -std::numeric_limits<float>::infinity();
         int32_t bi = kInvalidProposal;
         bool poison = false;
         for (int t = 0; t < kArgmaxChunk / kSubGroup; ++t) {
             const int k = c * kArgmaxChunk + t * kSubGroup + lane;
-            if (k < V) {
+            if (k < rows) {
                 const float x = row[k];
                 poison = poison || !(x < std::numeric_limits<float>::infinity());
                 if (normalize) sum += sycl::exp(x - mx);  // -inf masks contribute zero
-                if (k != ex && x > -std::numeric_limits<float>::infinity() && (bi < 0 || x >= bv)) {
+                if (v_base + k != ex && x > -std::numeric_limits<float>::infinity() && (bi < 0 || x >= bv)) {
                     bv = x;
-                    bi = k;
+                    bi = v_base + k;
                 }
             }
         }
@@ -1576,6 +1627,798 @@ inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
     }
     return ev;
 }
+
+// ---- Wave-30C (B70_DSV41_DSPARK_TP_HEAD): head and Markov chain over six cards ---------------------------------------
+// The one-card chain above, split by vocabulary row (kTpHead* constants). Per draft block:
+//   owner    head_in sits in its exported region; message 0 {anchor, w1[anchor]} is pushed to every peer
+//   peers    pull head_in, run their head rows; owner runs its own rows meanwhile
+//   step i   every rank: col + chunk argmax over its rows; peers push one {max, index} reply; the owner reduces the six
+//            pairs, writes tok[i + 1] and pushes message i + 1 {tok[i + 1], its logit, w1[tok[i + 1]]}
+//   sibling  (rows 0..1, DDTree) message i + 1 also names the excluded token: peers reply {max, index, 21 chunk sums}
+// No logits cross the cards. Maximum with ties to the higher index is associative, and the softmax sum is folded from
+// all 127 chunk sums in the one-card order, so every output bit equals launch_markov_head's.
+//
+// Cards synchronize through sequence words in device memory, like the EP6 GPU route: payload, release fence, sequence.
+// A reader polls only its own card's memory and gives up after poll_limit loads (sticky; the owner then writes
+// kTpHeadTimeout into tok). Queues that share a device cannot wait for each other on the card, so there the host
+// drains the writers before it submits a reader; the kernels are the same.
+namespace tp_head {
+using detail::kPoisonIdx;
+using detail::Properties;
+using Seq = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                             sycl::access::address_space::global_space>;
+inline constexpr int32_t kTpHeadTimeout = -3;   // in tok[1..]: a peer never answered; the block has to be redrafted
+inline constexpr int kRanks = kTpHeadPeers + 1;
+
+struct alignas(64) Msg {
+    int32_t prev;   // the step's previous token, -1 when the chain is already invalid
+    float mx;       // its logit in the row that chose it (sibling pass)
+    uint32_t pad[14];
+    uint16_t w1[kMarkovRank];
+};
+struct alignas(64) Reply {
+    float val;
+    int32_t idx;   // global row, kInvalidProposal or kPoisonIdx
+};
+struct alignas(64) AltReply {
+    float val;
+    int32_t idx;
+    float sum[kTpHeadPeerChunks];
+};
+// The sequence word has a cache line of its own ahead of the payload.
+template <class T>
+struct Slot {
+    alignas(64) uint32_t seq;
+    T body;
+};
+// One exported region per rank; both roles share the type.
+struct Region {
+    alignas(256) uint32_t tag;
+    alignas(64) uint32_t timeout;                              // sticky, local to the card
+    alignas(64) float mx[kBlockSize];                          // owner scratch: logit of tok[i + 1]
+    Slot<Msg> msg[kBlockSize + 1];                             // owner -> peer
+    Slot<Reply> reply[kBlockSize][kTpHeadPeers];               // peer -> owner
+    Slot<AltReply> alt[kTreeBranchDepths][kTpHeadPeers];       // peer -> owner
+    alignas(256) float head_in[kBlockSize * kHidden];          // owner writes, peers pull
+};
+static_assert(sizeof(Msg) == 576 && sizeof(Slot<Reply>) == 128 && sizeof(Slot<AltReply>) == 192);
+inline constexpr size_t kRegionBytes = (sizeof(Region) + 4095) / 4096 * 4096;
+
+struct PeerRegions {
+    Region *p0, *p1, *p2, *p3, *p4;
+    Region* ptr(int r) const { return r == 0 ? p0 : r == 1 ? p1 : r == 2 ? p2 : r == 3 ? p3 : p4; }
+};
+
+inline bool poll(uint32_t& word, uint32_t& timeout, uint32_t seq, uint32_t limit) {
+    Seq failed(timeout), ready(word);
+    if (failed.load(sycl::memory_order::relaxed) != 0u) return false;
+    for (uint32_t n = 0; ready.load(sycl::memory_order::acquire) != seq;)
+        if (++n >= limit) {
+            failed.store(1u, sycl::memory_order::relaxed);
+            return false;
+        }
+    return true;
+}
+
+inline void push_seq(uint32_t* word, uint32_t seq) {
+    dsv41_ep::gpu_route_detail::store_peer_seq(word, seq);
+}
+
+// Message `slot` to all peers. One 16-lane work-group.
+inline void publish(const sycl::nd_item<1>& it, const PeerRegions& peers, int slot, int32_t prev, float mx,
+                    const uint16_t* w1, uint32_t seq) {
+    const int lane = int(it.get_local_linear_id());
+    const bool valid = prev >= 0 && prev < kVocab;
+    const uint16_t* src = valid ? w1 + size_t(prev) * kMarkovRank : w1;
+#pragma unroll
+    for (int j = 0; j < kMarkovRank / 2 / kSubGroup; ++j) {
+        const int d = j * kSubGroup + lane;
+        uint32_t v = 0u;
+        if (valid) std::memcpy(&v, src + 2 * d, sizeof(v));
+#pragma unroll
+        for (int r = 0; r < kTpHeadPeers; ++r) std::memcpy(peers.ptr(r)->msg[slot].body.w1 + 2 * d, &v, sizeof(v));
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < kTpHeadPeers; ++r) {
+            peers.ptr(r)->msg[slot].body.prev = valid ? prev : kInvalidProposal;
+            peers.ptr(r)->msg[slot].body.mx = mx;
+        }
+    }
+    sycl::group_barrier(it.get_group(), sycl::memory_scope::system);
+    if (lane == 0) {
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+#pragma unroll
+        for (int r = 0; r < kTpHeadPeers; ++r) push_seq(&peers.ptr(r)->msg[slot].seq, seq);
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+    }
+}
+
+struct Start : Properties {
+    PeerRegions peers;
+    const uint16_t* w1;
+    int32_t* tok;
+    int32_t anchor;
+    uint32_t seq;
+    void operator()(sycl::nd_item<1> it) const {
+        if (it.get_local_linear_id() == 0) tok[0] = anchor;
+        publish(it, peers, 0, anchor, 0.0f, w1, seq);
+    }
+};
+
+// Peer: wait for message `slot` and copy it out of the exported region.
+struct WaitMsg : Properties {
+    Region* own;
+    Msg* out;
+    int slot;
+    uint32_t seq, limit;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        bool ok = lane != 0 || poll(own->msg[slot].seq, own->timeout, seq, limit);
+        ok = sycl::group_broadcast(sg, ok, 0);
+        if (!ok) {
+            if (lane == 0) {
+                out[slot].prev = kInvalidProposal;
+                out[slot].mx = 0.0f;
+            }
+            return;
+        }
+        sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+        const Msg& in = own->msg[slot].body;
+#pragma unroll
+        for (int j = 0; j < kMarkovRank / 2 / kSubGroup; ++j) {
+            const int d = j * kSubGroup + lane;
+            uint32_t v = 0u;
+            std::memcpy(&v, in.w1 + 2 * d, sizeof(v));
+            std::memcpy(out[slot].w1 + 2 * d, &v, sizeof(v));
+        }
+        if (lane == 0) {
+            out[slot].prev = in.prev;
+            out[slot].mx = in.mx;
+        }
+    }
+};
+
+struct PullHeadIn : Properties {
+    const float* src;  // the owner's region as this card maps it
+    uint32_t* fail;    // peer's local sticky timeout flag
+    float* dst;
+    size_t n4;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i >= n4) return;
+        struct alignas(16) F4 {
+            float v[4];
+        };
+        F4 x{};
+        if (!fail || Seq(*fail).load(sycl::memory_order::relaxed) == 0u) {
+            std::memcpy(&x, src + i * 4, sizeof(x));
+        }
+        std::memcpy(dst + i * 4, &x, sizeof(x));
+    }
+};
+
+// MarkovColArgmaxPartial over one rank's rows; base and col are [M, rows].
+template <bool Owner>
+struct MarkovShard : Properties {
+    const float* base;
+    const uint16_t *w1, *w2;   // owner: the whole w1; w2 starts at this rank's first row
+    const int32_t* tok;        // owner
+    const Msg* msg;            // peers
+    float* col;
+    float* pv;
+    int32_t* pi;
+    int rows, v_base, step;
+    sycl::local_accessor<float, 1> w1p, values;
+    sycl::local_accessor<int32_t, 1> indices;
+    void operator()(sycl::nd_item<1> it) const {
+        const uint16_t* w1_row = nullptr;
+        if constexpr (Owner) {
+            const int32_t prev = tok[step];
+            if (prev >= 0 && prev < kVocab) w1_row = w1 + size_t(prev) * kMarkovRank;
+        } else if (msg[step].prev >= 0) {
+            w1_row = msg[step].w1;
+        }
+        const size_t off = size_t(step) * size_t(rows);
+        detail::MarkovColArgmaxPartial::run(it, base + off, w1_row, w2, col + off, pv, pi, rows, v_base, w1p, values,
+                                            indices);
+    }
+};
+
+// Peer: reduce this rank's chunks and push the pair (and the sibling pass's chunk sums) to the owner.
+template <bool Alt>
+struct SendReply : Properties {
+    Region *own, *owner;
+    const float* pv;
+    const int32_t* pi;
+    const float* ps;   // Alt with probabilities, else null
+    int rank, step;
+    uint32_t seq;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        float bv;
+        int32_t bi;
+        detail::reduce_chunks(sg, pv, pi, kTpHeadPeerChunks, bv, bi);
+        uint32_t* word;
+        if constexpr (Alt) {
+            AltReply& out = owner->alt[step][rank].body;
+            if (ps)
+                for (int c = lane; c < kTpHeadPeerChunks; c += kSubGroup) out.sum[c] = ps[c];
+            if (lane == 0) {
+                out.val = bv;
+                out.idx = bi;
+            }
+            word = &owner->alt[step][rank].seq;
+        } else {
+            Reply& out = owner->reply[step][rank].body;
+            if (lane == 0) {
+                out.val = bv;
+                out.idx = bi;
+            }
+            word = &owner->reply[step][rank].seq;
+        }
+        sycl::group_barrier(it.get_group(), sycl::memory_scope::system);
+        // After a timeout stay silent: the owner must not take a reply to a message that never came.
+        if (lane == 0 && Seq(own->timeout).load(sycl::memory_order::relaxed) == 0u) {
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            push_seq(word, seq);
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+        }
+    }
+};
+
+// Owner: wait for the five replies of `slots`, then fold them in rank order with this card's own chunks last.
+template <class T>
+inline bool collect(const sycl::sub_group& sg, Region* own, Slot<T>* slots, const float* pv, const int32_t* pi,
+                    uint32_t seq, uint32_t limit, float& bv, int32_t& bi) {
+    bool ok = true;
+    if (sg.get_local_linear_id() == 0)
+        for (int r = 0; r < kTpHeadPeers && ok; ++r) ok = poll(slots[r].seq, own->timeout, seq, limit);
+    ok = sycl::group_broadcast(sg, ok, 0);
+    if (!ok) {
+        bv = 0.0f;
+        bi = kInvalidProposal;
+        return false;
+    }
+    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+    float ov;
+    int32_t oi;
+    detail::reduce_chunks(sg, pv, pi, kTpHeadOwnerChunks, ov, oi);
+    detail::Best best;
+#pragma unroll
+    for (int r = 0; r < kTpHeadPeers; ++r) best.take(slots[r].body.val, slots[r].body.idx);
+    best.take(ov, oi);
+    best.close();
+    bv = best.v;
+    bi = best.i;
+    return true;
+}
+
+struct Reduce : Properties {
+    Region* own;
+    PeerRegions peers;
+    const uint16_t* w1;
+    const float* pv;
+    const int32_t* pi;
+    int32_t* tok;
+    int step;
+    bool send;   // somebody still needs message step + 1
+    uint32_t seq, limit;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        float bv;
+        int32_t bi;
+        const bool ok = collect(sg, own, own->reply[step], pv, pi, seq, limit, bv, bi);
+        const int32_t next = bi >= 0 ? bi : kInvalidProposal;
+        const float mx = bi >= 0 ? bv : 0.0f;
+        if (sg.get_local_linear_id() == 0) {
+            tok[step + 1] = ok ? next : kTpHeadTimeout;
+            own->mx[step] = mx;
+        }
+        if (ok && send) publish(it, peers, step + 1, next, mx, w1, seq);
+    }
+};
+
+// ArgmaxExcludingPartial over one rank's rows of Markov row `step`.
+template <bool Owner>
+struct AltShard : Properties {
+    const float* col;
+    const int32_t* tok;   // owner
+    const Region* own;    // owner
+    const Msg* msg;       // peers
+    float* pv;
+    int32_t* pi;
+    float* ps;
+    int rows, v_base, step, chunks;
+    void operator()(sycl::nd_item<1> it) const {
+        const int c = int(it.get_group(0)) * detail::kRowsPerWg + int(it.get_sub_group().get_group_linear_id());
+        if (c >= chunks) return;
+        const int32_t ex = Owner ? tok[step + 1] : msg[step + 1].prev;
+        const float mx = Owner ? own->mx[step] : msg[step + 1].mx;
+        const bool normalize = ps && ex >= 0 && ex < kVocab;
+        detail::ArgmaxExcludingPartial::run(it.get_sub_group(), c, col + size_t(step) * size_t(rows), ex, normalize, mx,
+                                            pv, pi, ps, rows, v_base);
+    }
+};
+
+struct AltReduce : Properties {
+    Region* own;
+    const float* pv;
+    const int32_t* pi;
+    const float* ps;
+    int32_t* tok;
+    int32_t* alt;
+    float* alt_prob;   // null: no softmax
+    int step;
+    uint32_t seq, limit;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const Slot<AltReply>* in = own->alt[step];
+        float bv;
+        int32_t bi;
+        const bool ok = collect(sg, own, own->alt[step], pv, pi, seq, limit, bv, bi);
+        float sum = 0.0f;
+        if (ok && alt_prob) {
+            // ArgmaxExcludingFinal's order: lane c % 16 adds its chunks in increasing c, then the butterfly. All lanes
+            // run the same number of rounds: with `c < kTpHeadTotalChunks` as the loop condition the B70 AOT build lost
+            // the whole sum of lane 15, the one lane that leaves a round early (127 chunks).
+            constexpr int peer_chunks = kTpHeadPeers * kTpHeadPeerChunks;
+            for (int t = 0; t < (kTpHeadTotalChunks + kSubGroup - 1) / kSubGroup; ++t) {
+                const int c = t * kSubGroup + lane;
+                if (c < peer_chunks) sum += in[c / kTpHeadPeerChunks].body.sum[c % kTpHeadPeerChunks];
+                else if (c < kTpHeadTotalChunks) sum += ps[c - peer_chunks];
+            }
+            sum = detail::sg_sum(sg, sum);
+        }
+        if (lane != 0) return;
+        if (!ok) {
+            tok[step + 1] = kTpHeadTimeout;
+            return;
+        }
+        alt[step] = bi >= 0 ? bi : kInvalidProposal;
+        if (alt_prob) {
+            const int32_t ex = tok[step + 1];
+            alt_prob[step] = bi >= 0 && ex >= 0 && ex < kVocab && sum > 0.0f && sycl::isfinite(sum)
+                ? sycl::exp(bv - own->mx[step]) / sum : 0.0f;
+        }
+    }
+};
+
+// The six exported regions and the ten directed edges the chain uses (owner <-> each peer). A shared context needs no
+// mapping; other contexts map each other's region over Level Zero IPC, as Dsv41Ep6Comm does for its own region. Every
+// mapping is checked by reading the producer's tag through it. ok() is false, with a reason, when any edge is missing.
+// Queues and contexts must outlive the link.
+class Link {
+public:
+    // mailbox: the cards may wait for each other's memory (Dsv41Ep6Comm::gpu_mailbox_ready()).
+    Link(const std::array<sycl::queue*, kRanks>& queues, bool mailbox) : q_(queues) {
+        for (auto* q : q_)
+            if (!q || !q->is_in_order()) throw std::invalid_argument("dspark tp head: needs six in-order queues");
+        for (int a = 0; a < kRanks; ++a)
+            for (int b = 0; b < a; ++b) {
+                host_sync_ |= q_[size_t(a)]->get_device() == q_[size_t(b)]->get_device();
+                shared_ &= q_[size_t(a)]->get_context() == q_[size_t(b)]->get_context();
+            }
+        try {
+            if (!host_sync_ && !mailbox) why_ = "no GPU mailboxes between these cards";
+            else connect();
+        } catch (...) {
+            release();
+            throw;
+        }
+        ok_ = why_.empty();
+        if (!ok_) release();
+    }
+    ~Link() { release(); }
+    Link(const Link&) = delete;
+    Link& operator=(const Link&) = delete;
+
+    bool ok() const noexcept { return ok_; }
+    const std::string& why() const noexcept { return why_; }
+    bool host_sync() const noexcept { return host_sync_; }
+    bool ipc() const noexcept { return !shared_; }
+    sycl::queue& queue(int r) const { return *q_[size_t(r)]; }
+    Region* own(int r) const noexcept { return own_[size_t(r)]; }
+    Region* owner_from(int peer) const noexcept { return owner_from_[size_t(peer)]; }
+    PeerRegions peers_from_owner() const noexcept {
+        const auto& p = peer_from_owner_;
+        return {p[0], p[1], p[2], p[3], p[4]};
+    }
+    // The owner's head input: the peers read it from here, so the last norm writes straight into it.
+    float* head_in() const noexcept { return own_[kTpHeadPeers]->head_in; }
+    // One non-zero number per block; slots require exact equality, so skip 0 on rollover.
+    uint32_t next_seq() noexcept {
+        if (++seq_ == 0u) ++seq_;
+        return seq_;
+    }
+
+    // Waits for all six queues; rethrows the first failure after every queue has been tried.
+    void drain() {
+        std::exception_ptr err;
+        for (auto* q : q_) {
+            try { q->wait_and_throw(); } catch (...) { if (!err) err = std::current_exception(); }
+        }
+        if (err) std::rethrow_exception(err);
+    }
+
+private:
+    void connect() {
+#if defined(B70_DSV41_EP_HAS_L0)
+        if (!shared_) {
+            can_peer_ = loader_.symbol<decltype(&zeDeviceCanAccessPeer)>("zeDeviceCanAccessPeer");
+            get_ipc_ = loader_.symbol<decltype(&zeMemGetIpcHandle)>("zeMemGetIpcHandle");
+            open_ipc_ = loader_.symbol<decltype(&zeMemOpenIpcHandle)>("zeMemOpenIpcHandle");
+            close_ipc_ = loader_.symbol<decltype(&zeMemCloseIpcHandle)>("zeMemCloseIpcHandle");
+            alloc_ = loader_.symbol<decltype(&zeMemAllocDevice)>("zeMemAllocDevice");
+            free_ = loader_.symbol<decltype(&zeMemFree)>("zeMemFree");
+            bool api = can_peer_ && get_ipc_ && open_ipc_ && close_ipc_ && alloc_ && free_;
+            for (auto* q : q_) api = api && q->get_backend() == sycl::backend::ext_oneapi_level_zero;
+            if (!api) {
+                why_ = "Level Zero IPC unavailable";
+                return;
+            }
+            for (int r = 0; r < kRanks; ++r) {
+                ctx_[size_t(r)] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(queue(r).get_context());
+                dev_[size_t(r)] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(queue(r).get_device());
+            }
+        }
+#else
+        if (!shared_) {
+            why_ = "built without Level Zero headers";
+            return;
+        }
+#endif
+        for (int r = 0; r < kRanks; ++r) {
+            void* p = nullptr;
+#if defined(B70_DSV41_EP_HAS_L0)
+            if (!shared_) {
+                // A dedicated allocation: the handle must not expose a pooled neighbour.
+                ze_device_mem_alloc_desc_t desc{};
+                desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+                if (alloc_(ctx_[size_t(r)], &desc, kRegionBytes, 4096, dev_[size_t(r)], &p) != ZE_RESULT_SUCCESS) p = nullptr;
+            } else
+#endif
+                p = sycl::aligned_alloc_device(4096, kRegionBytes, queue(r));
+            if (!p) throw std::bad_alloc();
+            own_[size_t(r)] = static_cast<Region*>(p);
+            queue(r).memset(p, 0, kRegionBytes);
+            queue(r).fill(&own_[size_t(r)]->tag, tag(r), 1);
+            queue(r).wait_and_throw();
+        }
+#if defined(B70_DSV41_EP_HAS_L0)
+        std::array<ze_ipc_mem_handle_t, kRanks> ipc_handles{};
+        std::array<bool, kRanks> ipc_ready{};
+        if (!shared_) imports_.reserve(2 * kTpHeadPeers);
+        auto get_handle = [&](int src, int dst, ze_ipc_mem_handle_t& h) -> bool {
+            if (ipc_ready[size_t(src)]) {
+                h = ipc_handles[size_t(src)];
+                return true;
+            }
+            if (get_ipc_(ctx_[size_t(src)], own_[size_t(src)], &h) != ZE_RESULT_SUCCESS) {
+                why_ = "zeMemGetIpcHandle failed on edge " + std::to_string(src) + "->" + std::to_string(dst);
+                return false;
+            }
+            ipc_handles[size_t(src)] = h;
+            ipc_ready[size_t(src)] = true;
+            exported_[size_t(src)] = true;
+            return true;
+        };
+#else
+        auto get_handle = [&](int, int, int&) -> bool { return true; };
+#endif
+        for (int r = 0; r < kTpHeadPeers && why_.empty(); ++r) {
+            owner_from_[size_t(r)] = map(r, kTpHeadPeers, get_handle);
+            if (why_.empty()) peer_from_owner_[size_t(r)] = map(kTpHeadPeers, r, get_handle);
+        }
+    }
+
+    uint32_t tag(int r) const noexcept { return gen_tag_ + uint32_t(r) + 1u; }
+    static uint32_t next_gen_tag() noexcept {
+        static std::atomic<uint32_t> g{1u};
+        const uint32_t v = g.fetch_add(1u, std::memory_order_relaxed);
+        return 0x3C000000u ^ ((v & 0x000FFFFFu) << 4);
+    }
+
+    // Rank src's region as rank dst reads and writes it; sets why_ on failure.
+    template <class GetHandle>
+    Region* map(int dst, int src, GetHandle& get_handle) {
+        Region* p = nullptr;
+        const std::string edge = std::to_string(src) + "->" + std::to_string(dst);
+        if (shared_) {
+            p = own_[size_t(src)];
+        } else {
+#if defined(B70_DSV41_EP_HAS_L0)
+            ze_bool_t can = 0;
+            if (can_peer_(dev_[size_t(dst)], dev_[size_t(src)], &can) != ZE_RESULT_SUCCESS || !can) {
+                why_ = "no peer access on edge " + edge;
+                return nullptr;
+            }
+            ze_ipc_mem_handle_t h{};
+            void* m = nullptr;
+            if (!get_handle(src, dst, h)) return nullptr;
+            if (open_ipc_(ctx_[size_t(dst)], dev_[size_t(dst)], h, 0, &m) != ZE_RESULT_SUCCESS || !m) {
+                why_ = "zeMemOpenIpcHandle failed on edge " + edge;
+                return nullptr;
+            }
+            imports_.push_back({dst, m});
+            p = static_cast<Region*>(m);
+#endif
+        }
+        uint32_t got = 0;
+        queue(dst).memcpy(&got, &p->tag, sizeof(got)).wait_and_throw();   // the queue is idle: a plain pageable read
+        if (got != tag(src)) why_ = "tag mismatch on edge " + edge;
+        return p;
+    }
+
+    void release() noexcept {
+        ok_ = false;
+        for (auto* q : q_) {
+            try { if (q) q->wait_and_throw(); } catch (...) {}
+        }
+        // Invalidate exported tags before freeing so stale FD-keyed mappings can never pass tag validation.
+        for (int r = 0; r < kRanks; ++r) {
+            if (!own_[size_t(r)] || !q_[size_t(r)]) continue;
+            try {
+                q_[size_t(r)]->fill(&own_[size_t(r)]->tag, uint32_t{0}, 1);
+                q_[size_t(r)]->wait_and_throw();
+            } catch (...) {}
+        }
+#if defined(B70_DSV41_EP_HAS_L0)
+        for (const auto& [r, p] : imports_) (void)close_ipc_(ctx_[size_t(r)], p);
+        imports_.clear();
+#endif
+        for (int r = 0; r < kRanks; ++r) {
+            Region*& p = own_[size_t(r)];
+            if (!p) continue;
+#if defined(B70_DSV41_EP_HAS_L0)
+            if (!shared_) {
+                (void)free_(ctx_[size_t(r)], p);
+#if defined(__linux__)
+                // As in Dsv41Ep6Comm::release: park the descriptor number of a freed exported allocation.
+                if (exported_[size_t(r)]) {
+                    static std::atomic<int> parked{0};
+                    if (parked.fetch_add(1, std::memory_order_relaxed) < 128) (void)::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                    else parked.fetch_sub(1, std::memory_order_relaxed);
+                }
+#endif
+                exported_[size_t(r)] = false;
+                p = nullptr;
+                continue;
+            }
+#endif
+            try { sycl::free(p, *q_[size_t(r)]); } catch (...) {}
+            p = nullptr;
+        }
+        owner_from_ = {};
+        peer_from_owner_ = {};
+    }
+
+    std::array<sycl::queue*, kRanks> q_;
+    bool host_sync_ = false, shared_ = true, ok_ = false;
+    std::string why_;
+    uint32_t seq_ = 0;
+    const uint32_t gen_tag_ = next_gen_tag();
+    std::array<Region*, kRanks> own_{};
+    std::array<Region*, kTpHeadPeers> owner_from_{}, peer_from_owner_{};
+#if defined(B70_DSV41_EP_HAS_L0)
+    ZeDynLoader loader_;
+    decltype(&zeDeviceCanAccessPeer) can_peer_ = nullptr;
+    decltype(&zeMemGetIpcHandle) get_ipc_ = nullptr;
+    decltype(&zeMemOpenIpcHandle) open_ipc_ = nullptr;
+    decltype(&zeMemCloseIpcHandle) close_ipc_ = nullptr;
+    decltype(&zeMemAllocDevice) alloc_ = nullptr;
+    decltype(&zeMemFree) free_ = nullptr;
+    std::array<ze_context_handle_t, kRanks> ctx_{};
+    std::array<ze_device_handle_t, kRanks> dev_{};
+    std::vector<std::pair<int, void*>> imports_;
+    std::array<bool, kRanks> exported_{};
+#endif
+};
+
+struct PeerBufs {
+    const uint16_t* w2 = nullptr;               // [kTpHeadPeerVocab, 256] BF16
+    float *head_in = nullptr;                   // [5, 5120]
+    float *base = nullptr, *col = nullptr;      // [5, kTpHeadPeerVocab]
+    float *pv = nullptr, *ps = nullptr;         // [kTpHeadPeerChunks]
+    int32_t* pi = nullptr;
+    Msg* msg = nullptr;                         // [kBlockSize + 1]
+};
+struct Args {
+    int32_t anchor = 0;
+    int M = 0;
+    std::array<PeerBufs, kTpHeadPeers> peer{};
+    // Owner. w1 is the whole table, w2 starts at row kTpHeadOwnerBase; base / col hold [M, kTpHeadOwnerVocab] floats and
+    // pv / pi / ps kTpHeadOwnerChunks entries. tok, conf, alt_tok and alt_prob are MarkovDeviceArgs'.
+    const uint16_t *w1 = nullptr, *w2 = nullptr;
+    float *base = nullptr, *col = nullptr;
+    float *pv = nullptr, *ps = nullptr;
+    int32_t* pi = nullptr;
+    int32_t* tok = nullptr;
+    const float *hc_out = nullptr, *conf_proj = nullptr;
+    float* conf = nullptr;
+    int32_t* alt_tok = nullptr;
+    float* alt_prob = nullptr;
+    uint32_t poll_limit = dsv41_ep::gpu_route_detail::kGpuPollLimit;
+};
+
+// Runs the head and the chain for link.head_in() rows [0, M). project(rank, queue, x, y, rows) queues that rank's head
+// rows: x [M, 5120] -> y [M, rows]. Returns with the work queued (host-synchronized links: mostly done). The owner's
+// queue finishes last; read tok only after Link::drain(). On an exception every queue has been drained.
+template <class Project>
+inline void launch(Link& link, const Args& a, Project&& project) {
+    using namespace detail;
+    const auto aligned = [](const void* p, uintptr_t n) { return p && uintptr_t(p) % n == 0; };
+    bool ok = link.ok() && a.M >= 1 && a.M <= kBlockSize && a.anchor >= 0 && a.anchor < kVocab && a.poll_limit > 0 &&
+              aligned(a.w1, 4) && aligned(a.w2, 16) && aligned(a.base, 64) && aligned(a.col, 4) && a.pv && a.pi &&
+              a.tok && (!a.conf_proj == !a.conf) && (!a.conf_proj == !a.hc_out) && (!a.alt_prob || (a.alt_tok && a.ps));
+    for (const PeerBufs& p : a.peer)
+        ok = ok && aligned(p.w2, 16) && aligned(p.head_in, 64) && aligned(p.base, 64) && aligned(p.col, 4) && p.pv && p.pi &&
+             p.ps && aligned(p.msg, 64);
+    if (!ok) throw std::invalid_argument("dspark tp head: invalid arguments");
+
+    using b70::dsv41_mxfp4::detail::ranges_disjoint;
+    struct BufSpan { const void* p; size_t n; };
+    const auto check_disjoint = [&](const BufSpan* outs, size_t n_outs, const BufSpan* ins, size_t n_ins) {
+        for (size_t i = 0; i < n_outs; ++i) {
+            if (!outs[i].n) continue;
+            for (size_t j = i + 1; j < n_outs; ++j) {
+                if (!outs[j].n) continue;
+                if (!ranges_disjoint(outs[i].p, outs[i].n, outs[j].p, outs[j].n))
+                    throw std::invalid_argument("dspark tp head: output buffers alias");
+            }
+            for (size_t j = 0; j < n_ins; ++j) {
+                if (!ins[j].n) continue;
+                if (!ranges_disjoint(outs[i].p, outs[i].n, ins[j].p, ins[j].n))
+                    throw std::invalid_argument("dspark tp head: output buffer aliases input");
+            }
+        }
+    };
+    {
+        const size_t mv_b = size_t(a.M) * size_t(kTpHeadOwnerVocab) * sizeof(float);
+        const size_t w1_b = size_t(kVocab) * kMarkovRank * sizeof(uint16_t);
+        const size_t w2_b = size_t(kTpHeadOwnerVocab) * kMarkovRank * sizeof(uint16_t);
+        const size_t hc_b = a.hc_out ? size_t(a.M) * kHidden * sizeof(float) : 0;
+        const size_t cp_b = a.conf_proj ? size_t(kMarkovRank) * sizeof(float) : 0;
+        const size_t pv_b = size_t(kTpHeadOwnerChunks) * sizeof(float);
+        const size_t pi_b = size_t(kTpHeadOwnerChunks) * sizeof(int32_t);
+        const size_t n_alt_s = size_t(std::min(a.M, kTreeBranchDepths));
+        const BufSpan o_outs[] = {
+            {a.base, mv_b},
+            {a.col, mv_b},
+            {a.pv, pv_b},
+            {a.pi, pi_b},
+            {a.ps, a.alt_prob ? pv_b : 0},
+            {a.tok, size_t(a.M + 1) * sizeof(int32_t)},
+            {a.conf, a.conf ? size_t(a.M) * sizeof(float) : 0},
+            {a.alt_tok, a.alt_tok ? n_alt_s * sizeof(int32_t) : 0},
+            {a.alt_prob, a.alt_prob ? n_alt_s * sizeof(float) : 0},
+        };
+        const BufSpan o_ins[] = {
+            {link.head_in(), size_t(a.M) * kHidden * sizeof(float)},
+            {a.w1, w1_b},
+            {a.w2, w2_b},
+            {a.hc_out, hc_b},
+            {a.conf_proj, cp_b},
+        };
+        check_disjoint(o_outs, std::size(o_outs), o_ins, std::size(o_ins));
+        for (const PeerBufs& p : a.peer) {
+            const size_t pmv_b = size_t(a.M) * size_t(kTpHeadPeerVocab) * sizeof(float);
+            const size_t pw2_b = size_t(kTpHeadPeerVocab) * kMarkovRank * sizeof(uint16_t);
+            const size_t ppv_b = size_t(kTpHeadPeerChunks) * sizeof(float);
+            const size_t ppi_b = size_t(kTpHeadPeerChunks) * sizeof(int32_t);
+            const size_t pmsg_b = size_t(a.M + 1) * sizeof(Msg);
+            const BufSpan p_outs[] = {
+                {p.head_in, size_t(a.M) * kHidden * sizeof(float)},
+                {p.base, pmv_b},
+                {p.col, pmv_b},
+                {p.pv, ppv_b},
+                {p.pi, ppi_b},
+                {p.ps, a.alt_prob ? ppv_b : 0},
+                {p.msg, pmsg_b},
+            };
+            const BufSpan p_ins[] = {{p.w2, pw2_b}};
+            check_disjoint(p_outs, std::size(p_outs), p_ins, std::size(p_ins));
+        }
+    }
+
+    constexpr int O = kTpHeadPeers;
+    auto& qo = link.queue(O);
+    Region* const own = link.own(O);
+    const PeerRegions peers = link.peers_from_owner();
+    const uint32_t seq = link.next_seq(), limit = a.poll_limit;
+    const int n_alt = a.alt_tok ? std::min(a.M, kTreeBranchDepths) : 0;
+    const bool prob = a.alt_prob != nullptr;
+    const sycl::nd_range<1> one{size_t(kSubGroup), size_t(kSubGroup)};
+    const auto grid = [](int chunks) {
+        return sycl::nd_range<1>{size_t((chunks + kRowsPerWg - 1) / kRowsPerWg) * kWg, size_t(kWg)};
+    };
+    const auto sync_owner = [&] { if (link.host_sync()) qo.wait_and_throw(); };
+    const auto sync_peers = [&] {
+        if (link.host_sync())
+            for (int r = 0; r < O; ++r) link.queue(r).wait_and_throw();
+    };
+    const auto markov = [&]<bool Owner>(sycl::queue& q, const PeerBufs* p, int rank, int step) {
+        constexpr int rows = Owner ? kTpHeadOwnerVocab : kTpHeadPeerVocab;
+        constexpr int chunks = Owner ? kTpHeadOwnerChunks : kTpHeadPeerChunks;
+        q.submit([&](sycl::handler& h) {
+            constexpr size_t wg = MarkovColArgmaxPartial::wg;
+            sycl::local_accessor<float, 1> w1p(kMarkovRank, h), values(kSubGroup, h);
+            sycl::local_accessor<int32_t, 1> indices(kSubGroup, h);
+            h.parallel_for(sycl::nd_range<1>{size_t(chunks) * wg, wg},
+                           MarkovShard<Owner>{{}, Owner ? a.base : p->base, Owner ? a.w1 : nullptr, Owner ? a.w2 : p->w2,
+                                              Owner ? a.tok : nullptr, Owner ? nullptr : p->msg, Owner ? a.col : p->col,
+                                              Owner ? a.pv : p->pv, Owner ? a.pi : p->pi, rows, rank * kTpHeadPeerVocab,
+                                              step, w1p, values, indices});
+        });
+    };
+    const auto wait_msg = [&](int r, int slot) {
+        link.queue(r).parallel_for(one, WaitMsg{{}, link.own(r), a.peer[size_t(r)].msg, slot, seq, limit});
+    };
+    const auto peer_alt = [&](int r, int step) {
+        const PeerBufs& p = a.peer[size_t(r)];
+        auto& q = link.queue(r);
+        q.parallel_for(grid(kTpHeadPeerChunks),
+                       AltShard<false>{{}, p.col, nullptr, nullptr, p.msg, p.pv, p.pi, prob ? p.ps : nullptr,
+                                       kTpHeadPeerVocab, r * kTpHeadPeerVocab, step, kTpHeadPeerChunks});
+        q.parallel_for(one, SendReply<true>{{}, link.own(r), link.owner_from(r), p.pv, p.pi, prob ? p.ps : nullptr, r,
+                                            step, seq});
+    };
+    const auto owner_alt = [&](int step) {
+        qo.parallel_for(grid(kTpHeadOwnerChunks),
+                        AltShard<true>{{}, a.col, a.tok, own, nullptr, a.pv, a.pi, prob ? a.ps : nullptr,
+                                       kTpHeadOwnerVocab, kTpHeadOwnerBase, step, kTpHeadOwnerChunks});
+        qo.parallel_for(one, AltReduce{{}, own, a.pv, a.pi, a.ps, a.tok, a.alt_tok, a.alt_prob, step, seq, limit});
+    };
+
+    try {
+        qo.parallel_for(one, Start{{}, peers, a.w1, a.tok, a.anchor, seq});
+        sync_owner();
+        const size_t n4 = size_t(a.M) * kHidden / 4;
+        for (int r = 0; r < O; ++r) {
+            const PeerBufs& p = a.peer[size_t(r)];
+            wait_msg(r, 0);
+            link.queue(r).parallel_for(sycl::nd_range<1>{(n4 + 127) / 128 * 128, 128},
+                                       PullHeadIn{{}, link.owner_from(r)->head_in, &link.own(r)->timeout, p.head_in, n4});
+            project(r, link.queue(r), static_cast<const float*>(p.head_in), p.base, kTpHeadPeerVocab);
+        }
+        project(O, qo, static_cast<const float*>(own->head_in), a.base, kTpHeadOwnerVocab);
+        for (int i = 0; i < a.M; ++i) {
+            // Row i - 1's sibling pass comes after row i's argmax, so it never holds up the chain.
+            const bool alt = i > 0 && i - 1 < n_alt;
+            for (int r = 0; r < O; ++r) {
+                const PeerBufs& p = a.peer[size_t(r)];
+                if (i > 0) wait_msg(r, i);
+                markov.template operator()<false>(link.queue(r), &p, r, i);
+                link.queue(r).parallel_for(one, SendReply<false>{{}, link.own(r), link.owner_from(r), p.pv, p.pi, nullptr,
+                                                                r, i, seq});
+                if (alt) peer_alt(r, i - 1);
+            }
+            sync_peers();
+            markov.template operator()<true>(qo, nullptr, O, i);
+            if (a.conf_proj)
+                qo.parallel_for(one, ConfHead{{}, a.hc_out, a.w1, a.conf_proj, a.tok, a.conf, kHidden, i});
+            qo.parallel_for(one, Reduce{{}, own, peers, a.w1, a.pv, a.pi, a.tok, i, i + 1 < a.M || i < n_alt, seq, limit});
+            if (alt) owner_alt(i - 1);
+            sync_owner();
+        }
+        if (n_alt == a.M) {   // the last row has a sibling too
+            for (int r = 0; r < O; ++r) {
+                wait_msg(r, a.M);
+                peer_alt(r, a.M - 1);
+            }
+            sync_peers();
+            owner_alt(a.M - 1);
+        }
+    } catch (...) {
+        try { link.drain(); } catch (...) {}
+        throw;
+    }
+}
+
+}  // namespace tp_head
 
 // [M, 5120] x 3 -> [M, 15360] (device USM, bit-exact copy).
 inline sycl::event launch_concat_target_taps(sycl::queue& q, const float* t0, const float* t1, const float* t2,

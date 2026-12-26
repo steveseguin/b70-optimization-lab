@@ -23,6 +23,10 @@
 //                reads RMS(dspark output_norm). Markov head: col = logits + W2 . W1[prev], prev_0 = anchor, draft i
 //                from row i (sample_from_anchor), argmax ties to the last index.
 //
+// Wave-30C (B70_DSV41_DSPARK_TP_HEAD, default on): on the P2P six-card layout with a Q6_K target head, ranks 0..4 also
+// hold 21504 rows each of output.weight and markov_w2, and the target head pass, the Markov columns and their argmax run
+// on all six cards (deepseek41_dspark_core.hpp, tp_head). Same bits as the rank-5 path, which stays the fallback.
+//
 // Drafts are proposals only: the target verifies every token, so the drafter can never change the output. Its own
 // arithmetic still runs under VerifyScope(row_invariant) so proposals do not depend on how the prompt was chunked.
 //
@@ -264,6 +268,7 @@ private:
 #include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <unordered_set>
 
 namespace b70 {
@@ -284,6 +289,9 @@ public:
     static constexpr int kInjectMax = dsv41_dspark::kSwa;
     static constexpr float kSwigluClamp = 10.0f;
     static constexpr size_t kStageBytes = size_t{16} << 20;
+    static constexpr int kTpVocab = 129280, kTpEmbd = 5120;   // the only head the Wave-30C split is measured for
+    static_assert(dsv41_dspark::kTpHeadOwnerBase + dsv41_dspark::kTpHeadOwnerVocab == kTpVocab &&
+                  dsv41_dspark::kTpHeadPeers == kOwner && dsv41_dspark::kTpHeadPeers + 1 == kRanks);
 
     // Geometry shared with the target graph and the EP6 communicator.
     static_assert(dsv41_dspark::kHidden == dsv41_graph_detail::kEmbd && dsv41_dspark::kFfn == dsv41_graph_detail::kFf);
@@ -344,17 +352,28 @@ public:
 
     // Wave-22U: the same count for any 1..8-rank placement. embed_host keeps the target's token_embd in host
     // RAM: the owner then holds a [kBlockMax, row] stage of raw rows instead of receiving a handoff.
+    // tp_head: with the Wave-30C head shards (tp_head_plannable() and the caller's own conditions hold).
     static size_t estimate_vram_bytes(int rank, const Header& h, const dsv41_ep::Dsv41PlacementPlan& ep_plan,
-                                      bool embed_host = false, int max_inject_rows = kInjectMax) {
+                                      bool embed_host = false, int max_inject_rows = kInjectMax, bool tp_head = false) {
         if (rank < 0 || rank >= ep_plan.n_ranks) throw std::out_of_range("DSpark: rank outside the placement plan");
         if (max_inject_rows < 1 || max_inject_rows > kInjectMax)
             throw std::invalid_argument("DSpark: injected rows must be 1..128");
         Arena a;
         Layout lay;
-        plan(rank, h, dsv41_dspark::build_dspark_plan(h, ep_plan), roles_for(ep_plan, embed_host), a, lay,
+        plan(rank, h, dsv41_dspark::build_dspark_plan(h, ep_plan), roles_for(ep_plan, embed_host, tp_head), a, lay,
              kInjectMax);
         // The raw IQ path shares a per-context LUT with the target. Budget even a cold cache.
         return a.bytes + (h.count_iq2_xxs ? sizeof(iquant_detail::DeviceLut) : 0) + (size_t{4} << 20);
+    }
+
+    // Wave-30C: may the head run on six cards? B70_DSV41_DSPARK_TP_HEAD=0 turns it off. The caller adds that no rank
+    // offloads experts; the constructor also needs every P2P edge.
+    static bool tp_head_plannable(const dsv41_ep::Dsv41PlacementPlan& ep_plan, bool embed_host, const DevWeight& head) {
+        const char* s = std::getenv("B70_DSV41_DSPARK_TP_HEAD");
+        return !(s && std::strcmp(s, "0") == 0) && ep_plan.n_ranks == kRanks && ep_plan.matches_ep6() && !embed_host &&
+               head.type == GGML_Q6_K && head.N == kTpVocab && head.K == kTpEmbd &&
+               head.row_bytes == ggml_row_bytes(GGML_Q6_K, kTpEmbd) &&
+               b70::env_flag("B70_DSV41_DSPARK_FAST_MARKOV", true);
     }
 
     // block_rows = k (1..5): the drafter runs k block rows and proposes at most k tokens per step.
@@ -372,7 +391,7 @@ public:
                             dsv41_ep::Dsv41EpComm* commn, const dsv41_ep::Dsv41PlacementPlan& ep_plan,
                             const Header& header, int block_rows, const DevWeight& tok_embd,
                             const DevWeight& output_w, float rms_eps, float hc_eps, int hc_iters,
-                            bool row_invariant, const b70::TensorInfo* tok_embd_host = nullptr)
+                            bool row_invariant, const b70::TensorInfo* tok_embd_host = nullptr, bool tp_head = false)
         : devs_(devs), comm6_(comm6), commn_(commn), ep_plan_(ep_plan), header_(header), B_(block_rows),
           tok_embd_(tok_embd), output_w_(output_w), rms_eps_(rms_eps), hc_eps_(hc_eps), hc_iters_(hc_iters),
           row_invariant_(row_invariant), w_scale_(float(header.expert_weights_scale)) {
@@ -381,7 +400,7 @@ public:
         if (!ep_plan_.validate(&err)) throw std::invalid_argument("DSpark: invalid placement plan: " + err);
         n_ranks_ = ep_plan_.n_ranks;
         embed_host_ = tok_embd_host != nullptr;
-        roles_ = roles_for(ep_plan_, embed_host_);
+        roles_ = roles_for(ep_plan_, embed_host_, tp_head && comm6_ && tp_head_plannable(ep_plan_, embed_host_, output_w_));
         owner_rank_ = roles_.owner;
         embd_rank_ = roles_.embd;
         if (devs_.size() != size_t(n_ranks_))
@@ -435,6 +454,7 @@ public:
                 for (auto& dev : devs_)
                     if (!iquant_detail::device_lut(dev.q)) throw std::bad_alloc();
             load(jobs);
+            if (roles_.tp_head) connect_tp_head();
             if (embed_host_) stage_mask_rows();
             auto& q = devs_[size_t(owner_rank_)].q;
             reset(q);
@@ -478,6 +498,8 @@ public:
     // Releases every drafter allocation (idempotent). Call while the DeviceContexts and the communicator are alive.
     void free() noexcept {
         live_ = false;
+        tp_head_live_ = false;
+        tp_link_.reset();   // drains all six queues before it unmaps and frees the exported regions
         release_q8p_shadow();
         for (int r = 0; r < kMaxRanks && size_t(r) < devs_.size(); ++r) {
             auto& owned = owned_[size_t(r)];
@@ -546,6 +568,9 @@ public:
     bool fast_dense_enabled() const noexcept { return fast_dense_; }
     bool q8p_shadow_active() const noexcept { return q8p_shadow_buf_ != nullptr; }
     bool fast_markov_enabled() const noexcept { return fast_markov_; }
+    // Wave-30C: shards reserved (sizes estimate_vram_bytes), and the six-card path actually in use.
+    bool tp_head_planned() const noexcept { return roles_.tp_head; }
+    bool tp_head_enabled() const noexcept { return tp_head_live_; }
     void set_dense_xmx(bool packed, const DevWeight& head_w) noexcept {
         dense_xmx_ = packed;
         output_w_ = head_w;
@@ -580,6 +605,14 @@ public:
             for (int g = 0; g < groups; ++g)
                 visit(w, w.ptr + size_t(g) * rows * w.row_bytes, rows, g + 1 == groups);
         });
+    }
+
+    // Rank r's Wave-30C slice of the target head. It has to follow every repack of the drafter's head, so it is visited
+    // whenever it exists, also after the six-card path was switched off.
+    template <class Visit>
+    void for_each_tp_head_unit(int r, Visit&& visit) {
+        DevWeight& w = L_.rank[size_t(r)].tp_head_w;
+        if (roles_.tp_head && tp_head_copied_ && w.ptr) visit(w, w.ptr, w.N, true);
     }
 
     // Stage s's injected-KV ring ([128, 512] FP16 on rank 5, slot = pos % 128), for the target's host prefix cache.
@@ -643,17 +676,10 @@ public:
         auto& q = devs_[size_t(owner_rank_)].q;
         embed_block(anchor);
         for (int s = 0; s < kStages; ++s) run_stage(s, pos0);
-        dsv41_hc::launch_dsv41_hc_collapse_and_rmsnorm(q, L_.streams, L_.pre_prev, L_.out_norm, L_.hc_out, L_.head_in,
+        // The peers read the head input from the owner's exported region.
+        float* const head_in = tp_head_live_ ? tp_link_->head_in() : L_.head_in;
+        dsv41_hc::launch_dsv41_hc_collapse_and_rmsnorm(q, L_.streams, L_.pre_prev, L_.out_norm, L_.hc_out, head_in,
                                                        uint32_t(B_), dsv41_hc::D, rms_eps_, fast_hc_);
-        if (!(dense_xmx_ && output_w_.type == GGML_Q5_K && fast_q5k_decode_ &&
-              dsv41_prefill_fast::try_launch_dsv41_q5k_decode(
-                  q, output_w_.ptr, L_.head_in, L_.base_logits, nd, kVocab, kEmbd, q5k_decode_exact_order_)) &&
-            !(!dense_xmx_ && lossless_q6k_mr_ && output_w_.type == GGML_Q6_K &&
-              verify_chunk_cap(nd, kVerifyChunkMax) == nd &&
-              output_w_.row_bytes == ggml_row_bytes(GGML_Q6_K, kEmbd) &&
-              dsv41_lossless_q6k::try_launch_dsv41_lossless_multirow_q6k(
-                  q, output_w_.ptr, L_.head_in, L_.base_logits, nd, kVocab, kEmbd)))
-            project_dense(q, output_w_, L_.head_in, L_.base_logits, nd, dense_xmx_);
         const dsv41_verify_width::VerifyWidthPolicy policy{
             effective_p_min(), min_nd_, tail_from_, tail_p_min_, nd, cum_p_min_};
         const bool need_conf = policy.needs_confidence(conf_stats_enabled());
@@ -678,9 +704,13 @@ public:
             a.alt_prob = tok_conf_alt_prob();
         }
         last_has_conf_ = need_conf;
-        dsv41_dspark::launch_markov_head(q, a, fast_markov_);
-        q.memcpy(&host_tc_, L_.tok_conf, a.alt_prob ? sizeof(host_tc_) : offsetof(TokConf, alt_prob));
-        q.wait_and_throw();
+        const size_t tc_bytes = a.alt_prob ? sizeof(host_tc_) : offsetof(TokConf, alt_prob);
+        if (!tp_head_live_ || !draft_tp_head(a, tc_bytes)) {
+            project_head(q, output_w_.ptr, kVocab, head_in, L_.base_logits, nd);
+            dsv41_dspark::launch_markov_head(q, a, fast_markov_);
+            q.wait_and_throw();   // NEO 26.44: drain before pageable D2H copy
+            q.memcpy(&host_tc_, L_.tok_conf, tc_bytes).wait_and_throw();
+        }
         if (comm6_) comm6_->wait_gpu_route_pending();
         if (test_reject_every_ > 0 && ((stats_.drafts + 1) % test_reject_every_) == 0)
             host_tc_.tok[1] = dsv41_dspark::kInvalidProposal;
@@ -753,6 +783,11 @@ private:
         float *ex_g = nullptr, *ex_u = nullptr, *ex_a = nullptr;   // one routed-expert row [2304]
         float* ex_a_batch = nullptr;                              // GPU-plan routed activations [15, 2304]
         float* embd = nullptr;                                    // [5, 5120]: lookup on rank 4, received on rank 5
+        // Wave-30C, ranks 0..4 only: rows [r * 21504, + 21504) of output.weight (GGUF or XMX layout, as the drafter's
+        // head) and of markov_w2, plus the shard's scratch.
+        DevWeight tp_head_w;
+        uint16_t* tp_markov_w2 = nullptr;
+        dsv41_dspark::tp_head::PeerBufs tp{};
     };
     struct Layout {
         std::array<RankBufs, kMaxRanks> rank{};
@@ -787,12 +822,14 @@ private:
         int owner = kOwner;
         int embd = kEmbdRank;
         bool embed_host = false;
+        bool tp_head = false;   // Wave-30C
     };
-    static RankRoles roles_for(const dsv41_ep::Dsv41PlacementPlan& p, bool embed_host) {
+    static RankRoles roles_for(const dsv41_ep::Dsv41PlacementPlan& p, bool embed_host, bool tp_head = false) {
         RankRoles r;
         r.owner = p.lm_head_owner;
         r.embd = embed_host ? p.lm_head_owner : p.embd_owner;
         r.embed_host = embed_host;
+        r.tp_head = tp_head;
         return r;
     }
 
@@ -1051,7 +1088,11 @@ private:
         rb.ex_a = a.take<float>(kFf);
         rb.ex_a_batch = a.take<float>(size_t(kBlockMax * kTopK) * kFf);
         if (r == roles.embd || r == roles.owner) rb.embd = a.take<float>(size_t(kBlockMax) * kEmbd);
-        if (r != roles.owner) return;
+        if (roles.tp_head) a.bytes += dsv41_dspark::tp_head::kRegionBytes;   // allocated by tp_head::Link
+        if (r != roles.owner) {
+            if (roles.tp_head) plan_tp_head(a, rb);
+            return;
+        }
 
         L.fc = load_dense(a, h, "fc.weight", dsv41_dspark::kTapWidth, kEmbd);
         L.enc_norm = load_f32(a, h, "enc.output_norm.weight", {kEmbd});
@@ -1106,6 +1147,72 @@ private:
         L.part_idx = a.take<int32_t>(chunks);
         // Sized for the widest embeddable row (F32), so the estimate does not depend on the target's type.
         if (roles.embed_host) L.embd_stage = a.take<uint8_t>(B * kEmbd * sizeof(float));
+    }
+
+    // Wave-30C, ranks 0..4: filled from the owner's tensors by connect_tp_head.
+    static void plan_tp_head(Arena& a, RankBufs& rb) {
+        using namespace dsv41_dspark;
+        constexpr size_t V = size_t(kTpHeadPeerVocab), B = size_t(kBlockMax), C = size_t(kTpHeadPeerChunks);
+        DevWeight& w = rb.tp_head_w;
+        w.type = GGML_Q6_K;
+        w.K = kTpEmbd;
+        w.N = kTpHeadPeerVocab;
+        w.n_experts = 1;
+        w.row_bytes = ggml_row_bytes(GGML_Q6_K, kTpEmbd);
+        w.nbytes = w.expert_bytes = V * w.row_bytes;
+        w.ptr = a.take<uint8_t>(w.nbytes);
+        rb.tp_markov_w2 = a.take<uint16_t>(V * kMarkovRank);
+        rb.tp.w2 = rb.tp_markov_w2;
+        rb.tp.head_in = a.take<float>(B * kTpEmbd);
+        rb.tp.base = a.take<float>(B * V);
+        rb.tp.col = a.take<float>(B * V);
+        rb.tp.pv = a.take<float>(C);
+        rb.tp.ps = a.take<float>(C);
+        rb.tp.pi = a.take<int32_t>(C);
+        rb.tp.msg = a.take<tp_head::Msg>(B + 1);
+    }
+
+    // Wave-30C: map the exported regions, then copy each peer's rows out of the owner's output.weight (GGUF layout: no
+    // repack has run yet) and markov_w2. Pageable, 16 MiB at a time, each copy waited before the next. Without a full set
+    // of P2P edges the reserved shards stay unused and rank 5 runs the head alone.
+    void connect_tp_head() {
+        using namespace dsv41_dspark;
+        for (auto& d : devs_) d.q.wait_and_throw();
+        std::string why;
+        if (comm6_->p2p_edge_count() < kRanks * (kRanks - 1)) {
+            why = "EP6 has staged edges";
+        } else {
+            std::array<sycl::queue*, kRanks> queues{};
+            for (int r = 0; r < kRanks; ++r) queues[size_t(r)] = &devs_[size_t(r)].q;
+            tp_link_ = std::make_unique<tp_head::Link>(queues, comm6_->gpu_mailbox_ready());
+            if (!tp_link_->ok()) why = tp_link_->why();
+        }
+        if (!why.empty()) {
+            tp_link_.reset();
+            std::fprintf(stderr, "[DeepSeek41] DSpark TP head off: %s; rank %d runs the head alone\n", why.c_str(),
+                         owner_rank_);
+            return;
+        }
+        PageAlignedBuffer<uint8_t> stage;
+        stage.resize(kStageBytes);
+        auto& qo = devs_[size_t(owner_rank_)].q;
+        const auto copy = [&](sycl::queue& q, void* dst, const void* src, size_t bytes) {
+            for (size_t off = 0; off < bytes; off += kStageBytes) {
+                const size_t n = std::min(kStageBytes, bytes - off);
+                qo.memcpy(stage.data(), static_cast<const uint8_t*>(src) + off, n).wait_and_throw();
+                q.memcpy(static_cast<uint8_t*>(dst) + off, stage.data(), n).wait_and_throw();
+            }
+        };
+        for (int r = 0; r < kTpHeadPeers; ++r) {
+            RankBufs& rb = L_.rank[size_t(r)];
+            auto& q = devs_[size_t(r)].q;
+            const size_t row0 = size_t(r) * kTpHeadPeerVocab;
+            copy(q, rb.tp_head_w.ptr, output_w_.ptr + row0 * output_w_.row_bytes, rb.tp_head_w.nbytes);
+            copy(q, rb.tp_markov_w2, L_.markov_w2 + row0 * kMarkovRank,
+                 size_t(kTpHeadPeerVocab) * kMarkovRank * sizeof(uint16_t));
+        }
+        tp_head_copied_ = true;
+        tp_head_live_ = true;
     }
 
     // ---- loading ---------------------------------------------------------------------------------------------------
@@ -1263,6 +1370,67 @@ private:
         q.memcpy(L_.embd_stage + embd_row_bytes_, embd_host_rows_.data() + embd_row_bytes_,
                  size_t(kBlockMax - 1) * embd_row_bytes_);
         q.wait_and_throw();  // pageable source
+    }
+
+    // Rows [0, N) of the target head at w: all kVocab of them, or one card's slice.
+    void project_head(sycl::queue& q, uint8_t* w, int N, const float* x, float* y, int nd) {
+        using namespace dsv41_graph_detail;
+        if (dense_xmx_ && output_w_.type == GGML_Q5_K && fast_q5k_decode_ &&
+            dsv41_prefill_fast::try_launch_dsv41_q5k_decode(q, w, x, y, nd, N, kEmbd, q5k_decode_exact_order_))
+            return;
+        if (!dense_xmx_ && lossless_q6k_mr_ && output_w_.type == GGML_Q6_K &&
+            verify_chunk_cap(nd, kVerifyChunkMax) == nd && output_w_.row_bytes == ggml_row_bytes(GGML_Q6_K, kEmbd) &&
+            dsv41_lossless_q6k::try_launch_dsv41_lossless_multirow_q6k(q, w, x, y, nd, N, kEmbd))
+            return;
+        if (dense_xmx_ && N != kVocab) {
+            // The XMX launcher picks its K split, hence its sum order, from the row count: ask for the full head's.
+            if (!dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(q, output_w_.type, w, x, y, N, kEmbd, nd, nullptr, false,
+                                                               nullptr, kVocab))
+                throw std::runtime_error("DSpark: cannot dispatch the packed head slice");
+            return;
+        }
+        DevWeight head = output_w_;
+        head.ptr = w;
+        head.N = N;
+        head.nbytes = head.expert_bytes = size_t(N) * head.row_bytes;
+        project_dense(q, head, x, y, nd, dense_xmx_);
+    }
+
+    // Wave-30C: the head pass and the Markov chain of `a` on six cards, up to host_tc_. False when a card never answered:
+    // the six-card path is off from then on and the caller redoes the block on rank 5 (head_in is still in place).
+    bool draft_tp_head(const dsv41_dspark::MarkovDeviceArgs& a, size_t tc_bytes) {
+        using namespace dsv41_dspark;
+        auto& q = devs_[size_t(owner_rank_)].q;
+        tp_head::Args t;
+        t.anchor = a.anchor;
+        t.M = a.M;
+        for (int r = 0; r < kTpHeadPeers; ++r) t.peer[size_t(r)] = L_.rank[size_t(r)].tp;
+        t.w1 = a.w1;
+        t.w2 = a.w2 + size_t(kTpHeadOwnerBase) * kMarkovRank;
+        t.base = L_.base_logits;
+        t.col = a.col;
+        t.pv = a.part_val;
+        t.pi = a.part_idx;
+        t.ps = L_.part_sum;
+        t.tok = a.tok;
+        t.hc_out = a.hc_out;
+        t.conf_proj = a.conf_proj;
+        t.conf = a.conf;
+        t.alt_tok = a.alt_tok;
+        t.alt_prob = a.alt_prob;
+        tp_head::launch(*tp_link_, t, [&](int r, sycl::queue& qr, const float* x, float* y, int rows) {
+            uint8_t* w = r == owner_rank_ ? output_w_.ptr + size_t(kTpHeadOwnerBase) * output_w_.row_bytes
+                                          : L_.rank[size_t(r)].tp_head_w.ptr;
+            project_head(qr, w, rows, x, y, a.M);
+        });
+        tp_link_->drain();   // before the pageable readback, and so that no peer still reads the exported regions
+        q.memcpy(&host_tc_, L_.tok_conf, tc_bytes).wait_and_throw();
+        if (std::find(host_tc_.tok + 1, host_tc_.tok + a.M + 1, tp_head::kTpHeadTimeout) == host_tc_.tok + a.M + 1)
+            return true;
+        tp_head_live_ = false;
+        std::fprintf(stderr, "[DeepSeek41] WARN: DSpark TP head timed out waiting for a card; rank %d runs the head "
+                     "alone from now on\n", owner_rank_);
+        return false;
     }
 
     // Both entry points hold VerifyScope(row_invariant_). Leave narrower
@@ -1559,6 +1727,9 @@ private:
     bool q8p_enabled_ = b70::env_flag("B70_DSV41_DSPARK_Q8P", true);
 #endif
     bool fast_markov_ = b70::env_flag("B70_DSV41_DSPARK_FAST_MARKOV", true);
+    std::unique_ptr<dsv41_dspark::tp_head::Link> tp_link_;   // Wave-30C
+    bool tp_head_copied_ = false;
+    bool tp_head_live_ = false;
     uint8_t* q8p_shadow_buf_ = nullptr;
     size_t q8p_shadow_bytes_ = 0;
     bool fast_hc_ = b70::env_flag("B70_DSV41_FAST_HC", true);
