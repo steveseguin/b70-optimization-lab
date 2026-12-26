@@ -18,7 +18,12 @@
 // when not selected the wrapper declines and the graph keeps its project_rows path.
 // B70_DSV41_KQUANT_PF_STANDALONE (standalone kernel tests only) also drops
 // xe2_dsv41_woa_strided.hpp (Q5_K wo_a is then rejected) and xe2_gemv.hpp.
+//
+// Wave-30A: the raw Q8_0 families and the Q5_K shared expert first try the register-tiled kernels of
+// deepseek41_lossless_pf_fast.hpp (0-ULP vs M = 1; B70_DSV41_LL_PF_FAST=0 disables). They take the calls whose automatic
+// policy would run a single launch, never a forced legacy / single mode; a decline submits nothing.
 #include "deepseek41_bf16_dense.hpp"
+#include "deepseek41_lossless_pf_fast.hpp"
 #include "dispatch_m.hpp"
 #include "dsv41_prompt_tiles.hpp"
 #include "gguf.hpp"
@@ -372,6 +377,17 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
                                                detail::rows(y, M, wq_a_n)});
 }
 
+// The kernels of deepseek41_lossless_pf_fast.hpp stand in for the automatic single launches only: every A/B control of the
+// kernels before them (mode overrides, their environment switches, B70_VERIFY_CHUNK < 8) keeps its meaning.
+inline bool pf_fast_q8() noexcept {
+    return q8pf::detail::mode_override() == q8pf::Mode::automatic && q8pf::detail::env_enabled() &&
+           verify_chunk_width() >= kVerifyChunkMax;
+}
+inline bool pf_fast_q5k() noexcept {
+    return kpf::detail::mode_override() == kpf::Mode::automatic && kpf::detail::env_enabled() &&
+           verify_chunk_width() >= kVerifyChunkMax;
+}
+
 #ifndef B70_SHARED_HOST_ONLY
 [[nodiscard]] inline bool try_launch_sliced_strided_woa_lossless(
     sycl::queue& q, uint32_t type, const void* w, size_t rb, int K, int N, const float* attn,
@@ -379,6 +395,8 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
     const auto plan = plan_strided_woa(q.is_in_order(), type, w, rb, K, N, attn, cat, M,
                                        lossless_q8_mr, lossless_bf16_woa);
     // Nothing is submitted before the single launch accepts, so declining falls back safely.
+    if (type == GGML_Q8_0 && plan.total_rows && pf_fast_q8() && dsv41_ll_pf_fast::try_q8_strided_woa(q, w, attn, cat, M))
+        return true;
     if (type == GGML_Q8_0 && plan.total_rows && q8pf::selected(q8pf::Family::wo_a, M) &&
         dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_strided_woa_q8_0(q, w, attn, cat, M))
         return true;
@@ -414,6 +432,14 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
     bool lossless_q8_mr) {
     const auto plan = plan_dual_shexp(q.is_in_order(), gate_type, up_type, gate, up, gate_rb, up_rb,
                                       x, sh_a, limit, M, FF, K, lossless_q8_mr);
+    if (gate_type == GGML_Q8_0 && plan.total_rows && pf_fast_q8() &&
+        dsv41_ll_pf_fast::try_q8_dual_shexp(q, gate, up, x, sh_a, limit, M, FF, K))
+        return true;
+#ifndef B70_DSV41_PF_SLICE_Q8_ONLY
+    if (gate_type == GGML_Q5_K && plan.total_rows && pf_fast_q5k() &&
+        dsv41_ll_pf_fast::try_q5k_dual_shexp(q, gate, up, x, sh_a, limit, M, FF, K))
+        return true;
+#endif
     if (gate_type == GGML_Q8_0 && plan.total_rows && q8pf::selected(q8pf::Family::shexp, M) &&
         dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_dual_shexp_q8_0(q, gate, up, x, sh_a, limit, M, FF, K))
         return true;
@@ -445,6 +471,9 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
                                     x, qa, kv_raw, M, Nq, Nkv, K, lossless_q8_dual_qkv);
     // Q8_0 only reaches here with lossless_q8_dual_qkv (the graph's opt-in), which
     // also moves M <= 8 to the fused lane-mapped kernel this one matches.
+    if (q_type == GGML_Q8_0 && plan.total_rows && pf_fast_q8() &&
+        dsv41_ll_pf_fast::try_q8_dual_qkv(q, wq, wkv, x, qa, kv_raw, M))
+        return true;
     if (q_type == GGML_Q8_0 && plan.total_rows && q8pf::selected(q8pf::Family::dual_qkv, M) &&
         dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_dual_qkv_q8_0(q, wq, wkv, x, qa, kv_raw, M))
         return true;
@@ -472,6 +501,9 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
 [[nodiscard]] inline bool try_launch_prefill_wq_a_lossless(
     sycl::queue& q, uint32_t type, const void* w, size_t rb, const float* x, float* y, int M, bool lossless_q8_mr) {
     if (!plan_wq_a(q.is_in_order(), type, w, rb, x, y, M, lossless_q8_mr)) return false;
+    if (type == GGML_Q8_0 && kpf::detail::env_enabled() && pf_fast_q8() &&
+        dsv41_ll_pf_fast::try_q8_multirow(q, w, x, y, M, wq_a_n, wq_a_k))
+        return true;
     if (type == GGML_Q8_0)
         return kpf::detail::env_enabled() && q8pf::selected(q8pf::Family::wq_a, M) &&
                dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_wq_a_q8_0(q, w, x, y, M);
@@ -492,6 +524,12 @@ inline bool plan_wq_a(bool in_order, uint32_t type, const void* w, size_t rb, co
     int M, int N, int K, bool lossless_q8_mr) {
     if (N == wq_a_n && K == wq_a_k) return try_launch_prefill_wq_a_lossless(q, type, w, rb, x, y, M, lossless_q8_mr);
     const auto plan = plan_multirow(q.is_in_order(), type, w, rb, x, y, M, N, K, lossless_q8_mr);
+    if (type == GGML_Q8_0 && plan.total_rows && pf_fast_q8() && dsv41_ll_pf_fast::try_q8_multirow(q, w, x, y, M, N, K))
+        return true;
+#ifndef B70_DSV41_PF_SLICE_Q8_ONLY
+    if (type == GGML_Q5_K && plan.total_rows && pf_fast_q5k() && dsv41_ll_pf_fast::try_q5k_multirow(q, w, x, y, M, N, K))
+        return true;
+#endif
     if (type == GGML_Q8_0 && plan.total_rows && q8pf::selected(q8pf::multi_family(N, K), M) &&
         dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_multirow_q8_0(q, w, x, y, M, N, K))
         return true;

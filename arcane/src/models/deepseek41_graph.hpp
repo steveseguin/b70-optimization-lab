@@ -4296,7 +4296,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
-                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d mla_q_hf=%d "
+                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d mla_q_hf=%d ll_pf_fast=%d "
                      "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
@@ -4382,6 +4382,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(tok_rows_512_effective()),
                      int(dual_sh_fuse_effective()),
                      int(mla_q_hf_effective()),
+                     int(ll_pf_fast_effective()),
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()),
                      int(ep_early_shexp_ && balanced_mode_ && ep_early_shexp_max_m_ >= 17 && all_pinned_meta &&
                          ep_fp16_pull_ && preupload_moe_meta_ && router_overlap_ && pinned_readback_ &&
@@ -4391,7 +4392,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
                      ep_early_shexp_max_m_);
 #else
-                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0, 0, 0,
+                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0, 0, 0, 0,
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta),
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
@@ -5089,6 +5090,22 @@ private:
 #endif
     }
 
+    // Wave-30A: register-tiled Q8_0 / Q5_K Lossless prefill, inside the lossless prefill slices only. Same bits as M = 1,
+    // so no HostCacheKey bit. The banner reports whether this graph's Lossless prefill can reach it.
+    bool ll_pf_fast_effective() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG) || defined(B70_NO_FMA) || defined(INK_NO_FMA)
+        return false;
+#else
+        if (balanced_mode_ || !row_invariant || dense_xmx_packed_ || !lossless_pf_slice_ || max_chunk < 17 ||
+            !dsv41_ll_pf_fast::env_enabled())
+            return false;
+        const bool q8 = dsv41_lossless_pf_slice::pf_fast_q8() &&
+                        ((lossless_q8_mr_ && (lossless_dense_m32_ || lossless_dual_shexp_)) ||
+                         (lossless_dual_qkv_ && lossless_q8_dual_qkv_));
+        const bool q5 = dsv41_lossless_pf_slice::pf_fast_q5k() && lossless_dual_shexp_;
+        return q8 || q5;
+#endif
+    }
     // Wave-29L: also the startup banner. Always false in Lossless (balanced_mode_ == false).
     bool dual_sh_fuse_effective() const noexcept {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
