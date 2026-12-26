@@ -14,15 +14,24 @@
 //           normal and poison patterns: 0-ULP blind-row invariance and splits > 1 NaN propagation through merge
 //   poison  0-ULP causal invariance: +Inf, -Inf, NaN, 60000.0f scales and extreme int8 keys beyond causal limit;
 //           every row that cannot see a poisoned key must memcmp == 0 with the clean S8 run
+//   fa2v2   Wave-2T: Muse {n_heads=32, n_kv_heads=2}, M=512, pos=16384 and 65536, with plain and with outlier queries: V2 vs FP64, vs the
+//           bits of V1 (Wave-2P) and vs FP16; +Inf, NaN and -60000 scales on keys that some rows see and some do not
+//   bench_muse  cold-DRAM ABBA of V1, V2 and FP16 on that shape
 //   bench   cold-DRAM ABBA (128 MiB flush before every sample, 5 rounds): median & min us, effective GB/s,
 //           speedup vs Wave-2K Q8 and ratio vs FP16
 //
-// Flags: [--no-bench] [--rounds N] [--only refuse|fa2|gqa|q8_wide|poison|bench].
+// The Wave-2P S8 launch takes v2 (B70_MUSE_FA2_Q8_S8_V2): fa2 and poison run both and want the same bits.
+// -DB70_MUSE_2T_FA2_ONLY leaves the GQA16 groups out, for a quick build. -DB70_MUSE_2T_SWEEP adds the variants that lost to fa2v2 and bench_muse.
+// Flags: [--no-bench] [--rounds N] [--only refuse|fa2|fa2v2|gqa|q8_wide|poison|bench_muse|bench].
 // Last line: GPU_MUSE_2P_Q8KV PASS checks=N failures=0 (or FAIL, exit 1).
 
 #define B70_MUSE_KQ_NO_EXACT 1
 #include "../src/models/muse_glimmer_fa2_128.hpp"
+#ifndef B70_MUSE_2T_FA2_ONLY
 #include "../src/models/muse_glimmer_gqa16_decode.hpp"
+#else
+#include "../src/models/muse_glimmer_tree.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -174,6 +183,7 @@ std::vector<int> fa2_visible(const Case& c, int m) {
     return v;
 }
 
+#ifndef B70_MUSE_2T_FA2_ONLY
 uint32_t gqa_tail_bits(const mu::GqaXmxQ8Args& a, int m) {
     const uint64_t w[4] = {a.see0, a.see1, a.see2, a.see3};
     return uint32_t((w[m >> 2] >> ((m & 3) * 16)) & 0xffffu);
@@ -227,6 +237,7 @@ std::vector<int> gqa_visible(const Case& c, const mu::GqaXmxQ8ArgsOf<WIDE>& a, i
     v.erase(std::unique(v.begin(), v.end()), v.end());
     return v;
 }
+#endif
 
 // ---- synthetic Q8_0 cache profiles ---------------------------------------------------------------
 enum Profile { kNormal, kNegativeScale, kZeroKeys, kBigScale, kCorners, kProfiles };
@@ -388,6 +399,14 @@ bool memcmp_rows(const std::vector<float>& x, const std::vector<float>& y, int H
     return true;
 }
 
+// The same bits, or NaN in both.
+bool same_values(const std::vector<float>& x, const std::vector<float>& y) {
+    if (x.size() != y.size() || x.empty()) return false;
+    for (size_t i = 0; i < x.size(); ++i)
+        if (std::memcmp(&x[i], &y[i], sizeof(float)) != 0 && !(std::isnan(x[i]) && std::isnan(y[i]))) return false;
+    return true;
+}
+
 bool all_finite(const std::vector<float>& v) {
     return !v.empty() && std::all_of(v.begin(), v.end(), [](float x) { return std::isfinite(x); });
 }
@@ -417,7 +436,9 @@ struct Rig {
           out_w2k(q, kOutFloats + kGuardFloats),
           out_fp16(q, kOutFloats + kGuardFloats) {}
 
+#ifndef B70_MUSE_2T_FA2_ONLY
     mu::GqaQ8Cache gqa_cache() const { return {k.p, ks.p, v.p, vs.p}; }
+#endif
 
     void upload(const HostCache& hc, const std::vector<float>& qs) {
         k.put(hc.k);
@@ -454,7 +475,7 @@ struct Rig {
         q.wait_and_throw();
         const auto all = buf.get(nfloats + kGuardFloats);
         const auto* tail = reinterpret_cast<const uint8_t*>(all.data() + nfloats);
-        for (size_t i = 0; i < kGuardFloats; ++i) {
+        for (size_t i = 0; i < kGuardFloats * sizeof(float); ++i) {
             if (tail[i] != 0x5a) {
                 check(false, "kernel wrote past its output buffer");
                 return {};
@@ -463,14 +484,23 @@ struct Rig {
         return std::vector<float>(all.begin(), all.begin() + nfloats);
     }
 
-    std::vector<float> fa2_s8(const mu::Fa2Q8Args& a, bool* took = nullptr) {
+    std::vector<float> fa2_s8(const mu::Fa2Q8Args& a, bool* took = nullptr, bool v2 = true) {
         prefill_out(out);
         mu::Fa2Q8Args b = a;
         b.out = out.p;
-        const bool ok = mu::try_launch_fa2_128_q8_s8(q, b, kHd);
+        const bool ok = mu::try_launch_fa2_128_q8_s8(q, b, kHd, v2);
         if (took) *took = ok;
         auto res = finish(out, size_t(a.M) * a.n_heads * kHd);
         return ok ? res : std::vector<float>();
+    }
+
+    template <int H_WG, int ROW, int OPT>
+    std::vector<float> fa2_v2_as(const mu::Fa2Q8Args& a) {
+        prefill_out(out);
+        mu::Fa2Q8Args b = a;
+        b.out = out.p;
+        mu::submit_fa2_128_q8_s8_v2<H_WG, ROW, OPT>(q, b);
+        return finish(out, size_t(a.M) * a.n_heads * kHd);
     }
 
     std::vector<float> fa2_w2k(const mu::Fa2Q8Args& a) {
@@ -491,6 +521,7 @@ struct Rig {
         return ok ? res : std::vector<float>();
     }
 
+#ifndef B70_MUSE_2T_FA2_ONLY
     template <bool WIDE>
     std::vector<float> gqa_s8(const mu::GqaXmxQ8ArgsOf<WIDE>& a) {
         prefill_out(out);
@@ -514,6 +545,7 @@ struct Rig {
         (void)mu::submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, b, out_fp16.p, nullptr, mu::GqaGateQuant{});
         return finish(out_fp16, size_t(a.M) * 32 * kHd);
     }
+#endif
 };
 
 void poison_slice(const HostCache& hc, int kv_heads, const std::vector<int>& keys, int pattern,
@@ -541,6 +573,7 @@ void poison_slice(const HostCache& hc, int kv_heads, const std::vector<int>& key
     }
 }
 
+#ifndef B70_MUSE_2T_FA2_ONLY
 template <bool WIDE>
 bool gqa_prepare_q8(mu::GqaXmxQ8ArgsOf<WIDE>& a, const float* qp, const mu::GqaQ8Cache& kv, float* out, const Case& c,
                     float scale, int swa, int splits) {
@@ -568,6 +601,7 @@ bool gqa_prepare_f16(mu::GqaXmxArgsOf<WIDE>& a, const float* qp, const half* kp,
                                      c.plan ? &meta : nullptr, splits);
     }
 }
+#endif
 
 // ---- refusals ------------------------------------------------------------------------------------------------------
 void refuse_tests(sycl::queue& q, Rig& r) {
@@ -619,7 +653,20 @@ void refuse_tests(sycl::queue& q, Rig& r) {
             oq.wait();
         }
     }
+    {
+        const A wrong_kv{r.x.p, r.k.p, r.v.p, r.ks.p, r.vs.p, r.out.p, 16, 0, 16, 1, 0, kScale};
+        bool threw = false;
+        try {
+            mu::submit_fa2_128_q8_s8_v2<8, 16>(q, wrong_kv);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "submit_fa2_128_q8_s8_v2<8, 16> throws when n_kv_heads != 2");
+        const char* const env_v2 = std::getenv("B70_MUSE_FA2_Q8_S8_V2");
+        if (!env_v2 || !*env_v2) check(mu::fa2_q8_s8_v2_enabled(), "fa2_q8_s8_v2_enabled() defaults true when unset");
+    }
 
+#ifndef B70_MUSE_2T_FA2_ONLY
     const mu::GqaQ8Cache gc{b, h, b, h};
     check(!mu::gqa16_xmx_q8_ok(f, gc, f, 0, 16, 32, 2, 128, 0), "gqa16_xmx_q8_ok refuses M=0");
     check(!mu::gqa16_xmx_q8_ok(f, gc, f, 33, 16, 32, 2, 128, 0), "gqa16_xmx_q8_ok refuses M=33");
@@ -631,6 +678,7 @@ void refuse_tests(sycl::queue& q, Rig& r) {
     mu::GqaXmxQ8WideArgs wa;
     check(!mu::gqa16_xmx_q8_prepare<true>(wa, f, gc, f, 16, 16, 32, 2, 128, kScale, 0, static_cast<const mu::TreeWideMeta*>(nullptr), 1),
           "wide gqa16_xmx_q8_prepare refuses M=16");
+#endif
 }
 
 // ---- FA2-128 correctness -------------------------------------------------------------------------------------------
@@ -668,6 +716,12 @@ void fa2_tests(Rig& r) {
         const int rows_alloc = c.pos + c.M + 256;
         const mu::Fa2Q8Args a_probe{r.x.p, r.k.p, r.v.p, r.ks.p, r.vs.p, r.out.p,
                                     M, pos, s.H, s.KV, swa, kScale * scale_mul};
+        if (s.H / s.KV % 8 != 0) {   // not a multiple of 8 heads per K/V head: unsupported, and has to be refused
+            check(!mu::fa2_128_q8_ok(a_probe, kHd) && !mu::try_launch_fa2_128_q8_s8(r.q, a_probe, kHd, true) &&
+                      !mu::try_launch_fa2_128_q8_s8(r.q, a_probe, kHd, false),
+                  at + " refused");
+            return;
+        }
         if (!mu::fa2_128_q8_ok(a_probe, kHd)) {
             skip(at + ": fa2_128_q8_ok refused");
             return;
@@ -696,6 +750,8 @@ void fa2_tests(Rig& r) {
         check(e.finite && e.rel < kRelCap, at + " vs FP64 ref relL2=" + std::to_string(e.rel) +
                                           " max_abs=" + std::to_string(e.max_abs));
 
+        check(same_values(got, r.fa2_s8(a_probe, nullptr, false)), at + " V2 has the bits of V1");
+
         const std::vector<float> w2k = r.fa2_w2k(a_probe);
         double w2k_rel = -1.0;
         if (!w2k.empty()) w2k_rel = compare_vec(got, w2k).rel;
@@ -712,18 +768,23 @@ void fa2_tests(Rig& r) {
     };
 
     for (const auto& fc : fcases) run_one(fc.M, fc.pos, fc.swa, fc.p, fc.scale_mul, {32, 4});
-    // Non-standard n_kv_heads=2 and n_kv_heads=8: run when supported, skip cleanly if refused by ok() / launch.
+    // Other shapes. {32, 8} has four heads per K/V head, which run_one wants refused.
     for (Shape s : std::vector<Shape>{{32, 2}, {16, 1}, {64, 8}, {32, 8}}) {
         run_one(129, 37, 0, kNormal, 1.0f, s);
         run_one(33, 2048, 19, kNormal, 1.0f, s);
         run_one(64, 512, 0, kBigScale, 1.0f, s);
     }
+    // Muse ROW=16 (n_kv_heads==2) edge coverage: single short tile + negative/zero/corner profiles.
+    run_one(16, 0, 0, kNormal, 1.0f, {32, 2});
+    run_one(64, 512, 0, kNegativeScale, 1.0f, {32, 2});
+    run_one(64, 512, 0, kZeroKeys, 1.0f, {32, 2});
+    run_one(64, 512, 0, kCorners, 1.0f, {32, 2});
 }
 
 void fa2_poison_tests(Rig& r) {
     std::printf("== fa2 poison (0-ULP causal invariance) ==\n");
     const std::vector<std::tuple<int, int, int, int>> shapes = {
-        {64, 0, 0, 4}, {33, 100, 0, 4}, {65, 1900, 19, 4}, {129, 37, 0, 2}, {17, 511, 2048, 4},
+        {64, 0, 0, 4}, {33, 100, 0, 4}, {65, 1900, 19, 4}, {129, 37, 0, 2}, {17, 511, 2048, 4}, {64, 1000, 0, 2}, {65, 1900, 19, 2},
     };
     const char* const pname[6] = {"+Inf", "-Inf", "NaN", "60000", "-0.5", "-60000"};
     for (const auto& [M, pos0, swa, kv] : shapes) {
@@ -769,6 +830,9 @@ void fa2_poison_tests(Rig& r) {
                 bool took = false;
                 const auto got = r.fa2_s8(a, &took);
                 check(took && memcmp_rows(got, clean, H, blind), at + " S8 memcmp==0");
+                const auto v1 = r.fa2_s8(a, nullptr, false);
+                check(memcmp_rows(v1, clean, H, blind), at + " V1 memcmp==0");
+                check(same_values(got, v1), at + " V2 as V1 on every row");
                 (void)clean_w2k;
             }
             // Restore clean cache for next set's clean-consistency (clean already captured; next poison overwrites anyway).
@@ -777,6 +841,93 @@ void fa2_poison_tests(Rig& r) {
     }
 }
 
+// ---- Wave 2T: the shape of Muse, {32, 2} -------------------------------------------------------------------------------
+constexpr Shape kMuse{32, 2};
+
+void fa2v2_tests(Rig& r) {
+    std::printf("== fa2v2 (H=32 KV=2 M=512: V2 vs FP64, V1, FP16) ==\n");
+    constexpr int M = 512;
+    for (int pos : {16384, 65536}) {
+        const Case c{kMuse, M, pos, 0, nullptr};
+        const mu::Fa2Q8Args a{r.x.p, r.k.p, r.v.p, r.ks.p, r.vs.p, r.out.p, M, pos, kMuse.H, kMuse.KV, 0, kScale};
+        check(mu::fa2_128_q8_ok(a, kHd), "fa2v2 ok() " + c.name());
+        std::vector<std::vector<int>> vis(M);
+        for (int m = 0; m < M; ++m) vis[m] = fa2_visible(c, m);
+        const std::vector<int> ridx = pick_rows(M, pos + M);
+        HostCache hc = make_cache(kNormal, pos + M + 256, kMuse.KV);
+        std::vector<float> qs = make_queries(M, pos, kMuse.H, 1.0f);
+        for (int outlier = 0; outlier < 2; ++outlier) {
+            if (outlier) {   // dimension 5 of every query 2000 times as large, on keys that are small there
+                parallel(hc.k.size() / kHd, [&](size_t i) { hc.k[i * kHd + 5] = int8_t(int(mix(uint32_t(i)) % 3u) - 1); });
+                for (size_t i = 5; i < qs.size(); i += kHd) qs[i] *= 2000.0f;
+            }
+            r.upload(hc, qs);
+            r.upload_fp16(hc);
+            const std::string at = std::string("fa2v2 ") + (outlier ? "outlier " : "normal ") + c.name();
+            const auto want = reference_rows(kMuse.H, kMuse.KV, qs, hc, vis, ridx, a.scale);
+            const auto report = [&](const char* arm, const std::vector<float>& got) {
+                const Cmp e = compare_rows(got, want, kMuse.H, ridx);
+                std::printf("NUM %-40s %-12s max_abs=%.5e relL2=%.5e\n", at.c_str(), arm, e.max_abs, e.rel);
+                std::fflush(stdout);
+                return e;
+            };
+            bool took = false;
+            const auto v2 = r.fa2_s8(a, &took), v1 = r.fa2_s8(a, nullptr, false);
+            check(took && all_finite(v2), at + " launched and finite");
+            check(same_values(v2, v1), at + " V2 has the bits of V1");
+            const Cmp e2 = report("V2", v2), e1 = report("V1", v1);
+            check(e2.finite && e2.rel < kRelCap && e2.rel <= e1.rel && e2.max_abs <= e1.max_abs, at + " V2 vs FP64 relL2=" + std::to_string(e2.rel));
+            report("Wave-2K", r.fa2_w2k(a));
+            report("FP16", r.fa2_fp16({r.x.p, r.k16.p, r.v16.p, r.out_fp16.p, M, pos, kMuse.H, kMuse.KV, 0, kScale}));
+#ifdef B70_MUSE_2T_SWEEP
+            report("V2 row step", r.fa2_v2_as<8, 16, mu::q8s8v2::kRowStep>(a));
+            check(same_values(r.fa2_v2_as<16, 16, 0>(a), v2), at + " groups of 16 have the bits of groups of 8");
+#endif
+            if (outlier) continue;
+            // Key 203 is inside an 8-row block shared with blind rows 200..202; test K-only and V-only separately.
+            struct BadPat { const char* name; half val; bool expect_nonfinite_victim; };
+            const BadPat bad[] = {
+                {"+Inf", std::numeric_limits<half>::infinity(), true},
+                {"-Inf", -std::numeric_limits<half>::infinity(), true},
+                {"NaN", std::numeric_limits<half>::quiet_NaN(), true},
+                {"-60000", half(-60000.0f), false},
+                {"-0.5", half(-0.5f), false},
+                {"-0.0", sycl::bit_cast<half>(uint16_t(0x8000u)), false},
+                {"subnorm", sycl::bit_cast<half>(uint16_t(1u)), false},
+            };
+            std::vector<int> blind(203);
+            std::iota(blind.begin(), blind.end(), 0);
+            for (const int key_off : {200, 203}) {
+                const size_t k_row = size_t(pos + key_off) * kMuse.KV * 4;
+                std::vector<int> kb(key_off);
+                std::iota(kb.begin(), kb.end(), 0);
+                for (int kind = 0; kind < 2; ++kind) {   // 0 = K scale only, 1 = V scale only
+                    for (const BadPat& b : bad) {
+                        auto ks = hc.ks, vs = hc.vs;
+                        for (int i = 0; i < kMuse.KV * 4; ++i) {
+                            if (kind == 0) ks[k_row + i] = b.val;
+                            else vs[k_row + i] = b.val;
+                        }
+                        r.ks.put(ks);
+                        r.vs.put(vs);
+                        const std::string pat = at + " key " + std::to_string(key_off) + (kind == 0 ? " K=" : " V=") + b.name;
+                        const auto got = r.fa2_s8(a);
+                        check(memcmp_rows(got, v2, kMuse.H, kb), pat + " 0 ULP on blind rows");
+                        check(same_values(got, r.fa2_s8(a, nullptr, false)), pat + " V2 as V1 on every row");
+                        if (b.expect_nonfinite_victim) {
+                            bool victim_nonfinite = false;
+                            for (int h = 0; h < kMuse.H * kHd; ++h)
+                                if (!std::isfinite(got[size_t(key_off) * kMuse.H * kHd + h])) { victim_nonfinite = true; break; }
+                            check(victim_nonfinite, pat + " propagates non-finite to victim row");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#ifndef B70_MUSE_2T_FA2_ONLY
 // ---- GQA16 correctness -----------------------------------------------------------------------------------------
 template <bool WIDE>
 void gqa_run_case(Rig& r, const Case& c, Profile p, const std::vector<int>& want_splits, bool mutate_see, int seed) {
@@ -1217,6 +1368,8 @@ void q8_wide_tests(Rig& r) {
     }
 }
 
+#endif   // B70_MUSE_2T_FA2_ONLY
+
 // ---- cold-DRAM ABBA benchmark --------------------------------------------------------------------------------------
 struct LayerBufs {
     std::unique_ptr<Buffer<int8_t>> k, v;
@@ -1287,8 +1440,8 @@ void bench_abba(sycl::queue& q, Buffer<uint8_t>& flush, const std::string& label
     std::vector<std::vector<double>> t(n);
     const int order[6] = {0, 1, 2, 2, 1, 0};   // ABCCBA symmetric block; handles arbitrary n via modulo below
     for (int round = -1; round < rounds; ++round) {
-        for (int i = 0; i < 6; ++i) {
-            const int a = n == 3 ? order[i] : i % n;
+        for (int i = 0; i < std::max(6, 2 * n); ++i) {
+            const int a = n == 3 ? order[i] : i % (2 * n) < n ? i % n : n - 1 - i % n;
             q.memset(flush.p, uint8_t(0x5a ^ (i & 1) ^ round), kFlushBytes).wait_and_throw();
             const auto t0 = std::chrono::steady_clock::now();
             for (int l = 0; l < kBenchLayers; ++l) arms[a].launch(l);
@@ -1298,7 +1451,7 @@ void bench_abba(sycl::queue& q, Buffer<uint8_t>& flush, const std::string& label
                                double(kBenchLayers));
         }
     }
-    double med[8] = {};
+    std::vector<double> med(n);
     for (int a = 0; a < n; ++a) {
         med[a] = median_of(t[a]);
         const auto mm = std::minmax_element(t[a].begin(), t[a].end());
@@ -1308,11 +1461,40 @@ void bench_abba(sycl::queue& q, Buffer<uint8_t>& flush, const std::string& label
                     med[a], *mm.first, gbps);
     }
     if (n >= 3) {
-        // arms: 0 = Wave-2K Q8, 1 = Wave-2P S8, 2 = FP16. Ratios > 1 mean S8 is faster.
-        std::printf("BENCH %-24s SUMMARY s8=%.2fus w2k_q8=%.2fus f16=%.2fus | speedup_vs_w2k=%.3fx  s8_over_f16_time=%.3f  speedup_vs_f16=%.3fx\n",
-                    label.c_str(), med[1], med[0], med[2], med[0] / med[1], med[1] / med[2], med[2] / med[1]);
+        // arms: 0 = the older Q8 kernel, 1 = the newer, 2 = FP16. Ratios > 1 mean that the newer one is faster.
+        std::printf("BENCH %-24s SUMMARY %s=%.2fus %s=%.2fus f16=%.2fus | speedup_vs_%s=%.3fx  s8_over_f16_time=%.3f  speedup_vs_f16=%.3fx\n",
+                    label.c_str(), arms[1].name.c_str(), med[1], arms[0].name.c_str(), med[0], med[2], arms[0].name.c_str(), med[0] / med[1], med[1] / med[2], med[2] / med[1]);
     }
     std::fflush(stdout);
+}
+
+void bench_muse_tests(sycl::queue& q, int rounds) {
+    std::printf("== bench_muse (H=32 KV=2 M=512, cold-DRAM ABBA, %d rounds) ==\n", rounds);
+    Buffer<uint8_t> flush(q, kFlushBytes);
+    constexpr int M = 512;
+    const Shape s = kMuse;
+    Layers lv(q, kBenchLayers, 65536 + M + 64, s.KV);
+    Buffer<float> x(q, size_t(M) * s.H * kHd), out(q, size_t(M) * s.H * kHd);
+    x.put(make_queries(M, 0, s.H, 1.0f));
+    for (int pos : {16384, 65536}) {
+        const auto args = [&](int l) {
+            return mu::Fa2Q8Args{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, M, pos, s.H, s.KV, 0, kScale};
+        };
+        std::vector<Arm> arms{
+            {"V2=0", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, false)) throw std::runtime_error("bench V1 refused"); }},
+            {"V2=1", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, true)) throw std::runtime_error("bench V2 refused"); }},
+            {"f16-fa2", true, [&](int l) {
+                 const mu::Fa2Args a{x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p, M, pos, s.H, s.KV, 0, kScale};
+                 if (!mu::try_launch_fa2_128(q, a, kHd)) throw std::runtime_error("bench f16 fa2 refused");
+             }},
+#ifdef B70_MUSE_2T_SWEEP
+            {"V2 wg16", false, [&](int l) { mu::submit_fa2_128_q8_s8_v2<16, 16>(q, args(l)); }},
+            {"V2 row-step", false, [&](int l) { mu::submit_fa2_128_q8_s8_v2<8, 16, mu::q8s8v2::kRowStep>(q, args(l)); }},
+#endif
+        };
+        bench_abba(q, flush, "muse M=512 pos=" + std::to_string(pos), arms, rounds, size_t(pos + M) * s.KV * (2 * kHd + 16),
+                   size_t(pos + M) * s.KV * (4 * kHd));
+    }
 }
 
 void bench_tests(sycl::queue& q, int rounds) {
@@ -1331,9 +1513,9 @@ void bench_tests(sycl::queue& q, int rounds) {
                      const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
                      if (!mu::try_launch_fa2_128_q8(q, a, kHd)) throw std::runtime_error("bench w2k fa2 refused");
                  }},
-                {"w2p-s8", false, [&](int l) {
+                {"s8-v2", false, [&](int l) {
                      const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
-                     if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd)) throw std::runtime_error("bench s8 fa2 refused");
+                     if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd, true)) throw std::runtime_error("bench s8 fa2 refused");
                  }},
                 {"f16-fa2", true, [&](int l) {
                      const mu::Fa2Args a{x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
@@ -1344,6 +1526,7 @@ void bench_tests(sycl::queue& q, int rounds) {
                        size_t(pos + 512) * s.KV * (2 * kHd + 16), size_t(pos + 512) * s.KV * (4 * kHd));
         }
     }
+#ifndef B70_MUSE_2T_FA2_ONLY
     {
         // GQA16 Q8 prepare supports KV in {1, 2}; probe requested KV=4 first and fall back explicitly.
         alignas(64) static float f[64];
@@ -1401,6 +1584,7 @@ void bench_tests(sycl::queue& q, int rounds) {
         run_cell(std::bool_constant<false>{}, 16, 32768);
         run_cell(std::bool_constant<true>{}, 32, 16384);
     }
+#endif
 }
 
 struct Options {
@@ -1422,6 +1606,16 @@ int main(int argc, char** argv) {
             else if (a == "--only" && i + 1 < argc) o.only = argv[++i];
             else throw std::invalid_argument("unknown argument " + a);
         }
+        if (!o.only.empty()) {
+            const std::vector<std::string> avail = {
+                "refuse", "fa2", "fa2v2", "poison", "bench_muse", "bench",
+#ifndef B70_MUSE_2T_FA2_ONLY
+                "gqa", "q8_wide",
+#endif
+            };
+            if (std::find(avail.begin(), avail.end(), o.only) == avail.end())
+                throw std::invalid_argument("unknown or uncompiled --only group: " + o.only);
+        }
         sycl::queue q(sycl::gpu_selector_v,
                       [](sycl::exception_list l) { for (auto& e : l) std::rethrow_exception(e); },
                       sycl::property::queue::in_order{});
@@ -1432,12 +1626,18 @@ int main(int argc, char** argv) {
         Rig r(q);
         if (o.runs("refuse")) refuse_tests(q, r);
         if (o.runs("fa2")) fa2_tests(r);
+        if (o.runs("fa2v2")) fa2v2_tests(r);
+#ifndef B70_MUSE_2T_FA2_ONLY
         if (o.runs("gqa")) gqa_tests(r);
         if (o.runs("q8_wide")) q8_wide_tests(r);
+#endif
         if (o.runs("poison")) {
             fa2_poison_tests(r);
+#ifndef B70_MUSE_2T_FA2_ONLY
             gqa_poison_tests(r);
+#endif
         }
+        if (o.bench && o.runs("bench_muse")) bench_muse_tests(q, o.rounds);
         if (o.bench && o.runs("bench")) bench_tests(q, o.rounds);
         std::printf("SKIPS=%d\n", skips);
     } catch (const std::exception& e) {
