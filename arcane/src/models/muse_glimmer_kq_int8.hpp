@@ -36,9 +36,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <istream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace b70::muse::kq {
 
@@ -1805,16 +1811,98 @@ struct Df2HeadTopKArgs {
     int base_bands = 0;           // contiguous front bands [0, base_bands), multiple of 4 (0..vocab/16)
     const uint16_t* extra_bands_host = nullptr; // optional host list of unique bands >= base_bands and < vocab/16; must stay valid until q drains
     int num_extra = 0;            // 0..kDf2HeadMaxExtraBands
+    // Wave-2U, permuted base: all of base_w, base_tok_ids and (with extra bands) extra_skip_host, or none. Row i of base_w is row
+    // base_tok_ids[i] of w. The ids are unique and < vocab. An extra band is still a band of w and may be any of them.
+    const uint8_t* base_w = nullptr;             // KQ tiles (base_bands * 16 x K), see gather_rows()
+    const uint32_t* base_tok_ids = nullptr;      // device [base_bands * 16]
+    const uint16_t* extra_skip_host = nullptr;   // per extra band, bit c: token band * 16 + c is in the base already. Lives as long as extra_bands_host
+    int force_past_l2 = -1;       // tests, Q5_K only: 0 | 1. -1: B70_MUSE_KQ_STREAM_L2_HEAD decides
+    bool permuted() const noexcept { return base_w || base_tok_ids; }
 };
 
+// The base rows of a permuted shortlist, on the host.
+struct Df2BaseTokens {
+    std::vector<uint32_t> ids;          // by slot
+    std::vector<uint8_t> in_base;       // [vocab]
+    std::vector<uint16_t> band_mask;    // [vocab / 16], bit c: token band * 16 + c is in ids
+    int from_file = 0;                  // the rest are the lowest unused ids
+};
+// Lines of "<token id> [anything]", the most frequent first. Blank lines, comments (#), repeats and whatever is no id below vocab are
+// skipped. False, with `out` untouched: not one id.
+inline bool read_df2_base_tokens(std::istream& in, int vocab, int rows, Df2BaseTokens& out) {
+    if (vocab < 16 || vocab % 16 || rows < 1 || rows > vocab) return false;
+    Df2BaseTokens t;
+    t.ids.reserve(size_t(rows));
+    t.in_base.assign(size_t(vocab), 0);
+    t.band_mask.assign(size_t(vocab / 16), 0);
+    const auto add = [&](uint32_t id) {
+        if (t.in_base[id]) return;
+        t.in_base[id] = 1;
+        t.band_mask[id / 16] = uint16_t(t.band_mask[id / 16] | (1u << (id % 16)));
+        t.ids.push_back(id);
+    };
+    for (std::string line; t.ids.size() < size_t(rows) && std::getline(in, line);) {
+        const char* p = line.c_str();
+        while (std::isspace(static_cast<unsigned char>(*p))) ++p;
+        if (*p < '0' || *p > '9') continue;
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long long id = std::strtoull(p, &end, 10);
+        if (errno || (*end && !std::isspace(static_cast<unsigned char>(*end))) || id >= static_cast<unsigned long long>(vocab)) continue;
+        add(uint32_t(id));
+    }
+    if (t.ids.empty()) return false;
+    t.from_file = int(t.ids.size());
+    for (uint32_t id = 0; t.ids.size() < size_t(rows); ++id) add(id);
+    out = std::move(t);
+    return true;
+}
+
+// Rows ids[0 .. rows) of a matrix in KQ tiles as a matrix of its own, also in tiles.
+template <uint32_t WT>
+struct GatherRowsKernel {
+    static constexpr size_t BB = dp::block_bytes(WT), DW = BB / 4;
+    const uint8_t* src;
+    const uint32_t* ids;
+    uint8_t* dst;
+    size_t nb;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>,
+                                                           sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t tile = it.get_global_id(0) / 16, r = it.get_global_id(0) % 16;
+        const size_t id = ids[tile / nb * 16 + r], s = id % 16;
+        const uint8_t* in = src + (id / 16 * nb + tile % nb) * 16 * BB;
+        uint8_t* out = dst + tile * 16 * BB;
+        for (size_t w = 0; w < DW; ++w) reinterpret_cast<uint32_t*>(out)[w * 16 + r] = reinterpret_cast<const uint32_t*>(in)[w * 16 + s];
+        if constexpr (BB % 4 != 0) reinterpret_cast<uint16_t*>(out + DW * 64)[r] = reinterpret_cast<const uint16_t*>(in + DW * 64)[s];
+    }
+};
+// ids: device memory, every one < N. False: nothing was submitted.
+[[nodiscard]] inline bool gather_rows(sycl::queue& q, uint32_t type, const uint8_t* w, int N, int K, const uint32_t* ids, int rows, uint8_t* dst) {
+    if (!q.is_in_order() || (type != GGML_Q5_K && type != GGML_Q6_K) || N < 16 || N % 16 || rows < 16 || rows % 16 ||
+        K < 256 || K % 256 || K > kMaxK) return false;
+    const Span spans[] = {{dst, weight_bytes(type, rows, K)}, {w, weight_bytes(type, N, K)}, {ids, size_t(rows) * sizeof(uint32_t)}};
+    if (!spans_ok(spans, 1)) return false;
+    const size_t nb = size_t(K / 256);
+    const sycl::nd_range<1> range(size_t(rows) * nb, 16);
+    if (type == GGML_Q5_K) q.parallel_for(range, GatherRowsKernel<GGML_Q5_K>{w, ids, dst, nb});
+    else q.parallel_for(range, GatherRowsKernel<GGML_Q6_K>{w, ids, dst, nb});
+    return true;
+}
+
+// Behind the partials in logits_buf: the extra bands, and behind them the skip masks of a permuted base.
 inline constexpr size_t kDf2HeadTopKExtraBytes = size_t(kDf2HeadMaxExtraBands) * sizeof(uint16_t);
+static_assert(kDf2HeadTopKExtraBytes % 64 == 0);
+inline constexpr size_t df2_head_topk_tail_bytes(bool permuted) noexcept { return (permuted ? 2 : 1) * kDf2HeadTopKExtraBytes; }
 inline constexpr size_t df2_head_topk_partials_bytes(int bands, int M) noexcept {
     const size_t groups = size_t(bands + 3) / 4;
     const size_t bytes = groups * size_t(M) * size_t(kDf2HeadTopK) * sizeof(sampler::Cand);
     return (bytes + 63u) & ~size_t(63u);
 }
-inline constexpr size_t df2_head_topk_extra_offset(size_t logits_cap) noexcept {
-    return (logits_cap - kDf2HeadTopKExtraBytes) & ~size_t(63u);
+inline constexpr size_t df2_head_topk_extra_offset(size_t logits_cap, bool permuted = false) noexcept {
+    return (logits_cap - df2_head_topk_tail_bytes(permuted)) & ~size_t(63u);
 }
 
 inline bool df2_head_topk_ok(const Df2HeadTopKArgs& a) noexcept {
@@ -1825,14 +1913,19 @@ inline bool df2_head_topk_ok(const Df2HeadTopKArgs& a) noexcept {
         a.base_bands < 0 || a.base_bands % 4 != 0 || a.base_bands > a.vocab / 16 ||
         a.num_extra < 0 || a.num_extra > kDf2HeadMaxExtraBands || (a.num_extra > 0 && !a.extra_bands_host))
         return false;
+    const bool permuted = a.permuted();
+    if (permuted ? !a.base_w || !a.base_tok_ids || a.base_bands == 0 || (a.num_extra > 0 && !a.extra_skip_host) : a.extra_skip_host != nullptr)
+        return false;
     const int bands = a.base_bands + a.num_extra;
-    if (bands <= 0 || bands > a.vocab / 16) return false;
+    // A permuted base and the extra bands overlap (their common lanes are skipped), so together they may be more than the vocabulary.
+    if (bands <= 0 || (!permuted && bands > a.vocab / 16)) return false;
     const size_t act_bytes = scratch_bytes(a.M, a.K);
     if (a.act_cap < act_bytes) return false;
     const size_t partials = df2_head_topk_partials_bytes(bands, a.M);
-    if (a.logits_cap < partials + kDf2HeadTopKExtraBytes || df2_head_topk_extra_offset(a.logits_cap) < partials ||
+    if (a.logits_cap < partials + df2_head_topk_tail_bytes(permuted) || df2_head_topk_extra_offset(a.logits_cap, permuted) < partials ||
         (uintptr_t(a.w) & 63u) || (uintptr_t(a.x) & 63u) || (uintptr_t(a.act_scratch) & 63u) || (uintptr_t(a.logits_buf) & 63u))
         return false;
+    const size_t base_rows = size_t(a.base_bands) * 16;
     const Span spans[] = {
         {a.act_scratch, act_bytes},
         {a.logits_buf, a.logits_cap},
@@ -1840,6 +1933,8 @@ inline bool df2_head_topk_ok(const Df2HeadTopKArgs& a) noexcept {
         {a.w, weight_bytes(a.type, a.vocab, a.K)},
         {a.cand_out, size_t(a.M) * kDf2HeadTopK * sizeof(sampler::Cand)},
         {a.counts_out, size_t(a.M) * sizeof(uint32_t)},
+        permuted ? Span{a.base_w, weight_bytes(a.type, int(base_rows), a.K)} : Span{a.w, 0},
+        permuted ? Span{a.base_tok_ids, base_rows * sizeof(uint32_t)} : Span{a.w, 0},
     };
     return spans_ok(spans, 6);
 }
@@ -1847,18 +1942,24 @@ inline bool df2_head_topk_ok(const Df2HeadTopKArgs& a) noexcept {
 // Four threads each evaluate one band of 16 columns. The K loop and close_block are exactly SplitKernel<Q,1,1,4,false,L1C>.
 // After one barrier each thread owns four rows. Its 64 candidates stay in registers: 12 GRFs for values, key prefixes and IDs,
 // plus short-lived reduction temporaries. The accumulator and K-fold locals are out of scope before this phase.
-template <class Q, int L1C>
+// Perm: the first base_bands bands are those of base_w, and their columns are the tokens of base_tok_ids. The lanes of an extra band that
+// the base holds too go to SLM as -inf, so no token comes twice. In SLM the high bit marks a band of base_w; four more GRFs hold the tokens.
+template <class Q, int L1C, bool Perm = false>
 struct Df2HeadTopKPartKernel : Props {
     static constexpr int WG = 4;
     static constexpr uint32_t SLM_VALUES = 16 * 64 * sizeof(float);
     static constexpr uint32_t SLM_BANDS = SLM_VALUES;
     static constexpr uint32_t SLM = 4160;   // 4096 B values + 16 B band IDs, rounded up to 64 B
     static_assert(SLM_VALUES == 4096 && SLM % 64 == 0 && SLM >= SLM_VALUES + 4 * sizeof(uint32_t));
+    static constexpr uint32_t kNone = 0xFFFFFFFFu, kInBase = 0x80000000u;   // a band index is below 2^17
 
     Args a;
     const uint16_t* extra_bands;
     sampler::Cand* partials;
     int bands, base_bands;
+    const uint8_t* base_w;          // these three with Perm only
+    const uint32_t* base_tok_ids;
+    const uint16_t* extra_skip;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         es::slm_init<SLM>();
@@ -1875,7 +1976,8 @@ struct Df2HeadTopKPartKernel : Props {
             if (valid) {
                 const unsigned width = unsigned(a.K) - 1u, height = unsigned(a.M) - 1u;
                 const es::simd<int32_t, 128> bias = kBias;
-                const auto* const w = reinterpret_cast<const uint32_t*>(a.w0);
+                // `band` is the row block in both: the index itself in base_w.
+                const auto* const w = reinterpret_cast<const uint32_t*>(Perm && band_idx < base_bands ? base_w : a.w0);
                 #pragma unroll 1
                 for (int b = 0; b < a.K / 256; ++b) {
                     const es::simd<float, 16> s = es::block_load<float, 16>(a.scale + size_t(b) * a.pad, al64);
@@ -1894,6 +1996,18 @@ struct Df2HeadTopKPartKernel : Props {
                     close_block<2>(acc, t, dsum, s);
                 }
             }
+            if constexpr (Perm) {
+                const uint32_t skip = valid && band_idx >= base_bands ? uint32_t(extra_skip[band_idx - base_bands]) : 0u;
+                if (skip) {
+                    const es::simd_mask<16> in_base = es::unpack_mask<16>(skip);
+                    #pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        #pragma unroll
+                        for (int r = 0; r < 8; ++r)
+                            acc[half].template select<16, 1>(r * 16).merge(es::simd<float, 16>(-std::numeric_limits<float>::infinity()), in_base);
+                    }
+                }
+            }
             #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 #pragma unroll
@@ -1904,8 +2018,20 @@ struct Df2HeadTopKPartKernel : Props {
             }
         }
         es::slm_block_store<uint32_t, 1>(SLM_BANDS + uint32_t(id) * 4u,
-                                        es::simd<uint32_t, 1>(valid ? uint32_t(band) : 0xFFFFFFFFu), al4);
+                                        es::simd<uint32_t, 1>(!valid ? kNone : Perm && band_idx < base_bands ? uint32_t(band) | kInBase : uint32_t(band)), al4);
         es::barrier();
+
+        es::simd<uint32_t, Perm ? 64 : 1> tokens;
+        if constexpr (Perm) {
+            const es::simd<uint32_t, 4> band_ids = es::slm_block_load<uint32_t, 4>(SLM_BANDS, al4);
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint32_t b = band_ids[g];
+                if (b == kNone) tokens.template select<16, 1>(g * 16) = kNone;
+                else if (b & kInBase) tokens.template select<16, 1>(g * 16) = es::block_load<uint32_t, 16>(base_tok_ids + size_t(b & ~kInBase) * 16, al64);
+                else tokens.template select<16, 1>(g * 16) = es::simd<uint32_t, 16>(b * 16u, 1u);
+            }
+        }
 
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1920,7 +2046,9 @@ struct Df2HeadTopKPartKernel : Props {
                 const float value = b == 0xFFFFFFFFu ? -std::numeric_limits<float>::infinity() : sampler::canon_logit(values[c]);
                 values[c] = value;
                 if (b != 0xFFFFFFFFu && sampler::live_logit(value)) {
-                    const uint32_t token = b * 16u + uint32_t(c % 16);
+                    uint32_t token;
+                    if constexpr (Perm) token = tokens[c];
+                    else token = b * 16u + uint32_t(c % 16);
                     ids[c] = token;
                     // hmin of the high word is exactly the largest-logit-first part of order_key.
                     keys[c] = uint32_t(sampler::order_key(value, token) >> 32);
@@ -1996,21 +2124,25 @@ struct Df2HeadTopKMergeKernel {
 
 [[nodiscard]] inline bool try_df2_head_topk(sycl::queue& q, const Df2HeadTopKArgs& a) {
     if (!q.is_in_order() || !df2_head_topk_ok(a)) return false;
+    const bool permuted = a.permuted();
     std::array<uint16_t, kDf2HeadMaxExtraBands> extra{};
     for (int i = 0; i < a.num_extra; ++i) {
         const uint16_t b = a.extra_bands_host[i];
-        if (b < a.base_bands || b >= a.vocab / 16) return false;
+        if ((!permuted && b < a.base_bands) || b >= a.vocab / 16) return false;   // a rare token of a low band is not in a permuted base
         extra[size_t(i)] = b;
     }
     std::sort(extra.begin(), extra.begin() + a.num_extra);
     if (std::adjacent_find(extra.begin(), extra.begin() + a.num_extra) != extra.begin() + a.num_extra) return false;
 
     launch_quant(q, a.x, a.act_scratch, a.M, a.K);
-    auto* const extra_dev = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(a.logits_buf) + df2_head_topk_extra_offset(a.logits_cap));
+    auto* const extra_dev = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(a.logits_buf) + df2_head_topk_extra_offset(a.logits_cap, permuted));
+    auto* const skip_dev = extra_dev + kDf2HeadMaxExtraBands;   // with a permuted base only
     // Ordered USM copy from caller-owned host storage avoids compiling a private-memory closure kernel.
     // The device kernel accepts arbitrary band order; `extra` above only validates bounds and uniqueness.
     if (a.num_extra > 0)
         prof_emit(q.memcpy(extra_dev, a.extra_bands_host, size_t(a.num_extra) * sizeof(uint16_t)));
+    if (permuted && a.num_extra > 0)
+        prof_emit(q.memcpy(skip_dev, a.extra_skip_host, size_t(a.num_extra) * sizeof(uint16_t)));
 
     Args gemm{};
     gemm.w0 = a.w;
@@ -2024,21 +2156,18 @@ struct Df2HeadTopKMergeKernel {
     const int groups = (bands + 3) / 4;
     with_format(a.type, [&](auto fmt) {
         using Q = decltype(fmt);
-        if constexpr (Q::TYPE == GGML_Q5_K) {
-            if (past_l2(Q::TYPE, a.M, stream_l2_env().head)) {
-                using Kr = Df2HeadTopKPartKernel<Q, kPastL2>;
+        const auto launch = [&]<int L1C>() {
+            const auto go = [&]<bool Perm>() {
+                using Kr = Df2HeadTopKPartKernel<Q, L1C, Perm>;
                 prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(groups) * Kr::WG, Kr::WG),
-                                         Kr{{}, gemm, extra_dev, partials, bands, a.base_bands}));
-            } else {
-                using Kr = Df2HeadTopKPartKernel<Q, 0>;
-                prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(groups) * Kr::WG, Kr::WG),
-                                         Kr{{}, gemm, extra_dev, partials, bands, a.base_bands}));
-            }
-        } else {
-            using Kr = Df2HeadTopKPartKernel<Q, 0>;
-            prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(groups) * Kr::WG, Kr::WG),
-                                     Kr{{}, gemm, extra_dev, partials, bands, a.base_bands}));
-        }
+                                         Kr{{}, gemm, extra_dev, partials, bands, a.base_bands, a.base_w, a.base_tok_ids, skip_dev}));
+            };
+            if (permuted) go.template operator()<true>();
+            else go.template operator()<false>();
+        };
+        if constexpr (Q::TYPE == GGML_Q5_K)
+            if (past_l2(Q::TYPE, a.M, a.force_past_l2 < 0 ? stream_l2_env().head : a.force_past_l2 != 0)) return launch.template operator()<kPastL2>();
+        launch.template operator()<0>();
     });
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint16_t, 1> heads(sycl::range<1>(size_t(groups)), h);

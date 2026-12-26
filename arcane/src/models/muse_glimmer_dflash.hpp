@@ -1489,19 +1489,31 @@ class Assistant : private History {
         align(pos);
         if (prof_acc_) marks_.clear();
         const double start = prof_acc_ ? wall_ms() : 0.0;
-        if (tp_ == 1) {
-            propose_part(0, pos, anchor, n, finish);
-            const double submitted = prof_acc_ ? wall_ms() : 0.0;
-            queue_.wait_and_throw();
-            if (prof_acc_) {
-                const double done = wall_ms();
-                prof_acc_->add_host("df2_host_submit", submitted - start);
-                prof_acc_->add_host("df2_host_wait", done - submitted);
+        try {
+            if (tp_ == 1) {
+                propose_part(0, pos, anchor, n, finish);
+                const double submitted = prof_acc_ ? wall_ms() : 0.0;
+                queue_.wait_and_throw();
+                if (prof_acc_) {
+                    const double done = wall_ms();
+                    prof_acc_->add_host("df2_host_submit", submitted - start);
+                    prof_acc_->add_host("df2_host_wait", done - submitted);
+                }
+            } else {
+                // run() drains each queue with wait_and_throw(), including rank zero.
+                gather_->run(*devs_, [&](int r) { propose_part(r, pos, anchor, n, finish); });
+                if (prof_acc_) prof_acc_->add_host("df2_host_submit+wait", wall_ms() - start);
             }
-        } else {
-            // run() drains each queue with wait_and_throw(), including rank zero.
-            gather_->run(*devs_, [&](int r) { propose_part(r, pos, anchor, n, finish); });
-            if (prof_acc_) prof_acc_->add_host("df2_host_submit+wait", wall_ms() - start);
+        } catch (...) {
+            // Drain any in-flight host->device copies (e.g. df2_extra_bands_ / skip masks) before unwinding.
+            if (tp_ == 1) {
+                try { queue_.wait(); } catch (...) {}
+            } else {
+                for (auto& d : *devs_) {
+                    try { d.q.wait(); } catch (...) {}
+                }
+            }
+            throw;
         }
     }
 

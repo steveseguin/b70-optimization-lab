@@ -1,0 +1,900 @@
+{
+  "wave": "2U",
+  "title": "Permuted df2_head_topk Frequency Shortlist (Option B, B70_MUSE_DF2_HEAD_TOPK=0 opt-in default) + Muse vocab-freq Table + GQA16 Q8 S8 V2 (B70_MUSE_GQA16_Q8_S8_V2=1 default, 0-ULP) + Folded Audit Fixes",
+  "models": "opus=df2-head-topk-perm kimi=k3.2-flash(gqa16-q8s8-v2+muse-vocab-freq+runner+receipts) astra=high-audit carbon=scout+audit",
+  "model_stamp": "models: opus=df2-head-topk-perm kimi=k3.2-flash(gqa16-q8s8-v2+muse-vocab-freq+runner+receipts) astra=high-audit carbon=scout+audit",
+  "models_breakdown": {
+    "opus": "df2-head-topk-perm (Opus 5.6)",
+    "kimi": "k3.2-flash(gqa16-q8s8-v2+muse-vocab-freq+runner+receipts) (Kimi K3.2 Flash)",
+    "astra": "high-audit (Codex Astra 6.3, reasoning effort high)",
+    "carbon": "scout+audit (Carbon Pro)"
+  },
+  "date": "2026-12-26",
+  "host": "steve-b70s",
+  "device": "1x Arc Pro B70 card 0 (BMG-G31, PCI 0000:43:00.0)",
+  "driver": "1.18.40734+11",
+  "model": "Muse Glimmer 1.5 30B",
+  "target_weights": "UD-Q5_K_XL (Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf)",
+  "draft_weights": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M (dflash-Q4_K_M)",
+  "base_head": "94dfef531d",
+  "base_head_full": "94dfef531dbdd52726d8d83d7ebb9aa1ba638b32",
+  "base_note": "Wave-2T Muse commit 94dfef531d rebased directly on top of Wave-31 commit 96f395762b43132bfd0d36909de539fe58c0e30e (git history: 94dfef531d -> 96f395762b -> 60df87dcea); clean Wave-31-aware build",
+  "wave31_base_commit": "96f395762b43132bfd0d36909de539fe58c0e30e",
+  "build": {
+    "wave31_aware_clean_rebuild": true,
+    "stale_objects_deleted_before_build": [
+      "b70_engine_main.o",
+      "mla_moe_tu.o",
+      "muse_tu.o"
+    ],
+    "build_command": "B70_REUSE_OBJ=1 build.sh",
+    "recompiled_in_build_log": [
+      "mla_moe_tu.o",
+      "muse_tu.o",
+      "b70_engine_main.o",
+      "arcane_tokenizer"
+    ],
+    "reused_cached_tus_in_build_log": [
+      "inkling2_tu.o",
+      "qwen4_tu.o",
+      "qwen35_tu.o",
+      "other_models_tu.o",
+      "lfm3_tu.o"
+    ],
+    "build_log": "/tmp/w2u_build.log",
+    "build_result": "Built unified Arcane successfully"
+  },
+  "tu_scope": "Engine code changes confined to 4 Muse headers (muse_tu.cpp graph/dflash/kq_int8/gqa16_decode): muse_glimmer_dflash.hpp, muse_glimmer_gqa16_decode.hpp, muse_glimmer_graph.hpp, muse_glimmer_kq_int8.hpp; plus 2 GPU test TUs and 1 new frequency data file arcane/share/muse-vocab-freq.txt. b70_engine_main.o and mla_moe_tu.o were also force-recompiled for Wave-31 build hygiene. Zero edits to arcane/include/** or shared xe2_gqa_splitk.hpp.",
+  "git_diff_stat": {
+    "tracked_modified_files": 6,
+    "diff_stat_totals_for_6_tracked_modified": "6 files changed, 965 insertions(+), 59 deletions(-)",
+    "insertions": 965,
+    "deletions": 59,
+    "diff_numstat": {
+      "arcane/src/models/muse_glimmer_dflash.hpp": "24 insertions, 12 deletions",
+      "arcane/src/models/muse_glimmer_gqa16_decode.hpp": "162 insertions, 5 deletions",
+      "arcane/src/models/muse_glimmer_graph.hpp": "131 insertions, 12 deletions",
+      "arcane/src/models/muse_glimmer_kq_int8.hpp": "153 insertions, 24 deletions",
+      "arcane/tests/test_muse_2o_df2_head_topk_gpu.cpp": "348 insertions, 2 deletions",
+      "arcane/tests/test_muse_2p_q8_kv_s8_dpas_gpu.cpp": "147 insertions, 4 deletions"
+    },
+    "new_untracked_files": [
+      "arcane/share/muse-vocab-freq.txt"
+    ],
+    "changes_committed": false
+  },
+  "binaries": {
+    "final_sha256": "5ce897358ccd0a91e9a2cea47aec3fb0732ae1e670c51bef4ba804dfb374038b",
+    "baseline_wave2t_sha256": "44e60cae70b412e1244480432070322b0d359e619aae4b08c2da399c19c52b70",
+    "final_size": "249M",
+    "size_bytes_exact": 260593408,
+    "dual_installed_paths": [
+      "arcane/build/b70_engine",
+      "/home/steve/.local/bin/b70_engine"
+    ],
+    "both_paths_sha256_verified_identical": true
+  },
+  "zeinfo": {
+    "source": "/tmp/w2u_zeinfo.json",
+    "baseline_wave": "Wave-2T",
+    "baseline_sha256": "44e60cae70b412e1244480432070322b0d359e619aae4b08c2da399c19c52b70",
+    "sha256": "5ce897358ccd0a91e9a2cea47aec3fb0732ae1e670c51bef4ba804dfb374038b",
+    "baseline_images": 62,
+    "images": 64,
+    "images_delta": 2,
+    "baseline_kernels": 5825,
+    "kernels": 5883,
+    "kernels_delta": 58,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 19,
+    "private_delta": 0,
+    "thread_buffer_kernels": 44,
+    "thread_buffer_delta": 0,
+    "new_or_changed": []
+  },
+  "contracts_preserved": {
+    "kv_default": "--kv f16 unchanged",
+    "lossless_mode": "--mode lossless 100% 0-ULP unchanged (all live Lossless SHAs golden-identical)",
+    "q4k_meta_untouched": true,
+    "muselayerkvdesc_abi_fields": 7,
+    "df2_head_topk_default": "B70_MUSE_DF2_HEAD_TOPK=0 default unchanged (0 B extra default VRAM)",
+    "gqa16_q8_s8_v2_default": "B70_MUSE_GQA16_Q8_S8_V2=1 default; bit-identical to Wave-2P V2=0",
+    "target_verification_exactness": "Shortlist only changes drafter candidates; target forward() and acceptance checks unchanged"
+  },
+  "env_switches": {
+    "B70_MUSE_DF2_HEAD_TOPK": {
+      "default": "0",
+      "opt_in": "=1 enables fused shortlist df2_head_topk; with frequency file present, auto shortlist is 30720 permuted rows",
+      "default_extra_vram_bytes": 0,
+      "opt_in_q5k_30720_weight_bytes": 140697600,
+      "opt_in_q5k_30720_weight_mib": 134.2,
+      "opt_in_q5k_30720_id_bytes": 122880,
+      "opt_in_q5k_30720_id_kib": 120,
+      "opt_in_q6k_30720_weight_bytes": 167854080,
+      "opt_in_q6k_30720_weight_mib": 160.1
+    },
+    "B70_MUSE_DF2_HEAD_FREQ_FILE": {
+      "default": "unset (auto-search muse-vocab-freq.txt in <exe>/../share, <exe>/../../arcane/share, arcane/share)",
+      "none_value": "none disables frequency file (contiguous prefix, auto 49152 rows)",
+      "other_value": "explicit path to '<token_id> <count>' frequency file"
+    },
+    "B70_MUSE_DF2_HEAD_SHORTLIST": {
+      "default": "auto (30720 with permuted frequency table, 49152 contiguous prefix without it)"
+    },
+    "B70_MUSE_GQA16_Q8_S8_V2": {
+      "default": "1",
+      "rollback": "=0 restores Wave-2P EsimdGqa16SplitKQ8S8 path",
+      "extra_vram_bytes": 0,
+      "bit_identical_to_v2_0": true
+    }
+  },
+  "track_a_opus_5_6": {
+    "model": "Opus 5.6",
+    "design": "Option B permuted df2_head_topk: row i of device df2_short_head_ is row df2_base_tok_ids_[i] of the original tiled Q5_K/Q6_K head, gathered on device by gather_rows without modifying output.weight",
+    "files": [
+      "arcane/src/models/muse_glimmer_kq_int8.hpp",
+      "arcane/src/models/muse_glimmer_graph.hpp"
+    ],
+    "auto_shortlist_rows_with_freq_file": 30720,
+    "extra_context_band_bits": "Duplicate suppression via band_base_mask_ / df2_extra_skip_ in 1 KiB logits_buf tail, SLM_BANDS tag 0x80000000u for non-contiguous band IDs, 0xFFFFFFFF sentinel for suppressed lanes",
+    "context_band_tracking": "record_df2_token uses tok_in_base_ so tokens already in permuted base do not consume the 512 extra-band budget",
+    "fallbacks": "Contiguous prefix fallback with distinct logged reasons (B70_MUSE_DF2_HEAD_FREQ_FILE=none, cannot read <path>, no muse-vocab-freq.txt, cannot open <path>, no token ids in <path>, non-Q5_K/Q6_K head, insufficient VRAM budget, rows refused) and full allocation rollback",
+    "target_all_q4k_separation": {
+      "astra_item": "Astra P2 #3 deferred from Wave-2T, folded in Wave-2U",
+      "detail": "target_all_q4k_ tracks pure Q4_K target checkpoint independently of uniform_q4k_ (which B70_MUSE_UNIFORM_Q4K=0 or irregular blocks can clear); q8_kv_s8_on() = q8_kv_s8_dpas_ && !target_all_q4k_ guards both DPAS call sites and startup log so pure Q4_K targets stay on their prior FP16-product path"
+    },
+    "startup_lines_verbatim": [
+      "df2_head_topk shortlist: permuted by /home/steve/llm-optimizations/arcane/share/muse-vocab-freq.txt, base_rows=30720 (30720 from the file, 0 padded), +140697600 bytes (134.2 MiB) VRAM",
+      "DFlash-2 df2_head_topk: on, shortlist 30720, tree fill off, graft on",
+      "DFlash-2 df2_head_topk: off, shortlist unused, tree fill off, graft on"
+    ],
+    "live_vram_observed": {
+      "topk0_df2_spd_m16_gib": 22.63,
+      "topk1_df2_spd_m16_gib": 22.76,
+      "topk0_wide_adapt_gib": 22.64,
+      "topk1_wide_adapt_gib": 22.77,
+      "gqa_64k_q8_gib": 22.96
+    },
+    "standalone_test": {
+      "source_run_log": "/tmp/w2u_topk_run.log",
+      "source_zeinfo": "/tmp/w2u_topk_ze.txt",
+      "zeinfo_sha256": "e6856a8382d3fc28f4eebfb6748e75b85a8cd3e7aee9fd060e2f87d1646e2e87",
+      "zeinfo": {
+        "images": 6,
+        "kernels": 629,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      },
+      "gate": "GPU_MUSE_2O_HEAD PASS checks=322 failures=0 SKIPS=0",
+      "checks": 322,
+      "failures": 0,
+      "skips": 0
+    },
+    "standalone_bench_m15": {
+      "note": "Post-fold /tmp/w2u_topk_run.log, M=15, medians/min in us, +extra bands noted per row",
+      "fused_vs_splitfull_by_vbase": [
+        {
+          "v_base": 32768,
+          "extra_bands": 128,
+          "splitfull_med_min_us": [
+            1799.5,
+            1781.7
+          ],
+          "fused_med_min_us": [
+            525.2,
+            516.0
+          ],
+          "speedup": "3.426x",
+          "with_df2_topk_98us_speedup": "3.613x"
+        },
+        {
+          "v_base": 49152,
+          "extra_bands": 128,
+          "splitfull_med_min_us": [
+            1811.9,
+            1776.5
+          ],
+          "fused_med_min_us": [
+            579.8,
+            573.7
+          ],
+          "speedup": "3.125x",
+          "with_df2_topk_98us_speedup": "3.294x"
+        },
+        {
+          "v_base": 65536,
+          "extra_bands": 128,
+          "splitfull_med_min_us": [
+            1815.5,
+            1802.7
+          ],
+          "fused_med_min_us": [
+            820.1,
+            794.7
+          ],
+          "speedup": "2.214x",
+          "with_df2_topk_98us_speedup": "2.333x"
+        },
+        {
+          "v_base": 202048,
+          "extra_bands": 0,
+          "splitfull_med_min_us": [
+            1806.1,
+            1777.6
+          ],
+          "fused_med_min_us": [
+            1954.8,
+            1945.0
+          ],
+          "speedup": "0.924x",
+          "with_df2_topk_98us_speedup": "0.974x"
+        }
+      ],
+      "permutation_abba": [
+        {
+          "label": "Q5_K full head 202048 (A) vs permuted 30720+128 bands (B)",
+          "a_med_min_us": [
+            1804.5,
+            1768.5
+          ],
+          "b_med_min_us": [
+            417.4,
+            403.9
+          ],
+          "a_over_b": "4.323x",
+          "a_minus_b_us": 1387.1
+        },
+        {
+          "label": "Q5_K contiguous 30720+128 bands (A) vs permuted 30720+128 bands (B)",
+          "a_med_min_us": [
+            393.3,
+            384.4
+          ],
+          "b_med_min_us": [
+            417.7,
+            409.7
+          ],
+          "a_over_b": "0.941x",
+          "a_minus_b_us": -24.5
+        },
+        {
+          "label": "Q5_K full head 202048 (A) vs permuted 30720 alone (B)",
+          "a_med_min_us": [
+            1809.0,
+            1781.2
+          ],
+          "b_med_min_us": [
+            350.7,
+            342.9
+          ],
+          "a_over_b": "5.158x",
+          "a_minus_b_us": 1458.3
+        },
+        {
+          "label": "Q5_K contiguous 30720 alone (A) vs permuted 30720 alone (B)",
+          "a_med_min_us": [
+            351.2,
+            342.0
+          ],
+          "b_med_min_us": [
+            350.5,
+            342.9
+          ],
+          "a_over_b": "1.002x",
+          "a_minus_b_us": 0.7
+        },
+        {
+          "label": "Q5_K permuted 30720+128 bands, L2 cached (A) vs past L2 (B)",
+          "a_med_min_us": [
+            465.4,
+            434.4
+          ],
+          "b_med_min_us": [
+            420.5,
+            407.2
+          ],
+          "a_over_b": "1.107x",
+          "a_minus_b_us": 44.9
+        },
+        {
+          "label": "Q6_K full head 202048 (A) vs permuted 30720+128 bands (B)",
+          "a_med_min_us": [
+            2271.2,
+            2235.2
+          ],
+          "b_med_min_us": [
+            526.8,
+            516.3
+          ],
+          "a_over_b": "4.312x",
+          "a_minus_b_us": 1744.5
+        },
+        {
+          "label": "Q6_K contiguous 30720+128 bands (A) vs permuted 30720+128 bands (B)",
+          "a_med_min_us": [
+            513.4,
+            487.7
+          ],
+          "b_med_min_us": [
+            527.2,
+            521.0
+          ],
+          "a_over_b": "0.974x",
+          "a_minus_b_us": -13.9
+        },
+        {
+          "label": "Q6_K full head 202048 (A) vs permuted 30720 alone (B)",
+          "a_med_min_us": [
+            2272.1,
+            2222.4
+          ],
+          "b_med_min_us": [
+            452.5,
+            446.2
+          ],
+          "a_over_b": "5.021x",
+          "a_minus_b_us": 1819.6
+        },
+        {
+          "label": "Q6_K contiguous 30720 alone (A) vs permuted 30720 alone (B)",
+          "a_med_min_us": [
+            459.8,
+            438.6
+          ],
+          "b_med_min_us": [
+            452.4,
+            444.1
+          ],
+          "a_over_b": "1.016x",
+          "a_minus_b_us": 7.4
+        }
+      ]
+    },
+    "live_abba": {
+      "ctx": 8192,
+      "kv": "f16",
+      "shortlist_env": "B70_MUSE_DF2_HEAD_SHORTLIST=30720",
+      "abba_order": "0 -> 1 -> 1 -> 0",
+      "groups": {
+        "df2_spd_m16": {
+          "mode": "speed",
+          "topk0_mean_d": 109.8338,
+          "topk1_mean_d": 114.7413,
+          "overall_mean_decode_ratio_1_over_0": 1.0447,
+          "overall_mean_decode_pct": 4.47,
+          "decode_ratio_per_job": {
+            "code": 1.1098,
+            "math": 1.0317,
+            "prose": 0.9813
+          },
+          "topk0_per_job_d": {
+            "code": 94.7325,
+            "math": 172.841,
+            "prose": 61.928
+          },
+          "topk1_per_job_d": {
+            "code": 105.1345,
+            "math": 178.3175,
+            "prose": 60.772
+          },
+          "df2_head_ms_0_to_1": [
+            1.7333,
+            0.36
+          ],
+          "df2_head_speedup_0_over_1": 4.8146,
+          "df2_topk_ms_0_to_1": [
+            0.1025,
+            0.001
+          ],
+          "dec_attn_ms_0_to_1": [
+            1.1283,
+            1.1567
+          ],
+          "all_topk1_match_topk0_sha": false,
+          "topk0_sha12": {
+            "code": "4eba0d386d7c",
+            "math": "6b8fa94bc693",
+            "prose": "9e90791bb033"
+          },
+          "topk1_sha12": {
+            "code": "f613a53039f8",
+            "math": "6b8fa94bc693",
+            "prose": "bd87e3ba9b06"
+          }
+        },
+        "df2_spd_wide_adapt_112": {
+          "mode": "speed (WIDE_TREE=1, WIDE_ADAPT=1, RATIO=1.12)",
+          "topk0_mean_d": 117.9937,
+          "topk1_mean_d": 109.1505,
+          "overall_mean_decode_ratio_1_over_0": 0.9251,
+          "overall_mean_decode_pct": -7.49,
+          "decode_ratio_per_job": {
+            "code": 0.8566,
+            "math": 0.9405,
+            "prose": 1.0051
+          },
+          "topk0_per_job_d": {
+            "code": 113.4815,
+            "math": 177.8115,
+            "prose": 62.688
+          },
+          "topk1_per_job_d": {
+            "code": 97.2075,
+            "math": 167.2365,
+            "prose": 63.0075
+          },
+          "df2_head_ms_0_to_1": [
+            1.7258,
+            0.3742
+          ],
+          "df2_head_speedup_0_over_1": 4.6125,
+          "df2_topk_ms_0_to_1": [
+            0.1082,
+            0.001
+          ],
+          "dec_attn_ms_0_to_1": [
+            1.2148,
+            1.2508
+          ],
+          "all_topk1_match_topk0_sha": false
+        },
+        "df2_bal_m16": {
+          "mode": "balanced",
+          "topk0_mean_d": 114.4013,
+          "topk1_mean_d": 116.0827,
+          "overall_mean_decode_ratio_1_over_0": 1.0147,
+          "overall_mean_decode_pct": 1.47,
+          "decode_ratio_per_job": {
+            "code": 1.0536,
+            "math": 0.9933,
+            "prose": 1.0175
+          },
+          "topk0_per_job_d": {
+            "code": 97.844,
+            "math": 185.584,
+            "prose": 59.776
+          },
+          "topk1_per_job_d": {
+            "code": 103.0915,
+            "math": 184.3355,
+            "prose": 60.821
+          },
+          "df2_head_ms_0_to_1": [
+            1.7305,
+            0.3518
+          ],
+          "df2_head_speedup_0_over_1": 4.9188,
+          "df2_topk_ms_0_to_1": [
+            0.1042,
+            0.001
+          ],
+          "dec_attn_ms_0_to_1": [
+            1.1667,
+            1.1627
+          ],
+          "all_topk1_match_topk0_sha": false
+        },
+        "df2_ll_s7_ddtree": {
+          "mode": "lossless (DDTREE=1, DF2_FAST_DRAFT=1, spec=7)",
+          "topk0_mean_d": 55.2673,
+          "topk1_mean_d": 54.1305,
+          "overall_mean_decode_ratio_1_over_0": 0.9794,
+          "overall_mean_decode_pct": -2.06,
+          "decode_ratio_per_job": {
+            "code": 0.8989,
+            "math": 0.9817,
+            "prose": 0.9704,
+            "math_g128": 1.0326
+          },
+          "topk0_per_job_d": {
+            "code": 45.107,
+            "math": 70.742,
+            "prose": 34.189,
+            "math_g128": 71.031
+          },
+          "topk1_per_job_d": {
+            "code": 40.5465,
+            "math": 69.45,
+            "prose": 33.177,
+            "math_g128": 73.3485
+          },
+          "df2_head_ms_0_to_1": [
+            2.9731,
+            0.382
+          ],
+          "df2_head_speedup_0_over_1": 7.7821,
+          "df2_topk_ms_0_to_1": [
+            0.0769,
+            0.0025
+          ],
+          "dec_attn_ms_0_to_1": [
+            2.3523,
+            2.3379
+          ],
+          "all_topk1_match_topk0_sha": true,
+          "sha12_all_arms": {
+            "code": "dfddca5525e4",
+            "math": "6b8fa94bc693",
+            "prose": "2876ef1b54c0",
+            "math_g128": "41873888adcf"
+          }
+        }
+      }
+    },
+    "why_topk_stays_0_default": "B70_MUSE_DF2_HEAD_TOPK stays =0 by default (0 B extra default VRAM) because while the permuted shortlist cuts df2_head by 4.6-7.8x and df2_topk from ~0.10 ms to ~0.001 ms and wins df2_spd_m16 (+4.47% mean, code +10.98%) and df2_bal_m16 (+1.47%), it regresses wide_adapt_112 (-7.49% mean, code -14.34%) and df2_ll_s7_ddtree code (-10.11%, overall -2.06%), and costs +134.2 MiB opt-in VRAM (+120 KiB ids) for Q5_K 30,720 rows. It is an opt-in profile-specific lever for narrow m16 speed/balanced runs, not a universal default win."
+  },
+  "track_b1_kimi_k3_2_flash_gqa16_q8_s8_v2": {
+    "model": "Kimi K3.2 Flash (k3.2-flash)",
+    "file": "arcane/src/models/muse_glimmer_gqa16_decode.hpp",
+    "kernel": "EsimdGqa16SplitKQ8S8V2<H_WG, GRF, AHEAD, WIDE, ROW> (GRF=128, sub-group 16, static_assert(ROW == 0 || ROW == 16))",
+    "details": [
+      "Reuses Wave-2T q8s8v2::tile<ROW, 0> directly with sc_row = ROW ? ROW : a.n_kv_heads * 8; Wave-2P EsimdGqa16SplitKQ8S8 and Wave-2K EsimdGqa16SplitKQ8 left unchanged",
+      "Cooperative Ksc/Vsc prefetch on jobs 4 (c.k_sc) and 5 (c.v_sc) under if constexpr (ROW == 16), guarded by i < end and first_key(i) + 2*BK <= c.last, prefetching byte offsets 0..448 in 64-byte steps",
+      "Runtime guard ROW != 0 && n_kv_heads != 2 returns before any scale access or output store; submit_gqa16_xmx_q8_s8 routes to ROW=16 when n_kv_heads==2 else ROW=0 for both WIDE=false and WIDE=true",
+      "Cached env resolver gqa16_q8_s8_v2_enabled() returns !v || strcmp(v, \"0\") != 0 -> B70_MUSE_GQA16_Q8_S8_V2=1 default, =0 rollback to Wave-2P",
+      "Bit-identical to Wave-2P V2=0, 0 B extra VRAM; untouched --kv f16, --mode lossless, and B70_MUSE_Q8_KV_S8_DPAS=0 paths"
+    ],
+    "standalone_test_post_fold": {
+      "source_zeinfo": "/tmp/w2u_gqa_ze.txt",
+      "zeinfo_sha256": "3e1ac86bdf2f6231f9495c18d01b3b96019af84208e8d4d2a75275153735d0bc",
+      "zeinfo": {
+        "images": 6,
+        "kernels": 653,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      },
+      "gqa_run_log": {
+        "path": "/tmp/w2u_gqa_run.log",
+        "pass_line": "GPU_MUSE_2P_Q8KV PASS checks=1643 failures=0",
+        "checks": 1643,
+        "failures": 0,
+        "skips": 0,
+        "coverage_note": "Includes NARROW/WIDE H=32/KV=2 and KV=1 (H=16/KV=1, exercising ROW=0 V2) shapes, M=1/4/7/16/17/24/32, tree/custom-see/neg-scale/big-scale/zero-keys cases"
+      },
+      "gqa_poison_log": {
+        "path": "/tmp/w2u_gqa_poison.log",
+        "pass_line": "GPU_MUSE_2P_Q8KV PASS checks=1698 failures=0",
+        "checks": 1698,
+        "failures": 0,
+        "skips": 9,
+        "skips_explanation": "SKIPS=9 are all 'SKIP gqa poison prepare refused ... swa=19' pre-launch geometry refusals; post-fold all-rows poison checks ran"
+      },
+      "gqa_cli_log": {
+        "path": "/tmp/w2u_gqa_cli.log",
+        "content": "FAIL exception: --no-bench conflicts with --only bench_gqa16_s8 / GPU_MUSE_2P_Q8KV FAIL checks=0 failures=1",
+        "meaning": "Expected negative-test rejection: --no-bench --only bench_gqa16_s8 is now rejected with an exception/nonzero failure instead of an empty benchmark PASS"
+      },
+      "pre_fold_reference_full_default_env_run": {
+        "log": "/tmp/muse_b1/correctness.log",
+        "pass_line": "GPU_MUSE_2P_Q8KV PASS checks=4521 failures=0",
+        "note": "Pre-audit-fold reference only; post-fold gates above are the qualifying runs"
+      }
+    },
+    "standalone_cold_dram_bench": {
+      "source": "/tmp/w2u_gqa_bench.log",
+      "shape": "M=16 KV=2, 13 layers, s=31 (auto splits also 31), header records 1 round",
+      "gate_line": "GPU_MUSE_2P_Q8KV PASS checks=4 failures=0",
+      "skips": 0,
+      "rows": [
+        {
+          "pos": 16384,
+          "v2_0_median_min_us": [
+            164.02,
+            153.55
+          ],
+          "v2_1_median_min_us": [
+            145.09,
+            145.03
+          ],
+          "fp16_median_min_us": [
+            89.79,
+            89.77
+          ],
+          "speedup_v2_1_vs_v2_0": 1.13,
+          "speedup_v2_1_vs_fp16": 0.619,
+          "s8_over_f16_time": 1.616
+        },
+        {
+          "pos": 32768,
+          "v2_0_median_min_us": [
+            305.69,
+            280.39
+          ],
+          "v2_1_median_min_us": [
+            244.44,
+            224.09
+          ],
+          "fp16_median_min_us": [
+            164.61,
+            155.89
+          ],
+          "speedup_v2_1_vs_v2_0": 1.251,
+          "speedup_v2_1_vs_fp16": 0.673,
+          "s8_over_f16_time": 1.485
+        },
+        {
+          "pos": 65536,
+          "v2_0_median_min_us": [
+            540.73,
+            521.8
+          ],
+          "v2_1_median_min_us": [
+            447.02,
+            413.05
+          ],
+          "fp16_median_min_us": [
+            288.79,
+            275.51
+          ],
+          "speedup_v2_1_vs_v2_0": 1.21,
+          "speedup_v2_1_vs_fp16": 0.646,
+          "s8_over_f16_time": 1.548
+        }
+      ]
+    },
+    "live_abba": {
+      "ctx": 65536,
+      "kv": "q8_0",
+      "mode": "speed",
+      "env_common": "B70_MUSE_HYBRID_KV=1, B70_MUSE_Q8_KV_S8_DPAS=1, B70_MUSE_FA2_Q8_S8_V2=1",
+      "v2_0": {
+        "mean_d": 72.8065,
+        "d_p16384": 78.4085,
+        "d_p32768": 67.2045,
+        "dec_attn_ms_overall": 4.4062,
+        "dec_attn_ms_p16384": 3.459,
+        "dec_attn_ms_p32768": 5.3535
+      },
+      "v2_1": {
+        "mean_d": 73.4857,
+        "d_p16384": 78.858,
+        "d_p32768": 68.1135,
+        "dec_attn_ms_overall": 3.8282,
+        "dec_attn_ms_p16384": 3.0845,
+        "dec_attn_ms_p32768": 4.572
+      },
+      "decode_tok_s_ratio_1_over_0": {
+        "P16384": 1.0057,
+        "P32768": 1.0135,
+        "overall": 1.0093
+      },
+      "dec_attn_ms_speedup_0_over_1": {
+        "P16384": 1.1214,
+        "P32768": 1.1709,
+        "overall": 1.151
+      },
+      "bit_identical_shas": true,
+      "sha12": {
+        "P16384": "c6ec3c0af436",
+        "P32768": "207f3cfc73af"
+      }
+    }
+  },
+  "track_b2_kimi_k3_2_flash_muse_vocab_freq": {
+    "model": "Kimi K3.2 Flash (k3.2-flash)",
+    "file": "arcane/share/muse-vocab-freq.txt",
+    "report": "/tmp/w2u_vocab_freq_report.json",
+    "report_runtime_s": 30.308,
+    "file_bytes": 411737,
+    "file_sha256": "95544d662112762580ab2cd28177599add4bdd1668927683ebd79e06ede0b21e",
+    "format": {
+      "line_count": 49152,
+      "unique_token_ids": 49152,
+      "duplicates": 0,
+      "malformed_lines": 0,
+      "token_id_min": 0,
+      "token_id_max": 200092,
+      "vocab_size": 202048,
+      "out_of_range_ids": 0,
+      "zero_frequency_entries": 18054,
+      "format": "two integers '<token_id> <count>' per line, non-increasing counts",
+      "all_256_byte_tokens_in_top_30720": true,
+      "all_200000_200031_in_top_30720": true,
+      "count_at_rank_30720": 1,
+      "count_at_rank_49152": 0,
+      "astra_independent_in_memory_check": "PASS — parser accepts every line; auto 30720 selection contains both complete special-token bands"
+    },
+    "methodology": {
+      "gguf_parse": "Header-only GGUF v3 parse (header_end_offset_bytes=13080341 of gguf_file_size_bytes=21777060128, n_tensors=731, n_kv=41, tensor_data_read=false, parse_s=0.205)",
+      "tokenizer": "model='gpt2', pre='inkling2' exact byte-level BPE, vocab_size=202048, n_normal=200000",
+      "train_pool": "7 domains balanced at 1,065,703 tokens/domain = 7,459,921 total balanced train tokens; 30,810 unique non-forced tokens with count >= 1; 162 forced IDs floored to count 1",
+      "disjoint_split_rule": "Repo corpora split disjointly by file (sorted by (extension, path), alternating [0::2]/[1::2]); synthetic math/tool/chat use disjoint RNG seeds for train vs heldout; all 7 heldout streams passed lossless byte roundtrip",
+      "recall_denominator": "Normal tokens (id < 200000), matching w2t_o200k_recall.py; all 288 forced byte/special tokens are in top 30,720 anyway"
+    },
+    "heldout_recall_k30720": {
+      "bands_16": 1920,
+      "macro_mean_across_domains": {
+        "no_context_token_recall_pct": 99.7959,
+        "ctx16384_union_token_recall_pct": 99.879,
+        "ctx16384_union_macro_window_recall_pct": 99.879
+      },
+      "contiguous_prefix_macro_mean": {
+        "no_context_token_recall_pct": 86.2602,
+        "ctx16384_union_token_recall_pct": 96.0908
+      },
+      "per_domain_no_context_pct": {
+        "cpp_hpp": 99.6583,
+        "python": 99.5414,
+        "markdown_prose": 99.5661,
+        "shell_json_yaml_config": 99.8379,
+        "math_latex_numeric": 99.968,
+        "json_tool_call": 99.9993,
+        "chat_special": 100.0
+      },
+      "per_domain_ctx16384_union_pct": {
+        "cpp_hpp": 99.8427,
+        "python": 99.7434,
+        "markdown_prose": 99.654,
+        "shell_json_yaml_config": 99.9298,
+        "math_latex_numeric": 99.9835,
+        "json_tool_call": 99.9997,
+        "chat_special": 100.0
+      },
+      "pooled_normal_token_no_context_recall_pct": 99.7784,
+      "pooled_contiguous_prefix_no_context_pct": 86.4891,
+      "n_normal_tokens_pooled": 6060902
+    },
+    "heldout_recall_k49152": {
+      "macro_no_context_pct": 99.8451,
+      "macro_ctx16384_union_pct": 99.9108,
+      "contiguous_macro_no_context_pct": 92.6759,
+      "contiguous_macro_ctx16384_union_pct": 98.2968,
+      "pooled_no_context_pct": 99.8312,
+      "pooled_contiguous_no_context_pct": 92.7875
+    }
+  },
+  "audits": {
+    "icpx_ocloc_running_during_audit": 0,
+    "carbon_pro": {
+      "id": "9e91d295",
+      "verdict": "FIX-FIRST",
+      "counts": {
+        "P0": 0,
+        "P1": 0,
+        "P2": 1,
+        "P3": 6
+      }
+    },
+    "codex_astra_6_3_high": {
+      "model": "gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "session_id": "01a2b2ab-9f84-7c81-ba9e-e808d79407ac",
+      "tokens_used": 150926,
+      "source": "/tmp/w2u_astra_audit.log",
+      "mode": "read-only static review (no compilation or GPU execution inside audit)",
+      "verdict": "FIX-FIRST",
+      "header": "P0: 0 · P1: 2 · P2: 5 · P3: 2",
+      "counts": {
+        "P0": 0,
+        "P1": 2,
+        "P2": 5,
+        "P3": 2
+      },
+      "static_checks_passed": [
+        "Q5_K 176-byte / Q6_K 210-byte permuted row layouts match repacker",
+        "1 KiB logits_buf mask tails fit behind aligned partials; capacity checks precede unsigned subtraction; overlap checks cover new base buffers",
+        "Duplicate suppression masks, band sorting, 0x80000000u SLM_BANDS tag, 4,160-byte SLM allocation, b >= vocab/16 bounds and 512-band cap sound",
+        "Default TOPK=0 adds zero device allocations; VRAM budget subtraction and id bytes accounted",
+        "target_all_q4k_ separation consistent at both DPAS call sites and logging",
+        "GQA16 V2 prefetch byte offsets 0..448 and fk+32 <= c.last bounds sound; ROW=16 guard, ROW=0 general stride and V2=0 rollback wired correctly",
+        "muse-vocab-freq.txt format/uniqueness/range/parser PASS"
+      ]
+    },
+    "folded_fixes": [
+      "propose_with() exception queue drain (muse_glimmer_dflash.hpp: shared try/catch drains queue_ and rank queues before unwinding so linear proposal path cannot free in-flight df2_extra_bands_/skip-mask host vectors — Astra P1 #2)",
+      "FA2_ONLY test guard (test_muse_2p_q8_kv_s8_dpas_gpu.cpp: bench_gqa16_s8 definition, CLI registration and invocation wrapped in #ifndef B70_MUSE_2T_FA2_ONLY — Astra P1 #1)",
+      "reset_df2_bands() loop 200000..200031 (muse_glimmer_graph.hpp: seed all 32 special tokens 200000..200031 via record_df2_token on reset so partial base band masks like 0x0181 cannot omit band neighbors — Astra P2 #1)",
+      "Split cannot-open vs no-token-ids fallback diagnostics in init_df2_short_head (distinct 'cannot open <path>' vs 'no token ids in <path>' reasons, alongside find_df2_freq_file cannot read / none / not-found reasons)",
+      "Narrow init_df2_short_head rollback catch + wait_ok guard (catch sycl::exception only for sycl::errc::memory_allocation for contiguous fallback, rethrow non-allocation execution errors after rollback; rollback() checks d.q.wait() success in wait_ok before sycl::free and total_vram_bytes restore — Astra P2 #2)",
+      "kq_min_m_ <= 15 static eligibility check before allocating permuted short head (graph.hpp:1889 head_topk_env gate — Astra P3 #1)",
+      "test_muse_2o_df2_head_topk_gpu.cpp bounds/ex2 fixes (validate counts and candidate IDs before in_base[c.id] indexing and stop case on failed launch — Astra P2 #4; ex2 negative-case vector {200, 131, 255, 199} verifies masks without permuted base are rejected)",
+      "test_muse_2p_q8_kv_s8_dpas_gpu.cpp all-13-layers benchmark check + CLI conflict reject (--no-bench --only bench_gqa16_s8 throws) + memcmp V1/V2 comparisons (visible victims / poison clean rows) + all-rows poison check — Astra P2 #5 and P3 #2"
+    ],
+    "deferred": [
+      "Pre-existing Wave-2K narrow fallback NaN note in shared xe2_gqa_splitk.hpp (Astra P2 #3: WIDE=false Wave-2K EsimdGqa16SplitKQ8 path excludes bad_sum correction in shared merge; shared non-muse header left untouched, deferred rather than expanded scope; new EsimdGqa16SplitKQ8S8V2 is bit-identical to Wave-2P)"
+    ]
+  },
+  "live_verification": {
+    "sources": {
+      "log": "/tmp/w2u_live.log",
+      "json": "/tmp/wave2u_live.json",
+      "stderr_dir": "/tmp/wave2u_live_logs"
+    },
+    "sections": [
+      "gqa_v2",
+      "regression",
+      "safety",
+      "topk"
+    ],
+    "effort": "low",
+    "verdict_line": "WAVE2U_LIVE_ALL_PASS",
+    "all_pass": true,
+    "failures": [],
+    "total_cases": 22,
+    "cases_with_error_non_null": 0,
+    "cases_with_sha_mismatches_non_empty": 0,
+    "total_new_gpu_faults": 0,
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "runner_load_s_range": [
+      7.27,
+      8.32
+    ],
+    "engine_load_phase_total_range_s": [
+      7.01,
+      7.226
+    ],
+    "plain_ll": {
+      "load_s": 7.27,
+      "mean_d_note": "5/5 SHA12 exact vs golden lossless",
+      "jobs": {
+        "code": {
+          "P": 568.543,
+          "D": 22.413,
+          "sha12": "dfddca5525e4"
+        },
+        "math": {
+          "P": 681.34,
+          "D": 22.431,
+          "sha12": "6b8fa94bc693"
+        },
+        "prose": {
+          "P": 632.089,
+          "D": 22.434,
+          "sha12": "2876ef1b54c0"
+        },
+        "P2048_prose": {
+          "P": 797.905,
+          "D": 28.523,
+          "sha12": "72bbf20b2ce6"
+        },
+        "P4096_prose": {
+          "P": 781.462,
+          "D": 21.07,
+          "sha12": "e3e04cea2f5e"
+        }
+      }
+    },
+    "df2_ll_s3": {
+      "load_s": 8.13,
+      "jobs": {
+        "code": {
+          "P": 557.268,
+          "D": 51.673,
+          "sha12": "dfddca5525e4"
+        },
+        "math": {
+          "P": 655.569,
+          "D": 61.329,
+          "sha12": "6b8fa94bc693"
+        },
+        "prose": {
+          "P": 602.43,
+          "D": 40.496,
+          "sha12": "2876ef1b54c0"
+        }
+      }
+    },
+    "safety": {
+      "ok": true,
+      "shas": {
+        "mode0_a": "14e42e803951",
+        "mode1": "14e42e803951",
+        "mode0_b": "14e42e803951",
+        "mode2": "14e42e803951",
+        "mode0_c": "14e42e803951",
+        "code64": "874876ba89b7"
+      },
+      "cli_391": true,
+      "cli_returncode": 0,
+      "cli_17x23_ok": true,
+      "new_gpu_faults": 0
+    }
+  },
+  "receipts_only_task_hygiene": {
+    "source_or_test_files_edited_by_receipts_agent": false,
+    "git_commit_or_push_run": false
+  }
+}

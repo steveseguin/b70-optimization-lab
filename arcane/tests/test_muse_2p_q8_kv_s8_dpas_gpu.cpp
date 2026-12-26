@@ -19,10 +19,12 @@
 //   bench_muse  cold-DRAM ABBA of V1, V2 and FP16 on that shape
 //   bench   cold-DRAM ABBA (128 MiB flush before every sample, 5 rounds): median & min us, effective GB/s,
 //           speedup vs Wave-2K Q8 and ratio vs FP16
+//   bench_gqa16_s8  Wave-2U B1: GQA16 Q8 S8 cold-DRAM ABBA of V2=0 (Wave-2P), V2=1 (q8s8v2) and FP16 at M=16, KV=2, s=31
 //
 // The Wave-2P S8 launch takes v2 (B70_MUSE_FA2_Q8_S8_V2): fa2 and poison run both and want the same bits.
+// GQA16 S8 takes v2 (default B70_MUSE_GQA16_Q8_S8_V2, =0 rolls back to Wave-2P): gqa, q8_wide and poison check V2=1 vs V2=0 0-ULP.
 // -DB70_MUSE_2T_FA2_ONLY leaves the GQA16 groups out, for a quick build. -DB70_MUSE_2T_SWEEP adds the variants that lost to fa2v2 and bench_muse.
-// Flags: [--no-bench] [--rounds N] [--only refuse|fa2|fa2v2|gqa|q8_wide|poison|bench_muse|bench].
+// Flags: [--no-bench] [--rounds N] [--only refuse|fa2|fa2v2|gqa|q8_wide|poison|bench_muse|bench|bench_gqa16_s8].
 // Last line: GPU_MUSE_2P_Q8KV PASS checks=N failures=0 (or FAIL, exit 1).
 
 #define B70_MUSE_KQ_NO_EXACT 1
@@ -523,7 +525,15 @@ struct Rig {
 
 #ifndef B70_MUSE_2T_FA2_ONLY
     template <bool WIDE>
-    std::vector<float> gqa_s8(const mu::GqaXmxQ8ArgsOf<WIDE>& a) {
+    std::vector<float> gqa_s8(const mu::GqaXmxQ8ArgsOf<WIDE>& a, bool v2 = true) {
+        prefill_out(out);
+        auto b = a;
+        (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out.p, nullptr, mu::GqaGateQuant{}, v2);
+        return finish(out, size_t(a.M) * a.n_heads * kHd);
+    }
+
+    template <bool WIDE>
+    std::vector<float> gqa_s8_env(const mu::GqaXmxQ8ArgsOf<WIDE>& a) {
         prefill_out(out);
         auto b = a;
         (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out.p, nullptr, mu::GqaGateQuant{});
@@ -977,6 +987,12 @@ void gqa_run_case(Rig& r, const Case& c, Profile p, const std::vector<int>& want
         }
 
         const std::vector<float> got = r.template gqa_s8<WIDE>(a);
+        const std::vector<float> got_v1 = r.template gqa_s8<WIDE>(a, false);
+        const std::vector<float> got_env = r.template gqa_s8_env<WIDE>(a);
+        check(!got.empty() && memcmp_rows(got, got_v1, H, all_rows(c.M)),
+              at + " s" + std::to_string(a.splits) + " V2=1 vs V2=0 0-ULP");
+        check(memcmp_rows(got_env, mu::gqa16_q8_s8_v2_enabled() ? got : got_v1, H, all_rows(c.M)),
+              at + " s" + std::to_string(a.splits) + " default env route matches");
         std::vector<std::vector<int>> vis(c.M);
         for (int m = 0; m < c.M; ++m) vis[m] = gqa_visible<WIDE>(c, a, m);
         int max_vis = 0;
@@ -1039,6 +1055,50 @@ void gqa_tests(Rig& r) {
                 gqa_run_case<true>(r, {s, M, 4095 + int(ti), swa, &trees[ti]}, kNormal, splits_small, false, int(ti) + 11);
         gqa_run_case<true>(r, {s, M, 1024, 0, nullptr}, kNormal, {1, 4, 16}, true, 13);
     }
+
+    // KV=1 (H=16): V2 ROW=0 general-stride path on WIDE=false and WIDE=true, bit-identical to Wave-2P.
+    for (int M : {4, 16}) gqa_run_case<false>(r, {{16, 1}, M, 4095, 0, nullptr}, kNormal, {0, 1, 4}, false, 0);
+    for (int M : {17, 32}) gqa_run_case<true>(r, {{16, 1}, M, 4095, 0, nullptr}, kNormal, {0, 4}, false, 0);
+
+    // ROW == 16 runtime guard: EsimdGqa16SplitKQ8S8V2<..., 16> on n_kv_heads == 1 writes nothing (kernel guard),
+    // while ROW == 0 V2 on the same args runs and matches Wave-2P bit for bit.
+    {
+        const Case c{{16, 1}, 16, 2048, 0, nullptr};
+        const HostCache hc = make_cache(kNormal, c.pos + c.M + 256, 1);
+        r.upload(hc, make_queries(c.M, c.pos, c.s.H, hc.q_mul));
+        mu::GqaXmxQ8Args g{};
+        const bool prep = gqa_prepare_q8<false>(g, r.x.p, r.gqa_cache(), r.out.p, c, kScale, 0, 1);
+        check(prep, "ROW==16 guard KV=1 prepare");
+        if (prep) {
+            r.prefill_out(r.out);
+            {
+                auto b = g;
+                b.out = r.out.p, b.ms = nullptr;
+                r.q.parallel_for(sycl::nd_range<3>({2, 1, size_t(b.n_heads)}, {1, 1, 16}),
+                                 mu::EsimdGqa16SplitKQ8S8V2<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false, 16>{b}).wait_and_throw();
+            }
+            const auto guarded = r.out.get(size_t(c.M) * c.s.H * kHd);
+            uint32_t sentinel = 0x5a5a5a5au;
+            float sent_f;
+            std::memcpy(&sent_f, &sentinel, 4);
+            bool untouched = true;
+            for (float f : guarded) if (std::memcmp(&f, &sent_f, 4) != 0) untouched = false;
+            check(untouched, "ROW==16 kernel guard refuses n_kv_heads=1 (0 writes)");
+
+            auto run_direct = [&](auto tag) {
+                r.prefill_out(r.out);
+                auto b = g;
+                b.out = r.out.p, b.ms = nullptr;
+                using Kern = decltype(tag);
+                r.q.parallel_for(sycl::nd_range<3>({2, 1, size_t(b.n_heads)}, {1, 1, 16}), Kern{b}).wait_and_throw();
+                return r.out.get(size_t(c.M) * c.s.H * kHd);
+            };
+            const auto row0_v2 = run_direct(mu::EsimdGqa16SplitKQ8S8V2<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false, 0>{});
+            const auto w2p = run_direct(mu::EsimdGqa16SplitKQ8S8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>{});
+            check(all_finite(row0_v2) && memcmp_rows(row0_v2, w2p, c.s.H, all_rows(c.M)),
+                  "ROW==0 V2 vs Wave-2P KV=1 0-ULP");
+        }
+    }
 }
 
 template <bool WIDE>
@@ -1056,6 +1116,8 @@ void gqa_poison_case(Rig& r, const Case& c, int splits) {
     }
     const std::vector<float> clean = r.template gqa_s8<WIDE>(a);
     check(all_finite(clean), "gqa poison clean S8 finite " + c.name());
+    const std::vector<float> clean_v1 = r.template gqa_s8<WIDE>(a, false);
+    check(memcmp_rows(clean, clean_v1, H, all_rows(c.M)), "gqa poison clean V2=1 vs V2=0 0-ULP " + c.name());
     const std::vector<float> clean_w2k = r.template gqa_w2k<WIDE>(a);
 
     std::vector<std::vector<int>> vis(c.M);
@@ -1089,8 +1151,9 @@ void gqa_poison_case(Rig& r, const Case& c, int splits) {
                                    " set=" + std::to_string(si) + " poison=" + pname[pat] +
                                    " blind=" + std::to_string(blind.size()) + "/" + std::to_string(c.M);
             const auto got = r.template gqa_s8<WIDE>(a);
+            const auto got_v1 = r.template gqa_s8<WIDE>(a, false);
             check(memcmp_rows(got, clean, H, blind), at + " S8 memcmp==0");
-            (void)clean_w2k;
+            check(memcmp_rows(got, got_v1, H, all_rows(c.M)), at + " V2=1 vs V2=0 all-rows memcmp==0");
             r.upload(hc, qs);
         }
     }
@@ -1208,7 +1271,9 @@ void q8_wide_tests(Rig& r) {
             const std::string at = std::string("q8_wide ") + kProfileName[nc.p] + " " + c.name() +
                                    (nc.custom_see ? " custom-see" : "") + " s=" + std::to_string(a.splits);
             const auto got_s8 = r.gqa_s8<true>(a);
+            const auto got_v1 = r.gqa_s8<true>(a, false);
             const auto got_w2k = r.gqa_w2k<true>(a);
+            check(memcmp_rows(got_s8, got_v1, s.H, all_rows(M)), at + " V2=1 vs V2=0 0-ULP");
             std::vector<std::vector<int>> vis(M);
             int max_vis = 0;
             for (int m = 0; m < M; ++m) {
@@ -1255,10 +1320,12 @@ void q8_wide_tests(Rig& r) {
                 const auto ridx = all_rows(M);
                 const auto want = reference_rows(s.H, s.KV, qs, hc, vis, ridx, a.scale);
                 const auto got_s8 = r.gqa_s8<true>(a);
+                const auto got_v1 = r.gqa_s8<true>(a, false);
                 const auto got_w2k = r.gqa_w2k<true>(a);
                 const Cmp e_s8 = compare_rows(got_s8, want, s.H, ridx);
                 const Cmp e_w2k = compare_rows(got_w2k, want, s.H, ridx);
                 check(e_s8.finite && e_s8.rel < kRelCap, "q8_wide tree S8 " + c.name());
+                check(memcmp_rows(got_s8, got_v1, s.H, all_rows(M)), "q8_wide tree V2=1 vs V2=0 0-ULP " + c.name());
                 check(e_w2k.finite && e_w2k.rel < kRelCap, "q8_wide tree W2K " + c.name());
             }
         }
@@ -1296,6 +1363,8 @@ void q8_wide_tests(Rig& r) {
             continue;
         }
         const std::vector<float> clean_s8 = r.gqa_s8<true>(a);
+        const std::vector<float> clean_v1 = r.gqa_s8<true>(a, false);
+        check(memcmp_rows(clean_s8, clean_v1, s.H, all_rows(M)), "q8_wide poison clean V2=1 vs V2=0 0-ULP");
         const std::vector<float> clean_w2k = r.gqa_w2k<true>(a);
         check(all_finite(clean_s8) && all_finite(clean_w2k), "q8_wide poison clean finite " + c.name());
         std::vector<std::vector<int>> vis(M);
@@ -1328,7 +1397,9 @@ void q8_wide_tests(Rig& r) {
                                        " set=" + std::to_string(si) + " poison=" + pname[pat] +
                                        " blind=" + std::to_string(blind.size()) + "/" + std::to_string(M);
                 const auto got_s8 = r.gqa_s8<true>(a);
+                const auto got_v1 = r.gqa_s8<true>(a, false);
                 check(memcmp_rows(got_s8, clean_s8, s.H, blind), at + " use_s8=true blind memcmp==0");
+                check(memcmp_rows(got_s8, got_v1, s.H, blind), at + " V2=1 vs V2=0 blind memcmp==0");
                 // Wave-2K switches the whole tile to FP32 k_cold/v_cold on poison (matches Wave-2P poison group).
                 const auto got_w2k = r.gqa_w2k<true>(a);
                 check(all_finite_rows(got_w2k, s.H, blind), at + " use_s8=false blind finite");
@@ -1354,7 +1425,9 @@ void q8_wide_tests(Rig& r) {
             poison_slice(hc, s.KV, pkeys, 2 /*NaN*/, mks, mvs, mk, mv);
             r.upload_scales_kv(mk, mv, mks, mvs);
             const auto nan_s8 = r.gqa_s8<true>(a);
+            const auto nan_v1 = r.gqa_s8<true>(a, false);
             const auto nan_w2k = r.gqa_w2k<true>(a);
+            check(memcmp_rows(nan_s8, nan_v1, s.H, blind), "q8_wide NaN-propagation V2=1 vs V2=0 blind memcmp==0");
             check(all_nan_rows(nan_w2k, s.H, victims),
                   "q8_wide splits>1 use_s8=false (Wave-2K fallback) victim rows all NaN s=" + std::to_string(a.splits));
             check(all_nan_rows(nan_s8, s.H, victims),
@@ -1497,6 +1570,71 @@ void bench_muse_tests(sycl::queue& q, int rounds) {
     }
 }
 
+#ifndef B70_MUSE_2T_FA2_ONLY
+void bench_gqa16_s8_tests(sycl::queue& q, int rounds) {
+    std::printf("== bench_gqa16_s8 (M=16 KV=2, cold-DRAM ABBA, %d rounds, 13 layers) ==\n", rounds);
+    Buffer<uint8_t> flush(q, kFlushBytes);
+    const Shape s{32, 2};
+    constexpr int M = 16;
+    Layers lv(q, kBenchLayers, 65536 + M + 64, s.KV);
+    Buffer<float> x(q, size_t(M) * s.H * kHd), out(q, size_t(M) * s.H * kHd);
+    std::vector<float> hx(size_t(M) * s.H * kHd);
+    for (size_t i = 0; i < hx.size(); ++i) hx[i] = normal(uint32_t(i)) * 0.5f;
+    x.put(hx);
+    for (int pos : {16384, 32768, 65536}) {
+        std::vector<mu::GqaXmxQ8Args> aq(kBenchLayers);
+        std::vector<mu::GqaXmxArgs> af(kBenchLayers);
+        int splits = 0, auto_splits = 0;
+        for (int l = 0; l < kBenchLayers; ++l) {
+            mu::GqaQ8Cache qc{lv.l[l].k->p, lv.l[l].ks->p, lv.l[l].v->p, lv.l[l].vs->p};
+            mu::GqaXmxQ8Args probe{};
+            if (!gqa_prepare_q8<false>(probe, x.p, qc, out.p, {{s.H, s.KV}, M, pos, 0, nullptr}, kScale, 0, 0))
+                throw std::runtime_error("bench_gqa16_s8 auto prepare refused");
+            auto_splits = probe.splits;
+            if (!gqa_prepare_q8<false>(aq[l], x.p, qc, out.p, {{s.H, s.KV}, M, pos, 0, nullptr}, kScale, 0, 31))
+                throw std::runtime_error("bench_gqa16_s8 s=31 prepare refused");
+            if (!gqa_prepare_f16<false>(af[l], x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p,
+                                        {{s.H, s.KV}, M, pos, 0, nullptr}, kScale, 0, aq[l].splits))
+                throw std::runtime_error("bench_gqa16_s8 f16 prepare refused");
+            splits = aq[l].splits;
+        }
+        std::printf("NOTE bench_gqa16_s8 pos=%d s=%d auto_s=%d\n", pos, splits, auto_splits);
+        // Verify bit-identity across every layer on the benchmark shape itself before timing.
+        {
+            const size_t n = size_t(M) * s.H * kHd;
+            bool all_ok = true;
+            for (int l = 0; l < kBenchLayers; ++l) {
+                auto run_layer = [&](bool v2) {
+                    q.memset(out.p, 0, n * sizeof(float)).wait_and_throw();
+                    auto a = aq[l];
+                    (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>(q, a, out.p, nullptr, mu::GqaGateQuant{}, v2);
+                    q.wait_and_throw();
+                    return out.get(n);
+                };
+                if (!memcmp_rows(run_layer(true), run_layer(false), s.H, all_rows(M))) all_ok = false;
+            }
+            check(all_ok, "bench_gqa16_s8 V2=1 vs V2=0 0-ULP (all 13 layers)");
+        }
+        std::vector<Arm> arms{
+            {"V2=0-w2p-s8", false, [&, aq](int l) mutable {
+                 auto a = aq[l];
+                 (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>(q, a, out.p, nullptr, mu::GqaGateQuant{}, false);
+             }},
+            {"V2=1-q8s8v2", false, [&, aq](int l) mutable {
+                 auto a = aq[l];
+                 (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>(q, a, out.p, nullptr, mu::GqaGateQuant{}, true);
+             }},
+            {"f16-xmx", true, [&, af](int l) mutable {
+                 auto a = af[l];
+                 (void)mu::submit_gqa16_xmx<16, 1, 2, 1, false>(q, a, out.p, nullptr, mu::GqaGateQuant{});
+             }},
+        };
+        bench_abba(q, flush, "gqa16-s8 M=16 pos=" + std::to_string(pos) + " s=" + std::to_string(splits),
+                   arms, rounds, size_t(pos + M) * s.KV * (2 * kHd + 16), size_t(pos + M) * s.KV * (4 * kHd));
+    }
+}
+#endif
+
 void bench_tests(sycl::queue& q, int rounds) {
     std::printf("== bench (cold-DRAM ABBA, 128 MiB flush before every sample, %d rounds) ==\n", rounds);
     Buffer<uint8_t> flush(q, kFlushBytes);
@@ -1610,11 +1748,13 @@ int main(int argc, char** argv) {
             const std::vector<std::string> avail = {
                 "refuse", "fa2", "fa2v2", "poison", "bench_muse", "bench",
 #ifndef B70_MUSE_2T_FA2_ONLY
-                "gqa", "q8_wide",
+                "gqa", "q8_wide", "bench_gqa16_s8",
 #endif
             };
             if (std::find(avail.begin(), avail.end(), o.only) == avail.end())
                 throw std::invalid_argument("unknown or uncompiled --only group: " + o.only);
+            if (!o.bench && o.only.rfind("bench", 0) == 0)
+                throw std::invalid_argument("--no-bench conflicts with --only " + o.only);
         }
         sycl::queue q(sycl::gpu_selector_v,
                       [](sycl::exception_list l) { for (auto& e : l) std::rethrow_exception(e); },
@@ -1639,6 +1779,9 @@ int main(int argc, char** argv) {
         }
         if (o.bench && o.runs("bench_muse")) bench_muse_tests(q, o.rounds);
         if (o.bench && o.runs("bench")) bench_tests(q, o.rounds);
+#ifndef B70_MUSE_2T_FA2_ONLY
+        if (o.bench && o.runs("bench_gqa16_s8")) bench_gqa16_s8_tests(q, o.rounds);
+#endif
         std::printf("SKIPS=%d\n", skips);
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());

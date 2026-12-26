@@ -24,6 +24,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -1281,8 +1283,155 @@ struct EsimdGqa16SplitKQ8S8 {
     }
 };
 
+// Wave 2U Track B1: EsimdGqa16SplitKQ8S8 on q8s8v2::tile<ROW, 0> (Wave 2T, bit for bit as q8s8::tile).
+// ROW = 16 uses the 16-byte scale row of n_kv_heads == 2 (and prefetches Ksc/Vsc on jobs 4 and 5); ROW = 0 is the general stride.
+template <int H_WG, int GRF, int AHEAD = 1, bool WIDE = false, int ROW = 0>
+struct EsimdGqa16SplitKQ8S8V2 {
+    static constexpr int BQ = kXmxRows, BK = kXmxKeys, HD = 128, DT = HD / 16;
+    static_assert((H_WG == 8 || H_WG == 16) && GRF == 128 && BQ == 8 && BK * 2 == q8s8::kKeys && (AHEAD == 0 || AHEAD == 1));
+    static_assert(ROW == 0 || ROW == 16);
+    GqaXmxQ8ArgsOf<WIDE> a;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<GRF>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        es::slm_init<H_WG * q8s8::kThreadSlm>();
+
+        const int rt = int(it.get_global_id(0)), sp = int(it.get_group(1)), qh = int(it.get_global_id(2));
+        const int m0 = rt * BQ, kvh = qh / kXmxRatio;
+        const uint32_t slm = uint32_t(it.get_local_id(2)) * q8s8::kThreadSlm;
+        if (m0 >= a.M) return;
+        if constexpr (ROW != 0) {
+            if (a.n_kv_heads != 2) return;                   // ROW == 16 scale stride requires n_kv_heads == 2
+        }
+
+        const unsigned q_pitch = unsigned(a.n_heads * HD) * unsigned(sizeof(float)) - 1u;
+        const uint32_t sc_row = ROW ? uint32_t(ROW) : uint32_t(a.n_kv_heads) * 8u;
+        const q8s8::Cache c{reinterpret_cast<const uint32_t*>(a.K + size_t(kvh) * HD), a.V + size_t(kvh) * HD, a.Ksc + size_t(kvh) * 4,
+                            a.Vsc + size_t(kvh) * 4, unsigned(a.n_kv_heads * HD) - 1u, sc_row, a.kv_pos + a.M - 1};
+        const int tiles = a.prefix + gqa16_tail_tiles<WIDE>(a.M), begin = sp * tiles / a.splits, end = (sp + 1) * tiles / a.splits;
+        const auto first_key = [&](int i) SYCL_ESIMD_FUNCTION { return i >= a.prefix ? a.kv_pos + (i - a.prefix) * BK : a.lo + i * BK; };
+        // Jobs 0..3 bring K/V to L1 (64 bytes of 32 keys each); for ROW == 16 jobs 4 and 5 bring Ksc/Vsc (512 bytes of 32 keys).
+        const auto fetch = [&](int i) SYCL_ESIMD_FUNCTION {
+            const int job = qh & (H_WG - 1);
+            if (i >= end || job > 5) return;
+            if (job > 3) {
+                if constexpr (ROW == 16) {
+                    const int fk = first_key(i);
+                    if (fk + 2 * BK > c.last) return;
+                    const auto* p = reinterpret_cast<const uint8_t*>(job == 4 ? c.k_sc : c.v_sc) + size_t(fk) * 16u;
+                    es::prefetch(reinterpret_cast<const uint32_t*>(p), es::simd<uint32_t, 8>(0u, 64u),
+                                 es::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>});
+                }
+                return;
+            }
+            const auto* base = (job & 2) ? reinterpret_cast<const uint32_t*>(c.v) : c.k;
+            esx::lsc_prefetch_2d<uint32_t, 16, 2 * BK, 1, esx::cache_hint::cached, esx::cache_hint::cached>(
+                base, c.pitch, unsigned(c.last), c.pitch, (job & 1) * 16, first_key(i));
+        };
+        if constexpr (AHEAD > 0) fetch(begin);
+        const q8s8::QSteps q_step = q8s8::store_q(a.Q + size_t(qh) * HD, q_pitch, unsigned(a.M) - 1u, m0, slm, a.scale * kLog2e);
+
+        es::simd<int32_t, BQ> lo;       // first key of each row
+        es::simd<uint32_t, BQ> tail;    // rows of the call that it sees
+        {
+            const es::simd<uint32_t, BQ> nibble(0u, 4u);
+            uint32_t nibbles;
+            if constexpr (WIDE) nibbles = uint32_t(((rt & 2) ? a.depth_hi : a.depth) >> ((rt & 1) * 32));
+            else nibbles = uint32_t(a.depth >> (rt * 32));
+            es::simd<uint32_t, BQ> d = es::simd<uint32_t, BQ>(nibbles) >> nibble;
+            d &= 15u;
+            if constexpr (WIDE) d += (rt & 2) ? a.deep : 0u;
+            lo = es::max<int32_t>(es::simd<int32_t, BQ>(es::simd<int32_t, BQ>(d) + a.window), es::simd<int32_t, BQ>(0));
+            if constexpr (WIDE) {
+                if ((rt & 2) == 0) {
+                    es::simd<uint64_t, 2> w;
+                    w[0] = (rt & 1) ? a.see2 : a.see0;
+                    w[1] = (rt & 1) ? a.see3 : a.see1;
+                    tail = w.template bit_cast_view<uint16_t>();
+                } else {
+                    es::simd<uint64_t, 4> w;
+                    w[0] = (rt & 1) ? a.wsee4 : a.wsee0;
+                    w[1] = (rt & 1) ? a.wsee5 : a.wsee1;
+                    w[2] = (rt & 1) ? a.wsee6 : a.wsee2;
+                    w[3] = (rt & 1) ? a.wsee7 : a.wsee3;
+                    tail = w.template bit_cast_view<uint32_t>();
+                }
+            } else {
+                es::simd<uint64_t, 2> w;
+                w[0] = rt ? a.see2 : a.see0;
+                w[1] = rt ? a.see3 : a.see1;
+                tail = w.template bit_cast_view<uint16_t>();
+            }
+        }
+
+        q8s8::Run run;
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt) run.acc[dt] = 0.0f;
+        run.top = q8s8::kNone, run.sum = 0.0f;
+
+        #pragma unroll 1
+        for (int i = begin; i < end;) {
+            const bool is_tail = i >= a.prefix;
+            const bool pair = i + 1 < end && (is_tail || i + 1 < a.prefix);
+            const int k0 = first_key(i);
+            es::simd<uint32_t, BQ> see;
+            if (is_tail) see = tail >> uint32_t((i - a.prefix) * BK);
+            else see = q8s8::keys_between(es::simd<int32_t, BQ>(lo - k0), es::simd<int32_t, BQ>(a.kv_pos - k0));
+            if (!pair) see &= 0xffffu;
+            i += pair ? 2 : 1;
+            if constexpr (AHEAD > 0) fetch(i);
+            q8s8v2::tile<ROW, 0>(run, q_step, slm, c, see, k0);
+        }
+
+        if (a.splits == 1) q8s8::normalize(run);
+        // GqaSplitKMergeKernel drops sum==NaN partitions (NaN > 0 is false): propagate visible NaN via top=+Inf, sum=1, acc=qNaN.
+        es::simd<float, BQ> top_out = run.top * kLn2;
+        es::simd<float, BQ> sum_out = run.sum;
+        if (a.splits > 1) {
+            const es::simd_mask<BQ> bad_sum = run.sum != run.sum;
+            if (bad_sum.any()) [[unlikely]] {
+                const float qnan = std::numeric_limits<float>::quiet_NaN();
+                top_out.merge(std::numeric_limits<float>::infinity(), bad_sum);
+                sum_out.merge(1.0f, bad_sum);
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r)
+                    if (bad_sum[r])
+                        #pragma unroll
+                        for (int dt = 0; dt < DT; ++dt) run.acc[dt].template select<16, 1>(r * 16) = qnan;
+            }
+        }
+        const unsigned o_pitch = unsigned(a.n_heads * HD) * unsigned(sizeof(float)) * unsigned(a.splits) - 1u;
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt)
+            esx::lsc_store_2d<float, 16, BQ>(a.out + size_t(qh * a.splits + sp) * HD, o_pitch, unsigned(a.M) - 1u, o_pitch, dt * 16, m0, run.acc[dt]);
+        if (a.splits > 1) {
+            es::simd<float, BQ * 2> v;
+            v.template select<BQ, 2>(0) = top_out;
+            v.template select<BQ, 2>(1) = sum_out;
+            const unsigned pitch = unsigned(a.n_heads * 2) * unsigned(sizeof(float)) * unsigned(a.splits) - 1u;
+            esx::lsc_store_2d<float, 2, BQ>(a.ms, pitch, unsigned(a.M) - 1u, pitch, (qh * a.splits + sp) * 2, m0, v);
+        }
+    }
+};
+
 // The kernel the graph runs, by test_muse_2k_q8_kv_xmx_gpu.cpp.
 inline constexpr int kGqa16Q8Grf = 128, kGqa16Q8Ahead = 1;
+
+// B70_MUSE_GQA16_Q8_S8_V2=0 rolls back to Wave 2P q8s8::tile. Default on.
+inline bool gqa16_q8_s8_v2_enabled() noexcept {
+    static const bool on = [] {
+        const char* const v = std::getenv("B70_MUSE_GQA16_Q8_S8_V2");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
 
 // True: the records in `gq` took the place of `out`, which was not written.
 template <int H_WG, int GRF, int AHEAD = 1, bool WIDE = false>
@@ -1307,9 +1456,10 @@ inline bool submit_gqa16_xmx_q8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float* o
     }
     return false;
 }
-// The same with the kernel of Wave 2P.
+// The same with the S8 kernels: Wave 2T V2 by default (v2=true), or Wave 2P when v2=false / B70_MUSE_GQA16_Q8_S8_V2=0.
 template <int H_WG, int GRF, int AHEAD = 1, bool WIDE = false>
-inline bool submit_gqa16_xmx_q8_s8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float* out, float* pre_scratch = nullptr, const GqaGateQuant& gq = {}) {
+inline bool submit_gqa16_xmx_q8_s8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float* out, float* pre_scratch = nullptr,
+                                   const GqaGateQuant& gq = {}, bool v2 = gqa16_q8_s8_v2_enabled()) {
     const size_t rows = size_t(a.M), heads = size_t(a.n_heads), parts = rows * heads * size_t(a.splits);
     a.out = out;
     a.ms = nullptr;
@@ -1317,8 +1467,15 @@ inline bool submit_gqa16_xmx_q8_s8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float
         a.out = pre_scratch ? pre_scratch : detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
         a.ms = a.out + parts * 128;
     }
-    prof_emit(q.parallel_for(sycl::nd_range<3>({(rows + kXmxRows - 1) / kXmxRows, size_t(a.splits), heads}, {1, 1, size_t(H_WG)}),
-                             EsimdGqa16SplitKQ8S8<H_WG, GRF, AHEAD, WIDE>{a}));
+    const sycl::nd_range<3> range({(rows + kXmxRows - 1) / kXmxRows, size_t(a.splits), heads}, {1, 1, size_t(H_WG)});
+    if (v2) {
+        if (a.n_kv_heads == 2)
+            prof_emit(q.parallel_for(range, EsimdGqa16SplitKQ8S8V2<H_WG, GRF, AHEAD, WIDE, 16>{a}));
+        else
+            prof_emit(q.parallel_for(range, EsimdGqa16SplitKQ8S8V2<H_WG, GRF, AHEAD, WIDE, 0>{a}));
+    } else {
+        prof_emit(q.parallel_for(range, EsimdGqa16SplitKQ8S8<H_WG, GRF, AHEAD, WIDE>{a}));
+    }
     if (a.splits > 1) {
         // The merge that gates and rounds knows 32 heads only.
         if (gq.rec && a.n_heads == kXmxHeads &&
@@ -1371,7 +1528,7 @@ template <bool WIDE, class Meta>
 }
 
 // False: nothing was submitted, take try_launch_muse_gqa16<true>. Above 16 rows there is no other path. gq and merged as above.
-// use_s8_dpas: the kernel of Wave 2P, else that of Wave 2K.
+// use_s8_dpas: the S8 kernel (V2 of Wave 2U by default, B70_MUSE_GQA16_Q8_S8_V2=0 for Wave 2P), else that of Wave 2K.
 template <bool WIDE, class Meta>
 [[nodiscard]] inline bool try_launch_gqa16_xmx_q8_as(sycl::queue& q, const float* Q, const GqaQ8Cache& c, float* out, int M, int kv_pos,
                                                      int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window, const Meta* meta,

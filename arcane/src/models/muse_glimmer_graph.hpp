@@ -16,6 +16,7 @@
 #include "model_sampling.hpp"
 #include "pinned_host_store.hpp"
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -426,6 +427,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     RuntimePromptLookup lookup_;
     int lookup_k_ = 0;
     bool uniform_q4k_ = false, uniform_prefill_ = false;
+    // Every target matrix but the embedding is Q4_K in the file. uniform_q4k_ is narrower: B70_MUSE_UNIFORM_Q4K=0 and irregular blocks clear it.
+    bool target_all_q4k_ = false;
     size_t vnni_matrices_ = 0;
 #ifndef B70_XE_LPG
     int bf16x2_max_k_ = 0;
@@ -458,6 +461,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool gqa16_xmx_q8_ = gqa16_xmx_ && muse::env_auto_switch("B70_MUSE_GQA16_XMX_Q8");
     // Wave-2P, 1 (default) | 0: those two multiply the int8 values themselves (s8 DPAS). 0 keeps the FP16 products of Wave-2K.
     const bool q8_kv_s8_dpas_ = env_flag("B70_MUSE_Q8_KV_S8_DPAS", true);
+    // A pure Q4_K target keeps the FP16 products, whatever its kernels are.
+    bool q8_kv_s8_on() const noexcept { return q8_kv_s8_dpas_ && !target_all_q4k_; }
     // Wave-2M, auto | 1 | 0. FA2_128_EXACT: prompt attention with FP16 K/V in Lossless, with the bits of the kernel it replaces, which
     // B70_FA_XMX=0 and B70_FA_XMX_EXT=0 turn off. DF2_FAST_DRAFT: in Lossless the drafter alone runs its Balanced kernels. The target
     // still checks every draft with the exact ones, so the tokens stay the same.
@@ -601,9 +606,10 @@ class MuseGlimmerGraph final : public ModelGraph {
 
     // Wave-2O, for targets whose head is in the tiles of muse::kq or muse::q8p (kq_xmx): one with a Q4_K head keeps its trees and its path.
     // B70_MUSE_DF2_HEAD_TOPK = 0 (default) | 1: a Q5_K / Q6_K head and the drafter's top 16 in one int8 launch without logits. Drafts only.
-    // Opt-in until paired with a frequency-ranked shortlist (Muse's o200k-style BPE prefix misses 9-13% of code/math/prose tokens >= 49152).
-    // B70_MUSE_DF2_HEAD_SHORTLIST = auto (49152) | 0 (all) | 16384 .. 202048: it scores the first rows of the vocabulary and the active
-    // context bands of 16 rows.
+    // B70_MUSE_DF2_HEAD_SHORTLIST = auto | 0 (all) | 16384 .. 202048: it scores that many rows and the active context bands of 16 rows.
+    // Wave-2U, B70_MUSE_DF2_HEAD_FREQ_FILE = unset (muse-vocab-freq.txt in share) | a file | none: the most frequent tokens first, one id a
+    // line. With it those rows are the most frequent ones, copied from the head (134 MiB of Q5_K at 30720, which auto then is), and hold
+    // 98 to 99.9% of code/math/prose tokens. Without it they are the first of the vocabulary (auto: 49152), which miss 4 to 11%.
     const bool df2_head_topk_env_ = env_flag("B70_MUSE_DF2_HEAD_TOPK", false);
     int df2_shortlist_ = 0;   // parsed only once head_topk is eligible (never breaks Q4_K / disabled configs)
     // B70_MUSE_DDTREE_FILL = 0 (default) | 1: a wide tree uses all its rows, unless B70_MUSE_DDTREE_CUT is set.
@@ -624,6 +630,12 @@ class MuseGlimmerGraph final : public ModelGraph {
     int df2_base_bands_ = 0;                  // 0: no launch that reads bands
     std::vector<uint16_t> df2_extra_bands_;   // each once, in the order they came. Never reallocated: a launch may be reading it
     std::vector<uint8_t> df2_band_seen_;
+    // Wave-2U, all empty without a permuted shortlist. Row i of df2_short_head_ is row df2_base_tok_ids_[i] of head_, in the same tiles.
+    uint8_t* df2_short_head_ = nullptr;       // both belong to devs_[0]
+    uint32_t* df2_base_tok_ids_ = nullptr;
+    std::vector<uint8_t> tok_in_base_;        // [vocab]
+    std::vector<uint16_t> band_base_mask_;    // [vocab / 16], bit r: token band * 16 + r is in the base
+    std::vector<uint16_t> df2_extra_skip_;    // the masks of df2_extra_bands_, under the same rules
     // The committed tokens, for find_ngram_graft(). history_ belongs to the prompt lookup, which never runs beside an assistant.
     static constexpr size_t kDraftHist = 8192;
     std::vector<int32_t> draft_hist_;         // the last kDraftHist of them count, and up to as many again wait for the next trim
@@ -631,10 +643,12 @@ class MuseGlimmerGraph final : public ModelGraph {
     void record_df2_token(int32_t tok) {
         if (tok < 0 || tok >= cfg_.vocab_size) return;   // a picture
         const size_t band = size_t(tok) / 16;
-        if (band >= df2_band_seen_.size() || band < size_t(df2_base_bands_) || df2_band_seen_[band] ||
+        const bool in_base = df2_short_head_ ? tok_in_base_[size_t(tok)] != 0 : band < size_t(df2_base_bands_);
+        if (in_base || band >= df2_band_seen_.size() || df2_band_seen_[band] ||
             df2_extra_bands_.size() >= size_t(muse::kq::kDf2HeadMaxExtraBands)) return;
         df2_band_seen_[band] = 1;
         df2_extra_bands_.push_back(uint16_t(band));
+        if (df2_short_head_) df2_extra_skip_.push_back(band_base_mask_[band]);
     }
     void record_df2_tokens(const int32_t* toks, size_t count) {
         for (size_t i = 0; i < count; ++i) record_df2_token(toks[i]);
@@ -642,9 +656,10 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Only between launches. df2_band_seen_ stays empty, and nothing is recorded, where every band is scored or none.
     void reset_df2_bands() {
         df2_extra_bands_.clear();
+        df2_extra_skip_.clear();
         std::fill(df2_band_seen_.begin(), df2_band_seen_.end(), uint8_t(0));
-        record_df2_token(200000);   // the special tokens, end of turn among them
-        record_df2_token(200016);
+        for (int32_t tok = 200000; tok < 200032; ++tok)   // all special tokens, end of turn among them
+            record_df2_token(tok);
     }
     void init_df2_bands() {
         const int bands = cfg_.vocab_size / 16;
@@ -652,8 +667,96 @@ class MuseGlimmerGraph final : public ModelGraph {
         if (df2_base_bands_ < bands) {
             df2_band_seen_.resize(size_t(bands));
             df2_extra_bands_.reserve(size_t(muse::kq::kDf2HeadMaxExtraBands));
+            if (df2_short_head_) df2_extra_skip_.reserve(size_t(muse::kq::kDf2HeadMaxExtraBands));
         }
         reset_df2_bands();
+    }
+
+    // The ranking for df2_shortlist_, or "": `why` says what is missing.
+    static std::string find_df2_freq_file(std::string& why) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const char* const s = std::getenv("B70_MUSE_DF2_HEAD_FREQ_FILE");
+        const std::string wanted = s ? s : "";
+        std::string lower = wanted;
+        for (char& c : lower) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (lower == "none") return why = "B70_MUSE_DF2_HEAD_FREQ_FILE=none", "";
+        if (!wanted.empty()) {
+            if (fs::is_regular_file(wanted, ec)) return wanted;
+            return why = "cannot read " + wanted, "";
+        }
+        std::vector<fs::path> at;
+#if defined(__linux__)
+        if (const fs::path exe = fs::read_symlink("/proc/self/exe", ec); !ec && exe.has_parent_path()) {
+            at.push_back(exe.parent_path() / "../share/muse-vocab-freq.txt");
+            at.push_back(exe.parent_path() / "../../arcane/share/muse-vocab-freq.txt");
+        }
+#endif
+        at.push_back("arcane/share/muse-vocab-freq.txt");
+        for (const auto& p : at)
+            if (fs::is_regular_file(p, ec)) return p.lexically_normal().string();
+        return why = "no muse-vocab-freq.txt", "";
+    }
+    // Copies the most frequent rows of the head. False: `why` says why not, nothing was allocated and the shortlist stays the first rows.
+    // budget: device bytes no later allocation counts on.
+    bool init_df2_short_head(bool auto_rows, size_t budget, std::string& why) {
+        const std::string path = find_df2_freq_file(why);
+        if (path.empty()) return false;
+        if ((head_.type != GGML_Q5_K && head_.type != GGML_Q6_K) || head_.N != cfg_.vocab_size || head_.K != cfg_.n_embd)
+            return why = "the head is not a whole Q5_K / Q6_K matrix", false;
+        const int rows = (auto_rows ? 30720 : df2_shortlist_) / 64 * 64;
+        muse::kq::Df2BaseTokens base;
+        {
+            std::ifstream in(path);
+            if (!in) return why = "cannot open " + path, false;
+            if (!muse::kq::read_df2_base_tokens(in, cfg_.vocab_size, rows, base))
+                return why = "no token ids in " + path, false;
+        }
+        auto& d = devs_[0];
+        const size_t bytes = muse::kq::weight_bytes(head_.type, rows, head_.K), id_bytes = base.ids.size() * sizeof(uint32_t);
+        if (bytes + id_bytes > budget)
+            return why = "needs " + std::to_string((bytes + id_bytes) >> 20) + " MiB, " + std::to_string(budget >> 20) + " MiB left", false;
+        const size_t mark = d.allocs.size(), used = d.total_vram_bytes;
+        auto rollback = [&]() {
+            bool wait_ok = true;
+            try { d.q.wait(); } catch (...) { wait_ok = false; }
+            if (wait_ok) {
+                while (d.allocs.size() > mark) {
+                    sycl::free(d.allocs.back(), d.ctx);
+                    d.allocs.pop_back();
+                }
+                d.total_vram_bytes = used;
+            }
+        };
+        try {
+            auto* const ids = d.alloc_dev<uint32_t>(base.ids.size());
+            auto* const w = d.alloc_dev<uint8_t>(bytes);
+            d.q.memcpy(ids, base.ids.data(), id_bytes);
+            const bool ok = muse::kq::gather_rows(d.q, head_.type, head_.ptr, head_.N, head_.K, ids, rows, w);
+            d.q.wait_and_throw();   // before base.ids goes
+            if (!ok) {
+                rollback();
+                return why = "rows refused", false;
+            }
+            tok_in_base_ = std::move(base.in_base);
+            band_base_mask_ = std::move(base.band_mask);
+            df2_short_head_ = w;
+            df2_base_tok_ids_ = ids;
+        } catch (const sycl::exception& e) {
+            if (e.code() != sycl::errc::memory_allocation) {
+                rollback();
+                throw;
+            }
+            rollback();
+            return why = e.what(), false;
+        } catch (const std::bad_alloc& e) {
+            rollback();
+            return why = e.what(), false;
+        }
+        df2_shortlist_ = rows;
+        std::fprintf(stderr, "[Muse] df2_head_topk shortlist: permuted by %s, base_rows=%d (%d from the file, %d padded), +%zu bytes (%.1f MiB) VRAM\n",
+                     path.c_str(), rows, base.from_file, rows - base.from_file, bytes + id_bytes, double(bytes + id_bytes) / double(1u << 20));
+        return true;
     }
     // Tokens that are in the K/V now: prompt chunks, restored prompts and accepted drafts.
     void record_draft_context(const int32_t* toks, size_t count) {
@@ -1471,7 +1574,9 @@ class MuseGlimmerGraph final : public ModelGraph {
             picks_pinned_ = muse::alloc_pinned_readback<int32_t>(d, scored);
         }
         d.q.wait_and_throw();
-        return all_q4k && q4k_matrices > 0 && bad == 0;
+        all_q4k = all_q4k && q4k_matrices > 0;
+        target_all_q4k_ &= all_q4k;
+        return all_q4k && bad == 0;
     }
 
 public:
@@ -1580,7 +1685,7 @@ public:
             }
 #endif
             const double t_target0 = b70::now_s();
-            uniform_q4k_ = true;
+            uniform_q4k_ = target_all_q4k_ = true;
             for (int r = 0; r < tp_; ++r)
                 uniform_q4k_ &= load_rank(file, r, stage, spare[r], fast_arr[size_t(r)], &q8p_s, &repack_s);
             target_wall_s = b70::now_s() - t_target0;
@@ -1681,7 +1786,7 @@ public:
         const bool xmx = quality_.xmx && tp_ == 1;
         std::fprintf(stderr, "[Muse] attention: K/V %s, FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off), Q8 K/V s8 DPAS %s\n",
                      kv.c_str(), on_kv(fa2_128_, fa2_128_q8_), gqa16_decode_ ? "on" : "off", on_kv(xmx && gqa16_xmx_, xmx && gqa16_xmx_q8_),
-                     q8_kv_s8_dpas_ && has_q8 && (fa2_128_q8_ || (xmx && gqa16_xmx_q8_)) ? "on" : "off");
+                     q8_kv_s8_on() && has_q8 && (fa2_128_q8_ || (xmx && gqa16_xmx_q8_)) ? "on" : "off");
         std::fprintf(stderr, "[Muse] FA2-128 exact prompt (0-ULP, FP16 K/V, M>=32): %s\n",
                      !fa2_128_exact_ ? "off" : quality_.q8_kv ? (hybrid_kv_ && !fa2_128_ ? "on (swa)" : "on (swa fallback)") : fa2_128_ ? "on (lossless; fallback if fast declines)" : "on (every mode)");
         if (wide_rows_) {   // every matrix on the int8 kernels, or none of it
@@ -1781,11 +1886,20 @@ public:
             // The drafter reads the target's head. Its own launch_gemm cannot, once the head is in tiles.
             if (head_.kq_xmx && !assistant_->split())
                 assistant_->set_kq_head([this](const float* src, float* dst, int rows) { project(devs_[0].q, head_, src, dst, rows); });
-            const bool head_topk_env = df2_head_topk_env_ && kq_int8_on() && head_.kq_xmx && head_.type != GGML_Q8_0_P && !assistant_->split();
+            const bool head_topk_env = df2_head_topk_env_ && kq_int8_on() && kq_min_m_ <= 15 &&
+                                       head_.kq_xmx && head_.type != GGML_Q8_0_P && !assistant_->split();
             if (head_topk_env) df2_shortlist_ = muse::df2::parse_df2_shortlist(std::getenv("B70_MUSE_DF2_HEAD_SHORTLIST"));
             // SHORTLIST=0 routes full-vocab through the faster kq_head_ + df2_topk baseline.
             const bool head_topk = head_topk_env && df2_shortlist_ > 0;
             if (head_topk) {
+                if (df2_shortlist_ < cfg_.vocab_size) {
+                    std::string rows = std::getenv("B70_MUSE_DF2_HEAD_SHORTLIST") ? std::getenv("B70_MUSE_DF2_HEAD_SHORTLIST") : "", why;
+                    for (char& c : rows) c = char(std::tolower(static_cast<unsigned char>(c)));
+                    // What preflight() left after the assistant that was loaded.
+                    if (!init_df2_short_head(rows.empty() || rows == "auto", rank0_budget - std::min(rank0_budget, full_draft), why))
+                        std::fprintf(stderr, "[Muse] df2_head_topk shortlist: contiguous prefix, base_rows=%d, +0 bytes VRAM (%s)\n",
+                                     df2_shortlist_ / 64 * 64, why.c_str());
+                }
                 init_df2_bands();
                 assistant_->set_kq_head_topk([this](const float* norm, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows) {
                     return kq_head_topk(norm, logits, logits_cap, cand, counts, rows);
@@ -2598,6 +2712,11 @@ private:
         args.base_bands = df2_base_bands_;
         args.extra_bands_host = df2_extra_bands_.data();
         args.num_extra = int(df2_extra_bands_.size());
+        if (df2_short_head_) {
+            args.base_w = df2_short_head_;
+            args.base_tok_ids = df2_base_tok_ids_;
+            args.extra_skip_host = df2_extra_skip_.data();
+        }
         if (!muse::kq::try_df2_head_topk(queue, args)) return false;
         // prefill_packed holds rounded rows now. An empty use.int8 would say that the last BF16 planes are still there, so set the mark,
         // and forget x: a.norm soon holds other values, and nobody reads these rows again.
@@ -2936,7 +3055,7 @@ private:
                     bool launched;
                     if constexpr (Q8) {
                         const muse::GqaQ8Cache kv{w.k_q8, w.k_sc, w.v_q8, w.v_sc};
-                        const bool use_s8 = q8_kv_s8_dpas_ && !uniform_q4k_;
+                        const bool use_s8 = q8_kv_s8_on();
                         launched = wide ? muse::try_launch_muse_gqa16_xmx_q8_wide(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                                   scale, w.plan.window, wide, gq, &gated_records, use_s8)
                                         : muse::try_launch_muse_gqa16_xmx_q8(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
@@ -2971,7 +3090,7 @@ private:
             if constexpr (Q8) {
                 if (muse::fa2_128_q8_policy_enabled(fa2_128_q8_, lossless, true, verify_mode_on())) {
                     const muse::Fa2Q8Args fa{a.q, w.k_q8, w.v_q8, w.k_sc, w.v_sc, attn, M, kv_pos, h.h_local, h.kv_local, w.plan.window, scale};
-                    if (q8_kv_s8_dpas_ && !uniform_q4k_ ? muse::try_launch_fa2_128_q8_s8(queue, fa, D) : muse::try_launch_fa2_128_q8(queue, fa, D)) return;
+                    if (q8_kv_s8_on() ? muse::try_launch_fa2_128_q8_s8(queue, fa, D) : muse::try_launch_fa2_128_q8(queue, fa, D)) return;
                 }
             } else {
                 if (muse::fa2_128_policy_enabled(fa2_128_, lossless, false, verify_mode_on()) &&
