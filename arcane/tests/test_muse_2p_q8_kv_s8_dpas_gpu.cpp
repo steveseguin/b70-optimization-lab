@@ -10,12 +10,14 @@
 //   refuse  host and device refusals (head_dim, out-of-order queue, misaligned pointers, bad geometry)
 //   fa2     FA2-128 Q8 S8 vs FP64 reference (dequantized Q8 KV + FP32 Q) and Wave-2K try_launch_fa2_128_q8
 //   gqa     GQA16 Split-K Q8 S8 (WIDE=false M=1,4,7,16; WIDE=true M=17,24,32) vs reference, linear and tree see-masks
+//   q8_wide Wide Q8 KV (WIDE=true, M=32) on use_s8=true (S8) and use_s8=false (Wave-2K fallback) vs FP64 reference,
+//           normal and poison patterns: 0-ULP blind-row invariance and splits > 1 NaN propagation through merge
 //   poison  0-ULP causal invariance: +Inf, -Inf, NaN, 60000.0f scales and extreme int8 keys beyond causal limit;
 //           every row that cannot see a poisoned key must memcmp == 0 with the clean S8 run
 //   bench   cold-DRAM ABBA (128 MiB flush before every sample, 5 rounds): median & min us, effective GB/s,
 //           speedup vs Wave-2K Q8 and ratio vs FP16
 //
-// Flags: [--no-bench] [--rounds N] [--only refuse|fa2|gqa|poison|bench].
+// Flags: [--no-bench] [--rounds N] [--only refuse|fa2|gqa|q8_wide|poison|bench].
 // Last line: GPU_MUSE_2P_Q8KV PASS checks=N failures=0 (or FAIL, exit 1).
 
 #define B70_MUSE_KQ_NO_EXACT 1
@@ -969,6 +971,252 @@ void gqa_poison_tests(Rig& r) {
     }
 }
 
+// ---- q8_wide: M=32 WIDE=true, use_s8=true and use_s8=false (Wave-2K fallback), normal + poison -----------------------
+bool all_nan_rows(const std::vector<float>& v, int H, const std::vector<int>& rows) {
+    if (v.empty() || v.size() % size_t(H * kHd) != 0) return false;
+    const size_t nrows = v.size() / size_t(H * kHd);
+    for (int m : rows) {
+        if (m < 0 || size_t(m) >= nrows) return false;
+        for (int i = 0; i < H * kHd; ++i)
+            if (!std::isnan(v[size_t(m) * H * kHd + i])) return false;
+    }
+    return true;
+}
+
+bool all_finite_rows(const std::vector<float>& v, int H, const std::vector<int>& rows) {
+    if (v.empty() || v.size() % size_t(H * kHd) != 0) return false;
+    const size_t nrows = v.size() / size_t(H * kHd);
+    for (int m : rows) {
+        if (m < 0 || size_t(m) >= nrows) return false;
+        for (int i = 0; i < H * kHd; ++i)
+            if (!std::isfinite(v[size_t(m) * H * kHd + i])) return false;
+    }
+    return true;
+}
+
+std::vector<float> run_q8_wide_direct(Rig& r, const mu::GqaXmxQ8WideArgs& a, const Case& c, bool use_s8) {
+    r.prefill_out(r.out);
+    const auto meta = c.plan ? mu::tree_wide_meta(*c.plan) : mu::TreeWideMeta{};
+    const mu::GqaQ8Cache kv{r.k.p, r.ks.p, r.v.p, r.vs.p};
+    const bool ok = mu::try_launch_muse_gqa16_xmx_q8_wide(r.q, a.Q, kv, r.out.p, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa,
+                                                         c.plan ? &meta : nullptr, mu::GqaGateQuant{}, nullptr, use_s8);
+    auto res = r.finish(r.out, size_t(c.M) * c.s.H * kHd);
+    return ok ? res : std::vector<float>();
+}
+
+void q8_wide_tests(Rig& r) {
+    std::printf("== q8_wide (M=32 WIDE=true, use_s8=true S8 and use_s8=false Wave-2K fallback) ==\n");
+    constexpr int M = 32;
+    const Shape s{32, 2};
+    const std::vector<int> splits_list{0, 1, 4, 8, 16};
+
+    // 1. Normal patterns: linear, trees, custom see-masks, SWA, profiles, splits 1 and > 1, and direct wrapper use_s8 flag.
+    struct QWCase {
+        int pos, swa;
+        Profile p;
+        int seed;
+        bool custom_see;
+    };
+    const std::vector<QWCase> normal_cases = {
+        {0, 0, kNormal, 0, false},
+        {37, 0, kNormal, 0, false},
+        {511, 0, kNegativeScale, 0, false},
+        {4095, 0, kNormal, 0, false},
+        {16384, 0, kNormal, 0, false},
+        {2048, 2048, kNormal, 0, false},
+        {3000, 19, kNormal, 0, false},
+        {1234, 0, kBigScale, 0, false},
+        {777, 0, kZeroKeys, 0, false},
+        {1024, 0, kNormal, 7, true},
+    };
+    for (const auto& nc : normal_cases) {
+        const Case c{s, M, nc.pos, nc.swa, nullptr};
+        const int rows_alloc = c.pos + c.M + 256;
+        const HostCache hc = make_cache(nc.p, rows_alloc, s.KV);
+        const auto qs = make_queries(M, c.pos, s.H, hc.q_mul);
+        r.upload(hc, qs);
+        mu::GqaXmxQ8WideArgs probe{};
+        if (!gqa_prepare_q8<true>(probe, r.x.p, r.gqa_cache(), r.out.p, c, kScale, c.swa, 0)) {
+            check(false, "q8_wide normal prepare refused " + c.name());
+            continue;
+        }
+        const int tiles = probe.prefix + mu::gqa16_tail_tiles<true>(M);
+        const int max_splits = std::min(tiles, mu::gqa16_max_splits(M, s.H));
+        for (int req_splits : splits_list) {
+            if (req_splits > max_splits) continue;
+            mu::GqaXmxQ8WideArgs a{};
+            if (!gqa_prepare_q8<true>(a, r.x.p, r.gqa_cache(), r.out.p, c, kScale, c.swa, req_splits)) {
+                check(false, "q8_wide prepare refused splits=" + std::to_string(req_splits));
+                continue;
+            }
+            if (nc.custom_see) {
+                for (int m = 0; m < M; ++m)
+                    for (int j = 0; j < M; ++j)
+                        if (mix(uint32_t(nc.seed * 10007 + m * 131 + j)) % 3u == 0) set_gqa_tail_bit(a, m, j, false);
+            }
+            const std::string at = std::string("q8_wide ") + kProfileName[nc.p] + " " + c.name() +
+                                   (nc.custom_see ? " custom-see" : "") + " s=" + std::to_string(a.splits);
+            const auto got_s8 = r.gqa_s8<true>(a);
+            const auto got_w2k = r.gqa_w2k<true>(a);
+            std::vector<std::vector<int>> vis(M);
+            int max_vis = 0;
+            for (int m = 0; m < M; ++m) {
+                vis[m] = gqa_visible<true>(c, a, m);
+                max_vis = std::max(max_vis, int(vis[m].size()));
+            }
+            const auto ridx = pick_rows(M, max_vis);
+            const auto want = reference_rows(s.H, s.KV, qs, hc, vis, ridx, a.scale);
+            const Cmp e_s8 = compare_rows(got_s8, want, s.H, ridx);
+            const Cmp e_w2k = compare_rows(got_w2k, want, s.H, ridx);
+            check(e_s8.finite && e_s8.rel < kRelCap,
+                  at + " use_s8=true vs FP64 relL2=" + std::to_string(e_s8.rel));
+            check(e_w2k.finite && e_w2k.rel < kRelCap,
+                  at + " use_s8=false vs FP64 relL2=" + std::to_string(e_w2k.rel));
+            std::printf("NUM q8_wide %-42s s=%-2d s8_rel=%.4e w2k_rel=%.4e s8_vs_w2k=%.4e\n", at.c_str(), a.splits,
+                        e_s8.rel, e_w2k.rel, compare_vec(got_s8, got_w2k).rel);
+            std::fflush(stdout);
+        }
+        // Public dispatch wrapper with force_splits=0 (auto): use_s8=true and use_s8=false both launch M=32 wide.
+        const auto auto_a = [&]() {
+            mu::GqaXmxQ8WideArgs a{};
+            gqa_prepare_q8<true>(a, r.x.p, r.gqa_cache(), r.out.p, c, kScale, c.swa, 0);
+            return a;
+        }();
+        for (int use_s8 = 0; use_s8 <= 1; ++use_s8) {
+            const auto direct = run_q8_wide_direct(r, auto_a, c, use_s8 != 0);
+            const auto sub = use_s8 ? r.gqa_s8<true>(auto_a) : r.gqa_w2k<true>(auto_a);
+            check(!direct.empty() && memcmp_rows(direct, sub, s.H, all_rows(M)),
+                  "q8_wide try_launch_muse_gqa16_xmx_q8_wide use_s8=" + std::to_string(use_s8) + " matches submit");
+        }
+    }
+    const auto trees = make_trees(M, 5);
+    for (size_t ti = 0; ti < trees.size(); ++ti) {
+        for (int swa : {0, 2048}) {
+            const Case c{s, M, 4095 + int(ti), swa, &trees[ti]};
+            const HostCache hc = make_cache(kNormal, c.pos + c.M + 256, s.KV);
+            const auto qs = make_queries(M, c.pos, s.H, hc.q_mul);
+            r.upload(hc, qs);
+            for (int req_splits : {0, 1, 4, 8}) {
+                mu::GqaXmxQ8WideArgs a{};
+                if (!gqa_prepare_q8<true>(a, r.x.p, r.gqa_cache(), r.out.p, c, kScale, c.swa, req_splits)) continue;
+                std::vector<std::vector<int>> vis(M);
+                for (int m = 0; m < M; ++m) vis[m] = gqa_visible<true>(c, a, m);
+                const auto ridx = all_rows(M);
+                const auto want = reference_rows(s.H, s.KV, qs, hc, vis, ridx, a.scale);
+                const auto got_s8 = r.gqa_s8<true>(a);
+                const auto got_w2k = r.gqa_w2k<true>(a);
+                const Cmp e_s8 = compare_rows(got_s8, want, s.H, ridx);
+                const Cmp e_w2k = compare_rows(got_w2k, want, s.H, ridx);
+                check(e_s8.finite && e_s8.rel < kRelCap, "q8_wide tree S8 " + c.name());
+                check(e_w2k.finite && e_w2k.rel < kRelCap, "q8_wide tree W2K " + c.name());
+            }
+        }
+    }
+
+    // 2. Poison patterns: 0-ULP blind-row invariance on both S8 and Wave-2K, and splits > 1 NaN propagation on victims.
+    const char* const pname[6] = {"+Inf", "-Inf", "NaN", "60000", "-0.5", "-60000"};
+    struct QWPoisonShape {
+        int pos, swa, splits;
+        const mu::df2::DdTreePlan* plan;
+    };
+    std::vector<QWPoisonShape> pshapes;
+    for (int splits : {1, 4, 8}) {
+        pshapes.push_back({2048, 0, splits, nullptr});
+        pshapes.push_back({3000, 19, splits, nullptr});
+        pshapes.push_back({4096, 0, splits, &trees[1]});
+        pshapes.push_back({4096, 2048, splits, &trees[0]});
+    }
+    for (const auto& ps : pshapes) {
+        const Case c{s, M, ps.pos, ps.swa, ps.plan};
+        const HostCache hc = make_cache(kNormal, c.pos + c.M + 256, s.KV);
+        const auto qs = make_queries(M, c.pos, s.H, hc.q_mul);
+        r.upload(hc, qs);
+        mu::GqaXmxQ8WideArgs probe{};
+        if (!gqa_prepare_q8<true>(probe, r.x.p, r.gqa_cache(), r.out.p, c, kScale, c.swa, 0)) {
+            skip("q8_wide poison probe refused " + c.name());
+            continue;
+        }
+        const int ptiles = probe.prefix + mu::gqa16_tail_tiles<true>(M);
+        const int pmax_splits = std::min(ptiles, mu::gqa16_max_splits(M, s.H));
+        if (ps.splits > pmax_splits) continue;
+        mu::GqaXmxQ8WideArgs a{};
+        if (!gqa_prepare_q8<true>(a, r.x.p, r.gqa_cache(), r.out.p, c, kScale, c.swa, ps.splits)) {
+            skip("q8_wide poison prepare refused splits=" + std::to_string(ps.splits));
+            continue;
+        }
+        const std::vector<float> clean_s8 = r.gqa_s8<true>(a);
+        const std::vector<float> clean_w2k = r.gqa_w2k<true>(a);
+        check(all_finite(clean_s8) && all_finite(clean_w2k), "q8_wide poison clean finite " + c.name());
+        std::vector<std::vector<int>> vis(M);
+        for (int m = 0; m < M; ++m) vis[m] = gqa_visible<true>(c, a, m);
+
+        std::vector<std::vector<int>> sets;
+        sets.push_back({c.pos + c.M - 1});   // last tail slot: linear blind rows 0..M-2
+        sets.push_back({c.pos + M / 2});     // middle tail slot
+        sets.push_back({0});                 // key 0: outside SWA window when swa > 0
+        std::vector<int> extra_tail;
+        for (int t = c.pos + c.M; t < c.pos + c.M + 64; ++t) extra_tail.push_back(t);
+        sets.push_back(extra_tail);          // beyond last_key: blind to every row
+
+        for (size_t si = 0; si < sets.size(); ++si) {
+            std::vector<int> blind;
+            for (int m = 0; m < M; ++m) {
+                bool sees = false;
+                for (int t : sets[si])
+                    if (std::binary_search(vis[m].begin(), vis[m].end(), t)) { sees = true; break; }
+                if (!sees) blind.push_back(m);
+            }
+            if (blind.empty()) continue;
+            if (si == 3) check(int(blind.size()) == M, "q8_wide extra-tail poison blinds all 32 rows");
+            for (int pat = 0; pat < 6; ++pat) {
+                std::vector<half> mks, mvs;
+                std::vector<int8_t> mk, mv;
+                poison_slice(hc, s.KV, sets[si], pat, mks, mvs, mk, mv);
+                r.upload_scales_kv(mk, mv, mks, mvs);
+                const std::string at = "q8_wide 0-ULP " + c.name() + " s=" + std::to_string(a.splits) +
+                                       " set=" + std::to_string(si) + " poison=" + pname[pat] +
+                                       " blind=" + std::to_string(blind.size()) + "/" + std::to_string(M);
+                const auto got_s8 = r.gqa_s8<true>(a);
+                check(memcmp_rows(got_s8, clean_s8, s.H, blind), at + " use_s8=true blind memcmp==0");
+                // Wave-2K switches the whole tile to FP32 k_cold/v_cold on poison (matches Wave-2P poison group).
+                const auto got_w2k = r.gqa_w2k<true>(a);
+                check(all_finite_rows(got_w2k, s.H, blind), at + " use_s8=false blind finite");
+                r.upload(hc, qs);
+            }
+        }
+
+        // Explicit splits > 1 NaN propagation through merge on poisoned keys that visible rows DO read:
+        // poison slot 0 of the tail (seen by every linear row and most tree rows) and assert victims become all-NaN
+        // rather than having their NaN split silently dropped by GqaSplitKMergeKernel.
+        if (a.splits > 1) {
+            const std::vector<int> pkeys{c.pos, c.pos + 3};
+            std::vector<int> victims, blind;
+            for (int m = 0; m < M; ++m) {
+                bool sees = false;
+                for (int t : pkeys)
+                    if (std::binary_search(vis[m].begin(), vis[m].end(), t)) { sees = true; break; }
+                (sees ? victims : blind).push_back(m);
+            }
+            check(!victims.empty(), "q8_wide NaN-propagation has victim rows s=" + std::to_string(a.splits));
+            std::vector<half> mks, mvs;
+            std::vector<int8_t> mk, mv;
+            poison_slice(hc, s.KV, pkeys, 2 /*NaN*/, mks, mvs, mk, mv);
+            r.upload_scales_kv(mk, mv, mks, mvs);
+            const auto nan_s8 = r.gqa_s8<true>(a);
+            const auto nan_w2k = r.gqa_w2k<true>(a);
+            check(all_nan_rows(nan_w2k, s.H, victims),
+                  "q8_wide splits>1 use_s8=false (Wave-2K fallback) victim rows all NaN s=" + std::to_string(a.splits));
+            check(all_nan_rows(nan_s8, s.H, victims),
+                  "q8_wide splits>1 use_s8=true (S8) victim rows all NaN s=" + std::to_string(a.splits));
+            if (!blind.empty()) {
+                check(all_finite_rows(nan_w2k, s.H, blind), "q8_wide NaN-propagation blind W2K finite");
+                check(memcmp_rows(nan_s8, clean_s8, s.H, blind), "q8_wide NaN-propagation blind S8 memcmp==0");
+            }
+            r.upload(hc, qs);
+        }
+    }
+}
+
 // ---- cold-DRAM ABBA benchmark --------------------------------------------------------------------------------------
 struct LayerBufs {
     std::unique_ptr<Buffer<int8_t>> k, v;
@@ -1185,6 +1433,7 @@ int main(int argc, char** argv) {
         if (o.runs("refuse")) refuse_tests(q, r);
         if (o.runs("fa2")) fa2_tests(r);
         if (o.runs("gqa")) gqa_tests(r);
+        if (o.runs("q8_wide")) q8_wide_tests(r);
         if (o.runs("poison")) {
             fa2_poison_tests(r);
             gqa_poison_tests(r);

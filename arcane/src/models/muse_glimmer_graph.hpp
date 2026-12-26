@@ -484,6 +484,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Wave-2N, B70_MUSE_BAL_M16 = 1 (default) | 0: a target with Q5_K, Q6_K or Q8_0 projections drafts 15 deep in Balanced, as in Speed: on
     // UD-Q5_K_XL a step of 16 rows takes 47.4 ms and one of 8 rows 46.7. 0, --spec, B70_MUSE_DEPTH_ADAPT and B70_MUSE_BAL_SPEC keep theirs.
     const bool bal_m16_env_ = env_flag("B70_MUSE_BAL_M16", true);
+    // Wave-2S, opt-in B70_MUSE_LL_ADAPT = 1 (default 0): 0-ULP Lossless adaptive depth 3..7 with DDTree on a kq/q8p target.
+    [[maybe_unused]] const bool ll_adapt_env_ = env_flag("B70_MUSE_LL_ADAPT", false);
     bool has_kq_or_q8p_target_ = false;   // from the file: the first apply_spec_policy() runs before the weights are loaded
     bool bal_m16_logged_ = false;         // the override is on, and the log says so
     // Wave-2E, B70_MUSE_KQ_FUSE_QUANT = 1 (default) | 0: POST_NORM_QUANT, ATTN_GATE_QUANT and MERGE_GATE_QUANT also for the int8
@@ -571,18 +573,23 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool ddtree_nodes_explicit_ = ddtree_nodes_override_ > 0;
     int ddtree_nodes_cfg_ = 0;
     // Wave-1I, B70_MUSE_WIDE_TREE = 0 (default) | 1 | 25 .. 32: verify trees of that many rows, 1 for 32, instead of at most 16.
-    // Only greedy steps of Balanced and Speed on one card with FP16 K/V. The BF16 kernels stop at 16 rows, so every matrix must
-    // run on the int8 ones.
+    // Balanced and Speed on one card with FP16 K/V, or with Q8 K/V on a kq/q8p target when B70_MUSE_WIDE_Q8_KV is on. The BF16 kernels
+    // stop at 16 rows, so every matrix must run on the int8 ones. B70_MUSE_WIDE_SAMPLED (default auto/on) also allows sampled chat on
+    // a kq head. With B70_MUSE_WIDE_TREE=0 (default) wide_rows_ stays 0, so both add 0 B of default VRAM.
     const int wide_env_ = muse::df2::parse_wide_tree(std::getenv("B70_MUSE_WIDE_TREE"));
+    const bool wide_sampled_on_ = muse::env_auto_switch("B70_MUSE_WIDE_SAMPLED");
+    const bool wide_q8_kv_on_ = muse::env_auto_switch("B70_MUSE_WIDE_Q8_KV");
     int wide_rows_ = 0;   // wide_env_, or 0 where this graph can never run such a tree. The buffers follow it.
     bool wide_eligible() const {
-        return assistant_requested_ && tp_ == 1 && !quality_.q8_kv && gqa16_xmx_ && detail::gqa_splitk_enabled() && vnni_repack_ &&
+        const bool kv_ok = !quality_.q8_kv || (wide_q8_kv_on_ && gqa16_xmx_q8_ && has_kq_or_q8p_target_);
+        return assistant_requested_ && tp_ == 1 && kv_ok && gqa16_xmx_ && detail::gqa_splitk_enabled() && vnni_repack_ &&
                quality_.xmx && quality_.bf16x2_dpas && int8_.on && !ddtree_nodes_explicit_ &&
                muse::df2::ddtree_enabled(int(QualityMode::Speed), ddtree_env_.c_str()) &&
                muse::muse_verify_chunk_width() >= wide_env_;
     }
     bool wide_tree_active() const {
-        return wide_rows_ && ddtree_active_ && quality_.mode != QualityMode::Lossless && int8_.enabled(quality_.mode) && !sampling_active();
+        return wide_rows_ && ddtree_active_ && quality_.mode != QualityMode::Lossless && int8_.enabled(quality_.mode) &&
+               (!sampling_active() || (head_.kq_xmx && wide_sampled_on_));
     }
     // Wave-2Q, B70_MUSE_WIDE_ADAPT = auto (on iff wide tree active) | 1 | 0: clip a wide tree back to 16 rows when the
     // first 16 nodes already hold nearly all the mass. B70_MUSE_WIDE_ADAPT_RATIO (default 1.12, [1, 4]) is E_all / E_16.
@@ -676,6 +683,9 @@ class MuseGlimmerGraph final : public ModelGraph {
 
     void apply_ddtree_policy() {
         ddtree_active_ = muse::df2::ddtree_enabled(int(quality_.mode), ddtree_env_.c_str());
+        if (ll_adapt_env_ && has_kq_or_q8p_target_ && quality_.mode == QualityMode::Lossless && spec_k_ != 0 &&
+            !spec_explicit_ && adapt_env_.empty() && (ddtree_env_.empty() || ddtree_env_ == "auto"))
+            ddtree_active_ = true;
         ddtree_nodes_cfg_ = ddtree_nodes_override_ ? ddtree_nodes_override_
                                                   : (spec_explicit_ ? std::max(spec_k_, depth_hi_) : std::max(7, depth_hi_));
     }
@@ -1032,6 +1042,10 @@ class MuseGlimmerGraph final : public ModelGraph {
                 std::fprintf(stderr, "[Muse] draft depth 15 (kq/q8p M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
                 bal_m16_logged_ = true;
             }
+        }
+        if (ll_adapt_env_ && has_kq_or_q8p_target_ && quality_.mode == QualityMode::Lossless && spec_k_ != 0 &&
+            !spec_explicit_ && adapt_env_.empty()) {
+            policy = {3, 3, 7, true};
         }
 #endif
         if (policy.adaptive && (!adaptive_draft_ || spec_k_ != policy.start ||
@@ -1481,7 +1495,10 @@ public:
             muse::df2::parse_speed_spec(speed_spec_env_.c_str());
         }
 #ifndef B70_XE_LPG
-        if (const char* tree = std::getenv("B70_MUSE_DDTREE")) ddtree_env_ = tree;
+        if (const char* tree = std::getenv("B70_MUSE_DDTREE")) {
+            ddtree_env_ = tree;
+            for (char& ch : ddtree_env_) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        }
         for (const auto& [tname, t] : file.tensors)
             has_kq_or_q8p_target_ |= tname != "token_embd.weight" &&
                                      (((t.type == GGML_Q5_K || t.type == GGML_Q6_K) && kq_xmx_on_ && kq_min_m_ <= 16) ||
@@ -1605,6 +1622,11 @@ public:
                 has_kq_or_q8p_target_ = packed_m16;
                 apply_spec_policy();
             }
+            // has_kq_or_q8p_target_ is exact only after repack_kq(); re-evaluate wide_rows_ against it, never above what
+            // load_rank() already allocated logits_ (and preflight() budgeted) for via verify_rows().
+            const int allocated_wide_rows = wide_rows_;
+            wide_rows_ = wide_env_ && wide_eligible() ? wide_env_ : 0;
+            if (wide_rows_ > allocated_wide_rows) wide_rows_ = 0;
         }
 #endif
         {
@@ -1686,8 +1708,9 @@ public:
             if (!all_vnni && !all_kq) wide_rows_ = 0;
         }
         if (wide_env_)
-            std::fprintf(stderr, "[Muse] wide tree: %s (lossless and sampling off)\n",
-                         wide_rows_ ? (std::to_string(wide_rows_) + " rows").c_str() : "off, not available with these settings");
+            std::fprintf(stderr, "[Muse] wide tree: %s (wide_sampled=%s, wide_q8_kv=%s, lossless off)\n",
+                         wide_rows_ ? (std::to_string(wide_rows_) + " rows").c_str() : "off, not available with these settings",
+                         wide_sampled_on_ ? "on" : "off", wide_q8_kv_on_ ? "on" : "off");
 #endif
         if (!vision_path.empty()) {
             vision_ = std::make_unique<muse::vision::MuseVisionEncoder>(devs_[0], vision_path);
@@ -3390,6 +3413,7 @@ private:
             if (tree && tree->is_tree) {
                 int32_t anc_tokens[muse::df2::max_rows];
                 const int depth = tree->depth[m];
+                if (depth < 0 || depth >= muse::df2::max_rows) throw std::logic_error("Muse: invalid tree depth for sampling");
                 for (int d = 1; d <= depth; ++d)
                     anc_tokens[d - 1] = tree->tokens[tree->anc_row[m][d]];
                 positions[m] = uint64_t(pos_ + depth);

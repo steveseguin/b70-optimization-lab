@@ -1123,6 +1123,25 @@ struct EsimdGqa16SplitKQ8 {
                 for (int dt = 0; dt < DT; ++dt) acc[dt].template select<16, 1>(r * 16) *= f;
             }
         }
+        // GqaSplitKMergeKernel drops sum==NaN partitions (NaN > 0 is false): propagate visible NaN via top=+Inf, sum=1, acc=qNaN.
+        // Scoped to WIDE=true so uniform Q4_K Meta's narrow Q8 KV fallback specialization remains untouched.
+        es::simd<float, BQ> top_out = top * kLn2;
+        es::simd<float, BQ> sum_out = sum;
+        if constexpr (WIDE) {
+            if (a.splits > 1) {
+                const es::simd_mask<BQ> bad_sum = sum != sum;
+                if (bad_sum.any()) [[unlikely]] {
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    top_out.merge(std::numeric_limits<float>::infinity(), bad_sum);
+                    sum_out.merge(1.0f, bad_sum);
+                    #pragma unroll
+                    for (int r = 0; r < BQ; ++r)
+                        if (bad_sum[r])
+                            #pragma unroll
+                            for (int dt = 0; dt < DT; ++dt) acc[dt].template select<16, 1>(r * 16) = qnan;
+                }
+            }
+        }
         // As the FP16 kernel. Rows from M on lie outside the surface: nothing is written.
         const unsigned o_pitch = unsigned(a.n_heads * HD) * unsigned(sizeof(float)) * unsigned(a.splits) - 1u;
         #pragma unroll
@@ -1130,8 +1149,8 @@ struct EsimdGqa16SplitKQ8 {
             esx::lsc_store_2d<float, 16, BQ>(a.out + size_t(qh * a.splits + sp) * HD, o_pitch, unsigned(a.M) - 1u, o_pitch, dt * 16, m0, acc[dt]);
         if (a.splits > 1) {
             es::simd<float, BQ * 2> v;
-            v.template select<BQ, 2>(0) = top * kLn2;
-            v.template select<BQ, 2>(1) = sum;
+            v.template select<BQ, 2>(0) = top_out;
+            v.template select<BQ, 2>(1) = sum_out;
             const unsigned pitch = unsigned(a.n_heads * 2) * unsigned(sizeof(float)) * unsigned(a.splits) - 1u;
             esx::lsc_store_2d<float, 2, BQ>(a.ms, pitch, unsigned(a.M) - 1u, pitch, (qh * a.splits + sp) * 2, m0, v);
         }

@@ -1,0 +1,323 @@
+{
+  "wave": "2S",
+  "title": "SimtXmxQ80Fast Q8P Kernel (B70_MUSE_Q8P_SIMTXMX_FAST) + Q6_K R=1+X 0-ULP NaN-Sign Fix + Wide Sampled Chat / Wide Q8 KV / Opt-In LL_ADAPT (muse_tu.o ONLY)",
+  "models": "models: opus=q8p-simtxmx+q6k-r1-0ulp kimi=k3.2-flash(wide-sampled+wide-q8kv+ll-adapt+tests+runner+receipts) astra=high-audit carbon=scout+audit",
+  "model_stamp": "models: opus=q8p-simtxmx+q6k-r1-0ulp kimi=k3.2-flash(wide-sampled+wide-q8kv+ll-adapt+tests+runner+receipts) astra=high-audit carbon=scout+audit",
+  "models_breakdown": {
+    "opus": "q8p-simtxmx+q6k-r1-0ulp",
+    "kimi": "k3.2-flash(wide-sampled+wide-q8kv+ll-adapt+tests+runner+receipts)",
+    "astra": "high-audit",
+    "carbon": "scout+audit"
+  },
+  "date": "2026-12-26",
+  "host": "steve-b70s",
+  "device": "1x Arc Pro B70 card 0 (BMG-G31)",
+  "model": "Muse Glimmer 1.5",
+  "target_weights": "UD-Q5_K_XL",
+  "draft_weights": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M (dflash-Q4_K_M)",
+  "base_head": "54b9bd9b6b",
+  "base_note": "Wave-2R",
+  "tu_scope": "muse_tu.o ONLY for b70_engine — 9 files total (8 modified + 1 new standalone test TU); zero edits to arcane/include/**, deepseek41_*.hpp, MuseLayerKvDesc (7-field ABI untouched), or Q4_K Meta",
+  "git_diff_stat": {
+    "modified_files_in_diff_stat": 8,
+    "new_untracked_test_file": "arcane/tests/test_muse_2s_q8p_simtxmx_gpu.cpp",
+    "total_wave2s_files": 9,
+    "diff_stat_totals_for_8_tracked_modified": "8 files changed, 628 insertions(+), 72 deletions(-)"
+  },
+  "binaries": {
+    "final_sha256": "27779813ab5958a64e96a95fc593b65ee50dd33b5f6c3eeb3ecf3ee040e12724",
+    "final_size": "246M",
+    "size_bytes_exact": 256904992,
+    "dual_installed_paths": [
+      "arcane/build/b70_engine",
+      "/home/steve/.local/bin/b70_engine"
+    ],
+    "both_paths_sha256_verified_identical": true
+  },
+  "zeinfo": {
+    "command": "arcane_zeinfo.py --baseline Wave-2R Wave-2S",
+    "baseline_wave": "Wave-2R",
+    "baseline_kernels": 5802,
+    "images": 62,
+    "kernels": 5823,
+    "kernels_delta": 21,
+    "kernels_delta_note": "+21 vs Wave-2R (5802 -> 5823)",
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 19,
+    "private_delta": 0,
+    "thread_buffer_kernels": 44,
+    "thread_buffer_delta": 0,
+    "new_or_changed": []
+  },
+  "files_changed_or_added_strictly_muse_tu_o": {
+    "track_a_opus_5_6": [
+      "arcane/src/models/muse_glimmer_q8p_int8.hpp",
+      "arcane/src/models/muse_glimmer_kq_int8.hpp",
+      "arcane/src/models/muse_glimmer_exact_team.hpp",
+      "arcane/tests/test_muse_2s_q8p_simtxmx_gpu.cpp",
+      "arcane/tests/test_muse_2r_simtxmx_gpu.cpp",
+      "arcane/tests/test_muse_2l_exact_prefill_gpu.cpp"
+    ],
+    "track_b_kimi_k3_2_flash": [
+      "arcane/src/models/muse_glimmer_graph.hpp",
+      "arcane/src/models/muse_glimmer_gqa16_decode.hpp",
+      "arcane/tests/test_muse_2p_q8_kv_s8_dpas_gpu.cpp"
+    ]
+  },
+  "contracts_preserved": {
+    "kv_default": "f16",
+    "lossless_mode": "100% 0-ULP",
+    "q4k_meta_untouched": true,
+    "muselayerkvdesc_abi_fields": 7,
+    "wide_tree_default": "B70_MUSE_WIDE_TREE=0 (wide_rows_ stays 0 -> 0 B extra default VRAM)",
+    "ll_adapt_default": "B70_MUSE_LL_ADAPT=0 (opt-in)"
+  },
+  "track_a_opus_5_6": {
+    "a1_simtxmx_q80_fast_q8p": {
+      "file": "arcane/src/models/muse_glimmer_q8p_int8.hpp",
+      "kernel": "SimtXmxQ80Fast",
+      "env_switch": "B70_MUSE_Q8P_SIMTXMX_FAST",
+      "default": "1 (SimtXmxQ80Fast ON)",
+      "rollback": "0 (Wave-2R wide_cols() on SimtXmxQ80)",
+      "mechanism": "1-inst esx::fma(a,b,minus0) + R=1/2/4 + X2D + PastL2",
+      "bits": "identical bits vs Wave-2R path",
+      "cold_dram_abba": {
+        "M=16": {
+          "wq": "3.178x",
+          "wq+gate": "3.182x",
+          "wo": "2.388x",
+          "down": "3.453x (3768 -> 1092 us)",
+          "gate_up": "3.303x"
+        },
+        "M=8": "1.393–1.868x",
+        "M=6": "1.267–1.423x",
+        "M=4": "1.076–1.157x"
+      }
+    },
+    "a2_q6k_r1x_nan_sign_fix": {
+      "file": "arcane/src/models/muse_glimmer_kq_int8.hpp",
+      "mechanism": "Q6_K R=1+X NaN-sign fix via split p1[MR]/p2[MR] dot loops before fma() (resolves the 2 NaN sign-bit flips deferred in Wave-2R)",
+      "cold_dram_abba": {
+        "M=16_q6k": {
+          "down": "1.386x",
+          "wo": "1.403x",
+          "gate_up": "1.480x",
+          "qkv": "1.743x"
+        },
+        "M=6_wide_q5k_r2x": {
+          "gate": "1.167x"
+        }
+      }
+    },
+    "a3_exact_team_per_band_prof_emit": {
+      "file": "arcane/src/models/muse_glimmer_exact_team.hpp",
+      "mechanism": "per-band prof_emit callback in launch_bands/try_launch_kq (closes Wave-2R deferred profiling caveat where event covered only last band at M>256)"
+    },
+    "tests": [
+      "arcane/tests/test_muse_2s_q8p_simtxmx_gpu.cpp (new)",
+      "arcane/tests/test_muse_2r_simtxmx_gpu.cpp",
+      "arcane/tests/test_muse_2l_exact_prefill_gpu.cpp"
+    ]
+  },
+  "track_b_kimi_k3_2_flash": {
+    "files": [
+      "arcane/src/models/muse_glimmer_graph.hpp",
+      "arcane/src/models/muse_glimmer_gqa16_decode.hpp",
+      "arcane/tests/test_muse_2p_q8_kv_s8_dpas_gpu.cpp"
+    ],
+    "graph_hpp": {
+      "B70_MUSE_WIDE_SAMPLED": "auto (default auto/on) / 1 / 0 — allows sampled chat on a kq head with wide tree",
+      "B70_MUSE_WIDE_Q8_KV": "auto (default auto/on) / 1 / 0 — post-repack wide_rows_ clamp for --kv q8_0 (with Q8 KV S8 DPAS + hybrid KV + kq/q8p target); wide_rows_ stays 0 when B70_MUSE_WIDE_TREE=0",
+      "B70_MUSE_LL_ADAPT": "default 0 (opt-in =1): {3,3,7,true} + DDTree 0-ULP verify on kq/q8p target; ddtree_env_ lowercased once (Astra P2 #2)"
+    },
+    "gqa16_decode_hpp": "Carbon P2 #3 bad_sum NaN propagation in EsimdGqa16SplitKQ8 wrapped in if constexpr (WIDE) (also Astra P1 #1)",
+    "tests": "tests/test_muse_2p_q8_kv_s8_dpas_gpu.cpp extended for q8_wide M=32 use_s8=0/1"
+  },
+  "env_switches": {
+    "B70_MUSE_Q8P_SIMTXMX_FAST": { "default": "1", "values": "1 / 0", "rollback": "=0 Wave-2R SimtXmxQ80" },
+    "B70_MUSE_WIDE_SAMPLED": { "default": "auto", "values": "auto / 1 / 0", "note": "active only when wide tree is active" },
+    "B70_MUSE_WIDE_Q8_KV": { "default": "auto", "values": "auto / 1 / 0", "note": "post-repack wide_rows_ clamp; inactive when B70_MUSE_WIDE_TREE=0" },
+    "B70_MUSE_LL_ADAPT": { "default": "0", "values": "0 / 1", "note": "opt-in =1; stays 0 because live mean D 53.4723 < s7_ddtree 55.2719" },
+    "B70_MUSE_WIDE_TREE": { "default": "0", "note": "unchanged default" }
+  },
+  "standalone_gpu_verification": {
+    "all_spills": "0/0/0",
+    "gpu_muse_2s": "PASS 432/432, 0/0/0 spills (memcmp==0 incl. NaN/Inf/1.46M subnormals)",
+    "gpu_muse_2r": "PASS 1264/1264, 0/0/0 spills (Q6_K R=1+X + exact_chunks M=6,9..15,17,31)",
+    "gpu_muse_2l": "PASS 1073/1073, 0/0/0 spills (odd bands M=257/511/513 on y0..y3)",
+    "gpu_muse_2p_q8kv": "PASS 642/642, SKIPS=0, spills=0/0/0 (re-verified after if constexpr (WIDE))"
+  },
+  "syntax_verification": {
+    "result": "SYN_EXPLICIT_LPG_OK",
+    "flags": "BMG + explicit -DB70_XE_LPG"
+  },
+  "audits": {
+    "icpx_ocloc_running_during_audits": 0,
+    "carbon_pro": {
+      "id": "30c03f11",
+      "verdict": "PASS",
+      "p0": 0, "p1": 0, "p2": 2, "info": 6
+    },
+    "codex_astra_6_3_high": {
+      "tokens": 189966,
+      "verdict": "FIX-FIRST",
+      "p0": 0, "p1": 1, "p2": 4, "info": 3
+    },
+    "folded": [
+      "Astra P1 #1 (also Carbon P2 #3): if constexpr (WIDE) around bad_sum in EsimdGqa16SplitKQ8 (NaN propagation in wide instantiation only)",
+      "Astra P2 #2: lowercase ddtree_env_ once",
+      "Carbon info: wide_q8_kv=%s startup log"
+    ]
+  },
+  "live_verification": {
+    "json_path": "/tmp/wave2s_live.json",
+    "log_path": "/tmp/w2s_live.log",
+    "runner_path": "/tmp/run_w2s_live.py",
+    "verdict": "WAVE2S_LIVE_ALL_PASS",
+    "all_pass": true,
+    "failures": [],
+    "total_cases": 30,
+    "total_sha_mismatches": 0,
+    "total_errors": 0,
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "load_s_range_s": [7.25, 8.36],
+    "runner_bug_fix_note": "Runner bug fixed at /tmp/run_w2s_live.py:333 before clean re-run: an earlier run passed '112'/'115'/'118' instead of '1.12'/'1.15'/'1.18' for B70_MUSE_WIDE_ADAPT_RATIO. Current line 333 computes ratio = f\"{int(arm.rsplit('_', 1)[1]) / 100.0:.2f}\"; all recorded JSON numbers come from the clean re-run with env_overrides B70_MUSE_WIDE_ADAPT_RATIO='1.12'/'1.15'/'1.18'.",
+    "samp_chat": {
+      "cmd": "S temp=0.7 top_p=0.95 seed=42 (--temp 0.7 --top-p 0.95 --seed 42)",
+      "kv": "f16",
+      "mode": "speed",
+      "base_env": "B70_MUSE_WIDE_SAMPLED=1, B70_MUSE_FAST_LOAD=1, B70_PROF=1",
+      "schedule": "palindrome m16, 112, 115, 118, 118_b, 115_b, 112_b, m16_b (2 runs per arm)",
+      "arm_means": {
+        "df2_spd_samp_m16": { "overall_mean_d": 120.181, "code": 96.0905, "math": 205.129, "prose": 59.3235, "ratio_vs_m16": 1.0 },
+        "df2_spd_samp_wide_adapt_112": { "overall_mean_d": 114.4, "code": 94.5045, "math": 188.5165, "prose": 60.179, "ratio_vs_m16": 0.9519 },
+        "df2_spd_samp_wide_adapt_115": { "overall_mean_d": 120.32, "code": 104.895, "math": 193.436, "prose": 62.629, "ratio_vs_m16": 1.0012 },
+        "df2_spd_samp_wide_adapt_118": { "overall_mean_d": 118.0973, "code": 105.17, "math": 188.5775, "prose": 60.5445, "ratio_vs_m16": 0.9827 }
+      },
+      "honest_notes": [
+        "wide_adapt_115 is neutral overall (+0.12% mean, ratio 1.0012: 120.32 vs 120.181) with mixed per-prompt effects: code +9.2%, prose +5.6%, math -5.7%.",
+        "wide_adapt_112 regresses (-4.81%, ratio 0.9519) and wide_adapt_118 slightly regresses (-1.73%, ratio 0.9827) vs m16 in sampled chat.",
+        "Wide arms log wide_sampled_log_on=True and 32 wide_tree_rows_logged; m16 has WIDE_TREE=0."
+      ]
+    },
+    "q8_kv_wide": {
+      "kv": "q8_0",
+      "mode": "speed",
+      "env_common": "B70_MUSE_HYBRID_KV=1, B70_MUSE_Q8_KV_S8_DPAS=1, B70_MUSE_WIDE_Q8_KV=1, B70_MUSE_FAST_LOAD=1, B70_PROF=1",
+      "arm_means": {
+        "q8_m16": { "overall_mean_d": 44.7595, "P2048_prose": 71.1315, "P4096_prose": 18.3875 },
+        "q8_wide_adapt_112": { "overall_mean_d": 84.7442, "P2048_prose": 153.785, "P4096_prose": 15.7035 }
+      },
+      "ratios_wide_112_vs_m16": { "P2048_prose": 2.162, "P4096_prose": 0.854 },
+      "details": {
+        "P2048_prose": { "n": 128, "eos": false, "sha12_m16": "a4c56813bd20", "sha12_wide_adapt_112": "746654173ce6", "tok_per_step_m16": 3.74, "tok_per_step_wide_112": 8.47 },
+        "P4096_prose": { "n": 1, "eos": true, "sha12_both_arms": "e3e04cea2f5e", "tok_per_step": 1.0 }
+      },
+      "honest_notes": [
+        "q8_wide P4096_prose stopped at n=1 EOS (sha12 e3e04cea2f5e, eos=true) on BOTH q8_m16 and q8_wide_adapt_112 (also on plain_ll P4096_prose); its ~15.70–18.39 tok/s D figures measure a single token and drag the 2-job overall mean (84.7442 vs 44.7595) into a misleading artifact. The meaningful signal is P2048_prose: 71.1315 -> 153.785 tok/s (2.162x).",
+        "P4096_prose sha12 e3e04cea2f5e is identical across arms; P2048_prose sha12 differs between m16 (a4c56813bd20) and wide_adapt_112 (746654173ce6) (speed mode, not a lossless 0-ULP contract); runner sha_mismatches=[] and new_gpu_faults=0 on every run."
+      ]
+    },
+    "df2_ll_q8p_simtxmx": {
+      "mode": "lossless",
+      "kv": "f16",
+      "common_env": "B70_MUSE_SIMTXMX_FAST=1, B70_MUSE_FAST_LOAD=1, B70_PROF=1 (q8psmx0 = B70_MUSE_Q8P_SIMTXMX_FAST=0, q8psmx1 = 1)",
+      "sha12s_identical_across_arms": {
+        "code": "dfddca5525e4",
+        "math": "6b8fa94bc693",
+        "prose": "2876ef1b54c0",
+        "math_g128": "41873888adcf"
+      },
+      "groups": {
+        "df2_ll_s3_lin": {
+          "ddtree": "0",
+          "q8psmx0_mean_d": 52.801,
+          "q8psmx1_mean_d": 53.8025,
+          "ratio_1_over_0": 1.019,
+          "pct": "+1.90%",
+          "per_job_0_to_1": { "code": "50.7995 -> 51.698", "math": "60.1695 -> 61.368", "prose": "39.756 -> 40.545", "math_g128": "60.479 -> 61.599" }
+        },
+        "df2_ll_s7_ddtree": {
+          "ddtree": "1",
+          "q8psmx0_mean_d": 53.8135,
+          "q8psmx1_mean_d": 55.2719,
+          "ratio_1_over_0": 1.0271,
+          "pct": "+2.71%",
+          "per_job_0_to_1": { "code": "43.876 -> 44.986", "math": "68.752 -> 70.832", "prose": "33.3805 -> 34.2705", "math_g128": "69.2455 -> 70.999" }
+        },
+        "df2_ll_s15_ddtree": {
+          "ddtree": "1",
+          "q8psmx0_mean_d": 44.6789,
+          "q8psmx1_mean_d": 48.3353,
+          "ratio_1_over_0": 1.0818,
+          "pct": "+8.18%",
+          "per_job_0_to_1": { "code": "30.078 -> 32.543", "math": "59.5285 -> 64.655", "prose": "21.231 -> 23.068", "math_g128": "67.878 -> 73.075" }
+        }
+      }
+    },
+    "df2_ll_ll_adapt": {
+      "env": "B70_MUSE_LL_ADAPT=1, B70_MUSE_SIMTXMX_FAST=1, B70_MUSE_Q8P_SIMTXMX_FAST=1",
+      "runs": 2,
+      "overall_mean_d": 53.4723,
+      "per_job_d": { "code": 42.8445, "math": 67.096, "prose": 33.9265, "math_g128": 70.022 },
+      "sha12s": { "code": "dfddca5525e4", "math": "6b8fa94bc693", "prose": "2876ef1b54c0", "math_g128": "41873888adcf" },
+      "ll_adapt_policy_log_ok": true,
+      "default_decision": "Remains opt-in (B70_MUSE_LL_ADAPT=0 default): 53.4723 mean D stays below s7_ddtree q8psmx1 55.2719 (-3.25%), though 0-ULP lossless SHA12s are preserved."
+    },
+    "regression": {
+      "plain_ll": {
+        "mode": "lossless",
+        "draft": false,
+        "load_s": 7.25,
+        "sha_exact_5_of_5_vs_wave2r": true,
+        "jobs": {
+          "code": { "P": 560.191, "D": 22.417, "n": 256, "sha12": "dfddca5525e4" },
+          "math": { "P": 685.185, "D": 22.435, "n": 256, "sha12": "6b8fa94bc693" },
+          "prose": { "P": 631.357, "D": 22.425, "n": 256, "sha12": "2876ef1b54c0" },
+          "P2048_prose": { "P": 797.585, "D": 28.52, "n": 4, "sha12": "72bbf20b2ce6" },
+          "P4096_prose": { "P": 780.898, "D": 21.053, "n": 1, "eos": true, "sha12": "e3e04cea2f5e" }
+        }
+      },
+      "df2_spd_m16": {
+        "mode": "speed", "load_s": 8.29, "mean_d": 109.683,
+        "code": { "D": 94.543, "sha12": "4eba0d386d7c" },
+        "math": { "D": 172.699, "sha12": "6b8fa94bc693" },
+        "prose": { "D": 61.806, "sha12": "9e90791bb033" }
+      },
+      "df2_spd_wide_adapt_112": {
+        "mode": "speed", "load_s": 8.24, "mean_d": 117.815,
+        "code": { "D": 113.291, "sha12": "623da30ffc15" },
+        "math": { "D": 177.564, "sha12": "6e2c398b7abd" },
+        "prose": { "D": 62.591, "sha12": "b463b681a54c" }
+      },
+      "df2_bal_m16": {
+        "mode": "balanced", "load_s": 8.18, "mean_d": 114.252,
+        "code": { "D": 97.743, "sha12": "449dd4dd1a13" },
+        "math": { "D": 185.321, "sha12": "6b8fa94bc693" },
+        "prose": { "D": 59.692, "sha12": "8f11167316bf" }
+      },
+      "regression_sha12s_all_match_wave2r": true
+    },
+    "safety": {
+      "ok": true,
+      "o_mode_sequence": ["mode0_a", "mode1", "mode0_b", "mode2", "mode0_c"],
+      "o_mode_all_sha12": "14e42e803951",
+      "code64_sha12": "874876ba89b7",
+      "cli_391": true,
+      "cli_returncode": 0,
+      "cli_17x23_ok": true,
+      "new_gpu_faults": 0
+    }
+  },
+  "next_wave2t_preview": {
+    "scout_id": "f1f9e3e2",
+    "also": "Track B2 sidecar o200k recall gate",
+    "rank_1": "FA2-128 Q8 S8 inner-loop Q-SLM fusion + H_WG=16 (muse_glimmer_fa2_128.hpp; Wave-2P gap pos=65536 M=512 17.29 ms Q8 S8 vs 13.28 ms FP16)",
+    "rank_3a": "ExactTeam Q5_K/Q8_0_P w-hoist",
+    "o200k_recall_gate": {
+      "permutation_top_30720": ["98.24%", "99.99%", "99.11%"],
+      "contiguous_baseline": ["89.48%", "87.80%", "83.24%"]
+    }
+  }
+}

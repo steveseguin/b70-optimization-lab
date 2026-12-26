@@ -1,7 +1,8 @@
 // Wave-2R: SimtXmxKernel with fewer lanes per thread, PastL2 and X2D against the Wave-2Q configuration, bit for bit and in time.
 //
 // Decoupled: includes only muse_glimmer_kq_int8.hpp, without the headers of its other exact kernels. Use the FP flags of build.sh.
-//   (default)                   submit_exact_rows() with fast on and off, M = 1, 2, 3, 4, 5, 7, 8, 16: 0-ULP, then cold-DRAM ABBA
+//   (default)                   submit_exact_rows() with fast on and off, M = 1 .. 8, 16, and exact_chunks(),
+//                               the dispatcher of try_exact(), at M = 6, 9 .. 15, 17, 31: 0-ULP, then cold-DRAM ABBA
 //   -DMUSE_2R_SWEEP             cold-DRAM ABBA of the configurations at M = 1, 4, 8, 16 with one bit check per cell
 //   -DMUSE_2R_ONLY=<GGML type>  one format only
 // CLI: --rounds N (default 8)
@@ -143,7 +144,7 @@ template <class Q, int MR>
 Launch routed(sycl::queue& q, bool fast) {
     return [&q, fast](const kq::Args& a, int width) { kq::submit_exact_rows<Q, MR>(q, a, width, 0, fast); };
 }
-constexpr int kRows[] = {1, 2, 3, 4, 5, 7, 8, 16};
+constexpr int kRows[] = {1, 2, 3, 4, 5, 6, 7, 8, 16};
 template <class Q, class F>
 void each_rows(F&& f) {
     [&]<size_t... I>(std::index_sequence<I...>) { (f.template operator()<kRows[I]>(), ...); }(std::make_index_sequence<std::size(kRows)>{});
@@ -166,6 +167,21 @@ void verify(sycl::queue& q) {
                 check(std::memcmp(got.data(), want.data(), want.size() * 4) == 0,
                       std::string(Q::TYPE == GGML_Q5_K ? "Q5_K" : "Q6_K") + " N=" + std::to_string(w.width()) + " K=" + std::to_string(c.K) + " M=" + std::to_string(MR) + " edge=" + std::to_string(edge));
             });
+            for (int M : {6, 9, 10, 11, 12, 13, 14, 15, 17, 31}) {   // rows from 16 on repeat x from its start, all in one buffer
+                Buf<float> xm(q, size_t(M) * c.K);
+                for (int m = 0; m < M; m += 16) q.memcpy(xm.p + size_t(m) * c.K, x.p, size_t(std::min(16, M - m)) * c.K * 4).wait();
+                const auto chunks = [&](bool fast) -> Launch {
+                    return [&, fast](const kq::Args& a, int) {
+                        kq::Mats m{.type = Q::TYPE};
+                        m.add(a.w0, a.y0, a.n0);
+                        if (a.n1) m.add(a.w1, a.y1, a.n1);
+                        kq::exact_chunks(q, m, a.X, a.K, a.M, 0, fast);
+                    };
+                };
+                const auto want = run(q, chunks(false), w, Q::TYPE, xm.p, c.K, M), got = run(q, chunks(true), w, Q::TYPE, xm.p, c.K, M);
+                check(std::memcmp(got.data(), want.data(), want.size() * 4) == 0,
+                      std::string("dispatcher ") + (Q::TYPE == GGML_Q5_K ? "Q5_K" : "Q6_K") + " N=" + std::to_string(w.width()) + " K=" + std::to_string(c.K) + " M=" + std::to_string(M) + " edge=" + std::to_string(edge));
+            }
         }
     }
 }

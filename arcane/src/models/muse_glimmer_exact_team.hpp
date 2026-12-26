@@ -141,6 +141,21 @@ struct ExactOptions {
     ExactPTag* tag = nullptr;
     bool need_sx = false;
 };
+// Where the events of a launch go: `last` keeps the last one, `each` gets every one in the order of submission. Shape B on more than 256
+// rows is one launch per band, so a profile has to take `each`; `last` alone would miss all bands but one.
+struct EventOut {
+    using Each = void (*)(const sycl::event&);
+    sycl::event* last = nullptr;
+    Each each = nullptr;
+    EventOut() = default;
+    EventOut(std::nullptr_t) noexcept {}
+    EventOut(sycl::event* to) noexcept : last(to) {}
+    EventOut(Each f) noexcept : each(f) {}
+    void operator()(const sycl::event& e) const {
+        if (last) *last = e;
+        if (each) each(e);
+    }
+};
 inline constexpr int pad_rows(int M, int MT) noexcept {
     return static_cast<int>((int64_t(M) + MT * 8 - 1) / (MT * 8) * (MT * 8));
 }
@@ -507,16 +522,14 @@ struct ExactTeamKernel {
 };
 
 template <uint32_t WT, int MT, int NT, int WM, int WN, int KC, bool PastL2 = false>
-inline void submit_team(sycl::queue& q, const ExactTeamArgs& a, sycl::event* ev) {
+inline void submit_team(sycl::queue& q, const ExactTeamArgs& a, const EventOut& ev) {
     using Kr = ExactTeamKernel<WT, MT, NT, WM, WN, KC, PastL2>;
     const int groups_m = (a.M + Kr::ROWS - 1) / Kr::ROWS;   // of a band, Mpad is only the stride
-    const sycl::event e = q.parallel_for(sycl::nd_range<2>({size_t(team_width(a) / Kr::COLS), size_t(groups_m) * Kr::WG},
-                                                           {1, size_t(Kr::WG)}), Kr{a});
-    if (ev) *ev = e;
+    ev(q.parallel_for(sycl::nd_range<2>({size_t(team_width(a) / Kr::COLS), size_t(groups_m) * Kr::WG}, {1, size_t(Kr::WG)}), Kr{a}));
 }
 
 template <int MT, int NT, int WM, int WN, int KC, bool PastL2 = false>
-inline bool launch_kq_shape(sycl::queue& q, int type, const ExactTeamArgs& a, sycl::event* ev) {
+inline bool launch_kq_shape(sycl::queue& q, int type, const ExactTeamArgs& a, const EventOut& ev) {
     constexpr int NC = WN * NT;
     if (a.Mpad % (MT * 8) != 0 || (NC == 2 && !all_n32(a))) return false;
     if (PastL2 && type != GGML_Q5_K) return false;
@@ -526,7 +539,7 @@ inline bool launch_kq_shape(sycl::queue& q, int type, const ExactTeamArgs& a, sy
 }
 
 template <int MT, int NT, int WM, int WN, int KC>
-inline bool launch_q8_shape(sycl::queue& q, const ExactTeamArgs& a, sycl::event* ev) {
+inline bool launch_q8_shape(sycl::queue& q, const ExactTeamArgs& a, const EventOut& ev) {
     constexpr int NC = WN * NT;
     if (a.Mpad % (MT * 8) != 0 || (NC == 2 && !all_n32(a))) return false;
     submit_team<GGML_Q8_0_P, MT, NT, WM, WN, KC, false>(q, a, ev);
@@ -534,17 +547,17 @@ inline bool launch_q8_shape(sycl::queue& q, const ExactTeamArgs& a, sycl::event*
 }
 
 template <int KC, bool PastL2 = false>
-inline bool launch_shape_a(sycl::queue& q, int type, const ExactTeamArgs& a, sycl::event* ev) {
+inline bool launch_shape_a(sycl::queue& q, int type, const ExactTeamArgs& a, const EventOut& ev) {
     return launch_kq_shape<4, 1, 8, 2, KC, PastL2>(q, type, a, ev);
 }
 template <int KC, bool PastL2 = false>
-inline bool launch_shape_b(sycl::queue& q, int type, const ExactTeamArgs& a, sycl::event* ev) {
+inline bool launch_shape_b(sycl::queue& q, int type, const ExactTeamArgs& a, const EventOut& ev) {
     return launch_kq_shape<2, 2, 16, 1, KC, PastL2>(q, type, a, ev);
 }
 
 // Shape B in bands of 256 rows, one launch each, so that the planes of a band stay in L2 while its columns pass; a band of at most 128
 // rows takes teams of 8, because half of a team of 16 would have no rows. The planes and sx keep the stride of the whole Mpad.
-// *ev is the last band. Q8_0_P gains nothing from it and keeps its shapes.
+// ev gets the event of every band. Q8_0_P gains nothing from it and keeps its shapes.
 // B70_MUSE_EXACT_TEAM_V2: 1 (default) these bands, 0 the one launch of Wave-2L. The bits are the same.
 inline bool team_v2() {
     static const bool on = [] {
@@ -554,7 +567,7 @@ inline bool team_v2() {
     return on;
 }
 template <uint32_t WT, int KC>
-inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, sycl::event* ev) {
+inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, const EventOut& ev) {
     if (a.Mpad % 16 != 0 || !all_n32(a)) return false;
     for (int m0 = 0; m0 < a.M; m0 += 256) {
         ExactTeamArgs b = a;
@@ -573,9 +586,9 @@ inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, sycl::event* ev
 
 #endif // !B70_XE_LPG && !B70_SHARED_HOST_ONLY
 
-// ev: the event of the launch, for the caller's profile. False: nothing was submitted.
+// ev: an event to assign, or a function that gets the event of every launch, for the caller's profile. False: nothing was submitted.
 [[nodiscard]] inline bool try_launch_kq(sycl::queue& q, int type, const ExactTeamArgs& a, int variant = 0,
-                                        sycl::event* ev = nullptr) {
+                                        const EventOut& ev = {}) {
     if (!q.is_in_order() || !kq_team_ok(type, a)) return false;
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
     const int width = team_width(a);
@@ -613,7 +626,7 @@ inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, sycl::event* ev
 }
 
 [[nodiscard]] inline bool try_launch_q8p(sycl::queue& q, const ExactTeamArgs& a, int variant = 0,
-                                        sycl::event* ev = nullptr) {
+                                        const EventOut& ev = {}) {
     if (!q.is_in_order() || !q8p_team_ok(a)) return false;
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
     const int width = team_width(a);

@@ -38,6 +38,7 @@
 #include <array>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace b70::muse::kq {
 
@@ -428,12 +429,27 @@ struct SimtXmxKernel : Props {
                     V wl[4], wh[4];
                     split<int8_t>(less32((q & 0x0F0F0F0Fu) | (((h >> uint32_t(grp * 2)) & 0x03030303u) << 4u)), wl);
                     split<int8_t>(less32(((q >> 4u) & 0x0F0F0F0Fu) | (((h >> uint32_t(grp * 2 + 4)) & 0x03030303u) << 4u)), wh);
-                    #pragma unroll
-                    for (int m = 0; m < MR; ++m) {
-                        V v = acc.template select<16, 1>((m * R + i) * 16);
-                        v = fma(s1, dot(wl, xl[m], i), v);
-                        v = fma(s2, dot(wh, xh[m], i), v);
-                        acc.template select<16, 1>((m * R + i) * 16) = v;
+                    if constexpr (R == 1 && MR > 8) {
+                        // The dot products of all rows first. Next to its fma, the second one would stay in an accumulator register, which
+                        // mad only takes as its first factor: s2 and it trade places, and of two NaNs the other one gets through.
+                        V p1[MR], p2[MR];
+                        #pragma unroll
+                        for (int m = 0; m < MR; ++m) p1[m] = dot(wl, xl[m], i), p2[m] = dot(wh, xh[m], i);
+                        #pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            V v = acc.template select<16, 1>((m * R + i) * 16);
+                            v = fma(s1, p1[m], v);
+                            v = fma(s2, p2[m], v);
+                            acc.template select<16, 1>((m * R + i) * 16) = v;
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            V v = acc.template select<16, 1>((m * R + i) * 16);
+                            v = fma(s1, dot(wl, xl[m], i), v);
+                            v = fma(s2, dot(wh, xh[m], i), v);
+                            acc.template select<16, 1>((m * R + i) * 16) = v;
+                        }
                     }
                 }
             }
@@ -1309,15 +1325,14 @@ struct ExactPick {
     int R;
     bool past_l2, x2d;
 };
-// PastL2 is for Q5_K only: past L2, Q6_K takes about twice the time at up to 8 rows. R = 1 is faster than R = 2 for Q6_K at 16 rows too,
-// but gives a few NaN results the other sign when the inputs hold both Inf and NaN.
+// PastL2 is for Q5_K only: past L2, Q6_K takes about twice the time at up to 8 rows.
 inline constexpr ExactPick exact_pick(uint32_t type, int width, int MR) noexcept {
     const bool wide = width >= 16384;
     const ExactPick before{exact_lanes(width, MR), false, false};
-    if (MR > 8) return {type == GGML_Q5_K ? 1 : 2, false, true};
+    if (MR > 8) return {1, false, true};
     if (type == GGML_Q5_K) {
         if (MR <= 4) return wide && MR <= 2 ? before : ExactPick{4, true, false};
-        return wide && MR >= 7 ? ExactPick{2, false, true} : before;
+        return wide && MR >= 6 ? ExactPick{2, false, true} : before;
     }
     if (wide) return before;
     return MR == 8 ? ExactPick{4, false, true} : before;
@@ -1328,9 +1343,9 @@ inline void submit_exact_rows(sycl::queue& q, const Args& a, int width, int forc
     const ExactPick p = fast && !force_lanes ? exact_pick(Q::TYPE, width, MR)
                                              : ExactPick{force_lanes ? force_lanes : exact_lanes(width, MR), false, false};
     if constexpr (MR > 8) {
-        if (p.x2d) return submit_exact<SimtXmxKernel<Q, MR, Q::TYPE == GGML_Q5_K ? 1 : 2, false, true>>(q, a, width);
+        if (p.x2d) return submit_exact<SimtXmxKernel<Q, MR, 1, false, true>>(q, a, width);
     } else if constexpr (MR > 4) {
-        if constexpr (Q::TYPE == GGML_Q5_K && MR >= 7)
+        if constexpr (Q::TYPE == GGML_Q5_K && MR >= 6)
             if (p.x2d) return submit_exact<SimtXmxKernel<Q, MR, 2, false, true>>(q, a, width);
         if constexpr (Q::TYPE == GGML_Q6_K && MR == 8)
             if (p.x2d) return submit_exact<SimtXmxKernel<Q, MR, 4, false, true>>(q, a, width);
@@ -1344,15 +1359,28 @@ inline void submit_exact_rows(sycl::queue& q, const Args& a, int width, int forc
     submit_exact<SimtXmxKernel<Q, MR, 2>>(q, a, width);
 }
 
-#ifndef B70_MUSE_KQ_NO_EXACT
+// rows: 1 .. 8 or 16.
 template <class Q>
-inline void exact_rows(sycl::queue& q, const Args& a, int width, int rows, int force_lanes = 0) {
-    const bool fast = simtxmx_fast();
-    const auto go = [&](auto mr) { submit_exact_rows<Q, decltype(mr)::value>(q, a, width, force_lanes, fast); };
-    if (rows == 16) go(std::integral_constant<int, 16>{});
-    else with_rows_1to8(rows, go);
+inline void exact_rows(sycl::queue& q, const Args& a, int width, int rows, int force_lanes, bool fast) {
+    const auto go = [&]<int MR>() { return rows == MR && (submit_exact_rows<Q, MR>(q, a, width, force_lanes, fast), true); };
+    const bool done = [&]<int... I>(std::integer_sequence<int, I...>) { return (go.template operator()<I + 1>() || ...); }(std::make_integer_sequence<int, 8>{}) ||
+                      go.template operator()<16>();
+    if (!done) throw std::logic_error("Muse KQ: exact_rows");
+}
+// Any number of rows, in launches of 16 and then of at most 8. mats and x as in try_exact(), which has checked them.
+inline void exact_chunks(sycl::queue& q, const Mats& mats, const float* x, int K, int M, int force_lanes, bool fast) {
+    for (int m0 = 0; m0 < M;) {
+        const int rows = M - m0 >= 16 ? 16 : std::min(8, M - m0);
+        Mats part = mats;
+        for (int i = 0; i < part.count; ++i) part.y[i] += size_t(m0) * part.n[i];
+        Args a = args(part, K, rows);
+        a.X = x + size_t(m0) * K;
+        with_format(mats.type, [&](auto fmt) { exact_rows<decltype(fmt)>(q, a, mats.width(), rows, force_lanes, fast); });
+        m0 += rows;
+    }
 }
 
+#ifndef B70_MUSE_KQ_NO_EXACT
 // P and sx of x in xmx_scratch_pool(), from the launch before if options.tag says that they are there. ready() splits x if not, and is
 // for the caller that is about to launch.
 struct ExactPlanes {
@@ -1430,11 +1458,8 @@ static_assert(gemm_tiles(GGML_Q5_K, 256, 6656, 256).mt == 2 && gemm_tiles(GGML_Q
         planes.ready(q);
         // ExactPrefillKernel wins below 32 rows, and through 64 rows on wide gate_up (Shape B covers 256 rows/WG).
         if (options.team && M >= (width > 16384 ? 65 : 32)) {
-            sycl::event ev;
-            if (exact_team::try_launch_kq(q, int(mats.type), team_args(mats, planes), 0, &ev)) {
-                prof_emit(ev);
-                return true;
-            }
+            const auto emit = [](const sycl::event& e) { prof_emit(e); };   // every band has its own
+            if (exact_team::try_launch_kq(q, int(mats.type), team_args(mats, planes), 0, +emit)) return true;
         }
         const Args a = args(mats, K, M);
         with_format(mats.type, [&](auto fmt) {
@@ -1448,15 +1473,7 @@ static_assert(gemm_tiles(GGML_Q5_K, 256, 6656, 256).mt == 2 && gemm_tiles(GGML_Q
         });
         return true;
     }
-    for (int m0 = 0; m0 < M;) {
-        const int rows = M - m0 >= 16 ? 16 : std::min(8, M - m0);
-        Mats part = mats;
-        for (int i = 0; i < part.count; ++i) part.y[i] += size_t(m0) * part.n[i];
-        Args a = args(part, K, rows);
-        a.X = x + size_t(m0) * K;
-        with_format(mats.type, [&](auto fmt) { exact_rows<decltype(fmt)>(q, a, width, rows, force_lanes); });
-        m0 += rows;
-    }
+    exact_chunks(q, mats, x, K, M, force_lanes, simtxmx_fast());
     return true;
 }
 #endif   // B70_MUSE_KQ_NO_EXACT

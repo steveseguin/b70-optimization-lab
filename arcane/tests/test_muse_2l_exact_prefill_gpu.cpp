@@ -5,7 +5,8 @@
 // /tmp/muse_2l_ref/, runs try_launch_kq / try_launch_q8p and asserts byte-exact (memcmp == 0, 0-ULP) equality.
 //
 //   (-DMUSE_2L_GEN_REF=1)  build golden /tmp/muse_2l_ref/ref_*.bin, packed weights w_*.bin and baseline bench.txt
-//   (default)              run 0-ULP verification, refusal/alignment/edge checks and cold-DRAM bench (128 MiB L2 flush)
+//   (default)              run 0-ULP verification, refusal/alignment/edge checks and cold-DRAM bench (128 MiB L2 flush). Every matrix y0 .. y3
+//                          is compared, and M = 257, 511, 513 around the bands of 256 rows on the goldens of M = 512 (odd_bands)
 //   -DMUSE_2L_SWEEP=1      also loop variant = 1..24 (skipping any variant where try_launch_* returns false)
 //
 // CLI: --no-bench   --rounds N (default 5)   --no-ref-check (bench only)
@@ -848,6 +849,92 @@ void run_cases(sycl::queue& q, WeightBank& bank, const std::vector<CaseSpec>& ca
     }
 }
 
+// Wave-2S: M = 257, 511, 513, around the bands of 256 rows. Rows 0 .. 511 have the x of the M = 512 golden of the same case, so that
+// golden is theirs too, for every matrix y0 .. y3. All rows, row 512 included, also have to match the one launch of Shape B bit for bit,
+// with no tolerance for other NaN bits. And the profile has to see one event per launch.
+std::vector<sycl::event>& seen_events() { static std::vector<sycl::event> v; return v; }
+void see_event(const sycl::event& e) { seen_events().push_back(e); }
+void odd_bands(sycl::queue& q, WeightBank& bank, const std::vector<CaseSpec>& cases) {
+    int n_cells = 0, n_golden = 0, n_banded = 0;
+    size_t mats_max = 0, nans = 0, nan_other = 0;
+    for (const auto& base : cases) {
+        const bool golden = base.edge == 0 && base.M == 512, special = base.edge == 3 && base.M == 64;
+        if (!golden && !special) continue;
+        for (int M : {257, 511, 513}) {
+            CaseSpec c = base;
+            c.M = M;
+            c.Mpad = (M + 31) / 32 * 32;
+            std::vector<const uint8_t*> wp;
+            for (size_t i = 0; i < c.ns.size(); ++i) wp.push_back(bank.dev_ptr(c.type, c.ns[i], c.K, uint32_t(c.seed), c.edge));
+            Buffer<float> dX(q, size_t(M) * c.K), dSX(q, size_t(c.K / 32) * c.Mpad);
+            dX.put_vec(make_x(M, c.K, uint32_t(c.seed) ^ 0xabcdefu, c.edge));
+            Buffer<bf> dP(q, size_t(2) * c.Mpad * c.K);
+            split_x_2(q, dX.p, dP.p, dSX.p, M, c.Mpad, c.K);
+            q.wait_and_throw();
+            const auto run = [&](bool one, std::vector<std::vector<float>>& out) {
+                std::vector<std::unique_ptr<Buffer<float>>> ybuf;
+                std::vector<float*> yp;
+                for (int n : c.ns) {
+                    ybuf.emplace_back(std::make_unique<Buffer<float>>(q, size_t(M) * n + 256));
+                    ybuf.back()->fill_bytes(0x7e);
+                    yp.push_back(ybuf.back()->p);
+                }
+                et::ExactTeamArgs a;
+                fill_args(c, wp, yp, dP.p, c.type == GGML_Q5_K ? dSX.p : nullptr, a);
+                if (!ok_of(c.type, a)) return false;
+                bool ok;
+                if (one) ok = c.type == GGML_Q8_0_P ? et::launch_q8_shape<2, 2, 16, 1, 64>(q, a, {}) : et::launch_shape_b<64>(q, c.type, a, {});
+                else {
+                    seen_events().clear();
+                    ok = c.type == GGML_Q8_0_P ? et::try_launch_q8p(q, a, 0, see_event) : et::try_launch_kq(q, c.type, a, 0, see_event);
+                    const bool bands = c.type != GGML_Q8_0_P && et::team_width(a) > 512 && et::all_n32(a) && et::team_v2();
+                    const size_t want = bands ? size_t(M + 255) / 256 : 1;
+                    n_banded += bands;
+                    check(seen_events().size() == want, "events " + std::to_string(seen_events().size()) + " of " + std::to_string(want) + ": " + c.key + " as M=" + std::to_string(M));
+                }
+                q.wait_and_throw();
+                if (!ok) return false;
+                for (size_t i = 0; i < c.ns.size(); ++i) out.push_back(ybuf[i]->get(size_t(M) * c.ns[i] + 256));
+                return true;
+            };
+            std::vector<std::vector<float>> got, one;
+            if (!run(false, got)) continue;   // refused shapes are the business of run_cases
+            ++n_cells;
+            mats_max = std::max(mats_max, c.ns.size());
+            const bool have_one = run(true, one);
+            std::vector<float> want;
+            if (golden) {
+                size_t total = 0;
+                for (int n : c.ns) total += size_t(512) * size_t(n);
+                want = read_floats(rpath(base.key), total);
+            }
+            size_t off = 0;
+            for (size_t i = 0; i < c.ns.size(); ++i) {
+                const std::string tag = c.key + " as M=" + std::to_string(M) + " y" + std::to_string(i);
+                const size_t cnt = size_t(M) * c.ns[i];
+                bool guard = true;
+                for (size_t g = cnt; g < got[i].size(); ++g) guard = guard && sycl::bit_cast<uint32_t>(got[i][g]) == 0x7e7e7e7eu;
+                check(guard, "guard " + tag);
+                if (golden) {
+                    check(std::memcmp(got[i].data(), want.data() + off, size_t(std::min(M, 512)) * c.ns[i] * 4) == 0, "golden rows " + tag);
+                    off += size_t(512) * c.ns[i];
+                    ++n_golden;
+                }
+                if (have_one) {
+                    for (size_t j = 0; j < cnt; ++j) {
+                        nans += std::isnan(one[i][j]);
+                        nan_other += std::isnan(one[i][j]) && std::isnan(got[i][j]) && sycl::bit_cast<uint32_t>(one[i][j]) != sycl::bit_cast<uint32_t>(got[i][j]);
+                    }
+                    check(std::memcmp(got[i].data(), one[i].data(), cnt * 4) == 0, "strict vs one launch " + tag);
+                }
+            }
+        }
+    }
+    std::printf("ODD BANDS M=257,511,513: %d launches (%d banded), %d matrices against goldens, up to y%zu, %zu NaN, %zu with other bits\n",
+                n_cells, n_banded, n_golden, mats_max - 1, nans, nan_other);
+    std::fflush(stdout);
+}
+
 double time_flush_launch(sycl::queue& q, void* flush_buf, int& ftag, const std::function<void()>& f) {
     flush_l2(q, flush_buf, ftag);
     q.wait_and_throw();
@@ -896,7 +983,10 @@ int main(int argc, char** argv) {
     // Also verify team variant=0 against freshly generated goldens right away.
     run_cases(q, bank, cases, 0, 0, false, accepted, refused);
 #else
-    if (!only_bench) run_cases(q, bank, cases, 0, 0, false, accepted, refused);
+    if (!only_bench) {
+        run_cases(q, bank, cases, 0, 0, false, accepted, refused);
+        odd_bands(q, bank, cases);
+    }
 #ifdef MUSE_2L_SWEEP
     {
         int dummy = 0, dummy_r = 0;
@@ -1025,17 +1115,18 @@ int main(int argc, char** argv) {
 #ifdef MUSE_2L_SWEEP
                 // ABBA of the variants against variant 0 (4 is the one launch before Wave-2R), L2 flushed before each launch, and the bits of each against variant 0.
                 if (!bc.mixed_qkv) {
-                    const size_t nf = size_t(M) * bc.ns[0];
+                    const size_t n0 = size_t(M) * bc.ns[0], n1 = bc.ns.size() > 1 ? size_t(M) * bc.ns[1] : 0;
                     launch_of(q, bc.type, ta, 0);
                     q.wait();
-                    const auto want0 = y0.get(nf);
+                    const auto want0 = y0.get(n0), want1 = y1.get(n1);
                     std::vector<int> vs{0};
                     for (int v : {4, 5, 10, 11}) {
                         y0.fill_bytes(0x7e);
+                        y1.fill_bytes(0x7e);
                         if (!launch_of(q, bc.type, ta, v)) continue;
                         q.wait();
-                        const auto got = y0.get(nf);
-                        check(std::memcmp(got.data(), want0.data(), nf * 4) == 0, "sweep bits " + bc.key + " M=" + std::to_string(M) + " v=" + std::to_string(v));
+                        const auto got0 = y0.get(n0), got1 = y1.get(n1);
+                        check(std::memcmp(got0.data(), want0.data(), n0 * 4) == 0 && (!n1 || std::memcmp(got1.data(), want1.data(), n1 * 4) == 0), "sweep bits " + bc.key + " M=" + std::to_string(M) + " v=" + std::to_string(v));
                         vs.push_back(v);
                     }
                     std::vector<std::vector<double>> ts(vs.size());
