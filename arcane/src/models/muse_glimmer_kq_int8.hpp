@@ -1830,6 +1830,19 @@ inline bool m32_split_env() {
 }
 // Whether a launch of M rows takes those kernels.
 inline bool m32_split(int M) { return M > 16 && M <= kSplitRows && m32_split_env(); }
+// Wave-2Y, B70_MUSE_KQ_M32_KS7 = 1 (default) | 0, with m32_split() only: Q, K, V (4608 columns) or the attention gate (4096) in a launch of
+// their own. Three or four threads per 16 columns leave half of the card's 2048 threads idle and one of them 7 to 9 of the 26 tiles of 256 K.
+// Seven fill the card once and have at most 4 tiles each. Q8_0_P does not gain from more threads: there it is two halves of 16 rows with
+// three each, 1.07x. Cold DRAM, M = 24 / 32 (test_muse_2x_m32_split_gpu.cpp): Q6_K gate 1.20 / 1.22x, Q, K, V 1.12 / 1.14x, Q5_K 1.20 / 1.22x and
+// 1.13 / 1.15x. All four in one launch (8704 columns) would need two waves of threads, and the 16 tiles of `wo` divide by four.
+inline constexpr int kM32NormKs = 7, kM32Q8Ks = 3;
+inline bool m32_ks7_env() {
+    static const bool on = env_flag("B70_MUSE_KQ_M32_KS7", true);
+    return on;
+}
+inline bool m32_few_columns(int width, int K, int M) {
+    return m32_split(M) && K / 256 == 26 && (width == 4096 || width == 4608) && m32_ks7_env();
+}
 
 // Threads that split the K of 16 columns, up to 16 rows and with m32_split(). Four keep Q5_K busy. Q6_K waits for the memory more, and takes three where
 // four would not share the 256-K tiles evenly: `down` (78 tiles) and Q, K, V, gate (26), but not `wo` (16).
@@ -1995,6 +2008,11 @@ inline bool int8_p32_ok(const Mats& mats, const void* rows, size_t cap, int K, i
                     if (wn == 4) submit_head<Q, 4>(q, a, width);
                     else if (wn == 2) submit_head<Q, 2>(q, a, width);
                     else submit_head<Q, 1>(q, a, width);
+                }
+                else if (m32_few_columns(width, K, M)) {
+                    if constexpr (Q::TYPE == GGML_Q5_K)
+                        if (past_l2_m32(Q::TYPE, M, stream_l2_env().split)) return submit<SplitKernel<Q, kM32NormKs, 1, 1, false, kPastL2, false, false, 4>>(q, a, width);
+                    submit<SplitKernel<Q, kM32NormKs, 1, 1, false, 0, false, false, 4>>(q, a, width);
                 }
                 else if (m32_split(M)) {   // the splits of K and the hints of up to 16 rows
                     if constexpr (Q::TYPE == GGML_Q5_K)

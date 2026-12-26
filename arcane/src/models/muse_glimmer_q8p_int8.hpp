@@ -842,6 +842,7 @@ inline void int8_rows(sycl::queue& q, const Args& a, int width, int force_ks = 0
         if (a.K > 4096 && a.K <= 8192 && !kq::wide_norm(width, a.K) && few_rows_env().qkv_ks1)
             return kq::submit<Q8SplitKernel<1, 1>>(q, a, width);
     }
+    if (!force_ks && kq::m32_few_columns(width, a.K, a.M)) return kq::submit<Q8SplitKernel<kq::kM32Q8Ks, 2>>(q, a, width);   // Wave-2Y
     // Wave-2X cold-DRAM ABBA: at MT=4, only wide_norm WK>=2 (qkv_gate Q8_0_P: x1.06-1.08) beat WM=2.
     // WK=1 (qkv_ks1/wo_ahead) regressed 20-27%; !wide_norm WK=2/4 regressed 1-6% on Q8+Q6.
     const auto split = [&]<int WK>() {

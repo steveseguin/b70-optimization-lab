@@ -1424,13 +1424,19 @@ struct EsimdGqa16SplitKQ8S8V2 {
 // Wave 2X Track B: the 16 heads of one K/V head cooperate on one 16-key tile. Thread tid dequantizes key tid of K and V once,
 // directly into the two Xe2 VNNI layouts, and a work-group barrier publishes them to every head. Q and the accumulators stay in
 // registers; unlike the S8 path there is no Q quantization, P quantization, or V quantization. Two 8 KiB K/V buffers plus their
-// poison flags take 16.125 KiB of SLM. The next tile is staged while the current one is consumed, with one barrier per tile.
-template <int H_WG, int GRF, int AHEAD = 1, bool WIDE = false>
+// Two 8 KiB K/V buffers plus their poison flags take 16.125 KiB (T_WG=1, 16 flag words) or 16.25 KiB (T_WG>=2, 32 flag words) of SLM.
+// Wave 2Y adds T_WG row tiles to the same work-group. All T_WG * 16 threads share one staged tile; for T_WG==1 the 16 threads keep
+// Wave-2X's pair-interleaved VNNI stores, while for T_WG>=2 threads 0..31 each stage 1 key (0..15 V, 16..31 K) via scatter stores.
+// AHEAD=2 hides two GDDR6 tile reads. Inactive row tiles participate in staging and every barrier, but skip Q and output traffic.
+// T_WG=1/AHEAD=1 is the exact Wave-2X rollback.
+template <int H_WG, int GRF, int AHEAD = 1, bool WIDE = false, int T_WG = 1>
 struct EsimdGqa16SplitKQ8Slm {
     static constexpr int BQ = kXmxRows, BK = kXmxKeys, HD = 128, DT = HD / 16;
-    static_assert(H_WG == 16 && GRF == 128 && BQ == 8 && BK == 16 && AHEAD == 1);
+    static_assert(H_WG == 16 && GRF == 128 && BQ == 8 && BK == 16 && T_WG >= 1 && T_WG <= 4 && (T_WG & (T_WG - 1)) == 0);
+    static_assert((T_WG == 1 && AHEAD == 1) || (AHEAD == 2));
     static constexpr uint32_t kKvBytes = 2 * BK * HD * sizeof(sycl::half);
-    static constexpr uint32_t kFlagBytes = H_WG * sizeof(uint32_t);
+    static constexpr uint32_t kFlagWords = (T_WG == 1) ? uint32_t(H_WG) : 32u;
+    static constexpr uint32_t kFlagBytes = kFlagWords * sizeof(uint32_t);
     static constexpr uint32_t kBufBytes = kKvBytes + kFlagBytes;
     static constexpr uint32_t kVOffset = BK * HD * sizeof(sycl::half);
     static constexpr uint32_t kFlagsOffset = kKvBytes;
@@ -1452,11 +1458,14 @@ struct EsimdGqa16SplitKQ8Slm {
         constexpr auto a8 = es::properties{es::alignment<8>};
         es::slm_init<2 * kBufBytes>();
 
-        // All of these are uniform over the 16 threads: local range {1, 1, 16}, one row tile, split and K/V head per group.
+        // One split and K/V head per group. T_WG consecutive row tiles share the tile staged in this group's SLM.
         const int rt = int(it.get_global_id(0)), sp = int(it.get_group(1)), qh = int(it.get_global_id(2));
-        const int tid = int(it.get_local_id(2));
+        const int tid = int(it.get_local_id(2)), ltid = tid + int(it.get_local_id(0)) * H_WG;
         const int m0 = rt * BQ, kvh = qh / kXmxRatio;
-        if (m0 >= a.M) return;                         // the whole work-group returns together; it reaches no barrier
+        if constexpr (T_WG == 1) {
+            if (m0 >= a.M) return;                     // the whole work-group returns together; it reaches no barrier
+        }
+        const bool active = m0 < a.M;
 
         const int last_key = a.kv_pos + a.M - 1;
         const unsigned q_pitch = unsigned(a.n_heads * HD) * unsigned(sizeof(float)) - 1u;
@@ -1466,13 +1475,24 @@ struct EsimdGqa16SplitKQ8Slm {
         const auto first_key = [&](int i) SYCL_ESIMD_FUNCTION { return i >= a.prefix ? a.kv_pos + (i - a.prefix) * BK : a.lo + i * BK; };
 
         es::simd<hf, BQ * 16> q[DT];
-        #pragma unroll
-        for (int dt = 0; dt < DT; ++dt)
-            q[dt] = es::convert<hf>(es::simd<float, BQ * 16>(esx::lsc_load_2d<float, 16, BQ>(
-                a.Q + size_t(qh) * HD, q_pitch, unsigned(a.M) - 1u, q_pitch, dt * 16, m0)));
+        if constexpr (T_WG == 1) {
+            #pragma unroll
+            for (int dt = 0; dt < DT; ++dt)
+                q[dt] = es::convert<hf>(es::simd<float, BQ * 16>(esx::lsc_load_2d<float, 16, BQ>(
+                    a.Q + size_t(qh) * HD, q_pitch, unsigned(a.M) - 1u, q_pitch, dt * 16, m0)));
+        } else {
+            #pragma unroll
+            for (int dt = 0; dt < DT; ++dt) {
+                if (active)
+                    q[dt] = es::convert<hf>(es::simd<float, BQ * 16>(esx::lsc_load_2d<float, 16, BQ>(
+                        a.Q + size_t(qh) * HD, q_pitch, unsigned(a.M) - 1u, q_pitch, dt * 16, m0)));
+                else
+                    q[dt] = hf(0.0f);
+            }
+        }
 
-        // Split the 16 threads: tid 0..7 stage V (pairs 2*pair, 2*pair+1 -> contiguous 64 B slm_block_store<hf, 32>),
-        // tid 8..15 stage K (pairs -> 8 B aligned slm_scatter<uint64_t, 8>). Exact Xe2 VNNI layout, 16 flags total (0..7 K, 8..15 V).
+        // The first 16 threads stage K/V pairs directly in the exact Xe2 VNNI layouts. Additional row tiles share those reads.
+        // Two-bit per-key poison flags stay pre-shifted and disjoint for the std::plus<> reduction below.
         const auto dequant_key = [&](const int8_t* src, const hf* scales, int key, es::simd<hf, HD>& y) SYCL_ESIMD_FUNCTION -> uint32_t {
             const bool valid = key >= 0 && key <= last_key;
             es::simd<int8_t, HD> x = 0;
@@ -1496,16 +1516,29 @@ struct EsimdGqa16SplitKQ8Slm {
         };
         const auto prefetch_tile = [&](int i) SYCL_ESIMD_FUNCTION {
             if constexpr (AHEAD > 0) {
-                const bool is_k = tid >= 8;
-                const int pair = tid & 7, k0 = first_key(i) + pair * 2;
-                const int8_t* src = is_k ? a.K : a.V;
-                const hf* scales = is_k ? a.Ksc : a.Vsc;
                 constexpr auto hint = es::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
                 const es::simd<uint32_t, 2> lines(0u, 64u);
-                #pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const int key = k0 + e;
+                if constexpr (T_WG == 1) {
+                    const bool is_k = tid >= 8;
+                    const int pair = tid & 7, k0 = first_key(i) + pair * 2;
+                    const int8_t* src = is_k ? a.K : a.V;
+                    const hf* scales = is_k ? a.Ksc : a.Vsc;
+                    #pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int key = k0 + e;
+                        if (key >= 0 && key <= last_key) {
+                            const size_t row = size_t(key) * size_t(a.n_kv_heads) + size_t(kvh);
+                            es::prefetch(reinterpret_cast<const uint32_t*>(src + row * HD), lines, hint);
+                            es::prefetch(reinterpret_cast<const uint32_t*>(scales + row * 4), es::simd<uint32_t, 1>(0u), hint);
+                        }
+                    }
+                } else {
+                    if (ltid >= 32) return;
+                    const bool is_k = ltid >= 16;
+                    const int key_idx = ltid & 15, key = first_key(i) + key_idx;
                     if (key >= 0 && key <= last_key) {
+                        const int8_t* src = is_k ? a.K : a.V;
+                        const hf* scales = is_k ? a.Ksc : a.Vsc;
                         const size_t row = size_t(key) * size_t(a.n_kv_heads) + size_t(kvh);
                         es::prefetch(reinterpret_cast<const uint32_t*>(src + row * HD), lines, hint);
                         es::prefetch(reinterpret_cast<const uint32_t*>(scales + row * 4), es::simd<uint32_t, 1>(0u), hint);
@@ -1514,35 +1547,62 @@ struct EsimdGqa16SplitKQ8Slm {
             }
         };
         const auto stage = [&](int i, int buf) SYCL_ESIMD_FUNCTION {
-            const bool is_k = tid >= 8;
-            const int pair = tid & 7, k0 = first_key(i) + pair * 2;
             const uint32_t base = uint32_t(buf) * kBufBytes;
-            const int8_t* src = is_k ? a.K : a.V;
-            const hf* scales = is_k ? a.Ksc : a.Vsc;
-            es::simd<hf, HD> y0, y1;
-            const uint32_t b0 = dequant_key(src, scales, k0, y0);
-            const uint32_t b1 = dequant_key(src, scales, k0 + 1, y1);
-            const uint32_t bad_bits = (b0 | (b1 << 1)) << uint32_t(pair * 2);
-            es::slm_scalar_store<uint32_t>(base + kFlagsOffset + uint32_t(is_k ? pair : 8 + pair) * 4u, bad_bits);
-            if (is_k) {
-                const es::simd<uint32_t, 8> k_stride(0u, 64u);
-                auto w0 = y0.template bit_cast_view<uint32_t>();
-                auto w1 = y1.template bit_cast_view<uint32_t>();
-                #pragma unroll
-                for (int dt = 0; dt < DT; ++dt) {
-                    es::simd<uint32_t, 16> p32;
-                    p32.template select<8, 2>(0) = w0.template select<8, 1>(dt * 8);
-                    p32.template select<8, 2>(1) = w1.template select<8, 1>(dt * 8);
-                    es::slm_scatter<uint64_t, 8>(base + uint32_t(dt) * 512u + uint32_t(pair) * 8u + k_stride,
-                                                 p32.template bit_cast_view<uint64_t>());
+            if constexpr (T_WG == 1) {
+                const bool is_k = tid >= 8;
+                const int pair = tid & 7, k0 = first_key(i) + pair * 2;
+                const int8_t* src = is_k ? a.K : a.V;
+                const hf* scales = is_k ? a.Ksc : a.Vsc;
+                es::simd<hf, HD> y0, y1;
+                const uint32_t b0 = dequant_key(src, scales, k0, y0);
+                const uint32_t b1 = dequant_key(src, scales, k0 + 1, y1);
+                const uint32_t bad_bits = (b0 | (b1 << 1)) << uint32_t(pair * 2);
+                es::slm_scalar_store<uint32_t>(base + kFlagsOffset + uint32_t(is_k ? pair : 8 + pair) * 4u, bad_bits);
+                if (is_k) {
+                    const es::simd<uint32_t, 8> k_stride(0u, 64u);
+                    auto w0 = y0.template bit_cast_view<uint32_t>();
+                    auto w1 = y1.template bit_cast_view<uint32_t>();
+                    #pragma unroll
+                    for (int dt = 0; dt < DT; ++dt) {
+                        es::simd<uint32_t, 16> p32;
+                        p32.template select<8, 2>(0) = w0.template select<8, 1>(dt * 8);
+                        p32.template select<8, 2>(1) = w1.template select<8, 1>(dt * 8);
+                        es::slm_scatter<uint64_t, 8>(base + uint32_t(dt) * 512u + uint32_t(pair) * 8u + k_stride,
+                                                     p32.template bit_cast_view<uint64_t>());
+                    }
+                } else {
+                    #pragma unroll
+                    for (int dt = 0; dt < DT; ++dt) {
+                        es::simd<hf, 32> vnni;
+                        vnni.template select<16, 2>(0) = y0.template select<16, 1>(dt * 16);
+                        vnni.template select<16, 2>(1) = y1.template select<16, 1>(dt * 16);
+                        es::slm_block_store<hf, 32>(base + kVOffset + uint32_t(dt) * 512u + uint32_t(pair) * 64u, vnni, a64);
+                    }
                 }
             } else {
-                #pragma unroll
-                for (int dt = 0; dt < DT; ++dt) {
-                    es::simd<hf, 32> vnni;
-                    vnni.template select<16, 2>(0) = y0.template select<16, 1>(dt * 16);
-                    vnni.template select<16, 2>(1) = y1.template select<16, 1>(dt * 16);
-                    es::slm_block_store<hf, 32>(base + kVOffset + uint32_t(dt) * 512u + uint32_t(pair) * 64u, vnni, a64);
+                if (ltid >= 32) return;
+                const bool is_k = ltid >= 16;
+                const int key_idx = ltid & 15, key = first_key(i) + key_idx;
+                const int8_t* src = is_k ? a.K : a.V;
+                const hf* scales = is_k ? a.Ksc : a.Vsc;
+                es::simd<hf, HD> y;
+                const uint32_t bad = dequant_key(src, scales, key, y);
+                es::slm_scalar_store<uint32_t>(base + kFlagsOffset + uint32_t(is_k ? key_idx : 16 + key_idx) * 4u, bad << uint32_t(key_idx));
+                if (is_k) {
+                    const es::simd<uint32_t, 8> k_stride(0u, 64u);
+                    auto w = y.template bit_cast_view<uint32_t>();
+                    #pragma unroll
+                    for (int dt = 0; dt < DT; ++dt)
+                        es::slm_scatter<uint32_t, 8>(base + uint32_t(dt) * 512u + uint32_t(key_idx) * 4u + k_stride,
+                                                     es::simd<uint32_t, 8>(w.template select<8, 1>(dt * 8)));
+                } else {
+                    const es::simd<uint32_t, 16> v_stride(0u, 4u);
+                    auto v16 = y.template bit_cast_view<uint16_t>();
+                    #pragma unroll
+                    for (int dt = 0; dt < DT; ++dt)
+                        es::slm_scatter<uint16_t, 16>(base + kVOffset + uint32_t(dt) * 512u + uint32_t(key_idx >> 1) * 64u +
+                                                          uint32_t(key_idx & 1) * 2u + v_stride,
+                                                      es::simd<uint16_t, 16>(v16.template select<16, 1>(dt * 16)));
                 }
             }
         };
@@ -1553,7 +1613,7 @@ struct EsimdGqa16SplitKQ8Slm {
             const es::simd<uint32_t, BQ> nibble(0u, 4u);
             uint32_t nibbles;
             if constexpr (WIDE) nibbles = uint32_t(((rt & 2) ? a.depth_hi : a.depth) >> ((rt & 1) * 32));
-            else nibbles = uint32_t(a.depth >> (rt * 32));
+            else nibbles = active ? uint32_t(a.depth >> (rt * 32)) : 0u;
             es::simd<uint32_t, BQ> d = es::simd<uint32_t, BQ>(nibbles) >> nibble;
             d &= 15u;
             if constexpr (WIDE) d += (rt & 2) ? a.deep : 0u;
@@ -1593,15 +1653,19 @@ struct EsimdGqa16SplitKQ8Slm {
 
         if (begin < end) {
             stage(begin, 0);
-            if (begin + 1 < end) prefetch_tile(begin + 1);
+            #pragma unroll
+            for (int j = 1; j <= AHEAD; ++j)
+                if (begin + j < end) prefetch_tile(begin + j);
             es::barrier();
             int buf = 0;
             #pragma unroll 1
             for (int i = begin; i < end; ++i, buf ^= 1) {
                 const uint32_t base = uint32_t(buf) * kBufBytes;
-                auto flags = es::slm_block_load<uint32_t, H_WG>(base + kFlagsOffset, a64);
-                const uint32_t bad_k_mask = es::reduce<uint32_t>(es::simd<uint32_t, 8>(flags.template select<8, 1>(0)), std::plus<>{});
-                const uint32_t bad_v_mask = es::reduce<uint32_t>(es::simd<uint32_t, 8>(flags.template select<8, 1>(8)), std::plus<>{});
+                auto flags = es::slm_block_load<uint32_t, kFlagWords>(base + kFlagsOffset, a64);
+                const uint32_t bad_k_mask =
+                    es::reduce<uint32_t>(es::simd<uint32_t, kFlagWords / 2>(flags.template select<kFlagWords / 2, 1>(0)), std::plus<>{});
+                const uint32_t bad_v_mask =
+                    es::reduce<uint32_t>(es::simd<uint32_t, kFlagWords / 2>(flags.template select<kFlagWords / 2, 1>(kFlagWords / 2)), std::plus<>{});
                 const bool is_tail = WIDE ? i >= a.prefix : i == a.prefix;
                 const int k0 = first_key(i);
                 es::simd<float, BQ * 16> s = 0.0f;
@@ -1732,7 +1796,7 @@ struct EsimdGqa16SplitKQ8Slm {
                 }
                 if (i + 1 < end) {
                     stage(i + 1, buf ^ 1);
-                    if (i + 2 < end) prefetch_tile(i + 2);
+                    if (i + 1 + AHEAD < end) prefetch_tile(i + 1 + AHEAD);
                     es::barrier();
                 }
             }
@@ -1774,6 +1838,9 @@ struct EsimdGqa16SplitKQ8Slm {
                         for (int dt = 0; dt < DT; ++dt) acc[dt].template select<16, 1>(r * 16) = qnan;
             }
         }
+        if constexpr (T_WG > 1) {
+            if (!active) return;                       // all barriers are complete; only Q and output traffic were optional
+        }
         const unsigned o_pitch = unsigned(a.n_heads * HD) * unsigned(sizeof(float)) * unsigned(a.splits) - 1u;
         #pragma unroll
         for (int dt = 0; dt < DT; ++dt)
@@ -1805,6 +1872,16 @@ inline bool gqa16_q8_s8_v2_enabled() noexcept {
 inline bool gqa16_q8_slm_enabled() noexcept {
     static const bool on = [] {
         const char* const v = std::getenv("B70_MUSE_GQA16_Q8_SLM");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+// B70_MUSE_GQA16_Q8_SLM_TWG=1 (default) shares one AHEAD=2 tile across two row tiles at M=9..32 (T_WG=2 beat T_WG=4 by ~3% at M=32).
+// =0 restores Wave-2X T_WG=1/AHEAD=1; B70_MUSE_GQA16_Q8_SLM=0 still bypasses both SLM variants.
+inline bool gqa16_q8_slm_twg_enabled() noexcept {
+    static const bool on = [] {
+        const char* const v = std::getenv("B70_MUSE_GQA16_Q8_SLM_TWG");
         return !v || std::strcmp(v, "0") != 0;
     }();
     return on;
@@ -1856,10 +1933,19 @@ inline bool submit_gqa16_xmx_q8_s8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float
         }
     };
     if (v2 && slm && a.n_kv_heads == 2) {
-        if constexpr (H_WG == 16 && GRF == 128 && AHEAD == 1)
-            prof_emit(q.parallel_for(range, EsimdGqa16SplitKQ8Slm<H_WG, GRF, AHEAD, WIDE>{a}));
-        else
+        if constexpr (H_WG == 16 && GRF == 128 && AHEAD == 1) {
+            if (!gqa16_q8_slm_twg_enabled()) {
+                prof_emit(q.parallel_for(range, EsimdGqa16SplitKQ8Slm<H_WG, GRF, AHEAD, WIDE>{a}));
+            } else if (a.M <= 8) {
+                prof_emit(q.parallel_for(range, EsimdGqa16SplitKQ8Slm<H_WG, GRF, 2, WIDE, 1>{a}));
+            } else {
+                const size_t row_tiles = (rows + kXmxRows - 1) / kXmxRows;
+                const sycl::nd_range<3> shared({((row_tiles + 1) / 2) * 2, size_t(a.splits), heads}, {2, 1, size_t(H_WG)});
+                prof_emit(q.parallel_for(shared, EsimdGqa16SplitKQ8Slm<H_WG, GRF, 2, WIDE, 2>{a}));
+            }
+        } else {
             launch_s8();
+        }
     } else {
         launch_s8();
     }

@@ -10,10 +10,11 @@
 //              fused launches against separate ones, 17 .. 31 rows against 32, one hint against the other: the same bits
 //              HeadArgmaxSplitKernel: the argmax of the full logits of the new head
 //              nothing is written behind row M
+//              B70_MUSE_KQ_M32_KS7 (Wave-2Y): Q, K, V or the gate alone on seven threads per 16 columns. "ks7=0" is the third arm of those cells
 //   bench    M = 24, 32: ABBA behind a flush of 128 MiB, each arm on 96 MiB of weights or more. These call the kernels of both settings directly
 //
 //   (no flag)   all three.   --verify  the first two   --bench  the last   --rounds N  ABBA rounds (default 6, twice that many samples per arm)
-//   -DMUSE_2X_PARTS=<sum>    1: Q, K, V, gate, wo (17 kernels), 2: the head (10). Default 3: 26, as they share one
+//   -DMUSE_2X_PARTS=<sum>    1: Q, K, V, gate, wo (19 kernels), 2: the head (10). Default 3: 28, as they share one
 //
 // The fused launches of Q8_0_P with Q6_K or Q5_K are timed as a third arm, but q8p::mixed_ks() does not have them: at 16 rows they lost.
 //
@@ -221,6 +222,7 @@ template <class Q, int WK, int WN = 1> using Old = kq::SplitKernel<Q, WK, 2, WN,
 template <class Q, int WK, int WN = 1, int L1C = 0> using New = kq::SplitKernel<Q, WK, 1, WN, false, L1C, false, false, 4>;
 template <int WK> using Old8 = q8p::Q8SplitKernel<WK, 2>;
 template <int WK, int WN = 1, bool AHEAD = false> using New8 = q8p::Q8SplitKernel<WK, 1, Hint::none, false, 4, WN, AHEAD>;
+constexpr int kKs = kq::kM32NormKs, kQ8Ks = kq::kM32Q8Ks;
 template <class Q> using OldPick = kq::HeadArgmaxSplitKernel<Q, 2, kq::kArgmaxWn>;
 template <class Q, int L1C> using NewPick = kq::HeadArgmaxSplitKernel<Q, 1, kq::kArgmaxWn, L1C, 4>;
 
@@ -245,6 +247,7 @@ struct Cell {
     bool same_bits = false;        // as `before`
     Run twin = nullptr;            // other launches with the bits of `after`
     Run fused = nullptr, fused_twin = nullptr;
+    Run ks7_off = nullptr;         // `after` with B70_MUSE_KQ_M32_KS7 = 0, for the bench
     int width() const { int s = 0; for (const Part& p : parts) s += p.width(); return s; }
     size_t bytes() const { size_t s = 0; for (const Part& p : parts) s += weight_bytes(p.type, p.width(), K); return s; }
 };
@@ -300,11 +303,13 @@ std::vector<Cell> cells() {
     v.push_back({"qkv_gate Q6_K", kE, {{q6, all}}, one<Old<Q6, 4>>(), one<New<Q6, 3>>()});
     v.push_back({"qkv_gate Q8_0_P", kE, {{q8, all}}, one<Old8<2>>(), one<New8<2>>(), true});
     v.push_back({"qkv_gate Q6_K+Q5_K", kE, {{q6, qkv}, {q5, gate}}, two<Old<Q6, 4>, Old<Q5, 4>>(), both<Q6, Q5, 3, 3>(), false, two<New<Q6, 3>, New<Q5, 3>>()});
-    // Not the splits of `after` on the Q8_0_P side: 4 threads, whose bits are those of Wave-2W.
-    v.push_back({"qkv_gate Q8_0_P+Q6_K", kE, {{q8, qkv}, {q6, gate}}, two<Old8<4>, Old<Q6, 4>>(), two<Old8<4>, New<Q6, 3>>(), false, nullptr,
-                 both<Q80, Q6, 4, 3>(), two<Old8<4>, New<Q6, 3>>()});
-    v.push_back({"qkv_gate Q8_0_P+Q5_K", kE, {{q8, qkv}, {q5, gate}}, two<Old8<4>, Old<Q5, 4>>(), two<Old8<4>, New<Q5, 4, 1, kq::kPastL2>>(), false, nullptr,
-                 both<Q80, Q5, 4, 3>(), two<Old8<4>, New<Q5, 3>>()});
+    // fused_twin: 4 threads on the Q8_0_P side, whose bits are those of Wave-2W.
+    v.push_back({"qkv_gate Q8_0_P+Q6_K", kE, {{q8, qkv}, {q6, gate}}, two<Old8<4>, Old<Q6, 4>>(), two<Old8<kQ8Ks>, New<Q6, kKs>>(), false, nullptr,
+                 both<Q80, Q6, 4, 3>(), two<Old8<4>, New<Q6, 3>>(), two<Old8<4>, New<Q6, 3>>()});
+    v.push_back({"qkv_gate Q8_0_P+Q5_K", kE, {{q8, qkv}, {q5, gate}}, two<Old8<4>, Old<Q5, 4>>(), two<Old8<kQ8Ks>, New<Q5, kKs, 1, kq::kPastL2>>(), false, nullptr,
+                 both<Q80, Q5, 4, 3>(), two<Old8<4>, New<Q5, 3>>(), two<Old8<4>, New<Q5, 4, 1, kq::kPastL2>>()});
+    v.push_back({"qkv_gate Q5_K+Q6_K", kE, {{q5, qkv}, {q6, gate}}, two<Old<Q5, 4>, Old<Q6, 4>>(), two<New<Q5, kKs, 1, kq::kPastL2>, New<Q6, kKs>>(), false, two<New<Q5, kKs>, New<Q6, kKs>>(),
+                 nullptr, nullptr, two<New<Q5, 4, 1, kq::kPastL2>, New<Q6, 3>>()});
     v.push_back({"wo Q5_K", kWoK, {{q5, wo}}, one<Old<Q5, 4>>(), one<New<Q5, 4, 1, kq::kPastL2>>(), false, one<New<Q5, 4>>()});
     v.push_back({"wo Q6_K", kWoK, {{q6, wo}}, one<Old<Q6, 4>>(), one<New<Q6, 4>>()});
     v.push_back({"wo Q8_0_P", kWoK, {{q8, wo}}, one<Old8<1>>(), one<Old8<1>>(), true});
@@ -564,6 +569,9 @@ void wiring(World& s) {
     const Cell a5{"", kE, {{GGML_Q5_K, all}}, {}, {}}, a6{"", kE, {{GGML_Q6_K, all}}, {}, {}}, a8{"", kE, {{GGML_Q8_0_P, all}}, {}, {}};
     const Cell w5{"", kWoK, {{GGML_Q5_K, {kE}}}, {}, {}}, w6{"", kWoK, {{GGML_Q6_K, {kE}}}, {}, {}}, w8{"", kWoK, {{GGML_Q8_0_P, {kE}}}, {}, {}};
     const Cell q8{"", kE, {{GGML_Q8_0_P, qkv}}, {}, {}};
+    const bool ks7 = on && kq::m32_ks7_env();
+    std::printf("NUM   wiring with B70_MUSE_KQ_M32_KS7=%d\n", int(kq::m32_ks7_env()));
+    if (!std::getenv("B70_MUSE_KQ_M32_KS7")) check(kq::m32_ks7_env(), "the default of KS7 is 1");
     for (int M : {17, 24, 31, 32}) {
         const void* const split5 = !on ? tag<Old<Q5, 4>>() : l2.split ? tag<New<Q5, 4, 1, kq::kPastL2>>() : tag<New<Q5, 4>>();
         expect(kind(a5, M), split5, "qkv_gate Q5_K", M);
@@ -571,7 +579,13 @@ void wiring(World& s) {
         expect(kind(a6, M), on ? tag<New<Q6, 3>>() : tag<Old<Q6, 4>>(), "qkv_gate Q6_K", M);
         expect(kind(w6, M), on ? tag<New<Q6, 4>>() : tag<Old<Q6, 4>>(), "wo Q6_K", M);
         expect(kind(a8, M), on ? tag<New8<2>>() : tag<Old8<2>>(), "qkv_gate Q8_0_P", M);
-        expect(kind(q8, M), tag<Old8<4>>(), "qkv Q8_0_P", M);
+        expect(kind(q8, M), ks7 ? tag<Old8<kQ8Ks>>() : tag<Old8<4>>(), "qkv Q8_0_P", M);
+        for (const std::vector<int>& some : {qkv, gate}) {
+            const Cell n5{"", kE, {{GGML_Q5_K, some}}, {}, {}}, n6{"", kE, {{GGML_Q6_K, some}}, {}, {}};
+            const std::string of = some.size() > 1 ? "qkv " : "gate ";
+            expect(kind(n5, M), !ks7 ? split5 : l2.split ? tag<New<Q5, kKs, 1, kq::kPastL2>>() : tag<New<Q5, kKs>>(), of + "Q5_K", M);
+            expect(kind(n6, M), !on ? tag<Old<Q6, 4>>() : ks7 ? tag<New<Q6, kKs>>() : tag<New<Q6, 3>>(), of + "Q6_K", M);
+        }
         expect(kind(w8, M), tag<Old8<1>>(), "wo Q8_0_P", M);
         expect(kind(w8, M, 1), tag<Old8<1>>(), "wo Q8_0_P force_ks=1", M);
         expect(kind(w8, M, 2), tag<Old8<2>>(), "wo Q8_0_P force_ks=2", M);
@@ -691,6 +705,7 @@ int run(int argc, char** argv) {
         for (const Cell& c : list)
             for (int M : {24, 32}) {
                 std::vector<Arm> arms{{"split=0", c.before}, {"split=1", c.after}};
+                if (c.ks7_off) arms.push_back({"ks7=0", c.ks7_off});
                 if (c.fused) arms.push_back({"fused", c.fused});
                 bench(s, c, c.name, arms, M, rounds);
             }

@@ -591,9 +591,12 @@ class MuseGlimmerGraph final : public ModelGraph {
     // B70_MUSE_DF2_HEAD_TOPK = 0 (default) | 1: a Q5_K / Q6_K head and the drafter's top 16 in one int8 launch without logits. Drafts only.
     // B70_MUSE_DF2_HEAD_SHORTLIST = auto | 0 (all) | 16384 .. 202048: it scores that many rows and the active context bands of 16 rows.
     // Wave-2U, B70_MUSE_DF2_HEAD_FREQ_FILE = unset (muse-vocab-freq.txt in share) | a file | none: the most frequent tokens first, one id a
-    // line. With it those rows are the most frequent ones, copied from the head (134 MiB of Q5_K at 30720, which auto then is), and hold
-    // 98 to 99.9% of code/math/prose tokens. Without it they are the first of the vocabulary (auto: 49152), which miss 4 to 11%.
+    // line. With it those rows are the most frequent ones, copied from the head (auto: 49152, 215 MiB of Q5_K, or 30720, 134 MiB, where that
+    // does not fit), and 30720 hold 98 to 99.9% of code/math/prose tokens. Without it they are the first 49152, which miss 4 to 11%.
     const bool df2_head_topk_env_ = env_flag("B70_MUSE_DF2_HEAD_TOPK", false);
+    // Wave-2Y, B70_MUSE_DF2_EXTRA_LRU = 1 (default) | 0: when the context has more bands than a launch takes, a new one replaces the one
+    // not seen for the longest time. 0: the first ones stay until the next request, and new ones are not scored.
+    const bool df2_extra_lru_ = env_flag("B70_MUSE_DF2_EXTRA_LRU", true);
     // Wave-2W, B70_MUSE_DF2_HEAD_FAST_LL = 1 (default) | 0: under B70_MUSE_DF2_FAST_DRAFT=1 in Lossless, allow the drafter's head
     // projection to use kq_int8 (target verification remains 100% exact 0-ULP). Small rows < min_m stay on SimtXmx.
     const bool df2_head_fast_ll_ = env_flag("B70_MUSE_DF2_HEAD_FAST_LL", true);
@@ -614,47 +617,111 @@ class MuseGlimmerGraph final : public ModelGraph {
     }
 
     int df2_base_bands_ = 0;                  // 0: no launch that reads bands
-    std::vector<uint16_t> df2_extra_bands_;   // each once, in the order they came. Never reallocated: a launch may be reading it
-    std::vector<uint8_t> df2_band_seen_;
+    // The bands of 16 rows that the context added to the shortlist, each once, with its skip mask (see Df2HeadTopKArgs).
+    // The launch copies its lists from host memory after it returned, so it never gets the lists that touch() and reset() change, but a
+    // snapshot of them. propose_with() drains the queue on every path, so a snapshot is long read when the ring comes back to it.
+    class Df2ExtraBands {
+    public:
+        static constexpr int kCap = muse::kq::kDf2HeadMaxExtraBands, kSlots = 4;
+        struct View {
+            const uint16_t* bands;
+            const uint16_t* skip;
+            int count;
+        };
+        void init(int vocab_bands, bool lru) {
+            at_.assign(size_t(vocab_bands), kNone);
+            lru_ = lru;
+            reset();
+        }
+        bool enabled() const { return !at_.empty(); }
+        void reset() {
+            std::fill(at_.begin(), at_.end(), kNone);
+            count_ = 0;
+            newest_ = oldest_ = kNone;
+        }
+        // pinned counts when the band is new: it then stays until reset().
+        void touch(size_t band, uint16_t skip, bool pinned) {
+            if (band >= at_.size()) return;
+            uint16_t e = at_[band];
+            if (e != kNone) {
+                if (!lru_ || pinned_[e] || e == newest_) return;
+                unlink(e);
+            } else {
+                if (count_ < kCap) {
+                    e = uint16_t(count_++);
+                } else {
+                    if (!lru_ || oldest_ == kNone) return;
+                    e = oldest_;
+                    unlink(e);
+                    at_[band_[e]] = kNone;
+                }
+                at_[band] = e;
+                band_[e] = uint16_t(band);
+                skip_[e] = skip;
+                pinned_[e] = pinned;
+                if (pinned) return;   // never in the list, so never the oldest
+            }
+            older_[e] = newest_;
+            newer_[e] = kNone;
+            (newest_ == kNone ? oldest_ : newer_[newest_]) = e;
+            newest_ = e;
+        }
+        // Valid for the next kSlots - 1 calls.
+        View snapshot() {
+            slot_ = (slot_ + 1) % kSlots;
+            std::copy_n(band_.begin(), count_, ring_[slot_].bands.begin());
+            std::copy_n(skip_.begin(), count_, ring_[slot_].skip.begin());
+            return {ring_[slot_].bands.data(), ring_[slot_].skip.data(), count_};
+        }
+
+    private:
+        static constexpr uint16_t kNone = 0xFFFF;
+        using List = std::array<uint16_t, size_t(kCap)>;
+        struct Slot {
+            List bands{}, skip{};
+        };
+        void unlink(uint16_t e) {
+            (newer_[e] == kNone ? newest_ : older_[newer_[e]]) = older_[e];
+            (older_[e] == kNone ? oldest_ : newer_[older_[e]]) = newer_[e];
+        }
+        bool lru_ = true;
+        int count_ = 0;
+        std::vector<uint16_t> at_;   // [vocab / 16]: the entry of a band
+        List band_{}, skip_{}, newer_{}, older_{};   // by entry
+        std::array<bool, size_t(kCap)> pinned_{};
+        uint16_t newest_ = kNone, oldest_ = kNone;
+        std::array<Slot, size_t(kSlots)> ring_{};
+        int slot_ = 0;
+    };
+    Df2ExtraBands df2_extra_bands_;
     // Wave-2U, all empty without a permuted shortlist. Row i of df2_short_head_ is row df2_base_tok_ids_[i] of head_, in the same tiles.
     uint8_t* df2_short_head_ = nullptr;       // both belong to devs_[0]
     uint32_t* df2_base_tok_ids_ = nullptr;
     std::vector<uint8_t> tok_in_base_;        // [vocab]
     std::vector<uint16_t> band_base_mask_;    // [vocab / 16], bit r: token band * 16 + r is in the base
-    std::vector<uint16_t> df2_extra_skip_;    // the masks of df2_extra_bands_, under the same rules
     // The committed tokens, for find_ngram_graft(). history_ belongs to the prompt lookup, which never runs beside an assistant.
     static constexpr size_t kDraftHist = 8192;
     std::vector<int32_t> draft_hist_;         // the last kDraftHist of them count, and up to as many again wait for the next trim
 
-    void record_df2_token(int32_t tok) {
-        if (tok < 0 || tok >= cfg_.vocab_size) return;   // a picture
+    void record_df2_token(int32_t tok, bool pinned = false) {
+        if (!df2_extra_bands_.enabled() || tok < 0 || tok >= cfg_.vocab_size) return;   // the last: a picture
         const size_t band = size_t(tok) / 16;
-        const bool in_base = df2_short_head_ ? tok_in_base_[size_t(tok)] != 0 : band < size_t(df2_base_bands_);
-        if (in_base || band >= df2_band_seen_.size() || df2_band_seen_[band] ||
-            df2_extra_bands_.size() >= size_t(muse::kq::kDf2HeadMaxExtraBands)) return;
-        df2_band_seen_[band] = 1;
-        df2_extra_bands_.push_back(uint16_t(band));
-        if (df2_short_head_) df2_extra_skip_.push_back(band_base_mask_[band]);
+        if (df2_short_head_ ? tok_in_base_[size_t(tok)] != 0 : band < size_t(df2_base_bands_)) return;
+        df2_extra_bands_.touch(band, df2_short_head_ ? band_base_mask_[band] : uint16_t(0), pinned);
     }
     void record_df2_tokens(const int32_t* toks, size_t count) {
         for (size_t i = 0; i < count; ++i) record_df2_token(toks[i]);
     }
-    // Only between launches. df2_band_seen_ stays empty, and nothing is recorded, where every band is scored or none.
     void reset_df2_bands() {
-        df2_extra_bands_.clear();
-        df2_extra_skip_.clear();
-        std::fill(df2_band_seen_.begin(), df2_band_seen_.end(), uint8_t(0));
+        df2_extra_bands_.reset();
         for (int32_t tok = 200000; tok < 200032; ++tok)   // all special tokens, end of turn among them
-            record_df2_token(tok);
+            record_df2_token(tok, true);
     }
+    // Without init() nothing is recorded: every band is scored, or none.
     void init_df2_bands() {
         const int bands = cfg_.vocab_size / 16;
         df2_base_bands_ = df2_shortlist_ > 0 && df2_shortlist_ < cfg_.vocab_size ? df2_shortlist_ / 64 * 4 : bands;
-        if (df2_base_bands_ < bands) {
-            df2_band_seen_.resize(size_t(bands));
-            df2_extra_bands_.reserve(size_t(muse::kq::kDf2HeadMaxExtraBands));
-            if (df2_short_head_) df2_extra_skip_.reserve(size_t(muse::kq::kDf2HeadMaxExtraBands));
-        }
+        if (df2_base_bands_ < bands) df2_extra_bands_.init(bands, df2_extra_lru_);
         reset_df2_bands();
     }
 
@@ -684,19 +751,42 @@ class MuseGlimmerGraph final : public ModelGraph {
         return why = "no muse-vocab-freq.txt", "";
     }
     // Copies the most frequent rows of the head. False: `why` says why not, nothing was allocated and the shortlist stays the first rows.
-    // budget: device bytes no later allocation counts on.
+    // budget: device bytes no later allocation counts on. auto_rows: the most rows of kAutoRows that fit.
     bool init_df2_short_head(bool auto_rows, size_t budget, std::string& why) {
+        static constexpr int kAutoRows[] = {49152, 30720};
         const std::string path = find_df2_freq_file(why);
         if (path.empty()) return false;
         if ((head_.type != GGML_Q5_K && head_.type != GGML_Q6_K) || head_.N != cfg_.vocab_size || head_.K != cfg_.n_embd)
             return why = "the head is not a whole Q5_K / Q6_K matrix", false;
-        const int rows = (auto_rows ? 30720 : df2_shortlist_) / 64 * 64;
+        if (!auto_rows) return copy_df2_short_head(path, df2_shortlist_ / 64 * 64, budget, why);
+        std::string refused;
+        for (const int rows : kAutoRows) {
+            bool file_err = false;
+            if (copy_df2_short_head(path, rows, budget, why, &file_err)) {
+                std::fprintf(stderr, "[Muse] df2_head_topk shortlist: auto took %d rows%s%s\n", rows, refused.empty() ? "" : ", not ", refused.c_str());
+                return true;
+            }
+            refused += (refused.empty() ? "" : "; ") + std::to_string(rows) + ": " + why;
+            if (file_err) break;
+        }
+        why = refused;
+        return false;
+    }
+    // The same for one number of rows, a multiple of 64.
+    bool copy_df2_short_head(const std::string& path, int rows, size_t budget, std::string& why, bool* file_err = nullptr) {
         muse::kq::Df2BaseTokens base;
-        {
+        try {
             std::ifstream in(path);
-            if (!in) return why = "cannot open " + path, false;
-            if (!muse::kq::read_df2_base_tokens(in, cfg_.vocab_size, rows, base))
+            if (!in) {
+                if (file_err) *file_err = true;
+                return why = "cannot open " + path, false;
+            }
+            if (!muse::kq::read_df2_base_tokens(in, cfg_.vocab_size, rows, base)) {
+                if (file_err) *file_err = true;
                 return why = "no token ids in " + path, false;
+            }
+        } catch (const std::bad_alloc&) {
+            return why = "host out of memory parsing " + path, false;
         }
         auto& d = devs_[0];
         const size_t bytes = muse::kq::weight_bytes(head_.type, rows, head_.K), id_bytes = base.ids.size() * sizeof(uint32_t);
@@ -725,12 +815,16 @@ class MuseGlimmerGraph final : public ModelGraph {
         uint8_t* w = nullptr;
         try {
             try {
+                d.allocs.reserve(d.allocs.size() + 2);
                 ids = d.alloc_dev<uint32_t>(base.ids.size());
                 w = d.alloc_dev<uint8_t>(bytes);
             } catch (const std::runtime_error& e) {
                 // alloc_dev() throws std::runtime_error for reserve-limit or null allocations before submitting work.
                 rollback.release();
                 return why = e.what(), false;
+            } catch (const std::bad_alloc&) {
+                rollback.release();
+                return why = "host out of memory reserving device tracking", false;
             }
             d.q.memcpy(ids, base.ids.data(), id_bytes);
             const bool ok = muse::kq::gather_rows(d.q, head_.type, head_.ptr, head_.N, head_.K, ids, rows, w);
@@ -2738,12 +2832,13 @@ private:
         args.K = cfg_.n_embd;
         args.M = rows;
         args.base_bands = df2_base_bands_;
-        args.extra_bands_host = df2_extra_bands_.data();
-        args.num_extra = int(df2_extra_bands_.size());
+        const auto extra = df2_extra_bands_.snapshot();
+        args.extra_bands_host = extra.bands;
+        args.num_extra = extra.count;
         if (df2_short_head_) {
             args.base_w = df2_short_head_;
             args.base_tok_ids = df2_base_tok_ids_;
-            args.extra_skip_host = df2_extra_skip_.data();
+            args.extra_skip_host = extra.skip;
         }
         const auto prev_tag = a.kq_tag;
         const auto prev_use = s.use.int8;
