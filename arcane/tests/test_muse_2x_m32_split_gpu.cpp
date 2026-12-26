@@ -21,7 +21,7 @@
 // Decoupled: the launchers of the headers would bring hundreds of kernels, so parallel_for is a no-op while the shared headers are read, and
 // in the two headers under test it notes the type of the kernel. Use the FP flags of build.sh. All data is synthetic.
 #include <cstdio>
-#ifdef B70_XE_LPG
+#if defined(B70_XE_LPG) || defined(B70_SHARED_HOST_ONLY)
 int main() {
     std::puts("GPU_MUSE_2X_M32 SKIPPED: no Xe2 kernels in this build");
     return 0;
@@ -247,7 +247,7 @@ struct Cell {
     bool same_bits = false;        // as `before`
     Run twin = nullptr;            // other launches with the bits of `after`
     Run fused = nullptr, fused_twin = nullptr;
-    Run ks7_off = nullptr;         // `after` with B70_MUSE_KQ_M32_KS7 = 0, for the bench
+    Run ks7_off = nullptr;         // `after` with B70_MUSE_KQ_M32_KS7 = 0
     int width() const { int s = 0; for (const Part& p : parts) s += p.width(); return s; }
     size_t bytes() const { size_t s = 0; for (const Part& p : parts) s += weight_bytes(p.type, p.width(), K); return s; }
 };
@@ -418,12 +418,13 @@ void verify_cell(World& s, const Cell& c) {
     for (bool edge : {false, true}) {
         const std::vector<float> x = rows_of(c.K, edge);
         s.x.put(x);
-        std::vector<float> full, before, after, other;
+        std::vector<float> full, before, after, other, ks7;
         for (int M : kMs) {
             const std::string at = c.name + (edge ? " edge" : "") + " M=" + std::to_string(M);
             quantize(s.q, s.x.p, s.act.p, M, c.K);
             check(s.run(c, c.before, M, before), at + " Wave-2W wrote behind row M");
             check(s.run(c, c.after, M, after), at + " wrote behind row M");
+            if (c.ks7_off) check(s.run(c, c.ks7_off, M, ks7), at + " ks7=0 wrote behind row M");
             if (!edge) check(std::all_of(after.begin(), after.end(), [](float v) { return std::isfinite(v); }), at + " finite");
             size_t special = 0;
             const double e = row_error(after, before, M, W, special);
@@ -439,21 +440,35 @@ void verify_cell(World& s, const Cell& c) {
                 check(!n, at + " against 32 rows: " + std::to_string(n) + " values have other bits");
             }
             if (c.twin) {
-                s.run(c, c.twin, M, other);
+                check(s.run(c, c.twin, M, other), at + " twin wrote behind row M");
                 const size_t n = different(after, other, after.size());
                 check(!n, at + " against its twin: " + std::to_string(n) + " values have other bits");
             }
             if (c.fused) {
                 std::vector<float> fused;
                 check(s.run(c, c.fused, M, fused), at + " fused wrote behind row M");
-                s.run(c, c.fused_twin, M, other);
+                check(s.run(c, c.fused_twin, M, other), at + " fused twin wrote behind row M");
                 const size_t n = different(fused, other, fused.size());
                 check(!n, at + " fused against separate: " + std::to_string(n) + " values have other bits");
+            }
+            if (c.ks7_off) {
+                size_t ks7_special = 0;
+                const double ek = row_error(ks7, before, M, W, ks7_special);
+                check(ek <= kMostError && !ks7_special, at + " ks7=0 against Wave-2W: relL2 of a row " + num(ek) + ", " + std::to_string(ks7_special) + " NaN or Inf differ");
+                if (c.same_bits) {
+                    const size_t n = different(ks7, before, ks7.size());
+                    check(!n, at + " ks7=0 against Wave-2W: " + std::to_string(n) + " values have other bits");
+                }
             }
             if (!edge) {
                 const double fp = fp_error(s, c, x, after, M), fp_before = fp_error(s, c, x, before, M);
                 most_fp = std::max(most_fp, fp);
                 check(fp <= kMostErrorFp, at + " against FP32: relL2 " + num(fp) + " (Wave-2W " + num(fp_before) + ")");
+                if (c.ks7_off) {
+                    check(std::all_of(ks7.begin(), ks7.end(), [](float v) { return std::isfinite(v); }), at + " ks7=0 finite");
+                    const double fpk = fp_error(s, c, x, ks7, M);
+                    check(fpk <= kMostErrorFp, at + " ks7=0 against FP32: relL2 " + num(fpk));
+                }
             }
         }
     }

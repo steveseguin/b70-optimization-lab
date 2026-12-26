@@ -6,6 +6,7 @@
 // 2D loads want at least 64-byte rows of scales, hence K >= 1024 in eligible().
 //
 //   Exact, every mode   SimtXmxQ80      the bits of GemvMRKernel<GGML_Q8_0>, N > 512. SimtXmxQ80Fast: the same bits, faster (Wave-2S)
+//                       SimtXmxQ80Col16 the same bits, x once per 16 columns and one pass for 9 .. 16 rows (Wave-2Z)
 //                       SimtQ80PKpar    the bits of launch_gemv_kpar<GGML_Q8_0>, which launch_gemm takes for N <= 512
 //                       launch_gemm     prompt chunks of 8 rows on: XmxExactGemmKernel adds up both layouts in the same order
 //                       ExactTeamKernel its bits, but for the shapes whose K it splits (muse_glimmer_exact_team.hpp)
@@ -209,6 +210,137 @@ struct SimtXmxQ80Fast : Props {
         #pragma unroll
         for (int m = 0; m < MR; ++m)
             es::block_store<float, R>(p.y + size_t(m) * p.N + p.n, es::simd<float, R>(y.template select<R, 1>(m * R)), es::properties{es::alignment<R * 4>});
+    }
+};
+
+// The bits of SimtXmxQ80 with the rows split over the threads instead of the columns: a thread has R rows of all 16 columns of a tile.
+// SimtXmxQ80Fast reads every row of x once per column, 4 bytes per code, which binds 9 .. 16 rows to L1. Here x is read once per 16
+// columns and stays in registers over them, and only the codes, 1 byte each, come again for every R rows, from SLM: the threads load
+// 256 K of 16 / kLocal columns each, whole cache lines in the order of K, and share them: [16 columns][256 K], then [16 columns][8]
+// scales. Lane l sums the codes 2 l and 2 l + 1. A float add cannot read every other float of a register, so the sum of the products of
+// SimtXmxQ80Fast costs moves for every row and column. Here the even and the odd x part once per 16 columns, and the codes as they
+// become floats: two products, an add and an fma are left.
+//   DYN_M  a.M <= MR rows, else a.M == MR
+//   BUFS   tiles in SLM. 2: the next one is loaded before and stored behind the sums of this one. 3: it is stored before them, loaded
+//          a step earlier, and a split barrier spans the sums
+template <int MR, Hint H = Hint::none, bool DYN_M = true, int R = 2, int BUFS = 3>
+struct SimtXmxQ80Col16 : Props {
+    static_assert((MR == 8 || MR == 16) && (R == 1 || R == 2) && (BUFS == 2 || BUFS == 3));
+    static constexpr int kCols = 16, kLocal = MR / R, C = 16 / kLocal;   // a work-group, and the columns that a thread loads
+    static constexpr uint32_t DOFF = 4096, BUF = DOFF + 512, SLM = BUFS * BUF;
+    using V = es::simd<float, 16>;
+    struct Part {
+        es::simd<uint32_t, C * 64> q;
+        es::simd<uint32_t, C * 4> h;
+    };
+    Args a;
+
+    template <class T, int N, int A>
+    ESIMD_INLINE static es::simd<T, N> read(const T* p) SYCL_ESIMD_FUNCTION {
+        if constexpr (H == Hint::none) return es::block_load<T, N>(p, es::properties{es::alignment<A>});
+        else return es::block_load<T, N>(p, es::properties{es::alignment<A>, es::cache_hint_L1<es::cache_hint::streaming>, es::cache_hint_L2<es::cache_hint::uncached>});
+    }
+    ESIMD_INLINE static void load(const uint32_t* w, const uint32_t* d, int K, int b, Part& v) SYCL_ESIMD_FUNCTION {
+        #pragma unroll
+        for (int c = 0; c < C; ++c) {
+            v.q.template select<64, 1>(c * 64) = read<uint32_t, 64, 64>(w + (size_t(c) * K + size_t(b) * 256) / 4);
+            v.h.template select<4, 1>(c * 4) = read<uint32_t, 4, 16>(d + size_t(c) * (K / 64) + size_t(b) * 4);
+        }
+    }
+    ESIMD_INLINE static void store(uint32_t buf, int t, Part& v) SYCL_ESIMD_FUNCTION {
+        #pragma unroll
+        for (int c = 0; c < C; ++c)
+            es::slm_block_store<uint32_t, 64>(buf + uint32_t(t * C + c) * 256u, es::simd<uint32_t, 64>(v.q.template select<64, 1>(c * 64)), es::properties{es::alignment<64>});
+        const es::simd<float, C * 8> s = es::simd<hf, C * 8>(v.h.template bit_cast_view<hf>());
+        es::slm_block_store<float, C * 8>(buf + DOFF + uint32_t(t) * (C * 32u), s, es::properties{es::alignment<(C * 32 < 64 ? C * 32 : 64)>});
+    }
+    ESIMD_INLINE static void signal() SYCL_ESIMD_FUNCTION {
+        es::fence<es::memory_kind::local, es::fence_flush_op::none, es::fence_scope::group>();
+        esx::split_barrier<esx::split_barrier_action::signal>();
+    }
+    ESIMD_INLINE static void wait() SYCL_ESIMD_FUNCTION { esx::split_barrier<esx::split_barrier_action::wait>(); }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>();
+        constexpr auto al = es::properties{es::alignment<64>};
+        const int K = a.K, rows = DYN_M ? a.M : MR, steps = K / 256;
+        const int t = int(it.get_local_id(0)), m0 = t * R;
+        const bool live = m0 < rows;   // the others still load and meet every barrier
+        const int m1 = m0 + R <= rows ? m0 + R - 1 : m0;   // the last row of this thread; an odd a.M has one of them twice
+        es::simd<uint32_t, 16> sign = 0x80000000u | uint32_t(uintptr_t(a.X) & 63u);   // try_exact requires 64-byte aligned X
+        const V minus0 = sign.template bit_cast_view<float>();
+        const Plane p = kq::plane(a, int(it.get_group(0)) * 16);
+        const int n = p.n + t * C;
+        const auto* const w = reinterpret_cast<const uint32_t*>(reinterpret_cast<const int8_t*>(p.w) + size_t(n) * K);
+        const auto* const d = reinterpret_cast<const uint32_t*>(reinterpret_cast<const int8_t*>(p.w) + size_t(p.N) * K + size_t(n) * (K / 16));
+        es::simd<float, R * 256> acc = 0.0f;   // [row][column][lane]
+        Part v;
+        load(w, d, K, 0, v);
+        store(0u, t, v);
+        if constexpr (BUFS == 3)
+            if (steps > 1) load(w, d, K, 1, v);   // try_exact has K >= 1024; a direct launch with K = 256 has no tile 1
+        signal();
+        wait();
+        #pragma unroll 1
+        for (int b = 0; b < steps; ++b) {
+            const uint32_t buf = uint32_t(b % BUFS) * BUF, next = uint32_t((b + 1) % BUFS) * BUF;
+            if constexpr (BUFS == 3) {   // over tile b - 2, which every thread had read when it signalled in step b - 1
+                if (b + 1 < steps) store(next, t, v);
+                if (b + 2 < steps) load(w, d, K, b + 2, v);
+                signal();
+            } else {
+                if (b + 1 < steps) load(w, d, K, b + 1, v);
+            }
+            if (live) {
+                es::simd<float, 128> s;   // [column][block]
+                s.template select<64, 1>(0) = es::slm_block_load<float, 64>(buf + DOFF, al);
+                s.template select<64, 1>(64) = es::slm_block_load<float, 64>(buf + DOFF + 256u, al);
+                #pragma unroll 1
+                for (int g = 0; g < 2; ++g) {   // 128 K
+                    es::simd<float, R * 128> x;   // [row][block][even, odd][16]
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const float* const xr = a.X + size_t(r ? m1 : m0) * K + size_t(b) * 256 + g * 128;
+                        #pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            es::simd<float, 64> v64 = es::block_load<float, 64>(xr + h * 64, al);
+                            #pragma unroll
+                            for (int i = 0; i < 2; ++i) {
+                                x.template select<16, 1>(r * 128 + h * 64 + i * 32) = v64.template select<16, 2>(i * 32);
+                                x.template select<16, 1>(r * 128 + h * 64 + i * 32 + 16) = v64.template select<16, 2>(i * 32 + 1);
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (int c = 0; c < 16; ++c) {
+                        es::simd<uint32_t, 32> q = es::slm_block_load<uint32_t, 32>(buf + uint32_t(c) * 256u + uint32_t(g) * 128u, al);
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {   // a block: 32 K
+                            const V f0 = es::simd<int8_t, 16>(q.template bit_cast_view<int8_t>().template select<16, 2>(i * 32));
+                            const V f1 = es::simd<int8_t, 16>(q.template bit_cast_view<int8_t>().template select<16, 2>(i * 32 + 1));
+                            #pragma unroll
+                            for (int r = 0; r < R; ++r) {
+                                const V p0 = product<16>(f0, x.template select<16, 1>(r * 128 + i * 32), minus0);
+                                const V p1 = product<16>(f1, x.template select<16, 1>(r * 128 + i * 32 + 16), minus0);
+                                const V both = p0 + p1;
+                                auto sum = acc.template select<16, 1>((r * 16 + c) * 16);
+                                sum = esx::fma<float, 16>(s.template replicate_w<16, 1>(c * 8 + g * 4 + i), both, V(sum));
+                            }
+                        }
+                    }
+                }
+            }
+            if constexpr (BUFS == 2) {
+                if (b + 1 < steps) store(next, t, v);
+                signal();
+            }
+            wait();
+        }
+        if (!live) return;
+        es::simd<float, R * 16> y = add_lanes<R * 16>(acc);
+        #pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (r == 0 || m1 != m0) es::block_store<float, 16>(p.y + size_t(m0 + r) * p.N + p.n, V(y.template select<16, 1>(r * 16)), al);
     }
 };
 
@@ -660,10 +792,20 @@ inline constexpr int wide_cols(int width, int MR) noexcept {
 inline constexpr int narrow_cols(int, int MR) noexcept { return MR > 8 ? 1 : 2; }
 
 // B70_MUSE_Q8P_SIMTXMX_FAST (default 1): SimtXmxQ80Fast where it won on cold DRAM (test_muse_2s_q8p_simtxmx_gpu.cpp). 0: wide_cols() columns
-// on SimtXmxQ80, as in Wave-2R. The bits are the same.
-inline bool q8p_simtxmx_fast() {
+// on SimtXmxQ80, as in Wave-2R. B70_MUSE_Q8P_SIMTXMX_AHEAD (default 1): SimtXmxQ80Col16 for 9 .. 16 rows; FAST=0 turns both off.
+// The bits are the same. Read once, as gqa16_q8_slm_v2_enabled(): getenv races with a setenv elsewhere (undefined behavior), and
+// exact_pass_rows() and submit_wide_rows() must agree, or 9 .. 15 rows would reach a kernel of 16. So a setenv after the first use has no
+// effect: a test passes `fast` and `ahead` to submit_wide_rows(), or takes a process per setting.
+inline bool q8p_simtxmx_fast() noexcept {
     static const bool on = [] {
         const char* const v = std::getenv("B70_MUSE_Q8P_SIMTXMX_FAST");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+inline bool q8p_simtxmx_ahead() noexcept {
+    static const bool on = [] {
+        const char* const v = std::getenv("B70_MUSE_Q8P_SIMTXMX_AHEAD");
         return !v || std::strcmp(v, "0") != 0;
     }();
     return on;
@@ -682,11 +824,14 @@ inline constexpr WidePick wide_pick(int width, int K, int MR) noexcept {
     if (width < 6656) return {wide_cols(width, MR), false, false, false};
     return {4, true, !four && K <= 4096, false};
 }
-// a.M == MR rows. force_cols: that many columns in the configuration before Wave-2S.
+// a.M == MR rows, or 9 .. 16 with MR == 16 and SimtXmxQ80Col16 (fast, ahead and no force_cols). force_cols: that many columns in the
+// configuration before Wave-2S. fast, ahead: the two switches above, for tests to set.
 template <int MR>
-inline void submit_wide_rows(sycl::queue& q, const Args& a, int width, int force_cols, bool fast) {
+inline void submit_wide_rows(sycl::queue& q, const Args& a, int width, int force_cols, bool fast, bool ahead = q8p_simtxmx_ahead()) {
     if (fast && !force_cols) {
         const WidePick p = wide_pick(width, a.K, MR);
+        if constexpr (MR == 16)   // up to 8 rows SimtXmxQ80Fast won; Col16 covers 9..16 with MR=16
+            if (ahead) return submit_cols<SimtXmxQ80Col16<MR>>(q, a, width);
         if constexpr (MR > 8) {
             return submit_cols<SimtXmxQ80Fast<MR, 1, Hint::stream_l2, true>>(q, a, width);
         } else if constexpr (MR > 4) {
@@ -707,6 +852,11 @@ inline void submit_wide_rows(sycl::queue& q, const Args& a, int width, int force
     submit_cols<SimtXmxQ80<MR, 1>>(q, a, width);
 }
 
+inline int exact_pass_rows(int remaining, int family, int force_cols) {
+    if (family == 0 && !force_cols && q8p_simtxmx_fast() && q8p_simtxmx_ahead() && remaining >= 9) return std::min(16, remaining);
+    return remaining >= 16 ? 16 : std::min(8, remaining);
+}
+
 #ifndef B70_MUSE_KQ_NO_EXACT
 template <class F>
 inline void with_exact_rows(int rows, F&& f) {
@@ -714,6 +864,10 @@ inline void with_exact_rows(int rows, F&& f) {
     else with_rows_1to8(rows, f);
 }
 inline void wide_rows(sycl::queue& q, const Args& a, int width, int rows, int force_cols) {
+    if (rows > 8 && rows < 16) {
+        if (force_cols || !q8p_simtxmx_fast() || !q8p_simtxmx_ahead()) throw std::logic_error("Muse Q8P: dynamic exact rows");
+        return submit_wide_rows<16>(q, a, width, 0, true, true);
+    }
     with_exact_rows(rows, [&](auto mr) { submit_wide_rows<decltype(mr)::value>(q, a, width, force_cols, q8p_simtxmx_fast()); });
 }
 template <int WG_SG>
@@ -785,7 +939,7 @@ inline void narrow_rows(sycl::queue& q, const Args& a, int width, int rows, int 
         for (int i = 0; i < mats.count; ++i)
             if (family == (!kpar || mats.n[i] > 512 ? 0 : mats.n[i] > 128 ? 1 : 2)) part.add(mats.w[i], mats.y[i], mats.n[i]);
         for (int m0 = 0; part.count && m0 < M;) {
-            const int rows = M - m0 >= 16 ? 16 : std::min(8, M - m0), width = part.width();
+            const int rows = exact_pass_rows(M - m0, family, force_cols), width = part.width();
             Args a = kq::args(part, K, rows);
             a.X = x + size_t(m0) * K;
             if (family == 0) wide_rows(q, a, width, rows, force_cols);
@@ -842,7 +996,8 @@ inline void int8_rows(sycl::queue& q, const Args& a, int width, int force_ks = 0
         if (a.K > 4096 && a.K <= 8192 && !kq::wide_norm(width, a.K) && few_rows_env().qkv_ks1)
             return kq::submit<Q8SplitKernel<1, 1>>(q, a, width);
     }
-    if (!force_ks && kq::m32_few_columns(width, a.K, a.M)) return kq::submit<Q8SplitKernel<kq::kM32Q8Ks, 2>>(q, a, width);   // Wave-2Y
+    // Wave-2Y: three threads for Q, K, V alone (4608 columns). The standalone gate (4096) keeps its four until it is measured on Q8_0_P.
+    if (!force_ks && width == 4608 && kq::m32_few_columns(width, a.K, a.M)) return kq::submit<Q8SplitKernel<kq::kM32Q8Ks, 2>>(q, a, width);
     // Wave-2X cold-DRAM ABBA: at MT=4, only wide_norm WK>=2 (qkv_gate Q8_0_P: x1.06-1.08) beat WM=2.
     // WK=1 (qkv_ks1/wo_ahead) regressed 20-27%; !wide_norm WK=2/4 regressed 1-6% on Q8+Q6.
     const auto split = [&]<int WK>() {
