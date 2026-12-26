@@ -12,7 +12,8 @@
 // S 8 x 32 FP32 = 16, P 8 x 32 FP16 = 8. At most 176 during the K products and 168 during the V products.
 // BK = 16 with 128 keeps one tile in flight: 32 + 64 + 8 + 8 = 112. There is no array indexed at run time.
 //
-// Lossy like the kernel it replaces: Q and P are rounded to FP16 and the sums run in another order. Never for Lossless.
+// Lossy like the kernel it replaces: Q and P are rounded to FP16 and the sums run in another order. Never for Lossless, which has
+// EsimdFa2Attn128ExactKernel below.
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include "device.hpp"
 
@@ -257,6 +258,235 @@ inline void submit_fa2_128(sycl::queue& q, const Fa2Args& a) {
     if (!q.is_in_order() || !fa2_128_ok(a, head_dim)) return false;
     // H_WG=8 measured slightly faster than H_WG=16 across P2048/P4096 (8.987 vs 9.014 ms) and covers TP=1/2/4.
     submit_fa2_128<8, kFa2Bk, kFa2Grf>(q, a);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave 2M: the bits of GqaFlashAttnExtXmxKernel<false, 128, 4>, for the Lossless FP16 cache. The order of every rounding is that kernel's:
+//   S     two chains of four DPAS over dimensions 0-63 and 64-127, added at the end, then times scale
+//   P     FP32 online softmax over 32 keys at a time, rounded to FP16 for the products
+//   O     rescaled by alpha, then P[0:16] . V[0:16] and P[16:32] . V[16:32]
+// What differs between ESIMD and SIMT code and has to be asked for: denormals (ESIMD flushes them by default), exp (es::exp is one
+// math.exp of x log2 e, sycl::exp reduces the range first) and 1 / x (the ESIMD operator is math.inv, SIMT code divides as IEEE 754 says).
+// Q and one partial score wait in SLM that belongs to one thread, so there is no barrier. That leaves of 128 registers: O 64, S 8 x 32
+// FP32 = 16, two K or V tiles 16, P 8. A block stored to SLM is read back whole: IGC of oneAPI 2026.3 forwards a 512-byte store to a
+// 64-byte load as its first 8 bytes.
+// ---------------------------------------------------------------------------------------------------------------------
+namespace fa2_exact {
+// sycl::exp(float) as IGC builds it for -fp-model=precise, on N lanes. test_muse_2m_fa2_exact_gpu.cpp compares all 2^32 arguments.
+template <int N>
+ESIMD_INLINE sycl::ext::intel::esimd::simd<float, N> exp(sycl::ext::intel::esimd::simd<float, N> x) SYCL_ESIMD_FUNCTION {
+    namespace es = sycl::ext::intel::esimd;
+    namespace esx = sycl::ext::intel::experimental::esimd;
+    const es::simd<float, N> c1 = -0x1.62e4p-1f, c2 = -0x1.7f7d1cp-20f;   // -ln 2 in two parts
+    const es::simd<float, N> n = es::rndz<float, N>(es::simd<float, N>(x * kLog2e));
+    es::simd<float, N> f = esx::fma(n, c1, x);
+    f = esx::fma(n, c2, f);
+    es::simd<float, N> y = es::exp2(n) * es::exp2(es::simd<float, N>(f * kLog2e));
+    y.merge(0.0f, x < -105.0f);
+    y.merge(std::numeric_limits<float>::infinity(), x > 105.0f);
+    return y;
+}
+} // namespace fa2_exact
+
+struct EsimdFa2Attn128ExactKernel {
+    static constexpr int HD = 128, BQ = 8, BK = 32, H_WG = 8, DT = HD / 16;
+    static constexpr int IN_FLIGHT = 2;   // K or V tiles loaded ahead of their products. 4 measured no better, 1 slower
+    static constexpr uint32_t Q_TILE = BQ * 16 * sizeof(sycl::half), S_TILE = BQ * 16 * sizeof(float);
+    static constexpr uint32_t SLM_THREAD_BYTES = DT * Q_TILE + S_TILE;   // Q, and one partial score
+    Fa2Args a;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        namespace ix = sycl::ext::intel::experimental;
+        return sycl::ext::oneapi::experimental::properties{
+            ix::grf_size<128>, sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    // What fp_control<round_to_nearest | denorm_allow> would add. oneAPI 2026.3 refuses that property on every kernel
+    // (kernel_launch_helper.hpp defaults IsESIMDKernel=false), so this sets the attribute behind it.
+    [[__sycl_detail__::add_ir_attributes_function(
+        "sycl-floating-point-control",
+        sycl::ext::intel::experimental::fp_mode::round_to_nearest | sycl::ext::intel::experimental::fp_mode::denorm_allow)]]
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        using hf = sycl::half;
+        constexpr float kLowest = -std::numeric_limits<float>::max();
+        es::slm_init<H_WG * SLM_THREAD_BYTES>();
+
+        // Reverse causal order: the longest query blocks launch first.
+        const int blocks = (a.M + BQ - 1) / BQ;
+        const int m0 = (blocks - 1 - int(it.get_group(0))) * BQ;
+        const int tid = int(it.get_local_id(0));
+        const int qh = int(it.get_group(1)) * H_WG + tid;
+        const int kvh = qh / (a.n_heads / a.n_kv_heads);
+        const uint32_t slm_q = uint32_t(tid) * SLM_THREAD_BYTES, slm_s = slm_q + DT * Q_TILE;
+
+        // Row r sees keys lo[r] .. hi[r]. Rows past M see none, read as zero and are not written: they lie outside the surface.
+        const es::simd<int32_t, BQ> rows(0, 1);
+        es::simd<int32_t, BQ> hi = rows + (a.pos0 + m0);
+        es::simd<int32_t, BQ> lo = 0;
+        if (a.swa_window > 0) lo = es::max<int32_t>(es::simd<int32_t, BQ>(hi + 1 - a.swa_window), lo);
+        const int min_k = lo[0], max_k = a.pos0 + std::min(m0 + BQ, a.M) - 1;
+        hi.merge(es::simd<int32_t, BQ>(-1), rows >= a.M - m0);
+
+        const unsigned q_pitch = unsigned(a.n_heads * HD) * unsigned(sizeof(float)) - 1u;
+        const unsigned kv_pitch = unsigned(a.n_kv_heads * HD) * unsigned(sizeof(hf)) - 1u;
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt)
+            es::slm_block_store<hf, BQ * 16>(slm_q + dt * Q_TILE, es::convert<hf>(es::simd<float, BQ * 16>(esx::lsc_load_2d<float, 16, BQ>(
+                a.Q + size_t(qh) * HD, q_pitch, unsigned(a.M - 1), q_pitch, dt * 16, m0))));
+
+        // Rows past max_k lie outside the surface and read as zero.
+        const auto* k_base = reinterpret_cast<const uint32_t*>(a.K + size_t(kvh) * HD);
+        const hf* v_base = a.V + size_t(kvh) * HD;
+        const auto load_k = [&](int key, int dt) SYCL_ESIMD_FUNCTION -> es::simd<hf, 256> {
+            es::simd<uint32_t, 128> w = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                k_base, kv_pitch, unsigned(max_k), kv_pitch, dt * 8, key);
+            return w.template bit_cast_view<hf>().read();
+        };
+        const auto load_v = [&](int key, int dt) SYCL_ESIMD_FUNCTION -> es::simd<hf, 256> {
+            return esx::lsc_load_2d<hf, 16, 16, 1, false, true>(v_base, kv_pitch, unsigned(max_k), kv_pitch, dt * 16, key);
+        };
+
+        es::simd<float, BQ * 16> acc[DT];
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt) acc[dt] = 0.0f;
+        es::simd<float, BQ> top = -1.0e38f, sum = 0.0f;
+        const uint32_t nothing = uint32_t(a.M < 0);   // 0 from runtime arg (M > 0 checked), prevents launch-geometry folding
+        const es::simd<int32_t, BK> columns(0, 1);
+
+        #pragma unroll 1
+        for (int k0 = min_k; k0 <= max_k; k0 += BK) {
+            // The eight heads of a group read the same K and V: each thread fetches one 64-byte column of the next tile for all.
+            if (const int next = k0 + BK; next <= max_k)
+                esx::lsc_prefetch_2d<uint32_t, 16, BK, 1, es::cache_hint::cached, es::cache_hint::cached>(
+                    tid < 4 ? k_base : reinterpret_cast<const uint32_t*>(v_base), kv_pitch, unsigned(max_k), kv_pitch, (tid & 3) * 16, next);
+
+            es::simd<float, BQ * 16> s[2];
+            #pragma unroll
+            for (int kt = 0; kt < 2; ++kt) {
+                #pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    s[kt] = 0.0f;
+                    #pragma unroll
+                    for (int d0 = half * DT / 2; d0 < (half + 1) * DT / 2; d0 += IN_FLIGHT) {
+                        es::simd<hf, 256> b[IN_FLIGHT];
+                        #pragma unroll
+                        for (int j = 0; j < IN_FLIGHT; ++j) b[j] = load_k(k0 + kt * 16, d0 + j);
+                        #pragma unroll
+                        for (int j = 0; j < IN_FLIGHT; ++j) {
+                            es::simd<hf, BQ * 16> q = es::slm_block_load<hf, BQ * 16>(slm_q + (d0 + j) * Q_TILE);
+                            s[kt] = xmx::dpas<8, BQ, float>(s[kt], b[j], q);
+                        }
+                    }
+                    if (half == 0) es::slm_block_store<float, BQ * 16>(slm_s, s[kt]);
+                }
+                s[kt] = es::slm_block_load<float, BQ * 16>(slm_s) + s[kt];
+            }
+
+            // Online softmax. A row without a key in this tile keeps its maximum and sum, and P is zero there.
+            const es::simd<int32_t, BK> keys = columns + k0;
+            const es::simd_mask<BQ> had = sum > 0.0f, sees = (lo < k0 + BK) & (hi >= k0) & (lo <= hi);
+            es::simd<hf, BQ * 16> p[2];
+            es::simd<float, BQ> new_top, mass;
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r) {
+                es::simd<float, BK> x;
+                #pragma unroll
+                for (int kt = 0; kt < 2; ++kt) x.template select<16, 1>(kt * 16) = s[kt].template select<16, 1>(r * 16);
+                x *= a.scale;
+                const int32_t first = lo[r], last = hi[r];
+                const es::simd_mask<BK> off = (keys < first) | (keys > last);
+                x.merge(kLowest, off);
+                float t = es::hmax<float>(es::max<float>(es::simd<float, 16>(x.template select<16, 1>(0)),
+                                                         es::simd<float, 16>(x.template select<16, 1>(16))));
+                const float ms = top[r], se = sum[r];
+                if (se > 0.0f && ms > t) t = ms;
+                es::simd<float, BK> e = fa2_exact::exp<BK>(es::simd<float, BK>(x - t));
+                e.merge(0.0f, off);
+                new_top[r] = t;
+                mass[r] = es::reduce<float>(es::simd<float, 16>(e.template select<16, 1>(0) + e.template select<16, 1>(16)), std::plus<>{});
+                #pragma unroll
+                for (int kt = 0; kt < 2; ++kt)
+                    p[kt].template select<16, 1>(r * 16) = es::convert<hf>(es::simd<float, 16>(e.template select<16, 1>(kt * 16)));
+            }
+            es::simd<float, BQ> alpha = fa2_exact::exp<BQ>(es::simd<float, BQ>(top - new_top));
+            alpha.merge(0.0f, !had);
+            alpha.merge(1.0f, !sees);
+            top.merge(new_top, sees);
+            // The product is rounded before the addition. The ESIMD back end fuses the two in spite of -ffp-contract=off, and
+            // does not when it cannot know the bits of the product.
+            es::simd<float, BQ> kept = sum * alpha;
+            kept.template bit_cast_view<uint32_t>() |= nothing;
+            sum.merge(kept + mass, sees);
+            if ((alpha != 1.0f).any()) {   // rare once the largest score is found; times 1 changes no bit
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r) {
+                    const float f = alpha[r];
+                    #pragma unroll
+                    for (int dt = 0; dt < DT; ++dt) acc[dt].template select<16, 1>(r * 16) *= f;
+                }
+            }
+
+            #pragma unroll
+            for (int kt = 0; kt < 2; ++kt) {
+                #pragma unroll
+                for (int d0 = 0; d0 < DT; d0 += IN_FLIGHT) {
+                    es::simd<hf, 256> b[IN_FLIGHT];
+                    #pragma unroll
+                    for (int j = 0; j < IN_FLIGHT; ++j) b[j] = load_v(k0 + kt * 16, d0 + j);
+                    #pragma unroll
+                    for (int j = 0; j < IN_FLIGHT; ++j) acc[d0 + j] = xmx::dpas<8, BQ, float>(acc[d0 + j], b[j], p[kt]);
+                }
+            }
+        }
+
+        const es::simd<float, BQ> one = 1.0f;
+        es::simd<float, BQ> denom = sum;
+        denom.merge(one, !(sum > 0.0f));
+        es::simd<float, BQ> inv = es::div_ieee(one, denom);
+        inv.merge(0.0f, !(sum > 0.0f));
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt) {
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r) {
+                const float f = inv[r];
+                acc[dt].template select<16, 1>(r * 16) *= f;
+            }
+            esx::lsc_store_2d<float, 16, BQ>(a.out + size_t(qh) * HD, q_pitch, unsigned(a.M - 1), q_pitch, dt * 16, m0, acc[dt]);
+        }
+    }
+};
+
+inline bool fa2_128_exact_ok(const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
+                             float* out, int M, int pos0, int n_heads, int n_kv_heads, int swa_window) noexcept {
+    const auto aligned = [](const void* p) { return p && (reinterpret_cast<uintptr_t>(p) & 63u) == 0; };
+    constexpr int64_t kSide = int64_t(1) << 24;
+    if (M <= 0 || pos0 < 0 || n_heads <= 0 || n_kv_heads <= 0 || swa_window < 0 || n_heads % n_kv_heads != 0 ||
+        (n_heads / n_kv_heads) % EsimdFa2Attn128ExactKernel::H_WG != 0)
+        return false;
+    // Bounds of the 2D surfaces also make every signed index, pitch and allocation-size calculation below non-overflowing.
+    if (int64_t(pos0) + M > kSide - 64 || int64_t(n_heads) * 128 * int64_t(sizeof(float)) > kSide ||
+        int64_t(n_kv_heads) * 128 * int64_t(sizeof(sycl::half)) > kSide)
+        return false;
+    return aligned(Q) && aligned(k_f16) && aligned(v_f16) && aligned(out);
+}
+
+// False: nothing was submitted, take launch_gqa_attn_impl<false>. The queue is in order. Any M gives the bits of the kernel above; the
+// caller has to know that the dispatcher would have run that one, see fa2_128_exact_policy_enabled(). The launch is in the profile already.
+[[nodiscard]] inline bool try_launch_fa2_128_exact(
+    sycl::queue& q, const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
+    float* out, int M, int pos0, int n_heads, int n_kv_heads, int swa_window,
+    float scale, sycl::event* ev = nullptr) {
+    if (!q.is_in_order() || !fa2_128_exact_ok(Q, k_f16, v_f16, out, M, pos0, n_heads, n_kv_heads, swa_window)) return false;
+    const Fa2Args a{Q, k_f16, v_f16, out, M, pos0, n_heads, n_kv_heads, swa_window, scale};
+    using Kernel = EsimdFa2Attn128ExactKernel;
+    const size_t blocks = (size_t(M) + Kernel::BQ - 1) / Kernel::BQ;
+    sycl::event e = ::b70::prof_emit(q.parallel_for(
+        sycl::nd_range<2>({blocks * Kernel::H_WG, size_t(n_heads / Kernel::H_WG)}, {size_t(Kernel::H_WG), 1}), Kernel{a}));
+    if (ev) *ev = e;
     return true;
 }
 
@@ -560,5 +790,10 @@ inline void submit_fa2_128_q8(sycl::queue& q, const Fa2Q8Args& a) {
     return true;
 }
 
+} // namespace b70::muse
+#else
+namespace b70::muse {
+template <class... Args> inline bool fa2_128_exact_ok(const Args&...) noexcept { return false; }
+template <class... Args> [[nodiscard]] inline bool try_launch_fa2_128_exact(const Args&...) noexcept { return false; }
 } // namespace b70::muse
 #endif

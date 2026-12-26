@@ -43,6 +43,12 @@ inline bool fa2_128_policy_enabled(bool switch_on, bool lossless, bool q8_kv, bo
 inline bool fa2_128_q8_policy_enabled(bool switch_on, bool lossless, bool q8_kv, bool verifying) noexcept {
     return q8_kv && fa2_128_policy_enabled(switch_on, lossless, false, verifying);
 }
+// B70_MUSE_FA2_128_EXACT: prompt chunks with FP16 K/V, in every mode where the kernel above does not run. The same bits only where
+// launch_gqa_attn_impl<false> takes GqaFlashAttnExtXmxKernel<false, 128, 4>: from 32 rows on, and with B70_FA_XMX and B70_FA_XMX_EXT,
+// which are part of switch_on.
+inline bool fa2_128_exact_policy_enabled(bool switch_on, bool q8_kv, bool verifying, int M, int head_dim) noexcept {
+    return switch_on && !q8_kv && !verifying && M >= 32 && head_dim == 128;
+}
 inline bool gqa16_decode_policy_enabled(bool switch_on, bool has_tree, bool fused, bool verifying,
                                         bool single_verify_chunk) noexcept {
     return switch_on && (has_tree || (fused && verifying && single_verify_chunk));

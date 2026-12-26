@@ -1539,9 +1539,11 @@ public:
         kq_head_ = std::move(head);
     }
 #endif
-    // Without a Config the int8 kernels stay off.
+    // Without a Config the int8 kernels stay off. fast_draft: in Lossless the drafter runs as in Balanced. Everything set here is read by
+    // this class alone. The target checks each draft in its own mode, so only the number of accepted tokens can change.
     void set_quality(QualityMode mode, bool xmx, bool bf16x2, bool uniform_prefill,
-                     [[maybe_unused]] const i8fast::Config& int8 = {}) {
+                     [[maybe_unused]] const i8fast::Config& int8 = {}, bool fast_draft = false) {
+        if (fast_draft && mode == QualityMode::Lossless) mode = QualityMode::Balanced;
 #ifndef B70_XE_LPG
         int8_ = int8;
 #endif

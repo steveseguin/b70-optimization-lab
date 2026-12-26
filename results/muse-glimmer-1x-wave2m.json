@@ -1,0 +1,190 @@
+{
+  "wave": "2M",
+  "title": "Tier 2B Lossless 0-ULP FA2-128 Exact (EsimdFa2Attn128ExactKernel, 0 barriers, grf_size<128>) + df2_ll Fast Speculative Drafter (B70_MUSE_DF2_FAST_DRAFT, +0 kernels, 0-ULP emitted tokens)",
+  "models": "models: opus=fa2-exact-0ulp+wiring kimi=k3.1-pro(fa2-proto+exp)+k3.2-flash(harness+receipts) astra=high-audit carbon=scout+audit",
+  "date": "2026-12-26",
+  "host": "steve-b70s",
+  "device": "1x Arc Pro B70 card 0",
+  "model": "Muse Glimmer 1.5 (UD-Q5_K_XL)",
+  "tu_scope": "muse_tu.o ONLY",
+  "edited_files": [
+    "arcane/src/models/muse_glimmer_fa2_128.hpp (EsimdFa2Attn128ExactKernel, fa2_exact::exp, fa2_128_exact_ok, try_launch_fa2_128_exact, LPG/host stubs)",
+    "arcane/src/models/muse_glimmer_tree.hpp (fa2_128_exact_policy_enabled)",
+    "arcane/src/models/muse_glimmer_dflash.hpp (by-value fast_draft remapping to balanced_mode_ inside drafter only)",
+    "arcane/src/models/muse_glimmer_graph.hpp (B70_MUSE_FA2_128_EXACT, B70_MUSE_DF2_FAST_DRAFT, startup logs)",
+    "arcane/tests/test_muse_2m_fa2_exact_gpu.cpp (new, decoupled, 12s compile, 3 kernels)"
+  ],
+  "untouched_scope": "zero arcane/include/**, deepseek41_*.hpp, mla_moe_tu.o, arcane_zeinfo.py, or MuseLayerKvDesc edits",
+  "binary_sha256": "acc403ef962da767051cf4c9fea26ef08fe9456ba280c9ae8a7a44f2c279233c",
+  "baseline_sha256": "de845820ed53a2fc5b2162aaba06bc5b25486974ac41684bb0c47922f7ff1735",
+  "baseline_wave": "2L",
+  "head_commit": "8ce48bf73b",
+  "binary_size": "243M",
+  "binary_install": "dual-installed to arcane/build/b70_engine and ~/.local/bin/b70_engine",
+  "env_switches": {
+    "B70_MUSE_FA2_128_EXACT": "auto/1; =0 falls back to launch_gqa_attn_impl<false>; active at M >= 32, FP16 K/V, with B70_FA_XMX & B70_FA_XMX_EXT on; also covers B70_MUSE_FA2_128=0 fallback",
+    "B70_MUSE_DF2_FAST_DRAFT": "auto/1; =0 restores exact Lossless drafter kernels; target verifier stays 100% SimtXmx + Schedule::Serial + FP16 KV; HostCacheKey unaffected"
+  },
+  "build": {
+    "script": "build.sh",
+    "rc": 0,
+    "seconds": 770,
+    "size": "243M",
+    "rebuilt_tus": ["muse_tu.o", "mla_moe_tu.o"],
+    "reused_tus": "6/8"
+  },
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5758,
+    "kernels_delta": 7,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 19,
+    "private_kernels_delta": 0,
+    "thread_buffer_kernels": 44,
+    "thread_buffer_kernels_delta": 0,
+    "new_or_changed": [],
+    "raw_b70_engine_audit": {"kernels": 626, "bad": 0, "muse_kernel_delta": 1}
+  },
+  "syntax": {
+    "bmg": {"rc": 0, "seconds": 74, "errors": 0, "warnings": 0},
+    "lpg": {"rc": 0, "seconds": 47, "errors": 0, "warnings": "4 pre-existing xe2_ops.hpp:2682 warnings"}
+  },
+  "key_technical_breakthroughs": {
+    "root_cause_stage1": "Stage 1's 1-2 ULP diff and 3,328 B spill: ESIMD flushed denormals, used approximate 1/x, and fused sum * alpha + mass even with -ffp-contract=off",
+    "exact_math_fixes": [
+      "sycl-floating-point-control (round_to_nearest | denorm_allow)",
+      "es::div_ieee",
+      "runtime-arg anti-contraction uint32_t(a.M < 0)",
+      "fa2_exact::exp matching sycl::exp on all 2^32 inputs"
+    ],
+    "memory_and_occupancy": {
+      "grf_size": 128,
+      "spill_bytes": 0,
+      "barriers": 0,
+      "q_placement": "Q moved into thread-private SLM",
+      "thread_private_slm_bytes_per_thread": {"q": 2048, "score": 512},
+      "thread_private_slm_kib_per_wg": 20,
+      "in_flight": 2,
+      "prefetch": "lsc_prefetch_2d"
+    }
+  },
+  "audits": {
+    "carbon_pro": {
+      "id": "de57de0d",
+      "verdict": "SHIP",
+      "counts": "0 P0 / 0 P1 / 2 P2 / 4 P3",
+      "folds": [
+        "IsESIMDKernel=false comment fix",
+        "gated df2_fast_active startup log wording"
+      ]
+    },
+    "codex_astra_6_3_high": {
+      "id": "task-5337",
+      "verdict": "FIX-FIRST",
+      "counts": "0 P0 / 1 P1 / 2 P2 / 1 P3",
+      "folds": [
+        "P1: uint32_t(a.M < 0) runtime-arg anti-contraction zero (replaces tid / H_WG)",
+        "P2#1: explicit paired max(x[0:16], x[16:32]) before hmax",
+        "P2#2: sum.merge(kept + mass, sees) and masked denom=1.0f before es::div_ieee",
+        "P3: clarified FA2-128 exact startup log wording"
+      ]
+    },
+    "total_p0": 0
+  },
+  "standalone_card0": {
+    "binary": "t2m_fa2_exact",
+    "test_source": "arcane/tests/test_muse_2m_fa2_exact_gpu.cpp",
+    "compile_s": 12,
+    "audit": {"kernels": 3, "bad": 0},
+    "part_a": {"checks": 48, "failures": 0},
+    "part_a2_exp": {"differences": 0, "arguments": "2^32", "summary": "0 differences in 2^32 arguments"},
+    "part_b": {
+      "cases": 644,
+      "elapsed_s": 0.948,
+      "nan_pairs": 191232,
+      "nan_sign_diffs": 0,
+      "checks": 1981,
+      "failures": 0
+    },
+    "cold_dram_abba": {
+      "flush_mib": 128,
+      "rounds": 5,
+      "layers": 13,
+      "ratio": "ref / exact",
+      "results": [
+        {"kv": "global", "M": 256, "swa": null, "pos0_0": {"ratio": 3.853, "exact_us_per_layer": 34.8}, "pos0_2048": {"ratio": 8.284, "exact_us_per_layer": 200.0}, "pos0_4096": {"ratio": 7.786, "exact_us_per_layer": 411.3}, "pos0_8192": {"ratio": 7.139, "exact_us_per_layer": 883.7}},
+        {"kv": "global", "M": 512, "swa": null, "pos0_0": {"ratio": 4.820, "exact_us_per_layer": 73.8}, "pos0_2048": {"ratio": 5.672, "exact_us_per_layer": 505.8}, "pos0_4096": {"ratio": 5.330, "exact_us_per_layer": 1022.7}, "pos0_8192": {"ratio": 5.249, "exact_us_per_layer": 2021.8}},
+        {"kv": "swa", "M": 256, "swa": 2048, "pos0_0": {"ratio": 3.840}, "pos0_2048": {"ratio": 4.457, "exact_us_per_layer": 250.3}, "pos0_4096": {"ratio": 4.461}, "pos0_8192": {"ratio": 4.466}},
+        {"kv": "swa", "M": 512, "swa": 2048, "pos0_0": {"ratio": 4.808}, "pos0_2048": {"ratio": 3.893}, "pos0_4096": {"ratio": 3.910}, "pos0_8192": {"ratio": 3.898}}
+      ]
+    }
+  },
+  "live_card0": {
+    "B70_PROF": 1,
+    "total_new_gpu_faults": 0,
+    "lossless_parity": "ALL Lossless SHAs 0-ULP EXACT",
+    "plain_ll": {
+      "P2048": {
+        "FA2_OFF": {"tok_s": 723.7, "ms": 2830.1},
+        "ON": {"tok_s": 792.2, "ms": 2585.1, "pct_gain": 9.5, "delta_ms": -245, "vs_wave2k_speedup": 1.78, "wave2k_tok_s": 444.2, "sha256_12": "72bbf20b2ce6"}
+      },
+      "P4096": {
+        "FA2_OFF": {"tok_s": 700.3, "ms": 5848.8},
+        "ON": {"tok_s": 790.9, "ms": 5179.2, "pct_gain": 12.9, "delta_ms": -670, "vs_wave2k_speedup": 1.80, "wave2k_tok_s": 439.3, "sha256_12": "e3e04cea2f5e"}
+      },
+      "plain_ll_0ulp": {
+        "code": {"prefill_tok_s": 622.9, "decode_tok_s": 22.50, "sha256_12": "dfddca5525e4"},
+        "math": {"prefill_tok_s": 696.8, "decode_tok_s": 22.50, "sha256_12": "6b8fa94bc693"},
+        "prose": {"prefill_tok_s": 636.0, "decode_tok_s": 22.48, "sha256_12": "2876ef1b54c0"}
+      },
+      "prose_attention_prof": {"off_ms": 4.921, "on_ms": 1.244, "speedup": 3.96, "on_wall_pct": 0.45}
+    },
+    "df2_ll_fast_draft_abba_math_g128": {
+      "workload": "math_g128",
+      "sha256_12": "41873888adcf",
+      "parity": "0-ULP, identical tok/step",
+      "s3": {"off_tok_s": 54.25, "on_tok_s": 57.82, "d_pct": 6.6, "off_p_tok_s": 582.9, "on_p_tok_s": 662.6, "p_pct": 13.7},
+      "s7": {"off_tok_s": 57.41, "on_tok_s": 62.46, "d_pct": 8.8, "off_p_tok_s": 583.4, "on_p_tok_s": 655.0, "p_pct": 12.3, "df2_draft_ms": [14.727, 6.384], "df2_draft_speedup": 2.31, "df2_commit_prefill_ms": [28.164, 1.920], "df2_commit_prefill_speedup": 14.67, "tok_per_step": [5.52, 5.52]},
+      "s15": {"off_tok_s": 54.77, "on_tok_s": 60.33, "d_pct": 10.1, "off_p_tok_s": 583.0, "on_p_tok_s": 653.5, "p_pct": 12.1, "df2_draft_ms": [21.022, 5.270], "df2_draft_speedup": 3.99, "df2_commit_prefill_ms": [28.295, 1.956], "df2_commit_prefill_speedup": 14.47, "tok_per_step": [9.07, 9.07]}
+    },
+    "df2_ll_s3_gen256_0ulp": {
+      "code": {"decode_tok_s": 48.68, "prefill_tok_s": 586.3, "sha256_12": "dfddca5525e4"},
+      "math": {"decode_tok_s": 57.62, "prefill_tok_s": 674.5, "sha256_12": "6b8fa94bc693"},
+      "prose": {"decode_tok_s": 37.98, "prefill_tok_s": 612.2, "sha256_12": "2876ef1b54c0"}
+    },
+    "df2_ll_ddtree_probe": {
+      "env": "B70_MUSE_DDTREE=1, B70_MUSE_DF2_FAST_DRAFT=1",
+      "parity": "0-ULP",
+      "s7": {
+        "code": {"off_tok_s": 38.30, "on_tok_s": 41.85, "pct": 9.3, "sha256_12": "dfddca5525e4"},
+        "math": {"off_tok_s": 61.05, "on_tok_s": 65.61, "pct": 7.5, "sha256_12": "6b8fa94bc693"},
+        "prose": {"off_tok_s": 28.75, "on_tok_s": 31.70, "pct": 10.3, "sha256_12": "2876ef1b54c0"}
+      },
+      "s15": {
+        "code": {"off_tok_s": 22.28, "on_tok_s": 26.48, "pct": 18.9, "sha256_12": "dfddca5525e4"},
+        "math": {"off_tok_s": 45.44, "on_tok_s": 52.24, "pct": 15.0, "sha256_12": "6b8fa94bc693"},
+        "prose": {"off_tok_s": 15.31, "on_tok_s": 18.65, "pct": 21.8, "sha256_12": "2876ef1b54c0"}
+      }
+    },
+    "df2_spd": {
+      "note": "B70_PROF=1; zero regression vs Wave-2L",
+      "P2048": {"prefill_tok_s": 2068.6, "prefill_ms": 990.1, "sha256_12": "72bbf20b2ce6"},
+      "math": {"prefill_tok_s": 1705.5, "decode_tok_s": 172.79, "sha256_12": "6b8fa94bc693"},
+      "code": {"prefill_tok_s": 1313.4, "decode_tok_s": 94.63},
+      "prose": {"prefill_tok_s": 1546.5, "decode_tok_s": 61.85},
+      "regression_ratios_vs_wave2l": {"P2048": 0.9982, "math": 1.0013, "code": 1.0462, "prose": 0.9991}
+    },
+    "safety": {
+      "O_mode_0_1_0_2_0_x5_sha256_12": "14e42e803951",
+      "code64_sha256_12": "874876ba89b7",
+      "cli_17x23": "391 PASS"
+    }
+  },
+  "next_wave2n": {
+    "scouted_by": "Carbon Pro 8a3ac0d3",
+    "rank1_bal_m16": "B70_MUSE_BAL_M16=1 (~20 LOC, 0 kernels, 0 B VRAM) -> fixes {6,3,15} M=8 trap (df2_bal 98.7-106.4 -> ~120.4 tok/s, +13-22%)",
+    "rank2_m17_32_split_and_q5k": "SplitKernel WM=2, WN=2, MT=2 P32_OUT for M=17..32 + kL1CachedPastL2=3 + Q5_K down WK=3 + ddtree_cut sweep -> breaks Wide-DDTree M=32 wall (58.0-59.8 -> ~50.2-51.8 ms/step, df2_spd 120.4 -> ~127-133 tok/s, df2_bal -> ~127-133 tok/s)",
+    "rank3_toscratch32_scales": "ToScratch32 contiguous [K/256][pad32(M)][8] scales (P32_ROW=true, cuts P32_ALL=1 overhead +2.95 -> ~+0.2-0.4 ms/step, 1.6-2.4x lower relL2)"
+  }
+}

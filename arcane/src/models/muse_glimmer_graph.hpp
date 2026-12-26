@@ -451,6 +451,11 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Wave-2K, auto | 1 | 0: the same two on layers with Q8_0 K/V, in Balanced and Speed. Each needs its switch above.
     const bool fa2_128_q8_ = fa2_128_ && muse::env_auto_switch("B70_MUSE_FA2_128_Q8");
     const bool gqa16_xmx_q8_ = gqa16_xmx_ && muse::env_auto_switch("B70_MUSE_GQA16_XMX_Q8");
+    // Wave-2M, auto | 1 | 0. FA2_128_EXACT: prompt attention with FP16 K/V in Lossless, with the bits of the kernel it replaces, which
+    // B70_FA_XMX=0 and B70_FA_XMX_EXT=0 turn off. DF2_FAST_DRAFT: in Lossless the drafter alone runs its Balanced kernels. The target
+    // still checks every draft with the exact ones, so the tokens stay the same.
+    const bool fa2_128_exact_ = muse::env_auto_switch("B70_MUSE_FA2_128_EXACT") && env_flag("B70_FA_XMX", true) && env_flag("B70_FA_XMX_EXT", true);
+    const bool df2_fast_draft_ = muse::env_auto_switch("B70_MUSE_DF2_FAST_DRAFT");
     // Wave-1E, auto | 1 | 0. POST_NORM_FAST: the residual add and the next norm in ESIMD, with the bits of the SIMT kernel, in
     // every mode. The other two hand their result to the next int8 launch as its rounded rows, so they need one: Balanced and
     // Speed only.
@@ -607,9 +612,9 @@ class MuseGlimmerGraph final : public ModelGraph {
                          hc_cache_.max_bytes() >> 20, hc_cache_.min_tokens());
         }
     }
-    // The mode in the key also covers the int8 and XMX attention kernels: Lossless never runs them, and the rest follows from the
-    // mode and from B70_MUSE_INT8_*, B70_MUSE_FA2_128 and B70_MUSE_GQA16_XMX, which are fixed for the life of the graph and of this cache in
-    // its memory.
+    // The mode in the key also covers the int8 and XMX attention kernels: the target never runs them in Lossless, and the rest follows from
+    // the mode and from B70_MUSE_INT8_*, B70_MUSE_FA2_128 and B70_MUSE_GQA16_XMX, which are fixed for the life of the graph and of this cache
+    // in its memory. So is B70_MUSE_DF2_FAST_DRAFT, which changes the drafter's K/V only. B70_MUSE_FA2_128_EXACT changes no bit.
     HostCacheKey hc_key() const noexcept {
         HostCacheKey k{};
         k.quality_mode = int(quality_.mode);
@@ -892,7 +897,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 #ifndef B70_XE_LPG
     // The drafter's prompt kernels depend on its own weights: a mixed target (UD-Q5_K_XL) does not turn them off.
     // B70_MUSE_UNIFORM_PREFILL=0 / B70_XMX_PREFILL=0 disable both paths; B70_MUSE_DFLASH_CONST_SM=0 disables only this
-    // independent drafter eligibility (uniform targets retain uniform_prefill_). Lossless never reads it (balanced_mode_).
+    // independent drafter eligibility (uniform targets retain uniform_prefill_). Lossless reads it with B70_MUSE_DF2_FAST_DRAFT only.
     bool draft_uniform_prefill() const {
         return uniform_prefill_ || (uniform_prefill_on_ && assistant_->own_uniform_prefill());
     }
@@ -900,7 +905,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     void sync_assistant_quality() {
         if (!assistant_) return;
 #ifndef B70_XE_LPG
-        assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, draft_uniform_prefill(), int8_);
+        assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, draft_uniform_prefill(), int8_, df2_fast_draft_);
 #else
         assistant_->set_quality(quality_.mode, quality_.xmx, quality_.bf16x2_dpas, uniform_prefill_);
 #endif
@@ -1473,6 +1478,8 @@ public:
         const bool xmx = quality_.xmx && tp_ == 1;
         std::fprintf(stderr, "[Muse] attention: K/V %s, FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off)\n",
                      kv.c_str(), on_kv(fa2_128_, fa2_128_q8_), gqa16_decode_ ? "on" : "off", on_kv(xmx && gqa16_xmx_, xmx && gqa16_xmx_q8_));
+        std::fprintf(stderr, "[Muse] FA2-128 exact prompt (0-ULP, FP16 K/V, M>=32): %s\n",
+                     !fa2_128_exact_ ? "off" : quality_.q8_kv ? (hybrid_kv_ && !fa2_128_ ? "on (swa)" : "on (swa fallback)") : fa2_128_ ? "on (lossless; fallback if fast declines)" : "on (every mode)");
         if (wide_rows_) {   // every matrix on the int8 kernels, or none of it
             bool all_vnni = uniform_q4k_ && head_.vnni_packed;
             for (const Layer& w : ranks_[0].layers)
@@ -1571,10 +1578,13 @@ public:
 #endif
             sync_assistant_quality();
 #ifndef B70_XE_LPG
+            const bool df2_fast_active = df2_fast_draft_ && (int8_.on && assistant_->uniform_tiles() && quality_.xmx && quality_.bf16x2_dpas);
             if (!uniform_q4k_)   // the target's lines above do not speak for the drafter
-                std::fprintf(stderr, "[Muse] DFlash-2 int8 DPAS: %s, prefill %s (lossless off)\n",
+                std::fprintf(stderr, "[Muse] DFlash-2 int8 DPAS: %s, prefill %s (lossless %s)\n",
                              int8_.on && assistant_->uniform_tiles() && quality_.xmx && quality_.bf16x2_dpas ? "on" : "off",
-                             draft_uniform_prefill() ? "uniform" : "generic");
+                             draft_uniform_prefill() ? "uniform" : "generic", df2_fast_active ? "too" : "off");
+            std::fprintf(stderr, "[Muse] DFlash-2 fast draft in lossless: %s\n",
+                         !df2_fast_draft_ ? "off" : df2_fast_active ? "on (balanced drafter kernels, exact target)" : "on (limited by active drafter flags, exact target)");
 #endif
             for (auto& d : devs_) d.q.wait_and_throw();
         }
@@ -2688,6 +2698,9 @@ private:
                 if (muse::fa2_128_policy_enabled(fa2_128_, lossless, false, verify_mode_on()) &&
                     muse::try_launch_fa2_128(queue, {a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local,
                                                      w.plan.window, scale}, D))
+                    return;
+                if (muse::fa2_128_exact_policy_enabled(fa2_128_exact_, false, verify_mode_on(), M, D) &&
+                    muse::try_launch_fa2_128_exact(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, w.plan.window, scale))
                     return;
             }
 #endif
