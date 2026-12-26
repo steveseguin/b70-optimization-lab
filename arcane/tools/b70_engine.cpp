@@ -401,17 +401,25 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
 #endif
         return false;
     };
+    // Wave-36 (#641): WC takes <future_tokens>, and DeepSeek-V4.1 skips the blocks a cold prompt does not need yet.
+    const auto env_is_zero = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v && std::strcmp(v, "0") == 0;
+    };
+    const bool wide_cone_ok = wide_ok && eng.graph->supports_slot_prefill() && eng.cfg.arch == "deepseek41" &&
+                              b70::env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true) &&
+                              !env_is_zero("B70_DSV41_WIDE_CONE");
     const bool video_ok = eng.graph->supports_video();
     b70::pckpt::Session* ckpt = nullptr;
     if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) ckpt = prefix_ckpt;
     else (void)prefix_ckpt;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
-                " prefix_ckpt=%d%s\n",
+                " prefix_ckpt=%d wide_cone=%d%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
-                json.supported() ? 1 : 0, ckpt ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
+                json.supported() ? 1 : 0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -711,16 +719,21 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
         } else if (cmd == "WC") {
             // Wave-14A (#128 arm B): WC <slot> <pos0> <compute_logits 0|1> <tok,tok,...> feeds one slot's
             // contiguous prompt rows [pos0, pos0 + n). Reply "@@WCOK <next|-1> <ms>".
+            // Wave-36 (#641): an optional <future_tokens> field says how many more prompt rows this slot gets by WC.
+            // Until a WC with 0 (or without the field) completes the slot, W / WN on it is an error. Graphs without
+            // wide_cone=1 ignore the field.
             if (!eng.graph->supports_wide_batch() || eng.wide_slots <= 1 || !eng.graph->supports_slot_prefill()) {
                 reply("@@ERR no_slot_chunk");
                 continue;
             }
-            int slot = -1, pos0 = -1, want = -1;
+            int slot = -1, pos0 = -1, want = -1, future = 0;
             std::vector<int32_t> toks;
             std::string err;
-            if (fields.size() != 5 || !b70::cli::parse_int(fields[1], slot) || !b70::cli::parse_int(fields[2], pos0) ||
-                !b70::cli::parse_int(fields[3], want) || (want != 0 && want != 1)) {
-                err = "WC expects <slot> <pos0> <0|1> <tok,tok,...>";
+            if ((fields.size() != 5 && fields.size() != 6) || !b70::cli::parse_int(fields[1], slot) ||
+                !b70::cli::parse_int(fields[2], pos0) || !b70::cli::parse_int(fields[3], want) || (want != 0 && want != 1)) {
+                err = "WC expects <slot> <pos0> <0|1> <tok,tok,...> [future_tokens]";
+            } else if (fields.size() == 6 && (!b70::cli::parse_int(fields[5], future) || future < 0)) {
+                err = "WC future_tokens must be an integer >= 0";
             } else if (slot < 0 || slot >= eng.wide_slots) {
                 err = "slot " + std::to_string(slot) + " is out of range";
             } else {
@@ -745,6 +758,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             try {
                 const auto t0 = std::chrono::steady_clock::now();
                 int32_t next = -1;
+                if (wide_cone_ok) eng.graph->set_prefill_future_tokens(future);   // prefill_slot_chunk consumes it
                 if constexpr (requires { eng.prefill_slot_chunk(slot, pos0, toks, true); }) {
                     next = eng.prefill_slot_chunk(slot, pos0, toks, want == 1);
                 } else {
@@ -1863,6 +1877,21 @@ int main(int argc, char** argv) {
         }
         return true;
     };
+    // DeepSeek-V4.1's own limit. Also checked by --tokenize-only, which learns the architecture from the tokenizer.
+    const char* w64_env = std::getenv("B70_DSV41_WIDE64");
+    const char* w128_env = std::getenv("B70_DSV41_WIDE128");
+    const int max_dsv41_slots = (w64_env && std::strcmp(w64_env, "0") == 0) ? 32
+                              : (w128_env && std::strcmp(w128_env, "0") == 0) ? 64 : 128;
+    const auto dsv41_slots_ok = [&] {
+        const int req = std::max(slots, wide_bench);
+        if (slots >= 1 && req <= max_dsv41_slots) return true;
+        std::fprintf(stderr, "ERROR: deepseek41 supports --slots%s 1..%d (got %d%s)\n",
+                     wide_bench > slots ? "/--wide-bench" : "", max_dsv41_slots,
+                     wide_bench > slots ? wide_bench : slots,
+                     max_dsv41_slots == 32 ? "; B70_DSV41_WIDE64=0"
+                     : max_dsv41_slots == 64 ? "; B70_DSV41_WIDE128=0" : "");
+        return false;
+    };
     if (!wide_limits_ok(false)) return 2;
     if (max_ctx <= 0) {
         std::fprintf(stderr, "ERROR: --ctx must be > 0 (got %d)\n", max_ctx);
@@ -1958,7 +1987,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());
         return 2;
     }
-    if (detected_arch != "deepseek41" && !wide_limits_ok(true)) return 2;
+    // --tokenize-only leaves detected_arch empty; read it only when the two limits differ.
+    const bool dsv41_limits = detected_arch == "deepseek41" ||
+        (tokenize_only && std::max(slots, wide_bench) > b70::cli::max_slots &&
+         peek_gguf_architecture(model_path) == "deepseek41");
+    if (!dsv41_limits && !wide_limits_ok(true)) return 2;
 
     if ((embed_host_explicit || moe_host_gb_explicit) && detected_arch != "deepseek41") {
         std::fprintf(stderr, "ERROR: --embed-host / --moe-host-gb are currently supported for deepseek41 only\n");
@@ -1983,6 +2016,7 @@ int main(int argc, char** argv) {
         try {
             auto tok = b70::GGUFTokenizer::from_gguf(model_path);
             check_effort(tok.arch);
+            if (tok.arch == "deepseek41" && !dsv41_slots_ok()) return 2;
             if (!decode_csv.empty()) {
                 const auto& ids = cli_decode;
                 std::string text = tok.decode(ids, false);
@@ -2560,16 +2594,7 @@ int main(int argc, char** argv) {
                          cards.size());
             return 2;
         }
-        const char* w64_env = std::getenv("B70_DSV41_WIDE64");
-        const char* w128_env = std::getenv("B70_DSV41_WIDE128");
-        const int max_dsv41_slots = (w64_env && std::strcmp(w64_env, "0") == 0) ? 32
-                                  : (w128_env && std::strcmp(w128_env, "0") == 0) ? 64 : 128;
-        if (slots < 1 || slots > max_dsv41_slots) {
-            std::fprintf(stderr, "ERROR: deepseek41 supports --slots 1..%d (got %d%s)\n", max_dsv41_slots, slots,
-                         max_dsv41_slots == 32 ? "; B70_DSV41_WIDE64=0"
-                         : max_dsv41_slots == 64 ? "; B70_DSV41_WIDE128=0" : "");
-            return 2;
-        }
+        if (!dsv41_slots_ok()) return 2;
         if (wide_bench > 0 && slots < 2) {
             std::fprintf(stderr, "ERROR: deepseek41 --wide-bench requires --slots 2..%d (got %d)\n", max_dsv41_slots, slots);
             return 2;

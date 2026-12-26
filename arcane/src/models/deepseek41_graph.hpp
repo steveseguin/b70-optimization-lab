@@ -212,6 +212,43 @@ inline constexpr bool dsv41_should_clear_slot_lcp_on_pos0(bool armed, size_t sav
     return !(armed && saved == 0);
 }
 
+// Wave-36 (#641): the causal cone for WC. WC may end with <future_tokens>, the prompt rows its caller still feeds to
+// this slot by WC. B70_DSV41_WIDE_CONE: exactly "0" ignores it; B70_DSV41_CAUSAL_CONE_PREFILL=0 turns off both cones.
+inline bool wide_cone_enabled() {
+    const char* v = std::getenv("B70_DSV41_WIDE_CONE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+inline constexpr int kWideConeRing = 127;   // kSwa - 1: the ring rows a chunk reads
+
+// The part of a WC's hint that the cone may use. The Balanced cone counts chunks: with every later chunk between 127
+// and cap rows wide (the last one may be narrower), one chunk refreshes a whole ring and at least ceil(rem / cap)
+// chunks follow. A WIDER later chunk is the unsafe direction, so the count uses cap and never this chunk's width.
+// Throws before any state changes when a slot with skipped blocks gets a request that breaks its earlier hints.
+inline int64_t dsv41_wide_cone_future(int64_t future, int pos0, int M, int cap, int max_ctx, bool want_logits,
+                                      bool row_cone, bool dirty, int promised_end) {
+    const int64_t end = int64_t(pos0) + M;
+    future = want_logits ? 0 : std::clamp<int64_t>(future, 0, std::max<int64_t>(0, max_ctx - end));
+    if (!row_cone && future > 0 && (M < kWideConeRing || cap < 2 * kWideConeRing)) {
+        if (dirty) throw std::invalid_argument("DeepSeek41: a non-final WC after a causal-cone chunk needs 127 rows");
+        future = 0;   // nothing was skipped yet, so a full pass is exact
+    }
+    if (dirty && end + future < promised_end)
+        throw std::invalid_argument("DeepSeek41: WC ends the prompt before the future_tokens of an earlier chunk");
+    return future;
+}
+
+// Rows of the next pass. A Balanced cone request leaves no pass of 1..126 rows behind a full one.
+inline constexpr int dsv41_wide_cone_rows(int left, int cap, bool chunk_cone) noexcept {
+    return chunk_cone && left > cap && left - cap < kWideConeRing ? left - kWideConeRing : std::min(cap, left);
+}
+
+// Rows after pos that the cone may count on. A pending LCP checkpoint is a prompt end of its own: its snapshot needs
+// the complete rings of all 40 blocks, as in run_prefill_span.
+inline constexpr int64_t dsv41_wide_cone_rem(int64_t end, int pos, int lcp_target) noexcept {
+    const int64_t rem = end > pos ? end - pos : 0;
+    return lcp_target > 0 && lcp_target >= pos ? std::min<int64_t>(rem, lcp_target - pos) : rem;
+}
+
 // W samples before committing its input. WC and the single-sequence sampler already include that token.
 inline void dsv41_repetition_history(std::vector<int32_t>& out, const std::vector<int32_t>& history,
                                      int last_n, int32_t cur_tok) {
@@ -1603,6 +1640,9 @@ class DeepSeek41Graph final : public ModelGraph {
     int active_slot_ = 0;
     std::vector<int> slot_pos_, slot_lcp_target_, slot_hc_width_;
     std::vector<uint8_t> slot_hc_short_;
+    // #641: set while blocks behind the cone hold stale window rings, and the prompt end those skips rely on.
+    std::vector<uint8_t> slot_cone_dirty_;
+    std::vector<int> slot_cone_end_;
     std::vector<size_t> slot_lcp_saved_;
     std::vector<bool> slot_lcp_armed_;
     std::vector<std::vector<int32_t>> slot_token_history_;
@@ -1969,6 +2009,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-21S causal cone (dsv41_graph_detail::causal_cone_blocks). cone_width_ is dsv41_prefill's chunk width while
     // it runs and 0 otherwise, so a forward_chunk from any other caller runs all 40 blocks.
     bool causal_cone_prefill_ = env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true);
+    bool wide_cone_ = dsv41_graph_detail::wide_cone_enabled();   // #641, prefill_slot_chunk only
     bool row_cone_prefill_ = env_flag("B70_DSV41_ROW_CONE_PREFILL", true);
     bool row_cone_post_only_ = env_flag("B70_DSV41_ROW_CONE_POST_ONLY", false);
     bool offload_row_cone_ = env_flag("B70_DSV41_OFFLOAD_ROW_CONE", true);
@@ -4542,7 +4583,8 @@ public:
                     std::optional<QualityMode> initial_mode = std::nullopt)
         : cfg(gguf.cfg), wide_slots_(checked_slot_count(num_slots)),
           slot_pos_(wide_slots_), slot_lcp_target_(wide_slots_), slot_hc_width_(wide_slots_),
-          slot_hc_short_(wide_slots_), slot_lcp_saved_(wide_slots_),
+          slot_hc_short_(wide_slots_), slot_cone_dirty_(wide_slots_), slot_cone_end_(wide_slots_),
+          slot_lcp_saved_(wide_slots_),
           slot_lcp_armed_(wide_slots_), slot_token_history_(wide_slots_), slot_engram_hist_(wide_slots_),
           slot_windows_(wide_slots_), slot_sources_(wide_slots_), slot_mirrors_(wide_slots_),
           slot_window_live_(wide_slots_), slot_source_live_(wide_slots_), slot_mirror_live_(wide_slots_) {
@@ -9020,8 +9062,9 @@ private:
             embed(tokens, M);
             bool attn_collapsed = false, attn_mixed = false;
             float* direct_streams = nullptr;
-            // Every WC boundary can be snapshotted or followed immediately by a decode.
-            const int n_blocks = wide_slots_ > 1 ? kLayers : cone_blocks(M, head_rows, verify);
+            // A wide step runs every block. So does WC, unless prefill_slot_chunk set cone_width_ from a future-token
+            // hint (#641); slot_cone_dirty_ then keeps decodes and snapshots off the slot until its rings are complete.
+            const int n_blocks = wide_step_active_ ? kLayers : cone_blocks(M, head_rows, verify);
             const bool post_only_at_cut = cone_post_only_candidate(
                 row_cone_post_only_, ep6_fast_ && !speed_mode_ && use_row_cone(),
                 M, n_blocks, head_rows, tap_rows_, verify);
@@ -9427,6 +9470,8 @@ private:
     void clear_slot_history(int slot) {
         slot_engram_hist_[slot]->reset();
         slot_pos_[slot] = 0;
+        slot_cone_dirty_[slot] = 0;   // resets and prefix restores both rewrite every window ring
+        slot_cone_end_[slot] = 0;
         slot_token_history_[slot].clear();
     }
 
@@ -9518,15 +9563,18 @@ private:
 
     struct SlotGuard {
         DeepSeek41Graph& g;
-        int previous, width;
+        int previous, width, planned;
         SlotGuard(DeepSeek41Graph& graph, int slot)
-            : g(graph), previous(g.active_slot_), width(g.cone_width_) {
+            : g(graph), previous(g.active_slot_), width(g.cone_width_), planned(g.cone_planned_blocks_) {
             g.active_slot_ = slot;
             g.cone_width_ = 0;
+            g.cone_planned_blocks_ = 0;
         }
         ~SlotGuard() {
             g.active_slot_ = previous;
             g.cone_width_ = width;
+            g.cone_planned_blocks_ = planned;
+            g.prefill_future_tokens_ = 0;
         }
     };
 
@@ -9552,6 +9600,8 @@ public:
             slot_hc_width_[slot] = effective_prefill_chunk();
             slot_hc_short_[slot] = uint8_t(restored > 0 && (restored % effective_prefill_chunk()) != 0);
             state_valid = true;
+        } else if (slot_cone_dirty_[slot]) {
+            throw std::logic_error("DeepSeek41: prefix restore miss on dirty cone slot");
         }
         const bool lcp_on = host_cache_lcp_enabled();
         const size_t minimum = hc.cache.min_tokens();
@@ -9569,11 +9619,16 @@ public:
 
     int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
         using namespace dsv41_graph_detail;
+        const int hint = std::exchange(prefill_future_tokens_, 0);   // one request only, also when a check throws
         if (pos0 < 0 || M > max_ctx - pos0)
             throw std::invalid_argument("DeepSeek41: slot prefill exceeds context");
         validate_slot_tokens(slot, tokens, M);
         if (pos0 != 0 && pos0 != slot_pos_[slot])
             throw std::invalid_argument("DeepSeek41: non-contiguous slot prefill");
+        const bool row_cone = use_row_cone();
+        const int64_t future = dsv41_wide_cone_future(
+            wide_cone_ && causal_cone_prefill_ ? hint : 0, pos0, M, effective_prefill_chunk(), max_ctx, compute_logits,
+            row_cone, pos0 != 0 && slot_cone_dirty_[slot], slot_cone_end_[slot]);
 
         SlotGuard guard(*this, slot);
         if (pos0 == 0) {
@@ -9590,15 +9645,29 @@ public:
         auto& history = slot_token_history_[slot];
         for (int done = 0; done < M;) {
             const int cap = effective_prefill_chunk();
-            const int rows = std::min(cap, M - done);
+            const int rows = dsv41_wide_cone_rows(M - done, cap, future > 0 && !row_cone);
             if (slot_hc_short_[slot]) slot_hc_width_[slot] = kMixedWidth;
             else if (slot_hc_width_[slot] == 0) slot_hc_width_[slot] = cap;
             else if (slot_hc_width_[slot] != cap) slot_hc_width_[slot] = kMixedWidth;
             if (rows < cap) slot_hc_short_[slot] = 1;
             const bool want = compute_logits && done + rows == M;
+            const int end = slot_pos_[slot] + rows;
+            const int64_t rem = dsv41_wide_cone_rem(int64_t(pos0) + M + future, end, slot_lcp_target_[slot]);
+            const bool cone = future > 0 && rem > 0;
+            cone_width_ = cone ? rows : 0;   // 0 runs all 40 blocks
+            cone_planned_blocks_ = cone ? causal_cone_blocks(rem, cap) : 0;   // Balanced; a row cone counts rows
+            prefill_future_tokens_ = cone ? int(rem) : 0;
+            const uint64_t skipped = cone_skipped_blocks_;
             const double t0 = now_s();
             run_forward(tokens + done, rows, want ? 1 : 0, false);
             state_valid = false;
+            if (cone_skipped_blocks_ != skipped) {
+                slot_cone_dirty_[slot] = 1;
+                slot_cone_end_[slot] = std::max(slot_cone_end_[slot], int(end + rem));
+            } else if (rem == 0) {
+                slot_cone_dirty_[slot] = 0;
+                slot_cone_end_[slot] = 0;
+            }
             history.insert(history.end(), tokens + done, tokens + done + rows);
             slot_pos_[slot] += rows;
             state_valid = true;
@@ -9644,6 +9713,10 @@ public:
         if (!out_tokens) throw std::invalid_argument("DeepSeek41: missing wide output buffer");
         const auto error = dsv41_wide_args_error(wide_slots_, tokens, slots, pos_arr, B, slot_pos_, max_ctx, kVocab);
         if (!error.empty()) throw std::invalid_argument(error);
+        for (int m = 0; m < B; ++m)
+            if (pos_arr[m] != 0 && slot_cone_dirty_[slots[m]])
+                throw std::invalid_argument("DeepSeek41: slot " + std::to_string(slots[m]) +
+                                            " needs its final WC (future_tokens 0) before a decode");
         const bool any_needed = !needs_logits ||
             std::any_of(needs_logits, needs_logits + B, [](uint8_t v) { return v != 0; });
         const int head_rows = any_needed ? B : 0;
@@ -9699,6 +9772,7 @@ public:
     void reset() override {
         clear_next_qkv_i8();
         clear_all_caches();
+        prefill_future_tokens_ = 0;
         cur_pos = 0;
         state_valid = moe_layout_valid_ && dense_layout_valid_ && f32_shadows_valid_;
         hc.on_reset();
@@ -10210,6 +10284,8 @@ public:
     }
 
     bool dsv41_save_slot_snapshot(int slot, int32_t next_tok, size_t protected_prefix_len) {
+        if (slot_cone_dirty_[slot])
+            throw std::logic_error("DeepSeek41: snapshot of a slot with incomplete window rings");
         if (!wide_host_cache_active()) return false;
         if (balanced_mode_ && slot_hc_width_[slot] == kMixedWidth) return false;
         check_cache_speed_delta();

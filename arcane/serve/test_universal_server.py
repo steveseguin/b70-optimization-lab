@@ -642,6 +642,7 @@ class WidePipe(server.EngineWorker):
             slot, pos0, need = int(fields[1]), int(fields[2]), int(fields[3])
             toks = [int(t) for t in fields[4].split(",")]
             self.commands.append((cmd, (slot, pos0, need, toks)))
+            self.wc_future = [*getattr(self, "wc_future", []), int(fields[5]) if len(fields) > 5 else None]
             targets = getattr(self, "_wide_lcp_targets", None)
             if targets and targets.get(slot) == pos0 + len(toks):
                 cache = getattr(self, "_wide_prefix_cache", None)
@@ -1545,6 +1546,78 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertEqual(worker.wide_chunk_step(0, 0, [1, 2], False), -1)
         worker.on_wide = lambda _cmd: b"@@WOK -1,7 0.1\n"
         self.assertEqual(worker.wide_step_masked([(0, 3, 10, 0), (1, 0, 6, 1)]), [-1, 7])
+
+    # Wave-36 (#641): WC <future_tokens>, the causal-cone hint.
+    CONE_CAPS = "wide_mask=1 slot_chunk=1 wide_cache=1 wide_cone=1"
+
+    def cone_result(self, req):
+        """result(), skipping the ("prefill", restored) event of a wide_cache engine."""
+        events = [req.out_queue.get(timeout=5)]
+        while events[-1][0] not in ("done", "err"):
+            events.append(req.out_queue.get(timeout=5))
+        self.assertEqual(events[-1][0], "done", events[-1])
+        return [token for kind, token in events if kind == "tok"], events[-1][1][0]
+
+    def cone_chunks(self, prompt_len, *, caps=CONE_CAPS, env=None, ctx=4096):
+        """[(pos0, rows, need, future_tokens)] of one request's WC commands, and its worker."""
+        worker = WidePipe(mtp=0, caps=caps, ctx=ctx)
+        sched = self.scheduler(worker, env)
+        prompt = list(range(1000, 1000 + prompt_len))
+        self.assertEqual(self.cone_result(sched.submit(prompt, 1, [])), ([1000 + prompt_len], "length"))
+        chunks = [args for cmd, args in worker.commands if cmd == "WC"]
+        return [(p, len(t), need, future) for (_, p, need, t), future in zip(chunks, worker.wc_future)], worker
+
+    def test_wide_cone_sends_the_rows_that_wc_still_feeds(self):
+        chunks, _ = self.cone_chunks(1300)
+        # One row below the 788 and 276 that remain: the last prompt token may go through WN instead.
+        self.assertEqual(chunks, [(0, 512, 0, 787), (512, 512, 0, 275), (1024, 276, 1, 0)])
+        # Exactly one token left after WC: the slot is complete (0) before WN runs on it.
+        chunks, worker = self.cone_chunks(1025)
+        self.assertEqual(chunks, [(0, 512, 0, 512), (512, 512, 0, 0)])
+        self.assertEqual([(cmd, a[0][1:]) for cmd, a in worker.commands if cmd == "WN"], [("WN", (1024, 2024, 1))])
+
+    def test_wide_cone_absent_or_zero_keeps_five_field_wc(self):
+        for caps in ("wide_mask=1 slot_chunk=1 wide_cache=1", "wide_mask=1 slot_chunk=1 wide_cache=1 wide_cone=0"):
+            with self.subTest(caps=caps):
+                chunks, _ = self.cone_chunks(1300, caps=caps)
+                self.assertEqual(chunks, [(0, 512, 0, None), (512, 512, 0, None), (1024, 276, 1, None)])
+                worker = WidePipe(mtp=0, caps=caps)
+                worker.wide_chunk_step(0, 0, [1, 2], False, future_tokens=9)   # never sent to an engine without the cap
+                self.assertEqual(worker.wc_future, [None])
+
+    def test_wide_cone_gives_no_hint_it_cannot_keep(self):
+        # Chunks below one 127-row window, or prompts that WN may also advance, must run every block.
+        for caps, env in ((self.CONE_CAPS, {"B70_WIDE_PREFILL_CHUNK": "126"}),
+                          ("wide_mask=1 slot_chunk=1 wide_cone=1", {"B70_WIDE_PREFILL_CHUNK_ONLY": "0"})):
+            with self.subTest(caps=caps, env=env):
+                chunks, _ = self.cone_chunks(1300, caps=caps, env=env)
+                self.assertEqual({future for *_, future in chunks}, {0})
+        chunks, _ = self.cone_chunks(300, env={"B70_WIDE_PREFILL_CHUNK": "127"})
+        self.assertEqual([future for *_, future in chunks], [172, 45, 0])
+
+    def test_wide_cone_stops_at_the_lcp_checkpoint(self):
+        worker = WidePipe(mtp=0, caps=self.CONE_CAPS, ctx=4096)
+        worker.on_wide = lambda cmd: b"@@WROK 0 700 0.1\n" if cmd == "WR" else None
+        sched = self.scheduler(worker)
+        self.assertEqual(self.cone_result(sched.submit(list(range(2000)), 1, [])), ([2000], "length"))
+        chunks = [(p, len(t)) for cmd, a in worker.commands if cmd == "WC" for _, p, _, t in (a,)]
+        self.assertEqual(chunks, [(0, 512), (512, 188), (700, 512), (1212, 512), (1724, 276)])
+        self.assertEqual(worker.wc_future, [188, 0, 787, 275, 0])   # 0 on the checkpoint itself
+
+    def test_wide_cone_prompt_end_does_not_depend_on_the_chunk_width(self):
+        # A decoder that arrives or leaves switches burst and normal chunks; the promised end must not move.
+        worker = WidePipe(mtp=0, caps=self.CONE_CAPS, ctx=8192)
+        env = {"B70_WIDE_PREFILL_CHUNK": "256", "B70_WIDE_PREFILL_BURST_CHUNK": "1024"}
+        sched = self.scheduler(worker, env)
+        with sched._cond:
+            first = sched.submit(list(range(100, 400)), 3, [])
+            second = sched.submit(list(range(5000)), 1, [])
+        self.cone_result(first), self.cone_result(second)
+        rows = [(a[1], len(a[3]), f) for a, f in zip((a for c, a in worker.commands if c == "WC"), worker.wc_future)
+                if a[0] == second.slot]
+        self.assertEqual({n for _, n, _ in rows[:-1]}, {256, 1024})
+        self.assertEqual({p + n + f for p, n, f in rows[:-1]}, {4999})
+        self.assertEqual(rows[-1][2], 0)
 
     def test_failed_chunk_fails_all_active_slots_and_resets(self):
         worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
@@ -3948,6 +4021,16 @@ class DeepSeek41ServingTest(unittest.TestCase):
                 server.validate_deepseek41_args(six, top, "", 0, None, "", None)
                 with self.assertRaisesRegex(ValueError, rf"supports --slots 1\.\.{top} "):
                     server.validate_deepseek41_args(six, top + 1, "", 0, None, "", None)
+
+        # EngineWorker applies the same limit when it is built without validate_deepseek41_args.
+        for env, top in (({"B70_DSV41_WIDE64": "0"}, 32), ({"B70_DSV41_WIDE128": "0"}, 64), ({}, 128)):
+            clean = {k: v for k, v in os.environ.items() if k not in ("B70_DSV41_WIDE64", "B70_DSV41_WIDE128")}
+            with self.subTest(worker_env=env), patch.dict(os.environ, {**clean, **env}, clear=True), \
+                    patch.object(server, "gguf_architecture", return_value="deepseek41"):
+                self.assertEqual(server.max_slots_for("deepseek41"), top)
+                self.assertEqual(server.max_slots_for("qwen4exp"), server.MAX_SLOTS)
+                with self.assertRaisesRegex(ValueError, rf"--slots {top + 1}; expected 1\.\.{top}$"):
+                    server.EngineWorker("fake", None, 0, "0", "fake.gguf", 4096, "f16", slots=top + 1)
 
         # Out-of-range slot counts and slot-1-only drafting/lookup are refused before spawn.
         for n, lookup, draft, msg in (

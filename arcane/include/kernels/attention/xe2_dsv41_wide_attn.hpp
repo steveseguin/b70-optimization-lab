@@ -2,6 +2,7 @@
 // Wave-25E. Independent one-token sequences, in graph row order. All descriptors
 // travel as kernel arguments. No USM descriptor, memcpy or host wait is needed.
 #include "xe2_dsv41_attn.hpp"
+#include <algorithm>
 #include <type_traits>
 #include <utility>
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
@@ -197,6 +198,38 @@ inline void unslice_wide_outputs(WideTopkSlots& s, const KernelWideTopkSlots& k,
     }
 }
 
+namespace wide_detail {
+// Like detail::check_buffers, but also compare writes against all other slots.
+// Read-only spans may be shared. Span checks null, natural alignment and wrap.
+// add() collects, check() compares: call it after the last add() and before any submission.
+struct Buffers {
+    struct Entry { uintptr_t begin, end; bool write; };
+    Entry spans[4 * kMaxWideSlots + 10];
+    int count = 0;
+
+    void add(detail::Span s, bool write, size_t alignment = 1) {
+        if (s.begin == s.end) return;
+        detail::require(s.begin % alignment == 0, "Misaligned wide buffer");
+        spans[count++] = {s.begin, s.end, write};
+    }
+
+    // Wave-36: a sweep in begin order instead of every pair. All spans are non-empty and half-open, so an earlier one
+    // overlaps this one exactly when it ends after this begin. The furthest end so far answers that for all of them;
+    // two reads may overlap, so a read is compared with the writes alone.
+    void check() {
+        const auto before = [](const Entry& a, const Entry& b) { return a.begin < b.begin; };
+        if (!std::is_sorted(spans, spans + count, before)) std::sort(spans, spans + count, before);
+        uintptr_t write_end = 0, any_end = 0;
+        for (int i = 0; i < count; ++i) {
+            const Entry& s = spans[i];
+            detail::require((s.write ? any_end : write_end) <= s.begin, "Overlapping wide buffers");
+            any_end = std::max(any_end, s.end);
+            if (s.write) write_end = std::max(write_end, s.end);
+        }
+    }
+};
+} // namespace wide_detail
+
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
 template<class... A> inline bool attend_and_update_window_dpas_wide(A&&...) { return false; }
 template<class... A> inline bool attend_and_update_window_tiled_wide(A&&...) { return false; }
@@ -239,24 +272,6 @@ inline void check_count(int pos, int n, int ratio) {
     const int end = detail::end_pos(pos, 1);
     require(n == (ratio ? end / ratio : 0), "Inconsistent wide compressed row count");
 }
-
-// Like detail::check_buffers, but also compare writes against all other slots.
-// Read-only spans may be shared. Span checks null, natural alignment and wrap.
-struct Buffers {
-    struct Entry { uintptr_t begin, end; bool write; };
-    Entry spans[4 * kMaxWideSlots + 10];
-    int count = 0;
-
-    void add(detail::Span s, bool write, size_t alignment = 1) {
-        if (s.begin == s.end) return;
-        require(s.begin % alignment == 0, "Misaligned wide buffer");
-        for (int i = 0; i < count; ++i) {
-            const auto& x = spans[i];
-            require(!(write || x.write) || s.end <= x.begin || x.end <= s.begin, "Overlapping wide buffers");
-        }
-        spans[count++] = {s.begin, s.end, write};
-    }
-};
 
 struct StageWindowWideEsimdKernel {
     KernelWideAttnSlots slots;
@@ -357,6 +372,7 @@ struct AttentionT {
             }
         }
         buffers.add({topk, size_t(extent)}, false);
+        buffers.check();
         return rows;
     }
     void stage(sycl::queue& q, int M, const float* kv, Buffers& buffers, const KernelWideAttnSlots& slots,
@@ -1067,6 +1083,7 @@ TopkPlan plan_topk(S& s, const WideFp4Slabs<N>& fp4, int M, int ratio, bool pick
     buffers.add({idx, need}, true);
     buffers.add({iq, p.total ? size_t(M) * kIdxHeads * kIdxDim : 0}, false, dpas_scorer ? 16 : 4);
     buffers.add({iw, p.total ? size_t(M) * kIdxHeads : 0}, false);
+    buffers.check();
     return p;
 }
 

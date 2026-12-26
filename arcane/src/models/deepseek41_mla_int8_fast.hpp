@@ -1688,6 +1688,7 @@ inline void check_wide_q_hf(const at::WideAttnSlots& slots, const sycl::half* q_
         }
     }
     b.add({topk, size_t(extent)}, false);
+    b.check();
 }
 
 // One launch of M <= kWideKernelSlots rows. batch: the slots of the whole step, M unless this is one of its slices; the

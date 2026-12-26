@@ -215,7 +215,7 @@ void contracts() {
     CHECK(graph.find("rows=std::min(M,head_cap)") != graph.npos);
     CHECK(graph.find("rk.tree_pos_dev=I(std::max(kVerifyMax,wide_slots_))") != graph.npos);
     CHECK(graph.find("tree_pos=(verify_tree_active_||wide_step_active_)?rk.tree_pos_dev:nullptr") != graph.npos);
-    CHECK(graph.find("n_blocks=wide_slots_>1?kLayers:cone_blocks(") != graph.npos);
+    CHECK(graph.find("n_blocks=wide_step_active_?kLayers:cone_blocks(") != graph.npos);
     CHECK(graph.find("run_forward(tokens,B,head_rows,false)") != graph.npos);
     for (auto name : {"wqb_rope_eligible=", "wqb_rope_q6k_eligible=", "wqb_q8p_pf_rope="}) {
         const auto start = graph.find(std::string("constbool") + name);

@@ -3655,8 +3655,17 @@ def gguf_architecture(model_path: str | Path) -> str:
     return value.lower() if isinstance(value, str) else ""
 
 
+def _deepseek41_slot_cap() -> tuple[int, str]:
+    """The slot limit under B70_DSV41_WIDE64=0 / B70_DSV41_WIDE128=0 (exact "0"), as in b70_engine."""
+    if os.environ.get("B70_DSV41_WIDE64") == "0":
+        return 32, " (B70_DSV41_WIDE64=0)"
+    if os.environ.get("B70_DSV41_WIDE128") == "0":
+        return 64, " (B70_DSV41_WIDE128=0)"
+    return DEEPSEEK41_MAX_SLOTS, ""
+
+
 def max_slots_for(arch: str) -> int:
-    return DEEPSEEK41_MAX_SLOTS if arch == "deepseek41" else MAX_SLOTS
+    return _deepseek41_slot_cap()[0] if arch == "deepseek41" else MAX_SLOTS
 
 
 def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[str, str]:
@@ -6128,12 +6137,16 @@ class EngineWorker:
             raise WorkerError(f"Invalid masked wide-batch reply: {line!r}")
         return tokens
 
-    def wide_chunk_step(self, slot: int, pos0: int, tokens: list[int], need: bool) -> int:
-        """WC (Wave-14A #128 arm B): contiguous prompt rows [pos0, pos0 + n) of one slot; -1 unless need."""
+    def wide_chunk_step(self, slot: int, pos0: int, tokens: list[int], need: bool, future_tokens: int = 0) -> int:
+        """WC (Wave-14A #128 arm B): contiguous prompt rows [pos0, pos0 + n) of one slot; -1 unless need.
+
+        future_tokens (#641): prompt rows this slot still gets by WC. Sent only to an engine with wide_cone=1."""
         if not tokens:
             raise ValueError("WC needs at least one token")
         toks = ",".join(str(int(t)) for t in tokens)
-        reply = _exchange_line(self, f"WC {slot} {pos0} {int(bool(need))} {toks}\n".encode("ascii"))
+        cone = self.capabilities.get("wide_cone") == "1"
+        future = f" {max(0, int(future_tokens))}" if cone else ""
+        reply = _exchange_line(self, f"WC {slot} {pos0} {int(bool(need))} {toks}{future}\n".encode("ascii"))
         line = reply.decode("ascii", errors="replace").strip()
         fields = line.split()
         if len(fields) != 3 or fields[0] != "@@WCOK":
@@ -6495,6 +6508,7 @@ class ContinuousBatchScheduler:
     _BURST_LCP_MIN_TAIL = 16
     _BURST_LCP_MAX_PEERS = 32
     _MAX_LEADER_STREAK = 32
+    _CONE_MIN_CHUNK = 127
 
     def __init__(self, worker: EngineWorker) -> None:
         self.worker = worker
@@ -6560,6 +6574,10 @@ class ContinuousBatchScheduler:
         self._chunk_only_prefill = (
             self._prefill_chunk > 0 and chunk_only_raw not in ("0", "false", "off", "no")
         )
+        # Wave-36 (#641): the engine may skip blocks of a non-final WC, and then refuses W / WN on that slot. So hint
+        # only while multi-token prompts stay on WC, and only with chunks that refresh a whole 127-row window ring.
+        self._wide_cone = (caps.get("wide_cone") == "1" and self._prefill_chunk >= self._CONE_MIN_CHUNK
+                           and (self._chunk_only_prefill or self._wide_cache))
         self._chunk_cursor = -1
         self._leader_streak = 0
 
@@ -7046,6 +7064,16 @@ class ContinuousBatchScheduler:
         self._chunk_cursor = pick.slot
         return pick
 
+    def _cone_future_tokens(self, req: _BatchRequest, n: int) -> int:
+        """Prompt rows of req that WC certainly still feeds after this chunk of n rows."""
+        if not self._wide_cone:
+            return 0
+        # One row less than what remains: _pick_chunk leaves a single last prompt token to W / WN, so WC may stop there.
+        end = min(len(req.prompt_ids), self.worker.ctx) - 1
+        if req.lcp_target > req.pos:
+            end = min(end, req.lcp_target)   # the checkpoint needs complete rings
+        return max(0, end - (req.pos + n))
+
     def _chunk_step(self, req: _BatchRequest) -> None:
         if self._wide_cache and not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2:
             wr_tokens = req.prompt_ids[:self.worker.ctx]
@@ -7103,7 +7131,9 @@ class ContinuousBatchScheduler:
             if end > window:
                 self.worker.hint_wide_prefill_end(req.slot, end)
         tokens = req.prompt_ids[req.prompt_idx:req.prompt_idx + n]
-        next_tok = self.worker.wide_chunk_step(req.slot, req.pos, tokens, final)
+        future = self._cone_future_tokens(req, n)
+        next_tok = self.worker.wide_chunk_step(req.slot, req.pos, tokens, final,
+                                               **({"future_tokens": future} if future > 0 else {}))
         req.pos += n
         req.prompt_idx += n
         output_tokens = 0
