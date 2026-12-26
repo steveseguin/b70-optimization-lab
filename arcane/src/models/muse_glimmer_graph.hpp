@@ -491,9 +491,9 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Default 0 keeps p256 on qkv/wo/gate_up/head (faster live at M<=16) and p32 on `down` via FUSE_GU_DOWN. Not in Lossless.
     const bool kq_p32_all_ = env_flag("B70_MUSE_KQ_P32_ALL", false);
     bool kq_use_p32(int M) const noexcept { return kq_p32_all_ && muse::kq::p32_shape_ok(M, 256); }
-    // Wave-2H, B70_MUSE_KQ_MIXED_QKV = 1 (default) | 0: up to 16 rows with a scale per 256 K, Q, K, V of one type and the attention gate
-    // of another in one launch, for the pairs of muse::q8p::mixed_ks. The FP32 sums over K may run in another order than with 0. Not
-    // in Lossless.
+    // Wave-2H, B70_MUSE_KQ_MIXED_QKV = 1 (default) | 0: up to 16 rows, or 32 with B70_MUSE_KQ_M32_SPLIT, with a scale per 256 K,
+    // Q, K, V of one type and the attention gate of another in one launch, for the pairs of muse::q8p::mixed_ks. The FP32 sums over K
+    // may run in another order than with 0. Not in Lossless.
     const bool kq_mixed_qkv_ = env_flag("B70_MUSE_KQ_MIXED_QKV", true);
     // Wave-2I, B70_MUSE_KQ_HEAD_ARGMAX = 1 (default) | 0: greedy verification of 2 .. 32 rows leaves the picks and no logits, the same
     // picks as with 0. Not in Lossless, and not with a scale per 32 K.
@@ -1759,8 +1759,8 @@ public:
             std::fprintf(stderr, "[Muse] int8 DPAS: off\n");
         if (kq_q5k_ + kq_q6k_) {
             const std::string from = kq_int8_on() ? "min_M=" + std::to_string(kq_min_m_) : "off";
-            std::fprintf(stderr, "[Muse] KQ XMX tiles: %zu (Q5_K=%zu Q6_K=%zu), int8 %s, fuse_gu_down=%d p32_all=%d (int8 only; lossless exact)\n",
-                         kq_q5k_ + kq_q6k_, kq_q5k_, kq_q6k_, from.c_str(), int(kq_fuse_gu_down_), int(kq_p32_all_));
+            std::fprintf(stderr, "[Muse] KQ XMX tiles: %zu (Q5_K=%zu Q6_K=%zu), int8 %s, fuse_gu_down=%d p32_all=%d m32_split=%d (int8 only; lossless exact)\n",
+                         kq_q5k_ + kq_q6k_, kq_q5k_, kq_q6k_, from.c_str(), int(kq_fuse_gu_down_), int(kq_p32_all_), int(muse::kq::m32_split_env()));
         }
         if (q8p_matrices_) {
             const std::string from = kq_int8_on() ? "min_M=" + std::to_string(q8p_min_m_) : "off";
@@ -2566,7 +2566,8 @@ private:
     // All four in one launch, where three have one type and the fourth another that goes with it. False: nothing was submitted, and
     // the scratch holds what it did.
     bool kq_qkv_mixed(int r, const Layer& w, int M, bool records) {
-        if (!kq_mixed_qkv_ || M < 2 || M > 16 || kq_use_p32(M) || !int8_.enabled(quality_.mode) || cfg_.n_embd > bf16x2_max_k_) return false;
+        if (!kq_mixed_qkv_ || M < 2 || M > muse::q8p::mixed_rows() || kq_use_p32(M) || !int8_.enabled(quality_.mode) ||
+            cfg_.n_embd > bf16x2_max_k_) return false;
         unsigned done = 0;
         muse::kq::Mats ma, mb;   // the three, and the one
         for (const uint32_t type : kKqTypes) {
@@ -2584,10 +2585,12 @@ private:
         const bool same = records && a.kq_tag.holds(s.use, a.norm, M, cfg_.n_embd, false);
         need_records(records, same);
         const muse::kq::ScratchTag held = a.kq_tag;
-        a.kq_tag.x = nullptr;
+        const auto held_use = s.use.int8;
+        a.kq_tag.set(s.use, nullptr, 0, 0);   // non-reusable sentinel before launch_quant() can overwrite prefill_packed
         if (!muse::q8p::try_mixed_int8(queue, ma, mb, a.norm, s.prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_),
                                        cfg_.n_embd, M, same)) {
             a.kq_tag = held;
+            s.use.int8 = held_use;
             return false;
         }
         a.kq_tag.set(s.use, a.norm, M, cfg_.n_embd, false);
