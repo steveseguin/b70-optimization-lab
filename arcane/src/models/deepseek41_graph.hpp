@@ -5419,13 +5419,15 @@ private:
         throw std::logic_error("DeepSeek41: fused INT8 wo_a without DPAS");
 #else
         using namespace dsv41_graph_detail;
-        // Up to 32 slots one slice, which is the whole batch. Above, the two blocks that the MLA wrote, each with the scales
-        // of its own rows (dsv41_mla_fast::woa_wide_rows). Row m of every buffer stays where one launch over M rows puts it.
-        for (int i = 0; i < dsv41_attn::wide32_slice_count(M); ++i) {
-            const dsv41_attn::WideSlice x = dsv41_attn::wide32_even_slice(M, i);
+        // One pass over the whole batch, up to 32 slots and with woa_once_enabled(), where 33..64 rows skip the fused wo_ab.
+        // Otherwise the two blocks that the MLA wrote, each with the scales of its own rows (dsv41_mla_fast::woa_wide_rows). Row m of
+        // every other buffer stays where one launch over M rows puts it.
+        const bool once = M > dsv41_mla_fast::kWideKernelSlots && dsv41_mla_fast::woa_once_enabled();   // as the MLA of this step
+        for (int i = 0; i < (once ? 1 : dsv41_attn::wide32_slice_count(M)); ++i) {
+            const dsv41_attn::WideSlice x = once ? dsv41_attn::WideSlice{0, M} : dsv41_attn::wide32_even_slice(M, i);
             const size_t first = size_t(x.first);
             const int n = x.count;
-            const auto rows = dsv41_mla_fast::woa_wide_rows(rk.attn, M, i);
+            const auto rows = once ? dsv41_mla_fast::woa_rows(rk.attn, M) : dsv41_mla_fast::woa_wide_rows(rk.attn, M, i);
             float* const cat = rk.cat + first * kOCat;
             float* const out = rk.attn_out + first * kEmbd;
             auto* cat_hf = reinterpret_cast<sycl::half*>(cat);
@@ -7451,6 +7453,24 @@ private:
                     record_rank_time();
                     return;
                 }
+                // Wave-34B1: blk.0 uses IQ1_S gate/up + Q2_K down (!fuse_down). Run grouped 0-ULP gate/up once into
+                // rk.ex_a_batch[0..n_hits), then feed row base+j into the unchanged Q2_K down loop.
+                const bool ll_gate_up_q2k =
+                    M <= kDefaultChunk && lossless_hits_mr_ && lossless_hits_mr_pf_ && group_routed_hits &&
+                    !fuse_down && e.down.type == GGML_Q2_K && row_invariant && (verify_rows_ == 0) &&
+                    n_hits > kDsv41HitPackMax && n_hits <= llm::kMaxHits && rk.ex_a_batch &&
+                    rk.ex_a_batch_floats >= size_t(n_hits) * kFf && !balanced_mode_ && llm::enabled() &&
+                    llm::gate_up_pass_enabled(e.gate.type, e.up.type) &&
+                    llm::try_launch_gate_up(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
+                                            e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch,
+                                            hits, n_hits, M, n_local, kFf, kEmbd, b.clamp_exp);
+                if (ll_gate_up_q2k && hits_hist) {
+                    HitsPhaseHist& hp = hist_for(M);
+                    ++hp.slices;
+                    hp.total_hits += uint64_t(n_hits);
+                    ++hp.launches_gate_up;
+                    cur_rank_hits_[size_t(rank)] += uint64_t(n_hits);
+                }
                 // The in-order queue finishes each slice's down reads before reusing ex_a_batch.
                 for (int base = 0; base < n_hits; base += kDsv41HitPackMax) {
                     const int slice = std::min(n_hits - base, kDsv41HitPackMax);
@@ -7465,7 +7485,7 @@ private:
                         launch_gate_up(pack, slice, rk.ex_a_batch + size_t(base) * kFf);
                         continue;
                     }
-                    launch_gate_up(pack, slice);
+                    if (!ll_gate_up_q2k) launch_gate_up(pack, slice);
                     if (fuse_down) {
                         launch_down(pack, slice, out + size_t(base) * kEmbd);
                     } else {
@@ -7473,7 +7493,8 @@ private:
                         for (int j = 0; j < slice; ++j) {
                             if (hits_hist) ++hist_for(M).launches_down_q2k;
                             const auto* w = e.down.ptr + size_t(pack.local_expert[j]) * e.down.expert_bytes;
-                            launch_gemm(q, e.down.type, w, rk.ex_a_batch + size_t(j) * kFf,
+                            const size_t act_slot = ll_gate_up_q2k ? size_t(base + j) : size_t(j);
+                            launch_gemm(q, e.down.type, w, rk.ex_a_batch + act_slot * kFf,
                                         out + size_t(base + j) * kEmbd, kEmbd, kFf, 1, nullptr, false, false, false, false);
                         }
                     }

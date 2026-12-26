@@ -546,9 +546,9 @@ inline void wo_a_q6k_gemm(sycl::queue& q, const uint8_t* W, const Rows& r, hf* y
     else submit_team<Q6, 16, 2, hf>(q, a, M <= 384 ? 64 : 32);
 }
 
-// Wave-28M: i8::try_wo_a_prequant for the Q6_K blocks.
+// Wave-28M: i8::try_wo_a_prequant for the Q6_K blocks, up to 64 rows since Wave-34.
 [[nodiscard]] inline bool try_wo_a_prequant(sycl::queue& q, const uint8_t* W, const Rows& r, hf* y, int M) {
-    if (!wo_a_wins(M) || M > 32) return false;
+    if (!wo_a_wins(M) || M > 64) return false;
     const size_t m = size_t(M);
     if (!io_ok(q, {{y, m * kOCat * 2}, {r.x, m * kOIn * kOGroups}, {r.scale, pad32(M) * kOGroups * 4},
                    {W, weight_bytes<Q6>(kOCat, kOIn)}}, 1)) return false;

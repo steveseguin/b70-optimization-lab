@@ -54,8 +54,11 @@
 // launchers return false before they submit a kernel, and the callers take attend_and_update_window_dpas(_wide).
 //
 // Wave-32: wide steps of 33..64 slots run as two launches of 17..32 (17 + 16 at 33), at::wide32_even_slice. Every kernel
-// keeps kWideKernelSlots slots and its argument block. Every slice writes the output block of a batch of its own length, so
-// INT8 rows are two independent blocks, NOT woa_rows(attn, M): see try_attend_wide_woa_int8.
+// keeps kWideKernelSlots slots. FP16 rows start where one launch would put them; for INT8 rows see Wave-34.
+//
+// Wave-34, INT8 rows of 33..64 slots: both launches write into one woa_rows(attn, M), so wo_a and wo_b run once over all rows
+// and read their weights once. B70_DSV41_WIDE64_WOA_ONCE=0 restores one block per slice (woa_wide_rows). The rows and scales
+// have equal bits either way; wo_a / wo_b do not, since up to 32 rows they are other kernels (try_wo_ab_prequant).
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "xe2_dsv41_wide_attn.hpp"
 #include "deepseek41_q8p_int8_fast.hpp"
@@ -66,6 +69,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -468,6 +472,23 @@ struct WoaInt8Query {
     int ratio, M, mp;    // mp = pad32(M)
     int8_t* y;           // [M, 8 groups, 4096], odd K blocks negated
     float* ys;           // [8, mp]
+    // Wave-34: this launch owns rows [m0, m0 + M) of an output of total_M rows; y, ys and mp are those of all rows.
+    int m0 = 0, total_M = 0;   // total_M = 0: M
+
+    // The scale of launch row m, group g. The last row of the output clears the padding: the last 32-row tile of a ragged M
+    // loads all 32 scales.
+    ESIMD_INLINE void store_scale(int m, int g, float v) const SYCL_ESIMD_FUNCTION {
+        const int i = m0 + m, n = total_M ? total_M : M;
+        float* row = ys + size_t(g) * mp;
+        row[i] = v;
+        if (i == n - 1) {
+            #pragma unroll 1
+            for (int j = n; j < mp; ++j) row[j] = 0.0f;
+        }
+    }
+    ESIMD_INLINE int8_t* codes(int m, int ds, int h0) const SYCL_ESIMD_FUNCTION {
+        return y + (size_t(m0 + m) * at::kHeads + h0) * at::kHeadDim + ds * 64;
+    }
 
     // Thread tid owns pair tid, in the operation order of the H32 epilogue.
     ESIMD_INLINE void rope_entry(int tid, int pos) const SYCL_ESIMD_FUNCTION {
@@ -648,15 +669,8 @@ struct WoaInt8Query {
         const float mag = sycl::bit_cast<float>(std::min(top, dsv41_q8p_int8::kHalfMaxBits));
         const bool zero = nan || mag < 1e-30f;
         const float inv = zero ? 0.0f : 127.0f / mag;
-        if (ds == 0) {
-            float* row = ys + size_t(h0 / RC) * mp;
-            row[m] = nan ? sycl::bit_cast<float>(0x7fc00000u) : zero ? 0.0f : mag * (1.0f / 127.0f);
-            if (m == M - 1) {   // the last 32-row tile of a ragged M loads all 32 scales
-                #pragma unroll 1
-                for (int i = M; i < mp; ++i) row[i] = 0.0f;
-            }
-        }
-        int8_t* out = y + (size_t(m) * at::kHeads + h0) * at::kHeadDim + ds * 64;
+        if (ds == 0) store_scale(m, h0 / RC, nan ? sycl::bit_cast<float>(0x7fc00000u) : zero ? 0.0f : mag * (1.0f / 127.0f));
+        int8_t* out = codes(m, ds, h0);
         #pragma unroll
         for (int r = 0; r < RC; ++r) {
             es::simd<int8_t, 64> b = int8_t(0);
@@ -770,6 +784,17 @@ inline bool try_attend_and_update_window(
 // Slots of one kernel. 33..64 slots take two launches.
 inline constexpr int kWideKernelSlots = 32;
 static_assert(kWideKernelSlots == at::kWide32Slots);
+
+// B70_DSV41_WIDE64_WOA_ONCE (Wave-34). Only the string "0" turns it off. Writable in code, so that tests can compare both, but
+// never between the MLA of a step and its wo_a: above kWideKernelSlots slots it is the layout of the INT8 rows for their writer
+// (attend_wide_slices) and their reader (project_woa_int8). On: woa_rows(attn, M); off: woa_wide_rows(attn, M, i).
+inline bool& woa_once_enabled() noexcept {
+    static bool on = [] {
+        const char* e = std::getenv("B70_DSV41_WIDE64_WOA_ONCE");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
 
 // One work-group per (slot, 32 heads). Base::run sees the slot as token 0, as in GroupedMlaDpasWideKernel.
 struct WideWholeKernel {
@@ -1081,15 +1106,8 @@ ESIMD_INLINE void store_int8_rows(const WoaInt8Query& a, at::es::simd<float, 128
     const float mag = sycl::bit_cast<float>(std::min(top, dsv41_q8p_int8::kHalfMaxBits));
     const bool zero = nan || mag < 1e-30f;
     const float inv = zero ? 0.0f : 127.0f / mag;
-    if (ds == 0) {
-        float* row = a.ys + size_t(h0 / RC) * a.mp;
-        row[m] = nan ? sycl::bit_cast<float>(0x7fc00000u) : zero ? 0.0f : mag * (1.0f / 127.0f);
-        if (m == a.M - 1) {   // the last 32-row tile of a ragged M loads all 32 scales
-            #pragma unroll 1
-            for (int i = a.M; i < a.mp; ++i) row[i] = 0.0f;
-        }
-    }
-    int8_t* out = a.y + (size_t(m) * at::kHeads + h0) * at::kHeadDim + ds * 64;
+    if (ds == 0) a.store_scale(m, h0 / RC, nan ? sycl::bit_cast<float>(0x7fc00000u) : zero ? 0.0f : mag * (1.0f / 127.0f));
+    int8_t* out = a.codes(m, ds, h0);
     #pragma unroll
     for (int r = 0; r < RC; ++r) {
         es::simd<int8_t, 64> b = int8_t(0);
@@ -1674,11 +1692,13 @@ inline void check_wide_q_hf(const at::WideAttnSlots& slots, const sycl::half* q_
 
 // One launch of M <= kWideKernelSlots rows. batch: the slots of the whole step, M unless this is one of its slices; the
 // kernel choice follows it. Of a slice, the caller has checked the spans of the whole batch. submit = false stops before
-// the first launch and returns what the call would: false means that nothing was submitted.
+// the first launch and returns what the call would: false means that nothing was submitted. whole: the INT8 rows of the whole
+// batch, of which this slice writes [m0, m0 + M); by default the block of a batch of M rows at out_hf.
 inline bool attend_wide_launch(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                                const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
                                sycl::half* out_hf, float* out_sx, int min_m, bool woa_int8, bool direct, bool h64,
-                               bool fuse_ring, bool single_p, bool single_q, const sycl::half* q_hf, int batch, bool submit) {
+                               bool fuse_ring, bool single_p, bool single_q, const sycl::half* q_hf, int batch, bool submit,
+                               const dsv41_q8p_int8::Rows& whole = {}, int m0 = 0) {
     namespace w = at::wide_detail;
     const bool slice = batch != M;
     if (q_hf)   // covers every return of false below
@@ -1717,8 +1737,10 @@ inline bool attend_wide_launch(sycl::queue& q, const at::WideAttnSlots& slots, c
     using B = WideWholeKernel::Base;
     const sycl::nd_range<2> range{{B::WGs_PER_TOKEN, size_t(M) * B::WG_THREADS}, {1, B::WG_THREADS}};
     const auto make_woa = [&]() {
-        const auto y = woa_rows(out_hf, M);
-        return WoaInt8Query{sinks, k.scale, k.rope, ratio, M, int(dsv41_q8p_int8::pad32(M)), y.x, y.scale};
+        const bool once = whole.x != nullptr;
+        const auto y = once ? whole : woa_rows(out_hf, M);
+        return WoaInt8Query{sinks, k.scale, k.rope, ratio, M, int(dsv41_q8p_int8::pad32(once ? batch : M)), y.x, y.scale,
+                            once ? m0 : 0, once ? batch : 0};
     };
     WideRings rings{};
     if (q_hf || fp4) {
@@ -1783,8 +1805,9 @@ inline bool attend_wide_launch(sycl::queue& q, const at::WideAttnSlots& slots, c
 }
 
 // 33..64 slots: the slices at::wide32_even_slice, each one attend_wide_launch. Row m of the output starts at
-// out_hf + m * w::width, or at out_f32 + m * w::width when out_f32 is non-null (FP32 storage). Everything that can
-// decline or throw does so before the first launch.
+// out_hf + m * w::width, or at out_f32 + m * w::width when out_f32 is non-null (FP32 storage); INT8 rows with woa_once_enabled()
+// are woa_rows(out, M) instead, inside the first M * 32 KiB + 2 KiB of that buffer. Everything that can decline or throw does so
+// before the first launch.
 inline bool attend_wide_slices(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                                const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
                                sycl::half* out_hf, float* out_sx, int min_m, bool woa_int8, bool direct,
@@ -1802,6 +1825,7 @@ inline bool attend_wide_slices(sycl::queue& q, const at::WideAttnSlots& slots, c
         if (out_f32) return reinterpret_cast<sycl::half*>(out_f32 + first * w::width);
         return out_hf + first * w::width;
     };
+    const auto whole = woa_int8 && woa_once_enabled() ? woa_rows(slice_out(0), M) : dsv41_q8p_int8::Rows{};
     const auto run = [&](bool submit) {
         for (int i = 0; i < at::wide32_slice_count(M); ++i) {
             const at::WideSlice x = at::wide32_even_slice(M, i);
@@ -1810,7 +1834,7 @@ inline bool attend_wide_slices(sycl::queue& q, const at::WideAttnSlots& slots, c
                                     kv + first * at::kHeadDim, sinks, topk ? topk + first * at::kTopK : nullptr, x.count, ratio,
                                     scratch + first * w::window, slice_out(first),
                                     out_sx ? out_sx + first * (w::width / 32) : nullptr, min_m, woa_int8, direct, h64, fuse_ring,
-                                    single_p, single_q, q_hf ? q_hf + first * w::width : nullptr, M, submit)) {
+                                    single_p, single_q, q_hf ? q_hf + first * w::width : nullptr, M, submit, whole, x.first)) {
                 at::detail::require(!submit, "DSV41 wide MLA declined a checked slice");
                 return false;
             }
@@ -1828,8 +1852,8 @@ inline bool attend_wide_slices(sycl::queue& q, const at::WideAttnSlots& slots, c
 }
 
 // attend_and_update_window_dpas_wide(H32_SPLIT_SLM, fused pack, no split-K) in one attention launch, two above 32 slots.
-// With q_hf, queries is null and the call runs the FP16-query kernel or throws. INT8 rows (woa_int8): woa_rows(out_hf, M)
-// up to 32 slots; above, woa_rows(out_hf + first * 32768 halves, count) for each at::wide32_even_slice.
+// With q_hf, queries is null and the call runs the FP16-query kernel or throws. INT8 rows (woa_int8): woa_rows(out_hf, M);
+// above 32 slots without woa_once_enabled(), woa_rows(out_hf + first * 32768 halves, count) for each at::wide32_even_slice.
 inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                             const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
                             sycl::half* out_hf, float* out_sx, int min_m = kWideWholeMinM, bool woa_int8 = false,
@@ -1842,17 +1866,16 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
                               h64, fuse_ring, single_p, single_q, q_hf, M, true);
 }
 
-// Block i of the INT8 rows that try_attend_wide_woa_int8 leaves in attn, for its rows at::wide32_even_slice(M, i). One
-// woa_rows(attn, M) would not do for two launches: its scales are [8 groups][pad32(M)] behind all M rows of codes, so a
-// launch over a part of the rows would need that stride and would zero the scales of rows that are not its own. Each block
-// starts where the FP32 rows of its slice would, and takes about a quarter of their bytes.
+// Without woa_once_enabled(): block i of the INT8 rows that try_attend_wide_woa_int8 leaves in attn, for its rows
+// at::wide32_even_slice(M, i), with their own scales [8 groups][pad32(count)]. Each block starts where the FP32 rows of its
+// slice would, and takes about a quarter of their bytes.
 inline dsv41_q8p_int8::Rows woa_wide_rows(float* attn, int M, int i) noexcept {
     const at::WideSlice x = at::wide32_even_slice(M, i);
     return woa_rows(attn + size_t(x.first) * at::wide_detail::width, x.count);
 }
 
-// attn: the 64-byte aligned [M, 32768] FP32 attention buffer; it receives woa_rows(attn, M), and above 32 slots
-// woa_wide_rows(attn, M, 0) and (attn, M, 1).
+// attn: the 64-byte aligned [M, 32768] FP32 attention buffer; it receives woa_rows(attn, M), or above 32 slots without
+// woa_once_enabled() woa_wide_rows(attn, M, 0) and (attn, M, 1).
 inline bool try_attend_wide_woa_int8(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                                      const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
                                      float* attn, bool direct = false, bool h64 = false, bool fuse_ring = false,

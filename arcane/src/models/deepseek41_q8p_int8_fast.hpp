@@ -848,13 +848,17 @@ inline bool io_ok(const sycl::queue& q, const Span (&s)[C], size_t out) {
 }
 
 // Wave-28M: wo_a of a 17..32-row wide step on rows the MLA already rounded (dsv41_mla_fast::woa_rows); y [M, 8192] FP16.
-// The K split is 1.09-1.12x over the 8 x 2 team, which leaves 7 of 8 rows of threads idle here.
+// The K split is 1.09-1.12x over the 8 x 2 team, which leaves 7 of 8 rows of threads idle here. Wave-34: 33..64 rows, on the
+// kernels of try_wo_a.
 [[nodiscard]] inline bool try_wo_a_prequant(sycl::queue& q, const uint8_t* W, const Rows& r, hf* y, int M) {
-    if (!rows_ok(M) || M > 32) return false;
+    if (!rows_ok(M) || M > 64) return false;
     const size_t m = size_t(M);
     if (!io_ok(q, {{y, m * kOCat * 2}, {r.x, m * kOIn * kOGroups}, {r.scale, pad32(M) * kOGroups * 4},
                    {W, size_t(kOCat) * kOIn / 32 * 34}}, 1)) return false;
-    submit<SplitKernel<4, 2, hf>>(q, Args<hf>{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kOLora, 0, kOIn, M, kOGroups, 0u});
+    const Args<hf> a{W, nullptr, r.x, r.scale, y, nullptr, nullptr, kOLora, 0, kOIn, M, kOGroups, 0u};
+    if (M <= 32) submit<SplitKernel<4, 2, hf>>(q, a);
+    else if (team_pipe()) submit<WideTileKernel<Q8Tiles, 4, 2, 128, hf>>(q, a);
+    else submit<TeamKernel<8, 2, hf>>(q, a);
     return true;
 }
 

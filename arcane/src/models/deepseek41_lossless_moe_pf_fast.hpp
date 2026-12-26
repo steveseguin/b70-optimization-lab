@@ -1,6 +1,7 @@
 #pragma once
-// Wave-33A. ESIMD grouped routed-expert prefill (gate/up with clamped SwiGLU, scaled down) of DeepSeek V4.1 Lossless for
-// IQ2_XXS, IQ2_S, IQ3_XXS and IQ1_S. Every (hit, row) output has the bits of deepseek41_lossless_hits_mr.hpp: the lane map,
+// Wave-33A/Wave-34B1. ESIMD grouped routed-expert prefill (gate/up with clamped SwiGLU, scaled down) of DeepSeek V4.1
+// Lossless for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ1_S. Every (hit, row) output has the bits of
+// deepseek41_lossless_hits_mr.hpp: the lane map,
 // the FP32 decode order, the per-lane fma chain, the sub-group reduction tree and the SwiGLU are the same.
 //
 // What changes is where the operands live. One thread owns four weight rows (gate + up of two output rows, or four down
@@ -48,15 +49,17 @@ inline constexpr int kWgThreads = 32;
 static_assert(kMaxHits == dsv41_lossless_hits_mr::kMaxPrefillHits);
 
 inline constexpr bool supported_format(uint32_t t) noexcept {
-    return t == GGML_IQ2_XXS || t == GGML_IQ2_S || t == GGML_IQ3_XXS || t == GGML_IQ1_S;
+    return t == GGML_IQ2_XXS || t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_IQ3_XXS || t == GGML_IQ1_S;
 }
 // Hits per thread. IQ3_XXS visits columns 0,4,1,5,2,6,3,7, so it holds 8 weights per lane and row instead of 4.
 inline constexpr int group_hits(uint32_t t) noexcept { return t == GGML_IQ3_XXS ? 8 : 12; }
-static_assert(group_hits(GGML_IQ3_XXS) == kMinGroupCap && group_hits(GGML_IQ1_S) == kMaxGroup);
+static_assert(group_hits(GGML_IQ3_XXS) == kMinGroupCap && group_hits(GGML_IQ1_S) == kMaxGroup &&
+              group_hits(GGML_IQ2_XS) == kMaxGroup);
 // Card-4 NM=4 cold-DRAM ABBA vs hits_mr (301/301 spills=0, diff=0): all 32/32 cells win (1.068x-2.857x).
 inline constexpr bool format_pass_enabled(uint32_t wtype, bool is_gate_up) noexcept {
     switch (wtype) {
         case GGML_IQ2_XXS: return is_gate_up ? true : true;
+        case GGML_IQ2_XS:  return is_gate_up ? true : true;
         case GGML_IQ2_S:   return is_gate_up ? true : true;
         case GGML_IQ3_XXS: return is_gate_up ? true : true;
         case GGML_IQ1_S:   return is_gate_up ? true : true;
@@ -64,10 +67,12 @@ inline constexpr bool format_pass_enabled(uint32_t wtype, bool is_gate_up) noexc
     }
 }
 inline constexpr int block_bytes(uint32_t t) noexcept {
-    return t == GGML_IQ2_XXS ? 66 : t == GGML_IQ2_S ? 82 : t == GGML_IQ3_XXS ? 98 : t == GGML_IQ1_S ? 50 : 0;
+    return t == GGML_IQ2_XXS ? 66 : t == GGML_IQ2_XS ? 74 : t == GGML_IQ2_S ? 82 : t == GGML_IQ3_XXS ? 98
+         : t == GGML_IQ1_S ? 50 : 0;
 }
 inline constexpr int grid_bytes(uint32_t t) noexcept {
-    return t == GGML_IQ2_XXS ? 2048 : t == GGML_IQ2_S ? 8192 : t == GGML_IQ3_XXS ? 1024 : t == GGML_IQ1_S ? 4096 : 0;
+    return t == GGML_IQ2_XXS ? 2048 : t == GGML_IQ2_XS ? 4096 : t == GGML_IQ2_S ? 8192
+         : t == GGML_IQ3_XXS ? 1024 : t == GGML_IQ1_S ? 4096 : 0;
 }
 inline constexpr size_t row_bytes(uint32_t t, int K) noexcept { return size_t(K / 256) * size_t(block_bytes(t)); }
 
@@ -112,6 +117,15 @@ inline bool pass_enabled(uint32_t wtype, bool is_gate_up) noexcept {
 // A block takes this path only if both of its passes do; otherwise the caller runs both on its previous kernels.
 inline bool supported_block(uint32_t gate, uint32_t up, uint32_t down) noexcept {
     return gate == up && pass_enabled(gate, true) && pass_enabled(down, false);
+}
+
+// Decoupled format-policy helpers for callers whose down projection is not fused. They do not replace try_launch_*:
+// those launchers still enforce enabled(), queue, geometry, alignment and disjoint-range checks before submitting.
+inline bool gate_up_pass_enabled(uint32_t gate, uint32_t up) noexcept {
+    return gate == up && pass_enabled(gate, true);
+}
+inline bool down_pass_enabled(uint32_t down) noexcept {
+    return pass_enabled(down, false);
 }
 
 // ---- Plan: hits sorted stably by expert, experts by falling hit count, each cut into chunks of <= cap hits. ----
@@ -216,7 +230,8 @@ using F16 = es::simd<float, 16>;
 // Dwords of a normalized block: the 2-byte scale header in the upper half of dword 0, the payload from dword 1 on.
 template <uint32_t T>
 inline constexpr int kDw = (block_bytes(T) + 2) / 4;
-static_assert(kDw<GGML_IQ2_XXS> == 17 && kDw<GGML_IQ2_S> == 21 && kDw<GGML_IQ3_XXS> == 25 && kDw<GGML_IQ1_S> == 13);
+static_assert(kDw<GGML_IQ2_XXS> == 17 && kDw<GGML_IQ2_XS> == 19 && kDw<GGML_IQ2_S> == 21 &&
+              kDw<GGML_IQ3_XXS> == 25 && kDw<GGML_IQ1_S> == 13);
 
 // Blocks are 2-byte aligned. Both cases read the kDw dwords from the block address rounded down to 4, which hold the whole
 // block and at most 2 bytes of the same dword besides it. raw[0] stays 0. The caller loads all rows before it aligns one.
@@ -287,6 +302,15 @@ struct Row {
                 a = ((lo & 255u) << 3u) | (((lo >> 8u) & 255u) << 19u);
                 s = signs14(sv, odd);
                 n = sv >> 28u;
+            } else if constexpr (T == GGML_IQ2_XS) {
+                auto bytes = d.template bit_cast_view<uint8_t>();
+                U16 q2 = dup(d.template select<8, 2>(1));
+                q2.merge(dup(d.template select<8, 2>(2)), odd != 0u);
+                // Two uint16_t codes per lane: 9-bit grid index + 7 sign bits. Each 64-bit grid entry is 8 bytes.
+                a = ((q2 & 511u) << 3u) | (((q2 >> 16u) & 511u) << 19u);
+                const U16 sv = ((q2 >> 9u) & 127u) | ((q2 >> 18u) & 0x3f80u);
+                s = signs14(sv, U16(0u));
+                n = (dup(es::simd<uint32_t, 8>(bytes.template select<8, 1>(17 * 4))) >> U16(odd * 4u)) & 15u;
             } else if constexpr (T == GGML_IQ2_S) {
                 auto bytes = d.template bit_cast_view<uint8_t>();
                 const U16 lo = dup(d.template select<8, 1>(1)) >> sh;
@@ -609,6 +633,7 @@ template <bool GATE, class... A>
 inline bool submit_type(sycl::queue& q, uint32_t type, const A&... a) {
     switch (type) {
         case GGML_IQ2_XXS: submit<GGML_IQ2_XXS, GATE>(q, a...); return true;
+        case GGML_IQ2_XS:  submit<GGML_IQ2_XS, GATE>(q, a...); return true;
         case GGML_IQ2_S:   submit<GGML_IQ2_S, GATE>(q, a...); return true;
         case GGML_IQ3_XXS: submit<GGML_IQ3_XXS, GATE>(q, a...); return true;
         case GGML_IQ1_S:   submit<GGML_IQ1_S, GATE>(q, a...); return true;
