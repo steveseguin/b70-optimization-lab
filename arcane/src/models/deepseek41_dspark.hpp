@@ -571,6 +571,13 @@ public:
     // Wave-30C: shards reserved (sizes estimate_vram_bytes), and the six-card path actually in use.
     bool tp_head_planned() const noexcept { return roles_.tp_head; }
     bool tp_head_enabled() const noexcept { return tp_head_live_; }
+    // Wave-30D DICE (B70_DSV41_DDTREE_DICE): draft_tree also ranks deeper siblings and the first siblings' next tokens.
+    // It needs the six-card head; while that is off, draft_tree is Wave-22D's.
+    void set_dice(bool on, float min_gain) noexcept {
+        dice_ = on;
+        dice_min_gain_ = min_gain;
+    }
+    bool dice_enabled() const noexcept { return dice_ && tp_head_live_; }
     void set_dense_xmx(bool packed, const DevWeight& head_w) noexcept {
         dense_xmx_ = packed;
         output_w_ = head_w;
@@ -665,8 +672,10 @@ public:
     // row 0 gives an empty draft and the graph verifies the anchor alone (spec_empty), as for a rejected block.
     // want_alt (Wave-22D DDTree): also reduce the second-best token of Markov rows 0..1 on the card
     // (ArgmaxExcluding*) into host_tc_.alt, optionally with its full-row softmax probability.
+    // want_dice (Wave-30D, with want_alt): fill host_tc_'s dice fields and conf instead; last_dice_ says whether that
+    // happened. When a card times out, the block is redone on rank 5 with the plain siblings.
     int draft_block(int32_t anchor, int nd, int pos0, int32_t* out, bool want_alt = false,
-                    bool want_alt_prob = false) {
+                    bool want_alt_prob = false, bool want_dice = false) {
         using namespace dsv41_graph_detail;
         if (!live_) throw std::logic_error("DSpark: drafter released");
         if (!out || nd < 1 || nd > B_ || anchor < 0 || anchor >= kVocab || pos0 < 0)
@@ -683,18 +692,21 @@ public:
         const dsv41_verify_width::VerifyWidthPolicy policy{
             effective_p_min(), min_nd_, tail_from_, tail_p_min_, nd, cum_p_min_};
         const bool need_conf = policy.needs_confidence(conf_stats_enabled());
+        const bool dice = want_dice && want_alt && tp_head_live_;
+        const bool run_conf = need_conf || dice;
+        last_dice_ = false;
         dsv41_dspark::MarkovDeviceArgs a;
         a.anchor = anchor;
         a.M = nd;
         a.V = kVocab;
         a.H = kEmbd;
         a.base = L_.base_logits;
-        a.hc_out = need_conf ? L_.hc_out : nullptr;
+        a.hc_out = run_conf ? L_.hc_out : nullptr;
         a.w1 = L_.markov_w1;
         a.w2 = L_.markov_w2;
-        a.conf_proj = need_conf ? L_.conf_proj : nullptr;
+        a.conf_proj = run_conf ? L_.conf_proj : nullptr;
         a.col = L_.col_logits;
-        a.conf = need_conf ? tok_conf_conf() : nullptr;
+        a.conf = run_conf ? tok_conf_conf() : nullptr;
         a.tok = tok_conf_tok();
         a.part_val = L_.part_val;
         a.part_idx = L_.part_idx;
@@ -704,8 +716,10 @@ public:
             a.alt_prob = tok_conf_alt_prob();
         }
         last_has_conf_ = need_conf;
-        const size_t tc_bytes = a.alt_prob ? sizeof(host_tc_) : offsetof(TokConf, alt_prob);
-        if (!tp_head_live_ || !draft_tp_head(a, tc_bytes)) {
+        const size_t tc_bytes = a.alt_prob ? offsetof(TokConf, dice_alt) : offsetof(TokConf, alt_prob);
+        if (tp_head_live_ && draft_tp_head(a, dice ? sizeof(host_tc_) : tc_bytes, dice)) {
+            last_dice_ = dice;
+        } else {
             project_head(q, output_w_.ptr, kVocab, head_in, L_.base_logits, nd);
             dsv41_dspark::launch_markov_head(q, a, fast_markov_);
             q.wait_and_throw();   // NEO 26.44: drain before pageable D2H copy
@@ -740,6 +754,7 @@ public:
     // card by ArgmaxExcluding* over the same Markov rows 0..1 (no column-logit readback). The sigmoid confidence
     // band [min_conf, max_conf) and the runner-up softmax floor are independent. tree_branch <= 1
     // is exactly draft_block's chain. node_cap bounds the drafts the tree carries. Returns tree.M - 1.
+    // With DICE on (set_dice) and the six-card head live, build_dspark_dice_tree takes the place of the band and floor.
     int draft_tree(int32_t anchor, int nd, int pos0, int node_cap, int tree_branch,
                    dsv41_dspark::DsparkTreeProposal& tree, int32_t* chain_out = nullptr, int* n_chain_out = nullptr,
                    float max_conf = dsv41_dspark::kTreeMaxConfDefault,
@@ -750,10 +765,17 @@ public:
         if (nd < 1 || nd > B_ || nd > kBlockMax) throw std::invalid_argument("DSpark: invalid tree request");
         const bool want_alt = tree_branch >= 2 && node_cap > 0 && std::isfinite(min_alt_prob) && min_alt_prob <= 1.0f;
         const bool want_alt_prob = want_alt && min_alt_prob > 0.0f;
-        const int n_block = draft_block(anchor, nd, pos0, chain.data(), want_alt, want_alt_prob);
+        const int n_block = draft_block(anchor, nd, pos0, chain.data(), want_alt, want_alt_prob, dice_);
         if (chain_out) std::copy_n(chain.data(), n_block, chain_out);
         if (n_chain_out) *n_chain_out = n_block;
         const int n = std::min(n_block, std::max(0, node_cap));
+        if (last_dice_) {
+            tree = dsv41_dspark::build_dspark_dice_tree(
+                anchor, chain.data(), n, host_tc_.conf, host_tc_.dice_alt, host_tc_.dice_alt_prob,
+                std::min(nd, dsv41_dspark::kDiceAltDepths), host_tc_.child, host_tc_.child_conf,
+                std::min(nd - 1, dsv41_dspark::kDiceChildren), std::max(0, node_cap), dice_min_gain_, kVocab);
+            return tree.M - 1;
+        }
         const int n_alt = want_alt ? std::min(n, dsv41_dspark::kTreeBranchDepths) : 0;
         tree = dsv41_dspark::build_dspark_tree(anchor, chain.data(), n, host_tc_.alt, n_alt, std::max(0, node_cap),
                                                tree_branch, kVocab, last_has_conf_ ? host_tc_.conf : nullptr,
@@ -945,19 +967,32 @@ private:
         }
     };
 
-    // One pageable copy. Only a positive DDTree floor needs the trailing probabilities.
+    // One pageable copy. Only a positive DDTree floor needs alt_prob, and only DICE the fields after it: it uses its own
+    // four-row sibling arrays, so the block that is copied without it keeps its 60 bytes.
     struct TokConf {
         int32_t tok[kBlockMax + 1];
         float conf[kBlockMax];
         int32_t alt[dsv41_dspark::kTreeBranchDepths];
         float alt_prob[dsv41_dspark::kTreeBranchDepths];
+        int32_t dice_alt[dsv41_dspark::kDiceAltDepths];
+        float dice_alt_prob[dsv41_dspark::kDiceAltDepths];
+        int32_t child[dsv41_dspark::kDiceChildren];
+        float child_conf[dsv41_dspark::kDiceChildren];
     };
-    static_assert(sizeof(TokConf) == (kBlockMax + 1) * sizeof(int32_t) + kBlockMax * sizeof(float) +
+    static_assert(offsetof(TokConf, dice_alt) == (kBlockMax + 1) * sizeof(int32_t) + kBlockMax * sizeof(float) +
                                          dsv41_dspark::kTreeBranchDepths * (sizeof(int32_t) + sizeof(float)));
+    static_assert(sizeof(TokConf) == offsetof(TokConf, dice_alt) + (dsv41_dspark::kDiceAltDepths + dsv41_dspark::kDiceChildren) *
+                                                                       (sizeof(int32_t) + sizeof(float)));
     int32_t* tok_conf_tok() const { return reinterpret_cast<int32_t*>(L_.tok_conf); }
     float* tok_conf_conf() const { return reinterpret_cast<float*>(L_.tok_conf + offsetof(TokConf, conf)); }
     int32_t* tok_conf_alt() const { return reinterpret_cast<int32_t*>(L_.tok_conf + offsetof(TokConf, alt)); }
     float* tok_conf_alt_prob() const { return reinterpret_cast<float*>(L_.tok_conf + offsetof(TokConf, alt_prob)); }
+    int32_t* tok_conf_dice_alt() const { return reinterpret_cast<int32_t*>(L_.tok_conf + offsetof(TokConf, dice_alt)); }
+    float* tok_conf_dice_alt_prob() const {
+        return reinterpret_cast<float*>(L_.tok_conf + offsetof(TokConf, dice_alt_prob));
+    }
+    int32_t* tok_conf_child() const { return reinterpret_cast<int32_t*>(L_.tok_conf + offsetof(TokConf, child)); }
+    float* tok_conf_child_conf() const { return reinterpret_cast<float*>(L_.tok_conf + offsetof(TokConf, child_conf)); }
 
     // ---- planner (count, validate, allocate) -----------------------------------------------------------------------
     static const DTensor& need(const Header& h, Arena& a, const std::string& name, uint32_t type,
@@ -1169,7 +1204,8 @@ private:
         rb.tp.pv = a.take<float>(C);
         rb.tp.ps = a.take<float>(C);
         rb.tp.pi = a.take<int32_t>(C);
-        rb.tp.msg = a.take<tp_head::Msg>(B + 1);
+        static_assert(kBlockMax == kBlockSize);
+        rb.tp.msg = a.take<tp_head::Msg>(size_t(tp_head::kMsgSlots));
     }
 
     // Wave-30C: map the exported regions, then copy each peer's rows out of the owner's output.weight (GGUF layout: no
@@ -1398,7 +1434,8 @@ private:
 
     // Wave-30C: the head pass and the Markov chain of `a` on six cards, up to host_tc_. False when a card never answered:
     // the six-card path is off from then on and the caller redoes the block on rank 5 (head_in is still in place).
-    bool draft_tp_head(const dsv41_dspark::MarkovDeviceArgs& a, size_t tc_bytes) {
+    // dice (Wave-30D): siblings and children go to the dice fields; a.alt_tok and a.alt_prob stay the fallback's.
+    bool draft_tp_head(const dsv41_dspark::MarkovDeviceArgs& a, size_t tc_bytes, bool dice) {
         using namespace dsv41_dspark;
         auto& q = devs_[size_t(owner_rank_)].q;
         tp_head::Args t;
@@ -1418,6 +1455,13 @@ private:
         t.conf = a.conf;
         t.alt_tok = a.alt_tok;
         t.alt_prob = a.alt_prob;
+        if (dice) {
+            t.dice = true;
+            t.alt_tok = tok_conf_dice_alt();
+            t.alt_prob = tok_conf_dice_alt_prob();
+            t.child_tok = tok_conf_child();
+            t.child_conf = tok_conf_child_conf();
+        }
         tp_head::launch(*tp_link_, t, [&](int r, sycl::queue& qr, const float* x, float* y, int rows) {
             uint8_t* w = r == owner_rank_ ? output_w_.ptr + size_t(kTpHeadOwnerBase) * output_w_.row_bytes
                                           : L_.rank[size_t(r)].tp_head_w.ptr;
@@ -1711,6 +1755,8 @@ private:
     Header header_;   // Upload::t points into header_.tensors
     int B_ = kBlockMax;
     bool last_has_conf_ = false;   // Wave-22D: host_tc_.conf is valid for the last draft_block
+    bool dice_ = false, last_dice_ = false;   // Wave-30D: requested, and host_tc_'s dice fields valid for the last block
+    float dice_min_gain_ = dsv41_dspark::kDiceMinGainDefault;
     DevWeight tok_embd_, output_w_;   // the target's, on ranks 4 and 5 (EP6); ptr null with --embed-host
     float rms_eps_ = 1e-20f, hc_eps_ = 1e-6f;
     int hc_iters_ = 20;

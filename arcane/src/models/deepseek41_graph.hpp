@@ -326,11 +326,11 @@ inline int compact_safe_highk_hits(const Hit* hits, int n, Hit* kept, uint16_t* 
     return count;
 }
 
-inline int parse_dsv41_ddtree_override(const char* raw_env) {
+inline int parse_dsv41_ddtree_override(const char* raw_env, const char* name = "B70_DSV41_DDTREE") {
     if (!raw_env || !*raw_env) return -1;
     if (std::strcmp(raw_env, "0") == 0) return 0;
     if (std::strcmp(raw_env, "1") == 0) return 1;
-    throw std::invalid_argument("DeepSeek41: B70_DSV41_DDTREE must be 0 or 1");
+    throw std::invalid_argument(std::string("DeepSeek41: ") + name + " must be 0 or 1");
 }
 
 // Wave-23K: auto DDTree runs only in Balanced / Speed without offload. The 6x UD-IQ2_XXS solo-GPU sweep (gen 128,
@@ -1910,6 +1910,14 @@ class DeepSeek41Graph final : public ModelGraph {
     float ddtree_min_conf_ = dsv41_dspark::kTreeMinConfDefault;   // B70_DSV41_DDTREE_MIN_CONF: sibling only at/above it
     float ddtree_min_alt_prob_ = dsv41_dspark::kTreeMinAltProbDefault;
     uint64_t ddtree_trees_ = 0, ddtree_branched_ = 0, ddtree_branch_wins_ = 0;
+    // Wave-30D DICE (#586): siblings on Markov rows 0..3 plus the next token of the first two compete with the spine's
+    // tail for the eight verify nodes. Auto-ON in Balanced/Speed without offload (MG=0.10: +6.39% prose, +0.86% code,
+    // +0.19% math, 106.06 tok/s mean); auto-OFF in Lossless (non-DPAS verify widens M). B70_DSV41_DDTREE_DICE=0/1
+    // overrides. B70_DSV41_DICE_MIN_GAIN: least estimated path probability worth a node (build_dspark_dice_tree).
+    int ddtree_dice_env_override_ = -1;
+    bool ddtree_dice_ = false;
+    float dice_min_gain_ = dsv41_dspark::kDiceMinGainDefault;
+    uint64_t dice_child_wins_ = 0;   // accepted paths that end in a sibling's child
     bool verify_tree_active_ = false;
     // Wave-22E (B70_DSV41_DDTREE_DPAS, default 1): Balanced tree verify runs the XMX MLA (attend_window_tree_dpas, fused
     // pack) and the pos_dev-fused QKV / wq_b RoPE kernels. Lossless keeps attend_window_tree.
@@ -4174,6 +4182,9 @@ class DeepSeek41Graph final : public ModelGraph {
         // set_quality_mode re-resolves it for the committed mode (balanced_mode_ is still false here).
         ddtree_ = dsv41_graph_detail::resolve_dsv41_ddtree_enabled(
             ddtree_env_override_ < 0 ? nullptr : (ddtree_env_override_ ? "1" : "0"), offload_active_, balanced_mode_);
+        ddtree_dice_ = dsv41_graph_detail::resolve_dsv41_ddtree_enabled(
+            ddtree_dice_env_override_ < 0 ? nullptr : (ddtree_dice_env_override_ ? "1" : "0"), offload_active_,
+            balanced_mode_);
         if (max_chunk != requested)
             std::fprintf(stderr, "[DeepSeek41] preflight: stepped max_chunk %d -> %d to fit free VRAM\n",
                          requested, max_chunk);
@@ -4279,6 +4290,7 @@ class DeepSeek41Graph final : public ModelGraph {
                 embed_host_ ? &tok_embd_host_ : nullptr, dspark_tp_head_plan_);
             dspark->set_quality_mode(speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0));
             dspark->set_offload_vram_fraction(offload_vram_fraction());
+            dspark->set_dice(ddtree_dice_, dice_min_gain_);
         }
         for (auto& d : devs) check_reserve(d, "after the runtime buffers");
 
@@ -4348,7 +4360,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
                      "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d mla_q_hf=%d ll_pf_fast=%d "
-                     "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d dist_idx20=%d dspark_tp_head=%d\n",
+                     "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d dist_idx20=%d dspark_tp_head=%d ddtree_dice=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4442,14 +4454,14 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
                      ep_early_shexp_max_m_, int(dist_idx20_available()),
-                     int(dspark && dspark->tp_head_enabled()));
+                     int(dspark && dspark->tp_head_enabled()), int(dspark && dspark->dice_enabled()));
 #else
                      0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0, 0, 0, 0,
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta),
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
                      ep_early_shexp_max_m_, int(dist_idx20_available()),
-                     int(dspark && dspark->tp_head_enabled()));
+                     int(dspark && dspark->tp_head_enabled()), int(dspark && dspark->dice_enabled()));
 #endif
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
@@ -4470,6 +4482,7 @@ public:
         ep_p2p_mode_ = dsv41_ep::resolve_dsv41_ep_p2p_mode(false, env_flag("B70_TP_P2P", true),
                                                            std::getenv("B70_DSV41_EP_P2P"));
         ddtree_env_override_ = parse_dsv41_ddtree_override(std::getenv("B70_DSV41_DDTREE"));
+        ddtree_dice_env_override_ = parse_dsv41_ddtree_override(std::getenv("B70_DSV41_DDTREE_DICE"), "B70_DSV41_DDTREE_DICE");
         // Wave-22W: B70_DSV41_VRAM_CAP_MIB is validated against the card count before anything is allocated too.
         vram_cap_mib_ = dsv41_ep::parse_dsv41_vram_cap_mib(std::getenv("B70_DSV41_VRAM_CAP_MIB"), int(cards.size()));
         if (balanced_mla_dpas_) {
@@ -4532,6 +4545,7 @@ public:
             parse_conf_env("B70_DSV41_DDTREE_MAX_CONF", ddtree_max_conf_);
             parse_conf_env("B70_DSV41_DDTREE_MIN_CONF", ddtree_min_conf_);
             parse_conf_env("B70_DSV41_DDTREE_MIN_ALT_PROB", ddtree_min_alt_prob_);
+            parse_conf_env("B70_DSV41_DICE_MIN_GAIN", dice_min_gain_);
             if (dspark_verify_cap_ < dspark_k_)
                 std::fprintf(stderr, "[DeepSeek41] DSpark verifier cap %d, attached draft depth %d\n",
                              dspark_verify_cap_, dspark_k_);
@@ -4597,11 +4611,13 @@ public:
         }
         if (dspark && ddtree_trees_) {   // Wave-23K: also after a Balanced session switched back to Lossless
             std::fprintf(stderr, "[DeepSeek41] ddtree(branch=%d min_conf=%.2f max_conf=%.2f min_alt=%.2f "
-                         "max_nodes=%d dpas=%d): %llu trees (%llu branched, %llu branch_wins)\n",
+                         "max_nodes=%d dpas=%d): %llu trees (%llu branched, %llu branch_wins) "
+                         "dice=%d min_gain=%.2f dice_child_wins=%llu\n",
                          ddtree_branch_, double(ddtree_min_conf_), double(ddtree_max_conf_), double(ddtree_min_alt_prob_),
                          dspark_verify_cap_set_ ? dspark_verify_cap_ + 1 : dsv41_graph_detail::kVerifyMax,
                          int(balanced_mode_ && balanced_mla_dpas_ && ddtree_dpas_), (unsigned long long)ddtree_trees_,
-                         (unsigned long long)ddtree_branched_, (unsigned long long)ddtree_branch_wins_);
+                         (unsigned long long)ddtree_branched_, (unsigned long long)ddtree_branch_wins_,
+                         int(dspark->dice_enabled()), double(dice_min_gain_), (unsigned long long)dice_child_wins_);
         }
         if (hits_hist && (hist_prefill_.moe_layers || hist_verify_.moe_layers || hist_decode_.moe_layers)) {
             auto emit = [](const char* phase, const HitsPhaseHist& h) {
@@ -8866,6 +8882,7 @@ private:
             fail_closed(hist0);
             throw;
         }
+        if (tree.below_sibling(acc_nodes[n_keep - 1])) ++dice_child_wins_;
         cur_pos = pos0;
         commit_inputs(kept_inputs.data(), n_keep, t0);
     }
@@ -9022,7 +9039,8 @@ public:
             ++spec_steps;
             spec_drafted += uint64_t(nd);
             spec_accepted += uint64_t(accepted);
-            dspark->observe_accepted(tree.n_spine, accepted);
+            // A path through a sibling's child can be longer than a short spine; the per-depth counts cover the spine.
+            dspark->observe_accepted(tree.n_spine, std::min(accepted, tree.n_spine));
             spec_tokens += uint64_t(n_keep);
             spec_verify_s += now_s() - t0;
             if (trace)
@@ -9531,9 +9549,13 @@ public:
         // verify is in flight.
         ddtree_ = dsv41_graph_detail::resolve_dsv41_ddtree_enabled(
             ddtree_env_override_ < 0 ? nullptr : (ddtree_env_override_ ? "1" : "0"), offload_active_, balanced_mode_);
+        ddtree_dice_ = dsv41_graph_detail::resolve_dsv41_ddtree_enabled(
+            ddtree_dice_env_override_ < 0 ? nullptr : (ddtree_dice_env_override_ ? "1" : "0"), offload_active_,
+            balanced_mode_);
         // Confidence follows the committed quality mode even when dense packing is disabled or skipped.
         if (dspark) {
             dspark->set_quality_mode(next_mode);
+            dspark->set_dice(ddtree_dice_, dice_min_gain_);
             if (changed) {
                 const char* mname = want_speed ? "speed" : (want_bal ? "balanced" : "lossless");
                 if (want_speed)

@@ -851,6 +851,10 @@ inline void attend_dspark_block_cpu(const uint16_t* ring_f16_bits, const float* 
 // leaves take priority over the deepest spine extensions; M <= min(kMaxTreeM, cap + 1). tree_branch <= 1 (or no
 // usable alternative) gives exactly the linear chain: parent_idx[m] = m - 1, tok = [anchor, chain...].
 inline constexpr int kTreeBranchDepths = 2;
+// Wave-30D DICE (B70_DSV41_DDTREE_DICE, #586): siblings on rows 0..3, and the greedy next token of the first two.
+inline constexpr int kDiceAltDepths = 4;
+inline constexpr int kDiceChildren = 2;
+static_assert(kTreeBranchDepths <= kDiceAltDepths && kDiceAltDepths <= kBlockSize && kDiceChildren < kDiceAltDepths);
 
 struct DsparkTreeProposal {
     int M = 0;
@@ -862,6 +866,13 @@ struct DsparkTreeProposal {
         for (int m = 0; m < M; ++m)
             if (parent_idx[m] != m - 1) return false;
         return true;
+    }
+    // Node m hangs below a sibling. Both builders emit a parent's spine child first and at most one sibling after it.
+    bool below_sibling(int m) const noexcept {
+        const int p = m > 0 && m < M ? parent_idx[m] : 0;
+        for (int u = 1; u < p; ++u)
+            if (parent_idx[u] == parent_idx[p]) return true;
+        return false;
     }
     dsv41_attn::Dsv41TreeMask mask() const {
         int p[dsv41_attn::kMaxTreeM];
@@ -945,7 +956,7 @@ inline DsparkTreeProposal build_dspark_tree(int32_t anchor, const int32_t* chain
                                             float min_alt_prob = kTreeMinAltProbDefault) {
     if (n_chain < 0 || n_alt < 0 || cap < 0 || (n_chain && !chain) || (n_alt && !alt) || anchor < 0 || anchor >= vocab)
         throw std::invalid_argument("dspark tree: invalid proposal");
-    const int budget = std::min(dsv41_attn::kMaxTreeM, cap + 1);
+    const int budget = 1 + std::min(cap, dsv41_attn::kMaxTreeM - 1);
     int spine = std::min(n_chain, budget - 1), used = 0;
     bool use[kTreeBranchDepths] = {};
     const bool branch = tree_branch >= 2 && std::isfinite(min_conf) && min_conf >= 0.0f &&
@@ -976,6 +987,155 @@ inline DsparkTreeProposal build_dspark_tree(int32_t anchor, const int32_t* chain
             const int sib = t.M++;
             t.tok[sib] = alt[k];
             t.parent_idx[sib] = int8_t(prev);
+        }
+        prev = node;
+    }
+    return t;
+}
+
+// Wave-30D DICE, host oracle of tp_head::launch with Args::dice: the chain of markov_head_cpu, then
+//   alt[d], alt_prob[d]      d < min(M, 4): row d's best token other than draft[d] and its softmax probability in that row
+//   child[d], child_conf[d]  d < min(M - 1, 2): the chain step from row d + 1 with alt[d] as its previous token
+// Ties, masks and poison follow the card (-inf is a mask; NaN or +inf anywhere in a row leaves it without tokens), as do
+// all summation orders. exp_fn(x, n) replaces x[0..n) by its exponentials: the one operation whose rounding depends on
+// the library, so a caller comparing bits with a card passes the card's own.
+struct HostExp {
+    void operator()(float* x, size_t n) const {
+        for (size_t i = 0; i < n; ++i) x[i] = std::exp(x[i]);
+    }
+};
+template <class ExpFn = HostExp>
+inline void markov_dice_cpu(int32_t anchor, int M, int V, int H, const float* base, const float* hc_out,
+                            const uint16_t* w1, const uint16_t* w2, const float* conf_proj, float* col, float* conf,
+                            int32_t* draft, int32_t* alt, float* alt_prob, int32_t* child, float* child_conf,
+                            ExpFn&& exp_fn = {}) {
+    validate_markov(anchor, M, V, H, hc_out != nullptr, conf_proj != nullptr);
+    if (!alt || !alt_prob || !child || (conf_proj && (!conf || !child_conf)))
+        throw std::invalid_argument("dspark dice: null pointer");
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    markov_head_cpu(anchor, M, V, H, base, nullptr, w1, w2, nullptr, col, nullptr, draft);
+    const auto confidence = [&](int32_t prev, int row) {
+        if (prev < 0) return std::numeric_limits<float>::quiet_NaN();
+        float e = -conf_logit_cpu(conf_proj, hc_out + size_t(row) * size_t(H), w1 + size_t(prev) * kMarkovRank, H);
+        exp_fn(&e, size_t{1});
+        return 1.0f / (1.0f + e);
+    };
+    for (int i = 0; conf_proj && i < M; ++i) conf[i] = confidence(i ? draft[i - 1] : anchor, i);
+    std::vector<float> row(static_cast<size_t>(V));
+    for (int d = 0; d < std::min(M, kDiceAltDepths); ++d) {
+        const float* c = col + size_t(d) * size_t(V);
+        alt[d] = kInvalidProposal;
+        alt_prob[d] = 0.0f;
+        if (draft[d] < 0) continue;   // poisoned or fully masked
+        alt[d] = markov_best_excluding(c, V, draft[d]);
+        if (alt[d] < 0) continue;
+        const float mx = c[draft[d]];
+        for (int v = 0; v < V; ++v) row[size_t(v)] = c[v] - mx;
+        exp_fn(row.data(), row.size());
+        float sums[kSubGroup]{};
+        for (int k = 0; k * detail::kArgmaxChunk < V; ++k) {
+            float lanes[kSubGroup]{};
+            for (int v = k * detail::kArgmaxChunk; v < std::min(V, (k + 1) * detail::kArgmaxChunk); ++v)
+                lanes[v % kSubGroup] += row[size_t(v)];
+            sums[k % kSubGroup] += dsv41_mxfp4::butterfly16(lanes);
+        }
+        const float sum = dsv41_mxfp4::butterfly16(sums);
+        if (sum > 0.0f && sum < inf) alt_prob[d] = row[size_t(alt[d])] / sum;
+    }
+    for (int d = 0; d < std::min(M - 1, kDiceChildren); ++d) {
+        child[d] = kInvalidProposal;
+        if (conf_proj) child_conf[d] = confidence(alt[d], d + 1);
+        if (alt[d] < 0) continue;
+        const float* b = base + size_t(d + 1) * size_t(V);
+        for (int v = 0; v < V; ++v)
+            row[size_t(v)] = b[v] + markov_bias_cpu(w2 + size_t(v) * kMarkovRank, w1 + size_t(alt[d]) * kMarkovRank);
+        child[d] = argmax_markov_proposal(row.data(), V);
+    }
+}
+
+// Wave-30D DICE: the draft tree with the most expected accepted tokens under a simple estimate of what the target
+// accepts, within min(kMaxTreeM, cap + 1) nodes. A node counts only when all its ancestors are accepted, so its value is
+//   chain[k]   conf[0] * .. * conf[k]
+//   alt[d]     P(chain[d - 1]) * min(alt_prob[d], 1 - conf[d])     the target takes chain[d] or alt[d], never both
+//   child[d]   P(alt[d]) * child_conf[d]
+// The spine goes in whole: the drafter's width policy already chose its length. Then siblings and children go in, most
+// likely first, each at least min_gain likely. A spare node is simply filled. In a full tree a candidate replaces the
+// last spine draft only when it is more than min_gain likelier; chain[0], and a spine draft with a sibling in the tree,
+// always stay. The [min_conf, max_conf) band and the sibling floor of build_dspark_tree do not apply: min_gain bounds the
+// whole path instead.
+// A token outside [0, vocab), a sibling equal to its spine draft, or a factor outside (0, 1] (NaN included) makes a
+// candidate and everything below it ineligible. Without conf or alt_prob nothing can be ranked and the plain chain
+// comes back. A child below a stop token is a wasted node, never a wrong one: walk_dspark_tree ends at the stop token.
+// Nodes are in topological order: chain[k], alt[k], child[k] for each k. Siblings need d < n_chain, so no node is
+// deeper than max(n_chain, d + 2) drafts; the caller only has child[d] when it drafted at least d + 2 rows.
+inline constexpr float kDiceMinGainDefault = 0.10f;
+
+inline DsparkTreeProposal build_dspark_dice_tree(int32_t anchor, const int32_t* chain, int n_chain, const float* conf,
+                                                 const int32_t* alt, const float* alt_prob, int n_alt,
+                                                 const int32_t* child, const float* child_conf, int n_child, int cap,
+                                                 float min_gain = kDiceMinGainDefault, int vocab = kVocab) {
+    if (n_chain < 0 || n_alt < 0 || n_child < 0 || cap < 0 || (n_chain && !chain) || (n_alt && !alt) ||
+        (n_child && !child) || anchor < 0 || anchor >= vocab)
+        throw std::invalid_argument("dspark dice tree: invalid proposal");
+    const int budget = 1 + std::min(cap, dsv41_attn::kMaxTreeM - 1);
+    int spine = std::min(n_chain, budget - 1), used = 0;
+    const auto unit = [](float p) { return p > 0.0f && p <= 1.0f; };   // false for NaN
+    float p_chain[dsv41_attn::kMaxTreeM] = {};                         // [k]: P(chain[0..k) accepted)
+    p_chain[0] = 1.0f;
+    for (int k = 0; k < spine; ++k) p_chain[k + 1] = conf && unit(conf[k]) ? p_chain[k] * conf[k] : 0.0f;
+
+    float p_alt[kDiceAltDepths] = {}, p_child[kDiceChildren] = {};     // 0: ineligible
+    if (conf && alt_prob && min_gain >= 0.0f && min_gain <= 1.0f) {
+        for (int d = 0; d < std::min({spine, n_alt, kDiceAltDepths}); ++d) {
+            if (alt[d] < 0 || alt[d] >= vocab || alt[d] == chain[d] || !unit(alt_prob[d]) || !unit(conf[d])) continue;
+            p_alt[d] = p_chain[d] * std::min(alt_prob[d], 1.0f - conf[d]);
+            if (d < std::min(n_child, kDiceChildren) && child_conf && child[d] >= 0 && child[d] < vocab && unit(child_conf[d]))
+                p_child[d] = p_alt[d] * child_conf[d];
+        }
+    }
+    bool use_alt[kDiceAltDepths] = {}, use_child[kDiceChildren] = {};
+    int deepest_alt = -1;
+    for (;;) {
+        // The likeliest candidate whose parent is in the tree; the first one listed wins a tie.
+        float best = 0.0f;
+        int pick = -1;
+        for (int d = 0; d < std::min(spine, kDiceAltDepths); ++d)
+            if (!use_alt[d] && p_alt[d] > best) best = p_alt[pick = d];
+        for (int d = 0; d < kDiceChildren; ++d)
+            if (use_alt[d] && !use_child[d] && p_child[d] > best) best = p_child[d], pick = kDiceAltDepths + d;
+        if (pick < 0 || best < min_gain) break;
+        if (1 + spine + used >= budget) {
+            const int keep = std::max({1, deepest_alt + 1, pick < kDiceAltDepths ? pick + 1 : 0});
+            if (spine <= keep || !(best > p_chain[spine] + min_gain)) {
+                // A sibling of the last spine draft may be blocked where a less likely candidate is not.
+                if (pick >= kDiceAltDepths) p_child[pick - kDiceAltDepths] = 0.0f;
+                else p_alt[pick] = 0.0f;
+                continue;
+            }
+            --spine;
+        }
+        ++used;
+        if (pick >= kDiceAltDepths) {
+            use_child[pick - kDiceAltDepths] = true;
+        } else {
+            use_alt[pick] = true;
+            deepest_alt = std::max(deepest_alt, pick);
+        }
+    }
+
+    DsparkTreeProposal t;
+    const auto add = [&t](int32_t tok, int parent) {
+        t.tok[t.M] = tok;
+        t.parent_idx[t.M] = int8_t(parent);
+        return t.M++;
+    };
+    int prev = add(anchor, -1);
+    t.n_spine = spine;
+    for (int k = 0; k < spine; ++k) {
+        const int node = add(chain[k], prev);
+        if (k < kDiceAltDepths && use_alt[k]) {
+            const int sib = add(alt[k], prev);
+            if (k < kDiceChildren && use_child[k]) add(child[k], sib);
         }
         prev = node;
     }
@@ -1204,7 +1364,8 @@ struct MarkovColArgmaxPartial : Properties {
 
     // One chunk of a vocabulary range: `rows` rows whose first one is global row v_base (0 for the whole head). w2,
     // base_row and col_row start at that row; w1_row is the previous token's BF16 row, null for an invalid token.
-    // Stored indices are global.
+    // Stored indices are global. WriteCol = false (Wave-30D leaf steps) leaves out the column; col_row may be null.
+    template <bool WriteCol = true>
     static void run(const sycl::nd_item<1>& it, const float* base_row, const uint16_t* w1_row, const uint16_t* w2,
                     float* col_row, float* pv, int32_t* pi, int rows, int v_base,
                     const sycl::local_accessor<float, 1>& w1p, const sycl::local_accessor<float, 1>& values,
@@ -1219,7 +1380,8 @@ struct MarkovColArgmaxPartial : Properties {
         constexpr float nan = std::numeric_limits<float>::quiet_NaN();
         constexpr float inf = std::numeric_limits<float>::infinity();
         if (!w1_row) {
-            for (int v = start + tid; v < end; v += wg) col_row[v] = nan;
+            if constexpr (WriteCol)
+                for (int v = start + tid; v < end; v += wg) col_row[v] = nan;
             if (tid == 0) {
                 pv[c] = nan;
                 pi[c] = kPoisonIdx;
@@ -1253,7 +1415,7 @@ struct MarkovColArgmaxPartial : Properties {
             s = sg_sum(sg, s);
             if (lane == 0) {
                 const float x = base_row[v] + s;
-                col_row[v] = x;
+                if constexpr (WriteCol) col_row[v] = x;
                 poison = poison || !(x < inf);
                 if (x > -inf && (bi < 0 || x >= bv)) {
                     bv = x;
@@ -1289,7 +1451,7 @@ struct ConfHead : Properties {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = int(sg.get_local_linear_id());
         const int32_t prev = tok[step];
-        if (prev < 0) {
+        if (prev < 0 || prev >= kVocab) {
             if (lane == 0) conf[step] = std::numeric_limits<float>::quiet_NaN();
             return;
         }
@@ -1635,6 +1797,8 @@ inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
 //   step i   every rank: col + chunk argmax over its rows; peers push one {max, index} reply; the owner reduces the six
 //            pairs, writes tok[i + 1] and pushes message i + 1 {tok[i + 1], its logit, w1[tok[i + 1]]}
 //   sibling  (rows 0..1, DDTree) message i + 1 also names the excluded token: peers reply {max, index, 21 chunk sums}
+//   dice     (Wave-30D, Args::dice) siblings on rows 0..3; the owner pushes w1[alt[d]] (d < 2) as an extra message, every
+//            rank redoes row d + 1's step from it without storing the column, and the pairs reduce to child[d]
 // No logits cross the cards. Maximum with ties to the higher index is associative, and the softmax sum is folded from
 // all 127 chunk sums in the one-card order, so every output bit equals launch_markov_head's.
 //
@@ -1671,14 +1835,17 @@ struct Slot {
     alignas(64) uint32_t seq;
     T body;
 };
+// Child d of Wave-30D uses message slot kChildMsg + d and reply slot kChildReply + d.
+inline constexpr int kChildMsg = kBlockSize + 1, kMsgSlots = kChildMsg + kDiceChildren;
+inline constexpr int kChildReply = kBlockSize, kReplySlots = kChildReply + kDiceChildren;
 // One exported region per rank; both roles share the type.
 struct Region {
     alignas(256) uint32_t tag;
     alignas(64) uint32_t timeout;                              // sticky, local to the card
     alignas(64) float mx[kBlockSize];                          // owner scratch: logit of tok[i + 1]
-    Slot<Msg> msg[kBlockSize + 1];                             // owner -> peer
-    Slot<Reply> reply[kBlockSize][kTpHeadPeers];               // peer -> owner
-    Slot<AltReply> alt[kTreeBranchDepths][kTpHeadPeers];       // peer -> owner
+    Slot<Msg> msg[kMsgSlots];                                  // owner -> peer: the chain's, then the children's
+    Slot<Reply> reply[kReplySlots][kTpHeadPeers];              // peer -> owner: likewise
+    Slot<AltReply> alt[kDiceAltDepths][kTpHeadPeers];          // peer -> owner
     alignas(256) float head_in[kBlockSize * kHidden];          // owner writes, peers pull
 };
 static_assert(sizeof(Msg) == 576 && sizeof(Slot<Reply>) == 128 && sizeof(Slot<AltReply>) == 192);
@@ -1799,8 +1966,9 @@ struct PullHeadIn : Properties {
     }
 };
 
-// MarkovColArgmaxPartial over one rank's rows; base and col are [M, rows].
-template <bool Owner>
+// MarkovColArgmaxPartial over one rank's rows; base and col are [M, rows]. The previous token is tok[slot] (owner) or
+// message `slot` (peers): the chain has slot == step. WriteCol = false: a leaf step, col unused.
+template <bool Owner, bool WriteCol = true>
 struct MarkovShard : Properties {
     const float* base;
     const uint16_t *w1, *w2;   // owner: the whole w1; w2 starts at this rank's first row
@@ -1809,20 +1977,22 @@ struct MarkovShard : Properties {
     float* col;
     float* pv;
     int32_t* pi;
-    int rows, v_base, step;
+    int rows, v_base, step, slot;
     sycl::local_accessor<float, 1> w1p, values;
     sycl::local_accessor<int32_t, 1> indices;
     void operator()(sycl::nd_item<1> it) const {
         const uint16_t* w1_row = nullptr;
         if constexpr (Owner) {
-            const int32_t prev = tok[step];
+            const int32_t prev = tok[slot];
             if (prev >= 0 && prev < kVocab) w1_row = w1 + size_t(prev) * kMarkovRank;
-        } else if (msg[step].prev >= 0) {
-            w1_row = msg[step].w1;
+        } else if (msg[slot].prev >= 0) {
+            w1_row = msg[slot].w1;
         }
         const size_t off = size_t(step) * size_t(rows);
-        detail::MarkovColArgmaxPartial::run(it, base + off, w1_row, w2, col + off, pv, pi, rows, v_base, w1p, values,
-                                            indices);
+        float* col_row = nullptr;
+        if constexpr (WriteCol) col_row = col + off;
+        detail::MarkovColArgmaxPartial::run<WriteCol>(it, base + off, w1_row, w2, col_row, pv, pi, rows, v_base, w1p,
+                                                      values, indices);
     }
 };
 
@@ -1953,7 +2123,9 @@ struct AltReduce : Properties {
     float* alt_prob;   // null: no softmax
     int step;
     uint32_t seq, limit;
-    void operator()(sycl::nd_item<1> it) const {
+    void operator()(sycl::nd_item<1> it) const { (void)reduce(it); }
+    // The sibling on every lane, kInvalidProposal when there is none, kTpHeadTimeout when a peer never answered.
+    int32_t reduce(const sycl::nd_item<1>& it) const {
         const auto sg = it.get_sub_group();
         const int lane = int(sg.get_local_linear_id());
         const Slot<AltReply>* in = own->alt[step];
@@ -1973,17 +2145,51 @@ struct AltReduce : Properties {
             }
             sum = detail::sg_sum(sg, sum);
         }
-        if (lane != 0) return;
+        const int32_t best = !ok ? kTpHeadTimeout : bi >= 0 ? bi : kInvalidProposal;
+        if (lane != 0) return best;
         if (!ok) {
             tok[step + 1] = kTpHeadTimeout;
-            return;
+            alt[step] = kInvalidProposal;
+            if (alt_prob) alt_prob[step] = 0.0f;
+            return best;
         }
-        alt[step] = bi >= 0 ? bi : kInvalidProposal;
+        alt[step] = best;
         if (alt_prob) {
             const int32_t ex = tok[step + 1];
             alt_prob[step] = bi >= 0 && ex >= 0 && ex < kVocab && sum > 0.0f && sycl::isfinite(sum)
                 ? sycl::exp(bv - own->mx[step]) / sum : 0.0f;
         }
+        return best;
+    }
+};
+
+// AltReduce that also hands the sibling to the peers as the previous token of child `r.step`.
+struct AltReduceSend : Properties {
+    AltReduce r;
+    PeerRegions peers;
+    const uint16_t* w1;
+    void operator()(sycl::nd_item<1> it) const {
+        const int32_t best = r.reduce(it);
+        if (best != kTpHeadTimeout) publish(it, peers, kChildMsg + r.step, best, 0.0f, w1, r.seq);
+    }
+};
+
+struct ChildReduce : Properties {
+    Region* own;
+    const float* pv;
+    const int32_t* pi;
+    int32_t* tok;
+    int32_t* child;
+    int d;
+    uint32_t seq, limit;
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        float bv;
+        int32_t bi;
+        const bool ok = collect(sg, own, own->reply[kChildReply + d], pv, pi, seq, limit, bv, bi);
+        if (sg.get_local_linear_id() != 0) return;
+        child[d] = ok && bi >= 0 ? bi : kInvalidProposal;
+        if (!ok) tok[d + 2] = kTpHeadTimeout;   // row d + 1's draft: exists, and the host checks it
     }
 };
 
@@ -2029,9 +2235,24 @@ public:
     }
     // The owner's head input: the peers read it from here, so the last norm writes straight into it.
     float* head_in() const noexcept { return own_[kTpHeadPeers]->head_in; }
-    // One non-zero number per block; slots require exact equality, so skip 0 on rollover.
-    uint32_t next_seq() noexcept {
-        if (++seq_ == 0u) ++seq_;
+    // One non-zero number per block; drain and clear all slot seq words before reusing 1 on 32-bit rollover.
+    uint32_t next_seq() {
+        if (++seq_ == 0u) {
+            drain();
+            constexpr uint32_t z = 0u;
+            for (int r = 0; r < kRanks; ++r) {
+                Region* p = own_[size_t(r)];
+                if (!p) continue;
+                auto& qr = queue(r);
+                for (int i = 0; i < kMsgSlots; ++i) qr.fill(&p->msg[i].seq, z, 1);
+                for (int i = 0; i < kReplySlots; ++i)
+                    for (int k = 0; k < kTpHeadPeers; ++k) qr.fill(&p->reply[i][k].seq, z, 1);
+                for (int i = 0; i < kDiceAltDepths; ++i)
+                    for (int k = 0; k < kTpHeadPeers; ++k) qr.fill(&p->alt[i][k].seq, z, 1);
+            }
+            drain();
+            seq_ = 1u;
+        }
         return seq_;
     }
 
@@ -2224,7 +2445,7 @@ struct PeerBufs {
     float *base = nullptr, *col = nullptr;      // [5, kTpHeadPeerVocab]
     float *pv = nullptr, *ps = nullptr;         // [kTpHeadPeerChunks]
     int32_t* pi = nullptr;
-    Msg* msg = nullptr;                         // [kBlockSize + 1]
+    Msg* msg = nullptr;                         // [kBlockSize + 1]; [kMsgSlots] with Args::dice
 };
 struct Args {
     int32_t anchor = 0;
@@ -2241,6 +2462,11 @@ struct Args {
     float* conf = nullptr;
     int32_t* alt_tok = nullptr;
     float* alt_prob = nullptr;
+    // Wave-30D: alt_tok and alt_prob (both required) hold min(M, kDiceAltDepths) rows, child_tok[d] is the draft that
+    // follows alt_tok[d] and child_conf[d] its ConfHead confidence (with conf_proj), d < min(M - 1, kDiceChildren).
+    bool dice = false;
+    int32_t* child_tok = nullptr;
+    float* child_conf = nullptr;
     uint32_t poll_limit = dsv41_ep::gpu_route_detail::kGpuPollLimit;
 };
 
@@ -2253,11 +2479,14 @@ inline void launch(Link& link, const Args& a, Project&& project) {
     const auto aligned = [](const void* p, uintptr_t n) { return p && uintptr_t(p) % n == 0; };
     bool ok = link.ok() && a.M >= 1 && a.M <= kBlockSize && a.anchor >= 0 && a.anchor < kVocab && a.poll_limit > 0 &&
               aligned(a.w1, 4) && aligned(a.w2, 16) && aligned(a.base, 64) && aligned(a.col, 4) && a.pv && a.pi &&
-              a.tok && (!a.conf_proj == !a.conf) && (!a.conf_proj == !a.hc_out) && (!a.alt_prob || (a.alt_tok && a.ps));
+              a.tok && (!a.conf_proj == !a.conf) && (!a.conf_proj == !a.hc_out) && (!a.alt_prob || (a.alt_tok && a.ps)) &&
+              (!a.dice || (a.alt_prob && a.child_tok && (!a.conf_proj == !a.child_conf)));
     for (const PeerBufs& p : a.peer)
         ok = ok && aligned(p.w2, 16) && aligned(p.head_in, 64) && aligned(p.base, 64) && aligned(p.col, 4) && p.pv && p.pi &&
              p.ps && aligned(p.msg, 64);
     if (!ok) throw std::invalid_argument("dspark tp head: invalid arguments");
+    const int n_alt = a.alt_tok ? std::min(a.M, a.dice ? kDiceAltDepths : kTreeBranchDepths) : 0;
+    const int n_child = a.dice ? std::min(a.M - 1, kDiceChildren) : 0;
 
     using b70::dsv41_mxfp4::detail::ranges_disjoint;
     struct BufSpan { const void* p; size_t n; };
@@ -2281,10 +2510,10 @@ inline void launch(Link& link, const Args& a, Project&& project) {
         const size_t w1_b = size_t(kVocab) * kMarkovRank * sizeof(uint16_t);
         const size_t w2_b = size_t(kTpHeadOwnerVocab) * kMarkovRank * sizeof(uint16_t);
         const size_t hc_b = a.hc_out ? size_t(a.M) * kHidden * sizeof(float) : 0;
-        const size_t cp_b = a.conf_proj ? size_t(kMarkovRank) * sizeof(float) : 0;
+        const size_t cp_b = a.conf_proj ? size_t(kConfIn) * sizeof(float) : 0;
         const size_t pv_b = size_t(kTpHeadOwnerChunks) * sizeof(float);
         const size_t pi_b = size_t(kTpHeadOwnerChunks) * sizeof(int32_t);
-        const size_t n_alt_s = size_t(std::min(a.M, kTreeBranchDepths));
+        const size_t n_alt_s = size_t(n_alt), n_child_s = size_t(n_child);
         const BufSpan o_outs[] = {
             {a.base, mv_b},
             {a.col, mv_b},
@@ -2295,6 +2524,8 @@ inline void launch(Link& link, const Args& a, Project&& project) {
             {a.conf, a.conf ? size_t(a.M) * sizeof(float) : 0},
             {a.alt_tok, a.alt_tok ? n_alt_s * sizeof(int32_t) : 0},
             {a.alt_prob, a.alt_prob ? n_alt_s * sizeof(float) : 0},
+            {a.child_tok, n_child_s * sizeof(int32_t)},
+            {a.child_conf, a.child_conf ? n_child_s * sizeof(float) : 0},
         };
         const BufSpan o_ins[] = {
             {link.head_in(), size_t(a.M) * kHidden * sizeof(float)},
@@ -2309,7 +2540,7 @@ inline void launch(Link& link, const Args& a, Project&& project) {
             const size_t pw2_b = size_t(kTpHeadPeerVocab) * kMarkovRank * sizeof(uint16_t);
             const size_t ppv_b = size_t(kTpHeadPeerChunks) * sizeof(float);
             const size_t ppi_b = size_t(kTpHeadPeerChunks) * sizeof(int32_t);
-            const size_t pmsg_b = size_t(a.M + 1) * sizeof(Msg);
+            const size_t pmsg_b = size_t(a.dice ? kMsgSlots : a.M + 1) * sizeof(Msg);
             const BufSpan p_outs[] = {
                 {p.head_in, size_t(a.M) * kHidden * sizeof(float)},
                 {p.base, pmv_b},
@@ -2329,7 +2560,6 @@ inline void launch(Link& link, const Args& a, Project&& project) {
     Region* const own = link.own(O);
     const PeerRegions peers = link.peers_from_owner();
     const uint32_t seq = link.next_seq(), limit = a.poll_limit;
-    const int n_alt = a.alt_tok ? std::min(a.M, kTreeBranchDepths) : 0;
     const bool prob = a.alt_prob != nullptr;
     const sycl::nd_range<1> one{size_t(kSubGroup), size_t(kSubGroup)};
     const auto grid = [](int chunks) {
@@ -2340,7 +2570,7 @@ inline void launch(Link& link, const Args& a, Project&& project) {
         if (link.host_sync())
             for (int r = 0; r < O; ++r) link.queue(r).wait_and_throw();
     };
-    const auto markov = [&]<bool Owner>(sycl::queue& q, const PeerBufs* p, int rank, int step) {
+    const auto markov = [&]<bool Owner, bool Leaf = false>(sycl::queue& q, const PeerBufs* p, int rank, int step, int slot) {
         constexpr int rows = Owner ? kTpHeadOwnerVocab : kTpHeadPeerVocab;
         constexpr int chunks = Owner ? kTpHeadOwnerChunks : kTpHeadPeerChunks;
         q.submit([&](sycl::handler& h) {
@@ -2348,10 +2578,11 @@ inline void launch(Link& link, const Args& a, Project&& project) {
             sycl::local_accessor<float, 1> w1p(kMarkovRank, h), values(kSubGroup, h);
             sycl::local_accessor<int32_t, 1> indices(kSubGroup, h);
             h.parallel_for(sycl::nd_range<1>{size_t(chunks) * wg, wg},
-                           MarkovShard<Owner>{{}, Owner ? a.base : p->base, Owner ? a.w1 : nullptr, Owner ? a.w2 : p->w2,
-                                              Owner ? a.tok : nullptr, Owner ? nullptr : p->msg, Owner ? a.col : p->col,
-                                              Owner ? a.pv : p->pv, Owner ? a.pi : p->pi, rows, rank * kTpHeadPeerVocab,
-                                              step, w1p, values, indices});
+                           MarkovShard<Owner, !Leaf>{
+                               {}, Owner ? a.base : p->base, Owner ? a.w1 : nullptr, Owner ? a.w2 : p->w2,
+                               Owner ? (Leaf ? a.alt_tok : a.tok) : nullptr, Owner ? nullptr : p->msg,
+                               Leaf ? nullptr : Owner ? a.col : p->col, Owner ? a.pv : p->pv, Owner ? a.pi : p->pi, rows,
+                               rank * kTpHeadPeerVocab, step, slot, w1p, values, indices});
         });
     };
     const auto wait_msg = [&](int r, int slot) {
@@ -2370,7 +2601,23 @@ inline void launch(Link& link, const Args& a, Project&& project) {
         qo.parallel_for(grid(kTpHeadOwnerChunks),
                         AltShard<true>{{}, a.col, a.tok, own, nullptr, a.pv, a.pi, prob ? a.ps : nullptr,
                                        kTpHeadOwnerVocab, kTpHeadOwnerBase, step, kTpHeadOwnerChunks});
-        qo.parallel_for(one, AltReduce{{}, own, a.pv, a.pi, a.ps, a.tok, a.alt_tok, a.alt_prob, step, seq, limit});
+        const AltReduce red{{}, own, a.pv, a.pi, a.ps, a.tok, a.alt_tok, a.alt_prob, step, seq, limit};
+        if (step < n_child) qo.parallel_for(one, AltReduceSend{{}, red, peers, a.w1});
+        else qo.parallel_for(one, red);
+    };
+    // Child d: row d + 1 again, after alt_tok[d] instead of the spine.
+    const auto peer_child = [&](int r, int d) {
+        const PeerBufs& p = a.peer[size_t(r)];
+        wait_msg(r, kChildMsg + d);
+        markov.template operator()<false, true>(link.queue(r), &p, r, d + 1, kChildMsg + d);
+        link.queue(r).parallel_for(one, SendReply<false>{{}, link.own(r), link.owner_from(r), p.pv, p.pi, nullptr, r,
+                                                        kChildReply + d, seq});
+    };
+    const auto owner_child = [&](int d) {
+        markov.template operator()<true, true>(qo, nullptr, O, d + 1, d);
+        if (a.conf_proj)   // conf[d + 1]'s formula: hc row d + 1 with alt_tok[d] as the previous token
+            qo.parallel_for(one, ConfHead{{}, a.hc_out + kHidden, a.w1, a.conf_proj, a.alt_tok, a.child_conf, kHidden, d});
+        qo.parallel_for(one, ChildReduce{{}, own, a.pv, a.pi, a.tok, a.child_tok, d, seq, limit});
     };
 
     try {
@@ -2388,29 +2635,36 @@ inline void launch(Link& link, const Args& a, Project&& project) {
         for (int i = 0; i < a.M; ++i) {
             // Row i - 1's sibling pass comes after row i's argmax, so it never holds up the chain.
             const bool alt = i > 0 && i - 1 < n_alt;
+            // A child waits one more round, for its sibling.
+            const bool child = i > 1 && i - 2 < n_child;
             for (int r = 0; r < O; ++r) {
                 const PeerBufs& p = a.peer[size_t(r)];
                 if (i > 0) wait_msg(r, i);
-                markov.template operator()<false>(link.queue(r), &p, r, i);
+                markov.template operator()<false>(link.queue(r), &p, r, i, i);
                 link.queue(r).parallel_for(one, SendReply<false>{{}, link.own(r), link.owner_from(r), p.pv, p.pi, nullptr,
                                                                 r, i, seq});
                 if (alt) peer_alt(r, i - 1);
+                if (child) peer_child(r, i - 2);
             }
             sync_peers();
-            markov.template operator()<true>(qo, nullptr, O, i);
+            markov.template operator()<true>(qo, nullptr, O, i, i);
             if (a.conf_proj)
                 qo.parallel_for(one, ConfHead{{}, a.hc_out, a.w1, a.conf_proj, a.tok, a.conf, kHidden, i});
             qo.parallel_for(one, Reduce{{}, own, peers, a.w1, a.pv, a.pi, a.tok, i, i + 1 < a.M || i < n_alt, seq, limit});
             if (alt) owner_alt(i - 1);
+            if (child) owner_child(i - 2);
             sync_owner();
         }
-        if (n_alt == a.M) {   // the last row has a sibling too
+        if (n_alt == a.M) {   // the last row has a sibling too; n_child > a.M - 2 only then
+            const bool child = a.M > 1 && a.M - 2 < n_child;
             for (int r = 0; r < O; ++r) {
                 wait_msg(r, a.M);
                 peer_alt(r, a.M - 1);
+                if (child) peer_child(r, a.M - 2);
             }
             sync_peers();
             owner_alt(a.M - 1);
+            if (child) owner_child(a.M - 2);
         }
     } catch (...) {
         try { link.drain(); } catch (...) {}
