@@ -1032,6 +1032,10 @@ jobs:
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dsv41_w32_s64_cpu.py --require-track-a
 
+      - name: Test DeepSeek-V4.1-Flash Wave-33 lossless prefill ESIMD contracts on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_dsv41_w33_ll_pf_cpu.py --require-track-a
+
   windows-engine-pipe:
     runs-on: windows-latest
     timeout-minutes: 5

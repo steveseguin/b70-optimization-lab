@@ -120,6 +120,7 @@
 #include "deepseek41_f32_fast.hpp"
 #include "deepseek41_bf16_dense.hpp"
 #include "deepseek41_lossless_prefill_slice.hpp"
+#include "deepseek41_lossless_moe_pf_fast.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "xe2_dsv41_lossless_mla_fast.hpp"
@@ -4411,7 +4412,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d wide64=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
-                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d mla_q_hf=%d ll_pf_fast=%d "
+                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d mla_q_hf=%d ll_pf_fast=%d ll_moe_pf_fast=%d "
                      "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d dist_idx20=%d dspark_tp_head=%d ddtree_dice=%d topk_fast_merge=%d topk_restricted_fast=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, kv_fp4_ ? "fp4" : "f16", int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
@@ -4498,6 +4499,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(dual_sh_fuse_effective()),
                      int(mla_q_hf_effective()),
                      int(ll_pf_fast_effective()),
+                     int(ll_moe_pf_fast_effective()),
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()),
                      int(ep_early_shexp_ && balanced_mode_ && ep_early_shexp_max_m_ >= 17 && all_pinned_meta &&
                          ep_fp16_pull_ && preupload_moe_meta_ && router_overlap_ && pinned_readback_ &&
@@ -4509,7 +4511,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(dspark && dspark->tp_head_enabled()), int(dspark && dspark->dice_enabled()),
                      int(topk_fast_merge_), int(balanced_mode_ && balanced_topk_dpas_ && topk_dpas_batch_ && topk_restricted_fast_));
 #else
-                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0, 0, 0, 0,
+                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0, 0, 0, 0, 0,
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta),
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
@@ -5249,6 +5251,16 @@ private:
                          (lossless_dual_qkv_ && lossless_q8_dual_qkv_));
         const bool q5 = dsv41_lossless_pf_slice::pf_fast_q5k() && lossless_dual_shexp_;
         return q8 || q5;
+#endif
+    }
+    // Wave-33A: ESIMD routed-expert Lossless prefill in front of the grouped prefill launchers of
+    // deepseek41_lossless_hits_mr.hpp. Same bits, so no HostCacheKey bit. Banner only.
+    bool ll_moe_pf_fast_effective() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG) || defined(B70_NO_FMA) || defined(INK_NO_FMA)
+        return false;
+#else
+        return !balanced_mode_ && row_invariant && fused_routed_hits && group_routed_hits && lossless_hits_mr_ &&
+               lossless_hits_mr_pf_ && dsv41_ll_moe_pf_fast::env_enabled();
 #endif
     }
     // Wave-29L: also the startup banner. Always false in Lossless (balanced_mode_ == false).
@@ -7387,19 +7399,32 @@ private:
                         rk.ex_a_batch, dst, pack, slice, n_local, kEmbd, kFf,
                         group_routed_hits, uniform_cnt_hits, out_slots, out_rows);
                 };
-                if (M <= kDefaultChunk && lossless_hits_mr_ && lossless_hits_mr_pf_ && group_routed_hits && fuse_down &&
+                const bool grouped_pf =
+                    M <= kDefaultChunk && lossless_hits_mr_ && lossless_hits_mr_pf_ && group_routed_hits && fuse_down &&
                     row_invariant && (verify_rows_ == 0) && n_hits > kDsv41HitPackMax &&
                     n_hits <= mr::kMaxPrefillHits && rk.ex_a_batch &&
-                    rk.ex_a_batch_floats >= size_t(n_hits) * kFf &&
+                    rk.ex_a_batch_floats >= size_t(n_hits) * kFf && e.gate.type == e.up.type;
+                // Wave-33A: both passes of the block or neither. The down arguments are checked before gate/up launches.
+                namespace llm = dsv41_ll_moe_pf_fast;
+                const bool ll_moe_fast =
+                    grouped_pf && !balanced_mode_ && llm::enabled() && llm::supported_block(e.gate.type, e.up.type, e.down.type) &&
+                    llm::down_ok(q.is_in_order(), e.down.type, e.down.ptr, e.down.expert_bytes, rk.ex_a_batch, out, hits,
+                                 n_hits, n_local, kEmbd, kFf) &&
+                    llm::try_launch_gate_up(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
+                                            x, rk.ex_a_batch, hits, n_hits, M, n_local, kFf, kEmbd, b.clamp_exp);
+                if (ll_moe_fast || (grouped_pf &&
                     // Wave-21Z: both passes eligible. Wave-22A hybrid: or the measured block pair clears 1.03x.
                     mr::prefill_pair_eligible(e.gate.type, e.down.type, lossless_hits_mr_pf_hybrid_) &&
-                    e.gate.type == e.up.type &&
                     mr::try_launch_dsv41_routed_hits_prefill_gate_up_clamp(
                         q, e.gate.type, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
-                        x, rk.ex_a_batch, hits, n_hits, M, n_local, kFf, kEmbd, b.clamp_exp)) {
-                    if (!mr::try_launch_dsv41_routed_hits_prefill_down_scale(
-                            q, e.down.type, e.down.ptr, e.down.expert_bytes, rk.ex_a_batch, out, hits,
-                            n_hits, n_local, kEmbd, kFf)) {
+                        x, rk.ex_a_batch, hits, n_hits, M, n_local, kFf, kEmbd, b.clamp_exp))) {
+                    const bool down_launched = ll_moe_fast
+                        ? llm::try_launch_down(q, e.down.type, e.down.ptr, e.down.expert_bytes, rk.ex_a_batch, out, hits,
+                                               n_hits, n_local, kEmbd, kFf)
+                        : mr::try_launch_dsv41_routed_hits_prefill_down_scale(
+                              q, e.down.type, e.down.ptr, e.down.expert_bytes, rk.ex_a_batch, out, hits,
+                              n_hits, n_local, kEmbd, kFf);
+                    if (!down_launched) {
                         throw std::logic_error("DeepSeek41: lossless USM prefill down rejected after gate_up acceptance");
                     }
                     if (hits_hist) {
