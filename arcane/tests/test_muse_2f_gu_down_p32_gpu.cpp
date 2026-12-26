@@ -460,14 +460,17 @@ void launch_tests(sycl::queue& q) {
     const size_t need = kq::p32_scratch_bytes(16, kFf);
     const auto gu = [&](const kq::Mats& m, int M, size_t r, bool same = true) { return kq::gate_up_p32_ok(m, norm.p, act.p, cap, kE, M, same, r); };
     check(gu(up(ff.p), 16, need) && !gu(up(ff.p), 16, need - 1) && !gu(up(ff.p), 16, 0), at + " gate / up: capacity");
-    check(gu(up(ff.p), 2, room) && !gu(up(ff.p), 1, room) && !gu(up(ff.p), 0, room) && !gu(up(ff.p), -3, room) && !gu(up(ff.p), 17, room) &&
+    const bool gu32 = kq::gu32_p32_env();
+    check(gu(up(ff.p), 2, room) && !gu(up(ff.p), 1, room) && !gu(up(ff.p), 0, room) && !gu(up(ff.p), -3, room) &&
+          (gu32 ? gu(up(ff.p), 17, room) && !gu(up(ff.p), 33, room) : !gu(up(ff.p), 17, room)) &&
+          !kq::gate_up_p32_ok(up(ff.p), norm.p, act.p, cap, kE, 17, true, room, false, /*allow_m32=*/false) &&
           !gu(up(ff.p), std::numeric_limits<int>::max(), ~size_t(0)), at + " gate / up: rows");
     check(!gu(up(reinterpret_cast<float*>(act.p)), 16, room) && !gu(up(reinterpret_cast<float*>(g.p)), 16, room) && !gu(up(norm.p), 16, room, false) &&
           !gu(up(ff.p + 1), 16, room) && !gu(up(nullptr), 16, room) && !gu(up(reinterpret_cast<float*>(~uintptr_t(63))), 16, room), at + " gate / up: overlap, alignment and wrap");
     auto odd = up(ff.p);
     odd.n[0] = odd.n[1] = kFf - 32;
     check(!gu(odd, 16, room), at + " gate / up: a width that `down` cannot read");
-    check(!kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 17, true, true, room) && !kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 16, true, true, need - 1) &&
+    check(!kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, gu32 ? 33 : 17, true, true, room) && !kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 16, true, true, need - 1) &&
           !kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 16, false, true, room), at + " gate / up: the launcher refuses");
     const auto dn = [&](const void* r, size_t c, int M, int K = kFf) { return down_ok(D::TYPE, down, r, c, K, M); };
     check(dn(ff.p, need, 16) && !dn(ff.p, need - 1, 16) && dn(ff.p, room, 17) && !dn(ff.p, room, 33) && !dn(ff.p, room, 1) && !dn(ff.p, room, -1) && !dn(ff.p, room, 16, 100) && !dn(ff.p, room, 16, 65536) &&

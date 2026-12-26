@@ -783,7 +783,10 @@ void launch_tests(sycl::queue& q) {
     };
     for (int M : kRows) {   // FP32 between the launches, then as the graph: `down` writes over the x of gate / up
         norm.put(hx);
-        must(kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, M, true, false, 0, true));
+        if (M > 16 && kq::gu32_p32_env()) {   // as many threads split K as below: the bits depend on it
+            kq::launch_quant_p32(q, norm.p, act.p, M, kE);
+            kq::submit<kq::SplitKernel<G, kq::kGu32Ks, 1, 1, true, 0, true, false, 4>>(q, int8_args(up(ff.p), act.p, kE, M), kFf);
+        } else must(kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, M, true, false, 0, true));
         must(try8(down_to(y.p), ff.p, act.p, cap, kFf, M, false));
         const auto want = y.get(size_t(M) * kE);
         q.fill(ff.p, kNan, size_t(M) * kFf);
@@ -803,13 +806,16 @@ void launch_tests(sycl::queue& q) {
     };
     check(gu(up(ff.p), 32, n32) && !gu(up(ff.p), 32, n32 - 1) && !gu(up(ff.p), 32, 0) && gu(up(ff.p), 32, n32, true, true, e32) && !gu(up(ff.p), 32, n32, true, true, e32 - 1), at + " gate / up: capacities");
     check(gu(up(ff.p), 2, room) && gu(up(ff.p), 17, room) && !gu(up(ff.p), 1, room) && !gu(up(ff.p), 0, room) && !gu(up(ff.p), -3, room) && !gu(up(ff.p), 33, room) && !gu(up(ff.p), kMax, ~size_t(0)), at + " gate / up: rows");
-    check(gu(up(ff.p), 16, room, true, false) && !gu(up(ff.p), 17, room, true, false) && !gu(up(ff.p), 32, room, true, false), at + " gate / up: from scales per 256 K up to 16 rows");
+    const bool gu32 = kq::gu32_p32_env();
+    check(gu(up(ff.p), 16, room, true, false) && (gu32 ? gu(up(ff.p), 17, room, true, false) && gu(up(ff.p), 32, room, true, false) : !gu(up(ff.p), 17, room, true, false) && !gu(up(ff.p), 32, room, true, false)) &&
+          !gu(up(ff.p), 33, room, true, false) &&
+          !kq::gate_up_p32_ok(up(ff.p), norm.p, act.p, cap, kE, 17, true, room, false, /*allow_m32=*/false), at + " gate / up: from scales per 256 K up to 32 rows, or 16 without allow_m32");
     check(!gu(up(reinterpret_cast<float*>(act.p)), 32, room) && !gu(up(reinterpret_cast<float*>(g.p)), 32, room) && !gu(up(norm.p), 32, room, false) && !gu(up(ff.p + 1), 32, room) && !gu(up(nullptr), 32, room) &&
           !gu(up(ff.p), 32, room, true, true, cap, g.p) && !gu(up(ff.p), 32, room, false, true, cap, norm.p), at + " gate / up: overlap and alignment");
     auto odd = up(ff.p);
     odd.n[0] = odd.n[1] = kFf - 32;
     check(!gu(odd, 32, room), at + " gate / up: a width that `down` cannot read");
-    check(!kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 33, true, true, room, true) && !kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 17, true, true, room) &&
+    check(!kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 33, true, true, room, true) && !kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 33, true, true, room) &&
           !kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 32, false, true, room, true) && !kq::try_int8(q, up(ff.p), norm.p, act.p, cap, kE, 33, true, true, 0, true), at + " gate / up: the launcher refuses");
     const auto dn = [&](const void* s, size_t c, int M, int K = kFf) { return ok32(down_to(norm.p), s, c, K, M); };
     check(dn(ff.p, n32, 32) && !dn(ff.p, n32 - 1, 32) && dn(ff.p, room, 17) && !dn(ff.p, room, 33) && !dn(ff.p, room, 1) && !dn(ff.p, room, -1) && !dn(ff.p, room, 16, 100) && !dn(ff.p, room, 16, 65536), at + " p32_ok: shapes");
@@ -848,8 +854,10 @@ void table_test(sycl::queue& q) {
     at.template operator()<2, KS2>(), at.template operator()<4, KS4>();
 }
 void launch_all(sycl::queue& q) {
-    table_test<kq::Q5, 4096, kE, 4, 4>(q), table_test<kq::Q5, 8192, kE, 3, 4>(q), table_test<kq::Q5, kE, kWo, 4, 4>(q), table_test<kq::Q5, kE, kFf, 4, 4>(q);
-    table_test<kq::Q6, 4096, kE, 4, 4>(q), table_test<kq::Q6, 8192, kE, 3, 3>(q), table_test<kq::Q6, kE, kWo, 3, 4>(q), table_test<kq::Q6, kE, kFf, 3, 3>(q);
+    table_test<kq::Q5, 4096, kE, 4, 4>(q), table_test<kq::Q5, 8192, kE, 3, 4>(q), table_test<kq::Q5, kE, kWo, 4, 4>(q);
+    table_test<kq::Q6, 4096, kE, 4, 4>(q), table_test<kq::Q6, 8192, kE, 3, 3>(q), table_test<kq::Q6, kE, kWo, 3, 4>(q);
+    if (kq::gu32_p32_env()) table_test<kq::Q5, kE, kFf, 4, kq::kDown32Ks>(q), table_test<kq::Q6, kE, kFf, 3, kq::kDown32Ks>(q);
+    else table_test<kq::Q5, kE, kFf, 4, 4>(q), table_test<kq::Q6, kE, kFf, 3, 3>(q);
     table_test<Q8, 4608, kE, 4, 4>(q), table_test<Q8, 8704, kE, 2, 3>(q), table_test<Q8, kE, kWo, 4, 4>(q), table_test<Q8, kE, kFf, 4, 4>(q);
     launch_tests<kq::Q5, kq::Q5>(q), launch_tests<kq::Q6, kq::Q6>(q), launch_tests<kq::Q5, Q8>(q), launch_tests<kq::Q6, Q8>(q);
     float a[2] = {};

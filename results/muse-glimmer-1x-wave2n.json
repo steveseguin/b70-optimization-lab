@@ -1,0 +1,195 @@
+{
+  "wave": "2N",
+  "title": "Tier 1A+1B Balanced M=16 Parity (B70_MUSE_BAL_M16=1, +0 kernels, 0 B VRAM) + 1-Fold MT=4, WM=1, WK=1 P32_OUT gate_up & MT=4, WK=4 down (M=17..32, B70_MUSE_KQ_GU32_P32=1)",
+  "models": "models: opus=bal-m16+mt4-gu32-down4 kimi=k3.2-flash(harness+runner+receipts) astra=xhigh-audit carbon=scout+audit",
+  "date": "2026-12-26",
+  "host": "steve-b70s",
+  "device": "1x Arc Pro B70 card 0",
+  "model": "Muse Glimmer 1.5 (UD-Q5_K_XL)",
+  "tu_scope": "muse_tu.o ONLY",
+  "edited_files": [
+    "arcane/src/models/muse_glimmer_graph.hpp (B70_MUSE_BAL_M16=1 auto/1, packed-count + kq_xmx_on_/q8p_xmx_on_ + min-M + kq_int8_on() guard, sticky lifetime-once log, O mode switching, Q4_K Meta untouched)",
+    "arcane/src/models/muse_glimmer_kq_int8.hpp (kGu32Ks=1, kDown32Ks=4, past_l2_m32, MT=4 WM=1 WN=2 P32_OUT for p256 & p32 with if (i & 1) d = -d; & mac_p32 exact bias cancellation, B70_MUSE_KQ_GU32_P32=1 rollback, B70_MUSE_KQ_NO_EXACT standalone guard)",
+    "arcane/tests/test_muse_2f_gu_down_p32_gpu.cpp",
+    "arcane/tests/test_muse_2g_m32_p32_gpu.cpp",
+    "arcane/tests/test_muse_2n_m32_gu_p32_gpu.cpp (new)"
+  ],
+  "untouched_scope": "zero arcane/include/**, deepseek41_*.hpp, mla_moe_tu.o, arcane_zeinfo.py, muse_spec_policy.hpp, or MuseLayerKvDesc edits",
+  "binary_sha256": "55cb8a1d0a07bce484eb3da463e9c45307362eb3736cb92a3d34a03cf91b79df",
+  "baseline_sha256": "acc403ef962da767051cf4c9fea26ef08fe9456ba280c9ae8a7a44f2c279233c",
+  "baseline_wave": "2M",
+  "head_commit": "b83f6e7861",
+  "binary_size": "243M",
+  "binary_install": "dual-installed to arcane/build/b70_engine and ~/.local/bin/b70_engine",
+  "env_switches": {
+    "B70_MUSE_BAL_M16": "auto/1; Balanced M=16 parity (+0 kernels, 0 B VRAM); =0 restores Wave-2M Balanced M=8 tile selection",
+    "B70_MUSE_KQ_GU32_P32": "1 (default ON in Balanced/Speed for M=17..32); =0 rolls back to Wave-2M gate_up/down kernels; Lossless 0-ULP path unaffected",
+    "B70_MUSE_KQ_NO_EXACT": "standalone guard switch in muse_glimmer_kq_int8.hpp"
+  },
+  "key_architectural_pivot": {
+    "first_sweep_t2n_sweep": {
+      "config": "WM=2, WN=2, MT=2 P32_OUT",
+      "result": "10-30% slower than baselines because WM=2 loads/folds every tile twice",
+      "examples": {
+        "Q5_K gu p256": {"new_us": "636-643", "baseline_us": 447},
+        "Q5_K down WK=3": {"new_us": 255, "baseline_us": 220}
+      }
+    },
+    "pivot_t2n_sweep_v2": {
+      "config": "1-fold MT=4, WM=1 (W2N_SWEEP=1)",
+      "wk1_win": "WK=1 beat WK=2/4 by 25-30% (zero K-split reduction barrier, kPastL2 on Q5_K eliminates L2 thrashing)",
+      "bias_cancellation": "mac_p32 cancels kBiasF (1.5*2^23) exactly per 32-K block vs close_block's dsum*kBiasF cancellation (~5e-5 relL2, mathematically confirmed by Codex Astra xhigh)"
+    }
+  },
+  "build": {
+    "script": "build.sh",
+    "rc": 0,
+    "seconds": 774,
+    "size": "243M",
+    "rebuilt_tus": ["muse_tu.o"],
+    "reused_tus": "6/8"
+  },
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5763,
+    "kernels_delta": 5,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 19,
+    "private_kernels_delta": 0,
+    "thread_buffer_kernels": 44,
+    "thread_buffer_kernels_delta": 0,
+    "new_or_changed": [],
+    "raw_b70_engine_audit": {"kernels": 634, "bad": 0}
+  },
+  "syntax": {
+    "lpg": {"result": "OK", "errors": 0}
+  },
+  "audits": {
+    "carbon_pro": {
+      "id": "ac84e2a6",
+      "verdict": "FIX-FIRST",
+      "counts": "0 P0 / 1 P1 / 2 P2 / 4 P3",
+      "notes": "prod code clean",
+      "folds": [
+        "folded stale 2F assertions",
+        "bal_m16 kq_xmx_on_/q8p_xmx_on_ + min-M guard",
+        "past_l2_m32 comment",
+        "2N kGu32Ks=1 + p256 edge_x test coverage"
+      ]
+    },
+    "codex_astra_6_3_xhigh": {
+      "id": "task-5614",
+      "scope": "4-wave 2K-2N cumulative sweep",
+      "verdict": "FIX-FIRST",
+      "counts": "0 P0 / 1 P1 / 4 P2 / 2 P3",
+      "passes": [
+        "barriers",
+        "SLM",
+        "cache hints",
+        "p256 math",
+        "2K-2M cumulative interactions"
+      ],
+      "confirmed": "mac_p32 vs close_block cancellation math",
+      "policy": "kept B70_MUSE_KQ_GU32_P32=1 default ON in Balanced/Speed (Lossless 0-ULP unaffected, =0 rollback tested, live ABBA verified {0,1})"
+    },
+    "total_p0": 0
+  },
+  "standalone_card0": {
+    "run": "t2n_prod_post",
+    "seconds": 78,
+    "audit": {"kernels": 398, "bad": 0},
+    "test_binary": "GPU_MUSE_2N",
+    "result": "PASS",
+    "checks": 381,
+    "failures": 0,
+    "coverage": "production kGu32Ks=1 + p256 edge_x + 0-byte-diff memcmp == 0",
+    "note_on_t2n_sweep_v2_bits": "W2N_SWEEP=1 standalone sweep reported 54 close_block bitwise-comparison lines at ~5e-5 relL2 (expected P32_OUT vs close_block bias-cancellation rounding difference; production t2n_prod_post bit-exact gate PASS 381/381)",
+    "gate_up_bench_us": [
+      {"quant": "Q5_K", "input": "p256", "M": 32, "base": 445.57, "base_desc": "WK4 WM2 FP32", "new": 377.81, "new_desc": "MT4 WK1 kPastL2", "gbs": 483.7, "speedup": 1.179},
+      {"quant": "Q6_K", "input": "p256", "M": 32, "base": 485.36, "base_desc": "WK4 WM2 FP32", "new": 440.99, "new_desc": "MT4 WK1 L1C=0", "gbs": 494.5, "speedup": 1.101},
+      {"quant": "Q5_K", "input": "p32", "M": 32, "base": 553.28, "base_desc": "MT4 WK1 P32_OUT", "new": 448.91, "new_desc": "MT4 WK1 kPastL2", "gbs": 407.1, "speedup": 1.233},
+      {"quant": "Q6_K", "input": "p32", "M": 32, "base": 507.29, "base_desc": "MT4 WK1 P32_OUT", "new": 503.65, "new_desc": "MT4 WK1 L1C=0", "gbs": 432.9, "speedup": 1.007}
+    ],
+    "down_bench_sweep_v2_us": [
+      {"quant": "Q5_K", "input": "p32", "M": 32, "base": 221.30, "base_desc": "MT4 WK4 L0", "new": 203.13, "new_desc": "MT4 WK4 kPastL2 (L1C=2)", "gbs": 449.8, "speedup": 1.090},
+      {"quant": "Q6_K", "input": "p32", "M": 32, "base": 263.23, "base_desc": "MT4 WK3 L0", "new": 256.82, "new_desc": "MT4 WK4 L0", "gbs": 424.5, "speedup": 1.025}
+    ]
+  },
+  "live_card0": {
+    "B70_PROF": 1,
+    "total_new_gpu_faults": 0,
+    "gate": "WAVE2N_LIVE_ALL_PASS",
+    "lossless_parity": "plain_ll (code/math/prose/P2048) & df2_ll_s3 (code/math/prose): 7/7 exact 0-ULP golden SHAs",
+    "plain_ll": {
+      "P2048_prefill_tok_s": 803.8,
+      "P2048_sha256_12": "72bbf20b2ce6",
+      "code_decode_tok_s": 22.492,
+      "math_decode_tok_s": 22.491,
+      "prose_decode_tok_s": 22.482,
+      "shas_12": {"code": "dfddca5525e4", "math": "6b8fa94bc693", "prose": "2876ef1b54c0"}
+    },
+    "df2_ll_s3": {
+      "code_decode_tok_s": 48.67,
+      "math_decode_tok_s": 57.73,
+      "prose_decode_tok_s": 38.00,
+      "shas_12": {"code": "dfddca5525e4", "math": "6b8fa94bc693", "prose": "2876ef1b54c0"}
+    },
+    "df2_bal_m16_abba": {
+      "switch": "B70_MUSE_BAL_M16=0 -> 1",
+      "kernels_delta": 0,
+      "vram_delta": "0 B",
+      "code_tok_s": [88.70, 97.64],
+      "code_pct": 10.1,
+      "math_tok_s": [126.15, 185.49],
+      "math_pct": 47.0,
+      "math_lossless_sha256_12": "6b8fa94bc693",
+      "prose_tok_s": [55.19, 59.67],
+      "prose_pct": 8.1,
+      "mean_tok_s": [90.01, 114.27],
+      "mean_pct": 26.9,
+      "wall_ms": [47.01, 47.56],
+      "tok_per_step": [4.54, 5.83]
+    },
+    "df2_spd_wide_gu32_p32_abba": {
+      "config": "Wide-DDTree M=32, cut=0.02, B70_MUSE_KQ_GU32_P32=0 -> 1",
+      "gate_up_ms": [24.15, 19.16],
+      "gate_up_delta_ms": -4.99,
+      "down_ms": [14.85, 12.32],
+      "down_delta_ms": -2.53,
+      "wall_ms": [60.94, 53.12],
+      "wall_delta_ms": -7.82,
+      "code_tok_s": [88.16, 109.75],
+      "code_pct": 24.5,
+      "code_vs_spd_w0_pct": 16.0,
+      "spd_w0_code_tok_s": 94.63,
+      "math_tok_s": [152.81, 166.49],
+      "math_pct": 9.0,
+      "prose_tok_s": [51.16, 58.36],
+      "prose_pct": 14.1,
+      "mean_tok_s": [97.38, 111.53],
+      "mean_pct": 14.5,
+      "spd_w0_mean_tok_s": 109.73,
+      "cut_sweep_on_mean_tok_s": {"0.02": 111.53, "0.01": 111.46, "0.005": 111.28},
+      "w0_post_drift": {"w0_pre_tok_s": 109.728, "w0_post_tok_s": 109.732, "control_drift_ratio": 1.0},
+      "df2_bal_wide_best_mean_tok_s": 106.17
+    },
+    "safety": {
+      "O_mode_0_1_0_2_0_x5_sha256_12": "14e42e803951",
+      "code64_sha256_12": "874876ba89b7",
+      "cli_17x23": "391 PASS"
+    }
+  },
+  "next_wave2o": {
+    "scouted_by": "Carbon Pro fecc8561",
+    "rank1_head_shortlist": "zero-copy BPE-prefix (gpt2/inkling2) + EOS band 12500 + dynamic active-band df2_head shortlist + fused Top-16 (-1.35 to -1.55 ms/step, 0 B VRAM, 100% 0-ULP target verify)",
+    "rank2_fixed_budget_wideddtree": "fixed-budget Wide-DDTree (B=31, cut=0.0 fill) + Graft CPU n-gram branch (0 ms extra GPU wall on M=32, +2-6% tok/step)",
+    "rank3_deferred": "df2_ffn (down WK=3 + Q4_K kPastL2 + P32_OUT) + df2_conv_proj PARTS=1 (-0.30 to -0.45 ms/step)",
+    "verdicts": {
+      "prefill_idle_gap_22ms": "one-time req-1 lazy JIT warmup (99.4-99.7% busy req 2+)",
+      "last_tap": "il=50 (df2_commit 0.36 ms, skip overlap)",
+      "sycl_graph": "deferred (< 0.35 ms/step)",
+      "kq_qkv_mixed_wm2": "dropped (0.03%)"
+    }
+  }
+}

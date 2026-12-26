@@ -474,6 +474,11 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool kq_xmx_on_ = env_flag("B70_MUSE_KQ_XMX", true);
     const int kq_min_m_ = env_int("B70_MUSE_KQ_MIN_M", 5);
     size_t kq_q5k_ = 0, kq_q6k_ = 0;
+    // Wave-2N, B70_MUSE_BAL_M16 = 1 (default) | 0: a target with Q5_K, Q6_K or Q8_0 projections drafts 15 deep in Balanced, as in Speed: on
+    // UD-Q5_K_XL a step of 16 rows takes 47.4 ms and one of 8 rows 46.7. 0, --spec, B70_MUSE_DEPTH_ADAPT and B70_MUSE_BAL_SPEC keep theirs.
+    const bool bal_m16_env_ = env_flag("B70_MUSE_BAL_M16", true);
+    bool has_kq_or_q8p_target_ = false;   // from the file: the first apply_spec_policy() runs before the weights are loaded
+    bool bal_m16_logged_ = false;         // the override is on, and the log says so
     // Wave-2E, B70_MUSE_KQ_FUSE_QUANT = 1 (default) | 0: POST_NORM_QUANT, ATTN_GATE_QUANT and MERGE_GATE_QUANT also for the int8
     // kernels on Q5_K / Q6_K / Q8_0_P, with the bits of the separate launches. Each needs its switch above, and has one of its own,
     // B70_MUSE_KQ_*: auto | 1 | 0. As above, the merge needs the gate.
@@ -481,7 +486,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool kq_post_norm_quant_ = kq_fuse_quant_ && post_norm_quant_ && muse::env_auto_switch("B70_MUSE_KQ_POST_NORM_QUANT");
     const bool kq_attn_gate_quant_ = kq_fuse_quant_ && attn_gate_quant_ && muse::env_auto_switch("B70_MUSE_KQ_ATTN_GATE_QUANT");
     const bool kq_merge_gate_quant_ = kq_attn_gate_quant_ && merge_gate_quant_ && muse::env_auto_switch("B70_MUSE_KQ_MERGE_GATE_QUANT");
-    // Wave-2F, B70_MUSE_KQ_FUSE_GU_DOWN = 1 (default) | 0: up to 16 rows, the int8 gate / up of Q5_K / Q6_K tiles leaves its result as
+    // Wave-2F, B70_MUSE_KQ_FUSE_GU_DOWN = 1 (default) | 0: up to 16 rows, or 32 with B70_MUSE_KQ_GU32_P32, the int8 gate / up of Q5_K / Q6_K tiles leaves its result as
     // rounded rows for `down`, with one scale per 32 K instead of 256. Other bits than 0, and closer to FP32. Not in Lossless.
     const bool kq_fuse_gu_down_ = env_flag("B70_MUSE_KQ_FUSE_GU_DOWN", true);
     // Wave-2G, B70_MUSE_KQ_P32_ALL = 0 (default) | 1: up to 32 rows, every int8 projection on Q5_K / Q6_K / Q8_0_P reads rows with one
@@ -914,9 +919,21 @@ class MuseGlimmerGraph final : public ModelGraph {
     void apply_spec_policy() {
         // Constructor validation reserves zero for target-only graphs. In
         // auto mode the resolver ignores the previous mode's start depth.
-        const auto policy = muse::df2::resolve_spec_policy(
+        auto policy = muse::df2::resolve_spec_policy(
             int(quality_.mode), spec_k_ != 0, spec_explicit_, spec_k_, adapt_env_.c_str(), bal_spec_env_.c_str(),
             quality_.bf16x2_dpas, quality_.xmx, speed_spec_env_.c_str());
+#ifndef B70_XE_LPG
+        // Without the int8 kernels (kq_int8_on()) 16 rows are not that cheap, and the resolver's choice stands.
+        const bool bal_m16 = bal_m16_env_ && has_kq_or_q8p_target_ && quality_.mode == QualityMode::Balanced &&
+                             quality_.xmx && kq_int8_on() && spec_k_ != 0 && !spec_explicit_ && adapt_env_.empty() && bal_spec_env_.empty();
+        if (bal_m16) {
+            policy = {15, 15, 15, false};
+            if (!bal_m16_logged_) {
+                std::fprintf(stderr, "[Muse] draft depth 15 (kq/q8p M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
+                bal_m16_logged_ = true;
+            }
+        }
+#endif
         if (policy.adaptive && (!adaptive_draft_ || spec_k_ != policy.start ||
                                 depth_lo_ != policy.lo || depth_hi_ != policy.hi))
             std::fprintf(stderr, "[Muse] draft depth %d, adapting within %d..%d\n", policy.start, policy.lo, policy.hi);
@@ -1332,6 +1349,10 @@ public:
         }
 #ifndef B70_XE_LPG
         if (const char* tree = std::getenv("B70_MUSE_DDTREE")) ddtree_env_ = tree;
+        for (const auto& [tname, t] : file.tensors)
+            has_kq_or_q8p_target_ |= tname != "token_embd.weight" &&
+                                     (((t.type == GGML_Q5_K || t.type == GGML_Q6_K) && kq_xmx_on_ && kq_min_m_ <= 16) ||
+                                      (t.type == GGML_Q8_0 && q8p_xmx_on_ && q8p_min_m_ <= 16));
 #endif
         apply_spec_policy();
         muse::validate_weights(file);
@@ -1425,6 +1446,14 @@ public:
         const size_t rank0_budget = rank0_extra + spare[0];
 #ifndef B70_XE_LPG
         uniform_prefill_ = uniform_q4k_ && uniform_prefill_on_;
+        {
+            const bool packed_m16 = ((kq_q5k_ + kq_q6k_) > 0 && kq_xmx_on_ && kq_min_m_ <= 16) ||
+                                    (q8p_matrices_ > 0 && q8p_xmx_on_ && q8p_min_m_ <= 16);
+            if (packed_m16 != has_kq_or_q8p_target_) {
+                has_kq_or_q8p_target_ = packed_m16;
+                apply_spec_policy();
+            }
+        }
 #endif
         {
             size_t n_q4k = 0, n_q5k = 0, n_q6k = 0, n_q80 = 0;
