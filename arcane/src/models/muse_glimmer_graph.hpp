@@ -30,6 +30,7 @@
 #include "muse_glimmer_kq_int8.hpp"
 #include "muse_glimmer_norm_fast.hpp"
 #include "muse_glimmer_q8p_int8.hpp"
+#include "muse_glimmer_sample.hpp"
 #include "muse_glimmer_loader.hpp"
 #include "muse_glimmer_vision.hpp"
 #endif
@@ -319,24 +320,6 @@ struct TreeWideMeta;
 
 #ifndef B70_SHARED_HOST_ONLY
 namespace b70 {
-
-// Sampling needs every transformed logit. Greedy folds the same FP32
-// expression directly into the Gemma softcap/argmax reduction.
-struct MuseSampleLogits {
-    float* logits;
-    int count;
-    float cap, pre_scale;
-
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>,
-            sycl::ext::oneapi::experimental::sub_group_size<16>};
-    }
-    void operator()(sycl::nd_item<1> it) const {
-        const int i = static_cast<int>(it.get_global_id(0));
-        if (i < count) logits[i] = gemma4_softcap_value(logits[i], cap, pre_scale);
-    }
-};
 
 class MuseGlimmerGraph final : public ModelGraph {
 #ifdef ARCANE_MUSE_TEST_PROBE
@@ -3514,12 +3497,27 @@ private:
             read_picks();
             return;
         }
-        const int count = scores * V;
-        prof_emit(queue.parallel_for(sycl::nd_range<1>(((count + 255) / 256) * 256, 256),
-                                      MuseSampleLogits{logits_, count, cfg_.final_logit_softcap, cfg_.logit_scale}));
+        // Wave-2V: softcap and pick in one host wait. a.up is dead from the last feed-forward block to the next pass.
+        const bool fast_sample = !json_active() && muse::fsample::enabled();
+        if (!fast_sample) {
+            const int count = scores * V;
+            prof_emit(queue.parallel_for(sycl::nd_range<1>(((count + 255) / 256) * 256, 256),
+                                          MuseSampleLogits{logits_, count, cfg_.final_logit_softcap, cfg_.logit_scale}));
+        }
         prof.span("sample");
+        const auto sample_fast = [&](const uint64_t* at, const std::vector<std::vector<int32_t>>& hist, uint32_t* got) {
+            muse::fsample::sample_rows(queue, logits_, scores, V, {cfg_.final_logit_softcap, cfg_.logit_scale}, sampling_, at, hist, got,
+                                       {a.up, size_t(muse::kPrefill) * a.layout.ff_local * sizeof(float), picks_, picks_pinned_}, &sampler_scratch_);
+        };
         if (scores == 1) {
-            *out = sample_last_row_1rank(queue, logits_, V, pos_ + M);
+            if (fast_sample) {
+                const uint64_t at = uint64_t(std::max(pos_ + M - 1, 0));
+                uint32_t got = 0;
+                sample_fast(&at, {sampling_row_history()}, &got);
+                *out = got == sampler::kNoToken ? 0 : static_cast<int32_t>(got);
+            } else {
+                *out = sample_last_row_1rank(queue, logits_, V, pos_ + M);
+            }
             prof.end();
             return;
         }
@@ -3542,7 +3540,8 @@ private:
                 histories[m] = sampling_row_history(tokens + 1, m);
             }
         }
-        sampler::sample_rows_1rank(queue, logits_, scores, V, sampling_, positions, histories, picks, &sampler_scratch_);
+        if (fast_sample) sample_fast(positions, histories, picks);
+        else sampler::sample_rows_1rank(queue, logits_, scores, V, sampling_, positions, histories, picks, &sampler_scratch_);
         for (int m = 0; m < scores; ++m)
             out[m] = picks[m] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[m]);
         prof.end();

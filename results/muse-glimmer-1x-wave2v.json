@@ -1,0 +1,335 @@
+{
+  "wave": "2V",
+  "title": "1-Wait Split-V Fused Sampler (muse_glimmer_sample.hpp, B70_MUSE_FAST_SAMPLE=1 default, 0-ULP sampled token parity) + Track B1 q8s8v2::tile FP32 Cache Reverted + Folded Audit Fixes",
+  "models": "opus=fast-sample-splitv kimi=k3.1-pro(q8s8v2-tile-reverted)+k3.2-flash(runner+receipts) astra=high-audit carbon=scout+audit",
+  "model_stamp": "models: opus=fast-sample-splitv kimi=k3.1-pro(q8s8v2-tile-reverted)+k3.2-flash(runner+receipts) astra=high-audit carbon=scout+audit",
+  "models_breakdown": {
+    "opus": "fast-sample-splitv (Opus 5.6)",
+    "kimi": "k3.1-pro(q8s8v2-tile-reverted) + k3.2-flash(runner+receipts) (Kimi K3.1 Pro Track B1, Kimi K3.2 Flash live runner and receipts)",
+    "astra": "high-audit (Codex Astra 6.3, reasoning effort high)",
+    "carbon": "scout+audit (Carbon Pro)"
+  },
+  "date": "2026-12-26",
+  "host": "steve-b70s",
+  "device": "1x Arc Pro B70 card 0 (BMG-G31, PCI 0000:43:00.0)",
+  "model": "Muse Glimmer 1.5 30B",
+  "target_weights": "UD-Q5_K_XL (Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf)",
+  "draft_weights": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M (dflash-Q4_K_M)",
+  "base_head": "f569f2a72f7d",
+  "base_head_full": "f569f2a72f7db498426551952b1cc4791e25cf21",
+  "base_note": "Wave-2U Muse commit f569f2a72f7db498426551952b1cc4791e25cf21 on main; Wave-2V work uncommitted in working tree (no git commit / git push).",
+  "binaries": {
+    "path_arcane": "arcane/build/b70_engine",
+    "path_local_bin": "/home/steve/.local/bin/b70_engine",
+    "sha256": "cdea2f6b6a5cc7041e56c47df5c8a892437a086f6188bbccf6729a8c53f86358",
+    "size_bytes": 261241176,
+    "both_paths_sha256_verified_identical": true,
+    "baseline_wave2u_sha256": "5ce897358ccd0a91e9a2cea47aec3fb0732ae1e670c51bef4ba804dfb374038b",
+    "build_log": "/tmp/w2v_build.log",
+    "build_result": "Built unified Arcane successfully"
+  },
+  "zeinfo": {
+    "source": "/tmp/w2v_zeinfo.json",
+    "sha256": "cdea2f6b6a5cc7041e56c47df5c8a892437a086f6188bbccf6729a8c53f86358",
+    "baseline_sha256": "5ce897358ccd0a91e9a2cea47aec3fb0732ae1e670c51bef4ba804dfb374038b",
+    "images": 64,
+    "images_delta_vs_wave2u": 0,
+    "kernels": 5892,
+    "kernels_delta_vs_wave2u_5883": 9,
+    "spills": 19,
+    "spills_delta_vs_wave2u": 0,
+    "private": 19,
+    "private_delta_vs_wave2u": 0,
+    "thread_buffer": 44,
+    "thread_buffer_delta_vs_wave2u": 0,
+    "new_or_changed": []
+  },
+  "scope": {
+    "files": [
+      "arcane/src/models/muse_glimmer_sample.hpp (new, 631 lines post-fold)",
+      "arcane/src/models/muse_glimmer_graph.hpp (+22 insertions, -23 deletions)",
+      "arcane/tests/test_muse_2v_sample_gpu.cpp (new standalone GPU test, 435 lines post-fold)"
+    ],
+    "graph_diff": "22 insertions(+), 23 deletions(-); MuseSampleLogits moved unchanged from graph header into muse_glimmer_sample.hpp",
+    "tu_scope": "muse_tu.cpp graph scope (muse_glimmer_graph.hpp + new muse_glimmer_sample.hpp); standalone GPU test is its own TU. Track B1 muse_glimmer_fa2_128.hpp prototype cleanly reverted via git checkout --."
+  },
+  "contracts_preserved": {
+    "kv_cache": "--kv f16 (full 16-bit KV cache) default unchanged",
+    "lossless_mode": "--mode lossless 100% 0-ULP golden SHAs (plain_ll 5/5, df2_ll_s3 3/3)",
+    "default_extra_vram_bytes": 0,
+    "vram_reuse": "Reuses caller a.up workspace (and its tail slices for history/ban staging when needed) plus existing picks_ / picks_pinned_; Pos32 (32 uint64_t positions) passed by value",
+    "workspace_bytes_M32_before_staging": 3353984,
+    "rollback_switch": "B70_MUSE_FAST_SAMPLE=0 (also 'off' / 'false') restores original sampler::sample_rows_1rank route"
+  },
+  "env_switches": {
+    "B70_MUSE_FAST_SAMPLE": {
+      "default": "1",
+      "rollback": "=0 (or off/false) selects original sampler route; verified in graph.hpp and live ABBA arms"
+    },
+    "B70_MUSE_PINNED_READBACK": {
+      "default": "enabled (uses picks_pinned_)",
+      "off": "=0 selects non-pinned memcpy readback route (reviewed and parity-tested)"
+    },
+    "json_active": {
+      "behavior": "json_active() bypasses the fast sampler (Muse does not advertise JSON support)"
+    }
+  },
+  "track_a_opus_5_6": {
+    "design": {
+      "files": [
+        "arcane/src/models/muse_glimmer_sample.hpp (new)",
+        "arcane/src/models/muse_glimmer_graph.hpp (minimal wiring +22/-23, moving MuseSampleLogits unchanged)"
+      ],
+      "kernels": [
+        "0 (only with repetition penalty or bans): sampler::ApplyRepPenaltyAndBanKernel unchanged",
+        "1: SplitVRowMaxKernel (4096-logit tiles, fused softcap if nothing ran before it + tile maximum/live count)",
+        "2: ReduceRowMaxKernel (row maximum across tiles; direct pick when greedy)",
+        "3: SplitVMassAndCandKernel (integer mass and up to 256 candidates of a tile, or its Gumbel winner; -29.0f mass skip)",
+        "4: ResolveAndGumbelKernel (histogram/radix cutoff + sort + host_resolve_from_candidates() + Gumbel pick)"
+      ],
+      "host_waits": "4-kernel 1-wait Split-V fused sampler: host reads only the picks (1 host wait instead of row-maxima + mass/candidate readbacks)",
+      "top_p_target_u64": "Pure uint64_t zero-FP64 implementation of uint64_t(double(total) * double(top_p)) with round-to-nearest-even for both roundings, minimum 1, saturation on UINT64_MAX / overflow / NaN / negative per defined domain",
+      "grouped_fallback": "Rows whose cut lies behind their first 256 tokens return kFallbackBit (0x80000000u); contiguous runs of fallback rows are grouped into one sampler::sample_rows_1rank retry with repetition_penalty=1.0f, n_banned=0, banned_tokens=nullptr (no double-penalty, penalties already applied once in Kernel 0), with Drain guard",
+      "pos32": "Pos32 fixed-offset pick<> mux passed by value (variable indexing produced private scratch in 3 kernels; fixed after fix)"
+    },
+    "standalone_test": {
+      "file": "arcane/tests/test_muse_2v_sample_gpu.cpp",
+      "decoupled": "Includes only muse_glimmer_sample.hpp (no graph include), uses synthetic logits only",
+      "build_seconds": 13,
+      "build_log_real": "13.273 s",
+      "zeinfo": {
+        "source": "/tmp/w2v_sample_ze.txt",
+        "sha256": "2f97ed388a1cd2b8b97cab6c78e0edb511cd6aeda95662d158e9a63754d73118",
+        "images": 2,
+        "kernels": 26,
+        "spills": 0,
+        "private": 0,
+        "thread_buffer": 0
+      },
+      "run_log": "/tmp/w2v_sample_run.log",
+      "run_verdict": "GPU_MUSE_2V_SAMPLE PASS checks=119465 failures=0 fast_calls=3862 fallback_rows=9787 cpu_rows=45156",
+      "run_checks": 119465,
+      "run_failures": 0,
+      "fast_calls": 3862,
+      "fallback_rows": 9787,
+      "cpu_rows": 45156,
+      "cpu_reference_mismatches": 0,
+      "workspace_M32_bytes_logged": 3353984,
+      "target_log": "/tmp/w2v_sample_target.log",
+      "target_verdict": "GPU_MUSE_2V_SAMPLE PASS checks=10671415605 failures=0 fast_calls=0 fallback_rows=0 cpu_rows=0",
+      "target_checks": 10671415605,
+      "top_p_target_checks": {
+        "grid_pairs": 553114,
+        "exhaustive_floats_in_0_1": 1065353216,
+        "totals_per_float": 8,
+        "random_pairs_2pow31": 2147483648,
+        "mismatches_cpu": 0,
+        "mismatches_gpu": 0,
+        "summary": "0 mismatches across ~10.67B checks (all 1,065,353,216 floats in (0,1] x 8 totals, 2^31 random pairs, and 553,114 edge pairs on both CPU and GPU)"
+      },
+      "syntax_checks": {
+        "g31": "PASS (rc=0)",
+        "lpg_D70_XE_LPG": "PASS (/tmp/w2v_syn-DB70_XE_LPG.log)"
+      }
+    },
+    "standalone_bench_median_us": {
+      "source": "/tmp/w2v_sample_run.log (ABBA medians after 128 MiB cache flush, V=202048)",
+      "peaked_t07_p095": {
+        "M=1": "533.4 -> 92.8 us (5.75x, fallback 0/1)",
+        "M=16": "734.1 -> 256.9 us (2.86x, fallback 0/16)",
+        "M=32": "1206.5 -> 453.4 us (2.66x, fallback 0/32)"
+      },
+      "peaked_gumbel": {
+        "M=1": "949.5 -> 37.3 us (25.44x)",
+        "M=16": "1038.6 -> 202.8 us (5.12x)",
+        "M=32": "1410.6 -> 381.7 us (3.70x)"
+      },
+      "peaked_mp05": {
+        "M=1": "449.3 -> 29.8 us (15.08x)",
+        "M=16": "538.6 -> 125.9 us (4.28x)",
+        "M=32": "903.2 -> 243.7 us (3.71x)"
+      },
+      "fallback_cost_note": "Rows requiring >256 tokens (e.g. top_k=500 or broad flat t.7 p.95) trigger grouped fallback: 0.98x-1.00x on ~9.1-25.1 ms calls (~0.5-1% overhead on those calls, or ~60-430 us extra); rows resolved on the fast path are 1.92x-25.44x faster in the standalone test."
+    }
+  },
+  "track_b1_kimi_k3_1_pro_reverted": {
+    "idea": "q8s8v2::tile 4x row(r) FP32 cache (cache four row(r) FP32 results so max reduction and quantization reuse them) in arcane/src/models/muse_glimmer_fa2_128.hpp",
+    "status": "REVERTED after failing the >=8% performance ROI gate",
+    "bit_identical": true,
+    "checks_total": 3497,
+    "checks_passed": 3497,
+    "failures": 0,
+    "breakdown": {
+      "gqa": "1643/1643 (0 failures)",
+      "fa2v2": "151/151 (0 failures)",
+      "poison": "1698/1698 (0 failures; 9 expected pre-launch swa=19 refusals skipped)",
+      "benchmarks": "5/5 (0 failures)"
+    },
+    "memcmp_and_ulp": "all relevant memcmp==0 / 0-ULP comparisons passed",
+    "spills": 0,
+    "private": 0,
+    "thread_buffer": 0,
+    "roi_gate_pct": 8.0,
+    "time_delta_pct_positive_means_faster": {
+      "GQA16_pos_16K": {"baseline_us": 145.13, "proto_us": 145.03, "delta_pct": 0.069},
+      "GQA16_pos_32K": {"baseline_us": 244.20, "proto_us": 243.81, "delta_pct": 0.16},
+      "GQA16_pos_64K": {"baseline_us": 456.94, "proto_us": 458.85, "delta_pct": -0.418},
+      "FA2_pos_16K": {"baseline_us": 2832.23, "proto_us": 2833.31, "delta_pct": -0.038},
+      "FA2_pos_64K": {"baseline_us": 11549.21, "proto_us": 11580.10, "delta_pct": -0.267}
+    },
+    "time_delta_range_pct": "-0.418% to +0.160% (-0.42% to +0.16%)",
+    "cleanup": "All three permitted paths restored with git checkout --. No build.sh, commit, or push run by that prototype.",
+    "log": "/tmp/w2v_kimi_k31_proto.log"
+  },
+  "audits": {
+    "carbon_pro": {
+      "commit_ref": "7900a982",
+      "verdict": "FIX-FIRST",
+      "severity": {"P0": 0, "P1": 0, "P2": 1, "P3": 4}
+    },
+    "codex_astra_6_3_high": {
+      "model": "gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "session_id": "01a2b2e6-618e-7ac3-b793-78eeddec5957",
+      "verdict": "FIX-FIRST",
+      "severity": {"P0": 0, "P1": 1, "P2": 3, "P3": 2},
+      "log": "/tmp/w2v_astra_audit.log",
+      "static_verification": "1107-line patch matched working-tree diff byte-for-byte; independent integer-arithmetic simulation matched floating-point reference on 130,300 defined pairs; git diff --check clean; read-only review (no compile, GPU execution, or file modifications). Core kernel design and top_p_target_u64 passed review; no demonstrated token-parity defect in normal execution path."
+    },
+    "folded_fixes": [
+      "Drain guard + got host readback buffer moved before softcap_all() / slow-fast branch so both outlive the guard and slow fallback softcap is covered on exception (Astra P1 #1)",
+      "Skip history staging when !p.has_rep() (no unnecessary staging copy / upload when there is no repetition penalty)",
+      "Overflow-safe staging capacity math + reject widest history window > INT32_MAX before either sampling route (Astra P3 #1)",
+      "Test UB fix: short-circuit defined(a,f) && fs::top_p_target_u64(a,f) != sm::top_p_target(a,f) before calling reference sm::top_p_target (avoids uint64_t(2^64) UB on UINT64_MAX x 1.0f; separate saturation assertion kept) (Astra P2 #1)",
+      "RAII USM ownership + scope-local queue Drain guards in test declared after host buffers they protect; USM allocation checks and partial-Rig cleanup (Astra P2 #3)",
+      "Exact fallback count assertions for deterministic fixtures (zero fallback for greedy, unrestricted Gumbel, min-p-only, top_k<=256; forced fallback for flat top_k=257; exact mixed counts) plus tr.fast check in benchmark mode and tr.fast route check (Astra P2 #2)",
+      "p.has_rep() mirror consistency",
+      "Unaligned workspace (ws) check and targeted edge coverage (exact penalized workspace requirement and 1 byte short, softcap 20.0f / disabled / pre_scale==1.0f, 256 vs 257 tiles, top_k 255/257, etc.) (Astra P3 #2 / Carbon items)"
+    ]
+  },
+  "live_verification": {
+    "json": "/tmp/wave2v_live.json",
+    "log": "/tmp/w2v_live.log",
+    "verdict": "WAVE2V_LIVE_ALL_PASS",
+    "all_pass": true,
+    "failures": [],
+    "sections": ["regression", "safety", "sample_abba"],
+    "effort": "low",
+    "card": 0,
+    "total_cases": 18,
+    "errors": 0,
+    "sha_mismatches": 0,
+    "total_new_gpu_faults": 0,
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "load_s_range": "7.22-8.37 s",
+    "load_s_per_case": {
+      "df2_spd_samp_m16_fs0": 8.18,
+      "df2_spd_samp_m16_fs1": 8.24,
+      "df2_spd_samp_m16_fs1_b": 8.19,
+      "df2_spd_samp_m16_fs0_b": 8.3,
+      "df2_spd_wide_samp_115_fs0": 8.37,
+      "df2_spd_wide_samp_115_fs1": 8.14,
+      "df2_spd_wide_samp_115_fs1_b": 8.23,
+      "df2_spd_wide_samp_115_fs0_b": 8.2,
+      "plain_spd_samp_m1_fs0": 7.29,
+      "plain_spd_samp_m1_fs1": 7.24,
+      "plain_spd_samp_m1_fs1_b": 7.25,
+      "plain_spd_samp_m1_fs0_b": 7.22,
+      "df2_spd_samp_rep_fs0": 8.28,
+      "df2_spd_samp_rep_fs1": 8.28,
+      "df2_spd_samp_rep_fs1_b": 8.09,
+      "df2_spd_samp_rep_fs0_b": 8.25,
+      "plain_ll": 7.23,
+      "df2_ll_s3": 8.22
+    },
+    "sample_abba": {
+      "protocol": "ABBA 0 -> 1 -> 1 -> 0 on B70_MUSE_FAST_SAMPLE, ctx=8192, kv=f16, mode=speed, S temp=0.7 top_p=0.95 seed=42, n=256 tokens per job, B70_MUSE_FAST_LOAD=1, B70_PROF=1",
+      "df2_spd_samp_m16": {
+        "env_extra": {"B70_MUSE_WIDE_TREE": "0"},
+        "fs0": {"mean_D": 120.2297, "sample_ms": 0.8818, "pick_ms": 0.0632, "dec_attn_ms": 1.1457, "D": {"code": 96.242, "math": 205.046, "prose": 59.401}},
+        "fs1": {"mean_D": 122.1762, "sample_ms": 0.2038, "pick_ms": 0.003, "dec_attn_ms": 1.156, "D": {"code": 97.922, "math": 208.3735, "prose": 60.233}},
+        "decode_tok_s_ratio_1_over_0": {"code": 1.0175, "math": 1.0162, "prose": 1.014, "overall": 1.0162},
+        "sample_ms_speedup_0_over_1": {"code": 4.3383, "math": 4.6947, "prose": 3.9954, "overall": 4.3268},
+        "pick_ms_speedup_0_over_1": {"code": 20.6667, "math": 21.3333, "prose": 21.1667, "overall": 21.0667},
+        "bit_identical_shas": true,
+        "sha12": {"code": "7c026adc1e71", "math": "e8883371362b", "prose": "6fa3748b51d7"}
+      },
+      "df2_spd_wide_samp_115": {
+        "env_extra": {"B70_MUSE_WIDE_TREE": "1", "B70_MUSE_WIDE_SAMPLED": "1", "B70_MUSE_WIDE_ADAPT": "1", "B70_MUSE_WIDE_ADAPT_RATIO": "1.15"},
+        "fs0": {"mean_D": 120.4673, "sample_ms": 1.0608, "pick_ms": 0.1147, "dec_attn_ms": 1.1953, "D": {"code": 104.9545, "math": 193.7695, "prose": 62.678}},
+        "fs1": {"mean_D": 122.4247, "sample_ms": 0.28, "pick_ms": 0.003, "dec_attn_ms": 1.2097, "D": {"code": 106.894, "math": 196.7655, "prose": 63.6145}},
+        "decode_tok_s_ratio_1_over_0": {"code": 1.0185, "math": 1.0155, "prose": 1.0149, "overall": 1.0162},
+        "sample_ms_speedup_0_over_1": {"code": 3.7944, "math": 3.9776, "prose": 3.6076, "overall": 3.7886},
+        "pick_ms_speedup_0_over_1": {"code": 39.3333, "math": 39.0, "prose": 36.3333, "overall": 38.2333},
+        "bit_identical_shas": true,
+        "sha12": {"code": "dcd8c51356f9", "math": "07ad700b8356", "prose": "a758cb872c02"}
+      },
+      "plain_spd_samp_m1": {
+        "env_extra": {"B70_MUSE_WIDE_TREE": "0", "draft": false},
+        "fs0": {"mean_D": 22.5535, "sample_ms": 0.7478, "pick_ms": 0.0102, "dec_attn_ms": 0.8578, "D": {"code": 22.541, "math": 22.553, "prose": 22.5665}},
+        "fs1": {"mean_D": 22.8927, "sample_ms": 0.105, "pick_ms": 0.003, "dec_attn_ms": 0.8618, "D": {"code": 22.8815, "math": 22.896, "prose": 22.9005}},
+        "decode_tok_s_ratio_1_over_0": {"code": 1.0151, "math": 1.0152, "prose": 1.0148, "overall": 1.015},
+        "sample_ms_speedup_0_over_1": {"code": 7.0425, "math": 7.8125, "prose": 6.6106, "overall": 7.1219},
+        "pick_ms_speedup_0_over_1": {"code": 3.5, "math": 3.3333, "prose": 3.3333, "overall": 3.4},
+        "bit_identical_shas": true,
+        "sha12": {"code": "28705152fdd6", "math": "e8883371362b", "prose": "8d0ec23f5537"}
+      },
+      "df2_spd_samp_rep": {
+        "env_extra": {"B70_MUSE_WIDE_TREE": "0", "sampling": "S temp=0.7 top_p=0.95 rep=1.15 seed=42"},
+        "fs0": {"mean_D": 104.713, "sample_ms": 0.9313, "pick_ms": 0.0642, "dec_attn_ms": 1.135, "D": {"code": 106.6595, "math": 149.0195, "prose": 58.46}},
+        "fs1": {"mean_D": 106.3642, "sample_ms": 0.263, "pick_ms": 0.003, "dec_attn_ms": 1.1383, "D": {"code": 108.5325, "math": 151.216, "prose": 59.344}},
+        "decode_tok_s_ratio_1_over_0": {"code": 1.0176, "math": 1.0147, "prose": 1.0151, "overall": 1.0158},
+        "sample_ms_speedup_0_over_1": {"code": 3.5703, "math": 3.6562, "prose": 3.4059, "overall": 3.5411},
+        "pick_ms_speedup_0_over_1": {"code": 21.3333, "math": 21.5, "prose": 21.3333, "overall": 21.4},
+        "bit_identical_shas": true,
+        "sha12": {"code": "d57ef8c148a1", "math": "5a9829944079", "prose": "3228516ee778"}
+      },
+      "all_groups_bit_identical": true
+    },
+    "regression": {
+      "plain_ll_sha_pass": "5/5",
+      "plain_ll_ok": true,
+      "plain_ll_load_s": 7.23,
+      "plain_ll_jobs": {
+        "code": {"P": 566.9, "prefill_ms": 331.6, "D": 22.421, "n": 256, "sha12": "dfddca5525e4"},
+        "math": {"P": 679.6, "prefill_ms": 300.2, "D": 22.431, "n": 256, "sha12": "6b8fa94bc693"},
+        "prose": {"P": 633.8, "prefill_ms": 284.0, "D": 22.436, "n": 256, "sha12": "2876ef1b54c0"},
+        "P2048_prose": {"P": 798.7, "prefill_ms": 2564.3, "D": 28.502, "n": 4, "sha12": "72bbf20b2ce6"},
+        "P4096_prose": {"P": 782.0, "prefill_ms": 5237.6, "D": 21.03, "n": 1, "sha12": "e3e04cea2f5e"}
+      },
+      "df2_ll_s3_sha_pass": "3/3",
+      "df2_ll_s3_ok": true,
+      "df2_ll_s3_load_s": 8.22,
+      "df2_ll_s3_jobs": {
+        "code": {"P": 559.4, "prefill_ms": 336.1, "D": 51.662, "n": 256, "sha12": "dfddca5525e4"},
+        "math": {"P": 655.0, "prefill_ms": 311.4, "D": 61.315, "n": 256, "sha12": "6b8fa94bc693"},
+        "prose": {"P": 600.2, "prefill_ms": 299.9, "D": 40.504, "n": 256, "sha12": "2876ef1b54c0"}
+      }
+    },
+    "safety": {
+      "ok": true,
+      "shas": {
+        "mode0_a": "14e42e803951",
+        "mode1": "14e42e803951",
+        "mode0_b": "14e42e803951",
+        "mode2": "14e42e803951",
+        "mode0_c": "14e42e803951",
+        "code64": "874876ba89b7"
+      },
+      "cli_391": true,
+      "cli_returncode": 0,
+      "cli_17x23_ok": true,
+      "new_gpu_faults": 0
+    }
+  },
+  "receipts_only_task_hygiene": {
+    "files_written": [
+      "results/muse-glimmer-1x-wave2v.json",
+      "results/muse-glimmer-1x-wave2v.md",
+      "CURRENT.md (prepended Wave-2V entry only; Wave-32 and Wave-2U entries untouched)"
+    ],
+    "source_or_test_files_edited": false,
+    "git_commit_or_push_run": false,
+    "resident_server_left_running": false
+  }
+}
