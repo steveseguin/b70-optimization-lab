@@ -1,0 +1,83 @@
+{
+  "wave": "2J",
+  "title": "Dirty-L2 root cause solved + STREAM_L2 split (_HEAD/_GU/_DOWN/_SPLIT) + Q5_K down p32 WK=3 past-L2 (568.7 GB/s) + Q5_K split past-L2 + Q8_0_P qkv WK=1 & wo WN=2 prefetch (wall 47.402 ms/step ATH, P2048 2,092.6 ATH, periodic Codex xhigh W2H-2J sweep)",
+  "date": "2026-12-25",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 Xe2 cores, 32 GiB VRAM)",
+  "tu_scope": "muse_tu.o ONLY",
+  "binary_sha256": "545f2d0ea4ee7c4e70e2e4d44b5cd1da4118997a55401d041cb1f6c106fc0253",
+  "baseline_sha256": "3c1d604dfabcbaa0857bdc81f12d9d77b619a0682271550c8f1f5edf3bb7cffa",
+  "zeinfo": {
+    "images": 63,
+    "kernels": 5720,
+    "spills": 19,
+    "private_kernels": 19,
+    "thread_buffer_kernels": 44,
+    "new_or_changed": [],
+    "raw_muse_audit": {"kernels": 612, "bad": 0}
+  },
+  "defaults": {
+    "B70_MUSE_KQ_STREAM_L2": 1,
+    "B70_MUSE_KQ_STREAM_L2_HEAD": 1,
+    "B70_MUSE_KQ_STREAM_L2_GU": 1,
+    "B70_MUSE_KQ_STREAM_L2_DOWN": 1,
+    "B70_MUSE_KQ_STREAM_L2_SPLIT": 1,
+    "B70_MUSE_Q8P_QKV_KS1": 1,
+    "B70_MUSE_Q8P_WO_AHEAD": 1
+  },
+  "standalone_final2": {
+    "checks": 2347,
+    "failures": 0,
+    "audit": {"kernels": 512, "bad": 0},
+    "new_gpu_faults": 0,
+    "syn_bmg": "rc=0 errors=0 warnings=0",
+    "syn_lpg": "rc=0 errors=0 (4 pre-existing xe2_ops.hpp:2682 warnings)",
+    "root_cause": "Q5_K gate_up(kPastL2) did not stall down via a cache-hint transition; it deferred dirty L2 write-backs (~3.5 us/MiB) from gate_up to down, still winning net sum across dirty 1-4M L2 lines.",
+    "cold_dram_us": {
+      "Q5_K_down_p32": {"WK4_SC": 167.01, "WK3_pastL2": 160.68, "ratio": 1.039, "gbs": 568.7},
+      "Q5_K_gate": {"WK4_SC": 38.52, "WK4_pastL2": 36.61, "ratio": 1.052, "gbs": 511.9},
+      "Q5_K_qkv": {"WK4_SC": 42.99, "WK4_pastL2": 40.74, "ratio": 1.055, "gbs": 517.6},
+      "Q5_K_wo": {"WK4_SC": 39.08, "WK4_pastL2": 38.80, "ratio": 1.007, "gbs": 483.0},
+      "Q6_K_wo": {"WK4": 46.81, "WK3": 46.29, "ratio": 1.011, "gbs": 483.1},
+      "Q8_0_P_qkv": {"WK4": 65.85, "WK1": 63.32, "ratio": 1.040, "gbs": 514.7},
+      "Q8_0_P_wo": {"WK1": 57.71, "WK1_WN2_prefetch": 56.46, "ratio": 1.022, "gbs": 513.1},
+      "CHAIN_Q8_qkv_Q5_gate_Q6_wo": {"before": 155.11, "after": 150.97, "ratio": 1.0275},
+      "CHAIN_Q8_qkv_Q6_wo": {"before": 116.58, "after": 113.12, "ratio": 1.0306},
+      "CHAIN_Q5_qkv_gate_Q6_wo": {"before": 146.79, "after": 143.58, "ratio": 1.0224},
+      "CHAIN_Q5_wo_Q8_qkv": {"before": 107.49, "after": 106.64, "ratio": 1.0080},
+      "CHAIN_Q8_wo_Q8_qkv": {"before": 127.85, "after": 123.36, "ratio": 1.0364},
+      "LAYER_Q5_Q5_dirty_1M": {"before": 568.06, "after": 559.15, "ratio": 1.0159},
+      "LAYER_Q5_Q5_dirty_2M": {"before": 570.85, "after": 558.00, "ratio": 1.0230},
+      "LAYER_Q5_Q5_dirty_4M": {"before": 576.25, "after": 563.00, "ratio": 1.0235}
+    }
+  },
+  "audits_cumulative_w2h_2i_2j": {
+    "carbon_pro_1122e157": {"verdict": "FIX-FIRST", "p0": 0, "p1": 0, "p2": 1, "p3": 6},
+    "codex_astra_6_3_xhigh": {"verdict": "FIX-FIRST", "p0": 0, "p1": 2, "p2": 4, "note": "Zero bugs on live Muse 1.5; folded per-matrix n0..n3 % 32 == 0 in wo_ahead, picks overlap validation in head_argmax_ok, size_t group-ID division & INT_MAX check in launch_compact_muse_kv_path_hybrid, sweep prefetch i+64<=Q::WORDS, Q8SplitKernel slm_init<SLM> gated by WK>1, plus [48,48] multi-matrix & overlap regression tests."}
+  },
+  "live_card0": {
+    "model": "unsloth/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+    "draft": "unsloth/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+    "ctx": 8192,
+    "kv": "f16",
+    "effort": "low",
+    "gen": 256,
+    "total_new_gpu_faults": 0,
+    "plain_ll": {"mean_tok_s": 25.248, "code": 25.257, "math": 25.249, "prose": 25.238, "P2048": 464.2, "P4096": 451.0, "vram_gib": 20.81, "shas_ok": true},
+    "df2_ll_spec3": {"mean_tok_s": 49.698, "code": 49.663, "math": 59.834, "prose": 39.597, "vram_gib": 22.63, "shas_ok": true},
+    "df2_bal": {"mean_tok_s": 98.744, "code": 97.337, "math": 138.293, "prose": 60.603, "P2048": 2071.2, "P4096": 2010.7, "vram_gib": 22.63},
+    "df2_spd": {"mean_tok_s": 120.421, "code": 103.864, "math": 189.529, "prose": 67.870, "P2048": 2092.6, "P4096": 2019.6, "vram_gib": 22.63, "note": "Speculative trajectory shifted due to WK FP32 sum order (math hit golden SHA 6b8fa94bc693); wall/step hit new ATH 47.402 ms."},
+    "prof_df2_spd_math": {
+      "prof_w2j_on": {"tok_s": 173.068, "sha": "6b8fa94bc693", "steps": 29, "tok_per_step": 8.79, "wall_ms": 47.402, "gpu_busy_pct": 98.8, "launches": 522.0, "gate_up_ms": 17.777, "gate_up_gbs": 558.4, "down_ms": 10.829, "down_gbs": 515.9, "qkv_gate_ms": 5.760, "qkv_gate_gbs": 467.1, "df2_draft_ms": 5.420, "wo_ms": 2.586, "head_ms": 1.774, "df2_head_ms": 1.740, "post_norm_add_ms": 0.698},
+      "prof_w2j_gu_off": {"tok_s": 172.689, "sha": "6b8fa94bc693", "steps": 29, "tok_per_step": 8.79, "wall_ms": 47.509, "gate_up_ms": 18.139, "down_ms": 10.579, "qkv_gate_ms": 5.740, "df2_draft_ms": 5.420, "wo_ms": 2.597},
+      "prof_w2i_equiv": {"tok_s": 178.321, "sha": "137ea453dd44", "steps": 28, "tok_per_step": 9.11, "wall_ms": 47.668, "gate_up_ms": 17.774, "down_ms": 10.964, "qkv_gate_ms": 5.891, "df2_draft_ms": 5.423, "wo_ms": 2.581},
+      "prof_all_off": {"tok_s": 177.796, "sha": "137ea453dd44", "steps": 28, "tok_per_step": 9.11, "wall_ms": 47.814, "gate_up_ms": 18.120, "down_ms": 10.675, "qkv_gate_ms": 5.852, "df2_draft_ms": 5.513, "wo_ms": 2.579}
+    },
+    "safety": {
+      "O_mode_1_0_2_0": ["14e42e803951", "14e42e803951", "14e42e803951", "14e42e803951", "14e42e803951"],
+      "mid_seq_err": "@@ERR bad_option",
+      "code64_ll_rt": "874876ba89b7",
+      "cli_17x23_391": true
+    }
+  }
+}

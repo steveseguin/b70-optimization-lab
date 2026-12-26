@@ -139,10 +139,27 @@ ESIMD_INLINE const uint32_t* tile_at(const uint32_t* w, int K, int n, int b) SYC
 // L1C: 0 streams the words through L1 and keeps them in L2. 1 keeps them in L1 too, for a kernel whose neighbour threads read the same
 // tile. 2 streams them through L1 past L2, which then keeps x and the scales (ESIMD has no "streaming" for loads in L2, only
 // uncached). The bits do not depend on it.
+//   With B70_MUSE_2J_SWEEP (test_muse_2j_down_qkv_sweep_gpu.cpp only) also 3: L1 cached, 4: L1 uncached, both past L2; + 10 S: how store_p32
+//   writes its rows, S = 1 L1 uncached, 2 through L1, 3 streaming, all into L2, and 4 past both; + 100: prefetch the next tile.
 inline constexpr int kPastL2 = 2;
 template <int N, int L1C = 0>
 ESIMD_INLINE es::simd<uint32_t, N> words(const uint32_t* p) SYCL_ESIMD_FUNCTION {
+#ifdef B70_MUSE_2J_SWEEP
+    if constexpr (L1C > 2) {
+        if constexpr (L1C >= 10) {
+            return words<N, L1C % 10>(p);
+        } else {
+            constexpr auto past = es::properties{es::cache_hint_L1<L1C == 3 ? es::cache_hint::cached : es::cache_hint::uncached>, es::cache_hint_L2<es::cache_hint::uncached>};
+            es::simd<uint32_t, N> v;
+            constexpr int S = N < 64 ? N : 64;
+            #pragma unroll
+            for (int i = 0; i < N; i += S) v.template select<S, 1>(i) = es::block_load<uint32_t, S>(p + i, past);
+            return v;
+        }
+    } else
+#else
     static_assert(L1C >= 0 && L1C <= 2);
+#endif
     if constexpr (L1C == 0) {
         return dp::load_stream_cached<uint32_t, N>(p);
     } else {
@@ -775,6 +792,14 @@ struct SplitKernel : Props {
                 es::simd<int8_t, 32> z;
                 z.template select<16, 1>(0) = lo.template select<16, 1>(j * 16);
                 z.template select<16, 1>(16) = hi.template select<16, 1>(j * 16);
+#ifdef B70_MUSE_2J_SWEEP
+                constexpr int S = L1C / 10 % 10;
+                if constexpr (S != 0) {
+                    using enum es::cache_hint;
+                    es::block_store<int8_t, 32>(x + size_t(H * 16 + row) * p.N + p.n, z,
+                        es::properties{es::alignment<32>, es::cache_hint_L1<S == 2 ? write_through : S == 3 ? streaming : uncached>, es::cache_hint_L2<S == 4 ? uncached : write_back>});
+                } else
+#endif
                 es::block_store<int8_t, 32>(x + size_t(H * 16 + row) * p.N + p.n, z, es::properties{es::alignment<32>});
             }
         }
@@ -818,6 +843,16 @@ struct SplitKernel : Props {
             if (rows > 0) {
                 #pragma unroll 1
                 for (int b = tk; b < a.K / 256; b += WK) {
+#ifdef B70_MUSE_2J_SWEEP
+                    if constexpr (L1C >= 100) {
+                        if (b + WK < a.K / 256) {
+                            const uint32_t* const next = tile_at<Q>(w, a.K, n, b + WK);
+                            #pragma unroll
+                            for (int i = 0; i + 64 <= Q::WORDS; i += 64)
+                                es::prefetch<uint32_t, 64>(next + i, es::properties{es::cache_hint_L1<es::cache_hint::streaming>, es::cache_hint_L2<es::cache_hint::cached>});
+                        }
+                    }
+#endif
                     if constexpr (P32_IN) {
                         Q::template tile<L1C>(tile_at<Q>(w, a.K, n, b), [&](int i, const es::simd<int8_t, 512>& v, const es::simd<float, 16>& d) SYCL_ESIMD_FUNCTION {
                             #pragma unroll
@@ -1247,6 +1282,31 @@ inline void submit(sycl::queue& q, const Args& a, int width) {
 
 inline bool int8_shape_ok(int M, int K) noexcept { return M >= 2 && M <= kMaxRows && K >= 256 && K % 256 == 0 && K <= kMaxK; }
 
+// Weights of Q5_K past L2 (kPastL2), up to 16 rows. The first launch that fills L2 after others have written pays for the write-backs, about
+// 3.5 us per MiB: a cached gate / up does, and one past L2 leaves them to `down`. So a sum over a whole layer decides, not the launch alone
+// (test_muse_2j_down_qkv_sweep_gpu.cpp, stages layer, chain and dirty; M = 16, cold DRAM). B70_MUSE_KQ_STREAM_L2_x = 1 (default) | 0:
+//   HEAD    the head, with and without its pick
+//   GU      gate / up that leaves its rows to `down`
+//   DOWN    `down` on those rows, with three threads that split K instead of four: 26 tiles each. 166.5 -> 161.0 us. Another WK adds up in
+//           another order: relL2 1e-7, not the same bits. Three without the hint take 180 us
+//   SPLIT   Q, K, V, the attention gate and `wo`: gate 38.2 -> 36.5 us, Q, K, V 42.4 -> 40.5 us, `wo` 38.3 -> 37.2 us
+// B70_MUSE_KQ_STREAM_L2 = 0 turns every one off, whatever they say. Q6_K, whose tiles are only 32-byte aligned, takes 2.4 to 2.8 times as
+// long past L2, and the 2D loads of Q8_0_P 3.5 to 4.4 times.
+inline constexpr bool past_l2(uint32_t type, int M, bool wish) noexcept { return wish && type == GGML_Q5_K && M <= 16; }
+struct StreamL2 {
+    bool head, gate_up, down, split;
+};
+inline constexpr StreamL2 kStreamL2{true, true, true, true};
+inline StreamL2 parse_stream_l2() {
+    if (!env_flag("B70_MUSE_KQ_STREAM_L2", true)) return {};
+    return {env_flag("B70_MUSE_KQ_STREAM_L2_HEAD", kStreamL2.head), env_flag("B70_MUSE_KQ_STREAM_L2_GU", kStreamL2.gate_up),
+            env_flag("B70_MUSE_KQ_STREAM_L2_DOWN", kStreamL2.down), env_flag("B70_MUSE_KQ_STREAM_L2_SPLIT", kStreamL2.split)};
+}
+inline const StreamL2& stream_l2_env() {
+    static const StreamL2 on = parse_stream_l2();
+    return on;
+}
+
 // Threads that split the K of 16 columns up to 16 rows. Four keep Q5_K busy. Q6_K waits for the memory more, and takes three where
 // four would not share the 256-K tiles evenly: `down` (78 tiles) and Q, K, V, gate (26), but not `wo` (16).
 template <class Q> inline constexpr int kUnevenKs = Q::TYPE == GGML_Q6_K ? 3 : 4;
@@ -1257,7 +1317,7 @@ inline constexpr int split_ks(int K) noexcept { return K / 256 % 4 ? kUnevenKs<Q
 // (test_muse_2g_m32_p32_gpu.cpp, sweep), three runs within 1%: four, but three where they are listed. norm: the matrices on the norm
 // (K = 6656), wide ones with the attention gate among them.
 //             norm, 4096   norm, 8192   wo (K = 4096)   down (K = 19968)
-//   Q5_K          4 / 4        3 / 4        4 / 4            4 / 4         up to 16 / 32 rows
+//   Q5_K          4 / 4        3 / 4        4 / 4            4 / 4         up to 16 / 32 rows. `down` past L2: 3
 //   Q6_K          4 / 4        3 / 3        3 / 4            3 / 3
 inline constexpr bool wide_norm(int width, int K) noexcept { return K > 4096 && K <= 8192 && width > 6144; }
 template <class Q, int MT>
@@ -1268,10 +1328,12 @@ inline constexpr bool three_ks(int width, int K) noexcept {
 template <class Q>
 inline void project_p32(sycl::queue& q, const Args& a, int width) {
     const auto go = [&]<int MT>() {
-        if (width >= 65536) return submit<SplitKernel<Q, 1, 1, 1, false, false, true, false, MT>>(q, a, width);   // the head
+        if (width >= 65536) return submit<SplitKernel<Q, 1, 1, 1, false, 0, true, false, MT>>(q, a, width);   // the head
+        if constexpr (Q::TYPE == GGML_Q5_K && MT == 2)
+            if (a.K > 8192 && past_l2(Q::TYPE, a.M, stream_l2_env().down)) return submit<SplitKernel<Q, 3, 1, 1, false, kPastL2, true>>(q, a, width);
         if constexpr (Q::TYPE == GGML_Q6_K || MT == 2)
-            if (three_ks<Q, MT>(width, a.K)) return submit<SplitKernel<Q, 3, 1, 1, false, false, true, false, MT>>(q, a, width);
-        submit<SplitKernel<Q, 4, 1, 1, false, false, true, false, MT>>(q, a, width);
+            if (three_ks<Q, MT>(width, a.K)) return submit<SplitKernel<Q, 3, 1, 1, false, 0, true, false, MT>>(q, a, width);
+        submit<SplitKernel<Q, 4, 1, 1, false, 0, true, false, MT>>(q, a, width);
     };
     if (a.M <= 16) go.template operator()<2>();
     else go.template operator()<4>();
@@ -1293,19 +1355,10 @@ inline int head_wn_env() {
     static const int wish = parse_head_wn(std::getenv("B70_MUSE_KQ_HEAD_WN"));
     return wish;
 }
-// B70_MUSE_KQ_STREAM_L2 = 1 (default) | 0: the weights of the head and of gate / up go past L2 (kPastL2), up to 16 rows of Q5_K with a scale
-// per 256 K. The same bits. Cold DRAM (test_muse_2i_hints_head_embed_gpu.cpp, M = 16): head 1821 -> 1736 us, gate / up 340.5 -> 326.0 us.
-// Everything else keeps L2: Q6_K `down` and `wo`, whose tiles are only 32-byte aligned, take 2.4 to 2.7 times as long past it, and
-// the 2D loads of Q8_0_P 3.5 to 4.4 times.
-inline constexpr bool past_l2(uint32_t type, int M, bool wish) noexcept { return wish && type == GGML_Q5_K && M <= 16; }
-inline bool stream_l2_env() {
-    static const bool on = env_flag("B70_MUSE_KQ_STREAM_L2", true);
-    return on;
-}
 template <class Q, int WN>
 inline void submit_head(sycl::queue& q, const Args& a, int width) {
     if constexpr (Q::TYPE == GGML_Q5_K && WN == kHeadWn)
-        if (past_l2(Q::TYPE, a.M, stream_l2_env())) return submit<SplitKernel<Q, 1, 1, WN, false, kPastL2>>(q, a, width);
+        if (past_l2(Q::TYPE, a.M, stream_l2_env().head)) return submit<SplitKernel<Q, 1, 1, WN, false, kPastL2>>(q, a, width);
     if (a.M <= 16) submit<SplitKernel<Q, 1, 1, WN, false>>(q, a, width);
     else submit<SplitKernel<Q, 1, 2, WN, false>>(q, a, width);
 }
@@ -1370,10 +1423,10 @@ inline bool int8_p32_ok(const Mats& mats, const void* rows, size_t cap, int K, i
         if (p32_in) {
             if (!gate_up) return project_p32<Q>(q, a, width);
             if (p32_cap) {
-                if (M <= 16) submit<SplitKernel<Q, 1, 1, 2, true, false, true, true, 2>>(q, a, width);
-                else submit<SplitKernel<Q, 1, 1, 2, true, false, true, true, 4>>(q, a, width);
-            } else if (M <= 16) submit<SplitKernel<Q, 1, 1, 1, true, false, true, false, 2>>(q, a, width);
-            else submit<SplitKernel<Q, 1, 1, 1, true, false, true, false, 4>>(q, a, width);
+                if (M <= 16) submit<SplitKernel<Q, 1, 1, 2, true, 0, true, true, 2>>(q, a, width);
+                else submit<SplitKernel<Q, 1, 1, 2, true, 0, true, true, 4>>(q, a, width);
+            } else if (M <= 16) submit<SplitKernel<Q, 1, 1, 1, true, 0, true, false, 2>>(q, a, width);
+            else submit<SplitKernel<Q, 1, 1, 1, true, 0, true, false, 4>>(q, a, width);
             return;
         }
         const auto split = [&]<int WK, bool GU>() {
@@ -1383,7 +1436,7 @@ inline bool int8_p32_ok(const Mats& mats, const void* rows, size_t cap, int K, i
         if (gate_up) {
             if (p32_cap) {   // up to 16 rows
                 if constexpr (Q::TYPE == GGML_Q5_K)
-                    if (past_l2(Q::TYPE, M, stream_l2_env())) return submit<SplitKernel<Q, 1, 1, 2, true, kPastL2, false, true>>(q, a, width);
+                    if (past_l2(Q::TYPE, M, stream_l2_env().gate_up)) return submit<SplitKernel<Q, 1, 1, 2, true, kPastL2, false, true>>(q, a, width);
                 submit<SplitKernel<Q, 1, 1, 2, true, 0, false, true>>(q, a, width);
             }
             else if (M <= 16) submit<SplitKernel<Q, 1, 1, 1, true>>(q, a, width);
@@ -1400,7 +1453,11 @@ inline bool int8_p32_ok(const Mats& mats, const void* rows, size_t cap, int K, i
                     else submit_head<Q, 1>(q, a, width);
                 }
                 else if (M <= 16 && split_ks<Q>(K) != 4) submit<SplitKernel<Q, kUnevenKs<Q>, 1, 1, false>>(q, a, width);
-                else split.template operator()<4, false>();
+                else {
+                    if constexpr (Q::TYPE == GGML_Q5_K)
+                        if (K <= 8192 && past_l2(Q::TYPE, M, stream_l2_env().split)) return submit<SplitKernel<Q, 4, 1, 1, false, kPastL2>>(q, a, width);
+                    split.template operator()<4, false>();
+                }
             } else if (M <= 128) submit<TeamKernel<Q, 4, 2, false>>(q, a, width);
             else if (M <= 256) submit<TeamKernel<Q, 8, 2, false>>(q, a, width);
             else submit<TeamKernel<Q, 16, 2, false>>(q, a, width);
@@ -1415,10 +1472,14 @@ inline bool int8_p32_ok(const Mats& mats, const void* rows, size_t cap, int K, i
 inline constexpr int kArgmaxWn = 4;
 inline bool head_argmax_ok(const Mats& m, const float* x, const void* scratch, size_t cap, int K, int M, bool same, float softcap,
                            float pre_scale, const int32_t* picks) noexcept {
-    return M >= 2 && M <= kSplitRows && m.count == 1 && m.n[0] >= 65536 && m.n[0] % (16 * kArgmaxWn) == 0 && picks &&
-           softcap >= 1e-3f && softcap < 1e6f && pre_scale > 0.0f && pre_scale < 1e6f &&
-           pre_scale != 1.0f &&   // gemma4_softcap_value divides there
-           int8_ok(m, x, scratch, cap, K, M, false, same) && head_part_floats(m.n[0], M) <= size_t(M) * size_t(m.n[0]);
+    if (M < 2 || M > kSplitRows || m.count != 1 || m.n[0] < 65536 || m.n[0] % (16 * kArgmaxWn) != 0 || !picks ||
+        !(softcap >= 1e-3f && softcap < 1e6f) || !(pre_scale > 0.0f && pre_scale < 1e6f) ||
+        pre_scale == 1.0f ||   // gemma4_softcap_value divides there
+        !int8_ok(m, x, scratch, cap, K, M, false, same) || head_part_floats(m.n[0], M) > size_t(M) * size_t(m.n[0]))
+        return false;
+    const Span out{picks, size_t(M) * sizeof(int32_t)};
+    const Span room{scratch, scratch_bytes(M, K)};
+    return spans_ok({out, {m.y[0], row_floats(M, m.n[0])}, room, {m.w[0], weight_bytes(m.type, m.n[0], K)}}, 2);
 }
 template <class Kr>
 inline void submit_head_argmax(sycl::queue& q, const Args& a, int width, float softcap, float pre_scale) {
@@ -1446,7 +1507,7 @@ inline void launch_head_argmax_fold(sycl::queue& q, const float* parts, int widt
     with_format(mats.type, [&](auto fmt) {
         using Q = decltype(fmt);
         if constexpr (Q::TYPE == GGML_Q5_K)
-            if (past_l2(Q::TYPE, M, stream_l2_env()))
+            if (past_l2(Q::TYPE, M, stream_l2_env().head))
                 return submit_head_argmax<HeadArgmaxSplitKernel<Q, 1, kArgmaxWn, kPastL2>>(q, a, mats.n[0], softcap, pre_scale);
         if (M <= 16) submit_head_argmax<HeadArgmaxSplitKernel<Q, 1, kArgmaxWn>>(q, a, mats.n[0], softcap, pre_scale);
         else submit_head_argmax<HeadArgmaxSplitKernel<Q, 2, kArgmaxWn>>(q, a, mats.n[0], softcap, pre_scale);

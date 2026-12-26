@@ -637,7 +637,7 @@ struct CompactMuseKvPathHybridKernel {
             sycl::ext::intel::experimental::grf_size<128>};
     }
     void operator()(sycl::nd_item<1> it) const {
-        const bool q8 = descs[int(it.get_group(0)) / kv_heads].k_q8 != nullptr;
+        const bool q8 = descs[size_t(it.get_group(0)) / size_t(kv_heads)].k_q8 != nullptr;
         if (q8) CompactMuseKvPathKernel<true>{descs, kv_heads, pos, ring_pos, cap, count, path}(it);
         else CompactMuseKvPathKernel<false>{descs, kv_heads, pos, ring_pos, cap, count, path}(it);
     }
@@ -648,7 +648,8 @@ inline void launch_compact_muse_kv_path_hybrid(sycl::queue& q, const MuseLayerKv
     if (!q.is_in_order() || !descs || n_layers < 1 || kv_heads < 1 || pos < 0)
         throw std::invalid_argument("Muse: invalid arguments to hybrid KV compaction");
     const size_t n_lh = size_t(n_layers);
-    if (size_t(kv_heads) > std::numeric_limits<size_t>::max() / 16u / n_lh)
+    if (size_t(kv_heads) > std::numeric_limits<size_t>::max() / 16u / n_lh ||
+        size_t(kv_heads) > size_t(std::numeric_limits<int>::max()) / n_lh)
         throw std::overflow_error("Muse: hybrid KV compaction grid overflow");
     const auto path = tree_path_rows(path_rows, count);
     if (cap && (cap < count || ring_pos < 0 || size_t(ring_pos) + size_t(path.at(count - 1)) >= 2 * size_t(cap)))

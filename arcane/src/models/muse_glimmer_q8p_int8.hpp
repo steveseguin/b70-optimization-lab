@@ -243,22 +243,24 @@ struct SimtQ80PKpar : Props {
 // GEMM on the rounded rows of kq::launch_quant, with the sums of kq::SplitKernel and kq::TeamKernel
 // ---------------------------------------------------------------------------------------------------------------------
 // Few rows. A work-group owns 8 MT WM rows of 16 columns; WK threads take every WK-th 256 K of them and add up through SLM. The
-// bits of a row do not depend on M or WM. P32: rows of kq::p32_scratch_bytes, as in kq::SplitKernel.
-template <int WK, int WM, Hint H = Hint::none, bool P32 = false, int MT = 2>
+// bits of a row do not depend on M, WM or WN. P32: rows of kq::p32_scratch_bytes, as in kq::SplitKernel. WN: neighbouring tiles of 16
+// columns in a work-group. AHEAD: a thread prefetches the 256 K after the ones it is at.
+template <int WK, int WM, Hint H = Hint::none, bool P32 = false, int MT = 2, int WN = 1, bool AHEAD = false>
 struct Q8SplitKernel : Props {
-    static constexpr int WG = WK * WM, TROWS = 8 * MT, ROWS = TROWS * WM, COLS = 16, kLocal = WG;
+    static constexpr int WS = WM * WN, WG = WK * WS, TROWS = 8 * MT, ROWS = TROWS * WM, COLS = 16 * WN, kLocal = WG;
     static constexpr uint32_t PART = MT * 512u, SLM = WK > 1 ? uint32_t(WG) * PART : 64u;
-    static_assert((WK == 1 || WK == 2 || WK == 3 || WK == 4 || WK == 6 || WK == 8) && WG <= 64 && SLM <= 64 * 1024 && (!P32 || WM == 1) &&
+    static_assert(WM >= 1 && WN >= 1 && (WK == 1 || WK == 2 || WK == 3 || WK == 4 || WK == 6 || WK == 8) && WG <= 64 && SLM <= 64 * 1024 && (!P32 || WM == 1) &&
                   (MT == 2 || (MT == 4 && P32 && WM == 1)));
     Args a;
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-        es::slm_init<SLM>();
+        if constexpr (WK > 1) es::slm_init<SLM>();
         constexpr auto al = es::properties{es::alignment<64>};
-        const int id = int(it.get_local_id(1)), tk = id / WM, part = id % WM, M = a.M;
-        const int m0 = int(it.get_group(0)) * ROWS + part * TROWS;
+        const int id = int(it.get_local_id(1)), tk = id / WS, part = id % WS, M = a.M;
+        const int m0 = int(it.get_group(0)) * ROWS + part / WN * TROWS;
         const Plane p = kq::plane(a, int(it.get_group(1)) * COLS);
-        const Tiles tl = tiles(p, a.K, p.n);
+        const int n = p.n + part % WN * 16;
+        const Tiles tl = tiles(p, a.K, n);
         const int rows = M - m0 < TROWS ? M - m0 : TROWS;
         const unsigned width = unsigned(a.K) - 1u, height = unsigned(M) - 1u;
         const es::simd<int32_t, 128> bias = kBias;
@@ -269,6 +271,14 @@ struct Q8SplitKernel : Props {
         if (rows > 0) {
             #pragma unroll 1
             for (int b = tk; b < a.K / 256; b += WK) {
+                if constexpr (AHEAD) {
+                    if (b + WK < a.K / 256) {
+                        constexpr auto keep = esx::cache_hint::cached;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) esx::lsc_prefetch_2d<uint32_t, 16, 16, 1, keep, keep>(tl.w, tl.ww, tl.nh, tl.ww, (b + WK) * 64 + i * 16, tl.n);
+                        esx::lsc_prefetch_2d<uint32_t, 4, 16, 1, keep, keep>(tl.d, tl.dw, tl.nh, tl.dw, (b + WK) * 4, tl.n);
+                    }
+                }
                 es::simd<uint32_t, 64> dv = scales<4, H>(tl, b * 8);
                 if constexpr (P32) {
                     #pragma unroll
@@ -311,7 +321,7 @@ struct Q8SplitKernel : Props {
         if constexpr (WK == 1) {
             if (rows <= 0) return;
             #pragma unroll
-            for (int i = 0; i < MT; ++i) i8fast::store_rows(p.y, p.N, M, m0 + i * 8, p.n, acc[i]);
+            for (int i = 0; i < MT; ++i) i8fast::store_rows(p.y, p.N, M, m0 + i * 8, n, acc[i]);
         } else {
             #pragma unroll
             for (int i = 0; i < MT; ++i) {
@@ -324,8 +334,8 @@ struct Q8SplitKernel : Props {
             for (int row = tk; row < rows; row += WK) {
                 es::simd<float, 16> v = es::slm_block_load<float, 16>(uint32_t(part) * PART + uint32_t(row) * 64u, al);
                 #pragma unroll
-                for (int k = 1; k < WK; ++k) v += es::slm_block_load<float, 16>(uint32_t(k * WM + part) * PART + uint32_t(row) * 64u, al);
-                es::block_store<float, 16>(p.y + size_t(m0 + row) * p.N + p.n, v, al);
+                for (int k = 1; k < WK; ++k) v += es::slm_block_load<float, 16>(uint32_t(k * WS + part) * PART + uint32_t(row) * 64u, al);
+                es::block_store<float, 16>(p.y + size_t(m0 + row) * p.N + n, v, al);
             }
         }
     }
@@ -375,7 +385,7 @@ struct MixedSplitKernel : Props {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) add(i, codes(tl, b * 8 + i), scale_of<64>(dv, i));
             } else {
-                Q::template tile<false>(kq::tile_at<Q>(p.w, a.K, p.n, b), add);
+                Q::template tile<0>(kq::tile_at<Q>(p.w, a.K, p.n, b), add);
             }
             kq::close_block<MT>(acc, t, dsum, s);
         }
@@ -621,7 +631,28 @@ inline void project_p32(sycl::queue& q, const Args& a, int width) {
 // test_muse_2h_mixed_qkv_hybrid_kv_gpu.cpp: WK=1 64.6 us / 448.6 GB/s vs WK=4 66.3 us / 437.0 GB/s, +2.6%); qkv and down take 4.
 inline constexpr int split_ks(int width, int K) noexcept { return kq::wide_norm(width, K) ? 2 : K <= 4096 ? 1 : 4; }
 
+// Up to 16 rows (test_muse_2j_down_qkv_sweep_gpu.cpp, three runs), each 1 (default) | 0:
+//   B70_MUSE_Q8P_QKV_KS1    Q, K, V without the gate take 1 thread per tile of columns, not 4: 65.8 -> 62.6 us (520 GB/s). The 26 tiles of 256 K
+//                           do not divide by 4. Another WK adds up in another order: relL2 1e-7, not the same bits
+//   B70_MUSE_Q8P_WO_AHEAD   `wo` prefetches, two threads per work-group: 58.3 -> 55.7 us (520 GB/s), the same bits. On Q, K, V a prefetch costs 25%
+struct FewRows {
+    bool qkv_ks1, wo_ahead;
+};
+inline constexpr FewRows kFewRows{true, true};
+inline FewRows parse_few_rows() {
+    return {env_flag("B70_MUSE_Q8P_QKV_KS1", kFewRows.qkv_ks1), env_flag("B70_MUSE_Q8P_WO_AHEAD", kFewRows.wo_ahead)};
+}
+inline const FewRows& few_rows_env() {
+    static const FewRows on = parse_few_rows();
+    return on;
+}
+
 inline void int8_rows(sycl::queue& q, const Args& a, int width, int force_ks = 0) {
+    if (a.M <= 16 && !force_ks) {
+        if (a.K <= 4096 && a.K >= 2048 && (a.n0 | a.n1 | a.n2 | a.n3) % 32 == 0 && few_rows_env().wo_ahead)
+            return kq::submit<Q8SplitKernel<1, 1, Hint::none, false, 2, 2, true>>(q, a, width);
+        if (a.K > 4096 && a.K <= 8192 && !kq::wide_norm(width, a.K) && few_rows_env().qkv_ks1) return kq::submit<Q8SplitKernel<1, 1>>(q, a, width);
+    }
     const auto split = [&]<int WK>() {
         if (a.M <= 16) kq::submit<Q8SplitKernel<WK, 1>>(q, a, width);
         else kq::submit<Q8SplitKernel<WK, 2>>(q, a, width);
