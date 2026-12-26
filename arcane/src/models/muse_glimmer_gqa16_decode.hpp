@@ -1138,6 +1138,130 @@ struct EsimdGqa16SplitKQ8 {
     }
 };
 
+// Wave 2P: EsimdGqa16SplitKQ8 on q8s8::tile. Splits, partitions and merge are the same. Two tiles of 16 keys that follow each other in the
+// cache make one of 32; the last one before kv_pos, or of a split, may be alone, and then no row sees the upper half.
+template <int H_WG, int GRF, int AHEAD = 1, bool WIDE = false>
+struct EsimdGqa16SplitKQ8S8 {
+    static constexpr int BQ = kXmxRows, BK = kXmxKeys, HD = 128, DT = HD / 16;
+    static_assert((H_WG == 8 || H_WG == 16) && GRF == 128 && BQ == 8 && BK * 2 == q8s8::kKeys && (AHEAD == 0 || AHEAD == 1));
+    GqaXmxQ8ArgsOf<WIDE> a;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<GRF>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        es::slm_init<H_WG * q8s8::kThreadSlm>();
+
+        const int rt = int(it.get_global_id(0)), sp = int(it.get_group(1)), qh = int(it.get_global_id(2));
+        const int m0 = rt * BQ, kvh = qh / kXmxRatio;
+        const uint32_t slm = uint32_t(it.get_local_id(2)) * q8s8::kThreadSlm;
+        if (m0 >= a.M) return;
+
+        const unsigned q_pitch = unsigned(a.n_heads * HD) * unsigned(sizeof(float)) - 1u;
+        const q8s8::Cache c{reinterpret_cast<const uint32_t*>(a.K + size_t(kvh) * HD), a.V + size_t(kvh) * HD, a.Ksc + size_t(kvh) * 4,
+                            a.Vsc + size_t(kvh) * 4, unsigned(a.n_kv_heads * HD) - 1u, uint32_t(a.n_kv_heads) * 8u, a.kv_pos + a.M - 1};
+        const int tiles = a.prefix + gqa16_tail_tiles<WIDE>(a.M), begin = sp * tiles / a.splits, end = (sp + 1) * tiles / a.splits;
+        const auto first_key = [&](int i) SYCL_ESIMD_FUNCTION { return i >= a.prefix ? a.kv_pos + (i - a.prefix) * BK : a.lo + i * BK; };
+        // Of the threads of a group, which read the same K and V, four bring them to their L1: 64 bytes of 32 keys each.
+        const auto fetch = [&](int i) SYCL_ESIMD_FUNCTION {
+            const int job = qh & (H_WG - 1);
+            if (i >= end || job > 3) return;
+            const auto* base = (job & 2) ? reinterpret_cast<const uint32_t*>(c.v) : c.k;
+            esx::lsc_prefetch_2d<uint32_t, 16, 2 * BK, 1, esx::cache_hint::cached, esx::cache_hint::cached>(
+                base, c.pitch, unsigned(c.last), c.pitch, (job & 1) * 16, first_key(i));
+        };
+        if constexpr (AHEAD > 0) fetch(begin);
+        const q8s8::QSteps q_step = q8s8::store_q(a.Q + size_t(qh) * HD, q_pitch, unsigned(a.M) - 1u, m0, slm, a.scale * kLog2e);
+
+        es::simd<int32_t, BQ> lo;       // first key of each row
+        es::simd<uint32_t, BQ> tail;    // rows of the call that it sees
+        {
+            const es::simd<uint32_t, BQ> nibble(0u, 4u);
+            uint32_t nibbles;
+            if constexpr (WIDE) nibbles = uint32_t(((rt & 2) ? a.depth_hi : a.depth) >> ((rt & 1) * 32));
+            else nibbles = uint32_t(a.depth >> (rt * 32));
+            es::simd<uint32_t, BQ> d = es::simd<uint32_t, BQ>(nibbles) >> nibble;
+            d &= 15u;
+            if constexpr (WIDE) d += (rt & 2) ? a.deep : 0u;
+            lo = es::max<int32_t>(es::simd<int32_t, BQ>(es::simd<int32_t, BQ>(d) + a.window), es::simd<int32_t, BQ>(0));
+            if constexpr (WIDE) {
+                if ((rt & 2) == 0) {
+                    es::simd<uint64_t, 2> w;
+                    w[0] = (rt & 1) ? a.see2 : a.see0;
+                    w[1] = (rt & 1) ? a.see3 : a.see1;
+                    tail = w.template bit_cast_view<uint16_t>();
+                } else {
+                    es::simd<uint64_t, 4> w;
+                    w[0] = (rt & 1) ? a.wsee4 : a.wsee0;
+                    w[1] = (rt & 1) ? a.wsee5 : a.wsee1;
+                    w[2] = (rt & 1) ? a.wsee6 : a.wsee2;
+                    w[3] = (rt & 1) ? a.wsee7 : a.wsee3;
+                    tail = w.template bit_cast_view<uint32_t>();
+                }
+            } else {
+                es::simd<uint64_t, 2> w;
+                w[0] = rt ? a.see2 : a.see0;
+                w[1] = rt ? a.see3 : a.see1;
+                tail = w.template bit_cast_view<uint16_t>();
+            }
+        }
+
+        q8s8::Run run;
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt) run.acc[dt] = 0.0f;
+        run.top = q8s8::kNone, run.sum = 0.0f;
+
+        #pragma unroll 1
+        for (int i = begin; i < end;) {
+            const bool is_tail = i >= a.prefix;
+            const bool pair = i + 1 < end && (is_tail || i + 1 < a.prefix);
+            const int k0 = first_key(i);
+            es::simd<uint32_t, BQ> see;
+            if (is_tail) see = tail >> uint32_t((i - a.prefix) * BK);
+            else see = q8s8::keys_between(es::simd<int32_t, BQ>(lo - k0), es::simd<int32_t, BQ>(a.kv_pos - k0));
+            if (!pair) see &= 0xffffu;
+            i += pair ? 2 : 1;
+            if constexpr (AHEAD > 0) fetch(i);
+            q8s8::tile(run, q_step, slm, c, see, k0);
+        }
+
+        if (a.splits == 1) q8s8::normalize(run);
+        // GqaSplitKMergeKernel drops sum==NaN partitions (NaN > 0 is false): propagate visible NaN via top=+Inf, sum=1, acc=qNaN.
+        es::simd<float, BQ> top_out = run.top * kLn2;
+        es::simd<float, BQ> sum_out = run.sum;
+        if (a.splits > 1) {
+            const es::simd_mask<BQ> bad_sum = run.sum != run.sum;
+            if (bad_sum.any()) [[unlikely]] {
+                const float qnan = std::numeric_limits<float>::quiet_NaN();
+                top_out.merge(std::numeric_limits<float>::infinity(), bad_sum);
+                sum_out.merge(1.0f, bad_sum);
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r)
+                    if (bad_sum[r])
+                        #pragma unroll
+                        for (int dt = 0; dt < DT; ++dt) run.acc[dt].template select<16, 1>(r * 16) = qnan;
+            }
+        }
+        // As the FP16 kernel. Rows from M on lie outside the surface: nothing is written.
+        const unsigned o_pitch = unsigned(a.n_heads * HD) * unsigned(sizeof(float)) * unsigned(a.splits) - 1u;
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt)
+            esx::lsc_store_2d<float, 16, BQ>(a.out + size_t(qh * a.splits + sp) * HD, o_pitch, unsigned(a.M) - 1u, o_pitch, dt * 16, m0, run.acc[dt]);
+        if (a.splits > 1) {
+            es::simd<float, BQ * 2> v;
+            v.template select<BQ, 2>(0) = top_out;
+            v.template select<BQ, 2>(1) = sum_out;
+            const unsigned pitch = unsigned(a.n_heads * 2) * unsigned(sizeof(float)) * unsigned(a.splits) - 1u;
+            esx::lsc_store_2d<float, 2, BQ>(a.ms, pitch, unsigned(a.M) - 1u, pitch, (qh * a.splits + sp) * 2, m0, v);
+        }
+    }
+};
+
 // The kernel the graph runs, by test_muse_2k_q8_kv_xmx_gpu.cpp.
 inline constexpr int kGqa16Q8Grf = 128, kGqa16Q8Ahead = 1;
 
@@ -1153,6 +1277,29 @@ inline bool submit_gqa16_xmx_q8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float* o
     }
     prof_emit(q.parallel_for(sycl::nd_range<3>({(rows + kXmxRows - 1) / kXmxRows, size_t(a.splits), heads}, {1, 1, size_t(H_WG)}),
                              EsimdGqa16SplitKQ8<H_WG, GRF, AHEAD, WIDE>{a}));
+    if (a.splits > 1) {
+        // The merge that gates and rounds knows 32 heads only.
+        if (gq.rec && a.n_heads == kXmxHeads &&
+            (gq.kq_layout ? try_gqa16_merge_gate_kq_quant(q, a.out, a.ms, a.M, a.splits, gq.gate, gq.rec, gq.cap, gq.kq_p32)
+                          : try_gqa16_merge_gate_quant(q, a.out, a.ms, a.M, a.splits, gq))) return true;
+        constexpr int kMerge = detail::kGqaSplitkNsg;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(rows * heads * 16, kMerge * 16),
+                                 detail::GqaSplitKMergeKernel<128>{a.out, a.ms, out, a.n_heads, a.splits}));
+    }
+    return false;
+}
+// The same with the kernel of Wave 2P.
+template <int H_WG, int GRF, int AHEAD = 1, bool WIDE = false>
+inline bool submit_gqa16_xmx_q8_s8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float* out, float* pre_scratch = nullptr, const GqaGateQuant& gq = {}) {
+    const size_t rows = size_t(a.M), heads = size_t(a.n_heads), parts = rows * heads * size_t(a.splits);
+    a.out = out;
+    a.ms = nullptr;
+    if (a.splits > 1) {
+        a.out = pre_scratch ? pre_scratch : detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
+        a.ms = a.out + parts * 128;
+    }
+    prof_emit(q.parallel_for(sycl::nd_range<3>({(rows + kXmxRows - 1) / kXmxRows, size_t(a.splits), heads}, {1, 1, size_t(H_WG)}),
+                             EsimdGqa16SplitKQ8S8<H_WG, GRF, AHEAD, WIDE>{a}));
     if (a.splits > 1) {
         // The merge that gates and rounds knows 32 heads only.
         if (gq.rec && a.n_heads == kXmxHeads &&
@@ -1205,10 +1352,11 @@ template <bool WIDE, class Meta>
 }
 
 // False: nothing was submitted, take try_launch_muse_gqa16<true>. Above 16 rows there is no other path. gq and merged as above.
+// use_s8_dpas: the kernel of Wave 2P, else that of Wave 2K.
 template <bool WIDE, class Meta>
 [[nodiscard]] inline bool try_launch_gqa16_xmx_q8_as(sycl::queue& q, const float* Q, const GqaQ8Cache& c, float* out, int M, int kv_pos,
                                                      int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window, const Meta* meta,
-                                                     const GqaGateQuant& gq, bool* merged) {
+                                                     const GqaGateQuant& gq, bool* merged, bool use_s8_dpas = false) {
     GqaXmxQ8ArgsOf<WIDE> a;
     if (!detail::gqa_splitk_enabled() || !q.is_in_order() ||
         !gqa16_xmx_q8_prepare<WIDE>(a, Q, c, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta))
@@ -1218,20 +1366,24 @@ template <bool WIDE, class Meta>
         scratch = detail::gqa_splitk_scratch_pool().acquire(q, size_t(M) * size_t(n_heads) * size_t(a.splits) * kGqa16RowSplitFloats);
         if (!scratch || (reinterpret_cast<uintptr_t>(scratch) & 63u) != 0) return false;
     }
-    const bool records = submit_gqa16_xmx_q8<16, kGqa16Q8Grf, kGqa16Q8Ahead, WIDE>(q, a, out, scratch, merged ? gq : GqaGateQuant{});
+    const GqaGateQuant records_to = merged ? gq : GqaGateQuant{};
+    const bool records = use_s8_dpas ? submit_gqa16_xmx_q8_s8<16, kGqa16Q8Grf, kGqa16Q8Ahead, WIDE>(q, a, out, scratch, records_to)
+                                     : submit_gqa16_xmx_q8<16, kGqa16Q8Grf, kGqa16Q8Ahead, WIDE>(q, a, out, scratch, records_to);
     if (merged) *merged = records;
     return true;
 }
 [[nodiscard]] inline bool try_launch_muse_gqa16_xmx_q8(sycl::queue& q, const float* Q, const GqaQ8Cache& c, float* out, int M, int kv_pos,
                                                        int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window,
-                                                       const TreeDeviceMeta* meta, const GqaGateQuant& gq = {}, bool* merged = nullptr) {
-    return try_launch_gqa16_xmx_q8_as<false>(q, Q, c, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged);
+                                                       const TreeDeviceMeta* meta, const GqaGateQuant& gq = {}, bool* merged = nullptr,
+                                                       bool use_s8_dpas = false) {
+    return try_launch_gqa16_xmx_q8_as<false>(q, Q, c, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged, use_s8_dpas);
 }
 // 17 .. 32 rows; meta null: linear.
 [[nodiscard]] inline bool try_launch_muse_gqa16_xmx_q8_wide(sycl::queue& q, const float* Q, const GqaQ8Cache& c, float* out, int M, int kv_pos,
                                                             int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window,
-                                                            const TreeWideMeta* meta, const GqaGateQuant& gq = {}, bool* merged = nullptr) {
-    return try_launch_gqa16_xmx_q8_as<true>(q, Q, c, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged);
+                                                            const TreeWideMeta* meta, const GqaGateQuant& gq = {}, bool* merged = nullptr,
+                                                            bool use_s8_dpas = false) {
+    return try_launch_gqa16_xmx_q8_as<true>(q, Q, c, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged, use_s8_dpas);
 }
 
 } // namespace b70::muse

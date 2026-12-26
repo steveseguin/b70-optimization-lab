@@ -1,0 +1,1201 @@
+// Muse Glimmer 1.5 on one B70, Wave-2P decoupled GPU test: Q8_0 KV with s8xs8 / s8xu8 XMX DPAS + D8-VNNI.
+// Strictly decoupled: includes ONLY the two model headers below (no muse_glimmer_graph.hpp / xe2_ops.hpp / xe2_gemv.hpp).
+//
+// Wave-2P API under test (implemented in the two headers by Wave-2P):
+//   [[nodiscard]] bool b70::muse::try_launch_fa2_128_q8_s8(sycl::queue&, const Fa2Q8Args&, int head_dim)
+//   bool b70::muse::submit_gqa16_xmx_q8_s8<H_WG, GRF, AHEAD, WIDE>(sycl::queue&, GqaXmxQ8ArgsOf<WIDE>, float* out,
+//                                                                 float* pre_scratch = nullptr, const GqaGateQuant& = {})
+//
+// Groups (default: all):
+//   refuse  host and device refusals (head_dim, out-of-order queue, misaligned pointers, bad geometry)
+//   fa2     FA2-128 Q8 S8 vs FP64 reference (dequantized Q8 KV + FP32 Q) and Wave-2K try_launch_fa2_128_q8
+//   gqa     GQA16 Split-K Q8 S8 (WIDE=false M=1,4,7,16; WIDE=true M=17,24,32) vs reference, linear and tree see-masks
+//   poison  0-ULP causal invariance: +Inf, -Inf, NaN, 60000.0f scales and extreme int8 keys beyond causal limit;
+//           every row that cannot see a poisoned key must memcmp == 0 with the clean S8 run
+//   bench   cold-DRAM ABBA (128 MiB flush before every sample, 5 rounds): median & min us, effective GB/s,
+//           speedup vs Wave-2K Q8 and ratio vs FP16
+//
+// Flags: [--no-bench] [--rounds N] [--only refuse|fa2|gqa|poison|bench].
+// Last line: GPU_MUSE_2P_Q8KV PASS checks=N failures=0 (or FAIL, exit 1).
+
+#define B70_MUSE_KQ_NO_EXACT 1
+#include "../src/models/muse_glimmer_fa2_128.hpp"
+#include "../src/models/muse_glimmer_gqa16_decode.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+namespace mu = b70::muse;
+using half = sycl::half;
+
+namespace {
+
+constexpr int kHd = 128;
+const float kScale = 1.0f / std::sqrt(float(kHd));
+constexpr double kRelCap = 2.0e-2;   // pass cap vs FP64 ref (allows int8 Q rounding); relL2 <= 5e-4 also reported per case
+constexpr size_t kFlushBytes = size_t(128) << 20;
+constexpr int kBenchLayers = 13;
+
+int checks = 0, failures = 0, skips = 0;
+
+void check(bool ok, const std::string& what) {
+    ++checks;
+    if (!ok && ++failures <= 80) std::printf("FAIL %s\n", what.c_str());
+}
+
+void skip(const std::string& what) {
+    ++skips;
+    std::printf("SKIP %s\n", what.c_str());
+}
+
+template <class F>
+void parallel(size_t n, F f) {
+    if (!n) return;
+    const size_t threads = std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 32);
+    std::vector<std::thread> pool;
+    pool.reserve(threads);
+    for (size_t t = 0; t < threads; ++t) pool.emplace_back([=] { for (size_t i = t; i < n; i += threads) f(i); });
+    for (auto& t : pool) t.join();
+}
+
+uint32_t mix(uint32_t v) {
+    v = (v ^ (v >> 16)) * 0x7feb352du;
+    v = (v ^ (v >> 15)) * 0x846ca68bu;
+    return v ^ (v >> 16);
+}
+
+float uniform01(uint32_t v) { return (float(mix(v) >> 9) + 0.5f) * 0x1p-23f; }
+
+float normal(uint32_t v) {
+    return std::sqrt(-2.0f * std::log(uniform01(v * 2u + 1u))) * std::cos(6.2831853f * uniform01(v * 2u + 0x40000000u));
+}
+
+template <class T>
+struct Buffer {
+    sycl::queue& q;
+    T* p;
+    size_t n;
+    Buffer(sycl::queue& q, size_t n) : q(q), p(sycl::aligned_alloc_device<T>(64, std::max<size_t>(n, 64), q)), n(n) {
+        if (!p) throw std::runtime_error("device allocation failed");
+    }
+    Buffer(const Buffer&) = delete;
+    ~Buffer() {
+        q.wait();
+        sycl::free(p, q);
+    }
+    void put(const std::vector<T>& v) {
+        if (v.size() > n) throw std::logic_error("Buffer::put overflow");
+        if (!v.empty()) q.memcpy(p, v.data(), v.size() * sizeof(T)).wait_and_throw();
+    }
+    std::vector<T> get(size_t count) const {
+        std::vector<T> v(count);
+        if (count) q.memcpy(v.data(), p, count * sizeof(T)).wait_and_throw();
+        return v;
+    }
+};
+
+// ---- shapes, trees, visibility (structure and formulas after test_muse_2k_q8_kv_xmx_gpu.cpp) ---------------------
+struct Shape {
+    int H, KV;
+};
+
+mu::df2::DdTreePlan plan_of(const std::vector<int>& parents) {
+    mu::df2::DdTreePlan plan;
+    plan.n = int(parents.size());
+    for (int i = 0; i < plan.n; ++i) plan.parent[i] = int8_t(parents[i]);
+    mu::df2::finalize_tree_plan(plan);
+    return plan;
+}
+
+std::vector<mu::df2::DdTreePlan> make_trees(int M, int seed = 0) {
+    std::vector<int> comb(M), rnd(M, -1), depth(M);
+    comb[0] = -1;
+    for (int i = 1; i < M; ++i) comb[i] = i == 1 ? 0 : i % 2 ? i - 2 : i - 1;
+    if (M > 28) for (int i = 28; i < M; ++i) comb[i] = 0;
+    for (int i = 1; i < M; ++i) {
+        int at = i - 1;
+        for (uint32_t back = mix(100u + uint32_t(seed * 131 + i)) % 4u; at && (back || depth[at] >= 14); back -= back > 0)
+            at = rnd[at];
+        rnd[i] = at;
+        depth[i] = depth[at] + 1;
+    }
+    std::vector<mu::df2::DdTreePlan> out{plan_of(comb), plan_of(rnd)};
+    std::vector<int> wide(M, -1);
+    for (int i = 1; i < M; ++i) wide[i] = (i % 4 == 1) ? 0 : (i - 1);
+    out.push_back(plan_of(wide));
+    if (M <= 16) {
+        std::vector<int> chain(M, -1);
+        for (int i = 1; i < M; ++i) chain[i] = i - 1;
+        out.push_back(plan_of(chain));
+    }
+    return out;
+}
+
+struct Case {
+    Shape s;
+    int M, pos, swa;
+    const mu::df2::DdTreePlan* plan = nullptr;
+    int depth(int m) const { return plan ? plan->depth[m] : m; }
+    int end(int m) const { return pos + depth(m) + 1; }
+    int start(int m) const {
+        const int e = end(m);
+        return swa > 0 && e > swa ? e - swa : 0;
+    }
+    int key(int m, int t) const { return !plan || t < pos ? t : pos + plan->anc_row[m][t - pos]; }
+    size_t size() const { return size_t(M) * size_t(s.H) * kHd; }
+    std::string name() const {
+        return "H=" + std::to_string(s.H) + "/KV=" + std::to_string(s.KV) + " M=" + std::to_string(M) +
+               " pos=" + std::to_string(pos) + " swa=" + std::to_string(swa) + (plan ? " tree" : "");
+    }
+};
+
+std::vector<int> fa2_visible(const Case& c, int m) {
+    const int hi = c.pos + m;   // inclusive: row m sees logical keys [lo, pos0 + m]
+    const int lo = c.swa > 0 && hi + 1 > c.swa ? hi + 1 - c.swa : 0;
+    std::vector<int> v;
+    v.reserve(size_t(std::max(0, hi - lo + 1)));
+    for (int t = lo; t <= hi; ++t) v.push_back(t);
+    return v;
+}
+
+uint32_t gqa_tail_bits(const mu::GqaXmxQ8Args& a, int m) {
+    const uint64_t w[4] = {a.see0, a.see1, a.see2, a.see3};
+    return uint32_t((w[m >> 2] >> ((m & 3) * 16)) & 0xffffu);
+}
+
+uint32_t gqa_tail_bits(const mu::GqaXmxQ8WideArgs& a, int m) {
+    if (m < 16) {
+        const uint64_t w[4] = {a.see0, a.see1, a.see2, a.see3};
+        return uint32_t((w[m >> 2] >> ((m & 3) * 16)) & 0xffffu);
+    }
+    const uint64_t w[8] = {a.wsee0, a.wsee1, a.wsee2, a.wsee3, a.wsee4, a.wsee5, a.wsee6, a.wsee7};
+    const int k = m - 16;
+    return uint32_t((w[k >> 1] >> ((k & 1) * 32)) & 0xffffffffu);
+}
+
+void set_gqa_tail_bit(mu::GqaXmxQ8Args& a, int m, int j, bool on) {
+    uint64_t* w[4] = {&a.see0, &a.see1, &a.see2, &a.see3};
+    if (j >= 16) return;
+    const uint64_t mask = uint64_t(1) << ((m & 3) * 16 + j);
+    if (on) *w[m >> 2] |= mask;
+    else *w[m >> 2] &= ~mask;
+}
+
+void set_gqa_tail_bit(mu::GqaXmxQ8WideArgs& a, int m, int j, bool on) {
+    if (m < 16) {
+        uint64_t* w[4] = {&a.see0, &a.see1, &a.see2, &a.see3};
+        if (j >= 16) return;
+        const uint64_t mask = uint64_t(1) << ((m & 3) * 16 + j);
+        if (on) *w[m >> 2] |= mask;
+        else *w[m >> 2] &= ~mask;
+        return;
+    }
+    uint64_t* w[8] = {&a.wsee0, &a.wsee1, &a.wsee2, &a.wsee3, &a.wsee4, &a.wsee5, &a.wsee6, &a.wsee7};
+    if (j >= 32) return;
+    const int k = m - 16;
+    const uint64_t mask = uint64_t(1) << ((k & 1) * 32 + j);
+    if (on) *w[k >> 1] |= mask;
+    else *w[k >> 1] &= ~mask;
+}
+
+// Physical keys row m sees, read back from packed geometry (window prefix range + packed tail see bits).
+template <bool WIDE>
+std::vector<int> gqa_visible(const Case& c, const mu::GqaXmxQ8ArgsOf<WIDE>& a, int m) {
+    const int lo_row = std::max(0, c.depth(m) + a.window);
+    std::vector<int> v;
+    for (int t = lo_row; t < c.pos; ++t) v.push_back(t);
+    const uint32_t bits = gqa_tail_bits(a, m);
+    for (int j = 0; j < std::min(c.M, 32); ++j)
+        if ((bits >> j) & 1u) v.push_back(c.pos + j);
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
+}
+
+// ---- synthetic Q8_0 cache profiles ---------------------------------------------------------------
+enum Profile { kNormal, kNegativeScale, kZeroKeys, kBigScale, kCorners, kProfiles };
+const char* const kProfileName[kProfiles] = {"normal", "neg-scale", "zero-keys", "big-scale", "corners"};
+
+struct HostCache {
+    std::vector<int8_t> k, v;
+    std::vector<half> ks, vs;
+    float q_mul = 1.0f;
+};
+
+HostCache make_cache(Profile p, int rows, int kv_heads) {
+    HostCache h;
+    const size_t n = size_t(rows) * size_t(kv_heads) * kHd;
+    h.k.resize(n);
+    h.v.resize(n);
+    h.ks.resize(n / 32);
+    h.vs.resize(n / 32);
+    if (p == kBigScale) h.q_mul = 1.0f / 32768.0f;   // Q ~ 3e-5: Q.K*Ksc*scale stays O(1) even with Ksc=65504
+    parallel(size_t(rows) * size_t(kv_heads), [&](size_t head_row) {
+        const bool zero_key = p == kZeroKeys && (mix(uint32_t(head_row) + 7u) % 5u == 0);
+        for (int d = 0; d < kHd; ++d) {
+            const size_t i = head_row * kHd + d;
+            const uint32_t u = mix(uint32_t(i) * 4u + 17u);
+            int8_t kval = int8_t(std::clamp(40.0f * normal(uint32_t(i) * 4u + 3u), -128.0f, 127.0f));
+            int8_t vval = int8_t(std::clamp(40.0f * normal(uint32_t(i) * 4u + 9u), -128.0f, 127.0f));
+            if (p == kCorners && u % 3 == 0) kval = int8_t(u & 64 ? -128 : 127);
+            if (zero_key) kval = 0;
+            h.k[i] = kval;
+            h.v[i] = vval;
+        }
+        for (int b = 0; b < 4; ++b) {
+            const size_t i = head_row * 4 + b;
+            const uint32_t u = mix(uint32_t(i) + 91u);
+            float a = 0.015f + 0.02f * uniform01(uint32_t(i) * 2u), c = 0.015f + 0.02f * uniform01(uint32_t(i) * 2u + 1u);
+            if (p == kNegativeScale) {
+                if (u & 1u) a = -a;
+                if (u & 2u) c = -c;
+            } else if (p == kBigScale) {
+                // Covers > 512.0f (cold FP32 path) and up to 65504.0f (largest finite FP16 scale).
+                static const float ksc_vals[] = {512.0f, 1024.0f, 16384.0f, 65504.0f, 511.75f};
+                static const float vsc_vals[] = {512.0f, 60000.0f, 65504.0f, 512.0f, 511.75f};
+                a = ksc_vals[u % 5];
+                c = vsc_vals[(u >> 3) % 5];
+            } else if (p == kCorners) {
+                a *= 0.25f;
+                c *= 0.25f;
+            }
+            h.ks[i] = half(a);
+            h.vs[i] = half(c);
+        }
+    });
+    return h;
+}
+
+std::vector<float> make_queries(int M, int pos, int H, float q_mul) {
+    std::vector<float> q(size_t(M) * H * kHd);
+    parallel(size_t(M) * H, [&](size_t i) {
+        const uint32_t id = mix(uint32_t(i) * 977u + uint32_t(pos) * 31u + 5u);
+        for (int d = 0; d < kHd; ++d) q[i * kHd + d] = normal(id + uint32_t(d) * 0x9e3779b9u) * q_mul;
+    });
+    return q;
+}
+
+// ---- FP64 reference over explicit visible physical keys ----------------------------------------------------------
+std::vector<double> reference_rows(int H, int KV, const std::vector<float>& q, const HostCache& hc,
+                                   const std::vector<std::vector<int>>& vis, const std::vector<int>& row_idx, float scale_f) {
+    std::vector<double> out(vis.size() * size_t(H) * kHd, 0.0);
+    parallel(row_idx.size(), [&](size_t r) {
+        const int m = row_idx[r];
+        const std::vector<int>& keys = vis[m];
+        for (int h = 0; h < H; ++h) {
+            const int kvh = h / (H / KV);
+            const float* x = q.data() + (size_t(m) * H + h) * kHd;
+            double* o = out.data() + (size_t(m) * H + h) * kHd;
+            std::vector<double> s(keys.size());
+            double top = -std::numeric_limits<double>::infinity();
+            for (size_t ti = 0; ti < keys.size(); ++ti) {
+                const size_t row = size_t(keys[ti]) * KV + kvh;
+                double all = 0.0;
+                for (int d = 0; d < kHd; ++d)
+                    all += double(x[d]) * (double(float(hc.ks[row * 4 + d / 32])) * double(int(hc.k[row * kHd + d])));
+                top = std::max(top, s[ti] = all * double(scale_f));
+            }
+            if (keys.empty() || !std::isfinite(top)) {
+                for (int d = 0; d < kHd; ++d) o[d] = std::numeric_limits<double>::quiet_NaN();
+                continue;
+            }
+            double sum = 0.0;
+            for (size_t ti = 0; ti < keys.size(); ++ti) {
+                const double w = std::exp(s[ti] - top);
+                const size_t row = size_t(keys[ti]) * KV + kvh;
+                sum += w;
+                for (int d = 0; d < kHd; ++d)
+                    o[d] += w * (double(float(hc.vs[row * 4 + d / 32])) * double(int(hc.v[row * kHd + d])));
+            }
+            for (int d = 0; d < kHd; ++d) o[d] = sum > 0.0 ? o[d] / sum : std::numeric_limits<double>::quiet_NaN();
+        }
+    });
+    return out;
+}
+
+std::vector<int> all_rows(int M) {
+    std::vector<int> v(M);
+    std::iota(v.begin(), v.end(), 0);
+    return v;
+}
+
+std::vector<int> pick_rows(int M, int max_vis) {
+    if (double(M) * std::max(1, max_vis) <= 4.0e5) return all_rows(M);
+    std::vector<int> rows;
+    for (int m = 0; m < std::min(M, 8); ++m) rows.push_back(m);
+    for (int m = std::max(0, M / 2 - 4); m < std::min(M, M / 2 + 4); ++m) rows.push_back(m);
+    for (int m = std::max(0, M - 8); m < M; ++m) rows.push_back(m);
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    return rows;
+}
+
+struct Cmp {
+    double rel = 0, max_abs = 0;
+    bool finite = true;
+};
+
+Cmp compare_rows(const std::vector<float>& got, const std::vector<double>& want, int H, const std::vector<int>& rows) {
+    double num = 0, den = 0, top = 0;
+    if (got.size() != want.size()) return {INFINITY, INFINITY, false};
+    for (int m : rows)
+        for (int i = 0; i < H * kHd; ++i) {
+            const size_t idx = size_t(m) * H * kHd + i;
+            if (!std::isfinite(got[idx]) || !std::isfinite(want[idx])) return {INFINITY, INFINITY, false};
+            const double e = std::abs(double(got[idx]) - want[idx]);
+            num += e * e;
+            den += want[idx] * want[idx];
+            top = std::max(top, e);
+        }
+    return {den > 0 ? std::sqrt(num / den) : num > 0 ? INFINITY : 0.0, top, true};
+}
+
+Cmp compare_vec(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size() || a.empty()) return {INFINITY, INFINITY, false};
+    double num = 0, den = 0, top = 0;
+    bool fin = true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) { fin = false; continue; }
+        const double e = std::abs(double(a[i]) - double(b[i]));
+        num += e * e;
+        den += double(b[i]) * double(b[i]);
+        top = std::max(top, e);
+    }
+    return {den > 0 ? std::sqrt(num / den) : num > 0 ? INFINITY : 0.0, top, fin};
+}
+
+bool memcmp_rows(const std::vector<float>& x, const std::vector<float>& y, int H, const std::vector<int>& rows) {
+    if (x.size() != y.size() || x.empty()) return false;
+    const size_t bytes = size_t(H) * kHd * sizeof(float);
+    for (int m : rows)
+        if (std::memcmp(x.data() + size_t(m) * H * kHd, y.data() + size_t(m) * H * kHd, bytes) != 0) return false;
+    return true;
+}
+
+bool all_finite(const std::vector<float>& v) {
+    return !v.empty() && std::all_of(v.begin(), v.end(), [](float x) { return std::isfinite(x); });
+}
+
+// ---- GPU rig -------------------------------------------------------------------------------------------------------
+struct Rig {
+    sycl::queue& q;
+    static constexpr int kRowsCap = 33280;
+    static constexpr int kKvCap = 8;
+    static constexpr size_t kOutFloats = size_t(512) * 64 * kHd;
+    static constexpr size_t kGuardFloats = 4096;
+    Buffer<int8_t> k, v;
+    Buffer<half> ks, vs;
+    Buffer<half> k16, v16;
+    Buffer<float> x, out, out_w2k, out_fp16;
+
+    explicit Rig(sycl::queue& q)
+        : q(q),
+          k(q, size_t(kRowsCap) * kKvCap * kHd),
+          v(q, size_t(kRowsCap) * kKvCap * kHd),
+          ks(q, size_t(kRowsCap) * kKvCap * 4),
+          vs(q, size_t(kRowsCap) * kKvCap * 4),
+          k16(q, size_t(kRowsCap) * kKvCap * kHd),
+          v16(q, size_t(kRowsCap) * kKvCap * kHd),
+          x(q, kOutFloats),
+          out(q, kOutFloats + kGuardFloats),
+          out_w2k(q, kOutFloats + kGuardFloats),
+          out_fp16(q, kOutFloats + kGuardFloats) {}
+
+    mu::GqaQ8Cache gqa_cache() const { return {k.p, ks.p, v.p, vs.p}; }
+
+    void upload(const HostCache& hc, const std::vector<float>& qs) {
+        k.put(hc.k);
+        v.put(hc.v);
+        ks.put(hc.ks);
+        vs.put(hc.vs);
+        x.put(qs);
+    }
+
+    void upload_scales_kv(const std::vector<int8_t>& mk, const std::vector<int8_t>& mv,
+                          const std::vector<half>& mks, const std::vector<half>& mvs) {
+        k.put(mk);
+        v.put(mv);
+        ks.put(mks);
+        vs.put(mvs);
+    }
+
+    void upload_fp16(const HostCache& hc) {
+        std::vector<half> kf(hc.k.size()), vf(hc.v.size());
+        parallel(hc.k.size() / kHd, [&](size_t row) {
+            for (int d = 0; d < kHd; ++d) {
+                const size_t i = row * kHd + d;
+                kf[i] = half(float(hc.ks[row * 4 + d / 32]) * float(int(hc.k[i])));
+                vf[i] = half(float(hc.vs[row * 4 + d / 32]) * float(int(hc.v[i])));
+            }
+        });
+        k16.put(kf);
+        v16.put(vf);
+    }
+
+    void prefill_out(Buffer<float>& buf) { q.memset(buf.p, 0x5a, buf.n * sizeof(float)).wait_and_throw(); }
+
+    std::vector<float> finish(Buffer<float>& buf, size_t nfloats) {
+        q.wait_and_throw();
+        const auto all = buf.get(nfloats + kGuardFloats);
+        const auto* tail = reinterpret_cast<const uint8_t*>(all.data() + nfloats);
+        for (size_t i = 0; i < kGuardFloats; ++i) {
+            if (tail[i] != 0x5a) {
+                check(false, "kernel wrote past its output buffer");
+                return {};
+            }
+        }
+        return std::vector<float>(all.begin(), all.begin() + nfloats);
+    }
+
+    std::vector<float> fa2_s8(const mu::Fa2Q8Args& a, bool* took = nullptr) {
+        prefill_out(out);
+        mu::Fa2Q8Args b = a;
+        b.out = out.p;
+        const bool ok = mu::try_launch_fa2_128_q8_s8(q, b, kHd);
+        if (took) *took = ok;
+        auto res = finish(out, size_t(a.M) * a.n_heads * kHd);
+        return ok ? res : std::vector<float>();
+    }
+
+    std::vector<float> fa2_w2k(const mu::Fa2Q8Args& a) {
+        prefill_out(out_w2k);
+        mu::Fa2Q8Args b = a;
+        b.out = out_w2k.p;
+        const bool ok = mu::try_launch_fa2_128_q8(q, b, kHd);
+        auto res = finish(out_w2k, size_t(a.M) * a.n_heads * kHd);
+        return ok ? res : std::vector<float>();
+    }
+
+    std::vector<float> fa2_fp16(const mu::Fa2Args& a) {
+        prefill_out(out_fp16);
+        mu::Fa2Args b = a;
+        b.out = out_fp16.p;
+        const bool ok = mu::try_launch_fa2_128(q, b, kHd);
+        auto res = finish(out_fp16, size_t(a.M) * a.n_heads * kHd);
+        return ok ? res : std::vector<float>();
+    }
+
+    template <bool WIDE>
+    std::vector<float> gqa_s8(const mu::GqaXmxQ8ArgsOf<WIDE>& a) {
+        prefill_out(out);
+        auto b = a;
+        (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out.p, nullptr, mu::GqaGateQuant{});
+        return finish(out, size_t(a.M) * a.n_heads * kHd);
+    }
+
+    template <bool WIDE>
+    std::vector<float> gqa_w2k(const mu::GqaXmxQ8ArgsOf<WIDE>& a) {
+        prefill_out(out_w2k);
+        auto b = a;
+        (void)mu::submit_gqa16_xmx_q8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out_w2k.p, nullptr, mu::GqaGateQuant{});
+        return finish(out_w2k, size_t(a.M) * a.n_heads * kHd);
+    }
+
+    template <bool WIDE>
+    std::vector<float> gqa_f16(const mu::GqaXmxArgsOf<WIDE>& a) {
+        prefill_out(out_fp16);
+        auto b = a;
+        (void)mu::submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, b, out_fp16.p, nullptr, mu::GqaGateQuant{});
+        return finish(out_fp16, size_t(a.M) * 32 * kHd);
+    }
+};
+
+void poison_slice(const HostCache& hc, int kv_heads, const std::vector<int>& keys, int pattern,
+                  std::vector<half>& mks, std::vector<half>& mvs, std::vector<int8_t>& mk, std::vector<int8_t>& mv) {
+    mks = hc.ks;
+    mvs = hc.vs;
+    mk = hc.k;
+    mv = hc.v;
+    const half bad[6] = {std::numeric_limits<half>::infinity(), -std::numeric_limits<half>::infinity(),
+                         std::numeric_limits<half>::quiet_NaN(), half(60000.0f), half(-0.5f), half(-60000.0f)};
+    const half ph = bad[pattern % 6];
+    for (int t : keys) {
+        if (t < 0) continue;
+        for (int kh = 0; kh < kv_heads; ++kh) {
+            const size_t row = size_t(t) * kv_heads + kh;
+            for (int b = 0; b < 4; ++b) {
+                mks[row * 4 + b] = ph;
+                mvs[row * 4 + b] = ph;
+            }
+            for (int d = 0; d < kHd; ++d) {
+                mk[row * kHd + d] = int8_t(d & 1 ? -128 : 127);
+                mv[row * kHd + d] = int8_t(d & 1 ? 127 : -128);
+            }
+        }
+    }
+}
+
+template <bool WIDE>
+bool gqa_prepare_q8(mu::GqaXmxQ8ArgsOf<WIDE>& a, const float* qp, const mu::GqaQ8Cache& kv, float* out, const Case& c,
+                    float scale, int swa, int splits) {
+    if constexpr (!WIDE) {
+        const auto meta = c.plan ? mu::tree_device_meta(*c.plan) : mu::TreeDeviceMeta{};
+        return mu::gqa16_xmx_q8_prepare<false>(a, qp, kv, out, c.M, c.pos, c.s.H, c.s.KV, kHd, scale, swa,
+                                               c.plan ? &meta : nullptr, splits);
+    } else {
+        const auto meta = c.plan ? mu::tree_wide_meta(*c.plan) : mu::TreeWideMeta{};
+        return mu::gqa16_xmx_q8_prepare<true>(a, qp, kv, out, c.M, c.pos, c.s.H, c.s.KV, kHd, scale, swa,
+                                              c.plan ? &meta : nullptr, splits);
+    }
+}
+
+template <bool WIDE>
+bool gqa_prepare_f16(mu::GqaXmxArgsOf<WIDE>& a, const float* qp, const half* kp, const half* vp, float* out, const Case& c,
+                     float scale, int swa, int splits) {
+    if constexpr (!WIDE) {
+        const auto meta = c.plan ? mu::tree_device_meta(*c.plan) : mu::TreeDeviceMeta{};
+        return mu::gqa16_xmx_prepare(a, qp, kp, vp, out, c.M, c.pos, c.s.H, c.s.KV, kHd, scale, swa,
+                                     c.plan ? &meta : nullptr, splits);
+    } else {
+        const auto meta = c.plan ? mu::tree_wide_meta(*c.plan) : mu::TreeWideMeta{};
+        return mu::gqa16_xmx_prepare(a, qp, kp, vp, out, c.M, c.pos, c.s.H, c.s.KV, kHd, scale, swa,
+                                     c.plan ? &meta : nullptr, splits);
+    }
+}
+
+// ---- refusals ------------------------------------------------------------------------------------------------------
+void refuse_tests(sycl::queue& q, Rig& r) {
+    std::printf("== refuse ==\n");
+    alignas(64) static float f[256];
+    alignas(64) static int8_t b[1024];
+    alignas(64) static half h[256];
+    using A = mu::Fa2Q8Args;
+    const A good{f, b, b, h, h, f, 64, 128, 32, 4, 0, kScale};
+    check(mu::fa2_128_q8_ok(good, 128), "fa2_128_q8_ok accepts base shape");
+    check(!mu::try_launch_fa2_128_q8_s8(q, good, 64), "s8 fa2 refuses head_dim=64");
+    check(!mu::try_launch_fa2_128_q8_s8(q, good, 256), "s8 fa2 refuses head_dim=256");
+    {
+        A a = good;
+        a.M = 15;
+        check(!mu::try_launch_fa2_128_q8_s8(q, a, 128), "s8 fa2 refuses M=15 (below kFa2MinRows)");
+        a = good;
+        a.pos0 = -1;
+        check(!mu::try_launch_fa2_128_q8_s8(q, a, 128), "s8 fa2 refuses negative pos0");
+        a = good;
+        a.swa_window = -1;
+        check(!mu::try_launch_fa2_128_q8_s8(q, a, 128), "s8 fa2 refuses negative swa_window");
+    }
+    {
+        A a = good;
+        a.Q += 1;
+        check(!mu::fa2_128_q8_ok(a, 128) && !mu::try_launch_fa2_128_q8_s8(q, a, 128), "s8 fa2 refuses unaligned Q");
+        a = good;
+        a.K += 32;
+        check(!mu::fa2_128_q8_ok(a, 128) && !mu::try_launch_fa2_128_q8_s8(q, a, 128), "s8 fa2 refuses unaligned K");
+        a = good;
+        a.V += 32;
+        check(!mu::fa2_128_q8_ok(a, 128) && !mu::try_launch_fa2_128_q8_s8(q, a, 128), "s8 fa2 refuses unaligned V");
+        a = good;
+        a.Ksc += 1;
+        check(!mu::fa2_128_q8_ok(a, 128) && !mu::try_launch_fa2_128_q8_s8(q, a, 128), "s8 fa2 refuses Ksc on 2B alignment");
+        a = good;
+        a.Vsc += 2;
+        check(!mu::fa2_128_q8_ok(a, 128) && !mu::try_launch_fa2_128_q8_s8(q, a, 128), "s8 fa2 refuses Vsc on 4B alignment");
+        a = good;
+        a.out += 1;
+        check(!mu::fa2_128_q8_ok(a, 128) && !mu::try_launch_fa2_128_q8_s8(q, a, 128), "s8 fa2 refuses unaligned out");
+    }
+    {
+        sycl::queue oq(q.get_context(), q.get_device());
+        if (!oq.is_in_order()) {
+            const A dev_a{r.x.p, r.k.p, r.v.p, r.ks.p, r.vs.p, r.out.p, 64, 128, 32, 4, 0, kScale};
+            check(!mu::try_launch_fa2_128_q8_s8(oq, dev_a, 128), "s8 fa2 refuses an out-of-order queue");
+            oq.wait();
+        }
+    }
+
+    const mu::GqaQ8Cache gc{b, h, b, h};
+    check(!mu::gqa16_xmx_q8_ok(f, gc, f, 0, 16, 32, 2, 128, 0), "gqa16_xmx_q8_ok refuses M=0");
+    check(!mu::gqa16_xmx_q8_ok(f, gc, f, 33, 16, 32, 2, 128, 0), "gqa16_xmx_q8_ok refuses M=33");
+    check(!mu::gqa16_xmx_q8_ok(f, gc, f, 16, 16, 32, 2, 64, 0), "gqa16_xmx_q8_ok refuses head_dim=64");
+    check(!mu::gqa16_xmx_q8_ok(f + 1, gc, f, 16, 16, 32, 2, 128, 0), "gqa16_xmx_q8_ok refuses unaligned Q");
+    mu::GqaXmxQ8Args ga;
+    check(!mu::gqa16_xmx_q8_prepare<false>(ga, f, gc, f, 17, 16, 32, 2, 128, kScale, 0, static_cast<const mu::TreeDeviceMeta*>(nullptr), 1),
+          "non-wide gqa16_xmx_q8_prepare refuses M=17");
+    mu::GqaXmxQ8WideArgs wa;
+    check(!mu::gqa16_xmx_q8_prepare<true>(wa, f, gc, f, 16, 16, 32, 2, 128, kScale, 0, static_cast<const mu::TreeWideMeta*>(nullptr), 1),
+          "wide gqa16_xmx_q8_prepare refuses M=16");
+}
+
+// ---- FA2-128 correctness -------------------------------------------------------------------------------------------
+void fa2_tests(Rig& r) {
+    std::printf("== fa2 ==\n");
+    struct FCase {
+        int M, pos, swa;
+        Profile p;
+        float scale_mul;
+    };
+    const std::vector<FCase> fcases = {
+        {512, 0, 0, kNormal, 1.0f},
+        {129, 37, 0, kNormal, 1.0f},
+        {33, 100, 0, kNormal, 1.0f},
+        {17, 511, 0, kNormal, 1.0f},
+        {16, 23, 0, kNormal, 1.0f},
+        {512, 16384, 0, kNormal, 1.0f},           // M=512 pos0=16384 full global (subset CPU ref for speed)
+        {64, 16384, 0, kNormal, 1.0f},            // pos0=16384 full ref on all 64 rows
+        {33, 3000, 2048, kNormal, 1.0f},          // swa_window = 2048
+        {129, 4096, 19, kNormal, 1.0f},           // swa_window = 19
+        {37, 18, 19, kNormal, 1.0f},              // window smaller than M
+        {64, 2048, 0, kNegativeScale, 1.0f},      // negative K/V scales
+        {65, 300, 128, kNegativeScale, 1.0f},
+        {48, 100, 0, kZeroKeys, 1.0f},            // zero keys and zero scales
+        {64, 512, 0, kBigScale, 1.0f},            // visible scales 512 .. 65504 (largest finite half)
+        {33, 17, 0, kBigScale, 1.0f},
+        {32, 63, 16, kCorners, 1.0f},
+        {32, 128, 0, kNormal, 1.0e6f},            // oversized attention scale a.scale (~88k > 65504)
+    };
+
+    auto run_one = [&](int M, int pos, int swa, Profile p, float scale_mul, Shape s) {
+        const Case c{s, M, pos, swa, nullptr};
+        const std::string at = std::string("fa2 ") + kProfileName[p] + " " + c.name() +
+                               (scale_mul != 1.0f ? " big-sm-scale" : "");
+        const int rows_alloc = c.pos + c.M + 256;
+        const mu::Fa2Q8Args a_probe{r.x.p, r.k.p, r.v.p, r.ks.p, r.vs.p, r.out.p,
+                                    M, pos, s.H, s.KV, swa, kScale * scale_mul};
+        if (!mu::fa2_128_q8_ok(a_probe, kHd)) {
+            skip(at + ": fa2_128_q8_ok refused");
+            return;
+        }
+        const HostCache hc = make_cache(p, rows_alloc, s.KV);
+        const std::vector<float> qs = make_queries(M, pos, s.H, hc.q_mul);
+        r.upload(hc, qs);
+        r.upload_fp16(hc);
+
+        bool took = false;
+        const std::vector<float> got = r.fa2_s8(a_probe, &took);
+        if (!took) {
+            if (s.H == 32 && s.KV == 4) check(false, at + ": try_launch_fa2_128_q8_s8 refused Muse (32,4)");
+            else skip(at + ": try_launch_fa2_128_q8_s8 refused non-standard shape");
+            return;
+        }
+        std::vector<std::vector<int>> vis(c.M);
+        int max_vis = 0;
+        for (int m = 0; m < c.M; ++m) {
+            vis[m] = fa2_visible(c, m);
+            max_vis = std::max(max_vis, int(vis[m].size()));
+        }
+        const std::vector<int> ridx = pick_rows(c.M, max_vis);
+        const auto want = reference_rows(s.H, s.KV, qs, hc, vis, ridx, a_probe.scale);
+        const Cmp e = compare_rows(got, want, s.H, ridx);
+        check(e.finite && e.rel < kRelCap, at + " vs FP64 ref relL2=" + std::to_string(e.rel) +
+                                          " max_abs=" + std::to_string(e.max_abs));
+
+        const std::vector<float> w2k = r.fa2_w2k(a_probe);
+        double w2k_rel = -1.0;
+        if (!w2k.empty()) w2k_rel = compare_vec(got, w2k).rel;
+        else if (s.H == 32 && s.KV == 4) check(false, at + ": Wave-2K try_launch_fa2_128_q8 refused Muse shape");
+
+        std::string extra;
+        if (mu::fa2_128_ok({r.x.p, r.k16.p, r.v16.p, r.out_fp16.p, M, pos, s.H, s.KV, swa, a_probe.scale}, kHd)) {
+            const auto f16 = r.fa2_fp16({r.x.p, r.k16.p, r.v16.p, r.out_fp16.p, M, pos, s.H, s.KV, swa, a_probe.scale});
+            if (!f16.empty()) extra = " s8_vs_f16=" + std::to_string(compare_vec(got, f16).rel);
+        }
+        std::printf("NUM fa2 %-40s max_abs=%.5e relL2=%.5e w2k_relL2=%.4e%s rel<=5e-4=%s%s\n", at.c_str(), e.max_abs, e.rel,
+                    w2k_rel, extra.c_str(), (e.rel <= 5e-4) ? "yes" : "no", ridx.size() < size_t(M) ? " (ref-rows-subset)" : "");
+        std::fflush(stdout);
+    };
+
+    for (const auto& fc : fcases) run_one(fc.M, fc.pos, fc.swa, fc.p, fc.scale_mul, {32, 4});
+    // Non-standard n_kv_heads=2 and n_kv_heads=8: run when supported, skip cleanly if refused by ok() / launch.
+    for (Shape s : std::vector<Shape>{{32, 2}, {16, 1}, {64, 8}, {32, 8}}) {
+        run_one(129, 37, 0, kNormal, 1.0f, s);
+        run_one(33, 2048, 19, kNormal, 1.0f, s);
+        run_one(64, 512, 0, kBigScale, 1.0f, s);
+    }
+}
+
+void fa2_poison_tests(Rig& r) {
+    std::printf("== fa2 poison (0-ULP causal invariance) ==\n");
+    const std::vector<std::tuple<int, int, int, int>> shapes = {
+        {64, 0, 0, 4}, {33, 100, 0, 4}, {65, 1900, 19, 4}, {129, 37, 0, 2}, {17, 511, 2048, 4},
+    };
+    const char* const pname[6] = {"+Inf", "-Inf", "NaN", "60000", "-0.5", "-60000"};
+    for (const auto& [M, pos0, swa, kv] : shapes) {
+        const Case c{{32, kv}, M, pos0, swa, nullptr};
+        const int H = 32, KV = kv;
+        const int rows_alloc = pos0 + M + 256;
+        const HostCache hc = make_cache(kNormal, rows_alloc, KV);
+        const auto qs = make_queries(M, pos0, H, hc.q_mul);
+        r.upload(hc, qs);
+        std::vector<std::vector<int>> vis(M);
+        for (int m = 0; m < M; ++m) vis[m] = fa2_visible(c, m);
+
+        const mu::Fa2Q8Args a{r.x.p, r.k.p, r.v.p, r.ks.p, r.vs.p, r.out.p, M, pos0, H, KV, swa, kScale};
+        const std::vector<float> clean = r.fa2_s8(a);
+        check(all_finite(clean), "fa2 poison clean S8 finite " + c.name());
+        const std::vector<float> clean_w2k = r.fa2_w2k(a);
+
+        std::vector<std::vector<int>> sets;
+        sets.push_back({pos0 + M - 1});                        // last physical key: rows 0..M-2 cannot see it
+        if (M > 16) sets.push_back({pos0 + M / 2});            // mid future key for earlier rows
+        sets.push_back({0});                                   // position 0: outside SWA window when window full
+        std::vector<int> tail;
+        for (int t = pos0 + M; t < pos0 + M + 96; ++t) tail.push_back(t);
+        sets.push_back(tail);                                  // allocated tail beyond pos0+M: invisible to all rows
+
+        for (size_t si = 0; si < sets.size(); ++si) {
+            std::vector<int> blind;
+            for (int m = 0; m < M; ++m) {
+                bool sees = false;
+                for (int t : sets[si])
+                    if (std::binary_search(vis[m].begin(), vis[m].end(), t)) { sees = true; break; }
+                if (!sees) blind.push_back(m);
+            }
+            if (blind.empty()) continue;
+            if (si == 0) check(int(blind.size()) >= M - 1, "fa2 last-key poison blinds at least M-1 rows");
+            for (int pat = 0; pat < 6; ++pat) {
+                std::vector<half> mks, mvs;
+                std::vector<int8_t> mk, mv;
+                poison_slice(hc, KV, sets[si], pat, mks, mvs, mk, mv);
+                r.upload_scales_kv(mk, mv, mks, mvs);
+                const std::string at = "fa2 0-ULP " + c.name() + " set=" + std::to_string(si) + " poison=" + pname[pat] +
+                                       " blind=" + std::to_string(blind.size()) + "/" + std::to_string(M);
+                bool took = false;
+                const auto got = r.fa2_s8(a, &took);
+                check(took && memcmp_rows(got, clean, H, blind), at + " S8 memcmp==0");
+                (void)clean_w2k;
+            }
+            // Restore clean cache for next set's clean-consistency (clean already captured; next poison overwrites anyway).
+            r.upload(hc, qs);
+        }
+    }
+}
+
+// ---- GQA16 correctness -----------------------------------------------------------------------------------------
+template <bool WIDE>
+void gqa_run_case(Rig& r, const Case& c, Profile p, const std::vector<int>& want_splits, bool mutate_see, int seed) {
+    const int KV = c.s.KV, H = c.s.H;
+    const std::string at = std::string(WIDE ? "gqa WIDE " : "gqa NARROW ") + kProfileName[p] + " " + c.name() +
+                           (mutate_see ? " custom-see" : "");
+    const int rows_alloc = c.pos + c.M + 256;
+    const HostCache hc = make_cache(p, rows_alloc, KV);
+    const std::vector<float> qs = make_queries(c.M, c.pos, H, hc.q_mul);
+    r.upload(hc, qs);
+    r.upload_fp16(hc);
+
+    mu::GqaXmxQ8ArgsOf<WIDE> a_auto;
+    if (!gqa_prepare_q8<WIDE>(a_auto, r.x.p, r.gqa_cache(), r.out.p, c, kScale, c.swa, 0)) {
+        skip(at + ": gqa16_xmx_q8_prepare(0) refused");
+        return;
+    }
+    const int tiles = a_auto.prefix + mu::gqa16_tail_tiles<WIDE>(c.M);
+    const int max_splits = std::min(tiles, mu::gqa16_max_splits(c.M, H));
+
+    // Sanity: packed-geometry visibility must agree with the logical Case formula on unmutated geometry.
+    if (seed == 0 && !mutate_see) {
+        bool vis_match = true;
+        for (int m = 0; m < c.M && vis_match; ++m) {
+            const auto gv = gqa_visible<WIDE>(c, a_auto, m);
+            std::vector<int> cv;
+            for (int t = c.start(m); t < c.end(m); ++t) cv.push_back(c.key(m, t));
+            std::sort(cv.begin(), cv.end());
+            cv.erase(std::unique(cv.begin(), cv.end()), cv.end());
+            if (gv != cv) vis_match = false;
+        }
+        check(vis_match, at + ": gqa_visible matches logical Case visibility");
+    }
+
+    for (int req_splits : want_splits) {
+        if (req_splits > max_splits) continue;
+        mu::GqaXmxQ8ArgsOf<WIDE> a;
+        const bool ok_prep = gqa_prepare_q8<WIDE>(a, r.x.p, r.gqa_cache(), r.out.p, c, kScale, c.swa, req_splits);
+        check(ok_prep, at + " prepare splits=" + std::to_string(req_splits));
+        if (!ok_prep) continue;
+        if (mutate_see) {
+            for (int m = 0; m < c.M; ++m)
+                for (int j = 0; j < std::min(c.M, 32); ++j)
+                    if (mix(uint32_t(seed * 10007 + m * 131 + j)) % 3u == 0) set_gqa_tail_bit(a, m, j, false);
+            // Also add a few backward tail bits that linear/tree mask would not normally see (still < M slots).
+            for (int m = 2; m < c.M; m += 5) set_gqa_tail_bit(a, m, m - 2, true);
+        }
+
+        const std::vector<float> got = r.template gqa_s8<WIDE>(a);
+        std::vector<std::vector<int>> vis(c.M);
+        for (int m = 0; m < c.M; ++m) vis[m] = gqa_visible<WIDE>(c, a, m);
+        int max_vis = 0;
+        for (const auto& v : vis) max_vis = std::max(max_vis, int(v.size()));
+        const std::vector<int> ridx = pick_rows(c.M, max_vis);
+        const auto want = reference_rows(H, KV, qs, hc, vis, ridx, a.scale);
+        const Cmp e = compare_rows(got, want, H, ridx);
+        check(e.finite && e.rel < kRelCap, at + " s" + std::to_string(a.splits) + " relL2=" + std::to_string(e.rel));
+
+        const auto w2k = r.template gqa_w2k<WIDE>(a);
+        const double w2k_rel = w2k.empty() ? -1.0 : compare_vec(got, w2k).rel;
+
+        std::string f16_str;
+        mu::GqaXmxArgsOf<WIDE> af;
+        if (gqa_prepare_f16<WIDE>(af, r.x.p, r.k16.p, r.v16.p, r.out_fp16.p, c, kScale, c.swa, a.splits)) {
+            const auto gf = r.template gqa_f16<WIDE>(af);
+            if (!gf.empty()) f16_str = " s8_vs_f16=" + std::to_string(compare_vec(got, gf).rel);
+        }
+        std::printf("NUM gqa%-6s %-36s s=%-2d max_abs=%.5e relL2=%.5e w2k_relL2=%.4e%s rel<=5e-4=%s%s\n",
+                    WIDE ? "W" : "N", at.c_str(), a.splits, e.max_abs, e.rel, w2k_rel, f16_str.c_str(),
+                    (e.rel <= 5e-4) ? "yes" : "no", ridx.size() < size_t(c.M) ? " (subset)" : "");
+        std::fflush(stdout);
+    }
+}
+
+void gqa_tests(Rig& r) {
+    std::printf("== gqa16 ==\n");
+    const std::vector<int> splits{0, 1, 4, 8, 16};
+    const std::vector<int> splits_small{0, 1, 4};
+
+    // WIDE = false: M = 1, 4, 7, 16. n_kv_heads=2, n_heads=32 (GQA16 Q8 ok() allows KV in {1,2}).
+    for (int M : {1, 4, 7, 16}) {
+        const Shape s{32, 2};
+        for (int pos : {0, 37, 511, 4095, 16384}) gqa_run_case<false>(r, {s, M, pos, 0, nullptr}, kNormal, splits, false, 0);
+        gqa_run_case<false>(r, {s, M, 2048, 2048, nullptr}, kNormal, splits, false, 0);
+        gqa_run_case<false>(r, {s, M, 3000, 19, nullptr}, kNormal, splits_small, false, 0);
+        gqa_run_case<false>(r, {s, M, 777, 0, nullptr}, kNegativeScale, splits_small, false, 0);
+        gqa_run_case<false>(r, {s, M, 1234, 0, nullptr}, kBigScale, splits_small, false, 0);
+        gqa_run_case<false>(r, {s, M, 777, 0, nullptr}, kZeroKeys, splits_small, false, 0);
+        if (M >= 3) {
+            const auto trees = make_trees(M, M);
+            for (size_t ti = 0; ti < trees.size(); ++ti)
+                for (int swa : {0, 2048})
+                    gqa_run_case<false>(r, {s, M, 2047 + int(ti), swa, &trees[ti]}, kNormal, splits_small, false, int(ti) + 1);
+        }
+        if (M >= 4) gqa_run_case<false>(r, {s, M, 1024, 0, nullptr}, kNormal, {1, 4}, true, 7);
+    }
+
+    // WIDE = true: M = 17, 24, 32.
+    for (int M : {17, 24, 32}) {
+        const Shape s{32, 2};
+        for (int pos : {0, 37, 511, 4095, 16384}) gqa_run_case<true>(r, {s, M, pos, 0, nullptr}, kNormal, splits, false, 0);
+        gqa_run_case<true>(r, {s, M, 2048, 2048, nullptr}, kNormal, splits, false, 0);
+        gqa_run_case<true>(r, {s, M, 3000, 19, nullptr}, kNormal, splits_small, false, 0);
+        gqa_run_case<true>(r, {s, M, 777, 0, nullptr}, kNegativeScale, splits_small, false, 0);
+        gqa_run_case<true>(r, {s, M, 1234, 0, nullptr}, kBigScale, splits_small, false, 0);
+        const auto trees = make_trees(M, M);
+        for (size_t ti = 0; ti < trees.size(); ++ti)
+            for (int swa : {0, 2048})
+                gqa_run_case<true>(r, {s, M, 4095 + int(ti), swa, &trees[ti]}, kNormal, splits_small, false, int(ti) + 11);
+        gqa_run_case<true>(r, {s, M, 1024, 0, nullptr}, kNormal, {1, 4, 16}, true, 13);
+    }
+}
+
+template <bool WIDE>
+void gqa_poison_case(Rig& r, const Case& c, int splits) {
+    const int H = c.s.H, KV = c.s.KV;
+    const int rows_alloc = c.pos + c.M + 256;
+    const HostCache hc = make_cache(kNormal, rows_alloc, KV);
+    const auto qs = make_queries(c.M, c.pos, H, hc.q_mul);
+    r.upload(hc, qs);
+
+    mu::GqaXmxQ8ArgsOf<WIDE> a;
+    if (!gqa_prepare_q8<WIDE>(a, r.x.p, r.gqa_cache(), r.out.p, c, kScale, c.swa, splits)) {
+        skip("gqa poison prepare refused " + c.name());
+        return;
+    }
+    const std::vector<float> clean = r.template gqa_s8<WIDE>(a);
+    check(all_finite(clean), "gqa poison clean S8 finite " + c.name());
+    const std::vector<float> clean_w2k = r.template gqa_w2k<WIDE>(a);
+
+    std::vector<std::vector<int>> vis(c.M);
+    for (int m = 0; m < c.M; ++m) vis[m] = gqa_visible<WIDE>(c, a, m);
+
+    std::vector<std::vector<int>> sets;
+    sets.push_back({c.pos + c.M - 1});   // last tail slot
+    if (c.M > 2) sets.push_back({c.pos + c.M / 2});
+    sets.push_back({0});                 // key 0: outside SWA window for full windows
+    std::vector<int> tail;
+    for (int t = c.pos + c.M; t < c.pos + c.M + 64; ++t) tail.push_back(t);
+    sets.push_back(tail);                // allocated tail beyond kv_pos+M-1 (last_key)
+
+    const char* const pname[6] = {"+Inf", "-Inf", "NaN", "60000", "-0.5", "-60000"};
+    for (size_t si = 0; si < sets.size(); ++si) {
+        std::vector<int> blind;
+        for (int m = 0; m < c.M; ++m) {
+            bool sees = false;
+            for (int t : sets[si])
+                if (std::binary_search(vis[m].begin(), vis[m].end(), t)) { sees = true; break; }
+            if (!sees) blind.push_back(m);
+        }
+        if (blind.empty()) continue;
+        if (si == 3) check(int(blind.size()) == c.M, "gqa extra-tail poison blinds all rows");
+        for (int pat = 0; pat < 6; ++pat) {
+            std::vector<half> mks, mvs;
+            std::vector<int8_t> mk, mv;
+            poison_slice(hc, KV, sets[si], pat, mks, mvs, mk, mv);
+            r.upload_scales_kv(mk, mv, mks, mvs);
+            const std::string at = "gqa 0-ULP " + c.name() + " s=" + std::to_string(a.splits) +
+                                   " set=" + std::to_string(si) + " poison=" + pname[pat] +
+                                   " blind=" + std::to_string(blind.size()) + "/" + std::to_string(c.M);
+            const auto got = r.template gqa_s8<WIDE>(a);
+            check(memcmp_rows(got, clean, H, blind), at + " S8 memcmp==0");
+            (void)clean_w2k;
+            r.upload(hc, qs);
+        }
+    }
+}
+
+void gqa_poison_tests(Rig& r) {
+    std::printf("== gqa16 poison (0-ULP causal invariance) ==\n");
+    const Shape s{32, 2};
+    for (int M : {1, 4, 7, 16}) {
+        for (int splits : {1, 4, 16}) {
+            if (splits > 1 && M == 1) continue;
+            gqa_poison_case<false>(r, {s, M, 2048, 0, nullptr}, splits);
+            gqa_poison_case<false>(r, {s, M, 3000, 19, nullptr}, splits);
+        }
+        gqa_poison_case<false>(r, {s, M, 511, 2048, nullptr}, 4);
+    }
+    if (true) {
+        const auto tr = make_trees(16, 3);
+        gqa_poison_case<false>(r, {s, 16, 2048, 0, &tr[0]}, 4);
+        gqa_poison_case<false>(r, {s, 16, 2048, 2048, &tr[1]}, 8);
+    }
+    for (int M : {17, 24, 32}) {
+        for (int splits : {1, 8}) {
+            gqa_poison_case<true>(r, {s, M, 2048, 0, nullptr}, splits);
+            gqa_poison_case<true>(r, {s, M, 3000, 19, nullptr}, splits);
+        }
+        const auto tr = make_trees(M, M);
+        gqa_poison_case<true>(r, {s, M, 4096, 0, &tr[1]}, 4);
+    }
+}
+
+// ---- cold-DRAM ABBA benchmark --------------------------------------------------------------------------------------
+struct LayerBufs {
+    std::unique_ptr<Buffer<int8_t>> k, v;
+    std::unique_ptr<Buffer<half>> ks, vs, k16, v16;
+};
+
+struct Layers {
+    int n_layers, rows, kv_heads;
+    std::vector<LayerBufs> l;
+
+    Layers(sycl::queue& q, int n_layers, int rows, int kv_heads) : n_layers(n_layers), rows(rows), kv_heads(kv_heads), l(n_layers) {
+        const size_t kn = size_t(rows) * kv_heads * kHd, sn = kn / 32;
+        for (int i = 0; i < n_layers; ++i) {
+            l[i].k = std::make_unique<Buffer<int8_t>>(q, kn);
+            l[i].v = std::make_unique<Buffer<int8_t>>(q, kn);
+            l[i].ks = std::make_unique<Buffer<half>>(q, sn);
+            l[i].vs = std::make_unique<Buffer<half>>(q, sn);
+            l[i].k16 = std::make_unique<Buffer<half>>(q, kn);
+            l[i].v16 = std::make_unique<Buffer<half>>(q, kn);
+            {
+                std::vector<int8_t> hk(kn), hv(kn);
+                std::vector<half> hks(sn), hvs(sn), kf(kn), vf(kn);
+                parallel(size_t(rows) * kv_heads, [&](size_t hr) {
+                    for (int b = 0; b < 4; ++b) {
+                        const size_t si = hr * 4 + b;
+                        hks[si] = half(0.015f + 0.02f * uniform01(uint32_t(si) * 2u + uint32_t(i) * 131u));
+                        hvs[si] = half(0.015f + 0.02f * uniform01(uint32_t(si) * 2u + 1u + uint32_t(i) * 131u));
+                    }
+                    for (int d = 0; d < kHd; ++d) {
+                        const size_t j = hr * kHd + d;
+                        hk[j] = int8_t(std::clamp(40.0f * normal(uint32_t(j) + uint32_t(i) * 977u), -128.0f, 127.0f));
+                        hv[j] = int8_t(std::clamp(40.0f * normal(uint32_t(j) * 3u + uint32_t(i) * 977u), -128.0f, 127.0f));
+                        kf[j] = half(float(hks[j / 32]) * float(int(hk[j])));
+                        vf[j] = half(float(hvs[j / 32]) * float(int(hv[j])));
+                    }
+                });
+                l[i].k->put(hk);
+                l[i].v->put(hv);
+                l[i].ks->put(hks);
+                l[i].vs->put(hvs);
+                l[i].k16->put(kf);
+                l[i].v16->put(vf);
+            }
+        }
+    }
+};
+
+double median_of(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return (v[(v.size() - 1) / 2] + v[v.size() / 2]) / 2.0;
+}
+
+struct Arm {
+    std::string name;
+    bool f16_bytes = false;
+    std::function<void(int)> launch;
+};
+
+void bench_abba(sycl::queue& q, Buffer<uint8_t>& flush, const std::string& label, const std::vector<Arm>& arms,
+                int rounds, size_t q8_bytes, size_t f16_bytes) {
+    const int n = int(arms.size());
+    // Warmup once outside timing (JIT / first-touch / scratch pool warm).
+    for (int a = 0; a < n; ++a)
+        for (int l = 0; l < kBenchLayers; ++l) arms[a].launch(l);
+    q.wait_and_throw();
+
+    std::vector<std::vector<double>> t(n);
+    const int order[6] = {0, 1, 2, 2, 1, 0};   // ABCCBA symmetric block; handles arbitrary n via modulo below
+    for (int round = -1; round < rounds; ++round) {
+        for (int i = 0; i < 6; ++i) {
+            const int a = n == 3 ? order[i] : i % n;
+            q.memset(flush.p, uint8_t(0x5a ^ (i & 1) ^ round), kFlushBytes).wait_and_throw();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int l = 0; l < kBenchLayers; ++l) arms[a].launch(l);
+            q.wait_and_throw();
+            if (round >= 0)
+                t[a].push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+                               double(kBenchLayers));
+        }
+    }
+    double med[8] = {};
+    for (int a = 0; a < n; ++a) {
+        med[a] = median_of(t[a]);
+        const auto mm = std::minmax_element(t[a].begin(), t[a].end());
+        const size_t bytes = arms[a].f16_bytes ? f16_bytes : q8_bytes;
+        const double gbps = med[a] > 0 ? double(bytes) / (med[a] * 1.0e3) : 0.0;
+        std::printf("BENCH %-24s %-10s median=%9.2f us min=%9.2f us  eff_GB/s=%7.1f\n", label.c_str(), arms[a].name.c_str(),
+                    med[a], *mm.first, gbps);
+    }
+    if (n >= 3) {
+        // arms: 0 = Wave-2K Q8, 1 = Wave-2P S8, 2 = FP16. Ratios > 1 mean S8 is faster.
+        std::printf("BENCH %-24s SUMMARY s8=%.2fus w2k_q8=%.2fus f16=%.2fus | speedup_vs_w2k=%.3fx  s8_over_f16_time=%.3f  speedup_vs_f16=%.3fx\n",
+                    label.c_str(), med[1], med[0], med[2], med[0] / med[1], med[1] / med[2], med[2] / med[1]);
+    }
+    std::fflush(stdout);
+}
+
+void bench_tests(sycl::queue& q, int rounds) {
+    std::printf("== bench (cold-DRAM ABBA, 128 MiB flush before every sample, %d rounds) ==\n", rounds);
+    Buffer<uint8_t> flush(q, kFlushBytes);
+    {
+        const Shape s{32, 4};
+        Layers lv(q, kBenchLayers, 65536 + 512 + 64, s.KV);
+        Buffer<float> x(q, size_t(512) * s.H * kHd), out(q, size_t(512) * s.H * kHd);
+        std::vector<float> hx(size_t(512) * s.H * kHd);
+        parallel(hx.size(), [&](size_t i) { hx[i] = normal(uint32_t(i)); });
+        x.put(hx);
+        for (int pos : {16384, 65536}) {
+            std::vector<Arm> arms{
+                {"w2k-q8", false, [&](int l) {
+                     const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
+                     if (!mu::try_launch_fa2_128_q8(q, a, kHd)) throw std::runtime_error("bench w2k fa2 refused");
+                 }},
+                {"w2p-s8", false, [&](int l) {
+                     const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
+                     if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd)) throw std::runtime_error("bench s8 fa2 refused");
+                 }},
+                {"f16-fa2", true, [&](int l) {
+                     const mu::Fa2Args a{x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
+                     if (!mu::try_launch_fa2_128(q, a, kHd)) throw std::runtime_error("bench f16 fa2 refused");
+                 }},
+            };
+            bench_abba(q, flush, "fa2 M=512 pos=" + std::to_string(pos), arms, rounds,
+                       size_t(pos + 512) * s.KV * (2 * kHd + 16), size_t(pos + 512) * s.KV * (4 * kHd));
+        }
+    }
+    {
+        // GQA16 Q8 prepare supports KV in {1, 2}; probe requested KV=4 first and fall back explicitly.
+        alignas(64) static float f[64];
+        alignas(64) static int8_t b[128];
+        alignas(64) static half h[32];
+        int kv = 2;
+        mu::GqaXmxQ8Args probe;
+        if (mu::gqa16_xmx_q8_prepare<false>(probe, f, {b, h, b, h}, f, 1, 4096, 32, 4, kHd, kScale, 0, static_cast<const mu::TreeDeviceMeta*>(nullptr), 1)) {
+            kv = 4;
+            std::printf("NOTE GQA16 bench uses requested n_heads=32 n_kv_heads=4\n");
+        } else {
+            std::printf("NOTE GQA16 n_kv_heads=4 refused by gqa16_xmx_q8_prepare; using supported n_heads=32 n_kv_heads=2\n");
+        }
+        Layers lv(q, kBenchLayers, 32768 + 64, kv);
+        Buffer<float> x(q, size_t(32) * 32 * kHd), out(q, size_t(32) * 32 * kHd);
+        std::vector<float> hx(size_t(32) * 32 * kHd, 0.5f);
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = normal(uint32_t(i)) * 0.5f;
+        x.put(hx);
+        auto run_cell = [&](auto wide_tag, int M, int pos) {
+            constexpr bool WIDE = decltype(wide_tag)::value;
+            std::vector<mu::GqaXmxQ8ArgsOf<WIDE>> aq(kBenchLayers);
+            std::vector<mu::GqaXmxArgsOf<WIDE>> af(kBenchLayers);
+            int splits = 0;
+            for (int l = 0; l < kBenchLayers; ++l) {
+                mu::GqaQ8Cache qc{lv.l[l].k->p, lv.l[l].ks->p, lv.l[l].v->p, lv.l[l].vs->p};
+                if (!gqa_prepare_q8<WIDE>(aq[l], x.p, qc, out.p, {{32, kv}, M, pos, 0, nullptr}, kScale, 0, 0))
+                    throw std::runtime_error("bench gqa q8 prepare refused");
+                if (!gqa_prepare_f16<WIDE>(af[l], x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p,
+                                           {{32, kv}, M, pos, 0, nullptr}, kScale, 0, aq[l].splits))
+                    throw std::runtime_error("bench gqa f16 prepare refused");
+                splits = aq[l].splits;
+            }
+            std::vector<Arm> arms{
+                {"w2k-q8", false, [&, aq](int l) mutable {
+                     auto a = aq[l];
+                     (void)mu::submit_gqa16_xmx_q8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, a, out.p, nullptr, mu::GqaGateQuant{});
+                 }},
+                {"w2p-s8", false, [&, aq](int l) mutable {
+                     auto a = aq[l];
+                     (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, a, out.p, nullptr, mu::GqaGateQuant{});
+                 }},
+                {"f16-xmx", true, [&, af](int l) mutable {
+                     auto a = af[l];
+                     (void)mu::submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, a, out.p, nullptr, mu::GqaGateQuant{});
+                 }},
+            };
+            bench_abba(q, flush, "gqa M=" + std::to_string(M) + " pos=" + std::to_string(pos) + " s=" + std::to_string(splits) +
+                                  " KV=" + std::to_string(kv),
+                       arms, rounds, size_t(pos + M) * kv * (2 * kHd + 16), size_t(pos + M) * kv * (4 * kHd));
+        };
+        run_cell(std::bool_constant<false>{}, 1, 4096);
+        run_cell(std::bool_constant<false>{}, 1, 16384);
+        run_cell(std::bool_constant<false>{}, 16, 4096);
+        run_cell(std::bool_constant<false>{}, 16, 16384);
+        run_cell(std::bool_constant<false>{}, 16, 32768);
+        run_cell(std::bool_constant<true>{}, 32, 16384);
+    }
+}
+
+struct Options {
+    bool bench = true;
+    int rounds = 5;
+    std::string only;
+    bool runs(const char* g) const { return only.empty() || only == g; }
+};
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Options o;
+    try {
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--no-bench") o.bench = false;
+            else if (a == "--rounds" && i + 1 < argc) o.rounds = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--only" && i + 1 < argc) o.only = argv[++i];
+            else throw std::invalid_argument("unknown argument " + a);
+        }
+        sycl::queue q(sycl::gpu_selector_v,
+                      [](sycl::exception_list l) { for (auto& e : l) std::rethrow_exception(e); },
+                      sycl::property::queue::in_order{});
+        const auto dev = q.get_device().get_info<sycl::info::device::name>();
+        std::printf("DEV %s driver %s\n", dev.c_str(), q.get_device().get_info<sycl::info::device::driver_version>().c_str());
+        std::fflush(stdout);
+        check(dev.find("B70") != std::string::npos, "expected an Arc Pro B70, got " + dev);
+        Rig r(q);
+        if (o.runs("refuse")) refuse_tests(q, r);
+        if (o.runs("fa2")) fa2_tests(r);
+        if (o.runs("gqa")) gqa_tests(r);
+        if (o.runs("poison")) {
+            fa2_poison_tests(r);
+            gqa_poison_tests(r);
+        }
+        if (o.bench && o.runs("bench")) bench_tests(q, o.rounds);
+        std::printf("SKIPS=%d\n", skips);
+    } catch (const std::exception& e) {
+        std::printf("FAIL exception: %s\n", e.what());
+        ++failures;
+    }
+    std::printf("GPU_MUSE_2P_Q8KV %s checks=%d failures=%d\n", failures ? "FAIL" : "PASS", checks, failures);
+    std::fflush(stdout);
+    return failures ? 1 : 0;
+}

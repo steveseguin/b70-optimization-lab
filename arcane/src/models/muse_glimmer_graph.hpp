@@ -451,6 +451,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Wave-2K, auto | 1 | 0: the same two on layers with Q8_0 K/V, in Balanced and Speed. Each needs its switch above.
     const bool fa2_128_q8_ = fa2_128_ && muse::env_auto_switch("B70_MUSE_FA2_128_Q8");
     const bool gqa16_xmx_q8_ = gqa16_xmx_ && muse::env_auto_switch("B70_MUSE_GQA16_XMX_Q8");
+    // Wave-2P, 1 (default) | 0: those two multiply the int8 values themselves (s8 DPAS). 0 keeps the FP16 products of Wave-2K.
+    const bool q8_kv_s8_dpas_ = env_flag("B70_MUSE_Q8_KV_S8_DPAS", true);
     // Wave-2M, auto | 1 | 0. FA2_128_EXACT: prompt attention with FP16 K/V in Lossless, with the bits of the kernel it replaces, which
     // B70_FA_XMX=0 and B70_FA_XMX_EXT=0 turn off. DF2_FAST_DRAFT: in Lossless the drafter alone runs its Balanced kernels. The target
     // still checks every draft with the exact ones, so the tokens stay the same.
@@ -1591,8 +1593,9 @@ public:
             return !f16 && !q8 ? "off" : f16 && q8 ? "on (f16+q8)" : !hybrid_kv_ ? (q8 ? "on (q8)" : "on (f16)") : q8 ? "global (q8)" : "swa (f16)";
         };
         const bool xmx = quality_.xmx && tp_ == 1;
-        std::fprintf(stderr, "[Muse] attention: K/V %s, FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off)\n",
-                     kv.c_str(), on_kv(fa2_128_, fa2_128_q8_), gqa16_decode_ ? "on" : "off", on_kv(xmx && gqa16_xmx_, xmx && gqa16_xmx_q8_));
+        std::fprintf(stderr, "[Muse] attention: K/V %s, FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off), Q8 K/V s8 DPAS %s\n",
+                     kv.c_str(), on_kv(fa2_128_, fa2_128_q8_), gqa16_decode_ ? "on" : "off", on_kv(xmx && gqa16_xmx_, xmx && gqa16_xmx_q8_),
+                     q8_kv_s8_dpas_ && has_q8 && (fa2_128_q8_ || (xmx && gqa16_xmx_q8_)) ? "on" : "off");
         std::fprintf(stderr, "[Muse] FA2-128 exact prompt (0-ULP, FP16 K/V, M>=32): %s\n",
                      !fa2_128_exact_ ? "off" : quality_.q8_kv ? (hybrid_kv_ && !fa2_128_ ? "on (swa)" : "on (swa fallback)") : fa2_128_ ? "on (lossless; fallback if fast declines)" : "on (every mode)");
         if (wide_rows_) {   // every matrix on the int8 kernels, or none of it
@@ -2829,9 +2832,9 @@ private:
                     if constexpr (Q8) {
                         const muse::GqaQ8Cache kv{w.k_q8, w.k_sc, w.v_q8, w.v_sc};
                         launched = wide ? muse::try_launch_muse_gqa16_xmx_q8_wide(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
-                                                                                  scale, w.plan.window, wide, gq, &gated_records)
+                                                                                  scale, w.plan.window, wide, gq, &gated_records, q8_kv_s8_dpas_)
                                         : muse::try_launch_muse_gqa16_xmx_q8(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
-                                                                             scale, w.plan.window, meta, gq, &gated_records);
+                                                                             scale, w.plan.window, meta, gq, &gated_records, q8_kv_s8_dpas_);
                     } else {
                         launched = wide ? muse::try_launch_muse_gqa16_xmx_wide(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                                scale, w.plan.window, wide, gq, &gated_records)
@@ -2860,10 +2863,10 @@ private:
                 return;
             }
             if constexpr (Q8) {
-                if (muse::fa2_128_q8_policy_enabled(fa2_128_q8_, lossless, true, verify_mode_on()) &&
-                    muse::try_launch_fa2_128_q8(queue, {a.q, w.k_q8, w.v_q8, w.k_sc, w.v_sc, attn, M, kv_pos, h.h_local, h.kv_local,
-                                                        w.plan.window, scale}, D))
-                    return;
+                if (muse::fa2_128_q8_policy_enabled(fa2_128_q8_, lossless, true, verify_mode_on())) {
+                    const muse::Fa2Q8Args fa{a.q, w.k_q8, w.v_q8, w.k_sc, w.v_sc, attn, M, kv_pos, h.h_local, h.kv_local, w.plan.window, scale};
+                    if (q8_kv_s8_dpas_ ? muse::try_launch_fa2_128_q8_s8(queue, fa, D) : muse::try_launch_fa2_128_q8(queue, fa, D)) return;
+                }
             } else {
                 if (muse::fa2_128_policy_enabled(fa2_128_, lossless, false, verify_mode_on()) &&
                     muse::try_launch_fa2_128(queue, {a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local,
