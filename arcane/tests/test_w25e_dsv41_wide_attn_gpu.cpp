@@ -7,7 +7,7 @@
 #include <type_traits>
 
 using namespace b70::dsv41_attn;
-static_assert(kMaxWideSlots == 32 && kKernelMaxSlots == 16 && std::is_trivially_copyable_v<WideAttnSlots> &&
+static_assert(kMaxWideSlots == 64 && kKernelMaxSlots == 16 && std::is_trivially_copyable_v<WideAttnSlots> &&
               std::is_trivially_copyable_v<WideTopkSlots>);
 
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)

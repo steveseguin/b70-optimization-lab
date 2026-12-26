@@ -710,7 +710,7 @@ class DeepSeek41W30CDsparkTpHeadCpuTests(unittest.TestCase):
         base_rev = "c70ecd76e6"
         def _git_show(rev: str, path: str) -> str | None:
             try:
-                cp = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=REPO_ROOT, capture_output=True, text=True, timeout=10)
+                cp = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=ROOT, capture_output=True, text=True, timeout=10)
                 return cp.stdout if cp.returncode == 0 else None
             except Exception:
                 return None

@@ -10,12 +10,14 @@
 
 namespace b70::dsv41_attn {
 
-// Wave-25H: the scheduler holds up to 32 live sequences. Every device kernel
-// still sees at most kKernelMaxSlots, so its argument block and 15-way
-// select_arg are unchanged. Launchers run [0,16), [16,M) as in-order slices.
-inline constexpr int kMaxWideSlots = 32;
+// Wave-25H / Wave-32: the scheduler holds up to 64 live sequences. That is a bound
+// of the host descriptors only. A device kernel sees at most kKernelMaxSlots, or
+// kWide32Slots for the Wave-28W top-k stages, so every argument block and its
+// select_arg are unchanged. Launchers run the rest as in-order slices.
+inline constexpr int kMaxWideSlots = 64;
+inline constexpr int kWide32Slots = 32;
 inline constexpr int kKernelMaxSlots = 16;
-static_assert(kMaxWideSlots % kKernelMaxSlots == 0 && kKernelMaxSlots * 4 <= 64,
+static_assert(kMaxWideSlots % kWide32Slots == 0 && kWide32Slots % kKernelMaxSlots == 0 && kKernelMaxSlots * 4 <= 64,
               "split-K packs four bits per kernel slot into uint64_t");
 
 // Count and allocation passes use the same maximum. Wide rows have independent windows.
@@ -36,6 +38,24 @@ inline constexpr WideSlice wide_slice(int M, int i) {
     const int first = i * kKernelMaxSlots;
     return {first, std::min(kKernelMaxSlots, M - first)};
 }
+
+// Wave-32: slices of at most kWide32Slots rows for the 32-slot kernels: [0,32), [32,M).
+inline constexpr int wide32_slice_count(int M) {
+    return M <= 0 ? 0 : (M + kWide32Slots - 1) / kWide32Slots;
+}
+inline constexpr WideSlice wide32_slice(int M, int i) {
+    const int first = i * kWide32Slots;
+    return {first, std::min(kWide32Slots, M - first)};
+}
+// The same count of slices with even lengths: M = 34..64 gives two of 17..32 rows. The INT8 consumers of the wide
+// attention output need at least 17 rows, so the attention and wo_a must both cut here.
+inline constexpr WideSlice wide32_even_slice(int M, int i) {
+    if (M <= kWide32Slots) return {0, M};
+    const int half = (M + 1) / 2;
+    return i ? WideSlice{half, M - half} : WideSlice{0, half};
+}
+static_assert(wide32_slice_count(32) == 1 && wide32_slice_count(33) == 2 && wide32_slice_count(kMaxWideSlots) == 2 &&
+              wide32_even_slice(64, 1).first == 32 && wide32_even_slice(34, 1).count == 17);
 
 // Host-only descriptors never dereference these pointers. Declaring a
 // sycl::half class would conflict with the SYCL implementation's alias.
@@ -80,6 +100,42 @@ using WideAttnSlots = WideAttnSlotsN<kMaxWideSlots, WideFp4Slabs<kMaxWideSlots>>
 using WideTopkSlots = WideTopkSlotsN<kMaxWideSlots, WideFp4Slabs<kMaxWideSlots>>;
 using KernelWideAttnSlots = WideAttnSlotsN<kKernelMaxSlots>;
 using KernelWideTopkSlots = WideTopkSlotsN<kKernelMaxSlots>;
+
+// Rows x of a host descriptor as a host descriptor of its own, rows 0..x.count (Wave-32, 32-row slices).
+inline WideAttnSlots shift_wide_slots(const WideAttnSlots& s, WideSlice x) {
+    WideAttnSlots k{};
+    for (int i = 0; i < x.count; ++i) {
+        const int m = x.first + i;
+        k.ring_f16[i] = s.ring_f16[m];
+        k.comp_rows_f16[i] = s.comp_rows_f16[m];
+        k.pos[i] = s.pos[m];
+        k.prev[i] = s.prev[m];
+        k.k_sel[i] = s.k_sel[m];
+        k.n_comp[i] = s.n_comp[m];
+        k.fp4.slab[i] = s.fp4.slab[m];
+    }
+    k.fp4.rows = s.fp4.rows;
+    return k;
+}
+
+inline WideTopkSlots shift_wide_slots(const WideTopkSlots& s, WideSlice x) {
+    WideTopkSlots k{};
+    for (int i = 0; i < x.count; ++i) {
+        const int m = x.first + i;
+        k.comp_rows_f16[i] = s.comp_rows_f16[m];
+        k.cand_in[i] = s.cand_in[m];
+        k.cand_out[i] = s.cand_out[m];
+        k.topk_out[i] = s.topk_out[m];
+        k.pos[i] = s.pos[m];
+        k.n_comp[i] = s.n_comp[m];
+        k.k_blk_in[i] = s.k_blk_in[m];
+        k.k_blk_out[i] = s.k_blk_out[m];
+        k.k_sel_out[i] = s.k_sel_out[m];
+        k.fp4.slab[i] = s.fp4.slab[m];
+    }
+    k.fp4.rows = s.fp4.rows;
+    return k;
+}
 
 inline KernelWideAttnSlots slice_wide_slots(const WideAttnSlots& s, WideSlice x) {
     KernelWideAttnSlots k{};
@@ -857,14 +913,14 @@ struct TopkTile {
 };
 
 struct TopkDedupWide32Args {
-    const int32_t* cand_in[kMaxWideSlots];
-    int32_t n_comp[kMaxWideSlots], k_blk_in[kMaxWideSlots];
+    const int32_t* cand_in[kWide32Slots];
+    int32_t n_comp[kWide32Slots], k_blk_in[kWide32Slots];
     int32_t* ids;
     int stride, block_offset, bs;
 };
 
 struct TopkDpasWide32Base {
-    int32_t n_comp[kMaxWideSlots], k_blk_in[kMaxWideSlots];
+    int32_t n_comp[kWide32Slots], k_blk_in[kWide32Slots];
     const float *iq, *iw;
     float* scores;
     int32_t* ids;
@@ -872,12 +928,12 @@ struct TopkDpasWide32Base {
     int wgs, iters;
 };
 struct TopkDpasWide32Args : TopkDpasWide32Base {
-    const sycl::half* comp_rows_f16[kMaxWideSlots];
+    const sycl::half* comp_rows_f16[kWide32Slots];
     void set_rows(const WideTopkSlots& s, int M) { std::copy_n(s.comp_rows_f16, M, comp_rows_f16); }
     [[gnu::always_inline]] const sycl::half* keys(int m) const { return at(comp_rows_f16, m); }
 };
 struct TopkDpasWide32Fp4Args : TopkDpasWide32Base {   // 16 bytes more
-    const uint8_t* slab[kMaxWideSlots];
+    const uint8_t* slab[kWide32Slots];
     size_t data_off, scale_off;
     void set_rows(const WideTopkSlots& s, int M) {
         std::copy_n(s.fp4.slab, M, slab);
@@ -893,8 +949,8 @@ struct TopkDpasWide32Fp4Args : TopkDpasWide32Base {   // 16 bytes more
 };
 
 struct TopkMergeWide32Args {
-    int32_t *cand_out[kMaxWideSlots], *topk_out[kMaxWideSlots];
-    int32_t n_comp[kMaxWideSlots], k_blk_in[kMaxWideSlots], k_blk_out[kMaxWideSlots], k_sel_out[kMaxWideSlots];
+    int32_t *cand_out[kWide32Slots], *topk_out[kWide32Slots];
+    int32_t n_comp[kWide32Slots], k_blk_in[kWide32Slots], k_blk_out[kWide32Slots], k_sel_out[kWide32Slots];
     float* scores;
     int32_t* ids;
     TopkTile t;
@@ -1078,7 +1134,7 @@ template<bool FP4 = false>
 inline void select_topk_wide32(sycl::queue& q, const WideTopkSlots& s, const TopkPlan& p, const float* iq,
                                const float* iw, int M, float* scores, int32_t* idx, const detail::Layout& layout,
                                int bs) {
-    require(M > kKernelMaxSlots && M <= kMaxWideSlots, "Invalid 32-slot wide selection");
+    require(M > kKernelMaxSlots && M <= kWide32Slots, "Invalid 32-slot wide selection");
     TopkDedupWide32Args d{};
     typename TopkDpasWide32KernelT<FP4>::Args c{};
     c.set_rows(s, M);
@@ -1129,7 +1185,8 @@ inline void select_topk_wide32(sycl::queue& q, const WideTopkSlots& s, const Top
 // cand_in[m] selects restricted scoring for that slot only. The lengths are
 // host outputs, assigned before return. Device outputs follow queue order.
 // Slice i uses scratch rows [16 i, 16 i + n) exactly as one M-row launch would.
-// wide32 (needs dpas_scorer): 17..32 slots take that one launch per stage, with equal bits.
+// wide32 (needs dpas_scorer): 17..32 slots take that one launch per stage, with equal bits; 33..64 slots run as
+// [0,32), [32,M), a tail of 1..16 slots through the 16-slot kernels.
 // merge_wide (Wave-28Y): slices of 1..16 slots merge with 512 or 1024 lanes instead of 256, with equal bits.
 inline bool select_lightning_topk_wide(
     sycl::queue& q, WideTopkSlots& slots, const float* iq, const float* iw, int M, int ratio,
@@ -1150,8 +1207,37 @@ inline bool select_lightning_topk_wide(
         const bool dpas_al16 = ((uintptr_t(scores) | uintptr_t(idx)) & 15u) == 0 && (layout.stride() & 3) == 0;
         if (wide32 && dpas_scorer && dpas_al16 && max_wg >= 256) {
             slots = all;
-            if (slots.fp4.on()) select_topk_wide32<true>(q, slots, plan, iq, iw, M, scores, idx, layout, bs);
-            else select_topk_wide32(q, slots, plan, iq, iw, M, scores, idx, layout, bs);
+            if (M <= kWide32Slots) {
+                if (slots.fp4.on()) select_topk_wide32<true>(q, slots, plan, iq, iw, M, scores, idx, layout, bs);
+                else select_topk_wide32(q, slots, plan, iq, iw, M, scores, idx, layout, bs);
+                return true;
+            }
+            // Wave-32: the whole batch is validated above. Each slice then runs what a batch of its own length would.
+            for (int i = 0; i < wide32_slice_count(M); ++i) {
+                const WideSlice x = wide32_slice(M, i);
+                const size_t off = plan.total ? size_t(x.first) * size_t(layout.stride()) : 0;
+                const float* siq = iq ? iq + size_t(x.first) * kIdxHeads * kIdxDim : nullptr;
+                const float* siw = iw ? iw + size_t(x.first) * kIdxHeads : nullptr;
+                float* ss = scores ? scores + off : nullptr;
+                int32_t* si = idx ? idx + off : nullptr;
+                const size_t sc = scores_cap - std::min(scores_cap, off), ic = idx_cap - std::min(idx_cap, off);
+                const auto run = [&]<bool FP4>() {
+                    if (x.count <= kKernelMaxSlots) {
+                        KernelWideTopkSlots ks = slice_wide_slots(slots, x);
+                        select_topk_wide_slice<FP4>(q, ks, slice_wide_slabs(slots.fp4, x), siq, siw, x.count, ratio,
+                                                    pick_cand_blocks, ss, sc, si, ic, top_k_rows, bs, cand_topk_blocks,
+                                                    fast_topk, dpas_scorer, merge_wide);
+                        return;
+                    }
+                    WideTopkSlots part = shift_wide_slots(slots, x);
+                    Buffers own;
+                    const TopkPlan p = plan_topk(part, part.fp4, x.count, ratio, pick_cand_blocks, top_k_rows, bs,
+                                                 cand_topk_blocks, layout, ss, sc, si, ic, siq, siw, dpas_scorer, own);
+                    select_topk_wide32<FP4>(q, part, p, siq, siw, x.count, ss, si, layout, bs);
+                };
+                if (slots.fp4.on()) run.template operator()<true>();
+                else run.template operator()<false>();
+            }
             return true;
         }
         any = plan.total > 0;

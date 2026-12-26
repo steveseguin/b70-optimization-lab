@@ -22,7 +22,7 @@ namespace a = b70::dsv41_attn;
 
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(std::string("failed: ") + #expr + " line " + std::to_string(__LINE__)); } while (false)
 
-static_assert(g::kMaxWideSlots == 32 && a::kMaxWideSlots == 32 && a::kKernelMaxSlots == 16);
+static_assert(g::kMaxWideSlots == 64 && a::kMaxWideSlots == 64 && a::kKernelMaxSlots == 16);
 // The device descriptors keep their Wave-25E 16-slot size (832 B for top-k).
 static_assert(sizeof(a::KernelWideAttnSlots) == 16 * (2 * sizeof(void*) + 4 * sizeof(int32_t)));
 static_assert(sizeof(a::KernelWideTopkSlots) == 16 * (4 * sizeof(void*) + 5 * sizeof(int32_t)));

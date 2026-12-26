@@ -52,6 +52,10 @@
 // Wave-31 (--kv fp4): FP4 = true in the two H64 kernels reads the compressed rows from an FP4 slab and dequantizes them to FP16
 // on their way into the K and V tiles. Only the default forms exist (single P and Q, fused ring row); with anything else the
 // launchers return false before they submit a kernel, and the callers take attend_and_update_window_dpas(_wide).
+//
+// Wave-32: wide steps of 33..64 slots run as two launches of 17..32 (17 + 16 at 33), at::wide32_even_slice. Every kernel
+// keeps kWideKernelSlots slots and its argument block. Every slice writes the output block of a batch of its own length, so
+// INT8 rows are two independent blocks, NOT woa_rows(attn, M): see try_attend_wide_woa_int8.
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "xe2_dsv41_wide_attn.hpp"
 #include "deepseek41_q8p_int8_fast.hpp"
@@ -763,10 +767,14 @@ inline bool try_attend_and_update_window(
     return true;
 }
 
+// Slots of one kernel. 33..64 slots take two launches.
+inline constexpr int kWideKernelSlots = 32;
+static_assert(kWideKernelSlots == at::kWide32Slots);
+
 // One work-group per (slot, 32 heads). Base::run sees the slot as token 0, as in GroupedMlaDpasWideKernel.
 struct WideWholeKernel {
     using Base = at::dpas_detail::GroupedMlaDpasKernel<4, false, true, true, true>;
-    static constexpr int kSlots = at::kMaxWideSlots;
+    static constexpr int kSlots = kWideKernelSlots;
     const float *queries, *sinks;
     const int32_t* topk;
     const sycl::half* scratch;
@@ -776,8 +784,8 @@ struct WideWholeKernel {
     float scale;
     at::detail::Rope rope;
     uintptr_t comp_base;             // address of minimum slot allocation; slot m starts at comp_base + 64 * comp_off[m]
-    uint32_t comp_off[kSlots]{};
-    uint32_t pos_sel[kSlots]{};      // pos << 10 | k_sel
+    uint32_t comp_off[kWideKernelSlots]{};
+    uint32_t pos_sel[kWideKernelSlots]{};      // pos << 10 | k_sel
     static_assert(at::kTopK < 1024);
 
     // a[m] with one vector compare. A 31-way wide_detail::select_arg needs a per-thread memory buffer.
@@ -1560,15 +1568,16 @@ struct WriteRingFromKvKernel {
 // Card-4 crossover against split-K S = 8; see the Wave-28G report.
 inline constexpr int kWideWholeMinM = 13;
 
-constexpr bool direct_fetch(int M) { return M <= at::kKernelMaxSlots || M == at::kMaxWideSlots; }   // Card-4 crossover
+constexpr bool direct_fetch(int M) { return M <= at::kKernelMaxSlots || M == kWideKernelSlots; }   // Card-4 crossover
 
 
 // WideDirectH64Kernel against WideDirectKernel, cold L2: 1.00-1.02x at 17..20 slots, 1.08-1.12x at 22..31, 1.18x at 32.
+// M is the whole batch, so both slices of 33 slots take it.
 constexpr bool use_wide_h64(int M) { return M >= 17 && M <= at::kMaxWideSlots; }
 
 // False: a ring or kv is not 64-byte aligned, or the rings are more than 256 GiB apart. The caller then stages the windows.
 inline bool find_rings(const at::WideAttnSlots& slots, int M, const float* kv, WideRings& r) {
-    if (M <= 0) return false;
+    if (M <= 0 || M > kWideKernelSlots) return false;
     uintptr_t lo = UINTPTR_MAX, hi = 0;
     for (int m = 0; m < M; ++m) {
         const auto p = reinterpret_cast<uintptr_t>(slots.ring_f16[m]);
@@ -1601,10 +1610,26 @@ inline uintptr_t slot_comp(const at::WideAttnSlots& s, int m) {
 
 // Wave-29M: try_attend_wide with FP16 queries q_hf will run WideDirectH64Kernel<true, false, false, true>. Reads only the rings,
 // positions and compressed rows of the slots, not k_sel, so it can be asked before the top-k of the block is known.
+// batch: only for the slices of 33..64 slots, the slots of the whole batch.
 inline bool q_hf_wide_ok(const sycl::queue& q, const at::WideAttnSlots& slots, const sycl::half* q_hf, const float* kv,
-                         int M, int ratio, bool direct, bool h64, bool fuse_ring, bool single_p, bool single_q) {
-    if (!dsv41_q8p_int8::al64(q_hf) || !kv || !q.is_in_order() || !use_wide_h64(M) || ratio < 0 || ratio > 2 || !direct || !h64 ||
-        !fuse_ring || !single_p || !single_q ||
+                         int M, int ratio, bool direct, bool h64, bool fuse_ring, bool single_p, bool single_q, int batch = 0) {
+    if (M > kWideKernelSlots) {
+        if (M > at::kMaxWideSlots || batch || !q_hf || !kv) return false;
+        uintptr_t ring[at::kMaxWideSlots];   // the slices only see their own rings
+        for (int m = 0; m < M; ++m) ring[m] = reinterpret_cast<uintptr_t>(slots.ring_f16[m]);
+        std::sort(ring, ring + M);
+        for (int m = 1; m < M; ++m)
+            if (ring[m] - ring[m - 1] < size_t(at::wide_detail::window) * sizeof(sycl::half)) return false;
+        for (int i = 0; i < at::wide32_slice_count(M); ++i) {
+            const at::WideSlice x = at::wide32_even_slice(M, i);
+            if (!q_hf_wide_ok(q, at::shift_wide_slots(slots, x), q_hf + size_t(x.first) * at::wide_detail::width,
+                              kv + size_t(x.first) * at::kHeadDim, x.count, ratio, direct, h64, fuse_ring, single_p, single_q, M))
+                return false;
+        }
+        return true;
+    }
+    if (!dsv41_q8p_int8::al64(q_hf) || !kv || !q.is_in_order() || !use_wide_h64(batch ? batch : M) ||
+        ratio < 0 || ratio > 2 || !direct || !h64 || !fuse_ring || !single_p || !single_q ||
         q.get_device().get_info<sycl::info::device::local_mem_size>() < RaggedH64Kernel<true>::SLM)
         return false;
     uintptr_t lo = UINTPTR_MAX, hi = 0;
@@ -1619,15 +1644,16 @@ inline bool q_hf_wide_ok(const sycl::queue& q, const at::WideAttnSlots& slots, c
     WideRings r{};
     return !(hi > lo && (hi - lo) / 64 > UINT32_MAX) && find_rings(slots, M, kv, r) && rings_disjoint(r, M);
 }
-// wide_detail::check_wide_batch, whose query span is FP32, for FP16 queries.
+// wide_detail::check_wide_batch, whose query span is FP32, for FP16 queries. hf: M rows of hf_pitch halves.
 inline void check_wide_q_hf(const at::WideAttnSlots& slots, const sycl::half* q_hf, const float* kv, const float* sinks,
-                            const int32_t* topk, int M, int ratio, sycl::half* scratch, sycl::half* hf, float* sx) {
+                            const int32_t* topk, int M, int ratio, sycl::half* scratch, sycl::half* hf, float* sx,
+                            size_t hf_pitch = size_t(at::wide_detail::width)) {
     namespace w = at::wide_detail;
     const size_t n = size_t(M) * w::width;
     w::Buffers b;
     b.add({scratch, size_t(M) * w::window}, true, 4);
-    b.add({hf, n}, true, 64);
-    b.add({sx, n / 32}, true, 64);
+    b.add({hf, size_t(M) * hf_pitch}, true, 64);
+    b.add({sx, sx || hf_pitch == size_t(w::width) ? n / 32 : 0}, true, 64);
     b.add({q_hf, n}, false, 64);
     b.add({kv, size_t(M) * at::kHeadDim}, false);
     b.add({sinks, size_t(at::kHeads)}, false);
@@ -1646,27 +1672,30 @@ inline void check_wide_q_hf(const at::WideAttnSlots& slots, const sycl::half* q_
     b.add({topk, size_t(extent)}, false);
 }
 
-// attend_and_update_window_dpas_wide(H32_SPLIT_SLM, fused pack, no split-K) in one attention launch. With q_hf, queries is null
-// and the call runs the FP16-query kernel or throws.
-inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
-                            const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
-                            sycl::half* out_hf, float* out_sx, int min_m = kWideWholeMinM, bool woa_int8 = false,
-                            bool direct = false, bool h64 = false, bool fuse_ring = false, bool single_p = false,
-                            bool single_q = false, const sycl::half* q_hf = nullptr) {
+// One launch of M <= kWideKernelSlots rows. batch: the slots of the whole step, M unless this is one of its slices; the
+// kernel choice follows it. Of a slice, the caller has checked the spans of the whole batch. submit = false stops before
+// the first launch and returns what the call would: false means that nothing was submitted.
+inline bool attend_wide_launch(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
+                               const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
+                               sycl::half* out_hf, float* out_sx, int min_m, bool woa_int8, bool direct, bool h64,
+                               bool fuse_ring, bool single_p, bool single_q, const sycl::half* q_hf, int batch, bool submit) {
     namespace w = at::wide_detail;
+    const bool slice = batch != M;
     if (q_hf)   // covers every return of false below
-        at::detail::require(!queries && out_hf && woa_int8 && M >= min_m &&
-                                q_hf_wide_ok(q, slots, q_hf, kv, M, ratio, direct, h64, fuse_ring, single_p, single_q) &&
+        at::detail::require(!queries && out_hf && woa_int8 && batch >= min_m &&
+                                q_hf_wide_ok(q, slots, q_hf, kv, M, ratio, direct, h64, fuse_ring, single_p, single_q,
+                                             slice ? batch : 0) &&
                                 std::all_of(slots.k_sel, slots.k_sel + M, [](int k) { return k >= 0; }),
                             "DSV41 wide MLA can not run FP16 queries here");
-    if (M < min_m || !out_hf) return false;
+    if (batch < min_m || !out_hf) return false;
     w::check_shape(q, M, ratio);
+    at::detail::require(M <= kWideKernelSlots, "DSV41 wide MLA slice above 32 slots");
     const bool fp4 = slots.fp4.on();
     if (fp4 && !q_hf &&
-        !(direct && h64 && fuse_ring && single_p && single_q && woa_int8 && use_wide_h64(M) &&
+        !(direct && h64 && fuse_ring && single_p && single_q && woa_int8 && use_wide_h64(batch) &&
           q.get_device().get_info<sycl::info::device::local_mem_size>() >= RaggedH64Kernel<true>::SLM))
         return false;
-    if (q_hf) check_wide_q_hf(slots, q_hf, kv, sinks, topk, M, ratio, scratch, out_hf, out_sx);
+    if (q_hf && !slice) check_wide_q_hf(slots, q_hf, kv, sinks, topk, M, ratio, scratch, out_hf, out_sx);
     uintptr_t lo = UINTPTR_MAX, hi = 0;
     for (int m = 0; m < M; ++m) {
         if (slots.pos[m] < 0 || slots.pos[m] >= (1 << 21) || slots.k_sel[m] < 0) return false;
@@ -1678,7 +1707,7 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
         }
     }
     if (hi > lo && (hi - lo) / 64 > UINT32_MAX) return false;
-    if (!q_hf) w::check_wide_batch(slots, queries, kv, sinks, topk, M, ratio, scratch, nullptr, out_hf, out_sx, nullptr, 0);
+    if (!q_hf && !slice) w::check_wide_batch(slots, queries, kv, sinks, topk, M, ratio, scratch, nullptr, out_hf, out_sx, nullptr, 0);
     WideWholeKernel k{q_hf ? reinterpret_cast<const float*>(q_hf) : queries, sinks, topk, scratch, out_hf, out_sx, ratio,
                       1.0f / std::sqrt(float(at::kHeadDim)), at::detail::resolve_rope(ratio), hi ? lo : 0};
     for (int m = 0; m < M; ++m) {
@@ -1697,6 +1726,7 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
         const bool rings_ok = find_rings(slots, M, kv, rings) && rings_disjoint(rings, M);
         at::detail::require(rings_ok || !q_hf, "DSV41 wide MLA invalid rings");
         if (!rings_ok) return false;
+        if (!submit) return true;
         const sycl::nd_range<1> slots64{size_t(M) * TH, TH};
         const size_t scale_off = fp4 ? ::b70::dsv41_kv_fp4::Fp4SlabLayout(size_t(slots.fp4.rows)).comp_scale_offset : 0;
         if (!fp4) q.parallel_for(slots64, WideDirectH64Kernel<true, false, false, true>{make_woa(), k, kv, rings});
@@ -1704,13 +1734,14 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
         else q.parallel_for(slots64, WideDirectH64Kernel<true, false, false, false, true>{make_woa(), k, kv, rings, scale_off});
         return true;
     }
+    if (!submit) return true;
     if (direct && find_rings(slots, M, kv, rings)) {
         // The attention reads the rings and nothing writes them until it is done (in-order queue).
         const auto go = [&]<bool FETCH>() {
             if (woa_int8) q.parallel_for(range, WideDirectKernel<true, FETCH>{make_woa(), k, kv, rings});
             else q.parallel_for(range, WideDirectKernel<false, FETCH>{WoaInt8Query{}, k, kv, rings});
         };
-        if (h64 && woa_int8 && use_wide_h64(M) &&
+        if (h64 && woa_int8 && use_wide_h64(batch) &&
             q.get_device().get_info<sycl::info::device::local_mem_size>() >= RaggedH64Kernel<true>::SLM) {
             constexpr size_t TH = RaggedH64Kernel<true>::TH;
             const sycl::nd_range<1> slots64{size_t(M) * TH, TH};
@@ -1751,7 +1782,77 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
     return true;
 }
 
-// attn: the 64-byte aligned [M, 32768] FP32 attention buffer; it receives woa_rows(attn, M).
+// 33..64 slots: the slices at::wide32_even_slice, each one attend_wide_launch. Row m of the output starts at
+// out_hf + m * w::width, or at out_f32 + m * w::width when out_f32 is non-null (FP32 storage). Everything that can
+// decline or throw does so before the first launch.
+inline bool attend_wide_slices(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
+                               const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
+                               sycl::half* out_hf, float* out_sx, int min_m, bool woa_int8, bool direct,
+                               bool h64, bool fuse_ring, bool single_p, bool single_q, const sycl::half* q_hf,
+                               float* out_f32 = nullptr) {
+    namespace w = at::wide_detail;
+    if (!q_hf && (M < min_m || (!out_hf && !out_f32))) return false;
+    w::check_shape(q, M, ratio);
+    if (!q_hf && (!queries || !kv || !scratch)) return false;
+    if (q_hf)   // of the whole batch: two slices could share a ring
+        at::detail::require(!queries && (out_hf || out_f32) && kv && scratch &&
+                                q_hf_wide_ok(q, slots, q_hf, kv, M, ratio, direct, h64, fuse_ring, single_p, single_q),
+                            "DSV41 wide MLA can not run FP16 queries here");
+    const auto slice_out = [&](size_t first) -> sycl::half* {
+        if (out_f32) return reinterpret_cast<sycl::half*>(out_f32 + first * w::width);
+        return out_hf + first * w::width;
+    };
+    const auto run = [&](bool submit) {
+        for (int i = 0; i < at::wide32_slice_count(M); ++i) {
+            const at::WideSlice x = at::wide32_even_slice(M, i);
+            const size_t first = size_t(x.first);
+            if (!attend_wide_launch(q, at::shift_wide_slots(slots, x), queries ? queries + first * w::width : nullptr,
+                                    kv + first * at::kHeadDim, sinks, topk ? topk + first * at::kTopK : nullptr, x.count, ratio,
+                                    scratch + first * w::window, slice_out(first),
+                                    out_sx ? out_sx + first * (w::width / 32) : nullptr, min_m, woa_int8, direct, h64, fuse_ring,
+                                    single_p, single_q, q_hf ? q_hf + first * w::width : nullptr, M, submit)) {
+                at::detail::require(!submit, "DSV41 wide MLA declined a checked slice");
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!run(false)) return false;
+    if (q_hf) check_wide_q_hf(slots, q_hf, kv, sinks, topk, M, ratio, scratch,
+                              out_f32 ? reinterpret_cast<sycl::half*>(out_f32) : out_hf, out_sx,
+                              out_f32 ? 2 * size_t(w::width) : size_t(w::width));
+    else if (out_f32)
+        w::check_wide_batch(slots, queries, kv, sinks, topk, M, ratio, scratch, out_f32, nullptr, nullptr, nullptr, 0);
+    else w::check_wide_batch(slots, queries, kv, sinks, topk, M, ratio, scratch, nullptr, out_hf, out_sx, nullptr, 0);
+    return run(true);
+}
+
+// attend_and_update_window_dpas_wide(H32_SPLIT_SLM, fused pack, no split-K) in one attention launch, two above 32 slots.
+// With q_hf, queries is null and the call runs the FP16-query kernel or throws. INT8 rows (woa_int8): woa_rows(out_hf, M)
+// up to 32 slots; above, woa_rows(out_hf + first * 32768 halves, count) for each at::wide32_even_slice.
+inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
+                            const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
+                            sycl::half* out_hf, float* out_sx, int min_m = kWideWholeMinM, bool woa_int8 = false,
+                            bool direct = false, bool h64 = false, bool fuse_ring = false, bool single_p = false,
+                            bool single_q = false, const sycl::half* q_hf = nullptr) {
+    if (M > kWideKernelSlots)
+        return attend_wide_slices(q, slots, queries, kv, sinks, topk, M, ratio, scratch, out_hf, out_sx,
+                                  min_m, woa_int8, direct, h64, fuse_ring, single_p, single_q, q_hf);
+    return attend_wide_launch(q, slots, queries, kv, sinks, topk, M, ratio, scratch, out_hf, out_sx, min_m, woa_int8, direct,
+                              h64, fuse_ring, single_p, single_q, q_hf, M, true);
+}
+
+// Block i of the INT8 rows that try_attend_wide_woa_int8 leaves in attn, for its rows at::wide32_even_slice(M, i). One
+// woa_rows(attn, M) would not do for two launches: its scales are [8 groups][pad32(M)] behind all M rows of codes, so a
+// launch over a part of the rows would need that stride and would zero the scales of rows that are not its own. Each block
+// starts where the FP32 rows of its slice would, and takes about a quarter of their bytes.
+inline dsv41_q8p_int8::Rows woa_wide_rows(float* attn, int M, int i) noexcept {
+    const at::WideSlice x = at::wide32_even_slice(M, i);
+    return woa_rows(attn + size_t(x.first) * at::wide_detail::width, x.count);
+}
+
+// attn: the 64-byte aligned [M, 32768] FP32 attention buffer; it receives woa_rows(attn, M), and above 32 slots
+// woa_wide_rows(attn, M, 0) and (attn, M, 1).
 inline bool try_attend_wide_woa_int8(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                                      const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
                                      float* attn, bool direct = false, bool h64 = false, bool fuse_ring = false,
@@ -1761,6 +1862,10 @@ inline bool try_attend_wide_woa_int8(sycl::queue& q, const at::WideAttnSlots& sl
         at::detail::require(!q_hf, "DSV41 wide MLA can not run FP16 queries here");
         return false;
     }
+    if (M > kWideKernelSlots)
+        return attend_wide_slices(q, slots, queries, kv, sinks, topk, M, ratio, scratch, nullptr,
+                                  nullptr, kMinRows, true, direct, h64, fuse_ring, single_p,
+                                  single_q, q_hf, attn);
     return try_attend_wide(q, slots, queries, kv, sinks, topk, M, ratio, scratch, reinterpret_cast<sycl::half*>(attn),
                            attn + size_t(M) * (at::kHeads * at::kHeadDim / 2), kMinRows, true, direct, h64, fuse_ring, single_p,
                            single_q, q_hf);

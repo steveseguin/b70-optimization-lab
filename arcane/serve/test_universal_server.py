@@ -3827,7 +3827,7 @@ class DeepSeek41ServingTest(unittest.TestCase):
             (["--cards", "0,01,1"], "Duplicate card"),
             (["--replica-cards", "0,1,2;2,3,4"], "must use disjoint cards"),
             (["--card", "-1"], "nonnegative card index"),
-            ([*self.SIX, "--slots", "33"], "supports --slots 1..32"),
+            ([*self.SIX, "--slots", "65"], "--slots must be 1..64"),
             ([*self.SIX, "--slots", "2", "--draft", draft], "--draft requires --slots 1"),
             ([*self.SIX, "--slots", "2", "--lookup", "2"], "requires --slots 1"),
             ([*self.SIX, "--mtp", "2"], "no --dflash or --mtp"),
@@ -3909,11 +3909,11 @@ class DeepSeek41ServingTest(unittest.TestCase):
                               ((["0,1,2,3,4,5,6,7,8"], 1, "", 0, 3, "", None), r"requires 1\.\.8 distinct"),
                               ((six, 2, "", 0, 3, "", None), "--lookup requires --slots 1"),
                               ((six, 2, "", 0, 0, str(self.draft), None), "--draft requires --slots 1"),
-                              ((six, 0, "", 0, 0, "", None), r"supports --slots 1\.\.32"),
-                              ((six, 33, "", 0, 0, "", None), r"supports --slots 1\.\.32")):
+                              ((six, 0, "", 0, 0, "", None), r"supports --slots 1\.\.64"),
+                              ((six, 65, "", 0, 0, "", None), r"supports --slots 1\.\.64")):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
                 server.validate_deepseek41_args(*args)
-        for wide_slots in (2, 4, 8, 16, 32):
+        for wide_slots in (2, 4, 8, 16, 32, 33, 48, 64):
             with self.subTest(wide_slots=wide_slots):
                 server.validate_deepseek41_args(six, wide_slots, "", 0, 0, "", None)
                 server.validate_deepseek41_args(six, wide_slots, "", -1, None, "", None)
@@ -3924,6 +3924,44 @@ class DeepSeek41ServingTest(unittest.TestCase):
                                  (int(lookup), "", None, "f16"))
         kwargs, _ = self._spawn_kwargs(*self.SIX, "--mode", "balanced", "--prompt-lookup", "3")
         self.assertEqual((kwargs["mode"], kwargs["lookup"], kwargs["draft"]), ("balanced", 3, ""))
+
+    def test_deepseek41_s64_wide_slots_accept_and_reject(self):
+        self.assertEqual(server.DEEPSEEK41_MAX_SLOTS, 64)
+        six = ["0,1,2,3,4,5"]
+        for wide_slots in (32, 33, 64):
+            with self.subTest(slots=wide_slots):
+                server.validate_deepseek41_args(six, wide_slots, "", 0, 0, "", None)
+                kwargs, _ = self._spawn_kwargs(*self.SIX, "--slots", str(wide_slots), "--mode", "balanced")
+                self.assertEqual(kwargs["slots"], wide_slots)
+                self.assertEqual(kwargs["kv"], "f16")
+
+        # Explicit FP4 KV with --slots 64 in balanced/speed mode is accepted.
+        server.validate_deepseek41_args(six, 64, "", 0, None, "", None)
+        for mode in ("balanced", "speed"):
+            kwargs, _ = self._spawn_kwargs(*self.SIX, "--slots", "64", "--kv", "fp4", "--mode", mode)
+            self.assertEqual((kwargs["slots"], kwargs["kv"], kwargs["mode"]), (64, "fp4", mode))
+
+        # Out-of-range slot counts and slot-1-only drafting/lookup are refused before spawn.
+        for n, lookup, draft, msg in (
+            (65, 0, "", "supports --slots 1..64"),
+            (0, 0, "", "supports --slots 1..64"),
+            (64, 0, str(self.draft), "--draft requires --slots 1"),
+            (64, 2, "", "--lookup requires --slots 1"),
+        ):
+            with self.subTest(val_err=(n, lookup, draft)), self.assertRaisesRegex(ValueError, msg):
+                server.validate_deepseek41_args(six, n, "", 0, lookup, draft, None)
+        for bad, msg in (
+            (["--slots", "65"], "--slots must be 1..64"),
+            (["--slots", "0"], "--slots must be 1..64"),
+            (["--slots", "64", "--draft", str(self.draft)], "--draft requires --slots 1"),
+            (["--slots", "64", "--lookup", "2"], "requires --slots 1"),
+        ):
+            with (self.subTest(main_reject=bad), patch.object(server, "_spawn_replicas") as spawn,
+                  contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as code):
+                server.main(["--engine-bin", "fake", "--model", str(self.model), *self.SIX, *bad])
+            self.assertEqual(code.exception.code, 2)
+            self.assertIn(msg, err.getvalue())
+            spawn.assert_not_called()
 
     def test_lookup_reaches_engine_and_must_be_confirmed(self):
         ready = (b"@@READY arch=deepseek41 ctx=8192 kv=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=4 mtp_adaptive=0 "

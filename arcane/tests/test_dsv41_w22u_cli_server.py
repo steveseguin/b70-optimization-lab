@@ -91,7 +91,7 @@ class ServerTest(unittest.TestCase):
                 self.assertIn("--moe-host-gb", self.refused("deepseek41", "--moe-host-gb", value))
         self.assertIn("--moe-host-gb", self.refused("deepseek41", "--moe-host-gb"))
         self.assertIn("1..8", self.refused("deepseek41", "--cards", "0,1,2,3,4,5,6,7,8"))
-        self.assertIn("--slots 1..32", self.refused("deepseek41", "--slots", "33"))
+        self.assertIn("1..64", self.refused("deepseek41", "--slots", "65"))
 
 
 class EngineTest(unittest.TestCase):

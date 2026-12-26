@@ -1724,7 +1724,7 @@ int main(int argc, char** argv) {
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
                 "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1, FP16 KV default),\n"
-                "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..32,\n"
+                "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..64,\n"
                 "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
@@ -2545,7 +2545,7 @@ int main(int argc, char** argv) {
 
     int speed_topk_cfg = speed_topk_cli;
     float speed_delta_cfg = speed_delta_set ? speed_delta_cli : b70::kSpeedDeltaDefault;
-    // DeepSeek-V4.1-Flash runs expert-parallel over 1..8 cards, 1..32 sequences, FP16 KV in every mode. Checked before
+    // DeepSeek-V4.1-Flash runs expert-parallel over 1..8 cards, 1..64 sequences, FP16 KV default (opt-in FP4 KV). Checked before
     // --print-dispatch so a wrong topology exits 2 without touching 154 GiB of weights.
     int dsv41_spec_k = 0;   // deepseek41 DSpark depth (0 = no drafter)
     if (detected_arch == "deepseek41") {
@@ -2554,12 +2554,15 @@ int main(int argc, char** argv) {
                          cards.size());
             return 2;
         }
-        if (slots < 1 || slots > 32) {
-            std::fprintf(stderr, "ERROR: deepseek41 supports --slots 1..32 (got %d)\n", slots);
+        const char* w64_env = std::getenv("B70_DSV41_WIDE64");
+        const int max_dsv41_slots = (w64_env && std::strcmp(w64_env, "0") == 0) ? 32 : 64;
+        if (slots < 1 || slots > max_dsv41_slots) {
+            std::fprintf(stderr, "ERROR: deepseek41 supports --slots 1..%d (got %d%s)\n", max_dsv41_slots, slots,
+                         max_dsv41_slots == 32 ? "; B70_DSV41_WIDE64=0" : "");
             return 2;
         }
         if (wide_bench > 0 && slots < 2) {
-            std::fprintf(stderr, "ERROR: deepseek41 --wide-bench requires --slots 2..32 (got %d)\n", slots);
+            std::fprintf(stderr, "ERROR: deepseek41 --wide-bench requires --slots 2..%d (got %d)\n", max_dsv41_slots, slots);
             return 2;
         }
         if (slots > 1 && !draft_path.empty()) {

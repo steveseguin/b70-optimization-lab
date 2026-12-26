@@ -3635,7 +3635,7 @@ FP16_KV_ONLY_ARCHS = ("deepseek41",)
 # or speed (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
 DEEPSEEK41_MAX_CARDS = 8
 DEEPSEEK41_EP_RANGE = (1, DEEPSEEK41_MAX_CARDS)
-DEEPSEEK41_MAX_SLOTS = 32
+DEEPSEEK41_MAX_SLOTS = 64
 DEEPSEEK41_MODES = ("lossless", "balanced", "speed")
 DSPARK_SPEC_MAX = 5
 # Wave-21X: prompt-lookup n-gram drafting (--lookup K, verified by the unchanged target) instead of a DSpark --draft.
@@ -3729,8 +3729,10 @@ def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mt
                 or len(set(map(int, ids))) != len(ids)):
             raise ValueError(f"deepseek41 requires 1..{DEEPSEEK41_MAX_CARDS} distinct non-negative card indices "
                              f"per replica, got {group!r}")
-    if not 1 <= slots <= DEEPSEEK41_MAX_SLOTS:
-        raise ValueError(f"deepseek41 supports --slots 1..{DEEPSEEK41_MAX_SLOTS} (got {slots})")
+    max_slots = 32 if os.environ.get("B70_DSV41_WIDE64") == "0" else DEEPSEEK41_MAX_SLOTS
+    if not 1 <= slots <= max_slots:
+        suffix = " (B70_DSV41_WIDE64=0)" if max_slots == 32 else ""
+        raise ValueError(f"deepseek41 supports --slots 1..{max_slots} (got {slots}){suffix}")
     if slots > 1 and draft:
         raise ValueError("deepseek41 --draft requires --slots 1")
     if dflash or mtp > 0:

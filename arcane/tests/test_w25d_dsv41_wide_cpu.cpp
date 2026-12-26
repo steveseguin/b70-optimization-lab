@@ -23,7 +23,7 @@ using b70::PrefixLcpTracker;
 
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error("failed: " #expr); } while (false)
 
-static_assert(kMaxWideSlots == 32);
+static_assert(kMaxWideSlots == 64);
 static_assert(std::is_same_v<decltype(b70::dsv41_supports_wide_prefix_cache),
                              bool(const b70::ModelGraphBase*) noexcept>);
 static_assert(std::is_same_v<decltype(b70::dsv41_restore_wide_slot_prefix),
