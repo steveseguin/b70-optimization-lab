@@ -1010,6 +1010,9 @@ jobs:
       - name: Test DeepSeek-V4.1-Flash Wave-30A lossless prefill fast-path contracts on CPU
         timeout-minutes: 2
         run: python3 -B -m unittest -v arcane/tests/test_dsv41_w30a_ll_pf_fast_cpu.py
+      - name: Test DeepSeek-V4.1-Flash Wave-30B distributed source-20 index contracts on CPU
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v arcane/tests/test_dsv41_w30b_dist_idx20_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

@@ -229,7 +229,28 @@ int main() try {
                 failures(pool, owner);
             }
     }
-    std::puts("W29H_EP_CPU_PASS overlap failures pinned_stage modes");
+    // Wave-30B regression: GCC 13 libstdc++ notify_all() lost-wakeup under SPIN_ITERS=0 (PR 113148).
+    {
+        setenv("B70_DSV41_EP6_SPIN_ITERS", "0", 1);
+        EpRankWorkerPool pool;
+        pool.start(kEpRanks - 1);
+        Ep6DispatchPeers peers{};
+        peers.count = kEpRanks - 1;
+        for (int i = 0; i < peers.count; ++i) peers.ranks[i] = i + 1;
+        std::atomic<int> sum{0};
+        for (int iter = 0; iter < 25000; ++iter) {
+            detail::ep6_parallel_dispatch(
+                pool, peers, true, false,
+                [](int) {},
+                [] {},
+                [&](int) { sum.fetch_add(1, std::memory_order_relaxed); },
+                [] {},
+                /*barrier_free=*/true);
+        }
+        CHECK(sum.load() == 25000 * peers.count);
+        unsetenv("B70_DSV41_EP6_SPIN_ITERS");
+    }
+    std::puts("W29H_EP_CPU_PASS overlap failures pinned_stage modes notify_stress");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "W29H_EP_CPU_FAIL %s\n", e.what());

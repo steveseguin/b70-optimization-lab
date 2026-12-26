@@ -1586,7 +1586,7 @@ public:
             if (!spin([&] { return s.done_seq.load(std::memory_order_acquire) == seq; })) {
                 s.joining.store(true, std::memory_order_seq_cst);
                 if (s.done_seq.load(std::memory_order_seq_cst) != seq)
-                    s.done_seq.wait(seq - 1, std::memory_order_acquire);
+                    s.done_seq.wait(seq - 1, std::memory_order_seq_cst);
                 s.joining.store(false, std::memory_order_relaxed);
             }
             if (!error) error.swap(s.error);
@@ -1695,7 +1695,8 @@ inline double ep6_parallel_dispatch(Pool& pool, const Ep6DispatchPeers& peers,
     if (prepack && barrier_free) {
         std::atomic<int> export_state{0};   // 0 = pending, 1 = ok, -1 = failed
         const auto publish = [&](int state) {
-            export_state.store(state, std::memory_order_release);
+            // SC store drains store buffer before GCC 13 libstdc++ _M_waiting() plain load (PR 113148).
+            export_state.store(state, std::memory_order_seq_cst);
             export_state.notify_all();
         };
         double start = 0.0;
@@ -1703,7 +1704,7 @@ inline double ep6_parallel_dispatch(Pool& pool, const Ep6DispatchPeers& peers,
             const ThreadModeScope scope(modes);
             prepare(r);
             if (!pool.spin([&] { return export_state.load(std::memory_order_acquire) != 0; }))
-                export_state.wait(0, std::memory_order_acquire);
+                export_state.wait(0, std::memory_order_seq_cst);
             if (export_state.load(std::memory_order_acquire) == 1) peer_work(r);
         };
         pool.run(peers.ranks.data(), peers.count, work, [&] {
@@ -1725,8 +1726,8 @@ inline double ep6_parallel_dispatch(Pool& pool, const Ep6DispatchPeers& peers,
     std::atomic<bool> failed{false};
     auto arrive = [&] {
         // The last arrival publishes every preparation (including any
-        // failure) through the release sequence, without a second pool.run.
-        if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) remaining.notify_all();
+        // failure) through SC before notify_all() (GCC 13 libstdc++ PR 113148).
+        if (remaining.fetch_sub(1, std::memory_order_seq_cst) == 1) remaining.notify_all();
     };
     auto prepare_and_wait = [&](auto&& fn) {
         try {
@@ -1739,7 +1740,7 @@ inline double ep6_parallel_dispatch(Pool& pool, const Ep6DispatchPeers& peers,
         arrive();
         if (!pool.spin([&] { return remaining.load(std::memory_order_acquire) == 0; })) {
             while (int n = remaining.load(std::memory_order_acquire))
-                remaining.wait(n, std::memory_order_acquire);
+                remaining.wait(n, std::memory_order_seq_cst);
         }
         return !failed.load(std::memory_order_relaxed);
     };
@@ -3082,6 +3083,8 @@ public:
     bool same_device() const noexcept { return same_device_; }
     EpP2pMode mode() const noexcept { return mode_; }
     bool edge_p2p(int src, int dst) const noexcept { return peer_ok_[dst][src]; }
+    int max_M() const noexcept { return max_M_; }
+    int mirror_chunk_rows() const noexcept { return mirror_rows_; }
     int p2p_edge_count() const noexcept {
         int n = 0;
         for (int d = 0; d < kEpRanks; ++d)
@@ -3256,6 +3259,143 @@ public:
             }
         }
         account(kMirror, t0, 2 * (nbytes + cb));
+    }
+
+    // 3a'. Wave-30B (#637): the source-20 selection of one prefill chunk on ranks 3, 4 and 5. Rank 3 keeps query rows
+    //      [0, m1), rank 4 takes [m1, m2) and rank 5 [m2, M). scatter_source20_idx, three selections, then
+    //      allgather_source20_idx; nothing else on this communicator may run in between.
+    //      Only the embedding, mirror-row and candidate regions are used: every other user of them is synchronous, so no
+    //      pending combine, owner-state read or pre-export can be reading what these two write.
+    bool can_dist_idx20() const noexcept {
+        constexpr int s = kSource20OwnerRank, a = kSource20MirrorRanks[0], b = kSource20MirrorRanks[1];
+        return peer_ok_[a][s] && peer_ok_[b][s] && peer_ok_[s][a] && peer_ok_[b][a] && peer_ok_[s][b] && peer_ok_[a][b];
+    }
+
+    // The new rows [row_offset, row_offset + n_new_rows) go to both mirrors (row pointers are the cache bases). src3_iq /
+    // src3_iw are the [M, dim] bases on rank 3; dst4_* receive rows [m1, m2) and dst5_* rows [m2, M), each from its start.
+    // Returns the phase for allgather_source20_idx. The pulls are still pending on the in-order queues of ranks 4 and 5:
+    // submit only device work there until the allgather, and wait both queues before unwinding from an exception.
+    int scatter_source20_idx(const sycl::half* src3_rows, sycl::half* dst4_rows, sycl::half* dst5_rows, int row_offset,
+                             int n_new_rows, const float* src3_iq, float* dst4_iq, float* dst5_iq, int iq_dim,
+                             const float* src3_iw, float* dst4_iw, float* dst5_iw, int iw_dim, int m1, int m2, int M) {
+        constexpr int s = kSource20OwnerRank, a = kSource20MirrorRanks[0], b = kSource20MirrorRanks[1];
+        constexpr const char* kSize = "scatter_source20_idx: payload exceeds the exchange region";
+        detail::require(can_dist_idx20(), "scatter_source20_idx: needs all six P2P edges of ranks 3, 4, 5");
+        check_idx20_split(m1, m2, M, "scatter_source20_idx: invalid query split");
+        detail::require(row_offset >= 0 && n_new_rows >= 0 && n_new_rows <= mirror_rows_,
+                        "scatter_source20_idx: invalid row range");
+        detail::require(iq_dim > 0 && iw_dim > 0, "scatter_source20_idx: invalid query width");
+        const size_t row_bytes = kCompRowHalfs * sizeof(sycl::half);
+        const size_t rbytes = size_t(n_new_rows) * row_bytes, roff = size_t(row_offset) * kCompRowHalfs;
+        const auto bytes_of = [&](int rows, int dim) {
+            return detail::checked_product(detail::checked_product(size_t(rows), size_t(dim), kSize), sizeof(float), kSize);
+        };
+        const size_t iq4_b = bytes_of(m2 - m1, iq_dim), iq45_b = bytes_of(M - m1, iq_dim), iq5_b = iq45_b - iq4_b;
+        const size_t iw4_b = bytes_of(m2 - m1, iw_dim), iw45_b = bytes_of(M - m1, iw_dim), iw5_b = iw45_b - iw4_b;
+        detail::require(rbytes <= cap_rows_ && iq45_b <= cap_embd_ && iw45_b <= cap_embd_ - iq45_b, kSize);
+        const size_t iq_all_b = bytes_of(M, iq_dim), iw_all_b = bytes_of(M, iw_dim);
+        detail::require(!rbytes || (src3_rows && dst4_rows && dst5_rows), "scatter_source20_idx: null row pointer");
+        detail::require(src3_iq && dst4_iq && dst5_iq && src3_iw && dst4_iw && dst5_iw,
+                        "scatter_source20_idx: null query pointer");
+        const float *iq_src = src3_iq + size_t(m1) * size_t(iq_dim), *iw_src = src3_iw + size_t(m1) * size_t(iw_dim);
+        const auto at = [roff, rbytes](auto* p) { return rbytes ? p + roff : nullptr; };
+        const auto *r3 = at(src3_rows);
+        auto *r4 = at(dst4_rows), *r5 = at(dst5_rows);
+        // Check rank 3's entire [M, dim] query spans so pulls cannot overwrite its live prefix [0, m1).
+        require_idx20_disjoint({{s, r3, rbytes, false}, {s, src3_iq, iq_all_b, false}, {s, src3_iw, iw_all_b, false},
+                                {a, r4, rbytes, true}, {a, dst4_iq, iq4_b, true}, {a, dst4_iw, iw4_b, true},
+                                {b, r5, rbytes, true}, {b, dst5_iq, iq5_b, true}, {b, dst5_iw, iw5_b, true}},
+                               "scatter_source20_idx: overlapping buffers");
+        int ph = -1;
+        const auto pull = [&](int d, sycl::half* rows, float* iq, size_t iq_off, size_t iq_n, float* iw, size_t iw_off,
+                              size_t iw_n) {
+            const uint8_t* embd = peer(d, s) + off_embd_[ph];
+            if (rbytes) q(d).memcpy(rows, peer(d, s) + off_rows_[ph], rbytes);
+            q(d).memcpy(iq, embd + iq_off, iq_n);
+            q(d).memcpy(iw, embd + iq45_b + iw_off, iw_n);
+        };
+        try {
+            // A scatter whose allgather never ran (its caller threw) may still have pulls that read these regions.
+            if (dist_idx20_ph_ >= 0) {
+                q(a).wait_and_throw();
+                q(b).wait_and_throw();
+                dist_idx20_ph_ = -1;
+                dist_idx20_m1_ = dist_idx20_m2_ = dist_idx20_M_ = 0;
+            }
+            dist_idx20_t0_ = now_s();
+            dist_idx20_bytes_ = 2 * rbytes + iq45_b + iw45_b;
+            ph = flip();
+            uint8_t* const rows_x = own(s) + off_rows_[ph];
+            uint8_t* const iq_x = own(s) + off_embd_[ph];
+            if (rbytes) q(s).memcpy(rows_x, r3, rbytes);
+            q(s).memcpy(iq_x, iq_src, iq45_b);
+            q(s).memcpy(iq_x + iq45_b, iw_src, iw45_b);
+            q(s).wait_and_throw();  // producer-ready: no event crosses the contexts
+            pull(a, r4, dst4_iq, 0, iq4_b, dst4_iw, 0, iw4_b);
+            pull(b, r5, dst5_iq, iq4_b, iq5_b, dst5_iw, iw4_b, iw5_b);
+        } catch (...) {
+            drain_idx20();
+            dist_idx20_ph_ = -1;
+            dist_idx20_m1_ = dist_idx20_m2_ = dist_idx20_M_ = 0;
+            throw;
+        }
+        dist_idx20_ph_ = ph;
+        dist_idx20_m1_ = m1;
+        dist_idx20_m2_ = m2;
+        dist_idx20_M_ = M;
+        return ph;
+    }
+
+    // cand3 / cand4 / cand5 are the [M, kb] bases on their ranks: each holds its own query rows on entry and all M rows on
+    // return. topk3_dst is the [M, kr] base on rank 3 with rows [0, m1) in place; topk4_src / topk5_src hold rows [m1, m2) and
+    // [m2, M) from their start. ph is what scatter_source20_idx returned. All three queues are drained on return.
+    void allgather_source20_idx(int ph, int32_t* cand3, int32_t* cand4, int32_t* cand5, int kb, int32_t* topk3_dst,
+                                const int32_t* topk4_src, const int32_t* topk5_src, int kr, int m1, int m2, int M) {
+        constexpr int s = kSource20OwnerRank, a = kSource20MirrorRanks[0], b = kSource20MirrorRanks[1];
+        constexpr const char* kSize = "allgather_source20_idx: payload exceeds the exchange region";
+        detail::require(can_dist_idx20(), "allgather_source20_idx: needs all six P2P edges of ranks 3, 4, 5");
+        detail::require((ph == 0 || ph == 1) && ph == dist_idx20_ph_,
+                        "allgather_source20_idx: phase is not that of the pending scatter");
+        check_idx20_split(m1, m2, M, "allgather_source20_idx: invalid query split");
+        detail::require(m1 == dist_idx20_m1_ && m2 == dist_idx20_m2_ && M == dist_idx20_M_,
+                        "allgather_source20_idx: split does not match the pending scatter");
+        detail::require(kb > 0 && kr > 0, "allgather_source20_idx: invalid list width");
+        detail::require(cand3 && cand4 && cand5 && topk3_dst && topk4_src && topk5_src,
+                        "allgather_source20_idx: null pointer");
+        const auto bytes_of = [&](int rows, int width) {
+            return detail::checked_product(detail::checked_product(size_t(rows), size_t(width), kSize), sizeof(int32_t), kSize);
+        };
+        const size_t c3 = bytes_of(m1, kb), c4 = bytes_of(m2 - m1, kb), c5 = bytes_of(M - m2, kb), cm = bytes_of(M, kb);
+        const size_t k4 = bytes_of(m2 - m1, kr), k5 = bytes_of(M - m2, kr), km = bytes_of(M, kr);
+        detail::require(c3 <= cap_cand_ && c4 <= cap_cand_ && c5 <= cap_cand_ && k4 <= cap_embd_ && k5 <= cap_embd_, kSize);
+        require_idx20_disjoint({{s, cand3, cm, true}, {a, cand4, cm, true}, {b, cand5, cm, true}, {s, topk3_dst, km, true},
+                                {a, topk4_src, k4, false}, {b, topk5_src, k5, false}},
+                               "allgather_source20_idx: overlapping buffers");
+        const size_t c4_at = size_t(m1) * size_t(kb), c5_at = size_t(m2) * size_t(kb);
+        dist_idx20_ph_ = -1;
+        dist_idx20_m1_ = dist_idx20_m2_ = dist_idx20_M_ = 0;
+        try {
+            q(s).memcpy(own(s) + off_cand_[ph], cand3, c3);
+            q(a).memcpy(own(a) + off_cand_[ph], cand4 + c4_at, c4);
+            q(a).memcpy(own(a) + off_embd_[ph], topk4_src, k4);
+            q(b).memcpy(own(b) + off_cand_[ph], cand5 + c5_at, c5);
+            q(b).memcpy(own(b) + off_embd_[ph], topk5_src, k5);
+            for (int r : {s, a, b}) q(r).wait_and_throw();  // producers ready
+            q(s).memcpy(cand3 + c4_at, peer(s, a) + off_cand_[ph], c4);
+            q(s).memcpy(cand3 + c5_at, peer(s, b) + off_cand_[ph], c5);
+            q(s).memcpy(topk3_dst + size_t(m1) * size_t(kr), peer(s, a) + off_embd_[ph], k4);
+            q(s).memcpy(topk3_dst + size_t(m2) * size_t(kr), peer(s, b) + off_embd_[ph], k5);
+            q(a).memcpy(cand4, peer(a, s) + off_cand_[ph], c3);
+            q(a).memcpy(cand4 + c5_at, peer(a, b) + off_cand_[ph], c5);
+            q(b).memcpy(cand5, peer(b, s) + off_cand_[ph], c3);
+            q(b).memcpy(cand5 + c4_at, peer(b, a) + off_cand_[ph], c4);
+            for (int r : {s, a, b}) q(r).wait_and_throw();  // readers done
+        } catch (...) {
+            drain_idx20();
+            throw;
+        }
+        // The seconds cover the three selections between the two calls as well.
+        account(kMirror, dist_idx20_t0_, dist_idx20_bytes_ + 2 * (c3 + c4 + c5) + k4 + k5);
     }
 
     // 3b. After a snapshot restore on rank 3, rewrite rows [0, total_rows) of both mirrors.
@@ -4301,6 +4441,11 @@ private:
     std::array<bool, 2> phase_combine_valid_{false, false};
     std::array<sycl::event, 2> handoff_read_ev_{};
     std::array<bool, 2> handoff_read_pending_{false, false};
+    // Wave-30B: the scatter_source20_idx that waits for its allgather (phase -1: none).
+    int dist_idx20_ph_ = -1;
+    int dist_idx20_m1_ = 0, dist_idx20_m2_ = 0, dist_idx20_M_ = 0;
+    double dist_idx20_t0_ = 0.0;
+    size_t dist_idx20_bytes_ = 0;
     std::array<EpPrimitiveStats, 4> stats_{};
     EpSubProfile sub_prof_{};
 
@@ -4374,6 +4519,28 @@ private:
     }
     void check_M(int M, const char* who) const {
         if (M < 1 || M > max_M_) throw std::invalid_argument(std::string(who) + ": M outside [1, max_M]");
+    }
+    struct Idx20Span {
+        int rank;
+        const void* ptr;
+        size_t bytes;
+        bool written;
+    };
+    // Two buffers of which at least one is written must not overlap when their ranks share a device.
+    void require_idx20_disjoint(std::initializer_list<Idx20Span> spans, const char* msg) const {
+        for (auto x = spans.begin(); x != spans.end(); ++x)
+            for (auto y = x + 1; y != spans.end(); ++y)
+                if ((x->written || y->written) &&
+                    (x->rank == y->rank || q(x->rank).get_device() == q(y->rank).get_device()))
+                    detail::require(!detail::ranges_overlap(x->ptr, x->bytes, y->ptr, y->bytes), msg);
+    }
+    void check_idx20_split(int m1, int m2, int M, const char* msg) const {
+        detail::require(M >= 3 && M <= max_M_ && m1 > 0 && m2 > m1 && m2 < M, msg);
+    }
+    void drain_idx20() noexcept {
+        for (int r : {kSource20OwnerRank, kSource20MirrorRanks[0], kSource20MirrorRanks[1]}) {
+            try { q(r).wait_and_throw(); } catch (...) {}
+        }
     }
     void account(int p, double t0, size_t bytes) {
         auto& s = stats_[static_cast<size_t>(p)];

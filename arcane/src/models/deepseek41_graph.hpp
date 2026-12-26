@@ -558,6 +558,39 @@ static_assert(causal_cone_blocks(0, 512) == 40 && causal_cone_blocks(1, 512) == 
               causal_cone_blocks(513, 512) == 39 && causal_cone_blocks(19 * 512, 512) == 22 &&
               causal_cone_blocks(20 * 512, 512) == 21 && causal_cone_blocks(1 << 30, 512) == 21 &&
               causal_cone_blocks(8 * 64, 64) == 37 && causal_cone_blocks(5, 0) == 40);
+// W30B-DIST-IDX20-BEGIN (pure host C++; a CPU test can compile this region verbatim after the constants above)
+// Wave-30B (#637): one source-20 selection chunk on ranks 3, 4 and 5, query rows [0, m1), [m1, m2), [m2, M). The list
+// widths of a selection depend on its last position alone, so rank 3's end (the smallest) and the chunk's end must agree;
+// from M = 288 on that means pos0 + m1 >= 16377: 2048 candidate blocks for every rank. A row then sees more than
+// kTopKRows rows and every masked block it keeps has an ID below 2048, so no list depends on where the chunk ends.
+struct DistIdx20Plan {
+    bool active = false;
+    int m1 = 0, m2 = 0, kb = 0, kr = 0;
+};
+inline constexpr DistIdx20Plan plan_dist_idx20(bool enabled, bool verify_tree, bool wide_step, bool is_cand20, int ratio,
+                                               int pos0, int M, int max_M, int commit_rows, int mirror_chunk_rows,
+                                               bool p2p_ok, bool mirrors_45) noexcept {
+    if (!enabled || verify_tree || wide_step || !is_cand20 || ratio != 1 || M < 288 || M > max_M || commit_rows < 0 ||
+        commit_rows > mirror_chunk_rows || !p2p_ok || !mirrors_45 || pos0 < 0 || pos0 > INT32_MAX - M)
+        return {};
+    const int third = M / 3, rest = M % 3;
+    const int m1 = third + (rest > 0), m2 = m1 + third + (rest > 1);   // 288: 96 / 96 / 96, 512: 171 / 171 / 170
+    const int end0 = pos0 + m1, end2 = pos0 + M;
+    const int kb0 = std::min((end0 - 1) / kCandBlock + 1, kCandTopKBlocks);
+    const int kb2 = std::min((end2 - 1) / kCandBlock + 1, kCandTopKBlocks);
+    const int kr0 = std::min(end0, kTopKRows), kr2 = std::min(end2, kTopKRows);
+    if (kb0 != kb2 || kr0 != kr2) return {};
+    return {true, m1, m2, kb0, kr0};
+}
+// W30B-DIST-IDX20-END
+constexpr DistIdx20Plan dist_idx20_probe(int pos0, int M) noexcept {
+    return plan_dist_idx20(true, false, false, true, 1, pos0, M, 512, M, 4096, true, true);
+}
+static_assert(dist_idx20_probe(16384, 512).m1 == 171 && dist_idx20_probe(16384, 512).m2 == 342 &&
+              dist_idx20_probe(16281, 288).active && dist_idx20_probe(16281, 288).kb == kCandTopKBlocks &&
+              !dist_idx20_probe(16280, 288).active && !dist_idx20_probe(16384, 287).active &&
+              !dist_idx20_probe(0, 512).active && dist_idx20_probe(INT32_MAX - 512, 512).active);
+
 static_assert(kDsv41HitPackMax == kLinearVerifyMax * kTopK && kDsv41HitPackMax <= kExpertBatch);
 static_assert(kExpertBatch * (2 * kEmbd + 3 * kFf) * sizeof(float) <= (5u << 20));
 static_assert(kMaxChunk * kTopK <= 8192 /* 13-bit EP slot index */ && kLocalExperts <= kExpertBatch);
@@ -1577,6 +1610,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool topk_merge_wide_ = env_flag("B70_DSV41_TOPK_MERGE_WIDE", true);
     // Wave-28X: prefill batches of >= 96 rows score unrestricted top-k rows eight queries at a time; equal bits.
     bool topk_dpas_batch_ = env_flag("B70_DSV41_TOPK_DPAS_BATCH", true);
+    // Wave-30B (#637): prefill chunks of >= 288 rows select source 20's rows and candidates on ranks 3, 4 and 5; equal bits.
+    bool dist_idx20_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_DIST_IDX20");
     // Wave-28X: the q_a norm rounds qr to the INT8 rows of wq_b itself (17 <= M < 256, Q8_0_P and Q6_K blocks).
     bool qa_norm_i8_fuse_ = env_flag("B70_DSV41_QA_NORM_I8_FUSE", true);
     // Wave-29A: the HC step before a block rounds cur to the INT8 rows of its dual QKV (17 <= M <= 128); equal bits.
@@ -4297,7 +4332,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
                      "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d mla_q_hf=%d ll_pf_fast=%d "
-                     "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d\n",
+                     "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d dist_idx20=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
@@ -4390,13 +4425,13 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(all_pinned_meta),
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
-                     ep_early_shexp_max_m_);
+                     ep_early_shexp_max_m_, int(dist_idx20_available()));
 #else
                      0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0, 0, 0, 0,
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta),
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
-                     ep_early_shexp_max_m_);
+                     ep_early_shexp_max_m_, int(dist_idx20_available()));
 #endif
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
@@ -6081,6 +6116,60 @@ private:
         if (b.cand_source) last_commit20 = cr;
     }
 
+    bool dist_idx20_available() const {
+        return dist_idx20_ && ep6_fast_ && ep_comm && n_ranks_ == dsv41_graph_detail::kRanks && mirror_ranks_.size() == 2 &&
+               mirror_ranks_[0] == dsv41_ep::kSource20MirrorRanks[0] &&
+               mirror_ranks_[1] == dsv41_ep::kSource20MirrorRanks[1] && ep_comm->can_dist_idx20();
+    }
+
+    // Wave-30B (#637): select_topk of source 20 for one contiguous chunk on ranks 3, 4 and 5, rk.iq / rk.iw being ready on
+    // rank 3. Replaces the selection and the mirror_source20 behind it. Ranks 4 and 5 own no block before 28, so their query
+    // and selection buffers are idle, and their rk.cat (32 KiB per row) holds the 2 KiB per row of top-k IDs that go to rank 3.
+    // False: nothing was submitted.
+    bool try_dist_idx20(const Block& b, int M, int pos0) {
+        using namespace dsv41_graph_detail;
+        if (!dist_idx20_available()) return false;
+        const DistIdx20Plan dp = plan_dist_idx20(
+            dist_idx20_, verify_tree_active_, wide_step_active_, b.il == kCandSource, b.ratio, pos0, M,
+            std::min(max_chunk, ep_comm->max_M()), last_commit20.num_rows, ep_comm->mirror_chunk_rows(), true, true);
+        if (!dp.active) return false;
+        static_assert(size_t(kOCat) * sizeof(float) >= size_t(kTopKRows) * sizeof(int32_t));
+        const std::array<int, 3> rank{b.owner, mirror_ranks_[0], mirror_ranks_[1]};
+        const std::array<int, 4> cut{0, dp.m1, dp.m2, M};
+        Rank &r3 = ranks[size_t(rank[0])], &r4 = ranks[size_t(rank[1])], &r5 = ranks[size_t(rank[2])];
+        const auto mirrors = mirror_rows_for_slot(active_slot_);
+        const std::array<const sycl::half*, 3> comp{comp_rows_for_slot(b, active_slot_), mirrors[0], mirrors[1]};
+        const std::array<int32_t*, 3> topk{topk_rows[size_t(b.il)], reinterpret_cast<int32_t*>(r4.cat),
+                                           reinterpret_cast<int32_t*>(r5.cat)};
+        const int ph = ep_comm->scatter_source20_idx(
+            comp[0], mirrors[0], mirrors[1], last_commit20.first_row, last_commit20.num_rows, r3.iq, r4.iq, r5.iq, kIdxQ,
+            r3.iw, r4.iw, r5.iw, kIdxHeads, dp.m1, dp.m2, M);
+        try {
+            for (size_t i = 0; i < rank.size(); ++i) {
+                Rank& rk = ranks[size_t(rank[i])];
+                int kb = 0, ks = 0;
+                dsv41_attn::select_lightning_topk(
+                    devs[size_t(rank[i])].q, comp[i], rk.iq, rk.iw, pos0 + cut[i], cut[i + 1] - cut[i], b.ratio, true, nullptr,
+                    0, rk.cand + size_t(cut[i]) * size_t(dp.kb), kb, topk[i], ks, rk.sel_scores, rk.sel_cap, rk.sel_idx,
+                    rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks, fast_lightning_topk_,
+                    balanced_mode_ && balanced_topk_dpas_, 7u, topk_dpas_batch_, topk_merge_wide_);
+                if (kb != dp.kb || ks != dp.kr)
+                    throw std::runtime_error("DeepSeek41: distributed source-20 selection returned an unexpected width on rank " +
+                                             std::to_string(rank[i]));
+            }
+            ep_comm->allgather_source20_idx(ph, r3.cand, r4.cand, r5.cand, dp.kb, topk[0], topk[1], topk[2], dp.kr, dp.m1,
+                                            dp.m2, M);
+        } catch (...) {   // no pull from rank 3's exchange region may outlive this call
+            for (int r : rank) {
+                try { devs[size_t(r)].q.wait(); } catch (...) {}
+            }
+            throw;
+        }
+        k_sel[size_t(b.il)] = dp.kr;
+        last_k_blk = dp.kb;
+        return true;   // last_commit20 stays: the serial trace reads it
+    }
+
     void select_topk(const Block& b, int M, int pos0) {
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
@@ -6182,6 +6271,7 @@ private:
                             k_blk_out > 0 ? rk.cand : nullptr, M * k_blk_out);
             return;
         }
+        if (pick && try_dist_idx20(b, M, pos0)) return;
         dsv41_attn::select_lightning_topk(q, comp_rows_for_slot(b, active_slot_), rk.iq, rk.iw, pos0, M, b.ratio, pick,
                                           use ? rk.cand : nullptr, use ? last_k_blk : 0, pick ? rk.cand : nullptr,
                                           k_blk_out, topk_rows[size_t(b.il)], ks, rk.sel_scores, rk.sel_cap,
