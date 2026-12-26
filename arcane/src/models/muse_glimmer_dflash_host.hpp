@@ -70,9 +70,38 @@ inline void finalize_tree_plan(DdTreePlan& plan) {
     }
 }
 
+// Wave-2O. What followed the latest earlier occurrence of the last 4, else 3, else 2 tokens up to and including `anchor`. hist may end
+// with the anchor, and then that entry is the anchor itself; otherwise the anchor is taken to follow it. A match ends before the anchor
+// and has at least two tokens between it and the anchor. Returns how many tokens went to out_toks: 0, or 2 .. max_len.
+inline int find_ngram_graft(const int32_t* hist, size_t len, int32_t anchor, int max_len, int32_t* out_toks) noexcept {
+    const auto valid = [](int32_t t) { return t >= 0 && t < vocab; };   // pictures are negative in the history
+    if (!hist || !out_toks || max_len < 2 || !valid(anchor)) return 0;
+    const size_t end = len && hist[len - 1] == anchor ? len - 1 : len;   // where the anchor stands
+    if (end < 3) return 0;
+    constexpr int longest = 4;
+    int best = 1;
+    size_t from = 0;
+    for (size_t pos = end - 2; pos-- > 1 && best < longest; ) {   // pos + 2 < end
+        if (hist[pos] != anchor || !valid(hist[pos + 1]) || !valid(hist[pos + 2])) continue;
+        int order = 1;
+        while (order < longest && size_t(order) <= pos && valid(hist[pos - order]) && hist[pos - order] == hist[end - order]) ++order;
+        if (order > best) best = order, from = pos + 1;
+    }
+    if (best < 2) return 0;
+    int n = 0;
+    while (n < max_len && from + n < end && valid(hist[from + n])) {
+        out_toks[n] = hist[from + n];
+        ++n;
+    }
+    return n;
+}
+
+// graft_toks: a guess at the tokens behind the anchor from elsewhere (find_ngram_graft()). The part of it that leaves the tree, at most
+// six nodes, goes into free rows, then into those of leaves whose path has a probability below 5%. The target checks these rows like any other.
 inline DdTreePlan build_ddtree_from_lattice(int32_t anchor, int n_draft, const int32_t* cand_ids,
                                             const float* scores, int tree_nodes, float tree_temp = 1.f,
-                                            float tree_cut = 0.02f) {
+                                            float tree_cut = 0.02f, const int32_t* graft_toks = nullptr,
+                                            int graft_len = 0) {
     if (!cand_ids || !scores || n_draft < 1 || n_draft > proposals || tree_nodes < 1 || tree_nodes >= kVerifyTreeMaxRows ||
         !(tree_temp > 0.f && std::isfinite(tree_temp)) || !(tree_cut >= 0.f && tree_cut <= 1.f))
         throw std::invalid_argument("Muse DDTree: invalid lattice parameters");
@@ -128,18 +157,57 @@ inline DdTreePlan build_ddtree_from_lattice(int32_t anchor, int n_draft, const i
         *best = frontier[--end];
     }
 
+    bool grafted[kVerifyTreeMaxRows]{};
+    if (graft_toks && graft_len >= 2) {
+        const auto child_of = [&](int u, int32_t token) {
+            for (int i = 1; i < count; ++i)
+                if (nodes[i].parent == u && nodes[i].token == token) return i;
+            return -1;
+        };
+        // The nodes the graft hangs from must stay too. Its last one may be a leaf.
+        bool keep[kVerifyTreeMaxRows]{true};
+        int u = 0, g = 0;
+        while (g < graft_len && nodes[u].depth < n_draft) {
+            const int child = child_of(u, graft_toks[g]);
+            if (child < 0) break;
+            keep[u = child] = true;
+            ++g;
+        }
+        constexpr int most = 6;
+        for (int left = std::min({graft_len - g, n_draft - nodes[u].depth, most}); left > 0; --left, ++g) {
+            const int32_t token = graft_toks[g];
+            if (token < 0 || token >= vocab) break;
+            int at = -1;
+            if (count <= tree_nodes) {
+                at = count++;
+            } else {
+                bool has_child[kVerifyTreeMaxRows]{};
+                for (int i = 1; i < count; ++i) has_child[nodes[i].parent] = true;
+                for (int i = 1; i < count; ++i)
+                    if (!has_child[i] && !keep[i] && (at < 0 || nodes[i].logp <= nodes[at].logp)) at = i;
+                if (at < 0 || std::exp(nodes[at].logp) >= 0.05) break;
+            }
+            // In place: a leaf is nobody's parent, so every other index stays right. But `at` may now be below its parent's index.
+            nodes[at] = {u, nodes[u].depth + 1, 0, token, -100.};
+            keep[at] = grafted[at] = true;
+            u = at;
+        }
+    }
+
     DdTreePlan plan;
     plan.tokens[0] = anchor;
     // Siblings entered the frontier together. Selection order among them is
     // therefore already descending cumulative log probability, then slot.
+    // A graft comes behind its siblings, which keeps the likely path in front, and has any index.
     auto visit = [&](auto&& self, int u, int row) -> void {
-        for (int i = u + 1; i < count; ++i) {
-            if (nodes[i].parent != u) continue;
-            const int child = plan.n++;
-            plan.parent[child] = int8_t(row);
-            plan.tokens[child] = nodes[i].token;
-            self(self, i, child);
-        }
+        for (const bool graft : {false, true})
+            for (int i = 1; i < count; ++i) {
+                if (nodes[i].parent != u || grafted[i] != graft) continue;
+                const int child = plan.n++;
+                plan.parent[child] = int8_t(row);
+                plan.tokens[child] = nodes[i].token;
+                self(self, i, child);
+            }
     };
     visit(visit, 0, 0);
     finalize_tree_plan(plan);
@@ -215,6 +283,20 @@ inline int parse_wide_tree(const char* s) {
     if (*s < '0' || *s > '9' || (*s == '0' && s[1] != '\0') || *end || (v != 0 && v != 1 && (v < 25 || v > kVerifyTreeMaxRows)))
         throw std::invalid_argument("Muse: B70_MUSE_WIDE_TREE must be 0, 1 or 25..32");
     return v == 1 ? kVerifyTreeMaxRows : int(v);
+}
+
+// B70_MUSE_DF2_HEAD_SHORTLIST: the first rows of the head that the drafter scores. Unset or auto: 49152. 0: all of them. Whole blocks of 64.
+inline int parse_df2_shortlist(const char* s) {
+    std::string value(s ? s : "");
+    for (char& c : value) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (value.empty() || value == "auto") return 49152;
+    if (value == "0" || value == "off" || value == "false" || value == "no") return 0;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(value.c_str(), &end, 10);
+    if (value[0] < '0' || value[0] > '9' || *end || errno || v < 16384 || v > vocab)
+        throw std::invalid_argument("Muse: B70_MUSE_DF2_HEAD_SHORTLIST must be auto, 0/off or 16384..202048");
+    return int(v / 64 * 64);
 }
 
 inline int parse_ddtree_nodes(const char* s) {

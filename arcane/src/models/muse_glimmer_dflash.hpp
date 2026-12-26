@@ -481,6 +481,9 @@ struct Bf16x2Scratch {
 using Bf16x2Provider = std::function<Bf16x2Scratch&(int, int)>;
 // logits = rows of x . head^T, where the target keeps its Q5_K / Q6_K head in tiles that launch_gemm cannot read.
 using KqHeadFn = std::function<void(const float* x, float* logits, int rows)>;
+// The same head and its best topk rows in one launch: rows x topk candidates and their counts. logits is scratch of logits_cap bytes.
+// False: nothing was submitted.
+using KqHeadTopKFn = std::function<bool(const float* x, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows)>;
 #endif
 // Rows of the target's token_embd that stay in host memory -> x.
 using HostEmbedFn = std::function<void(sycl::queue&, const int32_t* ids, float* x, int rows)>;
@@ -736,6 +739,7 @@ class Assistant : private History {
     const int vnni_min_m_ = env_int("B70_MUSE_VNNI_MIN_M", 5);
     Bf16x2Provider bf16x2_scratch_;
     KqHeadFn kq_head_;        // one card only; empty: p.head through mm()
+    KqHeadTopKFn kq_head_topk_;   // tried before kq_head_ and local_topk() where the drafter need not be exact
     int32_t *d_cand_ids_ = nullptr, *cand_ids_pinned_ = nullptr;
     float *d_scores_ = nullptr, *scores_pinned_ = nullptr;
     std::array<int32_t, proposals * topk> host_ids_;
@@ -1390,6 +1394,18 @@ class Assistant : private History {
         if (!normed) launch_rmsnorm(*p.q, p.s.x + embd, p.out_norm, p.s.norm, n, embd, eps);
         if (tp_ == 1) {
 #ifndef B70_XE_LPG
+            // balanced_mode_ is on in Lossless too with fast_draft, see set_quality(). The target gives s.logits at least max_rows
+            // rows; this pass may use only the `proposals` ones it could fill anyway.
+            constexpr size_t logits_cap = size_t(proposals) * size_t(vocab) * sizeof(float);
+            if (kq_head_topk_ && balanced_mode_ && n >= 2 &&
+                kq_head_topk_(p.s.norm, p.s.logits, logits_cap, cand_, counts_, n)) {
+                mark(r, "df2_selector");
+                mm(p, r, selector_, p.s.norm, p.s.gate, n);
+                mark(r, "df2_lattice");
+                finish(p.s.gate);
+                mark(r, nullptr);
+                return;
+            }
             if (kq_head_) kq_head_(p.s.norm, p.s.logits, n);
             else
 #endif
@@ -1537,6 +1553,10 @@ public:
     void set_kq_head(KqHeadFn head) {
         if (tp_ != 1) throw std::logic_error("Muse DFlash-2: a split head cannot be in Q5_K / Q6_K tiles");
         kq_head_ = std::move(head);
+    }
+    void set_kq_head_topk(KqHeadTopKFn head) {
+        if (tp_ != 1) throw std::logic_error("Muse DFlash-2: a split head cannot be in Q5_K / Q6_K tiles");
+        kq_head_topk_ = std::move(head);
     }
 #endif
     // Without a Config the int8 kernels stay off. fast_draft: in Lossless the drafter runs as in Balanced. Everything set here is read by
@@ -1690,8 +1710,9 @@ public:
     }
 
 #ifndef B70_XE_LPG
+    // graft_toks: see build_ddtree_from_lattice().
     void propose_tree(int pos, int32_t anchor, int n_draft, int tree_nodes, float tree_temp, float tree_cut,
-                      DdTreePlan& out_plan) {
+                      DdTreePlan& out_plan, const int32_t* graft_toks = nullptr, int graft_len = 0) {
         propose_with(pos, anchor, n_draft, [&](const float* gates) {
             const size_t slots = n_draft * topk;
             prof_emit(queue_.parallel_for(sycl::nd_range<1>(slots * 16, 16),
@@ -1707,7 +1728,7 @@ public:
         const double start = prof_acc_ ? wall_ms() : 0.0;
         out_plan = build_ddtree_from_lattice(anchor, n_draft, cand_ids_pinned_ ? cand_ids_pinned_ : host_ids_.data(),
                                              scores_pinned_ ? scores_pinned_ : host_scores_.data(),
-                                             tree_nodes, tree_temp, tree_cut);
+                                             tree_nodes, tree_temp, tree_cut, graft_toks, graft_len);
         if (prof_acc_) prof_acc_->add_host("df2_host_ddtree", wall_ms() - start);
     }
 

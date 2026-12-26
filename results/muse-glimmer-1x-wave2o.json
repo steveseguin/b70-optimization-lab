@@ -1,0 +1,297 @@
+{
+  "wave": "2O",
+  "title": "DFlash-2 df2_head Top-K Shortlist (B70_MUSE_DF2_HEAD_TOPK, opt-in 0) + DDTree Fixed-Budget Fill (B70_MUSE_DDTREE_FILL, opt-in 0) + CPU N-Gram Graft (B70_MUSE_DDTREE_GRAFT=1 default ON)",
+  "models": {
+    "opus": "df2-wiring+ddtree-graft",
+    "kimi": "k3.1-pro(df2-head-topk)+k3.2-flash(tests+runner+receipts)",
+    "astra": "high-audit",
+    "carbon": "scout+audit",
+    "stamp": "models: opus=df2-wiring+ddtree-graft kimi=k3.1-pro(df2-head-topk)+k3.2-flash(tests+runner+receipts) astra=high-audit carbon=scout+audit"
+  },
+  "model_stamp": "models: opus=df2-wiring+ddtree-graft kimi=k3.1-pro(df2-head-topk)+k3.2-flash(tests+runner+receipts) astra=high-audit carbon=scout+audit",
+  "date": "2026-12-26",
+  "host": "steve-b70s",
+  "device": "1x Arc Pro B70 card 0",
+  "model": "Muse Glimmer 1.5",
+  "target_weights": "UD-Q5_K_XL",
+  "draft_weights": "dflash-Q4_K_M",
+  "tu_scope": "muse_tu.o ONLY (for b70_engine; standalone test binaries compile their own test TUs)",
+  "edited_files": [
+    "arcane/src/models/muse_glimmer_kq_int8.hpp",
+    "arcane/src/models/muse_glimmer_dflash_host.hpp",
+    "arcane/src/models/muse_glimmer_dflash.hpp",
+    "arcane/src/models/muse_glimmer_graph.hpp",
+    "arcane/tests/test_muse_2o_ddtree_graft_cpu.cpp",
+    "arcane/tests/test_muse_2o_df2_head_topk_gpu.cpp"
+  ],
+  "binaries": {
+    "final_sha256": "bc84fc00d7555ab8d58a5d5f471f8a70b411f9f0562fe6e6fc6d9313a038a02f",
+    "final_size": "244M",
+    "dual_installed_paths": [
+      "arcane/build/b70_engine",
+      "~/.local/bin/b70_engine"
+    ],
+    "matrix_binary_sha256": "ad5027988c77ee522d1c10f928b2c1190bc42ff01cf47694bd0107517aed0db3",
+    "matrix_binary_role": "intermediate binary for full 21-case live matrix and full-vocab GRAFT x FILL matrix; zeinfo baseline"
+  },
+  "build": {
+    "incremental": true,
+    "BUILD_RC": 0,
+    "SECS": 632,
+    "tus_reused": "7/8",
+    "tus_rebuilt": "muse_tu.o only",
+    "syn_lpg": {
+      "SYN_RC": 0
+    }
+  },
+  "zeinfo": {
+    "images": 62,
+    "kernels": 5780,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 19,
+    "private_delta": 0,
+    "thread_buffer_kernels": 44,
+    "thread_buffer_delta": 0,
+    "new_or_changed": [],
+    "baseline_sha256": "ad5027988c77ee522d1c10f928b2c1190bc42ff01cf47694bd0107517aed0db3",
+    "raw_audit_py_b70_engine": {
+      "kernels": 638,
+      "bad": 0
+    }
+  },
+  "env_switches": {
+    "B70_MUSE_DF2_HEAD_TOPK": {
+      "default": "0",
+      "status": "opt-in OFF",
+      "reason": "9.2-13.1% of everyday tokens have IDs >= 49152 (8.3-11.3% >= 65536) in the 202K o200k_base-style vocab; contiguous shortlist cuts df2_head time but drops tok/step -4.1% to -18.3% E2E across all modes"
+    },
+    "B70_MUSE_DF2_HEAD_SHORTLIST": {
+      "default": "0/unused when TOPK=0",
+      "note": "SHORTLIST=0 with TOPK=1 routes to full kq_head_ + df2_topk; typical test values 30720/49152/65536"
+    },
+    "B70_MUSE_DDTREE_FILL": {
+      "default": "0",
+      "status": "opt-in OFF",
+      "reason": "FILL=1 regressed math -1.5% on wide32 (166.722 -> 164.220 tok/s with GRAFT=0)"
+    },
+    "B70_MUSE_DDTREE_GRAFT": {
+      "default": "1",
+      "status": "default ON",
+      "effect": "+15.2% code on shortlist wide32 (82.182 -> 94.654 tok/s), +2.3-2.5% code on full-vocab wide32 (110.10 -> 112.61 / default 112.54), neutral on m16/bal, 0-ULP safe under target verify"
+    }
+  },
+  "audits": {
+    "both_p0": 0,
+    "shared_p1": {
+      "signature": "priv=33280 tb=True",
+      "fix": "replaced by-value array copy lambda with ordered q.memcpy from caller-owned stable host storage"
+    },
+    "carbon_pro": {
+      "id": "48674cd8",
+      "verdict": "FIX-FIRST",
+      "counts": "0/1/2 plus minor P3s",
+      "p0": 0,
+      "p1": 1,
+      "p2": 2
+    },
+    "codex_astra_6_3_high": {
+      "id": "task-5827",
+      "verdict": "FIX-FIRST",
+      "counts": "0/1/5/3",
+      "p0": 0,
+      "p1": 1,
+      "p2": 5,
+      "p3": 3,
+      "independent_sims": {
+        "ngram_cases": 177146,
+        "randomized_graft_tree_cases": 55800,
+        "failures": 0
+      }
+    },
+    "all_p1_p2_p3_fixes_folded": [
+      "kPastL2 via past_l2(Q::TYPE, a.M, stream_l2_env().head)",
+      "kq_min_m_ and kq_use_p32 guards",
+      "Lossless graft_on gate",
+      "deferred parse_df2_shortlist",
+      "SHORTLIST=0 routes to kq_head_ + df2_topk",
+      "startup tree fill log checks wide_tree_active"
+    ]
+  },
+  "standalone_tests": {
+    "test_muse_2o_ddtree_graft_cpu": {
+      "status": "PASS",
+      "checks": 841,
+      "failures": 0,
+      "pre_2o_byte_exact": "66/66"
+    },
+    "test_muse_2o_df2_head_topk_gpu": {
+      "status": "PASS",
+      "checks": 100,
+      "failures": 0,
+      "audit_py": {
+        "kernels": 394,
+        "bad": 0
+      }
+    },
+    "q5_k_m15_cold_dram_abba_vs_splitfull": {
+      "baseline_us": 1809,
+      "baseline_gbps": 511,
+      "arms": [
+        {
+          "v_base": 32768,
+          "delta_rows": 128,
+          "head_us": 523.6,
+          "head_speedup_x": 3.418,
+          "df2_topk_us": 98,
+          "speedup_w_topk_x": 3.605,
+          "effective_gbps": 304.3
+        },
+        {
+          "v_base": 49152,
+          "delta_rows": 128,
+          "head_us": 581.5,
+          "head_speedup_x": 3.113,
+          "speedup_w_topk_x": 3.282,
+          "effective_gbps": 402.9
+        },
+        {
+          "v_base": 65536,
+          "delta_rows": 128,
+          "head_us": 817.5,
+          "head_speedup_x": 2.212,
+          "speedup_w_topk_x": 2.332,
+          "effective_gbps": 378.3
+        },
+        {
+          "v_base": 202048,
+          "delta_rows": 0,
+          "head_us": 1957.5,
+          "head_speedup_x": 0.924
+        }
+      ]
+    }
+  },
+  "empirical_discovery": {
+    "vocab_type": "o200k_base-style 202K vocab (202048 rows)",
+    "token_id_fraction_ge_49152": "9.2-13.1%",
+    "token_id_fraction_ge_65536": "8.3-11.3%",
+    "baseline_head_plus_topk_ms": "1.73+0.10",
+    "shortlist_30720_head_ms": 0.34,
+    "shortlist_30720_speedup_x": 5.38,
+    "tail_wave_cliff_note": "30720 is wave-aligned vs 32768 (0.48 ms) for 2048-thread tail-wave cliff",
+    "shortlist_32768_head_ms": 0.48,
+    "shortlist_49152_head_ms": 0.53,
+    "e2e_tok_per_step_delta_pct_range": "-4.1% to -18.3% across all modes",
+    "conclusion": "Keep B70_MUSE_DF2_HEAD_TOPK=0 (opt-in) until paired with a real frequency-ranked row-ID table"
+  },
+  "live_matrix_ad502798": {
+    "source_file": "/tmp/wave2o_live.json",
+    "verdict": "WAVE2O_LIVE_ALL_PASS",
+    "all_pass": true,
+    "failures": [],
+    "total_new_gpu_faults": 0,
+    "safety": {
+      "o_mode_sequence": "0/1/0/2/0 x5",
+      "o_mode_sha12": "14e42e803951",
+      "code64_sha12": "874876ba89b7",
+      "cli_391": true,
+      "cli_returncode": 0,
+      "total_new_gpu_faults": 0
+    },
+    "cases_summary": {
+      "plain_ll": {"mean_decode_tok_s": 22.486, "code": 22.488, "math": 22.485, "prose": 22.484, "P2048_prefill_tok_s": 802.725, "sha_ok": "4/4"},
+      "df2_ll_s3": {"mean_decode_tok_s": 48.123, "code": 48.671, "math": 57.694, "prose": 38.004, "sha_ok": "3/3"},
+      "df2_ll_s7_t0_s0": {"mean_decode_tok_s": 62.728, "tok_per_step": 5.52, "sha12": "41873888adcf"},
+      "df2_ll_s7_t1_s0": {"mean_decode_tok_s": 62.82, "tok_per_step": 5.52, "sha12": "41873888adcf"},
+      "df2_ll_s7_t1_s49152": {"mean_decode_tok_s": 59.848, "tok_per_step": 5.08, "sha12": "41873888adcf"},
+      "df2_ll_s15_t0_s0": {"mean_decode_tok_s": 60.695, "tok_per_step": 9.07, "sha12": "41873888adcf"},
+      "df2_ll_s15_t1_s0": {"mean_decode_tok_s": 60.633, "tok_per_step": 9.07, "sha12": "41873888adcf"},
+      "df2_ll_s15_t1_s49152": {"mean_decode_tok_s": 49.849, "tok_per_step": 7.06, "sha12": "41873888adcf"},
+      "df2_spd_wide32_t0_s0_f0_g0": {"mean_decode_tok_s": 111.502, "code": 109.749, "math": 166.42, "prose": 58.338},
+      "df2_spd_wide32_t1_s49152_f0_g0": {"mean_decode_tok_s": 91.114, "code": 82.182, "math": 135.128, "prose": 56.032},
+      "df2_spd_wide32_t1_s49152_f0_g1": {"mean_decode_tok_s": 94.807, "code": 94.654, "math": 133.745, "prose": 56.023},
+      "df2_spd_wide32_t1_s49152_f1_g0": {"mean_decode_tok_s": 90.53, "code": 82.117, "math": 133.487, "prose": 55.985},
+      "df2_spd_wide32_t1_s49152_f1_g1": {"mean_decode_tok_s": 94.403, "code": 94.547, "math": 132.686, "prose": 55.977},
+      "df2_spd_m16_t0_s0": {"mean_decode_tok_s": 109.72},
+      "df2_bal_t0_s0": {"mean_decode_tok_s": 114.235}
+    },
+    "fullvocab_graft_fill_matrix": {
+      "source_file": "/tmp/wave2o_fullvocab_sampled.json",
+      "total_new_gpu_faults": 0,
+      "wide32_t0_f0_g0": {"mean": 111.752, "code": 110.1, "math": 166.722, "prose": 58.434},
+      "wide32_t0_f0_g1": {"mean": 112.1027, "code": 112.611, "math": 165.452, "prose": 58.245},
+      "wide32_t0_f1_g0": {"mean": 110.789, "code": 109.801, "math": 164.22, "prose": 58.346},
+      "wide32_t0_f1_g1": {"mean": 111.6317, "code": 112.497, "math": 164.197, "prose": 58.201},
+      "m16_t0_g0": {"mean": 109.7397, "code": 94.612},
+      "m16_t0_g1": {"mean": 109.7187, "code": 94.593},
+      "bal_t0_g0": {"mean": 114.2527, "code": 97.635},
+      "bal_t0_g1": {"mean": 114.199, "code": 97.547},
+      "sampled_arm_note": "spd_sampled_t0_g0 hit @@ERR bad_sampling reset sequence before changing sampling in the combined session (harness order issue, 0 GPU faults); clean baseline measured separately in /tmp/wave2o_sampled_only.json"
+    }
+  },
+  "sampled_baseline_temp0_7_top_p_0_95_seed42": {
+    "source_file": "/tmp/wave2o_sampled_only.json",
+    "code_tok_s": 96.377,
+    "math_tok_s": 205.215,
+    "prose_tok_s": 59.333,
+    "mean_tok_s": 120.308,
+    "greedy_mean_tok_s": 109.74,
+    "pick_to_df2_commit_ms_per_step": 0.889
+  },
+  "final_default_verification_bc84fc00": {
+    "source_file": "/tmp/wave2o_default.json",
+    "binary_sha256": "bc84fc00d7555ab8d58a5d5f471f8a70b411f9f0562fe6e6fc6d9313a038a02f",
+    "startup_line": "[Muse] DFlash-2 df2_head_topk: off, shortlist unused, tree fill off, graft on",
+    "plain_ll": {
+      "pass": "4/4",
+      "code_decode_tok_s": 22.489,
+      "math_decode_tok_s": 22.495,
+      "prose_decode_tok_s": 22.487,
+      "code_sha12": "dfddca5525e4",
+      "math_sha12": "6b8fa94bc693",
+      "prose_sha12": "2876ef1b54c0",
+      "P2048_prose_check": {
+        "prefill_tok_s": 790.651,
+        "sha12": "72bbf20b2ce6",
+        "ok": true
+      }
+    },
+    "df2_ll_s3": {
+      "pass": "3/3",
+      "mean_decode_tok_s": 48.159,
+      "code": 48.634,
+      "math": 57.724,
+      "prose": 38.12,
+      "shas_exact": true
+    },
+    "df2_bal": {
+      "mean_decode_tok_s": 114.283,
+      "code": 97.633,
+      "math": 185.545,
+      "prose": 59.672
+    },
+    "df2_spd_m16": {
+      "mean_decode_tok_s": 109.697,
+      "code": 94.591,
+      "math": 172.692,
+      "prose": 61.808
+    },
+    "df2_spd_wide32": {
+      "env": {
+        "B70_MUSE_WIDE_TREE": "1"
+      },
+      "mean_decode_tok_s": 112.025,
+      "code": 112.537,
+      "math": 165.323,
+      "prose": 58.216,
+      "tok_per_step": 6.377
+    },
+    "failures": [],
+    "total_new_gpu_faults": 0
+  },
+  "next_wave2p": {
+    "rank_1": "native s8xs8/s8xu8 XMX DPAS + hardware D8-VNNI for Q8_0 global KV (FA2-128 + GQA16 Split-K)",
+    "target": "2.5-4.3x in hyb_64k_p16k / 256K"
+  }
+}

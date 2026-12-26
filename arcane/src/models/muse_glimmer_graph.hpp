@@ -578,6 +578,88 @@ class MuseGlimmerGraph final : public ModelGraph {
         return wide_rows_ && ddtree_active_ && quality_.mode != QualityMode::Lossless && int8_.enabled(quality_.mode) && !sampling_active();
     }
 
+    // Wave-2O, for targets whose head is in the tiles of muse::kq or muse::q8p (kq_xmx): one with a Q4_K head keeps its trees and its path.
+    // B70_MUSE_DF2_HEAD_TOPK = 0 (default) | 1: a Q5_K / Q6_K head and the drafter's top 16 in one int8 launch without logits. Drafts only.
+    // Opt-in until paired with a frequency-ranked shortlist (Muse's o200k-style BPE prefix misses 9-13% of code/math/prose tokens >= 49152).
+    // B70_MUSE_DF2_HEAD_SHORTLIST = auto (49152) | 0 (all) | 16384 .. 202048: it scores the first rows of the vocabulary and the active
+    // context bands of 16 rows.
+    const bool df2_head_topk_env_ = env_flag("B70_MUSE_DF2_HEAD_TOPK", false);
+    int df2_shortlist_ = 0;   // parsed only once head_topk is eligible (never breaks Q4_K / disabled configs)
+    // B70_MUSE_DDTREE_FILL = 0 (default) | 1: a wide tree uses all its rows, unless B70_MUSE_DDTREE_CUT is set.
+    // B70_MUSE_DDTREE_GRAFT = 1 (default) | 0: what followed the last tokens earlier in this context becomes a branch of the tree.
+    const bool ddtree_fill_env_ = env_flag("B70_MUSE_DDTREE_FILL", false);
+    const bool ddtree_graft_env_ = env_flag("B70_MUSE_DDTREE_GRAFT", true);
+    const bool ddtree_cut_explicit_ = [] {
+        const char* s = std::getenv("B70_MUSE_DDTREE_CUT");
+        return s && *s;
+    }();
+    float ddtree_cut() const {
+        return head_.kq_xmx && wide_tree_active() && ddtree_fill_env_ && !ddtree_cut_explicit_ ? 0.f : ddtree_cut_;
+    }
+    bool graft_on() const {
+        return ddtree_graft_env_ && assistant_ && head_.kq_xmx && (quality_.mode != QualityMode::Lossless || df2_fast_draft_);
+    }
+
+    int df2_base_bands_ = 0;                  // 0: no launch that reads bands
+    std::vector<uint16_t> df2_extra_bands_;   // each once, in the order they came. Never reallocated: a launch may be reading it
+    std::vector<uint8_t> df2_band_seen_;
+    // The committed tokens, for find_ngram_graft(). history_ belongs to the prompt lookup, which never runs beside an assistant.
+    static constexpr size_t kDraftHist = 8192;
+    std::vector<int32_t> draft_hist_;         // the last kDraftHist of them count, and up to as many again wait for the next trim
+
+    void record_df2_token(int32_t tok) {
+        if (tok < 0 || tok >= cfg_.vocab_size) return;   // a picture
+        const size_t band = size_t(tok) / 16;
+        if (band >= df2_band_seen_.size() || band < size_t(df2_base_bands_) || df2_band_seen_[band] ||
+            df2_extra_bands_.size() >= size_t(muse::kq::kDf2HeadMaxExtraBands)) return;
+        df2_band_seen_[band] = 1;
+        df2_extra_bands_.push_back(uint16_t(band));
+    }
+    void record_df2_tokens(const int32_t* toks, size_t count) {
+        for (size_t i = 0; i < count; ++i) record_df2_token(toks[i]);
+    }
+    // Only between launches. df2_band_seen_ stays empty, and nothing is recorded, where every band is scored or none.
+    void reset_df2_bands() {
+        df2_extra_bands_.clear();
+        std::fill(df2_band_seen_.begin(), df2_band_seen_.end(), uint8_t(0));
+        record_df2_token(200000);   // the special tokens, end of turn among them
+        record_df2_token(200016);
+    }
+    void init_df2_bands() {
+        const int bands = cfg_.vocab_size / 16;
+        df2_base_bands_ = df2_shortlist_ > 0 && df2_shortlist_ < cfg_.vocab_size ? df2_shortlist_ / 64 * 4 : bands;
+        if (df2_base_bands_ < bands) {
+            df2_band_seen_.resize(size_t(bands));
+            df2_extra_bands_.reserve(size_t(muse::kq::kDf2HeadMaxExtraBands));
+        }
+        reset_df2_bands();
+    }
+    // Tokens that are in the K/V now: prompt chunks, restored prompts and accepted drafts.
+    void record_draft_context(const int32_t* toks, size_t count) {
+        if (!assistant_) return;
+        record_df2_tokens(toks, count);
+        if (!graft_on()) return;
+        if (count > kDraftHist) toks += count - kDraftHist, count = kDraftHist;
+        draft_hist_.reserve(2 * kDraftHist + 1);   // and the anchor in find_graft()
+        if (draft_hist_.size() + count > 2 * kDraftHist)
+            draft_hist_.erase(draft_hist_.begin(), draft_hist_.end() - std::ptrdiff_t(kDraftHist - count));
+        for (size_t i = 0; i < count; ++i)
+            draft_hist_.push_back(muse::vision::sanitize_lookup_token(toks[i], is_picture(toks[i])));
+    }
+    void reset_draft_context() {
+        reset_df2_bands();
+        draft_hist_.clear();
+    }
+    int find_graft(int32_t anchor, int max_len, int32_t* out) {
+        if (!graft_on() || draft_hist_.empty()) return 0;
+        // The anchor is not committed yet. With it in place the search cannot mistake an equal token before it for the anchor.
+        draft_hist_.push_back(anchor);
+        const size_t len = std::min(draft_hist_.size(), kDraftHist + 1);
+        const int n = muse::df2::find_ngram_graft(draft_hist_.data() + (draft_hist_.size() - len), len, anchor, max_len, out);
+        draft_hist_.pop_back();
+        return n;
+    }
+
     void apply_ddtree_policy() {
         ddtree_active_ = muse::df2::ddtree_enabled(int(quality_.mode), ddtree_env_.c_str());
         ddtree_nodes_cfg_ = ddtree_nodes_override_ ? ddtree_nodes_override_
@@ -853,6 +935,10 @@ class MuseGlimmerGraph final : public ModelGraph {
             for (int32_t t : entry.tokens)
                 history_.push_back(muse::vision::sanitize_lookup_token(t, is_picture(t)));
         }
+#ifndef B70_XE_LPG
+        reset_draft_context();
+        record_draft_context(entry.tokens.data(), entry.tokens.size());   // these never go through commit()
+#endif
     }
 
     static constexpr int32_t kPictureId0 = 1 << 29;
@@ -1604,6 +1690,20 @@ public:
             // The drafter reads the target's head. Its own launch_gemm cannot, once the head is in tiles.
             if (head_.kq_xmx && !assistant_->split())
                 assistant_->set_kq_head([this](const float* src, float* dst, int rows) { project(devs_[0].q, head_, src, dst, rows); });
+            const bool head_topk_env = df2_head_topk_env_ && kq_int8_on() && head_.kq_xmx && head_.type != GGML_Q8_0_P && !assistant_->split();
+            if (head_topk_env) df2_shortlist_ = muse::df2::parse_df2_shortlist(std::getenv("B70_MUSE_DF2_HEAD_SHORTLIST"));
+            // SHORTLIST=0 routes full-vocab through the faster kq_head_ + df2_topk baseline.
+            const bool head_topk = head_topk_env && df2_shortlist_ > 0;
+            if (head_topk) {
+                init_df2_bands();
+                assistant_->set_kq_head_topk([this](const float* norm, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows) {
+                    return kq_head_topk(norm, logits, logits_cap, cand, counts, rows);
+                });
+            }
+            if (head_.kq_xmx)
+                std::fprintf(stderr, "[Muse] DFlash-2 df2_head_topk: %s, shortlist %s, tree fill %s, graft %s\n", head_topk ? "on" : "off",
+                             !head_topk ? "unused" : df2_base_bands_ * 16 < cfg_.vocab_size ? std::to_string(df2_base_bands_ * 16).c_str() : "full",
+                             wide_tree_active() && ddtree_fill_env_ && !ddtree_cut_explicit_ ? "on" : "off", graft_on() ? "on" : "off");
 #endif
             sync_assistant_quality();
 #ifndef B70_XE_LPG
@@ -1881,6 +1981,9 @@ public:
         last_scores_ = 0;
         pos_ = ring_.hw = ring_.last_lo = 0;
         history_.clear();
+#ifndef B70_XE_LPG
+        reset_draft_context();
+#endif
         hc_hist_.clear();
         hc_hist_ok_ = true;
         hc_last_ = {};
@@ -1923,6 +2026,7 @@ public:
         const int cap = std::min({want, max_new - 1, ctx_ - pos_ - 1});
         int n = 0, keep = 0, n_draft = 0, max_possible = 0;
 #ifndef B70_XE_LPG
+        if (assistant_) record_df2_token(cur);   // commit() sees it only after this draft
         bool used_tree = false;
         if (assistant_ && ddtree_active_ && cap > 0) {
             used_tree = true;
@@ -1930,6 +2034,8 @@ public:
                 ? std::max(7, depth_) : ddtree_nodes_cfg_;
             const int tree_nodes = std::min({node_cap, max_new - 1, ctx_ - pos_ - 1});
             n_draft = std::min(depth_, tree_nodes);
+            int32_t graft[muse::df2::proposals];
+            const int graft_len = find_graft(cur, n_draft, graft);
             muse::df2::DdTreePlan plan;
             {
                 struct ProfFlush {
@@ -1941,7 +2047,8 @@ public:
                 ProfScope prof(devs_[0].q, prof_);
                 prof.span("df2_draft");
                 assistant_->set_prof(prof_);
-                assistant_->propose_tree(pos_, cur, n_draft, tree_nodes, ddtree_temp_, ddtree_cut_, plan);
+                assistant_->propose_tree(pos_, cur, n_draft, tree_nodes, ddtree_temp_, ddtree_cut(), plan,
+                                         graft_len ? graft : nullptr, graft_len);
             }
             n = plan.n - 1;
             for (int i = 0; i < plan.n; ++i)
@@ -2052,6 +2159,9 @@ private:
             for (int i = 0; i < n; ++i)
                 history_.push_back(muse::vision::sanitize_lookup_token(tokens[i], is_picture(tokens[i])));
         }
+#ifndef B70_XE_LPG
+        record_draft_context(tokens, size_t(n));
+#endif
         if (hc_active() && hc_hist_ok_) {
             try { hc_hist_.insert(hc_hist_.end(), tokens, tokens + n); }
             catch (...) { hc_hist_.clear(); hc_hist_ok_ = false; }
@@ -2354,6 +2464,37 @@ private:
         if (!muse::kq::try_head_argmax(queue, m, a.norm, s.prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), head_.K,
                                        scores, same, cfg_.final_logit_softcap, cfg_.logit_scale, picks_)) return false;
         a.kq_tag.set(s.use, a.norm, scores, head_.K);
+        return true;
+    }
+    // The drafter's candidates from the target's head. False: nothing was submitted.
+    bool kq_head_topk(const float* norm, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows) {
+        if (!df2_head_topk_env_ || !kq_int8_on() || (quality_.mode == QualityMode::Lossless && !df2_fast_draft_) ||
+            rows < 2 || rows < kq_min_m_ || kq_use_p32(rows) || !df2_base_bands_ ||
+            head_.K != cfg_.n_embd || head_.N != cfg_.vocab_size || cfg_.n_embd > bf16x2_max_k_) return false;
+        auto& a = ranks_[0];
+        auto& queue = devs_[0].q;
+        auto& s = bf16x2_scratch(queue, cfg_.n_embd);
+        muse::kq::Df2HeadTopKArgs args;
+        args.type = head_.type;
+        args.w = head_.ptr;
+        args.x = norm;
+        args.act_scratch = s.prefill_packed;
+        args.act_cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
+        args.logits_buf = logits;
+        args.logits_cap = logits_cap;
+        args.cand_out = cand;
+        args.counts_out = counts;
+        args.vocab = cfg_.vocab_size;
+        args.K = cfg_.n_embd;
+        args.M = rows;
+        args.base_bands = df2_base_bands_;
+        args.extra_bands_host = df2_extra_bands_.data();
+        args.num_extra = int(df2_extra_bands_.size());
+        if (!muse::kq::try_df2_head_topk(queue, args)) return false;
+        // prefill_packed holds rounded rows now. An empty use.int8 would say that the last BF16 planes are still there, so set the mark,
+        // and forget x: a.norm soon holds other values, and nobody reads these rows again.
+        a.kq_tag.set(s.use, norm, rows, cfg_.n_embd);
+        a.kq_tag.x = nullptr;
         return true;
     }
     // A kernel has just written the rounded rows of x, in the layout of kq_use_p32(M), but not x. The mark in s.use also keeps the BF16 and i8fast kernels off them.

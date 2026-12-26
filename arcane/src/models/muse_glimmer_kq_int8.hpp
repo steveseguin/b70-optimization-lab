@@ -26,6 +26,7 @@
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
+#include "xe2_sampler.hpp"
 // B70_MUSE_KQ_NO_EXACT leaves out the exact kernels, their launchers and the two headers only they need: for a test of the int8 kernels alone.
 // Never in a build with muse_glimmer_q8p_int8.hpp or the graph, which call them.
 #ifndef B70_MUSE_KQ_NO_EXACT
@@ -34,6 +35,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <stdexcept>
 
@@ -1709,6 +1711,270 @@ inline void launch_head_argmax_fold(sycl::queue& q, const float* parts, int widt
     with_format(mats.type, [&](auto fmt) {
         project_p32<decltype(fmt)>(q, a, mats.width());
     });
+    return true;
+}
+
+// Wave-2O: exact top-16 over the contiguous front bands and an optional, arbitrarily ordered extra-band shortlist.
+// The partials and the device copy of the shortlist reuse logits_buf; no device allocation is made here.
+inline constexpr int kDf2HeadTopK = 16;
+inline constexpr int kDf2HeadMaxExtraBands = 512;
+
+struct Df2HeadTopKArgs {
+    uint32_t type = 0;            // GGML_Q5_K or GGML_Q6_K
+    const uint8_t* w = nullptr;   // KQ-tiled head weights (vocab x K)
+    const float* x = nullptr;     // [M, K] FP32 norm output
+    void* act_scratch = nullptr;  // kq::scratch_bytes(M, K)
+    size_t act_cap = 0;
+    float* logits_buf = nullptr;  // reused for partials + extra_bands tail (0 B extra VRAM)
+    size_t logits_cap = 0;        // bytes (>= 12.12 MB)
+    sampler::Cand* cand_out = nullptr;   // [M * 16]
+    uint32_t* counts_out = nullptr;      // [M]
+    int vocab = 0;                // 202048 (multiple of 16)
+    int K = 0;                    // 6656 (multiple of 256)
+    int M = 0;                    // 2..15 (M==1 falls back cleanly)
+    int base_bands = 0;           // contiguous front bands [0, base_bands), multiple of 4 (0..vocab/16)
+    const uint16_t* extra_bands_host = nullptr; // optional host list of unique bands >= base_bands and < vocab/16; must stay valid until q drains
+    int num_extra = 0;            // 0..kDf2HeadMaxExtraBands
+};
+
+inline constexpr size_t kDf2HeadTopKExtraBytes = size_t(kDf2HeadMaxExtraBands) * sizeof(uint16_t);
+inline constexpr size_t df2_head_topk_partials_bytes(int bands, int M) noexcept {
+    const size_t groups = size_t(bands + 3) / 4;
+    const size_t bytes = groups * size_t(M) * size_t(kDf2HeadTopK) * sizeof(sampler::Cand);
+    return (bytes + 63u) & ~size_t(63u);
+}
+inline constexpr size_t df2_head_topk_extra_offset(size_t logits_cap) noexcept {
+    return (logits_cap - kDf2HeadTopKExtraBytes) & ~size_t(63u);
+}
+
+inline bool df2_head_topk_ok(const Df2HeadTopKArgs& a) noexcept {
+    if ((a.type != GGML_Q5_K && a.type != GGML_Q6_K) ||
+        !a.w || !a.x || !a.act_scratch || !a.logits_buf || !a.cand_out || !a.counts_out ||
+        a.vocab < 64 || a.vocab % 16 != 0 || a.vocab / 16 > 65535 ||
+        a.K < 256 || a.K % 256 != 0 || a.K > kMaxK || a.M < 2 || a.M > 15 ||
+        a.base_bands < 0 || a.base_bands % 4 != 0 || a.base_bands > a.vocab / 16 ||
+        a.num_extra < 0 || a.num_extra > kDf2HeadMaxExtraBands || (a.num_extra > 0 && !a.extra_bands_host))
+        return false;
+    const int bands = a.base_bands + a.num_extra;
+    if (bands <= 0 || bands > a.vocab / 16) return false;
+    const size_t act_bytes = scratch_bytes(a.M, a.K);
+    if (a.act_cap < act_bytes) return false;
+    const size_t partials = df2_head_topk_partials_bytes(bands, a.M);
+    if (a.logits_cap < partials + kDf2HeadTopKExtraBytes || df2_head_topk_extra_offset(a.logits_cap) < partials ||
+        (uintptr_t(a.w) & 63u) || (uintptr_t(a.x) & 63u) || (uintptr_t(a.act_scratch) & 63u) || (uintptr_t(a.logits_buf) & 63u))
+        return false;
+    const Span spans[] = {
+        {a.act_scratch, act_bytes},
+        {a.logits_buf, a.logits_cap},
+        {a.x, row_floats(a.M, a.K)},
+        {a.w, weight_bytes(a.type, a.vocab, a.K)},
+        {a.cand_out, size_t(a.M) * kDf2HeadTopK * sizeof(sampler::Cand)},
+        {a.counts_out, size_t(a.M) * sizeof(uint32_t)},
+    };
+    return spans_ok(spans, 6);
+}
+
+// Four threads each evaluate one band of 16 columns. The K loop and close_block are exactly SplitKernel<Q,1,1,4,false,L1C>.
+// After one barrier each thread owns four rows. Its 64 candidates stay in registers: 12 GRFs for values, key prefixes and IDs,
+// plus short-lived reduction temporaries. The accumulator and K-fold locals are out of scope before this phase.
+template <class Q, int L1C>
+struct Df2HeadTopKPartKernel : Props {
+    static constexpr int WG = 4;
+    static constexpr uint32_t SLM_VALUES = 16 * 64 * sizeof(float);
+    static constexpr uint32_t SLM_BANDS = SLM_VALUES;
+    static constexpr uint32_t SLM = 4160;   // 4096 B values + 16 B band IDs, rounded up to 64 B
+    static_assert(SLM_VALUES == 4096 && SLM % 64 == 0 && SLM >= SLM_VALUES + 4 * sizeof(uint32_t));
+
+    Args a;
+    const uint16_t* extra_bands;
+    sampler::Cand* partials;
+    int bands, base_bands;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>();
+        constexpr auto al64 = es::properties{es::alignment<64>};
+        constexpr auto al4 = es::properties{es::alignment<4>};
+        const int id = int(it.get_local_id(0));
+        const int band_idx = int(it.get_group(0)) * WG + id;
+        const bool valid = band_idx < bands;
+        const int band = band_idx < base_bands ? band_idx : (valid ? int(extra_bands[band_idx - base_bands]) : 0);
+        {
+            Acc acc[2];
+            acc[0] = valid ? Acc(0.0f) : Acc(-std::numeric_limits<float>::infinity());
+            acc[1] = valid ? Acc(0.0f) : Acc(-std::numeric_limits<float>::infinity());
+            if (valid) {
+                const unsigned width = unsigned(a.K) - 1u, height = unsigned(a.M) - 1u;
+                const es::simd<int32_t, 128> bias = kBias;
+                const auto* const w = reinterpret_cast<const uint32_t*>(a.w0);
+                #pragma unroll 1
+                for (int b = 0; b < a.K / 256; ++b) {
+                    const es::simd<float, 16> s = es::block_load<float, 16>(a.scale + size_t(b) * a.pad, al64);
+                    Acc t[2];
+                    t[0] = 0.0f, t[1] = 0.0f;
+                    es::simd<float, 16> dsum = 0.0f;
+                    Q::template tile<L1C>(tile_at<Q>(w, a.K, band * 16, b),
+                        [&](int i, const es::simd<int8_t, 512>& v, es::simd<float, 16> d) SYCL_ESIMD_FUNCTION {
+                            es::simd<uint32_t, 128> x = esx::lsc_load_2d<uint32_t, 8, 16, 1, false, false>(
+                                reinterpret_cast<const uint32_t*>(a.x), width, height, width, b * 64 + i * 8, 0);
+                            if (i & 1) d = -d;
+                            dsum += d;
+                            mac(t[0], bias, v, x.template bit_cast_view<int8_t>().template select<256, 1>(0), d);
+                            if (a.M > 8) mac(t[1], bias, v, x.template bit_cast_view<int8_t>().template select<256, 1>(256), d);
+                        });
+                    close_block<2>(acc, t, dsum, s);
+                }
+            }
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const uint32_t offset = uint32_t((half * 8 + r) * 64 + id * 16) * sizeof(float);
+                    es::slm_block_store<float, 16>(offset, es::simd<float, 16>(acc[half].template select<16, 1>(r * 16)), al64);
+                }
+            }
+        }
+        es::slm_block_store<uint32_t, 1>(SLM_BANDS + uint32_t(id) * 4u,
+                                        es::simd<uint32_t, 1>(valid ? uint32_t(band) : 0xFFFFFFFFu), al4);
+        es::barrier();
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = id * 4 + j;
+            if (r >= a.M) continue;
+            es::simd<float, 64> values = es::slm_block_load<float, 64>(uint32_t(r * 64) * sizeof(float), al64);
+            const es::simd<uint32_t, 4> band_ids = es::slm_block_load<uint32_t, 4>(SLM_BANDS, al4);
+            es::simd<uint32_t, 64> keys = 0xFFFFFFFFu, ids = 0xFFFFFFFFu;
+            #pragma unroll
+            for (int c = 0; c < 64; ++c) {
+                const uint32_t b = band_ids[c / 16];
+                const float value = b == 0xFFFFFFFFu ? -std::numeric_limits<float>::infinity() : sampler::canon_logit(values[c]);
+                values[c] = value;
+                if (b != 0xFFFFFFFFu && sampler::live_logit(value)) {
+                    const uint32_t token = b * 16u + uint32_t(c % 16);
+                    ids[c] = token;
+                    // hmin of the high word is exactly the largest-logit-first part of order_key.
+                    keys[c] = uint32_t(sampler::order_key(value, token) >> 32);
+                }
+            }
+            sampler::Cand* const out = partials + (size_t(it.get_group(0)) * size_t(a.M) + size_t(r)) * kDf2HeadTopK;
+            #pragma unroll 1
+            for (int k = 0; k < kDf2HeadTopK; ++k) {
+                const uint32_t best_key = es::hmin<uint32_t>(keys);
+                es::simd<uint32_t, 64> tied_ids = ids;
+                tied_ids.merge(0xFFFFFFFFu, es::simd_mask<64>((ids == 0xFFFFFFFFu) | (keys != best_key)));
+                const uint32_t min_id = es::hmin<uint32_t>(tied_ids);
+                if (min_id == 0xFFFFFFFFu) {
+                    out[k] = sampler::Cand{-std::numeric_limits<float>::infinity(), 0xFFFFFFFFu};
+                    continue;
+                }
+                es::simd_mask<64> wins = (ids == min_id) & (keys == best_key);
+                const uint32_t lo = es::pack_mask(es::simd_mask<32>(wins.template select<32, 1>(0)));
+                const int lane = lo ? int(es::fbl(lo)) : 32 + int(es::fbl(es::pack_mask(es::simd_mask<32>(wins.template select<32, 1>(32)))));
+                out[k] = sampler::Cand{values[lane], min_id};
+                ids[lane] = 0xFFFFFFFFu;
+                keys[lane] = 0xFFFFFFFFu;
+            }
+        }
+    }
+};
+
+// One 256-thread work-group per row performs a 16-round k-way merge. Partial lists are already sorted by the sampler law.
+// Only list heads occupy SLM; no per-thread array or dynamic register indexing is used.
+struct Df2HeadTopKMergeKernel {
+    static constexpr int WG = 256;
+    const sampler::Cand* partials;
+    sampler::Cand* out;
+    uint32_t* counts;
+    int M, groups;
+    sycl::local_accessor<uint16_t, 1> heads;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto group = it.get_group();
+        const int m = int(it.get_group(0)), tid = int(it.get_local_id(0));
+        for (int g = tid; g < groups; g += WG) heads[g] = 0;
+        if (tid == 0) counts[m] = 0;
+        sycl::group_barrier(group);
+        for (int k = 0; k < kDf2HeadTopK; ++k) {
+            uint64_t best = sampler::kNoCut;
+            int from = groups;
+            for (int g = tid; g < groups; g += WG) {
+                const uint32_t at = heads[g];
+                if (at >= uint32_t(kDf2HeadTopK)) continue;
+                const sampler::Cand c = partials[(size_t(g) * size_t(M) + size_t(m)) * kDf2HeadTopK + at];
+                if (c.id == 0xFFFFFFFFu || !sampler::live_logit(c.logit)) continue;
+                const uint64_t key = sampler::order_key(c.logit, c.id);
+                if (key < best) best = key, from = g;
+            }
+            const uint64_t root = sycl::reduce_over_group(group, best, sycl::minimum<uint64_t>());
+            int owner = best == root ? from : groups;
+            owner = sycl::reduce_over_group(group, owner, sycl::minimum<int>());
+            if (root == sampler::kNoCut) break;
+            if (tid == 0) {
+                out[size_t(m) * kDf2HeadTopK + k] = sampler::Cand{sampler::key_logit(root), uint32_t(root)};
+                counts[m] = uint32_t(k + 1);
+            }
+            if (tid == owner % WG) ++heads[owner];
+            sycl::group_barrier(group);
+        }
+    }
+};
+
+[[nodiscard]] inline bool try_df2_head_topk(sycl::queue& q, const Df2HeadTopKArgs& a) {
+    if (!q.is_in_order() || !df2_head_topk_ok(a)) return false;
+    std::array<uint16_t, kDf2HeadMaxExtraBands> extra{};
+    for (int i = 0; i < a.num_extra; ++i) {
+        const uint16_t b = a.extra_bands_host[i];
+        if (b < a.base_bands || b >= a.vocab / 16) return false;
+        extra[size_t(i)] = b;
+    }
+    std::sort(extra.begin(), extra.begin() + a.num_extra);
+    if (std::adjacent_find(extra.begin(), extra.begin() + a.num_extra) != extra.begin() + a.num_extra) return false;
+
+    launch_quant(q, a.x, a.act_scratch, a.M, a.K);
+    auto* const extra_dev = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(a.logits_buf) + df2_head_topk_extra_offset(a.logits_cap));
+    // Ordered USM copy from caller-owned host storage avoids compiling a private-memory closure kernel.
+    // The device kernel accepts arbitrary band order; `extra` above only validates bounds and uniqueness.
+    if (a.num_extra > 0)
+        prof_emit(q.memcpy(extra_dev, a.extra_bands_host, size_t(a.num_extra) * sizeof(uint16_t)));
+
+    Args gemm{};
+    gemm.w0 = a.w;
+    gemm.K = a.K;
+    gemm.M = a.M;
+    gemm.x = static_cast<const int8_t*>(a.act_scratch);
+    gemm.scale = reinterpret_cast<const float*>(gemm.x + size_t(a.M) * a.K);
+    gemm.pad = pad32(a.M);
+    auto* const partials = reinterpret_cast<sampler::Cand*>(a.logits_buf);
+    const int bands = a.base_bands + a.num_extra;
+    const int groups = (bands + 3) / 4;
+    with_format(a.type, [&](auto fmt) {
+        using Q = decltype(fmt);
+        if constexpr (Q::TYPE == GGML_Q5_K) {
+            if (past_l2(Q::TYPE, a.M, stream_l2_env().head)) {
+                using Kr = Df2HeadTopKPartKernel<Q, kPastL2>;
+                prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(groups) * Kr::WG, Kr::WG),
+                                         Kr{{}, gemm, extra_dev, partials, bands, a.base_bands}));
+            } else {
+                using Kr = Df2HeadTopKPartKernel<Q, 0>;
+                prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(groups) * Kr::WG, Kr::WG),
+                                         Kr{{}, gemm, extra_dev, partials, bands, a.base_bands}));
+            }
+        } else {
+            using Kr = Df2HeadTopKPartKernel<Q, 0>;
+            prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(groups) * Kr::WG, Kr::WG),
+                                     Kr{{}, gemm, extra_dev, partials, bands, a.base_bands}));
+        }
+    });
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint16_t, 1> heads(sycl::range<1>(size_t(groups)), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(a.M) * Df2HeadTopKMergeKernel::WG, Df2HeadTopKMergeKernel::WG),
+                       Df2HeadTopKMergeKernel{partials, a.cand_out, a.counts_out, a.M, groups, heads});
+    }));
     return true;
 }
 
