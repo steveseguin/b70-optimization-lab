@@ -48,6 +48,10 @@
 // bits), and out_sx = nullptr leaves out the block sums, which only a Q5_K wo_a reads. A kernel of the FP32 queries can not read
 // such rows, so with q_hf set the launchers below throw where they would otherwise decline or pick another kernel.
 // The MLA alone is 1.13-1.14x at 256 .. 512 rows and 1.03-1.05x at 17 .. 32. B70_DSV41_MLA_Q_HF=0 restores FP32 queries and the sums.
+//
+// Wave-31 (--kv fp4): FP4 = true in the two H64 kernels reads the compressed rows from an FP4 slab and dequantizes them to FP16
+// on their way into the K and V tiles. Only the default forms exist (single P and Q, fused ring row); with anything else the
+// launchers return false before they submit a kernel, and the callers take attend_and_update_window_dpas(_wide).
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "xe2_dsv41_wide_attn.hpp"
 #include "deepseek41_q8p_int8_fast.hpp"
@@ -136,7 +140,7 @@ struct RaggedPrefillKernel {
 // SLM (all 128 KiB): K[2], V[2], scores[head][8 dim slices][2][16]. Thread h is the only reader of the scores of head h,
 // so it writes P, alpha, then 1 / l and one inverse-RoPE pair over slices 0..3 of them without another barrier.
 // SPLIT_P, SPLIT_Q: P or Q as an FP16 pair (hi + lo); see Wave-29E and Wave-29G above. Q_HF, SX: Wave-29M.
-template <bool SPLIT_P, bool SPLIT_Q = true, bool Q_HF = false, bool SX = true>
+template <bool SPLIT_P, bool SPLIT_Q = true, bool Q_HF = false, bool SX = true, bool FP4 = false>
 struct RaggedH64Kernel {
     static_assert(!(SPLIT_Q && Q_HF) && (SX || !SPLIT_Q));
     using QT = std::conditional_t<Q_HF, sycl::half, float>;
@@ -148,7 +152,8 @@ struct RaggedH64Kernel {
     static_assert(at::kHeadDim * 2 == 4 * 256 && at::kCompRowHalfs * 2 == 5 * 256);   // row units of 256 bytes
     const QT* q_rot;
     const float* sinks;
-    const sycl::half *win, *comp;
+    const sycl::half* win;
+    at::detail::CompSrc<FP4> comp;
     const int32_t* topk;
     int pos0, prev, ratio, selected;
     float scale;
@@ -188,6 +193,18 @@ struct RaggedH64Kernel {
         }
     }
 
+    // Dims [lt * 16, lt * 16 + 16) of the FP4 rows ids, zeros where vm is 0.
+    static ESIMD_INLINE void load_fp4(const at::detail::Fp4Comp& c, const at::es::simd<int32_t, 16>& ids,
+                                      const at::es::simd<int32_t, 16>& vm, int lt,
+                                      at::es::simd<uint32_t, RD> (&rows)[16]) SYCL_ESIMD_FUNCTION {
+        namespace es = at::es;
+        namespace kf = ::b70::dsv41_kv_fp4;
+        es::simd<uint64_t, 16> id64 = es::simd<uint64_t, 16>(es::simd<uint32_t, 16>(ids));
+        id64.merge(0ull, vm == 0);
+        kf::load_comp_rows16(c.data, c.scale, id64 * uint64_t(kf::kCompDataBytes), id64 * uint64_t(kf::kCompScaleBytes),
+                             vm != 0, lt, rows);
+    }
+
     // First step at or after t with a visible key; tiles if there is none. Uniform across the work-group.
     ESIMD_INLINE int fetch(Step& s, int t, int tiles, int n_raw, int len, int visible, const sycl::half* raw,
                            const int32_t* ids_m, int tid) const SYCL_ESIMD_FUNCTION {
@@ -222,10 +239,16 @@ struct RaggedH64Kernel {
         const int u = t + mine;
         const es::simd<int32_t, 16> vm = mine ? s.valid[1] : s.valid[0];
         const bool is_comp = (u >= n_raw && (mine ? s.any[1] : s.any[0]));
+        if constexpr (FP4) {
+            if (is_comp) {
+                load_fp4(comp, mine ? ids[1] : ids[0], vm, tid % LT, s.rows);
+                return t;
+            }
+        }
         const char* base;
         es::simd<uint64_t, 16> offs;
         if (is_comp) {
-            base = reinterpret_cast<const char*>(comp + size_t((tid % LT) * RD * 2));
+            if constexpr (!FP4) base = reinterpret_cast<const char*>(comp + size_t((tid % LT) * RD * 2));
             offs = es::simd<uint64_t, 16>(es::simd<uint32_t, 16>(mine ? ids[1] : ids[0])) * uint64_t(at::kCompRowHalfs * 2);
         } else {   // a tile without a visible key loads window row 0 and masks it
             base = reinterpret_cast<const char*>(raw + size_t(u < n_raw ? u * BK : 0) * at::kHeadDim + size_t((tid % LT) * RD * 2));
@@ -656,7 +679,7 @@ inline bool q_hf_ragged_ok(const sycl::queue& q, const sycl::half* q_hf, int M, 
 }
 inline bool try_attend_and_update_window(
     sycl::queue& q, at::RawWindowCache& raw_cache, const float* q_rot, const float* kv_rot, const float* sinks,
-    const sycl::half* comp_rows, const int32_t* topk_sorted, int k_sel, int pos0, int M, int ratio,
+    const at::CompRows& comp_rows, const int32_t* topk_sorted, int k_sel, int pos0, int M, int ratio,
     sycl::half* scratch_win, sycl::half* out_hf, float* out_sx, int blocks = 0, bool h64 = true, bool single_p = false,
     bool single_q = false, const sycl::half* q_hf = nullptr) {
     using namespace at::qtile_detail;
@@ -671,6 +694,10 @@ inline bool try_attend_and_update_window(
     at::detail::require(blocks >= 1 && blocks <= M && (int64_t(M) + blocks - 1) / blocks <= kMaxQm,
                         "DSV41 MLA fast invalid block count");
     const int selected = ratio ? k_sel : 0;
+    const bool fp4 = comp_rows.is_fp4();
+    if (fp4 && !strict && !(h64 && single_p && single_q && use_h64(M, selected) &&
+                            q.get_device().get_info<sycl::info::device::local_mem_size>() >= RaggedH64Kernel<true>::SLM))
+        return false;
     const auto mis64 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 64 != 0; };
     const void* const queries = q_hf ? static_cast<const void*>(q_hf) : q_rot;
     if (mis64(queries) || (selected && mis64(topk_sorted)) || mis64(out_hf) || mis64(out_sx)) {
@@ -678,10 +705,11 @@ inline bool try_attend_and_update_window(
         return false;
     }
     auto* ring = raw_cache.ring_f16;
+    const void* const comp_ptr = fp4 ? static_cast<const void*>(comp_rows.fp4) : comp_rows.f16;
     // M = 256 stands in for the row count, whose range is checked here; everything else is the qtile contract.
     if (const char* why = pos0 > INT32_MAX - M ? "DSV41 MLA fast invalid token range"
             : qtile_invalid_reason(256, 8, std::min(pos0, INT32_MAX - 256), ratio, k_sel, q.is_in_order(), queries, kv_rot,
-                                   sinks, selected ? comp_rows : nullptr, selected ? topk_sorted : nullptr, ring,
+                                   sinks, selected ? comp_ptr : nullptr, selected ? topk_sorted : nullptr, ring,
                                    scratch_win, out_hf, out_sx ? static_cast<const void*>(out_sx) : out_hf))
         throw std::invalid_argument(why);
     const int n_comp = selected ? at::detail::end_pos(pos0, M) / ratio : 0;
@@ -689,7 +717,7 @@ inline bool try_attend_and_update_window(
     at::detail::check_buffers({{ring, at::kSwa * at::kHeadDim}, {scratch_win, (size_t(M) + at::kSwa) * at::kHeadDim},
                                {out_hf, n}, {out_sx, out_sx ? n / 32 : 0}},
                               {{q_rot, q_hf ? 0 : n}, {q_hf, q_hf ? n : 0}, {kv_rot, size_t(M) * at::kHeadDim}, {sinks, at::kHeads},
-                               {comp_rows, size_t(n_comp) * at::kCompRowHalfs}, {topk_sorted, size_t(M) * selected}});
+                               at::detail::comp_span(comp_rows, size_t(n_comp)), {topk_sorted, size_t(M) * selected}});
     const int prev = std::min(pos0, at::kSwa - 1), retained = std::min(M, at::kSwa);
     const auto rows = [&](int n_rows, const auto& kernel) {
         q.parallel_for(sycl::nd_range<1>{(size_t(n_rows) * 8 + 31) / 32 * 32, 32}, kernel);
@@ -697,16 +725,21 @@ inline bool try_attend_and_update_window(
     rows(prev + M, at::dpas_detail::StageWindowEsimdKernel{ring, kv_rot, scratch_win, pos0, prev, prev + M});
     const float scale = 1.0f / std::sqrt(float(at::kHeadDim));
     const auto rope = at::detail::resolve_rope(ratio);
-    const auto* comp = selected ? comp_rows : nullptr;
+    const auto* comp = selected ? comp_rows.f16 : nullptr;
     const auto* topk = selected ? topk_sorted : nullptr;
-    if (strict) {
-        const auto go = [&]<bool Q_HF, bool SX>(const auto* qp) {
-            using K = RaggedH64Kernel<false, false, Q_HF, SX>;
+    if (strict || fp4) {
+        const auto launch = [&]<bool Q_HF, bool SX, bool FP4>(const auto* qp) {
+            using K = RaggedH64Kernel<false, false, Q_HF, SX, FP4>;
             q.parallel_for(sycl::nd_range<2>{{size_t(blocks), K::TH}, {1, K::TH}},
-                           K{qp, sinks, scratch_win, comp, topk, pos0, prev, ratio, selected, scale, rope, out_hf, out_sx,
+                           K{qp, sinks, scratch_win, at::detail::comp_src<FP4>(selected ? comp_rows : at::CompRows{}), topk, pos0, prev, ratio, selected, scale, rope, out_hf, out_sx,
                              M, blocks});
         };
-        if (!q_hf) go.template operator()<false, false>(q_rot);
+        const auto go = [&]<bool Q_HF, bool SX>(const auto* qp) {
+            if (fp4) launch.template operator()<Q_HF, SX, true>(qp);
+            else launch.template operator()<Q_HF, SX, false>(qp);
+        };
+        if (!strict) launch.template operator()<false, true, true>(q_rot);   // FP4 only
+        else if (!q_hf) go.template operator()<false, false>(q_rot);
         else if (out_sx) go.template operator()<true, true>(q_hf);
         else go.template operator()<true, false>(q_hf);
     } else if (h64 && use_h64(M, selected) &&
@@ -1167,9 +1200,10 @@ struct WideDirectKernel {
 // step and the SLM layout of RaggedH64Kernel. The rows come from the ring and from kv as in DirectTiles. The prefetch of the
 // next step is worth 4-6%. Equal bits. FUSE_RING: the row of pos goes to the ring too, so no two slots may share a ring.
 // Q_HF: Wave-29M.
-template <bool FUSE_RING, bool SPLIT_P, bool SPLIT_Q = true, bool Q_HF = false>
+template <bool FUSE_RING, bool SPLIT_P, bool SPLIT_Q = true, bool Q_HF = false, bool FP4 = false>
 struct WideDirectH64Kernel {
     static_assert(!(SPLIT_Q && Q_HF));
+    struct None {};
     using H = RaggedH64Kernel<SPLIT_P, SPLIT_Q>;
     static constexpr int PW = H::PW;
     using Step = typename H::Step;
@@ -1180,9 +1214,12 @@ struct WideDirectH64Kernel {
     WideWholeKernel k;   // Q_HF: k.queries holds the address of FP16 rows
     const float* kv;
     WideRings rings;
+    // FP4: k.comp_base / k.comp_off lead to the slabs, whose latent scales start here.
+    [[no_unique_address]] std::conditional_t<FP4, size_t, None> scale_off{};
 
     struct Slot {
-        const hf *ring, *comp;
+        const hf* ring;
+        at::detail::CompSrc<FP4> comp;
         const float* kv;
         const int32_t* ids;
         int sel, visible, len, first, n_raw, tiles;
@@ -1225,10 +1262,16 @@ struct WideDirectH64Kernel {
         const int u = t + mine;
         const es::simd<int32_t, 16> vm = mine ? s.valid[1] : s.valid[0];
         const bool is_comp = u >= c.n_raw && (mine ? s.any[1] : s.any[0]);
+        if constexpr (FP4) {
+            if (is_comp) {
+                H::load_fp4(c.comp, mine ? ids[1] : ids[0], vm, tid % LT, s.rows);
+                return t;
+            }
+        }
         const char* base;
         es::simd<uint64_t, 16> offs;
         if (is_comp) {
-            base = reinterpret_cast<const char*>(c.comp + col);
+            if constexpr (!FP4) base = reinterpret_cast<const char*>(c.comp + col);
             offs = es::simd<uint64_t, 16>(es::simd<uint32_t, 16>(mine ? ids[1] : ids[0])) * uint64_t(at::kCompRowHalfs * 2);
         } else {   // a tile without a visible key loads ring rows and masks them
             base = reinterpret_cast<const char*>(c.ring + col);
@@ -1269,7 +1312,14 @@ struct WideDirectH64Kernel {
                 if (at_id >= c.sel) continue;
                 const int id = c.ids[at_id];
                 if (id < 0 || id >= c.visible) continue;
-                row = c.comp + size_t(id) * at::kCompRowHalfs;
+                if constexpr (FP4) {   // 256 bytes of codes by four threads, 32 bytes of scales by the first of them
+                    xe::lsc_prefetch<uint32_t, 16, xe::lsc_data_size::default_size, xe::cache_hint::cached, xe::cache_hint::cached>(
+                        reinterpret_cast<const uint32_t*>(c.comp.data + size_t(id) * 256 + (lt & 3) * 64));
+                    if (!(lt & 3))
+                        xe::lsc_prefetch<uint32_t, 8, xe::lsc_data_size::default_size, xe::cache_hint::cached, xe::cache_hint::cached>(
+                            reinterpret_cast<const uint32_t*>(c.comp.scale + size_t(id) * 32));
+                    continue;
+                } else row = c.comp + size_t(id) * at::kCompRowHalfs;
             }
             xe::lsc_prefetch<uint32_t, 64, xe::lsc_data_size::default_size, xe::cache_hint::cached, xe::cache_hint::cached>(
                 reinterpret_cast<const uint32_t*>(row + (lt & 3) * 128));
@@ -1290,6 +1340,13 @@ struct WideDirectH64Kernel {
         const uint32_t load_off = uint32_t(tid / LT) * TILE;
         Slot c;
         c.sel = ps & 1023;
+        if constexpr (FP4) {
+            const auto* p = c.sel ? reinterpret_cast<const uint8_t*>(
+                                        k.comp_base + uintptr_t(WideWholeKernel::pick(k.comp_off, m, all)) * 64)
+                                  : nullptr;
+            c.comp = p ? dsv41_attn::detail::CompSrc<true>{p, p + scale_off}
+                       : dsv41_attn::detail::CompSrc<true>{nullptr, nullptr};
+        } else
         c.comp = c.sel ? reinterpret_cast<const hf*>(k.comp_base + uintptr_t(WideWholeKernel::pick(k.comp_off, m, all)) * 64)
                        : nullptr;
         c.ring = rings.at_slot(m);
@@ -1537,6 +1594,11 @@ inline bool rings_disjoint(const WideRings& r, int M) {
     return true;
 }
 
+// Address of the compressed rows of slot m: its FP4 slab, or its FP16 rows.
+inline uintptr_t slot_comp(const at::WideAttnSlots& s, int m) {
+    return s.fp4.on() ? reinterpret_cast<uintptr_t>(s.fp4.slab[m]) : reinterpret_cast<uintptr_t>(s.comp_rows_f16[m]);
+}
+
 // Wave-29M: try_attend_wide with FP16 queries q_hf will run WideDirectH64Kernel<true, false, false, true>. Reads only the rings,
 // positions and compressed rows of the slots, not k_sel, so it can be asked before the top-k of the block is known.
 inline bool q_hf_wide_ok(const sycl::queue& q, const at::WideAttnSlots& slots, const sycl::half* q_hf, const float* kv,
@@ -1548,7 +1610,7 @@ inline bool q_hf_wide_ok(const sycl::queue& q, const at::WideAttnSlots& slots, c
     uintptr_t lo = UINTPTR_MAX, hi = 0;
     for (int m = 0; m < M; ++m) {
         if (!slots.ring_f16[m] || slots.pos[m] < 0 || slots.pos[m] >= (1 << 21)) return false;
-        if (const auto p = reinterpret_cast<uintptr_t>(slots.comp_rows_f16[m]); ratio && p) {
+        if (const auto p = slot_comp(slots, m); ratio && p) {
             if (p % 64) return false;
             lo = std::min(lo, p);
             hi = std::max(hi, p);
@@ -1577,7 +1639,7 @@ inline void check_wide_q_hf(const at::WideAttnSlots& slots, const sycl::half* q_
                             "Invalid wide window or selection length");
         b.add({slots.ring_f16[m], w::window}, true, 4);
         if (sel) {
-            b.add({slots.comp_rows_f16[m], size_t(nc) * at::kCompRowHalfs}, false, 4);
+            b.add(at::detail::comp_span(w::slot_rows(slots, slots.fp4, m), size_t(nc)), false, 4);
             extent = m * at::kTopK + sel;
         }
     }
@@ -1599,12 +1661,17 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
                             "DSV41 wide MLA can not run FP16 queries here");
     if (M < min_m || !out_hf) return false;
     w::check_shape(q, M, ratio);
+    const bool fp4 = slots.fp4.on();
+    if (fp4 && !q_hf &&
+        !(direct && h64 && fuse_ring && single_p && single_q && woa_int8 && use_wide_h64(M) &&
+          q.get_device().get_info<sycl::info::device::local_mem_size>() >= RaggedH64Kernel<true>::SLM))
+        return false;
     if (q_hf) check_wide_q_hf(slots, q_hf, kv, sinks, topk, M, ratio, scratch, out_hf, out_sx);
     uintptr_t lo = UINTPTR_MAX, hi = 0;
     for (int m = 0; m < M; ++m) {
         if (slots.pos[m] < 0 || slots.pos[m] >= (1 << 21) || slots.k_sel[m] < 0) return false;
         if (slots.k_sel[m]) {
-            const auto p = reinterpret_cast<uintptr_t>(slots.comp_rows_f16[m]);
+            const auto p = slot_comp(slots, m);
             if (p % 64) return false;
             lo = std::min(lo, p);
             hi = std::max(hi, p);
@@ -1615,7 +1682,7 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
     WideWholeKernel k{q_hf ? reinterpret_cast<const float*>(q_hf) : queries, sinks, topk, scratch, out_hf, out_sx, ratio,
                       1.0f / std::sqrt(float(at::kHeadDim)), at::detail::resolve_rope(ratio), hi ? lo : 0};
     for (int m = 0; m < M; ++m) {
-        if (slots.k_sel[m]) k.comp_off[m] = uint32_t((reinterpret_cast<uintptr_t>(slots.comp_rows_f16[m]) - lo) / 64);
+        if (slots.k_sel[m]) k.comp_off[m] = uint32_t((slot_comp(slots, m) - lo) / 64);
         k.pos_sel[m] = uint32_t(slots.pos[m]) << 10 | uint32_t(slots.k_sel[m]);
     }
     using B = WideWholeKernel::Base;
@@ -1625,10 +1692,16 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
         return WoaInt8Query{sinks, k.scale, k.rope, ratio, M, int(dsv41_q8p_int8::pad32(M)), y.x, y.scale};
     };
     WideRings rings{};
-    if (q_hf) {
+    if (q_hf || fp4) {
         constexpr size_t TH = RaggedH64Kernel<true>::TH;
-        at::detail::require(find_rings(slots, M, kv, rings) && rings_disjoint(rings, M), "DSV41 wide MLA invalid rings");
-        q.parallel_for(sycl::nd_range<1>{size_t(M) * TH, TH}, WideDirectH64Kernel<true, false, false, true>{make_woa(), k, kv, rings});
+        const bool rings_ok = find_rings(slots, M, kv, rings) && rings_disjoint(rings, M);
+        at::detail::require(rings_ok || !q_hf, "DSV41 wide MLA invalid rings");
+        if (!rings_ok) return false;
+        const sycl::nd_range<1> slots64{size_t(M) * TH, TH};
+        const size_t scale_off = fp4 ? ::b70::dsv41_kv_fp4::Fp4SlabLayout(size_t(slots.fp4.rows)).comp_scale_offset : 0;
+        if (!fp4) q.parallel_for(slots64, WideDirectH64Kernel<true, false, false, true>{make_woa(), k, kv, rings});
+        else if (q_hf) q.parallel_for(slots64, WideDirectH64Kernel<true, false, false, true, true>{make_woa(), k, kv, rings, scale_off});
+        else q.parallel_for(slots64, WideDirectH64Kernel<true, false, false, false, true>{make_woa(), k, kv, rings, scale_off});
         return true;
     }
     if (direct && find_rings(slots, M, kv, rings)) {

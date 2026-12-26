@@ -717,8 +717,14 @@ class DeepSeek41W30CDsparkTpHeadCpuTests(unittest.TestCase):
         head_graph = _git_show(base_rev, "arcane/src/models/deepseek41_graph.hpp") or git_head_file("arcane/src/models/deepseek41_graph.hpp")
         if head_graph is not None:
             head_hc = extract_braced(head_graph, "HostCacheKey hc_key() const noexcept")
-            ok_hc = norm_code(hc_body) == norm_code(head_hc)
-            hc_detail = f"hc_key() body matches baseline ({base_rev}/HEAD) verbatim" if ok_hc else "hc_key() body differs from baseline"
+            # Wave-31 intentionally adds one bit-24 quality_mode bit for its FP4 KV payload layout.
+            hc_norm = norm_code(hc_body)
+            w31_stmt = "if (kv_fp4_) k.quality_mode |= (1 << 24);"
+            w31_count = hc_norm.count(w31_stmt)
+            hc_cmp = re.sub(r"\s+", " ", hc_norm.replace(w31_stmt, "")).strip() if w31_count <= 1 else hc_norm
+            ok_hc = hc_cmp == norm_code(head_hc)
+            hc_detail = (f"hc_key() body matches baseline ({base_rev}/HEAD) verbatim (w31_bit24={w31_count})"
+                         if ok_hc else "hc_key() body differs from baseline")
         else:
             ok_hc = "tp_head" not in hc_body and "1u << 32" not in hc_body and "1 << 32" not in hc_body
             hc_detail = "git baseline unavailable; checked no tp_head or bit>=32 in hc_key()"

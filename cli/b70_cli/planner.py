@@ -171,7 +171,7 @@ class LaunchOptions:
     moe_host_gb: str | None = None
     xeh: str | None = None
     prefill_borrow: bool | None = None
-    kv: str | None = None             # Inkling-2 KV override: f16, or q8_0 on native wide workers
+    kv: str | None = None             # KV override: Inkling-2 f16/q8_0; DeepSeek-V4.1 f16 or fp4 (balanced/speed)
 
 
 def deepseek41_flags(opts: LaunchOptions) -> list[str]:
@@ -587,6 +587,19 @@ def _deepseek41_server_supports_speed(server_py: Path) -> bool:
     return True
 
 
+def _deepseek41_engine_supports_fp4(engine_bin: Path) -> bool:
+    return _deepseek41_engine_supports(engine_bin, required=b"deepseek41 --kv fp4")
+
+
+def _deepseek41_server_supports_fp4(server_py: Path) -> bool:
+    try:
+        if server_py.stat().st_size == 0:
+            return True
+        return "deepseek41 --kv fp4" in server_py.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
 def _deepseek41_server_supports_ep(server_py: Path, ep_cards: int) -> bool:
     """Read the wrapper's declared EP limits without importing or running it."""
     try:
@@ -795,8 +808,12 @@ def _inkling_bundle(entry: ModelEntry) -> tuple[Path, Path | None, bool]:
 
 
 def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
-    if opts.kv is not None and _select_adapter(entry).name != "inkling2":
-        raise ValueError("--kv overrides are supported for Inkling-2 only")
+    if opts.kv is not None:
+        if entry.architecture.lower() == DEEPSEEK41_ARCH:
+            if opts.kv not in ("f16", "fp4"):
+                raise ValueError("--kv for deepseek41 must be f16 or fp4 (--kv q8_0 is not supported; fp4 requires balanced/speed)")
+        elif _select_adapter(entry).name != "inkling2":
+            raise ValueError("--kv overrides are supported for Inkling-2 only")
     if (opts.embed_host or opts.moe_host_gb is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
         raise ValueError("--embed-host / --moe-host-gb are supported for deepseek41 only")
     if (opts.xeh is not None or opts.prefill_borrow is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
@@ -2051,9 +2068,13 @@ class B70UniversalAdapter:
         self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int], draft_override: str | None,
         *, ple_override: str | None = None,
     ) -> LaunchPlan:
-        """DeepSeek-V4.1-Flash uses 1..8 cards, one sequence and FP16 KV in all modes.
+        """DeepSeek-V4.1-Flash uses 1..8 cards, one sequence and FP16 KV by default (or opt-in FP4 KV in balanced/speed).
         Use either DSpark (--spec 1..5, default 5) or prompt lookup (--lookup 1..5)."""
         name = "DeepSeek-V4.1-Flash (deepseek41)"
+        if opts.kv not in (None, "f16", "fp4"):
+            raise ValueError(f"{name} supports --kv f16 or --kv fp4 (got {opts.kv!r}); --kv q8_0 is not supported")
+        if opts.kv == "fp4" and opts.quality == "lossless":
+            raise ValueError(f"{name} --kv fp4 is lossy and requires --quality balanced or speed")
         if ple_override is None and opts.ple is not None:
             ple_override = validate_ple(entry, opts.ple, backend=self.name)
         if opts.dflash is not None or opts.dflash_spec is not None:
@@ -2155,6 +2176,8 @@ class B70UniversalAdapter:
                             "Set the host RAM budget with --moe-host-gb auto|GiB.")
         effective_quality = opts.quality
         has_mode = _server_supports_flag(server_py, "--mode")
+        kv_value = opts.kv or "f16"
+        kv_badge = "FP4 KV" if kv_value == "fp4" else "FP16 KV"
         if opts.quality != "lossless":
             missing = None
             if not has_mode:
@@ -2174,7 +2197,15 @@ class B70UniversalAdapter:
                 if opts.strict_quality:
                     raise ValueError(f"Engine 'b70-universal' cannot run {name} at --quality {opts.quality}: {missing} "
                                      "(--strict-quality set).")
-                warnings.append(f"{missing}; falling back honestly to '{effective_quality}' (FP16 KV).")
+                warnings.append(f"{missing}; falling back honestly to '{effective_quality}' ({kv_badge}).")
+        if opts.kv == "fp4" and effective_quality not in ("balanced", "speed"):
+            raise ValueError(f"{name} --kv fp4 requires effective --quality balanced or speed (got {effective_quality}); "
+                             "refusing silent KV-format fallback")
+        if opts.kv == "fp4":
+            if not _deepseek41_engine_supports_fp4(engine_bin):
+                raise ValueError(f"the bundled engine ({engine_bin.name}) predates deepseek41 --kv fp4 (Wave-31)")
+            if not _deepseek41_server_supports_fp4(server_py):
+                raise ValueError("the installed universal_server.py predates deepseek41 --kv fp4 (Wave-31)")
 
         default_ctx = {"single": 8192, "long-ctx": 32768}[opts.profile]
         eff_ctx = opts.ctx or default_ctx
@@ -2230,7 +2261,7 @@ class B70UniversalAdapter:
             "--card", str(cards[0]),
             "--cards", ",".join(map(str, cards)),
             "--ctx", str(eff_ctx),
-            "--kv", "f16",
+            "--kv", kv_value,
             "--host", opts.host,
             "--port", str(opts.port),
         ]
@@ -2272,16 +2303,16 @@ class B70UniversalAdapter:
         elif effective_quality == "lossless":
             fidelity_badge = f"LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2) | {drafter_label} | {n}xB70 EP={n}"
         elif effective_quality == "speed":
-            fidelity_badge = (f"SPEED | FP16 KV | MoE top-k (can change tokens) | {drafter_label} | "
+            fidelity_badge = (f"SPEED | {kv_badge} | MoE top-k (can change tokens) | {drafter_label} | "
                               f"{n}xB70 EP={n}")
         else:
-            fidelity_badge = (f"BALANCED | FP16 KV | XMX dense prefill (can change tokens) | {drafter_label} | "
+            fidelity_badge = (f"BALANCED | {kv_badge} | XMX dense prefill (can change tokens) | {drafter_label} | "
                               f"{n}xB70 EP={n}")
         extra = (f", lookup={opts.lookup}" if use_lookup
                  else (f", draft={Path(draft_path).name}, spec={eff_spec}" if draft_path else ""))
         if ple_path is not None:
             extra += f", ple={Path(ple_path).name}"
-        topology = (f"{n}xB70 Xe2 native (cards {','.join(map(str, cards))}, EP={n}, {entry.architecture}, kv=f16"
+        topology = (f"{n}xB70 Xe2 native (cards {','.join(map(str, cards))}, EP={n}, {entry.architecture}, kv={kv_value}"
                     f"{extra})")
         if warnings:
             quality_warning = " ".join(warnings)

@@ -579,8 +579,8 @@ class DaemonController:
         xeh = payload.get("xeh")
         prefill_borrow = payload.get("prefill_borrow")
         kv = payload.get("kv")
-        if kv is not None and kv not in ("f16", "q8_0"):
-            raise ValueError("kv must be f16 or q8_0")
+        if kv is not None and kv not in ("f16", "q8_0", "fp4"):
+            raise ValueError("kv must be f16, q8_0 or fp4")
         lookup_raw = payload.get("lookup")
         if lookup_raw is not None and (type(lookup_raw) is not int or not 0 <= lookup_raw <= 7):
             raise ValueError("lookup must be an integer from 0 to 7")
@@ -620,8 +620,9 @@ class DaemonController:
                 # Do not auto-select a sibling over an explicit dashboard path.
                 entry = replace(entry, drafter_path=None)
         opts = LaunchOptions(
-            quality=str(payload.get("quality") or ("balanced" if kv == "q8_0" else "lossless")),
-            kv=kv if kv is not None and Inkling2Adapter.supports(entry) else None,
+            quality=str(payload.get("quality") or ("balanced" if kv in ("q8_0", "fp4") else "lossless")),
+            kv=kv if kv is not None and (kv == "fp4" or Inkling2Adapter.supports(entry) or
+                                       (entry.architecture or "").lower() == "deepseek41") else None,
             strict_quality=bool(payload.get("strict_quality", False)),
             tool_dialect=payload.get("tool_dialect", "auto"),
             strict_params=payload.get("strict_params", False),

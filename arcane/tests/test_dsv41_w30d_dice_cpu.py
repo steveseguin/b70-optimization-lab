@@ -933,8 +933,12 @@ class DeepSeek41W30DDiceCpuTests(unittest.TestCase):
         hc_detail = ""
         if base_graph is not None and hc_body:
             base_hc_fn = norm_code(extract_braced(base_graph, "HostCacheKey hc_key() const noexcept"))
-            ok_hc_fn = hc_body == base_hc_fn
-            hc_detail = f"hc_key() matches {BASELINE_COMMIT}/HEAD verbatim: {ok_hc_fn}"
+            # Wave-31 intentionally adds one bit-24 quality_mode bit for its FP4 KV payload layout.
+            w31_stmt = "if (kv_fp4_) k.quality_mode |= (1 << 24);"
+            w31_count = hc_body.count(w31_stmt)
+            hc_cmp = re.sub(r"\s+", " ", hc_body.replace(w31_stmt, "")).strip() if w31_count <= 1 else hc_body
+            ok_hc_fn = hc_cmp == base_hc_fn
+            hc_detail = f"hc_key() matches {BASELINE_COMMIT}/HEAD verbatim (w31_bit24={w31_count}): {ok_hc_fn}"
         else:
             hc_detail = "baseline or hc_key() unavailable"
         try:

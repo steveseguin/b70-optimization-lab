@@ -19,6 +19,7 @@
 #include "adaptive_mtp_config.hpp"
 #include "dense_prefix_ckpt.hpp"
 #include "loopres_guard.hpp"
+#include "../include/runtime/dsv41_kv_mode.hpp"
 #include "models/model_factories.hpp"
 #include "models/model_graph.hpp"
 #ifdef ARCANE_DYNAMIC_PACKS
@@ -160,6 +161,8 @@ public:
     int max_ctx = 8192;
     int wide_slots = 1;
     bool q8_kv = false;
+    // Wave-31: DeepSeek-V4.1 FP4 KV opt-in (--kv fp4). q8_kv stays false so Q8_0 KV paths never see it.
+    bool fp4_kv = false;
     // Wave-8E quality/speed mode (shared/dispatch_m.hpp). The KV format (q8_kv) is fixed at load; the
     // ESIMD hc_up toggle, MoE pruning and relaxed speculative acceptance switch at runtime (`O mode`).
     QualityMode mode = QualityMode::Lossless;
@@ -193,6 +196,8 @@ public:
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
         auto t0 = std::chrono::steady_clock::now();
+        const bool want_fp4_kv = dsv41_kv_fp4_requested();
+        set_dsv41_kv_fp4(false);
 #ifndef B70_XE_LPG
         const int df2_spec = dflash_dir.empty() ? -1 : spec_k;
 #endif
@@ -208,6 +213,7 @@ public:
         GGUFFile gguf(gguf_path, ple_path);
         loopres_guard::check_gguf(gguf, gguf_path);
         cfg = gguf.cfg;
+        if (want_fp4_kv) throw std::invalid_argument("--kv fp4 is not supported on Xe-LPG");
         reject_dflash(cfg.arch);
         check_xe_lpg_target(cfg.arch, cards.size());
         if (cfg.expert_count > 0)
@@ -241,6 +247,8 @@ public:
             SafetensorsSet sf(gguf_path, ple_path);
             apply_mtp(sf);
             cfg = sf.cfg;
+            if (want_fp4_kv)
+                throw std::invalid_argument("--kv fp4 is supported only on deepseek41 GGUF models");
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch == "qwen4exp") {
 #ifdef ARCANE_DYNAMIC_PACKS
@@ -256,6 +264,14 @@ public:
             loopres_guard::check_gguf(gguf, gguf_path);
             apply_mtp(gguf);
             cfg = gguf.cfg;
+            if (want_fp4_kv && cfg.arch != "deepseek41")
+                throw std::invalid_argument("--kv fp4 is supported only on deepseek41 (got arch=" + cfg.arch + ")");
+            if (want_fp4_kv && quality == QualityMode::Lossless)
+                throw std::invalid_argument("--kv fp4 is lossy and requires --mode balanced or speed");
+#ifdef ARCANE_DYNAMIC_PACKS
+            if (want_fp4_kv)
+                throw std::invalid_argument("--kv fp4 is not supported with dynamic packs (use static unified arcane binary)");
+#endif
 #if defined(__linux__)
             // Qwen35 VMM, DeepSeek41 and Muse preflight free memory before committing pages.
             // Request Sysman before TP discovery, honoring an explicit caller setting.
@@ -303,8 +319,13 @@ public:
             } else if (cfg.arch == "deepseek2" || cfg.arch == "glm4moelite") {
                 graph = ARCANE_ENGINE_OP(make_mla_moe_graph)(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "deepseek41") {
-                // Wave-17H: exactly six cards, one slot, FP16 KV; DeepSeek41Graph validates and preflights them.
+                // Wave-17H: DeepSeek41Graph validates and preflights cards/slots; --kv fp4 travels via dsv41_kv_mode.hpp
+                // so the 5-argument factory ABI stays unchanged. The flag remains live for this FP4 graph's lifetime.
+                fp4_kv = want_fp4_kv;
+                Dsv41KvFp4Scope fp4_call_scope(false);
+                set_dsv41_kv_fp4(fp4_kv);
                 graph = ARCANE_ENGINE_OP(make_deepseek41_graph)(gguf, cards, max_ctx, q8_kv, wide_slots);
+                set_dsv41_kv_fp4(false);
             } else if (cfg.arch == "qwen4exp") {
                 graph = ARCANE_ENGINE_OP(make_qwen4_graph_gguf)(
                     gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive, dflash_dir, df2_spec);
@@ -492,7 +513,7 @@ public:
         if (quality_key && (!graph || graph->current_pos() > 0 || cur_pos > 0)) return false;
         if (key == "mode") {
             if (val < 0 || val > 2) return false;
-            if (val == static_cast<int>(QualityMode::Lossless) && q8_kv) return false;
+            if (val == static_cast<int>(QualityMode::Lossless) && (q8_kv || fp4_kv)) return false;
             return apply_quality_mode(static_cast<QualityMode>(val), -1, -1.0f);
         }
         if (key == "esimd_hc_up") {
@@ -516,6 +537,7 @@ public:
     // settings; speed_topk_cfg 0 = every expert). Returns false, changing nothing, when the graph cannot
     // run the mode.
     bool apply_quality_mode(QualityMode m, int speed_topk_cfg, float speed_delta_cfg) {
+        if (m == QualityMode::Lossless && (q8_kv || fp4_kv)) return false;
         if (!graph || !graph->set_quality_mode(static_cast<int>(m), speed_topk_cfg, speed_delta_cfg)) return false;
         ARCANE_ENGINE_OP(set_esimd_hc_up_enabled)(esimd_hc_up_for_mode(m));
         ARCANE_ENGINE_OP(engine_apply_xebit4_int8_prefill)(m);
@@ -531,7 +553,7 @@ public:
         return true;
     }
 
-    const char* kv_name() const { return q8_kv ? "q8_0" : "f16"; }
+    const char* kv_name() const { return fp4_kv ? "fp4" : (q8_kv ? "q8_0" : "f16"); }
     // Wave-8G: "<sep>wire=f32|bf16" (the TP decode allreduce wire in force) on TP > 1, "" on one card.
     const char* decode_wire_active() const { return graph ? graph->decode_wire_active() : "f32"; }
     std::string wire_desc(const char* sep) const {

@@ -372,13 +372,16 @@ struct Dsv41MlaQTilePrefillKernel {
 } // namespace qtile_detail
 
 // Whole call like attend_and_update_window_dpas(H32_SPLIT_SLM, fused pack): stage the
-// window, attend, update the ring. Returns false on Xe-LPG (no DPAS); throws on bad input.
+// window, attend, update the ring. Returns false, with nothing submitted, on Xe-LPG (no DPAS) and for FP4 compressed rows
+// (attend_and_update_window_dpas serves them); throws on bad input.
 inline bool attend_and_update_window_qtile(
     sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
-    const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev, int k_sel,
+    const float* attn_sinks_dev, const CompRows& comp_rows, const int32_t* topk_sorted_dev, int k_sel,
     int pos0, int M, int ratio, sycl::half* scratch_win_f16, sycl::half* attn_out_hf_dev, float* attn_out_sx_dev,
     qtile_detail::QTileArm arm = qtile_detail::QTileArm::QM8_BLOCK) {
     using namespace qtile_detail;
+    if (comp_rows.is_fp4()) return false;
+    const sycl::half* const comp_rows_f16 = comp_rows.f16;
     detail::require(valid_arm(int(arm)), "DSV41 MLA qtile invalid arm");
     arm = resolve_qtile_arm(arm);
     const int QM = arm_qm(arm);

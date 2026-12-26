@@ -19,6 +19,10 @@
 // Wave-29C: the compressor matmuls themselves (comp_kv, and comp_gate with it at ratio 2) in one launch that reads the
 // FP32 weights once (CommitKvKernel at the end). Balanced only, BMG only; not the same bits (relL2 2.2e-6
 // against FP64 with the BF16-valued weights of the model, as the shipped DPAS kernel). B70_DSV41_COMMIT_KV_DPAS_FAST=0 restores matmul_f32_f32acc.
+//
+// Wave-31 (--kv fp4): the caches hold FP4 slabs. Launch 3 then leaves the finished FP32 rows in the scratch buffers, and a
+// fourth launch (QuantSlotsFp4Kernel) writes the four planes of every slot with the quantizer of commit_compressed_source, so
+// the codes are equal too. The mirror copy packs the 356 bytes of a row (Source20RowsFp4Kernel).
 #ifndef B70_SHARED_HOST_ONLY
 #include "xe2_dsv41_wide_attn.hpp"
 
@@ -93,7 +97,8 @@ struct PoolNorm : Props {
     }
 };
 
-template <bool Pair>
+// FP4: an active row goes back to comp / ik, FP32 and finished, in place of `out`. Every lane reads its columns before it writes them.
+template <bool Pair, bool FP4 = false>
 struct FinishRows : Props {
     void* out[kSlots];              // the FP16 row [640], or the FP32 pending rows [2, 512] of an inactive row
     int32_t pos[kSlots];            // RoPE position of an active row: that of the first token it pools
@@ -135,18 +140,42 @@ struct FinishRows : Props {
         const float* x = ik + size_t(j) * kIdx;
         const float k = l < kIdx ? x[l] : 0.0f;
         const float r = 1.0f / sycl::sqrt(at::detail::sum256(it, partial, k * k) / kIdx + eps);
-        half[l] = sycl::half(c[l]);
+        if constexpr (!FP4) half[l] = sycl::half(c[l]);   // FP4: c[l] stays as it is
         float hi = c[l + kWG];
         constexpr int kHi = kDim - at::kRopeDim - kWG, kLo = kIdx - at::kRopeDim;   // sub-group boundaries
         if (l >= kHi) hi = rotated(sg, hi, p, l - kHi);
-        half[l + kWG] = sycl::half(hi);
+        if constexpr (FP4) const_cast<float*>(c)[l + kWG] = hi;
+        else half[l + kWG] = sycl::half(hi);
         if (l < kIdx) {
             float v = (k * r) * norm[l];
             if (l >= kLo) v = rotated(sg, v, p, l - kLo);
-            half[kDim + l] = sycl::half(v);
+            if constexpr (FP4) const_cast<float*>(x)[l] = v;
+            else half[kDim + l] = sycl::half(v);
         }
     }
 };
+
+#if !defined(B70_XE_LPG)
+// Finished row j of comp / ik -> row row[j] of the slab slab[j]. All slabs have the same layout.
+struct QuantSlotsFp4Kernel {
+    const float *comp, *ik;
+    uint8_t* slab[kSlots]{};
+    int32_t row[kSlots]{};
+    dsv41_kv_fp4::Fp4SlabLayout layout;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace kf = dsv41_kv_fp4;
+        const int j = int(it.get_global_id(0));
+        uint8_t* const dst = pick(slab, j);
+        const size_t r = size_t(pick(row, j));
+        kf::quant_comp_row_esimd(comp + size_t(j) * kDim, kf::comp_data(dst, layout, r), kf::comp_scales(dst, layout, r));
+        kf::quant_idx_row_esimd(ik + size_t(j) * kIdx, kf::idx_data(dst, layout, r),
+                                reinterpret_cast<uint8_t*>(kf::idx_scales(dst, layout, r)));
+    }
+};
+#endif
 
 // Buffers of one call. Sorted by address: every write must be disjoint from everything else.
 struct Ranges {
@@ -183,7 +212,13 @@ template <class IdxK>
     if (M < 2 || M > kSlots || !q.is_in_order() || !at::detail::valid_eps(eps) || !caches[0]) return false;
     const int ratio = caches[0]->ratio;
     if (ratio != 1 && ratio != 2) return false;
-    const bool pair = ratio == 2;
+    const bool pair = ratio == 2, fp4 = caches[0]->is_fp4;
+    const int slab_rows = caches[0]->max_rows;
+#if defined(B70_XE_LPG)
+    if (fp4) return false;
+#else
+    if (fp4 && (reinterpret_cast<uintptr_t>(scratch_comp) % 16 || reinterpret_cast<uintptr_t>(scratch_ik) % 16)) return false;
+#endif
 
     uint32_t active = 0;
     Ranges io;
@@ -194,7 +229,9 @@ template <class IdxK>
         const auto* c = caches[size_t(m)];
         const int p = pos[size_t(m)];
         if (!c || c->ratio != ratio || p < 0 || p == INT32_MAX || p / ratio >= c->max_rows) return false;
-        io.add(c->rows_f16, size_t(c->max_rows) * kRow, sizeof(sycl::half), true);
+        if (c->is_fp4 != fp4 || (fp4 && (c->max_rows != slab_rows || reinterpret_cast<uintptr_t>(c->fp4_slab) % 64))) return false;
+        if (fp4) io.add(c->fp4_slab, c->fp4_layout.total_bytes, 1, true);
+        else io.add(c->rows_f16, size_t(c->max_rows) * kRow, sizeof(sycl::half), true);
         if (pair) {
             if (!c->pending_kv || !c->pending_gate) return false;
             const auto pkv = reinterpret_cast<uintptr_t>(c->pending_kv);
@@ -208,7 +245,7 @@ template <class IdxK>
         if (!io.ok) return false;
         if (!pair || p % 2) {
             active |= 1u << m;
-            out[m] = c->rows_f16 + size_t(p / ratio) * kRow;
+            if (!fp4) out[m] = c->rows_f16 + size_t(p / ratio) * kRow;
             rope_pos[m] = p / ratio * ratio;
         } else {
             out[m] = c->pending_kv;
@@ -225,7 +262,7 @@ template <class IdxK>
     if (!io.disjoint()) return false;
 
     const sycl::nd_range<1> range{rows * kWG, size_t(kWG)};
-    const auto launch = [&]<bool Pair>() {
+    const auto launch = [&]<bool Pair, bool FP4>() {
         if (n_act) {
             q.submit([&](sycl::handler& h) {
                 PoolNorm<Pair> k{{}, {}, state_kv, state_gate, comp_norm, scratch_comp, active, eps,
@@ -236,15 +273,32 @@ template <class IdxK>
             idx_k(static_cast<const float*>(scratch_comp), scratch_ik, n_act);
         }
         q.submit([&](sycl::handler& h) {
-            FinishRows<Pair> k{{}, {}, {}, scratch_comp, scratch_ik, idx_k_norm, state_kv, state_gate, active, eps,
+            FinishRows<Pair, FP4> k{{}, {}, {}, scratch_comp, scratch_ik, idx_k_norm, state_kv, state_gate, active, eps,
                                at::detail::resolve_rope(ratio), at::detail::LocalFloats(16, h)};
             std::copy_n(out, kSlots, k.out);
             std::copy_n(rope_pos, kSlots, k.pos);
             h.parallel_for(range, k);
         });
     };
-    if (pair) launch.template operator()<true>();
-    else launch.template operator()<false>();
+#if !defined(B70_XE_LPG)
+    if (fp4) {
+        if (pair) launch.template operator()<true, true>();
+        else launch.template operator()<false, true>();
+        if (n_act) {
+            QuantSlotsFp4Kernel k{scratch_comp, scratch_ik, {}, {}, dsv41_kv_fp4::Fp4SlabLayout(size_t(slab_rows))};
+            int j = 0;
+            for (int m = 0; m < M; ++m) {
+                if (!(active >> m & 1u)) continue;
+                k.slab[j] = caches[size_t(m)]->fp4_slab;
+                k.row[j++] = pos[size_t(m)] / ratio;
+            }
+            q.parallel_for(sycl::nd_range<1>{size_t(n_act), 1}, k);
+        }
+        return true;
+    }
+#endif
+    if (pair) launch.template operator()<true, false>();
+    else launch.template operator()<false, false>();
     return true;
 }
 
@@ -311,6 +365,67 @@ inline void launch_source20_rows(sycl::queue& q, const Source20Plan& plan, sycl:
     Kernel k{{}, {}, packed};
     std::copy_n(plan.rows, kSlots, k.rows);
     q.parallel_for(sycl::nd_range<1>{size_t(plan.n) * Kernel::kItems, size_t(Kernel::kItems)}, k);
+}
+
+// Wave-31: the same between FP4 slabs and packed rows [n, 356 bytes], words in the order of at::detail::fp4_word.
+inline constexpr size_t kFp4Row = dsv41_kv_fp4::kFp4RowBytes;
+struct Source20Fp4Plan {
+    uint8_t* slab[kSlots]{};
+    int32_t row[kSlots]{};
+    int n = 0, slab_rows = 0;
+};
+// As plan_source20_wide; base[m] is the slab of slot m on this rank.
+[[nodiscard]] inline bool plan_source20_wide_fp4(const sycl::queue& q, const std::array<uint8_t*, kSlots>& base, int max_rows,
+                                                 const std::array<at::CommitRange, kSlots>& new_rows, int M,
+                                                 const uint32_t* packed, size_t packed_bytes, Source20Fp4Plan& plan) {
+    plan = {};
+    if (M < 2 || M > kSlots || !q.is_in_order() || max_rows < 1 || size_t(M) * kFp4Row > packed_bytes ||
+        reinterpret_cast<uintptr_t>(packed) % 64)
+        return false;
+    plan.slab_rows = max_rows;
+    Ranges io;
+    io.add(packed, size_t(M) * at::detail::kFp4RowWords, sizeof(uint32_t), true);
+    for (int m = 0; m < M; ++m) {
+        const auto r = new_rows[size_t(m)];
+        if (r.num_rows == 0) continue;
+        uint8_t* const b = base[size_t(m)];
+        if (r.num_rows != 1 || r.first_row < 0 || r.first_row >= max_rows || reinterpret_cast<uintptr_t>(b) % 64) return false;
+        io.add(b, dsv41_kv_fp4::Fp4SlabLayout(size_t(max_rows)).total_bytes, 1, true);
+        if (!io.ok) return false;
+        plan.slab[plan.n] = b;
+        plan.row[plan.n++] = r.first_row;
+    }
+    return io.disjoint();
+}
+
+template <bool Pack>
+struct Source20RowsFp4Kernel : Props {
+    static constexpr size_t kWords = at::detail::kFp4RowWords, kItems = 96;
+    static_assert(kItems >= kWords && kItems % 16 == 0);
+    uint8_t* slab[kSlots];
+    int32_t row[kSlots];
+    dsv41_kv_fp4::Fp4SlabLayout layout;
+    uint32_t* packed;
+    void operator()(sycl::nd_item<1> it) const {
+        const int j = int(it.get_group(0));
+        const size_t w = it.get_local_linear_id();
+        if (w >= kWords) return;
+        uint32_t* const x = at::detail::fp4_word(pick(slab, j), layout, size_t(pick(row, j)), w);
+        uint32_t* const p = packed + size_t(j) * kWords + w;
+        if constexpr (Pack) *p = *x;
+        else *x = *p;
+    }
+};
+using PackSource20Fp4Kernel = Source20RowsFp4Kernel<true>;
+using ScatterSource20Fp4Kernel = Source20RowsFp4Kernel<false>;
+
+template <class Kernel>
+inline void launch_source20_rows_fp4(sycl::queue& q, const Source20Fp4Plan& plan, uint32_t* packed) {
+    if (!plan.n) return;
+    Kernel k{{}, {}, {}, dsv41_kv_fp4::Fp4SlabLayout(size_t(plan.slab_rows)), packed};
+    std::copy_n(plan.slab, kSlots, k.slab);
+    std::copy_n(plan.row, kSlots, k.row);
+    q.parallel_for(sycl::nd_range<1>{size_t(plan.n) * Kernel::kItems, Kernel::kItems}, k);
 }
 
 #if !defined(B70_XE_LPG)

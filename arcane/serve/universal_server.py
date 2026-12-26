@@ -3627,8 +3627,9 @@ def validate_p2p_mode(p2p: str | None) -> None:
         raise ValueError(f"Invalid --p2p {p2p!r}; expected auto or off")
 
 
-# Wave-18H: architectures whose b70_engine keeps a 16-bit KV cache in every mode. A balanced launch without --kv must
-# not default them to Q8_0 (b70_engine refuses an explicit Q8_0 KV for them), and /health must report f16.
+# Wave-18H: architectures whose b70_engine keeps a 16-bit KV cache by default in every mode. A balanced launch without
+# --kv must not default them to Q8_0 (b70_engine refuses an explicit Q8_0 KV for them). DeepSeek-V4.1 also allows an
+# explicit --kv fp4 opt-in in balanced/speed; /health then reports fp4 from @@READY.
 FP16_KV_ONLY_ARCHS = ("deepseek41",)
 # DeepSeek-V4.1-Flash: one engine expert-parallel over 1..8 cards, one sequence, lossless, balanced,
 # or speed (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
@@ -3655,17 +3656,26 @@ def gguf_architecture(model_path: str | Path) -> str:
 
 def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[str, str]:
     """Effective (--mode, --kv) for b70_engine: f16 for lossless, q8 for balanced/speed, and --kv q8 alone means
-    balanced. An FP16-KV-only architecture keeps f16 in every mode and refuses an explicit Q8_0 KV; DeepSeek-V4.1
-    runs lossless, balanced, or speed."""
+    balanced. An FP16-KV-only architecture keeps f16 by default and refuses an explicit Q8_0 KV; DeepSeek-V4.1
+    additionally accepts explicit --kv fp4 in balanced/speed (never lossless) and only on arch=deepseek41."""
     eff_kv = "q8" if kv == "q8_0" else kv
+    if eff_kv == "fp4" and arch != "deepseek41":
+        raise ValueError(f"--kv fp4 is supported only on arch=deepseek41 (got arch={arch or 'unknown'})")
     if arch in FP16_KV_ONLY_ARCHS:
         if eff_kv == "q8":
             raise ValueError(f"arch={arch} keeps a 16-bit KV cache in every mode; b70_engine refuses --kv {kv} "
                              "(drop --kv or pass --kv f16)")
-        eff_mode = mode or "lossless"
+        eff_mode = mode if mode is not None else ("balanced" if eff_kv == "fp4" else "lossless")
         if arch == "deepseek41" and eff_mode not in DEEPSEEK41_MODES:
             raise ValueError(f"deepseek41 (DeepSeek-V4.1-Flash) runs --mode lossless, balanced, or speed with FP16 KV; "
                              f"--mode {eff_mode} is not implemented")
+        if eff_kv == "fp4":
+            if eff_mode == "lossless":
+                raise ValueError("deepseek41 --kv fp4 is lossy and requires --mode balanced or speed "
+                                 "(refused with --mode lossless)")
+            if eff_mode not in ("balanced", "speed"):
+                raise ValueError(f"deepseek41 --kv fp4 supports --mode balanced or speed, got --mode {eff_mode}")
+            return eff_mode, "fp4"
         return eff_mode, "f16"
     if arch == "muse-glimmer":
         eff_mode = mode if mode is not None else ("balanced" if eff_kv == "q8" else "lossless")
@@ -5467,6 +5477,8 @@ class EngineWorker:
         self.has_native_ctx = False
         self.native_text_chat = ""
         self.kv = kv
+        self.requested_kv = kv
+        self.observed_kv: str | None = None
         self.mode = mode
         self.wire = "f32"
         self.p2p = p2p
@@ -5560,6 +5572,7 @@ class EngineWorker:
                             self.has_native_ctx = self.ctx > 0
                         elif k == "kv":
                             self.kv = v
+                            self.observed_kv = v
                         elif k == "mode":
                             self.mode = v
                         elif k == "wire":
@@ -5603,11 +5616,20 @@ class EngineWorker:
                 # Called via the class: duck-typed test pipes reuse this loop without the helper.
                 EngineWorker._require_lookup_support(self)
                 EngineWorker._require_muse_support(self)
+                EngineWorker._require_kv_support(self)
                 if bdfs := self.capabilities.get("pci_bdfs"):
                     print(f"[universal_server] cards={self.card_spec} pci_bdfs={bdfs}",
                           file=sys.stderr, flush=True)
                 self.ready = True
                 break
+
+    def _require_kv_support(self) -> None:
+        """Fail closed when --kv fp4 was requested but @@READY did not confirm kv=fp4."""
+        if getattr(self, "requested_kv", None) == "fp4" and getattr(self, "observed_kv", None) != "fp4":
+            raise RuntimeError(
+                f"b70_engine did not confirm --kv fp4 (@@READY reported kv={getattr(self, 'observed_kv', None)!r}). "
+                "Rebuild or update the worker."
+            )
 
     def _require_muse_support(self) -> None:
         """Confirm the requested Muse topology and companions before serving."""
@@ -8703,8 +8725,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--prefix-cache-dir", help="Enable Dense exact-prefix checkpoints in this directory")
     ap.add_argument("--prefix-cache-max-bytes", type=int, help="Checkpoint directory budget (default 536870912)")
-    ap.add_argument("--kv", choices=("f16", "q8", "q8_0"), default=None, help="KV cache precision (default: f16 for lossless, q8_0 for balanced/speed; "
-                    "f16 in every mode for deepseek41, which refuses q8_0; muse-glimmer defaults to f16 and accepts explicit q8_0 for balanced/speed)")
+    ap.add_argument("--kv", choices=("f16", "q8", "q8_0", "fp4"), default=None, help="KV cache precision (default: f16 for lossless, q8_0 for balanced/speed; "
+                    "f16 by default for deepseek41, which refuses q8_0 and accepts explicit fp4 only in balanced/speed; "
+                    "muse-glimmer defaults to f16 and accepts explicit q8_0 for balanced/speed)")
     ap.add_argument("--mode", "--quality", dest="mode", choices=("lossless", "balanced", "speed"), default=None,
                     help="Quality/speed mode: lossless (FP16 KV, bit-exact), balanced (Q8_0 KV, near-lossless), speed (Q8_0 KV + MoE top-k + relaxed spec)")
     ap.add_argument("--speed-topk", type=int, default=None, help="Active MoE experts in speed mode (e.g. 6)")
@@ -10824,6 +10847,9 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr, flush=True)
     elif model_arch == "muse-glimmer" and eff_mode != "lossless" and args.kv is None:
         print(f"[universal_server] {model_arch}: --mode {eff_mode} keeps FP16 KV by default (pass --kv q8_0 to opt in)",
+              file=sys.stderr, flush=True)
+    if model_arch == "deepseek41" and eff_kv == "fp4":
+        print(f"[universal_server] deepseek41: --kv fp4 enables lossy FP4 KV (opt-in, mode={eff_mode}, not lossless)",
               file=sys.stderr, flush=True)
 
     with suppress(_StartupCancelled), ExitStack() as resources:

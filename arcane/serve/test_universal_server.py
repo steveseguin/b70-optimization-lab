@@ -3741,6 +3741,51 @@ class DeepSeek41ServingTest(unittest.TestCase):
             with self.subTest(mode=mode, kv=kv), self.assertRaisesRegex(ValueError, message):
                 server.resolve_mode_kv(mode, kv, "deepseek41")
 
+    def test_resolve_mode_kv_deepseek41_fp4_opt_in(self):
+        for mode, kv, expected in (("balanced", "fp4", ("balanced", "fp4")),
+                                   ("speed", "fp4", ("speed", "fp4")),
+                                   (None, "fp4", ("balanced", "fp4"))):
+            with self.subTest(mode=mode, kv=kv):
+                self.assertEqual(server.resolve_mode_kv(mode, kv, "deepseek41"), expected)
+        for mode in ("lossless", "ultra"):
+            with self.subTest(mode=mode, kv="fp4"), self.assertRaises(ValueError):
+                server.resolve_mode_kv(mode, "fp4", "deepseek41")
+        with self.assertRaisesRegex(ValueError, "--kv fp4.*--mode lossless"):
+            server.resolve_mode_kv("lossless", "fp4", "deepseek41")
+        for arch in ("", "qwen35", "inkling2", "deepseek2", "muse-glimmer", "llama"):
+            with self.subTest(arch=arch), self.assertRaisesRegex(ValueError, "only on arch=deepseek41"):
+                server.resolve_mode_kv("balanced", "fp4", arch)
+
+    def test_deepseek41_fp4_spawns_and_rejects_lossy_or_wrong_arch(self):
+        for mode in ("balanced", "speed"):
+            with self.subTest(mode=mode):
+                kwargs, err = self._spawn_kwargs(*self.SIX, "--mode", mode, "--kv", "fp4")
+                self.assertEqual((kwargs["mode"], kwargs["kv"]), (mode, "fp4"))
+                self.assertIn("lossy FP4 KV", err)
+        # Default and explicit f16 stay f16.
+        kwargs, _ = self._spawn_kwargs(*self.SIX, "--mode", "balanced")
+        self.assertEqual(kwargs["kv"], "f16")
+
+        for bad, message in (
+            (["--mode", "lossless", "--kv", "fp4"], "--kv fp4.*--mode lossless"),
+            (["--kv", "fp4", "--mode", "lossless"], "--kv fp4.*--mode lossless"),
+        ):
+            with (self.subTest(bad=bad), patch.object(server, "_spawn_replicas") as spawn,
+                  contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as code):
+                server.main(["--engine-bin", "fake", "--model", str(self.model), *bad])
+            self.assertEqual(code.exception.code, 2)
+            self.assertRegex(err.getvalue(), message)
+            spawn.assert_not_called()
+
+        # Non-deepseek41 GGUF (the dflash stub file) is refused before any worker starts.
+        with (patch.object(server, "_spawn_replicas") as spawn,
+              contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as code):
+            server.main(["--engine-bin", "fake", "--model", str(self.draft),
+                         "--mode", "balanced", "--kv", "fp4"])
+        self.assertEqual(code.exception.code, 2)
+        self.assertIn("only on arch=deepseek41", err.getvalue())
+        spawn.assert_not_called()
+
     def test_balanced_spawns_engine_with_f16_kv(self):
         kwargs, err = self._spawn_kwargs(*self.SIX, "--mode", "balanced")
         self.assertEqual((kwargs["mode"], kwargs["kv"]), ("balanced", "f16"))

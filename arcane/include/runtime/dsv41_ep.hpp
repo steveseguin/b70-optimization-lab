@@ -2992,6 +2992,38 @@ struct EpSubProfile {
     double combine_s = 0.0;
 };
 
+// Wave-31 (--kv fp4): rows of a buffer that keeps each row in up to four pieces: row r has row_bytes bytes at off + r * row_bytes
+// of every plane. An exact-890 FP4 slab has four planes, packed FP4 rows [n, 356 bytes] have one. The owner's and the mirrors'
+// buffers share one layout.
+struct Dsv41KvPlanes {
+    struct Plane { size_t off = 0, row_bytes = 0; };
+    std::array<Plane, 4> p{};
+    int n = 0;
+    size_t row_bytes() const noexcept {
+        if (n < 0 || n > 4) return 0;
+        size_t b = 0;
+        for (int i = 0; i < n; ++i) {
+            const size_t r = p[size_t(i)].row_bytes;
+            if (r > (std::numeric_limits<size_t>::max)() - b) return 0;
+            b += r;
+        }
+        return b;
+    }
+    // Bytes up to the end of row `rows` - 1 in the last plane that has it.
+    size_t extent(size_t rows) const noexcept {
+        if (!rows || n < 0 || n > 4) return 0;
+        size_t b = 0;
+        for (int i = 0; i < n; ++i) {
+            const size_t r = p[size_t(i)].row_bytes;
+            if (r && rows > (std::numeric_limits<size_t>::max)() / r) return 0;
+            const size_t sz = rows * r;
+            if (p[size_t(i)].off > (std::numeric_limits<size_t>::max)() - sz) return 0;
+            b = std::max(b, p[size_t(i)].off + sz);
+        }
+        return b;
+    }
+};
+
 class Dsv41Ep6Comm {
 public:
     // Callback signature for exchange_moe_ep6 and exchange_dspark_ep6:
@@ -3416,6 +3448,61 @@ public:
         const double t0 = now_s();
         mirror_rows_range(src3_rows_dev, dst4_rows_dev, dst5_rows_dev, 0, bytes);
         account(kMirror, t0, 2 * bytes);
+    }
+
+    // 3c. Wave-31: 3a (and, for a whole refill, 3b) for rows kept in planes. The planes of a chunk cross as one packed export.
+    void mirror_source20_planes(const uint8_t* src3_dev, uint8_t* dst4_dev, uint8_t* dst5_dev, const Dsv41KvPlanes& planes,
+                                int row_offset, int n_new_rows, const int32_t* src3_cand_dev = nullptr,
+                                int32_t* dst4_cand_dev = nullptr, int32_t* dst5_cand_dev = nullptr, int cand_elems = 0) {
+        constexpr int s = kSource20OwnerRank, a = kSource20MirrorRanks[0], b = kSource20MirrorRanks[1];
+        detail::require(src3_dev && dst4_dev && dst5_dev, "mirror_source20_planes: null pointer");
+        detail::require(row_offset >= 0 && n_new_rows >= 0, "mirror_source20_planes: negative row range");
+        detail::require(planes.n >= 1 && planes.n <= 4, "mirror_source20_planes: invalid plane count");
+        const size_t rb = planes.row_bytes(), chunk = rb ? std::min(cap_rows_, stage_bytes_) / rb : 0;
+        detail::require(rb && chunk, "mirror_source20_planes: invalid planes");
+        const size_t span = n_new_rows ? planes.extent(size_t(row_offset) + size_t(n_new_rows)) : 0;
+        detail::require(!n_new_rows || span > 0, "mirror_source20_planes: extent overflow");
+        const auto apart = [&](int ra, const uint8_t* pa, int rbk, const uint8_t* pb) {
+            return !(q(ra).get_device() == q(rbk).get_device()) || !detail::ranges_overlap(pa, span, pb, span);
+        };
+        detail::require(apart(s, src3_dev, a, dst4_dev) && apart(s, src3_dev, b, dst5_dev) && apart(a, dst4_dev, b, dst5_dev),
+                        "mirror_source20_planes: overlapping buffers");
+        if (n_new_rows) {
+            const double t0 = now_s();
+            // The n rows from `first` on, plane by plane between their places and one packed buffer.
+            const auto each = [&](size_t first, size_t n, auto&& copy) {
+                size_t at = 0;
+                for (int i = 0; i < planes.n; ++i) {
+                    const auto& pl = planes.p[size_t(i)];
+                    copy(pl.off + first * pl.row_bytes, at, n * pl.row_bytes);
+                    at += n * pl.row_bytes;
+                }
+            };
+            for (size_t done = 0; done < size_t(n_new_rows); done += chunk) {
+                const size_t n = std::min(chunk, size_t(n_new_rows) - done), first = size_t(row_offset) + done;
+                const int ph = flip();
+                bool exported = false, staged = false;
+                for (int d : kSource20MirrorRanks) {
+                    uint8_t* const dst = d == a ? dst4_dev : dst5_dev;
+                    const bool direct = peer_ok_[d][s];
+                    if (direct ? !exported : !staged) {
+                        uint8_t* const out = direct ? own(s) + off_rows_[ph] : stage(s);
+                        if (!direct) q(s).wait_and_throw();   // drain the producer before a pageable D2H copy
+                        each(first, n, [&](size_t row_at, size_t at, size_t bytes) { q(s).memcpy(out + at, src3_dev + row_at, bytes); });
+                        q(s).wait_and_throw();
+                        (direct ? exported : staged) = true;
+                    }
+                    const uint8_t* const in = direct ? peer(d, s) + off_rows_[ph] : stage(s);
+                    each(first, n, [&](size_t row_at, size_t at, size_t bytes) { q(d).memcpy(dst + row_at, in + at, bytes); });
+                    q(d).wait_and_throw();
+                }
+            }
+            account(kMirror, t0, 2 * size_t(n_new_rows) * rb);
+        }
+        if (cand_elems)   // no rows: the row pointers are only checked for null
+            mirror_source20_rows(reinterpret_cast<const sycl::half*>(src3_dev), reinterpret_cast<sycl::half*>(dst4_dev),
+                                 reinterpret_cast<sycl::half*>(dst5_dev), 0, 0, src3_cand_dev, dst4_cand_dev, dst5_cand_dev,
+                                 cand_elems);
     }
 
     // 4. EP6 dispatch + ordered combine. host_ids/host_weights are [M, 6] (target) or [M, 3] (DSpark); owner_norm_x_dev and
@@ -4936,6 +5023,11 @@ struct Dsv41KvMirrorDst {
     sycl::half* rows_dev = nullptr;  // [rows, 640] FP16 on `rank`
     int32_t* cand_dev = nullptr;     // [cand_elems] on `rank`; may be null when cand_elems == 0
 };
+struct Dsv41KvPlaneDst {
+    int rank = -1;
+    uint8_t* dev = nullptr;          // a buffer of the source's Dsv41KvPlanes layout on `rank`
+    int32_t* cand_dev = nullptr;
+};
 
 class Dsv41EpComm {
 public:
@@ -5122,6 +5214,42 @@ public:
         for (const auto& d : rows) moved += (d.rank == src_rank && d.ptr == src_rows) ? 0 : nbytes;
         for (const auto& d : cands) moved += (d.rank == src_rank && d.ptr == src_cand) ? 0 : cb;
         account(kMirror, t0, moved);
+    }
+
+    // 3b. Wave-31: 3 for rows kept in planes, one bounded fan-out per plane.
+    void mirror_kv_planes(int src_rank, const uint8_t* src_dev, const int32_t* src_cand_dev,
+                          const std::vector<Dsv41KvPlaneDst>& dsts, const Dsv41KvPlanes& planes, int row_offset, int n_rows,
+                          int cand_elems) {
+        check_rank(src_rank, "mirror_kv_planes");
+        detail::require(row_offset >= 0 && n_rows >= 0 && planes.n >= 1 && planes.n <= 4, "mirror_kv_planes: invalid rows or planes");
+        detail::require(n_rows == 0 || src_dev, "mirror_kv_planes: null source");
+        std::vector<FanDst> whole;
+        std::vector<Dsv41KvMirrorDst> cands;
+        uint32_t seen = 0;
+        for (const auto& d : dsts) {
+            check_rank(d.rank, "mirror_kv_planes");
+            detail::require(!((seen >> d.rank) & 1u), "mirror_kv_planes: duplicate destination rank");
+            seen |= 1u << d.rank;
+            detail::require(n_rows == 0 || d.dev, "mirror_kv_planes: null destination");
+            whole.push_back({d.rank, d.dev});
+            cands.push_back({d.rank, nullptr, d.cand_dev});
+        }
+        if (n_rows) {
+            check_fanout(src_rank, src_dev, whole, planes.extent(size_t(row_offset) + size_t(n_rows)),
+                         "mirror_kv_planes: overlapping buffers");
+            const double t0 = now_s();
+            size_t moved = 0;
+            for (int i = 0; i < planes.n; ++i) {
+                const auto& pl = planes.p[size_t(i)];
+                const size_t at = pl.off + size_t(row_offset) * pl.row_bytes, bytes = size_t(n_rows) * pl.row_bytes;
+                std::vector<FanDst> part = whole;
+                for (auto& d : part) d.ptr += at;
+                fanout(src_rank, src_dev + at, part, bytes, off_rows_, cap_rows_);
+                for (const auto& d : part) moved += (d.rank == src_rank && d.ptr == src_dev + at) ? 0 : bytes;
+            }
+            account(kMirror, t0, moved);
+        }
+        if (cand_elems) mirror_kv_source(src_rank, nullptr, src_cand_dev, cands, 0, 0, cand_elems);
     }
 
     // 4. Routed-expert dispatch + ordered combine. host_ids / host_weights are [M, 6] global target experts

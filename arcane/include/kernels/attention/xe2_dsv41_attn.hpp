@@ -19,6 +19,8 @@
 #ifndef B70_XE_LPG
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #endif
+#include <type_traits>
+#include "../quant/xe2_dsv41_kv_fp4.hpp"
 #endif
 
 namespace b70::dsv41_attn {
@@ -304,7 +306,104 @@ inline size_t select_scratch_floats(int max_M, int max_ctx, int ratio, int top_k
 }
 
 #ifndef B70_SHARED_HOST_ONLY
+// Wave-31 (--kv fp4): the compressed rows of one source as a reader sees them. Either FP16 rows [n, 640], or an exact-890
+// FP4 slab of `rows` rows (dsv41_kv_fp4::Fp4SlabLayout). Every FP4 reader computes what the FP16 kernel computes on
+// sycl::half(dequantized value). An FP4 source never sets f16, so a path that only knows FP16 rows fails its null check.
+struct CompRows {
+    const sycl::half* f16 = nullptr;
+    const uint8_t* fp4 = nullptr;
+    int rows = 0;   // of the slab: they fix the offsets of its planes
+    CompRows() = default;
+    CompRows(const sycl::half* p) : f16(p) {}
+    CompRows(const uint8_t* slab, int slab_rows) : fp4(slab), rows(slab_rows) {}
+    bool is_fp4() const { return fp4 != nullptr; }
+    explicit operator bool() const { return f16 || fp4; }
+    dsv41_kv_fp4::Fp4SlabLayout layout() const { return dsv41_kv_fp4::Fp4SlabLayout(size_t(rows)); }
+};
+struct CompRowsOut {
+    sycl::half* f16 = nullptr;
+    uint8_t* fp4 = nullptr;
+    int rows = 0;
+    CompRowsOut() = default;
+    CompRowsOut(sycl::half* p) : f16(p) {}
+    CompRowsOut(uint8_t* slab, int slab_rows) : fp4(slab), rows(slab_rows) {}
+    operator CompRows() const { return fp4 ? CompRows(fp4, rows) : CompRows(f16); }
+};
+
 namespace detail {
+// Kernel arguments. Latent planes: 256 and 32 bytes per row. Index planes: 64 bytes and one word per row.
+struct Fp4Comp { const uint8_t *data = nullptr, *scale = nullptr; };
+struct Fp4Idx { const uint8_t* data = nullptr; const uint32_t* scale = nullptr; };
+template<bool FP4> using CompSrc = std::conditional_t<FP4, Fp4Comp, const sycl::half*>;
+template<bool FP4> using IdxSrc = std::conditional_t<FP4, Fp4Idx, const sycl::half*>;   // FP16: the base of the 640-wide rows
+
+template<bool FP4>
+inline CompSrc<FP4> comp_src(const CompRows& c) {
+    if constexpr (!FP4) return c.f16;
+    else if (!c.fp4) return {};
+    else return {c.fp4, c.fp4 + c.layout().comp_scale_offset};
+}
+template<bool FP4>
+inline IdxSrc<FP4> idx_src(const CompRows& c) {
+    if constexpr (!FP4) return c.f16;
+    else if (!c.fp4) return {};
+    else return {c.fp4 + c.layout().idx_data_offset, dsv41_kv_fp4::idx_scales(c.fp4, c.layout(), 0)};
+}
+
+// The first n rows of a source (FP4: the whole slab, whose planes are not contiguous per row).
+inline Span comp_span(const CompRows& c, size_t n) {
+    if (!c.fp4) return {c.f16, n * kCompRowHalfs};
+    require(c.rows > 0 && n <= size_t(c.rows) && reinterpret_cast<uintptr_t>(c.fp4) % 64 == 0,
+            "DSV41 FP4 rows need a 64-byte aligned slab that holds them");
+    return {c.fp4, n ? c.layout().total_bytes : 0};
+}
+
+// SIMT readers: element d of one row, as the FP16 value the DPAS kernels use.
+struct Fp4IdxRow {
+    const uint8_t* data;
+    uint32_t scales;
+    sycl::half operator[](int d) const {
+        const uint32_t code = (uint32_t(data[d >> 1]) >> ((d & 1) * 4)) & 15u;
+        return sycl::half(dsv41_kv_fp4::idx_code_value(code, scales >> ((d >> 5) * 8)));
+    }
+};
+inline const sycl::half* idx_row(const sycl::half* comp, size_t row) { return comp + row * kCompRowHalfs + kHeadDim; }
+inline Fp4IdxRow idx_row(const Fp4Idx& k, size_t row) {
+    return {k.data + row * dsv41_kv_fp4::kIdxDataBytes, k.scale[row]};
+}
+// A row of the raw window (always FP16) or of an FP4 source.
+struct WindowOrFp4Row {
+    const sycl::half* raw = nullptr;
+    const uint8_t *data = nullptr, *scale = nullptr;
+    WindowOrFp4Row(const sycl::half* p) : raw(p) {}
+    WindowOrFp4Row(const uint8_t* d, const uint8_t* s) : data(d), scale(s) {}
+    explicit operator bool() const { return raw || data; }
+    float operator[](int d) const {
+        if (raw) return float(raw[d]);
+        return dsv41_kv_fp4::comp_code_value((uint32_t(data[d >> 1]) >> ((d & 1) * 4)) & 15u, scale[d >> 4]);
+    }
+};
+template<bool FP4> using ValueRow = std::conditional_t<FP4, WindowOrFp4Row, const sycl::half*>;
+inline const sycl::half* comp_row(const sycl::half* comp, size_t row) { return comp + row * kCompRowHalfs; }
+inline WindowOrFp4Row comp_row(const Fp4Comp& c, size_t row) {
+    return {c.data + row * dsv41_kv_fp4::kCompDataBytes, c.scale + row * dsv41_kv_fp4::kCompScaleBytes};
+}
+
+// Word w of a row's 356 bytes, in plane order: 64 words of latent codes, 8 of their scales, 16 of index codes, 1 of theirs.
+inline constexpr size_t kFp4RowWords = dsv41_kv_fp4::kFp4RowBytes / 4;
+static_assert(kFp4RowWords == 89);
+inline uint32_t* fp4_word(uint8_t* slab, const dsv41_kv_fp4::Fp4SlabLayout& l, size_t row, size_t w) {
+    size_t off;
+    if (w < 64) off = l.comp_data_offset + row * 256 + w * 4;
+    else if (w < 72) off = l.comp_scale_offset + row * 32 + (w - 64) * 4;
+    else if (w < 88) off = l.idx_data_offset + row * 64 + (w - 72) * 4;
+    else off = l.idx_scale_offset + row * 4;
+    return reinterpret_cast<uint32_t*>(slab + off);
+}
+inline const uint32_t* fp4_word(const uint8_t* slab, const dsv41_kv_fp4::Fp4SlabLayout& l, size_t row, size_t w) {
+    return fp4_word(const_cast<uint8_t*>(slab), l, row, w);
+}
+
 template<class Body>
 struct Kernel {
     Body body;
@@ -701,14 +800,15 @@ struct MatmulF32DpasSlmBalancedKernel {
 // Per head the query is scaled by 2^e (max |q| -> [2^14, 2^15)) and split into
 // FP16 hi + lo halves; keys are already FP16, so DPAS products are exact and
 // only the FP32 accumulation order differs. iw absorbs 2^-e exactly.
-template<bool Split>
+// FP4 (Wave-31): the keys come from the index planes of a slab, as FP16 in registers.
+template<bool Split, bool FP4 = false>
 struct TopkDpasScorer {
     static constexpr int kThreads = 16, kRows = 8, kParts = Split ? 2 : 1;
     static constexpr uint32_t kTileBytes = 512, kQBytes = kTileBytes * 8 * 2 * kParts;
     static constexpr uint32_t kSlm = kQBytes + kIdxHeads * sizeof(float);
     static_assert(kIdxHeads == 2 * kThreads && kIdxDim == 128 && kCompRowHalfs % 128 == 0);
 
-    const sycl::half* comp;
+    IdxSrc<FP4> comp;
     const float *iq, *iw;
     float* scores;
     int32_t* ids;
@@ -773,7 +873,11 @@ struct TopkDpasScorer {
                 const bool ok = i < count && r < visible;
                 row[k] = r;
                 live[k] = ok;
-                if (ok) keys.template select<128, 1>(k * 128) =
+                if constexpr (FP4) {
+                    if (ok) keys.template select<128, 1>(k * 128) = dsv41_kv_fp4::dequant_idx_row_to_hf(
+                        comp.data + size_t(r) * dsv41_kv_fp4::kIdxDataBytes, comp.scale[r]);
+                    else keys.template select<128, 1>(k * 128) = hf(0.0f);
+                } else if (ok) keys.template select<128, 1>(k * 128) =
                     es::block_load<hf, 128>(comp + size_t(r) * kCompRowHalfs + kHeadDim, a16);
                 else keys.template select<128, 1>(k * 128) = hf(0.0f);
             }
@@ -828,7 +932,8 @@ struct TopkDpasScorer {
 // Masked (Wave-30E, B70_DSV41_TOPK_RESTRICTED_FAST): rows of eight-row blocks that are not in the query's bitmap at
 // ids + t * stride + mask_off score as missing (-inf, ID n_comp). Neither their dot products nor, when no query of the
 // work-group wants them, their keys are touched.
-template<int NQ, int KB, bool Masked = false>
+// FP4 (Wave-31): the staged tile is dequantized from the index planes of a slab: 128 bytes and 16 scale words per tile.
+template<int NQ, int KB, bool Masked = false, bool FP4 = false>
 struct TopkDpasBatchScorer {
     static constexpr int P = 4, kThreads = NQ * P, kRows = KB * 16;   // threads per query, keys per step
     static_assert(kIdxHeads == 8 * P && kIdxDim == 128 && KB % P == 0);
@@ -836,7 +941,7 @@ struct TopkDpasBatchScorer {
     static constexpr uint32_t kSlm = 2 * (kKeys + kSums);
     static constexpr int kTile32 = detail::kTile / 256;   // bitmap words per tile, one bit per eight rows
 
-    const sycl::half* comp;
+    IdxSrc<FP4> comp;
     const float *iq, *iw;
     float* scores;
     int32_t* ids;
@@ -902,7 +1007,7 @@ struct TopkDpasBatchScorer {
             if constexpr (!Masked) return 3u;
             else return (uint32_t(bits[i >> 8]) >> ((i >> 3) & 31)) & 3u;
         };
-        const unsigned width = kCompRowHalfs * 2 - 1, height = unsigned(n_comp) - 1u;
+        const unsigned width = (FP4 ? dsv41_kv_fp4::kIdxDataBytes : kCompRowHalfs * 2) - 1, height = unsigned(n_comp) - 1u;
         // Step s of this query, one key block per thread. Its four partial sums are behind a barrier.
         const auto finish = [&](int s) SYCL_ESIMD_FUNCTION {
 #pragma unroll
@@ -949,9 +1054,38 @@ struct TopkDpasBatchScorer {
                 for (int u = tid; u < KB * 8; u += kThreads) {
                     if (!pair_bits(all, r0 - base + u / 8 * 16)) continue;
                     // Dims 2 p, 2 p + 1 of 16 keys are dwords p * 16 + key. Rows from n_comp on read as zero.
-                    es::simd<uint32_t, 128> v = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
-                        reinterpret_cast<const uint32_t*>(comp), width, height, width,
-                        kHeadDim / 2 + u % 8 * 8, r0 + u / 8 * 16);
+                    es::simd<uint32_t, 128> v;
+                    if constexpr (FP4) {
+                        const int row = r0 + u / 8 * 16;
+                        if (row >= n_comp) continue;   // finish() does not look at these keys
+                        es::simd<uint32_t, 32> codes = esx::lsc_load_2d<uint32_t, 2, 16, 1, true, false>(
+                            reinterpret_cast<const uint32_t*>(comp.data), width, height, width, u % 8 * 2, row);
+                        // row is a multiple of 16: a whole cache line when row + 16 <= n_comp, masked gather on the final partial group.
+                        es::simd<uint32_t, 16> sc;
+                        if (row + 16 <= n_comp) {
+                            sc = es::block_load<uint32_t, 16>(comp.scale + row, a64);
+                        } else {
+                            const es::simd<uint32_t, 16> idx(0, 1);
+                            const es::simd_mask<16> m = idx < uint32_t(n_comp - row);
+                            sc = es::gather<uint32_t, 16>(comp.scale + row, idx * 4u, m, 0u);
+                        }
+                        sc = (sc >> uint32_t(u % 8 / 2 * 8)) & 255u;
+                        const es::simd<float, 16> sd = dsv41_kv_fp4::e8m0_scale_esimd(sc);
+                        const es::simd<float, 32> sd2 = sd.template replicate_vs_w_hs<16, 1, 2, 0>(0);
+#pragma unroll
+                        for (int p = 0; p < 8; ++p) {
+                            const es::simd<uint32_t, 16> b = (codes.template select<16, 1>(p / 4 * 16) >> uint32_t(p % 4 * 8)) & 255u;
+                            es::simd<uint32_t, 16> raw = ((b & 0x07u) << 9) ^ ((b & 0x08u) << 12) ^
+                                                         ((b & 0x70u) << 21) ^ ((b & 0x80u) << 24);
+                            const es::simd<float, 32> f(raw.template bit_cast_view<hf>().read());
+                            es::simd<hf, 32> h(es::simd<float, 32>((f * dsv41_kv_fp4::kE2m1Scale) * sd2));
+                            v.template select<16, 1>(p * 16) = h.template bit_cast_view<uint32_t>();
+                        }
+                    } else {
+                        v = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                            reinterpret_cast<const uint32_t*>(comp), width, height, width,
+                            kHeadDim / 2 + u % 8 * 8, r0 + u / 8 * 16);
+                    }
                     es::slm_block_store<uint32_t, 64>(buf + u * kTile, v.template select<64, 1>(0), a64);
                     es::slm_block_store<uint32_t, 64>(buf + u * kTile + 256, v.template select<64, 1>(64), a64);
                 }
@@ -992,11 +1126,11 @@ inline constexpr int kTopkBatchMin = 96;
 inline constexpr int kTopkMaskedMaxRows = 65536;   // the masked scorer still walks every row
 // Key spans per eight queries: about 64 work-groups of 32 threads fill the card once.
 inline int topk_batch_wgs(int batch) { return std::max(1, 64 / ceil_div(batch, 8)); }
-template<int NQ = 8, int KB = 4, bool Masked = false>
-inline void submit_topk_batch(sycl::queue& q, const sycl::half* comp, const float* iq, const float* iw, float* scores,
+template<int NQ = 8, int KB = 4, bool Masked = false, bool FP4 = false>
+inline void submit_topk_batch(sycl::queue& q, IdxSrc<FP4> comp, const float* iq, const float* iw, float* scores,
                               int32_t* ids, int pos0, int first, int ratio, int n_comp, int base, int count, int stride,
                               int batch, int wgs, int mask_off = 0) {
-    using S = TopkDpasBatchScorer<NQ, KB, Masked>;
+    using S = TopkDpasBatchScorer<NQ, KB, Masked, FP4>;
     wgs = std::min(wgs, ceil_div(count, S::kRows));
     const int iters = ceil_div(count, S::kRows * wgs), groups = ceil_div(batch, NQ) * wgs;
     q.parallel_for(sycl::nd_range<1>{size_t(groups) * S::kThreads, size_t(S::kThreads)},
@@ -1467,18 +1601,61 @@ struct CompressedSourceCache {
     float* pending_kv = nullptr;
     float* pending_gate = nullptr;
     size_t vram_bytes = 0;
+    // Wave-31 (--kv fp4): the rows as one exact-890 slab; rows_f16 stays null. The pending pair stays FP32.
+    bool is_fp4 = false;
+    uint8_t* fp4_slab = nullptr;
+    dsv41_kv_fp4::Fp4SlabLayout fp4_layout{0};
 
-    void init(sycl::queue& q, int ratio_in, int max_ctx) {
+    static size_t row_store_bytes(int max_rows, bool fp4) {
+        return fp4 ? dsv41_kv_fp4::Fp4SlabLayout(size_t(max_rows)).total_bytes
+                   : detail::product(max_rows, kCompRowHalfs) * sizeof(sycl::half);
+    }
+    CompRowsOut out() const { return is_fp4 ? CompRowsOut(fp4_slab, max_rows) : CompRowsOut(rows_f16); }
+    CompRows view() const { return is_fp4 ? CompRows(fp4_slab, max_rows) : CompRows(rows_f16); }
+    // fn(address, bytes) for each contiguous piece of rows [first, first + n): one of FP16 rows, one per plane of an FP4 slab.
+    template<class Fn>
+    void row_spans(size_t first, size_t n, Fn&& fn) const {
+        namespace kf = dsv41_kv_fp4;
+        detail::require(first <= size_t(max_rows) && n <= size_t(max_rows) - first, "DSV41 cache rows out of range");
+        if (!is_fp4) {
+            fn(static_cast<void*>(rows_f16 + first * kCompRowHalfs), n * kCompRowHalfs * sizeof(sycl::half));
+            return;
+        }
+        fn(static_cast<void*>(kf::comp_data(fp4_slab, fp4_layout, first)), n * kf::kCompDataBytes);
+        fn(static_cast<void*>(kf::comp_scales(fp4_slab, fp4_layout, first)), n * kf::kCompScaleBytes);
+        fn(static_cast<void*>(kf::idx_data(fp4_slab, fp4_layout, first)), n * kf::kIdxDataBytes);
+        fn(static_cast<void*>(kf::idx_scales(fp4_slab, fp4_layout, first)), n * kf::kIdxScaleBytes);
+    }
+    // Zeroes the rows from live_rows on. Returns the bytes cleared.
+    size_t clear_rows_from(sycl::queue& q, size_t live_rows) const {
+        size_t cleared = 0;
+        row_spans(live_rows, size_t(max_rows) - std::min(live_rows, size_t(max_rows)), [&](void* p, size_t bytes) {
+            if (bytes) q.memset(p, 0, bytes);
+            cleared += bytes;
+        });
+        return cleared;
+    }
+
+    void init(sycl::queue& q, int ratio_in, int max_ctx, bool fp4 = false) {
         detail::ordered(q);
-        detail::require(!rows_f16 && !pending_kv && !pending_gate && !vram_bytes &&
+        detail::require(!rows_f16 && !fp4_slab && !pending_kv && !pending_gate && !vram_bytes &&
                         (ratio_in == 1 || ratio_in == 2) && max_ctx > 0, "DSV41 invalid cache init");
+#ifdef B70_XE_LPG
+        detail::require(!fp4, "DSV41 FP4 KV needs an Xe2 card");
+#endif
         ratio = ratio_in;
         max_rows = detail::ceil_div(max_ctx, ratio);
-        const size_t n = detail::product(max_rows, kCompRowHalfs);
-        vram_bytes = n * sizeof(sycl::half);
+        is_fp4 = fp4;
+        vram_bytes = row_store_bytes(max_rows, fp4);
         try {
-            rows_f16 = sycl::malloc_device<sycl::half>(n, q);
-            if (!rows_f16) throw std::bad_alloc();
+            if (fp4) {
+                fp4_layout = dsv41_kv_fp4::Fp4SlabLayout(size_t(max_rows));
+                fp4_slab = sycl::aligned_alloc_device<uint8_t>(256, vram_bytes, q);
+                if (!fp4_slab) throw std::bad_alloc();
+            } else {
+                rows_f16 = sycl::malloc_device<sycl::half>(vram_bytes / sizeof(sycl::half), q);
+                if (!rows_f16) throw std::bad_alloc();
+            }
             if (ratio == 2) {
                 pending_kv = sycl::malloc_device<float>(2 * kHeadDim, q);
                 if (!pending_kv) throw std::bad_alloc();
@@ -1491,9 +1668,13 @@ struct CompressedSourceCache {
     void free(sycl::queue& q) noexcept {
         if (!q.is_in_order()) return;
         try {
-            if (rows_f16 || pending_kv) q.wait();
+            if (rows_f16 || fp4_slab || pending_kv) q.wait();
             if (rows_f16) sycl::free(rows_f16, q);
             rows_f16 = nullptr;
+            if (fp4_slab) sycl::free(fp4_slab, q);
+            fp4_slab = nullptr;
+            fp4_layout = dsv41_kv_fp4::Fp4SlabLayout(0);
+            is_fp4 = false;
             if (pending_kv) sycl::free(pending_kv, q);
             pending_kv = pending_gate = nullptr;
             max_rows = ratio = 0;
@@ -1504,15 +1685,46 @@ struct CompressedSourceCache {
         detail::ordered(q);
         detail::require((ratio == 1 || ratio == 2) && max_rows > 0, "DSV41 invalid cache");
         const size_t pending = ratio == 2 ? kHeadDim : 0;
-        const size_t n = size_t(max_rows) * kCompRowHalfs;
-        detail::check_buffers({{rows_f16, n}, {pending_kv, pending}, {pending_gate, pending}});
-        q.memset(rows_f16, 0, n * sizeof(sycl::half));
+        detail::check_buffers({detail::comp_span(view(), size_t(max_rows)), {pending_kv, pending}, {pending_gate, pending}});
+        if (is_fp4) q.memset(fp4_slab, 0, fp4_layout.total_bytes);
+        else q.memset(rows_f16, 0, size_t(max_rows) * kCompRowHalfs * sizeof(sycl::half));
         if (pending) {
             q.memset(pending_kv, 0, pending * sizeof(float));
             q.memset(pending_gate, 0, pending * sizeof(float));
         }
     }
 };
+
+#ifndef B70_XE_LPG
+namespace detail {
+// Rows [first, first + n) of a slab from FP32 latents [n, 512] and index keys [n, 128], rounded to FP16 before they are
+// quantized: the same codes as quantizing the FP16 rows that the FP16 cache would hold.
+struct QuantRowsFp4Kernel {
+    const float *comp, *ik;
+    uint8_t* slab;
+    dsv41_kv_fp4::Fp4SlabLayout layout;
+    size_t first;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return dsv41_kv_fp4::grf128(); }
+    void operator()(sycl::item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace kf = dsv41_kv_fp4;
+        const size_t i = it.get_id(0), row = first + i;
+        kf::quant_comp_row_esimd(comp + i * kHeadDim, kf::comp_data(slab, layout, row), kf::comp_scales(slab, layout, row));
+        kf::quant_idx_row_esimd(ik + i * kIdxDim, kf::idx_data(slab, layout, row),
+                                reinterpret_cast<uint8_t*>(kf::idx_scales(slab, layout, row)));
+    }
+};
+} // namespace detail
+#endif
+// The caller has checked that the rows lie inside the slab.
+inline void quant_rows_fp4(sycl::queue& q, const float* comp, const float* ik, uint8_t* slab, int slab_rows, int first, int n) {
+#ifdef B70_XE_LPG
+    (void)q; (void)comp; (void)ik; (void)slab; (void)slab_rows; (void)first; (void)n;
+    throw std::invalid_argument("DSV41 FP4 KV needs an Xe2 card");
+#else
+    q.parallel_for(sycl::range<1>(size_t(n)),
+                   detail::QuantRowsFp4Kernel{comp, ik, slab, dsv41_kv_fp4::Fp4SlabLayout(size_t(slab_rows)), size_t(first)});
+#endif
+}
 
 // Caller supplies consecutive chunks and retains the pending FP32 pair state
 // across calls. Scratch needs num_rows * (512, 128, 1) elements respectively.
@@ -1533,7 +1745,7 @@ inline CommitRange commit_compressed_source(
     auto* pending_kv = cache.pending_kv;
     auto* pending_gate = cache.pending_gate;
     const size_t pending = ratio == 2 ? kHeadDim : 0;
-    detail::check_buffers({{dst, size_t(cache.max_rows) * kCompRowHalfs},
+    detail::check_buffers({detail::comp_span(cache.view(), size_t(cache.max_rows)),
                            {pending_kv, pending}, {pending_gate, pending},
                            {scratch_comp_dev, rows * kHeadDim}, {scratch_ik_dev, rows * kIdxDim},
                            {scratch_pos_dev, rows}},
@@ -1558,7 +1770,9 @@ inline CommitRange commit_compressed_source(
         rms_norm_f32(q, scratch_ik_dev, idx_k_norm_w, scratch_ik_dev, range.num_rows, kIdxDim, rms_eps);
         rope_last64_inplace_f32(q, scratch_comp_dev, 0, scratch_pos_dev, range.num_rows, 1, kHeadDim, ratio, true);
         rope_last64_inplace_f32(q, scratch_ik_dev, 0, scratch_pos_dev, range.num_rows, 1, kIdxDim, ratio, true);
-        detail::elements(q, rows * kCompRowHalfs, [=](size_t i) {
+        if (cache.is_fp4)
+            quant_rows_fp4(q, scratch_comp_dev, scratch_ik_dev, cache.fp4_slab, cache.max_rows, range.first_row, range.num_rows);
+        else detail::elements(q, rows * kCompRowHalfs, [=](size_t i) {
             const size_t row = i / kCompRowHalfs, d = i % kCompRowHalfs;
             const float v = d < kHeadDim ? scratch_comp_dev[row * kHeadDim + d]
                                          : scratch_ik_dev[row * kIdxDim + (d - kHeadDim)];
@@ -1575,7 +1789,7 @@ inline CommitRange commit_compressed_source(
 }
 
 inline void select_lightning_topk(
-    sycl::queue& q, const sycl::half* comp_rows_f16, const float* iq_rot_dev,
+    sycl::queue& q, const CompRows& comp_rows, const float* iq_rot_dev,
     const float* iw_scaled_dev, int pos0, int M, int ratio, bool pick_cand_blocks,
     const int32_t* cand_blocks_in, int k_blk_in, int32_t* cand_blocks_out, int& k_blk_out,
     int32_t* topk_sorted_out, int& k_sel_out, float* scratch_scores_dev, size_t scratch_floats_cap,
@@ -1615,19 +1829,21 @@ inline void select_lightning_topk(
                     "DSV41 invalid candidate list or insufficient selection scratch");
     detail::check_buffers({{scratch_scores_dev, need}, {scratch_idx_dev, need},
                            {cand_blocks_out, size_t(M) * kb}, {topk_sorted_out, size_t(M) * kr}},
-                          {{comp_rows_f16, size_t(n_comp) * kCompRowHalfs},
+                          {detail::comp_span(comp_rows, size_t(n_comp)),
                            {iq_rot_dev, size_t(M) * kIdxHeads * kIdxDim},
                            {iw_scaled_dev, size_t(M) * kIdxHeads}, {cand_blocks_in, size_t(M) * k_blk_in}});
     k_blk_out = kb;
     k_sel_out = kr;
     const int tile = detail::kTile / bs * bs;
     const int stride = layout.stride();
+    const bool fp4 = comp_rows.is_fp4();
 #ifndef B70_XE_LPG
-    const bool aligned16 = (((reinterpret_cast<uintptr_t>(comp_rows_f16) | reinterpret_cast<uintptr_t>(iq_rot_dev) |
+    const auto comp_addr = fp4 ? reinterpret_cast<uintptr_t>(comp_rows.fp4) : reinterpret_cast<uintptr_t>(comp_rows.f16);
+    const bool aligned16 = (((comp_addr | reinterpret_cast<uintptr_t>(iq_rot_dev) |
                               reinterpret_cast<uintptr_t>(scratch_scores_dev) |
                               reinterpret_cast<uintptr_t>(scratch_idx_dev)) & 15u) == 0u) && ((stride & 3) == 0);
     bool can_batch = dpas_scorer && aligned16 && dpas_batch && n_comp <= (1 << 24) &&
-                     (reinterpret_cast<uintptr_t>(comp_rows_f16) % 64 == 0);
+                     comp_addr % 64 == 0 && (!fp4 || tile % 16 == 0);
     if (can_batch) {
         using B = detail::TopkDpasBatchScorer<8, 4>;
         const auto dev = q.get_device();
@@ -1696,27 +1912,36 @@ inline void select_lightning_topk(
             const bool use_dpas = dpas_scorer && aligned16 && (stages & 2u);
             // Card-4 cold ABBA: 1.4-1.96x over TopkDpasScorer at 96..512 queries.
             const bool use_batch = use_dpas && can_batch && !restricted && batch >= detail::kTopkBatchMin;
-            if (masked && (stages & 2u)) {
-                detail::submit_topk_batch<8, 4, true>(q, comp_rows_f16, iq_rot_dev, iw_scaled_dev, scratch_scores_dev,
-                                                      scratch_idx_dev, pos0, first, ratio, n_comp, base, count, stride,
-                                                      batch, detail::topk_batch_wgs(batch), layout.block_offset());
-            } else if (use_batch) {
-                detail::submit_topk_batch(q, comp_rows_f16, iq_rot_dev, iw_scaled_dev, scratch_scores_dev, scratch_idx_dev,
-                                          pos0, first, ratio, n_comp, base, count, stride, batch,
-                                          detail::topk_batch_wgs(batch));
-            } else if (use_dpas) {
-                using Scorer = detail::TopkDpasScorer<true>;
-                const int span = Scorer::kThreads * Scorer::kRows;
-                const int iters = batch >= 32 ? 4 : 1;
-                const int wgs = detail::ceil_div(count, span * iters);
-                q.parallel_for(sycl::nd_range<1>{size_t(batch) * wgs * Scorer::kThreads, size_t(Scorer::kThreads)},
-                               Scorer{comp_rows_f16, iq_rot_dev, iw_scaled_dev,
-                                      scratch_scores_dev, scratch_idx_dev, pos0, first, ratio, n_comp, base, count,
-                                      bs, stride, layout.block_offset(), wgs, iters, restricted});
+            const auto score_dpas = [&]<bool FP4>() {
+                const auto keys = detail::idx_src<FP4>(comp_rows);
+                if (masked) {
+                    detail::submit_topk_batch<8, 4, true, FP4>(q, keys, iq_rot_dev, iw_scaled_dev, scratch_scores_dev,
+                                                               scratch_idx_dev, pos0, first, ratio, n_comp, base, count, stride,
+                                                               batch, detail::topk_batch_wgs(batch), layout.block_offset());
+                } else if (use_batch) {
+                    detail::submit_topk_batch<8, 4, false, FP4>(q, keys, iq_rot_dev, iw_scaled_dev, scratch_scores_dev,
+                                                                scratch_idx_dev, pos0, first, ratio, n_comp, base, count, stride,
+                                                                batch, detail::topk_batch_wgs(batch));
+                } else {
+                    using Scorer = detail::TopkDpasScorer<true, FP4>;
+                    const int span = Scorer::kThreads * Scorer::kRows;
+                    const int iters = batch >= 32 ? 4 : 1;
+                    const int wgs = detail::ceil_div(count, span * iters);
+                    q.parallel_for(sycl::nd_range<1>{size_t(batch) * wgs * Scorer::kThreads, size_t(Scorer::kThreads)},
+                                   Scorer{keys, iq_rot_dev, iw_scaled_dev,
+                                          scratch_scores_dev, scratch_idx_dev, pos0, first, ratio, n_comp, base, count,
+                                          bs, stride, layout.block_offset(), wgs, iters, restricted});
+                }
+            };
+            if (use_dpas) {   // masked implies it
+                if (fp4) score_dpas.template operator()<true>();
+                else score_dpas.template operator()<false>();
             } else
 #endif
-            if (!(stages & 2u)) {
-            } else if (!fast_topk) {
+            if (stages & 2u) {
+            const auto score_simt = [&]<bool FP4>() {
+            const auto comp_keys = detail::idx_src<FP4>(comp_rows);
+            if (!fast_topk) {
                 // One SG16 per row. Each lane has eight terms per head and the
                 // same fixed tree. ReLU precedes multiplication by the signed iw.
                 q.parallel_for(sycl::nd_range<1>{size_t(batch) * count * 16, 16}, detail::Kernel{[=](sycl::nd_item<1> it) {
@@ -1727,7 +1952,7 @@ inline void select_lightning_topk(
                     const int row = detail::candidate_row(list, base + i, bs, n_comp);
                     float score = detail::neg_inf;
                     if (row < (pos0 + m + 1) / ratio) {
-                        const auto* k = comp_rows_f16 + size_t(row) * kCompRowHalfs + kHeadDim;
+                        const auto k = detail::idx_row(comp_keys, size_t(row));
                         const auto* iq = iq_rot_dev + size_t(m) * kIdxHeads * kIdxDim;
                         score = 0;
 #pragma unroll 1
@@ -1775,7 +2000,7 @@ inline void select_lightning_topk(
                             live[k] = i < count && row[k] < (pos0 + m + 1) / ratio;
                             score[k] = live[k] ? 0.0f : detail::neg_inf;
                             if (live[k]) {
-                                const auto* key = comp_rows_f16 + size_t(row[k]) * kCompRowHalfs + kHeadDim;
+                                const auto key = detail::idx_row(comp_keys, size_t(row[k]));
 #pragma unroll
                                 for (int j = 0; j < 8; ++j) kv[k][j] = float(key[j * 16 + lane]);
                             }
@@ -1807,6 +2032,10 @@ inline void select_lightning_topk(
                         }
                     }});
                 });
+            }
+            };
+            if (fp4) score_simt.template operator()<true>();
+            else score_simt.template operator()<false>();
             }
 
             // Row and block reductions read the same untouched tile, with
@@ -1861,7 +2090,7 @@ inline void select_lightning_topk(
 // The sink has a logit but no value, so it participates only in max and sum.
 inline void attend_and_update_window(
     sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
-    const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev,
+    const float* attn_sinks_dev, const CompRows& comp_rows, const int32_t* topk_sorted_dev,
     int k_sel, int pos0, int M, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev,
     bool fast_rope = true, bool fuse_derope = true) {
     detail::ordered(q);
@@ -1875,7 +2104,7 @@ inline void attend_and_update_window(
     detail::check_buffers({{ring, kSwa * kHeadDim}, {scratch_win_f16, (size_t(M) + kSwa) * kHeadDim},
                            {attn_derope_out_dev, n}},
                           {{q_rot_dev, n}, {kv_rot_dev, size_t(M) * kHeadDim}, {attn_sinks_dev, kHeads},
-                           {comp_rows_f16, size_t(n_comp) * kCompRowHalfs},
+                           detail::comp_span(comp_rows, size_t(n_comp)),
                            {topk_sorted_dev, size_t(M) * selected}});
     const int prev = std::min(pos0, kSwa - 1);
     detail::elements(q, (size_t(prev) + M) * kHeadDim, [=](size_t i) {
@@ -1890,7 +2119,8 @@ inline void attend_and_update_window(
     const float scale = 1.0f / std::sqrt(float(kHeadDim));
     // Fuse only for M <= 5 (spec=0 M=1 and DSpark M=2..5 win +0.1..+1.4% 0-ULP; M=8 regressed 0.9498x).
     const bool fused_derope = fuse_derope && M <= 5;
-    auto submit_strict = [&]<bool Fused>() {
+    auto submit_strict = [&]<bool Fused, bool FP4>() {
+        const auto comp = detail::comp_src<FP4>(comp_rows);
         [[maybe_unused]] const auto rope = detail::resolve_rope(Fused ? ratio : 0);
         q.submit([&](sycl::handler& h) {
             detail::LocalFloats logits(kSwa + selected, h), partial(16, h);
@@ -1909,15 +2139,16 @@ inline void attend_and_update_window(
                     rows[j] = id >= 0 && id < visible ? id : -1;
                 }
                 it.barrier(sycl::access::fence_space::local_space);
-                const auto value = [&](int j) -> const sycl::half* {
+                const auto value = [&](int j) -> detail::ValueRow<FP4> {
                     if (j < len) return raw + j * kHeadDim;
                     const int id = rows[j - len];
-                    return id < 0 ? nullptr : comp_rows_f16 + size_t(id) * kCompRowHalfs;
+                    if (id < 0) return nullptr;
+                    return detail::comp_row(comp, size_t(id));
                 };
                 // One subgroup computes each dot. Do not touch a masked cache row.
                 float mx = sink;
                 for (int j = sg.get_group_linear_id(); j < count; j += 16) {
-                    const auto* v = value(j);
+                    const auto v = value(j);
                     float score = detail::neg_inf;
                     if (v) {
                         float dot = 0;
@@ -1940,7 +2171,7 @@ inline void attend_and_update_window(
                 const float inv = 1.0f / (detail::sum256(it, partial, sum) + sycl::exp(sink - mx));
                 float lo = 0, hi = 0;
                 for (int j = 0; j < count; ++j) {
-                    const auto* v = value(j);
+                    const auto v = value(j);
                     if (v) {
                         lo += logits[j] * float(v[lane]);
                         hi += logits[j] * float(v[lane + 256]);
@@ -1967,8 +2198,12 @@ inline void attend_and_update_window(
             }});
         });
     };
-    if (fused_derope) submit_strict.template operator()<true>();
-    else              submit_strict.template operator()<false>();
+    const auto submit = [&]<bool FP4>() {
+        if (fused_derope) submit_strict.template operator()<true, FP4>();
+        else              submit_strict.template operator()<false, FP4>();
+    };
+    if (comp_rows.is_fp4()) submit.template operator()<true>();
+    else submit.template operator()<false>();
     if (!fused_derope)
         rope_last64_inplace_f32(q, attn_derope_out_dev, pos0, nullptr, M, kHeads, kHeadDim, ratio, false, fast_rope);
     const int retained = std::min(M, kSwa);

@@ -67,6 +67,7 @@
 #include "prefix_lcp_tracker.hpp"
 #include "dsv41_ep.hpp"
 #include "dsv41_ep_default_place.hpp"
+#include "dsv41_kv_mode.hpp"
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -88,6 +89,7 @@
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_dsv41_hc.hpp"
+#include "xe2_dsv41_kv_fp4.hpp"
 #include "xe2_dsv41_moe.hpp"
 #include "deepseek41_moe_hits.hpp"
 #include "xe2_dsv41_lossless_shexp.hpp"
@@ -865,14 +867,21 @@ inline void project_attn_out_dense(sycl::queue& q, const DevWeight& wo_a, const 
     project(wo_b, cat, out);
 }
 
+// Wave-31: the four planes of an exact-890 FP4 slab of `rows` rows, in the order of their offsets.
+inline dsv41_ep::Dsv41KvPlanes fp4_kv_planes(size_t rows) {
+    const dsv41_kv_fp4::Fp4SlabLayout l(rows);
+    return {{{{l.comp_data_offset, size_t(dsv41_kv_fp4::kCompDataBytes)},
+              {l.comp_scale_offset, size_t(dsv41_kv_fp4::kCompScaleBytes)},
+              {l.idx_data_offset, size_t(dsv41_kv_fp4::kIdxDataBytes)},
+              {l.idx_scale_offset, size_t(dsv41_kv_fp4::kIdxScaleBytes)}}}, 4};
+}
+
 // hc_visit overwrites all live rows and the odd pending pair. Clear exactly the complement.
 inline size_t clear_restore_tail(sycl::queue& q, const dsv41_attn::CompressedSourceCache& src, int pos, int ratio) {
-    constexpr size_t row_bytes = size_t(dsv41_attn::kCompRowHalfs) * sizeof(sycl::half);
     const size_t live_rows = size_t(pos) / size_t(ratio);
     if (live_rows > size_t(src.max_rows))
         throw std::runtime_error("DeepSeek41: host-cache prefix exceeds compressed cache capacity");
-    const size_t tail = (size_t(src.max_rows) - live_rows) * row_bytes;
-    if (tail) q.memset(src.rows_f16 + live_rows * dsv41_attn::kCompRowHalfs, 0, tail);
+    const size_t tail = src.clear_rows_from(q, live_rows);   // FP4: each plane of the slab has its own tail
     if (ratio == 2 && pos % 2 == 0) {
         constexpr size_t pending = size_t(kHeadDim) * sizeof(float);
         q.memset(src.pending_kv, 0, pending);
@@ -2059,8 +2068,14 @@ class DeepSeek41Graph final : public ModelGraph {
     // verify pass overwrites for rows 1..5 [5, 512] FP16; per ratio-2 KV source the verify rows' compressor state
     // [6, 512] FP32 (kv and gate), on the block's owner.
     std::array<float*, 3> taps{}, tree_taps_{};
-    std::array<sycl::half*, dsv41_graph_detail::kLayers> win_save{}, tree_win_f16{}, tree_comp_f16{};
-    std::array<sycl::half*, dsv41_graph_detail::kMaxRanks> tree_comp_mirror_f16{};
+    std::array<sycl::half*, dsv41_graph_detail::kLayers> win_save{}, tree_win_f16{};
+    // kVerifyMax compressed rows in the format of the caches.
+    std::array<dsv41_attn::CompRowsOut, dsv41_graph_detail::kLayers> tree_comp_{};
+    using MirrorRows = std::array<dsv41_attn::CompRowsOut, dsv41_graph_detail::kMaxRanks>;
+    MirrorRows tree_comp_mirror_{};
+    // Wave-31, --kv fp4: every compressed source and mirror is one exact-890 FP4 slab instead of FP16 rows (the raw windows stay
+    // FP16). Lossy, Balanced and Speed only, fixed for the life of the graph.
+    bool kv_fp4_ = false;
     std::array<float*, dsv41_graph_detail::kLayers> comp_save_kv{}, comp_save_gate{};
 
     // ---- Wave-22U: N-rank EP (1..8 cards), --embed-host and the 3-tier routed-expert offload.
@@ -3174,6 +3189,12 @@ class DeepSeek41Graph final : public ModelGraph {
         return r == kv20_rank_ || (r >= 0 && r < dsv41_graph_detail::kMaxRanks && mirror_slot_of_rank_[size_t(r)] >= 0);
     }
 
+    // `rows` compressed rows in the format of the caches.
+    dsv41_attn::CompRowsOut take_comp_rows(DeviceContext* d, int rows, size_t& bytes) const {
+        if (kv_fp4_) return {take<uint8_t>(d, dsv41_kv_fp4::Fp4SlabLayout(size_t(rows)).total_bytes, bytes), rows};
+        return take<sycl::half>(d, size_t(rows) * dsv41_attn::kCompRowHalfs, bytes);
+    }
+
     size_t allocate_rank(int r, DeviceContext* d) {
         using namespace dsv41_graph_detail;
         Rank tmp;
@@ -3337,8 +3358,8 @@ class DeepSeek41Graph final : public ModelGraph {
             sycl::half* tw = take<sycl::half>(d, size_t(kVerifyMax) * kHeadDim, b);
             if (d) tree_win_f16[il] = tw;
             if (!bl.kv_source) continue;
-            sycl::half* tc = take<sycl::half>(d, size_t(kVerifyMax) * dsv41_attn::kCompRowHalfs, b);
-            if (d) tree_comp_f16[il] = tc;
+            const auto tc = take_comp_rows(d, kVerifyMax, b);
+            if (d) tree_comp_[il] = tc;
             if (bl.ratio != 2) continue;
             float* kv = F(size_t(kVerifyMax) * kHeadDim);
             float* gate = F(size_t(kVerifyMax) * kHeadDim);
@@ -3348,8 +3369,8 @@ class DeepSeek41Graph final : public ModelGraph {
             }
         }
         if (const int i = mirror_slot_of_rank_[size_t(r)]; i >= 0) {
-            sycl::half* tm = take<sycl::half>(d, size_t(kVerifyMax) * dsv41_attn::kCompRowHalfs, b);
-            if (d) tree_comp_mirror_f16[size_t(i)] = tm;
+            const auto tm = take_comp_rows(d, kVerifyMax, b);
+            if (d) tree_comp_mirror_[size_t(i)] = tm;
         }
         return b;
     }
@@ -3380,7 +3401,7 @@ class DeepSeek41Graph final : public ModelGraph {
         // Match RawWindowCache::init and CompressedSourceCache::init, including odd contexts.
         const auto source_bytes = [&](int ratio) {
             const size_t rows = (size_t(max_ctx) + ratio - 1) / ratio;
-            return rows * dsv41_attn::kCompRowHalfs * sizeof(sycl::half) +
+            return dsv41_attn::CompressedSourceCache::row_store_bytes(int(rows), kv_fp4_) +
                    (ratio == 2 ? 2 * kHeadDim * sizeof(float) : 0);
         };
         size_t per_slot = 0;
@@ -3461,13 +3482,13 @@ class DeepSeek41Graph final : public ModelGraph {
                 slot_window_live_[s][il] = true;
                 ranks[r].extra_vram += slot_windows_[s][il].vram_bytes;
                 if (!bl.kv_source) continue;
-                slot_sources_[s][il].init(q, bl.ratio, max_ctx);
+                slot_sources_[s][il].init(q, bl.ratio, max_ctx, kv_fp4_);
                 slot_source_live_[s][il] = true;
                 ranks[r].extra_vram += slot_sources_[s][il].vram_bytes;
             }
             for (size_t i = 0; i < mirror_ranks_.size(); ++i) {
                 const size_t r = size_t(mirror_ranks_[i]);
-                slot_mirrors_[s][i].init(devs[r].q, blocks[kCandSource].ratio, max_ctx);
+                slot_mirrors_[s][i].init(devs[r].q, blocks[kCandSource].ratio, max_ctx, kv_fp4_);
                 slot_mirror_live_[s][i] = true;
                 ranks[r].extra_vram += slot_mirrors_[s][i].vram_bytes;
             }
@@ -4356,7 +4377,7 @@ class DeepSeek41Graph final : public ModelGraph {
         std::string spec = spec_kind();
         if (mtp_draft_count()) spec += "(k=" + std::to_string(mtp_draft_count()) + ")";
         if (copy_first_) spec += "+copy_first";
-        std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: %d cards, max_chunk=%d prefill_chunk=%d ctx=%d kv=f16 "
+        std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: %d cards, max_chunk=%d prefill_chunk=%d ctx=%d kv=%s "
                      "row_invariant=%d parallel_load=%d ep_overlap=%d ep_pre_hf=%d ep_p2p=%s p2p_edges=%d/%d packed_router=%d spec=%s | "
                      "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d "
                      "ep_par_pull=%d ep_large_direct=%d async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d "
@@ -4380,7 +4401,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
                      "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d mla_q_hf=%d ll_pf_fast=%d "
                      "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d dist_idx20=%d dspark_tp_head=%d ddtree_dice=%d topk_fast_merge=%d topk_restricted_fast=%d\n",
-                     now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
+                     now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, kv_fp4_ ? "fp4" : "f16", int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
                      dsv41_ep::ep_p2p_mode_name(mode),
                      ep_comm ? ep_comm->p2p_edge_count() : epn_comm_->p2p_edge_count(),
@@ -4483,6 +4504,13 @@ class DeepSeek41Graph final : public ModelGraph {
                      ep_early_shexp_max_m_, int(dist_idx20_available()),
                      int(dspark && dspark->tp_head_enabled()), int(dspark && dspark->dice_enabled()), 0, 0);
 #endif
+        if (kv_fp4_) {
+            double per_token = 0.0;
+            for (const Block& b : blocks)
+                if (b.kv_source) per_token += double(dsv41_kv_fp4::kFp4RowBytes) / b.ratio;
+            std::fprintf(stderr, "[DeepSeek41] kv=fp4 compressed_kv=%.0f B/token (E2M1, exact-890 slabs; raw windows FP16; LOSSY)\n",
+                         per_token);
+        }
         hc.init("DeepSeek41", (wide_slots_ > 1 && wide_host_cache_on_) ? 1 : wide_slots_);
     }
 
@@ -4496,6 +4524,12 @@ public:
           slot_windows_(wide_slots_), slot_sources_(wide_slots_), slot_mirrors_(wide_slots_),
           slot_window_live_(wide_slots_), slot_source_live_(wide_slots_), slot_mirror_live_(wide_slots_) {
         using namespace dsv41_graph_detail;
+        kv_fp4_ = b70::dsv41_kv_fp4_requested();
+        if (kv_fp4_ && initial_mode && *initial_mode == QualityMode::Lossless)
+            throw std::invalid_argument("DeepSeek41: --kv fp4 is lossy and needs --mode balanced or speed");
+#ifdef B70_XE_LPG
+        if (kv_fp4_) throw std::invalid_argument("DeepSeek41: --kv fp4 needs an Xe2 card");
+#endif
         // Issue #505: resolve the EP transport first, with the b70_engine preflight's resolver (b70_engine exports an
         // explicit --p2p / --no-p2p as B70_TP_P2P + B70_DSV41_EP_P2P), so a typo fails before any rank buffer,
         // weight or cache exists.
@@ -4892,6 +4926,14 @@ private:
                                             b.ratio, mla_direct_, mla_wide_h64_, mla_fuse_ring_, mla_single_p_, mla_single_q_);
 #endif
     }
+    template <class Slots>
+    static void set_wide_rows(Slots& slots, int m, const dsv41_attn::CompRows& rows) {
+        slots.comp_rows_f16[m] = rows.f16;
+        if (rows.is_fp4()) {
+            slots.fp4.slab[m] = rows.fp4;
+            slots.fp4.rows = rows.rows;   // the same for every slot of a source
+        }
+    }
     // The MLA arguments of the M rows of a wide step. k_sel is final only after the top-k of b's source block.
     dsv41_attn::WideAttnSlots wide_attn_slots(const Block& b, int M) const {
         using namespace dsv41_graph_detail;
@@ -4899,7 +4941,7 @@ private:
         for (int m = 0; m < M; ++m) {
             const int s = wide_row_slots_[m], p = wide_row_pos_[m];
             slots.ring_f16[m] = slot_windows_[s][b.il].ring_f16;
-            slots.comp_rows_f16[m] = b.ratio ? comp_rows_for_slot(b, s) : nullptr;
+            if (b.ratio) set_wide_rows(slots, m, comp_rows_for_slot(b, s));
             slots.pos[m] = p;
             slots.prev[m] = std::min(p, kSwa - 1);
             slots.k_sel[m] = b.ratio ? wide_k_sel_[b.topk_src][m] : 0;
@@ -6087,14 +6129,14 @@ private:
                                               kEmbd, rms_eps);
     }
 
-    const sycl::half* comp_rows_for_slot(const Block& b, int slot) const {
-        if (blocks[size_t(b.kv_src)].owner == b.owner) return slot_sources_[slot][size_t(b.kv_src)].rows_f16;
-        return slot_mirrors_[slot][size_t(mirror_slot_of_rank_[size_t(b.owner)])].rows_f16;  // validated at load
+    dsv41_attn::CompRows comp_rows_for_slot(const Block& b, int slot) const {
+        if (blocks[size_t(b.kv_src)].owner == b.owner) return slot_sources_[slot][size_t(b.kv_src)].view();
+        return slot_mirrors_[slot][size_t(mirror_slot_of_rank_[size_t(b.owner)])].view();  // validated at load
     }
 
-    const sycl::half* tree_comp_for(const Block& b) const {
-        if (blocks[size_t(b.kv_src)].owner == b.owner) return tree_comp_f16[size_t(b.kv_src)];
-        return tree_comp_mirror_f16[size_t(mirror_slot_of_rank_[size_t(b.owner)])];
+    dsv41_attn::CompRows tree_comp_for(const Block& b) const {
+        if (blocks[size_t(b.kv_src)].owner == b.owner) return tree_comp_[size_t(b.kv_src)];
+        return tree_comp_mirror_[size_t(mirror_slot_of_rank_[size_t(b.owner)])];
     }
 
     void commit_source(const Block& b, int M, int pos0) {
@@ -6139,7 +6181,7 @@ private:
         if (verify_tree_active_) {
             dsv41_attn::stage_compressed_tree_source(
                 q, sources[size_t(b.il)], rk.state_kv, gate, b.comp_norm, b.idx_k_norm, pos0, verify_tree_mask_,
-                rms_eps, rk.scratch_comp, rk.scratch_ik, rk.scratch_pos, idx_k, tree_comp_f16[size_t(b.il)]);
+                rms_eps, rk.scratch_comp, rk.scratch_ik, rk.scratch_pos, idx_k, tree_comp_[size_t(b.il)]);
             return;
         }
         if (wide_step_active_) {
@@ -6192,11 +6234,14 @@ private:
         const std::array<int, 4> cut{0, dp.m1, dp.m2, M};
         Rank &r3 = ranks[size_t(rank[0])], &r4 = ranks[size_t(rank[1])], &r5 = ranks[size_t(rank[2])];
         const auto mirrors = mirror_rows_for_slot(active_slot_);
-        const std::array<const sycl::half*, 3> comp{comp_rows_for_slot(b, active_slot_), mirrors[0], mirrors[1]};
+        const std::array<dsv41_attn::CompRows, 3> comp{comp_rows_for_slot(b, active_slot_), mirrors[0], mirrors[1]};
         const std::array<int32_t*, 3> topk{topk_rows[size_t(b.il)], reinterpret_cast<int32_t*>(r4.cat),
                                            reinterpret_cast<int32_t*>(r5.cat)};
+        // FP4: the planes of the new rows go first, on their own; the scatter then carries only the queries.
+        if (kv_fp4_) mirror_source20(comp[0], mirrors, last_commit20.first_row, last_commit20.num_rows, nullptr, 0);
         const int ph = ep_comm->scatter_source20_idx(
-            comp[0], mirrors[0], mirrors[1], last_commit20.first_row, last_commit20.num_rows, r3.iq, r4.iq, r5.iq, kIdxQ,
+            comp[0].f16, mirrors[0].f16, mirrors[1].f16, kv_fp4_ ? 0 : last_commit20.first_row,
+            kv_fp4_ ? 0 : last_commit20.num_rows, r3.iq, r4.iq, r5.iq, kIdxQ,
             r3.iw, r4.iw, r5.iw, kIdxHeads, dp.m1, dp.m2, M);
         try {
             for (size_t i = 0; i < rank.size(); ++i) {
@@ -6267,7 +6312,7 @@ private:
             if (wide_attn_batch_ && M >= 1 && M <= kWide &&
                 rk.sel_cap >= dsv41_attn::select_scratch_floats_needed(M)) {
                 for (int m = 0; m < M; ++m) {
-                    slots.comp_rows_f16[m] = comp_rows_for_slot(b, wide_row_slots_[m]);
+                    set_wide_rows(slots, m, comp_rows_for_slot(b, wide_row_slots_[m]));
                     slots.pos[m] = wide_row_pos_[m];
                     slots.n_comp[m] = b.ratio ? (slots.pos[m] + 1) / b.ratio : 0;
                     slots.topk_out[m] = topk_rows[b.il] + size_t(m) * kTopKRows;
@@ -6311,12 +6356,12 @@ private:
                 const int s = wide_row_slots_[m];
                 const auto cr = wide_commit20_[m];
                 if (cr.num_rows)
-                    mirror_source20(slot_sources_[s][b.il].rows_f16, mirror_rows_for_slot(s),
+                    mirror_source20(slot_sources_[s][b.il].view(), mirror_rows_for_slot(s),
                                     cr.first_row, cr.num_rows, nullptr, 0);
             }
             // EP6 validates row pointers even for a candidate-only transfer. Each consumer uses its own width.
             if (any_candidates)
-                mirror_source20(slot_sources_[0][b.il].rows_f16, mirror_rows_for_slot(0),
+                mirror_source20(slot_sources_[0][b.il].view(), mirror_rows_for_slot(0),
                                 0, 0, rk.cand, M * kCandTopKBlocks);
             return;
         }
@@ -6334,7 +6379,7 @@ private:
             k_sel[size_t(b.il)] = ks;
             if (!pick) return;
             last_k_blk = k_blk_out;
-            mirror_source20(tree_comp_f16[size_t(b.il)], tree_comp_mirror_f16, 0, M,
+            mirror_source20(tree_comp_[size_t(b.il)], tree_comp_mirror_, 0, M,
                             k_blk_out > 0 ? rk.cand : nullptr, M * k_blk_out);
             return;
         }
@@ -6353,7 +6398,7 @@ private:
         last_k_blk = k_blk_out;
         // Newly committed source-20 rows and this chunk's candidate blocks go to the mirrors on ranks 4 and 5.
         if (last_commit20.num_rows > 0 || k_blk_out > 0)
-            mirror_source20(slot_sources_[active_slot_][b.il].rows_f16, mirror_rows_for_slot(active_slot_),
+            mirror_source20(slot_sources_[active_slot_][b.il].view(), mirror_rows_for_slot(active_slot_),
                             last_commit20.first_row,
                             last_commit20.num_rows, rk.cand, M * k_blk_out);
     }
@@ -6849,7 +6894,7 @@ private:
                 profile_end(q, untimed);
             }
         }
-        const sycl::half* comp = b.ratio ? comp_rows_for_slot(b, active_slot_) : nullptr;
+        const dsv41_attn::CompRows comp = b.ratio ? comp_rows_for_slot(b, active_slot_) : dsv41_attn::CompRows{};
         const int32_t* topk = b.ratio ? topk_rows[size_t(b.topk_src)] : nullptr;
         const int ks = b.ratio ? k_sel[size_t(b.topk_src)] : 0;
         if (verify_rows_ > 1 && !verify_tree_active_)
@@ -6903,7 +6948,7 @@ private:
             if (!batched) for (int m = 0; m < M; ++m) {
                 const int s = wide_row_slots_[m], p = wide_row_pos_[m];
                 auto& win = slot_windows_[s][b.il];
-                const auto* rows = b.ratio ? comp_rows_for_slot(b, s) : nullptr;
+                const dsv41_attn::CompRows rows = b.ratio ? comp_rows_for_slot(b, s) : dsv41_attn::CompRows{};
                 const auto* selected = topk ? topk + size_t(m) * kTopKRows : nullptr;
                 const int count = b.ratio ? wide_k_sel_[b.topk_src][m] : 0;
                 auto* query = rk.q + size_t(m) * kQDim;
@@ -6913,14 +6958,17 @@ private:
                     dsv41_attn::attend_and_update_window_dpas(
                         q, win, query, kv, b.attn_sinks, rows, selected, count, p, 1, b.ratio,
                         rk.win_scratch, out, mla_variant, nullptr, nullptr, &rk.mla_splitk_ws, mla_splitk_);
+                else if (kv_fp4_)   // the tiled kernel is the Lossless one and reads FP16 rows only
+                    dsv41_attn::attend_and_update_window(
+                        q, win, query, kv, b.attn_sinks, rows, selected, count, p, 1, b.ratio, rk.win_scratch, out, fast_rope_);
                 else
                     dsv41_attn::attend_and_update_window_tiled(
-                        q, win, query, kv, b.attn_sinks, rows, selected, count, p, 1, b.ratio,
+                        q, win, query, kv, b.attn_sinks, rows.f16, selected, count, p, 1, b.ratio,
                         rk.win_scratch, out, hgroup,
                         fast_rope_, lossless_fuse_derope_);
             }
         } else if (tree_dpas) {
-            const sycl::half* tree_comp = b.ratio ? tree_comp_for(b) : nullptr;
+            const dsv41_attn::CompRows tree_comp = b.ratio ? tree_comp_for(b) : dsv41_attn::CompRows{};
             mla_packed = pick_mla_packed();
             auto* packed_hf = mla_packed ? reinterpret_cast<sycl::half*>(rk.attn) : nullptr;
             float* packed_sx = mla_packed ? (rk.attn + size_t(M) * (kQDim / 2)) : nullptr;
@@ -6930,7 +6978,7 @@ private:
                 rk.win_scratch, tree_win_f16[size_t(b.il)], mla_packed ? nullptr : rk.attn, mla_variant, packed_hf,
                 packed_sx, &rk.mla_splitk_ws, mla_splitk_, tree_comp);
         } else if (verify_tree_active_) {
-            const sycl::half* tree_comp = b.ratio ? tree_comp_for(b) : nullptr;
+            const dsv41_attn::CompRows tree_comp = b.ratio ? tree_comp_for(b) : dsv41_attn::CompRows{};
             const int fuse_max =
                 balanced_mode_ ? dsv41_attn::kTreeFuseDeropeMaxM : (lossless_fuse_derope_ ? kVerifyMax : 0);
             dsv41_attn::attend_window_tree(
@@ -6966,9 +7014,13 @@ private:
                     rk.win_scratch, mla_packed ? nullptr : rk.attn, variant, packed_hf, packed_sx,
                     &rk.mla_splitk_ws, use_splitk);
             }
+        } else if (kv_fp4_) {   // as above
+            dsv41_attn::attend_and_update_window(
+                q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
+                rk.win_scratch, rk.attn, fast_rope_);
         } else {
             dsv41_attn::attend_and_update_window_tiled(
-                q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
+                q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp.f16, topk, ks, pos0, M, b.ratio,
                 rk.win_scratch, rk.attn, lossless_mla_hgroup_ && !dense_xmx_packed_ && row_invariant && verify_rows_ == 0,
                 fast_rope_, lossless_fuse_derope_);
         }
@@ -8353,10 +8405,16 @@ private:
 
     // Source-20 rows [row_off, row_off + n_rows) of `src` and cand_elems candidates to every mirror slot
     // (dst_rows[i] on mirror_ranks_[i]); no-op without mirrors. A null cand_src mirrors no candidates.
-    void mirror_source20(const sycl::half* src, const std::array<sycl::half*, dsv41_graph_detail::kMaxRanks>& dst_rows,
+    void mirror_source20(const dsv41_attn::CompRows& src, const MirrorRows& dst_rows,
                          int row_off, int n_rows, const int32_t* cand_src, int cand_elems) {
+        if (src.is_fp4()) {
+            if (!mirror_ranks_.empty())
+                mirror_source20_fp4(src.fp4, dst_rows, dsv41_graph_detail::fp4_kv_planes(size_t(src.rows)), row_off, n_rows,
+                                    cand_src, cand_elems);
+            return;
+        }
         if (ep6_fast_) {
-            ep_comm->mirror_source20_rows(src, dst_rows[0], dst_rows[1], row_off, n_rows, cand_src,
+            ep_comm->mirror_source20_rows(src.f16, dst_rows[0].f16, dst_rows[1].f16, row_off, n_rows, cand_src,
                                           cand_src ? ranks[size_t(mirror_ranks_[0])].cand : nullptr,
                                           cand_src ? ranks[size_t(mirror_ranks_[1])].cand : nullptr, cand_elems);
             return;
@@ -8365,12 +8423,29 @@ private:
         std::vector<dsv41_ep::Dsv41KvMirrorDst> dsts;
         dsts.reserve(mirror_ranks_.size());
         for (size_t i = 0; i < mirror_ranks_.size(); ++i)
-            dsts.push_back({mirror_ranks_[i], dst_rows[i], cand_src ? ranks[size_t(mirror_ranks_[i])].cand : nullptr});
-        epn_comm_->mirror_kv_source(kv20_rank_, src, cand_src, dsts, row_off, n_rows, cand_src ? cand_elems : 0);
+            dsts.push_back({mirror_ranks_[i], dst_rows[i].f16, cand_src ? ranks[size_t(mirror_ranks_[i])].cand : nullptr});
+        epn_comm_->mirror_kv_source(kv20_rank_, src.f16, cand_src, dsts, row_off, n_rows, cand_src ? cand_elems : 0);
     }
-    std::array<sycl::half*, dsv41_graph_detail::kMaxRanks> mirror_rows_for_slot(int slot) const {
-        std::array<sycl::half*, dsv41_graph_detail::kMaxRanks> rows{};
-        for (size_t i = 0; i < rows.size(); ++i) rows[i] = slot_mirrors_[slot][i].rows_f16;
+    // The same for FP4 rows: slabs (four planes), or packed rows (one). Every buffer has the layout `planes`.
+    void mirror_source20_fp4(const uint8_t* src, const MirrorRows& dst_rows, const dsv41_ep::Dsv41KvPlanes& planes, int row_off,
+                             int n_rows, const int32_t* cand_src, int cand_elems) {
+        if (!cand_src) cand_elems = 0;
+        for (size_t i = 0; i < mirror_ranks_.size(); ++i)
+            if (!dst_rows[i].fp4) throw std::logic_error("DeepSeek41: FP4 source rows without an FP4 mirror");
+        const auto cand = [&](size_t i) { return cand_src ? ranks[size_t(mirror_ranks_[i])].cand : nullptr; };
+        if (ep6_fast_) {
+            ep_comm->mirror_source20_planes(src, dst_rows[0].fp4, dst_rows[1].fp4, planes, row_off, n_rows, cand_src, cand(0),
+                                            cand(1), cand_elems);
+            return;
+        }
+        std::vector<dsv41_ep::Dsv41KvPlaneDst> dsts;
+        dsts.reserve(mirror_ranks_.size());
+        for (size_t i = 0; i < mirror_ranks_.size(); ++i) dsts.push_back({mirror_ranks_[i], dst_rows[i].fp4, cand(i)});
+        epn_comm_->mirror_kv_planes(kv20_rank_, src, cand_src, dsts, planes, row_off, n_rows, cand_elems);
+    }
+    MirrorRows mirror_rows_for_slot(int slot) const {
+        MirrorRows rows{};
+        for (size_t i = 0; i < rows.size(); ++i) rows[i] = slot_mirrors_[slot][i].out();
         return rows;
     }
 
@@ -8384,6 +8459,7 @@ private:
         namespace cf = dsv41_commit_fast;
         if (!mirror_wide_fast_ || M < 2 || M > kWide || mirror_ranks_.empty()) return false;
         const size_t cap = size_t(max_chunk) * dsv41_graph_detail::kQDim * sizeof(float);
+        if (kv_fp4_) return try_mirror_source20_wide_fp4(b, M, candidates, cap);
         const auto packed = [&](int r) { return reinterpret_cast<sycl::half*>(ranks[size_t(r)].attn); };
         const auto plan = [&](int r, const auto& cache_of, cf::Source20Plan& p) {
             std::array<sycl::half*, kWide> base{};
@@ -8397,7 +8473,7 @@ private:
         };
         cf::Source20Plan src;
         std::array<cf::Source20Plan, dsv41_graph_detail::kMaxRanks> dst;
-        std::array<sycl::half*, dsv41_graph_detail::kMaxRanks> dst_rows{};
+        MirrorRows dst_rows{};
         if (!plan(b.owner, [&](int s) -> const auto& { return slot_sources_[s][b.il]; }, src)) return false;
         for (size_t i = 0; i < mirror_ranks_.size(); ++i) {
             const int r = mirror_ranks_[i];
@@ -8411,10 +8487,48 @@ private:
         mirror_source20(packed(b.owner), dst_rows, 0, src.n, candidates ? ranks[size_t(b.owner)].cand : nullptr,
                         candidates ? M * dsv41_graph_detail::kCandTopKBlocks : 0);
         for (size_t i = 0; i < mirror_ranks_.size(); ++i)
-            cf::launch_source20_rows<cf::ScatterSource20WideKernel>(devs[size_t(mirror_ranks_[i])].q, dst[i], dst_rows[i]);
+            cf::launch_source20_rows<cf::ScatterSource20WideKernel>(devs[size_t(mirror_ranks_[i])].q, dst[i], dst_rows[i].f16);
         return true;
 #endif
     }
+#ifndef B70_SHARED_HOST_ONLY
+    // The same with packed FP4 rows [n, 356 bytes].
+    bool try_mirror_source20_wide_fp4(const Block& b, int M, bool candidates, size_t cap) {
+        namespace cf = dsv41_commit_fast;
+        const auto packed = [&](int r) { return reinterpret_cast<uint32_t*>(ranks[size_t(r)].attn); };
+        const auto plan = [&](int r, const auto& cache_of, cf::Source20Fp4Plan& p) {
+            std::array<uint8_t*, kWide> base{};
+            const int max_rows = cache_of(wide_row_slots_[0]).max_rows;
+            for (int m = 0; m < M; ++m) {
+                const auto& c = cache_of(wide_row_slots_[m]);
+                if (c.max_rows != max_rows || !c.is_fp4) return false;
+                base[size_t(m)] = c.fp4_slab;
+            }
+            return cf::plan_source20_wide_fp4(devs[size_t(r)].q, base, max_rows, wide_commit20_, M, packed(r), cap, p);
+        };
+        cf::Source20Fp4Plan src;
+        std::array<cf::Source20Fp4Plan, dsv41_graph_detail::kMaxRanks> dst;
+        MirrorRows dst_rows{};
+        if (!plan(b.owner, [&](int s) -> const auto& { return slot_sources_[s][b.il]; }, src)) return false;
+        for (size_t i = 0; i < mirror_ranks_.size(); ++i) {
+            const int r = mirror_ranks_[i];
+            if (r == b.owner || !plan(r, [&](int s) -> const auto& { return slot_mirrors_[s][i]; }, dst[i])) return false;
+            dst_rows[i] = {reinterpret_cast<uint8_t*>(packed(r)), M};
+        }
+        if (!src.n && !candidates) return true;
+        cf::launch_source20_rows_fp4<cf::PackSource20Fp4Kernel>(devs[size_t(b.owner)].q, src, packed(b.owner));
+        if (!ep6_fast_ && epn_comm_ && src.n && epn_comm_->p2p_edge_count() < epn_comm_->edge_count())
+            devs[size_t(b.owner)].q.wait_and_throw();   // NEO 26.44: drain producer before EP-N staged D2H readback
+        const dsv41_ep::Dsv41KvPlanes one{{{{0, cf::kFp4Row}}}, 1};
+        mirror_source20_fp4(reinterpret_cast<const uint8_t*>(packed(b.owner)), dst_rows, one, 0, src.n,
+                            candidates ? ranks[size_t(b.owner)].cand : nullptr,
+                            candidates ? M * dsv41_graph_detail::kCandTopKBlocks : 0);
+        for (size_t i = 0; i < mirror_ranks_.size(); ++i)
+            cf::launch_source20_rows_fp4<cf::ScatterSource20Fp4Kernel>(devs[size_t(mirror_ranks_[i])].q, dst[i],
+                                                                       packed(mirror_ranks_[i]));
+        return true;
+    }
+#endif
 
     // attn_mixed: in, the previous block already ran this block's attention mix; out, the same for the next block.
     // next_owner: the owner of the block that follows in this pass, or -1. direct_streams: in, see handoff_owner_state;
@@ -8752,9 +8866,11 @@ private:
             if (std::fwrite(host.data(), 1, bytes, serial_trace_.get()) != bytes)
                 throw std::runtime_error("DeepSeek41: serial trace write failed");
         };
-        constexpr size_t row = dsv41_attn::kCompRowHalfs;
-        append(blocks[kCandSource].owner, sources[kCandSource].rows_f16 + size_t(pos0) * row,
-               size_t(M) * row * sizeof(sycl::half));
+        const auto& src20 = sources[kCandSource];
+        const auto put = [&](void* p, size_t bytes) { append(blocks[kCandSource].owner, p, bytes); };
+        // FP4: row by row, so that the bytes do not depend on the chunks (codes and scales of the latent, then of the key).
+        if (!src20.is_fp4) src20.row_spans(size_t(pos0), size_t(M), put);
+        else for (int m = 0; m < M; ++m) src20.row_spans(size_t(pos0 + m), 1, put);
         if (head_rows) append(head_rank_, ranks[size_t(head_rank_)].logits, size_t(kVocab) * sizeof(float));
     }
 
@@ -8763,6 +8879,8 @@ private:
     // DSpark rings to the caller (only the accepted prefix is injected). Fails closed.
     void run_forward(const int32_t* tokens, int M, int head_rows, bool verify) {
         using namespace dsv41_graph_detail;
+        if (kv_fp4_ && !balanced_mode_)
+            throw std::logic_error("DeepSeek41: --kv fp4 needs the Balanced or Speed quality mode before the first token");
         const size_t hist0 = wide_step_active_ ? 0 : slot_engram_hist_[active_slot_]->commit_pos();
         const int pos0 = wide_step_active_ ? 0 : slot_pos_[active_slot_];
         // Taps: every verify row; otherwise the rows that can still sit in the drafter's 128-slot ring after the rest
@@ -8901,9 +9019,9 @@ private:
                 const float* skv = b.ratio == 2 ? comp_save_kv[size_t(b.il)] : nullptr;
                 const float* sg = b.ratio == 2 ? comp_save_gate[size_t(b.il)] : nullptr;
                 const auto cr = dsv41_attn::commit_compressed_tree_path(
-                    q, sources[size_t(b.il)], tree_comp_f16[size_t(b.il)], skv, sg, mask, acc_nodes, n_keep, pos0);
+                    q, sources[size_t(b.il)], tree_comp_[size_t(b.il)], skv, sg, mask, acc_nodes, n_keep, pos0);
                 if (b.cand_source && cr.num_rows > 0) {
-                    mirror_source20(sources[size_t(b.il)].rows_f16, mirror_rows_for_slot(0), cr.first_row, cr.num_rows,
+                    mirror_source20(sources[size_t(b.il)].view(), mirror_rows_for_slot(0), cr.first_row, cr.num_rows,
                                     nullptr, 0);
                 }
             }
@@ -9544,6 +9662,7 @@ public:
             return false;
         const bool want_speed = mode == static_cast<int>(QualityMode::Speed);
         const bool want_bal = want_speed || (mode == static_cast<int>(QualityMode::Balanced));
+        if (kv_fp4_ && !want_bal) return false;   // an FP4 cache is lossy
         const int next_topk = (speed_topk >= 0) ? dsv41_speed_cone::speed_topk(speed_topk, dsv41_graph_detail::kTopK)
                                                 : speed_topk_;
         const float next_delta = (std::isfinite(speed_delta) && speed_delta >= 0.0f) ? speed_delta : speed_delta_;
@@ -9900,6 +10019,8 @@ public:
         if (moe_v5_effective()) k.quality_mode |= (1 << 22);
         // Wave-29K: bit 23, dsv41_moe_int8::tok_tall_wins.
         if (tok_rows_512_effective()) k.quality_mode |= (1 << 23);
+        // Wave-31: bit 24, FP4 compressed KV (another payload layout, never exchangeable with FP16 rows).
+        if (kv_fp4_) k.quality_mode |= (1 << 24);
         return k;
     }
     int hc_ranks() const noexcept { return n_ranks_; }
@@ -9919,20 +10040,21 @@ public:
             off += bytes;
         };
         const size_t P = size_t(std::max(pos, 0));
-        constexpr size_t row_bytes = size_t(dsv41_attn::kCompRowHalfs) * sizeof(sycl::half);
+        // FP4: the live rows of the four planes one after the other, live * 356 bytes in all.
+        const auto emit_rows = [&](const dsv41_attn::CompressedSourceCache& src, size_t live) { src.row_spans(0, live, emit); };
         for (const Block& b : blocks) {
             if (b.owner != r) continue;
             emit(slot_windows_[slot][b.il].ring_f16, size_t(kSwa) * kHeadDim * sizeof(sycl::half));
             if (!b.kv_source) continue;
             const auto& src = slot_sources_[slot][b.il];
-            emit(src.rows_f16, P / size_t(b.ratio) * row_bytes);
+            emit_rows(src, P / size_t(b.ratio));
             if (b.ratio == 2 && P % 2 != 0) {
                 emit(src.pending_kv, size_t(kHeadDim) * sizeof(float));
                 emit(src.pending_gate, size_t(kHeadDim) * sizeof(float));
             }
         }
         if (const int i = mirror_slot_of_rank_[size_t(r)]; i >= 0)
-            emit(slot_mirrors_[slot][i].rows_f16, P / size_t(blocks[size_t(kCandSource)].ratio) * row_bytes);
+            emit_rows(slot_mirrors_[slot][i], P / size_t(blocks[size_t(kCandSource)].ratio));
         if (dspark && r == head_rank_)
             for (int s = 0; s < DeepSeek41DsparkDrafter::kStages; ++s)
                 emit(dspark->stage_ring(s),

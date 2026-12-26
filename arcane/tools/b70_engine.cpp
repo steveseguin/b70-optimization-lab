@@ -1374,6 +1374,7 @@ int main(int argc, char** argv) {
     }
     int wide_bench = 0;
     bool q8_kv = false;
+    bool fp4_kv = false;
     bool kv_explicit = false;
     // Wave-8E quality/speed mode: --mode/--quality (default lossless, or B70_MODE), --speed-topk, --speed-delta.
     b70::QualityMode quality = b70::QualityMode::Lossless;
@@ -1561,7 +1562,20 @@ int main(int argc, char** argv) {
         else if (a == "--wide-bench" && i + 1 < argc) int_arg(a, argv[++i], wide_bench);
         else if (a == "--kv" && i + 1 < argc) {
             std::string kv = argv[++i];
-            q8_kv = (kv == "q8" || kv == "q8_0" || kv == "balanced");
+            if (kv == "f16" || kv == "fp16") {
+                fp4_kv = false;
+                q8_kv = false;
+            } else if (kv == "q8" || kv == "q8_0" || kv == "balanced") {
+                fp4_kv = false;
+                q8_kv = true;
+            } else if (kv == "fp4") {
+                fp4_kv = true;
+                q8_kv = false;
+            } else {
+                std::fprintf(stderr, "ERROR: unknown --kv value '%s' (expected f16, fp16, q8, q8_0, or fp4)\n",
+                             kv.c_str());
+                return 2;
+            }
             kv_explicit = true;
         }
         else if ((a == "--mode" || a == "--quality") && i + 1 < argc) {
@@ -1711,7 +1725,7 @@ int main(int argc, char** argv) {
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
                 "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1, FP16 KV default),\n"
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..32,\n"
-                "                 lossless, balanced or speed, FP16 KV only)\n"
+                "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
@@ -1731,7 +1745,7 @@ int main(int argc, char** argv) {
                 "                    Qwen4 --slots 2..8: --mtp 1..3 enables batched MTP (default off).\n"
                 "                    With --serve: WM B slot:pos:tok:max_new ... returns @@WMTOK <csv per slot> <ms>.\n"
                 "                  [--mtp-weights <file|directory>] (qwen4exp blk.40 override, or B70_MTP_WEIGHTS)\n"
-                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
+                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0|fp4]\n"
                 "                  [--replica-cards '0,1;2,3'] validates disjoint groups only. --card/--cards selects this worker.\n"
                 "                  [--ple-vram[=full|partial]] (qwen4exp, B70_PLE_VRAM; default off) keep the PLE n-gram\n"
                 "                    table in VRAM, sharded by head over the --cards ranks: rows are gathered on their card\n"
@@ -1743,6 +1757,7 @@ int main(int argc, char** argv) {
                 "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"
                 "                    muse-glimmer balanced/speed keep FP16 KV unless --kv q8_0 is explicit\n"
                 "                    deepseek41 balanced uses XMX dense prefill with FP16 KV (can change tokens)\n"
+                "                    deepseek41 --kv fp4 opts into lossy FP4 KV in --mode balanced or speed (refused in lossless)\n"
                 "                    speed   : balanced + MoE top-k pruning (--speed-topk; default 6, but every expert\n"
                 "                              while DFlash-2 drafts) + relaxed speculative acceptance within\n"
                 "                              --speed-delta nats of the target argmax (default 1.50); lossy\n"
@@ -1876,7 +1891,7 @@ int main(int argc, char** argv) {
     // scalar SIMT reference arithmetic).
     const b70::QualityMode mode_requested = quality;   // --mode / B70_MODE before the KV rule
     if (kv_explicit) {
-        if (q8_kv && !mode_explicit) quality = b70::QualityMode::Balanced;
+        if ((q8_kv || fp4_kv) && !mode_explicit) quality = b70::QualityMode::Balanced;
     } else {
         q8_kv = (quality != b70::QualityMode::Lossless);
     }
@@ -1945,6 +1960,17 @@ int main(int argc, char** argv) {
     }
     if ((xeh_explicit || prefill_borrow_explicit) && detected_arch != "deepseek41") {
         std::fprintf(stderr, "ERROR: --xeh / --prefill-borrow are currently supported for deepseek41 only\n");
+        return 2;
+    }
+    b70::set_dsv41_kv_fp4(false);
+    if (fp4_kv && (tokenize_only || detected_arch != "deepseek41")) {
+        std::fprintf(stderr, "ERROR: --kv fp4 is supported for deepseek41 only (got arch=%s)\n",
+                     detected_arch.empty() ? "unknown" : detected_arch.c_str());
+        return 2;
+    }
+    if (fp4_kv && quality == b70::QualityMode::Lossless) {
+        std::fprintf(stderr, "ERROR: deepseek41 --kv fp4 is lossy and cannot run --mode lossless; "
+                             "use --mode balanced or speed\n");
         return 2;
     }
     if (tokenize_only) {
@@ -2648,7 +2674,7 @@ int main(int argc, char** argv) {
         std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s lookup=%d%s",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
-                    max_ctx, slots, q8_kv ? "q8_0" : "f16", serve ? 1 : 0,
+                    max_ctx, slots, fp4_kv ? "fp4" : (q8_kv ? "q8_0" : "f16"), serve ? 1 : 0,
                     dflash_dir.empty() ? "none" : dflash_dir.c_str(), disp_spec,
                     b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str,
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
@@ -2784,6 +2810,7 @@ int main(int argc, char** argv) {
         unset_env_var("B70_DSV41_INITIAL_MODE");
         if (detected_arch == "deepseek41" && !set_env_var("B70_DSV41_INITIAL_MODE", b70::quality_mode_name(quality)))
             throw std::runtime_error("failed to pass --mode to DeepSeek41Graph factory");
+        b70::set_dsv41_kv_fp4(fp4_kv && detected_arch == "deepseek41");
         if (!ple_path.empty()) b70::ple_compat_check(model_path, ple_path);
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
@@ -2799,9 +2826,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[b70_engine] PromptLookup enabled: k=%d\n", eng.mtp_draft_count());
         return run_loaded(eng, tok.get());
     } catch (const std::invalid_argument& e) {
+        b70::set_dsv41_kv_fp4(false);
         std::fprintf(stderr, "ERROR: %s\n", e.what());
         return 2;
     } catch (const std::exception& e) {
+        b70::set_dsv41_kv_fp4(false);
         std::fprintf(stderr, "[b70_engine] FATAL: %s\n", e.what());
         return 1;
     }

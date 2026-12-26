@@ -405,20 +405,28 @@ class DeepSeek41W30FCpuTests(unittest.TestCase):
                               cwd=ROOT, capture_output=True, text=True, timeout=30)
         self.assertEqual(show.returncode, 0, f"git show failed for {ref}:{GRAPH_REPO_PATH}:\n{show.stderr}")
 
-        cur_hc = norm_code(extract_block(work_graph, "HostCacheKey hc_key()"))
+        cur_hc_full = norm_code(extract_block(work_graph, "HostCacheKey hc_key()"))
         ref_hc = norm_code(extract_block(show.stdout, "HostCacheKey hc_key()"))
+        # Wave-31 intentionally adds one bit-24 quality_mode bit for its distinct FP4 KV payload layout.
+        # Strip ONLY that exact statement (at most once); every other token must still match BASE_COMMIT.
+        w31_stmt = "if (kv_fp4_) k.quality_mode |= (1 << 24);"
+        w31_count = cur_hc_full.count(w31_stmt)
+        self.assertLessEqual(w31_count, 1,
+                             f"Wave-31 HostCacheKey bit-24 statement appears {w31_count} times")
+        cur_hc = re.sub(r"\s+", " ", cur_hc_full.replace(w31_stmt, "")).strip()
         if cur_hc != ref_hc:
             diff = "\n".join(difflib.unified_diff(
                 ref_hc.split(", "), cur_hc.split(", "), fromfile=ref, tofile="worktree", lineterm="", n=2
             ))
-            self.fail(f"HostCacheKey hc_key() changed vs {ref} (expected 0 new HostCacheKey bits):\n{diff[:6000]}")
+            self.fail(f"HostCacheKey hc_key() changed vs {ref} outside Wave-31 bit-24 (expected 0 new bits in W30F):\n{diff[:6000]}")
 
         # Also guard against widening HostCacheKey struct or adding new key fields in this header.
         cur_hc_mentions = re.findall(r"\bk\.[a-zA-Z_][a-zA-Z0-9_]*", cur_hc)
         ref_hc_mentions = re.findall(r"\bk\.[a-zA-Z_][a-zA-Z0-9_]*", ref_hc)
         self.assertEqual(sorted(set(cur_hc_mentions) - set(ref_hc_mentions)), [],
                          f"new HostCacheKey fields written in hc_key vs {ref}")
-        print(f"HostCacheKey 0 new bits verified vs {ref} ({len(cur_hc_mentions)} field writes)", flush=True)
+        print(f"HostCacheKey W30F 0 new bits verified vs {ref} (Wave-31 bit-24 stmt count={w31_count}, "
+              f"{len(cur_hc_mentions)} field writes)", flush=True)
 
     def test_cpp_asan_ubsan_simulation(self) -> None:
         env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0", UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")

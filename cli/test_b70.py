@@ -3447,6 +3447,50 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         self.assertNotIn("Q8_0", plan.fidelity_badge)
         self.assertEqual(self.flag(cmd, "--spec"), "5")
 
+    def test_fp4_kv_opt_in_plan_and_rejections(self):
+        parser = main.build_parser()
+        args = parser.parse_args(["plan", "m", "--kv", "fp4"])
+        self.assertEqual(main._opts_from_args(args).kv, "fp4")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["plan", "m", "--kv", "fp8"])
+
+        # Old bundles without the Wave-31 marker must be refused upfront.
+        engine = self.eng / "bin" / "b70_engine"
+        server = self.eng / "serve" / "universal_server.py"
+        with self.assertRaisesRegex(ValueError, "predates deepseek41 --kv fp4"):
+            self.plan(quality="balanced", kv="fp4")
+        engine.write_bytes(_DSV41_ENGINE + b"\0deepseek41 --kv fp4\0")
+        with self.assertRaisesRegex(ValueError, "universal_server.py predates deepseek41 --kv fp4"):
+            self.plan(quality="balanced", kv="fp4")
+        server.write_text(_DSV41_STUB_SERVER + '# deepseek41 --kv fp4\n', encoding="utf-8")
+
+        plan = self.plan(quality="balanced", kv="fp4")
+        cmd = plan.command
+        self.assertEqual(cmd.count("--kv"), 1)
+        self.assertEqual((self.flag(cmd, "--kv"), self.flag(cmd, "--mode")), ("fp4", "balanced"))
+        self.assertEqual(plan.effective_quality, "balanced")
+        self.assertTrue(plan.fidelity_badge.startswith("BALANCED | FP4 KV"), plan.fidelity_badge)
+        self.assertIn("kv=fp4", plan.topology_label)
+
+        engine.write_bytes(_DSV41_ENGINE + b"\0deepseek41 requires FP16 KV (no --kv q8_0)\0deepseek41 --kv fp4\0")
+        server.write_text(_DSV41_STUB_SERVER + 'DEEPSEEK41_MODES = ("lossless", "balanced", "speed")\n# deepseek41 --kv fp4\n',
+                          encoding="utf-8")
+        sp = self.plan(quality="speed", kv="fp4", strict_quality=True)
+        self.assertEqual((self.flag(sp.command, "--kv"), self.flag(sp.command, "--mode")), ("fp4", "speed"))
+        self.assertTrue(sp.fidelity_badge.startswith("SPEED | FP4 KV"), sp.fidelity_badge)
+
+        for kwargs, pattern in (
+            ({"kv": "fp4", "quality": "lossless"}, "--kv fp4.*lossy.*balanced or speed"),
+            ({"kv": "fp4"}, "--kv fp4"),
+            ({"kv": "q8_0", "quality": "balanced"}, "--kv q8_0 is not supported"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, pattern):
+                self.plan(**kwargs)
+
+        other = dataclasses.replace(self.entry, architecture="qwen35")
+        with self.assertRaisesRegex(ValueError, "--kv overrides are supported for Inkling-2 only"):
+            planner.serving_flags(other, planner.LaunchOptions(quality="balanced", kv="fp4"))
+
     def test_speed_keeps_fp16_kv_with_or_without_dspark(self):
         engine = self.eng / "bin" / "b70_engine"
         self.assertTrue(planner.deepseek41_engine_supports_speed(engine))
