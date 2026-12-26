@@ -201,11 +201,12 @@ inline size_t projection_bytes(int k, int n, bool vnni, uint32_t wtype = GGML_Q4
                                                                       : ggml_row_bytes(wtype, k) * size_t(n);
 }
 
-inline size_t shard_bytes(const ModelConfig& c, const Layout& shard, int tp, int rank, bool vnni = false) {
+// host_embed: token_embd stays in host memory (B70_MUSE_HOST_EMBED) and takes no room on the card, see host_embed_bytes().
+inline size_t shard_bytes(const ModelConfig& c, const Layout& shard, int tp, int rank, bool vnni = false, bool host_embed = false) {
     const auto& h = shard.heads;
     const int E = c.n_embd;
     auto matrix = [vnni](int k, int n) { return projection_bytes(k, n, vnni, GGML_Q4_K); };
-    const size_t tables = projection_bytes(E, c.vocab_size, false, GGML_Q4_K) +
+    const size_t tables = (host_embed ? 0 : projection_bytes(E, c.vocab_size, false, GGML_Q4_K)) +
                           (rank == 0 ? matrix(E, c.vocab_size) + E * sizeof(float) : 0);
     const size_t block = (4 * E + 2 * c.head_dim) * sizeof(float) +
         2 * matrix(E, h.q_dim_loc) + 2 * matrix(E, h.kv_dim_loc) + matrix(h.q_dim_full, E / tp) +
@@ -213,7 +214,7 @@ inline size_t shard_bytes(const ModelConfig& c, const Layout& shard, int tp, int
     return tables + c.n_layers * block;
 }
 
-inline size_t shard_bytes(const GGUFFile& file, const Layout& shard, int tp, int rank, bool vnni = false) {
+inline size_t shard_bytes(const GGUFFile& file, const Layout& shard, int tp, int rank, bool vnni = false, bool host_embed = false) {
     const auto& c = file.cfg;
     const auto& h = shard.heads;
     const int E = c.n_embd;
@@ -221,7 +222,7 @@ inline size_t shard_bytes(const GGUFFile& file, const Layout& shard, int tp, int
     auto matrix = [&](const std::string& name, int k, int n, bool allow_vnni = true) {
         return projection_bytes(k, n, allow_vnni && vnni, mtype(name));
     };
-    size_t total = matrix("token_embd", E, c.vocab_size, false) +
+    size_t total = (host_embed ? 0 : matrix("token_embd", E, c.vocab_size, false)) +
                    (rank == 0 ? matrix("output", E, c.vocab_size) + size_t(E) * sizeof(float) : 0);
     for (int l = 0; l < c.n_layers; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -236,6 +237,21 @@ inline size_t shard_bytes(const GGUFFile& file, const Layout& shard, int tp, int
         total += matrix(p + "ffn_down", c.n_ff, E / tp);
     }
     return total;
+}
+
+// B70_MUSE_HOST_EMBED: whether token_embd can stay in host memory. One card, and Q8_0 rows, of which a zeroed one reads as zeros.
+inline constexpr bool host_embed_ok(bool wanted, int tp, uint32_t type, int embd, size_t row_bytes) noexcept {
+    return wanted && tp == 1 && type == GGML_Q8_0 && embd > 0 && embd % 32 == 0 && row_bytes == size_t(embd / 32) * 34;
+}
+// What it takes on the card instead: the rows of one chunk and their numbers.
+inline constexpr size_t host_embed_bytes(size_t row_bytes) noexcept { return size_t(kPrefill) * (row_bytes + sizeof(int32_t)); }
+// The rows of these tokens, one after the other. A token outside the table gives zeros.
+inline void gather_embed_rows(const uint8_t* table, size_t row_bytes, int vocab, const int32_t* ids, int rows, uint8_t* out) noexcept {
+    for (int i = 0; i < rows; ++i) {
+        uint8_t* const to = out + size_t(i) * row_bytes;
+        if (ids[i] >= 0 && ids[i] < vocab) std::memcpy(to, table + size_t(ids[i]) * row_bytes, row_bytes);
+        else std::memset(to, 0, row_bytes);
+    }
 }
 
 // B70_MUSE_HYBRID_KV: with --kv q8_0, the layers with a sliding window keep FP16 K/V and only the global ones take Q8_0. FP16 K/V
@@ -394,6 +410,13 @@ class MuseGlimmerGraph final : public ModelGraph {
     float *output_norm_, *logits_, *part_vals_;
     int32_t *part_ids_, *picks_;
     int32_t* picks_pinned_ = nullptr;
+    // Wave-2I, B70_MUSE_HOST_EMBED = 0 (default) | 1, one card: the rows of token_embd stay in pageable host memory and go to the card as
+    // they are needed. 1.33 GiB less on the card, the same bits in every mode.
+    bool host_embed_ = false;
+    size_t host_embed_row_ = 0;
+    std::vector<uint8_t> host_embed_data_, host_embed_tmp_;
+    uint8_t* host_embed_stage_ = nullptr;
+    int32_t* host_embed_ids_ = nullptr;   // 0, 1, 2, ..
     RuntimePromptLookup lookup_;
     int lookup_k_ = 0;
     bool uniform_q4k_ = false, uniform_prefill_ = false;
@@ -461,6 +484,13 @@ class MuseGlimmerGraph final : public ModelGraph {
     // of another in one launch, for the pairs of muse::q8p::mixed_ks. The FP32 sums over K may run in another order than with 0. Not
     // in Lossless.
     const bool kq_mixed_qkv_ = env_flag("B70_MUSE_KQ_MIXED_QKV", true);
+    // Wave-2I, B70_MUSE_KQ_HEAD_ARGMAX = 1 (default) | 0: greedy verification of 2 .. 32 rows leaves the picks and no logits, the same
+    // picks as with 0. Not in Lossless, and not with a scale per 32 K.
+    const bool kq_head_argmax_ = env_flag("B70_MUSE_KQ_HEAD_ARGMAX", true);
+    // B70_MUSE_KQ_FUSE_HEAD_NORM = 1 (default) | 0: the last layer adds its residual, normalizes for the head and rounds in one launch, as
+    // the other layers do for their successor. The same bits.
+    const bool kq_fuse_head_norm_ = env_flag("B70_MUSE_KQ_FUSE_HEAD_NORM", true);
+    bool last_fused_head_ = false;   // logits_ holds partials of the last forward
     // Wave-2D, B70_MUSE_Q8P_XMX = 1 (default) | 0: Q8_0 projections planar, in the same number of bytes, on muse::q8p. 0 keeps them
     // raw, on launch_gemm, with the same bits in Lossless. 8-bit activations from B70_MUSE_Q8P_MIN_M rows on.
     const bool q8p_xmx_on_ = env_flag("B70_MUSE_Q8P_XMX", true);
@@ -759,6 +789,9 @@ class MuseGlimmerGraph final : public ModelGraph {
         prefill_.reset();
         if (gather_) gather_->reset(devs_);
         last_split_head_ = false;
+#ifndef B70_XE_LPG
+        last_fused_head_ = false;
+#endif
         last_scores_ = 0;
         for (int r = 0; r < tp_; ++r) {
             auto& q = devs_[size_t(r)].q;
@@ -929,7 +962,8 @@ class MuseGlimmerGraph final : public ModelGraph {
                                               file.require("output.weight").type) +
                            size_t(c.n_embd) * sizeof(float) : 0) +
                   size_t(muse::df2::max_rows) * (c.vocab_size / tp_ + 2 * kGemma4ArgmaxParts) * sizeof(float);
-        const size_t need = slice + muse::shard_bytes(file, shard, tp_, r, vnni_repack_) +
+        const size_t need = slice + muse::shard_bytes(file, shard, tp_, r, vnni_repack_, host_embed_) +
+                            (host_embed_ ? muse::host_embed_bytes(host_embed_row_) : 0) +
                             muse::kv_bytes(c, shard, ctx_, quality_.q8_kv, hybrid_kv_) +
                             (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes +
                             desc_bytes + bf16x2_bytes + (r == 0 ? vision_reserve_ : 0);
@@ -994,6 +1028,51 @@ class MuseGlimmerGraph final : public ModelGraph {
         if (r == 0 && head_split_) head_slices_[0].w.kq_xmx = head_.kq_xmx;   // the first rows of the same memory
     }
 #endif
+
+    // Before preflight(), which counts on the answer.
+    void plan_host_embed(const GGUFFile& file) {
+        host_embed_ = false;
+        host_embed_row_ = 0;
+        if (!env_flag("B70_MUSE_HOST_EMBED", false)) return;
+        const auto& t = file.require("token_embd.weight");
+        host_embed_row_ = ggml_row_bytes(t.type, cfg_.n_embd);
+        host_embed_ = muse::host_embed_ok(true, tp_, t.type, cfg_.n_embd, host_embed_row_);
+        if (!host_embed_)
+            std::fprintf(stderr, "[Muse] warning: B70_MUSE_HOST_EMBED=1 needs one card and a Q8_0 token_embd; ignoring\n");
+    }
+    void load_host_embed(const GGUFFile& file, DeviceContext& d, Rank& a) {
+        const auto& t = file.require("token_embd.weight");
+        const size_t row = host_embed_row_, bytes = row * size_t(cfg_.vocab_size), chunk = size_t(2048) * row;
+        if (t.type != GGML_Q8_0 || t.ne[0] != size_t(cfg_.n_embd) || t.ne[1] != size_t(cfg_.vocab_size))
+            throw std::logic_error("Muse: unexpected shape of token_embd");
+        auto* mf = t.file_ptr ? t.file_ptr : &file.file;
+        host_embed_data_.clear();
+        host_embed_data_.reserve(bytes);
+        for (size_t at = 0; at < bytes; at += chunk) {
+            const size_t n = std::min(chunk, bytes - at);
+            host_embed_data_.insert(host_embed_data_.end(), t.host_ptr + at, t.host_ptr + at + n);
+            mf->release_pages(t.host_ptr + at, n);
+        }
+        host_embed_tmp_.resize(size_t(muse::kPrefill) * row);
+        host_embed_stage_ = d.alloc_dev<uint8_t>(host_embed_tmp_.size());
+        host_embed_ids_ = d.alloc_dev<int32_t>(muse::kPrefill);
+        std::vector<int32_t> ids(muse::kPrefill);
+        for (int i = 0; i < muse::kPrefill; ++i) ids[size_t(i)] = i;
+        d.q.memcpy(host_embed_ids_, ids.data(), ids.size() * sizeof(int32_t)).wait_and_throw();
+        a.embedding = DevWeight{};   // no pointer: every reader has to go through lookup_host_embed()
+        a.embedding.type = t.type;
+        std::fprintf(stderr, "[Muse] token_embd: host_ram (-%.2f GiB VRAM)\n", double(bytes) / double(1u << 30));
+    }
+    // launch_embed_lookup on the full table, for M tokens on the host.
+    void lookup_host_embed(sycl::queue& q, const int32_t* ids, float* x, int M) {
+        const int E = cfg_.n_embd;
+        for (int r0 = 0; r0 < M; r0 += muse::kPrefill) {
+            const int step = std::min<int>(muse::kPrefill, M - r0);
+            muse::gather_embed_rows(host_embed_data_.data(), host_embed_row_, cfg_.vocab_size, ids + r0, step, host_embed_tmp_.data());
+            q.memcpy(host_embed_stage_, host_embed_tmp_.data(), size_t(step) * host_embed_row_).wait_and_throw();
+            launch_embed_lookup(q, GGML_Q8_0, host_embed_stage_, host_embed_ids_, x + size_t(r0) * E, step, E, 1.0f, InlineTokens8{});
+        }
+    }
 
     bool load_rank(const GGUFFile& file, int r, std::vector<uint8_t>& stage, [[maybe_unused]] size_t& spare) {
         auto& d = devs_[r];
@@ -1117,7 +1196,8 @@ class MuseGlimmerGraph final : public ModelGraph {
             return matrix(name, start, count, true, release);
         };
         auto norm = [&](const std::string& name) { return d.upload_f32(file.require(name + ".weight")); };
-        a.embedding = matrix("token_embd", 0, cfg_.vocab_size, false);
+        if (host_embed_) load_host_embed(file, d, a);
+        else a.embedding = matrix("token_embd", 0, cfg_.vocab_size, false);
         if (r == 0) {
             head_ = matrix("output", 0, cfg_.vocab_size);
             output_norm_ = norm("output_norm");
@@ -1279,6 +1359,7 @@ public:
 #ifndef B70_XE_LPG
         wide_rows_ = wide_env_ && wide_eligible() ? wide_env_ : 0;
 #endif
+        plan_host_embed(file);
         std::array<size_t, 4> spare{};
         size_t rank0_extra = 0;
         for (int r = 0; r < tp_; ++r) {
@@ -1459,6 +1540,8 @@ public:
                     devs_[0], *draft, stage, shards[0].scratch, ranks_[0].embedding, head_, head_.vnni_packed,
                     env_flag("B70_MUSE_UNIFORM_Q4K", true) && !draft_split, muse::kPrefill, vnni_repack_);
             }
+            if (host_embed_)
+                assistant_->set_host_embed([this](sycl::queue& q, const int32_t* ids, float* x, int rows) { lookup_host_embed(q, ids, x, rows); });
 #ifndef B70_XE_LPG
             // Borrow the target's lazy per-rank allocation already in preflight.
             assistant_->set_bf16x2_provider(bf16x2_max_k_,
@@ -1642,6 +1725,10 @@ public:
     void copy_last_logits(float* dst, int scores) {
         if (!dst || scores < 1 || scores != last_scores_)
             throw std::invalid_argument("Muse: expected the last forward's scored rows");
+#ifndef B70_XE_LPG
+        if (last_fused_head_)
+            throw std::logic_error("Muse: logits unavailable when B70_MUSE_KQ_HEAD_ARGMAX=1; set B70_MUSE_KQ_HEAD_ARGMAX=0");
+#endif
         const size_t vocab = cfg_.vocab_size;
         if (!last_split_head_) {
             devs_[0].q.memcpy(dst, logits_, scores * vocab * sizeof(float)).wait_and_throw();
@@ -1730,6 +1817,9 @@ public:
         else depth_ = spec_k_;
         hot_streak_ = cold_streak_ = 0;
         last_split_head_ = false;
+#ifndef B70_XE_LPG
+        last_fused_head_ = false;
+#endif
         last_scores_ = 0;
         pos_ = ring_.hw = ring_.last_lo = 0;
         history_.clear();
@@ -2162,6 +2252,30 @@ private:
         m.add(w.wo.ptr, ranks_[r].norm, w.wo.N);
         return kq_ready(r, m, attn, w.wo.K, M, false);
     }
+    // Whether the last layer may leave the rows of the head as rounded rows: every row is scored, and an int8 launch will read them.
+    bool kq_head_ready(int r, int M, int scores, bool split) {
+        if (quality_.mode == QualityMode::Lossless || !kq_fuse_head_norm_ || !kq_post_norm_quant_ || !fused_small() || tp_ != 1 || r != 0 || split || scores != M || M < 2 ||
+            M > muse::kq::kSplitRows || !head_.kq_xmx || kq_use_p32(M)) return false;
+        muse::kq::Mats m{.type = head_.type};
+        m.add(head_.ptr, logits_, head_.N);
+        return kq_ready(r, m, ranks_[r].norm, cfg_.n_embd, M, false);
+    }
+    // The picks of the head without its logits. False: nothing was submitted. records: as in kq_int8().
+    bool kq_head_argmax(sycl::queue& queue, int scores, bool records) {
+        if (!kq_head_argmax_ || quality_.mode == QualityMode::Lossless || tp_ != 1 || scores < 2 || scores > muse::kq::kSplitRows ||
+            kq_use_p32(scores) || !head_.kq_xmx || head_.type == GGML_Q8_0_P || !kq_use_int8(head_.type, scores) ||
+            cfg_.n_embd > bf16x2_max_k_) return false;
+        auto& a = ranks_[0];
+        auto& s = bf16x2_scratch(queue, head_.K);
+        const bool same = records && a.kq_tag.holds(s.use, a.norm, scores, head_.K);
+        need_records(records, same);
+        muse::kq::Mats m{.type = head_.type};
+        m.add(head_.ptr, logits_, head_.N);
+        if (!muse::kq::try_head_argmax(queue, m, a.norm, s.prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_), head_.K,
+                                       scores, same, cfg_.final_logit_softcap, cfg_.logit_scale, picks_)) return false;
+        a.kq_tag.set(s.use, a.norm, scores, head_.K);
+        return true;
+    }
     // A kernel has just written the rounded rows of x, in the layout of kq_use_p32(M), but not x. The mark in s.use also keeps the BF16 and i8fast kernels off them.
     void kq_records(int r, const float* x, int K, int M) {
         ranks_[r].kq_tag.set(bf16x2_scratch(devs_[r].q, K).use, x, M, K, kq_use_p32(M));
@@ -2306,9 +2420,11 @@ private:
     // records: it wrote it as rounded rows into the int8 scratch, not to a.norm. That is the result of the previous call. They are
     // i8fast records if this layer is vnni_packed, and those of muse::kq if it is kq_xmx.
     // next: the following layer, whose attention norm this layer may write.
+    // head_next: the last layer, and kq_head_ready(): it may do the same for the head. True then: a.norm is in the scratch only.
     // meta: a tree of up to 16 rows. wide: one of more. Both null: linear rows.
     [[nodiscard]] bool layer(int r, const Layer& w, int M, int ring_pos, bool normed, [[maybe_unused]] bool records, const Layer* next,
-               [[maybe_unused]] const muse::TreeDeviceMeta* meta, [[maybe_unused]] const muse::TreeWideMeta* wide) {
+               [[maybe_unused]] const muse::TreeDeviceMeta* meta, [[maybe_unused]] const muse::TreeWideMeta* wide,
+               [[maybe_unused]] bool head_next = false) {
         auto& queue = devs_[r].q;
         auto& a = ranks_[r];
         const auto& h = a.layout.heads;
@@ -2706,6 +2822,14 @@ private:
 #endif
             return post_add_norm(r, w.post_ffw_norm, next->attn_norm, M, ready, ready_kq);
         }
+#ifndef B70_XE_LPG
+        if (head_next && !next) {
+            const muse::normfast::PostNorm args{a.x, a.norm, w.post_ffw_norm, muse::kPostNormEps, output_norm_, M, E, cfg_.rms_eps};
+            if (muse::normfast::post_norm_kq_quant_ok(args, bf16x2_scratch(queue, E).prefill_packed,
+                                                      muse::i8fast::prefill_packed_bytes(bf16x2_max_k_)))
+                return post_add_norm(r, w.post_ffw_norm, output_norm_, M, false, true);
+        }
+#endif
         prof_emit(launch_gemma4_ple_post_norm_add_scale(queue, a.x, a.norm, w.post_ffw_norm, nullptr,
                                                         M, E, muse::kPostNormEps));
         return false;
@@ -2777,6 +2901,10 @@ private:
 #endif
         last_split_head_ = split;
         last_scores_ = scores;
+        bool head_records = false;   // the rows of the head are in the int8 scratch only
+#ifndef B70_XE_LPG
+        last_fused_head_ = false;
+#endif
         auto submit = [&](int r) {
             // VerifyScope is thread-local. Every rank must see the same mode.
             VerifyScope rank_verify(verifying);
@@ -2785,7 +2913,9 @@ private:
             const bool small = (M <= muse::df2::max_rows || wide_tree) && !has_picture;
             ProfScope prof(queue, r == 0 ? prof_ : nullptr);
             prof.next("embed");
-            if (small) {
+            if (host_embed_) {
+                lookup_host_embed(queue, has_picture ? text_ids.data() : tokens, a.x, M);
+            } else if (small) {
                 for (int r0 = 0; r0 < M; r0 += 8) {
                     const int step = std::min(8, M - r0);
                     InlineTokens8 ids{};
@@ -2808,6 +2938,11 @@ private:
             if (r == 0 && observe_) observe_(queue, a.x, pos_, M, 0);
 #endif
             bool records = false;   // a.norm of the next layer is in the int8 scratch only
+#ifndef B70_XE_LPG
+            const bool head_next = kq_head_ready(r, M, scores, split);
+#else
+            constexpr bool head_next = false;
+#endif
             for (int il = 0; il < cfg_.n_layers; ++il) {
                 if (!skip && assistant_ && (r == 0 || assistant_->split())) {
                     prof.next("df2_tap");
@@ -2816,11 +2951,12 @@ private:
                 }
                 const bool chain = fused_small();
                 records = layer(r, a.layers[il], M, ring_pos, chain && il > 0, records,
-                      chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr, meta, wide);
+                      chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr, meta, wide, head_next && il + 1 == cfg_.n_layers);
 #ifdef ARCANE_MUSE_TEST_PROBE
                 if (r == 0 && observe_) observe_(queue, a.x, pos_, M, il + 1);
 #endif
             }
+            if (r == 0) head_records = records;
             if (split) {
                 prof.span("head");
                 auto& hs = head_slices_[size_t(r)];
@@ -2873,20 +3009,39 @@ private:
         auto& a = ranks_[0];
         ProfScope prof(queue, prof_);
         prof.next("head_norm");
-        launch_rmsnorm(queue, a.x + size_t(M - scores) * E, output_norm_, a.norm, scores, E, cfg_.rms_eps);
+        if (!head_records) launch_rmsnorm(queue, a.x + size_t(M - scores) * E, output_norm_, a.norm, scores, E, cfg_.rms_eps);
         prof.next("head", head_.nbytes);
-        project(queue, head_, a.norm, logits_, scores);
+        const auto read_picks = [&] {
+            const size_t bytes = size_t(scores) * sizeof(*out);
+            if (picks_pinned_) b70::read_via_pinned_host(queue, picks_, picks_pinned_, out, bytes);
+            else queue.memcpy(out, picks_, bytes).wait_and_throw();
+        };
+#ifndef B70_XE_LPG
+        bool head_rounded = head_records;   // whether the scratch has these rows: then the head need not round them
+        if (!sampling_active() && !split && kq_head_argmax(queue, scores, head_records)) {
+            last_fused_head_ = true;
+            prof.end();
+            read_picks();
+            if (std::find(out, out + scores, muse::kq::kHeadUnresolved) == out + scores) return;
+            // Two logits too near for the kernel to tell which one the softcap leaves in front: take them all, on the same rows.
+            last_fused_head_ = false;
+            head_rounded = true;
+            prof.next("head", head_.nbytes);
+        }
+        if (head_rounded) {
+            muse::kq::Mats m{.type = head_.type};
+            m.add(head_.ptr, logits_, head_.N);
+            kq_project(queue, m, a.norm, head_.K, scores, true, true);
+        } else
+#endif
+            project(queue, head_, a.norm, logits_, scores);
         prof.span("pick");
         const int V = cfg_.vocab_size;
         if (!sampling_active()) {
             launch_gemma4_softcap_argmax(queue, logits_, scores, V, cfg_.final_logit_softcap,
                                           part_vals_, part_ids_, picks_, nullptr, cfg_.logit_scale);
             prof.end();
-            const size_t bytes = size_t(scores) * sizeof(*out);
-            if (picks_pinned_)
-                b70::read_via_pinned_host(queue, picks_, picks_pinned_, out, bytes);
-            else
-                queue.memcpy(out, picks_, bytes).wait_and_throw();
+            read_picks();
             return;
         }
         const int count = scores * V;

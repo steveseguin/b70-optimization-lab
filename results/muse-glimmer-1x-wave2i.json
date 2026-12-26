@@ -1,0 +1,98 @@
+{
+  "wave": "2I",
+  "title": "Q5_K past-L2 cache hints (561.5 GB/s gate_up, 530.7 GB/s head) + Fused HeadArgmax (exact sycl::tanh fold, -2 lnch) + Layer-51 head_norm fuse + Host-RAM token_embd (512K f16 in 27.70 GiB, 1M hybrid in 28.11 GiB)",
+  "date": "2026-12-25",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 Xe2 cores, 32 GiB VRAM)",
+  "tu_scope": "muse_tu.o ONLY",
+  "binary_sha256": "3c1d604dfabcbaa0857bdc81f12d9d77b619a0682271550c8f1f5edf3bb7cffa",
+  "baseline_sha256": "0a5fbb3990f1ef9e210927ec57cfa978819d13aea70b35f8c171d77067fa1340",
+  "zeinfo": {
+    "images": 63,
+    "kernels": 5715,
+    "spills": 19,
+    "private_kernels": 19,
+    "thread_buffer_kernels": 44,
+    "new_or_changed": [],
+    "raw_muse_audit": {"kernels": 609, "bad": 0}
+  },
+  "defaults": {
+    "B70_MUSE_KQ_STREAM_L2": 1,
+    "B70_MUSE_KQ_HEAD_ARGMAX": 1,
+    "B70_MUSE_KQ_FUSE_HEAD_NORM": 1,
+    "B70_MUSE_HOST_EMBED": 0,
+    "kPastL2_scope": "Q5_K && M <= 16 (L1=streaming, L2=uncached); Q6_K and Q8_0_P remain L2=cached / Hint::none",
+    "kTanhOne": 10.0,
+    "kNear": 4e-6
+  },
+  "standalone_final3": {
+    "checks": 2211,
+    "failures": 0,
+    "audit": {"kernels": 621, "bad": 0},
+    "new_gpu_faults": 0,
+    "syn_bmg": "rc=0 errors=0 warnings=0",
+    "syn_lpg": "rc=0 errors=0 (4 pre-existing xe2_ops.hpp:2682 warnings)",
+    "tanh_exhaustive": "557842434 floats, near_tanh <= 2.38e-7, softcap <= 1.87e-7, kNear=4e-6",
+    "argmax_edge": "2408 rows, 484 left to logits (0 on plain weights with t <= 6), saturated=639, Inf=6/72, NaN=90, tied=1219",
+    "cold_dram_us": {
+      "Q5_K_head_pick_M16": {"separate": 1919.5, "fused": 1839.3, "fused_pastL2": 1768.6, "ratio": 1.085, "gbs": 522.8},
+      "Q5_K_head_pick_M8": {"separate": 1852.0, "fused": 1843.5, "fused_pastL2": 1779.4, "ratio": 1.041, "gbs": 519.6},
+      "Q5_K_head": {"L2_cached": 1816.7, "past_L2": 1742.1, "ratio": 1.043, "gbs": 530.7},
+      "Q5_K_gate_up": {"L2_cached": 337.4, "past_L2": 325.5, "ratio": 1.037, "gbs": 561.5},
+      "Q6_K_down_p32": {"L2_cached": 220.6, "past_L2": 582.0, "ratio": 0.379},
+      "Q6_K_wo_WK4": {"L2_cached": 51.8, "past_L2": 125.1, "ratio": 0.414},
+      "Q6_K_wo_WK3": {"L2_cached": 51.4, "past_L2": 126.9, "ratio": 0.408},
+      "Q8_0_P_qkv_WK4": {"none": 73.4, "stream": 73.3, "past_L2": 304.7, "ratio_pastL2": 0.241},
+      "Q8_0_P_qkv_WK3": {"none": 73.5, "stream": 73.8, "past_L2": 280.5, "ratio_pastL2": 0.262},
+      "Q8_0_P_qkv_gate_WK2": {"none": 134.9, "stream": 135.6, "past_L2": 599.2, "ratio_pastL2": 0.225},
+      "Q8_0_P_wo_WK1": {"none": 64.8, "stream": 64.1, "past_L2": 231.9, "ratio_pastL2": 0.279}
+    }
+  },
+  "audits": {
+    "carbon_pro_bc3335e4": {"verdict": "SHIP", "p0": 0, "p1": 0, "p2": 3},
+    "codex_astra_6_3_high": {"verdict": "FIX-FIRST", "p0": 0, "p1": 3, "p2": 2, "note": "Caught kTanhOne=9.01f < 9.010913f FP32 tanh saturation boundary; raised to 10.0f. Folded bit_cast_view<float> on block_store, softcap >= 1e-3f, explicit Lossless check in kq_head_ready(), and host_embed_ reset/clear."}
+  },
+  "live_card0": {
+    "model": "unsloth/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+    "draft": "unsloth/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+    "ctx": 8192,
+    "kv": "f16",
+    "effort": "low",
+    "gen": 256,
+    "total_new_gpu_faults": 0,
+    "plain_ll": {"mean_tok_s": 25.252, "code": 25.257, "math": 25.251, "prose": 25.247, "P2048": 464.5, "P4096": 450.8, "vram_gib": 20.81, "shas_ok": true},
+    "plain_ll_host_embed": {"mean_tok_s": 25.196, "code": 25.178, "math": 25.207, "prose": 25.203, "vram_gib": 19.49, "saved_bytes": 1428883456, "shas_ok": true},
+    "df2_ll_spec3": {"mean_tok_s": 49.656, "code": 49.705, "math": 59.759, "prose": 39.504, "vram_gib": 22.63, "shas_ok": true},
+    "df2_bal": {"mean_tok_s": 104.753, "code": 96.374, "math": 157.631, "prose": 60.253, "P2048": 2070.6, "P4096": 2011.6, "vram_gib": 22.63},
+    "df2_spd": {"mean_tok_s": 124.995, "code": 114.054, "math": 195.226, "prose": 65.704, "P2048": 2079.5, "P4096": 2015.0, "vram_gib": 22.63},
+    "prof_df2_spd_math": {
+      "tok_s": 178.374, "sha": "137ea453dd44",
+      "steps": 28, "tok_per_step": 9.11, "wall_ms": 47.656, "gpu_busy_pct": 98.8, "launches": 522.0,
+      "gate_up_ms": 17.778, "gate_up_gbs": 558.4,
+      "down_ms": 10.973, "down_gbs": 509.1,
+      "qkv_gate_ms": 5.862, "qkv_gate_lnch": 109.0, "qkv_gate_gbs": 459.0,
+      "df2_draft_ms": 5.421, "df2_ffn_ms": 2.107, "df2_head_ms": 1.741, "df2_topk_ms": 0.105,
+      "wo_ms": 2.585, "wo_gbs": 464.8,
+      "head_ms": 1.772, "head_lnch": 2.0, "head_gbs": 521.7,
+      "attention_ms": 1.101, "post_norm_add_ms": 0.706, "qk_norm_rope_kv_ms": 0.448
+    },
+    "prof_ablation_off_math": {
+      "tok_s": 177.363, "sha": "137ea453dd44",
+      "steps": 28, "tok_per_step": 9.11, "wall_ms": 47.932, "gpu_busy_pct": 98.7, "launches": 524.0,
+      "gate_up_ms": 18.130, "gate_up_gbs": 547.5,
+      "down_ms": 10.671, "down_gbs": 523.5,
+      "qkv_gate_ms": 5.846, "qkv_gate_lnch": 109.0, "qkv_gate_gbs": 460.3,
+      "df2_draft_ms": 5.511, "df2_ffn_ms": 2.106, "df2_head_ms": 1.812, "df2_topk_ms": 0.125,
+      "wo_ms": 2.583, "wo_gbs": 465.0,
+      "head_ms": 1.815, "head_lnch": 2.0, "head_gbs": 509.5, "pick_ms": 0.074, "head_norm_ms": 0.015
+    },
+    "ctx_512k_f16_host_embed": {"ctx": 524288, "kv": "f16", "host_embed": 1, "draft": true, "vram_gib": 27.70, "load_s": 33.58, "rc": 0, "has_391": true, "prefill_15_ms": 63.98, "decode_8_tok_s": 75.49},
+    "ctx_1m_hybrid_host_embed": {"ctx": 1048576, "kv": "q8_0", "hybrid": 1, "host_embed": 1, "draft": true, "vram_gib": 28.11, "load_s": 33.40, "rc": 0, "has_391": true, "prefill_15_ms": 76.95, "decode_8_tok_s": 75.00},
+    "safety": {
+      "O_mode_1_0_2_0": ["14e42e803951", "14e42e803951", "14e42e803951", "14e42e803951", "14e42e803951"],
+      "mid_seq_err": "@@ERR bad_option",
+      "code64_ll_rt": "874876ba89b7",
+      "cli_17x23_391": true
+    }
+  }
+}

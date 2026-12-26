@@ -482,6 +482,8 @@ using Bf16x2Provider = std::function<Bf16x2Scratch&(int, int)>;
 // logits = rows of x . head^T, where the target keeps its Q5_K / Q6_K head in tiles that launch_gemm cannot read.
 using KqHeadFn = std::function<void(const float* x, float* logits, int rows)>;
 #endif
+// Rows of the target's token_embd that stay in host memory -> x.
+using HostEmbedFn = std::function<void(sycl::queue&, const int32_t* ids, float* x, int rows)>;
 
 // The target hands these buffers to the drafter on the same in-order queue,
 // only between target forwards. No extra copy of the output table or logits.
@@ -729,6 +731,7 @@ class Assistant : private History {
     bool one_plane_ = false;
     const int tp_bf16_policy_ = parse_muse_tp_bf16_mode(std::getenv("B70_MUSE_TP_BF16"));
     int quality_mode_ = 0;
+    HostEmbedFn host_embed_;  // one card only; empty: p.embed is on the card
 #ifndef B70_XE_LPG
     const int vnni_min_m_ = env_int("B70_MUSE_VNNI_MIN_M", 5);
     Bf16x2Provider bf16x2_scratch_;
@@ -1373,8 +1376,9 @@ class Assistant : private History {
             } else {
                 std::fill_n(ids.ids, step, mask);
             }
-            launch_embed_lookup(*p.q, p.embed.type, p.embed.ptr, nullptr,
-                                p.s.x + size_t(r0) * embd, step, embd, 1.f, ids);
+            if (host_embed_) host_embed_(*p.q, ids.ids, p.s.x + size_t(r0) * embd, step);
+            else launch_embed_lookup(*p.q, p.embed.type, p.embed.ptr, nullptr,
+                                     p.s.x + size_t(r0) * embd, step, embd, 1.f, ids);
         }
         mark(r, "df2_conv_proj");
         bool normed = false;
@@ -1520,6 +1524,11 @@ public:
                      layers, window, tp_, vnni_matrices_, const_sm_matrices_);
     }
 
+    // The target keeps its token_embd in host memory.
+    void set_host_embed(HostEmbedFn lookup) {
+        if (tp_ != 1) throw std::logic_error("Muse DFlash-2: host token_embd needs one card");
+        host_embed_ = std::move(lookup);
+    }
 #ifndef B70_XE_LPG
     void set_bf16x2_provider(int max_k, Bf16x2Provider provider) {
         bf16x2_scratch_ = std::move(provider);

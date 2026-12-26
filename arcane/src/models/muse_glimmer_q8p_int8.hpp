@@ -72,10 +72,10 @@ struct Tiles {
 ESIMD_INLINE Tiles tiles(const Plane& p, int K, int n) SYCL_ESIMD_FUNCTION {
     return {p.w, p.w + size_t(p.N) * (K / 4), unsigned(K) - 1u, unsigned(K / 16) - 1u, unsigned(p.N) - 1u, n};
 }
-// How the 2D loads of weights use L1: as the driver has it, kept, or streaming through it.
-enum class Hint { none, cached, stream };
+// How the 2D loads of weights use L1: as the driver has it, kept, or streaming through it. stream_l2 also goes past L2 (kq::kPastL2).
+enum class Hint { none, cached, stream, stream_l2 };
 template <Hint H> inline constexpr auto kL1 = H == Hint::none ? esx::cache_hint::none : H == Hint::cached ? esx::cache_hint::cached : esx::cache_hint::streaming;
-template <Hint H> inline constexpr auto kL2 = H == Hint::none ? esx::cache_hint::none : esx::cache_hint::cached;
+template <Hint H> inline constexpr auto kL2 = H == Hint::none ? esx::cache_hint::none : H == Hint::stream_l2 ? esx::cache_hint::uncached : esx::cache_hint::cached;
 template <Hint H = Hint::none>
 ESIMD_INLINE es::simd<int8_t, 512> codes(const Tiles& t, int block) SYCL_ESIMD_FUNCTION {   // 32 K x 16 columns, VNNI
     es::simd<uint32_t, 128> v = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false, kL1<H>, kL2<H>>(t.w, t.ww, t.nh, t.ww, block * 8, t.n);
