@@ -61,6 +61,13 @@ ESIMD_INLINE es::simd<hf, N> to_half(es::simd<float, N> v) SYCL_ESIMD_FUNCTION {
     return es::simd<hf, N>(c);
 }
 
+// Wave-29M: the rotated query (RAW) keeps the plain conversion of the MLA kernels that used to do it (+-Inf past 65504).
+template <bool RAW, int N>
+ESIMD_INLINE es::simd<hf, N> half_out(const es::simd<float, N>& v) SYCL_ESIMD_FUNCTION {
+    if constexpr (RAW) return es::simd<hf, N>(v);
+    else return to_half<N>(v);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Activations -> int8 rows. +-Inf and values beyond 65504 count as 65504, a row with a NaN gets the scale NaN, a row
 // below 1e-30 becomes zero.
@@ -372,7 +379,7 @@ inline constexpr int rope_tile(int n) { return (n / 16) % (bal::kHeadDim / 16) -
 template <int WM, int WN, class T, bool ROPE = false>
 struct TeamKernel : Props {
     static constexpr bool HALF = !std::is_same_v<T, float>;
-    static_assert((!HALF || WN == 2) && !(HALF && ROPE));
+    static_assert(!HALF || WN == 2);
     static constexpr int kWM = WM, kWN = WN, MT = 4, WG = WM * WN, ROWS = 32 * WM, COLS = 16 * WN, NB = 3;
     // At most 2 KB of SLM per thread, so that every hardware thread of an Xe core can be resident.
     static constexpr int KC = WM < 4 ? 64 : (WM >= 8 ? 256 : 128) / (HALF && WM < 16 ? 2 : 1);
@@ -471,7 +478,7 @@ struct TeamKernel : Props {
                     }
                 }
                 if constexpr (HALF)
-                    es::slm_block_store<hf, 128>(SWAP + uint32_t((lm * MT + mi) * 2 + ln) * 256u, to_half<128>(y), al);
+                    es::slm_block_store<hf, 128>(SWAP + uint32_t((lm * MT + mi) * 2 + ln) * 256u, half_out<ROPE, 128>(y), al);
                 else store_tile<T, 16>(p, M, m, n0, y);
             }
         }
@@ -763,9 +770,16 @@ struct SplitKernel : Props {
             #pragma unroll 1
             for (int m = t; m < rows; m += WG) {
                 es::simd<float, 32> v;
-                v.template select<16, 1>(0) = sum(m, 0);
-                v.template select<16, 1>(16) = sum(m, 1);
-                es::block_store<hf, 32>(p.y + size_t(m0 + m) * p.yp + p.n0, to_half<32>(v), al);
+                #pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    es::simd<float, 16> y = sum(m, c);
+                    if constexpr (ROPE) {
+                        const int rt = rope_tile(p.n0 + c * 16);
+                        if (rt >= 0) y = bal::detail::rope16(y, a.cs + size_t(m0 + m) * bal::kCsPitch, rt, a.zero);
+                    }
+                    v.template select<16, 1>(c * 16) = y;
+                }
+                es::block_store<hf, 32>(p.y + size_t(m0 + m) * p.yp + p.n0, half_out<ROPE, 32>(v), al);
             }
         }
     }
@@ -929,14 +943,31 @@ inline void dual_qkv_gemm(sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv,
     return true;
 }
 
+// Wave-29M (B70_DSV41_MLA_Q_HF): the widths at which wq_b may leave FP16 rows. The bits are those of the FP32 rows after the
+// es::simd<hf> conversion of the MLA; it is the caller's job to have an MLA kernel that reads them. Card 4, cold DRAM, wq_b + MLA
+// (from 256 rows on also without the block sums): 1.02x at 17 .. 32 rows, 1.10-1.12x at 256 .. 512. 33 .. 255 rows: not measured.
+inline constexpr bool wqb_hf_wins(int M) noexcept { return M >= 256 || (M >= kMinRows && M <= 32); }
+template <class T>
+inline void wqb_rope_gemm(sycl::queue& q, const uint8_t* W, const Rows& r, T* y, const float* cs, int M) {
+    const Args<T> a{W, nullptr, r.x, r.scale, y, nullptr, cs, kQDim, 0, kQLora, M, 1, 0u};
+    if constexpr (std::is_same_v<T, float>) gemm<true>(q, a);
+    else if (M <= 32) submit<SplitKernel<4, 2, hf, true>>(q, a);
+    else if (M <= 256) submit<TeamKernel<8, 2, hf, true>>(q, a);
+    else submit<TeamKernel<16, 2, hf, true>>(q, a);
+}
 // y [M, 32768] = x [M, 1280] FP16 . W^T, then forward RoPE of the last 64 dims of every head from cs [M, 64], which the
-// caller has filled (dsv41_unsloth_bal::try_launch_rope_cs_table). scratch: rows_bytes(M, 1280).
-[[nodiscard]] inline bool try_wqb_rope(sycl::queue& q, const uint8_t* W, const hf* x, void* scratch, float* y,
+// caller has filled (dsv41_unsloth_bal::try_launch_rope_cs_table). scratch: rows_bytes(M, 1280). T: float, or half where
+// wqb_hf_wins(M).
+template <class T>
+[[nodiscard]] inline bool try_wqb_rope(sycl::queue& q, const uint8_t* W, const hf* x, void* scratch, T* y,
                                        const float* cs, int M) {
-    if (!io_ok(q, M, W, x, scratch, y, cs)) return false;
+    if (!rows_ok(M) || (!std::is_same_v<T, float> && !wqb_hf_wins(M))) return false;
+    const size_t m = size_t(M);
+    if (!io_ok(q, {{y, m * kQDim * sizeof(T)}, {scratch, rows_bytes(M, kQLora)}, {x, m * kQLora * 2},
+                   {cs, m * bal::kCsPitch * 4}, {W, size_t(kQDim) * kQLora / 32 * 34}}, 2)) return false;
     const Rows r = rows_at(scratch, M, kQLora);
     launch_quant(q, FromRows<hf>{x}, r, M, kQLora);
-    gemm<true>(q, {W, nullptr, r.x, r.scale, y, nullptr, cs, kQDim, 0, kQLora, M, 1, 0u});
+    wqb_rope_gemm(q, W, r, y, cs, M);
     return true;
 }
 
@@ -945,17 +976,19 @@ inline void dual_qkv_gemm(sycl::queue& q, const uint8_t* Wq, const uint8_t* Wkv,
 inline bool qa_norm_i8_wins(int M) noexcept { return rows_ok(M) && M < 256; }
 // The GEMM of try_wqb_rope on rows that launch_dsv41_qa_kv_norm_rope has rounded. can_*: the caller checks
 // before it submits the norm, since the FP16 qr is then missing.
-[[nodiscard]] inline bool can_wqb_rope_prequant(const sycl::queue& q, const uint8_t* W, const Rows& r, const float* y,
+template <class T>
+[[nodiscard]] inline bool can_wqb_rope_prequant(const sycl::queue& q, const uint8_t* W, const Rows& r, const T* y,
                                                 const float* cs, int M) {
-    if (!rows_ok(M)) return false;
+    if (!rows_ok(M) || (!std::is_same_v<T, float> && !wqb_hf_wins(M))) return false;
     const size_t m = size_t(M);
-    return io_ok(q, {{y, m * kQDim * 4}, {r.x, m * kQLora}, {r.scale, pad32(M) * 4}, {cs, m * bal::kCsPitch * 4},
+    return io_ok(q, {{y, m * kQDim * sizeof(T)}, {r.x, m * kQLora}, {r.scale, pad32(M) * 4}, {cs, m * bal::kCsPitch * 4},
                      {W, size_t(kQDim) * kQLora / 32 * 34}}, 1);
 }
-[[nodiscard]] inline bool try_wqb_rope_prequant(sycl::queue& q, const uint8_t* W, const Rows& r, float* y, const float* cs,
+template <class T>
+[[nodiscard]] inline bool try_wqb_rope_prequant(sycl::queue& q, const uint8_t* W, const Rows& r, T* y, const float* cs,
                                                 int M) {
     if (!can_wqb_rope_prequant(q, W, r, y, cs, M)) return false;
-    gemm<true>(q, {W, nullptr, r.x, r.scale, y, nullptr, cs, kQDim, 0, kQLora, M, 1, 0u});
+    wqb_rope_gemm(q, W, r, y, cs, M);
     return true;
 }
 

@@ -1,0 +1,124 @@
+{
+  "wave": "29M",
+  "date_utc": "2026-12-26",
+  "binary_sha256": "bb80167470c884553c18990896b54c8614c0e7f7904b93f96ca504ebb722a83c",
+  "binary_size_mb": 242,
+  "baseline_w29l_sha256": "d2e9db9e87787080b9eedf5c1aca864883c2b40ceaa1885067b73289ab052165",
+  "flag": "B70_DSV41_MLA_Q_HF=1",
+  "host_cache_key_bits_added": 0,
+  "next_free_host_cache_key_bit": 24,
+  "extra_vram_bytes": 0,
+  "zeinfo": {
+    "sha256": "bb80167470c884553c18990896b54c8614c0e7f7904b93f96ca504ebb722a83c",
+    "images": 63,
+    "kernels": 5735,
+    "kernels_delta": 23,
+    "spills": 6,
+    "private_kernels": 21,
+    "thread_buffer_kernels": 33,
+    "baseline_sha256": "d2e9db9e87787080b9eedf5c1aca864883c2b40ceaa1885067b73289ab052165",
+    "new_or_changed": [],
+    "standalone_qhf3": {
+      "sha256": "03fcfefee50a74d5db8bb20501ceb555be977fe3f2254adf0dc2fbd42b62f113",
+      "images": 339,
+      "kernels": 339,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "w29m_half_kernels_checked": 46,
+    "w29m_half_kernels_bad": 0
+  },
+  "syntax": {
+    "bmg": "rc=0 80s warnings=0",
+    "xelpg": "rc=0 56s warnings=0"
+  },
+  "card4_tests": {
+    "gate3": "OK mla_q_hf: 340 cases, 0 failed",
+    "cold_dram_abba_wq_b_mla": {
+      "Q8_0_P": {
+        "M17":  {"pair_off_us": 186.9,  "pair_on_us": 183.3,  "pair_x": 1.020, "mla_off_us": 81.7,   "mla_on_us": 79.0,   "mla_x": 1.035},
+        "M24":  {"pair_off_us": 163.9,  "pair_on_us": 160.4,  "pair_x": 1.022, "mla_off_us": 83.5,   "mla_on_us": 80.2,   "mla_x": 1.041},
+        "M32":  {"pair_off_us": 165.5,  "pair_on_us": 161.5,  "pair_x": 1.025, "mla_off_us": 86.0,   "mla_on_us": 81.8,   "mla_x": 1.051},
+        "M256": {"pair_off_us": 881.7,  "pair_on_us": 785.8,  "pair_x": 1.122, "mla_off_us": 617.2,  "mla_on_us": 540.8,  "mla_x": 1.141},
+        "M384": {"pair_off_us": 1294.8, "pair_on_us": 1172.8, "pair_x": 1.104, "mla_off_us": 910.6,  "mla_on_us": 804.4,  "mla_x": 1.132},
+        "M512": {"pair_off_us": 1732.5, "pair_on_us": 1575.5, "pair_x": 1.100, "mla_off_us": 1200.9, "mla_on_us": 1052.6, "mla_x": 1.141}
+      },
+      "Q6_K": {
+        "M17":  {"pair_off_us": 148.0,  "pair_on_us": 145.8,  "pair_x": 1.015, "mla_off_us": 81.8,   "mla_on_us": 79.2,   "mla_x": 1.032},
+        "M24":  {"pair_off_us": 148.8,  "pair_on_us": 145.9,  "pair_x": 1.020, "mla_off_us": 83.8,   "mla_on_us": 80.2,   "mla_x": 1.044},
+        "M32":  {"pair_off_us": 151.1,  "pair_on_us": 148.1,  "pair_x": 1.021, "mla_off_us": 86.1,   "mla_on_us": 82.0,   "mla_x": 1.050},
+        "M256": {"pair_off_us": 889.0,  "pair_on_us": 794.2,  "pair_x": 1.119, "mla_off_us": 616.8,  "mla_on_us": 540.4,  "mla_x": 1.141},
+        "M384": {"pair_off_us": 1307.5, "pair_on_us": 1189.9, "pair_x": 1.099, "mla_off_us": 909.5,  "mla_on_us": 804.7,  "mla_x": 1.130},
+        "M512": {"pair_off_us": 1743.6, "pair_on_us": 1586.9, "pair_x": 1.099, "mla_off_us": 1196.7, "mla_on_us": 1051.7, "mla_x": 1.138}
+      }
+    }
+  },
+  "audits": {
+    "carbon_pro_c2890c59": {"verdict": "GO", "p0": 0, "p1": 0, "p2": 2},
+    "astra_xhigh_w29j_l_cumulative": {
+      "verdict": "GO", "p0": 0, "p1": 0, "p2": 3,
+      "inherited_p2": [
+        "dsv41_ep.hpp:2061-2064: keep size_t for Vec8 subgroup index",
+        "dsv41_ep.hpp:2180-2186: add require(h < size_t(n_slots)) on inline maps",
+        "deepseek41_graph.hpp:4913-4923: require an eligible owner with all five outbound edges before enabling bit 23 / banner"
+      ]
+    },
+    "astra_xhigh_w29m": {
+      "initial_verdict": "FIX-FIRST", "p0": 0, "p1": 1, "p2": 4,
+      "all_fixed_and_reverified": true,
+      "fixes": [
+        "P1 deepseek41_mla_int8_fast.hpp:1304: move FP32 q_m pointer arithmetic inside else of if constexpr (Q_HF)",
+        "P2 deepseek41_mla_int8_fast.hpp:1595: move check_wide_q_hf() before slot offset loop",
+        "P2 deepseek41_graph.hpp:1603,4261,4766: cache mla_local_mem_128k_ across all ranks at init",
+        "P2 deepseek41_q8p_int8_fast.hpp:961: span-check io_ok(..., 2) in try_wqb_rope",
+        "P2 test_w29m_dsv41_mla_qhf_gpu.cpp:235: add Q6_K v2=0 regular+prequant (special=0/1) and overlap rejection"
+      ]
+    }
+  },
+  "live_slots1": {
+    "lossless_parity": {"code": true, "math": true, "prose": true, "P2048": true},
+    "ll_banner_mla_q_hf_zero": true,
+    "balanced_0ulp_parity": {"code": true, "math": true, "prose": true, "P2048": true, "P4096": true, "P8192": true},
+    "bal_banner_ok": true,
+    "vram_gib": {"lossless": 165.98, "balanced": 166.21, "s32_spec_none": 161.66},
+    "lossless": {
+      "off": {"canon_mean": 67.82, "code": 63.75, "math": 86.27, "prose": 53.45, "P2048_tps": 337.97, "P2048_ms": 6059.79},
+      "on":  {"canon_mean": 67.72, "code": 63.65, "math": 86.13, "prose": 53.39, "P2048_tps": 337.46, "P2048_ms": 6068.95}
+    },
+    "balanced_summary": {
+      "canon_mean": {"off": 100.48, "on": 100.44, "ratio_on_off": 0.9996},
+      "P2048": {"off_ms": 1085.09, "off_tps": 1887.40, "on_ms": 1065.85, "on_tps": 1921.48, "peak_tps": 1922.65, "speedup_on_off": 1.0181},
+      "P4096": {"off_ms": 2008.33, "off_tps": 2039.51, "on_ms": 1961.86, "on_tps": 2087.81, "peak_tps": 2089.20, "speedup_on_off": 1.0237},
+      "P8192": {"off_ms": 3506.89, "off_tps": 2335.98, "on_ms": 3434.46, "on_tps": 2385.24, "peak_tps": 2385.89, "speedup_on_off": 1.0211}
+    },
+    "balanced_arms": {
+      "off_a":  {"mla_q_hf": 0, "canon_mean": 100.47, "code": 90.03, "math": 133.57, "prose": 77.82, "P2048_tps": 1886.64, "P4096_tps": 2037.15, "P8192_tps": 2337.43},
+      "on_b1":  {"mla_q_hf": 1, "canon_mean": 100.42, "code": 89.98, "math": 133.47, "prose": 77.82, "P2048_tps": 1920.31, "P4096_tps": 2086.43, "P8192_tps": 2384.59},
+      "on_b2":  {"mla_q_hf": 1, "canon_mean": 100.46, "code": 89.97, "math": 133.58, "prose": 77.82, "P2048_tps": 1922.65, "P4096_tps": 2089.20, "P8192_tps": 2385.89},
+      "off_a2": {"mla_q_hf": 0, "canon_mean": 100.49, "code": 90.02, "math": 133.58, "prose": 77.86, "P2048_tps": 1888.17, "P4096_tps": 2041.88, "P8192_tps": 2334.52}
+    },
+    "ep_prof_P4096": {
+      "off": {"fed_ms": 2136.95, "pf_tps": 1916.75, "calls": 663, "router_d2h_s": 1.264, "pre_wait_s": 0.006, "dispatch_enq_s": 0.656, "experts_wait_s": 0.785, "combine_s": 0.004},
+      "on":  {"fed_ms": 2088.59, "pf_tps": 1961.13, "calls": 663, "router_d2h_s": 1.220, "pre_wait_s": 0.008, "dispatch_enq_s": 0.677, "experts_wait_s": 0.783, "combine_s": 0.004}
+    }
+  },
+  "live_s32_swarm_c32": {
+    "shared_prefix_off_a":  {"wall_s": 17.8854, "out": 447.74, "steady": 468.96, "pf": 7109.49, "rpm": 107.35, "ttft_p50_ms": 3547.00, "ttft_p95_ms": 6112.42, "itl_p50_ms": 45.49, "itl_p95_ms": 177.63, "e2e_p50_ms": 17266.06, "e2e_p95_ms": 17837.25, "ok": 32, "err": 0, "hit_pct": 83.65},
+    "shared_prefix_off_a2": {"wall_s": 17.8707, "out": 449.12, "steady": 470.70, "pf": 7136.39, "rpm": 107.44, "ttft_p50_ms": 3531.93, "ttft_p95_ms": 6089.42, "itl_p50_ms": 45.62, "itl_p95_ms": 174.85, "e2e_p50_ms": 17233.34, "e2e_p95_ms": 17821.77, "ok": 32, "err": 0, "hit_pct": 83.65},
+    "shared_prefix_on_b1":  {"wall_s": 17.7663, "out": 447.03, "steady": 468.38, "pf": 7130.35, "rpm": 108.07, "ttft_p50_ms": 3531.70, "ttft_p95_ms": 6095.95, "itl_p50_ms": 45.30, "itl_p95_ms": 174.97, "e2e_p50_ms": 17114.69, "e2e_p95_ms": 17718.56, "ok": 32, "err": 0, "hit_pct": 83.65},
+    "shared_prefix_on_b2":  {"wall_s": 17.7530, "out": 454.63, "steady": 476.49, "pf": 7227.01, "rpm": 108.15, "ttft_p50_ms": 3506.93, "ttft_p95_ms": 6021.28, "itl_p50_ms": 45.34, "itl_p95_ms": 173.23, "e2e_p50_ms": 17172.77, "e2e_p95_ms": 17704.88, "ok": 32, "err": 0, "hit_pct": 83.65},
+    "independent_off": {"wall_s": 46.5354, "out": 176.04, "steady": 285.31, "pf": 1656.73, "rpm": 41.26, "ttft_p50_ms": 32010.57, "ttft_p95_ms": 34660.64, "itl_p50_ms": 46.01, "itl_p95_ms": 187.01, "e2e_p50_ms": 45908.58, "e2e_p95_ms": 46489.84, "ok": 32, "err": 0},
+    "independent_on":  {"wall_s": 45.9713, "out": 178.20, "steady": 288.42, "pf": 1681.70, "rpm": 41.77, "ttft_p50_ms": 31516.16, "ttft_p95_ms": 34145.91, "itl_p50_ms": 45.77, "itl_p95_ms": 186.21, "e2e_p50_ms": 45342.02, "e2e_p95_ms": 45925.82, "ok": 32, "err": 0},
+    "bprof_shared_c32": {
+      "wall_s": 19.4446, "out": 414.00, "steady": 431.94, "pf": 6919.78, "rpm": 98.74, "ttft_p50_ms": 3614.00, "ttft_p95_ms": 6268.64, "itl_p50_ms": 51.00, "itl_p95_ms": 182.11,
+      "chunks": 355, "tokens": 17082, "forward_calls": 355,
+      "handoff_engram_s": 0.895052, "hc_norm_s": 1.443093, "qkv_proj_s": 1.983804, "commit_src_s": 0.108760,
+      "select_topk_s": 0.420452, "mla_attn_s": 1.938667, "wo_ab_s": 2.439483, "router_top6_s": 0.465460,
+      "shexp_s": 2.047201, "ep_moe_s": 9.439094, "head_s": 0.439136
+    },
+    "c20_coherence": "ok=20/20 bad=[]"
+  },
+  "warn_count": 0,
+  "total_new_gpu_faults": 0
+}

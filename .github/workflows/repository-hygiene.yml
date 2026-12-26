@@ -134,6 +134,9 @@ jobs:
         run: |
           echo "SKIPPED Wave-21X SYCL syntax checks (require oneAPI and can exceed two minutes)"
           python3 arcane/tests/test_dsv41_w21x_prompt_lookup_cpu.py PromptLookup.test_cpu
+      - name: Test DeepSeek-V4.1-Flash f32_shadow failure-injection on CPU (#646)
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v arcane/tests/test_dsv41_w28n_f32_shadow_fail_cpu.py
       - name: Test DeepSeek-V4.1-Flash lossless Q8_0 prefill on CPU
         timeout-minutes: 2
         run: |

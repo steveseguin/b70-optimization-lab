@@ -1,0 +1,634 @@
+{
+  "issue": 644,
+  "date_utc": "2026-12-26",
+  "binary_sha256": "bb80167470c884553c18990896b54c8614c0e7f7904b93f96ca504ebb722a83c",
+  "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS + engram-MXFP8 + DSpark-Q8_0 (k=5)",
+  "topology": "6x Arc Pro B70 EP=6, ctx=16384, kv=f16, mode=balanced, B70_HOST_CACHE_MB=0",
+  "since": "2026-12-25 20:50:34",
+  "gpu_faults": 0,
+  "exact_tok_id_parity": {
+    "canon_code": {
+      "off_spec5_eq_spec0": true,
+      "on_spec5_eq_spec0": true,
+      "off_eq_on": false,
+      "off_len": 64,
+      "on_len": 192
+    },
+    "canon_math": {
+      "off_spec5_eq_spec0": true,
+      "on_spec5_eq_spec0": true,
+      "off_eq_on": false,
+      "off_len": 192,
+      "on_len": 192
+    },
+    "canon_prose": {
+      "off_spec5_eq_spec0": true,
+      "on_spec5_eq_spec0": true,
+      "off_eq_on": true,
+      "off_len": 192,
+      "on_len": 192
+    },
+    "heldout_pell_full": {
+      "off_spec5_eq_spec0": true,
+      "on_spec5_eq_spec0": true,
+      "off_eq_on": false,
+      "off_len": 512,
+      "on_len": 512
+    },
+    "heldout_arith": {
+      "off_spec5_eq_spec0": true,
+      "on_spec5_eq_spec0": true,
+      "off_eq_on": false,
+      "off_len": 209,
+      "on_len": 256
+    },
+    "heldout_python": {
+      "off_spec5_eq_spec0": true,
+      "on_spec5_eq_spec0": true,
+      "off_eq_on": false,
+      "off_len": 87,
+      "on_len": 86
+    },
+    "heldout_json": {
+      "off_spec5_eq_spec0": true,
+      "on_spec5_eq_spec0": true,
+      "off_eq_on": false,
+      "off_len": 128,
+      "on_len": 29
+    }
+  },
+  "arms": {
+    "spec5_off": {
+      "label": "spec5_off",
+      "q8p_int8_xmx": "0",
+      "spec": "5",
+      "rc": 0,
+      "warn_count": 0,
+      "spec_lines": [
+        "[DeepSeek41] spec dspark(k=5): 374 verify steps, 1697 drafted, 1025 accepted (60.4%), 3.74 tokens/step, 0 empty drafts (0 reject) | draft 1.869 s, verify 11.913 s, inject 1971 rows 0.015 s"
+      ],
+      "tasks": {
+        "canon_code": {
+          "prompt_tokens": 35,
+          "out_tokens": 64,
+          "fed_ms": 170.63,
+          "pf_tps": 205.13,
+          "gen_ms": 1068.57,
+          "gen_tps": 59.89,
+          "done": "@@DONE 64 1068.53",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " The cache must be thread-safe, support arbitrary key types, and be usable as a drop-in replacement for std::unordered_map in single-threaded contexts. Include a benchmark comparing against std::unordered_map and a simple thread-safe wrapper. Provide a complete, compilable example with CMake build configuration and tests.",
+          "text_tail": "",
+          "tok_count": 64
+        },
+        "canon_math": {
+          "prompt_tokens": 47,
+          "out_tokens": 192,
+          "fed_ms": 58.36,
+          "pf_tps": 805.33,
+          "gen_ms": 1864.96,
+          "gen_tps": 102.95,
+          "done": "@@DONE 192 1864.93",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " Wait, that's two separate tasks. Let me parse carefully: \"Prove that there are infinitely many primes congruent to 3 modulo 4, and then find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <= 20.\" Hmm, that seems like two unrelated tasks combined. Maybe the intended problem is to prove infinitely many primes congruent to 3 mod 4, and then solve Pell equation? But the Pell equation ",
+          "text_tail": "blem is to prove infinitely many primes congruent to 3 mod 4, and then solve Pell equation? But the Pell equation x^2 - 2y^2 = 1 is unrelated to primes mod 4. Could be a trick? Let me read again: \"Prove that there are infinitely many primes congruent to 3 modulo 4, and then find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <= 20.\" It might be a single problem? No, it's two tasks.",
+          "tok_count": 192
+        },
+        "canon_prose": {
+          "prompt_tokens": 28,
+          "out_tokens": 192,
+          "fed_ms": 57.68,
+          "pf_tps": 485.4,
+          "gen_ms": 2469.08,
+          "gen_tps": 77.76,
+          "done": "@@DONE 192 2469.04",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " The core insight is that the block drafter proposes multiple tokens in parallel, and the target model verifies them in a single forward pass using a tree attention mask. Because verification is exact, the output distribution is mathematically identical to standard autoregressive decoding. The speedup comes from amortizing the target model's forward pass over multiple accepted tokens. I'll explain",
+          "text_tail": "# Speculative Decoding with a Block Drafter\n\nSpeculative decoding accelerates autoregressive inference by having a cheap \"drafter\" propose tokens that an expensive \"target\" model verifies in parallel. The classic formulation uses a small autoregressive draft model that proposes one token per step. A **block drafter** generalizes this: it proposes an entire block of tokens in a single forward pass,",
+          "tok_count": 192
+        },
+        "heldout_pell_full": {
+          "prompt_tokens": 43,
+          "out_tokens": 512,
+          "fed_ms": 58.25,
+          "pf_tps": 738.2,
+          "gen_ms": 4357.05,
+          "gen_tps": 117.51,
+          "done": "@@DONE 512 4357.02",
+          "check": {
+            "ok": true,
+            "detail": "3,2=True 17,12=True"
+          },
+          "text_head": "?\n\nThe equation is Pell's equation x^2 - 2y^2 = 1. We need positive integer solutions with y <= 20.\n\nLet's find all solutions. The fundamental solution is (3,2) because 3^2 - 2*2^2 = 9 - 8 = 1. Also (1,0) but y positive? The problem says positive integer solutions (x,y), so y >= 1. The fundamental positive solution is (3,2). All solutions are generated by (3+2\u221a2)^n. Let's list them and check y <= ",
+          "text_tail": "So only n=1 and n=2? But wait, there might be other fundamental solutions? The equation x^2 - 2y^2 = 1 has fundamental solution (3,2) for positive y. But also (1,0) trivial. Are there solutions with y <=20 that are not from powers? Let's check small y:\n\ny=1: x^2=3 no.\ny=2: x^2=9 -> x=3 yes (3,2)\ny=3: x^2=19 no\ny=4: x^2=33 no\ny=5: x^2=51 no\ny=6: x^2=73 no\ny=7: x^2=99 no\ny=8: x^2=129 no\ny=9: x^2=163",
+          "tok_count": 512
+        },
+        "heldout_arith": {
+          "prompt_tokens": 52,
+          "out_tokens": 209,
+          "fed_ms": 60.3,
+          "pf_tps": 862.38,
+          "gen_ms": 1934.49,
+          "gen_tps": 108.04,
+          "done": "@@DONE 209 1934.45",
+          "check": {
+            "ok": true,
+            "detail": "1591=True 505=True 143=True"
+          },
+          "text_head": ". (Use commas and spaces as shown.) \n\nWe need solve. Need be careful. Let's parse. Need compute exact integer values for: (1) 37*43, (2) 19^2+12^2, (3) 1001/7. End with single line ANSWERS: a, b, c. Use commas and spaces as shown. Need likely final only line. Compute.\n\n37*43 = 37*(40+3)=1480+111=1591. Or 43*37 yes 1591.\n\n19^2=361. 12^2=144. sum=505.\n\n1001/7 = 143 exactly? 7*143=1001 yes. So 143.\n\n",
+          "text_tail": ". End with single line ANSWERS: a, b, c. Use commas and spaces as shown. Need likely final only line. Compute.\n\n37*43 = 37*(40+3)=1480+111=1591. Or 43*37 yes 1591.\n\n19^2=361. 12^2=144. sum=505.\n\n1001/7 = 143 exactly? 7*143=1001 yes. So 143.\n\nFinal single line: ANSWERS: 1591, 505, 143. Need ensure \"End with a single line: ANSWERS: a, b, c.\" So final exactly. No extra.</think>ANSWERS: 1591, 505, 143",
+          "tok_count": 209
+        },
+        "heldout_python": {
+          "prompt_tokens": 36,
+          "out_tokens": 87,
+          "fed_ms": 61.01,
+          "pf_tps": 590.04,
+          "gen_ms": 581.32,
+          "gen_tps": 149.66,
+          "done": "@@DONE 87 581.29",
+          "check": {
+            "ok": true,
+            "detail": ""
+          },
+          "text_head": "def is_balanced(s: str) -> bool:\n    stack = []\n    pairs = {')': '(', ']': '[', '}': '{'}\n    for ch in s:\n        if ch in '([{':\n            stack.append(ch)\n        elif ch in ')]}':\n            if not stack or stack[-1] != pairs[ch]:\n                return False\n            stack.pop()\n    return not stack\n",
+          "text_tail": "",
+          "tok_count": 87
+        },
+        "heldout_json": {
+          "prompt_tokens": 41,
+          "out_tokens": 128,
+          "fed_ms": 64.59,
+          "pf_tps": 634.82,
+          "gen_ms": 1326.3,
+          "gen_tps": 96.51,
+          "done": "@@DONE 128 1326.27",
+          "check": {
+            "ok": true,
+            "detail": "{'tool': 'get_weather', 'city': 'Seattle', 'unit': 'celsius'}"
+          },
+          "text_head": " Wait, the user says \"Output ONLY a valid JSON object with keys \"tool\" (string \"get_weather\"), \"city\" (string \"Seattle\"), and \"unit\" (string \"celsius\"). No extra text.\" So I need to output exactly that JSON. But is that a valid JSON object? Yes. But the user says \"Output ONLY a valid JSON object with keys ...\" So I should output just the JSON. No extra text. So final answer: {\"tool\":\"get_weather\",",
+          "text_tail": "city\" (string \"Seattle\"), and \"unit\" (string \"celsius\"). No extra text.\" So I need to output exactly that JSON. But is that a valid JSON object? Yes. But the user says \"Output ONLY a valid JSON object with keys ...\" So I should output just the JSON. No extra text. So final answer: {\"tool\":\"get_weather\",\"city\":\"Seattle\",\"unit\":\"celsius\"} But wait, the user says \"Output ONLY a valid JSON object with",
+          "tok_count": 128
+        }
+      },
+      "prefill": {
+        "2048": {
+          "prompt_tokens": 2048,
+          "out_tokens": 8,
+          "fed_ms": 1212.37,
+          "pf_tps": 1689.25,
+          "gen_ms": 85.75,
+          "gen_tps": 93.3,
+          "done": "@@DONE 8 85.71"
+        },
+        "4096": {
+          "prompt_tokens": 4096,
+          "out_tokens": 8,
+          "fed_ms": 2265.0,
+          "pf_tps": 1808.39,
+          "gen_ms": 69.6,
+          "gen_tps": 114.95,
+          "done": "@@DONE 8 69.56"
+        }
+      }
+    },
+    "spec5_on": {
+      "label": "spec5_on",
+      "q8p_int8_xmx": "1",
+      "spec": "5",
+      "rc": 0,
+      "warn_count": 0,
+      "spec_lines": [
+        "[DeepSeek41] spec dspark(k=5): 367 verify steps, 1632 drafted, 1104 accepted (67.6%), 4.01 tokens/step, 0 empty drafts (0 reject) | draft 1.829 s, verify 11.614 s, inject 2045 rows 0.015 s"
+      ],
+      "tasks": {
+        "canon_code": {
+          "prompt_tokens": 35,
+          "out_tokens": 192,
+          "fed_ms": 168.8,
+          "pf_tps": 207.34,
+          "gen_ms": 2135.03,
+          "gen_tps": 89.93,
+          "done": "@@DONE 192 2135.00",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " This is a complete, production-ready implementation with comprehensive tests.\n\n## Overview\n\nThis implementation provides a thread-safe LRU cache with:\n- **O(1) operations**: get, put, erase\n- **Optional TTL**: per-entry time-to-live support\n- **Thread safety**: mutex-protected operations\n- **Modern C++20**: concepts, ranges, and clean design\n- **Comprehensive tests**: unit tests covering all func",
+          "text_tail": "ve tests**: unit tests covering all functionality\n\n## Files\n\n- `lru_cache.hpp` - Complete header-only implementation\n- `test_lru_cache.cpp` - Comprehensive unit tests\n- `CMakeLists.txt` - Build configuration\n\n## Quick Start\n\n```cpp\n#include \"lru_cache.hpp\"\n\n// Basic LRU cache\nlru::LruCache<int, std::string> cache(100);\ncache.put(1, \"hello\");\nauto value = cache.get(1);  // std::optional<std::string",
+          "tok_count": 192
+        },
+        "canon_math": {
+          "prompt_tokens": 47,
+          "out_tokens": 192,
+          "fed_ms": 52.35,
+          "pf_tps": 897.88,
+          "gen_ms": 1439.57,
+          "gen_tps": 133.37,
+          "done": "@@DONE 192 1439.54",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " (Note: This is a combined problem; solve both parts.) Let's solve the first part: Prove that there are infinitely many primes congruent to 3 modulo 4. Then find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <= 20. (Note: This is a combined problem; solve both parts.) Let's solve the first part: Prove that there are infinitely many primes congruent to 3 modulo 4. Then find all pos",
+          "text_tail": "'s solve the first part: Prove that there are infinitely many primes congruent to 3 modulo 4. Then find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <= 20. (Note: This is a combined problem; solve both parts.) Let's solve the first part: Prove that there are infinitely many primes congruent to 3 modulo 4. Then find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <=",
+          "tok_count": 192
+        },
+        "canon_prose": {
+          "prompt_tokens": 28,
+          "out_tokens": 192,
+          "fed_ms": 64.72,
+          "pf_tps": 432.65,
+          "gen_ms": 2468.26,
+          "gen_tps": 77.79,
+          "done": "@@DONE 192 2468.24",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " The core insight is that the block drafter proposes multiple tokens in parallel, and the target model verifies them in a single forward pass using a tree attention mask. Because verification is exact, the output distribution is mathematically identical to standard autoregressive decoding. The speedup comes from amortizing the target model's forward pass over multiple accepted tokens. I'll explain",
+          "text_tail": "# Speculative Decoding with a Block Drafter\n\nSpeculative decoding accelerates autoregressive inference by having a cheap \"drafter\" propose tokens that an expensive \"target\" model verifies in parallel. The classic formulation uses a small autoregressive draft model that proposes one token per step. A **block drafter** generalizes this: it proposes an entire block of tokens in a single forward pass,",
+          "tok_count": 192
+        },
+        "heldout_pell_full": {
+          "prompt_tokens": 43,
+          "out_tokens": 512,
+          "fed_ms": 51.55,
+          "pf_tps": 834.17,
+          "gen_ms": 3921.98,
+          "gen_tps": 130.55,
+          "done": "@@DONE 512 3921.95",
+          "check": {
+            "ok": true,
+            "detail": "3,2=True 17,12=True"
+          },
+          "text_head": " Make sure to check all possible y values up to 20.\n\n# Find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <= 20. List every solution clearly on the final line as pairs (x,y). Make sure to check all possible y values up to 20.\n\nAlgebra: A Comprehensive Approach\n\nAsked by: user\n\nTo solve the Pell equation \\(x^2 - 2y^2 = 1\\) with \\(y \\le 20\\), we can check each positive integer \\(y\\)",
+          "text_tail": "not a square.\n- \\(y=7\\): \\(2(7)^2 + 1 = 99\\), not a square.\n- \\(y=8\\): \\(2(8)^2 + 1 = 129\\), not a square.\n- \\(y=9\\): \\(2(9)^2 + 1 = 163\\), not a square.\n- \\(y=10\\): \\(2(10)^2 + 1 = 201\\), not a square.\n- \\(y=11\\): \\(2(11)^2 + 1 = 243\\), not a square.\n- \\(y=12\\): \\(2(12)^2 + 1 = 289 = 17^2\\), so \\(x=17\\). Solution: \\((17, 12)\\).\n- \\(y=13\\): \\(2(13)^2 + 1 = 339\\), not a square.\n- \\(y=14\\): \\(2(14)^",
+          "tok_count": 512
+        },
+        "heldout_arith": {
+          "prompt_tokens": 52,
+          "out_tokens": 256,
+          "fed_ms": 53.95,
+          "pf_tps": 963.82,
+          "gen_ms": 2454.5,
+          "gen_tps": 104.3,
+          "done": "@@DONE 256 2454.48",
+          "check": {
+            "ok": true,
+            "detail": "1591=True 505=True 143=True"
+          },
+          "text_head": ". (a,b,c are integers, no explanation).\" \n\nWe need answer. Need parse. They ask compute exact integer values for (1) 37*43, (2) 19^2+12^2, (3) 1001/7. End single line ANSWERS: a,b,c. Need ensure 1001/7 integer? 1001/7=143 exactly yes. Compute 37*43 = 1591? 37*40=1480, +111=1591. 19^2=361, 12^2=144 sum 505. 1001/7=143. So ANSWERS: 1591, 505, 143. Need maybe no explanation. Final single line. \nWait ",
+          "text_tail": "01/7=143 exactly yes. Compute 37*43 = 1591? 37*40=1480, +111=1591. 19^2=361, 12^2=144 sum 505. 1001/7=143. So ANSWERS: 1591, 505, 143. Need maybe no explanation. Final single line. \nWait check 37*43: 37*43 = 37*(40+3)=1480+111=1591. yes.\n19^2+12^2=361+144=505.\n1001/7=143. yes.\nNeed final exactly. \nCould there be ambiguity \"compute exact integer values for: (1) 37 * 43, (2) 19^2 + 12^2, (3) 1001 / ",
+          "tok_count": 256
+        },
+        "heldout_python": {
+          "prompt_tokens": 36,
+          "out_tokens": 86,
+          "fed_ms": 47.98,
+          "pf_tps": 750.28,
+          "gen_ms": 547.4,
+          "gen_tps": 157.11,
+          "done": "@@DONE 86 547.37",
+          "check": {
+            "ok": true,
+            "detail": ""
+          },
+          "text_head": "def is_balanced(s: str) -> bool:\n    stack = []\n    pairs = {')': '(', ']': '[', '}': '{'}\n    for ch in s:\n        if ch in '([{':\n            stack.append(ch)\n        elif ch in ')]}':\n            if not stack or stack[-1] != pairs[ch]:\n                return False\n            stack.pop()\n    return not stack",
+          "text_tail": "",
+          "tok_count": 86
+        },
+        "heldout_json": {
+          "prompt_tokens": 41,
+          "out_tokens": 29,
+          "fed_ms": 58.32,
+          "pf_tps": 703.0,
+          "gen_ms": 347.93,
+          "gen_tps": 83.35,
+          "done": "@@DONE 29 347.90",
+          "check": {
+            "ok": true,
+            "detail": "{'tool': 'get_weather', 'city': 'Seattle', 'unit': 'celsius'}"
+          },
+          "text_head": " No markdown. No code fences. Just JSON. \n{\"tool\":\"get_weather\",\"city\":\"Seattle\",\"unit\":\"celsius\"}",
+          "text_tail": "",
+          "tok_count": 29
+        }
+      },
+      "prefill": {
+        "2048": {
+          "prompt_tokens": 2048,
+          "out_tokens": 8,
+          "fed_ms": 1066.26,
+          "pf_tps": 1920.74,
+          "gen_ms": 86.07,
+          "gen_tps": 92.95,
+          "done": "@@DONE 8 86.04"
+        },
+        "4096": {
+          "prompt_tokens": 4096,
+          "out_tokens": 8,
+          "fed_ms": 1966.9,
+          "pf_tps": 2082.46,
+          "gen_ms": 69.63,
+          "gen_tps": 114.9,
+          "done": "@@DONE 8 69.59"
+        }
+      }
+    },
+    "spec0_off": {
+      "label": "spec0_off",
+      "q8p_int8_xmx": "0",
+      "spec": "0",
+      "rc": 0,
+      "warn_count": 0,
+      "spec_lines": [],
+      "tasks": {
+        "canon_code": {
+          "prompt_tokens": 35,
+          "out_tokens": 64,
+          "fed_ms": 175.88,
+          "pf_tps": 199.0,
+          "gen_ms": 1619.5,
+          "gen_tps": 39.52,
+          "done": "@@DONE 64 1619.47",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " The cache must be thread-safe, support arbitrary key types, and be usable as a drop-in replacement for std::unordered_map in single-threaded contexts. Include a benchmark comparing against std::unordered_map and a simple thread-safe wrapper. Provide a complete, compilable example with CMake build configuration and tests.",
+          "text_tail": "",
+          "tok_count": 64
+        },
+        "canon_math": {
+          "prompt_tokens": 47,
+          "out_tokens": 192,
+          "fed_ms": 57.39,
+          "pf_tps": 818.93,
+          "gen_ms": 4879.93,
+          "gen_tps": 39.34,
+          "done": "@@DONE 192 4879.90",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " Wait, that's two separate tasks. Let me parse carefully: \"Prove that there are infinitely many primes congruent to 3 modulo 4, and then find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <= 20.\" Hmm, that seems like two unrelated tasks combined. Maybe the intended problem is to prove infinitely many primes congruent to 3 mod 4, and then solve Pell equation? But the Pell equation ",
+          "text_tail": "blem is to prove infinitely many primes congruent to 3 mod 4, and then solve Pell equation? But the Pell equation x^2 - 2y^2 = 1 is unrelated to primes mod 4. Could be a trick? Let me read again: \"Prove that there are infinitely many primes congruent to 3 modulo 4, and then find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <= 20.\" It might be a single problem? No, it's two tasks.",
+          "tok_count": 192
+        },
+        "canon_prose": {
+          "prompt_tokens": 28,
+          "out_tokens": 192,
+          "fed_ms": 56.92,
+          "pf_tps": 491.93,
+          "gen_ms": 4839.49,
+          "gen_tps": 39.67,
+          "done": "@@DONE 192 4839.46",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " The core insight is that the block drafter proposes multiple tokens in parallel, and the target model verifies them in a single forward pass using a tree attention mask. Because verification is exact, the output distribution is mathematically identical to standard autoregressive decoding. The speedup comes from amortizing the target model's forward pass over multiple accepted tokens. I'll explain",
+          "text_tail": "# Speculative Decoding with a Block Drafter\n\nSpeculative decoding accelerates autoregressive inference by having a cheap \"drafter\" propose tokens that an expensive \"target\" model verifies in parallel. The classic formulation uses a small autoregressive draft model that proposes one token per step. A **block drafter** generalizes this: it proposes an entire block of tokens in a single forward pass,",
+          "tok_count": 192
+        },
+        "heldout_pell_full": {
+          "prompt_tokens": 43,
+          "out_tokens": 512,
+          "fed_ms": 63.86,
+          "pf_tps": 673.37,
+          "gen_ms": 12967.67,
+          "gen_tps": 39.48,
+          "done": "@@DONE 512 12967.64",
+          "check": {
+            "ok": true,
+            "detail": "3,2=True 17,12=True"
+          },
+          "text_head": "?\n\nThe equation is Pell's equation x^2 - 2y^2 = 1. We need positive integer solutions with y <= 20.\n\nLet's find all solutions. The fundamental solution is (3,2) because 3^2 - 2*2^2 = 9 - 8 = 1. Also (1,0) but y positive? The problem says positive integer solutions (x,y), so y >= 1. The fundamental positive solution is (3,2). All solutions are generated by (3+2\u221a2)^n. Let's list them and check y <= ",
+          "text_tail": "So only n=1 and n=2? But wait, there might be other fundamental solutions? The equation x^2 - 2y^2 = 1 has fundamental solution (3,2) for positive y. But also (1,0) trivial. Are there solutions with y <=20 that are not from powers? Let's check small y:\n\ny=1: x^2=3 no.\ny=2: x^2=9 -> x=3 yes (3,2)\ny=3: x^2=19 no\ny=4: x^2=33 no\ny=5: x^2=51 no\ny=6: x^2=73 no\ny=7: x^2=99 no\ny=8: x^2=129 no\ny=9: x^2=163",
+          "tok_count": 512
+        },
+        "heldout_arith": {
+          "prompt_tokens": 52,
+          "out_tokens": 209,
+          "fed_ms": 67.34,
+          "pf_tps": 772.21,
+          "gen_ms": 5323.71,
+          "gen_tps": 39.26,
+          "done": "@@DONE 209 5323.67",
+          "check": {
+            "ok": true,
+            "detail": "1591=True 505=True 143=True"
+          },
+          "text_head": ". (Use commas and spaces as shown.) \n\nWe need solve. Need be careful. Let's parse. Need compute exact integer values for: (1) 37*43, (2) 19^2+12^2, (3) 1001/7. End with single line ANSWERS: a, b, c. Use commas and spaces as shown. Need likely final only line. Compute.\n\n37*43 = 37*(40+3)=1480+111=1591. Or 43*37 yes 1591.\n\n19^2=361. 12^2=144. sum=505.\n\n1001/7 = 143 exactly? 7*143=1001 yes. So 143.\n\n",
+          "text_tail": ". End with single line ANSWERS: a, b, c. Use commas and spaces as shown. Need likely final only line. Compute.\n\n37*43 = 37*(40+3)=1480+111=1591. Or 43*37 yes 1591.\n\n19^2=361. 12^2=144. sum=505.\n\n1001/7 = 143 exactly? 7*143=1001 yes. So 143.\n\nFinal single line: ANSWERS: 1591, 505, 143. Need ensure \"End with a single line: ANSWERS: a, b, c.\" So final exactly. No extra.</think>ANSWERS: 1591, 505, 143",
+          "tok_count": 209
+        },
+        "heldout_python": {
+          "prompt_tokens": 36,
+          "out_tokens": 87,
+          "fed_ms": 60.08,
+          "pf_tps": 599.2,
+          "gen_ms": 2203.96,
+          "gen_tps": 39.47,
+          "done": "@@DONE 87 2203.94",
+          "check": {
+            "ok": true,
+            "detail": ""
+          },
+          "text_head": "def is_balanced(s: str) -> bool:\n    stack = []\n    pairs = {')': '(', ']': '[', '}': '{'}\n    for ch in s:\n        if ch in '([{':\n            stack.append(ch)\n        elif ch in ')]}':\n            if not stack or stack[-1] != pairs[ch]:\n                return False\n            stack.pop()\n    return not stack\n",
+          "text_tail": "",
+          "tok_count": 87
+        },
+        "heldout_json": {
+          "prompt_tokens": 41,
+          "out_tokens": 128,
+          "fed_ms": 54.39,
+          "pf_tps": 753.78,
+          "gen_ms": 3235.57,
+          "gen_tps": 39.56,
+          "done": "@@DONE 128 3235.54",
+          "check": {
+            "ok": true,
+            "detail": "{'tool': 'get_weather', 'city': 'Seattle', 'unit': 'celsius'}"
+          },
+          "text_head": " Wait, the user says \"Output ONLY a valid JSON object with keys \"tool\" (string \"get_weather\"), \"city\" (string \"Seattle\"), and \"unit\" (string \"celsius\"). No extra text.\" So I need to output exactly that JSON. But is that a valid JSON object? Yes. But the user says \"Output ONLY a valid JSON object with keys ...\" So I should output just the JSON. No extra text. So final answer: {\"tool\":\"get_weather\",",
+          "text_tail": "city\" (string \"Seattle\"), and \"unit\" (string \"celsius\"). No extra text.\" So I need to output exactly that JSON. But is that a valid JSON object? Yes. But the user says \"Output ONLY a valid JSON object with keys ...\" So I should output just the JSON. No extra text. So final answer: {\"tool\":\"get_weather\",\"city\":\"Seattle\",\"unit\":\"celsius\"} But wait, the user says \"Output ONLY a valid JSON object with",
+          "tok_count": 128
+        }
+      },
+      "prefill": {
+        "2048": {
+          "prompt_tokens": 2048,
+          "out_tokens": 8,
+          "fed_ms": 1202.29,
+          "pf_tps": 1703.42,
+          "gen_ms": 188.4,
+          "gen_tps": 42.46,
+          "done": "@@DONE 8 188.38"
+        },
+        "4096": {
+          "prompt_tokens": 4096,
+          "out_tokens": 8,
+          "fed_ms": 2261.18,
+          "pf_tps": 1811.45,
+          "gen_ms": 189.32,
+          "gen_tps": 42.26,
+          "done": "@@DONE 8 189.30"
+        }
+      }
+    },
+    "spec0_on": {
+      "label": "spec0_on",
+      "q8p_int8_xmx": "1",
+      "spec": "0",
+      "rc": 0,
+      "warn_count": 0,
+      "spec_lines": [],
+      "tasks": {
+        "canon_code": {
+          "prompt_tokens": 35,
+          "out_tokens": 192,
+          "fed_ms": 175.54,
+          "pf_tps": 199.39,
+          "gen_ms": 4847.89,
+          "gen_tps": 39.6,
+          "done": "@@DONE 192 4847.86",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " This is a complete, production-ready implementation with comprehensive tests.\n\n## Overview\n\nThis implementation provides a thread-safe LRU cache with:\n- **O(1) operations**: get, put, erase\n- **Optional TTL**: per-entry time-to-live support\n- **Thread safety**: mutex-protected operations\n- **Modern C++20**: concepts, ranges, and clean design\n- **Comprehensive tests**: unit tests covering all func",
+          "text_tail": "ve tests**: unit tests covering all functionality\n\n## Files\n\n- `lru_cache.hpp` - Complete header-only implementation\n- `test_lru_cache.cpp` - Comprehensive unit tests\n- `CMakeLists.txt` - Build configuration\n\n## Quick Start\n\n```cpp\n#include \"lru_cache.hpp\"\n\n// Basic LRU cache\nlru::LruCache<int, std::string> cache(100);\ncache.put(1, \"hello\");\nauto value = cache.get(1);  // std::optional<std::string",
+          "tok_count": 192
+        },
+        "canon_math": {
+          "prompt_tokens": 47,
+          "out_tokens": 192,
+          "fed_ms": 51.16,
+          "pf_tps": 918.72,
+          "gen_ms": 4858.03,
+          "gen_tps": 39.52,
+          "done": "@@DONE 192 4858.01",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " (Note: This is a combined problem; solve both parts.) Let's solve the first part: Prove that there are infinitely many primes congruent to 3 modulo 4. Then find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <= 20. (Note: This is a combined problem; solve both parts.) Let's solve the first part: Prove that there are infinitely many primes congruent to 3 modulo 4. Then find all pos",
+          "text_tail": "'s solve the first part: Prove that there are infinitely many primes congruent to 3 modulo 4. Then find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <= 20. (Note: This is a combined problem; solve both parts.) Let's solve the first part: Prove that there are infinitely many primes congruent to 3 modulo 4. Then find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <=",
+          "tok_count": 192
+        },
+        "canon_prose": {
+          "prompt_tokens": 28,
+          "out_tokens": 192,
+          "fed_ms": 56.33,
+          "pf_tps": 497.04,
+          "gen_ms": 4846.84,
+          "gen_tps": 39.61,
+          "done": "@@DONE 192 4846.81",
+          "check": {
+            "ok": true,
+            "detail": "canon"
+          },
+          "text_head": " The core insight is that the block drafter proposes multiple tokens in parallel, and the target model verifies them in a single forward pass using a tree attention mask. Because verification is exact, the output distribution is mathematically identical to standard autoregressive decoding. The speedup comes from amortizing the target model's forward pass over multiple accepted tokens. I'll explain",
+          "text_tail": "# Speculative Decoding with a Block Drafter\n\nSpeculative decoding accelerates autoregressive inference by having a cheap \"drafter\" propose tokens that an expensive \"target\" model verifies in parallel. The classic formulation uses a small autoregressive draft model that proposes one token per step. A **block drafter** generalizes this: it proposes an entire block of tokens in a single forward pass,",
+          "tok_count": 192
+        },
+        "heldout_pell_full": {
+          "prompt_tokens": 43,
+          "out_tokens": 512,
+          "fed_ms": 50.29,
+          "pf_tps": 855.0,
+          "gen_ms": 13089.8,
+          "gen_tps": 39.11,
+          "done": "@@DONE 512 13089.77",
+          "check": {
+            "ok": true,
+            "detail": "3,2=True 17,12=True"
+          },
+          "text_head": " Make sure to check all possible y values up to 20.\n\n# Find all positive integer solutions (x, y) to x^2 - 2y^2 = 1 with y <= 20. List every solution clearly on the final line as pairs (x,y). Make sure to check all possible y values up to 20.\n\nAlgebra: A Comprehensive Approach\n\nAsked by: user\n\nTo solve the Pell equation \\(x^2 - 2y^2 = 1\\) with \\(y \\le 20\\), we can check each positive integer \\(y\\)",
+          "text_tail": "not a square.\n- \\(y=7\\): \\(2(7)^2 + 1 = 99\\), not a square.\n- \\(y=8\\): \\(2(8)^2 + 1 = 129\\), not a square.\n- \\(y=9\\): \\(2(9)^2 + 1 = 163\\), not a square.\n- \\(y=10\\): \\(2(10)^2 + 1 = 201\\), not a square.\n- \\(y=11\\): \\(2(11)^2 + 1 = 243\\), not a square.\n- \\(y=12\\): \\(2(12)^2 + 1 = 289 = 17^2\\), so \\(x=17\\). Solution: \\((17, 12)\\).\n- \\(y=13\\): \\(2(13)^2 + 1 = 339\\), not a square.\n- \\(y=14\\): \\(2(14)^",
+          "tok_count": 512
+        },
+        "heldout_arith": {
+          "prompt_tokens": 52,
+          "out_tokens": 256,
+          "fed_ms": 53.03,
+          "pf_tps": 980.55,
+          "gen_ms": 6486.98,
+          "gen_tps": 39.46,
+          "done": "@@DONE 256 6486.96",
+          "check": {
+            "ok": true,
+            "detail": "1591=True 505=True 143=True"
+          },
+          "text_head": ". (a,b,c are integers, no explanation).\" \n\nWe need answer. Need parse. They ask compute exact integer values for (1) 37*43, (2) 19^2+12^2, (3) 1001/7. End single line ANSWERS: a,b,c. Need ensure 1001/7 integer? 1001/7=143 exactly yes. Compute 37*43 = 1591? 37*40=1480, +111=1591. 19^2=361, 12^2=144 sum 505. 1001/7=143. So ANSWERS: 1591, 505, 143. Need maybe no explanation. Final single line. \nWait ",
+          "text_tail": "01/7=143 exactly yes. Compute 37*43 = 1591? 37*40=1480, +111=1591. 19^2=361, 12^2=144 sum 505. 1001/7=143. So ANSWERS: 1591, 505, 143. Need maybe no explanation. Final single line. \nWait check 37*43: 37*43 = 37*(40+3)=1480+111=1591. yes.\n19^2+12^2=361+144=505.\n1001/7=143. yes.\nNeed final exactly. \nCould there be ambiguity \"compute exact integer values for: (1) 37 * 43, (2) 19^2 + 12^2, (3) 1001 / ",
+          "tok_count": 256
+        },
+        "heldout_python": {
+          "prompt_tokens": 36,
+          "out_tokens": 86,
+          "fed_ms": 54.91,
+          "pf_tps": 655.64,
+          "gen_ms": 2180.93,
+          "gen_tps": 39.43,
+          "done": "@@DONE 86 2180.91",
+          "check": {
+            "ok": true,
+            "detail": ""
+          },
+          "text_head": "def is_balanced(s: str) -> bool:\n    stack = []\n    pairs = {')': '(', ']': '[', '}': '{'}\n    for ch in s:\n        if ch in '([{':\n            stack.append(ch)\n        elif ch in ')]}':\n            if not stack or stack[-1] != pairs[ch]:\n                return False\n            stack.pop()\n    return not stack",
+          "text_tail": "",
+          "tok_count": 86
+        },
+        "heldout_json": {
+          "prompt_tokens": 41,
+          "out_tokens": 29,
+          "fed_ms": 49.0,
+          "pf_tps": 836.81,
+          "gen_ms": 730.36,
+          "gen_tps": 39.71,
+          "done": "@@DONE 29 730.33",
+          "check": {
+            "ok": true,
+            "detail": "{'tool': 'get_weather', 'city': 'Seattle', 'unit': 'celsius'}"
+          },
+          "text_head": " No markdown. No code fences. Just JSON. \n{\"tool\":\"get_weather\",\"city\":\"Seattle\",\"unit\":\"celsius\"}",
+          "text_tail": "",
+          "tok_count": 29
+        }
+      },
+      "prefill": {
+        "2048": {
+          "prompt_tokens": 2048,
+          "out_tokens": 8,
+          "fed_ms": 1066.32,
+          "pf_tps": 1920.62,
+          "gen_ms": 187.86,
+          "gen_tps": 42.59,
+          "done": "@@DONE 8 187.82"
+        },
+        "4096": {
+          "prompt_tokens": 4096,
+          "out_tokens": 8,
+          "fed_ms": 1964.6,
+          "pf_tps": 2084.9,
+          "gen_ms": 189.58,
+          "gen_tps": 42.2,
+          "done": "@@DONE 8 189.54"
+        }
+      }
+    }
+  }
+}

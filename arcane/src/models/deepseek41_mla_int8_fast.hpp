@@ -43,6 +43,11 @@
 // 1.06-1.08x. Lossy, relL2 about 4e-4 on the attention output for |Q| near 1, and about 3e-3 at |Q| = 1e3, where an FP16 step
 // of Q moves a score by a good part of 1. Rounding Q * scale instead has the same speed and is no closer.
 // B70_DSV41_MLA_SINGLE_Q=0 restores the pair of Q; B70_DSV41_MLA_SINGLE_P=0 restores both pairs.
+//
+// Wave-29M: Q_HF = true, on top of the single Q, reads rotated queries that wq_b already stored as FP16 (half of the bytes, equal
+// bits), and out_sx = nullptr leaves out the block sums, which only a Q5_K wo_a reads. A kernel of the FP32 queries can not read
+// such rows, so with q_hf set the launchers below throw where they would otherwise decline or pick another kernel.
+// The MLA alone is 1.13-1.14x at 256 .. 512 rows and 1.03-1.05x at 17 .. 32. B70_DSV41_MLA_Q_HF=0 restores FP32 queries and the sums.
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "xe2_dsv41_wide_attn.hpp"
 #include "deepseek41_q8p_int8_fast.hpp"
@@ -57,6 +62,7 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <utility>
 
@@ -129,16 +135,19 @@ struct RaggedPrefillKernel {
 //
 // SLM (all 128 KiB): K[2], V[2], scores[head][8 dim slices][2][16]. Thread h is the only reader of the scores of head h,
 // so it writes P, alpha, then 1 / l and one inverse-RoPE pair over slices 0..3 of them without another barrier.
-// SPLIT_P, SPLIT_Q: P or Q as an FP16 pair (hi + lo); see Wave-29E and Wave-29G above.
-template <bool SPLIT_P, bool SPLIT_Q = true>
+// SPLIT_P, SPLIT_Q: P or Q as an FP16 pair (hi + lo); see Wave-29E and Wave-29G above. Q_HF, SX: Wave-29M.
+template <bool SPLIT_P, bool SPLIT_Q = true, bool Q_HF = false, bool SX = true>
 struct RaggedH64Kernel {
+    static_assert(!(SPLIT_Q && Q_HF) && (SX || !SPLIT_Q));
+    using QT = std::conditional_t<Q_HF, sycl::half, float>;
     static constexpr int PW = SPLIT_P ? 32 : 16;   // halves of P per tile
     static constexpr int TH = 64, DS = 8, BK = 16, NT = 2, LT = TH / NT, RD = 8;
     static constexpr uint32_t TILE = 16384u, V_OFF = NT * TILE, S_OFF = 2 * V_OFF, CELL = NT * 64u, HEAD = DS * CELL;
     static constexpr uint32_t SLM = S_OFF + TH * HEAD;
     static_assert(at::kHeads == TH && at::kHeadDim == 512 && LT * RD * 2 == at::kHeadDim && SLM == 131072u);
     static_assert(at::kHeadDim * 2 == 4 * 256 && at::kCompRowHalfs * 2 == 5 * 256);   // row units of 256 bytes
-    const float *q_rot, *sinks;
+    const QT* q_rot;
+    const float* sinks;
     const sycl::half *win, *comp;
     const int32_t* topk;
     int pos0, prev, ratio, selected;
@@ -164,6 +173,19 @@ struct RaggedH64Kernel {
         const int block = int(it.get_group(0)), tid = int(it.get_local_id(1)), m1 = block_begin(M, blocks, block + 1);
         #pragma unroll 1
         for (int m = block_begin(M, blocks, block); m < m1; ++m) run_query(m, tid);
+    }
+
+    // Eight FP16 query rows [head][512] from head h0 on, dims ds * 64 .. + 63, as four DPAS operands.
+    static ESIMD_INLINE void load_q_hf(const sycl::half* q_m, int h0, int ds,
+                                       at::es::simd<sycl::half, 128> (&q)[4]) SYCL_ESIMD_FUNCTION {
+        namespace es = at::es;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            es::simd<sycl::half, 64> v = es::block_load<sycl::half, 64>(q_m + size_t(h0 + r) * at::kHeadDim + ds * 64,
+                                                                        es::properties{es::alignment<64>});
+            #pragma unroll
+            for (int dt = 0; dt < 4; ++dt) q[dt].template select<16, 1>(r * 16) = v.template select<16, 1>(dt * 16);
+        }
     }
 
     // First step at or after t with a visible key; tiles if there is none. Uniform across the work-group.
@@ -230,17 +252,19 @@ struct RaggedH64Kernel {
         const int len = (pos + 1 < at::kSwa) ? (pos + 1) : at::kSwa;
         const hf* raw = win + size_t(prev + m + 1 - len) * at::kHeadDim;
         const int32_t* ids_m = selected ? topk + size_t(m) * selected : nullptr;
-        const float* q_m = q_rot + size_t(m) * at::kHeads * at::kHeadDim;
+        const QT* q_m = q_rot + size_t(m) * at::kHeads * at::kHeadDim;
 
         es::simd<hf, 128> q_hi[4], q_lo[SPLIT_Q ? 4 : 1];
         es::simd<float, 128> acc[4];
+        if constexpr (Q_HF) load_q_hf(q_m, h0, ds, q_hi);
         #pragma unroll
         for (int dt = 0; dt < 4; ++dt) {
             acc[dt] = 0.0f;
+            if constexpr (Q_HF) continue;
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const es::simd<float, 16> qf =
-                    es::block_load<float, 16>(q_m + size_t(h0 + r) * at::kHeadDim + ds * 64 + dt * 16, a4);
+                    es::block_load<float, 16>(reinterpret_cast<const float*>(q_m) + size_t(h0 + r) * at::kHeadDim + ds * 64 + dt * 16, a4);
                 const es::simd<hf, 16> qh(qf);
                 q_hi[dt].template select<16, 1>(r * 16) = qh;
                 if constexpr (SPLIT_Q) q_lo[dt].template select<16, 1>(r * 16) = es::simd<hf, 16>(qf - es::simd<float, 16>(qh));
@@ -388,12 +412,18 @@ struct RaggedH64Kernel {
                 v.template select<32, 2>(0) = x * c - y * sn;
                 v.template select<32, 2>(1) = x * sn + y * c;
             }
-            sums.template select<2, 1>(2 * r) = dd::pack_hf_sum64(
-                out_hf + (size_t(m) * at::kHeads + h0 + r) * at::kHeadDim + ds * 64, v);
+            hf* const dst = out_hf + (size_t(m) * at::kHeads + h0 + r) * at::kHeadDim + ds * 64;
+            if constexpr (SX) sums.template select<2, 1>(2 * r) = dd::pack_hf_sum64(dst, v);
+            else {   // the rounding of pack_hf_sum64
+                const es::simd<float, 64> x = es::min<float>(es::max<float>(v, -65504.0f), 65504.0f);
+                es::block_store<hf, 64>(dst, es::simd<hf, 64>(x), es::properties{es::alignment<64>});
+            }
         }
-        const es::simd<uint32_t, 16> i(0u, 1u);
-        es::scatter<float, 16>(out_sx + (size_t(m) * at::kHeads + h0) * 16 + ds * 2,
-                               es::simd<uint32_t, 16>((i >> 1) * 64u + (i & 1u) * 4u), sums);
+        if constexpr (SX) {
+            const es::simd<uint32_t, 16> i(0u, 1u);
+            es::scatter<float, 16>(out_sx + (size_t(m) * at::kHeads + h0) * 16 + ds * 2,
+                                   es::simd<uint32_t, 16>((i >> 1) * 64u + (i & 1u) * 4u), sums);
+        }
     }
 };
 
@@ -618,31 +648,47 @@ struct WoaInt8Query {
 
 // Whole call like attend_and_update_window_qtile: stage the window, attend, update the ring. Any M >= 17; false below.
 // blocks is for benchmarks: 0 picks blocks_for(M), otherwise every block must get 1 .. 16 rows. single_q needs single_p.
+// q_hf (Wave-29M): FP16 queries [M, 32768] in place of q_rot, which is null then; the call runs RaggedH64Kernel<false, false, true>
+// or throws. out_sx may be null, also with q_rot, when the wo_a behind it reads no block sums; the same rule holds.
+inline bool q_hf_ragged_ok(const sycl::queue& q, const sycl::half* q_hf, int M, bool h64, bool single_p, bool single_q) {
+    return dsv41_q8p_int8::al64(q_hf) && M >= 256 && h64 && single_p && single_q && use_h64(M, 0) && q.is_in_order() &&
+           q.get_device().get_info<sycl::info::device::local_mem_size>() >= RaggedH64Kernel<true>::SLM;
+}
 inline bool try_attend_and_update_window(
     sycl::queue& q, at::RawWindowCache& raw_cache, const float* q_rot, const float* kv_rot, const float* sinks,
     const sycl::half* comp_rows, const int32_t* topk_sorted, int k_sel, int pos0, int M, int ratio,
     sycl::half* scratch_win, sycl::half* out_hf, float* out_sx, int blocks = 0, bool h64 = true, bool single_p = false,
-    bool single_q = false) {
+    bool single_q = false, const sycl::half* q_hf = nullptr) {
     using namespace at::qtile_detail;
+    const bool strict = q_hf || !out_sx;
+    if (strict) {
+        at::detail::require(!q_hf || !q_rot, "DSV41 MLA fast takes FP32 or FP16 queries, not both");
+        at::detail::require(q_hf_ragged_ok(q, q_hf ? q_hf : reinterpret_cast<const sycl::half*>(q_rot), M, h64, single_p, single_q),
+                            "DSV41 MLA fast can not run FP16 queries or skip the block sums here");
+    }
     if (M < kMinRows) return false;
     if (!blocks) blocks = blocks_for(M);
     at::detail::require(blocks >= 1 && blocks <= M && (int64_t(M) + blocks - 1) / blocks <= kMaxQm,
                         "DSV41 MLA fast invalid block count");
     const int selected = ratio ? k_sel : 0;
     const auto mis64 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 64 != 0; };
-    if (mis64(q_rot) || (selected && mis64(topk_sorted)) || mis64(out_hf) || mis64(out_sx)) return false;
+    const void* const queries = q_hf ? static_cast<const void*>(q_hf) : q_rot;
+    if (mis64(queries) || (selected && mis64(topk_sorted)) || mis64(out_hf) || mis64(out_sx)) {
+        at::detail::require(!strict, "DSV41 MLA fast misaligned buffer");
+        return false;
+    }
     auto* ring = raw_cache.ring_f16;
     // M = 256 stands in for the row count, whose range is checked here; everything else is the qtile contract.
     if (const char* why = pos0 > INT32_MAX - M ? "DSV41 MLA fast invalid token range"
-            : qtile_invalid_reason(256, 8, std::min(pos0, INT32_MAX - 256), ratio, k_sel, q.is_in_order(), q_rot, kv_rot,
+            : qtile_invalid_reason(256, 8, std::min(pos0, INT32_MAX - 256), ratio, k_sel, q.is_in_order(), queries, kv_rot,
                                    sinks, selected ? comp_rows : nullptr, selected ? topk_sorted : nullptr, ring,
-                                   scratch_win, out_hf, out_sx))
+                                   scratch_win, out_hf, out_sx ? static_cast<const void*>(out_sx) : out_hf))
         throw std::invalid_argument(why);
     const int n_comp = selected ? at::detail::end_pos(pos0, M) / ratio : 0;
     const size_t n = size_t(M) * at::kHeads * at::kHeadDim;
     at::detail::check_buffers({{ring, at::kSwa * at::kHeadDim}, {scratch_win, (size_t(M) + at::kSwa) * at::kHeadDim},
-                               {out_hf, n}, {out_sx, n / 32}},
-                              {{q_rot, n}, {kv_rot, size_t(M) * at::kHeadDim}, {sinks, at::kHeads},
+                               {out_hf, n}, {out_sx, out_sx ? n / 32 : 0}},
+                              {{q_rot, q_hf ? 0 : n}, {q_hf, q_hf ? n : 0}, {kv_rot, size_t(M) * at::kHeadDim}, {sinks, at::kHeads},
                                {comp_rows, size_t(n_comp) * at::kCompRowHalfs}, {topk_sorted, size_t(M) * selected}});
     const int prev = std::min(pos0, at::kSwa - 1), retained = std::min(M, at::kSwa);
     const auto rows = [&](int n_rows, const auto& kernel) {
@@ -653,7 +699,17 @@ inline bool try_attend_and_update_window(
     const auto rope = at::detail::resolve_rope(ratio);
     const auto* comp = selected ? comp_rows : nullptr;
     const auto* topk = selected ? topk_sorted : nullptr;
-    if (h64 && use_h64(M, selected) &&
+    if (strict) {
+        const auto go = [&]<bool Q_HF, bool SX>(const auto* qp) {
+            using K = RaggedH64Kernel<false, false, Q_HF, SX>;
+            q.parallel_for(sycl::nd_range<2>{{size_t(blocks), K::TH}, {1, K::TH}},
+                           K{qp, sinks, scratch_win, comp, topk, pos0, prev, ratio, selected, scale, rope, out_hf, out_sx,
+                             M, blocks});
+        };
+        if (!q_hf) go.template operator()<false, false>(q_rot);
+        else if (out_sx) go.template operator()<true, true>(q_hf);
+        else go.template operator()<true, false>(q_hf);
+    } else if (h64 && use_h64(M, selected) &&
         q.get_device().get_info<sycl::info::device::local_mem_size>() >= RaggedH64Kernel<true>::SLM) {
         const auto go = [&]<bool SPLIT_P, bool SPLIT_Q>() {
             using K = RaggedH64Kernel<SPLIT_P, SPLIT_Q>;
@@ -1110,8 +1166,10 @@ struct WideDirectKernel {
 // Wave-28U: WideDirectKernel<true> with the 64 heads of a slot in one 64-thread work-group and two 16-key tiles per step, the
 // step and the SLM layout of RaggedH64Kernel. The rows come from the ring and from kv as in DirectTiles. The prefetch of the
 // next step is worth 4-6%. Equal bits. FUSE_RING: the row of pos goes to the ring too, so no two slots may share a ring.
-template <bool FUSE_RING, bool SPLIT_P, bool SPLIT_Q = true>
+// Q_HF: Wave-29M.
+template <bool FUSE_RING, bool SPLIT_P, bool SPLIT_Q = true, bool Q_HF = false>
 struct WideDirectH64Kernel {
+    static_assert(!(SPLIT_Q && Q_HF));
     using H = RaggedH64Kernel<SPLIT_P, SPLIT_Q>;
     static constexpr int PW = H::PW;
     using Step = typename H::Step;
@@ -1119,7 +1177,7 @@ struct WideDirectH64Kernel {
     static constexpr int BK = H::BK, NT = H::NT, LT = H::LT, RD = H::RD, DS = H::DS;
     static_assert((at::kSwa & (at::kSwa - 1)) == 0);
     WoaInt8Query a;
-    WideWholeKernel k;
+    WideWholeKernel k;   // Q_HF: k.queries holds the address of FP16 rows
     const float* kv;
     WideRings rings;
 
@@ -1243,19 +1301,25 @@ struct WideDirectH64Kernel {
         c.n_raw = (c.len + BK - 1) / BK;
         c.tiles = c.n_raw + (c.sel + BK - 1) / BK;
 
-        const float* q_m = k.queries + size_t(m) * at::wide_detail::width;
         es::simd<hf, 128> q_hi[4], q_lo[SPLIT_Q ? 4 : 1];
         es::simd<float, 128> acc[4];
-        #pragma unroll
-        for (int dt = 0; dt < 4; ++dt) {
-            acc[dt] = 0.0f;
+        if constexpr (Q_HF) {
+            H::load_q_hf(reinterpret_cast<const hf*>(k.queries) + size_t(m) * at::wide_detail::width, h0, ds, q_hi);
             #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const es::simd<float, 16> qf =
-                    es::block_load<float, 16>(q_m + size_t(h0 + r) * at::kHeadDim + ds * 64 + dt * 16, a4);
-                const es::simd<hf, 16> qh(qf);
-                q_hi[dt].template select<16, 1>(r * 16) = qh;
-                if constexpr (SPLIT_Q) q_lo[dt].template select<16, 1>(r * 16) = es::simd<hf, 16>(qf - es::simd<float, 16>(qh));
+            for (int dt = 0; dt < 4; ++dt) acc[dt] = 0.0f;
+        } else {
+            const float* q_m = k.queries + size_t(m) * at::wide_detail::width;
+            #pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                acc[dt] = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const es::simd<float, 16> qf =
+                        es::block_load<float, 16>(q_m + size_t(h0 + r) * at::kHeadDim + ds * 64 + dt * 16, a4);
+                    const es::simd<hf, 16> qh(qf);
+                    q_hi[dt].template select<16, 1>(r * 16) = qh;
+                    if constexpr (SPLIT_Q) q_lo[dt].template select<16, 1>(r * 16) = es::simd<hf, 16>(qf - es::simd<float, 16>(qh));
+                }
             }
         }
         const float sink = k.sinks[tid];
@@ -1473,15 +1537,69 @@ inline bool rings_disjoint(const WideRings& r, int M) {
     return true;
 }
 
-// attend_and_update_window_dpas_wide(H32_SPLIT_SLM, fused pack, no split-K) in one attention launch.
+// Wave-29M: try_attend_wide with FP16 queries q_hf will run WideDirectH64Kernel<true, false, false, true>. Reads only the rings,
+// positions and compressed rows of the slots, not k_sel, so it can be asked before the top-k of the block is known.
+inline bool q_hf_wide_ok(const sycl::queue& q, const at::WideAttnSlots& slots, const sycl::half* q_hf, const float* kv,
+                         int M, int ratio, bool direct, bool h64, bool fuse_ring, bool single_p, bool single_q) {
+    if (!dsv41_q8p_int8::al64(q_hf) || !kv || !q.is_in_order() || !use_wide_h64(M) || ratio < 0 || ratio > 2 || !direct || !h64 ||
+        !fuse_ring || !single_p || !single_q ||
+        q.get_device().get_info<sycl::info::device::local_mem_size>() < RaggedH64Kernel<true>::SLM)
+        return false;
+    uintptr_t lo = UINTPTR_MAX, hi = 0;
+    for (int m = 0; m < M; ++m) {
+        if (!slots.ring_f16[m] || slots.pos[m] < 0 || slots.pos[m] >= (1 << 21)) return false;
+        if (const auto p = reinterpret_cast<uintptr_t>(slots.comp_rows_f16[m]); ratio && p) {
+            if (p % 64) return false;
+            lo = std::min(lo, p);
+            hi = std::max(hi, p);
+        }
+    }
+    WideRings r{};
+    return !(hi > lo && (hi - lo) / 64 > UINT32_MAX) && find_rings(slots, M, kv, r) && rings_disjoint(r, M);
+}
+// wide_detail::check_wide_batch, whose query span is FP32, for FP16 queries.
+inline void check_wide_q_hf(const at::WideAttnSlots& slots, const sycl::half* q_hf, const float* kv, const float* sinks,
+                            const int32_t* topk, int M, int ratio, sycl::half* scratch, sycl::half* hf, float* sx) {
+    namespace w = at::wide_detail;
+    const size_t n = size_t(M) * w::width;
+    w::Buffers b;
+    b.add({scratch, size_t(M) * w::window}, true, 4);
+    b.add({hf, n}, true, 64);
+    b.add({sx, n / 32}, true, 64);
+    b.add({q_hf, n}, false, 64);
+    b.add({kv, size_t(M) * at::kHeadDim}, false);
+    b.add({sinks, size_t(at::kHeads)}, false);
+    int extent = 0;
+    for (int m = 0; m < M; ++m) {
+        const int pos = slots.pos[m], sel = slots.k_sel[m], nc = slots.n_comp[m];
+        w::check_count(pos, nc, ratio);
+        at::detail::require(slots.prev[m] == std::min(pos, at::kSwa - 1) && sel >= 0 && sel <= std::min(nc, at::kTopK),
+                            "Invalid wide window or selection length");
+        b.add({slots.ring_f16[m], w::window}, true, 4);
+        if (sel) {
+            b.add({slots.comp_rows_f16[m], size_t(nc) * at::kCompRowHalfs}, false, 4);
+            extent = m * at::kTopK + sel;
+        }
+    }
+    b.add({topk, size_t(extent)}, false);
+}
+
+// attend_and_update_window_dpas_wide(H32_SPLIT_SLM, fused pack, no split-K) in one attention launch. With q_hf, queries is null
+// and the call runs the FP16-query kernel or throws.
 inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                             const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
                             sycl::half* out_hf, float* out_sx, int min_m = kWideWholeMinM, bool woa_int8 = false,
                             bool direct = false, bool h64 = false, bool fuse_ring = false, bool single_p = false,
-                            bool single_q = false) {
+                            bool single_q = false, const sycl::half* q_hf = nullptr) {
     namespace w = at::wide_detail;
+    if (q_hf)   // covers every return of false below
+        at::detail::require(!queries && out_hf && woa_int8 && M >= min_m &&
+                                q_hf_wide_ok(q, slots, q_hf, kv, M, ratio, direct, h64, fuse_ring, single_p, single_q) &&
+                                std::all_of(slots.k_sel, slots.k_sel + M, [](int k) { return k >= 0; }),
+                            "DSV41 wide MLA can not run FP16 queries here");
     if (M < min_m || !out_hf) return false;
     w::check_shape(q, M, ratio);
+    if (q_hf) check_wide_q_hf(slots, q_hf, kv, sinks, topk, M, ratio, scratch, out_hf, out_sx);
     uintptr_t lo = UINTPTR_MAX, hi = 0;
     for (int m = 0; m < M; ++m) {
         if (slots.pos[m] < 0 || slots.pos[m] >= (1 << 21) || slots.k_sel[m] < 0) return false;
@@ -1493,9 +1611,9 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
         }
     }
     if (hi > lo && (hi - lo) / 64 > UINT32_MAX) return false;
-    w::check_wide_batch(slots, queries, kv, sinks, topk, M, ratio, scratch, nullptr, out_hf, out_sx, nullptr, 0);
-    WideWholeKernel k{queries, sinks, topk, scratch, out_hf, out_sx, ratio, 1.0f / std::sqrt(float(at::kHeadDim)),
-                      at::detail::resolve_rope(ratio), hi ? lo : 0};
+    if (!q_hf) w::check_wide_batch(slots, queries, kv, sinks, topk, M, ratio, scratch, nullptr, out_hf, out_sx, nullptr, 0);
+    WideWholeKernel k{q_hf ? reinterpret_cast<const float*>(q_hf) : queries, sinks, topk, scratch, out_hf, out_sx, ratio,
+                      1.0f / std::sqrt(float(at::kHeadDim)), at::detail::resolve_rope(ratio), hi ? lo : 0};
     for (int m = 0; m < M; ++m) {
         if (slots.k_sel[m]) k.comp_off[m] = uint32_t((reinterpret_cast<uintptr_t>(slots.comp_rows_f16[m]) - lo) / 64);
         k.pos_sel[m] = uint32_t(slots.pos[m]) << 10 | uint32_t(slots.k_sel[m]);
@@ -1507,6 +1625,12 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
         return WoaInt8Query{sinks, k.scale, k.rope, ratio, M, int(dsv41_q8p_int8::pad32(M)), y.x, y.scale};
     };
     WideRings rings{};
+    if (q_hf) {
+        constexpr size_t TH = RaggedH64Kernel<true>::TH;
+        at::detail::require(find_rings(slots, M, kv, rings) && rings_disjoint(rings, M), "DSV41 wide MLA invalid rings");
+        q.parallel_for(sycl::nd_range<1>{size_t(M) * TH, TH}, WideDirectH64Kernel<true, false, false, true>{make_woa(), k, kv, rings});
+        return true;
+    }
     if (direct && find_rings(slots, M, kv, rings)) {
         // The attention reads the rings and nothing writes them until it is done (in-order queue).
         const auto go = [&]<bool FETCH>() {
@@ -1558,13 +1682,15 @@ inline bool try_attend_wide(sycl::queue& q, const at::WideAttnSlots& slots, cons
 inline bool try_attend_wide_woa_int8(sycl::queue& q, const at::WideAttnSlots& slots, const float* queries, const float* kv,
                                      const float* sinks, const int32_t* topk, int M, int ratio, sycl::half* scratch,
                                      float* attn, bool direct = false, bool h64 = false, bool fuse_ring = false,
-                                     bool single_p = false, bool single_q = false) {
-    if (M < kMinRows || M > (1 << 20) || !dsv41_q8p_int8::al64(attn)) return false;
-    if (size_t(M) * (at::kHeads * at::kHeadDim) * sizeof(float) > UINTPTR_MAX - reinterpret_cast<uintptr_t>(attn))
+                                     bool single_p = false, bool single_q = false, const sycl::half* q_hf = nullptr) {
+    if (M < kMinRows || M > (1 << 20) || !dsv41_q8p_int8::al64(attn) ||
+        size_t(M) * (at::kHeads * at::kHeadDim) * sizeof(float) > UINTPTR_MAX - reinterpret_cast<uintptr_t>(attn)) {
+        at::detail::require(!q_hf, "DSV41 wide MLA can not run FP16 queries here");
         return false;
+    }
     return try_attend_wide(q, slots, queries, kv, sinks, topk, M, ratio, scratch, reinterpret_cast<sycl::half*>(attn),
                            attn + size_t(M) * (at::kHeads * at::kHeadDim / 2), kMinRows, true, direct, h64, fuse_ring, single_p,
-                           single_q);
+                           single_q, q_hf);
 }
 
 } // namespace b70::dsv41_mla_fast

@@ -1599,6 +1599,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool mla_single_p_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_MLA_SINGLE_P");
     // Wave-29G: single FP16 Q in the same kernels, only on top of mla_single_p_; Balanced/Speed only, HostCacheKey bit 21.
     bool mla_single_q_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_MLA_SINGLE_Q");
+    // Wave-29M: INT8 wq_b + RoPE hands FP16 queries to those kernels, and the prefill one skips block sums nobody reads; equal bits.
+    bool mla_q_hf_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_MLA_Q_HF");
+    bool mla_local_mem_128k_ = false;
     // Wave-29B: other K splits of the 17..32-row Q8_0_P kernels. False while the header keeps none.
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
     bool q8p_wk_v2_ = dsv41_q8p_int8::kWkV2 && env_flag("B70_DSV41_Q8P_WK_V2", true);
@@ -4255,6 +4258,11 @@ class DeepSeek41Graph final : public ModelGraph {
                 readback_host_[r] = {pinned, DenseBufferFree{&q}};
             }
         }
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        mla_local_mem_128k_ = !devs.empty();
+        for (const auto& d : devs)
+            mla_local_mem_128k_ = mla_local_mem_128k_ && d.q.get_device().get_info<sycl::info::device::local_mem_size>() >= 131072;
+#endif
         sample_histories_.resize(1);
         if (!set_quality_mode(int(initial_mode.value_or(QualityMode::Lossless)), -1, -1.0f))
             throw std::invalid_argument("DeepSeek41: unsupported initial quality mode");
@@ -4288,7 +4296,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "woa_fuse=%d dense_v2=%d moe_v3=%d moe_v4=%d woab_v2=%d route_topk_fast=%d mla_wide_h64=%d engram_raw_mxfp8=%d topk_wide32=%d rope_cs_reuse=%d "
                      "topk_dpas_batch=%d qa_norm_i8_fuse=%d topk_merge_wide=%d ep_place_auto=%d ep_preexport_i8=%d q6k5k_unit_stage=%d "
                      "commit_wide_fast=%d hc_qkv_i8_fuse=%d mirror_wide_fast=%d q8p_wk_v2=%d mla_fuse_ring=%d "
-                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d "
+                     "commit_kv_dpas_fast=%d hc_entry_fast=%d team_pipe_fast=%d mla_single_p=%d router_topk_fuse=%d tok_rows_300=%d slotmap192=%d mla_single_q=%d moe_v5=%d tok_rows_512=%d dual_sh_fuse=%d mla_q_hf=%d "
                      "ep_pf_par=%d ep_early_sh=%d ep_pinned_meta=%d ep_skip_ow=%d ep_pf_par_min=%d ep_early_sh_max=%d\n",
                      now_s() - t_load, n_ranks_, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      (ep_comm ? int(ep_comm->overlap_enabled()) : 0), (ep_comm ? int(ep_comm->preexport_half_enabled()) : 0),
@@ -4373,6 +4381,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(moe_v5_effective()),
                      int(tok_rows_512_effective()),
                      int(dual_sh_fuse_effective()),
+                     int(mla_q_hf_effective()),
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()),
                      int(ep_early_shexp_ && balanced_mode_ && ep_early_shexp_max_m_ >= 17 && all_pinned_meta &&
                          ep_fp16_pull_ && preupload_moe_meta_ && router_overlap_ && pinned_readback_ &&
@@ -4382,7 +4391,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
                      ep_early_shexp_max_m_);
 #else
-                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0, 0,
+                     0, 0, 0, 0, int(ep_comm && ep_comm->slotmap192_enabled()), 0, 0, 0, 0, 0,
                      int(ep_comm && ep_comm->prefill_parallel_dispatch_enabled()), 0, int(all_pinned_meta),
                      int(ep_comm && ep_comm->skip_owner_wait_enabled()),
                      (ep_comm ? ep_comm->prefill_parallel_min_m() : 0),
@@ -4749,6 +4758,65 @@ private:
         return mla_single_p_effective() && mla_single_q_;
 #endif
     }
+    // Wave-29M: also the startup banner. Always false in Lossless (use_mla_fast needs balanced_mode_).
+    bool mla_q_hf_effective() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        return false;
+#else
+        return mla_q_hf_ && mla_single_q_effective() && use_mla_fast() && !verify_mode_on() &&
+               (use_q8p_int8(256) || use_q6k5k_int8(256)) &&
+               (mla_ragged_h64_ || (wide_attn_batch_ && mla_direct_ && mla_wide_h64_ && mla_fuse_ring_)) &&
+               mla_local_mem_128k_;
+#endif
+    }
+    // The prefill MLA of b on M rows is RaggedH64Kernel<false, false>, whatever its queries are: it may get FP16 queries or no
+    // out_sx. mla_packed: pick_mla_packed() of attention(). The launcher throws where this is wrong.
+    bool can_mla_ragged_strict(const sycl::queue& q, const Block& b, const Rank& rk, int M, bool mla_packed) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M; (void)mla_packed;
+        return false;
+#else
+        return mla_packed && mla_q_hf_effective() && !wide_step_active_ && !verify_tree_active_ && verify_rows_ == 0 &&
+               M <= max_chunk && dsv41_q8p_int8::al64(rk.attn) &&
+               (!b.ratio || dsv41_q8p_int8::al64(topk_rows[size_t(b.topk_src)])) &&
+               dsv41_mla_fast::q_hf_ragged_ok(q, reinterpret_cast<const sycl::half*>(rk.q), M, mla_ragged_h64_, mla_single_p_,
+                                              mla_single_q_);
+#endif
+    }
+    // wq_b may leave FP16 rows in the front half of rk.q: an INT8 wq_b that can write them, and an MLA that can only be one of the
+    // two kernels that read them. Asked before wq_b runs; attention() throws if the MLA then takes another path.
+    bool can_mla_q_hf(const sycl::queue& q, const Block& b, const Rank& rk, int M, bool mla_packed) const {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)q; (void)b; (void)rk; (void)M; (void)mla_packed;
+        return false;
+#else
+        using namespace dsv41_graph_detail;
+        if (!mla_q_hf_effective() || verify_tree_active_ || verify_rows_ != 0) return false;
+        const bool q8 = b.wq_b.type == GGML_Q8_0_P && b.wq_b.N == kQDim && b.wq_b.K == kQLora && use_q8p_int8(M) &&
+                        dsv41_q8p_int8::wqb_hf_wins(M);
+        const bool q6 = xmx_kquant(b.wq_b, GGML_Q6_K, kQDim, kQLora) && use_q6k5k_int8(M) && dsv41_q6k5k_int8::wqb_hf_wins(M);
+        if (!q8 && !q6) return false;
+        if (!wide_step_active_) return can_mla_ragged_strict(q, b, rk, M, mla_packed);
+        return wide_attn_batch_ && M <= kWide && can_fuse_woa_int8(q, b, rk, M) &&
+               dsv41_mla_fast::q_hf_wide_ok(q, wide_attn_slots(b, M), reinterpret_cast<const sycl::half*>(rk.q), rk.kv, M,
+                                            b.ratio, mla_direct_, mla_wide_h64_, mla_fuse_ring_, mla_single_p_, mla_single_q_);
+#endif
+    }
+    // The MLA arguments of the M rows of a wide step. k_sel is final only after the top-k of b's source block.
+    dsv41_attn::WideAttnSlots wide_attn_slots(const Block& b, int M) const {
+        using namespace dsv41_graph_detail;
+        dsv41_attn::WideAttnSlots slots{};
+        for (int m = 0; m < M; ++m) {
+            const int s = wide_row_slots_[m], p = wide_row_pos_[m];
+            slots.ring_f16[m] = slot_windows_[s][b.il].ring_f16;
+            slots.comp_rows_f16[m] = b.ratio ? comp_rows_for_slot(b, s) : nullptr;
+            slots.pos[m] = p;
+            slots.prev[m] = std::min(p, kSwa - 1);
+            slots.k_sel[m] = b.ratio ? wide_k_sel_[b.topk_src][m] : 0;
+            slots.n_comp[m] = b.ratio ? (p + 1) / b.ratio : 0;
+        }
+        return slots;
+    }
     // Wave-28H: rk.streams / rk.cur keep their bits; the next pre / post / comb move by rounding (relL2 about 2e-7).
     // The partial dots go to rk.q, whose last reader is the attention sublayer. False: nothing was submitted.
     bool try_hc_fast(sycl::queue& q, Rank& rk, int M, const float* f, const float* post, const float* comb,
@@ -4956,22 +5024,27 @@ private:
         return cs;
     }
     // qr_hf [M, kQLora] with at least twice its size behind it; cs is the filled RoPE table.
-    bool try_wqb_rope_int8(sycl::queue& q, const Block& b, Rank& rk, sycl::half* qr_hf, const float* cs, int M) const {
+    // q_hf (Wave-29M, can_mla_q_hf): FP16 rows at the front of rk.q instead of FP32.
+    bool try_wqb_rope_int8(sycl::queue& q, const Block& b, Rank& rk, sycl::half* qr_hf, const float* cs, int M, bool q_hf) const {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
-        (void)q; (void)b; (void)rk; (void)qr_hf; (void)cs; (void)M;
+        (void)q; (void)b; (void)rk; (void)qr_hf; (void)cs; (void)M; (void)q_hf;
         return false;
 #else
         using namespace dsv41_graph_detail;
+        auto* const scratch = qr_hf + size_t(M) * kQLora;
         return use_q8p_int8(M) && b.wq_b.N == kQDim && b.wq_b.K == kQLora &&
-               dsv41_q8p_int8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, qr_hf + size_t(M) * kQLora, rk.q, cs, M);
+               (q_hf ? dsv41_q8p_int8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, scratch, reinterpret_cast<sycl::half*>(rk.q), cs, M)
+                     : dsv41_q8p_int8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, scratch, rk.q, cs, M));
 #endif
     }
     // Wave-28X: q_a norm, KV norm + RoPE, and wq_b + RoPE in two launches: the norm leaves the INT8 rows of qr in rk.attn,
     // where try_wqb_rope_int8 / try_wqb_rope_q6k_int8 would put them. q8: a Q8_0_P block that takes the INT8 wq_b.
     // The RoPE table goes first, so false means that rk.qr, rk.kv and rk.q are untouched.
-    bool try_qa_norm_i8_wqb(sycl::queue& q, const Block& b, Rank& rk, bool q8, int pos0, int M, const int32_t* tree_pos) const {
+    // q_hf as in try_wqb_rope_int8.
+    bool try_qa_norm_i8_wqb(sycl::queue& q, const Block& b, Rank& rk, bool q8, int pos0, int M, const int32_t* tree_pos,
+                            bool q_hf) const {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
-        (void)q; (void)b; (void)rk; (void)q8; (void)pos0; (void)M; (void)tree_pos;
+        (void)q_hf; (void)q; (void)b; (void)rk; (void)q8; (void)pos0; (void)M; (void)tree_pos;
         return false;
 #else
         using namespace dsv41_graph_detail;
@@ -4984,13 +5057,19 @@ private:
                                                         b.ratio, rms_eps, nullptr, nullptr, tree_pos, r.x, r.scale))
             return false;
         const float* cs = rope_cs_table(q, b, rk, pos0, M, tree_pos);
-        if (!cs || !(q8 ? dsv41_q8p_int8::can_wqb_rope_prequant(q, b.wq_b.ptr, r, rk.q, cs, M)
-                        : dsv41_q6k5k_int8::can_wqb_rope_prequant(q, b.wq_b.ptr, r, rk.q, cs, M)))
-            return false;
+        const auto can = [&](const auto* y) {
+            return q8 ? dsv41_q8p_int8::can_wqb_rope_prequant(q, b.wq_b.ptr, r, y, cs, M)
+                      : dsv41_q6k5k_int8::can_wqb_rope_prequant(q, b.wq_b.ptr, r, y, cs, M);
+        };
+        const auto run = [&](auto* y) {
+            return q8 ? dsv41_q8p_int8::try_wqb_rope_prequant(q, b.wq_b.ptr, r, y, cs, M)
+                      : dsv41_q6k5k_int8::try_wqb_rope_prequant(q, b.wq_b.ptr, r, y, cs, M, dense_v2_);
+        };
+        auto* const y_hf = reinterpret_cast<sycl::half*>(rk.q);
+        if (!cs || !(q_hf ? can(y_hf) : can(rk.q))) return false;
         dsv41_attn::launch_dsv41_qa_kv_norm_rope(q, rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio,
                                                  rms_eps, nullptr, nullptr, tree_pos, r.x, r.scale);
-        if (!(q8 ? dsv41_q8p_int8::try_wqb_rope_prequant(q, b.wq_b.ptr, r, rk.q, cs, M)
-                 : dsv41_q6k5k_int8::try_wqb_rope_prequant(q, b.wq_b.ptr, r, rk.q, cs, M, dense_v2_)))
+        if (!(q_hf ? run(y_hf) : run(rk.q)))
             throw std::logic_error("DeepSeek41: validated INT8 wq_b declined");
         return true;
 #endif
@@ -5076,10 +5155,11 @@ private:
     }
     // qr_hf: the FP16 qr if the q_a norm left one, else null for the FP32 rk.qr. The int8 rows go to rk.attn, idle
     // here, and the RoPE table where rope_cs_table puts it.
+    // q_hf as in try_wqb_rope_int8.
     bool try_wqb_rope_q6k_int8(sycl::queue& q, const Block& b, Rank& rk, const sycl::half* qr_hf, int pos0, int M,
-                               const int32_t* tree_pos) const {
+                               const int32_t* tree_pos, bool q_hf) const {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
-        (void)q; (void)b; (void)rk; (void)qr_hf; (void)pos0; (void)M; (void)tree_pos;
+        (void)q_hf; (void)q; (void)b; (void)rk; (void)qr_hf; (void)pos0; (void)M; (void)tree_pos;
         return false;
 #else
         using namespace dsv41_graph_detail;
@@ -5087,8 +5167,11 @@ private:
         if (!use_q6k5k_int8(M) || !i8::wqb_wins(M) || !xmx_kquant(b.wq_b, GGML_Q6_K, kQDim, kQLora)) return false;
         const float* cs = rope_cs_table(q, b, rk, pos0, M, tree_pos);
         if (!cs) return false;
-        return qr_hf ? i8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, rk.attn, rk.q, cs, M, dense_v2_)
-                     : i8::try_wqb_rope(q, b.wq_b.ptr, rk.qr, rk.attn, rk.q, cs, M, dense_v2_);
+        const auto run = [&](auto* y) {
+            return qr_hf ? i8::try_wqb_rope(q, b.wq_b.ptr, qr_hf, rk.attn, y, cs, M, dense_v2_)
+                         : i8::try_wqb_rope(q, b.wq_b.ptr, rk.qr, rk.attn, y, cs, M, dense_v2_);
+        };
+        return q_hf ? run(reinterpret_cast<sycl::half*>(rk.q)) : run(rk.q);
 #endif
     }
     // wo_a and wo_b of a Q6_K block. rk.attn is FP16 when the MLA packed it, else FP32. rk.q (its last reader was the MLA)
@@ -6377,8 +6460,28 @@ private:
         auto* qr_sx_out = (qb_q5k && !qb_v6_only) ? rk.q5k_sx : nullptr;
         // Wave-22E: a DDTree verify passes the node positions (pos0 + depth[m]) to the fused RoPE kernels.
         const int32_t* tree_pos = (verify_tree_active_ || wide_step_active_) ? rk.tree_pos_dev : nullptr;
+        auto mla_variant = static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_);
+        if (mla_h64_split_ && M >= 32 && mla_variant == dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM)
+            mla_variant = dsv41_attn::MlaDpasVariant::H64_SPLIT_SLM;
+        const bool bal_mla_dpas = balanced_mode_ && balanced_mla_dpas_;
+        const auto pick_mla_packed = [&] {
+            return mla_fused_q5k_pack_ &&
+                   dsv41_attn::dpas_detail::supports_fused_pack(
+                       dsv41_attn::dpas_detail::resolve_variant(mla_variant, wide_step_active_ ? 1 : M)) &&
+                   (plan_m16_wo(q, b.wo_a, b.wo_b, rk, M, true) != M16Wo::unavailable ||
+                    can_wo_chunks(q, b.wo_a, b.wo_b, rk, M) ||
+                    can_woa_q8p_wide_hf(q, b.wo_a, rk, M) ||
+                    can_woa_q5k_pf(b.wo_a, M) || can_woa_q5k_dec_hf(b.wo_a, M) ||
+                    can_woa_q6k_v6_pf(q, b.wo_a, rk, true, M) ||
+                    can_woa_q6k_bal_dec_hf(q, b.wo_a, b.wo_b, rk, M) ||
+                    can_woa_q8p_pf(b.wo_a, b.wo_b, rk, true, M) || can_pack_woa_q6k_int8(q, b, rk, M));
+        };
+        // Wave-29M: wq_b may write FP16 queries; q_is_hf once a kernel has.
+        const bool may_q_hf = can_mla_q_hf(q, b, rk, M, !wide_step_active_ && mla_q_hf_effective() && pick_mla_packed());
+        bool q_is_hf = false;
         const bool qa_i8_rope = qkv_norm_rope_fuse_ && kv_done &&
-            try_qa_norm_i8_wqb(q, b, rk, wqb_fast_m32 || (wqb_q8p_pf_rope && !use_bal_m16_chunks(M)), pos0, M, tree_pos);
+            try_qa_norm_i8_wqb(q, b, rk, wqb_fast_m32 || (wqb_q8p_pf_rope && !use_bal_m16_chunks(M)), pos0, M, tree_pos, may_q_hf);
+        if (qa_i8_rope) q_is_hf = may_q_hf;
         const bool qkv_fused = qa_i8_rope || (qkv_norm_rope_fuse_ && kv_done &&
             dsv41_attn::detail::valid_qkv_norm_rope_io(
                 rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio, rms_eps, qr_hf_out, qr_sx_out,
@@ -6478,7 +6581,10 @@ private:
             if (!qkv_fused) dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, qr_p, size_t(M) * kQLora);
             const float* cs = rope_cs_table(q, b, rk, pos0, M, tree_pos);
             if (!cs) throw std::logic_error("DeepSeek41: validated fast M32 wq_b RoPE table declined");
-            if (try_wqb_rope_int8(q, b, rk, qr_p, cs, M)) return true;
+            if (try_wqb_rope_int8(q, b, rk, qr_p, cs, M, may_q_hf)) {
+                q_is_hf = may_q_hf;
+                return true;
+            }
             namespace qpf = dsv41_q8p_pf::detail;
             qpf::submit_wqb_rope(q, b.wq_b.ptr, qr_p, rk.q, cs, b.wq_b.N, b.wq_b.K, M, use_q8p_v2(M));
             return true;
@@ -6486,7 +6592,8 @@ private:
         };
         const bool fast_m32_rope = !qa_i8_rope && wqb_fast_m32 && launch_wqb_fast_m32();
         const bool q6k_int8_rope = !qa_i8_rope && !fast_m32_rope &&
-            try_wqb_rope_q6k_int8(q, b, rk, qb_q6k ? rk.q5k_hf : nullptr, pos0, M, tree_pos);
+            try_wqb_rope_q6k_int8(q, b, rk, qb_q6k ? rk.q5k_hf : nullptr, pos0, M, tree_pos, may_q_hf);
+        if (q6k_int8_rope) q_is_hf = may_q_hf;
         const bool m16_rope = !qa_i8_rope && !fast_m32_rope && !q6k_int8_rope && ((bal_m16 &&
             (m16::try_launch_q8p_wqb_rope_m16(
                  q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos) ||
@@ -6512,7 +6619,8 @@ private:
                 dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, qr_p, size_t(M) * kQLora);
             if (use_q8p_int8(M) && !dsv41_unsloth_bal::try_launch_rope_cs_table(q, rk.cat, pos0, M, b.ratio))
                 throw std::logic_error("DeepSeek41: validated INT8 wq_b RoPE table declined");
-            if (!try_wqb_rope_int8(q, b, rk, qr_p, rk.cat, M) && !dsv41_q8p_pf::try_launch_q8p_fp16_wqb_rope(
+            if (try_wqb_rope_int8(q, b, rk, qr_p, rk.cat, M, may_q_hf)) q_is_hf = may_q_hf;
+            else if (!dsv41_q8p_pf::try_launch_q8p_fp16_wqb_rope(
                     q, b.wq_b.ptr, qr_p, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K,
                     use_q8p_v2(M)))
                 throw std::logic_error("DeepSeek41: Q8_0_P wq_b+RoPE prefill rejected after validation");
@@ -6560,47 +6668,29 @@ private:
         if (verify_rows_ > 1 && !verify_tree_active_)
             copy_window_rows(b, pos0, 1, M, true);   // slots rows 1..M-1 overwrite (row 0 is kept)
         bool mla_packed = false, woa_int8 = false;
-        auto mla_variant = static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_);
-        if (mla_h64_split_ && M >= 32 && mla_variant == dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM)
-            mla_variant = dsv41_attn::MlaDpasVariant::H64_SPLIT_SLM;
-        const bool bal_mla_dpas = balanced_mode_ && balanced_mla_dpas_;
-        const auto pick_mla_packed = [&] {
-            return mla_fused_q5k_pack_ &&
-                   dsv41_attn::dpas_detail::supports_fused_pack(
-                       dsv41_attn::dpas_detail::resolve_variant(mla_variant, wide_step_active_ ? 1 : M)) &&
-                   (plan_m16_wo(q, b.wo_a, b.wo_b, rk, M, true) != M16Wo::unavailable ||
-                    can_wo_chunks(q, b.wo_a, b.wo_b, rk, M) ||
-                    can_woa_q8p_wide_hf(q, b.wo_a, rk, M) ||
-                    can_woa_q5k_pf(b.wo_a, M) || can_woa_q5k_dec_hf(b.wo_a, M) ||
-                    can_woa_q6k_v6_pf(q, b.wo_a, rk, true, M) ||
-                    can_woa_q6k_bal_dec_hf(q, b.wo_a, b.wo_b, rk, M) ||
-                    can_woa_q8p_pf(b.wo_a, b.wo_b, rk, true, M) || can_pack_woa_q6k_int8(q, b, rk, M));
-        };
         // Wave-22E: Balanced DDTree verify on the XMX MLA, 0-ULP against linear DPAS verify of each branch. Lossless (and
         // any variant without a tree instantiation) keeps the scalar attend_window_tree.
         const bool tree_dpas = verify_tree_active_ && bal_mla_dpas && ddtree_dpas_ &&
                                dsv41_attn::dpas_detail::tree_dpas_supported(
                                    dsv41_attn::dpas_detail::resolve_variant(mla_variant, M));
+        [[maybe_unused]] const float* const q_f32 = q_is_hf ? nullptr : rk.q;
+        [[maybe_unused]] const sycl::half* const q_hf = q_is_hf ? reinterpret_cast<const sycl::half*>(rk.q) : nullptr;
+        const auto need_q_hf_mla = [&](bool done) {   // every other MLA would read the FP16 rows as FP32
+            if (q_is_hf && !done) throw std::logic_error("DeepSeek41: FP16 queries without the MLA kernel that reads them");
+        };
+        need_q_hf_mla(wide_step_active_ ? wide_attn_batch_ && M <= kWide : bal_mla_dpas && !verify_tree_active_);
         if (wide_step_active_) {
             const bool hgroup = lossless_mla_hgroup_ && !dense_xmx_packed_ && row_invariant;
             bool batched = false;
             if (wide_attn_batch_ && M >= 1 && M <= kWide) {
-                dsv41_attn::WideAttnSlots slots{};
-                for (int m = 0; m < M; ++m) {
-                    const int s = wide_row_slots_[m], p = wide_row_pos_[m];
-                    slots.ring_f16[m] = slot_windows_[s][b.il].ring_f16;
-                    slots.comp_rows_f16[m] = b.ratio ? comp_rows_for_slot(b, s) : nullptr;
-                    slots.pos[m] = p;
-                    slots.prev[m] = std::min(p, kSwa - 1);
-                    slots.k_sel[m] = b.ratio ? wide_k_sel_[b.topk_src][m] : 0;
-                    slots.n_comp[m] = b.ratio ? (p + 1) / b.ratio : 0;
-                }
+                const dsv41_attn::WideAttnSlots slots = wide_attn_slots(b, M);
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
                 woa_int8 = can_fuse_woa_int8(q, b, rk, M) &&
-                           dsv41_mla_fast::try_attend_wide_woa_int8(q, slots, rk.q, rk.kv, b.attn_sinks, topk, M, b.ratio,
+                           dsv41_mla_fast::try_attend_wide_woa_int8(q, slots, q_f32, rk.kv, b.attn_sinks, topk, M, b.ratio,
                                                                     rk.win_scratch, rk.attn, mla_direct_, mla_wide_h64_,
-                                                                    mla_fuse_ring_, mla_single_p_, mla_single_q_);
+                                                                    mla_fuse_ring_, mla_single_p_, mla_single_q_, q_hf);
 #endif
+                need_q_hf_mla(woa_int8);
                 if (woa_int8) {
                     batched = true;
                 } else if (bal_mla_dpas) {
@@ -6667,12 +6757,16 @@ private:
             float* packed_sx = mla_packed ? (rk.attn + size_t(M) * (kQDim / 2)) : nullptr;
             bool fast_done = false;
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+            // Only a Q5_K wo_a reads the block sums.
+            const bool skip_sx = (b.wo_a.type == GGML_Q8_0_P || b.wo_a.type == GGML_Q6_K) &&
+                                 can_mla_ragged_strict(q, b, rk, M, mla_packed);
             fast_done = mla_packed && use_mla_fast() && verify_rows_ == 0 && !verify_mode_on() &&
                         dsv41_mla_fast::try_attend_and_update_window(
-                            q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M,
-                            b.ratio, rk.win_scratch, packed_hf, packed_sx, 0, mla_ragged_h64_, mla_single_p_,
-                            mla_single_q_);
+                            q, slot_windows_[active_slot_][b.il], q_f32, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M,
+                            b.ratio, rk.win_scratch, packed_hf, skip_sx ? nullptr : packed_sx, 0, mla_ragged_h64_, mla_single_p_,
+                            mla_single_q_, q_hf);
 #endif
+            need_q_hf_mla(fast_done);
             const bool qtile_done = !fast_done && mla_packed && mla_qtile_ && !mla_h64_split_ &&
                                     (M == 256 || M == 512) && verify_rows_ == 0 &&
                                     dsv41_attn::attend_and_update_window_qtile(

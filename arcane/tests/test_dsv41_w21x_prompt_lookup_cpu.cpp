@@ -421,10 +421,32 @@ static void reset_drains_staging_queue() {
     g.clear_all_caches();
     assert(g.devs[0].q.drains == 2 && staging.drains == 1);
 }
+
+static void poisoned_f32_shadows_stay_invalid() {
+    Graph g(false);
+    g.f32_shadows_valid_ = false;
+    g.reset();
+    assert(!g.state_valid);
+    const int32_t tok = 1;
+    bool threw = false;
+    try {
+        g.forward_chunk(&tok, 1, true);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    assert(threw && g.cur_pos == 0 && g.hc.hist.empty());
+    g.reset();
+    assert(!g.state_valid);
+    // Healthy control stays valid.
+    Graph ok(false);
+    ok.reset();
+    assert(ok.state_valid);
+}
 } // namespace b70
 
 int main() {
     b70::reset_drains_staging_queue();
+    b70::poisoned_f32_shadows_stay_invalid();
     b70::exercise(false);
     b70::exercise(true);
     b70::generated_history();

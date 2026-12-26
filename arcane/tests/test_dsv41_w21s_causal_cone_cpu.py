@@ -57,10 +57,13 @@ class DeepSeek41Wave21SCausalConeTests(unittest.TestCase):
         self.assertIn('env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true)', g)
         self.assertIn("if (verify || head_rows || tap_rows_ || !causal_cone_prefill_ || cone_width_ <= 0 || "
                       "M != cone_width_)", g)
+        self.assertRegex(g, r"float\* direct_streams = nullptr;")
+        self.assertRegex(g, r"const float\* const handed = std::exchange\(direct_streams, nullptr\);")
         self.assertRegex(g, r"for \(int il = 0; il < n_blocks; \+\+il\) \{\s*"
                             r"//[^\n]*\n\s*const bool allow_next_attn_fusion = !post_only_at_cut \|\| "
                             r"il \+ 1 < n_blocks;\s*attn_collapsed = run_block\(blocks\[size_t\(il\)\], "
-                            r"M, pos0, attn_collapsed, allow_next_attn_fusion,\s*attn_mixed\);")
+                            r"M, pos0, attn_collapsed, allow_next_attn_fusion,\s*attn_mixed,\s*"
+                            r"il \+ 1 < n_blocks \? blocks\[size_t\(il \+ 1\)\]\.owner : -1,\s*direct_streams\);")
         self.assertIn('env_flag("B70_DSV41_ROW_CONE_POST_ONLY", false)', g)
         self.assertIn("row_cone_post_only_, ep6_fast_ && !speed_mode_ && use_row_cone(),", g)
         self.assertIn("M, n_blocks, head_rows, tap_rows_, verify);", g)
