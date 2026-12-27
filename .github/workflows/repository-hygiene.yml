@@ -1089,6 +1089,9 @@ jobs:
       - name: Test DeepSeek-V4.1-Flash Wave-43 Lossless Q6_K ll_pf_fast and DSpark warmup contracts on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dsv41_w43_cpu.py --require-track-a
+      - name: Test DeepSeek-V4.1-Flash Wave-44 MLA V4 and EP async-combine profile contracts on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_dsv41_w44_cpu.py --require-track-a
 
   windows-engine-pipe:
     runs-on: windows-latest

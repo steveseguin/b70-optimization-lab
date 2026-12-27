@@ -124,6 +124,7 @@
 #include "xe2_dsv41_woa_strided.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "xe2_dsv41_lossless_mla_fast.hpp"
+#include "xe2_dsv41_lossless_mla_v4.hpp"
 #include "xe2_dsv41_qkv_norm_rope_fuse.hpp"
 #include "xe2_dsv41_mla_dpas.hpp"
 #include "xe2_dsv41_wide_attn.hpp"
@@ -1821,6 +1822,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool woab_v2_ = env_flag("B70_DSV41_WOAB_V2", true);
     bool q6k_wo_hf_ = env_flag("B70_DSV41_Q6K_WO_HF", true);
     bool lossless_mla_hgroup_ = env_flag("B70_DSV41_LOSSLESS_MLA_HGROUP", true);
+    // Wave-44A, on top of lossless_mla_hgroup_: the ESIMD Lossless MLA for 16 .. 1024 rows; equal bits, so no HostCacheKey bit.
+    // Exactly "0" restores Dsv41LosslessMlaH16V3Kernel.
+    bool ll_mla_v4_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_LL_MLA_V4");
     bool lossless_pf_slice_ = env_flag("B70_DSV41_LOSSLESS_PF_SLICE", true);
     bool speed_mode_ = false;
     const dsv41_graph_detail::SafeHighKPolicy safe_highk_ = dsv41_graph_detail::SafeHighKPolicy::from_env();
@@ -4580,6 +4584,9 @@ class DeepSeek41Graph final : public ModelGraph {
                      ep_early_shexp_max_m_, int(dist_idx20_available()),
                      int(dspark && dspark->tp_head_enabled()), int(dspark && dspark->dice_enabled()), 0, 0);
 #endif
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        std::fprintf(stderr, "[DeepSeek41] ll_mla_v4=%d\n", int(ll_mla_v4_));
+#endif
         if (kv_fp4_) {
             double per_token = 0.0;
             for (const Block& b : blocks)
@@ -4716,12 +4723,17 @@ public:
                              (unsigned long long)s.calls, s.seconds, double(s.bytes) / double(1u << 20));
             }
             if (ep_profile && ep_comm && ep_comm->profile_ep_enabled()) {
+                try { ep_comm->wait_pending_combines(); } catch (...) {}
                 const auto& sp = ep_comm->sub_profile();
                 std::fprintf(stderr,
                              "[DeepSeek41] ep_profile: calls=%llu router_d2h=%.3fs pre_wait=%.3fs "
-                             "dispatch_enq=%.3fs experts_wait=%.3fs combine=%.3fs\n",
+                             "dispatch_enq=%.3fs experts_wait=%.3fs combine=%.3fs",
                              (unsigned long long)sp.calls, router_d2h_s, sp.pre_wait_s,
                              sp.dispatch_enq_s, sp.experts_wait_s, sp.combine_s);
+                if (sp.combine_unprofiled)
+                    std::fprintf(stderr, " combine_enq=%.3fs gpu_ts_unavail=%llu",
+                                 sp.combine_enq_s, (unsigned long long)sp.combine_unprofiled);
+                std::fprintf(stderr, "\n");
             }
         }
         if (dspark && (spec_steps || spec_empty)) {
@@ -7139,14 +7151,30 @@ private:
                 q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
                 rk.win_scratch, rk.attn, fast_rope_);
         } else {
-            dsv41_attn::attend_and_update_window_tiled(
-                q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp.f16, topk, ks, pos0, M, b.ratio,
-                rk.win_scratch, rk.attn, lossless_mla_hgroup_ && !dense_xmx_packed_ && row_invariant && verify_rows_ == 0,
-                fast_rope_, lossless_fuse_derope_);
+            const bool hgroup = lossless_mla_hgroup_ && !dense_xmx_packed_ && row_invariant && verify_rows_ == 0;
+            auto& win = slot_windows_[active_slot_][b.il];
+            if (!(hgroup && try_ll_mla_v4(q, win, b, rk, comp.f16, topk, ks, pos0, M)))
+                dsv41_attn::attend_and_update_window_tiled(
+                    q, win, rk.q, rk.kv, b.attn_sinks, comp.f16, topk, ks, pos0, M, b.ratio,
+                    rk.win_scratch, rk.attn, hgroup, fast_rope_, lossless_fuse_derope_);
         }
         profile_end(q, bp_.mla_attn_s);
         if (woa_int8) project_woa_int8(q, b, rk, M);
         else project_attn_out(q, b.wo_a, b.wo_b, rk, M, mla_packed);
+    }
+
+    // Wave-44A: the Lossless MLA in ESIMD. False with nothing submitted: the caller runs Dsv41LosslessMlaH16V3Kernel.
+    bool try_ll_mla_v4([[maybe_unused]] sycl::queue& q, [[maybe_unused]] dsv41_attn::RawWindowCache& win,
+                       [[maybe_unused]] const Block& b, [[maybe_unused]] Rank& rk, [[maybe_unused]] const sycl::half* comp,
+                       [[maybe_unused]] const int32_t* topk, [[maybe_unused]] int ks, [[maybe_unused]] int pos0,
+                       [[maybe_unused]] int M) {
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        if (ll_mla_v4_) {
+            return dsv41_attn::try_attend_and_update_window_tiled_v4(
+                q, win, rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio, rk.win_scratch, rk.attn);
+        }
+#endif
+        return false;
     }
 
     // Verify rows [m0, m1) (1 <= m0) <-> win_save rows m - 1 of block b: ring slots (pos0 + m) % 128, at most two runs.

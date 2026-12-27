@@ -2047,7 +2047,6 @@ namespace detail {
 // bits match. Every row must be whole sub-groups: then all 16 lanes share one m and one slot entry, and M * D / 8 leaves no
 // sub-group that straddles n_items. (16 B scatter reads per lane instead lost 0.59-0.79x to Vec4 on Card 4.)
 inline constexpr bool direct_vec8_shape(int D) noexcept { return D >= 128 && D % 128 == 0; }
-
 template <int TopK, bool HasShexp, class Slot>
 [[gnu::always_inline]] inline void direct_combine_vec8(const sycl::nd_item<1>& it, const sycl::half* const (&p)[kEpRanks],
                                                        const float* shexp, float* out, size_t n_items, int D,
@@ -2990,6 +2989,8 @@ struct EpSubProfile {
     double dispatch_enq_s = 0.0;
     double experts_wait_s = 0.0;
     double combine_s = 0.0;
+    double combine_enq_s = 0.0;
+    uint64_t combine_unprofiled = 0;
 };
 
 // Wave-31 (--kv fp4): rows of a buffer that keeps each row in up to four pieces: row r has row_bytes bytes at off + r * row_bytes
@@ -3041,6 +3042,11 @@ public:
             sycl::queue* q = queues[static_cast<size_t>(r)];
             if (!q) throw std::invalid_argument("Dsv41Ep6Comm: null queue for rank " + std::to_string(r));
             if (!q->is_in_order()) throw std::invalid_argument("Dsv41Ep6Comm: rank queue must be in-order");
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            if (q->has_property<sycl::ext::oneapi::property::queue::discard_events>())
+                throw std::invalid_argument("Dsv41Ep6Comm: rank queue must not use discard_events");
+#pragma clang diagnostic pop
             q_[static_cast<size_t>(r)] = q;
         }
         same_device_ = true;
@@ -3070,7 +3076,10 @@ public:
 
     Dsv41Ep6Comm(const Dsv41Ep6Comm&) = delete;
     Dsv41Ep6Comm& operator=(const Dsv41Ep6Comm&) = delete;
-    ~Dsv41Ep6Comm() { release(); }
+    ~Dsv41Ep6Comm() {
+        release();
+        print_ep_profile();
+    }
 
     sycl::queue& queue(int r) const { return q(r); }
     bool overlap_enabled() const noexcept { return overlap_; }
@@ -3133,6 +3142,19 @@ public:
     size_t total_exchange_bytes() const noexcept { return per_rank_bytes() * static_cast<size_t>(kEpRanks); }
     const EpPrimitiveStats& stats(int primitive) const { return stats_.at(static_cast<size_t>(primitive)); }
     const EpSubProfile& sub_profile() const noexcept { return sub_prof_; }
+    void print_ep_profile(FILE* f = stderr) const noexcept {
+        if (!profile_ep_ || !f || profile_printed_) return;
+        profile_printed_ = true;
+        const auto mm = std::minmax_element(profile_rank_hits_.begin(), profile_rank_hits_.end());
+        const size_t max_rank = static_cast<size_t>(std::distance(profile_rank_hits_.begin(), mm.second));
+        std::fprintf(f,
+                     "[dsv41_ep] ep_profile_rank_hits: r0=%llu r1=%llu r2=%llu r3=%llu r4=%llu r5=%llu "
+                     "max_rank=r%zu max_rank_skew=%llu\n",
+                     (unsigned long long)profile_rank_hits_[0], (unsigned long long)profile_rank_hits_[1],
+                     (unsigned long long)profile_rank_hits_[2], (unsigned long long)profile_rank_hits_[3],
+                     (unsigned long long)profile_rank_hits_[4], (unsigned long long)profile_rank_hits_[5], max_rank,
+                     (unsigned long long)(*mm.second - *mm.first));
+    }
     enum Primitive { kEmbdHandoff = 0, kOwnerState = 1, kMirror = 2, kExchange = 3 };
 
     void log_edges(FILE* f = stderr) const {
@@ -3511,7 +3533,7 @@ public:
     // With B70_DSV41_EP_ASYNC_COMBINE=1, direct combine is enqueued in-order on queue(owner_rank) without
     // host-waiting on return: device kernels on queue(owner_rank) are serialized automatically, while pageable
     // D2H callers of owner_out_dev must wait queue(owner_rank) or call wait_pending_combines() first. When
-    // profile_ep_ is enabled, combine_s waits on the combine event so it includes execution time; otherwise
+    // profile_ep_ is enabled, combine_s adds the combine event's GPU timestamps at the deferred phase wait; otherwise
     // timing counters are not accumulated and any N-2 phase wait occurs in the next reuse of that phase.
     // on_owner_ready may enqueue formation of owner_shexp_dev on the owner queue,
     // even if that rank has no routed hits. All callbacks finish before return.
@@ -4045,6 +4067,8 @@ private:
         else
             build_ep6_route_plan_into(scratch_plan_, host_ids, host_weights, M, place, skip_zero_weights);
         const auto& plan = scratch_plan_;
+        if (profile_ep_)
+            for (int r = 0; r < kEpRanks; ++r) profile_rank_hits_[static_cast<size_t>(r)] += plan.rank_hits[r].size();
         const size_t slots = static_cast<size_t>(M) * TopK;
         // Wave-25J/29F: 97..192 slots use the 192-slot kernel-argument map instead of the pageable upload,
         // without changing EP_LARGE_DIRECT_COMBINE=0, EP_VEC4_COMBINE=0, or M=32 fused EP+HC eligibility.
@@ -4317,6 +4341,7 @@ private:
                     if (r != owner_rank && active(r)) q(r).wait_and_throw();
             }
             const double tp_comb0 = profile_ep_ ? now_s() : 0.0;
+            bool deferred_combine_prof = false;
 
             if (can_direct) {
                 const auto launch = [&]<bool HalfWire>() -> sycl::event {
@@ -4344,13 +4369,13 @@ private:
                 const sycl::event cev = use_fp16_out ? launch.template operator()<true>()
                                                     : launch.template operator()<false>();
                 if (async_combine_) {
-                    if (profile_ep_) {
-                        sycl::event ev = cev;
-                        ev.wait_and_throw();
-                    } else {
-                        phase_combine_ev_[static_cast<size_t>(ph)] = cev;
-                        phase_combine_valid_[static_cast<size_t>(ph)] = true;
-                    }
+                    const size_t pi = static_cast<size_t>(ph);
+                    phase_combine_ev_[pi] = cev;
+                    phase_combine_valid_[pi] = true;
+                    const bool gpu_prof = profile_ep_ && qo.has_property<sycl::property::queue::enable_profiling>();
+                    phase_combine_profiled_[pi] = gpu_prof;
+                    deferred_combine_prof = profile_ep_;
+                    if (profile_ep_ && !gpu_prof) ++sub_prof_.combine_unprofiled;
                 } else {
                     qo.wait_and_throw();
                 }
@@ -4403,7 +4428,10 @@ private:
                 sub_prof_.pre_wait_s += tp_disp0 - tp_pre0;
                 sub_prof_.dispatch_enq_s += tp_wait0 - tp_disp0;
                 sub_prof_.experts_wait_s += tp_comb0 - tp_wait0;
-                sub_prof_.combine_s += tp_end - tp_comb0;
+                if (deferred_combine_prof)
+                    sub_prof_.combine_enq_s += tp_end - tp_comb0;
+                else
+                    sub_prof_.combine_s += tp_end - tp_comb0;
             }
         } catch (...) {
             // run() has joined both sides before rethrowing the original
@@ -4532,6 +4560,7 @@ private:
     sycl::event preexported_ev_{};
     std::array<sycl::event, 2> phase_combine_ev_{};
     std::array<bool, 2> phase_combine_valid_{false, false};
+    std::array<bool, 2> phase_combine_profiled_{false, false};
     std::array<sycl::event, 2> handoff_read_ev_{};
     std::array<bool, 2> handoff_read_pending_{false, false};
     // Wave-30B: the scatter_source20_idx that waits for its allgather (phase -1: none).
@@ -4541,6 +4570,8 @@ private:
     size_t dist_idx20_bytes_ = 0;
     std::array<EpPrimitiveStats, 4> stats_{};
     EpSubProfile sub_prof_{};
+    std::array<uint64_t, kEpRanks> profile_rank_hits_{};
+    mutable bool profile_printed_ = false;
 
     // Per-phase region offsets inside each rank's exchange allocation (blueprint names: d_recv_embd,
     // d_recv_streams, d_recv_pre, d_recv_norm_x, d_local_hit_out, d_gather_slots, mirror rows / candidates).
@@ -4589,17 +4620,33 @@ private:
     }
     void wait_phase_combine(int ph) {
         if (ph >= 0 && ph < 2 && phase_combine_valid_[static_cast<size_t>(ph)]) {
-            phase_combine_ev_[static_cast<size_t>(ph)].wait_and_throw();
-            phase_combine_valid_[static_cast<size_t>(ph)] = false;
-            phase_combine_ev_[static_cast<size_t>(ph)] = {};
+            const size_t i = static_cast<size_t>(ph);
+            sycl::event ev = std::move(phase_combine_ev_[i]);
+            const bool want_prof = profile_ep_ && phase_combine_profiled_[i];
+            phase_combine_valid_[i] = false;
+            phase_combine_profiled_[i] = false;
+            phase_combine_ev_[i] = {};
+            ev.wait_and_throw();
+            if (want_prof) {
+                try {
+                    const auto start = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+                    const auto end = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+                    if (end >= start) sub_prof_.combine_s += double(end - start) * 1e-9;
+                } catch (...) {
+                    // Profiling timestamps are optional backend information; completion above remains authoritative.
+                }
+            }
         }
     }
     void drain_pending_combines() noexcept {
         for (int ph = 0; ph < 2; ++ph) {
             if (phase_combine_valid_[static_cast<size_t>(ph)]) {
-                try { phase_combine_ev_[static_cast<size_t>(ph)].wait_and_throw(); } catch (...) {}
-                phase_combine_valid_[static_cast<size_t>(ph)] = false;
-                phase_combine_ev_[static_cast<size_t>(ph)] = {};
+                try { wait_phase_combine(ph); } catch (...) {
+                    const size_t i = static_cast<size_t>(ph);
+                    phase_combine_valid_[i] = false;
+                    phase_combine_profiled_[i] = false;
+                    phase_combine_ev_[i] = {};
+                }
             }
         }
     }
