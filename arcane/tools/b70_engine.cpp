@@ -1727,7 +1727,11 @@ int main(int argc, char** argv) {
                         "               lfm2 (dense LFM2 / LFM2-VL; --slots 1), muse-glimmer (text; --slots 1)\n"
                         "Usage: %s --model <file.gguf> [--card 0] [--ctx 8192] [--gen 64]\n"
                         "       --chat <message> | --prompt <text> | --tokens <ids> | --serve\n"
+#ifdef _WIN32
+                        "       [--vision <mmproj.gguf>]  (Gemma 4 12B gemma4uv, Muse Glimmer without draft or LFM2-VL)\n"
+#else
                         "       [--vision <mmproj.gguf>]  (Gemma 4 12B gemma4uv or LFM2-VL on Xe-LPG)\n"
+#endif
                         "       [--prefix-cache-dir <dir> [--prefix-cache-max-bytes <n>]]  (--serve: PC save|load <id>)\n"
 #ifdef _WIN32
                         "       [--draft <Muse DFlash-2.gguf> --spec 1..3] (experimental, Muse only, lossless, FP16 KV, one-shot)\n"
@@ -2472,6 +2476,14 @@ int main(int argc, char** argv) {
     // The single-sequence graphs encode on rank 0. Validate before reporting a launchable dispatch.
     if (!vision_path.empty()) {
 #ifdef B70_XE_LPG
+#ifdef _WIN32
+        if (detected_arch == "muse-glimmer") {
+            if (!draft_path.empty()) {
+                std::fprintf(stderr, "ERROR: Xe-LPG Muse --vision cannot be combined with --draft\n");
+                return 2;
+            }
+        } else
+#endif
         if (detected_arch != "gemma4" && detected_arch != "lfm2") {
             std::fprintf(stderr, "ERROR: Xe-LPG --vision requires gemma4 (gemma4uv) or lfm2 (LFM2-VL) with a matching "
                                  "mmproj (got %s)\n",

@@ -1,0 +1,143 @@
+{
+  "date": "2026-12-27",
+  "host": "Windows 11 Core Ultra 7 265K, Intel Graphics 8086:7d67, driver 32.0.101.9261",
+  "engine_sha256": "034590fb569bb266972b566b1da46996bcbb7b2e5886cf2a5f5ecb6f7565f1e3",
+  "desktop_sha256": "abb4f43b4f9bdae10688410ed1b06e5490a35d82cc89ea5f431c099476a34aef",
+  "projector": {
+    "name": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+    "bytes": 1664293760,
+    "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
+    "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa"
+  },
+  "contract_tests": 10,
+  "linux_host_checks": 186624,
+  "linux_disk_tensors": 810,
+  "missing_pair_rejected": true,
+  "windows_dispatch": [
+    "PASS plain",
+    "PASS lookup",
+    "PASS depth 1",
+    "PASS depth 2",
+    "PASS depth 3",
+    "PASS other arch",
+    "PASS vision",
+    "PASS vision server",
+    "PASS vision with draft",
+    "PASS vision wide",
+    "PASS vision directory",
+    "PASS vision other arch",
+    "PASS no depth",
+    "PASS no draft",
+    "PASS too deep",
+    "PASS incompatible file",
+    "PASS dflash directory",
+    "PASS streaming",
+    "PASS lookup conflicts",
+    "PASS MTP",
+    "PASS quality mode",
+    "PASS compressed KV",
+    "PASS wide"
+  ],
+  "desktop_checks": 742,
+  "desktop_scenarios": [
+    "PASS native image fixture verifies RGB, projector, delimiters, picture IDs and cleanup",
+    "PASS a failed replacement cannot attach the previous photo",
+    "PASS pair unique model-matched projector only on compatible engines",
+    "PASS LFM2-VL projectors require newer Xe-LPG",
+    "PASS new Xe-LPG build selects a matching Gemma projector and allows Muse text",
+    "PASS older Xe-LPG workers never auto-pair a Muse projector",
+    "PASS Muse auto-pairing requires a Xe-LPG worker with both model and vision support",
+    "PASS Muse vision selects only a matching model and projector",
+    "PASS only unified 12B auto-pairs on Xe-LPG, including when an E4B projector exists",
+    "PASS Muse filters hidden channels, incomplete headers and tool calls",
+    "PASS skip ambiguous projector",
+    "PASS prefer exact projector",
+    "PASS a replacement statement cannot close and reopen its surrounding block",
+    "PASS retrying an edit keeps a usable proposal when the replacement is malformed",
+    "PASS file budgets distinguish worker context from a proxy's upstream context",
+    "PASS declining a replacement keeps its old contents but excludes them from subsequent model requests",
+    "PASS refresh keeps the previous worker answer",
+    "PASS identify mixed Q5_0 embeddings before launching a worker",
+    "PASS browser sampling and thinking reach the worker options",
+    "PASS returning to the selected model keeps the worker and draft",
+    "PASS idle worker released",
+    "PASS context error preserves the draft and worker The request is too large for this context. Shorten the message or project, or increase context in Engine settings.",
+    "PASS chat B uses the loaded worker",
+    "PASS stop releases worker",
+    "PASS recover after cancellation",
+    "PASS missing file preserves worker",
+    "PASS model replacement",
+    "PASS replacement answers",
+    "PASS default schema without a JSON request keeps the original chat text and worker",
+    "PASS real worker structured sampling",
+    "PASS real worker resets sampling and JSON, thinking off",
+    "PASS real worker thinking on, separate final answer",
+    "PASS close releases worker",
+    "PASS close during load releases worker"
+  ],
+  "vision_size": [
+    384,
+    384
+  ],
+  "live": {
+    "E4B": {
+      "model": "gemma-4-E4B-it-Q8_0.gguf",
+      "checks": [
+        "PASS worker ready",
+        "PASS completed chat",
+        "PASS expected 63, received 63"
+      ]
+    },
+    "12B": {
+      "model": "gemma-4-12B-it-Q8_0.gguf",
+      "checks": [
+        "PASS worker ready",
+        "PASS completed chat",
+        "PASS expected 63, received 63"
+      ]
+    },
+    "gemma-vision": {
+      "model": "gemma-4-12B-it-Q8_0.gguf",
+      "checks": [
+        "PASS worker ready",
+        "PASS detected projector and worker vision capability",
+        "PASS completed chat",
+        "PASS expected red, received Red",
+        "PASS completed chat",
+        "PASS expected blue, received Blue"
+      ]
+    },
+    "muse-vision": {
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "checks": [
+        "PASS worker ready",
+        "PASS detected projector and worker vision capability",
+        "PASS completed chat",
+        "PASS expected red, received red",
+        "PASS completed chat",
+        "PASS expected blue, received blue"
+      ]
+    },
+    "muse": {
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "checks": [
+        "PASS worker ready",
+        "PASS completed chat",
+        "PASS expected 63, received 63"
+      ]
+    }
+  },
+  "scope": "Separate build with Windows staged reads. Correctness only. Compilation overlapped some app tests. No B70 hardware run.",
+  "previous_findings": [
+    "The first prototype filtered the Muse capability in Desktop. The live image tests cover this case.",
+    "A 32-byte mock projector was missing from smoke-test cleanup on the first integrated run. Fixed before retesting."
+  ],
+  "engine_source_base": "0145788b83 (Wave 2AM), plus Windows-only Muse CLI, manifest and staged loader",
+  "previous_run": {
+    "base": "b5962d6e38",
+    "desktop_sha256": "265e126bfca4c6e603ce7d225c347176b1ecca2d98627998ff851e3cd1055c8a",
+    "engine_sha256": "8e63ab751c0b057a3fb45f3353565409cf9d8f5eddb649acdde2fe95a0a398be",
+    "desktop_checks": 742,
+    "same_live_results": true
+  }
+}

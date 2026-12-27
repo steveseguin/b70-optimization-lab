@@ -422,11 +422,12 @@ void test_admission() {
     }
 }
 
-void test_disk() {
+void test_disk(const std::filesystem::path& root, bool required) {
     namespace fs = std::filesystem;
-    const fs::path root = "/mnt/fast-ai/llm-models/Muse-Glimmer-1.5-30B-GGUF";
     const auto projector = root / "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf";
     const auto text = root / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+    if (required && (!fs::is_regular_file(projector) || !fs::is_regular_file(text)))
+        throw std::runtime_error("Expected the Muse INT4 model and projector together in " + root.string());
     if (fs::exists(projector)) {
         MuseProjectorHeader gg(projector.string());
         const auto cfg = validate_mmproj(gg);
@@ -471,14 +472,15 @@ void test_disk() {
 }
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc > 2) throw std::invalid_argument("usage: test_muse_w24h_vision_host_cpu [GGUF directory]");
     test_size();
     test_grids();
     test_interpolation();
     test_rgb();
     test_operators();
     test_admission();
-    test_disk();
+    test_disk(argc == 2 ? argv[1] : "/mnt/fast-ai/llm-models/Muse-Glimmer-1.5-30B-GGUF", argc == 2);
     std::cout << "MUSE_VISION_HOST_PASS checks=" << checks << '\n';
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

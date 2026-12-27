@@ -35,8 +35,13 @@ class EngineContract(unittest.TestCase):
     def test_vision_admission_before_dispatch(self):
         src = (ARCANE / "tools/b70_engine.cpp").read_text()
         block = src.split("if (!vision_path.empty()) {", 1)[1].split("ERROR: --vision requires", 1)[0]
-        lpg, common = block.split("#ifdef B70_XE_LPG", 1)[1].split("#endif", 1)
-        self.assertIn('if (detected_arch != "lfm2") {', lpg)
+        lpg, common = block.split("#ifdef B70_XE_LPG", 1)[1].split("#endif", 2)[1:]
+        win = block.split("#ifdef B70_XE_LPG", 1)[1].split("#endif", 1)[0]
+        self.assertIn('#ifdef _WIN32', win)
+        self.assertIn('if (detected_arch == "muse-glimmer")', win)
+        self.assertIn('if (!draft_path.empty())', win)
+        self.assertIn("return 2;", win)
+        self.assertIn('if (detected_arch != "gemma4" && detected_arch != "lfm2") {', lpg)
         self.assertIn("return 2;", lpg)
         self.assertNotIn(ARCH, lpg)
         self.assertIn('detected_arch != "muse-glimmer"', common)

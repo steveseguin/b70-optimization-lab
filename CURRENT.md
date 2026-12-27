@@ -1,5 +1,9 @@
 # Current Workspace State
 
+- Dec 27 (UTC) **[Windows Xe-LPG Muse vision](data/2026-12-27-xe1-vision.json).** The 265K identified red and blue with Muse Glimmer 1.5 INT4 and Gemma 4 12B through Desktop. Muse needs the matching projector, a worker with both manifest flags and a live vision capability. Desktop passed 742 checks. Keep Muse vision separate from DFlash-2. The CLI change leaves G31 host preprocessing and device bitcode identical on Wave 2AM.
+  - models: Codex implementation and validation
+  - playbook: no-change(existing per-device guards, capability checks and real image tests)
+
 - Dec 27 (UTC) **Muse-1x Wave-2AM (`steve-b70s`, `1× Arc Pro B70` card 0 BMG-G31, strictly `muse_tu.o` scope — `8` modified + `3` new code/test files + `5` doc files; tracked diff `8 files, +716/-152` vs `cc6e805d26`) — Grid-SLM aliasing (`1.27×–1.54×` at `M=16`), `TEAMS=2` L1-X sharing prefill (`1.15×–1.25×` standalone, `+12.97%` live GSQ Balanced `P2048`: `593.8 → 670.8 tok/s`), permuted non-uniform `Q4_K` raw fast path (default `false`; `DF2 LL +9.68%`), steady `B70_PROF` `99.8%` prefill / `98.2%` decode `gpu_busy`, killed `RolesK2` (`0.63×–0.72×`):**
   - models: opus=claude-opus-5-6(track-a-iqfast-k23-q4kraw) kimi=k3.2-flash(track-b-wiring,gqa16-k2-ablation) astra=gpt-6.3-astra(high-audit,re-audit) carbon=pro(scout,audit)
   - playbook: updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md)

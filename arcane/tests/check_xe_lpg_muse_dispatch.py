@@ -11,6 +11,7 @@ def main():
     cli.add_argument("target", type=Path)
     cli.add_argument("draft", type=Path)
     cli.add_argument("other", type=Path, help="A supported dense non-Muse GGUF")
+    cli.add_argument("--projector", type=Path, help="Also check single-sequence Muse vision dispatch")
     args = cli.parse_args()
     env = {k: v for k, v in os.environ.items() if not k.startswith("B70_")}
     exe = args.engine.resolve()
@@ -38,6 +39,14 @@ def main():
         dispatch(f"depth {k}", args.target, ["--draft", args.draft, "--spec", str(k)],
                  [f"spec={k}", "kv=f16", "mode=lossless", args.draft.name, "lookup=0"])
     dispatch("other arch", args.other, pair)
+    if args.projector:
+        vision = ["--vision", args.projector]
+        dispatch("vision", args.target, vision, [args.projector.name, "slots=1", "kv=f16"])
+        dispatch("vision server", args.target, [*vision, "--serve"], [args.projector.name, "serve=1"])
+        dispatch("vision with draft", args.target, [*vision, *pair])
+        dispatch("vision wide", args.target, [*vision, "--slots", "2"])
+        dispatch("vision directory", args.target, ["--vision", args.projector.parent])
+        dispatch("vision other arch", args.other, vision)
     for name, flags in (
         ("no depth", pair[:2]), ("no draft", pair[2:]), ("too deep", [*pair[:3], "4"]),
         ("incompatible file", ["--draft", args.other, "--spec", "1"]),

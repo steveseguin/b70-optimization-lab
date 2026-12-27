@@ -87,13 +87,15 @@ foreach ($name in $outputs) {
 }
 if (!$TokenizerOnly) {
     $exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath "$BuildDir\arcane.exe").Hash.ToLowerInvariant()
-    [ordered]@{
+    $provenance = [ordered]@{
         aot_target = $B70_AOT_TARGET
         xe_lpg = [bool]$XeLpg.IsPresent
         gemma4uv = $true
         muse_glimmer = $true
         arcane_exe_sha256 = $exeHash
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $BuildDir 'arcane-build-provenance.json') -Encoding UTF8
+    }
+    if ($XeLpg) { $provenance['muse_vision'] = $true }
+    $provenance | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $BuildDir 'arcane-build-provenance.json') -Encoding UTF8
 }
 
 # Optional local deployment for shells without the oneAPI environment.
