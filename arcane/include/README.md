@@ -2,6 +2,7 @@
 
 Wave-16A split this flat directory into `runtime/`, `loaders/` and `kernels/<family>/`; see `../ARCHITECTURE.md`.
 The old flat path survives as per-file symlinks.
+For the long-term cross-engine specification, two-tier architecture, and G0–G4 graduation gates governing `kernels/`, see [`docs/intel-xe-kernel-blueprint.md`](../../docs/intel-xe-kernel-blueprint.md).
 
 Bottom-up shared source-of-truth for **both** `b70-engine` (already migrated) and `inkling2` (adopt incrementally after Mega-Win #59/#60 closes — **zero edits to `inkling2/src/*`** until promoted).
 

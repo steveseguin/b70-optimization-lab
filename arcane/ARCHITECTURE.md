@@ -290,7 +290,7 @@ already been sent at that point.
 | --- | --- |
 | [`include/runtime/`](include/runtime/) | Devices, queues, memory, dispatch, adaptive MTP, host snapshots, virtual KV memory and [TP collectives](include/runtime/tp_allreduce.hpp). Direct P2P has a host-staged fallback. `--no-p2p` selects host staging. |
 | [`include/loaders/`](include/loaders/) | GGUF and safetensors readers, native tokenizer, Unicode tables and shared tokenizer protocol. |
-| [`include/kernels/`](include/kernels/) | `dpas` including vision preprocessing, `moe`, `attention`, `ssm`, `norm_hc`, `quant` and `sampling`. All graphs use this shared library. |
+| [`include/kernels/`](include/kernels/) | `dpas` including vision preprocessing, `moe`, `attention`, `ssm`, `norm_hc`, `quant` and `sampling`. All graphs use this shared library. See the [Intel Xe kernel blueprint](../docs/intel-xe-kernel-blueprint.md) for the graduation gates and cross-engine contract. |
 | [`share/`](share/) | `dsp-vocab-freq.txt` for the DFlash-2 draft shortlist. |
 | [`tests/`](tests/), [`serve/`](serve/), [`benchmarks/`](benchmarks/) | CPU and GPU tests, HTTP and pipe tests, vision and video benchmarks. |
 

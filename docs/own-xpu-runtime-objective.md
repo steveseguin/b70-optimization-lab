@@ -2,6 +2,8 @@
 
 **[October 11 runtime scoreboard: measurements, limits and next levers](../experiments/own-xpu-runtime/SCOREBOARD.md).**
 
+**Related long-term direction (2026-12-27):** [Intel Xe Kernel Blueprint](intel-xe-kernel-blueprint.md) — open two-tier kernel contract and incremental graduation path for `arcane/include/kernels/`.
+
 **Owner decision, 2026-10-10.** This is a long-running objective of the lab,
 alongside the two standing priorities (the Flash-Next line and the LTX live
 stream). It is not a replacement for the current certified lanes; those keep

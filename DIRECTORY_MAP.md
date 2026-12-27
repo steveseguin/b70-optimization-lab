@@ -32,7 +32,7 @@ is a good place for evidence. A second inference tree there would split maintena
 | The engine command or worker pipe | [arcane/tools/](arcane/tools/) contains the C++ entry point, argument parser, tokenizer executable and replay tools. Root [tools/](tools/) serves the whole lab. |
 | Model execution | [arcane/src/](arcane/src/) dispatches checkpoints. [src/models/](arcane/src/models/) contains graph implementations, factories, drafters and model-specific encoders. |
 | Shared code | [arcane/include/](arcane/include/README.md) documents the header library. [loaders/](arcane/include/loaders/) reads weights and tokenizers. [runtime/](arcane/include/runtime/) manages devices, memory, peer transfers and prefix snapshots. |
-| GPU operations | [arcane/include/kernels/](arcane/include/kernels/) groups reusable kernels by operation. See the table below. |
+| GPU operations | [arcane/include/kernels/](arcane/include/kernels/) groups reusable kernels by operation. See the table below and the [Intel Xe kernel blueprint](docs/intel-xe-kernel-blueprint.md) for the cross-engine kernel contract and graduation gates. |
 | Building and bundling | [arcane/scripts/](arcane/scripts/) builds, packages and lints the engine. [arcane/share/](arcane/share/) holds runtime data. `arcane/build/` is local output. |
 | Correctness and timing | [arcane/tests/](arcane/tests/) contains CPU and GPU checks. [arcane/benchmarks/](arcane/benchmarks/) measures vision and video. |
 

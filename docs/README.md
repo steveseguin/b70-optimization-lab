@@ -14,7 +14,7 @@ and guides live.
 | Try images or structured replies | [Screenshot walkthrough](faq.md#vision) · [Video and audio](../README.md#multimodal-inputs) · [Constrained JSON example](faq.md#constrained-json) |
 | Find a compatible checkpoint | [Arcane models and slots](../arcane/README.md#supported-models) · [Weight formats](../arcane/README.md#weight-formats) · [Model recipes](model-recipes.md) |
 | Understand a benchmark | [Arcane charts](#arcane-charts-and-receipts) · [Quality modes](../arcane/README.md#quality-modes) · [Lab scoreboard](../results/scoreboard.md) |
-| Build or extend the engine | [Build instructions](../arcane/README.md#from-this-checkout) · [Architecture](../arcane/ARCHITECTURE.md) · [Contributing](../CONTRIBUTING.md) |
+| Build or extend the engine | [Build instructions](../arcane/README.md#from-this-checkout) · [Architecture](../arcane/ARCHITECTURE.md) · [Intel Xe kernel blueprint](intel-xe-kernel-blueprint.md) · [Contributing](../CONTRIBUTING.md) |
 | Resume lab work | [Current host state](../CURRENT.md) · [Working rules](../AGENTS.md) · [Model effort index](model-effort-index.md) |
 
 ![Arcane request flow from the CLI, HTTP APIs and worker pipe to the model graph, shared kernels and runtime features](assets/arcane-architecture-overview.svg)
@@ -117,7 +117,7 @@ new models. Keep model-specific experiments and results with their evidence.
 | Decide what you can run | [Package catalog](../packages/README.md) · [Reproduction guides](../repro/README.md) · [Certification levels](reproduction-guide-certification.md) · [Portability checks](portability-replay.md) |
 | Verify a claim | [Result packets](../results/README.md) · [Structured data](../data/README.md) · [Patch records](../patches/README.md) · [Experiment notes](../notes/README.md) |
 | Design a test | [Optimization guide](model-optimization-guide.md) · [Research workflow](research-workflow-playbook.md) · [Prompt fixtures](../prompts/README.md) · [Long-context research](long-horizon-context-program.md) |
-| Find previous designs | [Xe runtime objective](own-xpu-runtime-objective.md) · [Early inventory](../experiments/own-xpu-runtime/README.md) · [Qwen3.8 runtime](own-runtime.md) · [SC117 review](sc117-engine-review.md) |
+| Find previous designs | [Xe runtime objective](own-xpu-runtime-objective.md) · [Intel Xe kernel blueprint](intel-xe-kernel-blueprint.md) · [Early inventory](../experiments/own-xpu-runtime/README.md) · [Qwen3.8 runtime](own-runtime.md) · [SC117 review](sc117-engine-review.md) |
 
 The [lab navigator](../tools/lab_navigator.py) and [evidence reader](../tools/lab_evidence.py)
 index passages at a specific revision. Follow their citations for caveats.
