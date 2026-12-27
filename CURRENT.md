@@ -1,5 +1,9 @@
 # Current Workspace State
 
+- Dec 27 (UTC) **Experimental Muse DFlash-2 for Windows Xe-LPG.** Explicit one-shot `--draft` with the matching assistant GGUF and `--spec 1`, `2` or `3` requires lossless F16 KV. Default dispatch, serving and Desktop stay draft-free. [Verification](data/2026-12-27-xe1-muse-draft.json) checked 32 target rows per depth, including every score and positions following rejection. Prompt lookup was tested separately.
+  - models: Codex implementation and validation
+  - playbook: no-change(existing target-logit, rollback and explicit opt-in checks)
+
 - Dec 27 (UTC) **Windows Xe-LPG, Core Ultra 7 265K, single GPU, lossless FP16 KV.** [Muse INT4 paired trials](data/2026-12-27-xe1-muse-tiles.json) matched all 354 generated IDs per arm. Mean prompt processing fell from 24.68 to 18.72 s and process time from 51.01 to 44.33 s across six fresh processes per arm. Verified uniform Q4_K prompt projections use two rows per subgroup for 16–256 rows on Windows Xe-LPG. Set `B70_XE_LPG_MUSE_TILES=0` for the prior path. G31 preprocessing and device code passed comparison. No B70 hardware result is implied. [Qwen4-35B](data/2026-12-27-xe1-qwen4-probe.json) stays in a private test executable. Staged reads reduced peak working set from 48.76 to 24.92 GB. Four prompts matched all 64 IDs of the serial FP32 CPU reference. See the recorded CPU batching discrepancy before broadening support.
   - models: Codex implementation, numerical comparisons, Windows and WSL checks
   - playbook: no-change(existing paired timing, compiler isolation and token comparison procedures)

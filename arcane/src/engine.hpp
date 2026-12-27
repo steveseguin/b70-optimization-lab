@@ -214,7 +214,13 @@ public:
         loopres_guard::check_gguf(gguf, gguf_path);
         cfg = gguf.cfg;
         if (want_fp4_kv) throw std::invalid_argument("--kv fp4 is not supported on Xe-LPG");
+#ifdef _WIN32
+        if (!dflash_dir.empty() && (cfg.arch != "muse-glimmer" || spec_k < 1 || spec_k > 3 ||
+                                    q8_kv || quality != QualityMode::Lossless || serve_mode || mtp_adaptive.enabled))
+            throw std::invalid_argument("Xe-LPG Muse drafting requires lossless FP16 KV, depth 1..3 and one-shot mode");
+#else
         reject_dflash(cfg.arch);
+#endif
         check_xe_lpg_target(cfg.arch, cards.size());
         if (cfg.expert_count > 0)
             throw std::invalid_argument("Xe-LPG supports only dense GGUFs without MoE experts (got " + cfg.arch +
@@ -223,7 +229,12 @@ public:
             throw std::invalid_argument("Xe-LPG " + cfg.arch + " requires --slots 1");
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         if (cfg.arch == "gemma4") graph = make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+#ifdef _WIN32
+        else if (cfg.arch == "muse-glimmer")
+            graph = make_muse_glimmer_graph(gguf, cards, max_ctx, q8_kv, wide_slots, dflash_dir, spec_k);
+#else
         else if (cfg.arch == "muse-glimmer") graph = make_muse_glimmer_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+#endif
         else build_dense_graph(gguf, want_prefix_ckpt, quality);
 #else
         auto apply_mtp = [&](auto& reader) {

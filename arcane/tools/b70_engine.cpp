@@ -1729,7 +1729,12 @@ int main(int argc, char** argv) {
                         "       --chat <message> | --prompt <text> | --tokens <ids> | --serve\n"
                         "       [--vision <mmproj.gguf>]  (Gemma 4 12B gemma4uv or LFM2-VL on Xe-LPG)\n"
                         "       [--prefix-cache-dir <dir> [--prefix-cache-max-bytes <n>]]  (--serve: PC save|load <id>)\n"
+#ifdef _WIN32
+                        "       [--draft <Muse DFlash-2.gguf> --spec 1..3] (experimental, Muse only, lossless, FP16 KV, one-shot)\n"
+                        "No MoE, MTP or --dflash directories on Xe-LPG.\n",
+#else
                         "No MoE GGUFs and no speculative drafters (--draft, --dflash, --mtp, --spec) on Xe-LPG.\n",
+#endif
                         command);
 #else
             std::printf(
@@ -1974,10 +1979,22 @@ int main(int argc, char** argv) {
 #ifdef B70_XE_LPG
         if (!tokenize_only) {
             b70::UniversalEngine::check_xe_lpg_target(detected_arch, cards.size());
+#ifdef _WIN32
+            // Only the single-slot target-verified path has been checked on the Windows SIMD worker.
+            if (!dflash_dir.empty() || (mtp_explicit && mtp_draft > 0))
+                throw std::invalid_argument("Xe-LPG does not support --dflash or MTP");
+            if ((!draft_path.empty() || spec_explicit) &&
+                (detected_arch != "muse-glimmer" || draft_path.empty() || !spec_explicit ||
+                 spec_k < 1 || spec_k > 3 || mode_requested != b70::QualityMode::Lossless ||
+                 q8_kv || serve || lookup_k > 0))
+                throw std::invalid_argument("Xe-LPG drafting requires Muse --draft <DFlash-2.gguf> --spec 1..3 "
+                                            "in lossless one-shot mode with FP16 KV and lookup disabled");
+#else
             // Issues #385 / #417: no drafter is built into the Xe-LPG worker. Fail before --print-dispatch or a load.
             if (!draft_path.empty() || !dflash_dir.empty() || (mtp_explicit && mtp_draft > 0) || spec_explicit)
                 throw std::invalid_argument(
                     "Xe-LPG worker does not support --draft, --dflash, --mtp, or --spec speculative drafters");
+#endif
         }
 #endif
         if (!tokenize_only) b70::loopres_guard::check_path_pre_dispatch(model_path);
@@ -2551,7 +2568,7 @@ int main(int argc, char** argv) {
             // Static and dynamic --print-dispatch both run the pure-CPU DFlash-2
             // check here; UniversalEngine revalidates on an actual launch. Never
             // load a Muse pack DSO just to inspect dispatch.
-#ifndef B70_XE_LPG
+#if !defined(B70_XE_LPG) || defined(_WIN32)
             if (print_dispatch) {
                 try {
                     b70::GGUFFile draft(draft_path, b70::GGUFFile::SingleFileOnly{});
