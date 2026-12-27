@@ -1,0 +1,156 @@
+{
+  "models": "Codex integration and hardware checks",
+  "playbook": "no-change(existing device-isolation, exact-token and UI regression checks)",
+  "revision": "8c6e6c67ab8b773efcbd136f8aadd70e7f6234be",
+  "desktop": "b2e650a1f06488c20f34a787b15fae7aa489fcc3",
+  "compiler": "Windows IntelLLVM 2026.2.1, VS 2022 x64. Both targets linked with warnings.",
+  "graphics": "Core Ultra 7 265K integrated Xe-LPG 8086:7d67, driver 32.0.101.9261",
+  "scope": "Only the 265K integrated GPU was used for inference. G31 checks are cross-build and CPU only. WSL tests are CPU only.",
+  "xe1-worker": {
+    "aot_target": "spir64",
+    "xe_lpg": true,
+    "gemma4uv": true,
+    "muse_glimmer": true,
+    "arcane_exe_sha256": "f17879069cc74b286bf94300fdb51d39438580106eb3cce4900ac029e0da45a7",
+    "startup": "Windows startup, hard link, UTF-8 token IDs and tokenizer framing passed",
+    "tokenizer_sha256": "2a3bebc997cbde080e6269f32debed608a3a64ea44ed42906200f1fc24916999"
+  },
+  "xe2-control": {
+    "aot_target": "intel_gpu_bmg_g31",
+    "xe_lpg": false,
+    "gemma4uv": true,
+    "muse_glimmer": true,
+    "arcane_exe_sha256": "9a03a62dea596739b814cc1b9a6bf9433b04319b38fb87168a23d15dabef00c6",
+    "startup": "Windows startup, hard link, UTF-8 token IDs and tokenizer framing passed",
+    "tokenizer_sha256": "b50a8084e9f07720a3bdf9e5901d2840ac44a482f7a40a94fb753a0e58f34a4e"
+  },
+  "dispatch": [
+    "PASS plain",
+    "PASS lookup",
+    "PASS depth 1",
+    "PASS depth 2",
+    "PASS depth 3",
+    "PASS other arch",
+    "PASS no depth",
+    "PASS no draft",
+    "PASS too deep",
+    "PASS incompatible file",
+    "PASS dflash directory",
+    "PASS streaming",
+    "PASS lookup conflicts",
+    "PASS MTP",
+    "PASS quality mode",
+    "PASS compressed KV",
+    "PASS wide"
+  ],
+  "projection": [
+    "PASS type=8 N=67 K=256 (36 exact comparisons)",
+    "PASS type=8 N=67 K=2560 (36 exact comparisons)",
+    "PASS type=8 N=67 K=3840 (36 exact comparisons)",
+    "PASS type=8 N=67 K=10240 (36 exact comparisons)",
+    "PASS type=8 N=67 K=15360 (36 exact comparisons)",
+    "PASS type=12 N=65 K=256 (36 exact comparisons)",
+    "PASS type=12 N=65 K=6656 (36 exact comparisons)",
+    "PASS type=12 N=65 K=19968 (36 exact comparisons)"
+  ],
+  "small_qwen": [
+    "'qwen2.5-0.5b-instruct-q8_0.gguf' passed 5 prompts and 73 tokens",
+    "'Qwen3-0.6B-Q4_K_M.gguf' passed 5 prompts and 80 tokens"
+  ],
+  "standalone": {
+    "test_xe_lpg_muse_draft.exe": {
+      "sha256": "e62567e4300860d07aa233a6bbf2f4fe4b0bf0c92d0217918239a7af45c127a0",
+      "size": 19517440
+    },
+    "test_xe_lpg_muse_tiles.exe": {
+      "sha256": "a0079cd8f4e23d0156c193d72ef6ddd44046ac2236514f792eba8b89cdd487df",
+      "size": 17081344
+    },
+    "test_xe_lpg_qwen4_expert.exe": {
+      "sha256": "68ac9cb3e605f0b50bafd0cba4282ee1416c3a322280366435aa689c907ed32a",
+      "size": 17178112
+    },
+    "test_xe_lpg_qwen4_ops.exe": {
+      "sha256": "108ed182b282f0a2999cbf6c86f6c68c51a06b92a34932e0872b5d07562ce865",
+      "size": 17275904
+    },
+    "test_xe_lpg_qwen4_q6_head.exe": {
+      "sha256": "4c96cf231822f4cf3f98b0c8c06d731d75b13e0b33321080262f0437b5f3293f",
+      "size": 16466432
+    }
+  },
+  "desktop_smoke": {
+    "pass_lines": 739,
+    "selected": [
+      "PASS recover after cancellation",
+      "PASS missing file preserves worker",
+      "PASS model replacement",
+      "PASS replacement answers",
+      "PASS close releases worker",
+      "PASS close during load releases worker"
+    ]
+  },
+  "desktop_models": {
+    "12B": [
+      "PASS worker ready",
+      "Intel(R) Graphics Â· Xe-LPG gemma4",
+      "PASS completed chat",
+      "PASS expected 63, received 63"
+    ],
+    "E4B": [
+      "PASS worker ready",
+      "Intel(R) Graphics Â· Xe-LPG gemma4",
+      "PASS completed chat",
+      "PASS expected 63, received 63"
+    ],
+    "vision": [
+      "PASS worker ready",
+      "Intel(R) Graphics Â· Xe-LPG gemma4",
+      "PASS detected projector and worker vision capability",
+      "PASS completed chat",
+      "PASS expected red, received Red",
+      "PASS completed chat",
+      "PASS expected blue, received Blue"
+    ],
+    "muse": [
+      "PASS worker ready",
+      "Intel(R) Graphics Â· Xe-LPG muse-glimmer",
+      "PASS completed chat",
+      "PASS expected 63, received 63"
+    ]
+  },
+  "portable_sha256": "f17879069cc74b286bf94300fdb51d39438580106eb3cce4900ac029e0da45a7",
+  "portable_control_sha256": "d1c5fc1318fd812667e6dcbb6b13cffc5c0135348a710b027dc8939ba75dacdb",
+  "linux": [
+    "Ran 17 tests in 6.314s",
+    "OK",
+    "Ran 4 tests in 0.996s",
+    "OK",
+    "W39_CPU_TEST PASS",
+    "W40_CPU_TEST PASS",
+    "Ran 6 tests in 0.894s",
+    "OK",
+    "Ran 6 tests in 2.092s",
+    "OK",
+    "W41_CPU_TEST PASS",
+    "W42_CPU_TEST PASS",
+    "Ran 6 tests in 3.323s",
+    "OK",
+    "test_muse_2aj_q8s8_q4k_cpu: all 32 checks passed",
+    "test_muse_2ak_iq_wiring_cpu: checks=170 failures=0 -> PASS",
+    "test_muse_2al_k23_wiring_cpu: checks=681 failures=0 -> PASS",
+    "CPU_MUSE_2R_LOADER PASS checks=377 failures=0",
+    "[100%] Built target arcane_tokenizer",
+    "@@READY tokenizer",
+    "@@IDS 9707",
+    "@@BYE"
+  ],
+  "system_event_check": "0 system warnings/errors from display, graphics, WHEA or resource exhaustion providers since the start of this campaign",
+  "rerun_scores": [
+    "depth=0 rows=32 logits=6465536 device_bytes=16087694404 accepted=0/0 rejections=0 post_rejection_steps=0",
+    "depth=1 rows=32 logits=6465536 device_bytes=18085615680 accepted=12/18 rejections=6 post_rejection_steps=6",
+    "depth=2 rows=32 logits=6465536 device_bytes=18085615680 accepted=17/28 rejections=8 post_rejection_steps=8",
+    "depth=3 rows=32 logits=6465536 device_bytes=18085615680 accepted=16/44 rejections=12 post_rejection_steps=12",
+    "PASS: all target logits, greedy IDs and committed positions match"
+  ]
+}

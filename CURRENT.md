@@ -1,5 +1,9 @@
 # Current Workspace State
 
+- Dec 27 (UTC) **[Windows Xe-LPG integration checks](notes/windows-xe-lpg/2026-12-27-optimization-closeout.md).** Xe-LPG and G31 linked and passed startup. Windows SIMD projection, small Qwen, Desktop cancellation and model switching, Gemma 12B red/blue and the WSL CPU suites passed. [30 fresh Muse runs](data/2026-12-27-xe1-muse-integrated.json) matched 1,770 IDs. Mean process seconds were 47.03 plain, 41.75 with lookup and 42.37 / 40.06 / 39.74 at DFlash-2 depths 1 / 2 / 3. Builds overlapped part of the run. Keep drafting optional. No physical B70 runs or deployment changes.
+  - models: Codex integration checks and analysis
+  - playbook: no-change(existing device isolation, exact-token and UI checks)
+
 - Dec 27 (UTC) **Experimental Muse DFlash-2 for Windows Xe-LPG.** Explicit one-shot `--draft` with the matching assistant GGUF and `--spec 1`, `2` or `3` requires lossless F16 KV. Default dispatch, serving and Desktop stay draft-free. [Verification](data/2026-12-27-xe1-muse-draft.json) checked 32 target rows per depth, including every score and positions following rejection. Prompt lookup was tested separately.
   - models: Codex implementation and validation
   - playbook: no-change(existing target-logit, rollback and explicit opt-in checks)
