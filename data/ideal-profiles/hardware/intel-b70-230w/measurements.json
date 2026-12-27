@@ -1,0 +1,293 @@
+{
+  "source": "B70-RESULTS.zip",
+  "sha256": "07fe07cc96c3bdec4935b31448e4c4d3f49387cfeb52255b7207583de69094e6",
+  "sourceTime": "2026-12-27T00:58:00.951289+00:00",
+  "pci": "0000:43:00.0",
+  "subsystemVendor": "0x8086",
+  "subsystemDevice": "0x1701",
+  "powerCapW": 230,
+  "maxClockMHz": 2800,
+  "device": {
+    "device_name": "Intel(R) Arc(TM) Pro B70 Graphics",
+    "vendor": "Intel(R) Corporation",
+    "driver_version": "1.18.40734+11",
+    "max_compute_units": 256,
+    "global_mem_size_bytes": 34242297856,
+    "global_mem_cache_size_bytes": 25165824,
+    "local_mem_size_bytes": 131072,
+    "max_work_group_size": 1024,
+    "in_order_queue": true,
+    "enable_profiling": true
+  },
+  "hostPcie": {
+    "generation": 4,
+    "lanes": 16,
+    "speed": "16.0 GT/s PCIe"
+  },
+  "driver": "1.18.40734+11",
+  "compiler": "Intel(R) oneAPI DPC++/C++ Compiler 2026.3.0 (2026.3.0.20261206)",
+  "arcaneCheckout": "6bdd8ec095893e41953656aca29c51635112020c",
+  "arcaneBinarySha256": "4ed07c6a1287e3c96e353b4b4a1722095cfa03d2ca5cb3848a3386e9e8b40a51",
+  "sourceOfForecast": "11caa64e509d2c7e5ef02a199d4d535da36f434b",
+  "measuredInference": false,
+  "gpuFaultDeltaReported": 0,
+  "ccsEffectiveGBps": {
+    "all_zeros": {
+      "read_only": 1233.0043028040832,
+      "write_only": 838.65507296249,
+      "copy": 2317.42861770554,
+      "d2d_memcpy": 2699.115347058467
+    },
+    "linear_stride": {
+      "read_only": 794.5668092266324,
+      "write_only": 575.668398376909,
+      "copy": 599.2981094560384,
+      "d2d_memcpy": 637.612671892128
+    },
+    "murmur3_rand": {
+      "read_only": 574.4174212235284,
+      "write_only": 576.6669844947648,
+      "copy": 517.986471217392,
+      "d2d_memcpy": 543.7528073518315
+    }
+  },
+  "pinnedTransfers": [
+    {
+      "direction": "pinned_h2d",
+      "bytes": 4,
+      "eventGBps": 0.0027425440316055398,
+      "wallUs": 26.625
+    },
+    {
+      "direction": "pinned_d2h",
+      "bytes": 4,
+      "eventGBps": 0.0027434842249657067,
+      "wallUs": 26.795
+    },
+    {
+      "direction": "pinned_h2d",
+      "bytes": 64,
+      "eventGBps": 0.043880704505688636,
+      "wallUs": 26.575
+    },
+    {
+      "direction": "pinned_d2h",
+      "bytes": 64,
+      "eventGBps": 0.04389574759945131,
+      "wallUs": 26.5845
+    },
+    {
+      "direction": "pinned_h2d",
+      "bytes": 4096,
+      "eventGBps": 2.537008605046401,
+      "wallUs": 26.69
+    },
+    {
+      "direction": "pinned_d2h",
+      "bytes": 4096,
+      "eventGBps": 2.8093278463648836,
+      "wallUs": 26.836
+    },
+    {
+      "direction": "pinned_h2d",
+      "bytes": 65536,
+      "eventGBps": 13.67755415081631,
+      "wallUs": 108.2685
+    },
+    {
+      "direction": "pinned_d2h",
+      "bytes": 65536,
+      "eventGBps": 25.167434715821813,
+      "wallUs": 106.74000000000001
+    },
+    {
+      "direction": "pinned_h2d",
+      "bytes": 1048576,
+      "eventGBps": 27.654560544027593,
+      "wallUs": 96.48599999999999
+    },
+    {
+      "direction": "pinned_d2h",
+      "bytes": 1048576,
+      "eventGBps": 28.29593190340094,
+      "wallUs": 94.858
+    },
+    {
+      "direction": "pinned_h2d",
+      "bytes": 4194304,
+      "eventGBps": 28.486172235805483,
+      "wallUs": 170.8105
+    },
+    {
+      "direction": "pinned_d2h",
+      "bytes": 4194304,
+      "eventGBps": 28.46606580519057,
+      "wallUs": 171.101
+    },
+    {
+      "direction": "pinned_h2d",
+      "bytes": 16777216,
+      "eventGBps": 28.682850663612633,
+      "wallUs": 608.6625
+    },
+    {
+      "direction": "pinned_d2h",
+      "bytes": 16777216,
+      "eventGBps": 28.52026334244671,
+      "wallUs": 611.438
+    },
+    {
+      "direction": "pinned_h2d",
+      "bytes": 67108864,
+      "eventGBps": 28.733041934131798,
+      "wallUs": 2359.474
+    },
+    {
+      "direction": "pinned_d2h",
+      "bytes": 67108864,
+      "eventGBps": 28.35679460446604,
+      "wallUs": 2389.8705
+    },
+    {
+      "direction": "pinned_h2d",
+      "bytes": 268435456,
+      "eventGBps": 28.74393967396856,
+      "wallUs": 9365.3025
+    },
+    {
+      "direction": "pinned_d2h",
+      "bytes": 268435456,
+      "eventGBps": 28.484048798635833,
+      "wallUs": 9449.9215
+    },
+    {
+      "direction": "pinned_h2d",
+      "bytes": 536870912,
+      "eventGBps": 28.74401969925991,
+      "wallUs": 18705.913999999997
+    },
+    {
+      "direction": "pinned_d2h",
+      "bytes": 536870912,
+      "eventGBps": 28.50397557694758,
+      "wallUs": 18862.147
+    }
+  ],
+  "hostFit": {
+    "GBps": 28.74401969925991,
+    "delayUs": 26.572773449897767,
+    "method": "512 MiB event rate. Median wall residual across 4, 64 and 4096 byte payloads. Only a small and bulk transfer approximation."
+  },
+  "launch": {
+    "deviceUs": 0.521,
+    "syncWallUs": 24.6965,
+    "batched1000": {
+      "batch_n": 1000,
+      "reps": 20,
+      "host_enqueue_us_per_kernel": {
+        "median": 20.181628500000002,
+        "p10": 20.1608121,
+        "p90": 20.2127916,
+        "min": 20.149959,
+        "max": 20.224108,
+        "mean": 20.184908900000003
+      },
+      "total_wall_us_per_kernel": {
+        "median": 20.2057335,
+        "p10": 20.1847272,
+        "p90": 20.2370039,
+        "min": 20.173704,
+        "max": 20.248033,
+        "mean": 20.2090823
+      },
+      "gpu_kernel_dur_ns": {
+        "median": 521,
+        "p10": 417,
+        "p90": 521,
+        "min": 416,
+        "max": 2084,
+        "mean": 515.59445
+      },
+      "gpu_inter_kernel_gap_ns": {
+        "median": 19479,
+        "p10": 18854,
+        "p90": 20313,
+        "min": 104,
+        "max": 50729,
+        "mean": 19625.192292292293
+      },
+      "checksum_ok": true
+    }
+  },
+  "peakProbes": {
+    "peak_bf16_xmx": {
+      "kernel": "peak_bf16_xmx_dpas8x8_es16",
+      "total_flops": 274877906944,
+      "tflops_gpu": {
+        "median": 183.20100808241972,
+        "p10": 182.8831803811588,
+        "p90": 183.21370736906232,
+        "min": 180.13700880638663,
+        "max": 183.21370736906232,
+        "mean": 182.89589046953066
+      },
+      "checksum_ok": true
+    },
+    "peak_int8_xmx": {
+      "kernel": "peak_int8_xmx_dpas8x8_es16",
+      "total_ops": 549755813888,
+      "tops_gpu": {
+        "median": 366.376621112267,
+        "p10": 366.3486907783408,
+        "p90": 366.42765897226707,
+        "min": 366.3258415663321,
+        "max": 366.42765897226707,
+        "mean": 366.3817758536983
+      },
+      "checksum_ok": true
+    },
+    "peak_fp32_fma": {
+      "kernel": "peak_fp32_fma_simd32",
+      "total_flops": 34359738368,
+      "tflops_gpu": {
+        "median": 22.881063756478632,
+        "p10": 22.87789487673741,
+        "p90": 22.882822263873923,
+        "min": 22.87789487673741,
+        "max": 22.884248755542945,
+        "mean": 22.880910049091007
+      },
+      "checksum_ok": true
+    }
+  },
+  "bestSquareFp16TFLOPs": 138.4593,
+  "singleCardTorch": {
+    "python": "3.12.13",
+    "torch": "2.14.0+xpu",
+    "device_count": 1,
+    "device_name": "Intel(R) Arc(TM) Pro B70 Graphics",
+    "total_memory_bytes": 34242297856,
+    "max_compute_units": 256,
+    "transformers": "5.17.0",
+    "safetensors": "0.8.0"
+  },
+  "torchPowerLimitSamples": 6,
+  "torchTelemetrySamples": 21,
+  "matrixCases": 162,
+  "matrixSamples": 1620,
+  "rawCppTimedSamples": {
+    "vram": 120,
+    "cache": 400,
+    "slm": 10,
+    "gemv": 160,
+    "link": 456,
+    "launch": 900
+  },
+  "controlReadChecksumsRecomputed": 3,
+  "limits": [
+    "No raw sample arrays for batched launches or ESIMD peaks. These values come from summaries.",
+    "Telemetry sampled the PyTorch phase. The C++ phases have no matching clock or power series.",
+    "Logical bandwidth is pattern dependent. No physical DRAM counter readings.",
+    "No model weights, inference runs, actual routed expert traces or kernel-to-stage mappings."
+  ]
+}

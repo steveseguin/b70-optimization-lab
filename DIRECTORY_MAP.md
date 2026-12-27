@@ -65,7 +65,7 @@ output lengths, cache policy and quality check with the measurement.
 | [benchmarks/](benchmarks/) | Standalone lab probes, including MiniMax operator comparisons. |
 | [prompts/](prompts/) | Reusable prompt fixtures and quality checks. |
 | [notes/](notes/) | Dated lab journal, decisions, failures and the [Arcane tracker](notes/2026-12-06-master-tracker-and-north-star.md). |
-| [data/](data/) | Structured measurements, payloads, logs and submission responses. Each run directory keeps its inputs and outputs together. |
+| [data/](data/) | Structured measurements, payloads, logs and submission responses. Each run directory keeps its inputs and outputs together. See [ideal inference profiles](data/ideal-profiles/) for modeled budgets. |
 | [patches/](patches/) | Source deltas and snapshots needed to replay a particular result. |
 | [results/](results/) | Reviewed model packets, scoreboards and closeouts. Check each packet's scope and status. |
 | [community/](community/) | Outside contributions and [field reports](community/field-reports/). Keep original attribution and distinguish lab reruns. |

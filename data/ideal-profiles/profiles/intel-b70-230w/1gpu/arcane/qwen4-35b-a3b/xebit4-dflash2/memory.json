@@ -1,0 +1,106 @@
+{
+  "ranks": [
+    {
+      "rank": 0,
+      "weights": 20120187392,
+      "kv": 183887360,
+      "state": 159707136,
+      "draft": 440867007,
+      "lookup": 0,
+      "scratch": 1006412912,
+      "peakWorkspace": {
+        "tokenAndArgmax": 17520,
+        "hidden": 255918080,
+        "ple": 234881024,
+        "attention": 176160768,
+        "index": 26222592,
+        "delta": 235929600,
+        "experts": 69337088,
+        "logits": 7946240
+      },
+      "peakAt": {
+        "phase": "allocation",
+        "position": 0,
+        "startUs": 0
+      },
+      "peakOperation": "reserve Arcane working buffers",
+      "peak": 21911061807
+    }
+  ],
+  "host": {
+    "lookup": 20800465920,
+    "kv": 0,
+    "experts": 0,
+    "draft": 135109824,
+    "pleBuffer": 16777216,
+    "lookupMetadata": 280
+  },
+  "arcane": {
+    "kv": {
+      "keysAndValues": 167772160,
+      "rawIndex": 10869760,
+      "pooledIndex": 5245440
+    },
+    "state": {
+      "ssm": 125829120,
+      "convolution": 23592960,
+      "ple": 2359296,
+      "replay": 7925760
+    },
+    "chunk": 2048,
+    "blocks": 2049,
+    "pool": true,
+    "slabs": 8,
+    "deferred": true,
+    "convBytes": 98304,
+    "pleBytes": 294912,
+    "replayRowBytes": 33024,
+    "matrixBytes": 2097152,
+    "shortlistMap": 327680,
+    "scratch": {
+      "tokenAndArgmax": 17520,
+      "hidden": 255918080,
+      "ple": 234881024,
+      "attention": 176160768,
+      "index": 26222592,
+      "delta": 235929600,
+      "experts": 69337088,
+      "logits": 7946240
+    },
+    "revision": "11caa64e509d2c7e5ef02a199d4d535da36f434b"
+  },
+  "draftBuffers": {
+    "ringBytes": 20971520,
+    "featureBytes": 104857600,
+    "activationBytes": 1081344,
+    "attentionBytes": 2129920,
+    "frequencies": 256,
+    "logitBytes": 6952960,
+    "candidateBytes": 43967,
+    "slotBytes": 0,
+    "hostMirror": 135109824
+  },
+  "reservedKV": 183887360,
+  "lookupWorkingSetUpperBytes": 276758528,
+  "lookupPages": {
+    "reservedBytes": 20800465920,
+    "committedBytes": 20800465920,
+    "workingSetUpperBytes": 276758528,
+    "pageBytes": 4096,
+    "assumption": "preloaded"
+  },
+  "loadStagingBytes": 1017118720,
+  "loadPolicy": "One runtime tensor staged in host RAM at a time",
+  "hostPeak": 20952353240,
+  "peak": 21911061807,
+  "loadPeakHost": 21969471960,
+  "hostPeakOperation": "stage largest tensor",
+  "traffic": {
+    "minimumReads": 95845613568,
+    "modeledReadsAndWrites": 253793561940,
+    "storageBytes": 0,
+    "measuredDRAM": null,
+    "scope": "Per-rank stages. Compulsory reads assume at most one cache capacity survives each boundary. Scratch and writes excluded from the floor."
+  },
+  "placementPolicy": "Reserve full slot KV and state slabs. Use the larger of named Arcane workspaces and modeled stage scratch. Optional kernel buffers excluded."
+}

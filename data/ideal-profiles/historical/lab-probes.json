@@ -1,0 +1,292 @@
+{
+  "schema": "mlbottleneck.b70-lab.v1",
+  "repository": "steveseguin/b70-optimization-lab",
+  "revision": "11caa64e509d2c7e5ef02a199d4d535da36f434b",
+  "stream": {
+    "source": "experiments/deepseek-v4-flash-reap-xpu-b70/data/b70-bandwidth-recovery-investigation-20260720.json",
+    "method": "experiments/deepseek-v4-flash-reap-xpu-b70/scripts/b70-stream-bandwidth.cpp",
+    "access": "4 GiB incompressible streaming read, WG 128, 4 waves/CU",
+    "bytes": 4294967296,
+    "seconds": 65,
+    "clockMHz": 2800,
+    "powerLimitWatts": 230,
+    "driver": null,
+    "meanWatts": [
+      174.89,
+      183.38,
+      177.67,
+      182.48
+    ],
+    "eventMedianGBps": [
+      582.829,
+      576.473,
+      577.806,
+      579.072
+    ],
+    "wallGBps": [
+      577.377,
+      573.017,
+      574.215,
+      575.638
+    ],
+    "singleCard5sGBps": 584.863,
+    "scope": "Effective read rates. Mixed traffic and counter-measured DRAM rates remain unknown."
+  },
+  "cache": {
+    "sources": [
+      "archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-rep2/logs/out-l1.txt",
+      "archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-rep2/logs/out-l2.txt"
+    ],
+    "method": "archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-rep2/dots/bench_lat.cpp",
+    "bytes": 25165824,
+    "computeUnits": 256,
+    "maxClockMHz": 2800,
+    "freeGiBAtProbe": 31.84,
+    "probe": "BW3@64",
+    "workingSetBytes": 5898240,
+    "hotMedianUs": [
+      2.4,
+      2.4
+    ],
+    "coldMedianUs": [
+      10.73,
+      10.73
+    ],
+    "scope": "SYCL global memory cache capacity. The zero-filled probe illustrates reuse only."
+  },
+  "launch": {
+    "sources": [
+      "archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-rp-r1-out.txt",
+      "archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-rp-r2-out.txt",
+      "archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-rp-r3-out.txt"
+    ],
+    "method": "archive/own-xpu-runtime-legacy/engine/tools/bench/bench_route_pick.cpp",
+    "probe": "V7 empty kernel, one workgroup, in-order SYCL queue",
+    "eventsPerRun": 200,
+    "p10Us": [
+      0.42,
+      0.52,
+      0.42
+    ],
+    "medianUs": [
+      0.52,
+      0.52,
+      0.52
+    ],
+    "p90Us": [
+      1.98,
+      1.35,
+      1.04
+    ],
+    "scope": "Device command start to end. CPU submission, queue delay and host synchronization are excluded."
+  },
+  "host": {
+    "sources": [
+      "archive/own-xpu-runtime-legacy/stage2/packet55-feasibility/evidence-copy/h2d-r2a-summary.json",
+      "archive/own-xpu-runtime-legacy/stage2/packet55-feasibility/evidence-copy/h2d-r2b-summary.json"
+    ],
+    "method": "archive/own-xpu-runtime-legacy/stage2/packet55-feasibility/h2d/summarize.py",
+    "card": 2,
+    "pci": "0000:43:00.0",
+    "copyQueue": 0,
+    "samplesPerCell": 30,
+    "clockResolutionNs": 52,
+    "envelope": [
+      [
+        7884800,
+        312.416,
+        312.416
+      ],
+      [
+        9856000,
+        389.74,
+        389.48
+      ],
+      [
+        11827200,
+        464.724,
+        465.088
+      ],
+      [
+        13798400,
+        539.162,
+        540.956
+      ],
+      [
+        15769600,
+        598.806,
+        605.176
+      ],
+      [
+        17740800,
+        642.798,
+        633.594
+      ],
+      [
+        19712000,
+        701.818,
+        702.624
+      ],
+      [
+        9318400,
+        368.524,
+        368.524
+      ],
+      [
+        11648000,
+        459.862,
+        459.654
+      ],
+      [
+        13977600,
+        543.582,
+        548.496
+      ],
+      [
+        16307200,
+        620.568,
+        630.604
+      ],
+      [
+        18636800,
+        683.566,
+        699.504
+      ],
+      [
+        20966400,
+        740.48,
+        741.754
+      ],
+      [
+        23296000,
+        819.104,
+        819.26
+      ]
+    ],
+    "small": {
+      "source": "archive/own-xpu-runtime-legacy/stage2/packet87t-transfer-micro/RESULT.json",
+      "method": "archive/own-xpu-runtime-legacy/stage2/packet87t-transfer-micro/microbench.cpp",
+      "probe": "hidden/import_us",
+      "card": 2,
+      "bytes": 5120,
+      "samples": 200,
+      "medianUs": 7.819995516911149,
+      "p90Us": 8.436007192358375,
+      "busyMedianUs": 9.828989277593791,
+      "busyP90Us": 10.860007023438811
+    },
+    "scope": "Small transfers include host handoff and completion wait. Bulk timing uses the copy queue. Interpolating these different paths is an assumption."
+  },
+  "matrix": {
+    "source": "experiments/ltx25-b70/notes/gemm-ceiling-and-block-decomposition.md",
+    "method": "experiments/ltx25-b70/scripts/gemm-peak-probe.py",
+    "card": 3,
+    "dtype": "BF16",
+    "warmup": 8,
+    "iterations": 30,
+    "mixedCopyGBps": 527.8,
+    "shapes": [
+      {
+        "m": 256,
+        "k": 4096,
+        "n": 4096,
+        "meanUs": 71,
+        "tflops": 121.1
+      },
+      {
+        "m": 256,
+        "k": 4096,
+        "n": 16384,
+        "meanUs": 266,
+        "tflops": 129
+      },
+      {
+        "m": 256,
+        "k": 16384,
+        "n": 4096,
+        "meanUs": 387,
+        "tflops": 88.9
+      },
+      {
+        "m": 26,
+        "k": 4096,
+        "n": 4096,
+        "meanUs": 54,
+        "tflops": 16.1
+      }
+    ],
+    "denseSquareRangeTFLOPS": [
+      145,
+      156
+    ],
+    "squareSizes": [
+      4096,
+      8192
+    ],
+    "xebit4": {
+      "source": "arcane/include/kernels/quant/xe2_xebit4.hpp",
+      "card": 4,
+      "kernel": "EsimdXeBit4XmxKernel<4,4,2,128,true>",
+      "groups": [
+        "gdn_qkv_gate",
+        "gdn_out",
+        "qsa_qkv"
+      ],
+      "approximateTFLOPS": 76,
+      "registers": 128,
+      "spillBytes": 0,
+      "localBytes": 0,
+      "rows": null
+    },
+    "scope": "Reference only. Rounded PyTorch GEMM wall timings and Arcane kernel estimates have different arithmetic and stage boundaries."
+  },
+  "experts": {
+    "source": "results/code-swarm-wave26y.md",
+    "card": 4,
+    "driver": "NEO 26.44",
+    "compiler": "IGC 2.43.9",
+    "layer": {
+      "scope": "Complete XeBit4 MoE layer, Zipf 0.8 cold ABBA",
+      "rows": [
+        512,
+        1024,
+        1839,
+        2048
+      ],
+      "beforeUs": [
+        925,
+        1074,
+        1303,
+        1382
+      ],
+      "afterUs": [
+        884,
+        1026,
+        1249,
+        1323
+      ]
+    },
+    "gateUp": {
+      "scope": "Profiled gate/up only",
+      "tokens": 3676,
+      "steps": 2,
+      "beforeMsPerStep": 23.49,
+      "afterMsPerStep": 21.674,
+      "effectiveGBps": 528.3,
+      "dramGBps": null
+    }
+  },
+  "applied": {
+    "bandwidth": 579.045,
+    "launchUs": 0.52,
+    "cache": 25165824,
+    "hostGBps": 25.786763875780952,
+    "hostLinkUs": 7.621444042027993
+  },
+  "catalogPeaks": {
+    "bandwidth": 608,
+    "link": 64,
+    "matrix": 183.5,
+    "vector": 22.94
+  }
+}

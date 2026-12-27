@@ -1,0 +1,36 @@
+source_id,engine,format,mode,kv,workload,prompt,output,prefill_tok_s,decode_tok_s,steps,accepted,proposed,url
+nd-arcane-1.6-qwen4-xebit4-1x,1.6,XeBit4,lossless,f16,code,72,256,1016,348.04,53,202,325,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-xebit4-1x,1.6,XeBit4,lossless,f16,math,89,256,1157.9,367.59,50,205,306,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-xebit4-1x,1.6,XeBit4,lossless,f16,prose,62,256,837.7,202.68,123,132,351,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-xebit4-1x,1.6,XeBit4,balanced,q8_0,code,72,256,1292.1,410.37,48,207,298,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-xebit4-1x,1.6,XeBit4,balanced,q8_0,math,89,256,1426.5,398.99,48,207,306,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-xebit4-1x,1.6,XeBit4,balanced,q8_0,prose,62,256,959.4,190.29,134,121,362,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-xebit4-1x,1.6,XeBit4,speed,q8_0,code,72,256,1269.3,459.58,41,214,275,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-xebit4-1x,1.6,XeBit4,speed,q8_0,math,89,256,1507.1,491.87,38,217,259,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-xebit4-1x,1.6,XeBit4,speed,q8_0,prose,62,256,975.5,209.94,117,138,353,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-ud4-1x,1.6,UD-Q4_K_XL,lossless,f16,code,72,256,1034.1,288.33,50,205,302,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-ud4-1x,1.6,UD-Q4_K_XL,lossless,f16,math,89,256,1313.8,298.83,47,208,295,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-ud4-1x,1.6,UD-Q4_K_XL,lossless,f16,prose,62,256,1117.2,171.12,114,141,350,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-ud4-1x,1.6,UD-Q4_K_XL,balanced,q8_0,code,72,256,845.1,319.98,56,199,318,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-ud4-1x,1.6,UD-Q4_K_XL,balanced,q8_0,math,89,256,905.6,341.15,51,204,315,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-ud4-1x,1.6,UD-Q4_K_XL,balanced,q8_0,prose,62,256,886.3,160.79,132,123,366,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-ud4-1x,1.6,UD-Q4_K_XL,speed,q8_0,code,72,256,837.4,329.65,54,201,315,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-ud4-1x,1.6,UD-Q4_K_XL,speed,q8_0,math,89,256,898.8,423.35,40,215,275,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-ud4-1x,1.6,UD-Q4_K_XL,speed,q8_0,prose,62,256,877,192.16,107,148,353,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-iq3s-1x,1.6,GSQ-RCO IQ3_S,lossless,f16,code,72,256,1068.2,221.83,51,204,307,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-iq3s-1x,1.6,GSQ-RCO IQ3_S,lossless,f16,math,89,256,1148,234.15,47,208,295,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-iq3s-1x,1.6,GSQ-RCO IQ3_S,lossless,f16,prose,62,256,419,137.59,122,133,361,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-iq3s-1x,1.6,GSQ-RCO IQ3_S,balanced,q8_0,code,72,256,1026.5,411.95,46,209,294,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-iq3s-1x,1.6,GSQ-RCO IQ3_S,balanced,q8_0,math,89,256,1018.6,435.71,43,212,279,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-iq3s-1x,1.6,GSQ-RCO IQ3_S,balanced,q8_0,prose,62,256,995.8,175.85,129,126,353,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-iq3s-1x,1.6,GSQ-RCO IQ3_S,speed,q8_0,code,72,256,1025.6,354.4,56,199,312,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-iq3s-1x,1.6,GSQ-RCO IQ3_S,speed,q8_0,math,89,250,1018.1,438.3,41,208,273,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.6-qwen4-iq3s-1x,1.6,GSQ-RCO IQ3_S,speed,q8_0,prose,62,256,994.1,206.45,106,149,372,https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json
+nd-arcane-1.7e-qwen4-xebit4-1x-lossless,1.7e,XeBit4,lossless,f16,,8192,192,3757.7,302.21,,,,https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json
+nd-arcane-1.7e-qwen4-xebit4-1x-lossless,1.7e,XeBit4,lossless,f16,,32768,192,3475.9,288.28,,,,https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json
+nd-arcane-1.7e-qwen4-xebit4-1x-lossless,1.7e,XeBit4,lossless,f16,,65536,192,3305.4,285.78,,,,https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json
+nd-arcane-1.7e-qwen4-xebit4-1x-lossless,1.7e,XeBit4,lossless,f16,,128000,192,3084.3,278.3,,,,https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json
+nd-arcane-1.7e-qwen4-xebit4-1x-balanced,1.7e,XeBit4,balanced,q8_0,,8192,192,3181.1,307.33,,,,https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json
+nd-arcane-1.7e-qwen4-xebit4-1x-balanced,1.7e,XeBit4,balanced,q8_0,,32768,192,2808.1,287.24,,,,https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json
+nd-arcane-1.7e-qwen4-xebit4-1x-balanced,1.7e,XeBit4,balanced,q8_0,,65536,192,2661.3,297.42,,,,https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json
+nd-arcane-1.7e-qwen4-xebit4-1x-balanced,1.7e,XeBit4,balanced,q8_0,,128000,192,2505.3,303.08,,,,https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json

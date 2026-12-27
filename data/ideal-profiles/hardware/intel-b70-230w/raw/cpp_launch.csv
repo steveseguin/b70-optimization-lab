@@ -1,0 +1,10 @@
+group,case,bytes,samples_or_reps,host_enqueue_us_median,total_wall_us_median,gpu_dur_ns_median,gpu_gap_ns_median,checksum_ok
+single_empty_rt,single_empty_rt,0,500,,24.6965,521,,True
+batched_empty,batch_n=1,0,20,20.192999999999998,24.206000000000003,520,0,True
+batched_empty,batch_n=10,0,20,20.019550000000002,20.437350000000002,521,19479.5,True
+batched_empty,batch_n=50,0,20,20.179380000000002,20.28847,521,19479,True
+batched_empty,batch_n=100,0,20,20.192045,20.25957,521,19479,True
+batched_empty,batch_n=500,0,20,20.141591999999996,20.170026,521,19479,True
+batched_empty,batch_n=1000,0,20,20.181628500000002,20.2057335,521,19479,True
+tiny_d2h_sync,d2h_4B,4,200,,26.129,1250,,True
+tiny_d2h_sync,d2h_64B,64,200,,26.134,1198,,True

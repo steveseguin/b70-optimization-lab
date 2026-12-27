@@ -1,0 +1,521 @@
+[
+  {
+    "id": "nd-arcane-1.6-qwen4-xebit4-1x",
+    "stack": "tuned",
+    "presetKey": "qwen4_35b_a3b",
+    "hardwareTemplate": "Intel Arc Pro B70",
+    "deviceCount": 1,
+    "runtimeKey": "arcane",
+    "engineVersion": "1.6",
+    "strategy": "pipeline",
+    "quantization": "XeBit4",
+    "lookupPlacement": "ram",
+    "speculation": {
+      "method": "dflash",
+      "tokens": 7
+    },
+    "url": "https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json",
+    "modeSweep": [
+      {
+        "mode": "lossless",
+        "kvCacheDtype": "f16",
+        "samples": [
+          {
+            "workload": "code",
+            "promptTokens": 72,
+            "outputTokens": 256,
+            "prefillTokS": 1016,
+            "decodeTokS": 348.04,
+            "tokensPerStep": 4.81,
+            "steps": 53,
+            "decodeMs": 732.68,
+            "accepted": 202,
+            "proposed": 325
+          },
+          {
+            "workload": "math",
+            "promptTokens": 89,
+            "outputTokens": 256,
+            "prefillTokS": 1157.9,
+            "decodeTokS": 367.59,
+            "tokensPerStep": 5.1,
+            "steps": 50,
+            "decodeMs": 693.7,
+            "accepted": 205,
+            "proposed": 306
+          },
+          {
+            "workload": "prose",
+            "promptTokens": 62,
+            "outputTokens": 256,
+            "prefillTokS": 837.7,
+            "decodeTokS": 202.68,
+            "tokensPerStep": 2.07,
+            "steps": 123,
+            "decodeMs": 1258.12,
+            "accepted": 132,
+            "proposed": 351
+          }
+        ]
+      },
+      {
+        "mode": "balanced",
+        "kvCacheDtype": "q8_0",
+        "samples": [
+          {
+            "workload": "code",
+            "promptTokens": 72,
+            "outputTokens": 256,
+            "prefillTokS": 1292.1,
+            "decodeTokS": 410.37,
+            "tokensPerStep": 5.31,
+            "steps": 48,
+            "decodeMs": 621.38,
+            "accepted": 207,
+            "proposed": 298
+          },
+          {
+            "workload": "math",
+            "promptTokens": 89,
+            "outputTokens": 256,
+            "prefillTokS": 1426.5,
+            "decodeTokS": 398.99,
+            "tokensPerStep": 5.31,
+            "steps": 48,
+            "decodeMs": 639.11,
+            "accepted": 207,
+            "proposed": 306
+          },
+          {
+            "workload": "prose",
+            "promptTokens": 62,
+            "outputTokens": 256,
+            "prefillTokS": 959.4,
+            "decodeTokS": 190.29,
+            "tokensPerStep": 1.9,
+            "steps": 134,
+            "decodeMs": 1340.1,
+            "accepted": 121,
+            "proposed": 362
+          }
+        ]
+      },
+      {
+        "mode": "speed",
+        "kvCacheDtype": "q8_0",
+        "samples": [
+          {
+            "workload": "code",
+            "promptTokens": 72,
+            "outputTokens": 256,
+            "prefillTokS": 1269.3,
+            "decodeTokS": 459.58,
+            "tokensPerStep": 6.22,
+            "steps": 41,
+            "decodeMs": 554.86,
+            "accepted": 214,
+            "proposed": 275
+          },
+          {
+            "workload": "math",
+            "promptTokens": 89,
+            "outputTokens": 256,
+            "prefillTokS": 1507.1,
+            "decodeTokS": 491.87,
+            "tokensPerStep": 6.71,
+            "steps": 38,
+            "decodeMs": 518.43,
+            "accepted": 217,
+            "proposed": 259
+          },
+          {
+            "workload": "prose",
+            "promptTokens": 62,
+            "outputTokens": 256,
+            "prefillTokS": 975.5,
+            "decodeTokS": 209.94,
+            "tokensPerStep": 2.18,
+            "steps": 117,
+            "decodeMs": 1214.64,
+            "accepted": 138,
+            "proposed": 353
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "nd-arcane-1.6-qwen4-ud4-1x",
+    "stack": "tuned",
+    "presetKey": "qwen4_35b_a3b",
+    "hardwareTemplate": "Intel Arc Pro B70",
+    "deviceCount": 1,
+    "runtimeKey": "arcane",
+    "engineVersion": "1.6",
+    "strategy": "pipeline",
+    "quantization": "UD-Q4_K_XL",
+    "lookupPlacement": "ram",
+    "speculation": {
+      "method": "dflash",
+      "tokens": 7
+    },
+    "url": "https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json",
+    "modeSweep": [
+      {
+        "mode": "lossless",
+        "kvCacheDtype": "f16",
+        "samples": [
+          {
+            "workload": "code",
+            "promptTokens": 72,
+            "outputTokens": 256,
+            "prefillTokS": 1034.1,
+            "decodeTokS": 288.33,
+            "tokensPerStep": 5.1,
+            "steps": 50,
+            "decodeMs": 884.41,
+            "accepted": 205,
+            "proposed": 302
+          },
+          {
+            "workload": "math",
+            "promptTokens": 89,
+            "outputTokens": 256,
+            "prefillTokS": 1313.8,
+            "decodeTokS": 298.83,
+            "tokensPerStep": 5.43,
+            "steps": 47,
+            "decodeMs": 853.34,
+            "accepted": 208,
+            "proposed": 295
+          },
+          {
+            "workload": "prose",
+            "promptTokens": 62,
+            "outputTokens": 256,
+            "prefillTokS": 1117.2,
+            "decodeTokS": 171.12,
+            "tokensPerStep": 2.24,
+            "steps": 114,
+            "decodeMs": 1490.21,
+            "accepted": 141,
+            "proposed": 350
+          }
+        ]
+      },
+      {
+        "mode": "balanced",
+        "kvCacheDtype": "q8_0",
+        "samples": [
+          {
+            "workload": "code",
+            "promptTokens": 72,
+            "outputTokens": 256,
+            "prefillTokS": 845.1,
+            "decodeTokS": 319.98,
+            "tokensPerStep": 4.55,
+            "steps": 56,
+            "decodeMs": 796.94,
+            "accepted": 199,
+            "proposed": 318
+          },
+          {
+            "workload": "math",
+            "promptTokens": 89,
+            "outputTokens": 256,
+            "prefillTokS": 905.6,
+            "decodeTokS": 341.15,
+            "tokensPerStep": 5,
+            "steps": 51,
+            "decodeMs": 747.48,
+            "accepted": 204,
+            "proposed": 315
+          },
+          {
+            "workload": "prose",
+            "promptTokens": 62,
+            "outputTokens": 256,
+            "prefillTokS": 886.3,
+            "decodeTokS": 160.79,
+            "tokensPerStep": 1.93,
+            "steps": 132,
+            "decodeMs": 1585.87,
+            "accepted": 123,
+            "proposed": 366
+          }
+        ]
+      },
+      {
+        "mode": "speed",
+        "kvCacheDtype": "q8_0",
+        "samples": [
+          {
+            "workload": "code",
+            "promptTokens": 72,
+            "outputTokens": 256,
+            "prefillTokS": 837.4,
+            "decodeTokS": 329.65,
+            "tokensPerStep": 4.72,
+            "steps": 54,
+            "decodeMs": 773.55,
+            "accepted": 201,
+            "proposed": 315
+          },
+          {
+            "workload": "math",
+            "promptTokens": 89,
+            "outputTokens": 256,
+            "prefillTokS": 898.8,
+            "decodeTokS": 423.35,
+            "tokensPerStep": 6.38,
+            "steps": 40,
+            "decodeMs": 602.34,
+            "accepted": 215,
+            "proposed": 275
+          },
+          {
+            "workload": "prose",
+            "promptTokens": 62,
+            "outputTokens": 256,
+            "prefillTokS": 877,
+            "decodeTokS": 192.16,
+            "tokensPerStep": 2.38,
+            "steps": 107,
+            "decodeMs": 1327,
+            "accepted": 148,
+            "proposed": 353
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "nd-arcane-1.6-qwen4-iq3s-1x",
+    "stack": "tuned",
+    "presetKey": "qwen4_35b_a3b",
+    "hardwareTemplate": "Intel Arc Pro B70",
+    "deviceCount": 1,
+    "runtimeKey": "arcane",
+    "engineVersion": "1.6",
+    "strategy": "pipeline",
+    "quantization": "GSQ-RCO IQ3_S",
+    "lookupPlacement": "ram",
+    "speculation": {
+      "method": "dflash",
+      "tokens": 7
+    },
+    "url": "https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json",
+    "modeSweep": [
+      {
+        "mode": "lossless",
+        "kvCacheDtype": "f16",
+        "samples": [
+          {
+            "workload": "code",
+            "promptTokens": 72,
+            "outputTokens": 256,
+            "prefillTokS": 1068.2,
+            "decodeTokS": 221.83,
+            "tokensPerStep": 5,
+            "steps": 51,
+            "decodeMs": 1149.52,
+            "accepted": 204,
+            "proposed": 307
+          },
+          {
+            "workload": "math",
+            "promptTokens": 89,
+            "outputTokens": 256,
+            "prefillTokS": 1148,
+            "decodeTokS": 234.15,
+            "tokensPerStep": 5.43,
+            "steps": 47,
+            "decodeMs": 1089.02,
+            "accepted": 208,
+            "proposed": 295
+          },
+          {
+            "workload": "prose",
+            "promptTokens": 62,
+            "outputTokens": 256,
+            "prefillTokS": 419,
+            "decodeTokS": 137.59,
+            "tokensPerStep": 2.09,
+            "steps": 122,
+            "decodeMs": 1853.38,
+            "accepted": 133,
+            "proposed": 361
+          }
+        ]
+      },
+      {
+        "mode": "balanced",
+        "kvCacheDtype": "q8_0",
+        "samples": [
+          {
+            "workload": "code",
+            "promptTokens": 72,
+            "outputTokens": 256,
+            "prefillTokS": 1026.5,
+            "decodeTokS": 411.95,
+            "tokensPerStep": 5.54,
+            "steps": 46,
+            "decodeMs": 619.01,
+            "accepted": 209,
+            "proposed": 294
+          },
+          {
+            "workload": "math",
+            "promptTokens": 89,
+            "outputTokens": 256,
+            "prefillTokS": 1018.6,
+            "decodeTokS": 435.71,
+            "tokensPerStep": 5.93,
+            "steps": 43,
+            "decodeMs": 585.25,
+            "accepted": 212,
+            "proposed": 279
+          },
+          {
+            "workload": "prose",
+            "promptTokens": 62,
+            "outputTokens": 256,
+            "prefillTokS": 995.8,
+            "decodeTokS": 175.85,
+            "tokensPerStep": 1.98,
+            "steps": 129,
+            "decodeMs": 1450.08,
+            "accepted": 126,
+            "proposed": 353
+          }
+        ]
+      },
+      {
+        "mode": "speed",
+        "kvCacheDtype": "q8_0",
+        "samples": [
+          {
+            "workload": "code",
+            "promptTokens": 72,
+            "outputTokens": 256,
+            "prefillTokS": 1025.6,
+            "decodeTokS": 354.4,
+            "tokensPerStep": 4.55,
+            "steps": 56,
+            "decodeMs": 719.52,
+            "accepted": 199,
+            "proposed": 312
+          },
+          {
+            "workload": "math",
+            "promptTokens": 89,
+            "outputTokens": 250,
+            "prefillTokS": 1018.1,
+            "decodeTokS": 438.3,
+            "tokensPerStep": 6.07,
+            "steps": 41,
+            "decodeMs": 568.1,
+            "accepted": 208,
+            "proposed": 273
+          },
+          {
+            "workload": "prose",
+            "promptTokens": 62,
+            "outputTokens": 256,
+            "prefillTokS": 994.1,
+            "decodeTokS": 206.45,
+            "tokensPerStep": 2.41,
+            "steps": 106,
+            "decodeMs": 1235.15,
+            "accepted": 149,
+            "proposed": 372
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "nd-arcane-1.7e-qwen4-xebit4-1x-lossless",
+    "stack": "tuned",
+    "presetKey": "qwen4_35b_a3b",
+    "hardwareTemplate": "Intel Arc Pro B70",
+    "deviceCount": 1,
+    "runtimeKey": "arcane",
+    "engineVersion": "1.7e",
+    "strategy": "pipeline",
+    "quantization": "XeBit4",
+    "lookupPlacement": "ram",
+    "speculation": {
+      "method": "dflash",
+      "tokens": 7
+    },
+    "mode": "lossless",
+    "kvCacheDtype": "f16",
+    "outputTokens": 192,
+    "url": "https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json",
+    "depthSweep": [
+      {
+        "promptTokens": 8192,
+        "prefillTokS": 3757.7,
+        "decodeTokS": 302.21
+      },
+      {
+        "promptTokens": 32768,
+        "prefillTokS": 3475.9,
+        "decodeTokS": 288.28
+      },
+      {
+        "promptTokens": 65536,
+        "prefillTokS": 3305.4,
+        "decodeTokS": 285.78
+      },
+      {
+        "promptTokens": 128000,
+        "prefillTokS": 3084.3,
+        "decodeTokS": 278.3
+      }
+    ]
+  },
+  {
+    "id": "nd-arcane-1.7e-qwen4-xebit4-1x-balanced",
+    "stack": "tuned",
+    "presetKey": "qwen4_35b_a3b",
+    "hardwareTemplate": "Intel Arc Pro B70",
+    "deviceCount": 1,
+    "runtimeKey": "arcane",
+    "engineVersion": "1.7e",
+    "strategy": "pipeline",
+    "quantization": "XeBit4",
+    "lookupPlacement": "ram",
+    "speculation": {
+      "method": "dflash",
+      "tokens": 7
+    },
+    "mode": "balanced",
+    "kvCacheDtype": "q8_0",
+    "outputTokens": 192,
+    "url": "https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json",
+    "depthSweep": [
+      {
+        "promptTokens": 8192,
+        "prefillTokS": 3181.1,
+        "decodeTokS": 307.33
+      },
+      {
+        "promptTokens": 32768,
+        "prefillTokS": 2808.1,
+        "decodeTokS": 287.24
+      },
+      {
+        "promptTokens": 65536,
+        "prefillTokS": 2661.3,
+        "decodeTokS": 297.42
+      },
+      {
+        "promptTokens": 128000,
+        "prefillTokS": 2505.3,
+        "decodeTokS": 303.08
+      }
+    ]
+  }
+]

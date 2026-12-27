@@ -1,0 +1,38 @@
+{
+  "schema": "mlbottleneck.ideal-manifest.v1",
+  "profileId": "a37932831f5dc1f867821302c23257bec52ce22681c5b02258c38e190fabec2d",
+  "profilerVersion": "1.1.0",
+  "board": "intel-b70-230w",
+  "topology": "single-gpu",
+  "architecture": "qwen4exp",
+  "implementation": "arcane",
+  "target": {
+    "repo": "SergiioB/Qwen4-35B-A3B-XeBit4",
+    "revision": "f44c78a9f754dbbc2dc7d3dc88e6c47fc1a01918",
+    "hash": "b69cc1479cb361f2071f2276e79e2701a1063a338400c190dc91470ede5f52a4"
+  },
+  "draft": null,
+  "lookup": "b69cc1479cb361f2071f2276e79e2701a1063a338400c190dc91470ede5f52a4",
+  "baselineId": null,
+  "runtimeSource": "11caa64e509d2c7e5ef02a199d4d535da36f434b",
+  "calibration": "07fe07cc96c3bdec4935b31448e4c4d3f49387cfeb52255b7207583de69094e6",
+  "events": 65720,
+  "steps": 129,
+  "inputsSha256": {
+    "topology/single-gpu.json": "2e512590c8e1c7c7e99bbe25b3480df10219419ea73c67f7b3e9dc4d025c7197",
+    "hardware/intel-b70-230w/device.json": "0dfacd4ce5e29541e951d742d361e046ca1825cd82e9dc23cb6d4fe19f336121",
+    "hardware/intel-b70-230w/measurements.json": "e9e48e8659e37c241cf01798ddce4f57d6194509329b536f6e78191965439e04",
+    "models/qwen4-35b-a3b/metadata.json": "c46497aea5580cc550544be1294fb84575ce7986422ee8c28d8270cadc735c26",
+    "hardware/intel-b70-230w/probes.json": "ba6e30dc27684be6092f30f819f186acf056f626f4daee36e4933dce45b0d51e"
+  },
+  "filesSha256": {
+    "profile.json": "8cc13fdbc3a7f7bfa54d2d90160b31ce3684ea5771c5017bf9c4444830b237b4",
+    "operations.csv": "d0e7b08d547192b4b1a85c71a5d631a4bd7ee3cfdd76f805198af6f01be733f8",
+    "tensors.csv": "03c15bc13c171178fb8569c06df18bc5206fc5fdafff05e994bdc03e52f4d33f",
+    "groups.csv": "ddfa537cf3f11058fcd60ad24cfdaf786cd414701b592db0f6a1f57f75ca5e1f",
+    "memory.json": "3a5e93276144735f8b65bd5c3651d28df9190a7653373296c0d54310c361e152",
+    "sensitivity.csv": "9d709fa463847dc437b9ea34d77562d777eca7223da008435c9f966265f1cea0",
+    "expert-weights.csv": "4bc8ad5d1f7a2ed984b2818b8e745dc25bba81d005af0dd8bcf8f4a444e8e212",
+    "PROFILE.md": "71b5f0a353a5c6fa644c660ad992e2e3a51ceb8f1c37f5ce417acb8b9cd1c47a"
+  }
+}

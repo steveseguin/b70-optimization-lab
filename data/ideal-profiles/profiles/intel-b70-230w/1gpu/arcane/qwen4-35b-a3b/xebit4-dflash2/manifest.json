@@ -1,0 +1,44 @@
+{
+  "schema": "mlbottleneck.ideal-manifest.v1",
+  "profileId": "2dab3e8384ad73a089b6b46d7e08bb3f77ed756abf4be8f341c0c280b8289350",
+  "profilerVersion": "1.1.0",
+  "board": "intel-b70-230w",
+  "topology": "single-gpu",
+  "architecture": "qwen4exp",
+  "implementation": "arcane",
+  "target": {
+    "repo": "SergiioB/Qwen4-35B-A3B-XeBit4",
+    "revision": "f44c78a9f754dbbc2dc7d3dc88e6c47fc1a01918",
+    "hash": "b69cc1479cb361f2071f2276e79e2701a1063a338400c190dc91470ede5f52a4"
+  },
+  "draft": {
+    "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+    "hash": "2d566337ce0a37a17bf221ee00dfd9c3f7b7a6f9d7f661fda9a3f1a79cd62c7a"
+  },
+  "lookup": "b69cc1479cb361f2071f2276e79e2701a1063a338400c190dc91470ede5f52a4",
+  "baselineId": "a37932831f5dc1f867821302c23257bec52ce22681c5b02258c38e190fabec2d",
+  "runtimeSource": "11caa64e509d2c7e5ef02a199d4d535da36f434b",
+  "calibration": "07fe07cc96c3bdec4935b31448e4c4d3f49387cfeb52255b7207583de69094e6",
+  "events": 20545,
+  "steps": 34,
+  "inputsSha256": {
+    "topology/single-gpu.json": "2e512590c8e1c7c7e99bbe25b3480df10219419ea73c67f7b3e9dc4d025c7197",
+    "hardware/intel-b70-230w/device.json": "0dfacd4ce5e29541e951d742d361e046ca1825cd82e9dc23cb6d4fe19f336121",
+    "hardware/intel-b70-230w/measurements.json": "e9e48e8659e37c241cf01798ddce4f57d6194509329b536f6e78191965439e04",
+    "models/qwen4-35b-a3b/metadata.json": "c46497aea5580cc550544be1294fb84575ce7986422ee8c28d8270cadc735c26",
+    "models/qwen4-35b-a3b-dflash2/metadata.json": "0bf1d2d0c8ad672f3644def4350571e3c80d48ab4f813156d63eb177eea2cb29",
+    "hardware/intel-b70-230w/probes.json": "ba6e30dc27684be6092f30f819f186acf056f626f4daee36e4933dce45b0d51e"
+  },
+  "filesSha256": {
+    "profile.json": "785e780d70bd5cb2d8eb6a8523d965a87ea58535fd5733e128b5b759c37c82d4",
+    "operations.csv": "1f41246f73468d009c2534af66ece4e550116418ad954c4fa31f077b3570a882",
+    "tensors.csv": "31c7716f0ba08f66447547cd408e00c1c439eaaeb030e12e632d4fc1b652a3fe",
+    "groups.csv": "dcb143de7be140d998f7c94f81ed41cb00c674f374aa67f146d593da3c24a5b0",
+    "memory.json": "2c032797c7a1d16ff031bd5e8564e99490ca678a69191e8d731a9787db28c995",
+    "sensitivity.csv": "01217276675230857ee330bf8f9baab7b8c1c1d61d03434a68a7fd2028f0ba58",
+    "expert-weights.csv": "b616e68c0cbe4609881f490bd261e1653d3a4f4660a66aa8313fd567c74eda17",
+    "acceptance.csv": "86f01effc1d3076a333e3a43ea2d0c3b0b81c50c163edc382c340fecdbe91ecc",
+    "PROFILE.md": "8f7cca3b2f1adf6eba8b60e4524e3dd0e80b523549940bf2f0f5ea6168fef199"
+  }
+}

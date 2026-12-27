@@ -1,0 +1,19 @@
+{
+  "devices": 1,
+  "strategy": "single",
+  "ranks": [
+    {
+      "rank": 0,
+      "board": "intel-b70-230w",
+      "pci": "0000:43:00.0"
+    }
+  ],
+  "upstream": {
+    "generation": 4,
+    "lanes": 16,
+    "speedGTsPerLane": 16
+  },
+  "peerLinks": [],
+  "hostTransfers": "pinned",
+  "measurement": "hardware/intel-b70-230w/measurements.json"
+}

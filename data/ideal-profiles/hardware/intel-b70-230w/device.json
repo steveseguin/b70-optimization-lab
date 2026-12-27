@@ -1,0 +1,119 @@
+{
+  "device": {
+    "schema": "mlbottleneck.hardware.v1",
+    "template": "Intel Arc Pro B70",
+    "source": "B70-RESULTS.zip / standalone Card 0 calibration",
+    "revision": "0.14.0",
+    "notes": "Card 0, conditional. FP16 matrix peak and usable memory retain catalog assumptions.",
+    "vram": 32000000000,
+    "bandwidth": 574.4174212235284,
+    "vector": 22.881063756478632,
+    "matrix": 183.5,
+    "link": 64,
+    "hostBandwidth": null,
+    "hostBytes": null,
+    "launchUs": 0.521,
+    "linkUs": 0,
+    "hostLinkUs": 26.572773449897767,
+    "cache": 25165824,
+    "persistent": false,
+    "shapeRates": [],
+    "links": {
+      "host": 28.74401969925991
+    },
+    "scratchLimit": null,
+    "registerLimit": null,
+    "localMemory": 131072,
+    "storageBandwidth": null,
+    "card": {
+      "backend": "sycl",
+      "powerWatts": 230,
+      "pcieGeneration": 4,
+      "lanes": 16,
+      "nominalClockMHz": 2800,
+      "accelerator": "XMX",
+      "unsupported": [
+        "native FP8 matrix"
+      ]
+    },
+    "conditions": {
+      "driver": "1.18.40734+11",
+      "compiler": "Intel(R) oneAPI DPC++/C++ Compiler 2026.3.0 (2026.3.0.20261206)",
+      "build": null,
+      "clockMHz": null,
+      "powerLimitWatts": null,
+      "measuredUsableBytes": null
+    },
+    "lab": {
+      "name": "B70 Card 0",
+      "sourceSha256": "07fe07cc96c3bdec4935b31448e4c4d3f49387cfeb52255b7207583de69094e6",
+      "sourceTime": "2026-12-27T00:58:00.951289+00:00",
+      "pci": "0000:43:00.0",
+      "arcaneCheckout": "6bdd8ec095893e41953656aca29c51635112020c",
+      "runtimeForecastSource": "11caa64e509d2c7e5ef02a199d4d535da36f434b",
+      "deviceReportedGlobalBytes": 34242297856
+    },
+    "provenance": {
+      "vram": "catalog capacity",
+      "hostBytes": "unknown",
+      "hostBandwidth": "assumed link ceiling",
+      "bandwidth": "ccs_check.json murmur3_rand read_only, 512 MiB. Median logical GB/s applied to all stage bytes.",
+      "vector": "cpp_calib.json peak_fp32_fma median, proxy for vector rate",
+      "matrix": "derived Xe2 XMX FP16 peak, 183.5 TFLOP/s",
+      "link": "Unchanged catalog fallback. H2D overrides this rate. No peer transfer in the three workloads.",
+      "launchUs": "cpp_calib.json single empty event duration, same device-only proxy as the frozen scenario",
+      "linkUs": "assumed",
+      "hostLinkUs": "512 MiB event rate. Median wall residual across 4, 64 and 4096 byte payloads. Only a small and bulk transfer approximation.",
+      "cache": "cpp_calib.json device-reported global cache in bytes",
+      "localMemory": "cpp_calib.json device-reported local memory bytes",
+      "registerLimit": "unknown",
+      "storageBandwidth": "unknown",
+      "scratchLimit": "unknown",
+      "evidence": "B70-RESULTS.zip sha256 07fe07cc96c3bdec4935b31448e4c4d3f49387cfeb52255b7207583de69094e6",
+      "links.host": "cpp_calib.json pinned_h2d at 512 MiB, median event rate in GB/s"
+    },
+    "retest": {
+      "driver": [
+        "launchUs",
+        "shapeRates"
+      ],
+      "card": [
+        "bandwidth",
+        "matrix",
+        "vector",
+        "cache",
+        "vram",
+        "localMemory"
+      ],
+      "host": [
+        "hostBytes",
+        "hostBandwidth",
+        "storageBandwidth",
+        "links",
+        "linkUs",
+        "hostLinkUs"
+      ],
+      "compiler": [
+        "shapeRates",
+        "registerLimit"
+      ]
+    },
+    "assumptions": [
+      "Single GPU. Measured microbenchmarks and catalog ceilings. No inference measurements.",
+      "Read rate applied to all stage bytes. Cache capacity does not imply reuse. Actual compression and traffic remain unknown.",
+      "FP16 matrix rate is a catalog peak. The BF16 and INT8 peak probes and standalone Torch shapes are separate.",
+      "One empty device event per stage. CPU submission, queue gaps and dispatch strategy are unknown for Arcane.",
+      "Pinned host transfers estimated from bulk and short probes. The fit underestimates 64 KiB and 1 MiB wall times.",
+      "VRAM budget and fallback host memory bandwidth retain catalog assumptions. Host-to-device throughput uses Gen4 x16 measurements."
+    ],
+    "unmeasured": [
+      "Arcane kernel launch gaps and actual fusion",
+      "routed expert throughput",
+      "runtime matrix rate and precision",
+      "working DRAM traffic and compression",
+      "usable VRAM under load",
+      "host memory bandwidth and available RAM",
+      "allocator reservations"
+    ]
+  }
+}
