@@ -2081,6 +2081,105 @@ template <int TopK, bool HasShexp, class Slot>
 }
 }  // namespace detail
 
+// Wave-46A: B70_DSV41_EP_MXFP8_COMBINE. Hit rows as OCP MXFP8 in two planes of the hit region: row h has D bytes of E4M3FN at
+// data + h * D and D / 32 bytes of E8M0 (2^(s - 127), one per 32 columns) at data + scale_off + h * D / 32. scale_off depends on
+// M * TopK alone, so the ranks and the owner agree on it. The bytes are the encoding of the clamped FP16 row: every number is
+// finite, the shared exponent s puts the largest one in (224, 448], and s is 0 for a row of zeros and 95 .. 135 otherwise.
+// A rank path without an MXFP8 store writes FP16 rows at stage_off, behind both planes, and converts them. All three parts
+// (D * 33 / 32 + 2 D bytes per slot) fit in the FP32 rows that the region is sized for.
+struct EpMxRows {
+    uint8_t* data = nullptr;
+    size_t scale_off = 0;
+    static constexpr int kGroup = 32, kMinM = 128;   // decode widths lose: 0.877x at M = 6
+    static constexpr size_t row_bytes(int D) noexcept { return size_t(D) + size_t(D) / kGroup; }
+};
+struct EpMxLayout {
+    size_t scale_off = 0, stage_off = 0, bytes = 0;
+    bool ok = false;
+};
+// 256 contiguous columns per sub-group, hence D % 256 == 0. ok is false if the parts do not fit in capacity bytes.
+inline constexpr EpMxLayout ep_mx_layout(size_t slots, int D, size_t capacity) noexcept {
+    if (slots < 1 || D < 256 || D % 256 != 0 || slots > (std::numeric_limits<size_t>::max() - 512) / (size_t(D) * 4)) return {};
+    const auto al = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+    EpMxLayout l;
+    l.scale_off = al(slots * size_t(D));
+    l.stage_off = al(l.scale_off + slots * (size_t(D) / EpMxRows::kGroup));
+    l.bytes = l.stage_off + slots * size_t(D) * sizeof(sycl::half);
+    l.ok = l.bytes <= capacity;
+    return l;
+}
+#ifndef B70_XE_LPG
+namespace detail {
+// The bits of an E4M3FN byte are those of an FP16 number 2^8 times smaller, subnormals included; the factor returns in the
+// scale 2^(s - 127 + 8), a normal FP32 number for every s that the encoder writes (s = 0 too).
+[[gnu::always_inline]] inline float ep_mx_scale(uint32_t s) { return sycl::bit_cast<float>((s + 8u) << 23); }
+[[gnu::always_inline]] inline float ep_mx_value(uint8_t c, float scale) {
+    const auto h = uint16_t((uint32_t(c & 0x80u) << 8) | (uint32_t(c & 0x7fu) << 7));
+    return static_cast<float>(sycl::bit_cast<sycl::half>(h)) * scale;
+}
+}  // namespace detail
+
+// The FP32 sums of direct_combine_vec8 on MXFP8 rows: 16 bytes per lane and hit.
+template <int TopK, bool HasShexp>
+struct Dsv41EpDirectCombineMxKernel {
+    const uint8_t *p0, *p1, *p2, *p3, *p4, *p5;
+    size_t scale_off;
+    const float* shexp;
+    float* out;
+    const uint16_t* slot_map;
+    size_t n_items;
+    int D;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        namespace sx = sycl::ext::oneapi::experimental;
+        constexpr sx::properties block{sx::data_placement_striped, sx::contiguous_memory, sx::full_group, sx::alignment<16>};
+        const auto global = [](auto* q) {
+            return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(q)
+                .get_decorated();
+        };
+        const auto sg = it.get_sub_group();
+        const size_t first = it.get_global_id(0) - sg.get_local_linear_id();   // uniform
+        if (first >= n_items) return;   // padding of the last work-group: whole sub-groups
+        const uint32_t g = sycl::group_broadcast(sg, uint32_t(first / 16)), row = uint32_t(D) / 256u;
+        const size_t m = g / row, d = size_t(g % row) * 256u, at = size_t(g) * 256u;
+        using V = sycl::vec<float, 16>;
+        const auto load = [&](int k) {
+            const uint16_t e = sycl::group_broadcast(sg, sg.leader() ? slot_map[m * TopK + size_t(k)] : uint16_t{0});
+            if (e == kEmptyDirectSlot) return V(0.0f);
+            const int r = int(e & 7u);
+            const uint8_t* pr = r == 0 ? p0 : r == 1 ? p1 : r == 2 ? p2 : r == 3 ? p3 : r == 4 ? p4 : p5;
+            const size_t hit = size_t(e >> 3);
+            sycl::vec<uint8_t, 16> c;
+            sx::group_load(sg, global(pr + hit * size_t(D) + d), c, block);
+            const uint8_t* ps = pr + scale_off + (hit * size_t(D) + d) / EpMxRows::kGroup;
+            const uint64_t s8 = sycl::group_broadcast(sg, sg.leader() ? *reinterpret_cast<const uint64_t*>(ps) : uint64_t{0});
+            V v;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j)   // lane l holds column l + 16 j: one scale for all lanes, the same for j and j ^ 1
+                v[j] = detail::ep_mx_value(c[j], detail::ep_mx_scale(uint32_t(s8 >> ((j >> 1) * 8)) & 0xffu));
+            return v;
+        };
+        V acc = load(0);
+        #pragma unroll
+        for (int k = 1; k < TopK; ++k) acc = acc + load(k);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {   // block messages take at most eight FP32 values per lane
+            sycl::float8 y(0.0f);
+            if constexpr (HasShexp) sx::group_load(sg, global(shexp + at + size_t(h) * 128u), y, block);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) y[j] = acc[h * 8 + j] + y[j];
+            sx::group_store(sg, y, global(out + at + size_t(h) * 128u), block);
+        }
+    }
+};
+#endif  // !B70_XE_LPG
+
 // Direct P2P EP6 combine: reads pre-weighted hit rows straight from each rank's IPC import/local
 // hit buffer and reduces in exact left-to-right FP32 order, eliminating owner-queue gather memcpys.
 template <int TopK, bool HasShexp, bool Vec4, bool HalfWire = false, class SlotMap = EpDirectSlotMap96, bool Vec8 = false>
@@ -2331,6 +2430,68 @@ inline sycl::event launch_direct_combine_ptr(
     if (vec4) return launch.template operator()<false, true>();
     return launch.template operator()<false, false>();
 }
+
+#ifndef B70_XE_LPG
+// p: the data plane of every rank, 16-byte aligned like shexp and out. The caller has checked the layout (ep_mx_layout).
+template <int TopK>
+inline sycl::event launch_direct_combine_mx(sycl::queue& q, const uint8_t* const (&p)[kEpRanks], size_t scale_off,
+                                            const float* shexp, float* out, const uint16_t* d_slot_map,
+                                            const uint16_t* host_slot_map, int M, int D, int max_M) {
+    detail::require(q.is_in_order(), "EP6 MXFP8 combine: queue must be in-order");
+    detail::require(M >= 1 && M <= max_M && D >= 256 && D % 256 == 0 && out && d_slot_map && host_slot_map,
+                    "EP6 MXFP8 combine: invalid shape or null pointer");
+    const size_t slots = checked_mul(size_t(M), TopK, "EP6 MXFP8 combine slot overflow");
+    const size_t map_bytes = checked_mul(slots, sizeof(uint16_t), "EP6 MXFP8 combine map overflow");
+    const size_t total = checked_mul(size_t(M), size_t(D), "EP6 MXFP8 combine overflow");
+    const size_t bytes = checked_mul(total, sizeof(float), "EP6 MXFP8 combine byte overflow");
+    const size_t plane = checked_mul(slots, size_t(D), "EP6 MXFP8 combine plane overflow"), scales = plane / EpMxRows::kGroup;
+    detail::require(scale_off >= plane && scale_off % 256 == 0 && scale_off <= std::numeric_limits<size_t>::max() - scales,
+                    "EP6 MXFP8 combine: overlapping planes");
+    detail::require(!ranges_overlap_bytes(shexp, shexp ? bytes : 0, out, bytes) &&
+                    !ranges_overlap_bytes(shexp, shexp ? bytes : 0, d_slot_map, map_bytes) &&
+                    !ranges_overlap_bytes(d_slot_map, map_bytes, out, bytes),
+                    "EP6 MXFP8 combine: overlapping shexp, slot map or output");
+    const bool aligned = detail::check_ep6_ptr_inputs(p, host_slot_map, slots, d_slot_map, shexp, out, D, bytes, true);
+    detail::require(aligned, "EP6 MXFP8 combine: unaligned buffer");
+    for (size_t s = 0; s < slots; ++s) {
+        const uint16_t e = host_slot_map[s];
+        if (e == kEmptyDirectSlot) continue;
+        const size_t scale_bytes_row = size_t(D) / EpMxRows::kGroup;
+        const size_t ps_off = scale_off + size_t(e >> 3) * scale_bytes_row;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(p[e & 7u]);
+        detail::require(ps_off <= std::numeric_limits<uintptr_t>::max() - base,
+                        "EP6 MXFP8 combine: scale pointer overflow");
+        const uint8_t* ps = p[e & 7u] + ps_off;
+        detail::require(!ranges_overlap_bytes(ps, scale_bytes_row, out, bytes),
+                        "EP6 MXFP8 combine: scales overlap the output");
+    }
+    const size_t n_items = total / 16;
+    constexpr size_t wg = 256;
+    const sycl::nd_range<1> range{sycl::range<1>{(n_items + wg - 1) / wg * wg}, sycl::range<1>{wg}};
+    const auto launch = [&]<bool HasShexp>() {
+        return q.parallel_for(range, Dsv41EpDirectCombineMxKernel<TopK, HasShexp>{
+            p[0], p[1], p[2], p[3], p[4], p[5], scale_off, shexp, out, d_slot_map, n_items, D});
+    };
+    return shexp ? launch.template operator()<true>() : launch.template operator()<false>();
+}
+
+// Diagnostic gather only (last_gather_dev).
+struct Dsv41MxToFloatKernel {
+    const uint8_t *data, *scale;
+    float* dst;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        dst[i] = detail::ep_mx_value(data[i], detail::ep_mx_scale(scale[i / EpMxRows::kGroup]));
+    }
+};
+#endif  // !B70_XE_LPG
 
 template <int TopK>
 inline sycl::event launch_direct_combine_half(
@@ -3560,6 +3721,7 @@ public:
         gpu_route_warmed_ = true;
         last_exchange_was_gpu_ = false;
         last_exchange_half_out_ = false;
+        last_exchange_mx_scale_off_ = 0;
         last_exchange_owner_ = -1;
         last_gather_ready_ = true;
     }
@@ -3615,6 +3777,9 @@ public:
     // while peers pull that same phase's off_norm_x_ into their own storage.
     // owner_meta_pinned (Wave-29H): the owner's callbacks queue no pageable copy, so the slot map may stay in flight on
     // the owner queue and the owner queue may enter with work behind the pre-export.
+    // mx_out_combine (Wave-46A), on top of fp16_out_combine: a callback that also takes an EpMxRows gets the hit region as MXFP8
+    // rows where the exchange can combine them (direct, M >= EpMxRows::kMinM). out_hf is then room for FP16 rows in the same
+    // region, which the callback must convert before it returns if its kernels do not write the MXFP8 rows themselves.
     template <class Fn, class OnOwnerReady, class PrepareRank>
     Ep6RoutePlanView exchange_moe_ep6_prepared(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                            const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
@@ -3622,10 +3787,11 @@ public:
                                            PrepareRank&& prepare_local_experts, const Ep6BlockPlacement* place = nullptr,
                                            bool fp16_x_pull = false, bool fp16_out_combine = false,
                                            bool skip_zero_weights = false, EpHcCombine* hc = nullptr,
-                                           bool owner_meta_pinned = false) {
+                                           bool owner_meta_pinned = false, bool mx_out_combine = false) {
         return exchange_impl<kTopK, true>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
                                     owner_shexp_dev, owner_out_dev, on_owner_ready, prepare_local_experts, place,
-                                    fp16_x_pull, fp16_out_combine, skip_zero_weights, hc, owner_meta_pinned);
+                                    fp16_x_pull, fp16_out_combine, skip_zero_weights, hc, owner_meta_pinned,
+                                    mx_out_combine);
     }
 
     // With B70_DSV41_DRAFT_ACTIVATION_SPAN=1 / B70_DSV41_EP_ACTIVATION_SPAN=1, a direct peer callback must not read x rows
@@ -3769,8 +3935,17 @@ public:
                 if (hits.empty()) continue;
                 const uint8_t* src = (r == owner_rank ? own(r) : peer(owner_rank, r)) + off_hit_[last_exchange_phase_];
                 visit_ep6_gather_copies(hits, coalesce_gather_, [&](size_t j, size_t slot, size_t count) {
-                    if (last_exchange_half_out_) {
-                        static_assert(kEmbd % 256 == 0);
+                    static_assert(kEmbd % 256 == 0);
+                    if (last_exchange_mx_scale_off_) {
+#ifndef B70_XE_LPG
+                        qo.parallel_for(sycl::nd_range<1>(count * kEmbd, 256),
+                                        Dsv41MxToFloatKernel{src + j * kEmbd,
+                                                             src + last_exchange_mx_scale_off_ + j * (kEmbd / EpMxRows::kGroup),
+                                                             reinterpret_cast<float*>(gather) + slot * kEmbd});
+#else
+                        throw std::runtime_error("EP6 MXFP8 combine unavailable on Xe-LPG");
+#endif
+                    } else if (last_exchange_half_out_) {
                         qo.parallel_for(sycl::nd_range<1>(count * kEmbd, 256),
                                         Dsv41HalfToFloatKernel{reinterpret_cast<const sycl::half*>(src) + j * kEmbd,
                                                                reinterpret_cast<float*>(gather) + slot * kEmbd});
@@ -3895,6 +4070,7 @@ private:
         last_gather_ready_ = true;
         last_exchange_was_gpu_ = false;
         last_exchange_half_out_ = false;
+        last_exchange_mx_scale_off_ = 0;
 
         const bool use_mailbox = !same_device_ && gpu_mailbox_supported_;
         if (use_mailbox && (!gpu_route_warmed_ || gpu_seq_ >= 0x7FFFFFFEu)) {
@@ -4035,7 +4211,7 @@ private:
                                const Ep6BlockPlacement* place = nullptr,
                                bool fp16_x_pull = false, bool fp16_out_combine = false,
                                bool skip_zero_weights = false, EpHcCombine* hc = nullptr,
-                               bool owner_meta_pinned = false) {
+                               bool owner_meta_pinned = false, bool mx_out_combine = false) {
         static_assert(TopK == kTopK || TopK == kDsparkTopK);
         if (hc) hc->submitted = false;
         wait_gpu_route_pending();
@@ -4083,12 +4259,31 @@ private:
                                                                float*, const sycl::half*, sycl::half*>;
         if constexpr (!accepts_half_out)
             detail::require(!use_fp16_out, "EP6 exchange: fp16_out_combine requires 7-arg local expert callback");
+        constexpr bool accepts_mx = TopK == kTopK && std::is_invocable_v<Fn&, int, const EpRankHit*, int, const float*, float*,
+                                        const sycl::half*, sycl::half*, const Ep6TokenRows*, const EpMxRows&>;
         const double t0 = now_s();
         const int ph = flip_exchange();
+        // Wave-46A: decided here for every rank at once. The slot map of these widths is always the device one (large).
+#ifndef B70_XE_LPG
+        const EpMxLayout mx = accepts_mx && mx_out_combine && use_fp16_out && large && M >= EpMxRows::kMinM && vec4_combine_ &&
+                              vec8_combine_ ? ep_mx_layout(slots, kEmbd, cap_hit_) : EpMxLayout{};
+#else
+        const EpMxLayout mx{};
+#endif
+        const bool use_mx = mx.ok && [&] {
+            uintptr_t low = (reinterpret_cast<uintptr_t>(owner_shexp_dev) | reinterpret_cast<uintptr_t>(owner_out_dev)) & 15u;
+            for (int r = 0; r < kEpRanks; ++r) {
+                if (plan.rank_hits[r].empty()) continue;
+                low |= reinterpret_cast<uintptr_t>(own(r) + off_hit_[ph]) & 63u;
+                if (r != owner_rank) low |= reinterpret_cast<uintptr_t>(peer(owner_rank, r) + off_hit_[ph]) & 15u;
+            }
+            return low == 0;
+        }();
         last_exchange_owner_ = -1;
         last_gather_ready_ = true;
         last_exchange_was_gpu_ = false;
         last_exchange_half_out_ = false;
+        last_exchange_mx_scale_off_ = 0;
         auto& qo = q(owner_rank);
         const size_t x_off = off_norm_x_[ph];
         uint8_t* host_x = stage(owner_rank);
@@ -4168,6 +4363,15 @@ private:
             auto* hit = own(r) + off_hit_[ph];
             float* out = use_fp16_out ? nullptr : reinterpret_cast<float*>(hit);
             const int n = static_cast<int>(hits.size());
+            if constexpr (accepts_mx) {
+                if (use_mx) {
+                    const sycl::half* x_hf = !fp16_x_pull || tok ? nullptr
+                        : reinterpret_cast<const sycl::half*>(r == owner_rank ? own(owner_rank) + x_off : remote_x(r));
+                    run_local_experts(r, hits.data(), n, x, nullptr, x_hf, reinterpret_cast<sycl::half*>(hit + mx.stage_off),
+                                      tok ? &tok_rows[size_t(r)] : nullptr, EpMxRows{hit, mx.scale_off});
+                    return;
+                }
+            }
             if constexpr (accepts_tok) {
                 if (tok) {
                     run_local_experts(r, hits.data(), n, x, out, nullptr,
@@ -4366,8 +4570,20 @@ private:
                         owner_shexp_dev, owner_out_dev, d_slot_map, host_map, M, kEmbd, max_M_,
                         vec4_combine_, hc, vec8_combine_);
                 };
-                const sycl::event cev = use_fp16_out ? launch.template operator()<true>()
-                                                    : launch.template operator()<false>();
+                const sycl::event cev = [&] {
+#ifndef B70_XE_LPG
+                    if constexpr (accepts_mx) {
+                        if (use_mx) {
+                            const uint8_t* p[kEpRanks];
+                            for (int r = 0; r < kEpRanks; ++r)
+                                p[r] = ((r == owner_rank || !active(r)) ? own(owner_rank) : peer(owner_rank, r)) + off_hit_[ph];
+                            return launch_direct_combine_mx<TopK>(qo, p, mx.scale_off, owner_shexp_dev, owner_out_dev,
+                                                                  d_slot_map, host_map, M, kEmbd, max_M_);
+                        }
+                    }
+#endif
+                    return use_fp16_out ? launch.template operator()<true>() : launch.template operator()<false>();
+                }();
                 if (async_combine_) {
                     const size_t pi = static_cast<size_t>(ph);
                     phase_combine_ev_[pi] = cev;
@@ -4388,7 +4604,8 @@ private:
                 last_exchange_M_ = M;
                 last_exchange_owner_ = owner_rank;
                 last_exchange_topk_ = TopK;
-                last_exchange_half_out_ = use_fp16_out;
+                last_exchange_half_out_ = use_fp16_out && !use_mx;
+                last_exchange_mx_scale_off_ = use_mx ? mx.scale_off : 0;
                 last_gather_ready_ = false;
             } else {
                 // Only the staged path reuses recv within this phase. Peer hit rows
@@ -4442,7 +4659,8 @@ private:
             }
             throw;
         }
-        account(kExchange, t0, plan.total_hits() * (use_fp16_out ? kEmbd * sizeof(sycl::half) : row));
+        account(kExchange, t0, plan.total_hits() * (use_mx ? EpMxRows::row_bytes(kEmbd)
+                                                           : use_fp16_out ? kEmbd * sizeof(sycl::half) : row));
         return Ep6RoutePlanView(plan);
     }
 
@@ -4547,6 +4765,7 @@ private:
     bool last_gather_ready_ = true;
     bool last_exchange_was_gpu_ = false;
     bool last_exchange_half_out_ = false;
+    size_t last_exchange_mx_scale_off_ = 0;   // != 0: the hit rows of the last exchange are MXFP8
     uint32_t gpu_seq_ = 0;
     int prev_gpu_owner_ = -1;
     int preexported_phase_ = -1;
@@ -4578,7 +4797,7 @@ private:
     size_t off_mbox_ = 0;
     size_t off_embd_[2]{}, off_streams_[2]{}, off_pre_[2]{}, off_norm_x_[2]{}, off_hit_[2]{}, off_gather_[2]{},
         off_recv_[2]{}, off_rows_[2]{}, off_cand_[2]{}, off_gpu_owner_plan_[2]{}, off_gpu_rank_plan_[2]{};
-    size_t cap_embd_ = 0, cap_streams_ = 0, cap_pre_ = 0, cap_rows_ = 0, cap_cand_ = 0;
+    size_t cap_embd_ = 0, cap_streams_ = 0, cap_pre_ = 0, cap_rows_ = 0, cap_cand_ = 0, cap_hit_ = 0;
     static constexpr size_t kTagBytes = 256;
     static constexpr size_t kMaxStageBytes = size_t{16} << 20;
 
@@ -4697,7 +4916,7 @@ private:
         cap_pre_ = M * kHcStreams * sizeof(float);
         cap_rows_ = static_cast<size_t>(mirror_rows_) * kCompRowHalfs * sizeof(sycl::half);
         cap_cand_ = std::max<size_t>(1, static_cast<size_t>(max_cand_)) * sizeof(int32_t);
-        const size_t hit = static_cast<size_t>(kTopK) * M * kEmbd * sizeof(float);
+        const size_t hit = cap_hit_ = static_cast<size_t>(kTopK) * M * kEmbd * sizeof(float);
         size_t o = kTagBytes;
         off_mbox_ = o;
         o = al(o + gpu_route_detail::kMboxBytes);

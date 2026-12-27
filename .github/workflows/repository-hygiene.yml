@@ -1092,6 +1092,9 @@ jobs:
       - name: Test DeepSeek-V4.1-Flash Wave-44 MLA V4 and EP async-combine profile contracts on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dsv41_w44_cpu.py --require-track-a
+      - name: Test DeepSeek-V4.1-Flash Wave-46 MXFP8 combine and lossless MoE PF V2 contracts on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_dsv41_w46_cpu.py --require-track-a
 
   windows-engine-pipe:
     runs-on: windows-latest

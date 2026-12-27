@@ -770,6 +770,18 @@ struct GateUpKernel : Props {
 };
 static_assert(kFF / 16 % kWG == 0 && kE / 32 % kWG == 0);
 
+// Columns [32 pair, 32 pair + 32) of a down row: FP32, clamped FP16, or (T = uint8_t, Wave-46A) MXFP8 of that FP16.
+template <class T>
+ESIMD_INLINE void store_down(T* out, size_t scale_off, size_t slot, int pair, es::simd<float, 32> y) SYCL_ESIMD_FUNCTION {
+    if constexpr (std::is_same_v<T, float>) {
+        es::block_store<float, 32>(out + slot * kE + pair * 32, y);
+    } else {
+        const es::simd<hf, 32> h = es::min(es::max(y, -65504.0f), 65504.0f);
+        if constexpr (std::is_same_v<T, hf>) es::block_store<hf, 32>(out + slot * kE + pair * 32, h);
+        else dpd::mx_store(out, scale_off, slot, kE, pair, h);
+    }
+}
+
 // Down with the slot weight: out[slot] [5120].
 template <uint32_t WT, class T>
 struct DownKernel : Props {
@@ -778,6 +790,7 @@ struct DownKernel : Props {
     const uint32_t* lut;
     Meta m;   // row = slot
     T* out;
+    size_t scale_off = 0;   // T = uint8_t
 
     template <int RC>
     ESIMD_INLINE void run(int u, int pair) const SYCL_ESIMD_FUNCTION {
@@ -801,10 +814,7 @@ struct DownKernel : Props {
             y.template select<16, 1>(0) = acc[0].template select<16, 1>(c * 16);
             y.template select<16, 1>(16) = acc[1].template select<16, 1>(c * 16);
             y *= float(wts[c]);
-            T* dst = out + size_t(slots[c]) * kE + pair * 32;
-            if constexpr (std::is_same_v<T, hf>)
-                es::block_store<hf, 32>(dst, es::simd<hf, 32>(es::min(es::max(y, -65504.0f), 65504.0f)));
-            else es::block_store<float, 32>(dst, y);
+            store_down(out, scale_off, size_t(slots[c]), pair, y);
         }
     }
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
@@ -1046,6 +1056,7 @@ struct DownSplitKernel : Props {
     Meta m;   // row = slot
     T* out;
     int n;    // tiles
+    size_t scale_off = 0;   // T = uint8_t
 
     template <int RC, int ST>
     ESIMD_INLINE void run(int u, int pair, int col, int part) const SYCL_ESIMD_FUNCTION {
@@ -1074,10 +1085,7 @@ struct DownSplitKernel : Props {
             y.template select<16, 1>(0) = acc[0].template select<16, 1>(c * 16);
             y.template select<16, 1>(16) = acc[1].template select<16, 1>(c * 16);
             y *= float(wts[c]);
-            T* dst = out + size_t(slots[c]) * kE + pair * 32;
-            if constexpr (std::is_same_v<T, hf>)
-                es::block_store<hf, 32>(dst, es::simd<hf, 32>(es::min(es::max(y, -65504.0f), 65504.0f)));
-            else es::block_store<float, 32>(dst, y);
+            store_down(out, scale_off, size_t(slots[c]), pair, y);
         }
     }
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
@@ -1197,6 +1205,7 @@ struct DownWideKernel : Props {
     Meta m;   // row = slot
     T* out;
     int n;    // tiles
+    size_t scale_off = 0;   // T = uint8_t
 
     template <int RC, int ST>
     ESIMD_INLINE void run(int u, int pair) const SYCL_ESIMD_FUNCTION {
@@ -1220,10 +1229,7 @@ struct DownWideKernel : Props {
             y.template select<16, 1>(0) = acc[0].template select<16, 1>(c * 16);
             y.template select<16, 1>(16) = acc[1].template select<16, 1>(c * 16);
             y *= float(wts[c]);
-            T* dst = out + size_t(slots[c]) * kE + pair * 32;
-            if constexpr (std::is_same_v<T, hf>)
-                es::block_store<hf, 32>(dst, es::simd<hf, 32>(es::min(es::max(y, -65504.0f), 65504.0f)));
-            else es::block_store<float, 32>(dst, y);
+            store_down(out, scale_off, size_t(slots[c]), pair, y);
         }
     }
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
@@ -1351,6 +1357,7 @@ struct Options {
     bool tok512 = true;           // Wave-29K, on top of tok300: tok_tall_wins
     bool iq2xs_m512 = iq2xs_m512_enabled();  // Wave-43B: tall IQ2_XS down and M=301..512; exact-0 rollback
     const uint8_t* tok_rows = nullptr;   // Wave-28Z: [M, kTokRow] of ExportKernel, read instead of x / x_hf
+    dsv41_ep::EpMxRows mx{};      // Wave-46A: the hit rows as MXFP8 instead of out_hf, which is then scratch for as many FP16 rows
 };
 // Card-4 cold-DRAM ABBA of a rank pass on token rows against QuantKernel, without the shorter peer copy: IQ1_S 1.02x .. 1.04x at
 // 17 .. 128 rows, IQ2_XXS 1.02x to 64 and 1.00x at 300, IQ2_S 0.98x .. 1.00x at every width. The copy saves 3840 B per row.
@@ -1406,6 +1413,12 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
         !al64(scratch) || !al64(ws.d_act_hf) || !al64(ws.d_meta) || !al64(ws.d_luts) ||
         ((dp::is_iq1(gu_type) || dp::is_iq1(dn_type)) && !al64(ws.d_packed2b)))
         return false;
+    const bool mx = opt.mx.data != nullptr;
+    const size_t mx_data_bytes = mx ? size_t(p.n_hits) * size_t(kE) : 0;
+    const size_t mx_scale_bytes = mx_data_bytes / 32;
+    if (mx && (!al64(opt.mx.data) || !out_hf || opt.mx.scale_off % 64 != 0 || opt.mx.scale_off < mx_data_bytes ||
+               opt.mx.scale_off > std::numeric_limits<size_t>::max() - mx_scale_bytes))
+        return false;
     if (!(gu8 && dn8) && (!fp16_partner_ok(ws, use_slm_a) || (!gu8 && !x_hf))) return false;
     // At most 12 tiles: the metadata was not uploaded, and there is little to win.
     if (p.use_inline || !p.meta_uploaded || p.ws_meta != ws.d_meta || p.upload_gen == 0 || p.upload_gen != ws.meta_upload_gen)
@@ -1439,6 +1452,12 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
     const size_t gu_bank_bytes = size_t(n_local) * size_t(kE / 256) * dpd::block_bytes(gu_type) * size_t(kFF);
     const size_t dn_bank_bytes = size_t(n_local) * size_t(kFF / 256) * dpd::block_bytes(dn_type) * size_t(kE);
     const size_t scr_used = x_bytes + act_q_bytes, lut_bytes = dpd::kTotalLutDw * sizeof(uint32_t);
+    const size_t mx_bytes = mx ? opt.mx.scale_off + size_t(p.n_hits) * size_t(kE / 32) : 0;
+    const auto mx_disjoint = [&](const void* b, size_t nb) { return !mx || disjoint(opt.mx.data, mx_bytes, b, nb); };
+    if (!mx_disjoint(dst, dst_bytes) || !mx_disjoint(in, in_bytes) || !mx_disjoint(ws.d_act_hf, act_hf_bytes) ||
+        !mx_disjoint(scratch, scr_used) || !mx_disjoint(w_gate, gu_bank_bytes) || !mx_disjoint(w_up, gu_bank_bytes) ||
+        !mx_disjoint(w_down, dn_bank_bytes) || !mx_disjoint(ws.d_meta, p.meta_bytes) || !mx_disjoint(ws.d_luts, lut_bytes))
+        return false;
     if (!disjoint(dst, dst_bytes, in, in_bytes) || !disjoint(dst, dst_bytes, ws.d_act_hf, act_hf_bytes) ||
         !disjoint(dst, dst_bytes, scratch, scr_used) || !disjoint(dst, dst_bytes, w_gate, gu_bank_bytes) ||
         !disjoint(dst, dst_bytes, w_up, gu_bank_bytes) || !disjoint(dst, dst_bytes, w_down, dn_bank_bytes) ||
@@ -1521,12 +1540,12 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
         const auto go = [&]<uint32_t WT, class T>(T* y) {
             const auto split = [&] {
                 ::b70::prof_emit(q.parallel_for(split_range(n, kE / 32, kDnParts),
-                                                DownSplitKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y, n}));
+                                                DownSplitKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y, n, opt.mx.scale_off}));
             };
             if constexpr (WT == GGML_IQ2_XS) {
                 if (p.n_tiles_9to16 > 0) {
                     ::b70::prof_emit(q.parallel_for(split_range(n, kE / 32, 1),
-                                                    DownWideKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y, n}));
+                                                    DownWideKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y, n, opt.mx.scale_off}));
                     return;
                 }
                 split();
@@ -1536,7 +1555,7 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
                 if constexpr (WT != GGML_IQ3_XXS) {   // IQ3_XXS: 0.97x of DownKernel
                     if (wide) {
                         ::b70::prof_emit(q.parallel_for(split_range(n, kE / 32, 1),
-                                                        DownWideKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y, n}));
+                                                        DownWideKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y, n, opt.mx.scale_off}));
                         return;
                     }
                 }
@@ -1544,16 +1563,21 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
                     split();
                 else
                     ::b70::prof_emit(q.parallel_for(range(kE / 32 / kWG, kWG),
-                                                    DownKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y}));
+                                                    DownKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y, opt.mx.scale_off}));
             }
         };
-        const auto to = [&]<uint32_t WT>() { out_hf ? go.template operator()<WT>(out_hf) : go.template operator()<WT>(out); };
+        const auto to = [&]<uint32_t WT>() {
+            if (mx) go.template operator()<WT>(opt.mx.data);
+            else if (out_hf) go.template operator()<WT>(out_hf);
+            else go.template operator()<WT>(out);
+        };
         if (dn_type == GGML_IQ2_XXS) to.template operator()<GGML_IQ2_XXS>();
         else if (dn_type == GGML_IQ2_S) to.template operator()<GGML_IQ2_S>();
         else if (dn_type == GGML_IQ2_XS) to.template operator()<GGML_IQ2_XS>();
         else to.template operator()<GGML_IQ3_XXS>();
     } else {
         fp16_down(q, dn_type, w_down, slot, p, ws, use_rc4, out, out_hf);
+        if (mx) dp::launch_dsv41_mx_convert(q, out_hf, opt.mx, p.n_hits, kE);
     }
     return true;
 }

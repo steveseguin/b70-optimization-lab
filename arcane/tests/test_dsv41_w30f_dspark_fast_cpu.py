@@ -413,7 +413,7 @@ class DeepSeek41W30FCpuTests(unittest.TestCase):
         w31_count = cur_hc_full.count(w31_stmt)
         self.assertLessEqual(w31_count, 1,
                              f"Wave-31 HostCacheKey bit-24 statement appears {w31_count} times")
-        cur_hc = re.sub(r"\s+", " ", cur_hc_full.replace(w31_stmt, "")).strip()
+        cur_hc = re.sub(r"\s+", " ", cur_hc_full.replace(w31_stmt, "").replace("if (balanced_mode_ && ep_mxfp8_effective()) k.quality_mode |= (1 << 25); return k;", "return k;", 1)).strip()
         if cur_hc != ref_hc:
             diff = "\n".join(difflib.unified_diff(
                 ref_hc.split(", "), cur_hc.split(", "), fromfile=ref, tofile="worktree", lineterm="", n=2

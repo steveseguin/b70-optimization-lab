@@ -137,6 +137,60 @@ inline bool valid_down_output(const float* out, const hf* out_hf) noexcept {
     return out_hf ? iq3_moe_dpas::aligned16(out_hf) : iq3_moe_dpas::aligned16(out);
 }
 
+#if !defined(B70_XE_LPG)
+// Wave-46A: 32 columns of a hit row, finite FP16, to E4M3FN bytes; s gets their E8M0 byte (see dsv41_ep::EpMxRows). s is the
+// smallest shared exponent that keeps the largest magnitude at or below 448 = 1.75 * 2^8, so nothing saturates.
+ESIMD_INLINE es::simd<uint8_t, 32> mx_encode(es::simd<hf, 32> y, uint32_t& s) SYCL_ESIMD_FUNCTION {
+    es::simd<uint16_t, 32> a = y.template bit_cast_view<uint16_t>();
+    a &= uint16_t(0x7fff);
+    es::simd<uint16_t, 1> top = es::hmax<uint16_t>(a);
+    es::simd<float, 1> topf = es::simd<hf, 1>(top.template bit_cast_view<hf>());
+    es::simd<int32_t, 1> e = topf.template bit_cast_view<int32_t>();
+    e = es::max(es::simd<int32_t, 1>(((e + 0x1fffff) >> 23) - 8), 0);   // + 1 above 1.75 * 2^n
+    s = uint32_t(int32_t(e[0]));
+    es::simd<int32_t, 1> inv = (254 - e) << 23;                         // 2^(127 - s)
+    es::simd<float, 32> v = y;
+    v *= float(inv.template bit_cast_view<float>()[0]);
+    // Exact in FP16 from 2^-14 up, and below 2^-10 every number becomes zero. Adding 2^(e + 7) to a number of exponent e >= -6
+    // rounds it to a multiple of 2^(e - 3), ties to even; the low bits of the sum are that multiple.
+    es::simd<hf, 32> h = v;
+    es::simd<uint16_t, 32> b = h.template bit_cast_view<uint16_t>();
+    es::simd<uint16_t, 32> sign = (b >> 8) & uint16_t(0x80);
+    b &= uint16_t(0x7fff);
+    es::simd<uint16_t, 32> eb = es::max(es::simd<uint16_t, 32>(b & uint16_t(0x7c00)), uint16_t(9 << 10));
+    es::simd<uint16_t, 32> mb = eb + uint16_t(7 << 10);
+    es::simd<hf, 32> sum = es::simd<hf, 32>(b.template bit_cast_view<hf>()) + es::simd<hf, 32>(mb.template bit_cast_view<hf>());
+    es::simd<uint16_t, 32> c = sum.template bit_cast_view<uint16_t>();
+    c = (c - mb) + (eb >> 7) - uint16_t(9 << 3);
+    c |= sign;
+    return es::simd<uint8_t, 32>(c);
+}
+ESIMD_INLINE void mx_store(uint8_t* data, size_t scale_off, size_t slot, int E, int col32, es::simd<hf, 32> y) SYCL_ESIMD_FUNCTION {
+    uint32_t s;
+    es::block_store<uint8_t, 32>(data + slot * size_t(E) + size_t(col32) * 32, mx_encode(y, s));
+    es::scatter<uint8_t, 1>(data + scale_off + slot * (size_t(E) / 32) + size_t(col32), es::simd<uint32_t, 1>(0u),
+                            es::simd<uint8_t, 1>(uint8_t(s)));
+}
+// The rows of a down pass that wrote FP16, in the bytes of a pass that writes MXFP8 itself.
+struct EsimdDsv41MxConvertKernel {
+    const hf* src;
+    uint8_t* data;
+    size_t scale_off;
+    int E;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const size_t slot = it.get_global_id(0), c = it.get_global_id(1) * 4;   // 128 columns
+        es::simd<hf, 128> y = es::block_load<hf, 128>(src + slot * size_t(E) + c * 32);
+        y = es::min(es::max(y, es::simd<hf, 128>(hf(-65504.0f))), es::simd<hf, 128>(hf(65504.0f)));
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            mx_store(data, scale_off, slot, E, int(c) + j, es::simd<hf, 32>(y.template select<32, 1>(j * 32)));
+    }
+};
+#endif
+
 inline constexpr size_t block_bytes(uint32_t wtype) noexcept {
     return iq12_moe_dpas::is_iq12_dpas_type(wtype)
         ? iq12_moe_dpas::block_bytes(wtype)
@@ -1439,6 +1493,25 @@ inline void dispatch_dsv41_type(uint32_t wtype, Fn&& fn) {
 }
 
 } // namespace detail
+
+#if !defined(B70_XE_LPG)
+// Wave-46A: n FP16 hit rows to MXFP8 rows, for every down pass without an MXFP8 store of its own.
+inline sycl::event launch_dsv41_mx_convert(sycl::queue& q, const hf* src, const dsv41_ep::EpMxRows& mx, int n, int E) {
+    if (!q.is_in_order() || n < 1 || E < 1024 || E % 1024 != 0 || !mx.data || !src ||
+        ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(mx.data) | mx.scale_off) & 63u) != 0)
+        throw std::invalid_argument("launch_dsv41_mx_convert: invalid buffers");
+    const size_t data_bytes = dsv41_ep::checked_mul(size_t(n), size_t(E), "launch_dsv41_mx_convert: data overflow");
+    const size_t src_bytes = dsv41_ep::checked_mul(data_bytes, sizeof(hf), "launch_dsv41_mx_convert: src overflow");
+    const size_t scale_bytes = data_bytes / 32;
+    if (mx.scale_off < data_bytes || mx.scale_off > std::numeric_limits<size_t>::max() - scale_bytes ||
+        dsv41_ep::ranges_overlap_bytes(src, src_bytes, mx.data, mx.scale_off + scale_bytes))
+        throw std::invalid_argument("launch_dsv41_mx_convert: invalid buffers");
+    auto ev = q.parallel_for(sycl::nd_range<2>({size_t(n), size_t(E) / 128}, {1, 8}),
+                             detail::EsimdDsv41MxConvertKernel{src, mx.data, mx.scale_off, E});
+    ::b70::prof_emit(ev);
+    return ev;
+}
+#endif
 
 inline bool repack_dsv41_moe_to_xmx_gpu_inplace(sycl::queue& q, uint32_t type, uint8_t* weights,
                                                 int n_experts, int N, int K) {

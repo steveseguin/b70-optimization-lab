@@ -721,7 +721,7 @@ class DeepSeek41W30CDsparkTpHeadCpuTests(unittest.TestCase):
             hc_norm = norm_code(hc_body)
             w31_stmt = "if (kv_fp4_) k.quality_mode |= (1 << 24);"
             w31_count = hc_norm.count(w31_stmt)
-            hc_cmp = re.sub(r"\s+", " ", hc_norm.replace(w31_stmt, "")).strip() if w31_count <= 1 else hc_norm
+            hc_cmp = re.sub(r"\s+", " ", hc_norm.replace(w31_stmt, "").replace("if (balanced_mode_ && ep_mxfp8_effective()) k.quality_mode |= (1 << 25); return k;", "return k;", 1)).strip() if w31_count <= 1 else hc_norm
             ok_hc = hc_cmp == norm_code(head_hc)
             hc_detail = (f"hc_key() body matches baseline ({base_rev}/HEAD) verbatim (w31_bit24={w31_count})"
                          if ok_hc else "hc_key() body differs from baseline")

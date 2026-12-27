@@ -202,7 +202,7 @@ class DeepSeek41W35CpuTests(unittest.TestCase):
         hc_raw = HC_HEADER.read_text(encoding="utf-8")
         base_graph = git_show_text(BASE_COMMIT, GRAPH_REPO)
         base_hc = git_show_text(BASE_COMMIT, HC_REPO)
-        key_cur = norm_code(extract_block(graph_raw, "HostCacheKey hc_key()"))
+        key_cur = norm_code(extract_block(graph_raw, "HostCacheKey hc_key()")).replace("if (balanced_mode_ && ep_mxfp8_effective()) k.quality_mode |= (1 << 25); return k;", "return k;", 1)
         key_base = norm_code(extract_block(base_graph, "HostCacheKey hc_key()"))
         struct_cur = norm_code(extract_block(hc_raw, "struct HostCacheKey"))
         struct_base = norm_code(extract_block(base_hc, "struct HostCacheKey"))

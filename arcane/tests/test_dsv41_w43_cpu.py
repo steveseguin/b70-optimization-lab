@@ -1392,6 +1392,8 @@ class DeepSeek41W43CpuTests(unittest.TestCase):
         self.assertIn("hc_key()", graph_raw)
         self.assertIn("struct HostCacheKey", hc_raw)
         key_cur = norm_code(extract_block_text(graph_raw, "HostCacheKey hc_key()"))
+        # Wave-46A explicitly added Balanced-only bit 25 (MXFP8 EP return wire); allow only that exact statement before return k;.
+        key_cur = key_cur.replace("if (balanced_mode_ && ep_mxfp8_effective()) k.quality_mode |= (1 << 25); return k;", "return k;", 1)
         key_base = norm_code(extract_block_text(base_graph, "HostCacheKey hc_key()"))
         struct_cur = norm_code(extract_block_text(hc_raw, "struct HostCacheKey"))
         struct_base = norm_code(extract_block_text(base_hc, "struct HostCacheKey"))

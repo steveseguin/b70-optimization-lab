@@ -592,6 +592,8 @@ def run_track_a_checks(v4_text: str, graph_text: str, mla_fast_cur: bytes, mla_f
         key_cur_raw = extract_block_text(graph_text, "HostCacheKey hc_key()")
         key_ref_raw = extract_block_text(hc_key_ref_graph_text, "HostCacheKey hc_key()")
         key_cur = norm_code(key_cur_raw)
+        # Wave-46A explicitly added Balanced-only bit 25 (MXFP8 EP return wire); allow only that exact statement before return k;.
+        key_cur = key_cur.replace("if (balanced_mode_ && ep_mxfp8_effective()) k.quality_mode |= (1 << 25); return k;", "return k;", 1)
         key_ref = norm_code(key_ref_raw)
         if key_cur != key_ref:
             errs.append("hc_key() body changed vs baseline (zero new HostCacheKey bits required)")

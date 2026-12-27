@@ -1,0 +1,273 @@
+{
+  "wave": "wave46",
+  "date_utc": "2026-12-27",
+  "model": "DeepSeek-V4.1-Flash-1214 (UD-IQ2_XXS + engram-MXFP8 + DSpark-Q8_0)",
+  "topology": "6x Intel Arc Pro B70 EP=6, slots=1, spec=5, kv=f16, ctx=16384",
+  "models_stamp": "models: opus=W46 kimi=W46 astra=W46 carbon=W46",
+  "playbook_stamp": "playbook: updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md,playbook/hardware/intel-bmg-g31.md)",
+  "binary_sha256": "1bec7542530111d0c210160745abff564c15289087825d651faf225e70fc8829",
+  "baseline_w44_sha256": "3824c15c8938a8e6698922f21b6d013fe3ac3e94437b2fa825e5f8aa6cf1f845",
+  "tokenizer_sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24",
+  "ze_info": {
+    "images": 64,
+    "kernels": 6056,
+    "kernels_delta": 16,
+    "spills": 6,
+    "private_kernels": 19,
+    "thread_buffer_kernels": 31,
+    "new_or_changed": [],
+    "raw_elf_mxfp8": "grf=128 spill=0 priv=0 ptmb=False slm=0 BAD=[]"
+  },
+  "probe_46p_6card_5peer": {
+    "balanced_M512_D5120_hits3072_remote2560": {
+      "fp32_load_ep_hit_ms": 1.828383,
+      "fp32_load_ep_hit_remote_gbs": 28.675,
+      "fp32_vec4_block_ms": 1.828456,
+      "fp32_vec4_block_speedup": 0.99996,
+      "fp16_vec8_ms": 0.918684,
+      "fp16_vec8_remote_gbs": 28.535,
+      "mxfp8_split_plane_ms": 0.517195,
+      "mxfp8_split_plane_speedup": 1.776283,
+      "mxfp8_split_plane_remote_gbs": 26.135
+    },
+    "zipf_27pct_skew": {
+      "fp32_vec4_block_speedup": 0.999826,
+      "mxfp8_split_plane_speedup": 1.777373
+    },
+    "decode_sanity_M6": {
+      "fp32_vec4_block_speedup": 0.984406,
+      "mxfp8_split_plane_speedup": 0.876711
+    },
+    "gates": {
+      "vec4_block_go": false,
+      "mxfp8_wire_go": true
+    }
+  },
+  "live_balanced_prefill_abba": {
+    "complete": true,
+    "per_label": {
+      "P2048": {
+        "complete": true,
+        "fed_ms": {
+          "old_a1": 926.48,
+          "new_b1": 853.39,
+          "new_b2": 853.98,
+          "old_a2": 923.42
+        },
+        "pf_tps_by_arm": {
+          "old_a1": 2210.517,
+          "new_b1": 2399.841,
+          "new_b2": 2398.183,
+          "old_a2": 2217.842
+        },
+        "old_mean_fed_ms": 924.95,
+        "new_mean_fed_ms": 853.685,
+        "prefill_speedup_old_ms_over_new_ms": 1.08348,
+        "gen_tps_old_mean": 159.1825,
+        "gen_tps_new_mean": 160.669
+      },
+      "P4096": {
+        "complete": true,
+        "fed_ms": {
+          "old_a1": 1532.37,
+          "new_b1": 1423.91,
+          "new_b2": 1424.81,
+          "old_a2": 1523.98
+        },
+        "pf_tps_by_arm": {
+          "old_a1": 2672.984,
+          "new_b1": 2876.586,
+          "new_b2": 2874.769,
+          "old_a2": 2687.699
+        },
+        "old_mean_fed_ms": 1528.175,
+        "new_mean_fed_ms": 1424.36,
+        "prefill_speedup_old_ms_over_new_ms": 1.07289,
+        "gen_tps_old_mean": 159.1055,
+        "gen_tps_new_mean": 157.7425
+      },
+      "P8192": {
+        "complete": true,
+        "fed_ms": {
+          "old_a1": 2712.85,
+          "new_b1": 2547.89,
+          "new_b2": 2558.22,
+          "old_a2": 2716.09
+        },
+        "pf_tps_by_arm": {
+          "old_a1": 3019.703,
+          "new_b1": 3215.209,
+          "new_b2": 3202.227,
+          "old_a2": 3016.1
+        },
+        "old_mean_fed_ms": 2714.47,
+        "new_mean_fed_ms": 2553.055,
+        "prefill_speedup_old_ms_over_new_ms": 1.06322,
+        "gen_tps_old_mean": 158.1065,
+        "gen_tps_new_mean": 157.974
+      }
+    },
+    "mean_per_length_speedup": 1.0732,
+    "ratio_of_total_fed_ms_speedup": 1.06965,
+    "old_total_mean_fed_ms": 5167.595,
+    "new_total_mean_fed_ms": 4831.1,
+    "prefill_timing_note": "fed_ms from @@FED (R before each F, B70_HOST_CACHE_MB=0, restored=0 enforced); higher speedup = faster new"
+  },
+  "live_balanced_checks": {
+    "ok": true,
+    "banner_ep_mxfp8_comb_check": {
+      "bal_new_b1": {
+        "value": 1,
+        "values": [
+          1
+        ],
+        "expected": 1,
+        "ok": true
+      },
+      "bal_new_b2": {
+        "value": 1,
+        "values": [
+          1
+        ],
+        "expected": 1,
+        "ok": true
+      },
+      "bal_needle_16k": {
+        "value": 1,
+        "values": [
+          1
+        ],
+        "expected": 1,
+        "ok": true
+      },
+      "bal_rb_mxfp8": {
+        "value": 0,
+        "values": [
+          0
+        ],
+        "expected": 0,
+        "ok": true
+      }
+    },
+    "rollback_sha_exact_ok": true,
+    "needle_16k_summary": {
+      "passed": 3,
+      "total": 3,
+      "pass_rate": 1.0,
+      "all_pass_100pct": true
+    },
+    "dspark_accept_parity": {
+      "ok": true,
+      "old_accept_rate": 0.990566,
+      "new_accept_rate": 0.990566,
+      "old_accept_pct": 99.057,
+      "new_accept_pct": 99.057,
+      "rel_delta": 0.0,
+      "max_rel_delta": 0.02,
+      "within_2pct": true,
+      "warning": null
+    },
+    "new_gpu_faults": 0
+  },
+  "live_lossless_prefill_golden": {
+    "ok": true,
+    "prefill_abba": {
+      "complete": true,
+      "per_label": {
+        "P2048": {
+          "complete": true,
+          "fed_ms": {
+            "old_a1": 4745.33,
+            "new_b1": 4750.49,
+            "new_b2": 4712.48,
+            "old_a2": 4766.28
+          },
+          "pf_tps_by_arm": {
+            "old_a1": 431.582,
+            "new_b1": 431.113,
+            "new_b2": 434.591,
+            "old_a2": 429.685
+          },
+          "old_mean_fed_ms": 4755.805,
+          "new_mean_fed_ms": 4731.485,
+          "prefill_speedup_old_ms_over_new_ms": 1.00514,
+          "gen_tps_old_mean": 81.4125,
+          "gen_tps_new_mean": 81.223
+        },
+        "P4096": {
+          "complete": true,
+          "fed_ms": {
+            "old_a1": 7685.4,
+            "new_b1": 7704.98,
+            "new_b2": 7650.63,
+            "old_a2": 7675.54
+          },
+          "pf_tps_by_arm": {
+            "old_a1": 532.959,
+            "new_b1": 531.604,
+            "new_b2": 535.381,
+            "old_a2": 533.643
+          },
+          "old_mean_fed_ms": 7680.47,
+          "new_mean_fed_ms": 7677.805,
+          "prefill_speedup_old_ms_over_new_ms": 1.00035,
+          "gen_tps_old_mean": 81.9455,
+          "gen_tps_new_mean": 81.9645
+        },
+        "P8192": {
+          "complete": true,
+          "fed_ms": {
+            "old_a1": 13879.23,
+            "new_b1": 13903.67,
+            "new_b2": 13871.17,
+            "old_a2": 13911.6
+          },
+          "pf_tps_by_arm": {
+            "old_a1": 590.234,
+            "new_b1": 589.197,
+            "new_b2": 590.577,
+            "old_a2": 588.861
+          },
+          "old_mean_fed_ms": 13895.415,
+          "new_mean_fed_ms": 13887.42,
+          "prefill_speedup_old_ms_over_new_ms": 1.00058,
+          "gen_tps_old_mean": 80.993,
+          "gen_tps_new_mean": 80.771
+        }
+      },
+      "mean_per_length_speedup": 1.00202,
+      "ratio_of_total_fed_ms_speedup": 1.00133,
+      "old_total_mean_fed_ms": 26331.69,
+      "new_total_mean_fed_ms": 26296.71,
+      "prefill_timing_note": "fed_ms from @@FED (R before each F, B70_HOST_CACHE_MB=0, restored=0 enforced); higher speedup = faster new"
+    },
+    "new_gpu_faults": 0
+  },
+  "live_omode_roundtrip": {
+    "ok": true,
+    "rt_exact": true,
+    "new_gpu_faults": 0
+  },
+  "total_new_gpu_faults": 0,
+  "journal_k_b_delta": 0,
+  "track_b_reverted": "LlMoePfFastV2Kernel failed IGC GenXLoadStoreLegalization (<256 x i32> gather) + >128 GRFs; cleanly reverted and deferred to Wave-47.",
+  "audits": {
+    "astra_6_3": {
+      "P0": 0,
+      "P1": 2,
+      "P2": 5,
+      "status": "all P1 + clean P2 folded"
+    },
+    "carbon_pro": {
+      "P0": 0,
+      "P1": 1,
+      "P2": 3,
+      "status": "all P1 + clean P2 folded"
+    }
+  },
+  "cpu_tests_passed": "14/14 (w30c, w30d, w30f, w31-w38, w43, w44, w46)",
+  "syntax_gates": {
+    "default": "rc=0 (91.28s)",
+    "lpg": "rc=0 (57.12s)"
+  }
+}

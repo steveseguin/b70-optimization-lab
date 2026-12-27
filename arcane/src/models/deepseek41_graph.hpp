@@ -1845,6 +1845,18 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q5k_dec_hf_ = env_flag("B70_DSV41_Q5K_DEC_HF", true);
     bool ep_fp16_pull_ = env_flag("B70_DSV41_EP_FP16_PULL", true);
     bool ep_fp16_combine_ = env_flag("B70_DSV41_EP_FP16_COMBINE", true);
+    // Wave-46A: hit rows as MXFP8 (E4M3 + one E8M0 per 32) in Balanced passes of 128 rows and more; exactly "0" keeps FP16.
+    bool ep_mxfp8_combine_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_EP_MXFP8_COMBINE");
+    // Whether a pass of this graph can use it: the banner, HostCacheKey bit 25 and ffn share this. Always false in Lossless.
+    bool ep_mxfp8_effective() const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        return false;
+#else
+        return ep_mxfp8_combine_ && balanced_mode_ && ep_fp16_combine_ && moe_xmx_packed_ && !offload_any() &&
+               max_chunk >= dsv41_ep::EpMxRows::kMinM && ep_comm && ep_comm->direct_combine_enabled() &&
+               ep_comm->large_direct_combine_enabled() && ep_comm->vec8_combine_enabled();
+#endif
+    }
     bool async_moe_meta_ = env_flag("B70_DSV41_ASYNC_MOE_META", true);
     bool moe_dpas_slm_a_ = env_flag("B70_DSV41_MOE_DPAS_SLM_A", true);
     bool iq1_packed_lut_ = env_flag("B70_DSV41_IQ1_PACKED_LUT", true);
@@ -4460,7 +4472,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "ep_par_pull=%d ep_large_direct=%d async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d "
                      "balanced_moe_dpas=%d iq1_lut=%d moe_m16=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d,pack=%d) "
                      "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d "
-                     "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,dual_qkv=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d "
+                     "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,dual_qkv=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d ep_mxfp8_comb=%d fast_hc=%d fast_f32_gemm=%d "
                      "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d q5k_pf_v4=%d ll_strided_woa=%d dual_sh_pf=%d moe_w20w_pf=%d fuse_derope=%d topk_dpas=%d hc_fuse=%d "
                      "mla_splitk=%d mla_h64=%d w21a_gu_nt2=%d ep_prepack=%d ep_early_sm=%d "
                      "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d f32_dpas_slm=%d q5k_v5=%d ep_pf_peer_first=%d ep_vec4_comb=%d "
@@ -4496,7 +4508,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(q5k_prefill_v2_), int(fast_q5k_decode_), int(q5k_decode_exact_order_), int(q5k_dual_shexp_),
                      int(q5k_dual_qkv_), int(q5k_dec_hf_), dspark ? int(dspark->q8p_shadow_active()) : 0,
                      dspark ? int(dspark->fast_markov_enabled()) : 0,
-                     int(ep_fp16_combine_), int(fast_hc_), int(fast_f32_gemm_),
+                     int(ep_fp16_combine_), int(ep_mxfp8_effective()), int(fast_hc_), int(fast_f32_gemm_),
                      int(dsv41_moe_dpas::moe_dpas_ksplit_enabled()), int(dsv41_moe_dpas::moe_dpas_wgn16_enabled()),
                      int(ranks[0].dpas_ws.m16_all), int(ranks[0].dpas_ws.dec_ksplit), int(q5k_prefill_v3_),
                      int(q5k_prefill_v4_), int(lossless_strided_woa_), int(q5k_dual_shexp_pf_),
@@ -7204,14 +7216,15 @@ private:
     // Each hit is scaled exactly once, in FP32 (or clamped FP16 wire on direct P2P DPAS), before the owner combines slots.
     void run_local_experts(const Block& b, int M, int rank, const dsv41_ep::EpRankHit* hits, int n_hits,
                            const float* x, float* out, const sycl::half* prepacked_x_hf = nullptr,
-                           sycl::half* out_hf = nullptr, const dsv41_ep::Ep6TokenRows* tok = nullptr) {
+                           sycl::half* out_hf = nullptr, const dsv41_ep::Ep6TokenRows* tok = nullptr,
+                           const dsv41_ep::EpMxRows& mx = {}) {
         if (offload_[size_t(rank)].active) {
-            if (prepacked_x_hf || out_hf || tok) throw std::logic_error("DeepSeek41: FP16 EP wire on an offloading rank");
+            if (prepacked_x_hf || out_hf || tok || mx.data) throw std::logic_error("DeepSeek41: FP16 EP wire on an offloading rank");
             run_offloaded_experts(b, M, rank, hits, n_hits, x, out);
             return;
         }
         run_local_experts_bank(b, M, rank, experts[size_t(b.il)][size_t(rank)], hits, n_hits, x, out,
-                               prepacked_x_hf, out_hf, tok);
+                               prepacked_x_hf, out_hf, tok, mx);
     }
 
     // Wave-22U: any bank of 1..384 local experts (the rank's experts, its Tier-0 subset or a staged batch).
@@ -7220,16 +7233,18 @@ private:
     void run_local_experts_bank(const Block& b, int M, int rank, const ExpertBank& e,
                                 const dsv41_ep::EpRankHit* hits, int n_hits, const float* x, float* out,
                                 const sycl::half* prepacked_x_hf = nullptr, sycl::half* out_hf = nullptr,
-                                const dsv41_ep::Ep6TokenRows* tok = nullptr) {
-        run_local_experts_bank_mode(b, M, rank, e, hits, n_hits, x, out, moe_xmx_packed_, prepacked_x_hf, out_hf, tok);
+                                const dsv41_ep::Ep6TokenRows* tok = nullptr, const dsv41_ep::EpMxRows& mx = {}) {
+        run_local_experts_bank_mode(b, M, rank, e, hits, n_hits, x, out, moe_xmx_packed_, prepacked_x_hf, out_hf, tok, mx);
     }
 
     // Wave-22V: bank_xmx_packed is the layout of this bank (the resident banks follow moe_xmx_packed_; a staged
     // offload batch may stay in the GGUF layout, see run_offloaded_experts).
+    // Wave-46A: with mx the rows go there as MXFP8 and out_hf is scratch for the FP16 rows of a down that cannot write them.
     void run_local_experts_bank_mode(const Block& b, int M, int rank, const ExpertBank& e,
                                      const dsv41_ep::EpRankHit* hits, int n_hits, const float* x, float* out,
                                      bool bank_xmx_packed, const sycl::half* prepacked_x_hf = nullptr,
-                                     sycl::half* out_hf = nullptr, const dsv41_ep::Ep6TokenRows* tok = nullptr) {
+                                     sycl::half* out_hf = nullptr, const dsv41_ep::Ep6TokenRows* tok = nullptr,
+                                     const dsv41_ep::EpMxRows& mx = {}) {
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(rank)].q;
         Rank& rk = ranks[size_t(rank)];
@@ -7242,6 +7257,8 @@ private:
                                    std::to_string(b.il));
         if (!out && !out_hf)
             throw std::logic_error("DeepSeek41: null routed expert output");
+        if (mx.data && !out_hf)
+            throw std::logic_error("DeepSeek41: MXFP8 routed MoE output without its FP16 scratch");
         // Wave-22W Stage 3: an MXFP4 down (grouped xe2_dsv41_mxfp4_moe kernels) scales each hit itself; MXFP4 gate/up
         // implies MXFP4 down (scan_mxfp4_experts). Balanced (XMX layout) runs its DPAS kernels, Lossless the scalar
         // GGML order. Both are row-invariant, so such a bank always takes the independent-hit route (never the
@@ -7371,6 +7388,7 @@ private:
                         rk.ex_a_batch_floats * sizeof(float), moe_iq2s_int8_xmx_, o);
                 };
                 auto opt = moe_int8_options();
+                opt.mx = mx;
                 if (tok && !tok->has_half && dsv41_moe_int8::tok_wins(e.gate.type, e.down.type, *prepared, moe_iq2s_int8_xmx_, opt)) {
                     opt.tok_rows = tok->rows();
                     if (launch(opt)) return true;
@@ -7395,6 +7413,11 @@ private:
             if (down_done != dpas_down)
                 throw std::logic_error("DeepSeek41: XMX routed MoE down contract mismatch at block " +
                                        std::to_string(b.il));
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+            if (mx.data && !int8_done) dsv41_moe_dpas::launch_dsv41_mx_convert(q, out_hf, mx, n_hits, kEmbd);
+#else
+            if (mx.data) throw std::logic_error("DeepSeek41: MXFP8 routed MoE output is not built");
+#endif
             if (!down_done && mxfp4_down) {
                 // ex_a_batch holds all n_hits clamped SwiGLU rows in hit order: one grouped XMX MXFP4 down.
                 if (hits_hist) ++hist_for(M).launches_down_fused;
@@ -8422,6 +8445,8 @@ private:
         }
         const bool fp16_pull = ep_fp16_pull_ && all_ranks_dpas_bank;
         const bool fp16_combine = ep_fp16_combine_ && all_ranks_dpas_down;
+        const bool mxfp8_combine = fp16_combine && M >= dsv41_ep::EpMxRows::kMinM && ep_mxfp8_effective() &&
+                                   verify_rows_ == 0 && !verify_tree_active_ && !verify_mode_on();
         // Wave-28T: queue the 8-byte-per-slot route store ahead of the FP16 x pack and wait for the store alone, so
         // the host plans the routes while the pack runs. The pack reads rk.cur and writes only the exchange region;
         // the exchange still fences it (pre_ev or a queue drain) before any peer pull or pageable upload.
@@ -8490,11 +8515,12 @@ private:
         const auto plan = ep_comm->exchange_moe_ep6_prepared(
             b.owner, M, rk.cur, host_ids.data(), host_w.data(),
             [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out,
-                const sycl::half* x_hf, sycl::half* out_hf, const dsv41_ep::Ep6TokenRows* tok = nullptr) {
-                run_local_experts(b, M, rank, hits, n, x, out, x_hf, out_hf, tok);
+                const sycl::half* x_hf, sycl::half* out_hf, const dsv41_ep::Ep6TokenRows* tok = nullptr,
+                const dsv41_ep::EpMxRows& mx = {}) {
+                run_local_experts(b, M, rank, hits, n, x, out, x_hf, out_hf, tok, mx);
             },
             rk.sh_out, rk.moe_out, owner_ready, prepare_rank, place, fp16_pull, fp16_combine, speed_mode_ || highk, hc,
-            meta_pinned);
+            meta_pinned, mxfp8_combine);
         if (hits_hist) {
             HitsPhaseHist& hp = hist_for(M);
             ++hp.moe_layers;
@@ -10255,6 +10281,8 @@ public:
         if (tok_rows_512_effective()) k.quality_mode |= (1 << 23);
         // Wave-31: bit 24, FP4 compressed KV (another payload layout, never exchangeable with FP16 rows).
         if (kv_fp4_) k.quality_mode |= (1 << 24);
+        // Wave-46A: bit 25, MXFP8 hit rows in the EP combine of the passes from 128 rows on.
+        if (balanced_mode_ && ep_mxfp8_effective()) k.quality_mode |= (1 << 25);
         return k;
     }
     int hc_ranks() const noexcept { return n_ranks_; }
