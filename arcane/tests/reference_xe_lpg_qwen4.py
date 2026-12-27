@@ -108,6 +108,8 @@ def main():
     mode.add_argument("--stock", action="store_true", help="Upstream CPU activation quantization and batched prompts")
     mode.add_argument("--batch-diagnostic", action="store_true",
                       help="Reproduce the experimental CPU batch discrepancy. Never used to set expected IDs.")
+    mode.add_argument("--icx-diagnostic", action="store_true",
+                      help="Check the same token IDs with IntelLLVM in a oneAPI developer shell")
     args = parser.parse_args()
     ref = json.loads((HERE / "xe_lpg_qwen4_reference.json").read_text())
     with args.archive.open("rb") as f:
@@ -134,21 +136,36 @@ def main():
             "add_executable(oracle oracle.cpp)\ntarget_link_libraries(oracle PRIVATE llama)\n"
             + ("" if args.stock or args.batch_diagnostic else "target_compile_definitions(oracle PRIVATE SERIAL_PROMPT)\n"))
         extra = [] if args.stock else ["-DGGML_CPU_REPACK=OFF", "-DGGML_LLAMAFILE=OFF"]
+        # The original fixture was generated with VS 2022 MSVC 19.44.
+        # A oneAPI shell can put icx first in Ninja's compiler search.
+        compiler = "icx.exe" if args.icx_diagnostic else "cl.exe"
         subprocess.run(["cmake", "-S", ".", "-B", "cpu", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+                        f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_CXX_COMPILER={compiler}",
                         "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_OPENSSL=OFF", "-DGGML_NATIVE=ON",
                         "-DLLAMA_BUILD_COMMON=OFF", *extra], cwd=root, check=True)
         subprocess.run(["cmake", "--build", "cpu", "--target", "oracle", "--parallel", "4"], cwd=root, check=True)
-        prompts = [",".join(map(str, row["input"])) for row in ref["cases"]]
-        result = subprocess.check_output([root / "cpu/bin/oracle.exe", model, str(ref["limit"]), *prompts], text=True)
-        print(result, end="")
+        chats = [] if args.stock or args.batch_diagnostic else ref["chats"]
+        rows = ref["cases"] + chats
+        prompts = [",".join(map(str, row["input"])) for row in rows]
+        result = subprocess.check_output(
+            [root / "cpu/bin/oracle.exe", model, str(ref["limit"]), *prompts], text=True)
+        print(result, end="", flush=True)
         ids = [list(map(int, s.split()[1:])) for s in result.splitlines() if s.startswith("TOKENS ")]
+        if len(ids) != len(rows) or any(len(seq) != ref["limit"] for seq in ids):
+            raise SystemExit("Incomplete CPU output")
         if args.batch_diagnostic:
             if ids != [row["output"] for row in ref["cases"]]:
                 raise SystemExit("Experimental batched CPU path differs from serial FP32 reference")
             return
         field = "stock" if args.stock else "output"
-        if ids != [row[field] for row in ref["cases"]]:
-            raise SystemExit("Reference token sequence changed")
+        for i in range(len(ref["cases"]), len(ids)):
+            if ref["chat_end"] in ids[i]:
+                ids[i] = ids[i][:ids[i].index(ref["chat_end"]) + 1]
+        for index, (seq, row) in enumerate(zip(ids, rows, strict=True)):
+            if seq != row[field]:
+                raise SystemExit(f"Reference token sequence changed for {row.get('name', index)}: "
+                                 f"expected {row[field]}, got {seq}")
+        print("PASS", sum(map(len, ids)), "CPU greedy IDs")
 
 
 if __name__ == "__main__":

@@ -40,11 +40,25 @@ def compare(rows, log):
     print("PASS", hits, "greedy IDs")
 
 
+def chat_inputs(engine, model, cases, env):
+    """The production tokenizer may format a prompt without admitting the model for GPU execution."""
+    for case in cases:
+        text = subprocess.check_output(
+            [engine, "--model", model, "--tokenize-only", "--chat", case["prompt"], "--no-think"],
+            text=True, env=env, timeout=60)
+        tokens = re.fullmatch(r"TOKENS (\d+(?:,\d+)*)\s*", text)
+        if not tokens or list(map(int, tokens[1].split(","))) != case["input"]:
+            raise ValueError(f"Chat template changed for {case['name']}")
+    print("PASS", len(cases), "chat prompts", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("probe", type=Path)
     parser.add_argument("model", type=Path)
     parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument("--chat-engine", type=Path,
+                        help="Also test seven no-thinking chats formatted by this worker's CPU-only tokenizer")
     args = parser.parse_args()
     data = json.loads(ORACLE.read_text(encoding="utf-8"))
     if args.log.exists():
@@ -55,15 +69,19 @@ def main():
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise ValueError(f"Wrong model or shard {path}")
     print("Embedding sample", inspect(files[1]), flush=True)
-    prompts = ["ids:" + ",".join(map(str, row["input"])) for row in data["cases"]]
     env = {k: v for k, v in os.environ.items() if not k.startswith("B70_")}
+    rows = data["cases"]
+    if args.chat_engine:
+        chat_inputs(args.chat_engine.resolve(), args.model.resolve(), data["chats"], env)
+        rows = rows + data["chats"]
+    prompts = ["ids:" + ",".join(map(str, row["input"])) for row in rows]
     with args.log.open("xb") as stream:
         result = subprocess.run([args.probe.resolve(), args.model.resolve(), str(data["limit"]), *prompts],
                                 stderr=stream, env=env)
     text = args.log.read_text(encoding="utf-8", errors="replace")
     print(text, file=sys.stderr)
     result.check_returncode()
-    compare(data["cases"], text)
+    compare(rows, text)
 
 
 if __name__ == "__main__":
