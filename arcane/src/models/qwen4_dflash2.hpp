@@ -3429,12 +3429,56 @@ private:
         }
     }
 
+#ifndef B70_XE_LPG
+    static bool aligned64(const void* p) { return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 63u) == 0u; }
+
+    // Wave-42: FP16 rotation of x [m][w.K] for an XeBit4 head, in the XeBit4 pool. Every pool reader of a verify step has been
+    // submitted by now, and the next step rotates its own input. Null when the weight's rotation is not a plain FWHT-128.
+    static const sycl::half* rotate_head_input(sycl::queue& q, const ::b70::DevWeight& w, const float* x, int m) {
+        const auto meta = ::b70::XeBit4MetaRegistry::instance().get(w.ptr, w.K);
+        const int global = meta.had_k_global > 0 ? meta.had_k_global : w.K;
+        if (meta.had_block != 128 || meta.had_k_off < 0 || meta.had_k_off % 128 != 0 || global % 64 != 0 ||
+            meta.had_k_off > global - w.K) return nullptr;
+        auto& pool = ::b70::xebit4_scratch_pool();
+        const int8_t* signs = pool.get_signs(q, meta.had_seed, global) + meta.had_k_off;
+        const int mpad = ::b70::xebit4_xmx_mpad(m);
+        sycl::half* rot = pool.acquire_rot_f16(q, static_cast<size_t>(mpad) * w.K);
+        if (!aligned64(rot) || (reinterpret_cast<uintptr_t>(signs) & 3u) != 0u) return nullptr;
+        ::b70::qwen4_wvxmx::launch_fwht_pack(q, x, signs, rot, m, mpad, w.K);
+        return rot;
+    }
+
+    static sycl::half* head_plane(sycl::queue& q, int m) {
+        sycl::ext::oneapi::bfloat16* p = nullptr;
+        float* unused = nullptr;
+        ::b70::xmx_scratch_pool().acquire(q, static_cast<size_t>(m) * E, 0, p, unused);
+        return reinterpret_cast<sycl::half*>(p);
+    }
+#endif
+
     // A compact head already contains its selected rows. Its id_map is consumed by top-k only.
     // The optional shortlist of a full head instead projects two contiguous row ranges.
     void project_lm_head(sycl::queue& q, const LmSlice& lm, bool use_sl, const Df2ShortlistLayout& lay,
                          const float* x, float* logits, int m, const int* counts = nullptr, int n_items = 0,
                          bool wide_lm = false) const {
         const auto& w = *lm.w;
+#ifndef B70_XE_LPG
+        // Wave-42: 9 to 64 rows of a full head read the weights once instead of once per 7 or 8 rows. The Q6_K head keeps the bits
+        // of the 8-row launches. The XeBit4 head does not, and nor do its candidates have to: the target verifies every draft.
+        if (wide_lm && m > 8 && m <= ::b70::qwen4_wvxmx::kMaxRows && !use_sl && E == 2048 && w.K == E && w.N == lm.v_cnt &&
+            w.N % 16 == 0 && q.is_in_order() && aligned64(w.ptr) && aligned64(x) && aligned64(logits)) {
+            if (w.type == ::b70::GGML_XEBIT4) {
+                if (const sycl::half* rot = rotate_head_input(q, w, x, m)) {
+                    using W = ::b70::qwen4_wide::xmx_wide::XbW;
+                    ::b70::qwen4_wvxmx::launch_xb_dense_verify<2048>(q, {W::of(w.ptr, w.N, w.K), {}, {}}, {logits, nullptr, nullptr}, rot, m);
+                    return;
+                }
+            } else if (lm.dense_dpas_repacked && w.type == ::b70::GGML_Q6_K &&
+                       ::b70::qwen4_wvp::launch_head(q, w.ptr, x, head_plane(q, m), logits, w.N, m)) {
+                return;
+            }
+        }
+#endif
         auto project_rows = [&](int first, int rows, float* y) {
             // Heads below 4096 rows keep the per-slot grouping of project_draft_batch.
             if (wide_lm && !lm.dense_dpas_repacked && w.type == ::b70::GGML_Q8_0_P && (use_sl || rows >= 4096) &&

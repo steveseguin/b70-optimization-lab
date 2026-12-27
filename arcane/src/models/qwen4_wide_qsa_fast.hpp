@@ -21,6 +21,11 @@
 //
 // Cache layout, kv_dim = kv_heads * 256: element (t, kvh, d) of a slot at t * kv_dim + kvh * 256 + d, its Q8_0 scale at
 // that offset / 32. Slot s starts at s * slot_ctx * kv_dim. B70_QWEN4_WIDE_QSA_ESIMD=0 restores the SIMT kernels.
+//
+// Wave-42: the flattened rows of a multi-slot verify step run through the same split and merge kernels (try_launch_verify).
+// Their slots and positions are not on the device, so they travel in the kernel arguments. A row's surfaces end at its own
+// position: it never reads the keys of the later rows of its slot. Work-groups that share one K / V tile between 2 or 4
+// rows lost everywhere but at one 12K point (Card 4, 8 x 8 rows): L2 already absorbs the repeated reads.
 #include "device.hpp"
 #include "platform.hpp"
 #include <algorithm>
@@ -29,6 +34,7 @@
 #include <functional>
 #include <limits>
 #include <type_traits>
+#include <utility>
 #ifndef B70_XE_LPG
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
@@ -56,6 +62,12 @@ struct Args {
     float* out;                    // [rows][heads][256]
 };
 
+// Slot and position of each row, for launches whose rows are only known to the host.
+struct RowTable {
+    static constexpr int kMax = 64;
+    int32_t slot[kMax] = {}, pos[kMax] = {};
+};
+
 inline bool enabled() {
 #ifdef B70_XE_LPG
     return false;
@@ -67,9 +79,9 @@ inline bool enabled() {
 
 // False when the shape or the pointers do not fit the 2D block loads; the caller then runs the SIMT kernels.
 template <bool Q8_KV>
-inline bool applicable(const Args& a, int rows, int heads) {
+inline bool applicable(const Args& a, int rows, int heads, bool row_table = false) {
 #ifdef B70_XE_LPG
-    (void)a; (void)rows; (void)heads;
+    (void)a; (void)rows; (void)heads; (void)row_table;
     return false;
 #else
     const auto aligned = [](const void* p, uintptr_t n) {
@@ -78,7 +90,8 @@ inline bool applicable(const Args& a, int rows, int heads) {
     return rows > 0 && a.kv_heads > 0 && a.kv_heads <= 8 && (heads == 8 * a.kv_heads || heads == 4 * a.kv_heads) &&
            a.splits >= 1 && a.splits <= kSplitLimit && a.slot_ctx > 0 && a.slot_ctx <= kMaxTokens &&
            aligned(a.k, 64) && aligned(a.v, 64) && (!Q8_KV || (aligned(a.k_sc, 2) && aligned(a.v_sc, 2))) &&
-           aligned(a.query, 4) && aligned(a.out, 4) && aligned(a.slots, 4) && aligned(a.positions, 4) &&
+           aligned(a.query, 4) && aligned(a.out, 4) &&
+           (row_table || (aligned(a.slots, 4) && aligned(a.positions, 4))) &&
            (a.splits == 1 || (aligned(a.vectors, 4) && aligned(a.stats, 4)));
 #endif
 }
@@ -87,7 +100,9 @@ inline bool applicable(const Args& a, int rows, int heads) {
 namespace es = sycl::ext::intel::esimd;
 namespace esx = sycl::ext::intel::experimental::esimd;
 
-template <bool Q8_KV, int G>   // G = query heads per KV head
+struct NoRowTable {};
+
+template <bool Q8_KV, int G, bool TABLE = false>   // G = query heads per KV head
 struct Qwen4WideQsaSplitEsimdKernel {
     static_assert(G == 4 || G == 8);
     static constexpr int kThreads = 8;
@@ -110,6 +125,13 @@ struct Qwen4WideQsaSplitEsimdKernel {
     using Tile = es::simd<Elem, 16 * kDims>;           // [key][dim]
 
     Args a;
+    std::conditional_t<TABLE, RowTable, NoRowTable> table = {};
+
+    // Constant indices only: a run-time index into a by-value member puts the table in private memory.
+    template <size_t... I>
+    ESIMD_INLINE void find_row(int b, int& slot, int& pos, std::index_sequence<I...>) const SYCL_ESIMD_FUNCTION {
+        ((slot = b == int(I) ? table.slot[I] : slot, pos = b == int(I) ? table.pos[I] : pos), ...);
+    }
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
@@ -158,8 +180,14 @@ struct Qwen4WideQsaSplitEsimdKernel {
         const int wg = int(it.get_group(0));
         const int group = wg / a.splits, split = wg % a.splits;
         const int b = group / a.kv_heads, kvh = group % a.kv_heads;
-        const int len = es::block_load<int32_t, 1>(a.positions + b, a4)[0] + 1;   // validated against slot_ctx by the graph
-        const int slot = es::block_load<int32_t, 1>(a.slots + b, a4)[0];
+        int slot = 0, pos = 0;                         // validated against slot_ctx by the graph
+        if constexpr (TABLE) {
+            find_row(b, slot, pos, std::make_index_sequence<RowTable::kMax>{});
+        } else {
+            pos = es::block_load<int32_t, 1>(a.positions + b, a4)[0];
+            slot = es::block_load<int32_t, 1>(a.slots + b, a4)[0];
+        }
+        const int len = pos + 1;
         const int step = ((len + a.splits - 1) / a.splits + 15) & ~15;            // whole tiles
         const int begin = split * step;
         const int end = std::min(len, begin + step);
@@ -394,12 +422,12 @@ struct Qwen4WideQsaMergeEsimdKernel {
     }
 };
 
-template <bool Q8_KV, int G>
-inline void launch(sycl::queue& q, int rows, const Args& a) {
-    using Split = Qwen4WideQsaSplitEsimdKernel<Q8_KV, G>;
+template <bool Q8_KV, int G, bool TABLE = false>
+inline void launch(sycl::queue& q, int rows, const Args& a, const std::conditional_t<TABLE, RowTable, NoRowTable>& table = {}) {
+    using Split = Qwen4WideQsaSplitEsimdKernel<Q8_KV, G, TABLE>;
     using Merge = Qwen4WideQsaMergeEsimdKernel;
     const size_t groups = size_t(rows) * size_t(a.kv_heads);
-    prof_emit(q.parallel_for(sycl::nd_range<1>(groups * a.splits * Split::kThreads, Split::kThreads), Split{a}));
+    prof_emit(q.parallel_for(sycl::nd_range<1>(groups * a.splits * Split::kThreads, Split::kThreads), Split{a, table}));
     if (a.splits > 1)
         prof_emit(q.parallel_for(sycl::nd_range<1>(groups * G * Merge::kParts, 1),
                                  Merge{a.vectors, a.stats, a.out, a.splits}));
@@ -415,6 +443,46 @@ inline bool try_launch(sycl::queue& q, int rows, int heads, const Args& a) {
     else                         launch<Q8_KV, 4>(q, rows, a);
 #else
     (void)q;
+#endif
+    return true;
+}
+
+inline bool verify_enabled() {
+    static const bool on = enabled() && env_flag("B70_QWEN4_WIDE_QSA_SLOT_ESIMD", true);
+    return on;
+}
+
+// Splits for a verify step: fill the card's 256 work-groups of 8 threads, but never start a second wave. Rounding up instead, as
+// plain wide decode does, cost 25-35% at 24, 40 and 52 rows.
+constexpr int verify_splits(int rows, int kv_heads, int max_len) {
+    return std::max(2, std::min({kSplitLimit, max_len / 64, 256 / std::max(1, rows * kv_heads)}));
+}
+
+constexpr size_t scratch_floats(int rows, int heads, int splits) {
+    return size_t(rows) * size_t(heads) * size_t(splits) * (kHD + 2);
+}
+
+// All rows of a verify step in one split and one merge launch. slots, positions: host arrays [rows]. a.slots, a.positions,
+// a.vectors and a.stats are ignored; scratch holds scratch_floats(rows, heads, a.splits). Not bit-identical to the per-slot
+// kernels, so never in Lossless. Returns false, with nothing launched, when the step does not qualify.
+template <bool Q8_KV>
+inline bool try_launch_verify(sycl::queue& q, int rows, int heads, Args a, const int32_t* slots, const int32_t* positions,
+                              float* scratch, size_t scratch_cap) {
+    if (!verify_enabled() || !q.is_in_order() || rows < 1 || rows > RowTable::kMax || heads < 1 || a.splits < 1 ||
+        a.splits > kSplitLimit || !slots || !positions || !scratch || scratch_floats(rows, heads, a.splits) > scratch_cap) return false;
+    a.slots = a.positions = nullptr;
+    a.vectors = scratch;
+    a.stats = scratch + size_t(rows) * size_t(heads) * size_t(a.splits) * kHD;
+    if (!applicable<Q8_KV>(a, rows, heads, true)) return false;
+    RowTable table;
+    for (int i = 0; i < rows; ++i) {
+        if (slots[i] < 0 || positions[i] < 0 || positions[i] >= a.slot_ctx) return false;
+        table.slot[i] = slots[i];
+        table.pos[i] = positions[i];
+    }
+#ifndef B70_XE_LPG
+    if (heads == 8 * a.kv_heads) launch<Q8_KV, 8, true>(q, rows, a, table);
+    else                         launch<Q8_KV, 4, true>(q, rows, a, table);
 #endif
     return true;
 }

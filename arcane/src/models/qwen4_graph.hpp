@@ -141,7 +141,6 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
-#include "qwen4_dflash2.hpp"
 #include "qwen4_vmm_preflight.hpp"
 #include "qwen4_wide_ctx.hpp"
 #include "qwen35_vision.hpp"
@@ -158,6 +157,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_wide_verify_xb.hpp"
 #include "qwen4_wide_verify_p3.hpp"
 #include "qwen4_wide_verify_xmx.hpp"
+#include "qwen4_dflash2.hpp"   // its LM head uses qwen4_wvp and qwen4_wvxmx
 #include "qwen4_qsa_sparse_q8.hpp"
 #include "qwen4_qsa_sparse_int8.hpp"
 #include "qwen4_qsa_dense_int8.hpp"
@@ -8381,10 +8381,38 @@ private:
                                              rk.d_qfull, rk.qfull_scratch_floats);
                 }
             };
-            for_slot_spans([&](int first, int rows, int pos, size_t base) {
-                if (q8_kv) attend.template operator()<true>(first, rows, pos, base);
-                else attend.template operator()<false>(first, rows, pos, base);
-            });
+            // Wave-42: every slot's rows in one split and one merge launch.
+            auto attend_all = [&]<bool Q8>() {
+                if (!wide_qsa_splitk || quality_mode == QualityMode::Lossless || !q.is_in_order() ||
+                    cfg.head_dim != qwen4_wide::kHeadDim || M < 1 || M > MAX_WIDE_SLOTS || M > prefill_mb_cap || kv_loc <= 0) return false;
+                int max_span_rows = 0;
+                for_slot_spans([&](int, int rows, int, size_t) {
+                    max_span_rows = std::max(max_span_rows, rows);
+                });
+                if (max_span_rows < 2) return false;
+                const int32_t* positions = h_pos_stage[r].data();
+                const int max_pos = *std::max_element(positions, positions + M);
+                if (max_pos < 0 || max_pos >= slot_ctx) return false;
+                const int max_len = max_pos + 1;
+                qwen4_wide::fast::Args a{};
+                a.query = rk.d_q;
+                a.k = Q8 ? static_cast<const void*>(lw.k_q8) : lw.k_f16;
+                a.v = Q8 ? static_cast<const void*>(lw.v_q8) : lw.v_f16;
+                a.k_sc = Q8 ? lw.k_sc : nullptr;
+                a.v_sc = Q8 ? lw.v_sc : nullptr;
+                a.slot_ctx = slot_ctx;
+                a.kv_heads = kv_loc;
+                a.splits = qwen4_wide::fast::verify_splits(M, kv_loc, max_len);
+                a.scale = attn_scale;
+                a.out = rk.d_attn;
+                return qwen4_wide::fast::try_launch_verify<Q8>(q, M, h_loc, a, h_slot_stage[r].data(), positions,
+                                                              rk.d_qfull, rk.qfull_scratch_floats);
+            };
+            if (!(q8_kv ? attend_all.template operator()<true>() : attend_all.template operator()<false>()))
+                for_slot_spans([&](int first, int rows, int pos, size_t base) {
+                    if (q8_kv) attend.template operator()<true>(first, rows, pos, base);
+                    else attend.template operator()<false>(first, rows, pos, base);
+                });
         } else if (wide) {
             {
                 ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * (q8_kv ? 10.0 : 12.0));
@@ -12404,13 +12432,29 @@ private:
             if (lw.is_ple) {
                 res_as_fp32("ple_gate_norm");   // combine_last() has done it already
                 if (sp_hc_active && l > 0) gather_hc_residual_rank(r, M, sp_m0, sp_m);
+#ifndef B70_XE_LPG
+                // Wave-42: one pass over each weight for all rows, not one per eight; both read the same split of d_ple_emb.
+                static const bool ple_xmx_on = env_flag("B70_QWEN4_WIDE_PLE_XMX", true);
+                const auto ple_bf16 = [&](const DenseWeight& w, int n) {
+                    return w.type == GGML_BF16 && !w.dense_dpas_repacked && w.N == n && w.K == ple_emb_dim && n % 32 == 0 && aligned_hc(w.ptr);
+                };
+                if (ple_xmx_on && quality_mode != QualityMode::Lossless && wide_verify_xmx_base(q, M, wide) && ple_emb_dim % 32 == 0 &&
+                    ple_bf16(lw.ple_key, hc_dim) && ple_bf16(lw.ple_value, cfg.n_embd)) {
+                    ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_key.nbytes + lw.ple_value.nbytes));
+                    launch_gemm_xmx_dpas<GGML_BF16, 2, 8>(q, lw.ple_key.ptr, rk.d_ple_emb, rk.d_ple_key, hc_dim, ple_emb_dim, M);
+                    launch_gemm_xmx_dpas<GGML_BF16, 2, 8>(q, lw.ple_value.ptr, rk.d_ple_emb, rk.d_ple_val, cfg.n_embd, ple_emb_dim, M,
+                                                          nullptr, false, /*reuse_p=*/true);
+                } else
+#endif
                 {
-                    ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_key.nbytes));
-                    launch_gemm(q, lw.ple_key, rk.d_ple_emb, rk.d_ple_key, hc_dim, ple_emb_dim, M, nullptr, false, false, wide);
-                }
-                {
-                    ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_value.nbytes));
-                    launch_gemm(q, lw.ple_value, rk.d_ple_emb, rk.d_ple_val, cfg.n_embd, ple_emb_dim, M, nullptr, false, false, wide);
+                    {
+                        ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_key.nbytes));
+                        launch_gemm(q, lw.ple_key, rk.d_ple_emb, rk.d_ple_key, hc_dim, ple_emb_dim, M, nullptr, false, false, wide);
+                    }
+                    {
+                        ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_value.nbytes));
+                        launch_gemm(q, lw.ple_value, rk.d_ple_emb, rk.d_ple_val, cfg.n_embd, ple_emb_dim, M, nullptr, false, false, wide);
+                    }
                 }
                 {
                     ScopedProfSink _(pr, "ple_gate_norm", static_cast<double>(M) * hc_dim * 16.0);
