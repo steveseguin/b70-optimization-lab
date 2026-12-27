@@ -13,17 +13,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v2.6-universal"
-TAG="arcane-v2.6-universal"
-INK_VER="native-v2.6"
+VERSION="v2.7-universal"
+TAG="arcane-v2.7-universal"
+INK_VER="native-v2.7"
 INK_COMMIT="native-unified"
-UNIV_VER="v2.6"
+UNIV_VER="v2.7"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
 INK_SRC_DIR=""
 UNIV_BIN="$REPO_ROOT/arcane/build/b70_engine"
-OUT_DIR="/tmp/arcane-v2.6-dist"
+OUT_DIR="/tmp/arcane-v2.7-dist"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -41,6 +41,13 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$UNIV_BIN" && -f "$UNIV_BIN" ]] || { echo "ERROR: --univ-bin <path/to/arcane-or-b70_engine> required" >&2; exit 1; }
+for pair in "brand:$BRAND" "version:$VERSION" "tag:$TAG" "gpu_target:$GPU_TARGET" "os_label:$OS_LABEL" "arch:$ARCH"; do
+  k="${pair%%:*}"; v="${pair#*:}"
+  if [[ -z "$v" || "$v" == -* || ! "$v" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "ERROR: invalid --$k value '$v'" >&2
+    exit 2
+  fi
+done
 
 UNIV_SERVER="$REPO_ROOT/arcane/serve/universal_server.py"
 [[ -f "$UNIV_SERVER" ]] || UNIV_SERVER="$REPO_ROOT/experiments/own-xpu-runtime/b70-engine/serve/universal_server.py"
@@ -181,12 +188,20 @@ if [[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/lib/libsycl.so.9" ]]; then
   cp -p "$INK_SRC_DIR/lib/"* "$STAGE/lib/"
   chmod 0755 "$STAGE/lib/"*.so*
 else
-  ONEAPI_COMP="/opt/intel/oneapi/compiler/2026.1/lib"
-  [[ -d "$ONEAPI_COMP" ]] || ONEAPI_COMP="/opt/intel/oneapi/compiler/latest/lib"
-  ONEAPI_UMF="/opt/intel/oneapi/umf/latest/lib"
-  for lib in libsycl.so.9 libur_loader.so.0 libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0 libimf.so libsvml.so libirng.so libintlc.so.5; do
+  # Prefer latest (matches current icpx 2026.3 builds); override via ONEAPI_COMP=... if packaging an older build.
+  ONEAPI_COMP="${ONEAPI_COMP:-/opt/intel/oneapi/compiler/latest/lib}"
+  [[ -d "$ONEAPI_COMP" ]] || ONEAPI_COMP="/opt/intel/oneapi/compiler/2026.1/lib"
+  ONEAPI_UMF="${ONEAPI_UMF:-/opt/intel/oneapi/umf/latest/lib}"
+  for lib in libsycl.so.9 libur_loader.so.0 libimf.so libsvml.so libirng.so libintlc.so.5; do
     cp -L "$ONEAPI_COMP/$lib" "$STAGE/lib/$lib"
     chmod 0755 "$STAGE/lib/$lib"
+  done
+  # oneAPI 2026.0/2026.1 ship separate UR Level Zero adapters; 2026.3 compiles them into libur_loader.so.0.
+  for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; do
+    if [[ -f "$ONEAPI_COMP/$opt_lib" ]]; then
+      cp -L "$ONEAPI_COMP/$opt_lib" "$STAGE/lib/$opt_lib"
+      chmod 0755 "$STAGE/lib/$opt_lib"
+    fi
   done
   cp -L "$ONEAPI_UMF/libumf.so.1" "$STAGE/lib/libumf.so.1"
   chmod 0755 "$STAGE/lib/libumf.so.1"
@@ -445,19 +460,19 @@ manifest = {
             "batched_wide_mtp": True,
             "batched_wide_dflash2": True,
             "priority_prefill_preemption": True,
-            "native_tokenizer": True,
+            "native_tokenizer": (stage / "bin" / "arcane_tokenizer").is_file(),
             "xmx_dpas_prefill": True,
             "local_tts_audio": (stage / "serve" / "tts_helper_server.py").is_file(),
             "local_asr_audio": (stage / "serve" / "audio_helper_server.py").is_file(),
-            "supported_quants": ["XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "Q2_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "PTQ1_0", "PQ2_0", "NVFP4", "MXFP4", "MXFP8", "F16", "BF16", "F32"],
+            "supported_quants": ["XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "Q3_K", "Q2_K", "Q2_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "PTQ1_0", "PQ2_0", "NVFP4", "MXFP4", "MXFP8", "F16", "BF16", "F32"],
             "binary": "bin/arcane",
             "compat_symlinks": ["bin/b70_engine"],
             "server": "serve/universal_server.py",
             "python_deps": "none (Python 3 stdlib only for core server; optional helpers in serve/)",
             "qualities": {
-                "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
-                "balanced": {"supported": True, "kv_cache": "Q8_0 (-47% KV VRAM & bandwidth; FP16 KV on Inkling-2 & DeepSeek-V4.1)"},
-                "speed": {"supported": True, "fallback": "balanced", "kv_cache": "Q8_0"},
+                "lossless": {"supported": True, "default": True, "lossless": True, "kv_cache": "FP16"},
+                "balanced": {"supported": True, "lossless": False, "kv_cache": "arch-dependent (FP16 default on Muse/DeepSeek-V4.1/Inkling-2; optional Q8_0/FP4)"},
+                "speed": {"supported": True, "lossless": False, "fallback": "balanced", "kv_cache": "arch-dependent (FP16 default on Muse/DeepSeek-V4.1/Inkling-2; optional Q8_0/FP4)"},
             },
         },
     },
@@ -488,10 +503,10 @@ manifest = {
 (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 PY
 
-(cd "$STAGE" && find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS.txt)
+(cd "$STAGE" && find . -type f ! -name 'SHA256SUMS.txt' -print0 | LC_ALL=C sort -z | sed -z 's|^\./||' | xargs -0 sha256sum > SHA256SUMS.txt)
 
 TARBALL="$OUT_DIR/${PKG}.tar.gz"
-tar -C "$STAGE_BASE" -czf "$TARBALL" "$PKG"
+tar -C "$STAGE_BASE" -czf "$TARBALL" -- "$PKG"
 cp -p "$STAGE/manifest.json" "$OUT_DIR/manifest.json"
 (cd "$OUT_DIR" && sha256sum "${PKG}.tar.gz" manifest.json > SHA256SUMS.txt)
 
@@ -508,14 +523,30 @@ python3 -m py_compile "$UNP/server.py" "$UNP/serve/universal_server.py" \
 cmp -s "$INK_DRAFT_VOCAB" "$UNP/share/dsp-vocab-freq.txt" || { echo "ERROR: share/dsp-vocab-freq.txt missing or differs" >&2; exit 1; }
 python3 "$UNP/serve/universal_server.py" --help >/dev/null
 for link in b70_engine ink_run ink_run_multi inkling2; do
-  [[ -L "$UNP/bin/$link" && -x "$UNP/bin/$link" ]] || { echo "ERROR: missing symlink bin/$link" >&2; exit 1; }
+  [[ -L "$UNP/bin/$link" && "$(readlink "$UNP/bin/$link")" == "arcane" && -x "$UNP/bin/$link" ]] || { echo "ERROR: missing or invalid symlink bin/$link" >&2; exit 1; }
 done
-check_bins=("$UNP/bin/arcane" "$UNP/lib/libur_adapter_level_zero.so.0")
+check_bins=("$UNP/bin/arcane" "$UNP/lib/libur_loader.so.0")
+for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; do
+  [[ -f "$UNP/lib/$opt_lib" ]] && check_bins+=("$UNP/lib/$opt_lib")
+done
 [[ -f "$UNP/bin/tokhelper" ]] && check_bins+=("$UNP/bin/tokhelper")
 [[ -f "$UNP/bin/arcane_tokenizer" ]] && check_bins+=("$UNP/bin/arcane_tokenizer")
+if [[ -d "$UNP/bin/packs" ]]; then
+  for so in "$UNP"/bin/packs/*.so; do
+    [[ -f "$so" ]] && check_bins+=("$so")
+  done
+fi
 for b in "${check_bins[@]}"; do
-  if env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNP/lib" ldd "$b" | grep -q "not found"; then
-    echo "ERROR: unresolved shared lib in $b" >&2
+  if ! ldd_out="$(env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNP/lib" ldd -r "$b" 2>&1)"; then
+    echo "ERROR: ldd -r failed for $b: $ldd_out" >&2
+    exit 1
+  fi
+  if grep -qE "not found|undefined symbol" <<< "$ldd_out"; then
+    echo "ERROR: unresolved shared lib or symbol in $b: $ldd_out" >&2
+    exit 1
+  fi
+  if grep -q "/opt/intel/oneapi" <<< "$ldd_out"; then
+    echo "ERROR: host oneAPI leak in $b: $ldd_out" >&2
     exit 1
   fi
 done

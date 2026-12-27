@@ -1,5 +1,11 @@
 # Current Workspace State
 
+- Dec 27 (UTC) **Arcane Universal Engine Release `arcane-v2.7-universal` (`steve-b70s`, `1× Arc Pro B70` card 0 smoke PASS, `TOTAL_NEW_GPU_FAULTS=0`) — Modernized both packagers for `oneAPI 2026.3` (`libur_loader.so.0` built-in UR L0 v1/v2), `bin/arcane` + 4 compat symlinks, 19-arch / 27-quant manifest, strict `ldd -r` + zero-`/opt/intel/oneapi` leak verification:**
+  - models: opus=claude-opus-5-6(2am-kernels) kimi=k3.2-flash(release-prep) astra=gpt-6.3-astra(xhigh-audit,high-reaudit) carbon=pro(prerelease-audit)
+  - playbook: no-change(release packaging and verification only)
+  - **Bundle & SHA-256 (`/tmp/arcane-v2.7-universal-dist/`):** `arcane-v2.7-universal-bmg_g31-ubuntu2404-x86_64.tar.gz` (`80M`, sha256 `acf1257dc2d4ca64ff85f3ff03a6b83cbae3b6e9766134caa7c064b0d303f58e`), `manifest.json` (`8afb754f3f78dbc284c5106eb123fe175d7ac59fe31f429152a54ef077e07304`), `git_commit=22199dbb72`, binary sha256 `b9a5844c8d19c60976439cfa19b1c2d0f00937ead6cc83b0ec2433d558d16529` (Wave-2AM, 3-quant scorecard verified).
+  - **Audits & Verification:** Carbon Pro `603e952e` `PASS_WITH_FIXES` (`0/3/8` packagers, `0 P0/P1` Muse 2AK–2AM); Astra 6.3 `xhigh` initial `BLOCK` (`0/2/6` — caught `2026.1` vs `2026.3` `libsycl.so.9` missing symbols) → targeted Astra 6.3 `high` re-audit **`PASS_WITH_FIXES` (`0/0/3`, prior `BLOCK` lifted)**, all 3 residual P2s folded. Offline: `bash -n`, `test_make_release_packs_613.py` `5/5`, `test_windows_portability_cpu.py` `17/17`, `scripts/smoke-test.sh` PASS. Live Card-0 `env -i` smoke on extracted `bin/arcane` (`31.24 tok/s`) & `bin/b70_engine` symlink (`31.25 tok/s`): bit-identical 16 tokens (`GSQ-RCO-IQ3_XXS`, `ctx=4096`), `TOTAL_NEW_GPU_FAULTS=0`.
+
 - Dec 27 (UTC) **Muse-1x 3-Quant Production Scorecard (`steve-b70s`, `1× Arc Pro B70` card 0 BMG-G31, binary `b9a5844c...` Wave-2AM `4ec77f857a`, `TOTAL_NEW_GPU_FAULTS=0`) — ALL 3 quants `PASS` (`5/5` golden SHAs + `df2_parity=True`, `6/6` toolcall, `11/11` `f16` NIAH, `12/12` `q8_0` NIAH through `262K`):**
   - models: opus=claude-opus-5-6(2am-kernels) kimi=k3.2-flash(2am-wiring,release-prep) astra=gpt-6.3-astra(xhigh-prerelease) carbon=pro(pilot1-scout,prerelease)
   - playbook: no-change(benchmark scorecard only)

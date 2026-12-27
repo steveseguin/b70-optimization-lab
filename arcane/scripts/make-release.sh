@@ -1,29 +1,45 @@
 #!/usr/bin/env bash
-# make-release.sh — Package self-contained zero-oneAPI Universal Xe2 b70_engine release tarball.
+# make-release.sh — Package self-contained zero-oneAPI Arcane Universal Xe2 release tarball.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-INK_MAKE="$ENG_ROOT/../archive/own-xpu-runtime-legacy/inkling2/scripts/make-release.sh"
 
-VERSION="v0.9"
-TAG="b70-universal-v0.9"
+BRAND="arcane"
+VERSION="v2.7-universal"
+TAG=""
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
 ENGINE_BIN="/tmp/b70-engine-build/b70_engine"
 TOKHELPER=""
-OUT_DIR="/tmp/b70-universal-dist"
+OUT_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --brand) BRAND="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --tag) TAG="$2"; shift 2 ;;
-    --engine-bin) ENGINE_BIN="$2"; shift 2 ;;
+    --engine-bin|--univ-bin) ENGINE_BIN="$2"; shift 2 ;;
     --tokhelper) TOKHELPER="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
+done
+
+if [[ -z "$VERSION" || "$VERSION" == -* || ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "ERROR: invalid --version value '$VERSION'" >&2
+  exit 2
+fi
+[[ "$VERSION" == v* ]] || VERSION="v$VERSION"
+TAG="${TAG:-${BRAND}-${VERSION}}"
+OUT_DIR="${OUT_DIR:-/tmp/${BRAND}-${VERSION}-dist}"
+for pair in "brand:$BRAND" "version:$VERSION" "tag:$TAG" "gpu_target:$GPU_TARGET" "os_label:$OS_LABEL" "arch:$ARCH"; do
+  k="${pair%%:*}"; v="${pair#*:}"
+  if [[ -z "$v" || "$v" == -* || ! "$v" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "ERROR: invalid --$k value '$v'" >&2
+    exit 2
+  fi
 done
 
 for f in "$ENGINE_BIN" "$ENG_ROOT/serve/universal_server.py"; do
@@ -119,17 +135,33 @@ print(f"==> Dynamic packs verified ({pack_dir}, abi_id={abi_id[:12]}...)")
 PY
 }
 
-STAGE_BASE="$(mktemp -d /tmp/b70-univ-stage-XXXXXX)"
+STAGE_BASE="$(mktemp -d /tmp/arcane-stage-XXXXXX)"
 trap 'rm -rf "$STAGE_BASE"' EXIT
 
-PKG="b70-universal-${VERSION}-${GPU_TARGET}-${OS_LABEL}-${ARCH}"
+PKG="${BRAND}-${VERSION}-${GPU_TARGET}-${OS_LABEL}-${ARCH}"
 STAGE="$STAGE_BASE/$PKG"
-mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/serve" "$STAGE/scripts" "$OUT_DIR"
+mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/serve" "$STAGE/scripts" "$STAGE/share" "$OUT_DIR"
 
-cp -p "$ENGINE_BIN" "$STAGE/bin/b70_engine"
+cp -p "$ENGINE_BIN" "$STAGE/bin/arcane"
 cp -p "$ENG_ROOT/serve/universal_server.py" "$STAGE/serve/universal_server.py"
-chmod 0755 "$STAGE/bin/b70_engine" "$STAGE/serve/universal_server.py"
-arcane_packs copy "$STAGE/bin/b70_engine" "$(dirname "$(readlink -f "$ENGINE_BIN")")/packs" "$STAGE/bin/packs"
+chmod 0755 "$STAGE/bin/arcane" "$STAGE/serve/universal_server.py"
+for link in b70_engine ink_run ink_run_multi inkling2; do
+  ln -sf arcane "$STAGE/bin/$link"
+done
+arcane_packs copy "$STAGE/bin/arcane" "$(dirname "$(readlink -f "$ENGINE_BIN")")/packs" "$STAGE/bin/packs"
+UNIV_TOK="$(dirname "$(readlink -f "$ENGINE_BIN")")/arcane_tokenizer"
+if [[ -f "$UNIV_TOK" ]]; then
+  cp -p "$UNIV_TOK" "$STAGE/bin/arcane_tokenizer"
+  chmod 0755 "$STAGE/bin/arcane_tokenizer"
+else
+  echo "==> SKIPPED bin/arcane_tokenizer ($UNIV_TOK missing)"
+fi
+if [[ -f "$ENG_ROOT/share/dsp-vocab-freq.txt" ]]; then
+  cp -p "$ENG_ROOT/share/dsp-vocab-freq.txt" "$STAGE/share/dsp-vocab-freq.txt"
+  chmod 0644 "$STAGE/share/dsp-vocab-freq.txt"
+else
+  echo "==> SKIPPED share/dsp-vocab-freq.txt (not present)"
+fi
 if [[ -f "$ENG_ROOT/serve/audio_helper_server.py" ]]; then
   cp -p "$ENG_ROOT/serve/audio_helper_server.py" "$STAGE/serve/audio_helper_server.py"
   chmod 0755 "$STAGE/serve/audio_helper_server.py"
@@ -149,12 +181,20 @@ if [[ -f "$TOKHELPER" ]]; then
 fi
 
 # Bundle redistributable Intel SYCL + Level Zero UR runtime libs (zero oneAPI install needed!)
-ONEAPI_COMP="/opt/intel/oneapi/compiler/2026.1/lib"
-[[ -d "$ONEAPI_COMP" ]] || ONEAPI_COMP="/opt/intel/oneapi/compiler/latest/lib"
-ONEAPI_UMF="/opt/intel/oneapi/umf/latest/lib"
-for lib in libsycl.so.9 libur_loader.so.0 libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0 libimf.so libsvml.so libirng.so libintlc.so.5; do
+# Prefer latest (matches current icpx 2026.3 builds); override via ONEAPI_COMP=... if packaging an older build.
+ONEAPI_COMP="${ONEAPI_COMP:-/opt/intel/oneapi/compiler/latest/lib}"
+[[ -d "$ONEAPI_COMP" ]] || ONEAPI_COMP="/opt/intel/oneapi/compiler/2026.1/lib"
+ONEAPI_UMF="${ONEAPI_UMF:-/opt/intel/oneapi/umf/latest/lib}"
+for lib in libsycl.so.9 libur_loader.so.0 libimf.so libsvml.so libirng.so libintlc.so.5; do
   cp -L "$ONEAPI_COMP/$lib" "$STAGE/lib/$lib"
   chmod 0755 "$STAGE/lib/$lib"
+done
+# oneAPI 2026.0/2026.1 ship separate UR Level Zero adapters; 2026.3 compiles them into libur_loader.so.0.
+for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; do
+  if [[ -f "$ONEAPI_COMP/$opt_lib" ]]; then
+    cp -L "$ONEAPI_COMP/$opt_lib" "$STAGE/lib/$opt_lib"
+    chmod 0755 "$STAGE/lib/$opt_lib"
+  fi
 done
 cp -L "$ONEAPI_UMF/libumf.so.1" "$STAGE/lib/libumf.so.1"
 chmod 0755 "$STAGE/lib/libumf.so.1"
@@ -204,12 +244,77 @@ exit $rc
 EOF
 chmod 0755 "$STAGE/scripts/on-card.sh"
 
-python3 - "$STAGE" "$VERSION" "$TAG" "$GPU_TARGET" "$OS_LABEL" "$ARCH" <<'PY'
+cat > "$STAGE/scripts/smoke-test.sh" <<'EOF'
+#!/usr/bin/env bash
+# smoke-test.sh — Offline integrity, zero-oneAPI linkage, and optional Card-0 smoke check.
+set -euo pipefail
+PKG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+(cd "$PKG_ROOT" && sha256sum -c SHA256SUMS.txt >/dev/null)
+[[ -f "$PKG_ROOT/bin/arcane" && ! -L "$PKG_ROOT/bin/arcane" && -x "$PKG_ROOT/bin/arcane" ]] || { echo "ERROR: bin/arcane missing or invalid" >&2; exit 1; }
+for link in b70_engine ink_run ink_run_multi inkling2; do
+  [[ -L "$PKG_ROOT/bin/$link" && "$(readlink "$PKG_ROOT/bin/$link")" == "arcane" && -x "$PKG_ROOT/bin/$link" ]] || { echo "ERROR: compat symlink bin/$link broken or wrong target" >&2; exit 1; }
+done
+bash -n "$PKG_ROOT/scripts/on-card.sh"
+for py in "$PKG_ROOT"/serve/*.py; do
+  [[ -f "$py" ]] && python3 -c 'import ast,sys; ast.parse(open(sys.argv[1],"rb").read())' "$py"
+done
+check_bins=("$PKG_ROOT/bin/arcane" "$PKG_ROOT/lib/libur_loader.so.0")
+for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; do
+  [[ -f "$PKG_ROOT/lib/$opt_lib" ]] && check_bins+=("$PKG_ROOT/lib/$opt_lib")
+done
+[[ -f "$PKG_ROOT/bin/arcane_tokenizer" ]] && check_bins+=("$PKG_ROOT/bin/arcane_tokenizer")
+[[ -f "$PKG_ROOT/bin/tokhelper" ]] && check_bins+=("$PKG_ROOT/bin/tokhelper")
+if [[ -d "$PKG_ROOT/bin/packs" ]]; then
+  for so in "$PKG_ROOT"/bin/packs/*.so; do
+    [[ -f "$so" ]] && check_bins+=("$so")
+  done
+fi
+for b in "${check_bins[@]}"; do
+  if ! ldd_out="$(env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$PKG_ROOT/lib" ldd -r "$b" 2>&1)"; then
+    echo "ERROR: ldd -r failed for $b: $ldd_out" >&2; exit 1
+  fi
+  if grep -qE "not found|undefined symbol" <<< "$ldd_out"; then
+    echo "ERROR: unresolved shared lib or symbol in $b: $ldd_out" >&2; exit 1
+  fi
+  if grep -q "/opt/intel/oneapi" <<< "$ldd_out"; then
+    echo "ERROR: host oneAPI leak in $b: $ldd_out" >&2; exit 1
+  fi
+done
+env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PKG_ROOT/lib" "$PKG_ROOT/bin/arcane" --help >/dev/null
+env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PKG_ROOT/lib" "$PKG_ROOT/bin/b70_engine" --help >/dev/null
+python3 "$PKG_ROOT/serve/universal_server.py" --help >/dev/null
+if [[ $# -eq 0 ]]; then
+  echo "==> Arcane smoke-test PASSED cleanly!"
+  exit 0
+fi
+if [[ "$1" == "--model" && $# -eq 2 && -n "$2" ]]; then
+  exec "$PKG_ROOT/scripts/on-card.sh" 0 "$PKG_ROOT/bin/arcane" --card 0 --model "$2" --ctx 4096 --gen 16 --prompt "Hello"
+fi
+echo "Usage: smoke-test.sh [--model <gguf>]" >&2
+exit 2
+EOF
+chmod 0755 "$STAGE/scripts/smoke-test.sh"
+
+cat > "$STAGE/README.md" <<EOF
+# Arcane Universal Xe2 Engine (\`${PKG}\`)
+
+Zero-oneAPI Linux x86_64 release bundle for Intel Arc Pro B70 (\`intel_gpu_${GPU_TARGET}\`).
+
+- **Primary binary:** \`bin/arcane\`
+- **Compatibility symlinks:** \`bin/b70_engine\`, \`bin/ink_run\`, \`bin/ink_run_multi\`, \`bin/inkling2\` -> \`arcane\`
+- **Quick check:** \`sha256sum -c SHA256SUMS.txt && bash scripts/smoke-test.sh\`
+- **CLI example:** \`./scripts/on-card.sh 0 ./bin/arcane --model /path/to/model.gguf --card 0 --ctx 8192 --gen 64 --prompt "Hello"\`
+- **Server:** \`python3 serve/universal_server.py --help\` (Python 3 stdlib only)
+- **Precision contract:** \`--kv f16 --mode lossless\` is the default. \`--mode balanced\` and \`--mode speed\` are opt-in non-lossless modes.
+EOF
+
+REPO_COMMIT="$(git -C "$ENG_ROOT/.." rev-parse HEAD 2>/dev/null || echo unknown)"
+python3 - "$STAGE" "$VERSION" "$TAG" "$GPU_TARGET" "$OS_LABEL" "$ARCH" "$REPO_COMMIT" "$BRAND" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 
 stage = Path(sys.argv[1])
-version, tag, gpu_target, os_label, arch = sys.argv[2:]
+version, tag, gpu_target, os_label, arch, repo_commit, brand = sys.argv[2:]
 
 def finfo(rel):
     p = stage / rel
@@ -220,33 +325,48 @@ def finfo(rel):
     return {"path": rel, "bytes": p.stat().st_size, "sha256": h.hexdigest()}
 
 manifest = {
-    "format": "b70-engine-release-v1",
-    "engine": "b70-universal",
+    "format": "b70-runtime-release-v1",
+    "engine": brand,
+    "brand": "Arcane",
+    "former_name": "b70_engine",
     "version": version,
     "tag": tag,
+    "git_commit": repo_commit,
     "gpu_target": f"intel_gpu_{gpu_target}",
     "os": f"linux-{os_label}",
     "arch": arch,
     "glibc_min": "2.39",
     "sycl_runtime": "bundled (zero Intel oneAPI install required)",
     "sycl_bundled": True,
-    "native_tokenizer": True,
-    "tensor_parallel": [1, 2, 4],
-    "wide_batch_max_slots": 32,
+    "inkling_native_serve": True,
+    "native_tokenizer": (stage / "bin" / "arcane_tokenizer").is_file(),
+    "tensor_parallel": [1, 2, 4, 6],
+    "wide_batch_max_slots": 64,
     "continuous_wide_batching": True,
     "multi_replica_dp": True,
     "mtp_max_depth": 7,
     "mtp_adaptive": True,
     "python_deps": "none (Python 3 stdlib only)",
-    "gguf_architectures": ["llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "qwen35", "qwen35moe", "qwen4exp"],
-    "supported_quants": ["Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "IQ4_XS", "IQ4_NL", "NVFP4", "F16", "BF16", "F32"],
+    "compat_symlinks": ["bin/b70_engine", "bin/ink_run", "bin/ink_run_multi", "bin/inkling2"],
+    "gguf_architectures": [
+        "qwen4exp", "inkling2", "inkling2_loop", "muse-glimmer", "qwen35", "qwen35moe",
+        "gemma4", "glm4moelite", "deepseek2", "deepseek41", "lfm3", "lfm2", "lfm2moe",
+        "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5"
+    ],
+    "supported_quants": [
+        "XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "Q3_K", "Q2_K", "Q2_0",
+        "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL",
+        "PTQ1_0", "PQ2_0", "NVFP4", "MXFP4", "MXFP8", "F16", "BF16", "F32"
+    ],
     "qualities": {
-        "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
-        "balanced": {"supported": True, "kv_cache": "Q8_0 (-47% KV VRAM & bandwidth)"},
-        "speed": {"supported": True, "fallback": "balanced", "kv_cache": "Q8_0"}
+        "lossless": {"supported": True, "default": True, "lossless": True, "kv_cache": "FP16"},
+        "balanced": {"supported": True, "lossless": False, "kv_cache": "arch-dependent (FP16 default on Muse/DeepSeek-V4.1/Inkling-2; optional Q8_0/FP4)"},
+        "speed": {"supported": True, "lossless": False, "fallback": "balanced", "kv_cache": "arch-dependent (FP16 default on Muse/DeepSeek-V4.1/Inkling-2; optional Q8_0/FP4)"}
     },
     "binaries": {
-        "engine": finfo("bin/b70_engine"),
+        "engine": finfo("bin/arcane"),
+        "arcane": finfo("bin/arcane"),
+        **({"native_tokenizer": finfo("bin/arcane_tokenizer")} if (stage / "bin" / "arcane_tokenizer").is_file() else {}),
         **({"tokenizer": finfo("bin/tokhelper")} if (stage / "bin" / "tokhelper").is_file() else {}),
     },
     "server": {
@@ -254,26 +374,33 @@ manifest = {
         **({"audio_helper": finfo("serve/audio_helper_server.py")} if (stage / "serve/audio_helper_server.py").is_file() else {}),
         **({"tts_helper": finfo("serve/tts_helper_server.py")} if (stage / "serve/tts_helper_server.py").is_file() else {}),
         "on_card": finfo("scripts/on-card.sh"),
+        "smoke_test": finfo("scripts/smoke-test.sh"),
     },
+    "bundle_readme": finfo("README.md"),
 }
 (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 PY
 
-(cd "$STAGE" && find . -type f ! -name 'SHA256SUMS.txt' | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS.txt)
+(cd "$STAGE" && find . -type f ! -name 'SHA256SUMS.txt' -print0 | LC_ALL=C sort -z | sed -z 's|^\./||' | xargs -0 sha256sum > SHA256SUMS.txt)
 
 TARBALL="$OUT_DIR/${PKG}.tar.gz"
-tar -C "$STAGE_BASE" -czf "$TARBALL" "$PKG"
+tar -C "$STAGE_BASE" -czf "$TARBALL" -- "$PKG"
 cp -p "$STAGE/manifest.json" "$OUT_DIR/manifest.json"
 (cd "$OUT_DIR" && sha256sum "${PKG}.tar.gz" manifest.json > SHA256SUMS.txt)
 
 # Smoke verify zero-oneAPI ldd
-VDIR="$(mktemp -d /tmp/b70-univ-verify-XXXXXX)"
+VDIR="$(mktemp -d /tmp/arcane-verify-XXXXXX)"
 trap 'rm -rf "$STAGE_BASE" "$VDIR"' EXIT
 tar -C "$VDIR" -xzf "$TARBALL"
 UNP="$VDIR/$PKG"
 (cd "$UNP" && sha256sum -c SHA256SUMS.txt >/dev/null)
-arcane_packs verify "$UNP/bin/b70_engine" "$UNP/bin/packs"
+[[ -f "$UNP/bin/arcane" && ! -L "$UNP/bin/arcane" ]] || { echo "ERROR: bin/arcane missing" >&2; exit 1; }
+for link in b70_engine ink_run ink_run_multi inkling2; do
+  [[ -L "$UNP/bin/$link" && "$(readlink "$UNP/bin/$link")" == "arcane" ]] || { echo "ERROR: compat symlink bin/$link missing or wrong target" >&2; exit 1; }
+done
+arcane_packs verify "$UNP/bin/arcane" "$UNP/bin/packs"
 bash -n "$UNP/scripts/on-card.sh"
+bash -n "$UNP/scripts/smoke-test.sh"
 python3 -m py_compile "$UNP/serve/universal_server.py"
 if [[ -f "$UNP/serve/audio_helper_server.py" ]]; then
   python3 -m py_compile "$UNP/serve/audio_helper_server.py"
@@ -281,11 +408,30 @@ fi
 if [[ -f "$UNP/serve/tts_helper_server.py" ]]; then
   python3 -m py_compile "$UNP/serve/tts_helper_server.py"
 fi
-for b in "$UNP/bin/b70_engine" "$UNP/lib/libur_adapter_level_zero.so.0"; do
-  if env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNP/lib" ldd "$b" | grep -q "not found"; then
-    echo "ERROR: unresolved shared lib in $b" >&2
+check_verify=("$UNP/bin/arcane" "$UNP/lib/libur_loader.so.0")
+for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; do
+  [[ -f "$UNP/lib/$opt_lib" ]] && check_verify+=("$UNP/lib/$opt_lib")
+done
+[[ -f "$UNP/bin/arcane_tokenizer" ]] && check_verify+=("$UNP/bin/arcane_tokenizer")
+[[ -f "$UNP/bin/tokhelper" ]] && check_verify+=("$UNP/bin/tokhelper")
+if [[ -d "$UNP/bin/packs" ]]; then
+  for so in "$UNP"/bin/packs/*.so; do
+    [[ -f "$so" ]] && check_verify+=("$so")
+  done
+fi
+for b in "${check_verify[@]}"; do
+  if ! ldd_out="$(env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNP/lib" ldd -r "$b" 2>&1)"; then
+    echo "ERROR: ldd -r failed for $b: $ldd_out" >&2
+    exit 1
+  fi
+  if grep -qE "not found|undefined symbol" <<< "$ldd_out"; then
+    echo "ERROR: unresolved shared lib or symbol in $b: $ldd_out" >&2
+    exit 1
+  fi
+  if grep -q "/opt/intel/oneapi" <<< "$ldd_out"; then
+    echo "ERROR: host oneAPI leak in $b: $ldd_out" >&2
     exit 1
   fi
 done
 ls -lh "$TARBALL" "$OUT_DIR/manifest.json" "$OUT_DIR/SHA256SUMS.txt"
-echo "==> Zero-oneAPI b70-universal verification PASSED cleanly!"
+echo "==> Zero-oneAPI Arcane verification PASSED cleanly!"

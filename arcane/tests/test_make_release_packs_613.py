@@ -200,7 +200,7 @@ cp() {
                 files, _ = self.read_archive(out)
                 self.assert_bundled_packs(files)
                 manifest = json.loads(files["manifest.json"])
-                self.assertEqual(manifest["engine"], "b70-universal" if kind == "univ" else "arcane")
+                self.assertEqual(manifest["engine"], "arcane")
 
     def test_static_binary_unchanged_even_with_sibling_packs(self):
         for kind in ("univ", "unified"):
@@ -214,7 +214,7 @@ cp() {
                 proc, out = self.run_script(kind, script, engine, ink, tools)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 files, _ = self.read_archive(out)
-                rel_bin = "bin/b70_engine" if kind == "univ" else "bin/arcane"
+                rel_bin = "bin/arcane"
                 self.assertEqual(files[rel_bin], engine.read_bytes())
                 self.assertFalse(any(k.startswith("bin/packs/") for k in files))
                 self.assertNotIn("Dynamic packs verified", proc.stdout)
