@@ -1,0 +1,198 @@
+{
+  "wave": "W47",
+  "date_utc": "2026-12-27",
+  "models": {
+    "opus": "W47",
+    "kimi": "W47",
+    "astra": "W47",
+    "carbon": "W47"
+  },
+  "playbook": "updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md)",
+  "binary_sha256": "af3383cbba11ee09b9ac4279fc9a67f36c44abd3cb00c71ef98232c32db2014f",
+  "baseline_sha256": "1bec7542530111d0c210160745abff564c15289087825d651faf225e70fc8829",
+  "tokenizer_sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24",
+  "zeinfo": {
+    "images": 64,
+    "kernels": 6140,
+    "kernels_delta": 84,
+    "spills": 6,
+    "spills_delta": 0,
+    "private_kernels": 19,
+    "private_delta": 0,
+    "thread_buffer_kernels": 31,
+    "thread_buffer_delta": 0,
+    "new_or_changed": [],
+    "track_a_v2_kernels": 10,
+    "track_b_wide_kernels": 7,
+    "all_new_clean": true
+  },
+  "track_a_card4_abba": {
+    "IQ1_S": {
+      "gu": 1.44,
+      "down": 1.43,
+      "slm_bytes": 28672
+    },
+    "IQ2_XXS": {
+      "gu": 1.49,
+      "down": 1.47,
+      "slm_bytes": 26624
+    },
+    "IQ2_XS": {
+      "gu": 1.62,
+      "down": 1.62,
+      "slm_bytes": 28672
+    },
+    "IQ2_S": {
+      "gu": 1.62,
+      "down": 1.64,
+      "slm_bytes": 32768
+    },
+    "IQ3_XXS": {
+      "gu": 1.7,
+      "down": 1.7,
+      "slm_bytes": 25600
+    },
+    "d32x8_gather_ablation": {
+      "IQ1_S_gu": 0.82,
+      "IQ2_XXS_gu": 0.91,
+      "IQ2_XXS_down": 0.96,
+      "IQ2_XS_down": 0.95,
+      "IQ2_S_gu": 0.94,
+      "IQ2_S_down": 0.94,
+      "IQ3_XXS_down_spills": 1.25
+    },
+    "plan_reuse_iq2xxs_to_iq3xxs": {
+      "uploads": 1,
+      "reuses": 1,
+      "last_cap": 12
+    },
+    "exact_vs_v1_and_hits_mr": "0 differing bits across 10/10 kernels"
+  },
+  "track_b_card4_abba": {
+    "M": 512,
+    "down_IQ2_S": {
+      "base_us": 1065.638,
+      "cached_tok_us": 1044.423,
+      "speedup": 1.020313
+    },
+    "down_IQ3_XXS": {
+      "base_us": 1075.168,
+      "cached_tok_us": 1067.916,
+      "speedup": 1.006791
+    },
+    "down_IQ2_XXS": {
+      "base_us": 961.352,
+      "cached_tok_us": 954.535,
+      "speedup": 1.007142
+    },
+    "peer_pull_saving_excluded_mb": 589.8,
+    "gate_checks": "12/12 cases differing_bits=0 guard_bits=0 rollback=OK"
+  },
+  "audits": {
+    "carbon_pro": {
+      "p0": 0,
+      "p1": 0,
+      "p2": 6,
+      "notes": "1 comment nit fixed; 5 test-precision notes logged"
+    },
+    "codex_astra_63": {
+      "p0": 0,
+      "p1": 1,
+      "p2": 3,
+      "tokens": 209641,
+      "p1_fixed": "excluded tall (IQ2_XXS, IQ2_XS) from tok_wins() and iq2xxs_tok512_effective()"
+    }
+  },
+  "live_6x_b70": {
+    "ok": true,
+    "total_new_gpu_faults": 0,
+    "journal_k_b_delta": 0,
+    "journal_cursor_delta": 0,
+    "elapsed_s": 4161.8,
+    "lossless_prefill_abba": {
+      "ok": true,
+      "new_gpu_faults": 0,
+      "P2048": {
+        "old_mean_ms": 4735.915,
+        "new_mean_ms": 4322.445,
+        "delta_ms": -413.47,
+        "speedup": 1.09566,
+        "rollback_ms": 4727.14,
+        "sha": "9fae1f63581f"
+      },
+      "P4096": {
+        "old_mean_ms": 7664.52,
+        "new_mean_ms": 7035.09,
+        "delta_ms": -629.43,
+        "speedup": 1.08947,
+        "rollback_ms": 7696.81,
+        "sha": "447a25d6b990"
+      },
+      "P8192": {
+        "old_mean_ms": 13858.31,
+        "new_mean_ms": 12692.475,
+        "delta_ms": -1165.835,
+        "speedup": 1.09185,
+        "rollback_ms": 13927.58,
+        "sha": "6178bd65d940"
+      }
+    },
+    "balanced_prefill_abba": {
+      "ok": true,
+      "new_gpu_faults": 0,
+      "P2048": {
+        "old_mean_ms": 863.505,
+        "new_mean_ms": 847.515,
+        "delta_ms": -15.99,
+        "speedup": 1.01887,
+        "rollback_ms": 863.01,
+        "sha": "9fae1f63581f"
+      },
+      "P4096": {
+        "old_mean_ms": 1431.315,
+        "new_mean_ms": 1412.505,
+        "delta_ms": -18.81,
+        "speedup": 1.01332,
+        "rollback_ms": 1431.42,
+        "sha": "447a25d6b990"
+      },
+      "P8192": {
+        "old_mean_ms": 2560.96,
+        "new_mean_ms": 2512.365,
+        "delta_ms": -48.595,
+        "speedup": 1.01934,
+        "rollback_ms": 2552.1,
+        "sha": "6178bd65d940"
+      },
+      "domain_decode_tok_s": {
+        "code": {
+          "old": 160.3,
+          "new": 160.452,
+          "speedup": 1.00094,
+          "sha": "4a87fac3b105"
+        },
+        "math": {
+          "old": 160.308,
+          "new": 160.385,
+          "speedup": 1.00048,
+          "sha": "0017d9f29463"
+        },
+        "prose": {
+          "old": 157.649,
+          "new": 157.724,
+          "speedup": 1.00048,
+          "sha": "bf2fa7f0150e"
+        }
+      }
+    },
+    "omode_roundtrip": {
+      "ok": true,
+      "new_gpu_faults": 0,
+      "ll0_ms": 5053.74,
+      "bal_ms": 1001.67,
+      "ll_rt_ms": 4298.83,
+      "rt_exact": true,
+      "sha_match": true
+    }
+  }
+}

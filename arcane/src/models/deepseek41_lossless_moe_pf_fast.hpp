@@ -12,6 +12,10 @@
 // into near-equal chunks, and its chunks run row block by row block next to each other, so the second read of a row comes
 // from L2.
 //
+// Wave-47A (LlMoePfFastV2Kernel, B70_DSV41_LL_MOE_PF_V2, default on; "0" restores the kernel above): the same operands and
+// fma order, but the threads of a work-group stage each X block in SLM once, already transposed, instead of gathering it
+// from memory in every thread. All formats take 12 hits per thread, so gate/up and down always share one plan.
+//
 // try_launch_* return false before anything is submitted; the caller then runs its previous kernel.
 // B70_DSV41_LL_MOE_PF_FAST=0 turns both off; format_pass_enabled() is the measured table of formats and passes.
 #include "gguf.hpp"
@@ -86,6 +90,18 @@ inline bool env_enabled() noexcept {
         return !(s && s[0] == '0' && s[1] == '\0');
     }();
     return on;
+#endif
+}
+// Which kernel runs, not whether one does: both have the same bits, so this needs no HostCacheKey bit.
+inline bool v2_env_enabled() noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG) || defined(B70_NO_FMA) || defined(INK_NO_FMA)
+    return false;
+#else
+    static const bool v2_on = [] {
+        const char* s = std::getenv("B70_DSV41_LL_MOE_PF_V2");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return v2_on;
 #endif
 }
 inline Mode& mode_override() noexcept {
@@ -534,6 +550,231 @@ struct LlMoePfFastKernel {
     }
 };
 
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG) && !defined(B70_NO_FMA) && !defined(INK_NO_FMA)
+// Wave-47A. X block b of the group's hits lies in SLM buffer b & 1 as [hit][column 0 .. 15][lane]. Each of the first 2 C
+// threads stages 8 lanes of one hit. At the top of block b every thread has
+// staged block b and finished block b - 1, and signals; between signal and wait it loads and decodes its weights and loads
+// the X of block b + 1, which then overwrites the buffer of block b - 1.
+template <uint32_t T, bool GATE>
+struct LlMoePfFastV2Kernel {
+    static constexpr int ROWS = GATE ? kFf : kEmbd, KD = GATE ? kEmbd : kFf, NB = KD / 256;
+    static constexpr int NM = 4, NR = GATE ? NM / 2 : NM;   // weight rows and output rows per thread, as in V1
+    static constexpr int CAP = 12;                          // hits per thread, every format
+    static constexpr int PW = kPart<T>, PARTS = 16 / PW;    // weights per lane and row decoded at once
+    static constexpr bool EARLY = PW == 4;                  // decode part 0 before the wait; PW == 8 would spill
+    static constexpr int WGS = ROWS / (NR * kWgThreads);
+    static constexpr int BB = block_bytes(T), GRID = grid_bytes(T);
+    static constexpr int XBUF = CAP * 1024;                 // bytes of one X buffer
+    static_assert(KD % 256 == 0 && ROWS % (NR * kWgThreads) == 0 && GRID % (kWgThreads * 4) == 0);
+    static_assert(CAP == kMaxGroup && CAP >= kMinGroupCap && 2 * CAP <= kWgThreads);
+
+    const uint8_t *w0, *w1;   // gate and up, or down and null
+    size_t stride0, stride1;
+    const float* x;
+    float* out;
+    const Group* groups;
+    const Hit* hits;
+    const uint32_t* grid;
+    float limit;
+    float zero;               // as in V1
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return dsv41_ll_pf_fast::grf128(); }
+
+    // Weights of columns P * PW + j, bits as Row::expand. IQ1_S selects one of its three products (codes are 0, 1, 2); the
+    // others give the sign to the scale (a select) instead of the product.
+    // SEL = false is V1's xor: IQ3_XXS with CAP hits has no registers for the negated scales.
+    template <int P, bool SEL>
+    ESIMD_INLINE static void expand(Row<T>& row, es::simd<float, PW * 16>& w) SYCL_ESIMD_FUNCTION {
+        if constexpr (T == GGML_IQ1_S) {
+            const F16 off = row.s.template bit_cast_view<float>();
+            const F16 v0 = row.scale * off, v1 = row.scale * F16(off + 1.0f), v2 = row.scale * F16(off + 2.0f);
+#pragma unroll
+            for (int j = 0; j < PW; ++j) {
+                F16 v = v0;
+                v.merge(v1, (row.a & (1u << uint32_t(2 * (P * PW + j)))) != 0u);
+                v.merge(v2, (row.a & (2u << uint32_t(2 * (P * PW + j)))) != 0u);
+                w.template select<16, 1>(j * 16) = v;
+            }
+        } else if constexpr (!SEL) {
+            row.template expand<P>(w);
+        } else {
+#pragma unroll
+            for (int g = 0; g < PW / 4; ++g) {
+                const int D = P * (PW / 4) + g;   // columns 4 D .. 4 D + 3
+                U16 word;
+                if constexpr (T == GGML_IQ3_XXS) {
+                    word = es::slm_gather<uint32_t, 16>(U16(((row.a >> uint32_t(8 * D)) & 255u) << 2u));
+                } else {
+                    auto addr = row.a.template bit_cast_view<uint16_t>();
+                    const U16 at = addr.template select<16, 2>(D >> 1);
+                    word = es::slm_gather<uint32_t, 16>(U16(at + uint32_t(4 * (D & 1))));
+                }
+                auto bytes = word.template bit_cast_view<uint8_t>();
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const F16 v = bytes.template select<16, 4>(j);
+                    F16 scale = row.scale;
+                    scale.merge(F16(-row.scale), (row.s & (1u << uint32_t(4 * D + j))) != 0u);
+                    w.template select<16, 1>((g * 4 + j) * 16) = scale * v;
+                }
+            }
+        }
+    }
+    template <int P, int C>
+    ESIMD_INLINE static void expand_rows(Row<T> (&row)[NM], es::simd<float, PW * 16> (&w)[NM]) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+        for (int m = 0; m < NM; ++m) expand<P, PW == 4 || C < CAP>(row[m], w[m]);
+    }
+    // Every hit's X registers of part P feed all four rows.
+    template <int P, int C>
+    ESIMD_INLINE static void mac(es::simd<float, PW * 16> (&w)[NM], int b, es::simd<float, NM * 16> (&acc)[C])
+        SYCL_ESIMD_FUNCTION {
+        // Hits whose X is in registers at once: 2 where they fit without spills.
+        constexpr int XH = PW == 4 || (P == PARTS - 1 && C < CAP) ? 2 : 1;
+        const uint32_t base = uint32_t(GRID) + uint32_t(b & 1) * uint32_t(XBUF) + uint32_t(P * PW * 64);
+#pragma unroll
+        for (int c = 0; c < C; c += XH) {
+            es::simd<float, PW * 16> xv[XH];
+#pragma unroll
+            for (int i = 0; i < XH; ++i)
+                if (c + i < C)
+#pragma unroll
+                    for (int g = 0; g < PW / 4; ++g)
+                        xv[i].template select<64, 1>(g * 64) =
+                            es::slm_block_load<float, 64>(base + uint32_t((c + i) * 1024 + g * 256));
+#pragma unroll
+            for (int p = 0; p < PW; ++p)
+#pragma unroll
+                for (int i = 0; i < XH; ++i)
+                    if (c + i < C)
+#pragma unroll
+                        for (int m = 0; m < NM; ++m)
+                            acc[c + i].template select<16, 1>(m * 16) =
+                                esx::fma(F16(w[m].template select<16, 1>(column<T>(p) * 16)),
+                                         F16(xv[i].template select<16, 1>(column<T>(p) * 16)),
+                                         F16(acc[c + i].template select<16, 1>(m * 16)));
+        }
+    }
+    ESIMD_INLINE static void load_x(const float* p, es::simd<float, 128>& v) SYCL_ESIMD_FUNCTION {
+        v.template select<64, 1>(0) = es::block_load<float, 64>(p);
+        v.template select<64, 1>(64) = es::block_load<float, 64>(p + 64);
+    }
+    ESIMD_INLINE static void store_x(uint32_t at, int b, es::simd<float, 128> v) SYCL_ESIMD_FUNCTION {
+        es::slm_scatter<float, 128, 8>(U16(at + uint32_t(b & 1) * uint32_t(XBUF), 64u), v);
+    }
+
+    template <int C>
+    ESIMD_INLINE void run(uint32_t tid, uint32_t expert, uint32_t first, uint32_t count, uint32_t row0) const
+        SYCL_ESIMD_FUNCTION {
+        // This thread stages lanes 8 h .. 8 h + 7 of hit c. Hits past the last one repeat it and are never stored.
+        const uint32_t c0 = tid >> 1, h = tid & 1u;
+        const bool stages = tid < uint32_t(2 * C);
+        const float* mine = x;
+        if (stages) {
+            const uint32_t pick = first + (c0 < count ? c0 : count - 1u);
+            const es::simd<uint32_t, 1> r = es::block_load<uint32_t, 1>(reinterpret_cast<const uint32_t*>(hits + pick));
+            const uint32_t ts = r[0], in = GATE ? ts & 0xffffu : ts >> 16;
+            mine = x + size_t(in) * size_t(KD) + h * 128u;
+        }
+        const uint32_t my_slm = uint32_t(GRID) + c0 * 1024u + h * 32u;
+        const size_t rb = size_t(NB) * BB;
+        const uint8_t* p0 = w0 + size_t(expert) * stride0 + size_t(row0) * rb;
+        const uint8_t* p1 = GATE ? w1 + size_t(expert) * stride1 + size_t(row0) * rb : p0 + 2 * rb;
+        if (stages) {
+            es::simd<float, 128> v;
+            load_x(mine, v);
+            store_x(my_slm, 0, v);
+        }
+        es::simd<float, NM * 16> acc[C];
+#pragma unroll
+        for (int c = 0; c < C; ++c) acc[c] = 0.0f;
+#pragma unroll 1
+        for (int b = 0; b < NB; ++b) {
+            es::fence<es::memory_kind::local, es::fence_flush_op::none, es::fence_scope::group>();
+            esx::split_barrier<esx::split_barrier_action::signal>();
+            const bool more = stages && b + 1 < NB;
+            es::simd<float, 128> next;
+            if (more) load_x(mine + (b + 1) * 256, next);
+            Row<T> row[NM];
+            {
+                es::simd<uint32_t, kDw<T> + 1> raw[NM];
+#pragma unroll
+                for (int m = 0; m < NM; ++m) load_raw<T>((m < 2 ? p0 : p1) + size_t(m & 1) * rb + b * BB, raw[m]);
+                const U16 odd = U16(0u, 1u) & 1u;
+#pragma unroll
+                for (int m = 0; m < NM; ++m)
+                    row[m].prepare(align_block<T>((m < 2 ? p0 : p1) + size_t(m & 1) * rb + b * BB, raw[m]), odd);
+            }
+            es::simd<float, PW * 16> w[NM];
+            if constexpr (EARLY) expand_rows<0, C>(row, w);
+            esx::split_barrier<esx::split_barrier_action::wait>();
+            if (more) store_x(my_slm, b + 1, next);
+            if constexpr (!EARLY) expand_rows<0, C>(row, w);
+            mac<0, C>(w, b, acc);
+            expand_rows<1, C>(row, w);
+            mac<1, C>(w, b, acc);
+            if constexpr (PARTS == 4) {
+                expand_rows<2, C>(row, w);
+                mac<2, C>(w, b, acc);
+                expand_rows<3, C>(row, w);
+                mac<3, C>(w, b, acc);
+            }
+        }
+        es::simd<float, NM * 16> v = 0.0f;   // [weight row][hit]
+#pragma unroll
+        for (int c = 0; c < C; ++c)
+#pragma unroll
+            for (int m = 0; m < NM; ++m)
+                v[m * 16 + c] = dsv41_ll_pf_fast::reduce16(acc[c].template select<16, 1>(m * 16)) + zero;
+        const U16 lane(0u, 1u);
+        const U16 at = (es::min<uint32_t>(lane, U16(count - 1u)) + first) * uint32_t(sizeof(Hit));
+        es::simd<uint32_t, 32> rec = es::gather<uint32_t, 32, 2>(reinterpret_cast<const uint32_t*>(hits), at);
+        const U16 slot = rec.template select<16, 1>(0) >> 16u;
+        const es::simd_mask<16> live = lane < count;
+        const U16 to = (slot * uint32_t(ROWS) + row0) * 4u;
+        if constexpr (GATE) {
+            const es::simd<float, 32> y = dsv41_ll_pf_fast::swiglu<32>(
+                es::simd<float, 32>(v.template select<32, 1>(0)), es::simd<float, 32>(v.template select<32, 1>(32)), limit);
+            es::scatter<float, 32, 2>(out, to, y, live);
+        } else {
+            es::simd<uint32_t, 16> wb = rec.template select<16, 1>(16);
+            const F16 weight = wb.template bit_cast_view<float>();
+#pragma unroll
+            for (int m = 0; m < NM; ++m) v.template select<16, 1>(m * 16) = v.template select<16, 1>(m * 16) * weight;
+            es::scatter<float, 64, 4>(out, to, v, live);
+        }
+    }
+    template <int I>
+    ESIMD_INLINE void dispatch(uint32_t tid, uint32_t expert, uint32_t first, uint32_t count, uint32_t row0) const
+        SYCL_ESIMD_FUNCTION {
+        constexpr int C = kTiers[I];
+        if constexpr (C == CAP) {
+            run<C>(tid, expert, first, count, row0);
+        } else {
+            if (count <= uint32_t(C)) run<C>(tid, expert, first, count, row0);
+            else dispatch<I + 1>(tid, expert, first, count, row0);
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<uint32_t(GRID + 2 * XBUF)>();
+        const uint32_t tid = uint32_t(it.get_local_id(0)), wg = uint32_t(it.get_group(0));
+        constexpr int PART = GRID / (kWgThreads * 4);   // dwords of the grid this thread copies
+        es::slm_block_store<uint32_t, PART>(tid * uint32_t(PART * 4), es::block_load<uint32_t, PART>(grid + tid * PART));
+        if constexpr (EARLY) es::barrier();   // the first decode precedes the first wait
+        // The chunks of one expert take turns on each row block, as in V1.
+        const uint32_t g = wg / uint32_t(WGS);
+        const es::simd<uint32_t, 4> self = es::block_load<uint32_t, 4>(reinterpret_cast<const uint32_t*>(groups + g));
+        const uint32_t chunk = self[2], chunks = self[3], turn = chunk * uint32_t(WGS) + wg % uint32_t(WGS);
+        const uint32_t block = turn / chunks, pick = turn - block * chunks;
+        const es::simd<uint32_t, 4> rec =
+            es::block_load<uint32_t, 4>(reinterpret_cast<const uint32_t*>(groups + (g - chunk + pick)));
+        const uint32_t ef = rec[0], count = rec[1];
+        dispatch<0>(tid, ef & 0xffffu, ef >> 16, count, (block * uint32_t(kWgThreads) + tid) * uint32_t(NR));
+    }
+};
+#endif
+
 // ---- Plan upload: a ring of pinned host slots and device slots. A slot is rewritten only after the last kernel that read it. ----
 inline constexpr size_t kRing = 8;
 struct Cache {
@@ -587,10 +828,9 @@ inline bool same_hits(const std::vector<EpHit>& a, const EpHit* b, int n) noexce
     return true;
 }
 
-template <uint32_t T, bool GATE>
-inline void submit(sycl::queue& q, const uint8_t* w0, size_t stride0, const uint8_t* w1, size_t stride1, const float* x,
+template <class Kernel, uint32_t T>
+inline void submit_kernel(sycl::queue& q, const uint8_t* w0, size_t stride0, const uint8_t* w1, size_t stride1, const float* x,
                    float* out, const EpHit* hits, int n_hits, float limit) {
-    using Kernel = LlMoePfFastKernel<T, GATE>;
     namespace mrd = dsv41_lossless_hits_mr::detail;
     const auto* lut = iquant_detail::device_lut(q);
     if (!lut) throw std::bad_alloc();
@@ -629,6 +869,14 @@ inline void submit(sycl::queue& q, const uint8_t* w0, size_t stride0, const uint
         Kernel{w0, w1, stride0, stride1, x, out, reinterpret_cast<const Group*>(d),
                reinterpret_cast<const Hit*>(d + kHitOffset), grid, limit, 0.0f});
 }
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG) && !defined(B70_NO_FMA) && !defined(INK_NO_FMA)
+template <uint32_t T, bool GATE, class... A>
+inline void submit(sycl::queue& q, const A&... a) {
+    using KernelV2 = LlMoePfFastV2Kernel<T, GATE>;
+    if (v2_env_enabled()) submit_kernel<KernelV2, T>(q, a...);
+    else submit_kernel<LlMoePfFastKernel<T, GATE>, T>(q, a...);
+}
+#endif
 template <bool GATE, class... A>
 inline bool submit_type(sycl::queue& q, uint32_t type, const A&... a) {
     switch (type) {

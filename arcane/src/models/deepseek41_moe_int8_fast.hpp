@@ -1346,6 +1346,18 @@ inline bool iq2xs_m512_enabled() noexcept {
     return on;
 }
 
+inline bool iq2xxs_tok512_enabled() noexcept {
+#if defined(B70_XE_LPG) || defined(B70_SHARED_HOST_ONLY)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("B70_DSV41_IQ2XXS_TOK512");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+#endif
+}
+
 struct Options {
     bool v2 = true;               // Wave-28L kernels and gates; false: Wave-28F
     bool v3 = true;               // Wave-28N on top of v2
@@ -1356,6 +1368,7 @@ struct Options {
     bool tok300 = true;           // Wave-29F: token rows up to 300 rows for every gate / up format; false: 128 for IQ1_S and IQ2_S
     bool tok512 = true;           // Wave-29K, on top of tok300: tok_tall_wins
     bool iq2xs_m512 = iq2xs_m512_enabled();  // Wave-43B: tall IQ2_XS down and M=301..512; exact-0 rollback
+    bool iq2xxs_tok512 = iq2xxs_tok512_enabled();  // Wave-47B: tall IQ2_XXS token rows and M=301..512; exact-0 rollback
     const uint8_t* tok_rows = nullptr;   // Wave-28Z: [M, kTokRow] of ExportKernel, read instead of x / x_hf
     dsv41_ep::EpMxRows mx{};      // Wave-46A: the hit rows as MXFP8 instead of out_hf, which is then scratch for as many FP16 rows
 };
@@ -1365,9 +1378,10 @@ struct Options {
 // IQ2_S, 0.975x .. 0.996x there, which counts on the shorter copy.
 inline constexpr int kMaxRowsTok = 128, kMaxRowsTokAll = 300, kMaxRowsTok512 = 512;
 // Wave-29K (B70_DSV41_TOK_ROWS_512): 301 .. 512 rows and the plans with tiles of 16 rows, in GateUpWideKernel<WT, true, true>. Cold
-// DRAM, 43 experts, without the peer copy: IQ1_S 1.05x .. 1.07x, IQ2_S 1.03x .. 1.05x; IQ2_XXS 0.99x .. 1.00x stays with its FP16 rows.
+// DRAM, 43 experts, without the peer copy: IQ1_S 1.05x .. 1.07x, IQ2_S 1.03x .. 1.05x. Wave-47B adds IQ2_XXS under its exact-0 switch.
 inline bool tok_tall_wins(uint32_t gu_type, const Options& o) noexcept {
-    return o.tok300 && o.tok512 && (gu_type == GGML_IQ1_S || gu_type == GGML_IQ2_S);
+    return o.tok300 && o.tok512 &&
+           (gu_type == GGML_IQ1_S || gu_type == GGML_IQ2_S || (o.iq2xxs_tok512 && gu_type == GGML_IQ2_XXS));
 }
 inline int tok_max_rows(uint32_t gu_type, const Options& o) noexcept {
     return tok_tall_wins(gu_type, o) ? kMaxRowsTok512 : o.tok300 || gu_type == GGML_IQ2_XXS ? kMaxRowsTokAll : kMaxRowsTok;
@@ -1380,11 +1394,14 @@ inline bool tok_formats(uint32_t gu_type, uint32_t dn_type, int M, bool iq2s, co
 }
 static_assert(kMaxRowsIq2xsDownV4 <= kMaxRowsTokAll && kMaxRowsIq2xsDownM512 == kMaxRowsTok512);
 // Whether the plan of a rank runs on token rows; otherwise try_launch declines them and the rank needs its FP16 rows.
-// With iq2xs_m512, IQ2_XS down supports 16-row tiles above 300 rows via DownWideKernel.
+// With iq2xs_m512, IQ2_XS down supports 16-row tiles above 300 rows via DownWideKernel. Exclude tall IQ2_XXS/IQ2_XS
+// so rollback (GateUpKernel, which clamps) and candidate (GateUpWideKernel, CLAMP=false) keep identical semantics.
 inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasPreparedPlan& p, bool iq2s, const Options& o) noexcept {
     if (p.use_inline || !p.meta_uploaded || !tok_formats(gu_type, dn_type, p.M, iq2s, o)) return false;
     if (p.n_tiles_9to16 > 0)
-        return tok_tall_wins(gu_type, o) && (dn_type != GGML_IQ2_XS || (o.iq2xs_m512 && p.M > kMaxRowsIq2xsDownV4));
+        return tok_tall_wins(gu_type, o) &&
+               (dn_type != GGML_IQ2_XS ||
+                (gu_type != GGML_IQ2_XXS && o.iq2xs_m512 && p.M > kMaxRowsIq2xsDownV4));
     return fuse_wins(gu_type, p) || (gu_type == GGML_IQ1_S && o.tok300);
 }
 
@@ -1485,16 +1502,14 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
     const bool tok_wide = tr && !fuse;
     if (gu8) {
         const auto go = [&]<uint32_t WT>() {
-            if constexpr (WT != GGML_IQ2_XXS) {
-                if (tok_wide) {
-                    const uint32_t* lut = kIs1<WT> ? ws.d_packed2b : ws.lut_for<WT>();
-                    const auto run = [&]<class K>() {
-                        ::b70::prof_emit(q.parallel_for(split_range(n, kFF / 16, 1),
-                                                        K{{}, dwords(w_gate), dwords(w_up), opt.tok_rows, lut, tok, act_rows, limit, n}));
-                    };
-                    if (p.n_tiles_9to16 > 0) return run.template operator()<GateUpWideKernel<WT, true, true>>();
-                    if constexpr (WT == GGML_IQ1_S) return run.template operator()<GateUpWideKernel<WT, true>>();
-                }
+            if (tok_wide) {
+                const uint32_t* lut = kIs1<WT> ? ws.d_packed2b : ws.lut_for<WT>();
+                const auto run = [&]<class K>() {
+                    ::b70::prof_emit(q.parallel_for(split_range(n, kFF / 16, 1),
+                                                    K{{}, dwords(w_gate), dwords(w_up), opt.tok_rows, lut, tok, act_rows, limit, n}));
+                };
+                if (p.n_tiles_9to16 > 0) return run.template operator()<GateUpWideKernel<WT, true, true>>();
+                if constexpr (WT == GGML_IQ1_S) return run.template operator()<GateUpWideKernel<WT, true>>();
             }
             const auto fused = [&]<bool TOK>(const uint8_t* rows, const Meta& m) {
                 const uint32_t* lut = kIs1<WT> ? ws.d_packed2b : ws.lut_for<WT>();
