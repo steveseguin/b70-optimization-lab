@@ -1,0 +1,250 @@
+{
+  "hitFraction": 0,
+  "hostGBs": 28.65,
+  "hostUs": 15.403,
+  "links": [
+    {
+      "GBs": 28.566,
+      "dst": 1,
+      "route": "direct",
+      "src": 0,
+      "us": 7.572
+    },
+    {
+      "GBs": 28.563,
+      "dst": 2,
+      "route": "direct",
+      "src": 0,
+      "us": 7.53
+    },
+    {
+      "GBs": 28.565,
+      "dst": 3,
+      "route": "direct",
+      "src": 0,
+      "us": 7.362
+    },
+    {
+      "GBs": 28.566,
+      "dst": 4,
+      "route": "direct",
+      "src": 0,
+      "us": 7.33
+    },
+    {
+      "GBs": 28.563,
+      "dst": 5,
+      "route": "direct",
+      "src": 0,
+      "us": 7.607
+    },
+    {
+      "GBs": 28.57,
+      "dst": 0,
+      "route": "direct",
+      "src": 1,
+      "us": 9.273
+    },
+    {
+      "GBs": 28.567,
+      "dst": 2,
+      "route": "direct",
+      "src": 1,
+      "us": 9.178
+    },
+    {
+      "GBs": 28.565,
+      "dst": 3,
+      "route": "direct",
+      "src": 1,
+      "us": 7.463
+    },
+    {
+      "GBs": 28.568,
+      "dst": 4,
+      "route": "direct",
+      "src": 1,
+      "us": 7.425
+    },
+    {
+      "GBs": 28.57,
+      "dst": 5,
+      "route": "direct",
+      "src": 1,
+      "us": 7.512
+    },
+    {
+      "GBs": 28.563,
+      "dst": 0,
+      "route": "direct",
+      "src": 2,
+      "us": 10.683
+    },
+    {
+      "GBs": 28.564,
+      "dst": 1,
+      "route": "direct",
+      "src": 2,
+      "us": 9.765
+    },
+    {
+      "GBs": 28.564,
+      "dst": 3,
+      "route": "direct",
+      "src": 2,
+      "us": 7.383
+    },
+    {
+      "GBs": 28.568,
+      "dst": 4,
+      "route": "direct",
+      "src": 2,
+      "us": 7.4
+    },
+    {
+      "GBs": 28.565,
+      "dst": 5,
+      "route": "direct",
+      "src": 2,
+      "us": 7.507
+    },
+    {
+      "GBs": 28.562,
+      "dst": 0,
+      "route": "direct",
+      "src": 3,
+      "us": 10.895
+    },
+    {
+      "GBs": 28.561,
+      "dst": 1,
+      "route": "direct",
+      "src": 3,
+      "us": 9.032
+    },
+    {
+      "GBs": 28.561,
+      "dst": 2,
+      "route": "direct",
+      "src": 3,
+      "us": 7.417
+    },
+    {
+      "GBs": 28.564,
+      "dst": 4,
+      "route": "direct",
+      "src": 3,
+      "us": 7.4
+    },
+    {
+      "GBs": 28.566,
+      "dst": 5,
+      "route": "direct",
+      "src": 3,
+      "us": 7.495
+    },
+    {
+      "GBs": 28.565,
+      "dst": 0,
+      "route": "direct",
+      "src": 4,
+      "us": 9.013
+    },
+    {
+      "GBs": 28.564,
+      "dst": 1,
+      "route": "direct",
+      "src": 4,
+      "us": 8.7
+    },
+    {
+      "GBs": 28.565,
+      "dst": 2,
+      "route": "direct",
+      "src": 4,
+      "us": 7.302
+    },
+    {
+      "GBs": 28.567,
+      "dst": 3,
+      "route": "direct",
+      "src": 4,
+      "us": 7.463
+    },
+    {
+      "GBs": 28.568,
+      "dst": 5,
+      "route": "direct",
+      "src": 4,
+      "us": 7.587
+    },
+    {
+      "GBs": 28.563,
+      "dst": 0,
+      "route": "direct",
+      "src": 5,
+      "us": 8.818
+    },
+    {
+      "GBs": 28.563,
+      "dst": 1,
+      "route": "direct",
+      "src": 5,
+      "us": 8.742
+    },
+    {
+      "GBs": 28.565,
+      "dst": 2,
+      "route": "direct",
+      "src": 5,
+      "us": 8.103
+    },
+    {
+      "GBs": 28.566,
+      "dst": 3,
+      "route": "direct",
+      "src": 5,
+      "us": 8.358
+    },
+    {
+      "GBs": 28.566,
+      "dst": 4,
+      "route": "direct",
+      "src": 5,
+      "us": 8.382
+    }
+  ],
+  "matrixTF": [
+    183.2901,
+    181.0268,
+    181.2818,
+    183.2711,
+    183.3155,
+    181.7813
+  ],
+  "memoryGBs": [
+    567.305,
+    566.369,
+    566.183,
+    567.554,
+    566.245,
+    565.748
+  ],
+  "peerGBs": 16,
+  "peerUs": 5,
+  "pullBytes": 4,
+  "randomReadIOPS": 540006.4,
+  "readUs": 61.57,
+  "route": "direct",
+  "sharedGBs": 158.929,
+  "storageGBs": 2.3516,
+  "uploadBytes": 264,
+  "vectorTF": [
+    17.0626,
+    22.2213,
+    22.2213,
+    22.2213,
+    22.2213,
+    22.2183
+  ]
+}

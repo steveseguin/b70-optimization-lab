@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>B70 | DeepSeek 1214 optimization opportunities</title>
+<style>
+:root{--ink:#122d36;--soft:#49606a;--line:#d9e1e2;--teal:#12695e;--rust:#a43f16;--paper:#f8faf9}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 system-ui,sans-serif;color:var(--ink);background:var(--paper);font-variant-numeric:tabular-nums}
+a{color:var(--teal);font-weight:600;font-size:14px}html{scroll-padding-top:116px}main{max-width:1090px;margin:auto;padding:38px 32px 60px}
+h1,h2,h3,p{margin:0 0 10px}
+h1{font-size:clamp(30px,5vw,46px);letter-spacing:-.04em;line-height:1.12}
+h2{font-size:25px;letter-spacing:-.03em}
+h3{font-size:18px}p{max-width:86ch}
+p,small,summary{color:var(--soft)}
+b,strong{color:var(--ink)}
+section{margin:29px 0}
+.eyebrow{font-size:12px;color:var(--teal);text-transform:uppercase;font-weight:750;letter-spacing:.12em;margin-bottom:12px}
+.lead{font-size:18px;max-width:79ch}
+.scenario{position:sticky;top:0;background:#10363c;color:white;display:flex;align-items:center;padding:14px 20px;gap:18px;margin:26px 0;z-index:1;border-radius:5px}
+label{font-weight:650}.scenario output{color:#a6eed6;min-width:48px;font-size:20px;font-weight:700}
+input{accent-color:#86e4c2;flex:auto;min-width:90px}
+.reset{background:transparent;border:1px solid #779698;color:white;padding:4px 10px;border-radius:5px;font:inherit;font-size:14px}
+button,summary{cursor:pointer}
+.board{background:white;border:1px solid var(--line);border-radius:6px;padding:16px 20px;margin:16px 0 25px}
+.hd{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
+.hd span{font-size:14px;color:var(--soft)}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:14px}
+th{font-size:12px;color:var(--soft);font-weight:630}
+th,td{border-bottom:1px solid var(--line);padding:10px 8px}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+td:last-child,th:last-child{padding-right:0}
+tr:last-child td{border-bottom:none}
+.gap{color:var(--rust);font-weight:650}
+.win{color:var(--teal);font-weight:700}
+td.bar{width:25%}td.bar div{background:#eaf0ef;height:10px;border-radius:2px;overflow:hidden}td.bar i{display:block;background:#bf5928;height:100%}
+.name{display:flex;gap:9px;text-align:left;background:none;border:0;color:var(--ink);font:inherit;font-weight:620;padding:0}
+.name span{min-width:12px;color:var(--teal)}
+.name:hover{text-decoration:underline}
+.extra td{background:#f3f7f6;text-align:left;padding:15px!important}
+.extra p{font-size:14px;margin-bottom:4px}
+code{font:13px/1.45 ui-monospace,monospace;color:#155e61;overflow-wrap:anywhere}
+details{padding:12px 0;border-top:1px solid var(--line);margin-top:14px}summary{font-weight:620;color:var(--teal)}
+details p{margin-top:10px;font-size:14px}
+.compact{display:none}
+@media(max-width:760px){main{padding:22px 12px}body{font-size:15px}.board{padding:12px 9px}.bar,.hide{display:none}.compact{display:inline}table{font-size:13px}td,th{padding:9px 4px}.hd{gap:0;margin-bottom:8px}
+.scenario{flex-wrap:wrap;gap:6px 10px;padding:10px 12px}label{font-size:14px}input{order:4;flex-basis:100%}.reset{margin-left:auto}.name{gap:2px}
+td:first-child{overflow-wrap:anywhere}.smalltable td{font-size:12px}.smalltable th{font-size:11px}.smalltable td:first-child{min-width:65px}}
+@media print{.scenario{position:static;background:white;color:black;border:1px solid}.scenario output{color:black}.reset,input{display:none}main{padding:0}section,.board{break-inside:avoid}body{font-size:12px}td,th{padding:5px} .bar{display:none}}
+</style>
+<main>
+<div class="eyebrow">DeepSeek V4.1 Flash 1214 / Arcane / 6 x Arc Pro B70</div>
+<h1>Where to optimize next</h1>
+<p class="lead" id="lead"></p>
+<p>2,048 input tokens / 32 outputs / one slot / FP16 KV / DSpark 5. Every draft was accepted. Use this case to isolate verification cost. </p>
+<nav><a href="#boardbalanced">Balanced</a> &nbsp; <a href="#boardlossless">Lossless</a> &nbsp; <a href="#speed">Decode speed</a></nav>
+<div class="scenario"><label for="share">Share of gap recovered</label><output id="pct" for="share">25%</output><input type="range" id="share" min="0" max="100" step="5" value="25"><button class="reset" id="reset">Reset</button></div>
+<section><h2>Ranked stage gaps</h2>
+<p>Each gap is the timed stage minus its model budget, in milliseconds for prefill and generation together. Select a stage for the first experiment to run.</p>
+<p><b>Save</b> assumes the selected share of one gap becomes a real wall-time saving. <b>Impact</b> divides that saving by the median unprofiled request time. Test each change separately. The decode calculation below uses only generation time.</p>
+<div id="boards"></div>
+</section>
+<section id="speed"><h2>Generation speed</h2>
+<p>The first token comes from prefill. This calculation covers the remaining 31 tokens. The scenario assumes the selected share of the time gap disappears from unprofiled decode.</p>
+<div class="board"><table class="smalltable"><thead><tr><th>Mode</th><th>Actual<br>tok/s</th><th class="hide">Model<br>tok/s</th><th>Gap<br>ms</th><th>Save<br>ms</th><th>New<br>tok/s</th></tr></thead><tbody id="decode"></tbody></table>
+<details><summary>How much of decode is target verification?</summary><p id="verify"></p><p>Arcane reports a cumulative verification timer over the warmup and three timed runs. Subtract the entire warmup decode time and allow for rounding, then divide by three. The result is a conservative minimum for average timed verification. The comparison uses five target verifications, including tap injection and the full model storage budget for those calls. It excludes drafting and the final ordinary token. This bound uses means. The table uses medians.</p></details></div>
+</section>
+<section><h2>How to validate a win</h2>
+<p>Keep a fixed prompt and output hash. Measure a full warmup followed by at least three unprofiled repetitions per variant. Alternate baseline and candidate. Report first-token and remaining decode times separately. Verify output IDs, faults, memory and whether the acceptance path changed.</p>
+<p>For the diagnostic run, time the four 512-row prefill chunks, five six-row target checks and one single-row tail separately. Record per-rank expert hits and the last rank to finish. Repeat on representative code, prose and math prompts before choosing a new default.</p>
+<details><summary>Measurement and modeling limits</summary>
+<p>Each stage uses the second block_profile interval after one warmup. The numbers combine prefill and decode. The profiler drains queues and changes overlap. A gap can include missing model work, profiler overhead, synchronization or slow kernels. Confirm the saving without profiling. The three unprofiled repetitions did not provide separate per-kernel timers.</p>
+<p>The model replays the observed chunk schedule and estimates transfer precision. A combined kernel budget is split across its tensors in proportion to the limiting resource, bytes or FLOPs. Normalization includes little modeled elementwise work. Expert time uses ideal even routing and includes modeled peer traffic. Disk service, DSpark drafting and tap injection have separate budgets. Exposed I/O waits can still fall inside a timed stage. Nested expert timers overlap the target stages.</p>
+<p id="origin"></p></details></section>
+</main>
+<script>
+const data={"balanced": {"title": "Balanced", "build": "b77cf979e9", "record": "ee2f9f37d8ec233303486f387ce4a7e57054c79fc34faabd6c5dba7a903663e8", "prompt": "cd2adca39abf89d1a8d69490ae67f10b6db7248cb02c451dc802d2f8b836610a", "calculator": "03fbd8fcc1ca75561c534f1a7641eba3166c6ca7747e40dc8491eb29b51fab0c", "counters": {"bytes": 35921984, "calls": 782, "combine": 0.281, "dispatch_enq": 0.95, "evictions": 265, "exchangeMiB": 8557.7, "experts_wait": 0.507, "hits": 76997, "minFreeGiB": 3.192, "misses": 28219, "pre_wait": 0.019, "preflightGiB": [[25.882, 2.281, 28.663], [25.419, 2.211, 28.13], [25.539, 2.219, 28.258], [25.731, 2.173, 28.404], [25.548, 2.181, 28.229], [25.941, 2.811, 29.251]], "router_d2h": 0.065}, "minVerifyMs": 149.10833333333335, "modelVerifyMs": 103.6597276, "boundFraction": 0.5442107384650188, "wall": 1130.04, "modelFirst": 839.3060886000001, "modelDecode": 128.000454, "first": 918.44, "decode": 213.02, "diagStage": 1276.6599999999999, "stages": [{"stage": "ep_moe", "observedMs": 586.834, "modeledMs": 440.3978, "gapMs": 146.4362, "modelPrefillMs": 409.0924, "modelVerifyMs": 29.7016, "modelSingleMs": 1.6037, "label": "Routed experts and transfers", "action": "Record per-rank hits, launch delay and the last rank to finish. Separate exposed waits from expert math. Test dispatching the critical rank first or removing one synchronization. Keep the router and expert combination order exact."}, {"stage": "hc_norm", "observedMs": 104.572, "modeledMs": 8.2821, "gapMs": 96.2899, "modelPrefillMs": 6.5992, "modelVerifyMs": 1.4024, "modelSingleMs": 0.2805, "label": "Stream mixing and normalization", "action": "Split stream mixing, collapse, RMS normalization and queue waits. Check when existing fusions fall back. Test eliminating intermediate writes. The model omits much of the elementwise work, so verify this gap first."}, {"stage": "mla_attn", "observedMs": 160.826, "modeledMs": 73.844, "gapMs": 86.982, "modelPrefillMs": 72.467, "modelVerifyMs": 1.3326, "modelSingleMs": 0.0444, "label": "Attention over the KV cache", "action": "Separate the 128-row sliding window from selected compressed rows. Measure repeated key and value loads per head group. Test reuse across heads before changing arithmetic."}, {"stage": "shexp", "observedMs": 118.859, "modeledMs": 41.1184, "gapMs": 77.7406, "modelPrefillMs": 27.0208, "modelVerifyMs": 11.748, "modelSingleMs": 2.3496, "label": "Shared expert", "action": "Check the fused gate and up path versus the down projection. Test early execution while remote experts are active and verify the change reduces request time."}, {"stage": "wo_ab", "observedMs": 120.311, "modeledMs": 89.1011, "gapMs": 31.2099, "modelPrefillMs": 57.6445, "modelVerifyMs": 26.2138, "modelSingleMs": 5.2428, "label": "Attention output projections", "action": "Split wo_a and wo_b timings. Compare the 27 Q8_0 layers with the 13 Q6_K layers at 512 rows, six rows and one row. Test weight unpacking once per tile and removal of the intermediate write where exact rounding allows it."}, {"stage": "qkv_proj", "observedMs": 82.419, "modeledMs": 60.3319, "gapMs": 22.0871, "modelPrefillMs": 39.0301, "modelVerifyMs": 17.7515, "modelSingleMs": 3.5503, "label": "Query, key and value projections", "action": "Time q_a, q_b and KV separately for Q8_0 and Q6_K. Check which fused path actually runs. Test reuse of packed input tiles and avoid reloading the same input for Q and KV."}, {"stage": "router_top6", "observedMs": 25.496, "modeledMs": 4.8335, "gapMs": 20.6625, "modelPrefillMs": 1.5012, "modelVerifyMs": 2.7769, "modelSingleMs": 0.5554, "label": "Router and top-six selection", "action": "Separate projection, selection and the device-to-host route packet. Test overlap with input packing. Check that selected experts and order are identical."}, {"stage": "handoff_engram", "observedMs": 49.459, "modeledMs": 38.4108, "gapMs": 11.0482, "modelPrefillMs": 34.7227, "modelVerifyMs": 3.138, "modelSingleMs": 0.5501, "label": "Rank handoff and Engram", "action": "Measure the owner transfer, embedding lookup, row upload and projection separately. Check exposed NVMe wait after prefetch before changing storage."}, {"stage": "commit_src", "observedMs": 6.266, "modeledMs": 0.8129, "gapMs": 5.4531, "modelPrefillMs": 0.4187, "modelVerifyMs": 0.3285, "modelSingleMs": 0.0657, "label": "Compressed KV commit", "action": "Time compressor projection, normalization and writes separately. Check whether a compressed row is materialized more than once."}, {"stage": "select_topk", "observedMs": 13.758, "modeledMs": 8.8001, "gapMs": 4.9579, "modelPrefillMs": 7.645, "modelVerifyMs": 0.9887, "modelSingleMs": 0.1665, "label": "Sparse key selection", "action": "Separate index scoring, selection and source-20 mirror transfers. Measure the candidate count and whether later blocks wait for a mirror."}, {"stage": "head", "observedMs": 7.86, "modeledMs": 6.7182, "gapMs": 1.1418, "modelPrefillMs": 0.9597, "modelVerifyMs": 4.7987, "modelSingleMs": 0.9597, "label": "Output head", "action": "Time the final vocabulary projection and selection separately. Verify that only needed rows are projected. Leave the draft vocabulary head in its own timing group."}]}, "lossless": {"title": "Lossless", "build": "b77cf979e9", "record": "0a2915501a77cdbb8b8acccfcb3b71108f67bc59979e01582df658d5e677c611", "prompt": "cd2adca39abf89d1a8d69490ae67f10b6db7248cb02c451dc802d2f8b836610a", "calculator": "03fbd8fcc1ca75561c534f1a7641eba3166c6ca7747e40dc8491eb29b51fab0c", "counters": {"bytes": 35921984, "calls": 782, "combine": 0.802, "dispatch_enq": 1.475, "evictions": 264, "exchangeMiB": 16619.4, "experts_wait": 2.124, "hits": 76998, "minFreeGiB": 3.249, "misses": 28218, "pre_wait": 0.038, "preflightGiB": [[25.882, 2.281, 28.663], [25.419, 2.211, 28.13], [25.539, 2.219, 28.258], [25.731, 2.173, 28.404], [25.548, 2.181, 28.229], [25.941, 2.811, 29.251]], "router_d2h": 0.152}, "minVerifyMs": 321.5783333333333, "modelVerifyMs": 111.1433523, "boundFraction": 0.7942647086647479, "wall": 5060.099999999999, "modelFirst": 2443.8855774, "modelDecode": 135.73353279999998, "first": 4657.78, "decode": 402.22, "diagStage": 5236.543, "stages": [{"stage": "ep_moe", "observedMs": 1584.223, "modeledMs": 826.3256, "gapMs": 757.8974, "modelPrefillMs": 790.6307, "modelVerifyMs": 33.9496, "modelSingleMs": 1.7453, "label": "Routed experts and transfers", "action": "Record per-rank hits, launch delay and the last rank to finish. Separate exposed waits from expert math. Test dispatching the critical rank first or removing one synchronization. Keep the router and expert combination order exact."}, {"stage": "wo_ab", "observedMs": 1144.614, "modeledMs": 538.275, "gapMs": 606.339, "modelPrefillMs": 506.8184, "modelVerifyMs": 26.2138, "modelSingleMs": 5.2428, "label": "Attention output projections", "action": "Split wo_a and wo_b timings. Compare the 27 Q8_0 layers with the 13 Q6_K layers at 512 rows, six rows and one row. Test weight unpacking once per tile and removal of the intermediate write where exact rounding allows it."}, {"stage": "qkv_proj", "observedMs": 803.885, "modeledMs": 364.4601, "gapMs": 439.4249, "modelPrefillMs": 343.1583, "modelVerifyMs": 17.7515, "modelSingleMs": 3.5503, "label": "Query, key and value projections", "action": "Time q_a, q_b and KV separately for Q8_0 and Q6_K. Check which fused path actually runs. Test reuse of packed input tiles and avoid reloading the same input for Q and KV."}, {"stage": "mla_attn", "observedMs": 659.59, "modeledMs": 254.8575, "gapMs": 404.7325, "modelPrefillMs": 250.1371, "modelVerifyMs": 4.5682, "modelSingleMs": 0.1523, "label": "Attention over the KV cache", "action": "Separate the 128-row sliding window from selected compressed rows. Measure repeated key and value loads per head group. Test reuse across heads before changing arithmetic."}, {"stage": "shexp", "observedMs": 587.483, "modeledMs": 251.6687, "gapMs": 335.8143, "modelPrefillMs": 237.5711, "modelVerifyMs": 11.748, "modelSingleMs": 2.3496, "label": "Shared expert", "action": "Check the fused gate and up path versus the down projection. Test early execution while remote experts are active and verify the change reduces request time."}, {"stage": "hc_norm", "observedMs": 128.02, "modeledMs": 8.2821, "gapMs": 119.7379, "modelPrefillMs": 6.5992, "modelVerifyMs": 1.4024, "modelSingleMs": 0.2805, "label": "Stream mixing and normalization", "action": "Split stream mixing, collapse, RMS normalization and queue waits. Check when existing fusions fall back. Test eliminating intermediate writes. The model omits much of the elementwise work, so verify this gap first."}, {"stage": "select_topk", "observedMs": 74.622, "modeledMs": 14.7905, "gapMs": 59.8315, "modelPrefillMs": 13.6353, "modelVerifyMs": 0.9887, "modelSingleMs": 0.1665, "label": "Sparse key selection", "action": "Separate index scoring, selection and source-20 mirror transfers. Measure the candidate count and whether later blocks wait for a mirror."}, {"stage": "handoff_engram", "observedMs": 154.682, "modeledMs": 98.0998, "gapMs": 56.5822, "modelPrefillMs": 94.4117, "modelVerifyMs": 3.138, "modelSingleMs": 0.5501, "label": "Rank handoff and Engram", "action": "Measure the owner transfer, embedding lookup, row upload and projection separately. Check exposed NVMe wait after prefetch before changing storage."}, {"stage": "router_top6", "observedMs": 70.08, "modeledMs": 16.5307, "gapMs": 53.5493, "modelPrefillMs": 13.1984, "modelVerifyMs": 2.7769, "modelSingleMs": 0.5554, "label": "Router and top-six selection", "action": "Separate projection, selection and the device-to-host route packet. Test overlap with input packing. Check that selected experts and order are identical."}, {"stage": "commit_src", "observedMs": 19.128, "modeledMs": 4.1208, "gapMs": 15.0072, "modelPrefillMs": 3.7266, "modelVerifyMs": 0.3285, "modelSingleMs": 0.0657, "label": "Compressed KV commit", "action": "Time compressor projection, normalization and writes separately. Check whether a compressed row is materialized more than once."}, {"stage": "head", "observedMs": 10.216, "modeledMs": 6.7182, "gapMs": 3.4978, "modelPrefillMs": 0.9597, "modelVerifyMs": 4.7987, "modelSingleMs": 0.9597, "label": "Output head", "action": "Time the final vocabulary projection and selection separately. Verify that only needed rows are projected. Leave the draft vocabulary head in its own timing group."}]}};
+const fmt=(n,d=1)=>n.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});
+const by=id=>document.getElementById(id);
+let verify=[];
+by('lead').textContent=Object.values(data).map(m=>m.title+' has its largest gap in '+m.stages[0].label.toLowerCase()+' ('+fmt(m.stages[0].gapMs)+' ms).').join(' ');
+by('origin').textContent='Arcane build '+data.balanced.build+' / prompt SHA-256 '+data.balanced.prompt.slice(0,12)+' / calculator SHA-256 '+data.balanced.calculator.slice(0,12)+'.';
+for (const [name,m] of Object.entries(data)){
+ by("decode").insertAdjacentHTML("beforeend",'<tr><td>'+m.title+'</td><td>'+fmt(31000/m.decode,2)+'</td><td class="hide">'+fmt(31000/m.modelDecode,2)+'</td><td class="gap">'+fmt(m.decode-m.modelDecode)+'</td><td id="ds'+name+'"></td><td class="win" id="ts'+name+'"></td></tr>');
+ if(m.boundFraction>0)verify.push('<b>'+m.title+'</b> spent at least '+fmt(Math.floor(m.minVerifyMs*10)/10)+' ms on verification per timed request on average. Its budget was '+fmt(m.modelVerifyMs)+' ms. That places at least '+Math.floor(m.boundFraction*100)+'% of the mean decode gap inside target verification.');
+ const box=document.createElement('div');box.className='board';box.id='board'+name;
+ box.innerHTML='<div class="hd"><h3>'+m.title+'</h3><span>Request '+fmt(m.wall)+' ms &nbsp; / &nbsp; Profiled target '+fmt(m.diagStage)+' ms</span></div><table><thead><tr><th>Stage</th><th>Timed</th><th>Model</th><th>Gap</th><th class="bar"></th><th>Save</th><th class="hide">Impact</th></tr></thead><tbody></tbody></table>';
+ const body=box.querySelector('tbody');
+ m.stages.forEach((s,i)=>{
+ const key=name+i;
+ body.insertAdjacentHTML("beforeend",'<tr><td><button class="name" aria-controls="x'+key+'" aria-expanded="false"><span>+</span>'+s.label+'</button></td><td>'+fmt(s.observedMs)+'</td><td>'+fmt(s.modeledMs)+'</td><td class="gap">'+fmt(s.gapMs)+'</td><td class="bar"><div><i style="width:'+Math.max(0,100*s.gapMs/Math.max(0.001,m.stages[0].gapMs))+'%"></i></div></td><td class="win" id="s'+key+'"></td><td class="hide" id="p'+key+'"></td></tr><tr class="extra" hidden id="x'+key+'"><td colspan="7"><p><code>'+s.stage+'_s</code> &nbsp; '+s.action+'</p><p>Model only &nbsp; Prefill '+fmt(s.modelPrefillMs)+' ms / verification '+fmt(s.modelVerifyMs)+' ms / last token '+fmt(s.modelSingleMs)+' ms.</p><p id="impact'+key+'"></p></td></tr>');
+ });
+ const note=document.createElement("p"), e=m.counters;
+ note.textContent='Nested diagnostic counters across warmup and timed run combined. Expert dispatch '+fmt(e.dispatch_enq*1000)+' ms, expert wait '+fmt(e.experts_wait*1000)+' ms, exchange '+fmt(e.exchangeMiB)+' MiB, Engram hit rate '+fmt(100*e.hits/(e.hits+e.misses))+'%. These overlap the stages above.';
+ box.append(note);
+ by("boards").append(box);
+}
+by("verify").innerHTML=verify.join('<br><br>');
+for(const b of document.querySelectorAll(".name"))b.onclick=()=>{const row=by(b.getAttribute('aria-controls'));row.hidden=!row.hidden;b.setAttribute('aria-expanded',!row.hidden);b.firstChild.textContent=row.hidden?'+':'-'};
+function update(){
+ const share=Number(by('share').value)/100;
+ by('pct').value=by('share').value+'%';
+ for(const [name,m] of Object.entries(data)){
+ const save=share*Math.max(0,m.decode-m.modelDecode);
+ by('ds'+name).textContent=fmt(save);
+ by('ts'+name).textContent=fmt(31000/(m.decode-save),2);
+ m.stages.forEach((s,i)=>{
+ const key=name+i, delta=share*Math.max(0,s.gapMs), pct=fmt(100*delta/m.wall)+'%';
+ by('s'+key).textContent=fmt(delta);
+ by('p'+key).textContent=pct;
+ by('impact'+key).textContent='If this saving holds, the request takes '+fmt(m.wall-delta)+' ms, a '+pct+' reduction.';
+ });
+ }
+}
+by('share').oninput=update;by('reset').onclick=()=>{by('share').value=25;update()};update();
+</script></html>
