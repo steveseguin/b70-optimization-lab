@@ -1098,6 +1098,9 @@ jobs:
       - name: Test DeepSeek-V4.1-Flash Wave-47 Lossless MoE PF V2 and IQ2_XXS tok512 contracts on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dsv41_w47_cpu.py --require-track-a --require-track-b
+      - name: Test DeepSeek-V4.1-Flash Wave-48 MLA RaggedH64 V3 contract on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_dsv41_w48_cpu.py --require-track-a
 
   windows-engine-pipe:
     runs-on: windows-latest

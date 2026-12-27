@@ -59,9 +59,29 @@
 // Wave-34, INT8 rows of 33..128 slots: all launches write into one woa_rows(attn, M), so wo_a and wo_b run once over all rows
 // and read their weights once. B70_DSV41_WIDE64_WOA_ONCE=0 restores one block per slice (woa_wide_rows). The rows and scales
 // have equal bits either way; wo_a / wo_b do not, since up to 32 rows they are other kernels (try_wo_ab_prequant).
+//
+// Wave-48A, prefill with single P and Q (the default): RaggedH64V3Kernel, equal bits. The largest cost of RaggedH64Kernel was the
+// K / V format conversion, not the row loads. B70_DSV41_MLA_RAGGED_H64_V3=0 restores RaggedH64Kernel<false, false, ...>.
+// Moving the row loads and the K store of RaggedH64Kernel into split barriers, with nothing else changed, gave 0.99-1.02x.
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "xe2_dsv41_wide_attn.hpp"
 #include "deepseek41_q8p_int8_fast.hpp"
+#include <cstdlib>
+
+namespace b70::dsv41_mla_fast {
+// B70_DSV41_MLA_RAGGED_H64_V3 (Wave-48A). Only the string "0" turns it off.
+inline bool ragged_h64_v3_enabled() noexcept {
+#if defined(B70_XE_LPG) || defined(B70_SHARED_HOST_ONLY)
+    return false;
+#else
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_MLA_RAGGED_H64_V3");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on;
+#endif
+}
+}  // namespace b70::dsv41_mla_fast
 
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include <algorithm>
@@ -458,6 +478,324 @@ struct RaggedH64Kernel {
     }
 };
 
+// Wave-48A: RaggedH64Kernel<false, false, Q_HF, SX, FP4> with equal bits and far fewer instructions per step.
+//  - K: one gather of 16 rows x 8 dwords already has the K layout, so K needs no transpose.
+//  - V: the tile is kept as V^T [dim][16 keys] and is the second DPAS operand; P is the first, in pairs of keys, which one SLM
+//    gather over the heads returns. V^T is 16 moves away from the K tile, so its rows need no registers across P * V.
+//  - A thread takes 16 heads x 64 dims x one tile of Q * K^T and 16 heads x 32 dims of P * V, which halves the K and V loads
+//    from SLM. Every score is still the sum of 8 slices of 64 dims in the same order, every output the same chain over the keys.
+//  - The rows of the next step are gathered between signal and wait of the score barrier, and their K is stored before the P barrier.
+//  - FP16 queries come from four 2D loads without moves.
+// SLM keeps the 128 KiB and the offsets of RaggedH64Kernel. The part of head h is scores[2 tiles][8 slices][16 keys]; thread h, the
+// only reader of its scores, then writes P [2][16] at 0, alpha [2] at 64, 1 / l at 72 and an inverse-RoPE pair at 76.
+template <bool Q_HF = false, bool SX = true, bool FP4 = false>
+struct RaggedH64V3Kernel {
+    using V1 = RaggedH64Kernel<false, false, Q_HF, SX, FP4>;
+    using QT = typename V1::QT;
+    static constexpr int TH = V1::TH, NT = V1::NT, BK = V1::BK, LT = V1::LT;
+    static constexpr uint32_t TILE = V1::TILE, V_OFF = V1::V_OFF, HEAD = V1::HEAD, SLM = V1::SLM;
+    static constexpr uint32_t ALPHA = 64, INV_L = 72, ROPE = 76;
+    static constexpr int kMaxCompRows = 1 << 21;   // byte offsets of compressed rows are 32-bit
+    static_assert(SLM == 131072u && uint64_t(kMaxCompRows) * at::kCompRowHalfs * 2 < (uint64_t(1) << 32));
+    V1 a;
+
+    struct Step {   // one pair of tiles; k is this thread's chunk of its tile, [8 dim pairs][16 keys][2 dims]
+        at::es::simd<int32_t, 16> valid[NT];
+        bool any[NT];
+        at::es::simd<uint32_t, 128> k;
+    };
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    static constexpr uint32_t head_at(int h) { return V1::S_OFF + uint32_t(h) * HEAD; }
+
+    // es::barrier() in two halves. Everything before signal() is visible to the group after wait().
+    static ESIMD_INLINE void signal() SYCL_ESIMD_FUNCTION {
+        namespace es = at::es;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        es::fence<es::memory_kind::local, es::fence_flush_op::none, es::fence_scope::group>();
+        esx::split_barrier<esx::split_barrier_action::signal>();
+    }
+    static ESIMD_INLINE void wait() SYCL_ESIMD_FUNCTION {
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        esx::split_barrier<esx::split_barrier_action::wait>();
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        at::es::slm_init<SLM>();
+        const int block = int(it.get_group(0)), tid = int(it.get_local_id(1)), m1 = block_begin(a.M, a.blocks, block + 1);
+        #pragma unroll 1
+        for (int m = block_begin(a.M, a.blocks, block); m < m1; ++m) run_query(m, tid);
+    }
+
+    // Query dims ds * 64 .. + 63 of heads h0 .. h0 + 15 as FP16: q[8 heads][16 dims].
+    static ESIMD_INLINE void load_q(const QT* q_m, int h0, int ds, at::es::simd<sycl::half, 128> (&q)[2][4]) SYCL_ESIMD_FUNCTION {
+        namespace es = at::es;
+        using hf = sycl::half;
+        constexpr unsigned pitch = at::kHeadDim * sizeof(QT) - 1;
+        const QT* const p = q_m + size_t(h0) * at::kHeadDim;
+        if constexpr (Q_HF) {
+            #pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {   // four loads: blocks of 16 registers for a whole query fragment the file and spill
+                es::simd<uint32_t, 128> x = es::load_2d<uint32_t, 8, 16>(reinterpret_cast<const uint32_t*>(p), pitch, 15u, pitch,
+                                                                         ds * 32 + dt * 8, 0);
+                #pragma unroll
+                for (int g = 0; g < 2; ++g) q[g][dt] = x.template bit_cast_view<hf>().template select<128, 1>(g * 128);
+            }
+        } else {
+            #pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                es::simd<float, 256> x = es::load_2d<float, 16, 16>(p, pitch, 15u, pitch, ds * 64 + dt * 16, 0);
+                #pragma unroll
+                for (int g = 0; g < 2; ++g) q[g][dt] = es::simd<hf, 128>(es::simd<float, 128>(x.template select<128, 1>(g * 128)));
+            }
+        }
+    }
+
+    // RaggedH64Kernel::fetch, but the rows arrive in the K layout. Zeros for a key that is not visible, which is not read.
+    ESIMD_INLINE int fetch(Step& s, int t, int tiles, int n_raw, int len, int visible, const sycl::half* raw,
+                           const int32_t* ids_m, int tid) const SYCL_ESIMD_FUNCTION {
+        namespace es = at::es;
+        constexpr auto a4 = es::properties{es::alignment<4>};
+        const es::simd<int32_t, 16> lane(0, 1);
+        const int mine = tid / LT, dim = (tid % LT) * 16;
+        es::simd<int32_t, 16> ids[NT];
+        #pragma unroll 1
+        for (; t < tiles; t += NT) {
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const int u = t + n, tb = (u - n_raw) * BK;
+                if (u < n_raw) {
+                    s.valid[n] = es::simd<int32_t, 16>(lane < (len - u * BK));
+                    s.any[n] = true;
+                } else {
+                    ids[n] = -1;
+                    if (tb + 16 <= a.selected) ids[n] = es::block_load<int32_t, 16>(ids_m + tb, a4);
+                    else {
+                        #pragma unroll 1
+                        for (int k = 0; k < a.selected - tb; ++k) ids[n][k] = ids_m[tb + k];
+                    }
+                    const es::simd_mask<16> ok = (ids[n] >= 0) & (ids[n] < visible);
+                    s.valid[n] = es::simd<int32_t, 16>(ok);
+                    s.any[n] = ok.any();
+                }
+            }
+            if (s.any[0] | s.any[1]) break;
+        }
+        if (t >= tiles) {
+            s.k = 0u;   // otherwise the old chunk stays live over the whole step, which spills
+            return tiles;
+        }
+        const int u = t + mine;
+        const es::simd<int32_t, 16> vm = mine ? s.valid[1] : s.valid[0];
+        if (!(mine ? s.any[1] : s.any[0])) {
+            s.k = 0u;
+            return t;
+        }
+        const sycl::half* base;
+        es::simd<uint32_t, 16> offs;
+        if (u >= n_raw) {
+            const es::simd<int32_t, 16> id = mine ? ids[1] : ids[0];
+            if constexpr (FP4) {
+                es::simd<uint32_t, 8> rows[16];
+                V1::load_fp4(a.comp, id, vm, tid % LT, rows);
+                s.k = at::dpas_detail::transpose_vnni_k(rows);
+                return t;
+            } else base = a.comp + dim;
+            offs = es::simd<uint32_t, 16>(id) * uint32_t(at::kCompRowHalfs * 2);
+        } else {
+            base = raw + size_t(u * BK) * at::kHeadDim + dim;
+            offs = es::simd<uint32_t, 16>(lane) * uint32_t(at::kHeadDim * 2);
+        }
+        s.k = es::gather<uint32_t, 128, 8>(reinterpret_cast<const uint32_t*>(base), offs, vm != 0, es::simd<uint32_t, 128>(0u));
+        return t;
+    }
+
+    // The V^T chunk [16 dims][16 keys] from the K chunk of the same rows.
+    static ESIMD_INLINE void store_v(uint32_t k_at) SYCL_ESIMD_FUNCTION {
+        namespace es = at::es;
+        es::simd<sycl::half, 256> v, k = es::slm_block_load<sycl::half, 256>(k_at);
+        #pragma unroll
+        for (int d = 0; d < 16; ++d)
+            v.template select<16, 1>(d * 16) = k.template select<16, 2>((d >> 1) * 32 + (d & 1));
+        es::slm_block_store<sycl::half, 256>(V_OFF + k_at, v);
+    }
+
+    // Sum over 32 dims per head in the order of pack_hf_sum64: x[i] + x[i + 16], then adjacent pairs. Depth first, for few registers.
+    template <int D, int N>
+    static ESIMD_INLINE at::es::simd<float, 16> block_sum(at::es::simd<float, 128> (&x)[4]) SYCL_ESIMD_FUNCTION {
+        if constexpr (N == 1) return x[D >> 3].template select<16, 1>((D & 7) * 16) + x[2 + (D >> 3)].template select<16, 1>((D & 7) * 16);
+        else {
+            const at::es::simd<float, 16> lo = block_sum<D, N / 2>(x);
+            return lo + block_sum<D + N / 2, N / 2>(x);
+        }
+    }
+
+    ESIMD_INLINE void run_query(int m, int tid) const SYCL_ESIMD_FUNCTION {
+        namespace es = at::es;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        using hf = sycl::half;
+        constexpr auto a4 = es::properties{es::alignment<4>};
+        // Heads h0 .. h0 + 15; scores: slice ds of tile kt; P * V: dims dv * 32 .. + 31.
+        const int h0 = tid & ~15, ds = tid & 7, kt = (tid >> 3) & 1, dv = tid & 15;
+        const uint32_t my_k = uint32_t(tid) * 512u;   // tile tid / LT, chunk tid % LT
+        static_assert(TILE == LT * 512u);
+        const int pos = a.pos0 + m, visible = a.ratio ? (pos + 1) / a.ratio : 0;
+        const int len = (pos + 1 < at::kSwa) ? (pos + 1) : at::kSwa;
+        const hf* raw = a.win + size_t(a.prev + m + 1 - len) * at::kHeadDim;
+        const int32_t* ids_m = a.selected ? a.topk + size_t(m) * a.selected : nullptr;
+
+        es::simd<hf, 128> qh[2][4];
+        load_q(a.q_rot + size_t(m) * at::kHeads * at::kHeadDim, h0, ds, qh);
+        es::simd<float, 128> acc[4];   // [8 dims][16 heads]
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[i] = 0.0f;
+        const auto row = [&](int d) SYCL_ESIMD_FUNCTION { return acc[d >> 3].template select<16, 1>((d & 7) * 16); };
+        const float sink = a.sinks[tid];
+        float m_run = sink;
+        float l_run = ((std::bit_cast<uint32_t>(sink) & 0x7f800000u) != 0x7f800000u) ? 1.0f : 0.0f;
+
+        const int n_raw = (len + BK - 1) / BK, tiles = n_raw + (a.selected + BK - 1) / BK;
+        const es::simd<uint32_t, 16> lane(0u, 1u);
+        const es::simd<uint32_t, 16> heads = lane * HEAD + head_at(h0);
+        Step s;
+        int t = fetch(s, 0, tiles, n_raw, len, visible, raw, ids_m, tid);
+        if (t < tiles) {
+            es::slm_block_store<uint32_t, 128>(my_k, s.k);
+            es::barrier();
+        }
+        #pragma unroll 1
+        while (t < tiles) {   // K of this step is stored; P and V of the previous step are read
+            store_v(my_k);
+            const es::simd<int32_t, 16> valid[NT] = {s.valid[0], s.valid[1]};
+            const bool any[NT] = {s.any[0], s.any[1]};
+            {
+                es::simd<float, 128> sc[2];
+                sc[0] = 0.0f;
+                sc[1] = 0.0f;
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const es::simd<hf, 256> kb = es::slm_block_load<hf, 256>(uint32_t(kt) * TILE + uint32_t(ds * 4 + dt) * 512u);
+                    sc[0] = xmx::dpas<8, 8, float>(sc[0], kb, qh[0][dt]);
+                    sc[1] = xmx::dpas<8, 8, float>(sc[1], kb, qh[1][dt]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 16; ++r)
+                    es::slm_block_store<float, 16>(head_at(h0 + r) + uint32_t(kt * 512 + ds * 64),
+                                                   es::simd<float, 16>(sc[r >> 3].template select<16, 1>((r & 7) * 16)));
+            }
+            signal();   // scores and V are stored, K is read
+            const int next = fetch(s, t + NT, tiles, n_raw, len, visible, raw, ids_m, tid);
+            wait();
+            if (next < tiles) es::slm_block_store<uint32_t, 128>(my_k, s.k);
+            {
+                es::simd<hf, NT * 16> p = hf(0.0f);
+                es::simd<float, NT> alpha = 1.0f;
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    if (!any[n]) continue;
+                    es::simd<float, 128> x = es::slm_block_load<float, 128>(head_at(tid) + uint32_t(n) * 512u);
+                    es::simd<float, 16> sn = 0.0f;
+                    #pragma unroll
+                    for (int d = 0; d < 8; ++d) sn += x.template select<16, 1>(d * 16);
+                    sn *= a.scale;
+                    const es::simd<int32_t, 16> vm = valid[n];
+                    sn.merge(-std::numeric_limits<float>::infinity(), vm == 0);
+                    const float bm = es::hmax<float>(sn), nm = (bm > m_run) ? bm : m_run;
+                    const float al = (l_run > 0.0f) ? ((m_run == nm) ? 1.0f : sycl::exp(m_run - nm)) : 0.0f;
+                    es::simd<float, 16> diff = sn - nm;
+                    diff.merge(-88.0f, vm == 0);
+                    es::simd<float, 16> pf = es::exp(diff);
+                    pf.merge(0.0f, vm == 0);
+                    l_run = l_run * al + es::reduce<float>(pf, std::plus<>{});
+                    m_run = nm;
+                    alpha[n] = al;
+                    p.template select<16, 1>(n * 16) = es::simd<hf, 16>(pf);
+                }
+                es::slm_block_store<hf, NT * 16>(head_at(tid), p);
+                es::slm_block_store<float, NT>(head_at(tid) + ALPHA, alpha, a4);
+            }
+            es::barrier();   // P, alpha and K of the next step are stored, scores are read
+            {
+                es::simd<float, NT * 16> alpha = es::slm_gather<float, NT * 16, NT>(es::simd<uint32_t, 16>(heads + ALPHA));
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    const es::simd<float, 16> al = alpha.template select<16, 1>(n * 16);
+                    if (any[n] && (al != 1.0f).any()) {
+                        #pragma unroll
+                        for (int d = 0; d < 32; ++d) row(d) *= al;
+                    }
+                    es::simd<hf, 256> p;   // [8 key pairs][16 heads][2 keys]
+                    p.template bit_cast_view<uint32_t>() =
+                        es::slm_gather<uint32_t, 128, 8>(es::simd<uint32_t, 16>(heads + uint32_t(n) * 32u));
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        es::simd<hf, 256> v = es::slm_block_load<hf, 256>(V_OFF + uint32_t(n) * TILE + uint32_t(dv * 2 + i) * 512u);
+                        if (n == NT - 1 && i == 1) signal();   // P and V are read
+                        if (!any[n]) continue;
+                        acc[i * 2] = xmx::dpas<8, 8, float>(acc[i * 2], p, es::simd<hf, 128>(v.template select<128, 1>(0)));
+                        acc[i * 2 + 1] = xmx::dpas<8, 8, float>(acc[i * 2 + 1], p, es::simd<hf, 128>(v.template select<128, 1>(128)));
+                    }
+                }
+            }
+            wait();
+            t = next;
+        }
+
+        // 1 / l of head tid, and inverse-RoPE pair tid in the operation order of the H32 epilogue.
+        es::slm_block_store<float, 1>(head_at(tid) + INV_L, es::simd<float, 1>((l_run > 0.0f) ? (1.0f / l_run) : 0.0f), a4);
+        if (tid < 32) {
+            float theta = float(pos);
+            #pragma unroll 1
+            for (int j = 0; j < tid; ++j) theta *= a.rope.theta_step;
+            float ang = theta;
+            if (a.rope.yarn) {
+                const float y = (float(tid) - a.rope.low) / (a.rope.high - a.rope.low);
+                const float ramp = 1.0f - (y < 0.0f ? 0.0f : (y > 1.0f ? 1.0f : y));
+                ang = (theta * (1.0f / 16.0f)) * (1.0f - ramp) + theta * ramp;
+            }
+            es::simd<float, 2> cs;
+            cs[0] = sycl::cos(ang) * a.rope.magnitude;
+            cs[1] = -sycl::sin(ang) * a.rope.magnitude;
+            es::slm_block_store<float, 2>(head_at(tid) + ROPE, cs, a4);
+        }
+        es::barrier();
+
+        const es::simd<float, 16> inv = es::slm_gather<float, 16>(es::simd<uint32_t, 16>(heads + INV_L));
+        #pragma unroll
+        for (int d = 0; d < 32; ++d) row(d) *= inv;
+        if (dv >= 14) {   // dims 448 .. 511
+            es::simd<float, 32> cs = es::slm_gather<float, 32, 2>(es::simd<uint32_t, 16>(lane * HEAD + (head_at((dv & 1) * 16) + ROPE)));
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {   // RaggedH64Kernel compiles x * sn + y * c to this fma; here the other product would be fused
+                const es::simd<float, 16> x = row(2 * j), y = row(2 * j + 1), c = float(cs[j]), sn = float(cs[16 + j]);
+                row(2 * j) = x * c - y * sn;
+                row(2 * j + 1) = esx::fma<float, 16>(sn, x, es::simd<float, 16>(y * c));
+            }
+        }
+        if constexpr (SX) {
+            es::scatter<float, 16>(a.out_sx + (size_t(m) * at::kHeads + h0) * 16 + dv, es::simd<uint32_t, 16>(lane * 64u),
+                                   block_sum<0, 16>(acc));
+        }
+        es::simd<uint32_t, 128> w[2];   // [8 dim pairs][16 heads]
+        #pragma unroll
+        for (int d = 0; d < 32; ++d) {
+            const es::simd<float, 16> x = es::min<float>(es::max<float>(es::simd<float, 16>(row(d)), -65504.0f), 65504.0f);
+            w[d >> 4].template bit_cast_view<hf>().template select<16, 2>(((d & 15) >> 1) * 32 + (d & 1)) = es::simd<hf, 16>(x);
+        }
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            es::simd<uint32_t, 16> line;
+            line.template select<8, 1>(0) = w[0].template select<8, 16>(r);
+            line.template select<8, 1>(8) = w[1].template select<8, 16>(r);
+            es::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(a.out_hf + (size_t(m) * at::kHeads + h0 + r) * at::kHeadDim + dv * 32),
+                                          line, es::properties{es::alignment<64>});
+        }
+    }
+};
+
 // One query of a 32-head work-group with INT8 wo_a rows as output. attend() is Dsv41MlaQTilePrefillKernel::run_query
 // <GATHER = false> up to the normalization; only the source addresses are arguments.
 struct WoaInt8Query {
@@ -745,12 +1083,17 @@ inline bool try_attend_and_update_window(
     const auto rope = at::detail::resolve_rope(ratio);
     const auto* comp = selected ? comp_rows.f16 : nullptr;
     const auto* topk = selected ? topk_sorted : nullptr;
+    const auto launch_h64 = [&]<bool Q_HF, bool SX, bool FP4>(const RaggedH64Kernel<false, false, Q_HF, SX, FP4>& v1) {
+        using V3 = RaggedH64V3Kernel<Q_HF, SX, FP4>;
+        const sycl::nd_range<2> range{{size_t(blocks), size_t(V3::TH)}, {1, size_t(V3::TH)}};
+        if (ragged_h64_v3_enabled() && n_comp <= V3::kMaxCompRows) q.parallel_for(range, RaggedH64V3Kernel<Q_HF, SX, FP4>{v1});
+        else q.parallel_for(range, v1);
+    };
     if (strict || fp4) {
         const auto launch = [&]<bool Q_HF, bool SX, bool FP4>(const auto* qp) {
             using K = RaggedH64Kernel<false, false, Q_HF, SX, FP4>;
-            q.parallel_for(sycl::nd_range<2>{{size_t(blocks), K::TH}, {1, K::TH}},
-                           K{qp, sinks, scratch_win, at::detail::comp_src<FP4>(selected ? comp_rows : at::CompRows{}), topk, pos0, prev, ratio, selected, scale, rope, out_hf, out_sx,
-                             M, blocks});
+            launch_h64(K{qp, sinks, scratch_win, at::detail::comp_src<FP4>(selected ? comp_rows : at::CompRows{}), topk, pos0, prev, ratio, selected, scale, rope, out_hf, out_sx,
+                         M, blocks});
         };
         const auto go = [&]<bool Q_HF, bool SX>(const auto* qp) {
             if (fp4) launch.template operator()<Q_HF, SX, true>(qp);
@@ -764,9 +1107,9 @@ inline bool try_attend_and_update_window(
         q.get_device().get_info<sycl::info::device::local_mem_size>() >= RaggedH64Kernel<true>::SLM) {
         const auto go = [&]<bool SPLIT_P, bool SPLIT_Q>() {
             using K = RaggedH64Kernel<SPLIT_P, SPLIT_Q>;
-            q.parallel_for(sycl::nd_range<2>{{size_t(blocks), K::TH}, {1, K::TH}},
-                           K{q_rot, sinks, scratch_win, comp, topk, pos0, prev, ratio, selected, scale, rope, out_hf, out_sx,
-                             M, blocks});
+            const K k{q_rot, sinks, scratch_win, comp, topk, pos0, prev, ratio, selected, scale, rope, out_hf, out_sx, M, blocks};
+            if constexpr (!SPLIT_P && !SPLIT_Q) launch_h64(k);
+            else q.parallel_for(sycl::nd_range<2>{{size_t(blocks), K::TH}, {1, K::TH}}, k);
         };
         if (single_p && single_q) go.template operator()<false, false>();
         else if (single_p) go.template operator()<false, true>();
