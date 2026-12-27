@@ -13,9 +13,9 @@ The only Intel GPU on this host was a Core Ultra 7 265K iGPU (`8086:7D67`).
 
 | Windows build | Verified here | Still to verify |
 | --- | --- | --- |
-| B70 Xe2 (`intel_gpu_bmg_g31`) | All eight engine sources compiled on December 27, device linking succeeded, and the [startup and tokenizer check](../arcane/tests/check_windows_build.py) passed. | [Run one physical B70](#verify-one-card) and compare token IDs against Linux before testing multiple cards. |
+| B70 Xe2 (`intel_gpu_bmg_g31`) | All eight engine sources compiled on December 27, device linking succeeded, and the [startup and tokenizer check](../arcane/tests/check_windows_build.py) passed. Wave 2AM required [IGC 9261 on this PC](../notes/windows-xe-lpg/windows-g31-compiler.md). | [Run one physical B70](#verify-one-card) and compare token IDs against Linux before testing multiple cards. |
 | Portable Xe2 (`spir64`) | Build, startup and CPU tokenization passed. | Driver compilation and inference on Xe2 hardware. |
-| [Xe-LPG](#xe-lpg-dense-worker) (`-XeLpg`) | GPU inference matched 153 reference token IDs across ten prompts on two small Qwen models. On December 27 the worker also ran dense Gemma 4, 12B image input and Muse Glimmer INT4. | [LFM2-VL hardware checks](#gemma-4-and-lfm2-vl-on-xe-lpg). |
+| [Xe-LPG](#xe-lpg-dense-worker) (`-XeLpg`) | GPU inference matched 153 reference token IDs across ten prompts on two small Qwen models. Gemma 4 E4B ran text. Gemma 4 12B and Muse Glimmer INT4 ran text and red/blue image tests. | [LFM2-VL hardware checks](#gemma-4-and-lfm2-vl-on-xe-lpg). |
 
 **Impact on the Linux lab.** The [Linux build](../arcane/scripts/build.sh)
 keeps its G31 default, per-source kernel grouping and `b70_engine` executable.
@@ -193,7 +193,7 @@ local GGUF path and run each model separately. The [graph](../arcane/src/models/
 keeps the raw GGUF layout. Token embeddings and projections, including E4B
 per-layer embeddings, accept `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`,
 `Q4_K`, `Q5_K` and `Q6_K`. Each tensor must qualify even in a mixed-quant
-file. Gemma 4 MoE and MTP (`--draft`) are unavailable on Xe-LPG.
+file. Gemma 4 MoE and Gemma drafting are unavailable on Xe-LPG.
 
 ```powershell
 & $engine --model $gemma --card 0 --slots 1 --ctx 512 --mode lossless --kv f16 --temp 0 --tokens '1,2,3' --gen 8
@@ -214,11 +214,26 @@ sending images. The native Windows chat test identified solid red and blue
 **Muse Glimmer 1.5 30B** (`muse-glimmer`). Tested text generation with
 `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`. The worker reported about 15 GiB
 at 512 tokens. Allow room for the prompt and internal reasoning. A short
-generation can finish before any answer appears. Vision and drafting
-are outside this Xe-LPG path.
+generation can finish before any answer appears. Windows Xe-LPG reads
+matrix rows into its reusable staging buffer. Set
+`B70_XE_LPG_MUSE_READ_AT=0` to compare the previous mapped upload.
+Set `B70_XE_LPG_MUSE_TILES=0` to compare the previous prefill schedule.
+
+For images on Windows, pair the INT4 model with
+`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`. Current Desktop builds look for
+`muse_glimmer` and `muse_vision` in the Xe-LPG manifest and require the
+worker's `vision=1` capability. Use one slot and allow time for the vision
+encoder. Keep the projector separate for text-only use.
+
+For text, the matching `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
+assistant is an experimental command-line option. Add `--draft $assistant`
+and `--spec 1`, `2` or `3` to the one-shot command. This requires lossless
+mode, FP16 KV and a single slot. Combining the assistant with vision,
+prompt lookup or the interactive server is unsupported.
 
 ```powershell
 & $engine --model $muse --card 0 --slots 1 --ctx 512 --mode lossless --kv f16 --temp 0 --reasoning-effort low --chat 'What is 9 times 7? Answer with just the number.' --gen 192
+& $engine --model $muse --card 0 --slots 1 --ctx 4096 --mode lossless --kv f16 --serve --vision $museProjector
 python -B arcane/tests/check_xe_lpg_models.py $engine --gemma $gemmaE4B $gemma12 --muse $muse
 ```
 

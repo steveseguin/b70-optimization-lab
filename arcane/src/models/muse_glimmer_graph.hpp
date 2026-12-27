@@ -15,6 +15,7 @@
 #include "xe2_gemv.hpp"
 #if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include "xe_lpg_muse_tiles.hpp"
+#include "xe_lpg_muse_upload.hpp"
 #endif
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
@@ -2283,6 +2284,13 @@ class MuseGlimmerGraph final : public ModelGraph {
                 w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
                 const uint8_t* src_rows = t.host_ptr + size_t(start) * row_bytes;
                 loader->upload_raw(w.ptr, src_rows, w.nbytes, mf, release);
+                if (check && w.type == GGML_Q4_K) q4k_uniform::check(d.q, w, invalid);
+                return w;
+            }
+#endif
+#if defined(_WIN32) && defined(B70_XE_LPG)
+            static const bool use_read_at = env_flag("B70_XE_LPG_MUSE_READ_AT", true);
+            if (use_read_at && xe_lpg_muse::upload_rows(d, t, mf, start, count, stage, w)) {
                 if (check && w.type == GGML_Q4_K) q4k_uniform::check(d.q, w, invalid);
                 return w;
             }

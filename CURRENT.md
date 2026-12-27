@@ -1,5 +1,9 @@
 # Current Workspace State
 
+- Dec 27 (UTC) **[Windows Xe-LPG Muse staged reads](data/2026-12-27-xe1-muse-file-reads.json).** On the 265K with Muse INT4, all 18 paired comparisons improved across the pilot and two integrations. Wave 2AM peak working set fell from 31.99 to 16.32 GB. Process time averaged 44.64 vs 39.61 seconds while builds overlapped. Every greedy ID matched. Use `B70_XE_LPG_MUSE_READ_AT=0` to restore mapping. The [G31 comparison](data/2026-12-27-windows-g31-2am.json) passed.
+  - models: Codex loader, operator, Desktop and hardware tests
+  - playbook: no-change(existing staging and device isolation procedures)
+
 - Dec 27 (UTC) **[Windows G31 compiler on Wave 2AM](notes/windows-xe-lpg/windows-g31-compiler.md).** Three Q3_K DPAS images failed with IGC 32.0.101.9176 on both the clean lab base and the Windows changes. Their SPIR-V hashes agree. A private set of IGC 32.0.101.9261 libraries compiled those images and the full G31 executable. Startup and tokenization passed. No B70 hardware run, kernel edits or compiler flag changes.
   - models: Codex isolation and compiler checks
   - playbook: no-change(existing compiler and per-kernel isolation procedure)
