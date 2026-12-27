@@ -1056,6 +1056,9 @@ jobs:
       - name: Test Qwen4-35B-A3B Wave-39 Q6_K INT8 prefill, XeBit4 wide-verify MoE & HeadQ8P contracts on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_qwen4_w39_cpu.py --require-track-a
+      - name: Test Qwen4-35B-A3B Wave-40 wide-verify FP16 XMX contracts on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_qwen4_w40_cpu.py --require-track-a
 
   windows-engine-pipe:
     runs-on: windows-latest

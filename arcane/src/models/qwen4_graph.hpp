@@ -157,6 +157,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_wide_verify_fast.hpp"
 #include "qwen4_wide_verify_xb.hpp"
 #include "qwen4_wide_verify_p3.hpp"
+#include "qwen4_wide_verify_xmx.hpp"
 #include "qwen4_qsa_sparse_q8.hpp"
 #include "qwen4_qsa_sparse_int8.hpp"
 #include "qwen4_qsa_dense_int8.hpp"
@@ -3271,7 +3272,13 @@ public:
                             } else {
                                 lw.w_down_shexp = devs[r].upload_weight(*ds_ti, stage, mf_ds);
                             }
-                            if (gis_ti) lw.w_gate_inp_shexp = devs[r].upload_f32(*gis_ti);
+                            if (gis_ti) {
+                                uint64_t ne = 1;
+                                for (uint32_t di = 0; di < gis_ti->n_dims && di < 4; ++di) ne *= gis_ti->ne[di];
+                                if (gis_ti->n_dims == 0 || ne != static_cast<uint64_t>(cfg.n_embd))
+                                    throw std::runtime_error("Qwen4: unexpected ffn_gate_inp_shexp element count on layer " + std::to_string(l));
+                                lw.w_gate_inp_shexp = devs[r].upload_f32(*gis_ti);
+                            }
                         }
                     }
                     devs[r].q.wait();
@@ -3987,6 +3994,15 @@ public:
             const auto& rtr = sf.require(pfx + "mlp.gate.weight");
             const auto& sig = sf.require(pfx + "mlp.shared_expert_gate.weight");
             rtr.expect("BF16", {cfg.expert_count, cfg.n_embd});
+            {
+                int64_t sig_elems = 1;
+                for (int64_t d : sig.shape) {
+                    if (d <= 0 || sig_elems > std::numeric_limits<int64_t>::max() / d) { sig_elems = -1; break; }
+                    sig_elems *= d;
+                }
+                if (sig.shape.empty() || sig_elems != static_cast<int64_t>(cfg.n_embd))
+                    throw std::runtime_error("Qwen4: unexpected shared_expert_gate element count on layer " + std::to_string(l));
+            }
             if (is_xe) {
                 const auto& gu_q = sf.require(pfx + "mlp.experts.gate_up_proj.q_pack");
                 const auto& gu_u = sf.require(pfx + "mlp.experts.gate_up_proj.u_pack");
@@ -6713,7 +6729,9 @@ private:
     }
 
     // wide_fp16 (Wave-26B) is read only by the wide GGUF kernels; can_reuse_cur() is false for it.
-    enum class CurPack { none, xmx_fp16, xmx_bf16, xebit_rotated, wide_fp16 };
+    // wide_rot_f16 (Wave-40): only the FP16 rotation is in the XeBit4 pool, for the qwen4_wvxmx kernels and the grouped
+    // verify MoE. Not xebit_rotated, whose decode / verify readers take the FP32 rotation; can_reuse_cur() is false for it.
+    enum class CurPack { none, xmx_fp16, xmx_bf16, xebit_rotated, wide_fp16, wide_rot_f16 };
 
     static bool can_reuse_cur(CurPack pack, uint32_t weight_type) {
         if (weight_type == GGML_XEBIT4) return pack == CurPack::xebit_rotated;
@@ -6790,6 +6808,15 @@ private:
     }
     bool wide_verify_p3(const sycl::queue& q, int M, bool wide, const DenseWeight& w, uint32_t type, int n, int k) const {
         return wide_verify_p3(q, M, wide) && w.type == type && !w.dense_dpas_repacked && w.N == n && w.K == k;
+    }
+    // Wave-40: the same rows on FP16 / BF16x2 DPAS (qwen4_wvxmx) in front of the three above. Not the bits of an M = 1 step.
+    bool wide_verify_xmx_base(const sycl::queue& q, int M, bool wide) const {
+        return wide && quality_mode != QualityMode::Lossless && ::b70::verify_mode_on() && tp == 1 && q.is_in_order() &&
+               M >= qwen4_wvxmx::kMinRows && M <= qwen4_wvxmx::kMaxRows && M <= prefill_mb_cap;
+    }
+    // x [M, k] -> out through the [2048, 4096] output projection of a GDN or QSA block.
+    bool wide_verify_xmx_out(const sycl::queue& q, int M, bool wide, const float* x, int k, const float* out) const {
+        return wide_verify_xmx_base(q, M, wide) && cfg.n_embd == 2048 && k == 4096 && aligned_hc(x) && aligned_hc(out);
     }
     bool try_wide_verify_dense(sycl::queue& q, const DenseWeight& w, const float* x, float* y, int n, int k, int M, bool wide) const {
         return wide_verify_fast(q, M, wide) && w.type == GGML_Q8_0_P && !w.dense_dpas_repacked && w.N == n && w.K == k &&
@@ -6897,6 +6924,34 @@ private:
         float* sx = nullptr;
         xmx_scratch_pool().acquire(q, size_t(32) * 8192, 0, p, sx);
         return reinterpret_cast<sycl::half*>(p);
+    }
+
+    // The same for the 64 rows of a verify step.
+    static sycl::half* wide_q8_plane_64(sycl::queue& q) {
+        sycl::ext::oneapi::bfloat16* p = nullptr;
+        float* sx = nullptr;
+        xmx_scratch_pool().acquire(q, size_t(64) * 8192, 0, p, sx);
+        return reinterpret_cast<sycl::half*>(p);
+    }
+    // FP16(x) [M, k] there. ready: HC up left it (CurPack::wide_fp16).
+    static const sycl::half* wide_verify_plane(sycl::queue& q, const float* x, int M, int k, bool ready) {
+        sycl::half* p = wide_q8_plane_64(q);
+        if (!ready) qwen4_wvxmx::launch_pack(q, x, p, M, k);
+        return p;
+    }
+    // FP16 rotation of x [M, w.K] for the XeBit4 weight w, in the XeBit4 pool. ready: HC up left it (CurPack::wide_rot_f16).
+    static const sycl::half* wide_verify_rotation(sycl::queue& q, const DevWeight& w, const float* x, int M, bool ready) {
+        const int mpad = xebit4_xmx_mpad(M);
+        const size_t cap = static_cast<size_t>(mpad) * w.K;
+        if (!ready) {
+            sycl::half* rot = xebit4_scratch_pool().acquire_rot_f16(q, cap);
+            if (!aligned_hc(rot)) throw std::runtime_error("Qwen4: unaligned XeBit4 rotation scratch");
+            const int8_t* signs = xb_signs(q, w.ptr, w.K);
+            if ((reinterpret_cast<uintptr_t>(signs) & 3u) != 0u) throw std::runtime_error("Qwen4: unaligned XeBit4 signs");
+            qwen4_wvxmx::launch_fwht_pack(q, x, signs, rot, M, mpad, w.K);
+            return rot;
+        }
+        return xebit4_scratch_pool().borrow_rot_f16(q, cap);
     }
 
     // FP16 plane [32, k] in the shared XMX scratch. HC up leaves d_cur there (CurPack::wide_fp16);
@@ -7303,6 +7358,42 @@ private:
         }
         const bool want_xe_rot = emit_cur_fp16 && cfg.is_xebit4_hf && (cfg.had_block == 128) && ((cfg.n_embd % 128) == 0);
 #ifndef B70_XE_LPG
+        // The FP32 rotation of launch_hcup_fwht_split_w8f, for all rows at once.
+        const auto rotate_cur_f32 = [&] {
+            const int8_t* signs = xebit4_scratch_pool().get_signs(q, cfg.had_seed, cfg.n_embd);
+            float* rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * cfg.n_embd);
+            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * (hcup_w8f::E / 128), hcup_w8f::WG),
+                                     HcUpFwhtOnlyQ8PEsimdKernel<8>{cur_out, signs, rot}));
+            return CurPack::xebit_rotated;
+        };
+        // Wave-40. d_hc_lo_inj [prefill_mb_cap, 260] FP32 holds the FP16 low-rank rows between the two launches.
+        if (!full_rows && hc == 4 && hc_lr == 256 && cfg.n_embd == 2048 && wide_verify_xmx_base(q, M, wide) && qwen4_wvxmx::hc_enabled() &&
+            wide_hc_weights(hw, want_inject) && aligned_hc(hc_xn) && aligned_hc(rk.d_hc_lo) && aligned_hc(rk.d_hc_lo_inj) &&
+            aligned_hc(cur_out) && (!want_inject || aligned_hc(hc_inj)) && aligned_hc(wide_q8_plane_64(q))) {
+            const DevWeight& dn = want_inject ? hw.down_inject : hw.down;
+            auto* lo16 = reinterpret_cast<sycl::half*>(rk.d_hc_lo_inj);
+            sycl::half* const plane = wide_q8_plane_64(q);
+            {
+                ScopedProfSink _(pr, l_di, static_cast<double>(dn.nbytes));
+                qwen4_wvxmx::launch_pack(q, hc_xn, plane, M, 8192);
+                qwen4_wvxmx::launch_hc_down(q, dn.ptr, plane, rk.d_hc_lo, want_inject ? hc_inj : nullptr, lo16, M);
+            }
+            ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
+            // The head (no inject) and the FP32 XeBit4 projections read the FP32 rotation.
+            if (want_xe_rot && want_inject && qwen4_wvxmx::xb_enabled()) {
+                const int mpad = xebit4_xmx_mpad(M);
+                const int8_t* signs = xebit4_scratch_pool().get_signs(q, cfg.had_seed, cfg.n_embd);
+                if ((reinterpret_cast<uintptr_t>(signs) & 3u) != 0u) throw std::runtime_error("Qwen4: unaligned XeBit4 signs");
+                sycl::half* rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(mpad) * cfg.n_embd);
+                if (!aligned_hc(rot)) throw std::runtime_error("Qwen4: unaligned XeBit4 rotation scratch");
+                qwen4_wvxmx::launch_hc_up<true>(q, hw.up.ptr, lo16, hc_xn, signs, cur_out, rot, M, mpad);
+                return CurPack::wide_rot_f16;
+            }
+            const bool emit_plane = emit_cur_fp16 && !cfg.is_xebit4_hf;   // over Xn, which the down launch has read
+            qwen4_wvxmx::launch_hc_up<false>(q, hw.up.ptr, lo16, hc_xn, nullptr, cur_out, emit_plane ? plane : nullptr, M, M);
+            if (want_xe_rot) return rotate_cur_f32();
+            return emit_plane ? CurPack::wide_fp16 : CurPack::none;
+        }
         if (!full_rows && hc == 4 && cfg.n_embd == qwen4_wv::HcUp::E && wide_verify_fast(q, M, wide) && wide_hc_weights(hw, want_inject) &&
             aligned_hc(hc_xn) && aligned_hc(rk.d_hc_lo) && aligned_hc(cur_out) && (!want_inject || aligned_hc(hc_inj))) {
             const DevWeight& dn = want_inject ? hw.down_inject : hw.down;
@@ -7314,13 +7405,7 @@ private:
             ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
             if (!ok || !qwen4_wv::launch_hc_up(q, hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, M))
                 throw std::logic_error("Qwen4: wide verify HC kernels declined a checked shape");
-            if (!want_xe_rot) return CurPack::none;
-            // The FP32 rotation of launch_hcup_fwht_split_w8f, for all rows at once.
-            const int8_t* signs = xebit4_scratch_pool().get_signs(q, cfg.had_seed, cfg.n_embd);
-            float* rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * cfg.n_embd);
-            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * (hcup_w8f::E / 128), hcup_w8f::WG),
-                                     HcUpFwhtOnlyQ8PEsimdKernel<8>{cur_out, signs, rot}));
-            return CurPack::xebit_rotated;
+            return want_xe_rot ? rotate_cur_f32() : CurPack::none;
         }
 #endif
         // Test the live quality mode and the actual row count, including inside VerifyScope.
@@ -7934,7 +8019,27 @@ private:
         const bool wide_q8_qkv = !kv_only && !run_indexer && use_wide_gguf_ops(q, M, wide) && wide_q8_scratch(q) &&
             wide_q8_weight(lw.wq, 2 * q_dim_loc, 2048) && wide_q8_weight(lw.wk, kv_dim_loc, 2048) &&
             wide_q8_weight(lw.wv, kv_dim_loc, 2048);
-        if (wide_q8_qkv) {
+        // Wave-40: Q, K and V of a multi-slot verify step in one launch.
+        const bool wv_qkv = !kv_only && !run_indexer && wide_verify_xmx_base(q, M, wide) && 2 * q_dim_loc == 8192 && kv_dim_loc == 512 &&
+            cfg.n_embd == 2048 && aligned_hc(rk.d_cur) && aligned_hc(rk.d_qfull) && aligned_hc(rk.d_k) && aligned_hc(rk.d_v);
+        const bool wv_xb_qkv = wv_qkv && qwen4_wvxmx::xb_enabled() && wide_xb_weight(lw.wq, 8192, 2048) &&
+            wide_xb_weight(lw.wk, 512, 2048) && wide_xb_weight(lw.wv, 512, 2048) && xb_rotation_ok(lw.wq.ptr, 2048) &&
+            xb_rotation_same(lw.wq.ptr, lw.wk.ptr, 2048) && xb_rotation_same(lw.wq.ptr, lw.wv.ptr, 2048);
+        const bool wv_q8_qkv = wv_qkv && !wv_xb_qkv && qwen4_wvxmx::q8_enabled() && wide_q8_weight(lw.wq, 8192, 2048) &&
+            wide_q8_weight(lw.wk, 512, 2048) && wide_q8_weight(lw.wv, 512, 2048) && aligned_hc(wide_q8_plane_64(q));
+        if (wv_xb_qkv) {
+            namespace xw = qwen4_wide::xmx_wide;
+            ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
+            const auto* p = wide_verify_rotation(q, lw.wq, rk.d_cur, M, cur_pack == CurPack::wide_rot_f16 && wide_rot_consumer(lw.wq));
+            qwen4_wvxmx::launch_xb_dense_verify<2048>(q, {xw::XbW::of(lw.wq.ptr, 8192, 2048), xw::XbW::of(lw.wk.ptr, 512, 2048),
+                                                          xw::XbW::of(lw.wv.ptr, 512, 2048)}, {rk.d_qfull, rk.d_k, rk.d_v}, p, M);
+        } else if (wv_q8_qkv) {
+            namespace xw = qwen4_wide::xmx_wide;
+            ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
+            const auto* p = wide_verify_plane(q, rk.d_cur, M, 2048, cur_pack == CurPack::wide_fp16);
+            qwen4_wvxmx::launch_q8_dense_verify<2048>(q, {xw::Q8W{lw.wq.ptr, 8192}, xw::Q8W{lw.wk.ptr, 512}, xw::Q8W{lw.wv.ptr, 512}},
+                                                      {rk.d_qfull, rk.d_k, rk.d_v}, p, M);
+        } else if (wide_q8_qkv) {
             namespace xw = qwen4_wide::xmx_wide;
             ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
             const auto* p = wide_q8_input(q, rk.d_cur, nullptr, M, 2048, cur_pack == CurPack::wide_fp16);
@@ -8395,7 +8500,27 @@ private:
 
         const bool fuse_qsa_gate_fwht = (lw.wo.type == GGML_XEBIT4) && (cfg.had_block == 128) && ((q_dim_loc % 128) == 0);
 #ifndef B70_XE_LPG
-        if (const XbRows a = fuse_qsa_gate_fwht && aligned_hc(rk.d_attn) && aligned_hc(rk.d_qgate) &&
+        // Wave-40: gate, rotation and FP16 pack in one launch, then the output projection of a multi-slot verify step.
+        float* const wv_out = partial_override ? partial_override : rk.d_partial;
+        const bool wv_gate_out = wide_verify_xmx_out(q, M, wide, rk.d_attn, q_dim_loc, wv_out) && aligned_hc(rk.d_qgate);
+        if (wv_gate_out && fuse_qsa_gate_fwht && qwen4_wvxmx::xb_enabled() && wide_xb_weight(lw.wo, 2048, 4096) &&
+            xb_rotation_ok(lw.wo.ptr, 4096)) {
+            ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
+            const int mpad = xebit4_xmx_mpad(M);
+            sycl::half* p = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(mpad) * 4096);
+            if (!aligned_hc(p)) throw std::runtime_error("Qwen4: unaligned XeBit4 rotation scratch");
+            const int8_t* signs = xb_signs(q, lw.wo.ptr, 4096);
+            if ((reinterpret_cast<uintptr_t>(signs) & 3u) != 0u) throw std::runtime_error("Qwen4: unaligned XeBit4 signs");
+            qwen4_wvxmx::launch_gate_fwht_pack(q, rk.d_attn, rk.d_qgate, signs, p, M, mpad, 4096);
+            qwen4_wvxmx::launch_xb_dense_verify<4096>(q, {qwen4_wide::xmx_wide::XbW::of(lw.wo.ptr, 2048, 4096), {}, {}},
+                                                      {wv_out, nullptr, nullptr}, p, M);
+        } else if (wv_gate_out && qwen4_wvxmx::q8_enabled() && wide_q8_weight(lw.wo, 2048, 4096) && aligned_hc(wide_q8_plane_64(q))) {
+            ScopedProfSink _(pr, l_out, static_cast<double>(lw.wo.nbytes));
+            sycl::half* p = wide_q8_plane_64(q);
+            qwen4_wvxmx::launch_gate_pack(q, rk.d_attn, rk.d_qgate, p, M, 4096);
+            qwen4_wvxmx::launch_q8_dense_verify<4096>(q, {qwen4_wide::xmx_wide::Q8W{lw.wo.ptr, 2048}, {}, {}},
+                                                      {wv_out, nullptr, nullptr}, p, M);
+        } else if (const XbRows a = fuse_qsa_gate_fwht && aligned_hc(rk.d_attn) && aligned_hc(rk.d_qgate) &&
                              xb_prefill_ok(q, rk.tree_active, lw.wo, partial_override ? partial_override : rk.d_partial,
                                            cfg.n_embd, q_dim_loc, M, wide)
                              ? xb_rows(q, q_dim_loc, M) : XbRows{}; a.x) {
@@ -8702,7 +8827,18 @@ private:
 #ifndef B70_XE_LPG
             const bool f16_ok = gdn_qkv_f16_ok(q, rk, lw, qkvz_stride, M, wide, save_snaps && n_state_slabs > 1, q_buf, k_buf, v_buf);
             auto* const qkvz_h = reinterpret_cast<sycl::half*>(rk.d_qkvz);
-            if (M <= 32 && use_wide_fast_ops(q, M, wide) && wide_xb_weight(lw.wqkv_z, qkvz_stride, 2048)) {
+            const bool wv_qkvz = wide_verify_xmx_base(q, M, wide) && qkvz_stride == 12288 && cfg.n_embd == 2048 &&
+                aligned_hc(rk.d_cur) && aligned_hc(rk.d_qkvz);
+            if (wv_qkvz && qwen4_wvxmx::xb_enabled() && wide_xb_weight(lw.wqkv_z, 12288, 2048) && xb_rotation_ok(lw.wqkv_z.ptr, 2048)) {
+                // Wave-40, as the Q8_0_P branch below.
+                const auto* p = wide_verify_rotation(q, lw.wqkv_z, rk.d_cur, M, cur_pack == CurPack::wide_rot_f16 && wide_rot_consumer(lw.wqkv_z));
+                qwen4_wvxmx::launch_xb_dense_verify<2048>(q, {qwen4_wide::xmx_wide::XbW::of(lw.wqkv_z.ptr, 12288, 2048), {}, {}},
+                                                          {rk.d_qkvz, nullptr, nullptr}, p, M);
+            } else if (wv_qkvz && qwen4_wvxmx::q8_enabled() && wide_q8_weight(lw.wqkv_z, 12288, 2048) && aligned_hc(wide_q8_plane_64(q))) {
+                const auto* p = wide_verify_plane(q, rk.d_cur, M, 2048, cur_pack == CurPack::wide_fp16);
+                qwen4_wvxmx::launch_q8_dense_verify<2048>(q, {qwen4_wide::xmx_wide::Q8W{lw.wqkv_z.ptr, 12288}, {}, {}},
+                                                          {rk.d_qkvz, nullptr, nullptr}, p, M);
+            } else if (M <= 32 && use_wide_fast_ops(q, M, wide) && wide_xb_weight(lw.wqkv_z, qkvz_stride, 2048)) {
                 namespace xw = qwen4_wide::xmx_wide;
                 const auto* p = wide_xb_rotation(q, lw.wqkv_z, rk.d_cur, M, can_reuse_cur(cur_pack, GGML_XEBIT4));
                 xw::launch_xb_dense<2, 2048>(q, {xw::XbW::of(lw.wqkv_z.ptr, qkvz_stride, 2048), {}, {}},
@@ -9130,10 +9266,28 @@ private:
                                                    XeBit4MetaRegistry::instance().get(lw.ssm_out.ptr, v_dim_loc));
             }
 #ifndef B70_XE_LPG
+            const bool wv_out = wide_verify_xmx_out(q, M, wide, rk.d_gdn_norm, v_dim_loc, p_out);   // wide: out_rot is null
             if (gdn_out_rows.x) {
                 xb_project(q, lw.ssm_out, gdn_out_rows, p_out, M);
             } else if (gdn_out_q8p.x) {
                 q8p_project(q, lw.ssm_out, nullptr, gdn_out_q8p, p_out, M);
+            } else if (wv_out && qwen4_wvxmx::xb_enabled() && wide_xb_weight(lw.ssm_out, 2048, 4096) && xb_rotation_ok(lw.ssm_out.ptr, 4096) &&
+                (!(wide_ring && xe_gdn_out) || aligned_hc(wide_q8_plane_64(q)))) {
+                const sycl::half* p = nullptr;
+                if (wide_ring && xe_gdn_out) {
+                    // The ring recurrence has emitted rotated FP32 rows: never rotate those again.
+                    sycl::half* plane = wide_q8_plane_64(q);
+                    qwen4_wvxmx::launch_pack(q, rk.d_gdn_norm, plane, M, 4096);
+                    p = plane;
+                } else {
+                    p = wide_verify_rotation(q, lw.ssm_out, rk.d_gdn_norm, M, false);
+                }
+                qwen4_wvxmx::launch_xb_dense_verify<4096>(q, {qwen4_wide::xmx_wide::XbW::of(lw.ssm_out.ptr, 2048, 4096), {}, {}},
+                                                          {p_out, nullptr, nullptr}, p, M);
+            } else if (wv_out && qwen4_wvxmx::q8_enabled() && wide_q8_weight(lw.ssm_out, 2048, 4096) && aligned_hc(wide_q8_plane_64(q))) {
+                const auto* p = wide_verify_plane(q, rk.d_gdn_norm, M, 4096, false);
+                qwen4_wvxmx::launch_q8_dense_verify<4096>(q, {qwen4_wide::xmx_wide::Q8W{lw.ssm_out.ptr, 2048}, {}, {}},
+                                                          {p_out, nullptr, nullptr}, p, M);
             } else
 #endif
             if (out_rot) {
@@ -9531,7 +9685,33 @@ private:
             const bool wide_q8_shexp = lw.has_shexp && lw.fused_shexp_gu && lw.w_gate_inp_shexp && shexp_ff >= 512 &&
                 use_wide_gguf_ops(q, M, wide, wide_mtp) && wide_q8_weight(lw.w_gate_shexp, 1024, 2048) &&
                 wide_q8_weight(lw.w_down_shexp, 2048, 512) && aligned_hc(rk.d_act) && wide_q8_scratch(q);
-            if (wide_shexp) {
+            // Wave-40: the same two launches for a multi-slot verify step. The routed experts in between write neither d_act nor d_up.
+            const bool wv_ffn = !wide_mtp && wide_verify_xmx_base(q, M, wide) && cfg.n_embd == 2048 && aligned_hc(rk.d_cur);
+            const bool wv_shexp = wv_ffn && lw.has_shexp && lw.fused_shexp_gu && lw.w_gate_inp_shexp && shexp_ff >= 512 &&
+                ((reinterpret_cast<uintptr_t>(lw.w_gate_inp_shexp) & 15u) == 0u) &&
+                aligned_hc(rk.d_act) && aligned_hc(rk.d_up) && aligned_hc(p_out);
+            const bool wv_xb_shexp = wv_shexp && qwen4_wvxmx::xb_enabled() && wide_xb_weight(lw.w_gate_shexp, 1024, 2048) &&
+                wide_xb_weight(lw.w_down_shexp, 2048, 512) && xb_rotation_ok(lw.w_gate_shexp.ptr, 2048) && [&]() {
+                    wide_shexp_meta = XeBit4MetaRegistry::instance().get(lw.w_down_shexp.ptr, 512);
+                    return shexp_dpas_m8::valid_sign_slice(wide_shexp_meta.had_block, wide_shexp_meta.had_k_global,
+                                                           wide_shexp_meta.had_k_off, 512);
+                }();
+            const bool wv_q8_shexp = wv_shexp && qwen4_wvxmx::q8_enabled() && wide_q8_weight(lw.w_gate_shexp, 1024, 2048) &&
+                wide_q8_weight(lw.w_down_shexp, 2048, 512) && aligned_hc(wide_q8_plane_64(q));
+            // The pool still holds the FP16 rotation of HC up.
+            bool hc_rot_f16 = cur_pack == CurPack::wide_rot_f16;
+            if (wv_xb_shexp) {
+                ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
+                hc_rot_f16 = hc_rot_f16 && wide_rot_consumer(lw.w_gate_shexp);   // else rotated anew, over it
+                const auto* p = wide_verify_rotation(q, lw.w_gate_shexp, rk.d_cur, M, hc_rot_f16);
+                qwen4_wvxmx::launch_xb_shexp_gate_up(q, lw.w_gate_shexp.ptr, p, rk.d_cur, lw.w_gate_inp_shexp, rk.d_act, rk.d_up, M);
+                shexp_gu_done = true;
+            } else if (wv_q8_shexp) {
+                ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
+                const auto* p = wide_verify_plane(q, rk.d_cur, M, 2048, cur_pack == CurPack::wide_fp16);
+                qwen4_wvxmx::launch_q8_shexp_gate_up(q, lw.w_gate_shexp.ptr, p, rk.d_cur, lw.w_gate_inp_shexp, rk.d_act, rk.d_up, M);
+                shexp_gu_done = true;
+            } else if (wide_shexp) {
                 ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
                 const auto* p = wide_xb_rotation(q, lw.w_gate_shexp, rk.d_cur, M, true);
                 qwen4_wide::xmx_wide::launch_xb_shexp_gate_up(q, lw.w_gate_shexp.ptr, p, rk.d_cur, lw.w_gate_inp_shexp,
@@ -9612,6 +9792,17 @@ private:
                 const float* gate = pf_shexp_down ? lw.w_gate_inp_shexp : nullptr;
                 prof_emit(qwen4_pf::launch_router(q, {lw.w_router.ptr, rk.d_cur, gate, rk.d_exp_ids, rk.d_exp_wts,
                                                       rk.d_router_logits, M, eff_top_k}));
+                router_done = true;
+            } else if (wv_ffn && qwen4_wvxmx::router_enabled() && cfg.expert_count == 256 && (eff_top_k == 6 || eff_top_k == 8) &&
+                       lw.w_router.type == GGML_BF16 && !lw.w_router.dense_dpas_repacked && lw.w_router.N == 256 && lw.w_router.K == 2048 &&
+                       aligned_hc(lw.w_router.ptr) && aligned_hc(rk.d_router_logits)) {
+                ScopedProfSink _(pr, l_rtr, static_cast<double>(lw.w_router.nbytes) + static_cast<double>(M) * cfg.expert_count * 4.0);
+                qwen4_wvxmx::launch_router(q, lw.w_router.ptr, rk.d_cur, rk.d_router_logits, M);
+                const sycl::nd_range<1> range(M * 16, 16);
+                if (eff_top_k == 6)
+                    prof_emit(q.parallel_for(range, qwen4_wide::WideTop6{rk.d_router_logits, rk.d_exp_ids, rk.d_exp_wts}));
+                else
+                    prof_emit(q.parallel_for(range, qwen4_wide::WideTop8{rk.d_router_logits, rk.d_exp_ids, rk.d_exp_wts}));
                 router_done = true;
             }
 #endif
@@ -9744,17 +9935,18 @@ private:
                 shexp_gu_done = true;
             };
             // Wave-39 A2: the routed experts of a 16..64-row verify step in one grouped pass. It leaves FWHT(d_cur) in
-            // x_rot_f32, as the M = 1 gate/up does. False: nothing was launched.
+            // x_rot_f32, as the M = 1 gate/up does, unless it reads the FP16 rotation of HC up. False: nothing was launched.
             auto try_wide_verify_xb_moe = [&]() -> bool {
 #ifndef B70_XE_LPG
                 if (!wide || wide_mtp || !vmode || quality_mode == QualityMode::Lossless || tp != 1 || !q.is_in_order() ||
                     !cfg.is_xebit4_hf || !lw.fused_moe_gu || lw.w_gate_exps.type != GGML_XEBIT4 || lw.w_down_exps.type != GGML_XEBIT4 ||
                     M < 16 || M > 64 || !qwen4_wide::wide_verify_moe_enabled()) return false;
                 ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
-                // The verify HC up writes the FP32 rotation only, never the FP16 one.
+                // xb_shexp_gu_from_rot() needs the FP32 rotation if the shared expert is still to run.
+                const bool reuse_rot = hc_rot_f16 && wide_rot_consumer(lw.w_gate_exps) && (shexp_gu_done || !lw.has_shexp);
                 return qwen4_wide::try_grouped_mt1(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_exp_wts,
                     p_out, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, cfg.expert_count,
-                    /*reuse_rot=*/false, /*wide_verify=*/true,
+                    reuse_rot, /*wide_verify=*/true,
                     /*rot_f32_ready=*/(cur_pack == CurPack::xebit_rotated && wide_rot_consumer(lw.w_gate_exps)));
 #else
                 return false;
@@ -10156,7 +10348,17 @@ private:
                 }
                 bool shexp_down_fused = false;
 #ifndef B70_XE_LPG
-                if (wide_shexp) {
+                if (wv_xb_shexp) {
+                    ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
+                    const int8_t* signs = xebit4_scratch_pool().get_signs(q, wide_shexp_meta.had_seed, wide_shexp_meta.had_k_global) + wide_shexp_meta.had_k_off;
+                    if ((reinterpret_cast<uintptr_t>(signs) & 3u) != 0u) throw std::runtime_error("Qwen4: unaligned XeBit4 signs");
+                    qwen4_wvxmx::launch_xb_shexp_down(q, lw.w_down_shexp.ptr, rk.d_act, rk.d_up, signs, p_out, M);
+                    shexp_down_fused = true;
+                } else if (wv_q8_shexp) {
+                    ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
+                    qwen4_wvxmx::launch_q8_shexp_down(q, lw.w_down_shexp.ptr, rk.d_act, rk.d_up, p_out, M);
+                    shexp_down_fused = true;
+                } else if (wide_shexp) {
                     ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
                     const int8_t* signs = xebit4_scratch_pool().get_signs(q, wide_shexp_meta.had_seed, wide_shexp_meta.had_k_global);
                     qwen4_wide::xmx_wide::launch_xb_shexp_down(q, lw.w_down_shexp.ptr, rk.d_act, rk.d_up,

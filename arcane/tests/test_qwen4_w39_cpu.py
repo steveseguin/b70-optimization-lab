@@ -1030,6 +1030,28 @@ def a2_rotation_and_shexp_ok(graph_code: str, rot_pos: int, sources: list[str]) 
                 rot_safe = True
             elif rr_arg == "true" or ("cur_pack==CurPack::xebit_rotated" in rr_arg and "!vmode" not in rr_arg):
                 explicit_bad_reuse = True
+            else:
+                # Wave-40: guarded FP16 rotation reuse (`CurPack::wide_rot_f16` + `wide_rot_consumer` + shexp guard).
+                rr_var = rr_arg.strip()
+                m_rr = re.search(rf"\bconst\s+bool\s+{re.escape(rr_var)}\s*=\s*([^;]+);", blk)
+                if m_rr:
+                    rhs = re.sub(r"\s+", "", m_rr.group(1))
+                    if (
+                        "wide_rot_consumer(" in rhs
+                        and ("shexp_gu_done||!lw.has_shexp" in rhs)
+                        and ("cur_pack==CurPack::xebit_rotated" not in rhs)
+                        and (
+                            "cur_pack==CurPack::wide_rot_f16" in rhs
+                            or (
+                                "hc_rot_f16" in rhs
+                                and re.search(
+                                    r"\bbool\s+hc_rot_f16\s*=\s*cur_pack\s*==\s*CurPack::wide_rot_f16\s*;",
+                                    graph_code,
+                                )
+                            )
+                        )
+                    ):
+                        rot_safe = True
         r32_idx = _param_arg_index(sources, callee, "rot_f32_ready")
         if r32_idx is not None and r32_idx < len(args):
             r32_arg = args[r32_idx][1]
