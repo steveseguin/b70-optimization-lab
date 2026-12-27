@@ -1,0 +1,407 @@
+{
+  "models": "Codex implementation, numerical tests and independent image inspection",
+  "playbook": "no-change(existing per-kernel isolation and operator exactness checks)",
+  "base": "a100e65b87",
+  "host": "Windows 11, 265K Xe-LPG 8086:7d67, oneAPI 2026.2.1, single slot",
+  "weights": "unsloth/Qwen4-35B-A3B-GGUF@85a51187d937d87d799be9a10fa30732ee31432c UD-Q4_K_XL",
+  "shards_sha256": [
+    "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+    "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "coverage": "Synthetic inputs with real GGUF weights. Static per-kernel inventory. Does not establish end-to-end model quality.",
+  "embedding": {
+    "bytes": 11520258240,
+    "rows": 160003584,
+    "row_bytes": 72,
+    "offset": 192,
+    "reads": 2067,
+    "mapped_ms": 5.02,
+    "sample_sha256": "b3cfcf04054509d8bfaba14c514fbd958adba2cbf9f3af3d910d43af0706ca83"
+  },
+  "tests": {
+    "expert": {
+      "exe_sha256": "358136f141f61f5e73bf89832ae00ed1459e536078b8d3f4bde2a81ddd9aa525",
+      "images": 1141,
+      "matrix_images": 214,
+      "device": "arl-s",
+      "required": [
+        "launch_gemm_typedILj0ELi8E",
+        "launch_moe_route.*handler",
+        "launch_moe_route.*PfEUl",
+        "MoeGateUpActScalarKernelILj12ELb0E",
+        "MoeGateUpActScalarKernelILj13ELb0E",
+        "MoeDownReduceScalarKernelILj13E",
+        "MoeDownReduceScalarKernelILj14E"
+      ],
+      "compiled": 7,
+      "selected": [
+        {
+          "offset": 1441488,
+          "names": [
+            "_ZTSZZN3b7016launch_moe_routeERN4sycl3_V15queueEPKfiiibbS5_PiPfENKUlRNS1_7handlerEE_clES9_EUlNS1_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "84a2a5cec9d513dcc595a989dd4cf97c3e89aa9232ed61f8b590b38c2e754cfe",
+          "returncode": 0
+        },
+        {
+          "offset": 1818176,
+          "names": [
+            "_ZTSZN3b7017launch_gemm_typedILj0ELi8ELb0EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "17507d8b97fe41bc944c77bf03741923f5ca48cd72f74c387161b3ce31342c7b",
+          "returncode": 0
+        },
+        {
+          "offset": 1827408,
+          "names": [
+            "_ZTSZN3b7016launch_moe_routeERN4sycl3_V15queueEPKfiiibbS5_PiPfEUlNS1_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "7adbcaac7d5594ef822020d09306ce9a6226993a83826a9cef4b7062103726a7",
+          "returncode": 0
+        },
+        {
+          "offset": 8604288,
+          "names": [
+            "_ZTSN3b7025MoeDownReduceScalarKernelILj14EEE"
+          ],
+          "matrix": [],
+          "sha256": "e1be09ec4f2a76c8ded04ccc574310697eb24e6c1d25d8556a4faab906c551e7",
+          "returncode": 0
+        },
+        {
+          "offset": 8613696,
+          "names": [
+            "_ZTSN3b7025MoeDownReduceScalarKernelILj13EEE"
+          ],
+          "matrix": [],
+          "sha256": "90ddc0bae7c84b46ee47d444d0f631626fcfcaead5e5ba905116839a086810e5",
+          "returncode": 0
+        },
+        {
+          "offset": 9020608,
+          "names": [
+            "_ZTSN3b7024MoeGateUpActScalarKernelILj13ELb0EEE"
+          ],
+          "matrix": [],
+          "sha256": "66c0d4ee65b92786a1b41d4a848dd5a0e01831bc2573b762c61457fb2ef56641",
+          "returncode": 0
+        },
+        {
+          "offset": 9061888,
+          "names": [
+            "_ZTSN3b7024MoeGateUpActScalarKernelILj12ELb0EEE"
+          ],
+          "matrix": [],
+          "sha256": "03bc8f69ace8129d9ab8b541755b73b22e8e5b3bdd25aa6b0d3aee7e49dbc75c",
+          "returncode": 0
+        }
+      ],
+      "failures": [],
+      "result": [
+        "device=Intel(R) Graphics",
+        "layer=0 gate_up=12 down=13 weights=488636416",
+        "ids= 98 253 96 106 82 15 100 35 205 65 132 200 82 73 163 122 253 227 97 236 155 196 46 48 115 103 61 205 80 15 187 227 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.90734863e-06 weights=2.98023224e-07 act=7.62939453e-06 output=5.24520874e-06",
+        "PASS layer=0 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=1 gate_up=12 down=13 weights=488636416",
+        "ids= 120 210 176 163 239 133 20 126 120 169 204 189 58 152 67 179 74 224 226 32 120 51 101 150 26 48 162 3 73 76 89 70 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.43051147e-06 weights=1.49011612e-07 act=3.81469727e-06 output=5.96046448e-07",
+        "PASS layer=1 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=2 gate_up=12 down=13 weights=488636416",
+        "ids= 36 19 165 243 76 205 124 71 77 17 55 147 19 57 71 74 71 34 59 36 211 112 172 165 91 203 36 158 214 42 225 23 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.90734863e-06 weights=8.94069672e-08 act=9.53674316e-06 output=1.1920929e-06",
+        "PASS layer=2 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=3 gate_up=12 down=13 weights=488636416",
+        "ids= 76 117 98 192 77 151 224 188 76 122 62 234 153 237 148 252 106 211 242 16 23 224 7 94 0 178 107 3 82 137 181 244 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.90734863e-06 weights=1.78813934e-07 act=5.24520874e-06 output=5.96046448e-07",
+        "PASS layer=3 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=4 gate_up=12 down=13 weights=488636416",
+        "ids= 255 108 19 76 213 68 17 190 213 153 18 122 191 255 90 183 249 146 228 54 234 68 80 129 169 36 228 40 219 28 43 181 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.43051147e-06 weights=7.4505806e-08 act=1.14440918e-05 output=4.76837158e-07",
+        "PASS layer=4 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=5 gate_up=12 down=13 weights=488636416",
+        "ids= 235 80 0 255 178 68 79 102 75 219 37 221 243 43 182 190 40 75 218 134 244 178 34 135 255 245 71 56 182 83 91 179 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.54972076e-06 weights=1.41561031e-07 act=2.14576721e-06 output=5.96046448e-07",
+        "PASS layer=5 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=6 gate_up=12 down=13 weights=488636416",
+        "ids= 116 128 143 156 205 76 127 115 153 181 20 62 39 116 34 47 26 40 171 149 214 157 102 189 12 219 120 171 44 176 243 0 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=1.1920929e-07 act=3.33786011e-06 output=4.17232513e-07",
+        "PASS layer=6 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=7 gate_up=12 down=13 weights=488636416",
+        "ids= 164 220 121 110 63 31 139 11 141 86 245 80 159 155 164 162 211 210 183 123 233 84 143 53 171 22 212 42 203 100 226 110 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=4.47034836e-08 act=2.38418579e-06 output=4.17232513e-07",
+        "PASS layer=7 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=8 gate_up=12 down=13 weights=488636416",
+        "ids= 26 88 179 197 94 132 13 221 122 26 151 130 94 99 21 158 144 138 128 82 21 149 113 168 113 172 229 203 24 19 9 137 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.43051147e-06 weights=1.34110451e-07 act=2.86102295e-06 output=4.991889e-07",
+        "PASS layer=8 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=9 gate_up=12 down=13 weights=488636416",
+        "ids= 74 77 239 238 83 216 53 15 251 34 132 200 78 242 156 250 60 184 118 21 113 132 199 221 98 133 100 182 11 63 14 112 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.07288361e-06 weights=1.1920929e-07 act=2.86102295e-06 output=3.87430191e-07",
+        "PASS layer=9 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=10 gate_up=12 down=13 weights=488636416",
+        "ids= 226 141 12 182 130 240 31 114 183 241 207 62 127 115 12 216 25 64 226 211 87 61 183 167 9 70 45 234 203 165 109 71 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=1.04308128e-07 act=2.86102295e-06 output=5.36441803e-07",
+        "PASS layer=10 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=11 gate_up=12 down=13 weights=488636416",
+        "ids= 160 75 216 196 134 88 53 47 54 225 160 216 203 134 61 136 28 10 20 67 122 23 126 120 0 149 230 63 189 232 66 151 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.43051147e-06 weights=2.68220901e-07 act=2.86102295e-06 output=6.55651093e-07",
+        "PASS layer=11 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=12 gate_up=12 down=13 weights=488636416",
+        "ids= 118 226 233 67 42 21 48 196 173 52 166 238 143 65 139 56 248 52 20 98 176 94 225 58 57 11 245 8 27 143 47 78 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.43051147e-06 weights=8.94069672e-08 act=3.33786011e-06 output=3.42726707e-07",
+        "PASS layer=12 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=13 gate_up=12 down=13 weights=488636416",
+        "ids= 59 248 197 235 5 122 188 252 27 133 128 103 234 56 97 251 117 3 142 235 107 95 253 111 228 44 87 152 18 126 24 233 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.90734863e-06 weights=8.94069672e-08 act=2.86102295e-06 output=4.91738319e-07",
+        "PASS layer=13 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=14 gate_up=12 down=13 weights=488636416",
+        "ids= 219 237 119 42 210 9 64 141 127 78 98 30 7 201 179 237 186 127 12 112 248 130 175 93 19 82 122 45 140 224 237 228 0 1 2 3 4 5 6 7",
+        "max_abs logits=4.76837158e-06 weights=8.94069672e-07 act=4.29153442e-06 output=3.81469727e-06",
+        "PASS layer=14 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=15 gate_up=12 down=13 weights=488636416",
+        "ids= 64 128 37 198 137 168 152 204 4 68 111 67 48 45 41 98 15 19 193 225 7 181 84 171 186 114 63 144 21 151 5 2 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.93715096e-06 weights=1.93715096e-07 act=5.7220459e-06 output=1.1920929e-06",
+        "PASS layer=15 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=16 gate_up=12 down=14 weights=524288000",
+        "ids= 128 144 26 204 207 124 217 145 37 203 89 220 67 219 189 207 128 25 145 225 190 204 248 6 102 43 21 33 226 195 106 242 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.90734863e-06 weights=9.68575478e-08 act=2.86102295e-06 output=3.57627869e-07",
+        "PASS layer=16 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=17 gate_up=12 down=14 weights=524288000",
+        "ids= 177 12 86 79 77 249 105 205 79 36 97 135 28 133 200 178 147 175 83 209 8 219 79 204 29 198 94 125 83 171 58 149 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.43051147e-06 weights=7.4505806e-08 act=2.86102295e-06 output=3.87430191e-07",
+        "PASS layer=17 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=18 gate_up=12 down=14 weights=524288000",
+        "ids= 67 213 58 230 98 97 235 71 13 112 202 240 189 193 217 156 43 122 253 41 28 48 185 116 13 202 67 179 43 166 142 196 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.66893005e-06 weights=1.49011612e-07 act=3.33786011e-06 output=7.15255737e-07",
+        "PASS layer=18 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=19 gate_up=12 down=14 weights=524288000",
+        "ids= 223 10 180 240 29 214 47 192 214 180 229 253 48 223 167 181 34 90 158 230 132 146 110 50 47 205 8 135 157 178 252 73 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=6.70552254e-08 act=3.33786011e-06 output=3.57627869e-07",
+        "PASS layer=19 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=20 gate_up=12 down=14 weights=524288000",
+        "ids= 190 244 246 126 140 143 48 212 49 87 140 221 159 204 150 101 142 56 143 138 48 83 204 184 123 66 48 1 122 145 108 36 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=8.94069672e-08 act=2.86102295e-06 output=3.57627869e-07",
+        "PASS layer=20 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=21 gate_up=12 down=14 weights=524288000",
+        "ids= 39 178 128 238 117 112 104 186 37 89 95 214 143 18 157 38 203 112 196 195 50 234 93 218 235 205 216 246 145 140 241 45 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.43051147e-06 weights=8.94069672e-08 act=2.38418579e-06 output=3.57627869e-07",
+        "PASS layer=21 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=22 gate_up=12 down=14 weights=524288000",
+        "ids= 153 68 97 49 191 248 233 135 85 90 191 131 60 167 215 17 107 10 233 148 49 126 207 91 107 157 213 233 235 224 102 124 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=1.34110451e-07 act=4.76837158e-06 output=5.06639481e-07",
+        "PASS layer=22 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=23 gate_up=12 down=14 weights=524288000",
+        "ids= 9 15 50 76 5 156 53 227 50 5 238 74 53 96 191 15 112 135 167 249 74 15 170 30 112 171 234 79 131 20 74 199 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=5.96046448e-08 act=3.33786011e-06 output=4.76837158e-07",
+        "PASS layer=23 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=24 gate_up=13 down=14 weights=591396864",
+        "ids= 69 136 213 60 98 104 203 154 46 39 173 155 106 15 250 230 29 107 52 123 255 209 239 249 204 194 210 4 152 193 182 20 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.31130219e-06 weights=1.04308128e-07 act=2.86102295e-06 output=3.57627869e-07",
+        "PASS layer=24 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=25 gate_up=13 down=14 weights=591396864",
+        "ids= 126 234 19 235 72 182 41 156 182 70 39 241 54 130 45 2 192 6 120 207 142 150 181 25 253 166 126 85 59 28 18 26 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.07288361e-06 weights=7.4505806e-08 act=3.81469727e-06 output=2.98023224e-07",
+        "PASS layer=25 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=26 gate_up=13 down=14 weights=591396864",
+        "ids= 216 191 226 209 53 114 10 86 8 226 146 38 10 154 18 53 3 248 192 25 21 237 227 6 108 65 231 195 210 254 11 192 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.07288361e-06 weights=4.47034836e-08 act=7.62939453e-06 output=1.43051147e-06",
+        "PASS layer=26 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=27 gate_up=13 down=14 weights=591396864",
+        "ids= 0 25 232 168 102 81 190 167 117 100 0 231 179 31 140 40 149 192 235 176 129 85 239 119 133 142 227 95 131 123 0 242 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=1.04308128e-07 act=3.33786011e-06 output=4.47034836e-07",
+        "PASS layer=27 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=28 gate_up=13 down=14 weights=591396864",
+        "ids= 210 245 203 212 238 95 211 216 212 210 220 95 235 134 228 119 91 107 184 188 116 153 157 210 91 210 72 203 195 146 63 35 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.1920929e-06 weights=8.94069672e-08 act=9.53674316e-06 output=8.34465027e-07",
+        "PASS layer=28 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=29 gate_up=13 down=14 weights=591396864",
+        "ids= 6 67 167 144 19 117 129 201 19 6 232 182 62 126 207 153 19 35 162 140 117 100 138 115 254 50 154 109 114 182 65 13 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=7.4505806e-08 act=5.7220459e-06 output=5.96046448e-07",
+        "PASS layer=29 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=30 gate_up=13 down=14 weights=591396864",
+        "ids= 117 254 41 104 11 48 72 133 172 41 201 83 85 122 176 96 181 48 100 214 55 133 224 218 173 102 223 170 101 204 83 58 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=1.49011612e-07 act=1.14440918e-05 output=8.34465027e-07",
+        "PASS layer=30 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=31 gate_up=13 down=14 weights=591396864",
+        "ids= 167 110 2 251 119 76 77 172 159 3 167 172 28 16 117 170 155 249 137 242 170 100 204 172 100 70 202 156 172 247 235 197 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=4.47034836e-08 act=4.76837158e-06 output=4.17232513e-07",
+        "PASS layer=31 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=32 gate_up=13 down=14 weights=591396864",
+        "ids= 62 133 175 1 207 217 166 31 63 133 216 89 58 180 207 36 101 44 149 124 209 51 223 125 138 31 86 183 73 217 12 187 0 1 2 3 4 5 6 7",
+        "max_abs logits=7.15255737e-07 weights=1.04308128e-07 act=2.86102295e-06 output=5.36441803e-07",
+        "PASS layer=32 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=33 gate_up=13 down=14 weights=591396864",
+        "ids= 69 122 59 217 160 238 167 205 127 238 49 209 5 122 144 252 8 17 29 134 209 74 42 61 131 208 167 203 158 10 166 239 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.43051147e-06 weights=8.94069672e-08 act=5.7220459e-06 output=5.96046448e-07",
+        "PASS layer=33 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=34 gate_up=13 down=14 weights=591396864",
+        "ids= 132 73 31 210 180 69 127 190 127 165 73 29 188 78 176 103 254 78 219 130 229 167 144 183 216 19 116 109 86 223 251 175 0 1 2 3 4 5 6 7",
+        "max_abs logits=7.15255737e-07 weights=7.4505806e-08 act=6.67572021e-06 output=4.76837158e-07",
+        "PASS layer=34 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=35 gate_up=13 down=14 weights=591396864",
+        "ids= 6 130 157 7 22 45 28 23 6 7 22 157 45 222 84 121 126 223 233 7 45 22 187 247 126 47 97 222 7 70 45 78 0 1 2 3 4 5 6 7",
+        "max_abs logits=9.53674316e-07 weights=1.78813934e-07 act=1.14440918e-05 output=7.15255737e-07",
+        "PASS layer=35 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=36 gate_up=13 down=14 weights=591396864",
+        "ids= 156 248 42 34 93 138 84 28 18 93 53 1 39 226 228 178 25 74 161 89 139 226 151 86 250 136 109 154 1 248 138 163 0 1 2 3 4 5 6 7",
+        "max_abs logits=1.43051147e-06 weights=2.38418579e-07 act=3.81469727e-06 output=8.94069672e-07",
+        "PASS layer=36 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=37 gate_up=13 down=14 weights=591396864",
+        "ids= 253 45 186 194 255 96 183 7 132 134 91 80 185 10 255 166 61 66 4 58 194 104 50 169 21 50 203 215 33 93 164 163 0 1 2 3 4 5 6 7",
+        "max_abs logits=5.96046448e-07 weights=5.96046448e-08 act=3.81469727e-06 output=7.74860382e-07",
+        "PASS layer=37 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=38 gate_up=13 down=14 weights=591396864",
+        "ids= 245 54 147 9 184 141 231 209 158 214 248 105 171 95 245 184 201 221 141 108 86 230 78 216 127 7 115 253 19 149 74 33 0 1 2 3 4 5 6 7",
+        "max_abs logits=8.94069672e-07 weights=8.94069672e-08 act=5.7220459e-06 output=6.70552254e-07",
+        "PASS layer=38 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "layer=39 gate_up=13 down=14 weights=591396864",
+        "ids= 210 240 141 68 98 194 156 47 60 244 3 198 47 20 196 210 71 96 146 60 187 122 244 51 223 47 218 248 56 246 88 69 0 1 2 3 4 5 6 7",
+        "max_abs logits=8.34465027e-07 weights=9.68575478e-08 act=1.14440918e-05 output=8.34465027e-07",
+        "PASS layer=39 routes=40 act=20480 output=10240 bitwise=serial,fused3+2",
+        "PASS Xe-LPG Qwen4 routed experts layers=40 pairs=3"
+      ]
+    },
+    "ops": {
+      "exe_sha256": "29c86b697c469fa8ac63a2abf4dffa5736ef327cd0f29a72b1f27547b2247cee",
+      "images": 1145,
+      "matrix_images": 214,
+      "device": "arl-s",
+      "list_only": false,
+      "required": [
+        "launch_gemm_typedILj8ELi8ELb0E",
+        "launch_gemm_typedILj8ELi8ELb1E",
+        "launch_gemm_typedILj14ELi8E",
+        "launch_gemm_typedILj30ELi8E",
+        "launch_gemv_m1_r4ILj8E",
+        "launch_gqa_attn_kernelILb0ELi16ELb0E",
+        "GdnStepNormSigQwen4KernelILi128ELb0E",
+        "launch_gdn_step_qwen4_implILi128E",
+        "launch_gdn_beta_g_merged",
+        "launch_gated_rmsnorm_sigmoid_strided"
+      ],
+      "compiled": 10,
+      "selected": [
+        {
+          "offset": 1492976,
+          "names": [
+            "_ZTSZZN3b7022launch_gqa_attn_kernelILb0ELi16ELb0EEEvRN4sycl3_V15queueEPKfPKNS2_6detail9half_impl4halfESB_PKaSB_SD_SB_PfiiPKiSG_iiiifiENKUlRNS2_7handlerEE_clESI_EUlNS2_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "b1aa9a66924783a71003cf7bfba49dfa7d29ef5d52f6de55d94e3f4795233905",
+          "returncode": 0
+        },
+        {
+          "offset": 1624304,
+          "names": [
+            "_ZTSZN3b7036launch_gated_rmsnorm_sigmoid_stridedERN4sycl3_V15queueEPKfS5_iiS5_PfiiifEUlNS1_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "79be7a7acfce30b84147022ea7a9d6fecbdad431be70086d366c9452bf6a0940",
+          "returncode": 0
+        },
+        {
+          "offset": 1762544,
+          "names": [
+            "_ZTSZN3b7026launch_gdn_step_qwen4_implILi128EEEvRN4sycl3_V15queueEPKfS6_S6_S6_S6_PfS7_iiiiS7_yiiS7_ijEUlNS2_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "2c8230d773f62db92af1797d4d60e01201cb38f76e682052cf4a6f9242268243",
+          "returncode": 0
+        },
+        {
+          "offset": 1794384,
+          "names": [
+            "_ZTSZN3b7024launch_gdn_beta_g_mergedERN4sycl3_V15queueEPKfS5_S5_PfS6_iiEUlNS1_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "d05fde3881c36d58cb0f3e94d5c34c37130d55f79c2376663fb9a921c8296434",
+          "returncode": 0
+        },
+        {
+          "offset": 1828704,
+          "names": [
+            "_ZTSZN3b7017launch_gemv_m1_r4ILj8EEEvRN4sycl3_V15queueEPKhPKfPfiiS8_bEUlNS2_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "24565507d217bda1e0bb233c435bae850c4807d1dbaf1a97ca928a76a3fbf689",
+          "returncode": 0
+        },
+        {
+          "offset": 1833344,
+          "names": [
+            "_ZTSZN3b7017launch_gemm_typedILj8ELi8ELb1EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "e3bee3035f4197908886779a3a74b48e0a3e20952187f34c051ed0e509b2e05a",
+          "returncode": 0
+        },
+        {
+          "offset": 1837808,
+          "names": [
+            "_ZTSZN3b7017launch_gemm_typedILj8ELi8ELb0EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "5dd2fa12f4bdf0fee2cd692509dca2ca8ad10462205dd723ef289f41a02b8742",
+          "returncode": 0
+        },
+        {
+          "offset": 1851776,
+          "names": [
+            "_ZTSZN3b7017launch_gemm_typedILj30ELi8ELb0EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "edb413c2452683b594a2a16fde4aeddb74a2c85e520a628b5db93b7b68f704b5",
+          "returncode": 0
+        },
+        {
+          "offset": 1874240,
+          "names": [
+            "_ZTSZN3b7017launch_gemm_typedILj14ELi8ELb0EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+          ],
+          "matrix": [],
+          "sha256": "5b47a15339d4df3d6215ff74d33f1d36d4c5ed233866ebd1e1f3f41d2e1ddc32",
+          "returncode": 0
+        },
+        {
+          "offset": 8926640,
+          "names": [
+            "_ZTSN3b7025GdnStepNormSigQwen4KernelILi128ELb0EEE"
+          ],
+          "matrix": [],
+          "sha256": "09ca17ee66988f79d4817720a4e3a863be8be093385956bc83a729791329c5e5",
+          "returncode": 0
+        }
+      ],
+      "failures": [],
+      "result": [
+        "device=Intel(R) Graphics",
+        "PASS blk.3.indexer.k_proj.weight count=1152 max_abs=2.98023224e-07 CPU",
+        "PASS projection M=9 vs M=1 count=1152 max_abs=0 bitwise",
+        "PASS output.weight count=2313 max_abs=5.96046448e-08 CPU",
+        "PASS projection M=9 vs M=1 count=2313 max_abs=0 bitwise",
+        "PASS blk.0.ssm_beta_alpha.weight count=576 max_abs=7.4505806e-08 CPU",
+        "PASS projection M=9 vs M=1 count=576 max_abs=0 bitwise",
+        "PASS blk.0.attn_qkv_gate.weight count=110592 max_abs=2.98023224e-07 CPU",
+        "PASS projection M=9 vs M=1 count=110592 max_abs=0 bitwise",
+        "PASS GDN beta count=288 max_abs=1.1920929e-07 CPU",
+        "PASS GDN log decay count=288 max_abs=7.62939453e-06 CPU",
+        "PASS GDN recurrent output count=36864 max_abs=4.65661287e-09 CPU",
+        "PASS GDN final state count=524288 max_abs=8.94069672e-08 CPU",
+        "PASS GDN gated RMSNorm count=36864 max_abs=4.17232513e-07 CPU",
+        "PASS GDN fused state count=524288 max_abs=0 bitwise",
+        "PASS GDN fused output count=36864 max_abs=0 bitwise",
+        "PASS GDN fused state count=524288 max_abs=0 bitwise",
+        "PASS GDN fused output count=36864 max_abs=0 bitwise",
+        "PASS GQA prefix 0 count=36864 max_abs=2.38418579e-07 CPU",
+        "PASS GQA serial count=36864 max_abs=0 bitwise",
+        "PASS GQA prefix 503 count=36864 max_abs=5.96046448e-08 CPU",
+        "PASS GQA serial count=36864 max_abs=0 bitwise",
+        "PASS Xe-LPG Qwen4 operators"
+      ]
+    }
+  }
+}
