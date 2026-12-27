@@ -14,6 +14,10 @@ on:
       - 'archive/own-xpu-runtime-legacy/gsq-rco-iq3s/**'
       - '.github/workflows/own-engine-cpu.yml'
 
+concurrency:
+  group: own-engine-cpu-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
