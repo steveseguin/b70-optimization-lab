@@ -579,7 +579,7 @@ void verify(sycl::queue& q) {
                     }
                     const std::string at = all[i].name + " deep poison " + std::to_string(bad) + " where=" + std::to_string(where);
                     check(same, at + ": Inf or NaN elsewhere than V2");
-                    check(num <= 1e-4 * den, at + ": finite values");
+                    check(num <= 1e-8 * den, at + ": finite values");
                 }
             }
         r.put(h);
@@ -605,6 +605,49 @@ void verify(sycl::queue& q) {
             const auto got = r.run(arm.go, M, pos, 0);
             check(std::all_of(got.begin(), got.end(), [](float f) { return f == 0.0f; }), arm.name + ": V of 0");
         }
+    }
+    // A finite score below -1e38 must remain eligible for the row maximum. With constant V, every valid output is exactly 1.
+    // The SWA=26 case gives both 8-row blocks a second tile whose visible-key counts are [0,0,0,0,0,0,0,1] (keys 71 and 79),
+    // with distinguishable V values on keys 71 (3) and 79 (5) so both see[r]=0 masking and tile-1 contribution are verified.
+    {
+        constexpr int M = 16;
+        Host unit = h;
+        std::fill(unit.k.begin(), unit.k.end(), int8_t(-127));
+        std::fill(unit.v.begin(), unit.v.end(), int8_t(1));
+        std::fill(unit.ks.begin(), unit.ks.end(), half(1.0f));
+        std::fill(unit.vs.begin(), unit.vs.end(), half(1.0f));
+        r.put(unit);
+        std::vector<float> extreme(size_t(M) * H * kHd, std::ldexp(1.0f, 116));
+        r.x.put(extreme);
+        for (const Arm& arm : all) {
+            const auto got = r.run(arm.go, M, 0, 0);
+            double most = 0;
+            bool finite = true;
+            for (float f : got) finite &= std::isfinite(f), most = std::max(most, std::abs(double(f) - 1.0));
+            check(finite && most <= 1e-5, arm.name + ": extreme finite score lost to the mask sentinel; max_dev=" + std::to_string(most));
+        }
+        std::fill_n(unit.v.begin() + size_t(71) * KV * kHd, size_t(KV) * kHd, int8_t(3));
+        std::fill_n(unit.v.begin() + size_t(79) * KV * kHd, size_t(KV) * kHd, int8_t(5));
+        r.put(unit);
+        r.x.put(make_queries(M, 64));
+        for (const Arm& arm : all) {
+            const auto got = r.run(arm.go, M, 64, 26);
+            bool ok = true;
+            double max_dev = 0;
+            for (int m = 0; m < M; ++m) {
+                const int lo = 64 + m + 1 - 26, hi = 64 + m;
+                const double expect = (26.0 + (71 >= lo && 71 <= hi ? 2.0 : 0.0) + (79 >= lo && 79 <= hi ? 4.0 : 0.0)) / 26.0;
+                const double tol = (m == 7 || m == 15) ? 5e-3 : 5e-3;
+                for (int d = 0; d < H * kHd; ++d) {
+                    const float f = got[size_t(m) * H * kHd + d];
+                    const double dev = std::abs(double(f) - expect);
+                    max_dev = std::max(max_dev, dev);
+                    if (!std::isfinite(f) || dev > tol) ok = false;
+                }
+            }
+            check(ok, arm.name + ": see[r]=0 zero-mass tile (swa=26); max_dev=" + std::to_string(max_dev));
+        }
+        r.put(h);
     }
     // Wave 2T has the bits of Wave 2P; Wave 2AB V3 matches V2 within 1e-4 relL2; the launcher selects each accurately.
     {
@@ -654,6 +697,8 @@ void verify(sycl::queue& q) {
             q.wait_and_throw();
             auto o = r.out.get(size_t(M) * H * kHd + 1024);
             check(std::all_of(o.end() - 1024, o.end(), [](float f) { return f == 12345.0f; }), "ROW=0 wrote past the end");
+            check(std::none_of(o.begin(), o.begin() + size_t(M) * H * kHd, [](float f) { return f == 12345.0f; }),
+                  "ROW=0 retained a sentinel inside valid output");
             o.resize(size_t(M) * H * kHd);
             return o;
         };

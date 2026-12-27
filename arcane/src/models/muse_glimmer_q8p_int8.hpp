@@ -563,6 +563,7 @@ struct SimtQ80PKpar : Props {
         v[0] += v[1];
         constexpr int C = MR * R, S = C > 1 ? 2 : 1;
         es::simd<float, C> y = v[0].template select<C, S>(0) + v[0].template select<C, S>(1);
+        if constexpr (WG_SG == 16) y = y + 0.0f;   // GemvKParKernel adds its null bias (WG_SG == 8 already did above)
         #pragma unroll
         for (int m = 0; m < MR; ++m)
             es::block_store<float, R>(p.y + size_t(m) * p.N + p.n, es::simd<float, R>(y.template select<R, 1>(m * R)), es::properties{es::alignment<R * 4>});

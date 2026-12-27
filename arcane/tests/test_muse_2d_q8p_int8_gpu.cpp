@@ -371,9 +371,10 @@ void exact_m9_31_inprocess(sycl::queue& q, size_t& neg_zero_inputs) {
 
     // Wave-2AA Astra P1.1 signed-zero underflow counterexample: scale 0x0001 (2^-24), alternating codes -1,0,
     // X = 2^-126 -> every lane FMA rounds -2^-150 to -0.0f; GemvMRKernel stores tot + 0.0f == +0.0f.
-    // Check M = 6, 7, 8 (SimtXmxQ80M8), 11 (Col16), 16 (Col16), and force_cols=2 (Fast/SimtXmxQ80) + 22..24 tails.
+    // N = 528 (> 512) routes family 0 wide_rows instead of narrow_rows<8>: M = 6..8 hit SimtXmxQ80M8, 4 hits Fast, 11/16 Col16,
+    // 22..24 chunks 16 + tail, and force_cols = 1, 2 cover the baseline SimtXmxQ80 rollback configurations.
     {
-        const int N = 512, K = 1280;
+        const int N = 528, K = 1280;
         std::vector<uint8_t> uf(q8::weight_bytes(N, K));
         for (size_t b = 0; b < uf.size(); b += 34) {
             uf[b] = 0x01; uf[b + 1] = 0x00;   // FP16 2^-24
@@ -382,15 +383,46 @@ void exact_m9_31_inprocess(sycl::queue& q, size_t& neg_zero_inputs) {
         Buffer<uint8_t> raw(q, uf.size()), w(q, uf.size());
         raw.put(uf);
         to_card(q, uf.data(), w.p, N, K);
-        for (int M : {6, 7, 8, 11, 16, 22, 23, 24}) {
+        for (int M : {4, 6, 7, 8, 11, 16, 22, 23, 24}) {
+            std::vector<float> hx(size_t(M) * K, std::ldexp(1.0f, -126));
+            Buffer<float> x_exact(q, hx.size());
+            x_exact.put(hx);
+            for (int fc : {0, 1, 2}) {
+                Buffer<float> y_ref(q, size_t(M) * N + kGuard), z(q, size_t(M) * N + kGuard);
+                const std::string tag = "W2AA signed-zero underflow N=" + std::to_string(N) + " M=" + std::to_string(M) +
+                                        " force_cols=" + std::to_string(fc);
+                exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, N, K, M, false, fc, tag);
+                const auto got = z.get(size_t(M) * N);
+                check(same_bits(got, std::vector<float>(size_t(M) * N, 0.0f)), tag + " exact +0.0f bits (0x00000000)");
+            }
+        }
+    }
+
+    // Wave-2AC Astra P1.1 narrow kpar signed-zero underflow counterexample:
+    // N = 128 (<= 512) routes narrow kpar, K = 6656 selects SimtQ80PKpar<...,16,...>.
+    // FP16 scale 0x0001 (2^-24), 16 codes of -1 followed by 16 codes of 0, X = 2^-126 -> all 16 subgroups reduce to -0.0f;
+    // GemvKParKernel adds null bias (+0.0f) so output bits must be +0.0f (0x00000000).
+    {
+        const int N = 128, K = 6656;
+        std::vector<uint8_t> uf(q8::weight_bytes(N, K));
+        for (size_t b = 0; b < uf.size(); b += 34) {
+            uf[b] = 0x01; uf[b + 1] = 0x00;   // FP16 2^-24
+            std::fill_n(uf.begin() + long(b) + 2, 16, uint8_t(int8_t(-1)));
+            std::fill_n(uf.begin() + long(b) + 18, 16, uint8_t(0));
+        }
+        Buffer<uint8_t> raw(q, uf.size()), w(q, uf.size());
+        raw.put(uf);
+        to_card(q, uf.data(), w.p, N, K);
+        for (int M : {1, 2, 4, 8, 16}) {
             std::vector<float> hx(size_t(M) * K, std::ldexp(1.0f, -126));
             Buffer<float> x_exact(q, hx.size());
             x_exact.put(hx);
             Buffer<float> y_ref(q, size_t(M) * N + kGuard), z(q, size_t(M) * N + kGuard);
-            exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, N, K, M, false, 0,
-                            "W2AA signed-zero underflow M=" + std::to_string(M) + " default");
-            exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, N, K, M, false, 2,
-                            "W2AA signed-zero underflow M=" + std::to_string(M) + " force_cols=2");
+            const std::string tag = "W2AC narrow kpar16 signed-zero underflow N=" + std::to_string(N) + " K=" + std::to_string(K) +
+                                    " M=" + std::to_string(M);
+            exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, N, K, M, false, 0, tag);
+            const auto got = z.get(size_t(M) * N);
+            check(same_bits(got, std::vector<float>(size_t(M) * N, 0.0f)), tag + " exact +0.0f bits (0x00000000)");
         }
     }
 }

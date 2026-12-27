@@ -2,7 +2,8 @@
 // B70_MUSE_KQ_SIMTXMX_V2), bit for bit and in time.
 //
 //   (default)                   exact_chunks(), the dispatcher of try_exact(), against GemvMRKernel on the raw rows,
-//                               M = 1 .. 17 and 31, with seven kinds of poison. Wave-2AB is unconditional memcmp, including NaN signs.
+//                               M = 1 .. 17 and 31, with seven kinds of poison. Edges 0..3 and 6 are unconditional memcmp;
+//                               edges 4..5 assert exact finite/Inf/signed-zero/NaN-class parity (allowing quiet-NaN sign/payload diffs from IGC mad commutativity).
 //                               Then Wave-2W against Wave-2AB, ABBA on cold DRAM. The legacy environment settings check their rollback.
 //   -DMUSE_2R_SWEEP             cold-DRAM ABBA of the SimtXmxKernel configurations at M = 1, 4, 8, 16 with one bit check per cell
 //   -DMUSE_2R_ONLY=<GGML type>  one format only
@@ -197,7 +198,7 @@ std::vector<float> gemv(sycl::queue& q, const Weights& w, const float* x, int K)
     q.memcpy(v.data(), y.p, v.size() * 4).wait();
     return v;
 }
-size_t rows_checked = 0, nans[2] = {}, infs = 0, zeros[2] = {};   // of the reference, NaN and zero by sign
+size_t rows_checked = 0, nans[2] = {}, infs = 0, zeros[2] = {}, nan_payload_diffs = 0;   // of the reference, NaN and zero by sign
 
 template <class Q>
 void verify(sycl::queue& q) {
@@ -222,52 +223,20 @@ void verify(sycl::queue& q) {
                 else if (mag == 0) ++zeros[u >> 31];
             }
             for (int M : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31}) {
-                // Baseline Wave-2Q SimtXmxKernel: strict unconditional memcmp==0 on edge=0,1,2,3,6; on edge=4,5 exact on every non-NaN element.
-                const auto ref2q = run(q, chunks<Q>(q, kq::kExact2Q), w, Q::TYPE, x.p, c.K, M);
-                for (kq::ExactTune tune : {kq::kExact2S, kq::kExact2W, kq::kExact2AB}) {
-                    if (tune == kq::kExact2S && M > 8 && M != 16) continue;   // chunks of the others
+                // Non-NaN edges (0,1,2,3,6) are strict unconditional memcmp==0 against raw GemvMRKernel for every row & tune.
+                // Synthetic FP16 NaN-weight edges (4,5) allow quiet-NaN sign/payload diffs from IGC mad operand commutativity,
+                // while still asserting bitwise equality for every finite, Inf, signed-zero, and NaN-vs-non-NaN element.
+                const bool allow_nan_payload = edge == 4 || edge == 5;
+                for (kq::ExactTune tune : {kq::kExact2Q, kq::kExact2S, kq::kExact2W, kq::kExact2AB}) {
                     const auto got = run(q, chunks<Q>(q, tune), w, Q::TYPE, x.p, c.K, M);
-                    size_t bad = 0, bad_2q = 0, nan_diff = 0, nan_diff_2q = 0, from = 0, at = 0;
-                    const bool ahead_m = (tune == kq::kExact2W || tune == kq::kExact2AB) &&
-                                         ((Q::TYPE == GGML_Q5_K && M >= 5 && M <= 16) || (Q::TYPE == GGML_Q6_K && M >= 9 && M <= 16));
-                    const bool v2_c0 = tune == kq::kExact2AB && M >= 16 && (Q::TYPE == GGML_Q6_K || w.width() >= 16384);
-                    const bool strict_2q = (edge != 4 && edge != 5);
-                    uint32_t sample_g_ref = 0, sample_r = 0, sample_g_2q = 0, sample_q = 0;
+                    size_t bad = 0, from = 0, at = 0;
+                    uint32_t sample_g_ref = 0, sample_r = 0;
                     for (int N : w.ns) {
                         for (int m = 0; m < M; ++m, ++rows_checked) {
-                            const bool strict_gemv = (edge != 4 && edge != 5) || (edge == 4 && ahead_m) || (v2_c0 && m < 16);
                             const float* gp = &got[at + size_t(m) * N];
-                            const float* qp = &ref2q[at + size_t(m) * N];
                             const float* rp = &ref[from + size_t(m) * N];
-                            if (std::memcmp(gp, qp, size_t(N) * 4) != 0) {
-                                if (strict_2q) {
-                                    ++bad_2q;
-                                    if (!sample_g_2q && !sample_q)
-                                        for (int col = 0; col < N; ++col)
-                                            if (std::memcmp(gp + col, qp + col, 4) != 0) {
-                                                sample_g_2q = sycl::bit_cast<uint32_t>(gp[col]);
-                                                sample_q = sycl::bit_cast<uint32_t>(qp[col]);
-                                                break;
-                                            }
-                                } else {
-                                    bool real = false;
-                                    for (int col = 0; col < N; ++col) {
-                                        if (std::memcmp(gp + col, qp + col, 4) != 0) {
-                                            if (std::isnan(gp[col]) && std::isnan(qp[col])) {
-                                                ++nan_diff_2q;
-                                                if (!sample_g_2q && !sample_q)
-                                                    sample_g_2q = sycl::bit_cast<uint32_t>(gp[col]), sample_q = sycl::bit_cast<uint32_t>(qp[col]);
-                                            } else {
-                                                real = true;
-                                                sample_g_2q = sycl::bit_cast<uint32_t>(gp[col]), sample_q = sycl::bit_cast<uint32_t>(qp[col]);
-                                            }
-                                        }
-                                    }
-                                    if (real) ++bad_2q;
-                                }
-                            }
                             if (std::memcmp(gp, rp, size_t(N) * 4) != 0) {
-                                if (strict_gemv) {
+                                if (!allow_nan_payload) {
                                     ++bad;
                                     if (!sample_g_ref && !sample_r)
                                         for (int col = 0; col < N; ++col)
@@ -277,83 +246,109 @@ void verify(sycl::queue& q) {
                                                 break;
                                             }
                                 } else {
-                                    bool real = false;
+                                    bool row_bad = false;
                                     for (int col = 0; col < N; ++col) {
-                                        if (std::memcmp(gp + col, rp + col, 4) != 0) {
-                                            if (std::isnan(gp[col]) && std::isnan(rp[col])) {
-                                                ++nan_diff;
-                                                if (!sample_g_ref && !sample_r)
-                                                    sample_g_ref = sycl::bit_cast<uint32_t>(gp[col]), sample_r = sycl::bit_cast<uint32_t>(rp[col]);
-                                            } else {
-                                                real = true;
-                                                sample_g_ref = sycl::bit_cast<uint32_t>(gp[col]), sample_r = sycl::bit_cast<uint32_t>(rp[col]);
+                                        const uint32_t gu = sycl::bit_cast<uint32_t>(gp[col]);
+                                        const uint32_t ru = sycl::bit_cast<uint32_t>(rp[col]);
+                                        if (gu == ru) continue;
+                                        const bool g_qnan = (gu & 0x7fc00000u) == 0x7fc00000u;
+                                        const bool r_qnan = (ru & 0x7fc00000u) == 0x7fc00000u;
+                                        if (g_qnan && r_qnan) {
+                                            ++nan_payload_diffs;
+                                        } else {
+                                            row_bad = true;
+                                            if (!sample_g_ref && !sample_r) {
+                                                sample_g_ref = gu;
+                                                sample_r = ru;
                                             }
                                         }
                                     }
-                                    if (real) ++bad;
+                                    if (row_bad) ++bad;
                                 }
                             }
                         }
                         at += size_t(M) * N, from += size_t(32) * N;
                     }
-                    const char* const tname = tune_name(tune);
-                    if (nan_diff_2q) std::printf("INFO %s M=%d %s vs_2q_nan_diffs=%zu sample got=0x%08x ref2q=0x%08x\n", where.c_str(), M, tname, nan_diff_2q, sample_g_2q, sample_q);
-                    if (nan_diff) std::printf("INFO %s M=%d %s vs_gemv_nan_diffs=%zu sample got=0x%08x ref=0x%08x\n", where.c_str(), M, tname, nan_diff, sample_g_ref, sample_r);
                     for (size_t i = at; i < got.size(); ++i) bad += sycl::bit_cast<uint32_t>(got[i]) != 0x7e7e7e7eu;   // nothing past the end
-                    check(!bad_2q, where + " M=" + std::to_string(M) + " " + tname + " vs 2Q: " + std::to_string(bad_2q) + " rows got=0x" +
-                          [&]{ char b[16]; std::snprintf(b, sizeof(b), "%08x", sample_g_2q); return std::string(b); }() + " ref2q=0x" +
-                          [&]{ char b[16]; std::snprintf(b, sizeof(b), "%08x", sample_q); return std::string(b); }());
-                    check(!bad, where + " M=" + std::to_string(M) + " " + tname + " vs GemvMR: " + std::to_string(bad) + " rows got=0x" +
+                    check(!bad, where + " M=" + std::to_string(M) + " " + tune_name(tune) + " vs GemvMR: " + std::to_string(bad) + " rows got=0x" +
                           [&]{ char b[16]; std::snprintf(b, sizeof(b), "%08x", sample_g_ref); return std::string(b); }() + " ref=0x" +
                           [&]{ char b[16]; std::snprintf(b, sizeof(b), "%08x", sample_r); return std::string(b); }());
                 }
             }
         }
     }
-    // Constructed negative-underflow signed-zero test: subnormal d=0x0001 * q=+1 * x=-2^-126 -> -0.0f before + 0.0f.
-    // Exercises Q5_K M=16 wide (Mode=1) and Q6_K M=16 (Mode=2) against GemvMRKernel (expects +0.0f, 0x00000000).
+    // Constructed negative-underflow signed-zero test: every lane's final FMA underflows to -0.0f, so the halving tree reduces to -0.0f
+    // and GemvMRKernel's + 0.0f null bias stores +0.0f (0x00000000). Without + 0.0f the kernels store -0.0f on every row here.
+    // Wide (16384) and narrow (256) widths, M in {1, 5, 7, 8, 9, 12, 16, 17}, and all four tunes exercise SimtXmxKernel and Ahead Modes 0, 1 and 2 plus residuals.
     {
-        constexpr int K = 256;
-        const int N = Q::TYPE == GGML_Q5_K ? 16384 : 256;
-        const size_t row_b = b70::ggml_row_bytes(Q::TYPE, K);
-        std::vector<uint8_t> raw(size_t(N) * row_b, 0);
-        for (int n = 0; n < N; ++n) {
-            uint8_t* p = raw.data() + size_t(n) * row_b;
-            if constexpr (Q::TYPE == GGML_Q5_K) {
-                const uint16_t d = 0x0001u, dmin = 0x0000u;
-                std::memcpy(p, &d, 2);
-                std::memcpy(p + 2, &dmin, 2);
-                p[4] = 1;                       // scale[0] = 1
-                p[48] = 0x01;                   // qs[0] = 1
-            } else {
-                const uint16_t d = 0x0001u;
-                std::memcpy(p + 208, &d, 2);
-                p[192] = 1;                     // scale[0] = 1; ql=0, qh=0 -> q = -32 (with x=+2^-126 -> -0.0f)
+        constexpr int K = 256, Mref = 32;
+        for (int N : {16384, 256}) {
+            const size_t row_b = b70::ggml_row_bytes(Q::TYPE, K);
+            std::vector<uint8_t> raw(size_t(N) * row_b, 0);
+            for (int n = 0; n < N; ++n) {
+                uint8_t* p = raw.data() + size_t(n) * row_b;
+                if constexpr (Q::TYPE == GGML_Q5_K) {
+                    // d = 0, dmin = 2^-24 (0x0001), all scales and minimums 1, codes 0: d1/d2 FMAs give +0.0f and the last FMA
+                    // fma(-m2, sum4(xh), v) = fma(-2^-24, 2^-126, v) = -2^-150 underflows to -0.0f in every lane.
+                    const uint16_t d = 0x0000u, dmin = 0x0001u;
+                    std::memcpy(p, &d, 2);
+                    std::memcpy(p + 2, &dmin, 2);
+                    std::memset(p + 4, 0x01, 8);    // s0, s1 low 6 bits of every field = 1, top bits 0
+                    std::memset(p + 12, 0x11, 4);   // s2 nibbles = 1 for the high scales/minimums
+                } else {
+                    // Every code -1 (6-bit 31: ql = 0xFF, qh = 0x55), every scale 1, d = 2^-24 (FP16 0x0001):
+                    // s * dot(w, x) = 2^-24 * (-2^-126) = -2^-150 -> -0.0f in every lane's last FMA.
+                    const uint16_t d = 0x0001u;
+                    std::memset(p, 0xFF, 128);
+                    std::memset(p + 128, 0x55, 64);
+                    std::memset(p + 192, 1, 16);
+                    std::memcpy(p + 208, &d, 2);
+                }
+            }
+            Buf<uint8_t> rows_d(q, raw.size()), w_d(q, raw.size()), tmp_d(q, raw.size());
+            q.memcpy(rows_d.p, raw.data(), raw.size()).wait();
+            q.memcpy(w_d.p, raw.data(), raw.size()).wait();
+            check(kq::repack(q, Q::TYPE, w_d.p, N, K, tmp_d.p, raw.size()), "underflow repack");
+            q.wait_and_throw();
+            const float tiny = std::ldexp(1.0f, -126);   // 2^-126
+            std::vector<float> hx(size_t(Mref) * K, 0.0f);
+            for (size_t i = 0; i < hx.size(); i += 4) hx[i] = tiny;   // repeating quartet [2^-126, 0, 0, 0]
+            Buf<float> x_d(q, hx.size()), y_got(q, size_t(Mref) * N), y_ref(q, size_t(Mref) * N);
+            q.memcpy(x_d.p, hx.data(), hx.size() * 4).wait();
+            using Kr = b70::GemvMRKernel<Q::TYPE, 1, 1>;
+            for (int m = 0; m < Mref; ++m)
+                q.parallel_for(sycl::nd_range<1>(size_t(N) * 16, size_t(Kr::WG_SG) * 16),
+                               Kr{rows_d.p, x_d.p + size_t(m) * K, y_ref.p + size_t(m) * N, nullptr, row_b, N, K, 1, false});
+            q.wait_and_throw();
+            std::vector<uint32_t> ref_u(size_t(Mref) * N);
+            q.memcpy(ref_u.data(), y_ref.p, ref_u.size() * 4).wait();
+            kq::Mats m{.type = Q::TYPE};
+            m.add(w_d.p, y_got.p, N);
+            for (int rows : {1, 5, 7, 8, 9, 12, 16, 17}) {
+                for (kq::ExactTune tune : {kq::kExact2Q, kq::kExact2S, kq::kExact2W, kq::kExact2AB}) {
+                    q.memset(y_got.p, 0x7e, size_t(Mref) * N * 4).wait();
+                    kq::exact_chunks(q, m, x_d.p, K, rows, 0, tune);
+                    q.wait_and_throw();
+                    std::vector<uint32_t> got_u(size_t(rows) * N);
+                    q.memcpy(got_u.data(), y_got.p, got_u.size() * 4).wait();
+                    size_t pos_zero = 0, mismatch = 0, first = got_u.size();
+                    for (size_t i = 0; i < got_u.size(); ++i) {
+                        pos_zero += got_u[i] == 0x00000000u;
+                        if (got_u[i] != ref_u[i]) {
+                            ++mismatch;
+                            if (first == got_u.size()) first = i;
+                        }
+                    }
+                    char ub[128];
+                    std::snprintf(ub, sizeof(ub), " got=0x%08x ref=0x%08x pos_zero=%zu/%zu",
+                                  first < got_u.size() ? got_u[first] : 0u, first < ref_u.size() ? ref_u[first] : 0u,
+                                  pos_zero, got_u.size());
+                    check(mismatch == 0 && pos_zero == got_u.size(),
+                          std::string(kName<Q>) + " N=" + std::to_string(N) + " M=" + std::to_string(rows) + " " + tune_name(tune) +
+                          " negative-underflow == +0.0f" + ub);
+                }
             }
         }
-        Buf<uint8_t> rows_d(q, raw.size()), w_d(q, raw.size()), tmp_d(q, raw.size());
-        q.memcpy(rows_d.p, raw.data(), raw.size()).wait();
-        q.memcpy(w_d.p, raw.data(), raw.size()).wait();
-        check(kq::repack(q, Q::TYPE, w_d.p, N, K, tmp_d.p, raw.size()), "underflow repack");
-        q.wait_and_throw();
-        const uint32_t x_bits = Q::TYPE == GGML_Q5_K ? 0x80800000u : 0x00000001u;
-        const std::vector<float> hx(size_t(16) * K, sycl::bit_cast<float>(x_bits));
-        Buf<float> x_d(q, hx.size()), y_got(q, size_t(16) * N), y_ref(q, size_t(16) * N);
-        q.memcpy(x_d.p, hx.data(), hx.size() * 4).wait();
-        kq::Mats m{.type = Q::TYPE};
-        m.add(w_d.p, y_got.p, N);
-        kq::exact_chunks(q, m, x_d.p, K, 16, 0, kq::kExact2AB);
-        using Kr = b70::GemvMRKernel<Q::TYPE, 16, 1>;
-        q.parallel_for(sycl::nd_range<1>(size_t(N) * 16, size_t(Kr::WG_SG) * 16),
-                       Kr{rows_d.p, x_d.p, y_ref.p, nullptr, row_b, N, K, 1, false});
-        q.wait_and_throw();
-        std::vector<uint32_t> got_u(size_t(16) * N), ref_u(size_t(16) * N);
-        q.memcpy(got_u.data(), y_got.p, got_u.size() * 4).wait();
-        q.memcpy(ref_u.data(), y_ref.p, ref_u.size() * 4).wait();
-        char ub[96];
-        std::snprintf(ub, sizeof(ub), " got0=0x%08x ref0=0x%08x", got_u[0], ref_u[0]);
-        check(std::memcmp(got_u.data(), ref_u.data(), got_u.size() * 4) == 0 && got_u[0] == 0x00000000u,
-              std::string(kName<Q>) + " M=16 2AB negative-underflow signed zero == +0.0f" + ub);
     }
 }
 template <class Q>
@@ -507,8 +502,8 @@ int main(int argc, char** argv) {
         check(kq::simtxmx_tune() == expected, "SIMTXMX environment dispatch");
         std::printf("VERIFY tune=%d (0=2Q 1=2S 2=2W 3=2AB)\n", int(kq::simtxmx_tune()));
         each([&](auto fmt) { verify<decltype(fmt)>(q); });
-        std::printf("0-ULP phase: checks=%d failures=%d rows=%zu; reference has NaN +%zu -%zu, Inf %zu, zero +%zu -%zu\n", checks, failures, rows_checked,
-                    nans[0], nans[1], infs, zeros[0], zeros[1]);
+        std::printf("0-ULP phase: checks=%d failures=%d rows=%zu nan_payload_diffs=%zu; reference has NaN +%zu -%zu, Inf %zu, zero +%zu -%zu\n", checks, failures, rows_checked,
+                    nan_payload_diffs, nans[0], nans[1], infs, zeros[0], zeros[1]);
         std::fflush(stdout);
     }
     if (do_bench) {

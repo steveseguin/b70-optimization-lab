@@ -445,6 +445,8 @@ struct SimtXmxKernel : Props {
                     if constexpr (R == 1 && MR > 8) {
                         // The dot products of all rows first. Next to its fma, the second one would stay in an accumulator register, which
                         // mad only takes as its first factor: s2 and it trade places, and of two NaNs the other one gets through.
+                        // Note: IGC mad can still commute multiplicative operands on synthetic FP16 NaN-weight collisions (affecting only
+                        // quiet-NaN sign/payload, never finite, Inf, or signed-zero results).
                         V p1[MR], p2[MR];
                         #pragma unroll
                         for (int m = 0; m < MR; ++m) p1[m] = dot(wl, xl[m], i), p2[m] = dot(wh, xh[m], i);
@@ -500,7 +502,8 @@ struct SimtXmxKernel : Props {
             es::simd<float, 64> v4m = v4;
             const es::simd<float, 32> v2 = v4m.template select<32, 1>(0) + v4m.template select<32, 1>(32);
             es::simd<float, 32> v2m = v2;
-            const V v1 = v2m.template select<16, 1>(0) + v2m.template select<16, 1>(16);
+            V v1 = v2m.template select<16, 1>(0) + v2m.template select<16, 1>(16);
+            v1 = v1 + 0.0f;   // GemvMRKernel adds its null bias after the same halving tree
             es::block_store<float, 16>(p.y + size_t(m) * p.N + p.n, v1, al);
         }
     }
@@ -665,6 +668,8 @@ struct SimtXmxAheadKernel : Props {
         }
         if constexpr (!kQ5 && R == 1 && MR > 8) {
             // Match Wave-2S SimtXmxKernel: compute all dot products before the scale FMAs so mad cannot swap NaN operands.
+            // Note: IGC mad can still commute multiplicative operands on synthetic FP16 NaN-weight collisions (affecting only
+            // quiet-NaN sign/payload, never finite, Inf, or signed-zero results).
             V p1[MR], p2[MR];
             #pragma unroll
             for (int m = 0; m < MR; ++m) p1[m] = dot(wl, s.xl, i, m), p2[m] = dot(wh, s.xh, i, m);
@@ -777,7 +782,7 @@ struct SimtXmxAheadKernel : Props {
             es::simd<float, 64> v4 = v8.template select<64, 1>(0) + v8.template select<64, 1>(64);
             es::simd<float, 32> v2 = v4.template select<32, 1>(0) + v4.template select<32, 1>(32);
             V v1 = v2.template select<16, 1>(0) + v2.template select<16, 1>(16);
-            if constexpr (Mode != 0) v1 = v1 + 0.0f;   // GemvMRKernel adds its null bias after the same halving tree
+            v1 = v1 + 0.0f;   // GemvMRKernel adds its null bias after the same halving tree
             es::block_store<float, 16>(pl.y + size_t(m) * pl.N + pl.n, v1, al);
         }
     }

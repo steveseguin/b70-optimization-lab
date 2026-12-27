@@ -825,7 +825,7 @@ static_assert(kThreadSlm == 2048);
 inline constexpr float kQ15 = 32512.0f;                        // 127 * 256
 inline constexpr float kMagic = 12582912.0f;                   // 1.5 * 2^23: the low 16 bits of x + kMagic are the integer next to x
 inline constexpr float kTiny = 1e-30f;                         // kQ15 / kTiny is finite
-inline constexpr float kNone = -1.0e38f;
+inline constexpr float kNone = std::numeric_limits<float>::lowest();
 inline constexpr uint16_t kNotFinite = 0x7c00;                 // the magnitude of an FP16 value from here on is Inf or NaN
 
 // high * 256 + low of 32 values that had kMagic added.
