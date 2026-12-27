@@ -1,0 +1,972 @@
+{
+  "wave": "2AE",
+  "title": "Wave-2AE ExactTeam Track A Q6_K K>8192 cache hint + Q5_K Q5_V3 switch (0-ULP prefill win, P4096 +1.83% tok/s vs V3=0) + Track B WindowBypassPolicy & StepKCalib (opt-in, default 0)",
+  "models": "models: opus=w2ae-exactteam-q6xhint+graph-wiring kimi=k3.2-flash(stepk+pl-bypass-cpu+receipts) astra=high-audit(2AE) carbon=scout(2AE)+audit(2AE)",
+  "models_stamp": "models: opus=w2ae-exactteam-q6xhint+graph-wiring kimi=k3.2-flash(stepk+pl-bypass-cpu+receipts) astra=high-audit(2AE) carbon=scout(2AE)+audit(2AE)",
+  "playbook": "playbook: no-change(created in dedicated post-2AE docs commit)",
+  "playbook_stamp": "playbook: no-change(created in dedicated post-2AE docs commit)",
+  "date": "2026-12-27",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 card 0 (BMG-G31, PCI 0000:43:00.0)",
+  "model": "Muse Glimmer 1.5 30B",
+  "target_weights": "UD-Q5_K_XL (Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf)",
+  "draft_weights": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M (dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf)",
+  "base_head": "6c1f03b61e",
+  "base_head_full": "6c1f03b61e51bc3ab6f8572f1f9851dbbe001188",
+  "base_head_label": "Wave-2AD",
+  "base_head_subject": "muse-1x: Wave-2AD ExactTeam V3 (Q6_K/Q8_0_P wins, Q5_K gate_up +1.65% queued for 2AE) + killed FA2-KSLM + 2AE OOD scout",
+  "working_tree_head_at_receipt_time": "6c1f03b61e51bc3ab6f8572f1f9851dbbe001188 (identical to base HEAD; Wave-2AE uncommitted)",
+  "binaries": {
+    "path_arcane": "arcane/build/b70_engine",
+    "path_local_bin": "/home/steve/.local/bin/b70_engine",
+    "sha256": "bd634b41a1418e0c349923ac2e8c012ecb7ce004f719c5c89023e59fab3d132b",
+    "baseline_wave2ad_sha256": "c11f9b2644e49d955335e99734092fb6df7fcaf5d9e8964f0f0c229de0a436f3",
+    "size_bytes": 269874320,
+    "size_human": "258M",
+    "dual_installed": true,
+    "both_paths_sha256_verified_identical": true,
+    "build_rc": 0,
+    "build_seconds": 1281,
+    "build_command": "B70_REUSE_OBJ=1 bash arcane/scripts/build.sh",
+    "build_log": "/tmp/w2ae_build.log",
+    "build_log_tail": "Built unified Arcane (/tmp/b70-engine-build/b70_engine) successfully.",
+    "xe_lpg_syn": "XE_LPG_SYN_OK (/tmp/w2ae_lpg_syn.log)"
+  },
+  "zeinfo": {
+    "source": "/tmp/wave2ae_zeinfo_diff.json",
+    "command": "python3 -B arcane/tests/arcane_zeinfo.py --baseline arcane/build/b70_engine /tmp/b70-engine-build/b70_engine",
+    "sha256": "bd634b41a1418e0c349923ac2e8c012ecb7ce004f719c5c89023e59fab3d132b",
+    "baseline_sha256": "c11f9b2644e49d955335e99734092fb6df7fcaf5d9e8964f0f0c229de0a436f3",
+    "images": 64,
+    "kernels": 6020,
+    "kernels_delta_vs_wave2ad_6018": 2,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 17,
+    "private_delta": 0,
+    "thread_buffer_kernels": 42,
+    "thread_buffer_delta": 0,
+    "new_or_changed": [],
+    "summary": "kernels=6020 [+2], spills=19 [+0], private=17 [+0], tb=42 [+0], new_or_changed == []"
+  },
+  "scope": {
+    "strictly_wave_files_total": 8,
+    "code_test_files_count": 5,
+    "code_test_files_modified_tracked": 4,
+    "code_test_files_new_untracked": 1,
+    "receipt_files_count": 3,
+    "git_diff_stat": "4 files changed, 576 insertions(+), 14 deletions(-)",
+    "git_diff_numstat": {
+      "arcane/src/models/muse_glimmer_dflash_host.hpp": {
+        "added": 395,
+        "deleted": 0
+      },
+      "arcane/src/models/muse_glimmer_exact_team.hpp": {
+        "added": 28,
+        "deleted": 6
+      },
+      "arcane/src/models/muse_glimmer_graph.hpp": {
+        "added": 137,
+        "deleted": 3
+      },
+      "arcane/tests/test_muse_2l_exact_prefill_gpu.cpp": {
+        "added": 16,
+        "deleted": 5
+      },
+      "arcane/tests/test_muse_2ae_policy_bypass_cpu.cpp": {
+        "untracked_lines": 700
+      }
+    },
+    "note_on_git_diff_stat": "git diff --stat covers only the 4 tracked modified files; the 5th code/test file (test_muse_2ae_policy_bypass_cpu.cpp) is new/untracked, plus the 3 receipt files, giving strictly 8 wave files total.",
+    "wave_files": [
+      "muse_glimmer_dflash_host.hpp (arcane/src/models/muse_glimmer_dflash_host.hpp)",
+      "muse_glimmer_exact_team.hpp (arcane/src/models/muse_glimmer_exact_team.hpp)",
+      "muse_glimmer_graph.hpp (arcane/src/models/muse_glimmer_graph.hpp)",
+      "test_muse_2l_exact_prefill_gpu.cpp (arcane/tests/test_muse_2l_exact_prefill_gpu.cpp)",
+      "test_muse_2ae_policy_bypass_cpu.cpp (arcane/tests/test_muse_2ae_policy_bypass_cpu.cpp)",
+      "results/muse-glimmer-1x-wave2ae.json",
+      "results/muse-glimmer-1x-wave2ae.md",
+      "CURRENT.md"
+    ]
+  },
+  "track_a_exact_team": {
+    "q5_k_switch": "team_q5_v3() reads B70_MUSE_EXACT_TEAM_Q5_V3 (default 1). Precedence: B70_MUSE_EXACT_TEAM_V2=0 > B70_MUSE_EXACT_TEAM_V3=0 > B70_MUSE_EXACT_TEAM_Q5_V3=0. Q5_V3=0 puts Q5_K alone back on V2 while keeping V3 for Q6_K and Q8_0_P.",
+    "q6_k_cache_hint": "In MT2 fallback dispatch, Q6_K uses XHint::cached for K > 8192 and XHint::none for K <= 8192 (adds the 2 Q6_K no-hint kernels, 20 -> 22 in test_muse_2l). q6_v3_mt4 selection unchanged. 0-ULP DPAS/FMA order unchanged (only load cache hint changes).",
+    "wave2af_recommendation": "Flip team_q5_v3() default to 0 (B70_MUSE_EXACT_TEAM_Q5_V3 default 0) for Wave-2AF (+1.2% instant prefill win: vs current Q5_V3=1 default on P4096, 5167.05 -> 5106.26 ms, -60.79 ms, 792.72 -> 802.15 tok/s, +1.19% tok/s; vs v3_0 P4096, -93.62 ms / +1.83% tok/s)."
+  },
+  "track_b_policies": {
+    "window_bypass_policy": {
+      "switch": "B70_MUSE_PL_BYPASS",
+      "default": "0 (opt-in; =1 enables)",
+      "thresholds": {
+        "B70_MUSE_PL_BYPASS_ENTER": "default 8, clamped 3-32",
+        "B70_MUSE_PL_BYPASS_STAY": "default 3, clamped 1-16, enforced stay_len <= enter_len"
+      },
+      "description": "Window-aware prompt-lookup bypass strictly older than DFlash-2's 2048-token ring (3-gram hash chain, lazy allocation only when enabled, ENTER=8/STAY=3 hysteresis, skips drafter propose and uses forward()+capture()+commit(keep+1) target verification).",
+      "live_lossless_result": {
+        "case_bypass0": "df2_ll_bypass0",
+        "case_bypass1": "df2_ll_bypass1",
+        "config": "--mode lossless --kv f16 --spec 15, B70_MUSE_DDTREE=1",
+        "prompt_tokens": 3966,
+        "bit_identical_0_ulp": true,
+        "sha256": "9291a16f7cf87be03537ff20b3ef72f43e922b37339aeabc32235dfe7b9ce5e2",
+        "sha12": "9291a16f7cf8",
+        "decode_tok_s": [
+          93.642,
+          93.868
+        ],
+        "decode_tok_s_rounded": "93.64 -> 93.87 tok/s",
+        "decode_ms": [
+          2648.38,
+          2642.0
+        ],
+        "prefill_ms": [
+          5078.55,
+          5080.22
+        ],
+        "bypass_stat": "bypass=13/191/183",
+        "bypass_interpretation": "13 bypass steps / 191 guessed tokens / 183 kept (95.8% accept); 13/20 DFlash outer steps skipped the drafter (steps=20 guessed=288 kept=228, tree_steps=7, tree_branch_hits=4)."
+      }
+    },
+    "stepk_calib": {
+      "switch": "B70_MUSE_STEPK_CALIB",
+      "default": "0 (opt-in; =1 enables) — KEEP 0 DEFAULT",
+      "mechanism": "15x9 conditional p_acc table updated to conditional survival rates with survival-product score_k(k,b)=sum(surv_1..surv_k)/cost_ms[k], hardware cost model in tile bands (1..7 vs 8..15) with smoothed propagation to unmeasured buckets, unmeasured-gear exploration, strict >1.015x hysteresis only when cur_k in candidate gears, candidate gears {3,7,15}.",
+      "live_stepk_ms_k3_k7_k15": [
+        46.47,
+        46.38,
+        46.9
+      ],
+      "live_stepk_ms_verbatim": "46.47 / 46.38 / 46.90 ms",
+      "cost_finding": "+1.3% cost for 5x proposals on DRAM-bound UD-Q5_K_XL (K=15 costs nearly the same as K=7 because decode draft GEMMs are DRAM-bandwidth-bound), confirming K=15 dominates fixed gears.",
+      "balanced_abba_tok_s": {
+        "code": {
+          "stepk0": 97.881,
+          "stepk1": 84.555,
+          "rounded": "97.9 vs 84.6",
+          "stepk1_gears": "1,56,1 (stuck at K=7)"
+        },
+        "math": {
+          "stepk0": 185.713,
+          "stepk1": 172.799,
+          "rounded": "185.7 vs 172.8",
+          "stepk1_gears": "1,12,64"
+        },
+        "prose": {
+          "stepk0": 59.805,
+          "stepk1": 62.155,
+          "rounded": "59.8 vs 62.2",
+          "stepk1_gears": "1,0,72"
+        }
+      },
+      "speed_abba_tok_s": {
+        "code": {
+          "stepk0": 94.58,
+          "stepk1": 85.899
+        },
+        "math": {
+          "stepk0": 172.881,
+          "stepk1": 173.062
+        },
+        "prose": {
+          "stepk0": 61.862,
+          "stepk1": 61.914
+        }
+      },
+      "decision": "Keep STEPK_CALIB=0 default (opt-in only); K=15 dominates fixed-gear Speed probe: math 68.334 (K=3) / 114.438 (K=7) / 178.936 (K=15) tok/s."
+    }
+  },
+  "live": {
+    "source": "/tmp/wave2ae_live.json",
+    "log": "/tmp/w2ae_live.log",
+    "runner": "/tmp/w2ae_live_runner.py",
+    "case_stderr_logs": "/tmp/wave2ae_live_logs/",
+    "verdict": "WAVE2AE_LIVE_ALL_PASS",
+    "all_pass": true,
+    "failures": [],
+    "total_new_gpu_faults": 0,
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "DMESG_NEW_FAULTS": 0,
+    "XE_LPG_SYN_OK": true,
+    "plain_ll_golden_shas_exact": "5/5",
+    "plain_ll_config": "--mode lossless --kv f16 (Plain LL, no draft), ABBA arm order V3=0 -> V3=1(Q5_V3=1) -> V3=1(Q5_V3=0) -> V3=1(Q5_V3=1) -> V3=0",
+    "plain_ll_golden_sha12": {
+      "code": "dfddca5525e4",
+      "math": "6b8fa94bc693",
+      "prose": "2876ef1b54c0",
+      "P2048_prose": "72bbf20b2ce6",
+      "P4096_prose": "e3e04cea2f5e"
+    },
+    "plain_ll_abba": {
+      "P2048_prose": {
+        "summary_means": {
+          "v3_0": {
+            "prefill_ms": 2602.7,
+            "prefill_tok_s": 786.88,
+            "buckets": {
+              "gate_up": 144.173,
+              "down": 93.795,
+              "qkv_gate": 43.38,
+              "wo": 18.149,
+              "attention": 8.552
+            }
+          },
+          "v3_1_q5_1": {
+            "prefill_ms": 2556.64,
+            "prefill_tok_s": 801.15,
+            "buckets": {
+              "gate_up": 145.729,
+              "down": 93.238,
+              "qkv_gate": 41.399,
+              "wo": 16.635,
+              "attention": 7.954
+            }
+          },
+          "v3_1_q5_0": {
+            "prefill_ms": 2551.36,
+            "prefill_tok_s": 802.71,
+            "buckets": {
+              "gate_up": 144.675,
+              "down": 92.074,
+              "qkv_gate": 40.261,
+              "wo": 16.122,
+              "attention": 8.632
+            }
+          }
+        },
+        "v3_1_q5_1_vs_v3_0": {
+          "prefill_ms_from_to": [
+            2602.7,
+            2556.64
+          ],
+          "delta_ms": -46.06,
+          "delta_ms_pct": -1.77,
+          "prefill_tok_s_from_to": [
+            786.88,
+            801.15
+          ],
+          "delta_tok_s_pct": 1.813
+        },
+        "v3_1_q5_0_vs_v3_1_q5_1": {
+          "prefill_ms_from_to": [
+            2556.64,
+            2551.36
+          ],
+          "delta_ms": -5.28,
+          "delta_ms_pct": -0.207,
+          "prefill_tok_s_from_to": [
+            801.15,
+            802.71
+          ],
+          "delta_tok_s_pct": 0.195
+        },
+        "v3_1_q5_0_vs_v3_0": {
+          "prefill_ms_from_to": [
+            2602.7,
+            2551.36
+          ],
+          "delta_ms": -51.34,
+          "delta_ms_pct": -1.973,
+          "prefill_tok_s_from_to": [
+            786.88,
+            802.71
+          ],
+          "delta_tok_s_pct": 2.012
+        },
+        "bucket_deltas_v3_1_q5_1_vs_v3_0": {
+          "gate_up": {
+            "from_ms": 144.173,
+            "to_ms": 145.729,
+            "delta_ms": 1.556,
+            "delta_pct_ms": 1.079
+          },
+          "down": {
+            "from_ms": 93.795,
+            "to_ms": 93.238,
+            "delta_ms": -0.557,
+            "delta_pct_ms": -0.594
+          },
+          "qkv_gate": {
+            "from_ms": 43.38,
+            "to_ms": 41.399,
+            "delta_ms": -1.981,
+            "delta_pct_ms": -4.567
+          },
+          "wo": {
+            "from_ms": 18.149,
+            "to_ms": 16.635,
+            "delta_ms": -1.514,
+            "delta_pct_ms": -8.342
+          },
+          "attention": {
+            "from_ms": 8.552,
+            "to_ms": 7.954,
+            "delta_ms": -0.598,
+            "delta_pct_ms": -6.993
+          }
+        },
+        "bucket_deltas_v3_1_q5_0_vs_v3_1_q5_1": {
+          "gate_up": {
+            "from_ms": 145.729,
+            "to_ms": 144.675,
+            "delta_ms": -1.054,
+            "delta_pct_ms": -0.723
+          },
+          "down": {
+            "from_ms": 93.238,
+            "to_ms": 92.074,
+            "delta_ms": -1.164,
+            "delta_pct_ms": -1.248
+          },
+          "qkv_gate": {
+            "from_ms": 41.399,
+            "to_ms": 40.261,
+            "delta_ms": -1.138,
+            "delta_pct_ms": -2.749
+          },
+          "wo": {
+            "from_ms": 16.635,
+            "to_ms": 16.122,
+            "delta_ms": -0.513,
+            "delta_pct_ms": -3.084
+          },
+          "attention": {
+            "from_ms": 7.954,
+            "to_ms": 8.632,
+            "delta_ms": 0.678,
+            "delta_pct_ms": 8.524
+          }
+        },
+        "bucket_deltas_v3_1_q5_0_vs_v3_0": {
+          "gate_up": {
+            "from_ms": 144.173,
+            "to_ms": 144.675,
+            "delta_ms": 0.502,
+            "delta_pct_ms": 0.348
+          },
+          "down": {
+            "from_ms": 93.795,
+            "to_ms": 92.074,
+            "delta_ms": -1.721,
+            "delta_pct_ms": -1.835
+          },
+          "qkv_gate": {
+            "from_ms": 43.38,
+            "to_ms": 40.261,
+            "delta_ms": -3.119,
+            "delta_pct_ms": -7.19
+          },
+          "wo": {
+            "from_ms": 18.149,
+            "to_ms": 16.122,
+            "delta_ms": -2.027,
+            "delta_pct_ms": -11.169
+          },
+          "attention": {
+            "from_ms": 8.552,
+            "to_ms": 8.632,
+            "delta_ms": 0.08,
+            "delta_pct_ms": 0.935
+          }
+        },
+        "individual_arms_prefill_ms": {
+          "plain_ll_v3_0_a": 2593.97,
+          "plain_ll_v3_1_q5_1_a": 2528.1,
+          "plain_ll_v3_1_q5_0": 2551.36,
+          "plain_ll_v3_1_q5_1_b": 2585.17,
+          "plain_ll_v3_0_b": 2611.44
+        },
+        "sha12": {
+          "plain_ll_v3_0_a": "72bbf20b2ce6",
+          "plain_ll_v3_1_q5_1_a": "72bbf20b2ce6",
+          "plain_ll_v3_1_q5_0": "72bbf20b2ce6",
+          "plain_ll_v3_1_q5_1_b": "72bbf20b2ce6",
+          "plain_ll_v3_0_b": "72bbf20b2ce6"
+        }
+      },
+      "P4096_prose": {
+        "summary_means": {
+          "v3_0": {
+            "prefill_ms": 5199.88,
+            "prefill_tok_s": 787.74,
+            "buckets": {
+              "gate_up": 144.716,
+              "down": 94.355,
+              "qkv_gate": 43.719,
+              "wo": 18.248,
+              "attention": 12.043
+            }
+          },
+          "v3_1_q5_1": {
+            "prefill_ms": 5167.05,
+            "prefill_tok_s": 792.72,
+            "buckets": {
+              "gate_up": 146.273,
+              "down": 93.874,
+              "qkv_gate": 41.62,
+              "wo": 16.723,
+              "attention": 12.563
+            }
+          },
+          "v3_1_q5_0": {
+            "prefill_ms": 5106.26,
+            "prefill_tok_s": 802.15,
+            "buckets": {
+              "gate_up": 145.57,
+              "down": 92.785,
+              "qkv_gate": 40.486,
+              "wo": 16.254,
+              "attention": 12.229
+            }
+          }
+        },
+        "v3_1_q5_1_vs_v3_0": {
+          "prefill_ms_from_to": [
+            5199.88,
+            5167.05
+          ],
+          "delta_ms": -32.83,
+          "delta_ms_pct": -0.631,
+          "prefill_tok_s_from_to": [
+            787.74,
+            792.72
+          ],
+          "delta_tok_s_pct": 0.632
+        },
+        "v3_1_q5_0_vs_v3_1_q5_1": {
+          "prefill_ms_from_to": [
+            5167.05,
+            5106.26
+          ],
+          "delta_ms": -60.79,
+          "delta_ms_pct": -1.176,
+          "prefill_tok_s_from_to": [
+            792.72,
+            802.15
+          ],
+          "delta_tok_s_pct": 1.19
+        },
+        "v3_1_q5_0_vs_v3_0": {
+          "prefill_ms_from_to": [
+            5199.88,
+            5106.26
+          ],
+          "delta_ms": -93.62,
+          "delta_ms_pct": -1.8,
+          "prefill_tok_s_from_to": [
+            787.74,
+            802.15
+          ],
+          "delta_tok_s_pct": 1.829
+        },
+        "bucket_deltas_v3_1_q5_1_vs_v3_0": {
+          "gate_up": {
+            "from_ms": 144.716,
+            "to_ms": 146.273,
+            "delta_ms": 1.557,
+            "delta_pct_ms": 1.076
+          },
+          "down": {
+            "from_ms": 94.355,
+            "to_ms": 93.874,
+            "delta_ms": -0.481,
+            "delta_pct_ms": -0.51
+          },
+          "qkv_gate": {
+            "from_ms": 43.719,
+            "to_ms": 41.62,
+            "delta_ms": -2.099,
+            "delta_pct_ms": -4.801
+          },
+          "wo": {
+            "from_ms": 18.248,
+            "to_ms": 16.723,
+            "delta_ms": -1.525,
+            "delta_pct_ms": -8.357
+          },
+          "attention": {
+            "from_ms": 12.043,
+            "to_ms": 12.563,
+            "delta_ms": 0.52,
+            "delta_pct_ms": 4.318
+          }
+        },
+        "bucket_deltas_v3_1_q5_0_vs_v3_1_q5_1": {
+          "gate_up": {
+            "from_ms": 146.273,
+            "to_ms": 145.57,
+            "delta_ms": -0.703,
+            "delta_pct_ms": -0.481
+          },
+          "down": {
+            "from_ms": 93.874,
+            "to_ms": 92.785,
+            "delta_ms": -1.089,
+            "delta_pct_ms": -1.16
+          },
+          "qkv_gate": {
+            "from_ms": 41.62,
+            "to_ms": 40.486,
+            "delta_ms": -1.134,
+            "delta_pct_ms": -2.725
+          },
+          "wo": {
+            "from_ms": 16.723,
+            "to_ms": 16.254,
+            "delta_ms": -0.469,
+            "delta_pct_ms": -2.805
+          },
+          "attention": {
+            "from_ms": 12.563,
+            "to_ms": 12.229,
+            "delta_ms": -0.334,
+            "delta_pct_ms": -2.659
+          }
+        },
+        "bucket_deltas_v3_1_q5_0_vs_v3_0": {
+          "gate_up": {
+            "from_ms": 144.716,
+            "to_ms": 145.57,
+            "delta_ms": 0.854,
+            "delta_pct_ms": 0.59
+          },
+          "down": {
+            "from_ms": 94.355,
+            "to_ms": 92.785,
+            "delta_ms": -1.57,
+            "delta_pct_ms": -1.664
+          },
+          "qkv_gate": {
+            "from_ms": 43.719,
+            "to_ms": 40.486,
+            "delta_ms": -3.233,
+            "delta_pct_ms": -7.395
+          },
+          "wo": {
+            "from_ms": 18.248,
+            "to_ms": 16.254,
+            "delta_ms": -1.994,
+            "delta_pct_ms": -10.927
+          },
+          "attention": {
+            "from_ms": 12.043,
+            "to_ms": 12.229,
+            "delta_ms": 0.186,
+            "delta_pct_ms": 1.544
+          }
+        },
+        "individual_arms_prefill_ms": {
+          "plain_ll_v3_0_a": 5170.52,
+          "plain_ll_v3_1_q5_1_a": 5164.49,
+          "plain_ll_v3_1_q5_0": 5106.26,
+          "plain_ll_v3_1_q5_1_b": 5169.61,
+          "plain_ll_v3_0_b": 5229.24
+        },
+        "sha12": {
+          "plain_ll_v3_0_a": "e3e04cea2f5e",
+          "plain_ll_v3_1_q5_1_a": "e3e04cea2f5e",
+          "plain_ll_v3_1_q5_0": "e3e04cea2f5e",
+          "plain_ll_v3_1_q5_1_b": "e3e04cea2f5e",
+          "plain_ll_v3_0_b": "e3e04cea2f5e"
+        }
+      }
+    },
+    "plain_ll_headline": {
+      "P4096_prose": "v3_0 5199.88 ms (787.74 tok/s) -> v3_1_q5_1 (default, Q6_K XHint fixed) 5167.05 ms (792.72 tok/s, +0.63%) -> v3_1_q5_0 (B70_MUSE_EXACT_TEAM_Q5_V3=0) 5106.26 ms (802.15 tok/s, +1.83%, -93.6 ms)",
+      "P2048_prose": "2602.70 -> 2556.64 -> 2551.36 ms (802.71 tok/s, +2.01%)"
+    },
+    "other_live_cases": {
+      "df2_spd_k3": {
+        "load_s": 8.16,
+        "jobs": {
+          "math": {
+            "prompt_tokens": 204,
+            "prefill_ms": 172.4,
+            "prefill_tok_s": 1183.295,
+            "decode_ms": 1873.16,
+            "n": 128,
+            "decode_tok_s": 68.334,
+            "sha12": "c18f31f8c367"
+          }
+        },
+        "spec_lines": [],
+        "fault_hits": []
+      },
+      "df2_spd_k7": {
+        "load_s": 8.19,
+        "jobs": {
+          "math": {
+            "prompt_tokens": 204,
+            "prefill_ms": 171.62,
+            "prefill_tok_s": 1188.673,
+            "decode_ms": 1118.51,
+            "n": 128,
+            "decode_tok_s": 114.438,
+            "sha12": "8221cb7e0f58"
+          }
+        },
+        "spec_lines": [],
+        "fault_hits": []
+      },
+      "df2_spd_k15": {
+        "load_s": 8.27,
+        "jobs": {
+          "math": {
+            "prompt_tokens": 204,
+            "prefill_ms": 173.17,
+            "prefill_tok_s": 1178.033,
+            "decode_ms": 715.34,
+            "n": 128,
+            "decode_tok_s": 178.936,
+            "sha12": "41873888adcf"
+          }
+        },
+        "spec_lines": [],
+        "fault_hits": []
+      },
+      "df2_balanced_stepk0": {
+        "load_s": 8.22,
+        "jobs": {
+          "code": {
+            "prompt_tokens": 188,
+            "prefill_ms": 170.58,
+            "prefill_tok_s": 1102.122,
+            "decode_ms": 2615.41,
+            "n": 256,
+            "decode_tok_s": 97.881,
+            "sha12": "449dd4dd1a13"
+          },
+          "math": {
+            "prompt_tokens": 204,
+            "prefill_ms": 121.67,
+            "prefill_tok_s": 1676.666,
+            "decode_ms": 1378.47,
+            "n": 256,
+            "decode_tok_s": 185.713,
+            "sha12": "6b8fa94bc693"
+          },
+          "prose": {
+            "prompt_tokens": 180,
+            "prefill_ms": 116.97,
+            "prefill_tok_s": 1538.856,
+            "decode_ms": 4280.6,
+            "n": 256,
+            "decode_tok_s": 59.805,
+            "sha12": "8f11167316bf"
+          }
+        },
+        "spec_lines": [],
+        "fault_hits": []
+      },
+      "df2_balanced_stepk1": {
+        "load_s": 8.2,
+        "jobs": {
+          "code": {
+            "prompt_tokens": 188,
+            "prefill_ms": 170.96,
+            "prefill_tok_s": 1099.672,
+            "decode_ms": 3027.61,
+            "n": 256,
+            "decode_tok_s": 84.555,
+            "sha12": "a6320f4f6c59"
+          },
+          "math": {
+            "prompt_tokens": 204,
+            "prefill_ms": 120.35,
+            "prefill_tok_s": 1695.056,
+            "decode_ms": 1481.49,
+            "n": 256,
+            "decode_tok_s": 172.799,
+            "sha12": "54491a8c5568"
+          },
+          "prose": {
+            "prompt_tokens": 180,
+            "prefill_ms": 117.17,
+            "prefill_tok_s": 1536.229,
+            "decode_ms": 4118.73,
+            "n": 256,
+            "decode_tok_s": 62.155,
+            "sha12": "727d4f787079"
+          }
+        },
+        "spec_lines": [
+          "[Muse] DFlash-2 steps=60 guessed=420 kept=195 prefix=54,46,29,19,15,12,12,1,1,1,1,1,1,1,1 tree_steps=60 tree_branch_hits=8 wide_clipped_steps=0 stepk_sw=2 stepk_gears=1,56,1 stepk_ms=46.47,46.38,46.90",
+          "[Muse] DFlash-2 steps=29 guessed=423 kept=226 prefix=29,26,22,17,15,15,15,13,13,12,11,11,10,9,8 tree_steps=29 tree_branch_hits=7 wide_clipped_steps=0 stepk_sw=1 stepk_gears=1,0,27 stepk_ms=46.39,46.38,47.07",
+          "[Muse] DFlash-2 steps=81 guessed=1059 kept=174 prefix=64,46,25,16,8,3,2,2,2,1,1,1,1,1,1 tree_steps=80 tree_branch_hits=30 wide_clipped_steps=0 stepk_sw=2 stepk_gears=1,12,64 stepk_ms=46.35,46.39,47.12"
+        ],
+        "fault_hits": []
+      },
+      "df2_speed_stepk0": {
+        "load_s": 8.21,
+        "jobs": {
+          "code": {
+            "prompt_tokens": 188,
+            "prefill_ms": 169.27,
+            "prefill_tok_s": 1110.652,
+            "decode_ms": 2706.71,
+            "n": 256,
+            "decode_tok_s": 94.58,
+            "sha12": "4eba0d386d7c"
+          },
+          "math": {
+            "prompt_tokens": 204,
+            "prefill_ms": 120.25,
+            "prefill_tok_s": 1696.466,
+            "decode_ms": 1480.79,
+            "n": 256,
+            "decode_tok_s": 172.881,
+            "sha12": "6b8fa94bc693"
+          },
+          "prose": {
+            "prompt_tokens": 180,
+            "prefill_ms": 116.57,
+            "prefill_tok_s": 1544.137,
+            "decode_ms": 4138.25,
+            "n": 256,
+            "decode_tok_s": 61.862,
+            "sha12": "9e90791bb033"
+          }
+        },
+        "spec_lines": [],
+        "fault_hits": []
+      },
+      "df2_speed_stepk1": {
+        "load_s": 8.1,
+        "jobs": {
+          "code": {
+            "prompt_tokens": 188,
+            "prefill_ms": 170.61,
+            "prefill_tok_s": 1101.928,
+            "decode_ms": 2980.24,
+            "n": 256,
+            "decode_tok_s": 85.899,
+            "sha12": "73b19c468269"
+          },
+          "math": {
+            "prompt_tokens": 204,
+            "prefill_ms": 120.06,
+            "prefill_tok_s": 1699.15,
+            "decode_ms": 1479.24,
+            "n": 256,
+            "decode_tok_s": 173.062,
+            "sha12": "137ea453dd44"
+          },
+          "prose": {
+            "prompt_tokens": 180,
+            "prefill_ms": 116.5,
+            "prefill_tok_s": 1545.064,
+            "decode_ms": 4134.77,
+            "n": 256,
+            "decode_tok_s": 61.914,
+            "sha12": "2f1b7954ba17"
+          }
+        },
+        "spec_lines": [
+          "[Muse] DFlash-2 steps=59 guessed=413 kept=196 prefix=53,45,33,19,18,10,10,1,1,1,1,1,1,1,1 tree_steps=59 tree_branch_hits=10 wide_clipped_steps=0 stepk_sw=2 stepk_gears=1,55,1 stepk_ms=46.52,46.40,46.97",
+          "[Muse] DFlash-2 steps=29 guessed=424 kept=226 prefix=29,26,23,18,17,17,17,12,11,10,10,10,9,9,8 tree_steps=29 tree_branch_hits=6 wide_clipped_steps=0 stepk_sw=1 stepk_gears=1,0,28 stepk_ms=46.46,46.40,47.08",
+          "[Muse] DFlash-2 steps=81 guessed=1138 kept=174 prefix=66,43,25,13,9,5,3,2,2,1,1,1,1,1,1 tree_steps=81 tree_branch_hits=23 wide_clipped_steps=0 stepk_sw=1 stepk_gears=1,0,72 stepk_ms=46.42,46.40,47.09"
+        ],
+        "fault_hits": []
+      },
+      "df2_ll_bypass0": {
+        "load_s": 8.15,
+        "jobs": {
+          "copy": {
+            "prompt_tokens": 3966,
+            "prefill_ms": 5078.55,
+            "prefill_tok_s": 780.932,
+            "decode_ms": 2648.38,
+            "n": 248,
+            "decode_tok_s": 93.642,
+            "sha12": "9291a16f7cf8"
+          }
+        },
+        "spec_lines": [],
+        "fault_hits": []
+      },
+      "df2_ll_bypass1": {
+        "load_s": 8.11,
+        "jobs": {
+          "copy": {
+            "prompt_tokens": 3966,
+            "prefill_ms": 5080.22,
+            "prefill_tok_s": 780.675,
+            "decode_ms": 2642.0,
+            "n": 248,
+            "decode_tok_s": 93.868,
+            "sha12": "9291a16f7cf8"
+          }
+        },
+        "spec_lines": [
+          "[Muse] DFlash-2 steps=20 guessed=288 kept=228 prefix=19,19,18,17,15,14,14,14,14,14,14,14,14,14,14 tree_steps=7 tree_branch_hits=4 wide_clipped_steps=0 bypass=13/191/183"
+        ],
+        "fault_hits": []
+      },
+      "df2_ll_s15": {
+        "load_s": 8.22,
+        "jobs": {
+          "math_g128": {
+            "prompt_tokens": 204,
+            "prefill_ms": 335.4,
+            "prefill_tok_s": 608.229,
+            "decode_ms": 1476.84,
+            "n": 128,
+            "decode_tok_s": 86.672,
+            "sha12": "41873888adcf"
+          }
+        },
+        "spec_lines": [],
+        "fault_hits": []
+      },
+      "q8_p32k": {
+        "load_s": 8.44,
+        "jobs": {
+          "P32768": {
+            "prompt_tokens": 32768,
+            "prefill_ms": 18508.6,
+            "prefill_tok_s": 1770.42,
+            "decode_ms": 151.12,
+            "n": 4,
+            "decode_tok_s": 26.469,
+            "sha12": "495989c4e978"
+          }
+        },
+        "spec_lines": [],
+        "fault_hits": []
+      }
+    },
+    "safety": {
+      "O_mode_sequence": "0/1/0/2/0",
+      "O_mode_shas": [
+        "14e42e803951",
+        "14e42e803951",
+        "14e42e803951",
+        "14e42e803951",
+        "14e42e803951"
+      ],
+      "all_O_mode_exact": true,
+      "code64": "874876ba89b7",
+      "cli_391": true,
+      "cli_rc": 0,
+      "fault_hits": []
+    },
+    "load_s_range": [
+      7.04,
+      8.44
+    ]
+  },
+  "audits": {
+    "dual_audits_summary": "Astra 6.3 high (0 P0, 1 P1, 6 P2) + Carbon Pro 5298ca5c (PASS_WITH_FIXES, 0 P0, 2 P1, 7 P2); ALL P1 + clean P2 fixes folded",
+    "carbon_pro": {
+      "id": "5298ca5c",
+      "conversation_id": "5298ca5c-3301-48b0-bd88-cda771f6ccc8",
+      "model": "gemini-helium-tiered-xhigh (Carbon Pro)",
+      "verdict": "PASS_WITH_FIXES",
+      "p0": 0,
+      "p1": 2,
+      "p2": 7,
+      "evidence": "/home/steve/.gemini/antigravity/brain/6d3a5d8c-e332-499b-a77c-03f4813560c0/.system_generated/messages/83ff835d-c205-4c03-a16d-084471cede35.json"
+    },
+    "astra_high": {
+      "model": "gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "verdict_label_pre_fix": "FAIL (due to 1 P1; user-mandated summary 0 P0, 1 P1, 6 P2)",
+      "p0": 0,
+      "p1": 1,
+      "p2": 6,
+      "source": "/tmp/w2ae_astra_audit.log"
+    },
+    "fixes_folded": [
+      "score_k survival product: p_acc[j][b] is conditional P(accept j | accepted 0..j-1), so score_k uses running survival product surv *= clamp(p_acc[j][b],0,1), acc += surv (Carbon P1)",
+      "transactional head_/prev_ swap: build fresh h/p hash tables then swap both into place together, preventing OOB write on partial assign() throw (Astra P1)",
+      "out.count < 1 empty-hit guard: bypass falls back cleanly to ordinary drafter when continuation after match is a special/picture token (empty hit no longer costs a 1-token step)",
+      "timing validation & smoothed propagation: validate draft_ms and verify_ms independently as finite and >= 0, bound raw_total before narrowing to float, propagate smoothed cost estimates across unmeasured buckets in the same tile band",
+      "cur_in_cands hysteresis: hysteresis retains cur_k only when cur_k is in the current candidate gear set ({3,7,15} intersected with [lo,hi])",
+      "ema_rate float clamp: clamp ema_rate in float to [0,1] before int conversion in bin()",
+      "stay_len <= enter_len: clamp stay_len <= enter_len in threshold initialization",
+      "apply_spec_policy mode/DDTree/gear eligibility: resolve effective DDTree activation once for lossless LL_ADAPT vs node limits, enforce mode/spec eligibility and discrete gear bounds for calibration [lo,hi]",
+      "explicit --spec bypass cap: pass byp_max = (spec_explicit_ ? min(cap, proposals) : max depth) into find_bypass() so explicit --spec N bounds bypass proposal length"
+    ],
+    "other_folded_items": [
+      "saturating/overflow-guarded counters and EMA guards",
+      "Astra P2.6 test fixes: added immediate-special-token zero-count fallback/re-entry test, removed unfinished decoy loop (CPU policy test grew 514 -> 519 checks)"
+    ]
+  },
+  "tests": {
+    "test_muse_2ae_policy_bypass_cpu": {
+      "result": "519/519",
+      "raw_line": "test_muse_2ae_policy_bypass_cpu: all 519 checks passed",
+      "microbench": "WindowBypassPolicy 1000 probes on 64K history: hits=1000 avg=0.027 us/probe",
+      "avg_us_per_probe": 0.027,
+      "post_audit_fold": true
+    },
+    "test_muse_2o_ddtree_graft_cpu": {
+      "result": "3082/3082",
+      "raw_line": "CPU_MUSE_2O_GRAFT PASS checks=3082 failures=0",
+      "post_audit_fold": true
+    },
+    "test_muse_2l": {
+      "result": "7604/7604 x4 rollback configs",
+      "configs": [
+        {
+          "label": "default",
+          "env": "B70_MUSE_EXACT_TEAM_V3=1 default (Q5_V3=1)",
+          "checks": 7604,
+          "failures": 0,
+          "v3_parity_line": "V3 PARITY: 1152 run calls, 65076160 NaN checks, default is V3"
+        },
+        {
+          "label": "Q5_V3=0",
+          "env": "B70_MUSE_EXACT_TEAM_Q5_V3=0",
+          "checks": 7604,
+          "failures": 0,
+          "v3_parity_line": "V3 PARITY: 1152 run calls, 65076160 NaN checks, default is V3, and V2 for Q5_K (B70_MUSE_EXACT_TEAM_Q5_V3=0)"
+        },
+        {
+          "label": "V3=0",
+          "env": "B70_MUSE_EXACT_TEAM_V3=0",
+          "checks": 7604,
+          "failures": 0,
+          "v3_parity_line": "V3 PARITY: 1152 run calls, 65076160 NaN checks, default is V2 (B70_MUSE_EXACT_TEAM_V3=0)"
+        },
+        {
+          "label": "V2=0",
+          "env": "B70_MUSE_EXACT_TEAM_V2=0",
+          "checks": 7604,
+          "failures": 0,
+          "v3_parity_line": "V3 PARITY: 1152 run calls, 65076160 NaN checks, default is Wave-2L for Q5_K/Q6_K (B70_MUSE_EXACT_TEAM_V2=0)"
+        }
+      ],
+      "naN_checks_per_config": 65076160,
+      "nan_checks_formatted": "65,076,160",
+      "accepted": 321,
+      "refused_checked": 61,
+      "odd_bands_line": "ODD BANDS M=257,511,513: 111 launches (42 banded [0 banded for V2=0]), 123 matrices against goldens, up to y3, 16724736 NaN, 0 with other bits",
+      "edge3_note": "edge 3 (NaN / Inf inputs): 1608448 values, NaN in both 1608014, other NaN bits 2221 (golden 0x7fc00000 vs got 0xffc00000 on legacy reference only; strict V3/V2 0-ULP memcmp parity clean)",
+      "timing_note": "test_muse_2l 4-config GPU run executed at 00:50 before audit-fix fold (ExactTeam kernels unchanged by audit fold, which touched policy host/graph code and CPU policy tests); test binary sha256 874be73398e0e3228d491074088becfcdbf28d50bbc31b78c85d5c20d0e4ee3f",
+      "zeinfo_source": "/tmp/w2ae_2l_ze.json",
+      "zeinfo": {
+        "sha256": "874be73398e0e3228d491074088becfcdbf28d50bbc31b78c85d5c20d0e4ee3f",
+        "images": 2,
+        "kernels": 22,
+        "spills": 0,
+        "spill_kernels": [],
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      }
+    },
+    "xe_lpg_syntax": "XE_LPG_SYN_OK"
+  },
+  "verbatim_facts": [
+    "models: opus=w2ae-exactteam-q6xhint+graph-wiring kimi=k3.2-flash(stepk+pl-bypass-cpu+receipts) astra=high-audit(2AE) carbon=scout(2AE)+audit(2AE)",
+    "playbook: no-change(created in dedicated post-2AE docs commit)",
+    "Base HEAD: 6c1f03b61e (Wave-2AD)",
+    "Binary sha256: bd634b41a1418e0c349923ac2e8c012ecb7ce004f719c5c89023e59fab3d132b (258M, BUILD_RC=0, 1281s); baseline c11f9b2644e49d955335e99734092fb6df7fcaf5d9e8964f0f0c229de0a436f3",
+    "Strictly 8 wave files total (muse_glimmer_dflash_host.hpp, muse_glimmer_exact_team.hpp, muse_glimmer_graph.hpp, test_muse_2l_exact_prefill_gpu.cpp, test_muse_2ae_policy_bypass_cpu.cpp, results/muse-glimmer-1x-wave2ae.{json,md}, CURRENT.md)",
+    "Live: WAVE2AE_LIVE_ALL_PASS, TOTAL_NEW_GPU_FAULTS=0, DMESG_NEW_FAULTS=0, 5/5 Plain LL golden SHAs exact, XE_LPG_SYN_OK",
+    "P4096_prose: 5199.88 ms (787.74 tok/s) -> 5167.05 ms (792.72 tok/s, +0.63%) -> 5106.26 ms (802.15 tok/s, +1.83%, -93.6 ms); P2048_prose: 2602.70 -> 2556.64 -> 2551.36 ms (802.71 tok/s, +2.01%)",
+    "WindowBypassPolicy: bypass=13/191/183, 93.64 -> 93.87 tok/s, 9291a16f7cf8; StepKCalib stepk_ms 46.47 / 46.38 / 46.90 ms, keep STEPK_CALIB=0 default",
+    "Dual audits: Astra 0 P0 / 1 P1 / 6 P2 + Carbon 0 P0 / 2 P1 / 7 P2, all P1 + clean P2 folded",
+    "Tests: 519/519 (0.027 us/probe), 3082/3082, 7604/7604 x4 rollback configs (65,076,160 NaN checks)"
+  ]
+}

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -339,6 +340,400 @@ inline int parse_ddtree_nodes(const char* s) {
     if (nodes < 1 || nodes >= max_rows || *s) throw std::invalid_argument(error);
     return nodes;
 }
+
+// Wave-2AE Track B: pure-CPU adaptive step-K and prompt-lookup bypass policies.
+// All switches default OFF so "=0" / unset is an exact fallback.
+
+inline bool parse_stepk_calib_env(const char* v) {
+    if (!v || !*v) return false;
+    std::string s(v);
+    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s == "1" || s == "true" || s == "on" || s == "yes";
+}
+
+inline bool parse_pl_bypass_env(const char* v) {
+    if (!v || !*v) return false;
+    std::string s(v);
+    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s == "1" || s == "true" || s == "on" || s == "yes";
+}
+
+// Clamped positive integer helper (e.g. B70_MUSE_PL_ENTER / B70_MUSE_PL_STAY).
+// Unset, malformed, non-positive or overflowing input returns def_val (clamped); out-of-range positives clamp.
+inline int parse_pl_bypass_threshold(const char* v, int def_val, int min_val, int max_val) {
+    min_val = std::max(1, min_val);
+    if (max_val < min_val) max_val = min_val;
+    def_val = std::clamp(def_val, min_val, max_val);
+    if (!v || !*v || std::isspace(static_cast<unsigned char>(*v))) return def_val;
+    char* end = nullptr;
+    errno = 0;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || errno == ERANGE || n <= 0) return def_val;
+    if (n > long(max_val)) return max_val;
+    if (n < long(min_val)) return min_val;
+    return int(n);
+}
+
+// Batch 2 #1: online-calibrated step-K chooser over DraftCalib-style kMaxK x kBins acceptance table.
+struct StepKCalib {
+    static constexpr int kMaxK = 15, kBins = 9;
+    static constexpr int kGears[3] = {3, 7, 15};
+
+    float p_acc[kMaxK][kBins]{};
+    float cost_ms[kMaxK + 1]{};
+    int cost_n[kMaxK + 1]{};
+    float ema_rate = 0.45f;
+    int cur_k = 7;
+    int switches = 0;
+    int gear_steps[3]{};
+
+    static float prior_p(int j, int b) {
+        return (0.80f - 0.038f * float(j)) * (0.55f + 0.055f * float(b));
+    }
+    static float prior_cost(int k) {
+        const float kk = float(std::max(1, k));
+        return kk <= 7.f ? (2.0f + 0.22f * kk) : (3.54f + 0.32f * (kk - 7.f));
+    }
+    static int gear_index(int k) {
+        return k <= 5 ? 0 : (k <= 11 ? 1 : 2);
+    }
+
+    StepKCalib() { reset_all(); }
+
+    void reset_all() {
+        for (int j = 0; j < kMaxK; ++j)
+            for (int b = 0; b < kBins; ++b) p_acc[j][b] = prior_p(j, b);
+        for (int k = 0; k <= kMaxK; ++k) {
+            cost_ms[k] = prior_cost(k);
+            cost_n[k] = 0;
+        }
+        ema_rate = 0.45f;
+        cur_k = 7;
+        switches = 0;
+        for (int& s : gear_steps) s = 0;
+    }
+
+    // New chat/session: keep hardware cost model and learned table, forget rate mix and hysteresis state.
+    void reset_session() {
+        ema_rate = 0.45f;
+        cur_k = 7;
+        switches = 0;
+        for (int& s : gear_steps) s = 0;
+    }
+
+    int bin() const {
+        if (!std::isfinite(ema_rate)) return 0;
+        const float r = std::clamp(ema_rate, 0.f, 1.f);
+        return std::min(int(r * kBins), kBins - 1);
+    }
+
+    float score_k(int k, int b) const {
+        // p_acc[j][b] estimates conditional P(accept j | accepted 0..j-1), so expected kept length uses survival product.
+        float acc = 1.0f, surv = 1.0f;
+        for (int j = 0; j < k; ++j) {
+            surv *= std::clamp(p_acc[j][b], 0.f, 1.f);
+            acc += surv;
+        }
+        return acc / std::max(0.05f, cost_ms[k]);
+    }
+
+    int observe_and_pick(int n_draft, int keep, double draft_ms, double verify_ms, int lo, int hi,
+                         bool discrete_gears = true) {
+        lo = std::clamp(lo, 1, kMaxK);
+        hi = std::clamp(hi, 1, kMaxK);
+        if (lo > hi) lo = hi;
+
+        if (n_draft >= 1 && n_draft <= kMaxK && keep >= 0) {
+            const int b = bin();
+            const int m = std::min(keep, n_draft);
+            constexpr float alpha_p = 0.15f;
+            for (int j = 0; j < m; ++j) p_acc[j][b] += alpha_p * (1.0f - p_acc[j][b]);
+            if (keep < n_draft) p_acc[keep][b] += alpha_p * (0.0f - p_acc[keep][b]);
+
+            const float rate = std::clamp(float(keep) / float(n_draft), 0.f, 1.f);
+            ema_rate += 0.1f * (rate - ema_rate);
+            ema_rate = std::clamp(ema_rate, 0.f, 1.f);
+
+            if (std::isfinite(draft_ms) && std::isfinite(verify_ms) && draft_ms >= 0.0 && verify_ms >= 0.0) {
+                const double raw_total = draft_ms + verify_ms;
+                if (std::isfinite(raw_total) && raw_total > 0.05) {
+                    const float total = float(std::min(raw_total, 1.0e6));
+                    float& c = cost_ms[n_draft];
+                    int& cn = cost_n[n_draft];
+                    if (cn == 0) c = total;
+                    else if (cn < 3) c = (c * float(cn) + total) / float(cn + 1);
+                    else c = 0.8f * c + 0.2f * total;
+                    if (cn < std::numeric_limits<int>::max()) ++cn;
+
+                    // Same hardware tile band (1..7 vs 8..15): propagate smoothed cost to unmeasured buckets.
+                    // cost_n stays 0 so exploration still measures them directly.
+                    const int band_lo = n_draft <= 7 ? 1 : 8;
+                    const int band_hi = n_draft <= 7 ? 7 : kMaxK;
+                    for (int k = band_lo; k <= band_hi; ++k) {
+                        if (k != n_draft && cost_n[k] == 0)
+                            cost_ms[k] = std::min(1.0e6f, c * (prior_cost(k) / prior_cost(n_draft)));
+                    }
+                }
+            }
+        }
+
+        int cands[kMaxK];
+        int n_cand = 0;
+        if (discrete_gears) {
+            for (int g : kGears)
+                if (g >= lo && g <= hi) cands[n_cand++] = g;
+        }
+        if (n_cand == 0) {
+            for (int k = lo; k <= hi; ++k) cands[n_cand++] = k;
+        }
+
+        const int b = bin();
+        int chosen = cands[0];
+        bool best_set = false;
+        bool cur_in_cands = false;
+        int unmeasured[kMaxK];
+        int n_unm = 0;
+        for (int i = 0; i < n_cand; ++i) {
+            const int k = cands[i];
+            if (k == cur_k) cur_in_cands = true;
+            if (cost_n[k] == 0) unmeasured[n_unm++] = k;
+            if (!best_set || score_k(k, b) > score_k(chosen, b)) {
+                chosen = k;
+                best_set = true;
+            }
+        }
+
+        if (n_unm > 0) {
+            // Exploration: measure an unmeasured allowed gear (prefer its prior score) before settling.
+            chosen = unmeasured[0];
+            for (int i = 1; i < n_unm; ++i)
+                if (score_k(unmeasured[i], b) > score_k(chosen, b)) chosen = unmeasured[i];
+        } else if (cur_in_cands) {
+            // Hysteresis: only switch away from an allowed current gear on a >1.5% score win.
+            if (!(score_k(chosen, b) > score_k(cur_k, b) * 1.015f)) chosen = cur_k;
+        }
+
+        if (chosen != cur_k && switches < std::numeric_limits<int>::max()) ++switches;
+        int& gs = gear_steps[gear_index(chosen)];
+        if (gs < std::numeric_limits<int>::max()) ++gs;
+        cur_k = chosen;
+        return chosen;
+    }
+};
+
+struct WindowBypassHit {
+    int src_pos = -1;
+    int match_len = 0;
+    int count = 0;
+    int32_t tokens[15]{};
+};
+
+// Batch 1 #2: window-aware hysteresis prompt-lookup bypass strictly older than DFlash-2's 2048-token ring.
+struct WindowBypassPolicy {
+    static constexpr int kDefaultEnter = 8, kDefaultStay = 3, kMaxBypass = 15, kRingWindow = 2048,
+                         kMaxHist = 131072, kSpecialLo = 200000, kSpecialHi = 200032;
+    static constexpr int kHashSize = 1 << 18;
+    static constexpr int kSlideChunk = kMaxHist / 4;
+    static constexpr int kMaxMatchCap = 256;
+
+    int enter_len = kDefaultEnter, stay_len = kDefaultStay, ring_window = kRingWindow, max_probe = 16;
+    int bypass_steps = 0, bypass_guessed = 0, bypass_kept = 0;
+    bool in_bypass_ = false;
+
+    // Storage allocated lazily on first record()/rebuild(); zero heap allocation when disabled.
+    std::vector<int32_t> hist_;
+    int base_pos_ = 0;
+    std::vector<int32_t> head_;
+    std::vector<int32_t> prev_;
+
+    void init() {
+        if (head_.size() != size_t(kHashSize) || prev_.size() != size_t(kMaxHist)) {
+            // Allocate both tables transactionally so a partial throw cannot leave head_ populated and prev_ empty.
+            std::vector<int32_t> h(size_t(kHashSize), -1);
+            std::vector<int32_t> p(size_t(kMaxHist), -1);
+            head_.swap(h);
+            prev_.swap(p);
+        } else {
+            std::fill(head_.begin(), head_.end(), -1);
+            std::fill(prev_.begin(), prev_.end(), -1);
+        }
+    }
+
+    void reset() {
+        hist_.clear();
+        base_pos_ = 0;
+        if (!head_.empty()) std::fill(head_.begin(), head_.end(), -1);
+        if (!prev_.empty()) std::fill(prev_.begin(), prev_.end(), -1);
+        in_bypass_ = false;
+        bypass_steps = 0;
+        bypass_guessed = 0;
+        bypass_kept = 0;
+    }
+
+    void rebuild(const int32_t* toks, size_t n) {
+        reset();
+        if (!toks || n == 0) return;
+        init();
+        size_t start = 0;
+        if (n > size_t(kMaxHist)) {
+            start = n - size_t(kMaxHist);
+            base_pos_ = int(start);
+        }
+        hist_.assign(toks + start, toks + n);
+        reindex_all();
+    }
+
+    void record(int32_t tok) {
+        if (head_.size() != size_t(kHashSize) || prev_.size() != size_t(kMaxHist)) init();
+        if (int(hist_.size()) >= kMaxHist) {
+            std::memmove(hist_.data(), hist_.data() + kSlideChunk,
+                         size_t(kMaxHist - kSlideChunk) * sizeof(int32_t));
+            hist_.resize(size_t(kMaxHist - kSlideChunk));
+            base_pos_ += kSlideChunk;
+            reindex_all();
+        }
+        hist_.push_back(tok);
+        const int i = int(hist_.size()) - 1;
+        prev_[i] = -1;
+        if (i >= 2) insert_3gram(i);
+    }
+
+    static bool is_boilerplate(const int32_t* seq, int len, int vocab_size) {
+        if (!seq || len <= 0) return true;
+        int32_t local_tok[64]{};
+        int local_cnt[64]{};
+        std::vector<int32_t> heap_tok, heap_cnt;
+        int32_t* toks = local_tok;
+        int* cnts = local_cnt;
+        if (len > 64) {
+            heap_tok.resize(size_t(len));
+            heap_cnt.assign(size_t(len), 0);
+            toks = heap_tok.data();
+            cnts = heap_cnt.data();
+        }
+        int distinct = 0, max_cnt = 0, specials = 0;
+        for (int i = 0; i < len; ++i) {
+            const int32_t t = seq[i];
+            if (t < 0 || (vocab_size > 0 && t >= vocab_size)) return true;
+            if (t >= kSpecialLo && t < kSpecialHi && ++specials >= 2) return true;
+            int k = 0;
+            while (k < distinct && toks[k] != t) ++k;
+            if (k == distinct) {
+                toks[distinct] = t;
+                cnts[distinct] = 1;
+                ++distinct;
+            } else {
+                ++cnts[k];
+            }
+            if (cnts[k] > max_cnt) max_cnt = cnts[k];
+        }
+        if (distinct < 3) return true;
+        return max_cnt > len / 2;
+    }
+
+    bool probe(int cur_pos, int32_t cur_tok, int max_k, int vocab_size, WindowBypassHit& out) {
+        if (!token_ok(cur_tok, vocab_size)) {
+            in_bypass_ = false;
+            return false;
+        }
+        const int n = int(hist_.size());
+        if (n < 2 || head_.empty() || max_k <= 0 || max_probe <= 0) {
+            in_bypass_ = false;
+            return false;
+        }
+        const int limit = cur_pos - ring_window;
+        const int h = hash3(hist_[n - 2], hist_[n - 1], cur_tok);
+        int best_src = -1, best_idx = -1, best_match = 0;
+        int seen = 0;
+        for (int cand = head_[h]; cand >= 0 && seen < max_probe; cand = prev_[cand], ++seen) {
+            const int src_pos = base_pos_ + cand;
+            // Skip in-window matches (within DFlash-2's ring); note `seen` bounds total chain probes.
+            if (src_pos >= limit) continue;
+            if (cand < 2 || hist_[cand] != cur_tok || hist_[cand - 1] != hist_[n - 1] ||
+                hist_[cand - 2] != hist_[n - 2])
+                continue;
+            if (!(src_pos + 1 < cur_pos - 1)) continue;
+
+            const int max_m = std::min({n + 1, cand + 1, kMaxMatchCap});
+            int m = 3;
+            while (m < max_m && hist_[n - m] == hist_[cand - m]) ++m;
+
+            if (m > best_match) {
+                best_match = m;
+                best_src = src_pos;
+                best_idx = cand;
+            }
+        }
+
+        bool ok = false;
+        if (best_src >= 0) {
+            if (!in_bypass_) {
+                if (best_match >= enter_len) {
+                    int32_t suffix[32]{};
+                    const int L = std::min({best_match, 32, n + 1});
+                    suffix[L - 1] = cur_tok;
+                    for (int j = 0; j < L - 1; ++j) suffix[j] = hist_[n - L + 1 + j];
+                    ok = !is_boilerplate(suffix, L, vocab_size);
+                }
+            } else {
+                // Staying in bypass: still require in-vocab / non-negative matched context tokens.
+                ok = best_match >= stay_len;
+                for (int j = 1; ok && j < best_match; ++j)
+                    ok = token_ok(hist_[n - j], vocab_size);
+            }
+        }
+
+        if (!ok) {
+            in_bypass_ = false;
+            return false;
+        }
+
+        out = WindowBypassHit{};
+        out.src_pos = best_src;
+        out.match_len = best_match;
+        int cap_k = std::min({max_k, kMaxBypass, cur_pos - (best_src + 1), n - (best_idx + 1)});
+        for (int k = 0; k < cap_k; ++k) {
+            const int32_t t = hist_[best_idx + 1 + k];
+            if (!token_ok(t, vocab_size) || (t >= kSpecialLo && t < kSpecialHi)) break;
+            out.tokens[out.count++] = t;
+        }
+        if (out.count < 1) {
+            in_bypass_ = false;
+            return false;
+        }
+        in_bypass_ = true;
+        ++bypass_steps;
+        bypass_guessed += out.count;
+        return true;
+    }
+
+    void observe_accept(int keep) {
+        bypass_kept += std::max(0, keep);
+        if (keep < stay_len) in_bypass_ = false;
+    }
+
+private:
+    static bool token_ok(int32_t t, int vocab_size) {
+        return t >= 0 && (vocab_size <= 0 || t < vocab_size);
+    }
+    static int hash3(int32_t a, int32_t b, int32_t c) {
+        uint32_t h = uint32_t(a) * 2654435761u ^ uint32_t(b) * 2246822519u ^ uint32_t(c) * 3266489917u;
+        h ^= h >> 16;
+        h *= 0x85ebca6bu;
+        h ^= h >> 13;
+        return int(h & uint32_t(kHashSize - 1));
+    }
+    void insert_3gram(int i) {
+        const int h = hash3(hist_[i - 2], hist_[i - 1], hist_[i]);
+        prev_[i] = head_[h];
+        head_[h] = i;
+    }
+    void reindex_all() {
+        std::fill(head_.begin(), head_.end(), -1);
+        std::fill(prev_.begin(), prev_.end(), -1);
+        for (int i = 2; i < int(hist_.size()); ++i) insert_3gram(i);
+    }
+};
 } // namespace b70::muse::df2
 
 namespace b70::muse::hc_plan {

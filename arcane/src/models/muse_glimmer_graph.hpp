@@ -474,6 +474,19 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool bal_m16_env_ = env_flag("B70_MUSE_BAL_M16", true);
     // Wave-2S, opt-in B70_MUSE_LL_ADAPT = 1 (default 0): 0-ULP Lossless adaptive depth 3..7 with DDTree on a kq/q8p target.
     [[maybe_unused]] const bool ll_adapt_env_ = env_flag("B70_MUSE_LL_ADAPT", false);
+    // Wave-2AE, opt-in B70_MUSE_STEPK_CALIB = 1 (default 0): the draft depth is the one of 3, 7, 15 with the most tokens per ms, from the
+    // acceptance and the wall time of the steps so far. --spec, B70_MUSE_DEPTH_ADAPT, B70_MUSE_BAL_SPEC and B70_MUSE_SPEED_SPEC keep
+    // theirs, and Lossless its fixed depth unless B70_MUSE_LL_ADAPT is on (then 3 and 7). It follows the clock: outside Lossless, where
+    // the kernels depend on the rows of a step, two runs may differ in their bits.
+    const bool stepk_calib_env_ = muse::df2::parse_stepk_calib_env(std::getenv("B70_MUSE_STEPK_CALIB"));
+    bool stepk_policy_ = false;           // set by apply_spec_policy()
+    muse::df2::StepKCalib stepk_calib_;
+    bool stepk_calib_active() const { return stepk_policy_ && assistant_ && adaptive_draft_; }
+    // Wave-2AE, opt-in B70_MUSE_PL_BYPASS = 1 (default 0): where the context repeats a passage that the drafter's window of 2048 tokens no
+    // longer holds, what followed it there is the draft, and the drafter does not run. The target checks it like any other draft.
+    // It starts on a match of ..._ENTER tokens (default 8, 3 .. 32) and goes on while ..._STAY (default 3, 1 .. 16) match and are kept.
+    const bool pl_bypass_env_ = muse::df2::parse_pl_bypass_env(std::getenv("B70_MUSE_PL_BYPASS"));
+    muse::df2::WindowBypassPolicy pl_bypass_;   // its history is that of the K/V, tokens 0 .. pos_ - 1; no memory before the first of them
     bool has_kq_or_q8p_target_ = false;   // from the file: the first apply_spec_policy() runs before the weights are loaded
     bool bal_m16_logged_ = false;         // the override is on, and the log says so
     // Wave-2E, B70_MUSE_KQ_FUSE_QUANT = 1 (default) | 0: POST_NORM_QUANT, ATTN_GATE_QUANT and MERGE_GATE_QUANT also for the int8
@@ -855,6 +868,9 @@ class MuseGlimmerGraph final : public ModelGraph {
     void record_draft_context(const int32_t* toks, size_t count) {
         if (!assistant_) return;
         record_df2_tokens(toks, count);
+        if (pl_bypass_env_)   // every token, whatever graft_on() says: the entries stand for positions
+            for (size_t i = 0; i < count; ++i)
+                pl_bypass_.record(muse::vision::sanitize_lookup_token(toks[i], is_picture(toks[i])));
         if (!graft_on()) return;
         if (count > kDraftHist) toks += count - kDraftHist, count = kDraftHist;
         draft_hist_.reserve(2 * kDraftHist + 1);   // and the anchor in find_graft()
@@ -866,6 +882,22 @@ class MuseGlimmerGraph final : public ModelGraph {
     void reset_draft_context() {
         reset_df2_bands();
         draft_hist_.clear();
+        if (pl_bypass_env_) pl_bypass_.reset();
+    }
+    // A draft for the step at pos_ from beyond the drafter's window, into out[0 .. ]. 0: the drafter's turn.
+    int find_bypass(int32_t anchor, int max_k, int32_t* out) {
+        if (pl_bypass_.base_pos_ + int(pl_bypass_.hist_.size()) != pos_)
+            throw std::logic_error("Muse: the prompt lookup history is not at the K/V position");
+        muse::df2::WindowBypassHit hit;
+        if (!pl_bypass_.probe(pos_, anchor, max_k, cfg_.vocab_size, hit)) return 0;
+        // probe() also reports a match that a special token or a picture follows at once. Without a draft that is no bypass step, and
+        // the next match has to be as long as a first one.
+        if (hit.count < 1) {
+            pl_bypass_.observe_accept(0);
+            return 0;
+        }
+        std::copy_n(hit.tokens, hit.count, out);
+        return hit.count;
     }
     int find_graft(int32_t anchor, int max_len, int32_t* out) {
         if (!graft_on() || draft_hist_.empty()) return 0;
@@ -890,6 +922,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     struct SpecStats {
         int steps = 0, guessed = 0, kept = 0;
         int tree_steps = 0, tree_branch_hits = 0, wide_clipped_steps = 0;
+        int bypass_steps = 0, bypass_guessed = 0, bypass_kept = 0;   // also in the three totals above
+        int stepk_sw = 0, stepk_gears[3] = {};                       // steps that StepKCalib saw, at depth 3, 7, 15
         int through[muse::df2::max_rows] = {};
     } stats_;
     std::vector<int32_t> history_;
@@ -1228,6 +1262,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         auto policy = muse::df2::resolve_spec_policy(
             int(quality_.mode), spec_k_ != 0, spec_explicit_, spec_k_, adapt_env_.c_str(), bal_spec_env_.c_str(),
             quality_.bf16x2_dpas, quality_.xmx, speed_spec_env_.c_str());
+        const char* stepk_log = "";
 #ifndef B70_XE_LPG
         // Without the int8 kernels (kq_int8_on()) 16 rows are not that cheap, and the resolver's choice stands.
         const bool bal_m16 = bal_m16_env_ && has_kq_or_q8p_target_ && quality_.mode == QualityMode::Balanced &&
@@ -1239,14 +1274,41 @@ class MuseGlimmerGraph final : public ModelGraph {
                 bal_m16_logged_ = true;
             }
         }
+        const bool lossless = quality_.mode == QualityMode::Lossless;
+        const bool stepk_mode_ok = lossless ? (ll_adapt_env_ && has_kq_or_q8p_target_)
+                                            : (quality_.bf16x2_dpas && quality_.xmx);
+        const bool ddtree_on = muse::df2::ddtree_enabled(int(quality_.mode), ddtree_env_.c_str()) ||
+                               (ll_adapt_env_ && has_kq_or_q8p_target_ && lossless && spec_k_ != 0 &&
+                                !spec_explicit_ && adapt_env_.empty() && (ddtree_env_.empty() || ddtree_env_ == "auto"));
+        stepk_policy_ = stepk_calib_env_ && spec_k_ != 0 && !spec_explicit_ && adapt_env_.empty() && bal_spec_env_.empty() &&
+                        speed_spec_env_.empty() && stepk_mode_ok;
+        if (stepk_policy_) {
+            // A depth beyond B70_MUSE_DDTREE_NODES would never be drafted in full, and so never be measured.
+            int hi = lossless ? 7 : muse::df2::proposals;
+            if (ddtree_nodes_explicit_ && ddtree_on)
+                hi = std::min(hi, ddtree_nodes_override_);
+            if (hi < 3) {
+                stepk_policy_ = false;
+            } else {
+                const int lo = 3;
+                int start = lossless ? lo : hi;
+                // Snap start to an allowed gear {3, 7, 15} inside [lo, hi].
+                for (int g : {3, 7, 15})
+                    if (g >= lo && g <= hi && g <= start) start = g;
+                if (start != 3 && start != 7 && start != 15) start = lo;
+                stepk_log = " by measured cost (B70_MUSE_STEPK_CALIB)";
+                policy = {start, lo, hi, lo < hi};   // Lossless starts where B70_MUSE_LL_ADAPT does
+            }
+        }
         if (ll_adapt_env_ && has_kq_or_q8p_target_ && quality_.mode == QualityMode::Lossless && spec_k_ != 0 &&
-            !spec_explicit_ && adapt_env_.empty()) {
+            !spec_explicit_ && adapt_env_.empty() && !stepk_policy_) {
             policy = {3, 3, 7, true};
         }
 #endif
         if (policy.adaptive && (!adaptive_draft_ || spec_k_ != policy.start ||
                                 depth_lo_ != policy.lo || depth_hi_ != policy.hi))
-            std::fprintf(stderr, "[Muse] draft depth %d, adapting within %d..%d\n", policy.start, policy.lo, policy.hi);
+            std::fprintf(stderr, "[Muse] draft depth %d, adapting within %d..%d%s\n", policy.start, policy.lo, policy.hi,
+                         stepk_log);
         if (spec_k_ != policy.start || depth_lo_ != policy.lo || depth_hi_ != policy.hi ||
             adaptive_draft_ != policy.adaptive)
             hot_streak_ = cold_streak_ = 0;
@@ -1697,6 +1759,12 @@ public:
             ddtree_env_ = tree;
             for (char& ch : ddtree_env_) ch = char(std::tolower(static_cast<unsigned char>(ch)));
         }
+        pl_bypass_.enter_len = muse::df2::parse_pl_bypass_threshold(std::getenv("B70_MUSE_PL_BYPASS_ENTER"), pl_bypass_.kDefaultEnter, 3, 32);
+        pl_bypass_.stay_len = std::min(pl_bypass_.enter_len,
+                                       muse::df2::parse_pl_bypass_threshold(std::getenv("B70_MUSE_PL_BYPASS_STAY"), pl_bypass_.kDefaultStay, 1, 16));
+        if (draft && pl_bypass_env_)
+            std::fprintf(stderr, "[Muse] prompt lookup beyond the DFlash-2 window (B70_MUSE_PL_BYPASS): enter=%d stay=%d\n",
+                         pl_bypass_.enter_len, pl_bypass_.stay_len);
         for (const auto& [tname, t] : file.tensors)
             has_kq_or_q8p_target_ |= tname != "token_embd.weight" &&
                                      (((t.type == GGML_Q5_K || t.type == GGML_Q6_K) && kq_xmx_on_ && kq_min_m_ <= 16) ||
@@ -2213,6 +2281,7 @@ public:
         hot_streak_ = cold_streak_ = 0;
         adaptive_draft_ = false;
 #ifndef B70_XE_LPG
+        stepk_policy_ = false;
         apply_ddtree_policy();
 #endif
     }
@@ -2272,8 +2341,19 @@ public:
             if (stats_.tree_steps)
                 std::fprintf(stderr, " tree_steps=%d tree_branch_hits=%d wide_clipped_steps=%d",
                              stats_.tree_steps, stats_.tree_branch_hits, stats_.wide_clipped_steps);
+#ifndef B70_XE_LPG
+            if (pl_bypass_env_)
+                std::fprintf(stderr, " bypass=%d/%d/%d", stats_.bypass_steps, stats_.bypass_guessed, stats_.bypass_kept);
+            if (stepk_calib_active())
+                std::fprintf(stderr, " stepk_sw=%d stepk_gears=%d,%d,%d stepk_ms=%.2f,%.2f,%.2f", stats_.stepk_sw,
+                             stats_.stepk_gears[0], stats_.stepk_gears[1], stats_.stepk_gears[2],
+                             double(stepk_calib_.cost_ms[3]), double(stepk_calib_.cost_ms[7]), double(stepk_calib_.cost_ms[15]));
+#endif
             std::fputc('\n', stderr);
         }
+#ifndef B70_XE_LPG
+        pl_bypass_.in_bypass_ = false;   // the next request has to find a passage of its own
+#endif
         prof_report();
         stats_ = {};
     }
@@ -2289,6 +2369,9 @@ public:
             hot_streak_ = old_hot;
             cold_streak_ = old_cold;
         }
+#ifndef B70_XE_LPG
+        stepk_calib_.reset_all();   // the steps of another mode have other costs
+#endif
         sync_assistant_quality();
         return true;
     }
@@ -2321,6 +2404,7 @@ public:
         history_.clear();
 #ifndef B70_XE_LPG
         reset_draft_context();
+        stepk_calib_.reset_session();
 #endif
         hc_hist_.clear();
         hc_hist_ok_ = true;
@@ -2366,8 +2450,30 @@ public:
 #ifndef B70_XE_LPG
         if (assistant_) record_df2_token(cur);   // commit() sees it only after this draft
         bool used_tree = false;
-        if (assistant_ && ddtree_active_ && cap > 0) {
+        const bool timed = stepk_calib_active();   // propose() and forward() end in a wait for their results: the clock needs no other
+        double t_draft = 0.0, t_verify = 0.0, t_end = 0.0;
+        if (pl_bypass_env_ && assistant_ && cap > 0) {
+            static_assert(1 + muse::df2::proposals <= muse::df2::max_rows);   // inputs, and predictions is longer
+            const int byp_max = spec_explicit_ ? std::min(cap, muse::df2::proposals)
+                                               : std::min({muse::df2::proposals, max_new - 1, ctx_ - pos_ - 1});
+            n = find_bypass(cur, byp_max, inputs + 1);
+        }
+        const bool used_bypass = n > 0;
+        if (used_bypass) {
+            // The rows go through capture() and commit() as after any draft, so the drafter's history has no hole when it is asked again.
+            // n_draft stays 0: neither depth policy learns from this step.
+            forward(inputs, n + 1, n + 1, predictions);
+            keep = muse::accepted_prefix(inputs, predictions, n, stops);
+            out.assign(predictions, predictions + keep + 1);
+            pl_bypass_.observe_accept(keep);
+            if (spec_stats_) {
+                ++stats_.bypass_steps;
+                stats_.bypass_guessed += n;
+                stats_.bypass_kept += keep;
+            }
+        } else if (assistant_ && ddtree_active_ && cap > 0) {
             used_tree = true;
+            if (timed) t_draft = now_s();
             const int node_cap = wide_tree_active() ? wide_rows_ - 1 : (!ddtree_nodes_explicit_ && !spec_explicit_ && adaptive_draft_)
                 ? std::max(7, depth_) : ddtree_nodes_cfg_;
             const int tree_nodes = std::min({node_cap, max_new - 1, ctx_ - pos_ - 1});
@@ -2394,7 +2500,9 @@ public:
             n = plan.n - 1;
             for (int i = 0; i < plan.n; ++i)
                 max_possible = std::max(max_possible, int(plan.depth[i]));
+            if (timed) t_verify = now_s();
             forward(plan.tokens, plan.n, plan.n, predictions, false, plan.is_tree ? &plan : nullptr);
+            if (timed) t_end = now_s();
             // A path has at most max_rows rows, but their numbers go up to plan.n - 1.
             int path_rows[muse::df2::kVerifyTreeMaxRows];
             int32_t emitted[muse::df2::kVerifyTreeMaxRows];
@@ -2421,20 +2529,46 @@ public:
                 ProfScope prof(devs_[0].q, prof_);
                 prof.span("df2_draft");
                 assistant_->set_prof(prof_);
+#ifndef B70_XE_LPG
+                if (timed) t_draft = now_s();
+#endif
                 assistant_->propose(pos_, cur, cap, inputs + 1);
                 n = n_draft = max_possible = cap;
             } else if (cap > 0) {
                 n = lookup_.propose(history_.data(), pos_, cur, cap, inputs + 1);
                 if (!muse::vision::valid_lookup_proposal(inputs + 1, n, cfg_.vocab_size)) n = 0;
             }
+#ifndef B70_XE_LPG
+            if (timed) t_verify = now_s();
+#endif
             forward(inputs, n + 1, n + 1, predictions);
+#ifndef B70_XE_LPG
+            if (timed) t_end = now_s();
+#endif
             keep = muse::accepted_prefix(inputs, predictions, n, stops);
             out.assign(predictions, predictions + keep + 1);
         }
         commit(inputs, keep + 1);
         step.tokens = int(out.size());
         // Adapt by proposed depth. Stats count actual target-verified nodes.
+#ifndef B70_XE_LPG
+        if (timed && !used_bypass && n_draft == depth_) {
+            const int max_nodes = !used_tree ? muse::df2::proposals
+                                : wide_tree_active() ? wide_rows_ - 1
+                                : ddtree_nodes_explicit_ ? ddtree_nodes_cfg_ : muse::df2::proposals;
+            const int hi = std::min(depth_hi_, max_nodes), lo = std::min(depth_lo_, hi);
+            stepk_calib_.cur_k = depth_;   // reset_session() and reset_all() leave 7, whatever the policy starts with
+            const int next = stepk_calib_.observe_and_pick(n_draft, keep, (t_verify - t_draft) * 1e3, (t_end - t_verify) * 1e3, lo, hi);
+            if (spec_stats_) {
+                ++stats_.stepk_gears[muse::df2::StepKCalib::gear_index(n_draft)];
+                stats_.stepk_sw += next != depth_;
+            }
+            depth_ = std::clamp(next, lo, hi);
+        }
+        if (!timed && adaptive_draft_ && assistant_ && n_draft == depth_) {
+#else
         if (adaptive_draft_ && assistant_ && n_draft == depth_) {
+#endif
 #ifndef B70_XE_LPG
             const bool two_gear = used_tree && !ddtree_nodes_explicit_ && !spec_explicit_ &&
                                   depth_lo_ == 3 && depth_hi_ == 15;

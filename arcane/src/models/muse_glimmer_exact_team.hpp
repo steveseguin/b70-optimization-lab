@@ -15,9 +15,15 @@
 // Wave-2AD (B70_MUSE_EXACT_TEAM_V3): the consumers of Shape B load a weight piece once for all their row tiles and an x tile once for
 // both columns, and interleave the DPAS chains of the columns (two_way) or of rows and columns (four_way). Staging, SLM and barriers are
 // those of V2, and so is the order of the DPAS and FMA of every accumulator, that is every bit.
-//   Q5_K    two_way  MT2 KC64, in bands
-//   Q6_K    two_way  MT4 KC64 for K <= 4096 and a band of more than 128 rows (q6_v3_mt4), else MT2 KC64 with x cached in L1 and L2
+//   Q5_K    two_way  MT2 KC64, in bands. B70_MUSE_EXACT_TEAM_Q5_V3=0 keeps V2 for this type alone
+//   Q6_K    two_way  MT4 KC64 for K <= 4096 and a band of more than 128 rows (q6_v3_mt4), else MT2 KC64, with x cached in L1 and L2 for
+//                    K > 8192 only (q6_v3_xhint)
 //   Q8_0_P  four_way MT2 KC128 up to 256 rows, KC64 above, in one launch
+//
+// Wave-2AE, card 0, bands of 256 rows, speed of these consumers over V2 (hot planes, cold planes):
+//   Q6_K gate_up  K=6656   no hint 1.0220x, 1.0287x     cached 0.9728x, 0.9871x
+//   Q6_K down     K=19968  cached 1.0298x cold (1.7066 ms, no hint 1.7667 ms)
+//   Q5_K          no hint: 1.0107x hot, and cold 1.0488x on gate_up (K=6656), 1.0265x on down (K=19968)
 //
 // MUSE_2L_SWEEP variants (Shape A = MT4/NT1/WM8/WN2, Shape B PAIR = MT2/NT2/WM16/WN1):
 //   1: A KC64 L2-cached       2: A KC128 L2-cached       3: A KC256 L2-cached
@@ -180,6 +186,17 @@ inline bool team_v3() {
     }();
     return on;
 }
+// B70_MUSE_EXACT_TEAM_Q5_V3: 1 (default) V3 for Q5_K too, 0 Wave-2R V2 for Q5_K only. Exact same bits. It matters only where the two
+// switches above leave Q5_K on V3.
+inline bool team_q5_v3() {
+    static const bool on = [] {
+        const char* const v = std::getenv("B70_MUSE_EXACT_TEAM_Q5_V3");
+        return !v || !*v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+// The hint of V3 for the MT = 2 tiles of Q6_K: a long K (down) gains from x in L1 and L2, a short one (gate_up) loses to V2 with it.
+inline constexpr XHint q6_v3_xhint(int K) noexcept { return K > 8192 ? XHint::cached : XHint::none; }
 // Whether V3 gives a band of Q6_K to tiles of 32 rows. They need Mpad%32 == 0: a band starts at a multiple of 256 rows, so the last
 // tile then ends within Mpad. On a longer K they lose to V2.
 inline constexpr bool q6_v3_mt4(int K, int Mpad, int band_rows) noexcept {
@@ -732,13 +749,13 @@ inline bool team_v2() {
     }();
     return on;
 }
-// v3: the same bands on the consumers of Wave-2AD.
+// v3: the same bands on the consumers of Wave-2AD, for Q5_K unless B70_MUSE_EXACT_TEAM_Q5_V3=0.
 template <uint32_t WT, int KC>
 inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, const EventOut& ev, bool v3 = false) {
     static_assert(WT == GGML_Q5_K || WT == GGML_Q6_K);
     constexpr Consumer TWO = Consumer::two_way;
-    constexpr XHint XH = WT == GGML_Q6_K ? XHint::cached : XHint::none;
     if (a.Mpad % 16 != 0 || !all_n32(a)) return false;
+    if constexpr (WT == GGML_Q5_K) v3 = v3 && team_q5_v3();
     for (int m0 = 0; m0 < a.M; m0 += 256) {
         ExactTeamArgs b = a;
         b.M = std::min(256, a.M - m0);
@@ -754,9 +771,14 @@ inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, const EventOut&
                     submit_team<WT, 4, 2, 8, 1, KC, false, TWO>(q, b, ev);
                     continue;
                 }
+                if (q6_v3_xhint(b.K) == XHint::cached) {
+                    if (b.M <= 128) submit_team<WT, 2, 2, 8, 1, KC, false, TWO, XHint::cached>(q, b, ev);
+                    else submit_team<WT, 2, 2, 16, 1, KC, false, TWO, XHint::cached>(q, b, ev);
+                    continue;
+                }
             }
-            if (b.M <= 128) submit_team<WT, 2, 2, 8, 1, KC, false, TWO, XH>(q, b, ev);
-            else submit_team<WT, 2, 2, 16, 1, KC, false, TWO, XH>(q, b, ev);
+            if (b.M <= 128) submit_team<WT, 2, 2, 8, 1, KC, false, TWO>(q, b, ev);
+            else submit_team<WT, 2, 2, 16, 1, KC, false, TWO>(q, b, ev);
         } else if (b.M <= 128) submit_team<WT, 2, 2, 8, 1, KC>(q, b, ev);
         else submit_team<WT, 2, 2, 16, 1, KC>(q, b, ev);
     }
