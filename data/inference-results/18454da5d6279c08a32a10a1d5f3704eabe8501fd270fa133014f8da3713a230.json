@@ -1,0 +1,364 @@
+{
+  "evidenceSha256": "5e94792390e00ee3cf4f4db6d02f48085391f4f7fb6e4f4505a9bdbfa5d7c47a",
+  "faults": 0,
+  "profiled": false,
+  "runs": [
+    {
+      "decodeMs": 208.06,
+      "firstMs": 845.06,
+      "outputSha256": "96b588ca1fd5b8ced2b3c49acd153ea019a2583ee454eea3fa9a800093da454c",
+      "rep": 1,
+      "tokens": 32
+    },
+    {
+      "decodeMs": 208.1,
+      "firstMs": 844.21,
+      "outputSha256": "96b588ca1fd5b8ced2b3c49acd153ea019a2583ee454eea3fa9a800093da454c",
+      "rep": 2,
+      "tokens": 32
+    },
+    {
+      "decodeMs": 208.35,
+      "firstMs": 843.19,
+      "outputSha256": "96b588ca1fd5b8ced2b3c49acd153ea019a2583ee454eea3fa9a800093da454c",
+      "rep": 3,
+      "tokens": 32
+    }
+  ],
+  "schema": "mlbottleneck.measurement.v1",
+  "sessionId": "d2cec3bfa4e68816bba537936a8aedd4",
+  "status": "measured",
+  "system": {
+    "devices": [
+      {
+        "attachment": "PCIe Gen4 x16",
+        "board": "ASRock 1849:6025 275W",
+        "clockLimitMHz": 2800,
+        "driver": "xe 7.0.0-38-generic NEO 26.44.40734.8",
+        "kind": "gpu",
+        "memoryBytes": 34242297856,
+        "memoryKind": "GDDR6",
+        "model": "Arc Pro B70",
+        "numa": 0,
+        "powerLimitW": 275,
+        "role": "EP6 layers 0-7",
+        "vendor": "Intel"
+      },
+      {
+        "attachment": "PCIe Gen4 x16",
+        "board": "Intel 8086:1701 230W",
+        "clockLimitMHz": 2800,
+        "driver": "xe 7.0.0-38-generic NEO 26.44.40734.8",
+        "kind": "gpu",
+        "memoryBytes": 34242297856,
+        "memoryKind": "GDDR6",
+        "model": "Arc Pro B70",
+        "numa": 0,
+        "powerLimitW": 230,
+        "role": "EP6 layers 8-13",
+        "vendor": "Intel"
+      },
+      {
+        "attachment": "PCIe Gen4 x16",
+        "board": "Intel 8086:1701 230W",
+        "clockLimitMHz": 2800,
+        "driver": "xe 7.0.0-38-generic NEO 26.44.40734.8",
+        "kind": "gpu",
+        "memoryBytes": 34242297856,
+        "memoryKind": "GDDR6",
+        "model": "Arc Pro B70",
+        "numa": 0,
+        "powerLimitW": 230,
+        "role": "EP6 layers 14-19",
+        "vendor": "Intel"
+      },
+      {
+        "attachment": "PCIe Gen4 x16",
+        "board": "ASRock 1849:6025 275W",
+        "clockLimitMHz": 2800,
+        "driver": "xe 7.0.0-38-generic NEO 26.44.40734.8",
+        "kind": "gpu",
+        "memoryBytes": 34242297856,
+        "memoryKind": "GDDR6",
+        "model": "Arc Pro B70",
+        "numa": 0,
+        "powerLimitW": 275,
+        "role": "EP6 layers 20-27",
+        "vendor": "Intel"
+      },
+      {
+        "attachment": "PCIe Gen4 x16",
+        "board": "Intel 8086:1701 230W",
+        "clockLimitMHz": 2800,
+        "driver": "xe 7.0.0-38-generic NEO 26.44.40734.8",
+        "kind": "gpu",
+        "memoryBytes": 34242297856,
+        "memoryKind": "GDDR6",
+        "model": "Arc Pro B70",
+        "numa": 0,
+        "powerLimitW": 230,
+        "role": "EP6 layers 28-31",
+        "vendor": "Intel"
+      },
+      {
+        "attachment": "PCIe Gen4 x16",
+        "board": "Intel 8086:1701 230W",
+        "clockLimitMHz": 2800,
+        "driver": "xe 7.0.0-38-generic NEO 26.44.40734.8",
+        "kind": "gpu",
+        "memoryBytes": 34242297856,
+        "memoryKind": "GDDR6",
+        "model": "Arc Pro B70",
+        "numa": 0,
+        "powerLimitW": 230,
+        "role": "EP6 layers 32-39",
+        "vendor": "Intel"
+      }
+    ],
+    "host": {
+      "arch": "x86_64",
+      "cpu": "AMD EPYC 9015 8-Core Processor",
+      "hostBytes": 16303833088,
+      "memory": "DDR5-5600 ECC 16GB 1ch",
+      "os": "Linux 7.0.0-38-generic",
+      "storage": "Samsung 9100 PRO 1TB NVMe PCIe Gen5 x4 O_DIRECT"
+    },
+    "paths": [
+      {
+        "dst": 1,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 0
+      },
+      {
+        "dst": 2,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 0
+      },
+      {
+        "dst": 3,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 0
+      },
+      {
+        "dst": 4,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 0
+      },
+      {
+        "dst": 5,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 0
+      },
+      {
+        "dst": 0,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 1
+      },
+      {
+        "dst": 2,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 1
+      },
+      {
+        "dst": 3,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 1
+      },
+      {
+        "dst": 4,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 1
+      },
+      {
+        "dst": 5,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 1
+      },
+      {
+        "dst": 0,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 2
+      },
+      {
+        "dst": 1,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 2
+      },
+      {
+        "dst": 3,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 2
+      },
+      {
+        "dst": 4,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 2
+      },
+      {
+        "dst": 5,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 2
+      },
+      {
+        "dst": 0,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 3
+      },
+      {
+        "dst": 1,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 3
+      },
+      {
+        "dst": 2,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 3
+      },
+      {
+        "dst": 4,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 3
+      },
+      {
+        "dst": 5,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 3
+      },
+      {
+        "dst": 0,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 4
+      },
+      {
+        "dst": 1,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 4
+      },
+      {
+        "dst": 2,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 4
+      },
+      {
+        "dst": 3,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 4
+      },
+      {
+        "dst": 5,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 4
+      },
+      {
+        "dst": 0,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 5
+      },
+      {
+        "dst": 1,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 5
+      },
+      {
+        "dst": 2,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 5
+      },
+      {
+        "dst": 3,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 5
+      },
+      {
+        "dst": 4,
+        "fabric": "PCIe Gen4 x16 P2P L0 IPC",
+        "route": "direct",
+        "sharedGroup": "host-root-complex",
+        "src": 5
+      }
+    ],
+    "placement": "arcane-ep6-1214"
+  },
+  "systemId": "aabff1946e84d2938d04a6b1b01cc4bb",
+  "warmups": 1,
+  "workload": {
+    "build": "afb96188a9",
+    "cache": "fresh",
+    "context": 16384,
+    "draft": "DSpark Q8_0 spec5",
+    "engine": "Arcane",
+    "engineSha256": "af3383cbba11ee09b9ac4279fc9a67f36c44abd3cb00c71ef98232c32db2014f",
+    "expectedSha256": "96b588ca1fd5b8ced2b3c49acd153ea019a2583ee454eea3fa9a800093da454c",
+    "inputTokens": 2048,
+    "kv": "f16",
+    "mode": "balanced",
+    "model": "DeepSeek-V4.1-Flash-1214-GGUF",
+    "outputTokens": 32,
+    "promptSha256": "cd2adca39abf89d1a8d69490ae67f10b6db7248cb02c451dc802d2f8b836610a",
+    "quantization": "UD-IQ2_XXS + MXFP8",
+    "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+    "runtime": "oneAPI 2026.1 Level Zero NEO 26.44.40734.8 xe",
+    "sampling": "greedy",
+    "settingsSha256": "4cccc5cccd642c7f8f0a513a2e324225f08e974dbdabe2384bed1a944908205a",
+    "slots": 1,
+    "weightsSha256": "95c1a1bec6dc206ce948d568a9389d15109b375cf245b3926914325a51ac3a24"
+  }
+}
