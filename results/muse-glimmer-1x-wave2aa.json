@@ -1,0 +1,489 @@
+{
+  "wave": "2AA",
+  "title": "Track B1 Pivot 0-ULP SimtXmxQ80M8 (SimtXmxQ80Col16R4<8, 128, 3, 8, Hint::none, 2, true, true>, B70_MUSE_Q8P_SIMTXMX_M8=1 default for M=6..8, =0 rollback to SimtXmxQ80Fast, AHEAD=0 or FAST=0 disables both Col16 and M8) + Signed-Zero (-0.0f -> +0.0f) GemvMR Parity Fix at All 4 Wide Q8P Output Paths + Track B2 Hardened Audit Tests (closing Wave-2Z Astra P1.3/P2.1/P2.7/P3#8/P3#9) + Carbon Pro & Codex Astra 6.3 high Audit Fixes + 3 Zero-Sunk-Cost Reverts (GQA16 Roles outlining, Q8P 4 rows/thread, FA2-128 BQ=16 lean tile)",
+  "models_stamp": "models: opus=fa2-q8-bq16-reverted+q8p-r4-reverted kimi=k3.1-pro(q8p-m8-0ulp+gqa16-reverted)+k3.2-flash(tests+runner+receipts) astra=high-audit carbon=scout+audit",
+  "models": "models: opus=fa2-q8-bq16-reverted+q8p-r4-reverted kimi=k3.1-pro(q8p-m8-0ulp+gqa16-reverted)+k3.2-flash(tests+runner+receipts) astra=high-audit carbon=scout+audit",
+  "model_stamp": "models: opus=fa2-q8-bq16-reverted+q8p-r4-reverted kimi=k3.1-pro(q8p-m8-0ulp+gqa16-reverted)+k3.2-flash(tests+runner+receipts) astra=high-audit carbon=scout+audit",
+  "models_breakdown": {
+    "opus": "fa2-q8-bq16-reverted+q8p-r4-reverted (Track A FA2-128 Q8 S8 V2 BQ=16 / lean tile and Q8P 4 rows/thread at M=12..16 both cleanly reverted after missing kill gates; decoupled test_muse_2aa_fa2_bq16_gpu.cpp kept with rejected kernel behind MUSE_2AA_SWEEP; also pre-nit FA2 test verification and Q8P 4-row pivot precursor)",
+    "kimi": "k3.1-pro(q8p-m8-0ulp+gqa16-reverted) + k3.2-flash(tests+runner+receipts) (Kimi K3.1 Pro shipped 0-ULP SimtXmxQ80M8 for M=6..8 and reverted GQA16 Roles outlining/reordering; Kimi K3.2 Flash tests, live runner and receipts)",
+    "astra": "high-audit (Codex Astra 6.3 reasoning effort high read-only audit, /tmp/w2aa_astra_audit.txt, 0 P0 / 2 P1 / 4 P2 / 3 P3)",
+    "carbon": "scout+audit (Carbon Pro scout and audit: 0 P0 / 0 P1 / 1 P2 / 5 P3)"
+  },
+  "date": "2026-12-26",
+  "host": "steve-b70s",
+  "device": "1x Arc Pro B70 card 0 (BMG-G31, PCI 0000:43:00.0)",
+  "model": "Muse Glimmer 1.5 30B",
+  "target_weights": "UD-Q5_K_XL (Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf)",
+  "draft_weights": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M (dflash-Q4_K_M)",
+  "base_head": "a208e5a2d5",
+  "base_head_full": "a208e5a2d5f868eca2dc56c888818a8d8a563783",
+  "base_note": "HEAD on refs/heads/main is a208e5a2d5f868eca2dc56c888818a8d8a563783 (commit message: muse-glimmer(1x): Wave-2Z GQA16 Roles SLM V2 + 0-ULP Q8P Col16 + xhigh cumul audit). Wave-2AA rebuilt muse_tu.o ONLY (1-TU rebuild) and leaves Wave-2AA source/test changes uncommitted in the working tree. Receipts task ran no build, compiler, GPU or git commit/push/rebase commands (only read-only git status -s / git log -1 and sha256sum).",
+  "binaries": {
+    "path_arcane": "arcane/build/b70_engine",
+    "path_local_bin": "/home/steve/.local/bin/b70_engine",
+    "sha256": "4ed07c6a1287e3c96e353b4b4a1722095cfa03d2ca5cb3848a3386e9e8b40a51",
+    "size_bytes": 267345976,
+    "size_mib": 254.96,
+    "size_ls_h": "255M",
+    "both_paths_sha256_verified_identical": true,
+    "dual_installed": true,
+    "rebuild_scope": "1-TU rebuild: muse_tu.o ONLY",
+    "baseline_wave2z_sha256": "d5bcd92859dc82f5bc8fe859cde8177e66d0143cfe2cf71a3dce4de52f9c672c"
+  },
+  "zeinfo": {
+    "tool": "arcane_zeinfo.py --baseline",
+    "source": "/tmp/w2aa_zeinfo.json",
+    "sha256": "4ed07c6a1287e3c96e353b4b4a1722095cfa03d2ca5cb3848a3386e9e8b40a51",
+    "baseline_sha256": "d5bcd92859dc82f5bc8fe859cde8177e66d0143cfe2cf71a3dce4de52f9c672c",
+    "baseline_name": "Wave-2Z",
+    "images": 64,
+    "images_delta_vs_wave2z": 0,
+    "kernels": 5961,
+    "kernels_delta_vs_wave2z_5960": 1,
+    "kernels_delta_reason": "+1 kernel is SimtXmxQ80M8",
+    "spills": 19,
+    "spills_delta_vs_wave2z": 0,
+    "private_kernels": 19,
+    "private_delta_vs_wave2z": 0,
+    "thread_buffer_kernels": 44,
+    "thread_buffer_delta_vs_wave2z": 0,
+    "new_or_changed": []
+  },
+  "scope": {
+    "total_files_touched": 11,
+    "code_test_files_count": 8,
+    "receipt_files_count": 3,
+    "strictly_muse_tu_o_and_tests_plus_three_receipt_files": true,
+    "git_status_short_before_receipts": [
+      " M arcane/src/models/muse_glimmer_q8p_int8.hpp",
+      " M arcane/tests/test_muse_2d_q8p_int8_gpu.cpp",
+      " M arcane/tests/test_muse_2p_q8_kv_s8_dpas_gpu.cpp",
+      " M arcane/tests/test_muse_2s_q8p_simtxmx_gpu.cpp",
+      " M arcane/tests/test_muse_2x_gqa16_q8_slm_gpu.cpp",
+      " M arcane/tests/test_muse_2y_shortlist_cpu.py",
+      " M arcane/tests/test_muse_2z_q8p_ahead_gpu.cpp",
+      "?? arcane/tests/test_muse_2aa_fa2_bq16_gpu.cpp"
+    ],
+    "files": {
+      "arcane/src/models/muse_glimmer_q8p_int8.hpp": "Only production header changed (in muse_tu.o via muse_glimmer_graph.hpp): Track B1 pivot 0-ULP SimtXmxQ80M8 (SimtXmxQ80Col16R4<8, 128, 3, 8, Hint::none, 2, true, true>) for M=6..8 behind B70_MUSE_Q8P_SIMTXMX_M8 (default 1, =0 rolls M=6..8 only back to SimtXmxQ80Fast; AHEAD=0 or FAST=0 disables both Col16 and M8; M=5 and M=9..16 routing unchanged — M=5 on Fast, M=9..16 on Col16). Astra P1.1 fix: added + 0.0f on y at all 4 wide q8p output paths (SimtXmxQ80Fast, SimtXmxQ80Col16, SimtXmxQ80Col16R4/M8, SimtXmxQ80) to match GemvMRKernel<GGML_Q8_0> (tot + bv with bv=+0.0f when bias absent).",
+      "arcane/tests/test_muse_2d_q8p_int8_gpu.cpp": "Track B2 Astra Wave-2Z P1.3 hardened exact-path tests + raw GemvMRKernel underflow counterexample cases (M=6,7,8,11,16,22,23,24, default and force_cols=2) + extern char** environ and M8 strip fix.",
+      "arcane/tests/test_muse_2p_q8_kv_s8_dpas_gpu.cpp": "Track B2 Astra P3#9 default-selector tests + wrapped B70_MUSE_GQA16_Q8_SLM=0 pin in #ifndef B70_MUSE_2T_FA2_ONLY (Astra P1.2 / Carbon P2.1).",
+      "arcane/tests/test_muse_2s_q8p_simtxmx_gpu.cpp": "Track B2 Astra P3#8 hardened default-selector tests (explicit ahead=false so Col16 and M8 cannot contaminate).",
+      "arcane/tests/test_muse_2x_gqa16_q8_slm_gpu.cpp": "Track B2 Astra P2.7 exceptional-V FP16 p vs FP32 s audit coverage + std::fabs(sc) and printf nit fixes.",
+      "arcane/tests/test_muse_2y_shortlist_cpu.py": "Track B2 Astra P2.1 shortlist contract hardening (16/16 mutations under --strict) + close_pos+1 bounds check fix.",
+      "arcane/tests/test_muse_2z_q8p_ahead_gpu.cpp": "Explicit !do_bench error under MUSE_2Z_SWEEP (Astra P2); --verify runs 23,677 0-ULP checks including M8 paths.",
+      "arcane/tests/test_muse_2aa_fa2_bq16_gpu.cpp": "New decoupled FA2-128 test; rejected FA2 BQ=16 / lean-tile kernels gated behind #ifdef MUSE_2AA_SWEEP (not in production); checked std::strtoll parsing + cerrno + memcmp + zero-mass comment tightening (post-fix -fsyntax-only OK; 2403/2403 PASS was Opus-verified pre-nit)."
+    },
+    "receipt_files": [
+      "results/muse-glimmer-1x-wave2aa.json",
+      "results/muse-glimmer-1x-wave2aa.md",
+      "CURRENT.md"
+    ],
+    "reverted_files_clean_in_git_status": [
+      "arcane/src/models/muse_glimmer_gqa16_decode.hpp",
+      "arcane/src/models/muse_glimmer_fa2_128.hpp"
+    ]
+  },
+  "contracts_preserved": {
+    "lossless_target_path": "Lossless --kv f16 is 0-ULP and unchanged in output bits. Live q8p_m8_df2_ll_s7_ddtree cross_arm_bit_identical=True across all 4 ABBA runs (M8=0 vs M8=1), within-arm repeatable, all 3 golden Lossless SHAs exact on every arm (code dfddca5525e4, math 6b8fa94bc693, prose 2876ef1b54c0); df2_ll_s15_ddtree math_g128 41873888adcf OK; plain_ll 5/5 golden SHAs.",
+    "kv_cache": "Default KV cache stays 16-bit (f16); all Wave-2AA live ABBA and regression cases ran kv=f16.",
+    "bit_exactness_scope": "SimtXmxQ80M8 is 0-ULP vs GemvMRKernel<GGML_Q8_0> including IEEE signed zero: adding + 0.0f on y in all 4 wide Q8P output paths converts -0.0f to +0.0f exactly like the reference (tot + bv with bv=+0.0f when bias is absent).",
+    "new_spills": 0,
+    "total_binary_spills_unchanged": 19
+  },
+  "env_switches": {
+    "B70_MUSE_Q8P_SIMTXMX_M8": {
+      "default": "1",
+      "on": "Runs 0-ULP SimtXmxQ80M8 (SimtXmxQ80Col16R4<8, 128, 3, 8, Hint::none, 2, true, true>) for M=6..8.",
+      "rollback": "=0 rolls only M=6..8 back to SimtXmxQ80Fast; M=9..16 stays on SimtXmxQ80Col16."
+    },
+    "B70_MUSE_Q8P_SIMTXMX_AHEAD": {
+      "default": "1",
+      "on": "SimtXmxQ80Col16 for M=9..16 and SimtXmxQ80M8 for M=6..8 (when B70_MUSE_Q8P_SIMTXMX_M8 != 0); 0-ULP.",
+      "rollback": "=0 disables both Col16 and M8 (falls back to SimtXmxQ80Fast while FAST=1)."
+    },
+    "B70_MUSE_Q8P_SIMTXMX_FAST": {
+      "default": "1",
+      "on": "SimtXmxQ80Fast baseline path.",
+      "rollback": "=0 disables both Col16 and M8 as well as Fast, rolling back to Wave-2R SimtXmxQ80."
+    }
+  },
+  "track_b1_q8p_simtxmx_m8": {
+    "kernel": "SimtXmxQ80M8",
+    "template_instantiation": "SimtXmxQ80Col16R4<8, 128, 3, 8, Hint::none, 2, true, true>",
+    "author": "Kimi K3.1 Pro (q8p-m8-0ulp)",
+    "header": "arcane/src/models/muse_glimmer_q8p_int8.hpp",
+    "pivot_origin": "Pivot discovered after Opus's Q8P 4 rows/thread at M=12..16 missed its >=1.10x kill gate and was reverted.",
+    "dispatch_and_switches": "0-ULP SimtXmxQ80M8 for M=6..8 behind B70_MUSE_Q8P_SIMTXMX_M8=1/0 (default 1; =0 rolls only M=6..8 back to Fast). AHEAD=0 or FAST=0 disables both Col16 and M8. M=5 kept on SimtXmxQ80Fast (wo 0.993x, although down M=5 hit 1.143x); M=9..16 remains on SimtXmxQ80Col16. Template guards restrict M8 to MR==8 and Col16 to MR==16.",
+    "standalone_cold_dram_abba_vs_fast": {
+      "M6": {
+        "wq_speedup": 1.102,
+        "wq_gate_speedup": 1.106,
+        "wo_speedup": 1.108,
+        "down_speedup": 1.215,
+        "down_fast_us": 564.3,
+        "down_m8_us": 464.4
+      },
+      "M7": {
+        "wq_speedup": 1.221,
+        "wq_gate_speedup": 1.142,
+        "wo_speedup": 1.138,
+        "down_speedup": 1.285,
+        "down_fast_us": 624.0,
+        "down_m8_us": 485.4
+      },
+      "M8": {
+        "wq_speedup": 1.105,
+        "wq_gate_speedup": 1.079,
+        "wo_speedup": 1.100,
+        "down_speedup": 1.298,
+        "down_fast_us": 638.5,
+        "down_m8_us": 492.0
+      },
+      "M5_kept_on_fast": {
+        "wo_speedup": 0.993,
+        "down_speedup_observed": 1.143,
+        "decision": "Kept on SimtXmxQ80Fast because M=5 overall geometry does not meet the M=6..8 bar (wo 0.993x)."
+      }
+    },
+    "astra_clean_source_checks": "M8 geometry and rotation CLEAN (8 threads, 4 row pairs, 2 column groups, bijective rotation independent of cooperative loading); triple buffering and barriers CLEAN (convergent barriers including inactive threads); M=6..8 and K bounds CLEAN (clamped activation reads, suppressed invalid stores, complete 256-element K tiles incl. odd tile counts); environment hierarchy CLEAN (cached local statics, correct FAST/AHEAD/M8 precedence); template guards CLEAN (MR==8 for M8, MR==16 for Col16); 13,824 B SLM and zero additional explicit device allocation."
+  },
+  "track_b2_hardened_audit_tests": {
+    "description": "Hardens standalone audit tests closing Wave-2Z Astra deferred items.",
+    "items": {
+      "test_muse_2d_q8p_int8_gpu.cpp": "Closes Wave-2Z Astra P1.3 (exact-path NO_EXACT / try_exact gating, raw GemvMRKernel parity incl. M=6..8, 22..24 and signed-zero underflow case).",
+      "test_muse_2y_shortlist_cpu.py": "Closes Wave-2Z Astra P2.1 (shortlist header contracts and mutation checks; 16/16 mutations caught under --strict).",
+      "test_muse_2x_gqa16_q8_slm_gpu.cpp": "Closes Wave-2Z Astra P2.7 (exceptional-V FP16 probability vs FP32 scale numerical-gap coverage).",
+      "test_muse_2s_q8p_simtxmx_gpu.cpp": "Closes Wave-2Z Astra P3#8 (default selectors tested with explicit ahead=false so neither Col16 nor M8 contaminates the baseline comparison).",
+      "test_muse_2p_q8_kv_s8_dpas_gpu.cpp": "Closes Wave-2Z Astra P3#9 (historical default selectors plus GQA16 SLM pin safely guarded for B70_MUSE_2T_FA2_ONLY)."
+    }
+  },
+  "standalone_verification": {
+    "all_post_fix_where_touched": true,
+    "results": {
+      "test_muse_2d": {
+        "command_args": "-DQ8P_PART=1 --only exact",
+        "log": "/tmp/w2aa_2d_fix_exact.log",
+        "zeinfo_json": "/tmp/w2aa_2d_fix_ze.json",
+        "pass_line": "GPU_MUSE_2D_PARTIAL PASS checks=1991 failures=0",
+        "checks": 1991,
+        "failures": 0,
+        "muse_spills": 0,
+        "zeinfo_totals": {
+          "kernels": 2481,
+          "spills": 3,
+          "private_kernels": 2,
+          "thread_buffer_kernels": 5
+        },
+        "unrelated_shared_header_spills_note": "3 unrelated shared-header spills in MoeGroupedIQuantXmxFastKernel and GemvMRKernel<1014,7|8,2> (2 GemvMR kernels + 1 MoeGroupedIQuantXmxFastKernel), 0 Muse spills.",
+        "signed_zero_underflow_verification": "Verified against raw GemvMRKernel with Astra's exact underflow counterexample (FP16 scale 0x0001 = 2^-24, codes -1,0 alternating, X=2^-126 so FMA rounds -2^-150 to -0.0f) for M=6,7,8,11,16,22,23,24 (default and force_cols=2) across all 4 fixed wide Q8P paths."
+      },
+      "test_muse_2z_q8p_ahead_gpu": {
+        "command_args": "--verify",
+        "log": "/tmp/w2aa_2z_fix.log",
+        "zeinfo_json": "/tmp/w2aa_2z_fix_ze.json",
+        "pass_line": "GPU_MUSE_2Z_Q8P_AHEAD PASS checks=23677 failures=0",
+        "ulp_phase_line": "0-ULP phase: checks=23677 failures=0, NaN=52904680 Inf=337637 subnormal=12326236 -0.0f=0",
+        "checks": 23677,
+        "failures": 0,
+        "zeinfo_kernels": 753,
+        "zeinfo_spills_private_thread_buffer": "0/0/0"
+      },
+      "test_muse_2x_gqa16_q8_slm_gpu": {
+        "command_args": "--verify (B70_MUSE_GQA16_Q8_SLM_V2=1 and =0)",
+        "logs": [
+          "/tmp/w2aa_2x_v2_1.log",
+          "/tmp/w2aa_2x_v2_0.log"
+        ],
+        "zeinfo_json": "/tmp/w2aa_2x_ze.json",
+        "pass_line_each": "GPU_MUSE_2X_GQA_SLM PASS checks=3551 failures=0",
+        "checks_each": 3551,
+        "failures": 0,
+        "zeinfo_kernels": 706,
+        "zeinfo_spills_private_thread_buffer": "0/0/0"
+      },
+      "test_muse_2s_q8p_simtxmx_gpu": {
+        "command_args": "--rounds 1",
+        "log": "/tmp/w2aa_2s.log",
+        "zeinfo_json": "/tmp/w2aa_2s_ze.json",
+        "pass_line": "GPU_MUSE_2S PASS checks=433 failures=0",
+        "checks": 433,
+        "failures": 0,
+        "zeinfo_kernels": 732,
+        "zeinfo_spills_private_thread_buffer": "0/0/0"
+      },
+      "test_muse_2p_q8_kv_s8_dpas_gpu": {
+        "command_args": "--no-bench",
+        "log": "/tmp/w2aa_2p.log",
+        "zeinfo_json": "/tmp/w2aa_2p_ze.json",
+        "pass_line": "GPU_MUSE_2P_Q8KV PASS checks=4522 failures=0",
+        "checks": 4522,
+        "failures": 0,
+        "zeinfo_kernels": 704,
+        "zeinfo_spills_private_thread_buffer": "0/0/0"
+      },
+      "test_muse_2y_shortlist_cpu_py": {
+        "command_args": "--strict",
+        "result": "HEADER_CONTRACTS=PASS, 16/16 mutations caught, ASan/UBSan checks=740 failures=0",
+        "header_contracts": "PASS",
+        "mutations_caught": "16/16",
+        "asan_ubsan_checks": 740,
+        "asan_ubsan_failures": 0
+      },
+      "test_muse_2aa_fa2_bq16_gpu": {
+        "result": "2403/2403 PASS, 0/0/0 spills (753 kernels default / 708 kernels sweep, both 0/0/0)",
+        "checks_passed": 2403,
+        "zeinfo_default": {
+          "file": "/tmp/test_muse_2aa_default_ze.json",
+          "kernels": 753,
+          "spills": 0,
+          "private_kernels": 0,
+          "thread_buffer_kernels": 0
+        },
+        "zeinfo_sweep": {
+          "file": "/tmp/test_muse_2aa_sweep_ze.json",
+          "kernels": 708,
+          "spills": 0,
+          "private_kernels": 0,
+          "thread_buffer_kernels": 0
+        },
+        "honest_post_nit_status": "2403/2403 PASS and 0/0/0 spills were verified by Opus before the final test-only P2/P3 nits (checked strtoll/cerrno, memcmp, zero-mass comment tightening); after those nits only -fsyntax-only was run (OK), not a full GPU re-run."
+      }
+    },
+    "syntax_checks": {
+      "B70_XE_LPG_fsyntax_only": "SYN_OK with -DB70_XE_LPG -fsyntax-only on muse_glimmer_q8p_int8.hpp, muse_glimmer_graph.hpp, test_muse_2d, test_muse_2x, test_muse_2z and test_muse_2aa; pre-existing missing B70_XE_LPG stubs in test_muse_2p and test_muse_2s noted (unchanged).",
+      "B70_MUSE_2T_FA2_ONLY_fsyntax_only": "test_muse_2p_q8_kv_s8_dpas_gpu.cpp compiled OK with -DB70_MUSE_2T_FA2_ONLY -fsyntax-only after the #ifndef guard fix."
+    }
+  },
+  "audits": {
+    "scope": "Dual read-only audits of Wave-2AA working-tree diff and untracked FA2 test (/tmp/w2aa_diff.patch)",
+    "carbon_pro": {
+      "severity_counts": {
+        "P0": 0,
+        "P1": 0,
+        "P2": 1,
+        "P3": 5
+      },
+      "summary": "0 P0, 0 P1, 1 P2, 5 P3",
+      "folded": "Carbon P2.1 (shared with Astra P1.2): B70_MUSE_GQA16_Q8_SLM=0 pin in test_muse_2p guarded with #ifndef B70_MUSE_2T_FA2_ONLY; remaining clean P2/P3 test hygiene fixes folded."
+    },
+    "codex_astra_6_3_high": {
+      "name": "Codex Astra 6.3",
+      "reasoning_effort": "high",
+      "log": "/tmp/w2aa_astra_audit.txt",
+      "tokens_used": 157638,
+      "verdict": "FIX FIRST — 0 P0, 2 P1, 4 P2, 3 P3.",
+      "severity_counts": {
+        "P0": 0,
+        "P1": 2,
+        "P2": 4,
+        "P3": 3
+      },
+      "summary": "0 P0, 2 P1, 4 P2, 3 P3",
+      "folded_fixes": [
+        "P1.1 signed-zero bit parity: added + 0.0f on y at all 4 wide q8p output paths (SimtXmxQ80Fast, SimtXmxQ80Col16, SimtXmxQ80Col16R4/M8, SimtXmxQ80) to match GemvMRKernel<GGML_Q8_0> (tot + bv, bv=+0.0f when bias absent), turning -0.0f into +0.0f; device-verified against raw GemvMRKernel with Astra's exact underflow counterexample (scale 0x0001 = 2^-24, codes -1,0, X=2^-126) for M=6,7,8,11,16,22,23,24 (default + force_cols=2).",
+        "P1.2 (also Carbon P2.1) FA2-only build break: wrapped B70_MUSE_GQA16_Q8_SLM=0 pin in test_muse_2p_q8_kv_s8_dpas_gpu.cpp inside #ifndef B70_MUSE_2T_FA2_ONLY (verified -DB70_MUSE_2T_FA2_ONLY -fsyntax-only OK).",
+        "Clean P2/P3 test fixes folded: extern char** environ + M8 strip in test_muse_2d; explicit !do_bench error under MUSE_2Z_SWEEP in test_muse_2z; checked std::strtoll parsing + cerrno + memcmp + zero-mass comment tightening in test_muse_2aa; std::fabs(sc) + printf nit in test_muse_2x; close_pos+1 bounds check in test_muse_2y."
+      ],
+      "post_fix_verification_caveat": "All standalone GPU tests touched by the fixes were re-run post-fix and passed, EXCEPT test_muse_2aa_fa2_bq16_gpu.cpp where 2403/2403 PASS was Opus-verified pre-nit and only -fsyntax-only was run after the final test-only nits."
+    }
+  },
+  "reverted_tracks_zero_sunk_cost": [
+    {
+      "id": 1,
+      "name": "GQA16 Roles outlining/reordering",
+      "author": "Kimi K3.1 Pro",
+      "file": "arcane/src/models/muse_glimmer_gqa16_decode.hpp",
+      "kill_gate": "M=32 64K <= 540 us",
+      "measured": "Missed kill gate: M=32 64K ran 587.63–625.05 us. Bright spot: RolesC hit M=16 131K 501.41 us (1.205x W2Y), insufficient to keep the change.",
+      "hardware_finding": "Outlining/reordering Roles did not solve the M=32 64K convergent-barrier gap despite RolesC M=16 131K 1.205x win.",
+      "status": "Reverted cleanly; file has no diff in git status -s.",
+      "do_not_repeat": "Do NOT retry GQA16 Roles outlining/reordering for M=32 64K."
+    },
+    {
+      "id": 2,
+      "name": "Q8P 4 rows/thread at M=12..16 (4x8 / 4x16 / 4x4)",
+      "author": "Opus 5.6",
+      "file": "arcane/src/models/muse_glimmer_q8p_int8.hpp",
+      "kill_gate": ">= 1.10x vs baseline",
+      "measured": "Missed kill gate: 4x8 0.81–0.90x, 4x16 0.48–0.62x, 4x4 0.85–0.94x; down M=16 922.9 us vs baseline 798.3 us.",
+      "hardware_finding": "4 rows/thread at M=12..16 regresses heavily (register pressure / geometry mismatch), but the R4 investigation directly led to the winning 0-ULP SimtXmxQ80Col16R4 M8 pivot for M=6..8.",
+      "status": "Reverted cleanly; superseded by SimtXmxQ80M8 (MR=8 only) in muse_glimmer_q8p_int8.hpp.",
+      "do_not_repeat": "Do NOT retry 4 rows/thread for Q8P M=12..16."
+    },
+    {
+      "id": 3,
+      "name": "FA2-128 Q8 S8 V2 BQ=16 / lean tile",
+      "author": "Opus 5.6",
+      "file": "arcane/src/models/muse_glimmer_fa2_128.hpp",
+      "kill_gate": "Beat existing Q8 S8 V2 meaningfully with acceptable accuracy",
+      "measured": "Existing FA2-128 Q8 S8 V2 is already faster than FP16 (12.041 vs 13.101 ms @ 64K; 24.250 vs 25.880 ms @ 131K). Lean tile reached only 1.060x @ 64K and failed accuracy (1.57e-3 vs 4.55e-4). Removing all V loads saved only ~3% (11.56 -> 11.21 ms).",
+      "hardware_finding": "Real FA2-128 bottleneck is horizontal max/sum reductions (~500/1400 instructions per tile), NOT V-load traffic.",
+      "status": "Reverted cleanly (muse_glimmer_fa2_128.hpp clean in git status); kept decoupled arcane/tests/test_muse_2aa_fa2_bq16_gpu.cpp with rejected kernel behind #ifdef MUSE_2AA_SWEEP.",
+      "do_not_repeat": "Do NOT retry BQ=16 / lean-tile V-load trims for FA2-128; attack horizontal max/sum reductions instead."
+    }
+  ],
+  "live_verification": {
+    "json": "/tmp/wave2aa_live.json",
+    "log": "/tmp/w2aa_live.log",
+    "banner": "WAVE2AA_LIVE_ALL_PASS",
+    "all_pass": true,
+    "failures": [],
+    "sections": [
+      "q8p_m8_df2_ll_s7_ddtree",
+      "df2_ll_s15_ddtree",
+      "plain_ll",
+      "df2_spd_m16",
+      "safety"
+    ],
+    "effort": "low",
+    "card": 0,
+    "timed_cases_in_cases_dict": 7,
+    "abba_runs": 4,
+    "cases_with_error": 0,
+    "cases_with_sha_mismatches_field_nonempty": 0,
+    "total_new_gpu_faults": 0,
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "dmesg_fault_line_delta": 0,
+    "load_s_min": 7.3,
+    "load_s_max": 8.25,
+    "load_s_per_case": {
+      "df2_ll_s7_ddtree_m8_0": 8.25,
+      "df2_ll_s7_ddtree_m8_1": 8.23,
+      "df2_ll_s7_ddtree_m8_1_b": 8.18,
+      "df2_ll_s7_ddtree_m8_0_b": 8.13,
+      "df2_ll_s15_ddtree": 8.08,
+      "plain_ll": 7.3,
+      "df2_spd_m16": 8.2
+    },
+    "q8p_m8_df2_ll_s7_ddtree_abba": {
+      "toggle_env": "B70_MUSE_Q8P_SIMTXMX_M8 (ABBA 0 -> 1 -> 1 -> 0)",
+      "protocol": "ctx=8192, kv=f16, mode=lossless, draft=True, B70_MUSE_DDTREE=1, B70_MUSE_Q8P_SIMTXMX_AHEAD=1, B70_MUSE_Q8P_SIMTXMX_FAST=1, B70_MUSE_FAST_LOAD=1, B70_PROF=1, 2 runs per arm",
+      "cross_arm_bit_identical": true,
+      "all_arm1_match_arm0_sha": true,
+      "all_four_abba_runs_bit_identical_per_job": true,
+      "within_arm_repeatable": true,
+      "zero_ulp_enforced": true,
+      "meanD_0_to_1": [
+        54.795,
+        55.042
+      ],
+      "meanD_ratio_1_over_0": 1.0045,
+      "meanD_delta_1_minus_0": 0.247,
+      "per_job_meanD_ratio_1_over_0": {
+        "code": 1.0056,
+        "math": 1.0042,
+        "prose": 1.0037
+      },
+      "overall_mean_wall_ms_0_to_1": [
+        73.8442,
+        73.5078
+      ],
+      "wall_ms_delta_1_minus_0_overall": -0.3364,
+      "wall_ms_delta_1_minus_0_per_job": {
+        "code": -0.4215,
+        "math": -0.305,
+        "prose": -0.2825
+      },
+      "overall_mean_wall_ms_speedup_0_over_1": 1.0046,
+      "P_tok_s_0_to_1": [
+        593.2917,
+        595.7285
+      ],
+      "P_tok_s_ratio_1_over_0": 1.0041,
+      "stage_ms_means_0_to_1": {
+        "down_ms": [
+          17.0097,
+          16.744
+        ],
+        "down_ms_speedup_0_over_1": 1.0159,
+        "wo_ms": [
+          3.9065,
+          3.8253
+        ],
+        "wo_ms_speedup_0_over_1": 1.0212,
+        "gate_up_ms": [
+          29.374,
+          29.3095
+        ],
+        "gate_up_ms_speedup_0_over_1": 1.0022,
+        "qkv_gate_ms": [
+          10.859,
+          10.9367
+        ],
+        "qkv_gate_ms_speedup_0_over_1": 0.9929,
+        "dec_attn_ms": [
+          2.407,
+          2.3997
+        ]
+      },
+      "golden_shas_all_arms": {
+        "code": "dfddca5525e4",
+        "math": "6b8fa94bc693",
+        "prose": "2876ef1b54c0"
+      },
+      "golden_shas_ok": "3/3 exact on every arm"
+    },
+    "regression": {
+      "df2_ll_s15_ddtree_math_g128_sha_ok": true,
+      "df2_ll_s15_ddtree_math_g128_sha": "41873888adcf",
+      "df2_ll_s15_ddtree_meanD": 84.392,
+      "plain_ll_sha_ok": true,
+      "plain_ll_golden_shas": {
+        "code": "dfddca5525e4",
+        "math": "6b8fa94bc693",
+        "prose": "2876ef1b54c0",
+        "P2048_prose": "72bbf20b2ce6",
+        "P4096_prose": "e3e04cea2f5e"
+      },
+      "plain_ll_golden_pass": "5/5",
+      "df2_spd_m16_meanD": 109.8,
+      "df2_spd_m16_per_job_decode_tok_s": {
+        "code": 94.633,
+        "math": 172.867,
+        "prose": 61.9
+      }
+    },
+    "safety": {
+      "ok": true,
+      "o_mode_runs": "0/1/0/2/0 x5 all sha 14e42e803951 (mode0_a, mode1, mode0_b, mode2, mode0_c)",
+      "shas": {
+        "mode0_a": "14e42e803951",
+        "mode1": "14e42e803951",
+        "mode0_b": "14e42e803951",
+        "mode2": "14e42e803951",
+        "mode0_c": "14e42e803951",
+        "code64": "874876ba89b7"
+      },
+      "cli_391": true,
+      "cli_17x23_ok": true,
+      "cli_returncode": 0,
+      "new_gpu_faults": 0
+    }
+  },
+  "receipts_only_task_hygiene": {
+    "files_written": [
+      "results/muse-glimmer-1x-wave2aa.json",
+      "results/muse-glimmer-1x-wave2aa.md",
+      "CURRENT.md"
+    ],
+    "current_md_entries_preserved_untouched": [
+      "Wave-2Z",
+      "Wave-37",
+      "Wave-36",
+      "Wave-2Y",
+      "all entries below"
+    ],
+    "source_or_test_files_edited_by_receipt_task": false,
+    "builds_compilers_or_gpu_commands_run_by_receipt_task": false,
+    "git_commit_push_rebase_run_by_receipt_task": false,
+    "read_only_checks_run_by_receipt_task": [
+      "git status -s",
+      "git log -1 --format='%h %s' HEAD",
+      "sha256sum on both b70_engine install paths",
+      "python3 -m json.tool validation"
+    ],
+    "resident_server_left_running": false
+  }
+}

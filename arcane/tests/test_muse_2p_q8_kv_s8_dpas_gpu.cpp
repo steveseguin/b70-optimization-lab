@@ -1735,6 +1735,13 @@ struct Options {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifndef B70_MUSE_2T_FA2_ONLY
+    // Pin the Wave-2P/Wave-2U s8_dpas baseline: B70_MUSE_GQA16_Q8_SLM defaults to 1 since Wave-2X, which makes the public
+    // try_launch_muse_gqa16_xmx_q8_wide dispatcher select SLM/Roles (with fit_splits changing split counts) while gqa_s8()
+    // passes slm=false to submit_gqa16_xmx_q8_s8. gqa16_q8_slm_enabled() caches its env flag on first call, so pin it here.
+    ::setenv("B70_MUSE_GQA16_Q8_SLM", "0", 1);
+    check(!mu::gqa16_q8_slm_enabled(), "B70_MUSE_GQA16_Q8_SLM=0 pinned before cached predicate");
+#endif
     Options o;
     try {
         for (int i = 1; i < argc; ++i) {

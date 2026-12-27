@@ -10,6 +10,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <random>
@@ -229,9 +231,10 @@ void sweep(sycl::queue& q, uint8_t* flush, int rounds) {
     }
 }
 #else
-// submit_wide_rows() as wide_rows() calls it with B70_MUSE_Q8P_SIMTXMX_FAST=0 and 1.
+// submit_wide_rows() as Wave-2R wide_rows() calls it with B70_MUSE_Q8P_SIMTXMX_FAST=0 and 1, with AHEAD explicitly false:
+// Wave-2Z defaults AHEAD=1, which would otherwise run SimtXmxQ80Col16 for the MR=16 "fast" arm instead of SimtXmxQ80Fast.
 template <int MR> Launch routed(sycl::queue& q, bool fast) {
-    return [&q, fast](const kq::Args& a, int width) { q8::submit_wide_rows<MR>(q, a, width, 0, fast); };
+    return [&q, fast](const kq::Args& a, int width) { q8::submit_wide_rows<MR>(q, a, width, 0, fast, false); };
 }
 void verify(sycl::queue& q) {
     std::vector<Shape> shapes = kShapes;
@@ -271,9 +274,13 @@ void bench(sycl::queue& q, uint8_t* flush, int rounds) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // q8p_simtxmx_ahead() is a static const bool cached on first call: pin AHEAD=0 before any device or q8p call so
+    // both the verification and the bench baseline test Wave-2S Fast (and Wave-2R SimtXmxQ80) deterministically.
+    ::setenv("B70_MUSE_Q8P_SIMTXMX_AHEAD", "0", 1);
     int rounds = 8;
     for (int i = 1; i + 1 < argc; ++i)
         if (std::string(argv[i]) == "--rounds") rounds = std::max(1, std::atoi(argv[i + 1]));
+    check(!q8::q8p_simtxmx_ahead(), "B70_MUSE_Q8P_SIMTXMX_AHEAD=0 pinned before cached predicate");
     sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order());
     Buf<uint8_t> flush(q, size_t(128) << 20);
 #ifdef MUSE_2S_SWEEP

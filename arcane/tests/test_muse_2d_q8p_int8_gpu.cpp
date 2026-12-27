@@ -14,10 +14,20 @@
 //
 // Compile with the flags of scripts/build.sh; the bit comparisons mean nothing with others. Times are never a check. The
 // activations are synthetic, so the errors compare kernels and scales and are not the errors on model activations.
+#include <cstdio>
+
+#if defined(B70_XE_LPG) || defined(B70_SHARED_HOST_ONLY)
+int main() {
+    std::printf("GPU_MUSE_2D SKIPPED (B70_XE_LPG or B70_SHARED_HOST_ONLY)\n");
+    return 0;
+}
+#else
+
 #include "../src/models/muse_glimmer_q8p_int8.hpp"
 #include "xe2_ops.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -29,6 +39,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
 
 #ifndef Q8P_PART
 #define Q8P_PART 7
@@ -228,6 +242,256 @@ void rows_as_launch_gemm(int M, F f) {   // the chunks of its loops: f(first row
         m += n;
     }
 }
+// Exact-sized X (M * K floats) parity of production q8::try_exact() against launch_gemm on the raw Q8_0 rows, plus
+// output guard verification so an over-write past row M cannot pass silently.
+void exact_check_one(sycl::queue& q, const uint8_t* raw_p, const uint8_t* w_p, const float* x_p, Buffer<float>& y_ref, Buffer<float>& z,
+                     int N, int K, int M, bool long_rows, int force_cols, const std::string& what) {
+    const size_t out = size_t(M) * N;
+    q.fill(y_ref.p, -7.0f, y_ref.n);
+    if (long_rows) {
+        launch_gemm(q, GGML_Q8_0, raw_p, x_p, y_ref.p, N, K, M);
+    } else {
+        VerifyScope scope(1);
+        launch_gemm(q, GGML_Q8_0, raw_p, x_p, y_ref.p, N, K, M);
+    }
+    const auto want = y_ref.get(out + kGuard);
+    const bool ref_tail = std::all_of(want.end() - long(kGuard), want.end(), [](float v) { return v == -7.0f; });
+    check(ref_tail, what + " reference guard intact");
+    q.fill(z.p, -7.0f, z.n);
+    must(q8::try_exact(q, one(w_p, z.p, N), x_p, K, M, long_rows, force_cols));
+    const auto got = z.get(out + kGuard);
+    check(same_bits(got, want), what + " 0-ULP");
+    const bool tail = std::all_of(got.end() - long(kGuard), got.end(), [](float v) { return v == -7.0f; });
+    check(tail, what + " output guard intact");
+}
+
+// Normal activations with -0.0f spliced in, plus full -0.0f first and last rows (row stride is a multiple of 64 B).
+std::vector<float> exact_x_rows(int M, int K, uint32_t seed, size_t& neg_zero_inputs) {
+    std::vector<float> v = rows(M, K, 0, seed);
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K; ++k)
+            if ((k + m) % 5 == 0) v[size_t(m) * K + k] = -0.0f;
+        if (m == 0 || m == M - 1)
+            for (int k = 0; k < K; ++k) v[size_t(m) * K + k] = -0.0f;
+    }
+    for (float x : v)
+        if (x == 0.0f && std::signbit(x)) ++neg_zero_inputs;
+    return v;
+}
+
+// Astra P1.3: real production try_exact() (B70_MUSE_KQ_NO_EXACT is NOT defined here) on M = 9..15, 25, 31 with exact M*K
+// X buffers, odd K/256 = 5 (K = 1280), -0.0f inputs, family 0/1/2 widths, mixed multi-matrix pointers, force_cols rollback,
+// and fresh-process B70_MUSE_Q8P_SIMTXMX_AHEAD / FAST env rollbacks.
+void exact_m9_31_inprocess(sycl::queue& q, size_t& neg_zero_inputs) {
+    const int ms[] = {9, 10, 11, 12, 13, 14, 15, 25, 31};
+    struct Sh { int N, K; };
+    const Sh shapes[] = {{4096, 1280}, {528, 1280}, {384, 1280}, {4096, kE}, {512, kE}, {128, kE}};
+    int si = 0;
+    for (const Sh s : shapes) {
+        const auto host = random_blocks(GGML_Q8_0, s.N, s.K, 0x2d00u + uint32_t(si++));
+        Buffer<uint8_t> raw(q, host.size()), w(q, host.size());
+        q.memcpy(raw.p, host.data(), host.size()).wait_and_throw();
+        to_card(q, host.data(), w.p, s.N, s.K);
+        for (int M : ms) {
+            const auto hx = exact_x_rows(M, s.K, uint32_t(s.N * 131 + M * 17 + s.K), neg_zero_inputs);
+            Buffer<float> x_exact(q, hx.size());   // exactly M * K elements
+            x_exact.put(hx);
+            Buffer<float> y_ref(q, size_t(M) * s.N + kGuard), z(q, size_t(M) * s.N + kGuard);
+            const std::string base = "P1.3 " + shape(s.N, s.K, M) + " ";
+            exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, s.N, s.K, M, false, 0, base + "default");
+            for (int fc : {1, 2, 4})
+                exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, s.N, s.K, M, false, fc, base + "force_cols=" + std::to_string(fc));
+            if (s.N == 4096 && s.K == kE)
+                exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, s.N, s.K, M, true, 0, base + "long_rows");
+        }
+    }
+
+    // Multi-matrix call with family 0 (4096, 1024) and family 1 (384) mixed at K = 1280: checks per-family chunking and y pointer advance.
+    {
+        const int ns[3] = {4096, 384, 1024}, K = 1280;
+        const size_t sum_n = size_t(ns[0] + ns[1] + ns[2]);
+        const size_t at[3] = {0, size_t(ns[0]) * 1360, size_t(ns[0] + ns[1]) * 1360};   // 1360 raw bytes per row at K = 1280
+        const size_t total_bytes = sum_n * 1360;
+        static_assert(size_t(4096) * 1360 % 64 == 0 && size_t(384) * 1360 % 64 == 0, "64B aligned matrix slices");
+        const auto host = random_blocks(GGML_Q8_0, int(sum_n), K, 0x5a17u);
+        Buffer<uint8_t> raw(q, total_bytes), w(q, total_bytes);
+        q.memcpy(raw.p, host.data(), total_bytes).wait_and_throw();
+        for (int i = 0; i < 3; ++i) to_card(q, host.data() + at[i], w.p + at[i], ns[i], K);
+        for (int M : ms) {
+            const auto hx = exact_x_rows(M, K, uint32_t(9901 + M), neg_zero_inputs);
+            Buffer<float> x_exact(q, hx.size());
+            x_exact.put(hx);
+            Buffer<float> y_ref(q, size_t(M) * sum_n + kGuard), z(q, size_t(M) * sum_n + kGuard);
+            q.fill(y_ref.p, -7.0f, y_ref.n);
+            {
+                VerifyScope scope(1);
+                size_t out_off = 0;
+                for (int i = 0; i < 3; ++i) {
+                    launch_gemm(q, GGML_Q8_0, raw.p + at[i], x_exact.p, y_ref.p + out_off, ns[i], K, M);
+                    out_off += size_t(M) * size_t(ns[i]);
+                }
+            }
+            const auto want = y_ref.get(size_t(M) * sum_n + kGuard);
+            kq::Mats m{.type = GGML_Q8_0_P};
+            size_t out_off = 0;
+            for (int i = 0; i < 3; ++i) {
+                m.add(w.p + at[i], z.p + out_off, ns[i]);
+                out_off += size_t(M) * size_t(ns[i]);
+            }
+            for (int fc : {0, 1, 2}) {
+                q.fill(z.p, -7.0f, z.n);
+                must(q8::try_exact(q, m, x_exact.p, K, M, false, fc));
+                const auto got = z.get(size_t(M) * sum_n + kGuard);
+                const std::string tag = "P1.3 mixed-family " + shape(int(sum_n), K, M) + " cols=" + std::to_string(fc);
+                check(same_bits(got, want), tag + " 0-ULP");
+                check(std::all_of(got.end() - long(kGuard), got.end(), [](float v) { return v == -7.0f; }), tag + " guard");
+            }
+        }
+    }
+
+    // Negative weights (-1, scale 1.0) with an all -0.0f X: products are +0.0f, summed in the same order in both paths.
+    {
+        const int N = 512, K = 1280, M = 11;
+        std::vector<uint8_t> neg(q8::weight_bytes(N, K));
+        for (size_t b = 0; b < neg.size(); b += 34) {
+            neg[b] = 0x00; neg[b + 1] = 0x3c;   // FP16 1.0
+            std::fill_n(neg.begin() + long(b) + 2, 32, uint8_t(int8_t(-1)));
+        }
+        Buffer<uint8_t> raw(q, neg.size()), w(q, neg.size());
+        raw.put(neg);
+        to_card(q, neg.data(), w.p, N, K);
+        std::vector<float> hx(size_t(M) * K, -0.0f);
+        for (float v : hx)
+            if (v == 0.0f && std::signbit(v)) ++neg_zero_inputs;
+        Buffer<float> x_exact(q, hx.size());
+        x_exact.put(hx);
+        Buffer<float> y_ref(q, size_t(M) * N + kGuard), z(q, size_t(M) * N + kGuard);
+        exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, N, K, M, false, 0, "P1.3 neg-w all -0.0f");
+    }
+
+    // Wave-2AA Astra P1.1 signed-zero underflow counterexample: scale 0x0001 (2^-24), alternating codes -1,0,
+    // X = 2^-126 -> every lane FMA rounds -2^-150 to -0.0f; GemvMRKernel stores tot + 0.0f == +0.0f.
+    // Check M = 6, 7, 8 (SimtXmxQ80M8), 11 (Col16), 16 (Col16), and force_cols=2 (Fast/SimtXmxQ80) + 22..24 tails.
+    {
+        const int N = 512, K = 1280;
+        std::vector<uint8_t> uf(q8::weight_bytes(N, K));
+        for (size_t b = 0; b < uf.size(); b += 34) {
+            uf[b] = 0x01; uf[b + 1] = 0x00;   // FP16 2^-24
+            for (int i = 0; i < 32; ++i) uf[b + 2 + i] = uint8_t(int8_t((i & 1) ? 0 : -1));
+        }
+        Buffer<uint8_t> raw(q, uf.size()), w(q, uf.size());
+        raw.put(uf);
+        to_card(q, uf.data(), w.p, N, K);
+        for (int M : {6, 7, 8, 11, 16, 22, 23, 24}) {
+            std::vector<float> hx(size_t(M) * K, std::ldexp(1.0f, -126));
+            Buffer<float> x_exact(q, hx.size());
+            x_exact.put(hx);
+            Buffer<float> y_ref(q, size_t(M) * N + kGuard), z(q, size_t(M) * N + kGuard);
+            exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, N, K, M, false, 0,
+                            "W2AA signed-zero underflow M=" + std::to_string(M) + " default");
+            exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, N, K, M, false, 2,
+                            "W2AA signed-zero underflow M=" + std::to_string(M) + " force_cols=2");
+        }
+    }
+}
+
+int run_exact_env_child(bool exp_ahead, bool exp_fast) {
+    try {
+        sycl::queue q(sycl::gpu_selector_v, [](sycl::exception_list l) { for (auto& e : l) std::rethrow_exception(e); },
+                      sycl::property::queue::in_order{});
+        check(q8::q8p_simtxmx_ahead() == exp_ahead, "child q8p_simtxmx_ahead matches env");
+        check(q8::q8p_simtxmx_fast() == exp_fast, "child q8p_simtxmx_fast matches env");
+        for (int M = 1; M <= 32; ++M) {
+            const int expect_rows = (exp_fast && exp_ahead) ? std::min(16, M) : (M >= 16 ? 16 : std::min(8, M));
+            check(q8::exact_pass_rows(M, 0, 0) == expect_rows,
+                  "child exact_pass_rows M=" + std::to_string(M) + " got=" + std::to_string(q8::exact_pass_rows(M, 0, 0)) +
+                  " want=" + std::to_string(expect_rows));
+        }
+        size_t neg_zero_inputs = 0;
+        struct Sh { int N, K; };
+        for (const Sh s : {Sh{4096, 1280}, Sh{384, 1280}, Sh{528, 1280}, Sh{128, kE}}) {
+            const auto host = random_blocks(GGML_Q8_0, s.N, s.K, 0x7c11u + uint32_t(s.N + s.K));
+            Buffer<uint8_t> raw(q, host.size()), w(q, host.size());
+            q.memcpy(raw.p, host.data(), host.size()).wait_and_throw();
+            to_card(q, host.data(), w.p, s.N, s.K);
+            for (int M : {9, 10, 11, 12, 13, 14, 15, 25, 31}) {
+                const auto hx = exact_x_rows(M, s.K, uint32_t(1234 + M * 7 + s.N), neg_zero_inputs);
+                Buffer<float> x_exact(q, hx.size());
+                x_exact.put(hx);
+                Buffer<float> y_ref(q, size_t(M) * s.N + kGuard), z(q, size_t(M) * s.N + kGuard);
+                exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, s.N, s.K, M, false, 0,
+                                "child " + shape(s.N, s.K, M) + (exp_ahead ? " AHEAD=1" : " AHEAD=0") + (exp_fast ? " FAST=1" : " FAST=0"));
+            }
+        }
+        check(neg_zero_inputs > 0, "child -0.0f inputs exercised");
+        std::printf("EXACT_ENV_CHILD AHEAD=%d FAST=%d neg_zero_inputs=%zu checks=%d failures=%d %s\n", int(exp_ahead), int(exp_fast),
+                    neg_zero_inputs, checks, failures, failures ? "FAIL" : "PASS");
+        std::fflush(stdout);
+        return failures ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::printf("EXACT_ENV_CHILD exception: %s\n", e.what());
+        std::fflush(stdout);
+        return 2;
+    }
+}
+
+void exact_env_rollback_matrix() {
+    char exe_buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n <= 0) {
+        check(false, "readlink /proc/self/exe for exact env rollback matrix");
+        return;
+    }
+    exe_buf[n] = '\0';
+    const std::string path = exe_buf;
+    struct Cfg { const char* label; int ahead, fast; };   // -1 leaves the variable unset
+    const Cfg cfgs[] = {
+        {"unset defaults (AHEAD=1 FAST=1)", -1, -1},
+        {"explicit AHEAD=1 FAST=1", 1, 1},
+        {"rollback AHEAD=0 FAST=1", 0, 1},
+        {"rollback AHEAD=1 FAST=0", 1, 0},
+        {"rollback AHEAD=0 FAST=0", 0, 0},
+    };
+    for (const Cfg& cfg : cfgs) {
+        const bool exp_ahead = cfg.ahead < 0 || cfg.ahead != 0;
+        const bool exp_fast = cfg.fast < 0 || cfg.fast != 0;
+        // Prepare envp and argv completely before fork(); the child only calls execve() or _exit().
+        std::vector<std::string> env_strings;
+        for (char** e = environ; *e; ++e) {
+            const std::string s = *e;
+            if (s.rfind("B70_MUSE_Q8P_SIMTXMX_AHEAD=", 0) == 0 || s.rfind("B70_MUSE_Q8P_SIMTXMX_FAST=", 0) == 0 ||
+                s.rfind("B70_MUSE_Q8P_SIMTXMX_M8=", 0) == 0) continue;
+            env_strings.push_back(s);
+        }
+        const std::string ka = "B70_MUSE_Q8P_SIMTXMX_AHEAD=" + std::to_string(cfg.ahead);
+        const std::string kf = "B70_MUSE_Q8P_SIMTXMX_FAST=" + std::to_string(cfg.fast);
+        if (cfg.ahead >= 0) env_strings.push_back(ka);
+        if (cfg.fast >= 0) env_strings.push_back(kf);
+        std::vector<char*> envp;
+        for (auto& s : env_strings) envp.push_back(s.data());
+        envp.push_back(nullptr);
+        std::string a1 = exp_ahead ? "1" : "0", a2 = exp_fast ? "1" : "0", flag = "--exact-env-child";
+        const char* const exe = path.c_str();
+        char* cargv[] = {const_cast<char*>(exe), flag.data(), a1.data(), a2.data(), nullptr};
+        char* const* const cenvp = envp.data();
+
+        std::fflush(stdout);
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            ::execve(exe, cargv, cenvp);
+            _exit(127);
+        }
+        if (pid < 0) {
+            check(false, std::string("fork failed for ") + cfg.label);
+            continue;
+        }
+        int status = 0;
+        pid_t w;
+        do { w = ::waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+        check(w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, std::string("exact env rollback child: ") + cfg.label);
+    }
+}
+
 void exact_tests(sycl::queue& q, const Tensors& model) {
     const auto host = random_blocks(GGML_Q8_0, kFf, kE, 2);
     Buffer<uint8_t> raw(q, host.size()), w(q, host.size());
@@ -354,8 +618,13 @@ void exact_tests(sycl::queue& q, const Tensors& model) {
             compare(z, y.get(y.n), one(w.p, z.p, N), K, 2, false, 0, "exact fma trap N=" + std::to_string(N));
         }
     }
-    std::printf("NUM  exact: SimtXmxQ80 / GemvMRKernel %zu, SimtQ80PKpar / launch_gemv_kpar %zu, launch_gemm %zu, prefill Q8_0_P / Q8_0 %zu cells, 0-ULP: %s\n",
-                cells[0], cells[1], cells[2], cells[3], failures ? "see FAIL" : "yes");
+    // Astra P1.3: production try_exact() at M=9..15, 25, 31 with exact M*K X buffers, K=1280, -0.0f and env/force_cols rollbacks.
+    size_t neg_zero_inputs = 0;
+    exact_m9_31_inprocess(q, neg_zero_inputs);
+    exact_env_rollback_matrix();
+    check(neg_zero_inputs > 0, "signed -0.0f inputs were fed to try_exact");
+    std::printf("NUM  exact: SimtXmxQ80 / GemvMRKernel %zu, SimtQ80PKpar / launch_gemv_kpar %zu, launch_gemm %zu, prefill Q8_0_P / Q8_0 %zu cells, neg_zero_inputs=%zu, 0-ULP: %s\n",
+                cells[0], cells[1], cells[2], cells[3], neg_zero_inputs, failures ? "see FAIL" : "yes");
 }
 
 #endif
@@ -671,6 +940,10 @@ void device_tests(const Options& o) {
 } // namespace
 
 int main(int argc, char** argv) {
+#if Q8P_PART & 1
+    if (argc == 4 && std::string(argv[1]) == "--exact-env-child")
+        return run_exact_env_child(std::strcmp(argv[2], "1") == 0, std::strcmp(argv[3], "1") == 0);
+#endif
     Options o;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -694,3 +967,4 @@ int main(int argc, char** argv) {
     std::printf("GPU_MUSE_2D%s %s checks=%d failures=%d\n", !o.only.empty() || !o.bench || !o.cell.empty() || Q8P_PART != 7 ? "_PARTIAL" : "", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }
+#endif

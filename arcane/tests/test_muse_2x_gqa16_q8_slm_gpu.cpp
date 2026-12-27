@@ -670,6 +670,86 @@ void exceptional_v_note(Rig& r) {
     std::printf("\n");
 }
 
+// Astra P2.7: deterministic counterexample where the FP32 softmax reference and the FP16-p kernels diverge, while
+// Roles, Slm and q8kv::v_cold must still agree with each other. Two visible keys with scores ~0 and ~-18; key 1 holds
+// V code 127 with scale 60000. exp(-18) = 1.523e-8 is below the FP16 subnormal half-way point 2^-25 = 2.98e-8, so its
+// FP16 probability p rounds to 0. On this corner BOTH Roles and q8kv::v_cold read the FP16-rounded p (not the FP32 s),
+// so BOTH produce ~0.0 where the FP32 reference produces ~0.11605. The parity contract is Roles == v_cold == Slm, and
+// the FP32 gap is documented and asserted non-vacuous here (not "fixed" by silently changing the arithmetic).
+void exceptional_v_counterexample(Rig& r) {
+    const Case c{1, 1, 0, nullptr};
+    HostCache h = make_cache(c.pos + c.M + 64, 9091u);
+    const std::vector<float> qv(size_t(kHeads) * kHd, 0.5f);
+    for (int t = 0; t < 2; ++t)
+        for (int kh = 0; kh < kKvHeads; ++kh) {
+            const size_t row = size_t(t) * kKvHeads + kh;
+            for (int d = 0; d < kHd; ++d) {
+                h.k[row * kHd + d] = int8_t(t ? -100 : 0);
+                h.v[row * kHd + d] = int8_t(t ? 127 : 0);
+            }
+            for (int b = 0; b < 4; ++b) {
+                h.ks[row * 4 + b] = half(18.0f / (100.0f * 0.5f * float(kHd) * kScale));
+                h.vs[row * 4 + b] = half(t ? 60000.0f : 0.02f);
+            }
+        }
+    r.upload(h, qv);
+    mu::GqaXmxQ8Args a{};
+    if (!prepare<false>(r, a, c, 1)) {
+        check(false, "exceptional-V counterexample prepare refused");
+        return;
+    }
+    const std::vector<std::vector<int>> vis{visible<false>(c, a, 0)};
+    check(vis[0].size() == 2, "exceptional-V counterexample has exactly two visible keys");
+
+    // Host model of q8kv::v_cold's arithmetic (FP16 p -> float weight w; safe scales use FP16 code*scale, scales >= 512
+    // use FP32 code*scale; accumulated in FP32 and normalized by the FP32 mass). Score 0 -> s=1 -> p=half(1); score s1 -> p=half(exp(s1)).
+    float dot0 = 0.0f, dot1 = 0.0f;
+    for (int d = 0; d < kHd; ++d) {
+        dot0 += qv[d] * dequant_ref(h.k[d], h.ks[d / 32]);
+        dot1 += qv[d] * dequant_ref(h.k[size_t(kKvHeads) * kHd + d], h.ks[size_t(kKvHeads) * 4 + d / 32]);
+    }
+    const float s0 = dot0 * kScale, s1 = dot1 * kScale;
+    const float top = std::max(s0, s1);
+    const float exp_s0 = std::exp(s0 - top), exp_s1 = std::exp(s1 - top);
+    const float mass = exp_s0 + exp_s1;
+    const float w0 = float(half(exp_s0)), w1 = float(half(exp_s1));   // v_cold's weights are FP16 p elements
+
+    std::vector<float> vcold(size_t(kHeads) * kHd, 0.0f);
+    for (int head = 0; head < kHeads; ++head) {
+        const int kvh = head / 16;
+        const size_t row0 = size_t(0 * kKvHeads + kvh), row1 = size_t(1 * kKvHeads + kvh);
+        for (int d = 0; d < kHd; ++d) {
+            const float sc0 = float(h.vs[row0 * 4 + d / 32]), sc1 = float(h.vs[row1 * 4 + d / 32]);
+            const float code0 = float(int(h.v[row0 * kHd + d])), code1 = float(int(h.v[row1 * kHd + d]));
+            const float y0 = std::fabs(sc0) >= 512.0f ? code0 * sc0 : float(half(half(code0) * h.vs[row0 * 4 + d / 32]));
+            const float y1 = std::fabs(sc1) >= 512.0f ? code1 * sc1 : float(half(half(code1) * h.vs[row1 * 4 + d / 32]));
+            const float acc = (0.0f + y0 * w0) + y1 * w1;
+            vcold[size_t(head) * kHd + d] = mass > 0.0f ? acc / mass : 0.0f;
+        }
+    }
+
+    const std::vector<float> got_roles = r.run<false>(a, kRoles);
+    const std::vector<float> got_slm2 = r.run<false>(a, kSlmT2);
+    const std::vector<float> got_slm1 = r.run<false>(a, kSlmT1);
+    const std::vector<float> want_fp32 = reference_rows(c, qv, h, vis, {0});
+    const Cmp e_roles = compare_rows(got_roles, vcold, {0});
+    const Cmp e_slm2 = compare_rows(got_slm2, vcold, {0});
+    const Cmp e_slm1 = compare_rows(got_slm1, vcold, {0});
+    check(e_roles.finite && e_roles.max_abs <= 1e-4,
+          "Roles matches q8kv::v_cold FP16-p model on exceptional V max_abs=" + std::to_string(e_roles.max_abs));
+    check(e_slm2.finite && e_slm2.max_abs <= 1e-4,
+          "Slm T_WG=2 matches q8kv::v_cold FP16-p model on exceptional V max_abs=" + std::to_string(e_slm2.max_abs));
+    check(e_slm1.finite && e_slm1.max_abs <= 1e-4,
+          "Slm T_WG=1 matches q8kv::v_cold FP16-p model on exceptional V max_abs=" + std::to_string(e_slm1.max_abs));
+    // Non-vacuity: the FP32 reference must show the lifted V1 contribution (~0.11605) and the FP16-p kernels drop it.
+    check(want_fp32[0] > 0.10f && want_fp32[0] < 0.13f, "exceptional-V FP32 reference is ~0.11605, got " + std::to_string(want_fp32[0]));
+    check(std::fabs(got_roles[0] - want_fp32[0]) > 0.05f, "exceptional-V counterexample exercises the FP16-p limit");
+    std::printf("NOTE exceptional-V counterexample: scores=%.4f/%.4f exp(-18)=%.3e FP16_p1=%.3e | Roles=%.6f SlmT2=%.6f "
+                "v_cold_model=%.6f FP32_ref=%.5f (Roles and q8kv::v_cold both read FP16 p, so both round exp(-18) to 0)\n",
+                s0, s1, exp_s1, w1, got_roles[0], got_slm2[0], vcold[0], want_fp32[0]);
+    std::fflush(stdout);
+}
+
 template <bool WIDE>
 void roles_fit_and_parity(Rig& r, int M, int pos) {
     const Case c{M, pos, 0, nullptr};
@@ -980,6 +1060,7 @@ void verify_tests(sycl::queue& q) {
     poison_case<true>(r, {24, 512, 127, &wide_tree}, 4);
     public_dispatch_and_edge_poison(r);
     exceptional_v_note(r);
+    exceptional_v_counterexample(r);
     std::printf("== verify: Wave-2Z Roles fit_splits, equal-split T_WG=2 parity, kv_pos=0, last_key, begin>=end ==\n");
     for (int M : {1, 8, 9, 16, 17, 24, 31, 32}) {
         for (int pos : {4096, 32768}) {

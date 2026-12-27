@@ -1,8 +1,8 @@
-// Wave-2Z Track B1: 0-ULP SimtXmxQ80Col16, decoupled from the Muse graph and the other exact launchers.
-//   --verify       strict memcmp against SimtXmxQ80<16,1> for every M=1..16, shape and edge case, guards and env wiring (default)
-//   --bench        cold-DRAM ABBA, Wave-2S Fast (including its 8+rest split) versus Ahead, M=1,4,5,8 (the same kernel in both arms),9,10,12,14,15,16
+// Wave-2Z/2AA Track B1: 0-ULP SimtXmxQ80Col16 and SimtXmxQ80M8, decoupled from the Muse graph and the other exact launchers.
+//   --verify       strict memcmp against SimtXmxQ80<16,1> for every M=1..16, shape, edge case, exact-X allocation and rollback (default)
+//   --bench        cold-DRAM ABBA, Wave-2S Fast versus M8 at M=5..8 and versus Col16 at M=9..16
 //   --rounds N     ABBA rounds, default 6
-//   -DMUSE_2Z_SWEEP replaces --bench with Hint / R / BUFS / DYN_M variants (kept out of the default kernel image)
+//   -DMUSE_2Z_SWEEP replaces --bench with 2x8 / 4x4, BUFS, G and DYN_M variants (kept out of the default kernel image)
 // The orchestrator supplies the device/AOT build and Card-0 run. Use the FP flags of build.sh.
 #define B70_MUSE_KQ_NO_EXACT 1
 #include "../src/models/muse_glimmer_q8p_int8.hpp"
@@ -156,10 +156,6 @@ kq::Args shifted(kq::Args a, int rows) {
     if (a.n3) a.y3 += size_t(rows) * a.n3;
     return a;
 }
-void env(const char* name, const char* value) {
-    if (value) ::setenv(name, value, 1);
-    else ::unsetenv(name);
-}
 // Wave-2S Fast routing (FAST=1, AHEAD=0) launched directly: no environment reads or writes, so the same lambdas serve --verify and the timed ABBA loop.
 template <int MR>
 void fast_rows(sycl::queue& q, const kq::Args& a, int width) {
@@ -191,17 +187,40 @@ void fast_rows(sycl::queue& q, const kq::Args& a, int width) {
     }
 }
 template <int MR>
-Launch ahead_launch(sycl::queue& q) {   // what wide_rows() launches for MR rows with default FAST=1 AHEAD=1 (assumes default env)
+void ahead_rows(sycl::queue& q, const kq::Args& a, int width) {   // production wide_rows(), including its 8+rest split on rollback
+    const bool fast = q8::q8p_simtxmx_fast(), ahead = q8::q8p_simtxmx_ahead(), m8 = q8::q8p_simtxmx_m8();
+    if constexpr (MR >= 6 && MR <= 8) {
+        if (fast && ahead && m8) return q8::submit_wide_rows<8>(q, a, width, 0, true, true, true);
+    }
+    if constexpr (MR > 8 && MR < 16) {
+        if (fast && ahead) return q8::submit_wide_rows<16>(q, a, width, 0, true, true, m8);
+        kq::Args first = a;
+        first.M = 8;
+        ahead_rows<8>(q, first, width);
+        ahead_rows<MR - 8>(q, shifted(a, 8), width);
+    } else {
+        q8::submit_wide_rows<MR>(q, a, width, 0, fast, ahead, m8);
+    }
+}
+template <int MR>
+Launch ahead_launch(sycl::queue& q) {
+    return [&q](const kq::Args& a, int width) { ahead_rows<MR>(q, a, width); };
+}
+template <int MR>
+Launch bench_ahead_launch(sycl::queue& q) {   // candidate/production kernels directly, no submit_wide_rows env branch
     return [&q](const kq::Args& a, int width) {
-        q8::submit_wide_rows<(MR > 8 ? 16 : MR)>(q, a, width, 0, true);
+        if constexpr (MR > 8) q8::submit_cols<q8::SimtXmxQ80Col16<16>>(q, a, width);   // DYN_M: a.M rows
+        else if constexpr (MR >= 5) q8::submit_cols<q8::SimtXmxQ80M8>(q, a, width);   // M=5 remains a candidate; 6..8 are production
+        else fast_rows<MR>(q, a, width);
     };
 }
 template <int MR>
-Launch bench_ahead_launch(sycl::queue& q) {   // production Ahead kernels directly, no submit_wide_rows env branch
-    return [&q](const kq::Args& a, int width) {
-        if constexpr (MR > 8) q8::submit_cols<q8::SimtXmxQ80Col16<16>>(q, a, width);   // DYN_M: a.M rows
-        else fast_rows<MR>(q, a, width);
-    };
+Launch m8_off_launch(sycl::queue& q) {
+    return [&q](const kq::Args& a, int width) { q8::submit_wide_rows<MR>(q, a, width, 0, true, true, false); };
+}
+template <int MR>
+Launch ahead_off_launch(sycl::queue& q) {
+    return [&q](const kq::Args& a, int width) { q8::submit_wide_rows<MR>(q, a, width, 0, true, false, true); };
 }
 template <int MR>
 Launch fast_launch(sycl::queue& q) {   // AHEAD=0 comparison: direct SimtXmxQ80Fast (and its 8+rest split)
@@ -287,29 +306,38 @@ template <class F>
 void each_rows(F&& f) {
     [&]<size_t... I>(std::index_sequence<I...>) { (f.template operator()<kRows[I]>(), ...); }(std::make_index_sequence<std::size(kRows)>{});
 }
-constexpr int kBenchRows[] = {1, 4, 5, 8, 9, 10, 12, 14, 15, 16};
+constexpr int kBenchRows[] = {5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
 template <class F>
 void each_bench_rows(F&& f) {
     [&]<size_t... I>(std::index_sequence<I...>) { (f.template operator()<kBenchRows[I]>(), ...); }(std::make_index_sequence<std::size(kBenchRows)>{});
 }
 
+#ifndef MUSE_2Z_SWEEP   // the sweep checks its own arms: keep the kernels of --verify out of its image
+bool env_on(const char* name) {
+    const char* const v = std::getenv(name);
+    return !v || std::strcmp(v, "0") != 0;
+}
 void env_wiring() {
-    // Read once with default env. q8p_simtxmx_fast()/ahead() may be cached in static const bool, so never toggle setenv afterwards in-process;
-    // the AHEAD=0 and FAST=0 rollbacks are verified by launching their kernels directly instead.
-    env("B70_MUSE_Q8P_SIMTXMX_FAST", nullptr);
-    env("B70_MUSE_Q8P_SIMTXMX_AHEAD", nullptr);
-    check(q8::q8p_simtxmx_fast() && q8::q8p_simtxmx_ahead(), "env defaults FAST=1 AHEAD=1");
-    for (int m = 9; m <= 16; ++m) check(q8::exact_pass_rows(m, 0, 0) == m, "single pass M=" + std::to_string(m));
+    // Each predicate is cached. External M8=1/0, AHEAD=0 and FAST=0 runs therefore verify both the environment read and real dispatch.
+    const bool fast = q8::q8p_simtxmx_fast(), ahead = q8::q8p_simtxmx_ahead(), m8 = q8::q8p_simtxmx_m8();
+    check(fast == env_on("B70_MUSE_Q8P_SIMTXMX_FAST"), "env FAST predicate");
+    check(ahead == env_on("B70_MUSE_Q8P_SIMTXMX_AHEAD"), "env AHEAD predicate");
+    check(m8 == env_on("B70_MUSE_Q8P_SIMTXMX_M8"), "env M8 predicate");
+    const bool single = fast && ahead;
+    for (int m = 9; m <= 16; ++m) check(q8::exact_pass_rows(m, 0, 0) == (single || m == 16 ? m : 8), "pass rows M=" + std::to_string(m));
     check(q8::exact_pass_rows(17, 0, 0) == 16, "single pass M=17 first chunk");
     check(q8::exact_pass_rows(12, 1, 0) == 8 && q8::exact_pass_rows(12, 0, 2) == 8, "single pass limited to unforced wide family");
 }
 void verify(sycl::queue& q) {
     env_wiring();
     std::vector<Shape> shapes = kShapes;
+    shapes.push_back({"k256", {528, 16}, 256});
+    shapes.push_back({"k512", {528, 16}, 512});
     shapes.push_back({"small", {528, 16}, 1024});
     shapes.push_back({"three", {1024, 4096, 1536}, 2048});
     shapes.push_back({"four", {4096, 512, 256, 4096}, 6656});
     shapes.push_back({"odd_k", {528}, 1280});   // K/256 = 5: odd ring length for the BUFS ring
+    shapes.push_back({"k14336", {1024, 512}, 14336});
     for (const Shape& s : shapes) {
         for (int edge = 0; edge < 6; ++edge) {
             const Weights w(q, s.ns, s.K, edge == 5 ? 0 : edge);
@@ -319,21 +347,20 @@ void verify(sycl::queue& q) {
             q.memcpy(x16.p, hx.data(), hx.size() * sizeof(float)).wait_and_throw();
             const auto want = golden(q, w, x16.p, s.K);
             each_rows([&]<int MR>() {
+                // Every path sees an exact M*K device allocation, including every rollback and every M=1..8 case.
+                Buf<float> xm(q, size_t(MR) * s.K);
+                q.memcpy(xm.p, hx.data(), size_t(MR) * s.K * sizeof(float)).wait_and_throw();
                 const std::string what = std::string(s.name) + " M=" + std::to_string(MR) + " edge=" + std::to_string(edge);
-                if constexpr (MR >= 9 && MR <= 15) {
-                    // Exact M * K allocation: a read past row M-1 goes beyond the device buffer, and M=9..15 rollbacks run on it too.
-                    Buf<float> xm(q, size_t(MR) * s.K);
-                    q.memcpy(xm.p, hx.data(), size_t(MR) * s.K * sizeof(float)).wait_and_throw();
-                    compare(run(q, ahead_launch<MR>(q), w, xm.p, s.K, MR), want, w, MR, kGuard, what);
-                    compare(run(q, fast_launch<MR>(q), w, xm.p, s.K, MR), want, w, MR, kGuard, what + " rollback AHEAD=0 Fast");
-                    compare(run(q, old_launch<MR>(q), w, xm.p, s.K, MR), want, w, MR, kGuard, what + " rollback FAST=0 Q80");
-                } else {
-                    compare(run(q, ahead_launch<MR>(q), w, x16.p, s.K, MR), want, w, MR, kGuard, what);
+                compare(run(q, ahead_launch<MR>(q), w, xm.p, s.K, MR), want, w, MR, kGuard, what);
+                compare(run(q, fast_launch<MR>(q), w, xm.p, s.K, MR), want, w, MR, kGuard, what + " rollback AHEAD=0/M8=0 Fast");
+                compare(run(q, old_launch<MR>(q), w, xm.p, s.K, MR), want, w, MR, kGuard, what + " rollback FAST=0 Q80");
+                if constexpr (MR == 8) {
+                    compare(run(q, m8_off_launch<8>(q), w, xm.p, s.K, 8), want, w, 8, kGuard, what + " wiring M8=0 -> Fast");
+                    compare(run(q, ahead_off_launch<8>(q), w, xm.p, s.K, 8), want, w, 8, kGuard, what + " wiring AHEAD=0 -> Fast");
                 }
             });
         }
-        // Rollback arms for M=9..16 on a separate deterministic input that also includes an all-+0.0f row and an all--0.0f row.
-        // Compare 0-ULP bits against the golden without requiring -0.0f to occur naturally anywhere else.
+        // A separate deterministic input includes an all-+0.0f row and an all--0.0f row on exact-X allocations for every M.
         const Weights w(q, s.ns, s.K, 4);
         auto hx = activations(size_t(16) * s.K, 91, 4);
         for (int k = 0; k < s.K; ++k) hx[size_t(2) * s.K + k] = 0.0f, hx[size_t(3) * s.K + k] = -0.0f;
@@ -341,25 +368,18 @@ void verify(sycl::queue& q) {
         q.memcpy(x16.p, hx.data(), hx.size() * sizeof(float)).wait_and_throw();
         const auto want = golden(q, w, x16.p, s.K);
         each_rows([&]<int MR>() {
-            if constexpr (MR >= 9) {
-                const std::string tag = std::string(s.name) + " deterministic +-0 rows rollback exact-X M=" + std::to_string(MR);
-                if constexpr (MR < 16) {
-                    Buf<float> xm(q, size_t(MR) * s.K);
-                    q.memcpy(xm.p, hx.data(), size_t(MR) * s.K * sizeof(float)).wait_and_throw();
-                    compare(run(q, fast_launch<MR>(q), w, xm.p, s.K, MR), want, w, MR, kGuard, tag + " AHEAD=0 Fast");
-                    compare(run(q, old_launch<MR>(q), w, xm.p, s.K, MR), want, w, MR, kGuard, tag + " FAST=0 Q80");
-                } else {
-                    compare(run(q, fast_launch<16>(q), w, x16.p, s.K, 16), want, w, 16, kGuard, "wiring AHEAD=0 -> Fast M=16");
-                    compare(run(q, old_launch<16>(q), w, x16.p, s.K, 16), want, w, 16, kGuard, "wiring FAST=0 -> Q80 M=16");
-                }
-            }
+            Buf<float> xm(q, size_t(MR) * s.K);
+            q.memcpy(xm.p, hx.data(), size_t(MR) * s.K * sizeof(float)).wait_and_throw();
+            const std::string tag = std::string(s.name) + " deterministic +-0 rows exact-X M=" + std::to_string(MR);
+            compare(run(q, ahead_launch<MR>(q), w, xm.p, s.K, MR), want, w, MR, kGuard, tag);
+            compare(run(q, fast_launch<MR>(q), w, xm.p, s.K, MR), want, w, MR, kGuard, tag + " AHEAD=0/M8=0 Fast");
+            compare(run(q, old_launch<MR>(q), w, xm.p, s.K, MR), want, w, MR, kGuard, tag + " FAST=0 Q80");
         });
         std::printf("VERIFY %-8s done\n", s.name);
         std::fflush(stdout);
     }
-    env("B70_MUSE_Q8P_SIMTXMX_FAST", nullptr);
-    env("B70_MUSE_Q8P_SIMTXMX_AHEAD", nullptr);
 }
+#endif
 
 double median(std::vector<double> v) {
     std::sort(v.begin(), v.end());
@@ -386,38 +406,48 @@ std::vector<double> abba(sycl::queue& q, const std::vector<Arm>& as, const kq::A
 }
 
 #ifdef MUSE_2Z_SWEEP
-template <int MR, Hint H, bool DYN, int R, int BUFS>
-Launch col16_launch(sycl::queue& q) {
-    return [&q](const kq::Args& a, int width) { q8::submit_cols<q8::SimtXmxQ80Col16<MR, H, DYN, R, BUFS>>(q, a, width); };
+template <class Kr>
+Arm arm(sycl::queue& q, const char* name) {
+    return {name, [&q](const kq::Args& a, int width) { q8::submit_cols<Kr>(q, a, width); }};
 }
 template <int MR>
-void sweep_row(sycl::queue& q, const Shape& s, uint8_t* flush, int rounds) {
-    constexpr Hint P = Hint::stream_l2, N = Hint::none;
-    constexpr int PR = MR > 8 ? 16 : 8;
-    const Weights w(q, s.ns, s.K, 0);
-    const auto hx = activations(size_t(16) * s.K, 5, 0);
-    Buf<float> x(q, hx.size());
-    q.memcpy(x.p, hx.data(), hx.size() * sizeof(float)).wait();
-    const Layout l = w.layout(MR);
-    Buf<float> y(q, l.total);
-    const kq::Args a = w.args(x.p, y.p, s.K, MR);
+void sweep_row(sycl::queue& q, const Shape& s, const Weights& w, const std::vector<float>& hx, const std::vector<float>& want, const float* x16,
+               uint8_t* flush, int rounds) {
+    constexpr Hint N = Hint::none;
     std::vector<Arm> as = {{"Fast", fast_launch<MR>(q)},
-                           {"P-R2-B3", col16_launch<PR, P, true, 2, 3>(q)},
-                           {"N-R2-B3", col16_launch<PR, N, true, 2, 3>(q)}};
-    const auto want = golden(q, w, x.p, s.K);
-    for (const auto& arm : as) compare(run(q, arm.go, w, x.p, s.K, MR), want, w, MR, kGuard, std::string("SWEEP ") + s.name + " " + arm.name);
-    const auto t = abba(q, as, a, w.width(), flush, rounds);
+                           arm<q8::SimtXmxQ80M8>(q, "2x8"),
+                           arm<q8::SimtXmxQ80Col16R4<8, 128, 2, 8, N, 2, true, true>>(q, "2x8-B2"),
+                           arm<q8::SimtXmxQ80Col16R4<8, 64, 3, 8, N, 2, true, true>>(q, "2x8-g64"),
+                           arm<q8::SimtXmxQ80Col16R4<4, 128, 3, 8, N, 4, true, true>>(q, "4x4"),
+                           arm<q8::SimtXmxQ80Col16R4<4, 128, 2, 8, N, 4, true, true>>(q, "4x4-B2"),
+                           arm<q8::SimtXmxQ80Col16R4<4, 64, 3, 8, N, 4, true, true>>(q, "4x4-g64")};
+    if constexpr (MR == 8) {
+        as.push_back(arm<q8::SimtXmxQ80Col16R4<8, 128, 3, 8, N, 2, true, false>>(q, "2x8-MR8"));
+        as.push_back(arm<q8::SimtXmxQ80Col16R4<4, 128, 3, 8, N, 4, true, false>>(q, "4x4-MR8"));
+    }
+    Buf<float> xm(q, size_t(MR) * s.K);
+    q.memcpy(xm.p, hx.data(), size_t(MR) * s.K * sizeof(float)).wait();
+    for (const auto& v : as) compare(run(q, v.go, w, xm.p, s.K, MR), want, w, MR, kGuard, std::string("SWEEP ") + s.name + " " + v.name);
+    Buf<float> y(q, w.layout(MR).total);
+    const auto t = abba(q, as, w.args(x16, y.p, s.K, MR), w.width(), flush, rounds);
     std::printf("SWEEP %-8s M=%2d", s.name, MR);
-    for (size_t i = 0; i < as.size(); ++i) std::printf(" | %s %.1f x%.2f", as[i].name.c_str(), t[i], t[0] / t[i]);
+    for (size_t i = 0; i < as.size(); ++i) std::printf(" | %s %.1f x%.3f", as[i].name.c_str(), t[i], t[0] / t[i]);
     std::printf("\n");
     std::fflush(stdout);
 }
 void bench(sycl::queue& q, uint8_t* flush, int rounds) {
-    for (const Shape& s : {kShapes[0], kShapes[1], kShapes[2], kShapes[3]}) {
-        sweep_row<5>(q, s, flush, rounds);
-        sweep_row<8>(q, s, flush, rounds);
-        sweep_row<9>(q, s, flush, rounds);
-        sweep_row<16>(q, s, flush, rounds);
+    for (size_t si = 0; si < 4; ++si) {
+        const Shape& s = kShapes[si];
+        const Weights w(q, s.ns, s.K, 0);
+        const auto hx = activations(size_t(16) * s.K, 5, 0);
+        Buf<float> x(q, hx.size());
+        q.memcpy(x.p, hx.data(), hx.size() * sizeof(float)).wait();
+        const auto want = golden(q, w, x.p, s.K);
+        const auto row = [&]<int MR>() { sweep_row<MR>(q, s, w, hx, want, x.p, flush, rounds); };
+        row.template operator()<5>();
+        row.template operator()<6>();
+        row.template operator()<7>();
+        row.template operator()<8>();
     }
 }
 #else
@@ -432,12 +462,12 @@ void bench(sycl::queue& q, uint8_t* flush, int rounds) {
             const Layout l = w.layout(MR);
             Buf<float> y(q, l.total);
             const kq::Args a = w.args(x.p, y.p, s.K, MR);
-            const std::vector<Arm> as = {{"Fast", fast_launch<MR>(q)}, {"Ahead", bench_ahead_launch<MR>(q)}};
+            const std::vector<Arm> as = {{"Fast", fast_launch<MR>(q)}, {MR <= 8 ? "M8" : "Col16", bench_ahead_launch<MR>(q)}};
             const auto t = abba(q, as, a, w.width(), flush, rounds);
             check(t[0] > 0.0 && std::isfinite(t[0]) && t[1] > 0.0 && std::isfinite(t[1]), "positive finite ABBA medians");
             const double gb = double(w.bytes(s.K)) / 1000.0;
-            std::printf("ABBA %-8s M=%2d Fast%s %8.1f us %7.1f GB/s -> Ahead %8.1f us %7.1f GB/s  x%.3f\n",
-                        s.name, MR, MR >= 9 && MR < 16 ? "(8+rest)" : "", t[0], gb / t[0], t[1], gb / t[1], t[0] / t[1]);
+            std::printf("ABBA %-8s M=%2d Fast%s %8.1f us %7.1f GB/s -> %-5s %8.1f us %7.1f GB/s  x%.3f\n",
+                        s.name, MR, MR >= 9 && MR < 16 ? "(8+rest)" : "", t[0], gb / t[0], as[1].name.c_str(), t[1], gb / t[1], t[0] / t[1]);
             std::fflush(stdout);
         });
     }
@@ -461,6 +491,7 @@ int main(int argc, char** argv) {
         sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
         std::printf("DEVICE %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
         Buf<uint8_t> flush(q, kFlushBytes);
+#ifndef MUSE_2Z_SWEEP
         if (do_verify) {
             verify(q);
             std::printf("0-ULP phase: checks=%llu failures=%llu, NaN=%zu Inf=%zu subnormal=%zu -0.0f=%zu\n",
@@ -468,6 +499,9 @@ int main(int argc, char** argv) {
             std::printf("GPU_MUSE_2Z_Q8P_AHEAD %s checks=%llu failures=%llu\n", failures ? "FAIL" : "PASS",
                         (unsigned long long)checks, (unsigned long long)failures);
         }
+#else
+        if (!do_bench) throw std::runtime_error("MUSE_2Z_SWEEP requires --bench (no standalone verify path)");
+#endif
         if (do_bench) {
             bench(q, flush.p, rounds);
             std::printf("GPU_MUSE_2Z_Q8P_AHEAD_BENCH DONE\n");

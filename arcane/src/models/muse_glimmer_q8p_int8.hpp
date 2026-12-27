@@ -7,6 +7,7 @@
 //
 //   Exact, every mode   SimtXmxQ80      the bits of GemvMRKernel<GGML_Q8_0>, N > 512. SimtXmxQ80Fast: the same bits, faster (Wave-2S)
 //                       SimtXmxQ80Col16 the same bits, x once per 16 columns and one pass for 9 .. 16 rows (Wave-2Z)
+//                       SimtXmxQ80M8    the same bits, 2 rows x 8 columns per thread for 6 .. 8 rows (Wave-2AA)
 //                       SimtQ80PKpar    the bits of launch_gemv_kpar<GGML_Q8_0>, which launch_gemm takes for N <= 512
 //                       launch_gemm     prompt chunks of 8 rows on: XmxExactGemmKernel adds up both layouts in the same order
 //                       ExactTeamKernel its bits, but for the shapes whose K it splits (muse_glimmer_exact_team.hpp)
@@ -206,7 +207,7 @@ struct SimtXmxQ80Fast : Props {
                 }
             }
         }
-        es::simd<float, MR * R> y = add_lanes<MR * R>(acc);
+        es::simd<float, MR * R> y = add_lanes<MR * R>(acc) + 0.0f;   // match GemvMRKernel (tot + 0.0f): turns -0.0f into +0.0f
         #pragma unroll
         for (int m = 0; m < MR; ++m)
             es::block_store<float, R>(p.y + size_t(m) * p.N + p.n, es::simd<float, R>(y.template select<R, 1>(m * R)), es::properties{es::alignment<R * 4>});
@@ -337,12 +338,116 @@ struct SimtXmxQ80Col16 : Props {
             wait();
         }
         if (!live) return;
-        es::simd<float, R * 16> y = add_lanes<R * 16>(acc);
+        es::simd<float, R * 16> y = add_lanes<R * 16>(acc) + 0.0f;   // match GemvMRKernel (tot + 0.0f): turns -0.0f into +0.0f
         #pragma unroll
         for (int r = 0; r < R; ++r)
             if (r == 0 || m1 != m0) es::block_store<float, 16>(p.y + size_t(m0 + r) * p.N + p.n, V(y.template select<16, 1>(r * 16)), al);
     }
 };
+
+// The bits of SimtXmxQ80Col16 with R rows and CT of the 16 columns per thread, over the same ring of tiles in SLM. Thread t has
+// the rows of t / (16 / CT). With R=2, CT=8 a code becomes a float once per two rows and x is read by only two column groups.
+//   G      K per read of x and codes
+//   ROT    the row groups rotate over the threads from one work-group to the next
+//   DYN_M  a.M <= MR rows, else a.M == MR
+template <int CT, int G, int BUFS = 3, int MR = 16, Hint H = Hint::none, int R = 4, bool ROT = false, bool DYN_M = true>
+struct SimtXmxQ80Col16R4 : Props {
+    static_assert((MR == 8 || MR == 16) && (R == 2 || R == 4) && (CT == 4 || CT == 8 || CT == 16) && (G == 64 || G == 128));
+    static constexpr int SPLIT = 16 / CT, kCols = 16, kLocal = MR / R * SPLIT;
+    static_assert(kLocal == 4 || kLocal == 8 || kLocal == 16);
+    using Ring = SimtXmxQ80Col16<kLocal == 4 ? 8 : 16, H, true, kLocal == 16 ? 1 : 2, BUFS>;   // of kLocal threads
+    static_assert(Ring::kLocal == kLocal);
+    static constexpr uint32_t DOFF = Ring::DOFF, BUF = Ring::BUF;
+    using V = es::simd<float, 16>;
+    Args a;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<Ring::SLM>();
+        constexpr auto al = es::properties{es::alignment<64>};
+        const int K = a.K, rows = DYN_M ? a.M : MR, steps = K / 256;
+        const int t = int(it.get_local_id(0)), u = ROT ? (t + int(it.get_group(0))) % kLocal : t;
+        const int m0 = u / SPLIT * R, c0 = u % SPLIT * CT;
+        const bool live = m0 < rows;   // the others still load and meet every barrier
+        es::simd<uint32_t, 16> sign = 0x80000000u | uint32_t(uintptr_t(a.X) & 63u);   // try_exact requires 64-byte aligned X
+        const V minus0 = sign.template bit_cast_view<float>();
+        const Plane p = kq::plane(a, int(it.get_group(0)) * 16);
+        const int n = p.n + t * Ring::C;
+        const auto* const w = reinterpret_cast<const uint32_t*>(reinterpret_cast<const int8_t*>(p.w) + size_t(n) * K);
+        const auto* const d = reinterpret_cast<const uint32_t*>(reinterpret_cast<const int8_t*>(p.w) + size_t(p.N) * K + size_t(n) * (K / 16));
+        es::simd<float, R * CT * 16> acc = 0.0f;   // [row][column][lane]
+        typename Ring::Part v;
+        Ring::load(w, d, K, 0, v);
+        Ring::store(0u, t, v);
+        if constexpr (BUFS == 3)
+            if (steps > 1) Ring::load(w, d, K, 1, v);   // K=256 has no tile 1
+        Ring::signal();
+        Ring::wait();
+        #pragma unroll 1
+        for (int b = 0; b < steps; ++b) {
+            const uint32_t buf = uint32_t(b % BUFS) * BUF, next = uint32_t((b + 1) % BUFS) * BUF;
+            if constexpr (BUFS == 3) {   // over tile b - 2, which every thread had read when it signalled in step b - 1
+                if (b + 1 < steps) Ring::store(next, t, v);
+                if (b + 2 < steps) Ring::load(w, d, K, b + 2, v);
+                Ring::signal();
+            } else {
+                if (b + 1 < steps) Ring::load(w, d, K, b + 1, v);
+            }
+            if (live) {
+                es::simd<float, CT * 8> s;   // [column][block]
+                #pragma unroll
+                for (int c = 0; c < CT; c += 4)
+                    s.template select<32, 1>(c * 8) = es::slm_block_load<float, 32>(buf + DOFF + uint32_t(c0 + c) * 32u, al);
+                #pragma unroll 1
+                for (int g = 0; g < 256 / G; ++g) {
+                    es::simd<float, R * G> x;   // [row][block][even, odd][16]
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int m = m0 + r < rows ? m0 + r : rows - 1;   // never past the last row
+                        const float* const xr = a.X + size_t(m) * K + size_t(b) * 256 + g * G;
+                        #pragma unroll
+                        for (int h = 0; h < G / 64; ++h) {
+                            es::simd<float, 64> v64 = es::block_load<float, 64>(xr + h * 64, al);
+                            #pragma unroll
+                            for (int i = 0; i < 2; ++i) {
+                                x.template select<16, 1>(r * G + h * 64 + i * 32) = v64.template select<16, 2>(i * 32);
+                                x.template select<16, 1>(r * G + h * 64 + i * 32 + 16) = v64.template select<16, 2>(i * 32 + 1);
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (int c = 0; c < CT; ++c) {
+                        es::simd<uint32_t, G / 4> q = es::slm_block_load<uint32_t, G / 4>(buf + uint32_t(c0 + c) * 256u + uint32_t(g * G), al);
+                        #pragma unroll
+                        for (int i = 0; i < G / 32; ++i) {   // a block: 32 K
+                            const V f0 = es::simd<int8_t, 16>(q.template bit_cast_view<int8_t>().template select<16, 2>(i * 32));
+                            const V f1 = es::simd<int8_t, 16>(q.template bit_cast_view<int8_t>().template select<16, 2>(i * 32 + 1));
+                            #pragma unroll
+                            for (int r = 0; r < R; ++r) {
+                                const V p0 = product<16>(f0, x.template select<16, 1>(r * G + i * 32), minus0);
+                                const V p1 = product<16>(f1, x.template select<16, 1>(r * G + i * 32 + 16), minus0);
+                                const V both = p0 + p1;
+                                auto sum = acc.template select<16, 1>((r * CT + c) * 16);
+                                sum = esx::fma<float, 16>(s.template replicate_w<16, 1>(c * 8 + g * (G / 32) + i), both, V(sum));
+                            }
+                        }
+                    }
+                }
+            }
+            if constexpr (BUFS == 2) {
+                if (b + 1 < steps) Ring::store(next, t, v);
+                Ring::signal();
+            }
+            Ring::wait();
+        }
+        if (!live) return;
+        es::simd<float, R * CT> y = add_lanes<R * CT>(acc) + 0.0f;   // match GemvMRKernel (tot + 0.0f): turns -0.0f into +0.0f
+        #pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (m0 + r < rows)
+                es::block_store<float, CT>(p.y + size_t(m0 + r) * p.N + p.n + c0, es::simd<float, CT>(y.template select<CT, 1>(r * CT)), es::properties{es::alignment<CT * 4>});
+    }
+};
+using SimtXmxQ80M8 = SimtXmxQ80Col16R4<8, 128, 3, 8, Hint::none, 2, true, true>;
 
 // GemvMRKernel<GGML_Q8_0, MR, *>: lane l sums the codes 2 l and 2 l + 1 of every block. A thread takes R columns.
 template <int MR, int R>
@@ -390,7 +495,7 @@ struct SimtXmxQ80 : Props {
                 }
             }
         }
-        es::simd<float, MR * R> y = add_lanes<MR * R>(acc);
+        es::simd<float, MR * R> y = add_lanes<MR * R>(acc) + 0.0f;   // match GemvMRKernel (tot + 0.0f): turns -0.0f into +0.0f
         #pragma unroll
         for (int m = 0; m < MR; ++m)
             es::block_store<float, R>(p.y + size_t(m) * p.N + p.n, es::simd<float, R>(y.template select<R, 1>(m * R)), es::properties{es::alignment<R * 4>});
@@ -792,7 +897,8 @@ inline constexpr int wide_cols(int width, int MR) noexcept {
 inline constexpr int narrow_cols(int, int MR) noexcept { return MR > 8 ? 1 : 2; }
 
 // B70_MUSE_Q8P_SIMTXMX_FAST (default 1): SimtXmxQ80Fast where it won on cold DRAM (test_muse_2s_q8p_simtxmx_gpu.cpp). 0: wide_cols() columns
-// on SimtXmxQ80, as in Wave-2R. B70_MUSE_Q8P_SIMTXMX_AHEAD (default 1): SimtXmxQ80Col16 for 9 .. 16 rows; FAST=0 turns both off.
+// on SimtXmxQ80, as in Wave-2R. B70_MUSE_Q8P_SIMTXMX_AHEAD (default 1): SimtXmxQ80Col16 for 9 .. 16 rows and SimtXmxQ80M8 for 6 .. 8 rows;
+// B70_MUSE_Q8P_SIMTXMX_M8=0 rolls only 6 .. 8 rows back to Fast. FAST=0 or AHEAD=0 turns both Col16 and M8 off.
 // The bits are the same. Read once, as gqa16_q8_slm_v2_enabled(): getenv races with a setenv elsewhere (undefined behavior), and
 // exact_pass_rows() and submit_wide_rows() must agree, or 9 .. 15 rows would reach a kernel of 16. So a setenv after the first use has no
 // effect: a test passes `fast` and `ahead` to submit_wide_rows(), or takes a process per setting.
@@ -806,6 +912,13 @@ inline bool q8p_simtxmx_fast() noexcept {
 inline bool q8p_simtxmx_ahead() noexcept {
     static const bool on = [] {
         const char* const v = std::getenv("B70_MUSE_Q8P_SIMTXMX_AHEAD");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+inline bool q8p_simtxmx_m8() noexcept {
+    static const bool on = [] {
+        const char* const v = std::getenv("B70_MUSE_Q8P_SIMTXMX_M8");
         return !v || std::strcmp(v, "0") != 0;
     }();
     return on;
@@ -824,13 +937,16 @@ inline constexpr WidePick wide_pick(int width, int K, int MR) noexcept {
     if (width < 6656) return {wide_cols(width, MR), false, false, false};
     return {4, true, !four && K <= 4096, false};
 }
-// a.M == MR rows, or 9 .. 16 with MR == 16 and SimtXmxQ80Col16 (fast, ahead and no force_cols). force_cols: that many columns in the
-// configuration before Wave-2S. fast, ahead: the two switches above, for tests to set.
+// a.M == MR rows, 6 .. 8 with MR == 8 and SimtXmxQ80M8, or 9 .. 16 with MR == 16 and SimtXmxQ80Col16 (the switches on and no force_cols).
+// force_cols: that many columns in the configuration before Wave-2S. fast, ahead, m8: the switches above, for tests to set.
 template <int MR>
-inline void submit_wide_rows(sycl::queue& q, const Args& a, int width, int force_cols, bool fast, bool ahead = q8p_simtxmx_ahead()) {
+inline void submit_wide_rows(sycl::queue& q, const Args& a, int width, int force_cols, bool fast, bool ahead = q8p_simtxmx_ahead(),
+                             bool m8 = q8p_simtxmx_m8()) {
     if (fast && !force_cols) {
         const WidePick p = wide_pick(width, a.K, MR);
-        if constexpr (MR == 16)   // up to 8 rows SimtXmxQ80Fast won; Col16 covers 9..16 with MR=16
+        if constexpr (MR == 8)
+            if (ahead && m8) return submit_cols<SimtXmxQ80M8>(q, a, width);
+        if constexpr (MR == 16)   // Col16 covers 9..16 with MR=16; M8 has its own exact-MR guard above
             if (ahead) return submit_cols<SimtXmxQ80Col16<MR>>(q, a, width);
         if constexpr (MR > 8) {
             return submit_cols<SimtXmxQ80Fast<MR, 1, Hint::stream_l2, true>>(q, a, width);
@@ -864,6 +980,8 @@ inline void with_exact_rows(int rows, F&& f) {
     else with_rows_1to8(rows, f);
 }
 inline void wide_rows(sycl::queue& q, const Args& a, int width, int rows, int force_cols) {
+    if (rows >= 6 && rows <= 8 && !force_cols && q8p_simtxmx_fast() && q8p_simtxmx_ahead() && q8p_simtxmx_m8())
+        return submit_wide_rows<8>(q, a, width, 0, true, true, true);
     if (rows > 8 && rows < 16) {
         if (force_cols || !q8p_simtxmx_fast() || !q8p_simtxmx_ahead()) throw std::logic_error("Muse Q8P: dynamic exact rows");
         return submit_wide_rows<16>(q, a, width, 0, true, true);
