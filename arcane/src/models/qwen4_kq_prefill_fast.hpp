@@ -14,7 +14,12 @@
 // Non-finite rows give NaN. Output slots outside the accurate FP16 range carry an FP32 multiplier, as in Wave-26L.
 // Card 4, quantizer + gate/up + down + reduce against the FP16 kernels, top-8: 1.22-1.30x at 2048 rows, 1.09x at 1024,
 // 1.04-1.07x at 448..512, where reading the weights is the limit.
-// B70_QWEN4_KQ_INT8_PREFILL=0 restores the FP16 kernels; a Q6_K down always uses them.
+// B70_QWEN4_KQ_INT8_PREFILL=0 restores the FP16 kernels.
+// Wave-39 A1, Q6_K down (24 of the 40 layers of UD-Q4_K_XL): w = d * sc[k / 16] * (q - 32), no minimum. A scale covers 16 K,
+// half of an s8 DPAS, so s8 weights cost as many DPAS as FP16 ones plus a scaling of every result (Card 4, 2048 rows: 1.05-1.14x). KqDown<14>
+// therefore reads the INT8 activations of KqGateUp, turns them into FP16 once per tile and runs the FP16 product of PfMoeDown:
+// against the FP16 kernels at top-8, cold DRAM, 1.13-1.26x at 2048 rows, 1.06x at 1024, 1.02-1.04x at 512, where reading the weights is the limit.
+// B70_QWEN4_KQ_Q6_INT8_PREFILL=0 restores the FP16 kernels, gate/up included, for the layers with a Q6_K down.
 // Wave-26U, B70_QWEN4_KQ_FAST_V2 (Card 4, cold DRAM, top-8, 512..2048 rows):
 //   0: Wave-26N. 1 (default): KqPlan groups the routes in 7-21 us instead of 49-84 us. Same results, bit for bit.
 //      Also used by the layers that keep the FP16 kernels.
@@ -120,7 +125,7 @@ struct KqQuantX : Grf128 {
         es::simd<uint32_t, 2> mine;
         mine[0] = kq_top_bits<kKqXG>(v.template select<kKqXG, 1>(0));
         mine[1] = kq_top_bits<kKqXG>(v.template select<kKqXG, 1>(kKqXG));
-        es::slm_block_store<uint32_t, 2>(uint32_t(t * 8), mine);
+        es::slm_block_store<uint32_t, 2>(uint32_t(t * 8), mine, es::properties{es::alignment<8>});
         es::barrier();
         es::simd<float, 8> inv, rel;
         const es::simd<float, KqRowX::kMul> mul = kq_scales<KqRowX>(es::slm_block_load<uint32_t, 8>(0u), inv, rel);
@@ -377,10 +382,36 @@ struct KqGateUp : Grf128 {
         es::simd<float, 16> side = 0.f;
         side.template select<8, 1>(0).template bit_cast_view<hf>() = sums;
         side.template select<KqRowAct::kMul, 1>(8) = mul;
+        // Preserve raw row max (with 0/NaN sentinels) in spare float 13 so KqDown<14> avoids up*mul[4] and top*f overflow.
+        const uint32_t top_bits = es::hmax<uint32_t>(top);
+        const float top_raw = sycl::bit_cast<float>(top_bits);
+        side[8 + KqRowAct::kMul] = (top_bits >= 0x7f800000u) ? sycl::bit_cast<float>(0x7fc00000u)
+                                 : (top_raw < 1e-30f ? 0.f : top_raw);
         es::block_store<float, 16>(reinterpret_cast<float*>(buf.act_side + r * KqRowAct::kSide), side, al);
         if (!byte_slots) es::block_store<float, 64>(buf.slot + r * 64, es::simd<float, 64>(0.f), al);
     }
 };
+
+// The INT8 activations of a tile as FP16 in the SLM layout of pf_stage(), relative to the largest entry of their row, so in
+// [-1, 1] whatever the row's scale. top of row t is behind them: 0 for a zero row, NaN for a non-finite one.
+struct KqActH {
+    static constexpr uint32_t kTop = kPfSlm, kBytes = kPfSlm + 32 * 4;
+    SYCL_ESIMD_FUNCTION static void stage(const int8_t* act, const uint8_t* side, int t) {
+        const es::simd<float, 8> mul = es::block_load<float, 8>(reinterpret_cast<const float*>(side + KqRowAct::kSums * 2), es::properties{es::alignment<16>});
+        const float up = float(mul[0]) * float(mul[1]) * float(mul[2]) * float(mul[3]);   // top / scale[3]
+        float rel = 1.f / up;
+        #pragma unroll
+        for (int g = 3; g >= 0; --g) {   // scale[g] / top
+            const es::simd<float, 128> v = es::simd<float, 128>(es::block_load<int8_t, 128>(act + g * kKqActG, es::properties{es::alignment<64>})) * rel;
+            pf_stage(pf_swap<128>(es::simd<hf, 128>(v)), t, g * kKqActG);
+            rel *= float(mul[g]);
+        }
+        es::slm_scalar_store<float>(kTop + uint32_t(t * 4), mul[5]);
+    }
+    SYCL_ESIMD_FUNCTION void begin(int) const {}
+    SYCL_ESIMD_FUNCTION es::simd<hf, 128> operator()(int step, int i) const { return pf_tile(step, i); }
+};
+static_assert(KqRowAct::kGroups == 4 && KqRowAct::kMul == 5 && KqRowAct::kPad == 8);
 
 // slots [routes, 2048] = act . down at the route's own slot. 64 threads per tile, 32 columns each.
 // BYTES: int8, each group of 32 with its multiplier in buf.slot (NaN: non-finite). Otherwise FP16.
@@ -394,10 +425,26 @@ struct KqDown : Grf128 {
         : wd(reinterpret_cast<const uint32_t*>(d)), tile(p), slot(p.d_sorted_slot), out(o), buf(b), stride(st / 4) {}
     template<int MT>
     SYCL_ESIMD_FUNCTION void product(int e, int m0, int cnt, int c) const {
-        const uint32_t* w = wd + size_t(e) * stride + size_t(c) * 2 * (K / 256) * kKqBlock<T>;
-        es::simd<float, 128> lo[MT], hi[MT];
-        kq_mul<T, MT, KqRowAct, K, kKqActG>(lo, w);
-        kq_mul<T, MT, KqRowAct, K, kKqActG>(hi, w + (K / 256) * kKqBlock<T>);
+        constexpr int DW = (K / 256) * (T == 14 ? 840 : kKqBlock<T>);   // dwords per 16 columns
+        const uint32_t* w = wd + size_t(e) * stride + size_t(c) * 2 * DW;
+        es::simd<float, 128> acc[2][MT];
+        if constexpr (T == 14) {
+            const uint32_t* const two[2] = {w, w + DW};
+            const float f = pf_kq_acc<T, 2, MT, K>(acc, two, KqActH{});
+            const es::simd<float, 32> top = es::slm_block_load<float, 32>(KqActH::kTop, es::properties{es::alignment<64>});
+            #pragma unroll
+            for (int n = 0; n < 2; ++n)
+                #pragma unroll
+                for (int i = 0; i < MT; ++i)
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const es::simd<float, 16> scaled = acc[n][i].template select<16, 1>(r * 16) * f;
+                        acc[n][i].template select<16, 1>(r * 16) = scaled * float(top[i * 8 + r]);
+                    }
+        } else {
+            kq_mul<T, MT, KqRowAct, K, kKqActG>(acc[0], w);
+            kq_mul<T, MT, KqRowAct, K, kKqActG>(acc[1], w + DW);
+        }
         #pragma unroll
         for (int i = 0; i < MT; ++i) {
             const es::simd<int32_t, 8> s = es::gather<int32_t, 8>(slot + m0 + i * 8, es::simd<uint32_t, 8>(0u, 4u),
@@ -407,8 +454,8 @@ struct KqDown : Grf128 {
             for (int r = 0; r < 8; ++r) {
                 if (i * 8 + r >= cnt) continue;
                 es::simd<float, 32> v;
-                v.template select<16, 1>(0) = lo[i].template select<16, 1>(r * 16);
-                v.template select<16, 1>(16) = hi[i].template select<16, 1>(r * 16);
+                v.template select<16, 1>(0) = acc[0][i].template select<16, 1>(r * 16);
+                v.template select<16, 1>(16) = acc[1][i].template select<16, 1>(r * 16);
                 if constexpr (BYTES) {
                     const uint32_t bits = kq_top_bits<32>(v);
                     const float top = sycl::bit_cast<float>(bits);
@@ -422,7 +469,7 @@ struct KqDown : Grf128 {
                 const float f = xb_pf_mul(es::hmax<float>(es::abs<float>(v)));
                 if (f != 1.f) {
                     v *= 1.f / f;
-                    es::block_store<float, 1>(buf.slot + size_t(m0 + i * 8 + r) * 64 + c, es::simd<float, 1>(f));
+                    es::block_store<float, 1>(buf.slot + size_t(m0 + i * 8 + r) * 64 + c, es::simd<float, 1>(f), es::properties{es::alignment<4>});
                 }
                 es::block_store<hf, 32>(out + size_t(int(s[r])) * E + c * 32, es::simd<hf, 32>(v));
             }
@@ -431,11 +478,12 @@ struct KqDown : Grf128 {
         }
     }
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        es::slm_init<S::kBytes>();
+        es::slm_init<(T == 14 ? KqActH::kBytes : S::kBytes)>();
         const int t = int(it.get_local_id(0));
         int e, m0, cnt;
         if (!tile.get(int(it.get_group(0)), e, m0, cnt)) return;
-        if (t < cnt) {
+        if (T == 14 && t < cnt) KqActH::stage(buf.act + size_t(m0 + t) * K, buf.act_side + size_t(m0 + t) * KqRowAct::kSide, t);
+        if (T != 14 && t < cnt) {
             kq_stage<K>(buf.act + size_t(m0 + t) * K, t, 0);
             kq_stage_side<KqRowAct, K>(buf.act_side + size_t(m0 + t) * KqRowAct::kSide, t);
         }
@@ -505,7 +553,7 @@ struct KqPlan : Grf128 {
             for (int i = 0; i < E; i += 64) n.template select<64, 1>(i) = es::slm_block_load<int32_t, 64>(uint32_t(i * 4));
             if (t) n = (n + 31) >> 5;
             const int all = es::reduce<int32_t>(n, std::plus<>());
-            es::block_store<int32_t, 1>(n_tiles + 1 - t, es::simd<int32_t, 1>(all));
+            es::block_store<int32_t, 1>(n_tiles + 1 - t, es::simd<int32_t, 1>(all), es::properties{es::alignment<4>});
             const es::simd<int32_t, E> own = n;
             prefix(n);
             n -= own;
@@ -520,9 +568,9 @@ struct KqPlan : Grf128 {
         for (int i = 0; i < 4; ++i)
             #pragma unroll 1
             for (int r = 0, o = t0[i]; r < n[i]; r += 32, ++o) {
-                es::block_store<int32_t, 1>(exp + o, es::simd<int32_t, 1>(t * 4 + i));
-                es::block_store<int32_t, 1>(start + o, es::simd<int32_t, 1>(p0[i] + r));
-                es::block_store<int32_t, 1>(len + o, es::simd<int32_t, 1>(n[i] - r < 32 ? n[i] - r : 32));
+                es::block_store<int32_t, 1>(exp + o, es::simd<int32_t, 1>(t * 4 + i), es::properties{es::alignment<4>});
+                es::block_store<int32_t, 1>(start + o, es::simd<int32_t, 1>(p0[i] + r), es::properties{es::alignment<4>});
+                es::block_store<int32_t, 1>(len + o, es::simd<int32_t, 1>(n[i] - r < 32 ? n[i] - r : 32), es::properties{es::alignment<4>});
             }
         #pragma unroll 1
         for (int s = t * N; s < total; s += WG * N) {
@@ -541,8 +589,14 @@ struct KqPlan : Grf128 {
     }
 };
 
-// On top of pf_moe_ok(). act must hold rows * top_k * 512 FP32. A Q6_K down reads FP16 activations: both launches or neither.
-inline bool kq_pf_ok(uint32_t gu, uint32_t dn, int top_k) { return (gu == 12 || gu == 13) && dn == 13 && KqBufs::fits(top_k); }
+inline bool kq_q6_enabled() {
+    static const bool on = env_flag("B70_QWEN4_KQ_Q6_INT8_PREFILL", true);
+    return on;
+}
+// On top of pf_moe_ok(). act must hold rows * top_k * 512 FP32. The FP16 down reads FP16 activations: both launches or neither.
+inline bool kq_pf_ok(uint32_t gu, uint32_t dn, int top_k) {
+    return (gu == 12 || gu == 13) && (dn == 13 || (dn == 14 && kq_q6_enabled())) && KqBufs::fits(top_k);
+}
 
 template<class Plan>
 inline void kq_pf_check(const Plan& p, uint32_t gu, uint32_t dn, int rows, int top_k) {
@@ -570,12 +624,14 @@ inline void launch_kq_pf_down(sycl::queue& q, uint32_t type, const uint8_t* d, f
     kq_pf_check(p, 12, type, rows, top_k);
     const KqBufs b(act, rows, top_k);
     const sycl::nd_range<1> tiles(size_t(p.max_tiles) * 64, 64), sums(size_t(rows) * 16, 16);
-    const size_t stride = size_t(2048) * 2 * 176;
+    const size_t stride = size_t(2048) * 2 * (type == 13 ? 176 : 210);
     if (byte_slots) {
-        prof_emit(q.parallel_for(tiles, KqDown<13, true>(d, stride, slots, b, p)));
+        if (type == 13) prof_emit(q.parallel_for(tiles, KqDown<13, true>(d, stride, slots, b, p)));
+        else prof_emit(q.parallel_for(tiles, KqDown<14, true>(d, stride, slots, b, p)));
         prof_emit(q.parallel_for(sums, KqReduce{{}, reinterpret_cast<const int8_t*>(slots), b.slot, p.d_slot_to_pos, wts, out, top_k}));
     } else {
-        prof_emit(q.parallel_for(tiles, KqDown<13, false>(d, stride, slots, b, p)));
+        if (type == 13) prof_emit(q.parallel_for(tiles, KqDown<13, false>(d, stride, slots, b, p)));
+        else prof_emit(q.parallel_for(tiles, KqDown<14, false>(d, stride, slots, b, p)));
         prof_emit(q.parallel_for(sums, XbPfReduce(slots, b.slot, p.d_slot_to_pos, wts, out, top_k)));
     }
 }

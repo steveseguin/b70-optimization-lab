@@ -9727,6 +9727,39 @@ private:
                         M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
                 }
             };
+            // Shared-expert gate/up of an XeBit4 layer right after the routed gate/up, which left FWHT(d_cur) in x_rot_f32.
+            auto xb_shexp_gu_from_rot = [&] {
+                if (shexp_gu_done || !lw.has_shexp || !lw.fused_shexp_gu ||
+                    lw.w_gate_exps.type != GGML_XEBIT4 || lw.w_gate_shexp.type != GGML_XEBIT4) return;
+                const int sff = lw.w_gate_shexp.N / 2;
+                ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
+#ifndef B70_XE_LPG
+                // Wave-25Y: same bits, rows spread over work-groups. The rotation is the one the routed gate/up left.
+                if (!qwen4_m8::try_shexp_gate_up(q, lw.w_gate_shexp.ptr, rk.d_act, sff, cfg.n_embd, M) &&
+                    !(wide_verify_xb(q, M, wide) && xb_shape(lw.w_gate_shexp, 1024, 2048) && cfg.n_embd == 2048 &&
+                      qwen4_wvx::launch_gate_up(q, lw.w_gate_shexp.ptr, xebit4_scratch_pool().acquire_rot_f32(q, size_t(M) * 2048), rk.d_act, M)))
+#endif
+                launch_xebit4_shexp_gate_up_swiglu(q, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act,
+                                                   sff, cfg.n_embd, M, /*reuse_rot=*/true);
+                shexp_gu_done = true;
+            };
+            // Wave-39 A2: the routed experts of a 16..64-row verify step in one grouped pass. It leaves FWHT(d_cur) in
+            // x_rot_f32, as the M = 1 gate/up does. False: nothing was launched.
+            auto try_wide_verify_xb_moe = [&]() -> bool {
+#ifndef B70_XE_LPG
+                if (!wide || wide_mtp || !vmode || quality_mode == QualityMode::Lossless || tp != 1 || !q.is_in_order() ||
+                    !cfg.is_xebit4_hf || !lw.fused_moe_gu || lw.w_gate_exps.type != GGML_XEBIT4 || lw.w_down_exps.type != GGML_XEBIT4 ||
+                    M < 16 || M > 64 || !qwen4_wide::wide_verify_moe_enabled()) return false;
+                ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
+                // The verify HC up writes the FP32 rotation only, never the FP16 one.
+                return qwen4_wide::try_grouped_mt1(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_exp_wts,
+                    p_out, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, cfg.expert_count,
+                    /*reuse_rot=*/false, /*wide_verify=*/true,
+                    /*rot_f32_ready=*/(cur_pack == CurPack::xebit_rotated && wide_rot_consumer(lw.w_gate_exps)));
+#else
+                return false;
+#endif
+            };
             const auto layout = lw.moe_layout;
             if (layout.down != MoeReader::Raw) {
                 // A repacked tensor must use its matching reader for every M, including wide prefill.
@@ -9908,6 +9941,8 @@ private:
                             rk.d_exp_wts, p_out, M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
                     }
                 }
+            } else if (try_wide_verify_xb_moe()) {
+                xb_shexp_gu_from_rot();
             } else if (Md == 1 || (Md <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
                 const uint8_t* up_exps = lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr;
                 const bool gu_same_type = lw.fused_moe_gu || lw.w_up_exps.type == lw.w_gate_exps.type;
@@ -9963,20 +9998,7 @@ private:
                 }
                 // For XeBit4 M<=7: run fused shared-expert Gate+Up+SwiGLU immediately while x_rot_f32 holds FWHT(d_cur)!
                 try_shexp_dpas_gu(lw.fused_moe_gu && lw.w_gate_exps.type == GGML_XEBIT4 ? &lw.w_gate_exps : nullptr);
-                if (!shexp_gu_done && lw.has_shexp && lw.fused_shexp_gu &&
-                    lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_gate_shexp.type == GGML_XEBIT4) {
-                    const int sff = lw.w_gate_shexp.N / 2;
-                    ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
-#ifndef B70_XE_LPG
-                    // Wave-25Y: same bits, rows spread over work-groups. The rotation is the one the routed gate/up left.
-                    if (!qwen4_m8::try_shexp_gate_up(q, lw.w_gate_shexp.ptr, rk.d_act, sff, cfg.n_embd, M) &&
-                        !(wide_verify_xb(q, M, wide) && xb_shape(lw.w_gate_shexp, 1024, 2048) && cfg.n_embd == 2048 &&
-                          qwen4_wvx::launch_gate_up(q, lw.w_gate_shexp.ptr, xebit4_scratch_pool().acquire_rot_f32(q, size_t(M) * 2048), rk.d_act, M)))
-#endif
-                    launch_xebit4_shexp_gate_up_swiglu(q, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act,
-                                                       sff, cfg.n_embd, M, /*reuse_rot=*/true);
-                    shexp_gu_done = true;
-                }
+                xb_shexp_gu_from_rot();
                 {
                     ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
                     if (moe_w8g_grouped) {
@@ -10343,6 +10365,10 @@ private:
                     // Wave-26B: one pass over the repacked head for all rows, not one per eight.
                     const auto* p = wide_q8_input(q, rk.d_cur, nullptr, B_out, 2048, false);
                     qwen4_wide::xmx_wide::launch_head_q6k(q, lm_w.ptr, p, rk.d_logits, v_cnt, B_out);
+                } else if (!use_mtp_res && cfg.n_embd == 2048 && wide_verify_p3(q, B_out, wide) && lm_w.type == GGML_Q8_0_P &&
+                           !lm_w.dense_dpas_repacked && lm_w.N == v_cnt && lm_w.K == 2048 && qwen4_wvp::head_q8p_enabled() &&
+                           qwen4_wvp::launch_head_q8p(q, lm_w.ptr, rk.d_cur, wide_q8_plane(q), rk.d_logits, v_cnt, B_out)) {
+                    // Wave-39 A3: one FP16 DPAS pass for all rows.
                 } else if (!use_mtp_res && try_wide_verify_dense(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out, wide)) {
                 } else if (!use_mtp_res && cfg.n_embd == 2048 && wide_verify_p3(q, B_out, wide) && lm_w.type == GGML_Q6_K &&
                            lm_w.dense_dpas_repacked && lm_w.N == v_cnt && lm_w.K == 2048 &&

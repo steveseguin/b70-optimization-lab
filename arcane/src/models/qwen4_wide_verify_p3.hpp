@@ -3,6 +3,7 @@
 // As in qwen4_wide_verify_fast.hpp, every row keeps the bits of a serial M = 1 step: the products, running sums and order
 // of additions of the shared kernels, which read the weights again for every 8 rows. Here one launch covers all rows.
 //   launch_head         [N][2048] repacked Q6_K     one sum per column over K, two scaled FP16 DPAS sums per 32 columns
+//   launch_head_q8p     [N][2048] Q8_0_P            Wave-39 A3, FP16 DPAS: not the bits of the FP32 kernels, see HeadQ8P
 //   launch_gate_up      [2 * 512][2048] Q8_0_P      8 splits of K x 32 running sums, then SiLU(gate) * up
 //   launch_down         [2048][512] Q8_0_P          32 running sums (qdf2_wide::WideQ8PK)
 //   launch_router       [256][2048] BF16            8 splits of K x 64 running sums
@@ -46,20 +47,30 @@ struct Grf128 {
 };
 
 // FP16 rows of the head: the clamp and rounding of the shared kernel, done once per row instead of once per 16 outputs.
-struct HeadPack : Grf128 {
+// KEEP_NF: finite-only saturation so Inf and NaN stay intact (Wave-39 A3 HeadQ8P verify parity).
+template <bool KEEP_NF = false>
+struct HeadPackT : Grf128 {
     const float* x;
     hf* p;
-    HeadPack(const float* x_, hf* p_) : x(x_), p(p_) {}
+    HeadPackT(const float* x_, hf* p_) : x(x_), p(p_) {}
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         constexpr auto al = es::properties{es::alignment<64>};
         const size_t at = it.get_global_id(0) * 256;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const es::simd<float, 64> v = es::block_load<float, 64>(x + at + i * 64, al);
-            es::block_store<hf, 64>(p + at + i * 64, es::simd<hf, 64>(es::min(es::max(v, -65504.0f), 65504.0f)), al);
+            es::simd<float, 64> v = es::block_load<float, 64>(x + at + i * 64, al);
+            if constexpr (KEEP_NF) {
+                es::simd<uint32_t, 64> u = v.template bit_cast_view<uint32_t>();
+                const es::simd<uint32_t, 64> a = u & 0x7fffffffu, top = (u & 0x80000000u) | 0x477fe000u;
+                u.merge(top, (a > 0x477fe000u) & (a < 0x7f800000u));
+                es::block_store<hf, 64>(p + at + i * 64, es::simd<hf, 64>(u.template bit_cast_view<float>()), al);
+            } else {
+                es::block_store<hf, 64>(p + at + i * 64, es::simd<hf, 64>(es::min(es::max(v, -65504.0f), 65504.0f)), al);
+            }
         }
     }
 };
+using HeadPack = HeadPackT<false>;
 
 // 16 output columns x MT * 8 rows per thread; the threads of a group read the same weight tile for up to 64 rows.
 template <int MT>
@@ -129,6 +140,75 @@ struct HeadQ6 : Grf128 {
                         acc[i].template select<16, 1>(m * 16) = esx::fma<float, 16>(sd, p, v);
                     }
                 }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < MT * 8; ++m)
+            if (r0 + m < M)
+                es::block_store<float, 16>(y + static_cast<size_t>(r0 + m) * static_cast<size_t>(n) + tile * 16,
+                                           acc[m / 8].template select<16, 1>(m % 8 * 16), es::properties{es::alignment<16>});
+    }
+};
+
+// The planar Q8_0_P head: [n][K] int8, then [n][K / 32] FP16 scales. As HeadQ6, one thread per 16 outputs and MT * 8 rows.
+// The bytes are exact in FP16, two DPAS cover the 32 columns of a scale, and the scale is applied in FP32. The products and
+// their order differ from the FP32 kernels (qdf2_wide::WideQ8PK), so the last bits do too.
+// B70_QWEN4_WIDE_VERIFY_HEAD_Q8P=0 = those.
+template <int MT>
+struct HeadQ8P : Grf128 {
+    static constexpr int K = 2048;
+    const uint8_t* w;
+    const hf* x;         // [M][K]
+    float* y;            // [M][n]
+    int n, M;
+
+    HeadQ8P(const uint8_t* w_, const hf* x_, float* y_, int n_, int m) : w(w_), x(x_), y(y_), n(n_), M(m) {}
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const size_t tile = it.get_global_id(0);
+        const int r0 = static_cast<int>(it.get_global_id(1)) * MT * 8;
+        const unsigned xw = K * 2u - 1u, xh = static_cast<unsigned>(M) - 1u;
+        // A surface of its own for every 16 weight rows, so its height does not depend on n.
+        const auto* wt = reinterpret_cast<const uint32_t*>(w + tile * (16 * K));
+        const auto* dt = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(n) * K + tile * (16 * K / 16));
+        es::simd<float, 128> acc[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) acc[t] = 0.0f;
+#pragma unroll 1
+        for (int g = 0; g < K / 128; ++g) {            // 128 columns
+            es::simd<uint32_t, 32> ds = esx::lsc_load_2d<uint32_t, 2, 16, 1, true, false>(dt, K / 16 - 1, 15, K / 16 - 1, g * 2, 0);
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {              // 32 columns, one scale per output
+                es::simd<uint32_t, 128> q = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(wt, K - 1, 15, K - 1, g * 32 + b * 8, 0);
+                es::simd<float, 128> r[MT];
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {          // 16 columns
+                    es::simd<hf, 128> a[MT];
+#pragma unroll
+                    for (int i = 0; i < MT; ++i)       // rows past M load as zero and are not stored
+                        a[i] = esx::lsc_load_2d<hf, 16, 8, 1, false, false>(x, xw, xh, xw, g * 128 + b * 32 + s * 16, r0 + i * 8);
+                    es::simd<hf, 256> v;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const es::simd<uint32_t, 16> u = q.template select<16, 1>((s * 4 + i) * 16) ^ 0x80808080u;   // code + 128
+                        es::simd<uint32_t, 16> p0 = ((u & 0x00FFu) | ((u & 0xFF00u) << 8u)) | 0x64006400u;           // hf 1024 + that
+                        es::simd<uint32_t, 16> p1 = (((u & 0x00FF0000u) >> 16u) | ((u & 0xFF000000u) >> 8u)) | 0x64006400u;
+                        v.template select<32, 1>(i * 64) = p0.template bit_cast_view<hf>() + hf(-1152.0f);
+                        v.template select<32, 1>(i * 64 + 32) = p1.template bit_cast_view<hf>() + hf(-1152.0f);
+                    }
+#pragma unroll
+                    for (int i = 0; i < MT; ++i)
+                        r[i] = xmx::dpas<8, 8, float>(s ? r[i] : es::simd<float, 128>(0.0f), v, a[i]);
+                }
+                const es::simd<hf, 16> dh = ds.template bit_cast_view<hf>().template select<16, 2>((b >> 1) * 32 + (b & 1));
+                const es::simd<float, 16> dv = dh;
+#pragma unroll
+                for (int i = 0; i < MT; ++i)
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        const es::simd<float, 16> o = acc[i].template select<16, 1>(m * 16), p = r[i].template select<16, 1>(m * 16);
+                        acc[i].template select<16, 1>(m * 16) = esx::fma<float, 16>(dv, p, o);
+                    }
             }
         }
 #pragma unroll
@@ -309,10 +389,19 @@ inline bool ok(const sycl::queue& q, int M, const P*... p) {
 }
 inline size_t tiles_of(int M) { return static_cast<size_t>((M + 7) / 8); }
 
-template <int MT>
+template <template <int> class Head, int MT>
 inline void run_head(sycl::queue& q, const uint8_t* w, const hf* p, float* y, int n, int M) {
     const size_t team = static_cast<size_t>((M + MT * 8 - 1) / (MT * 8));
-    ::b70::prof_emit(q.parallel_for(sycl::nd_range<2>({static_cast<size_t>(n / 16), team}, {1, team}), HeadQ6<MT>(w, p, y, n, M)));
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<2>({static_cast<size_t>(n / 16), team}, {1, team}), Head<MT>(w, p, y, n, M)));
+}
+template <template <int> class Head, bool KEEP_NF = false>
+inline void run_heads(sycl::queue& q, const uint8_t* w, const float* x, hf* p, float* y, int n, int M) {
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * 8, 8), HeadPackT<KEEP_NF>(x, p)));
+    if (M <= 16)                   run_head<Head, 2>(q, w, p, y, n, M);
+    else if (M <= 24)              run_head<Head, 3>(q, w, p, y, n, M);
+    else if (M <= 32)              run_head<Head, 4>(q, w, p, y, n, M);
+    else if (M <= 48)              run_head<Head, 3>(q, w, p, y, n, M);
+    else                           run_head<Head, 4>(q, w, p, y, n, M);
 }
 
 // y [M][n] = x [M][2048] . w^T for an n x 2048 Q6_K weight repacked by dense_kquant_iq4xs_dpas, n >= 65536 (one split of K).
@@ -320,12 +409,20 @@ inline void run_head(sycl::queue& q, const uint8_t* w, const hf* p, float* y, in
 inline bool launch_head(sycl::queue& q, const uint8_t* w, const float* x, hf* scratch, float* y, int n, int M) {
     if (!ok(q, M, x, scratch) || !w || !y || n < 65536 || n % 16 != 0 ||
         ((reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(y)) & 15u) != 0u) return false;
-    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * 8, 8), HeadPack(x, scratch)));
-    if (M <= 16)                   run_head<2>(q, w, scratch, y, n, M);
-    else if (M <= 24)              run_head<3>(q, w, scratch, y, n, M);
-    else if (M <= 32)              run_head<4>(q, w, scratch, y, n, M);
-    else if (M <= 48)              run_head<3>(q, w, scratch, y, n, M);
-    else                           run_head<4>(q, w, scratch, y, n, M);
+    run_heads<HeadQ6>(q, w, x, scratch, y, n, M);
+    return true;
+}
+
+inline bool head_q8p_enabled() {
+    static const bool on = ::b70::env_flag("B70_QWEN4_WIDE_VERIFY_HEAD_Q8P", true);
+    return on;
+}
+
+// y [M][n] = x [M][2048] . w^T for a planar n x 2048 Q8_0_P weight. scratch: M * 2048 FP16. False: nothing was launched.
+inline bool launch_head_q8p(sycl::queue& q, const uint8_t* w, const float* x, hf* scratch, float* y, int n, int M) {
+    if (!head_q8p_enabled() || !ok(q, M, w, x, scratch) || !y || n < 65536 || n % 16 != 0 ||
+        (reinterpret_cast<uintptr_t>(y) & 15u) != 0u) return false;
+    run_heads<HeadQ8P, true>(q, w, x, scratch, y, n, M);
     return true;
 }
 

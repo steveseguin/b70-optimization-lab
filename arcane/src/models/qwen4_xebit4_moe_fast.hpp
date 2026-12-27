@@ -14,7 +14,96 @@ constexpr bool use_grouped_mt1(int rows, int top_k, int ff, int emb, int lo, int
            (forced_mt == 1 || (forced_mt == 0 && chosen_mt == 1));
 }
 
+// Wave-39 A2: the 16..64 rows of a multi-slot verify step, which otherwise read every route's expert on its own (M = 1
+// kernels). One plan covers all rows. Rows no longer have the bits of a serial M = 1 step: never in Lossless.
+// At most 512 routes, so moe_choose_mt gives 1; a forced B70_MOE_MT / B70_XEBIT4_MOE_MT of 2 or more keeps the M = 1 kernels.
+constexpr bool use_wide_verify_mt1(int rows, int top_k, int ff, int emb, int lo, int hi,
+                                   int experts, int forced_mt, int chosen_mt) {
+    return rows >= 16 && rows <= 64 && use_grouped_mt1(16, top_k, ff, emb, lo, hi, experts, forced_mt, chosen_mt);
+}
+
 #ifndef B70_SHARED_HOST_ONLY
+inline bool wide_verify_moe_enabled() {
+    static const bool on = env_flag("B70_QWEN4_WIDE_VERIFY_XB_MOE", true) &&
+                           env_flag("B70_MOE_XMX", true) &&
+                           env_flag("B70_XMX_PREFILL", true);
+    return on;
+}
+
+// Finite-only FP32 -> FP16 saturation so Inf/NaN stay intact in wide-verify grouped MoE.
+template <int N>
+SYCL_ESIMD_FUNCTION inline sycl::ext::intel::esimd::simd<sycl::half, N> to_half_keep_nf(
+    sycl::ext::intel::esimd::simd<float, N> v) {
+    namespace es = sycl::ext::intel::esimd;
+    es::simd<uint32_t, N> u = v.template bit_cast_view<uint32_t>();
+    const es::simd<uint32_t, N> a = u & 0x7fffffffu, top = (u & 0x80000000u) | 0x477fe000u;
+    u.merge(top, (a > 0x477fe000u) & (a < 0x7f800000u));
+    return es::simd<sycl::half, N>(u.template bit_cast_view<float>());
+}
+
+// Gather FP32 rows to FP16 while preserving Inf/NaN and zeroing padded rows [active, Mpad).
+struct GatherF16NfKernel {
+    const float* X;
+    const int32_t* d_row_idx;
+    const int32_t* d_num_tiles;
+    sycl::half* out_f16;
+    int Mpad, K;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        constexpr auto al = es::properties{es::alignment<16>};
+        const int n_blk = K / 64;
+        const int gid = static_cast<int>(it.get_global_id(0));
+        if (gid >= Mpad * n_blk) return;
+        const int pos = gid / n_blk, k0 = (gid % n_blk) * 64;
+        const int active = d_num_tiles[1];
+        const size_t dst = static_cast<size_t>(pos) * static_cast<size_t>(K) + static_cast<size_t>(k0);
+        if (pos >= active) {
+            es::block_store<sycl::half, 64>(out_f16 + dst, es::simd<sycl::half, 64>(sycl::half(0.0f)), al);
+            return;
+        }
+        const int src_row = d_row_idx[pos];
+        const es::simd<float, 64> v = es::block_load<float, 64>(
+            X + static_cast<size_t>(src_row) * static_cast<size_t>(K) + static_cast<size_t>(k0), al);
+        es::block_store<sycl::half, 64>(out_f16 + dst, to_half_keep_nf<64>(v), al);
+    }
+};
+
+// SwiGLU + FWHT + FP16 pack preserving Inf/NaN and zeroing padded rows [active, Mpad).
+template <int BLOCK>
+struct MoeSwigluFwhtF16NfKernel {
+    const float* gu_work;
+    const int8_t* signs;
+    const int32_t* d_num_tiles;
+    sycl::half* out_f16;
+    int Mpad, FF_exp, n_blks_k, k_sign_off;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        constexpr auto al = es::properties{es::alignment<16>};
+        const int gid = static_cast<int>(it.get_global_id(0));
+        if (gid >= Mpad * n_blks_k) return;
+        const int row = gid / n_blks_k, blk = gid % n_blks_k, k0 = blk * BLOCK;
+        const int active = d_num_tiles[1];
+        const size_t dst = static_cast<size_t>(row) * static_cast<size_t>(FF_exp) + static_cast<size_t>(k0);
+        if (row >= active) {
+            es::block_store<sycl::half, BLOCK>(out_f16 + dst, es::simd<sycl::half, BLOCK>(sycl::half(0.0f)), al);
+            return;
+        }
+        const size_t src = static_cast<size_t>(row) * static_cast<size_t>(2 * FF_exp) + static_cast<size_t>(k0);
+        es::simd<float, BLOCK> gv = es::block_load<float, BLOCK>(gu_work + src, al);
+        es::simd<float, BLOCK> uv = es::block_load<float, BLOCK>(gu_work + src + FF_exp, al);
+        es::simd<float, BLOCK> v = (gv / (1.0f + es::exp(-gv))) * uv;
+        es::simd<int8_t, BLOCK> s8 = es::block_load<int8_t, BLOCK>(signs + k_sign_off + k0);
+        ::b70::detail::fwht_inplace_esimd<BLOCK>(v, s8);
+        es::block_store<sycl::half, BLOCK>(out_f16 + dst, to_half_keep_nf<BLOCK>(v), al);
+    }
+};
+
 // MT=1 specialization of MoeGroupedXmxXeBit4Kernel. Uniform base broadcast
 // inspired by steveseguin/b70-soft-mxfp4@63b3d0be csrc/prefill.cpp:136.
 // Keep the USM pointers full width. Advance packed row indices by addition
@@ -94,14 +183,17 @@ struct GroupedMoeMt1 {
 
 // Reuse the same grouping, scratch pools, rotation, activation and reduction as
 // launch_moe_ffn_xebit4_xmx. Only the two grouped matrix products change.
-// Called exclusively from the in-order wide XeBit4 branch after MoeBatch::grouped.
+// Called from the in-order wide XeBit4 branch after MoeBatch::grouped, and with wide_verify from the verify branch.
+// reuse_rot: the FP16 pool holds the rotated rows. rot_f32_ready: the FP32 pool does. Without reuse_rot, the FP32 pool
+// holds FWHT(x) of all rows afterwards: nothing here writes it again, so the shared expert may read it next.
 inline bool try_grouped_mt1(sycl::queue& q, const uint8_t* gate_up, const uint8_t* down,
                             const float* x, const int32_t* ids, const float* weights, float* out,
                             int rows, int top_k, int ff, int emb, int lo, int hi, int experts,
-                            bool reuse_rot) {
+                            bool reuse_rot, bool wide_verify = false, bool rot_f32_ready = false) {
     static const int forced = env_int("B70_XEBIT4_MOE_MT", 0);
-    if (!use_grouped_mt1(rows, top_k, ff, emb, lo, hi, experts, forced,
-                         moe_choose_mt(rows, top_k, lo, hi, experts))) return false;
+    const int chosen = moe_choose_mt(rows, top_k, lo, hi, experts);
+    if (!(wide_verify ? use_wide_verify_mt1(rows, top_k, ff, emb, lo, hi, experts, forced, chosen)
+                      : use_grouped_mt1(rows, top_k, ff, emb, lo, hi, experts, forced, chosen))) return false;
 
     constexpr int tile = 8;
     const int pairs = rows * top_k;
@@ -125,8 +217,16 @@ inline bool try_grouped_mt1(sycl::queue& q, const uint8_t* gate_up, const uint8_
         launch_xebit4_gather_f16(q, rot, plan.d_sorted_tok, plan.d_num_tiles, ph, padded, emb);
     } else {
         auto* rot = xebit4_scratch_pool().acquire_rot_f32(q, size_t(rows) * emb);
-        launch_xebit4_fwht_f32(q, x, rot, rows, emb, gu_meta);
-        launch_xmx_split_x_gathered<1>(q, rot, plan.d_sorted_tok, plan.d_num_tiles, packed, nullptr, padded, emb);
+        if (!rot_f32_ready) launch_xebit4_fwht_f32(q, x, rot, rows, emb, gu_meta);
+        if (wide_verify) {
+            const int total = padded * (emb / 64);
+            constexpr int wg = 8;
+            const int global = ((total + wg - 1) / wg) * wg;
+            prof_emit(q.parallel_for(sycl::nd_range<1>(global, wg),
+                GatherF16NfKernel{rot, plan.d_sorted_tok, plan.d_num_tiles, ph, padded, emb}));
+        } else {
+            launch_xmx_split_x_gathered<1>(q, rot, plan.d_sorted_tok, plan.d_num_tiles, packed, nullptr, padded, emb);
+        }
     }
 
     auto grouped = [&](const uint8_t* w, int n, int k) {
@@ -146,9 +246,15 @@ inline bool try_grouped_mt1(sycl::queue& q, const uint8_t* gate_up, const uint8_
         const int blocks = ff / Block;
         constexpr int wg = 8;
         const int global = ((padded * blocks + wg - 1) / wg) * wg;
-        prof_emit(q.parallel_for(sycl::nd_range<1>(global, wg),
-            MoeSwigluFwhtF16EsimdKernel<Block>{work, signs, plan.d_num_tiles, ph, padded,
-                                               ff, blocks, dn_meta.had_k_off}));
+        if (wide_verify) {
+            prof_emit(q.parallel_for(sycl::nd_range<1>(global, wg),
+                MoeSwigluFwhtF16NfKernel<Block>{work, signs, plan.d_num_tiles, ph, padded,
+                                                ff, blocks, dn_meta.had_k_off}));
+        } else {
+            prof_emit(q.parallel_for(sycl::nd_range<1>(global, wg),
+                MoeSwigluFwhtF16EsimdKernel<Block>{work, signs, plan.d_num_tiles, ph, padded,
+                                                   ff, blocks, dn_meta.had_k_off}));
+        }
     };
     if (dn_meta.had_block == 64) activate.template operator()<64>();
     else activate.template operator()<128>();
