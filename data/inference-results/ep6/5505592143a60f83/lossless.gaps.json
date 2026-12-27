@@ -1,0 +1,119 @@
+{
+  "calculatorSha256": "03fbd8fcc1ca75561c534f1a7641eba3166c6ca7747e40dc8491eb29b51fab0c",
+  "inputTokens": 2048,
+  "intervals": 1,
+  "mode": "lossless",
+  "outputTokens": 32,
+  "outsideTargetModelMs": {
+    "disk": 184.7978,
+    "draft": 8.7207,
+    "inject": 1.9715
+  },
+  "ratesSha256": "04e014a6aa371406d1b8ed3678eeb9ce480ea63faa4b5ba6984c5cef8fa448b0",
+  "requestSha256": "1606b09ab11679507385938b19c987f1a7c3f5216628fecc911dc510857c7bb8",
+  "schema": "mlbottleneck.ep6-stage-gaps.v1",
+  "scope": "profiled target, prefill and decode combined",
+  "stages": [
+    {
+      "gapMs": 716.4564,
+      "modelPrefillMs": 790.6307,
+      "modelSingleMs": 1.7453,
+      "modelVerifyMs": 33.9496,
+      "modeledMs": 826.3256,
+      "observedMs": 1542.782,
+      "stage": "ep_moe"
+    },
+    {
+      "gapMs": 625.4775,
+      "modelPrefillMs": 250.1371,
+      "modelSingleMs": 0.1523,
+      "modelVerifyMs": 4.5682,
+      "modeledMs": 254.8575,
+      "observedMs": 880.335,
+      "stage": "mla_attn"
+    },
+    {
+      "gapMs": 606.561,
+      "modelPrefillMs": 506.8184,
+      "modelSingleMs": 5.2428,
+      "modelVerifyMs": 26.2138,
+      "modeledMs": 538.275,
+      "observedMs": 1144.836,
+      "stage": "wo_ab"
+    },
+    {
+      "gapMs": 439.1589,
+      "modelPrefillMs": 343.1583,
+      "modelSingleMs": 3.5503,
+      "modelVerifyMs": 17.7515,
+      "modeledMs": 364.4601,
+      "observedMs": 803.619,
+      "stage": "qkv_proj"
+    },
+    {
+      "gapMs": 336.0943,
+      "modelPrefillMs": 237.5711,
+      "modelSingleMs": 2.3496,
+      "modelVerifyMs": 11.748,
+      "modeledMs": 251.6687,
+      "observedMs": 587.763,
+      "stage": "shexp"
+    },
+    {
+      "gapMs": 120.0429,
+      "modelPrefillMs": 6.5992,
+      "modelSingleMs": 0.2805,
+      "modelVerifyMs": 1.4024,
+      "modeledMs": 8.2821,
+      "observedMs": 128.325,
+      "stage": "hc_norm"
+    },
+    {
+      "gapMs": 60.2175,
+      "modelPrefillMs": 13.6353,
+      "modelSingleMs": 0.1665,
+      "modelVerifyMs": 0.9887,
+      "modeledMs": 14.7905,
+      "observedMs": 75.008,
+      "stage": "select_topk"
+    },
+    {
+      "gapMs": 57.0612,
+      "modelPrefillMs": 94.4117,
+      "modelSingleMs": 0.5501,
+      "modelVerifyMs": 3.138,
+      "modeledMs": 98.0998,
+      "observedMs": 155.161,
+      "stage": "handoff_engram"
+    },
+    {
+      "gapMs": 53.7083,
+      "modelPrefillMs": 13.1984,
+      "modelSingleMs": 0.5554,
+      "modelVerifyMs": 2.7769,
+      "modeledMs": 16.5307,
+      "observedMs": 70.239,
+      "stage": "router_top6"
+    },
+    {
+      "gapMs": 15.0062,
+      "modelPrefillMs": 3.7266,
+      "modelSingleMs": 0.0657,
+      "modelVerifyMs": 0.3285,
+      "modeledMs": 4.1208,
+      "observedMs": 19.127,
+      "stage": "commit_src"
+    },
+    {
+      "gapMs": 3.5148,
+      "modelPrefillMs": 0.9597,
+      "modelSingleMs": 0.9597,
+      "modelVerifyMs": 4.7987,
+      "modeledMs": 6.7182,
+      "observedMs": 10.233,
+      "stage": "head"
+    }
+  ],
+  "stderrSha256": "7e21c5bfafdd853e90d0569e05c299b9aeb8af693a33fe6ee6af4f00b5cbd83d",
+  "warmupsExcluded": 1
+}

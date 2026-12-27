@@ -1,0 +1,194 @@
+{
+  "hardware": "fd929bcc426d7982695b6cc16a1d4871bd8e7fe5c8be5dfe4844d42ff5bbbbb9",
+  "modes": {
+    "balanced": {
+      "counters": {
+        "bytes": 35921984,
+        "calls": 782,
+        "combine": 0.283,
+        "dispatch_enq": 0.919,
+        "evictions": 264,
+        "exchangeMiB": 8557.7,
+        "experts_wait": 0.54,
+        "hits": 76998,
+        "minFreeGiB": 3.192,
+        "misses": 28218,
+        "pre_wait": 0.011,
+        "preflightGiB": [
+          [
+            25.882,
+            2.281,
+            28.663
+          ],
+          [
+            25.419,
+            2.211,
+            28.13
+          ],
+          [
+            25.539,
+            2.219,
+            28.258
+          ],
+          [
+            25.731,
+            2.173,
+            28.404
+          ],
+          [
+            25.548,
+            2.181,
+            28.229
+          ],
+          [
+            25.941,
+            2.811,
+            29.251
+          ]
+        ],
+        "router_d2h": 0.063
+      },
+      "cumulativeVerifyMs": 667.0,
+      "diagnostic": {
+        "env": {
+          "B70_DSV41_BLOCK_PROFILE": "1"
+        },
+        "info": {
+          "ready": "mode=balanced"
+        },
+        "journalFaultDelta": 0,
+        "mode": "balanced",
+        "runs": [
+          {
+            "decodeMs": 245.16,
+            "fedLine": "@@FED 2048 [redacted] restored=0 eval=2048 ",
+            "firstMs": 1067.46,
+            "outputSha256": "96b588ca1fd5b8ced2b3c49acd153ea019a2583ee454eea3fa9a800093da454c",
+            "tokens": 32
+          }
+        ],
+        "spec": 5,
+        "stderrFaults": 0,
+        "warmupRuns": [
+          {
+            "decodeMs": 254.91,
+            "fedLine": "@@FED 2048 [redacted] restored=0 eval=2048 ",
+            "firstMs": 1642.05,
+            "outputSha256": "96b588ca1fd5b8ced2b3c49acd153ea019a2583ee454eea3fa9a800093da454c",
+            "tokens": 32
+          }
+        ],
+        "warmups": 1
+      },
+      "logFields": [
+        "Loaded DeepSeek-V4.1-Flash-1214 ",
+        "6 cards,",
+        "prefill_chunk=512 ",
+        "kv=f16 ",
+        "p2p_edges=30/30",
+        "causal_cone_pf skipped 48 block passes, 24576 block rows",
+        "spec dspark(k=5): 10 verify steps, 50 drafted, 50 accepted",
+        "[DeepSeek41] block_profile: chunks=10 tokens=2079 forward_calls=10 handoff_engram_s=0.076448 hc_norm_s=0.129531 qkv_proj_s=0.259296 commit_src_s=0.006284 select_topk_s=0.015064 mla_attn_s=0.163721 wo_ab_s=0.122294 router_top6_s=0.025730 shexp_s=0.268326 ep_moe_s=0.777011 head_s=0.019931",
+        "[DeepSeek41] block_profile: chunks=10 tokens=2079 forward_calls=10 handoff_engram_s=0.048299 hc_norm_s=0.103984 qkv_proj_s=0.081919 commit_src_s=0.006160 select_topk_s=0.013711 mla_attn_s=0.160714 wo_ab_s=0.121382 router_top6_s=0.025373 shexp_s=0.125891 ep_moe_s=0.589803 head_s=0.007856"
+      ],
+      "record": "656e1cba00cf4da66e92709287e138bc17059d9a25e9210f2d881256f26c20ac",
+      "traceSha256": "6a1a078e808173b4dd1556ea2194ffb397eae0c48fa1e7b7db060fb76e11d3da",
+      "warmupDecodeMs": 218.19
+    },
+    "lossless": {
+      "counters": {
+        "bytes": 35921984,
+        "calls": 782,
+        "combine": 0.857,
+        "dispatch_enq": 1.437,
+        "evictions": 264,
+        "exchangeMiB": 16619.4,
+        "experts_wait": 2.149,
+        "hits": 76998,
+        "minFreeGiB": 3.249,
+        "misses": 28218,
+        "pre_wait": 0.009,
+        "preflightGiB": [
+          [
+            25.882,
+            2.281,
+            28.663
+          ],
+          [
+            25.419,
+            2.211,
+            28.13
+          ],
+          [
+            25.539,
+            2.219,
+            28.258
+          ],
+          [
+            25.731,
+            2.173,
+            28.404
+          ],
+          [
+            25.548,
+            2.181,
+            28.229
+          ],
+          [
+            25.941,
+            2.811,
+            29.251
+          ]
+        ],
+        "router_d2h": 0.153
+      },
+      "cumulativeVerifyMs": 1581.0,
+      "diagnostic": {
+        "env": {
+          "B70_DSV41_BLOCK_PROFILE": "1"
+        },
+        "info": {
+          "ready": "mode=lossless"
+        },
+        "journalFaultDelta": 0,
+        "mode": "lossless",
+        "runs": [
+          {
+            "decodeMs": 443.28,
+            "fedLine": "@@FED 2048 [redacted] restored=0 eval=2048 ",
+            "firstMs": 5009.48,
+            "outputSha256": "96b588ca1fd5b8ced2b3c49acd153ea019a2583ee454eea3fa9a800093da454c",
+            "tokens": 32
+          }
+        ],
+        "spec": 5,
+        "stderrFaults": 0,
+        "warmupRuns": [
+          {
+            "decodeMs": 665.09,
+            "fedLine": "@@FED 2048 [redacted] restored=0 eval=2048 ",
+            "firstMs": 5437.84,
+            "outputSha256": "96b588ca1fd5b8ced2b3c49acd153ea019a2583ee454eea3fa9a800093da454c",
+            "tokens": 32
+          }
+        ],
+        "warmups": 1
+      },
+      "logFields": [
+        "Loaded DeepSeek-V4.1-Flash-1214 ",
+        "6 cards,",
+        "prefill_chunk=512 ",
+        "kv=f16 ",
+        "p2p_edges=30/30",
+        "causal_cone_pf skipped 48 block passes, 24576 block rows",
+        "spec dspark(k=5): 10 verify steps, 50 drafted, 50 accepted",
+        "[DeepSeek41] block_profile: chunks=10 tokens=2079 forward_calls=10 handoff_engram_s=0.282588 hc_norm_s=0.160635 qkv_proj_s=0.891194 commit_src_s=0.019209 select_topk_s=0.074854 mla_attn_s=0.883624 wo_ab_s=1.257383 router_top6_s=0.070699 shexp_s=0.583894 ep_moe_s=1.749555 head_s=0.086546",
+        "[DeepSeek41] block_profile: chunks=10 tokens=2079 forward_calls=10 handoff_engram_s=0.155161 hc_norm_s=0.128325 qkv_proj_s=0.803619 commit_src_s=0.019127 select_topk_s=0.075008 mla_attn_s=0.880335 wo_ab_s=1.144836 router_top6_s=0.070239 shexp_s=0.587763 ep_moe_s=1.542782 head_s=0.010233"
+      ],
+      "record": "a0942c8fa0ca81387f3737bfa5c25256777416eb5715d520e9eb06fbabe0ffb9",
+      "traceSha256": "0ed70cfd5984513fef61afc56f62c2d2c31f18b79cc8febd09df169107129297",
+      "warmupDecodeMs": 610.93
+    }
+  },
+  "schema": "mlbottleneck.ep6-full-accept.v1"
+}
