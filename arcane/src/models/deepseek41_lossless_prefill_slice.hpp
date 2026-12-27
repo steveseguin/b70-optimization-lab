@@ -22,6 +22,7 @@
 // Wave-30A: the raw Q8_0 families and the Q5_K shared expert first try the register-tiled kernels of
 // deepseek41_lossless_pf_fast.hpp (0-ULP vs M = 1; B70_DSV41_LL_PF_FAST=0 disables). They take the calls whose automatic
 // policy would run a single launch, never a forced legacy / single mode; a decline submits nothing.
+// Wave-43A: so do all Q6_K families (B70_DSV41_LL_PF_FAST_Q6K=0 disables these alone).
 #include "deepseek41_bf16_dense.hpp"
 #include "deepseek41_lossless_pf_fast.hpp"
 #include "dispatch_m.hpp"
@@ -387,6 +388,8 @@ inline bool pf_fast_q5k() noexcept {
     return kpf::detail::mode_override() == kpf::Mode::automatic && kpf::detail::env_enabled() &&
            verify_chunk_width() >= kVerifyChunkMax;
 }
+// Also the engram switch and kpf::min_m, for the family's own row count.
+inline bool pf_fast_q6k(kpf::Family f, int M) noexcept { return pf_fast_q5k() && kpf::selected(f, M); }
 
 #ifndef B70_SHARED_HOST_ONLY
 [[nodiscard]] inline bool try_launch_sliced_strided_woa_lossless(
@@ -401,6 +404,11 @@ inline bool pf_fast_q5k() noexcept {
         dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_strided_woa_q8_0(q, w, attn, cat, M))
         return true;
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY
+    if (type == GGML_Q6_K && plan.total_rows && pf_fast_q6k(kpf::Family::q6k_wo_a, M) &&
+        plan.run_prefill([&](const float* a, float* c, float*, int rows) {
+            return dsv41_ll_pf_fast::try_q6k_strided_woa(q, w, a, c, rows);
+        }))
+        return true;
     if (type == GGML_Q6_K && plan.total_rows && kpf::selected(kpf::Family::q6k_wo_a, M) &&
         plan.run_prefill([&](const float* a, float* c, float*, int rows) {
             return dsv41_lossless_q6k::try_launch_dsv41_lossless_prefill_strided_woa_q6k(q, w, a, c, rows);
@@ -478,6 +486,11 @@ inline bool pf_fast_q5k() noexcept {
         dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_dual_qkv_q8_0(q, wq, wkv, x, qa, kv_raw, M))
         return true;
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY
+    if (q_type == GGML_Q6_K && plan.total_rows && pf_fast_q6k(kpf::Family::q6k_dual_qkv, M) &&
+        plan.run_prefill([&](const float* in, float* a, float* kv, int rows) {
+            return dsv41_ll_pf_fast::try_q6k_dual_qkv(q, wq, wkv, in, a, kv, rows);
+        }))
+        return true;
     if (q_type == GGML_Q6_K && plan.total_rows && kpf::selected(kpf::Family::q6k_dual_qkv, M) &&
         plan.run_prefill([&](const float* in, float* a, float* kv, int rows) {
             return dsv41_lossless_q6k::try_launch_dsv41_lossless_prefill_dual_qkv_q6k(q, wq, wkv, in, a, kv, rows);
@@ -509,6 +522,11 @@ inline bool pf_fast_q5k() noexcept {
                dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_wq_a_q8_0(q, w, x, y, M);
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY
     const SlicePlan plan{M, 8, x, y, wq_a_k, wq_a_n};
+    if (pf_fast_q6k(kpf::Family::q6k_wq_a, M) &&
+        plan.run_prefill([&](const float* in, float* out, float*, int rows) {
+            return dsv41_ll_pf_fast::try_q6k_multirow(q, w, in, out, rows, wq_a_n, wq_a_k);
+        }))
+        return true;
     return kpf::selected(kpf::Family::q6k_wq_a, M) &&
            plan.run_prefill([&](const float* in, float* out, float*, int rows) {
                return dsv41_lossless_q6k::try_launch_dsv41_lossless_prefill_multirow_q6k(
@@ -534,6 +552,11 @@ inline bool pf_fast_q5k() noexcept {
         dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_multirow_q8_0(q, w, x, y, M, N, K))
         return true;
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY
+    if (type == GGML_Q6_K && plan.total_rows && pf_fast_q6k(kpf::multi_family(type, N, K), M) &&
+        plan.run_prefill([&](const float* in, float* out, float*, int rows) {
+            return dsv41_ll_pf_fast::try_q6k_multirow(q, w, in, out, rows, N, K);
+        }))
+        return true;
     if (plan.total_rows && kpf::selected(kpf::multi_family(type, N, K), M) &&
         plan.run_prefill([&](const float* in, float* out, float*, int rows) {
             if (type == GGML_Q6_K)

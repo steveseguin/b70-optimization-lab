@@ -600,6 +600,7 @@ public:
                 std::fprintf(stderr, "[DeepSeek41] DSpark Q8P SKIPPED: unknown error, using BF16\n");
             }
         }
+        warm_tp_head();
 #endif
     }
 
@@ -1482,6 +1483,38 @@ private:
         project_dense(q, head, x, y, nd, dense_xmx_);
     }
 
+#ifndef B70_XE_LPG
+    // Wave-43A: load the packed head kernel on all six cards once, or the first Balanced draft pays for it (~0.1 s). The
+    // graph calls set_dense_xmx after every rank's slice is repacked. Head input and logits are scratch between blocks.
+    void warm_tp_head() noexcept {
+        const char* env = std::getenv("B70_DSV41_DSPARK_WARMUP");
+        if (!live_ || !tp_head_live_ || !dense_xmx_ || tp_head_warm_ || (env && std::strcmp(env, "0") == 0)) return;
+        tp_head_warm_ = true;
+        const double t0 = now_s();
+        const char* failed = nullptr;
+        try {
+            VerifyScope scope(row_invariant_);   // as draft_block: it selects the K split
+            for (int r = 0; r < kRanks; ++r) {
+                const RankBufs& rb = L_.rank[size_t(r)];
+                auto& q = devs_[size_t(r)].q;
+                if (r == owner_rank_) {
+                    q.memset(L_.head_in, 0, size_t(B_) * kTpEmbd * sizeof(float));
+                    project_head(q, output_w_.ptr + size_t(dsv41_dspark::kTpHeadOwnerBase) * output_w_.row_bytes,
+                                 dsv41_dspark::kTpHeadOwnerVocab, L_.head_in, L_.base_logits, B_);
+                } else {
+                    q.memset(rb.tp.head_in, 0, size_t(B_) * kTpEmbd * sizeof(float));
+                    project_head(q, rb.tp_head_w.ptr, rb.tp_head_w.N, rb.tp.head_in, rb.tp.base, B_);
+                }
+            }
+        } catch (...) { failed = "submit"; }
+        for (auto& d : devs_) {
+            try { d.q.wait_and_throw(); } catch (...) { failed = "drain"; }
+        }
+        std::fprintf(stderr, "[DeepSeek41] DSpark head warmup %s%s in %.1f ms\n", failed ? "FAILED: " : "done",
+                     failed ? failed : "", (now_s() - t0) * 1e3);
+    }
+#endif
+
     // Wave-30C: the head pass and the Markov chain of `a` on six cards, up to host_tc_. False when a card never answered:
     // the six-card path is off from then on and the caller redoes the block on rank 5 (head_in is still in place).
     // dice (Wave-30D): siblings and children go to the dice fields; a.alt_tok and a.alt_prob stay the fallback's.
@@ -1848,6 +1881,9 @@ private:
     std::unique_ptr<dsv41_dspark::tp_head::Link> tp_link_;   // Wave-30C
     bool tp_head_copied_ = false;
     bool tp_head_live_ = false;
+#ifndef B70_XE_LPG
+    bool tp_head_warm_ = false;   // Wave-43A
+#endif
     uint8_t* q8p_shadow_buf_ = nullptr;
     size_t q8p_shadow_bytes_ = 0;
     bool fast_hc_ = b70::env_flag("B70_DSV41_FAST_HC", true);

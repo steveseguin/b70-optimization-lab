@@ -12,6 +12,11 @@
 //
 // Each try_* returns false before anything is submitted; the caller then runs its previous kernel.
 // B70_DSV41_LL_PF_FAST=0 turns every try_* off.
+//
+// Wave-43A: raw Q6_K (wq_b, wo_b, wq_a, wo_a, dual QKV, engram_kv) with the bits of xe2_dsv41_lossless_q6k.hpp. Here a
+// register holds 16 tokens of one lane, not 16 lanes of one token: transposed 2D loads deliver the columns in that shape,
+// weights and scales are broadcast scalars, and the lane reduction is a vector tree. B70_DSV41_LL_PF_FAST_Q6K=0 turns only
+// these off.
 #include "gguf.hpp"
 #include "platform.hpp"
 
@@ -27,7 +32,8 @@
 
 namespace b70::dsv41_ll_pf_fast {
 
-enum class Family : int { wq_b = 0, wo_b, sh_down, wq_a, wo_a, shexp, dual_qkv, q5k_shexp, q5k_sh_down, none };
+enum class Family : int { wq_b = 0, wo_b, sh_down, wq_a, wo_a, shexp, dual_qkv, q5k_shexp, q5k_sh_down, none,
+                          q6k_wq_b, q6k_wo_b, q6k_wq_a, q6k_wo_a, q6k_dual_qkv, q6k_engram };
 enum class Mode : int { automatic = 0, off = 1, on = 2 };
 
 inline constexpr int kMaxM = 512;
@@ -42,9 +48,17 @@ inline constexpr int min_m(Family f) noexcept {
         case Family::wq_b: case Family::wo_b: case Family::sh_down: case Family::wo_a: return 17;
         case Family::wq_a: case Family::dual_qkv: case Family::q5k_shexp: return 32;
         case Family::shexp: case Family::q5k_sh_down: return 64;
+        // Wave-43A, against the Q6_K prefill launch: tiles of 16 tokens lose at 17 for the short row counts, and engram_kv
+        // had no single launch below 256 (kpf::min_m).
+        case Family::q6k_wq_b: case Family::q6k_wo_a: return 17;
+        case Family::q6k_dual_qkv: return 24;
+        case Family::q6k_wo_b: case Family::q6k_wq_a: return 32;
+        case Family::q6k_engram: return 256;
         default: return 0;
     }
 }
+// The fifth 16-token tile of dual QKV starts a second wave of threads: 0.93x until it is full.
+inline constexpr bool in_gap(Family f, int M) noexcept { return f == Family::q6k_dual_qkv && M > 64 && M < 80; }
 
 inline constexpr Family q8_multi_family(int N, int K) noexcept {
     return N == 32768 && K == 1280 ? Family::wq_b
@@ -54,6 +68,14 @@ inline constexpr Family q8_multi_family(int N, int K) noexcept {
 }
 inline constexpr size_t q8_rb(int K) noexcept { return size_t(K / 32) * 34; }
 inline constexpr size_t q5_rb(int K) noexcept { return size_t(K / 256) * 176; }
+inline constexpr bool is_q6k(Family f) noexcept { return int(f) > int(Family::none); }
+inline constexpr Family q6k_multi_family(int N, int K) noexcept {
+    return N == 32768 && K == 1280 ? Family::q6k_wq_b
+         : N == 5120 && K == 8192 ? Family::q6k_wo_b
+         : N == kQa && K == kEmbd ? Family::q6k_wq_a
+         : N == 25600 && K == 6144 ? Family::q6k_engram : Family::none;
+}
+inline constexpr size_t q6_rb(int K) noexcept { return size_t(K / 256) * 210; }
 
 inline bool env_enabled() noexcept {
 #if defined(B70_XE_LPG) || defined(B70_NO_FMA) || defined(INK_NO_FMA)
@@ -64,6 +86,17 @@ inline bool env_enabled() noexcept {
         return !(s && s[0] == '0' && s[1] == '\0');
     }();
     return on;
+#endif
+}
+inline bool q6k_env_enabled() noexcept {
+#if defined(B70_XE_LPG) || defined(B70_NO_FMA) || defined(INK_NO_FMA)
+    return false;
+#else
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_LL_PF_FAST_Q6K");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on && env_enabled();
 #endif
 }
 inline Mode& mode_override() noexcept {
@@ -89,7 +122,7 @@ inline bool selected(Family f, int M) noexcept {
     if (f == Family::none || M <= 8 || M > kMaxM) return false;
     if (mode_override() != Mode::automatic) return mode_override() == Mode::on;
     const int m = min_m(f);
-    return m > 0 && M >= m && env_enabled();
+    return m > 0 && M >= m && !in_gap(f, M) && (is_q6k(f) ? q6k_env_enabled() : env_enabled());
 #endif
 }
 
@@ -142,6 +175,24 @@ inline bool q5_multi_ok(bool in_order, const void* w, const void* x, const void*
     const Range r[] = {{w, size_t(N) * q5_rb(K)}, {x, f32_bytes(M, K)}, {y, f32_bytes(M, N)}};
     return ranges_ok(r);
 }
+inline bool q6_multi_ok(bool in_order, const void* w, const void* x, const void* y, int M, int N, int K) noexcept {
+    if (!m_ok(in_order, M) || q6k_multi_family(N, K) == Family::none) return false;
+    const Range r[] = {{w, size_t(N) * q6_rb(K)}, {x, f32_bytes(M, K)}, {y, f32_bytes(M, N)}};
+    return ranges_ok(r);
+}
+inline bool q6_woa_ok(bool in_order, const void* w, const void* x, const void* y, int M) noexcept {
+    if (!m_ok(in_order, M)) return false;
+    const Range r[] = {{w, size_t(kWoaGroups * kWoaN) * q6_rb(kWoaK)}, {x, f32_bytes(M, kWoaGroups * kWoaK)},
+                       {y, f32_bytes(M, kWoaGroups * kWoaN)}};
+    return ranges_ok(r);
+}
+inline bool q6_qkv_ok(bool in_order, const void* wq, const void* wkv, const void* x, const void* qa, const void* kv,
+                      int M) noexcept {
+    if (!m_ok(in_order, M)) return false;
+    const Range r[] = {{wq, size_t(kQa) * q6_rb(kEmbd)}, {wkv, size_t(kKv) * q6_rb(kEmbd)}, {x, f32_bytes(M, kEmbd)},
+                       {qa, f32_bytes(M, kQa)}, {kv, f32_bytes(M, kKv)}};
+    return ranges_ok(r);
+}
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
 namespace es = sycl::ext::intel::esimd;
@@ -152,7 +203,7 @@ struct Args {
     const float* x;
     float *y0, *y1;           // y1: wkv output
     int M, N, K, x_pitch, y_pitch;
-    float limit;
+    float limit;              // the SwiGLU clamp; 1.0f, opaque likewise, for Q6_K
     float zero;               // + 0.0f, opaque to the compiler, which would otherwise drop the final addition
 };
 
@@ -298,7 +349,7 @@ ESIMD_INLINE void q8_step(es::simd<float, MT * 16> (&acc)[R], Q8X<T, KPAR>& x, Q
         }
 }
 
-enum : int { kMulti = 0, kWoa = 1, kShexp = 2, kQkv = 3 };
+enum : int { kMulti = 0, kWoa = 1, kShexp = 2, kQkv = 3, kMultiOdd = 4 };
 
 template <int FAM, class C>
 struct LlPfFastQ8Kernel {
@@ -556,6 +607,157 @@ struct LlPfFastQ5Kernel {
     }
 };
 
+// ---- Q6_K: per superblock, half h and side s (columns + 64 s) in order, dot = fma(w3, x3, fma(w2, x2, fma(w1, x1,
+// w0 * x0))), acc = fma(d * scale[8 h + 4 s + l / 4], dot, acc). Lane l owns columns 256 b + 128 h + 64 s + 4 l + 0 .. 3.
+// acc[row] is [lane][token]. A superblock is ql[2][64] | qh[2][32] | scales[2][8] | d = 210 bytes, so every other one
+// starts in the upper half of a dword (P = 1); its bytes always lie within 53 dwords and no load leaves those. ----
+template <int FAM, class C>
+struct LlPfFastQ6Kernel {
+    static constexpr int MT = C::MT, R = C::R, WGT = C::WGT;
+    static constexpr int WG_ROWS = WGT * R;
+    static constexpr bool ALT = FAM == kMultiOdd;        // odd superblock count: P also alternates with the row
+    static_assert(MT == 16 && (!ALT || R % 2 == 0));
+    static_assert(FAM != kQkv || (kQa % WG_ROWS == 0 && kKv % WG_ROWS == 0));
+    static_assert(FAM != kWoa || kWoaN % WG_ROWS == 0);
+    Args a;
+    Swizzle sw;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return grf128(); }
+    static constexpr int blocks(int N) { return N / WG_ROWS; }
+
+    template <int N>
+    ESIMD_INLINE static es::simd<uint32_t, N> load(const uint8_t* p) SYCL_ESIMD_FUNCTION {
+        return es::block_load<uint32_t, N>(reinterpret_cast<const uint32_t*>(p), es::properties{es::alignment<4>});
+    }
+    template <int P>
+    ESIMD_INLINE static void load_ql(const uint8_t* blk, int half, es::simd<uint32_t, 16>& ql) SYCL_ESIMD_FUNCTION {
+        if constexpr (P == 0) {
+            ql = load<16>(blk + half * 64);
+        } else {
+            es::simd<uint32_t, 32> t = load<32>(blk - 2 + half * 64);
+            ql.template bit_cast_view<uint16_t>() = t.template bit_cast_view<uint16_t>().template select<32, 1>(1);
+        }
+    }
+    // qh of both halves and d * scale.
+    template <int P>
+    ESIMD_INLINE static void load_tail(const uint8_t* blk, es::simd<uint32_t, 16>& qh,
+                                       es::simd<float, 16>& sc) SYCL_ESIMD_FUNCTION {
+        es::simd<uint32_t, 32> t = load<32>(blk - 2 * P + 84);
+        qh.template bit_cast_view<uint16_t>() = t.template bit_cast_view<uint16_t>().template select<32, 1>(22 + P);
+        const es::simd<float, 1> dv =
+            es::simd<sycl::half, 1>(t.template bit_cast_view<sycl::half>().template select<1, 1>(62 + P));
+        const float d = dv[0];
+        sc = es::simd<float, 16>(es::simd<int8_t, 16>(t.template bit_cast_view<int8_t>().template select<16, 1>(108 + 2 * P))) * d;
+    }
+    template <int S>
+    ESIMD_INLINE void side(es::simd<float, MT * 16> (&acc)[R], int b, int half, const Surface& xs, int m0,
+                           es::simd<uint32_t, 16> (&ql)[R], es::simd<uint32_t, 16> (&qh)[R],
+                           es::simd<float, 16> (&sc)[R]) const SYCL_ESIMD_FUNCTION {
+        es::simd<float, 64> w[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            es::simd<uint32_t, 16> hb, q = ql[r];
+            es::simd<uint32_t, 8> h = qh[r].template select<8, 1>(half * 8);
+            hb.template select<8, 1>(0) = h >> (4 * S);
+            hb.template select<8, 1>(8) = h >> (4 * S + 2);
+            if constexpr (S) q >>= 4;
+            q = (q & 0x0f0f0f0fu) | ((hb & 0x03030303u) << 4);
+            q = (q + 0x60606060u) ^ 0x80808080u;         // code - 32 in every byte
+            w[r] = q.template bit_cast_view<int8_t>();
+        }
+        const int col = b * 256 + half * 128 + S * 64;
+#pragma unroll
+        for (int g = 0; g < 16; g += 2) {                // two lanes per load
+            es::simd<float, 8 * MT> x =
+                esx::lsc_load_2d<float, 8, MT, 1, true, false>(static_cast<const float*>(xs.p), xs.width, xs.height,
+                                                               xs.pitch, col + g * 4, m0);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                es::simd<float, 2 * MT> dot;
+#pragma unroll
+                for (int l = 0; l < 2; ++l) {
+                    const float w0 = w[r][(g + l) * 4];
+                    dot.template select<MT, 1>(l * MT) = x.template select<MT, 1>(l * 4 * MT) * w0;
+                }
+#pragma unroll
+                for (int i = 1; i < 4; ++i)
+#pragma unroll
+                    for (int l = 0; l < 2; ++l)
+                        dot.template select<MT, 1>(l * MT) = esx::fma(
+                            es::simd<float, MT>(w[r].template replicate_vs_w_hs<MT, 0, 1, 0>((g + l) * 4 + i)),
+                            es::simd<float, MT>(x.template select<MT, 1>((l * 4 + i) * MT)),
+                            es::simd<float, MT>(dot.template select<MT, 1>(l * MT)));
+#pragma unroll
+                for (int l = 0; l < 2; ++l)
+                    acc[r].template select<MT, 1>((g + l) * MT) = esx::fma(
+                        es::simd<float, MT>(sc[r].template replicate_vs_w_hs<MT, 0, 1, 0>(half * 8 + S * 4 + (g + l) / 4)),
+                        es::simd<float, MT>(dot.template select<MT, 1>(l * MT)),
+                        es::simd<float, MT>(acc[r].template select<MT, 1>((g + l) * MT)));
+            }
+        }
+    }
+    // Superblock b of R rows; ODD = its P in row 0.
+    template <int ODD>
+    ESIMD_INLINE void superblock(es::simd<float, MT * 16> (&acc)[R], int b, const Surface& xs, int m0,
+                                 const uint8_t* w) const SYCL_ESIMD_FUNCTION {
+        const size_t rb = q6_rb(a.K);
+        const uint8_t* blk = w + size_t(b) * 210;
+        es::simd<uint32_t, 16> qh[R], ql[R];
+        es::simd<float, 16> sc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (((ALT ? r : 0) + ODD) & 1) load_tail<1>(blk + size_t(r) * rb, qh[r], sc[r]);
+            else load_tail<0>(blk + size_t(r) * rb, qh[r], sc[r]);
+        }
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (((ALT ? r : 0) + ODD) & 1) load_ql<1>(blk + size_t(r) * rb, half, ql[r]);
+                else load_ql<0>(blk + size_t(r) * rb, half, ql[r]);
+            }
+            side<0>(acc, b, half, xs, m0, ql, qh, sc);
+            side<1>(acc, b, half, xs, m0, ql, qh, sc);
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        int block, tile;
+        sw.at(uint32_t(it.get_group(0)), block, tile);
+        const int row0 = block * WG_ROWS + int(it.get_local_id(0)) * R, m0 = tile * MT;
+        const float* xb = a.x;
+        if constexpr (FAM == kWoa) xb += size_t(row0 / kWoaN) * kWoaK;
+        const bool kv = FAM == kQkv && row0 >= kQa;      // dual QKV: the rows of wq_a, then those of wkv
+        const int wrow = kv ? row0 - kQa : row0;
+        const uint8_t* w = (kv ? a.w1 : a.w0) + size_t(wrow) * q6_rb(a.K);
+        const Surface xs{xb, unsigned(a.K) * 4u - 1u, unsigned(a.M) - 1u, unsigned(a.x_pitch) * 4u - 1u};
+        es::simd<float, MT * 16> acc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+        const int nb = a.K / 256;                        // odd for ALT only
+#pragma unroll 1
+        for (int b = 0; b + 1 < nb; b += 2) {
+            superblock<0>(acc, b, xs, m0, w);
+            superblock<1>(acc, b + 1, xs, m0, w);
+        }
+        if constexpr (ALT) superblock<0>(acc, nb - 1, xs, m0, w);
+        es::simd<float, MT * R> out;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {                    // reduce16 over the lanes, 16 tokens at a time
+#pragma unroll
+            for (int n = 8; n >= 1; n /= 2)
+#pragma unroll
+                for (int l = 0; l < n; ++l)
+                    // lane l + lane l + n. The compiler reorders a plain addition, and of two NaNs the hardware returns the
+                    // first operand of an addition, the addend of a mad.
+                    acc[r].template select<MT, 1>(l * MT) = esx::fma(
+                        es::simd<float, MT>(acc[r].template select<MT, 1>((l + n) * MT)), es::simd<float, MT>(a.limit),
+                        es::simd<float, MT>(acc[r].template select<MT, 1>(l * MT)));
+            out.template select<MT, R>(r) = acc[r].template select<MT, 1>(0) + a.zero;
+        }
+        store_tile<MT, R>(kv ? a.y1 : a.y0, kv ? kKv : a.y_pitch, a.M, wrow, m0, out);
+    }
+};
+
 template <template <int, class> class Kernel, int FAM, class C>
 inline void submit(sycl::queue& q, const Args& a) {
     using Kn = Kernel<FAM, C>;
@@ -570,6 +772,7 @@ using Q8ShexpCfg = Cfg<8, 8, 16, 16>;
 using Q8QkvCfg = Cfg<8, 8, 16, 8>;
 using Q5ShexpCfg = Cfg<16, 4, 16, 8>;
 using Q5MultiCfg = Cfg<16, 4, 16, 8>;
+using Q6Cfg = Cfg<16, 4, 8, 8>;
 #endif
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -580,6 +783,9 @@ using Q5MultiCfg = Cfg<16, 4, 16, 8>;
 [[nodiscard]] inline bool try_q8_dual_qkv(sycl::queue&, const void*, const void*, const float*, float*, float*, int) { return false; }
 [[nodiscard]] inline bool try_q5k_dual_shexp(sycl::queue&, const void*, const void*, const float*, float*, float, int, int, int) { return false; }
 [[nodiscard]] inline bool try_q5k_multirow(sycl::queue&, const void*, const float*, float*, int, int, int) { return false; }
+[[nodiscard]] inline bool try_q6k_multirow(sycl::queue&, const void*, const float*, float*, int, int, int) { return false; }
+[[nodiscard]] inline bool try_q6k_strided_woa(sycl::queue&, const void*, const float*, float*, int) { return false; }
+[[nodiscard]] inline bool try_q6k_dual_qkv(sycl::queue&, const void*, const void*, const float*, float*, float*, int) { return false; }
 #else
 // wq_b, wo_b, sh_down, wq_a.
 [[nodiscard]] inline bool try_q8_multirow(sycl::queue& q, const void* w, const float* x, float* y, int M, int N, int K) {
@@ -619,6 +825,28 @@ using Q5MultiCfg = Cfg<16, 4, 16, 8>;
 [[nodiscard]] inline bool try_q5k_multirow(sycl::queue& q, const void* w, const float* x, float* y, int M, int N, int K) {
     if (!selected(Family::q5k_sh_down, M) || !q5_multi_ok(q.is_in_order(), w, x, y, M, N, K)) return false;
     submit<LlPfFastQ5Kernel, kMulti, Q5MultiCfg>(q, {static_cast<const uint8_t*>(w), nullptr, x, y, nullptr, M, N, K, K, N, 0.0f, 0.0f});
+    return true;
+}
+// wq_b, wo_b, wq_a, engram_kv.
+[[nodiscard]] inline bool try_q6k_multirow(sycl::queue& q, const void* w, const float* x, float* y, int M, int N, int K) {
+    if (!selected(q6k_multi_family(N, K), M) || !q6_multi_ok(q.is_in_order(), w, x, y, M, N, K)) return false;
+    const Args a{static_cast<const uint8_t*>(w), nullptr, x, y, nullptr, M, N, K, K, N, 1.0f, 0.0f};
+    if (K / 256 % 2) submit<LlPfFastQ6Kernel, kMultiOdd, Q6Cfg>(q, a);
+    else submit<LlPfFastQ6Kernel, kMulti, Q6Cfg>(q, a);
+    return true;
+}
+[[nodiscard]] inline bool try_q6k_strided_woa(sycl::queue& q, const void* w, const float* attn, float* cat, int M) {
+    if (!selected(Family::q6k_wo_a, M) || !q6_woa_ok(q.is_in_order(), w, attn, cat, M)) return false;
+    constexpr int N = kWoaGroups * kWoaN;
+    submit<LlPfFastQ6Kernel, kWoa, Q6Cfg>(q, {static_cast<const uint8_t*>(w), nullptr, attn, cat, nullptr, M, N, kWoaK,
+                                              kWoaGroups * kWoaK, N, 1.0f, 0.0f});
+    return true;
+}
+[[nodiscard]] inline bool try_q6k_dual_qkv(sycl::queue& q, const void* wq, const void* wkv, const float* x, float* qa,
+                                           float* kv, int M) {
+    if (!selected(Family::q6k_dual_qkv, M) || !q6_qkv_ok(q.is_in_order(), wq, wkv, x, qa, kv, M)) return false;
+    submit<LlPfFastQ6Kernel, kQkv, Q6Cfg>(q, {static_cast<const uint8_t*>(wq), static_cast<const uint8_t*>(wkv), x, qa, kv, M,
+                                              kQa + kKv, kEmbd, kEmbd, kQa, 1.0f, 0.0f});
     return true;
 }
 #endif

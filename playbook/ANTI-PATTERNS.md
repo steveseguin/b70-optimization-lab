@@ -87,6 +87,11 @@ Silicon ceilings referenced here (DRAM read/write ceilings, cache sizes, GRF/WG/
 - **Evidence:** Muse Wave-2AE `StepKCalib::score_k()` audit fix replaced conditional summation with `surv *= std::clamp(p_acc[j][b], 0.f, 1.f); acc += surv;` (`acc / max(0.05f, cost_ms[k])`) and clamped `ema_rate` to `[0,1]` before integer conversion (`arcane/src/models/muse_glimmer_dflash_host.hpp:430-437`, `results/muse-glimmer-1x-wave2ae.md`).
 - **Re-open when:** Only if the estimator stores unconditional marginal acceptance probabilities directly (in which case survival is implicit — must be proven by calibration tests against empirical kept-length histograms per bucket).
 
+### Uncached Hot-Path `std::getenv`, Uninitialized Warmup Buffers & Scalar-Folded Oracles
+- **Why it fails:** Reading `std::getenv` inside a per-launch `Options` default initializer both wastes linear `environ` scans on every dispatch and allows in-process env changes to drift arithmetic relative to cached snapshot/host-cache keys. Warmup kernel launches reading uninitialized device-allocated scratch buffers feed arbitrary VRAM (NaN/sNaN/denormals), risking sanitizer failures or slow-path timing noise. And CPU reference oracles that accumulate all SIMD lanes into one scalar (or compare floats with loose tolerances) miss cancellation-order mismatches and `0-ULP` regressions.
+- **Evidence:** DeepSeek Wave-43 dual audits (Astra 6.3 + Carbon Pro) caught all three: uninitialized `head_in` buffers in `warm_tp_head()` (fixed with in-order `q.memset(..., 0, ...)`), uncached `std::getenv("B70_DSV41_IQ2XS_M512")` in `Options` (fixed by caching `moe_iq2xs_m512_` per graph + `static const bool`), and a scalar-accumulator Q6_K Python oracle returning `0.0` where the 16-lane `8→4→2→1` FP32 tree returns `1.0` on `[16777216, 1, -16777216]` (plus a no-op mutation test) (`results/deepseek41-wave43.md`).
+- **Re-open when:** Env flags are parsed once per graph lifetime (immutable with respect to cache keys), warmup buffers are zero-filled before submission, and `0-ULP` oracles mirror the exact per-lane accumulator array, reduction tree, `+ 0.0f` bias, and bitwise FP32 comparison.
+
 ## ROI & Process Traps
 
 ### Micro-Tweaks `< 1-2%` Once a Kernel Is `>= 90%` of Its Hardware Floor

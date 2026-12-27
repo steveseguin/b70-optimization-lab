@@ -1086,6 +1086,9 @@ jobs:
       - name: Test Qwen4-35B-A3B Wave-42 slot QSA ESIMD, wide DFlash-2 LM head and PLE XMX contracts on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_qwen4_w42_cpu.py --require-track-a
+      - name: Test DeepSeek-V4.1-Flash Wave-43 Lossless Q6_K ll_pf_fast and DSpark warmup contracts on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_dsv41_w43_cpu.py --require-track-a
 
   windows-engine-pipe:
     runs-on: windows-latest

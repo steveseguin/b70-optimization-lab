@@ -49,6 +49,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
@@ -1307,9 +1308,10 @@ inline bool gate_up_wins(uint32_t type, int M, bool iq2s, bool v2) noexcept {
 }
 // IQ2_XS (v3): a whole IQ1_S / IQ2_XS layer against its FP16 down, 1.04x .. 1.09x at 17 .. 128 rows and about 1.02x above.
 // Wave-28R measured the latter again: 1.02x .. 1.03x at 160 .. 300 rows, so v4 goes on to the last plans without 16-row tiles.
-inline constexpr int kMaxRowsIq2xsDown = 128, kMaxRowsIq2xsDownV4 = 300;
-inline bool down_wins(uint32_t type, int M, bool iq2s, bool v2, bool v3, bool v4) noexcept {
-    return (v3 && iq2s && type == GGML_IQ2_XS && M >= kMinRows && M <= (v4 ? kMaxRowsIq2xsDownV4 : kMaxRowsIq2xsDown)) ||
+inline constexpr int kMaxRowsIq2xsDown = 128, kMaxRowsIq2xsDownV4 = 300, kMaxRowsIq2xsDownM512 = 512;
+inline bool down_wins(uint32_t type, int M, bool iq2s, bool v2, bool v3, bool v4, bool m512 = false) noexcept {
+    const int xs_max = v4 ? (m512 ? kMaxRowsIq2xsDownM512 : kMaxRowsIq2xsDownV4) : kMaxRowsIq2xsDown;
+    return (v3 && iq2s && type == GGML_IQ2_XS && M >= kMinRows && M <= xs_max) ||
            (type == GGML_IQ3_XXS && M >= kMinRows) || (type == GGML_IQ2_XXS && M >= (v2 ? kMinRows : kMinRowsIq2)) ||
            (iq2s && type == GGML_IQ2_S && M >= (v2 ? kMinRows : kMinRowsIq2sDown));
 }
@@ -1330,6 +1332,14 @@ inline bool fuse_wins(uint32_t gu_type, const dp::Dsv41MoEDpasPreparedPlan& p) n
     return split_wins(gu_type, p);
 }
 
+inline bool iq2xs_m512_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("B70_DSV41_IQ2XS_M512");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
 struct Options {
     bool v2 = true;               // Wave-28L kernels and gates; false: Wave-28F
     bool v3 = true;               // Wave-28N on top of v2
@@ -1339,6 +1349,7 @@ struct Options {
     bool allow_down = true;
     bool tok300 = true;           // Wave-29F: token rows up to 300 rows for every gate / up format; false: 128 for IQ1_S and IQ2_S
     bool tok512 = true;           // Wave-29K, on top of tok300: tok_tall_wins
+    bool iq2xs_m512 = iq2xs_m512_enabled();  // Wave-43B: tall IQ2_XS down and M=301..512; exact-0 rollback
     const uint8_t* tok_rows = nullptr;   // Wave-28Z: [M, kTokRow] of ExportKernel, read instead of x / x_hf
 };
 // Card-4 cold-DRAM ABBA of a rank pass on token rows against QuantKernel, without the shorter peer copy: IQ1_S 1.02x .. 1.04x at
@@ -1354,18 +1365,19 @@ inline bool tok_tall_wins(uint32_t gu_type, const Options& o) noexcept {
 inline int tok_max_rows(uint32_t gu_type, const Options& o) noexcept {
     return tok_tall_wins(gu_type, o) ? kMaxRowsTok512 : o.tok300 || gu_type == GGML_IQ2_XXS ? kMaxRowsTokAll : kMaxRowsTok;
 }
-// Formats and rows that can run on token rows; the plan decides the rest. An IQ2_XS down ends at 300 rows (down_wins), so no
-// owner exports token rows for it above that.
+// Formats and rows that can run on token rows; the plan decides the rest. With iq2xs_m512 (Wave-43B), IQ2_XS down extends
+// to 512 rows and uses DownWideKernel for 16-row tile plans above 300 rows; otherwise it ends at 300 rows (down_wins).
 inline bool tok_formats(uint32_t gu_type, uint32_t dn_type, int M, bool iq2s, const Options& o) noexcept {
     return o.v2 && o.v3 && o.v4 && o.allow_gate_up && o.allow_down && gate_up_wins(gu_type, M, iq2s, true) &&
-           down_wins(dn_type, M, iq2s, true, true, true) && M <= tok_max_rows(gu_type, o);
+           down_wins(dn_type, M, iq2s, true, true, true, o.iq2xs_m512) && M <= tok_max_rows(gu_type, o);
 }
-static_assert(kMaxRowsIq2xsDownV4 <= kMaxRowsTokAll);
-// Whether the plan of a rank runs on token rows; otherwise try_launch declines them and the rank needs its FP16 rows. The IQ2_XS
-// down has no kernel for tiles of 16 rows.
+static_assert(kMaxRowsIq2xsDownV4 <= kMaxRowsTokAll && kMaxRowsIq2xsDownM512 == kMaxRowsTok512);
+// Whether the plan of a rank runs on token rows; otherwise try_launch declines them and the rank needs its FP16 rows.
+// With iq2xs_m512, IQ2_XS down supports 16-row tiles above 300 rows via DownWideKernel.
 inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasPreparedPlan& p, bool iq2s, const Options& o) noexcept {
     if (p.use_inline || !p.meta_uploaded || !tok_formats(gu_type, dn_type, p.M, iq2s, o)) return false;
-    if (p.n_tiles_9to16 > 0) return tok_tall_wins(gu_type, o) && dn_type != GGML_IQ2_XS;
+    if (p.n_tiles_9to16 > 0)
+        return tok_tall_wins(gu_type, o) && (dn_type != GGML_IQ2_XS || (o.iq2xs_m512 && p.M > kMaxRowsIq2xsDownV4));
     return fuse_wins(gu_type, p) || (gu_type == GGML_IQ1_S && o.tok300);
 }
 
@@ -1379,10 +1391,11 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
                                      size_t scratch_bytes, bool iq2s, const Options& opt = {}) {
     const auto al64 = [](const void* v) { return v && (reinterpret_cast<uintptr_t>(v) & 63u) == 0; };
     const bool v2 = opt.v2, v3 = v2 && opt.v3, v4 = v3 && opt.v4;
-    // IQ2_XS has only the split kernel, which has no tiles of 16 rows.
+    // IQ2_XS uses DownSplitKernel without 16-row tiles, and DownWideKernel for 16-row tiles above 300 rows (iq2xs_m512).
     const bool gu8 = opt.allow_gate_up && gate_up_wins(gu_type, p.M, iq2s, v2),
-               dn8 = opt.allow_down && down_wins(dn_type, p.M, iq2s, v2, v3, v4) &&
-                     (dn_type != GGML_IQ2_XS || p.n_tiles_9to16 == 0);
+               dn8 = opt.allow_down && down_wins(dn_type, p.M, iq2s, v2, v3, v4, opt.iq2xs_m512) &&
+                     (dn_type != GGML_IQ2_XS || p.n_tiles_9to16 == 0 ||
+                      (opt.iq2xs_m512 && p.M > kMaxRowsIq2xsDownV4));
     const bool tr = opt.tok_rows != nullptr;
     const void* in = tr ? static_cast<const void*>(opt.tok_rows) : x_hf ? static_cast<const void*>(x_hf) : x;
     if (tr && !tok_wins(gu_type, dn_type, p, iq2s, opt)) return false;
@@ -1445,7 +1458,7 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
 
     const auto range = [&](int groups, int wg) { return sycl::nd_range<2>({size_t(n), size_t(groups) * wg}, {1, size_t(wg)}); };
     const auto dwords = [](const uint8_t* w) { return reinterpret_cast<const uint32_t*>(w); };
-    const bool wide = v3 && gu8 && dn8 && wide_wins(gu_type, p);
+    const bool wide = v3 && gu8 && dn8 && dn_type != GGML_IQ2_XS && wide_wins(gu_type, p);
     const bool fuse = v4 && gu8 && dn8 && fuse_wins(gu_type, p);   // never with an FP16 down, which reads ws.d_act_hf
     const bool unsplit = opt.v5 && fuse && unsplit_wins(gu_type, p.M);
     // IQ1_S above 128 rows and every plan with tiles of 16 rows run GateUpKernel or GateUpWideKernel on FP16 rows, and the split
@@ -1510,7 +1523,14 @@ inline bool tok_wins(uint32_t gu_type, uint32_t dn_type, const dp::Dsv41MoEDpasP
                 ::b70::prof_emit(q.parallel_for(split_range(n, kE / 32, kDnParts),
                                                 DownSplitKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y, n}));
             };
-            if constexpr (kIs2x<WT>) {
+            if constexpr (WT == GGML_IQ2_XS) {
+                if (p.n_tiles_9to16 > 0) {
+                    ::b70::prof_emit(q.parallel_for(split_range(n, kE / 32, 1),
+                                                    DownWideKernel<WT, T>{{}, dwords(w_down), act_rows, ws.lut_for<WT>(), slot, y, n}));
+                    return;
+                }
+                split();
+            } else if constexpr (kIs2x<WT>) {
                 split();
             } else {
                 if constexpr (WT != GGML_IQ3_XXS) {   // IQ3_XXS: 0.97x of DownKernel

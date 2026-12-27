@@ -3510,8 +3510,9 @@ public:
     // With B70_DSV41_EP_ACTIVATION_SPAN=1, a direct peer callback must not read x rows outside its hit span.
     // With B70_DSV41_EP_ASYNC_COMBINE=1, direct combine is enqueued in-order on queue(owner_rank) without
     // host-waiting on return: device kernels on queue(owner_rank) are serialized automatically, while pageable
-    // D2H callers of owner_out_dev must wait queue(owner_rank) or call wait_pending_combines() first (and
-    // sub_prof_.combine_s records launch time, with any N-2 phase wait counted in pre_wait_s).
+    // D2H callers of owner_out_dev must wait queue(owner_rank) or call wait_pending_combines() first. When
+    // profile_ep_ is enabled, combine_s waits on the combine event so it includes execution time; otherwise
+    // timing counters are not accumulated and any N-2 phase wait occurs in the next reuse of that phase.
     // on_owner_ready may enqueue formation of owner_shexp_dev on the owner queue,
     // even if that rank has no routed hits. All callbacks finish before return.
     void wait_pending_combines() {
@@ -4343,8 +4344,13 @@ private:
                 const sycl::event cev = use_fp16_out ? launch.template operator()<true>()
                                                     : launch.template operator()<false>();
                 if (async_combine_) {
-                    phase_combine_ev_[static_cast<size_t>(ph)] = cev;
-                    phase_combine_valid_[static_cast<size_t>(ph)] = true;
+                    if (profile_ep_) {
+                        sycl::event ev = cev;
+                        ev.wait_and_throw();
+                    } else {
+                        phase_combine_ev_[static_cast<size_t>(ph)] = cev;
+                        phase_combine_valid_[static_cast<size_t>(ph)] = true;
+                    }
                 } else {
                     qo.wait_and_throw();
                 }

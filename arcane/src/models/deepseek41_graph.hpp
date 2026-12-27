@@ -1803,6 +1803,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool tok_rows_300_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_TOK_ROWS_300");
     // Wave-29K, on top of tok_rows_300_: the same (IQ1_S / IQ2_S) at 301 .. 512 rows and with 16-row tiles; HostCacheKey bit 23.
     bool tok_rows_512_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_TOK_ROWS_512");
+    // Wave-43B: extend INT8 IQ2_XS down (and DownWideKernel on 16-row tiles) to M=301..512. Balanced/Speed only; cached per graph.
+    bool moe_iq2xs_m512_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_IQ2XS_M512");
     // Wave-29G: the fused IQ2_S gate / up without a K split at 129 .. 300 rows; Balanced/Speed only, HostCacheKey bit 22.
     bool moe_v5_ = dsv41_ep::env_flag_on_default_true("B70_DSV41_MOE_V5");
     // Wave-29L: INT8 sh_gate + sh_up + SwiGLU in one launch (Q8_0_P, 33 .. 256 rows), else a vectorized FP16 SwiGLU from 96 rows.
@@ -5090,7 +5092,8 @@ private:
     }
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
     dsv41_moe_int8::Options moe_int8_options() const noexcept {
-        return dsv41_moe_int8::Options{.v2 = moe_v2_, .v3 = moe_v3_, .v4 = moe_v4_, .v5 = moe_v5_, .tok300 = tok_rows_300_, .tok512 = tok_rows_512_};
+        return dsv41_moe_int8::Options{.v2 = moe_v2_, .v3 = moe_v3_, .v4 = moe_v4_, .v5 = moe_v5_, .tok300 = tok_rows_300_,
+                                       .tok512 = tok_rows_512_, .iq2xs_m512 = moe_iq2xs_m512_};
     }
     // Wave-28Z: the block's owner rounds the routed rows for every rank if some rank can read them.
     bool preexport_moe_i8(const Block& b, int M, const float* x) {
@@ -5131,7 +5134,9 @@ private:
         const auto opt = moe_int8_options();
         for (const auto& layer : experts)
             for (const ExpertBank& e : layer)
-                if (e.gate.n_experts > 0 && dsv41_moe_int8::tok_tall_wins(e.gate.type, opt) && e.down.type != GGML_IQ2_XS &&
+                if (e.gate.n_experts > 0 && dsv41_moe_int8::tok_tall_wins(e.gate.type, opt) &&
+                    (e.down.type != GGML_IQ2_XS ||
+                     (opt.iq2xs_m512 && probe_m > dsv41_moe_int8::kMaxRowsIq2xsDownV4)) &&
                     dsv41_moe_int8::tok_formats(e.gate.type, e.down.type, probe_m, moe_iq2s_int8_xmx_, opt))
                     return true;
         return false;
@@ -5298,8 +5303,8 @@ private:
 #endif
     }
 
-    // Wave-30A: register-tiled Q8_0 / Q5_K Lossless prefill, inside the lossless prefill slices only. Same bits as M = 1,
-    // so no HostCacheKey bit. The banner reports whether this graph's Lossless prefill can reach it.
+    // Wave-30A / 43A: register-tiled Q8_0 / Q5_K / Q6_K Lossless prefill, inside the lossless prefill slices only. Same bits
+    // as M = 1, so no HostCacheKey bit. The banner reports whether this graph's Lossless prefill can reach it.
     bool ll_pf_fast_effective() const noexcept {
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG) || defined(B70_NO_FMA) || defined(INK_NO_FMA)
         return false;
@@ -5311,7 +5316,11 @@ private:
                         ((lossless_q8_mr_ && (lossless_dense_m32_ || lossless_dual_shexp_)) ||
                          (lossless_dual_qkv_ && lossless_q8_dual_qkv_));
         const bool q5 = dsv41_lossless_pf_slice::pf_fast_q5k() && lossless_dual_shexp_;
-        return q8 || q5;
+        const bool q6 = dsv41_ll_pf_fast::q6k_env_enabled() && dsv41_lossless_pf_slice::pf_fast_q5k() &&
+                        (lossless_dense_m32_ ||
+                         (lossless_dual_qkv_ &&
+                          max_chunk >= dsv41_ll_pf_fast::min_m(dsv41_ll_pf_fast::Family::q6k_dual_qkv)));
+        return q8 || q5 || q6;
 #endif
     }
     // Wave-33A: ESIMD routed-expert Lossless prefill in front of the grouped prefill launchers of
