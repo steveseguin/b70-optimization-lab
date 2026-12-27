@@ -1,11 +1,11 @@
-// Wave-2AJ: muse_glimmer_iquant_fast.hpp against iquant_detail::GemmKernel, a scalar model of it, and FP64.
+// Wave-2AJ, 2AK: muse_glimmer_iquant_fast.hpp against iquant_detail::GemmKernel (Q2_0: Q20GemmKernel), a scalar model of it, and FP64.
 // Decoupled: no umbrella header. Compile with build.sh's flags:
 //   -O2 -std=c++20 -fp-model=precise -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -fsycl-targets=intel_gpu_bmg_g31
 // Sections, all by default, or one of them with --only:
 //   perm    CPU and GPU permutations agree, and undo themselves, memcmp
 //   exact   launch_exact_fp32: memcmp with GemmKernel (its -0.0f turned into +0.0f, and counted) and with the scalar model
 //   dpas    launch_fast_dpas against FP64
-// --type 0..3 takes one type, so that parts can run side by side.
+// --type 0..8 takes one type (the order of kTypes), so that parts can run side by side.
 //   bench   ABBA with GemmKernel. cold: a sweep over 256 MiB of different matrices. warm: one matrix over and over
 #include <sycl/sycl.hpp>
 #include "device.hpp"
@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(B70_XE_LPG) || defined(B70_SHARED_HOST_ONLY)
@@ -36,7 +37,8 @@ namespace id = b70::iquant_detail;
 
 namespace {
 struct Shape { int N, K; };
-std::vector<uint32_t> kTypes = {b70::GGML_IQ3_S, b70::GGML_IQ3_XXS, b70::GGML_IQ2_S, b70::GGML_IQ4_XS};
+std::vector<uint32_t> kTypes = {b70::GGML_IQ3_S, b70::GGML_IQ3_XXS, b70::GGML_IQ2_S, b70::GGML_IQ4_XS, b70::GGML_IQ2_XS,
+                                b70::GGML_IQ2_XXS, b70::GGML_Q2_0, b70::GGML_IQ1_M, b70::GGML_IQ1_S};
 
 int checks = 0, failures = 0;
 void check(bool ok, const std::string& what) {
@@ -63,6 +65,31 @@ uint64_t mix(uint64_t v) {   // splitmix64: nothing for the memory compression t
 }
 size_t bytes_of(uint32_t t, Shape s) { return size_t(s.N) * id::row_bytes(t, s.K); }
 
+// The FP16 scale of a block: its first halfword, but IQ1_M has 4 bits of it on top of each of its four halfwords of scales.
+void set_d(uint32_t t, uint8_t* block, uint16_t d) {
+    if (t != b70::GGML_IQ1_M) {
+        std::memcpy(block, &d, 2);
+        return;
+    }
+    for (int i = 0; i < 4; ++i) block[49 + 2 * i] = uint8_t((block[49 + 2 * i] & 15) | (d >> (4 * i) & 15) << 4);
+}
+
+// visit_block for all types: f(column, weight) for the columns of a lane among the 256 from 256 b, in the order of the reference kernel.
+template <uint32_t T, class F>
+void visit(const uint8_t* row, int b, int lane, F f) {
+    if constexpr (T == b70::GGML_Q2_0) {   // 4 blocks of 64 columns, 4 adjacent ones of each to a lane
+        for (int k = b * 256 + lane * 4; k < (b + 1) * 256; k += 64)
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t* block = row + k / 64 * 18;
+                uint16_t d;
+                std::memcpy(&d, block, 2);
+                f(k + j, float((block[2 + lane] >> (2 * j) & 3) - 1) * id::half_float(d));
+            }
+    } else {
+        id::visit_block<T>(row + size_t(b) * id::block_bytes(T), &id::host_lut(), b * 256, lane, f);
+    }
+}
+
 // Random blocks. Their scale d is a random FP16 of either sign: 2^-14 .. 2^-7, or with edge anything finite, denormals and zeros included.
 void fill_weights(uint32_t t, uint8_t* p, size_t bytes, uint64_t seed, bool edge) {
     const size_t bb = id::block_bytes(t);
@@ -76,7 +103,7 @@ void fill_weights(uint32_t t, uint8_t* p, size_t bytes, uint64_t seed, bool edge
         uint16_t d;
         if (!edge) d = uint16_t((r & 0x83ffu) | ((1 + (r >> 16) % 8) << 10));
         else d = uint16_t(r % 7 == 0 ? r & 0x8000u : r % 7 < 3 ? r & 0x83ffu : (r & 0x83ffu) | ((r >> 16) % 31) << 10);
-        std::memcpy(b, &d, 2);
+        set_d(t, b, d);
     });
 }
 float gauss(uint64_t s) {
@@ -112,8 +139,7 @@ float scalar_model(uint32_t t, const uint8_t* row, const float* x, int K) {
     auto run = [&]<uint32_t T>() {
         for (int lane = 0; lane < 16; ++lane)
             for (int b = 0; b < K / 256; ++b)
-                id::visit_block<T>(row + size_t(b) * id::block_bytes(T), &id::host_lut(), b * 256, lane,
-                                   [&](int k, float w) { acc[lane] = std::fma(w, x[k], acc[lane]); });
+                visit<T>(row, b, lane, [&](int k, float w) { acc[lane] = std::fma(w, x[k], acc[lane]); });
     };
     iq::with_type(t, run);
     for (int n = 8; n; n /= 2)
@@ -143,6 +169,7 @@ struct Dev {
 };
 
 void reference(sycl::queue& q, uint32_t t, const uint8_t* w, const float* x, float* y, int M, int N, int K) {
+    if (t == b70::GGML_Q2_0) return id::q20_gemm(q, w, x, y, N, K, M, nullptr, false);
     const auto* lut = id::device_lut(q);
     iq::with_type(t, [&]<uint32_t T>() { id::gemm_typed<T>(q, w, x, y, N, K, M, nullptr, false, lut); });
 }
@@ -165,6 +192,10 @@ void test_perm(sycl::queue& q) {
             check(iq::unpermute_matrix_cpu(t, cpu.data(), s.N, s.K) && cpu == raw, l + " cpu roundtrip");
         }
         check(!iq::permute_matrix_cpu(t, &q, 8, 256) && !iq::permute_matrix_cpu(t, &q, 16, 128), "bad shapes are refused");
+    }
+    if (std::count(kTypes.begin(), kTypes.end(), b70::GGML_IQ4_XS) == 0) {
+        std::printf("perm: done\n");
+        return;
     }
     const Shape head{202048, 6656};   // output.weight, in more than one pass of the scratch buffer
     std::vector<uint8_t> raw(bytes_of(b70::GGML_IQ4_XS, head));
@@ -214,10 +245,14 @@ void test_negative_zero(sycl::queue& q, const iq::MuseIquantLuts& luts, uint32_t
     const Shape s{32, 512};
     std::vector<uint8_t> raw(bytes_of(t, s));
     fill_weights(t, raw.data(), raw.size(), 4321, false);
-    for (size_t i = 0; i < raw.size(); i += id::block_bytes(t)) raw[i] |= 1, raw[i + 1] &= 0x81;   // |d| < 2^-15 and not 0
+    for (size_t i = 0; i < raw.size(); i += id::block_bytes(t))   // |d| < 2^-15 and not 0
+        set_d(t, &raw[i], uint16_t((mix(i) & 0x81ffu) | 1));
     if (t == b70::GGML_IQ4_XS)   // no scale of 0, for its products have the sign of d alone
         for (size_t i = 0; i < raw.size(); i += id::block_bytes(t))
             for (int j = 4; j < 8; ++j) raw[i + j] |= 0x11;
+    if (t == b70::GGML_Q2_0)   // no weight of 0: code 1 becomes 3
+        for (size_t i = 0; i < raw.size(); ++i)
+            if (i % 18 >= 2) raw[i] |= uint8_t((raw[i] & ~(raw[i] >> 1) & 0x55) << 1);
     std::vector<uint8_t> tiled = raw;
     iq::permute_matrix_cpu(t, tiled.data(), s.N, s.K);
     const Dev<uint8_t> w(q, raw), p(q, tiled);
@@ -228,8 +263,8 @@ void test_negative_zero(sycl::queue& q, const iq::MuseIquantLuts& luts, uint32_t
             iq::with_type(t, [&]<uint32_t T>() {
                 for (int lane = 0; lane < 16; ++lane)
                     for (int b = 0; b < s.K / 256; ++b)
-                        id::visit_block<T>(raw.data() + size_t(m) * id::row_bytes(T, s.K) + size_t(b) * id::block_bytes(T), &id::host_lut(),
-                                           b * 256, lane, [&](int k, float v) { hx[size_t(m) * s.K + k] = v > 0 ? -0x1p-149f : 0x1p-149f; });
+                        visit<T>(raw.data() + size_t(m) * id::row_bytes(T, s.K), b, lane,
+                                 [&](int k, float v) { hx[size_t(m) * s.K + k] = v > 0 ? -0x1p-149f : 0x1p-149f; });
             });
         const Dev<float> x(q, hx);
         const size_t n = size_t(M) * s.N;
@@ -252,18 +287,15 @@ void test_nonfinite_scale(sycl::queue& q, const iq::MuseIquantLuts& luts, uint32
     std::vector<uint8_t> raw(bytes_of(t, s), 0);
     for (int r = 0; r < s.N; ++r) {
         const uint16_t d = (r & 1) ? 0xfc00u : 0x7c00u;
-        uint8_t* b = raw.data() + size_t(r) * id::block_bytes(t);
-        std::memcpy(b, &d, 2);
-        // Keep ALL scale nibbles and ALL sign bits at 0 so every product has the same sign as d:
-        // d = +-Inf with sn = 0 must yield +-Inf (never Inf * 0 = NaN, never -Inf + Inf = NaN).
-        if (t == b70::GGML_IQ3_S) {
-            std::memset(b + 2, 0x00, 64);   // grid 0 has all nonzero odd magnitudes
-        } else if (t == b70::GGML_IQ3_XXS) {
-            std::memset(b + 2, 0x00, 64);   // grid 0 has all nonzero odd magnitudes
-        } else if (t == b70::GGML_IQ2_S) {
-            std::memset(b + 2, 0x00, 32);   // grid 0 has all nonzero magnitudes
-        } else if (t == b70::GGML_IQ4_XS) {
-            std::memset(b + 8, 0x55, 128);  // non-zero codes, scale nibble 0 => ls=-32
+        const size_t rb = id::row_bytes(t, s.K);
+        for (size_t i = 0; i < rb; i += id::block_bytes(t)) {
+            uint8_t* b = raw.data() + size_t(r) * rb + i;
+            set_d(t, b, d);
+            // ALL scale nibbles and ALL sign bits stay 0, and entry 0 of every grid has no 0 and values of one sign only, so every product
+            // has the same sign: d = +-Inf with sn = 0 must yield +-Inf (never Inf * 0 = NaN, never -Inf + Inf = NaN).
+            if (t == b70::GGML_IQ4_XS) std::memset(b + 8, 0x55, 128);   // non-zero codes, scale nibble 0 => ls=-32
+            // Q2_0: all weights +d, but 0 * d in the last two rows, where both kernels must give NaN.
+            if (t == b70::GGML_Q2_0) std::memset(b + 2, r < 14 ? 0xaa : 0x55, 16);
         }
     }
     std::vector<uint8_t> tiled = raw;
@@ -274,18 +306,20 @@ void test_nonfinite_scale(sycl::queue& q, const iq::MuseIquantLuts& luts, uint32
     const size_t n = size_t(4) * s.N;
     const auto ref = run(q, n, [&](float* y) { reference(q, t, w.p, x.p, y, 4, s.N, s.K); });
     const auto got = run(q, n, [&](float* y) { iq::launch_exact_fp32(q, luts, t, p.p, x.p, y, 4, s.N, s.K); });
-    size_t bad = 0, inf_ok = 0;
+    size_t bad = 0, inf_ok = 0, nans = 0;
     for (size_t i = 0; i < n; ++i) {
         const float r = ref[i] + 0.0f;
         if (std::isnan(r)) {
+            ++nans;
             bad += !std::isnan(got[i]);
         } else {
             bad += std::memcmp(&r, &got[i], 4) != 0;
             inf_ok += std::isinf(r);
         }
     }
-    check(bad == 0 && inf_ok > 0, std::string(name(t)) + ": nonfinite scale d=+-Inf, sn=0 matches GemmKernel");
-    std::printf("exact %-8s nonfinite scale check: inf=%zu bad=%zu\n", name(t), inf_ok, bad);
+    const size_t want_nans = t == b70::GGML_Q2_0 ? 8 : 0;
+    check(bad == 0 && nans == want_nans && inf_ok == n - want_nans, std::string(name(t)) + ": nonfinite scale d=+-Inf, sn=0 matches GemmKernel");
+    std::printf("exact %-8s nonfinite scale check: inf=%zu nan=%zu bad=%zu\n", name(t), inf_ok, nans, bad);
 }
 
 void test_exact(sycl::queue& q, const iq::MuseIquantLuts& luts) {
@@ -351,8 +385,8 @@ void test_dpas(sycl::queue& q, const iq::MuseIquantLuts& luts) {
                 iq::with_type(t, [&]<uint32_t T>() {
                     for (int lane = 0; lane < 16; ++lane)
                         for (int b = 0; b < s.K / 256; ++b)
-                            id::visit_block<T>(c.raw.data() + size_t(row_of(r)) * id::row_bytes(T, s.K) + size_t(b) * id::block_bytes(T),
-                                               &id::host_lut(), b * 256, lane, [&](int k, float w) { wf[size_t(r) * s.K + k] = w; });
+                            visit<T>(c.raw.data() + size_t(row_of(r)) * id::row_bytes(T, s.K), b, lane,
+                                     [&](int k, float w) { wf[size_t(r) * s.K + k] = w; });
                 });
             double worst_fp64 = 0, worst_all = 0, worst_max = 0, exact_rel = 0;
             const bool small_s = s.N <= 48;
@@ -470,13 +504,13 @@ int main(int argc, char** argv) {
                 return std::fprintf(stderr, "unknown --only '%s'\n", only.c_str()), 2;
         }
         else if (a == "--quick") quick = true;
-        else if (a == "--type" && i + 1 < argc) {   // 0 to 3: one of kTypes
+        else if (a == "--type" && i + 1 < argc) {   // 0 to 8: one of kTypes
             const int idx = std::atoi(argv[++i]);
             if (idx < 0 || size_t(idx) >= kTypes.size())
                 return std::fprintf(stderr, "invalid --type %d (expected 0..%zu)\n", idx, kTypes.size() - 1), 2;
             kTypes = {kTypes[size_t(idx)]};
         }
-        else return std::fprintf(stderr, "usage: %s [--only perm|exact|dpas|bench] [--type 0..3] [--quick]\n", argv[0]), 2;
+        else return std::fprintf(stderr, "usage: %s [--only perm|exact|dpas|bench] [--type 0..8] [--quick]\n", argv[0]), 2;
     }
     try {
         sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
@@ -494,6 +528,18 @@ int main(int argc, char** argv) {
         iq::free_luts(q, luts);
         iq::free_luts(q, luts);
         check(iq::init_luts(q, luts), "re-init after double free_luts");
+        {
+            const uint32_t* const p = luts.base;
+            iq::MuseIquantLuts other;
+            other = std::move(luts);
+            check(other.base == p && other.bound && !luts.base && !luts.bound, "moving into an empty handle hands the grids over");
+            check(iq::init_luts(q, luts), "init_luts after a move");
+            const uint32_t* const p2 = luts.base;
+            luts = std::move(other);
+            check(luts.base == p2 && luts.bound && other.base == p && other.bound, "moving into a handle with grids changes neither");
+            iq::free_luts(q, other);
+            check(!other.base && luts.base == p2, "free_luts frees one of the two");
+        }
         {
             const Dev<float> f(q, 4096);
             const Dev<uint32_t> w(q, 4096);

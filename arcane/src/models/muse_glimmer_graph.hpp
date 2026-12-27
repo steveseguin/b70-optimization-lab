@@ -32,6 +32,7 @@
 #include "muse_glimmer_q8p_int8.hpp"
 #include "muse_glimmer_sample.hpp"
 #include "muse_glimmer_loader.hpp"
+#include "muse_glimmer_iquant_fast.hpp"
 #include "muse_glimmer_vision.hpp"
 #endif
 #include "gemma4_swa_kv_ring.hpp"
@@ -108,6 +109,19 @@ inline int bypass_proposal_cap(int cap, bool ddtree_active, bool ddtree_nodes_ex
 // B70_MUSE_Q8_KV_S8_DPAS=0 still disables it everywhere. Callers only invoke this on Q8_0 K/V paths.
 inline bool q8_kv_s8_eligible(bool dpas_env, bool target_all_q4k, bool allow_q4k) noexcept {
     return dpas_env && (!target_all_q4k || allow_q4k);
+}
+
+// Wave-2AK: I-quant band-permuted weights (muse_glimmer_iquant_fast.hpp). Pure host predicates so CPU tests
+// exercise the exact graph policy. allow_vnni is false for token_embd; loader_active gates CPU-side permute upload.
+inline bool iq_permute_eligible(bool allow_vnni, bool iq_fast_on, bool vnni_packed, bool kq_xmx,
+                                bool valid_shape, bool head_split_ok, bool loader_active) noexcept {
+    return allow_vnni && iq_fast_on && !vnni_packed && !kq_xmx && valid_shape && head_split_ok && loader_active;
+}
+// Lossless never rounds activations to FP16: DPAS is Balanced/Speed only.
+inline bool iq_use_dpas(bool is_lossless, bool iq_dpas_on) noexcept { return !is_lossless && iq_dpas_on; }
+// launch_gemm cannot read permuted tiles: hook the DFlash-2 head projection whenever the head is not split.
+inline bool assistant_head_hook_needed(bool kq_xmx, bool iq_permuted, bool split) noexcept {
+    return (kq_xmx || iq_permuted) && !split;
 }
 
 inline bool bal_m16_reapply_needed(bool packed_m16, bool old_packed_m16,
@@ -598,6 +612,9 @@ class MuseGlimmerGraph final : public ModelGraph {
         // The kernels of muse::kq and muse::q8p run it, by type: Q5_K / Q6_K in the tiles of muse_glimmer_kq_int8.hpp, which
         // launch_gemm cannot read, or Q8_0_P, a former Q8_0 (muse_glimmer_q8p_int8.hpp). Never together with vnni_packed.
         bool kq_xmx = false;
+        // I-quant halfword tiles of muse_glimmer_iquant_fast.hpp; only launch_exact_fp32 / launch_fast_dpas read it.
+        // Mutually exclusive with vnni_packed and kq_xmx.
+        bool iq_permuted = false;
     };
     struct Layer {
         muse::LayerPlan plan;
@@ -621,6 +638,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         muse::kq::ScratchTag kq_tag;   // whose rounded rows are in bf16x2.prefill_packed. Its address is its mark there
         muse::exact_team::ExactPTag exact_p_tag;   // whose BF16 planes are in xmx_scratch_pool(). Empty outside kq_qkv_gate()
         muse::MuseLayerKvDesc* d_kv_descs_ = nullptr;
+        muse::iqfast::MuseIquantLuts iq_luts;
 #endif
     };
 
@@ -795,6 +813,10 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool exact_team_prefill_ = muse::env_auto_switch("B70_MUSE_EXACT_TEAM_PREFILL");
     const bool exact_reuse_p_ = muse::env_auto_switch("B70_MUSE_EXACT_REUSE_P");
     size_t q8p_matrices_ = 0;
+    // Wave-2AK: B70_MUSE_IQ_FAST / B70_MUSE_IQ_DPAS (both default on, =0 rollback), read once at graph construction.
+    const bool iq_fast_on_ = muse::iqfast::env_iq_fast_enabled();
+    const bool iq_dpas_on_ = muse::iqfast::env_iq_dpas_enabled();
+    size_t iq_permuted_matrices_ = 0;
     // B70_MUSE_KQ_PREFILL_512 = 1 (default) | 0: prompt chunks of 512 rows for Q5_K / Q6_K / Q8_0_P targets, as for Q4_K. Not in Lossless.
     const bool kq_prefill_512_ = env_flag("B70_MUSE_KQ_PREFILL_512", true);
 #else
@@ -2110,6 +2132,31 @@ class MuseGlimmerGraph final : public ModelGraph {
                 spare -= extra;
             }
 #endif
+#ifndef B70_XE_LPG
+            {
+                MuseWeight w;
+                const bool head_split_ok = !head_split_ || name != "output" || (cfg_.vocab_size / tp_) % 16 == 0;
+                const bool need_iq_lut = !a.iq_luts.base;
+                if (muse::iq_permute_eligible(allow_vnni, iq_fast_on_, w.vnni_packed, w.kq_xmx,
+                                              muse::iqfast::valid_shape(t.type, count, int(t.ne[0])),
+                                              head_split_ok, loader && loader->active()) &&
+                    (!need_iq_lut || muse::iqfast::MuseIquantLuts::kBytes <= spare) &&
+                    muse::iqfast::init_luts(d.q, a.iq_luts)) {
+                    if (need_iq_lut) spare -= muse::iqfast::MuseIquantLuts::kBytes;
+                    // Bijection: identical byte count and VRAM footprint to raw. Never permutes host mmap in place.
+                    const size_t row_bytes = ggml_row_bytes(t.type, t.ne[0]);
+                    w.type = t.type; w.K = int(t.ne[0]); w.N = count; w.n_experts = 1;
+                    w.row_bytes = row_bytes;
+                    w.expert_bytes = w.nbytes = row_bytes * size_t(count);
+                    w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
+                    w.iq_permuted = true;
+                    const uint8_t* src_rows = t.host_ptr + size_t(start) * row_bytes;
+                    loader->upload_iq_permuted(w.ptr, src_rows, t.type, count, w.K, mf, release);
+                    ++iq_permuted_matrices_;
+                    return w;
+                }
+            }
+#endif
             MuseWeight w;
 #ifndef B70_XE_LPG
             if (loader && loader->active()) {
@@ -2347,6 +2394,20 @@ public:
         std::array<int, 4> qs{}, ffs{}, outs{};
         devs_.reserve(tp_);
         ranks_.resize(tp_);
+#ifndef B70_XE_LPG
+        // Constructor unwind guard: ~MuseGlimmerGraph() does not run if construction throws.
+        struct IqLutsUnwindGuard {
+            std::vector<DeviceContext>& devs;
+            std::vector<Rank>& ranks;
+            bool armed = true;
+            ~IqLutsUnwindGuard() {
+                if (!armed) return;
+                const size_t n = std::min(devs.size(), ranks.size());
+                for (size_t r = 0; r < n; ++r)
+                    try { muse::iqfast::free_luts(devs[r].q, ranks[r].iq_luts); } catch (...) {}
+            }
+        } iq_luts_guard{devs_, ranks_};
+#endif
         for (int r = 0; r < tp_; ++r) {
             const int card = cards[r];
             if (card < 0 || size_t(card) >= gpus.size() || std::count(cards.begin(), cards.end(), card) != 1)
@@ -2497,6 +2558,18 @@ public:
             std::fprintf(stderr, "[Muse] Q8_0_P XMX: %zu matrices (skipping token_embd), int8 %s, prefill_512=%d (lossless 256)\n",
                          q8p_matrices_, from.c_str(), int(kq_prefill_on()));
         }
+        size_t iq_lut_bytes = 0;
+#ifndef B70_XE_LPG
+        for (size_t r = 0; r < ranks_.size(); ++r)
+            if (ranks_[r].iq_luts.base) iq_lut_bytes += muse::iqfast::MuseIquantLuts::kBytes;
+#endif
+        if (iq_permuted_matrices_)
+            std::fprintf(stderr, "[Muse] IQ permuted: iq_permuted=%zu, luts_bytes=%zu%s, dpas_cfg=%s (lossless exact)\n",
+                         iq_permuted_matrices_, iq_lut_bytes, tp_ > 1 ? " (total across ranks)" : "",
+                         iq_dpas_on_ ? "on" : "off");
+        else
+            std::fprintf(stderr, "[Muse] IQ permuted: iq_permuted=0, luts_bytes=0, dpas_cfg=%s\n",
+                         iq_dpas_on_ ? "on" : "off");
         if (kq_q5k_ + kq_q6k_ + q8p_matrices_)
             std::fprintf(stderr, "[Muse] exact prefill (0-ULP): SLM team %s (M>=32, 65 wide), qkv/gate BF16 split reuse %s (M>=8)%s\n",
                          exact_team_prefill_ ? "on" : "off", exact_reuse_p_ ? "on" : "off",
@@ -2612,10 +2685,10 @@ public:
             // Borrow the target's lazy per-rank allocation already in preflight.
             assistant_->set_bf16x2_provider(bf16x2_max_k_,
                 [this](int r, int k) -> Bf16x2Scratch& { return bf16x2_scratch(devs_[r].q, k); });
-            // The drafter reads the target's head. Its own launch_gemm cannot, once the head is in tiles.
-            if (head_.kq_xmx && !assistant_->split())
+            // The drafter reads the target's head. Its own launch_gemm cannot, once the head is in tiles or permuted.
+            if (muse::assistant_head_hook_needed(head_.kq_xmx, head_.iq_permuted, assistant_->split()))
                 assistant_->set_kq_head([this](const float* src, float* dst, int rows) {
-                    if (df2_fast_draft_ && df2_head_fast_ll_ && quality_.mode == QualityMode::Lossless && kq_int8_on() &&
+                    if (head_.kq_xmx && df2_fast_draft_ && df2_head_fast_ll_ && quality_.mode == QualityMode::Lossless && kq_int8_on() &&
                         rows >= (head_.type == GGML_Q8_0_P ? q8p_min_m_ : kq_min_m_) && head_.K <= bf16x2_max_k_) {
                         auto& a = ranks_[0];
                         auto& queue = devs_[0].q;
@@ -2709,10 +2782,19 @@ public:
                      target_raw_s, q8p_s, repack_s, draft_s, total_s, fast_load_active ? "on" : "off");
         if (gather_) gather_->init(devs_, muse::kPrefill, max_gather_shard(), cfg_.n_ff);
         init_host_cache();
+#ifndef B70_XE_LPG
+        iq_luts_guard.armed = false;
+#endif
     }
 
     ~MuseGlimmerGraph() override {
         try { prof_report(); } catch (...) {}
+#ifndef B70_XE_LPG
+        const size_t iq_n = std::min(devs_.size(), ranks_.size());
+        for (size_t r = 0; r < iq_n; ++r) {
+            try { muse::iqfast::free_luts(devs_[r].q, ranks_[r].iq_luts); } catch (...) {}
+        }
+#endif
         // Drain and free lazy pinned HC staging before devs_ (and their contexts) are torn down.
         if (hc_stage_[0] || hc_stage_[1]) {
             try { if (!devs_.empty()) devs_[0].q.wait(); } catch (...) {}
@@ -3733,6 +3815,19 @@ private:
             kq_project(queue, m, src, w.K, M, same_input);
             return;
         }
+        if (w.iq_permuted) {
+            size_t iq_rank = ranks_.size();
+            for (size_t r = 0; r < devs_.size(); ++r)
+                if (&devs_[r].q == &queue) { iq_rank = r; break; }
+            if (iq_rank >= ranks_.size())
+                throw std::logic_error("Muse: iq_permuted project on an unknown queue");
+            const bool ok = muse::iq_use_dpas(quality_.mode == QualityMode::Lossless, iq_dpas_on_)
+                ? muse::iqfast::launch_fast_dpas(queue, ranks_[iq_rank].iq_luts, w.type, w.ptr, src, dst, M, w.N, w.K)
+                : muse::iqfast::launch_exact_fp32(queue, ranks_[iq_rank].iq_luts, w.type, w.ptr, src, dst, M, w.N, w.K);
+            if (!ok)
+                throw std::logic_error("Muse: iq_permuted GEMM launch failed for " + std::string(ggml_type_name(w.type)));
+            return;
+        }
         if (w.type == GGML_Q4_K && use_dpas_verify(M) && M <= 8 && q4k_muse_bf16x2::use_project(M, w.N, w.K)) {
             auto& s = bf16x2_scratch(queue, w.K);
             return q4k_muse_bf16x2::project(queue, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, M, s.partials);
@@ -3873,9 +3968,9 @@ private:
             constexpr unsigned done = 0;
 #endif
             if (!(done & 1u)) project(queue, w.wq, a.norm, a.q, M);
-            if (!(done & 2u)) project(queue, w.wk, a.norm, a.k, M, share_prefill_pack && !(done & 1u) && w.wq.vnni_packed == w.wk.vnni_packed && w.wq.kq_xmx == w.wk.kq_xmx);
-            if (!(done & 4u)) project(queue, w.wv, a.norm, a.v, M, share_prefill_pack && !(done & 2u) && w.wk.vnni_packed == w.wv.vnni_packed && w.wk.kq_xmx == w.wv.kq_xmx);
-            if (!(done & 8u)) project(queue, w.gate, a.norm, a.gate, M, share_prefill_pack && !(done & 4u) && w.wv.vnni_packed == w.gate.vnni_packed && w.wv.kq_xmx == w.gate.kq_xmx);
+            if (!(done & 2u)) project(queue, w.wk, a.norm, a.k, M, share_prefill_pack && !(done & 1u) && w.wq.vnni_packed == w.wk.vnni_packed && w.wq.kq_xmx == w.wk.kq_xmx && w.wq.iq_permuted == w.wk.iq_permuted);
+            if (!(done & 4u)) project(queue, w.wv, a.norm, a.v, M, share_prefill_pack && !(done & 2u) && w.wk.vnni_packed == w.wv.vnni_packed && w.wk.kq_xmx == w.wv.kq_xmx && w.wk.iq_permuted == w.wv.iq_permuted);
+            if (!(done & 8u)) project(queue, w.gate, a.norm, a.gate, M, share_prefill_pack && !(done & 4u) && w.wv.vnni_packed == w.gate.vnni_packed && w.wv.kq_xmx == w.gate.kq_xmx && w.wv.iq_permuted == w.gate.iq_permuted);
         }
         const int kv_pos = w.plan.window ? ring_pos : pos_;
         prof.next("qk_norm_rope_kv");
@@ -4102,7 +4197,7 @@ private:
                                                             M, E, muse::kPostNormEps));
             launch_rmsnorm(queue, a.x, w.ffn_norm, a.norm, M, E, cfg_.rms_eps);
         }
-        const bool same_ff_layout = w.ff_gate.vnni_packed == w.up.vnni_packed && w.ff_gate.kq_xmx == w.up.kq_xmx;
+        const bool same_ff_layout = w.ff_gate.vnni_packed == w.up.vnni_packed && w.ff_gate.kq_xmx == w.up.kq_xmx && w.ff_gate.iq_permuted == w.up.iq_permuted;
         prof.next("gate_up", w.ff_gate.nbytes + w.up.nbytes);
 #ifndef B70_XE_LPG
         // Balanced prompt chunks: SiLU(gate) * up goes straight to `down`, as records in the room of its FP32 values, which nothing

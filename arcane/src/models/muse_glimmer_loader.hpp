@@ -338,6 +338,7 @@ inline size_t q8p_rows_per_chunk(int K, size_t max_bytes = kFastLoadStageBytes) 
 #if __has_include(<sycl/sycl.hpp>)
 #define B70_MUSE_FAST_LOADER_SYCL 1
 #include <sycl/sycl.hpp>
+#include "muse_glimmer_iquant_fast.hpp"
 #endif
 #endif
 
@@ -497,6 +498,63 @@ public:
             });
 
             ev_[slot] = q_.memcpy(dst + r0 * packed_row_bytes, buf_[slot], packed_bytes);
+            busy_[slot] = true;
+            r0 += rows;
+        }
+    }
+
+    // I-quant band permute + upload: raw bytes are pread into raw_scratch_, then each 16-row band is
+    // permuted on the CPU into buf_[slot] in place of its GGUF halfwords (same byte count, bijection,
+    // no ConvertKernel and no 64 MiB device staging spike), then DMA'd asynchronously.
+    void upload_iq_permuted(uint8_t* dst, const uint8_t* src, uint32_t type, int N, int K,
+                            const MappedFile* mf = nullptr, bool release = false) {
+        if (N < 0) throw std::invalid_argument("FastLoader::upload_iq_permuted: negative N");
+        if (N == 0) return;
+        if (!active_) throw std::logic_error("FastLoader::upload_iq_permuted: loader inactive");
+        if (!dst || !src || !iqfast::valid_shape(type, N, K))
+            throw std::invalid_argument("FastLoader::upload_iq_permuted: invalid arguments");
+        const size_t bhw = iqfast::block_hw(type);
+        const size_t raw_row = size_t(K / 256) * bhw * 2;
+        const size_t nb = size_t(K / 256);
+        const auto map = iqfast::band_map(type, K);
+        if (size_t(N) > SIZE_MAX / raw_row) throw std::overflow_error("FastLoader::upload_iq_permuted: size overflow");
+        const bool in_map = mapped_file_range_ok(mf, src, size_t(N) * raw_row);
+        size_t per = rows_per_chunk(raw_row, raw_row, kStageBytes) & ~size_t(15);
+        if (per == 0) per = 16;
+
+        size_t r0 = 0;
+        while (r0 < size_t(N)) {
+            const size_t rows = std::min(per, size_t(N) - r0);
+            const size_t bytes = rows * raw_row;
+            if (bytes > kStageBytes)
+                throw std::logic_error("FastLoader::upload_iq_permuted: row chunk exceeds 32 MiB staging");
+
+            const int slot = acquire_slot();
+            pread_parallel(*pool_, raw_scratch_.data(), src + r0 * raw_row, bytes, in_map ? mf : nullptr);
+            if (release && in_map) mf->release_pages(src + r0 * raw_row, bytes);
+
+            // Same 16-row band task partition as upload_q4k_vnni: disjoint output slices, no nested threads.
+            const size_t units = rows / 16;
+            const size_t max_tasks = std::min<size_t>(pool_->size() + 1, 16);
+            const size_t cap_tasks = std::min<size_t>(max_tasks, units);
+            const size_t ntasks = std::max<size_t>(1, std::min(units, std::max(cap_tasks, (units + 61) / 62)));
+            const size_t map_n = map.size();
+            pool_->run(ntasks, [&](size_t t) {
+                const size_t u0 = (units * t) / ntasks;
+                const size_t u1 = (units * (t + 1)) / ntasks;
+                for (size_t u = u0; u < u1; ++u) {
+                    const size_t off = u * 16 * raw_row;
+                    const uint8_t* const in_band = raw_scratch_.data() + off;
+                    uint8_t* const out_band = buf_[slot] + off;
+                    for (size_t b = 0; b < nb; ++b) {
+                        const size_t raw_base = b * bhw, tiled_base = b * map_n;
+                        for (size_t i = 0; i < map_n; ++i)
+                            std::memcpy(out_band + 2 * (tiled_base + i), in_band + 2 * (raw_base + map[i]), 2);
+                    }
+                }
+            });
+
+            ev_[slot] = q_.memcpy(dst + r0 * raw_row, buf_[slot], bytes);
             busy_[slot] = true;
             r0 += rows;
         }

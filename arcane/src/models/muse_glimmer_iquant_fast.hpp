@@ -1,18 +1,21 @@
 #pragma once
-// Wave-2AJ: dense GEMMs for the I-quants of Muse Glimmer 1.5 GSQ-RCO-IQ3_XXS: IQ3_S, IQ3_XXS, IQ2_S and IQ4_XS, y[M, N] = W[N, K] x[M, K].
+// Wave-2AJ, 2AK: dense GEMMs for the I-quants of Muse Glimmer 1.5 GSQ-RCO-IQ3_XXS, y[M, N] = W[N, K] x[M, K]: IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S,
+// IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, and Q2_0.
 //
 // Tiles. permute_matrix_*() reorders the halfwords of a GGUF matrix in place into tiles of 16 rows x 256 columns, one band of 16 rows after
-// another. It is a bijection: no extra weight memory, and unpermute_matrix_*() returns the GGUF bytes. IQ3_S, IQ3_XXS and IQ2_S use the
-// layouts of xe2_iq3_moe_dpas_m8.hpp and xe2_iq12_moe_dpas_m8.hpp; IQ4_XS is laid out below. Both launches read the same tiles, so a
-// mode switch costs nothing. Nothing else reads them: never hand permuted weights to launch_gemm.
+// another. It is a bijection: no extra weight memory, and unpermute_matrix_*() returns the GGUF bytes. IQ4_XS and Q2_0 are laid out below,
+// the others as in xe2_iq3_moe_dpas_m8.hpp and xe2_iq12_moe_dpas_m8.hpp. Both launches read the same tiles, so a mode switch costs
+// nothing. Nothing else reads them: never hand permuted weights to launch_gemm.
 //
-//   launch_exact_fp32  the roundings of iquant_detail::GemmKernel: 16 chains over K, one per subgroup lane, in visit_block's order, then the
+//   launch_exact_fp32  the roundings of iquant_detail::GemmKernel (Q2_0: Q20GemmKernel): 16 chains over K, one per subgroup lane, then the
 //                      8-4-2-1 tree of reduce_over_group. FP32 activations, FP32 fma, denormals kept, no DPAS. Every output gets + 0.0f,
 //                      so a -0.0f of GemmKernel comes out as +0.0f and nothing else differs. NaN payloads are not promised.
 //   launch_fast_dpas   LOSSY: activations rounded to FP16 (clamped to +-65504) and DPAS. Weights are exact. Never for Lossless.
 //
-// Grids of FP16 values are copied to SLM once per work-group (at most 16 KiB; at most 32 KiB SLM in all). x is read with 2D block loads
-// whose surface ends at row M, so the rows of a tile past M read as zero and are not written. x must be 64-byte aligned.
+// Grids are copied to SLM once per work-group (at most 16 KiB; at most 32 KiB SLM in all) as FP16 values. The grid of the IQ1 types would
+// take 32 KiB as FP16 and has 16 KiB as int8, which leaves room for only 4 or 5 groups on a core; its values are -1, 0 and 1, so SLM gets
+// 2 bits of each, 4 KiB. Q2_0 has no grid. x is read with 2D block loads whose surface ends at row M, so the rows of a tile past M read as
+// zero and are not written. x must be 64-byte aligned.
 #include "xe2_iquant_gguf.hpp"
 
 #include <algorithm>
@@ -32,18 +35,19 @@
 
 namespace b70::muse::iqfast {
 
-// Both are off until the graph has passed its live gates. Read once per process.
+// Wave-2AK: both default ON (verified 2.88x Plain LL / 2.57x DF2 LL / 3.86x DF2 Bal, 0-ULP, 0 faults on GSQ-RCO-IQ3_XXS;
+// 0 B / iq_permuted=0 on Q5/Q4). Set B70_MUSE_IQ_FAST=0 or B70_MUSE_IQ_DPAS=0 to roll back.
+// Callers cache once per graph construction.
 inline bool env_iq_fast_enabled() {
-    static const bool on = env_flag("B70_MUSE_IQ_FAST", false);
-    return on;
+    return env_flag("B70_MUSE_IQ_FAST", true);
 }
 inline bool env_iq_dpas_enabled() {
-    static const bool on = env_flag("B70_MUSE_IQ_DPAS", false);
-    return env_iq_fast_enabled() && on;
+    return env_iq_fast_enabled() && env_flag("B70_MUSE_IQ_DPAS", true);
 }
 
 inline constexpr bool supported_type(uint32_t t) {
-    return t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_S || t == GGML_IQ4_XS;
+    return t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_S || t == GGML_IQ4_XS || t == GGML_IQ2_XS || t == GGML_IQ2_XXS ||
+           t == GGML_Q2_0 || t == GGML_IQ1_M || t == GGML_IQ1_S;
 }
 inline constexpr bool valid_shape(uint32_t t, int N, int K) {
     return supported_type(t) && N > 0 && N % 16 == 0 && K > 0 && K % 256 == 0 && K <= (1 << 20);
@@ -62,18 +66,39 @@ inline constexpr bool can_dispatch([[maybe_unused]] uint32_t t, [[maybe_unused]]
 //   IQ3_XXS  dw 0-15 qs (ib, step), 16-23 scale and signs (ib);                     hw d
 //   IQ2_S    dw 0-7 qs (ib), 8-15 signs (ib), 16-17 qh (ib / 4), 18-19 scales;      hw d
 //   IQ4_XS   dw 0-31 qs (ib, 4 dwords), 32 low scale bits;                          hw d, high scale bits
+//   IQ2_XS   dw 0-15 qs with signs (ib, step), 16-17 scales (ib / 4);               hw d
+//   IQ2_XXS  dw 0-7 qs (ib), 8-15 scale and signs (ib);                             hw d
+//   IQ1_M    dw 0-7 qs (ib), 8-11 qh (ib / 2), 12-13 scales and d (ib / 4)
+//   IQ1_S    dw 0-7 qs (ib), 8-11 qh (ib / 2);                                      hw d
+//   Q2_0     dw 0-15 codes (ib, step);                                              hw d of columns 0-63, 64-127, 128-191, 192-255
 // ---------------------------------------------------------------------------------------------------------------------
-inline constexpr size_t block_hw(uint32_t t) { return iquant_detail::block_bytes(t) / 2; }
+// Halfwords of 256 columns of one row: a GGUF block, or four of Q2_0.
+inline constexpr size_t block_hw(uint32_t t) { return iquant_detail::block_bytes(t) / 2 * (t == GGML_Q2_0 ? 4 : 1); }
 inline constexpr size_t tile_dw(uint32_t t) { return block_hw(t) * 8; }
 inline constexpr size_t dword_fields(uint32_t t) {
-    return t == GGML_IQ3_S ? 27 : t == GGML_IQ3_XXS ? 24 : t == GGML_IQ2_S ? 20 : 33;
+    switch (t) {
+        case GGML_IQ3_S:   return 27;
+        case GGML_IQ3_XXS: return 24;
+        case GGML_IQ2_S:   return 20;
+        case GGML_IQ2_XS:  return 18;
+        case GGML_IQ2_XXS:
+        case GGML_Q2_0:    return 16;
+        case GGML_IQ1_M:   return 14;
+        case GGML_IQ1_S:   return 12;
+        default:           return 33;
+    }
 }
-// First halfword, within a GGUF block, of dword field d.
+// First halfword, within the 256 columns, of dword field d.
 inline constexpr size_t raw_field(uint32_t t, size_t d) {
     switch (t) {
         case GGML_IQ3_S:   return d < 16 ? 1 + 2 * d : d < 24 ? 37 + 2 * (d - 16) : d < 26 ? 33 + 2 * (d - 24) : 53;
         case GGML_IQ3_XXS:
-        case GGML_IQ2_S:   return 1 + 2 * d;
+        case GGML_IQ2_S:
+        case GGML_IQ2_XS:
+        case GGML_IQ1_S:   return 1 + 2 * d;
+        case GGML_IQ2_XXS: return d < 8 ? 1 + 4 * d : 3 + 4 * (d - 8);
+        case GGML_IQ1_M:   return 2 * d;
+        case GGML_Q2_0:    return d / 4 * 9 + 1 + 2 * (d % 4);
         default:           return d < 32 ? 4 + 2 * d : 2;
     }
 }
@@ -82,7 +107,7 @@ struct RawPos { size_t row, field; };
 inline constexpr RawPos raw_pos(uint32_t t, size_t i) {
     const size_t dws = dword_fields(t) * 32;
     if (i < dws) return {(i % 32) / 2, raw_field(t, i / 32) + (i & 1)};
-    return {(i - dws) % 16, (i - dws) / 16};
+    return {(i - dws) % 16, (i - dws) / 16 * (t == GGML_Q2_0 ? 9 : 1)};
 }
 inline constexpr bool bijective(uint32_t t) {
     std::array<bool, 16 * 68> seen{};
@@ -95,6 +120,7 @@ inline constexpr bool bijective(uint32_t t) {
     return true;
 }
 static_assert(bijective(GGML_IQ3_S) && bijective(GGML_IQ3_XXS) && bijective(GGML_IQ2_S) && bijective(GGML_IQ4_XS));
+static_assert(bijective(GGML_IQ2_XS) && bijective(GGML_IQ2_XXS) && bijective(GGML_Q2_0) && bijective(GGML_IQ1_M) && bijective(GGML_IQ1_S));
 
 // Offset in the raw band, in halfwords, of halfword i of its first tile. Tile b adds b * block_hw.
 inline std::vector<uint32_t> band_map(uint32_t t, int K) {
@@ -127,12 +153,13 @@ inline bool convert_cpu(uint32_t t, void* data, int N, int K) {
 inline bool permute_matrix_cpu(uint32_t t, void* data, int N, int K) { return convert_cpu<false>(t, data, N, K); }
 inline bool unpermute_matrix_cpu(uint32_t t, void* data, int N, int K) { return convert_cpu<true>(t, data, N, K); }
 
-// FP16 grids: 2 values per dword.
+// Grids of FP16 values, 2 per dword, and of int8 values, 4 per dword (IQ1).
 // Noncopyable handle bound to the SYCL context/device that allocated it.
 // Call free_luts(q, l) (or let caller destroy after synchronizing the queue).
 struct MuseIquantLuts {
     static constexpr size_t kIq3s = 1024, kIq3xxs = 512, kIq2s = 4096, kIq4xs = 256;   // dwords
-    static constexpr size_t kBytes = (kIq3s + kIq3xxs + kIq2s + kIq4xs) * 4;           // 23 KiB
+    static constexpr size_t kIq2xs = 2048, kIq2xxs = 1024, kIq1s = 4096;
+    static constexpr size_t kBytes = (kIq3s + kIq3xxs + kIq2s + kIq4xs + kIq2xs + kIq2xxs + kIq1s) * 4;   // 51 KiB
     uint32_t* base = nullptr;
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
     sycl::context ctx{};
@@ -148,8 +175,10 @@ struct MuseIquantLuts {
         , ctx(o.ctx), dev(o.dev), bound(std::exchange(o.bound, false))
 #endif
     {}
+    // Moves into an empty handle only. A handle that holds grids cannot free them here, for kernels may still read them and there is no
+    // queue to wait for: both handles then stay as they are, o.base says so, and nothing is leaked. Call free_luts() on the target first.
     MuseIquantLuts& operator=(MuseIquantLuts&& o) noexcept {
-        if (this != &o) {
+        if (this != &o && !base) {
             base = std::exchange(o.base, nullptr);
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
             ctx = o.ctx;
@@ -163,9 +192,23 @@ struct MuseIquantLuts {
     const uint32_t* iq3xxs_hf() const { return base + kIq3s; }              // [256][4]
     const uint32_t* iq2s_hf() const { return base + kIq3s + kIq3xxs; }      // [1024][8]
     const uint32_t* iq4xs_hf() const { return base + kIq3s + kIq3xxs + kIq2s; }   // [code of the 2nd value * 16 + code of the 1st][2]
+    const uint32_t* iq2xs_hf() const { return iq4xs_hf() + kIq4xs; }        // [512][8]
+    const uint32_t* iq2xxs_hf() const { return iq2xs_hf() + kIq2xs; }       // [256][8]
+    const uint32_t* iq1s_i8() const { return iq2xxs_hf() + kIq2xxs; }       // [2048][8] int8, of IQ1_M and IQ1_S
+    // nullptr for Q2_0, which has no grid. Its launches still ask for initialized grids, like all the others.
     const uint32_t* grid(uint32_t t) const {
-        return !base ? nullptr : t == GGML_IQ3_S ? iq3s_hf() : t == GGML_IQ3_XXS ? iq3xxs_hf() : t == GGML_IQ2_S ? iq2s_hf()
-                     : t == GGML_IQ4_XS ? iq4xs_hf() : nullptr;
+        if (!base) return nullptr;
+        switch (t) {
+            case GGML_IQ3_S:   return iq3s_hf();
+            case GGML_IQ3_XXS: return iq3xxs_hf();
+            case GGML_IQ2_S:   return iq2s_hf();
+            case GGML_IQ4_XS:  return iq4xs_hf();
+            case GGML_IQ2_XS:  return iq2xs_hf();
+            case GGML_IQ2_XXS: return iq2xxs_hf();
+            case GGML_IQ1_M:
+            case GGML_IQ1_S:   return iq1s_i8();
+            default:           return nullptr;
+        }
     }
 };
 
@@ -186,7 +229,7 @@ inline void free_luts(sycl::queue& q, MuseIquantLuts& l) {
     l.bound = false;
 }
 
-// Allocates 23 KiB on the device, on the first call for l. A model without I-quants never calls it.
+// Allocates 51 KiB on the device, on the first call for l. A model without I-quants never calls it.
 // Uses a local in-order init queue so caller's unrelated queued work is neither stalled nor re-thrown.
 inline bool init_luts(sycl::queue& q, MuseIquantLuts& l) {
     if (l.base) {
@@ -206,6 +249,9 @@ inline bool init_luts(sycl::queue& q, MuseIquantLuts& l) {
     grid(iquant_detail::iq3xxs_grid, 4);
     grid(iquant_detail::iq2s_grid, 8);
     for (int i = 0; i < 256; ++i) pair(iquant_detail::kvalues_iq4nl[i & 15], iquant_detail::kvalues_iq4nl[i >> 4]);
+    grid(iquant_detail::iq2xs_grid, 8);
+    grid(iquant_detail::iq2xxs_grid, 8);
+    for (const uint64_t v : iquant_detail::iq1s_grid) h.push_back(uint32_t(v)), h.push_back(uint32_t(v >> 32));
     if (h.size() * 4 != MuseIquantLuts::kBytes) return false;
     sycl::queue init_q(q.get_context(), q.get_device(), sycl::property::queue::in_order{});
     auto* p = sycl::malloc_device<uint32_t>(h.size(), init_q);
@@ -310,12 +356,35 @@ ESIMD_INLINE void prefetch_piece(const uint32_t* tile, int thread) SYCL_ESIMD_FU
                                es::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>});
 }
 inline constexpr int AHEAD = 3;   // tiles
-template <int LUT_DW, int THREADS>
+// The IQ1 grid in SLM: 8 codes v + 2 of 2 bits per entry, in place of 8 int8 v.
+inline constexpr bool packed_grid(uint32_t t) { return t == GGML_IQ1_M || t == GGML_IQ1_S; }
+static_assert([] {
+    for (const uint64_t v : iquant_detail::iq1s_grid)
+        for (int j = 0; j < 64; j += 8)
+            if ((((v >> j) + 1) & 255u) > 2) return false;
+    return true;
+}(), "the values of iq1s_grid are -1, 0 and 1");
+ESIMD_INLINE es::simd<uint32_t, 16> pack_grid(es::simd<uint32_t, 64> g) SYCL_ESIMD_FUNCTION {
+    g = (g & 0x03030303u) ^ 0x02020202u;
+    g |= g >> 6u;                      // 2 codes in the low 4 bits of each halfword
+    g = (g & 0xfu) | ((g >> 12u) & 0xf0u);
+    es::simd<uint32_t, 32> e = g.select<32, 2>(0) | (g.select<32, 2>(1) << 8u);
+    return e.select<16, 2>(0) | (e.select<16, 2>(1) << 16u);
+}
+// All threads of the group, together: copies the grid and waits for it.
+template <int LUT_DW, int THREADS, bool PACK>
 ESIMD_INLINE void grid_to_slm(const uint32_t* grid, int tid) SYCL_ESIMD_FUNCTION {
-    constexpr int per = LUT_DW / THREADS, step = per < 64 ? per : 64;
-    static_assert(per * THREADS == LUT_DW && per % step == 0);
-    #pragma unroll
-    for (int i = 0; i < per; i += step) es::slm_block_store<uint32_t, step>(uint32_t(tid * per + i) * 4u, load<step>(grid + tid * per + i));
+    if constexpr (LUT_DW > 0) {
+        constexpr int per = LUT_DW / THREADS, step = per < 64 ? per : 64;
+        static_assert(per * THREADS == LUT_DW && per % step == 0 && (!PACK || step == 64));
+        #pragma unroll
+        for (int i = 0; i < per; i += step) {
+            const int at = tid * per + i;
+            if constexpr (PACK) es::slm_block_store<uint32_t, 16>(uint32_t(at), pack_grid(load<64>(grid + at)));
+            else es::slm_block_store<uint32_t, step>(uint32_t(at) * 4u, load<step>(grid + at));
+        }
+        es::barrier();
+    }
 }
 // The masks go through bfn: IGC turns plain & and | whose result fits 16 bits into chains of 16-bit moves, twice the instructions.
 // a where the bits of mask are set, b elsewhere.
@@ -360,6 +429,61 @@ ESIMD_INLINE void unpack_grid4(U16 sg, Vnni& w, Ix ix) SYCL_ESIMD_FUNCTION {
         u.template select<32, 1>(C * 64) = negate<4 * C>(v.template select<32, 1>(0), lanes);
         u.template select<32, 1>(C * 64 + 32) = negate<4 * C + 2>(v.template select<32, 1>(32), lanes);
     });
+}
+
+// Eight columns per grid entry. ix<G>() is the offset of the entry of columns 8 G to 8 G + 7; signs in the low 16 bits of sg.
+template <class Ix>
+ESIMD_INLINE void unpack_grid8(U16 sg, Vnni& w, Ix ix) SYCL_ESIMD_FUNCTION {
+    auto u = w.template bit_cast_view<uint16_t>();
+    const U16 lanes = sign_lanes(sg);
+    each<2>([&](auto i) SYCL_ESIMD_FUNCTION {
+        constexpr int G = i;
+        es::simd<uint32_t, 64> g = es::slm_gather<uint32_t, 64, 4>(ix.template operator()<G>());
+        auto v = g.template bit_cast_view<uint16_t>();
+        each<4>([&](auto j) SYCL_ESIMD_FUNCTION {
+            constexpr int P = j;
+            u.template select<32, 1>(G * 128 + P * 32) = negate<8 * G + 2 * P>(v.template select<32, 1>(P * 32), lanes);
+        });
+    });
+}
+// Eight codes c of 2 bits per row, in the low halfwords of v. Two 16-bit lanes per row: all of them, and all but the first.
+ESIMD_INLINE U16 code_lanes(U16 v) SYCL_ESIMD_FUNCTION { return merge_bits(v, v << 14u, 0xffffu); }
+// 4 + c + bias of columns 2 P and 2 P + 1: 0x4400 with c in bits 8 and 9 is the FP16 4 + c.
+template <int P>
+ESIMD_INLINE es::simd<hf, 32> code_values(U16 lanes, es::simd<hf, 32> bias) SYCL_ESIMD_FUNCTION {
+    constexpr es::bfn_t F = (es::bfn_t::x & es::bfn_t::y) | es::bfn_t::z;
+    es::simd<uint16_t, 32> c = lanes.bit_cast_view<uint16_t>();
+    if constexpr (P < 2) c <<= uint16_t(8 - 4 * P);
+    else if constexpr (P > 2) c >>= uint16_t(4 * P - 8);
+    c = es::bfn<F>(c, es::simd<uint16_t, 32>(uint16_t(0x0300)), es::simd<uint16_t, 32>(uint16_t(0x4400)));
+    return es::simd<hf, 32>(c.bit_cast_view<hf>()) + bias;
+}
+// Entries of pack_grid(), at offset ix<G>(). The weight is v + 0.125, or v - 0.125 where bit 31 of minus<G>() is set: exact in FP16.
+template <class Ix, class Minus>
+ESIMD_INLINE void unpack_codes8(Vnni& w, Ix ix, Minus minus) SYCL_ESIMD_FUNCTION {
+    each<2>([&](auto i) SYCL_ESIMD_FUNCTION {
+        constexpr int G = i;
+        const U16 lanes = code_lanes(U16(es::slm_gather<uint16_t, 16>(ix.template operator()<G>())));
+        U16 m = minus.template operator()<G>();
+        // c = v + 2, so the bias is -6 + 0.125 = 0xc5e0 or -6 - 0.125 = 0xc620 = 0xc5e0 ^ 0x03c0.
+        constexpr es::bfn_t D = (es::bfn_t::x & es::bfn_t::y) ^ es::bfn_t::z;
+        U16 bits = es::bfn<D>(U16(es::simd<int32_t, 16>(m.template bit_cast_view<int32_t>()) >> 31), U16(0x03c003c0u), U16(0xc5e0c5e0u));
+        const es::simd<hf, 32> bias = bits.template bit_cast_view<hf>();
+        each<4>([&](auto j) SYCL_ESIMD_FUNCTION { w.template select<32, 1>(G * 128 + j * 32) = code_values<j>(lanes, bias); });
+    });
+}
+// Seven signs per byte. The 8th makes the number of minus signs even (ksign_calc).
+ESIMD_INLINE U16 eighth_signs(U16 sg) SYCL_ESIMD_FUNCTION {
+    U16 p = sg ^ (sg >> 4u);
+    p ^= p >> 2u;
+    p ^= p >> 1u;
+    return merge_bits(p << 7u, sg, 0x80808080u);
+}
+// The low 28 bits are four groups of 7 signs. To one byte each.
+ESIMD_INLINE U16 signs_7x4(U16 sv) SYCL_ESIMD_FUNCTION {
+    U16 sg = merge_bits(sv, sv << 1u, 0x7fu);
+    sg = merge_bits(sg, sv << 2u, 0x7fffu);
+    return eighth_signs(and_bits(merge_bits(sg, sv << 3u, 0x7fffffu), 0x7f7f7f7fu));
 }
 
 template <> struct Fmt<GGML_IQ3_S> {
@@ -408,14 +532,7 @@ template <> struct Fmt<GGML_IQ3_XXS> {
     ESIMD_INLINE void iblock(const uint32_t* t, int ib) SYCL_ESIMD_FUNCTION {
         q = load<32>(t + ib * 32);
         sv = load<16>(t + 256 + ib * 16);
-        // Four groups of 7 signs, to one byte each. The 8th makes the number of minus signs even (ksign_calc).
-        sg = merge_bits(sv, sv << 1u, 0x7fu);
-        sg = merge_bits(sg, sv << 2u, 0x7fffu);
-        sg = and_bits(merge_bits(sg, sv << 3u, 0x7fffffu), 0x7f7f7f7fu);
-        U16 p = sg ^ (sg >> 4u);
-        p ^= p >> 2u;
-        p ^= p >> 1u;
-        sg = merge_bits(p << 7u, sg, 0x80808080u);
+        sg = signs_7x4(sv);
     }
     template <int STEP>
     ESIMD_INLINE F16 scale(int) SYCL_ESIMD_FUNCTION {
@@ -456,17 +573,147 @@ template <> struct Fmt<GGML_IQ2_S> {
     }
     template <int STEP>
     ESIMD_INLINE void unpack(Vnni& w) SYCL_ESIMD_FUNCTION {
-        auto u = w.template bit_cast_view<uint16_t>();
-        const U16 lanes = sign_lanes(shift_left<-16 * STEP>(sg));
+        unpack_grid8(shift_left<-16 * STEP>(sg), w, [&]<int G>() SYCL_ESIMD_FUNCTION -> U16 {
+            constexpr int L = 2 * STEP + G;
+            return and_bits(merge_bits(shift_left<4 - 8 * L>(q), shift_left<12 - 2 * L>(qh_ib), 0xfffu), 0x3ff0u);   // index * 16
+        });
+    }
+};
+
+template <> struct Fmt<GGML_IQ2_XS> {
+    static constexpr int LUT_DW = MuseIquantLuts::kIq2xs, TILE = int(tile_dw(GGML_IQ2_XS));
+    static constexpr bool TWO_SCALES = true;
+    es::simd<uint32_t, 32> sc, q;
+    F16 d;
+    U16 sc_ib;
+    ESIMD_INLINE void block(const uint32_t* t) SYCL_ESIMD_FUNCTION {
+        sc = load<32>(t + 256);
+        d = to_f16(load<8>(t + 288));
+        d *= 0.25f;
+    }
+    ESIMD_INLINE void iblock(const uint32_t* t, int ib) SYCL_ESIMD_FUNCTION {
+        q = load<32>(t + ib * 32);
+        sc_ib = U16(sc.select<16, 1>((ib >> 2) * 16)) >> uint32_t(8 * (ib & 3));
+    }
+    template <int STEP>
+    ESIMD_INLINE F16 scale(int) SYCL_ESIMD_FUNCTION {
+        // d * 0.25 is exact, and so is this: visit_block<GGML_IQ2_XS> has the same product, +-Inf included.
+        return d * (F16(and_bits(shift_left<-4 * STEP>(sc_ib), 15u)) + 0.5f);
+    }
+    // A dword is two times 9 bits of index and 7 signs.
+    template <int STEP>
+    ESIMD_INLINE void unpack(Vnni& w) SYCL_ESIMD_FUNCTION {
+        U16 qs = q.select<16, 1>(STEP * 16);
+        const U16 sg = eighth_signs(and_bits(merge_bits(qs >> 9u, qs >> 17u, 0x7fu), 0x7f7fu));
+        unpack_grid8(sg, w, [&]<int G>() SYCL_ESIMD_FUNCTION -> U16 { return and_bits(shift_left<4 - 16 * G>(qs), 0x1ff0u); });
+    }
+};
+
+template <> struct Fmt<GGML_IQ2_XXS> {
+    static constexpr int LUT_DW = MuseIquantLuts::kIq2xxs, TILE = int(tile_dw(GGML_IQ2_XXS));
+    static constexpr bool TWO_SCALES = false;
+    F16 d;
+    U16 q, sv, sg;
+    ESIMD_INLINE void block(const uint32_t* t) SYCL_ESIMD_FUNCTION {
+        d = to_f16(load<8>(t + 256));
+        d *= 0.25f;
+    }
+    ESIMD_INLINE void iblock(const uint32_t* t, int ib) SYCL_ESIMD_FUNCTION {
+        q = load<16>(t + ib * 16);
+        sv = load<16>(t + 128 + ib * 16);
+        sg = signs_7x4(sv);
+    }
+    template <int STEP>
+    ESIMD_INLINE F16 scale(int) SYCL_ESIMD_FUNCTION { return d * (F16(sv >> 28u) + 0.5f); }   // as for IQ2_XS
+    template <int STEP>
+    ESIMD_INLINE void unpack(Vnni& w) SYCL_ESIMD_FUNCTION {
+        unpack_grid8(shift_left<-16 * STEP>(sg), w, [&]<int G>() SYCL_ESIMD_FUNCTION -> U16 {
+            return and_bits(shift_left<4 - 8 * (2 * STEP + G)>(q), 0xff0u);
+        });
+    }
+};
+
+template <> struct Fmt<GGML_IQ1_M> {
+    static constexpr int LUT_DW = MuseIquantLuts::kIq1s, TILE = int(tile_dw(GGML_IQ1_M));
+    static constexpr bool TWO_SCALES = true;
+    es::simd<uint32_t, 32> sc;
+    F16 d;
+    U16 q, qh, sc_ib;
+    // Four halfwords of scales, each with 4 bits of d on top.
+    ESIMD_INLINE void block(const uint32_t* t) SYCL_ESIMD_FUNCTION {
+        sc = load<32>(t + 192);
+        const U16 lo = sc.select<16, 1>(0), hi = sc.select<16, 1>(16);
+        const U16 bits = ((lo >> 12u) & 0xfu) | ((lo >> 24u) & 0xf0u) | ((hi >> 4u) & 0xf00u) | ((hi >> 16u) & 0xf000u);
+        es::simd<uint16_t, 16> d16 = bits;
+        d = es::simd<hf, 16>(d16.bit_cast_view<hf>());
+    }
+    ESIMD_INLINE void iblock(const uint32_t* t, int ib) SYCL_ESIMD_FUNCTION {
+        q = load<16>(t + ib * 16);
+        qh = load<16>(t + 128 + (ib >> 1) * 16) >> uint32_t(16 * (ib & 1));
+        sc_ib = U16(sc.select<16, 1>((ib >> 2) * 16)) >> uint32_t(16 * ((ib >> 1) & 1) + 6 * (ib & 1));
+    }
+    template <int STEP>
+    ESIMD_INLINE F16 scale(int) SYCL_ESIMD_FUNCTION { return d * F16(1u + 2u * and_bits(shift_left<-3 * STEP>(sc_ib), 7u)); }
+    // Each nibble of qh: 3 bits of index and the sign of the delta.
+    template <int STEP>
+    ESIMD_INLINE void unpack(Vnni& w) SYCL_ESIMD_FUNCTION {
+        unpack_codes8(
+            w,
+            [&]<int G>() SYCL_ESIMD_FUNCTION -> U16 {
+                constexpr int L = 2 * STEP + G;
+                return and_bits(merge_bits(shift_left<1 - 8 * L>(q), shift_left<9 - 4 * L>(qh), 0x1ffu), 0xffeu);   // index * 2
+            },
+            [&]<int G>() SYCL_ESIMD_FUNCTION -> U16 { return shift_left<28 - 4 * (2 * STEP + G)>(qh); });
+    }
+};
+
+template <> struct Fmt<GGML_IQ1_S> {
+    static constexpr int LUT_DW = MuseIquantLuts::kIq1s, TILE = int(tile_dw(GGML_IQ1_S));
+    static constexpr bool TWO_SCALES = false;
+    F16 d;
+    U16 q, qh;
+    ESIMD_INLINE void block(const uint32_t* t) SYCL_ESIMD_FUNCTION { d = to_f16(load<8>(t + 192)); }
+    ESIMD_INLINE void iblock(const uint32_t* t, int ib) SYCL_ESIMD_FUNCTION {
+        q = load<16>(t + ib * 16);
+        qh = load<16>(t + 128 + (ib >> 1) * 16) >> uint32_t(16 * (ib & 1));
+    }
+    template <int STEP>
+    ESIMD_INLINE F16 scale(int) SYCL_ESIMD_FUNCTION { return d * F16(1u + 2u * and_bits(qh >> 12u, 7u)); }
+    // qh: 4 times 3 bits of index, 3 bits of scale and the sign of all deltas.
+    template <int STEP>
+    ESIMD_INLINE void unpack(Vnni& w) SYCL_ESIMD_FUNCTION {
+        unpack_codes8(
+            w,
+            [&]<int G>() SYCL_ESIMD_FUNCTION -> U16 {
+                constexpr int L = 2 * STEP + G;
+                return and_bits(merge_bits(shift_left<1 - 8 * L>(q), shift_left<9 - 3 * L>(qh), 0x1ffu), 0xffeu);
+            },
+            [&]<int G>() SYCL_ESIMD_FUNCTION -> U16 { return qh << 16u; });
+    }
+};
+
+// The weight is (code - 1) * d.
+template <> struct Fmt<GGML_Q2_0> {
+    static constexpr int LUT_DW = 0, TILE = int(tile_dw(GGML_Q2_0));
+    static constexpr bool TWO_SCALES = false;
+    es::simd<uint32_t, 32> q;
+    F16 d;
+    ESIMD_INLINE void block(const uint32_t*) SYCL_ESIMD_FUNCTION {}
+    ESIMD_INLINE void iblock(const uint32_t* t, int ib) SYCL_ESIMD_FUNCTION {
+        q = load<32>(t + ib * 32);
+        d = to_f16(load<8>(t + 256 + (ib >> 1) * 8));
+    }
+    template <int STEP>
+    ESIMD_INLINE F16 scale(int) SYCL_ESIMD_FUNCTION { return d; }
+    template <int P>
+    ESIMD_INLINE static es::simd<hf, 32> values(U16 lanes) SYCL_ESIMD_FUNCTION { return code_values<P>(lanes, es::simd<hf, 32>(hf(-5.0f))); }
+    template <int STEP>
+    ESIMD_INLINE void unpack(Vnni& w) SYCL_ESIMD_FUNCTION {
+        U16 v = q.select<16, 1>(STEP * 16);
         each<2>([&](auto i) SYCL_ESIMD_FUNCTION {
-            constexpr int G = i, L = 2 * STEP + G;
-            const U16 ix = and_bits(merge_bits(shift_left<4 - 8 * L>(q), shift_left<12 - 2 * L>(qh_ib), 0xfffu), 0x3ff0u);   // index * 16
-            es::simd<uint32_t, 64> g = es::slm_gather<uint32_t, 64, 4>(ix);
-            auto v = g.template bit_cast_view<uint16_t>();
-            each<4>([&](auto j) SYCL_ESIMD_FUNCTION {
-                constexpr int P = j;
-                u.template select<32, 1>(G * 128 + P * 32) = negate<8 * G + 2 * P>(v.template select<32, 1>(P * 32), lanes);
-            });
+            constexpr int H = i;
+            const U16 lanes = code_lanes(shift_left<-16 * H>(v));
+            each<4>([&](auto j) SYCL_ESIMD_FUNCTION { w.template select<32, 1>((H * 4 + j) * 32) = values<j>(lanes); });
         });
     }
 };
@@ -506,12 +753,12 @@ template <> struct Fmt<GGML_IQ4_XS> {
     }
 };
 
-// Rows m .. m+R-1 of x, columns k .. k+15. Rows from M on lie outside the surface and read as zero. One message: 128-byte loads of single
+// Rows m .. m+R-1 of x, columns k .. k+C-1. Rows from M on lie outside the surface and read as zero. One message: 128-byte loads of single
 // rows made both kernels up to 1.4 times slower.
-template <int R>
-ESIMD_INLINE es::simd<float, R * 16> load_x(const float* x, int K, int M, int k, int m) SYCL_ESIMD_FUNCTION {
+template <int R, int C = 16>
+ESIMD_INLINE es::simd<float, R * C> load_x(const float* x, int K, int M, int k, int m) SYCL_ESIMD_FUNCTION {
     const unsigned pitch = unsigned(K) * 4u - 1u;
-    return esx::lsc_load_2d<float, 16, R, 1, false, false, esx::cache_hint::cached, esx::cache_hint::cached>(
+    return esx::lsc_load_2d<float, C, R, 1, false, false, esx::cache_hint::cached, esx::cache_hint::cached>(
         x, pitch, unsigned(M) - 1u, pitch, k, m);
 }
 
@@ -552,7 +799,8 @@ template <uint32_t WType, int MT>
 struct DpasKernel {
     using F = Fmt<WType>;
     static constexpr int BANDS = 2, WG = SPLIT;
-    static constexpr uint32_t GRID_BYTES = F::LUT_DW * 4, BAND_BYTES = MT * SPLIT * 64, SLM = GRID_BYTES + BANDS * BAND_BYTES;
+    static constexpr uint32_t GRID_BYTES = F::LUT_DW * (packed_grid(WType) ? 1 : 4), BAND_BYTES = MT * SPLIT * 64,
+                              SLM = GRID_BYTES + BANDS * BAND_BYTES;
     static_assert(WG <= 64 && SLM <= 32 * 1024);
     Geometry a;
 
@@ -576,8 +824,7 @@ struct DpasKernel {
         };
         #pragma unroll
         for (int b = 0; b < AHEAD; ++b) prefetch(b);
-        grid_to_slm<F::LUT_DW, WG>(a.grid, ib);
-        es::barrier();
+        grid_to_slm<F::LUT_DW, WG, packed_grid(WType)>(a.grid, ib);
         es::simd<float, BANDS * MT * 16> acc = 0.0f;
         F f0, f1;
         for (int b = 0; b < nb; ++b) {
@@ -629,12 +876,14 @@ struct DpasKernel {
 };
 
 // The bits of iquant_detail::GemmKernel, + 0.0f. Its lanes 2 ib and 2 ib + 1 stay within ib of every block, so thread ib runs those two
-// chains over all of K, 16 rows of W at a time. Weights are products of few-bit numbers and exact in FP32 however they are multiplied.
+// chains over all of K, 16 rows of W at a time. Lane l of Q20GemmKernel has columns 4 l to 4 l + 3 of every 64 instead: see q20_tile().
+// Weights are products of few-bit numbers and exact in FP32 however they are multiplied.
 template <uint32_t WType, int MT>
 struct ExactKernel {
     using F = Fmt<WType>;
     static constexpr int BANDS = MT <= 8 ? 2 : 1, WG = BANDS * SPLIT;
-    static constexpr uint32_t GRID_BYTES = F::LUT_DW * 4, BAND_BYTES = MT * 16 * 64, SLM = GRID_BYTES + BANDS * BAND_BYTES;
+    static constexpr uint32_t GRID_BYTES = F::LUT_DW * (packed_grid(WType) ? 1 : 4), BAND_BYTES = MT * 16 * 64,
+                              SLM = GRID_BYTES + BANDS * BAND_BYTES;
     static_assert(WG <= 64 && SLM <= 32 * 1024);
     Geometry a;
 
@@ -643,9 +892,37 @@ struct ExactKernel {
     }
     // Position I of a lane's 16 columns in visit_block: the column, from 0 to 31, of its ib.
     static constexpr int column(int lane, int i) {
-        if constexpr (WType == GGML_IQ2_S) return lane * 16 + i;                                     // 0 1 2 ...
-        else if constexpr (WType == GGML_IQ4_XS) return lane * 8 + i / 2 + (i & 1) * 16;             // 0 16 1 17 ...
-        else return lane * 16 + (i & 8) + (i & 7) / 2 + (i & 1) * 4;                                 // 0 4 1 5 2 6 3 7 8 12 ...
+        if constexpr (WType == GGML_IQ4_XS) return lane * 8 + i / 2 + (i & 1) * 16;                  // 0 16 1 17 ...
+        else if constexpr (WType == GGML_IQ3_S || WType == GGML_IQ3_XXS)
+            return lane * 16 + (i & 8) + (i & 7) / 2 + (i & 1) * 4;                                  // 0 4 1 5 2 6 3 7 8 12 ...
+        else return lane * 16 + i;                                                                   // 0 1 2 ...
+    }
+    // Thread ib has the 8 columns from 8 ib of each of the 4 blocks of a tile: half of the codes of one dword field per block.
+    ESIMD_INLINE void q20_tile(const uint32_t* tile, int k0, int m0, int ib, es::simd<float, MT * 32>& acc) const SYCL_ESIMD_FUNCTION {
+        es::simd<float, MT * 32> xs;
+        es::simd<uint32_t, 64> q;
+        each<4>([&](auto j) SYCL_ESIMD_FUNCTION {
+            xs.template select<MT * 8, 1>(j * MT * 8) = load_x<MT, 8>(a.X, a.K, a.M, k0 + j * 64 + ib * 8, m0);
+            q.template select<16, 1>(j * 16) = load<16>(tile + (j * 4 + (ib >> 1)) * 16);
+        });
+        es::simd<uint32_t, 32> db = load<32>(tile + 256);
+        each<4>([&](auto j) SYCL_ESIMD_FUNCTION {
+            constexpr int B = j;
+            const F16 d = to_f16(db.template select<8, 1>(B * 8));
+            const U16 lanes = code_lanes(U16(q.template select<16, 1>(B * 16)) >> uint32_t(16 * (ib & 1)));
+            es::simd<hf, 128> v;
+            each<4>([&](auto p) SYCL_ESIMD_FUNCTION { v.template select<32, 1>(p * 32) = F::template values<p>(lanes); });
+            each<8>([&](auto i) SYCL_ESIMD_FUNCTION {
+                constexpr int LANE = i & 1, C = LANE * 4 + i / 2;
+                const F16 w = F16(v.template select<16, 2>((C / 2) * 32 + (C & 1))) * d;
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const F16 x = xs.template replicate_w<16, 1>((B * MT + m) * 8 + C);
+                    auto y = acc.template select<16, 1>((m * 2 + LANE) * 16);
+                    y = esx::fma(w, x, F16(y));
+                }
+            });
+        });
     }
     // ESIMD flushes denormals by default and SIMT code does not. See EsimdFa2Attn128ExactKernel for why this is not fp_control<>.
     [[__sycl_detail__::add_ir_attributes_function(
@@ -664,8 +941,7 @@ struct ExactKernel {
             #pragma unroll
             for (int b = 0; b < AHEAD; ++b) prefetch(b);
         }
-        grid_to_slm<F::LUT_DW, WG>(a.grid, id);
-        es::barrier();
+        grid_to_slm<F::LUT_DW, WG, packed_grid(WType)>(a.grid, id);
         const uint32_t slm = GRID_BYTES + uint32_t(wb) * BAND_BYTES;
         if (live) {
             es::simd<float, MT * 32> acc = 0.0f;   // [m][lane][16 rows]
@@ -673,6 +949,10 @@ struct ExactKernel {
             for (int b = 0; b < nb; ++b) {
                 const uint32_t* const tile = tiles + size_t(b) * F::TILE;
                 prefetch(b + AHEAD);
+                if constexpr (WType == GGML_Q2_0) {
+                    q20_tile(tile, b * 256, m0, ib, acc);
+                    continue;
+                }
                 es::simd<float, MT * 16> x0 = load_x<MT>(a.X, a.K, a.M, b * 256 + ib * 32, m0);
                 es::simd<float, MT * 16> x1 = load_x<MT>(a.X, a.K, a.M, b * 256 + ib * 32 + 16, m0);
                 f.block(tile);
@@ -726,6 +1006,11 @@ inline bool with_type(uint32_t t, F f) {
         case GGML_IQ3_XXS: f.template operator()<GGML_IQ3_XXS>(); return true;
         case GGML_IQ2_S:   f.template operator()<GGML_IQ2_S>(); return true;
         case GGML_IQ4_XS:  f.template operator()<GGML_IQ4_XS>(); return true;
+        case GGML_IQ2_XS:  f.template operator()<GGML_IQ2_XS>(); return true;
+        case GGML_IQ2_XXS: f.template operator()<GGML_IQ2_XXS>(); return true;
+        case GGML_Q2_0:    f.template operator()<GGML_Q2_0>(); return true;
+        case GGML_IQ1_M:   f.template operator()<GGML_IQ1_M>(); return true;
+        case GGML_IQ1_S:   f.template operator()<GGML_IQ1_S>(); return true;
         default:           return false;
     }
 }
@@ -743,7 +1028,8 @@ inline bool launch_fast_dpas(sycl::queue& q, const MuseIquantLuts& l, uint32_t t
     });
 }
 
-// The bits of iquant_detail::GemmKernel + 0.0f, y = W x. One pass over the weights per 16 rows of x. false: nothing was launched.
+// The bits of iquant_detail::GemmKernel (Q2_0: Q20GemmKernel) + 0.0f, y = W x. One pass over the weights per 16 rows of x.
+// false: nothing was launched.
 inline bool launch_exact_fp32(sycl::queue& q, const MuseIquantLuts& l, uint32_t t, const void* w_perm, const float* x, float* y,
                               int M, int N, int K) {
     if (!valid_launch(q, l, t, w_perm, x, y, M, N, K)) return false;
