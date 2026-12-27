@@ -104,13 +104,11 @@ More Inkling items from the wider search (repo, then idea; numbers are theirs):
 | I16 | Fill the draft layer's cells from the prompt's last 2,048 rows | c0ven | drafts per round 1.800 -> 2.012; 85.59 -> 92.68 tok/s | Yes. Likely done (our drafter ring). |
 | I17 | Two prefix checkpoints: before the first user token (if the system/tools prefix is 256+ tokens) and after the full prompt | MarcAldrich/TensorFold SERGIO_RECEIPT.md 24-27 | 94.8 ms vs 24.15 s cold | Yes. A shared system-prompt checkpoint may be new for our server. |
 | I18 | Keep a long conversation's cache through short side requests (titles, tags) | kinoqdev/XeFP4 `engines.py` 92-125 | follow-up 0.7 s instead of 7.7 s | Yes. LAN server. |
-| I19 | `--prefix-split-last`: the next turn hits the cache exactly where clients that drop reasoning diverge | urakozz README:213 | not stated | Yes. Agent servers. |
 | I20 | Local-memory bank conflicts (consecutive threads write consecutive addresses); alias the accumulator onto the weight tile after the k loop | itstxl/arcangel PERF.md 22-34 | attention 16K 9.7 -> 5.0 s; 2K prompt 391 -> 462 | Yes. Check our XProd2 local-memory layout. |
 | I21 | Zero the matrix-engine pad rows in the producer kernel instead of a memset | horvay `engines/glm.cpp/README.md`:688 | 1-3-row steps 1.1-1.2 ms faster, identical | Yes |
 | I22 | **Pad matrix-engine buffers**: `joint_matrix_load` reads whole 8-row tiles, up to 7 rows past the end; this caused page faults and GuC resets for SergiioB/Strata | SergiioB Hy4 notes | - | Checked for our new path: one-token loads are 1-row block loads; 2-8 token rows have 8 rows of padding; prompt tiles are 16-row. Keep this rule for Phase B/C. |
 | I23 | "The EU flushes fp16 subnormal operands" (inkling-arc) vs TensorFold claiming the opposite | inkling-arc `nvf4_kernels.hpp` 12-15 | - | Our 4-bit decode goes through a subnormal half for the code 0.5. The gate's agreement with the CPU reference says it works; a direct decode-vs-CPU check of every code is cheap and worth one run. |
 | I24 | Hardware bf16 conversion differs from emulation in 33 of 1,572,864 values | okolenmi/oko-xpu-kernels | - | Our 3-part split uses integer rounding (bf_rn), not the hardware conversion: keep it that way. |
-| I25 | Power-of-two row strides cost bandwidth (419 vs 559 GB/s at a 64 KB stride) | urakozz 12-kernels.md 230-236 | - | Check our big strides (head, K/V). |
 | I26 | Only 16x16x16 / 8x16x16 joint_matrix shapes are real hardware; 32x64 shapes are emulated | newjordan/lagunaX | - | We use 8x16x16 / 1-8x16x16: fine. |
 | I27 | A ~65,620-token prompt missed recall 5 of 7 times when its last chunk was only ~84 tokens (their untested guess) | djgene01 | - | Test our engines at lengths that leave a tiny last step. |
 | I28 | The power test elsewhere: an MoE model at 150 W gave 125.7 tok/s vs 115.4 at 230 W | SergiioB skill | - | **Needs owner approval** (power settings are off limits). |
@@ -129,13 +127,12 @@ More DeepSeek / multi-card items:
 
 | # | Idea | Source | Their claim | Notes |
 |---|---|---|---|---|
-| D6 | Cross-card sync rules: a queue barrier on the other card's event did NOT order the reads (machx: wrong values); a spin wait sees the flag 100/100 only with a system-scope acquire fence before each load (an acquire load alone: 21-37/100, c0ven); uncached loads for host flags (dual-b70, horvay); one writer per 64-byte line (urakozz: 16 stamps in one line failed 1-3 in a few dozen); stores into the peer card at 64 bytes or more (22.2-22.5 GB/s vs 1.9 GB/s with one fp16 per work-item) | several | - | Audit our six-card sync against each rule. |
+| D6 | Cross-card sync rules: a queue barrier on the other card's event did NOT order the reads (machx: wrong values); a spin wait sees the flag 100/100 only with a system-scope acquire fence before each load (an acquire load alone: 21-37/100, c0ven); uncached loads for host flags (dual-b70, horvay); stores into the peer card at 64 bytes or more (22.2-22.5 GB/s vs 1.9 GB/s with one fp16 per work-item) | several | - | Audit our six-card sync against each rule. |
 | D7 | Probe peer writes at load (a verified 4 KiB copy and 64-byte write each way, pinned-host fallback) | c0ven commits 0cf97c94d0, 2d1c41b42c | catches bridges that drop peer writes | Add to preflight. |
 | D8 | Give each submitting host thread its own core | akapug lines 216-233 | two engines on CPU 0: 24.6 -> 39.8-42.6 ms per step | Check our thread pinning. |
 | D9 | No host waits inside a step: sync kernels publish ready/done flags, the step id lives in card memory | horvay `dsv_xpu/pager.py` 1-18 | exact 6.1 -> 7.2 tok/s | For our Engram pager. |
 | D10 | Indexer: read each pooled key once for 8 prompt rows (49.0-52.7 -> 20.7 ms a layer at 239K); exact few-of-many top-k with ties (281.3 -> 26.2 µs); top-513 select (1.865 -> 0.92 ms a step at 246K) | c0ven | as stated | We have dtopk / idx_dsplit; compare. |
 | D11 | Tag-check large allocations ("16.9 GiB allocation came back with its last GiBs mapped over its first") | horvay README 366-368 | - | Cheap safety check for big buffers (also Inkling at 530K). |
-| D12 | Keep shared host mappings at 4 GiB or less ("busy" answers retried forever above that) | urakozz 01-hardware.md 209-212 | - | Hang hygiene. |
 | D13 | Graph replay: a recorded list cannot be replayed while its previous replay may run; `zexCommandListAppendWaitOnMemory` waits in the command streamer with no EU threads | c0ven LEVEL_ZERO.md | - | Reference facts. |
 | D14 | Float atomics made outputs vary run to run (fixed by block sums added in block order) | horvay | - | Audit all engines (and H3) for float atomics. |
 | D15 | Do not run multi-card device-timing profilers (they cause "Engine memory CAT error"); under ~1 GiB free, transient allocations can trigger copy-engine faults | SergiioB skill | - | Matches our own rules (no GPU sampler in gates). |
@@ -200,7 +197,6 @@ notes); repos with no inference work (games, launch patches, monitoring tools, s
   instead of bitwise output.
 - The wider search, in one line each: MikkoP88 (fp8 K/V, fp16, probabilistic drafting), machx (q8_1 activations,
   fp16+remainder experts: "logits 1e-2 off"), arcangel (Q2 quants, int8 activations, 4/8-bit K/V, float atomics),
-  c0ven (IQ quants, bf16 products), dndnglmw (bf16 activations, a non-exact drafter), urakozz (int4 weights, int8 head
-  and K/V), inkling-arc (int8 dense/head, K8/V4 K/V), wu1ff (re-quantized FP8, probabilistic dFlash2), horvay (EXL3
+  c0ven (IQ quants, bf16 products), dndnglmw (bf16 activations, a non-exact drafter), inkling-arc (int8 dense/head, K8/V4 K/V), wu1ff (re-quantized FP8, probabilistic dFlash2), horvay (EXL3
   low-bit, fp16 P, W8A8), trellis (EXL3, fp8 K/V), dual-b70 (Q8_0/Q4, bf16/int8 all-reduce, f16 attention), XeFP4,
   LarcXe, the cookbook and its skill (FP8 K/V, BF16 SDPA, W4A8).
