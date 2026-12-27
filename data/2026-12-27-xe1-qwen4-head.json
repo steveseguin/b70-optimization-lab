@@ -1,0 +1,86 @@
+{
+  "models": "Codex implementation and hardware checks",
+  "playbook": "no-change(existing per-kernel isolation, exact-token and paired timing protocols)",
+  "host": "Core Ultra 7 265K, Intel Graphics 8086:7d67, Windows 11, driver 32.0.101.9261, oneAPI 2026.2.1",
+  "quality": "1 GPU, 1 slot, 512 context, lossless, greedy, FP16 KV, no prefix restoration",
+  "scope": "Isolated Q6_K head, real output matrix, generated inputs, CPU compiler activity possible. No candidate won a paired round. Keep the default.",
+  "offline": {
+    "exe_sha256": "3359d5f5f9a635c19c3a49882b7fb6f4b608fc90885ec2e746906b686f3afd30",
+    "images": 1066,
+    "matrix_images": 212,
+    "device": "arl-s",
+    "list_only": false,
+    "required": [
+      "launch_gemm_typedILj14ELi8ELb0E",
+      "Q6HeadKernelILi1E",
+      "Q6HeadKernelILi2E",
+      "Q6HeadKernelILi4E"
+    ],
+    "compiled": 4,
+    "selected": [
+      {
+        "offset": 1517712,
+        "names": [
+          "_ZTSZN3b7017launch_gemm_typedILj14ELi8ELb0EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "5b47a15339d4df3d6215ff74d33f1d36d4c5ed233866ebd1e1f3f41d2e1ddc32",
+        "returncode": 0
+      },
+      {
+        "offset": 15324160,
+        "names": [
+          "_ZTSN3b7012xe_lpg_qwen412Q6HeadKernelILi4EEE"
+        ],
+        "matrix": [],
+        "sha256": "5deb45b0311bd60154b2a48e91be7f5109f1855615151f47214ff364b15a0268",
+        "returncode": 0
+      },
+      {
+        "offset": 15330560,
+        "names": [
+          "_ZTSN3b7012xe_lpg_qwen412Q6HeadKernelILi2EEE"
+        ],
+        "matrix": [],
+        "sha256": "9ee34163850b7ef5c01bb85312944fd241c87be9b90d362a574323323874e843",
+        "returncode": 0
+      },
+      {
+        "offset": 15336848,
+        "names": [
+          "_ZTSN3b7012xe_lpg_qwen412Q6HeadKernelILi1EEE"
+        ],
+        "matrix": [],
+        "sha256": "11726027744413f6ca83e94647974588f47a12ed5626e8e601885a3c99e67f4d",
+        "returncode": 0
+      }
+    ],
+    "failures": []
+  },
+  "lines": [
+    "device=Intel(R) Graphics Q6_K [2048,248320] bytes=417177600",
+    "PASS n=4099 argmax=0 R=1,2,4 bitwise, guards, 65 CPU samples",
+    "PASS n=4099 argmax=968 R=1,2,4 bitwise, guards, 65 CPU samples",
+    "PASS n=248320 argmax=23543 R=1,2,4 bitwise, guards, 65 CPU samples",
+    "PASS n=248320 argmax=208764 R=1,2,4 bitwise, guards, 65 CPU samples",
+    "ABBA rounds=5 repeats=4 ms per launch including one wait per batch",
+    "round=1 R=1 A0=13.42602 B0=14.34350 B1=14.55820 A1=13.69900 ratio=0.93853",
+    "round=1 R=2 A0=13.35365 B0=15.09028 B1=15.05840 A1=13.23660 ratio=0.88197",
+    "round=1 R=4 A0=13.30090 B0=13.44150 B1=13.42643 A1=13.22808 ratio=0.98738",
+    "round=2 R=2 A0=13.78060 B0=15.13745 B1=15.25458 A1=13.24245 ratio=0.88915",
+    "round=2 R=4 A0=13.38870 B0=13.82082 B1=13.51277 A1=13.21112 ratio=0.97315",
+    "round=2 R=1 A0=13.31377 B0=14.42290 B1=14.63695 A1=13.19347 ratio=0.91216",
+    "round=3 R=4 A0=13.24512 B0=13.46782 B1=13.68407 A1=13.54975 ratio=0.98685",
+    "round=3 R=1 A0=13.24002 B0=14.23607 B1=14.29283 A1=13.38867 ratio=0.93339",
+    "round=3 R=2 A0=13.55525 B0=15.07917 B1=15.12855 A1=13.19368 ratio=0.88550",
+    "round=4 R=1 A0=13.81770 B0=14.30108 B1=14.19270 A1=13.30185 ratio=0.95177",
+    "round=4 R=2 A0=13.63070 B0=15.39622 B1=15.09313 A1=13.35510 ratio=0.88509",
+    "round=4 R=4 A0=13.31585 B0=13.75435 B1=13.83485 A1=13.22733 ratio=0.96209",
+    "round=5 R=2 A0=13.28655 B0=15.12927 B1=15.60105 A1=13.42885 ratio=0.86935",
+    "round=5 R=4 A0=13.25858 B0=13.41075 B1=13.78697 A1=13.48742 ratio=0.98339",
+    "round=5 R=1 A0=13.38610 B0=14.24490 B1=14.27327 A1=13.62905 ratio=0.94730",
+    "SUMMARY R=1 median_control_ms=13.50757 median_candidate_ms=14.26445 median_ratio=0.93853 wins=0/5 weight_GB_per_s=29.246",
+    "SUMMARY R=2 median_control_ms=13.37446 median_candidate_ms=15.19601 median_ratio=0.88509 wins=0/5 weight_GB_per_s=27.453",
+    "SUMMARY R=4 median_control_ms=13.29991 median_candidate_ms=13.59886 median_ratio=0.98339 wins=0/5 weight_GB_per_s=30.677"
+  ]
+}
