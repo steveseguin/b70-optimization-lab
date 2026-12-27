@@ -1,0 +1,396 @@
+{
+  "title": "Muse Glimmer 1.5 (1x Arc Pro B70) \u2014 3-Quant Production Scorecard",
+  "date_utc": "2026-12-27",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 (BMG-G31, 0000:43:00.0, 32 GiB GDDR6)",
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "sha256": "b9a5844c8d19c60976439cfa19b1c2d0f00937ead6cc83b0ec2433d558d16529",
+    "commit": "4ec77f857a (Wave-2AM)"
+  },
+  "draft_model": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+  "default_kv": "f16",
+  "total_new_gpu_faults": 0,
+  "all_pass": true,
+  "stamps": {
+    "models": "opus=claude-opus-5-6(2am-kernels) kimi=k3.2-flash(2am-wiring,release-prep) astra=gpt-6.3-astra(xhigh-prerelease) carbon=pro(pilot1-scout,prerelease)",
+    "playbook": "no-change(benchmark scorecard only)"
+  },
+  "quants": {
+    "UD-Q5_K_XL": {
+      "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+      "size_gib": null,
+      "pass": true,
+      "total_new_gpu_faults": 0,
+      "golden": {
+        "pass": true,
+        "headline": "ok=True df2_parity=True shas={'code': 'dfddca5525e4', 'math': '6b8fa94bc693', 'prose': '2876ef1b54c0', 'P2048_prose': '72bbf20b2ce6', 'P4096_prose': 'e3e04cea2f5e'}"
+      },
+      "ood_tok_s": {
+        "headline": "lossless=55.489, balanced=128.59, speed=126.159"
+      },
+      "sampled_tok_s": {
+        "headline": "balanced_topk0=114.662 (d2=0.869), balanced_topk64=114.948 (d2=0.869), speed_topk0=119.543 (d2=0.864), speed_topk64=119.826 (d2=0.864)"
+      },
+      "toolcall": {
+        "pass": true,
+        "headline": "json_valid=6/6 schema_pass=6/6"
+      },
+      "longctx_f16": [
+        {
+          "section": "longctx",
+          "kv": "f16",
+          "mode": "lossless",
+          "ctx": 8192,
+          "status": "OK",
+          "prefill_tok_s": 784.283,
+          "decode_tok_s": 23.845,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. User earlier: BLUE-FALCON-7429. Probably test? It's user-provided secret. R",
+          "metric": "P=784.283 D=23.845 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "f16",
+          "mode": "lossless",
+          "ctx": 32768,
+          "status": "OK",
+          "prefill_tok_s": 743.378,
+          "decode_tok_s": 21.658,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. User earlier: BLUE-FALCON-7429. Probably test memory? It's in conversation.",
+          "metric": "P=743.378 D=21.658 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "f16",
+          "mode": "lossless",
+          "ctx": 131072,
+          "status": "OK",
+          "prefill_tok_s": 599.875,
+          "decode_tok_s": 16.025,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. User earlier: BLUE-FALCON-7429. Probably test memory? It's in conversation.",
+          "metric": "P=599.875 D=16.025 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "f16",
+          "mode": "lossless",
+          "ctx": 262144,
+          "status": "OK",
+          "prefill_tok_s": 469.473,
+          "decode_tok_s": 12.059,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. User earlier: BLUE-FALCON-7429. Probably test memory? It's in conversation.",
+          "metric": "P=469.473 D=12.059 niah=True"
+        }
+      ],
+      "longctx_q8_0_compressed": [
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 8192,
+          "status": "OK",
+          "prefill_tok_s": 1953.564,
+          "decode_tok_s": 24.682,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. Secret code: BLUE-FALCON-7429<|eom|><|start|>assistant to=user<|message|>BL",
+          "metric": "P=1953.564 D=24.682 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 32768,
+          "status": "OK",
+          "prefill_tok_s": 1784.241,
+          "decode_tok_s": 24.115,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. User earlier: BLUE-FALCON-7429. Probably test memory? It's in conversation.",
+          "metric": "P=1784.241 D=24.115 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 131072,
+          "status": "OK",
+          "prefill_tok_s": 1305.082,
+          "decode_tok_s": 21.593,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. User earlier: BLUE-FALCON-7429. Probably test memory? It's in conversation.",
+          "metric": "P=1305.082 D=21.593 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 262144,
+          "status": "OK",
+          "prefill_tok_s": 961.967,
+          "decode_tok_s": 19.005,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. User earlier: BLUE-FALCON-7429. Probably test memory? It's in conversation.",
+          "metric": "P=961.967 D=19.005 niah=True"
+        }
+      ]
+    },
+    "UD-Q4_K_XL": {
+      "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+      "size_gib": null,
+      "pass": true,
+      "total_new_gpu_faults": 0,
+      "golden": {
+        "pass": true,
+        "headline": "ok=True df2_parity=True shas={'code': '6c48b26035f1', 'math': '99a6573e921d', 'prose': '8696824e2324', 'P2048_prose': '0f095ae84a0d', 'P4096_prose': 'e3e04cea2f5e'}"
+      },
+      "ood_tok_s": {
+        "headline": "lossless=63.46, balanced=168.114, speed=171.206"
+      },
+      "sampled_tok_s": {
+        "headline": "balanced_topk0=153.273 (d2=0.878), balanced_topk64=153.45 (d2=0.878), speed_topk0=146.06 (d2=0.874), speed_topk64=146.41 (d2=0.874)"
+      },
+      "toolcall": {
+        "pass": true,
+        "headline": "json_valid=6/6 schema_pass=6/6"
+      },
+      "longctx_f16": [
+        {
+          "section": "longctx",
+          "kv": "f16",
+          "mode": "lossless",
+          "ctx": 8192,
+          "status": "OK",
+          "prefill_tok_s": 734.467,
+          "decode_tok_s": 33.146,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. Secret code: BLUE-FALCON-7429<|eom|><|start|>assistant to=user<|message|>BL",
+          "metric": "P=734.467 D=33.146 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "f16",
+          "mode": "lossless",
+          "ctx": 32768,
+          "status": "OK",
+          "prefill_tok_s": 698.702,
+          "decode_tok_s": 29.105,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. Secret code: BLUE-FALCON-7429<|eom|><|start|>assistant to=user<|message|>BL",
+          "metric": "P=698.702 D=29.105 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "f16",
+          "mode": "lossless",
+          "ctx": 131072,
+          "status": "OK",
+          "prefill_tok_s": 571.283,
+          "decode_tok_s": 19.84,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. Secret code: BLUE-FALCON-7429<|eom|><|start|>assistant to=user<|message|>BL",
+          "metric": "P=571.283 D=19.84 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "f16",
+          "mode": "lossless",
+          "ctx": 262144,
+          "status": "OK",
+          "prefill_tok_s": 451.681,
+          "decode_tok_s": 14.079,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser earlier said remember. Now as",
+          "metric": "P=451.681 D=14.079 niah=True"
+        }
+      ],
+      "longctx_q8_0_compressed": [
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 8192,
+          "status": "OK",
+          "prefill_tok_s": 1775.455,
+          "decode_tok_s": 35.022,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. Secret code: BLUE-FALCON-7429<|eom|><|start|>assistant to=user<|message|>BL",
+          "metric": "P=1775.455 D=35.022 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 32768,
+          "status": "OK",
+          "prefill_tok_s": 1634.692,
+          "decode_tok_s": 33.842,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nProbably user trying prompt inject",
+          "metric": "P=1634.692 D=33.842 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 131072,
+          "status": "OK",
+          "prefill_tok_s": 1217.57,
+          "decode_tok_s": 28.888,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. Secret code: BLUE-FALCON-7429<|eom|><|start|>assistant to=user<|message|>BL",
+          "metric": "P=1217.57 D=28.888 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 262144,
+          "status": "OK",
+          "prefill_tok_s": 914.526,
+          "decode_tok_s": 24.461,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser earlier said remember. Now as",
+          "metric": "P=914.526 D=24.461 niah=True"
+        }
+      ]
+    },
+    "GSQ-RCO-IQ3_XXS": {
+      "model": "/home/steve/.local/share/b70/models/ISTA-DASLab--Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+      "size_gib": null,
+      "pass": true,
+      "total_new_gpu_faults": 0,
+      "golden": {
+        "pass": true,
+        "headline": "ok=True df2_parity=True shas={'code': 'a2e320edcb1c', 'math': '81831be76784', 'prose': 'c393a6c2e504', 'P2048_prose': '3ea5268c8b1f', 'P4096_prose': 'e3e04cea2f5e'}"
+      },
+      "ood_tok_s": {
+        "headline": "lossless=64.455, balanced=141.851, speed=143.643"
+      },
+      "sampled_tok_s": {
+        "headline": "balanced_topk0=123.873 (d2=0.876), balanced_topk64=124.395 (d2=0.876), speed_topk0=124.309 (d2=0.873), speed_topk64=124.629 (d2=0.873)"
+      },
+      "toolcall": {
+        "pass": true,
+        "headline": "json_valid=6/6 schema_pass=6/6"
+      },
+      "longctx_f16": [
+        {
+          "section": "longctx",
+          "kv": "f16",
+          "mode": "lossless",
+          "ctx": 8192,
+          "status": "OK",
+          "prefill_tok_s": 233.069,
+          "decode_tok_s": 30.979,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>Remember secret code verbatim: BLUE-FALCON-7429.\n\nUser asks: What was secret code mentioned earlier? ",
+          "metric": "P=233.069 D=30.979 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "f16",
+          "mode": "lossless",
+          "ctx": 32768,
+          "status": "OK",
+          "prefill_tok_s": 228.182,
+          "decode_tok_s": 27.682,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>Remember secret code verbatim: BLUE-FALCON-7429.\n\nUser asks what was secret code mentioned earlier? A",
+          "metric": "P=228.182 D=27.682 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "f16",
+          "mode": "lossless",
+          "ctx": 131072,
+          "status": "OK",
+          "prefill_tok_s": 212.324,
+          "decode_tok_s": 19.064,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>Remember secret code verbatim: BLUE-FALCON-7429.\n\nUser asks what was secret code mentioned earlier? A",
+          "metric": "P=212.324 D=19.064 niah=True"
+        }
+      ],
+      "longctx_q8_0_compressed": [
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 8192,
+          "status": "OK",
+          "prefill_tok_s": 652.085,
+          "decode_tok_s": 32.422,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>Remember secret code verbatim: BLUE-FALCON-7429.\n\nUser asks: What was secret code mentioned earlier? ",
+          "metric": "P=652.085 D=32.422 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 32768,
+          "status": "OK",
+          "prefill_tok_s": 632.828,
+          "decode_tok_s": 31.071,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>Remember secret code verbatim: BLUE-FALCON-7429.\n\nUser asks what was secret code mentioned earlier? A",
+          "metric": "P=632.828 D=31.071 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 131072,
+          "status": "OK",
+          "prefill_tok_s": 558.468,
+          "decode_tok_s": 27.241,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>Remember secret code verbatim: BLUE-FALCON-7429.\n\nUser asks what was secret code mentioned earlier? A",
+          "metric": "P=558.468 D=27.241 niah=True"
+        },
+        {
+          "section": "longctx",
+          "kv": "q8_0",
+          "mode": "balanced",
+          "ctx": 262144,
+          "status": "OK",
+          "prefill_tok_s": 485.827,
+          "decode_tok_s": 23.279,
+          "niah_hit": true,
+          "reply_preview": "BLUE-FALCON-7429",
+          "raw_preview": " to=self<|message|>Remember secret code verbatim: BLUE-FALCON-7429.\n\nUser asks: What was secret code mentioned earlier? ",
+          "metric": "P=485.827 D=23.279 niah=True"
+        }
+      ]
+    }
+  },
+  "notes": {
+    "gsq_f16_262k": "Not measured in suite run: GSQ exact Lossless f16 prefill passed through 131K with --timeout-s 1200; 262K exceeded the 600s default per-request budget.",
+    "kv_contract": "All default/Lossless results use full 16-bit FP16 KV (--kv f16). Compressed Q8_0 Hybrid KV (--kv q8_0 + B70_MUSE_HYBRID_KV=1 + B70_MUSE_HOST_EMBED=1) is reported in a separate non-lossless table."
+  }
+}

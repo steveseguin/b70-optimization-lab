@@ -1,5 +1,11 @@
 # Current Workspace State
 
+- Dec 27 (UTC) **Muse-1x 3-Quant Production Scorecard (`steve-b70s`, `1× Arc Pro B70` card 0 BMG-G31, binary `b9a5844c...` Wave-2AM `4ec77f857a`, `TOTAL_NEW_GPU_FAULTS=0`) — ALL 3 quants `PASS` (`5/5` golden SHAs + `df2_parity=True`, `6/6` toolcall, `11/11` `f16` NIAH, `12/12` `q8_0` NIAH through `262K`):**
+  - models: opus=claude-opus-5-6(2am-kernels) kimi=k3.2-flash(2am-wiring,release-prep) astra=gpt-6.3-astra(xhigh-prerelease) carbon=pro(pilot1-scout,prerelease)
+  - playbook: no-change(benchmark scorecard only)
+  - **OOD (`--kv f16`, `LL / Bal / Spd`, tok/s) & Sampled (`Bal topk0/64 · Spd topk0/64`):** `UD-Q5_K_XL` (`20.28 GiB`) `55.489 / 128.590 / 126.159` · `114.662/114.948 · 119.543/119.826`; **`UD-Q4_K_XL` (`14.61 GiB`) `63.460 / 168.114 / 171.206` · `153.273/153.450 · 146.060/146.410`**; `GSQ-RCO-IQ3_XXS` (`11.76 GiB`) **`64.455` / `141.851 / 143.643` · `123.873/124.395 · 124.309/124.629`**.
+  - **Long Context:** `--kv f16` Lossless (`P/D`, all NIAH `True`): `Q5` `262K 469.5/12.1`, `Q4` `262K 451.7/14.1`, `GSQ` `131K 212.3/19.1` (`262K f16` not run in suite — exceeded 600s default per-request budget). Separate non-lossless Hybrid `--kv q8_0` (`HYBRID_KV=1 HOST_EMBED=1`, all `12/12` NIAH `True`): `Q5` `8K 1953.6/24.7` → `262K 962.0/19.0`, `Q4` `8K 1775.5/35.0` → `262K 914.5/24.5`, `GSQ` `8K 652.1/32.4` → `262K 485.8/23.3`. Receipts: [results/muse-glimmer-1x-3quant-scorecard.md](results/muse-glimmer-1x-3quant-scorecard.md) and [results/muse-glimmer-1x-3quant-scorecard.json](results/muse-glimmer-1x-3quant-scorecard.json).
+
 - Dec 27 (UTC) **Wave-47 — DeepSeek-V4.1-Flash-1214 1-TU (`mla_moe_tu.o`) — `LlMoePfFastV2Kernel` Split-Barrier Stride-16 SLM `x` + Unified `CAP=12` (`0-ULP` Lossless `P2048 +9.57% / -413.5 ms`, `P4096 +8.95% / -629.4 ms`, `P8192 +9.19% / -1,165.8 ms`!) + Balanced `IQ2_XXS` `Ep6TokenRows` `M=512` (`P2048 +1.89%`, `P4096 +1.33%`, `P8192 +1.93%`, Identical 64-Token SHAs):**
   - models: opus=W47 kimi=W47 astra=W47 carbon=W47
   - playbook: updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md)
