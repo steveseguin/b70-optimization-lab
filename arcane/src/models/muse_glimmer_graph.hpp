@@ -12,6 +12,7 @@
 #include "muse_glimmer_int8_fast.hpp"
 #include "xe2_host_cache.hpp"
 #include "muse_glimmer_dflash.hpp"
+#include "muse_glimmer_multislot.hpp"
 #include "xe2_gemv.hpp"
 #if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include "xe_lpg_muse_tiles.hpp"
@@ -405,6 +406,21 @@ inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, boo
     }
     return total;
 }
+// The same for `slots` sequences of ctx tokens each. One slot has the buffers it always had, without the padding of a slice.
+inline SlotKvLayout slot_kv_layout(const LayerPlan& plan, int slots, int kv_dim, bool q8_layer) noexcept {
+    return {slots, plan.kv_rows, kv_dim, q8_layer};
+}
+inline size_t slots_kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, int slots, bool q8 = false, bool hybrid = false) {
+    if (slots == 1) return kv_bytes(cfg, shard, ctx, q8, hybrid);
+    size_t total = 0;
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        const LayerPlan plan = layer_plan(cfg, l, ctx);
+        const size_t add = slot_kv_layout(plan, slots, shard.heads.kv_dim_loc, is_q8_kv_layer(q8, hybrid, plan.window)).total_bytes();
+        if (add > std::numeric_limits<size_t>::max() - total) throw std::overflow_error("Muse: KV total byte overflow");
+        total += add;
+    }
+    return total;
+}
 
 namespace hc_plan {
 inline size_t rank_snapshot_bytes(const ModelConfig& cfg, const Layout& shard, int pos,
@@ -659,6 +675,9 @@ class MuseGlimmerGraph final : public ModelGraph {
         float *attn_norm, *q_norm, *k_norm, *post_attn_norm, *ffn_norm, *post_ffw_norm;
         sycl::half *keys = nullptr, *values = nullptr, *k_sc = nullptr, *v_sc = nullptr;
         int8_t *k_q8 = nullptr, *v_q8 = nullptr;
+        // Several slots: values and scales from one slot's slice to the next. The pointers above are those of slot 0, but in a
+        // SlotView. 0 with one slot.
+        size_t slot_kv = 0, slot_sc = 0;
     };
 
 #ifndef B70_XE_LPG
@@ -681,6 +700,9 @@ class MuseGlimmerGraph final : public ModelGraph {
 
     ModelConfig cfg_;
     int ctx_, pos_ = 0, tp_;
+    // Wave-2AN, --slots 2..8 on one card without drafter, prompt lookup or pictures: independent sequences of up to ctx_ tokens.
+    // slot_pos_ and slot_ring_ stay empty with one slot. Otherwise pos_ and ring_ are those of slot 0, but in a SlotView.
+    int slots_ = 1;
     muse::Quality quality_;
     // Wave-2H, B70_MUSE_HYBRID_KV = 0 (default) | 1, only with --kv q8_0: see muse::is_q8_kv_layer().
     const bool hybrid_kv_ = [this] {
@@ -692,6 +714,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool layer_q8_kv(const muse::LayerPlan& plan) const noexcept { return muse::is_q8_kv_layer(quality_.q8_kv, hybrid_kv_, plan.window); }
     muse::df2::PrefillWindow prefill_;
     gemma4_ring::Config ring_;
+    std::vector<int> slot_pos_;                      // tokens in the K/V of each slot
+    std::vector<gemma4_ring::Config> slot_ring_;
     std::vector<DeviceContext> devs_;
     std::vector<Rank> ranks_;
     // Release peer imports before DeviceContext frees the exported buffers.
@@ -1339,7 +1363,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 
     bool hc_active() const noexcept { return hc_cache_.enabled(); }
     void init_host_cache() {
-        const HostCacheEnvConfig ec = parse_host_cache_env(/*wide_slots=*/1, hc_serve_mode_);
+        const HostCacheEnvConfig ec = parse_host_cache_env(slots_, hc_serve_mode_);
         if (!hc_warned_) {
             if (ec.invalid_flag)
                 std::fprintf(stderr, "[Muse] unknown B70_HOST_CACHE=%s; using auto\n", ec.raw_flag.c_str());
@@ -1979,7 +2003,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         const size_t widest = assistant_bytes ? std::max(c.n_ff, muse::df2::features) : c.n_ff;
         const size_t workspace = detail::kGqaSplitkRowCapFloats + muse::kPrefill * (widest + widest / 32);
 #ifndef B70_XE_LPG
-        const size_t desc_bytes = c.n_layers * sizeof(muse::MuseLayerKvDesc);
+        const size_t desc_bytes = slots_ == 1 ? c.n_layers * sizeof(muse::MuseLayerKvDesc) : 0;
         const size_t bf16x2_max_k = size_t(bf16x2_max_k_);
         static_assert(q4k_muse_bf16x2::kMaxPartialsFloats >= q4k_muse_vnni::kMaxPartialsFloats);
         const size_t packed_rows = vnni_repack_ ? 2 * muse::kPrefillBf16 : 0;
@@ -1999,7 +2023,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                   size_t(muse::df2::max_rows) * (c.vocab_size / tp_ + 2 * kGemma4ArgmaxParts) * sizeof(float);
         const size_t need = slice + muse::shard_bytes(file, shard, tp_, r, vnni_repack_, host_embed_) +
                             (host_embed_ ? muse::host_embed_bytes(host_embed_row_) : 0) +
-                            muse::kv_bytes(c, shard, ctx_, quality_.q8_kv, hybrid_kv_) +
+                            muse::slots_kv_bytes(c, shard, ctx_, slots_, quality_.q8_kv, hybrid_kv_) +
                             (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes +
                             desc_bytes + bf16x2_bytes + (r == 0 ? vision_reserve_ : 0);
         if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
@@ -2012,7 +2036,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         if (need > available)
             throw std::runtime_error("Muse: need " + std::to_string(need >> 20) + " MiB on rank " +
                                      std::to_string(r) + ", available " + std::to_string(available >> 20) +
-                                     " MiB after reserve. Reduce --ctx.");
+                                     " MiB after reserve. Reduce --ctx" + (slots_ > 1 ? " or --slots." : "."));
         return available - need;
     }
 
@@ -2411,7 +2435,14 @@ class MuseGlimmerGraph final : public ModelGraph {
                 w.down_kshard = matrix_kslice(p + "ffn_down", a.layout.ff_start, a.layout.ff_local, r == tp_ - 1);
             }
 #endif
-            const size_t elems = size_t(w.plan.kv_rows) * h.kv_dim_loc;
+            size_t elems = size_t(w.plan.kv_rows) * h.kv_dim_loc;
+            if (slots_ > 1) {
+                const auto slices = muse::slot_kv_layout(w.plan, slots_, h.kv_dim_loc, layer_q8_kv(w.plan));
+                if (!slices.valid()) throw std::overflow_error("Muse: invalid or oversized K/V layout for slots");
+                elems = slices.total_kv_elems();
+                w.slot_kv = slices.slot_kv_elems();
+                w.slot_sc = slices.slot_sc_elems();
+            }
             if (layer_q8_kv(w.plan)) {
                 w.k_q8 = d.alloc_dev<int8_t>(elems);
                 w.v_q8 = d.alloc_dev<int8_t>(elems);
@@ -2429,8 +2460,10 @@ class MuseGlimmerGraph final : public ModelGraph {
             descs.push_back({w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc, w.plan.window});
             if (!muse::kv_desc_ok(descs.back(), layer_q8_kv(w.plan))) throw std::logic_error("Muse: K/V buffers of the wrong format");
         }
-        a.d_kv_descs_ = d.alloc_dev<muse::MuseLayerKvDesc>(descs.size());
-        d.q.memcpy(a.d_kv_descs_, descs.data(), descs.size() * sizeof(muse::MuseLayerKvDesc)).wait_and_throw();
+        if (slots_ == 1) {   // for compact_path(), so for trees of a drafter
+            a.d_kv_descs_ = d.alloc_dev<muse::MuseLayerKvDesc>(descs.size());
+            d.q.memcpy(a.d_kv_descs_, descs.data(), descs.size() * sizeof(muse::MuseLayerKvDesc)).wait_and_throw();
+        }
 #endif
         uint32_t bad = 1;
         if (invalid) d.q.memcpy(&bad, invalid, sizeof(bad)).wait_and_throw();
@@ -2472,11 +2505,20 @@ public:
                      const GGUFFile* draft = nullptr, int spec_k = 0, bool spec_explicit = true,
                      const std::string& vision_path = "")
         : cfg_(file.cfg), ctx_(std::min(ctx > 0 ? ctx : 8192, cfg_.max_ctx_train)), tp_(int(cards.size())),
-          quality_(q8), ring_{true, cfg_.swa_window, gemma4_ring::ring_cap(cfg_.swa_window)}, spec_k_(spec_k),
+          slots_(slots), quality_(q8), ring_{true, cfg_.swa_window, gemma4_ring::ring_cap(cfg_.swa_window)}, spec_k_(spec_k),
           spec_explicit_(spec_explicit), assistant_requested_(draft != nullptr) {
         if (!vision_path.empty()) vision_reserve_ = muse::vision::estimate_vram_bytes(vision_path);
-        if ((tp_ != 1 && tp_ != 2 && tp_ != 4) || slots != 1)
-            throw std::invalid_argument("Muse: one, two or four cards and one slot required");
+        if (tp_ != 1 && tp_ != 2 && tp_ != 4)
+            throw std::invalid_argument("Muse: one, two or four cards required");
+#ifndef B70_XE_LPG
+        constexpr int most_slots = muse::kMaxWideSlots;
+#else
+        constexpr int most_slots = 1;
+#endif
+        if (slots_ < 1 || slots_ > most_slots)
+            throw std::invalid_argument("Muse: 1.." + std::to_string(most_slots) + " slots supported");
+        if (slots_ > 1 && (tp_ != 1 || draft || !vision_path.empty()))
+            throw std::invalid_argument("Muse: several slots need one card, no drafter and no vision");
         if (draft ? (spec_k < 1 || spec_k >= muse::df2::max_rows) : spec_k != 0)
             throw std::invalid_argument("Muse: --spec 1..15 requires the DFlash-2 companion");
         if (draft) {
@@ -2508,8 +2550,12 @@ public:
         const size_t draft_weights = draft ? muse::df2::validate(*draft) : 0;
         const size_t full_draft = draft ? draft_weights + muse::df2::extra_bytes(muse::kPrefill) : 0;
         ring_.poison = gemma4_ring::parse_poison_old(std::getenv("B70_GEMMA4_SWA_RING_POISON_OLD"));
+        if (slots_ > 1) {
+            slot_pos_.assign(size_t(slots_), 0);
+            slot_ring_.assign(size_t(slots_), ring_);
+        }
         if (!draft)
-            set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
+            set_runtime_option("prompt_lookup", slots_ > 1 ? 0 : std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
 #if defined(__linux__)
         setenv("ZES_ENABLE_SYSMAN", "1", 0);
 #endif
@@ -2917,6 +2963,10 @@ public:
                      target_raw_s, q8p_s, repack_s, draft_s, total_s, fast_load_active ? "on" : "off");
         if (gather_) gather_->init(devs_, muse::kPrefill, max_gather_shard(), cfg_.n_ff);
         init_host_cache();
+        if (slots_ > 1)
+            std::fprintf(stderr, "[Muse] slots: %d of %d tokens, K/V %.2f GiB. Greedy only; host prefix cache and prompt lookup are off\n",
+                         slots_, ctx_, double(muse::slots_kv_bytes(cfg_, ranks_[0].layout, ctx_, slots_, quality_.q8_kv, hybrid_kv_)) /
+                                           double(size_t(1) << 30));
 #ifndef B70_XE_LPG
         iq_luts_guard.armed = false;
 #endif
@@ -3021,7 +3071,7 @@ public:
         for (const auto& d : devs_) bytes += d.total_vram_bytes;
         return bytes;
     }
-    bool supports_sampling() const override { return true; }
+    bool supports_sampling() const override { return slots_ == 1; }
     bool supports_mtp() const override { return assistant_ != nullptr; }
     bool supports_vision() const override { return vision_ != nullptr; }
     bool is_picture(int32_t id) const noexcept override { return find_picture(id) != nullptr; }
@@ -3141,7 +3191,7 @@ public:
             }
         }
     }
-    bool supports_prompt_lookup() const override { return !assistant_; }
+    bool supports_prompt_lookup() const override { return !assistant_ && slots_ == 1; }
     int mtp_draft_count() const override { return assistant_ ? spec_k_ : lookup_k_; }
     const char* spec_kind() const override { return assistant_ ? "dflash2" : (lookup_k_ ? "lookup" : "none"); }
     void set_spec_stats(bool on) override { spec_stats_ = on; }
@@ -3193,7 +3243,8 @@ public:
     }
 
     bool set_quality_mode(int mode, int, float) override {
-        if (pos_ != 0 || !quality_.set(mode)) return false;
+        if (pos_ != 0 || std::any_of(slot_pos_.begin(), slot_pos_.end(), [](int p) { return p != 0; }) || !quality_.set(mode))
+            return false;
         const int old_spec = spec_k_, old_lo = depth_lo_, old_hi = depth_hi_, old_depth = depth_;
         const int old_hot = hot_streak_, old_cold = cold_streak_;
         const bool old_adapt = adaptive_draft_;
@@ -3210,7 +3261,8 @@ public:
         return true;
     }
     bool set_runtime_option(const std::string& key, int val) override {
-        if (assistant_ || key != "prompt_lookup" || pos_ != 0 || val < 0 || val >= kVerifyChunkMax) return false;
+        if (assistant_ || key != "prompt_lookup" || pos_ != 0 || val < 0 || val >= kVerifyChunkMax || (slots_ > 1 && val))
+            return false;
         lookup_.configure(val, 3, ctx_);
         lookup_k_ = val;
         return true;
@@ -3235,6 +3287,8 @@ public:
 #endif
         last_scores_ = 0;
         pos_ = ring_.hw = ring_.last_lo = 0;
+        for (int& p : slot_pos_) p = 0;
+        for (auto& ring : slot_ring_) ring.hw = ring.last_lo = 0;
         history_.clear();
 #ifndef B70_XE_LPG
         reset_draft_context();
@@ -3265,6 +3319,99 @@ public:
             throw;
         }
     }
+
+#ifndef B70_XE_LPG
+    bool supports_wide_batch() const override { return tp_ == 1 && slots_ > 1 && !assistant_; }
+    int max_wide_slots() const override { return slots_; }
+    bool supports_wide_mask() const override { return supports_wide_batch(); }
+    bool supports_slot_prefill() const noexcept override { return tp_ == 1 && slots_ > 1 && !assistant_; }
+
+    void forward_wide_batch(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out) override {
+        forward_wide_batch_masked(tokens, slots, pos_arr, B, nullptr, out);
+    }
+    // One token for each of B slots. The head runs for every row or for none: its cost is reading its weights, and a step whose
+    // rows are all scored keeps the paths of a verification step. -1 for rows that need no logits.
+    void forward_wide_batch_masked(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B,
+                                   const uint8_t* needs_logits, int32_t* out) override {
+        check_slot_call();
+        const char* why = nullptr;
+        if (!muse::validate_wide_batch(slots_, ctx_, slot_pos_.data(), tokens, slots, pos_arr, B, &why))
+            throw std::invalid_argument(std::string("Muse wide step: ") + why);
+        if (!out) throw std::invalid_argument("Muse wide step: null output");
+        check_vocab(tokens, B);
+
+        // Everything that can refuse the step comes before the first change.
+        std::array<gemma4_ring::Config, muse::kMaxWideSlots> rings{};
+        std::array<int, muse::kMaxWideSlots> ring_pos{};
+        for (int b = 0; b < B; ++b) {
+            rings[size_t(b)] = slot_ring_[size_t(slots[b])];
+            ring_pos[size_t(b)] = gemma4_ring::translate(rings[size_t(b)], pos_arr[b], 1);
+        }
+        SlotStep step;
+        const auto& layout = ranks_[0].layout.heads;
+        for (const bool swa : {false, true}) {
+            const auto it = std::find_if(ranks_[0].layers.begin(), ranks_[0].layers.end(),
+                                         [&](const Layer& w) { return (w.plan.window > 0) == swa; });
+            if (it == ranks_[0].layers.end()) continue;
+            if (!muse::build_wide_slot_table(swa ? step.swa : step.full, slots, pos_arr, swa ? ring_pos.data() : pos_arr, B,
+                                             layout.h_local, it->plan.window, it->slot_kv / size_t(layout.kv_dim_loc),
+                                             detail::gqa_splitk_enabled(), &why))
+                throw std::invalid_argument(std::string("Muse wide step: ") + why);
+        }
+
+        const bool any_needed = !needs_logits || std::any_of(needs_logits, needs_logits + B, [](uint8_t need) { return need != 0; });
+        // Stage all outputs locally before writing out (protects against out aliasing slots/pos_arr/tokens).
+        std::array<int32_t, muse::kMaxWideSlots> staged_out{};
+        staged_out.fill(-1);
+        std::array<uint8_t, muse::kMaxWideSlots> staged_need{};
+        for (int b = 0; b < B; ++b) staged_need[size_t(b)] = (!needs_logits || needs_logits[b]) ? 1u : 0u;
+        // If the step fails, the slots still hold the tokens before their rows.
+        for (int b = 0; b < B; ++b) {
+            slot_ring_[size_t(slots[b])] = rings[size_t(b)];
+            slot_pos_[size_t(slots[b])] = pos_arr[b];
+        }
+        sync_slot0();
+        const ProfStep prof(*this, prof_decode_, B);
+        std::array<int32_t, muse::kMaxWideSlots> next{};
+        try {
+            forward(tokens, B, any_needed ? B : 0, next.data(), false, nullptr, &step);
+        } catch (...) {
+            last_scores_ = 0;
+            throw;
+        }
+        for (int b = 0; b < B; ++b) {
+            slot_pos_[size_t(slots[b])] = pos_arr[b] + 1;
+            if (any_needed && staged_need[size_t(b)]) staged_out[size_t(b)] = next[size_t(b)];
+        }
+        sync_slot0();
+        std::copy_n(staged_out.data(), B, out);
+    }
+    // A prompt chunk of one slot, on the kernels and with the bits of forward_chunk(). M: up to max_prefill_chunk().
+    int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
+        check_slot_call();
+        if (slot < 0 || slot >= slots_) throw std::out_of_range("Muse slot prefill: slot out of range");
+        if (!tokens || M < 1 || M > prefill_rows())
+            throw std::invalid_argument("Muse slot prefill: chunks of 1.." + std::to_string(prefill_rows()) + " tokens");
+        if (pos0 < 0 || pos0 > slot_pos_[size_t(slot)] || M > ctx_ - pos0)
+            throw std::invalid_argument("Muse slot prefill: position outside the slot or the context");
+        check_vocab(tokens, M);
+        {   // As above: refuse before the first change. forward() translates again.
+            auto ring = slot_ring_[size_t(slot)];
+            (void)gemma4_ring::translate(ring, pos0, M);
+        }
+        const ProfStep prof(*this, M > 1 ? prof_prefill_ : prof_decode_, M);
+        const SlotView view(*this, slot, pos0);
+        int32_t next = -1;
+        try {
+            forward(tokens, M, compute_logits ? 1 : 0, &next);
+        } catch (...) {
+            last_scores_ = 0;
+            throw;
+        }
+        slot_pos_[size_t(slot)] = pos0 + M;
+        return next;
+    }
+#endif
 
     // Both sources propose only. Score the anchor and every proposal in one
     // target pass. Any rejected tail is overwritten by subsequent target writes.
@@ -3429,6 +3576,53 @@ public:
 
 private:
 #ifndef B70_XE_LPG
+    // The rows of a wide step, for the layers with full attention and for those with the ring.
+    struct SlotStep {
+        muse::WideSlotTable full{}, swa{};
+    };
+    void sync_slot0() noexcept {
+        pos_ = slot_pos_[0];
+        ring_ = slot_ring_[0];
+    }
+    void check_slot_call() const {
+        if (!supports_wide_batch()) throw std::runtime_error("Muse: no slots, start with --slots 2..8 on one card");
+        if (logits_selection_active()) throw std::invalid_argument("Muse: several slots are greedy only");
+    }
+    void check_vocab(const int32_t* tokens, int n) const {
+        if (std::any_of(tokens, tokens + n, [&](int32_t t) { return t < 0 || t >= cfg_.vocab_size; }))
+            throw std::invalid_argument("Muse: token outside vocabulary");
+    }
+    // Points the graph at the K/V, the position and the ring of one slot, and back at those of slot 0 whatever happens. Until the
+    // caller says otherwise the slot holds the pos0 tokens before the chunk, also if the chunk fails halfway.
+    class SlotView {
+    public:
+        SlotView(MuseGlimmerGraph& graph, int slot, int pos0) noexcept : g_(graph), slot_(size_t(slot)) {
+            g_.slot_pos_[slot_] = pos0;
+            shift(std::ptrdiff_t(slot));
+            g_.pos_ = pos0;
+            g_.ring_ = g_.slot_ring_[slot_];
+        }
+        ~SlotView() {
+            shift(-std::ptrdiff_t(slot_));
+            g_.slot_ring_[slot_] = g_.ring_;
+            g_.sync_slot0();
+        }
+        SlotView(const SlotView&) = delete;
+        SlotView& operator=(const SlotView&) = delete;
+
+    private:
+        void shift(std::ptrdiff_t by) noexcept {
+            for (Layer& w : g_.ranks_[0].layers) {
+                const std::ptrdiff_t kv = by * std::ptrdiff_t(w.slot_kv), sc = by * std::ptrdiff_t(w.slot_sc);
+                for (sycl::half** p : {&w.keys, &w.values}) if (*p) *p += kv;
+                for (int8_t** p : {&w.k_q8, &w.v_q8}) if (*p) *p += kv;
+                for (sycl::half** p : {&w.k_sc, &w.v_sc}) if (*p) *p += sc;
+            }
+        }
+        MuseGlimmerGraph& g_;
+        size_t slot_;
+    };
+
     void compact_path(const int* path_rows, int count) {
         const int ring_pos = pos_ - gemma4_ring::ring_shift(pos_, ring_.window, ring_.cap);
         // Each in-order queue consumes the compacted rows before its next
@@ -3478,6 +3672,10 @@ private:
         }
         pos_ += n;
         prefill_.advance(pos_);
+        if (slots_ > 1) {   // the calls without a slot run on slot 0
+            slot_pos_[0] = pos_;
+            slot_ring_[0] = ring_;
+        }
     }
 
 #ifndef B70_XE_LPG
@@ -4052,15 +4250,29 @@ private:
                muse::muse_verify_chunk_cap(M, verify_rows()) == M;
     }
 
+#ifndef B70_XE_LPG
+    // Test only: launch_poison() in the slice of every row.
+    void poison_slots(sycl::queue& queue, const Layer& w, bool lq8, const muse::WideSlotTable& t, int M, int kv_dim) {
+        for (int m = 0; m < M; ++m) {
+            const size_t kv = size_t(t.slot[m]) * w.slot_kv, sc = size_t(t.slot[m]) * w.slot_sc;
+            void* const k = lq8 ? static_cast<void*>(w.k_q8 + kv) : w.keys + kv;
+            void* const v = lq8 ? static_cast<void*>(w.v_q8 + kv) : w.values + kv;
+            gemma4_ring::launch_poison(queue, ring_.poison, lq8, k, v, lq8 ? w.k_sc + sc : nullptr, lq8 ? w.v_sc + sc : nullptr,
+                                       t.pos[m], 1, ring_.window, ring_.cap, kv_dim);
+        }
+    }
+#endif
+
     // normed: the previous layer already wrote this layer's attention norm.
     // records: it wrote it as rounded rows into the int8 scratch, not to a.norm. That is the result of the previous call. They are
     // i8fast records if this layer is vnni_packed, and those of muse::kq if it is kq_xmx.
     // next: the following layer, whose attention norm this layer may write.
     // head_next: the last layer, and kq_head_ready(): it may do the same for the head. True then: a.norm is in the scratch only.
     // meta: a tree of up to 16 rows. wide: one of more. Both null: linear rows.
+    // multi: every row is the next token of another slot. ring_pos and pos_ say nothing then.
     [[nodiscard]] bool layer(int r, const Layer& w, int M, int ring_pos, bool normed, [[maybe_unused]] bool records, const Layer* next,
                [[maybe_unused]] const muse::TreeDeviceMeta* meta, [[maybe_unused]] const muse::TreeWideMeta* wide,
-               [[maybe_unused]] bool head_next = false) {
+               [[maybe_unused]] bool head_next = false, [[maybe_unused]] const muse::WideSlotTable* multi = nullptr) {
         auto& queue = devs_[r].q;
         auto& a = ranks_[r];
         const auto& h = a.layout.heads;
@@ -4162,6 +4374,18 @@ private:
         prof.next("qk_norm_rope_kv");
         // The fused kernel rotates whole 128-value heads, as Glimmer does.
         const bool lq8 = layer_q8_kv(w.plan);
+#ifndef B70_XE_LPG
+        const muse::WideKv slices{w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc};
+        if (multi) {
+            const auto prep = [&]<bool Q8>() {
+                prof_emit(muse::launch_qk_prep_wide<Q8>(queue, a.q, a.k, a.v, w.q_norm, w.k_norm, slices, *multi, h.h_local, h.kv_local, D,
+                                                        cfg_.rms_eps, w.plan.uses_rope(), cfg_.rope_theta_swa, w.plan.window ? ring_.cap : 0));
+            };
+            if (lq8) prep.template operator()<true>();
+            else prep.template operator()<false>();
+            if (w.plan.window && ring_.poison != gemma4_ring::PoisonOld::Off) poison_slots(queue, w, lq8, *multi, M, h.kv_dim_loc);
+        } else
+#endif
         if (!lq8 && fused && (!w.plan.uses_rope() || cfg_.rope_dim_swa == D)) {
 #ifndef B70_XE_LPG
             const auto prep = [&](const auto& depth) {
@@ -4325,6 +4549,12 @@ private:
             }
         };
         prof.span("attention");
+#ifndef B70_XE_LPG
+        if (multi) {
+            if (lq8) muse::launch_muse_gqa16_wide<true>(queue, a.q, slices, attn, *multi, h.h_local, h.kv_local, D, scale);
+            else muse::launch_muse_gqa16_wide<false>(queue, a.q, slices, attn, *multi, h.h_local, h.kv_local, D, scale);
+        } else
+#endif
         if (lq8) attend.template operator()<true>();
         else attend.template operator()<false>();
         prof.next("attn_gate");
@@ -4501,8 +4731,12 @@ private:
         return false;
     }
 
+#ifdef B70_XE_LPG
+    struct SlotStep;
+#endif
+    // multi: one row for each of M slots, all scored or none. The caller has checked them, and keeps slot_pos_ and slot_ring_.
     void forward(const int32_t* tokens, int M, int scores, int32_t* out, bool skip = false,
-                 const muse::df2::DdTreePlan* tree = nullptr) {
+                 const muse::df2::DdTreePlan* tree = nullptr, [[maybe_unused]] const SlotStep* multi = nullptr) {
 #ifndef B70_XE_LPG
         const bool wide_tree = tree && tree->is_tree && tree->n > muse::df2::max_rows;
         const int most_scores = wide_tree ? wide_rows_ : muse::df2::max_rows;
@@ -4512,7 +4746,7 @@ private:
 #endif
         if (!tokens || M < 1 || M > prefill_rows() || scores < 0 || scores > most_scores || scores > M)
             throw std::invalid_argument("Muse: invalid token chunk");
-        check_append(M); // preserve the engine's whole-append prefill target
+        if (!multi) check_append(M); // preserve the engine's whole-append prefill target
         bool has_picture = false;
         for (int m = 0; m < M; ++m) {
             if (is_picture(tokens[m])) { has_picture = true; continue; }
@@ -4555,10 +4789,11 @@ private:
 #endif
         // Reserve all physical DFS rows, including siblings at the same
         // logical depth. translate checks the entire span against both halves.
-        const int ring_pos = gemma4_ring::translate(ring_, pos_, M);
+        const int ring_pos = multi ? 0 : gemma4_ring::translate(ring_, pos_, M);
         const int E = cfg_.n_embd;
         // Both full and split heads use the same verification dispatch.
-        const bool verifying = M == 1 || scores > 1;
+        // Neither do the rows of several slots ever go to the prompt kernels, scored or not.
+        const bool verifying = M == 1 || scores > 1 || multi;
         VerifyScope verify(verifying);
         const bool split = gather_ && head_split_ && uniform_q4k_ && scores > 0 && !sampling_active() &&
                            verifying && muse::muse_verify_chunk_cap(scores) == scores;
@@ -4616,8 +4851,12 @@ private:
                     prof.end();
                 }
                 const bool chain = fused_small();
+                const muse::WideSlotTable* rows = nullptr;
+#ifndef B70_XE_LPG
+                if (multi) rows = a.layers[il].plan.window ? &multi->swa : &multi->full;
+#endif
                 records = layer(r, a.layers[il], M, ring_pos, chain && il > 0, records,
-                      chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr, meta, wide, head_next && il + 1 == cfg_.n_layers);
+                      chain && il + 1 < cfg_.n_layers ? &a.layers[il + 1] : nullptr, meta, wide, head_next && il + 1 == cfg_.n_layers, rows);
 #ifdef ARCANE_MUSE_TEST_PROBE
                 if (r == 0 && observe_) observe_(queue, a.x, pos_, M, il + 1);
 #endif

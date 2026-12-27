@@ -1,5 +1,17 @@
 # Current Workspace State
 
+- Dec 27 (UTC) **Wave-2AN — Muse Glimmer 1.5 Multi-Slot Continuous Batching (`--slots 2..8`, Phase A, `steve-b70s`, `1× Arc Pro B70` card 0, `TOTAL_NEW_GPU_FAULTS=0`) — `7.3×–7.7×` Balanced `S=8` Aggregate (`277.91 tok/s` GSQ / `273.59` Q4 / `195.20` Q5), `9/9` Lossless `64/64` Exact Parity, `S=8×128K` Hybrid Verified:**
+  - models: opus=claude-opus-5-6(2an-impl) kimi=k3.2-flash(2an-bench,2an-cpu-test) astra=gpt-6.3-astra(high-audit,high-reaudit) carbon=pro(2an-scout,2an-audit)
+  - playbook: updated(playbook/PATTERNS.md)
+  - **Scope & Build:** New `muse_glimmer_multislot.hpp` (`kMaxWideSlots=8`, `SlotKvLayout` 64 B Q8 scale padding, `QkPrepWideKernel<Q8_KV>`, `MuseGqa16Wide{Part,Merge}Kernel`), `muse_glimmer_graph.hpp` (`VerifyScope(true)`, RAII `SlotView`, `staged_out` alias guard), isolated Muse guard in `b70_engine.cpp`, 4-line `validate_muse_args` in `universal_server.py` (`type(slots) is not int`), `test_muse_multislot_cpu.cpp` (`303,827/303,827`), `test_muse_multislot_attn_gpu.cpp` (`18/18 diffs=0`, all 5 kernels `grf=128 spill=0 priv=0 ptmb=False`), and `bench_muse_multislot.py` (strictly disjoint from `mla_moe_tu.o`). Binary `538685a65949246b3da44c89e4a4da6437dd9b3cedc28de927c8bdcdef244b7a` (dual-installed), `.ze_info`: `images=64 kernels=6167 (+5) spills=19 priv=17 tb=42 new_or_changed=[]`.
+  - **Audits & Gates:** Carbon Pro `419febc0` (`PASS 0/0/6`) + Astra 6.3 `high` initial (`BLOCK 0/3/5` folded) & re-audit (runtime `PASS_WITH_FIXES 0/0/2`, 3 harness P1s folded). Negative CLI `4/4` (`rc=2`). Python tests `18/18 OK`. `S=1` goldens `3/3` PASS (`df2_parity=True`, exact `5/5` SHAs unchanged, `12.29`/`14.37`/`20.81 GiB`).
+  - **Live Card-0 Results (`TOTAL_NEW_GPU_FAULTS=0`):**
+    - **Lossless `--kv f16` (`64/64`, `full_coverage=True`, `100.0% EXACT PASS` on all `9/9`):** `GSQ` `S=2/4/8` `56.61 / 106.78 / 161.18 tok/s` (`15.14 GiB`), `Q4` `70.85 / 97.97 / 107.85` (`17.21 GiB`), `Q5` `49.44 / 86.23 / 112.93` (`23.66 GiB`).
+    - **Balanced `--kv f16` (`S=1 → 4 / 5 / 8`):** `GSQ` `35.88 → 153.47 (4.28×) / 179.94 (5.01×) / 277.91 tok/s (7.74×, 28.79 ms)`, `Q4` `37.48 → 140.18 (3.74×) / 173.66 (4.63×) / 273.59 (7.30×, 29.24 ms)`, `Q5` `25.83 → 86.09 (3.33×, 46.46 ms) / 122.85 (4.76×, 40.70 ms) / 195.20 (7.56×, 40.98 ms)` (`M=4→5` cliff noted).
+    - **`universal_server.py` SSE (`GSQ`, `f16`, `gen=384`, `reasoning_effort=low`):** `S=4` **`100.491 tok/s`** (`4/4` content, `stop`), `S=8` **`143.558 tok/s`** (`8/8` content, `stop`). Fixed spurious teardown fault (`os.killpg(SIGTERM)` → leader-only `proc.terminate()` graceful `"Q\n"` drain).
+    - **`S=8 × 128K` Hybrid (`39× f16 SWA + 13× q8_0 global`, Balanced):** `Q4` **`275.78 tok/s` (`22.60 GiB`)**, `Q5` **`196.19 tok/s` (`28.42 GiB`)**, `oom=False`, `faults=0`.
+  - Receipts: [results/muse-glimmer-1x-wave2an.md](results/muse-glimmer-1x-wave2an.md) and [results/muse-glimmer-1x-wave2an.json](results/muse-glimmer-1x-wave2an.json).
+
 - Dec 27 (UTC) **Pilot #1 — `XeTile16 v0` Registry Dedup (`@status: experimental`, `steve-b70s`, `1× Arc Pro B70` card 0, `diff_lines=0` Zero-Diff ISA, `TOTAL_NEW_GPU_FAULTS=0`) — Pure-CPU zero-env registry header deduplicating Muse `iqfast`/`k23fast`/`q4kraw`, full G0–G2 proof PASS:**
   - models: opus=none(Wave-2AM) kimi=none(Wave-2AM/v2.7-prep) astra=gpt-6.3-astra(high-audit) carbon=pro(pilot1-scout,pilot1-audit)
   - playbook: updated(playbook/PATTERNS.md)

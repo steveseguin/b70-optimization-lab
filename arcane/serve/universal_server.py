@@ -3834,8 +3834,11 @@ def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int
                        draft: str, spec: int | None, *, mtp_tau: float | None = None,
                        mtp_tau_cum: float | None = None, mtp_weights: str | None = None) -> None:
     """Admit one Muse target per replica and only the GGUF form of DFlash-2."""
-    if slots != 1 or not card_groups or any(len(group.split(",")) not in (1, 2, 4) for group in card_groups):
-        raise ValueError("Muse Glimmer needs 1, 2 or 4 cards per replica and --slots 1")
+    if not card_groups or any(len(group.split(",")) not in (1, 2, 4) for group in card_groups):
+        raise ValueError("Muse Glimmer needs 1, 2 or 4 cards per replica")
+    if type(slots) is not int or (slots != 1 and (not 2 <= slots <= 8 or draft or
+                                                  any(len(group.split(",")) != 1 for group in card_groups))):
+        raise ValueError("Muse Glimmer --slots 2..8 needs 1 card per replica and no --draft")
     if dflash or mtp not in (-1, 0) or mtp_adaptive or mtp_tau is not None or mtp_tau_cum is not None or mtp_weights:
         raise ValueError("Muse Glimmer uses --draft <DFlash-2.gguf>. Omit --dflash and MTP options.")
     if spec is not None and (not draft or type(spec) is not int or not 1 <= spec <= MUSE_DFLASH_SPEC_MAX):

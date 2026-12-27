@@ -1,0 +1,692 @@
+{
+  "wave": "Wave-2AN",
+  "title": "Muse Glimmer 1.5 Multi-Slot Continuous Batching (--slots 2..8, Phase A plain batched decode + slot chunk prefill)",
+  "date_utc": "2026-12-27T21:42:36.403991+00:00",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 (BMG-G31, 0000:43:00.0, 32 GiB GDDR6)",
+  "models": "opus=claude-opus-5-6(2an-impl) kimi=k3.2-flash(2an-bench,2an-cpu-test) astra=gpt-6.3-astra(high-audit,high-reaudit) carbon=pro(2an-scout,2an-audit)",
+  "playbook": "updated(playbook/PATTERNS.md)",
+  "binary_sha256": "538685a65949246b3da44c89e4a4da6437dd9b3cedc28de927c8bdcdef244b7a",
+  "baseline_binary_sha256": "8f6b473bc39cd7b01f8c03af2ebbbbf96e0975bc04aacc32606620f4eeae5798",
+  "zeinfo": {
+    "sha256": "538685a65949246b3da44c89e4a4da6437dd9b3cedc28de927c8bdcdef244b7a",
+    "images": 64,
+    "kernels": 6167,
+    "spills": 19,
+    "spill_kernels": [
+      {
+        "name": "_ZTSN3b7024GqaFlashAttn256Fa2KernelILb0EEE",
+        "spill_bytes": 20288,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7024GqaFlashAttn256Fa2KernelILb1EEE",
+        "spill_bytes": 20416,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7029MoeGroupedIQuantXmxFastKernelILj22ELi6ELi8ELb1EEE",
+        "spill_bytes": 192,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7012GemvMRKernelILj1014ELi8ELi2EEE",
+        "spill_bytes": 2880,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7012GemvMRKernelILj1014ELi7ELi2EEE",
+        "spill_bytes": 896,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj10ELi4EEE",
+        "spill_bytes": 2304,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj19ELi4EEE",
+        "spill_bytes": 128,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj16ELi4EEE",
+        "spill_bytes": 192,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj17ELi4EEE",
+        "spill_bytes": 64,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj22ELi4EEE",
+        "spill_bytes": 128,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7029Dsv41GateUpClampGpuPlanKernelILj19EEE",
+        "spill_bytes": 128,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7029Dsv41GateUpClampGpuPlanKernelILj29EEE",
+        "spill_bytes": 128,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7029Dsv41GateUpClampGpuPlanKernelILj16EEE",
+        "spill_bytes": 256,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7029Dsv41GateUpClampGpuPlanKernelILj17EEE",
+        "spill_bytes": 512,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7029Dsv41GateUpClampGpuPlanKernelILj22EEE",
+        "spill_bytes": 320,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7022dsv41_lossless_hits_mr6detail12GateUpKernelILj16ELi4ELi2EEE",
+        "spill_bytes": 256,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7022dsv41_lossless_hits_mr6detail12GateUpKernelILj22ELi4ELi2EEE",
+        "spill_bytes": 192,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b7022dsv41_lossless_hits_mr14prefill_detail19PrefillGateUpKernelILj16ELi4ELi2EEE",
+        "spill_bytes": 128,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      },
+      {
+        "name": "_ZTSN3b709swa_relpe6detail10FlashTileKILi8ELi3EEE",
+        "spill_bytes": 2944,
+        "spill_fill_bytes": 0,
+        "private_bytes": 0,
+        "scratch_bytes": 0,
+        "thread_buffer": true
+      }
+    ],
+    "private_kernels": 17,
+    "thread_buffer_kernels": 42,
+    "baseline_sha256": "8f6b473bc39cd7b01f8c03af2ebbbbf96e0975bc04aacc32606620f4eeae5798",
+    "new_or_changed": []
+  },
+  "negative_cli_checks": [
+    {
+      "args": "--slots 1 --wide-bench 8",
+      "rc": 2,
+      "pass": true
+    },
+    {
+      "args": "--slots 9",
+      "rc": 2,
+      "pass": true
+    },
+    {
+      "args": "--slots 2 --draft dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+      "rc": 2,
+      "pass": true
+    },
+    {
+      "args": "--cards 0,1 --slots 2",
+      "rc": 2,
+      "pass": true
+    }
+  ],
+  "unit_and_gpu_tests": {
+    "test_muse_multislot_cpu": "checks=303827 fails=0",
+    "test_muse_multislot_attn_gpu": "cases=18 diffs=0 PASS (all 5 wide kernels grf=128 simd=16 spill=0 priv=0 ptmb=False)",
+    "python_unit_tests": "18/18 OK + VALIDATE_MUSE_ARGS_OK"
+  },
+  "audits": {
+    "carbon_pro": "419febc0 PASS (0/0/6)",
+    "codex_astra_initial": "high BLOCK (0/3/5) -> all folded",
+    "codex_astra_reaudit": "high runtime PASS_WITH_FIXES (0/0/2, prior runtime BLOCK lifted); 3 harness P1s folded"
+  },
+  "s1_golden": {
+    "GSQ-RCO-IQ3_XXS": {
+      "pass": true,
+      "df2_parity": true,
+      "headline": "ok=True df2_parity=True shas={'code': 'a2e320edcb1c', 'math': '81831be76784', 'prose': 'c393a6c2e504', 'P2048_prose': '3ea5268c8b1f', 'P4096_prose': 'e3e04cea2f5e'}",
+      "vram_gib": 12.29,
+      "load_s": 5.652
+    },
+    "UD-Q4_K_XL": {
+      "pass": true,
+      "df2_parity": true,
+      "headline": "ok=True df2_parity=True shas={'code': '6c48b26035f1', 'math': '99a6573e921d', 'prose': '8696824e2324', 'P2048_prose': '0f095ae84a0d', 'P4096_prose': 'e3e04cea2f5e'}",
+      "vram_gib": 14.37,
+      "load_s": 9.723
+    },
+    "UD-Q5_K_XL": {
+      "pass": true,
+      "df2_parity": true,
+      "headline": "ok=True df2_parity=True shas={'code': 'dfddca5525e4', 'math': '6b8fa94bc693', 'prose': '2876ef1b54c0', 'P2048_prose': '72bbf20b2ce6', 'P4096_prose': 'e3e04cea2f5e'}",
+      "vram_gib": 20.81,
+      "load_s": 7.066
+    }
+  },
+  "wide_lossless": {
+    "GSQ-RCO-IQ3_XXS": [
+      {
+        "slots": 2,
+        "agg_tok_s": 56.61,
+        "slot_tok_s": 28.31,
+        "ms_per_step": 35.33,
+        "vram_gib": 12.7,
+        "parity": {
+          "slots_end": 1,
+          "parity_steps": 64,
+          "gen_steps": 64,
+          "matched_tokens": 130,
+          "total_tokens": 130,
+          "match_pct": 100.0,
+          "exact_slots": 2,
+          "expected_slots": 2,
+          "status": "EXACT PASS",
+          "full_coverage": true,
+          "exact_pass": true,
+          "tokens_per_slot": 65
+        },
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 4,
+        "agg_tok_s": 106.78,
+        "slot_tok_s": 26.7,
+        "ms_per_step": 37.46,
+        "vram_gib": 13.51,
+        "parity": {
+          "slots_end": 3,
+          "parity_steps": 64,
+          "gen_steps": 64,
+          "matched_tokens": 260,
+          "total_tokens": 260,
+          "match_pct": 100.0,
+          "exact_slots": 4,
+          "expected_slots": 4,
+          "status": "EXACT PASS",
+          "full_coverage": true,
+          "exact_pass": true,
+          "tokens_per_slot": 65
+        },
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 8,
+        "agg_tok_s": 161.18,
+        "slot_tok_s": 20.15,
+        "ms_per_step": 49.63,
+        "vram_gib": 15.14,
+        "parity": {
+          "slots_end": 7,
+          "parity_steps": 64,
+          "gen_steps": 64,
+          "matched_tokens": 520,
+          "total_tokens": 520,
+          "match_pct": 100.0,
+          "exact_slots": 8,
+          "expected_slots": 8,
+          "status": "EXACT PASS",
+          "full_coverage": true,
+          "exact_pass": true,
+          "tokens_per_slot": 65
+        },
+        "faults": 0,
+        "pass": true
+      }
+    ],
+    "UD-Q4_K_XL": [
+      {
+        "slots": 2,
+        "agg_tok_s": 70.85,
+        "slot_tok_s": 35.42,
+        "ms_per_step": 28.23,
+        "vram_gib": 14.78,
+        "parity": {
+          "slots_end": 1,
+          "parity_steps": 64,
+          "gen_steps": 64,
+          "matched_tokens": 130,
+          "total_tokens": 130,
+          "match_pct": 100.0,
+          "exact_slots": 2,
+          "expected_slots": 2,
+          "status": "EXACT PASS",
+          "full_coverage": true,
+          "exact_pass": true,
+          "tokens_per_slot": 65
+        },
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 4,
+        "agg_tok_s": 97.97,
+        "slot_tok_s": 24.49,
+        "ms_per_step": 40.83,
+        "vram_gib": 15.59,
+        "parity": {
+          "slots_end": 3,
+          "parity_steps": 64,
+          "gen_steps": 64,
+          "matched_tokens": 260,
+          "total_tokens": 260,
+          "match_pct": 100.0,
+          "exact_slots": 4,
+          "expected_slots": 4,
+          "status": "EXACT PASS",
+          "full_coverage": true,
+          "exact_pass": true,
+          "tokens_per_slot": 65
+        },
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 8,
+        "agg_tok_s": 107.85,
+        "slot_tok_s": 13.48,
+        "ms_per_step": 74.18,
+        "vram_gib": 17.21,
+        "parity": {
+          "slots_end": 7,
+          "parity_steps": 64,
+          "gen_steps": 64,
+          "matched_tokens": 520,
+          "total_tokens": 520,
+          "match_pct": 100.0,
+          "exact_slots": 8,
+          "expected_slots": 8,
+          "status": "EXACT PASS",
+          "full_coverage": true,
+          "exact_pass": true,
+          "tokens_per_slot": 65
+        },
+        "faults": 0,
+        "pass": true
+      }
+    ],
+    "UD-Q5_K_XL": [
+      {
+        "slots": 2,
+        "agg_tok_s": 49.44,
+        "slot_tok_s": 24.72,
+        "ms_per_step": 40.45,
+        "vram_gib": 21.22,
+        "parity": {
+          "slots_end": 1,
+          "parity_steps": 64,
+          "gen_steps": 64,
+          "matched_tokens": 130,
+          "total_tokens": 130,
+          "match_pct": 100.0,
+          "exact_slots": 2,
+          "expected_slots": 2,
+          "status": "EXACT PASS",
+          "full_coverage": true,
+          "exact_pass": true,
+          "tokens_per_slot": 65
+        },
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 4,
+        "agg_tok_s": 86.23,
+        "slot_tok_s": 21.56,
+        "ms_per_step": 46.39,
+        "vram_gib": 22.03,
+        "parity": {
+          "slots_end": 3,
+          "parity_steps": 64,
+          "gen_steps": 64,
+          "matched_tokens": 260,
+          "total_tokens": 260,
+          "match_pct": 100.0,
+          "exact_slots": 4,
+          "expected_slots": 4,
+          "status": "EXACT PASS",
+          "full_coverage": true,
+          "exact_pass": true,
+          "tokens_per_slot": 65
+        },
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 8,
+        "agg_tok_s": 112.93,
+        "slot_tok_s": 14.12,
+        "ms_per_step": 70.84,
+        "vram_gib": 23.66,
+        "parity": {
+          "slots_end": 7,
+          "parity_steps": 64,
+          "gen_steps": 64,
+          "matched_tokens": 520,
+          "total_tokens": 520,
+          "match_pct": 100.0,
+          "exact_slots": 8,
+          "expected_slots": 8,
+          "status": "EXACT PASS",
+          "full_coverage": true,
+          "exact_pass": true,
+          "tokens_per_slot": 65
+        },
+        "faults": 0,
+        "pass": true
+      }
+    ]
+  },
+  "wide_balanced": {
+    "GSQ-RCO-IQ3_XXS": [
+      {
+        "slots": 1,
+        "agg_tok_s": 35.884,
+        "slot_tok_s": 35.884,
+        "ms_per_step": 27.867,
+        "speedup_vs_s1": 1.0,
+        "vram_gib": 12.29,
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 4,
+        "agg_tok_s": 153.47,
+        "slot_tok_s": 38.37,
+        "ms_per_step": 26.06,
+        "speedup_vs_s1": 4.277,
+        "vram_gib": 13.51,
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 5,
+        "agg_tok_s": 179.94,
+        "slot_tok_s": 35.99,
+        "ms_per_step": 27.79,
+        "speedup_vs_s1": 5.014,
+        "vram_gib": 13.92,
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 8,
+        "agg_tok_s": 277.91,
+        "slot_tok_s": 34.74,
+        "ms_per_step": 28.79,
+        "speedup_vs_s1": 7.745,
+        "vram_gib": 15.14,
+        "faults": 0,
+        "pass": true
+      }
+    ],
+    "UD-Q4_K_XL": [
+      {
+        "slots": 1,
+        "agg_tok_s": 37.478,
+        "slot_tok_s": 37.478,
+        "ms_per_step": 26.682,
+        "speedup_vs_s1": 1.0,
+        "vram_gib": 14.37,
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 4,
+        "agg_tok_s": 140.18,
+        "slot_tok_s": 35.04,
+        "ms_per_step": 28.54,
+        "speedup_vs_s1": 3.74,
+        "vram_gib": 15.59,
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 5,
+        "agg_tok_s": 173.66,
+        "slot_tok_s": 34.73,
+        "ms_per_step": 28.79,
+        "speedup_vs_s1": 4.634,
+        "vram_gib": 15.99,
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 8,
+        "agg_tok_s": 273.59,
+        "slot_tok_s": 34.2,
+        "ms_per_step": 29.24,
+        "speedup_vs_s1": 7.3,
+        "vram_gib": 17.21,
+        "faults": 0,
+        "pass": true
+      }
+    ],
+    "UD-Q5_K_XL": [
+      {
+        "slots": 1,
+        "agg_tok_s": 25.832,
+        "slot_tok_s": 25.832,
+        "ms_per_step": 38.711,
+        "speedup_vs_s1": 1.0,
+        "vram_gib": 20.81,
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 4,
+        "agg_tok_s": 86.09,
+        "slot_tok_s": 21.52,
+        "ms_per_step": 46.46,
+        "speedup_vs_s1": 3.333,
+        "vram_gib": 22.03,
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 5,
+        "agg_tok_s": 122.85,
+        "slot_tok_s": 24.57,
+        "ms_per_step": 40.7,
+        "speedup_vs_s1": 4.756,
+        "vram_gib": 22.44,
+        "faults": 0,
+        "pass": true
+      },
+      {
+        "slots": 8,
+        "agg_tok_s": 195.2,
+        "slot_tok_s": 24.4,
+        "ms_per_step": 40.98,
+        "speedup_vs_s1": 7.557,
+        "vram_gib": 23.66,
+        "faults": 0,
+        "pass": true
+      }
+    ]
+  },
+  "wide_balanced_parity_probe_gsq": [
+    {
+      "slots": 4,
+      "parity": {
+        "slots_end": 3,
+        "parity_steps": 64,
+        "gen_steps": 64,
+        "matched_tokens": 198,
+        "total_tokens": 260,
+        "match_pct": 76.15,
+        "exact_slots": 3,
+        "expected_slots": 4,
+        "status": "DIFF",
+        "full_coverage": true,
+        "exact_pass": false,
+        "tokens_per_slot": 65
+      }
+    },
+    {
+      "slots": 5,
+      "parity": {
+        "slots_end": 4,
+        "parity_steps": 8,
+        "gen_steps": 64,
+        "matched_tokens": 39,
+        "total_tokens": 45,
+        "match_pct": 86.67,
+        "exact_slots": 4,
+        "expected_slots": 5,
+        "status": "DIFF",
+        "full_coverage": false,
+        "exact_pass": false,
+        "tokens_per_slot": 9
+      }
+    },
+    {
+      "slots": 8,
+      "parity": {
+        "slots_end": 7,
+        "parity_steps": 8,
+        "gen_steps": 64,
+        "matched_tokens": 66,
+        "total_tokens": 72,
+        "match_pct": 91.67,
+        "exact_slots": 7,
+        "expected_slots": 8,
+        "status": "DIFF",
+        "full_coverage": false,
+        "exact_pass": false,
+        "tokens_per_slot": 9
+      }
+    }
+  ],
+  "server_smoke_gsq": [
+    {
+      "slots": 4,
+      "pass": true,
+      "agg_tok_s": 100.491,
+      "wall_s": 10.4985,
+      "mean_ttft_s": 1.8989,
+      "max_ttft_s": 2.0101,
+      "content_ok": 4,
+      "n_requests": 4,
+      "finish_reasons": [
+        "stop"
+      ],
+      "completion_tokens": [
+        229,
+        261,
+        310,
+        255
+      ],
+      "faults": 0
+    },
+    {
+      "slots": 8,
+      "pass": true,
+      "agg_tok_s": 143.558,
+      "wall_s": 14.6421,
+      "mean_ttft_s": 4.2835,
+      "max_ttft_s": 4.8339,
+      "content_ok": 8,
+      "n_requests": 8,
+      "finish_reasons": [
+        "stop"
+      ],
+      "completion_tokens": [
+        213,
+        261,
+        311,
+        253,
+        330,
+        210,
+        280,
+        244
+      ],
+      "faults": 0
+    }
+  ],
+  "hybrid_128k_s8": {
+    "UD-Q4_K_XL": {
+      "pass": true,
+      "agg_tok_s": 275.78,
+      "ms_per_step": 29.01,
+      "vram_gib": 22.6,
+      "oom": false,
+      "faults": 0
+    },
+    "UD-Q5_K_XL": {
+      "pass": true,
+      "agg_tok_s": 196.19,
+      "ms_per_step": 40.78,
+      "vram_gib": 28.42,
+      "oom": false,
+      "faults": 0
+    }
+  },
+  "total_new_gpu_faults_final_pass": 0,
+  "teardown_fault_note": "Initial GSQ server smoke with os.killpg(SIGTERM) triggered 1 teardown-timed GPU fault (ASID 5779, -ENOENT, Engine reset ccs, 2 journal lines). Switching bench_muse_multislot.py::_terminate_proc_group() to leader-only proc.terminate() eliminated it completely (0 faults on S=4 and S=8). Pure --serve WC + 256x WN + clean Q also passed with 0 faults."
+}
