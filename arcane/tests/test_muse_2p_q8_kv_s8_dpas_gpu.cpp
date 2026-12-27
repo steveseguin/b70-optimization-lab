@@ -486,11 +486,11 @@ struct Rig {
         return std::vector<float>(all.begin(), all.begin() + nfloats);
     }
 
-    std::vector<float> fa2_s8(const mu::Fa2Q8Args& a, bool* took = nullptr, bool v2 = true) {
+    std::vector<float> fa2_s8(const mu::Fa2Q8Args& a, bool* took = nullptr, bool v2 = true, bool v3 = false) {
         prefill_out(out);
         mu::Fa2Q8Args b = a;
         b.out = out.p;
-        const bool ok = mu::try_launch_fa2_128_q8_s8(q, b, kHd, v2);
+        const bool ok = mu::try_launch_fa2_128_q8_s8(q, b, kHd, v2, v3);
         if (took) *took = ok;
         auto res = finish(out, size_t(a.M) * a.n_heads * kHd);
         return ok ? res : std::vector<float>();
@@ -674,6 +674,8 @@ void refuse_tests(sycl::queue& q, Rig& r) {
         check(threw, "submit_fa2_128_q8_s8_v2<8, 16> throws when n_kv_heads != 2");
         const char* const env_v2 = std::getenv("B70_MUSE_FA2_Q8_S8_V2");
         if (!env_v2 || !*env_v2) check(mu::fa2_q8_s8_v2_enabled(), "fa2_q8_s8_v2_enabled() defaults true when unset");
+        const char* const env_v3 = std::getenv("B70_MUSE_FA2_Q8_S8_V3");
+        if (!env_v3 || !*env_v3) check(mu::fa2_q8_s8_v3_enabled(), "fa2_q8_s8_v3_enabled() defaults true when unset");
     }
 
 #ifndef B70_MUSE_2T_FA2_ONLY
@@ -761,6 +763,13 @@ void fa2_tests(Rig& r) {
                                           " max_abs=" + std::to_string(e.max_abs));
 
         check(same_values(got, r.fa2_s8(a_probe, nullptr, false)), at + " V2 has the bits of V1");
+        {
+            const std::vector<float> got_v3 = r.fa2_s8(a_probe, nullptr, true, true);
+            const Cmp e3 = compare_rows(got_v3, want, s.H, ridx);
+            const Cmp e32 = compare_vec(got_v3, got);
+            check(e3.finite && e3.rel < kRelCap, at + " V3 vs FP64 ref relL2=" + std::to_string(e3.rel));
+            check(e32.finite && e32.rel < 1e-4, at + " V3 vs V2 relL2=" + std::to_string(e32.rel));
+        }
 
         const std::vector<float> w2k = r.fa2_w2k(a_probe);
         double w2k_rel = -1.0;
@@ -809,7 +818,8 @@ void fa2_poison_tests(Rig& r) {
 
         const mu::Fa2Q8Args a{r.x.p, r.k.p, r.v.p, r.ks.p, r.vs.p, r.out.p, M, pos0, H, KV, swa, kScale};
         const std::vector<float> clean = r.fa2_s8(a);
-        check(all_finite(clean), "fa2 poison clean S8 finite " + c.name());
+        const std::vector<float> clean_v3 = r.fa2_s8(a, nullptr, true, true);
+        check(all_finite(clean) && all_finite(clean_v3), "fa2 poison clean S8/V3 finite " + c.name());
         const std::vector<float> clean_w2k = r.fa2_w2k(a);
 
         std::vector<std::vector<int>> sets;
@@ -843,6 +853,20 @@ void fa2_poison_tests(Rig& r) {
                 const auto v1 = r.fa2_s8(a, nullptr, false);
                 check(memcmp_rows(v1, clean, H, blind), at + " V1 memcmp==0");
                 check(same_values(got, v1), at + " V2 as V1 on every row");
+                const auto v3 = r.fa2_s8(a, nullptr, true, true);
+                check(memcmp_rows(v3, clean_v3, H, blind), at + " V3 blind memcmp==0");
+                bool same_nf = v3.size() == got.size();
+                double d2 = 0.0, n2 = 0.0;
+                for (size_t j = 0; j < v3.size() && j < got.size(); ++j) {
+                    same_nf &= std::isnan(v3[j]) == std::isnan(got[j]) && std::isinf(v3[j]) == std::isinf(got[j]);
+                    if (std::isfinite(v3[j]) && std::isfinite(got[j])) {
+                        const double diff = double(v3[j]) - double(got[j]);
+                        d2 += diff * diff;
+                        n2 += double(got[j]) * double(got[j]);
+                    }
+                }
+                check(same_nf, at + " V3 NaN/Inf matches V2");
+                check(n2 == 0.0 ? d2 == 0.0 : d2 <= 1e-8 * n2, at + " V3 finite relL2 < 1e-4 vs V2");
                 (void)clean_w2k;
             }
             // Restore clean cache for next set's clean-consistency (clean already captured; next poison overwrites anyway).
@@ -882,11 +906,13 @@ void fa2v2_tests(Rig& r) {
                 return e;
             };
             bool took = false;
-            const auto v2 = r.fa2_s8(a, &took), v1 = r.fa2_s8(a, nullptr, false);
-            check(took && all_finite(v2), at + " launched and finite");
+            const auto v2 = r.fa2_s8(a, &took), v1 = r.fa2_s8(a, nullptr, false), v3 = r.fa2_s8(a, nullptr, true, true);
+            check(took && all_finite(v2) && all_finite(v3), at + " launched and finite");
             check(same_values(v2, v1), at + " V2 has the bits of V1");
-            const Cmp e2 = report("V2", v2), e1 = report("V1", v1);
+            const Cmp e2 = report("V2", v2), e1 = report("V1", v1), e3 = report("V3", v3);
+            const Cmp e32 = compare_vec(v3, v2);
             check(e2.finite && e2.rel < kRelCap && e2.rel <= e1.rel && e2.max_abs <= e1.max_abs, at + " V2 vs FP64 relL2=" + std::to_string(e2.rel));
+            check(e3.finite && e3.rel < kRelCap && e32.finite && e32.rel < 1e-4, at + " V3 vs FP64/V2 relL2=" + std::to_string(e3.rel) + "/" + std::to_string(e32.rel));
             report("Wave-2K", r.fa2_w2k(a));
             report("FP16", r.fa2_fp16({r.x.p, r.k16.p, r.v16.p, r.out_fp16.p, M, pos, kMuse.H, kMuse.KV, 0, kScale}));
 #ifdef B70_MUSE_2T_SWEEP
@@ -924,11 +950,20 @@ void fa2v2_tests(Rig& r) {
                         const auto got = r.fa2_s8(a);
                         check(memcmp_rows(got, v2, kMuse.H, kb), pat + " 0 ULP on blind rows");
                         check(same_values(got, r.fa2_s8(a, nullptr, false)), pat + " V2 as V1 on every row");
+                        const auto got3 = r.fa2_s8(a, nullptr, true, true);
+                        check(memcmp_rows(got3, v3, kMuse.H, kb), pat + " V3 0 ULP on blind rows");
+                        bool same_nf3 = got3.size() == got.size();
+                        for (size_t j = 0; j < got3.size() && j < got.size(); ++j)
+                            same_nf3 &= std::isnan(got3[j]) == std::isnan(got[j]) && std::isinf(got3[j]) == std::isinf(got[j]);
+                        check(same_nf3, pat + " V3 NaN/Inf matches V2");
                         if (b.expect_nonfinite_victim) {
-                            bool victim_nonfinite = false;
-                            for (int h = 0; h < kMuse.H * kHd; ++h)
-                                if (!std::isfinite(got[size_t(key_off) * kMuse.H * kHd + h])) { victim_nonfinite = true; break; }
-                            check(victim_nonfinite, pat + " propagates non-finite to victim row");
+                            bool victim_nonfinite = false, victim_nonfinite3 = false;
+                            for (int h = 0; h < kMuse.H * kHd; ++h) {
+                                const size_t idx = size_t(key_off) * kMuse.H * kHd + h;
+                                if (idx < got.size() && !std::isfinite(got[idx])) victim_nonfinite = true;
+                                if (idx < got3.size() && !std::isfinite(got3[idx])) victim_nonfinite3 = true;
+                            }
+                            check(victim_nonfinite && victim_nonfinite3, pat + " propagates non-finite to victim row");
                         }
                     }
                 }
@@ -1554,8 +1589,9 @@ void bench_muse_tests(sycl::queue& q, int rounds) {
             return mu::Fa2Q8Args{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, M, pos, s.H, s.KV, 0, kScale};
         };
         std::vector<Arm> arms{
-            {"V2=0", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, false)) throw std::runtime_error("bench V1 refused"); }},
-            {"V2=1", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, true)) throw std::runtime_error("bench V2 refused"); }},
+            {"V2=0", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, false, false)) throw std::runtime_error("bench V1 refused"); }},
+            {"V2=1", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, true, false)) throw std::runtime_error("bench V2 refused"); }},
+            {"V3=1", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, true, true)) throw std::runtime_error("bench V3 refused"); }},
             {"f16-fa2", true, [&](int l) {
                  const mu::Fa2Args a{x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p, M, pos, s.H, s.KV, 0, kScale};
                  if (!mu::try_launch_fa2_128(q, a, kHd)) throw std::runtime_error("bench f16 fa2 refused");
@@ -1653,7 +1689,11 @@ void bench_tests(sycl::queue& q, int rounds) {
                  }},
                 {"s8-v2", false, [&](int l) {
                      const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
-                     if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd, true)) throw std::runtime_error("bench s8 fa2 refused");
+                     if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd, true, false)) throw std::runtime_error("bench s8 v2 fa2 refused");
+                 }},
+                {"s8-v3", false, [&](int l) {
+                     const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
+                     if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd, true, true)) throw std::runtime_error("bench s8 v3 fa2 refused");
                  }},
                 {"f16-fa2", true, [&](int l) {
                      const mu::Fa2Args a{x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p, 512, pos, s.H, s.KV, 0, kScale};

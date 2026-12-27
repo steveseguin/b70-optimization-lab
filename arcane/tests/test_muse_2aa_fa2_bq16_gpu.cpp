@@ -460,10 +460,12 @@ bool same_row(const std::vector<float>& a, const std::vector<float>& b, int m) {
 
 using Launch = std::function<void(sycl::queue&, const mu::Fa2Q8Args&)>;
 struct Arm { std::string name; Launch go; };
-void v2(sycl::queue& q, const mu::Fa2Q8Args& a) { mu::submit_fa2_128_q8_s8_v2<8, 16>(q, a); }
+void v2(sycl::queue& q, const mu::Fa2Q8Args& a) { mu::submit_fa2_128_q8_s8_v2<8, 16, 0>(q, a); }
+void v3(sycl::queue& q, const mu::Fa2Q8Args& a) { mu::submit_fa2_128_q8_s8_v2<8, 16, mu::q8s8v2::kFold>(q, a); }
 std::vector<Arm> arms() {
     return {{"V2", v2},
             {"2P", [](sycl::queue& q, const mu::Fa2Q8Args& a) { mu::submit_fa2_128_q8_s8<8>(q, a); }},
+            {"V3", v3},
 #ifdef MUSE_2AA_SWEEP
             {"lean", [](sycl::queue& q, const mu::Fa2Q8Args& a) { mu::submit_fa2_128_q8_s8_w<8, 16>(q, a); }},
             {"by-row", [](sycl::queue& q, const mu::Fa2Q8Args& a) { mu::submit_fa2_128_q8_s8_w<8, 16, mu::q8s8w::kByRow>(q, a); }},
@@ -604,18 +606,65 @@ void verify(sycl::queue& q) {
             check(std::all_of(got.begin(), got.end(), [](float f) { return f == 0.0f; }), arm.name + ": V of 0");
         }
     }
-    // Wave 2T has the bits of Wave 2P, and the launcher takes either.
+    // Wave 2T has the bits of Wave 2P; Wave 2AB V3 matches V2 within 1e-4 relL2; the launcher selects each accurately.
     {
         constexpr int M = 512, pos = 3000;
         r.put(h);
         r.x.put(make_queries(M, pos));
-        const auto launch = [](bool on) {
-            return [on](sycl::queue& q, const mu::Fa2Q8Args& a) { check(mu::try_launch_fa2_128_q8_s8(q, a, kHd, on), "launcher refused"); };
+        const auto launch = [](bool on2, bool on3) {
+            return [on2, on3](sycl::queue& q, const mu::Fa2Q8Args& a) { check(mu::try_launch_fa2_128_q8_s8(q, a, kHd, on2, on3), "launcher refused"); };
         };
-        const auto a = r.run(all[0].go, M, pos, 0), b = r.run(all[1].go, M, pos, 0), c = r.run(launch(true), M, pos, 0), d = r.run(launch(false), M, pos, 0);
+        const auto a = r.run(all[0].go, M, pos, 0), b = r.run(all[1].go, M, pos, 0), c = r.run(launch(true, false), M, pos, 0),
+                   d = r.run(launch(false, false), M, pos, 0), e3 = r.run(all[2].go, M, pos, 0), f3 = r.run(launch(true, true), M, pos, 0);
         const size_t nbytes = a.size() * sizeof(float);
         check(std::memcmp(a.data(), b.data(), nbytes) == 0 && std::memcmp(a.data(), c.data(), nbytes) == 0 && std::memcmp(a.data(), d.data(), nbytes) == 0,
               "V2, 2P and the launcher differ bitwise");
+        check(std::memcmp(e3.data(), f3.data(), nbytes) == 0, "V3 and the launcher differ bitwise");
+        double num = 0, den = 0;
+        for (size_t j = 0; j < a.size(); ++j) {
+            const double diff = double(e3[j]) - double(a[j]);
+            num += diff * diff;
+            den += double(a[j]) * double(a[j]);
+        }
+        check(std::sqrt(num / std::max(den, 1e-300)) < 1e-4, "V3 vs V2 relL2 >= 1e-4");
+        const char* const env_v3 = std::getenv("B70_MUSE_FA2_Q8_S8_V3");
+        const bool expect_v3 = !env_v3 || !*env_v3 || std::strcmp(env_v3, "0") != 0;
+        check(mu::fa2_q8_s8_v3_enabled() == expect_v3, "fa2_q8_s8_v3_enabled() env dispatch");
+        const auto env_out = r.run(
+            [](sycl::queue& q, const mu::Fa2Q8Args& arg) { check(mu::try_launch_fa2_128_q8_s8(q, arg, kHd), "default launcher refused"); },
+            M, pos, 0);
+        const auto& want_env = !mu::fa2_q8_s8_v2_enabled() ? b : expect_v3 ? e3 : a;
+        check(std::memcmp(env_out.data(), want_env.data(), nbytes) == 0, "default launcher matches B70_MUSE_FA2_Q8_S8_V2/V3");
+    }
+    // Check ROW=0 (n_kv_heads=4) V3 vs V2 path via launcher.
+    {
+        constexpr int M = 64, pos = 1000, KV4 = 4;
+        Buffer<int8_t> k4(q, size_t(pos + M + 64) * KV4 * kHd), v4(q, size_t(pos + M + 64) * KV4 * kHd);
+        Buffer<half> ks4(q, size_t(pos + M + 64) * KV4 * 4), vs4(q, size_t(pos + M + 64) * KV4 * 4);
+        std::vector<int8_t> hk4(k4.n), hv4(v4.n);
+        std::vector<half> hks4(ks4.n), hvs4(vs4.n);
+        for (size_t i = 0; i < hk4.size(); ++i) hk4[i] = int8_t(int((i * 17 + 3) % 127) - 63), hv4[i] = int8_t(int((i * 29 + 5) % 127) - 63);
+        for (size_t i = 0; i < hks4.size(); ++i) hks4[i] = half(0.01f * float((i % 7) + 1)), hvs4[i] = half(0.01f * float((i % 5) + 1));
+        k4.put(hk4), v4.put(hv4), ks4.put(hks4), vs4.put(hvs4);
+        r.x.put(make_queries(M, pos));
+        auto run4 = [&](bool on3) {
+            q.fill(r.out.p, 12345.0f, r.out.n).wait_and_throw();
+            mu::Fa2Q8Args a4{r.x.p, k4.p, v4.p, ks4.p, vs4.p, r.out.p, M, pos, H, KV4, 0, kScale};
+            check(mu::try_launch_fa2_128_q8_s8(q, a4, kHd, true, on3), "ROW=0 launcher refused");
+            q.wait_and_throw();
+            auto o = r.out.get(size_t(M) * H * kHd + 1024);
+            check(std::all_of(o.end() - 1024, o.end(), [](float f) { return f == 12345.0f; }), "ROW=0 wrote past the end");
+            o.resize(size_t(M) * H * kHd);
+            return o;
+        };
+        const auto o2 = run4(false), o3 = run4(true);
+        double num = 0, den = 0;
+        for (size_t j = 0; j < o2.size(); ++j) {
+            const double diff = double(o3[j]) - double(o2[j]);
+            num += diff * diff;
+            den += double(o2[j]) * double(o2[j]);
+        }
+        check(std::sqrt(num / std::max(den, 1e-300)) < 1e-4, "ROW=0 V3 vs V2 relL2 >= 1e-4");
     }
     std::printf("%s checks=%d failures=%d\n", failures ? "FAILED" : "PASS", checks, failures);
 }
@@ -645,11 +694,25 @@ void bench(sycl::queue& q, int rounds, const std::vector<int>& at) {
     }
     const auto all = arms();
     const int na = int(all.size()) + 1;
+    std::vector<int> order;
+    if (const char* e = std::getenv("B70_ARMS")) {
+        if (!*e) throw std::runtime_error("B70_ARMS must not be empty");
+        for (; *e; ++e) {
+            if (*e < '0' || *e >= '0' + na) throw std::runtime_error(std::string("B70_ARMS invalid arm char: ") + *e);
+            const int idx = *e - '0';
+            if (std::find(order.begin(), order.end(), idx) != order.end())
+                throw std::runtime_error(std::string("B70_ARMS duplicate arm: ") + *e);
+            order.push_back(idx);
+        }
+    } else {
+        for (int i = 0; i < na; ++i) order.push_back(i);
+    }
+    const int no = int(order.size());
     for (int pos : at) {
         std::vector<std::vector<double>> t(na);
         for (int round = -1; round < rounds; ++round)
-            for (int i = 0; i < 2 * na; ++i) {
-                const int a = i < na ? i : 2 * na - 1 - i;
+            for (int i = 0; i < 2 * no; ++i) {
+                const int a = order[i < no ? i : 2 * no - 1 - i];
                 q.memset(flush.p, 0x5a ^ i, kFlush).wait_and_throw();
                 const auto t0 = std::chrono::steady_clock::now();
                 for (int l = 0; l < kLayers; ++l) {
@@ -661,13 +724,13 @@ void bench(sycl::queue& q, int rounds, const std::vector<int>& at) {
                 if (round >= 0) t[a].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kLayers);
             }
         std::vector<double> med(na);
-        for (int a = 0; a < na; ++a) {
+        for (int a : order) {
             std::sort(t[a].begin(), t[a].end());
             med[a] = (t[a][(t[a].size() - 1) / 2] + t[a][t[a].size() / 2]) / 2;
         }
         std::printf("BENCH M=512 pos=%-6d", pos);
-        for (int a = 0; a < na; ++a)
-            std::printf(" | %s %.3f ms (min %.3f) %.3fx", a < na - 1 ? all[a].name.c_str() : "fp16", med[a], t[a][0], med[0] / med[a]);
+        for (int a : order)
+            std::printf(" | %s %.3f ms (min %.3f) %.3fx", a < na - 1 ? all[a].name.c_str() : "fp16", med[a], t[a][0], med[order[0]] / med[a]);
         std::puts("");
         std::fflush(stdout);
     }

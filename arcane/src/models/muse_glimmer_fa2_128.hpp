@@ -1237,6 +1237,28 @@ using q8s8::kQHalf;
 // One step per row of Q, not per row and group. Rejected: no faster, and the small groups of a row with an outlier lose bits. Only
 // test_muse_2p_q8_kv_s8_dpas_gpu.cpp with B70_MUSE_2T_SWEEP builds it, to measure that.
 inline constexpr int kRowStep = 1;
+// Wave 2AB: explicit 16-wide paired SIMD folds across all 8 rows in softmax and V-quant (B70_MUSE_FA2_Q8_S8_V3=0 keeps V2).
+inline constexpr int kFold = 2;
+
+// The maximum or the sum of each of eight rows of 16.
+template <bool MAX>
+ESIMD_INLINE sycl::ext::intel::esimd::simd<float, 8> fold(sycl::ext::intel::esimd::simd<float, 128> a) SYCL_ESIMD_FUNCTION {
+    namespace es = sycl::ext::intel::esimd;
+    const auto op = [](auto x, auto y) __attribute__((always_inline)) SYCL_ESIMD_FUNCTION {
+        if constexpr (MAX) return decltype(x)(es::max<float>(x, y));
+        else return decltype(x)(x + y);
+    };
+    es::simd<float, 64> b;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        b.template select<16, 1>(i * 16) = op(es::simd<float, 16>(a.template select<16, 2>(i * 32)), es::simd<float, 16>(a.template select<16, 2>(i * 32 + 1)));
+    es::simd<float, 32> c;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        c.template select<16, 1>(i * 16) = op(es::simd<float, 16>(b.template select<16, 2>(i * 32)), es::simd<float, 16>(b.template select<16, 2>(i * 32 + 1)));
+    es::simd<float, 16> d = op(es::simd<float, 16>(c.template select<16, 2>(0)), es::simd<float, 16>(c.template select<16, 2>(1)));
+    return op(es::simd<float, 8>(d.template select<8, 2>(0)), es::simd<float, 8>(d.template select<8, 2>(1)));
+}
 
 // The scales of keys k0 .. k0 + 31. ROW: the bytes of a row of them if known, else 0. The blocks run up to 8 bytes into key k0 + 32.
 template <int ROW>
@@ -1345,7 +1367,7 @@ ESIMD_INLINE void add_values(sycl::ext::intel::esimd::simd<float, 128> (&acc)[8]
     add(1, b1);
 }
 
-// As q8s8::tile, bit for bit.
+// OPT == 0: as q8s8::tile, bit for bit; kFold: paired 16-wide reductions (Speed/Balanced --kv q8_0 only).
 template <int ROW, int OPT>
 ESIMD_INLINE void tile(Run& run, const QSteps& q_step, uint32_t slm, const Cache& c, sycl::ext::intel::esimd::simd<uint32_t, 8> see,
                        int k0) SYCL_ESIMD_FUNCTION {
@@ -1360,18 +1382,43 @@ ESIMD_INLINE void tile(Run& run, const QSteps& q_step, uint32_t slm, const Cache
             es::simd<float, 128> s[2];
             scores32<ROW, OPT>(s, q_step, slm, c, k0);
             const auto soft = [&](auto masked) __attribute__((always_inline)) SYCL_ESIMD_FUNCTION {
-                #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    es::simd<float, 32> x;
-                    x.template select<16, 1>(0) = s[0].template select<16, 1>(r * 16);
-                    x.template select<16, 1>(16) = s[1].template select<16, 1>(r * 16);
-                    if constexpr (decltype(masked)::value) x.merge(q8s8::kNone, es::unpack_mask<32>(~uint32_t(see[r])));
-                    const float t = es::hmax<float>(x);
-                    x = es::exp2(es::simd<float, 32>(x - t));
-                    if constexpr (decltype(masked)::value) x.merge(0.0f, es::unpack_mask<32>(~uint32_t(see[r])));
-                    here[r] = t;
-                    mass[r] = es::reduce<float>(x, std::plus<>{});
-                    p[r >> 2].template select<32, 1>((r & 3) * 32) = es::convert<hf>(x);
+                if constexpr ((OPT & kFold) != 0) {
+                    const auto hide = [&](float with) __attribute__((always_inline)) SYCL_ESIMD_FUNCTION {
+                        #pragma unroll
+                        for (int h = 0; h < 2; ++h)
+                            #pragma unroll
+                            for (int r = 0; r < 8; ++r)
+                                s[h].template select<16, 1>(r * 16).merge(es::simd<float, 16>(with), es::unpack_mask<16>((~uint32_t(see[r]) >> (h * 16)) & 0xffffu));
+                    };
+                    if constexpr (decltype(masked)::value) hide(q8s8::kNone);
+                    here = fold<true>(es::max<float>(s[0], s[1]));
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h)
+                        #pragma unroll
+                        for (int r = 0; r < 8; ++r)
+                            s[h].template select<16, 1>(r * 16) =
+                                es::exp2(es::simd<float, 16>(s[h].template select<16, 1>(r * 16) - float(here[r])));
+                    if constexpr (decltype(masked)::value) hide(0.0f);
+                    mass = fold<false>(s[0] + s[1]);
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h)
+                        #pragma unroll
+                        for (int r = 0; r < 8; ++r)
+                            p[r >> 2].template select<16, 1>((r & 3) * 32 + h * 16) = es::convert<hf>(es::simd<float, 16>(s[h].template select<16, 1>(r * 16)));
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        es::simd<float, 32> x;
+                        x.template select<16, 1>(0) = s[0].template select<16, 1>(r * 16);
+                        x.template select<16, 1>(16) = s[1].template select<16, 1>(r * 16);
+                        if constexpr (decltype(masked)::value) x.merge(q8s8::kNone, es::unpack_mask<32>(~uint32_t(see[r])));
+                        const float t = es::hmax<float>(x);
+                        x = es::exp2(es::simd<float, 32>(x - t));
+                        if constexpr (decltype(masked)::value) x.merge(0.0f, es::unpack_mask<32>(~uint32_t(see[r])));
+                        here[r] = t;
+                        mass[r] = es::reduce<float>(x, std::plus<>{});
+                        p[r >> 2].template select<32, 1>((r & 3) * 32) = es::convert<hf>(x);
+                    }
                 }
             };
             if ((see == 0xffffffffu).all()) soft(std::false_type{});
@@ -1417,8 +1464,18 @@ ESIMD_INLINE void tile(Run& run, const QSteps& q_step, uint32_t slm, const Cache
                 return es::convert<float>(es::simd<hf, 32>(p[r >> 2].template select<32, 1>((r & 3) * 32))) * by_key;
             };
             es::simd<float, 8> most;                           // each row twice in FP32, so that there is one division for all
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) most[r] = es::hmax<float>(row(r));
+            if constexpr ((OPT & kFold) != 0) {
+                es::simd<float, 128> a;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    es::simd<float, 32> v = row(r);
+                    a.template select<16, 1>(r * 16) = es::max<float>(es::simd<float, 16>(v.template select<16, 1>(0)), es::simd<float, 16>(v.template select<16, 1>(16)));
+                }
+                most = fold<true>(a);
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) most[r] = es::hmax<float>(row(r));
+            }
             const auto live = most > q8s8::kTiny;
             es::simd<float, 8> denom = most;
             denom.merge(1.0f, !live);
@@ -1497,7 +1554,7 @@ struct EsimdFa2Attn128Q8S8V2Kernel {
     static constexpr int HD = 128, BK = q8s8::kKeys, DT = HD / 16, BQ = 8, GRF = 128;
     static_assert((H_WG == 8 || H_WG == 16) && (ROW == 0 || ROW == 16));
 #ifndef B70_MUSE_2T_SWEEP
-    static_assert(OPT == 0, "OPT!=0 requires B70_MUSE_2T_SWEEP");
+    static_assert(OPT == 0 || OPT == q8s8v2::kFold, "OPT other than 0/kFold requires B70_MUSE_2T_SWEEP");
 #endif
     Fa2Q8Args a;
 
@@ -1597,11 +1654,26 @@ inline bool fa2_q8_s8_v2_enabled() noexcept {
     return on;
 }
 
-[[nodiscard]] inline bool try_launch_fa2_128_q8_s8(sycl::queue& q, const Fa2Q8Args& a, int head_dim, bool v2 = fa2_q8_s8_v2_enabled()) {
+// B70_MUSE_FA2_Q8_S8_V3=0: Wave 2T V2 (exact V1 bits).
+inline bool fa2_q8_s8_v3_enabled() noexcept {
+    static const bool on = [] {
+        const char* const v = std::getenv("B70_MUSE_FA2_Q8_S8_V3");
+        return !v || !*v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+[[nodiscard]] inline bool try_launch_fa2_128_q8_s8(sycl::queue& q, const Fa2Q8Args& a, int head_dim,
+                                                   bool v2 = fa2_q8_s8_v2_enabled(), bool v3 = fa2_q8_s8_v3_enabled()) {
     if (!q.is_in_order() || !fa2_128_q8_ok(a, head_dim)) return false;
     if (!v2) submit_fa2_128_q8_s8<8>(q, a);
-    else if (a.n_kv_heads == 2) submit_fa2_128_q8_s8_v2<8, 16>(q, a);   // groups of 16, all heads of a K/V head, are no faster
-    else submit_fa2_128_q8_s8_v2<8, 0>(q, a);
+    else if (!v3) {
+        if (a.n_kv_heads == 2) submit_fa2_128_q8_s8_v2<8, 16, 0>(q, a);   // groups of 16, all heads of a K/V head, are no faster
+        else submit_fa2_128_q8_s8_v2<8, 0, 0>(q, a);
+    } else {
+        if (a.n_kv_heads == 2) submit_fa2_128_q8_s8_v2<8, 16, q8s8v2::kFold>(q, a);
+        else submit_fa2_128_q8_s8_v2<8, 0, q8s8v2::kFold>(q, a);
+    }
     return true;
 }
 
