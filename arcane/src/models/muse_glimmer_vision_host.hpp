@@ -1,10 +1,11 @@
 #pragma once
-// Muse Glimmer 1.5 INT4 projector, CPU reference. Geometry and arithmetic
+// Muse Glimmer 1.5 projector (INT4, Q8_0 or BF16 mmproj), CPU reference. Geometry and arithmetic
 // follow llama.cpp 7d7f0287530b tools/mtmd and ggml/src/ggml-cpu/ops.cpp.
 // All tensor shapes below use GGML order (first dimension contiguous).
 #include "gguf.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -66,15 +68,45 @@ struct Cursor {
     }
 };
 
-// Wire types in the 20-key publisher header. The shared loader coalesces
+// Wire type of each key the encoder depends on, or -1 for general.* text
+// such as names, licences and tags, which publishers add freely. An unknown
+// clip.* key could change the graph, so refuse it. The shared loader coalesces
 // integer types and skips both float arrays, so also check the raw tags.
-inline uint32_t field_type(std::string_view key) {
+inline int field_type(std::string_view key) {
     if (key == "clip.has_vision_encoder" || key == "clip.use_gelu") return 7; // bool
     if (key == "clip.vision.image_mean" || key == "clip.vision.image_std") return 9; // array
     if (key == "clip.vision.attention.layer_norm_epsilon") return 6; // float32
-    if (key == "general.architecture" || key == "general.type" || key == "general.name" ||
-        key == "general.size_label" || key == "clip.vision.projector_type") return 8; // string
-    return 4; // uint32
+    if (key == "general.architecture" || key == "general.type" || key == "clip.vision.projector_type")
+        return 8; // string
+    for (std::string_view k : {"general.file_type", "general.quantization_version", "general.alignment",
+                               "clip.vision.projection_dim", "clip.vision.image_size", "clip.vision.patch_size",
+                               "clip.vision.embedding_length", "clip.vision.feed_forward_length",
+                               "clip.vision.block_count", "clip.vision.attention.head_count",
+                               "clip.vision.spatial_merge_size"})
+        if (key == k) return 4; // uint32
+    if (key.starts_with("clip.")) fail("projector: unsupported key " + std::string(key));
+    return -1;
+}
+
+// Visit every key/value pair, then step over the value with bounds checks.
+// The visitor gets its own cursor copy, placed at the first element.
+template<class Visit>
+inline void walk_metadata(Cursor& cur, uint64_t count, Visit visit) {
+    constexpr int widths[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
+    for (uint64_t i = 0; i < count; ++i) {
+        const auto key = cur.str();
+        const auto type = cur.read<uint32_t>();
+        const auto elem = type == 9 ? cur.read<uint32_t>() : type;
+        const auto n = type == 9 ? cur.read<uint64_t>() : 1;
+        visit(key, type, elem, n, cur);
+        if (elem == 8) {
+            for (uint64_t j = 0; j < n; ++j) cur.str();
+        } else {
+            if (elem >= std::size(widths) || !widths[elem] || n > cur.bytes.size() / widths[elem])
+                fail(key);
+            cur.skip(n * widths[elem]);
+        }
+    }
 }
 
 // GGML Q4_1 has two fp16 parameters followed by 16 packed bytes per 32
@@ -84,6 +116,38 @@ inline size_t row_bytes(uint32_t type, uint64_t width) {
     if (type != GGML_Q4_1) return ggml_row_bytes(type, width);
     if (width % 32) fail("Q4_1 row");
     return width / 32 * 20;
+}
+
+// The device GEMMs decode exactly these four formats. Everything else
+// (Q4_K_M files, F16, ...) stops here, with the tensor and its type named.
+constexpr bool supported_type(uint32_t t) {
+    return t == GGML_F32 || t == GGML_BF16 || t == GGML_Q8_0 || t == GGML_Q4_1;
+}
+inline std::string type_name(uint32_t t) {
+    return (t == GGML_Q4_1 ? "Q4_1" : ggml_type_name(t)) + (" (GGML type " + std::to_string(t) + ")");
+}
+[[noreturn]] inline void fail_type(const std::string& name, uint32_t got, std::initializer_list<uint32_t> want) {
+    std::string text = "tensor " + name + ": unsupported type " + type_name(got) + ", expected ";
+    const char* sep = "";
+    for (uint32_t t : want) { text += sep + type_name(t); sep = " or "; }
+    fail(text + ". Use the INT4, Q8_0 or BF16 mmproj of Muse Glimmer 1.5");
+}
+
+// Both loaders must refuse the same files: weak alignment, and tensors that
+// are misaligned, out of bounds or overlapping. Offsets count from start.
+template<class Tensors>
+inline void validate_layout(const Tensors& tensors, uint64_t align, uint64_t start, uint64_t file_size) {
+    if (align < 32 || !std::has_single_bit(align)) fail("general.alignment");
+    std::vector<std::pair<uint64_t,uint64_t>> ranges;
+    ranges.reserve(tensors.size());
+    for (const auto& [name,t] : tensors) {
+        if (start > file_size || t.offset % align || t.offset > file_size - start ||
+            t.nbytes > file_size - start - t.offset) fail(name);
+        ranges.emplace_back(t.offset, t.offset + t.nbytes);
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i)
+        if (ranges[i].first < ranges[i-1].second) fail("overlapping tensors");
 }
 } // namespace detail
 
@@ -100,28 +164,34 @@ struct MuseProjectorHeader {
     explicit MuseProjectorHeader(const std::string& path) : file(path) {
         using detail::fail;
         detail::Cursor cur{{file.data, file.size}};
-        if (cur.read<uint32_t>() != 0x46554747 || cur.read<uint32_t>() != 3 ||
-            cur.read<uint64_t>() != 810 || cur.read<uint64_t>() != 20) fail("projector header");
-        for (int i = 0; i < 20; ++i) {
-            std::string key(cur.str(128));
-            const auto type = cur.read<uint32_t>();
-            if (type != detail::field_type(key)) fail(key);
+        if (cur.read<uint32_t>() != 0x46554747 || cur.read<uint32_t>() != 3) fail("projector header");
+        const auto n_tensors = cur.read<uint64_t>(), n_keys = cur.read<uint64_t>();
+        std::unordered_set<std::string> seen;
+        detail::walk_metadata(cur, n_keys, [&](std::string_view name, uint32_t type, uint32_t elem,
+                                               uint64_t n, detail::Cursor at) {
+            const std::string key(name);
+            if (!seen.insert(key).second) fail("projector: duplicate key " + key);
+            const int want = detail::field_type(key);
+            if (want < 0) return; // descriptive only
+            if (type != uint32_t(want)) fail(key);
             switch (type) {
-                case 4: meta_i[key] = cur.read<uint32_t>(); break;
-                case 6: meta_f[key] = cur.read<float>(); break;
-                case 7: meta_i[key] = cur.read<uint8_t>(); break;
-                case 8: meta_s[key] = cur.str(128); break;
+                case 4: meta_i[key] = at.read<uint32_t>(); break;
+                case 6: meta_f[key] = at.read<float>(); break;
+                case 7: meta_i[key] = at.read<uint8_t>(); break;
+                case 8: meta_s[key] = at.str(128); break;
                 case 9:
-                    if (cur.read<uint32_t>() != 6 || cur.read<uint64_t>() != 3) fail(key);
-                    for (float& x : rgb[key]) x = cur.read<float>();
+                    if (elem != 6 || n != 3) fail(key);
+                    for (float& x : rgb[key]) x = at.read<float>();
                     break;
                 default: fail(key);
             }
-        }
-        for (int i = 0; i < 810; ++i) {
+        });
+        const auto al = meta_i.find("general.alignment");
+        const size_t align = al == meta_i.end() ? 32 : size_t(al->second);
+        for (uint64_t i = 0; i < n_tensors; ++i) {
             std::string key(cur.str(128));
             auto [it, inserted] = tensors.try_emplace(key);
-            if (!inserted) fail(key);
+            if (!inserted) fail("projector: duplicate tensor " + key);
             auto& t = it->second;
             t.name = key;
             t.n_dims = cur.read<uint32_t>();
@@ -131,6 +201,9 @@ struct MuseProjectorHeader {
                 if (!t.ne[d] || t.ne[d] > 8960) fail(key);
             }
             t.type = cur.read<uint32_t>();
+            if (!detail::supported_type(t.type))
+                detail::fail_type(key, t.type, {GGML_F32, GGML_BF16, GGML_Q8_0, GGML_Q4_1});
+            if ((t.type == GGML_Q8_0 || t.type == GGML_Q4_1) && t.ne[0] % 32) fail(key);
             t.offset = cur.read<uint64_t>();
             t.nbytes = detail::row_bytes(t.type, t.ne[0]);
             for (unsigned d = 1; d < t.n_dims; ++d) {
@@ -138,18 +211,12 @@ struct MuseProjectorHeader {
                 t.nbytes *= t.ne[d];
             }
         }
-        const size_t start = (file.size - cur.bytes.size() + 31) & ~size_t(31);
-        std::vector<std::pair<size_t,size_t>> ranges;
+        const size_t start = (file.size - cur.bytes.size() + align - 1) & ~(align - 1);
+        detail::validate_layout(tensors, align, start, file.size);
         for (auto& [name,t] : tensors) {
-            if (start > file.size || t.offset % 32 || t.offset > file.size - start ||
-                t.nbytes > file.size - start - t.offset) fail(name);
-            ranges.emplace_back(t.offset, t.offset + t.nbytes);
             t.file_ptr = &file;
             t.host_ptr = file.data + start + t.offset;
         }
-        std::sort(ranges.begin(), ranges.end());
-        for (size_t i = 1; i < ranges.size(); ++i)
-            if (ranges[i].first < ranges[i-1].second) fail("overlapping tensors");
     }
 };
 
@@ -165,11 +232,7 @@ inline MuseVisionConfig validate_header(const Header& gg, const std::unordered_m
     };
     check(gg.meta_s, "general.architecture", "clip");
     check(gg.meta_s, "general.type", "mmproj");
-    check(gg.meta_s, "general.name", "Muse Glimmer 1.5 30B vision projector (for INT4)");
-    check(gg.meta_s, "general.size_label", "1.9B");
     check(gg.meta_s, "clip.vision.projector_type", cfg.projector_type);
-    check(gg.meta_i, "general.file_type", 3);
-    check(gg.meta_i, "general.quantization_version", 2);
     check(gg.meta_i, "clip.has_vision_encoder", 1);
     check(gg.meta_i, "clip.use_gelu", 1);
     check(gg.meta_i, "clip.vision.projection_dim", cfg.projection_dim);
@@ -181,28 +244,31 @@ inline MuseVisionConfig validate_header(const Header& gg, const std::unordered_m
     check(gg.meta_i, "clip.vision.attention.head_count", cfg.head_count);
     check(gg.meta_i, "clip.vision.spatial_merge_size", cfg.merge);
     check(gg.meta_f, "clip.vision.attention.layer_norm_epsilon", cfg.layer_norm_epsilon);
-    if (gg.meta_i.size() != 12 || gg.meta_s.size() != 5 || gg.meta_f.size() != 1 || rgb.size() != 2)
-        fail("projector metadata");
     check(rgb, "clip.vision.image_mean", cfg.image_mean);
     check(rgb, "clip.vision.image_std", cfg.image_std);
 
-    auto tensor = [&](const std::string& name, uint32_t type, std::initializer_list<uint64_t> dims) {
+    std::unordered_set<std::string> known;
+    bool quantized = false;
+    auto tensor = [&](const std::string& name, std::initializer_list<uint32_t> types,
+                      std::initializer_list<uint64_t> dims) {
+        known.insert(name);
         auto it = gg.tensors.find(name);
-        if (it == gg.tensors.end()) fail(name);
+        if (it == gg.tensors.end()) fail("projector: missing tensor " + name);
         const auto& t = it->second;
-        if (t.name != name || t.n_dims != dims.size() || t.type != type || !std::equal(dims.begin(), dims.end(), t.ne))
-            fail(name);
-        size_t bytes = row_bytes(type, t.ne[0]);
+        if (std::find(types.begin(), types.end(), t.type) == types.end()) fail_type(name, t.type, types);
+        if (t.name != name || t.n_dims != dims.size() || !std::equal(dims.begin(), dims.end(), t.ne))
+            fail("shape of tensor " + name);
+        size_t bytes = row_bytes(t.type, t.ne[0]);
         for (unsigned i = 1; i < t.n_dims; ++i) bytes *= t.ne[i];
-        if (t.nbytes != bytes) fail(name);
+        if (t.nbytes != bytes) fail("size of tensor " + name);
+        quantized |= t.type == GGML_Q4_1 || t.type == GGML_Q8_0;
     };
-    if (gg.tensors.size() != 810) fail("tensor count");
-    tensor("v.patch_embd.weight", GGML_F32, {14,14,3,1536});
-    tensor("v.patch_embd.weight.1", GGML_F32, {14,14,3,1536});
-    tensor("v.position_embd.weight", GGML_F32, {1536,1024});
+    tensor("v.patch_embd.weight", {GGML_F32}, {14,14,3,1536});
+    tensor("v.patch_embd.weight.1", {GGML_F32}, {14,14,3,1536});
+    tensor("v.position_embd.weight", {GGML_F32}, {1536,1024});
     auto norm = [&](const std::string& name) {
-        tensor(name + ".weight", GGML_F32, {1536});
-        tensor(name + ".bias", GGML_F32, {1536});
+        tensor(name + ".weight", {GGML_F32}, {1536});
+        tensor(name + ".bias", {GGML_F32}, {1536});
     };
     norm("v.pre_ln");
     norm("v.post_ln");
@@ -210,45 +276,44 @@ inline MuseVisionConfig validate_header(const Header& gg, const std::unordered_m
         const auto prefix = "v.blk." + std::to_string(i) + ".";
         norm(prefix + "ln1");
         norm(prefix + "ln2");
-        auto linear = [&](const std::string& name, uint32_t type, uint64_t in, uint64_t out) {
-            tensor(prefix + name + ".weight", type, {in,out});
-            tensor(prefix + name + ".bias", GGML_F32, {out});
+        // Each projection may independently be Q8_0 or BF16. Q4_1 is only
+        // valid in the four roles where the INT4 file uses it.
+        auto linear = [&](const std::string& name, bool q4_1, uint64_t in, uint64_t out) {
+            if (q4_1) tensor(prefix + name + ".weight", {GGML_Q4_1, GGML_Q8_0, GGML_BF16}, {in,out});
+            else tensor(prefix + name + ".weight", {GGML_Q8_0, GGML_BF16}, {in,out});
+            tensor(prefix + name + ".bias", {GGML_F32}, {out});
         };
-        for (auto key : {"attn_q","attn_k","attn_out"}) linear(key, GGML_Q4_1, 1536, 1536);
-        linear("attn_v", GGML_Q8_0, 1536, 1536);
-        linear("ffn_up", GGML_Q4_1, 1536, 8960);
-        linear("ffn_down", GGML_Q8_0, 8960, 1536);
+        for (auto key : {"attn_q","attn_k","attn_out"}) linear(key, true, 1536, 1536);
+        linear("attn_v", false, 1536, 1536);
+        linear("ffn_up", true, 1536, 8960);
+        linear("ffn_down", false, 8960, 1536);
     }
-    tensor("mm.0.weight", GGML_BF16, {6144,4096});
-    tensor("mm.1.weight", GGML_BF16, {4096,4096});
-    tensor("mm.2.weight", GGML_BF16, {4096,6656});
+    tensor("mm.0.weight", {GGML_BF16, GGML_Q8_0}, {6144,4096});
+    tensor("mm.1.weight", {GGML_BF16, GGML_Q8_0}, {4096,4096});
+    tensor("mm.2.weight", {GGML_BF16, GGML_Q8_0}, {4096,6656});
+    // An extra tensor means a graph this encoder does not implement.
+    if (gg.tensors.size() != known.size())
+        for (const auto& [name, t] : gg.tensors)
+            if (!known.contains(name)) fail("projector: unexpected tensor " + name);
+
+    // The tensor types above decide admission. file_type is only the
+    // publisher's label: 3 = mostly Q4_1, 7 = mostly Q8_0, 32 = mostly BF16.
+    const auto ft = gg.meta_i.find("general.file_type");
+    if (ft == gg.meta_i.end() || (ft->second != 3 && ft->second != 7 && ft->second != 32)) fail("general.file_type");
+    if (quantized || gg.meta_i.contains("general.quantization_version"))
+        check(gg.meta_i, "general.quantization_version", 2);
     return cfg;
 }
 
 // Read a filtered subset of metadata skipped by GGUFFile, without
 // copying strings or stepping past the beginning of the tensor data.
 template<class Visit>
-inline uint64_t metadata(const GGUFFile& gg, Visit visit) {
+inline void metadata(const GGUFFile& gg, Visit visit) {
     if (gg.data_offset > gg.file.size) fail("header size");
     Cursor cur{{gg.file.data, size_t(gg.data_offset)}};
     cur.skip(16);
     const auto count = cur.read<uint64_t>();
-    constexpr int widths[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
-    for (uint64_t i = 0; i < count; ++i) {
-        const auto key = cur.str();
-        const auto type = cur.read<uint32_t>();
-        const auto elem = type == 9 ? cur.read<uint32_t>() : type;
-        const auto n = type == 9 ? cur.read<uint64_t>() : 1;
-        visit(key, type, elem, n, cur);
-        if (elem == 8) {
-            for (uint64_t j = 0; j < n; ++j) cur.str();
-        } else {
-            if (elem >= std::size(widths) || !widths[elem] || n > cur.bytes.size() / widths[elem])
-                fail(key);
-            cur.skip(n * widths[elem]);
-        }
-    }
-    return count;
+    walk_metadata(cur, count, visit);
 }
 } // namespace detail
 
@@ -258,14 +323,18 @@ inline MuseVisionConfig validate_mmproj(const MuseProjectorHeader& gg) {
 
 inline MuseVisionConfig validate_mmproj(const GGUFFile& gg) {
     std::unordered_map<std::string, std::array<float,3>> rgb;
-    const auto count = detail::metadata(gg, [&](std::string_view key, uint32_t type, uint32_t elem,
-                                                uint64_t n, detail::Cursor cur) {
-        if (type != detail::field_type(key)) detail::fail(key);
+    std::unordered_set<std::string> seen;
+    detail::metadata(gg, [&](std::string_view name, uint32_t type, uint32_t elem, uint64_t n, detail::Cursor cur) {
+        const std::string key(name);
+        if (!seen.insert(key).second) detail::fail("projector: duplicate key " + key);
+        const int want = detail::field_type(key);
+        if (want < 0) return;
+        if (type != uint32_t(want)) detail::fail(key);
         if (type != 9) return;
-        if (elem != 6 || n != 3 || rgb.contains(std::string(key))) detail::fail(key);
-        for (float& x : rgb[std::string(key)]) x = cur.read<float>();
+        if (elem != 6 || n != 3) detail::fail(key);
+        for (float& x : rgb[key]) x = cur.read<float>();
     });
-    if (count != 20) detail::fail("projector metadata count");
+    detail::validate_layout(gg.tensors, gg.alignment, gg.data_offset, gg.file.size);
     return detail::validate_header(gg, rgb);
 }
 

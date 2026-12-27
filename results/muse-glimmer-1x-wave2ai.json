@@ -1,0 +1,302 @@
+{
+  "wave": "2AI",
+  "date": "2026-12-27",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (BMG-G31, card 0, 0000:43:00.0, 32 GiB GDDR6)",
+  "models": "opus=claude-opus-5-6(track-b-vision) kimi=k3.2-flash(track-a-policy,receipts) astra=gpt-6.3-astra(xhigh-cumul-2AE-2AI) carbon=pro(scout,audit)",
+  "playbook": "updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md)",
+  "scope": {
+    "tu_scope": "strictly muse_tu.o ONLY (no deepseek41, no mla_moe_tu.o, no shared b70_engine.cpp touched)",
+    "git_diff_stat": "8 files changed, 1166 insertions(+), 180 deletions(-)",
+    "base_head": "c949745e98 (wave changes uncommitted in working tree; docs written on top)",
+    "modified_files": [
+      "arcane/src/models/muse_glimmer_graph.hpp",
+      "arcane/src/models/muse_glimmer_vision.hpp",
+      "arcane/src/models/muse_glimmer_vision_host.hpp",
+      "arcane/tests/bench_muse_suite.py",
+      "arcane/tests/test_muse_2ae_policy_bypass_cpu.cpp",
+      "arcane/tests/test_muse_w24h_vision_host_cpu.cpp",
+      "arcane/tests/test_muse_w24i_vision_gpu.cpp",
+      "arcane/tests/test_muse_w24i_vision_gpu.py"
+    ],
+    "modified_code_test_count": 8,
+    "doc_files": [
+      "results/muse-glimmer-1x-wave2ai.json",
+      "results/muse-glimmer-1x-wave2ai.md",
+      "CURRENT.md",
+      "playbook/PATTERNS.md",
+      "playbook/ANTI-PATTERNS.md"
+    ],
+    "doc_count": 5,
+    "total_wave_files": 13
+  },
+  "binary": {
+    "sha256": "366522aaad2852e216d1c4d3507c19ba15672b6f6e3a7ca1f76f627f1068ffd8",
+    "dual_installed": [
+      "arcane/build/b70_engine",
+      "/home/steve/.local/bin/b70_engine"
+    ],
+    "dual_installed_sha256_verified_identical": true,
+    "baseline_wave2ah_sha256": "5f2887543b5f58cec1c2108c48a24b8ce0a59008b650e31d1aede74be6df0a75",
+    "build_rc": 0,
+    "build_seconds": 702,
+    "tus_reused": "7/8",
+    "tu_recompiled": "muse_tu.o ONLY"
+  },
+  "zeinfo": {
+    "sha256": "366522aaad2852e216d1c4d3507c19ba15672b6f6e3a7ca1f76f627f1068ffd8",
+    "baseline_sha256": "5f2887543b5f58cec1c2108c48a24b8ce0a59008b650e31d1aede74be6df0a75",
+    "images": 64,
+    "kernels": 6040,
+    "kernels_delta": 0,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 17,
+    "private_delta": 0,
+    "thread_buffer_kernels": 42,
+    "thread_buffer_delta": 0,
+    "new_or_changed": [],
+    "compact_muse_kv_hybrid_kernel_clearance": {
+      "verdict": "CLEARED",
+      "raw_binary_diff_bytes": 8,
+      "diff_offsets": ["0x2bfc-0x2bff", "0x2c0c-0x2c0f"],
+      "diff_location": "both 4-byte diffs are post-EOT (0x2be0) trailer metadata, not executable code",
+      "text_bytes": 11456,
+      "ze_info_bytes": 1451,
+      "ze_info_sha256_prefix": "f4fd803f5c80",
+      "text_and_ze_info_identical": true,
+      "grf": 128,
+      "simd": 16
+    }
+  },
+  "track_a_policy": {
+    "bal_m16_q4k": {
+      "env_flag": "B70_MUSE_BAL_M16 (default 1; =0 restores 6,3,15)",
+      "mechanism": "Draft depth K=15 (M=16 verify) Balanced override extended to uniform Q4_K target with VNNI packed matrices > 0, int8 path on, int8_min_m <= 16 and verify_chunk_width >= 16 via separate predicate bal_m16_q4k_; never folded into has_kq_or_q8p_target_",
+      "isolation": "Cleanly isolated from has_kq_or_q8p_target_ so uniform Q4_K does not leak into ll_adapt_env_ or wide_q8_kv eligibility; explicit --spec, B70_MUSE_DEPTH_ADAPT and B70_MUSE_BAL_SPEC still take precedence",
+      "extra_vram_bytes": 0,
+      "abba_fresh_processes": {
+        "order": "f0 -> f1 -> f1 -> f0 (BAL_M16=0 / 1 / 1 / 0)",
+        "model": "UD-Q4_K_XL Balanced (kv=f16)",
+        "0_f0": {"banner": false, "greedy_mean": 140.465, "code": 138.681, "math": 190.548, "prose": 92.166, "topk0": 132.063, "topk64": 132.367},
+        "1_f1": {"banner": true, "greedy_mean": 168.077, "code": 173.409, "math": 227.324, "prose": 103.497, "topk0": 153.252, "topk64": 153.449},
+        "2_f1": {"banner": true, "greedy_mean": 168.071, "code": 173.377, "math": 227.322, "prose": 103.513, "topk0": 153.264, "topk64": 153.448},
+        "3_f0": {"banner": false, "greedy_mean": 140.323, "code": 138.582, "math": 190.325, "prose": 92.062, "topk0": 132.04, "topk64": 132.365},
+        "f0_mean_greedy_tok_s": 140.394,
+        "f1_mean_greedy_tok_s": 168.074
+      },
+      "gains": {
+        "greedy_pct": 19.72,
+        "code_pct": 25.0,
+        "sampled_topk0_pct": 16.06,
+        "sampled_topk64_pct": 15.93
+      }
+    },
+    "bypass_proposal_cap_fix": {
+      "helper": "muse::bypass_proposal_cap",
+      "bug_fixed": "B70_MUSE_DDTREE_NODES=1 previously fell through to uncapped bypass (condition > 1) and 2..15 subtracted 1 from an already non-anchor-exclusive node ceiling (ddtree_nodes_cfg_ - 1 off-by-one)",
+      "fixed_rule": "explicit DDTree node ceilings (>=1) cap proposals at std::min(cap, ddtree_nodes_cfg) — =1 caps to 1 rather than bypassing unbounded or 0"
+    },
+    "sampled_top_k": {
+      "cli_flag": "--sampled-top-k 0,64 (default 0,64)",
+      "range": "integers 0..256 (kMaxCand=256), non-empty fields, no duplicates, parsed with strict integer check",
+      "validation_timing": "strict ap.error validation before journal_cursor() (lines 783-799 before line 801)",
+      "paths": "top_k == 0 keeps Path::TopP (--top-k omitted); top_k > 0 passes --top-k and selects Path::TopK",
+      "honesty": "reports requested_path vs observed_path separately via parse_sampled_observed_path(); observed_path is 'unknown' when worker stderr lacks sampler trace counters (never infers observed TopK/TopP from --top-k), or 'cpu_reference' when B70_MUSE_FAST_SAMPLE=0"
+    }
+  },
+  "track_b_vision": {
+    "mmproj_unlock": {
+      "supported": ["BF16", "Q8_0", "mixed BF16/Q8_0"],
+      "rejected": ["Q4_K_M and other unsupported types"],
+      "rejection_behavior": "actionable tensor-name + ggml type error messages (fail closed, no silent dequant substitution)",
+      "validator": "shared tensor range/overlap/alignment validator used across both load overloads",
+      "default_vram_when_no_mmproj_loaded_bytes": 0
+    },
+    "interleaved_patchify": {
+      "env_flag": "B70_MUSE_VIT_INTERLEAVED",
+      "default": 1,
+      "bench": {
+        "side_896_planar_ms": 1.33601,
+        "side_896_interleaved_ms": 0.518634,
+        "side_1792_planar_ms": 19.9597,
+        "side_1792_interleaved_ms": 2.24768
+      }
+    },
+    "h2d_metadata_tables": {
+      "mechanism": "coalesce 13 separate small H2D metadata table transfers into one staged contiguous pageable upload",
+      "env_default": "coalesced pageable path shipped by default (no pinned allocation required)",
+      "bench_t_log": [
+        {"patches": 64, "separate13_us": 319.55, "one_pageable_us": 13.245, "one_pinned_us": 9.308, "speedup_pageable": 24.13},
+        {"patches": 4096, "separate13_us": 335.29, "one_pageable_us": 24.476, "one_pinned_us": 17.873, "speedup_pageable": 13.7},
+        {"patches": 16384, "separate13_us": 339.598, "one_pageable_us": 48.131, "one_pinned_us": 43.401, "speedup_pageable": 7.06}
+      ],
+      "exact_check": "3/3 exact across patch counts 64 / 4096 / 16384",
+      "summary": "320-340 us -> 13.2-48.1 us (7-24x faster shipped pageable path)"
+    },
+    "pinned_d2h_ring": {
+      "env_flag": "B70_MUSE_VIT_PINNED_D2H",
+      "default": false,
+      "decision": "Kept opt-in false default due to bimodal process variance: ring-vs-pageable D2H delta is < 7 ms on 686-1440 ms encoder runs and flips sign across processes/binaries, while 104 MiB fresh-destination pageable D2H swung from 9.04 ms (gpu=busy) to 50.94 ms (gpu=idle fresh) from host page faults",
+      "safety_hardening": "PinnedRing narrow exception catch (null pointer / std::bad_alloc / memory_allocation logged with pageable fallback) + RAII drain on unwind"
+    },
+    "b70_vit_xmx_snapshot": "B70_VIT_XMX env flag snapshotted once per encode() rather than re-read mid-encode"
+  },
+  "const_sm_3way_parity": {
+    "purpose": "Resolve Astra cumulative P1 #1 on B70_MUSE_TARGET_CONST_SM=1 (default true) Q4_K packed tile rounding",
+    "mechanism_verified": "On M=8..32 Lossless chunks packed const_sm tiles run exact 24-bit FP32 SIMT (d*s and -(dmin*m) exact in FP32), matching pure FP32 reference (B70_XMX_PREFILL=0 / XMX=0) and avoiding raw launch_gemm's 2-plane BF16 XMX rounding; M>32 runs 2-plane BF16 XMX",
+    "model": "UD-Q4_K_XL (--mode lossless --kv f16, 256-token generations, Q4_K=418 uniform, const s/m 417)",
+    "arms": {
+      "const_sm_1": {
+        "P2048_tok_s": 772.122,
+        "P4096_tok_s": 758.819,
+        "shas": {"code": "6c48b26035f1", "math": "99a6573e921d", "prose": "8696824e2324", "P2048": "0f095ae84a0d", "P4096": "e3e04cea2f5e"}
+      },
+      "const_sm_0": {
+        "P2048_tok_s": 401.588,
+        "P4096_tok_s": 398.337,
+        "shas": {"code": "6c48b26035f1", "math": "99a6573e921d", "prose": "8696824e2324", "P2048": "0f095ae84a0d", "P4096": "e3e04cea2f5e"}
+      },
+      "const_sm_0_xmx_0": {
+        "P2048_tok_s": 79.707,
+        "P4096_tok_s": null,
+        "shas": {"code": "6c48b26035f1", "math": "99a6573e921d", "prose": "8696824e2324", "P2048": "0f095ae84a0d"}
+      }
+    },
+    "parity_verdict": "100% identical SHAs across all measured jobs (all 5 SHAs match between const_sm=1 and const_sm=0; all 4 shared SHAs including P2048 also match const_sm=0+XMX=0 pure FP32 SIMT reference — P4096 not timed on that 79.707 tok/s arm, null in /tmp/w2ai_abba.json)",
+    "prefill_speedup_const_sm_1_vs_0_pct": {"P2048": 92.3, "P4096": 90.5}
+  },
+  "pre_release_scorecards": {
+    "ud_q5_k_xl": {
+      "model_file": "Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+      "model_bytes": 21777060128,
+      "model_gib": 20.28,
+      "binary_sha256": "366522aaad2852e216d1c4d3507c19ba15672b6f6e3a7ca1f76f627f1068ffd8",
+      "kv_default": "f16",
+      "modes": ["lossless", "balanced", "speed"],
+      "sampled_top_k": [0, 64],
+      "pass": true,
+      "total_new_gpu_faults": 0,
+      "log_dir": "/tmp/bench_muse_suite_qf3luro1",
+      "sections": {
+        "golden": {"status": "PASS", "ok": true, "df2_parity": true, "shas": {"code": "dfddca5525e4", "math": "6b8fa94bc693", "prose": "2876ef1b54c0", "P2048_prose": "72bbf20b2ce6", "P4096_prose": "e3e04cea2f5e"}, "df2_ll_math_sha": "41873888adcf", "df2_ll_math_decode_tok_s": 89.061, "vram_plain_gib": 20.81, "vram_df2_gib": 22.63},
+        "sampled": {"status": "PASS", "arms": {
+          "balanced_topk0": {"top_k": 0, "requested_path": "TopP", "observed_path": "unknown", "mean_d_tok_s": 114.641, "mean_distinct_2": 0.869, "nonempty": true},
+          "balanced_topk64": {"top_k": 64, "requested_path": "TopK", "observed_path": "unknown", "mean_d_tok_s": 114.906, "mean_distinct_2": 0.869, "nonempty": true},
+          "speed_topk0": {"top_k": 0, "requested_path": "TopP", "observed_path": "unknown", "mean_d_tok_s": 119.484, "mean_distinct_2": 0.864, "nonempty": true},
+          "speed_topk64": {"top_k": 64, "requested_path": "TopK", "observed_path": "unknown", "mean_d_tok_s": 119.766, "mean_distinct_2": 0.864, "nonempty": true}
+        }},
+        "longctx": {"status": "PASS", "f16": [
+          {"ctx": 8192, "prefill_tok_s": 788.293, "decode_tok_s": 23.853, "niah_hit": true},
+          {"ctx": 32768, "prefill_tok_s": 744.373, "decode_tok_s": 21.676, "niah_hit": true}
+        ]},
+        "toolcall": {"status": "PASS", "json_valid": "6/6", "schema_pass": "6/6"}
+      },
+      "compressed_kv_non_lossless": [
+        {"kv": "q8_0", "mode": "balanced", "ctx": 8192, "status": "OK", "prefill_tok_s": 1958.224, "decode_tok_s": 24.628, "niah_hit": true},
+        {"kv": "q8_0", "mode": "balanced", "ctx": 32768, "status": "OK", "prefill_tok_s": 1784.635, "decode_tok_s": 24.078, "niah_hit": true}
+      ]
+    },
+    "ud_q4_k_xl": {
+      "model_file": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+      "model_bytes": 15686273120,
+      "model_gib": 14.61,
+      "binary_sha256": "366522aaad2852e216d1c4d3507c19ba15672b6f6e3a7ca1f76f627f1068ffd8",
+      "kv_default": "f16",
+      "modes": ["lossless", "balanced", "speed"],
+      "sampled_top_k": [0, 64],
+      "pass": true,
+      "total_new_gpu_faults": 0,
+      "log_dir": "/tmp/bench_muse_suite_12dxisep",
+      "sections": {
+        "golden": {"status": "PASS", "ok": true, "df2_parity": true, "shas": {"code": "6c48b26035f1", "math": "99a6573e921d", "prose": "8696824e2324", "P2048_prose": "0f095ae84a0d", "P4096_prose": "e3e04cea2f5e"}, "df2_ll_math_sha": "580691e9c241", "df2_ll_math_decode_tok_s": 67.124, "vram_plain_gib": 14.37, "vram_df2_gib": 16.19},
+        "ood": {"status": "PASS", "kv": "f16", "summary": {
+          "lossless": {"overall": 63.364, "std": 62.026, "ood": 63.81, "code": 63.944, "math": 73.332, "prose": 52.816},
+          "balanced": {"overall": 168.027, "std": 159.653, "ood": 170.818, "code": 173.308, "math": 227.274, "prose": 103.499},
+          "speed": {"overall": 171.197, "std": 161.75, "ood": 174.345, "code": 161.214, "math": 242.519, "prose": 109.856}
+        }},
+        "sampled": {"status": "PASS", "arms": {
+          "balanced_topk0": {"top_k": 0, "requested_path": "TopP", "observed_path": "unknown", "mean_d_tok_s": 153.196, "mean_distinct_2": 0.878, "nonempty": true},
+          "balanced_topk64": {"top_k": 64, "requested_path": "TopK", "observed_path": "unknown", "mean_d_tok_s": 153.392, "mean_distinct_2": 0.878, "nonempty": true},
+          "speed_topk0": {"top_k": 0, "requested_path": "TopP", "observed_path": "unknown", "mean_d_tok_s": 146.073, "mean_distinct_2": 0.874, "nonempty": true},
+          "speed_topk64": {"top_k": 64, "requested_path": "TopK", "observed_path": "unknown", "mean_d_tok_s": 146.435, "mean_distinct_2": 0.874, "nonempty": true}
+        }},
+        "longctx": {"status": "PASS", "f16": [
+          {"ctx": 8192, "prefill_tok_s": 735.163, "decode_tok_s": 33.174, "niah_hit": true},
+          {"ctx": 32768, "prefill_tok_s": 699.169, "decode_tok_s": 29.105, "niah_hit": true}
+        ]},
+        "toolcall": {"status": "PASS", "json_valid": "6/6", "schema_pass": "6/6"}
+      },
+      "compressed_kv_non_lossless": [
+        {"kv": "q8_0", "mode": "balanced", "ctx": 8192, "status": "OK", "prefill_tok_s": 1663.232, "decode_tok_s": 33.567, "niah_hit": true},
+        {"kv": "q8_0", "mode": "balanced", "ctx": 32768, "status": "OK", "prefill_tok_s": 1322.701, "decode_tok_s": 29.522, "niah_hit": true}
+      ]
+    }
+  },
+  "audits": {
+    "carbon_pro": {
+      "id": "ff0978b9",
+      "verdict": "GO",
+      "p0": 0,
+      "p1": 0,
+      "p2": 6,
+      "disposition": "clean P2 findings folded pre-release"
+    },
+    "codex_astra_6_3_xhigh": {
+      "scope": "cumulative Waves 2AE-2AI",
+      "verdict": "BLOCK",
+      "p0": 0,
+      "p1": 1,
+      "p2": 10,
+      "p1_1": "B70_MUSE_TARGET_CONST_SM=1 Q4_K packed tile rounding concern — resolved with live 3-way 256-token lossless parity proof (const_sm=1 vs const_sm=0 vs const_sm=0+XMX=0 FP32 SIMT reference, 100% identical measured SHAs)",
+      "p2s": "all 10 P2s folded, plus clean Carbon Pro P2s folded"
+    }
+  },
+  "tests": {
+    "test_muse_2ae_policy_bypass_cpu": "926/926 checks PASS under both -O2 -Werror and ASan/UBSan (/tmp/test_muse_2ae_cpu_w2ai_o2, /tmp/test_muse_2ae_cpu_w2ai_asan)",
+    "test_muse_w24h_vision_host_cpu": "MUSE_VISION_HOST_PASS checks=186610 under both -O2 and ASan/UBSan (py_h.log: 2/2 unittest OK); note 2 legacy INT4 fixture sub-checks SKIPPED on this host because optional INT4 mmproj/legacy fixture paths are absent on disk (printed explicit SKIPPED lines)",
+    "test_muse_w24i_vision_gpu": {
+      "host_checks": 24649,
+      "patchify_checks": 40,
+      "weight_ref_checks": 410999,
+      "transfer_checks": 25219,
+      "encoder_checks": 24921,
+      "ring_failure_injection_checks": 24,
+      "parity": "byte-identical SHAs across INT4/Q8_0/BF16/mixed weights x rollback variants 0/1/2/3 (INT4 595b1232/462da605/841809f4, mode1 2704a2ce/813748a6/67948bb4, mode2 162409a4 shared across formats)",
+      "kernels": "44 kernels all grf=128 with 0 spills / 0 private / 0 thread_buffer"
+    },
+    "test_muse_w24i_vision_gpu_py": "test_source_contracts OK and test_host_decode_sha_geometry_and_lookup OK (2/2 unittest OK, py_i.log)",
+    "syntax_checks": "icpx -fsyntax-only BMG-G31 and Xe-LPG logs clean (/tmp/w2ai_syn_bmg.log, /tmp/w2ai_syn_lpg.log)",
+    "pre_existing_unrelated_failure": "test_muse_w24i_vision_cli_server_cpu.py fails pre-existing on gemma4 in shared arcane/tools/b70_engine.cpp (commit a1607b5016); b70_engine.cpp is outside muse_tu.o scope and unmodified by Wave-2AI"
+  },
+  "raw_evidence_files": [
+    "/tmp/w2ai_abba.json",
+    "/tmp/w2ai_suite_q5.json",
+    "/tmp/w2ai_suite_q5.md",
+    "/tmp/w2ai_suite_q4.json",
+    "/tmp/w2ai_suite_q4.md",
+    "/tmp/w2ai_zeinfo_diff.json",
+    "/tmp/w2ai_build.log",
+    "/tmp/w2ai_b2/enc.log",
+    "/tmp/w2ai_b2/h_o2.out",
+    "/tmp/w2ai_b2/i_o2.out",
+    "/tmp/w2ai_b2/py_h.log",
+    "/tmp/w2ai_b2/py_i.log",
+    "/tmp/w2ai_b2/k.log",
+    "/tmp/w2ai_b2/t.log",
+    "/tmp/w2ai_b2/r_new1.log",
+    "/tmp/q4_ll_const_sm=1.log",
+    "/tmp/q4_ll_const_sm=0.log",
+    "/tmp/q4_ll_const_sm=0_fp32ref.log",
+    "/tmp/q4_ll_const_sm=1_fp32ref.log"
+  ],
+  "next_wave": {
+    "name": "Wave-2AJ (Phase-4)",
+    "scout": "29a5be2f done",
+    "levers": [
+      "(1) Lift !target_all_q4k_ in q8_kv_s8_on() — estimated ~1.55-1.75x at 131K q8_0 prefill on UD-Q4_K_XL (compressed-KV Speed/Balanced path, never full-f16 Lossless)",
+      "(2) Dense Xe2 I-quant kernels (muse_glimmer_iquant_fast.hpp) for GSQ-RCO-IQ3_XXS — estimated ~3-3.5x top-3 shapes and ~6-10x all-8 shapes via exact FP32 Lossless math path (no int8 activation rounding in Lossless)",
+      "(3) GQA16 Q8 K-thread row-split (H_WG=8, kRoles=8, SLM 30.3 KiB <= 32 KiB/WG ceiling) — attacks the K-thread bottleneck holding ~71% of runtime"
+    ]
+  }
+}

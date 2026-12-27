@@ -1,12 +1,14 @@
-// Muse Glimmer Wave-2AE Track B pure-CPU gate: StepKCalib + WindowBypassPolicy + env parsers.
-// Pure host C++20. Only project header: ../src/models/muse_glimmer_dflash_host.hpp.
+// Muse Glimmer Wave-2AE Track B pure-CPU gate: StepKCalib + WindowBypassPolicy + env parsers,
+// plus Wave-2AI Track A bal_m16_q4k eligibility / policy override / rollback predicates.
+// Pure host C++20. Project headers: muse_glimmer_dflash_host.hpp, muse_glimmer_graph.hpp (B70_SHARED_HOST_ONLY).
 // Build & run (from repo root):
-//   g++ -O2 -std=c++20 -Wall -Wextra -DB70_SHARED_HOST_ONLY -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders arcane/tests/test_muse_2ae_policy_bypass_cpu.cpp -o /tmp/test_muse_2ae_cpu
+//   g++ -O2 -std=c++20 -Wall -Wextra -DB70_SHARED_HOST_ONLY -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas arcane/tests/test_muse_2ae_policy_bypass_cpu.cpp -o /tmp/test_muse_2ae_cpu
 //   timeout 60 /tmp/test_muse_2ae_cpu
 #ifndef B70_SHARED_HOST_ONLY
 #define B70_SHARED_HOST_ONLY 1
 #endif
 #include "../src/models/muse_glimmer_dflash_host.hpp"
+#include "../src/models/muse_glimmer_graph.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -677,6 +679,143 @@ void test_bypass_max_probe_and_micro_timing() {
     check(hits == kIters, "all 1000 timed probes hit");
     check(us < 50.0, "average probe time < 50 us");
 }
+
+bool same_policy(const df2::SpecPolicy& a, const df2::SpecPolicy& b) {
+    return a.start == b.start && a.lo == b.lo && a.hi == b.hi && a.adaptive == b.adaptive;
+}
+
+// Mirrors apply_spec_policy()'s resolve -> bal_m16 override order on host-only inputs.
+df2::SpecPolicy sim_bal_m16_policy(int mode, bool spec_explicit, int spec_k, bool has_assistant,
+                                   const char* adapt_env, const char* bal_spec_env,
+                                   bool bal_m16_env, bool has_kq, bool bal_m16_q4k,
+                                   bool xmx = true, bool int8_path = true) {
+    auto policy = df2::resolve_spec_policy(mode, has_assistant, spec_explicit, spec_k, adapt_env, bal_spec_env,
+                                           true, xmx, "");
+    if (b70::muse::bal_m16_override_eligible(bal_m16_env, has_kq, bal_m16_q4k,
+                                             static_cast<b70::QualityMode>(mode), xmx, int8_path,
+                                             spec_k, spec_explicit, adapt_env, bal_spec_env)) {
+        policy = {15, 15, 15, false};
+    }
+    return policy;
+}
+
+void test_bal_m16_q4k_policy() {
+    using b70::muse::bal_m16_q4k_eligible;
+    using b70::muse::bal_m16_override_eligible;
+    using b70::muse::bal_m16_reapply_needed;
+    constexpr int kLossless = int(b70::QualityMode::Lossless);
+    constexpr int kBalanced = int(b70::QualityMode::Balanced);
+
+    // 1. Exact Q4_K quant/kernel predicate truth table (incl. int8_min_m 16 vs 17 and verify_chunk_width 8/16/32 boundaries).
+    for (bool uq : {false, true})
+        for (size_t vnni : {size_t(0), size_t(1), size_t(417)})
+            for (bool ion : {false, true})
+                for (int min_m : {2, 15, 16, 17, 32})
+                    for (int vw : {8, 16, 32}) {
+                        const bool want = uq && vnni > 0 && ion && min_m <= 16 && vw >= 16;
+                        check(bal_m16_q4k_eligible(uq, vnni, ion, min_m, vw) == want,
+                              "bal_m16_q4k_eligible truth table (incl. verify_chunk_width)");
+                    }
+    for (int vw : {8, 16, 32}) {
+        check(bal_m16_q4k_eligible(true, 417, true, 16, vw) == (vw >= 16),
+              "bal_m16_q4k_eligible explicit verify_chunk_width {8,16,32} at M=16 gate");
+    }
+
+    // 2. Post-load re-invocation trigger and has_kq non-pollution.
+    for (int mask = 0; mask < 16; ++mask) {
+        const bool p = (mask & 1) != 0, op = (mask & 2) != 0;
+        const bool q = (mask & 4) != 0, oq = (mask & 8) != 0;
+        check(bal_m16_reapply_needed(p, op, q, oq) == (p != op || q != oq),
+              "bal_m16_reapply_needed truth table");
+    }
+    {
+        // Uniform Q4_K, no KQ/Q8P matrices: packed_m16 stays false, q4k_m16 flips false -> true.
+        bool has_kq = false, bal_q4k = false;
+        const bool packed_m16 = false;
+        const bool q4k_now = bal_m16_q4k_eligible(true, 417, true, 16, 16);
+        const bool reapply = bal_m16_reapply_needed(packed_m16, has_kq, q4k_now, bal_q4k);
+        check(reapply, "uniform Q4_K post-load triggers apply_spec_policy re-invocation");
+        if (reapply) { has_kq = packed_m16; bal_q4k = q4k_now; }
+        check(bal_q4k && !has_kq, "bal_m16_q4k update leaves has_kq_or_q8p_target_ false (not polluted)");
+        check(!bal_m16_reapply_needed(packed_m16, has_kq, q4k_now, bal_q4k),
+              "second identical post-load pass does not re-invoke apply_spec_policy");
+        check(!bal_m16_q4k_eligible(true, 417, true, 16, 8),
+              "narrow verify chunk width (8) disables bal_m16_q4k even on uniform Q4_K int8");
+    }
+
+    // 3. Override eligibility: separate KQ / Q4K paths, rollback env, mode/gear/explicit-spec guards.
+    check(bal_m16_override_eligible(true, true, false, b70::QualityMode::Balanced, true, true, 3, false, "", ""),
+          "existing KQ bal_m16 override still engages");
+    check(bal_m16_override_eligible(true, false, true, b70::QualityMode::Balanced, true, true, 3, false, "", ""),
+          "new bal_m16_q4k override engages without has_kq");
+    check(!bal_m16_override_eligible(true, false, false, b70::QualityMode::Balanced, true, true, 3, false, "", ""),
+          "neither target flag: no override");
+    for (bool hkq : {false, true})
+        for (bool bq : {false, true}) {
+            check(!bal_m16_override_eligible(false, hkq, bq, b70::QualityMode::Balanced, true, true, 3, false, "", ""),
+                  "B70_MUSE_BAL_M16=0 disables override cleanly for all target combos");
+            check(!bal_m16_override_eligible(true, hkq, bq, b70::QualityMode::Lossless, true, true, 3, false, "", ""),
+                  "Lossless never engages bal_m16 override");
+            check(!bal_m16_override_eligible(true, hkq, bq, b70::QualityMode::Speed, true, true, 3, false, "", ""),
+                  "Speed never engages bal_m16 override");
+            check(!bal_m16_override_eligible(true, hkq, bq, b70::QualityMode::Balanced, true, true, 7, true, "", ""),
+                  "explicit --spec never engages bal_m16 override");
+        }
+    check(!bal_m16_override_eligible(true, false, true, b70::QualityMode::Balanced, false, true, 3, false, "", ""),
+          "xmx off disables override");
+    check(!bal_m16_override_eligible(true, false, true, b70::QualityMode::Balanced, true, false, 3, false, "", ""),
+          "int8 path off disables override");
+    check(!bal_m16_override_eligible(true, false, true, b70::QualityMode::Balanced, true, true, 0, false, "", ""),
+          "spec_k == 0 (target-only) disables override");
+    check(!bal_m16_override_eligible(true, false, true, b70::QualityMode::Balanced, true, true, 3, false, "2,8", ""),
+          "B70_MUSE_DEPTH_ADAPT disables override");
+    check(!bal_m16_override_eligible(true, false, true, b70::QualityMode::Balanced, true, true, 3, false, "", "5"),
+          "B70_MUSE_BAL_SPEC disables override");
+    check(bal_m16_override_eligible(true, false, true, b70::QualityMode::Balanced, true, true, 3, false, nullptr, nullptr),
+          "null env strings treated as unset");
+
+    // 4. Full policy outcomes against unchanged resolve_spec_policy baseline.
+    const df2::SpecPolicy bal_base = df2::resolve_spec_policy(kBalanced, true, false, 3, "", "", true, true, "");
+    check(same_policy(bal_base, {6, 3, 15, true}), "Balanced resolver baseline stays 6,3,15");
+    check(same_policy(sim_bal_m16_policy(kBalanced, false, 3, true, "", "", true, false, true), {15, 15, 15, false}),
+          "Balanced uniform Q4_K gets fixed K=15 with override on");
+    check(same_policy(sim_bal_m16_policy(kBalanced, false, 3, true, "", "", false, false, true), bal_base),
+          "B70_MUSE_BAL_M16=0 restores exact Balanced 6,3,15 baseline on Q4_K");
+    check(same_policy(sim_bal_m16_policy(kBalanced, true, 9, true, "", "", true, false, true), {9, 9, 9, false}),
+          "explicit --spec 9 on Q4_K unchanged by bal_m16_q4k");
+    check(same_policy(sim_bal_m16_policy(kLossless, false, 3, true, "", "", true, false, true), {3, 3, 3, false}),
+          "Lossless fixed K on Q4_K unchanged by bal_m16_q4k");
+    check(same_policy(sim_bal_m16_policy(kLossless, false, 3, true, "", "", true, false, true),
+                      sim_bal_m16_policy(kLossless, false, 3, true, "", "", true, false, false)),
+          "Lossless policy bit-identical with bal_m16_q4k true vs false");
+    check(same_policy(sim_bal_m16_policy(kBalanced, false, 3, true, "", "4,2,8", true, false, true), {4, 2, 8, true}),
+          "B70_MUSE_BAL_SPEC keeps its policy on Q4_K");
+    check(same_policy(sim_bal_m16_policy(kBalanced, false, 3, true, "2,7", "", true, false, true), {3, 2, 7, true}),
+          "B70_MUSE_DEPTH_ADAPT keeps its policy on Q4_K");
+    check(same_policy(sim_bal_m16_policy(kBalanced, false, 0, false, "", "", true, false, true), {}),
+          "no assistant (spec_k == 0) keeps empty policy on Q4_K");
+}
+
+void test_bypass_proposal_cap() {
+    using b70::muse::bypass_proposal_cap;
+    for (int cfg : {0, 1, 2, 15, 31})
+        for (bool active : {false, true})
+            for (bool expl : {false, true})
+                for (int cap : {0, 1, 2, 5, 15, 16, 31, 64}) {
+                    const int want = (active && expl && cfg >= 1) ? std::min(cap, cfg) : cap;
+                    check(bypass_proposal_cap(cap, active, expl, cfg) == want,
+                          "bypass_proposal_cap truth table");
+                }
+    // Regression cases: cfg=1 previously bypassed the cap; cfg=2..15 previously subtracted 1 unnecessarily.
+    check(bypass_proposal_cap(15, true, true, 1) == 1, "DDTree nodes=1 caps bypass to 1 (no bypass of cap)");
+    check(bypass_proposal_cap(15, true, true, 2) == 2, "DDTree nodes=2 caps bypass to 2 (no -1 anchor double-count)");
+    check(bypass_proposal_cap(15, true, true, 15) == 15, "DDTree nodes=15 caps bypass to 15 (no -1)");
+    check(bypass_proposal_cap(15, true, true, 31) == 15, "cap smaller than DDTree node ceiling stays cap");
+    check(bypass_proposal_cap(15, true, true, 0) == 15, "cfg=0 never caps even if explicit flag set");
+    check(bypass_proposal_cap(15, true, false, 4) == 15, "non-explicit DDTree config never caps bypass");
+    check(bypass_proposal_cap(15, false, true, 4) == 15, "inactive DDTree never caps bypass");
+    check(bypass_proposal_cap(0, true, true, 4) == 0, "cap=0 stays 0");
+}
 } // namespace
 
 int main() {
@@ -692,6 +831,8 @@ int main() {
     test_bypass_boilerplate_and_out_of_vocab();
     test_bypass_reset_and_sliding();
     test_bypass_max_probe_and_micro_timing();
+    test_bal_m16_q4k_policy();
+    test_bypass_proposal_cap();
 
     if (failures) {
         std::printf("test_muse_2ae_policy_bypass_cpu: %d/%d FAILED\n", failures, checks);

@@ -88,6 +88,37 @@ inline int muse_verify_chunk_cap(int chunk, int vmax = df2::max_rows) noexcept {
     return (chunk < cap) ? chunk : cap;
 }
 
+// Wave-2AI Track A: pure host predicates for the Balanced K=15 (M=16 verify) draft-depth override.
+// bal_m16_q4k stays separate from has_kq_or_q8p_target_ so uniform Q4_K never leaks into
+// ll_adapt_env_ or wide_q8_kv eligibility.
+// verify_chunk_width >= 16 matches the width predicate of use_dpas_verify(16): muse_verify_chunk_cap(16, vmax) == 16
+// requires muse_verify_chunk_width() >= 16 (and vmax >= 16), so M=16 verify is not split into narrow chunks.
+inline bool bal_m16_q4k_eligible(bool uniform_q4k, size_t vnni_matrices, bool int8_on, int int8_min_m,
+                                 int verify_chunk_width) noexcept {
+    return uniform_q4k && vnni_matrices > 0 && int8_on && int8_min_m <= 16 && verify_chunk_width >= 16;
+}
+
+// Bypass proposal ceiling: explicit DDTree node ceilings exclude the anchor already, so cap at ddtree_nodes_cfg
+// (never ddtree_nodes_cfg - 1, and =1 caps to 1 rather than bypassing).
+inline int bypass_proposal_cap(int cap, bool ddtree_active, bool ddtree_nodes_explicit, int ddtree_nodes_cfg) noexcept {
+    return (ddtree_active && ddtree_nodes_explicit && ddtree_nodes_cfg >= 1) ? std::min(cap, ddtree_nodes_cfg) : cap;
+}
+
+inline bool bal_m16_reapply_needed(bool packed_m16, bool old_packed_m16,
+                                   bool q4k_m16, bool old_q4k_m16) noexcept {
+    return packed_m16 != old_packed_m16 || q4k_m16 != old_q4k_m16;
+}
+
+inline bool bal_m16_override_eligible(bool bal_m16_env, bool has_kq_or_q8p_target, bool bal_m16_q4k,
+                                      QualityMode mode, bool quality_xmx, bool int8_path_on,
+                                      int spec_k, bool spec_explicit,
+                                      const char* adapt_env, const char* bal_spec_env) noexcept {
+    const bool custom_env = (adapt_env && *adapt_env) || (bal_spec_env && *bal_spec_env);
+    return bal_m16_env && (has_kq_or_q8p_target || bal_m16_q4k) &&
+           mode == QualityMode::Balanced && quality_xmx && int8_path_on &&
+           spec_k != 0 && !spec_explicit && !custom_env;
+}
+
 struct Quality {
     const bool q8_kv;
     QualityMode mode;
@@ -173,9 +204,10 @@ inline constexpr bool muse_matrix_type_ok(uint32_t t) noexcept {
 // token_embd is only ever read by launch_embed_lookup.
 inline constexpr bool muse_embed_type_ok(uint32_t t) noexcept { return is_embed_lookup_supported(t); }
 
-// The packer that gives the tiles of these Q4_K rows, or null: they stay raw. const_sm (B70_MUSE_TARGET_CONST_SM) also takes blocks
-// with one scale and one minimum code other than scale code 1. Their d is exact in FP32, but prompt chunks then run the tiles'
-// XMX / SIMT schedule and not that of launch_gemm on raw rows, which rounds in another order.
+// The packer that gives the tiles of these Q4_K rows, or null: they stay raw. const_sm (B70_MUSE_TARGET_CONST_SM, default true)
+// also takes blocks with one scale and one minimum code other than scale code 1. Their d*s and -(dmin*m) products are exact in
+// FP32. On M<=32 Lossless chunks the packed tiles run exact 24-bit FP32 SIMT, matching pure FP32 ref (B70_XMX_PREFILL=0) and
+// avoiding raw launch_gemm's 2-plane BF16 XMX rounding; M>32 runs 2-plane BF16 XMX. B70_MUSE_TARGET_CONST_SM=0 keeps raw rows.
 using Q4kPack = bool (*)(const uint8_t*, int, int, uint8_t*);
 inline Q4kPack target_q4k_pack(const uint8_t* raw, int n, int k, bool const_sm) {
     if (q4k_muse_vnni::uniform_rows(raw, n, k)) return q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni;
@@ -701,7 +733,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     size_t kq_q5k_ = 0, kq_q6k_ = 0;
     // Wave-2N, B70_MUSE_BAL_M16 = 1 (default) | 0: a target with Q5_K, Q6_K or Q8_0 projections drafts 15 deep in Balanced, as in Speed: on
     // UD-Q5_K_XL a step of 16 rows takes 47.4 ms and one of 8 rows 46.7. 0, --spec, B70_MUSE_DEPTH_ADAPT and B70_MUSE_BAL_SPEC keep theirs.
-    const bool bal_m16_env_ = env_flag("B70_MUSE_BAL_M16", true);
+    const bool bal_m16_env_ = env_flag("B70_MUSE_BAL_M16", true);   // Wave-2AI: also gates uniform Q4_K bal_m16_q4k_
     // Wave-2S, opt-in B70_MUSE_LL_ADAPT = 1 (default 0): 0-ULP Lossless adaptive depth 3..7 with DDTree on a kq/q8p target.
     [[maybe_unused]] const bool ll_adapt_env_ = env_flag("B70_MUSE_LL_ADAPT", false);
     // Wave-2AE, opt-in B70_MUSE_STEPK_CALIB = 1 (default 0): the draft depth is the one of 3, 7, 15 with the most tokens per ms, from the
@@ -718,6 +750,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool pl_bypass_env_ = muse::df2::parse_pl_bypass_env(std::getenv("B70_MUSE_PL_BYPASS"));
     muse::df2::WindowBypassPolicy pl_bypass_;   // its history is that of the K/V, tokens 0 .. pos_ - 1; no memory before the first of them
     bool has_kq_or_q8p_target_ = false;   // from the file: the first apply_spec_policy() runs before the weights are loaded
+    bool bal_m16_q4k_ = false;            // post-load uniform Q4_K + VNNI + int8; never folded into has_kq_or_q8p_target_
     bool bal_m16_logged_ = false;         // the override is on, and the log says so
     // Wave-2E, B70_MUSE_KQ_FUSE_QUANT = 1 (default) | 0: POST_NORM_QUANT, ATTN_GATE_QUANT and MERGE_GATE_QUANT also for the int8
     // kernels on Q5_K / Q6_K / Q8_0_P, with the bits of the separate launches. Each needs its switch above, and has one of its own,
@@ -1771,13 +1804,18 @@ class MuseGlimmerGraph final : public ModelGraph {
             quality_.bf16x2_dpas, quality_.xmx, speed_spec_env_.c_str());
         const char* stepk_log = "";
 #ifndef B70_XE_LPG
-        // Without the int8 kernels (kq_int8_on()) 16 rows are not that cheap, and the resolver's choice stands.
-        const bool bal_m16 = bal_m16_env_ && has_kq_or_q8p_target_ && quality_.mode == QualityMode::Balanced &&
-                             quality_.xmx && kq_int8_on() && spec_k_ != 0 && !spec_explicit_ && adapt_env_.empty() && bal_spec_env_.empty();
+        // Without the int8 kernels (kq_int8_on() / Q4_K int8) 16 rows are not that cheap, and the resolver's choice stands.
+        const bool q4k_int8_path = bal_m16_q4k_ && quality_.bf16x2_dpas;
+        const bool bal_m16 = muse::bal_m16_override_eligible(
+            bal_m16_env_, has_kq_or_q8p_target_, bal_m16_q4k_, quality_.mode, quality_.xmx,
+            kq_int8_on() || q4k_int8_path, spec_k_, spec_explicit_, adapt_env_.c_str(), bal_spec_env_.c_str());
         if (bal_m16) {
             policy = {15, 15, 15, false};
             if (!bal_m16_logged_) {
-                std::fprintf(stderr, "[Muse] draft depth 15 (kq/q8p M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
+                if (has_kq_or_q8p_target_)
+                    std::fprintf(stderr, "[Muse] draft depth 15 (kq/q8p M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
+                else
+                    std::fprintf(stderr, "[Muse] draft depth 15 (bal_m16_q4k uniform Q4_K int8 M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
                 bal_m16_logged_ = true;
             }
         }
@@ -2402,8 +2440,11 @@ public:
         {
             const bool packed_m16 = ((kq_q5k_ + kq_q6k_) > 0 && kq_xmx_on_ && kq_min_m_ <= 16) ||
                                     (q8p_matrices_ > 0 && q8p_xmx_on_ && q8p_min_m_ <= 16);
-            if (packed_m16 != has_kq_or_q8p_target_) {
+            const bool q4k_m16 = muse::bal_m16_q4k_eligible(uniform_q4k_, vnni_matrices_, int8_.on, int8_.min_m,
+                                                           muse::muse_verify_chunk_width());
+            if (muse::bal_m16_reapply_needed(packed_m16, has_kq_or_q8p_target_, q4k_m16, bal_m16_q4k_)) {
                 has_kq_or_q8p_target_ = packed_m16;
+                bal_m16_q4k_ = q4k_m16;
                 apply_spec_policy();
             }
             // has_kq_or_q8p_target_ is exact only after repack_kq(); re-evaluate wide_rows_ against it, never above what
@@ -3024,8 +3065,7 @@ public:
         if (pl_bypass_env_ && assistant_ && cap > 0) {
             static_assert(1 + muse::df2::proposals <= muse::df2::max_rows);   // inputs, and predictions is longer
             // Respect explicit BAL_SPEC / SPEED_SPEC / adaptive / --spec depth and DDTree node ceilings.
-            const int byp_cap = (ddtree_active_ && ddtree_nodes_explicit_ && ddtree_nodes_cfg_ > 1)
-                                    ? std::min(cap, ddtree_nodes_cfg_ - 1) : cap;
+            const int byp_cap = muse::bypass_proposal_cap(cap, ddtree_active_, ddtree_nodes_explicit_, ddtree_nodes_cfg_);
             const int byp_max = std::min(byp_cap, muse::df2::proposals);
             n = find_bypass(cur, byp_max, inputs + 1);
         }

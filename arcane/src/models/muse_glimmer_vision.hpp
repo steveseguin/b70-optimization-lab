@@ -142,6 +142,39 @@ inline constexpr size_t scratch_floats(int patches) {
 }
 inline constexpr size_t metadata_ints(int max_patches) { return size_t(max_patches) * 8 + 3; }
 
+// Every index table of one picture, packed for a single upload. The members
+// are positions in data. It ends with the one-segment offset, length and
+// query base used by the global layers.
+struct IndexTables {
+    std::vector<int32_t> data;
+    size_t sp, inv, pos_w, pos_h, ds, offsets, lens, qbases, global_offset, global_len, global_qbase;
+    int query_groups;
+};
+inline IndexTables build_index_tables(const GridPlan& plan) {
+    IndexTables t;
+    const size_t windows = plan.sp_window_lens.size();
+    t.data.reserve(size_t(plan.n_tok) * 5 + windows * 3 + 4);
+    auto add = [&](const std::vector<int32_t>& v) {
+        const size_t at = t.data.size();
+        t.data.insert(t.data.end(), v.begin(), v.end());
+        return at;
+    };
+    std::vector<int32_t> qbases(windows + 1, 0);
+    for (size_t i = 0; i < windows; ++i) qbases[i+1] = qbases[i] + (plan.sp_window_lens[i] + 63) / 64;
+    t.query_groups = qbases.back();
+    t.sp = add(plan.sp_perm);
+    t.inv = add(plan.inv_perm);
+    t.pos_w = add(plan.pos_w);
+    t.pos_h = add(plan.pos_h);
+    t.ds = add(plan.ds_perm);
+    t.offsets = add(plan.sp_window_offsets);
+    t.lens = add(plan.sp_window_lens);
+    t.qbases = add(qbases);
+    t.global_offset = t.global_qbase = add({0});
+    t.global_len = add({plan.n_tok});
+    return t;
+}
+
 inline size_t projector_weight_bytes(const MuseProjectorHeader& gg) {
     size_t bytes = 0;
     for (const auto& [name, t] : gg.tensors) {
@@ -675,9 +708,9 @@ struct GemmSimt : Props {
 
 template<uint32_t Type, bool Packed = false>
 inline void gemm_t(sycl::queue& q, const uint8_t* w, const float* x, float* y, const float* bias,
-                   int rows, int cols, int n, bool add, bool gelu) {
+                   int rows, int cols, int n, bool add, bool gelu, [[maybe_unused]] bool use_xmx) {
 #ifndef B70_XE_LPG
-    if (xmx_enabled()) {
+    if (use_xmx) {
         constexpr bool is_f32 = (Type == GGML_F32);
         constexpr size_t wg_m = is_f32 ? 1 : 2;
         auto launch = [&]<int RBlocks>() {
@@ -698,25 +731,27 @@ inline void gemm_t(sycl::queue& q, const uint8_t* w, const float* x, float* y, c
     q.parallel_for(flat(size_t(rows) * n), GemmSimt<Type, Packed>{{}, w, x, y, bias, rows, cols, n, add, gelu});
 }
 
+// encode() reads B70_VIT_XMX once and passes it down. Direct callers may omit it.
 template<bool Packed = false>
-inline void gemm(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y,
-                 const float* bias, int rows, int cols, int n, bool add = false, bool gelu = false) {
+inline void gemm(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y, const float* bias,
+                 int rows, int cols, int n, bool add = false, bool gelu = false, bool use_xmx = xmx_enabled()) {
     if (rows <= 0 || cols <= 0 || n <= 0 || rows % 16 ||
         ((type == GGML_Q4_1 || type == GGML_Q8_0) && cols % 32) ||
         (add && gelu))
         throw std::invalid_argument("Muse ViT GEMM dimensions");
     switch (type) {
-        case GGML_Q4_1: return gemm_t<GGML_Q4_1, Packed>(q, w, x, y, bias, rows, cols, n, add, gelu);
-        case GGML_Q8_0: return gemm_t<GGML_Q8_0, Packed>(q, w, x, y, bias, rows, cols, n, add, gelu);
-        case GGML_BF16: return gemm_t<GGML_BF16>(q, w, x, y, bias, rows, cols, n, add, gelu);
-        case GGML_F32: return gemm_t<GGML_F32>(q, w, x, y, bias, rows, cols, n, add, gelu);
+        case GGML_Q4_1: return gemm_t<GGML_Q4_1, Packed>(q, w, x, y, bias, rows, cols, n, add, gelu, use_xmx);
+        case GGML_Q8_0: return gemm_t<GGML_Q8_0, Packed>(q, w, x, y, bias, rows, cols, n, add, gelu, use_xmx);
+        case GGML_BF16: return gemm_t<GGML_BF16>(q, w, x, y, bias, rows, cols, n, add, gelu, use_xmx);
+        case GGML_F32: return gemm_t<GGML_F32>(q, w, x, y, bias, rows, cols, n, add, gelu, use_xmx);
         default: throw std::invalid_argument("Muse ViT GEMM weight type");
     }
 }
 
 inline void gemm_packed(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y,
-                        const float* bias, int rows, int cols, int n, bool add = false, bool gelu = false) {
-    gemm<true>(q, type, w, x, y, bias, rows, cols, n, add, gelu);
+                        const float* bias, int rows, int cols, int n, bool add = false, bool gelu = false,
+                        bool use_xmx = xmx_enabled()) {
+    gemm<true>(q, type, w, x, y, bias, rows, cols, n, add, gelu, use_xmx);
 }
 
 struct LayerNormKernel : Props {
@@ -767,17 +802,21 @@ inline void layer_norm(sycl::queue& q, const float* x, const float* w, const flo
     q.parallel_for(sycl::nd_range<1>(size_t(rows) * 16, 16), LayerNormKernel{{}, x,w,b,y,rows,width,eps});
 }
 
+// Pixels to [token][channel][14][14]. src is planar CHW, or HWC exactly as the
+// resize step writes it. Both paths only copy, so they agree bit for bit.
 struct PatchifyKernel : Props {
-    const float* planar;
+    const float* src;
     float* out;
     int rw, gw, gh;
+    bool interleaved = false;
     void operator()(sycl::nd_item<1> it) const {
         const size_t id = it.get_global_linear_id(), count = size_t(gw) * gh * 588;
         if (id >= count) return;
         const int k = int(id % 588), token = int(id / 588);
         const int c = k / 196, p = k % 196, py = p / 14, px = p % 14;
         const int x = token % gw, y = token / gw;
-        out[id] = planar[size_t(c) * rw * (gh * 14) + size_t(y * 14 + py) * rw + x * 14 + px];
+        const size_t pixel = size_t(y * 14 + py) * rw + x * 14 + px;
+        out[id] = src[interleaved ? pixel * 3 + c : size_t(c) * rw * (gh * 14) + pixel];
     }
 };
 struct GatherKernel : Props {
@@ -1035,9 +1074,9 @@ struct SegmentAttentionXmx : EsimdProps {
 
 inline void attention(sycl::queue& q, const float* query, const float* key, const float* value, float* out,
                       int n, const int32_t* offsets, const int32_t* lens, const int32_t* qbases, int segments,
-                      [[maybe_unused]] int query_groups) {
+                      [[maybe_unused]] int query_groups, [[maybe_unused]] bool use_xmx = xmx_enabled()) {
 #ifndef B70_XE_LPG
-    if (xmx_enabled()) {
+    if (use_xmx) {
         const auto range = sycl::nd_range<2>({size_t(query_groups)*8,size_t(16)},{8,1});
         const float scale = 1.f/std::sqrt(96.f);
         if (::b70::vit_fast_fp16_enabled())
@@ -1052,6 +1091,89 @@ inline void attention(sycl::queue& q, const float* query, const float* key, cons
     q.parallel_for(flat(size_t(n)*16,64), SegmentAttentionSimt{{},query,key,value,out,offsets,lens,n,16,96,segments,
                                                                1.f/std::sqrt(96.f)});
 }
+
+// Two pinned 4 MiB slots for device-to-host copies, allocated on first use.
+// The owner must keep the queue idle when this is destroyed. A failed
+// allocation is reported once, then read_rows copies without the ring.
+struct PinnedRing {
+    static constexpr size_t slot = (size_t(4) << 20) / sizeof(float);
+    sycl::context ctx;
+    float* data = nullptr;
+    bool failed = false;
+    explicit PinnedRing(sycl::context c) : ctx(std::move(c)) {}
+    PinnedRing(const PinnedRing&) = delete;
+    PinnedRing& operator=(const PinnedRing&) = delete;
+    ~PinnedRing() {
+        try { if (data) sycl::free(data, ctx); } catch (...) {}
+    }
+    float* get(sycl::queue& q) {
+        return get_with([&] { return sycl::malloc_host<float>(2 * slot, q); });
+    }
+    // Separate from get() so that tests can make the allocation fail.
+    template<class Alloc> float* get_with(Alloc alloc) {
+        if (data || failed) return data;
+        const char* why = "null pointer";
+        try {
+            data = alloc();
+        } catch (const sycl::exception& e) {
+            if (e.code() != sycl::errc::memory_allocation) throw;
+            why = "memory_allocation";
+        } catch (const std::bad_alloc&) {
+            why = "bad_alloc";
+        }
+        failed = !data; // do not retry on every picture
+        if (failed) std::fprintf(stderr, "[Muse vision] pinned D2H ring unavailable (%s), using pageable copies\n", why);
+        return data;
+    }
+};
+
+// Leave no copy into the ring in flight, also when an exception unwinds.
+struct RingCopies {
+    sycl::event ready[2];
+    ~RingCopies() { for (auto& e : ready) try { e.wait(); } catch (...) {} }
+};
+
+// Replace out with n device floats. Both paths size out while the GPU is still
+// busy: faulting in a fresh 26 MiB vector costs more than copying it, and
+// doing that after the ViT finished made an 896x896 picture 1% slower. With a
+// ring, the CPU then empties one slot while the other fills. The ring is opt-in
+// (B70_MUSE_VIT_PINNED_D2H=1): into a reused vector it measured from 39% less
+// to 36% more time than the plain copy, depending on the process. Do not widen
+// it to one full-size pinned buffer: reading 104 MiB back from cold DRAM is
+// about 3x slower than the plain copy on B70 (W24I --transfer).
+inline void read_rows(sycl::queue& q, const float* src, size_t n, std::vector<float>& out, PinnedRing* ring) {
+    if (!n) { out.clear(); return; }
+    float* stage = ring ? ring->get(q) : nullptr;
+    if (!stage) {
+        out.resize(n);
+        q.memcpy(out.data(), src, n * sizeof(float)).wait_and_throw();
+        return;
+    }
+    RingCopies copies;
+    auto& ready = copies.ready;
+    size_t len[2] = {0, 0}, sent = 0, done = 0;
+    auto submit = [&](int i) {
+        len[i] = std::min(PinnedRing::slot, n - sent);
+        if (len[i]) ready[i] = q.memcpy(stage + i * PinnedRing::slot, src + sent, len[i] * sizeof(float));
+        sent += len[i];
+    };
+    submit(0);
+    submit(1);
+    out.resize(n);
+    for (int i = 0; len[i]; i ^= 1) {
+        ready[i].wait_and_throw();
+        std::memcpy(out.data() + done, stage + i * PinnedRing::slot, len[i] * sizeof(float));
+        done += len[i];
+        submit(i);
+    }
+}
+
+// Wait before the host buffers declared above it go out of scope, including
+// when an exception leaves copies in flight.
+struct DrainOnExit {
+    sycl::queue& q;
+    ~DrainOnExit() { try { q.wait(); } catch (...) {} }
+};
 } // namespace detail
 
 class MuseVisionEncoder {
@@ -1062,7 +1184,10 @@ public:
         Matrix wq,wk,wv,wo,up,down;
     };
 
-    MuseVisionEncoder(DeviceContext& device, const std::string& path) : dc(device), q(device.q) {
+    MuseVisionEncoder(DeviceContext& device, const std::string& path)
+        : dc(device), q(device.q), ring(device.ctx),
+          pinned_d2h(env_flag("B70_MUSE_VIT_PINNED_D2H", false)),
+          interleaved(env_flag("B70_MUSE_VIT_INTERLEAVED", true)) {
         if (!q.is_in_order()) throw std::invalid_argument("Muse vision: queue must be in-order");
         MuseProjectorHeader gg(path);
         cfg = validate_mmproj(gg);
@@ -1079,9 +1204,11 @@ public:
             const auto& t = gg.tensors.at(name);
             return reinterpret_cast<const float*>(put(t.host_ptr,t.nbytes));
         };
-        auto matrix = [&](const std::string& name) {
+        // Quantized ViT projections go through gemm_packed. The mm.* layers use
+        // gemm, which reads GGUF block order, so a Q8_0 mm.* must stay unpacked.
+        auto matrix = [&](const std::string& name, bool pack = true) {
             const auto& t = gg.tensors.at(name);
-            if (t.type == GGML_Q4_1 || t.type == GGML_Q8_0) {
+            if (pack && (t.type == GGML_Q4_1 || t.type == GGML_Q8_0)) {
                 // Reuse the upload buffer, with one device allocation per tensor.
                 detail::pack_vnni_tile16(t.type, t.host_ptr, int(t.ne[1]), int(t.ne[0]), stage);
                 if (stage.size() != t.nbytes) throw std::logic_error("Muse ViT packed size");
@@ -1114,11 +1241,8 @@ public:
             b.up=matrix(p+"ffn_up.weight"); b.upb=f32(p+"ffn_up.bias");
             b.down=matrix(p+"ffn_down.weight"); b.downb=f32(p+"ffn_down.bias");
         }
-        mm0=matrix("mm.0.weight"); mm1=matrix("mm.1.weight"); mm2=matrix("mm.2.weight");
+        mm0=matrix("mm.0.weight",false); mm1=matrix("mm.1.weight",false); mm2=matrix("mm.2.weight",false);
         meta=dc.alloc_dev<int32_t>(metadata_ints(max_patches));
-        sp=meta; inv=sp+max_patches; pw=inv+max_patches; ph=pw+max_patches; ds=ph+max_patches;
-        so=ds+max_patches; sl=so+max_patches+1; sq=sl+max_patches+1;
-        global_off=so+max_patches; global_len=sl+max_patches; global_q=sq+max_patches;
         allocate_scratch(std::min(max_patches,4096));
         q.wait_and_throw();
         Sha256 sh;
@@ -1142,58 +1266,58 @@ public:
         ensure_scratch(geo.patches);
         const GridPlan plan=build_grid_plan(geo.gw,geo.gh);
         auto resized=preprocess_rgb_stretch_lanczos({rgb,rgb_len},w,h,geo.rw,geo.rh,cfg);
-        std::vector<float> planar(resized.size());
-        const size_t plane=size_t(geo.rw)*geo.rh;
-        for (size_t i=0;i<plane;++i) for (int c=0;c<3;++c) planar[size_t(c)*plane+i]=resized[i*3+c];
+        if (!interleaved) {
+            std::vector<float> planar(resized.size());
+            const size_t plane=size_t(geo.rw)*geo.rh;
+            for (size_t i=0;i<plane;++i) for (int c=0;c<3;++c) planar[size_t(c)*plane+i]=resized[i*3+c];
+            resized.swap(planar);
+        }
         auto positions=interpolate_pos_embd(pos_table,geo.gw,geo.gh);
-        std::vector<int32_t> qgroups(plan.sp_window_lens.size()+1,0);
-        for (size_t i=0;i<plan.sp_window_lens.size();++i)
-            qgroups[i+1]=qgroups[i]+(plan.sp_window_lens[i]+63)/64;
+        const auto tables=build_index_tables(plan);
+        if (tables.data.size()>metadata_ints(max_patches)) throw std::logic_error("Muse vision: index table size");
+        const int32_t *sp=meta+tables.sp,*inv=meta+tables.inv,*pw=meta+tables.pos_w,*ph=meta+tables.pos_h,
+                      *ds=meta+tables.ds,*so=meta+tables.offsets,*sl=meta+tables.lens,*sq=meta+tables.qbases,
+                      *global_off=meta+tables.global_offset,*global_len=meta+tables.global_len,
+                      *global_q=meta+tables.global_qbase;
+        const int32_t global_groups=(plan.n_tok+63)/64;
+        const bool xmx=detail::xmx_enabled(); // one mode for the whole picture
+        const detail::DrainOnExit drain{q};
         const auto prepared = std::chrono::steady_clock::now();
-        q.memcpy(d_planar,planar.data(),planar.size()*4);
+        q.memcpy(d_rgb,resized.data(),resized.size()*4);
         q.memcpy(d_x,positions.data(),positions.size()*4);
-        q.memcpy(sp,plan.sp_perm.data(),plan.n_tok*4);
-        q.memcpy(inv,plan.inv_perm.data(),plan.n_tok*4);
-        q.memcpy(pw,plan.pos_w.data(),plan.n_tok*4);
-        q.memcpy(ph,plan.pos_h.data(),plan.n_tok*4);
-        q.memcpy(ds,plan.ds_perm.data(),plan.n_tok*4);
-        q.memcpy(so,plan.sp_window_offsets.data(),plan.sp_window_offsets.size()*4);
-        q.memcpy(sl,plan.sp_window_lens.data(),plan.sp_window_lens.size()*4);
-        q.memcpy(sq,qgroups.data(),qgroups.size()*4);
-        const int32_t global_zero=0, global_count=plan.n_tok, global_groups=(plan.n_tok+63)/64;
-        q.memcpy(global_off,&global_zero,4);
-        q.memcpy(global_len,&global_count,4);
-        q.memcpy(global_q,&global_zero,4);
-        q.wait_and_throw();
+        q.memcpy(meta,tables.data.data(),tables.data.size()*4);
+        // The in-order queue already runs the kernels after the copies. Only a
+        // timed caller needs the boundary between upload and ViT.
+        if (gpu_vit_ms) q.wait_and_throw();
         const auto uploaded = std::chrono::steady_clock::now();
         q.parallel_for(detail::flat(size_t(plan.n_tok)*588),
-                       detail::PatchifyKernel{{},d_planar,d_pix,geo.rw,geo.gw,geo.gh});
-        detail::gemm(q,patch.type,patch.data,d_pix,d_x,nullptr,1536,588,plan.n_tok,true,false);
+                       detail::PatchifyKernel{{},d_rgb,d_pix,geo.rw,geo.gw,geo.gh,interleaved});
+        detail::gemm(q,patch.type,patch.data,d_pix,d_x,nullptr,1536,588,plan.n_tok,true,false,xmx);
         layer_norm(d_x,pre_w,pre_b,d_xn,plan.n_tok);
         gather(d_xn,d_x,sp,plan.n_tok);
         for (int l=0;l<50;++l) {
             const Block& b=blocks[l];
             layer_norm(d_x,b.ln1w,b.ln1b,d_xn,plan.n_tok);
-            detail::gemm_packed(q,b.wq.type,b.wq.data,d_xn,d_q,b.qb,1536,1536,plan.n_tok);
-            detail::gemm_packed(q,b.wk.type,b.wk.data,d_xn,d_k,b.kb,1536,1536,plan.n_tok);
-            detail::gemm_packed(q,b.wv.type,b.wv.data,d_xn,d_v,b.vb,1536,1536,plan.n_tok);
+            detail::gemm_packed(q,b.wq.type,b.wq.data,d_xn,d_q,b.qb,1536,1536,plan.n_tok,false,false,xmx);
+            detail::gemm_packed(q,b.wk.type,b.wk.data,d_xn,d_k,b.kb,1536,1536,plan.n_tok,false,false,xmx);
+            detail::gemm_packed(q,b.wv.type,b.wv.data,d_xn,d_v,b.vb,1536,1536,plan.n_tok,false,false,xmx);
             detail::rope2d(q,d_q,pw,ph,plan.n_tok); detail::rope2d(q,d_k,pw,ph,plan.n_tok);
             if (is_global_layer(l))
-                detail::attention(q,d_q,d_k,d_v,d_att,plan.n_tok,global_off,global_len,global_q,1,global_groups);
+                detail::attention(q,d_q,d_k,d_v,d_att,plan.n_tok,global_off,global_len,global_q,1,global_groups,xmx);
             else
-                detail::attention(q,d_q,d_k,d_v,d_att,plan.n_tok,so,sl,sq,int(plan.sp_window_lens.size()),qgroups.back());
-            detail::gemm_packed(q,b.wo.type,b.wo.data,d_att,d_x,b.ob,1536,1536,plan.n_tok,true,false);
+                detail::attention(q,d_q,d_k,d_v,d_att,plan.n_tok,so,sl,sq,int(plan.sp_window_lens.size()),tables.query_groups,xmx);
+            detail::gemm_packed(q,b.wo.type,b.wo.data,d_att,d_x,b.ob,1536,1536,plan.n_tok,true,false,xmx);
             layer_norm(d_x,b.ln2w,b.ln2b,d_xn,plan.n_tok);
-            detail::gemm_packed(q,b.up.type,b.up.data,d_xn,d_ff,b.upb,8960,1536,plan.n_tok,false,true);
-            detail::gemm_packed(q,b.down.type,b.down.data,d_ff,d_x,b.downb,1536,8960,plan.n_tok,true,false);
+            detail::gemm_packed(q,b.up.type,b.up.data,d_xn,d_ff,b.upb,8960,1536,plan.n_tok,false,true,xmx);
+            detail::gemm_packed(q,b.down.type,b.down.data,d_ff,d_x,b.downb,1536,8960,plan.n_tok,true,false,xmx);
         }
         gather(d_x,d_xn,inv,plan.n_tok);
         layer_norm(d_xn,post_w,post_b,d_x,plan.n_tok);
         q.parallel_for(detail::flat(size_t(plan.n_tok)*1536),
                        detail::PixelShuffleKernel{{},d_x,d_q,ds,plan.n_tok});
-        detail::gemm(q,mm0.type,mm0.data,d_q,d_ff,nullptr,4096,6144,plan.n_out,false,true);
-        detail::gemm(q,mm1.type,mm1.data,d_ff,d_q,nullptr,4096,4096,plan.n_out,false,true);
-        detail::gemm(q,mm2.type,mm2.data,d_q,d_out,nullptr,6656,4096,plan.n_out,false,false);
+        detail::gemm(q,mm0.type,mm0.data,d_q,d_ff,nullptr,4096,6144,plan.n_out,false,true,xmx);
+        detail::gemm(q,mm1.type,mm1.data,d_ff,d_q,nullptr,4096,4096,plan.n_out,false,true,xmx);
+        detail::gemm(q,mm2.type,mm2.data,d_q,d_out,nullptr,6656,4096,plan.n_out,false,false,xmx);
         if (cpu_preproc_ms) *cpu_preproc_ms = std::chrono::duration<double, std::milli>(prepared-t0).count();
         if (gpu_vit_ms) {
             // Timed tests only. Exclude host transfers from the ViT wall time.
@@ -1201,8 +1325,7 @@ public:
             *gpu_vit_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now()-uploaded).count();
         }
-        out_host_rows.resize(size_t(plan.n_out)*6656);
-        q.memcpy(out_host_rows.data(),d_out,out_host_rows.size()*4).wait_and_throw();
+        detail::read_rows(q,d_out,size_t(plan.n_out)*6656,out_host_rows,pinned_d2h?&ring:nullptr);
         last_s=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
         return plan.n_out;
     }
@@ -1229,8 +1352,10 @@ private:
     std::vector<Block> blocks;
     std::vector<float> pos_table;
     const float *pre_w,*pre_b,*post_w,*post_b;
-    int32_t *meta,*sp,*inv,*pw,*ph,*ds,*so,*sl,*sq,*global_off,*global_len,*global_q;
-    float *storage=nullptr,*d_pix,*d_x,*d_xn,*d_q,*d_k,*d_v,*d_att,*d_ff,*d_out,*d_planar;
+    int32_t *meta;
+    detail::PinnedRing ring;
+    const bool pinned_d2h, interleaved; // read once, at load
+    float *storage=nullptr,*d_pix,*d_x,*d_xn,*d_q,*d_k,*d_v,*d_att,*d_ff,*d_out,*d_rgb;
     std::array<std::array<std::array<uint8_t,32>,2>,2> identities{};
 
     void allocate_scratch(int patches) {
@@ -1240,7 +1365,7 @@ private:
         auto take=[&](int width) { float* r=p; p+=size_t(patches)*width; return r; };
         d_x=take(1536); d_xn=take(1536); d_q=take(1536); d_k=take(1536); d_v=take(1536); d_att=take(1536);
         d_ff=take(8960); d_out=take(1664);
-        d_pix=d_ff; d_planar=d_out;
+        d_pix=d_ff; d_rgb=d_out;
     }
     void ensure_scratch(int patches) {
         if (patches<=capacity) return;

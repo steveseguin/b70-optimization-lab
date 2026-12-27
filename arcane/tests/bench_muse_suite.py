@@ -4,7 +4,7 @@
 Sections:
   golden    0-ULP Lossless verification (--kv f16, greedy, plain vs df2_ll)
   ood       12-prompt greedy OOD matrix (3 std + 9 ood across code/math/prose)
-  sampled   12-prompt sampled decode (--temp 1.0 --top-p 0.95) sanity + speed
+  sampled   12-prompt sampled decode (--temp 1.0 --top-p 0.95, plus --top-k arms from --sampled-top-k) sanity + speed
   longctx   8K/32K/128K/256K unique filler + NIAH retrieval (f16 vs separate compressed_kv table)
   toolcall  6 deterministic JSON / tool-calling schema checks
 
@@ -682,6 +682,34 @@ def validate_toolcall_output(kind: str, text: str) -> tuple[bool, bool]:
     return True, False
 
 
+def parse_sampled_observed_path(log_path: Path, extra_env: dict[str, str] | None = None) -> tuple[str, dict[str, Any]]:
+    """Best-effort observed sampler execution state from worker stderr counters and env.
+
+    Never infers TopP/TopK from --top-k (those are requested distribution paths); when the worker
+    logs no sampler trace counters, observed_path stays "unknown" (or "cpu_reference" when fast
+    sampling is explicitly disabled via B70_MUSE_FAST_SAMPLE=0).
+    """
+    fs_env = make_env(extra_env).get("B70_MUSE_FAST_SAMPLE", "1")
+    txt = log_path.read_text(errors="replace") if log_path.exists() else ""
+    fb_matches = re.findall(r"\bfallback_rows[=:\s]+(\d+)", txt)
+    fast_matches = re.findall(r"\b(?:fast_calls|fast_rows)[=:\s]+(\d+)", txt)
+    fast_flags = re.findall(r"\bfast=([01])\b", txt)
+    counters: dict[str, Any] = {}
+    if fb_matches:
+        counters["fallback_rows"] = sum(int(x) for x in fb_matches)
+    if fast_matches:
+        counters["fast_calls"] = sum(int(x) for x in fast_matches)
+    if fb_matches and counters.get("fallback_rows", 0) > 0:
+        return ("mixed_fast_and_fallback" if (fast_matches or "1" in fast_flags) else "fallback_rows_observed"), counters
+    if fast_matches or "1" in fast_flags:
+        return "fast_sample", counters
+    if fast_flags and all(f == "0" for f in fast_flags):
+        return "cpu_reference", counters
+    if fs_env == "0":
+        return "cpu_reference", counters
+    return "unknown", counters
+
+
 def render_md(receipt: dict[str, Any]) -> str:
     lines = [
         "# Muse Glimmer 1.5 Benchmark Scorecard",
@@ -704,6 +732,20 @@ def render_md(receipt: dict[str, Any]) -> str:
         lines += ["", "## Long Context (`f16` KV)", "", "| Len | Status | Prefill tok/s | Decode tok/s | NIAH |", "|---:|---|---:|---:|---|"]
         for row in lc["f16"]:
             lines.append(f"| {row['ctx']} | {row['status']} | {row.get('prefill_tok_s', '-')} | {row.get('decode_tok_s', '-')} | {row.get('niah_hit', '-')} |")
+    sampled = receipt.get("sections", {}).get("sampled", {})
+    if sampled.get("modes"):
+        lines += [
+            "", "## Sampled Decode", "",
+            "| Arm | Top-K | Requested Path | Observed Path | Mean D tok/s | Mean distinct-2 | Non-empty |",
+            "|---|---:|---|---|---:|---:|---|",
+        ]
+        for name, row in sampled["modes"].items():
+            req_path = row.get("requested_path", row.get("path", "-"))
+            obs_path = row.get("observed_path", "unknown")
+            lines.append(
+                f"| `{name}` | {row.get('top_k', 0)} | {req_path} | {obs_path} "
+                f"| {row.get('mean_d_tok_s', '-')} | {row.get('mean_distinct_2', '-')} | {row.get('nonempty', '-')} |"
+            )
     if receipt.get("compressed_kv"):
         lines += ["", "## Compressed KV (Separate Table — Non-Lossless)", "", "| Section | KV | Mode | Ctx | Status | Metric |", "|---|---|---|---:|---|---|"]
         for row in receipt["compressed_kv"]:
@@ -725,6 +767,7 @@ def main() -> int:
     ap.add_argument("--modes", default="lossless,balanced,speed", help="Comma-separated modes")
     ap.add_argument("--sections", default="golden,ood,sampled,longctx,toolcall", help="Comma-separated sections")
     ap.add_argument("--longctx-lens", default="8192,32768,131072,262144", help="Comma-separated longctx lengths")
+    ap.add_argument("--sampled-top-k", default="0,64", help="Comma-separated top_k arms for sampled decode: 0 = TopP, >0 = TopK (0..256, default 0,64)")
     ap.add_argument("--ctx", type=int, default=8192, help="Context size for golden/ood/sampled/toolcall")
     ap.add_argument("--effort", default="low", help="Tokenizer reasoning effort")
     ap.add_argument("--timeout-s", type=int, default=600, help="Per-request timeout seconds")
@@ -735,9 +778,25 @@ def main() -> int:
 
     kv_default = normalize_kv(args.kv)
     sections = [s.strip() for s in args.sections.split(",") if s.strip()]
-    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    raw_modes = args.modes.split(",")
+    if not args.modes.strip() or any(not m.strip() for m in raw_modes):
+        ap.error(f"--modes must be a non-empty comma-separated list without empty fields, got {args.modes!r}")
+    modes = [m.strip() for m in raw_modes]
+    if not modes:
+        ap.error("--modes must not be empty")
     kv_arms = [normalize_kv(k) for k in (args.kv_arms or kv_default).split(",") if k.strip()]
     longctx_lens = [int(x.strip()) for x in args.longctx_lens.split(",") if x.strip()]
+    raw_top_ks = args.sampled_top_k.split(",")
+    if not args.sampled_top_k.strip() or any(not x.strip() for x in raw_top_ks):
+        ap.error(f"--sampled-top-k must be non-empty comma-separated integers without empty fields, got {args.sampled_top_k!r}")
+    try:
+        sampled_top_ks = [int(x.strip()) for x in raw_top_ks]
+    except ValueError:
+        ap.error(f"--sampled-top-k must be comma-separated integers, got {args.sampled_top_k!r}")
+    if not sampled_top_ks or any(k < 0 or k > 256 for k in sampled_top_ks):
+        ap.error("--sampled-top-k needs integers in 0..256 (kMaxCand=256)")
+    if len(set(sampled_top_ks)) != len(sampled_top_ks):
+        ap.error(f"--sampled-top-k must not contain duplicate integers, got {args.sampled_top_k!r}")
 
     cursor = journal_cursor()
     check_idle()
@@ -765,6 +824,7 @@ def main() -> int:
         "cards": args.cards,
         "kv_default": kv_default,
         "modes": modes,
+        "sampled_top_k": sampled_top_ks,
         "log_dir": str(log_dir),
         "sections": {},
         "compressed_kv": [],
@@ -864,29 +924,39 @@ def main() -> int:
             ok = True
             headlines = []
             for mode in [m for m in modes if m != "lossless"] or modes[:1]:
-                arm = run_worker_arm(
-                    args.binary, args.model, args.draft, args.ctx, kv_default, mode,
-                    args.cards, None, jobs, cursor, args.timeout_s,
-                    log_dir / f"sampled_{kv_default}_{mode}.log", ["--temp", "1.0", "--top-p", "0.95"],
-                )
-                total_faults += arm["fault_hits"]
-                ok = ok and arm["ok"]
-                ds = [j["decode_tok_s"] for j in arm["jobs"].values()]
-                d2 = [j["distinct_2"] for j in arm["jobs"].values()]
-                nonempty = all(j["gen_tokens"] > 0 for j in arm["jobs"].values()) if arm["ok"] else False
-                ok = ok and nonempty
-                if kv_default == "f16":
-                    s_out[mode] = {"mean_d_tok_s": mean_or_none(ds), "mean_distinct_2": mean_or_none(d2), "nonempty": nonempty, "arm": strip_ids(arm)}
-                    headlines.append(f"{mode}={mean_or_none(ds)} (d2={mean_or_none(d2)})")
-                else:
-                    receipt["compressed_kv"].append({
-                        "section": "sampled", "kv": kv_default, "mode": mode, "ctx": args.ctx,
-                        "status": "OK" if arm["ok"] else ("OOM_SKIP" if arm["oom_skip"] else "FAIL"),
-                        "metric": f"mean={mean_or_none(ds)} d2={mean_or_none(d2)}",
-                        "arm": strip_ids(arm),
-                    })
-                    headlines.append(f"compressed({kv_default}):{mode}={mean_or_none(ds)}")
-            receipt["sections"]["sampled"] = {"pass": ok, "headline": ", ".join(headlines), "kv": kv_default, "modes": s_out}
+                for top_k in sampled_top_ks:
+                    arm_key = f"{mode}_topk{top_k}"
+                    # top_k == 0 keeps Path::TopP (--top-k omitted); top_k > 0 selects Path::TopK (kMaxCand=256).
+                    sample_args = ["--temp", "1.0", "--top-p", "0.95"]
+                    if top_k > 0:
+                        sample_args += ["--top-k", str(top_k)]
+                    arm = run_worker_arm(
+                        args.binary, args.model, args.draft, args.ctx, kv_default, mode,
+                        args.cards, None, jobs, cursor, args.timeout_s,
+                        log_dir / f"sampled_{kv_default}_{mode}_topk{top_k}.log", sample_args,
+                    )
+                    total_faults += arm["fault_hits"]
+                    ok = ok and arm["ok"]
+                    ds = [j["decode_tok_s"] for j in arm["jobs"].values()]
+                    d2 = [j["distinct_2"] for j in arm["jobs"].values()]
+                    nonempty = all(j["gen_tokens"] > 0 for j in arm["jobs"].values()) if arm["ok"] else False
+                    ok = ok and nonempty
+                    path_name = "TopP" if top_k == 0 else "TopK"
+                    observed_path, sampler_counters = parse_sampled_observed_path(
+                        log_dir / f"sampled_{kv_default}_{mode}_topk{top_k}.log"
+                    )
+                    if kv_default == "f16":
+                        s_out[arm_key] = {"top_k": top_k, "path": path_name, "requested_path": path_name, "observed_path": observed_path, "sampler_counters": sampler_counters, "mean_d_tok_s": mean_or_none(ds), "mean_distinct_2": mean_or_none(d2), "nonempty": nonempty, "arm": strip_ids(arm)}
+                        headlines.append(f"{arm_key}={mean_or_none(ds)} (d2={mean_or_none(d2)})")
+                    else:
+                        receipt["compressed_kv"].append({
+                            "section": "sampled", "kv": kv_default, "mode": mode, "ctx": args.ctx, "top_k": top_k,
+                            "status": "OK" if arm["ok"] else ("OOM_SKIP" if arm["oom_skip"] else "FAIL"),
+                            "metric": f"top_k={top_k}({path_name}) mean={mean_or_none(ds)} d2={mean_or_none(d2)}",
+                            "arm": strip_ids(arm),
+                        })
+                        headlines.append(f"compressed({kv_default}):{arm_key}={mean_or_none(ds)}")
+            receipt["sections"]["sampled"] = {"pass": ok, "headline": ", ".join(headlines), "kv": kv_default, "top_k": sampled_top_ks, "modes": s_out}
 
         if "longctx" in sections:
             f16_rows = []
