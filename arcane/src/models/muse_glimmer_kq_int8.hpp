@@ -31,7 +31,8 @@
 #include "xe2_sampler.hpp"
 // B70_MUSE_KQ_NO_EXACT leaves out the exact kernels, their launchers and the two headers only they need: for a test of the int8 kernels alone.
 // Never in a build with muse_glimmer_q8p_int8.hpp or the graph, which call them. B70_MUSE_KQ_NO_INT8_LAUNCH leaves out the launchers of
-// the int8 kernels and all that follows, for a test of the exact kernels alone: they are hundreds of kernels to compile.
+// the int8 kernels and all that follows, for a test of the exact kernels alone: they are hundreds of kernels to compile. B70_MUSE_KQ_DF2_ONLY,
+// with B70_MUSE_KQ_NO_EXACT, leaves out every launcher but those of the drafter's head and the ones they need, for a test of that head alone.
 #ifndef B70_MUSE_KQ_NO_EXACT
 #include "muse_glimmer_exact_team.hpp"
 #include "xe2_gemv.hpp"
@@ -1625,6 +1626,7 @@ inline void with_format(uint32_t type, F&& f) {
     else f(Q6{});
 }
 
+#ifndef B70_MUSE_KQ_DF2_ONLY
 template <class Kr>
 inline void submit_exact(sycl::queue& q, const Args& a, int width) {
     prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(width / 16) * Kr::kLocal, Kr::kLocal), Kr{{}, a}));
@@ -1747,6 +1749,7 @@ inline void exact_chunks(sycl::queue& q, const Mats& mats, const float* x, int K
         m0 += rows;
     }
 }
+#endif   // B70_MUSE_KQ_DF2_ONLY
 
 #ifndef B70_MUSE_KQ_NO_EXACT
 // P and sx of x in xmx_scratch_pool(), from the launch before if options.tag says that they are there. ready() splits x if not, and is
@@ -1855,6 +1858,7 @@ inline void launch_quant(sycl::queue& q, const float* X, void* scratch, int M, i
     if (K % 512) go.template operator()<1>();
     else go.template operator()<2>();
 }
+#ifndef B70_MUSE_KQ_DF2_ONLY
 inline void launch_quant_p32(sycl::queue& q, const float* X, void* scratch, int M, int K) {
     const auto go = [&]<int BL>() {
         const size_t wg = size_t(K / 256 / BL);
@@ -1863,6 +1867,7 @@ inline void launch_quant_p32(sycl::queue& q, const float* X, void* scratch, int 
     if (K % 512) go.template operator()<1>();
     else go.template operator()<2>();
 }
+#endif
 template <class Kr>
 inline void submit(sycl::queue& q, const Args& a, int width) {
     const size_t gm = size_t(a.M + Kr::ROWS - 1) / Kr::ROWS;
@@ -1959,6 +1964,7 @@ inline constexpr bool three_ks(int width, int K) noexcept {
     if (Q::TYPE == GGML_Q5_K) return MT == 2 && wide_norm(width, K);
     return K > 8192 || wide_norm(width, K) || (MT == 2 && K <= 4096);
 }
+#ifndef B70_MUSE_KQ_DF2_ONLY
 template <class Q>
 inline void project_p32(sycl::queue& q, const Args& a, int width) {
     const auto go = [&]<int MT>() {
@@ -2199,11 +2205,13 @@ inline void launch_head_argmax_fold(sycl::queue& q, const float* parts, int widt
     });
     return true;
 }
+#endif   // B70_MUSE_KQ_DF2_ONLY
 
 // Wave-2O: exact top-16 over the contiguous front bands and an optional, arbitrarily ordered extra-band shortlist.
 // The partials and the device copy of the shortlist reuse logits_buf; no device allocation is made here.
 inline constexpr int kDf2HeadTopK = 16;
 inline constexpr int kDf2HeadMaxExtraBands = 512;
+inline constexpr uint16_t kNoBand = 0xFFFF;   // no band has this index, a vocabulary has at most 65535 of them
 
 struct Df2HeadTopKArgs {
     uint32_t type = 0;            // GGML_Q5_K or GGML_Q6_K
@@ -2373,12 +2381,19 @@ struct Df2HeadTopKPartKernel : Props {
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         es::slm_init<SLM>();
+        run<false>(it);
+    }
+    // MayBeEmpty: an extra band may be kNoBand, a slot without a band. Its thread takes part in the barrier with -inf.
+    template <bool MayBeEmpty>
+    ESIMD_INLINE void run(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
         constexpr auto al64 = es::properties{es::alignment<64>};
         constexpr auto al4 = es::properties{es::alignment<4>};
         const int id = int(it.get_local_id(0));
         const int band_idx = int(it.get_group(0)) * WG + id;
-        const bool valid = band_idx < bands;
-        const int band = band_idx < base_bands ? band_idx : (valid ? int(extra_bands[band_idx - base_bands]) : 0);
+        const bool in_range = band_idx < bands;
+        const int listed = band_idx < base_bands ? band_idx : (in_range ? int(extra_bands[band_idx - base_bands]) : 0);
+        const bool valid = in_range && (!MayBeEmpty || listed != int(kNoBand));
+        const int band = valid ? listed : 0;
         {
             Acc acc[2];
             acc[0] = valid ? Acc(0.0f) : Acc(-std::numeric_limits<float>::infinity());
@@ -2584,6 +2599,600 @@ struct Df2HeadTopKMergeKernel {
         h.parallel_for(sycl::nd_range<1>(size_t(a.M) * Df2HeadTopKMergeKernel::WG, Df2HeadTopKMergeKernel::WG),
                        Df2HeadTopKMergeKernel{partials, a.cand_out, a.counts_out, a.M, groups, heads});
     }));
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave-2AF: the drafter's top 16 from a Q5_K head through a 2-bit or 1-bit shadow of it. Stage 1 scans the shadow for the best score of
+// every band of 16 rows, stage 1b keeps the best bands of every row of x, and stage 2 is Df2HeadTopKPartKernel on these bands of the real
+// head. So every candidate has the bits of the full launch, and only a band that the shadow ranks too low can be missing.
+//
+// Shadow, one allocation of 256-byte lines: codes [K / 256][bands][RAW dwords], then scales [K / 256][bands][HDR dwords].
+//   Q2_SYM128  levels {-3, -1, 1, 3} * d, code q in 0 .. 3, d per row and 128 K. Codes of 32 K x 16 rows: dword p * 16 + r, bits 8 k + 2 s
+//              hold K = 4 (4 p + s) + k. Scales: dword r is FP16 d of the first half | d of the second << 16
+//   Q1_SYM256  levels {-1, 1} * d, code q in 0 .. 1, d per row and 256 K. Dword r, bit 8 k + s: K = 4 s + k. Scales: 16 FP16 d
+// launch_quant() leaves x negated in every odd block of 32 K. The codes of these blocks are stored complemented (3 - q or 1 - q), which
+// negates the level too, so the scan needs neither a sign nor a bias: a block is 2 * dpas - 3 * sum(x), or 2 * dpas - sum(x).
+// ---------------------------------------------------------------------------------------------------------------------
+enum class Shadow : int { off = 0, q2 = 1, q1 = 2 };
+inline constexpr int kShadowMaxRows = 16, kShadowMaxKeep = 128, kShadowMinCap = 64, kShadowMaxCap = kDf2HeadMaxExtraBands;
+inline constexpr size_t align_up(size_t n, size_t a) noexcept { return (n + a - 1) / a * a; }
+inline constexpr size_t shadow_raw_dwords(Shadow m) noexcept { return m == Shadow::q2 ? 256 : 128; }
+inline constexpr size_t shadow_hdr_dwords(Shadow m) noexcept { return m == Shadow::q2 ? 16 : 8; }
+inline constexpr bool shadow_shape_ok(Shadow m, int N, int K) noexcept {
+    // QuantKernel launches WG = K / 256 ESIMD threads; BMG-G31 caps ESIMD WG <= 64 (K <= 16384).
+    return (m == Shadow::q2 || m == Shadow::q1) && K >= 256 && K % 256 == 0 && K <= 16384 && N >= 16 && N % 16 == 0 && N / 16 <= 65535;
+}
+inline constexpr size_t shadow_hdr_offset(Shadow m, int N, int K) noexcept {
+    return align_up(size_t(K / 256) * size_t(N / 16) * shadow_raw_dwords(m) * sizeof(uint32_t), 256);
+}
+inline constexpr size_t shadow_bytes(Shadow m, int N, int K) noexcept {
+    return shadow_hdr_offset(m, N, K) + align_up(size_t(K / 256) * size_t(N / 16) * shadow_hdr_dwords(m) * sizeof(uint32_t), 256);
+}
+static_assert(shadow_bytes(Shadow::q2, 202048, 6656) == 336207872 + 21012992 && shadow_bytes(Shadow::q1, 202048, 6656) == 168103936 + 10506496);
+// The largest block sums, 2 * dpas - 3 * sum(x) over 128 K and 2 * dpas - sum(x) over 256 K: exact in int32 and in FP32.
+static_assert(3 * 128 * 127 == 48768 && 256 * 127 == 32512);
+
+// B70_MUSE_DF2_SHADOW_HEAD = 0 (default) | 1, q2 | 2, q1. Anything else is 0.
+inline Shadow parse_shadow_mode(const char* v) {
+    std::string s(v ? v : "");
+    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s == "1" || s == "q2" ? Shadow::q2 : s == "2" || s == "q1" ? Shadow::q1 : Shadow::off;
+}
+// An integer in [lo, hi], clamped. Unset, or no integer: def.
+inline int parse_shadow_int(const char* v, int def, int lo, int hi) {
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    errno = 0;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end) return def;
+    return int(std::clamp<long>(n, lo, hi));   // strtol() saturates
+}
+inline int parse_shadow_bm(const char* v, Shadow m) { return parse_shadow_int(v, m == Shadow::q1 ? 64 : 32, 16, kShadowMaxKeep); }
+inline int parse_shadow_cap(const char* v) { return parse_shadow_int(v, kShadowMaxCap, kShadowMinCap, kShadowMaxCap); }
+
+// One thread per tile. Every pass takes the weights in the order of K, 16 rows at a time: w = fma(q, ds, -dm).
+template <bool IS_Q2>
+struct ShadowBuildKernel : Props {
+    static constexpr int WG = 16;
+    const uint32_t* w;
+    uint32_t *raw, *hdr;
+    int nb, bands;
+
+    // f(k4, k, w) for K = 32 * block + 4 * k4 + k, then end(block), for the four blocks of a half. Bit 0 of `block` is `odd`.
+    template <class F, class E>
+    ESIMD_INLINE static void half_of(const uint32_t* t, const es::simd<uint32_t, 64>& head, const es::simd<uint32_t, 128>& qh, int half, F&& f,
+                                     E&& end) SYCL_ESIMD_FUNCTION {
+        #pragma unroll 1
+        for (int v = half * 2; v < half * 2 + 2; ++v) {
+            const es::simd<uint32_t, 128> ql = words<128>(t + 192 + v * 128);
+            es::simd<float, 16> d1, m1, d2, m2;
+            dp::decode_k45_scales_16(head, v, d1, m1, d2, m2);
+            #pragma unroll
+            for (int odd = 0; odd < 2; ++odd) {
+                es::simd<uint32_t, 128> u = ((ql >> uint32_t(odd) * 4u) & 0x0F0F0F0Fu) | (((qh >> uint32_t(v * 2 + odd)) & 0x01010101u) << 4u);
+                const es::simd<float, 16> ds = odd ? d2 : d1, off = -(odd ? m2 : m1);
+                #pragma unroll
+                for (int k4 = 0; k4 < 8; ++k4) {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const es::simd<uint32_t, 16> q = (u.template select<16, 1>(k4 * 16) >> uint32_t(k * 8)) & 0xFFu;
+                        f(odd, k4, k, es::simd<float, 16>(esx::fma<float, 16>(es::simd<float, 16>(q), ds, off)));
+                    }
+                }
+                end(v * 2 + odd);
+            }
+        }
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto al64 = es::properties{es::alignment<64>};
+        const size_t id = it.get_global_id(0);
+        if (id >= size_t(nb) * size_t(bands)) return;
+        const size_t band = id / size_t(nb), b = id % size_t(nb), tile = b * size_t(bands) + band;
+        const uint32_t* const t = w + id * Q5::WORDS;
+        const es::simd<uint32_t, 64> head = words<64>(t);
+        const es::simd<uint32_t, 128> qh = words<128>(t + 64);
+        const auto nothing = [](int) SYCL_ESIMD_FUNCTION {};
+        if constexpr (IS_Q2) {
+            es::simd<uint32_t, 16> scales = 0u;
+            #pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                // Lloyd-Max for a Gaussian, then two rounds of least squares.
+                es::simd<float, 16> sum = 0.0f;
+                half_of(t, head, qh, half, [&](int, int, int, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION { sum = esx::fma<float, 16>(v, v, sum); }, nothing);
+                es::simd<float, 16> s = es::sqrt_ieee(es::simd<float, 16>(sum * (1.0f / 128.0f))) * 0.4528f;
+                #pragma unroll 1
+                for (int round = 0; round < 2; ++round) {
+                    const es::simd<float, 16> cut = s * 2.0f;
+                    es::simd<float, 16> num = 0.0f, den = 0.0f;
+                    half_of(t, head, qh, half, [&](int, int, int, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION {
+                        const es::simd<float, 16> a = es::abs(v);
+                        const es::simd_mask<16> outer = a > cut;
+                        es::simd<float, 16> q = 1.0f, qq = 1.0f;
+                        q.merge(3.0f, outer), qq.merge(9.0f, outer);
+                        num = esx::fma<float, 16>(a, q, num);
+                        den += qq;
+                    }, nothing);
+                    s = es::div_ieee(num, den);
+                }
+                s.merge(0.0f, !(s >= 0.0f));
+                es::simd<hf, 16> d = es::simd<float, 16>(es::min(s, es::simd<float, 16>(65504.0f)));
+                const es::simd<float, 16> cut = es::simd<float, 16>(d) * 2.0f;
+                scales |= es::simd<uint32_t, 16>(d.template bit_cast_view<uint16_t>()) << uint32_t(half * 16);
+                es::simd<uint32_t, 32> out = 0u;
+                half_of(t, head, qh, half, [&](int odd, int k4, int k, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION {
+                    es::simd<uint32_t, 16> q = 3u;
+                    q.merge(2u, v < cut), q.merge(1u, v < 0.0f), q.merge(0u, v < -cut);
+                    if (odd) q ^= 3u;
+                    out.template select<16, 1>(k4 / 4 * 16) |= q << uint32_t(k * 8 + k4 % 4 * 2);
+                }, [&](int block) SYCL_ESIMD_FUNCTION {
+                    es::block_store<uint32_t, 32>(raw + tile * 256 + size_t(block) * 32, out, al64);
+                    out = 0u;
+                });
+            }
+            es::block_store<uint32_t, 16>(hdr + tile * 16, scales, al64);
+        } else {
+            es::simd<float, 16> sum = 0.0f;
+            #pragma unroll 1
+            for (int half = 0; half < 2; ++half)
+                half_of(t, head, qh, half, [&](int, int, int, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION { sum += es::simd<float, 16>(es::abs(v)); }, nothing);
+            es::simd<float, 16> s1 = sum * (1.0f / 256.0f);
+            s1.merge(0.0f, !(s1 >= 0.0f));
+            es::simd<hf, 16> d = es::simd<float, 16>(es::min(s1, es::simd<float, 16>(65504.0f)));
+            es::simd<uint32_t, 16> out = 0u;
+            #pragma unroll 1
+            for (int half = 0; half < 2; ++half)
+                half_of(t, head, qh, half, [&](int odd, int k4, int k, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION {
+                    es::simd<uint32_t, 16> q = 0u;
+                    q.merge(1u, v >= 0.0f);
+                    if (odd) q ^= 1u;
+                    out |= q << uint32_t(k * 8 + k4);
+                }, [&](int block) SYCL_ESIMD_FUNCTION {
+                    es::block_store<uint32_t, 16>(raw + tile * 128 + size_t(block) * 16, out, al64);
+                    out = 0u;
+                });
+            es::block_store<uint32_t, 8>(hdr + tile * 8, es::simd<uint32_t, 8>(d.template bit_cast_view<uint32_t>()), es::properties{es::alignment<32>});
+        }
+    }
+};
+// w: N x K in the tiles of Q5_K. shadow: shadow_bytes() of device memory on a line of 256 bytes. False: nothing was submitted.
+[[nodiscard]] inline bool build_shadow_from_q5k(sycl::queue& q, Shadow mode, const uint8_t* w, int N, int K, uint8_t* shadow) {
+    if (!q.is_in_order() || !shadow_shape_ok(mode, N, K) || !shadow || (uintptr_t(shadow) & 255u)) return false;
+    const Span spans[] = {{shadow, shadow_bytes(mode, N, K)}, {w, weight_bytes(GGML_Q5_K, N, K)}};
+    if (!spans_ok(spans, 1)) return false;
+    const auto go = [&]<bool IS_Q2>() {
+        using Kr = ShadowBuildKernel<IS_Q2>;
+        const int nb = K / 256, bands = N / 16;
+        q.parallel_for(sycl::nd_range<1>(align_up(size_t(nb) * size_t(bands), Kr::WG), Kr::WG),
+                       Kr{{}, reinterpret_cast<const uint32_t*>(w), reinterpret_cast<uint32_t*>(shadow),
+                          reinterpret_cast<uint32_t*>(shadow + shadow_hdr_offset(mode, N, K)), nb, bands});
+    };
+    if (mode == Shadow::q2) go.template operator()<true>();
+    else go.template operator()<false>();
+    return true;
+}
+
+// The parts of logits_buf, each on a line of 64 bytes. The merge reads partials from its start.
+struct ShadowLayout {
+    int slots;   // of `selected`: a multiple of 4
+    size_t band_best, sums, seen, ranked, selected, count, order, bytes;
+};
+inline constexpr ShadowLayout shadow_layout(int bands, int K, int M, int cap) noexcept {
+    ShadowLayout l{};
+    l.slots = int(align_up(size_t(cap), 4));
+    size_t at = df2_head_topk_partials_bytes(cap, M);
+    const auto take = [&at](size_t bytes) { const size_t p = at; at += align_up(bytes, 64); return p; };
+    l.band_best = take(size_t(M) * size_t(bands) * sizeof(float));                  // [M][bands]
+    l.sums = take(size_t(K / 128) * kShadowMaxRows * sizeof(int32_t));              // [K / 128][16]
+    l.seen = take(align_up(size_t(bands), 32) / 8);                                 // one bit per band
+    l.ranked = take(size_t(M) * kShadowMaxKeep * sizeof(uint16_t));                 // [M][128]: the bands a row keeps, the best first, then kNoBand
+    l.selected = take(size_t(l.slots) * sizeof(uint16_t));
+    l.count = take(sizeof(uint32_t));
+    l.order = take(size_t(bands) * sizeof(uint32_t));                               // written only where there are more than cap bands
+    l.bytes = at;
+    return l;
+}
+static_assert(shadow_layout(12628, 6656, 15, 512).bytes < 1200000);   // of the 12 MB of 15 rows of logits
+
+// Pointers into logits_buf for one launch.
+struct ShadowWork {
+    sampler::Cand* partials;
+    float* band_best;
+    int32_t* sums;
+    uint32_t* seen;
+    uint16_t* ranked;
+    uint16_t* selected;
+    uint32_t* count;
+    uint32_t* order;
+    int bands, M, cap, slots;
+};
+inline ShadowWork shadow_work(void* buf, int bands, int K, int M, int cap) noexcept {
+    const ShadowLayout l = shadow_layout(bands, K, M, cap);
+    auto* const p = static_cast<uint8_t*>(buf);
+    return {reinterpret_cast<sampler::Cand*>(p), reinterpret_cast<float*>(p + l.band_best), reinterpret_cast<int32_t*>(p + l.sums),
+            reinterpret_cast<uint32_t*>(p + l.seen), reinterpret_cast<uint16_t*>(p + l.ranked), reinterpret_cast<uint16_t*>(p + l.selected),
+            reinterpret_cast<uint32_t*>(p + l.count), reinterpret_cast<uint32_t*>(p + l.order), bands, M, cap, l.slots};
+}
+
+// Sums of the int8 x per 128 K, zero for the rows from M to 15. One thread per 256 K. The first also clears `seen`: one launch less.
+struct ShadowSumsKernel : Props {
+    const int8_t* x;
+    int32_t* sums;
+    uint32_t* seen;
+    int K, M, seen_lines;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto al64 = es::properties{es::alignment<64>};
+        constexpr auto al4 = es::properties{es::alignment<4>};
+        const int b = int(it.get_global_id(0));
+        #pragma unroll 1
+        for (int m = 0; m < kShadowMaxRows; ++m) {
+            es::simd<int32_t, 2> s = 0;
+            if (m < M) {
+                es::simd<int16_t, 256> v = es::block_load<int8_t, 256>(x + size_t(m) * K + size_t(b) * 256, al64);
+                s[0] = es::reduce<int32_t>(es::simd<int16_t, 128>(v.template select<128, 1>(0)), std::plus<>());
+                s[1] = es::reduce<int32_t>(es::simd<int16_t, 128>(v.template select<128, 1>(128)), std::plus<>());
+            }
+            es::block_store<int32_t, 1>(sums + size_t(b) * 32 + m, es::simd<int32_t, 1>(s.template select<1, 1>(0)), al4);
+            es::block_store<int32_t, 1>(sums + size_t(b) * 32 + 16 + m, es::simd<int32_t, 1>(s.template select<1, 1>(1)), al4);
+        }
+        if (b == 0) {
+            const es::simd<uint32_t, 16> zero = 0u;
+            #pragma unroll 1
+            for (int i = 0; i < seen_lines; ++i) es::block_store<uint32_t, 16>(seen + size_t(i) * 16, zero, al64);
+        }
+    }
+};
+
+// band_best[m][band] = the largest score of the 16 rows of the shadow band for row m of x. One thread per band.
+template <bool IS_Q2>
+struct ShadowScanKernel : Props {
+    static constexpr int WG = 4;
+    static constexpr size_t RAW = shadow_raw_dwords(IS_Q2 ? Shadow::q2 : Shadow::q1), HDR = shadow_hdr_dwords(IS_Q2 ? Shadow::q2 : Shadow::q1);
+    const uint32_t *raw, *hdr;
+    const int8_t* x;
+    const float* scale;   // [K / 256][pad]
+    const int32_t* sums;
+    float* band_best;
+    int K, M, pad, bands;
+
+    ESIMD_INLINE es::simd<uint32_t, 128> rows_of_x(int k) const SYCL_ESIMD_FUNCTION {   // 32 K of 16 rows, zero from M on
+        const unsigned width = unsigned(K) - 1u;
+        return esx::lsc_load_2d<uint32_t, 8, 16, 1, false, false>(reinterpret_cast<const uint32_t*>(x), width, unsigned(M) - 1u, width, k / 4, 0);
+    }
+    ESIMD_INLINE static void add(es::simd<int32_t, 128>& s, es::simd<uint32_t, 128>& codes, es::simd<uint32_t, 128>& v, int half) SYCL_ESIMD_FUNCTION {
+        s = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(s, es::simd<int8_t, 512>(codes.template bit_cast_view<int8_t>()),
+                                                               es::simd<int8_t, 256>(v.template bit_cast_view<int8_t>().template select<256, 1>(half * 256)));
+    }
+    // acc += (2 s - off) * d * scale
+    ESIMD_INLINE static void close(Acc& acc, es::simd<int32_t, 128>& s, const es::simd<int32_t, 8>& off, const es::simd<float, 16>& d,
+                                   const es::simd<float, 8>& sc) SYCL_ESIMD_FUNCTION {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const es::simd<float, 16> v = es::simd<int32_t, 16>(s.template select<16, 1>(r * 16) * 2 - int32_t(off[r]));
+            acc.template select<16, 1>(r * 16) = esx::fma<float, 16>(v, es::simd<float, 16>(d * float(sc[r])), acc.template select<16, 1>(r * 16));
+        }
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto al64 = es::properties{es::alignment<64>};
+        constexpr auto al4 = es::properties{es::alignment<4>};
+        const int band = int(it.get_global_id(0));
+        if (band >= bands) return;
+        const bool two = M > 8;
+        Acc a0 = 0.0f, a1 = 0.0f;
+        #pragma unroll 1
+        for (int b = 0; b < K / 256; ++b) {
+            const size_t tile = size_t(b) * size_t(bands) + size_t(band);
+            const uint32_t* const t = raw + tile * RAW;
+            es::simd<uint32_t, HDR> h = words<int(HDR), kPastL2>(hdr + tile * HDR);
+            es::simd<float, 16> sc = es::block_load<float, 16>(scale + size_t(b) * pad, al64);
+            es::simd<int32_t, 32> sx = es::block_load<int32_t, 32>(sums + size_t(b) * 32, al64);
+            if constexpr (IS_Q2) {
+                #pragma unroll 1
+                for (int half = 0; half < 2; ++half) {
+                    es::simd<uint32_t, 128> c = words<128, kPastL2>(t + half * 128);
+                    es::simd<int32_t, 128> s0 = 0, s1 = 0;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        es::simd<uint32_t, 128> u;
+                        #pragma unroll
+                        for (int k4 = 0; k4 < 8; ++k4)
+                            u.template select<16, 1>(k4 * 16) = (c.template select<16, 1>((i * 2 + k4 / 4) * 16) >> uint32_t(k4 % 4 * 2)) & 0x03030303u;
+                        es::simd<uint32_t, 128> v = rows_of_x(b * 256 + half * 128 + i * 32);
+                        add(s0, u, v, 0);
+                        if (two) add(s1, u, v, 1);
+                    }
+                    es::simd<uint16_t, 16> bits = es::simd<uint32_t, 16>(h >> uint32_t(half * 16)) & 0xFFFFu;
+                    const es::simd<float, 16> d = es::simd<hf, 16>(bits.template bit_cast_view<hf>());
+                    es::simd<int32_t, 16> off = sx.template select<16, 1>(half * 16) * 3;
+                    close(a0, s0, off.template select<8, 1>(0), d, sc.template select<8, 1>(0));
+                    if (two) close(a1, s1, off.template select<8, 1>(8), d, sc.template select<8, 1>(8));
+                }
+            } else {
+                es::simd<uint32_t, 128> c = words<128, kPastL2>(t);
+                es::simd<int32_t, 128> s0 = 0, s1 = 0;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    es::simd<uint32_t, 128> u;
+                    #pragma unroll
+                    for (int k4 = 0; k4 < 8; ++k4) u.template select<16, 1>(k4 * 16) = (c.template select<16, 1>(i * 16) >> uint32_t(k4)) & 0x01010101u;
+                    es::simd<uint32_t, 128> v = rows_of_x(b * 256 + i * 32);
+                    add(s0, u, v, 0);
+                    if (two) add(s1, u, v, 1);
+                }
+                const es::simd<float, 16> d = es::simd<hf, 16>(h.template bit_cast_view<hf>());
+                es::simd<int32_t, 16> off = sx.template select<16, 1>(0) + sx.template select<16, 1>(16);
+                close(a0, s0, off.template select<8, 1>(0), d, sc.template select<8, 1>(0));
+                if (two) close(a1, s1, off.template select<8, 1>(8), d, sc.template select<8, 1>(8));
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < M) es::block_store<float, 1>(band_best + size_t(r) * bands + band,
+                                                 es::simd<float, 1>(es::hmax<float>(es::simd<float, 16>(a0.template select<16, 1>(r * 16))) + 0.0f), al4);
+            if (r + 8 < M) es::block_store<float, 1>(band_best + size_t(r + 8) * bands + band,
+                                                     es::simd<float, 1>(es::hmax<float>(es::simd<float, 16>(a1.template select<16, 1>(r * 16))) + 0.0f), al4);
+        }
+    }
+};
+
+// Bands in the order of selection: the larger key first, by score and then by the lower index, so no two keys are equal. 0: NaN.
+inline uint32_t shadow_order(float v) noexcept {
+    uint32_t u = sycl::bit_cast<uint32_t>(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
+    if (!(u & 0x7FFFFFFFu)) u = 0u;   // -0.0 is +0.0
+    return u & 0x80000000u ? ~u : u | 0x80000000u;
+}
+inline uint64_t shadow_key(uint32_t order, uint32_t band) noexcept { return order ? (uint64_t(order) << 16) | (0xFFFFu - band) : 0u; }
+
+// The smallest of the `want` largest keys. The keys are distinct, there are more than `want` >= 1 of them, and lo and hi are the smallest and
+// the largest. each(f) calls f(key) for the keys of this work-item. Radix search from the first bit in which two keys differ, 8 bits a round; it
+// ends as soon as a bin border is the border. hist: 256 counters in SLM, for a work-group of 256.
+template <class Each>
+inline uint64_t shadow_cut(const sycl::nd_item<1>& it, const sycl::local_accessor<uint32_t, 1>& hist, uint32_t want, uint64_t lo, uint64_t hi,
+                           const Each& each) {
+    const auto group = it.get_group();
+    const uint32_t tid = uint32_t(it.get_local_id(0));
+    int shift = 64 - int(sycl::clz(lo ^ hi));   // the bits below it are open
+    uint64_t prefix = hi >> shift;
+    for (;;) {
+        const int bits = sycl::min(8, shift), low = shift - bits;
+        hist[tid] = 0;
+        sycl::group_barrier(group);
+        each([&](uint64_t key) {
+            if (key >> shift != prefix) return;
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(
+                hist[uint32_t(key >> low) & ((1u << bits) - 1u)]).fetch_add(1u);
+        });
+        sycl::group_barrier(group);
+        const uint32_t bin = 255u - tid, n = hist[bin];   // from the top
+        const uint32_t above = sycl::exclusive_scan_over_group(group, n, sycl::plus<uint32_t>());
+        const uint32_t at = sycl::reduce_over_group(group, above + n >= want ? tid : 255u, sycl::minimum<uint32_t>());
+        const uint32_t before = sycl::reduce_over_group(group, tid == at ? above : 0u, sycl::plus<uint32_t>());
+        const uint32_t inside = sycl::reduce_over_group(group, tid == at ? n : 0u, sycl::plus<uint32_t>());
+        sycl::group_barrier(group);
+        prefix = (prefix << bits) | (255u - at);
+        want -= before;
+        shift = low;
+        if (inside == want || shift == 0) return prefix << shift;
+    }
+}
+
+// Marks exactly the min(keep, bands that are no NaN) best bands of a row of x, or band 0 where all are NaN. One work-group per row.
+struct ShadowSelectKernel {
+    static constexpr int WG = 256;
+    const float* band_best;
+    uint32_t* seen;
+    uint16_t* ranked;
+    int bands, keep;
+    sycl::local_accessor<uint32_t, 1> hist;
+    sycl::local_accessor<uint64_t, 1> kept;   // [kShadowMaxKeep]
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>,
+                                                           sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto group = it.get_group();
+        const int m = int(it.get_group(0)), tid = int(it.get_local_id(0));
+        const float* const row = band_best + size_t(m) * size_t(bands);
+        const auto each = [&](const auto& f) {
+            for (int b = tid; b < bands; b += WG)
+                if (const uint64_t key = shadow_key(shadow_order(row[b]), uint32_t(b))) f(key);
+        };
+        uint32_t live = 0;
+        uint64_t lo = ~uint64_t(0), hi = 0;
+        each([&](uint64_t key) { ++live, lo = sycl::min(lo, key), hi = sycl::max(hi, key); });
+        live = sycl::reduce_over_group(group, live, sycl::plus<uint32_t>());
+        lo = sycl::reduce_over_group(group, lo, sycl::minimum<uint64_t>());
+        hi = sycl::reduce_over_group(group, hi, sycl::maximum<uint64_t>());
+        uint16_t* const list = ranked + size_t(m) * kShadowMaxKeep;
+        const auto mark = [&](uint32_t b) {
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space>(
+                seen[b / 32]).fetch_or(1u << (b % 32));
+        };
+        if (!live) {
+            if (tid == 0) mark(0);
+            if (tid < kShadowMaxKeep) list[tid] = tid ? kNoBand : uint16_t(0);
+            return;
+        }
+        const uint64_t cut = live <= uint32_t(keep) ? lo : shadow_cut(it, hist, uint32_t(keep), lo, hi, each);
+        // At most `keep` keys. They come in any order, the rank of each is the number of larger ones.
+        if (tid == 0) hist[0] = 0;
+        sycl::group_barrier(group);
+        each([&](uint64_t key) {
+            if (key < cut) return;
+            mark(0xFFFFu - uint32_t(key & 0xFFFFu));
+            kept[sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(
+                hist[0]).fetch_add(1u)] = key;
+        });
+        sycl::group_barrier(group);
+        const int n = int(hist[0]);
+        if (tid < n) {
+            const uint64_t own = kept[tid];
+            int rank = 0;
+            for (int i = 0; i < n; ++i) rank += kept[i] > own;
+            list[rank] = uint16_t(0xFFFFu - uint32_t(own & 0xFFFFu));
+        } else if (tid < kShadowMaxKeep) {
+            list[tid] = kNoBand;
+        }
+    }
+};
+
+// The marked bands in ascending order, kNoBand in the slots behind them. If there are more than cap: the best band of every row, then the second
+// of every row and so on, and of the last such round the lower bands. So every row keeps about the same number, whatever the size of
+// its scores. (By the distance to the best score of a row, the rows with small scores took the room of the others.) One work-group.
+struct ShadowCompactKernel {
+    static constexpr int WG = 256;
+    ShadowWork a;
+    sycl::local_accessor<uint32_t, 1> keep, hist;   // [bands / 32], [256]
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>,
+                                                           sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto group = it.get_group();
+        const int tid = int(it.get_local_id(0)), words32 = (a.bands + 31) / 32;
+        const auto each_band = [&](const auto& f) {
+            for (int w = tid; w < words32; w += WG)
+                for (uint32_t bits = keep[w]; bits; bits &= bits - 1u) f(uint32_t(w) * 32u + uint32_t(sycl::ctz(bits)));
+        };
+        uint32_t total = 0;
+        for (int w = tid; w < words32; w += WG) {
+            const uint32_t bits = a.seen[w];
+            keep[w] = bits;
+            total += sycl::popcount(bits);
+        }
+        total = sycl::reduce_over_group(group, total, sycl::plus<uint32_t>());
+        if (total > uint32_t(a.cap)) {
+            each_band([&](uint32_t b) { a.order[b] = 0; });
+            sycl::group_barrier(group, sycl::memory_scope::device);
+            for (int i = tid; i < a.M * kShadowMaxKeep; i += WG)   // 128 for the best band of a row, 1 for the last
+                if (const uint16_t b = a.ranked[i]; b != kNoBand)
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space>(
+                        a.order[b]).fetch_max(uint32_t(kShadowMaxKeep - i % kShadowMaxKeep));
+            sycl::group_barrier(group, sycl::memory_scope::device);
+            uint64_t lo = ~uint64_t(0), hi = 0;
+            each_band([&](uint32_t b) {
+                const uint64_t key = shadow_key(a.order[b], b);
+                lo = sycl::min(lo, key), hi = sycl::max(hi, key);
+            });
+            lo = sycl::reduce_over_group(group, lo, sycl::minimum<uint64_t>());
+            hi = sycl::reduce_over_group(group, hi, sycl::maximum<uint64_t>());
+            const uint64_t cut = shadow_cut(it, hist, uint32_t(a.cap), lo, hi, [&](const auto& f) {
+                each_band([&](uint32_t b) { f(shadow_key(a.order[b], b)); });
+            });
+            each_band([&](uint32_t b) { if (shadow_key(a.order[b], b) < cut) keep[b / 32] &= ~(1u << (b % 32)); });   // its own words
+        }
+        uint32_t base = 0;
+        for (int w0 = 0; w0 < words32; w0 += WG) {
+            const int w = w0 + tid;
+            uint32_t bits = w < words32 ? keep[w] : 0u;
+            const uint32_t n = uint32_t(sycl::popcount(bits));
+            uint32_t at = base + sycl::exclusive_scan_over_group(group, n, sycl::plus<uint32_t>());
+            for (; bits; bits &= bits - 1u) a.selected[at++] = uint16_t(uint32_t(w) * 32u + uint32_t(sycl::ctz(bits)));
+            base += sycl::reduce_over_group(group, n, sycl::plus<uint32_t>());
+        }
+        for (int i = tid; i < a.slots; i += WG)
+            if (uint32_t(i) >= base) a.selected[i] = kNoBand;
+        if (tid == 0) *a.count = base;
+    }
+};
+
+// Stage 2: the arithmetic of the full launch, on the bands of `selected`.
+struct ShadowRescoreKernel : Df2HeadTopKPartKernel<Q5, kPastL2> {
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>();
+        run<true>(it);
+    }
+};
+
+struct Df2ShadowArgs {
+    Shadow mode = Shadow::off;
+    const uint8_t* shadow = nullptr;     // build_shadow_from_q5k() of w
+    const uint8_t* w = nullptr;          // Q5_K in tiles (vocab x K)
+    const float* x = nullptr;            // [M, K]
+    void* act_scratch = nullptr;         // kq::scratch_bytes(M, K)
+    size_t act_cap = 0;
+    float* logits_buf = nullptr;         // shadow_layout().bytes of room, and no logits afterwards
+    size_t logits_cap = 0;
+    sampler::Cand* cand_out = nullptr;   // [M * 16]
+    uint32_t* counts_out = nullptr;      // [M]
+    int vocab = 0, K = 0, M = 0;         // M: 2 .. 16
+    int keep = 32;                       // bands per row of x: 1 .. 128
+    int cap = kShadowMaxCap;             // bands of all rows: M .. 512
+    int bands() const noexcept { return vocab / 16; }
+    int most() const noexcept { return std::min(cap, bands()); }
+};
+inline bool df2_shadow_ok(const Df2ShadowArgs& a) noexcept {
+    if (!shadow_shape_ok(a.mode, a.vocab, a.K) || a.M < 2 || a.M > kShadowMaxRows || a.keep < 1 || a.keep > kShadowMaxKeep || a.cap < a.M || a.cap > kShadowMaxCap ||
+        !a.shadow || !a.w || !a.x || !a.act_scratch || !a.logits_buf || !a.cand_out || !a.counts_out ||
+        (uintptr_t(a.shadow) & 255u) || ((uintptr_t(a.w) | uintptr_t(a.x) | uintptr_t(a.act_scratch) | uintptr_t(a.logits_buf)) & 63u))
+        return false;
+    const size_t act = scratch_bytes(a.M, a.K), room = shadow_layout(a.bands(), a.K, a.M, a.most()).bytes;
+    if (a.act_cap < act || a.logits_cap < room) return false;
+    const Span spans[] = {
+        {a.act_scratch, act},
+        {a.logits_buf, room},
+        {a.cand_out, size_t(a.M) * kDf2HeadTopK * sizeof(sampler::Cand)},
+        {a.counts_out, size_t(a.M) * sizeof(uint32_t)},
+        {a.x, row_floats(a.M, a.K)},
+        {a.w, weight_bytes(GGML_Q5_K, a.vocab, a.K)},
+        {a.shadow, shadow_bytes(a.mode, a.vocab, a.K)},
+    };
+    return spans_ok(spans, 4);
+}
+// The steps, for rows that launch_quant() has rounded. scale: [K / 256][pad32(M)] behind x.
+inline void launch_shadow_scan(sycl::queue& q, const Df2ShadowArgs& a, const ShadowWork& k) {
+    const auto* const x = static_cast<const int8_t*>(a.act_scratch);
+    const auto* const scale = reinterpret_cast<const float*>(x + size_t(a.M) * a.K);
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(a.K / 256), 1), ShadowSumsKernel{{}, x, k.sums, k.seen, a.K, a.M, (k.bands + 511) / 512}));
+    const auto go = [&]<bool IS_Q2>() {
+        using Kr = ShadowScanKernel<IS_Q2>;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(align_up(size_t(k.bands), Kr::WG), Kr::WG),
+                                 Kr{{}, reinterpret_cast<const uint32_t*>(a.shadow),
+                                    reinterpret_cast<const uint32_t*>(a.shadow + shadow_hdr_offset(a.mode, a.vocab, a.K)), x, scale, k.sums,
+                                    k.band_best, a.K, a.M, pad32(a.M), k.bands}));
+    };
+    if (a.mode == Shadow::q2) go.template operator()<true>();
+    else go.template operator()<false>();
+}
+inline void launch_shadow_select(sycl::queue& q, const ShadowWork& k, int keep) {
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> hist(256, h);
+        sycl::local_accessor<uint64_t, 1> kept(kShadowMaxKeep, h);
+        h.parallel_for(sycl::nd_range<1>(size_t(k.M) * ShadowSelectKernel::WG, ShadowSelectKernel::WG),
+                       ShadowSelectKernel{k.band_best, k.seen, k.ranked, k.bands, keep, hist, kept});
+    }));
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> bits(size_t(k.bands + 31) / 32, h), hist(256, h);
+        h.parallel_for(sycl::nd_range<1>(ShadowCompactKernel::WG, ShadowCompactKernel::WG), ShadowCompactKernel{k, bits, hist});
+    }));
+}
+inline void launch_shadow_rescore(sycl::queue& q, const Df2ShadowArgs& a, const ShadowWork& k) {
+    Args gemm{};
+    gemm.w0 = a.w;
+    gemm.K = a.K;
+    gemm.M = a.M;
+    gemm.x = static_cast<const int8_t*>(a.act_scratch);
+    gemm.scale = reinterpret_cast<const float*>(gemm.x + size_t(a.M) * a.K);
+    gemm.pad = pad32(a.M);
+    const int groups = k.slots / 4;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(k.slots), ShadowRescoreKernel::WG),
+                             ShadowRescoreKernel{{{}, gemm, k.selected, k.partials, k.slots, 0, nullptr, nullptr, nullptr}}));
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint16_t, 1> heads(sycl::range<1>(size_t(groups)), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(a.M) * Df2HeadTopKMergeKernel::WG, Df2HeadTopKMergeKernel::WG),
+                       Df2HeadTopKMergeKernel{k.partials, a.cand_out, a.counts_out, a.M, groups, heads});
+    }));
+}
+// The candidates of try_df2_head_topk() over the whole vocabulary, but for the bands that the shadow misses. The host waits for nothing: the
+// number of bands stays on the device. False: nothing was submitted.
+[[nodiscard]] inline bool try_df2_shadow_head_topk(sycl::queue& q, const Df2ShadowArgs& a) {
+    if (!q.is_in_order() || !df2_shadow_ok(a)) return false;
+    const ShadowWork k = shadow_work(a.logits_buf, a.bands(), a.K, a.M, a.most());
+    launch_quant(q, a.x, a.act_scratch, a.M, a.K);
+    launch_shadow_scan(q, a, k);
+    launch_shadow_select(q, k, a.keep);
+    launch_shadow_rescore(q, a, k);
     return true;
 }
 

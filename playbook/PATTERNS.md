@@ -73,6 +73,13 @@ How to use: profile first to classify the active bottleneck, pick a pattern whos
 - **Known failure modes:** Summing conditional probabilities without survival overvalues deep tokens; shrinking `K` on DRAM-flat models cuts accepted tokens per step while saving almost no verify time.
 - **Example reference:** Muse Wave-2AE `StepKCalib` (`B70_MUSE_STEPK_CALIB`, default `0`) and survival fix (`results/muse-glimmer-1x-wave2ae.md`).
 
+### Screened Low-Bit Full-Vocab Shadow Head + Per-Band Exact Rescore
+- **Mechanism:** Build a compact low-bit copy of the LM-head weights in a separate-plane aligned K-major layout (group centroids/scales in plane 0, packed codes in plane 1); compute approximate logits with quantized activations using `q` DPAS (closing each tile once via `sum(x)` with zero per-element ALU correction), pick the best band per partition by `band_max`, hand the top `16×` candidate count over in L2, and run exact target-weight DPAS rescore per band — exploiting cache-line amplification (`16×` more exact candidates reloaded from already-fetched lines at `0` extra DRAM bytes).
+- **When it wins:** Speculative draft heads whose full-precision LM projection over a large vocabulary is a large per-step latency/DRAM bottleneck, especially where a fixed static shortlist (`TOPK=k`) overfits frequent tokens and collapses on out-of-distribution prompts.
+- **Preconditions / Cost:** Persistent shadow copy costs extra VRAM (`~0.18–0.36 GB` for a 202K-vocab head at 1–2 bits); Lloyd-Max optimal-level quantization beats absmax on scale MSE and lifts recall at 1–2 bits; exact band rescore must run on the unchanged target weights and verification must remain target-model greedy (`100%` `0-ULP` in Lossless mode). Screening only selects which tokens get exact logits — never skip exact target verification for tokens outside the shadow candidate set unless the mode explicitly allows lossy drafting.
+- **Known failure modes:** 1-bit screening has lower top-16 recall under sharper logits scaling (`alpha` high), causing Balanced arms to lose accepted tokens if `sh2` is forced where `sh1` wins; scattered gather-rescore can be slower than contiguous band-DPAS rescore despite fewer rows; static `TOPK` shortlists look good on standard prompts yet regress OOD throughput badly.
+- **Example reference:** Muse Wave-2AF `B70_MUSE_DF2_SHADOW_HEAD=1|2` (`Q2_SYM128` `1.933x`, `Q1_SYM256` `2.846x` standalone; Lossless `0-ULP`, OOD `+1.56%` to `+4.09%` with zero OOD collapse vs closed `TOPK=1`) (`results/muse-glimmer-1x-wave2af.md`).
+
 ## 4. Attention & Long Context
 
 ### Paired SIMD Folds and Compact Quantized KV Paths with Honest Mode Scoping

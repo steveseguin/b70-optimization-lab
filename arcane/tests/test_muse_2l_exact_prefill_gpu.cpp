@@ -7,8 +7,8 @@
 //   (-DMUSE_2L_GEN_REF=1)  build golden /tmp/muse_2l_ref/ref_*.bin, packed weights w_*.bin and baseline bench.txt
 //   (default)              run 0-ULP verification, refusal/alignment/edge checks and cold-DRAM bench (128 MiB L2 flush). Every matrix y0 .. y3
 //                          is compared, and M = 257, 511, 513 around the bands of 256 rows on the goldens of M = 512 (odd_bands)
-//                          Then Wave-2AD V3 against V2 (v3_parity). B70_MUSE_EXACT_TEAM_V3=0, B70_MUSE_EXACT_TEAM_Q5_V3=0 and
-//                          B70_MUSE_EXACT_TEAM_V2=0 are read once per process: run the test again with each of them for the rollbacks
+//                          Then Wave-2AD V3 against V2 (v3_parity). B70_MUSE_EXACT_TEAM_V3=0, B70_MUSE_EXACT_TEAM_V2=0 and
+//                          B70_MUSE_EXACT_TEAM_Q5_V3=1 (Q5_K is on V2 without it) are read once per process: run the test again with each
 //   -DMUSE_2L_SWEEP=1      also loop variant = 1..24 (skipping any variant where try_launch_* returns false)
 //
 // CLI: --no-bench   --rounds N (default 5)   --no-ref-check (bench only)
@@ -976,13 +976,13 @@ static_assert(et::q6_v3_mt4(4096, 256, 256) && et::q6_v3_mt4(4096, 160, 129) && 
     const char* const v3 = std::getenv("B70_MUSE_EXACT_TEAM_V3");
     const char* const v2 = std::getenv("B70_MUSE_EXACT_TEAM_V2");
     const char* const q5 = std::getenv("B70_MUSE_EXACT_TEAM_Q5_V3");
-    check(et::team_q5_v3() == !(q5 && std::strcmp(q5, "0") == 0), "team_q5_v3() is B70_MUSE_EXACT_TEAM_Q5_V3");
+    check(et::team_q5_v3() == (q5 && std::strcmp(q5, "1") == 0), "team_q5_v3() is B70_MUSE_EXACT_TEAM_Q5_V3");
     check(et::team_v3() == !(v3 && std::strcmp(v3, "0") == 0), "team_v3() is B70_MUSE_EXACT_TEAM_V3");
     check(et::team_v2() == !(v2 && std::strcmp(v2, "0") == 0), "team_v2() is B70_MUSE_EXACT_TEAM_V2");
 
     struct Cell { int type, K; };
     // Q6_K: 1280 and 4096 take MT = 4 on long bands and MT = 2 without a hint on the others, 4352 the latter on all, 8448 the cached x.
-    // With B70_MUSE_EXACT_TEAM_Q5_V3=0 the Q5_K cell compares V2 with itself.
+    // Without B70_MUSE_EXACT_TEAM_Q5_V3=1 the Q5_K cell compares V2 with itself.
     const Cell cells[] = {{GGML_Q5_K, 1280}, {GGML_Q6_K, 1280}, {GGML_Q6_K, 4096}, {GGML_Q6_K, 4352}, {GGML_Q6_K, 8448}, {GGML_Q8_0_P, 1280}};
     // Mpad: to 32 rows, and to 16 where that is no multiple of 32. Q6_K has a band above 128 rows on such an Mpad only at 144 and 272,
     // which is where MT = 4 has to give way to MT = 2; 16 and 48 are short bands and take MT = 2 anyway. {385, 400} and {385, 416} cover
@@ -1083,7 +1083,7 @@ static_assert(et::q6_v3_mt4(4096, 256, 256) && et::q6_v3_mt4(4096, 160, 129) && 
     }
     std::printf("V3 PARITY: %d run calls, %zu NaN checks, default is %s\n", launches, nans,
                 !et::team_v2() ? "Wave-2L for Q5_K/Q6_K (B70_MUSE_EXACT_TEAM_V2=0)" : !et::team_v3() ? "V2 (B70_MUSE_EXACT_TEAM_V3=0)"
-                : et::team_q5_v3() ? "V3" : "V3, and V2 for Q5_K (B70_MUSE_EXACT_TEAM_Q5_V3=0)");
+                : et::team_q5_v3() ? "V3" : "V3, and V2 for Q5_K (B70_MUSE_EXACT_TEAM_Q5_V3 is not 1)");
     std::fflush(stdout);
 }
 #endif

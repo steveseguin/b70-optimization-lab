@@ -342,7 +342,7 @@ inline int parse_ddtree_nodes(const char* s) {
 }
 
 // Wave-2AE Track B: pure-CPU adaptive step-K and prompt-lookup bypass policies.
-// All switches default OFF so "=0" / unset is an exact fallback.
+// "=0" is an exact fallback of either. StepKCalib defaults OFF; the bypass is ON where it is unset since Wave-2AF.
 
 inline bool parse_stepk_calib_env(const char* v) {
     if (!v || !*v) return false;
@@ -351,11 +351,12 @@ inline bool parse_stepk_calib_env(const char* v) {
     return s == "1" || s == "true" || s == "on" || s == "yes";
 }
 
+// Unset or empty: on. Whatever is not one of the words below, "0", "off", "false" and "no" among them, is off.
 inline bool parse_pl_bypass_env(const char* v) {
-    if (!v || !*v) return false;
+    if (!v || !*v) return true;
     std::string s(v);
     for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-    return s == "1" || s == "true" || s == "on" || s == "yes";
+    return s == "auto" || s == "1" || s == "true" || s == "on" || s == "yes";
 }
 
 // Clamped positive integer helper (e.g. B70_MUSE_PL_ENTER / B70_MUSE_PL_STAY).

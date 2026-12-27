@@ -482,9 +482,9 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool stepk_policy_ = false;           // set by apply_spec_policy()
     muse::df2::StepKCalib stepk_calib_;
     bool stepk_calib_active() const { return stepk_policy_ && assistant_ && adaptive_draft_; }
-    // Wave-2AE, opt-in B70_MUSE_PL_BYPASS = 1 (default 0): where the context repeats a passage that the drafter's window of 2048 tokens no
-    // longer holds, what followed it there is the draft, and the drafter does not run. The target checks it like any other draft.
-    // It starts on a match of ..._ENTER tokens (default 8, 3 .. 32) and goes on while ..._STAY (default 3, 1 .. 16) match and are kept.
+    // Wave-2AE, B70_MUSE_PL_BYPASS = auto | 1 (default since Wave-2AF) | 0: where the context repeats a passage that the drafter's window of
+    // 2048 tokens no longer holds, what followed it there is the draft, and the drafter does not run. The target checks it like any other
+    // draft. It starts on a match of ..._ENTER tokens (default 8, 3 .. 32) and goes on while ..._STAY (default 3, 1 .. 16) match and are kept.
     const bool pl_bypass_env_ = muse::df2::parse_pl_bypass_env(std::getenv("B70_MUSE_PL_BYPASS"));
     muse::df2::WindowBypassPolicy pl_bypass_;   // its history is that of the K/V, tokens 0 .. pos_ - 1; no memory before the first of them
     bool has_kq_or_q8p_target_ = false;   // from the file: the first apply_spec_policy() runs before the weights are loaded
@@ -613,6 +613,14 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Wave-2W, B70_MUSE_DF2_HEAD_FAST_LL = 1 (default) | 0: under B70_MUSE_DF2_FAST_DRAFT=1 in Lossless, allow the drafter's head
     // projection to use kq_int8 (target verification remains 100% exact 0-ULP). Small rows < min_m stay on SimtXmx.
     const bool df2_head_fast_ll_ = env_flag("B70_MUSE_DF2_HEAD_FAST_LL", true);
+    // Wave-2AF, B70_MUSE_DF2_SHADOW_HEAD = 0 (default) | 1, q2 | 2, q1: a 2-bit (357 MB) or 1-bit (179 MB) copy of a Q5_K head chooses bands of 16
+    // rows, and the head itself scores these. Drafts only: a band that the copy misses can cost a draft, never change a token of the target.
+    // ..._BM (default 32 with q2 and 64 with q1, 16 .. 128): bands per row. ..._CAP (default 512, 64 .. 512): bands of all rows together. It takes the
+    // place of B70_MUSE_DF2_HEAD_TOPK and needs its room on the card on top of 64 MiB, or it stays off.
+    const muse::kq::Shadow df2_shadow_mode_ = muse::kq::parse_shadow_mode(std::getenv("B70_MUSE_DF2_SHADOW_HEAD"));
+    const int df2_shadow_bm_ = muse::kq::parse_shadow_bm(std::getenv("B70_MUSE_DF2_SHADOW_BM"), df2_shadow_mode_);
+    const int df2_shadow_cap_ = muse::kq::parse_shadow_cap(std::getenv("B70_MUSE_DF2_SHADOW_CAP"));
+    uint8_t* df2_shadow_buf_ = nullptr;   // belongs to devs_[0], which frees it. Null: off
     int df2_shortlist_ = 0;   // parsed only once head_topk is eligible (never breaks Q4_K / disabled configs)
     // B70_MUSE_DDTREE_FILL = 0 (default) | 1: a wide tree uses all its rows, unless B70_MUSE_DDTREE_CUT is set.
     // B70_MUSE_DDTREE_GRAFT = 1 (default) | 0: what followed the last tokens earlier in this context becomes a branch of the tree.
@@ -738,6 +746,64 @@ class MuseGlimmerGraph final : public ModelGraph {
         reset_df2_bands();
     }
 
+    // Frees what a card allocated since `mark`, unless committed.
+    struct DevRollback {
+        DeviceContext& dev;
+        size_t mark, used;
+        bool committed = false;
+        void release() {
+            if (committed || dev.allocs.size() == mark) return;
+            dev.q.wait();
+            while (dev.allocs.size() > mark) {
+                sycl::free(dev.allocs.back(), dev.ctx);
+                dev.allocs.pop_back();
+            }
+            dev.total_vram_bytes = used;
+        }
+        ~DevRollback() {
+            if (committed || dev.allocs.size() == mark) return;
+            try { release(); } catch (...) {}
+        }
+    };
+    // The shadow of head_ for df2_shadow_mode_, in at most `budget` bytes with 64 MiB to spare. False: nothing is left allocated, and `why`.
+    bool init_df2_shadow(size_t budget, std::string& why) {
+        auto& d = devs_[0];
+        if (!muse::kq::shadow_shape_ok(df2_shadow_mode_, head_.N, head_.K)) return why = "no shadow for the shape of this head", false;
+        const size_t bytes = muse::kq::shadow_bytes(df2_shadow_mode_, head_.N, head_.K), spare = size_t(64) << 20;
+        if (budget < bytes + spare)
+            return why = "needs " + std::to_string((bytes + spare) >> 20) + " MiB, " + std::to_string(budget >> 20) + " MiB left. " +
+                         (host_embed_ ? "Reduce --ctx" : "B70_MUSE_HOST_EMBED=1 or a smaller --ctx makes room"), false;
+        DevRollback rollback{d, d.allocs.size(), d.total_vram_bytes};
+        try {
+            d.allocs.reserve(d.allocs.size() + 1);
+            const size_t lim = d.vram_limit();
+            if (lim > 0 && d.total_vram_bytes + bytes > lim)
+                throw std::runtime_error("VRAM reserve limit exceeded for DFlash-2 shadow head");
+            uint8_t* const buf = sycl::aligned_alloc_device<uint8_t>(256, bytes ? bytes : 256, d.dev, d.ctx);
+            if (!buf) throw std::runtime_error("sycl::aligned_alloc_device OOM for DFlash-2 shadow head");
+            d.allocs.push_back(buf);
+            d.total_vram_bytes += bytes;
+            const bool ok = muse::kq::build_shadow_from_q5k(d.q, df2_shadow_mode_, head_.ptr, head_.N, head_.K, buf);
+            d.q.wait_and_throw();
+            if (!ok) {
+                rollback.release();
+                return why = "the build refused this head", false;
+            }
+            df2_shadow_buf_ = buf;
+            rollback.committed = true;
+            return true;
+        } catch (const sycl::exception& e) {
+            if (e.code() != sycl::errc::memory_allocation) throw;
+            why = e.what();
+        } catch (const std::bad_alloc& e) {
+            why = e.what();
+        } catch (const std::runtime_error& e) {   // alloc_dev(): no room, and nothing was submitted
+            why = e.what();
+        }
+        rollback.release();
+        return false;
+    }
+
     // The ranking for df2_shortlist_, or "": `why` says what is missing.
     static std::string find_df2_freq_file(std::string& why) {
         namespace fs = std::filesystem;
@@ -806,24 +872,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         if (bytes + id_bytes > budget)
             return why = "needs " + std::to_string((bytes + id_bytes) >> 20) + " MiB, " + std::to_string(budget >> 20) + " MiB left", false;
         const size_t mark = d.allocs.size(), used = d.total_vram_bytes;
-        struct Rollback {
-            decltype(d)& dev;
-            size_t mark, used;
-            bool committed = false;
-            void release() {
-                if (committed || dev.allocs.size() == mark) return;
-                dev.q.wait();
-                while (dev.allocs.size() > mark) {
-                    sycl::free(dev.allocs.back(), dev.ctx);
-                    dev.allocs.pop_back();
-                }
-                dev.total_vram_bytes = used;
-            }
-            ~Rollback() {
-                if (committed || dev.allocs.size() == mark) return;
-                try { release(); } catch (...) {}
-            }
-        } rollback{d, mark, used};
+        DevRollback rollback{d, mark, used};
         uint32_t* ids = nullptr;
         uint8_t* w = nullptr;
         try {
@@ -2072,7 +2121,24 @@ public:
                     }
                     project(devs_[0].q, head_, src, dst, rows);
                 });
-            const bool head_topk_env = df2_head_topk_env_ && kq_int8_on() && kq_min_m_ <= 15 &&
+            if (df2_shadow_mode_ != muse::kq::Shadow::off) {
+                std::string why = "it needs an int8 Q5_K head of the target on one card, B70_MUSE_KQ_MIN_M <= 15, and B70_MUSE_KQ_P32_ALL=0";
+                const bool fits = head_.kq_xmx && head_.type == GGML_Q5_K && !assistant_->split() && kq_int8_on() && !kq_p32_all_ && kq_min_m_ <= 15 &&
+                                  head_.K == cfg_.n_embd && head_.N == cfg_.vocab_size && cfg_.n_embd <= bf16x2_max_k_;
+                const char* const kind = df2_shadow_mode_ == muse::kq::Shadow::q2 ? "2-bit" : "1-bit";
+                // What preflight() left after the assistant that was loaded.
+                if (fits && init_df2_shadow(rank0_budget - std::min(rank0_budget, full_draft), why)) {
+                    assistant_->set_kq_head_topk([this](const float* norm, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows) {
+                        return kq_head_topk(norm, logits, logits_cap, cand, counts, rows);
+                    });
+                    std::fprintf(stderr, "[Muse] DFlash-2 shadow head: %s, %d bands per row, at most %d, +%.1f MiB VRAM%s\n", kind, df2_shadow_bm_, df2_shadow_cap_,
+                                 double(muse::kq::shadow_bytes(df2_shadow_mode_, head_.N, head_.K)) / double(1u << 20),
+                                 df2_head_topk_env_ ? ". B70_MUSE_DF2_HEAD_TOPK=1 is ignored" : "");
+                } else {
+                    std::fprintf(stderr, "[Muse] WARN: B70_MUSE_DF2_SHADOW_HEAD (%s) is off: %s\n", kind, why.c_str());
+                }
+            }
+            const bool head_topk_env = df2_head_topk_env_ && !df2_shadow_buf_ && kq_int8_on() && kq_min_m_ <= 15 &&
                                        head_.kq_xmx && head_.type != GGML_Q8_0_P && !assistant_->split();
             if (head_topk_env) df2_shortlist_ = muse::df2::parse_df2_shortlist(std::getenv("B70_MUSE_DF2_HEAD_SHORTLIST"));
             // SHORTLIST=0 routes full-vocab through the faster kq_head_ + df2_topk baseline.
@@ -2454,8 +2520,10 @@ public:
         double t_draft = 0.0, t_verify = 0.0, t_end = 0.0;
         if (pl_bypass_env_ && assistant_ && cap > 0) {
             static_assert(1 + muse::df2::proposals <= muse::df2::max_rows);   // inputs, and predictions is longer
-            const int byp_max = spec_explicit_ ? std::min(cap, muse::df2::proposals)
-                                               : std::min({muse::df2::proposals, max_new - 1, ctx_ - pos_ - 1});
+            // Respect explicit BAL_SPEC / SPEED_SPEC / adaptive / --spec depth and DDTree node ceilings.
+            const int byp_cap = (ddtree_active_ && ddtree_nodes_explicit_ && ddtree_nodes_cfg_ > 1)
+                                    ? std::min(cap, ddtree_nodes_cfg_ - 1) : cap;
+            const int byp_max = std::min(byp_cap, muse::df2::proposals);
             n = find_bypass(cur, byp_max, inputs + 1);
         }
         const bool used_bypass = n > 0;
@@ -2946,38 +3014,60 @@ private:
     }
     // The drafter's candidates from the target's head. False: nothing was submitted.
     bool kq_head_topk(const float* norm, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows) {
-        if (!df2_head_topk_env_ || !kq_int8_on() || (quality_.mode == QualityMode::Lossless && !df2_fast_draft_) ||
-            rows < 2 || rows < kq_min_m_ || kq_use_p32(rows) || !df2_base_bands_ ||
+        if (!kq_int8_on() || (quality_.mode == QualityMode::Lossless && !(df2_fast_draft_ && df2_head_fast_ll_)) ||
+            rows < 2 || rows < kq_min_m_ || kq_use_p32(rows) || (!df2_base_bands_ && !df2_shadow_buf_) ||
             head_.K != cfg_.n_embd || head_.N != cfg_.vocab_size || cfg_.n_embd > bf16x2_max_k_) return false;
         auto& a = ranks_[0];
         auto& queue = devs_[0].q;
         auto& s = bf16x2_scratch(queue, cfg_.n_embd);
-        muse::kq::Df2HeadTopKArgs args;
-        args.type = head_.type;
-        args.w = head_.ptr;
-        args.x = norm;
-        args.act_scratch = s.prefill_packed;
-        args.act_cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
-        args.logits_buf = logits;
-        args.logits_cap = logits_cap;
-        args.cand_out = cand;
-        args.counts_out = counts;
-        args.vocab = cfg_.vocab_size;
-        args.K = cfg_.n_embd;
-        args.M = rows;
-        args.base_bands = df2_base_bands_;
-        const auto extra = df2_extra_bands_.snapshot();
-        args.extra_bands_host = extra.bands;
-        args.num_extra = extra.count;
-        if (df2_short_head_) {
-            args.base_w = df2_short_head_;
-            args.base_tok_ids = df2_base_tok_ids_;
-            args.extra_skip_host = extra.skip;
-        }
+        const auto with_shadow = [&] {
+            muse::kq::Df2ShadowArgs args;
+            args.mode = df2_shadow_mode_;
+            args.shadow = df2_shadow_buf_;
+            args.w = head_.ptr;
+            args.x = norm;
+            args.act_scratch = s.prefill_packed;
+            args.act_cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
+            args.logits_buf = logits;
+            args.logits_cap = logits_cap;
+            args.cand_out = cand;
+            args.counts_out = counts;
+            args.vocab = cfg_.vocab_size;
+            args.K = cfg_.n_embd;
+            args.M = rows;
+            args.keep = df2_shadow_bm_;
+            args.cap = df2_shadow_cap_;
+            return muse::kq::try_df2_shadow_head_topk(queue, args);
+        };
+        const auto with_bands = [&] {
+            muse::kq::Df2HeadTopKArgs args;
+            args.type = head_.type;
+            args.w = head_.ptr;
+            args.x = norm;
+            args.act_scratch = s.prefill_packed;
+            args.act_cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
+            args.logits_buf = logits;
+            args.logits_cap = logits_cap;
+            args.cand_out = cand;
+            args.counts_out = counts;
+            args.vocab = cfg_.vocab_size;
+            args.K = cfg_.n_embd;
+            args.M = rows;
+            args.base_bands = df2_base_bands_;
+            const auto extra = df2_extra_bands_.snapshot();
+            args.extra_bands_host = extra.bands;
+            args.num_extra = extra.count;
+            if (df2_short_head_) {
+                args.base_w = df2_short_head_;
+                args.base_tok_ids = df2_base_tok_ids_;
+                args.extra_skip_host = extra.skip;
+            }
+            return muse::kq::try_df2_head_topk(queue, args);
+        };
         const auto prev_tag = a.kq_tag;
         const auto prev_use = s.use.int8;
         a.kq_tag.set(s.use, nullptr, 0, 0);   // non-reusable sentinel before launch_quant() can overwrite prefill_packed
-        if (!muse::kq::try_df2_head_topk(queue, args)) {
+        if (!(df2_shadow_buf_ ? with_shadow() : with_bands())) {
             a.kq_tag = prev_tag;
             s.use.int8 = prev_use;
             return false;

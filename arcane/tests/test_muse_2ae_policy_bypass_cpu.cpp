@@ -78,8 +78,10 @@ void test_env_parsers() {
     check(!parse_stepk_calib_env(" 1"), "stepk env leading space OFF");
     check(!parse_stepk_calib_env("abc"), "stepk env junk OFF");
 
-    check(!parse_pl_bypass_env(nullptr), "bypass env nullptr default OFF");
-    check(!parse_pl_bypass_env(""), "bypass env empty default OFF");
+    check(parse_pl_bypass_env(nullptr), "bypass env nullptr default ON");
+    check(parse_pl_bypass_env(""), "bypass env empty default ON");
+    check(parse_pl_bypass_env("auto") && parse_pl_bypass_env("AUTO"), "bypass env auto ON");
+    check(!parse_pl_bypass_env("false") && !parse_pl_bypass_env("2") && !parse_pl_bypass_env("junk"), "bypass env false/unknown OFF");
     check(!parse_pl_bypass_env("0"), "bypass env 0 OFF");
     check(parse_pl_bypass_env("1"), "bypass env 1 ON");
     check(!parse_pl_bypass_env("no"), "bypass env no OFF");
