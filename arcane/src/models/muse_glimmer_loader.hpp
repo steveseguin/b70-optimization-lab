@@ -339,6 +339,7 @@ inline size_t q8p_rows_per_chunk(int K, size_t max_bytes = kFastLoadStageBytes) 
 #define B70_MUSE_FAST_LOADER_SYCL 1
 #include <sycl/sycl.hpp>
 #include "muse_glimmer_iquant_fast.hpp"
+#include "muse_glimmer_k23_fast.hpp"
 #endif
 #endif
 
@@ -503,21 +504,29 @@ public:
         }
     }
 
-    // I-quant band permute + upload: raw bytes are pread into raw_scratch_, then each 16-row band is
-    // permuted on the CPU into buf_[slot] in place of its GGUF halfwords (same byte count, bijection,
-    // no ConvertKernel and no 64 MiB device staging spike), then DMA'd asynchronously.
-    void upload_iq_permuted(uint8_t* dst, const uint8_t* src, uint32_t type, int N, int K,
-                            const MappedFile* mf = nullptr, bool release = false) {
-        if (N < 0) throw std::invalid_argument("FastLoader::upload_iq_permuted: negative N");
+private:
+    // Generic 16-row-band halfword permute + upload: raw bytes are pread into raw_scratch_, then each 16-row band
+    // is permuted on the CPU into buf_[slot] in place of its GGUF halfwords (same byte count, bijection, where
+    // map[i] is the halfword offset within its 16-row raw band of tiled halfword i), then DMA'd asynchronously.
+    void upload_banded_permuted(uint8_t* dst, const uint8_t* src, size_t bhw,
+                                const std::vector<uint32_t>& map, int N, int K,
+                                const MappedFile* mf, bool release, const char* tag) {
+        const std::string who = std::string("FastLoader::") + ((tag && *tag) ? tag : "upload_banded_permuted");
+        if (N < 0) throw std::invalid_argument(who + ": negative N");
         if (N == 0) return;
-        if (!active_) throw std::logic_error("FastLoader::upload_iq_permuted: loader inactive");
-        if (!dst || !src || !iqfast::valid_shape(type, N, K))
-            throw std::invalid_argument("FastLoader::upload_iq_permuted: invalid arguments");
-        const size_t bhw = iqfast::block_hw(type);
-        const size_t raw_row = size_t(K / 256) * bhw * 2;
+        if (!active_) throw std::logic_error(who + ": loader inactive");
+        if (bhw == 0 || bhw > SIZE_MAX / 32) throw std::invalid_argument("FastLoader: invalid bhw");
+        if (!dst || !src || K <= 0 || K % 256 != 0 || N % 16 != 0 || map.size() != 16 * bhw)
+            throw std::invalid_argument(who + ": invalid arguments");
         const size_t nb = size_t(K / 256);
-        const auto map = iqfast::band_map(type, K);
-        if (size_t(N) > SIZE_MAX / raw_row) throw std::overflow_error("FastLoader::upload_iq_permuted: size overflow");
+        if (nb == 0 || bhw > SIZE_MAX / (16 * nb) ||
+            size_t(K / 256) > SIZE_MAX / (bhw * 32))
+            throw std::invalid_argument(who + ": invalid arguments");
+        const size_t map_limit = 16 * nb * bhw;
+        for (uint32_t m : map)
+            if (size_t(m) >= map_limit) throw std::invalid_argument(who + ": band map entry out of range");
+        const size_t raw_row = nb * bhw * 2;
+        if (size_t(N) > SIZE_MAX / raw_row) throw std::overflow_error(who + ": size overflow");
         const bool in_map = mapped_file_range_ok(mf, src, size_t(N) * raw_row);
         size_t per = rows_per_chunk(raw_row, raw_row, kStageBytes) & ~size_t(15);
         if (per == 0) per = 16;
@@ -527,7 +536,7 @@ public:
             const size_t rows = std::min(per, size_t(N) - r0);
             const size_t bytes = rows * raw_row;
             if (bytes > kStageBytes)
-                throw std::logic_error("FastLoader::upload_iq_permuted: row chunk exceeds 32 MiB staging");
+                throw std::logic_error(who + ": row chunk exceeds 32 MiB staging");
 
             const int slot = acquire_slot();
             pread_parallel(*pool_, raw_scratch_.data(), src + r0 * raw_row, bytes, in_map ? mf : nullptr);
@@ -558,6 +567,31 @@ public:
             busy_[slot] = true;
             r0 += rows;
         }
+    }
+
+public:
+    // I-quant band permute + upload via upload_banded_permuted (no ConvertKernel, no 64 MiB device staging spike).
+    void upload_iq_permuted(uint8_t* dst, const uint8_t* src, uint32_t type, int N, int K,
+                            const MappedFile* mf = nullptr, bool release = false) {
+        if (N < 0) throw std::invalid_argument("FastLoader::upload_iq_permuted: negative N");
+        if (N == 0) return;
+        if (!active_) throw std::logic_error("FastLoader::upload_iq_permuted: loader inactive");
+        if (!dst || !src || !iqfast::valid_shape(type, N, K))
+            throw std::invalid_argument("FastLoader::upload_iq_permuted: invalid arguments");
+        upload_banded_permuted(dst, src, iqfast::block_hw(type), iqfast::band_map(type, K),
+                               N, K, mf, release, "upload_iq_permuted");
+    }
+
+    // Q3_K / Q2_K band permute + upload (0 B LUT VRAM). Rejects non-K23 types and unaligned shapes.
+    void upload_k23_permuted(uint8_t* dst, const uint8_t* src, uint32_t type, int N, int K,
+                             const MappedFile* mf = nullptr, bool release = false) {
+        if (N < 0) throw std::invalid_argument("FastLoader::upload_k23_permuted: negative N");
+        if (N == 0) return;
+        if (!active_) throw std::logic_error("FastLoader::upload_k23_permuted: loader inactive");
+        if (!dst || !src || !k23fast::valid_shape(type, N, K))
+            throw std::invalid_argument("FastLoader::upload_k23_permuted: invalid arguments");
+        upload_banded_permuted(dst, src, k23fast::block_hw(type), k23fast::band_map(type, K),
+                               N, K, mf, release, "upload_k23_permuted");
     }
 
 private:

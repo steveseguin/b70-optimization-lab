@@ -4,6 +4,8 @@
 // Sections, all by default, or one of them with --only:
 //   perm    CPU and GPU permutations agree, and undo themselves, memcmp
 //   exact   launch_exact_fp32: memcmp with GemmKernel (its -0.0f turned into +0.0f, and counted) and with the scalar model
+//           IQ4_XS: memcmp with launch_gemm_typed<GGML_IQ4_XS, 8>, or with match_iq4xs_gemv with GemvIq4xsMrKernel (both copied below),
+//           and with scalar models of the two. No -0.0f is turned into anything there
 //   dpas    launch_fast_dpas against FP64
 // --type 0..8 takes one type (the order of kTypes), so that parts can run side by side.
 //   bench   ABBA with GemmKernel. cold: a sweep over 256 MiB of different matrices. warm: one matrix over and over
@@ -14,6 +16,7 @@
 #include "../src/models/muse_glimmer_iquant_fast.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -34,6 +37,149 @@ int main() {
 #else
 namespace iq = b70::muse::iqfast;
 namespace id = b70::iquant_detail;
+
+// GemvIq4xsMrKernel of xe2_gemv.hpp, which the umbrella header would bring in. Every operation is the original's.
+template <int MR>
+struct RefGemvIq4xsMrKernel {
+    static constexpr int kR = 2, kWgSg = 16;
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    const float* bias;
+    int N, K, n_blocks;
+    size_t row_bytes;
+    bool add_to_y;
+    sycl::local_accessor<float, 1> tab;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int row0 = static_cast<int>(it.get_group(0)) * (kWgSg * kR) + sg_id * kR;
+        const int sub4 = lane >> 2, l4 = (lane & 3) * 4;
+        if (tid < 16) tab[tid] = b70::iq4nl_val(tid);
+        it.barrier(sycl::access::fence_space::local_space);
+        float acc[kR][MR];
+        #pragma unroll
+        for (int r = 0; r < kR; ++r)
+            #pragma unroll
+            for (int m = 0; m < MR; ++m) acc[r][m] = 0.0f;
+        for (int b = 0; b < n_blocks; ++b) {
+            #pragma unroll
+            for (int r = 0; r < kR; ++r) {
+                if (row0 + r >= N) continue;
+                const uint32_t* hdr = reinterpret_cast<const uint32_t*>(
+                    W + static_cast<size_t>(row0 + r) * row_bytes + static_cast<size_t>(b) * 136);
+                const uint32_t h0 = hdr[0], scales_l = hdr[1];
+                const float d = b70::f16_bits_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
+                const uint32_t scales_h = h0 >> 16;
+                float res[MR];
+                #pragma unroll
+                for (int m = 0; m < MR; ++m) res[m] = 0.0f;
+                #pragma unroll
+                for (int pass = 0; pass < 2; ++pass) {
+                    const int ib = pass * 4 + sub4;
+                    const int ls = static_cast<int>(((scales_l >> (4 * ib)) & 0xFu) | (((scales_h >> (2 * ib)) & 3u) << 4));
+                    const float dl = d * static_cast<float>(ls - 32);
+                    const uint32_t qv = hdr[2 + pass * 16 + lane];
+                    const int off = ib * 32 + l4;
+                    float vlo[4], vhi[4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t by = (qv >> (i * 8)) & 0xFFu;
+                        vlo[i] = tab[by & 0xFu];
+                        vhi[i] = tab[by >> 4];
+                    }
+                    #pragma unroll
+                    for (int m = 0; m < MR; ++m) {
+                        const float* xp = X + static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(b) * 256 + off;
+                        const sycl::float4 xa = *reinterpret_cast<const sycl::float4*>(xp);
+                        const sycl::float4 xb = *reinterpret_cast<const sycl::float4*>(xp + 16);
+                        const float xl[4] = {xa.x(), xa.y(), xa.z(), xa.w()};
+                        const float xh[4] = {xb.x(), xb.y(), xb.z(), xb.w()};
+                        float s_acc = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) s_acc += vlo[i] * xl[i] + vhi[i] * xh[i];
+                        res[m] += dl * s_acc;
+                    }
+                }
+                #pragma unroll
+                for (int m = 0; m < MR; ++m) acc[r][m] += res[m];
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < kR; ++r) {
+            const int row = row0 + r;
+            if (row >= N) continue;
+            #pragma unroll
+            for (int m = 0; m < MR; ++m) {
+                const float tot = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>());
+                if (lane == 0) {
+                    const float bv = bias ? bias[row] : 0.0f;
+                    float* yp = Y + static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(row);
+                    if (add_to_y) *yp += tot + bv; else *yp = tot + bv;
+                }
+            }
+        }
+    }
+};
+
+// The kernel of launch_gemm_typed<GGML_IQ4_XS, 8> of xe2_gemv.hpp, for up to 8 rows of x. Every operation is the original's.
+struct RefGemmIq4xs8Kernel {
+    static constexpr int MAX_M = 8, WG_ROWS = 16;   // B70_WG_ROWS
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    const float* bias;
+    int N, K, M, n_blocks;
+    size_t row_bytes;
+    bool add_to_y;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        int sg_id = static_cast<int>(sg.get_group_linear_id());
+        int lane  = static_cast<int>(sg.get_local_linear_id());
+        int row   = static_cast<int>(it.get_group(0)) * WG_ROWS + sg_id;
+        if (row >= N) return;
+
+        const uint8_t* wrow = W + static_cast<size_t>(row) * row_bytes;
+        float acc[MAX_M];
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+        for (int b = 0; b < n_blocks; ++b) {
+            const uint32_t* hdr = reinterpret_cast<const uint32_t*>(wrow + static_cast<size_t>(b) * 136);
+            uint32_t h0 = hdr[0], scales_l = hdr[1];
+            float d = b70::f16_bits_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
+            uint32_t scales_h = h0 >> 16;
+            const uint8_t* qs = reinterpret_cast<const uint8_t*>(hdr + 2);
+            int k_base = b * 256;
+            #pragma unroll
+            for (int ib = 0; ib < 8; ++ib) {
+                int ls = static_cast<int>(((scales_l >> (4 * ib)) & 0xFu) | (((scales_h >> (2 * ib)) & 3u) << 4));
+                float dl = d * static_cast<float>(ls - 32);
+                uint8_t v = qs[ib * 16 + lane];
+                float w0 = b70::iq4nl_val(v & 0x0F), w1 = b70::iq4nl_val(v >> 4);
+                int k0 = k_base + ib * 32 + lane;
+                for (int m = 0; m < M; ++m) {
+                    const float* xm = X + static_cast<size_t>(m) * K + k0;
+                    acc[m] = b70::mac(acc[m], dl, w0 * xm[0] + w1 * xm[16]);
+                }
+            }
+        }
+
+        float bv = bias ? bias[row] : 0.0f;
+        for (int m = 0; m < M; ++m) {
+            float tot = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+            if (lane == 0) {
+                size_t idx = static_cast<size_t>(m) * N + row;
+                if (add_to_y) Y[idx] += tot + bv;
+                else          Y[idx]  = tot + bv;
+            }
+        }
+    }
+};
 
 namespace {
 struct Shape { int N, K; };
@@ -174,6 +320,79 @@ void reference(sycl::queue& q, uint32_t t, const uint8_t* w, const float* x, flo
     iq::with_type(t, [&]<uint32_t T>() { id::gemm_typed<T>(q, w, x, y, N, K, M, nullptr, false, lut); });
 }
 
+// Rows of x as launch_gemm splits them in verify mode: 8 at a time, then one kernel of the 1 to 7 left.
+void gemv_reference(sycl::queue& q, const uint8_t* w, const float* x, float* y, int M, int N, int K) {
+    for (int m = 0; m < M; m += 8) {
+        auto go = [&]<int MR>() {
+            q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> tab(16, h);
+                h.parallel_for(sycl::nd_range<1>(size_t(N + 31) / 32 * 256, 256),
+                               RefGemvIq4xsMrKernel<MR>{w, x + size_t(m) * K, y + size_t(m) * N, nullptr, N, K, K / 256,
+                                                        id::row_bytes(b70::GGML_IQ4_XS, K), false, tab});
+            });
+        };
+        const int rows = std::min(8, M - m);
+        [&]<int... I>(std::integer_sequence<int, I...>) { ((rows == I + 1 ? go.template operator()<I + 1>() : void()), ...); }
+        (std::make_integer_sequence<int, 8>{});
+    }
+}
+// Rows of x as launch_gemm splits them in prefill, 8 at a time. A single row left over is not given to the M = 1 kernel here.
+void prefill_reference(sycl::queue& q, const uint8_t* w, const float* x, float* y, int M, int N, int K) {
+    constexpr size_t R = RefGemmIq4xs8Kernel::WG_ROWS;
+    for (int m = 0; m < M; m += 8)
+        q.parallel_for(sycl::nd_range<1>((size_t(N) + R - 1) / R * R * 16, R * 16),
+                       RefGemmIq4xs8Kernel{w, x + size_t(m) * K, y + size_t(m) * N, nullptr, N, K, std::min(8, M - m), K / 256,
+                                           id::row_bytes(b70::GGML_IQ4_XS, K), false});
+}
+// launch_gemm_typed<GGML_IQ4_XS, 8> on the CPU, one row and one x at a time, before it adds the missing bias.
+float prefill_scalar_sum(const uint8_t* row, const float* x, int K) {
+    float acc[16] = {};
+    for (int b = 0; b < K / 256; ++b, row += 136, x += 256) {
+        uint16_t d, high;
+        uint32_t low;
+        std::memcpy(&d, row, 2), std::memcpy(&high, row + 2, 2), std::memcpy(&low, row + 4, 4);
+        for (int ib = 0; ib < 8; ++ib) {
+            const float dl = b70::f16_bits_to_f32(d) * float(int((low >> (4 * ib) & 15) | (high >> (2 * ib) & 3) << 4) - 32);
+            for (int lane = 0; lane < 16; ++lane) {
+                const uint8_t v = row[8 + ib * 16 + lane];
+                const float lo = b70::iq4nl_val(v & 15) * x[ib * 32 + lane], hi = b70::iq4nl_val(v >> 4) * x[ib * 32 + lane + 16];
+                const float sum = lo + hi;
+                acc[lane] = std::fma(dl, sum, acc[lane]);
+            }
+        }
+    }
+    for (int n = 8; n; n /= 2)
+        for (int i = 0; i < n; ++i) acc[i] += acc[i + n];
+    return acc[0];
+}
+// GemvIq4xsMrKernel on the CPU, one row and one x at a time.
+float gemv_scalar_model(const uint8_t* row, const float* x, int K) {
+    float acc[16] = {};
+    for (int b = 0; b < K / 256; ++b, row += 136, x += 256)
+        for (int lane = 0; lane < 16; ++lane) {
+            uint16_t d, high;
+            uint32_t low;
+            std::memcpy(&d, row, 2), std::memcpy(&high, row + 2, 2), std::memcpy(&low, row + 4, 4);
+            float res = 0;
+            for (int ib = lane / 4; ib < 8; ib += 4) {
+                const float dl = b70::f16_bits_to_f32(d) * float(int((low >> (4 * ib) & 15) | (high >> (2 * ib) & 3) << 4) - 32);
+                float s = 0;
+                for (int i = lane % 4 * 4; i < lane % 4 * 4 + 4; ++i) {
+                    const uint8_t v = row[8 + ib * 16 + i];
+                    const float lo = b70::iq4nl_val(v & 15) * x[ib * 32 + i], hi = b70::iq4nl_val(v >> 4) * x[ib * 32 + 16 + i];
+                    const float sum = lo + hi;
+                    s = s + sum;
+                }
+                const float p = dl * s;
+                res = res + p;
+            }
+            acc[lane] = acc[lane] + res;
+        }
+    for (int n = 8; n; n /= 2)
+        for (int i = 0; i < n; ++i) acc[i] += acc[i + n];
+    return acc[0];
+}
+
 void test_perm(sycl::queue& q) {
     const Shape shapes[] = {{16, 256}, {48, 512}, {256, 6656}, {6656, 6656}, {19968, 6656}, {6656, 19968}, {4096, 6656}, {6656, 4096}};
     for (const uint32_t t : kTypes) {
@@ -240,6 +459,13 @@ std::vector<float> run(sycl::queue& q, size_t values, Launch launch) {
     return {v.begin() + kPad, v.end() - kPad};
 }
 
+// What launch_exact_fp32 without match_iq4xs_gemv must give. Of GemmKernel's -0.0f it makes +0.0f; IQ4_XS is compared as it is.
+void exact_reference(sycl::queue& q, uint32_t t, const uint8_t* w, const float* x, float* y, int M, int N, int K) {
+    if (t == b70::GGML_IQ4_XS) prefill_reference(q, w, x, y, M, N, K);
+    else reference(q, t, w, x, y, M, N, K);
+}
+float expected(uint32_t t, float ref) { return t == b70::GGML_IQ4_XS ? ref : ref + 0.0f; }
+
 // x[m] is the smallest denormal against the sign of row m, so every product of that row rounds to -0.0f and so does GemmKernel's sum.
 void test_negative_zero(sycl::queue& q, const iq::MuseIquantLuts& luts, uint32_t t) {
     const Shape s{32, 512};
@@ -268,21 +494,29 @@ void test_negative_zero(sycl::queue& q, const iq::MuseIquantLuts& luts, uint32_t
             });
         const Dev<float> x(q, hx);
         const size_t n = size_t(M) * s.N;
-        const auto ref = run(q, n, [&](float* y) { reference(q, t, w.p, x.p, y, M, s.N, s.K); });
+        const auto ref = run(q, n, [&](float* y) { exact_reference(q, t, w.p, x.p, y, M, s.N, s.K); });
         const auto got = run(q, n, [&](float* y) { iq::launch_exact_fp32(q, luts, t, p.p, x.p, y, M, s.N, s.K); });
+        if (t == b70::GGML_IQ4_XS)   // The reference adds its missing bias of 0.0f, so only the sum before that shows the -0.0f.
+            for (int m = 0; m < M; ++m) {
+                const float sum = prefill_scalar_sum(raw.data() + size_t(m) * id::row_bytes(t, s.K), hx.data() + size_t(m) * s.K, s.K);
+                negative += sum == 0 && std::signbit(sum);
+            }
         for (size_t i = 0; i < n; ++i) {
-            const float r = ref[i] + 0.0f;
+            const float r = expected(t, ref[i]);
             negative += ref[i] == 0 && std::signbit(ref[i]);
             bad += std::memcmp(&r, &got[i], 4) != 0;
         }
     }
-    check(negative >= 61, std::string(name(t)) + ": GemmKernel gives -0.0f, " + std::to_string(negative));
+    check(negative >= 61, std::string(name(t)) + ": the sums of the reference are -0.0f, " + std::to_string(negative));
     check(bad == 0, std::string(name(t)) + ": they are +0.0f in the exact kernel");
     std::printf("exact %-8s constructed -0.0f in the reference: %zu, not +0.0f here: %zu\n", name(t), negative, bad);
 }
 
+// Bits with their sign of zero; of a NaN only that it is one.
+bool same(float a, float b) { return std::isnan(a) ? std::isnan(b) : std::memcmp(&a, &b, 4) == 0; }
+
 void test_nonfinite_scale(sycl::queue& q, const iq::MuseIquantLuts& luts, uint32_t t) {
-    // d = +Inf / -Inf with zero scale nibble must match GemmKernel (Inf, NOT NaN from rearranged Inf * 0).
+    // d = +Inf / -Inf with zero scale nibble must match the reference (Inf, NOT NaN from rearranged Inf * 0).
     const Shape s{16, 256};
     std::vector<uint8_t> raw(bytes_of(t, s), 0);
     for (int r = 0; r < s.N; ++r) {
@@ -304,11 +538,11 @@ void test_nonfinite_scale(sycl::queue& q, const iq::MuseIquantLuts& luts, uint32
     std::vector<float> hx(size_t(4) * s.K, 1.0f);
     const Dev<float> x(q, hx);
     const size_t n = size_t(4) * s.N;
-    const auto ref = run(q, n, [&](float* y) { reference(q, t, w.p, x.p, y, 4, s.N, s.K); });
+    const auto ref = run(q, n, [&](float* y) { exact_reference(q, t, w.p, x.p, y, 4, s.N, s.K); });
     const auto got = run(q, n, [&](float* y) { iq::launch_exact_fp32(q, luts, t, p.p, x.p, y, 4, s.N, s.K); });
     size_t bad = 0, inf_ok = 0, nans = 0;
     for (size_t i = 0; i < n; ++i) {
-        const float r = ref[i] + 0.0f;
+        const float r = expected(t, ref[i]);
         if (std::isnan(r)) {
             ++nans;
             bad += !std::isnan(got[i]);
@@ -318,10 +552,125 @@ void test_nonfinite_scale(sycl::queue& q, const iq::MuseIquantLuts& luts, uint32
         }
     }
     const size_t want_nans = t == b70::GGML_Q2_0 ? 8 : 0;
-    check(bad == 0 && nans == want_nans && inf_ok == n - want_nans, std::string(name(t)) + ": nonfinite scale d=+-Inf, sn=0 matches GemmKernel");
+    check(bad == 0 && nans == want_nans && inf_ok == n - want_nans, std::string(name(t)) + ": nonfinite scale d=+-Inf, sn=0 matches the reference");
     std::printf("exact %-8s nonfinite scale check: inf=%zu nan=%zu bad=%zu\n", name(t), inf_ok, nans, bad);
 }
 
+// IQ4_XS against its raw kernels: with gemv match_iq4xs_gemv = true and GemvIq4xsMrKernel, else false and launch_gemm_typed<GGML_IQ4_XS, 8>.
+void test_iq4xs(sycl::queue& q, const iq::MuseIquantLuts& luts, bool gemv) {
+    constexpr uint32_t T = b70::GGML_IQ4_XS;
+    const char* const mode = gemv ? "gemv" : "prefill";
+    bool table = true;
+    for (int i = 0; i < 16; ++i) table &= b70::iq4nl_val(i) == float(id::kvalues_iq4nl[i]);
+    check(table, "iq4nl_val is kvalues_iq4nl");
+
+    size_t values = 0, diffs = 0, model = 0, model_diffs = 0, denormals = 0, infs = 0, nans = 0, zeros = 0, minus_zeros = 0, other_differs = 0;
+    auto compare = [&](const std::vector<uint8_t>& raw, Shape s, const std::vector<float>& hx, int M, const std::string& what) {
+        const Dev<uint8_t> w(q, raw), perm(q, raw);
+        check(iq::permute_matrix_gpu(q, T, perm.p, s.N, s.K), "permute");
+        const Dev<float> x(q, hx);
+        const size_t n = size_t(M) * s.N;
+        const auto ref = run(q, n, [&](float* y) { (gemv ? gemv_reference : prefill_reference)(q, w.p, x.p, y, M, s.N, s.K); });
+        const auto got = run(q, n, [&](float* y) { check(iq::launch_exact_fp32(q, luts, T, perm.p, x.p, y, M, s.N, s.K, gemv), "iq4xs launch"); });
+        const auto other = run(q, n, [&](float* y) { check(iq::launch_exact_fp32(q, luts, T, perm.p, x.p, y, M, s.N, s.K, !gemv), "iq4xs launch"); });
+        size_t bad = 0;
+        for (size_t i = 0; i < n; ++i) {
+            bad += !same(ref[i], got[i]);
+            other_differs += !same(ref[i], other[i]);
+            denormals += std::fpclassify(ref[i]) == FP_SUBNORMAL, infs += std::isinf(ref[i]), nans += std::isnan(ref[i]);
+            zeros += ref[i] == 0, minus_zeros += ref[i] == 0 && std::signbit(ref[i]);
+        }
+        std::vector<int> wrong(8 * M);
+        int* const pw = wrong.data();
+        parallel(wrong.size(), [&, pw](size_t j) {
+            const int m = int(j / 8), r = int((j % 8) * (s.N - 1) / 7);
+            const uint8_t* const row = raw.data() + size_t(r) * id::row_bytes(T, s.K);
+            const float* const xm = hx.data() + size_t(m) * s.K;
+            pw[j] = !same(gemv ? gemv_scalar_model(row, xm, s.K) : prefill_scalar_sum(row, xm, s.K) + 0.0f, got[size_t(m) * s.N + r]);
+        });
+        const size_t mb = std::count(wrong.begin(), wrong.end(), 1);
+        check(bad == 0 && mb == 0, label(T, s, M) + " " + mode + " " + what + ": " + std::to_string(bad) + " values differ, scalar model " + std::to_string(mb));
+        values += n, diffs += bad, model += wrong.size(), model_diffs += mb;
+        return std::pair(got, other);
+    };
+
+    const Shape one{16, 256};
+    {   // Weights of 1, x = 1, 2^-24 and -1: 2^-24 if the 1 meets the -1 before the 2^-24, else 0.
+        // Columns 0, 4, 5 are lanes 0, 1, 1 of GemvIq4xsMrKernel (2^-24) and 0, 4, 5 of launch_gemm_typed (0).
+        // Columns 0, 1, 2 are lanes 0, 1, 2 of launch_gemm_typed (2^-24) and all lane 0 of GemvIq4xsMrKernel (0).
+        // GemmKernel has all of these columns in lane 0 (0).
+        std::vector<uint8_t> raw(bytes_of(T, one), 0x88);   // code 8 is 1
+        for (size_t i = 0; i < raw.size(); i += 136) {
+            const uint32_t head[2] = {0xaaaa3c00u, 0x11111111u};   // d = 1, all ls = 33
+            std::memcpy(&raw[i], head, 8);
+        }
+        const std::array<int, 3> cols = gemv ? std::array{0, 4, 5} : std::array{0, 1, 2};
+        for (const int M : {1, 2, 4, 8, 16}) {
+            std::vector<float> hx(size_t(M) * one.K);
+            for (int m = 0; m < M; ++m)
+                for (int i = 0; i < 3; ++i) hx[size_t(m) * one.K + cols[i]] = std::array{1.0f, 0x1p-24f, -1.0f}[i];
+            const auto [got, other] = compare(raw, one, hx, M, "1, 2^-24, -1");
+            check(std::all_of(got.begin(), got.end(), [](float v) { return v == 0x1p-24f; }), std::string(mode) + " 1, 2^-24, -1: 2^-24");
+            check(std::all_of(other.begin(), other.end(), [](float v) { return v == 0.0f; }), std::string(mode) + " 1, 2^-24, -1: 0 in the other mode");
+            const Dev<float> x(q, hx);
+            const Dev<uint8_t> w(q, raw);
+            const auto gemm = run(q, got.size(), [&](float* y) { reference(q, T, w.p, x.p, y, M, one.N, one.K); });
+            check(std::all_of(gemm.begin(), gemm.end(), [](float v) { return v == 0.0f; }), "1, 2^-24, -1: 0 of GemmKernel");
+            if (M == 2) std::printf("exact IQ4_XS   %s M=2, x[%d, %d, %d] = 1, 2^-24, -1: %a, other mode %a, GemmKernel %a\n", mode, cols[0], cols[1],
+                                    cols[2], got[0], other[0], gemm[0]);
+        }
+    }
+    {   // Every product rounds to -0.0f, or is one: x is the smallest denormal, or 0, against the sign of the weights of row m.
+        const Shape s{32, 512};
+        std::vector<uint8_t> raw(bytes_of(T, s));
+        fill_weights(T, raw.data(), raw.size(), 4321, false);
+        for (size_t i = 0; i < raw.size(); i += 136) {
+            set_d(T, &raw[i], uint16_t((mix(i) & 0x81ffu) | 1));
+            for (int j = 4; j < 8; ++j) raw[i + j] |= 0x11;
+        }
+        for (const float tiny : {0x1p-149f, 0.0f})
+            for (const int M : {1, 2, 4, 8, 16, 32}) {
+                std::vector<float> hx(size_t(M) * s.K);
+                for (int m = 0; m < M; ++m)
+                    for (int lane = 0; lane < 16; ++lane)
+                        for (int b = 0; b < s.K / 256; ++b)
+                            visit<T>(raw.data() + size_t(m) * id::row_bytes(T, s.K), b, lane,
+                                     [&](int k, float v) { hx[size_t(m) * s.K + k] = v > 0 ? -tiny : tiny; });
+                compare(raw, s, hx, M, "signed zeros");
+            }
+    }
+    {   // Non-finite, huge, denormal and zero d and x. Rows of x below 8 hold one special value among ones, so that Inf stays Inf.
+        const uint16_t ds[] = {0x7c00, 0xfc00, 0x7e00, 0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x7bff, 0xfbff, 0x3c00, 0xbc01, 0x0400};
+        const float inf = std::numeric_limits<float>::infinity(), big = std::numeric_limits<float>::max();
+        const float xs[] = {inf, -inf, std::nanf(""), 0.0f, -0.0f, 0x1p-149f, -0x1p-149f, 0x1.fffffcp-127f, big, -big, 0x1p120f, 1.0f, -0x1p-126f};
+        const Shape s{208, 256};
+        std::vector<uint8_t> raw(bytes_of(T, s));
+        fill_weights(T, raw.data(), raw.size(), 99, false);
+        for (int r = 0; r < s.N; ++r) {
+            set_d(T, &raw[size_t(r) * 136], ds[r % 13]);
+            if (r % 2) std::memset(&raw[size_t(r) * 136 + 8], 0x88, 128), std::memset(&raw[size_t(r) * 136 + 2], 0xff, 6);   // all weights 31 d
+        }
+        for (const int M : {1, 2, 4, 8, 16, 33}) {
+            std::vector<float> hx(size_t(M) * s.K, 1.0f);
+            for (int m = 0; m < M; ++m) {
+                if (m < 8) hx[size_t(m) * s.K + 37 * m % 256] = xs[m * 5 % 13];
+                else for (int k = 0; k < s.K; ++k) hx[size_t(m) * s.K + k] = m % 2 ? xs[mix(m * 1000 + k) % 13] : xs[3 + mix(m * 1000 + k) % 10];
+            }
+            compare(raw, s, hx, M, "special values");
+        }
+    }
+    for (const Shape s : {one, Shape{48, 1024}, {6656, 6656}, {19968, 6656}, {6656, 19968}, {4096, 6656}})
+        for (const bool edge : {false, true}) {
+            std::vector<uint8_t> raw(bytes_of(T, s));
+            fill_weights(T, raw.data(), raw.size(), 77 + s.K, edge);
+            for (const int M : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 33}) compare(raw, s, make_x(M, s.K, 9 + M, edge), M, edge ? "edge" : "random");
+        }
+    std::printf("exact IQ4_XS   %s values=%zu diffs=%zu (reference: %zu denormal, %zu Inf, %zu NaN, %zu zero, %zu of them -0.0f) scalar_model=%zu "
+                "diffs=%zu; %zu differ in the other mode\n", mode, values, diffs, denormals, infs, nans, zeros, minus_zeros, model, model_diffs, other_differs);
+    check(denormals > 1000 && infs > 100 && nans > 100 && zeros > 1000 && other_differs > 1000, std::string(mode) + ": special outputs were exercised");
+}
+
+void test_iq4xs_fast_row(sycl::queue& q, const iq::MuseIquantLuts& luts);
 void test_exact(sycl::queue& q, const iq::MuseIquantLuts& luts) {
     const Shape shapes[] = {{16, 256}, {48, 1024}, {6656, 6656}, {19968, 6656}, {6656, 19968}, {4096, 6656}};
     for (const uint32_t t : kTypes) {
@@ -336,13 +685,13 @@ void test_exact(sycl::queue& q, const iq::MuseIquantLuts& luts) {
                     const auto hx = make_x(M, s.K, 9 + M, edge);
                     const Dev<float> x(q, hx);
                     const size_t n = size_t(M) * s.N;
-                    const auto ref = run(q, n, [&](float* y) { reference(q, t, c.w.p, x.p, y, M, s.N, s.K); });
+                    const auto ref = run(q, n, [&](float* y) { exact_reference(q, t, c.w.p, x.p, y, M, s.N, s.K); });
                     const auto got = run(q, n, [&](float* y) {
                         check(iq::launch_exact_fp32(q, luts, t, c.perm.p, x.p, y, M, s.N, s.K), "exact launch");
                     });
                     size_t bad = 0;
                     for (size_t i = 0; i < n; ++i) {
-                        const float r = ref[i] + 0.0f;
+                        const float r = expected(t, ref[i]);
                         bad += std::memcmp(&r, &got[i], 4) != 0;
                         denormals += std::fpclassify(ref[i]) == FP_SUBNORMAL;
                         nans += std::isnan(ref[i]);
@@ -355,7 +704,9 @@ void test_exact(sycl::queue& q, const iq::MuseIquantLuts& luts) {
                     int* const pw = wrong.data();
                     parallel(size_t(8) * M, [&, pw](size_t j) {
                         const int m = int(j / 8), r = int((j % 8) * (s.N - 1) / 7);
-                        const float v = scalar_model(t, c.raw.data() + size_t(r) * id::row_bytes(t, s.K), hx.data() + size_t(m) * s.K, s.K) + 0.0f;
+                        const uint8_t* const row = c.raw.data() + size_t(r) * id::row_bytes(t, s.K);
+                        const float* const xm = hx.data() + size_t(m) * s.K;
+                        const float v = (t == b70::GGML_IQ4_XS ? prefill_scalar_sum(row, xm, s.K) : scalar_model(t, row, xm, s.K)) + 0.0f;
                         pw[j] = std::memcmp(&v, &got[size_t(m) * s.N + r], 4) != 0;
                     });
                     const size_t mb = std::count(wrong.begin(), wrong.end(), 1);
@@ -369,8 +720,27 @@ void test_exact(sycl::queue& q, const iq::MuseIquantLuts& luts) {
         check(denormals > 1000, std::string(name(t)) + ": denormal outputs were exercised");
         test_negative_zero(q, luts, t);
         test_nonfinite_scale(q, luts, t);
+        if (t == b70::GGML_IQ4_XS) for (const bool gemv : {false, true}) test_iq4xs(q, luts, gemv);
+        if (t == b70::GGML_IQ4_XS) test_iq4xs_fast_row(q, luts);
         std::fflush(stdout);
     }
+}
+
+// launch_fast_dpas gives one row to ExactKernel, for IQ4_XS too: the bits of GemmKernel + 0.0f, not those of launch_exact_fp32.
+void test_iq4xs_fast_row(sycl::queue& q, const iq::MuseIquantLuts& luts) {
+    constexpr uint32_t T = b70::GGML_IQ4_XS;
+    size_t bad = 0, values = 0;
+    for (const Shape s : {Shape{16, 256}, {48, 1024}, {6656, 6656}, {4096, 6656}})
+        for (const bool edge : {false, true}) {
+            const Case c(q, T, s, edge);
+            const Dev<float> x(q, make_x(1, s.K, 10, edge));
+            const auto ref = run(q, size_t(s.N), [&](float* y) { reference(q, T, c.w.p, x.p, y, 1, s.N, s.K); });
+            const auto got = run(q, size_t(s.N), [&](float* y) { check(iq::launch_fast_dpas(q, luts, T, c.perm.p, x.p, y, 1, s.N, s.K), "fast launch"); });
+            for (size_t i = 0; i < got.size(); ++i) bad += !same(ref[i] + 0.0f, got[i]);
+            values += got.size();
+        }
+    check(bad == 0, "IQ4_XS launch_fast_dpas M=1 is GemmKernel: " + std::to_string(bad) + " values differ");
+    std::printf("exact IQ4_XS   launch_fast_dpas M=1 against GemmKernel: values=%zu diffs=%zu\n", values, bad);
 }
 
 void test_dpas(sycl::queue& q, const iq::MuseIquantLuts& luts) {
@@ -548,6 +918,11 @@ int main(int argc, char** argv) {
                        !iq::launch_fast_dpas(q, luts, t, w.p, x, f.p + 2048, M, N, K);
             };
             check(refused(b70::GGML_IQ3_S, f.p + 1, 1, 16, 256), "x off a 64-byte boundary is refused");
+            for (const uint32_t t : kTypes)
+                for (const int M : {1, 2})
+                    check(!iq::launch_exact_fp32(q, luts, t, w.p, f.p, f.p + 2049, M, 16, 256) &&
+                          !iq::launch_exact_fp32(q, luts, t, w.p, f.p, f.p + 2049, M, 16, 256, true) &&
+                          !iq::launch_fast_dpas(q, luts, t, w.p, f.p, f.p + 2049, M, 16, 256), "y off a 16-byte boundary is refused");
             check(refused(b70::GGML_Q4_K, f.p, 1, 16, 256) && refused(b70::GGML_IQ3_S, f.p, 0, 16, 256) &&
                   refused(b70::GGML_IQ3_S, f.p, 1, 8, 256) && refused(b70::GGML_IQ3_S, f.p, 1, 16, 128), "bad types and shapes are refused");
             auto* w2 = reinterpret_cast<uint8_t*>(w.p) + 2;

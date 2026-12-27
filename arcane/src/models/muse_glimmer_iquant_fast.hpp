@@ -10,12 +10,16 @@
 //   launch_exact_fp32  the roundings of iquant_detail::GemmKernel (Q2_0: Q20GemmKernel): 16 chains over K, one per subgroup lane, then the
 //                      8-4-2-1 tree of reduce_over_group. FP32 activations, FP32 fma, denormals kept, no DPAS. Every output gets + 0.0f,
 //                      so a -0.0f of GemmKernel comes out as +0.0f and nothing else differs. NaN payloads are not promised.
+//                      IQ4_XS is the exception, for launch_gemm does not run GemmKernel for it. It has the bits of
+//                      launch_gemm_typed<GGML_IQ4_XS, 8> (xe2_gemv.hpp), the kernel of raw prefill, or with match_iq4xs_gemv those of
+//                      GemvIq4xsMrKernel, the kernel of raw M = 1 and verify mode. The three differ in their chains and roundings.
 //   launch_fast_dpas   LOSSY: activations rounded to FP16 (clamped to +-65504) and DPAS. Weights are exact. Never for Lossless.
 //
 // Grids are copied to SLM once per work-group (at most 16 KiB; at most 32 KiB SLM in all) as FP16 values. The grid of the IQ1 types would
 // take 32 KiB as FP16 and has 16 KiB as int8, which leaves room for only 4 or 5 groups on a core; its values are -1, 0 and 1, so SLM gets
 // 2 bits of each, 4 KiB. Q2_0 has no grid. x is read with 2D block loads whose surface ends at row M, so the rows of a tile past M read as
-// zero and are not written. x must be 64-byte aligned.
+// zero and are not written. x must be 64-byte aligned, and y 16-byte aligned: es::block_store<float, 16> without an alignment property
+// assumes an OWORD boundary.
 #include "xe2_iquant_gguf.hpp"
 
 #include <algorithm>
@@ -52,8 +56,9 @@ inline constexpr bool supported_type(uint32_t t) {
 inline constexpr bool valid_shape(uint32_t t, int N, int K) {
     return supported_type(t) && N > 0 && N % 16 == 0 && K > 0 && K % 256 == 0 && K <= (1 << 20);
 }
+// Never in a B70_NO_FMA / INK_NO_FMA build: there mac() of the reference kernels rounds twice, and the exact kernels here use FMA.
 inline constexpr bool can_dispatch([[maybe_unused]] uint32_t t, [[maybe_unused]] int N, [[maybe_unused]] int K, [[maybe_unused]] int M) {
-#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG) && !defined(B70_NO_FMA) && !defined(INK_NO_FMA)
     return valid_shape(t, N, K) && M > 0 && M <= (1 << 20);
 #else
     return false;
@@ -303,8 +308,12 @@ inline bool convert_gpu(sycl::queue& q, uint32_t t, void* data, int N, int K) {
             if (need_wait) {
                 try { q.wait(); } catch (...) {}
             }
-            if (tmp) sycl::free(tmp, q);
-            if (dmap) sycl::free(dmap, q);
+            if (tmp) {
+                try { sycl::free(tmp, q); } catch (...) {}
+            }
+            if (dmap) {
+                try { sycl::free(dmap, q); } catch (...) {}
+            }
         }
     } guard{q};
     guard.tmp = sycl::malloc_device<uint16_t>(step * band, q);
@@ -779,7 +788,7 @@ ESIMD_INLINE F16 fold(es::simd<float, L * 16> v) SYCL_ESIMD_FUNCTION {
 }
 
 // The partial sums of BANDS bands wait in SLM as [band][m][lane][16 rows]. WG threads share the sums out among them.
-template <int MT, int LANES, int BANDS, int WG>
+template <int MT, int LANES, int BANDS, int WG, bool PLUS_ZERO = true>
 ESIMD_INLINE void finish(const Geometry& a, uint32_t slm, int band, int m0, int id) SYCL_ESIMD_FUNCTION {
     static_assert(LANES == 8 || LANES == 16);
     es::barrier();
@@ -790,7 +799,9 @@ ESIMD_INLINE void finish(const Geometry& a, uint32_t slm, int band, int m0, int 
         #pragma unroll
         for (int l = 0; l < LANES / 4; ++l)
             v.template select<64, 1>(l * 64) = es::slm_block_load<float, 64>(slm + uint32_t((n * MT + m) * LANES * 64 + l * 256));
-        es::block_store<float, 16>(a.Y + size_t(m0 + m) * a.N + size_t(band + n) * 16, F16(fold<LANES>(v) + 0.0f));
+        F16 sum = fold<LANES>(v);
+        if constexpr (PLUS_ZERO) sum = sum + 0.0f;
+        es::block_store<float, 16>(a.Y + size_t(m0 + m) * a.N + size_t(band + n) * 16, sum);
     }
 }
 
@@ -983,6 +994,209 @@ struct ExactKernel {
         finish<MT, 16, 1, SPLIT>(a, slm, band, m0, ib);
     }
 };
+
+// One FP32 product, rounded once. In vISA, for VC contracts a product and a sum into a mad even under -ffp-contract=off.
+ESIMD_INLINE F16 mul_rounded(F16 a, F16 b) SYCL_ESIMD_FUNCTION {
+#ifdef __SYCL_DEVICE_ONLY__
+    F16 r;
+    asm("mul (M1, 16) %0 %1 %2" : "=rw"(r.data_ref()) : "rw"(a.data()), "rw"(b.data()));
+    return r;
+#else
+    return a * b;
+#endif
+}
+
+// The bits of GemvIq4xsMrKernel (xe2_gemv.hpp) from the same tiles. Its lane 4 s + j has columns 4 j to 4 j + 3 (low nibbles) and 16 more on
+// (high nibbles) of ib s, then of ib s + 4, of every block. Thread t runs lanes 2 t and 2 t + 1. Every product and every sum is rounded:
+//   s += lo * x[i] + hi * x[i + 16] over i = 0 .. 3,  res += d * (ls - 32) * s over the two ibs,  acc += res over the blocks,  8-4-2-1 tree
+// All of them start from +0.0f and add, so none is ever -0.0f: the + 0.0f that GemvIq4xsMrKernel adds for a missing bias changes nothing.
+template <int MT>
+struct Iq4xsExactGemvKernel {
+    using F = Fmt<GGML_IQ4_XS>;
+    static constexpr int BANDS = MT <= 4 ? 2 : 1, WG = BANDS * SPLIT;
+    static constexpr uint32_t GRID_BYTES = F::LUT_DW * 4, BAND_BYTES = MT * 16 * 64, SLM = GRID_BYTES + BANDS * BAND_BYTES;
+    static_assert((MT == 1 || MT == 4 || MT == 8) && WG <= 64 && SLM <= 16 * 1024);
+    Geometry a;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    // Denormals are kept, as in ExactKernel.
+    [[__sycl_detail__::add_ir_attributes_function(
+        "sycl-floating-point-control",
+        sycl::ext::intel::experimental::fp_mode::round_to_nearest | sycl::ext::intel::experimental::fp_mode::denorm_allow)]]
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>();
+        const int id = int(it.get_local_id(1)), t = id % SPLIT, wb = id / SPLIT;
+        const int band = int(it.get_group(0)) * BANDS + wb, m0 = int(it.get_group(1)) * MT, nb = a.K / 256;
+        const bool live = band < a.N / 16;
+        const uint32_t* const tiles = a.W + size_t(band) * size_t(nb) * F::TILE;
+        auto prefetch = [&](int b) SYCL_ESIMD_FUNCTION {
+            if (b < nb) prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, t);
+        };
+        if (live) {
+            #pragma unroll
+            for (int b = 0; b < AHEAD; ++b) prefetch(b);
+        }
+        grid_to_slm<F::LUT_DW, WG, false>(a.grid, id);
+        const uint32_t slm = GRID_BYTES + uint32_t(wb) * BAND_BYTES;
+        if (live) {
+            es::simd<float, MT * 32> acc = 0.0f;   // [m][lane][16 rows]
+            for (int b = 0; b < nb; ++b) {
+                prefetch(b + AHEAD);
+                acc += block(tiles + size_t(b) * F::TILE, b * 256, m0, t);
+            }
+            #pragma unroll
+            for (int m = 0; m < MT; ++m)
+                es::slm_block_store<float, 32>(slm + uint32_t((m * 16 + t * 2) * 64), es::simd<float, 32>(acc.template select<32, 1>(m * 32)));
+        }
+        finish<MT, 16, 1, SPLIT, false>(a, slm, band, m0, t);
+    }
+    ESIMD_INLINE es::simd<float, MT * 32> block(const uint32_t* tile, int k0, int m0, int t) const SYCL_ESIMD_FUNCTION {
+        F f;
+        f.block(tile);
+        const int half = (t & 1) * 8;
+        es::simd<float, MT * 16> xl, xh;   // [pass][m][8 columns]
+        es::simd<uint32_t, 64> q;          // [pass][lane][row], 4 bytes each
+        each<2>([&](auto pass) SYCL_ESIMD_FUNCTION {
+            constexpr int P = pass;
+            const int k = k0 + (P * 4 + (t >> 1)) * 32;
+            q.template select<32, 1>(P * 32) = load<32>(tile + (P * 16 + t * 2) * 16);
+            if constexpr (MT == 1) {   // one message for the 32 columns of the ib is faster than two 2D loads of 8
+                es::simd<uint32_t, 32> v = load<32>(reinterpret_cast<const uint32_t*>(a.X + size_t(m0) * a.K + k));
+                auto x = v.template bit_cast_view<float>();
+                xl.template select<8, 1>(P * 8) = x.template select<8, 1>(half);
+                xh.template select<8, 1>(P * 8) = x.template select<8, 1>(half + 16);
+            } else {
+                xl.template select<MT * 8, 1>(P * MT * 8) = load_x<MT, 8>(a.X, a.K, a.M, k + half, m0);
+                xh.template select<MT * 8, 1>(P * MT * 8) = load_x<MT, 8>(a.X, a.K, a.M, k + half + 16, m0);
+            }
+        });
+        // All lookups go out before the arithmetic. The entry of a byte has the value of its low nibble, then that of the high one.
+        es::simd<uint32_t, 256> g;   // [pass][byte][lane][row]
+        each<8>([&](auto i) SYCL_ESIMD_FUNCTION {
+            constexpr int P = i / 4, B = i & 3;
+            es::simd<uint32_t, 32> ix;
+            each<2>([&](auto l) SYCL_ESIMD_FUNCTION {
+                ix.template select<16, 1>(l * 16) = and_bits(shift_left<2 - 8 * B>(U16(q.template select<16, 1>(P * 32 + l * 16))), 0x3fcu);
+            });
+            g.template select<32, 1>(i * 32) = es::slm_gather<uint32_t, 32>(ix);
+        });
+        auto v = g.template bit_cast_view<hf>();
+        es::simd<float, MT * 32> res = 0.0f;
+        each<2>([&](auto pass) SYCL_ESIMD_FUNCTION {
+            constexpr int P = pass;
+            es::simd<float, MT * 32> s = 0.0f;
+            each<8>([&](auto i) SYCL_ESIMD_FUNCTION {
+                constexpr int B = i / 2, LANE = i & 1, G = (P * 128 + B * 32 + LANE * 16) * 2;
+                const F16 lo = es::simd<hf, 16>(v.template select<16, 2>(G)), hi = es::simd<hf, 16>(v.template select<16, 2>(G + 1));
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const int c = (P * MT + m) * 8 + LANE * 4 + B;
+                    const F16 p = mul_rounded(lo, xl.template replicate_w<16, 1>(c)) + mul_rounded(hi, xh.template replicate_w<16, 1>(c));
+                    s.template select<16, 1>((m * 2 + LANE) * 16) += p;
+                }
+            });
+            const F16 dl = f.template scale<0>(P * 4 + (t >> 1));
+            #pragma unroll
+            for (int j = 0; j < MT * 2; ++j)
+                res.template select<16, 1>(j * 16) += mul_rounded(dl, F16(s.template select<16, 1>(j * 16)));
+        });
+        return res;
+    }
+};
+
+// The bits of launch_gemm_typed<GGML_IQ4_XS, 8> (xe2_gemv.hpp) from the same tiles. Its lane l has columns l (low nibble) and l + 16 (high
+// nibble) of every ib. Thread t runs lanes 2 t and 2 t + 1: acc = fma(d * (ls - 32), lo * x[l] + hi * x[l + 16], acc), where both products and
+// their sum are rounded, over ib = 0 .. 7 of every block, then the 8-4-2-1 tree. A sum can be -0.0f here (an fma that underflows), and
+// launch_gemm_typed adds 0.0f for a missing bias, which makes it +0.0f: hence PLUS_ZERO.
+// The sums take the place of the grid in SLM, once all threads are done with it: 16 rows of x fit in 16 KiB.
+template <int MT>
+struct Iq4xsExactPrefillKernel {
+    using F = Fmt<GGML_IQ4_XS>;
+    static constexpr int BANDS = MT <= 8 ? 2 : 1, WG = BANDS * SPLIT;
+    static constexpr uint32_t GRID_BYTES = F::LUT_DW * 4, BAND_BYTES = MT * 16 * 64, SLM = std::max(GRID_BYTES, BANDS * BAND_BYTES);
+    static_assert((MT == 4 || MT == 8 || MT == 16) && WG <= 64 && SLM <= 16 * 1024);
+    Geometry a;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    // Denormals are kept, as in ExactKernel.
+    [[__sycl_detail__::add_ir_attributes_function(
+        "sycl-floating-point-control",
+        sycl::ext::intel::experimental::fp_mode::round_to_nearest | sycl::ext::intel::experimental::fp_mode::denorm_allow)]]
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>();
+        const int id = int(it.get_local_id(1)), t = id % SPLIT, wb = id / SPLIT;
+        const int band = int(it.get_group(0)) * BANDS + wb, m0 = int(it.get_group(1)) * MT, nb = a.K / 256;
+        const bool live = band < a.N / 16;
+        const uint32_t* const tiles = a.W + size_t(band) * size_t(nb) * F::TILE;
+        auto prefetch = [&](int b) SYCL_ESIMD_FUNCTION {
+            if (b < nb) prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, t);
+        };
+        if (live) {
+            #pragma unroll
+            for (int b = 0; b < AHEAD; ++b) prefetch(b);
+        }
+        grid_to_slm<F::LUT_DW, WG, false>(a.grid, id);
+        es::simd<float, MT * 32> acc = 0.0f;   // [m][lane][16 rows]
+        if (live)
+            for (int b = 0; b < nb; ++b) {
+                const uint32_t* const tile = tiles + size_t(b) * F::TILE;
+                prefetch(b + AHEAD);
+                F f;
+                f.block(tile);
+                half_block<0>(f, tile, b * 256, m0, t, acc);
+                half_block<4>(f, tile, b * 256, m0, t, acc);
+            }
+        es::barrier();   // the last lookup in the grid is done
+        const uint32_t slm = uint32_t(wb) * BAND_BYTES;
+        if (live) {
+            #pragma unroll
+            for (int m = 0; m < MT; ++m)
+                es::slm_block_store<float, 32>(slm + uint32_t((m * 16 + t * 2) * 64), es::simd<float, 32>(acc.template select<32, 1>(m * 32)));
+        }
+        finish<MT, 16, 1, SPLIT>(a, slm, band, m0, t);
+    }
+    // ib = FIRST .. FIRST + 3. All loads and lookups go out before the arithmetic.
+    template <int FIRST>
+    ESIMD_INLINE void half_block(F& f, const uint32_t* tile, int k0, int m0, int t, es::simd<float, MT * 32>& acc) const SYCL_ESIMD_FUNCTION {
+        es::simd<float, MT * 16> x;   // [ib][columns l, then l + 16][m][lane]
+        es::simd<uint32_t, 64> q;     // [ib][row], 4 bytes each: those of lanes 4 (t / 2) to 4 (t / 2) + 3
+        es::simd<uint32_t, 128> g;    // [ib][lane][row]: the value of the low nibble, then that of the high one
+        each<4>([&](auto i) SYCL_ESIMD_FUNCTION {
+            constexpr int I = i;
+            const int k = k0 + (FIRST + I) * 32 + t * 2;
+            q.template select<16, 1>(I * 16) = load<16>(tile + ((FIRST + I) * 4 + (t >> 1)) * 16);
+            x.template select<MT * 2, 1>(I * MT * 4) = load_x<MT, 2>(a.X, a.K, a.M, k, m0);
+            x.template select<MT * 2, 1>(I * MT * 4 + MT * 2) = load_x<MT, 2>(a.X, a.K, a.M, k + 16, m0);
+        });
+        each<4>([&](auto i) SYCL_ESIMD_FUNCTION {
+            constexpr int I = i;
+            const U16 v = U16(q.template select<16, 1>(I * 16)) >> uint32_t(16 * (t & 1));
+            es::simd<uint32_t, 32> ix;
+            ix.template select<16, 1>(0) = and_bits(v << 2u, 0x3fcu);
+            ix.template select<16, 1>(16) = and_bits(v >> 6u, 0x3fcu);
+            g.template select<32, 1>(I * 32) = es::slm_gather<uint32_t, 32>(ix);
+        });
+        auto h = g.template bit_cast_view<hf>();
+        each<4>([&](auto i) SYCL_ESIMD_FUNCTION {
+            constexpr int I = i;
+            const F16 dl = f.template scale<0>(FIRST + I);
+            each<2>([&](auto l) SYCL_ESIMD_FUNCTION {
+                constexpr int LANE = l, G = (I * 32 + LANE * 16) * 2;
+                const F16 lo = es::simd<hf, 16>(h.template select<16, 2>(G)), hi = es::simd<hf, 16>(h.template select<16, 2>(G + 1));
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const int c = I * MT * 4 + m * 2 + LANE;
+                    const F16 sum = mul_rounded(lo, x.template replicate_w<16, 1>(c)) + mul_rounded(hi, x.template replicate_w<16, 1>(c + MT * 2));
+                    acc.template select<16, 1>((m * 2 + LANE) * 16) = esx::fma(dl, sum, F16(acc.template select<16, 1>((m * 2 + LANE) * 16)));
+                }
+            });
+        });
+    }
+};
 } // namespace dev
 
 template <class Kernel, int MT>
@@ -996,7 +1210,7 @@ inline bool valid_launch(const sycl::queue& q, const MuseIquantLuts& l, uint32_t
     return q.is_in_order() && can_dispatch(t, N, K, M) && l.base &&
            (!l.bound || (l.ctx == q.get_context() && l.dev == q.get_device())) &&
            w && x && y && !(reinterpret_cast<uintptr_t>(w) & 3u) &&
-           !(reinterpret_cast<uintptr_t>(x) & 63u) && !(reinterpret_cast<uintptr_t>(y) & 3u);
+           !(reinterpret_cast<uintptr_t>(x) & 63u) && !(reinterpret_cast<uintptr_t>(y) & 15u);
 }
 
 template <class F>
@@ -1029,16 +1243,30 @@ inline bool launch_fast_dpas(sycl::queue& q, const MuseIquantLuts& l, uint32_t t
 }
 
 // The bits of iquant_detail::GemmKernel (Q2_0: Q20GemmKernel) + 0.0f, y = W x. One pass over the weights per 16 rows of x.
+// IQ4_XS: the bits of launch_gemm_typed<GGML_IQ4_XS, 8> for any M, or with match_iq4xs_gemv those of GemvIq4xsMrKernel, one pass per 8 rows
+// of x. match_iq4xs_gemv changes nothing for the other types.
 // false: nothing was launched.
 inline bool launch_exact_fp32(sycl::queue& q, const MuseIquantLuts& l, uint32_t t, const void* w_perm, const float* x, float* y,
-                              int M, int N, int K) {
+                              int M, int N, int K, bool match_iq4xs_gemv = false) {
     if (!valid_launch(q, l, t, w_perm, x, y, M, N, K)) return false;
     const dev::Geometry a{static_cast<const uint32_t*>(w_perm), l.grid(t), x, y, M, N, K};
+    if (t == GGML_IQ4_XS && match_iq4xs_gemv) {
+        if (M == 1) submit<dev::Iq4xsExactGemvKernel<1>, 1>(q, a);
+        else if (M <= 4) submit<dev::Iq4xsExactGemvKernel<4>, 4>(q, a);
+        else submit<dev::Iq4xsExactGemvKernel<8>, 8>(q, a);
+        return true;
+    }
     return with_type(t, [&]<uint32_t T>() {
-        if (M == 1) submit<dev::ExactKernel<T, 1>, 1>(q, a);
-        else if (M <= 4) submit<dev::ExactKernel<T, 4>, 4>(q, a);
-        else if (M <= 8) submit<dev::ExactKernel<T, 8>, 8>(q, a);
-        else submit<dev::ExactKernel<T, 16>, 16>(q, a);
+        if constexpr (T == GGML_IQ4_XS) {
+            if (M <= 4) submit<dev::Iq4xsExactPrefillKernel<4>, 4>(q, a);
+            else if (M <= 8) submit<dev::Iq4xsExactPrefillKernel<8>, 8>(q, a);
+            else submit<dev::Iq4xsExactPrefillKernel<16>, 16>(q, a);
+        } else {
+            if (M == 1) submit<dev::ExactKernel<T, 1>, 1>(q, a);
+            else if (M <= 4) submit<dev::ExactKernel<T, 4>, 4>(q, a);
+            else if (M <= 8) submit<dev::ExactKernel<T, 8>, 8>(q, a);
+            else submit<dev::ExactKernel<T, 16>, 16>(q, a);
+        }
     });
 }
 
@@ -1049,7 +1277,7 @@ inline bool init_luts(sycl::queue&, MuseIquantLuts&) { return false; }
 inline bool permute_matrix_gpu(sycl::queue&, uint32_t, void*, int, int) { return false; }
 inline bool unpermute_matrix_gpu(sycl::queue&, uint32_t, void*, int, int) { return false; }
 inline bool launch_fast_dpas(sycl::queue&, const MuseIquantLuts&, uint32_t, const void*, const float*, float*, int, int, int) { return false; }
-inline bool launch_exact_fp32(sycl::queue&, const MuseIquantLuts&, uint32_t, const void*, const float*, float*, int, int, int) { return false; }
+inline bool launch_exact_fp32(sycl::queue&, const MuseIquantLuts&, uint32_t, const void*, const float*, float*, int, int, int, bool = false) { return false; }
 
 #endif
 

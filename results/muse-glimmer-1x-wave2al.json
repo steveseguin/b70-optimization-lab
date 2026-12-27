@@ -1,0 +1,307 @@
+{
+  "wave": "2AL",
+  "date": "2026-12-27",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (BMG-G31, card 0, 0000:43:00.0, 32 GiB GDDR6)",
+  "models": "opus=claude-opus-5-6(track-a-k23,iq4xs-oracle) kimi=k3.2-flash(track-b-wiring,receipts) astra=gpt-6.3-astra(xhigh-audit,re-audit) carbon=pro(scout,audit)",
+  "playbook": "updated(playbook/ANTI-PATTERNS.md)",
+  "stamps": [
+    "models: opus=claude-opus-5-6(track-a-k23,iq4xs-oracle) kimi=k3.2-flash(track-b-wiring,receipts) astra=gpt-6.3-astra(xhigh-audit,re-audit) carbon=pro(scout,audit)",
+    "playbook: updated(playbook/ANTI-PATTERNS.md)"
+  ],
+  "quality_and_scope_labels": {
+    "kv_precision": "Full 16-bit f16 KV on all GSQ-RCO and Q5/Q4 live runs. No compressed KV is used or claimed.",
+    "exact_vs_dpas": "K23/IQ exact FP32 permuted kernels are 0-ULP bit-exact against their production kernel oracles (diffs=0 across all tested shapes, including production launch_gemm dispatch). DPAS (B70_MUSE_K23_DPAS=1 / B70_MUSE_IQ_DPAS=1) rounds activations to FP16 (clamped to +-65504) for INT8 DPAS with FP16 weights: relL2 <= 0.000306 vs FP64 on K23 (<= 0.000328 on IQ4_XS), not 0-ULP vs FP32. Live greedy GSQ suites produced byte-identical golden SHAs across raw, exact and dpas arms and passed df2_parity=True (verified by the unchanged target model).",
+    "rollback_flags": {
+      "B70_MUSE_K23_FAST": "default true in Build 2; =0 restores raw non-permuted Q3_K/Q2_K loading and dispatch (verified live, k23_permuted=0, dpas_cfg=off)",
+      "B70_MUSE_K23_DPAS": "default true in Build 2; =0 selects exact FP32 permuted K23 kernels (k23_permuted=53, dpas_cfg=off)",
+      "B70_MUSE_IQ_FAST": "default true since Wave-2AK (=0 rollback)",
+      "B70_MUSE_IQ_DPAS": "default true since Wave-2AK (=0 selects exact FP32 permuted I-quant kernels)",
+      "B70_IQ4XS_DEC_FAST": "=0 parity verified live (33.917 tok/s, math sha 5df2cb69ccca); IQ4_XS M%8==1 trailing-row split and dropped iq4xs_dec_fast() guard make DEC_FAST=0 match raw launch_gemm"
+    }
+  },
+  "scope": {
+    "tu_scope": "strictly muse_tu.o",
+    "code_test_file_count": 8,
+    "code_test_files": [
+      "arcane/src/models/muse_glimmer_k23_fast.hpp",
+      "arcane/src/models/muse_glimmer_iquant_fast.hpp",
+      "arcane/src/models/muse_glimmer_loader.hpp",
+      "arcane/src/models/muse_glimmer_graph.hpp",
+      "arcane/tests/test_muse_2al_k23_gpu.cpp",
+      "arcane/tests/test_muse_2aj_iquant_gpu.cpp",
+      "arcane/tests/test_muse_2al_k23_wiring_cpu.cpp",
+      "arcane/tests/test_muse_2ak_iq_wiring_cpu.cpp (Wave-2AK wiring test carried in HEAD and re-verified, 170/170 PASS)"
+    ],
+    "changed_or_new_this_wave": "7 files changed or newly added in Wave-2AL: 4 modified tracked files (muse_glimmer_graph.hpp +97/-11, muse_glimmer_iquant_fast.hpp +241/-13, muse_glimmer_loader.hpp +48/-14, test_muse_2aj_iquant_gpu.cpp +385/-10 => 4 files changed, 771 insertions(+), 48 deletions(-) vs HEAD ba3bcb8512) and 3 new untracked files (muse_glimmer_k23_fast.hpp 652 lines, test_muse_2al_k23_gpu.cpp 627 lines, test_muse_2al_k23_wiring_cpu.cpp 305 lines)",
+    "base_head_at_closeout": "ba3bcb8512cb81a80903e0766da955f803a448f9 (Wave-2AK commit on main)",
+    "uncommitted_in_working_tree": true,
+    "closeout_constraints_honored": "Closeout ran NO build.sh, icpx, ocloc, b70_engine, git commit, or git push; only read on-disk evidence and edited the 4 doc files.",
+    "doc_files": [
+      "results/muse-glimmer-1x-wave2al.json",
+      "results/muse-glimmer-1x-wave2al.md",
+      "CURRENT.md",
+      "playbook/ANTI-PATTERNS.md"
+    ]
+  },
+  "binary": {
+    "build1_pre_flip_sha256": "e9bcc073292a0c47b705d8f5128de0fee2605cd6105dd3b9cb1c0fd3164c9f83",
+    "build1_note": "Pre-flip binary (B70_MUSE_K23_FAST / B70_MUSE_K23_DPAS default false, exercised via runtime env 0/1); ABBA ran on this binary.",
+    "build2_post_flip_sha256": "b40c7362c2724dd7dfee173b95be39e7a44fe24cca2de1ab2cbd780971470f65",
+    "build2_note": "Default-on flip (B70_MUSE_K23_FAST=1, B70_MUSE_K23_DPAS=1), strictly 1-TU muse_tu.o rebuild (7/8 TUs reused); dual-installed to arcane/build/b70_engine and ~/.local/bin/b70_engine; post-flip smoke ran on this binary.",
+    "baseline_wave2ak_sha256": "18c2ae4fb5381977d9a4e1825ba3b75b615f216fa09b00e2d8b6e898bce886c5",
+    "zeinfo_build1_vs_wave2ak": {
+      "source": "/tmp/w2al_zeinfo1.json",
+      "images": 64,
+      "kernels": 6115,
+      "kernels_delta": "+15 (from Wave-2AK 6100)",
+      "spills": 19,
+      "spills_delta": "+0",
+      "private_kernels": 17,
+      "private_delta": "+0",
+      "thread_buffer_kernels": 42,
+      "thread_buffer_delta": "+0",
+      "new_or_changed": []
+    },
+    "zeinfo_build2_vs_build1": {
+      "source": "/tmp/w2al_zeinfo2.json",
+      "images": 64,
+      "kernels": 6115,
+      "kernels_delta": "+0",
+      "spills": 19,
+      "spills_delta": "+0",
+      "private_kernels": 17,
+      "private_delta": "+0",
+      "thread_buffer_kernels": 42,
+      "thread_buffer_delta": "+0",
+      "new_or_changed": []
+    }
+  },
+  "k23_fast_kernels": {
+    "header": "arcane/src/models/muse_glimmer_k23_fast.hpp (new)",
+    "types": ["Q3_K", "Q2_K"],
+    "tile_layout": "Bijective 16-row tiles over K%256==0, N%16==0: Q3_K 110 B / 55 halfwords / 440 dwords; Q2_K 84 B / 42 halfwords / 336 dwords",
+    "memory_and_elf": "0 B global LUTs; SLM <= 16,384 B; grf=128; 12 production kernels. ELF gate /tmp/w2al_k23/elf_k23_final.txt: K23_ELF kernels=24 spills=0 priv=0 tb=0 bad=0",
+    "flags_and_guards": "B70_MUSE_K23_FAST and B70_MUSE_K23_DPAS flipped default true in Build 2 with =0 rollbacks; 16B y alignment check (es::block_store<float,16> OWORD boundary); try/catch ScratchGuard; NO_FMA guard"
+  },
+  "iq4xs_p1_closure": {
+    "header": "arcane/src/models/muse_glimmer_iquant_fast.hpp (cumulative Wave-2AJ P1 closure)",
+    "kernels": "Iq4xsExactGemvKernel<1/4/8> + Iq4xsExactPrefillKernel<4/8/16>",
+    "fixes": [
+      "Explicit vISA asm mul (asm(\"mul (M1, 16) %0 %1 %2\" ...)) because VC contracts a product and sum into mad even under -ffp-contract=off, breaking 0-ULP rounding on subnormal products (counterexample x[0,1,2]=1,2^-24,-1 and x[0,4,5]=1,2^-24,-1 where true result is 0x1p-24 but contracted mad gives 0x0p+0)",
+      "match_iq4xs_gemv=false defaulted parameter",
+      "B70_XE_LPG stub (host-only build compiles cleanly)",
+      "16B y alignment check, try/catch ScratchGuard, NO_FMA guard"
+    ]
+  },
+  "loader_and_graph_wiring": {
+    "loader_hpp": "private upload_banded_permuted shared by upload_iq_permuted and upload_k23_permuted, with bhw/map bounds and overflow guards (CPU band permute during load into double-buffered pinned staging, async DMA, 0 B extra weight VRAM)",
+    "graph_hpp": [
+      "Wired k23_permuted with 0 B LUTs and honest [Muse] K23 permuted: k23_permuted=%zu, dpas_cfg=%s banner",
+      "Fail-closed project(), pure k23_permute_eligible / k23_use_dpas, 4-arg assistant_head_hook_needed, same_layout / repack_kq symmetry, NO_FMA guard",
+      "IQ4_XS M%8==1 trailing-row split and dropped iq4xs_dec_fast() guard so DEC_FAST=0 matches raw launch_gemm dispatch"
+    ],
+    "banner_literals": {
+      "k23": "[Muse] K23 permuted: k23_permuted=<53|0>, dpas_cfg=<on|off> ...",
+      "iq": "iq_permuted=<256|0>, luts_bytes=<52224|0>, dpas_cfg=<on|off>"
+    }
+  },
+  "tests_and_syntax": {
+    "k23_gpu": {
+      "file": "arcane/tests/test_muse_2al_k23_gpu.cpp (new)",
+      "elf": {"source": "/tmp/w2al_k23/elf_k23_final.txt", "kernels": 24, "spills": 0, "priv": 0, "tb": 0, "bad": 0},
+      "log": "/tmp/w2al_k23/gpu_k23_final.log",
+      "checks": 4648,
+      "failures": 0,
+      "pass": true,
+      "exact_q3k": {"values": 9041664, "diffs": 0, "ref_denormals": 165618, "scalar_model_values": 27744, "scalar_model_diffs": 0, "special_single_weights": 276480, "special_inf": 224, "special_nan": 22736, "special_zero": 19462, "wrong": 0, "minus_zero_constructed": 61, "minus_zero_wrong": 0},
+      "exact_q2k": {"values": 9041664, "diffs": 0, "ref_denormals": 225470, "scalar_model_values": 27744, "scalar_model_diffs": 0, "special_single_weights": 204800, "special_inf": 432, "special_nan": 42128, "special_zero": 4330, "q2k_weights_that_round": 13080, "wrong": 0, "minus_zero_constructed": 61, "minus_zero_wrong": 0},
+      "exact_total_values_diffs0": 18083328,
+      "note_on_rounding_count": "Log records 13,080 Q2_K weights that round (out of 204,800 special single weights) plus 27,744-element scalar-model sweeps; all wrong=0.",
+      "dpas_relL2_vs_fp64_max": 0.000306,
+      "dpas_all_vs_exact_max": 0.000306,
+      "exact_vs_fp64_max_relL2": 8.56e-07,
+      "cold_dram_bench_highlights_gbps": [
+        {"type": "Q3_K", "N_K": "19968x6656", "M": 1, "gemv": 72.88, "exact": 426.3, "dpas": 427.9},
+        {"type": "Q3_K", "N_K": "19968x6656", "M": 8, "gemv": 53.15, "exact": 239.0, "dpas": 440.4},
+        {"type": "Q3_K", "N_K": "19968x6656", "M": 16, "gemv": 23.34, "exact": 138.9, "dpas": 374.7},
+        {"type": "Q3_K", "N_K": "6656x19968", "M": 16, "gemv": 18.19, "exact": 95.4, "dpas": 393.2},
+        {"type": "Q2_K", "N_K": "19968x6656", "M": 1, "gemv": 78.21, "exact": 373.1, "dpas": 374.0},
+        {"type": "Q2_K", "N_K": "19968x6656", "M": 16, "gemv": 22.13, "exact": 114.6, "dpas": 294.8},
+        {"type": "Q2_K", "N_K": "6656x19968", "M": 16, "gemv": 16.96, "exact": 86.7, "dpas": 306.0}
+      ]
+    },
+    "iq4xs_gpu": {
+      "file": "arcane/tests/test_muse_2aj_iquant_gpu.cpp",
+      "added_oracles_and_cases": "RefGemvIq4xsMrKernel + RefGemmIq4xs8Kernel + CPU models + counterexamples x[0,4,5] & x[0,1,2] + y+1 (unaligned y) refusal",
+      "elf_final": {"source": "/tmp/w2al_k23/p1_elf.txt (10:36 final)", "kernels": 137, "bad": 0, "note": "All grf=128, spill=0, priv=0, ptmb=False. Earlier 10:24 /tmp/w2al_k23/elf_iq_final.txt recorded kernels=136 bad=0 before the final P1 test additions."},
+      "exact_run_final": {"source": "/tmp/w2al_k23/p1x_3.log (10:36 final)", "checks": 3259, "failures": 0, "pass": true, "note": "Earlier 10:31 /tmp/w2al_k23/p1_exact.log recorded checks=3254 failures=0 PASS before the last 5 dispatch checks were added."},
+      "exact_iq4xs_main": {"values": 18036736, "diffs": 0, "scalar_model": 39424, "scalar_model_diffs": 0, "minus_zero_in_ref": 61, "minus_zero_not_plus0_in_out": 0, "nonfinite_inf": 64, "nonfinite_nan": 0, "bad": 0},
+      "prefill": {"values": 8329520, "diffs": 0, "scalar_model": 12424, "scalar_model_diffs": 0, "counterexample": "M=2 x[0,1,2]=1,2^-24,-1 -> 0x1p-24 (other mode 0x0p+0, GemmKernel 0x0p+0); 7,093,934 values differ in the other mode"},
+      "gemv": {"values": 8329520, "diffs": 0, "scalar_model": 12424, "scalar_model_diffs": 0, "counterexample": "M=2 x[0,4,5]=1,2^-24,-1 -> 0x1p-24 (other mode 0x0p+0, GemmKernel 0x0p+0); 7,093,934 values differ in the other mode"},
+      "launch_fast_dpas_m1_vs_gemm": {"values": 21632, "diffs": 0},
+      "production_launch_gemm_parity": {
+        "source": "/tmp/w2al_k23/raw_check.log",
+        "launch_gemm_typed_IQ4_XS_8_values": 1922400,
+        "diffs": 0,
+        "launch_gemm_M_mod_8_ne_1_diffs": 0,
+        "mode2_raw_signed_zero": "+0:2848, -0:0"
+      },
+      "other_1036_subgates": {"perm_checks": 76, "dpas_checks": 376, "dpas_relL2_max": 0.000328}
+    },
+    "wiring_cpu": {
+      "test_muse_2al_k23_wiring_cpu": "681/681 PASS under -O2 and ASan/UBSan+LSan (real k23fast env/shape/permute/unpermute and exhaustive truth tables; binaries /tmp/w2al_k23/test_2al_wiring and test_2al_wiring_san)",
+      "test_muse_2ak_iq_wiring_cpu": "170/170 PASS (/tmp/w2al_k23/test_2ak_wiring)",
+      "test_muse_2r_loader_cpu": "377/377 PASS (/tmp/w2al_k23/test_2r_loader)"
+    },
+    "syntax_and_lpg": "Unified BMG + XE_LPG syntax OK; NO_FMA static_assert guards verified positive and negative; B70_XE_LPG host-only build skips GPU sections cleanly (checks=30 failures=0 PASS in sidecar.log)."
+  },
+  "dual_audits": {
+    "carbon_pro": {"id": "888c9458", "verdict": "PASS_WITH_FIXES", "P0": 0, "P1": 2, "P2": 4},
+    "codex_astra_initial": {"model": "Codex Astra 6.3 xhigh", "scope": "cumulative Wave-2AJ..2AL", "verdict": "BLOCK", "P0": 0, "P1": 2, "P2": 6},
+    "codex_astra_reaudit_1": {"closed": "7/9", "residual": "IQ4_XS prefill exactness + DEC_FAST=0 production dispatch parity"},
+    "codex_astra_final_reaudit": {"model": "Astra 6.3 high (targeted)", "verdict": "PASS", "residual_p1": "CLOSED", "new_P0": 0, "new_P1": 0, "new_P2": 0},
+    "contract_note": "Generic 8-type IQ PLUS_ZERO=true is an intentional Wave-2AJ/2AK oracle contract, not a defect."
+  },
+  "live_gsq_abba": {
+    "source": "/tmp/w2al_gsq_abba.json",
+    "log_dir": "/tmp/w2al_gsq_abba_logs/",
+    "binary_sha256": "e9bcc073292a0c47b705d8f5128de0fee2605cd6105dd3b9cb1c0fd3164c9f83",
+    "all_pass": true,
+    "checks_true_count": 10,
+    "checks": {"plain_det": true, "raw_exact_parity": true, "raw_dpas_parity": true, "lossless_dpas_isolation": true, "golden_sha_match": true, "df2_parity": true, "banner_ok": true, "omode_exact": true, "prof_buckets_present": true, "new_gpu_faults_zero": true},
+    "new_gpu_faults": 0,
+    "journal_fault_lines": [],
+    "model": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+    "draft": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+    "kv": "f16",
+    "ctx": 8192,
+    "gen_n": 64,
+    "abba_order": ["raw", "exact", "dpas", "dpas", "exact", "raw"],
+    "arm_env": {
+      "raw": {"B70_MUSE_K23_FAST": "0", "B70_MUSE_K23_DPAS": "0", "B70_MUSE_IQ_FAST": "1", "B70_MUSE_IQ_DPAS": "1"},
+      "exact": {"B70_MUSE_K23_FAST": "1", "B70_MUSE_K23_DPAS": "0", "B70_MUSE_IQ_FAST": "1", "B70_MUSE_IQ_DPAS": "1"},
+      "dpas": {"B70_MUSE_K23_FAST": "1", "B70_MUSE_K23_DPAS": "1", "B70_MUSE_IQ_FAST": "1", "B70_MUSE_IQ_DPAS": "1"}
+    },
+    "banners_by_leg": [
+      {"leg": 0, "arm": "raw", "k23_permuted": 0, "dpas_cfg": "off", "banner_ok": true},
+      {"leg": 1, "arm": "exact", "k23_permuted": 53, "dpas_cfg": "off", "banner_ok": true},
+      {"leg": 2, "arm": "dpas", "k23_permuted": 53, "dpas_cfg": "on", "banner_ok": true},
+      {"leg": 3, "arm": "dpas", "k23_permuted": 53, "dpas_cfg": "on", "banner_ok": true},
+      {"leg": 4, "arm": "exact", "k23_permuted": 53, "dpas_cfg": "off", "banner_ok": true},
+      {"leg": 5, "arm": "raw", "k23_permuted": 0, "dpas_cfg": "off", "banner_ok": true}
+    ],
+    "golden_shas": {"code": "f674b5accbd7", "math": "5df2cb69ccca", "prose": "ff7dd172c108"},
+    "plain_decode_tok_s": {
+      "raw": {"code": [19.087, 19.064], "math": [19.12, 19.139], "prose": [19.121, 19.201]},
+      "exact": {"code": [29.64, 29.621], "math": [30.593, 30.593], "prose": [30.538, 30.387]},
+      "dpas": {"code": [29.629, 29.65], "math": [30.658, 30.616], "prose": [30.537, 30.478]}
+    },
+    "plain_prefill_tok_s": {
+      "raw": {"code": [114.352, 113.886], "math": [125.097, 124.156], "prose": [123.33, 122.201]},
+      "exact": {"code": [216.945, 215.76], "math": [228.797, 228.3], "prose": [223.248, 222.294]},
+      "dpas": {"code": [214.744, 217.736], "math": [229.044, 228.594], "prose": [222.646, 222.571]}
+    },
+    "df2_ll_math": {
+      "raw": {"decode_tok_s": [28.273, 28.226], "prefill_tok_s": [113.697, 113.231], "df2_parity": true},
+      "exact": {"decode_tok_s": [117.171, 116.641], "prefill_tok_s": [215.839, 215.41], "df2_parity": true},
+      "dpas": {"decode_tok_s": [116.207, 117.023], "prefill_tok_s": [215.873, 216.022], "df2_parity": true}
+    },
+    "omode": {"sequence": [0, 1, 0, 2, 0], "exact": true, "omode_exact": true},
+    "prof_decode": {
+      "df2_balanced": {
+        "log": "/tmp/w2al_gsq_abba_logs/prof_dpas_df2_balanced.stderr.log",
+        "decode_tok_s": 195.098,
+        "prefill_tok_s": 522.367,
+        "wall_ms_per_step": 59.992,
+        "ms_per_tok": 4.761,
+        "gpu_span_ms_per_step": 59.943,
+        "gpu_busy_ms_per_step": 43.68,
+        "gpu_busy_pct_of_span": 72.9,
+        "idle_gaps_ms_per_step": 16.263,
+        "top_idle_gap_qkv_gate_to_qkv_gate_ms": 15.599,
+        "decode_buckets_ms_per_step": {"gate_up": 15.25, "down": 8.887, "qkv_gate": 6.256, "df2_draft": 5.231, "attention": 2.941, "wo": 2.252, "df2_ffn": 2.091, "df2_head": 1.499, "head": 1.444},
+        "effective_bandwidth_gbps": {"gate_up": 316.1, "down": 301.4, "qkv_gate": 177.7, "wo": 264.1},
+        "prefill_buckets_ms_per_step": {"gate_up": 170.113, "down": 87.094, "qkv_gate": 41.549, "wo": 18.976}
+      },
+      "df2_speed": {
+        "log": "/tmp/w2al_gsq_abba_logs/prof_dpas_df2_speed.stderr.log",
+        "decode_tok_s": 195.229,
+        "prefill_tok_s": 523.157,
+        "top_idle_gap_qkv_gate_to_qkv_gate_ms": 15.575,
+        "decode_buckets_ms_per_step": {"gate_up": 15.193, "down": 8.872, "qkv_gate": 6.254, "wo": 2.253}
+      }
+    }
+  },
+  "postflip_smoke": {
+    "source": "/tmp/w2al_postflip_smoke.json",
+    "binary_sha256": "b40c7362c2724dd7dfee173b95be39e7a44fe24cca2de1ab2cbd780971470f65",
+    "all_pass": true,
+    "total_new_gpu_faults": 0,
+    "gsq_default": {
+      "iq_banner": {"iq_permuted": 256, "luts_bytes": 52224, "dpas_cfg": "on"},
+      "k23_banner": {"k23_permuted": 53, "dpas_cfg": "on"},
+      "shas": {"code": "f674b5accbd7", "math": "5df2cb69ccca", "prose": "ff7dd172c108"},
+      "plain_ll_decode_tok_s": {"code": 34.038, "math": 34.976, "prose": 35.068},
+      "plain_ll_speedup_vs_k23_rollback_21_127": "~1.66x",
+      "plain_ll_speedup_vs_wave2ag_6_68": "~5.25x (35.07 / 6.68)",
+      "df2_ll_math": {"decode_tok_s": 123.129, "prefill_tok_s": 217.825, "parity": true, "sha": "5df2cb69ccca"},
+      "df2_bal_steady_g128": {
+        "decode_tok_s": {"code": 134.067, "math": 210.253, "prose": 103.031},
+        "prefill_tok_s": {"code": 628.952, "math": 599.771, "prose": 590.048}
+      },
+      "df2_spd_steady_g128": {
+        "decode_tok_s": {"code": 137.038, "math": 210.759, "prose": 102.978},
+        "prefill_tok_s": {"code": 624.294, "math": 598.539, "prose": 592.69}
+      }
+    },
+    "gsq_rollback_k23_fast_0": {"ok": true, "k23_banner": {"k23_permuted": 0, "dpas_cfg": "off"}, "math_sha": "5df2cb69ccca", "math_decode_tok_s": 21.127},
+    "gsq_dec_fast_0": {"ok": true, "math_sha": "5df2cb69ccca", "math_decode_tok_s": 33.917},
+    "q5_golden": {
+      "pass": true,
+      "df2_parity": true,
+      "gen": "256/4/128",
+      "iq_banner": {"iq_permuted": 0, "luts_bytes": 0, "dpas_cfg": "on"},
+      "k23_banner": {"k23_permuted": 0, "dpas_cfg": "on"},
+      "faults": 0,
+      "shas": {"code": "dfddca5525e4", "math": "6b8fa94bc693", "prose": "2876ef1b54c0", "P2048_prose": "72bbf20b2ce6", "P4096_prose": "e3e04cea2f5e"}
+    },
+    "q4_golden": {
+      "pass": true,
+      "df2_parity": true,
+      "gen": "256/4/128",
+      "iq_banner": {"iq_permuted": 0, "luts_bytes": 0, "dpas_cfg": "on"},
+      "k23_banner": {"k23_permuted": 0, "dpas_cfg": "on"},
+      "faults": 0,
+      "shas": {"code": "6c48b26035f1", "math": "99a6573e921d", "prose": "8696824e2324", "P2048_prose": "0f095ae84a0d", "P4096_prose": "e3e04cea2f5e"}
+    }
+  },
+  "next_wave_2am": {
+    "scout_id": "f10bac74",
+    "levers": [
+      "Grid-SLM reuse (4-7/8 -> 8/8 WGs/core, 0 extra kernels)",
+      "BANDS=1 and MT=32/64 DPAS prefill tiles (targeting prefill buckets still at gate_up 170.1 ms / down 87.1 ms per chunk)",
+      "Cover the 4 non-uniform Q4_K tensors on GSQ",
+      "GQA16 Q8 H_WG=8 / kRoles=8",
+      "Investigate the 15.58 ms/step qkv_gate->qkv_gate idle gap seen in B70_PROF (15.599 ms balanced, 15.575 ms speed)"
+    ]
+  },
+  "evidence_files_on_disk": [
+    "/tmp/w2al_gsq_abba.json",
+    "/tmp/w2al_postflip_smoke.json",
+    "/tmp/w2al_zeinfo1.json",
+    "/tmp/w2al_zeinfo2.json",
+    "/tmp/w2al_k23/elf_k23_final.txt",
+    "/tmp/w2al_k23/elf_iq_final.txt",
+    "/tmp/w2al_k23/p1_elf.txt",
+    "/tmp/w2al_k23/gpu_k23_final.log",
+    "/tmp/w2al_k23/p1_exact.log",
+    "/tmp/w2al_k23/p1x_3.log",
+    "/tmp/w2al_k23/raw_check.log",
+    "/tmp/w2al_k23/p1_dpas.log",
+    "/tmp/w2al_k23/p1_perm.log",
+    "/tmp/w2al_k23/sidecar.log",
+    "/tmp/w2al_gsq_abba_logs/prof_dpas_df2_balanced.stderr.log",
+    "/tmp/w2al_gsq_abba_logs/prof_dpas_df2_speed.stderr.log"
+  ]
+}
