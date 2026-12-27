@@ -1,0 +1,83 @@
+{
+  "base": "0145788b83",
+  "change": "Windows Xe-LPG vision CLI and staged Muse read hook only",
+  "hardware_execution": false,
+  "host": "Core Ultra 7 265K Windows 11",
+  "toolkit": "oneAPI 2026.2.1",
+  "flags": [
+    "/fp:precise",
+    "/clang:-ffp-contract=off",
+    "-foffload-fp32-prec-div",
+    "-foffload-fp32-prec-sqrt",
+    "-fsycl-device-code-split=per_kernel",
+    "-fsycl-max-parallel-link-jobs=4",
+    "-fsycl-targets=intel_gpu_bmg_g31"
+  ],
+  "guard": {
+    "cli": [
+      "Host preprocessing identical a3f9253bbf689faa69ff9c3f2473b549551abe23bba11b8fadfc39e28b2631b8",
+      "Device bitcode identical 0abc966173d3d35c3b0ded2cb80f11f901a4fa7a85028b62a92534c67a45f043"
+    ],
+    "muse": [
+      "Host preprocessing identical 8b20f6fa14b6c3e3511a41939fff94812a7bfc5c08797098923e29cb094268ce",
+      "split_0.bc identical 7d88854221013626fc21aef417773c436b76d33919907e58a6bd7ff9bb1f385c",
+      "split_1.bc identical e53cd907ff5f079cfd53a678c19916a45d284b769367142cd03612171736580a",
+      "split_2.bc identical 52e67ad00f09b9e7071c8413540d04859f551449f5f9f7b68987d56adc9a4c85",
+      "split_3.esimd.bc identical 0b9a77532b273a22140fb1b4acff2a96b621ad66d93cf0da342b1eeafa64c529",
+      "split_4.bc identical fce5350e59682a0643f78ef758e90781943cd70a51330ebf70734496d4f674e9",
+      "split_5.bc identical 8ac3c7bf9133de9a0601e93a6889d7d5d1284f1a694aa37ad7ae3cb1bf196340",
+      "split_6.bc identical 53dc0065f24ffc982efc19aa9af53a619bf4d5e44d92f7d8719b467d47753c97",
+      "split_7.bc identical 17cc6590470892e5117135d24106df635c1309de94dee037db1efdd1a614c1fe",
+      "split_8.esimd.bc intermediate differs, SPIR-V identical a1c6054e187f7a26f846f0fc0362bceb4d01923664f9bcf1e108a3105d888bd9",
+      "split_9.bc identical 01dd3e9def170a5f5b4f19a1b578ec12c4c5b7634996d12000ccb8cc7f313abf",
+      "split_10.bc identical b9ff4f9ebd816b13193abb08399a786ee4082b1fdfb90881bc3573f55cdb4f37",
+      "split_11.bc identical 2171c96a44bfc74b7e9bd9511e3de32ba1c67cd7cf661abe0352dcd3fc2286c5",
+      "split_12.bc identical eb597b86973e50c08015c03c0f088dd692983b11148fd1b54d8bf085ec6f5a3c",
+      "split_13.bc identical 3021e4e5e0984f01235e2fec1b25698fd64ad4441dbee7f6321758c7a19e7cfc",
+      "split_14.bc identical 3afda43534ba0489f703b2ccddc301e9a6cdc7eed5c206d4c98efb21530cd256",
+      "split_15.bc identical e140e9463467e443c7343a9738617cf73994d547f4f7015fc6641b0662995023"
+    ]
+  },
+  "ocloc": "32.0.101.9176",
+  "igc_9176": "Two full link failures. The captured retry had 3 offline compiler failures in 6131 images. All three were reproduced on the clean base and with the Xe-LPG hook.",
+  "igc_9261": "Local copies of the driver compiler DLLs, no changes to installed files. Full build linked and startup passed.",
+  "passed_startup": "Windows startup, hard link, UTF-8 token IDs and tokenizer framing passed",
+  "build": {
+    "aot_target": "intel_gpu_bmg_g31",
+    "xe_lpg": false,
+    "gemma4uv": true,
+    "muse_glimmer": true,
+    "arcane_exe_sha256": "b06aa7ecaa28b6f776e944bf60375a874639b943a459b78b2811581c257522f6"
+  },
+  "driver_compiler_files": {
+    "iga64.dll": "45c2d196762e9f0eef689bd5d15fc5bad50594b0b82c44d3e00b1aad9d1eb12d",
+    "igc-default64.dll": "7550a60b64c6612183e0c23fb0fea3edf0b62bc3e52aebc0f78cbaf6e05ebcc5",
+    "igc-fallback64.dll": "f0a75c0bbf6c06007f8ec2e730f919a6b22c0a2958818cac0752316136fae702",
+    "igc64.dll": "07271c6a3d1ee4ef509c07425590c9885015927761b62e3f4d5707068622c31a",
+    "igdfcl64.dll": "62a94ef8db2f8b9ef4af40b3e73e77d58a25f9bca940975d18347f546eb65d77",
+    "ocloc.exe": "06935a99c8ad0c48eb3643b4bd66058dd749870650d8b8f2641de1544891c0e3",
+    "ocloc64.dll": "1c90b6cc804d46eef9de1e181470d894022658a5d26c171f3bcaef2577611b70",
+    "opencl-clang264.dll": "1750162b3ddaf43d229910972984c2f3d07a3392967d61811ba3f00507f01cad"
+  },
+  "images": [
+    {
+      "symbol": "_ZTSN3b704muse7k23fast3dev10DpasKernelILj11ELi8ELi1EEE",
+      "sha256": "e02a7e03fea2dab1a4ab9abeb5a7c8b66de95acb87a01bf5a5725a652c747478",
+      "9176": 4294967285,
+      "9261": 0
+    },
+    {
+      "symbol": "_ZTSN3b704muse7k23fast3dev10DpasKernelILj11ELi32ELi2EEE",
+      "sha256": "9adda1a7cf9e5bf8777cdff5d5b5b57eb89810f5ab905ba37d52e7484aa2b225",
+      "9176": 4294967285,
+      "9261": 0
+    },
+    {
+      "symbol": "_ZTSN3b704muse7k23fast3dev10DpasKernelILj11ELi16ELi1EEE",
+      "sha256": "3e18c597c66f1c6d74499d48a2bb5edeb7ea2bab51bf9bbe8a27229f4f922def",
+      "9176": 4294967285,
+      "9261": 0
+    }
+  ],
+  "exit_codes": "Windows unsigned process exit codes by IGC build suffix. 4294967285 represents -11. Each pair had the same SPIR-V hash from both source captures. Diagnostic exports used the actual translator flags."
+}

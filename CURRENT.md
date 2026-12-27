@@ -1,5 +1,9 @@
 # Current Workspace State
 
+- Dec 27 (UTC) **[Windows G31 compiler on Wave 2AM](notes/windows-xe-lpg/windows-g31-compiler.md).** Three Q3_K DPAS images failed with IGC 32.0.101.9176 on both the clean lab base and the Windows changes. Their SPIR-V hashes agree. A private set of IGC 32.0.101.9261 libraries compiled those images and the full G31 executable. Startup and tokenization passed. No B70 hardware run, kernel edits or compiler flag changes.
+  - models: Codex isolation and compiler checks
+  - playbook: no-change(existing compiler and per-kernel isolation procedure)
+
 - Dec 27 (UTC) **[Windows Xe-LPG Muse vision](data/2026-12-27-xe1-vision.json).** The 265K identified red and blue with Muse Glimmer 1.5 INT4 and Gemma 4 12B through Desktop. Muse needs the matching projector, a worker with both manifest flags and a live vision capability. Desktop passed 742 checks. Keep Muse vision separate from DFlash-2. The CLI change leaves G31 host preprocessing and device bitcode identical on Wave 2AM.
   - models: Codex implementation and validation
   - playbook: no-change(existing per-device guards, capability checks and real image tests)
