@@ -46,7 +46,7 @@ Measured with cache-sized working sets (read-only vs read-write medians, GB/s un
 | **SLM** (per-WG `32 KiB`, rotating `256 B` offsets) | Shared local memory | **~`21.14 TB/s`** (read) | **~`9.89 TB/s`** (write-only) |
 
 - **Effective L2 target:** keep hot activation/working tiles `<= 24 MiB` (practically `< 16–24 MiB`) to stay on the `~6.8–7.15 TB/s` read / `~11.3–11.6 TB/s` RW L2 plateau. Cyclic-reuse curves extend partial L2 hits to `64 MiB`, but cold single-pass streaming drops to DRAM (`596.9 GB/s` read).
-- **SLM occupancy cliff (proven):** `128 KiB` SLM is the per-Xe-core budget, so keeping SLM `<= 32 KiB/WG` allows 4 resident WGs (`32` SGs/Xe-core at 256-GRF-equivalent, `64` SGs at 128-GRF). Crossing `38.5–85 KiB` SLM/WG drops occupancy and produced a **`4x` slowdown** (`13.36 ms → 52–58 ms`).
+- **SLM occupancy cliff (proven):** `128 KiB` SLM is the per-Xe-core budget, so keeping SLM `<= 32 KiB/WG` allows 4 resident WGs (`32` SGs/Xe-core at 256-GRF-equivalent, `64` SGs at 128-GRF). Crossing `38.5–85 KiB` SLM/WG drops occupancy and produced a **`4x` slowdown** (`13.36 ms → 52–58 ms`). **Exception for `TH=64` GRF-128 WGs:** one `TH=64` WG already fills all `64` hardware threads per Xe-core at `grf_size<128>` regardless of SLM (up to `128 KiB`), so shrinking SLM to `32 KiB` cannot increase occupancy (Wave-45 `RaggedH64V2Kernel`: `0.66-0.70x` from duplicated K/V packing; `2x`/`4x` groups gave `0.94-1.00x`).
 - **SLM barrier cost:** work-group `barrier()` inside a GEMM `K`-loop slows kernels even at tiny SLM footprints (`1.40 → 2.22 ms`, `-37%` on grouped MoE with `64–256` barriers). Use SLM barriers only in epilogues (e.g., SG-split SwiGLU with 2 barriers per M8 tile was `+8.4%` net).
 
 ## 4. Compute Peaks & Realistic GEMM/GEMV Sustained Rates
@@ -79,8 +79,12 @@ In-register compute peaks at locked `2800 MHz` (`b70_hw_calib`, runtime `b_val`/
 | GPU inter-kernel gap (queued burst) | **`19.06 µs`** | `19.063 µs` (N=10–200 `19.17 µs`) — **do not add burst `µs/k` and GPU gap** (overlapped) |
 | Pinned PCIe H2D / D2H (`256 MiB`) | **`28.66 / 27.81 GB/s`** | Near Gen4 x16 practical limit; `64 MiB`: `28.44 / 28.25` |
 | Pinned bidirectional aggregate (`256 MiB`, 2 queues) | **`28.24 GB/s`** | `64 MiB` bidir `28.06 GB/s` — full-duplex overlap does **not** give 2× PCIe here |
+| Single-peer P2P read (`MRd -> CplD`, 1 remote card) | **`~20.4 GB/s`** | Both FP32 `load_ep_hit<true>` (`20.422`), `vec4_block` (`20.419`), and FP16 `vec8` (`20.345`) cap on 1 peer (`71.4%` of `28.57 GB/s` DMA) |
+| 5-peer fan-in P2P read (6 cards, `direct_combine_vec8`) | **`26.61 GB/s`** | `93.2%` of symmetric Gen4 x16 (`28.56-28.57 GB/s` all 30/30 links); Lossless per-lane `load_ep_hit<true>` drops to `18.11 GB/s` (`63.4%`) |
 | Pageable PCIe H2D / D2H (`256 MiB`) | `21.36 / 11.35 GB/s` | `64 MiB` D2H pageable `11.55 GB/s`; pageable D2H is half pinned speed |
 | Small pinned transfer latency floor | `~26 µs` at `4 KiB` | `4 KiB` `0.156 GB/s` (`26.3 µs`), `256 KiB` `7.89 GB/s` (`33.2 µs`), `1 MiB` `17.1 GB/s` |
+
+- **6-card host Card-0 clock observation (`0000:03:00.0`):** Observed `cur_freq=2400 MHz` (`max_freq=2800 MHz`, `275 W` cap, `24 C`) vs `2800 MHz` on Cards 1-5 (`vectorTF=17.06` vs `22.22 TF/s`). Do not modify sysfs automatically; account for Card 0 when interpreting EP6 skew.
 
 - **Design implications:** a standalone decode step with `100` serialized small kernels pays `~1.9 ms` of launch/gap overhead before doing work — fuse aggressively on single card. Pin host staging buffers and batch transfers `>= 16 MiB` (`>= 27.4 GB/s`); avoid pageable D2H on hot paths and budget `~26 µs` fixed latency per tiny PCIe round trip.
 - **TP > 1 multi-GPU launch skew:** NEO IOH `pthread_rwlock_wrlock` inside `SYCL_ESIMD_KERNEL` launch scales badly with work-group size: `WG=8` → `6.46 µs` skew, `16` → `13.15 µs`, `32` → `45.31 µs`, `64` → **`157.46 µs`** (`24.4×` cliff). **Rule:** all hot decode ESIMD launches on TP > 1 must use **`WG <= 8`** (`docs/XE2_BMG_HARDWARE_LAWS.md`).
